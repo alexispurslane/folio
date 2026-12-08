@@ -64,7 +64,9 @@
             version = "0.1.0";
             src = folioSrc;
 
-            cargoLock.lockFile = ./Cargo.lock;
+            # Single fixed-output vendor derivation (runs locally once instead of
+            # dispatching 600+ per-crate unpack derivations over SSH to nix-rosetta).
+            cargoHash = "sha256-+UcJXhXlsa+Sj7fJ1BuS5DFR664WInkqtKPUJuBlqa4=";
 
             # Heavy Rust workspace build: require big-parallel so low-power laptops
             # delegate compilation to remote builders instead of compiling locally.
