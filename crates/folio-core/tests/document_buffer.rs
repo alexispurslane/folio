@@ -473,3 +473,62 @@ fn backspace_at_start_of_non_empty_code_and_latex_downgrades_instead_of_merging(
     assert_eq!(doc.block(latex_idx).data, BlockData::text("\\frac{a}{b}"));
     assert_eq!(o3.new_cursor, DocPos::new(latex_idx, 0));
 }
+
+#[test]
+fn atomic_multi_block_convert_duplicate_move_delete_and_no_height_bounce_on_edit() {
+    let mut doc = DocumentBuffer::from_markdown("One\n\nTwo\n\nThree\n\nFour");
+
+    // Editing a block preserves its prior measured height as the initial estimate (no bounce).
+    let g0 = doc.block(0).generation;
+    assert!(doc.apply_measured_height(0, g0, 142.5));
+    doc.insert_text(DocPos::new(0, 3), "!");
+    assert!(
+        (doc.block(0).height() - 142.5).abs() < 0.01,
+        "height must stay 142.5 until remeasured, got {}",
+        doc.block(0).height()
+    );
+
+    // Non-contiguous convert (blocks 0 and 2 -> BulletItem) in one undoable step.
+    doc.convert_blocks_type(&[2, 0], BlockType::BulletItem, DocPos::ZERO);
+    doc.check_invariants();
+    assert_eq!(doc.block(0).data.block_type(), BlockType::BulletItem);
+    assert_eq!(doc.block(1).data.block_type(), BlockType::Text);
+    assert_eq!(doc.block(2).data.block_type(), BlockType::BulletItem);
+    assert_eq!(doc.block(3).data.block_type(), BlockType::Text);
+
+    // Single undo restores both converted blocks atomically.
+    doc.undo().expect("undo multi-convert");
+    doc.check_invariants();
+    assert_eq!(doc.block(0).data.block_type(), BlockType::Text);
+    assert_eq!(doc.block(2).data.block_type(), BlockType::Text);
+
+    // Multi-block move (move blocks 0 and 2 to the end gap = 4).
+    doc.move_blocks(&[0, 2], 4, DocPos::ZERO);
+    doc.check_invariants();
+    assert_eq!(doc.block_text(0), "Two");
+    assert_eq!(doc.block_text(1), "Four");
+    assert_eq!(doc.block_text(2), "One!");
+    assert_eq!(doc.block_text(3), "Three");
+
+    // Multi-block duplicate (blocks 0 and 1).
+    doc.duplicate_blocks(&[0, 1], DocPos::ZERO);
+    doc.check_invariants();
+    assert_eq!(doc.block_count(), 6);
+    assert_eq!(doc.block_text(2), "Two");
+    assert_eq!(doc.block_text(3), "Four");
+
+    // Multi-block delete (blocks 0, 2, 4).
+    doc.delete_blocks(&[0, 2, 4], DocPos::ZERO);
+    doc.check_invariants();
+    assert_eq!(doc.block_count(), 3);
+    assert_eq!(doc.block_text(0), "Four");
+    assert_eq!(doc.block_text(1), "Four");
+    assert_eq!(doc.block_text(2), "Three");
+
+    // Image block update preserves single undo step.
+    doc.set_image_block(0, "/tmp/photo.png".into(), "Photo".into(), DocPos::ZERO);
+    doc.check_invariants();
+    assert_eq!(doc.block(0).data.block_type(), BlockType::Image);
+    doc.undo().expect("undo image update");
+    assert_eq!(doc.block_text(0), "Four");
+}

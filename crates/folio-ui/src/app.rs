@@ -3,8 +3,12 @@
 //! `[@` fuzzy citation autocomplete, Hayagriva MLA/Chicago live formatting,
 //! Document Citations & windowed All Bookmarks drawers, and Emacs kill-ring search.
 
-use crate::doc_widget::{DocumentSignal, DocumentWidget, LiveTabModel, SharedRenderServices};
-use crate::render_list::{FocusDimmingMode, VisibleBlockRect};
+use crate::doc_widget::{
+    DocumentSignal, DocumentWidget, LiveTabModel, SharedRenderServices, UnclampedPin,
+};
+use crate::render_list::{
+    FocusDimmingMode, VisibleBlockRect, VisibleImageRect, compute_image_display_rect,
+};
 use crate::theme::PaperTheme;
 use crate::wgpu_doc::SharedGlyphAtlas;
 use crate::workspace::{DocId, DropZone, PaneId, PaneNode, SplitAxis, TabId, WorkspaceLayout};
@@ -18,9 +22,9 @@ use folio_cite::{
     format_document_citations, normalize_domain, revoke_refresh_token, sync_cloud_collections,
 };
 use folio_core::{
-    BlockType, CitationOccurrence, CitationTrigger, CommandEffect, DocPos, DocumentBuffer,
-    EditorCommand, HeadingEntry, KeyPrefix, KeymapMode, extract_document_citations,
-    extract_headings, upsert_managed_bibliography,
+    BlockData, BlockType, CitationOccurrence, CitationTrigger, CommandEffect, DocPos,
+    DocumentBuffer, EditorCommand, HeadingEntry, KeyPrefix, KeymapMode,
+    extract_document_citations, extract_headings, upsert_managed_bibliography,
 };
 use folio_typo::{
     AlignmentMode, ArticleFont, FontLibrary, HeightConvergenceWorker, MathLayoutEngine,
@@ -39,7 +43,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -143,6 +147,13 @@ struct BlockMenuState {
     block_idx: usize,
     x: f32,
     y: f32,
+}
+
+/// Decoded handle and natural dimensions cached for a document Image block path.
+struct CachedImage {
+    handle: image::Handle,
+    width: u32,
+    height: u32,
 }
 
 /// Floating right-click editor context menu.
@@ -297,12 +308,15 @@ pub enum Message {
     DisconnectFirefoxSync,
     FaviconFetched(String, Option<Vec<u8>>),
 
-    // Notion-style hover block inserter, left drag gripper, and block action menu
+    // Notion-style hover block inserter, left drag gripper, block selection, and image blocks
     OpenInsertPicker(PaneId, usize, f32, f32),
     InsertBlockType(PaneId, usize, BlockType),
+    ReplaceImageBlock(PaneId, usize),
     BlockGripperPress(PaneId, usize, f32, f32),
     BlockDragMove(f32),
     BlockDragRelease,
+    ShiftHeldChanged(bool),
+    DeleteSelectedBlocks,
     BlockMenuConvert(PaneId, usize, BlockType),
     BlockMenuDuplicate(PaneId, usize),
     BlockMenuDelete(PaneId, usize),
@@ -366,6 +380,8 @@ pub struct FolioApp {
     favicon_handles: HashMap<String, image::Handle>,
     favicon_fetching: HashSet<String>,
     favicon_missing: HashSet<String>,
+    image_cache: HashMap<String, CachedImage>,
+    last_images_epoch: u64,
     library_filter: LibraryFilter,
 
     pub theme: PaperTheme,
@@ -387,6 +403,8 @@ pub struct FolioApp {
     block_drag: Option<BlockDragState>,
     insert_picker: Option<InsertPickerState>,
     block_menu: Option<BlockMenuState>,
+    block_menu_suspended: Option<BlockMenuState>,
+    shift_held: bool,
     context_menu: Option<ContextMenuState>,
     autocomplete: Option<AutocompleteState>,
     kill_ring_picker: Option<KillRingPickerState>,
@@ -411,6 +429,7 @@ impl FolioApp {
             math: math_engine,
             atlas: SharedGlyphAtlas(Arc::new(Mutex::new(folio_typo::GlyphAtlas::new(2048, 2048)))),
             inline_citation_labels: Mutex::new(HashMap::new()),
+            image_dimensions: Mutex::new(HashMap::new()),
             observed_scale: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
         });
 
@@ -573,6 +592,8 @@ impl FolioApp {
             favicon_handles,
             favicon_fetching: HashSet::new(),
             favicon_missing: HashSet::new(),
+            image_cache: HashMap::new(),
+            last_images_epoch: 0,
             library_filter: LibraryFilter::All,
             theme: PaperTheme::PaperLight,
             typo: TypographyConfig::default(),
@@ -592,6 +613,8 @@ impl FolioApp {
             block_drag: None,
             insert_picker: None,
             block_menu: None,
+            block_menu_suspended: None,
+            shift_held: false,
             context_menu: None,
             autocomplete: None,
             kill_ring_picker: None,
@@ -609,6 +632,7 @@ impl FolioApp {
             app.open_path_in_pane(root_pane, extra);
         }
 
+        app.ensure_document_images_loaded(first_doc_id);
         app.refresh_document_citations(first_doc_id, false);
         let startup_task = if app.sync_creds.is_some() {
             app.spawn_cloud_sync()
@@ -651,12 +675,44 @@ impl FolioApp {
             }));
         }
 
+        // Track Shift modifier state so holding Shift hides the Block Action Menu and lets the
+        // user Shift-click left drag handles across multiple blocks, then restores the menu on release.
+        subs.push(event::listen_with(|ev, _status, _id| match ev {
+            Event::Keyboard(keyboard::Event::ModifiersChanged(mods)) => {
+                Some(Message::ShiftHeldChanged(mods.shift()))
+            }
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(keyboard::key::Named::Shift),
+                ..
+            }) => Some(Message::ShiftHeldChanged(true)),
+            Event::Keyboard(keyboard::Event::KeyReleased {
+                key: keyboard::Key::Named(keyboard::key::Named::Shift),
+                ..
+            }) => Some(Message::ShiftHeldChanged(false)),
+            _ => None,
+        }));
+
+        // Allow immediate Backspace/Delete on selected blocks while the Block Action Menu is open.
+        if self.block_menu.is_some() {
+            subs.push(event::listen_with(|ev, _status, _id| match ev {
+                Event::Keyboard(keyboard::Event::KeyPressed {
+                    key:
+                        keyboard::Key::Named(
+                            keyboard::key::Named::Backspace | keyboard::key::Named::Delete,
+                        ),
+                    ..
+                }) => Some(Message::DeleteSelectedBlocks),
+                _ => None,
+            }));
+        }
+
         // Dismiss modal popovers, menus, or autocomplete cleanly on Escape.
         if self.settings_open
             || self.kill_ring_picker.is_some()
             || self.autocomplete.is_some()
             || self.insert_picker.is_some()
             || self.block_menu.is_some()
+            || self.block_menu_suspended.is_some()
             || self.context_menu.is_some()
         {
             subs.push(event::listen_with(|ev, _status, _id| match ev {
@@ -691,6 +747,12 @@ impl FolioApp {
                         self.favicon_handles
                             .insert(dom, image::Handle::from_bytes(bytes));
                     }
+                }
+                if let Some(tab_arc) = self.active_tab_model()
+                    && let Ok(tab) = tab_arc.try_lock()
+                    && tab.images_layout_epoch != self.last_images_epoch
+                {
+                    self.last_images_epoch = tab.images_layout_epoch;
                 }
                 Task::none()
             }
@@ -930,9 +992,12 @@ impl FolioApp {
             }
 
             Message::DismissOverlay => {
-                if self.context_menu.take().is_some()
-                    || self.insert_picker.take().is_some()
-                    || self.block_menu.take().is_some()
+                let dismissed_block_menu = self.block_menu.take().is_some()
+                    || self.block_menu_suspended.take().is_some();
+                if dismissed_block_menu {
+                    self.clear_active_block_selection();
+                    self.editor_has_focus = true;
+                } else if self.context_menu.take().is_some() || self.insert_picker.take().is_some()
                 {
                     self.editor_has_focus = true;
                 } else if self.kill_ring_picker.is_some() {
@@ -1019,6 +1084,30 @@ impl FolioApp {
             Message::InsertBlockType(pane_id, after_block, block_type) => {
                 self.insert_picker = None;
                 self.editor_has_focus = true;
+                let block_data = if block_type == BlockType::Image {
+                    let Some(picked) = rfd::FileDialog::new()
+                        .set_title("Insert Image")
+                        .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif", "bmp"])
+                        .pick_file()
+                    else {
+                        return Task::none();
+                    };
+                    let path_str = picked.to_string_lossy().into_owned();
+                    let alt = picked
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Image")
+                        .to_owned();
+                    self.ensure_image_loaded(&path_str, None);
+                    BlockData::Image {
+                        alt,
+                        path: path_str,
+                        raw_edit: None,
+                    }
+                } else {
+                    block_type.default_data()
+                };
+
                 if let Some(tab_entry) = self.workspace.active_tab_of(pane_id).cloned()
                     && let Some(tab_arc) = self.tab_models.get(&tab_entry.tab_id).cloned()
                 {
@@ -1030,13 +1119,10 @@ impl FolioApp {
                                 doc.commit_transient_edit(prev_block);
                             }
                             let cur = tab.session.cursor;
-                            let out = doc.insert_block(
-                                after_block + 1,
-                                block_type.default_data(),
-                                cur,
-                            );
+                            let out = doc.insert_block(after_block + 1, block_data, cur);
                             tab.session.cursor = out.new_cursor;
                             tab.session.clear_selection();
+                            tab.selected_blocks.clear();
                             tab.scroll_caret_into_view(&doc);
                         }
                     }
@@ -1046,12 +1132,116 @@ impl FolioApp {
                 Task::none()
             }
 
+            Message::ReplaceImageBlock(pane_id, block_idx) => {
+                self.dismiss_pane_popups();
+                self.editor_has_focus = true;
+                let Some(picked) = rfd::FileDialog::new()
+                    .set_title("Replace Image")
+                    .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif", "bmp"])
+                    .pick_file()
+                else {
+                    return Task::none();
+                };
+                let path_str = picked.to_string_lossy().into_owned();
+                let alt = picked
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Image")
+                    .to_owned();
+                self.ensure_image_loaded(&path_str, None);
+
+                if let Some(tab_entry) = self.workspace.active_tab_of(pane_id).cloned()
+                    && let Some(tab_arc) = self.tab_models.get(&tab_entry.tab_id).cloned()
+                {
+                    if let Ok(mut tab) = tab_arc.lock() {
+                        let doc_arc = Arc::clone(&tab.doc);
+                        if let Ok(mut doc) = doc_arc.lock() {
+                            let cur = tab.session.cursor;
+                            let out = doc.set_image_block(block_idx, path_str, alt, cur);
+                            tab.session.cursor = out.new_cursor;
+                            tab.session.clear_selection();
+                        }
+                    }
+                    self.mark_document_dirty(tab_entry.doc_id);
+                    self.refresh_document_citations(tab_entry.doc_id, false);
+                }
+                Task::none()
+            }
+
+            Message::ShiftHeldChanged(held) => {
+                if self.shift_held == held {
+                    return Task::none();
+                }
+                self.shift_held = held;
+                if held {
+                    if let Some(menu) = self.block_menu.take() {
+                        self.block_menu_suspended = Some(menu);
+                    }
+                } else if let Some(mut menu) = self.block_menu_suspended.take() {
+                    let has_selected = self
+                        .workspace
+                        .active_tab_of(menu.pane_id)
+                        .and_then(|e| self.tab_models.get(&e.tab_id))
+                        .and_then(|arc| arc.lock().ok())
+                        .is_some_and(|t| {
+                            if let Some(br) = t
+                                .visible_blocks
+                                .iter()
+                                .find(|br| br.block_idx == menu.block_idx)
+                            {
+                                menu.x = (br.x - 4.0).max(16.0);
+                                menu.y = br.grip_y.max(16.0);
+                            }
+                            !t.selected_blocks.is_empty()
+                        });
+                    if has_selected {
+                        self.block_menu = Some(menu);
+                    }
+                }
+                Task::none()
+            }
+
             Message::BlockGripperPress(pane_id, block_idx, anchor_x, anchor_y) => {
                 self.workspace.focused_pane = pane_id;
                 self.insert_picker = None;
-                self.block_menu = None;
                 self.context_menu = None;
                 self.autocomplete = None;
+
+                // While Shift is held, clicking any block's drag handle toggles that block in
+                // the multi-block selection and keeps the Block Action Menu suspended until Shift
+                // is released.
+                if self.shift_held {
+                    self.block_menu = None;
+                    if let Some(tab_entry) = self.workspace.active_tab_of(pane_id)
+                        && let Some(tab_arc) = self.tab_models.get(&tab_entry.tab_id)
+                        && let Ok(mut tab) = tab_arc.lock()
+                    {
+                        if tab.selected_blocks.contains(&block_idx) {
+                            tab.selected_blocks.remove(&block_idx);
+                        } else {
+                            tab.selected_blocks.insert(block_idx);
+                        }
+                        tab.session.clear_selection();
+                        if let Some(&anchor_blk) = if tab.selected_blocks.contains(&block_idx) {
+                            Some(&block_idx)
+                        } else {
+                            tab.selected_blocks.iter().next_back()
+                        } {
+                            self.block_menu_suspended = Some(BlockMenuState {
+                                pane_id,
+                                block_idx: anchor_blk,
+                                x: anchor_x,
+                                y: anchor_y,
+                            });
+                        } else {
+                            self.block_menu_suspended = None;
+                        }
+                    }
+                    return Task::none();
+                }
+
+                self.block_menu = None;
+                self.block_menu_suspended = None;
                 let start_wy = self
                     .workspace
                     .active_tab_of(pane_id)
@@ -1106,7 +1296,19 @@ impl FolioApp {
             Message::BlockDragRelease => {
                 if let Some(drag) = self.block_drag.take() {
                     if !drag.moved {
-                        // Simple click on the gripper opens the Block Action Menu (Turn into / Duplicate / Delete).
+                        // Simple click on the gripper highlights this block (preserving any
+                        // multi-block selection that already contains it) and opens the Block Action Menu.
+                        if let Some(tab_entry) = self.workspace.active_tab_of(drag.pane_id)
+                            && let Some(tab_arc) = self.tab_models.get(&tab_entry.tab_id)
+                            && let Ok(mut tab) = tab_arc.lock()
+                        {
+                            if !tab.selected_blocks.contains(&drag.from_block) {
+                                tab.selected_blocks.clear();
+                                tab.selected_blocks.insert(drag.from_block);
+                            }
+                            tab.session.clear_selection();
+                        }
+                        self.block_menu_suspended = None;
                         self.block_menu = Some(BlockMenuState {
                             pane_id: drag.pane_id,
                             block_idx: drag.from_block,
@@ -1121,15 +1323,31 @@ impl FolioApp {
                         if let Ok(mut tab) = tab_arc.lock() {
                             let doc_arc = Arc::clone(&tab.doc);
                             if let Ok(mut doc) = doc_arc.lock() {
-                                let from = drag.from_block;
-                                let gap = drag.drop_idx;
-                                if gap != from && gap != from + 1 {
-                                    let target = if gap > from + 1 { gap - 1 } else { gap };
-                                    let cur = tab.session.cursor;
-                                    let out = doc.move_block(from, target, cur);
-                                    tab.session.cursor = out.new_cursor;
-                                    tab.session.clear_selection();
-                                    moved_any = true;
+                                let cur = tab.session.cursor;
+                                if tab.selected_blocks.len() > 1
+                                    && tab.selected_blocks.contains(&drag.from_block)
+                                {
+                                    let indices: Vec<usize> =
+                                        tab.selected_blocks.iter().copied().collect();
+                                    let prev_ver = doc.version();
+                                    let out = doc.move_blocks(&indices, drag.drop_idx, cur);
+                                    if doc.version() != prev_ver {
+                                        tab.session.cursor = out.new_cursor;
+                                        tab.session.clear_selection();
+                                        moved_any = true;
+                                    }
+                                    tab.selected_blocks.clear();
+                                } else {
+                                    let from = drag.from_block;
+                                    let gap = drag.drop_idx;
+                                    if gap != from && gap != from + 1 {
+                                        let target = if gap > from + 1 { gap - 1 } else { gap };
+                                        let out = doc.move_block(from, target, cur);
+                                        tab.session.cursor = out.new_cursor;
+                                        tab.session.clear_selection();
+                                        moved_any = true;
+                                    }
+                                    tab.selected_blocks.clear();
                                 }
                             }
                         }
@@ -1144,8 +1362,17 @@ impl FolioApp {
                 Task::none()
             }
 
+            Message::DeleteSelectedBlocks => {
+                let (pane_id, fallback_idx) = self
+                    .block_menu
+                    .as_ref()
+                    .map_or((self.workspace.focused_pane, 0), |m| (m.pane_id, m.block_idx));
+                self.update(Message::BlockMenuDelete(pane_id, fallback_idx))
+            }
+
             Message::BlockMenuConvert(pane_id, block_idx, target_type) => {
                 self.block_menu = None;
+                self.block_menu_suspended = None;
                 self.editor_has_focus = true;
                 if let Some(tab_entry) = self.workspace.active_tab_of(pane_id).cloned()
                     && let Some(tab_arc) = self.tab_models.get(&tab_entry.tab_id).cloned()
@@ -1154,9 +1381,15 @@ impl FolioApp {
                         let doc_arc = Arc::clone(&tab.doc);
                         if let Ok(mut doc) = doc_arc.lock() {
                             let cur = tab.session.cursor;
-                            let out = doc.convert_block_type(block_idx, target_type, cur);
+                            let targets: Vec<usize> = if tab.selected_blocks.is_empty() {
+                                vec![block_idx]
+                            } else {
+                                tab.selected_blocks.iter().copied().collect()
+                            };
+                            let out = doc.convert_blocks_type(&targets, target_type, cur);
                             tab.session.cursor = out.new_cursor;
                             tab.session.clear_selection();
+                            tab.selected_blocks.clear();
                         }
                     }
                     self.mark_document_dirty(tab_entry.doc_id);
@@ -1167,6 +1400,7 @@ impl FolioApp {
 
             Message::BlockMenuDuplicate(pane_id, block_idx) => {
                 self.block_menu = None;
+                self.block_menu_suspended = None;
                 self.editor_has_focus = true;
                 if let Some(tab_entry) = self.workspace.active_tab_of(pane_id).cloned()
                     && let Some(tab_arc) = self.tab_models.get(&tab_entry.tab_id).cloned()
@@ -1175,9 +1409,15 @@ impl FolioApp {
                         let doc_arc = Arc::clone(&tab.doc);
                         if let Ok(mut doc) = doc_arc.lock() {
                             let cur = tab.session.cursor;
-                            let out = doc.duplicate_block(block_idx, cur);
+                            let targets: Vec<usize> = if tab.selected_blocks.is_empty() {
+                                vec![block_idx]
+                            } else {
+                                tab.selected_blocks.iter().copied().collect()
+                            };
+                            let out = doc.duplicate_blocks(&targets, cur);
                             tab.session.cursor = out.new_cursor;
                             tab.session.clear_selection();
+                            tab.selected_blocks.clear();
                         }
                     }
                     self.mark_document_dirty(tab_entry.doc_id);
@@ -1188,6 +1428,7 @@ impl FolioApp {
 
             Message::BlockMenuDelete(pane_id, block_idx) => {
                 self.block_menu = None;
+                self.block_menu_suspended = None;
                 self.hovered_block = None;
                 self.editor_has_focus = true;
                 if let Some(tab_entry) = self.workspace.active_tab_of(pane_id).cloned()
@@ -1197,9 +1438,15 @@ impl FolioApp {
                         let doc_arc = Arc::clone(&tab.doc);
                         if let Ok(mut doc) = doc_arc.lock() {
                             let cur = tab.session.cursor;
-                            let out = doc.delete_block(block_idx, cur);
+                            let targets: Vec<usize> = if tab.selected_blocks.is_empty() {
+                                vec![block_idx]
+                            } else {
+                                tab.selected_blocks.iter().copied().collect()
+                            };
+                            let out = doc.delete_blocks(&targets, cur);
                             tab.session.cursor = out.new_cursor;
                             tab.session.clear_selection();
+                            tab.selected_blocks.clear();
                         }
                     }
                     self.mark_document_dirty(tab_entry.doc_id);
@@ -1655,8 +1902,123 @@ impl FolioApp {
     fn dismiss_pane_popups(&mut self) {
         self.insert_picker = None;
         self.block_menu = None;
+        self.block_menu_suspended = None;
         self.context_menu = None;
         self.block_drag = None;
+    }
+
+    fn clear_active_block_selection(&self) {
+        if let Some(tab_arc) = self.active_tab_model()
+            && let Ok(mut tab) = tab_arc.lock()
+        {
+            tab.selected_blocks.clear();
+        }
+    }
+
+    fn ensure_image_loaded(&mut self, raw_path: &str, base_dir: Option<&Path>) -> Option<(u32, u32)> {
+        let key = raw_path.trim();
+        if key.is_empty() {
+            return None;
+        }
+        if let Some(cached) = self.image_cache.get(key) {
+            return Some((cached.width, cached.height));
+        }
+        let direct = PathBuf::from(key);
+        let resolved = if direct.is_file() {
+            direct
+        } else {
+            let dir = base_dir?;
+            let joined = dir.join(key);
+            if joined.is_file() {
+                joined
+            } else {
+                return None;
+            }
+        };
+        let (w, h) = ::image::image_dimensions(&resolved).ok()?;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let handle = image::Handle::from_path(resolved);
+        self.image_cache.insert(
+            key.to_owned(),
+            CachedImage {
+                handle,
+                width: w,
+                height: h,
+            },
+        );
+        if let Ok(mut dims) = self.services.image_dimensions.lock() {
+            dims.insert(key.to_owned(), (w, h));
+        }
+        Some((w, h))
+    }
+
+    fn ensure_document_images_loaded(&mut self, doc_id: DocId) {
+        let (base_dir, paths) = {
+            let Some(open) = self.documents.get(&doc_id) else {
+                return;
+            };
+            let base = open.path.as_deref().and_then(Path::parent).map(Path::to_path_buf);
+            let mut found = Vec::new();
+            if let Ok(buf) = open.doc.lock() {
+                for idx in 0..buf.block_count() {
+                    if let BlockData::Image { ref path, .. } = buf.block(idx).data
+                        && !path.trim().is_empty()
+                    {
+                        found.push(path.trim().to_owned());
+                    }
+                }
+            }
+            (base, found)
+        };
+        for p in paths {
+            self.ensure_image_loaded(&p, base_dir.as_deref());
+        }
+    }
+
+    fn visible_images_for_tab(&self, tab_arc: &Arc<Mutex<LiveTabModel>>) -> Vec<VisibleImageRect> {
+        let Ok(tab) = tab_arc.lock() else {
+            return Vec::new();
+        };
+        if (tab.last_drawn_scroll_y - tab.scroll_y).abs() < 0.5 && !tab.visible_images.is_empty() {
+            return tab.visible_images.clone();
+        }
+        let Ok(doc) = tab.doc.lock() else {
+            return tab.visible_images.clone();
+        };
+        let vp_w = tab.last_viewport_width.max(320.0);
+        let vp_h = tab.last_viewport_height.max(240.0);
+        let measure = self.typo.measure_px.min((vp_w - 96.0).max(240.0));
+        let margin_x = ((vp_w - measure) * 0.5).max(48.0);
+        let top_pad = 48.0_f64;
+        let doc_top = (tab.scroll_y - top_pad).max(0.0);
+        let vis = doc.visible_blocks(doc_top, f64::from(vp_h) + 180.0);
+        let mut out = Vec::new();
+        for idx in vis {
+            if let BlockData::Image { ref path, .. } = doc.block(idx).data {
+                let key = path.trim();
+                if let Some(cached) = self.image_cache.get(key) {
+                    let block_y = (doc.block_y_offset(idx) + top_pad - tab.scroll_y) as f32;
+                    let (x, y, width, height) = compute_image_display_rect(
+                        margin_x,
+                        measure,
+                        block_y,
+                        cached.width,
+                        cached.height,
+                    );
+                    out.push(VisibleImageRect {
+                        block_idx: idx,
+                        path: key.to_owned(),
+                        x,
+                        y,
+                        width,
+                        height,
+                    });
+                }
+            }
+        }
+        out
     }
 
     fn run_context_command(&mut self, cmd: EditorCommand, mark_dirty: bool) -> Task<Message> {
@@ -1731,6 +2093,50 @@ impl FolioApp {
             }
 
             DocumentSignal::BlockDragReleased { .. } => self.update(Message::BlockDragRelease),
+
+            DocumentSignal::BlockSelectionMenuRequested {
+                pane_id,
+                anchor_block,
+            } => {
+                let pid = PaneId(pane_id);
+                self.workspace.focused_pane = pid;
+                self.insert_picker = None;
+                self.context_menu = None;
+                self.autocomplete = None;
+                self.block_menu_suspended = None;
+                let (x, y) = self
+                    .workspace
+                    .active_tab_of(pid)
+                    .and_then(|e| self.tab_models.get(&e.tab_id))
+                    .and_then(|arc| arc.lock().ok())
+                    .and_then(|t| {
+                        t.visible_blocks
+                            .iter()
+                            .find(|br| br.block_idx == anchor_block)
+                            .or_else(|| {
+                                t.visible_blocks
+                                    .iter()
+                                    .find(|br| t.selected_blocks.contains(&br.block_idx))
+                            })
+                            .map(|br| ((br.x - 4.0).max(16.0), br.grip_y.max(16.0)))
+                    })
+                    .unwrap_or((120.0, 120.0));
+                self.block_menu = Some(BlockMenuState {
+                    pane_id: pid,
+                    block_idx: anchor_block,
+                    x,
+                    y,
+                });
+                Task::none()
+            }
+
+            DocumentSignal::BlockSelectionCleared { .. } => {
+                self.block_menu = None;
+                self.block_menu_suspended = None;
+                Task::none()
+            }
+
+            DocumentSignal::ViewportChanged { .. } => Task::none(),
 
             DocumentSignal::ContextMenuRequested {
                 pane_id,
@@ -2269,6 +2675,7 @@ impl FolioApp {
                 Arc::new(Mutex::new(LiveTabModel::new(id.0, arc, self.keymap_mode))),
             );
         }
+        self.ensure_document_images_loaded(id);
         self.refresh_document_citations(id, false);
         self.status_toast = format!("Opened {} ({words} words)", path.display());
     }
@@ -3072,109 +3479,194 @@ impl FolioApp {
 
         let mut layers = stack![canvas];
 
-        // Notion-style hover chrome: left-margin drag gripper (`⋮⋮`) + bottom `+` block inserter.
+        // Native crisp image overlays pinned strictly inside the document pane (clipped below).
+        let visible_images = active_tab_arc
+            .map(|arc| self.visible_images_for_tab(arc))
+            .unwrap_or_default();
+        for img_rect in &visible_images {
+            if let Some(cached) = self.image_cache.get(&img_rect.path) {
+                let img_widget = image(cached.handle.clone())
+                    .width(Length::Fixed(img_rect.width))
+                    .height(Length::Fixed(img_rect.height))
+                    .content_fit(iced::ContentFit::Fill);
+                layers = layers.push(UnclampedPin::new(
+                    img_widget,
+                    img_rect.x,
+                    img_rect.y,
+                    img_rect.width,
+                    img_rect.height,
+                ));
+            }
+        }
+
+        // Notion-style hover chrome: left-margin drag gripper (`⋮⋮`), bottom `+` inserter, and
+        // top-right `Replace image…` hover button on Image blocks.
         if !is_dragging
             && self.block_drag.is_none()
             && !self.settings_open
             && self.kill_ring_picker.is_none()
             && self.context_menu.is_none()
+            && self.block_menu.is_none()
             && let Some((hp, cached_br)) = self.hovered_block
             && hp == pane_id
         {
-            // Refresh geometry from the latest laid-out frame if available so controls never lag.
-            let br = active_tab_arc
+            // Refresh geometry and multi-block selection state from the latest laid-out frame.
+            let (br, is_selected, vp_h) = active_tab_arc
                 .and_then(|arc| arc.lock().ok())
-                .and_then(|t| {
-                    t.visible_blocks
+                .map(|t| {
+                    let found = t
+                        .visible_blocks
                         .iter()
                         .copied()
                         .find(|r| r.block_idx == cached_br.block_idx)
+                        .unwrap_or(cached_br);
+                    let sel = t.selected_blocks.contains(&found.block_idx);
+                    (found, sel, t.last_viewport_height)
                 })
-                .unwrap_or(cached_br);
+                .unwrap_or((cached_br, false, 800.0));
 
-            if br.y >= -4.0 && br.height > 4.0 {
-                // 1. Left-margin 6-dot drag gripper (`⋮⋮`): drag to reorder, click for Turn into / Duplicate / Delete.
-                let grip_x = (br.x - 32.0).max(4.0);
-                let grip_y = br.grip_y.max(4.0);
-                let grip_icon = svg(svg::Handle::from_memory(GRIP_SVG))
-                    .width(Length::Fixed(14.0))
-                    .height(Length::Fixed(14.0))
-                    .style(move |_, _| svg::Style {
-                        color: Some(rgba(p.muted_ink)),
-                    });
-                let grip_visual = container(grip_icon)
-                    .width(Length::Fixed(22.0))
-                    .height(Length::Fixed(24.0))
-                    .center_x(Length::Fixed(22.0))
-                    .center_y(Length::Fixed(24.0))
-                    .style(move |_| container::Style {
-                        background: Some(Background::Color(rgba(p.chrome_bg))),
-                        border: Border {
-                            color: rgba(p.border),
-                            width: 1.0,
-                            radius: 5.0.into(),
-                        },
-                        ..container::Style::default()
-                    });
-                let grip_btn = mouse_area(grip_visual)
-                    .interaction(mouse::Interaction::Grab)
-                    .on_press(Message::BlockGripperPress(
-                        pane_id,
-                        br.block_idx,
-                        grip_x + 28.0,
-                        grip_y,
-                    ));
-                layers = layers.push(pin(grip_btn).x(grip_x).y(grip_y));
-
-                // 2. Subtle bottom `+` inserter bar sitting cleanly in the gap below the hovered block.
-                let bar_y = (br.y + br.height - 11.0).max(8.0);
-                let picker_x = (br.x + (br.width * 0.5 - 155.0).max(0.0)).max(16.0);
-                let picker_y = bar_y + 20.0;
-                let plus_pill = button(text("+").size(12.0).color(rgba(p.muted_ink)))
-                    .padding([0, 7])
-                    .style(move |_, status| {
-                        let hovered = matches!(
-                            status,
-                            button::Status::Hovered | button::Status::Pressed
-                        );
-                        button::Style {
-                            background: Some(Background::Color(if hovered {
-                                rgba(p.selection)
-                            } else {
-                                rgba(p.paper)
-                            })),
-                            text_color: rgba(if hovered { p.accent } else { p.muted_ink }),
-                            border: Border {
-                                color: rgba(if hovered { p.accent } else { p.border }),
-                                width: 1.0,
-                                radius: 9.0.into(),
-                            },
-                            ..button::Style::default()
-                        }
-                    })
-                    .on_press(Message::OpenInsertPicker(
-                        pane_id,
-                        br.block_idx,
-                        picker_x,
-                        picker_y,
-                    ));
-
-                let mut subtle_line = rgba(p.border);
-                subtle_line.a = 0.65;
-                let line_seg = move || {
-                    container(space::horizontal())
-                        .width(Length::Fill)
-                        .height(Length::Fixed(1.0))
+            if br.y + br.height > 12.0 && br.height > 4.0 {
+                // 1. Left-margin 6-dot drag gripper (`⋮⋮`): drag to reorder, click for Block Action
+                // Menu, Shift-click to add/toggle blocks in multi-block selection.
+                if br.grip_y >= -12.0 {
+                    let grip_x = (br.x - 32.0).max(4.0);
+                    let grip_y = br.grip_y.max(4.0);
+                    let grip_icon = svg(svg::Handle::from_memory(GRIP_SVG))
+                        .width(Length::Fixed(14.0))
+                        .height(Length::Fixed(14.0))
+                        .style(move |_, _| svg::Style {
+                            color: Some(rgba(if is_selected { p.accent } else { p.muted_ink })),
+                        });
+                    let grip_visual = container(grip_icon)
+                        .width(Length::Fixed(22.0))
+                        .height(Length::Fixed(24.0))
+                        .center_x(Length::Fixed(22.0))
+                        .center_y(Length::Fixed(24.0))
                         .style(move |_| container::Style {
-                            background: Some(Background::Color(subtle_line)),
+                            background: Some(Background::Color(rgba(if is_selected {
+                                p.selection
+                            } else {
+                                p.chrome_bg
+                            }))),
+                            border: Border {
+                                color: rgba(if is_selected { p.accent } else { p.border }),
+                                width: 1.0,
+                                radius: 5.0.into(),
+                            },
                             ..container::Style::default()
+                        });
+                    let grip_btn = mouse_area(grip_visual)
+                        .interaction(if self.shift_held {
+                            mouse::Interaction::Pointer
+                        } else {
+                            mouse::Interaction::Grab
                         })
-                };
-                let insert_bar = row![line_seg(), plus_pill, line_seg()]
-                    .spacing(6)
-                    .width(Length::Fixed(br.width))
-                    .align_y(Alignment::Center);
-                layers = layers.push(pin(insert_bar).x(br.x).y(bar_y));
+                        .on_press(Message::BlockGripperPress(
+                            pane_id,
+                            br.block_idx,
+                            grip_x + 28.0,
+                            grip_y,
+                        ));
+                    layers = layers.push(pin(grip_btn).x(grip_x).y(grip_y));
+                }
+
+                // 2. Top-right `Replace image…` hover button for Image blocks.
+                if br.block_type == BlockType::Image && !self.shift_held {
+                    let (btn_x, btn_y) = if let Some(img) =
+                        visible_images.iter().find(|im| im.block_idx == br.block_idx)
+                    {
+                        (
+                            (img.x + img.width - 118.0).max(img.x + 6.0),
+                            (img.y + 8.0).clamp(8.0, (vp_h - 36.0).max(8.0)),
+                        )
+                    } else {
+                        (
+                            (br.x + br.width - 118.0).max(br.x + 6.0),
+                            (br.y + 8.0).clamp(8.0, (vp_h - 36.0).max(8.0)),
+                        )
+                    };
+                    let replace_btn = button(text("Replace image…").size(11.5).color(rgba(p.ink)))
+                        .padding([4, 9])
+                        .style(move |_, status| {
+                            let hovered = matches!(
+                                status,
+                                button::Status::Hovered | button::Status::Pressed
+                            );
+                            button::Style {
+                                background: Some(Background::Color(rgba(if hovered {
+                                    p.selection
+                                } else {
+                                    p.paper
+                                }))),
+                                text_color: rgba(if hovered { p.accent } else { p.ink }),
+                                border: Border {
+                                    color: rgba(if hovered { p.accent } else { p.border }),
+                                    width: 1.0,
+                                    radius: 6.0.into(),
+                                },
+                                shadow: Shadow {
+                                    color: Color::from_rgba(0.0, 0.0, 0.0, 0.18),
+                                    offset: Vector::new(0.0, 2.0),
+                                    blur_radius: 6.0,
+                                },
+                                ..button::Style::default()
+                            }
+                        })
+                        .on_press(Message::ReplaceImageBlock(pane_id, br.block_idx));
+                    layers = layers.push(pin(replace_btn).x(btn_x).y(btn_y));
+                }
+
+                // 3. Subtle bottom `+` inserter bar sitting cleanly in the gap below the hovered block.
+                if !self.shift_held && br.y + br.height >= 24.0 {
+                    let bar_y = (br.y + br.height - 11.0).max(8.0);
+                    let picker_x = (br.x + (br.width * 0.5 - 155.0).max(0.0)).max(16.0);
+                    let picker_y = bar_y + 20.0;
+                    let plus_pill = button(text("+").size(12.0).color(rgba(p.muted_ink)))
+                        .padding([0, 7])
+                        .style(move |_, status| {
+                            let hovered = matches!(
+                                status,
+                                button::Status::Hovered | button::Status::Pressed
+                            );
+                            button::Style {
+                                background: Some(Background::Color(if hovered {
+                                    rgba(p.selection)
+                                } else {
+                                    rgba(p.paper)
+                                })),
+                                text_color: rgba(if hovered { p.accent } else { p.muted_ink }),
+                                border: Border {
+                                    color: rgba(if hovered { p.accent } else { p.border }),
+                                    width: 1.0,
+                                    radius: 9.0.into(),
+                                },
+                                ..button::Style::default()
+                            }
+                        })
+                        .on_press(Message::OpenInsertPicker(
+                            pane_id,
+                            br.block_idx,
+                            picker_x,
+                            picker_y,
+                        ));
+
+                    let mut subtle_line = rgba(p.border);
+                    subtle_line.a = 0.65;
+                    let line_seg = move || {
+                        container(space::horizontal())
+                            .width(Length::Fill)
+                            .height(Length::Fixed(1.0))
+                            .style(move |_| container::Style {
+                                background: Some(Background::Color(subtle_line)),
+                                ..container::Style::default()
+                            })
+                    };
+                    let insert_bar = row![line_seg(), plus_pill, line_seg()]
+                        .spacing(6)
+                        .width(Length::Fixed(br.width))
+                        .align_y(Alignment::Center);
+                    layers = layers.push(pin(insert_bar).x(br.x).y(bar_y));
+                }
             }
         }
 
@@ -3209,7 +3701,7 @@ impl FolioApp {
             layers = layers.push(pin(opaque(self.view_insert_picker(picker))).x(px).y(py));
         }
 
-        // Floating Block Action Menu (opened by clicking the left gripper without dragging).
+        // Floating Block Action Menu (opened by clicking a left gripper or dragging across blocks).
         if let Some(ref menu) = self.block_menu
             && menu.pane_id == pane_id
         {
@@ -3219,22 +3711,33 @@ impl FolioApp {
                     .height(Length::Fill),
             )
             .on_press(Message::DismissOverlay);
-            let (vp_w, vp_h, current_type) = active_tab_arc
+            let (vp_w, vp_h, selected_count, uniform_type) = active_tab_arc
                 .and_then(|arc| arc.lock().ok())
-                .map_or((1200.0, 800.0, BlockType::Text), |t| {
-                    let bt = t
-                        .doc
-                        .lock()
-                        .ok()
-                        .filter(|d| menu.block_idx < d.block_count())
-                        .map_or(BlockType::Text, |d| d.block(menu.block_idx).data.block_type());
-                    (t.last_viewport_width, t.last_viewport_height, bt)
+                .map_or((1200.0, 800.0, 1usize, Some(BlockType::Text)), |t| {
+                    let indices: Vec<usize> = if t.selected_blocks.is_empty() {
+                        vec![menu.block_idx]
+                    } else {
+                        t.selected_blocks.iter().copied().collect()
+                    };
+                    let count = indices.len().max(1);
+                    let utype = t.doc.lock().ok().and_then(|d| {
+                        let first = indices
+                            .first()
+                            .copied()
+                            .filter(|&i| i < d.block_count())
+                            .map(|i| d.block(i).data.block_type())?;
+                        let all_same = indices
+                            .iter()
+                            .all(|&i| i < d.block_count() && d.block(i).data.block_type() == first);
+                        all_same.then_some(first)
+                    });
+                    (t.last_viewport_width, t.last_viewport_height, count, utype)
                 });
             let px = menu.x.clamp(16.0, (vp_w - 316.0).max(16.0));
-            let py = menu.y.clamp(16.0, (vp_h - 320.0).max(16.0));
+            let py = menu.y.clamp(16.0, (vp_h - 350.0).max(16.0));
             layers = layers.push(dismiss_bg);
             layers = layers.push(
-                pin(opaque(self.view_block_menu(menu, current_type)))
+                pin(opaque(self.view_block_menu(menu, selected_count, uniform_type)))
                     .x(px)
                     .y(py),
             );
@@ -3266,7 +3769,12 @@ impl FolioApp {
             layers = layers.push(self.view_split_drop_overlay(pane_id));
         }
 
-        column![tab_bar, hairline_h(p.border), layers]
+        let clipped_layers = container(layers)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .clip(true);
+
+        column![tab_bar, hairline_h(p.border), clipped_layers]
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
@@ -3324,32 +3832,50 @@ impl FolioApp {
     fn view_block_menu<'a>(
         &'a self,
         menu: &'a BlockMenuState,
-        current_type: BlockType,
+        selected_count: usize,
+        uniform_type: Option<BlockType>,
     ) -> Element<'a, Message> {
         let p = self.theme.palette();
-        let mut col = column![
-            row![
-                action_btn(
-                    "Duplicate",
-                    Message::BlockMenuDuplicate(menu.pane_id, menu.block_idx),
-                    p,
-                ),
-                action_btn(
-                    "Delete",
-                    Message::BlockMenuDelete(menu.pane_id, menu.block_idx),
-                    p,
-                ),
-            ]
-            .spacing(6),
-            hairline_h(p.border),
-            text("Turn into").size(11.0).color(rgba(p.muted_ink)),
-        ]
-        .spacing(6);
+        let mut col = column![].spacing(6);
+        if selected_count > 1 {
+            col = col.push(
+                row![
+                    text(format!("{selected_count} blocks selected"))
+                        .size(11.5)
+                        .color(rgba(p.accent)),
+                    space::horizontal(),
+                    text("Hold Shift to add")
+                        .size(10.0)
+                        .color(rgba(p.muted_ink)),
+                ]
+                .align_y(Alignment::Center),
+            );
+            col = col.push(hairline_h(p.border));
+        }
+
+        col = col
+            .push(
+                row![
+                    action_btn(
+                        "Duplicate",
+                        Message::BlockMenuDuplicate(menu.pane_id, menu.block_idx),
+                        p,
+                    ),
+                    action_btn(
+                        "Delete",
+                        Message::BlockMenuDelete(menu.pane_id, menu.block_idx),
+                        p,
+                    ),
+                ]
+                .spacing(6),
+            )
+            .push(hairline_h(p.border))
+            .push(text("Turn into").size(11.0).color(rgba(p.muted_ink)));
 
         for pair in BlockType::convertible_all().chunks(2) {
             let mut r = row![].spacing(4);
             for &bt in pair {
-                let active = bt == current_type;
+                let active = uniform_type == Some(bt);
                 let badge = container(
                     text(bt.short_badge())
                         .size(10.5)
@@ -3397,6 +3923,14 @@ impl FolioApp {
                 r = r.push(item);
             }
             col = col.push(r);
+        }
+
+        if selected_count == 1 {
+            col = col.push(hairline_h(p.border)).push(
+                text("Hold Shift + click handles to select more")
+                    .size(10.0)
+                    .color(rgba(p.muted_ink)),
+            );
         }
 
         container(col)

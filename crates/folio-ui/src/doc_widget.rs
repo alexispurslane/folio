@@ -6,7 +6,7 @@
 //! auto-scroll, and IME input on the hot path without rebuilding Iced's view tree per keystroke.
 
 use crate::render_list::{
-    DocumentFrameParams, FocusDimmingMode, VisibleBlockRect, block_content_insets,
+    DocumentFrameParams, FocusDimmingMode, VisibleBlockRect, VisibleImageRect, block_content_insets,
     build_document_frame,
 };
 use crate::theme::PaperTheme;
@@ -29,7 +29,7 @@ use iced::keyboard::{self, key::Named};
 use iced::mouse;
 use iced::{Element, Event, Length, Rectangle, Size};
 use iced_wgpu::primitive::Renderer as PrimitiveRenderer;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -55,6 +55,16 @@ pub enum DocumentSignal {
         window_y: f32,
     },
     BlockDragReleased {
+        pane_id: u64,
+    },
+    BlockSelectionMenuRequested {
+        pane_id: u64,
+        anchor_block: usize,
+    },
+    BlockSelectionCleared {
+        pane_id: u64,
+    },
+    ViewportChanged {
         pane_id: u64,
     },
     ContextMenuRequested {
@@ -116,9 +126,14 @@ pub struct LiveTabModel {
     pub canvas_origin_x: f32,
     pub canvas_origin_y: f32,
     pub last_pointer_window_y: f32,
+    pub last_pointer_window_pos: iced::Point,
     pub ime_preedit: Option<String>,
     pub last_caret_rect: Rect,
     pub visible_blocks: Vec<VisibleBlockRect>,
+    pub visible_images: Vec<VisibleImageRect>,
+    pub images_layout_epoch: u64,
+    pub last_drawn_scroll_y: f64,
+    pub selected_blocks: BTreeSet<usize>,
     pub hovered_block: Option<usize>,
     drag_selection: Option<SelectionDragMode>,
     last_click_time: Option<Instant>,
@@ -141,6 +156,7 @@ impl LiveTabModel {
             canvas_origin_x: 0.0,
             canvas_origin_y: 0.0,
             last_pointer_window_y: 0.0,
+            last_pointer_window_pos: iced::Point::ORIGIN,
             ime_preedit: None,
             last_caret_rect: Rect {
                 x: 48.0,
@@ -149,6 +165,10 @@ impl LiveTabModel {
                 height: 28.0,
             },
             visible_blocks: Vec::new(),
+            visible_images: Vec::new(),
+            images_layout_epoch: 0,
+            last_drawn_scroll_y: 0.0,
+            selected_blocks: BTreeSet::new(),
             hovered_block: None,
             drag_selection: None,
             last_click_time: None,
@@ -223,6 +243,7 @@ pub struct SharedRenderServices {
     pub math: Option<MathLayoutEngine>,
     pub atlas: SharedGlyphAtlas,
     pub inline_citation_labels: Mutex<HashMap<String, String>>,
+    pub image_dimensions: Mutex<HashMap<String, (u32, u32)>>,
     pub observed_scale: Arc<AtomicU32>,
 }
 
@@ -314,25 +335,49 @@ where
             }
 
             Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
-                if !cursor.is_over(bounds) {
+                let pointer_in_pane = cursor.is_over(bounds)
+                    || self
+                        .tab
+                        .lock()
+                        .ok()
+                        .is_some_and(|t| bounds.contains(t.last_pointer_window_pos));
+                if !pointer_in_pane {
                     return;
                 }
                 let dy = match *delta {
                     mouse::ScrollDelta::Lines { y, .. } => -f64::from(y) * 54.0,
                     mouse::ScrollDelta::Pixels { y, .. } => -f64::from(y),
                 };
-                let hovered_after = if let Ok(mut tab) = self.tab.lock() {
+                let (hovered_after, needs_viewport_sync) = if let Ok(mut tab) = self.tab.lock() {
                     let doc_arc = Arc::clone(&tab.doc);
+                    let mut sync_images = false;
                     if let Ok(doc) = doc_arc.lock() {
+                        let old_scroll = tab.scroll_y;
                         let max_scroll =
                             (doc.total_height() - f64::from(bounds.height) + 200.0).max(0.0);
                         tab.scroll_y = (tab.scroll_y + dy).clamp(0.0, max_scroll);
+                        let applied_dy = (tab.scroll_y - old_scroll) as f32;
+                        if applied_dy.abs() > 0.01 {
+                            for img in &mut tab.visible_images {
+                                img.y -= applied_dy;
+                            }
+                            for br in &mut tab.visible_blocks {
+                                br.y -= applied_dy;
+                                br.grip_y -= applied_dy;
+                            }
+                            let doc_top = (tab.scroll_y - 48.0).max(0.0);
+                            let vis = doc.visible_blocks(doc_top, f64::from(bounds.height) + 180.0);
+                            let has_vis_image = vis.into_iter().any(|idx| {
+                                matches!(doc.block(idx).data, BlockData::Image { .. })
+                            });
+                            sync_images = !tab.visible_images.is_empty() || has_vis_image;
+                        }
                         shell.request_redraw();
                         shell.capture_event();
                     }
-                    tab.hovered_block.take()
+                    (tab.hovered_block.take(), sync_images)
                 } else {
-                    None
+                    (None, false)
                 };
                 if hovered_after.is_some() {
                     shell.publish((self.on_signal)(DocumentSignal::HoverChanged {
@@ -340,11 +385,17 @@ where
                         hovered: None,
                     }));
                 }
+                if needs_viewport_sync {
+                    shell.publish((self.on_signal)(DocumentSignal::ViewportChanged {
+                        pane_id: self.pane_id,
+                    }));
+                }
             }
 
             Event::Mouse(mouse::Event::CursorMoved { position }) => {
                 if let Ok(mut tab) = self.tab.lock() {
                     tab.last_pointer_window_y = position.y;
+                    tab.last_pointer_window_pos = *position;
                 }
                 if self.block_drag_pending {
                     shell.publish((self.on_signal)(DocumentSignal::BlockDragMoved {
@@ -433,7 +484,12 @@ where
                             pane_id: self.pane_id,
                         }));
                     }
-                    self.handle_left_press(pos.x, pos.y, bounds.width);
+                    let cleared_blocks = self.handle_left_press(pos.x, pos.y, bounds.width);
+                    if cleared_blocks {
+                        shell.publish((self.on_signal)(DocumentSignal::BlockSelectionCleared {
+                            pane_id: self.pane_id,
+                        }));
+                    }
                     shell.request_redraw();
                     shell.capture_event();
                 } else if self.accepts_keyboard
@@ -456,13 +512,24 @@ where
                     shell.capture_event();
                     return;
                 }
+                let mut open_block_menu_anchor: Option<usize> = None;
                 if let Ok(mut tab) = self.tab.lock()
                     && tab.drag_selection.take().is_some()
                 {
-                    if tab.session.mark == Some(tab.session.cursor) {
+                    if !tab.selected_blocks.is_empty() {
+                        open_block_menu_anchor = tab.selected_blocks.iter().next_back().copied();
+                    } else if tab.session.mark == Some(tab.session.cursor) {
                         tab.session.clear_selection();
                     }
                     shell.request_redraw();
+                }
+                if let Some(anchor_block) = open_block_menu_anchor {
+                    shell.publish((self.on_signal)(
+                        DocumentSignal::BlockSelectionMenuRequested {
+                            pane_id: self.pane_id,
+                            anchor_block,
+                        },
+                    ));
                 }
             }
 
@@ -615,6 +682,12 @@ where
             .lock()
             .map(|m| m.clone())
             .unwrap_or_default();
+        let image_dimensions = self
+            .services
+            .image_dimensions
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_default();
 
         let scale_factor = f32::from_bits(self.services.observed_scale.load(Ordering::Relaxed))
             .clamp(0.5, 4.0);
@@ -632,6 +705,8 @@ where
             show_caret: self.accepts_keyboard,
             drop_indicator_y: self.drop_indicator_y,
             dragging_block: self.block_drag_active,
+            selected_blocks: tab.selected_blocks.clone(),
+            image_dimensions,
         };
 
         let prepared = build_document_frame(
@@ -650,6 +725,11 @@ where
         tab.canvas_origin_y = bounds.y;
         tab.last_caret_rect = prepared.caret_viewport_rect;
         tab.visible_blocks = prepared.block_rects;
+        if tab.visible_images != prepared.image_rects {
+            tab.visible_images = prepared.image_rects;
+            tab.images_layout_epoch = tab.images_layout_epoch.wrapping_add(1);
+        }
+        tab.last_drawn_scroll_y = tab.scroll_y;
         if self.typewriter_scroll {
             tab.scroll_y = prepared.target_scroll_y;
         }
@@ -691,23 +771,53 @@ impl<Message> DocumentWidget<Message> {
             .map(|m| m.clone())
             .unwrap_or_default();
 
-        let top_pad = 48.0_f64;
-        let doc_y = (tab.scroll_y + f64::from(local_y) - top_pad).max(0.0);
-        let block_idx = doc.block_at_y(doc_y).min(doc.block_count().saturating_sub(1));
-        let block_top = doc.block_y_offset(block_idx);
+        // Prefer the exact rendered geometry from `tab.visible_blocks` so hit-testing on wrapped
+        // lines 2, 3, 4+ always matches the pixels drawn on screen regardless of HiDPI scale.
+        let total_blocks = doc.block_count();
+        let (block_idx, block_origin_x, block_origin_y, measure) = if let Some(br) = tab
+            .visible_blocks
+            .iter()
+            .find(|br| br.block_idx < total_blocks && local_y >= br.y && local_y < br.y + br.height)
+            .or_else(|| {
+                if let Some(first) = tab.visible_blocks.first()
+                    && first.block_idx == 0
+                    && local_y < first.y
+                {
+                    Some(first)
+                } else if let Some(last) = tab.visible_blocks.last()
+                    && last.block_idx + 1 == total_blocks
+                    && local_y >= last.y + last.height
+                {
+                    Some(last)
+                } else {
+                    None
+                }
+            }) {
+            (br.block_idx, br.x, br.y, br.width)
+        } else {
+            let top_pad = 48.0_f64;
+            let doc_y = (tab.scroll_y + f64::from(local_y) - top_pad).max(0.0);
+            let idx = doc.block_at_y(doc_y).min(total_blocks.saturating_sub(1));
+            let top = (doc.block_y_offset(idx) + top_pad - tab.scroll_y) as f32;
+            let m = self.typo.measure_px.min((viewport_width - 96.0).max(240.0));
+            let mx = ((viewport_width - m) * 0.5).max(48.0);
+            (idx, mx, top, m)
+        };
+
         let block = doc.block(block_idx);
         let data = &block.data;
-        if matches!(data, BlockData::Divider) {
+        if matches!(data, BlockData::Divider | BlockData::Image { .. }) {
             return DocPos::new(block_idx, 0);
         }
 
         let is_active = block_idx == tab.session.cursor.block;
-        let (indent_x, top_inner_y) = block_content_insets(data, is_active);
+        if !is_active && matches!(data, BlockData::Latex { .. } | BlockData::Table { .. }) {
+            return DocPos::new(block_idx, 0);
+        }
 
-        let measure = self.typo.measure_px.min((viewport_width - 96.0).max(240.0));
-        let margin_x = ((viewport_width - measure) * 0.5).max(48.0);
-        let rel_x = (local_x - (margin_x + indent_x)).max(0.0);
-        let rel_y = ((doc_y - block_top) as f32 - top_inner_y).max(0.0);
+        let (indent_x, top_inner_y) = block_content_insets(data, is_active);
+        let rel_x = (local_x - (block_origin_x + indent_x)).max(0.0);
+        let rel_y = (local_y - (block_origin_y + top_inner_y)).max(0.0);
 
         let cursor_in_block = is_active.then_some(tab.session.cursor.offset);
         let proj = project_block_data(data, cursor_in_block, |items| {
@@ -720,14 +830,17 @@ impl<Message> DocumentWidget<Message> {
         doc.clamp_pos(DocPos::new(block_idx, raw_in_block))
     }
 
-    fn handle_left_press(&self, local_x: f32, local_y: f32, viewport_width: f32) {
+    fn handle_left_press(&self, local_x: f32, local_y: f32, viewport_width: f32) -> bool {
         let Ok(mut tab) = self.tab.lock() else {
-            return;
+            return false;
         };
         let doc_arc = Arc::clone(&tab.doc);
         let Ok(mut doc) = doc_arc.lock() else {
-            return;
+            return false;
         };
+
+        let had_block_sel = !tab.selected_blocks.is_empty();
+        tab.selected_blocks.clear();
 
         let prev_block = tab.session.cursor.block;
         let pos = self.hit_test_pos(&doc, &tab, local_x, local_y, viewport_width);
@@ -750,7 +863,15 @@ impl<Message> DocumentWidget<Message> {
         if tab.current_modifiers.shift() {
             tab.session.ensure_shift_mark();
             let anchor = tab.session.mark.unwrap_or(tab.session.cursor);
-            tab.session.cursor = pos;
+            if pos.block != anchor.block {
+                let lo = anchor.block.min(pos.block);
+                let hi = anchor.block.max(pos.block);
+                tab.selected_blocks = (lo..=hi).collect();
+                tab.session.clear_selection();
+                tab.session.cursor = DocPos::new(pos.block, 0);
+            } else {
+                tab.session.cursor = pos;
+            }
             tab.drag_selection = Some(SelectionDragMode::Char(anchor));
         } else {
             match tab.click_streak {
@@ -785,6 +906,7 @@ impl<Message> DocumentWidget<Message> {
         if tab.session.cursor.block != prev_block && prev_block < doc.block_count() {
             doc.commit_transient_edit(prev_block);
         }
+        had_block_sel && tab.selected_blocks.is_empty()
     }
 
     fn handle_drag_move(
@@ -823,43 +945,65 @@ impl<Message> DocumentWidget<Message> {
 
         match mode {
             SelectionDragMode::Char(anchor) => {
-                if pos != anchor {
-                    tab.session.mark = Some(anchor);
-                    tab.session.mark_from_shift = true;
-                    tab.session.cursor = pos;
-                } else {
-                    tab.session.cursor = pos;
+                if pos.block != anchor.block {
+                    // Dragging across block boundaries promotes cleanly to whole-block selection
+                    // so releasing opens the Block Action Menu just like Shift-clicking handles.
+                    let lo = anchor.block.min(pos.block);
+                    let hi = anchor.block.max(pos.block);
+                    tab.selected_blocks = (lo..=hi).collect();
                     tab.session.clear_selection();
+                    tab.session.cursor = DocPos::new(pos.block, 0);
+                } else {
+                    tab.selected_blocks.clear();
+                    if pos != anchor {
+                        tab.session.mark = Some(anchor);
+                        tab.session.mark_from_shift = true;
+                        tab.session.cursor = pos;
+                    } else {
+                        tab.session.cursor = pos;
+                        tab.session.clear_selection();
+                    }
                 }
             }
             SelectionDragMode::Word { block, anchor } => {
-                let text = doc.block_text(pos.block).into_owned();
-                let cur_wr = word_range_at(&text, pos.offset);
-                let anchor_start = DocPos::new(block, anchor.start);
-                let anchor_end = DocPos::new(block, anchor.end);
-                let cur_start = DocPos::new(pos.block, cur_wr.start);
-                let cur_end = DocPos::new(pos.block, cur_wr.end);
-                if cur_end >= anchor_end {
-                    tab.session.mark = Some(anchor_start);
-                    tab.session.cursor = cur_end;
+                if pos.block != block {
+                    let lo = block.min(pos.block);
+                    let hi = block.max(pos.block);
+                    tab.selected_blocks = (lo..=hi).collect();
+                    tab.session.clear_selection();
+                    tab.session.cursor = DocPos::new(pos.block, 0);
                 } else {
-                    tab.session.mark = Some(anchor_end);
-                    tab.session.cursor = cur_start;
+                    tab.selected_blocks.clear();
+                    let text = doc.block_text(pos.block).into_owned();
+                    let cur_wr = word_range_at(&text, pos.offset);
+                    let anchor_start = DocPos::new(block, anchor.start);
+                    let anchor_end = DocPos::new(block, anchor.end);
+                    let cur_start = DocPos::new(pos.block, cur_wr.start);
+                    let cur_end = DocPos::new(pos.block, cur_wr.end);
+                    if cur_end >= anchor_end {
+                        tab.session.mark = Some(anchor_start);
+                        tab.session.cursor = cur_end;
+                    } else {
+                        tab.session.mark = Some(anchor_end);
+                        tab.session.cursor = cur_start;
+                    }
+                    tab.session.mark_from_shift = true;
                 }
-                tab.session.mark_from_shift = true;
             }
             SelectionDragMode::Block { anchor_block } => {
-                let lo = anchor_block.min(pos.block);
-                let hi = anchor_block.max(pos.block);
-                let hi_len = doc.block_text_len(hi);
-                if pos.block >= anchor_block {
-                    tab.session.mark = Some(DocPos::new(lo, 0));
-                    tab.session.cursor = DocPos::new(hi, hi_len);
+                if pos.block != anchor_block {
+                    let lo = anchor_block.min(pos.block);
+                    let hi = anchor_block.max(pos.block);
+                    tab.selected_blocks = (lo..=hi).collect();
+                    tab.session.clear_selection();
+                    tab.session.cursor = DocPos::new(pos.block, 0);
                 } else {
-                    tab.session.mark = Some(DocPos::new(hi, hi_len));
-                    tab.session.cursor = DocPos::new(lo, 0);
+                    tab.selected_blocks.clear();
+                    let hi_len = doc.block_text_len(anchor_block);
+                    tab.session.mark = Some(DocPos::new(anchor_block, 0));
+                    tab.session.cursor = DocPos::new(anchor_block, hi_len);
+                    tab.session.mark_from_shift = true;
                 }
-                tab.session.mark_from_shift = true;
             }
         }
     }
@@ -1115,48 +1259,100 @@ impl<Message> DocumentWidget<Message> {
         }
 
         let mut app_cmd: Option<EditorCommand> = None;
-        match outcome {
-            KeyOutcome::InsertText(ref s) => {
-                tab.session.insert_text(&mut doc, s);
-            }
-            KeyOutcome::PendingPrefix(_) => {}
-            KeyOutcome::Command(EditorCommand::NextLine) => {
-                doc.break_undo_chain();
-                self.move_visual_vertical(&mut doc, &mut tab, 1, false, viewport_width);
-            }
-            KeyOutcome::Command(EditorCommand::PreviousLine) => {
-                doc.break_undo_chain();
-                self.move_visual_vertical(&mut doc, &mut tab, -1, false, viewport_width);
-            }
-            KeyOutcome::Command(EditorCommand::SelectNextLine) => {
-                doc.break_undo_chain();
-                self.move_visual_vertical(&mut doc, &mut tab, 1, true, viewport_width);
-            }
-            KeyOutcome::Command(EditorCommand::SelectPreviousLine) => {
-                doc.break_undo_chain();
-                self.move_visual_vertical(&mut doc, &mut tab, -1, true, viewport_width);
-            }
-            KeyOutcome::Command(EditorCommand::Yank) => {
-                // Sync external OS clipboard changes into the top of the kill ring (Emacs
-                // `interprogram-paste-function` semantics) before yanking.
-                if let Some(clip) = clipboard.read(iced::advanced::clipboard::Kind::Standard)
-                    && !clip.is_empty()
-                    && tab.session.kill_ring.current() != Some(clip.as_str())
-                {
-                    tab.session.kill_ring.push(clip, false, false);
+        let mut cleared_block_sel = false;
+
+        if !tab.selected_blocks.is_empty() {
+            let indices: Vec<usize> = tab.selected_blocks.iter().copied().collect();
+            match outcome {
+                KeyOutcome::Command(
+                    EditorCommand::DeleteBackwardChar | EditorCommand::DeleteForwardChar,
+                ) => {
+                    let cur = tab.session.cursor;
+                    let out = doc.delete_blocks(&indices, cur);
+                    tab.session.cursor = out.new_cursor;
+                    tab.session.clear_selection();
+                    tab.selected_blocks.clear();
+                    cleared_block_sel = true;
                 }
-                let _ = tab.session.execute(&mut doc, EditorCommand::Yank);
+                KeyOutcome::Command(EditorCommand::KeyboardQuit) => {
+                    tab.selected_blocks.clear();
+                    cleared_block_sel = true;
+                }
+                KeyOutcome::Unhandled if matches!(stroke.key, Key::Escape) => {
+                    tab.selected_blocks.clear();
+                    cleared_block_sel = true;
+                }
+                KeyOutcome::Command(EditorCommand::CopyRegion) => {
+                    let md = selected_blocks_to_markdown(&doc, &indices);
+                    tab.session.kill_ring.push(md.clone(), false, false);
+                    clipboard.write(iced::advanced::clipboard::Kind::Standard, md);
+                }
+                KeyOutcome::Command(EditorCommand::KillRegion) => {
+                    let md = selected_blocks_to_markdown(&doc, &indices);
+                    tab.session.kill_ring.push(md.clone(), false, false);
+                    clipboard.write(iced::advanced::clipboard::Kind::Standard, md);
+                    let cur = tab.session.cursor;
+                    let out = doc.delete_blocks(&indices, cur);
+                    tab.session.cursor = out.new_cursor;
+                    tab.session.clear_selection();
+                    tab.selected_blocks.clear();
+                    cleared_block_sel = true;
+                }
+                _ => {}
             }
-            KeyOutcome::Command(cmd) => match tab.session.execute(&mut doc, cmd) {
-                CommandEffect::Handled => {}
-                CommandEffect::CopiedToClipboard(copied) => {
-                    clipboard.write(iced::advanced::clipboard::Kind::Standard, copied);
+        } else {
+            match outcome {
+                KeyOutcome::InsertText(ref s) => {
+                    let cur = doc.clamp_pos(tab.session.cursor);
+                    if matches!(doc.block(cur.block).data, BlockData::Image { .. }) {
+                        // Typing while an Image block is focused creates a Text block right below
+                        // instead of corrupting the image path.
+                        let out = doc.insert_block(cur.block + 1, BlockData::text(s), cur);
+                        tab.session.cursor = DocPos::new(out.new_cursor.block, s.len());
+                        tab.session.clear_selection();
+                    } else {
+                        tab.session.insert_text(&mut doc, s);
+                    }
                 }
-                CommandEffect::AppAction(action) => {
-                    app_cmd = Some(action);
+                KeyOutcome::PendingPrefix(_) => {}
+                KeyOutcome::Command(EditorCommand::NextLine) => {
+                    doc.break_undo_chain();
+                    self.move_visual_vertical(&mut doc, &mut tab, 1, false, viewport_width);
                 }
-            },
-            KeyOutcome::Unhandled => {}
+                KeyOutcome::Command(EditorCommand::PreviousLine) => {
+                    doc.break_undo_chain();
+                    self.move_visual_vertical(&mut doc, &mut tab, -1, false, viewport_width);
+                }
+                KeyOutcome::Command(EditorCommand::SelectNextLine) => {
+                    doc.break_undo_chain();
+                    self.move_visual_vertical(&mut doc, &mut tab, 1, true, viewport_width);
+                }
+                KeyOutcome::Command(EditorCommand::SelectPreviousLine) => {
+                    doc.break_undo_chain();
+                    self.move_visual_vertical(&mut doc, &mut tab, -1, true, viewport_width);
+                }
+                KeyOutcome::Command(EditorCommand::Yank) => {
+                    // Sync external OS clipboard changes into the top of the kill ring (Emacs
+                    // `interprogram-paste-function` semantics) before yanking.
+                    if let Some(clip) = clipboard.read(iced::advanced::clipboard::Kind::Standard)
+                        && !clip.is_empty()
+                        && tab.session.kill_ring.current() != Some(clip.as_str())
+                    {
+                        tab.session.kill_ring.push(clip, false, false);
+                    }
+                    let _ = tab.session.execute(&mut doc, EditorCommand::Yank);
+                }
+                KeyOutcome::Command(cmd) => match tab.session.execute(&mut doc, cmd) {
+                    CommandEffect::Handled => {}
+                    CommandEffect::CopiedToClipboard(copied) => {
+                        clipboard.write(iced::advanced::clipboard::Kind::Standard, copied);
+                    }
+                    CommandEffect::AppAction(action) => {
+                        app_cmd = Some(action);
+                    }
+                },
+                KeyOutcome::Unhandled => {}
+            }
         }
 
         if !self.typewriter_scroll {
@@ -1175,6 +1371,12 @@ impl<Message> DocumentWidget<Message> {
         drop(tab);
 
         shell.request_redraw();
+
+        if cleared_block_sel {
+            shell.publish((self.on_signal)(DocumentSignal::BlockSelectionCleared {
+                pane_id: self.pane_id,
+            }));
+        }
 
         if let Some(command) = app_cmd {
             shell.publish((self.on_signal)(DocumentSignal::AppCommand {
@@ -1224,6 +1426,109 @@ where
     }
 }
 
+/// Positions a passive visual overlay (such as a rendered document image) at exact `(x, y)`
+/// with fixed `(width, height)` WITHOUT shrinking layout limits when it extends past the top
+/// (`y < 0`) or bottom (`y + height > pane_height`) of the pane, while hardware-clipping
+/// drawing strictly inside the parent pane bounds.
+pub struct UnclampedPin<'a, Message, Theme = iced::Theme, Renderer = iced::Renderer> {
+    content: Element<'a, Message, Theme, Renderer>,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+}
+
+impl<'a, Message, Theme, Renderer> UnclampedPin<'a, Message, Theme, Renderer> {
+    pub fn new(
+        content: impl Into<Element<'a, Message, Theme, Renderer>>,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+    ) -> Self {
+        Self {
+            content: content.into(),
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+}
+
+impl<Message, Theme, Renderer> Widget<Message, Theme, Renderer>
+    for UnclampedPin<'_, Message, Theme, Renderer>
+where
+    Renderer: iced::advanced::graphics::core::Renderer,
+{
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size {
+            width: Length::Fill,
+            height: Length::Fill,
+        }
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        let exact = Size::new(self.width.max(1.0), self.height.max(1.0));
+        let child_limits = layout::Limits::new(exact, exact);
+        let child = self
+            .content
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, &child_limits)
+            .move_to(iced::Point::new(self.x, self.y));
+        layout::Node::with_children(limits.max(), vec![child])
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        if let Some(clip) = bounds.intersection(viewport)
+            && let Some(child_layout) = layout.children().next()
+        {
+            renderer.with_layer(clip, |renderer| {
+                self.content.as_widget().draw(
+                    &tree.children[0],
+                    renderer,
+                    theme,
+                    style,
+                    child_layout,
+                    cursor,
+                    &clip,
+                );
+            });
+        }
+    }
+}
+
+impl<'a, Message: 'a, Theme: 'a, Renderer: iced::advanced::graphics::core::Renderer + 'a>
+    From<UnclampedPin<'a, Message, Theme, Renderer>> for Element<'a, Message, Theme, Renderer>
+{
+    fn from(p: UnclampedPin<'a, Message, Theme, Renderer>) -> Self {
+        Self::new(p)
+    }
+}
+
 fn block_typography_for_hit_test(
     data: &BlockData,
     base: &TypographyConfig,
@@ -1249,7 +1554,7 @@ fn block_typography_for_hit_test(
             t.enable_ligatures = false;
             t.measure_px = (measure - 28.0).max(160.0);
         }
-        BlockData::Table { .. } | BlockData::Image { .. } if is_active => {
+        BlockData::Table { .. } if is_active => {
             t.article_font = ArticleFont::IaWriterMono;
             t.font_size_px = (base.font_size_px * 0.84).max(12.0);
             t.alignment = AlignmentMode::RaggedRight;
@@ -1262,6 +1567,17 @@ fn block_typography_for_hit_test(
         }
     }
     t
+}
+
+fn selected_blocks_to_markdown(doc: &DocumentBuffer, indices: &[usize]) -> String {
+    let mut parts = Vec::with_capacity(indices.len());
+    for &idx in indices {
+        if idx < doc.block_count() {
+            let ord = doc.numbered_ordinal(idx);
+            parts.push(doc.block(idx).data.to_markdown(ord));
+        }
+    }
+    parts.join("\n\n")
 }
 
 fn check_trigger(doc: &DocumentBuffer, cursor: DocPos) -> Option<CitationTrigger> {

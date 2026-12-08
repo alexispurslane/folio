@@ -1339,6 +1339,7 @@ dependencies = [
  "folio-typo",
  "iced",
  "iced_wgpu",
+ "image",
  "reqwest",
  "rfd",
  "rusqlite",

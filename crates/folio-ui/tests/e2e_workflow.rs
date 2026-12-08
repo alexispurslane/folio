@@ -18,7 +18,7 @@ use folio_ui::{
     build_document_frame,
 };
 use rusqlite::Connection;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Instant;
 use tempfile::TempDir;
@@ -192,6 +192,8 @@ fn end_to_end_firefox_wal_to_citation_autocomplete_csl_render_and_exports() {
         show_caret: true,
         drop_indicator_y: None,
         dragging_block: None,
+        selected_blocks: BTreeSet::new(),
+        image_dimensions: HashMap::new(),
     };
     let frame = build_document_frame(
         &mut doc,
@@ -405,6 +407,8 @@ fn verifies_200k_word_open_edit_resize_and_50k_bookmark_search_budgets() {
         show_caret: true,
         drop_indicator_y: None,
         dragging_block: None,
+        selected_blocks: BTreeSet::new(),
+        image_dimensions: HashMap::new(),
     };
 
     // Warm the glyph atlas once (standard startup frame), then measure steady-state edits & resize.

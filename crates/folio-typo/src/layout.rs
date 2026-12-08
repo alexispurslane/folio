@@ -204,19 +204,32 @@ impl PositionedParagraph {
             return 0;
         }
 
-        let mut chosen = &self.lines[self.lines.len() - 1];
+        let mut chosen_idx = self.lines.len() - 1;
         if y < self.lines[0].y_top {
-            chosen = &self.lines[0];
+            chosen_idx = 0;
         } else {
-            for line in &self.lines {
+            for (idx, line) in self.lines.iter().enumerate() {
                 if y < line.y_top + line.line_height {
-                    chosen = line;
+                    chosen_idx = idx;
                     break;
                 }
             }
         }
 
-        display_byte_on_line(chosen, x)
+        let chosen = &self.lines[chosen_idx];
+        let byte = display_byte_on_line(chosen, x);
+        // When clicking past the right edge of a wrapped line that ends with a consumed
+        // wrap space, keep the caret at the visual end of that line rather than jumping
+        // onto byte 0 of the next visual line.
+        if chosen_idx + 1 < self.lines.len()
+            && byte == self.lines[chosen_idx + 1].display_byte_range.start
+            && let Some(last_span) = chosen.caret_spans.last()
+            && last_span.display_byte_range.end == byte
+            && last_span.display_byte_range.start < byte
+        {
+            return last_span.display_byte_range.start;
+        }
+        byte
     }
 
     /// Steps one or more visual wrapped lines within this paragraph while preserving `preferred_x`.
@@ -691,10 +704,13 @@ impl ParagraphLayoutEngine {
         let code_family = self.fonts.code_family.clone();
         let no_bundled_faces = self.fonts.faces.is_empty();
 
+        // Always shape in logical pixels (`scale = 1.0`) so line breaking, heights, and
+        // pointer hit-testing remain strictly invariant across 1x/1.5x/2x HiDPI monitors;
+        // `render_list` applies the physical display scale once when rasterizing glyphs.
         let mut builder = self.layout_cx.ranged_builder(
             &mut self.fonts.font_cx,
             text,
-            config.display_scale.max(0.5),
+            1.0,
             false,
         );
 

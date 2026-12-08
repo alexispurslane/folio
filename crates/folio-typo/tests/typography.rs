@@ -338,3 +338,43 @@ fn explicit_newlines_and_empty_lines_produce_distinct_visual_lines() {
     assert!(r2.y > r1.y);
     assert!(r3.y > r2.y);
 }
+
+#[test]
+fn wrapped_line_layout_and_hit_testing_stay_identical_across_hidpi_scales() {
+    let mut engine = ParagraphLayoutEngine::new(FontLibrary::load_default());
+    let text = "Folio is a native block-based Markdown writer for long-form essays and academic manuscripts. Place the cursor on line two, line three, or line four and verify exact hit-testing.";
+
+    let cfg_1x = TypographyConfig {
+        display_scale: 1.0,
+        measure_px: 420.0,
+        ..TypographyConfig::default()
+    };
+    let cfg_15x = TypographyConfig {
+        display_scale: 1.5,
+        ..cfg_1x.clone()
+    };
+    let cfg_2x = TypographyConfig {
+        display_scale: 2.0,
+        ..cfg_1x.clone()
+    };
+
+    let p1 = engine.layout_plain(text, &cfg_1x);
+    let p15 = engine.layout_plain(text, &cfg_15x);
+    let p2 = engine.layout_plain(text, &cfg_2x);
+
+    assert!(p1.lines.len() >= 3, "expected 3+ wrapped lines");
+    assert_eq!(p1.lines.len(), p15.lines.len());
+    assert_eq!(p1.lines.len(), p2.lines.len());
+    assert!((p1.total_height - p2.total_height).abs() < 0.01);
+
+    // Hit-testing every wrapped line (line 1, 2, 3...) must round-trip cleanly at 1x, 1.5x, and 2x.
+    for line in &p2.lines {
+        let mid_byte = (line.display_byte_range.start + line.display_byte_range.end) / 2;
+        let caret = p2.caret_rect_for_display_byte(mid_byte);
+        let hit = p2.display_byte_at_point(caret.x + 1.0, line.y_top + line.line_height * 0.5);
+        assert!(
+            hit.abs_diff(mid_byte) <= 2,
+            "HiDPI hit-test on wrapped line drifted: got {hit}, expected ~{mid_byte}"
+        );
+    }
+}

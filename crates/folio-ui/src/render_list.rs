@@ -12,6 +12,7 @@ use folio_typo::{
     AlignmentMode, ArticleFont, GlyphAtlas, GlyphKey, MathLayout, MathLayoutEngine,
     ParagraphLayoutEngine, PositionedGlyph, RasterMode, Rect, TypographyConfig,
 };
+use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 
 /// GPU instance vertex payload shared by solid rectangles (`kind = 0`), grayscale glyphs
@@ -69,6 +70,17 @@ pub struct VisibleBlockRect {
     pub grip_y: f32,
 }
 
+/// Viewport geometry for one visible image block rendered by Iced's native image widget layer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VisibleImageRect {
+    pub block_idx: usize,
+    pub path: String,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
 /// Parameters controlling how one document viewport frame is rendered.
 #[derive(Debug, Clone)]
 pub struct DocumentFrameParams {
@@ -87,6 +99,11 @@ pub struct DocumentFrameParams {
     pub drop_indicator_y: Option<f32>,
     /// Index of the block currently being dragged via the left gripper (dimmed slightly in place).
     pub dragging_block: Option<usize>,
+    /// Whole blocks selected via Shift-clicking left drag handles or cross-block drag promotion.
+    pub selected_blocks: BTreeSet<usize>,
+    /// Natural `(width, height)` pixel dimensions for loaded image paths so Image blocks lay out
+    /// at exact aspect ratio without raw-text fallback.
+    pub image_dimensions: HashMap<String, (u32, u32)>,
 }
 
 /// Output of `build_document_frame`, ready to submit to `wgpu` and inspect in tests.
@@ -95,6 +112,7 @@ pub struct PreparedDocumentFrame {
     pub quads: Vec<GpuQuad>,
     pub visible_blocks: Range<usize>,
     pub block_rects: Vec<VisibleBlockRect>,
+    pub image_rects: Vec<VisibleImageRect>,
     pub caret_viewport_rect: Rect,
     pub target_scroll_y: f64,
     pub glyph_count: usize,
@@ -109,7 +127,7 @@ pub fn block_content_insets(data: &BlockData, focused: bool) -> (f32, f32) {
         BlockData::Quote { .. } => (18.0, 0.0),
         BlockData::Code { .. } => (14.0, 14.0),
         BlockData::Latex { .. } if focused => (14.0, 14.0),
-        BlockData::Image { .. } | BlockData::Table { .. } if focused => (14.0, 14.0),
+        BlockData::Table { .. } if focused => (14.0, 14.0),
         _ => (0.0, 0.0),
     }
 }
@@ -141,7 +159,7 @@ where
 
     let mut frame_typo = params.typo.clone();
     frame_typo.measure_px = measure;
-    frame_typo.display_scale = scale;
+    frame_typo.display_scale = 1.0;
 
     let mut quads = Vec::with_capacity(2048);
     let mut glyph_count = 0usize;
@@ -170,9 +188,14 @@ where
     }
 
     let doc_top = (effective_scroll - f64::from(top_pad)).max(0.0);
-    let visible = doc.visible_blocks(doc_top, f64::from(params.viewport_height) + 120.0);
+    let visible_seed = doc.visible_blocks(doc_top, f64::from(params.viewport_height) + 180.0);
+    let visible_start = visible_seed.start;
 
-    let selection = session.selection();
+    let selection = if params.selected_blocks.is_empty() {
+        session.selection()
+    } else {
+        None
+    };
     let search_match = session.isearch.as_ref().and_then(|s| s.matched_range.clone());
 
     let mut caret_viewport_rect = Rect {
@@ -181,23 +204,65 @@ where
         width: 2.0,
         height: frame_typo.font_size_px * frame_typo.line_height_mult,
     };
+    let mut caret_visible = false;
 
     let mut measured_updates: Vec<(usize, u64, f32)> = Vec::new();
-    let mut block_rects: Vec<VisibleBlockRect> = Vec::with_capacity(visible.len());
+    let mut block_rects: Vec<VisibleBlockRect> = Vec::with_capacity(visible_seed.len() + 4);
+    let mut image_rects: Vec<VisibleImageRect> = Vec::new();
     let target_scroll_y = effective_scroll;
 
+    let dragging_multi = params
+        .dragging_block
+        .is_some_and(|d| params.selected_blocks.contains(&d));
+
+    // Accumulate exact measured Y across visible blocks on the very same frame so editing a
+    // block never causes a 1-frame vertical bounce on blocks below it.
+    let mut running_y = if visible_start < doc.block_count() {
+        doc.block_y_offset(visible_start) + f64::from(top_pad) - effective_scroll
+    } else {
+        f64::from(top_pad) - effective_scroll
+    };
+    let total_blocks = doc.block_count();
+    let mut block_idx = visible_start;
+
     // 2. Render only the visible typed blocks (`O(visible)` even on 200,000-word files).
-    for block_idx in visible.clone() {
+    while block_idx < total_blocks
+        && (block_idx < visible_seed.end || running_y < f64::from(params.viewport_height) + 80.0)
+    {
         let block_arc = doc.block(block_idx).clone();
         let data = &block_arc.data;
-        let block_y = doc.block_y_offset(block_idx) + f64::from(top_pad) - effective_scroll;
+        let block_y = running_y;
         let block_y_f32 = block_y as f32;
         let is_active = block_idx == active_block;
         let cursor_in_block = is_active.then_some(active_pos.offset);
-        let is_dimmed_block = (params.focus_dimming != FocusDimmingMode::Off && !is_active)
-            || params.dragging_block == Some(block_idx);
+        let is_selected_block = params.selected_blocks.contains(&block_idx);
+        let is_dragged_block = params.dragging_block == Some(block_idx)
+            || (dragging_multi && is_selected_block);
+        let is_dimmed_block =
+            (params.focus_dimming != FocusDimmingMode::Off && !is_active) || is_dragged_block;
+
+        let selected_bg_slot = if is_selected_block {
+            let slot = quads.len();
+            push_rect(
+                &mut quads,
+                &mut rect_count,
+                margin_x - 8.0,
+                block_y_f32 - 3.0,
+                measure + 16.0,
+                0.0,
+                palette.selection,
+                scale,
+            );
+            Some(slot)
+        } else {
+            None
+        };
 
         let (indent_x, top_inner_y) = block_content_insets(data, is_active);
+
+        if is_active && !matches!(data, BlockData::Image { .. }) {
+            caret_visible = true;
+        }
 
         let measured_height = match data {
             BlockData::Divider => {
@@ -391,52 +456,36 @@ where
                 )
             }
 
-            BlockData::Image { alt, path, .. } if !is_active => render_image_card(
-                alt,
-                path,
-                margin_x,
-                block_y_f32,
-                measure,
-                is_dimmed_block,
-                &palette,
-                &frame_typo,
-                params.raster_mode,
-                scale,
-                layout_engine,
-                atlas,
-                &mut quads,
-                &mut rect_count,
-                &mut glyph_count,
-            ),
-
-            BlockData::Image { .. } => {
-                let mut code_typo = frame_typo.clone();
-                code_typo.article_font = ArticleFont::IaWriterMono;
-                code_typo.font_size_px = (frame_typo.font_size_px * 0.86).max(12.0);
-                code_typo.alignment = AlignmentMode::RaggedRight;
-                code_typo.enable_hyphenation = false;
-                code_typo.enable_ligatures = false;
-                code_typo.measure_px = (measure - 28.0).max(160.0);
-                render_framed_editable_block(
-                    data,
-                    "Image",
+            BlockData::Image { alt, path, .. } => {
+                if is_active {
+                    caret_viewport_rect = Rect {
+                        x: margin_x,
+                        y: block_y_f32,
+                        width: 2.0,
+                        height: 24.0,
+                    };
+                }
+                render_image_block(
                     block_idx,
-                    cursor_in_block,
+                    alt,
+                    path,
                     margin_x,
                     block_y_f32,
                     measure,
+                    is_active,
                     is_dimmed_block,
-                    &selection,
-                    &search_match,
+                    is_selected_block,
+                    &params.image_dimensions,
                     &palette,
-                    params,
-                    &code_typo,
+                    &frame_typo,
+                    params.raster_mode,
+                    scale,
                     layout_engine,
                     atlas,
                     &mut quads,
                     &mut rect_count,
                     &mut glyph_count,
-                    &mut caret_viewport_rect,
+                    &mut image_rects,
                 )
             }
 
@@ -450,6 +499,7 @@ where
                     margin_x + indent_x,
                     block_y_f32,
                     is_dimmed_block,
+                    is_selected_block,
                     &selection,
                     &search_match,
                     &palette,
@@ -503,6 +553,7 @@ where
                     margin_x + indent_x,
                     block_y_f32,
                     is_dimmed_block,
+                    is_selected_block,
                     &selection,
                     &search_match,
                     &palette,
@@ -532,6 +583,11 @@ where
                 } else {
                     palette.muted_ink
                 };
+                let marker_bg = if is_selected_block {
+                    palette.selection
+                } else {
+                    palette.paper
+                };
                 if let Some(first_line) = marker_laid.lines.first() {
                     for g in &first_line.glyphs {
                         emit_positioned_glyph(
@@ -539,7 +595,7 @@ where
                             margin_x + 2.0,
                             block_y_f32,
                             marker_fg,
-                            palette.paper,
+                            marker_bg,
                             scale,
                             params.raster_mode,
                             atlas,
@@ -558,6 +614,7 @@ where
                     margin_x + indent_x,
                     block_y_f32,
                     is_dimmed_block,
+                    is_selected_block,
                     &selection,
                     &search_match,
                     &palette,
@@ -583,6 +640,7 @@ where
                 margin_x,
                 block_y_f32,
                 is_dimmed_block,
+                is_selected_block,
                 &selection,
                 &search_match,
                 &palette,
@@ -598,6 +656,16 @@ where
                 &mut caret_viewport_rect,
             ),
         };
+
+        if let Some(slot) = selected_bg_slot {
+            let bg_h = (measured_height - 4.0).max(24.0);
+            quads[slot].pos_size = [
+                ((margin_x - 8.0) * scale).round(),
+                ((block_y_f32 - 3.0) * scale).round(),
+                ((measure + 16.0) * scale).round().max(1.0),
+                (bg_h * scale).round().max(1.0),
+            ];
+        }
 
         let grip_y = match data {
             BlockData::Heading { level, .. } => {
@@ -631,14 +699,18 @@ where
         });
 
         measured_updates.push((block_idx, block_arc.generation, measured_height));
+        running_y += f64::from(measured_height);
+        block_idx += 1;
     }
 
-    // Apply synchronous measured heights back to the Fenwick tree for exact scrollbar stability.
+    let visible = visible_start..block_idx;
+
+    // Apply synchronous measured heights back to the BlockSumTree for exact scrollbar stability.
     for (idx, generation, height) in measured_updates {
         let _ = doc.apply_measured_height(idx, generation, height);
     }
 
-    // 3. Draw horizontal drop-target indicator line when reordering a block via the left gripper.
+    // 3. Draw horizontal drop-target indicator line when reordering blocks via the left gripper.
     if let Some(drop_y) = params.drop_indicator_y {
         push_rect(
             &mut quads,
@@ -662,8 +734,12 @@ where
         );
     }
 
-    // 4. Draw IME preedit underline and crisp vertical caret when the pane owns keyboard focus.
-    if params.show_caret {
+    // 4. Draw IME preedit underline and crisp vertical caret ONLY when the active block and caret
+    // are actually inside the visible viewport and no whole-block selection is active.
+    let caret_in_viewport = caret_visible
+        && caret_viewport_rect.y + caret_viewport_rect.height > 0.0
+        && caret_viewport_rect.y < params.viewport_height;
+    if params.show_caret && caret_in_viewport && params.selected_blocks.is_empty() {
         if let Some(ref preedit) = params.ime_preedit
             && !preedit.is_empty()
         {
@@ -695,6 +771,7 @@ where
         quads,
         visible_blocks: visible,
         block_rects,
+        image_rects,
         caret_viewport_rect,
         target_scroll_y,
         glyph_count,
@@ -710,6 +787,7 @@ fn render_prose_block<F>(
     origin_x: f32,
     origin_y: f32,
     is_dimmed_block: bool,
+    is_selected_block: bool,
     selection: &Option<Range<DocPos>>,
     search_match: &Option<Range<DocPos>>,
     palette: &ThemePalette,
@@ -807,7 +885,7 @@ where
             let in_sel = sel_disp.as_ref().is_some_and(|sr| {
                 g.display_byte_range.start < sr.end && g.display_byte_range.end > sr.start
             });
-            let bg = if in_sel {
+            let bg = if in_sel || is_selected_block {
                 palette.selection
             } else if g.style.code {
                 palette.code_bg
@@ -1146,14 +1224,39 @@ fn render_latex_display(
     }
 }
 
+/// Computes the centered, aspect-preserved display rectangle `(x, y, width, height)` in
+/// viewport logical pixels for an image with natural size `(nat_w, nat_h)`.
+pub fn compute_image_display_rect(
+    margin_x: f32,
+    measure: f32,
+    block_y: f32,
+    nat_w: u32,
+    nat_h: u32,
+) -> (f32, f32, f32, f32) {
+    let max_w = measure;
+    let max_h = 460.0_f32;
+    let fit = (max_w / nat_w.max(1) as f32)
+        .min(max_h / nat_h.max(1) as f32)
+        .min(1.0);
+    let img_w = (nat_w as f32 * fit).max(48.0).round();
+    let img_h = (nat_h as f32 * fit).max(48.0).round();
+    let img_x = (margin_x + ((measure - img_w) * 0.5).max(0.0)).round();
+    let img_y = block_y + 2.0;
+    (img_x, img_y, img_w, img_h)
+}
+
 #[allow(clippy::too_many_arguments)]
-fn render_image_card(
+fn render_image_block(
+    block_idx: usize,
     alt: &str,
     path: &str,
     margin_x: f32,
     block_y: f32,
     measure: f32,
+    is_active: bool,
     is_dimmed_block: bool,
+    is_selected_block: bool,
+    image_dimensions: &HashMap<String, (u32, u32)>,
     palette: &ThemePalette,
     frame_typo: &TypographyConfig,
     raster_mode: RasterMode,
@@ -1163,23 +1266,109 @@ fn render_image_card(
     quads: &mut Vec<GpuQuad>,
     rect_count: &mut usize,
     glyph_count: &mut usize,
+    image_rects: &mut Vec<VisibleImageRect>,
 ) -> f32 {
+    let trimmed_path = path.trim();
+    if !trimmed_path.is_empty()
+        && let Some(&(nat_w, nat_h)) = image_dimensions.get(trimmed_path)
+        && nat_w > 0
+        && nat_h > 0
+    {
+        let (img_x, img_y, img_w, img_h) =
+            compute_image_display_rect(margin_x, measure, block_y, nat_w, nat_h);
+
+        // Subtle frame background and crisp border (accented when focused).
+        let border_col = if is_active || is_selected_block {
+            palette.accent
+        } else {
+            palette.border
+        };
+        let border_w = if is_active || is_selected_block { 2.0 } else { 1.0 };
+        push_rect(
+            quads,
+            rect_count,
+            img_x - border_w,
+            img_y - border_w,
+            img_w + border_w * 2.0,
+            img_h + border_w * 2.0,
+            border_col,
+            scale,
+        );
+        push_rect(
+            quads,
+            rect_count,
+            img_x,
+            img_y,
+            img_w,
+            img_h,
+            palette.code_bg,
+            scale,
+        );
+
+        image_rects.push(VisibleImageRect {
+            block_idx,
+            path: trimmed_path.to_owned(),
+            x: img_x,
+            y: img_y,
+            width: img_w,
+            height: img_h,
+        });
+
+        let caption = alt.trim();
+        if !caption.is_empty() {
+            let mut cap_typo = frame_typo.clone();
+            cap_typo.font_size_px = 12.5;
+            cap_typo.alignment = AlignmentMode::RaggedRight;
+            cap_typo.measure_px = measure;
+            let laid = layout_engine.layout_plain(caption, &cap_typo);
+            let cap_bg = if is_selected_block {
+                palette.selection
+            } else {
+                palette.paper
+            };
+            if let Some(line) = laid.lines.first() {
+                let cx = margin_x + ((measure - line.width) * 0.5).max(0.0);
+                for g in &line.glyphs {
+                    emit_positioned_glyph(
+                        g,
+                        cx,
+                        img_y + img_h + 6.0,
+                        palette.muted_ink,
+                        cap_bg,
+                        scale,
+                        raster_mode,
+                        atlas,
+                        quads,
+                        glyph_count,
+                    );
+                }
+            }
+            return img_h + 40.0;
+        }
+        return img_h + 20.0;
+    }
+
     let h = 68.0_f32;
+    let border_col = if is_active || is_selected_block {
+        palette.accent
+    } else {
+        palette.border
+    };
     push_rect(quads, rect_count, margin_x, block_y, measure, h, palette.code_bg, scale);
-    push_rect(quads, rect_count, margin_x, block_y, measure, 1.0, palette.border, scale);
-    push_rect(quads, rect_count, margin_x, block_y + h - 1.0, measure, 1.0, palette.border, scale);
-    push_rect(quads, rect_count, margin_x, block_y, 1.0, h, palette.border, scale);
-    push_rect(quads, rect_count, margin_x + measure - 1.0, block_y, 1.0, h, palette.border, scale);
+    push_rect(quads, rect_count, margin_x, block_y, measure, 1.0, border_col, scale);
+    push_rect(quads, rect_count, margin_x, block_y + h - 1.0, measure, 1.0, border_col, scale);
+    push_rect(quads, rect_count, margin_x, block_y, 1.0, h, border_col, scale);
+    push_rect(quads, rect_count, margin_x + measure - 1.0, block_y, 1.0, h, border_col, scale);
 
     let title = if alt.trim().is_empty() {
         "Image block"
     } else {
         alt.trim()
     };
-    let subtitle = if path.trim().is_empty() {
-        "Click to set image path: ![Caption](path/to/image.png)"
+    let subtitle = if trimmed_path.is_empty() {
+        "Hover and click Replace image… to pick an image file"
     } else {
-        path.trim()
+        trimmed_path
     };
 
     let mut t_typo = frame_typo.clone();

@@ -1,10 +1,11 @@
-use folio_core::{BlockType, DocPos, DocumentBuffer, EditorSession};
+use folio_core::{BlockData, BlockType, DocPos, DocumentBuffer, EditorSession};
 use folio_typo::{
     FontLibrary, GlyphAtlas, MathLayoutEngine, ParagraphLayoutEngine, RasterMode, TypographyConfig,
 };
 use folio_ui::{
     DOCUMENT_SHADER_WGSL, DocumentFrameParams, FocusDimmingMode, PaperTheme, build_document_frame,
 };
+use std::collections::{BTreeSet, HashMap};
 use std::time::Instant;
 
 #[test]
@@ -48,6 +49,8 @@ fn builds_visible_viewport_frame_on_200000_word_document_without_shaping_offscre
         show_caret: true,
         drop_indicator_y: None,
         dragging_block: None,
+        selected_blocks: BTreeSet::new(),
+        image_dimensions: HashMap::new(),
     };
 
     let t0 = Instant::now();
@@ -109,6 +112,8 @@ fn renders_gfm_tables_display_math_rules_citations_and_lcd_subpixel_quads() {
         show_caret: true,
         drop_indicator_y: Some(120.0),
         dragging_block: None,
+        selected_blocks: BTreeSet::new(),
+        image_dimensions: HashMap::new(),
     };
 
     let frame = build_document_frame(
@@ -157,6 +162,8 @@ fn selection_highlight_expands_continuously_through_spaces_and_across_blocks() {
         show_caret: true,
         drop_indicator_y: None,
         dragging_block: None,
+        selected_blocks: BTreeSet::new(),
+        image_dimensions: HashMap::new(),
     };
 
     let palette = PaperTheme::PaperLight.palette();
@@ -206,4 +213,220 @@ fn selection_highlight_expands_continuously_through_spaces_and_across_blocks() {
         "cross-block selection must emit highlight quads in both blocks, got {}",
         sel_quads.len()
     );
+}
+
+#[test]
+fn caret_hidden_when_active_block_scrolls_off_screen() {
+    let mut md = String::new();
+    for i in 0..40 {
+        md.push_str(&format!("Paragraph {i} with enough words to fill a line cleanly.\n\n"));
+    }
+    let mut doc = DocumentBuffer::from_markdown(&md);
+    let mut session = EditorSession::new();
+    session.cursor = DocPos::new(0, 4);
+
+    let fonts = FontLibrary::load_default();
+    let mut layout = ParagraphLayoutEngine::new(fonts);
+    let mut atlas = GlyphAtlas::new(1024, 1024);
+    let palette = PaperTheme::PaperLight.palette();
+
+    // Scroll far past block 0 so block 0 is completely off-screen above the viewport.
+    let params = DocumentFrameParams {
+        viewport_width: 1000.0,
+        viewport_height: 600.0,
+        scroll_y: doc.block_y_offset(20),
+        scale_factor: 1.0,
+        theme: PaperTheme::PaperLight,
+        typo: TypographyConfig::default(),
+        raster_mode: RasterMode::Grayscale,
+        focus_dimming: FocusDimmingMode::Off,
+        typewriter_scroll: false,
+        ime_preedit: None,
+        show_caret: true,
+        drop_indicator_y: None,
+        dragging_block: None,
+        selected_blocks: BTreeSet::new(),
+        image_dimensions: HashMap::new(),
+    };
+
+    let frame = build_document_frame(
+        &mut doc,
+        &session,
+        &mut layout,
+        None,
+        &mut atlas,
+        &params,
+        |_| None,
+    );
+    assert!(
+        !frame.visible_blocks.contains(&0),
+        "block 0 should be scrolled off-screen"
+    );
+    let caret_quads = frame
+        .quads
+        .iter()
+        .filter(|q| q.kind == 0 && q.fg_color == palette.caret)
+        .count();
+    assert_eq!(
+        caret_quads, 0,
+        "off-screen active block must emit ZERO caret quads"
+    );
+}
+
+#[test]
+fn editing_paragraph_keeps_lower_blocks_stable_without_vertical_bounce() {
+    let mut doc = DocumentBuffer::from_markdown(
+        "First paragraph with enough words to stay on two lines when laid out at the standard measure of six hundred eighty pixels.\n\nSecond paragraph below.",
+    );
+    let mut session = EditorSession::new();
+    session.cursor = DocPos::new(0, 10);
+
+    let fonts = FontLibrary::load_default();
+    let mut layout = ParagraphLayoutEngine::new(fonts);
+    let mut atlas = GlyphAtlas::new(1024, 1024);
+    let params = DocumentFrameParams {
+        viewport_width: 1000.0,
+        viewport_height: 700.0,
+        scroll_y: 0.0,
+        scale_factor: 1.5,
+        theme: PaperTheme::PaperLight,
+        typo: TypographyConfig::default(),
+        raster_mode: RasterMode::Grayscale,
+        focus_dimming: FocusDimmingMode::Off,
+        typewriter_scroll: false,
+        ime_preedit: None,
+        show_caret: true,
+        drop_indicator_y: None,
+        dragging_block: None,
+        selected_blocks: BTreeSet::new(),
+        image_dimensions: HashMap::new(),
+    };
+
+    // Frame 1 converges initial heights.
+    let f1 = build_document_frame(&mut doc, &session, &mut layout, None, &mut atlas, &params, |_| None);
+    let y1_before = f1.block_rects[1].y;
+
+    // Insert one character (does NOT add a line): block 1 must NOT move by even 0.5px on the next frame!
+    session.insert_text(&mut doc, "x");
+    let f2 = build_document_frame(&mut doc, &session, &mut layout, None, &mut atlas, &params, |_| None);
+    let y1_after_char = f2.block_rects[1].y;
+    assert!(
+        (y1_after_char - y1_before).abs() < 0.5,
+        "typing one character must not bounce block below: before={y1_before}, after={y1_after_char}"
+    );
+
+    // Insert enough text to wrap to an additional line: block 1 must move on the VERY SAME frame
+    // (`f3`) and stay at the EXACT same Y on `f4` (no 1-frame lag/bounce).
+    session.insert_text(
+        &mut doc,
+        " adding enough extra prose right here so that the paragraph wraps onto at least one more visual line cleanly",
+    );
+    let f3 = build_document_frame(&mut doc, &session, &mut layout, None, &mut atlas, &params, |_| None);
+    let f4 = build_document_frame(&mut doc, &session, &mut layout, None, &mut atlas, &params, |_| None);
+    assert!(f3.block_rects[1].y > y1_before + 15.0, "block 1 should shift down immediately on wrap");
+    assert!(
+        (f3.block_rects[1].y - f4.block_rects[1].y).abs() < 0.5,
+        "block 1 must already be at its exact final Y on frame 3 without 1-frame bounce: f3={}, f4={}",
+        f3.block_rects[1].y,
+        f4.block_rects[1].y
+    );
+}
+
+#[test]
+fn selected_blocks_render_whole_block_highlights_and_hide_caret() {
+    let mut doc = DocumentBuffer::from_markdown("One\n\nTwo\n\nThree");
+    let session = EditorSession::new();
+    let fonts = FontLibrary::load_default();
+    let mut layout = ParagraphLayoutEngine::new(fonts);
+    let mut atlas = GlyphAtlas::new(1024, 1024);
+    let palette = PaperTheme::PaperLight.palette();
+
+    let params = DocumentFrameParams {
+        viewport_width: 1000.0,
+        viewport_height: 700.0,
+        scroll_y: 0.0,
+        scale_factor: 1.0,
+        theme: PaperTheme::PaperLight,
+        typo: TypographyConfig::default(),
+        raster_mode: RasterMode::Grayscale,
+        focus_dimming: FocusDimmingMode::Off,
+        typewriter_scroll: false,
+        ime_preedit: None,
+        show_caret: true,
+        drop_indicator_y: None,
+        dragging_block: None,
+        selected_blocks: BTreeSet::from([0, 2]),
+        image_dimensions: HashMap::new(),
+    };
+
+    let frame = build_document_frame(&mut doc, &session, &mut layout, None, &mut atlas, &params, |_| None);
+    let sel_quads: Vec<_> = frame
+        .quads
+        .iter()
+        .filter(|q| q.kind == 0 && q.fg_color == palette.selection && q.pos_size[2] > 500.0)
+        .collect();
+    assert_eq!(sel_quads.len(), 2, "expected full-width highlight quads for blocks 0 and 2");
+    let caret_quads = frame
+        .quads
+        .iter()
+        .filter(|q| q.kind == 0 && q.fg_color == palette.caret)
+        .count();
+    assert_eq!(caret_quads, 0, "whole-block selection must hide the inline text caret");
+}
+
+#[test]
+fn image_block_emits_aspect_preserved_rect_even_when_focused() {
+    let mut doc = DocumentBuffer::from_markdown("# Photos");
+    doc.insert_block(
+        1,
+        BlockData::Image {
+            alt: "Diagram".into(),
+            path: "/tmp/example.png".into(),
+            raw_edit: None,
+        },
+        DocPos::ZERO,
+    );
+    let mut session = EditorSession::new();
+    session.cursor = DocPos::new(1, 0); // Focus directly on the Image block.
+
+    let fonts = FontLibrary::load_default();
+    let mut layout = ParagraphLayoutEngine::new(fonts);
+    let mut atlas = GlyphAtlas::new(1024, 1024);
+    let mut dims = HashMap::new();
+    dims.insert("/tmp/example.png".to_owned(), (1600, 800)); // 2:1 aspect ratio
+
+    let params = DocumentFrameParams {
+        viewport_width: 1100.0,
+        viewport_height: 800.0,
+        scroll_y: 0.0,
+        scale_factor: 1.0,
+        theme: PaperTheme::PaperLight,
+        typo: TypographyConfig::default(),
+        raster_mode: RasterMode::Grayscale,
+        focus_dimming: FocusDimmingMode::Off,
+        typewriter_scroll: false,
+        ime_preedit: None,
+        show_caret: true,
+        drop_indicator_y: None,
+        dragging_block: None,
+        selected_blocks: BTreeSet::new(),
+        image_dimensions: dims,
+    };
+
+    let frame = build_document_frame(&mut doc, &session, &mut layout, None, &mut atlas, &params, |_| None);
+    assert_eq!(frame.image_rects.len(), 1, "focused Image block must still render visually");
+    let ir = &frame.image_rects[0];
+    assert_eq!(ir.block_idx, 1);
+    assert_eq!(ir.path, "/tmp/example.png");
+    let aspect = ir.width / ir.height;
+    assert!((aspect - 2.0).abs() < 0.05, "expected 2:1 aspect ratio, got {aspect}");
+    assert!(ir.width <= params.typo.measure_px + 1.0);
+    // Focused Image block must draw its wide accent frame, NOT a narrow blinking text caret.
+    let palette = PaperTheme::PaperLight.palette();
+    let caret_quads = frame
+        .quads
+        .iter()
+        .filter(|q| q.kind == 0 && q.fg_color == palette.caret && q.pos_size[2] <= 4.0)
+        .count();
+    assert_eq!(caret_quads, 0);
 }

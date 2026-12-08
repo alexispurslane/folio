@@ -1419,7 +1419,7 @@ impl DocumentBuffer {
             return self.splice_with_undo(b_idx, 1, text_blocks, pos, DocPos::new(b_idx, 0));
         }
 
-        if matches!(data, BlockData::Divider)
+        if matches!(data, BlockData::Divider | BlockData::Image { .. })
             || matches!(data, BlockData::Code { ref code, .. } if code.len_bytes() == 0)
             || matches!(data, BlockData::Latex { ref tex } if tex.len_bytes() == 0)
         {
@@ -1513,6 +1513,9 @@ impl DocumentBuffer {
         }
         let pos = self.clamp_pos(pos);
         let b_idx = pos.block;
+        if matches!(self.block(b_idx).data, BlockData::Divider | BlockData::Image { .. }) {
+            return self.delete_block(b_idx, pos);
+        }
         let len = self.block_text_len(b_idx);
 
         if pos.offset < len {
@@ -1712,6 +1715,213 @@ impl DocumentBuffer {
         }
     }
 
+    /// Updates an existing `Image` block's file path and caption as one undoable step.
+    pub fn set_image_block(
+        &mut self,
+        block_idx: usize,
+        path: String,
+        alt: String,
+        cursor_before: DocPos,
+    ) -> EditOutcome {
+        if block_idx >= self.block_count() {
+            return EditOutcome {
+                version: self.version,
+                dirty_blocks: 0..0,
+                new_cursor: self.clamp_pos(cursor_before),
+            };
+        }
+        self.splice_with_undo(
+            block_idx,
+            1,
+            vec![BlockData::Image {
+                alt,
+                path,
+                raw_edit: None,
+            }],
+            self.clamp_pos(cursor_before),
+            DocPos::new(block_idx, 0),
+        )
+    }
+
+    /// Converts all blocks in `indices` (contiguous or non-contiguous) to `target` in ONE
+    /// atomic undoable operation.
+    pub fn convert_blocks_type(
+        &mut self,
+        indices: &[usize],
+        target: BlockType,
+        cursor_before: DocPos,
+    ) -> EditOutcome {
+        let sorted = self.normalize_block_indices(indices);
+        if sorted.is_empty() {
+            return EditOutcome {
+                version: self.version,
+                dirty_blocks: 0..0,
+                new_cursor: self.clamp_pos(cursor_before),
+            };
+        }
+        let first = sorted[0];
+        let last = sorted[sorted.len() - 1];
+        let selected: HashSet<usize> = sorted.iter().copied().collect();
+        let replacement: Vec<BlockData> = (first..=last)
+            .map(|i| {
+                let d = &self.block(i).data;
+                if selected.contains(&i) {
+                    d.converted_to(target)
+                } else {
+                    d.clone()
+                }
+            })
+            .collect();
+        self.splice_with_undo(
+            first,
+            last - first + 1,
+            replacement,
+            self.clamp_pos(cursor_before),
+            DocPos::new(first, 0),
+        )
+    }
+
+    /// Deletes all blocks in `indices` (contiguous or non-contiguous) in ONE atomic undoable step.
+    pub fn delete_blocks(&mut self, indices: &[usize], cursor_before: DocPos) -> EditOutcome {
+        let sorted = self.normalize_block_indices(indices);
+        if sorted.is_empty() {
+            return EditOutcome {
+                version: self.version,
+                dirty_blocks: 0..0,
+                new_cursor: self.clamp_pos(cursor_before),
+            };
+        }
+        let cursor_before = self.clamp_pos(cursor_before);
+        if sorted.len() >= self.block_count() {
+            return self.splice_with_undo(
+                0,
+                self.block_count(),
+                vec![BlockData::Text { text: Rope::new() }],
+                cursor_before,
+                DocPos::ZERO,
+            );
+        }
+        let first = sorted[0];
+        let last = sorted[sorted.len() - 1];
+        let selected: HashSet<usize> = sorted.iter().copied().collect();
+        let kept: Vec<BlockData> = (first..=last)
+            .filter(|i| !selected.contains(i))
+            .map(|i| self.block(i).data.clone())
+            .collect();
+        let next_count = self.block_count() - sorted.len();
+        let next_b = first.min(next_count.saturating_sub(1));
+        self.splice_with_undo(
+            first,
+            last - first + 1,
+            kept,
+            cursor_before,
+            DocPos::new(next_b, 0),
+        )
+    }
+
+    /// Duplicates all blocks in `indices`, inserting the copies right after the last selected
+    /// block in ONE atomic undoable step.
+    pub fn duplicate_blocks(&mut self, indices: &[usize], cursor_before: DocPos) -> EditOutcome {
+        let sorted = self.normalize_block_indices(indices);
+        if sorted.is_empty() {
+            return EditOutcome {
+                version: self.version,
+                dirty_blocks: 0..0,
+                new_cursor: self.clamp_pos(cursor_before),
+            };
+        }
+        let insert_at = sorted[sorted.len() - 1] + 1;
+        let copies: Vec<BlockData> = sorted
+            .iter()
+            .map(|&i| self.block(i).data.clone())
+            .collect();
+        self.splice_with_undo(
+            insert_at,
+            0,
+            copies,
+            self.clamp_pos(cursor_before),
+            DocPos::new(insert_at, 0),
+        )
+    }
+
+    /// Moves a group of selected blocks `indices` to gap index `target_gap` (`0..=block_count()`)
+    /// preserving their relative order, in ONE atomic undoable step.
+    pub fn move_blocks(
+        &mut self,
+        indices: &[usize],
+        target_gap: usize,
+        cursor_before: DocPos,
+    ) -> EditOutcome {
+        let sorted = self.normalize_block_indices(indices);
+        let len = self.block_count();
+        if sorted.is_empty() || len <= 1 {
+            return EditOutcome {
+                version: self.version,
+                dirty_blocks: 0..0,
+                new_cursor: self.clamp_pos(cursor_before),
+            };
+        }
+        let gap = target_gap.min(len);
+        if sorted.len() == 1 {
+            let from = sorted[0];
+            if gap == from || gap == from + 1 {
+                return EditOutcome {
+                    version: self.version,
+                    dirty_blocks: 0..0,
+                    new_cursor: self.clamp_pos(cursor_before),
+                };
+            }
+            let target = if gap > from + 1 { gap - 1 } else { gap };
+            return self.move_block(from, target, cursor_before);
+        }
+
+        let selected: HashSet<usize> = sorted.iter().copied().collect();
+        let min_span = sorted[0].min(gap);
+        let max_span_excl = (sorted[sorted.len() - 1] + 1).max(gap).min(len);
+        if min_span >= max_span_excl {
+            return EditOutcome {
+                version: self.version,
+                dirty_blocks: 0..0,
+                new_cursor: self.clamp_pos(cursor_before),
+            };
+        }
+
+        let mut moved_items = Vec::with_capacity(sorted.len());
+        let mut before_gap = Vec::new();
+        let mut after_gap = Vec::new();
+        for i in min_span..max_span_excl {
+            let d = self.block(i).data.clone();
+            if selected.contains(&i) {
+                moved_items.push(d);
+            } else if i < gap {
+                before_gap.push(d);
+            } else {
+                after_gap.push(d);
+            }
+        }
+        let new_first = min_span + before_gap.len();
+        let mut rebuilt = Vec::with_capacity(max_span_excl - min_span);
+        rebuilt.extend(before_gap);
+        rebuilt.extend(moved_items);
+        rebuilt.extend(after_gap);
+
+        self.splice_with_undo(
+            min_span,
+            max_span_excl - min_span,
+            rebuilt,
+            self.clamp_pos(cursor_before),
+            DocPos::new(new_first, 0),
+        )
+    }
+
+    fn normalize_block_indices(&self, indices: &[usize]) -> Vec<usize> {
+        let len = self.block_count();
+        let mut sorted: Vec<usize> = indices.iter().copied().filter(|&i| i < len).collect();
+        sorted.sort_unstable();
+        sorted.dedup();
+        sorted
+    }
+
     pub fn break_undo_chain(&mut self) {
         self.undo_cursor = None;
         self.redo_indices.clear();
@@ -1857,8 +2067,10 @@ impl DocumentBuffer {
                     Some(d) => (b.word_count as isize + d).max(0) as usize,
                     None => b.data.count_words(),
                 };
-                let est = b.data.estimate_height_px();
-                b.height_state = HeightState::Estimated(est);
+                // Keep the previous measured height as the initial estimate while marking
+                // the block stale so lower blocks never bounce down/up on a keystroke frame.
+                let prev_h = b.height().max(16.0);
+                b.height_state = HeightState::Estimated(prev_h);
                 b.generation = next_gen;
                 rem
             })

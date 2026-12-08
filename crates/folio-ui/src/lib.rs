@@ -9,10 +9,12 @@ pub mod workspace;
 
 pub use app::{FolioApp, run};
 
-pub use doc_widget::{DocumentSignal, DocumentWidget, LiveTabModel, SharedRenderServices};
+pub use doc_widget::{
+    DocumentSignal, DocumentWidget, LiveTabModel, SharedRenderServices, UnclampedPin,
+};
 pub use render_list::{
     DocumentFrameParams, FocusDimmingMode, GpuQuad, PreparedDocumentFrame, VisibleBlockRect,
-    build_document_frame,
+    VisibleImageRect, build_document_frame, compute_image_display_rect,
 };
 pub use theme::{PaperTheme, ThemePalette};
 pub use wgpu_doc::{DOCUMENT_SHADER_WGSL, DocumentPipeline, DocumentPrimitive, SharedGlyphAtlas};
