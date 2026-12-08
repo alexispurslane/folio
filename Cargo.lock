@@ -1318,6 +1318,8 @@ dependencies = [
  "iced_wgpu",
  "reqwest",
  "rfd",
+ "rusqlite",
+ "tempfile",
  "tokio",
 ]
 

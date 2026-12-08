@@ -1,6 +1,6 @@
 ---
 id: fol-kkg3
-status: open
+status: closed
 deps: []
 links: []
 created: 2026-12-08T17:17:08Z

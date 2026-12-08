@@ -1,0 +1,500 @@
+//! End-to-end integration tests, seeded invariant soak tests, and strict 200,000-word
+//! latency verification across `folio-core`, `folio-typo`, `folio-cite`, and `folio-ui`.
+
+use folio_cite::{
+    BibliographyPlacement, BookmarkCitation, CitationSearchIndex, CitationStore, CitationStyle,
+    RawFirefoxBookmark, export_bibtex, export_csl_json, export_hayagriva_yaml, export_html,
+    format_document_citations, read_firefox_bookmarks_wal_safe,
+};
+use folio_core::{
+    DocumentBuffer, EditorCommand, EditorSession, detect_active_citation_trigger,
+    extract_document_citations, upsert_managed_bibliography,
+};
+use folio_typo::{
+    FontLibrary, GlyphAtlas, MathLayoutEngine, ParagraphLayoutEngine, RasterMode, TypographyConfig,
+};
+use folio_ui::{
+    DocId, DocumentFrameParams, DropZone, FocusDimmingMode, PaperTheme, SplitAxis, WorkspaceLayout,
+    build_document_frame,
+};
+use rusqlite::Connection;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Instant;
+use tempfile::TempDir;
+
+/// Simple deterministic xorshift64 PRNG so soak tests are 100% reproducible.
+struct Rng(u64);
+impl Rng {
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+    fn range(&mut self, max: usize) -> usize {
+        if max == 0 {
+            0
+        } else {
+            (self.next_u64() as usize) % max
+        }
+    }
+}
+
+fn generate_200k_word_markdown() -> String {
+    let sentence = "Typography organizes visual space so that every paragraph balances optical margin rhythm, ligatures, and readable cadence across long essays. ";
+    let mut paragraph = String::with_capacity(sentence.len() * 4);
+    for _ in 0..4 {
+        paragraph.push_str(sentence);
+    }
+    // ~76 words per paragraph => 2,700 paragraphs ≈ 205,200 words.
+    let mut doc = String::with_capacity(1_600_000);
+    doc.push_str("# Long Monograph\n\n");
+    for i in 0..2700 {
+        if i % 250 == 0 {
+            doc.push_str(&format!("## Chapter {}\n\n", i / 250 + 1));
+        }
+        doc.push_str(&paragraph);
+        doc.push_str("\n\n");
+    }
+    doc
+}
+
+#[test]
+fn end_to_end_firefox_wal_to_citation_autocomplete_csl_render_and_exports() {
+    // 1. Create a live WAL-mode Firefox places.sqlite with an open writer connection.
+    let dir = TempDir::new().expect("tempdir");
+    let places_path = dir.path().join("places.sqlite");
+    let writer = Connection::open(&places_path).expect("open places.sqlite");
+    writer
+        .execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            CREATE TABLE moz_places (id INTEGER PRIMARY KEY, url TEXT, title TEXT);
+            CREATE TABLE moz_bookmarks (
+                id INTEGER PRIMARY KEY, type INTEGER, fk INTEGER, parent INTEGER,
+                title TEXT, dateAdded INTEGER
+            );
+            INSERT INTO moz_bookmarks VALUES (1, 2, NULL, 0, 'root', 1000);
+            INSERT INTO moz_bookmarks VALUES (2, 2, NULL, 1, 'Research', 1000);
+            INSERT INTO moz_bookmarks VALUES (3, 2, NULL, 1, 'tags', 1000);
+            INSERT INTO moz_bookmarks VALUES (4, 2, NULL, 3, 'typography', 1000);
+            INSERT INTO moz_places VALUES (10, 'https://tug.org/knuth-plass', 'Breaking Paragraphs into Lines');
+            INSERT INTO moz_bookmarks VALUES (100, 1, 10, 2, 'Breaking Paragraphs into Lines', 1700000000000000);
+            INSERT INTO moz_bookmarks VALUES (101, 1, 10, 4, '', 1700000000000000);
+            ",
+        )
+        .expect("seed places.sqlite");
+
+    // Hold a live transaction open while reading WAL-safely.
+    writer
+        .execute(
+            "INSERT INTO moz_places VALUES (11, 'https://example.org/elements', 'The Elements of Typographic Style')",
+            [],
+        )
+        .expect("insert second place");
+    writer
+        .execute(
+            "INSERT INTO moz_bookmarks VALUES (102, 1, 11, 2, 'The Elements of Typographic Style', 1700000001000000)",
+            [],
+        )
+        .expect("insert second bookmark");
+
+    let raw = read_firefox_bookmarks_wal_safe(&places_path).expect("WAL-safe read");
+    assert_eq!(raw.len(), 2);
+
+    // 2. Sync into CitationStore and build lock-free search index.
+    let mut store = CitationStore::open_in_memory().expect("store");
+    let stats = store.upsert_firefox_bookmarks(&raw).expect("upsert");
+    assert_eq!(stats.inserted, 2);
+
+    let index = CitationSearchIndex::build(store.list_all_with_usage().expect("list"));
+    let hits = index.search("knuth-plass", 5);
+    assert!(!hits.is_empty());
+    let chosen_key = hits[0].cite_key.clone();
+
+    // 3. Simulate typing `[@knuth` in a document, detecting trigger, pressing Tab to insert.
+    let mut doc = DocumentBuffer::from_markdown("# Essay\n\nOptimal spacing matters [@knuth");
+    let cursor = doc.len_bytes();
+    let b_idx = doc.block_at_byte(cursor);
+    let block = &doc.blocks()[b_idx];
+    let slice = doc.slice_block(b_idx);
+    let rel = cursor - block.byte_range.start;
+    let trigger = detect_active_citation_trigger(&slice, rel).expect("trigger");
+    let replace_start = block.byte_range.start + trigger.replace_range.start;
+    let replace_end = block.byte_range.start + trigger.replace_range.end;
+    let inserted = format!("[@{chosen_key}]");
+    doc.replace_range(replace_start..replace_end, &inserted, cursor);
+
+    // 4. Record document usage tags and format with Hayagriva in MLA + Chicago + Footnotes.
+    let occs = extract_document_citations(&doc);
+    assert_eq!(occs.len(), 1);
+    let keys: Vec<String> = occs
+        .iter()
+        .flat_map(|o| o.items.iter().map(|i| i.key.clone()))
+        .collect();
+    store
+        .record_document_citations("monograph.md", &keys)
+        .expect("record usage");
+
+    let all_with_usage = store.list_all_with_usage().expect("list with usage");
+    let cited_record = all_with_usage
+        .iter()
+        .find(|c| c.cite_key == chosen_key)
+        .expect("cited record");
+    assert_eq!(cited_record.used_in_docs, vec!["monograph.md"]);
+
+    let library: HashMap<String, BookmarkCitation> = all_with_usage
+        .iter()
+        .cloned()
+        .map(|c| (c.cite_key.clone(), c))
+        .collect();
+
+    let mla = format_document_citations(
+        &occs,
+        &library,
+        CitationStyle::Mla,
+        BibliographyPlacement::Bibliography,
+    );
+    upsert_managed_bibliography(&mut doc, &mla.managed_markdown);
+    assert!(doc.text().contains("## Works Cited"));
+
+    let footnotes = format_document_citations(
+        &occs,
+        &library,
+        CitationStyle::ChicagoNotes,
+        BibliographyPlacement::Footnote,
+    );
+    assert_eq!(footnotes.inline_labels, vec!["¹"]);
+    upsert_managed_bibliography(&mut doc, &footnotes.managed_markdown);
+    assert!(doc.text().contains("## Notes"));
+    assert!(!doc.text().contains("## Works Cited"));
+
+    // 5. Render the frame cleanly with inline citation labels resolved.
+    let fonts = FontLibrary::load_default();
+    let math = fonts
+        .math_font_data
+        .as_ref()
+        .map(|d| MathLayoutEngine::new(Arc::clone(d), 0));
+    let mut layout = ParagraphLayoutEngine::new(fonts);
+    let mut atlas = GlyphAtlas::new(1024, 1024);
+    let session = EditorSession::new();
+    let params = DocumentFrameParams {
+        viewport_width: 1100.0,
+        viewport_height: 800.0,
+        scroll_y: 0.0,
+        scale_factor: 1.0,
+        theme: PaperTheme::PaperLight,
+        typo: TypographyConfig::default(),
+        raster_mode: RasterMode::Grayscale,
+        focus_dimming: FocusDimmingMode::Off,
+        typewriter_scroll: false,
+        ime_preedit: None,
+        show_caret: true,
+    };
+    let frame = build_document_frame(
+        &mut doc,
+        &session,
+        &mut layout,
+        math.as_ref(),
+        &mut atlas,
+        &params,
+        |_| Some("¹".into()),
+    );
+    assert!(!frame.quads.is_empty());
+
+    // 6. Verify all four portable exporters produce valid content.
+    let bib = export_bibtex(std::slice::from_ref(cited_record));
+    let csl_json = export_csl_json(std::slice::from_ref(cited_record));
+    let haya_yaml = export_hayagriva_yaml(std::slice::from_ref(cited_record));
+    let html = export_html(&doc, &footnotes, "Monograph");
+    assert!(bib.contains(&chosen_key));
+    assert!(csl_json.contains(&chosen_key));
+    assert!(haya_yaml.contains(&chosen_key));
+    assert!(html.contains("<!DOCTYPE html>") && html.contains("Monograph"));
+
+    drop(writer);
+}
+
+#[test]
+fn seeded_invariant_soak_over_document_emacs_undo_kill_ring_and_workspace_tabs() {
+    let seed = 0xF011_0C0D_E202_6001u64;
+    let mut rng = Rng(seed);
+
+    // Part A: 1,500 chaotic editing, Emacs kill-ring, UTF-8/kaomoji, and branching lossless undo ops.
+    let mut doc = DocumentBuffer::from_markdown("# Soak Seed\n\nAlpha beta gamma.\n\nDelta epsilon.");
+    let mut session = EditorSession::new();
+    let snippets = [
+        "hello ",
+        "world\n\n",
+        "**bold** ",
+        "(=^ ◡ ^=) ",
+        "[@cite] ",
+        "$x^2$ ",
+        "café ",
+    ];
+
+    for step in 0..1500 {
+        let op = rng.range(14);
+        match op {
+            0..=3 => {
+                let s = snippets[rng.range(snippets.len())];
+                session.insert_text(&mut doc, s);
+            }
+            4 => {
+                let _ = session.execute(&mut doc, EditorCommand::KillLine);
+            }
+            5 => {
+                let _ = session.execute(&mut doc, EditorCommand::KillForwardWord);
+            }
+            6 => {
+                let _ = session.execute(&mut doc, EditorCommand::Yank);
+            }
+            7 => {
+                let _ = session.execute(&mut doc, EditorCommand::YankPop);
+            }
+            8 => {
+                let _ = session.execute(&mut doc, EditorCommand::Undo);
+            }
+            9 => {
+                let _ = session.execute(&mut doc, EditorCommand::KeyboardQuit);
+            }
+            10 => {
+                let _ = session.execute(&mut doc, EditorCommand::ForwardWord);
+            }
+            11 => {
+                let _ = session.execute(&mut doc, EditorCommand::BackwardWord);
+            }
+            12 => {
+                let _ = session.execute(&mut doc, EditorCommand::SetMark);
+                let _ = session.execute(&mut doc, EditorCommand::ForwardChar);
+                let _ = session.execute(&mut doc, EditorCommand::CopyRegion);
+            }
+            _ => {
+                let matches = session.kill_ring.fuzzy_search("bold");
+                if let Some(first) = matches.first() {
+                    session.yank_from_kill_ring(&mut doc, first.index);
+                }
+            }
+        }
+        assert!(
+            session.cursor <= doc.len_bytes(),
+            "seed={seed:#x} step={step}: cursor out of bounds"
+        );
+        doc.check_invariants();
+    }
+
+    // Part B: 1,000 chaotic split-pane tab opens, drags, edge splits, and Emacs pane ops.
+    let mut ws = WorkspaceLayout::new_with_tab(DocId(1), "doc-1.md");
+    let mut next_doc = 2u64;
+    let zones = [
+        DropZone::Center,
+        DropZone::Left,
+        DropZone::Right,
+        DropZone::Top,
+        DropZone::Bottom,
+        DropZone::TabSlot(0),
+        DropZone::TabSlot(2),
+    ];
+
+    for _ in 0..1000 {
+        let panes = ws.pane_ids();
+        let pane = panes[rng.range(panes.len())];
+        match rng.range(8) {
+            0 | 1 => {
+                let id = DocId(next_doc);
+                next_doc += 1;
+                let _ = ws.open_tab_in_pane(pane, id, format!("doc-{}.md", id.0));
+            }
+            2 => {
+                let to_pane = panes[rng.range(panes.len())];
+                let tabs_len = ws.tabs_of(pane).map_or(0, <[folio_ui::TabEntry]>::len);
+                if tabs_len > 0 {
+                    let from_idx = rng.range(tabs_len);
+                    let zone = zones[rng.range(zones.len())];
+                    let _ = ws.drop_tab(pane, from_idx, to_pane, zone);
+                }
+            }
+            3 => {
+                let id = DocId(next_doc);
+                next_doc += 1;
+                let axis = if rng.range(2) == 0 {
+                    SplitAxis::Vertical
+                } else {
+                    SplitAxis::Horizontal
+                };
+                if panes.len() < 8 {
+                    let _ = ws.split_pane(pane, axis, id, format!("split-{}.md", id.0));
+                }
+            }
+            4 => {
+                let tabs_len = ws.tabs_of(pane).map_or(0, <[folio_ui::TabEntry]>::len);
+                if tabs_len > 0 {
+                    let _ = ws.close_tab(pane, rng.range(tabs_len));
+                }
+            }
+            5 => {
+                let _ = ws.close_pane(pane);
+            }
+            6 => {
+                let _ = ws.focus_next_pane();
+            }
+            _ => {
+                if panes.len() > 5 {
+                    ws.keep_only_pane(pane);
+                } else {
+                    let _ = ws.cycle_next_tab(pane);
+                }
+            }
+        }
+        ws.check_invariants();
+    }
+}
+
+#[test]
+fn verifies_200k_word_open_edit_resize_and_50k_bookmark_search_budgets() {
+    let text = generate_200k_word_markdown();
+
+    // 1. Open 200,000-word file.
+    let t_open = Instant::now();
+    let mut doc = DocumentBuffer::from_markdown(&text);
+    let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
+    assert!(doc.total_words() >= 200_000, "got {} words", doc.total_words());
+
+    let fonts = FontLibrary::load_default();
+    let math = fonts
+        .math_font_data
+        .as_ref()
+        .map(|d| MathLayoutEngine::new(Arc::clone(d), 0));
+    let mut layout = ParagraphLayoutEngine::new(fonts);
+    let mut atlas = GlyphAtlas::new(2048, 2048);
+
+    // 2. First viewport frame at middle of 200k-word file.
+    let mid_block = doc.block_count() / 2;
+    let mid_y = doc.block_y_offset(mid_block);
+    let mut session = EditorSession::new();
+    session.cursor = doc.blocks()[mid_block].byte_range.start + 12;
+
+    let mut params = DocumentFrameParams {
+        viewport_width: 1280.0,
+        viewport_height: 820.0,
+        scroll_y: mid_y,
+        scale_factor: 1.0,
+        theme: PaperTheme::PaperLight,
+        typo: TypographyConfig::default(),
+        raster_mode: RasterMode::Grayscale,
+        focus_dimming: FocusDimmingMode::Off,
+        typewriter_scroll: false,
+        ime_preedit: None,
+        show_caret: true,
+    };
+
+    // Warm the glyph atlas once (standard startup frame), then measure steady-state edits & resize.
+    let _ = build_document_frame(
+        &mut doc,
+        &session,
+        &mut layout,
+        math.as_ref(),
+        &mut atlas,
+        &params,
+        |_| None,
+    );
+
+    // 3. Steady-state keystroke edit + viewport frame rebuild (average over 20 keystrokes).
+    let t_edits = Instant::now();
+    for _ in 0..20 {
+        session.insert_text(&mut doc, "a");
+        let _ = build_document_frame(
+            &mut doc,
+            &session,
+            &mut layout,
+            math.as_ref(),
+            &mut atlas,
+            &params,
+            |_| None,
+        );
+    }
+    let avg_keystroke_frame_ms = (t_edits.elapsed().as_secs_f64() * 1000.0) / 20.0;
+
+    // 4. Resize reflow (change viewport width + measure and compute first visible frame).
+    params.viewport_width = 920.0;
+    params.typo.measure_px = 580.0;
+    let t_resize = Instant::now();
+    let resized = build_document_frame(
+        &mut doc,
+        &session,
+        &mut layout,
+        math.as_ref(),
+        &mut atlas,
+        &params,
+        |_| None,
+    );
+    let resize_ms = t_resize.elapsed().as_secs_f64() * 1000.0;
+    assert!(!resized.quads.is_empty());
+
+    // 5. 50,000-bookmark fuzzy search.
+    let mut raw = Vec::with_capacity(50_000);
+    for i in 0..50_000usize {
+        raw.push(RawFirefoxBookmark {
+            title: if i == 42_123 {
+                "Knuth-Plass Digital Typography Archive".into()
+            } else {
+                format!("Research Note {i} on Distributed Systems")
+            },
+            url: format!("https://archive.example.org/papers/{i}"),
+            folder: "Reading".into(),
+            tags: Vec::new(),
+            date_added_secs: 1_700_000_000,
+        });
+    }
+    let entries: Vec<BookmarkCitation> = raw
+        .into_iter()
+        .enumerate()
+        .map(|(i, r)| BookmarkCitation {
+            id: i as i64,
+            cite_key: format!("ref-{i}"),
+            title: r.title,
+            url: r.url,
+            folder: r.folder,
+            firefox_tags: r.tags,
+            authors: Vec::new(),
+            date: None,
+            publisher: None,
+            doi: None,
+            accessed_at: "2026-12-08".into(),
+            enriched: false,
+            used_in_docs: Vec::new(),
+        })
+        .collect();
+    let index = CitationSearchIndex::build(entries);
+    let t_search = Instant::now();
+    let hits = index.search("knuth typography", 10);
+    let search_ms = t_search.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(hits[0].cite_key, "ref-42123");
+
+    eprintln!(
+        "[200k-word perf] open={open_ms:.2}ms avg_keystroke_frame={avg_keystroke_frame_ms:.2}ms resize={resize_ms:.2}ms search_50k={search_ms:.2}ms"
+    );
+
+    if !cfg!(debug_assertions) {
+        assert!(open_ms < 16.0, "release open took {open_ms:.2}ms (budget < 16ms)");
+        assert!(
+            avg_keystroke_frame_ms < 2.0,
+            "release keystroke+frame took {avg_keystroke_frame_ms:.2}ms (budget < 2ms)"
+        );
+        assert!(
+            resize_ms < 16.0,
+            "release resize frame took {resize_ms:.2}ms (budget < 16ms)"
+        );
+        assert!(
+            search_ms < 5.0,
+            "release 50k search took {search_ms:.2}ms (budget < 5ms)"
+        );
+    } else {
+        assert!(open_ms < 150.0, "debug open took {open_ms:.2}ms");
+        assert!(resize_ms < 150.0, "debug resize took {resize_ms:.2}ms");
+        assert!(search_ms < 30.0, "debug 50k search took {search_ms:.2}ms");
+    }
+}

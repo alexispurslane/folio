@@ -20,3 +20,7 @@ iced_wgpu = "0.14"
 reqwest.workspace = true
 rfd.workspace = true
 tokio.workspace = true
+
+[dev-dependencies]
+rusqlite.workspace = true
+tempfile.workspace = true
