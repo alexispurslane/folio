@@ -1,0 +1,208 @@
+//! Bundled font discovery and registry for iA Writer Quattro/Duospace/Mono, Inter,
+//! and STIX Two Text/Math.
+
+use fontique::{Blob, Collection, CollectionOptions, SourceCache};
+use parley::FontContext;
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// Built-in prose font families available in Folio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ArticleFont {
+    #[default]
+    IaWriterQuattro,
+    IaWriterDuospace,
+    IaWriterMono,
+    StixTwoText,
+}
+
+impl ArticleFont {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::IaWriterQuattro => "iA Writer Quattro",
+            Self::IaWriterDuospace => "iA Writer Duospace",
+            Self::IaWriterMono => "iA Writer Mono",
+            Self::StixTwoText => "STIX Two Text",
+        }
+    }
+
+    pub fn all() -> [Self; 4] {
+        [
+            Self::IaWriterQuattro,
+            Self::IaWriterDuospace,
+            Self::IaWriterMono,
+            Self::StixTwoText,
+        ]
+    }
+}
+
+/// Raw bytes and family name for one registered font file.
+#[derive(Debug, Clone)]
+pub struct LoadedFontFace {
+    pub family_name: String,
+    pub path: PathBuf,
+    pub data: Arc<Vec<u8>>,
+}
+
+/// Manages bundled iA Writer, Inter, and STIX Two fonts registered into Parley's `FontContext`.
+#[derive(Clone)]
+pub struct FontLibrary {
+    pub font_cx: FontContext,
+    pub faces: Vec<LoadedFontFace>,
+    pub family_by_preset: HashMap<ArticleFont, String>,
+    pub ui_family: String,
+    pub code_family: String,
+    pub math_font_data: Option<Arc<Vec<u8>>>,
+}
+
+impl FontLibrary {
+    /// Loads bundled fonts from `font_dir` (or falls back to system fonts) and registers
+    /// them into a `FontContext`.
+    pub fn load_from_dir(font_dir: Option<&Path>) -> Self {
+        let mut font_files = Vec::new();
+        if let Some(dir) = font_dir {
+            collect_font_files(dir, &mut font_files);
+        }
+        font_files.sort();
+
+        let use_system = font_files.is_empty();
+        let mut collection = Collection::new(CollectionOptions {
+            shared: false,
+            system_fonts: use_system,
+        });
+
+        let mut faces = Vec::new();
+        let mut family_by_preset: HashMap<ArticleFont, String> = HashMap::new();
+        let mut ui_family = String::from("Inter");
+        let mut code_family = String::from("iA Writer Mono");
+        let mut math_font_data: Option<Arc<Vec<u8>>> = None;
+
+        for path in font_files {
+            // Prefer static QuattroS and variable/regular fonts; skip duplicates if already loaded.
+            let file_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+
+            // Skip static/variable duplicate collisions by loading OTF + TTF cleanly, preferring
+            // STIXTwoMath-Regular.otf for math and iA Writer Quattro S/V for prose.
+            let Ok(bytes) = fs::read(&path) else {
+                continue;
+            };
+            let data = Arc::new(bytes);
+
+            if file_name.contains("stixtwomath") && (math_font_data.is_none() || file_name.ends_with(".otf")) {
+                math_font_data = Some(Arc::clone(&data));
+            }
+
+            // Skip Inter.ttc when InterVariable is present to keep registration fast.
+            if file_name == "inter.ttc" {
+                continue;
+            }
+            // Skip duplicate STIXTwoText .ttf when .otf is already loaded.
+            if file_name.starts_with("stixtwotext") && file_name.ends_with(".ttf") {
+                continue;
+            }
+
+            let arc_dyn: Arc<dyn AsRef<[u8]> + Send + Sync> = data.clone();
+            let blob = Blob::new(arc_dyn);
+            let registered = collection.register_fonts(blob, None);
+            for (family_id, _infos) in registered {
+                if let Some(name) = collection.family_name(family_id).map(str::to_owned) {
+                    let lower = name.to_ascii_lowercase();
+                    if lower.contains("quattro") {
+                        // Prefer Quattro S (static weights) or Quattro V.
+                        family_by_preset
+                            .entry(ArticleFont::IaWriterQuattro)
+                            .and_modify(|cur| {
+                                if lower.contains("quattro s") {
+                                    *cur = name.clone();
+                                }
+                            })
+                            .or_insert_with(|| name.clone());
+                    } else if lower.contains("duo") {
+                        family_by_preset
+                            .entry(ArticleFont::IaWriterDuospace)
+                            .or_insert_with(|| name.clone());
+                    } else if lower.contains("ia writer mono") || lower.contains("iawritermono") {
+                        family_by_preset
+                            .entry(ArticleFont::IaWriterMono)
+                            .or_insert_with(|| name.clone());
+                        code_family = name.clone();
+                    } else if lower.contains("stix two text") {
+                        family_by_preset
+                            .entry(ArticleFont::StixTwoText)
+                            .or_insert_with(|| name.clone());
+                    } else if lower.contains("inter") {
+                        ui_family = name.clone();
+                    }
+
+                    faces.push(LoadedFontFace {
+                        family_name: name,
+                        path: path.clone(),
+                        data: Arc::clone(&data),
+                    });
+                }
+            }
+        }
+
+        let font_cx = FontContext {
+            collection,
+            source_cache: SourceCache::default(),
+        };
+
+        Self {
+            font_cx,
+            faces,
+            family_by_preset,
+            ui_family,
+            code_family,
+            math_font_data,
+        }
+    }
+
+    /// Loads fonts using `FOLIO_FONT_DIR` if present, falling back to system fonts.
+    pub fn load_default() -> Self {
+        let dir = std::env::var_os("FOLIO_FONT_DIR").map(PathBuf::from);
+        Self::load_from_dir(dir.as_deref())
+    }
+
+    pub fn family_name(&self, preset: ArticleFont) -> &str {
+        self.family_by_preset
+            .get(&preset)
+            .map(String::as_str)
+            .unwrap_or("sans-serif")
+    }
+
+    /// Returns the raw font file bytes for the UI font (`Inter`), if loaded from `FOLIO_FONT_DIR`.
+    pub fn ui_font_bytes(&self) -> Option<Arc<Vec<u8>>> {
+        self.faces
+            .iter()
+            .find(|f| f.family_name.eq_ignore_ascii_case(&self.ui_family))
+            .map(|f| Arc::clone(&f.data))
+    }
+}
+
+fn collect_font_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        // Follow symlinks (Nix symlinkJoin creates symlinked subdirectories).
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if meta.is_dir() {
+            collect_font_files(&path, out);
+        } else if meta.is_file()
+            && let Some(ext) = path.extension().and_then(|e| e.to_str())
+            && matches!(ext.to_ascii_lowercase().as_str(), "otf" | "ttf" | "ttc")
+        {
+            out.push(path);
+        }
+    }
+}

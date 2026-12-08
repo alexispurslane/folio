@@ -1,6 +1,6 @@
 ---
 id: fol-ho8w
-status: open
+status: closed
 deps: [fol-zq45]
 links: []
 created: 2026-12-08T17:17:09Z

@@ -1,0 +1,290 @@
+use folio_core::{DocumentBuffer, parse_block, project_block};
+use folio_typo::{
+    AlignmentMode, ArticleFont, FontLibrary, HeightConvergenceWorker, KpItem,
+    ParagraphLayoutEngine, TypographyConfig, break_lines_greedy, break_lines_knuth_plass,
+    hyphenate_word_en_us, optical_protrusion_factors,
+};
+use std::time::{Duration, Instant};
+
+#[test]
+fn loads_bundled_ia_writer_inter_and_stix_two_math_fonts() {
+    let lib = FontLibrary::load_default();
+    assert!(!lib.faces.is_empty(), "expected bundled fonts from FOLIO_FONT_DIR");
+    assert!(
+        lib.family_name(ArticleFont::IaWriterQuattro).to_lowercase().contains("quattro"),
+        "got {}",
+        lib.family_name(ArticleFont::IaWriterQuattro)
+    );
+    assert!(
+        lib.family_name(ArticleFont::IaWriterDuospace).to_lowercase().contains("duo"),
+        "got {}",
+        lib.family_name(ArticleFont::IaWriterDuospace)
+    );
+    assert!(
+        lib.family_name(ArticleFont::IaWriterMono).to_lowercase().contains("mono"),
+        "got {}",
+        lib.family_name(ArticleFont::IaWriterMono)
+    );
+    assert!(
+        lib.ui_family.to_lowercase().contains("inter"),
+        "got {}",
+        lib.ui_family
+    );
+    assert!(lib.math_font_data.is_some(), "expected STIX Two Math font bytes");
+}
+
+#[test]
+fn liang_hyphenation_splits_long_english_words_at_valid_syllable_boundaries() {
+    let breaks = hyphenate_word_en_us("typography");
+    assert!(!breaks.is_empty(), "expected hyphenation points in typography");
+    // Verify each break falls on a valid UTF-8 boundary inside the word.
+    for &b in &breaks {
+        assert!(b > 0 && b < "typography".len());
+        assert!("typography".is_char_boundary(b));
+    }
+
+    // Short words do not get hyphenated.
+    assert!(hyphenate_word_en_us("book").is_empty());
+}
+
+#[test]
+fn knuth_plass_beats_greedy_on_uneven_prose_and_inserts_discretionary_hyphens() {
+    // Classic tight-measure prose where greedy packs line 1 tightly and leaves a huge gap on line 2,
+    // whereas Knuth-Plass balances spacing globally across lines.
+    let words = [
+        ("In", 18.0),
+        ("the", 24.0),
+        ("olden", 42.0),
+        ("days", 36.0),
+        ("extraordinarily", 120.0),
+        ("fine", 28.0),
+        ("books", 44.0),
+        ("were", 36.0),
+        ("set", 24.0),
+        ("by", 20.0),
+        ("hand.", 44.0),
+    ];
+
+    let mut items: Vec<KpItem<&str>> = Vec::new();
+    for (i, &(w, width)) in words.iter().enumerate() {
+        if i > 0 {
+            items.push(KpItem::Glue {
+                width: 6.0,
+                stretch: 3.0,
+                shrink: 2.0,
+            });
+        }
+        if w == "extraordinarily" {
+            // Allow hyphenation extra-ordi-narily
+            items.push(KpItem::Box {
+                width: 40.0,
+                left_protrusion: 0.0,
+                right_protrusion: 0.0,
+                payload: "extra",
+            });
+            items.push(KpItem::Penalty {
+                width: 6.0,
+                penalty: 50.0,
+                flagged: true,
+            });
+            items.push(KpItem::Box {
+                width: 34.0,
+                left_protrusion: 0.0,
+                right_protrusion: 0.0,
+                payload: "ordi",
+            });
+            items.push(KpItem::Penalty {
+                width: 6.0,
+                penalty: 50.0,
+                flagged: true,
+            });
+            items.push(KpItem::Box {
+                width: 46.0,
+                left_protrusion: 0.0,
+                right_protrusion: 0.0,
+                payload: "narily",
+            });
+        } else {
+            items.push(KpItem::Box {
+                width,
+                left_protrusion: 0.0,
+                right_protrusion: 0.0,
+                payload: w,
+            });
+        }
+    }
+
+    let line_width = 186.0;
+    let kp = break_lines_knuth_plass(&items, line_width, AlignmentMode::Justified);
+    let greedy = break_lines_greedy(&items, line_width);
+
+    assert!(!kp.is_empty());
+    let kp_demerits: f32 = kp.iter().map(|l| l.demerits).sum();
+    let greedy_demerits: f32 = greedy.iter().map(|l| l.demerits).sum();
+    assert!(
+        kp_demerits <= greedy_demerits,
+        "Knuth-Plass demerits ({kp_demerits}) should not exceed greedy ({greedy_demerits})"
+    );
+    // Verify at least one hyphenation opportunity was used cleanly on this tight measure.
+    assert!(kp.iter().any(|l| l.ends_with_hyphen));
+}
+
+#[test]
+fn optical_margin_alignment_hangs_opening_quotes_left_and_punctuation_right() {
+    let (l_quote, _) = optical_protrusion_factors('“');
+    let (_, r_period) = optical_protrusion_factors('.');
+    let (_, r_hyphen) = optical_protrusion_factors('-');
+    let (l_a, r_a) = optical_protrusion_factors('A');
+
+    assert!(l_quote > 0.0);
+    assert!(r_period > 0.0);
+    assert!(r_hyphen > 0.0);
+    assert_eq!((l_a, r_a), (0.0, 0.0));
+}
+
+#[test]
+fn harfrust_shapes_opentype_ligatures_when_enabled_and_separates_when_disabled() {
+    let mut engine = ParagraphLayoutEngine::new(FontLibrary::load_default());
+
+    // STIX Two Text has classic 'fi' / 'fl' / 'ffi' OpenType ligatures (liga).
+    let with_lig = TypographyConfig {
+        article_font: ArticleFont::StixTwoText,
+        enable_ligatures: true,
+        ..TypographyConfig::default()
+    };
+    let without_lig = TypographyConfig {
+        article_font: ArticleFont::StixTwoText,
+        enable_ligatures: false,
+        ..TypographyConfig::default()
+    };
+
+    let shaped_on = engine.layout_plain("fine flower difficult waffle office", &with_lig);
+    let shaped_off = engine.layout_plain("fine flower difficult waffle office", &without_lig);
+
+    let gids_on: Vec<u32> = shaped_on
+        .lines
+        .iter()
+        .flat_map(|l| l.glyphs.iter().map(|g| g.glyph_id))
+        .collect();
+    let gids_off: Vec<u32> = shaped_off
+        .lines
+        .iter()
+        .flat_map(|l| l.glyphs.iter().map(|g| g.glyph_id))
+        .collect();
+    // STIX Two Text substitutes contextual ligature/alternate glyphs (calt/liga) for fi/fl/ffi/ffl
+    // when OpenType ligatures are enabled vs raw f/i/l glyph IDs when disabled.
+    assert_ne!(
+        gids_on, gids_off,
+        "expected OpenType ligatures/contextual alternates to alter shaped glyph IDs"
+    );
+    assert_eq!(gids_on.len(), gids_off.len());
+    // Specifically verify the 'fi' pair at the start of "fine" changed glyph IDs.
+    assert_ne!(&gids_on[0..2], &gids_off[0..2]);
+}
+
+#[test]
+fn paragraph_caret_rect_and_point_hit_test_round_trip_across_wrapped_lines() {
+    let mut engine = ParagraphLayoutEngine::new(FontLibrary::load_default());
+    let cfg = TypographyConfig {
+        article_font: ArticleFont::IaWriterQuattro,
+        measure_px: 260.0,
+        ..TypographyConfig::default()
+    };
+
+    let raw = "Good **typography** invites the reader to stay inside the essay for hours without visual fatigue.";
+    let parsed = parse_block(raw);
+    let proj = project_block(raw, &parsed, None, |_| None);
+    let para = engine.layout_projection(&proj, &cfg);
+
+    assert!(para.lines.len() >= 2, "expected multi-line wrap at 260px");
+    assert!(para.total_height > 40.0);
+
+    // Check caret position at a mid-paragraph word ("reader") and hit-test back.
+    let target = proj.display_text.find("reader").unwrap();
+    let caret = para.caret_rect_for_display_byte(target);
+    assert!(caret.height > 10.0);
+    let hit = para.display_byte_at_point(caret.x + 1.0, caret.y + caret.height * 0.5);
+    assert!(
+        hit.abs_diff(target) <= 2,
+        "hit-test {hit} drifted too far from target {target}"
+    );
+}
+
+#[test]
+fn background_height_convergence_measures_blocks_asynchronously() {
+    let mut doc = DocumentBuffer::from_markdown(
+        "Paragraph one.\n\nParagraph two with more prose to wrap.\n\nParagraph three.",
+    );
+    let snap = doc.snapshot();
+    let worker = HeightConvergenceWorker::spawn();
+    worker.submit(snap, TypographyConfig::default());
+
+    let mut received = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while received.len() < 3 && Instant::now() < deadline {
+        if let Some(m) = worker.recv_timeout(Duration::from_millis(500)) {
+            received.push(m);
+        }
+    }
+
+    assert_eq!(received.len(), 3, "expected all 3 blocks measured");
+    for m in received {
+        assert!(m.height_px > 10.0);
+        assert!(doc.apply_measured_height(m.block_idx, m.generation, m.height_px));
+    }
+    doc.check_invariants();
+}
+
+#[test]
+fn viewport_shaping_of_200000_word_document_meets_latency_budgets() {
+    let sentence = "Typography shapes how a reader moves through a long essay without noticing the craft behind the page. ";
+    let mut para = String::with_capacity(600);
+    for _ in 0..5 {
+        para.push_str(sentence);
+    }
+    para.push_str("\n\n");
+
+    let mut huge = String::with_capacity(para.len() * 2500);
+    for _ in 0..2500 {
+        huge.push_str(&para);
+    }
+
+    let doc = DocumentBuffer::from_markdown(&huge);
+    let mut engine = ParagraphLayoutEngine::new(FontLibrary::load_default());
+    let cfg = TypographyConfig::default();
+
+    // Warm up one call so font tables and hyphenation dict are loaded (steady-state interactive cost).
+    let _ = engine.layout_plain("warmup", &cfg);
+
+    // Shape 12 visible paragraphs (~1 full viewport).
+    let visible = doc.visible_blocks(doc.total_height() * 0.5, 900.0);
+    let t_vis = Instant::now();
+    for idx in visible.clone() {
+        let slice = doc.slice_block(idx);
+        let parsed = parse_block(&slice);
+        let proj = project_block(&slice, &parsed, None, |_| None);
+        let laid = engine.layout_projection(&proj, &cfg);
+        assert!(laid.total_height > 0.0);
+    }
+    let vis_ms = t_vis.elapsed().as_secs_f64() * 1000.0;
+
+    // Shape 1 edited paragraph (single keystroke cost).
+    let t_key = Instant::now();
+    let slice = doc.slice_block(1250);
+    let parsed = parse_block(&slice);
+    let proj = project_block(&slice, &parsed, Some(15), |_| None);
+    let _ = engine.layout_projection(&proj, &cfg);
+    let key_ms = t_key.elapsed().as_secs_f64() * 1000.0;
+
+    let key_budget = if cfg!(debug_assertions) { 8.0 } else { 2.0 };
+    let vis_budget = if cfg!(debug_assertions) { 60.0 } else { 16.0 };
+    assert!(
+        key_ms < key_budget,
+        "1-paragraph keystroke shape took {key_ms:.2} ms (budget < {key_budget:.1} ms)"
+    );
+    assert!(
+        vis_ms < vis_budget,
+        "viewport ({} blocks) shape took {vis_ms:.2} ms (budget < {vis_budget:.1} ms)",
+        visible.len()
+    );
+}
