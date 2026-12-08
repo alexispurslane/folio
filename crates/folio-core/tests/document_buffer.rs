@@ -184,10 +184,43 @@ fn undo_and_redo_restore_exact_text_cursor_and_invariants_including_utf8_charact
     assert_eq!(r1.new_cursor, after_first);
     doc.check_invariants();
 
-    // A new edit after undo clears the redo stack.
+    // Emacs lossless undo model: a new edit after undo never destroys earlier states.
+    // Continuing to undo past the new branch walks back through the inverse edits to recover them.
     doc.insert(doc.len_bytes(), "!");
-    assert!(doc.redo().is_none());
     assert_eq!(doc.text(), "Café naïve — fi!");
+    doc.check_invariants();
+
+    // Undo "!" -> back to "Café naïve — fi".
+    doc.undo().expect("undo '!'");
+    assert_eq!(doc.text(), "Café naïve — fi");
+    // Next undo undoes the prior undo of "naïve — fi", walking back cleanly without data loss.
+    doc.undo().expect("undo prior undo step 1");
+    assert_eq!(doc.text(), "Café ");
+    // Next undo recovers the "Second paragraph." branch that would have been lost in linear redo!
+    // (Trace: log has [+naïve, +Second, -Second, -naïve, +naïve_redo, +!]; walking backward from +!
+    // undoes +!, then undoes +naïve_redo -> "Café ", then undoes -naïve -> "Café naïve — fi",
+    // then undoes -Second -> "Café naïve — fi\n\nSecond paragraph."!)
+    doc.undo().expect("recover 'Café naïve — fi' from lossless log");
+    assert_eq!(doc.text(), "Café naïve — fi");
+    doc.undo().expect("recover 'Second paragraph.' branch from lossless log");
+    assert_eq!(doc.text(), "Café naïve — fi\n\nSecond paragraph.");
+    doc.check_invariants();
+}
+
+#[test]
+fn breaking_undo_chain_reverses_undo_direction_like_emacs_ctrl_g() {
+    let mut doc = DocumentBuffer::from_markdown("start");
+    doc.insert(5, " middle");
+    doc.insert(12, " end");
+    assert_eq!(doc.text(), "start middle end");
+
+    doc.undo().expect("undo end");
+    assert_eq!(doc.text(), "start middle");
+
+    // Breaking the undo chain (Emacs C-g / cursor move) makes the next undo reverse direction.
+    doc.break_undo_chain();
+    doc.undo().expect("reverse undo restores end");
+    assert_eq!(doc.text(), "start middle end");
     doc.check_invariants();
 }
 

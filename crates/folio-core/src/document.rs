@@ -214,7 +214,7 @@ impl BlockHeightTree {
 }
 
 /// Authoritative document stock owning the persistent rope, block index, height tree,
-/// and undo/redo history.
+/// and lossless Emacs append-only undo log.
 #[derive(Debug, Clone)]
 pub struct DocumentBuffer {
     rope: Rope,
@@ -223,8 +223,15 @@ pub struct DocumentBuffer {
     blocks: Vec<BlockSpan>,
     height_tree: BlockHeightTree,
     total_words: usize,
-    undo_stack: Vec<EditRecord>,
-    redo_stack: Vec<EditRecord>,
+    /// Append-only Emacs undo log: every edit and every undo inverse is pushed here
+    /// so branching edits after undo never destroy earlier document states.
+    undo_log: Vec<EditRecord>,
+    /// Active cursor walking backward through `undo_log` during consecutive undo steps.
+    /// Reset to `None` whenever a non-undo command or new edit breaks the undo chain.
+    undo_cursor: Option<usize>,
+    /// Indices into `undo_log` of inverse entries appended during the active undo chain,
+    /// allowing explicit CUA `redo()` without ever truncating `undo_log`.
+    redo_indices: Vec<usize>,
     cached_snapshot_blocks: Option<Arc<[BlockSpan]>>,
 }
 
@@ -244,8 +251,9 @@ impl DocumentBuffer {
             blocks,
             height_tree,
             total_words,
-            undo_stack: Vec::new(),
-            redo_stack: Vec::new(),
+            undo_log: Vec::new(),
+            undo_cursor: None,
+            redo_indices: Vec::new(),
             cached_snapshot_blocks: None,
         }
     }
@@ -362,32 +370,66 @@ impl DocumentBuffer {
 
         let outcome = self.apply_raw_replace(byte_range.clone(), replacement, cursor_after);
 
-        self.undo_stack.push(EditRecord {
+        self.undo_log.push(EditRecord {
             byte_start: byte_range.start,
             removed,
             inserted: replacement.to_owned(),
             cursor_before: cursor_before.min(len),
             cursor_after,
         });
-        self.redo_stack.clear();
+        self.undo_cursor = None;
+        self.redo_indices.clear();
         outcome
     }
 
-    /// Undoes the most recent edit, restoring text, cursor position, and block invariants.
+    /// Breaks any active Emacs undo chain so the next `undo()` reverses direction from the log tip.
+    pub fn break_undo_chain(&mut self) {
+        self.undo_cursor = None;
+        self.redo_indices.clear();
+    }
+
+    /// Undoes one step along the lossless Emacs undo log, appending the inverse edit to
+    /// `undo_log` so no prior state is ever lost across branching edits.
     pub fn undo(&mut self) -> Option<EditOutcome> {
-        let rec = self.undo_stack.pop()?;
+        let cur = self.undo_cursor.unwrap_or(self.undo_log.len());
+        if cur == 0 {
+            return None;
+        }
+        let target_idx = cur - 1;
+        let rec = self.undo_log[target_idx].clone();
         let end = rec.byte_start + rec.inserted.len();
         let outcome = self.apply_raw_replace(rec.byte_start..end, &rec.removed, rec.cursor_before);
-        self.redo_stack.push(rec);
+
+        let inverse_idx = self.undo_log.len();
+        self.undo_log.push(EditRecord {
+            byte_start: rec.byte_start,
+            removed: rec.inserted,
+            inserted: rec.removed,
+            cursor_before: rec.cursor_after,
+            cursor_after: rec.cursor_before,
+        });
+        self.undo_cursor = Some(target_idx);
+        self.redo_indices.push(inverse_idx);
         Some(outcome)
     }
 
-    /// Redoes the most recently undone edit.
+    /// Re-applies the most recent undo in the current chain while preserving the lossless log.
     pub fn redo(&mut self) -> Option<EditOutcome> {
-        let rec = self.redo_stack.pop()?;
-        let end = rec.byte_start + rec.removed.len();
-        let outcome = self.apply_raw_replace(rec.byte_start..end, &rec.inserted, rec.cursor_after);
-        self.undo_stack.push(rec);
+        let inv_idx = self.redo_indices.pop()?;
+        let inv = self.undo_log[inv_idx].clone();
+        let end = inv.byte_start + inv.inserted.len();
+        let outcome = self.apply_raw_replace(inv.byte_start..end, &inv.removed, inv.cursor_before);
+
+        self.undo_log.push(EditRecord {
+            byte_start: inv.byte_start,
+            removed: inv.inserted,
+            inserted: inv.removed,
+            cursor_before: inv.cursor_after,
+            cursor_after: inv.cursor_before,
+        });
+        if let Some(cur) = self.undo_cursor {
+            self.undo_cursor = Some((cur + 1).min(self.undo_log.len()));
+        }
         Some(outcome)
     }
 

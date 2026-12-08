@@ -10,7 +10,7 @@ pub use document::{
 };
 pub use emacs::{
     CommandEffect, EditorCommand, EditorSession, ISearchState, Key, KeyOutcome, KeyPrefix,
-    KeyStroke, KeymapDispatcher, KeymapMode, KillRing, Modifiers,
+    KeyStroke, KeymapDispatcher, KeymapMode, KillRing, KillRingMatch, Modifiers,
 };
 pub use markdown::{
     BIBLIOGRAPHY_END, BIBLIOGRAPHY_START, BlockKind, CitationOccurrence, CitationToken,

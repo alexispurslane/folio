@@ -173,3 +173,56 @@ fn incremental_search_finds_next_match_and_ctrl_g_restores_origin() {
 
     ed.check_invariants(&doc);
 }
+
+#[test]
+fn kill_ring_supports_push_pop_bidirectional_rotate_and_fuzzy_search() {
+    let mut doc = DocumentBuffer::from_markdown("alpha\nbeta typography\ngamma citations");
+    let mut ed = EditorSession::new();
+
+    // Kill three distinct lines into the ring (breaking consecutive kills between them).
+    ed.execute(&mut doc, EditorCommand::KillLine);
+    ed.execute(&mut doc, EditorCommand::ForwardChar);
+    ed.execute(&mut doc, EditorCommand::KillLine);
+    ed.execute(&mut doc, EditorCommand::ForwardChar);
+    ed.execute(&mut doc, EditorCommand::KillLine);
+
+    assert_eq!(ed.kill_ring.len(), 3);
+    assert_eq!(ed.kill_ring.current(), Some("gamma citations"));
+
+    // Bidirectional rotation: forward (+1) and backward (-1).
+    assert_eq!(ed.kill_ring.rotate(1), Some("beta typography"));
+    assert_eq!(ed.kill_ring.rotate(1), Some("alpha"));
+    assert_eq!(ed.kill_ring.rotate(-1), Some("beta typography"));
+    assert_eq!(ed.kill_ring.rotate(-1), Some("gamma citations"));
+
+    // Fuzzy search finds "beta typography" cleanly even with a subsequence query.
+    let hits = ed.kill_ring.fuzzy_search("btyp");
+    assert!(!hits.is_empty());
+    assert_eq!(hits[0].text, "beta typography");
+
+    // Yanking a fuzzy-search pick inserts it and promotes it to the front of the kill ring.
+    let pick_idx = hits[0].index;
+    ed.yank_from_kill_ring(&mut doc, pick_idx);
+    assert!(doc.text().contains("beta typography"));
+    assert_eq!(ed.kill_ring.current(), Some("beta typography"));
+
+    // Pop removes the front entry and exposes the next entry.
+    assert_eq!(ed.kill_ring.pop().as_deref(), Some("beta typography"));
+    assert_eq!(ed.kill_ring.len(), 2);
+
+    // M-y when not immediately after a yank signals BrowseKillRing (consult-yank-pop style).
+    ed.execute(&mut doc, EditorCommand::ForwardChar);
+    let eff = ed.execute(&mut doc, EditorCommand::YankPop);
+    assert_eq!(eff, CommandEffect::AppAction(EditorCommand::BrowseKillRing));
+
+    // C-g breaks the undo chain in DocumentBuffer so C-/ reverses direction like Emacs.
+    let mut d2 = DocumentBuffer::from_markdown("first");
+    let mut e2 = EditorSession::new();
+    e2.cursor = 5;
+    e2.insert_text(&mut d2, " second");
+    e2.execute(&mut d2, EditorCommand::Undo);
+    assert_eq!(d2.text(), "first");
+    e2.execute(&mut d2, EditorCommand::KeyboardQuit);
+    e2.execute(&mut d2, EditorCommand::Undo);
+    assert_eq!(d2.text(), "first second");
+}

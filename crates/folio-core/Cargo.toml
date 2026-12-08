@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+nucleo-matcher.workspace = true
 pulldown-cmark.workspace = true
 ropey.workspace = true
 serde.workspace = true

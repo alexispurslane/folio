@@ -8,6 +8,8 @@
 //! - If `last_yank_range` is `Some(r)`, `r.start <= r.end <= doc.len_bytes()` on char boundaries.
 
 use crate::DocumentBuffer;
+use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
+use nucleo_matcher::{Config, Matcher, Utf32Str};
 use ropey::Rope;
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -158,6 +160,7 @@ pub enum EditorCommand {
     ToggleOutlineDrawer,
     ToggleFocusDimming,
     ToggleTypewriterScroll,
+    BrowseKillRing,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -305,6 +308,7 @@ fn dispatch_after_prefix(prefix: KeyPrefix, stroke: KeyStroke) -> KeyOutcome {
             Key::Char('o' | 'O') => KeyOutcome::Command(EditorCommand::ToggleOutlineDrawer),
             Key::Char('f' | 'F') => KeyOutcome::Command(EditorCommand::ToggleFocusDimming),
             Key::Char('t' | 'T') => KeyOutcome::Command(EditorCommand::ToggleTypewriterScroll),
+            Key::Char('y' | 'Y') => KeyOutcome::Command(EditorCommand::BrowseKillRing),
             _ => KeyOutcome::Unhandled,
         },
     }
@@ -361,7 +365,16 @@ fn dispatch_common_unmodified(stroke: KeyStroke) -> KeyOutcome {
     }
 }
 
-/// Emacs-style kill ring with consecutive-kill append and yank-pop cycling.
+/// One ranked fuzzy-search match inside `KillRing`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KillRingMatch {
+    pub index: usize,
+    pub text: String,
+    pub score: u32,
+}
+
+/// Emacs-style kill ring with consecutive-kill append, push/pop, bidirectional rotate,
+/// and fuzzy search.
 #[derive(Debug, Clone)]
 pub struct KillRing {
     entries: VecDeque<String>,
@@ -406,11 +419,87 @@ impl KillRing {
     }
 
     pub fn rotate_pop(&mut self) -> Option<&str> {
+        self.rotate(1)
+    }
+
+    /// Rotates the active yank pointer forward (`steps > 0`) or backward (`steps < 0`).
+    pub fn rotate(&mut self, steps: isize) -> Option<&str> {
+        let len = self.entries.len();
+        if len == 0 {
+            return None;
+        }
+        let len_i = len as isize;
+        let next = ((self.yank_index as isize + steps) % len_i + len_i) % len_i;
+        self.yank_index = next as usize;
+        self.current()
+    }
+
+    /// Pops and returns the entry at the current yank pointer (or front).
+    pub fn pop(&mut self) -> Option<String> {
         if self.entries.is_empty() {
             return None;
         }
-        self.yank_index = (self.yank_index + 1) % self.entries.len();
-        self.current()
+        let idx = self.yank_index.min(self.entries.len() - 1);
+        let item = self.entries.remove(idx);
+        if self.entries.is_empty() {
+            self.yank_index = 0;
+        } else {
+            self.yank_index = idx.min(self.entries.len() - 1);
+        }
+        item
+    }
+
+    /// Promotes `index` to the front of the kill ring and resets the yank pointer to `0`.
+    pub fn promote_to_front(&mut self, index: usize) -> Option<&str> {
+        if index >= self.entries.len() {
+            return None;
+        }
+        if index > 0
+            && let Some(entry) = self.entries.remove(index)
+        {
+            self.entries.push_front(entry);
+        }
+        self.yank_index = 0;
+        self.entries.front().map(String::as_str)
+    }
+
+    pub fn entries(&self) -> &VecDeque<String> {
+        &self.entries
+    }
+
+    /// Fuzzy-searches the kill ring using `nucleo-matcher` (consult-yank-pop style).
+    pub fn fuzzy_search(&self, query: &str) -> Vec<KillRingMatch> {
+        if query.trim().is_empty() {
+            return self
+                .entries
+                .iter()
+                .enumerate()
+                .map(|(index, text)| KillRingMatch {
+                    index,
+                    text: text.clone(),
+                    score: u32::MAX - index as u32,
+                })
+                .collect();
+        }
+        let mut matcher = Matcher::new(Config::DEFAULT);
+        let pattern = Pattern::parse(query, CaseMatching::Ignore, Normalization::Smart);
+        let mut buf = Vec::new();
+        let mut hits: Vec<KillRingMatch> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, text)| {
+                let hay = Utf32Str::new(text, &mut buf);
+                let score = pattern.score(hay, &mut matcher)?;
+                Some(KillRingMatch {
+                    index,
+                    text: text.clone(),
+                    score,
+                })
+            })
+            .collect();
+        hits.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.index.cmp(&b.index)));
+        hits
     }
 
     pub fn len(&self) -> usize {
@@ -518,6 +607,11 @@ impl EditorSession {
                 | EditorCommand::ISearchBackward
                 | EditorCommand::KeyboardQuit
         );
+
+        let is_undo_cmd = matches!(cmd, EditorCommand::Undo | EditorCommand::Redo);
+        if !is_undo_cmd {
+            doc.break_undo_chain();
+        }
 
         if !is_vertical_cmd {
             self.preferred_column = None;
@@ -687,15 +781,18 @@ impl EditorSession {
                 CommandEffect::Handled
             }
             EditorCommand::YankPop => {
-                if let Some(prev_range) = self.last_yank_range.clone()
-                    && let Some(text) = self.kill_ring.rotate_pop().map(str::to_owned)
-                {
-                    let start = prev_range.start;
-                    let out = doc.replace_range(prev_range, &text, self.cursor);
-                    self.cursor = out.new_cursor;
-                    self.last_yank_range = Some(start..out.new_cursor);
+                if let Some(prev_range) = self.last_yank_range.clone() {
+                    if let Some(text) = self.kill_ring.rotate_pop().map(str::to_owned) {
+                        let start = prev_range.start;
+                        let out = doc.replace_range(prev_range, &text, self.cursor);
+                        self.cursor = out.new_cursor;
+                        self.last_yank_range = Some(start..out.new_cursor);
+                    }
+                    CommandEffect::Handled
+                } else {
+                    // M-y outside an active yank chain opens the fuzzy kill-ring picker.
+                    CommandEffect::AppAction(EditorCommand::BrowseKillRing)
                 }
-                CommandEffect::Handled
             }
             EditorCommand::InsertNewline => {
                 self.insert_text(doc, "\n");
@@ -744,6 +841,21 @@ impl EditorSession {
                 CommandEffect::Handled
             }
             other => CommandEffect::AppAction(other),
+        }
+    }
+
+    /// Promotes entry `index` from the kill ring to the front and yanks it at the cursor.
+    pub fn yank_from_kill_ring(&mut self, doc: &mut DocumentBuffer, index: usize) {
+        if let Some(text) = self.kill_ring.promote_to_front(index).map(str::to_owned) {
+            self.isearch = None;
+            self.last_was_kill = false;
+            self.preferred_column = None;
+            let range = self.selection().unwrap_or(self.cursor..self.cursor);
+            let start = range.start;
+            let out = doc.replace_range(range, &text, self.cursor);
+            self.cursor = out.new_cursor;
+            self.mark = None;
+            self.last_yank_range = Some(start..out.new_cursor);
         }
     }
 
