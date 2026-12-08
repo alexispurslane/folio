@@ -1,7 +1,8 @@
 use folio_core::{
-    BIBLIOGRAPHY_END, BIBLIOGRAPHY_START, BlockKind, CitationToken, DocumentBuffer, InlineKind,
-    InlineObject, TableAlign, detect_active_citation_trigger, extract_document_citations,
-    extract_headings, parse_block, project_block, upsert_managed_bibliography,
+    BIBLIOGRAPHY_END, BIBLIOGRAPHY_START, BibliographyEntrySpec, BlockData, BlockKind, BlockType,
+    CitationToken, DocPos, DocumentBuffer, InlineKind, InlineObject, TableAlign,
+    detect_active_citation_trigger, extract_document_citations, extract_headings, parse_block,
+    project_block, reconcile_bibliography,
 };
 
 #[test]
@@ -165,34 +166,119 @@ fn detects_active_citation_trigger_and_extracts_citations_and_headings() {
 }
 
 #[test]
-fn upserts_managed_bibliography_block_idempotently_and_removes_when_empty() {
-    let mut doc = DocumentBuffer::from_markdown("Essay body citing [@smith2020].");
-    let v0 = doc.version();
+fn reconciles_bibliography_heading_and_entry_blocks_without_polluting_undo() {
+    let mut doc = DocumentBuffer::from_markdown("Essay body.");
+    // Insert a citation as a real user edit so we have an undoable edit in the stack.
+    let end = doc.end_pos();
+    doc.replace_range(end..end, " See [@smith2020].", end);
+    let v_after_edit = doc.version();
+    assert_eq!(doc.citation_count(), 1);
 
-    // First insert appends the managed block cleanly.
-    assert!(upsert_managed_bibliography(&mut doc, "## Works Cited\n\nSmith, Jane. *Craft*. 2020."));
+    let smith = BibliographyEntrySpec {
+        cite_key: "smith2020".into(),
+        formatted_markdown: "Smith, Jane. *Craft*. 2020.".into(),
+    };
+    let knuth = BibliographyEntrySpec {
+        cite_key: "knuth1984".into(),
+        formatted_markdown: "Knuth, Donald. *The TeXbook*. 1984.".into(),
+    };
+
+    // 1. Reconciling adds a Level-2 Heading + one BibliographyEntry block per cited source.
+    assert!(reconcile_bibliography(
+        &mut doc,
+        "Works Cited",
+        std::slice::from_ref(&smith)
+    ));
     doc.check_invariants();
-    assert!(doc.text().contains(BIBLIOGRAPHY_START));
-    assert!(doc.text().contains("Smith, Jane."));
-    assert!(doc.text().contains(BIBLIOGRAPHY_END));
+    assert_eq!(doc.block_count(), 3);
+    assert_eq!(doc.block(1).data.block_type(), BlockType::Heading2);
+    assert_eq!(doc.block(1).data.editable_text(), "Works Cited");
+    assert_eq!(doc.block(2).data.block_type(), BlockType::BibliographyEntry);
+    assert!(matches!(
+        &doc.block(2).data,
+        BlockData::BibliographyEntry { cite_key, text }
+            if cite_key == "smith2020" && text.to_string().contains("Smith, Jane.")
+    ));
     let v1 = doc.version();
-    assert!(v1 > v0);
+    assert!(v1 > v_after_edit);
 
-    // Repeating the identical content is a no-op (no version bump).
-    assert!(!upsert_managed_bibliography(&mut doc, "## Works Cited\n\nSmith, Jane. *Craft*. 2020."));
+    // 2. Repeating the identical spec is an O(1)-diff no-op (zero version bump).
+    assert!(!reconcile_bibliography(
+        &mut doc,
+        "Works Cited",
+        std::slice::from_ref(&smith)
+    ));
     assert_eq!(doc.version(), v1);
 
-    // Switching style (e.g., MLA -> Chicago) updates in place without duplicating markers.
-    assert!(upsert_managed_bibliography(&mut doc, "## Bibliography\n\nSmith, Jane. *Craft*. 2020."));
+    // 3. Adding a second entry and switching heading updates in place cleanly.
+    assert!(reconcile_bibliography(
+        &mut doc,
+        "Bibliography",
+        &[knuth.clone(), smith.clone()],
+    ));
     doc.check_invariants();
-    assert_eq!(doc.text().matches(BIBLIOGRAPHY_START).count(), 1);
-    assert!(doc.text().contains("## Bibliography"));
-    assert!(!doc.text().contains("## Works Cited"));
+    assert_eq!(doc.block_count(), 4);
+    assert_eq!(doc.block(1).data.editable_text(), "Bibliography");
+    assert!(matches!(
+        &doc.block(2).data,
+        BlockData::BibliographyEntry { cite_key, .. } if cite_key == "knuth1984"
+    ));
+    assert!(matches!(
+        &doc.block(3).data,
+        BlockData::BibliographyEntry { cite_key, .. } if cite_key == "smith2020"
+    ));
 
-    // Empty bibliography removes the managed block cleanly.
-    assert!(upsert_managed_bibliography(&mut doc, ""));
+    // 4. Undo must undo the prose citation edit directly, NOT fight the derived bibliography!
+    let _ = doc.undo();
+    assert!(!doc.block(0).data.editable_text().contains("[@smith2020]"));
+    assert_eq!(doc.citation_count(), 0);
+
+    // 5. Reconciling with zero entries removes BOTH all BibliographyEntry blocks AND the heading.
+    assert!(reconcile_bibliography(&mut doc, "Bibliography", &[]));
     doc.check_invariants();
-    assert_eq!(doc.text(), "Essay body citing [@smith2020].");
+    assert_eq!(doc.block_count(), 1);
+    assert_eq!(doc.text(), "Essay body.");
+}
+
+#[test]
+fn converting_prose_with_citation_to_code_clears_sum_tree_citations_and_scales_to_200k_words() {
+    let mut doc = DocumentBuffer::from_markdown("See [@smith2020] in prose.");
+    assert_eq!(doc.citation_count(), 1);
+    assert_eq!(extract_document_citations(&doc).len(), 1);
+
+    // Converting to a Code block must immediately drop its cached citations in BlockSumTree.
+    doc.convert_block_type(0, BlockType::Code, DocPos::ZERO);
+    doc.check_invariants();
+    assert_eq!(doc.citation_count(), 0);
+    assert!(extract_document_citations(&doc).is_empty());
+
+    // Build a 3,000-block (~200k-word) document with only 30 cited blocks scattered throughout.
+    let filler = "Typography organizes visual space so that every paragraph balances optical margin rhythm, ligatures, and readable cadence across long essays. ".repeat(4);
+    let mut big = String::with_capacity(1_800_000);
+    for i in 0..3000 {
+        if i % 100 == 0 {
+            big.push_str(&format!("Cited passage number {i} referencing [@ref{i}].\n\n"));
+        } else {
+            big.push_str(&filler);
+            big.push_str("\n\n");
+        }
+    }
+    let big_doc = DocumentBuffer::from_markdown(&big);
+    assert_eq!(big_doc.citation_count(), 30);
+
+    let t0 = std::time::Instant::now();
+    let mut found_len = 0;
+    for _ in 0..100 {
+        found_len = extract_document_citations(&big_doc).len();
+    }
+    let avg_us = (t0.elapsed().as_secs_f64() * 1_000_000.0) / 100.0;
+    assert_eq!(found_len, 30);
+    let budget_us = if cfg!(debug_assertions) { 2_500.0 } else { 250.0 };
+    assert!(
+        avg_us < budget_us,
+        "O(C log B) SumTree citation extraction took {avg_us:.1} us avg (budget < {budget_us:.1} us)"
+    );
+    assert!(BIBLIOGRAPHY_START.contains("folio") && BIBLIOGRAPHY_END.contains("folio"));
 }
 
 #[test]

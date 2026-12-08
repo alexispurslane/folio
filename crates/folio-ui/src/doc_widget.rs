@@ -806,7 +806,10 @@ impl<Message> DocumentWidget<Message> {
 
         let block = doc.block(block_idx);
         let data = &block.data;
-        if matches!(data, BlockData::Divider | BlockData::Image { .. }) {
+        if matches!(
+            data,
+            BlockData::Divider | BlockData::Image { .. } | BlockData::BibliographyEntry { .. }
+        ) {
             return DocPos::new(block_idx, 0);
         }
 
@@ -1112,6 +1115,10 @@ impl<Message> DocumentWidget<Message> {
         let Ok(mut doc) = doc_arc.lock() else {
             return;
         };
+        let cur = doc.clamp_pos(tab.session.cursor);
+        if matches!(doc.block(cur.block).data, BlockData::BibliographyEntry { .. }) {
+            return;
+        }
         tab.session.insert_text(&mut doc, text);
         if !self.typewriter_scroll {
             tab.scroll_caret_into_view(&doc);
@@ -1227,6 +1234,11 @@ impl<Message> DocumentWidget<Message> {
         let prev_version = doc.version();
         let prev_words = doc.total_words();
         let prev_blocks = doc.non_empty_block_count();
+        let prev_citations = doc.citation_count();
+        let prev_block_had_citations = {
+            let c = doc.clamp_pos(tab.session.cursor);
+            !doc.block(c.block).citations.is_empty()
+        };
         let had_prefix = tab.keymap.pending_prefix();
         let outcome = tab.keymap.dispatch(stroke);
         let now_prefix = tab.keymap.pending_prefix();
@@ -1304,7 +1316,9 @@ impl<Message> DocumentWidget<Message> {
             match outcome {
                 KeyOutcome::InsertText(ref s) => {
                     let cur = doc.clamp_pos(tab.session.cursor);
-                    if matches!(doc.block(cur.block).data, BlockData::Image { .. }) {
+                    if matches!(doc.block(cur.block).data, BlockData::BibliographyEntry { .. }) {
+                        // Derived bibliography entries are read-only; edits happen in prose citations.
+                    } else if matches!(doc.block(cur.block).data, BlockData::Image { .. }) {
                         // Typing while an Image block is focused creates a Text block right below
                         // instead of corrupting the image path.
                         let out = doc.insert_block(cur.block + 1, BlockData::text(s), cur);
@@ -1332,25 +1346,41 @@ impl<Message> DocumentWidget<Message> {
                     self.move_visual_vertical(&mut doc, &mut tab, -1, true, viewport_width);
                 }
                 KeyOutcome::Command(EditorCommand::Yank) => {
-                    // Sync external OS clipboard changes into the top of the kill ring (Emacs
-                    // `interprogram-paste-function` semantics) before yanking.
-                    if let Some(clip) = clipboard.read(iced::advanced::clipboard::Kind::Standard)
-                        && !clip.is_empty()
-                        && tab.session.kill_ring.current() != Some(clip.as_str())
-                    {
-                        tab.session.kill_ring.push(clip, false, false);
+                    let cur = doc.clamp_pos(tab.session.cursor);
+                    if !matches!(doc.block(cur.block).data, BlockData::BibliographyEntry { .. }) {
+                        // Sync external OS clipboard changes into the top of the kill ring (Emacs
+                        // `interprogram-paste-function` semantics) before yanking.
+                        if let Some(clip) = clipboard.read(iced::advanced::clipboard::Kind::Standard)
+                            && !clip.is_empty()
+                            && tab.session.kill_ring.current() != Some(clip.as_str())
+                        {
+                            tab.session.kill_ring.push(clip, false, false);
+                        }
+                        let _ = tab.session.execute(&mut doc, EditorCommand::Yank);
                     }
-                    let _ = tab.session.execute(&mut doc, EditorCommand::Yank);
                 }
-                KeyOutcome::Command(cmd) => match tab.session.execute(&mut doc, cmd) {
-                    CommandEffect::Handled => {}
-                    CommandEffect::CopiedToClipboard(copied) => {
-                        clipboard.write(iced::advanced::clipboard::Kind::Standard, copied);
+                KeyOutcome::Command(cmd) => {
+                    let cur = doc.clamp_pos(tab.session.cursor);
+                    let on_read_only_bib = matches!(
+                        doc.block(cur.block).data,
+                        BlockData::BibliographyEntry { .. }
+                    );
+                    if on_read_only_bib && is_buffer_mutating_command(cmd) {
+                        // Derived bibliography entries are read-only; allow navigation, copy, undo,
+                        // search, and app actions while ignoring local text edits.
+                    } else {
+                        match tab.session.execute(&mut doc, cmd) {
+                            CommandEffect::Handled => {}
+                            CommandEffect::CopiedToClipboard(copied) => {
+                                clipboard
+                                    .write(iced::advanced::clipboard::Kind::Standard, copied);
+                            }
+                            CommandEffect::AppAction(action) => {
+                                app_cmd = Some(action);
+                            }
+                        }
                     }
-                    CommandEffect::AppAction(action) => {
-                        app_cmd = Some(action);
-                    }
-                },
+                }
                 KeyOutcome::Unhandled => {}
             }
         }
@@ -1364,6 +1394,14 @@ impl<Message> DocumentWidget<Message> {
         let version = doc.version();
         let word_count = doc.total_words();
         let block_count = doc.non_empty_block_count();
+        let cur_citations = doc.citation_count();
+        let cur_block_has_citations = {
+            let c = doc.clamp_pos(tab.session.cursor);
+            !doc.block(c.block).citations.is_empty()
+        };
+        let citation_touched = cur_citations != prev_citations
+            || prev_block_had_citations
+            || cur_block_has_citations;
         let trigger = check_trigger(&doc, tab.session.cursor);
         let caret_rect = tab.last_caret_rect;
         let isearch_q = tab.session.isearch.as_ref().map(|s| s.query.clone());
@@ -1402,6 +1440,7 @@ impl<Message> DocumentWidget<Message> {
             && (matches!(outcome, KeyOutcome::Command(_))
                 || word_count != prev_words
                 || block_count != prev_blocks
+                || citation_touched
                 || prev_version <= 1
                 || matches!(&outcome, KeyOutcome::InsertText(s) if s.contains('\n') || s.contains(']')))
         {
@@ -1562,6 +1601,12 @@ fn block_typography_for_hit_test(
             t.enable_ligatures = false;
             t.measure_px = (measure - 28.0).max(160.0);
         }
+        BlockData::BibliographyEntry { .. } => {
+            t.font_size_px = (base.font_size_px * 0.94).max(13.0);
+            t.alignment = AlignmentMode::RaggedRight;
+            t.hanging_indent_px = 28.0;
+            t.measure_px = measure;
+        }
         _ => {
             t.measure_px = (measure - indent_x).max(160.0);
         }
@@ -1591,16 +1636,44 @@ fn check_trigger(doc: &DocumentBuffer, cursor: DocPos) -> Option<CitationTrigger
     Some(trig)
 }
 
+fn is_buffer_mutating_command(cmd: EditorCommand) -> bool {
+    matches!(
+        cmd,
+        EditorCommand::InsertNewline
+            | EditorCommand::ExitBlockNewline
+            | EditorCommand::InsertTab
+            | EditorCommand::DeleteBackwardChar
+            | EditorCommand::DeleteForwardChar
+            | EditorCommand::KillLine
+            | EditorCommand::KillRegion
+            | EditorCommand::KillForwardWord
+            | EditorCommand::KillBackwardWord
+            | EditorCommand::Yank
+            | EditorCommand::YankPop
+    )
+}
+
 fn resolve_label_from_map(
     items: &[CitationToken],
     map: &HashMap<String, String>,
 ) -> Option<String> {
-    let sig: String = items
+    let full_sig: String = items
+        .iter()
+        .map(|i| match &i.locator {
+            Some(loc) => format!("{}@{loc}", i.key),
+            None => i.key.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join(";");
+    if let Some(label) = map.get(&full_sig) {
+        return Some(label.clone());
+    }
+    let key_sig: String = items
         .iter()
         .map(|i| i.key.as_str())
         .collect::<Vec<_>>()
         .join(";");
-    map.get(&sig).cloned()
+    map.get(&key_sig).cloned()
 }
 
 fn translate_iced_key(

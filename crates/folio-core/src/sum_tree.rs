@@ -17,7 +17,8 @@
 //!    and every `child_summaries[i]` equals `children[i].summary()`.
 //! 4. Every block height is finite and non-negative.
 
-use crate::document::Block;
+use crate::document::{Block, BlockData};
+use crate::markdown::CitationOccurrence;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -32,6 +33,8 @@ pub struct BlockSummary {
     pub total_words: usize,
     pub non_empty_blocks: usize,
     pub unmeasured_count: usize,
+    pub citation_count: usize,
+    pub bibliography_entry_count: usize,
 }
 
 impl BlockSummary {
@@ -44,6 +47,11 @@ impl BlockSummary {
             total_words: block.word_count,
             non_empty_blocks: usize::from(block.data.is_non_empty()),
             unmeasured_count: usize::from(!block.height_state.is_measured()),
+            citation_count: block.citations.len(),
+            bibliography_entry_count: usize::from(matches!(
+                block.data,
+                BlockData::BibliographyEntry { .. }
+            )),
         }
     }
 
@@ -53,6 +61,8 @@ impl BlockSummary {
         self.total_words += other.total_words;
         self.non_empty_blocks += other.non_empty_blocks;
         self.unmeasured_count += other.unmeasured_count;
+        self.citation_count += other.citation_count;
+        self.bibliography_entry_count += other.bibliography_entry_count;
     }
 
     fn sum_blocks(blocks: &[Arc<Block>]) -> Self {
@@ -479,6 +489,36 @@ impl BlockSumTree {
         }
     }
 
+    /// Collects all inline citation occurrences across the document in exact document order
+    /// in O(C log B) time by skipping every subtree whose `citation_count == 0`.
+    pub fn collect_citations(&self) -> Vec<CitationOccurrence> {
+        let Some(root) = self.root.as_deref() else {
+            return Vec::new();
+        };
+        let total = root.summary().citation_count;
+        if total == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(total);
+        collect_citations_node(root, 0, &mut out);
+        out
+    }
+
+    /// Collects the block indices of all `BibliographyEntry` blocks in ascending order
+    /// in O(E log B) time by skipping every subtree whose `bibliography_entry_count == 0`.
+    pub fn bibliography_entry_indices(&self) -> Vec<usize> {
+        let Some(root) = self.root.as_deref() else {
+            return Vec::new();
+        };
+        let total = root.summary().bibliography_entry_count;
+        if total == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(total);
+        collect_bib_indices_node(root, 0, &mut out);
+        out
+    }
+
     /// Verifies all B+ SumTree structural, balance, height, and summary invariants on demand.
     pub fn check_invariants(&self) {
         let Some(root) = self.root.as_deref() else {
@@ -890,6 +930,63 @@ fn chunk_balanced<T>(mut vec: Vec<T>) -> Vec<Vec<T>> {
     out
 }
 
+fn collect_citations_node(node: &Node, base_idx: usize, out: &mut Vec<CitationOccurrence>) {
+    match node {
+        Node::Leaf { items, .. } => {
+            for (offset, b) in items.iter().enumerate() {
+                if !b.citations.is_empty() {
+                    let block_idx = base_idx + offset;
+                    for occ in &b.citations {
+                        let mut c = occ.clone();
+                        c.block_idx = block_idx;
+                        c.pos_range = crate::document::DocPos::new(block_idx, c.byte_range.start)
+                            ..crate::document::DocPos::new(block_idx, c.byte_range.end);
+                        out.push(c);
+                    }
+                }
+            }
+        }
+        Node::Internal {
+            child_summaries,
+            children,
+            ..
+        } => {
+            let mut cur_base = base_idx;
+            for (cs, child) in child_summaries.iter().zip(children.iter()) {
+                if cs.citation_count > 0 {
+                    collect_citations_node(child, cur_base, out);
+                }
+                cur_base += cs.block_count;
+            }
+        }
+    }
+}
+
+fn collect_bib_indices_node(node: &Node, base_idx: usize, out: &mut Vec<usize>) {
+    match node {
+        Node::Leaf { items, .. } => {
+            for (offset, b) in items.iter().enumerate() {
+                if matches!(b.data, BlockData::BibliographyEntry { .. }) {
+                    out.push(base_idx + offset);
+                }
+            }
+        }
+        Node::Internal {
+            child_summaries,
+            children,
+            ..
+        } => {
+            let mut cur_base = base_idx;
+            for (cs, child) in child_summaries.iter().zip(children.iter()) {
+                if cs.bibliography_entry_count > 0 {
+                    collect_bib_indices_node(child, cur_base, out);
+                }
+                cur_base += cs.block_count;
+            }
+        }
+    }
+}
+
 fn verify_node(node: &Node, is_root: bool) -> (u8, BlockSummary) {
     match node {
         Node::Leaf { summary, items } => {
@@ -901,11 +998,24 @@ fn verify_node(node: &Node, is_root: bool) -> (u8, BlockSummary) {
                     items.len()
                 );
             }
+            for b in items {
+                let expected_cites = crate::markdown::extract_block_citations(&b.data);
+                assert_eq!(
+                    b.citations, expected_cites,
+                    "block {} cached citations drifted from block data",
+                    b.id
+                );
+            }
             let exact = BlockSummary::sum_blocks(items);
             assert_eq!(summary.block_count, exact.block_count);
             assert_eq!(summary.total_words, exact.total_words);
             assert_eq!(summary.non_empty_blocks, exact.non_empty_blocks);
             assert_eq!(summary.unmeasured_count, exact.unmeasured_count);
+            assert_eq!(summary.citation_count, exact.citation_count);
+            assert_eq!(
+                summary.bibliography_entry_count,
+                exact.bibliography_entry_count
+            );
             assert!(
                 (summary.total_height_px - exact.total_height_px).abs() < 1e-4,
                 "leaf height summary drift: {} vs {}",
@@ -952,6 +1062,11 @@ fn verify_node(node: &Node, is_root: bool) -> (u8, BlockSummary) {
                 assert_eq!(cs.total_words, c_sum.total_words);
                 assert_eq!(cs.non_empty_blocks, c_sum.non_empty_blocks);
                 assert_eq!(cs.unmeasured_count, c_sum.unmeasured_count);
+                assert_eq!(cs.citation_count, c_sum.citation_count);
+                assert_eq!(
+                    cs.bibliography_entry_count,
+                    c_sum.bibliography_entry_count
+                );
                 assert!((cs.total_height_px - c_sum.total_height_px).abs() < 1e-4);
                 exact.add_assign(c_sum);
             }
@@ -959,6 +1074,11 @@ fn verify_node(node: &Node, is_root: bool) -> (u8, BlockSummary) {
             assert_eq!(summary.total_words, exact.total_words);
             assert_eq!(summary.non_empty_blocks, exact.non_empty_blocks);
             assert_eq!(summary.unmeasured_count, exact.unmeasured_count);
+            assert_eq!(summary.citation_count, exact.citation_count);
+            assert_eq!(
+                summary.bibliography_entry_count,
+                exact.bibliography_entry_count
+            );
             assert!(
                 (summary.total_height_px - exact.total_height_px).abs() < 1e-3,
                 "internal height summary drift: {} vs {}",

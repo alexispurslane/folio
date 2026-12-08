@@ -17,10 +17,11 @@ pub use emacs::{
     step_char_backward, step_char_forward, step_word_backward, step_word_forward, word_range_at,
 };
 pub use markdown::{
-    BIBLIOGRAPHY_END, BIBLIOGRAPHY_START, BlockKind, CitationOccurrence, CitationToken,
-    CitationTrigger, DisplayProjection, HeadingEntry, InlineKind, InlineObject, InlineSpan,
-    ParsedBlock, RunStyle, StyledRun, TableAlign, detect_active_citation_trigger,
-    extract_document_citations, extract_headings, parse_block, project_block, project_block_data,
-    upsert_managed_bibliography,
+    BIBLIOGRAPHY_END, BIBLIOGRAPHY_START, BibliographyEntrySpec, BlockKind, CitationOccurrence,
+    CitationToken, CitationTrigger, DisplayProjection, HeadingEntry, InlineKind, InlineObject,
+    InlineSpan, ParsedBlock, RunStyle, StyledRun, TableAlign, detect_active_citation_trigger,
+    extract_block_citations, extract_document_citations, extract_headings,
+    is_managed_bibliography_heading, parse_block, project_block, project_block_data,
+    reconcile_bibliography, replace_inline_citations,
 };
 pub use sum_tree::{BlockRangeIter, BlockSumTree, BlockSummary};

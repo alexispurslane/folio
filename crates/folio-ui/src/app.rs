@@ -18,13 +18,13 @@ use folio_cite::{
     CloudSyncBatch, FirefoxSyncCredentials, FirefoxSyncWatcher, FormattedDocumentCitations,
     LibraryFilter, MetadataUpdate, PendingFxAuth, SearchHit, SyncEndpoints,
     discover_firefox_profiles, exchange_code_for_credentials, export_bibtex, export_csl_json,
-    export_hayagriva_yaml, export_html, fetch_domain_favicon, fetch_url_metadata,
+    export_hayagriva_yaml, export_html, export_markdown, fetch_domain_favicon, fetch_url_metadata,
     format_document_citations, normalize_domain, revoke_refresh_token, sync_cloud_collections,
 };
 use folio_core::{
     BlockData, BlockType, CitationOccurrence, CitationTrigger, CommandEffect, DocPos,
     DocumentBuffer, EditorCommand, HeadingEntry, KeyPrefix, KeymapMode,
-    extract_document_citations, extract_headings, upsert_managed_bibliography,
+    extract_document_citations, extract_headings, reconcile_bibliography,
 };
 use folio_typo::{
     AlignmentMode, ArticleFont, FontLibrary, HeightConvergenceWorker, MathLayoutEngine,
@@ -633,7 +633,7 @@ impl FolioApp {
         }
 
         app.ensure_document_images_loaded(first_doc_id);
-        app.refresh_document_citations(first_doc_id, false);
+        app.refresh_document_citations(first_doc_id, true);
         let startup_task = if app.sync_creds.is_some() {
             app.spawn_cloud_sync()
         } else {
@@ -1887,6 +1887,7 @@ impl FolioApp {
                         }
                     }
                     self.mark_document_dirty(doc_id);
+                    self.refresh_document_citations(doc_id, false);
                 }
                 Task::none()
             }
@@ -2522,19 +2523,31 @@ impl FolioApp {
         )
     }
 
-    fn refresh_document_citations(&mut self, doc_id: DocId, rewrite_managed_block: bool) {
-        let Some(open) = self.documents.get_mut(&doc_id) else {
-            return;
-        };
-        let usage_tag = open.usage_tag();
-
-        let occs = if let Ok(buf) = open.doc.lock() {
+    fn refresh_document_citations(&mut self, doc_id: DocId, force_reformat: bool) {
+        let outline_open = self.active_drawer == Some(RightDrawer::HeadingOutline);
+        let (usage_tag, occs) = {
+            let Some(open) = self.documents.get_mut(&doc_id) else {
+                return;
+            };
+            let usage_tag = open.usage_tag();
+            let Ok(buf) = open.doc.lock() else {
+                return;
+            };
             open.word_count = buf.total_words();
             open.paragraph_count = buf.non_empty_block_count();
-            open.headings = extract_headings(&buf);
-            extract_document_citations(&buf)
-        } else {
-            return;
+            if outline_open {
+                open.headings = extract_headings(&buf);
+            }
+            // `extract_document_citations` prunes uncited SumTree subtrees in O(C log B).
+            let occs = extract_document_citations(&buf);
+            let bib_count = buf.bibliography_entry_count();
+            let same_items = citation_items_equal(&occs, &open.citations);
+            let bib_matches = bib_count == open.formatted.entries.len();
+            if !force_reformat && same_items && bib_matches {
+                open.citations = occs;
+                return;
+            }
+            (usage_tag, occs)
         };
 
         let keys: Vec<String> = occs
@@ -2557,15 +2570,48 @@ impl FolioApp {
         let formatted =
             format_document_citations(&occs, &library_map, self.citation_style, self.placement);
 
-        if rewrite_managed_block
-            && let Ok(mut buf) = open.doc.lock()
-        {
-            upsert_managed_bibliography(&mut buf, &formatted.managed_markdown);
-            open.word_count = buf.total_words();
-        }
+        let (bib_changed, block_count_after) = {
+            let Some(open) = self.documents.get_mut(&doc_id) else {
+                return;
+            };
+            let specs = formatted.bibliography_specs();
+            let (changed, count) = if let Ok(mut buf) = open.doc.lock() {
+                let changed = reconcile_bibliography(&mut buf, &formatted.heading_title, &specs);
+                open.word_count = buf.total_words();
+                open.paragraph_count = buf.non_empty_block_count();
+                if outline_open {
+                    open.headings = extract_headings(&buf);
+                }
+                (changed, buf.block_count())
+            } else {
+                (false, 0)
+            };
+            open.citations = occs;
+            open.formatted = formatted;
+            (changed, count)
+        };
 
-        open.citations = occs;
-        open.formatted = formatted;
+        if bib_changed {
+            for tab_arc in self.tab_models.values() {
+                if let Ok(mut tab) = tab_arc.lock()
+                    && tab.doc_id == doc_id.0
+                {
+                    let doc_arc = Arc::clone(&tab.doc);
+                    if let Ok(buf) = doc_arc.lock() {
+                        tab.session.cursor = buf.clamp_pos(tab.session.cursor);
+                        if let Some(mark) = tab.session.mark {
+                            tab.session.mark = Some(buf.clamp_pos(mark));
+                        }
+                        tab.selected_blocks.retain(|&idx| idx < buf.block_count());
+                    }
+                }
+            }
+            if let Some((_, hb)) = self.hovered_block
+                && hb.block_idx >= block_count_after
+            {
+                self.hovered_block = None;
+            }
+        }
 
         if self.active_doc_id() == Some(doc_id) {
             self.sync_active_inline_labels();
@@ -2575,11 +2621,7 @@ impl FolioApp {
     fn reformat_all_open_documents(&mut self) {
         let doc_ids: Vec<DocId> = self.documents.keys().copied().collect();
         for id in doc_ids {
-            let has_cites = self
-                .documents
-                .get(&id)
-                .is_some_and(|d| !d.citations.is_empty());
-            self.refresh_document_citations(id, has_cites);
+            self.refresh_document_citations(id, true);
         }
     }
 
@@ -2593,13 +2635,23 @@ impl FolioApp {
             .iter()
             .zip(doc.formatted.inline_labels.iter())
         {
-            let sig: String = occ
+            let full_sig: String = occ
+                .items
+                .iter()
+                .map(|i| match &i.locator {
+                    Some(loc) => format!("{}@{loc}", i.key),
+                    None => i.key.clone(),
+                })
+                .collect::<Vec<_>>()
+                .join(";");
+            map.insert(full_sig, label.clone());
+            let key_sig: String = occ
                 .items
                 .iter()
                 .map(|i| i.key.as_str())
                 .collect::<Vec<_>>()
                 .join(";");
-            map.insert(sig, label.clone());
+            map.entry(key_sig).or_insert_with(|| label.clone());
         }
         if let Ok(mut guard) = self.services.inline_citation_labels.lock() {
             *guard = map;
@@ -2676,7 +2728,7 @@ impl FolioApp {
             );
         }
         self.ensure_document_images_loaded(id);
-        self.refresh_document_citations(id, false);
+        self.refresh_document_citations(id, true);
         self.status_toast = format!("Opened {} ({words} words)", path.display());
     }
 
@@ -2707,14 +2759,8 @@ impl FolioApp {
         let Some(doc_id) = self.active_doc_id() else {
             return;
         };
-        // Ensure managed bibliography block is up to date right before saving.
-        let has_cites = self
-            .documents
-            .get(&doc_id)
-            .is_some_and(|d| !d.citations.is_empty());
-        if has_cites {
-            self.refresh_document_citations(doc_id, true);
-        }
+        // Ensure derived bibliography blocks stay reconciled right before saving.
+        self.refresh_document_citations(doc_id, false);
 
         let Some(open) = self.documents.get_mut(&doc_id) else {
             return;
@@ -2768,7 +2814,11 @@ impl FolioApp {
     }
 
     fn export_active(&mut self, fmt: ExportFormat) {
-        let Some(doc) = self.active_document() else {
+        let Some(doc_id) = self.active_doc_id() else {
+            return;
+        };
+        self.refresh_document_citations(doc_id, false);
+        let Some(doc) = self.documents.get(&doc_id) else {
             return;
         };
         let stem = doc
@@ -2791,7 +2841,7 @@ impl FolioApp {
                 let Ok(buf) = doc.doc.lock() else {
                     return;
                 };
-                buf.to_markdown()
+                export_markdown(&buf, &doc.formatted)
             }
             "bib" => export_bibtex(&doc_citations),
             "json" => export_csl_json(&doc_citations),
@@ -3525,7 +3575,10 @@ impl FolioApp {
                 })
                 .unwrap_or((cached_br, false, 800.0));
 
-            if br.y + br.height > 12.0 && br.height > 4.0 {
+            if br.block_type != BlockType::BibliographyEntry
+                && br.y + br.height > 12.0
+                && br.height > 4.0
+            {
                 // 1. Left-margin 6-dot drag gripper (`⋮⋮`): drag to reorder, click for Block Action
                 // Menu, Shift-click to add/toggle blocks in multi-block selection.
                 if br.grip_y >= -12.0 {
@@ -4953,6 +5006,10 @@ fn quiet_btn<'a>(
     })
     .on_press(msg)
     .into()
+}
+
+fn citation_items_equal(a: &[CitationOccurrence], b: &[CitationOccurrence]) -> bool {
+    a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.items == y.items)
 }
 
 fn truncate(s: &str, max_chars: usize) -> String {

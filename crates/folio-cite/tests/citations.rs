@@ -1,10 +1,10 @@
 use folio_cite::{
     BibliographyPlacement, BookmarkCitation, CitationSearchIndex, CitationStore, CitationStyle,
     MetadataUpdate, RawFirefoxBookmark, SourceKind, discover_firefox_profiles_in_home,
-    export_bibtex, export_csl_json, export_hayagriva_yaml, export_html,
+    export_bibtex, export_csl_json, export_hayagriva_yaml, export_html, export_markdown,
     format_document_citations, parse_html_metadata, read_firefox_bookmarks_wal_safe,
 };
-use folio_core::{DocumentBuffer, extract_document_citations, upsert_managed_bibliography};
+use folio_core::{DocumentBuffer, extract_document_citations, reconcile_bibliography};
 use rusqlite::Connection;
 use std::collections::HashMap;
 use std::time::Instant;
@@ -300,11 +300,33 @@ fn hayagriva_formats_mla_chicago_inline_bibliography_and_footnote_modes_and_expo
         BibliographyPlacement::Footnote,
     );
     assert_eq!(notes.inline_labels[0], "¹");
-    assert!(notes.managed_markdown.contains("[^1]:"));
-    assert!(upsert_managed_bibliography(&mut doc, &notes.managed_markdown));
+    assert_eq!(notes.inline_markdown_labels[0], "[^1]");
+    assert_eq!(notes.heading_title, "Notes");
+    assert!(reconcile_bibliography(
+        &mut doc,
+        &notes.heading_title,
+        &notes.bibliography_specs(),
+    ));
     doc.check_invariants();
 
-    // 4. Exporters: BibTeX, CSL-JSON, Hayagriva YAML, HTML.
+    // 4. Exporters: Rendered Markdown (MLA + Footnotes), BibTeX, CSL-JSON, Hayagriva YAML, HTML.
+    let md_mla = export_markdown(&doc, &mla);
+    assert!(
+        !md_mla.contains("[@bringhurst2004"),
+        "rendered Markdown export must replace Pandoc keys: {md_mla}"
+    );
+    assert!(
+        md_mla.contains("Bringhurst") && md_mla.contains("## Works Cited"),
+        "MLA Markdown export must include inline citation and Works Cited: {md_mla}"
+    );
+
+    let md_notes = export_markdown(&doc, &notes);
+    assert!(!md_notes.contains("[@bringhurst2004"));
+    assert!(
+        md_notes.contains("[^1]") && md_notes.contains("[^1]: "),
+        "Footnote Markdown export must emit native Markdown footnote references and definitions: {md_notes}"
+    );
+
     let bib = export_bibtex(std::slice::from_ref(&entry));
     assert!(bib.contains("@online{bringhurst2004,") && bib.contains("Bringhurst, Robert"));
 
@@ -317,6 +339,54 @@ fn hayagriva_formats_mla_chicago_inline_bibliography_and_footnote_modes_and_expo
 
     let html = export_html(&doc, &mla, "Typography");
     assert!(html.contains("<!DOCTYPE html>") && html.contains("Bringhurst"));
+}
+
+#[test]
+fn export_markdown_preserves_inline_formatting_and_distinct_locators_for_same_key() {
+    let mut lib = HashMap::new();
+    lib.insert(
+        "bringhurst2004".into(),
+        BookmarkCitation {
+            id: 1,
+            cite_key: "bringhurst2004".into(),
+            url: "https://example.org/elements".into(),
+            title: "The Elements of Typographic Style".into(),
+            authors: vec!["Bringhurst, Robert".into()],
+            date: Some("2004".into()),
+            publisher: Some("Hartley & Marks".into()),
+            doi: None,
+            folder: String::new(),
+            firefox_tags: Vec::new(),
+            accessed_at: "2026-04-12".into(),
+            enriched: true,
+            used_in_docs: Vec::new(),
+            is_bookmark: true,
+            visit_count: 1,
+            last_visit_secs: 0,
+            frecency: 100,
+            source: SourceKind::Bookmark,
+        },
+    );
+
+    let doc = DocumentBuffer::from_markdown(
+        "# Notes\n\nRead **carefully** [@bringhurst2004, p. 12] and check `code` plus $x^2$ [@bringhurst2004, p. 45].",
+    );
+    let occs = extract_document_citations(&doc);
+    assert_eq!(occs.len(), 2);
+
+    let chi = format_document_citations(
+        &occs,
+        &lib,
+        CitationStyle::ChicagoAuthorDate,
+        BibliographyPlacement::Bibliography,
+    );
+    let md = export_markdown(&doc, &chi);
+    assert!(!md.contains("[@bringhurst2004"));
+    assert!(md.contains("**carefully**"), "bold preserved: {md}");
+    assert!(md.contains("`code`"), "inline code preserved: {md}");
+    assert!(md.contains("$x^2$"), "inline math preserved: {md}");
+    assert!(md.contains("12") && md.contains("45"), "distinct page locators preserved: {md}");
+    assert!(md.contains("## Bibliography"), "bibliography heading present: {md}");
 }
 
 #[test]

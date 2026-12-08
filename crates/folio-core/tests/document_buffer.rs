@@ -7,10 +7,12 @@ use std::time::Instant;
 fn make_test_block(id: u64, text: &str, h: f32, measured: bool) -> Arc<Block> {
     let data = BlockData::text(text);
     let word_count = data.count_words();
+    let citations = folio_core::extract_block_citations(&data);
     Arc::new(Block {
         id,
         data,
         word_count,
+        citations,
         height_state: if measured {
             HeightState::Measured(h)
         } else {

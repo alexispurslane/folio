@@ -12,6 +12,7 @@
 //! - Every `Block` has a distinct non-zero `id`, finite non-negative height, and exact
 //!   `word_count == count_words_rope(&block.data)`.
 
+use crate::markdown::{CitationOccurrence, extract_block_citations};
 use crate::sum_tree::{BlockRangeIter, BlockSummary, BlockSumTree};
 use ropey::{Rope, RopeSlice};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -65,7 +66,7 @@ pub enum BlockType {
     Image,
     Table,
     Divider,
-    ManagedBibliography,
+    BibliographyEntry,
 }
 
 impl BlockType {
@@ -120,7 +121,7 @@ impl BlockType {
             Self::Image => "Image",
             Self::Table => "Table",
             Self::Divider => "Divider",
-            Self::ManagedBibliography => "Bibliography",
+            Self::BibliographyEntry => "Bibliography Entry",
         }
     }
 
@@ -141,7 +142,7 @@ impl BlockType {
             Self::Image => "IMG",
             Self::Table => "TBL",
             Self::Divider => "—",
-            Self::ManagedBibliography => "BIB",
+            Self::BibliographyEntry => "BIB",
         }
     }
 
@@ -192,8 +193,9 @@ impl BlockType {
                 raw_edit: None,
             },
             Self::Divider => BlockData::Divider,
-            Self::ManagedBibliography => BlockData::ManagedBibliography {
-                markdown: Rope::new(),
+            Self::BibliographyEntry => BlockData::BibliographyEntry {
+                cite_key: String::new(),
+                text: Rope::new(),
             },
         }
     }
@@ -252,9 +254,11 @@ pub enum BlockData {
         raw_edit: Option<Rope>,
     },
     Divider,
-    ManagedBibliography {
-        #[serde(with = "serde_rope")]
-        markdown: Rope,
+    BibliographyEntry {
+        #[serde(default)]
+        cite_key: String,
+        #[serde(default, with = "serde_rope")]
+        text: Rope,
     },
 }
 
@@ -303,6 +307,13 @@ impl BlockData {
         }
     }
 
+    pub fn bibliography_entry(cite_key: impl Into<String>, text: impl AsRef<str>) -> Self {
+        Self::BibliographyEntry {
+            cite_key: cite_key.into(),
+            text: Rope::from_str(text.as_ref()),
+        }
+    }
+
     pub fn block_type(&self) -> BlockType {
         match self {
             Self::Text { .. } => BlockType::Text,
@@ -322,7 +333,7 @@ impl BlockData {
             Self::Image { .. } => BlockType::Image,
             Self::Table { .. } => BlockType::Table,
             Self::Divider => BlockType::Divider,
-            Self::ManagedBibliography { .. } => BlockType::ManagedBibliography,
+            Self::BibliographyEntry { .. } => BlockType::BibliographyEntry,
         }
     }
 
@@ -340,10 +351,7 @@ impl BlockData {
     pub fn allows_internal_newlines(&self) -> bool {
         matches!(
             self,
-            Self::Code { .. }
-                | Self::Latex { .. }
-                | Self::Table { .. }
-                | Self::ManagedBibliography { .. }
+            Self::Code { .. } | Self::Latex { .. } | Self::Table { .. }
         )
     }
 
@@ -357,10 +365,10 @@ impl BlockData {
             | Self::Heading { text, .. }
             | Self::BulletItem { text }
             | Self::NumberedItem { text }
-            | Self::Quote { text } => rope_has_non_whitespace(text),
+            | Self::Quote { text }
+            | Self::BibliographyEntry { text, .. } => rope_has_non_whitespace(text),
             Self::Code { code, .. } => rope_has_non_whitespace(code),
             Self::Latex { tex } => rope_has_non_whitespace(tex),
-            Self::ManagedBibliography { markdown } => rope_has_non_whitespace(markdown),
         }
     }
 
@@ -371,10 +379,10 @@ impl BlockData {
             | Self::Heading { text, .. }
             | Self::BulletItem { text }
             | Self::NumberedItem { text }
-            | Self::Quote { text } => Cow::Borrowed(text),
+            | Self::Quote { text }
+            | Self::BibliographyEntry { text, .. } => Cow::Borrowed(text),
             Self::Code { code, .. } => Cow::Borrowed(code),
             Self::Latex { tex } => Cow::Borrowed(tex),
-            Self::ManagedBibliography { markdown } => Cow::Borrowed(markdown),
             Self::Image { alt, path, raw_edit } => {
                 if let Some(raw) = raw_edit {
                     Cow::Borrowed(raw)
@@ -404,10 +412,10 @@ impl BlockData {
             | Self::Heading { text, .. }
             | Self::BulletItem { text }
             | Self::NumberedItem { text }
-            | Self::Quote { text } => rope_to_cow(text),
+            | Self::Quote { text }
+            | Self::BibliographyEntry { text, .. } => rope_to_cow(text),
             Self::Code { code, .. } => rope_to_cow(code),
             Self::Latex { tex } => rope_to_cow(tex),
-            Self::ManagedBibliography { markdown } => rope_to_cow(markdown),
             Self::Image { alt, path, raw_edit } => {
                 if let Some(raw) = raw_edit {
                     rope_to_cow(raw)
@@ -431,16 +439,33 @@ impl BlockData {
     }
 
     /// O(1) UTF-8 byte length of the editable text.
+    /// Zero-allocation check for whether this block's editable rope contains `"[@"`.
+    pub fn contains_citation_start(&self) -> bool {
+        let rope = self.editable_rope();
+        let mut prev_lbracket = false;
+        for chunk in rope.chunks() {
+            let bytes = chunk.as_bytes();
+            if prev_lbracket && bytes.first() == Some(&b'@') {
+                return true;
+            }
+            if chunk.contains("[@") {
+                return true;
+            }
+            prev_lbracket = bytes.last() == Some(&b'[');
+        }
+        false
+    }
+
     pub fn editable_len(&self) -> usize {
         match self {
             Self::Text { text }
             | Self::Heading { text, .. }
             | Self::BulletItem { text }
             | Self::NumberedItem { text }
-            | Self::Quote { text } => text.len_bytes(),
+            | Self::Quote { text }
+            | Self::BibliographyEntry { text, .. } => text.len_bytes(),
             Self::Code { code, .. } => code.len_bytes(),
             Self::Latex { tex } => tex.len_bytes(),
-            Self::ManagedBibliography { markdown } => markdown.len_bytes(),
             Self::Image { alt, path, raw_edit } => {
                 if let Some(raw) = raw_edit {
                     raw.len_bytes()
@@ -475,7 +500,8 @@ impl BlockData {
             | Self::Heading { text, .. }
             | Self::BulletItem { text }
             | Self::NumberedItem { text }
-            | Self::Quote { text } => {
+            | Self::Quote { text }
+            | Self::BibliographyEntry { text, .. } => {
                 let (rem, delta) = replace_rope_range_incremental(text, byte_range, replacement);
                 (rem, Some(delta))
             }
@@ -485,11 +511,6 @@ impl BlockData {
             }
             Self::Latex { tex } => {
                 let (rem, delta) = replace_rope_range_incremental(tex, byte_range, replacement);
-                (rem, Some(delta))
-            }
-            Self::ManagedBibliography { markdown } => {
-                let (rem, delta) =
-                    replace_rope_range_incremental(markdown, byte_range, replacement);
                 (rem, Some(delta))
             }
             Self::Image {
@@ -583,7 +604,7 @@ impl BlockData {
             | Self::Quote { text } => count_words_rope(text.slice(..)),
             Self::Code { code, .. } => count_words_rope(code.slice(..)),
             Self::Latex { tex } => count_words_rope(tex.slice(..)),
-            Self::ManagedBibliography { markdown } => count_words_rope(markdown.slice(..)),
+            Self::BibliographyEntry { text, .. } => count_words_rope(text.slice(..)),
             Self::Image { .. } => count_words_str(&self.editable_text()),
         }
     }
@@ -621,7 +642,7 @@ impl BlockData {
             Self::Image { alt, path, .. } => format!("![{alt}]({path})"),
             Self::Table { headers, rows, .. } => format_table_markdown(headers, rows),
             Self::Divider => "---".to_owned(),
-            Self::ManagedBibliography { markdown } => markdown.to_string(),
+            Self::BibliographyEntry { text, .. } => text.to_string(),
         }
     }
 
@@ -696,6 +717,7 @@ pub struct Block {
     pub id: u64,
     pub data: BlockData,
     pub word_count: usize,
+    pub citations: Vec<CitationOccurrence>,
     pub height_state: HeightState,
     pub generation: u64,
 }
@@ -741,6 +763,26 @@ impl DocumentSnapshot {
     /// Jumps to the next block at or after `start_idx` whose height is not yet measured in O(log B).
     pub fn next_unmeasured_from(&self, start_idx: usize) -> Option<usize> {
         self.tree.next_unmeasured_from(start_idx)
+    }
+
+    /// O(1) count of inline citation occurrences across the entire document.
+    pub fn citation_count(&self) -> usize {
+        self.tree.summary().citation_count
+    }
+
+    /// O(C log B) extraction of all inline citations in exact document order via SumTree pruning.
+    pub fn collect_citations(&self) -> Vec<CitationOccurrence> {
+        self.tree.collect_citations()
+    }
+
+    /// O(1) count of derived `BibliographyEntry` blocks currently in the document.
+    pub fn bibliography_entry_count(&self) -> usize {
+        self.tree.summary().bibliography_entry_count
+    }
+
+    /// O(E log B) ascending block indices of all `BibliographyEntry` blocks via SumTree pruning.
+    pub fn bibliography_entry_indices(&self) -> Vec<usize> {
+        self.tree.bibliography_entry_indices()
     }
 }
 
@@ -814,11 +856,13 @@ impl DocumentBuffer {
 
         for data in list {
             let word_count = data.count_words();
+            let citations = extract_block_citations(&data);
             let est = data.estimate_height_px();
             nodes.push(Arc::new(Block {
                 id: next_id,
                 data,
                 word_count,
+                citations,
                 height_state: HeightState::Estimated(est),
                 generation: next_generation,
             }));
@@ -870,11 +914,13 @@ impl DocumentBuffer {
             };
             next_id = next_id.max(id + 1);
             let word_count = rec.data.count_words();
+            let citations = extract_block_citations(&rec.data);
             let est = rec.data.estimate_height_px();
             nodes.push(Arc::new(Block {
                 id,
                 data: rec.data,
                 word_count,
+                citations,
                 height_state: HeightState::Estimated(est),
                 generation: next_generation,
             }));
@@ -976,6 +1022,37 @@ impl DocumentBuffer {
 
     pub fn next_unmeasured_from(&self, start_idx: usize) -> Option<usize> {
         self.tree.next_unmeasured_from(start_idx)
+    }
+
+    /// O(1) count of inline citation occurrences across the entire document.
+    pub fn citation_count(&self) -> usize {
+        self.tree.summary().citation_count
+    }
+
+    /// O(C log B) extraction of all inline citations in exact document order via SumTree pruning.
+    pub fn collect_citations(&self) -> Vec<CitationOccurrence> {
+        self.tree.collect_citations()
+    }
+
+    /// O(1) count of derived `BibliographyEntry` blocks currently in the document.
+    pub fn bibliography_entry_count(&self) -> usize {
+        self.tree.summary().bibliography_entry_count
+    }
+
+    /// O(E log B) ascending block indices of all `BibliographyEntry` blocks via SumTree pruning.
+    pub fn bibliography_entry_indices(&self) -> Vec<usize> {
+        self.tree.bibliography_entry_indices()
+    }
+
+    /// Splices derived blocks (such as reconciled bibliography entries) without recording an undo
+    /// step, because derived blocks stay automatically in sync with prose undo and redo.
+    pub fn replace_blocks_without_undo(
+        &mut self,
+        start: usize,
+        remove_count: usize,
+        inserted: &[BlockData],
+    ) {
+        let _ = self.apply_splice_blocks(start, remove_count, inserted);
     }
 
     /// Computes the 1-based ordinal for a `NumberedItem` at `block_idx` from contiguous neighbors.
@@ -1306,7 +1383,7 @@ impl DocumentBuffer {
 
         if matches!(
             data,
-            BlockData::Divider | BlockData::Image { .. } | BlockData::ManagedBibliography { .. }
+            BlockData::Divider | BlockData::Image { .. } | BlockData::BibliographyEntry { .. }
         ) {
             return self.splice_with_undo(
                 block_idx + 1,
@@ -2067,6 +2144,7 @@ impl DocumentBuffer {
                     Some(d) => (b.word_count as isize + d).max(0) as usize,
                     None => b.data.count_words(),
                 };
+                b.citations = extract_block_citations(&b.data);
                 // Keep the previous measured height as the initial estimate while marking
                 // the block stale so lower blocks never bounce down/up on a keystroke frame.
                 let prev_h = b.height().max(16.0);
@@ -2089,6 +2167,7 @@ impl DocumentBuffer {
         let mut new_nodes = Vec::with_capacity(inserted.len());
         for data in inserted {
             let word_count = data.count_words();
+            let citations = extract_block_citations(data);
             let est = data.estimate_height_px();
             let id = self.next_id;
             self.next_id += 1;
@@ -2098,6 +2177,7 @@ impl DocumentBuffer {
                 id,
                 data: data.clone(),
                 word_count,
+                citations,
                 height_state: HeightState::Estimated(est),
                 generation,
             }));
@@ -2118,6 +2198,7 @@ impl DocumentBuffer {
                     id,
                     data,
                     word_count: 0,
+                    citations: Vec::new(),
                     height_state: HeightState::Estimated(est),
                     generation,
                 }),
@@ -2427,7 +2508,13 @@ fn make_block_with_rope(target: BlockType, existing: &BlockData, rope: Rope) -> 
             }
         }
         BlockType::Divider => BlockData::Divider,
-        BlockType::ManagedBibliography => BlockData::ManagedBibliography { markdown: rope },
+        BlockType::BibliographyEntry => BlockData::BibliographyEntry {
+            cite_key: match existing {
+                BlockData::BibliographyEntry { cite_key, .. } => cite_key.clone(),
+                _ => String::new(),
+            },
+            text: rope,
+        },
     }
 }
 
@@ -2552,7 +2639,8 @@ pub fn parse_markdown_to_blocks(md: &str) -> Vec<BlockData> {
         }
 
         if trimmed.starts_with(crate::markdown::BIBLIOGRAPHY_START) {
-            let start = i;
+            // Skip legacy HTML comment bibliography wrapper blocks; derived bibliography
+            // entries are reconciled automatically from inline prose citations on load.
             i += 1;
             while i < lines.len() && !lines[i].trim().starts_with(crate::markdown::BIBLIOGRAPHY_END)
             {
@@ -2561,9 +2649,6 @@ pub fn parse_markdown_to_blocks(md: &str) -> Vec<BlockData> {
             if i < lines.len() {
                 i += 1;
             }
-            out.push(BlockData::ManagedBibliography {
-                markdown: Rope::from_str(&lines[start..i].join("\n")),
-            });
             continue;
         }
 

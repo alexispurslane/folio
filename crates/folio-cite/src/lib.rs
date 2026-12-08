@@ -15,7 +15,9 @@ pub mod sync_cloud;
 
 pub use csl::{FormattedBibEntry, FormattedDocumentCitations, format_document_citations};
 pub use enrich::{fetch_url_metadata, parse_html_metadata};
-pub use export::{export_bibtex, export_csl_json, export_hayagriva_yaml, export_html};
+pub use export::{
+    export_bibtex, export_csl_json, export_hayagriva_yaml, export_html, export_markdown,
+};
 pub use favicon::{
     fetch_domain_favicon, fetch_favicon_from_urls, normalize_favicon_to_png,
     read_firefox_favicons_wal_safe,

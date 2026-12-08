@@ -105,10 +105,22 @@ pub fn break_lines_knuth_plass<T>(
     line_width: f32,
     alignment: AlignmentMode,
 ) -> Vec<BrokenLine> {
+    break_lines_knuth_plass_with_indent(items, line_width, 0.0, alignment)
+}
+
+/// Breaks a Knuth-Plass item stream into globally optimal lines where line 0 uses `line_width`
+/// and continuation lines (`1..`) narrow to `line_width - hanging_indent_px`.
+pub fn break_lines_knuth_plass_with_indent<T>(
+    items: &[KpItem<T>],
+    line_width: f32,
+    hanging_indent_px: f32,
+    alignment: AlignmentMode,
+) -> Vec<BrokenLine> {
     if items.is_empty() {
         return Vec::new();
     }
     let target_w = line_width.max(40.0);
+    let hang = hanging_indent_px.clamp(0.0, (target_w - 40.0).max(0.0));
 
     // Precompute prefix sums of natural width, stretch, and shrink over `items`.
     let n = items.len();
@@ -155,6 +167,7 @@ pub fn break_lines_knuth_plass<T>(
             &sum_y,
             &sum_z,
             target_w,
+            hang,
             alignment,
             max_ratio,
             emergency_stretch,
@@ -164,7 +177,7 @@ pub fn break_lines_knuth_plass<T>(
     }
 
     // Fallback (only if a single unbreakable box exceeds target_w + emergency shrink).
-    break_lines_greedy(items, target_w)
+    break_lines_greedy(items, (target_w - hang).max(40.0))
 }
 
 #[derive(Clone, Copy)]
@@ -187,6 +200,7 @@ fn solve_kp_dp<T>(
     sum_y: &[f64],
     sum_z: &[f64],
     target_w: f32,
+    hanging_indent_px: f32,
     alignment: AlignmentMode,
     max_ratio: f32,
     emergency_stretch: f32,
@@ -244,11 +258,16 @@ fn solve_kp_dp<T>(
             let raw_w = (sum_w[end_pos] - sum_w[start_pos]) as f32 + pen_w - left_hang - right_hang;
             let stretch = (sum_y[end_pos] - sum_y[start_pos]) as f32 + emergency_stretch;
             let shrink = (sum_z[end_pos] - sum_z[start_pos]) as f32;
+            let line_target_w = if a_idx == 0 {
+                target_w
+            } else {
+                (target_w - hanging_indent_px).max(40.0)
+            };
 
             let is_forced_last = is_final_end || pen_val <= FORCED_BREAK_PENALTY;
             let ratio = compute_ratio(
                 raw_w,
-                target_w,
+                line_target_w,
                 stretch,
                 shrink,
                 alignment,
@@ -257,7 +276,7 @@ fn solve_kp_dp<T>(
 
             // If this line is already overfull past shrink tolerance, earlier starts are even longer.
             if ratio < -1.0 {
-                // Allow a single indivisible box wider than target_w so we never dead-end.
+                // Allow a single indivisible box wider than line_target_w so we never dead-end.
                 let single_box = count_boxes(items, start_pos, end_pos) <= 1;
                 if !single_box {
                     break;
@@ -268,11 +287,11 @@ fn solve_kp_dp<T>(
             }
 
             let clamped_r = ratio.clamp(-1.0, max_ratio);
-            let badness = if is_forced_last && raw_w <= target_w {
+            let badness = if is_forced_last && raw_w <= line_target_w {
                 0.0_f32
             } else if alignment == AlignmentMode::RaggedRight {
                 // Minimize squared slack variance for balanced ragged edges.
-                let slack = (target_w - raw_w).max(0.0) / target_w;
+                let slack = (line_target_w - raw_w).max(0.0) / line_target_w;
                 100.0 * slack * slack * 4.0
             } else {
                 (100.0 * clamped_r.abs().powi(3)).min(10_000.0)
@@ -304,7 +323,7 @@ fn solve_kp_dp<T>(
                 best_for_end = Some(DpNode {
                     demerits: total_d,
                     prev_bp_idx: a_idx,
-                    ratio: if is_forced_last && raw_w <= target_w {
+                    ratio: if is_forced_last && raw_w <= line_target_w {
                         0.0
                     } else {
                         clamped_r

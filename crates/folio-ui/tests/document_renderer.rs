@@ -430,3 +430,104 @@ fn image_block_emits_aspect_preserved_rect_even_when_focused() {
         .count();
     assert_eq!(caret_quads, 0);
 }
+
+#[test]
+fn bibliography_entry_renders_with_hanging_indent_and_no_blinking_caret() {
+    let mut doc = DocumentBuffer::from_markdown("## Works Cited");
+    doc.insert_block(
+        1,
+        BlockData::bibliography_entry(
+            "bringhurst2004",
+            "Bringhurst, Robert. *The Elements of Typographic Style*. Hartley & Marks, 2004. https://example.org/elements-of-typographic-style",
+        ),
+        DocPos::ZERO,
+    );
+    let mut session = EditorSession::new();
+    session.cursor = DocPos::new(1, 0); // Focus directly on the BibliographyEntry block.
+
+    let fonts = FontLibrary::load_default();
+    let mut layout = ParagraphLayoutEngine::new(fonts);
+    let mut atlas = GlyphAtlas::new(1024, 1024);
+
+    let typo = TypographyConfig {
+        measure_px: 460.0,
+        ..TypographyConfig::default()
+    };
+    let params = DocumentFrameParams {
+        viewport_width: 900.0,
+        viewport_height: 700.0,
+        scroll_y: 0.0,
+        scale_factor: 1.0,
+        theme: PaperTheme::PaperLight,
+        typo,
+        raster_mode: RasterMode::Grayscale,
+        focus_dimming: FocusDimmingMode::Off,
+        typewriter_scroll: false,
+        ime_preedit: None,
+        show_caret: true,
+        drop_indicator_y: None,
+        dragging_block: None,
+        selected_blocks: BTreeSet::new(),
+        image_dimensions: HashMap::new(),
+    };
+
+    let frame = build_document_frame(&mut doc, &session, &mut layout, None, &mut atlas, &params, |_| None);
+    let bib_rect = frame
+        .block_rects
+        .iter()
+        .find(|br| br.block_type == BlockType::BibliographyEntry)
+        .expect("expected visible BibliographyEntry rect");
+
+    // Collect glyph quads inside the bibliography entry and group by visual row (y).
+    let bib_glyphs: Vec<_> = frame
+        .quads
+        .iter()
+        .filter(|q| {
+            q.kind == 1
+                && q.pos_size[1] >= bib_rect.y - 4.0
+                && q.pos_size[1] <= bib_rect.y + bib_rect.height
+        })
+        .collect();
+    let min_y = bib_glyphs
+        .iter()
+        .map(|q| q.pos_size[1])
+        .fold(f32::INFINITY, f32::min);
+    let first_line_min_x = bib_glyphs
+        .iter()
+        .filter(|q| (q.pos_size[1] - min_y).abs() < 12.0)
+        .map(|q| q.pos_size[0])
+        .fold(f32::INFINITY, f32::min);
+    let cont_line_min_x = bib_glyphs
+        .iter()
+        .filter(|q| q.pos_size[1] > min_y + 14.0)
+        .map(|q| q.pos_size[0])
+        .fold(f32::INFINITY, f32::min);
+    assert!(
+        cont_line_min_x.is_finite() && cont_line_min_x >= first_line_min_x + 22.0,
+        "continuation lines must be hanging-indented: first_x={first_line_min_x}, cont_x={cont_line_min_x}"
+    );
+
+    // Focused BibliographyEntry must draw its left accent bar outside the text column
+    // (x < bib_rect.x), NOT an inline text caret inside the text column (x >= bib_rect.x).
+    let palette = PaperTheme::PaperLight.palette();
+    let inline_caret_quads = frame
+        .quads
+        .iter()
+        .filter(|q| q.kind == 0 && q.fg_color == palette.caret && q.pos_size[0] >= bib_rect.x - 1.0)
+        .count();
+    assert_eq!(
+        inline_caret_quads, 0,
+        "BibliographyEntry must not draw an inline blinking caret"
+    );
+    let accent_bars = frame
+        .quads
+        .iter()
+        .filter(|q| {
+            q.kind == 0
+                && q.fg_color == palette.accent
+                && q.pos_size[0] < bib_rect.x - 2.0
+                && q.pos_size[2] <= 3.0
+        })
+        .count();
+    assert_eq!(accent_bars, 1, "focused BibliographyEntry should show its subtle left accent bar");
+}

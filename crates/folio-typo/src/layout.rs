@@ -3,7 +3,7 @@
 
 use crate::fonts::{ArticleFont, FontLibrary};
 use crate::knuth_plass::{
-    AlignmentMode, KpItem, break_lines_knuth_plass, hyphenate_word_en_us,
+    AlignmentMode, KpItem, break_lines_knuth_plass_with_indent, hyphenate_word_en_us,
     optical_protrusion_factors,
 };
 use crate::math::MathLayoutEngine;
@@ -34,6 +34,7 @@ pub struct TypographyConfig {
     pub enable_ligatures: bool,
     pub enable_hyphenation: bool,
     pub enable_hanging_punctuation: bool,
+    pub hanging_indent_px: f32,
     pub display_scale: f32,
 }
 
@@ -48,6 +49,7 @@ impl Default for TypographyConfig {
             enable_ligatures: true,
             enable_hyphenation: true,
             enable_hanging_punctuation: true,
+            hanging_indent_px: 0.0,
             display_scale: 1.0,
         }
     }
@@ -497,7 +499,12 @@ impl ParagraphLayoutEngine {
 
             let (kp_items, glue_ranges) =
                 build_kp_items(full_text, &atoms, config);
-            let broken = break_lines_knuth_plass(&kp_items, config.measure_px, config.alignment);
+            let broken = break_lines_knuth_plass_with_indent(
+                &kp_items,
+                config.measure_px,
+                config.hanging_indent_px,
+                config.alignment,
+            );
             let last_line_idx = broken.len().saturating_sub(1);
 
             for (line_idx, bl) in broken.iter().enumerate() {
@@ -518,7 +525,12 @@ impl ParagraphLayoutEngine {
                     .max(12.0);
                 let baseline_y = y_cursor + line_height * 0.74;
 
-                let mut x = -bl.left_hang_px;
+                let line_indent = if line_idx > 0 {
+                    config.hanging_indent_px.max(0.0)
+                } else {
+                    0.0
+                };
+                let mut x = line_indent - bl.left_hang_px;
                 let mut glyphs = Vec::new();
                 let mut inline_boxes = Vec::new();
                 let mut caret_spans = Vec::new();
@@ -1014,15 +1026,62 @@ fn emit_word_with_hyphenation(
     };
 
     if breaks.is_empty() {
-        let width: f32 = word_atoms.iter().map(|a| a.advance).sum();
-        out.push(KpItem::Box {
-            width,
-            left_protrusion,
-            right_protrusion,
-            payload: BoxPayload {
-                atoms: word_atoms.to_vec(),
-            },
-        });
+        // Allow zero-width breaks after `/`, `-`, `?`, `&`, `=` inside long URLs or hyphenated
+        // tokens so web citations and long paths wrap cleanly inside the measure.
+        let mut split_indices = Vec::new();
+        for (idx, atom) in word_atoms.iter().enumerate() {
+            if idx + 1 < word_atoms.len()
+                && let Some(slice) = text.get(atom.byte_range.clone())
+                && matches!(slice, "/" | "-" | "?" | "&" | "=")
+            {
+                split_indices.push(idx + 1);
+            }
+        }
+        if split_indices.is_empty() {
+            let width: f32 = word_atoms.iter().map(|a| a.advance).sum();
+            out.push(KpItem::Box {
+                width,
+                left_protrusion,
+                right_protrusion,
+                payload: BoxPayload {
+                    atoms: word_atoms.to_vec(),
+                },
+            });
+            return;
+        }
+        let mut seg_start = 0usize;
+        for &split_at in &split_indices {
+            if split_at > seg_start {
+                let slice = &word_atoms[seg_start..split_at];
+                let width: f32 = slice.iter().map(|a| a.advance).sum();
+                out.push(KpItem::Box {
+                    width,
+                    left_protrusion: if seg_start == 0 { left_protrusion } else { 0.0 },
+                    right_protrusion: 0.0,
+                    payload: BoxPayload {
+                        atoms: slice.to_vec(),
+                    },
+                });
+                out.push(KpItem::Penalty {
+                    width: 0.0,
+                    penalty: 60.0,
+                    flagged: false,
+                });
+                seg_start = split_at;
+            }
+        }
+        if seg_start < word_atoms.len() {
+            let slice = &word_atoms[seg_start..];
+            let width: f32 = slice.iter().map(|a| a.advance).sum();
+            out.push(KpItem::Box {
+                width,
+                left_protrusion: if seg_start == 0 { left_protrusion } else { 0.0 },
+                right_protrusion,
+                payload: BoxPayload {
+                    atoms: slice.to_vec(),
+                },
+            });
+        }
         return;
     }
 
@@ -1138,6 +1197,7 @@ fn hash_projection_key(projection: &DisplayProjection, config: &TypographyConfig
     config.enable_ligatures.hash(&mut h);
     config.enable_hyphenation.hash(&mut h);
     config.enable_hanging_punctuation.hash(&mut h);
+    config.hanging_indent_px.to_bits().hash(&mut h);
     config.display_scale.to_bits().hash(&mut h);
     h.finish()
 }

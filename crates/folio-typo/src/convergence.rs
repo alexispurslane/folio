@@ -2,9 +2,10 @@
 //! `DocumentSnapshot` clones so total scroll height converges with zero UI-thread stalls.
 
 use crate::fonts::FontLibrary;
+use crate::knuth_plass::AlignmentMode;
 use crate::layout::{ParagraphLayoutEngine, TypographyConfig};
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
-use folio_core::{DocumentSnapshot, project_block_data};
+use folio_core::{BlockData, DocumentSnapshot, project_block_data};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -50,7 +51,15 @@ impl HeightConvergenceWorker {
                         }
                         let block = snapshot.block(block_idx);
                         let proj = project_block_data(&block.data, None, |_| None);
-                        let laid = engine.layout_projection(&proj, &config);
+                        let laid = if matches!(block.data, BlockData::BibliographyEntry { .. }) {
+                            let mut bib_cfg = config.clone();
+                            bib_cfg.font_size_px = (config.font_size_px * 0.94).max(13.0);
+                            bib_cfg.alignment = AlignmentMode::RaggedRight;
+                            bib_cfg.hanging_indent_px = 28.0;
+                            engine.layout_projection(&proj, &bib_cfg)
+                        } else {
+                            engine.layout_projection(&proj, &config)
+                        };
 
                         let msg = MeasuredBlockHeight {
                             version: snapshot.version,

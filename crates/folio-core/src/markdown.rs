@@ -561,14 +561,16 @@ where
             };
             verbatim_projection(&raw, style)
         }
-        BlockData::ManagedBibliography { .. } => {
+        BlockData::BibliographyEntry { .. } => {
             let text = data.editable_text();
             let inlines = parse_inlines(&text, 0);
             let parsed = ParsedBlock {
                 kind: BlockKind::ManagedBibliography,
                 inlines,
             };
-            project_block(&text, &parsed, cursor_in_block, resolve_citation)
+            // Always project bibliography entries cleanly (hiding `*` italic markers) so
+            // scholarly titles display in print italics even if clicked.
+            project_block(&text, &parsed, None, resolve_citation)
         }
         BlockData::Text { .. } => {
             let text = data.editable_text();
@@ -626,30 +628,62 @@ fn verbatim_projection(text: &str, style: RunStyle) -> DisplayProjection {
     }
 }
 
-/// Extracts all Pandoc citations in document order across inline-Markdown blocks,
-/// skipping code blocks, LaTeX blocks, dividers, and managed bibliographies.
-pub fn extract_document_citations(doc: &DocumentBuffer) -> Vec<CitationOccurrence> {
+/// Extracts all Pandoc citations inside a single block (with `block_idx == 0`; callers fill in
+/// the live index during `BlockSumTree` traversal). Short-circuits in O(1) when the block does
+/// not support inline Markdown or contains no `[@` sequence.
+pub fn extract_block_citations(data: &BlockData) -> Vec<CitationOccurrence> {
+    if !data.supports_inline_markdown() || !data.contains_citation_start() {
+        return Vec::new();
+    }
+    let text = data.editable_text();
+    let inlines = parse_inlines(&text, 0);
     let mut out = Vec::new();
-    for (block_idx, block) in doc.iter_blocks(0..doc.block_count()).enumerate() {
-        if !block.data.supports_inline_markdown() {
-            continue;
-        }
-        let text = block.data.editable_text();
-        let inlines = parse_inlines(&text, 0);
-        for span in inlines {
-            if let InlineKind::Citation { items } = span.kind {
-                let start = span.raw_range.start;
-                let end = span.raw_range.end;
-                out.push(CitationOccurrence {
-                    block_idx,
-                    byte_range: start..end,
-                    pos_range: DocPos::new(block_idx, start)..DocPos::new(block_idx, end),
-                    items,
-                });
-            }
+    for span in inlines {
+        if let InlineKind::Citation { items } = span.kind {
+            let start = span.raw_range.start;
+            let end = span.raw_range.end;
+            out.push(CitationOccurrence {
+                block_idx: 0,
+                byte_range: start..end,
+                pos_range: DocPos::new(0, start)..DocPos::new(0, end),
+                items,
+            });
         }
     }
     out
+}
+
+/// Replaces every inline Pandoc citation span inside `text` using `format_citation`, while
+/// leaving all surrounding Markdown (`**bold**`, `*italic*`, `` `code` ``, `$math$`, links)
+/// completely intact.
+pub fn replace_inline_citations<F>(text: &str, mut format_citation: F) -> String
+where
+    F: FnMut(&[CitationToken]) -> String,
+{
+    if !text.contains("[@") {
+        return text.to_owned();
+    }
+    let inlines = parse_inlines(text, 0);
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    for span in inlines {
+        if let InlineKind::Citation { items } = span.kind
+            && span.raw_range.start >= cursor
+            && span.raw_range.end <= text.len()
+        {
+            out.push_str(&text[cursor..span.raw_range.start]);
+            out.push_str(&format_citation(&items));
+            cursor = span.raw_range.end;
+        }
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+/// Extracts all Pandoc citations in exact document order in O(C log B) time using
+/// `BlockSumTree`'s cached per-block citations and subtree summary pruning.
+pub fn extract_document_citations(doc: &DocumentBuffer) -> Vec<CitationOccurrence> {
+    doc.collect_citations()
 }
 
 /// Extracts all typed `Heading` blocks in document order for the outline drawer.
@@ -701,52 +735,135 @@ pub fn detect_active_citation_trigger(
     })
 }
 
-/// Inserts, updates, or removes the managed bibliography block inside `doc`.
-/// Returns `true` if `doc` changed, or `false` if the block was already identical.
-pub fn upsert_managed_bibliography(doc: &mut DocumentBuffer, rendered_markdown: &str) -> bool {
-    let body = rendered_markdown.trim();
-    let existing_idx = doc
-        .iter_blocks(0..doc.block_count())
-        .position(|b| matches!(b.data, BlockData::ManagedBibliography { .. }));
+/// Standard heading titles managed by `reconcile_bibliography`.
+const MANAGED_BIB_HEADINGS: &[&str] = &["Works Cited", "Bibliography", "Notes", "References"];
 
-    if body.is_empty() {
-        let Some(idx) = existing_idx else {
+/// Desired content for one derived `BlockData::BibliographyEntry` block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BibliographyEntrySpec {
+    pub cite_key: String,
+    pub formatted_markdown: String,
+}
+
+/// Returns true when `idx` is the Level-2 bibliography heading immediately preceding the first
+/// derived `BibliographyEntry` block in `doc`.
+pub fn is_managed_bibliography_heading(doc: &DocumentBuffer, idx: usize) -> bool {
+    let entries = doc.bibliography_entry_indices();
+    let Some(&first_entry) = entries.first() else {
+        return false;
+    };
+    first_entry == idx + 1 && is_standard_bib_heading_block(&doc.block(idx).data)
+}
+
+fn is_standard_bib_heading_block(data: &BlockData) -> bool {
+    matches!(
+        data,
+        BlockData::Heading { level: 2, text }
+            if MANAGED_BIB_HEADINGS.iter().any(|h| *h == text.to_string().trim())
+    )
+}
+
+/// Reconciles the derived bibliography section (one Level-2 `Heading` followed by one
+/// `BibliographyEntry` block per cited source) against `entries` in O(E log B) time without
+/// recording an undo entry.
+///
+/// - When `entries` is empty, removes all `BibliographyEntry` blocks and their preceding managed
+///   heading.
+/// - When `entries` matches the existing heading and entry blocks exactly, performs no mutation
+///   and returns `false`.
+pub fn reconcile_bibliography(
+    doc: &mut DocumentBuffer,
+    heading_title: &str,
+    entries: &[BibliographyEntrySpec],
+) -> bool {
+    let existing = doc.bibliography_entry_indices();
+    let heading_clean = heading_title.trim();
+
+    if entries.is_empty() {
+        if existing.is_empty() {
             return false;
-        };
-        let end = doc.end_pos();
-        doc.delete_block(idx, end);
+        }
+        let first = existing[0];
+        let has_heading =
+            first > 0 && is_standard_bib_heading_block(&doc.block(first - 1).data);
+        let is_contiguous = existing
+            .windows(2)
+            .all(|w| w[1] == w[0] + 1);
+        if is_contiguous {
+            let start = if has_heading { first - 1 } else { first };
+            let count = existing.len() + usize::from(has_heading);
+            doc.replace_blocks_without_undo(start, count, &[]);
+        } else {
+            for &idx in existing.iter().rev() {
+                doc.replace_blocks_without_undo(idx, 1, &[]);
+            }
+            if has_heading && first - 1 < doc.block_count()
+                && is_standard_bib_heading_block(&doc.block(first - 1).data)
+            {
+                doc.replace_blocks_without_undo(first - 1, 1, &[]);
+            }
+        }
         return true;
     }
 
-    let managed_markdown = format!("{BIBLIOGRAPHY_START}\n{body}\n{BIBLIOGRAPHY_END}");
+    let first = existing.first().copied();
+    let has_heading = first.is_some_and(|f| {
+        f > 0 && is_standard_bib_heading_block(&doc.block(f - 1).data)
+    });
+    let is_contiguous = !existing.is_empty() && existing.windows(2).all(|w| w[1] == w[0] + 1);
 
-    if let Some(idx) = existing_idx {
-        if let BlockData::ManagedBibliography { ref markdown } = doc.block(idx).data
-            && markdown.len_bytes() == managed_markdown.len()
-            && *markdown == managed_markdown
-        {
-            return false;
+    // Fast path: check whether existing heading + entry blocks already match 1:1.
+    if is_contiguous && has_heading && existing.len() == entries.len() {
+        let heading_idx = existing[0] - 1;
+        let heading_matches = matches!(
+            &doc.block(heading_idx).data,
+            BlockData::Heading { level: 2, text } if text.to_string().trim() == heading_clean
+        );
+        if heading_matches {
+            let all_entries_match = existing.iter().zip(entries.iter()).all(|(&idx, spec)| {
+                matches!(
+                    &doc.block(idx).data,
+                    BlockData::BibliographyEntry { cite_key, text }
+                        if cite_key == &spec.cite_key && *text == spec.formatted_markdown
+                )
+            });
+            if all_entries_match {
+                return false;
+            }
         }
-        let len = doc.block_text_len(idx);
-        let cur = DocPos::new(idx, 0);
-        doc.replace_range(
-            DocPos::new(idx, 0)..DocPos::new(idx, len),
-            &managed_markdown,
-            cur,
-        );
-        true
-    } else {
-        let insert_idx = doc.block_count();
-        let end = doc.end_pos();
-        doc.insert_block(
-            insert_idx,
-            BlockData::ManagedBibliography {
-                markdown: ropey::Rope::from_str(&managed_markdown),
-            },
-            end,
-        );
-        true
     }
+
+    let mut desired = Vec::with_capacity(entries.len() + 1);
+    desired.push(BlockData::heading(2, heading_clean));
+    for spec in entries {
+        desired.push(BlockData::BibliographyEntry {
+            cite_key: spec.cite_key.clone(),
+            text: ropey::Rope::from_str(&spec.formatted_markdown),
+        });
+    }
+
+    if is_contiguous {
+        let f = existing[0];
+        let start = if has_heading { f - 1 } else { f };
+        let remove_count = existing.len() + usize::from(has_heading);
+        doc.replace_blocks_without_undo(start, remove_count, &desired);
+    } else {
+        if !existing.is_empty() {
+            for &idx in existing.iter().rev() {
+                doc.replace_blocks_without_undo(idx, 1, &[]);
+            }
+            if let Some(f) = first
+                && has_heading
+                && f - 1 < doc.block_count()
+                && is_standard_bib_heading_block(&doc.block(f - 1).data)
+            {
+                doc.replace_blocks_without_undo(f - 1, 1, &[]);
+            }
+        }
+        let end = doc.block_count();
+        doc.replace_blocks_without_undo(end, 0, &desired);
+    }
+    true
 }
 
 fn push_verbatim(

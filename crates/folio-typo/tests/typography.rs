@@ -378,3 +378,40 @@ fn wrapped_line_layout_and_hit_testing_stay_identical_across_hidpi_scales() {
         );
     }
 }
+
+#[test]
+fn hanging_indent_shifts_continuation_lines_without_overflowing_measure() {
+    let fonts = FontLibrary::load_default();
+    let mut engine = ParagraphLayoutEngine::new(fonts);
+    let entry = "Bringhurst, Robert. The Elements of Typographic Style: Version 4.0, Twentieth Anniversary Edition. Hartley & Marks Publishers, 2012. https://example.org/elements-of-typographic-style";
+    let cfg = TypographyConfig {
+        measure_px: 460.0,
+        hanging_indent_px: 28.0,
+        ..TypographyConfig::default()
+    };
+    let laid = engine.layout_plain(entry, &cfg);
+    assert!(
+        laid.lines.len() >= 3,
+        "expected bibliography entry to wrap across at least 3 lines, got {}",
+        laid.lines.len()
+    );
+    let line0_x = laid.lines[0].glyphs.first().expect("line 0 glyph").x;
+    let line1_x = laid.lines[1].glyphs.first().expect("line 1 glyph").x;
+    assert!(line0_x < 6.0, "line 0 should start flush left, got x={line0_x}");
+    assert!(
+        (line1_x - 28.0).abs() < 4.0,
+        "continuation line 1 should start at hanging indent ~28px, got x={line1_x}"
+    );
+    for (idx, line) in laid.lines.iter().enumerate() {
+        let max_right = line
+            .glyphs
+            .iter()
+            .map(|g| g.x + g.advance)
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_right <= cfg.measure_px + 12.0,
+            "line {idx} overflowed measure {}: max_right={max_right}",
+            cfg.measure_px
+        );
+    }
+}

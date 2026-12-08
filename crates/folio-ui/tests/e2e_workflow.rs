@@ -4,11 +4,11 @@
 use folio_cite::{
     BibliographyPlacement, BookmarkCitation, CitationSearchIndex, CitationStore, CitationStyle,
     RawFirefoxBookmark, SourceKind, export_bibtex, export_csl_json, export_hayagriva_yaml,
-    export_html, format_document_citations, read_firefox_bookmarks_wal_safe,
+    export_html, export_markdown, format_document_citations, read_firefox_bookmarks_wal_safe,
 };
 use folio_core::{
-    BlockType, DocPos, DocumentBuffer, EditorCommand, EditorSession,
-    detect_active_citation_trigger, extract_document_citations, upsert_managed_bibliography,
+    BibliographyEntrySpec, BlockType, DocPos, DocumentBuffer, EditorCommand, EditorSession,
+    detect_active_citation_trigger, extract_document_citations, reconcile_bibliography,
 };
 use folio_typo::{
     FontLibrary, GlyphAtlas, MathLayoutEngine, ParagraphLayoutEngine, RasterMode, TypographyConfig,
@@ -155,8 +155,12 @@ fn end_to_end_firefox_wal_to_citation_autocomplete_csl_render_and_exports() {
         CitationStyle::Mla,
         BibliographyPlacement::Bibliography,
     );
-    upsert_managed_bibliography(&mut doc, &mla.managed_markdown);
+    reconcile_bibliography(&mut doc, &mla.heading_title, &mla.bibliography_specs());
     assert!(doc.text().contains("## Works Cited"));
+    assert_eq!(doc.bibliography_entry_count(), 1);
+    let rendered_mla_md = export_markdown(&doc, &mla);
+    assert!(!rendered_mla_md.contains(&format!("[@{chosen_key}]")));
+    assert!(rendered_mla_md.contains("## Works Cited"));
 
     let footnotes = format_document_citations(
         &occs,
@@ -165,9 +169,17 @@ fn end_to_end_firefox_wal_to_citation_autocomplete_csl_render_and_exports() {
         BibliographyPlacement::Footnote,
     );
     assert_eq!(footnotes.inline_labels, vec!["¹"]);
-    upsert_managed_bibliography(&mut doc, &footnotes.managed_markdown);
+    reconcile_bibliography(
+        &mut doc,
+        &footnotes.heading_title,
+        &footnotes.bibliography_specs(),
+    );
     assert!(doc.text().contains("## Notes"));
     assert!(!doc.text().contains("## Works Cited"));
+    let rendered_fn_md = export_markdown(&doc, &footnotes);
+    assert!(rendered_fn_md.contains("[^1]"));
+    assert!(rendered_fn_md.contains("[^1]: "));
+    assert!(!rendered_fn_md.contains(&format!("[@{chosen_key}]")));
 
     // 5. Render the frame cleanly with inline citation labels resolved.
     let fonts = FontLibrary::load_default();
@@ -499,8 +511,34 @@ fn verifies_200k_word_open_edit_resize_and_50k_bookmark_search_budgets() {
     let search_ms = t_search.elapsed().as_secs_f64() * 1000.0;
     assert_eq!(hits[0].cite_key, "ref-42123");
 
+    // 6. Verify O(C log B) SumTree citation extraction + O(E log B) bibliography reconciliation
+    // on a 200,000-word manuscript with 50 scattered citations (zero full-prose scan).
+    let total_blocks = doc.block_count();
+    let mut specs = Vec::with_capacity(50);
+    for i in 0..50usize {
+        let b = ((i + 1) * (total_blocks / 55)).min(total_blocks - 1);
+        let len = doc.block_text_len(b);
+        let key = format!("ref_{i}");
+        doc.insert_text(DocPos::new(b, len), &format!(" [@{key}]"));
+        specs.push(BibliographyEntrySpec {
+            cite_key: key.clone(),
+            formatted_markdown: format!("Author {i}. *Work {i}*. 2024."),
+        });
+    }
+    let t_cite = Instant::now();
+    for _ in 0..100 {
+        let occs = extract_document_citations(&doc);
+        assert_eq!(occs.len(), 50);
+    }
+    let avg_cite_extract_us = (t_cite.elapsed().as_secs_f64() * 1_000_000.0) / 100.0;
+
+    let t_reconcile = Instant::now();
+    assert!(reconcile_bibliography(&mut doc, "Works Cited", &specs));
+    let reconcile_us = t_reconcile.elapsed().as_secs_f64() * 1_000_000.0;
+    assert_eq!(doc.bibliography_entry_count(), 50);
+
     eprintln!(
-        "[200k-word perf] open={open_ms:.2}ms avg_keystroke_frame={avg_keystroke_frame_ms:.2}ms resize={resize_ms:.2}ms search_50k={search_ms:.2}ms"
+        "[200k-word perf] open={open_ms:.2}ms avg_keystroke_frame={avg_keystroke_frame_ms:.2}ms resize={resize_ms:.2}ms search_50k={search_ms:.2}ms cite_extract_50={avg_cite_extract_us:.1}us reconcile_50={reconcile_us:.1}us"
     );
 
     if !cfg!(debug_assertions) {
@@ -517,9 +555,17 @@ fn verifies_200k_word_open_edit_resize_and_50k_bookmark_search_budgets() {
             search_ms < 5.0,
             "release 50k search took {search_ms:.2}ms (budget < 5ms)"
         );
+        assert!(
+            avg_cite_extract_us < 250.0,
+            "release 200k-word SumTree citation extraction took {avg_cite_extract_us:.1}us (budget < 250us)"
+        );
     } else {
         assert!(open_ms < 150.0, "debug open took {open_ms:.2}ms");
         assert!(resize_ms < 150.0, "debug resize took {resize_ms:.2}ms");
         assert!(search_ms < 30.0, "debug 50k search took {search_ms:.2}ms");
+        assert!(
+            avg_cite_extract_us < 5_000.0,
+            "debug 200k-word SumTree citation extraction took {avg_cite_extract_us:.1}us"
+        );
     }
 }

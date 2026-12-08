@@ -1,9 +1,9 @@
 //! Portable exporters for BibTeX, CSL-JSON, Hayagriva YAML, and self-contained HTML essays.
 
 use crate::csl::FormattedDocumentCitations;
-use crate::model::BookmarkCitation;
-use folio_core::DocumentBuffer;
-use std::collections::HashMap;
+use crate::model::{BibliographyPlacement, BookmarkCitation};
+use folio_core::{BlockData, DocumentBuffer};
+use std::cell::Cell;
 
 /// Exports citations in portable BibTeX / BibLaTeX format.
 pub fn export_bibtex(citations: &[BookmarkCitation]) -> String {
@@ -134,6 +134,113 @@ pub fn export_hayagriva_yaml(citations: &[BookmarkCitation]) -> String {
     out
 }
 
+/// Exports the full document as publication-ready Markdown where every inline Pandoc citation
+/// (`[@cite_key]`) is replaced by its chosen style's rendered citation (for example
+/// `(Bringhurst 2004)` or Markdown footnotes `[^1]`), followed by the formatted bibliography.
+pub fn export_markdown(
+    doc: &DocumentBuffer,
+    formatted: &FormattedDocumentCitations,
+) -> String {
+    let mut blocks_out: Vec<String> = Vec::with_capacity(doc.block_count() + formatted.entries.len());
+    let mut occ_idx = 0usize;
+    let mut numbered_ordinal = 0usize;
+
+    let mut format_occ = |items: &[folio_core::CitationToken]| -> String {
+        let label = formatted
+            .inline_markdown_labels
+            .get(occ_idx)
+            .or_else(|| formatted.inline_labels.get(occ_idx))
+            .cloned()
+            .unwrap_or_else(|| {
+                let keys: Vec<&str> = items.iter().map(|i| i.key.as_str()).collect();
+                format!("({})", keys.join("; "))
+            });
+        occ_idx += 1;
+        label
+    };
+
+    for idx in 0..doc.block_count() {
+        let data = &doc.block(idx).data;
+        if matches!(data, BlockData::BibliographyEntry { .. })
+            || folio_core::is_managed_bibliography_heading(doc, idx)
+        {
+            numbered_ordinal = 0;
+            continue;
+        }
+        if matches!(data, BlockData::NumberedItem { .. }) {
+            numbered_ordinal += 1;
+        } else {
+            numbered_ordinal = 0;
+        }
+
+        let rendered_block = match data {
+            BlockData::Text { .. } => {
+                let raw = data.editable_text();
+                folio_core::replace_inline_citations(&raw, &mut format_occ)
+            }
+            BlockData::Heading { level, .. } => {
+                let raw = data.editable_text();
+                let body = folio_core::replace_inline_citations(&raw, &mut format_occ);
+                let hashes = "#".repeat((*level).clamp(1, 6) as usize);
+                format!("{hashes} {body}")
+            }
+            BlockData::BulletItem { .. } => {
+                let raw = data.editable_text();
+                let body = folio_core::replace_inline_citations(&raw, &mut format_occ);
+                format!("- {body}")
+            }
+            BlockData::NumberedItem { .. } => {
+                let raw = data.editable_text();
+                let body = folio_core::replace_inline_citations(&raw, &mut format_occ);
+                format!("{numbered_ordinal}. {body}")
+            }
+            BlockData::Quote { .. } => {
+                let raw = data.editable_text();
+                let body = folio_core::replace_inline_citations(&raw, &mut format_occ);
+                body.lines()
+                    .map(|l| format!("> {l}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+            _ => data.to_markdown(numbered_ordinal),
+        };
+        blocks_out.push(rendered_block);
+    }
+
+    if !formatted.entries.is_empty() {
+        match formatted.placement {
+            BibliographyPlacement::Bibliography => {
+                let heading = if formatted.heading_title.is_empty() {
+                    "Works Cited"
+                } else {
+                    formatted.heading_title.as_str()
+                };
+                blocks_out.push(format!("## {heading}"));
+                for entry in &formatted.entries {
+                    let line = if entry.formatted_markdown.is_empty() {
+                        entry.formatted_text.clone()
+                    } else {
+                        entry.formatted_markdown.clone()
+                    };
+                    blocks_out.push(line);
+                }
+            }
+            BibliographyPlacement::Footnote => {
+                for entry in &formatted.entries {
+                    let body = if entry.formatted_markdown.is_empty() {
+                        entry.formatted_text.as_str()
+                    } else {
+                        entry.formatted_markdown.as_str()
+                    };
+                    blocks_out.push(format!("[^{}]: {body}", entry.number));
+                }
+            }
+        }
+    }
+
+    blocks_out.join("\n\n")
+}
+
 /// Exports the full document as a clean, self-contained HTML5 essay with formatted citations
 /// and bibliography.
 pub fn export_html(
@@ -141,41 +248,38 @@ pub fn export_html(
     formatted: &FormattedDocumentCitations,
     title: &str,
 ) -> String {
-    let mut label_by_key: HashMap<String, String> = HashMap::new();
-    let occs = folio_core::extract_document_citations(doc);
-    for (occ, label) in occs.iter().zip(formatted.inline_labels.iter()) {
-        let sig: String = occ.items.iter().map(|i| i.key.as_str()).collect::<Vec<_>>().join(";");
-        label_by_key.insert(sig, label.clone());
-    }
+    let occ_idx = Cell::new(0usize);
 
     let mut body = String::new();
     for idx in 0..doc.block_count() {
         let data = &doc.block(idx).data;
-        let resolve = |items: &[folio_core::CitationToken]| {
-            let sig: String = items
-                .iter()
-                .map(|i| i.key.as_str())
-                .collect::<Vec<_>>()
-                .join(";");
-            label_by_key.get(&sig).cloned()
+        if matches!(data, BlockData::BibliographyEntry { .. })
+            || folio_core::is_managed_bibliography_heading(doc, idx)
+        {
+            continue;
+        }
+        let resolve = |_items: &[folio_core::CitationToken]| {
+            let cur = occ_idx.get();
+            occ_idx.set(cur + 1);
+            formatted.inline_labels.get(cur).cloned()
         };
         match data {
-            folio_core::BlockData::ManagedBibliography { .. } => continue,
-            folio_core::BlockData::Divider => body.push_str("<hr />\n"),
-            folio_core::BlockData::Code { language, code } => {
+            BlockData::BibliographyEntry { .. } => continue,
+            BlockData::Divider => body.push_str("<hr />\n"),
+            BlockData::Code { language, code } => {
                 body.push_str(&format!(
                     "<pre><code class=\"language-{}\">{}</code></pre>\n",
                     escape_html(language),
                     escape_html(&code.to_string())
                 ));
             }
-            folio_core::BlockData::Latex { tex } => {
+            BlockData::Latex { tex } => {
                 body.push_str(&format!(
                     "<div class=\"math-display\">$${}$$</div>\n",
                     escape_html(&tex.to_string())
                 ));
             }
-            folio_core::BlockData::Image { alt, path, .. } => {
+            BlockData::Image { alt, path, .. } => {
                 body.push_str(&format!(
                     "<figure><img src=\"{}\" alt=\"{}\" /><figcaption>{}</figcaption></figure>\n",
                     escape_html(path),
@@ -183,7 +287,7 @@ pub fn export_html(
                     escape_html(alt)
                 ));
             }
-            folio_core::BlockData::Table { headers, rows, .. } => {
+            BlockData::Table { headers, rows, .. } => {
                 body.push_str("<table><thead><tr>");
                 for h in headers {
                     body.push_str(&format!("<th>{}</th>", escape_html(h)));
@@ -198,7 +302,7 @@ pub fn export_html(
                 }
                 body.push_str("</tbody></table>\n");
             }
-            folio_core::BlockData::Heading { level, .. } => {
+            BlockData::Heading { level, .. } => {
                 let proj = folio_core::project_block_data(data, None, resolve);
                 let lvl = (*level).clamp(1, 6);
                 body.push_str(&format!(
@@ -206,28 +310,28 @@ pub fn export_html(
                     escape_html(proj.display_text.trim())
                 ));
             }
-            folio_core::BlockData::BulletItem { .. } => {
+            BlockData::BulletItem { .. } => {
                 let proj = folio_core::project_block_data(data, None, resolve);
                 body.push_str(&format!(
                     "<ul><li>{}</li></ul>\n",
                     escape_html(proj.display_text.trim())
                 ));
             }
-            folio_core::BlockData::NumberedItem { .. } => {
+            BlockData::NumberedItem { .. } => {
                 let proj = folio_core::project_block_data(data, None, resolve);
                 body.push_str(&format!(
                     "<ol><li>{}</li></ol>\n",
                     escape_html(proj.display_text.trim())
                 ));
             }
-            folio_core::BlockData::Quote { .. } => {
+            BlockData::Quote { .. } => {
                 let proj = folio_core::project_block_data(data, None, resolve);
                 body.push_str(&format!(
                     "<blockquote>{}</blockquote>\n",
                     escape_html(proj.display_text.trim())
                 ));
             }
-            folio_core::BlockData::Text { .. } => {
+            BlockData::Text { .. } => {
                 let proj = folio_core::project_block_data(data, None, resolve);
                 let txt = proj.display_text.trim();
                 if !txt.is_empty() {
@@ -238,7 +342,15 @@ pub fn export_html(
     }
 
     if !formatted.entries.is_empty() {
-        body.push_str("<section class=\"bibliography\"><h2>References</h2><ol>\n");
+        let heading = if formatted.heading_title.is_empty() {
+            "References"
+        } else {
+            formatted.heading_title.as_str()
+        };
+        body.push_str(&format!(
+            "<section class=\"bibliography\"><h2>{}</h2><ol>\n",
+            escape_html(heading)
+        ));
         for entry in &formatted.entries {
             body.push_str(&format!("<li>{}</li>\n", escape_html(&entry.formatted_text)));
         }

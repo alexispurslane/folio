@@ -2,7 +2,7 @@
 
 use crate::model::{BibliographyPlacement, BookmarkCitation, CitationStyle};
 use citationberg::{IndependentStyle, Locale, Style};
-use folio_core::CitationOccurrence;
+use folio_core::{BibliographyEntrySpec, CitationOccurrence};
 use hayagriva::archive::{ArchivedStyle, locales as archived_locales};
 use hayagriva::types::{Date, EntryType, FormatString, Person, QualifiedUrl};
 use hayagriva::{
@@ -44,17 +44,42 @@ pub struct FormattedBibEntry {
     pub cite_key: String,
     pub number: usize,
     pub formatted_text: String,
+    pub formatted_markdown: String,
 }
 
 /// Complete formatted citation state for an entire document.
 #[derive(Debug, Clone, Default)]
 pub struct FormattedDocumentCitations {
-    /// Inline display string aligned 1:1 with the input `occurrences` slice.
+    /// Inline WYSIWYG display string aligned 1:1 with the input `occurrences` slice.
     pub inline_labels: Vec<String>,
-    /// Managed Markdown body (placed between `BIBLIOGRAPHY_START` and `BIBLIOGRAPHY_END`).
+    /// Inline rendered Markdown string aligned 1:1 with `occurrences` (uses `[^1]` in footnote mode).
+    pub inline_markdown_labels: Vec<String>,
+    /// Heading title for the bibliography section (`"Works Cited"`, `"Bibliography"`, or `"Notes"`).
+    pub heading_title: String,
+    /// Placement mode used to produce these entries.
+    pub placement: BibliographyPlacement,
+    /// Rendered Markdown body of the bibliography section (heading + entries).
     pub managed_markdown: String,
-    /// Structured bibliography or footnote entries for UI drawers and HTML export.
+    /// Structured bibliography or footnote entries for derived entry blocks, UI drawers, and exports.
     pub entries: Vec<FormattedBibEntry>,
+}
+
+impl FormattedDocumentCitations {
+    /// Builds the derived `BibliographyEntrySpec` slice consumed by `folio_core::reconcile_bibliography`.
+    pub fn bibliography_specs(&self) -> Vec<BibliographyEntrySpec> {
+        self.entries
+            .iter()
+            .map(|e| BibliographyEntrySpec {
+                cite_key: e.cite_key.clone(),
+                formatted_markdown: match self.placement {
+                    BibliographyPlacement::Bibliography => e.formatted_markdown.clone(),
+                    BibliographyPlacement::Footnote => {
+                        format!("{}. {}", e.number, e.formatted_markdown)
+                    }
+                },
+            })
+            .collect()
+    }
 }
 
 /// Formats all citation occurrences in a document using Hayagriva's bundled MLA or Chicago CSL.
@@ -130,43 +155,49 @@ pub fn format_document_citations(
                 .iter()
                 .map(|c| elem_children_to_plain(&c.citation))
                 .collect();
+            let inline_markdown_labels = inline_labels.clone();
 
-            let heading = match style {
-                CitationStyle::Mla => "## Works Cited",
-                CitationStyle::ChicagoAuthorDate | CitationStyle::ChicagoNotes => "## Bibliography",
+            let heading_title = match style {
+                CitationStyle::Mla => "Works Cited",
+                CitationStyle::ChicagoAuthorDate | CitationStyle::ChicagoNotes => "Bibliography",
             };
 
             let mut entries = Vec::new();
-            let mut md = String::from(heading);
-            md.push_str("\n\n");
+            let mut md = format!("## {heading_title}\n\n");
 
             if let Some(bib) = rendered.bibliography {
                 for (i, item) in bib.items.into_iter().enumerate() {
-                    let text = elem_children_to_markdown(&item.content);
-                    md.push_str(&text);
+                    let text_md = elem_children_to_markdown(&item.content);
+                    md.push_str(&text_md);
                     md.push_str("\n\n");
                     entries.push(FormattedBibEntry {
                         cite_key: item.key,
                         number: i + 1,
                         formatted_text: elem_children_to_plain(&item.content),
+                        formatted_markdown: text_md,
                     });
                 }
             }
 
             FormattedDocumentCitations {
                 inline_labels,
+                inline_markdown_labels,
+                heading_title: heading_title.to_owned(),
+                placement,
                 managed_markdown: md.trim_end().to_owned(),
                 entries,
             }
         }
         BibliographyPlacement::Footnote => {
             let mut inline_labels = Vec::with_capacity(rendered.citations.len());
+            let mut inline_markdown_labels = Vec::with_capacity(rendered.citations.len());
             let mut entries = Vec::new();
             let mut md = String::from("## Notes\n\n");
 
             for (i, cite) in rendered.citations.iter().enumerate() {
                 let num = i + 1;
                 inline_labels.push(to_superscript_number(num));
+                inline_markdown_labels.push(format!("[^{num}]"));
                 let note_md = elem_children_to_markdown(&cite.citation);
                 let note_plain = elem_children_to_plain(&cite.citation);
                 let key = occurrences
@@ -179,11 +210,15 @@ pub fn format_document_citations(
                     cite_key: key,
                     number: num,
                     formatted_text: note_plain,
+                    formatted_markdown: note_md,
                 });
             }
 
             FormattedDocumentCitations {
                 inline_labels,
+                inline_markdown_labels,
+                heading_title: "Notes".to_owned(),
+                placement,
                 managed_markdown: md.trim_end().to_owned(),
                 entries,
             }
@@ -259,7 +294,7 @@ fn elem_children_to_plain(children: &ElemChildren) -> String {
     for child in &children.0 {
         append_child(child, &mut out, false);
     }
-    out.trim().to_owned()
+    out.trim().replace(",.", ".")
 }
 
 fn elem_children_to_markdown(children: &ElemChildren) -> String {
@@ -267,7 +302,7 @@ fn elem_children_to_markdown(children: &ElemChildren) -> String {
     for child in &children.0 {
         append_child(child, &mut out, true);
     }
-    out.trim().to_owned()
+    out.trim().replace(",.", ".")
 }
 
 fn append_child(child: &ElemChild, out: &mut String, markdown: bool) {

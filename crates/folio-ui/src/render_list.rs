@@ -260,7 +260,12 @@ where
 
         let (indent_x, top_inner_y) = block_content_insets(data, is_active);
 
-        if is_active && !matches!(data, BlockData::Image { .. }) {
+        if is_active
+            && !matches!(
+                data,
+                BlockData::Image { .. } | BlockData::BibliographyEntry { .. }
+            )
+        {
             caret_visible = true;
         }
 
@@ -631,9 +636,55 @@ where
                 )
             }
 
-            BlockData::Text { .. }
-            | BlockData::Heading { .. }
-            | BlockData::ManagedBibliography { .. } => render_prose_block(
+            BlockData::BibliographyEntry { .. } => {
+                let mut bib_typo = frame_typo.clone();
+                bib_typo.font_size_px = (frame_typo.font_size_px * 0.94).max(13.0);
+                bib_typo.alignment = AlignmentMode::RaggedRight;
+                bib_typo.hanging_indent_px = 28.0;
+                let h = render_prose_block(
+                    data,
+                    block_idx,
+                    None,
+                    margin_x,
+                    block_y_f32,
+                    is_dimmed_block,
+                    is_selected_block,
+                    &selection,
+                    &search_match,
+                    &palette,
+                    params,
+                    &bib_typo,
+                    layout_engine,
+                    math_engine,
+                    atlas,
+                    &resolve_citation,
+                    &mut quads,
+                    &mut rect_count,
+                    &mut glyph_count,
+                    &mut caret_viewport_rect,
+                );
+                if is_active {
+                    caret_viewport_rect = Rect {
+                        x: margin_x,
+                        y: block_y_f32,
+                        width: 2.0,
+                        height: (h - 10.0).max(18.0),
+                    };
+                    push_rect(
+                        &mut quads,
+                        &mut rect_count,
+                        margin_x - 8.0,
+                        block_y_f32 + 2.0,
+                        2.0,
+                        (h - 10.0).max(18.0),
+                        palette.accent,
+                        scale,
+                    );
+                }
+                h
+            }
+
+            BlockData::Text { .. } | BlockData::Heading { .. } => render_prose_block(
                 data,
                 block_idx,
                 cursor_in_block,
