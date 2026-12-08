@@ -7,10 +7,11 @@
 //! - Every cached `AtlasGlyph`'s UV rect lies within `0..width` and `0..height`.
 
 use etagere::{AtlasAllocator, size2};
-use skrifa::instance::{LocationRef, Size as SkrifaSize};
+use skrifa::instance::{LocationRef, NormalizedCoord, Size as SkrifaSize};
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::{FontRef, GlyphId, MetadataProvider};
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use zeno::{Command, Format, Mask, Origin, Transform, Vector};
 
 /// Padding pixels around each packed glyph to prevent bilinear texture bleed.
@@ -26,7 +27,8 @@ pub enum RasterMode {
     LcdSubpixel,
 }
 
-/// Cache key uniquely identifying a rasterized glyph at a 1/4-pixel subpixel X offset.
+/// Cache key uniquely identifying a rasterized glyph at a 1/4-pixel subpixel X offset
+/// and variable-font axis location.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GlyphKey {
     pub font_ptr: usize,
@@ -37,10 +39,12 @@ pub struct GlyphKey {
     /// Horizontal fractional pixel phase `0..=3` (`0.00`, `0.25`, `0.50`, `0.75` px).
     pub subpixel_x_bin: u8,
     pub mode: RasterMode,
+    /// Hash of normalized variable-font axis coordinates (`0` for static/default location).
+    pub coords_hash: u64,
 }
 
 impl GlyphKey {
-    /// Builds a `GlyphKey` and returns `(key, snapped_integer_x)`.
+    /// Builds a `GlyphKey` for a static/default location and returns `(key, snapped_integer_x)`.
     pub fn from_position(
         font_data: &[u8],
         font_index: u32,
@@ -49,9 +53,23 @@ impl GlyphKey {
         x_px: f32,
         mode: RasterMode,
     ) -> (Self, f32) {
+        Self::from_position_with_coords(font_data, font_index, glyph_id, font_size, x_px, mode, &[])
+    }
+
+    /// Builds a `GlyphKey` including variable-font `normalized_coords` and returns `(key, snapped_integer_x)`.
+    pub fn from_position_with_coords(
+        font_data: &[u8],
+        font_index: u32,
+        glyph_id: u32,
+        font_size: f32,
+        x_px: f32,
+        mode: RasterMode,
+        normalized_coords: &[i16],
+    ) -> (Self, f32) {
         let floor_x = x_px.floor();
         let frac = (x_px - floor_x).clamp(0.0, 0.9999);
         let bin = ((frac * 4.0).floor() as u8).min(3);
+        let coords_hash = hash_coords(normalized_coords);
         let key = Self {
             font_ptr: font_data.as_ptr() as usize,
             font_index,
@@ -59,6 +77,7 @@ impl GlyphKey {
             size_quarter_px: (font_size * 4.0).round().max(4.0) as u32,
             subpixel_x_bin: bin,
             mode,
+            coords_hash,
         };
         (key, floor_x)
     }
@@ -117,7 +136,7 @@ impl GlyphAtlas {
             allocator: AtlasAllocator::new(size2(w as i32, h as i32)),
             cache: HashMap::new(),
             dirty: Vec::new(),
-            stem_darkening: 0.18,
+            stem_darkening: 0.26,
         }
     }
 
@@ -146,8 +165,18 @@ impl GlyphAtlas {
         self.dirty.clear();
     }
 
-    /// Looks up or rasterizes and packs the glyph for `key` into the atlas.
+    /// Looks up or rasterizes and packs the glyph for `key` at the default font location.
     pub fn get_or_rasterize(&mut self, font_data: &[u8], key: GlyphKey) -> Option<AtlasGlyph> {
+        self.get_or_rasterize_with_coords(font_data, key, &[])
+    }
+
+    /// Looks up or rasterizes and packs the glyph for `key` with variable-font `normalized_coords`.
+    pub fn get_or_rasterize_with_coords(
+        &mut self,
+        font_data: &[u8],
+        key: GlyphKey,
+        normalized_coords: &[i16],
+    ) -> Option<AtlasGlyph> {
         if let Some(&cached) = self.cache.get(&key) {
             return Some(cached);
         }
@@ -156,9 +185,19 @@ impl GlyphAtlas {
         let outlines = font.outline_glyphs();
         let glyph = outlines.get(GlyphId::new(key.glyph_id))?;
 
+        let skrifa_coords: Vec<NormalizedCoord> = normalized_coords
+            .iter()
+            .copied()
+            .map(NormalizedCoord::from_bits)
+            .collect();
+        let location = if skrifa_coords.is_empty() {
+            LocationRef::default()
+        } else {
+            LocationRef::new(&skrifa_coords)
+        };
+
         let mut pen = ZenoPen::default();
-        let settings =
-            DrawSettings::unhinted(SkrifaSize::new(key.font_size_px()), LocationRef::default());
+        let settings = DrawSettings::unhinted(SkrifaSize::new(key.font_size_px()), location);
         glyph.draw(settings, &mut pen).ok()?;
 
         if pen.commands.is_empty() {
@@ -241,13 +280,19 @@ impl GlyphAtlas {
             }
         }
 
+        // zeno 0.3.3 has an upstream bug in `Mask::origin(Origin::BottomLeft)` when auto-sizing:
+        // it adds `self.height` (0) instead of `placement.height`, so `placement.top` equals
+        // `bounds.min.y` (the glyph bottom). Adding `placement.height` restores the true
+        // baseline-to-top distance `bounds.max.y`.
+        let true_placement_top = placement.top + placement.height as i32;
+
         let entry = AtlasGlyph {
             atlas_x: dst_x,
             atlas_y: dst_y,
             width: gw,
             height: gh,
             placement_left: placement.left,
-            placement_top: placement.top,
+            placement_top: true_placement_top,
             is_lcd: key.mode == RasterMode::LcdSubpixel,
         };
         self.cache.insert(key, entry);
@@ -283,6 +328,15 @@ impl GlyphAtlas {
             );
         }
     }
+}
+
+fn hash_coords(coords: &[i16]) -> u64 {
+    if coords.is_empty() || coords.iter().all(|&c| c == 0) {
+        return 0;
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    coords.hash(&mut h);
+    h.finish()
 }
 
 /// Applies subtle stem darkening (`pow(c, 1 - darken * 0.55)`) so thin serif hairlines

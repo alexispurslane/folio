@@ -1,7 +1,7 @@
 //! Bundled font discovery and registry for iA Writer Quattro/Duospace/Mono, Inter,
 //! and STIX Two Text/Math.
 
-use fontique::{Blob, Collection, CollectionOptions, SourceCache};
+use fontique::{Blob, Collection, CollectionOptions, FontInfoOverride, FontStyle, SourceCache};
 use parley::FontContext;
 use std::collections::HashMap;
 use std::fs;
@@ -106,19 +106,29 @@ impl FontLibrary {
             if file_name.starts_with("stixtwotext") && file_name.ends_with(".ttf") {
                 continue;
             }
+            // Skip static iAWriterQuattroS files because upstream Bold.ttf ships with
+            // OS/2 usWeightClass = 400; iAWriterQuattroV provides true 400..700 variable weights.
+            if file_name.starts_with("iawriterquattros") {
+                continue;
+            }
 
             let arc_dyn: Arc<dyn AsRef<[u8]> + Send + Sync> = data.clone();
             let blob = Blob::new(arc_dyn);
-            let registered = collection.register_fonts(blob, None);
+            // iAWriterQuattroV-Italic.ttf and iAWriterMonoV-Italic.ttf clear the variable master
+            // italic bit in OS/2; declare FontStyle::Italic explicitly so Parley matches *italic*.
+            let info_override = file_name.contains("italic").then(|| FontInfoOverride {
+                style: Some(FontStyle::Italic),
+                ..Default::default()
+            });
+            let registered = collection.register_fonts(blob, info_override);
             for (family_id, _infos) in registered {
                 if let Some(name) = collection.family_name(family_id).map(str::to_owned) {
                     let lower = name.to_ascii_lowercase();
                     if lower.contains("quattro") {
-                        // Prefer Quattro S (static weights) or Quattro V.
                         family_by_preset
                             .entry(ArticleFont::IaWriterQuattro)
                             .and_modify(|cur| {
-                                if lower.contains("quattro s") {
+                                if lower.contains("quattro v") {
                                     *cur = name.clone();
                                 }
                             })

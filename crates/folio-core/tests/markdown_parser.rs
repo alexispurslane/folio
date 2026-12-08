@@ -124,6 +124,19 @@ fn live_preview_hides_markers_outside_cursor_and_reveals_raw_markdown_when_curso
 }
 
 #[test]
+fn parses_single_line_display_math_block_without_leaving_dollar_delimiters() {
+    let raw = r"$$\int_0^\infty e^{-x^2}\,dx = \frac{\sqrt{\pi}}{2}$$";
+    let parsed = parse_block(raw);
+    assert_eq!(
+        parsed.kind,
+        BlockKind::DisplayMath {
+            tex: r"\int_0^\infty e^{-x^2}\,dx = \frac{\sqrt{\pi}}{2}".to_owned()
+        }
+    );
+    assert!(parsed.inlines.is_empty());
+}
+
+#[test]
 fn detects_active_citation_trigger_and_extracts_citations_and_headings() {
     let text = "As noted in [@typog";
     let trig = detect_active_citation_trigger(text, text.len()).expect("should trigger");

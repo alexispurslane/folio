@@ -253,9 +253,9 @@ impl MathLayoutEngine {
             MathNode::Scripts { base, sub, sup } => {
                 let mut base_box = self.layout_node(font, base, font_size, display_style);
                 let script_size = (font_size * c.script_scale).max(8.0);
-                let is_big_op = matches!(base.as_ref(), MathNode::BigOp(_));
+                let is_limits_op = matches!(base.as_ref(), MathNode::BigOp('∑' | '∏'));
 
-                if is_big_op && display_style {
+                if is_limits_op && display_style {
                     // Display limits above and below large operators (e.g. \sum_{i=1}^{n}).
                     let mut sub_box = sub
                         .as_ref()
@@ -374,23 +374,24 @@ impl MathLayoutEngine {
             }
             MathNode::Sqrt { radicand } => {
                 let mut inner = self.layout_node(font, radicand, font_size, display_style);
-                let rad_size = (inner.total_height() * 1.05).max(font_size * 1.1);
+                let rad_size = (inner.total_height() * 1.05).max(font_size * 1.08);
                 let rad_box = self.layout_single_char(font, '√', '√', rad_size);
-                let bar_y = -(inner.ascent + c.radical_vertical_gap + c.radical_rule_thickness);
+                let bar_y = -(rad_box.ascent - c.radical_rule_thickness * 0.5)
+                    .max(inner.ascent + c.radical_vertical_gap);
                 inner.shift(rad_box.width, 0.0);
 
                 let mut glyphs = rad_box.glyphs;
                 glyphs.extend(inner.glyphs);
                 let mut rules = inner.rules;
                 rules.push(MathRule {
-                    x: rad_box.width - font_size * 0.05,
+                    x: rad_box.width - font_size * 0.04,
                     y: bar_y,
-                    width: inner.width + font_size * 0.12,
+                    width: inner.width + font_size * 0.14,
                     height: c.radical_rule_thickness,
                 });
 
                 MathLayout {
-                    width: rad_box.width + inner.width + font_size * 0.12,
+                    width: rad_box.width + inner.width + font_size * 0.14,
                     ascent: (-bar_y) + c.radical_extra_ascender,
                     descent: inner.descent.max(rad_box.descent),
                     glyphs,

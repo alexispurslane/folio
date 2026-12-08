@@ -101,3 +101,120 @@ fn glyph_atlas_rasterizes_quarter_pixel_bins_in_grayscale_and_lcd_subpixel_modes
     assert!(non_zero > 10, "expected visible rasterized coverage pixels");
     atlas.check_invariants();
 }
+
+#[test]
+fn glyph_baseline_placement_keeps_periods_on_baseline_hyphens_centered_and_descenders_below() {
+    let fonts = FontLibrary::load_default();
+    let quattro = fonts
+        .faces
+        .iter()
+        .find(|f| f.family_name.to_ascii_lowercase().contains("quattro"))
+        .expect("iA Writer Quattro must be bundled");
+    let font_ref = FontRef::from_index(&quattro.data, 0).expect("valid font");
+    let mut atlas = GlyphAtlas::new(512, 512);
+
+    let raster = |atlas: &mut GlyphAtlas, ch: char| {
+        let gid = font_ref.charmap().map(ch).expect("mapped").to_u32();
+        let (key, _) =
+            GlyphKey::from_position(&quattro.data, 0, gid, 24.0, 0.0, RasterMode::Grayscale);
+        atlas.get_or_rasterize(&quattro.data, key).expect("rasterized")
+    };
+
+    let cap_h = raster(&mut atlas, 'H');
+    let dot = raster(&mut atlas, '.');
+    let hyphen = raster(&mut atlas, '-');
+    let desc_p = raster(&mut atlas, 'p');
+
+    // 'H' sits right on the baseline: top ≈ height, bottom ≈ 0.
+    let h_bottom = cap_h.height as i32 - cap_h.placement_top;
+    assert!(
+        cap_h.placement_top > 12 && h_bottom.abs() <= 2,
+        "H should sit on baseline: top={} height={}",
+        cap_h.placement_top,
+        cap_h.height
+    );
+
+    // '.' sits ON the baseline (small positive top, NOT floating up at cap-height).
+    let dot_bottom = dot.height as i32 - dot.placement_top;
+    assert!(
+        dot.placement_top > 0 && dot.placement_top < cap_h.placement_top / 2 && dot_bottom.abs() <= 2,
+        "period '.' floated off baseline: top={} height={} (H top={})",
+        dot.placement_top,
+        dot.height,
+        cap_h.placement_top
+    );
+
+    // '-' sits strictly between '.' top and 'H' top.
+    assert!(
+        hyphen.placement_top > dot.placement_top && hyphen.placement_top < cap_h.placement_top,
+        "hyphen '-' misplaced vertically: top={} (dot top={}, H top={})",
+        hyphen.placement_top,
+        dot.placement_top,
+        cap_h.placement_top
+    );
+
+    // 'p' has a true descender extending below the baseline (height - top > 1) and bowl below cap height.
+    let p_descent = desc_p.height as i32 - desc_p.placement_top;
+    assert!(
+        p_descent >= 3 && desc_p.placement_top < cap_h.placement_top,
+        "descender 'p' misaligned: top={} height={} descent={}",
+        desc_p.placement_top,
+        desc_p.height,
+        p_descent
+    );
+}
+
+#[test]
+fn variable_font_bold_renders_heavier_ink_coverage_than_regular() {
+    use folio_core::{parse_block, project_block};
+    use folio_typo::{ArticleFont, ParagraphLayoutEngine, TypographyConfig};
+
+    let fonts = FontLibrary::load_default();
+    let mut engine = ParagraphLayoutEngine::new(fonts);
+    let mut atlas = GlyphAtlas::new(512, 512);
+    let cfg = TypographyConfig {
+        article_font: ArticleFont::IaWriterQuattro,
+        font_size_px: 24.0,
+        ..TypographyConfig::default()
+    };
+
+    let sum_ink = |text: &str, engine: &mut ParagraphLayoutEngine, atlas: &mut GlyphAtlas| -> u64 {
+        let parsed = parse_block(text);
+        let proj = project_block(text, &parsed, None, |_| None);
+        let laid = engine.layout_projection(&proj, &cfg);
+        let mut total = 0u64;
+        for line in &laid.lines {
+            for g in &line.glyphs {
+                let (key, _) = GlyphKey::from_position_with_coords(
+                    &g.font_data,
+                    g.font_index,
+                    g.glyph_id,
+                    g.font_size,
+                    0.0,
+                    RasterMode::Grayscale,
+                    &g.normalized_coords,
+                );
+                if let Some(ag) =
+                    atlas.get_or_rasterize_with_coords(&g.font_data, key, &g.normalized_coords)
+                {
+                    let (aw, _) = atlas.dimensions();
+                    let px = atlas.pixels();
+                    for dy in 0..ag.height {
+                        for dx in 0..ag.width {
+                            let idx = (((ag.atlas_y + dy) * aw + (ag.atlas_x + dx)) * 4) as usize;
+                            total += u64::from(px[idx]);
+                        }
+                    }
+                }
+            }
+        }
+        total
+    };
+
+    let regular_ink = sum_ink("Headline", &mut engine, &mut atlas);
+    let bold_ink = sum_ink("**Headline**", &mut engine, &mut atlas);
+    assert!(
+        bold_ink > (regular_ink as f64 * 1.25) as u64,
+        "expected variable font Bold ({bold_ink}) to have >25% more ink than Regular ({regular_ink})"
+    );
+}

@@ -98,10 +98,15 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         discard;
     }
 
-    // Exact linear-light (gamma-correct) compositing against the known background RGB under this glyph.
+    // Exact linear-light (gamma-correct) compositing with subtle dark-on-light optical
+    // stem compensation (CoreText / FreeType style) so dark ink on paper keeps crisp print weight.
     let fg_lin = srgb_to_linear(in.fg_color.rgb);
     let bg_lin = srgb_to_linear(in.bg_color.rgb);
-    let blended_lin = mix(bg_lin, fg_lin, cov);
+    let fg_luma = dot(fg_lin, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let bg_luma = dot(bg_lin, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let dark_on_light = fg_luma < bg_luma;
+    let adj_cov = select(cov, pow(clamp(cov, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(0.76)), dark_on_light);
+    let blended_lin = mix(bg_lin, fg_lin, adj_cov);
     let out_rgb = select(linear_to_srgb(blended_lin), blended_lin, u.target_is_srgb != 0u);
     return vec4<f32>(out_rgb, 1.0);
 }
@@ -254,8 +259,8 @@ impl Pipeline for DocumentPipeline {
         let atlas_view = atlas_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("folio-atlas-sampler"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
             ..Default::default()
         });
 

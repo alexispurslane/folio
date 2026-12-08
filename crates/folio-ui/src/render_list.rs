@@ -295,8 +295,36 @@ where
                         scale,
                     );
                 }
+                let is_unordered_list =
+                    matches!(parsed.kind, BlockKind::ListItem { ordered: false, .. });
+                let mut block_typo = frame_typo.clone();
                 let x_off = if matches!(parsed.kind, BlockKind::BlockQuote) {
+                    block_typo.measure_px = (measure - 18.0).max(160.0);
                     margin_x + 18.0
+                } else if is_unordered_list {
+                    let show_dot = cursor_in_block.is_none_or(|c| c > 2);
+                    if show_dot {
+                        let dot_color = if is_dimmed_block {
+                            palette.dimmed_ink
+                        } else {
+                            palette.muted_ink
+                        };
+                        let dot_size = 4.5_f32;
+                        let first_line_mid_y =
+                            block_y_f32 + (frame_typo.font_size_px * frame_typo.line_height_mult) * 0.52;
+                        push_rect(
+                            &mut quads,
+                            &mut rect_count,
+                            margin_x + 6.0,
+                            first_line_mid_y - dot_size * 0.5,
+                            dot_size,
+                            dot_size,
+                            dot_color,
+                            scale,
+                        );
+                    }
+                    block_typo.measure_px = (measure - 22.0).max(160.0);
+                    margin_x + 22.0
                 } else {
                     margin_x
                 };
@@ -312,7 +340,7 @@ where
                     &search_match,
                     &palette,
                     params,
-                    &frame_typo,
+                    &block_typo,
                     layout_engine,
                     math_engine,
                     atlas,
@@ -452,6 +480,17 @@ where
             );
         }
 
+        // Subtle tinted pill background behind inline `code` runs.
+        emit_inline_code_pills(
+            line,
+            origin_x,
+            origin_y,
+            palette.code_bg,
+            scale,
+            quads,
+            rect_count,
+        );
+
         // Emit rasterized glyphs for this line.
         for g in &line.glyphs {
             let dimmed_sentence = active_sentence_disp
@@ -462,6 +501,8 @@ where
                 .is_some_and(|sr| g.display_byte_range.start < sr.end && g.display_byte_range.end > sr.start);
             let bg = if in_sel {
                 palette.selection
+            } else if g.style.code {
+                palette.code_bg
             } else {
                 palette.paper
             };
@@ -684,12 +725,15 @@ fn render_gfm_table(
 
     let fg = if is_dimmed { palette.dimmed_ink } else { palette.ink };
     for (ci, h_text) in headers.iter().enumerate() {
-        let laid = layout_engine.layout_plain(h_text, &cell_typo);
+        let bold_md = format!("**{h_text}**");
+        let parsed_h = parse_block(&bold_md);
+        let proj_h = project_block(&bold_md, &parsed_h, None, |_| None);
+        let laid = layout_engine.layout_projection(&proj_h, &cell_typo);
         if let Some(line) = laid.lines.first() {
             for g in &line.glyphs {
                 emit_positioned_glyph(
                     g,
-                    origin_x + ci as f32 * col_w + 8.0,
+                    origin_x + ci as f32 * col_w + 10.0,
                     origin_y + 4.0,
                     fg,
                     palette.code_bg,
@@ -706,15 +750,31 @@ fn render_gfm_table(
     for (ri, row) in rows.iter().enumerate() {
         let ry = origin_y + (ri + 1) as f32 * row_h + 4.0;
         for (ci, cell) in row.iter().take(cols).enumerate() {
-            let laid = layout_engine.layout_plain(cell, &cell_typo);
+            let parsed_c = parse_block(cell);
+            let proj_c = project_block(cell, &parsed_c, None, |_| None);
+            let laid = layout_engine.layout_projection(&proj_c, &cell_typo);
             if let Some(line) = laid.lines.first() {
+                emit_inline_code_pills(
+                    line,
+                    origin_x + ci as f32 * col_w + 10.0,
+                    ry,
+                    palette.code_bg,
+                    scale,
+                    quads,
+                    rect_count,
+                );
                 for g in &line.glyphs {
+                    let bg = if g.style.code {
+                        palette.code_bg
+                    } else {
+                        palette.paper
+                    };
                     emit_positioned_glyph(
                         g,
-                        origin_x + ci as f32 * col_w + 8.0,
+                        origin_x + ci as f32 * col_w + 10.0,
                         ry,
                         fg,
-                        palette.paper,
+                        bg,
                         scale,
                         raster_mode,
                         atlas,
@@ -810,15 +870,16 @@ fn emit_positioned_glyph(
 ) {
     let phys_x = (origin_x + g.x) * scale;
     let phys_y = (origin_y + g.y) * scale;
-    let (key, snapped_x) = GlyphKey::from_position(
+    let (key, snapped_x) = GlyphKey::from_position_with_coords(
         &g.font_data,
         g.font_index,
         g.glyph_id,
         g.font_size * scale,
         phys_x,
         raster_mode,
+        &g.normalized_coords,
     );
-    if let Some(ag) = atlas.get_or_rasterize(&g.font_data, key)
+    if let Some(ag) = atlas.get_or_rasterize_with_coords(&g.font_data, key, &g.normalized_coords)
         && ag.width > 0
         && ag.height > 0
     {
@@ -841,6 +902,74 @@ fn emit_positioned_glyph(
             _pad: [0; 3],
         });
         *glyph_count += 1;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_inline_code_pills(
+    line: &folio_typo::PositionedLine,
+    origin_x: f32,
+    origin_y: f32,
+    color: [f32; 4],
+    scale: f32,
+    quads: &mut Vec<GpuQuad>,
+    rect_count: &mut usize,
+) {
+    let mut run_start: Option<f32> = None;
+    let mut run_end: f32 = 0.0;
+    let pad_x = 3.5_f32;
+    let pill_y = origin_y + line.y_top + 3.0;
+    let pill_h = (line.line_height - 6.0).max(14.0);
+
+    for g in &line.glyphs {
+        if g.style.code {
+            match run_start {
+                Some(_) if g.x - run_end <= 10.0 => {
+                    run_end = run_end.max(g.x + g.advance);
+                }
+                Some(s) => {
+                    push_rect(
+                        quads,
+                        rect_count,
+                        origin_x + s - pad_x,
+                        pill_y,
+                        (run_end - s) + pad_x * 2.0,
+                        pill_h,
+                        color,
+                        scale,
+                    );
+                    run_start = Some(g.x);
+                    run_end = g.x + g.advance;
+                }
+                None => {
+                    run_start = Some(g.x);
+                    run_end = g.x + g.advance;
+                }
+            }
+        } else if let Some(s) = run_start.take() {
+            push_rect(
+                quads,
+                rect_count,
+                origin_x + s - pad_x,
+                pill_y,
+                (run_end - s) + pad_x * 2.0,
+                pill_h,
+                color,
+                scale,
+            );
+        }
+    }
+    if let Some(s) = run_start {
+        push_rect(
+            quads,
+            rect_count,
+            origin_x + s - pad_x,
+            pill_y,
+            (run_end - s) + pad_x * 2.0,
+            pill_h,
+            color,
+            scale,
+        );
     }
 }
 

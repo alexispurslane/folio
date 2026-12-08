@@ -350,9 +350,30 @@ where
     let mut runs = Vec::new();
     let mut segments = Vec::new();
 
-    // Optionally hide ATX heading `# ` prefix when the cursor is not on the prefix.
+    // Optionally hide ATX heading `# ` prefix or unordered list `- ` prefix when cursor is outside it.
     let mut raw_pos = 0usize;
     if let BlockKind::Heading { prefix_bytes, .. } = parsed.kind {
+        let cursor_on_prefix = cursor_in_block.is_some_and(|c| c <= prefix_bytes);
+        if cursor_on_prefix {
+            let d_start = display_text.len();
+            display_text.push_str(&block_text[..prefix_bytes]);
+            let d_end = display_text.len();
+            segments.push((0..prefix_bytes, d_start..d_end));
+            runs.push(StyledRun {
+                display_range: d_start..d_end,
+                style: RunStyle {
+                    syntax_marker: true,
+                    ..base_style
+                },
+                object: None,
+            });
+        } else {
+            segments.push((0..prefix_bytes, 0..0));
+        }
+        raw_pos = prefix_bytes;
+    } else if let BlockKind::ListItem { ordered: false, .. } = parsed.kind
+        && let Some(prefix_bytes) = list_marker_prefix_len(block_text)
+    {
         let cursor_on_prefix = cursor_in_block.is_some_and(|c| c <= prefix_bytes);
         if cursor_on_prefix {
             let d_start = display_text.len();
@@ -758,6 +779,14 @@ fn try_parse_fenced_code(trimmed: &str) -> Option<(String, String)> {
 }
 
 fn try_parse_display_math(trimmed: &str) -> Option<String> {
+    // Support both single-line `$$...$$` and multi-line `$$\n...\n$$` display blocks.
+    if !trimmed.contains('\n') {
+        let inner = trimmed.strip_prefix("$$")?.strip_suffix("$$")?.trim();
+        if !inner.is_empty() {
+            return Some(inner.to_owned());
+        }
+        return None;
+    }
     let mut lines = trimmed.lines();
     if lines.next()?.trim() != "$$" {
         return None;
@@ -858,6 +887,16 @@ fn try_parse_footnote_def(block_text: &str) -> Option<(String, usize)> {
         body_start += 1;
     }
     Some((label.to_owned(), body_start))
+}
+
+fn list_marker_prefix_len(block_text: &str) -> Option<usize> {
+    let leading = block_text.len() - block_text.trim_start_matches(' ').len();
+    let rest = &block_text[leading..];
+    if rest.starts_with("- ") || rest.starts_with("* ") || rest.starts_with("+ ") {
+        Some(leading + 2)
+    } else {
+        None
+    }
 }
 
 fn try_parse_list_item(block_text: &str) -> Option<(bool, String, usize)> {

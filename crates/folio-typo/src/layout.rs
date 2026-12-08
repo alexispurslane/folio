@@ -6,6 +6,7 @@ use crate::knuth_plass::{
     AlignmentMode, KpItem, break_lines_knuth_plass, hyphenate_word_en_us,
     optical_protrusion_factors,
 };
+use crate::math::MathLayoutEngine;
 use folio_core::{DisplayProjection, InlineObject, RunStyle, StyledRun};
 use parley::setting::Tag;
 use parley::{
@@ -65,6 +66,7 @@ pub struct PositionedGlyph {
     pub font_data: Arc<Vec<u8>>,
     pub font_index: u32,
     pub font_size: f32,
+    pub normalized_coords: Vec<i16>,
     pub glyph_id: u32,
     pub x: f32,
     pub y: f32,
@@ -187,6 +189,7 @@ struct ShapedAtom {
     font_data: Arc<Vec<u8>>,
     font_index: u32,
     font_size: f32,
+    normalized_coords: Vec<i16>,
     style: RunStyle,
     glyphs: Vec<RawGlyph>,
     inline_object: Option<(InlineObject, f32, f32)>,
@@ -205,11 +208,13 @@ struct BoxPayload {
     atoms: Vec<ShapedAtom>,
 }
 
+type LastGlyphFont = (Arc<Vec<u8>>, u32, f32, Vec<i16>, RunStyle);
 type InlineObjPlacement = (usize, InlineObject, f32, f32);
 
 /// Stateful paragraph shaper reusing Parley's `LayoutContext` scratch buffers across blocks.
 pub struct ParagraphLayoutEngine {
     fonts: FontLibrary,
+    math: Option<MathLayoutEngine>,
     layout_cx: parley::LayoutContext<RunStyle>,
     /// Cache mapping font blob raw pointer -> `Arc<Vec<u8>>` to avoid copying font bytes per glyph.
     blob_cache: std::collections::HashMap<usize, Arc<Vec<u8>>>,
@@ -217,8 +222,13 @@ pub struct ParagraphLayoutEngine {
 
 impl ParagraphLayoutEngine {
     pub fn new(fonts: FontLibrary) -> Self {
+        let math = fonts
+            .math_font_data
+            .as_ref()
+            .map(|d| MathLayoutEngine::new(Arc::clone(d), 0));
         Self {
             fonts,
+            math,
             layout_cx: parley::LayoutContext::new(),
             blob_cache: std::collections::HashMap::new(),
         }
@@ -242,7 +252,24 @@ impl ParagraphLayoutEngine {
     ) -> PositionedParagraph {
         let text = projection.display_text.trim_end_matches('\n');
         let base_line_height = (config.font_size_px * config.line_height_mult).max(12.0);
-        let paragraph_gap_px = config.font_size_px * 0.75;
+        let heading_lvl = projection
+            .runs
+            .iter()
+            .map(|r| r.style.heading_level)
+            .max()
+            .unwrap_or(0);
+        // Editorial spacing: more breathing room above a heading than below it.
+        let heading_top_pad = match heading_lvl {
+            1 => config.font_size_px * 0.6,
+            2 => config.font_size_px * 1.15,
+            3..=6 => config.font_size_px * 0.85,
+            _ => 0.0,
+        };
+        let paragraph_gap_px = if heading_lvl > 0 {
+            config.font_size_px * 0.55
+        } else {
+            config.font_size_px * 0.80
+        };
 
         if text.is_empty() {
             return PositionedParagraph {
@@ -285,7 +312,7 @@ impl ParagraphLayoutEngine {
 
         // Step 4: Assemble final positioned lines and glyphs.
         let mut lines = Vec::with_capacity(broken.len());
-        let mut y_cursor = 0.0_f32;
+        let mut y_cursor = heading_top_pad;
         let last_line_idx = broken.len().saturating_sub(1);
 
         for (line_idx, bl) in broken.iter().enumerate() {
@@ -311,7 +338,7 @@ impl ParagraphLayoutEngine {
             let mut inline_boxes = Vec::new();
             let mut line_byte_start: Option<usize> = None;
             let mut line_byte_end: usize = 0;
-            let mut last_glyph_font: Option<(Arc<Vec<u8>>, u32, f32, RunStyle)> = None;
+            let mut last_glyph_font: Option<LastGlyphFont> = None;
 
             let is_justified_line = config.alignment == AlignmentMode::Justified
                 && line_idx < last_line_idx
@@ -344,6 +371,7 @@ impl ParagraphLayoutEngine {
                                         font_data: Arc::clone(&atom.font_data),
                                         font_index: atom.font_index,
                                         font_size: atom.font_size,
+                                        normalized_coords: atom.normalized_coords.clone(),
                                         glyph_id: rg.id,
                                         x: gx + rg.x_offset,
                                         y: baseline_y - rg.y_offset,
@@ -357,6 +385,7 @@ impl ParagraphLayoutEngine {
                                     Arc::clone(&atom.font_data),
                                     atom.font_index,
                                     atom.font_size,
+                                    atom.normalized_coords.clone(),
                                     atom.style,
                                 ));
                                 x += atom.advance;
@@ -385,13 +414,15 @@ impl ParagraphLayoutEngine {
 
             // Append discretionary hyphen glyph when Knuth-Plass broke inside a word.
             if bl.ends_with_hyphen
-                && let Some((font_data, font_index, font_size, style)) = last_glyph_font
+                && let Some((font_data, font_index, font_size, normalized_coords, style)) =
+                    last_glyph_font
                 && let Some((gid, adv)) = lookup_hyphen_glyph(&font_data, font_index, font_size)
             {
                 glyphs.push(PositionedGlyph {
                     font_data,
                     font_index,
                     font_size,
+                    normalized_coords,
                     glyph_id: gid,
                     x,
                     y: baseline_y,
@@ -444,6 +475,13 @@ impl ParagraphLayoutEngine {
 
         builder.push_default(StyleProperty::FontFamily(FontFamily::named(&primary_family)));
         builder.push_default(StyleProperty::FontSize(config.font_size_px));
+        if matches!(
+            config.article_font,
+            ArticleFont::IaWriterQuattro | ArticleFont::IaWriterMono
+        ) {
+            // Optical "Text" weight (430) in iA Writer variable fonts prevents spindly hairlines.
+            builder.push_default(StyleProperty::FontWeight(FontWeight::new(430.0)));
+        }
         builder.push_default(StyleProperty::Brush(RunStyle::default()));
 
         let lig_val = u16::from(config.enable_ligatures);
@@ -494,7 +532,7 @@ impl ParagraphLayoutEngine {
             }
 
             if let Some(ref obj) = run.object {
-                let (w, h) = estimate_inline_object_size(obj, config.font_size_px);
+                let (w, h) = estimate_inline_object_size(obj, config.font_size_px, self.math.as_ref());
                 builder.push_inline_box(InlineBox {
                     id: obj_id as u64,
                     index: clamped_start,
@@ -538,6 +576,11 @@ impl ParagraphLayoutEngine {
                     .clone();
                 let font_index = font_data_ref.index;
                 let font_size = run.font_size();
+                let normalized_coords: Vec<i16> = run
+                    .normalized_coords()
+                    .iter()
+                    .map(|c| c.to_bits())
+                    .collect();
 
                 for cluster in run.visual_clusters() {
                     let byte_range = cluster.text_range();
@@ -570,6 +613,7 @@ impl ParagraphLayoutEngine {
                         font_data: Arc::clone(&font_arc),
                         font_index,
                         font_size,
+                        normalized_coords: normalized_coords.clone(),
                         style,
                         glyphs,
                         inline_object,
@@ -764,11 +808,20 @@ fn lookup_hyphen_glyph(font_data: &[u8], font_index: u32, font_size: f32) -> Opt
     Some((gid.to_u32(), adv))
 }
 
-fn estimate_inline_object_size(obj: &InlineObject, font_size: f32) -> (f32, f32) {
+fn estimate_inline_object_size(
+    obj: &InlineObject,
+    font_size: f32,
+    math: Option<&MathLayoutEngine>,
+) -> (f32, f32) {
     match obj {
         InlineObject::Math { tex } => {
-            let chars = tex.chars().count().max(1) as f32;
-            ((chars * font_size * 0.55).max(font_size), font_size * 1.35)
+            if let Some(eng) = math {
+                let ml = eng.layout(tex, font_size, false);
+                ((ml.width + 2.0).max(font_size * 0.5), ml.total_height().max(font_size * 1.15))
+            } else {
+                let chars = tex.chars().count().max(1) as f32;
+                ((chars * font_size * 0.55).max(font_size), font_size * 1.35)
+            }
         }
         InlineObject::Image { .. } => (font_size * 12.0, font_size * 8.0),
     }
