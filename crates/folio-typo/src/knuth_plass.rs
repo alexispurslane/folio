@@ -21,7 +21,7 @@ fn en_us_hyphenator() -> &'static Standard {
 }
 
 /// Paragraph horizontal alignment mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum AlignmentMode {
     #[default]
     Justified,

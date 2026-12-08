@@ -433,7 +433,7 @@ where
 {
     let scale = params.scale_factor.max(0.5);
     let proj = project_block(raw_text, parsed, cursor_in_block, resolve_citation);
-    let laid = layout_engine.layout_projection(&proj, typo);
+    let laid = layout_engine.layout_projection_cached(&proj, typo);
 
     // Determine active sentence byte range when sentence-level focus dimming is enabled.
     let active_sentence_disp: Option<Range<usize>> = if params.focus_dimming == FocusDimmingMode::Sentence
@@ -612,7 +612,7 @@ fn render_code_card(
 ) -> f32 {
     let scale = params.scale_factor.max(0.5);
     let proj = project_block(raw_text, parsed, cursor_in_block, |_| None);
-    let laid = layout_engine.layout_projection(&proj, code_typo);
+    let laid = layout_engine.layout_projection_cached(&proj, code_typo);
     let card_h = laid.total_height + 16.0;
 
     push_rect(
@@ -728,7 +728,7 @@ fn render_gfm_table(
         let bold_md = format!("**{h_text}**");
         let parsed_h = parse_block(&bold_md);
         let proj_h = project_block(&bold_md, &parsed_h, None, |_| None);
-        let laid = layout_engine.layout_projection(&proj_h, &cell_typo);
+        let laid = layout_engine.layout_projection_cached(&proj_h, &cell_typo);
         if let Some(line) = laid.lines.first() {
             for g in &line.glyphs {
                 emit_positioned_glyph(
@@ -752,7 +752,7 @@ fn render_gfm_table(
         for (ci, cell) in row.iter().take(cols).enumerate() {
             let parsed_c = parse_block(cell);
             let proj_c = project_block(cell, &parsed_c, None, |_| None);
-            let laid = layout_engine.layout_projection(&proj_c, &cell_typo);
+            let laid = layout_engine.layout_projection_cached(&proj_c, &cell_typo);
             if let Some(line) = laid.lines.first() {
                 emit_inline_code_pills(
                     line,
@@ -877,9 +877,13 @@ fn emit_positioned_glyph(
         g.font_size * scale,
         phys_x,
         raster_mode,
-        &g.normalized_coords,
+        g.normalized_coords.as_slice(),
     );
-    if let Some(ag) = atlas.get_or_rasterize_with_coords(&g.font_data, key, &g.normalized_coords)
+    if let Some(ag) = atlas.get_or_rasterize_with_coords(
+        &g.font_data,
+        key,
+        g.normalized_coords.as_slice(),
+    )
         && ag.width > 0
         && ag.height > 0
     {

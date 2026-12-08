@@ -19,6 +19,6 @@ pub use knuth_plass::{
 };
 pub use layout::{
     ParagraphLayoutEngine, PositionedGlyph, PositionedInlineObject, PositionedLine,
-    PositionedParagraph, Rect, TypographyConfig,
+    PositionedParagraph, Rect, TypographyConfig, VarCoords,
 };
 pub use math::{MathGlyph, MathLayout, MathLayoutEngine, MathRule};

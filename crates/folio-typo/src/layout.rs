@@ -17,6 +17,8 @@ use skrifa::{
     MetadataProvider,
     instance::{LocationRef, Size as SkrifaSize},
 };
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -60,13 +62,37 @@ pub struct Rect {
     pub height: f32,
 }
 
+/// Stack-stored normalized variable-font axis coordinates (up to 4 axes, zero heap allocation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VarCoords {
+    coords: [i16; 4],
+    len: u8,
+}
+
+impl VarCoords {
+    pub fn as_slice(&self) -> &[i16] {
+        &self.coords[..self.len as usize]
+    }
+}
+
+impl FromIterator<i16> for VarCoords {
+    fn from_iter<T: IntoIterator<Item = i16>>(iter: T) -> Self {
+        let mut out = Self::default();
+        for val in iter.into_iter().take(4) {
+            out.coords[out.len as usize] = val;
+            out.len += 1;
+        }
+        out
+    }
+}
+
 /// One positioned glyph ready to upload into the GPU glyph atlas and draw.
 #[derive(Debug, Clone)]
 pub struct PositionedGlyph {
     pub font_data: Arc<Vec<u8>>,
     pub font_index: u32,
     pub font_size: f32,
-    pub normalized_coords: Vec<i16>,
+    pub normalized_coords: VarCoords,
     pub glyph_id: u32,
     pub x: f32,
     pub y: f32,
@@ -189,7 +215,7 @@ struct ShapedAtom {
     font_data: Arc<Vec<u8>>,
     font_index: u32,
     font_size: f32,
-    normalized_coords: Vec<i16>,
+    normalized_coords: VarCoords,
     style: RunStyle,
     glyphs: Vec<RawGlyph>,
     inline_object: Option<(InlineObject, f32, f32)>,
@@ -208,8 +234,15 @@ struct BoxPayload {
     atoms: Vec<ShapedAtom>,
 }
 
-type LastGlyphFont = (Arc<Vec<u8>>, u32, f32, Vec<i16>, RunStyle);
+type LastGlyphFont = (Arc<Vec<u8>>, u32, f32, VarCoords, RunStyle);
 type InlineObjPlacement = (usize, InlineObject, f32, f32);
+
+struct CachedParagraph {
+    display_text: String,
+    runs: Vec<StyledRun>,
+    config: TypographyConfig,
+    layout: Arc<PositionedParagraph>,
+}
 
 /// Stateful paragraph shaper reusing Parley's `LayoutContext` scratch buffers across blocks.
 pub struct ParagraphLayoutEngine {
@@ -217,7 +250,10 @@ pub struct ParagraphLayoutEngine {
     math: Option<MathLayoutEngine>,
     layout_cx: parley::LayoutContext<RunStyle>,
     /// Cache mapping font blob raw pointer -> `Arc<Vec<u8>>` to avoid copying font bytes per glyph.
-    blob_cache: std::collections::HashMap<usize, Arc<Vec<u8>>>,
+    blob_cache: HashMap<usize, Arc<Vec<u8>>>,
+    /// Bounded pure-memoization cache of shaped paragraphs so typing in one block skips
+    /// re-shaping untouched visible paragraphs in the viewport.
+    para_cache: HashMap<u64, CachedParagraph>,
 }
 
 impl ParagraphLayoutEngine {
@@ -230,7 +266,8 @@ impl ParagraphLayoutEngine {
             fonts,
             math,
             layout_cx: parley::LayoutContext::new(),
-            blob_cache: std::collections::HashMap::new(),
+            blob_cache: HashMap::new(),
+            para_cache: HashMap::new(),
         }
     }
 
@@ -244,8 +281,48 @@ impl ParagraphLayoutEngine {
         self.layout_projection(&proj, config)
     }
 
+    /// Shapes and line-breaks a projected Markdown paragraph, returning a shared cached `Arc`
+    /// when an identical `(display_text, runs, config)` was recently laid out.
+    pub fn layout_projection_cached(
+        &mut self,
+        projection: &DisplayProjection,
+        config: &TypographyConfig,
+    ) -> Arc<PositionedParagraph> {
+        let key = hash_projection_key(projection, config);
+        if let Some(entry) = self.para_cache.get(&key)
+            && entry.display_text == projection.display_text
+            && entry.runs == projection.runs
+            && entry.config == *config
+        {
+            return Arc::clone(&entry.layout);
+        }
+
+        let laid = Arc::new(self.layout_projection_uncached(projection, config));
+        if self.para_cache.len() >= 128 {
+            self.para_cache.clear();
+        }
+        self.para_cache.insert(
+            key,
+            CachedParagraph {
+                display_text: projection.display_text.clone(),
+                runs: projection.runs.clone(),
+                config: config.clone(),
+                layout: Arc::clone(&laid),
+            },
+        );
+        laid
+    }
+
     /// Shapes and line-breaks a projected Markdown paragraph into positioned glyphs and lines.
     pub fn layout_projection(
+        &mut self,
+        projection: &DisplayProjection,
+        config: &TypographyConfig,
+    ) -> PositionedParagraph {
+        (*self.layout_projection_cached(projection, config)).clone()
+    }
+
+    fn layout_projection_uncached(
         &mut self,
         projection: &DisplayProjection,
         config: &TypographyConfig,
@@ -371,7 +448,7 @@ impl ParagraphLayoutEngine {
                                         font_data: Arc::clone(&atom.font_data),
                                         font_index: atom.font_index,
                                         font_size: atom.font_size,
-                                        normalized_coords: atom.normalized_coords.clone(),
+                                        normalized_coords: atom.normalized_coords,
                                         glyph_id: rg.id,
                                         x: gx + rg.x_offset,
                                         y: baseline_y - rg.y_offset,
@@ -385,7 +462,7 @@ impl ParagraphLayoutEngine {
                                     Arc::clone(&atom.font_data),
                                     atom.font_index,
                                     atom.font_size,
-                                    atom.normalized_coords.clone(),
+                                    atom.normalized_coords,
                                     atom.style,
                                 ));
                                 x += atom.advance;
@@ -576,7 +653,7 @@ impl ParagraphLayoutEngine {
                     .clone();
                 let font_index = font_data_ref.index;
                 let font_size = run.font_size();
-                let normalized_coords: Vec<i16> = run
+                let normalized_coords: VarCoords = run
                     .normalized_coords()
                     .iter()
                     .map(|c| c.to_bits())
@@ -613,7 +690,7 @@ impl ParagraphLayoutEngine {
                         font_data: Arc::clone(&font_arc),
                         font_index,
                         font_size,
-                        normalized_coords: normalized_coords.clone(),
+                        normalized_coords,
                         style,
                         glyphs,
                         inline_object,
@@ -825,6 +902,36 @@ fn estimate_inline_object_size(
         }
         InlineObject::Image { .. } => (font_size * 12.0, font_size * 8.0),
     }
+}
+
+fn hash_projection_key(projection: &DisplayProjection, config: &TypographyConfig) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    projection.display_text.hash(&mut h);
+    projection.runs.len().hash(&mut h);
+    for r in &projection.runs {
+        r.display_range.start.hash(&mut h);
+        r.display_range.end.hash(&mut h);
+        r.style.bold.hash(&mut h);
+        r.style.italic.hash(&mut h);
+        r.style.strikethrough.hash(&mut h);
+        r.style.code.hash(&mut h);
+        r.style.heading_level.hash(&mut h);
+        r.style.syntax_marker.hash(&mut h);
+        r.style.link.hash(&mut h);
+        r.style.citation.hash(&mut h);
+        r.style.footnote_ref.hash(&mut h);
+        r.object.is_some().hash(&mut h);
+    }
+    config.article_font.hash(&mut h);
+    config.font_size_px.to_bits().hash(&mut h);
+    config.line_height_mult.to_bits().hash(&mut h);
+    config.measure_px.to_bits().hash(&mut h);
+    config.alignment.hash(&mut h);
+    config.enable_ligatures.hash(&mut h);
+    config.enable_hyphenation.hash(&mut h);
+    config.enable_hanging_punctuation.hash(&mut h);
+    config.display_scale.to_bits().hash(&mut h);
+    h.finish()
 }
 
 /// Extension trait helper so `layout_plain` can build a single-run `DisplayProjection` cleanly.

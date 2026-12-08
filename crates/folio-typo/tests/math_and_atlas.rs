@@ -192,11 +192,13 @@ fn variable_font_bold_renders_heavier_ink_coverage_than_regular() {
                     g.font_size,
                     0.0,
                     RasterMode::Grayscale,
-                    &g.normalized_coords,
+                    g.normalized_coords.as_slice(),
                 );
-                if let Some(ag) =
-                    atlas.get_or_rasterize_with_coords(&g.font_data, key, &g.normalized_coords)
-                {
+                if let Some(ag) = atlas.get_or_rasterize_with_coords(
+                    &g.font_data,
+                    key,
+                    g.normalized_coords.as_slice(),
+                ) {
                     let (aw, _) = atlas.dimensions();
                     let px = atlas.pixels();
                     for dy in 0..ag.height {

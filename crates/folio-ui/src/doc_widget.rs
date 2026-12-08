@@ -456,7 +456,7 @@ impl<Message> DocumentWidget<Message> {
         let proj = project_block(&raw_text, &parsed, None, |_| None);
         let mut frame_typo = self.typo.clone();
         frame_typo.measure_px = measure;
-        let laid = layout_engine.layout_projection(&proj, &frame_typo);
+        let laid = layout_engine.layout_projection_cached(&proj, &frame_typo);
         let disp_byte = laid.display_byte_at_point(rel_x, rel_y);
         let raw_in_block = proj.display_to_raw(disp_byte);
         tab.session.cursor = (block_meta.byte_range.start + raw_in_block).min(doc.len_bytes());
