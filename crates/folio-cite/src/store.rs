@@ -1,7 +1,7 @@
 //! Local SQLite (WAL + FTS5) citation library and document-usage index.
 
 use crate::model::{BookmarkCitation, CiteError, MetadataUpdate, RawFirefoxBookmark, SyncStats};
-use chrono::Utc;
+use chrono::{Local, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -65,6 +65,11 @@ impl CitationStore {
 
             CREATE INDEX IF NOT EXISTS idx_document_usages_doc ON document_usages(doc_path);
             CREATE INDEX IF NOT EXISTS idx_document_usages_key ON document_usages(cite_key);
+
+            CREATE TABLE IF NOT EXISTS daily_writing_stats (
+                day TEXT PRIMARY KEY,
+                words_typed INTEGER NOT NULL DEFAULT 0
+            );
             ",
         )?;
         Ok(())
@@ -287,6 +292,35 @@ impl CitationStore {
             out.push((cite, count));
         }
         Ok(out)
+    }
+
+    /// Returns total words typed today (local calendar day).
+    pub fn words_typed_today(&self) -> Result<u64, CiteError> {
+        let today = Local::now().format("%Y-%m-%d").to_string();
+        let count: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT words_typed FROM daily_writing_stats WHERE day = ?1",
+                params![today],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(count.unwrap_or(0).max(0) as u64)
+    }
+
+    /// Adds `delta` newly typed words to today's persisted total and returns the updated count.
+    pub fn add_words_typed_today(&mut self, delta: u64) -> Result<u64, CiteError> {
+        if delta == 0 {
+            return self.words_typed_today();
+        }
+        let today = Local::now().format("%Y-%m-%d").to_string();
+        self.conn.execute(
+            "INSERT INTO daily_writing_stats (day, words_typed)
+             VALUES (?1, ?2)
+             ON CONFLICT(day) DO UPDATE SET words_typed = words_typed + excluded.words_typed",
+            params![today, delta as i64],
+        )?;
+        self.words_typed_today()
     }
 
     fn usage_docs_for_key(&self, cite_key: &str) -> Result<Vec<String>, CiteError> {

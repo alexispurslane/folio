@@ -362,3 +362,12 @@ fn discovers_both_firefox_and_zen_browser_profiles() {
         "missing ~/.config/zen profile: {found:?}"
     );
 }
+
+#[test]
+fn citation_store_persists_daily_words_typed_counter() {
+    let mut store = CitationStore::open_in_memory().unwrap();
+    assert_eq!(store.words_typed_today().unwrap(), 0);
+    assert_eq!(store.add_words_typed_today(15).unwrap(), 15);
+    assert_eq!(store.add_words_typed_today(27).unwrap(), 42);
+    assert_eq!(store.words_typed_today().unwrap(), 42);
+}

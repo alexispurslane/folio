@@ -66,7 +66,7 @@
 
             # Single fixed-output vendor derivation (runs locally once instead of
             # dispatching 600+ per-crate unpack derivations over SSH to nix-rosetta).
-            cargoHash = "sha256-+UcJXhXlsa+Sj7fJ1BuS5DFR664WInkqtKPUJuBlqa4=";
+            cargoHash = "sha256-jDKA8+Ux7XAs68qnAqavKjLPxx5zL6nZ/EUIDNky5Wg=";
 
             # Heavy Rust workspace build: require big-parallel so low-power laptops
             # delegate compilation to remote builders instead of compiling locally.
@@ -141,30 +141,32 @@
           inherit (mkCommon pkgs) linuxRuntimeLibs bundledFonts;
         in
         {
-          default = pkgs.mkShell {
-            packages = [
-              pkgs.rustc
-              pkgs.cargo
-              pkgs.clippy
-              pkgs.rustfmt
-              pkgs.rust-analyzer
-              pkgs.cargo-nextest
-              pkgs.cargo-llvm-cov
-              pkgs.cargo-mutants
-              pkgs.pkg-config
-              pkgs.sqlite
-              pkgs.openssl
-              bundledFonts
-            ]
-            ++ linuxRuntimeLibs;
+          default = pkgs.mkShell (
+            {
+              packages = [
+                pkgs.rustc
+                pkgs.cargo
+                pkgs.clippy
+                pkgs.rustfmt
+                pkgs.rust-analyzer
+                pkgs.cargo-nextest
+                pkgs.cargo-llvm-cov
+                pkgs.cargo-mutants
+                pkgs.pkg-config
+                pkgs.sqlite
+                pkgs.openssl
+                bundledFonts
+              ]
+              ++ linuxRuntimeLibs;
 
-            FOLIO_FONT_DIR = "${bundledFonts}/share/fonts";
-            RUST_BACKTRACE = "1";
-          }
-          // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-            LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath linuxRuntimeLibs;
-            WINIT_UNIX_BACKEND = "wayland";
-          };
+              FOLIO_FONT_DIR = "${bundledFonts}/share/fonts";
+              RUST_BACKTRACE = "1";
+            }
+            // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+              LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath linuxRuntimeLibs;
+              WINIT_UNIX_BACKEND = "wayland";
+            }
+          );
         }
       );
     };

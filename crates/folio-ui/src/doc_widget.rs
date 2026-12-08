@@ -33,6 +33,9 @@ pub enum DocumentSignal {
     Focused {
         pane_id: u64,
     },
+    Unfocused {
+        pane_id: u64,
+    },
     AppCommand {
         pane_id: u64,
         command: EditorCommand,
@@ -43,6 +46,9 @@ pub enum DocumentSignal {
         caret_rect: Rect,
     },
     AcceptCitationAutocomplete {
+        pane_id: u64,
+    },
+    CloseAutocomplete {
         pane_id: u64,
     },
     AutocompleteMove {
@@ -70,6 +76,7 @@ pub struct LiveTabModel {
     pub session: EditorSession,
     pub keymap: KeymapDispatcher,
     pub scroll_y: f64,
+    pub last_viewport_height: f32,
     pub ime_preedit: Option<String>,
     pub last_caret_rect: Rect,
 }
@@ -82,6 +89,7 @@ impl LiveTabModel {
             session: EditorSession::new(),
             keymap: KeymapDispatcher::new(mode),
             scroll_y: 0.0,
+            last_viewport_height: 800.0,
             ime_preedit: None,
             last_caret_rect: Rect {
                 x: 48.0,
@@ -89,6 +97,24 @@ impl LiveTabModel {
                 width: 2.0,
                 height: 28.0,
             },
+        }
+    }
+
+    /// Computes reading/editing progress through the document as `0..=100`.
+    pub fn progress_percent(&self) -> u8 {
+        let Ok(doc) = self.doc.lock() else {
+            return 0;
+        };
+        let max_scroll = (doc.total_height() - f64::from(self.last_viewport_height) + 96.0).max(0.0);
+        if max_scroll > 24.0 {
+            ((self.scroll_y / max_scroll).clamp(0.0, 1.0) * 100.0).round() as u8
+        } else {
+            let len = doc.len_bytes();
+            if len == 0 {
+                0
+            } else {
+                ((self.session.cursor.min(len) as f64 / len as f64) * 100.0).round() as u8
+            }
         }
     }
 }
@@ -107,6 +133,7 @@ pub struct SharedRenderServices {
 pub struct DocumentWidget<Message> {
     pub pane_id: u64,
     pub is_focused: bool,
+    pub accepts_keyboard: bool,
     pub autocomplete_open: bool,
     pub tab: Arc<Mutex<LiveTabModel>>,
     pub services: Arc<SharedRenderServices>,
@@ -159,8 +186,8 @@ where
     ) {
         let bounds = layout.bounds();
 
-        // Always keep OS IME cursor area synced when this pane is focused.
-        if self.is_focused
+        // Always keep OS IME cursor area synced when this pane owns keyboard focus.
+        if self.accepts_keyboard
             && let Ok(tab) = self.tab.lock()
         {
             let r = tab.last_caret_rect;
@@ -203,7 +230,7 @@ where
             }
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 if let Some(pos) = cursor.position_in(bounds) {
-                    if !self.is_focused {
+                    if !self.is_focused || !self.accepts_keyboard {
                         shell.publish((self.on_signal)(DocumentSignal::Focused {
                             pane_id: self.pane_id,
                         }));
@@ -211,9 +238,19 @@ where
                     self.handle_click(pos.x, pos.y, bounds.width);
                     shell.request_redraw();
                     shell.capture_event();
+                } else if self.accepts_keyboard
+                    && cursor
+                        .position()
+                        .is_some_and(|pt| pt.x >= bounds.x + bounds.width && pt.y >= bounds.y)
+                {
+                    // Click landed in the right side drawer; release editor keyboard capture
+                    // without consuming the event so drawer inputs receive the click cleanly.
+                    shell.publish((self.on_signal)(DocumentSignal::Unfocused {
+                        pane_id: self.pane_id,
+                    }));
                 }
             }
-            Event::InputMethod(ime_ev) if self.is_focused => {
+            Event::InputMethod(ime_ev) if self.accepts_keyboard => {
                 match ime_ev {
                     input_method::Event::Preedit(text, _) => {
                         if let Ok(mut tab) = self.tab.lock() {
@@ -243,7 +280,7 @@ where
                 modifiers,
                 text,
                 ..
-            }) if self.is_focused => {
+            }) if self.accepts_keyboard => {
                 // Route Tab / Up / Down / Escape to the citation autocomplete popup when open.
                 if self.autocomplete_open {
                     match key {
@@ -253,6 +290,13 @@ where
                                     pane_id: self.pane_id,
                                 },
                             ));
+                            shell.capture_event();
+                            return;
+                        }
+                        keyboard::Key::Named(Named::Escape) => {
+                            shell.publish((self.on_signal)(DocumentSignal::CloseAutocomplete {
+                                pane_id: self.pane_id,
+                            }));
                             shell.capture_event();
                             return;
                         }
@@ -346,7 +390,7 @@ where
             focus_dimming: self.focus_dimming,
             typewriter_scroll: self.typewriter_scroll,
             ime_preedit: tab.ime_preedit.clone(),
-            show_caret: self.is_focused,
+            show_caret: self.accepts_keyboard,
         };
 
         let prepared = build_document_frame(
@@ -359,6 +403,7 @@ where
             |items| resolve_label_from_map(items, &labels),
         );
 
+        tab.last_viewport_height = bounds.height.max(1.0);
         tab.last_caret_rect = prepared.caret_viewport_rect;
         if self.typewriter_scroll {
             tab.scroll_y = prepared.target_scroll_y;
@@ -510,6 +555,7 @@ impl<Message> DocumentWidget<Message> {
         }
 
         let prev_version = doc.version();
+        let prev_words = doc.total_words();
         let had_prefix = tab.keymap.pending_prefix();
         let outcome = tab.keymap.dispatch(stroke);
         let now_prefix = tab.keymap.pending_prefix();
@@ -574,7 +620,12 @@ impl<Message> DocumentWidget<Message> {
                 caret_rect,
             }));
         }
-        if mutated && matches!(outcome, KeyOutcome::Command(_)) {
+        if mutated
+            && (matches!(outcome, KeyOutcome::Command(_))
+                || word_count != prev_words
+                || prev_version == 0
+                || matches!(&outcome, KeyOutcome::InsertText(s) if s.contains('\n') || s.contains(']')))
+        {
             shell.publish((self.on_signal)(DocumentSignal::DocumentMutated {
                 pane_id: self.pane_id,
                 doc_id,
