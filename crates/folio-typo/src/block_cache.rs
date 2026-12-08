@@ -1,0 +1,564 @@
+//! Shared three-state progressive block cache (`NotCached -> Shaped -> Full`) and single
+//! source of truth for per-block effective typography across the UI renderer and offscreen
+//! convergence worker.
+//!
+//! # Invariants (`SharedBlockCache::check_invariants`)
+//!
+//! - `entries.len() <= shaped_limit`.
+//! - `full_count == entries.values().filter(|e| e.full.is_some()).count()`.
+//! - `full_count <= full_limit <= shaped_limit`.
+//! - Every `Full` entry also carries valid `Shaped` data (`projection` and `layout`).
+//! - Shaped-only promotions (`insert_worker_shaped` and `promote_shaped`) never downgrade an
+//!   existing `Full` entry back to `Shaped`.
+//! - Offscreen worker inserts (`insert_worker_shaped`) never evict a `Full` entry.
+
+use crate::knuth_plass::AlignmentMode;
+use crate::layout::{PositionedParagraph, TypographyConfig};
+use folio_core::{BlockData, DisplayProjection};
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+
+/// Default maximum number of blocks kept in `Shaped` (or `Full`) state.
+/// Covers an entire 200,000+ word manuscript (~2,700 blocks) with headroom.
+pub const DEFAULT_SHAPED_LIMIT: usize = 8_192;
+
+/// Default maximum number of blocks retaining `Full` render payloads (block-local GPU quads).
+/// Excess `Full` entries demote back to `Shaped` without discarding shaping.
+pub const DEFAULT_FULL_LIMIT: usize = 512;
+
+/// Horizontal text indent in logical pixels for `BlockData::Quote`.
+pub const QUOTE_INDENT_PX: f32 = 18.0;
+
+/// Horizontal text indent in logical pixels for `BlockData::BulletItem`.
+pub const BULLET_INDENT_PX: f32 = 22.0;
+
+/// Horizontal text indent in logical pixels for `BlockData::NumberedItem`.
+pub const NUMBERED_INDENT_PX: f32 = 26.0;
+
+/// Clamps the base document typography config to the active pane width and normalizes
+/// `display_scale = 1.0` so both the UI renderer and the offscreen worker derive identical
+/// line measures.
+pub fn clamped_frame_typography(
+    base_typo: &TypographyConfig,
+    viewport_width: f32,
+) -> TypographyConfig {
+    let mut frame_typo = base_typo.clone();
+    frame_typo.measure_px = base_typo
+        .measure_px
+        .min((viewport_width - 96.0).max(240.0));
+    frame_typo.display_scale = 1.0;
+    frame_typo
+}
+
+/// Single source of truth deriving the effective `TypographyConfig` for prose-shaped blocks.
+///
+/// Returns `None` for non-prose blocks (`Divider`, `Code`, `Latex`, `Table`, `Image`) that
+/// use dedicated frame renderers instead of prose `block_cache` entries.
+pub fn effective_block_typography(
+    data: &BlockData,
+    frame_typo: &TypographyConfig,
+) -> Option<TypographyConfig> {
+    let mut cfg = frame_typo.clone();
+    cfg.display_scale = 1.0;
+    match data {
+        BlockData::Text { .. } | BlockData::Heading { .. } => Some(cfg),
+        BlockData::Quote { .. } => {
+            cfg.measure_px = (cfg.measure_px - QUOTE_INDENT_PX).max(160.0);
+            Some(cfg)
+        }
+        BlockData::BulletItem { .. } => {
+            cfg.measure_px = (cfg.measure_px - BULLET_INDENT_PX).max(160.0);
+            Some(cfg)
+        }
+        BlockData::NumberedItem { .. } => {
+            cfg.measure_px = (cfg.measure_px - NUMBERED_INDENT_PX).max(160.0);
+            Some(cfg)
+        }
+        BlockData::BibliographyEntry { .. } => {
+            cfg.font_size_px = (cfg.font_size_px * 0.94).max(13.0);
+            cfg.alignment = AlignmentMode::RaggedRight;
+            cfg.hanging_indent_px = 28.0;
+            Some(cfg)
+        }
+        BlockData::Divider
+        | BlockData::Code { .. }
+        | BlockData::Latex { .. }
+        | BlockData::Table { .. }
+        | BlockData::Image { .. } => None,
+    }
+}
+
+/// Deterministic hash of all fields in `TypographyConfig` that affect paragraph shaping.
+pub fn hash_typography_config(config: &TypographyConfig) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    config.article_font.hash(&mut h);
+    config.font_size_px.to_bits().hash(&mut h);
+    config.line_height_mult.to_bits().hash(&mut h);
+    config.measure_px.to_bits().hash(&mut h);
+    config.alignment.hash(&mut h);
+    config.enable_ligatures.hash(&mut h);
+    config.enable_hyphenation.hash(&mut h);
+    config.enable_hanging_punctuation.hash(&mut h);
+    config.hanging_indent_px.to_bits().hash(&mut h);
+    config.display_scale.to_bits().hash(&mut h);
+    h.finish()
+}
+
+/// Identity of one inactive block's shaped representation inside `SharedBlockCache`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BlockCacheKey {
+    pub block_generation: u64,
+    pub labels_epoch: u64,
+    pub config_hash: u64,
+}
+
+impl BlockCacheKey {
+    /// Builds a cache key for one block generation, citation-label epoch, and effective typography.
+    pub fn new(block_generation: u64, labels_epoch: u64, config: &TypographyConfig) -> Self {
+        Self {
+            block_generation,
+            labels_epoch,
+            config_hash: hash_typography_config(config),
+        }
+    }
+}
+
+/// Progressive caching state for one block key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockCacheStage {
+    /// Entry is absent: neither shaping nor block-local quads are cached.
+    NotCached,
+    /// Projection, shaped paragraph, and height are cached; style-matched quads are not.
+    Shaped,
+    /// Projection, shaped paragraph, height, and style-matched block-local quads are cached.
+    Full,
+}
+
+/// Read-lock lookup outcome returned to the UI renderer for one `(BlockCacheKey, style_key)`.
+pub enum BlockCacheLookup<F> {
+    /// Entry is absent; caller must shape and then emit `Full`.
+    NotCached,
+    /// Entry has `Shaped` data, either without `Full` yet or with a different style key.
+    Shaped {
+        projection: Arc<DisplayProjection>,
+        layout: Arc<PositionedParagraph>,
+    },
+    /// Entry already holds `Full` data matching the requested style key.
+    Full {
+        projection: Arc<DisplayProjection>,
+        layout: Arc<PositionedParagraph>,
+        full: Arc<F>,
+    },
+}
+
+/// Snapshot of occupancy and configured limits inside `SharedBlockCache`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockCacheStats {
+    pub shaped_entries: usize,
+    pub full_entries: usize,
+    pub shaped_limit: usize,
+    pub full_limit: usize,
+}
+
+struct CacheEntry<S, F> {
+    projection: Arc<DisplayProjection>,
+    layout: Arc<PositionedParagraph>,
+    full: Option<(S, Arc<F>)>,
+    last_used: AtomicU64,
+    full_last_used: AtomicU64,
+    ui_touched: AtomicBool,
+}
+
+struct CacheInner<S, F> {
+    entries: HashMap<BlockCacheKey, CacheEntry<S, F>>,
+    full_count: usize,
+}
+
+/// Thread-safe three-state progressive block cache shared between the offscreen convergence
+/// worker (`NotCached -> Shaped`) and the UI renderer (`NotCached | Shaped -> Full`).
+///
+/// The internal `RwLock` is only held for O(1) `HashMap` lookups and `Arc` pointer installs.
+/// Text shaping, inline Markdown parsing, and glyph rasterization always run outside the lock.
+pub struct SharedBlockCache<S, F> {
+    inner: RwLock<CacheInner<S, F>>,
+    clock: AtomicU64,
+    shaped_limit: usize,
+    full_limit: usize,
+}
+
+impl<S, F> Default for SharedBlockCache<S, F>
+where
+    S: Eq + Copy + Send + Sync + 'static,
+    F: Send + Sync + 'static,
+{
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<S, F> SharedBlockCache<S, F>
+where
+    S: Eq + Copy + Send + Sync + 'static,
+    F: Send + Sync + 'static,
+{
+    /// Creates a cache with `DEFAULT_SHAPED_LIMIT` (`8,192`) and `DEFAULT_FULL_LIMIT` (`512`).
+    pub fn new() -> Self {
+        Self::with_limits(DEFAULT_SHAPED_LIMIT, DEFAULT_FULL_LIMIT)
+    }
+
+    /// Creates a cache with custom `shaped_limit` (clamped `>= 1`) and `full_limit` (clamped `<= shaped_limit`).
+    pub fn with_limits(shaped_limit: usize, full_limit: usize) -> Self {
+        let shaped_limit = shaped_limit.max(1);
+        let full_limit = full_limit.min(shaped_limit);
+        Self {
+            inner: RwLock::new(CacheInner {
+                entries: HashMap::with_capacity(shaped_limit.min(1024)),
+                full_count: 0,
+            }),
+            clock: AtomicU64::new(0),
+            shaped_limit,
+            full_limit,
+        }
+    }
+
+    fn next_tick(&self) -> u64 {
+        self.clock.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+    }
+
+    /// Reports the current stage (`NotCached`, `Shaped`, or `Full`) for `key`.
+    /// When `style_key` is `Some(s)`, returns `Full` only if the stored `Full` payload matches `s`.
+    pub fn stage(&self, key: BlockCacheKey, style_key: Option<S>) -> BlockCacheStage {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        match guard.entries.get(&key) {
+            None => BlockCacheStage::NotCached,
+            Some(entry) => match (&entry.full, style_key) {
+                (Some((stored, _)), Some(expected)) if *stored == expected => BlockCacheStage::Full,
+                (Some(_), None) => BlockCacheStage::Full,
+                _ => BlockCacheStage::Shaped,
+            },
+        }
+    }
+
+    /// Non-touching read for the offscreen worker to reuse an existing `Shaped` height without
+    /// marking the entry as UI-touched.
+    pub fn peek_shaped(
+        &self,
+        key: BlockCacheKey,
+    ) -> Option<(Arc<DisplayProjection>, Arc<PositionedParagraph>)> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .entries
+            .get(&key)
+            .map(|e| (Arc::clone(&e.projection), Arc::clone(&e.layout)))
+    }
+
+    /// UI read-lock lookup for `Shaped` data (used by blocks with live selection/search overlays).
+    /// Marks the entry UI-touched and updates its recency clock.
+    pub fn lookup_shaped(
+        &self,
+        key: BlockCacheKey,
+    ) -> Option<(Arc<DisplayProjection>, Arc<PositionedParagraph>)> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.entries.get(&key)?;
+        let tick = self.next_tick();
+        entry.last_used.store(tick, Ordering::Relaxed);
+        entry.ui_touched.store(true, Ordering::Relaxed);
+        Some((Arc::clone(&entry.projection), Arc::clone(&entry.layout)))
+    }
+
+    /// UI read-lock lookup for `(key, style_key)`, returning `Full`, `Shaped`, or `NotCached`.
+    /// Acquires only a shared read lock and marks any hit UI-touched.
+    pub fn lookup(&self, key: BlockCacheKey, style_key: S) -> BlockCacheLookup<F> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = guard.entries.get(&key) else {
+            return BlockCacheLookup::NotCached;
+        };
+        let tick = self.next_tick();
+        entry.last_used.store(tick, Ordering::Relaxed);
+        entry.ui_touched.store(true, Ordering::Relaxed);
+        if let Some((stored_style, full)) = &entry.full
+            && *stored_style == style_key
+        {
+            entry.full_last_used.store(tick, Ordering::Relaxed);
+            return BlockCacheLookup::Full {
+                projection: Arc::clone(&entry.projection),
+                layout: Arc::clone(&entry.layout),
+                full: Arc::clone(full),
+            };
+        }
+        BlockCacheLookup::Shaped {
+            projection: Arc::clone(&entry.projection),
+            layout: Arc::clone(&entry.layout),
+        }
+    }
+
+    /// Offscreen worker promotion (`NotCached -> Shaped`).
+    ///
+    /// Monotonic: if `key` already exists (`Shaped` or `Full`), leaves it untouched.
+    /// Priority eviction: never evicts a `Full` entry; if the cache is completely occupied by
+    /// `Full` entries, silently drops the worker insert.
+    pub fn insert_worker_shaped(
+        &self,
+        key: BlockCacheKey,
+        projection: Arc<DisplayProjection>,
+        layout: Arc<PositionedParagraph>,
+    ) {
+        let tick = self.next_tick();
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if inner.entries.contains_key(&key) {
+            return;
+        }
+        if inner.entries.len() >= self.shaped_limit && !self.evict_shaped_quarter(&mut inner, false)
+        {
+            return;
+        }
+        inner.entries.insert(
+            key,
+            CacheEntry {
+                projection,
+                layout,
+                full: None,
+                last_used: AtomicU64::new(tick),
+                full_last_used: AtomicU64::new(0),
+                ui_touched: AtomicBool::new(false),
+            },
+        );
+        self.debug_assert_postconditions(&inner);
+    }
+
+    /// UI-initiated shaped promotion (`NotCached -> Shaped`), marking the entry UI-touched.
+    /// Monotonic: never downgrades an existing `Full` entry back to `Shaped`.
+    pub fn promote_shaped(
+        &self,
+        key: BlockCacheKey,
+        projection: Arc<DisplayProjection>,
+        layout: Arc<PositionedParagraph>,
+    ) {
+        let tick = self.next_tick();
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = inner.entries.get(&key) {
+            existing.last_used.store(tick, Ordering::Relaxed);
+            existing.ui_touched.store(true, Ordering::Relaxed);
+            return;
+        }
+        if inner.entries.len() >= self.shaped_limit {
+            let _ = self.evict_shaped_quarter(&mut inner, true);
+        }
+        inner.entries.insert(
+            key,
+            CacheEntry {
+                projection,
+                layout,
+                full: None,
+                last_used: AtomicU64::new(tick),
+                full_last_used: AtomicU64::new(0),
+                ui_touched: AtomicBool::new(true),
+            },
+        );
+        self.debug_assert_postconditions(&inner);
+    }
+
+    /// UI promotion (`NotCached | Shaped -> Full`) attaching a style-keyed render payload.
+    ///
+    /// If promoting a new `Full` entry would exceed `full_limit`, demotes the oldest quarter of
+    /// `Full` entries back to `Shaped` so their shaped geometry stays warm.
+    pub fn promote_full(
+        &self,
+        key: BlockCacheKey,
+        style_key: S,
+        projection: Arc<DisplayProjection>,
+        layout: Arc<PositionedParagraph>,
+        full: Arc<F>,
+    ) {
+        let tick = self.next_tick();
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+
+        let already_present = inner.entries.contains_key(&key);
+        let already_full = inner
+            .entries
+            .get(&key)
+            .is_some_and(|e| e.full.is_some());
+
+        if !already_present && inner.entries.len() >= self.shaped_limit {
+            let _ = self.evict_shaped_quarter(&mut inner, true);
+        }
+
+        if self.full_limit == 0 {
+            inner.entries.entry(key).or_insert_with(|| CacheEntry {
+                projection,
+                layout,
+                full: None,
+                last_used: AtomicU64::new(tick),
+                full_last_used: AtomicU64::new(0),
+                ui_touched: AtomicBool::new(true),
+            });
+            self.debug_assert_postconditions(&inner);
+            return;
+        }
+
+        if !already_full && inner.full_count >= self.full_limit {
+            self.demote_oldest_full_quarter(&mut inner, Some(key));
+        }
+
+        if let Some(existing) = inner.entries.get_mut(&key) {
+            let was_full = existing.full.is_some();
+            existing.full = Some((style_key, full));
+            existing.last_used.store(tick, Ordering::Relaxed);
+            existing.full_last_used.store(tick, Ordering::Relaxed);
+            existing.ui_touched.store(true, Ordering::Relaxed);
+            if !was_full {
+                inner.full_count += 1;
+            }
+        } else {
+            inner.entries.insert(
+                key,
+                CacheEntry {
+                    projection,
+                    layout,
+                    full: Some((style_key, full)),
+                    last_used: AtomicU64::new(tick),
+                    full_last_used: AtomicU64::new(tick),
+                    ui_touched: AtomicBool::new(true),
+                },
+            );
+            inner.full_count += 1;
+        }
+
+        debug_assert!(
+            inner
+                .entries
+                .get(&key)
+                .and_then(|e| e.full.as_ref())
+                .is_some_and(|(s, _)| *s == style_key),
+            "promote_full postcondition failed: entry must hold promoted style_key"
+        );
+        self.debug_assert_postconditions(&inner);
+    }
+
+    /// Returns occupancy counts and limits for telemetry and tests.
+    pub fn stats(&self) -> BlockCacheStats {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        BlockCacheStats {
+            shaped_entries: guard.entries.len(),
+            full_entries: guard.full_count,
+            shaped_limit: self.shaped_limit,
+            full_limit: self.full_limit,
+        }
+    }
+
+    /// Checks all cache invariants on demand in both debug and release builds.
+    // Equivalent mutant note: replacing this invariant checker with `()` is unobservable on any
+    // bug-free execution because valid cache transitions never violate these assertions.
+    pub fn check_invariants(&self) {
+        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            self.full_limit <= self.shaped_limit,
+            "full_limit {} exceeded shaped_limit {}",
+            self.full_limit,
+            self.shaped_limit
+        );
+        assert!(
+            inner.entries.len() <= self.shaped_limit,
+            "entries {} exceeded shaped_limit {}",
+            inner.entries.len(),
+            self.shaped_limit
+        );
+        assert!(
+            inner.full_count <= self.full_limit,
+            "full_count {} exceeded full_limit {}",
+            inner.full_count,
+            self.full_limit
+        );
+        let actual_full = inner.entries.values().filter(|e| e.full.is_some()).count();
+        assert_eq!(
+            inner.full_count, actual_full,
+            "tracked full_count {} drifted from actual Full entries {}",
+            inner.full_count, actual_full
+        );
+    }
+
+    // Equivalent mutant note: replacing these debug postcondition checks with `()` is unobservable
+    // when every state transition maintains the documented invariants.
+    fn debug_assert_postconditions(&self, inner: &CacheInner<S, F>) {
+        debug_assert!(inner.entries.len() <= self.shaped_limit);
+        debug_assert!(inner.full_count <= self.full_limit);
+        debug_assert_eq!(
+            inner.full_count,
+            inner.entries.values().filter(|e| e.full.is_some()).count()
+        );
+    }
+
+    fn demote_oldest_full_quarter(
+        &self,
+        inner: &mut CacheInner<S, F>,
+        protected_key: Option<BlockCacheKey>,
+    ) {
+        let mut full_keys: Vec<(u64, BlockCacheKey)> = inner
+            .entries
+            .iter()
+            .filter(|&(&k, e)| e.full.is_some() && Some(k) != protected_key)
+            .map(|(&k, e)| (e.full_last_used.load(Ordering::Relaxed), k))
+            .collect();
+        if full_keys.is_empty() {
+            return;
+        }
+        let demote_count = (full_keys.len() / 4).max(1);
+        if demote_count < full_keys.len() {
+            full_keys.select_nth_unstable_by_key(demote_count, |&(t, _)| t);
+        }
+        for &(_, k) in full_keys.iter().take(demote_count) {
+            if let Some(entry) = inner.entries.get_mut(&k)
+                && entry.full.take().is_some()
+            {
+                inner.full_count -= 1;
+            }
+        }
+    }
+
+    /// Evicts up to 25% of entries in strict priority order:
+    /// 1. Worker-only `Shaped` entries (oldest first)
+    /// 2. UI-touched `Shaped` entries (oldest first)
+    /// 3. `Full` entries (only when `allow_evict_full` is true)
+    fn evict_shaped_quarter(
+        &self,
+        inner: &mut CacheInner<S, F>,
+        allow_evict_full: bool,
+    ) -> bool {
+        let mut candidates: Vec<(u8, u64, BlockCacheKey)> = inner
+            .entries
+            .iter()
+            .filter_map(|(&k, e)| {
+                let tier = if e.full.is_none() {
+                    if !e.ui_touched.load(Ordering::Relaxed) {
+                        0u8
+                    } else {
+                        1u8
+                    }
+                } else if allow_evict_full {
+                    2u8
+                } else {
+                    return None;
+                };
+                Some((tier, e.last_used.load(Ordering::Relaxed), k))
+            })
+            .collect();
+
+        if candidates.is_empty() {
+            return false;
+        }
+        let evict_count = (inner.entries.len() / 4).max(1).min(candidates.len());
+        if evict_count < candidates.len() {
+            candidates.select_nth_unstable_by_key(evict_count, |&(tier, t, _)| (tier, t));
+        }
+        for &(_, _, k) in candidates.iter().take(evict_count) {
+            if let Some(removed) = inner.entries.remove(&k)
+                && removed.full.is_some()
+            {
+                inner.full_count -= 1;
+            }
+        }
+        true
+    }
+}

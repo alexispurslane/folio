@@ -1,6 +1,7 @@
 //! Paragraph shaping and layout engine combining Parley, HarfRust, Knuth-Plass,
 //! Liang hyphenation, and optical hanging punctuation.
 
+use crate::block_cache::hash_typography_config;
 use crate::fonts::{ArticleFont, FontLibrary};
 use crate::knuth_plass::{
     AlignmentMode, KpItem, break_lines_knuth_plass_with_indent, hyphenate_word_en_us,
@@ -320,21 +321,7 @@ struct CachedParagraph {
     last_used: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct BlockRenderKey {
-    block_generation: u64,
-    labels_epoch: u64,
-    config_hash: u64,
-}
-
-struct CachedBlockRender {
-    projection: Arc<DisplayProjection>,
-    layout: Arc<PositionedParagraph>,
-    last_used: u64,
-}
-
 const PARA_CACHE_LIMIT: usize = 512;
-const BLOCK_CACHE_LIMIT: usize = 512;
 
 /// Stateful paragraph shaper reusing Parley's `LayoutContext` scratch buffers across blocks.
 pub struct ParagraphLayoutEngine {
@@ -343,13 +330,9 @@ pub struct ParagraphLayoutEngine {
     layout_cx: parley::LayoutContext<RunStyle>,
     /// Cache mapping font blob raw pointer -> `Arc<Vec<u8>>` to avoid copying font bytes per glyph.
     blob_cache: HashMap<usize, Arc<Vec<u8>>>,
-    /// LRU-evicted memoization cache of shaped paragraphs so typing in one block skips
-    /// re-shaping untouched visible paragraphs in the viewport.
+    /// LRU-evicted memoization cache of shaped paragraphs so active-block cursor moves and
+    /// repeated snippets skip re-shaping unchanged `(display_text, runs, config)` tuples.
     para_cache: HashMap<u64, CachedParagraph>,
-    /// LRU-evicted generation-keyed cache of `(DisplayProjection, PositionedParagraph)` for
-    /// inactive blocks so 120 Hz scrolling skips Rope extraction, inline Markdown parsing,
-    /// projection allocation, and shaping completely.
-    block_cache: HashMap<BlockRenderKey, CachedBlockRender>,
     cache_clock: u64,
 }
 
@@ -365,7 +348,6 @@ impl ParagraphLayoutEngine {
             layout_cx: parley::LayoutContext::new(),
             blob_cache: HashMap::new(),
             para_cache: HashMap::new(),
-            block_cache: HashMap::new(),
             cache_clock: 0,
         }
     }
@@ -378,47 +360,6 @@ impl ParagraphLayoutEngine {
     pub fn layout_plain(&mut self, text: &str, config: &TypographyConfig) -> PositionedParagraph {
         let proj = folio_core::DisplayProjection::from_plain_text(text);
         self.layout_projection(&proj, config)
-    }
-
-    /// Zero-parse fast path for inactive blocks keyed by `(block_generation, labels_epoch, config)`.
-    /// On cache hit (steady scrolling), skips `Rope::to_string`, inline Markdown parsing,
-    /// `DisplayProjection` allocation, and Parley/Knuth-Plass shaping completely.
-    pub fn layout_block_cached<F>(
-        &mut self,
-        block_generation: u64,
-        labels_epoch: u64,
-        config: &TypographyConfig,
-        project: F,
-    ) -> (Arc<DisplayProjection>, Arc<PositionedParagraph>)
-    where
-        F: FnOnce() -> DisplayProjection,
-    {
-        self.cache_clock = self.cache_clock.wrapping_add(1);
-        let tick = self.cache_clock;
-        let key = BlockRenderKey {
-            block_generation,
-            labels_epoch,
-            config_hash: hash_typography_config(config),
-        };
-        if let Some(entry) = self.block_cache.get_mut(&key) {
-            entry.last_used = tick;
-            return (Arc::clone(&entry.projection), Arc::clone(&entry.layout));
-        }
-
-        let projection = Arc::new(project());
-        let layout = self.layout_projection_cached(&projection, config);
-        if self.block_cache.len() >= BLOCK_CACHE_LIMIT {
-            evict_oldest_quarter(&mut self.block_cache, |v| v.last_used);
-        }
-        self.block_cache.insert(
-            key,
-            CachedBlockRender {
-                projection: Arc::clone(&projection),
-                layout: Arc::clone(&layout),
-                last_used: tick,
-            },
-        );
-        (projection, layout)
     }
 
     /// Shapes and line-breaks a projected Markdown paragraph, returning a shared cached `Arc`
@@ -1253,21 +1194,6 @@ where
     for &(_, k) in entries.iter().take(evict_count) {
         map.remove(&k);
     }
-}
-
-fn hash_typography_config(config: &TypographyConfig) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    config.article_font.hash(&mut h);
-    config.font_size_px.to_bits().hash(&mut h);
-    config.line_height_mult.to_bits().hash(&mut h);
-    config.measure_px.to_bits().hash(&mut h);
-    config.alignment.hash(&mut h);
-    config.enable_ligatures.hash(&mut h);
-    config.enable_hyphenation.hash(&mut h);
-    config.enable_hanging_punctuation.hash(&mut h);
-    config.hanging_indent_px.to_bits().hash(&mut h);
-    config.display_scale.to_bits().hash(&mut h);
-    h.finish()
 }
 
 fn hash_projection_key(projection: &DisplayProjection, config: &TypographyConfig) -> u64 {

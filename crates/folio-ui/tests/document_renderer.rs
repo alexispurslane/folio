@@ -3,7 +3,8 @@ use folio_typo::{
     FontLibrary, GlyphAtlas, MathLayoutEngine, ParagraphLayoutEngine, RasterMode, TypographyConfig,
 };
 use folio_ui::{
-    DOCUMENT_SHADER_WGSL, DocumentFrameParams, FocusDimmingMode, PaperTheme, build_document_frame,
+    DOCUMENT_SHADER_WGSL, DocumentFrameParams, FocusDimmingMode, PaperTheme, UiBlockCache,
+    build_document_frame,
 };
 use std::collections::{BTreeSet, HashMap};
 use std::time::Instant;
@@ -54,6 +55,7 @@ fn builds_visible_viewport_frame_on_200000_word_document_without_shaping_offscre
         labels_epoch: 0,
     };
 
+    let cache = UiBlockCache::new();
     let t0 = Instant::now();
     let frame = build_document_frame(
         &mut doc,
@@ -61,6 +63,7 @@ fn builds_visible_viewport_frame_on_200000_word_document_without_shaping_offscre
         &mut layout,
         math.as_ref(),
         &mut atlas,
+        &cache,
         &params,
         |_| None,
     );
@@ -118,12 +121,14 @@ fn renders_gfm_tables_display_math_rules_citations_and_lcd_subpixel_quads() {
         labels_epoch: 0,
     };
 
+    let cache = UiBlockCache::new();
     let frame = build_document_frame(
         &mut doc,
         &session,
         &mut layout,
         math.as_ref(),
         &mut atlas,
+        &cache,
         &params,
         |_| Some("(Bringhurst 2004)".into()),
     );
@@ -178,6 +183,7 @@ fn selection_highlight_expands_continuously_through_spaces_and_across_blocks() {
 
     let palette = PaperTheme::PaperLight.palette();
 
+    let cache = UiBlockCache::new();
     // Selecting ONLY the internal spaces between "alpha" and "beta" must emit a visible selection quad.
     session.mark = Some(DocPos::new(0, 5));
     session.cursor = DocPos::new(0, 8);
@@ -187,6 +193,7 @@ fn selection_highlight_expands_continuously_through_spaces_and_across_blocks() {
         &mut layout,
         None,
         &mut atlas,
+        &cache,
         &params,
         |_| None,
     );
@@ -210,6 +217,7 @@ fn selection_highlight_expands_continuously_through_spaces_and_across_blocks() {
         &mut layout,
         None,
         &mut atlas,
+        &cache,
         &params,
         |_| None,
     );
@@ -260,12 +268,14 @@ fn caret_hidden_when_active_block_scrolls_off_screen() {
         labels_epoch: 0,
     };
 
+    let cache = UiBlockCache::new();
     let frame = build_document_frame(
         &mut doc,
         &session,
         &mut layout,
         None,
         &mut atlas,
+        &cache,
         &params,
         |_| None,
     );
@@ -314,13 +324,14 @@ fn editing_paragraph_keeps_lower_blocks_stable_without_vertical_bounce() {
         labels_epoch: 0,
     };
 
+    let cache = UiBlockCache::new();
     // Frame 1 converges initial heights.
-    let f1 = build_document_frame(&mut doc, &session, &mut layout, None, &mut atlas, &params, |_| None);
+    let f1 = build_document_frame(&mut doc, &session, &mut layout, None, &mut atlas, &cache, &params, |_| None);
     let y1_before = f1.block_rects[1].y;
 
     // Insert one character (does NOT add a line): block 1 must NOT move by even 0.5px on the next frame!
     session.insert_text(&mut doc, "x");
-    let f2 = build_document_frame(&mut doc, &session, &mut layout, None, &mut atlas, &params, |_| None);
+    let f2 = build_document_frame(&mut doc, &session, &mut layout, None, &mut atlas, &cache, &params, |_| None);
     let y1_after_char = f2.block_rects[1].y;
     assert!(
         (y1_after_char - y1_before).abs() < 0.5,
@@ -333,8 +344,8 @@ fn editing_paragraph_keeps_lower_blocks_stable_without_vertical_bounce() {
         &mut doc,
         " adding enough extra prose right here so that the paragraph wraps onto at least one more visual line cleanly",
     );
-    let f3 = build_document_frame(&mut doc, &session, &mut layout, None, &mut atlas, &params, |_| None);
-    let f4 = build_document_frame(&mut doc, &session, &mut layout, None, &mut atlas, &params, |_| None);
+    let f3 = build_document_frame(&mut doc, &session, &mut layout, None, &mut atlas, &cache, &params, |_| None);
+    let f4 = build_document_frame(&mut doc, &session, &mut layout, None, &mut atlas, &cache, &params, |_| None);
     assert!(f3.block_rects[1].y > y1_before + 15.0, "block 1 should shift down immediately on wrap");
     assert!(
         (f3.block_rects[1].y - f4.block_rects[1].y).abs() < 0.5,
@@ -372,7 +383,8 @@ fn selected_blocks_render_whole_block_highlights_and_hide_caret() {
         labels_epoch: 0,
     };
 
-    let frame = build_document_frame(&mut doc, &session, &mut layout, None, &mut atlas, &params, |_| None);
+    let cache = UiBlockCache::new();
+    let frame = build_document_frame(&mut doc, &session, &mut layout, None, &mut atlas, &cache, &params, |_| None);
     let sel_quads: Vec<_> = frame
         .quads
         .iter()
@@ -427,7 +439,8 @@ fn image_block_emits_aspect_preserved_rect_even_when_focused() {
         labels_epoch: 0,
     };
 
-    let frame = build_document_frame(&mut doc, &session, &mut layout, None, &mut atlas, &params, |_| None);
+    let cache = UiBlockCache::new();
+    let frame = build_document_frame(&mut doc, &session, &mut layout, None, &mut atlas, &cache, &params, |_| None);
     assert_eq!(frame.image_rects.len(), 1, "focused Image block must still render visually");
     let ir = &frame.image_rects[0];
     assert_eq!(ir.block_idx, 1);
@@ -486,7 +499,8 @@ fn bibliography_entry_renders_with_hanging_indent_and_no_blinking_caret() {
         labels_epoch: 0,
     };
 
-    let frame = build_document_frame(&mut doc, &session, &mut layout, None, &mut atlas, &params, |_| None);
+    let cache = UiBlockCache::new();
+    let frame = build_document_frame(&mut doc, &session, &mut layout, None, &mut atlas, &cache, &params, |_| None);
     let bib_rect = frame
         .block_rects
         .iter()

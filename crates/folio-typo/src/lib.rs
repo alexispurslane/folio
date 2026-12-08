@@ -1,9 +1,10 @@
 //! Print-grade typography engine: HarfRust shaping, Parley layout, Knuth-Plass
 //! optimal line breaking, Liang hyphenation, hanging punctuation, OpenType MATH
-//! equation layout, Skrifa/Zeno 1/4-pixel subpixel glyph atlas, and background
-//! height convergence.
+//! equation layout, Skrifa/Zeno 1/4-pixel subpixel glyph atlas, shared three-state
+//! progressive block cache, and background height convergence.
 
 pub mod atlas;
+pub mod block_cache;
 pub mod convergence;
 pub mod fonts;
 pub mod knuth_plass;
@@ -11,7 +12,14 @@ pub mod layout;
 pub mod math;
 
 pub use atlas::{AtlasDirtyRegion, AtlasGlyph, GlyphAtlas, GlyphKey, RasterMode};
-pub use convergence::{HeightConvergenceWorker, MeasuredBlockHeight};
+pub use block_cache::{
+    BULLET_INDENT_PX, BlockCacheKey, BlockCacheLookup, BlockCacheStage, BlockCacheStats,
+    DEFAULT_FULL_LIMIT, DEFAULT_SHAPED_LIMIT, NUMBERED_INDENT_PX, QUOTE_INDENT_PX,
+    SharedBlockCache, clamped_frame_typography, effective_block_typography, hash_typography_config,
+};
+pub use convergence::{
+    ConvergenceJob, ConvergenceScope, HeightConvergenceWorker, MeasuredBlockHeight,
+};
 pub use fonts::{ArticleFont, FontLibrary, LoadedFontFace};
 pub use knuth_plass::{
     AlignmentMode, BrokenLine, KpItem, break_lines_greedy, break_lines_knuth_plass,

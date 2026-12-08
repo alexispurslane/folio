@@ -1,11 +1,13 @@
 //! Background `HeightConvergence` worker that shapes off-screen blocks using O(1)
-//! `DocumentSnapshot` clones so total scroll height converges with zero UI-thread stalls.
+//! `DocumentSnapshot` clones, writes `Shaped` entries directly into `SharedBlockCache`,
+//! and streams measured heights so total scroll height converges with zero UI-thread stalls.
 
+use crate::block_cache::{BlockCacheKey, SharedBlockCache, effective_block_typography};
 use crate::fonts::FontLibrary;
-use crate::knuth_plass::AlignmentMode;
 use crate::layout::{ParagraphLayoutEngine, TypographyConfig};
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
-use folio_core::{BlockData, DocumentSnapshot, project_block_data};
+use folio_core::{BlockData, DocumentSnapshot, project_block_data, resolve_citation_label};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
@@ -20,18 +22,51 @@ pub struct MeasuredBlockHeight {
     pub height_px: f32,
 }
 
+/// Controls which blocks the background worker visits during a convergence pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConvergenceScope {
+    /// Visit only blocks whose `BlockSumTree` height is still `Estimated`.
+    #[default]
+    OnlyUnmeasured,
+    /// Visit every block in the snapshot (used after typography or citation-label changes).
+    AllBlocks,
+}
+
+/// Input job submitted to `HeightConvergenceWorker`.
+#[derive(Clone)]
+pub struct ConvergenceJob {
+    pub snapshot: DocumentSnapshot,
+    pub config: TypographyConfig,
+    pub citation_labels: Arc<HashMap<String, String>>,
+    pub labels_epoch: u64,
+    pub scope: ConvergenceScope,
+}
+
 /// Handle to the background height convergence worker thread.
 pub struct HeightConvergenceWorker {
-    job_tx: Sender<(DocumentSnapshot, TypographyConfig)>,
+    job_tx: Sender<ConvergenceJob>,
     result_rx: Receiver<MeasuredBlockHeight>,
     active: Arc<AtomicBool>,
     _handle: Option<JoinHandle<()>>,
 }
 
 impl HeightConvergenceWorker {
-    /// Spawns the background convergence worker thread with its own font/layout context.
+    /// Spawns a standalone worker with its own internal `SharedBlockCache` (used in isolated tests).
     pub fn spawn() -> Self {
-        let (job_tx, job_rx) = unbounded::<(DocumentSnapshot, TypographyConfig)>();
+        Self::spawn_with_cache(Arc::new(SharedBlockCache::<(), ()>::new()))
+    }
+
+    /// Spawns the background convergence worker connected to a shared progressive `SharedBlockCache`.
+    ///
+    /// As the worker shapes each off-screen prose block, it inserts `(DisplayProjection, PositionedParagraph)`
+    /// directly into `cache` at the `Shaped` stage using the exact same `effective_block_typography`
+    /// and citation labels as the UI renderer.
+    pub fn spawn_with_cache<S, F>(cache: Arc<SharedBlockCache<S, F>>) -> Self
+    where
+        S: Eq + Copy + Send + Sync + 'static,
+        F: Send + Sync + 'static,
+    {
+        let (job_tx, job_rx) = unbounded::<ConvergenceJob>();
         let (result_tx, result_rx) = bounded::<MeasuredBlockHeight>(4096);
         let active = Arc::new(AtomicBool::new(false));
         let active_bg = Arc::clone(&active);
@@ -43,35 +78,77 @@ impl HeightConvergenceWorker {
 
                 while let Ok(mut job) = job_rx.recv() {
                     active_bg.store(true, Ordering::Release);
-                    // Drain to the newest queued snapshot so stale edits are skipped immediately.
+                    // Drain to the newest queued job so stale edits are skipped immediately,
+                    // preserving `AllBlocks` if any coalesced job requested a full re-layout.
+                    let mut scope = job.scope;
                     while let Ok(newer) = job_rx.try_recv() {
+                        if newer.scope == ConvergenceScope::AllBlocks {
+                            scope = ConvergenceScope::AllBlocks;
+                        }
                         job = newer;
                     }
+                    job.scope = scope;
 
-                    let (snapshot, config) = job;
+                    let total_blocks = job.snapshot.block_count();
                     let mut next_idx = 0usize;
-                    while let Some(block_idx) = snapshot.next_unmeasured_from(next_idx) {
-                        // Abort early if a newer snapshot arrived while shaping off-screen blocks.
+                    loop {
+                        // Abort early if a newer job arrived while shaping off-screen blocks.
                         if !job_rx.is_empty() {
                             break;
                         }
-                        let block = snapshot.block(block_idx);
-                        let proj = project_block_data(&block.data, None, |_| None);
-                        let laid = if matches!(block.data, BlockData::BibliographyEntry { .. }) {
-                            let mut bib_cfg = config.clone();
-                            bib_cfg.font_size_px = (config.font_size_px * 0.94).max(13.0);
-                            bib_cfg.alignment = AlignmentMode::RaggedRight;
-                            bib_cfg.hanging_indent_px = 28.0;
-                            engine.layout_projection(&proj, &bib_cfg)
+                        let block_idx = match job.scope {
+                            ConvergenceScope::OnlyUnmeasured => {
+                                match job.snapshot.next_unmeasured_from(next_idx) {
+                                    Some(idx) => idx,
+                                    None => break,
+                                }
+                            }
+                            ConvergenceScope::AllBlocks => {
+                                if next_idx >= total_blocks {
+                                    break;
+                                }
+                                next_idx
+                            }
+                        };
+
+                        let block = job.snapshot.block(block_idx);
+                        let height_px = if let Some(block_typo) =
+                            effective_block_typography(&block.data, &job.config)
+                        {
+                            let effective_labels_epoch = if block.citations.is_empty() {
+                                0
+                            } else {
+                                job.labels_epoch
+                            };
+                            let key = BlockCacheKey::new(
+                                block.generation,
+                                effective_labels_epoch,
+                                &block_typo,
+                            );
+
+                            if let Some((_, existing_laid)) = cache.peek_shaped(key) {
+                                existing_laid.total_height
+                            } else {
+                                let proj = Arc::new(project_block_data(&block.data, None, |items| {
+                                    resolve_citation_label(items, &job.citation_labels)
+                                }));
+                                let laid = engine.layout_projection_cached(&proj, &block_typo);
+                                let h = laid.total_height;
+                                cache.insert_worker_shaped(key, proj, laid);
+                                h
+                            }
+                        } else if matches!(block.data, BlockData::Divider) {
+                            28.0
                         } else {
-                            engine.layout_projection(&proj, &config)
+                            let proj = project_block_data(&block.data, None, |_| None);
+                            engine.layout_projection(&proj, &job.config).total_height
                         };
 
                         let msg = MeasuredBlockHeight {
-                            version: snapshot.version,
+                            version: job.snapshot.version,
                             block_idx,
                             generation: block.generation,
-                            height_px: laid.total_height,
+                            height_px,
                         };
                         if result_tx.send(msg).is_err() {
                             active_bg.store(false, Ordering::Release);
@@ -95,10 +172,21 @@ impl HeightConvergenceWorker {
         }
     }
 
-    /// Submits a new document snapshot and typography config, superseding older queued jobs.
-    pub fn submit(&self, snapshot: DocumentSnapshot, config: TypographyConfig) {
+    /// Submits a full `ConvergenceJob` with citation labels and scan scope, superseding older queued jobs.
+    pub fn submit_job(&self, job: ConvergenceJob) {
         self.active.store(true, Ordering::Release);
-        let _ = self.job_tx.send((snapshot, config));
+        let _ = self.job_tx.send(job);
+    }
+
+    /// Submits a snapshot with default empty citation labels and `OnlyUnmeasured` scope.
+    pub fn submit(&self, snapshot: DocumentSnapshot, config: TypographyConfig) {
+        self.submit_job(ConvergenceJob {
+            snapshot,
+            config,
+            citation_labels: Arc::new(HashMap::new()),
+            labels_epoch: 0,
+            scope: ConvergenceScope::OnlyUnmeasured,
+        });
     }
 
     /// Returns `true` while the background worker is still measuring off-screen blocks or

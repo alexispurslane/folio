@@ -653,6 +653,32 @@ fn verbatim_projection(text: &str, style: RunStyle) -> DisplayProjection {
     }
 }
 
+/// Resolves a citation span's formatted inline display label from a precomputed key map,
+/// checking the locator-qualified signature (`key@locator;...`) first and falling back to
+/// bare citation keys (`key;...`).
+pub fn resolve_citation_label(
+    items: &[CitationToken],
+    labels: &std::collections::HashMap<String, String>,
+) -> Option<String> {
+    let full_sig: String = items
+        .iter()
+        .map(|i| match &i.locator {
+            Some(loc) => format!("{}@{loc}", i.key),
+            None => i.key.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join(";");
+    if let Some(label) = labels.get(&full_sig) {
+        return Some(label.clone());
+    }
+    let key_sig: String = items
+        .iter()
+        .map(|i| i.key.as_str())
+        .collect::<Vec<_>>()
+        .join(";");
+    labels.get(&key_sig).cloned()
+}
+
 /// Extracts all Pandoc citations inside a single block (with `block_idx == 0`; callers fill in
 /// the live index during `BlockSumTree` traversal). Short-circuits in O(1) when the block does
 /// not support inline Markdown or contains no `[@` sequence.

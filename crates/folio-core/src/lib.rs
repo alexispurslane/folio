@@ -22,6 +22,6 @@ pub use markdown::{
     InlineSpan, ParsedBlock, ProjectedCitationSpan, RunStyle, StyledRun, TableAlign,
     detect_active_citation_trigger, extract_block_citations, extract_document_citations,
     extract_headings, is_managed_bibliography_heading, parse_block, project_block,
-    project_block_data, reconcile_bibliography, replace_inline_citations,
+    project_block_data, reconcile_bibliography, replace_inline_citations, resolve_citation_label,
 };
 pub use sum_tree::{BlockRangeIter, BlockSumTree, BlockSummary};

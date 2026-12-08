@@ -6,20 +6,20 @@
 //! auto-scroll, and IME input on the hot path without rebuilding Iced's view tree per keystroke.
 
 use crate::render_list::{
-    DocumentFrameParams, FocusDimmingMode, VisibleBlockRect, VisibleCitationRect, VisibleImageRect,
-    block_content_insets, build_document_frame, citation_popup_rect,
+    DocumentFrameParams, FocusDimmingMode, UiBlockCache, VisibleBlockRect, VisibleCitationRect,
+    VisibleImageRect, block_content_insets, build_document_frame, citation_popup_rect,
 };
 use crate::theme::PaperTheme;
 use crate::wgpu_doc::{DocumentPrimitive, SharedGlyphAtlas};
 use arc_swap::ArcSwap;
 use folio_core::{
-    BlockData, CitationToken, CitationTrigger, CommandEffect, DocPos, DocumentBuffer,
-    EditorCommand, EditorSession, Key, KeyOutcome, KeyPrefix, KeyStroke, KeymapDispatcher,
-    KeymapMode, detect_active_citation_trigger, project_block_data, word_range_at,
+    BlockData, CitationTrigger, CommandEffect, DocPos, DocumentBuffer, EditorCommand,
+    EditorSession, Key, KeyOutcome, KeyPrefix, KeyStroke, KeymapDispatcher, KeymapMode,
+    detect_active_citation_trigger, project_block_data, resolve_citation_label, word_range_at,
 };
 use folio_typo::{
-    AlignmentMode, ArticleFont, MathLayoutEngine, ParagraphLayoutEngine, RasterMode, Rect,
-    TypographyConfig,
+    AlignmentMode, ArticleFont, BlockCacheKey, MathLayoutEngine, ParagraphLayoutEngine, RasterMode,
+    Rect, TypographyConfig, effective_block_typography,
 };
 use iced::advanced::input_method;
 use iced::advanced::layout::{self, Layout};
@@ -251,6 +251,7 @@ pub struct SharedRenderServices {
     pub layout: Mutex<ParagraphLayoutEngine>,
     pub math: Option<MathLayoutEngine>,
     pub atlas: SharedGlyphAtlas,
+    pub block_cache: Arc<UiBlockCache>,
     pub inline_citation_labels: ArcSwap<HashMap<String, String>>,
     pub labels_epoch: AtomicU64,
     pub image_dimensions: ArcSwap<HashMap<String, (u32, u32)>>,
@@ -805,8 +806,9 @@ where
             &mut layout_engine,
             self.services.math.as_ref(),
             &mut atlas,
+            &self.services.block_cache,
             &params,
-            |items| resolve_label_from_map(items, &labels),
+            |items| resolve_citation_label(items, &labels),
         );
 
         tab.last_viewport_width = bounds.width.max(1.0);
@@ -909,11 +911,31 @@ impl<Message> DocumentWidget<Message> {
         let rel_y = (local_y - (block_origin_y + top_inner_y)).max(0.0);
 
         let cursor_in_block = is_active.then_some(tab.session.cursor.offset);
-        let proj = project_block_data(data, cursor_in_block, |items| {
-            resolve_label_from_map(items, &labels)
-        });
         let typo = block_typography_for_hit_test(data, &self.typo, measure, indent_x, is_active);
-        let laid = layout_engine.layout_projection_cached(&proj, &typo);
+        let (proj, laid) = if cursor_in_block.is_none() {
+            let block_ref = doc.block(block_idx);
+            let eff_epoch = if block_ref.citations.is_empty() {
+                0
+            } else {
+                self.services.labels_epoch.load(Ordering::Relaxed)
+            };
+            let key = BlockCacheKey::new(block_ref.generation, eff_epoch, &typo);
+            if let Some(hit) = self.services.block_cache.lookup_shaped(key) {
+                hit
+            } else {
+                let p = Arc::new(project_block_data(data, None, |items| {
+                    resolve_citation_label(items, &labels)
+                }));
+                let l = layout_engine.layout_projection_cached(&p, &typo);
+                (p, l)
+            }
+        } else {
+            let p = Arc::new(project_block_data(data, cursor_in_block, |items| {
+                resolve_citation_label(items, &labels)
+            }));
+            let l = layout_engine.layout_projection_cached(&p, &typo);
+            (p, l)
+        };
         let disp_byte = laid.display_byte_at_point(rel_x, rel_y);
         let raw_in_block = proj.display_to_raw(disp_byte);
         doc.clamp_pos(DocPos::new(block_idx, raw_in_block))
@@ -1142,7 +1164,7 @@ impl<Message> DocumentWidget<Message> {
         let cur_data = &doc.block(cur.block).data;
         let (indent_x, _) = block_content_insets(cur_data, true);
         let proj = project_block_data(cur_data, Some(cur.offset), |items| {
-            resolve_label_from_map(items, &labels)
+            resolve_citation_label(items, &labels)
         });
         let typo = block_typography_for_hit_test(cur_data, &self.typo, measure, indent_x, true);
         let laid = layout_engine.layout_projection_cached(&proj, &typo);
@@ -1172,7 +1194,7 @@ impl<Message> DocumentWidget<Message> {
         let next_data = &doc.block(next_block).data;
         let (next_indent, _) = block_content_insets(next_data, true);
         let next_proj = project_block_data(next_data, Some(0), |items| {
-            resolve_label_from_map(items, &labels)
+            resolve_citation_label(items, &labels)
         });
         let next_typo =
             block_typography_for_hit_test(next_data, &self.typo, measure, next_indent, true);
@@ -1656,7 +1678,13 @@ fn block_typography_for_hit_test(
     indent_x: f32,
     is_active: bool,
 ) -> TypographyConfig {
-    let mut t = base.clone();
+    let mut frame_typo = base.clone();
+    frame_typo.measure_px = measure;
+    frame_typo.display_scale = 1.0;
+    if let Some(prose_typo) = effective_block_typography(data, &frame_typo) {
+        return prose_typo;
+    }
+    let mut t = frame_typo;
     match data {
         BlockData::Code { .. } => {
             t.article_font = ArticleFont::IaWriterMono;
@@ -1681,12 +1709,6 @@ fn block_typography_for_hit_test(
             t.enable_hyphenation = false;
             t.enable_ligatures = false;
             t.measure_px = (measure - 28.0).max(160.0);
-        }
-        BlockData::BibliographyEntry { .. } => {
-            t.font_size_px = (base.font_size_px * 0.94).max(13.0);
-            t.alignment = AlignmentMode::RaggedRight;
-            t.hanging_indent_px = 28.0;
-            t.measure_px = measure;
         }
         _ => {
             t.measure_px = (measure - indent_x).max(160.0);
@@ -1732,29 +1754,6 @@ fn is_buffer_mutating_command(cmd: EditorCommand) -> bool {
             | EditorCommand::Yank
             | EditorCommand::YankPop
     )
-}
-
-fn resolve_label_from_map(
-    items: &[CitationToken],
-    map: &HashMap<String, String>,
-) -> Option<String> {
-    let full_sig: String = items
-        .iter()
-        .map(|i| match &i.locator {
-            Some(loc) => format!("{}@{loc}", i.key),
-            None => i.key.clone(),
-        })
-        .collect::<Vec<_>>()
-        .join(";");
-    if let Some(label) = map.get(&full_sig) {
-        return Some(label.clone());
-    }
-    let key_sig: String = items
-        .iter()
-        .map(|i| i.key.as_str())
-        .collect::<Vec<_>>()
-        .join(";");
-    map.get(&key_sig).cloned()
 }
 
 fn translate_iced_key(

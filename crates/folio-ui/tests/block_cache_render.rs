@@ -1,0 +1,231 @@
+use folio_core::{DocPos, DocumentBuffer, EditorSession, resolve_citation_label};
+use folio_typo::{
+    BlockCacheKey, BlockCacheStage, ConvergenceJob, ConvergenceScope, FontLibrary, GlyphAtlas,
+    HeightConvergenceWorker, MathLayoutEngine, ParagraphLayoutEngine, RasterMode, TypographyConfig,
+    clamped_frame_typography, effective_block_typography,
+};
+use folio_ui::{
+    DocumentFrameParams, FocusDimmingMode, PaperTheme, UiBlockCache, build_document_frame,
+};
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+fn base_params(scroll_y: f64, labels_epoch: u64) -> DocumentFrameParams {
+    DocumentFrameParams {
+        viewport_width: 1120.0,
+        viewport_height: 760.0,
+        scroll_y,
+        scale_factor: 1.0,
+        theme: PaperTheme::PaperLight,
+        typo: TypographyConfig::default(),
+        raster_mode: RasterMode::Grayscale,
+        focus_dimming: FocusDimmingMode::Off,
+        typewriter_scroll: false,
+        ime_preedit: None,
+        show_caret: true,
+        drop_indicator_y: None,
+        dragging_block: None,
+        selected_blocks: BTreeSet::new(),
+        image_dimensions: HashMap::new(),
+        labels_epoch,
+    }
+}
+
+#[test]
+fn renderer_promotes_worker_shaped_blocks_to_full_and_matches_uncached_scroll_quads() {
+    let md = "# Heading\n\nParagraph with [@smith2020] and inline math $x^2 + y^2$.\n\n> Quoted prose with **bold** and `code`.\n\n- Bullet item with [link](https://example.com) and ~~strike~~.\n\nSecond paragraph below to test smooth scrolling.";
+    let mut doc = DocumentBuffer::from_markdown(md);
+    let mut session = EditorSession::new();
+    // Place cursor on block 0 so blocks 1..=4 are inactive and eligible for 3-state caching.
+    session.cursor = DocPos::new(0, 0);
+
+    let fonts = FontLibrary::load_default();
+    let math_data = fonts.math_font_data.clone();
+    let mut layout = ParagraphLayoutEngine::new(fonts);
+    let math = math_data.map(|d| MathLayoutEngine::new(d, 0));
+    let mut atlas = GlyphAtlas::new(2048, 2048);
+
+    let mut labels = HashMap::new();
+    labels.insert("smith2020".to_string(), "(Smith 2020)".to_string());
+    let labels = Arc::new(labels);
+
+    let cache = Arc::new(UiBlockCache::new());
+    let worker = HeightConvergenceWorker::spawn_with_cache(Arc::clone(&cache));
+    let frame_typo = clamped_frame_typography(&TypographyConfig::default(), 1120.0);
+
+    worker.submit_job(ConvergenceJob {
+        snapshot: doc.snapshot(),
+        config: frame_typo.clone(),
+        citation_labels: Arc::clone(&labels),
+        labels_epoch: 1,
+        scope: ConvergenceScope::OnlyUnmeasured,
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut received = 0usize;
+    while received < doc.block_count() && Instant::now() < deadline {
+        if let Some(m) = worker.recv_timeout(Duration::from_millis(500)) {
+            let _ = doc.apply_measured_height(m.block_idx, m.generation, m.height_px);
+            received += 1;
+        }
+    }
+    assert_eq!(received, doc.block_count());
+
+    // Block 1 (cited paragraph) must already be Shaped in UiBlockCache before any UI render!
+    let b1 = doc.block(1);
+    let b1_typo = effective_block_typography(&b1.data, &frame_typo).unwrap();
+    let b1_key = BlockCacheKey::new(b1.generation, 1, &b1_typo);
+    assert_eq!(cache.stage(b1_key, None), BlockCacheStage::Shaped);
+    let (_, worker_layout_arc) = cache.lookup_shaped(b1_key).unwrap();
+
+    // First frame promotes visible inactive blocks Shaped -> Full while reusing worker's Arc<PositionedParagraph>.
+    let params1 = base_params(0.0, 1);
+    let _frame1 = build_document_frame(
+        &mut doc,
+        &session,
+        &mut layout,
+        math.as_ref(),
+        &mut atlas,
+        &cache,
+        &params1,
+        |items| resolve_citation_label(items, &labels),
+    );
+    assert_eq!(cache.stage(b1_key, None), BlockCacheStage::Full);
+    let (_, after_ui_layout_arc) = cache.lookup_shaped(b1_key).unwrap();
+    assert!(
+        Arc::ptr_eq(&worker_layout_arc, &after_ui_layout_arc),
+        "UI render must reuse worker's Shaped PositionedParagraph instead of re-shaping"
+    );
+
+    // Smooth scroll to y = 43.5: compare Full-cached frame against a brand-new uncached render.
+    let params_scrolled = base_params(43.5, 1);
+    let cached_scroll = build_document_frame(
+        &mut doc,
+        &session,
+        &mut layout,
+        math.as_ref(),
+        &mut atlas,
+        &cache,
+        &params_scrolled,
+        |items| resolve_citation_label(items, &labels),
+    );
+
+    let fresh_cache = UiBlockCache::new();
+    let mut fresh_doc = doc.clone();
+    let mut fresh_atlas = GlyphAtlas::new(2048, 2048);
+    let mut fresh_layout = ParagraphLayoutEngine::new(FontLibrary::load_default());
+    let uncached_scroll = build_document_frame(
+        &mut fresh_doc,
+        &session,
+        &mut fresh_layout,
+        math.as_ref(),
+        &mut fresh_atlas,
+        &fresh_cache,
+        &params_scrolled,
+        |items| resolve_citation_label(items, &labels),
+    );
+
+    assert_eq!(cached_scroll.glyph_count, uncached_scroll.glyph_count);
+    assert_eq!(cached_scroll.rect_count, uncached_scroll.rect_count);
+    assert_eq!(cached_scroll.quads.len(), uncached_scroll.quads.len());
+    assert_eq!(cached_scroll.citation_rects, uncached_scroll.citation_rects);
+    for (a, b) in cached_scroll.quads.iter().zip(uncached_scroll.quads.iter()) {
+        assert_eq!(a.kind, b.kind);
+        assert_eq!(a.fg_color, b.fg_color);
+        assert_eq!(a.bg_color, b.bg_color);
+        assert!(
+            (a.pos_size[0] - b.pos_size[0]).abs() <= 0.51,
+            "x mismatch: cached={} vs uncached={}",
+            a.pos_size[0],
+            b.pos_size[0]
+        );
+        assert!(
+            (a.pos_size[1] - b.pos_size[1]).abs() <= 1.01,
+            "y mismatch: cached={} vs uncached={}",
+            a.pos_size[1],
+            b.pos_size[1]
+        );
+        assert_eq!(a.pos_size[2], b.pos_size[2]);
+        assert_eq!(a.pos_size[3], b.pos_size[3]);
+    }
+    cache.check_invariants();
+}
+
+#[test]
+fn full_cache_refreshes_quads_when_theme_scale_dimming_or_atlas_epoch_changes() {
+    let md = "Active first block.\n\nInactive second block with some prose.";
+    let mut doc = DocumentBuffer::from_markdown(md);
+    let mut session = EditorSession::new();
+    session.cursor = DocPos::new(0, 0);
+
+    let mut layout = ParagraphLayoutEngine::new(FontLibrary::load_default());
+    let mut atlas = GlyphAtlas::new(2048, 2048);
+    let cache = UiBlockCache::new();
+
+    let mut params = base_params(0.0, 0);
+    let f_light = build_document_frame(&mut doc, &session, &mut layout, None, &mut atlas, &cache, &params, |_| None);
+
+    let frame_typo = clamped_frame_typography(&params.typo, params.viewport_width);
+    let b1 = doc.block(1);
+    let b1_key = BlockCacheKey::new(b1.generation, 0, &effective_block_typography(&b1.data, &frame_typo).unwrap());
+    let (_, shaped_before) = cache.lookup_shaped(b1_key).unwrap();
+
+    // Switch theme to DarkInk: Full quads must refresh colors while reusing Shaped layout!
+    params.theme = PaperTheme::DarkInk;
+    let f_dark = build_document_frame(&mut doc, &session, &mut layout, None, &mut atlas, &cache, &params, |_| None);
+    let (_, shaped_after_theme) = cache.lookup_shaped(b1_key).unwrap();
+    assert!(Arc::ptr_eq(&shaped_before, &shaped_after_theme));
+    let dark_ink = PaperTheme::DarkInk.palette().ink;
+    let light_ink = PaperTheme::PaperLight.palette().ink;
+    assert!(f_light.quads.iter().any(|q| q.kind == 1 && q.fg_color == light_ink));
+    assert!(f_dark.quads.iter().any(|q| q.kind == 1 && q.fg_color == dark_ink));
+    assert!(!f_dark.quads.iter().any(|q| q.kind == 1 && q.fg_color == light_ink));
+
+    // Clear GlyphAtlas (bumping atlas.epoch()): next render must re-rasterize glyphs and update Full!
+    atlas.clear();
+    assert_eq!(atlas.cached_count(), 0);
+    let _f_after_clear = build_document_frame(&mut doc, &session, &mut layout, None, &mut atlas, &cache, &params, |_| None);
+    assert!(
+        atlas.cached_count() > 0,
+        "clearing GlyphAtlas must invalidate Full UVs and re-populate the atlas"
+    );
+
+    // Odd viewport width shifts centered margin_x by 0.5 px (new subpixel X phase): must refresh cleanly.
+    params.viewport_width = 1121.0;
+    let f_half_px = build_document_frame(&mut doc, &session, &mut layout, None, &mut atlas, &cache, &params, |_| None);
+    assert!(f_half_px.glyph_count > 0);
+    cache.check_invariants();
+}
+
+#[test]
+fn selection_and_search_overlays_render_live_without_corrupting_static_full_cache() {
+    let md = "First active block.\n\nSecond block with searchable target word.";
+    let mut doc = DocumentBuffer::from_markdown(md);
+    let mut session = EditorSession::new();
+    session.cursor = DocPos::new(0, 0);
+
+    let mut layout = ParagraphLayoutEngine::new(FontLibrary::load_default());
+    let mut atlas = GlyphAtlas::new(2048, 2048);
+    let cache = UiBlockCache::new();
+    let params = base_params(0.0, 0);
+
+    // Populate static Full cache on block 1.
+    let f_plain = build_document_frame(&mut doc, &session, &mut layout, None, &mut atlas, &cache, &params, |_| None);
+    let palette = PaperTheme::PaperLight.palette();
+    assert!(!f_plain.quads.iter().any(|q| q.kind == 0 && q.fg_color == palette.selection));
+
+    // Select a span inside block 1: selection quads must render!
+    session.mark = Some(DocPos::new(1, 0));
+    session.cursor = DocPos::new(1, 12);
+    let f_sel = build_document_frame(&mut doc, &session, &mut layout, None, &mut atlas, &cache, &params, |_| None);
+    assert!(f_sel.quads.iter().any(|q| q.kind == 0 && q.fg_color == palette.selection));
+
+    // Clear selection and move cursor back to block 0: block 1 must render clean without selection!
+    session.mark = None;
+    session.cursor = DocPos::new(0, 0);
+    let f_restored = build_document_frame(&mut doc, &session, &mut layout, None, &mut atlas, &cache, &params, |_| None);
+    assert!(!f_restored.quads.iter().any(|q| q.kind == 0 && q.fg_color == palette.selection));
+    assert_eq!(f_restored.quads.len(), f_plain.quads.len());
+    cache.check_invariants();
+}

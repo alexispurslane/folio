@@ -9,11 +9,14 @@ use folio_core::{
     project_block_data,
 };
 use folio_typo::{
-    AlignmentMode, ArticleFont, GlyphAtlas, GlyphKey, MathLayout, MathLayoutEngine,
-    ParagraphLayoutEngine, PositionedGlyph, RasterMode, Rect, TypographyConfig,
+    AlignmentMode, ArticleFont, BULLET_INDENT_PX, BlockCacheKey, BlockCacheLookup, GlyphAtlas,
+    GlyphKey, MathLayout, MathLayoutEngine, NUMBERED_INDENT_PX, ParagraphLayoutEngine,
+    PositionedGlyph, PositionedParagraph, QUOTE_INDENT_PX, RasterMode, Rect, SharedBlockCache,
+    TypographyConfig, clamped_frame_typography, effective_block_typography,
 };
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
+use std::sync::Arc;
 
 /// GPU instance vertex payload shared by solid rectangles (`kind = 0`), grayscale glyphs
 /// (`kind = 1`), and RGB LCD subpixel glyphs (`kind = 2`).
@@ -153,12 +156,51 @@ pub struct PreparedDocumentFrame {
     pub rect_count: usize,
 }
 
+/// Style identity determining whether a `Full` entry's block-local GPU quads stay valid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BlockQuadStyleKey {
+    pub theme: PaperTheme,
+    pub scale_bits: u32,
+    pub raster_mode: RasterMode,
+    pub atlas_epoch: u64,
+    pub is_dimmed_block: bool,
+    pub is_selected_block: bool,
+    /// Bit pattern of the fractional physical-pixel X phase `(origin_x * scale).rem_euclid(1.0)`
+    /// so cached 1/4-pixel subpixel glyph rasterization stays exact across vertical scrolling.
+    pub origin_x_frac_bits: u32,
+    pub has_math_engine: bool,
+}
+
+/// Block-local inline citation bounding box in logical pixels relative to `(origin_x, origin_y)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocalCitationRect {
+    pub keys: Vec<String>,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// Cached `Full` stage payload for one inactive prose block: block-local GPU quads (emitted at
+/// `(origin_x_frac / scale, 0.0)`) and local inline citation rects.
+#[derive(Debug, Clone)]
+pub struct CachedBlockQuads {
+    pub quads: Vec<GpuQuad>,
+    pub glyph_count: usize,
+    pub rect_count: usize,
+    pub citation_rects: Vec<LocalCitationRect>,
+}
+
+/// Application-wide three-state progressive block cache shared between `HeightConvergenceWorker`
+/// (`NotCached -> Shaped`) and `build_document_frame` (`NotCached | Shaped -> Full`).
+pub type UiBlockCache = SharedBlockCache<BlockQuadStyleKey, CachedBlockQuads>;
+
 /// Returns the horizontal text indent and vertical top pad for a given `BlockData`.
 pub fn block_content_insets(data: &BlockData, focused: bool) -> (f32, f32) {
     match data {
-        BlockData::BulletItem { .. } => (22.0, 0.0),
-        BlockData::NumberedItem { .. } => (26.0, 0.0),
-        BlockData::Quote { .. } => (18.0, 0.0),
+        BlockData::BulletItem { .. } => (BULLET_INDENT_PX, 0.0),
+        BlockData::NumberedItem { .. } => (NUMBERED_INDENT_PX, 0.0),
+        BlockData::Quote { .. } => (QUOTE_INDENT_PX, 0.0),
         BlockData::Code { .. } => (14.0, 14.0),
         BlockData::Latex { .. } if focused => (14.0, 14.0),
         BlockData::Table { .. } if focused => (14.0, 14.0),
@@ -168,14 +210,16 @@ pub fn block_content_insets(data: &BlockData, focused: bool) -> (f32, f32) {
 
 /// Builds the complete GPU quad list for the currently visible viewport of `doc`.
 ///
-/// Only visible blocks intersecting `[scroll_y, scroll_y + viewport_height]` are projected
-/// and shaped, preserving `O(visible)` frame time on 200,000-word manuscripts.
+/// Only visible blocks intersecting `[scroll_y, scroll_y + viewport_height]` are projected,
+/// shaped, or quad-emitted, filling only stages missing from `block_cache`.
+#[allow(clippy::too_many_arguments)]
 pub fn build_document_frame<F>(
     doc: &mut DocumentBuffer,
     session: &EditorSession,
     layout_engine: &mut ParagraphLayoutEngine,
     math_engine: Option<&MathLayoutEngine>,
     atlas: &mut GlyphAtlas,
+    block_cache: &UiBlockCache,
     params: &DocumentFrameParams,
     resolve_citation: F,
 ) -> PreparedDocumentFrame
@@ -184,16 +228,10 @@ where
 {
     let palette = params.theme.palette();
     let scale = params.scale_factor.max(0.5);
-    let measure = params
-        .typo
-        .measure_px
-        .min((params.viewport_width - 96.0).max(240.0));
+    let frame_typo = clamped_frame_typography(&params.typo, params.viewport_width);
+    let measure = frame_typo.measure_px;
     let margin_x = ((params.viewport_width - measure) * 0.5).max(48.0);
     let top_pad = 48.0_f32;
-
-    let mut frame_typo = params.typo.clone();
-    frame_typo.measure_px = measure;
-    frame_typo.display_scale = 1.0;
 
     let mut quads = Vec::with_capacity(2048);
     let mut glyph_count = 0usize;
@@ -530,11 +568,17 @@ where
             }
 
             BlockData::Quote { .. } => {
-                let mut q_typo = frame_typo.clone();
-                q_typo.measure_px = (measure - indent_x).max(160.0);
+                let q_typo = effective_block_typography(data, &frame_typo)
+                    .expect("Quote must have prose typography");
+                let effective_labels_epoch = if block_arc.citations.is_empty() {
+                    0
+                } else {
+                    params.labels_epoch
+                };
                 let h = render_prose_block(
                     data,
                     block_arc.generation,
+                    effective_labels_epoch,
                     block_idx,
                     cursor_in_block,
                     margin_x + indent_x,
@@ -549,6 +593,7 @@ where
                     layout_engine,
                     math_engine,
                     atlas,
+                    block_cache,
                     &resolve_citation,
                     &mut quads,
                     &mut rect_count,
@@ -571,8 +616,13 @@ where
             }
 
             BlockData::BulletItem { .. } => {
-                let mut list_typo = frame_typo.clone();
-                list_typo.measure_px = (measure - indent_x).max(160.0);
+                let list_typo = effective_block_typography(data, &frame_typo)
+                    .expect("BulletItem must have prose typography");
+                let effective_labels_epoch = if block_arc.citations.is_empty() {
+                    0
+                } else {
+                    params.labels_epoch
+                };
                 let dot_y = block_y_f32 + (list_typo.font_size_px * list_typo.line_height_mult) * 0.44;
                 push_rect(
                     &mut quads,
@@ -591,6 +641,7 @@ where
                 render_prose_block(
                     data,
                     block_arc.generation,
+                    effective_labels_epoch,
                     block_idx,
                     cursor_in_block,
                     margin_x + indent_x,
@@ -605,6 +656,7 @@ where
                     layout_engine,
                     math_engine,
                     atlas,
+                    block_cache,
                     &resolve_citation,
                     &mut quads,
                     &mut rect_count,
@@ -649,11 +701,17 @@ where
                     }
                 }
 
-                let mut list_typo = frame_typo.clone();
-                list_typo.measure_px = (measure - indent_x).max(160.0);
+                let list_typo = effective_block_typography(data, &frame_typo)
+                    .expect("NumberedItem must have prose typography");
+                let effective_labels_epoch = if block_arc.citations.is_empty() {
+                    0
+                } else {
+                    params.labels_epoch
+                };
                 render_prose_block(
                     data,
                     block_arc.generation,
+                    effective_labels_epoch,
                     block_idx,
                     cursor_in_block,
                     margin_x + indent_x,
@@ -668,6 +726,7 @@ where
                     layout_engine,
                     math_engine,
                     atlas,
+                    block_cache,
                     &resolve_citation,
                     &mut quads,
                     &mut rect_count,
@@ -678,13 +737,17 @@ where
             }
 
             BlockData::BibliographyEntry { .. } => {
-                let mut bib_typo = frame_typo.clone();
-                bib_typo.font_size_px = (frame_typo.font_size_px * 0.94).max(13.0);
-                bib_typo.alignment = AlignmentMode::RaggedRight;
-                bib_typo.hanging_indent_px = 28.0;
+                let bib_typo = effective_block_typography(data, &frame_typo)
+                    .expect("BibliographyEntry must have prose typography");
+                let effective_labels_epoch = if block_arc.citations.is_empty() {
+                    0
+                } else {
+                    params.labels_epoch
+                };
                 let h = render_prose_block(
                     data,
                     block_arc.generation,
+                    effective_labels_epoch,
                     block_idx,
                     None,
                     margin_x,
@@ -699,6 +762,7 @@ where
                     layout_engine,
                     math_engine,
                     atlas,
+                    block_cache,
                     &resolve_citation,
                     &mut quads,
                     &mut rect_count,
@@ -727,30 +791,39 @@ where
                 h
             }
 
-            BlockData::Text { .. } | BlockData::Heading { .. } => render_prose_block(
-                data,
-                block_arc.generation,
-                block_idx,
-                cursor_in_block,
-                margin_x,
-                block_y_f32,
-                is_dimmed_block,
-                is_selected_block,
-                &selection,
-                &search_match,
-                &palette,
-                params,
-                &frame_typo,
-                layout_engine,
-                math_engine,
-                atlas,
-                &resolve_citation,
-                &mut quads,
-                &mut rect_count,
-                &mut glyph_count,
-                &mut citation_rects,
-                &mut caret_viewport_rect,
-            ),
+            BlockData::Text { .. } | BlockData::Heading { .. } => {
+                let effective_labels_epoch = if block_arc.citations.is_empty() {
+                    0
+                } else {
+                    params.labels_epoch
+                };
+                render_prose_block(
+                    data,
+                    block_arc.generation,
+                    effective_labels_epoch,
+                    block_idx,
+                    cursor_in_block,
+                    margin_x,
+                    block_y_f32,
+                    is_dimmed_block,
+                    is_selected_block,
+                    &selection,
+                    &search_match,
+                    &palette,
+                    params,
+                    &frame_typo,
+                    layout_engine,
+                    math_engine,
+                    atlas,
+                    block_cache,
+                    &resolve_citation,
+                    &mut quads,
+                    &mut rect_count,
+                    &mut glyph_count,
+                    &mut citation_rects,
+                    &mut caret_viewport_rect,
+                )
+            }
         };
 
         if let Some(slot) = selected_bg_slot {
@@ -880,6 +953,7 @@ where
 fn render_prose_block<F>(
     data: &BlockData,
     block_generation: u64,
+    effective_labels_epoch: u64,
     block_idx: usize,
     cursor_in_block: Option<usize>,
     origin_x: f32,
@@ -894,6 +968,7 @@ fn render_prose_block<F>(
     layout_engine: &mut ParagraphLayoutEngine,
     math_engine: Option<&MathLayoutEngine>,
     atlas: &mut GlyphAtlas,
+    block_cache: &UiBlockCache,
     resolve_citation: &F,
     quads: &mut Vec<GpuQuad>,
     rect_count: &mut usize,
@@ -905,12 +980,114 @@ where
     F: Fn(&[CitationToken]) -> Option<String>,
 {
     let scale = params.scale_factor.max(0.5);
+    let cache_key = BlockCacheKey::new(block_generation, effective_labels_epoch, typo);
+    let has_selection_overlap = selection
+        .as_ref()
+        .is_some_and(|r| r.start.block <= block_idx && block_idx <= r.end.block);
+    let has_search_overlap = search_match
+        .as_ref()
+        .is_some_and(|r| r.start.block <= block_idx && block_idx <= r.end.block);
+
+    // Three-state fast path for inactive, unhighlighted prose blocks:
+    // NotCached -> shape + emit Full, Shaped -> emit Full, Full -> shift & copy quads only.
+    if cursor_in_block.is_none() && !has_selection_overlap && !has_search_overlap {
+        let ox_phys = origin_x * scale;
+        let ox_floor = ox_phys.floor();
+        let ox_frac = ox_phys - ox_floor;
+        let oy_round = (origin_y * scale).round();
+        let mut style_key = BlockQuadStyleKey {
+            theme: params.theme,
+            scale_bits: scale.to_bits(),
+            raster_mode: params.raster_mode,
+            atlas_epoch: atlas.epoch(),
+            is_dimmed_block,
+            is_selected_block,
+            origin_x_frac_bits: ox_frac.to_bits(),
+            has_math_engine: math_engine.is_some(),
+        };
+
+        let (laid, full) = match block_cache.lookup(cache_key, style_key) {
+            BlockCacheLookup::Full { layout, full, .. } => (layout, full),
+            BlockCacheLookup::Shaped { projection, layout } => {
+                let (final_epoch, built) = emit_static_block_quads(
+                    &projection,
+                    &layout,
+                    ox_frac / scale,
+                    is_dimmed_block,
+                    is_selected_block,
+                    palette,
+                    typo,
+                    scale,
+                    params.raster_mode,
+                    math_engine,
+                    atlas,
+                );
+                style_key.atlas_epoch = final_epoch;
+                block_cache.promote_full(
+                    cache_key,
+                    style_key,
+                    projection,
+                    Arc::clone(&layout),
+                    Arc::clone(&built),
+                );
+                (layout, built)
+            }
+            BlockCacheLookup::NotCached => {
+                let projection = Arc::new(project_block_data(data, None, resolve_citation));
+                let layout = layout_engine.layout_projection_cached(&projection, typo);
+                let (final_epoch, built) = emit_static_block_quads(
+                    &projection,
+                    &layout,
+                    ox_frac / scale,
+                    is_dimmed_block,
+                    is_selected_block,
+                    palette,
+                    typo,
+                    scale,
+                    params.raster_mode,
+                    math_engine,
+                    atlas,
+                );
+                style_key.atlas_epoch = final_epoch;
+                block_cache.promote_full(
+                    cache_key,
+                    style_key,
+                    projection,
+                    Arc::clone(&layout),
+                    Arc::clone(&built),
+                );
+                (layout, built)
+            }
+        };
+
+        append_shifted_cached_quads(
+            &full,
+            ox_floor,
+            oy_round,
+            origin_x,
+            origin_y,
+            block_idx,
+            quads,
+            rect_count,
+            glyph_count,
+            citation_rects,
+        );
+        return laid.total_height;
+    }
+
+    // Live overlay path (active cursor block, or inactive block overlapping a selection/search):
+    // Inactive blocks still reuse Shaped from block_cache without modifying static Full entries.
     let (proj, laid) = if cursor_in_block.is_none() {
-        layout_engine.layout_block_cached(block_generation, params.labels_epoch, typo, || {
-            project_block_data(data, None, resolve_citation)
-        })
+        if let Some(hit) = block_cache.lookup_shaped(cache_key) {
+            hit
+        } else {
+            let p = Arc::new(project_block_data(data, None, resolve_citation));
+            let l = layout_engine.layout_projection_cached(&p, typo);
+            block_cache.promote_shaped(cache_key, Arc::clone(&p), Arc::clone(&l));
+            (p, l)
+        }
     } else {
-        let p = std::sync::Arc::new(project_block_data(data, cursor_in_block, resolve_citation));
+        let p = Arc::new(project_block_data(data, cursor_in_block, resolve_citation));
         let l = layout_engine.layout_projection_cached(&p, typo);
         (p, l)
     };
@@ -1119,6 +1296,247 @@ where
     }
 
     laid.total_height
+}
+
+/// Emits block-local GPU quads and inline citation rects for an inactive prose block, retrying
+/// once if `GlyphAtlas::clear()` fires mid-block so no `Full` cache entry ever holds mixed-epoch UVs.
+#[allow(clippy::too_many_arguments)]
+fn emit_static_block_quads(
+    proj: &folio_core::DisplayProjection,
+    laid: &PositionedParagraph,
+    local_origin_x: f32,
+    is_dimmed_block: bool,
+    is_selected_block: bool,
+    palette: &ThemePalette,
+    typo: &TypographyConfig,
+    scale: f32,
+    raster_mode: RasterMode,
+    math_engine: Option<&MathLayoutEngine>,
+    atlas: &mut GlyphAtlas,
+) -> (u64, Arc<CachedBlockQuads>) {
+    for _attempt in 0..2 {
+        let epoch_before = atlas.epoch();
+        let built = emit_static_block_quads_once(
+            proj,
+            laid,
+            local_origin_x,
+            is_dimmed_block,
+            is_selected_block,
+            palette,
+            typo,
+            scale,
+            raster_mode,
+            math_engine,
+            atlas,
+        );
+        if atlas.epoch() == epoch_before {
+            return (epoch_before, Arc::new(built));
+        }
+    }
+    let final_epoch = atlas.epoch();
+    let built = emit_static_block_quads_once(
+        proj,
+        laid,
+        local_origin_x,
+        is_dimmed_block,
+        is_selected_block,
+        palette,
+        typo,
+        scale,
+        raster_mode,
+        math_engine,
+        atlas,
+    );
+    (final_epoch, Arc::new(built))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_static_block_quads_once(
+    proj: &folio_core::DisplayProjection,
+    laid: &PositionedParagraph,
+    local_origin_x: f32,
+    is_dimmed_block: bool,
+    is_selected_block: bool,
+    palette: &ThemePalette,
+    typo: &TypographyConfig,
+    scale: f32,
+    raster_mode: RasterMode,
+    math_engine: Option<&MathLayoutEngine>,
+    atlas: &mut GlyphAtlas,
+) -> CachedBlockQuads {
+    let est_glyphs: usize = laid.lines.iter().map(|l| l.glyphs.len()).sum();
+    let mut quads = Vec::with_capacity(est_glyphs + 8);
+    let mut rect_count = 0usize;
+    let mut glyph_count = 0usize;
+    let mut citation_rects = Vec::new();
+
+    for line in &laid.lines {
+        emit_inline_code_pills(
+            line,
+            local_origin_x,
+            0.0,
+            palette.code_bg,
+            scale,
+            &mut quads,
+            &mut rect_count,
+        );
+
+        for g in &line.glyphs {
+            let bg = if is_selected_block {
+                palette.selection
+            } else if g.style.code {
+                palette.code_bg
+            } else {
+                palette.paper
+            };
+            let fg = choose_glyph_color(g.style, is_dimmed_block, palette);
+
+            emit_positioned_glyph(
+                g,
+                local_origin_x,
+                0.0,
+                fg,
+                bg,
+                scale,
+                raster_mode,
+                atlas,
+                &mut quads,
+                &mut glyph_count,
+            );
+
+            if g.style.strikethrough {
+                push_rect(
+                    &mut quads,
+                    &mut rect_count,
+                    local_origin_x + g.x,
+                    line.baseline_y - g.font_size * 0.28,
+                    g.advance,
+                    1.2,
+                    fg,
+                    scale,
+                );
+            }
+            if g.style.link {
+                push_rect(
+                    &mut quads,
+                    &mut rect_count,
+                    local_origin_x + g.x,
+                    line.baseline_y + 2.5,
+                    g.advance,
+                    1.0,
+                    palette.accent,
+                    scale,
+                );
+            }
+        }
+
+        for ib in &line.inline_boxes {
+            match &ib.object {
+                folio_core::InlineObject::Math { tex } => {
+                    if let Some(math_eng) = math_engine {
+                        let ml = math_eng.layout(tex, typo.font_size_px, false);
+                        let fg = if is_dimmed_block {
+                            palette.dimmed_ink
+                        } else {
+                            palette.ink
+                        };
+                        emit_math_layout(
+                            &ml,
+                            local_origin_x + ib.rect.x,
+                            ib.baseline_y,
+                            fg,
+                            palette.paper,
+                            scale,
+                            raster_mode,
+                            atlas,
+                            &mut quads,
+                            &mut rect_count,
+                            &mut glyph_count,
+                        );
+                    }
+                }
+                folio_core::InlineObject::Image { .. } => {
+                    push_rect(
+                        &mut quads,
+                        &mut rect_count,
+                        local_origin_x + ib.rect.x,
+                        ib.rect.y,
+                        ib.rect.width,
+                        ib.rect.height,
+                        palette.code_bg,
+                        scale,
+                    );
+                }
+            }
+        }
+    }
+
+    if !proj.citations.is_empty() {
+        for cspan in &proj.citations {
+            for line in &laid.lines {
+                let mut min_x = f32::INFINITY;
+                let mut max_x = f32::NEG_INFINITY;
+                for g in &line.glyphs {
+                    if g.display_byte_range.start < cspan.display_range.end
+                        && g.display_byte_range.end > cspan.display_range.start
+                    {
+                        min_x = min_x.min(g.x);
+                        max_x = max_x.max(g.x + g.advance);
+                    }
+                }
+                if min_x.is_finite() && max_x > min_x {
+                    citation_rects.push(LocalCitationRect {
+                        keys: cspan.keys.clone(),
+                        x: min_x,
+                        y: line.y_top,
+                        width: (max_x - min_x).max(8.0),
+                        height: line.line_height.max(16.0),
+                    });
+                }
+            }
+        }
+    }
+
+    CachedBlockQuads {
+        quads,
+        glyph_count,
+        rect_count,
+        citation_rects,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_shifted_cached_quads(
+    cached: &CachedBlockQuads,
+    shift_x_phys: f32,
+    shift_y_phys: f32,
+    origin_x_logical: f32,
+    origin_y_logical: f32,
+    block_idx: usize,
+    quads: &mut Vec<GpuQuad>,
+    rect_count: &mut usize,
+    glyph_count: &mut usize,
+    citation_rects: &mut Vec<VisibleCitationRect>,
+) {
+    quads.reserve(cached.quads.len());
+    for q in &cached.quads {
+        let mut shifted = *q;
+        shifted.pos_size[0] += shift_x_phys;
+        shifted.pos_size[1] += shift_y_phys;
+        quads.push(shifted);
+    }
+    *rect_count += cached.rect_count;
+    *glyph_count += cached.glyph_count;
+    for cr in &cached.citation_rects {
+        citation_rects.push(VisibleCitationRect {
+            block_idx,
+            keys: cr.keys.clone(),
+            x: origin_x_logical + cr.x,
+            y: origin_y_logical + cr.y,
+            width: cr.width,
+            height: cr.height,
+        });
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

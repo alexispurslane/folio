@@ -123,6 +123,7 @@ pub struct GlyphAtlas {
     cache: HashMap<GlyphKey, AtlasGlyph>,
     dirty: Vec<AtlasDirtyRegion>,
     stem_darkening: f32,
+    epoch: u64,
 }
 
 impl GlyphAtlas {
@@ -137,6 +138,7 @@ impl GlyphAtlas {
             cache: HashMap::new(),
             dirty: Vec::new(),
             stem_darkening: 0.26,
+            epoch: 0,
         }
     }
 
@@ -152,6 +154,12 @@ impl GlyphAtlas {
         self.cache.len()
     }
 
+    /// Monotonic epoch incremented on every `clear()`, allowing cached GPU quad buffers to detect
+    /// invalidated atlas UV coordinates in O(1).
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
     /// Sets stem darkening factor in `[0.0, 1.0]` (default `0.18`).
     pub fn set_stem_darkening(&mut self, amount: f32) {
         self.stem_darkening = amount.clamp(0.0, 1.0);
@@ -163,6 +171,7 @@ impl GlyphAtlas {
         self.allocator.clear();
         self.cache.clear();
         self.dirty.clear();
+        self.epoch = self.epoch.wrapping_add(1);
     }
 
     /// Looks up or rasterizes and packs the glyph for `key` at the default font location.

@@ -15,8 +15,8 @@ use folio_typo::{
     FontLibrary, GlyphAtlas, MathLayoutEngine, ParagraphLayoutEngine, RasterMode, TypographyConfig,
 };
 use folio_ui::{
-    DocId, DocumentFrameParams, DropZone, FocusDimmingMode, PaperTheme, SplitAxis, WorkspaceLayout,
-    build_document_frame,
+    DocId, DocumentFrameParams, DropZone, FocusDimmingMode, PaperTheme, SplitAxis, UiBlockCache,
+    WorkspaceLayout, build_document_frame,
 };
 use rusqlite::Connection;
 use std::collections::{BTreeSet, HashMap};
@@ -209,12 +209,14 @@ fn end_to_end_firefox_wal_to_citation_autocomplete_csl_render_and_exports() {
         image_dimensions: HashMap::new(),
         labels_epoch: 0,
     };
+    let cache = UiBlockCache::new();
     let frame = build_document_frame(
         &mut doc,
         &session,
         &mut layout,
         math.as_ref(),
         &mut atlas,
+        &cache,
         &params,
         |_| Some("¹".into()),
     );
@@ -426,13 +428,15 @@ fn verifies_200k_word_open_edit_resize_and_50k_bookmark_search_budgets() {
         labels_epoch: 0,
     };
 
-    // Warm the glyph atlas once (standard startup frame), then measure steady-state edits & resize.
+    let cache = UiBlockCache::new();
+    // Warm the glyph atlas once (standard startup frame), then measure steady-state edits, scroll & resize.
     let _ = build_document_frame(
         &mut doc,
         &session,
         &mut layout,
         math.as_ref(),
         &mut atlas,
+        &cache,
         &params,
         |_| None,
     );
@@ -447,11 +451,30 @@ fn verifies_200k_word_open_edit_resize_and_50k_bookmark_search_budgets() {
             &mut layout,
             math.as_ref(),
             &mut atlas,
+            &cache,
             &params,
             |_| None,
         );
     }
     let avg_keystroke_frame_ms = (t_edits.elapsed().as_secs_f64() * 1000.0) / 20.0;
+
+    // 3b. Steady-state smooth scroll over Full-cached blocks (average over 30 scroll frames).
+    let t_scroll = Instant::now();
+    for step in 0..30 {
+        params.scroll_y = mid_y + f64::from(step) * 3.0;
+        let _ = build_document_frame(
+            &mut doc,
+            &session,
+            &mut layout,
+            math.as_ref(),
+            &mut atlas,
+            &cache,
+            &params,
+            |_| None,
+        );
+    }
+    let avg_cached_scroll_ms = (t_scroll.elapsed().as_secs_f64() * 1000.0) / 30.0;
+    params.scroll_y = mid_y;
 
     // 4. Resize reflow (change viewport width + measure and compute first visible frame).
     params.viewport_width = 920.0;
@@ -463,11 +486,13 @@ fn verifies_200k_word_open_edit_resize_and_50k_bookmark_search_budgets() {
         &mut layout,
         math.as_ref(),
         &mut atlas,
+        &cache,
         &params,
         |_| None,
     );
     let resize_ms = t_resize.elapsed().as_secs_f64() * 1000.0;
     assert!(!resized.quads.is_empty());
+    cache.check_invariants();
 
     // 5. 50,000-bookmark fuzzy search.
     let mut raw = Vec::with_capacity(50_000);
@@ -546,7 +571,7 @@ fn verifies_200k_word_open_edit_resize_and_50k_bookmark_search_budgets() {
     assert_eq!(doc.bibliography_entry_count(), 50);
 
     eprintln!(
-        "[200k-word perf] open={open_ms:.2}ms avg_keystroke_frame={avg_keystroke_frame_ms:.2}ms resize={resize_ms:.2}ms search_50k={search_ms:.2}ms cite_extract_50={avg_cite_extract_us:.1}us reconcile_50={reconcile_us:.1}us"
+        "[200k-word perf] open={open_ms:.2}ms avg_keystroke_frame={avg_keystroke_frame_ms:.2}ms avg_cached_scroll={avg_cached_scroll_ms:.3}ms resize={resize_ms:.2}ms search_50k={search_ms:.2}ms cite_extract_50={avg_cite_extract_us:.1}us reconcile_50={reconcile_us:.1}us"
     );
 
     if !cfg!(debug_assertions) {

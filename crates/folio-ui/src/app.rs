@@ -7,8 +7,8 @@ use crate::doc_widget::{
     DocumentSignal, DocumentWidget, LiveTabModel, SharedRenderServices, UnclampedPin,
 };
 use crate::render_list::{
-    FocusDimmingMode, VisibleBlockRect, VisibleCitationRect, VisibleImageRect, citation_popup_rect,
-    compute_image_display_rect,
+    FocusDimmingMode, UiBlockCache, VisibleBlockRect, VisibleCitationRect, VisibleImageRect,
+    citation_popup_rect, compute_image_display_rect,
 };
 use crate::theme::PaperTheme;
 use crate::wgpu_doc::SharedGlyphAtlas;
@@ -30,8 +30,9 @@ use folio_core::{
     extract_document_citations, extract_headings, reconcile_bibliography,
 };
 use folio_typo::{
-    AlignmentMode, ArticleFont, FontLibrary, HeightConvergenceWorker, MathLayoutEngine,
-    ParagraphLayoutEngine, RasterMode, Rect, TypographyConfig,
+    AlignmentMode, ArticleFont, ConvergenceJob, ConvergenceScope, FontLibrary,
+    HeightConvergenceWorker, MathLayoutEngine, ParagraphLayoutEngine, RasterMode, Rect,
+    TypographyConfig, clamped_frame_typography,
 };
 use iced::clipboard;
 use iced::widget::{
@@ -538,17 +539,19 @@ impl FolioApp {
             .as_ref()
             .map(|d| MathLayoutEngine::new(Arc::clone(d), 0));
         let layout_engine = ParagraphLayoutEngine::new(fonts);
+        let block_cache = Arc::new(UiBlockCache::new());
         let services = Arc::new(SharedRenderServices {
             layout: Mutex::new(layout_engine),
             math: math_engine,
             atlas: SharedGlyphAtlas(Arc::new(Mutex::new(folio_typo::GlyphAtlas::new(2048, 2048)))),
+            block_cache: Arc::clone(&block_cache),
             inline_citation_labels: ArcSwap::from_pointee(HashMap::new()),
             labels_epoch: AtomicU64::new(0),
             image_dimensions: ArcSwap::from_pointee(HashMap::new()),
             observed_scale: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
         });
 
-        let height_worker = HeightConvergenceWorker::spawn();
+        let height_worker = HeightConvergenceWorker::spawn_with_cache(block_cache);
 
         // Open persistent local SQLite citation store (falling back to in-memory cleanly).
         let store = dirs::data_local_dir()
@@ -663,10 +666,13 @@ impl FolioApp {
         let first_cites = extract_document_citations(&first_buf);
         let first_arc = Arc::new(Mutex::new(first_buf));
 
-        height_worker.submit(
-            first_arc.lock().expect("doc lock").snapshot(),
-            TypographyConfig::default(),
-        );
+        height_worker.submit_job(ConvergenceJob {
+            snapshot: first_arc.lock().expect("doc lock").snapshot(),
+            config: clamped_frame_typography(&TypographyConfig::default(), 1280.0),
+            citation_labels: services.inline_citation_labels.load_full(),
+            labels_epoch: services.labels_epoch.load(Ordering::Relaxed),
+            scope: ConvergenceScope::OnlyUnmeasured,
+        });
 
         documents.insert(
             first_doc_id,
@@ -3093,8 +3099,12 @@ impl FolioApp {
                 .join(";");
             map.entry(key_sig).or_insert_with(|| label.clone());
         }
+        let has_labels = !map.is_empty();
         self.services.inline_citation_labels.store(Arc::new(map));
         self.services.labels_epoch.fetch_add(1, Ordering::Relaxed);
+        if has_labels {
+            self.resubmit_active_convergence();
+        }
     }
 
     fn create_untitled_document(&mut self) -> DocId {
@@ -3142,7 +3152,7 @@ impl FolioApp {
         let paragraphs = buf.non_empty_block_count();
         let headings = extract_headings(&buf);
         let cites = extract_document_citations(&buf);
-        self.height_worker.submit(buf.snapshot(), self.typo.clone());
+        self.submit_convergence_snapshot(buf.snapshot(), ConvergenceScope::OnlyUnmeasured);
         let arc = Arc::new(Mutex::new(buf));
 
         self.documents.insert(
@@ -3325,11 +3335,30 @@ impl FolioApp {
         let _ = self.store_writer.send(StoreWriteOp::AddWords(delta));
     }
 
+    fn submit_convergence_snapshot(
+        &self,
+        snapshot: folio_core::DocumentSnapshot,
+        scope: ConvergenceScope,
+    ) {
+        let pane_w = self
+            .active_tab_model()
+            .and_then(|t| t.try_lock().ok().map(|m| m.last_viewport_width))
+            .filter(|&w| w > 240.0)
+            .unwrap_or(1280.0);
+        self.height_worker.submit_job(ConvergenceJob {
+            snapshot,
+            config: clamped_frame_typography(&self.typo, pane_w),
+            citation_labels: self.services.inline_citation_labels.load_full(),
+            labels_epoch: self.services.labels_epoch.load(Ordering::Relaxed),
+            scope,
+        });
+    }
+
     fn resubmit_active_convergence(&self) {
         if let Some(open) = self.active_document()
             && let Ok(buf) = open.doc.lock()
         {
-            self.height_worker.submit(buf.snapshot(), self.typo.clone());
+            self.submit_convergence_snapshot(buf.snapshot(), ConvergenceScope::AllBlocks);
         }
     }
 

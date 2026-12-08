@@ -13,9 +13,9 @@ pub use doc_widget::{
     DocumentSignal, DocumentWidget, LiveTabModel, SharedRenderServices, UnclampedPin,
 };
 pub use render_list::{
-    DocumentFrameParams, FocusDimmingMode, GpuQuad, PreparedDocumentFrame, VisibleBlockRect,
-    VisibleCitationRect, VisibleImageRect, build_document_frame, citation_popup_rect,
-    compute_image_display_rect,
+    BlockQuadStyleKey, CachedBlockQuads, DocumentFrameParams, FocusDimmingMode, GpuQuad,
+    LocalCitationRect, PreparedDocumentFrame, UiBlockCache, VisibleBlockRect, VisibleCitationRect,
+    VisibleImageRect, build_document_frame, citation_popup_rect, compute_image_display_rect,
 };
 pub use theme::{PaperTheme, ThemePalette};
 pub use wgpu_doc::{DOCUMENT_SHADER_WGSL, DocumentPipeline, DocumentPrimitive, SharedGlyphAtlas};
