@@ -109,14 +109,17 @@
               })
             ];
 
-            postFixup =
-              ''
-                wrapProgram "$out/bin/folio" \
-                  --set-default FOLIO_FONT_DIR "${bundledFonts}/share/fonts"''
-              + pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
-                  \
-                  --prefix LD_LIBRARY_PATH : "${pkgs.lib.makeLibraryPath linuxRuntimeLibs}"''
-              + "\n";
+            postFixup = ''
+              wrapArgs=(
+                --set-default FOLIO_FONT_DIR "${bundledFonts}/share/fonts"
+              )
+              ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+                wrapArgs+=(
+                  --prefix LD_LIBRARY_PATH : "${pkgs.lib.makeLibraryPath linuxRuntimeLibs}"
+                )
+              ''}
+              wrapProgram "$out/bin/folio" "''${wrapArgs[@]}"
+            '';
 
             meta = with pkgs.lib; {
               description = "High-speed native WYSIWYG Markdown focus writer with print typography and Firefox/Zen citation sync";
