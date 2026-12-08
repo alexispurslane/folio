@@ -23,6 +23,7 @@ use iced::mouse;
 use iced::{Element, Event, Length, Rectangle, Size};
 use iced_wgpu::primitive::Renderer as PrimitiveRenderer;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Cross-boundary events emitted from `DocumentWidget` up to the Iced shell ONLY when
@@ -98,6 +99,8 @@ pub struct SharedRenderServices {
     pub math: Option<MathLayoutEngine>,
     pub atlas: SharedGlyphAtlas,
     pub inline_citation_labels: Mutex<HashMap<String, String>>,
+    /// Display scale factor observed from `wgpu` viewport (stored as `f32::to_bits`).
+    pub observed_scale: Arc<AtomicU32>,
 }
 
 /// Custom Iced widget rendering a 200,000-word Markdown document via direct `wgpu` `Primitive`.
@@ -330,11 +333,13 @@ where
             .map(|m| m.clone())
             .unwrap_or_default();
 
+        let scale_factor = f32::from_bits(self.services.observed_scale.load(Ordering::Relaxed))
+            .clamp(0.5, 4.0);
         let params = DocumentFrameParams {
             viewport_width: bounds.width.max(1.0),
             viewport_height: bounds.height.max(1.0),
             scroll_y: tab.scroll_y,
-            scale_factor: 1.0,
+            scale_factor,
             theme: self.theme,
             typo: self.typo.clone(),
             raster_mode: self.raster_mode,
@@ -366,6 +371,9 @@ where
         renderer.draw_primitive(
             bounds,
             DocumentPrimitive {
+                pane_id: self.pane_id,
+                scale_factor,
+                observed_scale: Arc::clone(&self.services.observed_scale),
                 quads: Arc::from(prepared.quads),
                 atlas: self.services.atlas.clone(),
                 atlas_generation: 0,

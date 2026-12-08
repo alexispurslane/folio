@@ -12,7 +12,10 @@ pub mod store;
 pub use csl::{FormattedBibEntry, FormattedDocumentCitations, format_document_citations};
 pub use enrich::{fetch_url_metadata, parse_html_metadata};
 pub use export::{export_bibtex, export_csl_json, export_hayagriva_yaml, export_html};
-pub use firefox::{FirefoxSyncWatcher, discover_firefox_profiles, read_firefox_bookmarks_wal_safe};
+pub use firefox::{
+    FirefoxSyncWatcher, discover_firefox_profiles, discover_firefox_profiles_in_home,
+    read_firefox_bookmarks_wal_safe,
+};
 pub use model::{
     BibliographyPlacement, BookmarkCitation, CitationStyle, CiteError, MetadataUpdate,
     RawFirefoxBookmark, SyncStats,

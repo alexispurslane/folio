@@ -1,7 +1,8 @@
 use folio_cite::{
     BibliographyPlacement, BookmarkCitation, CitationSearchIndex, CitationStore, CitationStyle,
-    MetadataUpdate, RawFirefoxBookmark, export_bibtex, export_csl_json, export_hayagriva_yaml,
-    export_html, format_document_citations, parse_html_metadata, read_firefox_bookmarks_wal_safe,
+    MetadataUpdate, RawFirefoxBookmark, discover_firefox_profiles_in_home, export_bibtex,
+    export_csl_json, export_hayagriva_yaml, export_html, format_document_citations,
+    parse_html_metadata, read_firefox_bookmarks_wal_safe,
 };
 use folio_core::{DocumentBuffer, extract_document_citations, upsert_managed_bibliography};
 use rusqlite::Connection;
@@ -329,4 +330,35 @@ fn parses_html_highwire_opengraph_and_dublin_core_metadata_offline() {
     );
     assert_eq!(meta.doi.as_deref(), Some("10.1002/spe.4380111102"));
     assert_eq!(meta.enriched, Some(true));
+}
+
+#[test]
+fn discovers_both_firefox_and_zen_browser_profiles() {
+    let fake_home = TempDir::new().unwrap();
+    let ff_profile = fake_home
+        .path()
+        .join(".mozilla")
+        .join("firefox")
+        .join("abcd.default-release");
+    let zen_profile = fake_home
+        .path()
+        .join(".zen")
+        .join("a4omi0hr.Default (release)");
+    let zen_config_profile = fake_home
+        .path()
+        .join(".config")
+        .join("zen")
+        .join("efgh.default");
+    for p in [&ff_profile, &zen_profile, &zen_config_profile] {
+        std::fs::create_dir_all(p).unwrap();
+        std::fs::write(p.join("places.sqlite"), b"").unwrap();
+    }
+
+    let found = discover_firefox_profiles_in_home(fake_home.path());
+    assert!(found.contains(&ff_profile), "missing Firefox profile: {found:?}");
+    assert!(found.contains(&zen_profile), "missing ~/.zen profile: {found:?}");
+    assert!(
+        found.contains(&zen_config_profile),
+        "missing ~/.config/zen profile: {found:?}"
+    );
 }

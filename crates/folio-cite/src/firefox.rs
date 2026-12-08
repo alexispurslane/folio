@@ -11,19 +11,27 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime};
 use tempfile::TempDir;
 
-/// Discovers local Firefox profile directories containing `places.sqlite` on Linux and macOS.
-pub fn discover_firefox_profiles() -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    if let Some(home) = dirs::home_dir() {
-        roots.push(home.join(".mozilla").join("firefox"));
-        roots.push(home.join(".config").join("mozilla").join("firefox"));
-        roots.push(
-            home.join("Library")
-                .join("Application Support")
-                .join("Firefox")
-                .join("Profiles"),
-        );
-    }
+/// Discovers local Firefox and Zen Browser profile directories containing `places.sqlite`
+/// under `home`.
+pub fn discover_firefox_profiles_in_home(home: &Path) -> Vec<PathBuf> {
+    let roots = [
+        home.join(".mozilla").join("firefox"),
+        home.join(".config").join("mozilla").join("firefox"),
+        home.join(".zen"),
+        home.join(".config").join("zen"),
+        home.join(".var")
+            .join("app")
+            .join("app.zen_browser.zen")
+            .join(".zen"),
+        home.join("Library")
+            .join("Application Support")
+            .join("Firefox")
+            .join("Profiles"),
+        home.join("Library")
+            .join("Application Support")
+            .join("zen")
+            .join("Profiles"),
+    ];
 
     let mut found = Vec::new();
     for root in roots {
@@ -40,6 +48,15 @@ pub fn discover_firefox_profiles() -> Vec<PathBuf> {
     found.sort();
     found.dedup();
     found
+}
+
+/// Discovers local Firefox and Zen Browser profile directories containing `places.sqlite`
+/// on Linux and macOS.
+pub fn discover_firefox_profiles() -> Vec<PathBuf> {
+    let Some(home) = dirs::home_dir() else {
+        return Vec::new();
+    };
+    discover_firefox_profiles_in_home(&home)
 }
 
 /// Reads bookmarks from Firefox's `places.sqlite` by copying `places.sqlite`, `-wal`, and `-shm`

@@ -5,6 +5,8 @@ use iced::Rectangle;
 use iced::advanced::graphics::Viewport;
 use iced::wgpu;
 use iced::widget::shader::{Pipeline, Primitive};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Instanced WGSL shader rendering solid UI/document quads, grayscale gamma-correct glyphs,
@@ -118,6 +120,9 @@ impl std::fmt::Debug for SharedGlyphAtlas {
 /// One frame's custom GPU draw primitive emitted by `DocumentWidget`.
 #[derive(Debug, Clone)]
 pub struct DocumentPrimitive {
+    pub pane_id: u64,
+    pub scale_factor: f32,
+    pub observed_scale: Arc<AtomicU32>,
     pub quads: Arc<[GpuQuad]>,
     pub atlas: SharedGlyphAtlas,
     pub atlas_generation: u64,
@@ -131,19 +136,71 @@ struct Uniforms {
     _pad: u32,
 }
 
+struct PaneGpuSlot {
+    uniform_buffer: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    instance_buffer: wgpu::Buffer,
+    instance_capacity: usize,
+    quad_count: u32,
+}
+
 /// Persistent GPU resources shared across all `DocumentPrimitive` panes inside Iced's renderer.
 pub struct DocumentPipeline {
     pipeline: wgpu::RenderPipeline,
-    uniform_buffer: wgpu::Buffer,
-    instance_buffer: wgpu::Buffer,
-    instance_capacity: usize,
+    bind_group_layout: wgpu::BindGroupLayout,
     atlas_texture: wgpu::Texture,
+    atlas_view: wgpu::TextureView,
+    sampler: wgpu::Sampler,
     atlas_width: u32,
     atlas_height: u32,
-    bind_group: wgpu::BindGroup,
     target_is_srgb: bool,
     uploaded_full_once: bool,
-    quad_count: u32,
+    panes: HashMap<u64, PaneGpuSlot>,
+}
+
+impl DocumentPipeline {
+    fn ensure_pane_slot(&mut self, device: &wgpu::Device, pane_id: u64) -> &mut PaneGpuSlot {
+        self.panes.entry(pane_id).or_insert_with(|| {
+            let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("folio-doc-uniforms"),
+                size: std::mem::size_of::<Uniforms>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("folio-doc-bg"),
+                layout: &self.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniform_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&self.atlas_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                ],
+            });
+            let instance_capacity = 16_384usize;
+            let instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("folio-doc-instances"),
+                size: (instance_capacity * std::mem::size_of::<GpuQuad>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            PaneGpuSlot {
+                uniform_buffer,
+                bind_group,
+                instance_buffer,
+                instance_capacity,
+                quad_count: 0,
+            }
+        })
+    }
 }
 
 impl Pipeline for DocumentPipeline {
@@ -155,21 +212,6 @@ impl Pipeline for DocumentPipeline {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("folio-document-shader"),
             source: wgpu::ShaderSource::Wgsl(DOCUMENT_SHADER_WGSL.into()),
-        });
-
-        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("folio-doc-uniforms"),
-            size: std::mem::size_of::<Uniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let instance_capacity = 16_384usize;
-        let instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("folio-doc-instances"),
-            size: (instance_capacity * std::mem::size_of::<GpuQuad>()) as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
         });
 
         let atlas_texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -212,8 +254,8 @@ impl Pipeline for DocumentPipeline {
         let atlas_view = atlas_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("folio-atlas-sampler"),
-            mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Nearest,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
 
@@ -245,25 +287,6 @@ impl Pipeline for DocumentPipeline {
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
-                },
-            ],
-        });
-
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("folio-doc-bg"),
-            layout: &bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&atlas_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
                 },
             ],
         });
@@ -335,16 +358,15 @@ impl Pipeline for DocumentPipeline {
 
         Self {
             pipeline,
-            uniform_buffer,
-            instance_buffer,
-            instance_capacity,
+            bind_group_layout,
             atlas_texture,
+            atlas_view,
+            sampler,
             atlas_width,
             atlas_height,
-            bind_group,
             target_is_srgb,
             uploaded_full_once: false,
-            quad_count: 0,
+            panes: HashMap::new(),
         }
     }
 }
@@ -360,13 +382,23 @@ impl Primitive for DocumentPrimitive {
         bounds: &Rectangle,
         viewport: &Viewport,
     ) {
-        let scale = viewport.scale_factor();
+        // Record the true display scale factor (e.g., 1.15 on OmniBook, 2.0 on HiDPI) so the
+        // next draw call rasterizes glyphs at exact native pixel density.
+        let actual_scale = viewport.scale_factor().max(0.5);
+        self.observed_scale
+            .store(actual_scale.to_bits(), Ordering::Relaxed);
+
+        // Divide by the exact coordinate space that `self.quads` were built in (`bounds * self.scale_factor`)
+        // so even the very first frame before `observed_scale` converges fills 100% of the pane cleanly.
+        let quad_scale = self.scale_factor.max(0.5);
         let uniforms = Uniforms {
-            viewport_px: [(bounds.width * scale).max(1.0), (bounds.height * scale).max(1.0)],
+            viewport_px: [
+                (bounds.width * quad_scale).max(1.0),
+                (bounds.height * quad_scale).max(1.0),
+            ],
             target_is_srgb: u32::from(pipeline.target_is_srgb),
             _pad: 0,
         };
-        queue.write_buffer(&pipeline.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 
         // Upload dirty regions from the CPU glyph atlas into the GPU texture.
         if let Ok(mut atlas) = self.atlas.0.lock() {
@@ -435,36 +467,43 @@ impl Primitive for DocumentPrimitive {
             }
         }
 
-        // Grow instance buffer if needed and upload this frame's quads.
-        if self.quads.len() > pipeline.instance_capacity {
+        // Write this pane's uniforms and instance buffer into its own GPU slot so multiple
+        // split panes never overwrite each other inside a single frame.
+        let slot = pipeline.ensure_pane_slot(device, self.pane_id);
+        queue.write_buffer(&slot.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+
+        if self.quads.len() > slot.instance_capacity {
             let new_cap = self.quads.len().next_power_of_two();
-            pipeline.instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            slot.instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("folio-doc-instances"),
                 size: (new_cap * std::mem::size_of::<GpuQuad>()) as u64,
                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            pipeline.instance_capacity = new_cap;
+            slot.instance_capacity = new_cap;
         }
 
         if !self.quads.is_empty() {
             queue.write_buffer(
-                &pipeline.instance_buffer,
+                &slot.instance_buffer,
                 0,
                 bytemuck::cast_slice(&self.quads),
             );
         }
-        pipeline.quad_count = self.quads.len() as u32;
+        slot.quad_count = self.quads.len() as u32;
     }
 
     fn draw(&self, pipeline: &Self::Pipeline, render_pass: &mut wgpu::RenderPass<'_>) -> bool {
-        if pipeline.quad_count == 0 {
+        let Some(slot) = pipeline.panes.get(&self.pane_id) else {
+            return true;
+        };
+        if slot.quad_count == 0 {
             return true;
         }
         render_pass.set_pipeline(&pipeline.pipeline);
-        render_pass.set_bind_group(0, &pipeline.bind_group, &[]);
-        render_pass.set_vertex_buffer(0, pipeline.instance_buffer.slice(..));
-        render_pass.draw(0..6, 0..pipeline.quad_count);
+        render_pass.set_bind_group(0, &slot.bind_group, &[]);
+        render_pass.set_vertex_buffer(0, slot.instance_buffer.slice(..));
+        render_pass.draw(0..6, 0..slot.quad_count);
         true
     }
 }

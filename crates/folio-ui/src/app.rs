@@ -36,6 +36,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -299,6 +300,7 @@ impl FolioApp {
             math: math_engine,
             atlas: SharedGlyphAtlas(Arc::new(Mutex::new(folio_typo::GlyphAtlas::new(2048, 2048)))),
             inline_citation_labels: Mutex::new(HashMap::new()),
+            observed_scale: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
         });
 
         let height_worker = HeightConvergenceWorker::spawn();

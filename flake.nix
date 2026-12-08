@@ -12,9 +12,8 @@
         "aarch64-darwin"
       ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
-    in
-    {
-      devShells = forAllSystems (
+
+      mkCommon =
         pkgs:
         let
           linuxRuntimeLibs = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
@@ -41,6 +40,100 @@
               pkgs.stix-two
             ];
           };
+        in
+        {
+          inherit linuxRuntimeLibs bundledFonts;
+        };
+    in
+    {
+      packages = forAllSystems (
+        pkgs:
+        let
+          inherit (mkCommon pkgs) linuxRuntimeLibs bundledFonts;
+          fs = pkgs.lib.fileset;
+          folioSrc = fs.toSource {
+            root = ./.;
+            fileset = fs.unions [
+              ./Cargo.toml
+              ./Cargo.lock
+              ./crates
+            ];
+          };
+          folio = pkgs.rustPlatform.buildRustPackage {
+            pname = "folio";
+            version = "0.1.0";
+            src = folioSrc;
+
+            cargoLock.lockFile = ./Cargo.lock;
+
+            # Heavy Rust workspace build: require big-parallel so low-power laptops
+            # delegate compilation to remote builders instead of compiling locally.
+            requiredSystemFeatures = [ "big-parallel" ];
+
+            nativeBuildInputs = [
+              pkgs.pkg-config
+              pkgs.makeWrapper
+            ]
+            ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+              pkgs.copyDesktopItems
+            ];
+
+            buildInputs = [
+              pkgs.sqlite
+              pkgs.openssl
+            ]
+            ++ linuxRuntimeLibs;
+
+            FOLIO_FONT_DIR = "${bundledFonts}/share/fonts";
+
+            desktopItems = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+              (pkgs.makeDesktopItem {
+                name = "folio";
+                desktopName = "Folio";
+                genericName = "Markdown Focus Writer";
+                comment = "High-speed WYSIWYG Markdown focus writer with print typography and citation sync";
+                exec = "folio %F";
+                icon = "accessories-text-editor";
+                terminal = false;
+                categories = [
+                  "Office"
+                  "WordProcessor"
+                  "TextEditor"
+                ];
+                mimeTypes = [
+                  "text/markdown"
+                  "text/x-markdown"
+                ];
+              })
+            ];
+
+            postFixup =
+              ''
+                wrapProgram "$out/bin/folio" \
+                  --set-default FOLIO_FONT_DIR "${bundledFonts}/share/fonts"''
+              + pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+                  \
+                  --prefix LD_LIBRARY_PATH : "${pkgs.lib.makeLibraryPath linuxRuntimeLibs}"''
+              + "\n";
+
+            meta = with pkgs.lib; {
+              description = "High-speed native WYSIWYG Markdown focus writer with print typography and Firefox/Zen citation sync";
+              license = licenses.mit;
+              platforms = platforms.unix;
+              mainProgram = "folio";
+            };
+          };
+        in
+        {
+          inherit folio;
+          default = folio;
+        }
+      );
+
+      devShells = forAllSystems (
+        pkgs:
+        let
+          inherit (mkCommon pkgs) linuxRuntimeLibs bundledFonts;
         in
         {
           default = pkgs.mkShell {
