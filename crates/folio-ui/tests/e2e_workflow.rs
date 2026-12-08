@@ -2,9 +2,10 @@
 //! latency verification across `folio-core`, `folio-typo`, `folio-cite`, and `folio-ui`.
 
 use folio_cite::{
-    BibliographyPlacement, BookmarkCitation, CitationSearchIndex, CitationStore, CitationStyle,
-    RawFirefoxBookmark, SourceKind, export_bibtex, export_csl_json, export_hayagriva_yaml,
-    export_html, export_markdown, format_document_citations, read_firefox_bookmarks_wal_safe,
+    BibliographyPlacement, BookmarkCitation, CitationKind, CitationSearchIndex, CitationStore,
+    CitationStyle, RawFirefoxBookmark, SourceKind, export_bibtex, export_csl_json,
+    export_hayagriva_yaml, export_html, export_markdown, format_document_citations,
+    read_firefox_bookmarks_wal_safe,
 };
 use folio_core::{
     BibliographyEntrySpec, BlockType, DocPos, DocumentBuffer, EditorCommand, EditorSession,
@@ -206,6 +207,7 @@ fn end_to_end_firefox_wal_to_citation_autocomplete_csl_render_and_exports() {
         dragging_block: None,
         selected_blocks: BTreeSet::new(),
         image_dimensions: HashMap::new(),
+        labels_epoch: 0,
     };
     let frame = build_document_frame(
         &mut doc,
@@ -421,6 +423,7 @@ fn verifies_200k_word_open_edit_resize_and_50k_bookmark_search_budgets() {
         dragging_block: None,
         selected_blocks: BTreeSet::new(),
         image_dimensions: HashMap::new(),
+        labels_epoch: 0,
     };
 
     // Warm the glyph atlas once (standard startup frame), then measure steady-state edits & resize.
@@ -495,6 +498,11 @@ fn verifies_200k_word_open_edit_resize_and_50k_bookmark_search_budgets() {
             date: None,
             publisher: None,
             doi: None,
+            entry_type: CitationKind::Webpage,
+            container_title: None,
+            volume: None,
+            issue: None,
+            pages: None,
             accessed_at: "2026-12-08".into(),
             enriched: false,
             used_in_docs: Vec::new(),

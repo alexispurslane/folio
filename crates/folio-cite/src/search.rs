@@ -1,12 +1,12 @@
 //! Lock-free `nucleo-matcher` fuzzy search index over synced Firefox bookmarks and archived
 //! browser history with bookmark, frecency, and cited-in-document ranking boosts.
 
-use crate::model::{BookmarkCitation, LibraryFilter, SourceKind};
+use crate::model::{BookmarkCitation, LibraryFilter, MetadataUpdate, SourceKind};
 use chrono::Utc;
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 /// One ranked fuzzy autocomplete or library search result.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,8 +29,10 @@ pub struct SearchHit {
 #[derive(Debug, Clone, Default)]
 pub struct CitationSearchIndex {
     entries: Vec<BookmarkCitation>,
-    /// Pre-concatenated searchable haystacks (`title + url + authors + folder + tags`) so
-    /// queries perform zero string allocations per item.
+    /// O(1) lock-free lookup table mapping `cite_key -> index in entries`.
+    by_key: HashMap<String, usize>,
+    /// Pre-concatenated searchable haystacks (`title + url + authors + container + doi + folder + tags`)
+    /// so queries perform zero string allocations per item.
     haystacks: Vec<String>,
     /// Precomputed ranking boost per item (cited + bookmark + frecency/recency).
     boosts: Vec<u32>,
@@ -56,44 +58,80 @@ impl CitationSearchIndex {
 
         let mut bookmarks_count = 0usize;
         let mut history_count = 0usize;
+        let mut by_key = HashMap::with_capacity(entries.len());
         let mut haystacks = Vec::with_capacity(entries.len());
         let mut boosts = Vec::with_capacity(entries.len());
 
-        for e in &entries {
+        for (idx, e) in entries.iter().enumerate() {
             if e.is_bookmark {
                 bookmarks_count += 1;
             }
             if matches!(e.source, SourceKind::History | SourceKind::Both) {
                 history_count += 1;
             }
-
-            let mut s = String::with_capacity(e.title.len() + e.url.len() + e.folder.len() + 32);
-            s.push_str(&e.title);
-            s.push(' ');
-            s.push_str(&e.url);
-            if !e.authors.is_empty() {
-                s.push(' ');
-                s.push_str(&e.authors.join(" "));
-            }
-            if !e.folder.is_empty() {
-                s.push(' ');
-                s.push_str(&e.folder);
-            }
-            if !e.firefox_tags.is_empty() {
-                s.push(' ');
-                s.push_str(&e.firefox_tags.join(" "));
-            }
-            haystacks.push(s);
+            by_key.insert(e.cite_key.clone(), idx);
+            haystacks.push(build_haystack(e));
             boosts.push(compute_entry_boost(e, now_secs));
         }
 
         Self {
             entries,
+            by_key,
             haystacks,
             boosts,
             bookmarks_count,
             history_count,
         }
+    }
+
+    /// O(1) lock-free citation lookup by `cite_key`.
+    pub fn get_by_key(&self, cite_key: &str) -> Option<&BookmarkCitation> {
+        let &idx = self.by_key.get(cite_key)?;
+        self.entries.get(idx)
+    }
+
+    /// Builds a map containing only the requested `cite_keys` with zero SQLite access.
+    pub fn collect_by_keys<'a>(
+        &self,
+        keys: impl IntoIterator<Item = &'a str>,
+    ) -> HashMap<String, BookmarkCitation> {
+        let mut out = HashMap::new();
+        for key in keys {
+            if !out.contains_key(key)
+                && let Some(cite) = self.get_by_key(key)
+            {
+                out.insert(key.to_owned(), cite.clone());
+            }
+        }
+        out
+    }
+
+    /// Returns a cloned snapshot with `patch` applied to one `cite_key` (no SQLite scan needed).
+    pub fn with_patched_key(&self, cite_key: &str, patch: &MetadataUpdate) -> Option<Self> {
+        let &idx = self.by_key.get(cite_key)?;
+        let mut next = self.clone();
+        next.entries[idx].apply_patch(patch);
+        next.haystacks[idx] = build_haystack(&next.entries[idx]);
+        Some(next)
+    }
+
+    /// Returns a cloned snapshot with `used_in_docs` updated for `doc_tag` (no SQLite scan needed).
+    pub fn with_updated_doc_usages(&self, doc_tag: &str, cited_keys: &HashSet<String>) -> Self {
+        let mut next = self.clone();
+        let now_secs = Utc::now().timestamp();
+        for (idx, e) in next.entries.iter_mut().enumerate() {
+            let should_have = cited_keys.contains(&e.cite_key);
+            let had = e.used_in_docs.iter().any(|d| d == doc_tag);
+            if should_have && !had {
+                e.used_in_docs.push(doc_tag.to_owned());
+                e.used_in_docs.sort();
+                next.boosts[idx] = compute_entry_boost(e, now_secs);
+            } else if !should_have && had {
+                e.used_in_docs.retain(|d| d != doc_tag);
+                next.boosts[idx] = compute_entry_boost(e, now_secs);
+            }
+        }
+        next
     }
 
     pub fn len(&self) -> usize {
@@ -190,6 +228,34 @@ impl CitationSearchIndex {
             .map(|(score, index)| hit_from_entry(index, &self.entries[index], score))
             .collect()
     }
+}
+
+fn build_haystack(e: &BookmarkCitation) -> String {
+    let mut s = String::with_capacity(e.title.len() + e.url.len() + e.folder.len() + 48);
+    s.push_str(&e.title);
+    s.push(' ');
+    s.push_str(&e.url);
+    if !e.authors.is_empty() {
+        s.push(' ');
+        s.push_str(&e.authors.join(" "));
+    }
+    if let Some(ref container) = e.container_title {
+        s.push(' ');
+        s.push_str(container);
+    }
+    if let Some(ref doi) = e.doi {
+        s.push(' ');
+        s.push_str(doi);
+    }
+    if !e.folder.is_empty() {
+        s.push(' ');
+        s.push_str(&e.folder);
+    }
+    if !e.firefox_tags.is_empty() {
+        s.push(' ');
+        s.push_str(&e.firefox_tags.join(" "));
+    }
+    s
 }
 
 fn compute_entry_boost(e: &BookmarkCitation, now_secs: i64) -> u32 {

@@ -14,7 +14,8 @@ pub use doc_widget::{
 };
 pub use render_list::{
     DocumentFrameParams, FocusDimmingMode, GpuQuad, PreparedDocumentFrame, VisibleBlockRect,
-    VisibleImageRect, build_document_frame, compute_image_display_rect,
+    VisibleCitationRect, VisibleImageRect, build_document_frame, citation_popup_rect,
+    compute_image_display_rect,
 };
 pub use theme::{PaperTheme, ThemePalette};
 pub use wgpu_doc::{DOCUMENT_SHADER_WGSL, DocumentPipeline, DocumentPrimitive, SharedGlyphAtlas};

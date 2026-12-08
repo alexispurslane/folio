@@ -7,19 +7,22 @@ use crate::doc_widget::{
     DocumentSignal, DocumentWidget, LiveTabModel, SharedRenderServices, UnclampedPin,
 };
 use crate::render_list::{
-    FocusDimmingMode, VisibleBlockRect, VisibleImageRect, compute_image_display_rect,
+    FocusDimmingMode, VisibleBlockRect, VisibleCitationRect, VisibleImageRect, citation_popup_rect,
+    compute_image_display_rect,
 };
 use crate::theme::PaperTheme;
 use crate::wgpu_doc::SharedGlyphAtlas;
 use crate::workspace::{DocId, DropZone, PaneId, PaneNode, SplitAxis, TabId, WorkspaceLayout};
 use arc_swap::ArcSwap;
+use crossbeam_channel::{Sender, unbounded};
 use folio_cite::{
-    BibliographyPlacement, BookmarkCitation, CitationSearchIndex, CitationStore, CitationStyle,
-    CloudSyncBatch, FirefoxSyncCredentials, FirefoxSyncWatcher, FormattedDocumentCitations,
-    LibraryFilter, MetadataUpdate, PendingFxAuth, SearchHit, SyncEndpoints,
-    discover_firefox_profiles, exchange_code_for_credentials, export_bibtex, export_csl_json,
-    export_hayagriva_yaml, export_html, export_markdown, fetch_domain_favicon, fetch_url_metadata,
-    format_document_citations, normalize_domain, revoke_refresh_token, sync_cloud_collections,
+    BibliographyPlacement, BookmarkCitation, CitationKind, CitationSearchIndex, CitationStore,
+    CitationStyle, CloudSyncBatch, FirefoxSyncCredentials, FirefoxSyncWatcher,
+    FormattedDocumentCitations, LibraryFilter, MetadataUpdate, PendingFxAuth, SearchHit,
+    SyncEndpoints, discover_firefox_profiles, exchange_code_for_credentials, export_bibtex,
+    export_csl_json, export_hayagriva_yaml, export_html, export_markdown, fetch_citation_metadata,
+    fetch_domain_favicon, format_document_citations, normalize_domain, revoke_refresh_token,
+    sync_cloud_collections,
 };
 use folio_core::{
     BlockData, BlockType, CitationOccurrence, CitationTrigger, CommandEffect, DocPos,
@@ -44,13 +47,92 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::Duration;
 
 const BOOKMARKS_PAGE_SIZE: usize = 25;
 
 type FaviconQueue = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+
+/// Asynchronous fire-and-forget SQLite persistence operations executed off the UI thread so
+/// typing, block creation, citation editing, and scrolling never lock SQLite on the UI thread.
+enum StoreWriteOp {
+    AddWords(u64),
+    RecordDocUsages {
+        doc_tag: String,
+        keys: Vec<String>,
+    },
+    UpdateMetadata {
+        cite_key: String,
+        patch: Box<MetadataUpdate>,
+    },
+    UpsertFavicon {
+        domain: String,
+        png_bytes: Vec<u8>,
+    },
+}
+
+fn spawn_store_writer(
+    store: Arc<Mutex<CitationStore>>,
+    search_index: Arc<ArcSwap<CitationSearchIndex>>,
+) -> Sender<StoreWriteOp> {
+    let (tx, rx) = unbounded::<StoreWriteOp>();
+    let _ = thread::Builder::new()
+        .name("folio-store-writer".into())
+        .spawn(move || {
+            while let Ok(first) = rx.recv() {
+                let mut words_batch = 0u64;
+                let mut usage_batches: HashMap<String, Vec<String>> = HashMap::new();
+                let mut meta_updates: Vec<(String, Box<MetadataUpdate>)> = Vec::new();
+                let mut favicons: Vec<(String, Vec<u8>)> = Vec::new();
+
+                let mut enqueue = |op: StoreWriteOp| match op {
+                    StoreWriteOp::AddWords(d) => words_batch = words_batch.saturating_add(d),
+                    StoreWriteOp::RecordDocUsages { doc_tag, keys } => {
+                        usage_batches.insert(doc_tag, keys);
+                    }
+                    StoreWriteOp::UpdateMetadata { cite_key, patch } => {
+                        meta_updates.push((cite_key, patch));
+                    }
+                    StoreWriteOp::UpsertFavicon { domain, png_bytes } => {
+                        favicons.push((domain, png_bytes));
+                    }
+                };
+                enqueue(first);
+                while let Ok(more) = rx.try_recv() {
+                    enqueue(more);
+                }
+
+                if let Ok(mut guard) = store.lock() {
+                    if words_batch > 0 {
+                        let _ = guard.add_words_typed_today(words_batch);
+                    }
+                    if !favicons.is_empty() {
+                        let _ = guard.upsert_domain_favicons(&favicons);
+                    }
+                    for (cite_key, patch) in meta_updates {
+                        let _ = guard.update_metadata(&cite_key, &patch);
+                    }
+                    for (doc_tag, keys) in &usage_batches {
+                        let _ = guard.record_document_citations(doc_tag, keys);
+                    }
+                }
+
+                // Patch `used_in_docs` tags inside the lock-free search index off the UI thread.
+                if !usage_batches.is_empty() {
+                    let mut snap = (**search_index.load()).clone();
+                    for (doc_tag, keys) in usage_batches {
+                        let key_set: HashSet<String> = keys.into_iter().collect();
+                        snap = snap.with_updated_doc_usages(&doc_tag, &key_set);
+                    }
+                    search_index.store(Arc::new(snap));
+                }
+            }
+        });
+    tx
+}
 
 /// Crisp 24x24 single-stroke gear icon (Lucide geometry) for the tab-bar settings button.
 const GEAR_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>"#;
@@ -165,15 +247,23 @@ struct ContextMenuState {
     has_selection: bool,
 }
 
-/// Inline metadata editor state inside the Document Citations drawer.
+/// Centered modal editor state for editing a stored citation's full scholarly metadata.
 #[derive(Debug, Clone)]
 struct CitationEditorState {
     cite_key: String,
+    url: String,
     title: String,
     authors: String,
     date: String,
+    accessed_at: String,
+    entry_type: CitationKind,
+    container_title: String,
     publisher: String,
+    volume: String,
+    issue: String,
+    pages: String,
     doi: String,
+    enriching: bool,
 }
 
 /// One open Markdown document shared across any tabs/panes viewing it.
@@ -188,6 +278,7 @@ pub struct OpenDocument {
     pub citations: Vec<CitationOccurrence>,
     pub formatted: FormattedDocumentCitations,
     pub headings: Vec<HeadingEntry>,
+    pub citation_job_seq: u64,
 }
 
 impl OpenDocument {
@@ -340,15 +431,34 @@ pub enum Message {
         result: Result<MetadataUpdate, String>,
     },
 
-    // Citation metadata editor
+    // Citation metadata modal editor
     OpenCitationEditor(String),
     CloseCitationEditor,
     EditorTitleChanged(String),
     EditorAuthorsChanged(String),
     EditorDateChanged(String),
+    EditorAccessedChanged(String),
+    EditorEntryTypeSelected(CitationKind),
+    EditorContainerChanged(String),
     EditorPublisherChanged(String),
+    EditorVolumeChanged(String),
+    EditorIssueChanged(String),
+    EditorPagesChanged(String),
     EditorDoiChanged(String),
+    EnrichFromEditor,
     SaveCitationEditor,
+
+    // Background worker completions (zero SQLite / Hayagriva on UI thread)
+    CitationsFormatted {
+        doc_id: DocId,
+        seq: u64,
+        occs: Vec<CitationOccurrence>,
+        formatted: FormattedDocumentCitations,
+    },
+    LibraryReloaded {
+        toast: String,
+        domains_to_warm: Vec<String>,
+    },
 
     // Kill ring fuzzy picker (`C-c y` / `M-y`)
     KillRingQueryChanged(String),
@@ -367,9 +477,11 @@ pub struct FolioApp {
     height_worker: HeightConvergenceWorker,
 
     pub citation_store: Arc<Mutex<CitationStore>>,
+    store_writer: Sender<StoreWriteOp>,
     pub search_index: Arc<ArcSwap<CitationSearchIndex>>,
     _firefox_watcher: Option<FirefoxSyncWatcher>,
     pending_bg_favicons: FaviconQueue,
+    has_pending_bg_favicons: Arc<AtomicBool>,
     http_client: reqwest::Client,
     favicon_client: reqwest::Client,
 
@@ -400,6 +512,7 @@ pub struct FolioApp {
     dragging_tab: Option<DraggedTab>,
     hovered_drop: Option<(PaneId, DropZone)>,
     hovered_block: Option<(PaneId, VisibleBlockRect)>,
+    hovered_citation: Option<(PaneId, VisibleCitationRect)>,
     block_drag: Option<BlockDragState>,
     insert_picker: Option<InsertPickerState>,
     block_menu: Option<BlockMenuState>,
@@ -412,6 +525,7 @@ pub struct FolioApp {
 
     bookmarks_query: String,
     bookmarks_page: usize,
+    bookmarks_page_hits: Vec<SearchHit>,
     active_prefix: Option<KeyPrefix>,
     active_isearch: Option<String>,
     status_toast: String,
@@ -428,8 +542,9 @@ impl FolioApp {
             layout: Mutex::new(layout_engine),
             math: math_engine,
             atlas: SharedGlyphAtlas(Arc::new(Mutex::new(folio_typo::GlyphAtlas::new(2048, 2048)))),
-            inline_citation_labels: Mutex::new(HashMap::new()),
-            image_dimensions: Mutex::new(HashMap::new()),
+            inline_citation_labels: ArcSwap::from_pointee(HashMap::new()),
+            labels_epoch: AtomicU64::new(0),
+            image_dimensions: ArcSwap::from_pointee(HashMap::new()),
             observed_scale: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
         });
 
@@ -449,7 +564,10 @@ impl FolioApp {
         let search_index = Arc::new(ArcSwap::from_pointee(CitationSearchIndex::build(
             initial_entries,
         )));
+        let store_writer =
+            spawn_store_writer(Arc::clone(&citation_store), Arc::clone(&search_index));
         let pending_bg_favicons: FaviconQueue = Arc::new(Mutex::new(Vec::new()));
+        let has_pending_bg_favicons = Arc::new(AtomicBool::new(false));
 
         let favicon_handles: HashMap<String, image::Handle> = initial_favicons
             .into_iter()
@@ -462,6 +580,7 @@ impl FolioApp {
             let store_bg = Arc::clone(&citation_store);
             let idx_bg = Arc::clone(&search_index);
             let fav_bg = Arc::clone(&pending_bg_favicons);
+            let fav_flag = Arc::clone(&has_pending_bg_favicons);
             Some(FirefoxSyncWatcher::spawn_full(
                 profiles,
                 move |raw_bookmarks, raw_history, raw_favicons| {
@@ -481,6 +600,7 @@ impl FolioApp {
                             let _ = guard.upsert_domain_favicons(&raw_favicons);
                             if let Ok(mut q) = fav_bg.lock() {
                                 q.extend(raw_favicons);
+                                fav_flag.store(true, Ordering::Release);
                             }
                         }
                         if changed && let Ok(all) = guard.list_all_with_usage() {
@@ -561,6 +681,7 @@ impl FolioApp {
                 citations: first_cites,
                 formatted: FormattedDocumentCitations::default(),
                 headings: first_headings,
+                citation_job_seq: 0,
             },
         );
         tab_models.insert(
@@ -580,9 +701,11 @@ impl FolioApp {
             services,
             height_worker,
             citation_store,
+            store_writer,
             search_index,
             _firefox_watcher: firefox_watcher,
             pending_bg_favicons,
+            has_pending_bg_favicons,
             http_client,
             favicon_client,
             sync_creds,
@@ -610,6 +733,7 @@ impl FolioApp {
             dragging_tab: None,
             hovered_drop: None,
             hovered_block: None,
+            hovered_citation: None,
             block_drag: None,
             insert_picker: None,
             block_menu: None,
@@ -621,25 +745,25 @@ impl FolioApp {
             editing_citation: None,
             bookmarks_query: String::new(),
             bookmarks_page: 0,
+            bookmarks_page_hits: Vec::new(),
             active_prefix: None,
             active_isearch: None,
             status_toast: String::new(),
         };
 
         // Open any additional CLI paths as tabs in the root pane.
+        let mut boot_tasks = Vec::new();
         let root_pane = app.workspace.focused_pane;
         for extra in cli_paths.into_iter().skip(1) {
-            app.open_path_in_pane(root_pane, extra);
+            boot_tasks.push(app.open_path_in_pane(root_pane, extra));
         }
 
         app.ensure_document_images_loaded(first_doc_id);
-        app.refresh_document_citations(first_doc_id, true);
-        let startup_task = if app.sync_creds.is_some() {
-            app.spawn_cloud_sync()
-        } else {
-            Task::none()
-        };
-        (app, startup_task)
+        boot_tasks.push(app.refresh_document_citations(first_doc_id, true));
+        if app.sync_creds.is_some() {
+            boot_tasks.push(app.spawn_cloud_sync());
+        }
+        (app, Task::batch(boot_tasks))
     }
 
     fn title(&self) -> String {
@@ -656,7 +780,15 @@ impl FolioApp {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        let mut subs = vec![time::every(Duration::from_millis(75)).map(|_| Message::ConvergenceTick)];
+        let mut subs = Vec::new();
+
+        // Only poll for background height convergence or favicon batches while work is actually
+        // in flight so idle reading and steady-state scrolling consume zero CPU/GPU wakeups.
+        if self.height_worker.has_pending_work()
+            || self.has_pending_bg_favicons.load(Ordering::Acquire)
+        {
+            subs.push(time::every(Duration::from_millis(75)).map(|_| Message::ConvergenceTick));
+        }
 
         // Periodically refresh Firefox Sync Cloud every 10 minutes when connected.
         if self.sync_creds.is_some() && !self.cloud_sync_in_flight {
@@ -708,6 +840,7 @@ impl FolioApp {
 
         // Dismiss modal popovers, menus, or autocomplete cleanly on Escape.
         if self.settings_open
+            || self.editing_citation.is_some()
             || self.kill_ring_picker.is_some()
             || self.autocomplete.is_some()
             || self.insert_picker.is_some()
@@ -739,7 +872,8 @@ impl FolioApp {
                         let _ = buf.apply_measured_height(m.block_idx, m.generation, m.height_px);
                     }
                 }
-                if let Ok(mut pending) = self.pending_bg_favicons.try_lock()
+                if self.has_pending_bg_favicons.swap(false, Ordering::AcqRel)
+                    && let Ok(mut pending) = self.pending_bg_favicons.try_lock()
                     && !pending.is_empty()
                 {
                     for (dom, bytes) in pending.drain(..) {
@@ -845,7 +979,7 @@ impl FolioApp {
                     .pick_file()
                 {
                     let pane = self.workspace.focused_pane;
-                    self.open_path_in_pane(pane, path);
+                    return self.open_path_in_pane(pane, path);
                 }
                 Task::none()
             }
@@ -911,14 +1045,12 @@ impl FolioApp {
 
             Message::SelectCitationStyle(StyleChoice(style)) => {
                 self.citation_style = style;
-                self.reformat_all_open_documents();
-                Task::none()
+                self.reformat_all_open_documents()
             }
 
             Message::SelectPlacement(PlacementChoice(placement)) => {
                 self.placement = placement;
-                self.reformat_all_open_documents();
-                Task::none()
+                self.reformat_all_open_documents()
             }
 
             Message::SetAlignment(mode) => {
@@ -994,7 +1126,9 @@ impl FolioApp {
             Message::DismissOverlay => {
                 let dismissed_block_menu = self.block_menu.take().is_some()
                     || self.block_menu_suspended.take().is_some();
-                if dismissed_block_menu {
+                if self.editing_citation.take().is_some() {
+                    self.editor_has_focus = true;
+                } else if dismissed_block_menu {
                     self.clear_active_block_selection();
                     self.editor_has_focus = true;
                 } else if self.context_menu.take().is_some() || self.insert_picker.take().is_some()
@@ -1040,7 +1174,7 @@ impl FolioApp {
                 }
                 if self.active_drawer == Some(RightDrawer::AllBookmarks) {
                     self.editor_has_focus = false;
-                    let fav_task = self.queue_visible_history_favicons();
+                    let fav_task = self.refresh_bookmarks_drawer_cache();
                     return Task::batch([operation::focus(Id::new("bookmarks-search")), fav_task]);
                 }
                 self.editor_has_focus = true;
@@ -1127,7 +1261,7 @@ impl FolioApp {
                         }
                     }
                     self.mark_document_dirty(tab_entry.doc_id);
-                    self.refresh_document_citations(tab_entry.doc_id, false);
+                    return self.refresh_document_citations(tab_entry.doc_id, false);
                 }
                 Task::none()
             }
@@ -1163,7 +1297,7 @@ impl FolioApp {
                         }
                     }
                     self.mark_document_dirty(tab_entry.doc_id);
-                    self.refresh_document_citations(tab_entry.doc_id, false);
+                    return self.refresh_document_citations(tab_entry.doc_id, false);
                 }
                 Task::none()
             }
@@ -1352,11 +1486,11 @@ impl FolioApp {
                             }
                         }
                         self.hovered_block = None;
+                        self.editor_has_focus = true;
                         if moved_any {
                             self.mark_document_dirty(tab_entry.doc_id);
-                            self.refresh_document_citations(tab_entry.doc_id, false);
+                            return self.refresh_document_citations(tab_entry.doc_id, false);
                         }
-                        self.editor_has_focus = true;
                     }
                 }
                 Task::none()
@@ -1393,7 +1527,7 @@ impl FolioApp {
                         }
                     }
                     self.mark_document_dirty(tab_entry.doc_id);
-                    self.refresh_document_citations(tab_entry.doc_id, false);
+                    return self.refresh_document_citations(tab_entry.doc_id, false);
                 }
                 Task::none()
             }
@@ -1421,7 +1555,7 @@ impl FolioApp {
                         }
                     }
                     self.mark_document_dirty(tab_entry.doc_id);
-                    self.refresh_document_citations(tab_entry.doc_id, false);
+                    return self.refresh_document_citations(tab_entry.doc_id, false);
                 }
                 Task::none()
             }
@@ -1450,7 +1584,7 @@ impl FolioApp {
                         }
                     }
                     self.mark_document_dirty(tab_entry.doc_id);
-                    self.refresh_document_citations(tab_entry.doc_id, false);
+                    return self.refresh_document_citations(tab_entry.doc_id, false);
                 }
                 Task::none()
             }
@@ -1487,7 +1621,7 @@ impl FolioApp {
                     }
                     if pasted {
                         self.mark_document_dirty(tab_entry.doc_id);
-                        self.refresh_document_citations(tab_entry.doc_id, false);
+                        return self.refresh_document_citations(tab_entry.doc_id, false);
                     }
                 }
                 Task::none()
@@ -1546,48 +1680,74 @@ impl FolioApp {
             Message::BookmarksQueryChanged(q) => {
                 self.bookmarks_query = q;
                 self.bookmarks_page = 0;
-                self.queue_visible_history_favicons()
+                self.refresh_bookmarks_drawer_cache()
             }
 
             Message::BookmarksPageStep(delta) => {
                 let next = (self.bookmarks_page as isize + delta).max(0) as usize;
                 self.bookmarks_page = next;
-                self.queue_visible_history_favicons()
+                self.refresh_bookmarks_drawer_cache()
             }
 
             Message::SetLibraryFilter(filter) => {
                 self.library_filter = filter;
                 self.bookmarks_page = 0;
-                self.queue_visible_history_favicons()
+                self.refresh_bookmarks_drawer_cache()
             }
 
             Message::CiteBookmarkKey(cite_key) => self.insert_citation_at_active_cursor(&cite_key),
 
             Message::ForgetUrl(url) => {
-                if let Ok(mut store) = self.citation_store.lock() {
-                    let _ = store.forget_url(&url);
-                    if let Ok(all) = store.list_all_with_usage() {
-                        self.search_index
-                            .store(Arc::new(CitationSearchIndex::build(all)));
-                    }
-                }
-                self.status_toast = format!("Forgot {}", truncate(&url, 48));
-                Task::none()
+                let store = Arc::clone(&self.citation_store);
+                let index = Arc::clone(&self.search_index);
+                let label = truncate(&url, 48);
+                Task::perform(
+                    async move {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            if let Ok(mut guard) = store.lock() {
+                                let _ = guard.forget_url(&url);
+                                if let Ok(all) = guard.list_all_with_usage() {
+                                    index.store(Arc::new(CitationSearchIndex::build(all)));
+                                }
+                            }
+                        })
+                        .await;
+                        format!("Forgot {label}")
+                    },
+                    |toast| Message::LibraryReloaded {
+                        toast,
+                        domains_to_warm: Vec::new(),
+                    },
+                )
             }
 
             Message::ForgetDomain(url_or_domain) => {
                 let dom = normalize_domain(&url_or_domain);
-                let mut removed = 0usize;
-                if let Ok(mut store) = self.citation_store.lock() {
-                    removed = store.forget_domain(&dom).unwrap_or(0);
-                    if let Ok(all) = store.list_all_with_usage() {
-                        self.search_index
-                            .store(Arc::new(CitationSearchIndex::build(all)));
-                    }
-                }
                 self.favicon_handles.remove(&dom);
-                self.status_toast = format!("Forgot {removed} entries from {dom}");
-                Task::none()
+                let store = Arc::clone(&self.citation_store);
+                let index = Arc::clone(&self.search_index);
+                Task::perform(
+                    async move {
+                        let removed = tokio::task::spawn_blocking(move || {
+                            if let Ok(mut guard) = store.lock() {
+                                let n = guard.forget_domain(&dom).unwrap_or(0);
+                                if let Ok(all) = guard.list_all_with_usage() {
+                                    index.store(Arc::new(CitationSearchIndex::build(all)));
+                                }
+                                (n, dom)
+                            } else {
+                                (0, dom)
+                            }
+                        })
+                        .await
+                        .unwrap_or_else(|_| (0, String::new()));
+                        format!("Forgot {} entries from {}", removed.0, removed.1)
+                    },
+                    |toast| Message::LibraryReloaded {
+                        toast,
+                        domains_to_warm: Vec::new(),
+                    },
+                )
             }
 
             Message::StartFirefoxSyncSignIn => {
@@ -1684,32 +1844,49 @@ impl FolioApp {
                             let _ = updated_creds.save(&path);
                         }
                         self.sync_creds = Some(updated_creds);
-                        let mut domains_to_warm: Vec<String> = Vec::new();
-                        let mut bm_added = 0usize;
-                        let mut hist_added = 0usize;
-                        if let Ok(mut store) = self.citation_store.lock() {
-                            if !batch.bookmarks.is_empty()
-                                && let Ok(st) = store.upsert_firefox_bookmarks(&batch.bookmarks)
-                            {
-                                bm_added = st.inserted;
-                            }
-                            if !batch.history.is_empty()
-                                && let Ok(st) = store.upsert_history_entries(&batch.history)
-                            {
-                                hist_added = st.inserted;
-                            }
-                            if let Ok(all) = store.list_all_with_usage() {
-                                for e in all.iter().take(24) {
-                                    domains_to_warm.push(e.domain());
-                                }
-                                self.search_index
-                                    .store(Arc::new(CitationSearchIndex::build(all)));
-                            }
-                        }
-                        self.status_toast = format!(
-                            "Firefox Sync archived +{bm_added} bookmarks, +{hist_added} history"
+                        let store = Arc::clone(&self.citation_store);
+                        let index = Arc::clone(&self.search_index);
+                        return Task::perform(
+                            async move {
+                                tokio::task::spawn_blocking(move || {
+                                    let mut domains_to_warm: Vec<String> = Vec::new();
+                                    let mut bm_added = 0usize;
+                                    let mut hist_added = 0usize;
+                                    if let Ok(mut guard) = store.lock() {
+                                        if !batch.bookmarks.is_empty()
+                                            && let Ok(st) =
+                                                guard.upsert_firefox_bookmarks(&batch.bookmarks)
+                                        {
+                                            bm_added = st.inserted;
+                                        }
+                                        if !batch.history.is_empty()
+                                            && let Ok(st) =
+                                                guard.upsert_history_entries(&batch.history)
+                                        {
+                                            hist_added = st.inserted;
+                                        }
+                                        if let Ok(all) = guard.list_all_with_usage() {
+                                            for e in all.iter().take(24) {
+                                                domains_to_warm.push(e.domain());
+                                            }
+                                            index.store(Arc::new(CitationSearchIndex::build(all)));
+                                        }
+                                    }
+                                    (
+                                        format!(
+                                            "Firefox Sync archived +{bm_added} bookmarks, +{hist_added} history"
+                                        ),
+                                        domains_to_warm,
+                                    )
+                                })
+                                .await
+                                .unwrap_or_else(|_| ("Firefox Sync finished".into(), Vec::new()))
+                            },
+                            |(toast, domains_to_warm)| Message::LibraryReloaded {
+                                toast,
+                                domains_to_warm,
+                            },
                         );
-                        return self.queue_missing_favicons(domains_to_warm);
                     }
                     Err(err) => {
                         self.status_toast = format!("Firefox Sync error: {err}");
@@ -1741,9 +1918,10 @@ impl FolioApp {
             Message::FaviconFetched(domain, png_opt) => {
                 self.favicon_fetching.remove(&domain);
                 if let Some(png) = png_opt {
-                    if let Ok(mut store) = self.citation_store.lock() {
-                        let _ = store.upsert_domain_favicons(&[(domain.clone(), png.clone())]);
-                    }
+                    let _ = self.store_writer.send(StoreWriteOp::UpsertFavicon {
+                        domain: domain.clone(),
+                        png_bytes: png.clone(),
+                    });
                     self.favicon_missing.remove(&domain);
                     self.favicon_handles
                         .insert(domain, image::Handle::from_bytes(png));
@@ -1760,20 +1938,83 @@ impl FolioApp {
                 Task::none()
             }
 
-            Message::TriggerEnrich(cite_key) => self.spawn_enrichment(&cite_key),
+            Message::TriggerEnrich(cite_key) => self.spawn_enrichment(&cite_key, None),
 
             Message::EnrichmentFinished { cite_key, result } => {
+                if let Some(ref mut ed) = self.editing_citation
+                    && ed.cite_key == cite_key
+                {
+                    ed.enriching = false;
+                }
                 match result {
                     Ok(patch) => {
-                        if let Ok(mut store) = self.citation_store.lock() {
-                            let _ = store.update_metadata(&cite_key, &patch);
-                            if let Ok(all) = store.list_all_with_usage() {
-                                self.search_index
-                                    .store(Arc::new(CitationSearchIndex::build(all)));
+                        if let Some(ref mut ed) = self.editing_citation
+                            && ed.cite_key == cite_key
+                        {
+                            if let Some(ref t) = patch.title
+                                && !t.trim().is_empty()
+                            {
+                                ed.title = t.trim().to_owned();
+                            }
+                            if let Some(ref authors) = patch.authors
+                                && !authors.is_empty()
+                            {
+                                ed.authors = authors.join("; ");
+                            }
+                            if let Some(ref d) = patch.date
+                                && !d.trim().is_empty()
+                            {
+                                ed.date = d.trim().to_owned();
+                            }
+                            if let Some(et) = patch.entry_type {
+                                ed.entry_type = et;
+                            }
+                            if let Some(ref ct) = patch.container_title
+                                && !ct.trim().is_empty()
+                            {
+                                ed.container_title = ct.trim().to_owned();
+                            }
+                            if let Some(ref pub_name) = patch.publisher
+                                && !pub_name.trim().is_empty()
+                            {
+                                ed.publisher = pub_name.trim().to_owned();
+                            }
+                            if let Some(ref vol) = patch.volume
+                                && !vol.trim().is_empty()
+                            {
+                                ed.volume = vol.trim().to_owned();
+                            }
+                            if let Some(ref iss) = patch.issue
+                                && !iss.trim().is_empty()
+                            {
+                                ed.issue = iss.trim().to_owned();
+                            }
+                            if let Some(ref pages) = patch.pages
+                                && !pages.trim().is_empty()
+                            {
+                                ed.pages = pages.trim().to_owned();
+                            }
+                            if let Some(ref doi) = patch.doi
+                                && !doi.trim().is_empty()
+                            {
+                                ed.doi = doi.trim().to_owned();
                             }
                         }
-                        self.reformat_all_open_documents();
-                        self.status_toast = format!("Enriched metadata for @{cite_key}");
+
+                        if let Some(updated) =
+                            self.search_index.load().with_patched_key(&cite_key, &patch)
+                        {
+                            self.search_index.store(Arc::new(updated));
+                        }
+                        let _ = self.store_writer.send(StoreWriteOp::UpdateMetadata {
+                            cite_key: cite_key.clone(),
+                            patch: Box::new(patch),
+                        });
+                        if self.active_drawer == Some(RightDrawer::AllBookmarks) {
+                            let _ = self.refresh_bookmarks_drawer_cache();
+                        }
+                        self.status_toast = format!("Enriched scholarly metadata for @{cite_key}");
+                        return self.reformat_all_open_documents();
                     }
                     Err(err) => {
                         self.status_toast = format!("Offline fallback for @{cite_key}: {err}");
@@ -1783,18 +2024,30 @@ impl FolioApp {
             }
 
             Message::OpenCitationEditor(cite_key) => {
-                if let Ok(store) = self.citation_store.lock()
-                    && let Ok(Some(cite)) = store.get_by_key(&cite_key)
-                {
+                if let Some(cite) = self.search_index.load().get_by_key(&cite_key).cloned() {
+                    self.settings_open = false;
+                    self.dismiss_pane_popups();
+                    self.hovered_citation = None;
                     self.editor_has_focus = false;
                     self.editing_citation = Some(CitationEditorState {
                         cite_key: cite.cite_key,
+                        url: cite.url,
                         title: cite.title,
                         authors: cite.authors.join("; "),
                         date: cite.date.unwrap_or_default(),
+                        accessed_at: cite.accessed_at,
+                        entry_type: cite.entry_type,
+                        container_title: cite.container_title.unwrap_or_default(),
                         publisher: cite.publisher.unwrap_or_default(),
+                        volume: cite.volume.unwrap_or_default(),
+                        issue: cite.issue.unwrap_or_default(),
+                        pages: cite.pages.unwrap_or_default(),
                         doi: cite.doi.unwrap_or_default(),
+                        enriching: false,
                     });
+                    return operation::focus(Id::new("citation-editor-title"));
+                } else {
+                    self.status_toast = format!("Could not find citation @{cite_key} in library");
                 }
                 Task::none()
             }
@@ -1823,15 +2076,60 @@ impl FolioApp {
                 }
                 Task::none()
             }
+            Message::EditorAccessedChanged(v) => {
+                if let Some(ref mut ed) = self.editing_citation {
+                    ed.accessed_at = v;
+                }
+                Task::none()
+            }
+            Message::EditorEntryTypeSelected(kind) => {
+                if let Some(ref mut ed) = self.editing_citation {
+                    ed.entry_type = kind;
+                }
+                Task::none()
+            }
+            Message::EditorContainerChanged(v) => {
+                if let Some(ref mut ed) = self.editing_citation {
+                    ed.container_title = v;
+                }
+                Task::none()
+            }
             Message::EditorPublisherChanged(v) => {
                 if let Some(ref mut ed) = self.editing_citation {
                     ed.publisher = v;
                 }
                 Task::none()
             }
+            Message::EditorVolumeChanged(v) => {
+                if let Some(ref mut ed) = self.editing_citation {
+                    ed.volume = v;
+                }
+                Task::none()
+            }
+            Message::EditorIssueChanged(v) => {
+                if let Some(ref mut ed) = self.editing_citation {
+                    ed.issue = v;
+                }
+                Task::none()
+            }
+            Message::EditorPagesChanged(v) => {
+                if let Some(ref mut ed) = self.editing_citation {
+                    ed.pages = v;
+                }
+                Task::none()
+            }
             Message::EditorDoiChanged(v) => {
                 if let Some(ref mut ed) = self.editing_citation {
                     ed.doi = v;
+                }
+                Task::none()
+            }
+            Message::EnrichFromEditor => {
+                if let Some(ref mut ed) = self.editing_citation {
+                    ed.enriching = true;
+                    let key = ed.cite_key.clone();
+                    let doi_override = (!ed.doi.trim().is_empty()).then(|| ed.doi.trim().to_owned());
+                    return self.spawn_enrichment(&key, doi_override);
                 }
                 Task::none()
             }
@@ -1850,20 +2148,56 @@ impl FolioApp {
                         date: Some(ed.date),
                         publisher: Some(ed.publisher),
                         doi: Some(ed.doi),
+                        entry_type: Some(ed.entry_type),
+                        container_title: Some(ed.container_title),
+                        volume: Some(ed.volume),
+                        issue: Some(ed.issue),
+                        pages: Some(ed.pages),
+                        accessed_at: (!ed.accessed_at.trim().is_empty()).then_some(ed.accessed_at),
                         enriched: Some(true),
                     };
-                    if let Ok(mut store) = self.citation_store.lock() {
-                        let _ = store.update_metadata(&ed.cite_key, &patch);
-                        if let Ok(all) = store.list_all_with_usage() {
-                            self.search_index
-                                .store(Arc::new(CitationSearchIndex::build(all)));
-                        }
+                    if let Some(updated) =
+                        self.search_index.load().with_patched_key(&ed.cite_key, &patch)
+                    {
+                        self.search_index.store(Arc::new(updated));
                     }
-                    self.reformat_all_open_documents();
+                    let _ = self.store_writer.send(StoreWriteOp::UpdateMetadata {
+                        cite_key: ed.cite_key.clone(),
+                        patch: Box::new(patch),
+                    });
+                    if self.active_drawer == Some(RightDrawer::AllBookmarks) {
+                        let _ = self.refresh_bookmarks_drawer_cache();
+                    }
                     self.editor_has_focus = true;
                     self.status_toast = format!("Saved citation metadata for @{}", ed.cite_key);
+                    return self.reformat_all_open_documents();
                 }
                 Task::none()
+            }
+
+            Message::CitationsFormatted {
+                doc_id,
+                seq,
+                occs,
+                formatted,
+            } => {
+                self.apply_formatted_citations(doc_id, seq, occs, formatted);
+                Task::none()
+            }
+
+            Message::LibraryReloaded {
+                toast,
+                domains_to_warm,
+            } => {
+                self.status_toast = toast;
+                let mut tasks = Vec::new();
+                if self.active_drawer == Some(RightDrawer::AllBookmarks) {
+                    tasks.push(self.refresh_bookmarks_drawer_cache());
+                }
+                if !domains_to_warm.is_empty() {
+                    tasks.push(self.queue_missing_favicons(domains_to_warm));
+                }
+                Task::batch(tasks)
             }
 
             Message::KillRingQueryChanged(q) => {
@@ -1887,7 +2221,7 @@ impl FolioApp {
                         }
                     }
                     self.mark_document_dirty(doc_id);
-                    self.refresh_document_citations(doc_id, false);
+                    return self.refresh_document_citations(doc_id, false);
                 }
                 Task::none()
             }
@@ -1906,6 +2240,7 @@ impl FolioApp {
         self.block_menu_suspended = None;
         self.context_menu = None;
         self.block_drag = None;
+        self.hovered_citation = None;
     }
 
     fn clear_active_block_selection(&self) {
@@ -1949,9 +2284,9 @@ impl FolioApp {
                 height: h,
             },
         );
-        if let Ok(mut dims) = self.services.image_dimensions.lock() {
-            dims.insert(key.to_owned(), (w, h));
-        }
+        let mut next_dims = (**self.services.image_dimensions.load()).clone();
+        next_dims.insert(key.to_owned(), (w, h));
+        self.services.image_dimensions.store(Arc::new(next_dims));
         Some((w, h))
     }
 
@@ -2045,15 +2380,15 @@ impl FolioApp {
                 tab.scroll_caret_into_view(&doc);
             }
         }
+        let mut tasks = Vec::new();
         if mark_dirty && mutated {
             self.mark_document_dirty(tab_entry.doc_id);
-            self.refresh_document_citations(tab_entry.doc_id, false);
+            tasks.push(self.refresh_document_citations(tab_entry.doc_id, false));
         }
         if let Some(s) = copied_text {
-            clipboard::write(s)
-        } else {
-            Task::none()
+            tasks.push(clipboard::write(s));
         }
+        Task::batch(tasks)
     }
 
     fn handle_document_signal(&mut self, sig: DocumentSignal) -> Task<Message> {
@@ -2085,6 +2420,31 @@ impl FolioApp {
                     && self.context_menu.is_none()
                 {
                     self.hovered_block = hovered.map(|rect| (PaneId(pane_id), rect));
+                }
+                Task::none()
+            }
+
+            DocumentSignal::CitationHoverChanged { pane_id, hovered } => {
+                if !self.settings_open
+                    && self.editing_citation.is_none()
+                    && self.kill_ring_picker.is_none()
+                    && self.block_drag.is_none()
+                    && self.insert_picker.is_none()
+                    && self.block_menu.is_none()
+                    && self.context_menu.is_none()
+                {
+                    self.hovered_citation = hovered.map(|rect| (PaneId(pane_id), rect));
+                    if let Some((_, ref cit)) = self.hovered_citation {
+                        let snap = self.search_index.load();
+                        let domains: Vec<String> = cit
+                            .keys
+                            .iter()
+                            .filter_map(|k| snap.get_by_key(k).map(BookmarkCitation::domain))
+                            .collect();
+                        return self.queue_missing_favicons(domains);
+                    }
+                } else {
+                    self.hovered_citation = None;
                 }
                 Task::none()
             }
@@ -2235,8 +2595,7 @@ impl FolioApp {
                 }
                 self.record_typed_words(delta_words as u64);
                 self.workspace.update_doc_meta(id, None, true);
-                self.refresh_document_citations(id, false);
-                Task::none()
+                self.refresh_document_citations(id, false)
             }
 
             DocumentSignal::AppCommand { pane_id, command } => {
@@ -2250,7 +2609,7 @@ impl FolioApp {
                             .add_filter("Folio & Markdown", &["folio", "md", "markdown", "txt"])
                             .pick_file()
                         {
-                            self.open_path_in_pane(pid, path);
+                            return self.open_path_in_pane(pid, path);
                         }
                     }
                     EditorCommand::SplitPaneBelow => {
@@ -2344,8 +2703,9 @@ impl FolioApp {
         }
 
         self.mark_document_dirty(tab_entry.doc_id);
-        self.refresh_document_citations(tab_entry.doc_id, true);
-        self.maybe_enrich_on_first_cite(&cite_key)
+        let cite_task = self.refresh_document_citations(tab_entry.doc_id, true);
+        let enrich_task = self.maybe_enrich_on_first_cite(&cite_key);
+        Task::batch([cite_task, enrich_task])
     }
 
     fn insert_citation_at_active_cursor(&mut self, cite_key: &str) -> Task<Message> {
@@ -2365,19 +2725,19 @@ impl FolioApp {
             }
         }
         self.mark_document_dirty(tab_entry.doc_id);
-        self.refresh_document_citations(tab_entry.doc_id, true);
-        self.maybe_enrich_on_first_cite(cite_key)
+        let cite_task = self.refresh_document_citations(tab_entry.doc_id, true);
+        let enrich_task = self.maybe_enrich_on_first_cite(cite_key);
+        Task::batch([cite_task, enrich_task])
     }
 
     fn maybe_enrich_on_first_cite(&mut self, cite_key: &str) -> Task<Message> {
         let needs_enrich = self
-            .citation_store
-            .lock()
-            .ok()
-            .and_then(|s| s.get_by_key(cite_key).ok().flatten())
+            .search_index
+            .load()
+            .get_by_key(cite_key)
             .is_some_and(|c| !c.enriched);
         if needs_enrich {
-            self.spawn_enrichment(cite_key)
+            self.spawn_enrichment(cite_key, None)
         } else {
             Task::none()
         }
@@ -2434,7 +2794,7 @@ impl FolioApp {
         }
     }
 
-    fn queue_visible_history_favicons(&mut self) -> Task<Message> {
+    fn refresh_bookmarks_drawer_cache(&mut self) -> Task<Message> {
         let snap = self.search_index.load();
         let hits = snap.search_filtered(
             &self.bookmarks_query,
@@ -2442,12 +2802,13 @@ impl FolioApp {
             (self.bookmarks_page + 1) * BOOKMARKS_PAGE_SIZE,
         );
         let start = self.bookmarks_page * BOOKMARKS_PAGE_SIZE;
-        let domains: Vec<String> = hits
+        let page_hits: Vec<SearchHit> = hits
             .into_iter()
             .skip(start)
             .take(BOOKMARKS_PAGE_SIZE)
-            .map(|h| h.domain)
             .collect();
+        let domains: Vec<String> = page_hits.iter().map(|h| h.domain.clone()).collect();
+        self.bookmarks_page_hits = page_hits;
         self.queue_missing_favicons(domains)
     }
 
@@ -2499,22 +2860,26 @@ impl FolioApp {
             .into()
     }
 
-    fn spawn_enrichment(&mut self, cite_key: &str) -> Task<Message> {
-        let url_opt = self
-            .citation_store
-            .lock()
-            .ok()
-            .and_then(|s| s.get_by_key(cite_key).ok().flatten())
-            .map(|c| c.url);
-        let Some(url) = url_opt else {
+    fn spawn_enrichment(
+        &mut self,
+        cite_key: &str,
+        doi_override: Option<String>,
+    ) -> Task<Message> {
+        let info = self
+            .search_index
+            .load()
+            .get_by_key(cite_key)
+            .map(|c| (c.url.clone(), c.doi.clone()));
+        let Some((url, stored_doi)) = info else {
             return Task::none();
         };
+        let effective_doi = doi_override.or(stored_doi);
         let client = self.http_client.clone();
         let key_owned = cite_key.to_owned();
         self.status_toast = format!("Enriching metadata for @{cite_key}...");
         Task::perform(
             async move {
-                let res = fetch_url_metadata(&client, &url)
+                let res = fetch_citation_metadata(&client, &url, effective_doi.as_deref())
                     .await
                     .map_err(|e| e.to_string());
                 (key_owned, res)
@@ -2523,15 +2888,22 @@ impl FolioApp {
         )
     }
 
-    fn refresh_document_citations(&mut self, doc_id: DocId, force_reformat: bool) {
+    /// Checks whether `doc_id`'s citations changed using O(C log B) `BlockSumTree` pruning.
+    /// When work is needed, offloads Hayagriva CSL formatting and SQLite usage recording
+    /// completely off the UI thread so typing, block creation, and scrolling never stall.
+    fn refresh_document_citations(
+        &mut self,
+        doc_id: DocId,
+        force_reformat: bool,
+    ) -> Task<Message> {
         let outline_open = self.active_drawer == Some(RightDrawer::HeadingOutline);
-        let (usage_tag, occs) = {
+        let (usage_tag, occs, seq) = {
             let Some(open) = self.documents.get_mut(&doc_id) else {
-                return;
+                return Task::none();
             };
             let usage_tag = open.usage_tag();
             let Ok(buf) = open.doc.lock() else {
-                return;
+                return Task::none();
             };
             open.word_count = buf.total_words();
             open.paragraph_count = buf.non_empty_block_count();
@@ -2545,35 +2917,101 @@ impl FolioApp {
             let bib_matches = bib_count == open.formatted.entries.len();
             if !force_reformat && same_items && bib_matches {
                 open.citations = occs;
-                return;
+                return Task::none();
             }
-            (usage_tag, occs)
+            open.citation_job_seq = open.citation_job_seq.wrapping_add(1);
+            (usage_tag, occs, open.citation_job_seq)
         };
 
         let keys: Vec<String> = occs
             .iter()
             .flat_map(|o| o.items.iter().map(|i| i.key.clone()))
             .collect();
+        let _ = self.store_writer.send(StoreWriteOp::RecordDocUsages {
+            doc_tag: usage_tag,
+            keys,
+        });
 
-        let mut library_map: HashMap<String, BookmarkCitation> = HashMap::new();
-        if let Ok(mut store) = self.citation_store.lock() {
-            let _ = store.record_document_citations(&usage_tag, &keys);
-            if let Ok(all) = store.list_all_with_usage() {
-                for c in &all {
-                    library_map.insert(c.cite_key.clone(), c.clone());
-                }
-                self.search_index
-                    .store(Arc::new(CitationSearchIndex::build(all)));
-            }
+        // Fast empty case: no Hayagriva work needed, reconcile directly in ~microseconds.
+        if occs.is_empty() {
+            self.apply_formatted_citations(
+                doc_id,
+                seq,
+                occs,
+                FormattedDocumentCitations::default(),
+            );
+            return Task::none();
         }
 
+        let snap = self.search_index.load_full();
+        let style = self.citation_style;
+        let placement = self.placement;
+
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    let library_map = snap.collect_by_keys(
+                        occs.iter().flat_map(|o| o.items.iter().map(|i| i.key.as_str())),
+                    );
+                    let formatted =
+                        format_document_citations(&occs, &library_map, style, placement);
+                    (occs, formatted)
+                })
+                .await
+                .unwrap_or_else(|_| (Vec::new(), FormattedDocumentCitations::default()))
+            },
+            move |(occs, formatted)| Message::CitationsFormatted {
+                doc_id,
+                seq,
+                occs,
+                formatted,
+            },
+        )
+    }
+
+    /// Synchronous lock-free citation reconciliation used ONLY right before explicit user
+    /// Save/Export file writes so the written file always reflects the latest edits.
+    fn ensure_citations_formatted_sync(&mut self, doc_id: DocId) {
+        let (occs, seq) = {
+            let Some(open) = self.documents.get_mut(&doc_id) else {
+                return;
+            };
+            let Ok(buf) = open.doc.lock() else {
+                return;
+            };
+            let occs = extract_document_citations(&buf);
+            let bib_count = buf.bibliography_entry_count();
+            if citation_items_equal(&occs, &open.citations)
+                && bib_count == open.formatted.entries.len()
+            {
+                return;
+            }
+            open.citation_job_seq = open.citation_job_seq.wrapping_add(1);
+            (occs, open.citation_job_seq)
+        };
+        let snap = self.search_index.load();
+        let library_map =
+            snap.collect_by_keys(occs.iter().flat_map(|o| o.items.iter().map(|i| i.key.as_str())));
         let formatted =
             format_document_citations(&occs, &library_map, self.citation_style, self.placement);
+        self.apply_formatted_citations(doc_id, seq, occs, formatted);
+    }
 
+    fn apply_formatted_citations(
+        &mut self,
+        doc_id: DocId,
+        seq: u64,
+        occs: Vec<CitationOccurrence>,
+        formatted: FormattedDocumentCitations,
+    ) {
+        let outline_open = self.active_drawer == Some(RightDrawer::HeadingOutline);
         let (bib_changed, block_count_after) = {
             let Some(open) = self.documents.get_mut(&doc_id) else {
                 return;
             };
+            if seq != open.citation_job_seq {
+                return;
+            }
             let specs = formatted.bibliography_specs();
             let (changed, count) = if let Ok(mut buf) = open.doc.lock() {
                 let changed = reconcile_bibliography(&mut buf, &formatted.heading_title, &specs);
@@ -2618,11 +3056,13 @@ impl FolioApp {
         }
     }
 
-    fn reformat_all_open_documents(&mut self) {
+    fn reformat_all_open_documents(&mut self) -> Task<Message> {
         let doc_ids: Vec<DocId> = self.documents.keys().copied().collect();
+        let mut tasks = Vec::with_capacity(doc_ids.len());
         for id in doc_ids {
-            self.refresh_document_citations(id, true);
+            tasks.push(self.refresh_document_citations(id, true));
         }
+        Task::batch(tasks)
     }
 
     fn sync_active_inline_labels(&self) {
@@ -2653,9 +3093,8 @@ impl FolioApp {
                 .join(";");
             map.entry(key_sig).or_insert_with(|| label.clone());
         }
-        if let Ok(mut guard) = self.services.inline_citation_labels.lock() {
-            *guard = map;
-        }
+        self.services.inline_citation_labels.store(Arc::new(map));
+        self.services.labels_epoch.fetch_add(1, Ordering::Relaxed);
     }
 
     fn create_untitled_document(&mut self) -> DocId {
@@ -2679,15 +3118,16 @@ impl FolioApp {
                 citations: Vec::new(),
                 formatted: FormattedDocumentCitations::default(),
                 headings,
+                citation_job_seq: 0,
             },
         );
         id
     }
 
-    fn open_path_in_pane(&mut self, pane_id: PaneId, path: PathBuf) {
+    fn open_path_in_pane(&mut self, pane_id: PaneId, path: PathBuf) -> Task<Message> {
         let Ok(contents) = fs::read_to_string(&path) else {
             self.status_toast = format!("Could not read {}", path.display());
-            return;
+            return Task::none();
         };
         let title = path
             .file_name()
@@ -2718,6 +3158,7 @@ impl FolioApp {
                 citations: cites,
                 formatted: FormattedDocumentCitations::default(),
                 headings,
+                citation_job_seq: 0,
             },
         );
 
@@ -2728,8 +3169,8 @@ impl FolioApp {
             );
         }
         self.ensure_document_images_loaded(id);
-        self.refresh_document_citations(id, true);
         self.status_toast = format!("Opened {} ({words} words)", path.display());
+        self.refresh_document_citations(id, true)
     }
 
     fn split_pane_sharing_active_doc(&mut self, pane_id: PaneId, axis: SplitAxis) {
@@ -2760,7 +3201,7 @@ impl FolioApp {
             return;
         };
         // Ensure derived bibliography blocks stay reconciled right before saving.
-        self.refresh_document_citations(doc_id, false);
+        self.ensure_citations_formatted_sync(doc_id);
 
         let Some(open) = self.documents.get_mut(&doc_id) else {
             return;
@@ -2817,7 +3258,7 @@ impl FolioApp {
         let Some(doc_id) = self.active_doc_id() else {
             return;
         };
-        self.refresh_document_citations(doc_id, false);
+        self.ensure_citations_formatted_sync(doc_id);
         let Some(doc) = self.documents.get(&doc_id) else {
             return;
         };
@@ -2880,13 +3321,8 @@ impl FolioApp {
         if delta == 0 {
             return;
         }
-        if let Ok(mut store) = self.citation_store.lock()
-            && let Ok(total) = store.add_words_typed_today(delta)
-        {
-            self.words_typed_today = total;
-        } else {
-            self.words_typed_today = self.words_typed_today.saturating_add(delta);
-        }
+        self.words_typed_today = self.words_typed_today.saturating_add(delta);
+        let _ = self.store_writer.send(StoreWriteOp::AddWords(delta));
     }
 
     fn resubmit_active_convergence(&self) {
@@ -2916,17 +3352,15 @@ impl FolioApp {
         let Some(doc) = self.active_document() else {
             return Vec::new();
         };
-        let Ok(store) = self.citation_store.lock() else {
-            return Vec::new();
-        };
+        let snap = self.search_index.load();
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();
         for occ in &doc.citations {
             for tok in &occ.items {
                 if seen.insert(tok.key.clone())
-                    && let Ok(Some(cite)) = store.get_by_key(&tok.key)
+                    && let Some(cite) = snap.get_by_key(&tok.key)
                 {
-                    out.push(cite);
+                    out.push(cite.clone());
                 }
             }
         }
@@ -2974,6 +3408,10 @@ impl FolioApp {
 
         if self.settings_open {
             layers = layers.push(self.view_settings_popover());
+        }
+
+        if let Some(ref ed) = self.editing_citation {
+            layers = layers.push(self.view_citation_editor_modal(ed));
         }
 
         if let Some(ref picker) = self.kill_ring_picker {
@@ -3302,6 +3740,320 @@ impl FolioApp {
             .center_y(Length::Fill);
 
         stack![backdrop, centered].into()
+    }
+
+    fn view_citation_editor_modal<'a>(&'a self, ed: &'a CitationEditorState) -> Element<'a, Message> {
+        let p = self.theme.palette();
+        let kinds = CitationKind::all();
+
+        let field_label = move |label: &'static str| {
+            text(label).size(11.0).color(rgba(p.muted_ink))
+        };
+
+        let enrich_label = if ed.enriching {
+            "Fetching DOI / URL…"
+        } else {
+            "Enrich from DOI / URL"
+        };
+
+        let body = column![
+            row![
+                column![
+                    text(format!("Edit citation @{}", ed.cite_key))
+                        .size(15.0)
+                        .color(rgba(p.ink)),
+                    text(truncate(&ed.url, 68))
+                        .size(11.0)
+                        .color(rgba(p.muted_ink)),
+                ]
+                .spacing(2),
+                space::horizontal(),
+                quiet_btn("Close", false, Message::CloseCitationEditor, p),
+            ]
+            .align_y(Alignment::Center),
+            hairline_h(p.border),
+            column![
+                field_label("Title"),
+                text_input("Article, paper, book, or page title", &ed.title)
+                    .id(Id::new("citation-editor-title"))
+                    .on_input(Message::EditorTitleChanged)
+                    .on_submit(Message::SaveCitationEditor)
+                    .size(12.5)
+                    .padding([7, 9])
+                    .style(move |_, status| text_input_style(status, p)),
+            ]
+            .spacing(4),
+            column![
+                field_label("Authors (separate multiple with ;)"),
+                text_input("Knuth, Donald E.; Plass, Michael F.", &ed.authors)
+                    .on_input(Message::EditorAuthorsChanged)
+                    .on_submit(Message::SaveCitationEditor)
+                    .size(12.5)
+                    .padding([7, 9])
+                    .style(move |_, status| text_input_style(status, p)),
+            ]
+            .spacing(4),
+            row![
+                column![
+                    field_label("Source type"),
+                    pick_list(
+                        kinds,
+                        Some(ed.entry_type),
+                        Message::EditorEntryTypeSelected,
+                    )
+                    .width(Length::Fill)
+                    .text_size(12.0)
+                    .padding([7, 9])
+                    .style(move |_, status| pick_list_style(status, p))
+                    .menu_style(move |_| pick_list_menu_style(p)),
+                ]
+                .spacing(4)
+                .width(Length::FillPortion(5)),
+                column![
+                    field_label("Published date"),
+                    text_input("YYYY-MM-DD", &ed.date)
+                        .on_input(Message::EditorDateChanged)
+                        .on_submit(Message::SaveCitationEditor)
+                        .size(12.0)
+                        .padding([7, 9])
+                        .style(move |_, status| text_input_style(status, p)),
+                ]
+                .spacing(4)
+                .width(Length::FillPortion(4)),
+                column![
+                    field_label("Accessed date"),
+                    text_input("YYYY-MM-DD", &ed.accessed_at)
+                        .on_input(Message::EditorAccessedChanged)
+                        .on_submit(Message::SaveCitationEditor)
+                        .size(12.0)
+                        .padding([7, 9])
+                        .style(move |_, status| text_input_style(status, p)),
+                ]
+                .spacing(4)
+                .width(Length::FillPortion(4)),
+            ]
+            .spacing(8),
+            row![
+                column![
+                    field_label("Journal / Proceedings / Book"),
+                    text_input("Container title (optional)", &ed.container_title)
+                        .on_input(Message::EditorContainerChanged)
+                        .on_submit(Message::SaveCitationEditor)
+                        .size(12.0)
+                        .padding([7, 9])
+                        .style(move |_, status| text_input_style(status, p)),
+                ]
+                .spacing(4)
+                .width(Length::FillPortion(6)),
+                column![
+                    field_label("Publisher / Site"),
+                    text_input("Publisher or site name", &ed.publisher)
+                        .on_input(Message::EditorPublisherChanged)
+                        .on_submit(Message::SaveCitationEditor)
+                        .size(12.0)
+                        .padding([7, 9])
+                        .style(move |_, status| text_input_style(status, p)),
+                ]
+                .spacing(4)
+                .width(Length::FillPortion(5)),
+            ]
+            .spacing(8),
+            row![
+                column![
+                    field_label("Volume"),
+                    text_input("42", &ed.volume)
+                        .on_input(Message::EditorVolumeChanged)
+                        .on_submit(Message::SaveCitationEditor)
+                        .size(12.0)
+                        .padding([7, 9])
+                        .style(move |_, status| text_input_style(status, p)),
+                ]
+                .spacing(4)
+                .width(Length::FillPortion(2)),
+                column![
+                    field_label("Issue"),
+                    text_input("3", &ed.issue)
+                        .on_input(Message::EditorIssueChanged)
+                        .on_submit(Message::SaveCitationEditor)
+                        .size(12.0)
+                        .padding([7, 9])
+                        .style(move |_, status| text_input_style(status, p)),
+                ]
+                .spacing(4)
+                .width(Length::FillPortion(2)),
+                column![
+                    field_label("Pages"),
+                    text_input("112-128", &ed.pages)
+                        .on_input(Message::EditorPagesChanged)
+                        .on_submit(Message::SaveCitationEditor)
+                        .size(12.0)
+                        .padding([7, 9])
+                        .style(move |_, status| text_input_style(status, p)),
+                ]
+                .spacing(4)
+                .width(Length::FillPortion(3)),
+                column![
+                    field_label("DOI"),
+                    text_input("10.1145/...", &ed.doi)
+                        .on_input(Message::EditorDoiChanged)
+                        .on_submit(Message::SaveCitationEditor)
+                        .size(12.0)
+                        .padding([7, 9])
+                        .style(move |_, status| text_input_style(status, p)),
+                ]
+                .spacing(4)
+                .width(Length::FillPortion(5)),
+            ]
+            .spacing(8),
+            hairline_h(p.border),
+            row![
+                quiet_btn(enrich_label, ed.enriching, Message::EnrichFromEditor, p),
+                space::horizontal(),
+                quiet_btn("Cancel", false, Message::CloseCitationEditor, p),
+                action_btn("Save changes", Message::SaveCitationEditor, p),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(10);
+
+        let card = container(body)
+            .width(Length::Fixed(580.0))
+            .padding(20)
+            .style(move |_| elevated_popover_style(p));
+
+        let backdrop = mouse_area(
+            container(space::horizontal())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(|_| container::Style {
+                    background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.24))),
+                    ..container::Style::default()
+                }),
+        )
+        .on_press(Message::CloseCitationEditor);
+
+        let centered = container(opaque(card))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill);
+
+        stack![backdrop, centered].into()
+    }
+
+    fn view_citation_hover_card<'a>(
+        &'a self,
+        doc_id: DocId,
+        cit: &'a VisibleCitationRect,
+        card_w: f32,
+    ) -> Element<'a, Message> {
+        let p = self.theme.palette();
+        let snap = self.search_index.load();
+        let open_doc = self.documents.get(&doc_id);
+
+        let mut card_col = column![].spacing(8);
+        for (i, key) in cit.keys.iter().enumerate() {
+            if i > 0 {
+                card_col = card_col.push(hairline_h(p.border));
+            }
+            let record = snap.get_by_key(key);
+            let bib_text = open_doc
+                .and_then(|d| d.formatted.entries.iter().find(|e| e.cite_key == *key))
+                .map(|e| e.formatted_text.clone())
+                .or_else(|| {
+                    record.map(|r| {
+                        let mut parts = Vec::new();
+                        if !r.authors.is_empty() {
+                            parts.push(r.authors.join("; "));
+                        }
+                        parts.push(r.title.clone());
+                        if let Some(ref ct) = r.container_title {
+                            parts.push(ct.clone());
+                        }
+                        if let Some(ref d) = r.date {
+                            parts.push(d.clone());
+                        }
+                        parts.push(r.url.clone());
+                        parts.join(". ")
+                    })
+                })
+                .unwrap_or_else(|| format!("Citation @{key} (not yet in library)"));
+
+            let domain = record.map(BookmarkCitation::domain).unwrap_or_default();
+            let kind_label = record
+                .map(|r| r.entry_type.display_name())
+                .unwrap_or("Citation");
+            let eyebrow_right = record
+                .and_then(|r| r.doi.as_deref())
+                .map(|d| format!("DOI {d}"))
+                .unwrap_or_else(|| truncate(&domain, 34));
+
+            let mut eyebrow = row![].spacing(6).align_y(Alignment::Center);
+            if !domain.is_empty() {
+                eyebrow = eyebrow.push(self.view_domain_icon(&domain));
+            }
+            let kind_pill = container(text(kind_label).size(10.0).color(rgba(p.accent)))
+                .padding([2, 6])
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(rgba(p.selection))),
+                    border: Border {
+                        radius: 8.0.into(),
+                        ..Border::default()
+                    },
+                    ..container::Style::default()
+                });
+            eyebrow = eyebrow
+                .push(kind_pill)
+                .push(text(eyebrow_right).size(10.5).color(rgba(p.muted_ink)));
+
+            let mut footer = row![
+                text(format!("@{key}")).size(10.5).color(rgba(p.accent)),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center);
+
+            if let Some(r) = record
+                && !r.accessed_at.is_empty()
+            {
+                footer = footer.push(
+                    text(format!("· Accessed {}", r.accessed_at))
+                        .size(10.5)
+                        .color(rgba(p.muted_ink)),
+                );
+            }
+            footer = footer.push(space::horizontal());
+            if record.is_some() {
+                footer = footer
+                    .push(quiet_btn(
+                        "Enrich",
+                        false,
+                        Message::TriggerEnrich(key.clone()),
+                        p,
+                    ))
+                    .push(quiet_btn(
+                        "Edit",
+                        false,
+                        Message::OpenCitationEditor(key.clone()),
+                        p,
+                    ));
+            }
+
+            card_col = card_col.push(
+                column![
+                    eyebrow,
+                    text(bib_text).size(12.5).color(rgba(p.ink)),
+                    footer,
+                ]
+                .spacing(6),
+            );
+        }
+
+        container(opaque(card_col))
+            .width(Length::Fixed(card_w))
+            .padding(12)
+            .style(move |_| elevated_popover_style(p))
+            .into()
     }
 
     fn view_pane_node<'a>(&'a self, node: &'a PaneNode) -> Element<'a, Message> {
@@ -3721,6 +4473,29 @@ impl FolioApp {
                     layers = layers.push(pin(insert_bar).x(br.x).y(bar_y));
                 }
             }
+        }
+
+        // Wikipedia-style floating hover preview card when hovering over an inline citation.
+        if !is_dragging
+            && !self.settings_open
+            && self.editing_citation.is_none()
+            && self.kill_ring_picker.is_none()
+            && self.autocomplete.is_none()
+            && self.insert_picker.is_none()
+            && self.block_menu.is_none()
+            && self.context_menu.is_none()
+            && let Some((cp, ref cit)) = self.hovered_citation
+            && cp == pane_id
+            && let Some(active_entry) = active_entry
+        {
+            let (vp_w, vp_h) = active_tab_arc
+                .and_then(|arc| arc.lock().ok())
+                .map_or((1200.0, 800.0), |t| {
+                    (t.last_viewport_width, t.last_viewport_height)
+                });
+            let (cx, cy, card_w, _card_h) = citation_popup_rect(cit, vp_w, vp_h);
+            let card = self.view_citation_hover_card(active_entry.doc_id, cit, card_w);
+            layers = layers.push(pin(card).x(cx).y(cy));
         }
 
         // Anchor the floating `[@` citation autocomplete popup beside the caret in this pane.
@@ -4293,46 +5068,6 @@ impl FolioApp {
         ]
         .spacing(8);
 
-        if let Some(ref ed) = self.editing_citation {
-            let editor = container(
-                column![
-                    text(format!("Edit @{}", ed.cite_key))
-                        .size(12.5)
-                        .color(rgba(p.accent)),
-                    text_input("Title", &ed.title)
-                        .on_input(Message::EditorTitleChanged)
-                        .size(12.0)
-                        .padding(6),
-                    text_input("Authors (Last, First; ...)", &ed.authors)
-                        .on_input(Message::EditorAuthorsChanged)
-                        .size(12.0)
-                        .padding(6),
-                    text_input("Date (YYYY-MM-DD)", &ed.date)
-                        .on_input(Message::EditorDateChanged)
-                        .size(12.0)
-                        .padding(6),
-                    text_input("Publisher / Journal", &ed.publisher)
-                        .on_input(Message::EditorPublisherChanged)
-                        .size(12.0)
-                        .padding(6),
-                    text_input("DOI", &ed.doi)
-                        .on_input(Message::EditorDoiChanged)
-                        .size(12.0)
-                        .padding(6),
-                    row![
-                        segment_btn("Save", true, Message::SaveCitationEditor, p),
-                        segment_btn("Cancel", false, Message::CloseCitationEditor, p),
-                    ]
-                    .spacing(6),
-                ]
-                .spacing(6),
-            )
-            .padding(10)
-            .style(move |_| flat_surface(p.paper));
-            col = col.push(editor);
-            col = col.push(hairline_h(p.border));
-        }
-
         if doc.citations.is_empty() {
             col = col.push(
                 text("No citations in this document yet. Type [@ anywhere in the editor to search and insert from your bookmarks.")
@@ -4393,18 +5128,7 @@ impl FolioApp {
         let p = self.theme.palette();
         let snap = self.search_index.load();
         let total_synced = snap.len();
-
-        let hits = snap.search_filtered(
-            &self.bookmarks_query,
-            self.library_filter,
-            (self.bookmarks_page + 1) * BOOKMARKS_PAGE_SIZE,
-        );
-        let start = self.bookmarks_page * BOOKMARKS_PAGE_SIZE;
-        let page_hits: Vec<SearchHit> = hits
-            .into_iter()
-            .skip(start)
-            .take(BOOKMARKS_PAGE_SIZE)
-            .collect();
+        let page_hits = self.bookmarks_page_hits.clone();
 
         let count = page_hits.len();
         let mut list = column![].spacing(2);

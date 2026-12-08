@@ -1,7 +1,362 @@
-//! On-first-cite web metadata enrichment (HTML meta/OpenGraph/Dublin Core/Highwire + CrossRef).
+//! On-first-cite scholarly and web metadata enrichment (DOI / Crossref / DataCite CSL-JSON
+//! plus HTML Highwire `citation_*`, OpenGraph, and Dublin Core).
 
-use crate::model::{CiteError, MetadataUpdate};
+use crate::model::{CitationKind, CiteError, MetadataUpdate};
+use serde_json::Value;
 use std::time::Duration;
+
+/// Extracts a normalized DOI (`10.xxxx/...`) from a DOI string, `doi.org` link, publisher URL
+/// (such as `dl.acm.org/doi/...`, `link.springer.com/article/...`, Wiley, IEEE, Taylor & Francis),
+/// or `arxiv.org` paper URL (`10.48550/arXiv.<id>`).
+pub fn extract_doi_from_url(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // 1. Bare DOI or `doi:` URN.
+    let stripped_prefix = trimmed
+        .strip_prefix("doi:")
+        .or_else(|| trimmed.strip_prefix("DOI:"))
+        .unwrap_or(trimmed)
+        .trim();
+    if stripped_prefix.starts_with("10.") && !stripped_prefix.contains("://") {
+        return sanitize_doi(stripped_prefix);
+    }
+
+    // 2. Parse as URL when scheme is present.
+    let parsed = url::Url::parse(trimmed).ok()?;
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    let decoded_path = percent_decode(parsed.path());
+
+    // 2a. Explicit `doi=` query parameter.
+    for (k, v) in parsed.query_pairs() {
+        if k.eq_ignore_ascii_case("doi")
+            && let Some(doi) = sanitize_doi(&v)
+        {
+            return Some(doi);
+        }
+    }
+
+    // 2b. arXiv URLs (`arxiv.org/abs/2301.12345v2` -> `10.48550/arXiv.2301.12345`).
+    if host == "arxiv.org" || host.ends_with(".arxiv.org") {
+        for prefix in ["/abs/", "/pdf/", "/html/"] {
+            if let Some(rest) = decoded_path.strip_prefix(prefix) {
+                let id_raw = rest
+                    .trim_end_matches(".pdf")
+                    .trim_matches('/');
+                let id = strip_arxiv_version(id_raw);
+                if looks_like_arxiv_id(id) {
+                    return Some(format!("10.48550/arXiv.{id}"));
+                }
+            }
+        }
+    }
+
+    // 2c. Direct `doi.org` / `dx.doi.org` resolver.
+    if host == "doi.org" || host == "dx.doi.org" || host == "www.doi.org" {
+        let candidate = decoded_path.trim_start_matches('/');
+        if let Some(doi) = sanitize_doi(candidate) {
+            return Some(doi);
+        }
+    }
+
+    // 2d. Common publisher path patterns containing `/10.<registrant>/<suffix>`.
+    // Covers `dl.acm.org/doi/10.1145/...`, `dl.acm.org/doi/abs/10.1145/...`,
+    // `dl.acm.org/doi/pdf/10.1145/...`, `link.springer.com/article/10.1007/...`,
+    // `onlinelibrary.wiley.com/doi/full/10.1002/...`, `tandfonline.com/doi/full/10.1080/...`,
+    // `journals.sagepub.com/doi/10.1177/...`, `pubs.acs.org/doi/10.1021/...`, etc.
+    if let Some(pos) = find_doi_in_path(&decoded_path) {
+        let slice = &decoded_path[pos..];
+        if let Some(doi) = sanitize_doi(slice) {
+            return Some(doi);
+        }
+    }
+
+    None
+}
+
+fn find_doi_in_path(path: &str) -> Option<usize> {
+    let bytes = path.as_bytes();
+    let mut i = 0usize;
+    while i + 8 < bytes.len() {
+        if bytes[i] == b'1'
+            && bytes[i + 1] == b'0'
+            && bytes[i + 2] == b'.'
+            && (i == 0 || bytes[i - 1] == b'/' || bytes[i - 1] == b':')
+        {
+            let mut j = i + 3;
+            let mut digits = 0usize;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                digits += 1;
+                j += 1;
+            }
+            // Allow registrant sub-suffixes like `10.1002.1/...`
+            if digits >= 4 && j < bytes.len() && (bytes[j] == b'/' || bytes[j] == b'.') {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn sanitize_doi(raw: &str) -> Option<String> {
+    let decoded = percent_decode(raw.trim());
+    let mut s = decoded
+        .trim()
+        .trim_start_matches("https://doi.org/")
+        .trim_start_matches("http://doi.org/")
+        .trim_start_matches("https://dx.doi.org/")
+        .trim_start_matches("http://dx.doi.org/")
+        .trim_start_matches("doi:")
+        .trim_start_matches("DOI:")
+        .trim();
+
+    if let Some((before_q, _)) = s.split_once('?') {
+        s = before_q;
+    }
+    if let Some((before_h, _)) = s.split_once('#') {
+        s = before_h;
+    }
+
+    // Strip common trailing publisher rendition segments such as `/full`, `/pdf`, `/abstract`.
+    for tail in [
+        "/full",
+        "/fulltext",
+        "/fullHtml",
+        "/pdf",
+        "/epdf",
+        "/abstract",
+        "/meta",
+        "/references",
+        ".pdf",
+    ] {
+        if s.len() > tail.len() && s[s.len() - tail.len()..].eq_ignore_ascii_case(tail) {
+            s = &s[..s.len() - tail.len()];
+        }
+    }
+
+    s = s.trim_end_matches(['.', ',', ';', '/']);
+    let (prefix, suffix) = s.split_once('/')?;
+    if !prefix.starts_with("10.") || suffix.trim().is_empty() {
+        return None;
+    }
+    let reg = &prefix[3..];
+    let reg_digits = reg.bytes().take_while(u8::is_ascii_digit).count();
+    if reg_digits < 4 {
+        return None;
+    }
+    Some(s.to_owned())
+}
+
+fn strip_arxiv_version(id: &str) -> &str {
+    if let Some(pos) = id.rfind('v') {
+        let after = &id[pos + 1..];
+        if !after.is_empty() && after.bytes().all(|b| b.is_ascii_digit()) {
+            return &id[..pos];
+        }
+    }
+    id
+}
+
+fn looks_like_arxiv_id(id: &str) -> bool {
+    // Modern arXiv IDs look like `2301.12345` or `1706.03762`.
+    let Some((left, right)) = id.split_once('.') else {
+        return false;
+    };
+    left.len() == 4
+        && left.bytes().all(|b| b.is_ascii_digit())
+        && (4..=5).contains(&right.len())
+        && right.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| s.to_owned())
+}
+
+fn percent_encode_doi(doi: &str) -> String {
+    let mut out = String::with_capacity(doi.len() + 8);
+    for b in doi.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Parses a Crossref REST API `/works/<doi>` JSON response into a scholarly `MetadataUpdate`.
+pub fn parse_crossref_json(json: &str) -> Result<MetadataUpdate, CiteError> {
+    let root: Value = serde_json::from_str(json)
+        .map_err(|e| CiteError::Format(format!("invalid Crossref JSON: {e}")))?;
+    let work = root.get("message").unwrap_or(&root);
+    parse_work_object(work)
+}
+
+/// Parses a CSL-JSON work object (from DOI Content Negotiation `application/vnd.citationstyles.csl+json`)
+/// into a scholarly `MetadataUpdate`.
+pub fn parse_csl_json(json: &str) -> Result<MetadataUpdate, CiteError> {
+    let root: Value = serde_json::from_str(json)
+        .map_err(|e| CiteError::Format(format!("invalid CSL-JSON: {e}")))?;
+    parse_work_object(&root)
+}
+
+fn parse_work_object(work: &Value) -> Result<MetadataUpdate, CiteError> {
+    let title = first_string_or_array(work.get("title")).map(|s| strip_inline_markup(&s));
+    let container_title = first_string_or_array(work.get("container-title"))
+        .or_else(|| first_string_or_array(work.get("event").and_then(|e| e.get("name"))))
+        .map(|s| strip_inline_markup(&s));
+    let publisher = first_string_or_array(work.get("publisher")).map(|s| strip_inline_markup(&s));
+    let volume = scalar_string(work.get("volume"));
+    let issue = scalar_string(work.get("issue"));
+    let pages = scalar_string(work.get("page"));
+    let doi = first_string_or_array(work.get("DOI"))
+        .or_else(|| first_string_or_array(work.get("doi")))
+        .and_then(|d| sanitize_doi(&d));
+    let entry_type = first_string_or_array(work.get("type")).map(|t| CitationKind::from_type_str(&t));
+
+    let authors = extract_work_authors(work.get("author"))
+        .or_else(|| extract_work_authors(work.get("editor")));
+
+    let date = extract_date_parts(work.get("published-print"))
+        .or_else(|| extract_date_parts(work.get("published-online")))
+        .or_else(|| extract_date_parts(work.get("published")))
+        .or_else(|| extract_date_parts(work.get("issued")))
+        .or_else(|| extract_date_parts(work.get("created")));
+
+    Ok(MetadataUpdate {
+        title,
+        authors,
+        date,
+        publisher,
+        doi,
+        entry_type,
+        container_title,
+        volume,
+        issue,
+        pages,
+        accessed_at: None,
+        enriched: Some(true),
+    })
+}
+
+fn first_string_or_array(val: Option<&Value>) -> Option<String> {
+    let v = val?;
+    if let Some(s) = v.as_str() {
+        let t = s.trim();
+        return (!t.is_empty()).then(|| t.to_owned());
+    }
+    if let Some(arr) = v.as_array() {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                let t = s.trim();
+                if !t.is_empty() {
+                    return Some(t.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn scalar_string(val: Option<&Value>) -> Option<String> {
+    let v = val?;
+    if let Some(s) = v.as_str() {
+        let t = s.trim();
+        return (!t.is_empty()).then(|| t.to_owned());
+    }
+    if let Some(n) = v.as_i64() {
+        return Some(n.to_string());
+    }
+    None
+}
+
+fn extract_work_authors(val: Option<&Value>) -> Option<Vec<String>> {
+    let arr = val?.as_array()?;
+    let mut out = Vec::new();
+    for item in arr {
+        let family = item
+            .get("family")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let given = item
+            .get("given")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let literal = item
+            .get("literal")
+            .or_else(|| item.get("name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let formatted = match (family, given, literal) {
+            (Some(f), Some(g), _) => Some(format!("{f}, {g}")),
+            (Some(f), None, _) => Some(f.to_owned()),
+            (None, _, Some(l)) => Some(l.to_owned()),
+            _ => None,
+        };
+        if let Some(name) = formatted
+            && !out.contains(&name)
+        {
+            out.push(name);
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn extract_date_parts(val: Option<&Value>) -> Option<String> {
+    let v = val?;
+    let parts = v.get("date-parts")?.as_array()?.first()?.as_array()?;
+    let year = parts.first()?.as_i64()?;
+    if !(1000..=2999).contains(&year) {
+        return None;
+    }
+    let month = parts.get(1).and_then(Value::as_i64).filter(|m| (1..=12).contains(m));
+    let day = parts.get(2).and_then(Value::as_i64).filter(|d| (1..=31).contains(d));
+    Some(match (month, day) {
+        (Some(m), Some(d)) => format!("{year:04}-{m:02}-{d:02}"),
+        (Some(m), None) => format!("{year:04}-{m:02}"),
+        _ => format!("{year:04}"),
+    })
+}
+
+fn strip_inline_markup(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_tag = false;
+    for ch in s.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    decode_html_entities(&out)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
 
 /// Extracts citation metadata from an HTML document (Highwire `citation_*`, OpenGraph,
 /// Dublin Core, standard `author`, and `<title>`).
@@ -53,16 +408,46 @@ pub fn parse_html_metadata(_url: &str, html: &str) -> MetadataUpdate {
     ])
     .map(|d| normalize_iso_date(&d));
 
+    let journal_title = first_of(&["citation_journal_title", "prism.publicationname"]);
+    let conference_title = first_of(&["citation_conference_title"]);
+    let book_title = first_of(&["citation_inbook_title", "citation_book_title"]);
+    let container_title = journal_title
+        .clone()
+        .or_else(|| conference_title.clone())
+        .or_else(|| book_title.clone());
+
     let publisher = first_of(&[
-        "citation_journal_title",
         "citation_publisher",
-        "og:site_name",
         "dc.publisher",
+        "og:site_name",
         "publisher",
-    ]);
+    ])
+    .or_else(|| container_title.clone());
+
+    let volume = first_of(&["citation_volume", "prism.volume"]);
+    let issue = first_of(&["citation_issue", "prism.number"]);
+    let first_page = first_of(&["citation_firstpage", "prism.startingpage"]);
+    let last_page = first_of(&["citation_lastpage", "prism.endingpage"]);
+    let pages = match (first_page, last_page) {
+        (Some(f), Some(l)) if f != l => Some(format!("{f}-{l}")),
+        (Some(f), _) => Some(f),
+        _ => None,
+    };
 
     let doi = first_of(&["citation_doi", "dc.identifier.doi", "prism.doi"])
-        .map(|d| d.trim_start_matches("https://doi.org/").trim_start_matches("doi:").to_owned());
+        .and_then(|d| sanitize_doi(&d));
+
+    let entry_type = if conference_title.is_some() {
+        Some(CitationKind::ConferencePaper)
+    } else if journal_title.is_some() {
+        Some(CitationKind::JournalArticle)
+    } else if book_title.is_some() {
+        Some(CitationKind::BookChapter)
+    } else if doi.is_some() {
+        Some(CitationKind::JournalArticle)
+    } else {
+        None
+    };
 
     MetadataUpdate {
         title,
@@ -70,16 +455,91 @@ pub fn parse_html_metadata(_url: &str, html: &str) -> MetadataUpdate {
         date,
         publisher,
         doi,
+        entry_type,
+        container_title,
+        volume,
+        issue,
+        pages,
+        accessed_at: None,
         enriched: Some(true),
     }
 }
 
-/// Fetches a bookmark URL asynchronously and parses its metadata, falling back cleanly when
-/// offline or unreachable.
-pub async fn fetch_url_metadata(
+/// Queries Crossref REST API for `doi`, falling back to DOI Content Negotiation (`csl+json`)
+/// for DataCite/arXiv/Zenodo DOIs.
+pub async fn fetch_doi_metadata(
+    client: &reqwest::Client,
+    doi: &str,
+) -> Result<MetadataUpdate, CiteError> {
+    let clean_doi = sanitize_doi(doi)
+        .ok_or_else(|| CiteError::Format(format!("invalid DOI: {doi}")))?;
+    let encoded = percent_encode_doi(&clean_doi);
+
+    // 1. Crossref REST API (fast, open, authoritative for ACM/IEEE/Springer/Elsevier/Wiley/etc.).
+    let crossref_url = format!("https://api.crossref.org/works/{encoded}");
+    if let Ok(resp) = client
+        .get(&crossref_url)
+        .timeout(Duration::from_secs(8))
+        .header("User-Agent", "Folio/0.1 (Academic Markdown Writer; mailto:folio@local)")
+        .header("Accept", "application/json")
+        .send()
+        .await
+        && resp.status().is_success()
+        && let Ok(body) = resp.text().await
+        && let Ok(mut meta) = parse_crossref_json(&body)
+    {
+        if meta.doi.is_none() {
+            meta.doi = Some(clean_doi);
+        }
+        return Ok(meta);
+    }
+
+    // 2. Fallback: DOI Content Negotiation (works across Crossref, DataCite, arXiv, Zenodo).
+    let doi_url = format!("https://doi.org/{encoded}");
+    let resp = client
+        .get(&doi_url)
+        .timeout(Duration::from_secs(8))
+        .header("User-Agent", "Folio/0.1 (Academic Markdown Writer)")
+        .header("Accept", "application/vnd.citationstyles.csl+json")
+        .send()
+        .await
+        .map_err(|e| CiteError::Http(e.to_string()))?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(CiteError::Http(format!("DOI lookup HTTP {status} for {clean_doi}")));
+    }
+
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| CiteError::Http(e.to_string()))?;
+    let mut meta = parse_csl_json(&body)?;
+    if meta.doi.is_none() {
+        meta.doi = Some(clean_doi);
+    }
+    Ok(meta)
+}
+
+/// Fetches scholarly or web metadata for a citation using an explicit DOI (when provided),
+/// a DOI extracted from `url` (such as `doi.org`, `dl.acm.org`, `link.springer.com`, `arxiv.org`),
+/// or HTML `<head>` parsing (automatically chaining DOI lookup if HTML reveals `citation_doi`).
+pub async fn fetch_citation_metadata(
     client: &reqwest::Client,
     url: &str,
+    existing_doi: Option<&str>,
 ) -> Result<MetadataUpdate, CiteError> {
+    // 1. Direct DOI resolution first (avoids Cloudflare 403s on dl.acm.org / Wiley / Elsevier).
+    let direct_doi = existing_doi
+        .and_then(sanitize_doi)
+        .or_else(|| extract_doi_from_url(url));
+    if let Some(ref doi) = direct_doi
+        && let Ok(meta) = fetch_doi_metadata(client, doi).await
+    {
+        return Ok(meta);
+    }
+
+    // 2. Fetch HTML `<head>` (first 128 KB) for standard web pages and non-DOI URLs.
     let resp = client
         .get(url)
         .timeout(Duration::from_secs(6))
@@ -98,9 +558,46 @@ pub async fn fetch_url_metadata(
         .await
         .map_err(|e| CiteError::Http(e.to_string()))?;
 
-    // Only inspect the `<head>` (first 128 KB) to keep parsing instant on large pages.
-    let head_slice = &body[..body.len().min(131_072)];
-    Ok(parse_html_metadata(url, head_slice))
+    let mut cut = body.len().min(131_072);
+    while cut > 0 && !body.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let html_meta = parse_html_metadata(url, &body[..cut]);
+
+    // 3. If the HTML page advertised a `citation_doi`, upgrade via Crossref/DOI lookup.
+    if let Some(ref discovered_doi) = html_meta.doi
+        && let Ok(doi_meta) = fetch_doi_metadata(client, discovered_doi).await
+    {
+        return Ok(merge_metadata(html_meta, doi_meta));
+    }
+
+    Ok(html_meta)
+}
+
+/// Fetches a bookmark URL asynchronously and parses its metadata, falling back cleanly when
+/// offline or unreachable.
+pub async fn fetch_url_metadata(
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<MetadataUpdate, CiteError> {
+    fetch_citation_metadata(client, url, None).await
+}
+
+fn merge_metadata(base: MetadataUpdate, preferred: MetadataUpdate) -> MetadataUpdate {
+    MetadataUpdate {
+        title: preferred.title.or(base.title),
+        authors: preferred.authors.or(base.authors),
+        date: preferred.date.or(base.date),
+        publisher: preferred.publisher.or(base.publisher),
+        doi: preferred.doi.or(base.doi),
+        entry_type: preferred.entry_type.or(base.entry_type),
+        container_title: preferred.container_title.or(base.container_title),
+        volume: preferred.volume.or(base.volume),
+        issue: preferred.issue.or(base.issue),
+        pages: preferred.pages.or(base.pages),
+        accessed_at: preferred.accessed_at.or(base.accessed_at),
+        enriched: Some(true),
+    }
 }
 
 fn extract_meta_tags(html: &str) -> Vec<(String, String)> {
@@ -162,7 +659,6 @@ fn extract_title_tag(html: &str) -> Option<String> {
 
 fn normalize_iso_date(raw: &str) -> String {
     let trimmed = raw.trim();
-    // Trim ISO timestamps like `2024-05-12T10:30:00Z` down to `2024-05-12`.
     if let Some((date_part, _)) = trimmed.split_once('T') {
         return date_part.replace('/', "-");
     }

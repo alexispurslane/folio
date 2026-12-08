@@ -51,6 +51,7 @@ fn builds_visible_viewport_frame_on_200000_word_document_without_shaping_offscre
         dragging_block: None,
         selected_blocks: BTreeSet::new(),
         image_dimensions: HashMap::new(),
+        labels_epoch: 0,
     };
 
     let t0 = Instant::now();
@@ -114,6 +115,7 @@ fn renders_gfm_tables_display_math_rules_citations_and_lcd_subpixel_quads() {
         dragging_block: None,
         selected_blocks: BTreeSet::new(),
         image_dimensions: HashMap::new(),
+        labels_epoch: 0,
     };
 
     let frame = build_document_frame(
@@ -126,10 +128,17 @@ fn renders_gfm_tables_display_math_rules_citations_and_lcd_subpixel_quads() {
         |_| Some("(Bringhurst 2004)".into()),
     );
 
-    // Expect LCD subpixel glyphs (`kind == 2`), visible block rects, and solid rects (`kind == 0`)
-    // for table borders, math fraction bar, drop indicator, caret, and IME underline.
+    // Expect LCD subpixel glyphs (`kind == 2`), visible block rects, visible inline citation rects
+    // (for Wikipedia-style hover cards), and solid rects (`kind == 0`).
     assert!(!frame.block_rects.is_empty(), "expected visible block rects for hover controls");
     assert_eq!(frame.block_rects[0].block_type, BlockType::Heading1);
+    assert_eq!(
+        frame.citation_rects.len(),
+        1,
+        "expected 1 inline citation hit rect for Wikipedia hover card"
+    );
+    assert_eq!(frame.citation_rects[0].keys, vec!["bringhurst2004"]);
+    assert!(frame.citation_rects[0].width > 30.0 && frame.citation_rects[0].height > 14.0);
     assert!(frame.quads.iter().any(|q| q.kind == 2), "expected LCD subpixel glyph quads");
     assert!(
         frame.rect_count >= 7,
@@ -164,6 +173,7 @@ fn selection_highlight_expands_continuously_through_spaces_and_across_blocks() {
         dragging_block: None,
         selected_blocks: BTreeSet::new(),
         image_dimensions: HashMap::new(),
+        labels_epoch: 0,
     };
 
     let palette = PaperTheme::PaperLight.palette();
@@ -247,6 +257,7 @@ fn caret_hidden_when_active_block_scrolls_off_screen() {
         dragging_block: None,
         selected_blocks: BTreeSet::new(),
         image_dimensions: HashMap::new(),
+        labels_epoch: 0,
     };
 
     let frame = build_document_frame(
@@ -300,6 +311,7 @@ fn editing_paragraph_keeps_lower_blocks_stable_without_vertical_bounce() {
         dragging_block: None,
         selected_blocks: BTreeSet::new(),
         image_dimensions: HashMap::new(),
+        labels_epoch: 0,
     };
 
     // Frame 1 converges initial heights.
@@ -357,6 +369,7 @@ fn selected_blocks_render_whole_block_highlights_and_hide_caret() {
         dragging_block: None,
         selected_blocks: BTreeSet::from([0, 2]),
         image_dimensions: HashMap::new(),
+        labels_epoch: 0,
     };
 
     let frame = build_document_frame(&mut doc, &session, &mut layout, None, &mut atlas, &params, |_| None);
@@ -411,6 +424,7 @@ fn image_block_emits_aspect_preserved_rect_even_when_focused() {
         dragging_block: None,
         selected_blocks: BTreeSet::new(),
         image_dimensions: dims,
+        labels_epoch: 0,
     };
 
     let frame = build_document_frame(&mut doc, &session, &mut layout, None, &mut atlas, &params, |_| None);
@@ -469,6 +483,7 @@ fn bibliography_entry_renders_with_hanging_indent_and_no_blinking_caret() {
         dragging_block: None,
         selected_blocks: BTreeSet::new(),
         image_dimensions: HashMap::new(),
+        labels_epoch: 0,
     };
 
     let frame = build_document_frame(&mut doc, &session, &mut layout, None, &mut atlas, &params, |_| None);

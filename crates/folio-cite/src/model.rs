@@ -105,6 +105,79 @@ pub struct RawHistoryEntry {
     pub visit_types: Vec<u8>,
 }
 
+/// Scholarly / web entry classification used by DOI enrichment, Hayagriva CSL, and exporters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CitationKind {
+    #[default]
+    Webpage,
+    JournalArticle,
+    ConferencePaper,
+    Book,
+    BookChapter,
+    Preprint,
+    Report,
+}
+
+impl CitationKind {
+    pub fn all() -> [Self; 7] {
+        [
+            Self::Webpage,
+            Self::JournalArticle,
+            Self::ConferencePaper,
+            Self::Book,
+            Self::BookChapter,
+            Self::Preprint,
+            Self::Report,
+        ]
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Webpage => "Website",
+            Self::JournalArticle => "Journal Article",
+            Self::ConferencePaper => "Conference Paper",
+            Self::Book => "Book",
+            Self::BookChapter => "Book Chapter",
+            Self::Preprint => "Preprint",
+            Self::Report => "Report",
+        }
+    }
+
+    pub fn as_db_str(self) -> &'static str {
+        match self {
+            Self::Webpage => "webpage",
+            Self::JournalArticle => "journal-article",
+            Self::ConferencePaper => "paper-conference",
+            Self::Book => "book",
+            Self::BookChapter => "book-chapter",
+            Self::Preprint => "preprint",
+            Self::Report => "report",
+        }
+    }
+
+    /// Parses stored DB strings as well as Crossref and CSL-JSON `type` identifiers.
+    pub fn from_type_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "journal-article" | "article-journal" | "article" => Self::JournalArticle,
+            "proceedings-article" | "paper-conference" | "inproceedings" | "conference-paper" => {
+                Self::ConferencePaper
+            }
+            "book" | "monograph" | "edited-book" | "reference-book" => Self::Book,
+            "book-chapter" | "chapter" | "book-section" | "incollection" => Self::BookChapter,
+            "posted-content" | "preprint" => Self::Preprint,
+            "report" | "techreport" | "standard" => Self::Report,
+            _ => Self::Webpage,
+        }
+    }
+}
+
+impl fmt::Display for CitationKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.display_name())
+    }
+}
+
 /// Authoritative stored citation or archived history entry backed by local SQLite.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BookmarkCitation {
@@ -118,6 +191,16 @@ pub struct BookmarkCitation {
     pub date: Option<String>,
     pub publisher: Option<String>,
     pub doi: Option<String>,
+    #[serde(default)]
+    pub entry_type: CitationKind,
+    #[serde(default)]
+    pub container_title: Option<String>,
+    #[serde(default)]
+    pub volume: Option<String>,
+    #[serde(default)]
+    pub issue: Option<String>,
+    #[serde(default)]
+    pub pages: Option<String>,
     pub accessed_at: String,
     pub enriched: bool,
     /// Document paths/names in Folio that cite this entry.
@@ -143,6 +226,51 @@ impl BookmarkCitation {
     pub fn domain(&self) -> String {
         crate::filter::normalize_domain(&self.url)
     }
+
+    /// Applies an enrichment or user-edit `MetadataUpdate` in place (mirrors `CitationStore::update_metadata`).
+    pub fn apply_patch(&mut self, patch: &MetadataUpdate) {
+        if let Some(ref title) = patch.title
+            && !title.trim().is_empty()
+        {
+            self.title = title.trim().to_owned();
+        }
+        if let Some(ref authors) = patch.authors {
+            self.authors = authors.clone();
+        }
+        if let Some(ref date) = patch.date {
+            self.date = (!date.trim().is_empty()).then(|| date.trim().to_owned());
+        }
+        if let Some(ref publisher) = patch.publisher {
+            self.publisher = (!publisher.trim().is_empty()).then(|| publisher.trim().to_owned());
+        }
+        if let Some(ref doi) = patch.doi {
+            self.doi = (!doi.trim().is_empty()).then(|| doi.trim().to_owned());
+        }
+        if let Some(entry_type) = patch.entry_type {
+            self.entry_type = entry_type;
+        }
+        if let Some(ref container_title) = patch.container_title {
+            self.container_title =
+                (!container_title.trim().is_empty()).then(|| container_title.trim().to_owned());
+        }
+        if let Some(ref volume) = patch.volume {
+            self.volume = (!volume.trim().is_empty()).then(|| volume.trim().to_owned());
+        }
+        if let Some(ref issue) = patch.issue {
+            self.issue = (!issue.trim().is_empty()).then(|| issue.trim().to_owned());
+        }
+        if let Some(ref pages) = patch.pages {
+            self.pages = (!pages.trim().is_empty()).then(|| pages.trim().to_owned());
+        }
+        if let Some(ref accessed_at) = patch.accessed_at
+            && !accessed_at.trim().is_empty()
+        {
+            self.accessed_at = accessed_at.trim().to_owned();
+        }
+        if let Some(enriched) = patch.enriched {
+            self.enriched = enriched;
+        }
+    }
 }
 
 /// Partial update written after on-first-cite enrichment or manual user edits.
@@ -153,6 +281,12 @@ pub struct MetadataUpdate {
     pub date: Option<String>,
     pub publisher: Option<String>,
     pub doi: Option<String>,
+    pub entry_type: Option<CitationKind>,
+    pub container_title: Option<String>,
+    pub volume: Option<String>,
+    pub issue: Option<String>,
+    pub pages: Option<String>,
+    pub accessed_at: Option<String>,
     pub enriched: Option<bool>,
 }
 

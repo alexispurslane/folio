@@ -10,7 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use tempfile::TempDir;
 
 /// Discovers local Firefox and Zen Browser profile directories containing `places.sqlite`
@@ -356,7 +356,7 @@ impl FirefoxSyncWatcher {
                     Vec<RawHistoryEntry>,
                     Vec<(String, Vec<u8>)>,
                 );
-                let read_all = |dirs: &[PathBuf]| -> PlacesSnapshot {
+                let read_places = |dirs: &[PathBuf], include_favicons: bool| -> PlacesSnapshot {
                     let mut all_bm = Vec::new();
                     let mut all_hist = Vec::new();
                     let mut all_favs = Vec::new();
@@ -368,18 +368,20 @@ impl FirefoxSyncWatcher {
                             all_bm.append(&mut bm);
                             all_hist.append(&mut hist);
                         }
-                        let fav_db = dir.join("favicons.sqlite");
-                        if fav_db.is_file()
-                            && let Ok(mut favs) = read_firefox_favicons_wal_safe(&fav_db)
-                        {
-                            all_favs.append(&mut favs);
+                        if include_favicons {
+                            let fav_db = dir.join("favicons.sqlite");
+                            if fav_db.is_file()
+                                && let Ok(mut favs) = read_firefox_favicons_wal_safe(&fav_db)
+                            {
+                                all_favs.append(&mut favs);
+                            }
                         }
                     }
                     (all_bm, all_hist, all_favs)
                 };
 
-                // Initial immediate read.
-                let (bm, hist, favs) = read_all(&profile_dirs);
+                // Initial immediate read on background startup.
+                let (bm, hist, favs) = read_places(&profile_dirs, true);
                 on_snapshot(bm, hist, favs);
 
                 let (fs_tx, fs_rx) = mpsc::channel::<notify::Result<Event>>();
@@ -395,35 +397,52 @@ impl FirefoxSyncWatcher {
                     }
                 }
 
-                let mut last_mtimes: HashMap<PathBuf, Option<SystemTime>> = profile_dirs
+                let mut last_places_mtimes: HashMap<PathBuf, Option<SystemTime>> = profile_dirs
                     .iter()
-                    .map(|d| (d.clone(), wal_mtime(d)))
+                    .map(|d| (d.clone(), wal_mtime(d, "places.sqlite")))
                     .collect();
+                let mut last_fav_mtimes: HashMap<PathBuf, Option<SystemTime>> = profile_dirs
+                    .iter()
+                    .map(|d| (d.clone(), wal_mtime(d, "favicons.sqlite")))
+                    .collect();
+                let mut last_sync = Instant::now();
+                let mut pending_places = false;
+                let mut pending_favs = false;
+                const RESYNC_COOLDOWN: Duration = Duration::from_secs(30);
 
                 loop {
                     if stop_rx.try_recv().is_ok() {
                         break;
                     }
-                    let mut dirty = false;
                     while let Ok(Ok(ev)) = fs_rx.try_recv() {
-                        if ev.paths.iter().any(|p| {
-                            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                                n.starts_with("places.sqlite") || n.starts_with("favicons.sqlite")
-                            })
-                        }) {
-                            dirty = true;
+                        for p in &ev.paths {
+                            if let Some(n) = p.file_name().and_then(|n| n.to_str()) {
+                                if n.starts_with("places.sqlite") {
+                                    pending_places = true;
+                                } else if n.starts_with("favicons.sqlite") {
+                                    pending_favs = true;
+                                }
+                            }
                         }
                     }
                     for dir in &profile_dirs {
-                        let cur = wal_mtime(dir);
-                        if last_mtimes.get(dir).copied().flatten() != cur {
-                            last_mtimes.insert(dir.clone(), cur);
-                            dirty = true;
+                        let cur_p = wal_mtime(dir, "places.sqlite");
+                        if last_places_mtimes.get(dir).copied().flatten() != cur_p {
+                            last_places_mtimes.insert(dir.clone(), cur_p);
+                            pending_places = true;
+                        }
+                        let cur_f = wal_mtime(dir, "favicons.sqlite");
+                        if last_fav_mtimes.get(dir).copied().flatten() != cur_f {
+                            last_fav_mtimes.insert(dir.clone(), cur_f);
+                            pending_favs = true;
                         }
                     }
-                    if dirty {
-                        let (bm, hist, favs) = read_all(&profile_dirs);
+                    if (pending_places || pending_favs) && last_sync.elapsed() >= RESYNC_COOLDOWN {
+                        let (bm, hist, favs) = read_places(&profile_dirs, pending_favs);
                         on_snapshot(bm, hist, favs);
+                        pending_places = false;
+                        pending_favs = false;
+                        last_sync = Instant::now();
                     }
                     thread::sleep(Duration::from_secs(2));
                 }
@@ -443,12 +462,12 @@ impl Drop for FirefoxSyncWatcher {
     }
 }
 
-fn wal_mtime(profile_dir: &Path) -> Option<SystemTime> {
-    let wal = profile_dir.join("places.sqlite-wal");
+fn wal_mtime(profile_dir: &Path, base_name: &str) -> Option<SystemTime> {
+    let wal = profile_dir.join(format!("{base_name}-wal"));
     if let Ok(meta) = fs::metadata(&wal) {
         return meta.modified().ok();
     }
-    fs::metadata(profile_dir.join("places.sqlite"))
+    fs::metadata(profile_dir.join(base_name))
         .ok()
         .and_then(|m| m.modified().ok())
 }

@@ -1,7 +1,7 @@
 //! Portable exporters for BibTeX, CSL-JSON, Hayagriva YAML, and self-contained HTML essays.
 
 use crate::csl::FormattedDocumentCitations;
-use crate::model::{BibliographyPlacement, BookmarkCitation};
+use crate::model::{BibliographyPlacement, BookmarkCitation, CitationKind};
 use folio_core::{BlockData, DocumentBuffer};
 use std::cell::Cell;
 
@@ -9,10 +9,19 @@ use std::cell::Cell;
 pub fn export_bibtex(citations: &[BookmarkCitation]) -> String {
     let mut out = String::new();
     for cite in citations {
-        let kind = if cite.doi.is_some() {
-            "article"
+        let effective = if cite.entry_type == CitationKind::Webpage && cite.doi.is_some() {
+            CitationKind::JournalArticle
         } else {
-            "online"
+            cite.entry_type
+        };
+        let kind = match effective {
+            CitationKind::JournalArticle => "article",
+            CitationKind::ConferencePaper => "inproceedings",
+            CitationKind::Book => "book",
+            CitationKind::BookChapter => "incollection",
+            CitationKind::Report => "techreport",
+            CitationKind::Preprint => "misc",
+            CitationKind::Webpage => "online",
         };
         out.push_str(&format!("@{kind}{{{},\n", cite.cite_key));
         out.push_str(&format!("  title = {{{}}},\n", escape_bibtex(&cite.title)));
@@ -22,8 +31,27 @@ pub fn export_bibtex(citations: &[BookmarkCitation]) -> String {
                 escape_bibtex(&cite.authors.join(" and "))
             ));
         }
+        if let Some(ref container) = cite.container_title {
+            let field = match effective {
+                CitationKind::ConferencePaper | CitationKind::BookChapter => "booktitle",
+                _ => "journal",
+            };
+            out.push_str(&format!(
+                "  {field} = {{{}}},\n",
+                escape_bibtex(container)
+            ));
+        }
         if let Some(ref date) = cite.date {
             out.push_str(&format!("  date = {{{}}},\n", escape_bibtex(date)));
+        }
+        if let Some(ref volume) = cite.volume {
+            out.push_str(&format!("  volume = {{{}}},\n", escape_bibtex(volume)));
+        }
+        if let Some(ref issue) = cite.issue {
+            out.push_str(&format!("  number = {{{}}},\n", escape_bibtex(issue)));
+        }
+        if let Some(ref pages) = cite.pages {
+            out.push_str(&format!("  pages = {{{}}},\n", escape_bibtex(pages)));
         }
         if let Some(ref publisher) = cite.publisher {
             out.push_str(&format!(
@@ -48,19 +76,35 @@ pub fn export_csl_json(citations: &[BookmarkCitation]) -> String {
         .map(|cite| {
             let mut obj = serde_json::Map::new();
             obj.insert("id".into(), serde_json::Value::String(cite.cite_key.clone()));
-            obj.insert(
-                "type".into(),
-                serde_json::Value::String(
-                    if cite.doi.is_some() {
-                        "article-journal"
-                    } else {
-                        "webpage"
-                    }
-                    .into(),
-                ),
-            );
+            let effective = if cite.entry_type == CitationKind::Webpage && cite.doi.is_some() {
+                CitationKind::JournalArticle
+            } else {
+                cite.entry_type
+            };
+            let csl_type = match effective {
+                CitationKind::JournalArticle => "article-journal",
+                CitationKind::ConferencePaper => "paper-conference",
+                CitationKind::Book => "book",
+                CitationKind::BookChapter => "chapter",
+                CitationKind::Report => "report",
+                CitationKind::Preprint => "article",
+                CitationKind::Webpage => "webpage",
+            };
+            obj.insert("type".into(), serde_json::Value::String(csl_type.into()));
             obj.insert("title".into(), serde_json::Value::String(cite.title.clone()));
             obj.insert("URL".into(), serde_json::Value::String(cite.url.clone()));
+            if let Some(ref container) = cite.container_title {
+                obj.insert("container-title".into(), container.clone().into());
+            }
+            if let Some(ref vol) = cite.volume {
+                obj.insert("volume".into(), vol.clone().into());
+            }
+            if let Some(ref issue) = cite.issue {
+                obj.insert("issue".into(), issue.clone().into());
+            }
+            if let Some(ref pages) = cite.pages {
+                obj.insert("page".into(), pages.clone().into());
+            }
             if !cite.authors.is_empty() {
                 let authors: Vec<serde_json::Value> = cite
                     .authors
@@ -107,7 +151,20 @@ pub fn export_csl_json(citations: &[BookmarkCitation]) -> String {
 pub fn export_hayagriva_yaml(citations: &[BookmarkCitation]) -> String {
     let mut out = String::new();
     for cite in citations {
-        let kind = if cite.doi.is_some() { "Article" } else { "Web" };
+        let effective = if cite.entry_type == CitationKind::Webpage && cite.doi.is_some() {
+            CitationKind::JournalArticle
+        } else {
+            cite.entry_type
+        };
+        let kind = match effective {
+            CitationKind::JournalArticle | CitationKind::ConferencePaper | CitationKind::Preprint => {
+                "Article"
+            }
+            CitationKind::Book => "Book",
+            CitationKind::BookChapter => "Chapter",
+            CitationKind::Report => "Report",
+            CitationKind::Webpage => "Web",
+        };
         out.push_str(&format!("{}:\n", cite.cite_key));
         out.push_str(&format!("  type: {kind}\n"));
         out.push_str(&format!("  title: \"{}\"\n", escape_yaml(&cite.title)));
@@ -122,7 +179,29 @@ pub fn export_hayagriva_yaml(citations: &[BookmarkCitation]) -> String {
         if let Some(ref date) = cite.date {
             out.push_str(&format!("  date: {date}\n"));
         }
-        if let Some(ref pub_name) = cite.publisher {
+        if let Some(ref pages) = cite.pages {
+            out.push_str(&format!("  page-range: \"{}\"\n", escape_yaml(pages)));
+        }
+        if let Some(ref container) = cite.container_title {
+            let parent_type = match effective {
+                CitationKind::ConferencePaper => "Proceedings",
+                CitationKind::BookChapter => "Book",
+                CitationKind::Preprint => "Repository",
+                _ => "Periodical",
+            };
+            out.push_str("  parent:\n");
+            out.push_str(&format!("    type: {parent_type}\n"));
+            out.push_str(&format!("    title: \"{}\"\n", escape_yaml(container)));
+            if let Some(ref vol) = cite.volume {
+                out.push_str(&format!("    volume: \"{}\"\n", escape_yaml(vol)));
+            }
+            if let Some(ref iss) = cite.issue {
+                out.push_str(&format!("    issue: \"{}\"\n", escape_yaml(iss)));
+            }
+            if let Some(ref pub_name) = cite.publisher {
+                out.push_str(&format!("    publisher: \"{}\"\n", escape_yaml(pub_name)));
+            }
+        } else if let Some(ref pub_name) = cite.publisher {
             out.push_str(&format!("  publisher: \"{}\"\n", escape_yaml(pub_name)));
         }
         out.push_str(&format!("  url:\n    value: \"{}\"\n    date: {}\n", escape_yaml(&cite.url), cite.accessed_at));

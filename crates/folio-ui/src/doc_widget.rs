@@ -6,11 +6,12 @@
 //! auto-scroll, and IME input on the hot path without rebuilding Iced's view tree per keystroke.
 
 use crate::render_list::{
-    DocumentFrameParams, FocusDimmingMode, VisibleBlockRect, VisibleImageRect, block_content_insets,
-    build_document_frame,
+    DocumentFrameParams, FocusDimmingMode, VisibleBlockRect, VisibleCitationRect, VisibleImageRect,
+    block_content_insets, build_document_frame, citation_popup_rect,
 };
 use crate::theme::PaperTheme;
 use crate::wgpu_doc::{DocumentPrimitive, SharedGlyphAtlas};
+use arc_swap::ArcSwap;
 use folio_core::{
     BlockData, CitationToken, CitationTrigger, CommandEffect, DocPos, DocumentBuffer,
     EditorCommand, EditorSession, Key, KeyOutcome, KeyPrefix, KeyStroke, KeymapDispatcher,
@@ -31,7 +32,7 @@ use iced::{Element, Event, Length, Rectangle, Size};
 use iced_wgpu::primitive::Renderer as PrimitiveRenderer;
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -49,6 +50,10 @@ pub enum DocumentSignal {
     HoverChanged {
         pane_id: u64,
         hovered: Option<VisibleBlockRect>,
+    },
+    CitationHoverChanged {
+        pane_id: u64,
+        hovered: Option<VisibleCitationRect>,
     },
     BlockDragMoved {
         pane_id: u64,
@@ -131,10 +136,12 @@ pub struct LiveTabModel {
     pub last_caret_rect: Rect,
     pub visible_blocks: Vec<VisibleBlockRect>,
     pub visible_images: Vec<VisibleImageRect>,
+    pub visible_citations: Vec<VisibleCitationRect>,
     pub images_layout_epoch: u64,
     pub last_drawn_scroll_y: f64,
     pub selected_blocks: BTreeSet<usize>,
     pub hovered_block: Option<usize>,
+    pub hovered_citation: Option<VisibleCitationRect>,
     drag_selection: Option<SelectionDragMode>,
     last_click_time: Option<Instant>,
     last_click_pos: (f32, f32),
@@ -166,10 +173,12 @@ impl LiveTabModel {
             },
             visible_blocks: Vec::new(),
             visible_images: Vec::new(),
+            visible_citations: Vec::new(),
             images_layout_epoch: 0,
             last_drawn_scroll_y: 0.0,
             selected_blocks: BTreeSet::new(),
             hovered_block: None,
+            hovered_citation: None,
             drag_selection: None,
             last_click_time: None,
             last_click_pos: (0.0, 0.0),
@@ -242,8 +251,9 @@ pub struct SharedRenderServices {
     pub layout: Mutex<ParagraphLayoutEngine>,
     pub math: Option<MathLayoutEngine>,
     pub atlas: SharedGlyphAtlas,
-    pub inline_citation_labels: Mutex<HashMap<String, String>>,
-    pub image_dimensions: Mutex<HashMap<String, (u32, u32)>>,
+    pub inline_citation_labels: ArcSwap<HashMap<String, String>>,
+    pub labels_epoch: AtomicU64,
+    pub image_dimensions: ArcSwap<HashMap<String, (u32, u32)>>,
     pub observed_scale: Arc<AtomicU32>,
 }
 
@@ -348,39 +358,54 @@ where
                     mouse::ScrollDelta::Lines { y, .. } => -f64::from(y) * 54.0,
                     mouse::ScrollDelta::Pixels { y, .. } => -f64::from(y),
                 };
-                let (hovered_after, needs_viewport_sync) = if let Ok(mut tab) = self.tab.lock() {
-                    let doc_arc = Arc::clone(&tab.doc);
-                    let mut sync_images = false;
-                    if let Ok(doc) = doc_arc.lock() {
-                        let old_scroll = tab.scroll_y;
-                        let max_scroll =
-                            (doc.total_height() - f64::from(bounds.height) + 200.0).max(0.0);
-                        tab.scroll_y = (tab.scroll_y + dy).clamp(0.0, max_scroll);
-                        let applied_dy = (tab.scroll_y - old_scroll) as f32;
-                        if applied_dy.abs() > 0.01 {
-                            for img in &mut tab.visible_images {
-                                img.y -= applied_dy;
+                let (hovered_after, cit_hovered_after, needs_viewport_sync) =
+                    if let Ok(mut tab) = self.tab.lock() {
+                        let doc_arc = Arc::clone(&tab.doc);
+                        let mut sync_images = false;
+                        if let Ok(doc) = doc_arc.lock() {
+                            let old_scroll = tab.scroll_y;
+                            let max_scroll =
+                                (doc.total_height() - f64::from(bounds.height) + 200.0).max(0.0);
+                            tab.scroll_y = (tab.scroll_y + dy).clamp(0.0, max_scroll);
+                            let applied_dy = (tab.scroll_y - old_scroll) as f32;
+                            if applied_dy.abs() > 0.01 {
+                                for img in &mut tab.visible_images {
+                                    img.y -= applied_dy;
+                                }
+                                for br in &mut tab.visible_blocks {
+                                    br.y -= applied_dy;
+                                    br.grip_y -= applied_dy;
+                                }
+                                for cit in &mut tab.visible_citations {
+                                    cit.y -= applied_dy;
+                                }
+                                let doc_top = (tab.scroll_y - 48.0).max(0.0);
+                                let vis =
+                                    doc.visible_blocks(doc_top, f64::from(bounds.height) + 180.0);
+                                let has_vis_image = vis.into_iter().any(|idx| {
+                                    matches!(doc.block(idx).data, BlockData::Image { .. })
+                                });
+                                sync_images = !tab.visible_images.is_empty() || has_vis_image;
                             }
-                            for br in &mut tab.visible_blocks {
-                                br.y -= applied_dy;
-                                br.grip_y -= applied_dy;
-                            }
-                            let doc_top = (tab.scroll_y - 48.0).max(0.0);
-                            let vis = doc.visible_blocks(doc_top, f64::from(bounds.height) + 180.0);
-                            let has_vis_image = vis.into_iter().any(|idx| {
-                                matches!(doc.block(idx).data, BlockData::Image { .. })
-                            });
-                            sync_images = !tab.visible_images.is_empty() || has_vis_image;
+                            shell.request_redraw();
+                            shell.capture_event();
                         }
-                        shell.request_redraw();
-                        shell.capture_event();
-                    }
-                    (tab.hovered_block.take(), sync_images)
-                } else {
-                    (None, false)
-                };
+                        (
+                            tab.hovered_block.take(),
+                            tab.hovered_citation.take(),
+                            sync_images,
+                        )
+                    } else {
+                        (None, None, false)
+                    };
                 if hovered_after.is_some() {
                     shell.publish((self.on_signal)(DocumentSignal::HoverChanged {
+                        pane_id: self.pane_id,
+                        hovered: None,
+                    }));
+                }
+                if cit_hovered_after.is_some() {
+                    shell.publish((self.on_signal)(DocumentSignal::CitationHoverChanged {
                         pane_id: self.pane_id,
                         hovered: None,
                     }));
@@ -423,9 +448,10 @@ where
                     return;
                 }
 
-                // Update hovered block only when pointer crosses into a different block.
+                // Update hovered block and inline citation only when crossing boundaries.
                 if let Some(pos) = cursor.position_in(bounds) {
                     let mut emit_change: Option<Option<VisibleBlockRect>> = None;
+                    let mut emit_cit_change: Option<Option<VisibleCitationRect>> = None;
                     if let Ok(mut tab) = self.tab.lock() {
                         // Sticky control apron: keep the currently hovered block active while
                         // the pointer is moving onto its left drag gripper OR its bottom `+` bar
@@ -467,9 +493,56 @@ where
                             tab.hovered_block = new_idx;
                             emit_change = Some(found);
                         }
+
+                        // Wikipedia-style inline citation hover card hit-testing with sticky
+                        // bridge apron so moving the pointer onto the card keeps it open.
+                        let direct_cit = tab
+                            .visible_citations
+                            .iter()
+                            .find(|c| {
+                                pos.x >= c.x - 2.0
+                                    && pos.x <= c.x + c.width + 2.0
+                                    && pos.y >= c.y - 2.0
+                                    && pos.y <= c.y + c.height + 2.0
+                            })
+                            .cloned();
+
+                        let next_cit = direct_cit.or_else(|| {
+                            tab.hovered_citation.as_ref().and_then(|cur| {
+                                let (cx, cy, cw, ch) =
+                                    citation_popup_rect(cur, bounds.width, bounds.height);
+                                let in_card = pos.x >= cx - 6.0
+                                    && pos.x <= cx + cw + 6.0
+                                    && pos.y >= cy - 10.0
+                                    && pos.y <= cy + ch + 10.0;
+                                let min_y = cy.min(cur.y);
+                                let max_y = (cy + ch).max(cur.y + cur.height);
+                                let in_bridge = pos.x >= cur.x.min(cx) - 4.0
+                                    && pos.x <= (cur.x + cur.width).max(cx + cw) + 4.0
+                                    && pos.y >= min_y - 4.0
+                                    && pos.y <= max_y + 4.0;
+                                (in_card || in_bridge).then(|| cur.clone())
+                            })
+                        });
+
+                        let cit_changed = match (&next_cit, &tab.hovered_citation) {
+                            (None, None) => false,
+                            (Some(a), Some(b)) => a.block_idx != b.block_idx || a.keys != b.keys,
+                            _ => true,
+                        };
+                        if cit_changed {
+                            tab.hovered_citation = next_cit.clone();
+                            emit_cit_change = Some(next_cit);
+                        }
                     }
                     if let Some(hovered) = emit_change {
                         shell.publish((self.on_signal)(DocumentSignal::HoverChanged {
+                            pane_id: self.pane_id,
+                            hovered,
+                        }));
+                    }
+                    if let Some(hovered) = emit_cit_change {
+                        shell.publish((self.on_signal)(DocumentSignal::CitationHoverChanged {
                             pane_id: self.pane_id,
                             hovered,
                         }));
@@ -482,6 +555,17 @@ where
                     if !self.is_focused || !self.accepts_keyboard {
                         shell.publish((self.on_signal)(DocumentSignal::Focused {
                             pane_id: self.pane_id,
+                        }));
+                    }
+                    let cleared_cit = self
+                        .tab
+                        .lock()
+                        .ok()
+                        .is_some_and(|mut t| t.hovered_citation.take().is_some());
+                    if cleared_cit {
+                        shell.publish((self.on_signal)(DocumentSignal::CitationHoverChanged {
+                            pane_id: self.pane_id,
+                            hovered: None,
                         }));
                     }
                     let cleared_blocks = self.handle_left_press(pos.x, pos.y, bounds.width);
@@ -582,8 +666,17 @@ where
                 text,
                 ..
             }) if self.accepts_keyboard => {
-                if let Ok(mut tab) = self.tab.lock() {
+                let cleared_cit = if let Ok(mut tab) = self.tab.lock() {
                     tab.current_modifiers = *modifiers;
+                    tab.hovered_citation.take().is_some()
+                } else {
+                    false
+                };
+                if cleared_cit {
+                    shell.publish((self.on_signal)(DocumentSignal::CitationHoverChanged {
+                        pane_id: self.pane_id,
+                        hovered: None,
+                    }));
                 }
                 if self.autocomplete_open {
                     match key {
@@ -676,18 +769,14 @@ where
         let Ok(mut atlas) = self.services.atlas.0.lock() else {
             return;
         };
-        let labels = self
-            .services
-            .inline_citation_labels
-            .lock()
-            .map(|m| m.clone())
-            .unwrap_or_default();
-        let image_dimensions = self
-            .services
-            .image_dimensions
-            .lock()
-            .map(|m| m.clone())
-            .unwrap_or_default();
+        let labels = self.services.inline_citation_labels.load();
+        let labels_epoch = self.services.labels_epoch.load(Ordering::Relaxed);
+        let img_dims_guard = self.services.image_dimensions.load();
+        let image_dimensions = if img_dims_guard.is_empty() {
+            HashMap::new()
+        } else {
+            (**img_dims_guard).clone()
+        };
 
         let scale_factor = f32::from_bits(self.services.observed_scale.load(Ordering::Relaxed))
             .clamp(0.5, 4.0);
@@ -707,6 +796,7 @@ where
             dragging_block: self.block_drag_active,
             selected_blocks: tab.selected_blocks.clone(),
             image_dimensions,
+            labels_epoch,
         };
 
         let prepared = build_document_frame(
@@ -725,6 +815,7 @@ where
         tab.canvas_origin_y = bounds.y;
         tab.last_caret_rect = prepared.caret_viewport_rect;
         tab.visible_blocks = prepared.block_rects;
+        tab.visible_citations = prepared.citation_rects;
         if tab.visible_images != prepared.image_rects {
             tab.visible_images = prepared.image_rects;
             tab.images_layout_epoch = tab.images_layout_epoch.wrapping_add(1);
@@ -764,12 +855,7 @@ impl<Message> DocumentWidget<Message> {
         let Ok(mut layout_engine) = self.services.layout.lock() else {
             return tab.session.cursor;
         };
-        let labels = self
-            .services
-            .inline_citation_labels
-            .lock()
-            .map(|m| m.clone())
-            .unwrap_or_default();
+        let labels = self.services.inline_citation_labels.load();
 
         // Prefer the exact rendered geometry from `tab.visible_blocks` so hit-testing on wrapped
         // lines 2, 3, 4+ always matches the pixels drawn on screen regardless of HiDPI scale.
@@ -1042,12 +1128,7 @@ impl<Message> DocumentWidget<Message> {
         let Ok(mut layout_engine) = self.services.layout.lock() else {
             return;
         };
-        let labels = self
-            .services
-            .inline_citation_labels
-            .lock()
-            .map(|m| m.clone())
-            .unwrap_or_default();
+        let labels = self.services.inline_citation_labels.load();
 
         if extend_selection {
             tab.session.ensure_shift_mark();

@@ -81,6 +81,36 @@ pub struct VisibleImageRect {
     pub height: f32,
 }
 
+/// Viewport geometry for one rendered inline citation span, used by Wikipedia-style hover cards.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VisibleCitationRect {
+    pub block_idx: usize,
+    pub keys: Vec<String>,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// Deterministic pane-local `(x, y, width, height)` geometry for the Wikipedia-style inline
+/// citation hover card so both pointer sticky-apron hit-testing and UI card pinning agree exactly.
+pub fn citation_popup_rect(
+    cit: &VisibleCitationRect,
+    pane_w: f32,
+    pane_h: f32,
+) -> (f32, f32, f32, f32) {
+    let card_w = 380.0_f32.min((pane_w - 32.0).max(220.0));
+    let est_h = (132.0 + (cit.keys.len().saturating_sub(1) as f32) * 68.0).min(280.0);
+    let x = cit.x.clamp(16.0, (pane_w - card_w - 16.0).max(16.0));
+    let place_above = cit.y >= est_h + 18.0 || cit.y + cit.height + est_h + 18.0 > pane_h;
+    let y = if place_above {
+        (cit.y - est_h - 8.0).max(12.0)
+    } else {
+        (cit.y + cit.height + 6.0).min((pane_h - est_h - 12.0).max(12.0))
+    };
+    (x, y, card_w, est_h)
+}
+
 /// Parameters controlling how one document viewport frame is rendered.
 #[derive(Debug, Clone)]
 pub struct DocumentFrameParams {
@@ -104,6 +134,9 @@ pub struct DocumentFrameParams {
     /// Natural `(width, height)` pixel dimensions for loaded image paths so Image blocks lay out
     /// at exact aspect ratio without raw-text fallback.
     pub image_dimensions: HashMap<String, (u32, u32)>,
+    /// Monotonic epoch incremented whenever resolved inline citation labels change, letting the
+    /// generation-keyed block render cache skip re-projection on unchanged scroll frames.
+    pub labels_epoch: u64,
 }
 
 /// Output of `build_document_frame`, ready to submit to `wgpu` and inspect in tests.
@@ -113,6 +146,7 @@ pub struct PreparedDocumentFrame {
     pub visible_blocks: Range<usize>,
     pub block_rects: Vec<VisibleBlockRect>,
     pub image_rects: Vec<VisibleImageRect>,
+    pub citation_rects: Vec<VisibleCitationRect>,
     pub caret_viewport_rect: Rect,
     pub target_scroll_y: f64,
     pub glyph_count: usize,
@@ -209,6 +243,7 @@ where
     let mut measured_updates: Vec<(usize, u64, f32)> = Vec::new();
     let mut block_rects: Vec<VisibleBlockRect> = Vec::with_capacity(visible_seed.len() + 4);
     let mut image_rects: Vec<VisibleImageRect> = Vec::new();
+    let mut citation_rects: Vec<VisibleCitationRect> = Vec::new();
     let target_scroll_y = effective_scroll;
 
     let dragging_multi = params
@@ -499,6 +534,7 @@ where
                 q_typo.measure_px = (measure - indent_x).max(160.0);
                 let h = render_prose_block(
                     data,
+                    block_arc.generation,
                     block_idx,
                     cursor_in_block,
                     margin_x + indent_x,
@@ -517,6 +553,7 @@ where
                     &mut quads,
                     &mut rect_count,
                     &mut glyph_count,
+                    &mut citation_rects,
                     &mut caret_viewport_rect,
                 );
                 let bar_h = (h - q_typo.font_size_px * 0.8).max(20.0);
@@ -553,6 +590,7 @@ where
                 );
                 render_prose_block(
                     data,
+                    block_arc.generation,
                     block_idx,
                     cursor_in_block,
                     margin_x + indent_x,
@@ -571,6 +609,7 @@ where
                     &mut quads,
                     &mut rect_count,
                     &mut glyph_count,
+                    &mut citation_rects,
                     &mut caret_viewport_rect,
                 )
             }
@@ -614,6 +653,7 @@ where
                 list_typo.measure_px = (measure - indent_x).max(160.0);
                 render_prose_block(
                     data,
+                    block_arc.generation,
                     block_idx,
                     cursor_in_block,
                     margin_x + indent_x,
@@ -632,6 +672,7 @@ where
                     &mut quads,
                     &mut rect_count,
                     &mut glyph_count,
+                    &mut citation_rects,
                     &mut caret_viewport_rect,
                 )
             }
@@ -643,6 +684,7 @@ where
                 bib_typo.hanging_indent_px = 28.0;
                 let h = render_prose_block(
                     data,
+                    block_arc.generation,
                     block_idx,
                     None,
                     margin_x,
@@ -661,6 +703,7 @@ where
                     &mut quads,
                     &mut rect_count,
                     &mut glyph_count,
+                    &mut citation_rects,
                     &mut caret_viewport_rect,
                 );
                 if is_active {
@@ -686,6 +729,7 @@ where
 
             BlockData::Text { .. } | BlockData::Heading { .. } => render_prose_block(
                 data,
+                block_arc.generation,
                 block_idx,
                 cursor_in_block,
                 margin_x,
@@ -704,6 +748,7 @@ where
                 &mut quads,
                 &mut rect_count,
                 &mut glyph_count,
+                &mut citation_rects,
                 &mut caret_viewport_rect,
             ),
         };
@@ -823,6 +868,7 @@ where
         visible_blocks: visible,
         block_rects,
         image_rects,
+        citation_rects,
         caret_viewport_rect,
         target_scroll_y,
         glyph_count,
@@ -833,6 +879,7 @@ where
 #[allow(clippy::too_many_arguments)]
 fn render_prose_block<F>(
     data: &BlockData,
+    block_generation: u64,
     block_idx: usize,
     cursor_in_block: Option<usize>,
     origin_x: f32,
@@ -851,14 +898,22 @@ fn render_prose_block<F>(
     quads: &mut Vec<GpuQuad>,
     rect_count: &mut usize,
     glyph_count: &mut usize,
+    citation_rects: &mut Vec<VisibleCitationRect>,
     caret_viewport_rect: &mut Rect,
 ) -> f32
 where
     F: Fn(&[CitationToken]) -> Option<String>,
 {
     let scale = params.scale_factor.max(0.5);
-    let proj = project_block_data(data, cursor_in_block, resolve_citation);
-    let laid = layout_engine.layout_projection_cached(&proj, typo);
+    let (proj, laid) = if cursor_in_block.is_none() {
+        layout_engine.layout_block_cached(block_generation, params.labels_epoch, typo, || {
+            project_block_data(data, None, resolve_citation)
+        })
+    } else {
+        let p = std::sync::Arc::new(project_block_data(data, cursor_in_block, resolve_citation));
+        let l = layout_engine.layout_projection_cached(&p, typo);
+        (p, l)
+    };
 
     let active_sentence_disp: Option<Range<usize>> = if params.focus_dimming
         == FocusDimmingMode::Sentence
@@ -1020,6 +1075,33 @@ where
                         palette.code_bg,
                         scale,
                     );
+                }
+            }
+        }
+    }
+
+    if !proj.citations.is_empty() {
+        for cspan in &proj.citations {
+            for line in &laid.lines {
+                let mut min_x = f32::INFINITY;
+                let mut max_x = f32::NEG_INFINITY;
+                for g in &line.glyphs {
+                    if g.display_byte_range.start < cspan.display_range.end
+                        && g.display_byte_range.end > cspan.display_range.start
+                    {
+                        min_x = min_x.min(g.x);
+                        max_x = max_x.max(g.x + g.advance);
+                    }
+                }
+                if min_x.is_finite() && max_x > min_x {
+                    citation_rects.push(VisibleCitationRect {
+                        block_idx,
+                        keys: cspan.keys.clone(),
+                        x: origin_x + min_x,
+                        y: origin_y + line.y_top,
+                        width: (max_x - min_x).max(8.0),
+                        height: line.line_height.max(16.0),
+                    });
                 }
             }
         }

@@ -14,7 +14,10 @@ pub mod store;
 pub mod sync_cloud;
 
 pub use csl::{FormattedBibEntry, FormattedDocumentCitations, format_document_citations};
-pub use enrich::{fetch_url_metadata, parse_html_metadata};
+pub use enrich::{
+    extract_doi_from_url, fetch_citation_metadata, fetch_doi_metadata, fetch_url_metadata,
+    parse_crossref_json, parse_csl_json, parse_html_metadata,
+};
 pub use export::{
     export_bibtex, export_csl_json, export_hayagriva_yaml, export_html, export_markdown,
 };
@@ -31,8 +34,8 @@ pub use firefox::{
     read_firefox_bookmarks_wal_safe, read_firefox_history_wal_safe, read_firefox_places_wal_safe,
 };
 pub use model::{
-    BibliographyPlacement, BookmarkCitation, CitationStyle, CiteError, LibraryFilter,
-    MetadataUpdate, RawFirefoxBookmark, RawHistoryEntry, SourceKind, SyncStats,
+    BibliographyPlacement, BookmarkCitation, CitationKind, CitationStyle, CiteError,
+    LibraryFilter, MetadataUpdate, RawFirefoxBookmark, RawHistoryEntry, SourceKind, SyncStats,
 };
 pub use search::{CitationSearchIndex, SearchHit};
 pub use store::CitationStore;

@@ -19,9 +19,9 @@ pub use emacs::{
 pub use markdown::{
     BIBLIOGRAPHY_END, BIBLIOGRAPHY_START, BibliographyEntrySpec, BlockKind, CitationOccurrence,
     CitationToken, CitationTrigger, DisplayProjection, HeadingEntry, InlineKind, InlineObject,
-    InlineSpan, ParsedBlock, RunStyle, StyledRun, TableAlign, detect_active_citation_trigger,
-    extract_block_citations, extract_document_citations, extract_headings,
-    is_managed_bibliography_heading, parse_block, project_block, project_block_data,
-    reconcile_bibliography, replace_inline_citations,
+    InlineSpan, ParsedBlock, ProjectedCitationSpan, RunStyle, StyledRun, TableAlign,
+    detect_active_citation_trigger, extract_block_citations, extract_document_citations,
+    extract_headings, is_managed_bibliography_heading, parse_block, project_block,
+    project_block_data, reconcile_bibliography, replace_inline_citations,
 };
 pub use sum_tree::{BlockRangeIter, BlockSumTree, BlockSummary};

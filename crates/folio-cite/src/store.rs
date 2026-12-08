@@ -5,8 +5,8 @@ use crate::filter::{
     compute_frecency, domain_matches, normalize_domain, should_index_history_entry,
 };
 use crate::model::{
-    BookmarkCitation, CiteError, MetadataUpdate, RawFirefoxBookmark, RawHistoryEntry, SourceKind,
-    SyncStats,
+    BookmarkCitation, CitationKind, CiteError, MetadataUpdate, RawFirefoxBookmark, RawHistoryEntry,
+    SourceKind, SyncStats,
 };
 use chrono::{Local, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -59,6 +59,11 @@ impl CitationStore {
                 date TEXT,
                 publisher TEXT,
                 doi TEXT,
+                entry_type TEXT NOT NULL DEFAULT 'webpage',
+                container_title TEXT,
+                volume TEXT,
+                issue TEXT,
+                pages TEXT,
                 accessed_at TEXT NOT NULL,
                 enriched INTEGER NOT NULL DEFAULT 0,
                 is_bookmark INTEGER NOT NULL DEFAULT 1,
@@ -103,6 +108,11 @@ impl CitationStore {
         self.ensure_column("citations", "last_visit_secs", "INTEGER NOT NULL DEFAULT 0")?;
         self.ensure_column("citations", "frecency", "INTEGER NOT NULL DEFAULT 0")?;
         self.ensure_column("citations", "source", "TEXT NOT NULL DEFAULT 'bookmark'")?;
+        self.ensure_column("citations", "entry_type", "TEXT NOT NULL DEFAULT 'webpage'")?;
+        self.ensure_column("citations", "container_title", "TEXT")?;
+        self.ensure_column("citations", "volume", "TEXT")?;
+        self.ensure_column("citations", "issue", "TEXT")?;
+        self.ensure_column("citations", "pages", "TEXT")?;
         Ok(())
     }
 
@@ -567,6 +577,27 @@ impl CitationStore {
         if let Some(ref doi) = patch.doi {
             cur.doi = (!doi.trim().is_empty()).then(|| doi.trim().to_owned());
         }
+        if let Some(entry_type) = patch.entry_type {
+            cur.entry_type = entry_type;
+        }
+        if let Some(ref container_title) = patch.container_title {
+            cur.container_title =
+                (!container_title.trim().is_empty()).then(|| container_title.trim().to_owned());
+        }
+        if let Some(ref volume) = patch.volume {
+            cur.volume = (!volume.trim().is_empty()).then(|| volume.trim().to_owned());
+        }
+        if let Some(ref issue) = patch.issue {
+            cur.issue = (!issue.trim().is_empty()).then(|| issue.trim().to_owned());
+        }
+        if let Some(ref pages) = patch.pages {
+            cur.pages = (!pages.trim().is_empty()).then(|| pages.trim().to_owned());
+        }
+        if let Some(ref accessed_at) = patch.accessed_at
+            && !accessed_at.trim().is_empty()
+        {
+            cur.accessed_at = accessed_at.trim().to_owned();
+        }
         if let Some(enriched) = patch.enriched {
             cur.enriched = enriched;
         }
@@ -574,14 +605,22 @@ impl CitationStore {
         let authors_json = serde_json::to_string(&cur.authors).unwrap_or_else(|_| "[]".into());
         let changed = self.conn.execute(
             "UPDATE citations
-             SET title = ?1, authors_json = ?2, date = ?3, publisher = ?4, doi = ?5, enriched = ?6
-             WHERE cite_key = ?7",
+             SET title = ?1, authors_json = ?2, date = ?3, publisher = ?4, doi = ?5,
+                 entry_type = ?6, container_title = ?7, volume = ?8, issue = ?9, pages = ?10,
+                 accessed_at = ?11, enriched = ?12
+             WHERE cite_key = ?13",
             params![
                 cur.title,
                 authors_json,
                 cur.date,
                 cur.publisher,
                 cur.doi,
+                cur.entry_type.as_db_str(),
+                cur.container_title,
+                cur.volume,
+                cur.issue,
+                cur.pages,
+                cur.accessed_at,
                 i64::from(cur.enriched),
                 cite_key
             ],
@@ -596,7 +635,8 @@ impl CitationStore {
             .query_row(
                 "SELECT id, cite_key, title, url, folder, firefox_tags_json, authors_json,
                         date, publisher, doi, accessed_at, enriched,
-                        is_bookmark, visit_count, last_visit_secs, frecency, source
+                        is_bookmark, visit_count, last_visit_secs, frecency, source,
+                        entry_type, container_title, volume, issue, pages
                  FROM citations WHERE cite_key = ?1",
                 params![cite_key],
                 row_to_citation,
@@ -607,6 +647,30 @@ impl CitationStore {
             cite.used_in_docs = self.usage_docs_for_key(&cite.cite_key)?;
         }
         Ok(row)
+    }
+
+    /// Fetches only the requested `cite_keys` in O(K log N) using the unique `cite_key` index.
+    pub fn get_by_keys(
+        &self,
+        cite_keys: &[String],
+    ) -> Result<HashMap<String, BookmarkCitation>, CiteError> {
+        let mut out = HashMap::with_capacity(cite_keys.len());
+        let mut stmt = self.conn.prepare(
+            "SELECT id, cite_key, title, url, folder, firefox_tags_json, authors_json,
+                    date, publisher, doi, accessed_at, enriched,
+                    is_bookmark, visit_count, last_visit_secs, frecency, source,
+                    entry_type, container_title, volume, issue, pages
+             FROM citations WHERE cite_key = ?1",
+        )?;
+        for key in cite_keys {
+            if out.contains_key(key) {
+                continue;
+            }
+            if let Some(cite) = stmt.query_row(params![key], row_to_citation).optional()? {
+                out.insert(key.clone(), cite);
+            }
+        }
+        Ok(out)
     }
 
     /// Lists all archived entries (bookmarks + history) with their document-usage tags joined.
@@ -625,7 +689,8 @@ impl CitationStore {
         let mut stmt = self.conn.prepare(
             "SELECT id, cite_key, title, url, folder, firefox_tags_json, authors_json,
                     date, publisher, doi, accessed_at, enriched,
-                    is_bookmark, visit_count, last_visit_secs, frecency, source
+                    is_bookmark, visit_count, last_visit_secs, frecency, source,
+                    entry_type, container_title, volume, issue, pages
              FROM citations
              ORDER BY is_bookmark DESC, frecency DESC, id DESC",
         )?;
@@ -650,6 +715,7 @@ impl CitationStore {
             "SELECT c.id, c.cite_key, c.title, c.url, c.folder, c.firefox_tags_json,
                     c.authors_json, c.date, c.publisher, c.doi, c.accessed_at, c.enriched,
                     c.is_bookmark, c.visit_count, c.last_visit_secs, c.frecency, c.source,
+                    c.entry_type, c.container_title, c.volume, c.issue, c.pages,
                     u.occurrence_count
              FROM document_usages u
              JOIN citations c ON c.cite_key = u.cite_key
@@ -658,7 +724,7 @@ impl CitationStore {
         )?;
         let rows = stmt.query_map(params![doc_path], |r| {
             let cite = row_to_citation(r)?;
-            let count: i64 = r.get(17)?;
+            let count: i64 = r.get(22)?;
             Ok((cite, count.max(0) as usize))
         })?;
         let mut out = Vec::new();
@@ -712,6 +778,7 @@ fn row_to_citation(r: &rusqlite::Row<'_>) -> rusqlite::Result<BookmarkCitation> 
     let tags_json: String = r.get(5)?;
     let authors_json: String = r.get(6)?;
     let source_str: String = r.get(16)?;
+    let entry_type_str: String = r.get(17)?;
     Ok(BookmarkCitation {
         id: r.get(0)?,
         cite_key: r.get(1)?,
@@ -723,6 +790,11 @@ fn row_to_citation(r: &rusqlite::Row<'_>) -> rusqlite::Result<BookmarkCitation> 
         date: r.get(7)?,
         publisher: r.get(8)?,
         doi: r.get(9)?,
+        entry_type: CitationKind::from_type_str(&entry_type_str),
+        container_title: r.get(18)?,
+        volume: r.get(19)?,
+        issue: r.get(20)?,
+        pages: r.get(21)?,
         accessed_at: r.get(10)?,
         enriched: r.get::<_, i64>(11)? != 0,
         used_in_docs: Vec::new(),

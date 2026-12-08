@@ -1,10 +1,12 @@
 //! Hayagriva + citationberg CSL 1.0.2 citation and bibliography formatter for MLA and Chicago.
 
-use crate::model::{BibliographyPlacement, BookmarkCitation, CitationStyle};
+use crate::model::{BibliographyPlacement, BookmarkCitation, CitationKind, CitationStyle};
 use citationberg::{IndependentStyle, Locale, Style};
 use folio_core::{BibliographyEntrySpec, CitationOccurrence};
 use hayagriva::archive::{ArchivedStyle, locales as archived_locales};
-use hayagriva::types::{Date, EntryType, FormatString, Person, QualifiedUrl};
+use hayagriva::types::{
+    Date, EntryType, FormatString, MaybeTyped, Numeric, PageRanges, Person, Publisher, QualifiedUrl,
+};
 use hayagriva::{
     BibliographyDriver, BibliographyRequest, CitationItem, CitationRequest, Elem, ElemChild,
     ElemChildren, Entry, SpecificLocator,
@@ -226,53 +228,226 @@ pub fn format_document_citations(
     }
 }
 
-/// Converts one `BookmarkCitation` into a Hayagriva `Entry` for CSL rendering.
+/// Converts one `BookmarkCitation` into a rich Hayagriva `Entry` (with parent container,
+/// volume, issue, page range, structured personal/institutional authors, and accessed-date
+/// fallback when no publication date exists) for accurate MLA and Chicago CSL rendering.
 pub fn bookmark_to_hayagriva_entry(cite: &BookmarkCitation) -> Entry {
-    let kind = if cite.doi.is_some() {
-        EntryType::Article
+    let effective_kind = if cite.entry_type == CitationKind::Webpage && cite.doi.is_some() {
+        CitationKind::JournalArticle
     } else {
-        EntryType::Web
+        cite.entry_type
     };
-    let mut entry = Entry::new(&cite.cite_key, kind);
+
+    let (entry_type, parent_type) = match effective_kind {
+        CitationKind::JournalArticle => (EntryType::Article, Some(EntryType::Periodical)),
+        // Use `Chapter > Book` for conference proceedings so Hayagriva emits clean
+        // `In *Proceedings*, 112–28. Publisher. https://doi.org/...` (Hayagriva's
+        // `Article > Proceedings` triggers a `VolumeTitle` "Special issue" quirk, and
+        // `Chapter > Proceedings` omits container-title in `get_container`).
+        CitationKind::ConferencePaper => (EntryType::Chapter, Some(EntryType::Book)),
+        CitationKind::Book => (EntryType::Book, None),
+        CitationKind::BookChapter => (EntryType::Chapter, Some(EntryType::Book)),
+        CitationKind::Preprint => (EntryType::Article, Some(EntryType::Repository)),
+        CitationKind::Report => (EntryType::Report, None),
+        CitationKind::Webpage => (EntryType::Web, None),
+    };
+
+    let mut entry = Entry::new(&cite.cite_key, entry_type);
     entry.set_title(FormatString::from(cite.title.clone()));
 
     if !cite.authors.is_empty() {
         let persons: Vec<Person> = cite
             .authors
             .iter()
-            .filter_map(|a| Person::from_str(a).ok())
+            .filter_map(|a| parse_author_person(a))
             .collect();
         if !persons.is_empty() {
             entry.set_authors(persons);
         }
     }
 
-    if let Some(ref date_str) = cite.date
-        && let Ok(parsed) = Date::from_str(date_str)
+    let accessed = parse_flexible_date(&cite.accessed_at);
+    let pub_date = cite.date.as_deref().and_then(parse_flexible_date);
+    // When a web/bookmark source has no known publication date, fall back to its accessed date
+    // so author-date inline styles (like Chicago Author-Date) carry the year instead of dropping it.
+    if let Some(d) = pub_date.or(accessed) {
+        entry.set_date(d);
+    }
+
+    if let Some(ref pages) = cite.pages
+        && !pages.trim().is_empty()
     {
-        entry.set_date(parsed);
+        let pr = PageRanges::from_str(pages.trim())
+            .map(MaybeTyped::Typed)
+            .unwrap_or_else(|_| MaybeTyped::String(pages.trim().to_owned()));
+        entry.set_page_range(pr);
     }
 
-    if let Some(ref pub_name) = cite.publisher {
-        entry.set_publisher(hayagriva::types::Publisher::new(
-            Some(FormatString::from(pub_name.clone())),
-            None,
-        ));
-    }
-
-    if let Some(ref doi) = cite.doi {
-        entry.set_doi(doi.clone());
+    if let Some(ref doi) = cite.doi
+        && !doi.trim().is_empty()
+    {
+        entry.set_doi(doi.trim().to_owned());
     }
 
     if let Ok(parsed_url) = url::Url::parse(&cite.url) {
-        let accessed = Date::from_str(&cite.accessed_at).ok();
         entry.set_url(QualifiedUrl {
             value: parsed_url,
             visit_date: accessed,
         });
     }
 
+    let clean_container = cite
+        .container_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let clean_pub = cite
+        .publisher
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let clean_vol = cite.volume.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let clean_issue = cite.issue.as_deref().map(str::trim).filter(|s| !s.is_empty());
+
+    if let Some(p_kind) = parent_type {
+        let mut parent = Entry::new(&format!("{}-parent", cite.cite_key), p_kind);
+        let mut has_parent_info = false;
+        if let Some(ct) = clean_container {
+            parent.set_title(FormatString::from(ct.to_owned()));
+            has_parent_info = true;
+        }
+        if let Some(v) = clean_vol
+            && effective_kind != CitationKind::ConferencePaper
+        {
+            let num = Numeric::from_str(v)
+                .map(MaybeTyped::Typed)
+                .unwrap_or_else(|_| MaybeTyped::String(v.to_owned()));
+            parent.set_volume(num);
+            has_parent_info = true;
+        }
+        if let Some(iss) = clean_issue
+            && p_kind == EntryType::Periodical
+        {
+            let num = Numeric::from_str(iss)
+                .map(MaybeTyped::Typed)
+                .unwrap_or_else(|_| MaybeTyped::String(iss.to_owned()));
+            parent.set_issue(num);
+            has_parent_info = true;
+        }
+        if let Some(pub_name) = clean_pub {
+            parent.set_publisher(Publisher::new(Some(FormatString::from(pub_name.to_owned())), None));
+            has_parent_info = true;
+        }
+        if has_parent_info {
+            entry.set_parents(vec![parent]);
+        }
+    } else {
+        if let Some(v) = clean_vol {
+            let num = Numeric::from_str(v)
+                .map(MaybeTyped::Typed)
+                .unwrap_or_else(|_| MaybeTyped::String(v.to_owned()));
+            entry.set_volume(num);
+        }
+        if let Some(pub_name) = clean_pub.or(clean_container) {
+            entry.set_publisher(Publisher::new(Some(FormatString::from(pub_name.to_owned())), None));
+        }
+    }
+
     entry
+}
+
+fn parse_author_person(raw: &str) -> Option<Person> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains(',') {
+        return Person::from_str(trimmed).ok();
+    }
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
+    if (2..=4).contains(&words.len()) && !looks_like_organization(&words) {
+        let (family_idx, suffix) = if words.len() >= 3
+            && matches!(
+                words.last().copied().unwrap_or(""),
+                "Jr." | "Jr" | "Sr." | "Sr" | "II" | "III" | "IV"
+            ) {
+            (words.len() - 2, Some(*words.last().unwrap()))
+        } else {
+            (words.len() - 1, None)
+        };
+        let family = words[family_idx];
+        let given = words[..family_idx].join(" ");
+        let formatted = if let Some(suf) = suffix {
+            format!("{family}, {given}, {suf}")
+        } else {
+            format!("{family}, {given}")
+        };
+        if let Ok(p) = Person::from_str(&formatted) {
+            return Some(p);
+        }
+    }
+    Person::from_str(trimmed).ok()
+}
+
+fn looks_like_organization(words: &[&str]) -> bool {
+    const ORG_WORDS: &[&str] = &[
+        "foundation",
+        "institute",
+        "university",
+        "association",
+        "organization",
+        "consortium",
+        "press",
+        "society",
+        "department",
+        "laboratory",
+        "labs",
+        "inc",
+        "inc.",
+        "llc",
+        "ltd",
+        "corp",
+        "team",
+        "project",
+        "group",
+        "editors",
+        "committee",
+        "council",
+        "center",
+        "centre",
+        "journal",
+        "acm",
+        "ieee",
+        "w3c",
+        "wikipedia",
+        "mozilla",
+    ];
+    words
+        .iter()
+        .any(|w| ORG_WORDS.contains(&w.to_ascii_lowercase().as_str()))
+}
+
+fn parse_flexible_date(raw: &str) -> Option<Date> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let date_part = trimmed.split_once('T').map_or(trimmed, |(d, _)| d);
+    let normalized = date_part.replace('/', "-");
+    if let Ok(d) = Date::from_str(&normalized) {
+        return Some(d);
+    }
+    // Extract a clean 4-digit year fallback (handles e.g. "March 2024" or "2024-03-15 10:00:00").
+    for tok in normalized.split(|c: char| !c.is_ascii_digit()) {
+        if tok.len() == 4
+            && let Ok(y) = tok.parse::<i32>()
+            && (1000..=2999).contains(&y)
+            && let Ok(d) = Date::from_str(tok)
+        {
+            return Some(d);
+        }
+    }
+    None
 }
 
 fn to_superscript_number(mut n: usize) -> String {

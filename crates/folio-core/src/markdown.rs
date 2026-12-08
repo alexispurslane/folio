@@ -113,11 +113,20 @@ pub struct StyledRun {
     pub object: Option<InlineObject>,
 }
 
+/// One rendered inline citation span inside `DisplayProjection::display_text`, enabling
+/// Wikipedia-style hover cards without re-parsing the block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectedCitationSpan {
+    pub display_range: Range<usize>,
+    pub keys: Vec<String>,
+}
+
 /// Cursor-contextual live-preview output for one Markdown block.
 #[derive(Debug, Clone)]
 pub struct DisplayProjection {
     pub display_text: String,
     pub runs: Vec<StyledRun>,
+    pub citations: Vec<ProjectedCitationSpan>,
     raw_len: usize,
     /// Monotonic mapping segments `(raw_range, display_range)`.
     segments: Vec<(Range<usize>, Range<usize>)>,
@@ -349,6 +358,7 @@ where
 
     let mut display_text = String::with_capacity(block_text.len());
     let mut runs = Vec::new();
+    let mut citations = Vec::new();
     let mut segments = Vec::new();
 
     // Optionally hide ATX heading `# ` prefix or unordered list `- ` prefix when cursor is outside it.
@@ -424,6 +434,7 @@ where
 
         if cursor_inside {
             // Reveal raw Markdown syntax markers around the active span.
+            let d_span_start = display_text.len();
             let prefix_r = span.raw_range.start..span.content_range.start;
             let content_r = span.content_range.clone();
             let suffix_r = span.content_range.end..span.raw_range.end;
@@ -431,6 +442,13 @@ where
             push_verbatim(block_text, prefix_r, marker_style, &mut display_text, &mut runs, &mut segments);
             push_verbatim(block_text, content_r, semantic_style, &mut display_text, &mut runs, &mut segments);
             push_verbatim(block_text, suffix_r, marker_style, &mut display_text, &mut runs, &mut segments);
+            let d_span_end = display_text.len();
+            if let InlineKind::Citation { items } = &span.kind {
+                citations.push(ProjectedCitationSpan {
+                    display_range: d_span_start..d_span_end,
+                    keys: items.iter().map(|i| i.key.clone()).collect(),
+                });
+            }
         } else {
             match &span.kind {
                 InlineKind::Strong
@@ -469,6 +487,10 @@ where
                         display_range: d_start..d_end,
                         style: semantic_style,
                         object: None,
+                    });
+                    citations.push(ProjectedCitationSpan {
+                        display_range: d_start..d_end,
+                        keys: items.iter().map(|i| i.key.clone()).collect(),
                     });
                 }
                 InlineKind::InlineMath { tex } => {
@@ -528,6 +550,7 @@ where
     DisplayProjection {
         display_text,
         runs,
+        citations,
         raw_len: block_text.len(),
         segments,
     }
@@ -547,6 +570,7 @@ where
         BlockData::Divider => DisplayProjection {
             display_text: String::new(),
             runs: Vec::new(),
+            citations: Vec::new(),
             raw_len: 0,
             segments: Vec::new(),
         },
@@ -623,6 +647,7 @@ fn verbatim_projection(text: &str, style: RunStyle) -> DisplayProjection {
     DisplayProjection {
         display_text: text.to_owned(),
         runs,
+        citations: Vec::new(),
         raw_len: len,
         segments,
     }

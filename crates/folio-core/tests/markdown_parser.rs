@@ -104,6 +104,12 @@ fn live_preview_hides_markers_outside_cursor_and_reveals_raw_markdown_when_curso
     assert_eq!(outside.display_text, "Hello bold and (Smith 2020) plus \u{FFFC}.");
     assert!(outside.runs.iter().any(|r| r.style.bold && &outside.display_text[r.display_range.clone()] == "bold"));
     assert!(outside.runs.iter().any(|r| r.style.citation && &outside.display_text[r.display_range.clone()] == "(Smith 2020)"));
+    assert_eq!(outside.citations.len(), 1);
+    assert_eq!(outside.citations[0].keys, vec!["smith2020"]);
+    assert_eq!(
+        &outside.display_text[outside.citations[0].display_range.clone()],
+        "(Smith 2020)"
+    );
     assert!(outside.runs.iter().any(|r| r.object == Some(InlineObject::Math { tex: "x^2".into() })));
 
     // Bidirectional byte map stays consistent across hidden markers.

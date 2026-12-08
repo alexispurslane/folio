@@ -1,8 +1,9 @@
 use folio_cite::{
-    BibliographyPlacement, BookmarkCitation, CitationSearchIndex, CitationStore, CitationStyle,
-    MetadataUpdate, RawFirefoxBookmark, SourceKind, discover_firefox_profiles_in_home,
-    export_bibtex, export_csl_json, export_hayagriva_yaml, export_html, export_markdown,
-    format_document_citations, parse_html_metadata, read_firefox_bookmarks_wal_safe,
+    BibliographyPlacement, BookmarkCitation, CitationKind, CitationSearchIndex, CitationStore,
+    CitationStyle, MetadataUpdate, RawFirefoxBookmark, SourceKind,
+    discover_firefox_profiles_in_home, export_bibtex, export_csl_json, export_hayagriva_yaml,
+    export_html, export_markdown, extract_doi_from_url, format_document_citations,
+    parse_crossref_json, parse_csl_json, parse_html_metadata, read_firefox_bookmarks_wal_safe,
 };
 use folio_core::{DocumentBuffer, extract_document_citations, reconcile_bibliography};
 use rusqlite::Connection;
@@ -156,6 +157,11 @@ fn fuzzy_search_matches_title_and_url_under_5ms_across_50000_bookmarks() {
             date: None,
             publisher: None,
             doi: None,
+            entry_type: CitationKind::Webpage,
+            container_title: None,
+            volume: None,
+            issue: None,
+            pages: None,
             accessed_at: "2026-12-08".into(),
             enriched: false,
             used_in_docs: vec![],
@@ -177,6 +183,11 @@ fn fuzzy_search_matches_title_and_url_under_5ms_across_50000_bookmarks() {
         date: Some("2004".into()),
         publisher: Some("Hartley & Marks".into()),
         doi: None,
+        entry_type: CitationKind::Book,
+        container_title: None,
+        volume: None,
+        issue: None,
+        pages: None,
         accessed_at: "2026-12-08".into(),
         enriched: true,
         used_in_docs: vec!["essay.md".into()],
@@ -197,6 +208,11 @@ fn fuzzy_search_matches_title_and_url_under_5ms_across_50000_bookmarks() {
         date: Some("2026-11-08".into()),
         publisher: None,
         doi: None,
+        entry_type: CitationKind::Webpage,
+        container_title: None,
+        volume: None,
+        issue: None,
+        pages: None,
         accessed_at: "2026-12-08".into(),
         enriched: true,
         used_in_docs: vec![],
@@ -245,6 +261,11 @@ fn hayagriva_formats_mla_chicago_inline_bibliography_and_footnote_modes_and_expo
         date: Some("2004".into()),
         publisher: Some("Hartley & Marks".into()),
         doi: None,
+        entry_type: CitationKind::Book,
+        container_title: None,
+        volume: None,
+        issue: None,
+        pages: None,
         accessed_at: "2026-12-08".into(),
         enriched: true,
         used_in_docs: vec!["essay.md".into()],
@@ -328,7 +349,7 @@ fn hayagriva_formats_mla_chicago_inline_bibliography_and_footnote_modes_and_expo
     );
 
     let bib = export_bibtex(std::slice::from_ref(&entry));
-    assert!(bib.contains("@online{bringhurst2004,") && bib.contains("Bringhurst, Robert"));
+    assert!(bib.contains("@book{bringhurst2004,") && bib.contains("Bringhurst, Robert"));
 
     let csl_json = export_csl_json(std::slice::from_ref(&entry));
     let parsed_json: serde_json::Value = serde_json::from_str(&csl_json).unwrap();
@@ -355,6 +376,11 @@ fn export_markdown_preserves_inline_formatting_and_distinct_locators_for_same_ke
             date: Some("2004".into()),
             publisher: Some("Hartley & Marks".into()),
             doi: None,
+            entry_type: CitationKind::Book,
+            container_title: None,
+            volume: None,
+            issue: None,
+            pages: None,
             folder: String::new(),
             firefox_tags: Vec::new(),
             accessed_at: "2026-04-12".into(),
@@ -460,4 +486,235 @@ fn citation_store_persists_daily_words_typed_counter() {
     assert_eq!(store.add_words_typed_today(15).unwrap(), 15);
     assert_eq!(store.add_words_typed_today(27).unwrap(), 42);
     assert_eq!(store.words_typed_today().unwrap(), 42);
+}
+
+#[test]
+fn extracts_dois_from_doi_org_acm_springer_arxiv_and_parses_crossref_and_csl_json() {
+    assert_eq!(
+        extract_doi_from_url("https://doi.org/10.1145/3591285").as_deref(),
+        Some("10.1145/3591285")
+    );
+    assert_eq!(
+        extract_doi_from_url("https://dl.acm.org/doi/10.1145/3591285").as_deref(),
+        Some("10.1145/3591285")
+    );
+    assert_eq!(
+        extract_doi_from_url("https://dl.acm.org/doi/pdf/10.1145/3591285?download=true").as_deref(),
+        Some("10.1145/3591285")
+    );
+    assert_eq!(
+        extract_doi_from_url("https://dl.acm.org/doi/abs/10.1145/3613904.3642123").as_deref(),
+        Some("10.1145/3613904.3642123")
+    );
+    assert_eq!(
+        extract_doi_from_url("https://link.springer.com/article/10.1007/s00236-020-00375-5")
+            .as_deref(),
+        Some("10.1007/s00236-020-00375-5")
+    );
+    assert_eq!(
+        extract_doi_from_url("https://arxiv.org/abs/2301.12345v2").as_deref(),
+        Some("10.48550/arXiv.2301.12345")
+    );
+    assert_eq!(
+        extract_doi_from_url("https://example.org/blog/post"),
+        None
+    );
+
+    let crossref = r#"{
+        "status": "ok",
+        "message": {
+            "DOI": "10.1145/3591285",
+            "type": "proceedings-article",
+            "title": ["<i>Direct</i> Manipulation Typography"],
+            "author": [
+                {"given": "Donald E.", "family": "Knuth"},
+                {"given": "Michael F.", "family": "Plass"}
+            ],
+            "container-title": ["Proceedings of the ACM Symposium on Document Engineering"],
+            "publisher": "Association for Computing Machinery",
+            "volume": "42",
+            "issue": "3",
+            "page": "112-128",
+            "published-print": {"date-parts": [[2023, 6, 15]]}
+        }
+    }"#;
+    let parsed = parse_crossref_json(crossref).expect("parse crossref");
+    assert_eq!(parsed.title.as_deref(), Some("Direct Manipulation Typography"));
+    assert_eq!(
+        parsed.authors.as_deref(),
+        Some(&["Knuth, Donald E.".to_string(), "Plass, Michael F.".to_string()][..])
+    );
+    assert_eq!(parsed.entry_type, Some(CitationKind::ConferencePaper));
+    assert_eq!(
+        parsed.container_title.as_deref(),
+        Some("Proceedings of the ACM Symposium on Document Engineering")
+    );
+    assert_eq!(
+        parsed.publisher.as_deref(),
+        Some("Association for Computing Machinery")
+    );
+    assert_eq!(parsed.volume.as_deref(), Some("42"));
+    assert_eq!(parsed.issue.as_deref(), Some("3"));
+    assert_eq!(parsed.pages.as_deref(), Some("112-128"));
+    assert_eq!(parsed.date.as_deref(), Some("2023-06-15"));
+    assert_eq!(parsed.doi.as_deref(), Some("10.1145/3591285"));
+
+    // CSL-JSON from doi.org content negotiation (e.g. DataCite / arXiv) parses cleanly too.
+    let csl = r#"{
+        "DOI": "10.48550/arXiv.2301.12345",
+        "type": "article-journal",
+        "title": "Fast Persistent Trees",
+        "author": [{"given": "Ada", "family": "Lovelace"}],
+        "container-title": "arXiv",
+        "publisher": "arXiv",
+        "issued": {"date-parts": [[2023, 1]]}
+    }"#;
+    let csl_meta = parse_csl_json(csl).expect("parse csl");
+    assert_eq!(csl_meta.entry_type, Some(CitationKind::JournalArticle));
+    assert_eq!(csl_meta.authors.as_deref(), Some(&["Lovelace, Ada".to_string()][..]));
+    assert_eq!(csl_meta.date.as_deref(), Some("2023-01"));
+
+    // Verify Hayagriva formats the enriched ACM paper with proceedings, pages, publisher,
+    // and proper surname-only inline citations in Chicago Author-Date and MLA.
+    let mut store = CitationStore::open_in_memory().unwrap();
+    store
+        .upsert_firefox_bookmarks(&[RawFirefoxBookmark {
+            title: "ACM Placeholder".into(),
+            url: "https://dl.acm.org/doi/10.1145/3591285".into(),
+            folder: "Papers".into(),
+            tags: vec![],
+            date_added_secs: 1_700_000_000,
+        }])
+        .unwrap();
+    let key = store.list_all_with_usage().unwrap()[0].cite_key.clone();
+    assert!(store.update_metadata(&key, &parsed).unwrap());
+    let stored = store.get_by_key(&key).unwrap().unwrap();
+    assert_eq!(stored.entry_type, CitationKind::ConferencePaper);
+    assert_eq!(
+        stored.container_title.as_deref(),
+        Some("Proceedings of the ACM Symposium on Document Engineering")
+    );
+
+    let mut lib = HashMap::new();
+    lib.insert(key.clone(), stored.clone());
+    let doc = DocumentBuffer::from_markdown(&format!("See [@{key}, p. 115]."));
+    let occs = extract_document_citations(&doc);
+    let chi = format_document_citations(
+        &occs,
+        &lib,
+        CitationStyle::ChicagoAuthorDate,
+        BibliographyPlacement::Bibliography,
+    );
+    assert!(
+        chi.inline_labels[0].contains("Knuth")
+            && chi.inline_labels[0].contains("Plass")
+            && chi.inline_labels[0].contains("2023")
+            && !chi.inline_labels[0].contains("Donald"),
+        "expected surname-only Chicago Author-Date inline, got {:?}",
+        chi.inline_labels
+    );
+    let bib_line = &chi.entries[0].formatted_text;
+    assert!(
+        bib_line.contains("Proceedings of the ACM Symposium on Document Engineering")
+            && bib_line.contains("Association for Computing Machinery")
+            && bib_line.contains("10.1145/3591285"),
+        "expected full scholarly conference bibliography details, got: {bib_line}"
+    );
+
+    // MLA includes the page range on conference proceedings as well.
+    let mla = format_document_citations(
+        &occs,
+        &lib,
+        CitationStyle::Mla,
+        BibliographyPlacement::Bibliography,
+    );
+    assert!(
+        mla.entries[0].formatted_text.contains("112")
+            && mla.entries[0].formatted_text.contains("Association for Computing Machinery"),
+        "expected MLA conference entry with pages + publisher, got: {}",
+        mla.entries[0].formatted_text
+    );
+
+    // Journal article includes volume, issue, and page range in Chicago Author-Date.
+    let mut journal = stored;
+    journal.entry_type = CitationKind::JournalArticle;
+    lib.insert(key.clone(), journal);
+    let chi_journal = format_document_citations(
+        &occs,
+        &lib,
+        CitationStyle::ChicagoAuthorDate,
+        BibliographyPlacement::Bibliography,
+    );
+    assert!(
+        chi_journal.entries[0].formatted_text.contains("42 (3): 112"),
+        "expected journal vol (issue): pages, got: {}",
+        chi_journal.entries[0].formatted_text
+    );
+}
+
+#[test]
+fn accessed_date_flows_into_inline_chicago_author_date_when_publication_date_is_missing() {
+    let mut lib = HashMap::new();
+    let web = BookmarkCitation {
+        id: 1,
+        cite_key: "undated-blog".into(),
+        title: "Practical Notes on Kerning".into(),
+        url: "https://example.org/kerning-notes".into(),
+        folder: String::new(),
+        firefox_tags: vec![],
+        authors: vec!["Robert Bringhurst".into()],
+        date: None,
+        publisher: Some("Type Foundry".into()),
+        doi: None,
+        entry_type: CitationKind::Webpage,
+        container_title: None,
+        volume: None,
+        issue: None,
+        pages: None,
+        accessed_at: "2026-12-08".into(),
+        enriched: false,
+        used_in_docs: vec![],
+        is_bookmark: true,
+        visit_count: 1,
+        last_visit_secs: 0,
+        frecency: 100,
+        source: SourceKind::Bookmark,
+    };
+    lib.insert("undated-blog".into(), web.clone());
+
+    let doc = DocumentBuffer::from_markdown("See [@undated-blog].");
+    let occs = extract_document_citations(&doc);
+    let chi = format_document_citations(
+        &occs,
+        &lib,
+        CitationStyle::ChicagoAuthorDate,
+        BibliographyPlacement::Bibliography,
+    );
+    assert!(
+        chi.inline_labels[0].contains("Bringhurst")
+            && chi.inline_labels[0].contains("2026")
+            && !chi.inline_labels[0].contains("Robert"),
+        "expected surname + accessed year 2026 in Chicago Author-Date inline, got {:?}",
+        chi.inline_labels
+    );
+
+    // Also verify lock-free `CitationSearchIndex` O(1) key lookup & in-memory patch.
+    let idx = CitationSearchIndex::build(vec![web]);
+    assert_eq!(
+        idx.get_by_key("undated-blog").map(|c| c.title.as_str()),
+        Some("Practical Notes on Kerning")
+    );
+    let patched = idx
+        .with_patched_key(
+            "undated-blog",
+            &MetadataUpdate {
+                date: Some("2021".into()),
+                ..Default::default()
+            },
+        )
+        .expect("patched snapshot");
+    assert_eq!(
+        patched.get_by_key("undated-blog").and_then(|c| c.date.as_deref()),
+        Some("2021")
+    );
 }
