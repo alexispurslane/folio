@@ -87,6 +87,7 @@
             ++ linuxRuntimeLibs;
 
             FOLIO_FONT_DIR = "${bundledFonts}/share/fonts";
+            SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
 
             desktopItems = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
               (pkgs.makeDesktopItem {
@@ -112,6 +113,7 @@
             postFixup = ''
               wrapArgs=(
                 --set-default FOLIO_FONT_DIR "${bundledFonts}/share/fonts"
+                --set-default SSL_CERT_FILE "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
               )
               ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
                 wrapArgs+=(
@@ -160,6 +162,7 @@
               ++ linuxRuntimeLibs;
 
               FOLIO_FONT_DIR = "${bundledFonts}/share/fonts";
+            SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
               RUST_BACKTRACE = "1";
             }
             // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
