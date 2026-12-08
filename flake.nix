@@ -34,11 +34,11 @@
           bundledFonts = pkgs.symlinkJoin {
             name = "folio-bundled-fonts";
             paths = [
-              pkgs.eb-garamond
-              pkgs.libertinus
-              pkgs.stix-two
+              pkgs.ia-writer-quattro
+              pkgs.ia-writer-duospace
+              pkgs.ia-writer-mono
               pkgs.inter
-              pkgs.jetbrains-mono
+              pkgs.stix-two
             ];
           };
         in

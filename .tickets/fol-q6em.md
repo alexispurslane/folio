@@ -1,6 +1,6 @@
 ---
 id: fol-q6em
-status: open
+status: closed
 deps: [fol-nj5o]
 links: []
 created: 2026-12-08T17:17:09Z
