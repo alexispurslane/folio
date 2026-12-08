@@ -8,12 +8,15 @@ name = "folio"
 path = "src/main.rs"
 
 [dependencies]
+arc-swap.workspace = true
 bytemuck.workspace = true
 crossbeam-channel.workspace = true
+dirs.workspace = true
 folio-cite.workspace = true
 folio-core.workspace = true
 folio-typo.workspace = true
 iced.workspace = true
 iced_wgpu = "0.14"
+reqwest.workspace = true
 rfd.workspace = true
 tokio.workspace = true

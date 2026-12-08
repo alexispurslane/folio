@@ -1,6 +1,6 @@
 ---
 id: fol-uc6m
-status: open
+status: closed
 deps: [fol-9w3b, fol-z8r8]
 links: []
 created: 2026-12-08T17:17:09Z

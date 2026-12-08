@@ -1307,13 +1307,16 @@ dependencies = [
 name = "folio-ui"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "bytemuck",
  "crossbeam-channel",
+ "dirs",
  "folio-cite",
  "folio-core",
  "folio-typo",
  "iced",
  "iced_wgpu",
+ "reqwest",
  "rfd",
  "tokio",
 ]

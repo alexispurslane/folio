@@ -1,3 +1,3 @@
-fn main() {
-    println!("folio");
+fn main() -> iced::Result {
+    folio_ui::run()
 }

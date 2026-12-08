@@ -1,9 +1,13 @@
 //! Folio Iced shell and direct wgpu document renderer.
 
+pub mod app;
 pub mod doc_widget;
 pub mod render_list;
 pub mod theme;
 pub mod wgpu_doc;
+pub mod workspace;
+
+pub use app::{FolioApp, run};
 
 pub use doc_widget::{DocumentSignal, DocumentWidget, LiveTabModel, SharedRenderServices};
 pub use render_list::{
@@ -11,3 +15,4 @@ pub use render_list::{
 };
 pub use theme::{PaperTheme, ThemePalette};
 pub use wgpu_doc::{DOCUMENT_SHADER_WGSL, DocumentPipeline, DocumentPrimitive, SharedGlyphAtlas};
+pub use workspace::{DocId, DropZone, PaneId, PaneNode, SplitAxis, TabEntry, TabId, WorkspaceLayout};
