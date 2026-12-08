@@ -1,0 +1,1123 @@
+//! Incremental per-block Markdown parser, cursor-contextual live-preview projection,
+//! citation trigger detector, heading outline extractor, and managed bibliography rewriter.
+//!
+//! # Invariants (`DisplayProjection::check_invariants`)
+//!
+//! - Every `StyledRun::display_range` lies within `0..display_text.len()` on UTF-8 char boundaries.
+//! - `raw_to_display` and `display_to_raw` are monotonically non-decreasing and map within bounds.
+
+use crate::DocumentBuffer;
+use std::borrow::Cow;
+use std::ops::Range;
+
+pub const BIBLIOGRAPHY_START: &str = "<!-- folio:bibliography:start -->";
+pub const BIBLIOGRAPHY_END: &str = "<!-- folio:bibliography:end -->";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableAlign {
+    None,
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlockKind {
+    Paragraph,
+    Heading {
+        level: u8,
+        prefix_bytes: usize,
+    },
+    BlockQuote,
+    ListItem {
+        ordered: bool,
+        marker: String,
+    },
+    CodeBlock {
+        lang: String,
+        code: String,
+    },
+    DisplayMath {
+        tex: String,
+    },
+    Table {
+        headers: Vec<String>,
+        alignments: Vec<TableAlign>,
+        rows: Vec<Vec<String>>,
+    },
+    Frontmatter {
+        raw_yaml: String,
+    },
+    ThematicBreak,
+    FootnoteDef {
+        label: String,
+    },
+    ManagedBibliography,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CitationToken {
+    pub key: String,
+    pub locator: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InlineKind {
+    Strong,
+    Emphasis,
+    StrongEmphasis,
+    Code,
+    Strikethrough,
+    Link { url: String },
+    Image { alt: String, path: String },
+    InlineMath { tex: String },
+    Citation { items: Vec<CitationToken> },
+    FootnoteRef { label: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineSpan {
+    pub raw_range: Range<usize>,
+    pub content_range: Range<usize>,
+    pub kind: InlineKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedBlock {
+    pub kind: BlockKind,
+    pub inlines: Vec<InlineSpan>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InlineObject {
+    Math { tex: String },
+    Image { alt: String, path: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RunStyle {
+    pub bold: bool,
+    pub italic: bool,
+    pub code: bool,
+    pub strikethrough: bool,
+    pub link: bool,
+    pub citation: bool,
+    pub footnote_ref: bool,
+    pub syntax_marker: bool,
+    pub heading_level: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StyledRun {
+    pub display_range: Range<usize>,
+    pub style: RunStyle,
+    pub object: Option<InlineObject>,
+}
+
+/// Cursor-contextual live-preview output for one Markdown block.
+#[derive(Debug, Clone)]
+pub struct DisplayProjection {
+    pub display_text: String,
+    pub runs: Vec<StyledRun>,
+    raw_len: usize,
+    /// Monotonic mapping segments `(raw_range, display_range)`.
+    segments: Vec<(Range<usize>, Range<usize>)>,
+}
+
+impl DisplayProjection {
+    /// Maps a byte offset inside the raw block to the corresponding byte offset in `display_text`.
+    pub fn raw_to_display(&self, raw_byte: usize) -> usize {
+        let clamped = raw_byte.min(self.raw_len);
+        for (raw_r, disp_r) in &self.segments {
+            if clamped < raw_r.start {
+                return disp_r.start;
+            }
+            if clamped <= raw_r.end {
+                let raw_span = raw_r.len();
+                let disp_span = disp_r.len();
+                if raw_span == disp_span {
+                    return disp_r.start + (clamped - raw_r.start);
+                }
+                if clamped == raw_r.end {
+                    return disp_r.end;
+                }
+                return disp_r.start;
+            }
+        }
+        self.display_text.len()
+    }
+
+    /// Maps a byte offset inside `display_text` back to the corresponding byte offset in the raw block.
+    pub fn display_to_raw(&self, display_byte: usize) -> usize {
+        let clamped = display_byte.min(self.display_text.len());
+        if clamped == self.display_text.len() {
+            return self.raw_len;
+        }
+        for (raw_r, disp_r) in &self.segments {
+            if disp_r.is_empty() {
+                continue;
+            }
+            if clamped < disp_r.start {
+                return raw_r.start;
+            }
+            if clamped < disp_r.end {
+                let raw_span = raw_r.len();
+                let disp_span = disp_r.len();
+                if raw_span == disp_span {
+                    return raw_r.start + (clamped - disp_r.start);
+                }
+                return raw_r.start;
+            }
+        }
+        self.raw_len
+    }
+
+    /// Verifies run bounds, UTF-8 char boundaries, and monotonicity of coordinate mappings.
+    pub fn check_invariants(&self) {
+        let disp_len = self.display_text.len();
+        for run in &self.runs {
+            assert!(run.display_range.start <= run.display_range.end);
+            assert!(run.display_range.end <= disp_len);
+            assert!(self.display_text.is_char_boundary(run.display_range.start));
+            assert!(self.display_text.is_char_boundary(run.display_range.end));
+        }
+
+        let mut prev_disp = 0usize;
+        for raw in 0..=self.raw_len {
+            let d = self.raw_to_display(raw);
+            assert!(d <= disp_len, "raw_to_display({raw}) = {d} > {disp_len}");
+            assert!(d >= prev_disp, "raw_to_display not monotonic at {raw}");
+            prev_disp = d;
+        }
+
+        let mut prev_raw = 0usize;
+        for d in 0..=disp_len {
+            let r = self.display_to_raw(d);
+            assert!(r <= self.raw_len, "display_to_raw({d}) = {r} > {}", self.raw_len);
+            assert!(r >= prev_raw, "display_to_raw not monotonic at {d}");
+            prev_raw = r;
+        }
+    }
+}
+
+/// One citation occurrence located inside a `DocumentBuffer`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CitationOccurrence {
+    pub block_idx: usize,
+    pub byte_range: Range<usize>,
+    pub items: Vec<CitationToken>,
+}
+
+/// Active `[@query` completion trigger right before the cursor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CitationTrigger {
+    pub replace_range: Range<usize>,
+    pub query: String,
+}
+
+/// Heading entry extracted for the outline drawer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeadingEntry {
+    pub block_idx: usize,
+    pub byte_offset: usize,
+    pub level: u8,
+    pub title: String,
+}
+
+/// Parses one top-level block slice into its structural `BlockKind` and inline spans.
+pub fn parse_block(block_text: &str) -> ParsedBlock {
+    let trimmed = block_text.trim();
+    if trimmed.is_empty() {
+        return ParsedBlock {
+            kind: BlockKind::Paragraph,
+            inlines: Vec::new(),
+        };
+    }
+
+    if trimmed.starts_with(BIBLIOGRAPHY_START) {
+        return ParsedBlock {
+            kind: BlockKind::ManagedBibliography,
+            inlines: Vec::new(),
+        };
+    }
+
+    // YAML frontmatter (`---` ... `---` or `...`).
+    if let Some(raw_yaml) = try_parse_frontmatter(trimmed) {
+        return ParsedBlock {
+            kind: BlockKind::Frontmatter { raw_yaml },
+            inlines: Vec::new(),
+        };
+    }
+
+    // Fenced code block (` ``` ` or `~~~`).
+    if let Some((lang, code)) = try_parse_fenced_code(trimmed) {
+        return ParsedBlock {
+            kind: BlockKind::CodeBlock { lang, code },
+            inlines: Vec::new(),
+        };
+    }
+
+    // Display LaTeX math (`$$` ... `$$`).
+    if let Some(tex) = try_parse_display_math(trimmed) {
+        return ParsedBlock {
+            kind: BlockKind::DisplayMath { tex },
+            inlines: Vec::new(),
+        };
+    }
+
+    // Single-line thematic break (`---`, `***`, `___`).
+    if is_thematic_break(trimmed) {
+        return ParsedBlock {
+            kind: BlockKind::ThematicBreak,
+            inlines: Vec::new(),
+        };
+    }
+
+    // ATX Heading (`# ` through `###### `).
+    if let Some((level, prefix_bytes)) = try_parse_heading(block_text) {
+        let inlines = parse_inlines(block_text, prefix_bytes);
+        return ParsedBlock {
+            kind: BlockKind::Heading {
+                level,
+                prefix_bytes,
+            },
+            inlines,
+        };
+    }
+
+    // GFM Table.
+    if let Some(table_kind) = try_parse_gfm_table(trimmed) {
+        return ParsedBlock {
+            kind: table_kind,
+            inlines: Vec::new(),
+        };
+    }
+
+    // Footnote definition (`[^label]: ...`).
+    if let Some((label, body_start)) = try_parse_footnote_def(block_text) {
+        let inlines = parse_inlines(block_text, body_start);
+        return ParsedBlock {
+            kind: BlockKind::FootnoteDef { label },
+            inlines,
+        };
+    }
+
+    // Blockquote (`> ...`).
+    if block_text.trim_start().starts_with('>') {
+        let inlines = parse_inlines(block_text, 0);
+        return ParsedBlock {
+            kind: BlockKind::BlockQuote,
+            inlines,
+        };
+    }
+
+    // List item (`- `, `* `, `+ `, or `1. `).
+    if let Some((ordered, marker, body_start)) = try_parse_list_item(block_text) {
+        let inlines = parse_inlines(block_text, body_start);
+        return ParsedBlock {
+            kind: BlockKind::ListItem { ordered, marker },
+            inlines,
+        };
+    }
+
+    ParsedBlock {
+        kind: BlockKind::Paragraph,
+        inlines: parse_inlines(block_text, 0),
+    }
+}
+
+/// Projects a parsed block into cursor-contextual WYSIWYG display text, styled runs,
+/// and bidirectional raw-to-display byte maps.
+pub fn project_block<F>(
+    block_text: &str,
+    parsed: &ParsedBlock,
+    cursor_in_block: Option<usize>,
+    resolve_citation: F,
+) -> DisplayProjection
+where
+    F: Fn(&[CitationToken]) -> Option<String>,
+{
+    let base_style = match parsed.kind {
+        BlockKind::Heading { level, .. } => RunStyle {
+            heading_level: level,
+            bold: true,
+            ..RunStyle::default()
+        },
+        _ => RunStyle::default(),
+    };
+
+    let mut display_text = String::with_capacity(block_text.len());
+    let mut runs = Vec::new();
+    let mut segments = Vec::new();
+
+    // Optionally hide ATX heading `# ` prefix when the cursor is not on the prefix.
+    let mut raw_pos = 0usize;
+    if let BlockKind::Heading { prefix_bytes, .. } = parsed.kind {
+        let cursor_on_prefix = cursor_in_block.is_some_and(|c| c <= prefix_bytes);
+        if cursor_on_prefix {
+            let d_start = display_text.len();
+            display_text.push_str(&block_text[..prefix_bytes]);
+            let d_end = display_text.len();
+            segments.push((0..prefix_bytes, d_start..d_end));
+            runs.push(StyledRun {
+                display_range: d_start..d_end,
+                style: RunStyle {
+                    syntax_marker: true,
+                    ..base_style
+                },
+                object: None,
+            });
+        } else {
+            segments.push((0..prefix_bytes, 0..0));
+        }
+        raw_pos = prefix_bytes;
+    }
+
+    for span in &parsed.inlines {
+        if span.raw_range.start < raw_pos || span.raw_range.end > block_text.len() {
+            continue;
+        }
+        // Plain text gap before this inline span.
+        if raw_pos < span.raw_range.start {
+            let slice = &block_text[raw_pos..span.raw_range.start];
+            let d_start = display_text.len();
+            display_text.push_str(slice);
+            let d_end = display_text.len();
+            segments.push((raw_pos..span.raw_range.start, d_start..d_end));
+            runs.push(StyledRun {
+                display_range: d_start..d_end,
+                style: base_style,
+                object: None,
+            });
+        }
+
+        let cursor_inside = cursor_in_block
+            .is_some_and(|c| span.raw_range.start <= c && c <= span.raw_range.end);
+
+        let semantic_style = style_for_inline(&span.kind, base_style);
+        let marker_style = RunStyle {
+            syntax_marker: true,
+            ..base_style
+        };
+
+        if cursor_inside {
+            // Reveal raw Markdown syntax markers around the active span.
+            let prefix_r = span.raw_range.start..span.content_range.start;
+            let content_r = span.content_range.clone();
+            let suffix_r = span.content_range.end..span.raw_range.end;
+
+            push_verbatim(block_text, prefix_r, marker_style, &mut display_text, &mut runs, &mut segments);
+            push_verbatim(block_text, content_r, semantic_style, &mut display_text, &mut runs, &mut segments);
+            push_verbatim(block_text, suffix_r, marker_style, &mut display_text, &mut runs, &mut segments);
+        } else {
+            match &span.kind {
+                InlineKind::Strong
+                | InlineKind::Emphasis
+                | InlineKind::StrongEmphasis
+                | InlineKind::Code
+                | InlineKind::Strikethrough
+                | InlineKind::Link { .. } => {
+                    let cur_d = display_text.len();
+                    if span.raw_range.start < span.content_range.start {
+                        segments.push((span.raw_range.start..span.content_range.start, cur_d..cur_d));
+                    }
+                    push_verbatim(
+                        block_text,
+                        span.content_range.clone(),
+                        semantic_style,
+                        &mut display_text,
+                        &mut runs,
+                        &mut segments,
+                    );
+                    let after_d = display_text.len();
+                    if span.content_range.end < span.raw_range.end {
+                        segments.push((span.content_range.end..span.raw_range.end, after_d..after_d));
+                    }
+                }
+                InlineKind::Citation { items } => {
+                    let resolved = resolve_citation(items).unwrap_or_else(|| {
+                        let keys: Vec<&str> = items.iter().map(|i| i.key.as_str()).collect();
+                        format!("({})", keys.join("; "))
+                    });
+                    let d_start = display_text.len();
+                    display_text.push_str(&resolved);
+                    let d_end = display_text.len();
+                    segments.push((span.raw_range.clone(), d_start..d_end));
+                    runs.push(StyledRun {
+                        display_range: d_start..d_end,
+                        style: semantic_style,
+                        object: None,
+                    });
+                }
+                InlineKind::InlineMath { tex } => {
+                    let d_start = display_text.len();
+                    display_text.push('\u{FFFC}');
+                    let d_end = display_text.len();
+                    segments.push((span.raw_range.clone(), d_start..d_end));
+                    runs.push(StyledRun {
+                        display_range: d_start..d_end,
+                        style: base_style,
+                        object: Some(InlineObject::Math { tex: tex.clone() }),
+                    });
+                }
+                InlineKind::Image { alt, path } => {
+                    let d_start = display_text.len();
+                    display_text.push('\u{FFFC}');
+                    let d_end = display_text.len();
+                    segments.push((span.raw_range.clone(), d_start..d_end));
+                    runs.push(StyledRun {
+                        display_range: d_start..d_end,
+                        style: base_style,
+                        object: Some(InlineObject::Image {
+                            alt: alt.clone(),
+                            path: path.clone(),
+                        }),
+                    });
+                }
+                InlineKind::FootnoteRef { label } => {
+                    let d_start = display_text.len();
+                    display_text.push_str(label);
+                    let d_end = display_text.len();
+                    segments.push((span.raw_range.clone(), d_start..d_end));
+                    runs.push(StyledRun {
+                        display_range: d_start..d_end,
+                        style: semantic_style,
+                        object: None,
+                    });
+                }
+            }
+        }
+
+        raw_pos = span.raw_range.end;
+    }
+
+    // Trailing plain text after last inline span.
+    if raw_pos < block_text.len() {
+        push_verbatim(
+            block_text,
+            raw_pos..block_text.len(),
+            base_style,
+            &mut display_text,
+            &mut runs,
+            &mut segments,
+        );
+    }
+
+    DisplayProjection {
+        display_text,
+        runs,
+        raw_len: block_text.len(),
+        segments,
+    }
+}
+
+/// Extracts all Pandoc citations in document order, skipping fenced code blocks and
+/// the managed bibliography block.
+pub fn extract_document_citations(doc: &DocumentBuffer) -> Vec<CitationOccurrence> {
+    let mut out = Vec::new();
+    for (block_idx, block) in doc.blocks().iter().enumerate() {
+        let slice = doc.slice_block(block_idx);
+        let parsed = parse_block(&slice);
+        if matches!(
+            parsed.kind,
+            BlockKind::CodeBlock { .. }
+                | BlockKind::DisplayMath { .. }
+                | BlockKind::Frontmatter { .. }
+                | BlockKind::ManagedBibliography
+        ) {
+            continue;
+        }
+        for span in parsed.inlines {
+            if let InlineKind::Citation { items } = span.kind {
+                let start = block.byte_range.start + span.raw_range.start;
+                let end = block.byte_range.start + span.raw_range.end;
+                out.push(CitationOccurrence {
+                    block_idx,
+                    byte_range: start..end,
+                    items,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Extracts all Markdown headings in document order for the outline drawer.
+pub fn extract_headings(doc: &DocumentBuffer) -> Vec<HeadingEntry> {
+    let mut out = Vec::new();
+    for (block_idx, block) in doc.blocks().iter().enumerate() {
+        let slice = doc.slice_block(block_idx);
+        let parsed = parse_block(&slice);
+        if let BlockKind::Heading {
+            level,
+            prefix_bytes,
+        } = parsed.kind
+        {
+            let first_line = slice[prefix_bytes..].lines().next().unwrap_or("").trim();
+            let title = first_line.trim_end_matches('#').trim().to_owned();
+            out.push(HeadingEntry {
+                block_idx,
+                byte_offset: block.byte_range.start,
+                level,
+                title,
+            });
+        }
+    }
+    out
+}
+
+/// Detects an active `[@query` citation autocomplete trigger immediately preceding `cursor_in_block`.
+pub fn detect_active_citation_trigger(
+    block_text: &str,
+    cursor_in_block: usize,
+) -> Option<CitationTrigger> {
+    let cursor = cursor_in_block.min(block_text.len());
+    if !block_text.is_char_boundary(cursor) {
+        return None;
+    }
+    let before = &block_text[..cursor];
+    let open = before.rfind("[@")?;
+    let query = &before[open + 2..];
+    // Closing `]` or newline between `[@` and cursor means the citation is already finished.
+    if query.contains(']') || query.contains('\n') {
+        return None;
+    }
+    let mut replace_end = cursor;
+    if block_text[cursor..].starts_with(']') {
+        replace_end += 1;
+    }
+    Some(CitationTrigger {
+        replace_range: open..replace_end,
+        query: query.to_owned(),
+    })
+}
+
+/// Inserts, updates, or removes the managed bibliography/footnotes block inside `doc`.
+/// Returns `true` if `doc` changed, or `false` if the block was already identical.
+pub fn upsert_managed_bibliography(doc: &mut DocumentBuffer, rendered_markdown: &str) -> bool {
+    let body = rendered_markdown.trim();
+    let existing = find_managed_bibliography_range(doc);
+
+    if body.is_empty() {
+        let Some(range) = existing else {
+            return false;
+        };
+        // Strip preceding blank-line separator cleanly so no dangling newlines remain.
+        let mut start = range.start;
+        let rope = doc.rope();
+        while start > 0 && rope.byte(start - 1) == b'\n' {
+            start -= 1;
+        }
+        doc.replace_range(start..range.end, "", start);
+        return true;
+    }
+
+    let managed_block = format!("{BIBLIOGRAPHY_START}\n{body}\n{BIBLIOGRAPHY_END}");
+
+    if let Some(range) = existing {
+        let current: Cow<'_, str> = Cow::from(doc.rope().byte_slice(range.clone()));
+        if current == managed_block {
+            return false;
+        }
+        let cursor = range.start;
+        doc.replace_range(range, &managed_block, cursor);
+        true
+    } else {
+        let len = doc.len_bytes();
+        let prefix = if len == 0 {
+            ""
+        } else if doc.rope().byte(len - 1) == b'\n' {
+            if len >= 2 && doc.rope().byte(len - 2) == b'\n' {
+                ""
+            } else {
+                "\n"
+            }
+        } else {
+            "\n\n"
+        };
+        let insertion = format!("{prefix}{managed_block}");
+        doc.replace_range(len..len, &insertion, len);
+        true
+    }
+}
+
+fn find_managed_bibliography_range(doc: &DocumentBuffer) -> Option<Range<usize>> {
+    let rope = doc.rope();
+    let mut end_byte = None;
+    let mut start_byte = None;
+    for line_idx in (0..rope.len_lines()).rev() {
+        let line: Cow<'_, str> = Cow::from(rope.line(line_idx));
+        let trimmed = line.trim();
+        let line_start = rope.line_to_byte(line_idx);
+        if end_byte.is_none() && trimmed == BIBLIOGRAPHY_END {
+            let mut end = line_start + line.len();
+            while end > line_start && matches!(rope.byte(end - 1), b'\n' | b'\r') {
+                end -= 1;
+            }
+            end_byte = Some(end);
+        } else if end_byte.is_some() && trimmed == BIBLIOGRAPHY_START {
+            start_byte = Some(line_start);
+            break;
+        }
+    }
+    match (start_byte, end_byte) {
+        (Some(s), Some(e)) if s <= e => Some(s..e),
+        _ => None,
+    }
+}
+
+fn push_verbatim(
+    block_text: &str,
+    raw_range: Range<usize>,
+    style: RunStyle,
+    display_text: &mut String,
+    runs: &mut Vec<StyledRun>,
+    segments: &mut Vec<(Range<usize>, Range<usize>)>,
+) {
+    if raw_range.is_empty() {
+        return;
+    }
+    let d_start = display_text.len();
+    display_text.push_str(&block_text[raw_range.clone()]);
+    let d_end = display_text.len();
+    segments.push((raw_range, d_start..d_end));
+    runs.push(StyledRun {
+        display_range: d_start..d_end,
+        style,
+        object: None,
+    });
+}
+
+fn style_for_inline(kind: &InlineKind, base: RunStyle) -> RunStyle {
+    match kind {
+        InlineKind::Strong => RunStyle { bold: true, ..base },
+        InlineKind::Emphasis => RunStyle {
+            italic: true,
+            ..base
+        },
+        InlineKind::StrongEmphasis => RunStyle {
+            bold: true,
+            italic: true,
+            ..base
+        },
+        InlineKind::Code => RunStyle { code: true, ..base },
+        InlineKind::Strikethrough => RunStyle {
+            strikethrough: true,
+            ..base
+        },
+        InlineKind::Link { .. } => RunStyle { link: true, ..base },
+        InlineKind::Citation { .. } => RunStyle {
+            citation: true,
+            ..base
+        },
+        InlineKind::FootnoteRef { .. } => RunStyle {
+            footnote_ref: true,
+            ..base
+        },
+        InlineKind::InlineMath { .. } | InlineKind::Image { .. } => base,
+    }
+}
+
+fn try_parse_frontmatter(trimmed: &str) -> Option<String> {
+    let mut lines = trimmed.lines();
+    if lines.next()?.trim() != "---" {
+        return None;
+    }
+    let rest: Vec<&str> = lines.collect();
+    if rest.is_empty() {
+        return None;
+    }
+    let last = rest.last()?.trim();
+    if last != "---" && last != "..." {
+        return None;
+    }
+    Some(rest[..rest.len() - 1].join("\n"))
+}
+
+fn try_parse_fenced_code(trimmed: &str) -> Option<(String, String)> {
+    let mut lines = trimmed.lines();
+    let first = lines.next()?.trim();
+    let bytes = first.as_bytes();
+    let fence_ch = *bytes.first()?;
+    if fence_ch != b'`' && fence_ch != b'~' {
+        return None;
+    }
+    let count = bytes.iter().take_while(|&&b| b == fence_ch).count();
+    if count < 3 {
+        return None;
+    }
+    let lang = first[count..].trim().to_owned();
+    let mut body: Vec<&str> = lines.collect();
+    if let Some(last) = body.last() {
+        let lt = last.trim().as_bytes();
+        if lt.len() >= count && lt.iter().all(|&b| b == fence_ch) {
+            body.pop();
+        }
+    }
+    Some((lang, body.join("\n")))
+}
+
+fn try_parse_display_math(trimmed: &str) -> Option<String> {
+    let mut lines = trimmed.lines();
+    if lines.next()?.trim() != "$$" {
+        return None;
+    }
+    let mut body: Vec<&str> = lines.collect();
+    if body.last().is_some_and(|l| l.trim() == "$$") {
+        body.pop();
+    }
+    Some(body.join("\n"))
+}
+
+fn is_thematic_break(trimmed: &str) -> bool {
+    if trimmed.contains('\n') {
+        return false;
+    }
+    let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.len() < 3 {
+        return false;
+    }
+    let first = compact.chars().next().unwrap_or(' ');
+    matches!(first, '-' | '*' | '_') && compact.chars().all(|c| c == first)
+}
+
+fn try_parse_heading(block_text: &str) -> Option<(u8, usize)> {
+    let bytes = block_text.as_bytes();
+    let hashes = bytes.iter().take_while(|&&b| b == b'#').count();
+    if !(1..=6).contains(&hashes) {
+        return None;
+    }
+    if bytes.get(hashes) == Some(&b' ') {
+        Some((hashes as u8, hashes + 1))
+    } else {
+        None
+    }
+}
+
+fn try_parse_gfm_table(trimmed: &str) -> Option<BlockKind> {
+    let lines: Vec<&str> = trimmed.lines().collect();
+    if lines.len() < 2 {
+        return None;
+    }
+    if !lines[0].contains('|') || !lines[1].contains('|') {
+        return None;
+    }
+    let sep_cells = split_table_row(lines[1]);
+    if sep_cells.is_empty() {
+        return None;
+    }
+    let mut alignments = Vec::with_capacity(sep_cells.len());
+    for cell in &sep_cells {
+        let c = cell.trim();
+        let left = c.starts_with(':');
+        let right = c.ends_with(':');
+        let core = c.trim_start_matches(':').trim_end_matches(':');
+        if core.is_empty() || !core.bytes().all(|b| b == b'-') {
+            return None;
+        }
+        alignments.push(match (left, right) {
+            (true, true) => TableAlign::Center,
+            (true, false) => TableAlign::Left,
+            (false, true) => TableAlign::Right,
+            (false, false) => TableAlign::None,
+        });
+    }
+    let headers = split_table_row(lines[0]);
+    let mut rows = Vec::new();
+    for line in &lines[2..] {
+        if line.contains('|') {
+            rows.push(split_table_row(line));
+        }
+    }
+    Some(BlockKind::Table {
+        headers,
+        alignments,
+        rows,
+    })
+}
+
+fn split_table_row(line: &str) -> Vec<String> {
+    let trimmed = line.trim();
+    let inner = trimmed
+        .strip_prefix('|')
+        .unwrap_or(trimmed)
+        .strip_suffix('|')
+        .unwrap_or(trimmed.strip_prefix('|').unwrap_or(trimmed));
+    inner.split('|').map(|c| c.trim().to_owned()).collect()
+}
+
+fn try_parse_footnote_def(block_text: &str) -> Option<(String, usize)> {
+    let rest = block_text.strip_prefix("[^")?;
+    let close = rest.find("]:")?;
+    let label = &rest[..close];
+    if label.is_empty() || label.contains(char::is_whitespace) {
+        return None;
+    }
+    let mut body_start = 2 + close + 2;
+    if block_text.as_bytes().get(body_start) == Some(&b' ') {
+        body_start += 1;
+    }
+    Some((label.to_owned(), body_start))
+}
+
+fn try_parse_list_item(block_text: &str) -> Option<(bool, String, usize)> {
+    let leading = block_text.len() - block_text.trim_start_matches(' ').len();
+    let rest = &block_text[leading..];
+    if rest.starts_with("- ") || rest.starts_with("* ") || rest.starts_with("+ ") {
+        return Some((false, rest[..1].to_owned(), leading + 2));
+    }
+    let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits > 0
+        && let Some(after) = rest.as_bytes().get(digits)
+        && (*after == b'.' || *after == b')')
+        && rest.as_bytes().get(digits + 1) == Some(&b' ')
+    {
+        return Some((true, rest[..=digits].to_owned(), leading + digits + 2));
+    }
+    None
+}
+
+/// Single-pass linear inline Markdown scanner supporting code spans, inline LaTeX math,
+/// images, Pandoc citations, footnote references, links, bold, italic, and strikethrough.
+fn parse_inlines(text: &str, start_offset: usize) -> Vec<InlineSpan> {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = start_offset.min(len);
+    let mut spans = Vec::new();
+
+    while i < len {
+        match bytes[i] {
+            b'\\' => {
+                // Skip escaped character.
+                i += 1;
+                if i < len {
+                    i += text[i..].chars().next().map_or(1, char::len_utf8);
+                }
+            }
+            b'`' => {
+                let tick_count = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+                let content_start = i + tick_count;
+                if let Some(close_rel) = find_closing_ticks(bytes, content_start, tick_count) {
+                    let content_end = content_start + close_rel;
+                    let raw_end = content_end + tick_count;
+                    spans.push(InlineSpan {
+                        raw_range: i..raw_end,
+                        content_range: content_start..content_end,
+                        kind: InlineKind::Code,
+                    });
+                    i = raw_end;
+                    continue;
+                }
+                i += tick_count;
+            }
+            b'$' if bytes.get(i + 1) != Some(&b'$') => {
+                let content_start = i + 1;
+                if content_start < len
+                    && !bytes[content_start].is_ascii_whitespace()
+                    && let Some(rel) = find_closing_dollar(bytes, content_start)
+                    && rel > 0
+                {
+                    let content_end = content_start + rel;
+                    let tex = text[content_start..content_end].to_owned();
+                    let raw_end = content_end + 1;
+                    spans.push(InlineSpan {
+                        raw_range: i..raw_end,
+                        content_range: content_start..content_end,
+                        kind: InlineKind::InlineMath { tex },
+                    });
+                    i = raw_end;
+                    continue;
+                }
+                i += 1;
+            }
+            b'!' if bytes.get(i + 1) == Some(&b'[') => {
+                if let Some((alt_range, url_range, raw_end)) = parse_bracket_paren(text, i + 1) {
+                    let alt = text[alt_range.clone()].to_owned();
+                    let path = text[url_range].to_owned();
+                    spans.push(InlineSpan {
+                        raw_range: i..raw_end,
+                        content_range: alt_range,
+                        kind: InlineKind::Image { alt, path },
+                    });
+                    i = raw_end;
+                    continue;
+                }
+                i += 1;
+            }
+            b'[' => {
+                // Pandoc citation: `[@key]` / `[@key, p. 42; @b]`
+                if bytes.get(i + 1) == Some(&b'@')
+                    && let Some(close_rel) = text[i + 1..].find(']')
+                {
+                    let content_start = i + 1;
+                    let content_end = content_start + close_rel;
+                    let raw_end = content_end + 1;
+                    if let Some(items) = parse_citation_items(&text[content_start..content_end]) {
+                        spans.push(InlineSpan {
+                            raw_range: i..raw_end,
+                            content_range: content_start..content_end,
+                            kind: InlineKind::Citation { items },
+                        });
+                        i = raw_end;
+                        continue;
+                    }
+                }
+                // Footnote reference: `[^label]` (not followed by `:`)
+                if bytes.get(i + 1) == Some(&b'^')
+                    && let Some(close_rel) = text[i + 2..].find(']')
+                {
+                    let content_start = i + 2;
+                    let content_end = content_start + close_rel;
+                    let raw_end = content_end + 1;
+                    if bytes.get(raw_end) != Some(&b':')
+                        && content_start < content_end
+                        && !text[content_start..content_end].contains(char::is_whitespace)
+                    {
+                        spans.push(InlineSpan {
+                            raw_range: i..raw_end,
+                            content_range: content_start..content_end,
+                            kind: InlineKind::FootnoteRef {
+                                label: text[content_start..content_end].to_owned(),
+                            },
+                        });
+                        i = raw_end;
+                        continue;
+                    }
+                }
+                // Standard Markdown link: `[label](url)`
+                if let Some((label_range, url_range, raw_end)) = parse_bracket_paren(text, i) {
+                    spans.push(InlineSpan {
+                        raw_range: i..raw_end,
+                        content_range: label_range,
+                        kind: InlineKind::Link {
+                            url: text[url_range].to_owned(),
+                        },
+                    });
+                    i = raw_end;
+                    continue;
+                }
+                i += 1;
+            }
+            b'~' if bytes.get(i + 1) == Some(&b'~') => {
+                if let Some(rel) = text[i + 2..].find("~~")
+                    && rel > 0
+                {
+                    let content_start = i + 2;
+                    let content_end = content_start + rel;
+                    spans.push(InlineSpan {
+                        raw_range: i..(content_end + 2),
+                        content_range: content_start..content_end,
+                        kind: InlineKind::Strikethrough,
+                    });
+                    i = content_end + 2;
+                    continue;
+                }
+                i += 2;
+            }
+            b'*' | b'_' => {
+                let delim = bytes[i];
+                let run_len = bytes[i..].iter().take_while(|&&b| b == delim).count().min(3);
+                let marker = std::str::from_utf8(&bytes[i..i + run_len]).unwrap_or("");
+                let content_start = i + run_len;
+                if content_start < len
+                    && !bytes[content_start].is_ascii_whitespace()
+                    && let Some(rel) = text[content_start..].find(marker)
+                    && rel > 0
+                    && !bytes[content_start + rel - 1].is_ascii_whitespace()
+                {
+                    let content_end = content_start + rel;
+                    let raw_end = content_end + run_len;
+                    let kind = match run_len {
+                        3 => InlineKind::StrongEmphasis,
+                        2 => InlineKind::Strong,
+                        _ => InlineKind::Emphasis,
+                    };
+                    spans.push(InlineSpan {
+                        raw_range: i..raw_end,
+                        content_range: content_start..content_end,
+                        kind,
+                    });
+                    i = raw_end;
+                    continue;
+                }
+                i += run_len;
+            }
+            _ => {
+                i += text[i..].chars().next().map_or(1, char::len_utf8);
+            }
+        }
+    }
+
+    spans
+}
+
+fn find_closing_ticks(bytes: &[u8], start: usize, count: usize) -> Option<usize> {
+    let mut j = start;
+    while j < bytes.len() {
+        if bytes[j] == b'`' {
+            let run = bytes[j..].iter().take_while(|&&b| b == b'`').count();
+            if run == count {
+                return Some(j - start);
+            }
+            j += run;
+        } else {
+            j += 1;
+        }
+    }
+    None
+}
+
+fn find_closing_dollar(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut j = start;
+    while j < bytes.len() {
+        if bytes[j] == b'\\' {
+            j += 2;
+            continue;
+        }
+        if bytes[j] == b'\n' {
+            return None;
+        }
+        if bytes[j] == b'$' && !bytes[j - 1].is_ascii_whitespace() {
+            return Some(j - start);
+        }
+        j += 1;
+    }
+    None
+}
+
+fn parse_bracket_paren(text: &str, open_bracket: usize) -> Option<(Range<usize>, Range<usize>, usize)> {
+    let close_bracket = open_bracket + 1 + text[open_bracket + 1..].find(']')?;
+    if text.as_bytes().get(close_bracket + 1) != Some(&b'(') {
+        return None;
+    }
+    let url_start = close_bracket + 2;
+    let url_end = url_start + text[url_start..].find(')')?;
+    Some((
+        (open_bracket + 1)..close_bracket,
+        url_start..url_end,
+        url_end + 1,
+    ))
+}
+
+fn parse_citation_items(inner: &str) -> Option<Vec<CitationToken>> {
+    let mut items = Vec::new();
+    for part in inner.split(';') {
+        let p = part.trim();
+        let after_at = p.strip_prefix('@')?;
+        let (key_part, locator) = match after_at.split_once(',') {
+            Some((k, loc)) => {
+                let loc = loc.trim();
+                (k.trim(), (!loc.is_empty()).then(|| loc.to_owned()))
+            }
+            None => (after_at.trim(), None),
+        };
+        if key_part.is_empty() || key_part.contains(char::is_whitespace) {
+            return None;
+        }
+        items.push(CitationToken {
+            key: key_part.to_owned(),
+            locator,
+        });
+    }
+    if items.is_empty() { None } else { Some(items) }
+}

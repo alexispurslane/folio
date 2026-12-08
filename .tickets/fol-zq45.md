@@ -1,6 +1,6 @@
 ---
 id: fol-zq45
-status: open
+status: closed
 deps: [fol-q6em]
 links: []
 created: 2026-12-08T17:17:09Z
