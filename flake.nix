@@ -81,8 +81,8 @@
             ];
 
             buildInputs = [
+              pkgs.aws-lc
               pkgs.sqlite
-              pkgs.openssl
             ]
             ++ linuxRuntimeLibs;
 
