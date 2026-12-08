@@ -194,3 +194,14 @@ fn upserts_managed_bibliography_block_idempotently_and_removes_when_empty() {
     doc.check_invariants();
     assert_eq!(doc.text(), "Essay body citing [@smith2020].");
 }
+
+#[test]
+fn citation_trigger_ignores_inline_code_backticks_and_prose_after_backtick() {
+    let line = "Type `[@` anywhere to search bookmarks and press `Tab`.";
+    assert!(detect_active_citation_trigger(line, line.len()).is_none());
+    assert!(detect_active_citation_trigger(line, 8).is_none());
+
+    let real = "See [@bring";
+    let trig = detect_active_citation_trigger(real, real.len()).expect("active trigger");
+    assert_eq!(trig.query, "bring");
+}

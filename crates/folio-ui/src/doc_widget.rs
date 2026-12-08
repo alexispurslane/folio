@@ -50,6 +50,13 @@ pub enum DocumentSignal {
         pane_id: u64,
         hovered: Option<VisibleBlockRect>,
     },
+    BlockDragMoved {
+        pane_id: u64,
+        window_y: f32,
+    },
+    BlockDragReleased {
+        pane_id: u64,
+    },
     ContextMenuRequested {
         pane_id: u64,
         pane_local_x: f32,
@@ -108,6 +115,7 @@ pub struct LiveTabModel {
     pub last_viewport_height: f32,
     pub canvas_origin_x: f32,
     pub canvas_origin_y: f32,
+    pub last_pointer_window_y: f32,
     pub ime_preedit: Option<String>,
     pub last_caret_rect: Rect,
     pub visible_blocks: Vec<VisibleBlockRect>,
@@ -132,6 +140,7 @@ impl LiveTabModel {
             last_viewport_height: 800.0,
             canvas_origin_x: 0.0,
             canvas_origin_y: 0.0,
+            last_pointer_window_y: 0.0,
             ime_preedit: None,
             last_caret_rect: Rect {
                 x: 48.0,
@@ -223,6 +232,7 @@ pub struct DocumentWidget<Message> {
     pub is_focused: bool,
     pub accepts_keyboard: bool,
     pub autocomplete_open: bool,
+    pub block_drag_pending: bool,
     pub block_drag_active: Option<usize>,
     pub drop_indicator_y: Option<f32>,
     pub tab: Arc<Mutex<LiveTabModel>>,
@@ -332,8 +342,17 @@ where
                 }
             }
 
-            Event::Mouse(mouse::Event::CursorMoved { .. }) => {
-                if self.block_drag_active.is_some() {
+            Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                if let Ok(mut tab) = self.tab.lock() {
+                    tab.last_pointer_window_y = position.y;
+                }
+                if self.block_drag_pending {
+                    shell.publish((self.on_signal)(DocumentSignal::BlockDragMoved {
+                        pane_id: self.pane_id,
+                        window_y: position.y,
+                    }));
+                    shell.request_redraw();
+                    shell.capture_event();
                     return;
                 }
                 // Check if currently drag-selecting text.
@@ -357,21 +376,41 @@ where
                 if let Some(pos) = cursor.position_in(bounds) {
                     let mut emit_change: Option<Option<VisibleBlockRect>> = None;
                     if let Ok(mut tab) = self.tab.lock() {
-                        let last_idx = tab.visible_blocks.len().saturating_sub(1);
-                        let found = tab
-                            .visible_blocks
-                            .iter()
-                            .enumerate()
-                            .find_map(|(i, &br)| {
-                                // Generous left gutter (+52px) so moving onto the drag gripper
-                                // stays hovered; bottom overhang (+14px) on the last visible block
-                                // so its bottom `+` bar stays easy to reach.
-                                let extra_bot = if i == last_idx { 14.0 } else { 0.0 };
-                                let in_x = pos.x >= (br.x - 52.0).max(0.0)
-                                    && pos.x <= br.x + br.width + 20.0;
-                                let in_y = pos.y >= br.y && pos.y < br.y + br.height + extra_bot;
-                                (in_x && in_y).then_some(br)
-                            });
+                        // Sticky control apron: keep the currently hovered block active while
+                        // the pointer is moving onto its left drag gripper OR its bottom `+` bar
+                        // so moving down to click `+` never flips hover to the next block early.
+                        let sticky_current = tab.hovered_block.and_then(|cur_idx| {
+                            tab.visible_blocks
+                                .iter()
+                                .copied()
+                                .find(|br| br.block_idx == cur_idx)
+                                .filter(|br| {
+                                    let on_left_grip = pos.x >= (br.x - 52.0).max(0.0)
+                                        && pos.x <= br.x + 8.0
+                                        && pos.y >= br.y - 4.0
+                                        && pos.y <= br.y + br.height + 4.0;
+                                    let on_bottom_plus = pos.x >= br.x
+                                        && pos.x <= br.x + br.width
+                                        && pos.y >= br.y + br.height - 16.0
+                                        && pos.y <= br.y + br.height + 12.0;
+                                    on_left_grip || on_bottom_plus
+                                })
+                        });
+
+                        let found = sticky_current.or_else(|| {
+                            let last_idx = tab.visible_blocks.len().saturating_sub(1);
+                            tab.visible_blocks
+                                .iter()
+                                .enumerate()
+                                .find_map(|(i, &br)| {
+                                    let extra_bot = if i == last_idx { 16.0 } else { 0.0 };
+                                    let in_x = pos.x >= (br.x - 52.0).max(0.0)
+                                        && pos.x <= br.x + br.width + 20.0;
+                                    let in_y =
+                                        pos.y >= br.y && pos.y < br.y + br.height + extra_bot;
+                                    (in_x && in_y).then_some(br)
+                                })
+                        });
                         let new_idx = found.map(|b| b.block_idx);
                         if new_idx != tab.hovered_block {
                             tab.hovered_block = new_idx;
@@ -409,6 +448,14 @@ where
             }
 
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                if self.block_drag_pending {
+                    shell.publish((self.on_signal)(DocumentSignal::BlockDragReleased {
+                        pane_id: self.pane_id,
+                    }));
+                    shell.request_redraw();
+                    shell.capture_event();
+                    return;
+                }
                 if let Ok(mut tab) = self.tab.lock()
                     && tab.drag_selection.take().is_some()
                 {
@@ -689,7 +736,7 @@ impl<Message> DocumentWidget<Message> {
         // Detect double-click (word) and triple-click (whole block).
         let now = Instant::now();
         let is_multi = tab.last_click_time.is_some_and(|t| {
-            now.duration_since(t) <= Duration::from_millis(420)
+            now.duration_since(t) <= Duration::from_millis(500)
                 && (local_x - tab.last_click_pos.0).hypot(local_y - tab.last_click_pos.1) <= 6.0
         });
         tab.click_streak = if is_multi {
@@ -965,9 +1012,34 @@ impl<Message> DocumentWidget<Message> {
             return;
         };
 
-        // Route typing directly into active incremental search (`C-s` / `C-r`).
-        if tab.session.isearch.is_some() {
+        // Route typing, Enter, and Escape directly inside active incremental search (`C-s` / `C-r`).
+        let had_isearch = tab.session.isearch.is_some();
+        if had_isearch {
             match stroke.key {
+                Key::Enter if !stroke.mods.ctrl && !stroke.mods.alt => {
+                    // Accept the current match and exit I-search without inserting a newline.
+                    tab.session.isearch = None;
+                    shell.request_redraw();
+                    shell.publish((self.on_signal)(DocumentSignal::StatusChanged {
+                        pane_id: self.pane_id,
+                        prefix: None,
+                        isearch_query: None,
+                    }));
+                    return;
+                }
+                Key::Escape => {
+                    if let Some(st) = tab.session.isearch.take() {
+                        tab.session.cursor = doc.clamp_pos(st.origin_cursor);
+                        tab.scroll_caret_into_view(&doc);
+                    }
+                    shell.request_redraw();
+                    shell.publish((self.on_signal)(DocumentSignal::StatusChanged {
+                        pane_id: self.pane_id,
+                        prefix: None,
+                        isearch_query: None,
+                    }));
+                    return;
+                }
                 Key::Char(c) if !stroke.mods.ctrl && !stroke.mods.alt && !stroke.mods.meta => {
                     tab.session.isearch_push_char(&doc, c);
                     tab.scroll_caret_into_view(&doc);
@@ -1026,6 +1098,20 @@ impl<Message> DocumentWidget<Message> {
         );
         if !is_visual_vert {
             tab.preferred_visual_x = None;
+        }
+
+        // Any non-isearch command exits active I-search cleanly before running.
+        if had_isearch
+            && !matches!(
+                outcome,
+                KeyOutcome::Command(
+                    EditorCommand::ISearchForward
+                        | EditorCommand::ISearchBackward
+                        | EditorCommand::KeyboardQuit
+                ) | KeyOutcome::PendingPrefix(_)
+            )
+        {
+            tab.session.isearch = None;
         }
 
         let mut app_cmd: Option<EditorCommand> = None;
@@ -1096,7 +1182,7 @@ impl<Message> DocumentWidget<Message> {
                 command,
             }));
         }
-        if had_prefix != now_prefix || isearch_q.is_some() {
+        if had_prefix != now_prefix || had_isearch != isearch_q.is_some() || isearch_q.is_some() {
             shell.publish((self.on_signal)(DocumentSignal::StatusChanged {
                 pane_id: self.pane_id,
                 prefix: now_prefix,

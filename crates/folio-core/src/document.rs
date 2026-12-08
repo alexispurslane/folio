@@ -1403,6 +1403,22 @@ impl DocumentBuffer {
             );
         }
 
+        // Backspace at offset 0 of a non-empty Code or LaTeX block downgrades it to Text
+        // (preserving all content, splitting multi-line blocks cleanly into Text paragraphs)
+        // instead of destroying it into the previous block.
+        if matches!(data, BlockData::Code { ref code, .. } if code.len_bytes() > 0)
+            || matches!(data, BlockData::Latex { ref tex } if tex.len_bytes() > 0)
+        {
+            let raw = data.editable_text().into_owned();
+            let text_blocks: Vec<BlockData> = raw
+                .split('\n')
+                .map(|line| BlockData::Text {
+                    text: Rope::from_str(line),
+                })
+                .collect();
+            return self.splice_with_undo(b_idx, 1, text_blocks, pos, DocPos::new(b_idx, 0));
+        }
+
         if matches!(data, BlockData::Divider)
             || matches!(data, BlockData::Code { ref code, .. } if code.len_bytes() == 0)
             || matches!(data, BlockData::Latex { ref tex } if tex.len_bytes() == 0)
@@ -1464,10 +1480,12 @@ impl DocumentBuffer {
                     DocPos::new(b_idx - 1, prev_end),
                 );
             }
+            // Do not merge prose into a preceding Code/LaTeX/Table/Image block or unexpectedly
+            // jump the caret into it while the current block still holds text.
             return EditOutcome {
                 version: self.version,
                 dirty_blocks: b_idx..b_idx,
-                new_cursor: DocPos::new(b_idx - 1, prev_end),
+                new_cursor: pos,
             };
         }
 

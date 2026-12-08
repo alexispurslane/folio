@@ -65,6 +65,8 @@ pub struct VisibleBlockRect {
     pub content_indent_x: f32,
     /// Vertical offset inside `[y, y + height]` where this block's editable text begins.
     pub content_top_pad_y: f32,
+    /// Viewport Y coordinate aligned with the visual top of the block's first line (for the gripper).
+    pub grip_y: f32,
 }
 
 /// Parameters controlling how one document viewport frame is rendered.
@@ -597,6 +599,25 @@ where
             ),
         };
 
+        let grip_y = match data {
+            BlockData::Heading { level, .. } => {
+                let scale_h = match *level {
+                    1 => 1.72,
+                    2 => 1.42,
+                    3 => 1.22,
+                    _ => 1.08,
+                };
+                let lh = frame_typo.font_size_px * scale_h * frame_typo.line_height_mult;
+                block_y_f32 + (lh * 0.5 - 12.0).max(2.0)
+            }
+            BlockData::Code { .. }
+            | BlockData::Latex { .. }
+            | BlockData::Table { .. }
+            | BlockData::Image { .. } => block_y_f32 + 6.0,
+            BlockData::Divider => block_y_f32 + 2.0,
+            _ => block_y_f32 + 2.0,
+        };
+
         block_rects.push(VisibleBlockRect {
             block_idx,
             block_type: data.block_type(),
@@ -606,6 +627,7 @@ where
             height: measured_height,
             content_indent_x: indent_x,
             content_top_pad_y: top_inner_y,
+            grip_y,
         });
 
         measured_updates.push((block_idx, block_arc.generation, measured_height));

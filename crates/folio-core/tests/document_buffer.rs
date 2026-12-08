@@ -441,3 +441,35 @@ fn sub_millisecond_keystrokes_and_exact_word_counts_inside_1mb_single_block() {
         "height update with live 1MB snapshot took {height_us:.1}us (budget < 500us)"
     );
 }
+
+#[test]
+fn backspace_at_start_of_non_empty_code_and_latex_downgrades_instead_of_merging() {
+    let mut doc = DocumentBuffer::from_blocks(vec![
+        BlockData::heading(1, "HeadingAbove"),
+        BlockData::code("rust", "let x = 1;\nlet y = 2;"),
+        BlockData::latex("\\frac{a}{b}"),
+        BlockData::text("after"),
+    ]);
+
+    // Backspace at offset 0 of non-empty Code downgrades to Text lines without touching H1 above.
+    let o1 = doc.smart_backspace(DocPos::new(1, 0), None);
+    doc.check_invariants();
+    assert_eq!(doc.block(0).data, BlockData::heading(1, "HeadingAbove"));
+    assert_eq!(doc.block(1).data, BlockData::text("let x = 1;"));
+    assert_eq!(doc.block(2).data, BlockData::text("let y = 2;"));
+    assert_eq!(o1.new_cursor, DocPos::new(1, 0));
+
+    // Backspace at offset 0 of non-empty Text right below LaTeX stays safely in the Text block.
+    let latex_idx = 3;
+    let text_idx = 4;
+    let o2 = doc.smart_backspace(DocPos::new(text_idx, 0), None);
+    assert_eq!(o2.new_cursor, DocPos::new(text_idx, 0));
+    assert_eq!(doc.block(latex_idx).data, BlockData::latex("\\frac{a}{b}"));
+    assert_eq!(doc.block(text_idx).data, BlockData::text("after"));
+
+    // Backspace at offset 0 of non-empty LaTeX downgrades it to Text cleanly.
+    let o3 = doc.smart_backspace(DocPos::new(latex_idx, 0), None);
+    doc.check_invariants();
+    assert_eq!(doc.block(latex_idx).data, BlockData::text("\\frac{a}{b}"));
+    assert_eq!(o3.new_cursor, DocPos::new(latex_idx, 0));
+}

@@ -117,7 +117,7 @@ struct BlockDragState {
     from_block: usize,
     anchor_x: f32,
     anchor_y: f32,
-    start_window_y: Option<f32>,
+    start_window_y: f32,
     moved: bool,
     drop_idx: usize,
     drop_indicator_y: Option<f32>,
@@ -568,19 +568,6 @@ impl FolioApp {
             }));
         }
 
-        // Track window pointer movement and release while reordering a block via its left gripper.
-        if self.block_drag.is_some() {
-            subs.push(event::listen_with(|ev, _status, _id| match ev {
-                Event::Mouse(mouse::Event::CursorMoved { position }) => {
-                    Some(Message::BlockDragMove(position.y))
-                }
-                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
-                    Some(Message::BlockDragRelease)
-                }
-                _ => None,
-            }));
-        }
-
         // Dismiss modal popovers, menus, or autocomplete cleanly on Escape.
         if self.settings_open
             || self.kill_ring_picker.is_some()
@@ -632,14 +619,23 @@ impl FolioApp {
                         ))),
                     );
                 }
+                self.workspace.focused_pane = pane_id;
+                self.settings_open = false;
+                self.dismiss_pane_popups();
+                self.hovered_block = None;
+                self.autocomplete = None;
+                self.editor_has_focus = true;
+                self.sync_active_inline_labels();
                 Task::none()
             }
 
             Message::SelectTab(pane_id, idx) => {
                 self.workspace.select_tab(pane_id, idx);
+                self.workspace.focused_pane = pane_id;
                 self.dismiss_pane_popups();
                 self.hovered_block = None;
                 self.autocomplete = None;
+                self.editor_has_focus = true;
                 self.sync_active_inline_labels();
                 Task::none()
             }
@@ -904,7 +900,10 @@ impl FolioApp {
                         let clamped_block = block_idx.min(doc.block_count().saturating_sub(1));
                         tab.session.cursor = DocPos::new(clamped_block, 0);
                         tab.session.clear_selection();
-                        tab.scroll_y = (doc.block_y_offset(clamped_block) - 96.0).max(0.0);
+                        let max_scroll =
+                            (doc.total_height() - f64::from(tab.last_viewport_height) + 200.0)
+                                .max(0.0);
+                        tab.scroll_y = (doc.block_y_offset(clamped_block) - 48.0).clamp(0.0, max_scroll);
                     }
                 }
                 Task::none()
@@ -960,12 +959,25 @@ impl FolioApp {
                 self.block_menu = None;
                 self.context_menu = None;
                 self.autocomplete = None;
+                let start_wy = self
+                    .workspace
+                    .active_tab_of(pane_id)
+                    .and_then(|e| self.tab_models.get(&e.tab_id))
+                    .and_then(|arc| arc.lock().ok())
+                    .map(|t| {
+                        if t.last_pointer_window_y > 0.0 {
+                            t.last_pointer_window_y
+                        } else {
+                            t.canvas_origin_y + anchor_y + 12.0
+                        }
+                    })
+                    .unwrap_or(anchor_y + 48.0);
                 self.block_drag = Some(BlockDragState {
                     pane_id,
                     from_block: block_idx,
                     anchor_x,
                     anchor_y,
-                    start_window_y: None,
+                    start_window_y: start_wy,
                     moved: false,
                     drop_idx: block_idx,
                     drop_indicator_y: None,
@@ -975,8 +987,7 @@ impl FolioApp {
 
             Message::BlockDragMove(window_y) => {
                 if let Some(ref mut drag) = self.block_drag {
-                    let start_wy = *drag.start_window_y.get_or_insert(window_y);
-                    if (window_y - start_wy).abs() > 5.0 {
+                    if (window_y - drag.start_window_y).abs() > 6.0 {
                         drag.moved = true;
                     }
                     if drag.moved
@@ -1403,7 +1414,13 @@ impl FolioApp {
             }
 
             DocumentSignal::Unfocused { .. } => {
-                self.editor_has_focus = false;
+                // Only yield editor focus to the right drawer when a text input is open there
+                // (Bookmarks search or Citation metadata editor), not when clicking Outline headings.
+                if self.active_drawer == Some(RightDrawer::AllBookmarks)
+                    || self.editing_citation.is_some()
+                {
+                    self.editor_has_focus = false;
+                }
                 Task::none()
             }
 
@@ -1417,6 +1434,12 @@ impl FolioApp {
                 }
                 Task::none()
             }
+
+            DocumentSignal::BlockDragMoved { window_y, .. } => {
+                self.update(Message::BlockDragMove(window_y))
+            }
+
+            DocumentSignal::BlockDragReleased { .. } => self.update(Message::BlockDragRelease),
 
             DocumentSignal::ContextMenuRequested {
                 pane_id,
@@ -2539,6 +2562,7 @@ impl FolioApp {
                 is_focused,
                 accepts_keyboard: is_focused && self.editor_has_focus && !modal_open,
                 autocomplete_open: ac_open,
+                block_drag_pending: drag_for_pane.is_some(),
                 block_drag_active: drag_for_pane
                     .filter(|d| d.moved)
                     .map(|d| d.from_block),
@@ -2585,7 +2609,7 @@ impl FolioApp {
             if br.y >= -4.0 && br.height > 4.0 {
                 // 1. Left-margin 6-dot drag gripper (`⋮⋮`): drag to reorder, click for Turn into / Duplicate / Delete.
                 let grip_x = (br.x - 32.0).max(4.0);
-                let grip_y = (br.y + 2.0).max(4.0);
+                let grip_y = br.grip_y.max(4.0);
                 let grip_icon = svg(svg::Handle::from_memory(GRIP_SVG))
                     .width(Length::Fixed(14.0))
                     .height(Length::Fixed(14.0))
@@ -3019,14 +3043,19 @@ impl FolioApp {
 
     fn view_citation_autocomplete<'a>(&'a self, ac: &'a AutocompleteState) -> Element<'a, Message> {
         let p = self.theme.palette();
+        let query_preview = truncate(&ac.trigger.query, 30);
         let mut list = column![
             row![
-                text(format!("Cite bookmark: [@{}", ac.trigger.query))
+                text(format!("Cite bookmark: [@{query_preview}"))
                     .size(11.0)
                     .color(rgba(p.muted_ink)),
                 space::horizontal(),
-                text("Tab to insert").size(10.0).color(rgba(p.muted_ink)),
+                text("Tab to insert")
+                    .size(10.0)
+                    .wrapping(text::Wrapping::None)
+                    .color(rgba(p.muted_ink)),
             ]
+            .spacing(8)
             .align_y(Alignment::Center),
             hairline_h(p.border),
         ]

@@ -680,9 +680,14 @@ pub fn detect_active_citation_trigger(
     }
     let before = &block_text[..cursor];
     let open = before.rfind("[@")?;
+    // Do not trigger citation autocomplete when `[@` sits inside an inline code span (odd backticks).
+    let backticks_before = before[..open].bytes().filter(|&b| b == b'`').count();
+    if backticks_before % 2 == 1 {
+        return None;
+    }
     let query = &before[open + 2..];
-    // Closing `]` or newline between `[@` and cursor means the citation is already finished.
-    if query.contains(']') || query.contains('\n') {
+    // Closing `]`, backtick, newline, or runaway length means this is not an active citation query.
+    if query.contains(']') || query.contains('`') || query.contains('\n') || query.len() > 80 {
         return None;
     }
     let mut replace_end = cursor;
