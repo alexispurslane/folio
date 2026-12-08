@@ -1,6 +1,6 @@
 ---
 id: fol-z8r8
-status: open
+status: closed
 deps: [fol-72wx, fol-wlgg, fol-zqe1]
 links: []
 created: 2026-12-08T17:17:09Z

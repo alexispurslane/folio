@@ -14,5 +14,6 @@ folio-cite.workspace = true
 folio-core.workspace = true
 folio-typo.workspace = true
 iced.workspace = true
+iced_wgpu = "0.14"
 rfd.workspace = true
 tokio.workspace = true

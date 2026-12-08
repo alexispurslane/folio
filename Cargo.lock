@@ -1313,6 +1313,7 @@ dependencies = [
  "folio-core",
  "folio-typo",
  "iced",
+ "iced_wgpu",
  "rfd",
  "tokio",
 ]
