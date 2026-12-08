@@ -11,9 +11,11 @@ use crate::workspace::{DocId, DropZone, PaneId, PaneNode, SplitAxis, TabId, Work
 use arc_swap::ArcSwap;
 use folio_cite::{
     BibliographyPlacement, BookmarkCitation, CitationSearchIndex, CitationStore, CitationStyle,
-    FirefoxSyncWatcher, FormattedDocumentCitations, MetadataUpdate, SearchHit,
-    discover_firefox_profiles, export_bibtex, export_csl_json, export_hayagriva_yaml, export_html,
-    fetch_url_metadata, format_document_citations,
+    CloudSyncBatch, FirefoxSyncCredentials, FirefoxSyncWatcher, FormattedDocumentCitations,
+    LibraryFilter, MetadataUpdate, PendingFxAuth, SearchHit, SyncEndpoints,
+    discover_firefox_profiles, exchange_code_for_credentials, export_bibtex, export_csl_json,
+    export_hayagriva_yaml, export_html, fetch_domain_favicon, fetch_url_metadata,
+    format_document_citations, normalize_domain, revoke_refresh_token, sync_cloud_collections,
 };
 use folio_core::{
     BlockType, CitationOccurrence, CitationTrigger, CommandEffect, DocPos, DocumentBuffer,
@@ -26,7 +28,7 @@ use folio_typo::{
 };
 use iced::clipboard;
 use iced::widget::{
-    Id, button, column, container, mouse_area, opaque, operation, pick_list, pin, row, rule,
+    Id, button, column, container, image, mouse_area, opaque, operation, pick_list, pin, row, rule,
     scrollable, space, stack, svg, text, text_input,
 };
 use iced::{
@@ -34,7 +36,7 @@ use iced::{
     Subscription, Task, Theme, Vector, event, keyboard, mouse, time,
 };
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::PathBuf;
@@ -43,6 +45,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const BOOKMARKS_PAGE_SIZE: usize = 25;
+
+type FaviconQueue = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
 
 /// Crisp 24x24 single-stroke gear icon (Lucide geometry) for the tab-bar settings button.
 const GEAR_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>"#;
@@ -276,7 +280,22 @@ pub enum Message {
     JumpToBlock(usize),
     BookmarksQueryChanged(String),
     BookmarksPageStep(isize),
+    SetLibraryFilter(LibraryFilter),
     CiteBookmarkKey(String),
+    ForgetUrl(String),
+    ForgetDomain(String),
+
+    // Direct Firefox Sync cloud account & on-demand favicons
+    StartFirefoxSyncSignIn,
+    FxaRedirectInputChanged(String),
+    CompleteFirefoxSyncSignIn,
+    CancelFirefoxSyncSignIn,
+    CopyFirefoxAuthUrl,
+    FirefoxSignInFinished(Result<FirefoxSyncCredentials, String>),
+    TriggerCloudSync,
+    CloudSyncFinished(Result<(FirefoxSyncCredentials, CloudSyncBatch), String>),
+    DisconnectFirefoxSync,
+    FaviconFetched(String, Option<Vec<u8>>),
 
     // Notion-style hover block inserter, left drag gripper, and block action menu
     OpenInsertPicker(PaneId, usize, f32, f32),
@@ -336,7 +355,18 @@ pub struct FolioApp {
     pub citation_store: Arc<Mutex<CitationStore>>,
     pub search_index: Arc<ArcSwap<CitationSearchIndex>>,
     _firefox_watcher: Option<FirefoxSyncWatcher>,
+    pending_bg_favicons: FaviconQueue,
     http_client: reqwest::Client,
+    favicon_client: reqwest::Client,
+
+    sync_creds: Option<FirefoxSyncCredentials>,
+    pending_fxa: Option<PendingFxAuth>,
+    fxa_redirect_input: String,
+    cloud_sync_in_flight: bool,
+    favicon_handles: HashMap<String, image::Handle>,
+    favicon_fetching: HashSet<String>,
+    favicon_missing: HashSet<String>,
+    library_filter: LibraryFilter,
 
     pub theme: PaperTheme,
     pub typo: TypographyConfig,
@@ -394,34 +424,65 @@ impl FolioApp {
                 CitationStore::open_in_memory().expect("in-memory SQLite store must initialize")
             });
         let initial_entries = store.list_all_with_usage().unwrap_or_default();
+        let initial_favicons = store.load_all_favicons().unwrap_or_default();
         let words_typed_today = store.words_typed_today().unwrap_or(0);
         let citation_store = Arc::new(Mutex::new(store));
         let search_index = Arc::new(ArcSwap::from_pointee(CitationSearchIndex::build(
             initial_entries,
         )));
+        let pending_bg_favicons: FaviconQueue = Arc::new(Mutex::new(Vec::new()));
 
-        // Spawn WAL-safe Firefox bookmark watcher on a background thread.
+        let favicon_handles: HashMap<String, image::Handle> = initial_favicons
+            .into_iter()
+            .map(|(dom, bytes)| (dom, image::Handle::from_bytes(bytes)))
+            .collect();
+
+        // Spawn WAL-safe local Firefox/Zen watcher (bookmarks + filtered history + favicons).
         let profiles = discover_firefox_profiles();
         let firefox_watcher = if !profiles.is_empty() {
             let store_bg = Arc::clone(&citation_store);
             let idx_bg = Arc::clone(&search_index);
-            Some(FirefoxSyncWatcher::spawn(profiles, move |raw_bookmarks| {
-                if raw_bookmarks.is_empty() {
-                    return;
-                }
-                if let Ok(mut guard) = store_bg.lock()
-                    && guard.upsert_firefox_bookmarks(&raw_bookmarks).is_ok()
-                    && let Ok(all) = guard.list_all_with_usage()
-                {
-                    idx_bg.store(Arc::new(CitationSearchIndex::build(all)));
-                }
-            }))
+            let fav_bg = Arc::clone(&pending_bg_favicons);
+            Some(FirefoxSyncWatcher::spawn_full(
+                profiles,
+                move |raw_bookmarks, raw_history, raw_favicons| {
+                    if let Ok(mut guard) = store_bg.lock() {
+                        let mut changed = false;
+                        if !raw_bookmarks.is_empty()
+                            && guard.upsert_firefox_bookmarks(&raw_bookmarks).is_ok()
+                        {
+                            changed = true;
+                        }
+                        if !raw_history.is_empty()
+                            && guard.upsert_history_entries(&raw_history).is_ok()
+                        {
+                            changed = true;
+                        }
+                        if !raw_favicons.is_empty() {
+                            let _ = guard.upsert_domain_favicons(&raw_favicons);
+                            if let Ok(mut q) = fav_bg.lock() {
+                                q.extend(raw_favicons);
+                            }
+                        }
+                        if changed && let Ok(all) = guard.list_all_with_usage() {
+                            idx_bg.store(Arc::new(CitationSearchIndex::build(all)));
+                        }
+                    }
+                },
+            ))
         } else {
             None
         };
 
+        let sync_creds = FirefoxSyncCredentials::default_path()
+            .and_then(|p| FirefoxSyncCredentials::load(&p).ok().flatten());
+
         let http_client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(6))
+            .timeout(Duration::from_secs(15))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        let favicon_client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(4))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
@@ -502,7 +563,17 @@ impl FolioApp {
             citation_store,
             search_index,
             _firefox_watcher: firefox_watcher,
+            pending_bg_favicons,
             http_client,
+            favicon_client,
+            sync_creds,
+            pending_fxa: None,
+            fxa_redirect_input: String::new(),
+            cloud_sync_in_flight: false,
+            favicon_handles,
+            favicon_fetching: HashSet::new(),
+            favicon_missing: HashSet::new(),
+            library_filter: LibraryFilter::All,
             theme: PaperTheme::PaperLight,
             typo: TypographyConfig::default(),
             raster_mode: RasterMode::Grayscale,
@@ -539,7 +610,12 @@ impl FolioApp {
         }
 
         app.refresh_document_citations(first_doc_id, false);
-        (app, Task::none())
+        let startup_task = if app.sync_creds.is_some() {
+            app.spawn_cloud_sync()
+        } else {
+            Task::none()
+        };
+        (app, startup_task)
     }
 
     fn title(&self) -> String {
@@ -557,6 +633,13 @@ impl FolioApp {
 
     fn subscription(&self) -> Subscription<Message> {
         let mut subs = vec![time::every(Duration::from_millis(75)).map(|_| Message::ConvergenceTick)];
+
+        // Periodically refresh Firefox Sync Cloud every 10 minutes when connected.
+        if self.sync_creds.is_some() && !self.cloud_sync_in_flight {
+            subs.push(
+                time::every(Duration::from_secs(600)).map(|_| Message::TriggerCloudSync),
+            );
+        }
 
         // Clear drag state if the mouse button is released outside a valid drop target.
         if self.dragging_tab.is_some() {
@@ -598,6 +681,15 @@ impl FolioApp {
                 {
                     for m in measured {
                         let _ = buf.apply_measured_height(m.block_idx, m.generation, m.height_px);
+                    }
+                }
+                if let Ok(mut pending) = self.pending_bg_favicons.try_lock()
+                    && !pending.is_empty()
+                {
+                    for (dom, bytes) in pending.drain(..) {
+                        self.favicon_missing.remove(&dom);
+                        self.favicon_handles
+                            .insert(dom, image::Handle::from_bytes(bytes));
                     }
                 }
                 Task::none()
@@ -883,7 +975,8 @@ impl FolioApp {
                 }
                 if self.active_drawer == Some(RightDrawer::AllBookmarks) {
                     self.editor_has_focus = false;
-                    return operation::focus(Id::new("bookmarks-search"));
+                    let fav_task = self.queue_visible_history_favicons();
+                    return Task::batch([operation::focus(Id::new("bookmarks-search")), fav_task]);
                 }
                 self.editor_has_focus = true;
                 Task::none()
@@ -1189,6 +1282,7 @@ impl FolioApp {
                     self.mark_document_dirty(tab_entry.doc_id);
                     if let Some(trig) = trigger_out {
                         let hits = self.search_index.load().search(&trig.query, 6);
+                        let domains: Vec<String> = hits.iter().map(|h| h.domain.clone()).collect();
                         self.autocomplete = Some(AutocompleteState {
                             pane_id: pane,
                             trigger: trig,
@@ -1196,6 +1290,7 @@ impl FolioApp {
                             hits,
                             selected: 0,
                         });
+                        return self.queue_missing_favicons(domains);
                     }
                 }
                 Task::none()
@@ -1204,16 +1299,212 @@ impl FolioApp {
             Message::BookmarksQueryChanged(q) => {
                 self.bookmarks_query = q;
                 self.bookmarks_page = 0;
-                Task::none()
+                self.queue_visible_history_favicons()
             }
 
             Message::BookmarksPageStep(delta) => {
                 let next = (self.bookmarks_page as isize + delta).max(0) as usize;
                 self.bookmarks_page = next;
-                Task::none()
+                self.queue_visible_history_favicons()
+            }
+
+            Message::SetLibraryFilter(filter) => {
+                self.library_filter = filter;
+                self.bookmarks_page = 0;
+                self.queue_visible_history_favicons()
             }
 
             Message::CiteBookmarkKey(cite_key) => self.insert_citation_at_active_cursor(&cite_key),
+
+            Message::ForgetUrl(url) => {
+                if let Ok(mut store) = self.citation_store.lock() {
+                    let _ = store.forget_url(&url);
+                    if let Ok(all) = store.list_all_with_usage() {
+                        self.search_index
+                            .store(Arc::new(CitationSearchIndex::build(all)));
+                    }
+                }
+                self.status_toast = format!("Forgot {}", truncate(&url, 48));
+                Task::none()
+            }
+
+            Message::ForgetDomain(url_or_domain) => {
+                let dom = normalize_domain(&url_or_domain);
+                let mut removed = 0usize;
+                if let Ok(mut store) = self.citation_store.lock() {
+                    removed = store.forget_domain(&dom).unwrap_or(0);
+                    if let Ok(all) = store.list_all_with_usage() {
+                        self.search_index
+                            .store(Arc::new(CitationSearchIndex::build(all)));
+                    }
+                }
+                self.favicon_handles.remove(&dom);
+                self.status_toast = format!("Forgot {removed} entries from {dom}");
+                Task::none()
+            }
+
+            Message::StartFirefoxSyncSignIn => {
+                match PendingFxAuth::begin(SyncEndpoints::default()) {
+                    Ok(pending) => {
+                        let url = pending.auth_url.clone();
+                        open_url_in_browser(&url);
+                        self.pending_fxa = Some(pending);
+                        self.fxa_redirect_input.clear();
+                        self.status_toast =
+                            "Browser opened for Mozilla Accounts. Paste redirect URL in Settings."
+                                .into();
+                        return operation::focus(Id::new("fxa-redirect-input"));
+                    }
+                    Err(e) => {
+                        self.status_toast = format!("Could not start Firefox Sync sign-in: {e}");
+                    }
+                }
+                Task::none()
+            }
+
+            Message::FxaRedirectInputChanged(v) => {
+                self.fxa_redirect_input = v;
+                Task::none()
+            }
+
+            Message::CopyFirefoxAuthUrl => {
+                if let Some(ref pending) = self.pending_fxa {
+                    self.status_toast = "Copied Mozilla Accounts sign-in URL".into();
+                    return clipboard::write(pending.auth_url.clone());
+                }
+                Task::none()
+            }
+
+            Message::CancelFirefoxSyncSignIn => {
+                self.pending_fxa = None;
+                self.fxa_redirect_input.clear();
+                Task::none()
+            }
+
+            Message::CompleteFirefoxSyncSignIn => {
+                let Some(pending) = self.pending_fxa.clone() else {
+                    return Task::none();
+                };
+                let input = self.fxa_redirect_input.trim().to_owned();
+                if input.is_empty() {
+                    self.status_toast = "Paste the redirect URL or code from your browser".into();
+                    return Task::none();
+                }
+                self.cloud_sync_in_flight = true;
+                self.status_toast = "Connecting Mozilla Accounts…".into();
+                let client = self.http_client.clone();
+                Task::perform(
+                    async move {
+                        exchange_code_for_credentials(&client, &pending, &input)
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    Message::FirefoxSignInFinished,
+                )
+            }
+
+            Message::FirefoxSignInFinished(res) => {
+                self.cloud_sync_in_flight = false;
+                match res {
+                    Ok(creds) => {
+                        if let Some(path) = FirefoxSyncCredentials::default_path() {
+                            let _ = creds.save(&path);
+                        }
+                        let label = creds
+                            .email
+                            .clone()
+                            .unwrap_or_else(|| "Mozilla Account".to_owned());
+                        self.sync_creds = Some(creds);
+                        self.pending_fxa = None;
+                        self.fxa_redirect_input.clear();
+                        self.status_toast = format!("Connected {label}; syncing history…");
+                        return self.spawn_cloud_sync();
+                    }
+                    Err(err) => {
+                        self.status_toast = format!("Firefox Sync sign-in failed: {err}");
+                    }
+                }
+                Task::none()
+            }
+
+            Message::TriggerCloudSync => self.spawn_cloud_sync(),
+
+            Message::CloudSyncFinished(res) => {
+                self.cloud_sync_in_flight = false;
+                match res {
+                    Ok((updated_creds, batch)) => {
+                        if let Some(path) = FirefoxSyncCredentials::default_path() {
+                            let _ = updated_creds.save(&path);
+                        }
+                        self.sync_creds = Some(updated_creds);
+                        let mut domains_to_warm: Vec<String> = Vec::new();
+                        let mut bm_added = 0usize;
+                        let mut hist_added = 0usize;
+                        if let Ok(mut store) = self.citation_store.lock() {
+                            if !batch.bookmarks.is_empty()
+                                && let Ok(st) = store.upsert_firefox_bookmarks(&batch.bookmarks)
+                            {
+                                bm_added = st.inserted;
+                            }
+                            if !batch.history.is_empty()
+                                && let Ok(st) = store.upsert_history_entries(&batch.history)
+                            {
+                                hist_added = st.inserted;
+                            }
+                            if let Ok(all) = store.list_all_with_usage() {
+                                for e in all.iter().take(24) {
+                                    domains_to_warm.push(e.domain());
+                                }
+                                self.search_index
+                                    .store(Arc::new(CitationSearchIndex::build(all)));
+                            }
+                        }
+                        self.status_toast = format!(
+                            "Firefox Sync archived +{bm_added} bookmarks, +{hist_added} history"
+                        );
+                        return self.queue_missing_favicons(domains_to_warm);
+                    }
+                    Err(err) => {
+                        self.status_toast = format!("Firefox Sync error: {err}");
+                    }
+                }
+                Task::none()
+            }
+
+            Message::DisconnectFirefoxSync => {
+                self.pending_fxa = None;
+                self.fxa_redirect_input.clear();
+                if let Some(creds) = self.sync_creds.take() {
+                    if let Some(path) = FirefoxSyncCredentials::default_path() {
+                        let _ = FirefoxSyncCredentials::delete(&path);
+                    }
+                    let client = self.http_client.clone();
+                    self.status_toast =
+                        "Disconnected Firefox Sync (local history archive kept)".into();
+                    return Task::perform(
+                        async move {
+                            let _ = revoke_refresh_token(&client, &creds).await;
+                        },
+                        |()| Message::ConvergenceTick,
+                    );
+                }
+                Task::none()
+            }
+
+            Message::FaviconFetched(domain, png_opt) => {
+                self.favicon_fetching.remove(&domain);
+                if let Some(png) = png_opt {
+                    if let Ok(mut store) = self.citation_store.lock() {
+                        let _ = store.upsert_domain_favicons(&[(domain.clone(), png.clone())]);
+                    }
+                    self.favicon_missing.remove(&domain);
+                    self.favicon_handles
+                        .insert(domain, image::Handle::from_bytes(png));
+                } else {
+                    self.favicon_missing.insert(domain);
+                }
+                Task::none()
+            }
 
             Message::AcceptAutocompleteIndex(idx) => self.accept_autocomplete(idx),
 
@@ -1483,6 +1774,7 @@ impl FolioApp {
             } => {
                 if let Some(trig) = trigger {
                     let hits = self.search_index.load().search(&trig.query, 6);
+                    let domains: Vec<String> = hits.iter().map(|h| h.domain.clone()).collect();
                     self.autocomplete = Some(AutocompleteState {
                         pane_id: PaneId(pane_id),
                         trigger: trig,
@@ -1490,6 +1782,7 @@ impl FolioApp {
                         hits,
                         selected: 0,
                     });
+                    return self.queue_missing_favicons(domains);
                 } else {
                     self.autocomplete = None;
                 }
@@ -1681,6 +1974,122 @@ impl FolioApp {
         } else {
             Task::none()
         }
+    }
+
+    fn spawn_cloud_sync(&mut self) -> Task<Message> {
+        if self.cloud_sync_in_flight {
+            return Task::none();
+        }
+        let Some(mut creds) = self.sync_creds.clone() else {
+            return Task::none();
+        };
+        self.cloud_sync_in_flight = true;
+        let client = self.http_client.clone();
+        Task::perform(
+            async move {
+                match sync_cloud_collections(&client, &mut creds).await {
+                    Ok(batch) => Ok((creds, batch)),
+                    Err(e) => Err(e.to_string()),
+                }
+            },
+            Message::CloudSyncFinished,
+        )
+    }
+
+    fn queue_missing_favicons(&mut self, domains: Vec<String>) -> Task<Message> {
+        let mut tasks = Vec::new();
+        for raw_dom in domains {
+            if tasks.len() >= 12 {
+                break;
+            }
+            let dom = normalize_domain(&raw_dom);
+            if dom.is_empty()
+                || self.favicon_handles.contains_key(&dom)
+                || self.favicon_fetching.contains(&dom)
+                || self.favicon_missing.contains(&dom)
+            {
+                continue;
+            }
+            self.favicon_fetching.insert(dom.clone());
+            let client = self.favicon_client.clone();
+            tasks.push(Task::perform(
+                async move {
+                    let png = fetch_domain_favicon(&client, &dom).await.ok().flatten();
+                    (dom, png)
+                },
+                |(dom, png)| Message::FaviconFetched(dom, png),
+            ));
+        }
+        if tasks.is_empty() {
+            Task::none()
+        } else {
+            Task::batch(tasks)
+        }
+    }
+
+    fn queue_visible_history_favicons(&mut self) -> Task<Message> {
+        let snap = self.search_index.load();
+        let hits = snap.search_filtered(
+            &self.bookmarks_query,
+            self.library_filter,
+            (self.bookmarks_page + 1) * BOOKMARKS_PAGE_SIZE,
+        );
+        let start = self.bookmarks_page * BOOKMARKS_PAGE_SIZE;
+        let domains: Vec<String> = hits
+            .into_iter()
+            .skip(start)
+            .take(BOOKMARKS_PAGE_SIZE)
+            .map(|h| h.domain)
+            .collect();
+        self.queue_missing_favicons(domains)
+    }
+
+    fn view_domain_icon(&self, domain: &str) -> Element<'_, Message> {
+        let p = self.theme.palette();
+        if let Some(handle) = self.favicon_handles.get(domain) {
+            return container(
+                image(handle.clone())
+                    .width(Length::Fixed(16.0))
+                    .height(Length::Fixed(16.0)),
+            )
+            .width(Length::Fixed(18.0))
+            .height(Length::Fixed(18.0))
+            .center_x(Length::Fixed(18.0))
+            .center_y(Length::Fixed(18.0))
+            .into();
+        }
+        // Crisp deterministic monogram fallback when no favicon is cached yet.
+        let initial = domain
+            .chars()
+            .find(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_uppercase().to_string())
+            .unwrap_or_else(|| "·".into());
+        let hash: u32 = domain
+            .bytes()
+            .fold(2166136261u32, |acc, b| acc.wrapping_mul(16777619) ^ u32::from(b));
+        let palette_tints = [
+            [0.24, 0.45, 0.78, 0.16],
+            [0.18, 0.56, 0.44, 0.16],
+            [0.68, 0.42, 0.18, 0.16],
+            [0.54, 0.34, 0.72, 0.16],
+            [0.64, 0.28, 0.36, 0.16],
+        ];
+        let tint = palette_tints[(hash as usize) % palette_tints.len()];
+        container(text(initial).size(10.0).color(rgba(p.ink)))
+            .width(Length::Fixed(18.0))
+            .height(Length::Fixed(18.0))
+            .center_x(Length::Fixed(18.0))
+            .center_y(Length::Fixed(18.0))
+            .style(move |_| container::Style {
+                background: Some(Background::Color(rgba(tint))),
+                border: Border {
+                    color: rgba(p.border),
+                    width: 0.75,
+                    radius: 4.0.into(),
+                },
+                ..container::Style::default()
+            })
+            .into()
     }
 
     fn spawn_enrichment(&mut self, cite_key: &str) -> Task<Message> {
@@ -2119,7 +2528,10 @@ impl FolioApp {
 
     fn view_settings_popover(&self) -> Element<'_, Message> {
         let p = self.theme.palette();
-        let bookmarks_count = self.search_index.load().len();
+        let snap = self.search_index.load();
+        let archive_total = snap.len();
+        let bm_count = snap.bookmarks_count();
+        let hist_count = snap.history_count();
         let styles = CitationStyle::all().map(StyleChoice);
         let placements = [
             PlacementChoice(BibliographyPlacement::Bibliography),
@@ -2168,7 +2580,78 @@ impl FolioApp {
             .on_press(Message::SelectTheme(ThemeChoice(theme)))
         };
 
-        let bookmarks_label = format!("Bookmarks ({bookmarks_count})");
+        let history_label = format!("History ({archive_total})");
+
+        let sync_section: Element<'_, Message> = if let Some(ref creds) = self.sync_creds {
+            let acct = creds
+                .email
+                .as_deref()
+                .unwrap_or("Mozilla Account connected");
+            let sync_btn_label = if self.cloud_sync_in_flight {
+                "Syncing…"
+            } else {
+                "Sync Now"
+            };
+            column![
+                row![
+                    text(format!("{acct} · {bm_count} bookmarks · {hist_count} history"))
+                        .size(11.5)
+                        .color(rgba(p.ink)),
+                    space::horizontal(),
+                    quiet_btn(sync_btn_label, self.cloud_sync_in_flight, Message::TriggerCloudSync, p),
+                    quiet_btn("Disconnect", false, Message::DisconnectFirefoxSync, p),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(6)
+            .into()
+        } else if self.pending_fxa.is_some() {
+            column![
+                text("Sign in via your browser, then paste the redirect URL or code:")
+                    .size(11.0)
+                    .color(rgba(p.muted_ink)),
+                row![
+                    text_input(
+                        "https://accounts.firefox.com/oauth/success/...?code=...",
+                        &self.fxa_redirect_input,
+                    )
+                    .id(Id::new("fxa-redirect-input"))
+                    .on_input(Message::FxaRedirectInputChanged)
+                    .on_submit(Message::CompleteFirefoxSyncSignIn)
+                    .size(11.5)
+                    .padding([6, 8])
+                    .style(move |_, status| text_input_style(status, p)),
+                    action_btn("Connect", Message::CompleteFirefoxSyncSignIn, p),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+                row![
+                    quiet_btn("Copy Sign-In URL", false, Message::CopyFirefoxAuthUrl, p),
+                    quiet_btn("Cancel", false, Message::CancelFirefoxSyncSignIn, p),
+                ]
+                .spacing(6),
+            ]
+            .spacing(6)
+            .into()
+        } else {
+            row![
+                text(format!(
+                    "Archive: {bm_count} bookmarks · {hist_count} history"
+                ))
+                .size(11.5)
+                .color(rgba(p.muted_ink)),
+                space::horizontal(),
+                action_btn(
+                    "Sign in with Firefox Sync",
+                    Message::StartFirefoxSyncSignIn,
+                    p,
+                ),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .into()
+        };
 
         let panel_body = column![
             row![
@@ -2200,7 +2683,7 @@ impl FolioApp {
                     p,
                 ),
                 segment_btn_owned(
-                    bookmarks_label,
+                    history_label,
                     self.active_drawer == Some(RightDrawer::AllBookmarks),
                     Message::ToggleDrawer(RightDrawer::AllBookmarks),
                     p,
@@ -2213,6 +2696,9 @@ impl FolioApp {
                 ),
             ]
             .spacing(6),
+            hairline_h(p.border),
+            text("Firefox Sync archive").size(11.0).color(rgba(p.muted_ink)),
+            sync_section,
             hairline_h(p.border),
             text("Typography").size(11.0).color(rgba(p.muted_ink)),
             row![
@@ -3046,7 +3532,7 @@ impl FolioApp {
         let query_preview = truncate(&ac.trigger.query, 30);
         let mut list = column![
             row![
-                text(format!("Cite bookmark: [@{query_preview}"))
+                text(format!("Cite from history: [@{query_preview}"))
                     .size(11.0)
                     .color(rgba(p.muted_ink)),
                 space::horizontal(),
@@ -3063,18 +3549,26 @@ impl FolioApp {
 
         if ac.hits.is_empty() {
             list = list.push(
-                text("No matching bookmarks")
+                text("No matching history or bookmarks")
                     .size(12.0)
                     .color(rgba(p.muted_ink)),
             );
         } else {
             for (idx, hit) in ac.hits.iter().enumerate() {
                 let selected = idx == ac.selected;
+                let source_tag = if hit.is_bookmark { "★" } else { "History" };
                 let mut item_col = column![
-                    text(&hit.title).size(13.0).color(rgba(p.ink)),
-                    text(format!("@{} · {}", hit.cite_key, truncate(&hit.url, 56)))
-                        .size(11.0)
-                        .color(rgba(p.muted_ink)),
+                    text(truncate(&hit.title, 56))
+                        .size(12.5)
+                        .color(rgba(p.ink)),
+                    text(format!(
+                        "@{} · {} · {}",
+                        hit.cite_key,
+                        truncate(&hit.domain, 28),
+                        source_tag
+                    ))
+                    .size(10.5)
+                    .color(rgba(p.muted_ink)),
                 ]
                 .spacing(2);
 
@@ -3086,7 +3580,11 @@ impl FolioApp {
                     );
                 }
 
-                let btn = button(item_col)
+                let row_inner = row![self.view_domain_icon(&hit.domain), item_col]
+                    .spacing(9)
+                    .align_y(Alignment::Center);
+
+                let btn = button(row_inner)
                     .width(Length::Fill)
                     .padding([5, 8])
                     .style(move |_, _| button::Style {
@@ -3137,7 +3635,7 @@ impl FolioApp {
                 p,
             ),
             segment_btn(
-                "Bookmarks",
+                "History",
                 drawer == RightDrawer::AllBookmarks,
                 Message::ToggleDrawer(RightDrawer::AllBookmarks),
                 p,
@@ -3309,56 +3807,59 @@ impl FolioApp {
         let snap = self.search_index.load();
         let total_synced = snap.len();
 
-        let filtered: Vec<(String, String, String, String, Vec<String>)> =
-            if self.bookmarks_query.trim().is_empty() {
-                let start = self.bookmarks_page * BOOKMARKS_PAGE_SIZE;
-                snap.entries()
-                    .iter()
-                    .skip(start)
-                    .take(BOOKMARKS_PAGE_SIZE)
-                    .map(|e| {
-                        (
-                            e.cite_key.clone(),
-                            e.title.clone(),
-                            e.url.clone(),
-                            e.folder.clone(),
-                            e.used_in_docs.clone(),
-                        )
-                    })
-                    .collect()
+        let hits = snap.search_filtered(
+            &self.bookmarks_query,
+            self.library_filter,
+            (self.bookmarks_page + 1) * BOOKMARKS_PAGE_SIZE,
+        );
+        let start = self.bookmarks_page * BOOKMARKS_PAGE_SIZE;
+        let page_hits: Vec<SearchHit> = hits
+            .into_iter()
+            .skip(start)
+            .take(BOOKMARKS_PAGE_SIZE)
+            .collect();
+
+        let count = page_hits.len();
+        let mut list = column![].spacing(2);
+        for (idx, hit) in page_hits.into_iter().enumerate() {
+            let meta_line = if hit.is_bookmark && hit.visit_count > 0 {
+                format!(
+                    "★ · {} · {} visits",
+                    truncate(&hit.domain, 24),
+                    hit.visit_count
+                )
+            } else if hit.is_bookmark {
+                format!("★ Bookmark · {}", truncate(&hit.domain, 28))
+            } else if hit.visit_count > 1 {
+                format!("{} · {} visits", truncate(&hit.domain, 26), hit.visit_count)
             } else {
-                let hits = snap.search(
-                    &self.bookmarks_query,
-                    (self.bookmarks_page + 1) * BOOKMARKS_PAGE_SIZE,
-                );
-                let start = self.bookmarks_page * BOOKMARKS_PAGE_SIZE;
-                hits.into_iter()
-                    .skip(start)
-                    .take(BOOKMARKS_PAGE_SIZE)
-                    .map(|h| (h.cite_key, h.title, h.url, h.folder, h.used_in_docs))
-                    .collect()
+                truncate(&hit.domain, 36)
             };
 
-        let count = filtered.len();
-        let mut list = column![].spacing(2);
-        for (idx, (cite_key, title, url, folder, used_in)) in filtered.into_iter().enumerate() {
-            let mut row_col = column![
-                text(title).size(12.5).color(rgba(p.ink)),
-                text(truncate(&url, 44)).size(10.5).color(rgba(p.muted_ink)),
+            let header = row![
+                self.view_domain_icon(&hit.domain),
+                column![
+                    text(truncate(&hit.title, 42)).size(12.5).color(rgba(p.ink)),
+                    text(meta_line).size(10.5).color(rgba(p.muted_ink)),
+                ]
+                .spacing(2),
             ]
-            .spacing(3);
+            .spacing(8)
+            .align_y(Alignment::Center);
 
-            if !folder.is_empty() {
+            let mut row_col = column![header].spacing(4);
+
+            if !hit.folder.is_empty() {
                 row_col = row_col.push(
-                    text(folder)
+                    text(hit.folder)
                         .size(10.0)
                         .color(rgba(p.muted_ink)),
                 );
             }
 
-            if !used_in.is_empty() {
+            if !hit.used_in_docs.is_empty() {
                 let mut tags_row = row![].spacing(4);
-                for doc_tag in used_in.iter().take(3) {
+                for doc_tag in hit.used_in_docs.iter().take(3) {
                     let pill = container(text(doc_tag.clone()).size(10.0).color(rgba(p.accent)))
                         .padding([2, 6])
                         .style(move |_| container::Style {
@@ -3376,11 +3877,15 @@ impl FolioApp {
 
             row_col = row_col.push(
                 row![
-                    quiet_btn("Cite", false, Message::CiteBookmarkKey(cite_key.clone()), p),
-                    quiet_btn("Enrich", false, Message::TriggerEnrich(cite_key.clone()), p),
-                    quiet_btn("Edit", false, Message::OpenCitationEditor(cite_key), p),
+                    quiet_btn("Cite", false, Message::CiteBookmarkKey(hit.cite_key.clone()), p),
+                    quiet_btn("Enrich", false, Message::TriggerEnrich(hit.cite_key.clone()), p),
+                    quiet_btn("Edit", false, Message::OpenCitationEditor(hit.cite_key), p),
+                    space::horizontal(),
+                    quiet_btn("Forget", false, Message::ForgetUrl(hit.url.clone()), p),
+                    quiet_btn("Site", false, Message::ForgetDomain(hit.domain), p),
                 ]
-                .spacing(4),
+                .spacing(3)
+                .align_y(Alignment::Center),
             );
 
             list = list.push(
@@ -3398,9 +3903,31 @@ impl FolioApp {
             }
         }
 
+        let filter_row = row![
+            segment_btn(
+                "All",
+                self.library_filter == LibraryFilter::All,
+                Message::SetLibraryFilter(LibraryFilter::All),
+                p,
+            ),
+            segment_btn(
+                "History",
+                self.library_filter == LibraryFilter::History,
+                Message::SetLibraryFilter(LibraryFilter::History),
+                p,
+            ),
+            segment_btn(
+                "Bookmarks",
+                self.library_filter == LibraryFilter::Bookmarks,
+                Message::SetLibraryFilter(LibraryFilter::Bookmarks),
+                p,
+            ),
+        ]
+        .spacing(4);
+
         let pager = row![
             text(format!(
-                "{} synced · page {}",
+                "{} archived · page {}",
                 total_synced,
                 self.bookmarks_page + 1
             ))
@@ -3414,12 +3941,16 @@ impl FolioApp {
         .spacing(4);
 
         column![
-            text_input("Search bookmarks by title or URL...", &self.bookmarks_query)
-                .id(Id::new("bookmarks-search"))
-                .on_input(Message::BookmarksQueryChanged)
-                .size(12.5)
-                .padding([7, 10])
-                .style(move |_, status| text_input_style(status, p)),
+            text_input(
+                "Search history and bookmarks by title or URL...",
+                &self.bookmarks_query
+            )
+            .id(Id::new("bookmarks-search"))
+            .on_input(Message::BookmarksQueryChanged)
+            .size(12.5)
+            .padding([7, 10])
+            .style(move |_, status| text_input_style(status, p)),
+            filter_row,
             pager,
             hairline_h(p.border),
             scrollable(list).height(Length::Fill),
@@ -3626,6 +4157,13 @@ impl FolioApp {
             .style(move |_| flat_surface(p.chrome_bg))
             .into()
     }
+}
+
+fn open_url_in_browser(url: &str) {
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(target_os = "linux")]
+    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
 }
 
 fn load_document_from_text(path: Option<&PathBuf>, contents: &str) -> DocumentBuffer {
@@ -3921,7 +4459,7 @@ fn default_welcome_markdown() -> String {
          | Shortcut | Action |\n\
          | --- | --- |\n\
          | `C-c c` | Toggle Document Citations drawer |\n\
-         | `C-c b` | Toggle All Bookmarks drawer |\n\
+         | `C-c b` | Toggle History and Bookmarks drawer |\n\
          | `C-c o` | Toggle Heading Outline drawer |\n\
          | `C-c y` | Open Fuzzy Kill Ring picker |\n",
     )

@@ -1,6 +1,8 @@
-//! WAL-safe Firefox `places.sqlite` bookmark discovery, snapshot reader, and background watcher.
+//! WAL-safe Firefox `places.sqlite` bookmark and history discovery, snapshot reader,
+//! and background watcher.
 
-use crate::model::{CiteError, RawFirefoxBookmark};
+use crate::favicon::read_firefox_favicons_wal_safe;
+use crate::model::{CiteError, RawFirefoxBookmark, RawHistoryEntry};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use rusqlite::{Connection, OpenFlags};
 use std::collections::{HashMap, HashSet};
@@ -59,11 +61,7 @@ pub fn discover_firefox_profiles() -> Vec<PathBuf> {
     discover_firefox_profiles_in_home(&home)
 }
 
-/// Reads bookmarks from Firefox's `places.sqlite` by copying `places.sqlite`, `-wal`, and `-shm`
-/// to an isolated temporary directory first so a running Firefox instance is never locked.
-pub fn read_firefox_bookmarks_wal_safe(
-    places_sqlite: &Path,
-) -> Result<Vec<RawFirefoxBookmark>, CiteError> {
+fn copy_places_snapshot(places_sqlite: &Path) -> Result<(TempDir, PathBuf), CiteError> {
     let tmp = TempDir::new()?;
     let dst_db = tmp.path().join("places.sqlite");
     fs::copy(places_sqlite, &dst_db)?;
@@ -79,12 +77,50 @@ pub fn read_firefox_bookmarks_wal_safe(
             let _ = fs::copy(&src_aux, PathBuf::from(dst_os));
         }
     }
+    Ok((tmp, dst_db))
+}
 
+/// Reads both bookmarks and browser history from one WAL-safe snapshot of Firefox's `places.sqlite`.
+pub fn read_firefox_places_wal_safe(
+    places_sqlite: &Path,
+) -> Result<(Vec<RawFirefoxBookmark>, Vec<RawHistoryEntry>), CiteError> {
+    let (_tmp, dst_db) = copy_places_snapshot(places_sqlite)?;
     let conn = Connection::open_with_flags(
         &dst_db,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
 
+    let bookmarks = query_bookmarks(&conn)?;
+    let history = query_history(&conn).unwrap_or_default();
+    Ok((bookmarks, history))
+}
+
+/// Reads bookmarks from Firefox's `places.sqlite` by copying `places.sqlite`, `-wal`, and `-shm`
+/// to an isolated temporary directory first so a running Firefox instance is never locked.
+pub fn read_firefox_bookmarks_wal_safe(
+    places_sqlite: &Path,
+) -> Result<Vec<RawFirefoxBookmark>, CiteError> {
+    let (_tmp, dst_db) = copy_places_snapshot(places_sqlite)?;
+    let conn = Connection::open_with_flags(
+        &dst_db,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    query_bookmarks(&conn)
+}
+
+/// Reads local browser history from Firefox's `places.sqlite` safely without locking Firefox.
+pub fn read_firefox_history_wal_safe(
+    places_sqlite: &Path,
+) -> Result<Vec<RawHistoryEntry>, CiteError> {
+    let (_tmp, dst_db) = copy_places_snapshot(places_sqlite)?;
+    let conn = Connection::open_with_flags(
+        &dst_db,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    query_history(&conn)
+}
+
+fn query_bookmarks(conn: &Connection) -> Result<Vec<RawFirefoxBookmark>, CiteError> {
     // 1. Load all folder nodes (`type = 2`) to resolve folder paths and identify Firefox's `tags` root.
     let mut folders: HashMap<i64, (i64, String)> = HashMap::new();
     let mut tags_root_id: Option<i64> = None;
@@ -193,6 +229,68 @@ pub fn read_firefox_bookmarks_wal_safe(
     Ok(out)
 }
 
+fn query_history(conn: &Connection) -> Result<Vec<RawHistoryEntry>, CiteError> {
+    // Gracefully handle minimal test schemas that may omit optional columns like `frecency` or `hidden`.
+    let mut cols: HashSet<String> = HashSet::new();
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(moz_places)")?;
+        for name in stmt.query_map([], |r| r.get::<_, String>(1))?.flatten() {
+            cols.insert(name);
+        }
+    }
+    if !cols.contains("url") {
+        return Ok(Vec::new());
+    }
+
+    let visit_col = if cols.contains("visit_count") {
+        "COALESCE(visit_count, 0)"
+    } else {
+        "0"
+    };
+    let last_col = if cols.contains("last_visit_date") {
+        "COALESCE(last_visit_date, 0)"
+    } else {
+        "0"
+    };
+    let frec_col = if cols.contains("frecency") {
+        "COALESCE(frecency, 0)"
+    } else {
+        "0"
+    };
+    let hidden_col = if cols.contains("hidden") {
+        "COALESCE(hidden, 0)"
+    } else {
+        "0"
+    };
+    let where_clause = if cols.contains("visit_count") {
+        "WHERE url IS NOT NULL AND COALESCE(visit_count, 0) > 0"
+    } else {
+        "WHERE url IS NOT NULL"
+    };
+
+    let sql = format!(
+        "SELECT url, COALESCE(title, ''), {visit_col}, {last_col}, {frec_col}, {hidden_col}
+         FROM moz_places
+         {where_clause}
+         ORDER BY {frec_col} DESC, {last_col} DESC"
+    );
+
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([], |r| {
+        Ok(RawHistoryEntry {
+            url: r.get(0)?,
+            title: r.get(1)?,
+            visit_count: r.get::<_, i64>(2)?.max(0) as u32,
+            last_visit_secs: r.get::<_, i64>(3)?.max(0) / 1_000_000,
+            frecency: r.get::<_, i64>(4)?.max(0),
+            hidden: r.get::<_, i64>(5)? != 0,
+            visit_types: Vec::new(),
+        })
+    })?;
+
+    Ok(rows.flatten().collect())
+}
+
 fn build_folder_path(mut folder_id: i64, folders: &HashMap<i64, (i64, String)>) -> String {
     let mut parts = Vec::new();
     let mut visited = HashSet::new();
@@ -214,39 +312,75 @@ fn build_folder_path(mut folder_id: i64, folders: &HashMap<i64, (i64, String)>) 
 }
 
 /// Background watcher thread that monitors Firefox profile `places.sqlite` / `-wal` changes
-/// and emits fresh bookmark snapshots over a channel with zero UI-thread locks.
+/// and emits fresh bookmark + history snapshots over a callback with zero UI-thread locks.
 pub struct FirefoxSyncWatcher {
     stop_tx: mpsc::Sender<()>,
     _handle: Option<JoinHandle<()>>,
 }
 
 impl FirefoxSyncWatcher {
-    /// Spawns a background watcher thread for `profile_dirs`, invoking `on_snapshot` on initial
-    /// load and whenever `places.sqlite` or `places.sqlite-wal` changes.
+    /// Spawns a background watcher thread emitting bookmark snapshots (backward-compatible).
     pub fn spawn<F>(profile_dirs: Vec<PathBuf>, mut on_snapshot: F) -> Self
     where
         F: FnMut(Vec<RawFirefoxBookmark>) + Send + 'static,
+    {
+        Self::spawn_with_history(profile_dirs, move |bookmarks, _history| {
+            on_snapshot(bookmarks);
+        })
+    }
+
+    /// Spawns a background watcher thread emitting both bookmarks and filtered history snapshots.
+    pub fn spawn_with_history<F>(profile_dirs: Vec<PathBuf>, mut on_snapshot: F) -> Self
+    where
+        F: FnMut(Vec<RawFirefoxBookmark>, Vec<RawHistoryEntry>) + Send + 'static,
+    {
+        Self::spawn_full(profile_dirs, move |bookmarks, history, _favicons| {
+            on_snapshot(bookmarks, history);
+        })
+    }
+
+    /// Spawns a background watcher thread emitting bookmarks, history, and WAL-safe favicons.
+    pub fn spawn_full<F>(profile_dirs: Vec<PathBuf>, mut on_snapshot: F) -> Self
+    where
+        F: FnMut(Vec<RawFirefoxBookmark>, Vec<RawHistoryEntry>, Vec<(String, Vec<u8>)>)
+            + Send
+            + 'static,
     {
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
 
         let handle = thread::Builder::new()
             .name("folio-firefox-sync".into())
             .spawn(move || {
-                let read_all = |dirs: &[PathBuf]| -> Vec<RawFirefoxBookmark> {
-                    let mut all = Vec::new();
+                type PlacesSnapshot = (
+                    Vec<RawFirefoxBookmark>,
+                    Vec<RawHistoryEntry>,
+                    Vec<(String, Vec<u8>)>,
+                );
+                let read_all = |dirs: &[PathBuf]| -> PlacesSnapshot {
+                    let mut all_bm = Vec::new();
+                    let mut all_hist = Vec::new();
+                    let mut all_favs = Vec::new();
                     for dir in dirs {
                         let db = dir.join("places.sqlite");
                         if db.is_file()
-                            && let Ok(mut items) = read_firefox_bookmarks_wal_safe(&db)
+                            && let Ok((mut bm, mut hist)) = read_firefox_places_wal_safe(&db)
                         {
-                            all.append(&mut items);
+                            all_bm.append(&mut bm);
+                            all_hist.append(&mut hist);
+                        }
+                        let fav_db = dir.join("favicons.sqlite");
+                        if fav_db.is_file()
+                            && let Ok(mut favs) = read_firefox_favicons_wal_safe(&fav_db)
+                        {
+                            all_favs.append(&mut favs);
                         }
                     }
-                    all
+                    (all_bm, all_hist, all_favs)
                 };
 
                 // Initial immediate read.
-                on_snapshot(read_all(&profile_dirs));
+                let (bm, hist, favs) = read_all(&profile_dirs);
+                on_snapshot(bm, hist, favs);
 
                 let (fs_tx, fs_rx) = mpsc::channel::<notify::Result<Event>>();
                 let mut watcher: Option<RecommendedWatcher> =
@@ -273,9 +407,9 @@ impl FirefoxSyncWatcher {
                     let mut dirty = false;
                     while let Ok(Ok(ev)) = fs_rx.try_recv() {
                         if ev.paths.iter().any(|p| {
-                            p.file_name()
-                                .and_then(|n| n.to_str())
-                                .is_some_and(|n| n.starts_with("places.sqlite"))
+                            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                                n.starts_with("places.sqlite") || n.starts_with("favicons.sqlite")
+                            })
                         }) {
                             dirty = true;
                         }
@@ -288,7 +422,8 @@ impl FirefoxSyncWatcher {
                         }
                     }
                     if dirty {
-                        on_snapshot(read_all(&profile_dirs));
+                        let (bm, hist, favs) = read_all(&profile_dirs);
+                        on_snapshot(bm, hist, favs);
                     }
                     thread::sleep(Duration::from_secs(2));
                 }

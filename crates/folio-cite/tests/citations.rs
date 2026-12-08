@@ -1,8 +1,8 @@
 use folio_cite::{
     BibliographyPlacement, BookmarkCitation, CitationSearchIndex, CitationStore, CitationStyle,
-    MetadataUpdate, RawFirefoxBookmark, discover_firefox_profiles_in_home, export_bibtex,
-    export_csl_json, export_hayagriva_yaml, export_html, format_document_citations,
-    parse_html_metadata, read_firefox_bookmarks_wal_safe,
+    MetadataUpdate, RawFirefoxBookmark, SourceKind, discover_firefox_profiles_in_home,
+    export_bibtex, export_csl_json, export_hayagriva_yaml, export_html,
+    format_document_citations, parse_html_metadata, read_firefox_bookmarks_wal_safe,
 };
 use folio_core::{DocumentBuffer, extract_document_citations, upsert_managed_bibliography};
 use rusqlite::Connection;
@@ -159,6 +159,11 @@ fn fuzzy_search_matches_title_and_url_under_5ms_across_50000_bookmarks() {
             accessed_at: "2026-12-08".into(),
             enriched: false,
             used_in_docs: vec![],
+            is_bookmark: true,
+            visit_count: 0,
+            last_visit_secs: 0,
+            frecency: 100,
+            source: SourceKind::Bookmark,
         });
     }
     entries.push(BookmarkCitation {
@@ -175,6 +180,11 @@ fn fuzzy_search_matches_title_and_url_under_5ms_across_50000_bookmarks() {
         accessed_at: "2026-12-08".into(),
         enriched: true,
         used_in_docs: vec!["essay.md".into()],
+        is_bookmark: true,
+        visit_count: 10,
+        last_visit_secs: 1_700_000_000,
+        frecency: 500,
+        source: SourceKind::Both,
     });
     entries.push(BookmarkCitation {
         id: 50_002,
@@ -190,6 +200,11 @@ fn fuzzy_search_matches_title_and_url_under_5ms_across_50000_bookmarks() {
         accessed_at: "2026-12-08".into(),
         enriched: true,
         used_in_docs: vec![],
+        is_bookmark: true,
+        visit_count: 3,
+        last_visit_secs: 1_700_000_000,
+        frecency: 300,
+        source: SourceKind::Bookmark,
     });
 
     let index = CitationSearchIndex::build(entries);
@@ -233,6 +248,11 @@ fn hayagriva_formats_mla_chicago_inline_bibliography_and_footnote_modes_and_expo
         accessed_at: "2026-12-08".into(),
         enriched: true,
         used_in_docs: vec!["essay.md".into()],
+        is_bookmark: true,
+        visit_count: 5,
+        last_visit_secs: 1_700_000_000,
+        frecency: 400,
+        source: SourceKind::Bookmark,
     };
     lib.insert(entry.cite_key.clone(), entry.clone());
 

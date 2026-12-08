@@ -1,13 +1,20 @@
-//! Local SQLite (WAL + FTS5) citation library and document-usage index.
+//! Permanent append-only SQLite (WAL) archive for synced Firefox bookmarks, browser history,
+//! enriched citation metadata, ignored URL/domain rules, and document usage backlinks.
 
-use crate::model::{BookmarkCitation, CiteError, MetadataUpdate, RawFirefoxBookmark, SyncStats};
+use crate::filter::{
+    compute_frecency, domain_matches, normalize_domain, should_index_history_entry,
+};
+use crate::model::{
+    BookmarkCitation, CiteError, MetadataUpdate, RawFirefoxBookmark, RawHistoryEntry, SourceKind,
+    SyncStats,
+};
 use chrono::{Local, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-/// Authoritative SQLite store for synced Firefox bookmarks, enriched citation metadata,
-/// and per-document usage backlinks.
+/// Authoritative append-only SQLite store for synced Firefox bookmarks, filtered browser
+/// history, enriched citation metadata, manual forget rules, and per-document usage backlinks.
 pub struct CitationStore {
     conn: Connection,
 }
@@ -53,7 +60,12 @@ impl CitationStore {
                 publisher TEXT,
                 doi TEXT,
                 accessed_at TEXT NOT NULL,
-                enriched INTEGER NOT NULL DEFAULT 0
+                enriched INTEGER NOT NULL DEFAULT 0,
+                is_bookmark INTEGER NOT NULL DEFAULT 1,
+                visit_count INTEGER NOT NULL DEFAULT 0,
+                last_visit_secs INTEGER NOT NULL DEFAULT 0,
+                frecency INTEGER NOT NULL DEFAULT 0,
+                source TEXT NOT NULL DEFAULT 'bookmark'
             );
 
             CREATE TABLE IF NOT EXISTS document_usages (
@@ -70,19 +82,87 @@ impl CitationStore {
                 day TEXT PRIMARY KEY,
                 words_typed INTEGER NOT NULL DEFAULT 0
             );
+
+            CREATE TABLE IF NOT EXISTS ignored_rules (
+                kind TEXT NOT NULL,
+                pattern TEXT NOT NULL,
+                PRIMARY KEY (kind, pattern)
+            );
+
+            CREATE TABLE IF NOT EXISTS domain_favicons (
+                domain TEXT PRIMARY KEY,
+                png_bytes BLOB NOT NULL,
+                fetched_at INTEGER NOT NULL DEFAULT 0
+            );
             ",
         )?;
+
+        // Migrate pre-archive Folio SQLite databases seamlessly.
+        self.ensure_column("citations", "is_bookmark", "INTEGER NOT NULL DEFAULT 1")?;
+        self.ensure_column("citations", "visit_count", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column("citations", "last_visit_secs", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column("citations", "frecency", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column("citations", "source", "TEXT NOT NULL DEFAULT 'bookmark'")?;
         Ok(())
     }
 
-    /// Upserts a batch of Firefox bookmarks without overwriting enriched or user-edited
-    /// citation fields (`authors`, `date`, `publisher`, `doi`, `enriched`).
+    fn ensure_column(&self, table: &str, col: &str, def: &str) -> Result<(), CiteError> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!("PRAGMA table_info({table})"))?;
+        let exists = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .flatten()
+            .any(|name| name == col);
+        if !exists {
+            self.conn
+                .execute(&format!("ALTER TABLE {table} ADD COLUMN {col} {def}"), [])?;
+        }
+        Ok(())
+    }
+
+    fn load_ignore_sets(
+        tx: &rusqlite::Transaction<'_>,
+    ) -> Result<(HashSet<String>, Vec<String>), CiteError> {
+        let mut ignored_urls = HashSet::new();
+        let mut ignored_domains = Vec::new();
+        let mut stmt = tx.prepare("SELECT kind, pattern FROM ignored_rules")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows.flatten() {
+            match row.0.as_str() {
+                "url" => {
+                    ignored_urls.insert(row.1);
+                }
+                "domain" => {
+                    ignored_domains.push(row.1);
+                }
+                _ => {}
+            }
+        }
+        Ok((ignored_urls, ignored_domains))
+    }
+
+    fn is_ignored(url: &str, ignored_urls: &HashSet<String>, ignored_domains: &[String]) -> bool {
+        if ignored_urls.contains(url) {
+            return true;
+        }
+        if ignored_domains.is_empty() {
+            return false;
+        }
+        let dom = normalize_domain(url);
+        ignored_domains.iter().any(|ig| domain_matches(&dom, ig))
+    }
+
+    /// Upserts a batch of Firefox bookmarks into the permanent archive without deleting
+    /// older entries or overwriting enriched/user-edited metadata.
     pub fn upsert_firefox_bookmarks(
         &mut self,
         raw: &[RawFirefoxBookmark],
     ) -> Result<SyncStats, CiteError> {
         let today = Utc::now().format("%Y-%m-%d").to_string();
+        let now_secs = Utc::now().timestamp();
         let tx = self.conn.transaction()?;
+        let (ignored_urls, ignored_domains) = Self::load_ignore_sets(&tx)?;
 
         let mut existing_keys: HashSet<String> = HashSet::new();
         {
@@ -95,38 +175,73 @@ impl CitationStore {
 
         let mut inserted = 0usize;
         let mut updated = 0usize;
+        let mut skipped_ignored = 0usize;
 
         for item in raw {
+            if Self::is_ignored(&item.url, &ignored_urls, &ignored_domains) {
+                skipped_ignored += 1;
+                continue;
+            }
             let tags_json = serde_json::to_string(&item.tags).unwrap_or_else(|_| "[]".into());
-            let existing: Option<(i64, i64)> = tx
+            let existing: Option<(i64, i64, String, i64)> = tx
                 .query_row(
-                    "SELECT id, enriched FROM citations WHERE url = ?1",
+                    "SELECT id, enriched, source, frecency FROM citations WHERE url = ?1",
                     params![item.url],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
                 .optional()?;
 
-            if let Some((id, enriched)) = existing {
-                // Only update title if not enriched/edited; always keep folder and tags fresh.
+            if let Some((id, enriched, old_source, old_frecency)) = existing {
+                let new_source = if old_source == "history" || old_source == "both" {
+                    SourceKind::Both.as_db_str()
+                } else {
+                    SourceKind::Bookmark.as_db_str()
+                };
+                let new_frecency = old_frecency.max(250);
                 if enriched == 0 {
                     tx.execute(
-                        "UPDATE citations SET title = ?1, folder = ?2, firefox_tags_json = ?3 WHERE id = ?4",
-                        params![item.title, item.folder, tags_json, id],
+                        "UPDATE citations
+                         SET title = ?1, folder = ?2, firefox_tags_json = ?3,
+                             is_bookmark = 1, source = ?4, frecency = ?5
+                         WHERE id = ?6",
+                        params![
+                            item.title,
+                            item.folder,
+                            tags_json,
+                            new_source,
+                            new_frecency,
+                            id
+                        ],
                     )?;
                 } else {
                     tx.execute(
-                        "UPDATE citations SET folder = ?1, firefox_tags_json = ?2 WHERE id = ?3",
-                        params![item.folder, tags_json, id],
+                        "UPDATE citations
+                         SET folder = ?1, firefox_tags_json = ?2,
+                             is_bookmark = 1, source = ?3, frecency = ?4
+                         WHERE id = ?5",
+                        params![item.folder, tags_json, new_source, new_frecency, id],
                     )?;
                 }
                 updated += 1;
             } else {
                 let key = generate_unique_cite_key(&item.title, &item.url, &existing_keys);
                 existing_keys.insert(key.clone());
+                let frecency = compute_frecency(1, item.date_added_secs, now_secs, true);
                 tx.execute(
-                    "INSERT INTO citations (cite_key, title, url, folder, firefox_tags_json, accessed_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    params![key, item.title, item.url, item.folder, tags_json, today],
+                    "INSERT INTO citations
+                     (cite_key, title, url, folder, firefox_tags_json, accessed_at,
+                      is_bookmark, visit_count, last_visit_secs, frecency, source)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 0, ?7, ?8, 'bookmark')",
+                    params![
+                        key,
+                        item.title,
+                        item.url,
+                        item.folder,
+                        tags_json,
+                        today,
+                        item.date_added_secs.max(0),
+                        frecency
+                    ],
                 )?;
                 inserted += 1;
             }
@@ -138,8 +253,265 @@ impl CitationStore {
         Ok(SyncStats {
             inserted,
             updated,
+            skipped_filtered: 0,
+            skipped_ignored,
             total: total as usize,
         })
+    }
+
+    /// Appends filtered Firefox Sync / local browser history into the permanent SQLite archive.
+    ///
+    /// - Drops hidden redirects, untitled stubs, search-engine result pages, and local/OAuth noise.
+    /// - Skips manually forgotten URLs and domains (`ignored_rules`).
+    /// - Never deletes older entries when Firefox expires history from its cloud store.
+    pub fn upsert_history_entries(
+        &mut self,
+        raw: &[RawHistoryEntry],
+    ) -> Result<SyncStats, CiteError> {
+        let today = Utc::now().format("%Y-%m-%d").to_string();
+        let now_secs = Utc::now().timestamp();
+        let tx = self.conn.transaction()?;
+        let (ignored_urls, ignored_domains) = Self::load_ignore_sets(&tx)?;
+
+        let mut existing_keys: HashSet<String> = HashSet::new();
+        {
+            let mut stmt = tx.prepare("SELECT cite_key FROM citations")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            for k in rows.flatten() {
+                existing_keys.insert(k);
+            }
+        }
+
+        let mut inserted = 0usize;
+        let mut updated = 0usize;
+        let mut skipped_filtered = 0usize;
+        let mut skipped_ignored = 0usize;
+
+        for item in raw {
+            if !should_index_history_entry(
+                &item.url,
+                &item.title,
+                item.hidden,
+                &item.visit_types,
+            ) {
+                skipped_filtered += 1;
+                continue;
+            }
+            if Self::is_ignored(&item.url, &ignored_urls, &ignored_domains) {
+                skipped_ignored += 1;
+                continue;
+            }
+
+            let title = item.title.trim();
+            let existing: Option<(i64, i64, i64, i64, i64, i64)> = tx
+                .query_row(
+                    "SELECT id, enriched, is_bookmark, visit_count, last_visit_secs, frecency
+                     FROM citations WHERE url = ?1",
+                    params![item.url],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                        ))
+                    },
+                )
+                .optional()?;
+
+            if let Some((id, enriched, is_bm, old_vc, old_last, old_frec)) = existing {
+                let new_vc = (old_vc.max(0) as u32).max(item.visit_count);
+                let new_last = old_last.max(item.last_visit_secs);
+                let computed_frec = compute_frecency(new_vc, new_last, now_secs, is_bm != 0);
+                let new_frec = old_frec.max(item.frecency).max(computed_frec);
+                let new_source = if is_bm != 0 {
+                    SourceKind::Both.as_db_str()
+                } else {
+                    SourceKind::History.as_db_str()
+                };
+                if enriched == 0 && is_bm == 0 {
+                    tx.execute(
+                        "UPDATE citations
+                         SET title = ?1, visit_count = ?2, last_visit_secs = ?3,
+                             frecency = ?4, source = ?5
+                         WHERE id = ?6",
+                        params![title, i64::from(new_vc), new_last, new_frec, new_source, id],
+                    )?;
+                } else {
+                    tx.execute(
+                        "UPDATE citations
+                         SET visit_count = ?1, last_visit_secs = ?2,
+                             frecency = ?3, source = ?4
+                         WHERE id = ?5",
+                        params![i64::from(new_vc), new_last, new_frec, new_source, id],
+                    )?;
+                }
+                updated += 1;
+            } else {
+                let key = generate_unique_cite_key(title, &item.url, &existing_keys);
+                existing_keys.insert(key.clone());
+                let frec = item.frecency.max(compute_frecency(
+                    item.visit_count,
+                    item.last_visit_secs,
+                    now_secs,
+                    false,
+                ));
+                tx.execute(
+                    "INSERT INTO citations
+                     (cite_key, title, url, folder, firefox_tags_json, accessed_at,
+                      is_bookmark, visit_count, last_visit_secs, frecency, source)
+                     VALUES (?1, ?2, ?3, '', '[]', ?4, 0, ?5, ?6, ?7, 'history')",
+                    params![
+                        key,
+                        title,
+                        item.url,
+                        today,
+                        i64::from(item.visit_count.max(1)),
+                        item.last_visit_secs.max(0),
+                        frec
+                    ],
+                )?;
+                inserted += 1;
+            }
+        }
+
+        let total: i64 = tx.query_row("SELECT COUNT(*) FROM citations", [], |r| r.get(0))?;
+        tx.commit()?;
+
+        Ok(SyncStats {
+            inserted,
+            updated,
+            skipped_filtered,
+            skipped_ignored,
+            total: total as usize,
+        })
+    }
+
+    /// Permanently removes a specific URL from the archive and records an ignore rule so
+    /// future Firefox Sync passes never re-import it.
+    pub fn forget_url(&mut self, url: &str) -> Result<usize, CiteError> {
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT OR IGNORE INTO ignored_rules (kind, pattern) VALUES ('url', ?1)",
+            params![trimmed],
+        )?;
+        let removed = tx.execute("DELETE FROM citations WHERE url = ?1", params![trimmed])?;
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    /// Permanently removes every archived entry matching `domain` (or its subdomains) and
+    /// records a permanent domain ignore rule so future syncs skip that site.
+    pub fn forget_domain(&mut self, domain_or_url: &str) -> Result<usize, CiteError> {
+        let dom = normalize_domain(domain_or_url);
+        if dom.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT OR IGNORE INTO ignored_rules (kind, pattern) VALUES ('domain', ?1)",
+            params![dom],
+        )?;
+
+        let mut to_delete: Vec<i64> = Vec::new();
+        {
+            let mut stmt = tx.prepare("SELECT id, url FROM citations")?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+            for (id, url) in rows.flatten() {
+                if domain_matches(&url, &dom) {
+                    to_delete.push(id);
+                }
+            }
+        }
+        let mut removed = 0usize;
+        for id in to_delete {
+            removed += tx.execute("DELETE FROM citations WHERE id = ?1", params![id])?;
+        }
+        let _ = tx.execute("DELETE FROM domain_favicons WHERE domain = ?1", params![dom]);
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    /// Upserts normalized PNG favicons keyed by normalized domain.
+    pub fn upsert_domain_favicons(
+        &mut self,
+        items: &[(String, Vec<u8>)],
+    ) -> Result<usize, CiteError> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let now_secs = Utc::now().timestamp();
+        let tx = self.conn.transaction()?;
+        let mut count = 0usize;
+        for (domain, png_bytes) in items {
+            let dom = normalize_domain(domain);
+            if dom.is_empty() || png_bytes.is_empty() {
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO domain_favicons (domain, png_bytes, fetched_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(domain) DO UPDATE SET png_bytes = excluded.png_bytes, fetched_at = excluded.fetched_at",
+                params![dom, png_bytes, now_secs],
+            )?;
+            count += 1;
+        }
+        tx.commit()?;
+        Ok(count)
+    }
+
+    /// Loads all cached domain favicons (`domain -> PNG bytes`) for instant in-memory UI display.
+    pub fn load_all_favicons(&self) -> Result<HashMap<String, Vec<u8>>, CiteError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT domain, png_bytes FROM domain_favicons")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
+        let mut out = HashMap::new();
+        for (dom, bytes) in rows.flatten() {
+            if !bytes.is_empty() {
+                out.insert(dom, bytes);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Lists all active `(kind, pattern)` ignore rules (`("url", ...)` or `("domain", ...)`).
+    pub fn list_ignored_rules(&self) -> Result<Vec<(String, String)>, CiteError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT kind, pattern FROM ignored_rules ORDER BY kind, pattern")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        Ok(rows.flatten().collect())
+    }
+
+    /// Removes one ignore rule so future syncs may index that URL or domain again.
+    pub fn unignore_rule(&mut self, kind: &str, pattern: &str) -> Result<bool, CiteError> {
+        let changed = self.conn.execute(
+            "DELETE FROM ignored_rules WHERE kind = ?1 AND pattern = ?2",
+            params![kind, pattern],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Returns `(bookmarks_count, history_only_or_visited_count)` for the archive status summary.
+    pub fn archive_counts(&self) -> Result<(usize, usize), CiteError> {
+        let bm: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM citations WHERE is_bookmark != 0",
+            [],
+            |r| r.get(0),
+        )?;
+        let hist: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM citations WHERE source = 'history' OR source = 'both'",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok((bm.max(0) as usize, hist.max(0) as usize))
     }
 
     /// Replaces the tracked citation usage records for `doc_path` inside one transaction.
@@ -223,7 +595,8 @@ impl CitationStore {
             .conn
             .query_row(
                 "SELECT id, cite_key, title, url, folder, firefox_tags_json, authors_json,
-                        date, publisher, doi, accessed_at, enriched
+                        date, publisher, doi, accessed_at, enriched,
+                        is_bookmark, visit_count, last_visit_secs, frecency, source
                  FROM citations WHERE cite_key = ?1",
                 params![cite_key],
                 row_to_citation,
@@ -236,7 +609,7 @@ impl CitationStore {
         Ok(row)
     }
 
-    /// Lists all bookmarks with their document-usage tags joined cleanly in two queries.
+    /// Lists all archived entries (bookmarks + history) with their document-usage tags joined.
     pub fn list_all_with_usage(&self) -> Result<Vec<BookmarkCitation>, CiteError> {
         let mut usage_map: HashMap<String, Vec<String>> = HashMap::new();
         {
@@ -251,8 +624,10 @@ impl CitationStore {
 
         let mut stmt = self.conn.prepare(
             "SELECT id, cite_key, title, url, folder, firefox_tags_json, authors_json,
-                    date, publisher, doi, accessed_at, enriched
-             FROM citations ORDER BY id DESC",
+                    date, publisher, doi, accessed_at, enriched,
+                    is_bookmark, visit_count, last_visit_secs, frecency, source
+             FROM citations
+             ORDER BY is_bookmark DESC, frecency DESC, id DESC",
         )?;
         let rows = stmt.query_map([], row_to_citation)?;
         let mut out = Vec::new();
@@ -274,6 +649,7 @@ impl CitationStore {
         let mut stmt = self.conn.prepare(
             "SELECT c.id, c.cite_key, c.title, c.url, c.folder, c.firefox_tags_json,
                     c.authors_json, c.date, c.publisher, c.doi, c.accessed_at, c.enriched,
+                    c.is_bookmark, c.visit_count, c.last_visit_secs, c.frecency, c.source,
                     u.occurrence_count
              FROM document_usages u
              JOIN citations c ON c.cite_key = u.cite_key
@@ -282,7 +658,7 @@ impl CitationStore {
         )?;
         let rows = stmt.query_map(params![doc_path], |r| {
             let cite = row_to_citation(r)?;
-            let count: i64 = r.get(12)?;
+            let count: i64 = r.get(17)?;
             Ok((cite, count.max(0) as usize))
         })?;
         let mut out = Vec::new();
@@ -335,6 +711,7 @@ impl CitationStore {
 fn row_to_citation(r: &rusqlite::Row<'_>) -> rusqlite::Result<BookmarkCitation> {
     let tags_json: String = r.get(5)?;
     let authors_json: String = r.get(6)?;
+    let source_str: String = r.get(16)?;
     Ok(BookmarkCitation {
         id: r.get(0)?,
         cite_key: r.get(1)?,
@@ -349,6 +726,11 @@ fn row_to_citation(r: &rusqlite::Row<'_>) -> rusqlite::Result<BookmarkCitation> 
         accessed_at: r.get(10)?,
         enriched: r.get::<_, i64>(11)? != 0,
         used_in_docs: Vec::new(),
+        is_bookmark: r.get::<_, i64>(12)? != 0,
+        visit_count: r.get::<_, i64>(13)?.max(0) as u32,
+        last_visit_secs: r.get(14)?,
+        frecency: r.get(15)?,
+        source: SourceKind::from_db_str(&source_str),
     })
 }
 
@@ -393,14 +775,7 @@ fn generate_unique_cite_key(title: &str, url: &str, existing: &HashSet<String>) 
 }
 
 fn extract_domain_slug(url: &str) -> String {
-    let without_scheme = url
-        .split_once("://")
-        .map_or(url, |(_, rest)| rest);
-    let host = without_scheme
-        .split('/')
-        .next()
-        .unwrap_or("")
-        .trim_start_matches("www.");
+    let host = normalize_domain(url);
     let label = host.split('.').next().unwrap_or("");
     label
         .chars()

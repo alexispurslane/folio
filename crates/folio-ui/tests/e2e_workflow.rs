@@ -3,8 +3,8 @@
 
 use folio_cite::{
     BibliographyPlacement, BookmarkCitation, CitationSearchIndex, CitationStore, CitationStyle,
-    RawFirefoxBookmark, export_bibtex, export_csl_json, export_hayagriva_yaml, export_html,
-    format_document_citations, read_firefox_bookmarks_wal_safe,
+    RawFirefoxBookmark, SourceKind, export_bibtex, export_csl_json, export_hayagriva_yaml,
+    export_html, format_document_citations, read_firefox_bookmarks_wal_safe,
 };
 use folio_core::{
     BlockType, DocPos, DocumentBuffer, EditorCommand, EditorSession,
@@ -482,6 +482,11 @@ fn verifies_200k_word_open_edit_resize_and_50k_bookmark_search_budgets() {
             accessed_at: "2026-12-08".into(),
             enriched: false,
             used_in_docs: Vec::new(),
+            is_bookmark: true,
+            visit_count: 0,
+            last_visit_secs: 0,
+            frecency: 100,
+            source: SourceKind::Bookmark,
         })
         .collect();
     let index = CitationSearchIndex::build(entries);

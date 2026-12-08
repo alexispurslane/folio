@@ -1,5 +1,5 @@
-//! Shared domain models for Firefox bookmarks, enriched citations, global CSL settings,
-//! and document usage tags.
+//! Shared domain models for Firefox bookmarks, cloud history archive, enriched citations,
+//! global CSL settings, and document usage tags.
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -45,7 +45,44 @@ impl BibliographyPlacement {
     }
 }
 
-/// Raw bookmark record extracted from a WAL-safe snapshot copy of Firefox's `places.sqlite`.
+/// Provenance of an archived URL in Folio's permanent SQLite library.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceKind {
+    #[default]
+    Bookmark,
+    History,
+    Both,
+}
+
+impl SourceKind {
+    pub fn as_db_str(self) -> &'static str {
+        match self {
+            Self::Bookmark => "bookmark",
+            Self::History => "history",
+            Self::Both => "both",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Self {
+        match s {
+            "history" => Self::History,
+            "both" => Self::Both,
+            _ => Self::Bookmark,
+        }
+    }
+}
+
+/// Filter mode for browsing the citation library drawer (`All`, `Bookmarks`, `History`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum LibraryFilter {
+    #[default]
+    All,
+    Bookmarks,
+    History,
+}
+
+/// Raw bookmark record extracted from Firefox Sync cloud or local `places.sqlite`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawFirefoxBookmark {
     pub title: String,
@@ -55,7 +92,20 @@ pub struct RawFirefoxBookmark {
     pub date_added_secs: i64,
 }
 
-/// Authoritative stored citation entry backed by local SQLite.
+/// Raw history visit record extracted from Firefox Sync `/storage/history` or local `places.sqlite`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawHistoryEntry {
+    pub url: String,
+    pub title: String,
+    pub visit_count: u32,
+    pub last_visit_secs: i64,
+    pub frecency: i64,
+    pub hidden: bool,
+    /// Firefox visit transition types (e.g., 1=link, 2=typed, 5=redirect_perm, 6=redirect_temp).
+    pub visit_types: Vec<u8>,
+}
+
+/// Authoritative stored citation or archived history entry backed by local SQLite.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BookmarkCitation {
     pub id: i64,
@@ -70,8 +120,29 @@ pub struct BookmarkCitation {
     pub doi: Option<String>,
     pub accessed_at: String,
     pub enriched: bool,
-    /// Document paths/names in Folio that cite this bookmark.
+    /// Document paths/names in Folio that cite this entry.
     pub used_in_docs: Vec<String>,
+    #[serde(default = "default_true")]
+    pub is_bookmark: bool,
+    #[serde(default)]
+    pub visit_count: u32,
+    #[serde(default)]
+    pub last_visit_secs: i64,
+    #[serde(default)]
+    pub frecency: i64,
+    #[serde(default)]
+    pub source: SourceKind,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl BookmarkCitation {
+    /// Returns the normalized domain host (lowercase, without leading `www.`).
+    pub fn domain(&self) -> String {
+        crate::filter::normalize_domain(&self.url)
+    }
 }
 
 /// Partial update written after on-first-cite enrichment or manual user edits.
@@ -85,11 +156,13 @@ pub struct MetadataUpdate {
     pub enriched: Option<bool>,
 }
 
-/// Summary counts returned after syncing a Firefox bookmark snapshot.
+/// Summary counts returned after syncing bookmarks or history into the archive.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SyncStats {
     pub inserted: usize,
     pub updated: usize,
+    pub skipped_filtered: usize,
+    pub skipped_ignored: usize,
     pub total: usize,
 }
 
@@ -100,6 +173,8 @@ pub enum CiteError {
     Sqlite(rusqlite::Error),
     Http(String),
     Format(String),
+    Crypto(String),
+    Auth(String),
 }
 
 impl fmt::Display for CiteError {
@@ -107,8 +182,10 @@ impl fmt::Display for CiteError {
         match self {
             Self::Io(e) => write!(f, "I/O error: {e}"),
             Self::Sqlite(e) => write!(f, "SQLite error: {e}"),
-            Self::Http(e) => write!(f, "HTTP enrichment error: {e}"),
+            Self::Http(e) => write!(f, "HTTP error: {e}"),
             Self::Format(e) => write!(f, "Formatting error: {e}"),
+            Self::Crypto(e) => write!(f, "Sync crypto error: {e}"),
+            Self::Auth(e) => write!(f, "Mozilla Accounts auth error: {e}"),
         }
     }
 }

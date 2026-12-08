@@ -5,17 +5,22 @@ edition.workspace = true
 
 [dependencies]
 arc-swap.workspace = true
+aws-lc-rs.workspace = true
+base64.workspace = true
 chrono.workspace = true
 citationberg.workspace = true
 dirs.workspace = true
 folio-core.workspace = true
 hayagriva.workspace = true
+hex.workspace = true
+image.workspace = true
 notify.workspace = true
 nucleo-matcher.workspace = true
 reqwest.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+subtle.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 url.workspace = true
