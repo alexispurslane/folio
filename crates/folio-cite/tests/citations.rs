@@ -1,0 +1,332 @@
+use folio_cite::{
+    BibliographyPlacement, BookmarkCitation, CitationSearchIndex, CitationStore, CitationStyle,
+    MetadataUpdate, RawFirefoxBookmark, export_bibtex, export_csl_json, export_hayagriva_yaml,
+    export_html, format_document_citations, parse_html_metadata, read_firefox_bookmarks_wal_safe,
+};
+use folio_core::{DocumentBuffer, extract_document_citations, upsert_managed_bibliography};
+use rusqlite::Connection;
+use std::collections::HashMap;
+use std::time::Instant;
+use tempfile::TempDir;
+
+#[test]
+fn reads_firefox_places_sqlite_safely_even_while_wal_writer_holds_open_connection() {
+    let dir = TempDir::new().unwrap();
+    let places_path = dir.path().join("places.sqlite");
+
+    // Simulate a live Firefox places.sqlite in WAL mode with nested folders and tags.
+    let firefox_conn = Connection::open(&places_path).unwrap();
+    firefox_conn
+        .execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            CREATE TABLE moz_places (
+                id INTEGER PRIMARY KEY,
+                url TEXT NOT NULL,
+                title TEXT
+            );
+            CREATE TABLE moz_bookmarks (
+                id INTEGER PRIMARY KEY,
+                type INTEGER NOT NULL,
+                fk INTEGER,
+                parent INTEGER NOT NULL,
+                title TEXT,
+                dateAdded INTEGER
+            );
+            INSERT INTO moz_bookmarks (id, type, fk, parent, title, dateAdded) VALUES
+                (1, 2, NULL, 0, '', 0),
+                (2, 2, NULL, 1, 'Bookmarks Menu', 0),
+                (4, 2, NULL, 1, 'tags', 0),
+                (10, 2, NULL, 2, 'Essays', 1700000000000000),
+                (20, 2, NULL, 4, 'typography', 1700000000000000);
+            INSERT INTO moz_places (id, url, title) VALUES
+                (100, 'https://ia.net/topics/in-search-of-the-perfect-writing-font', 'In Search of the Perfect Writing Font'),
+                (101, 'https://blog.zortax.de/posts/a-critique-of-gpui', 'A Critique of GPUI');
+            INSERT INTO moz_bookmarks (id, type, fk, parent, title, dateAdded) VALUES
+                (1000, 1, 100, 10, 'iA Writer Fonts', 1700000000000000),
+                (1001, 1, 101, 2, 'A Critique of GPUI', 1710000000000000),
+                (1002, 1, 100, 20, NULL, 1700000000000000);
+            ",
+        )
+        .unwrap();
+
+    // Keep `firefox_conn` open (and with WAL data uncommitted to main db file) while reading.
+    let bookmarks = read_firefox_bookmarks_wal_safe(&places_path).expect("WAL-safe read");
+    drop(firefox_conn);
+
+    assert_eq!(bookmarks.len(), 2);
+    let ia = bookmarks
+        .iter()
+        .find(|b| b.url.contains("ia.net"))
+        .expect("ia.net bookmark");
+    assert_eq!(ia.title, "iA Writer Fonts");
+    assert!(ia.folder.contains("Essays"));
+    assert!(ia.tags.contains(&"typography".to_string()));
+}
+
+#[test]
+fn citation_store_preserves_enriched_metadata_on_resync_and_tracks_document_usage_tags() {
+    let mut store = CitationStore::open_in_memory().unwrap();
+    let initial = vec![
+        RawFirefoxBookmark {
+            title: "Butterick's Practical Typography".into(),
+            url: "https://practicaltypography.com/".into(),
+            folder: "Craft".into(),
+            tags: vec!["type".into()],
+            date_added_secs: 1_700_000_000,
+        },
+        RawFirefoxBookmark {
+            title: "A Critique of GPUI".into(),
+            url: "https://blog.zortax.de/posts/a-critique-of-gpui".into(),
+            folder: "Systems".into(),
+            tags: vec![],
+            date_added_secs: 1_710_000_000,
+        },
+    ];
+
+    let stats = store.upsert_firefox_bookmarks(&initial).unwrap();
+    assert_eq!(stats.inserted, 2);
+
+    let all = store.list_all_with_usage().unwrap();
+    let butt_key = all
+        .iter()
+        .find(|b| b.url.contains("practicaltypography"))
+        .unwrap()
+        .cite_key
+        .clone();
+
+    // Enrich metadata on first cite.
+    assert!(
+        store
+            .update_metadata(
+                &butt_key,
+                &MetadataUpdate {
+                    authors: Some(vec!["Butterick, Matthew".into()]),
+                    date: Some("2024".into()),
+                    publisher: Some("MB Type".into()),
+                    enriched: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+    );
+
+    // Re-syncing Firefox bookmarks must NOT wipe out the enriched author/date metadata.
+    store.upsert_firefox_bookmarks(&initial).unwrap();
+    let after = store.get_by_key(&butt_key).unwrap().unwrap();
+    assert_eq!(after.authors, vec!["Butterick, Matthew"]);
+    assert_eq!(after.date.as_deref(), Some("2024"));
+    assert!(after.enriched);
+
+    // Record usage in two documents and verify document-usage tags on the bookmark.
+    store
+        .record_document_citations("essay-one.md", &[butt_key.clone(), butt_key.clone()])
+        .unwrap();
+    store
+        .record_document_citations("novel-draft.md", std::slice::from_ref(&butt_key))
+        .unwrap();
+
+    let tagged = store.get_by_key(&butt_key).unwrap().unwrap();
+    assert_eq!(tagged.used_in_docs, vec!["essay-one.md", "novel-draft.md"]);
+
+    let doc_cites = store.list_for_document("essay-one.md").unwrap();
+    assert_eq!(doc_cites.len(), 1);
+    assert_eq!(doc_cites[0].0.cite_key, butt_key);
+    assert_eq!(doc_cites[0].1, 2);
+
+    // Removing the citation from essay-one.md updates the bookmark's usage tags cleanly.
+    store.record_document_citations("essay-one.md", &[]).unwrap();
+    let updated_tags = store.get_by_key(&butt_key).unwrap().unwrap();
+    assert_eq!(updated_tags.used_in_docs, vec!["novel-draft.md"]);
+}
+
+#[test]
+fn fuzzy_search_matches_title_and_url_under_5ms_across_50000_bookmarks() {
+    let mut entries = Vec::with_capacity(50_000);
+    for i in 0..49_998 {
+        entries.push(BookmarkCitation {
+            id: i as i64,
+            cite_key: format!("site-{i}"),
+            title: format!("Reference Article Number {i} on General Topics"),
+            url: format!("https://example{i}.org/articles/{i}"),
+            folder: "Archive".into(),
+            firefox_tags: vec![],
+            authors: vec![],
+            date: None,
+            publisher: None,
+            doi: None,
+            accessed_at: "2026-12-08".into(),
+            enriched: false,
+            used_in_docs: vec![],
+        });
+    }
+    entries.push(BookmarkCitation {
+        id: 50_001,
+        cite_key: "bringhurst-elements".into(),
+        title: "The Elements of Typographic Style".into(),
+        url: "https://typographica.org/bringhurst-elements".into(),
+        folder: "Typography".into(),
+        firefox_tags: vec!["books".into()],
+        authors: vec!["Bringhurst, Robert".into()],
+        date: Some("2004".into()),
+        publisher: Some("Hartley & Marks".into()),
+        doi: None,
+        accessed_at: "2026-12-08".into(),
+        enriched: true,
+        used_in_docs: vec!["essay.md".into()],
+    });
+    entries.push(BookmarkCitation {
+        id: 50_002,
+        cite_key: "zortax-gpui".into(),
+        title: "A Critique of GPUI".into(),
+        url: "https://blog.zortax.de/posts/a-critique-of-gpui".into(),
+        folder: "Rust".into(),
+        firefox_tags: vec![],
+        authors: vec![],
+        date: Some("2026-11-08".into()),
+        publisher: None,
+        doi: None,
+        accessed_at: "2026-12-08".into(),
+        enriched: true,
+        used_in_docs: vec![],
+    });
+
+    let index = CitationSearchIndex::build(entries);
+    assert_eq!(index.len(), 50_000);
+
+    // Search by title subsequence.
+    let t0 = Instant::now();
+    let title_hits = index.search("typographic style", 10);
+    let title_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    assert!(!title_hits.is_empty());
+    assert_eq!(title_hits[0].cite_key, "bringhurst-elements");
+
+    // Search by URL fragment.
+    let t1 = Instant::now();
+    let url_hits = index.search("zortax.de", 10);
+    let url_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    assert!(!url_hits.is_empty());
+    assert_eq!(url_hits[0].cite_key, "zortax-gpui");
+
+    let budget_ms = if cfg!(debug_assertions) { 60.0 } else { 5.0 };
+    assert!(
+        title_ms < budget_ms && url_ms < budget_ms,
+        "fuzzy search over 50k bookmarks took title={title_ms:.2}ms url={url_ms:.2}ms (budget < {budget_ms:.1}ms)"
+    );
+}
+
+#[test]
+fn hayagriva_formats_mla_chicago_inline_bibliography_and_footnote_modes_and_exporters() {
+    let mut lib = HashMap::new();
+    let entry = BookmarkCitation {
+        id: 1,
+        cite_key: "bringhurst2004".into(),
+        title: "The Elements of Typographic Style".into(),
+        url: "https://example.org/elements".into(),
+        folder: "Typography".into(),
+        firefox_tags: vec![],
+        authors: vec!["Bringhurst, Robert".into()],
+        date: Some("2004".into()),
+        publisher: Some("Hartley & Marks".into()),
+        doi: None,
+        accessed_at: "2026-12-08".into(),
+        enriched: true,
+        used_in_docs: vec!["essay.md".into()],
+    };
+    lib.insert(entry.cite_key.clone(), entry.clone());
+
+    let mut doc = DocumentBuffer::from_markdown(
+        "# Typography\n\nLetters are things [@bringhurst2004, p. 17].",
+    );
+    let occs = extract_document_citations(&doc);
+    assert_eq!(occs.len(), 1);
+
+    // 1. MLA Inline + Works Cited.
+    let mla = format_document_citations(
+        &occs,
+        &lib,
+        CitationStyle::Mla,
+        BibliographyPlacement::Bibliography,
+    );
+    assert_eq!(mla.inline_labels.len(), 1);
+    assert!(
+        mla.inline_labels[0].contains("Bringhurst"),
+        "MLA inline = {}",
+        mla.inline_labels[0]
+    );
+    assert!(mla.managed_markdown.contains("## Works Cited"));
+    assert!(mla.managed_markdown.contains("Bringhurst"));
+
+    // 2. Chicago Author-Date + Bibliography.
+    let chi = format_document_citations(
+        &occs,
+        &lib,
+        CitationStyle::ChicagoAuthorDate,
+        BibliographyPlacement::Bibliography,
+    );
+    assert!(
+        chi.inline_labels[0].contains("Bringhurst") && chi.inline_labels[0].contains("2004"),
+        "Chicago inline = {}",
+        chi.inline_labels[0]
+    );
+    assert!(chi.managed_markdown.contains("## Bibliography"));
+
+    // 3. Footnote mode -> superscript inline marker + Footnotes block written cleanly into doc.
+    let notes = format_document_citations(
+        &occs,
+        &lib,
+        CitationStyle::ChicagoNotes,
+        BibliographyPlacement::Footnote,
+    );
+    assert_eq!(notes.inline_labels[0], "¹");
+    assert!(notes.managed_markdown.contains("[^1]:"));
+    assert!(upsert_managed_bibliography(&mut doc, &notes.managed_markdown));
+    doc.check_invariants();
+
+    // 4. Exporters: BibTeX, CSL-JSON, Hayagriva YAML, HTML.
+    let bib = export_bibtex(std::slice::from_ref(&entry));
+    assert!(bib.contains("@online{bringhurst2004,") && bib.contains("Bringhurst, Robert"));
+
+    let csl_json = export_csl_json(std::slice::from_ref(&entry));
+    let parsed_json: serde_json::Value = serde_json::from_str(&csl_json).unwrap();
+    assert_eq!(parsed_json[0]["id"], "bringhurst2004");
+
+    let yaml = export_hayagriva_yaml(std::slice::from_ref(&entry));
+    assert!(yaml.contains("bringhurst2004:") && yaml.contains("The Elements of Typographic Style"));
+
+    let html = export_html(&doc, &mla, "Typography");
+    assert!(html.contains("<!DOCTYPE html>") && html.contains("Bringhurst"));
+}
+
+#[test]
+fn parses_html_highwire_opengraph_and_dublin_core_metadata_offline() {
+    let html = r#"
+    <!DOCTYPE html>
+    <html>
+    <head>
+      <title>Fallback Title</title>
+      <meta name="citation_title" content="Digital Microtypography in Practice">
+      <meta name="citation_author" content="Knuth, Donald E.">
+      <meta name="citation_author" content="Plass, Michael F.">
+      <meta name="citation_publication_date" content="1981-11-01">
+      <meta name="citation_journal_title" content="Software: Practice and Experience">
+      <meta name="citation_doi" content="10.1002/spe.4380111102">
+    </head>
+    <body></body>
+    </html>
+    "#;
+
+    let meta = parse_html_metadata("https://example.org/knuth", html);
+    assert_eq!(meta.title.as_deref(), Some("Digital Microtypography in Practice"));
+    assert_eq!(
+        meta.authors.as_deref(),
+        Some(&["Knuth, Donald E.".to_string(), "Plass, Michael F.".to_string()][..])
+    );
+    assert_eq!(meta.date.as_deref(), Some("1981-11-01"));
+    assert_eq!(
+        meta.publisher.as_deref(),
+        Some("Software: Practice and Experience")
+    );
+    assert_eq!(meta.doi.as_deref(), Some("10.1002/spe.4380111102"));
+    assert_eq!(meta.enriched, Some(true));
+}

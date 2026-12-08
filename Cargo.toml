@@ -44,6 +44,7 @@ skrifa = "0.50"
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
 unicode-segmentation = "1.13"
+url = "2"
 zeno = "0.3"
 
 # Optimize dependencies in dev/test builds so typography, SQLite, and 200k-word

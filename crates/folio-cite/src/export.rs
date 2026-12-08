@@ -1,0 +1,234 @@
+//! Portable exporters for BibTeX, CSL-JSON, Hayagriva YAML, and self-contained HTML essays.
+
+use crate::csl::FormattedDocumentCitations;
+use crate::model::BookmarkCitation;
+use folio_core::{BlockKind, DocumentBuffer, parse_block, project_block};
+use std::collections::HashMap;
+
+/// Exports citations in portable BibTeX / BibLaTeX format.
+pub fn export_bibtex(citations: &[BookmarkCitation]) -> String {
+    let mut out = String::new();
+    for cite in citations {
+        let kind = if cite.doi.is_some() {
+            "article"
+        } else {
+            "online"
+        };
+        out.push_str(&format!("@{kind}{{{},\n", cite.cite_key));
+        out.push_str(&format!("  title = {{{}}},\n", escape_bibtex(&cite.title)));
+        if !cite.authors.is_empty() {
+            out.push_str(&format!(
+                "  author = {{{}}},\n",
+                escape_bibtex(&cite.authors.join(" and "))
+            ));
+        }
+        if let Some(ref date) = cite.date {
+            out.push_str(&format!("  date = {{{}}},\n", escape_bibtex(date)));
+        }
+        if let Some(ref publisher) = cite.publisher {
+            out.push_str(&format!(
+                "  publisher = {{{}}},\n",
+                escape_bibtex(publisher)
+            ));
+        }
+        if let Some(ref doi) = cite.doi {
+            out.push_str(&format!("  doi = {{{}}},\n", escape_bibtex(doi)));
+        }
+        out.push_str(&format!("  url = {{{}}},\n", escape_bibtex(&cite.url)));
+        out.push_str(&format!("  urldate = {{{}}}\n", cite.accessed_at));
+        out.push_str("}\n\n");
+    }
+    out
+}
+
+/// Exports citations as a standard CSL-JSON array.
+pub fn export_csl_json(citations: &[BookmarkCitation]) -> String {
+    let items: Vec<serde_json::Value> = citations
+        .iter()
+        .map(|cite| {
+            let mut obj = serde_json::Map::new();
+            obj.insert("id".into(), serde_json::Value::String(cite.cite_key.clone()));
+            obj.insert(
+                "type".into(),
+                serde_json::Value::String(
+                    if cite.doi.is_some() {
+                        "article-journal"
+                    } else {
+                        "webpage"
+                    }
+                    .into(),
+                ),
+            );
+            obj.insert("title".into(), serde_json::Value::String(cite.title.clone()));
+            obj.insert("URL".into(), serde_json::Value::String(cite.url.clone()));
+            if !cite.authors.is_empty() {
+                let authors: Vec<serde_json::Value> = cite
+                    .authors
+                    .iter()
+                    .map(|a| {
+                        let mut p = serde_json::Map::new();
+                        if let Some((family, given)) = a.split_once(',') {
+                            p.insert("family".into(), family.trim().into());
+                            p.insert("given".into(), given.trim().into());
+                        } else {
+                            p.insert("literal".into(), a.trim().into());
+                        }
+                        serde_json::Value::Object(p)
+                    })
+                    .collect();
+                obj.insert("author".into(), serde_json::Value::Array(authors));
+            }
+            if let Some(ref date) = cite.date {
+                let parts: Vec<i32> = date
+                    .split('-')
+                    .filter_map(|p| p.parse::<i32>().ok())
+                    .collect();
+                if !parts.is_empty() {
+                    obj.insert(
+                        "issued".into(),
+                        serde_json::json!({ "date-parts": [parts] }),
+                    );
+                }
+            }
+            if let Some(ref pub_name) = cite.publisher {
+                obj.insert("publisher".into(), pub_name.clone().into());
+            }
+            if let Some(ref doi) = cite.doi {
+                obj.insert("DOI".into(), doi.clone().into());
+            }
+            serde_json::Value::Object(obj)
+        })
+        .collect();
+
+    serde_json::to_string_pretty(&items).unwrap_or_else(|_| "[]".into())
+}
+
+/// Exports citations in Hayagriva YAML format (directly usable in Typst).
+pub fn export_hayagriva_yaml(citations: &[BookmarkCitation]) -> String {
+    let mut out = String::new();
+    for cite in citations {
+        let kind = if cite.doi.is_some() { "Article" } else { "Web" };
+        out.push_str(&format!("{}:\n", cite.cite_key));
+        out.push_str(&format!("  type: {kind}\n"));
+        out.push_str(&format!("  title: \"{}\"\n", escape_yaml(&cite.title)));
+        if cite.authors.len() == 1 {
+            out.push_str(&format!("  author: \"{}\"\n", escape_yaml(&cite.authors[0])));
+        } else if cite.authors.len() > 1 {
+            out.push_str("  author:\n");
+            for a in &cite.authors {
+                out.push_str(&format!("    - \"{}\"\n", escape_yaml(a)));
+            }
+        }
+        if let Some(ref date) = cite.date {
+            out.push_str(&format!("  date: {date}\n"));
+        }
+        if let Some(ref pub_name) = cite.publisher {
+            out.push_str(&format!("  publisher: \"{}\"\n", escape_yaml(pub_name)));
+        }
+        out.push_str(&format!("  url:\n    value: \"{}\"\n    date: {}\n", escape_yaml(&cite.url), cite.accessed_at));
+        if let Some(ref doi) = cite.doi {
+            out.push_str(&format!("  serial-number:\n    doi: \"{}\"\n", escape_yaml(doi)));
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Exports the full document as a clean, self-contained HTML5 essay with formatted citations
+/// and bibliography.
+pub fn export_html(
+    doc: &DocumentBuffer,
+    formatted: &FormattedDocumentCitations,
+    title: &str,
+) -> String {
+    let mut label_by_key: HashMap<String, String> = HashMap::new();
+    let occs = folio_core::extract_document_citations(doc);
+    for (occ, label) in occs.iter().zip(formatted.inline_labels.iter()) {
+        let sig: String = occ.items.iter().map(|i| i.key.as_str()).collect::<Vec<_>>().join(";");
+        label_by_key.insert(sig, label.clone());
+    }
+
+    let mut body = String::new();
+    for idx in 0..doc.block_count() {
+        let slice = doc.slice_block(idx);
+        let parsed = parse_block(&slice);
+        match &parsed.kind {
+            BlockKind::Frontmatter { .. } | BlockKind::ManagedBibliography => continue,
+            BlockKind::ThematicBreak => body.push_str("<hr />\n"),
+            BlockKind::CodeBlock { lang, code } => {
+                body.push_str(&format!(
+                    "<pre><code class=\"language-{}\">{}</code></pre>\n",
+                    escape_html(lang),
+                    escape_html(code)
+                ));
+            }
+            BlockKind::DisplayMath { tex } => {
+                body.push_str(&format!("<div class=\"math-display\">$${}$$</div>\n", escape_html(tex)));
+            }
+            BlockKind::Table { headers, rows, .. } => {
+                body.push_str("<table><thead><tr>");
+                for h in headers {
+                    body.push_str(&format!("<th>{}</th>", escape_html(h)));
+                }
+                body.push_str("</tr></thead><tbody>");
+                for row in rows {
+                    body.push_str("<tr>");
+                    for cell in row {
+                        body.push_str(&format!("<td>{}</td>", escape_html(cell)));
+                    }
+                    body.push_str("</tr>");
+                }
+                body.push_str("</tbody></table>\n");
+            }
+            BlockKind::Heading { level, .. } => {
+                let proj = project_block(&slice, &parsed, None, |items| {
+                    let sig: String = items.iter().map(|i| i.key.as_str()).collect::<Vec<_>>().join(";");
+                    label_by_key.get(&sig).cloned()
+                });
+                let lvl = (*level).clamp(1, 6);
+                body.push_str(&format!(
+                    "<h{lvl}>{}</h{lvl}>\n",
+                    escape_html(proj.display_text.trim())
+                ));
+            }
+            _ => {
+                let proj = project_block(&slice, &parsed, None, |items| {
+                    let sig: String = items.iter().map(|i| i.key.as_str()).collect::<Vec<_>>().join(";");
+                    label_by_key.get(&sig).cloned()
+                });
+                let txt = proj.display_text.trim();
+                if !txt.is_empty() {
+                    body.push_str(&format!("<p>{}</p>\n", escape_html(txt)));
+                }
+            }
+        }
+    }
+
+    if !formatted.entries.is_empty() {
+        body.push_str("<section class=\"bibliography\"><h2>References</h2><ol>\n");
+        for entry in &formatted.entries {
+            body.push_str(&format!("<li>{}</li>\n", escape_html(&entry.formatted_text)));
+        }
+        body.push_str("</ol></section>\n");
+    }
+
+    format!(
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\" />\n<title>{}</title>\n<style>body {{ max-width: 68ch; margin: 4rem auto; padding: 0 1.5rem; font-family: 'iA Writer Quattro S', Georgia, serif; font-size: 18px; line-height: 1.65; color: #1c1917; background: #faf8f5; }} pre, code {{ font-family: 'iA Writer Mono V', monospace; }} table {{ border-collapse: collapse; width: 100%; }} th, td {{ border: 1px solid #d6d3d1; padding: 0.4rem 0.6rem; }}</style>\n</head>\n<body>\n{body}</body>\n</html>\n",
+        escape_html(title)
+    )
+}
+
+fn escape_bibtex(s: &str) -> String {
+    s.replace('{', "\\{").replace('}', "\\}")
+}
+
+fn escape_yaml(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn escape_html(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
