@@ -1,30 +1,677 @@
-//! Document buffer, persistent rope snapshots, and block-height Fenwick tree.
+//! Two-level persistent rope document model:
+//! - Outer level: `BlockSumTree`, a copy-on-write B+ SumTree of typed Notion-style `Block`s
+//!   giving O(1) multithreaded snapshots and O(log B) structural edits, height queries, and
+//!   unmeasured-block jumps.
+//! - Inner level: `ropey::Rope` inside every text-bearing `BlockData` variant with O(log N)
+//!   keystrokes and incremental 1-character-boundary word-count updates even on 1 MB blocks.
 //!
-//! # Invariants
+//! # Invariants (`DocumentBuffer::check_invariants`)
 //!
-//! - `BlockHeightTree`: every stored height is finite and non-negative, and every
-//!   Fenwick prefix sum matches the exact sum of `heights[0..i]`.
-//! - `DocumentBuffer`:
-//!   1. `blocks` partition `0..rope.len_bytes()` contiguously with no gaps or overlaps
-//!      (an empty document has exactly one empty block `0..0`).
-//!   2. `blocks.len() == height_tree.len()`.
-//!   3. `height_tree.height_of(i)` equals `blocks[i].height()`.
-//!   4. `total_words` equals the exact sum of `blocks[i].word_count`.
+//! - `BlockSumTree` satisfies all B+ tree balance and summary invariants.
+//! - `tree.len() >= 1` (an empty document always holds one empty `Text` block).
+//! - Every `Block` has a distinct non-zero `id`, finite non-negative height, and exact
+//!   `word_count == count_words_rope(&block.data)`.
 
+use crate::sum_tree::{BlockRangeIter, BlockSummary, BlockSumTree};
 use ropey::{Rope, RopeSlice};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
 
 /// Default logical line height (pixels) used to estimate unshaped paragraph heights.
-const ESTIMATED_LINE_HEIGHT_PX: f32 = 28.0;
+const ESTIMATED_LINE_HEIGHT_PX: f32 = 29.0;
 /// Approximate characters per line at a 68-character prose measure.
 const ESTIMATED_CHARS_PER_LINE: usize = 68;
 /// Vertical paragraph spacing (pixels) added to each estimated block.
 const ESTIMATED_PARAGRAPH_GAP_PX: f32 = 14.0;
 
-/// Whether a block's height in logical pixels is estimated from byte length or
-/// measured by the typography engine.
+/// Schema version tag stored in `.folio` JSON files.
+pub const FOLIO_FILE_VERSION: u32 = 1;
+
+mod serde_rope {
+    use super::*;
+
+    pub fn serialize<S: Serializer>(rope: &Rope, serializer: S) -> Result<S::Ok, S::Error> {
+        if let Some(s) = rope.slice(..).as_str() {
+            serializer.serialize_str(s)
+        } else {
+            serializer.serialize_str(&rope.to_string())
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Rope, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        Ok(Rope::from_str(&s))
+    }
+}
+
+/// Selectable block type used by the hover `+` inserter, left gripper menu, and Markdown shortcuts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BlockType {
+    Text,
+    Heading1,
+    Heading2,
+    Heading3,
+    Heading4,
+    Heading5,
+    Heading6,
+    BulletItem,
+    NumberedItem,
+    Quote,
+    Code,
+    Latex,
+    Image,
+    Table,
+    Divider,
+    ManagedBibliography,
+}
+
+impl BlockType {
+    /// Block types presented in the hover `+` inserter menu.
+    pub fn insertable_all() -> &'static [Self] {
+        &[
+            Self::Text,
+            Self::Heading1,
+            Self::Heading2,
+            Self::Heading3,
+            Self::BulletItem,
+            Self::NumberedItem,
+            Self::Quote,
+            Self::Code,
+            Self::Latex,
+            Self::Table,
+            Self::Image,
+            Self::Divider,
+        ]
+    }
+
+    /// Block types presented in the gripper "Turn into" menu.
+    pub fn convertible_all() -> &'static [Self] {
+        &[
+            Self::Text,
+            Self::Heading1,
+            Self::Heading2,
+            Self::Heading3,
+            Self::BulletItem,
+            Self::NumberedItem,
+            Self::Quote,
+            Self::Code,
+            Self::Latex,
+            Self::Divider,
+        ]
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Text => "Text",
+            Self::Heading1 => "Heading 1",
+            Self::Heading2 => "Heading 2",
+            Self::Heading3 => "Heading 3",
+            Self::Heading4 => "Heading 4",
+            Self::Heading5 => "Heading 5",
+            Self::Heading6 => "Heading 6",
+            Self::BulletItem => "Bullet List",
+            Self::NumberedItem => "Numbered List",
+            Self::Quote => "Quote",
+            Self::Code => "Code Block",
+            Self::Latex => "LaTeX Math",
+            Self::Image => "Image",
+            Self::Table => "Table",
+            Self::Divider => "Divider",
+            Self::ManagedBibliography => "Bibliography",
+        }
+    }
+
+    pub fn short_badge(self) -> &'static str {
+        match self {
+            Self::Text => "T",
+            Self::Heading1 => "H1",
+            Self::Heading2 => "H2",
+            Self::Heading3 => "H3",
+            Self::Heading4 => "H4",
+            Self::Heading5 => "H5",
+            Self::Heading6 => "H6",
+            Self::BulletItem => "•",
+            Self::NumberedItem => "1.",
+            Self::Quote => "❝",
+            Self::Code => "</>",
+            Self::Latex => "∑",
+            Self::Image => "IMG",
+            Self::Table => "TBL",
+            Self::Divider => "—",
+            Self::ManagedBibliography => "BIB",
+        }
+    }
+
+    /// Creates a clean empty/default `BlockData` for this type.
+    pub fn default_data(self) -> BlockData {
+        match self {
+            Self::Text => BlockData::Text { text: Rope::new() },
+            Self::Heading1 => BlockData::Heading {
+                level: 1,
+                text: Rope::new(),
+            },
+            Self::Heading2 => BlockData::Heading {
+                level: 2,
+                text: Rope::new(),
+            },
+            Self::Heading3 => BlockData::Heading {
+                level: 3,
+                text: Rope::new(),
+            },
+            Self::Heading4 => BlockData::Heading {
+                level: 4,
+                text: Rope::new(),
+            },
+            Self::Heading5 => BlockData::Heading {
+                level: 5,
+                text: Rope::new(),
+            },
+            Self::Heading6 => BlockData::Heading {
+                level: 6,
+                text: Rope::new(),
+            },
+            Self::BulletItem => BlockData::BulletItem { text: Rope::new() },
+            Self::NumberedItem => BlockData::NumberedItem { text: Rope::new() },
+            Self::Quote => BlockData::Quote { text: Rope::new() },
+            Self::Code => BlockData::Code {
+                language: String::new(),
+                code: Rope::new(),
+            },
+            Self::Latex => BlockData::Latex { tex: Rope::new() },
+            Self::Image => BlockData::Image {
+                alt: "Caption".to_owned(),
+                path: String::new(),
+                raw_edit: None,
+            },
+            Self::Table => BlockData::Table {
+                headers: vec!["Column 1".to_owned(), "Column 2".to_owned()],
+                rows: vec![vec![String::new(), String::new()]],
+                raw_edit: None,
+            },
+            Self::Divider => BlockData::Divider,
+            Self::ManagedBibliography => BlockData::ManagedBibliography {
+                markdown: Rope::new(),
+            },
+        }
+    }
+}
+
+/// Typed content owned by a single block in the vertical document list.
+///
+/// All text-bearing variants store a persistent `ropey::Rope` so intra-block edits remain
+/// O(log N_block) and `Arc::make_mut` metadata updates never copy text bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum BlockData {
+    Text {
+        #[serde(with = "serde_rope")]
+        text: Rope,
+    },
+    Heading {
+        level: u8,
+        #[serde(with = "serde_rope")]
+        text: Rope,
+    },
+    BulletItem {
+        #[serde(with = "serde_rope")]
+        text: Rope,
+    },
+    NumberedItem {
+        #[serde(with = "serde_rope")]
+        text: Rope,
+    },
+    Quote {
+        #[serde(with = "serde_rope")]
+        text: Rope,
+    },
+    Code {
+        #[serde(default)]
+        language: String,
+        #[serde(with = "serde_rope")]
+        code: Rope,
+    },
+    Latex {
+        #[serde(with = "serde_rope")]
+        tex: Rope,
+    },
+    Image {
+        #[serde(default)]
+        alt: String,
+        #[serde(default)]
+        path: String,
+        #[serde(skip)]
+        raw_edit: Option<Rope>,
+    },
+    Table {
+        headers: Vec<String>,
+        rows: Vec<Vec<String>>,
+        #[serde(skip)]
+        raw_edit: Option<Rope>,
+    },
+    Divider,
+    ManagedBibliography {
+        #[serde(with = "serde_rope")]
+        markdown: Rope,
+    },
+}
+
+impl BlockData {
+    pub fn text(s: impl AsRef<str>) -> Self {
+        Self::Text {
+            text: Rope::from_str(s.as_ref()),
+        }
+    }
+
+    pub fn heading(level: u8, s: impl AsRef<str>) -> Self {
+        Self::Heading {
+            level: level.clamp(1, 6),
+            text: Rope::from_str(s.as_ref()),
+        }
+    }
+
+    pub fn bullet_item(s: impl AsRef<str>) -> Self {
+        Self::BulletItem {
+            text: Rope::from_str(s.as_ref()),
+        }
+    }
+
+    pub fn numbered_item(s: impl AsRef<str>) -> Self {
+        Self::NumberedItem {
+            text: Rope::from_str(s.as_ref()),
+        }
+    }
+
+    pub fn quote(s: impl AsRef<str>) -> Self {
+        Self::Quote {
+            text: Rope::from_str(s.as_ref()),
+        }
+    }
+
+    pub fn code(language: impl Into<String>, s: impl AsRef<str>) -> Self {
+        Self::Code {
+            language: language.into(),
+            code: Rope::from_str(s.as_ref()),
+        }
+    }
+
+    pub fn latex(s: impl AsRef<str>) -> Self {
+        Self::Latex {
+            tex: Rope::from_str(s.as_ref()),
+        }
+    }
+
+    pub fn block_type(&self) -> BlockType {
+        match self {
+            Self::Text { .. } => BlockType::Text,
+            Self::Heading { level, .. } => match *level {
+                1 => BlockType::Heading1,
+                2 => BlockType::Heading2,
+                3 => BlockType::Heading3,
+                4 => BlockType::Heading4,
+                5 => BlockType::Heading5,
+                _ => BlockType::Heading6,
+            },
+            Self::BulletItem { .. } => BlockType::BulletItem,
+            Self::NumberedItem { .. } => BlockType::NumberedItem,
+            Self::Quote { .. } => BlockType::Quote,
+            Self::Code { .. } => BlockType::Code,
+            Self::Latex { .. } => BlockType::Latex,
+            Self::Image { .. } => BlockType::Image,
+            Self::Table { .. } => BlockType::Table,
+            Self::Divider => BlockType::Divider,
+            Self::ManagedBibliography { .. } => BlockType::ManagedBibliography,
+        }
+    }
+
+    pub fn supports_inline_markdown(&self) -> bool {
+        matches!(
+            self,
+            Self::Text { .. }
+                | Self::Heading { .. }
+                | Self::BulletItem { .. }
+                | Self::NumberedItem { .. }
+                | Self::Quote { .. }
+        )
+    }
+
+    pub fn allows_internal_newlines(&self) -> bool {
+        matches!(
+            self,
+            Self::Code { .. }
+                | Self::Latex { .. }
+                | Self::Table { .. }
+                | Self::ManagedBibliography { .. }
+        )
+    }
+
+    /// Returns whether this block counts as a non-empty content block for status-bar stats.
+    pub fn is_non_empty(&self) -> bool {
+        match self {
+            Self::Divider => true,
+            Self::Table { headers, rows, .. } => !headers.is_empty() || !rows.is_empty(),
+            Self::Image { path, alt, .. } => !path.is_empty() || !alt.is_empty(),
+            Self::Text { text }
+            | Self::Heading { text, .. }
+            | Self::BulletItem { text }
+            | Self::NumberedItem { text }
+            | Self::Quote { text } => rope_has_non_whitespace(text),
+            Self::Code { code, .. } => rope_has_non_whitespace(code),
+            Self::Latex { tex } => rope_has_non_whitespace(tex),
+            Self::ManagedBibliography { markdown } => rope_has_non_whitespace(markdown),
+        }
+    }
+
+    /// Borrows the inner `Rope` directly in O(1) for rope-backed blocks (zero text copy).
+    pub fn editable_rope(&self) -> Cow<'_, Rope> {
+        match self {
+            Self::Text { text }
+            | Self::Heading { text, .. }
+            | Self::BulletItem { text }
+            | Self::NumberedItem { text }
+            | Self::Quote { text } => Cow::Borrowed(text),
+            Self::Code { code, .. } => Cow::Borrowed(code),
+            Self::Latex { tex } => Cow::Borrowed(tex),
+            Self::ManagedBibliography { markdown } => Cow::Borrowed(markdown),
+            Self::Image { alt, path, raw_edit } => {
+                if let Some(raw) = raw_edit {
+                    Cow::Borrowed(raw)
+                } else {
+                    Cow::Owned(Rope::from_str(&format!("![{alt}]({path})")))
+                }
+            }
+            Self::Table {
+                headers,
+                rows,
+                raw_edit,
+            } => {
+                if let Some(raw) = raw_edit {
+                    Cow::Borrowed(raw)
+                } else {
+                    Cow::Owned(Rope::from_str(&format_table_editable(headers, rows)))
+                }
+            }
+            Self::Divider => Cow::Owned(Rope::new()),
+        }
+    }
+
+    /// Returns a `&str` borrow when the block fits in a single rope chunk, or allocates if split.
+    pub fn editable_text(&self) -> Cow<'_, str> {
+        match self {
+            Self::Text { text }
+            | Self::Heading { text, .. }
+            | Self::BulletItem { text }
+            | Self::NumberedItem { text }
+            | Self::Quote { text } => rope_to_cow(text),
+            Self::Code { code, .. } => rope_to_cow(code),
+            Self::Latex { tex } => rope_to_cow(tex),
+            Self::ManagedBibliography { markdown } => rope_to_cow(markdown),
+            Self::Image { alt, path, raw_edit } => {
+                if let Some(raw) = raw_edit {
+                    rope_to_cow(raw)
+                } else {
+                    Cow::Owned(format!("![{alt}]({path})"))
+                }
+            }
+            Self::Table {
+                headers,
+                rows,
+                raw_edit,
+            } => {
+                if let Some(raw) = raw_edit {
+                    rope_to_cow(raw)
+                } else {
+                    Cow::Owned(format_table_editable(headers, rows))
+                }
+            }
+            Self::Divider => Cow::Borrowed(""),
+        }
+    }
+
+    /// O(1) UTF-8 byte length of the editable text.
+    pub fn editable_len(&self) -> usize {
+        match self {
+            Self::Text { text }
+            | Self::Heading { text, .. }
+            | Self::BulletItem { text }
+            | Self::NumberedItem { text }
+            | Self::Quote { text } => text.len_bytes(),
+            Self::Code { code, .. } => code.len_bytes(),
+            Self::Latex { tex } => tex.len_bytes(),
+            Self::ManagedBibliography { markdown } => markdown.len_bytes(),
+            Self::Image { alt, path, raw_edit } => {
+                if let Some(raw) = raw_edit {
+                    raw.len_bytes()
+                } else {
+                    alt.len() + path.len() + 5
+                }
+            }
+            Self::Table {
+                headers,
+                rows,
+                raw_edit,
+            } => {
+                if let Some(raw) = raw_edit {
+                    raw.len_bytes()
+                } else {
+                    format_table_editable(headers, rows).len()
+                }
+            }
+            Self::Divider => 0,
+        }
+    }
+
+    /// Replaces `byte_range` in O(log N_block) on the inner `Rope` and returns
+    /// `(removed_text, exact_word_count_delta)` without rescanning the block.
+    pub fn replace_editable_range_incremental(
+        &mut self,
+        byte_range: Range<usize>,
+        replacement: &str,
+    ) -> (String, Option<isize>) {
+        match self {
+            Self::Text { text }
+            | Self::Heading { text, .. }
+            | Self::BulletItem { text }
+            | Self::NumberedItem { text }
+            | Self::Quote { text } => {
+                let (rem, delta) = replace_rope_range_incremental(text, byte_range, replacement);
+                (rem, Some(delta))
+            }
+            Self::Code { code, .. } => {
+                let (rem, delta) = replace_rope_range_incremental(code, byte_range, replacement);
+                (rem, Some(delta))
+            }
+            Self::Latex { tex } => {
+                let (rem, delta) = replace_rope_range_incremental(tex, byte_range, replacement);
+                (rem, Some(delta))
+            }
+            Self::ManagedBibliography { markdown } => {
+                let (rem, delta) =
+                    replace_rope_range_incremental(markdown, byte_range, replacement);
+                (rem, Some(delta))
+            }
+            Self::Image {
+                alt,
+                path,
+                raw_edit,
+            } => {
+                let buf = raw_edit
+                    .get_or_insert_with(|| Rope::from_str(&format!("![{alt}]({path})")));
+                let (rem, _) = replace_rope_range_incremental(buf, byte_range, replacement);
+                let s = buf.to_string();
+                if let Some((new_alt, new_path)) = parse_image_markdown(&s) {
+                    *alt = new_alt;
+                    *path = new_path;
+                }
+                (rem, None)
+            }
+            Self::Table {
+                headers,
+                rows,
+                raw_edit,
+            } => {
+                let buf = raw_edit
+                    .get_or_insert_with(|| Rope::from_str(&format_table_editable(headers, rows)));
+                let (rem, _) = replace_rope_range_incremental(buf, byte_range, replacement);
+                let s = buf.to_string();
+                if let Some((new_h, new_r)) = parse_table_editable(&s) {
+                    *headers = new_h;
+                    *rows = new_r;
+                }
+                (rem, None)
+            }
+            Self::Divider => (String::new(), Some(0)),
+        }
+    }
+
+    pub fn commit_transient_edit(&mut self) {
+        match self {
+            Self::Image {
+                alt,
+                path,
+                raw_edit,
+            } => {
+                if let Some(raw) = raw_edit.take() {
+                    let s = raw.to_string();
+                    if let Some((new_alt, new_path)) = parse_image_markdown(&s) {
+                        *alt = new_alt;
+                        *path = new_path;
+                    }
+                }
+            }
+            Self::Table {
+                headers,
+                rows,
+                raw_edit,
+            } => {
+                if let Some(raw) = raw_edit.take() {
+                    let s = raw.to_string();
+                    if let Some((new_h, new_r)) = parse_table_editable(&s) {
+                        *headers = new_h;
+                        *rows = new_r;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Converts this block to `target` in O(1) by sharing the persistent inner `Rope`.
+    pub fn converted_to(&self, target: BlockType) -> Self {
+        let rope = self.editable_rope().into_owned();
+        make_block_with_rope(target, self, rope)
+    }
+
+    pub fn count_words(&self) -> usize {
+        match self {
+            Self::Divider => 0,
+            Self::Table { headers, rows, .. } => {
+                let h: usize = headers.iter().map(|c| count_words_str(c)).sum();
+                let r: usize = rows
+                    .iter()
+                    .flat_map(|row| row.iter())
+                    .map(|c| count_words_str(c))
+                    .sum();
+                h + r
+            }
+            Self::Text { text }
+            | Self::Heading { text, .. }
+            | Self::BulletItem { text }
+            | Self::NumberedItem { text }
+            | Self::Quote { text } => count_words_rope(text.slice(..)),
+            Self::Code { code, .. } => count_words_rope(code.slice(..)),
+            Self::Latex { tex } => count_words_rope(tex.slice(..)),
+            Self::ManagedBibliography { markdown } => count_words_rope(markdown.slice(..)),
+            Self::Image { .. } => count_words_str(&self.editable_text()),
+        }
+    }
+
+    pub fn to_markdown(&self, numbered_ordinal: usize) -> String {
+        match self {
+            Self::Text { text } => text.to_string(),
+            Self::Heading { level, text } => {
+                let hashes = "#".repeat((*level).clamp(1, 6) as usize);
+                format!("{hashes} {text}")
+            }
+            Self::BulletItem { text } => format!("- {text}"),
+            Self::NumberedItem { text } => format!("{numbered_ordinal}. {text}"),
+            Self::Quote { text } => text
+                .to_string()
+                .lines()
+                .map(|l| format!("> {l}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            Self::Code { language, code } => {
+                if code.len_bytes() == 0 {
+                    format!("```{language}\n```")
+                } else {
+                    format!("```{language}\n{code}\n```")
+                }
+            }
+            Self::Latex { tex } => {
+                let s = tex.to_string();
+                if s.contains('\n') || s.is_empty() {
+                    format!("$$\n{s}\n$$")
+                } else {
+                    format!("$${s}$$")
+                }
+            }
+            Self::Image { alt, path, .. } => format!("![{alt}]({path})"),
+            Self::Table { headers, rows, .. } => format_table_markdown(headers, rows),
+            Self::Divider => "---".to_owned(),
+            Self::ManagedBibliography { markdown } => markdown.to_string(),
+        }
+    }
+
+    pub fn estimate_height_px(&self) -> f32 {
+        match self {
+            Self::Divider => 28.0,
+            Self::Latex { tex } => {
+                let lines = tex.len_lines().max(1) as f32;
+                (lines * 28.0 + 36.0).max(56.0)
+            }
+            Self::Image { .. } => 140.0,
+            Self::Table { rows, .. } => ((rows.len() + 1) as f32) * 34.0 + 24.0,
+            Self::Code { code, .. } => {
+                let lines = code.len_lines().max(1) as f32;
+                lines * 24.0 + 36.0
+            }
+            Self::Heading { level, text } => {
+                let scale = match *level {
+                    1 => 1.85,
+                    2 => 1.45,
+                    3 => 1.25,
+                    _ => 1.10,
+                };
+                let lines = (text.len_bytes() / 48).max(1) as f32;
+                lines * ESTIMATED_LINE_HEIGHT_PX * scale + 28.0
+            }
+            _ => estimate_block_height_px(self.editable_len()),
+        }
+    }
+}
+
+/// Exact position inside a typed block document: `(block_idx, byte_offset_within_block)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct DocPos {
+    pub block: usize,
+    pub offset: usize,
+}
+
+impl DocPos {
+    pub const ZERO: Self = Self {
+        block: 0,
+        offset: 0,
+    };
+
+    pub const fn new(block: usize, offset: usize) -> Self {
+        Self { block, offset }
+    }
+}
+
+/// Whether a block's height in logical pixels is estimated or measured by typography.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum HeightState {
     Estimated(f32),
@@ -43,584 +690,1297 @@ impl HeightState {
     }
 }
 
-/// Summary of one contiguous top-level block in the document rope.
+/// One typed block stored inside `BlockSumTree`.
 #[derive(Debug, Clone, PartialEq)]
-pub struct BlockSpan {
-    pub byte_range: Range<usize>,
+pub struct Block {
+    pub id: u64,
+    pub data: BlockData,
     pub word_count: usize,
     pub height_state: HeightState,
     pub generation: u64,
 }
 
-impl BlockSpan {
+impl Block {
     pub fn height(&self) -> f32 {
         self.height_state.pixels()
     }
 }
 
-/// Result returned after any mutating document edit or undo/redo step.
+/// Result returned after any mutating document operation or undo/redo step.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EditOutcome {
     pub version: u64,
     pub dirty_blocks: Range<usize>,
-    pub new_cursor: usize,
+    pub new_cursor: DocPos,
 }
 
-/// Immutable O(1) snapshot of a `DocumentBuffer` safe to send to background workers.
+/// O(1) lock-free immutable document snapshot backed by `BlockSumTree` (single `Arc::clone`).
 #[derive(Debug, Clone)]
 pub struct DocumentSnapshot {
-    pub rope: Rope,
     pub version: u64,
-    pub blocks: Arc<[BlockSpan]>,
+    tree: BlockSumTree,
 }
 
-/// One reversible edit recorded on the undo/redo stacks.
+impl DocumentSnapshot {
+    pub fn block_count(&self) -> usize {
+        self.tree.len()
+    }
+
+    pub fn block(&self, idx: usize) -> &Block {
+        self.tree.get(idx).expect("snapshot block index in bounds")
+    }
+
+    pub fn iter_blocks(&self, range: Range<usize>) -> BlockRangeIter<'_> {
+        self.tree.iter_range(range)
+    }
+
+    pub fn summary(&self) -> BlockSummary {
+        self.tree.summary()
+    }
+
+    /// Jumps to the next block at or after `start_idx` whose height is not yet measured in O(log B).
+    pub fn next_unmeasured_from(&self, start_idx: usize) -> Option<usize> {
+        self.tree.next_unmeasured_from(start_idx)
+    }
+}
+
+/// On-disk JSON envelope for `.folio` documents.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolioDocumentFile {
+    pub format: String,
+    pub version: u32,
+    pub blocks: Vec<FolioBlockRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolioBlockRecord {
+    pub id: u64,
+    #[serde(flatten)]
+    pub data: BlockData,
+}
+
+/// One reversible operation recorded on the append-only lossless Emacs undo log.
 #[derive(Debug, Clone)]
-struct EditRecord {
-    byte_start: usize,
-    removed: String,
-    inserted: String,
-    cursor_before: usize,
-    cursor_after: usize,
+enum BlockUndoOp {
+    EditText {
+        block_idx: usize,
+        byte_start: usize,
+        removed: String,
+        inserted: String,
+    },
+    SpliceBlocks {
+        start: usize,
+        removed: Vec<BlockData>,
+        inserted: Vec<BlockData>,
+    },
+    MoveBlock {
+        from: usize,
+        to: usize,
+    },
 }
 
-/// Fenwick tree maintaining O(log B) vertical height queries and updates over blocks.
 #[derive(Debug, Clone)]
-pub struct BlockHeightTree {
-    heights: Vec<f32>,
-    /// 1-indexed Fenwick tree stored in f64 to avoid precision drift across thousands of blocks.
-    tree: Vec<f64>,
+struct UndoRecord {
+    op: BlockUndoOp,
+    cursor_before: DocPos,
+    cursor_after: DocPos,
 }
 
-impl BlockHeightTree {
-    /// Builds a Fenwick tree in O(B) time from initial block heights.
-    pub fn from_heights(heights: Vec<f32>) -> Self {
-        let n = heights.len();
-        let mut tree = vec![0.0_f64; n + 1];
-        for (i, &h) in heights.iter().enumerate() {
-            debug_assert!(h.is_finite() && h >= 0.0, "invalid block height {h}");
-            let idx = i + 1;
-            tree[idx] += f64::from(h);
-            let parent = idx + idx.isolate_lowest_one();
-            if parent <= n {
-                tree[parent] += tree[idx];
-            }
-        }
-        Self { heights, tree }
-    }
-
-    pub fn len(&self) -> usize {
-        self.heights.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.heights.is_empty()
-    }
-
-    pub fn height_of(&self, block_idx: usize) -> f32 {
-        self.heights[block_idx]
-    }
-
-    /// Updates one block's height in O(log B) time.
-    pub fn set_height(&mut self, block_idx: usize, new_height: f32) {
-        assert!(
-            new_height.is_finite() && new_height >= 0.0,
-            "block height must be finite and non-negative, got {new_height}"
-        );
-        let old = self.heights[block_idx];
-        let delta = f64::from(new_height) - f64::from(old);
-        if delta == 0.0 {
-            return;
-        }
-        self.heights[block_idx] = new_height;
-        let mut idx = block_idx + 1;
-        let n = self.heights.len();
-        while idx <= n {
-            self.tree[idx] += delta;
-            idx += idx.isolate_lowest_one();
-        }
-    }
-
-    /// Returns the vertical pixel offset of the top of `block_idx` in O(log B) time.
-    /// `block_idx == self.len()` returns `total_height()`.
-    pub fn y_offset_of(&self, block_idx: usize) -> f64 {
-        let mut idx = block_idx.min(self.heights.len());
-        let mut sum = 0.0_f64;
-        while idx > 0 {
-            sum += self.tree[idx];
-            idx &= idx - 1;
-        }
-        sum
-    }
-
-    /// Returns the sum of all block heights in O(log B) time.
-    pub fn total_height(&self) -> f64 {
-        self.y_offset_of(self.heights.len())
-    }
-
-    /// Finds the index of the block containing vertical coordinate `y` in O(log B) time.
-    /// Clamps cleanly to `0` for `y <= 0.0` and to `len - 1` for `y >= total_height()`.
-    pub fn block_at_y(&self, y: f64) -> usize {
-        let n = self.heights.len();
-        if n == 0 || y <= 0.0 {
-            return 0;
-        }
-        let mut idx = 0usize;
-        let mut acc = 0.0_f64;
-        let mut bit = n.next_power_of_two();
-        while bit > 0 {
-            let next = idx + bit;
-            if next <= n && acc + self.tree[next] <= y {
-                acc += self.tree[next];
-                idx = next;
-            }
-            bit >>= 1;
-        }
-        idx.min(n - 1)
-    }
-
-    /// Returns the contiguous range of blocks intersecting `[viewport_top, viewport_top + viewport_height]`.
-    pub fn visible_block_range(&self, viewport_top: f64, viewport_height: f64) -> Range<usize> {
-        let n = self.heights.len();
-        if n == 0 || viewport_height <= 0.0 {
-            return 0..0;
-        }
-        let top = viewport_top.max(0.0);
-        let start = self.block_at_y(top);
-        let bottom = top + viewport_height;
-        let end_inclusive = self.block_at_y((bottom - 1e-6).max(top));
-        start..(end_inclusive + 1).min(n)
-    }
-
-    /// Verifies all Fenwick tree invariants on demand.
-    pub fn check_invariants(&self) {
-        assert_eq!(self.tree.len(), self.heights.len() + 1);
-        let mut running = 0.0_f64;
-        for (i, &h) in self.heights.iter().enumerate() {
-            assert!(h.is_finite() && h >= 0.0, "non-finite/negative height at {i}: {h}");
-            let got = self.y_offset_of(i);
-            assert!(
-                (got - running).abs() < 1e-5,
-                "Fenwick prefix mismatch at {i}: got {got}, expected {running}"
-            );
-            running += f64::from(h);
-        }
-        let total = self.total_height();
-        assert!(
-            (total - running).abs() < 1e-5,
-            "Fenwick total mismatch: got {total}, expected {running}"
-        );
-    }
-}
-
-/// Authoritative document stock owning the persistent rope, block index, height tree,
-/// and lossless Emacs append-only undo log.
+/// Authoritative two-level persistent rope document (`BlockSumTree` of `Block`s with inner
+/// `ropey::Rope` text) plus lossless Emacs append-only undo log.
 #[derive(Debug, Clone)]
 pub struct DocumentBuffer {
-    rope: Rope,
+    tree: BlockSumTree,
     version: u64,
+    next_id: u64,
     next_generation: u64,
-    blocks: Vec<BlockSpan>,
-    height_tree: BlockHeightTree,
-    total_words: usize,
-    /// Append-only Emacs undo log: every edit and every undo inverse is pushed here
-    /// so branching edits after undo never destroy earlier document states.
-    undo_log: Vec<EditRecord>,
-    /// Active cursor walking backward through `undo_log` during consecutive undo steps.
-    /// Reset to `None` whenever a non-undo command or new edit breaks the undo chain.
+    undo_log: Vec<UndoRecord>,
     undo_cursor: Option<usize>,
-    /// Indices into `undo_log` of inverse entries appended during the active undo chain,
-    /// allowing explicit CUA `redo()` without ever truncating `undo_log`.
     redo_indices: Vec<usize>,
-    cached_snapshot_blocks: Option<Arc<[BlockSpan]>>,
 }
 
 impl DocumentBuffer {
-    /// Creates a document buffer from initial UTF-8 Markdown text.
-    pub fn from_markdown(text: &str) -> Self {
-        let rope = Rope::from_str(text);
+    /// Bulk-builds a `DocumentBuffer` from typed `BlockData` items in O(B) time.
+    pub fn from_blocks(raw_blocks: Vec<BlockData>) -> Self {
+        let list = if raw_blocks.is_empty() {
+            vec![BlockData::Text { text: Rope::new() }]
+        } else {
+            raw_blocks
+        };
+
+        let mut next_id = 1u64;
         let mut next_generation = 1u64;
-        let blocks = partition_rope_blocks(&rope, &mut next_generation);
-        let total_words = blocks.iter().map(|b| b.word_count).sum();
-        let heights = blocks.iter().map(BlockSpan::height).collect();
-        let height_tree = BlockHeightTree::from_heights(heights);
+        let mut nodes = Vec::with_capacity(list.len());
+
+        for data in list {
+            let word_count = data.count_words();
+            let est = data.estimate_height_px();
+            nodes.push(Arc::new(Block {
+                id: next_id,
+                data,
+                word_count,
+                height_state: HeightState::Estimated(est),
+                generation: next_generation,
+            }));
+            next_id += 1;
+            next_generation += 1;
+        }
+
         Self {
-            rope,
+            tree: BlockSumTree::from_blocks(nodes),
             version: 1,
+            next_id,
             next_generation,
-            blocks,
-            height_tree,
-            total_words,
             undo_log: Vec::new(),
             undo_cursor: None,
             redo_indices: Vec::new(),
-            cached_snapshot_blocks: None,
         }
+    }
+
+    /// Parses standard Markdown text into a typed two-level persistent block document.
+    pub fn from_markdown(md: &str) -> Self {
+        Self::from_blocks(parse_markdown_to_blocks(md))
+    }
+
+    /// Loads a native `.folio` JSON document preserving every typed block and ID 1:1.
+    pub fn from_folio_json(json_str: &str) -> Result<Self, serde_json::Error> {
+        let parsed: FolioDocumentFile = serde_json::from_str(json_str)?;
+        let mut next_id = 1u64;
+        let mut next_generation = 1u64;
+        let mut nodes = Vec::with_capacity(parsed.blocks.len().max(1));
+        let mut used_ids = HashSet::new();
+
+        let records = if parsed.blocks.is_empty() {
+            vec![FolioBlockRecord {
+                id: 1,
+                data: BlockData::Text { text: Rope::new() },
+            }]
+        } else {
+            parsed.blocks
+        };
+
+        for rec in records {
+            let id = if rec.id != 0 && used_ids.insert(rec.id) {
+                rec.id
+            } else {
+                while !used_ids.insert(next_id) {
+                    next_id += 1;
+                }
+                next_id
+            };
+            next_id = next_id.max(id + 1);
+            let word_count = rec.data.count_words();
+            let est = rec.data.estimate_height_px();
+            nodes.push(Arc::new(Block {
+                id,
+                data: rec.data,
+                word_count,
+                height_state: HeightState::Estimated(est),
+                generation: next_generation,
+            }));
+            next_generation += 1;
+        }
+
+        Ok(Self {
+            tree: BlockSumTree::from_blocks(nodes),
+            version: 1,
+            next_id,
+            next_generation,
+            undo_log: Vec::new(),
+            undo_cursor: None,
+            redo_indices: Vec::new(),
+        })
+    }
+
+    /// Serializes the document to native `.folio` pretty JSON preserving all typed blocks 1:1.
+    pub fn to_folio_json(&self) -> Result<String, serde_json::Error> {
+        let file = FolioDocumentFile {
+            format: "folio".to_owned(),
+            version: FOLIO_FILE_VERSION,
+            blocks: self
+                .iter_blocks(0..self.block_count())
+                .map(|b| FolioBlockRecord {
+                    id: b.id,
+                    data: b.data.clone(),
+                })
+                .collect(),
+        };
+        serde_json::to_string_pretty(&file)
+    }
+
+    /// Exports the entire document to clean portable Markdown (`.md`).
+    pub fn to_markdown(&self) -> String {
+        let mut out = String::new();
+        let mut numbered_ordinal = 0usize;
+        for (idx, b) in self.iter_blocks(0..self.block_count()).enumerate() {
+            if matches!(b.data, BlockData::NumberedItem { .. }) {
+                numbered_ordinal += 1;
+            } else {
+                numbered_ordinal = 0;
+            }
+            if idx > 0 {
+                out.push_str("\n\n");
+            }
+            out.push_str(&b.data.to_markdown(numbered_ordinal));
+        }
+        out
+    }
+
+    pub fn text(&self) -> String {
+        self.to_markdown()
     }
 
     pub fn version(&self) -> u64 {
         self.version
     }
 
-    pub fn len_bytes(&self) -> usize {
-        self.rope.len_bytes()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.rope.len_bytes() == 0
-    }
-
-    pub fn rope(&self) -> &Rope {
-        &self.rope
-    }
-
-    pub fn text(&self) -> String {
-        self.rope.to_string()
-    }
-
-    pub fn blocks(&self) -> &[BlockSpan] {
-        &self.blocks
-    }
-
     pub fn block_count(&self) -> usize {
-        self.blocks.len()
+        self.tree.len()
+    }
+
+    pub fn block(&self, idx: usize) -> &Block {
+        self.tree.get(idx).expect("block index in bounds")
+    }
+
+    pub fn iter_blocks(&self, range: Range<usize>) -> BlockRangeIter<'_> {
+        self.tree.iter_range(range)
+    }
+
+    pub fn summary(&self) -> BlockSummary {
+        self.tree.summary()
     }
 
     pub fn total_words(&self) -> usize {
-        self.total_words
+        self.tree.total_words()
+    }
+
+    pub fn non_empty_block_count(&self) -> usize {
+        self.tree.non_empty_blocks()
     }
 
     pub fn total_height(&self) -> f64 {
-        self.height_tree.total_height()
+        self.tree.total_height()
     }
 
     pub fn block_y_offset(&self, block_idx: usize) -> f64 {
-        self.height_tree.y_offset_of(block_idx)
+        self.tree.y_offset_of(block_idx)
     }
 
     pub fn visible_blocks(&self, scroll_y: f64, viewport_height: f64) -> Range<usize> {
-        self.height_tree.visible_block_range(scroll_y, viewport_height)
+        self.tree.visible_block_range(scroll_y, viewport_height)
     }
 
-    /// Finds the block containing `byte_offset` in O(log B) time.
-    pub fn block_at_byte(&self, byte_offset: usize) -> usize {
-        let clamped = byte_offset.min(self.rope.len_bytes());
-        match self.blocks.binary_search_by(|b| {
-            if clamped < b.byte_range.start {
-                std::cmp::Ordering::Greater
-            } else if clamped >= b.byte_range.end && b.byte_range.end < self.rope.len_bytes() {
-                std::cmp::Ordering::Less
-            } else {
-                std::cmp::Ordering::Equal
+    pub fn block_at_y(&self, y: f64) -> usize {
+        self.tree.block_at_y(y)
+    }
+
+    pub fn next_unmeasured_from(&self, start_idx: usize) -> Option<usize> {
+        self.tree.next_unmeasured_from(start_idx)
+    }
+
+    /// Computes the 1-based ordinal for a `NumberedItem` at `block_idx` from contiguous neighbors.
+    pub fn numbered_ordinal(&self, block_idx: usize) -> usize {
+        if block_idx >= self.block_count()
+            || !matches!(self.block(block_idx).data, BlockData::NumberedItem { .. })
+        {
+            return 0;
+        }
+        let mut ord = 1usize;
+        let mut i = block_idx;
+        while i > 0 && matches!(self.block(i - 1).data, BlockData::NumberedItem { .. }) {
+            ord += 1;
+            i -= 1;
+        }
+        ord
+    }
+
+    pub fn block_rope(&self, block_idx: usize) -> Cow<'_, Rope> {
+        self.block(block_idx).data.editable_rope()
+    }
+
+    pub fn block_text(&self, block_idx: usize) -> Cow<'_, str> {
+        self.block(block_idx).data.editable_text()
+    }
+
+    pub fn block_text_len(&self, block_idx: usize) -> usize {
+        self.block(block_idx).data.editable_len()
+    }
+
+    pub fn end_pos(&self) -> DocPos {
+        let last = self.block_count().saturating_sub(1);
+        DocPos::new(last, self.block_text_len(last))
+    }
+
+    pub fn clamp_pos(&self, pos: DocPos) -> DocPos {
+        let b = pos.block.min(self.block_count().saturating_sub(1));
+        let rope = self.block_rope(b);
+        let off = rope_floor_char_boundary(&rope, pos.offset.min(rope.len_bytes()));
+        DocPos::new(b, off)
+    }
+
+    /// Commits transient raw-edit text on `block_idx` when focus leaves a `Table` or `Image`.
+    pub fn commit_transient_edit(&mut self, block_idx: usize) {
+        if block_idx >= self.block_count() {
+            return;
+        }
+        let needs_commit = matches!(
+            self.block(block_idx).data,
+            BlockData::Table {
+                raw_edit: Some(_),
+                ..
+            } | BlockData::Image {
+                raw_edit: Some(_),
+                ..
             }
-        }) {
-            Ok(idx) => idx,
-            Err(idx) => idx.min(self.blocks.len().saturating_sub(1)),
+        );
+        if needs_commit {
+            let next_gen = self.next_generation;
+            self.next_generation += 1;
+            self.tree.update_at(block_idx, |b| {
+                b.data.commit_transient_edit();
+                b.word_count = b.data.count_words();
+                let est = b.data.estimate_height_px();
+                b.height_state = HeightState::Estimated(est);
+                b.generation = next_gen;
+            });
         }
     }
 
-    /// Returns the text slice belonging to `block_idx`.
-    pub fn slice_block(&self, block_idx: usize) -> Cow<'_, str> {
-        let range = self.blocks[block_idx].byte_range.clone();
-        Cow::from(self.rope.byte_slice(range))
-    }
-
-    /// Clones an immutable snapshot for background workers in O(1) amortized time.
-    pub fn snapshot(&mut self) -> DocumentSnapshot {
-        let blocks = match &self.cached_snapshot_blocks {
-            Some(arc) => Arc::clone(arc),
-            None => {
-                let arc: Arc<[BlockSpan]> = Arc::from(self.blocks.as_slice());
-                self.cached_snapshot_blocks = Some(Arc::clone(&arc));
-                arc
-            }
-        };
+    /// Creates an O(1) lock-free immutable snapshot via a single root `Arc::clone`.
+    pub fn snapshot(&self) -> DocumentSnapshot {
         DocumentSnapshot {
-            rope: self.rope.clone(),
             version: self.version,
-            blocks,
+            tree: self.tree.clone(),
         }
     }
 
-    /// Inserts `text` at `byte_offset`, recording an undo entry.
-    pub fn insert(&mut self, byte_offset: usize, text: &str) -> EditOutcome {
-        self.replace_range(byte_offset..byte_offset, text, byte_offset)
+    /// Applies a measured pixel height in O(log B) without copying block text bytes,
+    /// even when background threads hold live `DocumentSnapshot`s.
+    pub fn apply_measured_height(
+        &mut self,
+        block_idx: usize,
+        generation: u64,
+        height_px: f32,
+    ) -> bool {
+        if block_idx >= self.block_count() || !height_px.is_finite() || height_px < 0.0 {
+            return false;
+        }
+        let cur = self.block(block_idx);
+        if cur.generation != generation {
+            return false;
+        }
+        if (cur.height() - height_px).abs() < 0.01 && cur.height_state.is_measured() {
+            return true;
+        }
+        self.tree.update_at(block_idx, |b| {
+            b.height_state = HeightState::Measured(height_px);
+        });
+        true
     }
 
-    /// Deletes `byte_range`, recording an undo entry.
-    pub fn delete(&mut self, byte_range: Range<usize>) -> EditOutcome {
-        let cursor_before = byte_range.end;
-        self.replace_range(byte_range, "", cursor_before)
+    /// Extracts plain/Markdown text spanning `start..end` across one or multiple blocks.
+    pub fn extract_range_text(&self, range: Range<DocPos>) -> String {
+        let start = self.clamp_pos(range.start);
+        let end = self.clamp_pos(range.end);
+        if start >= end {
+            return String::new();
+        }
+        if start.block == end.block {
+            let r = self.block_rope(start.block);
+            return r.byte_slice(start.offset..end.offset).to_string();
+        }
+        let mut out = String::new();
+        let first = self.block_rope(start.block);
+        out.push_str(&first.byte_slice(start.offset..).to_string());
+        for (rel_i, b) in self.iter_blocks((start.block + 1)..end.block).enumerate() {
+            let idx = start.block + 1 + rel_i;
+            out.push_str("\n\n");
+            let ord = self.numbered_ordinal(idx);
+            out.push_str(&b.data.to_markdown(ord));
+        }
+        out.push_str("\n\n");
+        let last = self.block_rope(end.block);
+        out.push_str(&last.byte_slice(..end.offset).to_string());
+        out
     }
 
-    /// Replaces `byte_range` with `replacement`, updating blocks, height tree, and undo stack.
+    /// Inserts UTF-8 text at `pos`.
+    pub fn insert_text(&mut self, pos: DocPos, text: &str) -> EditOutcome {
+        self.replace_range(pos..pos, text, pos)
+    }
+
+    /// Replaces `range` (single-block or cross-block) with `replacement` in O(log B + log N_block).
     pub fn replace_range(
         &mut self,
-        byte_range: Range<usize>,
+        range: Range<DocPos>,
         replacement: &str,
-        cursor_before: usize,
+        cursor_before: DocPos,
     ) -> EditOutcome {
-        let len = self.rope.len_bytes();
-        assert!(
-            byte_range.start <= byte_range.end && byte_range.end <= len,
-            "byte_range {byte_range:?} out of bounds for len {len}"
-        );
-        let removed = self.rope.byte_slice(byte_range.clone()).to_string();
-        let cursor_after = byte_range.start + replacement.len();
+        let start = self.clamp_pos(range.start);
+        let end = self.clamp_pos(range.end);
+        let (start, end) = if start <= end { (start, end) } else { (end, start) };
+        let cursor_before = self.clamp_pos(cursor_before);
 
-        let outcome = self.apply_raw_replace(byte_range.clone(), replacement, cursor_after);
-
-        self.undo_log.push(EditRecord {
-            byte_start: byte_range.start,
-            removed,
-            inserted: replacement.to_owned(),
-            cursor_before: cursor_before.min(len),
-            cursor_after,
-        });
         self.undo_cursor = None;
         self.redo_indices.clear();
-        outcome
+
+        // Fast path: single-block O(log B + log N_block) edit on inner Rope with incremental word delta.
+        let allows_nl = self.block(start.block).data.allows_internal_newlines();
+        let is_divider = matches!(self.block(start.block).data, BlockData::Divider);
+        if start.block == end.block && !is_divider && (!replacement.contains('\n') || allows_nl) {
+            let removed = self.apply_edit_text(start.block, start.offset..end.offset, replacement);
+            let cursor_after = DocPos::new(start.block, start.offset + replacement.len());
+            self.undo_log.push(UndoRecord {
+                op: BlockUndoOp::EditText {
+                    block_idx: start.block,
+                    byte_start: start.offset,
+                    removed,
+                    inserted: replacement.to_owned(),
+                },
+                cursor_before,
+                cursor_after,
+            });
+            return EditOutcome {
+                version: self.version,
+                dirty_blocks: start.block..(start.block + 1),
+                new_cursor: cursor_after,
+            };
+        }
+
+        // Structural path: single-block divider replacement, multi-line paste, or cross-block replace.
+        let removed_blocks: Vec<BlockData> = self
+            .iter_blocks(start.block..(end.block + 1))
+            .map(|b| b.data.clone())
+            .collect();
+
+        let start_data = self.block(start.block).data.clone();
+        let head_rope = {
+            let r = start_data.editable_rope();
+            Rope::from(r.byte_slice(..start.offset))
+        };
+        let tail_rope = {
+            let r = self.block_rope(end.block);
+            Rope::from(r.byte_slice(end.offset..))
+        };
+        let start_type = if matches!(start_data, BlockData::Divider) {
+            BlockType::Text
+        } else {
+            start_data.block_type()
+        };
+
+        let mut inserted_blocks: Vec<BlockData> = Vec::new();
+        let cursor_after: DocPos = if !replacement.contains('\n') {
+            let mut merged = head_rope;
+            let ins_char = merged.len_chars();
+            merged.insert(ins_char, replacement);
+            let caret_off = merged.len_bytes();
+            merged.append(tail_rope);
+            let first = if matches!(start_data, BlockData::Divider) {
+                BlockData::Text { text: merged }
+            } else {
+                make_block_with_rope(start_type, &start_data, merged)
+            };
+            inserted_blocks.push(first);
+            DocPos::new(start.block, caret_off)
+        } else {
+            let lines: Vec<&str> = replacement.split('\n').collect();
+            let mut first_rope = head_rope;
+            let c0 = first_rope.len_chars();
+            first_rope.insert(c0, lines[0]);
+            inserted_blocks.push(make_block_with_rope(start_type, &start_data, first_rope));
+
+            for &mid in &lines[1..lines.len() - 1] {
+                if mid.trim().is_empty() {
+                    continue;
+                }
+                inserted_blocks.push(parse_single_line_or_text(mid));
+            }
+
+            let last_piece = lines[lines.len() - 1];
+            let last_caret = last_piece.len();
+            let mut last_rope = Rope::from_str(last_piece);
+            last_rope.append(tail_rope);
+            let next_kind = if matches!(
+                start_type,
+                BlockType::BulletItem | BlockType::NumberedItem | BlockType::Quote
+            ) {
+                start_type
+            } else {
+                BlockType::Text
+            };
+            inserted_blocks.push(make_block_with_rope(next_kind, &start_data, last_rope));
+            DocPos::new(start.block + inserted_blocks.len() - 1, last_caret)
+        };
+
+        let dirty = self.apply_splice_blocks(start.block, removed_blocks.len(), &inserted_blocks);
+        self.undo_log.push(UndoRecord {
+            op: BlockUndoOp::SpliceBlocks {
+                start: start.block,
+                removed: removed_blocks,
+                inserted: inserted_blocks,
+            },
+            cursor_before,
+            cursor_after,
+        });
+
+        EditOutcome {
+            version: self.version,
+            dirty_blocks: dirty,
+            new_cursor: cursor_after,
+        }
     }
 
-    /// Breaks any active Emacs undo chain so the next `undo()` reverses direction from the log tip.
+    /// Notion-style smart `Enter` in O(log B + log N_block).
+    pub fn smart_enter(&mut self, pos: DocPos, selection: Option<Range<DocPos>>) -> EditOutcome {
+        let pos = if let Some(sel) = selection {
+            self.replace_range(sel, "", pos).new_cursor
+        } else {
+            self.clamp_pos(pos)
+        };
+
+        let block_idx = pos.block;
+        let data = self.block(block_idx).data.clone();
+
+        if data.allows_internal_newlines() {
+            return self.replace_range(pos..pos, "\n", pos);
+        }
+
+        // Check Markdown block-trigger shortcuts on Enter (`---`, `$$`, ```lang) in Text blocks.
+        if let BlockData::Text { ref text } = data
+            && text.len_bytes() <= 64
+        {
+            let owned = text.to_string();
+            let trimmed = owned.trim();
+            if trimmed == "---" || trimmed == "***" || trimmed == "___" {
+                return self.splice_with_undo(
+                    block_idx,
+                    1,
+                    vec![
+                        BlockData::Divider,
+                        BlockData::Text { text: Rope::new() },
+                    ],
+                    pos,
+                    DocPos::new(block_idx + 1, 0),
+                );
+            }
+            if trimmed == "$$" {
+                return self.splice_with_undo(
+                    block_idx,
+                    1,
+                    vec![BlockData::Latex { tex: Rope::new() }],
+                    pos,
+                    DocPos::new(block_idx, 0),
+                );
+            }
+            if let Some(rest) = trimmed.strip_prefix("```")
+                && !rest.contains('`')
+            {
+                return self.splice_with_undo(
+                    block_idx,
+                    1,
+                    vec![BlockData::Code {
+                        language: rest.trim().to_owned(),
+                        code: Rope::new(),
+                    }],
+                    pos,
+                    DocPos::new(block_idx, 0),
+                );
+            }
+        }
+
+        if matches!(
+            data,
+            BlockData::BulletItem { ref text }
+                | BlockData::NumberedItem { ref text }
+                | BlockData::Quote { ref text }
+                if text.len_bytes() == 0
+        ) {
+            return self.splice_with_undo(
+                block_idx,
+                1,
+                vec![BlockData::Text { text: Rope::new() }],
+                pos,
+                DocPos::new(block_idx, 0),
+            );
+        }
+
+        if matches!(
+            data,
+            BlockData::Divider | BlockData::Image { .. } | BlockData::ManagedBibliography { .. }
+        ) {
+            return self.splice_with_undo(
+                block_idx + 1,
+                0,
+                vec![BlockData::Text { text: Rope::new() }],
+                pos,
+                DocPos::new(block_idx + 1, 0),
+            );
+        }
+
+        let cur_type = data.block_type();
+        let len_bytes = data.editable_len();
+
+        // Enter at offset 0 of a NON-EMPTY block inserts a blank block BEFORE it and pushes it down.
+        if pos.offset == 0 && len_bytes > 0 {
+            let before_data = match cur_type {
+                BlockType::BulletItem => BlockData::BulletItem { text: Rope::new() },
+                BlockType::NumberedItem => BlockData::NumberedItem { text: Rope::new() },
+                _ => BlockData::Text { text: Rope::new() },
+            };
+            return self.splice_with_undo(
+                block_idx,
+                0,
+                vec![before_data],
+                pos,
+                DocPos::new(block_idx + 1, 0),
+            );
+        }
+
+        // Split the inner Rope in O(log N_block) and create the guessed next block below.
+        let mut left_rope = data.editable_rope().into_owned();
+        let split_char = left_rope.byte_to_char(pos.offset.min(left_rope.len_bytes()));
+        let right_rope = left_rope.split_off(split_char);
+
+        let first_block = make_block_with_rope(cur_type, &data, left_rope);
+        let next_type = match cur_type {
+            BlockType::BulletItem => BlockType::BulletItem,
+            BlockType::NumberedItem => BlockType::NumberedItem,
+            BlockType::Quote => BlockType::Quote,
+            _ => BlockType::Text,
+        };
+        let second_block = make_block_with_rope(next_type, &data, right_rope);
+
+        self.splice_with_undo(
+            block_idx,
+            1,
+            vec![first_block, second_block],
+            pos,
+            DocPos::new(block_idx + 1, 0),
+        )
+    }
+
+    pub fn exit_block_below(&mut self, pos: DocPos) -> EditOutcome {
+        let pos = self.clamp_pos(pos);
+        self.commit_transient_edit(pos.block);
+        self.splice_with_undo(
+            pos.block + 1,
+            0,
+            vec![BlockData::Text { text: Rope::new() }],
+            pos,
+            DocPos::new(pos.block + 1, 0),
+        )
+    }
+
+    /// Notion-style smart `Backspace` in O(log B + log N_block).
+    pub fn smart_backspace(&mut self, pos: DocPos, selection: Option<Range<DocPos>>) -> EditOutcome {
+        if let Some(sel) = selection {
+            return self.replace_range(sel, "", pos);
+        }
+        let pos = self.clamp_pos(pos);
+        let b_idx = pos.block;
+        let data = self.block(b_idx).data.clone();
+
+        if pos.offset > 0 {
+            let rope = data.editable_rope();
+            let prev = rope_prev_char_boundary(&rope, pos.offset);
+            return self.replace_range(DocPos::new(b_idx, prev)..pos, "", pos);
+        }
+
+        if matches!(
+            data,
+            BlockData::Heading { .. }
+                | BlockData::BulletItem { .. }
+                | BlockData::NumberedItem { .. }
+                | BlockData::Quote { .. }
+        ) {
+            let plain = data.editable_rope().into_owned();
+            return self.splice_with_undo(
+                b_idx,
+                1,
+                vec![BlockData::Text { text: plain }],
+                pos,
+                DocPos::new(b_idx, 0),
+            );
+        }
+
+        if matches!(data, BlockData::Divider)
+            || matches!(data, BlockData::Code { ref code, .. } if code.len_bytes() == 0)
+            || matches!(data, BlockData::Latex { ref tex } if tex.len_bytes() == 0)
+        {
+            if self.block_count() == 1 {
+                return self.splice_with_undo(
+                    0,
+                    1,
+                    vec![BlockData::Text { text: Rope::new() }],
+                    pos,
+                    DocPos::ZERO,
+                );
+            }
+            let target_block = b_idx.saturating_sub(1);
+            let target_off = if b_idx > 0 {
+                self.block_text_len(target_block)
+            } else {
+                0
+            };
+            return self.splice_with_undo(
+                b_idx,
+                1,
+                Vec::new(),
+                pos,
+                DocPos::new(target_block, target_off),
+            );
+        }
+
+        if b_idx == 0 {
+            return EditOutcome {
+                version: self.version,
+                dirty_blocks: 0..0,
+                new_cursor: pos,
+            };
+        }
+
+        let prev_data = self.block(b_idx - 1).data.clone();
+        if matches!(prev_data, BlockData::Divider)
+            || matches!(prev_data, BlockData::Text { ref text } if text.len_bytes() == 0)
+        {
+            return self.splice_with_undo(
+                b_idx - 1,
+                1,
+                Vec::new(),
+                pos,
+                DocPos::new(b_idx - 1, 0),
+            );
+        }
+
+        let cur_rope = data.editable_rope().into_owned();
+        if !prev_data.supports_inline_markdown() {
+            let prev_end = prev_data.editable_len();
+            if cur_rope.len_bytes() == 0 {
+                return self.splice_with_undo(
+                    b_idx,
+                    1,
+                    Vec::new(),
+                    pos,
+                    DocPos::new(b_idx - 1, prev_end),
+                );
+            }
+            return EditOutcome {
+                version: self.version,
+                dirty_blocks: b_idx..b_idx,
+                new_cursor: DocPos::new(b_idx - 1, prev_end),
+            };
+        }
+
+        let mut merged = prev_data.editable_rope().into_owned();
+        let join_offset = merged.len_bytes();
+        merged.append(cur_rope);
+        let merged_block = make_block_with_rope(prev_data.block_type(), &prev_data, merged);
+        self.splice_with_undo(
+            b_idx - 1,
+            2,
+            vec![merged_block],
+            pos,
+            DocPos::new(b_idx - 1, join_offset),
+        )
+    }
+
+    /// Forward delete (`Delete` / `C-d`) in O(log B + log N_block).
+    pub fn smart_delete_forward(
+        &mut self,
+        pos: DocPos,
+        selection: Option<Range<DocPos>>,
+    ) -> EditOutcome {
+        if let Some(sel) = selection {
+            return self.replace_range(sel, "", pos);
+        }
+        let pos = self.clamp_pos(pos);
+        let b_idx = pos.block;
+        let len = self.block_text_len(b_idx);
+
+        if pos.offset < len {
+            let rope = self.block_rope(b_idx);
+            let next = rope_next_char_boundary(&rope, pos.offset);
+            return self.replace_range(pos..DocPos::new(b_idx, next), "", pos);
+        }
+
+        if b_idx + 1 >= self.block_count() {
+            return EditOutcome {
+                version: self.version,
+                dirty_blocks: b_idx..b_idx,
+                new_cursor: pos,
+            };
+        }
+
+        let next_data = self.block(b_idx + 1).data.clone();
+        if matches!(next_data, BlockData::Divider)
+            || matches!(next_data, BlockData::Text { ref text } if text.len_bytes() == 0)
+        {
+            return self.splice_with_undo(b_idx + 1, 1, Vec::new(), pos, pos);
+        }
+
+        let cur_data = self.block(b_idx).data.clone();
+        if cur_data.supports_inline_markdown() && next_data.supports_inline_markdown() {
+            let mut merged = cur_data.editable_rope().into_owned();
+            merged.append(next_data.editable_rope().into_owned());
+            let merged_block = make_block_with_rope(cur_data.block_type(), &cur_data, merged);
+            return self.splice_with_undo(b_idx, 2, vec![merged_block], pos, pos);
+        }
+
+        EditOutcome {
+            version: self.version,
+            dirty_blocks: b_idx..b_idx,
+            new_cursor: pos,
+        }
+    }
+
+    /// Auto-converts Markdown block prefixes (`# `..`###### `, `- `, `* `, `+ `, `1. `, `> `)
+    /// at the start of a `Text` block immediately after typing a space.
+    pub fn try_markdown_prefix_shortcut(&mut self, pos: DocPos) -> Option<EditOutcome> {
+        let pos = self.clamp_pos(pos);
+        if pos.offset > 10 {
+            return None;
+        }
+        let BlockData::Text { ref text } = self.block(pos.block).data else {
+            return None;
+        };
+        let prefix = text.byte_slice(..pos.offset).to_string();
+        let (target, strip_len) = match prefix.as_str() {
+            "# " => (BlockType::Heading1, 2),
+            "## " => (BlockType::Heading2, 3),
+            "### " => (BlockType::Heading3, 4),
+            "#### " => (BlockType::Heading4, 5),
+            "##### " => (BlockType::Heading5, 6),
+            "###### " => (BlockType::Heading6, 7),
+            "- " | "* " | "+ " => (BlockType::BulletItem, 2),
+            "> " => (BlockType::Quote, 2),
+            _ => {
+                if let Some(num) = prefix.strip_suffix(". ")
+                    && !num.is_empty()
+                    && num.bytes().all(|b| b.is_ascii_digit())
+                {
+                    (BlockType::NumberedItem, prefix.len())
+                } else {
+                    return None;
+                }
+            }
+        };
+
+        let mut remainder = text.clone();
+        let strip_chars = remainder.byte_to_char(strip_len);
+        remainder.remove(0..strip_chars);
+        let converted = make_block_with_rope(target, &target.default_data(), remainder);
+        Some(self.splice_with_undo(
+            pos.block,
+            1,
+            vec![converted],
+            pos,
+            DocPos::new(pos.block, 0),
+        ))
+    }
+
+    pub fn insert_block(
+        &mut self,
+        insert_idx: usize,
+        data: BlockData,
+        cursor_before: DocPos,
+    ) -> EditOutcome {
+        let idx = insert_idx.min(self.block_count());
+        let cursor_before = self.clamp_pos(cursor_before);
+        self.splice_with_undo(idx, 0, vec![data], cursor_before, DocPos::new(idx, 0))
+    }
+
+    pub fn delete_block(&mut self, block_idx: usize, cursor_before: DocPos) -> EditOutcome {
+        if block_idx >= self.block_count() {
+            return EditOutcome {
+                version: self.version,
+                dirty_blocks: 0..0,
+                new_cursor: self.clamp_pos(cursor_before),
+            };
+        }
+        let cursor_before = self.clamp_pos(cursor_before);
+        if self.block_count() == 1 {
+            return self.splice_with_undo(
+                0,
+                1,
+                vec![BlockData::Text { text: Rope::new() }],
+                cursor_before,
+                DocPos::ZERO,
+            );
+        }
+        let next_b = block_idx.min(self.block_count() - 2);
+        self.splice_with_undo(
+            block_idx,
+            1,
+            Vec::new(),
+            cursor_before,
+            DocPos::new(next_b, 0),
+        )
+    }
+
+    pub fn duplicate_block(&mut self, block_idx: usize, cursor_before: DocPos) -> EditOutcome {
+        if block_idx >= self.block_count() {
+            return EditOutcome {
+                version: self.version,
+                dirty_blocks: 0..0,
+                new_cursor: self.clamp_pos(cursor_before),
+            };
+        }
+        let cloned = self.block(block_idx).data.clone();
+        self.insert_block(block_idx + 1, cloned, cursor_before)
+    }
+
+    pub fn convert_block_type(
+        &mut self,
+        block_idx: usize,
+        target: BlockType,
+        cursor_before: DocPos,
+    ) -> EditOutcome {
+        if block_idx >= self.block_count() {
+            return EditOutcome {
+                version: self.version,
+                dirty_blocks: 0..0,
+                new_cursor: self.clamp_pos(cursor_before),
+            };
+        }
+        let converted = self.block(block_idx).data.converted_to(target);
+        let new_len = converted.editable_len();
+        let new_off = cursor_before.offset.min(new_len);
+        self.splice_with_undo(
+            block_idx,
+            1,
+            vec![converted],
+            self.clamp_pos(cursor_before),
+            DocPos::new(block_idx, new_off),
+        )
+    }
+
+    /// Reorders block `from` to index `to` in O(log B) time.
+    pub fn move_block(&mut self, from: usize, to: usize, cursor_before: DocPos) -> EditOutcome {
+        let len = self.block_count();
+        if from >= len || len <= 1 {
+            return EditOutcome {
+                version: self.version,
+                dirty_blocks: 0..0,
+                new_cursor: self.clamp_pos(cursor_before),
+            };
+        }
+        let target = to.min(len - 1);
+        if from == target {
+            return EditOutcome {
+                version: self.version,
+                dirty_blocks: 0..0,
+                new_cursor: self.clamp_pos(cursor_before),
+            };
+        }
+        let cursor_before = self.clamp_pos(cursor_before);
+        self.undo_cursor = None;
+        self.redo_indices.clear();
+
+        self.tree.move_block(from, target);
+        self.version += 1;
+        let cursor_after = DocPos::new(target, 0);
+        self.undo_log.push(UndoRecord {
+            op: BlockUndoOp::MoveBlock { from, to: target },
+            cursor_before,
+            cursor_after,
+        });
+
+        let lo = from.min(target);
+        let hi = from.max(target) + 1;
+        EditOutcome {
+            version: self.version,
+            dirty_blocks: lo..hi,
+            new_cursor: cursor_after,
+        }
+    }
+
     pub fn break_undo_chain(&mut self) {
         self.undo_cursor = None;
         self.redo_indices.clear();
     }
 
-    /// Undoes one step along the lossless Emacs undo log, appending the inverse edit to
-    /// `undo_log` so no prior state is ever lost across branching edits.
+    pub fn undo_log_len(&self) -> usize {
+        self.undo_log.len()
+    }
+
+    /// Lossless Emacs undo: applies the inverse of `undo_log[idx]` and appends that inverse
+    /// to `undo_log` so branching history is never destroyed.
     pub fn undo(&mut self) -> Option<EditOutcome> {
-        let cur = self.undo_cursor.unwrap_or(self.undo_log.len());
-        if cur == 0 {
+        if self.undo_log.is_empty() {
             return None;
         }
-        let target_idx = cur - 1;
-        let rec = self.undo_log[target_idx].clone();
-        let end = rec.byte_start + rec.inserted.len();
-        let outcome = self.apply_raw_replace(rec.byte_start..end, &rec.removed, rec.cursor_before);
+        let idx = match self.undo_cursor {
+            Some(0) => return None,
+            Some(c) => c - 1,
+            None => self.undo_log.len() - 1,
+        };
+        let rec = self.undo_log[idx].clone();
+        self.undo_cursor = Some(idx);
 
-        let inverse_idx = self.undo_log.len();
-        self.undo_log.push(EditRecord {
-            byte_start: rec.byte_start,
-            removed: rec.inserted,
-            inserted: rec.removed,
+        let (inv_op, dirty) = self.apply_inverse(&rec.op);
+        let new_cursor = self.clamp_pos(rec.cursor_before);
+        self.undo_log.push(UndoRecord {
+            op: inv_op,
             cursor_before: rec.cursor_after,
-            cursor_after: rec.cursor_before,
+            cursor_after: new_cursor,
         });
-        self.undo_cursor = Some(target_idx);
-        self.redo_indices.push(inverse_idx);
-        Some(outcome)
+        let inv_idx = self.undo_log.len() - 1;
+        self.redo_indices.push(inv_idx);
+
+        Some(EditOutcome {
+            version: self.version,
+            dirty_blocks: dirty,
+            new_cursor,
+        })
     }
 
-    /// Re-applies the most recent undo in the current chain while preserving the lossless log.
+    /// Explicit CUA redo reversing the most recent undo in the active undo chain.
     pub fn redo(&mut self) -> Option<EditOutcome> {
         let inv_idx = self.redo_indices.pop()?;
-        let inv = self.undo_log[inv_idx].clone();
-        let end = inv.byte_start + inv.inserted.len();
-        let outcome = self.apply_raw_replace(inv.byte_start..end, &inv.removed, inv.cursor_before);
-
-        self.undo_log.push(EditRecord {
-            byte_start: inv.byte_start,
-            removed: inv.inserted,
-            inserted: inv.removed,
-            cursor_before: inv.cursor_after,
-            cursor_after: inv.cursor_before,
+        let rec = self.undo_log.get(inv_idx)?.clone();
+        let (re_op, dirty) = self.apply_inverse(&rec.op);
+        let new_cursor = self.clamp_pos(rec.cursor_before);
+        self.undo_log.push(UndoRecord {
+            op: re_op,
+            cursor_before: rec.cursor_after,
+            cursor_after: new_cursor,
         });
-        if let Some(cur) = self.undo_cursor {
-            self.undo_cursor = Some((cur + 1).min(self.undo_log.len()));
+        if let Some(ref mut c) = self.undo_cursor {
+            *c = (*c + 1).min(self.undo_log.len());
         }
-        Some(outcome)
+        Some(EditOutcome {
+            version: self.version,
+            dirty_blocks: dirty,
+            new_cursor,
+        })
     }
 
-    /// Applies a measured pixel height from the typography engine or background
-    /// `HeightConvergence` worker. Returns `false` if `block_idx` is out of range or
-    /// its generation no longer matches `expected_generation`.
-    pub fn apply_measured_height(
-        &mut self,
-        block_idx: usize,
-        expected_generation: u64,
-        height_px: f32,
-    ) -> bool {
-        let Some(block) = self.blocks.get_mut(block_idx) else {
-            return false;
-        };
-        if block.generation != expected_generation {
-            return false;
-        }
-        assert!(
-            height_px.is_finite() && height_px >= 0.0,
-            "measured height must be finite and non-negative, got {height_px}"
-        );
-        block.height_state = HeightState::Measured(height_px);
-        self.height_tree.set_height(block_idx, height_px);
-        self.cached_snapshot_blocks = None;
-        true
-    }
-
-    /// Verifies all `DocumentBuffer` and `BlockHeightTree` invariants on demand.
+    /// Verifies all `BlockSumTree`, block ID, height, and exact word-count invariants on demand.
     pub fn check_invariants(&self) {
-        assert!(!self.blocks.is_empty(), "blocks must never be empty");
-        assert_eq!(self.blocks.len(), self.height_tree.len());
-        self.height_tree.check_invariants();
+        assert!(self.block_count() >= 1, "document must hold at least one block");
+        self.tree.check_invariants();
 
-        let mut expected_start = 0usize;
         let mut word_sum = 0usize;
-        for (i, block) in self.blocks.iter().enumerate() {
+        let mut seen_ids = HashSet::with_capacity(self.block_count());
+        for (i, b) in self.iter_blocks(0..self.block_count()).enumerate() {
+            assert!(b.id != 0, "block {i} has zero id");
+            assert!(seen_ids.insert(b.id), "duplicate block id {} at {i}", b.id);
+            let actual_words = b.data.count_words();
             assert_eq!(
-                block.byte_range.start, expected_start,
-                "block {i} start {} != expected {expected_start}",
-                block.byte_range.start
+                b.word_count, actual_words,
+                "word_count mismatch at block {i}: stored {}, actual {actual_words}",
+                b.word_count
             );
-            assert!(
-                block.byte_range.start <= block.byte_range.end,
-                "block {i} inverted range {:?}",
-                block.byte_range
-            );
-            expected_start = block.byte_range.end;
-
-            let slice = self.rope.byte_slice(block.byte_range.clone());
-            let exact_words = count_words_slice(slice);
-            assert_eq!(
-                block.word_count, exact_words,
-                "block {i} word_count {} != exact {exact_words}",
-                block.word_count
-            );
-            word_sum += block.word_count;
-
-            assert!(
-                (self.height_tree.height_of(i) - block.height()).abs() < 1e-6,
-                "height tree desync at block {i}"
-            );
+            word_sum += actual_words;
         }
         assert_eq!(
-            expected_start,
-            self.rope.len_bytes(),
-            "blocks do not reach rope end"
-        );
-        assert_eq!(
-            self.total_words, word_sum,
-            "total_words {} != exact sum {word_sum}",
-            self.total_words
+            self.total_words(),
+            word_sum,
+            "root total_words {} != exact sum {word_sum}",
+            self.total_words()
         );
     }
 
-    fn apply_raw_replace(
+    // -------------------------------------------------------------------------
+    // Internal low-level O(log B) primitives
+    // -------------------------------------------------------------------------
+
+    fn splice_with_undo(
         &mut self,
-        byte_range: Range<usize>,
-        replacement: &str,
-        new_cursor: usize,
+        start: usize,
+        remove_count: usize,
+        inserted: Vec<BlockData>,
+        cursor_before: DocPos,
+        cursor_after: DocPos,
     ) -> EditOutcome {
-        let old_start_block = self.block_at_byte(byte_range.start);
-        let old_end_block = self.block_at_byte(byte_range.end);
+        self.undo_cursor = None;
+        self.redo_indices.clear();
 
-        let removed_slice = self.rope.byte_slice(byte_range.clone());
-        let touches_structural_boundary = old_start_block != old_end_block
-            || slice_contains_newline(removed_slice)
-            || replacement.contains('\n')
-            || block_might_be_delimited(self.rope.byte_slice(self.blocks[old_start_block].byte_range.clone()))
-            || text_has_block_delimiter(replacement);
+        let end = (start + remove_count).min(self.block_count());
+        let removed: Vec<BlockData> = self
+            .iter_blocks(start..end)
+            .map(|b| b.data.clone())
+            .collect();
 
-        // Apply edit to rope using char indices (O(log N)).
-        let start_char = self.rope.byte_to_char(byte_range.start);
-        let end_char = self.rope.byte_to_char(byte_range.end);
-        if start_char < end_char {
-            self.rope.remove(start_char..end_char);
-        }
-        if !replacement.is_empty() {
-            self.rope.insert(start_char, replacement);
-        }
-
-        let delta = replacement.len() as isize - (byte_range.end - byte_range.start) as isize;
-        self.version += 1;
-        self.cached_snapshot_blocks = None;
-
-        // Fast path: single-block intra-line edit with no structural boundary change.
-        if !touches_structural_boundary {
-            let block = &mut self.blocks[old_start_block];
-            block.byte_range.end = (block.byte_range.end as isize + delta) as usize;
-            let slice = self.rope.byte_slice(block.byte_range.clone());
-            let new_words = count_words_slice(slice);
-            self.total_words = self.total_words - block.word_count + new_words;
-            block.word_count = new_words;
-            let est_height = estimate_block_height_px(block.byte_range.len());
-            block.height_state = HeightState::Estimated(est_height);
-            block.generation = self.next_generation;
-            self.next_generation += 1;
-            self.height_tree.set_height(old_start_block, est_height);
-
-            if delta != 0 {
-                for later in &mut self.blocks[old_start_block + 1..] {
-                    later.byte_range.start = (later.byte_range.start as isize + delta) as usize;
-                    later.byte_range.end = (later.byte_range.end as isize + delta) as usize;
-                }
-            }
-
-            return EditOutcome {
-                version: self.version,
-                dirty_blocks: old_start_block..(old_start_block + 1),
-                new_cursor,
-            };
-        }
-
-        // Structural path: re-partition blocks cleanly while preserving untouched
-        // prefix and suffix block generations and measured heights.
-        let mut new_blocks = partition_rope_blocks(&self.rope, &mut self.next_generation);
-
-        // Preserve unchanged prefix blocks before `old_start_block`.
-        let mut prefix_preserved = 0usize;
-        while prefix_preserved < old_start_block
-            && prefix_preserved < new_blocks.len()
-            && new_blocks[prefix_preserved].byte_range == self.blocks[prefix_preserved].byte_range
-        {
-            new_blocks[prefix_preserved].generation = self.blocks[prefix_preserved].generation;
-            new_blocks[prefix_preserved].height_state = self.blocks[prefix_preserved].height_state;
-            prefix_preserved += 1;
-        }
-
-        // Preserve unchanged suffix blocks after `old_end_block`.
-        let mut suffix_preserved = 0usize;
-        let old_suffix_avail = self.blocks.len().saturating_sub(old_end_block + 1);
-        let new_suffix_avail = new_blocks.len().saturating_sub(prefix_preserved);
-        let max_suffix = old_suffix_avail.min(new_suffix_avail);
-        while suffix_preserved < max_suffix {
-            let old_idx = self.blocks.len() - 1 - suffix_preserved;
-            let new_idx = new_blocks.len() - 1 - suffix_preserved;
-            let old_b = &self.blocks[old_idx];
-            let shifted_start = (old_b.byte_range.start as isize + delta) as usize;
-            let shifted_end = (old_b.byte_range.end as isize + delta) as usize;
-            if new_blocks[new_idx].byte_range == (shifted_start..shifted_end) {
-                new_blocks[new_idx].generation = old_b.generation;
-                new_blocks[new_idx].height_state = old_b.height_state;
-                suffix_preserved += 1;
-            } else {
-                break;
-            }
-        }
-
-        let dirty_start = prefix_preserved;
-        let dirty_end = new_blocks.len().saturating_sub(suffix_preserved).max(dirty_start);
-
-        self.total_words = new_blocks.iter().map(|b| b.word_count).sum();
-        let heights = new_blocks.iter().map(BlockSpan::height).collect();
-        self.height_tree = BlockHeightTree::from_heights(heights);
-        self.blocks = new_blocks;
+        let dirty = self.apply_splice_blocks(start, removed.len(), &inserted);
+        let clamped_after = self.clamp_pos(cursor_after);
+        self.undo_log.push(UndoRecord {
+            op: BlockUndoOp::SpliceBlocks {
+                start,
+                removed,
+                inserted,
+            },
+            cursor_before,
+            cursor_after: clamped_after,
+        });
 
         EditOutcome {
             version: self.version,
-            dirty_blocks: dirty_start..dirty_end,
-            new_cursor,
+            dirty_blocks: dirty,
+            new_cursor: clamped_after,
+        }
+    }
+
+    fn apply_edit_text(
+        &mut self,
+        block_idx: usize,
+        byte_range: Range<usize>,
+        replacement: &str,
+    ) -> String {
+        let next_gen = self.next_generation;
+        self.next_generation += 1;
+        let removed = self
+            .tree
+            .update_at(block_idx, |b| {
+                let (rem, delta) = b
+                    .data
+                    .replace_editable_range_incremental(byte_range, replacement);
+                b.word_count = match delta {
+                    Some(d) => (b.word_count as isize + d).max(0) as usize,
+                    None => b.data.count_words(),
+                };
+                let est = b.data.estimate_height_px();
+                b.height_state = HeightState::Estimated(est);
+                b.generation = next_gen;
+                rem
+            })
+            .expect("block index in bounds");
+        self.version += 1;
+        removed
+    }
+
+    fn apply_splice_blocks(
+        &mut self,
+        start: usize,
+        remove_count: usize,
+        inserted: &[BlockData],
+    ) -> Range<usize> {
+        let end = (start + remove_count).min(self.block_count());
+        let mut new_nodes = Vec::with_capacity(inserted.len());
+        for data in inserted {
+            let word_count = data.count_words();
+            let est = data.estimate_height_px();
+            let id = self.next_id;
+            self.next_id += 1;
+            let generation = self.next_generation;
+            self.next_generation += 1;
+            new_nodes.push(Arc::new(Block {
+                id,
+                data: data.clone(),
+                word_count,
+                height_state: HeightState::Estimated(est),
+                generation,
+            }));
+        }
+
+        self.tree.splice(start..end, new_nodes);
+
+        if self.tree.is_empty() {
+            let data = BlockData::Text { text: Rope::new() };
+            let est = data.estimate_height_px();
+            let id = self.next_id;
+            self.next_id += 1;
+            let generation = self.next_generation;
+            self.next_generation += 1;
+            self.tree.insert(
+                0,
+                Arc::new(Block {
+                    id,
+                    data,
+                    word_count: 0,
+                    height_state: HeightState::Estimated(est),
+                    generation,
+                }),
+            );
+        }
+
+        self.version += 1;
+        start..(start + inserted.len().max(1)).min(self.block_count())
+    }
+
+    fn apply_inverse(&mut self, op: &BlockUndoOp) -> (BlockUndoOp, Range<usize>) {
+        match op {
+            BlockUndoOp::EditText {
+                block_idx,
+                byte_start,
+                removed,
+                inserted,
+            } => {
+                let b = (*block_idx).min(self.block_count().saturating_sub(1));
+                let cur_len = self.block_text_len(b);
+                let s = (*byte_start).min(cur_len);
+                let e = (s + inserted.len()).min(cur_len);
+                let actually_removed = self.apply_edit_text(b, s..e, removed);
+                (
+                    BlockUndoOp::EditText {
+                        block_idx: b,
+                        byte_start: s,
+                        removed: actually_removed,
+                        inserted: removed.clone(),
+                    },
+                    b..(b + 1),
+                )
+            }
+            BlockUndoOp::SpliceBlocks {
+                start,
+                removed,
+                inserted,
+            } => {
+                let s = (*start).min(self.block_count());
+                let dirty = self.apply_splice_blocks(s, inserted.len(), removed);
+                (
+                    BlockUndoOp::SpliceBlocks {
+                        start: s,
+                        removed: inserted.clone(),
+                        inserted: removed.clone(),
+                    },
+                    dirty,
+                )
+            }
+            BlockUndoOp::MoveBlock { from, to } => {
+                let len = self.block_count();
+                let cur_from = (*to).min(len.saturating_sub(1));
+                let cur_to = (*from).min(len.saturating_sub(1));
+                self.tree.move_block(cur_from, cur_to);
+                self.version += 1;
+                let lo = cur_from.min(cur_to);
+                let hi = (cur_from.max(cur_to) + 1).min(self.block_count());
+                (
+                    BlockUndoOp::MoveBlock {
+                        from: cur_from,
+                        to: cur_to,
+                    },
+                    lo..hi,
+                )
+            }
         }
     }
 }
 
-/// Estimates logical pixel height for an unmeasured block from its UTF-8 byte length.
+// =============================================================================
+// Inner Rope & Incremental Word-Count Helpers
+// =============================================================================
+
 pub fn estimate_block_height_px(byte_len: usize) -> f32 {
     let lines = (byte_len / ESTIMATED_CHARS_PER_LINE).max(1) as f32;
     lines * ESTIMATED_LINE_HEIGHT_PX + ESTIMATED_PARAGRAPH_GAP_PX
 }
 
-fn count_words_slice(slice: RopeSlice<'_>) -> usize {
+pub fn count_words_str(s: &str) -> usize {
+    let mut words = 0usize;
+    let mut in_word = false;
+    for ch in s.chars() {
+        if ch.is_whitespace() {
+            in_word = false;
+        } else if !in_word {
+            in_word = true;
+            words += 1;
+        }
+    }
+    words
+}
+
+pub fn count_words_rope(slice: RopeSlice<'_>) -> usize {
     let mut words = 0usize;
     let mut in_word = false;
     for chunk in slice.chunks() {
@@ -636,127 +1996,520 @@ fn count_words_slice(slice: RopeSlice<'_>) -> usize {
     words
 }
 
-fn slice_contains_newline(slice: RopeSlice<'_>) -> bool {
-    slice.chunks().any(|c| c.as_bytes().contains(&b'\n'))
+fn rope_has_non_whitespace(rope: &Rope) -> bool {
+    for chunk in rope.chunks() {
+        if chunk.chars().any(|c| !c.is_whitespace()) {
+            return true;
+        }
+    }
+    false
 }
 
-fn text_has_block_delimiter(text: &str) -> bool {
-    text.contains("```") || text.contains("~~~") || text.contains("$$") || text.contains("---")
+fn rope_to_cow(rope: &Rope) -> Cow<'_, str> {
+    match rope.slice(..).as_str() {
+        Some(s) => Cow::Borrowed(s),
+        None => Cow::Owned(rope.to_string()),
+    }
 }
 
-fn block_might_be_delimited(slice: RopeSlice<'_>) -> bool {
-    slice.chunks().any(|c| {
-        c.contains("```") || c.contains("~~~") || c.contains("$$") || c.contains("---")
-    })
+/// Counts `(!word -> word)` boundary transitions across `(prev_is_word, chars, next_is_word)`.
+fn count_word_transitions(
+    prev_is_word: bool,
+    chars: impl Iterator<Item = char>,
+    next_is_word: bool,
+) -> isize {
+    let mut count = 0isize;
+    let mut in_word = prev_is_word;
+    for ch in chars {
+        let w = !ch.is_whitespace();
+        if w && !in_word {
+            count += 1;
+        }
+        in_word = w;
+    }
+    if next_is_word && !in_word {
+        count += 1;
+    }
+    count
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DelimiterMode {
-    Normal,
-    Frontmatter,
-    Fence { ch: u8, len: usize },
-    DisplayMath,
-}
+/// Replaces `byte_range` inside `rope` in O(log N + |removed| + |inserted|) and computes the
+/// exact word-count delta by inspecting only the 1-character boundary neighbors.
+fn replace_rope_range_incremental(
+    rope: &mut Rope,
+    byte_range: Range<usize>,
+    replacement: &str,
+) -> (String, isize) {
+    let len = rope.len_bytes();
+    let start_b = rope_floor_char_boundary(rope, byte_range.start.min(len));
+    let end_b = rope_floor_char_boundary(rope, byte_range.end.min(len)).max(start_b);
+    let start_c = rope.byte_to_char(start_b);
+    let end_c = rope.byte_to_char(end_b);
 
-/// Partitions `rope` into contiguous top-level Markdown blocks separated by blank lines,
-/// keeping YAML frontmatter, fenced code blocks, and `$$` display math intact.
-fn partition_rope_blocks(rope: &Rope, next_generation: &mut u64) -> Vec<BlockSpan> {
-    let total_bytes = rope.len_bytes();
-    if total_bytes == 0 {
-        let generation = *next_generation;
-        *next_generation += 1;
-        return vec![BlockSpan {
-            byte_range: 0..0,
-            word_count: 0,
-            height_state: HeightState::Estimated(estimate_block_height_px(0)),
-            generation,
-        }];
+    let prev_is_word = start_c > 0 && !rope.char(start_c - 1).is_whitespace();
+    let next_is_word = end_c < rope.len_chars() && !rope.char(end_c).is_whitespace();
+
+    let removed = if start_c < end_c {
+        rope.slice(start_c..end_c).to_string()
+    } else {
+        String::new()
+    };
+
+    let before_transitions = count_word_transitions(prev_is_word, removed.chars(), next_is_word);
+    let after_transitions =
+        count_word_transitions(prev_is_word, replacement.chars(), next_is_word);
+    let word_delta = after_transitions - before_transitions;
+
+    if start_c < end_c {
+        rope.remove(start_c..end_c);
+    }
+    if !replacement.is_empty() {
+        rope.insert(start_c, replacement);
     }
 
-    let mut blocks = Vec::new();
-    let mut block_start = 0usize;
-    let mut mode = DelimiterMode::Normal;
-    let mut line_byte_start = 0usize;
-    let mut saw_content_in_block = false;
+    (removed, word_delta)
+}
 
-    for line_idx in 0..rope.len_lines() {
-        let line_slice = rope.line(line_idx);
-        let line_len = line_slice.len_bytes();
-        let line_end = line_byte_start + line_len;
-        let line_str: Cow<'_, str> = Cow::from(line_slice);
-        let trimmed = line_str.trim();
+pub fn rope_floor_char_boundary(rope: &Rope, byte_idx: usize) -> usize {
+    let clamped = byte_idx.min(rope.len_bytes());
+    let ch = rope.byte_to_char(clamped);
+    let aligned = rope.char_to_byte(ch);
+    if aligned > clamped && ch > 0 {
+        rope.char_to_byte(ch - 1)
+    } else {
+        aligned
+    }
+}
 
-        match mode {
-            DelimiterMode::Normal => {
-                if line_idx == 0 && trimmed == "---" {
-                    mode = DelimiterMode::Frontmatter;
-                    saw_content_in_block = true;
-                } else if let Some((ch, len)) = parse_fence_open(trimmed) {
-                    mode = DelimiterMode::Fence { ch, len };
-                    saw_content_in_block = true;
-                } else if trimmed == "$$" {
-                    mode = DelimiterMode::DisplayMath;
-                    saw_content_in_block = true;
-                } else if trimmed.is_empty() {
-                    if saw_content_in_block {
-                        push_block(rope, block_start..line_end, next_generation, &mut blocks);
-                        block_start = line_end;
-                        saw_content_in_block = false;
-                    }
-                } else {
-                    saw_content_in_block = true;
+pub fn rope_prev_char_boundary(rope: &Rope, byte_idx: usize) -> usize {
+    let aligned = rope_floor_char_boundary(rope, byte_idx);
+    if aligned == 0 {
+        return 0;
+    }
+    let ch = rope.byte_to_char(aligned);
+    rope.char_to_byte(ch.saturating_sub(1))
+}
+
+pub fn rope_next_char_boundary(rope: &Rope, byte_idx: usize) -> usize {
+    let aligned = rope_floor_char_boundary(rope, byte_idx);
+    if aligned >= rope.len_bytes() {
+        return rope.len_bytes();
+    }
+    let ch = rope.byte_to_char(aligned);
+    rope.char_to_byte((ch + 1).min(rope.len_chars()))
+}
+
+pub fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+pub fn prev_char_boundary(s: &str, idx: usize) -> usize {
+    let mut p = floor_char_boundary(s, idx);
+    if p == 0 {
+        return 0;
+    }
+    p -= 1;
+    while p > 0 && !s.is_char_boundary(p) {
+        p -= 1;
+    }
+    p
+}
+
+pub fn next_char_boundary(s: &str, idx: usize) -> usize {
+    let p = floor_char_boundary(s, idx);
+    if p >= s.len() {
+        return s.len();
+    }
+    s[p..]
+        .chars()
+        .next()
+        .map_or(s.len(), |ch| p + ch.len_utf8())
+}
+
+fn make_block_with_rope(target: BlockType, existing: &BlockData, rope: Rope) -> BlockData {
+    match target {
+        BlockType::Text => BlockData::Text { text: rope },
+        BlockType::Heading1 => BlockData::Heading {
+            level: 1,
+            text: rope,
+        },
+        BlockType::Heading2 => BlockData::Heading {
+            level: 2,
+            text: rope,
+        },
+        BlockType::Heading3 => BlockData::Heading {
+            level: 3,
+            text: rope,
+        },
+        BlockType::Heading4 => BlockData::Heading {
+            level: 4,
+            text: rope,
+        },
+        BlockType::Heading5 => BlockData::Heading {
+            level: 5,
+            text: rope,
+        },
+        BlockType::Heading6 => BlockData::Heading {
+            level: 6,
+            text: rope,
+        },
+        BlockType::BulletItem => BlockData::BulletItem { text: rope },
+        BlockType::NumberedItem => BlockData::NumberedItem { text: rope },
+        BlockType::Quote => BlockData::Quote { text: rope },
+        BlockType::Code => BlockData::Code {
+            language: match existing {
+                BlockData::Code { language, .. } => language.clone(),
+                _ => String::new(),
+            },
+            code: rope,
+        },
+        BlockType::Latex => BlockData::Latex { tex: rope },
+        BlockType::Image => {
+            let s = rope.to_string();
+            if let Some((alt, path)) = parse_image_markdown(&s) {
+                BlockData::Image {
+                    alt,
+                    path,
+                    raw_edit: None,
                 }
-            }
-            DelimiterMode::Frontmatter => {
-                if trimmed == "---" || trimmed == "..." {
-                    mode = DelimiterMode::Normal;
-                }
-            }
-            DelimiterMode::Fence { ch, len } => {
-                if is_fence_close(trimmed, ch, len) {
-                    mode = DelimiterMode::Normal;
-                }
-            }
-            DelimiterMode::DisplayMath => {
-                if trimmed == "$$" {
-                    mode = DelimiterMode::Normal;
+            } else {
+                BlockData::Image {
+                    alt: if s.is_empty() { "Caption".to_owned() } else { s },
+                    path: String::new(),
+                    raw_edit: None,
                 }
             }
         }
-
-        line_byte_start = line_end;
+        BlockType::Table => {
+            let s = rope.to_string();
+            if let Some((headers, rows)) = parse_table_editable(&s) {
+                BlockData::Table {
+                    headers,
+                    rows,
+                    raw_edit: None,
+                }
+            } else {
+                BlockType::Table.default_data()
+            }
+        }
+        BlockType::Divider => BlockData::Divider,
+        BlockType::ManagedBibliography => BlockData::ManagedBibliography { markdown: rope },
     }
-
-    if block_start < total_bytes {
-        push_block(rope, block_start..total_bytes, next_generation, &mut blocks);
-    } else if !blocks.is_empty() {
-        // Trailing blank line at EOF produces an empty active block at `total_bytes..total_bytes`.
-        push_block(rope, total_bytes..total_bytes, next_generation, &mut blocks);
-    }
-
-    blocks
 }
 
-fn push_block(
-    rope: &Rope,
-    byte_range: Range<usize>,
-    next_generation: &mut u64,
-    out: &mut Vec<BlockSpan>,
-) {
-    let slice = rope.byte_slice(byte_range.clone());
-    let word_count = count_words_slice(slice);
-    let est_height = estimate_block_height_px(byte_range.len());
-    let generation = *next_generation;
-    *next_generation += 1;
-    out.push(BlockSpan {
-        byte_range,
-        word_count,
-        height_state: HeightState::Estimated(est_height),
-        generation,
-    });
+fn format_table_editable(headers: &[String], rows: &[Vec<String>]) -> String {
+    let mut lines = Vec::with_capacity(rows.len() + 1);
+    lines.push(format!("| {} |", headers.join(" | ")));
+    for row in rows {
+        lines.push(format!("| {} |", row.join(" | ")));
+    }
+    lines.join("\n")
 }
 
-fn parse_fence_open(trimmed: &str) -> Option<(u8, usize)> {
+fn format_table_markdown(headers: &[String], rows: &[Vec<String>]) -> String {
+    let mut lines = Vec::with_capacity(rows.len() + 2);
+    lines.push(format!("| {} |", headers.join(" | ")));
+    let sep = vec!["---"; headers.len().max(1)].join(" | ");
+    lines.push(format!("| {sep} |"));
+    for row in rows {
+        lines.push(format!("| {} |", row.join(" | ")));
+    }
+    lines.join("\n")
+}
+
+fn parse_table_editable(raw: &str) -> Option<(Vec<String>, Vec<Vec<String>>)> {
+    let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let headers = split_pipe_row(lines[0]);
+    if headers.is_empty() {
+        return None;
+    }
+    let cols = headers.len();
+    let mut rows = Vec::new();
+    for (idx, line) in lines.iter().enumerate().skip(1) {
+        if idx == 1 && is_gfm_separator_row(line) {
+            continue;
+        }
+        let mut cells = split_pipe_row(line);
+        cells.resize(cols, String::new());
+        rows.push(cells);
+    }
+    Some((headers, rows))
+}
+
+fn parse_image_markdown(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    let rest = trimmed.strip_prefix("![")?;
+    let close_bracket = rest.find("](")?;
+    let alt = rest[..close_bracket].to_owned();
+    let after = &rest[close_bracket + 2..];
+    let path = after.strip_suffix(')')?.to_owned();
+    Some((alt, path))
+}
+
+fn split_pipe_row(line: &str) -> Vec<String> {
+    let mut trimmed = line.trim();
+    if let Some(stripped) = trimmed.strip_prefix('|') {
+        trimmed = stripped;
+    }
+    if let Some(stripped) = trimmed.strip_suffix('|') {
+        trimmed = stripped;
+    }
+    trimmed.split('|').map(|c| c.trim().to_owned()).collect()
+}
+
+fn is_gfm_separator_row(line: &str) -> bool {
+    let cells = split_pipe_row(line);
+    !cells.is_empty()
+        && cells.iter().all(|c| {
+            let t = c.trim();
+            !t.is_empty()
+                && t.bytes().all(|b| matches!(b, b'-' | b':'))
+                && t.bytes().any(|b| b == b'-')
+        })
+}
+
+fn parse_single_line_or_text(line: &str) -> BlockData {
+    let trimmed = line.trim();
+    if let Some((lvl, body)) = strip_heading_prefix(trimmed) {
+        return BlockData::heading(lvl, body);
+    }
+    if let Some(body) = strip_bullet_prefix(trimmed) {
+        return BlockData::bullet_item(body);
+    }
+    if let Some(body) = strip_numbered_prefix(trimmed) {
+        return BlockData::numbered_item(body);
+    }
+    if let Some(body) = trimmed.strip_prefix("> ") {
+        return BlockData::quote(body);
+    }
+    if let Some((alt, path)) = parse_image_markdown(trimmed) {
+        return BlockData::Image {
+            alt,
+            path,
+            raw_edit: None,
+        };
+    }
+    if trimmed == "---" || trimmed == "***" || trimmed == "___" {
+        return BlockData::Divider;
+    }
+    BlockData::text(line)
+}
+
+/// Parses a full Markdown document into clean typed Notion-style `BlockData` blocks.
+pub fn parse_markdown_to_blocks(md: &str) -> Vec<BlockData> {
+    let lines: Vec<&str> = md.lines().collect();
+    if lines.is_empty() {
+        return vec![BlockData::Text { text: Rope::new() }];
+    }
+
+    let mut out: Vec<BlockData> = Vec::new();
+    let mut i = 0usize;
+
+    while i < lines.len() {
+        let raw = lines[i];
+        let trimmed = raw.trim();
+
+        if trimmed.is_empty() {
+            i += 1;
+            continue;
+        }
+
+        if trimmed.starts_with(crate::markdown::BIBLIOGRAPHY_START) {
+            let start = i;
+            i += 1;
+            while i < lines.len() && !lines[i].trim().starts_with(crate::markdown::BIBLIOGRAPHY_END)
+            {
+                i += 1;
+            }
+            if i < lines.len() {
+                i += 1;
+            }
+            out.push(BlockData::ManagedBibliography {
+                markdown: Rope::from_str(&lines[start..i].join("\n")),
+            });
+            continue;
+        }
+
+        if let Some((ch, fence_len, lang)) = parse_fence_open(trimmed) {
+            i += 1;
+            let code_start = i;
+            while i < lines.len() && !is_fence_close(lines[i].trim(), ch, fence_len) {
+                i += 1;
+            }
+            let code = lines[code_start..i].join("\n");
+            if i < lines.len() {
+                i += 1;
+            }
+            out.push(BlockData::code(lang, code));
+            continue;
+        }
+
+        if let Some(inner) = trimmed.strip_prefix("$$").and_then(|s| s.strip_suffix("$$"))
+            && trimmed.len() >= 4
+        {
+            out.push(BlockData::latex(inner.trim()));
+            i += 1;
+            continue;
+        }
+
+        if trimmed == "$$" {
+            i += 1;
+            let tex_start = i;
+            while i < lines.len() && lines[i].trim() != "$$" {
+                i += 1;
+            }
+            let tex = lines[tex_start..i].join("\n").trim().to_owned();
+            if i < lines.len() {
+                i += 1;
+            }
+            out.push(BlockData::latex(tex));
+            continue;
+        }
+
+        if is_thematic_break(trimmed) {
+            out.push(BlockData::Divider);
+            i += 1;
+            continue;
+        }
+
+        if let Some((level, text)) = strip_heading_prefix(trimmed) {
+            out.push(BlockData::heading(level, text));
+            i += 1;
+            continue;
+        }
+
+        if i + 1 < lines.len() && raw.contains('|') && is_gfm_separator_row(lines[i + 1]) {
+            let headers = split_pipe_row(raw);
+            let cols = headers.len().max(1);
+            i += 2;
+            let mut rows = Vec::new();
+            while i < lines.len() && lines[i].contains('|') && !lines[i].trim().is_empty() {
+                let mut cells = split_pipe_row(lines[i]);
+                cells.resize(cols, String::new());
+                rows.push(cells);
+                i += 1;
+            }
+            out.push(BlockData::Table {
+                headers,
+                rows,
+                raw_edit: None,
+            });
+            continue;
+        }
+
+        if let Some((alt, path)) = parse_image_markdown(trimmed) {
+            out.push(BlockData::Image {
+                alt,
+                path,
+                raw_edit: None,
+            });
+            i += 1;
+            continue;
+        }
+
+        if let Some(body) = strip_bullet_prefix(trimmed) {
+            out.push(BlockData::bullet_item(body));
+            i += 1;
+            continue;
+        }
+
+        if let Some(body) = strip_numbered_prefix(trimmed) {
+            out.push(BlockData::numbered_item(body));
+            i += 1;
+            continue;
+        }
+
+        if trimmed.starts_with('>') {
+            let mut q_lines = Vec::new();
+            while i < lines.len() && lines[i].trim().starts_with('>') {
+                let t = lines[i].trim();
+                let body = t
+                    .strip_prefix("> ")
+                    .or_else(|| t.strip_prefix('>'))
+                    .unwrap_or(t);
+                q_lines.push(body);
+                i += 1;
+            }
+            out.push(BlockData::quote(q_lines.join(" ")));
+            continue;
+        }
+
+        let mut para = Vec::new();
+        while i < lines.len() {
+            let l = lines[i];
+            let t = l.trim();
+            if t.is_empty()
+                || parse_fence_open(t).is_some()
+                || t == "$$"
+                || (t.starts_with("$$") && t.ends_with("$$") && t.len() >= 4)
+                || is_thematic_break(t)
+                || strip_heading_prefix(t).is_some()
+                || strip_bullet_prefix(t).is_some()
+                || strip_numbered_prefix(t).is_some()
+                || t.starts_with('>')
+                || (i + 1 < lines.len() && l.contains('|') && is_gfm_separator_row(lines[i + 1]))
+            {
+                break;
+            }
+            para.push(l);
+            i += 1;
+        }
+        out.push(BlockData::text(para.join(" ")));
+    }
+
+    if out.is_empty() {
+        out.push(BlockData::Text { text: Rope::new() });
+    }
+    out
+}
+
+fn strip_heading_prefix(s: &str) -> Option<(u8, &str)> {
+    let hashes = s.bytes().take_while(|&b| b == b'#').count();
+    if !(1..=6).contains(&hashes) {
+        return None;
+    }
+    let rest = &s[hashes..];
+    if let Some(after) = rest.strip_prefix(' ') {
+        Some((hashes as u8, after.trim_end()))
+    } else if rest.is_empty() {
+        Some((hashes as u8, ""))
+    } else {
+        None
+    }
+}
+
+fn strip_bullet_prefix(s: &str) -> Option<&str> {
+    s.strip_prefix("- ")
+        .or_else(|| s.strip_prefix("* "))
+        .or_else(|| s.strip_prefix("+ "))
+}
+
+fn strip_numbered_prefix(s: &str) -> Option<&str> {
+    let digits = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 || digits > 6 {
+        return None;
+    }
+    s[digits..].strip_prefix(". ")
+}
+
+fn is_thematic_break(trimmed: &str) -> bool {
+    let bytes: Vec<u8> = trimmed
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    bytes.len() >= 3
+        && matches!(bytes[0], b'-' | b'*' | b'_')
+        && bytes.iter().all(|&b| b == bytes[0])
+}
+
+fn parse_fence_open(trimmed: &str) -> Option<(u8, usize, String)> {
     let bytes = trimmed.as_bytes();
     let first = *bytes.first()?;
     if first != b'`' && first != b'~' {
@@ -766,11 +2519,11 @@ fn parse_fence_open(trimmed: &str) -> Option<(u8, usize)> {
     if count < 3 {
         return None;
     }
-    // Backtick fence info string cannot contain backticks (CommonMark).
-    if first == b'`' && bytes[count..].contains(&b'`') {
+    let info = trimmed[count..].trim();
+    if first == b'`' && info.contains('`') {
         return None;
     }
-    Some((first, count))
+    Some((first, count, info.to_owned()))
 }
 
 fn is_fence_close(trimmed: &str, ch: u8, open_len: usize) -> bool {

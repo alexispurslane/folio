@@ -6,8 +6,7 @@
 //! - Every `StyledRun::display_range` lies within `0..display_text.len()` on UTF-8 char boundaries.
 //! - `raw_to_display` and `display_to_raw` are monotonically non-decreasing and map within bounds.
 
-use crate::DocumentBuffer;
-use std::borrow::Cow;
+use crate::{BlockData, DocPos, DocumentBuffer};
 use std::ops::Range;
 
 pub const BIBLIOGRAPHY_START: &str = "<!-- folio:bibliography:start -->";
@@ -205,12 +204,14 @@ impl DisplayProjection {
 pub struct CitationOccurrence {
     pub block_idx: usize,
     pub byte_range: Range<usize>,
+    pub pos_range: Range<DocPos>,
     pub items: Vec<CitationToken>,
 }
 
-/// Active `[@query` completion trigger right before the cursor.
+/// Active `[@query` completion trigger right before the cursor (block-local byte range).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CitationTrigger {
+    pub block_idx: usize,
     pub replace_range: Range<usize>,
     pub query: String,
 }
@@ -219,7 +220,7 @@ pub struct CitationTrigger {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeadingEntry {
     pub block_idx: usize,
-    pub byte_offset: usize,
+    pub pos: DocPos,
     pub level: u8,
     pub title: String,
 }
@@ -532,29 +533,117 @@ where
     }
 }
 
-/// Extracts all Pandoc citations in document order, skipping fenced code blocks and
-/// the managed bibliography block.
+/// Projects one typed `BlockData` into cursor-contextual WYSIWYG inline display text,
+/// styled runs, and bidirectional raw-to-display byte maps.
+pub fn project_block_data<F>(
+    data: &BlockData,
+    cursor_in_block: Option<usize>,
+    resolve_citation: F,
+) -> DisplayProjection
+where
+    F: Fn(&[CitationToken]) -> Option<String>,
+{
+    match data {
+        BlockData::Divider => DisplayProjection {
+            display_text: String::new(),
+            runs: Vec::new(),
+            raw_len: 0,
+            segments: Vec::new(),
+        },
+        BlockData::Code { .. }
+        | BlockData::Latex { .. }
+        | BlockData::Image { .. }
+        | BlockData::Table { .. } => {
+            let raw = data.editable_text();
+            let style = RunStyle {
+                code: true,
+                ..RunStyle::default()
+            };
+            verbatim_projection(&raw, style)
+        }
+        BlockData::ManagedBibliography { .. } => {
+            let text = data.editable_text();
+            let inlines = parse_inlines(&text, 0);
+            let parsed = ParsedBlock {
+                kind: BlockKind::ManagedBibliography,
+                inlines,
+            };
+            project_block(&text, &parsed, cursor_in_block, resolve_citation)
+        }
+        BlockData::Text { .. } => {
+            let text = data.editable_text();
+            let parsed = ParsedBlock {
+                kind: BlockKind::Paragraph,
+                inlines: parse_inlines(&text, 0),
+            };
+            project_block(&text, &parsed, cursor_in_block, resolve_citation)
+        }
+        BlockData::Heading { level, .. } => {
+            let text = data.editable_text();
+            let parsed = ParsedBlock {
+                kind: BlockKind::Heading {
+                    level: (*level).clamp(1, 6),
+                    prefix_bytes: 0,
+                },
+                inlines: parse_inlines(&text, 0),
+            };
+            project_block(&text, &parsed, cursor_in_block, resolve_citation)
+        }
+        BlockData::BulletItem { .. }
+        | BlockData::NumberedItem { .. }
+        | BlockData::Quote { .. } => {
+            let text = data.editable_text();
+            let parsed = ParsedBlock {
+                kind: BlockKind::Paragraph,
+                inlines: parse_inlines(&text, 0),
+            };
+            project_block(&text, &parsed, cursor_in_block, resolve_citation)
+        }
+    }
+}
+
+fn verbatim_projection(text: &str, style: RunStyle) -> DisplayProjection {
+    let len = text.len();
+    let runs = if len > 0 {
+        vec![StyledRun {
+            display_range: 0..len,
+            style,
+            object: None,
+        }]
+    } else {
+        Vec::new()
+    };
+    let segments = if len > 0 {
+        vec![(0..len, 0..len)]
+    } else {
+        Vec::new()
+    };
+    DisplayProjection {
+        display_text: text.to_owned(),
+        runs,
+        raw_len: len,
+        segments,
+    }
+}
+
+/// Extracts all Pandoc citations in document order across inline-Markdown blocks,
+/// skipping code blocks, LaTeX blocks, dividers, and managed bibliographies.
 pub fn extract_document_citations(doc: &DocumentBuffer) -> Vec<CitationOccurrence> {
     let mut out = Vec::new();
-    for (block_idx, block) in doc.blocks().iter().enumerate() {
-        let slice = doc.slice_block(block_idx);
-        let parsed = parse_block(&slice);
-        if matches!(
-            parsed.kind,
-            BlockKind::CodeBlock { .. }
-                | BlockKind::DisplayMath { .. }
-                | BlockKind::Frontmatter { .. }
-                | BlockKind::ManagedBibliography
-        ) {
+    for (block_idx, block) in doc.iter_blocks(0..doc.block_count()).enumerate() {
+        if !block.data.supports_inline_markdown() {
             continue;
         }
-        for span in parsed.inlines {
+        let text = block.data.editable_text();
+        let inlines = parse_inlines(&text, 0);
+        for span in inlines {
             if let InlineKind::Citation { items } = span.kind {
-                let start = block.byte_range.start + span.raw_range.start;
-                let end = block.byte_range.start + span.raw_range.end;
+                let start = span.raw_range.start;
+                let end = span.raw_range.end;
                 out.push(CitationOccurrence {
                     block_idx,
                     byte_range: start..end,
+                    pos_range: DocPos::new(block_idx, start)..DocPos::new(block_idx, end),
                     items,
                 });
             }
@@ -563,24 +652,17 @@ pub fn extract_document_citations(doc: &DocumentBuffer) -> Vec<CitationOccurrenc
     out
 }
 
-/// Extracts all Markdown headings in document order for the outline drawer.
+/// Extracts all typed `Heading` blocks in document order for the outline drawer.
 pub fn extract_headings(doc: &DocumentBuffer) -> Vec<HeadingEntry> {
     let mut out = Vec::new();
-    for (block_idx, block) in doc.blocks().iter().enumerate() {
-        let slice = doc.slice_block(block_idx);
-        let parsed = parse_block(&slice);
-        if let BlockKind::Heading {
-            level,
-            prefix_bytes,
-        } = parsed.kind
-        {
-            let first_line = slice[prefix_bytes..].lines().next().unwrap_or("").trim();
-            let title = first_line.trim_end_matches('#').trim().to_owned();
+    for (block_idx, block) in doc.iter_blocks(0..doc.block_count()).enumerate() {
+        if let BlockData::Heading { level, .. } = block.data {
+            let text = block.data.editable_text();
             out.push(HeadingEntry {
                 block_idx,
-                byte_offset: block.byte_range.start,
+                pos: DocPos::new(block_idx, 0),
                 level,
-                title,
+                title: text.trim().to_owned(),
             });
         }
     }
@@ -608,82 +690,57 @@ pub fn detect_active_citation_trigger(
         replace_end += 1;
     }
     Some(CitationTrigger {
+        block_idx: 0,
         replace_range: open..replace_end,
         query: query.to_owned(),
     })
 }
 
-/// Inserts, updates, or removes the managed bibliography/footnotes block inside `doc`.
+/// Inserts, updates, or removes the managed bibliography block inside `doc`.
 /// Returns `true` if `doc` changed, or `false` if the block was already identical.
 pub fn upsert_managed_bibliography(doc: &mut DocumentBuffer, rendered_markdown: &str) -> bool {
     let body = rendered_markdown.trim();
-    let existing = find_managed_bibliography_range(doc);
+    let existing_idx = doc
+        .iter_blocks(0..doc.block_count())
+        .position(|b| matches!(b.data, BlockData::ManagedBibliography { .. }));
 
     if body.is_empty() {
-        let Some(range) = existing else {
+        let Some(idx) = existing_idx else {
             return false;
         };
-        // Strip preceding blank-line separator cleanly so no dangling newlines remain.
-        let mut start = range.start;
-        let rope = doc.rope();
-        while start > 0 && rope.byte(start - 1) == b'\n' {
-            start -= 1;
-        }
-        doc.replace_range(start..range.end, "", start);
+        let end = doc.end_pos();
+        doc.delete_block(idx, end);
         return true;
     }
 
-    let managed_block = format!("{BIBLIOGRAPHY_START}\n{body}\n{BIBLIOGRAPHY_END}");
+    let managed_markdown = format!("{BIBLIOGRAPHY_START}\n{body}\n{BIBLIOGRAPHY_END}");
 
-    if let Some(range) = existing {
-        let current: Cow<'_, str> = Cow::from(doc.rope().byte_slice(range.clone()));
-        if current == managed_block {
+    if let Some(idx) = existing_idx {
+        if let BlockData::ManagedBibliography { ref markdown } = doc.block(idx).data
+            && markdown.len_bytes() == managed_markdown.len()
+            && *markdown == managed_markdown
+        {
             return false;
         }
-        let cursor = range.start;
-        doc.replace_range(range, &managed_block, cursor);
+        let len = doc.block_text_len(idx);
+        let cur = DocPos::new(idx, 0);
+        doc.replace_range(
+            DocPos::new(idx, 0)..DocPos::new(idx, len),
+            &managed_markdown,
+            cur,
+        );
         true
     } else {
-        let len = doc.len_bytes();
-        let prefix = if len == 0 {
-            ""
-        } else if doc.rope().byte(len - 1) == b'\n' {
-            if len >= 2 && doc.rope().byte(len - 2) == b'\n' {
-                ""
-            } else {
-                "\n"
-            }
-        } else {
-            "\n\n"
-        };
-        let insertion = format!("{prefix}{managed_block}");
-        doc.replace_range(len..len, &insertion, len);
+        let insert_idx = doc.block_count();
+        let end = doc.end_pos();
+        doc.insert_block(
+            insert_idx,
+            BlockData::ManagedBibliography {
+                markdown: ropey::Rope::from_str(&managed_markdown),
+            },
+            end,
+        );
         true
-    }
-}
-
-fn find_managed_bibliography_range(doc: &DocumentBuffer) -> Option<Range<usize>> {
-    let rope = doc.rope();
-    let mut end_byte = None;
-    let mut start_byte = None;
-    for line_idx in (0..rope.len_lines()).rev() {
-        let line: Cow<'_, str> = Cow::from(rope.line(line_idx));
-        let trimmed = line.trim();
-        let line_start = rope.line_to_byte(line_idx);
-        if end_byte.is_none() && trimmed == BIBLIOGRAPHY_END {
-            let mut end = line_start + line.len();
-            while end > line_start && matches!(rope.byte(end - 1), b'\n' | b'\r') {
-                end -= 1;
-            }
-            end_byte = Some(end);
-        } else if end_byte.is_some() && trimmed == BIBLIOGRAPHY_START {
-            start_byte = Some(line_start);
-            break;
-        }
-    }
-    match (start_byte, end_byte) {
-        (Some(s), Some(e)) if s <= e => Some(s..e),
-        _ => None,
     }
 }
 

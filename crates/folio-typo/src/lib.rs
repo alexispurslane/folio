@@ -18,7 +18,7 @@ pub use knuth_plass::{
     hyphenate_word_en_us, optical_protrusion_factors,
 };
 pub use layout::{
-    ParagraphLayoutEngine, PositionedGlyph, PositionedInlineObject, PositionedLine,
+    CaretSpan, ParagraphLayoutEngine, PositionedGlyph, PositionedInlineObject, PositionedLine,
     PositionedParagraph, Rect, TypographyConfig, VarCoords,
 };
 pub use math::{MathGlyph, MathLayout, MathLayoutEngine, MathRule};

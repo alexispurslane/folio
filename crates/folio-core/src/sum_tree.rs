@@ -1,0 +1,971 @@
+//! Persistent copy-on-write B+ SumTree over typed `Block`s.
+//!
+//! Replaces separate block `Vec` + Fenwick height tree + cached snapshot slices with a single
+//! authoritative persistent tree (`Arc<Node>`, branching factor 16..=32):
+//! - `snapshot()` is an O(1) root `Arc::clone`.
+//! - `y_offset_of`, `block_at_y`, `visible_block_range`, `get`, `update_at`, `insert`,
+//!   `remove`, `splice`, `move_block`, and `next_unmeasured_from` all run in O(log B).
+//! - `total_words()`, `non_empty_block_count()`, `total_height()`, and `len()` read in O(1)
+//!   directly from the root `BlockSummary`.
+//!
+//! # Invariants (`BlockSumTree::check_invariants`)
+//!
+//! 1. All leaves reside at identical depth (`height == 0`).
+//! 2. Every non-root leaf holds `MIN_ITEMS..=MAX_ITEMS` blocks; every non-root internal node
+//!    holds `MIN_ITEMS..=MAX_ITEMS` children.
+//! 3. Every node's cached `BlockSummary` equals the exact sum of its items or `child_summaries`,
+//!    and every `child_summaries[i]` equals `children[i].summary()`.
+//! 4. Every block height is finite and non-negative.
+
+use crate::document::Block;
+use std::ops::Range;
+use std::sync::Arc;
+
+const MIN_ITEMS: usize = 8;
+const MAX_ITEMS: usize = 32;
+
+/// Monoid summary cached on every internal and leaf node of `BlockSumTree`.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct BlockSummary {
+    pub block_count: usize,
+    pub total_height_px: f64,
+    pub total_words: usize,
+    pub non_empty_blocks: usize,
+    pub unmeasured_count: usize,
+}
+
+impl BlockSummary {
+    pub fn from_block(block: &Block) -> Self {
+        let h = f64::from(block.height());
+        debug_assert!(h.is_finite() && h >= 0.0, "invalid block height {h}");
+        Self {
+            block_count: 1,
+            total_height_px: h,
+            total_words: block.word_count,
+            non_empty_blocks: usize::from(block.data.is_non_empty()),
+            unmeasured_count: usize::from(!block.height_state.is_measured()),
+        }
+    }
+
+    pub fn add_assign(&mut self, other: Self) {
+        self.block_count += other.block_count;
+        self.total_height_px += other.total_height_px;
+        self.total_words += other.total_words;
+        self.non_empty_blocks += other.non_empty_blocks;
+        self.unmeasured_count += other.unmeasured_count;
+    }
+
+    fn sum_blocks(blocks: &[Arc<Block>]) -> Self {
+        let mut acc = Self::default();
+        for b in blocks {
+            acc.add_assign(Self::from_block(b));
+        }
+        acc
+    }
+
+    fn sum_summaries(summaries: &[Self]) -> Self {
+        let mut acc = Self::default();
+        for &s in summaries {
+            acc.add_assign(s);
+        }
+        acc
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Node {
+    Leaf {
+        summary: BlockSummary,
+        items: Vec<Arc<Block>>,
+    },
+    Internal {
+        height: u8,
+        summary: BlockSummary,
+        child_summaries: Vec<BlockSummary>,
+        children: Vec<Arc<Node>>,
+    },
+}
+
+impl Node {
+    fn height(&self) -> u8 {
+        match self {
+            Self::Leaf { .. } => 0,
+            Self::Internal { height, .. } => *height,
+        }
+    }
+
+    fn summary(&self) -> BlockSummary {
+        match self {
+            Self::Leaf { summary, .. } | Self::Internal { summary, .. } => *summary,
+        }
+    }
+
+    fn slot_len(&self) -> usize {
+        match self {
+            Self::Leaf { items, .. } => items.len(),
+            Self::Internal { children, .. } => children.len(),
+        }
+    }
+
+    fn leaf(items: Vec<Arc<Block>>) -> Arc<Self> {
+        let summary = BlockSummary::sum_blocks(&items);
+        Arc::new(Self::Leaf { summary, items })
+    }
+
+    fn internal(height: u8, children: Vec<Arc<Node>>) -> Arc<Self> {
+        let child_summaries: Vec<BlockSummary> = children.iter().map(|c| c.summary()).collect();
+        let summary = BlockSummary::sum_summaries(&child_summaries);
+        Arc::new(Self::Internal {
+            height,
+            summary,
+            child_summaries,
+            children,
+        })
+    }
+
+    fn recompute_summary(&mut self) {
+        match self {
+            Self::Leaf { summary, items } => {
+                *summary = BlockSummary::sum_blocks(items);
+            }
+            Self::Internal {
+                summary,
+                child_summaries,
+                children,
+                ..
+            } => {
+                child_summaries.clear();
+                for c in children.iter() {
+                    child_summaries.push(c.summary());
+                }
+                *summary = BlockSummary::sum_summaries(child_summaries);
+            }
+        }
+    }
+}
+
+/// Persistent copy-on-write B+ SumTree storing typed `Block`s with O(1) snapshots and
+/// O(log B) vertical height, word-count, unmeasured-block, and structural edit queries.
+#[derive(Debug, Clone)]
+pub struct BlockSumTree {
+    root: Option<Arc<Node>>,
+}
+
+impl Default for BlockSumTree {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl BlockSumTree {
+    pub const fn empty() -> Self {
+        Self { root: None }
+    }
+
+    /// Bulk-builds a balanced `BlockSumTree` bottom-up in O(B) time.
+    pub fn from_blocks(blocks: Vec<Arc<Block>>) -> Self {
+        if blocks.is_empty() {
+            return Self::empty();
+        }
+        let mut nodes: Vec<Arc<Node>> = chunk_balanced(blocks)
+            .into_iter()
+            .map(Node::leaf)
+            .collect();
+        let mut height = 1u8;
+        while nodes.len() > 1 {
+            nodes = chunk_balanced(nodes)
+                .into_iter()
+                .map(|group| Node::internal(height, group))
+                .collect();
+            height += 1;
+        }
+        Self {
+            root: nodes.into_iter().next(),
+        }
+    }
+
+    pub fn summary(&self) -> BlockSummary {
+        self.root.as_ref().map_or_else(BlockSummary::default, |r| r.summary())
+    }
+
+    pub fn len(&self) -> usize {
+        self.summary().block_count
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn total_height(&self) -> f64 {
+        self.summary().total_height_px
+    }
+
+    pub fn total_words(&self) -> usize {
+        self.summary().total_words
+    }
+
+    pub fn non_empty_blocks(&self) -> usize {
+        self.summary().non_empty_blocks
+    }
+
+    pub fn unmeasured_count(&self) -> usize {
+        self.summary().unmeasured_count
+    }
+
+    /// Retrieves `&Block` at `idx` in O(log B) time.
+    pub fn get(&self, idx: usize) -> Option<&Block> {
+        let mut cur = self.root.as_deref()?;
+        if idx >= cur.summary().block_count {
+            return None;
+        }
+        let mut rem = idx;
+        loop {
+            match cur {
+                Node::Leaf { items, .. } => return items.get(rem).map(Arc::as_ref),
+                Node::Internal {
+                    child_summaries,
+                    children,
+                    ..
+                } => {
+                    let mut chosen = children.len() - 1;
+                    for (i, cs) in child_summaries.iter().enumerate() {
+                        if rem < cs.block_count {
+                            chosen = i;
+                            break;
+                        }
+                        rem -= cs.block_count;
+                    }
+                    cur = &children[chosen];
+                }
+            }
+        }
+    }
+
+    /// Retrieves `Arc<Block>` clone at `idx` in O(log B) time.
+    pub fn get_arc(&self, idx: usize) -> Option<Arc<Block>> {
+        let mut cur = self.root.as_deref()?;
+        if idx >= cur.summary().block_count {
+            return None;
+        }
+        let mut rem = idx;
+        loop {
+            match cur {
+                Node::Leaf { items, .. } => return items.get(rem).cloned(),
+                Node::Internal {
+                    child_summaries,
+                    children,
+                    ..
+                } => {
+                    let mut chosen = children.len() - 1;
+                    for (i, cs) in child_summaries.iter().enumerate() {
+                        if rem < cs.block_count {
+                            chosen = i;
+                            break;
+                        }
+                        rem -= cs.block_count;
+                    }
+                    cur = &children[chosen];
+                }
+            }
+        }
+    }
+
+    /// Computes vertical pixel offset of the top of `block_idx` in O(log B) time.
+    /// `block_idx >= self.len()` returns `self.total_height()`.
+    pub fn y_offset_of(&self, block_idx: usize) -> f64 {
+        let Some(mut cur) = self.root.as_deref() else {
+            return 0.0;
+        };
+        if block_idx >= cur.summary().block_count {
+            return cur.summary().total_height_px;
+        }
+        let mut rem = block_idx;
+        let mut y = 0.0_f64;
+        loop {
+            match cur {
+                Node::Leaf { items, .. } => {
+                    for b in items.iter().take(rem) {
+                        y += f64::from(b.height());
+                    }
+                    return y;
+                }
+                Node::Internal {
+                    child_summaries,
+                    children,
+                    ..
+                } => {
+                    let mut chosen = children.len() - 1;
+                    for (i, cs) in child_summaries.iter().enumerate() {
+                        if rem < cs.block_count {
+                            chosen = i;
+                            break;
+                        }
+                        rem -= cs.block_count;
+                        y += cs.total_height_px;
+                    }
+                    cur = &children[chosen];
+                }
+            }
+        }
+    }
+
+    /// Finds the index of the block containing vertical coordinate `y` in O(log B) time.
+    /// Clamps to `0` for `y <= 0.0` and to `len - 1` for `y >= total_height()`.
+    pub fn block_at_y(&self, y: f64) -> usize {
+        let Some(mut cur) = self.root.as_deref() else {
+            return 0;
+        };
+        let n = cur.summary().block_count;
+        if n == 0 || y <= 0.0 {
+            return 0;
+        }
+        if y >= cur.summary().total_height_px {
+            return n - 1;
+        }
+        let mut rem_y = y;
+        let mut idx = 0usize;
+        loop {
+            match cur {
+                Node::Leaf { items, .. } => {
+                    for (i, b) in items.iter().enumerate() {
+                        let h = f64::from(b.height());
+                        if rem_y < h || i + 1 == items.len() {
+                            return (idx + i).min(n - 1);
+                        }
+                        rem_y -= h;
+                    }
+                    return n - 1;
+                }
+                Node::Internal {
+                    child_summaries,
+                    children,
+                    ..
+                } => {
+                    let mut chosen = children.len() - 1;
+                    for (i, cs) in child_summaries.iter().enumerate() {
+                        if rem_y < cs.total_height_px || i + 1 == children.len() {
+                            chosen = i;
+                            break;
+                        }
+                        rem_y -= cs.total_height_px;
+                        idx += cs.block_count;
+                    }
+                    cur = &children[chosen];
+                }
+            }
+        }
+    }
+
+    /// Returns the contiguous range of blocks intersecting `[viewport_top, viewport_top + viewport_height]`
+    /// in O(log B) time.
+    pub fn visible_block_range(&self, viewport_top: f64, viewport_height: f64) -> Range<usize> {
+        let n = self.len();
+        if n == 0 || viewport_height <= 0.0 {
+            return 0..0;
+        }
+        let top = viewport_top.max(0.0);
+        let start = self.block_at_y(top);
+        let bottom = top + viewport_height;
+        let end_inclusive = self.block_at_y((bottom - 1e-6).max(top));
+        start..(end_inclusive + 1).min(n)
+    }
+
+    /// Finds the first block at or after `start_idx` whose height is still `Estimated`,
+    /// skipping fully-measured subtrees in O(log B) time via `unmeasured_count`.
+    pub fn next_unmeasured_from(&self, start_idx: usize) -> Option<usize> {
+        let root = self.root.as_deref()?;
+        if root.summary().unmeasured_count == 0 || start_idx >= root.summary().block_count {
+            return None;
+        }
+        find_next_unmeasured(root, 0, start_idx)
+    }
+
+    /// Iterates `&Block` across `range` in O(log B + range.len()) time.
+    pub fn iter_range(&self, range: Range<usize>) -> BlockRangeIter<'_> {
+        let n = self.len();
+        let start = range.start.min(n);
+        let end = range.end.min(n).max(start);
+        let mut iter = BlockRangeIter {
+            stack: Vec::with_capacity(8),
+            remaining: end - start,
+        };
+        if iter.remaining > 0
+            && let Some(root) = self.root.as_deref()
+        {
+            iter.seek(root, start);
+        }
+        iter
+    }
+
+    /// Copy-on-write point update at `idx` in O(log B) time. Clones only nodes along the
+    /// root-to-leaf path (typically 3 to 4 nodes) and calls `Arc::make_mut` on `blocks[idx]`.
+    pub fn update_at<R>(&mut self, idx: usize, f: impl FnOnce(&mut Block) -> R) -> Option<R> {
+        let root = self.root.as_mut()?;
+        if idx >= root.summary().block_count {
+            return None;
+        }
+        Some(update_node(root, idx, f))
+    }
+
+    /// Splits the tree into `(blocks[0..idx], blocks[idx..len])` in O(log B) time.
+    pub fn split_at(&self, idx: usize) -> (Self, Self) {
+        let n = self.len();
+        if idx == 0 {
+            return (Self::empty(), self.clone());
+        }
+        if idx >= n {
+            return (self.clone(), Self::empty());
+        }
+        let root = self.root.as_ref().expect("non-empty root");
+        let (left, right) = split_node(root, idx);
+        (Self { root: left }, Self { root: right })
+    }
+
+    /// Concatenates two valid `BlockSumTree`s in O(log B) time while preserving B+ tree invariants.
+    pub fn concat(left: Self, right: Self) -> Self {
+        match (left.root, right.root) {
+            (None, r) => Self { root: r },
+            (l, None) => Self { root: l },
+            (Some(l), Some(r)) => Self {
+                root: Some(concat_nodes(l, r)),
+            },
+        }
+    }
+
+    /// Inserts `block` at `idx` in O(log B) time.
+    pub fn insert(&mut self, idx: usize, block: Arc<Block>) {
+        let (l, r) = self.split_at(idx);
+        let mid = Self {
+            root: Some(Node::leaf(vec![block])),
+        };
+        *self = Self::concat(Self::concat(l, mid), r);
+    }
+
+    /// Removes and returns the block at `idx` in O(log B) time.
+    pub fn remove(&mut self, idx: usize) -> Option<Arc<Block>> {
+        if idx >= self.len() {
+            return None;
+        }
+        let removed = self.get_arc(idx)?;
+        let (l, rest) = self.split_at(idx);
+        let (_, r) = rest.split_at(1);
+        *self = Self::concat(l, r);
+        Some(removed)
+    }
+
+    /// Replaces `range` with `inserted` blocks in O(log B + inserted.len()) time.
+    pub fn splice(&mut self, range: Range<usize>, inserted: Vec<Arc<Block>>) {
+        let n = self.len();
+        let start = range.start.min(n);
+        let end = range.end.min(n).max(start);
+        let (left, rest) = self.split_at(start);
+        let (_, right) = rest.split_at(end - start);
+        let mid = Self::from_blocks(inserted);
+        *self = Self::concat(Self::concat(left, mid), right);
+    }
+
+    /// Moves the block at `from` so it lands at index `to` in O(log B) time.
+    pub fn move_block(&mut self, from: usize, to: usize) {
+        let n = self.len();
+        if from >= n || n <= 1 {
+            return;
+        }
+        let target = to.min(n - 1);
+        if from == target {
+            return;
+        }
+        if let Some(item) = self.remove(from) {
+            self.insert(target, item);
+        }
+    }
+
+    /// Verifies all B+ SumTree structural, balance, height, and summary invariants on demand.
+    pub fn check_invariants(&self) {
+        let Some(root) = self.root.as_deref() else {
+            return;
+        };
+        let _ = verify_node(root, true);
+    }
+}
+
+/// Stack-backed range iterator yielding `&Block` directly from B+ tree leaves.
+pub struct BlockRangeIter<'a> {
+    stack: Vec<(&'a Node, usize)>,
+    remaining: usize,
+}
+
+impl<'a> BlockRangeIter<'a> {
+    fn seek(&mut self, mut node: &'a Node, mut rem: usize) {
+        loop {
+            match node {
+                Node::Leaf { items, .. } => {
+                    self.stack.push((node, rem.min(items.len())));
+                    return;
+                }
+                Node::Internal {
+                    child_summaries,
+                    children,
+                    ..
+                } => {
+                    let mut chosen = children.len() - 1;
+                    for (i, cs) in child_summaries.iter().enumerate() {
+                        if rem < cs.block_count {
+                            chosen = i;
+                            break;
+                        }
+                        rem -= cs.block_count;
+                    }
+                    self.stack.push((node, chosen + 1));
+                    node = &children[chosen];
+                }
+            }
+        }
+    }
+}
+
+impl<'a> Iterator for BlockRangeIter<'a> {
+    type Item = &'a Block;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
+        while let Some((node, pos)) = self.stack.pop() {
+            match node {
+                Node::Leaf { items, .. } => {
+                    if pos < items.len() {
+                        let item = items[pos].as_ref();
+                        if pos + 1 < items.len() {
+                            self.stack.push((node, pos + 1));
+                        }
+                        self.remaining -= 1;
+                        return Some(item);
+                    }
+                }
+                Node::Internal { children, .. } => {
+                    if pos < children.len() {
+                        if pos + 1 < children.len() {
+                            self.stack.push((node, pos + 1));
+                        }
+                        self.seek(&children[pos], 0);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+}
+
+impl ExactSizeIterator for BlockRangeIter<'_> {}
+
+// =============================================================================
+// Internal B+ SumTree algorithms
+// =============================================================================
+
+fn find_next_unmeasured(node: &Node, base_idx: usize, start_idx: usize) -> Option<usize> {
+    if node.summary().unmeasured_count == 0 {
+        return None;
+    }
+    match node {
+        Node::Leaf { items, .. } => {
+            let local_start = start_idx.saturating_sub(base_idx);
+            for (i, b) in items.iter().enumerate().skip(local_start) {
+                if !b.height_state.is_measured() {
+                    return Some(base_idx + i);
+                }
+            }
+            None
+        }
+        Node::Internal {
+            child_summaries,
+            children,
+            ..
+        } => {
+            let mut offset = base_idx;
+            for (cs, child) in child_summaries.iter().zip(children.iter()) {
+                let child_end = offset + cs.block_count;
+                if child_end > start_idx
+                    && cs.unmeasured_count > 0
+                    && let Some(found) = find_next_unmeasured(child, offset, start_idx)
+                {
+                    return Some(found);
+                }
+                offset = child_end;
+            }
+            None
+        }
+    }
+}
+
+fn update_node<R>(node_arc: &mut Arc<Node>, mut idx: usize, f: impl FnOnce(&mut Block) -> R) -> R {
+    let node = Arc::make_mut(node_arc);
+    match node {
+        Node::Leaf { summary, items } => {
+            let block = Arc::make_mut(&mut items[idx]);
+            let res = f(block);
+            *summary = BlockSummary::sum_blocks(items);
+            res
+        }
+        Node::Internal {
+            summary,
+            child_summaries,
+            children,
+            ..
+        } => {
+            let mut chosen = children.len() - 1;
+            for (i, cs) in child_summaries.iter().enumerate() {
+                if idx < cs.block_count {
+                    chosen = i;
+                    break;
+                }
+                idx -= cs.block_count;
+            }
+            let res = update_node(&mut children[chosen], idx, f);
+            child_summaries[chosen] = children[chosen].summary();
+            *summary = BlockSummary::sum_summaries(child_summaries);
+            res
+        }
+    }
+}
+
+fn split_node(node: &Arc<Node>, idx: usize) -> (Option<Arc<Node>>, Option<Arc<Node>>) {
+    let total = node.summary().block_count;
+    if idx == 0 {
+        return (None, Some(Arc::clone(node)));
+    }
+    if idx >= total {
+        return (Some(Arc::clone(node)), None);
+    }
+    match node.as_ref() {
+        Node::Leaf { items, .. } => {
+            let left = Node::leaf(items[..idx].to_vec());
+            let right = Node::leaf(items[idx..].to_vec());
+            (Some(left), Some(right))
+        }
+        Node::Internal {
+            child_summaries,
+            children,
+            ..
+        } => {
+            let mut rem = idx;
+            let mut split_child = 0usize;
+            for (i, cs) in child_summaries.iter().enumerate() {
+                if rem < cs.block_count {
+                    split_child = i;
+                    break;
+                }
+                rem -= cs.block_count;
+            }
+
+            let (mid_left, mid_right) = split_node(&children[split_child], rem);
+
+            let mut left_tree: Option<Arc<Node>> = if split_child > 0 {
+                Some(nodes_from_slice(&children[..split_child]))
+            } else {
+                None
+            };
+            if let Some(ml) = mid_left {
+                left_tree = Some(match left_tree {
+                    Some(l) => concat_nodes(l, ml),
+                    None => ml,
+                });
+            }
+
+            let mut right_tree: Option<Arc<Node>> = mid_right;
+            if split_child + 1 < children.len() {
+                let tail = nodes_from_slice(&children[split_child + 1..]);
+                right_tree = Some(match right_tree {
+                    Some(r) => concat_nodes(r, tail),
+                    None => tail,
+                });
+            }
+
+            (left_tree, right_tree)
+        }
+    }
+}
+
+fn nodes_from_slice(slice: &[Arc<Node>]) -> Arc<Node> {
+    debug_assert!(!slice.is_empty());
+    if slice.len() == 1 {
+        return Arc::clone(&slice[0]);
+    }
+    let child_h = slice[0].height();
+    Node::internal(child_h + 1, slice.to_vec())
+}
+
+fn concat_nodes(left: Arc<Node>, right: Arc<Node>) -> Arc<Node> {
+    let lh = left.height();
+    let rh = right.height();
+
+    if lh == rh {
+        let pair = merge_same_height(left, right);
+        return match pair {
+            MergeResult::One(n) => n,
+            MergeResult::Two(a, b) => Node::internal(lh + 1, vec![a, b]),
+        };
+    }
+
+    if lh > rh {
+        match push_right(left, right) {
+            MergeResult::One(n) => n,
+            MergeResult::Two(a, b) => Node::internal(lh + 1, vec![a, b]),
+        }
+    } else {
+        match push_left(left, right) {
+            MergeResult::One(n) => n,
+            MergeResult::Two(a, b) => Node::internal(rh + 1, vec![a, b]),
+        }
+    }
+}
+
+enum MergeResult {
+    One(Arc<Node>),
+    Two(Arc<Node>, Arc<Node>),
+}
+
+fn merge_same_height(left: Arc<Node>, right: Arc<Node>) -> MergeResult {
+    debug_assert_eq!(left.height(), right.height());
+    let total = left.slot_len() + right.slot_len();
+    match (left.as_ref(), right.as_ref()) {
+        (Node::Leaf { items: li, .. }, Node::Leaf { items: ri, .. }) => {
+            if total <= MAX_ITEMS {
+                let mut combined = Vec::with_capacity(total);
+                combined.extend(li.iter().cloned());
+                combined.extend(ri.iter().cloned());
+                MergeResult::One(Node::leaf(combined))
+            } else if li.len() >= MIN_ITEMS && ri.len() >= MIN_ITEMS {
+                MergeResult::Two(left, right)
+            } else {
+                let mut combined = Vec::with_capacity(total);
+                combined.extend(li.iter().cloned());
+                combined.extend(ri.iter().cloned());
+                let mid = total / 2;
+                let right_vec = combined.split_off(mid);
+                MergeResult::Two(Node::leaf(combined), Node::leaf(right_vec))
+            }
+        }
+        (
+            Node::Internal {
+                height,
+                children: lc,
+                ..
+            },
+            Node::Internal { children: rc, .. },
+        ) => {
+            if total <= MAX_ITEMS {
+                let mut combined = Vec::with_capacity(total);
+                combined.extend(lc.iter().cloned());
+                combined.extend(rc.iter().cloned());
+                MergeResult::One(Node::internal(*height, combined))
+            } else if lc.len() >= MIN_ITEMS && rc.len() >= MIN_ITEMS {
+                MergeResult::Two(left, right)
+            } else {
+                let mut combined = Vec::with_capacity(total);
+                combined.extend(lc.iter().cloned());
+                combined.extend(rc.iter().cloned());
+                let mid = total / 2;
+                let right_vec = combined.split_off(mid);
+                MergeResult::Two(
+                    Node::internal(*height, combined),
+                    Node::internal(*height, right_vec),
+                )
+            }
+        }
+        _ => unreachable!("same-height nodes always share Leaf/Internal variant"),
+    }
+}
+
+/// Attaches `right` (height `rh`) onto the right spine of `left` (height `lh > rh`).
+fn push_right(mut left: Arc<Node>, right: Arc<Node>) -> MergeResult {
+    let lh = left.height();
+    let rh = right.height();
+    debug_assert!(lh > rh);
+
+    let child_merge = {
+        let Node::Internal { children, .. } = Arc::make_mut(&mut left) else {
+            unreachable!();
+        };
+        let last = children.pop().expect("internal node has children");
+        if lh == rh + 1 {
+            merge_same_height(last, right)
+        } else {
+            push_right(last, right)
+        }
+    };
+
+    let Node::Internal {
+        height, children, ..
+    } = Arc::make_mut(&mut left)
+    else {
+        unreachable!();
+    };
+    let h = *height;
+    match child_merge {
+        MergeResult::One(c) => children.push(c),
+        MergeResult::Two(a, b) => {
+            children.push(a);
+            children.push(b);
+        }
+    }
+
+    if children.len() <= MAX_ITEMS {
+        Arc::make_mut(&mut left).recompute_summary();
+        MergeResult::One(left)
+    } else {
+        let mid = children.len() / 2;
+        let right_children = children.split_off(mid);
+        Arc::make_mut(&mut left).recompute_summary();
+        MergeResult::Two(left, Node::internal(h, right_children))
+    }
+}
+
+/// Attaches `left` (height `lh`) onto the left spine of `right` (height `rh > lh`).
+fn push_left(left: Arc<Node>, mut right: Arc<Node>) -> MergeResult {
+    let lh = left.height();
+    let rh = right.height();
+    debug_assert!(rh > lh);
+
+    let child_merge = {
+        let Node::Internal { children, .. } = Arc::make_mut(&mut right) else {
+            unreachable!();
+        };
+        let first = children.remove(0);
+        if rh == lh + 1 {
+            merge_same_height(left, first)
+        } else {
+            push_left(left, first)
+        }
+    };
+
+    let Node::Internal {
+        height, children, ..
+    } = Arc::make_mut(&mut right)
+    else {
+        unreachable!();
+    };
+    let h = *height;
+    match child_merge {
+        MergeResult::One(c) => children.insert(0, c),
+        MergeResult::Two(a, b) => {
+            children.insert(0, b);
+            children.insert(0, a);
+        }
+    }
+
+    if children.len() <= MAX_ITEMS {
+        Arc::make_mut(&mut right).recompute_summary();
+        MergeResult::One(right)
+    } else {
+        let mid = children.len() / 2;
+        let right_children = children.split_off(mid);
+        Arc::make_mut(&mut right).recompute_summary();
+        MergeResult::Two(right, Node::internal(h, right_children))
+    }
+}
+
+/// Partitions `vec` into balanced chunks where every chunk has `MIN_ITEMS..=MAX_ITEMS` items
+/// (unless `vec.len() <= MAX_ITEMS`, in which case a single chunk is returned).
+fn chunk_balanced<T>(mut vec: Vec<T>) -> Vec<Vec<T>> {
+    let n = vec.len();
+    if n <= MAX_ITEMS {
+        return vec![vec];
+    }
+    // Target ~24 items per node (right in the middle of MIN_ITEMS=8 and MAX_ITEMS=32)
+    // so both inserts and deletes have room before splitting/merging.
+    let target = 24usize;
+    let num_chunks = n.div_ceil(target).max(2);
+    let base = n / num_chunks;
+    let extra = n % num_chunks;
+    let mut out = Vec::with_capacity(num_chunks);
+    let mut iter = vec.drain(..);
+    for i in 0..num_chunks {
+        let sz = base + usize::from(i < extra);
+        out.push(iter.by_ref().take(sz).collect());
+    }
+    out
+}
+
+fn verify_node(node: &Node, is_root: bool) -> (u8, BlockSummary) {
+    match node {
+        Node::Leaf { summary, items } => {
+            assert!(items.len() <= MAX_ITEMS, "leaf overflow: {}", items.len());
+            if !is_root {
+                assert!(
+                    items.len() >= MIN_ITEMS,
+                    "non-root leaf underflow: {}",
+                    items.len()
+                );
+            }
+            let exact = BlockSummary::sum_blocks(items);
+            assert_eq!(summary.block_count, exact.block_count);
+            assert_eq!(summary.total_words, exact.total_words);
+            assert_eq!(summary.non_empty_blocks, exact.non_empty_blocks);
+            assert_eq!(summary.unmeasured_count, exact.unmeasured_count);
+            assert!(
+                (summary.total_height_px - exact.total_height_px).abs() < 1e-4,
+                "leaf height summary drift: {} vs {}",
+                summary.total_height_px,
+                exact.total_height_px
+            );
+            (0, *summary)
+        }
+        Node::Internal {
+            height,
+            summary,
+            child_summaries,
+            children,
+        } => {
+            assert!(*height >= 1, "internal node must have height >= 1");
+            assert_eq!(children.len(), child_summaries.len());
+            assert!(
+                children.len() <= MAX_ITEMS,
+                "internal overflow: {}",
+                children.len()
+            );
+            if !is_root {
+                assert!(
+                    children.len() >= MIN_ITEMS,
+                    "non-root internal underflow: {}",
+                    children.len()
+                );
+            } else {
+                assert!(
+                    children.len() >= 2,
+                    "root internal node must have at least 2 children, got {}",
+                    children.len()
+                );
+            }
+            let mut exact = BlockSummary::default();
+            for (c, cs) in children.iter().zip(child_summaries.iter()) {
+                let (ch, c_sum) = verify_node(c, false);
+                assert_eq!(
+                    ch + 1,
+                    *height,
+                    "unbalanced child height {ch} under parent height {height}"
+                );
+                assert_eq!(cs.block_count, c_sum.block_count);
+                assert_eq!(cs.total_words, c_sum.total_words);
+                assert_eq!(cs.non_empty_blocks, c_sum.non_empty_blocks);
+                assert_eq!(cs.unmeasured_count, c_sum.unmeasured_count);
+                assert!((cs.total_height_px - c_sum.total_height_px).abs() < 1e-4);
+                exact.add_assign(c_sum);
+            }
+            assert_eq!(summary.block_count, exact.block_count);
+            assert_eq!(summary.total_words, exact.total_words);
+            assert_eq!(summary.non_empty_blocks, exact.non_empty_blocks);
+            assert_eq!(summary.unmeasured_count, exact.unmeasured_count);
+            assert!(
+                (summary.total_height_px - exact.total_height_px).abs() < 1e-3,
+                "internal height summary drift: {} vs {}",
+                summary.total_height_px,
+                exact.total_height_px
+            );
+            (*height, *summary)
+        }
+    }
+}

@@ -1,21 +1,26 @@
-//! Core document buffer, incremental Markdown parser, live preview projection,
-//! managed bibliography rewriter, and Emacs keybinding engine.
+//! Core two-level persistent rope document buffer (`BlockSumTree` of typed Notion-style
+//! blocks with inner `ropey::Rope` text), inline Markdown parser, live preview projection,
+//! managed bibliography rewriter, native `.folio` JSON persistence, and Emacs engine.
 
 pub mod document;
 pub mod emacs;
 pub mod markdown;
+pub mod sum_tree;
 
 pub use document::{
-    BlockHeightTree, BlockSpan, DocumentBuffer, DocumentSnapshot, EditOutcome, HeightState,
+    Block, BlockData, BlockType, DocPos, DocumentBuffer, DocumentSnapshot, EditOutcome,
+    FOLIO_FILE_VERSION, FolioBlockRecord, FolioDocumentFile, HeightState, parse_markdown_to_blocks,
 };
 pub use emacs::{
     CommandEffect, EditorCommand, EditorSession, ISearchState, Key, KeyOutcome, KeyPrefix,
     KeyStroke, KeymapDispatcher, KeymapMode, KillRing, KillRingMatch, Modifiers,
+    step_char_backward, step_char_forward, step_word_backward, step_word_forward, word_range_at,
 };
 pub use markdown::{
     BIBLIOGRAPHY_END, BIBLIOGRAPHY_START, BlockKind, CitationOccurrence, CitationToken,
     CitationTrigger, DisplayProjection, HeadingEntry, InlineKind, InlineObject, InlineSpan,
     ParsedBlock, RunStyle, StyledRun, TableAlign, detect_active_citation_trigger,
-    extract_document_citations, extract_headings, parse_block, project_block,
+    extract_document_citations, extract_headings, parse_block, project_block, project_block_data,
     upsert_managed_bibliography,
 };
+pub use sum_tree::{BlockRangeIter, BlockSumTree, BlockSummary};

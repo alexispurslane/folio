@@ -1,4 +1,4 @@
-use folio_core::{DocumentBuffer, EditorSession};
+use folio_core::{BlockType, DocPos, DocumentBuffer, EditorSession};
 use folio_typo::{
     FontLibrary, GlyphAtlas, MathLayoutEngine, ParagraphLayoutEngine, RasterMode, TypographyConfig,
 };
@@ -23,7 +23,7 @@ fn builds_visible_viewport_frame_on_200000_word_document_without_shaping_offscre
 
     let mut doc = DocumentBuffer::from_markdown(&huge);
     let mut session = EditorSession::new();
-    session.cursor = doc.blocks()[1250].byte_range.start + 12;
+    session.cursor = DocPos::new(1250, 12);
 
     let fonts = FontLibrary::load_default();
     let math_data = fonts.math_font_data.clone();
@@ -46,6 +46,8 @@ fn builds_visible_viewport_frame_on_200000_word_document_without_shaping_offscre
         typewriter_scroll: true,
         ime_preedit: None,
         show_caret: true,
+        drop_indicator_y: None,
+        dragging_block: None,
     };
 
     let t0 = Instant::now();
@@ -105,6 +107,8 @@ fn renders_gfm_tables_display_math_rules_citations_and_lcd_subpixel_quads() {
         typewriter_scroll: false,
         ime_preedit: Some("é".into()),
         show_caret: true,
+        drop_indicator_y: Some(120.0),
+        dragging_block: None,
     };
 
     let frame = build_document_frame(
@@ -117,14 +121,89 @@ fn renders_gfm_tables_display_math_rules_citations_and_lcd_subpixel_quads() {
         |_| Some("(Bringhurst 2004)".into()),
     );
 
-    // Expect LCD subpixel glyphs (`kind == 2`) and solid rects (`kind == 0`) for table borders,
-    // math fraction bar, caret, and IME underline.
+    // Expect LCD subpixel glyphs (`kind == 2`), visible block rects, and solid rects (`kind == 0`)
+    // for table borders, math fraction bar, drop indicator, caret, and IME underline.
+    assert!(!frame.block_rects.is_empty(), "expected visible block rects for hover controls");
+    assert_eq!(frame.block_rects[0].block_type, BlockType::Heading1);
     assert!(frame.quads.iter().any(|q| q.kind == 2), "expected LCD subpixel glyph quads");
     assert!(
-        frame.rect_count >= 5,
-        "expected paper + math rule + table borders + caret + IME underline, got {}",
+        frame.rect_count >= 7,
+        "expected paper + math rule + table borders + drop indicator + caret + IME underline, got {}",
         frame.rect_count
     );
     assert!(DOCUMENT_SHADER_WGSL.contains("srgb_to_linear") && DOCUMENT_SHADER_WGSL.contains("fs_main"));
     atlas.check_invariants();
+}
+
+#[test]
+fn selection_highlight_expands_continuously_through_spaces_and_across_blocks() {
+    let mut doc = DocumentBuffer::from_markdown("alpha   beta\n\ngamma delta");
+    let mut session = EditorSession::new();
+    let fonts = FontLibrary::load_default();
+    let mut layout = ParagraphLayoutEngine::new(fonts);
+    let mut atlas = GlyphAtlas::new(1024, 1024);
+
+    let params = DocumentFrameParams {
+        viewport_width: 900.0,
+        viewport_height: 600.0,
+        scroll_y: 0.0,
+        scale_factor: 1.0,
+        theme: PaperTheme::PaperLight,
+        typo: TypographyConfig::default(),
+        raster_mode: RasterMode::Grayscale,
+        focus_dimming: FocusDimmingMode::Off,
+        typewriter_scroll: false,
+        ime_preedit: None,
+        show_caret: true,
+        drop_indicator_y: None,
+        dragging_block: None,
+    };
+
+    let palette = PaperTheme::PaperLight.palette();
+
+    // Selecting ONLY the internal spaces between "alpha" and "beta" must emit a visible selection quad.
+    session.mark = Some(DocPos::new(0, 5));
+    session.cursor = DocPos::new(0, 8);
+    let frame_spaces = build_document_frame(
+        &mut doc,
+        &session,
+        &mut layout,
+        None,
+        &mut atlas,
+        &params,
+        |_| None,
+    );
+    let space_sel_w: f32 = frame_spaces
+        .quads
+        .iter()
+        .filter(|q| q.kind == 0 && q.fg_color == palette.selection)
+        .map(|q| q.pos_size[2])
+        .sum();
+    assert!(
+        space_sel_w > 5.0,
+        "selecting internal spaces must emit positive-width selection highlight, got {space_sel_w}"
+    );
+
+    // Extending selection across blocks must emit highlights on BOTH blocks.
+    session.mark = Some(DocPos::new(0, 0));
+    session.cursor = DocPos::new(1, 5);
+    let frame_multi = build_document_frame(
+        &mut doc,
+        &session,
+        &mut layout,
+        None,
+        &mut atlas,
+        &params,
+        |_| None,
+    );
+    let sel_quads: Vec<_> = frame_multi
+        .quads
+        .iter()
+        .filter(|q| q.kind == 0 && q.fg_color == palette.selection)
+        .collect();
+    assert!(
+        sel_quads.len() >= 2,
+        "cross-block selection must emit highlight quads in both blocks, got {}",
+        sel_quads.len()
+    );
 }

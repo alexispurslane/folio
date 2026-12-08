@@ -4,8 +4,7 @@
 use crate::fonts::FontLibrary;
 use crate::layout::{ParagraphLayoutEngine, TypographyConfig};
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
-use folio_core::{DocumentSnapshot, parse_block, project_block};
-use std::borrow::Cow;
+use folio_core::{DocumentSnapshot, project_block_data};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -43,19 +42,14 @@ impl HeightConvergenceWorker {
                     }
 
                     let (snapshot, config) = job;
-                    for (block_idx, block) in snapshot.blocks.iter().enumerate() {
+                    let mut next_idx = 0usize;
+                    while let Some(block_idx) = snapshot.next_unmeasured_from(next_idx) {
                         // Abort early if a newer snapshot arrived while shaping off-screen blocks.
                         if !job_rx.is_empty() {
                             break;
                         }
-                        if block.height_state.is_measured() {
-                            continue;
-                        }
-
-                        let slice: Cow<'_, str> =
-                            Cow::from(snapshot.rope.byte_slice(block.byte_range.clone()));
-                        let parsed = parse_block(&slice);
-                        let proj = project_block(&slice, &parsed, None, |_| None);
+                        let block = snapshot.block(block_idx);
+                        let proj = project_block_data(&block.data, None, |_| None);
                         let laid = engine.layout_projection(&proj, &config);
 
                         let msg = MeasuredBlockHeight {
@@ -67,6 +61,7 @@ impl HeightConvergenceWorker {
                         if result_tx.send(msg).is_err() {
                             return;
                         }
+                        next_idx = block_idx + 1;
                     }
                 }
             })

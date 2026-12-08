@@ -4,7 +4,7 @@
 //! Document Citations & windowed All Bookmarks drawers, and Emacs kill-ring search.
 
 use crate::doc_widget::{DocumentSignal, DocumentWidget, LiveTabModel, SharedRenderServices};
-use crate::render_list::FocusDimmingMode;
+use crate::render_list::{FocusDimmingMode, VisibleBlockRect};
 use crate::theme::PaperTheme;
 use crate::wgpu_doc::SharedGlyphAtlas;
 use crate::workspace::{DocId, DropZone, PaneId, PaneNode, SplitAxis, TabId, WorkspaceLayout};
@@ -16,13 +16,15 @@ use folio_cite::{
     fetch_url_metadata, format_document_citations,
 };
 use folio_core::{
-    CitationOccurrence, CitationTrigger, DocumentBuffer, EditorCommand, HeadingEntry, KeyPrefix,
-    KeymapMode, extract_document_citations, extract_headings, upsert_managed_bibliography,
+    BlockType, CitationOccurrence, CitationTrigger, CommandEffect, DocPos, DocumentBuffer,
+    EditorCommand, HeadingEntry, KeyPrefix, KeymapMode, extract_document_citations,
+    extract_headings, upsert_managed_bibliography,
 };
 use folio_typo::{
     AlignmentMode, ArticleFont, FontLibrary, HeightConvergenceWorker, MathLayoutEngine,
     ParagraphLayoutEngine, RasterMode, Rect, TypographyConfig,
 };
+use iced::clipboard;
 use iced::widget::{
     Id, button, column, container, mouse_area, opaque, operation, pick_list, pin, row, rule,
     scrollable, space, stack, svg, text, text_input,
@@ -44,6 +46,9 @@ const BOOKMARKS_PAGE_SIZE: usize = 25;
 
 /// Crisp 24x24 single-stroke gear icon (Lucide geometry) for the tab-bar settings button.
 const GEAR_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>"#;
+
+/// Crisp 16x16 six-dot drag gripper icon for Notion-style block reordering.
+const GRIP_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><circle cx="5.5" cy="3.5" r="1.35"/><circle cx="10.5" cy="3.5" r="1.35"/><circle cx="5.5" cy="8" r="1.35"/><circle cx="10.5" cy="8" r="1.35"/><circle cx="5.5" cy="12.5" r="1.35"/><circle cx="10.5" cy="12.5" r="1.35"/></svg>"#;
 
 /// Launches the Folio native desktop application.
 pub fn run() -> iced::Result {
@@ -103,6 +108,46 @@ struct AutocompleteState {
 struct KillRingPickerState {
     pane_id: PaneId,
     query: String,
+}
+
+/// Active Notion-style left-gripper drag state for block reordering.
+#[derive(Debug, Clone)]
+struct BlockDragState {
+    pane_id: PaneId,
+    from_block: usize,
+    anchor_x: f32,
+    anchor_y: f32,
+    start_window_y: Option<f32>,
+    moved: bool,
+    drop_idx: usize,
+    drop_indicator_y: Option<f32>,
+}
+
+/// Floating block-type inserter popover opened from the hover `+` bar below a block.
+#[derive(Debug, Clone)]
+struct InsertPickerState {
+    pane_id: PaneId,
+    after_block: usize,
+    x: f32,
+    y: f32,
+}
+
+/// Floating block action menu opened by clicking (without dragging) a block's left gripper.
+#[derive(Debug, Clone)]
+struct BlockMenuState {
+    pane_id: PaneId,
+    block_idx: usize,
+    x: f32,
+    y: f32,
+}
+
+/// Floating right-click editor context menu.
+#[derive(Debug, Clone)]
+struct ContextMenuState {
+    pane_id: PaneId,
+    x: f32,
+    y: f32,
+    has_selection: bool,
 }
 
 /// Inline metadata editor state inside the Document Citations drawer.
@@ -202,6 +247,7 @@ pub enum Message {
     // File & export actions
     OpenFileDialog,
     SaveActiveDocument,
+    ExportMarkdown,
     ExportBibtex,
     ExportCslJson,
     ExportHayagrivaYaml,
@@ -227,10 +273,30 @@ pub enum Message {
     ToggleSettings,
     CloseSettings,
     DismissOverlay,
-    JumpToByte(usize),
+    JumpToBlock(usize),
     BookmarksQueryChanged(String),
     BookmarksPageStep(isize),
     CiteBookmarkKey(String),
+
+    // Notion-style hover block inserter, left drag gripper, and block action menu
+    OpenInsertPicker(PaneId, usize, f32, f32),
+    InsertBlockType(PaneId, usize, BlockType),
+    BlockGripperPress(PaneId, usize, f32, f32),
+    BlockDragMove(f32),
+    BlockDragRelease,
+    BlockMenuConvert(PaneId, usize, BlockType),
+    BlockMenuDuplicate(PaneId, usize),
+    BlockMenuDelete(PaneId, usize),
+
+    // Floating right-click context menu
+    ContextCut,
+    ContextCopy,
+    ContextPaste,
+    ContextPasteReady(Option<String>),
+    ContextSelectAll,
+    ContextUndo,
+    ContextRedo,
+    ContextInsertCitation,
 
     // Autocomplete & enrichment
     AcceptAutocompleteIndex(usize),
@@ -287,6 +353,11 @@ pub struct FolioApp {
     words_typed_today: u64,
     dragging_tab: Option<DraggedTab>,
     hovered_drop: Option<(PaneId, DropZone)>,
+    hovered_block: Option<(PaneId, VisibleBlockRect)>,
+    block_drag: Option<BlockDragState>,
+    insert_picker: Option<InsertPickerState>,
+    block_menu: Option<BlockMenuState>,
+    context_menu: Option<ContextMenuState>,
     autocomplete: Option<AutocompleteState>,
     kill_ring_picker: Option<KillRingPickerState>,
     editing_citation: Option<CitationEditorState>,
@@ -365,17 +436,17 @@ impl FolioApp {
                 let title = path
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .unwrap_or("Untitled.md")
+                    .unwrap_or("Untitled.folio")
                     .to_owned();
                 let id = DocId(next_doc_id);
                 next_doc_id += 1;
-                (id, title, DocumentBuffer::from_markdown(&text), Some(path.clone()))
+                (id, title, load_document_from_text(Some(path), &text), Some(path.clone()))
             } else {
                 let id = DocId(next_doc_id);
                 next_doc_id += 1;
                 (
                     id,
-                    "Welcome.md".to_owned(),
+                    "Welcome.folio".to_owned(),
                     DocumentBuffer::from_markdown(&default_welcome_markdown()),
                     None,
                 )
@@ -387,7 +458,7 @@ impl FolioApp {
             .expect("initial tab")
             .tab_id;
         let first_words = first_buf.total_words();
-        let first_paragraphs = count_paragraphs(&first_buf);
+        let first_paragraphs = first_buf.non_empty_block_count();
         let first_headings = extract_headings(&first_buf);
         let first_cites = extract_document_citations(&first_buf);
         let first_arc = Arc::new(Mutex::new(first_buf));
@@ -446,6 +517,11 @@ impl FolioApp {
             words_typed_today,
             dragging_tab: None,
             hovered_drop: None,
+            hovered_block: None,
+            block_drag: None,
+            insert_picker: None,
+            block_menu: None,
+            context_menu: None,
             autocomplete: None,
             kill_ring_picker: None,
             editing_citation: None,
@@ -492,8 +568,27 @@ impl FolioApp {
             }));
         }
 
-        // Dismiss modal popovers or autocomplete cleanly on Escape.
-        if self.settings_open || self.kill_ring_picker.is_some() || self.autocomplete.is_some() {
+        // Track window pointer movement and release while reordering a block via its left gripper.
+        if self.block_drag.is_some() {
+            subs.push(event::listen_with(|ev, _status, _id| match ev {
+                Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                    Some(Message::BlockDragMove(position.y))
+                }
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                    Some(Message::BlockDragRelease)
+                }
+                _ => None,
+            }));
+        }
+
+        // Dismiss modal popovers, menus, or autocomplete cleanly on Escape.
+        if self.settings_open
+            || self.kill_ring_picker.is_some()
+            || self.autocomplete.is_some()
+            || self.insert_picker.is_some()
+            || self.block_menu.is_some()
+            || self.context_menu.is_some()
+        {
             subs.push(event::listen_with(|ev, _status, _id| match ev {
                 Event::Keyboard(keyboard::Event::KeyPressed {
                     key: keyboard::Key::Named(keyboard::key::Named::Escape),
@@ -542,6 +637,8 @@ impl FolioApp {
 
             Message::SelectTab(pane_id, idx) => {
                 self.workspace.select_tab(pane_id, idx);
+                self.dismiss_pane_popups();
+                self.hovered_block = None;
                 self.autocomplete = None;
                 self.sync_active_inline_labels();
                 Task::none()
@@ -551,6 +648,8 @@ impl FolioApp {
                 if let Some(removed) = self.workspace.close_tab(pane_id, idx) {
                     self.tab_models.remove(&removed.tab_id);
                 }
+                self.dismiss_pane_popups();
+                self.hovered_block = None;
                 self.autocomplete = None;
                 Task::none()
             }
@@ -592,7 +691,7 @@ impl FolioApp {
             Message::OpenFileDialog => {
                 self.settings_open = false;
                 if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Markdown", &["md", "markdown", "txt"])
+                    .add_filter("Folio & Markdown", &["folio", "md", "markdown", "txt"])
                     .pick_file()
                 {
                     let pane = self.workspace.focused_pane;
@@ -604,6 +703,15 @@ impl FolioApp {
             Message::SaveActiveDocument => {
                 self.settings_open = false;
                 self.save_active_document();
+                Task::none()
+            }
+
+            Message::ExportMarkdown => {
+                self.settings_open = false;
+                self.export_active(ExportFormat {
+                    label: "Markdown",
+                    ext: "md",
+                });
                 Task::none()
             }
 
@@ -734,7 +842,12 @@ impl FolioApp {
             }
 
             Message::DismissOverlay => {
-                if self.kill_ring_picker.is_some() {
+                if self.context_menu.take().is_some()
+                    || self.insert_picker.take().is_some()
+                    || self.block_menu.take().is_some()
+                {
+                    self.editor_has_focus = true;
+                } else if self.kill_ring_picker.is_some() {
                     self.kill_ring_picker = None;
                     self.editor_has_focus = true;
                 } else if self.settings_open {
@@ -780,18 +893,298 @@ impl FolioApp {
                 Task::none()
             }
 
-            Message::JumpToByte(byte_offset) => {
+            Message::JumpToBlock(block_idx) => {
                 self.editor_has_focus = true;
+                self.dismiss_pane_popups();
                 if let Some(tab_arc) = self.active_tab_model()
                     && let Ok(mut tab) = tab_arc.lock()
                 {
                     let doc_arc = Arc::clone(&tab.doc);
                     if let Ok(doc) = doc_arc.lock() {
-                        let clamped = byte_offset.min(doc.len_bytes());
-                        tab.session.cursor = clamped;
-                        tab.session.mark = None;
-                        let block_idx = doc.block_at_byte(clamped);
-                        tab.scroll_y = (doc.block_y_offset(block_idx) - 96.0).max(0.0);
+                        let clamped_block = block_idx.min(doc.block_count().saturating_sub(1));
+                        tab.session.cursor = DocPos::new(clamped_block, 0);
+                        tab.session.clear_selection();
+                        tab.scroll_y = (doc.block_y_offset(clamped_block) - 96.0).max(0.0);
+                    }
+                }
+                Task::none()
+            }
+
+            Message::OpenInsertPicker(pane_id, after_block, x, y) => {
+                self.workspace.focused_pane = pane_id;
+                self.block_menu = None;
+                self.context_menu = None;
+                self.autocomplete = None;
+                self.insert_picker = Some(InsertPickerState {
+                    pane_id,
+                    after_block,
+                    x,
+                    y,
+                });
+                Task::none()
+            }
+
+            Message::InsertBlockType(pane_id, after_block, block_type) => {
+                self.insert_picker = None;
+                self.editor_has_focus = true;
+                if let Some(tab_entry) = self.workspace.active_tab_of(pane_id).cloned()
+                    && let Some(tab_arc) = self.tab_models.get(&tab_entry.tab_id).cloned()
+                {
+                    if let Ok(mut tab) = tab_arc.lock() {
+                        let doc_arc = Arc::clone(&tab.doc);
+                        if let Ok(mut doc) = doc_arc.lock() {
+                            let prev_block = tab.session.cursor.block;
+                            if prev_block < doc.block_count() {
+                                doc.commit_transient_edit(prev_block);
+                            }
+                            let cur = tab.session.cursor;
+                            let out = doc.insert_block(
+                                after_block + 1,
+                                block_type.default_data(),
+                                cur,
+                            );
+                            tab.session.cursor = out.new_cursor;
+                            tab.session.clear_selection();
+                            tab.scroll_caret_into_view(&doc);
+                        }
+                    }
+                    self.mark_document_dirty(tab_entry.doc_id);
+                    self.refresh_document_citations(tab_entry.doc_id, false);
+                }
+                Task::none()
+            }
+
+            Message::BlockGripperPress(pane_id, block_idx, anchor_x, anchor_y) => {
+                self.workspace.focused_pane = pane_id;
+                self.insert_picker = None;
+                self.block_menu = None;
+                self.context_menu = None;
+                self.autocomplete = None;
+                self.block_drag = Some(BlockDragState {
+                    pane_id,
+                    from_block: block_idx,
+                    anchor_x,
+                    anchor_y,
+                    start_window_y: None,
+                    moved: false,
+                    drop_idx: block_idx,
+                    drop_indicator_y: None,
+                });
+                Task::none()
+            }
+
+            Message::BlockDragMove(window_y) => {
+                if let Some(ref mut drag) = self.block_drag {
+                    let start_wy = *drag.start_window_y.get_or_insert(window_y);
+                    if (window_y - start_wy).abs() > 5.0 {
+                        drag.moved = true;
+                    }
+                    if drag.moved
+                        && let Some(tab_entry) = self.workspace.active_tab_of(drag.pane_id)
+                        && let Some(tab_arc) = self.tab_models.get(&tab_entry.tab_id)
+                        && let Ok(tab) = tab_arc.lock()
+                    {
+                        let local_y = window_y - tab.canvas_origin_y;
+                        let total_blocks = tab
+                            .doc
+                            .lock()
+                            .map(|d| d.block_count())
+                            .unwrap_or(1);
+                        let (drop_idx, drop_y) =
+                            tab.compute_block_drop_target(local_y, total_blocks);
+                        drag.drop_idx = drop_idx;
+                        drag.drop_indicator_y = Some(drop_y);
+                    }
+                }
+                Task::none()
+            }
+
+            Message::BlockDragRelease => {
+                if let Some(drag) = self.block_drag.take() {
+                    if !drag.moved {
+                        // Simple click on the gripper opens the Block Action Menu (Turn into / Duplicate / Delete).
+                        self.block_menu = Some(BlockMenuState {
+                            pane_id: drag.pane_id,
+                            block_idx: drag.from_block,
+                            x: drag.anchor_x,
+                            y: drag.anchor_y,
+                        });
+                    } else if let Some(tab_entry) =
+                        self.workspace.active_tab_of(drag.pane_id).cloned()
+                        && let Some(tab_arc) = self.tab_models.get(&tab_entry.tab_id).cloned()
+                    {
+                        let mut moved_any = false;
+                        if let Ok(mut tab) = tab_arc.lock() {
+                            let doc_arc = Arc::clone(&tab.doc);
+                            if let Ok(mut doc) = doc_arc.lock() {
+                                let from = drag.from_block;
+                                let gap = drag.drop_idx;
+                                if gap != from && gap != from + 1 {
+                                    let target = if gap > from + 1 { gap - 1 } else { gap };
+                                    let cur = tab.session.cursor;
+                                    let out = doc.move_block(from, target, cur);
+                                    tab.session.cursor = out.new_cursor;
+                                    tab.session.clear_selection();
+                                    moved_any = true;
+                                }
+                            }
+                        }
+                        self.hovered_block = None;
+                        if moved_any {
+                            self.mark_document_dirty(tab_entry.doc_id);
+                            self.refresh_document_citations(tab_entry.doc_id, false);
+                        }
+                        self.editor_has_focus = true;
+                    }
+                }
+                Task::none()
+            }
+
+            Message::BlockMenuConvert(pane_id, block_idx, target_type) => {
+                self.block_menu = None;
+                self.editor_has_focus = true;
+                if let Some(tab_entry) = self.workspace.active_tab_of(pane_id).cloned()
+                    && let Some(tab_arc) = self.tab_models.get(&tab_entry.tab_id).cloned()
+                {
+                    if let Ok(mut tab) = tab_arc.lock() {
+                        let doc_arc = Arc::clone(&tab.doc);
+                        if let Ok(mut doc) = doc_arc.lock() {
+                            let cur = tab.session.cursor;
+                            let out = doc.convert_block_type(block_idx, target_type, cur);
+                            tab.session.cursor = out.new_cursor;
+                            tab.session.clear_selection();
+                        }
+                    }
+                    self.mark_document_dirty(tab_entry.doc_id);
+                    self.refresh_document_citations(tab_entry.doc_id, false);
+                }
+                Task::none()
+            }
+
+            Message::BlockMenuDuplicate(pane_id, block_idx) => {
+                self.block_menu = None;
+                self.editor_has_focus = true;
+                if let Some(tab_entry) = self.workspace.active_tab_of(pane_id).cloned()
+                    && let Some(tab_arc) = self.tab_models.get(&tab_entry.tab_id).cloned()
+                {
+                    if let Ok(mut tab) = tab_arc.lock() {
+                        let doc_arc = Arc::clone(&tab.doc);
+                        if let Ok(mut doc) = doc_arc.lock() {
+                            let cur = tab.session.cursor;
+                            let out = doc.duplicate_block(block_idx, cur);
+                            tab.session.cursor = out.new_cursor;
+                            tab.session.clear_selection();
+                        }
+                    }
+                    self.mark_document_dirty(tab_entry.doc_id);
+                    self.refresh_document_citations(tab_entry.doc_id, false);
+                }
+                Task::none()
+            }
+
+            Message::BlockMenuDelete(pane_id, block_idx) => {
+                self.block_menu = None;
+                self.hovered_block = None;
+                self.editor_has_focus = true;
+                if let Some(tab_entry) = self.workspace.active_tab_of(pane_id).cloned()
+                    && let Some(tab_arc) = self.tab_models.get(&tab_entry.tab_id).cloned()
+                {
+                    if let Ok(mut tab) = tab_arc.lock() {
+                        let doc_arc = Arc::clone(&tab.doc);
+                        if let Ok(mut doc) = doc_arc.lock() {
+                            let cur = tab.session.cursor;
+                            let out = doc.delete_block(block_idx, cur);
+                            tab.session.cursor = out.new_cursor;
+                            tab.session.clear_selection();
+                        }
+                    }
+                    self.mark_document_dirty(tab_entry.doc_id);
+                    self.refresh_document_citations(tab_entry.doc_id, false);
+                }
+                Task::none()
+            }
+
+            Message::ContextCut => self.run_context_command(EditorCommand::KillRegion, true),
+            Message::ContextCopy => self.run_context_command(EditorCommand::CopyRegion, false),
+            Message::ContextPaste => {
+                self.context_menu = None;
+                self.editor_has_focus = true;
+                clipboard::read().map(Message::ContextPasteReady)
+            }
+            Message::ContextPasteReady(clip) => {
+                let pane = self.workspace.focused_pane;
+                if let Some(tab_entry) = self.workspace.active_tab_of(pane).cloned()
+                    && let Some(tab_arc) = self.tab_models.get(&tab_entry.tab_id).cloned()
+                {
+                    let mut pasted = false;
+                    if let Ok(mut tab) = tab_arc.lock() {
+                        let doc_arc = Arc::clone(&tab.doc);
+                        if let Ok(mut doc) = doc_arc.lock() {
+                            if let Some(text) = clip.filter(|s| !s.is_empty()) {
+                                if tab.session.kill_ring.current() != Some(text.as_str()) {
+                                    tab.session.kill_ring.push(text, false, false);
+                                }
+                                let _ = tab.session.execute(&mut doc, EditorCommand::Yank);
+                                tab.scroll_caret_into_view(&doc);
+                                pasted = true;
+                            } else if tab.session.kill_ring.current().is_some() {
+                                let _ = tab.session.execute(&mut doc, EditorCommand::Yank);
+                                tab.scroll_caret_into_view(&doc);
+                                pasted = true;
+                            }
+                        }
+                    }
+                    if pasted {
+                        self.mark_document_dirty(tab_entry.doc_id);
+                        self.refresh_document_citations(tab_entry.doc_id, false);
+                    }
+                }
+                Task::none()
+            }
+            Message::ContextSelectAll => {
+                self.run_context_command(EditorCommand::MarkWholeBuffer, false)
+            }
+            Message::ContextUndo => self.run_context_command(EditorCommand::Undo, true),
+            Message::ContextRedo => self.run_context_command(EditorCommand::Redo, true),
+            Message::ContextInsertCitation => {
+                self.context_menu = None;
+                self.editor_has_focus = true;
+                let pane = self.workspace.focused_pane;
+                if let Some(tab_entry) = self.workspace.active_tab_of(pane).cloned()
+                    && let Some(tab_arc) = self.tab_models.get(&tab_entry.tab_id).cloned()
+                {
+                    let mut trigger_out = None;
+                    let mut caret_rect = Rect {
+                        x: 120.0,
+                        y: 120.0,
+                        width: 2.0,
+                        height: 24.0,
+                    };
+                    if let Ok(mut tab) = tab_arc.lock() {
+                        let doc_arc = Arc::clone(&tab.doc);
+                        if let Ok(mut doc) = doc_arc.lock() {
+                            tab.session.insert_text(&mut doc, "[@");
+                            let pos = doc.clamp_pos(tab.session.cursor);
+                            let text = doc.block_text(pos.block);
+                            if let Some(mut trig) =
+                                folio_core::detect_active_citation_trigger(&text, pos.offset)
+                            {
+                                trig.block_idx = pos.block;
+                                trigger_out = Some(trig);
+                            }
+                            caret_rect = tab.last_caret_rect;
+                        }
+                    }
+                    self.mark_document_dirty(tab_entry.doc_id);
+                    if let Some(trig) = trigger_out {
+                        let hits = self.search_index.load().search(&trig.query, 6);
+                        self.autocomplete = Some(AutocompleteState {
+                            pane_id: pane,
+                            trigger: trig,
+                            caret_rect,
+                            hits,
+                            selected: 0,
+                        });
                     }
                 }
                 Task::none()
@@ -957,11 +1350,53 @@ impl FolioApp {
         }
     }
 
+    fn dismiss_pane_popups(&mut self) {
+        self.insert_picker = None;
+        self.block_menu = None;
+        self.context_menu = None;
+        self.block_drag = None;
+    }
+
+    fn run_context_command(&mut self, cmd: EditorCommand, mark_dirty: bool) -> Task<Message> {
+        self.context_menu = None;
+        self.editor_has_focus = true;
+        let pane = self.workspace.focused_pane;
+        let Some(tab_entry) = self.workspace.active_tab_of(pane).cloned() else {
+            return Task::none();
+        };
+        let Some(tab_arc) = self.tab_models.get(&tab_entry.tab_id).cloned() else {
+            return Task::none();
+        };
+        let mut copied_text: Option<String> = None;
+        let mut mutated = false;
+        if let Ok(mut tab) = tab_arc.lock() {
+            let doc_arc = Arc::clone(&tab.doc);
+            if let Ok(mut doc) = doc_arc.lock() {
+                let before_ver = doc.version();
+                if let CommandEffect::CopiedToClipboard(s) = tab.session.execute(&mut doc, cmd) {
+                    copied_text = Some(s);
+                }
+                mutated = doc.version() != before_ver;
+                tab.scroll_caret_into_view(&doc);
+            }
+        }
+        if mark_dirty && mutated {
+            self.mark_document_dirty(tab_entry.doc_id);
+            self.refresh_document_citations(tab_entry.doc_id, false);
+        }
+        if let Some(s) = copied_text {
+            clipboard::write(s)
+        } else {
+            Task::none()
+        }
+    }
+
     fn handle_document_signal(&mut self, sig: DocumentSignal) -> Task<Message> {
         match sig {
             DocumentSignal::Focused { pane_id } => {
                 self.workspace.focused_pane = PaneId(pane_id);
                 self.settings_open = false;
+                self.dismiss_pane_popups();
                 self.editor_has_focus = true;
                 self.sync_active_inline_labels();
                 Task::none()
@@ -969,6 +1404,37 @@ impl FolioApp {
 
             DocumentSignal::Unfocused { .. } => {
                 self.editor_has_focus = false;
+                Task::none()
+            }
+
+            DocumentSignal::HoverChanged { pane_id, hovered } => {
+                if self.block_drag.is_none()
+                    && self.insert_picker.is_none()
+                    && self.block_menu.is_none()
+                    && self.context_menu.is_none()
+                {
+                    self.hovered_block = hovered.map(|rect| (PaneId(pane_id), rect));
+                }
+                Task::none()
+            }
+
+            DocumentSignal::ContextMenuRequested {
+                pane_id,
+                pane_local_x,
+                pane_local_y,
+                has_selection,
+            } => {
+                let pid = PaneId(pane_id);
+                self.workspace.focused_pane = pid;
+                self.insert_picker = None;
+                self.block_menu = None;
+                self.autocomplete = None;
+                self.context_menu = Some(ContextMenuState {
+                    pane_id: pid,
+                    x: pane_local_x,
+                    y: pane_local_y,
+                    has_selection,
+                });
                 Task::none()
             }
 
@@ -1023,7 +1489,10 @@ impl FolioApp {
             }
 
             DocumentSignal::DocumentMutated {
-                doc_id, word_count, ..
+                doc_id,
+                word_count,
+                block_count,
+                ..
             } => {
                 let id = DocId(doc_id);
                 let delta_words = self
@@ -1032,10 +1501,14 @@ impl FolioApp {
                     .map_or(0, |open| word_count.saturating_sub(open.word_count));
                 if let Some(open) = self.documents.get_mut(&id) {
                     open.word_count = word_count;
-                    if let Ok(buf) = open.doc.lock() {
-                        open.paragraph_count = count_paragraphs(&buf);
-                    }
+                    open.paragraph_count = block_count;
                     open.dirty = true;
+                    if let Ok(buf) = open.doc.lock()
+                        && let Some((_, hb)) = self.hovered_block
+                        && hb.block_idx >= buf.block_count()
+                    {
+                        self.hovered_block = None;
+                    }
                 }
                 self.record_typed_words(delta_words as u64);
                 self.workspace.update_doc_meta(id, None, true);
@@ -1051,7 +1524,7 @@ impl FolioApp {
                     }
                     EditorCommand::OpenFile => {
                         if let Some(path) = rfd::FileDialog::new()
-                            .add_filter("Markdown", &["md", "markdown", "txt"])
+                            .add_filter("Folio & Markdown", &["folio", "md", "markdown", "txt"])
                             .pick_file()
                         {
                             self.open_path_in_pane(pid, path);
@@ -1136,12 +1609,14 @@ impl FolioApp {
         if let Ok(mut tab) = tab_arc.lock() {
             let doc_arc = Arc::clone(&tab.doc);
             if let Ok(mut doc) = doc_arc.lock() {
-                let start = ac.trigger.replace_range.start.min(doc.len_bytes());
-                let end = ac.trigger.replace_range.end.min(doc.len_bytes());
+                let b_idx = ac.trigger.block_idx.min(doc.block_count().saturating_sub(1));
+                let b_len = doc.block_text_len(b_idx);
+                let start = DocPos::new(b_idx, ac.trigger.replace_range.start.min(b_len));
+                let end = DocPos::new(b_idx, ac.trigger.replace_range.end.min(b_len));
                 let cursor_before = tab.session.cursor;
-                doc.replace_range(start..end, &replacement, cursor_before);
-                tab.session.cursor = start + replacement.len();
-                tab.session.mark = None;
+                let out = doc.replace_range(start..end, &replacement, cursor_before);
+                tab.session.cursor = out.new_cursor;
+                tab.session.clear_selection();
             }
         }
 
@@ -1217,7 +1692,7 @@ impl FolioApp {
 
         let occs = if let Ok(buf) = open.doc.lock() {
             open.word_count = buf.total_words();
-            open.paragraph_count = count_paragraphs(&buf);
+            open.paragraph_count = buf.non_empty_block_count();
             open.headings = extract_headings(&buf);
             extract_document_citations(&buf)
         } else {
@@ -1296,10 +1771,10 @@ impl FolioApp {
     fn create_untitled_document(&mut self) -> DocId {
         let id = DocId(self.next_doc_id);
         self.next_doc_id += 1;
-        let title = format!("Untitled-{}.md", id.0);
+        let title = format!("Untitled-{}.folio", id.0);
         let buf = DocumentBuffer::from_markdown("# Untitled\n\n");
         let words = buf.total_words();
-        let paragraphs = count_paragraphs(&buf);
+        let paragraphs = buf.non_empty_block_count();
         let headings = extract_headings(&buf);
         self.documents.insert(
             id,
@@ -1327,14 +1802,14 @@ impl FolioApp {
         let title = path
             .file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or("Document.md")
+            .unwrap_or("Document.folio")
             .to_owned();
         let id = DocId(self.next_doc_id);
         self.next_doc_id += 1;
 
-        let mut buf = DocumentBuffer::from_markdown(&contents);
+        let buf = load_document_from_text(Some(&path), &contents);
         let words = buf.total_words();
-        let paragraphs = count_paragraphs(&buf);
+        let paragraphs = buf.non_empty_block_count();
         let headings = extract_headings(&buf);
         let cites = extract_document_citations(&buf);
         self.height_worker.submit(buf.snapshot(), self.typo.clone());
@@ -1410,6 +1885,7 @@ impl FolioApp {
         } else {
             rfd::FileDialog::new()
                 .set_file_name(&open.title)
+                .add_filter("Folio Document", &["folio"])
                 .add_filter("Markdown", &["md"])
                 .save_file()
         };
@@ -1417,13 +1893,27 @@ impl FolioApp {
             return;
         };
 
-        let content = open.doc.lock().map(|b| b.text()).unwrap_or_default();
+        let is_md = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "md" | "markdown" | "txt"));
+        let content = open
+            .doc
+            .lock()
+            .map(|b| {
+                if is_md {
+                    b.to_markdown()
+                } else {
+                    b.to_folio_json().unwrap_or_else(|_| b.to_markdown())
+                }
+            })
+            .unwrap_or_default();
         match fs::write(&path, content) {
             Ok(()) => {
                 let new_title = path
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .unwrap_or("Document.md")
+                    .unwrap_or("Document.folio")
                     .to_owned();
                 open.path = Some(path.clone());
                 open.title = new_title.clone();
@@ -1442,7 +1932,11 @@ impl FolioApp {
         let Some(doc) = self.active_document() else {
             return;
         };
-        let stem = doc.title.trim_end_matches(".md");
+        let stem = doc
+            .title
+            .trim_end_matches(".folio")
+            .trim_end_matches(".markdown")
+            .trim_end_matches(".md");
         let default_name = format!("{stem}.{}", fmt.ext);
         let Some(path) = rfd::FileDialog::new()
             .set_file_name(&default_name)
@@ -1454,6 +1948,12 @@ impl FolioApp {
 
         let doc_citations = self.active_document_citation_records();
         let output = match fmt.ext {
+            "md" => {
+                let Ok(buf) = doc.doc.lock() else {
+                    return;
+                };
+                buf.to_markdown()
+            }
             "bib" => export_bibtex(&doc_citations),
             "json" => export_csl_json(&doc_citations),
             "yaml" => export_hayagriva_yaml(&doc_citations),
@@ -1480,7 +1980,7 @@ impl FolioApp {
                 let new_words = buf.total_words();
                 delta = new_words.saturating_sub(open.word_count);
                 open.word_count = new_words;
-                open.paragraph_count = count_paragraphs(&buf);
+                open.paragraph_count = buf.non_empty_block_count();
             }
         }
         self.record_typed_words(delta as u64);
@@ -1502,7 +2002,7 @@ impl FolioApp {
 
     fn resubmit_active_convergence(&self) {
         if let Some(open) = self.active_document()
-            && let Ok(mut buf) = open.doc.lock()
+            && let Ok(buf) = open.doc.lock()
         {
             self.height_worker.submit(buf.snapshot(), self.typo.clone());
         }
@@ -1660,6 +2160,7 @@ impl FolioApp {
                 action_btn("Open…", Message::OpenFileDialog, p),
                 action_btn("Save", Message::SaveActiveDocument, p),
                 space::horizontal(),
+                quiet_btn("Markdown", false, Message::ExportMarkdown, p),
                 quiet_btn("BibTeX", false, Message::ExportBibtex, p),
                 quiet_btn("CSL-JSON", false, Message::ExportCslJson, p),
                 quiet_btn("YAML", false, Message::ExportHayagrivaYaml, p),
@@ -2020,9 +2521,15 @@ impl FolioApp {
 
         // Document canvas rendered via direct wgpu Primitive.
         let active_entry = tabs.get(active_tab);
-        let canvas: Element<'_, Message> = if let Some(entry) = active_entry
-            && let Some(tab_arc) = self.tab_models.get(&entry.tab_id)
-        {
+        let active_tab_arc = active_entry.and_then(|e| self.tab_models.get(&e.tab_id));
+        let drag_for_pane = self.block_drag.as_ref().filter(|d| d.pane_id == pane_id);
+        let modal_open = self.settings_open
+            || self.kill_ring_picker.is_some()
+            || self.insert_picker.is_some()
+            || self.block_menu.is_some()
+            || self.context_menu.is_some();
+
+        let canvas: Element<'_, Message> = if let Some(tab_arc) = active_tab_arc {
             let ac_open = self
                 .autocomplete
                 .as_ref()
@@ -2030,11 +2537,12 @@ impl FolioApp {
             DocumentWidget {
                 pane_id: pane_id.0,
                 is_focused,
-                accepts_keyboard: is_focused
-                    && self.editor_has_focus
-                    && !self.settings_open
-                    && self.kill_ring_picker.is_none(),
+                accepts_keyboard: is_focused && self.editor_has_focus && !modal_open,
                 autocomplete_open: ac_open,
+                block_drag_active: drag_for_pane
+                    .filter(|d| d.moved)
+                    .map(|d| d.from_block),
+                drop_indicator_y: drag_for_pane.and_then(|d| d.drop_indicator_y),
                 tab: Arc::clone(tab_arc),
                 services: Arc::clone(&self.services),
                 theme: self.theme,
@@ -2054,6 +2562,112 @@ impl FolioApp {
 
         let mut layers = stack![canvas];
 
+        // Notion-style hover chrome: left-margin drag gripper (`⋮⋮`) + bottom `+` block inserter.
+        if !is_dragging
+            && self.block_drag.is_none()
+            && !self.settings_open
+            && self.kill_ring_picker.is_none()
+            && self.context_menu.is_none()
+            && let Some((hp, cached_br)) = self.hovered_block
+            && hp == pane_id
+        {
+            // Refresh geometry from the latest laid-out frame if available so controls never lag.
+            let br = active_tab_arc
+                .and_then(|arc| arc.lock().ok())
+                .and_then(|t| {
+                    t.visible_blocks
+                        .iter()
+                        .copied()
+                        .find(|r| r.block_idx == cached_br.block_idx)
+                })
+                .unwrap_or(cached_br);
+
+            if br.y >= -4.0 && br.height > 4.0 {
+                // 1. Left-margin 6-dot drag gripper (`⋮⋮`): drag to reorder, click for Turn into / Duplicate / Delete.
+                let grip_x = (br.x - 32.0).max(4.0);
+                let grip_y = (br.y + 2.0).max(4.0);
+                let grip_icon = svg(svg::Handle::from_memory(GRIP_SVG))
+                    .width(Length::Fixed(14.0))
+                    .height(Length::Fixed(14.0))
+                    .style(move |_, _| svg::Style {
+                        color: Some(rgba(p.muted_ink)),
+                    });
+                let grip_visual = container(grip_icon)
+                    .width(Length::Fixed(22.0))
+                    .height(Length::Fixed(24.0))
+                    .center_x(Length::Fixed(22.0))
+                    .center_y(Length::Fixed(24.0))
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(rgba(p.chrome_bg))),
+                        border: Border {
+                            color: rgba(p.border),
+                            width: 1.0,
+                            radius: 5.0.into(),
+                        },
+                        ..container::Style::default()
+                    });
+                let grip_btn = mouse_area(grip_visual)
+                    .interaction(mouse::Interaction::Grab)
+                    .on_press(Message::BlockGripperPress(
+                        pane_id,
+                        br.block_idx,
+                        grip_x + 28.0,
+                        grip_y,
+                    ));
+                layers = layers.push(pin(grip_btn).x(grip_x).y(grip_y));
+
+                // 2. Subtle bottom `+` inserter bar sitting cleanly in the gap below the hovered block.
+                let bar_y = (br.y + br.height - 11.0).max(8.0);
+                let picker_x = (br.x + (br.width * 0.5 - 155.0).max(0.0)).max(16.0);
+                let picker_y = bar_y + 20.0;
+                let plus_pill = button(text("+").size(12.0).color(rgba(p.muted_ink)))
+                    .padding([0, 7])
+                    .style(move |_, status| {
+                        let hovered = matches!(
+                            status,
+                            button::Status::Hovered | button::Status::Pressed
+                        );
+                        button::Style {
+                            background: Some(Background::Color(if hovered {
+                                rgba(p.selection)
+                            } else {
+                                rgba(p.paper)
+                            })),
+                            text_color: rgba(if hovered { p.accent } else { p.muted_ink }),
+                            border: Border {
+                                color: rgba(if hovered { p.accent } else { p.border }),
+                                width: 1.0,
+                                radius: 9.0.into(),
+                            },
+                            ..button::Style::default()
+                        }
+                    })
+                    .on_press(Message::OpenInsertPicker(
+                        pane_id,
+                        br.block_idx,
+                        picker_x,
+                        picker_y,
+                    ));
+
+                let mut subtle_line = rgba(p.border);
+                subtle_line.a = 0.65;
+                let line_seg = move || {
+                    container(space::horizontal())
+                        .width(Length::Fill)
+                        .height(Length::Fixed(1.0))
+                        .style(move |_| container::Style {
+                            background: Some(Background::Color(subtle_line)),
+                            ..container::Style::default()
+                        })
+                };
+                let insert_bar = row![line_seg(), plus_pill, line_seg()]
+                    .spacing(6)
+                    .width(Length::Fixed(br.width))
+                    .align_y(Alignment::Center);
+                layers = layers.push(pin(insert_bar).x(br.x).y(bar_y));
+            }
+        }
+
         // Anchor the floating `[@` citation autocomplete popup beside the caret in this pane.
         if let Some(ref ac) = self.autocomplete
             && ac.pane_id == pane_id
@@ -2064,6 +2678,79 @@ impl FolioApp {
             layers = layers.push(pin(popup).x(px).y(py));
         }
 
+        // Floating Insert Block Picker popover (opened from the hover `+` bar).
+        if let Some(ref picker) = self.insert_picker
+            && picker.pane_id == pane_id
+        {
+            let dismiss_bg = mouse_area(
+                container(space::horizontal())
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+            )
+            .on_press(Message::DismissOverlay);
+            let (vp_w, vp_h) = active_tab_arc
+                .and_then(|arc| arc.lock().ok())
+                .map_or((1200.0, 800.0), |t| {
+                    (t.last_viewport_width, t.last_viewport_height)
+                });
+            let px = picker.x.clamp(16.0, (vp_w - 332.0).max(16.0));
+            let py = picker.y.clamp(16.0, (vp_h - 260.0).max(16.0));
+            layers = layers.push(dismiss_bg);
+            layers = layers.push(pin(opaque(self.view_insert_picker(picker))).x(px).y(py));
+        }
+
+        // Floating Block Action Menu (opened by clicking the left gripper without dragging).
+        if let Some(ref menu) = self.block_menu
+            && menu.pane_id == pane_id
+        {
+            let dismiss_bg = mouse_area(
+                container(space::horizontal())
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+            )
+            .on_press(Message::DismissOverlay);
+            let (vp_w, vp_h, current_type) = active_tab_arc
+                .and_then(|arc| arc.lock().ok())
+                .map_or((1200.0, 800.0, BlockType::Text), |t| {
+                    let bt = t
+                        .doc
+                        .lock()
+                        .ok()
+                        .filter(|d| menu.block_idx < d.block_count())
+                        .map_or(BlockType::Text, |d| d.block(menu.block_idx).data.block_type());
+                    (t.last_viewport_width, t.last_viewport_height, bt)
+                });
+            let px = menu.x.clamp(16.0, (vp_w - 316.0).max(16.0));
+            let py = menu.y.clamp(16.0, (vp_h - 320.0).max(16.0));
+            layers = layers.push(dismiss_bg);
+            layers = layers.push(
+                pin(opaque(self.view_block_menu(menu, current_type)))
+                    .x(px)
+                    .y(py),
+            );
+        }
+
+        // Floating Right-Click Context Menu.
+        if let Some(ref cm) = self.context_menu
+            && cm.pane_id == pane_id
+        {
+            let dismiss_bg = mouse_area(
+                container(space::horizontal())
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+            )
+            .on_press(Message::DismissOverlay);
+            let (vp_w, vp_h) = active_tab_arc
+                .and_then(|arc| arc.lock().ok())
+                .map_or((1200.0, 800.0), |t| {
+                    (t.last_viewport_width, t.last_viewport_height)
+                });
+            let px = cm.x.clamp(12.0, (vp_w - 220.0).max(12.0));
+            let py = cm.y.clamp(12.0, (vp_h - 270.0).max(12.0));
+            layers = layers.push(dismiss_bg);
+            layers = layers.push(pin(opaque(self.view_context_menu(cm))).x(px).y(py));
+        }
+
         // Show translucent edge split drop zones over every pane while dragging a tab.
         if is_dragging {
             layers = layers.push(self.view_split_drop_overlay(pane_id));
@@ -2072,6 +2759,213 @@ impl FolioApp {
         column![tab_bar, hairline_h(p.border), layers]
             .width(Length::Fill)
             .height(Length::Fill)
+            .into()
+    }
+
+    fn view_insert_picker<'a>(&'a self, picker: &'a InsertPickerState) -> Element<'a, Message> {
+        let p = self.theme.palette();
+        let all = BlockType::insertable_all();
+        let mut grid = column![
+            text("Insert block").size(11.0).color(rgba(p.muted_ink)),
+            hairline_h(p.border),
+        ]
+        .spacing(5);
+
+        for pair in all.chunks(2) {
+            let mut r = row![].spacing(4);
+            for &bt in pair {
+                let badge = container(text(bt.short_badge()).size(10.5).color(rgba(p.accent)))
+                    .width(Length::Fixed(28.0))
+                    .center_x(Length::Fixed(28.0))
+                    .padding([2, 3])
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(rgba(p.chrome_bg))),
+                        border: Border {
+                            radius: 4.0.into(),
+                            ..Border::default()
+                        },
+                        ..container::Style::default()
+                    });
+                let item = button(
+                    row![badge, text(bt.display_name()).size(12.0).color(rgba(p.ink))]
+                        .spacing(7)
+                        .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .padding([5, 7])
+                .style(move |_, status| menu_row_style(status, p))
+                .on_press(Message::InsertBlockType(
+                    picker.pane_id,
+                    picker.after_block,
+                    bt,
+                ));
+                r = r.push(item);
+            }
+            grid = grid.push(r);
+        }
+
+        container(grid)
+            .width(Length::Fixed(316.0))
+            .padding(10)
+            .style(move |_| elevated_popover_style(p))
+            .into()
+    }
+
+    fn view_block_menu<'a>(
+        &'a self,
+        menu: &'a BlockMenuState,
+        current_type: BlockType,
+    ) -> Element<'a, Message> {
+        let p = self.theme.palette();
+        let mut col = column![
+            row![
+                action_btn(
+                    "Duplicate",
+                    Message::BlockMenuDuplicate(menu.pane_id, menu.block_idx),
+                    p,
+                ),
+                action_btn(
+                    "Delete",
+                    Message::BlockMenuDelete(menu.pane_id, menu.block_idx),
+                    p,
+                ),
+            ]
+            .spacing(6),
+            hairline_h(p.border),
+            text("Turn into").size(11.0).color(rgba(p.muted_ink)),
+        ]
+        .spacing(6);
+
+        for pair in BlockType::convertible_all().chunks(2) {
+            let mut r = row![].spacing(4);
+            for &bt in pair {
+                let active = bt == current_type;
+                let badge = container(
+                    text(bt.short_badge())
+                        .size(10.5)
+                        .color(rgba(if active { p.accent } else { p.muted_ink })),
+                )
+                .width(Length::Fixed(28.0))
+                .center_x(Length::Fixed(28.0))
+                .padding([2, 3])
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(rgba(if active {
+                        p.selection
+                    } else {
+                        p.chrome_bg
+                    }))),
+                    border: Border {
+                        radius: 4.0.into(),
+                        ..Border::default()
+                    },
+                    ..container::Style::default()
+                });
+                let item = button(
+                    row![
+                        badge,
+                        text(bt.display_name())
+                            .size(12.0)
+                            .color(rgba(if active { p.accent } else { p.ink })),
+                    ]
+                    .spacing(7)
+                    .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .padding([5, 7])
+                .style(move |_, status| {
+                    if active {
+                        pill_toggle_style(true, status, p)
+                    } else {
+                        menu_row_style(status, p)
+                    }
+                })
+                .on_press(Message::BlockMenuConvert(
+                    menu.pane_id,
+                    menu.block_idx,
+                    bt,
+                ));
+                r = r.push(item);
+            }
+            col = col.push(r);
+        }
+
+        container(col)
+            .width(Length::Fixed(300.0))
+            .padding(10)
+            .style(move |_| elevated_popover_style(p))
+            .into()
+    }
+
+    fn view_context_menu<'a>(&'a self, cm: &'a ContextMenuState) -> Element<'a, Message> {
+        let p = self.theme.palette();
+        let menu_item = |label: &'static str, shortcut: &'static str, msg: Option<Message>| {
+            let enabled = msg.is_some();
+            let fg = if enabled { p.ink } else { p.dimmed_ink };
+            let mut btn = button(
+                row![
+                    text(label).size(12.0).color(rgba(fg)),
+                    space::horizontal(),
+                    text(shortcut).size(10.5).color(rgba(p.muted_ink)),
+                ]
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([5, 10])
+            .style(move |_, status| {
+                if enabled {
+                    menu_row_style(status, p)
+                } else {
+                    ghost_button_style(p.dimmed_ink)
+                }
+            });
+            if let Some(m) = msg {
+                btn = btn.on_press(m);
+            }
+            btn
+        };
+
+        let is_emacs = self.keymap_mode == KeymapMode::Emacs;
+        let items = column![
+            menu_item(
+                "Cut",
+                if is_emacs { "C-w" } else { "Ctrl+X" },
+                cm.has_selection.then_some(Message::ContextCut),
+            ),
+            menu_item(
+                "Copy",
+                if is_emacs { "M-w" } else { "Ctrl+C" },
+                cm.has_selection.then_some(Message::ContextCopy),
+            ),
+            menu_item(
+                "Paste",
+                if is_emacs { "C-y" } else { "Ctrl+V" },
+                Some(Message::ContextPaste),
+            ),
+            menu_item(
+                "Select All",
+                if is_emacs { "C-x h" } else { "Ctrl+A" },
+                Some(Message::ContextSelectAll),
+            ),
+            hairline_h(p.border),
+            menu_item(
+                "Undo",
+                if is_emacs { "C-/" } else { "Ctrl+Z" },
+                Some(Message::ContextUndo),
+            ),
+            menu_item(
+                "Redo",
+                if is_emacs { "C-g C-/" } else { "Ctrl+Y" },
+                Some(Message::ContextRedo),
+            ),
+            hairline_h(p.border),
+            menu_item("Insert Citation…", "[@", Some(Message::ContextInsertCitation)),
+        ]
+        .spacing(2);
+
+        container(items)
+            .width(Length::Fixed(204.0))
+            .padding(6)
+            .style(move |_| elevated_popover_style(p))
             .into()
     }
 
@@ -2334,11 +3228,11 @@ impl FolioApp {
         } else {
             let mut entries_col = column![].spacing(4);
             for (idx, entry) in doc.formatted.entries.iter().enumerate() {
-                let first_byte = doc
+                let first_block = doc
                     .citations
                     .iter()
                     .find(|o| o.items.iter().any(|t| t.key == entry.cite_key))
-                    .map_or(0, |o| o.byte_range.start);
+                    .map_or(0, |o| o.block_idx);
                 let occ_count = doc
                     .citations
                     .iter()
@@ -2357,7 +3251,7 @@ impl FolioApp {
                     ],
                     text(&entry.formatted_text).size(12.0).color(rgba(p.ink)),
                     row![
-                        quiet_btn("Jump", false, Message::JumpToByte(first_byte), p),
+                        quiet_btn("Jump", false, Message::JumpToBlock(first_block), p),
                         quiet_btn("Enrich", false, Message::TriggerEnrich(entry.cite_key.clone()), p),
                         quiet_btn("Edit", false, Message::OpenCitationEditor(entry.cite_key.clone()), p),
                     ]
@@ -2529,7 +3423,7 @@ impl FolioApp {
                     left: 8.0 + indent,
                 })
                 .style(move |_, status| menu_row_style(status, p))
-                .on_press(Message::JumpToByte(h.byte_offset));
+                .on_press(Message::JumpToBlock(h.block_idx));
             list = list.push(btn);
         }
         scrollable(list).height(Length::Fill).into()
@@ -2705,10 +3599,22 @@ impl FolioApp {
     }
 }
 
-fn count_paragraphs(doc: &DocumentBuffer) -> usize {
-    (0..doc.block_count())
-        .filter(|&i| !doc.slice_block(i).trim().is_empty())
-        .count()
+fn load_document_from_text(path: Option<&PathBuf>, contents: &str) -> DocumentBuffer {
+    let is_folio = path
+        .and_then(|p| p.extension())
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("folio"));
+    if is_folio
+        && let Ok(doc) = DocumentBuffer::from_folio_json(contents)
+    {
+        return doc;
+    }
+    if contents.trim_start().starts_with('{')
+        && let Ok(doc) = DocumentBuffer::from_folio_json(contents)
+    {
+        return doc;
+    }
+    DocumentBuffer::from_markdown(contents)
 }
 
 fn rgba(c: [f32; 4]) -> Color {
@@ -2959,22 +3865,30 @@ fn truncate(s: &str, max_chars: usize) -> String {
 fn default_welcome_markdown() -> String {
     String::from(
         "# Welcome to Folio\n\n\
-         Folio is a native Markdown writer designed for long-form essays and academic manuscripts. \
-         Place the cursor inside any **bold**, *italic*, or `code` span to expand its raw Markdown \
-         syntax in place, and move outside to read clean typeset prose.\n\n\
+         Folio is a native block-based Markdown writer for long-form essays and academic manuscripts. \
+         Place the cursor inside any **bold**, *italic*, or `code` span to edit its raw Markdown \
+         in place, and move outside to read clean typeset prose.\n\n\
          ## Print Typography and Mathematics\n\n\
-         Every paragraph is shaped with OpenType ligatures, Liang dictionary hyphenation, optical \
-         hanging punctuation, and Knuth-Plass optimal line breaking in **iA Writer Quattro**, \
-         **iA Writer Duospace**, **iA Writer Mono**, or **STIX Two Text**.\n\n\
-         Inline math such as $E = mc^2$ renders directly through the GPU glyph atlas using STIX Two Math, \
-         and display equations stand centered on the page:\n\n\
+         Every paragraph uses OpenType ligatures, Liang dictionary hyphenation, optical hanging \
+         punctuation, and Knuth-Plass line breaking in **iA Writer Quattro**, **iA Writer Duospace**, \
+         **iA Writer Mono**, or **STIX Two Text**.\n\n\
+         Inline math such as $E = mc^2$ renders through the GPU glyph atlas using STIX Two Math, \
+         and display equations sit centered on the page:\n\n\
          $$\\int_0^\\infty e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}$$\n\n\
-         ## Emacs Editing and Citations\n\n\
-         - Move with `C-f`, `C-b`, `C-n`, `C-p`, `C-a`, `C-e`, `M-f`, and `M-b`.\n\n\
-         - Kill and yank with `C-k`, `C-w`, `M-w`, `C-y`, `M-y`, and search the kill ring with `C-c y`.\n\n\
-         - Undo losslessly with `C-/` and break the undo chain with `C-g` to reverse direction.\n\n\
-         - Split panes with `C-x 2`, `C-x 3`, `C-x o`, `C-x 0`, `C-x 1`, or drag any tab onto a pane edge.\n\n\
-         - Type `[@` anywhere to search your synced browser bookmarks and press `Tab` to insert an MLA or Chicago citation.\n\n\
+         > Good typography makes structure visible before a reader notices the formatting.\n\n\
+         ## Blocks, Emacs Editing, and Citations\n\n\
+         - Hover over any block to reorder it with the left drag gripper, click the gripper to turn it into another block type, or click the `+` bar below it to insert a new block.\n\n\
+         - Type Markdown shortcuts like `# `, `- `, `1. `, `> `, `---`, `$$`, or triple backticks at the start of a text block.\n\n\
+         - Move with `C-f`, `C-b`, `C-n`, `C-p`, `C-a`, `C-e`, `M-f`, and `M-b`, or select across blocks with `Shift+Arrow` and click-drag.\n\n\
+         - Kill and yank with `C-k`, `C-w`, `M-w`, `C-y`, `M-y`, search the kill ring with `C-c y`, and undo losslessly with `C-/`.\n\n\
+         1. Press `Enter` at the end of a block to create the next block automatically.\n\n\
+         2. Press `Enter` at the start of a block to insert a blank block above it.\n\n\
+         3. Type `[@` anywhere to search synced browser bookmarks and press `Tab` to insert an MLA or Chicago citation.\n\n\
+         ```rust\n\
+         fn hello_folio(blocks: usize) {\n\
+             println!(\"Ready with {blocks} typed blocks.\");\n\
+         }\n\
+         ```\n\n\
          | Shortcut | Action |\n\
          | --- | --- |\n\
          | `C-c c` | Toggle Document Citations drawer |\n\

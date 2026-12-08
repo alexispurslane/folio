@@ -1,17 +1,20 @@
-//! Pure Emacs keybinding dispatcher, kill ring, transient mark, incremental search,
-//! and optional CUA preset.
+//! Pure Emacs keybinding dispatcher (with `shift-select-mode`), kill ring,
+//! transient mark, incremental search, and CUA preset operating natively on `DocPos`.
 //!
 //! # Invariants (`EditorSession::check_invariants`)
 //!
-//! - `cursor <= doc.len_bytes()` and `cursor` lies on a UTF-8 char boundary.
-//! - If `mark` is `Some(m)`, `m <= doc.len_bytes()` and `m` lies on a UTF-8 char boundary.
-//! - If `last_yank_range` is `Some(r)`, `r.start <= r.end <= doc.len_bytes()` on char boundaries.
+//! - `cursor.block < doc.block_count()` and `cursor.offset` lies on a UTF-8 char boundary
+//!   within `0..=doc.block_text_len(cursor.block)`.
+//! - If `mark` is `Some(m)`, `m` obeys the same bounds and UTF-8 char boundary invariant.
 
-use crate::DocumentBuffer;
+use crate::document::{
+    floor_char_boundary, next_char_boundary, prev_char_boundary, rope_floor_char_boundary,
+    rope_next_char_boundary, rope_prev_char_boundary,
+};
+use crate::{DocPos, DocumentBuffer};
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use ropey::Rope;
-use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::ops::Range;
 
@@ -121,6 +124,16 @@ pub enum EditorCommand {
     BufferStart,
     BufferEnd,
 
+    // Shift-extended selection motion (Emacs shift-select-mode and CUA)
+    SelectForwardChar,
+    SelectBackwardChar,
+    SelectNextLine,
+    SelectPreviousLine,
+    SelectLineStart,
+    SelectLineEnd,
+    SelectForwardWord,
+    SelectBackwardWord,
+
     // Editing & Kill Ring
     DeleteForwardChar,
     DeleteBackwardChar,
@@ -132,6 +145,7 @@ pub enum EditorCommand {
     Yank,
     YankPop,
     InsertNewline,
+    ExitBlockNewline,
     InsertTab,
     Undo,
     Redo,
@@ -216,6 +230,19 @@ impl KeymapDispatcher {
         if m.ctrl && !m.alt && !m.meta {
             match stroke.key {
                 Key::Space => return KeyOutcome::Command(EditorCommand::SetMark),
+                Key::Enter => return KeyOutcome::Command(EditorCommand::ExitBlockNewline),
+                Key::Backspace => return KeyOutcome::Command(EditorCommand::KillBackwardWord),
+                Key::Delete => return KeyOutcome::Command(EditorCommand::KillForwardWord),
+                Key::ArrowLeft if m.shift => {
+                    return KeyOutcome::Command(EditorCommand::SelectBackwardWord);
+                }
+                Key::ArrowRight if m.shift => {
+                    return KeyOutcome::Command(EditorCommand::SelectForwardWord);
+                }
+                Key::ArrowLeft => return KeyOutcome::Command(EditorCommand::BackwardWord),
+                Key::ArrowRight => return KeyOutcome::Command(EditorCommand::ForwardWord),
+                Key::Home => return KeyOutcome::Command(EditorCommand::BufferStart),
+                Key::End => return KeyOutcome::Command(EditorCommand::BufferEnd),
                 Key::Char(c) => match c.to_ascii_lowercase() {
                     'f' => return KeyOutcome::Command(EditorCommand::ForwardChar),
                     'b' => return KeyOutcome::Command(EditorCommand::BackwardChar),
@@ -243,8 +270,6 @@ impl KeymapDispatcher {
                     }
                     _ => return KeyOutcome::Unhandled,
                 },
-                Key::ArrowLeft => return KeyOutcome::Command(EditorCommand::BackwardWord),
-                Key::ArrowRight => return KeyOutcome::Command(EditorCommand::ForwardWord),
                 _ => return KeyOutcome::Unhandled,
             }
         }
@@ -318,6 +343,19 @@ fn dispatch_cua(stroke: KeyStroke) -> KeyOutcome {
     let primary = stroke.mods.ctrl || stroke.mods.meta;
     if primary && !stroke.mods.alt {
         match stroke.key {
+            Key::Enter => return KeyOutcome::Command(EditorCommand::ExitBlockNewline),
+            Key::Backspace => return KeyOutcome::Command(EditorCommand::KillBackwardWord),
+            Key::Delete => return KeyOutcome::Command(EditorCommand::KillForwardWord),
+            Key::ArrowLeft if stroke.mods.shift => {
+                return KeyOutcome::Command(EditorCommand::SelectBackwardWord);
+            }
+            Key::ArrowRight if stroke.mods.shift => {
+                return KeyOutcome::Command(EditorCommand::SelectForwardWord);
+            }
+            Key::ArrowLeft => return KeyOutcome::Command(EditorCommand::BackwardWord),
+            Key::ArrowRight => return KeyOutcome::Command(EditorCommand::ForwardWord),
+            Key::Home => return KeyOutcome::Command(EditorCommand::BufferStart),
+            Key::End => return KeyOutcome::Command(EditorCommand::BufferEnd),
             Key::Char(c) => match c.to_ascii_lowercase() {
                 's' => return KeyOutcome::Command(EditorCommand::SaveFile),
                 'o' => return KeyOutcome::Command(EditorCommand::OpenFile),
@@ -332,10 +370,6 @@ fn dispatch_cua(stroke: KeyStroke) -> KeyOutcome {
                 'w' => return KeyOutcome::Command(EditorCommand::CloseTab),
                 _ => return KeyOutcome::Unhandled,
             },
-            Key::ArrowLeft => return KeyOutcome::Command(EditorCommand::BackwardWord),
-            Key::ArrowRight => return KeyOutcome::Command(EditorCommand::ForwardWord),
-            Key::Home => return KeyOutcome::Command(EditorCommand::BufferStart),
-            Key::End => return KeyOutcome::Command(EditorCommand::BufferEnd),
             _ => return KeyOutcome::Unhandled,
         }
     }
@@ -345,6 +379,18 @@ fn dispatch_cua(stroke: KeyStroke) -> KeyOutcome {
 fn dispatch_common_unmodified(stroke: KeyStroke) -> KeyOutcome {
     if stroke.mods.ctrl || stroke.mods.alt || stroke.mods.meta {
         return KeyOutcome::Unhandled;
+    }
+    if stroke.mods.shift {
+        match stroke.key {
+            Key::ArrowLeft => return KeyOutcome::Command(EditorCommand::SelectBackwardChar),
+            Key::ArrowRight => return KeyOutcome::Command(EditorCommand::SelectForwardChar),
+            Key::ArrowUp => return KeyOutcome::Command(EditorCommand::SelectPreviousLine),
+            Key::ArrowDown => return KeyOutcome::Command(EditorCommand::SelectNextLine),
+            Key::Home => return KeyOutcome::Command(EditorCommand::SelectLineStart),
+            Key::End => return KeyOutcome::Command(EditorCommand::SelectLineEnd),
+            Key::Enter => return KeyOutcome::Command(EditorCommand::ExitBlockNewline),
+            _ => {}
+        }
     }
     match stroke.key {
         Key::ArrowLeft => KeyOutcome::Command(EditorCommand::BackwardChar),
@@ -422,7 +468,6 @@ impl KillRing {
         self.rotate(1)
     }
 
-    /// Rotates the active yank pointer forward (`steps > 0`) or backward (`steps < 0`).
     pub fn rotate(&mut self, steps: isize) -> Option<&str> {
         let len = self.entries.len();
         if len == 0 {
@@ -434,7 +479,6 @@ impl KillRing {
         self.current()
     }
 
-    /// Pops and returns the entry at the current yank pointer (or front).
     pub fn pop(&mut self) -> Option<String> {
         if self.entries.is_empty() {
             return None;
@@ -449,7 +493,6 @@ impl KillRing {
         item
     }
 
-    /// Promotes `index` to the front of the kill ring and resets the yank pointer to `0`.
     pub fn promote_to_front(&mut self, index: usize) -> Option<&str> {
         if index >= self.entries.len() {
             return None;
@@ -467,7 +510,6 @@ impl KillRing {
         &self.entries
     }
 
-    /// Fuzzy-searches the kill ring using `nucleo-matcher` (consult-yank-pop style).
     pub fn fuzzy_search(&self, query: &str) -> Vec<KillRingMatch> {
         if query.trim().is_empty() {
             return self
@@ -516,8 +558,8 @@ impl KillRing {
 pub struct ISearchState {
     pub query: String,
     pub forward: bool,
-    pub origin_cursor: usize,
-    pub matched_range: Option<Range<usize>>,
+    pub origin_cursor: DocPos,
+    pub matched_range: Option<Range<DocPos>>,
 }
 
 /// Result of applying an `EditorCommand` to an `EditorSession` and `DocumentBuffer`.
@@ -532,12 +574,15 @@ pub enum CommandEffect {
 /// same document independently.
 #[derive(Debug, Clone)]
 pub struct EditorSession {
-    pub cursor: usize,
-    pub mark: Option<usize>,
+    pub cursor: DocPos,
+    pub mark: Option<DocPos>,
+    /// True when `mark` was created by `Shift+Motion` or mouse drag (so unshifted arrow keys
+    /// collapse the selection), false when set explicitly via Emacs `C-Space`.
+    pub mark_from_shift: bool,
     pub kill_ring: KillRing,
     pub isearch: Option<ISearchState>,
     last_was_kill: bool,
-    last_yank_range: Option<Range<usize>>,
+    last_yank_range: Option<Range<DocPos>>,
     preferred_column: Option<usize>,
 }
 
@@ -550,8 +595,9 @@ impl Default for EditorSession {
 impl EditorSession {
     pub fn new() -> Self {
         Self {
-            cursor: 0,
+            cursor: DocPos::ZERO,
             mark: None,
+            mark_from_shift: false,
             kill_ring: KillRing::new(64),
             isearch: None,
             last_was_kill: false,
@@ -560,7 +606,7 @@ impl EditorSession {
         }
     }
 
-    pub fn selection(&self) -> Option<Range<usize>> {
+    pub fn selection(&self) -> Option<Range<DocPos>> {
         let m = self.mark?;
         if m == self.cursor {
             None
@@ -571,7 +617,21 @@ impl EditorSession {
         }
     }
 
-    /// Inserts UTF-8 text at the cursor, replacing any active selection.
+    pub fn clear_selection(&mut self) {
+        self.mark = None;
+        self.mark_from_shift = false;
+    }
+
+    /// Sets a transient shift/mouse selection anchor if one is not already active.
+    pub fn ensure_shift_mark(&mut self) {
+        if self.mark.is_none() {
+            self.mark = Some(self.cursor);
+            self.mark_from_shift = true;
+        }
+    }
+
+    /// Inserts UTF-8 text at the cursor, replacing any active selection and running Markdown
+    /// block-prefix shortcuts (`# `, `- `, `1. `, `> `) when typing a space in a `Text` block.
     pub fn insert_text(&mut self, doc: &mut DocumentBuffer, text: &str) {
         self.isearch = None;
         self.last_was_kill = false;
@@ -581,11 +641,23 @@ impl EditorSession {
         let range = self.selection().unwrap_or(self.cursor..self.cursor);
         let outcome = doc.replace_range(range, text, self.cursor);
         self.cursor = outcome.new_cursor;
-        self.mark = None;
+        self.clear_selection();
+
+        if text == " "
+            && let Some(conv) = doc.try_markdown_prefix_shortcut(self.cursor)
+        {
+            self.cursor = conv.new_cursor;
+        }
     }
 
     /// Executes an `EditorCommand` against `doc`, returning clipboard or workspace effects.
     pub fn execute(&mut self, doc: &mut DocumentBuffer, cmd: EditorCommand) -> CommandEffect {
+        let prev_block = self.cursor.block;
+        self.cursor = doc.clamp_pos(self.cursor);
+        if let Some(m) = self.mark {
+            self.mark = Some(doc.clamp_pos(m));
+        }
+
         let is_kill_cmd = matches!(
             cmd,
             EditorCommand::KillLine
@@ -597,6 +669,8 @@ impl EditorSession {
             cmd,
             EditorCommand::NextLine
                 | EditorCommand::PreviousLine
+                | EditorCommand::SelectNextLine
+                | EditorCommand::SelectPreviousLine
                 | EditorCommand::PageDown
                 | EditorCommand::PageUp
         );
@@ -607,7 +681,6 @@ impl EditorSession {
                 | EditorCommand::ISearchBackward
                 | EditorCommand::KeyboardQuit
         );
-
         let is_undo_cmd = matches!(cmd, EditorCommand::Undo | EditorCommand::Redo);
         if !is_undo_cmd {
             doc.break_undo_chain();
@@ -626,147 +699,244 @@ impl EditorSession {
         let prev_was_kill = self.last_was_kill;
         self.last_was_kill = is_kill_cmd;
 
-        match cmd {
+        let effect = match cmd {
+            // Unshifted motion collapses transient shift/mouse selections cleanly (preserving
+            // explicit Emacs `C-Space` marks).
             EditorCommand::ForwardChar => {
-                self.cursor = step_char_forward(doc.rope(), self.cursor);
+                if self.mark_from_shift
+                    && let Some(sel) = self.selection()
+                {
+                    self.cursor = sel.end;
+                    self.clear_selection();
+                } else {
+                    if self.mark_from_shift {
+                        self.clear_selection();
+                    }
+                    self.cursor = step_char_forward(doc, self.cursor);
+                }
                 CommandEffect::Handled
             }
             EditorCommand::BackwardChar => {
-                self.cursor = step_char_backward(doc.rope(), self.cursor);
+                if self.mark_from_shift
+                    && let Some(sel) = self.selection()
+                {
+                    self.cursor = sel.start;
+                    self.clear_selection();
+                } else {
+                    if self.mark_from_shift {
+                        self.clear_selection();
+                    }
+                    self.cursor = step_char_backward(doc, self.cursor);
+                }
                 CommandEffect::Handled
             }
             EditorCommand::ForwardWord => {
-                self.cursor = step_word_forward(doc.rope(), self.cursor);
+                if self.mark_from_shift {
+                    self.clear_selection();
+                }
+                self.cursor = step_word_forward(doc, self.cursor);
                 CommandEffect::Handled
             }
             EditorCommand::BackwardWord => {
-                self.cursor = step_word_backward(doc.rope(), self.cursor);
+                if self.mark_from_shift {
+                    self.clear_selection();
+                }
+                self.cursor = step_word_backward(doc, self.cursor);
                 CommandEffect::Handled
             }
             EditorCommand::LineStart => {
-                let line = doc.rope().byte_to_line(self.cursor);
-                self.cursor = doc.rope().line_to_byte(line);
+                if self.mark_from_shift {
+                    self.clear_selection();
+                }
+                self.cursor = hard_line_start(doc, self.cursor);
                 CommandEffect::Handled
             }
             EditorCommand::LineEnd => {
-                self.cursor = line_end_byte(doc.rope(), self.cursor);
+                if self.mark_from_shift {
+                    self.clear_selection();
+                }
+                self.cursor = hard_line_end(doc, self.cursor);
                 CommandEffect::Handled
             }
             EditorCommand::NextLine => {
-                self.move_vertical(doc.rope(), 1);
+                if self.mark_from_shift {
+                    self.clear_selection();
+                }
+                self.move_vertical(doc, 1);
                 CommandEffect::Handled
             }
             EditorCommand::PreviousLine => {
-                self.move_vertical(doc.rope(), -1);
+                if self.mark_from_shift {
+                    self.clear_selection();
+                }
+                self.move_vertical(doc, -1);
                 CommandEffect::Handled
             }
             EditorCommand::PageDown => {
-                self.move_vertical(doc.rope(), 24);
+                if self.mark_from_shift {
+                    self.clear_selection();
+                }
+                self.move_vertical(doc, 16);
                 CommandEffect::Handled
             }
             EditorCommand::PageUp => {
-                self.move_vertical(doc.rope(), -24);
+                if self.mark_from_shift {
+                    self.clear_selection();
+                }
+                self.move_vertical(doc, -16);
                 CommandEffect::Handled
             }
             EditorCommand::BufferStart => {
-                self.cursor = 0;
+                if self.mark_from_shift {
+                    self.clear_selection();
+                }
+                self.cursor = DocPos::ZERO;
                 CommandEffect::Handled
             }
             EditorCommand::BufferEnd => {
-                self.cursor = doc.len_bytes();
+                if self.mark_from_shift {
+                    self.clear_selection();
+                }
+                self.cursor = doc.end_pos();
                 CommandEffect::Handled
             }
+
+            // Shift-extended selection motion.
+            EditorCommand::SelectForwardChar => {
+                self.ensure_shift_mark();
+                self.cursor = step_char_forward(doc, self.cursor);
+                CommandEffect::Handled
+            }
+            EditorCommand::SelectBackwardChar => {
+                self.ensure_shift_mark();
+                self.cursor = step_char_backward(doc, self.cursor);
+                CommandEffect::Handled
+            }
+            EditorCommand::SelectForwardWord => {
+                self.ensure_shift_mark();
+                self.cursor = step_word_forward(doc, self.cursor);
+                CommandEffect::Handled
+            }
+            EditorCommand::SelectBackwardWord => {
+                self.ensure_shift_mark();
+                self.cursor = step_word_backward(doc, self.cursor);
+                CommandEffect::Handled
+            }
+            EditorCommand::SelectLineStart => {
+                self.ensure_shift_mark();
+                self.cursor = hard_line_start(doc, self.cursor);
+                CommandEffect::Handled
+            }
+            EditorCommand::SelectLineEnd => {
+                self.ensure_shift_mark();
+                self.cursor = hard_line_end(doc, self.cursor);
+                CommandEffect::Handled
+            }
+            EditorCommand::SelectNextLine => {
+                self.ensure_shift_mark();
+                self.move_vertical(doc, 1);
+                CommandEffect::Handled
+            }
+            EditorCommand::SelectPreviousLine => {
+                self.ensure_shift_mark();
+                self.move_vertical(doc, -1);
+                CommandEffect::Handled
+            }
+
+            // Editing & Kill Ring
             EditorCommand::DeleteForwardChar => {
-                if let Some(sel) = self.selection() {
-                    let out = doc.delete(sel);
-                    self.cursor = out.new_cursor;
-                    self.mark = None;
-                } else {
-                    let next = step_char_forward(doc.rope(), self.cursor);
-                    if next > self.cursor {
-                        let out = doc.delete(self.cursor..next);
-                        self.cursor = out.new_cursor;
-                    }
-                }
+                let sel = self.selection();
+                let out = doc.smart_delete_forward(self.cursor, sel);
+                self.cursor = out.new_cursor;
+                self.clear_selection();
                 CommandEffect::Handled
             }
             EditorCommand::DeleteBackwardChar => {
-                if let Some(sel) = self.selection() {
-                    let out = doc.delete(sel);
-                    self.cursor = out.new_cursor;
-                    self.mark = None;
-                } else {
-                    let prev = step_char_backward(doc.rope(), self.cursor);
-                    if prev < self.cursor {
-                        let out = doc.delete(prev..self.cursor);
-                        self.cursor = out.new_cursor;
-                    }
-                }
+                let sel = self.selection();
+                let out = doc.smart_backspace(self.cursor, sel);
+                self.cursor = out.new_cursor;
+                self.clear_selection();
                 CommandEffect::Handled
             }
             EditorCommand::KillForwardWord => {
-                let end = step_word_forward(doc.rope(), self.cursor);
+                let end = step_word_forward(doc, self.cursor);
                 if end > self.cursor {
-                    let killed = doc.rope().byte_slice(self.cursor..end).to_string();
+                    let killed = doc.extract_range_text(self.cursor..end);
                     self.kill_ring.push(killed.clone(), prev_was_kill, false);
-                    let out = doc.delete(self.cursor..end);
+                    let out = doc.replace_range(self.cursor..end, "", self.cursor);
                     self.cursor = out.new_cursor;
-                    self.mark = None;
-                    return CommandEffect::CopiedToClipboard(killed);
+                    self.clear_selection();
+                    CommandEffect::CopiedToClipboard(
+                        self.kill_ring.current().unwrap_or(&killed).to_owned(),
+                    )
+                } else {
+                    CommandEffect::Handled
                 }
-                CommandEffect::Handled
             }
             EditorCommand::KillBackwardWord => {
-                let start = step_word_backward(doc.rope(), self.cursor);
+                let start = step_word_backward(doc, self.cursor);
                 if start < self.cursor {
-                    let killed = doc.rope().byte_slice(start..self.cursor).to_string();
+                    let killed = doc.extract_range_text(start..self.cursor);
                     self.kill_ring.push(killed.clone(), prev_was_kill, true);
-                    let out = doc.delete(start..self.cursor);
+                    let out = doc.replace_range(start..self.cursor, "", self.cursor);
                     self.cursor = out.new_cursor;
-                    self.mark = None;
-                    return CommandEffect::CopiedToClipboard(killed);
+                    self.clear_selection();
+                    CommandEffect::CopiedToClipboard(
+                        self.kill_ring.current().unwrap_or(&killed).to_owned(),
+                    )
+                } else {
+                    CommandEffect::Handled
                 }
-                CommandEffect::Handled
             }
             EditorCommand::KillLine => {
-                let eol = line_end_byte(doc.rope(), self.cursor);
-                let end = if eol == self.cursor {
-                    // At end of line, kill the trailing newline (Emacs C-k behavior).
-                    step_char_forward(doc.rope(), self.cursor)
-                } else {
-                    eol
-                };
-                if end > self.cursor {
-                    let killed = doc.rope().byte_slice(self.cursor..end).to_string();
+                let eol = hard_line_end(doc, self.cursor);
+                if eol > self.cursor {
+                    let killed = doc.extract_range_text(self.cursor..eol);
                     self.kill_ring.push(killed.clone(), prev_was_kill, false);
-                    let out = doc.delete(self.cursor..end);
+                    let out = doc.replace_range(self.cursor..eol, "", self.cursor);
                     self.cursor = out.new_cursor;
-                    self.mark = None;
-                    return CommandEffect::CopiedToClipboard(
+                    self.clear_selection();
+                    CommandEffect::CopiedToClipboard(
                         self.kill_ring.current().unwrap_or(&killed).to_owned(),
-                    );
+                    )
+                } else if self.cursor.block + 1 < doc.block_count()
+                    || self.cursor.offset < doc.block_text_len(self.cursor.block)
+                {
+                    // At end of line/block, kill the newline / join next block (Emacs C-k).
+                    self.kill_ring.push("\n".to_owned(), prev_was_kill, false);
+                    let out = doc.smart_delete_forward(self.cursor, None);
+                    self.cursor = out.new_cursor;
+                    self.clear_selection();
+                    CommandEffect::CopiedToClipboard(
+                        self.kill_ring.current().unwrap_or("\n").to_owned(),
+                    )
+                } else {
+                    CommandEffect::Handled
                 }
-                CommandEffect::Handled
             }
             EditorCommand::KillRegion => {
                 if let Some(sel) = self.selection() {
-                    let killed = doc.rope().byte_slice(sel.clone()).to_string();
+                    let killed = doc.extract_range_text(sel.clone());
                     self.kill_ring.push(killed.clone(), false, false);
-                    let out = doc.delete(sel);
+                    let out = doc.replace_range(sel, "", self.cursor);
                     self.cursor = out.new_cursor;
-                    self.mark = None;
-                    return CommandEffect::CopiedToClipboard(killed);
+                    self.clear_selection();
+                    CommandEffect::CopiedToClipboard(killed)
+                } else {
+                    CommandEffect::Handled
                 }
-                CommandEffect::Handled
             }
             EditorCommand::CopyRegion => {
                 if let Some(sel) = self.selection() {
-                    let copied = doc.rope().byte_slice(sel).to_string();
+                    let copied = doc.extract_range_text(sel);
                     self.kill_ring.push(copied.clone(), false, false);
-                    self.mark = None;
-                    return CommandEffect::CopiedToClipboard(copied);
+                    if !self.mark_from_shift {
+                        self.clear_selection();
+                    }
+                    CommandEffect::CopiedToClipboard(copied)
+                } else {
+                    CommandEffect::Handled
                 }
-                CommandEffect::Handled
             }
             EditorCommand::Yank => {
                 self.kill_ring.reset_yank_pointer();
@@ -775,7 +945,7 @@ impl EditorSession {
                     let start = range.start;
                     let out = doc.replace_range(range, &text, self.cursor);
                     self.cursor = out.new_cursor;
-                    self.mark = None;
+                    self.clear_selection();
                     self.last_yank_range = Some(start..out.new_cursor);
                 }
                 CommandEffect::Handled
@@ -790,12 +960,20 @@ impl EditorSession {
                     }
                     CommandEffect::Handled
                 } else {
-                    // M-y outside an active yank chain opens the fuzzy kill-ring picker.
                     CommandEffect::AppAction(EditorCommand::BrowseKillRing)
                 }
             }
             EditorCommand::InsertNewline => {
-                self.insert_text(doc, "\n");
+                let sel = self.selection();
+                let out = doc.smart_enter(self.cursor, sel);
+                self.cursor = out.new_cursor;
+                self.clear_selection();
+                CommandEffect::Handled
+            }
+            EditorCommand::ExitBlockNewline => {
+                let out = doc.exit_block_below(self.cursor);
+                self.cursor = out.new_cursor;
+                self.clear_selection();
                 CommandEffect::Handled
             }
             EditorCommand::InsertTab => {
@@ -804,32 +982,34 @@ impl EditorSession {
             }
             EditorCommand::Undo => {
                 if let Some(out) = doc.undo() {
-                    self.cursor = out.new_cursor.min(doc.len_bytes());
-                    self.mark = None;
+                    self.cursor = doc.clamp_pos(out.new_cursor);
+                    self.clear_selection();
                 }
                 CommandEffect::Handled
             }
             EditorCommand::Redo => {
                 if let Some(out) = doc.redo() {
-                    self.cursor = out.new_cursor.min(doc.len_bytes());
-                    self.mark = None;
+                    self.cursor = doc.clamp_pos(out.new_cursor);
+                    self.clear_selection();
                 }
                 CommandEffect::Handled
             }
             EditorCommand::SetMark => {
                 self.mark = Some(self.cursor);
+                self.mark_from_shift = false;
                 CommandEffect::Handled
             }
             EditorCommand::MarkWholeBuffer => {
-                self.mark = Some(0);
-                self.cursor = doc.len_bytes();
+                self.mark = Some(DocPos::ZERO);
+                self.mark_from_shift = true;
+                self.cursor = doc.end_pos();
                 CommandEffect::Handled
             }
             EditorCommand::KeyboardQuit => {
                 if let Some(search) = self.isearch.take() {
-                    self.cursor = search.origin_cursor.min(doc.len_bytes());
+                    self.cursor = doc.clamp_pos(search.origin_cursor);
                 }
-                self.mark = None;
+                self.clear_selection();
                 CommandEffect::Handled
             }
             EditorCommand::ISearchForward => {
@@ -841,7 +1021,12 @@ impl EditorSession {
                 CommandEffect::Handled
             }
             other => CommandEffect::AppAction(other),
+        };
+
+        if self.cursor.block != prev_block && prev_block < doc.block_count() {
+            doc.commit_transient_edit(prev_block);
         }
+        effect
     }
 
     /// Promotes entry `index` from the kill ring to the front and yanks it at the cursor.
@@ -854,12 +1039,11 @@ impl EditorSession {
             let start = range.start;
             let out = doc.replace_range(range, &text, self.cursor);
             self.cursor = out.new_cursor;
-            self.mark = None;
+            self.clear_selection();
             self.last_yank_range = Some(start..out.new_cursor);
         }
     }
 
-    /// Appends a character to the active incremental search query and moves to the match.
     pub fn isearch_push_char(&mut self, doc: &DocumentBuffer, ch: char) {
         let Some(ref mut state) = self.isearch else {
             return;
@@ -872,11 +1056,10 @@ impl EditorSession {
         let forward = state.forward;
         let query = state.query.clone();
         let found = if forward {
-            find_forward(doc.rope(), &query, search_from)
-                .or_else(|| find_forward(doc.rope(), &query, 0))
+            find_forward(doc, &query, search_from).or_else(|| find_forward(doc, &query, DocPos::ZERO))
         } else {
-            find_backward(doc.rope(), &query, search_from)
-                .or_else(|| find_backward(doc.rope(), &query, doc.len_bytes()))
+            find_backward(doc, &query, search_from)
+                .or_else(|| find_backward(doc, &query, doc.end_pos()))
         };
         if let Some(state) = &mut self.isearch {
             state.matched_range = found.clone();
@@ -886,7 +1069,6 @@ impl EditorSession {
         }
     }
 
-    /// Removes the last character from the active incremental search query.
     pub fn isearch_backspace(&mut self, doc: &DocumentBuffer) {
         let Some(ref mut state) = self.isearch else {
             return;
@@ -894,16 +1076,16 @@ impl EditorSession {
         state.query.pop();
         if state.query.is_empty() {
             state.matched_range = None;
-            self.cursor = state.origin_cursor.min(doc.len_bytes());
+            self.cursor = doc.clamp_pos(state.origin_cursor);
             return;
         }
         let origin = state.origin_cursor;
         let forward = state.forward;
         let query = state.query.clone();
         let found = if forward {
-            find_forward(doc.rope(), &query, origin)
+            find_forward(doc, &query, origin)
         } else {
-            find_backward(doc.rope(), &query, origin)
+            find_backward(doc, &query, origin)
         };
         if let Some(state) = &mut self.isearch {
             state.matched_range = found.clone();
@@ -924,7 +1106,7 @@ impl EditorSession {
                 state
                     .matched_range
                     .as_ref()
-                    .map_or(self.cursor, |r| step_char_forward(doc.rope(), r.start))
+                    .map_or(self.cursor, |r| step_char_forward(doc, r.start))
             } else {
                 state
                     .matched_range
@@ -932,11 +1114,11 @@ impl EditorSession {
                     .map_or(self.cursor, |r| r.start)
             };
             let found = if forward {
-                find_forward(doc.rope(), &query, start_pos)
-                    .or_else(|| find_forward(doc.rope(), &query, 0))
+                find_forward(doc, &query, start_pos)
+                    .or_else(|| find_forward(doc, &query, DocPos::ZERO))
             } else {
-                find_backward(doc.rope(), &query, start_pos)
-                    .or_else(|| find_backward(doc.rope(), &query, doc.len_bytes()))
+                find_backward(doc, &query, start_pos)
+                    .or_else(|| find_backward(doc, &query, doc.end_pos()))
             };
             state.matched_range = found.clone();
             if let Some(r) = found {
@@ -952,153 +1134,277 @@ impl EditorSession {
         }
     }
 
-    fn move_vertical(&mut self, rope: &Rope, delta_lines: isize) {
-        let cur_line = rope.byte_to_line(self.cursor);
-        let cur_line_char_start = rope.line_to_char(cur_line);
-        let cur_char = rope.byte_to_char(self.cursor);
+    fn move_vertical(&mut self, doc: &DocumentBuffer, delta: isize) {
+        let b = self.cursor.block;
+        let rope = doc.block_rope(b);
+        let cur_char = rope.byte_to_char(self.cursor.offset.min(rope.len_bytes()));
+        let cur_line = rope.char_to_line(cur_char);
+        let line_char_start = rope.line_to_char(cur_line);
         let col = *self
             .preferred_column
-            .get_or_insert(cur_char.saturating_sub(cur_line_char_start));
+            .get_or_insert(cur_char.saturating_sub(line_char_start));
 
-        let max_line = rope.len_lines().saturating_sub(1);
-        let target_line = if delta_lines < 0 {
-            cur_line.saturating_sub(delta_lines.unsigned_abs())
+        if delta == 1 {
+            if cur_line + 1 < rope.len_lines() {
+                let target_char = rope_line_col_to_char(&rope, cur_line + 1, col);
+                self.cursor = DocPos::new(b, rope.char_to_byte(target_char));
+                return;
+            }
+            if b + 1 < doc.block_count() {
+                let next_b = b + 1;
+                let next_r = doc.block_rope(next_b);
+                let target_char = rope_line_col_to_char(&next_r, 0, col);
+                self.cursor = DocPos::new(next_b, next_r.char_to_byte(target_char));
+            }
+            return;
+        }
+
+        if delta == -1 {
+            if cur_line > 0 {
+                let target_char = rope_line_col_to_char(&rope, cur_line - 1, col);
+                self.cursor = DocPos::new(b, rope.char_to_byte(target_char));
+                return;
+            }
+            if b > 0 {
+                let prev_b = b - 1;
+                let prev_r = doc.block_rope(prev_b);
+                let last_line = prev_r.len_lines().saturating_sub(1);
+                let target_char = rope_line_col_to_char(&prev_r, last_line, col);
+                self.cursor = DocPos::new(prev_b, prev_r.char_to_byte(target_char));
+            }
+            return;
+        }
+
+        let target_b = if delta < 0 {
+            b.saturating_sub(delta.unsigned_abs())
         } else {
-            (cur_line + delta_lines as usize).min(max_line)
+            (b + delta as usize).min(doc.block_count().saturating_sub(1))
         };
-
-        let line_slice = rope.line(target_line);
-        let mut line_chars = line_slice.len_chars();
-        if line_chars > 0 && line_slice.char(line_chars - 1) == '\n' {
-            line_chars -= 1;
-        }
-        if line_chars > 0 && line_slice.char(line_chars - 1) == '\r' {
-            line_chars -= 1;
-        }
-        let target_char = rope.line_to_char(target_line) + col.min(line_chars);
-        self.cursor = rope.char_to_byte(target_char);
+        let target_r = doc.block_rope(target_b);
+        let target_char = rope_line_col_to_char(&target_r, 0, col);
+        self.cursor = DocPos::new(target_b, target_r.char_to_byte(target_char));
     }
 
-    /// Verifies cursor, mark, and yank-range bounds and UTF-8 char boundaries.
+    /// Verifies cursor and mark bounds and UTF-8 char boundaries in O(log B + log N_block).
     pub fn check_invariants(&self, doc: &DocumentBuffer) {
-        let len = doc.len_bytes();
-        assert!(self.cursor <= len, "cursor {} > len {len}", self.cursor);
         assert!(
-            is_char_boundary(doc.rope(), self.cursor),
-            "cursor {} not on char boundary",
-            self.cursor
+            self.cursor.block < doc.block_count(),
+            "cursor block {} >= {}",
+            self.cursor.block,
+            doc.block_count()
+        );
+        let cr = doc.block_rope(self.cursor.block);
+        assert!(
+            self.cursor.offset <= cr.len_bytes()
+                && rope_floor_char_boundary(&cr, self.cursor.offset) == self.cursor.offset,
+            "cursor offset {} invalid for block len {}",
+            self.cursor.offset,
+            cr.len_bytes()
         );
         if let Some(m) = self.mark {
-            assert!(m <= len, "mark {m} > len {len}");
             assert!(
-                is_char_boundary(doc.rope(), m),
-                "mark {m} not on char boundary"
+                m.block < doc.block_count(),
+                "mark block {} >= {}",
+                m.block,
+                doc.block_count()
+            );
+            let mr = doc.block_rope(m.block);
+            assert!(
+                m.offset <= mr.len_bytes()
+                    && rope_floor_char_boundary(&mr, m.offset) == m.offset,
+                "mark offset {} invalid for block len {}",
+                m.offset,
+                mr.len_bytes()
             );
         }
-        if let Some(ref r) = self.last_yank_range {
-            assert!(r.start <= r.end && r.end <= len);
-            assert!(is_char_boundary(doc.rope(), r.start));
-            assert!(is_char_boundary(doc.rope(), r.end));
+    }
+}
+
+/// Returns the word byte range surrounding `offset` inside `text` (used for double-click selection).
+pub fn word_range_at(text: &str, offset: usize) -> Range<usize> {
+    if text.is_empty() {
+        return 0..0;
+    }
+    let off = floor_char_boundary(text, offset.min(text.len()));
+    let pivot = if off == text.len() && off > 0 {
+        prev_char_boundary(text, off)
+    } else {
+        off
+    };
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let target_is_word = text[pivot..].chars().next().is_some_and(is_word);
+
+    let mut start = pivot;
+    while start > 0 {
+        let p = prev_char_boundary(text, start);
+        let ch = text[p..start].chars().next().unwrap_or(' ');
+        if is_word(ch) == target_is_word && !ch.is_whitespace() == !text[pivot..].chars().next().unwrap_or(' ').is_whitespace() {
+            start = p;
+        } else {
+            break;
         }
     }
+    let mut end = pivot;
+    while end < text.len() {
+        let n = next_char_boundary(text, end);
+        let ch = text[end..n].chars().next().unwrap_or(' ');
+        if is_word(ch) == target_is_word && !ch.is_whitespace() == !text[pivot..].chars().next().unwrap_or(' ').is_whitespace() {
+            end = n;
+        } else {
+            break;
+        }
+    }
+    start..end
 }
 
-fn is_char_boundary(rope: &Rope, byte_idx: usize) -> bool {
-    if byte_idx > rope.len_bytes() {
-        return false;
+pub fn step_char_forward(doc: &DocumentBuffer, pos: DocPos) -> DocPos {
+    let pos = doc.clamp_pos(pos);
+    let rope = doc.block_rope(pos.block);
+    if pos.offset < rope.len_bytes() {
+        DocPos::new(pos.block, rope_next_char_boundary(&rope, pos.offset))
+    } else if pos.block + 1 < doc.block_count() {
+        DocPos::new(pos.block + 1, 0)
+    } else {
+        pos
     }
-    let ch = rope.byte_to_char(byte_idx);
-    rope.char_to_byte(ch) == byte_idx
 }
 
-fn step_char_forward(rope: &Rope, byte_idx: usize) -> usize {
-    if byte_idx >= rope.len_bytes() {
-        return rope.len_bytes();
+pub fn step_char_backward(doc: &DocumentBuffer, pos: DocPos) -> DocPos {
+    let pos = doc.clamp_pos(pos);
+    if pos.offset > 0 {
+        let rope = doc.block_rope(pos.block);
+        DocPos::new(pos.block, rope_prev_char_boundary(&rope, pos.offset))
+    } else if pos.block > 0 {
+        let prev = pos.block - 1;
+        DocPos::new(prev, doc.block_text_len(prev))
+    } else {
+        DocPos::ZERO
     }
-    let ch = rope.byte_to_char(byte_idx);
-    rope.char_to_byte((ch + 1).min(rope.len_chars()))
 }
 
-fn step_char_backward(rope: &Rope, byte_idx: usize) -> usize {
-    if byte_idx == 0 {
-        return 0;
+pub fn step_word_forward(doc: &DocumentBuffer, pos: DocPos) -> DocPos {
+    let mut cur = doc.clamp_pos(pos);
+    let mut moved_word = false;
+    loop {
+        let rope = doc.block_rope(cur.block);
+        let total = rope.len_chars();
+        let mut ch = rope.byte_to_char(cur.offset.min(rope.len_bytes()));
+        while ch < total && !rope.char(ch).is_alphanumeric() {
+            ch += 1;
+        }
+        while ch < total && rope.char(ch).is_alphanumeric() {
+            moved_word = true;
+            ch += 1;
+        }
+        if moved_word || cur.block + 1 >= doc.block_count() {
+            return DocPos::new(cur.block, rope.char_to_byte(ch));
+        }
+        cur = DocPos::new(cur.block + 1, 0);
     }
-    let ch = rope.byte_to_char(byte_idx);
-    rope.char_to_byte(ch.saturating_sub(1))
 }
 
-fn step_word_forward(rope: &Rope, byte_idx: usize) -> usize {
-    let total = rope.len_chars();
-    let mut ch = rope.byte_to_char(byte_idx.min(rope.len_bytes()));
-    while ch < total && !rope.char(ch).is_alphanumeric() {
-        ch += 1;
+pub fn step_word_backward(doc: &DocumentBuffer, pos: DocPos) -> DocPos {
+    let mut cur = doc.clamp_pos(pos);
+    let mut moved_word = false;
+    loop {
+        let rope = doc.block_rope(cur.block);
+        let mut ch = rope.byte_to_char(cur.offset.min(rope.len_bytes()));
+        while ch > 0 && !rope.char(ch - 1).is_alphanumeric() {
+            ch -= 1;
+        }
+        while ch > 0 && rope.char(ch - 1).is_alphanumeric() {
+            moved_word = true;
+            ch -= 1;
+        }
+        if moved_word || cur.block == 0 {
+            return DocPos::new(cur.block, rope.char_to_byte(ch));
+        }
+        let prev = cur.block - 1;
+        cur = DocPos::new(prev, doc.block_text_len(prev));
     }
-    while ch < total && rope.char(ch).is_alphanumeric() {
-        ch += 1;
-    }
-    rope.char_to_byte(ch)
 }
 
-fn step_word_backward(rope: &Rope, byte_idx: usize) -> usize {
-    let mut ch = rope.byte_to_char(byte_idx.min(rope.len_bytes()));
-    while ch > 0 && !rope.char(ch - 1).is_alphanumeric() {
-        ch -= 1;
-    }
-    while ch > 0 && rope.char(ch - 1).is_alphanumeric() {
-        ch -= 1;
-    }
-    rope.char_to_byte(ch)
+fn hard_line_start(doc: &DocumentBuffer, pos: DocPos) -> DocPos {
+    let pos = doc.clamp_pos(pos);
+    let rope = doc.block_rope(pos.block);
+    let line = rope.byte_to_line(pos.offset.min(rope.len_bytes()));
+    DocPos::new(pos.block, rope.line_to_byte(line))
 }
 
-fn line_end_byte(rope: &Rope, byte_idx: usize) -> usize {
-    let line = rope.byte_to_line(byte_idx.min(rope.len_bytes()));
-    let line_slice = rope.line(line);
-    let mut bytes = line_slice.len_bytes();
-    if bytes > 0 && line_slice.byte(bytes - 1) == b'\n' {
+fn hard_line_end(doc: &DocumentBuffer, pos: DocPos) -> DocPos {
+    let pos = doc.clamp_pos(pos);
+    let rope = doc.block_rope(pos.block);
+    let line = rope.byte_to_line(pos.offset.min(rope.len_bytes()));
+    let slice = rope.line(line);
+    let mut bytes = slice.len_bytes();
+    if bytes > 0 && slice.byte(bytes - 1) == b'\n' {
         bytes -= 1;
     }
-    if bytes > 0 && line_slice.byte(bytes - 1) == b'\r' {
+    if bytes > 0 && slice.byte(bytes - 1) == b'\r' {
         bytes -= 1;
     }
-    rope.line_to_byte(line) + bytes
+    DocPos::new(pos.block, rope.line_to_byte(line) + bytes)
 }
 
-fn find_forward(rope: &Rope, needle: &str, from_byte: usize) -> Option<Range<usize>> {
-    if needle.is_empty() || from_byte > rope.len_bytes() {
+fn rope_line_col_to_char(rope: &Rope, line: usize, col: usize) -> usize {
+    let line = line.min(rope.len_lines().saturating_sub(1));
+    let slice = rope.line(line);
+    let mut chars = slice.len_chars();
+    if chars > 0 && slice.char(chars - 1) == '\n' {
+        chars -= 1;
+    }
+    if chars > 0 && slice.char(chars - 1) == '\r' {
+        chars -= 1;
+    }
+    rope.line_to_char(line) + col.min(chars)
+}
+
+fn find_forward(doc: &DocumentBuffer, needle: &str, from: DocPos) -> Option<Range<DocPos>> {
+    if needle.is_empty() {
         return None;
     }
     let needle_lower = needle.to_lowercase();
-    let start_line = rope.byte_to_line(from_byte);
-    for line_idx in start_line..rope.len_lines() {
-        let line_start = rope.line_to_byte(line_idx);
-        let line_text: Cow<'_, str> = Cow::from(rope.line(line_idx));
-        let lower = line_text.to_lowercase();
-        let search_offset = from_byte.saturating_sub(line_start);
-        if search_offset <= lower.len()
-            && let Some(pos) = lower[search_offset..].find(&needle_lower)
+    let from = doc.clamp_pos(from);
+    for b_idx in from.block..doc.block_count() {
+        let text = doc.block_text(b_idx);
+        let lower = text.to_lowercase();
+        let start_off = if b_idx == from.block {
+            from.offset.min(lower.len())
+        } else {
+            0
+        };
+        if start_off <= lower.len()
+            && lower.is_char_boundary(start_off)
+            && let Some(rel) = lower[start_off..].find(&needle_lower)
         {
-            let abs_start = line_start + search_offset + pos;
-            return Some(abs_start..(abs_start + needle.len()).min(rope.len_bytes()));
+            let s = floor_char_boundary(&text, start_off + rel);
+            let e = floor_char_boundary(&text, (s + needle.len()).min(text.len()));
+            return Some(DocPos::new(b_idx, s)..DocPos::new(b_idx, e));
         }
     }
     None
 }
 
-fn find_backward(rope: &Rope, needle: &str, before_byte: usize) -> Option<Range<usize>> {
+fn find_backward(doc: &DocumentBuffer, needle: &str, before: DocPos) -> Option<Range<DocPos>> {
     if needle.is_empty() {
         return None;
     }
-    let clamped = before_byte.min(rope.len_bytes());
     let needle_lower = needle.to_lowercase();
-    let end_line = rope.byte_to_line(clamped);
-    for line_idx in (0..=end_line).rev() {
-        let line_start = rope.line_to_byte(line_idx);
-        let line_text: Cow<'_, str> = Cow::from(rope.line(line_idx));
-        let lower = line_text.to_lowercase();
-        let limit = clamped.saturating_sub(line_start).min(lower.len());
-        if let Some(pos) = lower[..limit].rfind(&needle_lower) {
-            let abs_start = line_start + pos;
-            return Some(abs_start..(abs_start + needle.len()).min(rope.len_bytes()));
+    let before = doc.clamp_pos(before);
+    for b_idx in (0..=before.block).rev() {
+        let text = doc.block_text(b_idx);
+        let lower = text.to_lowercase();
+        let limit = if b_idx == before.block {
+            before.offset.min(lower.len())
+        } else {
+            lower.len()
+        };
+        if lower.is_char_boundary(limit)
+            && let Some(pos) = lower[..limit].rfind(&needle_lower)
+        {
+            let s = floor_char_boundary(&text, pos);
+            let e = floor_char_boundary(&text, (s + needle.len()).min(text.len()));
+            return Some(DocPos::new(b_idx, s)..DocPos::new(b_idx, e));
         }
     }
     None

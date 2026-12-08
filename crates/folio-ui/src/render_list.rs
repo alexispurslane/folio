@@ -1,43 +1,18 @@
-//! Headless CPU quad and glyph instance builder for the direct wgpu document canvas.
+//! Document viewport frame builder translating visible typed `Block`s into GPU quad batches
+//! (glyphs, syntax accents, inline code pills, selection/search highlights, code/LaTeX/image
+//! frames, GFM tables, auto-numbered lists, drop indicator, and live caret geometry).
 
 use crate::theme::{PaperTheme, ThemePalette};
 use bytemuck::{Pod, Zeroable};
 use folio_core::{
-    BlockKind, CitationToken, DocumentBuffer, EditorSession, InlineObject, RunStyle, parse_block,
-    project_block,
+    BlockData, BlockType, CitationToken, DocPos, DocumentBuffer, EditorSession, RunStyle,
+    project_block_data,
 };
 use folio_typo::{
-    GlyphAtlas, GlyphKey, MathLayout, MathLayoutEngine, ParagraphLayoutEngine, PositionedGlyph,
-    RasterMode, Rect, TypographyConfig,
+    AlignmentMode, ArticleFont, GlyphAtlas, GlyphKey, MathLayout, MathLayoutEngine,
+    ParagraphLayoutEngine, PositionedGlyph, RasterMode, Rect, TypographyConfig,
 };
 use std::ops::Range;
-
-/// Focus dimming intensity outside the active cursor block or sentence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum FocusDimmingMode {
-    #[default]
-    Off,
-    Paragraph,
-    Sentence,
-}
-
-impl FocusDimmingMode {
-    pub fn display_name(self) -> &'static str {
-        match self {
-            Self::Off => "Off",
-            Self::Paragraph => "Paragraph",
-            Self::Sentence => "Sentence",
-        }
-    }
-
-    pub fn next(self) -> Self {
-        match self {
-            Self::Off => Self::Paragraph,
-            Self::Paragraph => Self::Sentence,
-            Self::Sentence => Self::Off,
-        }
-    }
-}
 
 /// GPU instance vertex payload shared by solid rectangles (`kind = 0`), grayscale glyphs
 /// (`kind = 1`), and RGB LCD subpixel glyphs (`kind = 2`).
@@ -57,7 +32,42 @@ pub struct GpuQuad {
     pub _pad: [u32; 3],
 }
 
-/// Frame parameters passed into `build_document_frame`.
+/// Focus dimming mode controlling which portion of the document stays full-contrast.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FocusDimmingMode {
+    #[default]
+    Off,
+    Paragraph,
+    Sentence,
+}
+
+impl FocusDimmingMode {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Off => "Focus: Off",
+            Self::Paragraph => "Focus: Paragraph",
+            Self::Sentence => "Focus: Sentence",
+        }
+    }
+}
+
+/// Viewport geometry for one visible block, used by hover chrome (left drag gripper,
+/// bottom `+` inserter) and accurate mouse hit-testing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VisibleBlockRect {
+    pub block_idx: usize,
+    pub block_type: BlockType,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    /// Horizontal offset inside `[x, x + width]` where this block's editable text begins.
+    pub content_indent_x: f32,
+    /// Vertical offset inside `[y, y + height]` where this block's editable text begins.
+    pub content_top_pad_y: f32,
+}
+
+/// Parameters controlling how one document viewport frame is rendered.
 #[derive(Debug, Clone)]
 pub struct DocumentFrameParams {
     pub viewport_width: f32,
@@ -71,23 +81,41 @@ pub struct DocumentFrameParams {
     pub typewriter_scroll: bool,
     pub ime_preedit: Option<String>,
     pub show_caret: bool,
+    /// Optional viewport Y coordinate for a horizontal blue drop line during gripper block drag.
+    pub drop_indicator_y: Option<f32>,
+    /// Index of the block currently being dragged via the left gripper (dimmed slightly in place).
+    pub dragging_block: Option<usize>,
 }
 
-/// Complete CPU-prepared frame ready for `DocumentPrimitive::prepare` and GPU draw.
+/// Output of `build_document_frame`, ready to submit to `wgpu` and inspect in tests.
 #[derive(Debug, Clone)]
 pub struct PreparedDocumentFrame {
     pub quads: Vec<GpuQuad>,
     pub visible_blocks: Range<usize>,
-    /// Caret rectangle in logical viewport coordinates (used for IME cursor area & autocomplete popup).
+    pub block_rects: Vec<VisibleBlockRect>,
     pub caret_viewport_rect: Rect,
-    /// Suggested scroll_y when `typewriter_scroll` is active.
     pub target_scroll_y: f64,
     pub glyph_count: usize,
     pub rect_count: usize,
 }
 
-/// Builds GPU quad instances for ONLY the visible blocks in `doc`, updating measured heights
-/// in `doc` and rasterizing missing glyphs into `atlas`.
+/// Returns the horizontal text indent and vertical top pad for a given `BlockData`.
+pub fn block_content_insets(data: &BlockData, focused: bool) -> (f32, f32) {
+    match data {
+        BlockData::BulletItem { .. } => (22.0, 0.0),
+        BlockData::NumberedItem { .. } => (26.0, 0.0),
+        BlockData::Quote { .. } => (18.0, 0.0),
+        BlockData::Code { .. } => (14.0, 14.0),
+        BlockData::Latex { .. } if focused => (14.0, 14.0),
+        BlockData::Image { .. } | BlockData::Table { .. } if focused => (14.0, 14.0),
+        _ => (0.0, 0.0),
+    }
+}
+
+/// Builds the complete GPU quad list for the currently visible viewport of `doc`.
+///
+/// Only visible blocks intersecting `[scroll_y, scroll_y + viewport_height]` are projected
+/// and shaped, preserving `O(visible)` frame time on 200,000-word manuscripts.
 pub fn build_document_frame<F>(
     doc: &mut DocumentBuffer,
     session: &EditorSession,
@@ -102,22 +130,22 @@ where
 {
     let palette = params.theme.palette();
     let scale = params.scale_factor.max(0.5);
-    let top_pad = 48.0_f32;
     let measure = params
         .typo
         .measure_px
-        .min((params.viewport_width - 64.0).max(240.0));
-    let margin_x = ((params.viewport_width - measure) * 0.5).max(32.0);
+        .min((params.viewport_width - 96.0).max(240.0));
+    let margin_x = ((params.viewport_width - measure) * 0.5).max(48.0);
+    let top_pad = 48.0_f32;
 
     let mut frame_typo = params.typo.clone();
     frame_typo.measure_px = measure;
-    frame_typo.display_scale = 1.0;
+    frame_typo.display_scale = scale;
 
     let mut quads = Vec::with_capacity(2048);
-    let mut rect_count = 0usize;
     let mut glyph_count = 0usize;
+    let mut rect_count = 0usize;
 
-    // 1. Solid paper background covering the entire viewport.
+    // 1. Paper background fill.
     push_rect(
         &mut quads,
         &mut rect_count,
@@ -129,17 +157,21 @@ where
         scale,
     );
 
-    let effective_scroll = params.scroll_y.max(0.0);
-    let visible = doc.visible_blocks(
-        (effective_scroll - f64::from(top_pad)).max(0.0),
-        f64::from(params.viewport_height + top_pad * 2.0),
-    );
-    let active_block = doc.block_at_byte(session.cursor);
+    let active_pos = doc.clamp_pos(session.cursor);
+    let active_block = active_pos.block;
+
+    // Typewriter scroll centers the active block vertically at ~42% of viewport height.
+    let mut effective_scroll = params.scroll_y.max(0.0);
+    if params.typewriter_scroll {
+        let active_y = doc.block_y_offset(active_block) + f64::from(top_pad);
+        effective_scroll = (active_y - f64::from(params.viewport_height) * 0.42).max(0.0);
+    }
+
+    let doc_top = (effective_scroll - f64::from(top_pad)).max(0.0);
+    let visible = doc.visible_blocks(doc_top, f64::from(params.viewport_height) + 120.0);
+
     let selection = session.selection();
-    let search_match = session
-        .isearch
-        .as_ref()
-        .and_then(|s| s.matched_range.clone());
+    let search_match = session.isearch.as_ref().and_then(|s| s.matched_range.clone());
 
     let mut caret_viewport_rect = Rect {
         x: margin_x,
@@ -147,123 +179,149 @@ where
         width: 2.0,
         height: frame_typo.font_size_px * frame_typo.line_height_mult,
     };
-    let mut target_scroll_y = effective_scroll;
 
-    // 2. Render only the visible blocks (`O(visible)` even on 200,000-word files).
+    let mut measured_updates: Vec<(usize, u64, f32)> = Vec::new();
+    let mut block_rects: Vec<VisibleBlockRect> = Vec::with_capacity(visible.len());
+    let target_scroll_y = effective_scroll;
+
+    // 2. Render only the visible typed blocks (`O(visible)` even on 200,000-word files).
     for block_idx in visible.clone() {
-        let block_meta = doc.blocks()[block_idx].clone();
+        let block_arc = doc.block(block_idx).clone();
+        let data = &block_arc.data;
         let block_y = doc.block_y_offset(block_idx) + f64::from(top_pad) - effective_scroll;
         let block_y_f32 = block_y as f32;
-        let raw_text = doc.slice_block(block_idx).into_owned();
-        let parsed = parse_block(&raw_text);
+        let is_active = block_idx == active_block;
+        let cursor_in_block = is_active.then_some(active_pos.offset);
+        let is_dimmed_block = (params.focus_dimming != FocusDimmingMode::Off && !is_active)
+            || params.dragging_block == Some(block_idx);
 
-        let cursor_in_block = if block_idx == active_block {
-            Some(session.cursor.saturating_sub(block_meta.byte_range.start).min(raw_text.len()))
-        } else {
-            None
-        };
-        let is_dimmed_block =
-            params.focus_dimming != FocusDimmingMode::Off && block_idx != active_block;
+        let (indent_x, top_inner_y) = block_content_insets(data, is_active);
 
-        let measured_height = match &parsed.kind {
-            BlockKind::ThematicBreak => {
+        let measured_height = match data {
+            BlockData::Divider => {
                 let h = 28.0_f32;
+                let rule_color = if is_active {
+                    palette.accent
+                } else {
+                    palette.border
+                };
                 push_rect(
                     &mut quads,
                     &mut rect_count,
-                    margin_x + measure * 0.25,
+                    margin_x + measure * 0.12,
                     block_y_f32 + h * 0.45,
-                    measure * 0.5,
-                    1.5,
-                    palette.border,
+                    measure * 0.76,
+                    if is_active { 2.0 } else { 1.5 },
+                    rule_color,
                     scale,
                 );
+                if is_active {
+                    caret_viewport_rect = Rect {
+                        x: margin_x,
+                        y: block_y_f32 + 4.0,
+                        width: 2.0,
+                        height: 20.0,
+                    };
+                }
                 h
             }
-            BlockKind::DisplayMath { tex } if cursor_in_block.is_none() => {
-                if let Some(math_eng) = math_engine {
-                    let ml = math_eng.layout(tex, frame_typo.font_size_px * 1.15, true);
-                    let h = (ml.total_height() + 28.0).max(40.0);
-                    let origin_x = margin_x + ((measure - ml.width) * 0.5).max(0.0);
-                    let baseline_y = block_y_f32 + 12.0 + ml.ascent;
-                    let fg = if is_dimmed_block {
-                        palette.dimmed_ink
-                    } else {
-                        palette.ink
-                    };
-                    emit_math_layout(
-                        &ml,
-                        origin_x,
-                        baseline_y,
-                        fg,
-                        palette.paper,
-                        scale,
-                        params.raster_mode,
-                        atlas,
-                        &mut quads,
-                        &mut rect_count,
-                        &mut glyph_count,
-                    );
-                    h
-                } else {
-                    render_text_block(
-                        &raw_text,
-                        &parsed,
-                        cursor_in_block,
-                        &block_meta.byte_range,
+
+            BlockData::Latex { tex } if !is_active => {
+                let tex_str = tex.to_string();
+                render_latex_display(
+                    &tex_str,
+                    margin_x,
+                    block_y_f32,
+                    measure,
+                    is_dimmed_block,
+                    &palette,
+                    &frame_typo,
+                    params.raster_mode,
+                    scale,
+                    layout_engine,
+                    math_engine,
+                    atlas,
+                    &mut quads,
+                    &mut rect_count,
+                    &mut glyph_count,
+                )
+            }
+
+            BlockData::Latex { tex } => {
+                let tex_str = tex.to_string();
+                // Active LaTeX block: editable monospace box + live rendered preview right below!
+                let mut code_typo = frame_typo.clone();
+                code_typo.article_font = ArticleFont::IaWriterMono;
+                code_typo.font_size_px = (frame_typo.font_size_px * 0.88).max(12.0);
+                code_typo.alignment = AlignmentMode::RaggedRight;
+                code_typo.enable_hyphenation = false;
+                code_typo.enable_ligatures = false;
+                code_typo.measure_px = (measure - 28.0).max(160.0);
+
+                let box_h = render_framed_editable_block(
+                    data,
+                    "LaTeX",
+                    block_idx,
+                    cursor_in_block,
+                    margin_x,
+                    block_y_f32,
+                    measure,
+                    is_dimmed_block,
+                    &selection,
+                    &search_match,
+                    &palette,
+                    params,
+                    &code_typo,
+                    layout_engine,
+                    atlas,
+                    &mut quads,
+                    &mut rect_count,
+                    &mut glyph_count,
+                    &mut caret_viewport_rect,
+                );
+
+                let preview_h = if !tex_str.trim().is_empty() {
+                    render_latex_display(
+                        &tex_str,
                         margin_x,
-                        block_y_f32,
-                        is_dimmed_block,
-                        &selection,
-                        &search_match,
+                        block_y_f32 + box_h,
+                        measure,
+                        false,
                         &palette,
-                        params,
                         &frame_typo,
+                        params.raster_mode,
+                        scale,
                         layout_engine,
                         math_engine,
                         atlas,
-                        &resolve_citation,
                         &mut quads,
                         &mut rect_count,
                         &mut glyph_count,
-                        &mut caret_viewport_rect,
                     )
-                }
+                } else {
+                    0.0
+                };
+                box_h + preview_h
             }
-            BlockKind::Table {
-                headers,
-                rows,
-                ..
-            } if cursor_in_block.is_none() => render_gfm_table(
-                headers,
-                rows,
-                margin_x,
-                block_y_f32,
-                measure,
-                is_dimmed_block,
-                &palette,
-                &frame_typo,
-                params.raster_mode,
-                scale,
-                layout_engine,
-                atlas,
-                &mut quads,
-                &mut rect_count,
-                &mut glyph_count,
-            ),
-            BlockKind::CodeBlock { .. } | BlockKind::Frontmatter { .. } => {
-                let mut code_typo = frame_typo.clone();
-                code_typo.article_font = folio_typo::ArticleFont::IaWriterMono;
-                code_typo.font_size_px = frame_typo.font_size_px * 0.88;
-                code_typo.enable_hyphenation = false;
-                code_typo.alignment = folio_typo::AlignmentMode::RaggedRight;
-                code_typo.measure_px = (measure - 24.0).max(160.0);
 
-                render_code_card(
-                    &raw_text,
-                    &parsed,
+            BlockData::Code { language, .. } => {
+                let mut code_typo = frame_typo.clone();
+                code_typo.article_font = ArticleFont::IaWriterMono;
+                code_typo.font_size_px = (frame_typo.font_size_px * 0.86).max(12.0);
+                code_typo.alignment = AlignmentMode::RaggedRight;
+                code_typo.enable_hyphenation = false;
+                code_typo.enable_ligatures = false;
+                code_typo.measure_px = (measure - 28.0).max(160.0);
+                let badge = if language.trim().is_empty() {
+                    "code"
+                } else {
+                    language.trim()
+                };
+                render_framed_editable_block(
+                    data,
+                    badge,
+                    block_idx,
                     cursor_in_block,
-                    &block_meta.byte_range,
                     margin_x,
                     block_y_f32,
                     measure,
@@ -281,66 +339,173 @@ where
                     &mut caret_viewport_rect,
                 )
             }
-            _ => {
-                if matches!(parsed.kind, BlockKind::BlockQuote) {
-                    let est_h = block_meta.height();
-                    push_rect(
-                        &mut quads,
-                        &mut rect_count,
-                        margin_x,
-                        block_y_f32 + 2.0,
-                        3.0,
-                        (est_h - 14.0).max(18.0),
-                        palette.border,
-                        scale,
-                    );
-                }
-                let is_unordered_list =
-                    matches!(parsed.kind, BlockKind::ListItem { ordered: false, .. });
-                let mut block_typo = frame_typo.clone();
-                let x_off = if matches!(parsed.kind, BlockKind::BlockQuote) {
-                    block_typo.measure_px = (measure - 18.0).max(160.0);
-                    margin_x + 18.0
-                } else if is_unordered_list {
-                    let show_dot = cursor_in_block.is_none_or(|c| c > 2);
-                    if show_dot {
-                        let dot_color = if is_dimmed_block {
-                            palette.dimmed_ink
-                        } else {
-                            palette.muted_ink
-                        };
-                        let dot_size = 4.5_f32;
-                        let first_line_mid_y =
-                            block_y_f32 + (frame_typo.font_size_px * frame_typo.line_height_mult) * 0.52;
-                        push_rect(
-                            &mut quads,
-                            &mut rect_count,
-                            margin_x + 6.0,
-                            first_line_mid_y - dot_size * 0.5,
-                            dot_size,
-                            dot_size,
-                            dot_color,
-                            scale,
-                        );
-                    }
-                    block_typo.measure_px = (measure - 22.0).max(160.0);
-                    margin_x + 22.0
-                } else {
-                    margin_x
-                };
-                render_text_block(
-                    &raw_text,
-                    &parsed,
+
+            BlockData::Table { headers, rows, .. } if !is_active => render_gfm_table(
+                headers,
+                rows,
+                margin_x,
+                block_y_f32,
+                measure,
+                is_dimmed_block,
+                &palette,
+                &frame_typo,
+                params.raster_mode,
+                scale,
+                layout_engine,
+                atlas,
+                &mut quads,
+                &mut rect_count,
+                &mut glyph_count,
+            ),
+
+            BlockData::Table { .. } => {
+                let mut code_typo = frame_typo.clone();
+                code_typo.article_font = ArticleFont::IaWriterMono;
+                code_typo.font_size_px = (frame_typo.font_size_px * 0.84).max(12.0);
+                code_typo.alignment = AlignmentMode::RaggedRight;
+                code_typo.enable_hyphenation = false;
+                code_typo.enable_ligatures = false;
+                code_typo.measure_px = (measure - 28.0).max(160.0);
+                render_framed_editable_block(
+                    data,
+                    "Table",
+                    block_idx,
                     cursor_in_block,
-                    &block_meta.byte_range,
-                    x_off,
+                    margin_x,
+                    block_y_f32,
+                    measure,
+                    is_dimmed_block,
+                    &selection,
+                    &search_match,
+                    &palette,
+                    params,
+                    &code_typo,
+                    layout_engine,
+                    atlas,
+                    &mut quads,
+                    &mut rect_count,
+                    &mut glyph_count,
+                    &mut caret_viewport_rect,
+                )
+            }
+
+            BlockData::Image { alt, path, .. } if !is_active => render_image_card(
+                alt,
+                path,
+                margin_x,
+                block_y_f32,
+                measure,
+                is_dimmed_block,
+                &palette,
+                &frame_typo,
+                params.raster_mode,
+                scale,
+                layout_engine,
+                atlas,
+                &mut quads,
+                &mut rect_count,
+                &mut glyph_count,
+            ),
+
+            BlockData::Image { .. } => {
+                let mut code_typo = frame_typo.clone();
+                code_typo.article_font = ArticleFont::IaWriterMono;
+                code_typo.font_size_px = (frame_typo.font_size_px * 0.86).max(12.0);
+                code_typo.alignment = AlignmentMode::RaggedRight;
+                code_typo.enable_hyphenation = false;
+                code_typo.enable_ligatures = false;
+                code_typo.measure_px = (measure - 28.0).max(160.0);
+                render_framed_editable_block(
+                    data,
+                    "Image",
+                    block_idx,
+                    cursor_in_block,
+                    margin_x,
+                    block_y_f32,
+                    measure,
+                    is_dimmed_block,
+                    &selection,
+                    &search_match,
+                    &palette,
+                    params,
+                    &code_typo,
+                    layout_engine,
+                    atlas,
+                    &mut quads,
+                    &mut rect_count,
+                    &mut glyph_count,
+                    &mut caret_viewport_rect,
+                )
+            }
+
+            BlockData::Quote { .. } => {
+                let mut q_typo = frame_typo.clone();
+                q_typo.measure_px = (measure - indent_x).max(160.0);
+                let h = render_prose_block(
+                    data,
+                    block_idx,
+                    cursor_in_block,
+                    margin_x + indent_x,
                     block_y_f32,
                     is_dimmed_block,
                     &selection,
                     &search_match,
                     &palette,
                     params,
-                    &block_typo,
+                    &q_typo,
+                    layout_engine,
+                    math_engine,
+                    atlas,
+                    &resolve_citation,
+                    &mut quads,
+                    &mut rect_count,
+                    &mut glyph_count,
+                    &mut caret_viewport_rect,
+                );
+                let bar_h = (h - q_typo.font_size_px * 0.8).max(20.0);
+                push_rect(
+                    &mut quads,
+                    &mut rect_count,
+                    margin_x + 4.0,
+                    block_y_f32 + 3.0,
+                    3.0,
+                    bar_h,
+                    palette.accent,
+                    scale,
+                );
+                h
+            }
+
+            BlockData::BulletItem { .. } => {
+                let mut list_typo = frame_typo.clone();
+                list_typo.measure_px = (measure - indent_x).max(160.0);
+                let dot_y = block_y_f32 + (list_typo.font_size_px * list_typo.line_height_mult) * 0.44;
+                push_rect(
+                    &mut quads,
+                    &mut rect_count,
+                    margin_x + 7.0,
+                    dot_y,
+                    4.5,
+                    4.5,
+                    if is_dimmed_block {
+                        palette.dimmed_ink
+                    } else {
+                        palette.muted_ink
+                    },
+                    scale,
+                );
+                render_prose_block(
+                    data,
+                    block_idx,
+                    cursor_in_block,
+                    margin_x + indent_x,
+                    block_y_f32,
+                    is_dimmed_block,
+                    &selection,
+                    &search_match,
+                    &palette,
+                    params,
+                    &list_typo,
                     layout_engine,
                     math_engine,
                     atlas,
@@ -351,32 +516,141 @@ where
                     &mut caret_viewport_rect,
                 )
             }
+
+            BlockData::NumberedItem { .. } => {
+                let ord = doc.numbered_ordinal(block_idx);
+                let marker = format!("{ord}.");
+                let mut marker_typo = frame_typo.clone();
+                marker_typo.measure_px = indent_x;
+                marker_typo.alignment = AlignmentMode::RaggedRight;
+                marker_typo.enable_hyphenation = false;
+                let marker_laid = layout_engine.layout_plain(&marker, &marker_typo);
+                let marker_fg = if is_dimmed_block {
+                    palette.dimmed_ink
+                } else {
+                    palette.muted_ink
+                };
+                if let Some(first_line) = marker_laid.lines.first() {
+                    for g in &first_line.glyphs {
+                        emit_positioned_glyph(
+                            g,
+                            margin_x + 2.0,
+                            block_y_f32,
+                            marker_fg,
+                            palette.paper,
+                            scale,
+                            params.raster_mode,
+                            atlas,
+                            &mut quads,
+                            &mut glyph_count,
+                        );
+                    }
+                }
+
+                let mut list_typo = frame_typo.clone();
+                list_typo.measure_px = (measure - indent_x).max(160.0);
+                render_prose_block(
+                    data,
+                    block_idx,
+                    cursor_in_block,
+                    margin_x + indent_x,
+                    block_y_f32,
+                    is_dimmed_block,
+                    &selection,
+                    &search_match,
+                    &palette,
+                    params,
+                    &list_typo,
+                    layout_engine,
+                    math_engine,
+                    atlas,
+                    &resolve_citation,
+                    &mut quads,
+                    &mut rect_count,
+                    &mut glyph_count,
+                    &mut caret_viewport_rect,
+                )
+            }
+
+            BlockData::Text { .. }
+            | BlockData::Heading { .. }
+            | BlockData::ManagedBibliography { .. } => render_prose_block(
+                data,
+                block_idx,
+                cursor_in_block,
+                margin_x,
+                block_y_f32,
+                is_dimmed_block,
+                &selection,
+                &search_match,
+                &palette,
+                params,
+                &frame_typo,
+                layout_engine,
+                math_engine,
+                atlas,
+                &resolve_citation,
+                &mut quads,
+                &mut rect_count,
+                &mut glyph_count,
+                &mut caret_viewport_rect,
+            ),
         };
 
-        // Feed exact measured height back into the Fenwick BlockHeightTree (O(log B)).
-        if (block_meta.height() - measured_height).abs() > 0.5 || !block_meta.height_state.is_measured() {
-            doc.apply_measured_height(block_idx, block_meta.generation, measured_height);
-        }
+        block_rects.push(VisibleBlockRect {
+            block_idx,
+            block_type: data.block_type(),
+            x: margin_x,
+            y: block_y_f32,
+            width: measure,
+            height: measured_height,
+            content_indent_x: indent_x,
+            content_top_pad_y: top_inner_y,
+        });
 
-        if block_idx == active_block && params.typewriter_scroll {
-            let caret_doc_y = doc.block_y_offset(block_idx)
-                + f64::from(top_pad)
-                + f64::from(caret_viewport_rect.y - block_y_f32);
-            target_scroll_y = (caret_doc_y - f64::from(params.viewport_height * 0.45)).max(0.0);
-        }
+        measured_updates.push((block_idx, block_arc.generation, measured_height));
     }
 
-    // 3. Draw IME preedit underline and caret beam on top of text.
+    // Apply synchronous measured heights back to the Fenwick tree for exact scrollbar stability.
+    for (idx, generation, height) in measured_updates {
+        let _ = doc.apply_measured_height(idx, generation, height);
+    }
+
+    // 3. Draw horizontal drop-target indicator line when reordering a block via the left gripper.
+    if let Some(drop_y) = params.drop_indicator_y {
+        push_rect(
+            &mut quads,
+            &mut rect_count,
+            margin_x - 6.0,
+            drop_y - 1.5,
+            measure + 12.0,
+            3.0,
+            palette.accent,
+            scale,
+        );
+        push_rect(
+            &mut quads,
+            &mut rect_count,
+            margin_x - 10.0,
+            drop_y - 3.5,
+            7.0,
+            7.0,
+            palette.accent,
+            scale,
+        );
+    }
+
+    // 4. Draw IME preedit underline and crisp vertical caret when the pane owns keyboard focus.
     if params.show_caret {
         if let Some(ref preedit) = params.ime_preedit
             && !preedit.is_empty()
         {
-            let preedit_w = (preedit.chars().count() as f32 * frame_typo.font_size_px * 0.55).max(12.0);
+            let preedit_w = (preedit.chars().count() as f32 * frame_typo.font_size_px * 0.55).max(16.0);
             push_rect(
                 &mut quads,
                 &mut rect_count,
                 caret_viewport_rect.x,
-                caret_viewport_rect.y + caret_viewport_rect.height - 3.0,
+                caret_viewport_rect.y + caret_viewport_rect.height - 2.0,
                 preedit_w,
                 2.0,
                 palette.accent,
@@ -398,6 +672,7 @@ where
     PreparedDocumentFrame {
         quads,
         visible_blocks: visible,
+        block_rects,
         caret_viewport_rect,
         target_scroll_y,
         glyph_count,
@@ -406,16 +681,15 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_text_block<F>(
-    raw_text: &str,
-    parsed: &folio_core::ParsedBlock,
+fn render_prose_block<F>(
+    data: &BlockData,
+    block_idx: usize,
     cursor_in_block: Option<usize>,
-    block_byte_range: &Range<usize>,
     origin_x: f32,
     origin_y: f32,
     is_dimmed_block: bool,
-    selection: &Option<Range<usize>>,
-    search_match: &Option<Range<usize>>,
+    selection: &Option<Range<DocPos>>,
+    search_match: &Option<Range<DocPos>>,
     palette: &ThemePalette,
     params: &DocumentFrameParams,
     typo: &TypographyConfig,
@@ -432,11 +706,11 @@ where
     F: Fn(&[CitationToken]) -> Option<String>,
 {
     let scale = params.scale_factor.max(0.5);
-    let proj = project_block(raw_text, parsed, cursor_in_block, resolve_citation);
+    let proj = project_block_data(data, cursor_in_block, resolve_citation);
     let laid = layout_engine.layout_projection_cached(&proj, typo);
 
-    // Determine active sentence byte range when sentence-level focus dimming is enabled.
-    let active_sentence_disp: Option<Range<usize>> = if params.focus_dimming == FocusDimmingMode::Sentence
+    let active_sentence_disp: Option<Range<usize>> = if params.focus_dimming
+        == FocusDimmingMode::Sentence
         && let Some(raw_c) = cursor_in_block
     {
         let disp_c = proj.raw_to_display(raw_c);
@@ -445,16 +719,19 @@ where
         None
     };
 
-    // Convert document-global selection / search ranges into block-local display ranges.
-    let sel_disp = selection.as_ref().and_then(|r| {
-        intersect_to_display(r, block_byte_range, &proj)
-    });
-    let search_disp = search_match.as_ref().and_then(|r| {
-        intersect_to_display(r, block_byte_range, &proj)
+    let raw_len = data.editable_len();
+    let sel_disp = selection
+        .as_ref()
+        .and_then(|r| intersect_docpos_to_display(r, block_idx, raw_len, &proj));
+    let search_disp = search_match
+        .as_ref()
+        .and_then(|r| intersect_docpos_to_display(r, block_idx, raw_len, &proj));
+
+    let sel_covers_whole_empty = selection.as_ref().is_some_and(|r| {
+        raw_len == 0 && r.start.block <= block_idx && r.end.block > block_idx
     });
 
     for line in &laid.lines {
-        // Highlight selection or incremental search spans first.
         if let Some(ref sr) = sel_disp {
             emit_range_highlight(
                 line,
@@ -465,6 +742,17 @@ where
                 scale,
                 quads,
                 rect_count,
+            );
+        } else if sel_covers_whole_empty {
+            push_rect(
+                quads,
+                rect_count,
+                origin_x,
+                origin_y + line.y_top,
+                10.0,
+                line.line_height,
+                palette.selection,
+                scale,
             );
         }
         if let Some(ref mr) = search_disp {
@@ -480,7 +768,6 @@ where
             );
         }
 
-        // Subtle tinted pill background behind inline `code` runs.
         emit_inline_code_pills(
             line,
             origin_x,
@@ -491,14 +778,13 @@ where
             rect_count,
         );
 
-        // Emit rasterized glyphs for this line.
         for g in &line.glyphs {
-            let dimmed_sentence = active_sentence_disp
-                .as_ref()
-                .is_some_and(|sr| g.display_byte_range.end <= sr.start || g.display_byte_range.start >= sr.end);
-            let in_sel = sel_disp
-                .as_ref()
-                .is_some_and(|sr| g.display_byte_range.start < sr.end && g.display_byte_range.end > sr.start);
+            let dimmed_sentence = active_sentence_disp.as_ref().is_some_and(|sr| {
+                g.display_byte_range.end <= sr.start || g.display_byte_range.start >= sr.end
+            });
+            let in_sel = sel_disp.as_ref().is_some_and(|sr| {
+                g.display_byte_range.start < sr.end && g.display_byte_range.end > sr.start
+            });
             let bg = if in_sel {
                 palette.selection
             } else if g.style.code {
@@ -520,12 +806,36 @@ where
                 quads,
                 glyph_count,
             );
+
+            if g.style.strikethrough {
+                push_rect(
+                    quads,
+                    rect_count,
+                    origin_x + g.x,
+                    origin_y + line.baseline_y - g.font_size * 0.28,
+                    g.advance,
+                    1.2,
+                    fg,
+                    scale,
+                );
+            }
+            if g.style.link {
+                push_rect(
+                    quads,
+                    rect_count,
+                    origin_x + g.x,
+                    origin_y + line.baseline_y + 2.5,
+                    g.advance,
+                    1.0,
+                    palette.accent,
+                    scale,
+                );
+            }
         }
 
-        // Emit inline objects (LaTeX inline math or image cards).
         for ib in &line.inline_boxes {
             match &ib.object {
-                InlineObject::Math { tex } => {
+                folio_core::InlineObject::Math { tex } => {
                     if let Some(math_eng) = math_engine {
                         let ml = math_eng.layout(tex, typo.font_size_px, false);
                         let fg = if is_dimmed_block {
@@ -548,7 +858,7 @@ where
                         );
                     }
                 }
-                InlineObject::Image { .. } => {
+                folio_core::InlineObject::Image { .. } => {
                     push_rect(
                         quads,
                         rect_count,
@@ -557,16 +867,6 @@ where
                         ib.rect.width,
                         ib.rect.height,
                         palette.code_bg,
-                        scale,
-                    );
-                    push_rect(
-                        quads,
-                        rect_count,
-                        origin_x + ib.rect.x,
-                        origin_y + ib.rect.y + ib.rect.height - 1.5,
-                        ib.rect.width,
-                        1.5,
-                        palette.border,
                         scale,
                     );
                 }
@@ -589,17 +889,17 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_code_card(
-    raw_text: &str,
-    parsed: &folio_core::ParsedBlock,
+fn render_framed_editable_block(
+    data: &BlockData,
+    badge: &str,
+    block_idx: usize,
     cursor_in_block: Option<usize>,
-    block_byte_range: &Range<usize>,
     origin_x: f32,
     origin_y: f32,
     measure: f32,
     is_dimmed_block: bool,
-    selection: &Option<Range<usize>>,
-    search_match: &Option<Range<usize>>,
+    selection: &Option<Range<DocPos>>,
+    search_match: &Option<Range<DocPos>>,
     palette: &ThemePalette,
     params: &DocumentFrameParams,
     code_typo: &TypographyConfig,
@@ -611,47 +911,120 @@ fn render_code_card(
     caret_viewport_rect: &mut Rect,
 ) -> f32 {
     let scale = params.scale_factor.max(0.5);
-    let proj = project_block(raw_text, parsed, cursor_in_block, |_| None);
+    let proj = project_block_data(data, cursor_in_block, |_| None);
     let laid = layout_engine.layout_projection_cached(&proj, code_typo);
-    let card_h = laid.total_height + 16.0;
+    let pad = 14.0_f32;
+    let content_h = (laid.total_height - laid.paragraph_gap_px).max(code_typo.font_size_px * 1.5);
+    let box_h = content_h + pad * 2.0;
 
+    // Tinted frame background + subtle border.
     push_rect(
         quads,
         rect_count,
         origin_x,
         origin_y,
         measure,
-        card_h - laid.paragraph_gap_px * 0.5,
+        box_h,
         palette.code_bg,
         scale,
     );
+    let border_col = if cursor_in_block.is_some() {
+        palette.accent
+    } else {
+        palette.border
+    };
+    push_rect(quads, rect_count, origin_x, origin_y, measure, 1.0, border_col, scale);
+    push_rect(
+        quads,
+        rect_count,
+        origin_x,
+        origin_y + box_h - 1.0,
+        measure,
+        1.0,
+        border_col,
+        scale,
+    );
+    push_rect(quads, rect_count, origin_x, origin_y, 1.0, box_h, border_col, scale);
+    push_rect(
+        quads,
+        rect_count,
+        origin_x + measure - 1.0,
+        origin_y,
+        1.0,
+        box_h,
+        border_col,
+        scale,
+    );
 
+    // Subtle top-right block type / language badge.
+    if !badge.is_empty() {
+        let mut badge_typo = code_typo.clone();
+        badge_typo.font_size_px = 11.0;
+        badge_typo.measure_px = 120.0;
+        let bl = layout_engine.layout_plain(badge, &badge_typo);
+        if let Some(first_line) = bl.lines.first() {
+            let bx = (origin_x + measure - first_line.width - 10.0).max(origin_x + 10.0);
+            for g in &first_line.glyphs {
+                emit_positioned_glyph(
+                    g,
+                    bx,
+                    origin_y + 4.0,
+                    palette.muted_ink,
+                    palette.code_bg,
+                    scale,
+                    params.raster_mode,
+                    atlas,
+                    quads,
+                    glyph_count,
+                );
+            }
+        }
+    }
+
+    let raw_len = data.editable_len();
     let sel_disp = selection
         .as_ref()
-        .and_then(|r| intersect_to_display(r, block_byte_range, &proj));
+        .and_then(|r| intersect_docpos_to_display(r, block_idx, raw_len, &proj));
     let search_disp = search_match
         .as_ref()
-        .and_then(|r| intersect_to_display(r, block_byte_range, &proj));
+        .and_then(|r| intersect_docpos_to_display(r, block_idx, raw_len, &proj));
 
-    let text_x = origin_x + 12.0;
-    let text_y = origin_y + 10.0;
+    let fg = if is_dimmed_block {
+        palette.dimmed_ink
+    } else {
+        palette.ink
+    };
+
     for line in &laid.lines {
         if let Some(ref sr) = sel_disp {
-            emit_range_highlight(line, sr, text_x, text_y, palette.selection, scale, quads, rect_count);
+            emit_range_highlight(
+                line,
+                sr,
+                origin_x + pad,
+                origin_y + pad,
+                palette.selection,
+                scale,
+                quads,
+                rect_count,
+            );
         }
         if let Some(ref mr) = search_disp {
-            emit_range_highlight(line, mr, text_x, text_y, palette.search_match, scale, quads, rect_count);
+            emit_range_highlight(
+                line,
+                mr,
+                origin_x + pad,
+                origin_y + pad,
+                palette.search_match,
+                scale,
+                quads,
+                rect_count,
+            );
         }
         for g in &line.glyphs {
-            let fg = if is_dimmed_block {
-                palette.dimmed_ink
-            } else {
-                palette.ink
-            };
             emit_positioned_glyph(
                 g,
-                text_x,
-                text_y,
+                origin_x + pad,
+                origin_y + pad,
                 fg,
                 palette.code_bg,
                 scale,
@@ -667,14 +1040,171 @@ fn render_code_card(
         let disp_c = proj.raw_to_display(raw_c);
         let local = laid.caret_rect_for_display_byte(disp_c);
         *caret_viewport_rect = Rect {
-            x: text_x + local.x,
-            y: text_y + local.y,
+            x: origin_x + pad + local.x,
+            y: origin_y + pad + local.y,
             width: local.width,
             height: local.height,
         };
     }
 
-    card_h
+    box_h + 14.0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_latex_display(
+    tex: &str,
+    margin_x: f32,
+    block_y: f32,
+    measure: f32,
+    is_dimmed_block: bool,
+    palette: &ThemePalette,
+    frame_typo: &TypographyConfig,
+    raster_mode: RasterMode,
+    scale: f32,
+    layout_engine: &mut ParagraphLayoutEngine,
+    math_engine: Option<&MathLayoutEngine>,
+    atlas: &mut GlyphAtlas,
+    quads: &mut Vec<GpuQuad>,
+    rect_count: &mut usize,
+    glyph_count: &mut usize,
+) -> f32 {
+    if tex.trim().is_empty() {
+        let h = 44.0_f32;
+        push_rect(quads, rect_count, margin_x, block_y, measure, h, palette.code_bg, scale);
+        let mut ph_typo = frame_typo.clone();
+        ph_typo.font_size_px = 13.5;
+        ph_typo.alignment = AlignmentMode::RaggedRight;
+        ph_typo.measure_px = (measure - 24.0).max(120.0);
+        let laid = layout_engine.layout_plain("Empty LaTeX block (click to write equation)", &ph_typo);
+        if let Some(line) = laid.lines.first() {
+            for g in &line.glyphs {
+                emit_positioned_glyph(
+                    g,
+                    margin_x + 14.0,
+                    block_y + 10.0,
+                    palette.muted_ink,
+                    palette.code_bg,
+                    scale,
+                    raster_mode,
+                    atlas,
+                    quads,
+                    glyph_count,
+                );
+            }
+        }
+        return h + 14.0;
+    }
+
+    if let Some(math_eng) = math_engine {
+        let ml = math_eng.layout(tex, frame_typo.font_size_px * 1.15, true);
+        let h = (ml.total_height() + 28.0).max(40.0);
+        let origin_x = margin_x + ((measure - ml.width) * 0.5).max(0.0);
+        let baseline_y = block_y + 12.0 + ml.ascent;
+        let fg = if is_dimmed_block {
+            palette.dimmed_ink
+        } else {
+            palette.ink
+        };
+        emit_math_layout(
+            &ml,
+            origin_x,
+            baseline_y,
+            fg,
+            palette.paper,
+            scale,
+            raster_mode,
+            atlas,
+            quads,
+            rect_count,
+            glyph_count,
+        );
+        h
+    } else {
+        44.0
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_image_card(
+    alt: &str,
+    path: &str,
+    margin_x: f32,
+    block_y: f32,
+    measure: f32,
+    is_dimmed_block: bool,
+    palette: &ThemePalette,
+    frame_typo: &TypographyConfig,
+    raster_mode: RasterMode,
+    scale: f32,
+    layout_engine: &mut ParagraphLayoutEngine,
+    atlas: &mut GlyphAtlas,
+    quads: &mut Vec<GpuQuad>,
+    rect_count: &mut usize,
+    glyph_count: &mut usize,
+) -> f32 {
+    let h = 68.0_f32;
+    push_rect(quads, rect_count, margin_x, block_y, measure, h, palette.code_bg, scale);
+    push_rect(quads, rect_count, margin_x, block_y, measure, 1.0, palette.border, scale);
+    push_rect(quads, rect_count, margin_x, block_y + h - 1.0, measure, 1.0, palette.border, scale);
+    push_rect(quads, rect_count, margin_x, block_y, 1.0, h, palette.border, scale);
+    push_rect(quads, rect_count, margin_x + measure - 1.0, block_y, 1.0, h, palette.border, scale);
+
+    let title = if alt.trim().is_empty() {
+        "Image block"
+    } else {
+        alt.trim()
+    };
+    let subtitle = if path.trim().is_empty() {
+        "Click to set image path: ![Caption](path/to/image.png)"
+    } else {
+        path.trim()
+    };
+
+    let mut t_typo = frame_typo.clone();
+    t_typo.font_size_px = 14.0;
+    t_typo.alignment = AlignmentMode::RaggedRight;
+    t_typo.measure_px = (measure - 28.0).max(120.0);
+    let fg = if is_dimmed_block {
+        palette.dimmed_ink
+    } else {
+        palette.ink
+    };
+    let l1 = layout_engine.layout_plain(title, &t_typo);
+    if let Some(line) = l1.lines.first() {
+        for g in &line.glyphs {
+            emit_positioned_glyph(
+                g,
+                margin_x + 14.0,
+                block_y + 10.0,
+                fg,
+                palette.code_bg,
+                scale,
+                raster_mode,
+                atlas,
+                quads,
+                glyph_count,
+            );
+        }
+    }
+    t_typo.font_size_px = 12.0;
+    let l2 = layout_engine.layout_plain(subtitle, &t_typo);
+    if let Some(line) = l2.lines.first() {
+        for g in &line.glyphs {
+            emit_positioned_glyph(
+                g,
+                margin_x + 14.0,
+                block_y + 36.0,
+                palette.muted_ink,
+                palette.code_bg,
+                scale,
+                raster_mode,
+                atlas,
+                quads,
+                glyph_count,
+            );
+        }
+    }
+    h + 14.0
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -684,9 +1214,9 @@ fn render_gfm_table(
     origin_x: f32,
     origin_y: f32,
     measure: f32,
-    is_dimmed: bool,
+    is_dimmed_block: bool,
     palette: &ThemePalette,
-    typo: &TypographyConfig,
+    frame_typo: &TypographyConfig,
     raster_mode: RasterMode,
     scale: f32,
     layout_engine: &mut ParagraphLayoutEngine,
@@ -697,46 +1227,44 @@ fn render_gfm_table(
 ) -> f32 {
     let cols = headers.len().max(1);
     let col_w = measure / cols as f32;
-    let row_h = (typo.font_size_px * 1.85).max(28.0);
-    let total_rows = 1 + rows.len();
-    let table_h = total_rows as f32 * row_h;
-
-    // Header background tint + horizontal grid lines.
-    push_rect(quads, rect_count, origin_x, origin_y, measure, row_h, palette.code_bg, scale);
-    for r in 0..=total_rows {
-        let thickness = if r == 1 { 1.5 } else { 1.0 };
-        push_rect(
-            quads,
-            rect_count,
-            origin_x,
-            origin_y + r as f32 * row_h,
-            measure,
-            thickness,
-            palette.border,
-            scale,
-        );
-    }
-
-    let mut cell_typo = typo.clone();
-    cell_typo.font_size_px = typo.font_size_px * 0.90;
+    let row_h = (frame_typo.font_size_px * 1.9).max(30.0);
+    let mut cell_typo = frame_typo.clone();
+    cell_typo.font_size_px = (frame_typo.font_size_px * 0.88).max(12.0);
     cell_typo.measure_px = (col_w - 16.0).max(40.0);
-    cell_typo.alignment = folio_typo::AlignmentMode::RaggedRight;
+    cell_typo.alignment = AlignmentMode::RaggedRight;
     cell_typo.enable_hyphenation = false;
 
-    let fg = if is_dimmed { palette.dimmed_ink } else { palette.ink };
-    for (ci, h_text) in headers.iter().enumerate() {
-        let bold_md = format!("**{h_text}**");
-        let parsed_h = parse_block(&bold_md);
-        let proj_h = project_block(&bold_md, &parsed_h, None, |_| None);
+    push_rect(
+        quads,
+        rect_count,
+        origin_x,
+        origin_y,
+        measure,
+        row_h,
+        palette.chrome_bg,
+        scale,
+    );
+
+    let fg = if is_dimmed_block {
+        palette.dimmed_ink
+    } else {
+        palette.ink
+    };
+
+    for (c_idx, h_text) in headers.iter().enumerate() {
+        let cell_x = origin_x + c_idx as f32 * col_w + 10.0;
+        let bold_md = format!("**{}**", h_text.trim());
+        let data = BlockData::text(bold_md);
+        let proj_h = project_block_data(&data, None, |_| None);
         let laid = layout_engine.layout_projection_cached(&proj_h, &cell_typo);
-        if let Some(line) = laid.lines.first() {
-            for g in &line.glyphs {
+        if let Some(first_line) = laid.lines.first() {
+            for g in &first_line.glyphs {
                 emit_positioned_glyph(
                     g,
-                    origin_x + ci as f32 * col_w + 10.0,
+                    cell_x,
                     origin_y + 4.0,
                     fg,
-                    palette.code_bg,
+                    palette.chrome_bg,
                     scale,
                     raster_mode,
                     atlas,
@@ -747,23 +1275,35 @@ fn render_gfm_table(
         }
     }
 
-    for (ri, row) in rows.iter().enumerate() {
-        let ry = origin_y + (ri + 1) as f32 * row_h + 4.0;
-        for (ci, cell) in row.iter().take(cols).enumerate() {
-            let parsed_c = parse_block(cell);
-            let proj_c = project_block(cell, &parsed_c, None, |_| None);
+    push_rect(
+        quads,
+        rect_count,
+        origin_x,
+        origin_y + row_h,
+        measure,
+        1.5,
+        palette.border,
+        scale,
+    );
+
+    let mut y = origin_y + row_h + 2.0;
+    for row in rows {
+        for (c_idx, cell_text) in row.iter().enumerate().take(cols) {
+            let cell_x = origin_x + c_idx as f32 * col_w + 10.0;
+            let data = BlockData::text(cell_text);
+            let proj_c = project_block_data(&data, None, |_| None);
             let laid = layout_engine.layout_projection_cached(&proj_c, &cell_typo);
-            if let Some(line) = laid.lines.first() {
+            if let Some(first_line) = laid.lines.first() {
                 emit_inline_code_pills(
-                    line,
-                    origin_x + ci as f32 * col_w + 10.0,
-                    ry,
+                    first_line,
+                    cell_x,
+                    y + 4.0,
                     palette.code_bg,
                     scale,
                     quads,
                     rect_count,
                 );
-                for g in &line.glyphs {
+                for g in &first_line.glyphs {
                     let bg = if g.style.code {
                         palette.code_bg
                     } else {
@@ -771,8 +1311,8 @@ fn render_gfm_table(
                     };
                     emit_positioned_glyph(
                         g,
-                        origin_x + ci as f32 * col_w + 10.0,
-                        ry,
+                        cell_x,
+                        y + 4.0,
                         fg,
                         bg,
                         scale,
@@ -784,9 +1324,20 @@ fn render_gfm_table(
                 }
             }
         }
+        y += row_h;
+        push_rect(
+            quads,
+            rect_count,
+            origin_x,
+            y,
+            measure,
+            1.0,
+            palette.border,
+            scale,
+        );
     }
 
-    table_h + 16.0
+    (y - origin_y) + 16.0
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -803,38 +1354,34 @@ fn emit_math_layout(
     rect_count: &mut usize,
     glyph_count: &mut usize,
 ) {
-    let (aw, ah) = atlas.dimensions();
-    let inv_aw = 1.0 / aw as f32;
-    let inv_ah = 1.0 / ah as f32;
-
-    for r in &ml.rules {
+    for rule in &ml.rules {
         push_rect(
             quads,
             rect_count,
-            origin_x + r.x,
-            baseline_y + r.y,
-            r.width,
-            r.height.max(1.0),
+            origin_x + rule.x,
+            baseline_y + rule.y,
+            rule.width,
+            rule.height.max(1.0),
             fg,
             scale,
         );
     }
 
-    for g in &ml.glyphs {
-        let phys_x = (origin_x + g.x) * scale;
-        let phys_y = (baseline_y + g.y) * scale;
+    for mg in &ml.glyphs {
+        let phys_x = (origin_x + mg.x) * scale;
+        let phys_y = (baseline_y + mg.y) * scale;
         let (key, snapped_x) = GlyphKey::from_position(
-            &g.font_data,
-            g.font_index,
-            g.glyph_id,
-            g.font_size * scale,
+            &mg.font_data,
+            mg.font_index,
+            mg.glyph_id,
+            mg.font_size * scale,
             phys_x,
             raster_mode,
         );
-        if let Some(ag) = atlas.get_or_rasterize(&g.font_data, key)
-            && ag.width > 0
-            && ag.height > 0
-        {
+        if let Some(ag) = atlas.get_or_rasterize(&mg.font_data, key) {
+            let (aw, ah) = atlas.dimensions();
+            let inv_aw = 1.0 / aw as f32;
+            let inv_ah = 1.0 / ah as f32;
             let gx = snapped_x + ag.placement_left as f32;
             let gy = phys_y.round() - ag.placement_top as f32;
             quads.push(GpuQuad {
@@ -883,10 +1430,7 @@ fn emit_positioned_glyph(
         &g.font_data,
         key,
         g.normalized_coords.as_slice(),
-    )
-        && ag.width > 0
-        && ag.height > 0
-    {
+    ) {
         let (aw, ah) = atlas.dimensions();
         let inv_aw = 1.0 / aw as f32;
         let inv_ah = 1.0 / ah as f32;
@@ -977,6 +1521,8 @@ fn emit_inline_code_pills(
     }
 }
 
+/// Highlights `range` using `line.caret_spans` so selections advance pixel-by-pixel across
+/// every glyph, justified space, trailing space, inline math box, and blank line.
 #[allow(clippy::too_many_arguments)]
 fn emit_range_highlight(
     line: &folio_typo::PositionedLine,
@@ -990,10 +1536,17 @@ fn emit_range_highlight(
 ) {
     let mut min_x = f32::INFINITY;
     let mut max_x = f32::NEG_INFINITY;
-    for g in &line.glyphs {
-        if g.display_byte_range.start < range.end && g.display_byte_range.end > range.start {
-            min_x = min_x.min(g.x);
-            max_x = max_x.max(g.x + g.advance);
+    for span in &line.caret_spans {
+        let s = span.display_byte_range.start;
+        let e = span.display_byte_range.end;
+        if s < range.end && e > range.start {
+            let total = (e - s).max(1) as f32;
+            let f0 = (range.start.saturating_sub(s) as f32 / total).clamp(0.0, 1.0);
+            let f1 = (range.end.min(e).saturating_sub(s) as f32 / total).clamp(0.0, 1.0);
+            let sx = span.x_start + (span.x_end - span.x_start) * f0;
+            let ex = span.x_start + (span.x_end - span.x_start) * f1;
+            min_x = min_x.min(sx);
+            max_x = max_x.max(ex);
         }
     }
     if min_x < max_x {
@@ -1003,6 +1556,20 @@ fn emit_range_highlight(
             origin_x + min_x,
             origin_y + line.y_top,
             max_x - min_x,
+            line.line_height,
+            color,
+            scale,
+        );
+    } else if line.caret_spans.is_empty()
+        && range.start <= line.display_byte_range.start
+        && range.end > line.display_byte_range.start
+    {
+        push_rect(
+            quads,
+            rect_count,
+            origin_x,
+            origin_y + line.y_top,
+            10.0,
             line.line_height,
             color,
             scale,
@@ -1045,18 +1612,30 @@ fn choose_glyph_color(style: RunStyle, dimmed: bool, palette: &ThemePalette) -> 
     palette.ink
 }
 
-fn intersect_to_display(
-    doc_range: &Range<usize>,
-    block_range: &Range<usize>,
+fn intersect_docpos_to_display(
+    sel: &Range<DocPos>,
+    block_idx: usize,
+    raw_len: usize,
     proj: &folio_core::DisplayProjection,
 ) -> Option<Range<usize>> {
-    let s = doc_range.start.max(block_range.start);
-    let e = doc_range.end.min(block_range.end);
-    if s >= e {
+    if block_idx < sel.start.block || block_idx > sel.end.block {
         return None;
     }
-    let ds = proj.raw_to_display(s - block_range.start);
-    let de = proj.raw_to_display(e - block_range.start);
+    let raw_start = if block_idx == sel.start.block {
+        sel.start.offset.min(raw_len)
+    } else {
+        0
+    };
+    let raw_end = if block_idx == sel.end.block {
+        sel.end.offset.min(raw_len)
+    } else {
+        raw_len
+    };
+    if raw_start >= raw_end {
+        return None;
+    }
+    let ds = proj.raw_to_display(raw_start);
+    let de = proj.raw_to_display(raw_end);
     (ds < de).then_some(ds..de)
 }
 

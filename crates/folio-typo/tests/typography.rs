@@ -260,9 +260,7 @@ fn viewport_shaping_of_200000_word_document_meets_latency_budgets() {
     let visible = doc.visible_blocks(doc.total_height() * 0.5, 900.0);
     let t_vis = Instant::now();
     for idx in visible.clone() {
-        let slice = doc.slice_block(idx);
-        let parsed = parse_block(&slice);
-        let proj = project_block(&slice, &parsed, None, |_| None);
+        let proj = folio_core::project_block_data(&doc.block(idx).data, None, |_| None);
         let laid = engine.layout_projection(&proj, &cfg);
         assert!(laid.total_height > 0.0);
     }
@@ -270,9 +268,7 @@ fn viewport_shaping_of_200000_word_document_meets_latency_budgets() {
 
     // Shape 1 edited paragraph (single keystroke cost).
     let t_key = Instant::now();
-    let slice = doc.slice_block(1250);
-    let parsed = parse_block(&slice);
-    let proj = project_block(&slice, &parsed, Some(15), |_| None);
+    let proj = folio_core::project_block_data(&doc.block(1250).data, Some(15), |_| None);
     let _ = engine.layout_projection(&proj, &cfg);
     let key_ms = t_key.elapsed().as_secs_f64() * 1000.0;
 
@@ -287,4 +283,58 @@ fn viewport_shaping_of_200000_word_document_meets_latency_budgets() {
         "viewport ({} blocks) shape took {vis_ms:.2} ms (budget < {vis_budget:.1} ms)",
         visible.len()
     );
+}
+
+#[test]
+fn caret_and_selection_spans_advance_smoothly_across_internal_and_trailing_spaces() {
+    let mut engine = ParagraphLayoutEngine::new(FontLibrary::load_default());
+    let cfg = TypographyConfig::default();
+
+    let para = engine.layout_plain("Hello world   ", &cfg);
+    assert_eq!(para.lines.len(), 1);
+    let before_space = para.caret_rect_for_display_byte(5); // after "Hello"
+    let after_space = para.caret_rect_for_display_byte(6); // before "world"
+    assert!(
+        after_space.x > before_space.x + 2.0,
+        "caret must move strictly forward across space: before={} after={}",
+        before_space.x,
+        after_space.x
+    );
+
+    // Trailing spaces also advance the caret smoothly.
+    let end_word = para.caret_rect_for_display_byte(11); // after "world"
+    let after_1_sp = para.caret_rect_for_display_byte(12);
+    let after_3_sp = para.caret_rect_for_display_byte(14);
+    assert!(after_1_sp.x > end_word.x + 1.0);
+    assert!(after_3_sp.x > after_1_sp.x + 2.0);
+
+    // Caret spans include the internal space range `5..6` so selection highlights through spaces.
+    assert!(
+        para.lines[0]
+            .caret_spans
+            .iter()
+            .any(|s| s.display_byte_range == (5..6) && s.x_end > s.x_start),
+        "internal space 5..6 must have a positive-width CaretSpan"
+    );
+}
+
+#[test]
+fn explicit_newlines_and_empty_lines_produce_distinct_visual_lines() {
+    let mut engine = ParagraphLayoutEngine::new(FontLibrary::load_default());
+    let cfg = TypographyConfig::default();
+
+    let para = engine.layout_plain("line1\n\nline3\n", &cfg);
+    assert_eq!(para.lines.len(), 4);
+    assert!(para.lines[1].y_top > para.lines[0].y_top);
+    assert!(para.lines[2].y_top > para.lines[1].y_top);
+    assert!(para.lines[3].y_top > para.lines[2].y_top);
+
+    // Caret at byte 6 (start of empty line 2) sits on line 1, not line 0.
+    let r0 = para.caret_rect_for_display_byte(5);
+    let r1 = para.caret_rect_for_display_byte(6);
+    let r2 = para.caret_rect_for_display_byte(7);
+    let r3 = para.caret_rect_for_display_byte(13);
+    assert!(r1.y > r0.y);
+    assert!(r2.y > r1.y);
+    assert!(r3.y > r2.y);
 }

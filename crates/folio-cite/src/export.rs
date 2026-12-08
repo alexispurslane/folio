@@ -2,7 +2,7 @@
 
 use crate::csl::FormattedDocumentCitations;
 use crate::model::BookmarkCitation;
-use folio_core::{BlockKind, DocumentBuffer, parse_block, project_block};
+use folio_core::DocumentBuffer;
 use std::collections::HashMap;
 
 /// Exports citations in portable BibTeX / BibLaTeX format.
@@ -150,22 +150,40 @@ pub fn export_html(
 
     let mut body = String::new();
     for idx in 0..doc.block_count() {
-        let slice = doc.slice_block(idx);
-        let parsed = parse_block(&slice);
-        match &parsed.kind {
-            BlockKind::Frontmatter { .. } | BlockKind::ManagedBibliography => continue,
-            BlockKind::ThematicBreak => body.push_str("<hr />\n"),
-            BlockKind::CodeBlock { lang, code } => {
+        let data = &doc.block(idx).data;
+        let resolve = |items: &[folio_core::CitationToken]| {
+            let sig: String = items
+                .iter()
+                .map(|i| i.key.as_str())
+                .collect::<Vec<_>>()
+                .join(";");
+            label_by_key.get(&sig).cloned()
+        };
+        match data {
+            folio_core::BlockData::ManagedBibliography { .. } => continue,
+            folio_core::BlockData::Divider => body.push_str("<hr />\n"),
+            folio_core::BlockData::Code { language, code } => {
                 body.push_str(&format!(
                     "<pre><code class=\"language-{}\">{}</code></pre>\n",
-                    escape_html(lang),
-                    escape_html(code)
+                    escape_html(language),
+                    escape_html(&code.to_string())
                 ));
             }
-            BlockKind::DisplayMath { tex } => {
-                body.push_str(&format!("<div class=\"math-display\">$${}$$</div>\n", escape_html(tex)));
+            folio_core::BlockData::Latex { tex } => {
+                body.push_str(&format!(
+                    "<div class=\"math-display\">$${}$$</div>\n",
+                    escape_html(&tex.to_string())
+                ));
             }
-            BlockKind::Table { headers, rows, .. } => {
+            folio_core::BlockData::Image { alt, path, .. } => {
+                body.push_str(&format!(
+                    "<figure><img src=\"{}\" alt=\"{}\" /><figcaption>{}</figcaption></figure>\n",
+                    escape_html(path),
+                    escape_html(alt),
+                    escape_html(alt)
+                ));
+            }
+            folio_core::BlockData::Table { headers, rows, .. } => {
                 body.push_str("<table><thead><tr>");
                 for h in headers {
                     body.push_str(&format!("<th>{}</th>", escape_html(h)));
@@ -180,22 +198,37 @@ pub fn export_html(
                 }
                 body.push_str("</tbody></table>\n");
             }
-            BlockKind::Heading { level, .. } => {
-                let proj = project_block(&slice, &parsed, None, |items| {
-                    let sig: String = items.iter().map(|i| i.key.as_str()).collect::<Vec<_>>().join(";");
-                    label_by_key.get(&sig).cloned()
-                });
+            folio_core::BlockData::Heading { level, .. } => {
+                let proj = folio_core::project_block_data(data, None, resolve);
                 let lvl = (*level).clamp(1, 6);
                 body.push_str(&format!(
                     "<h{lvl}>{}</h{lvl}>\n",
                     escape_html(proj.display_text.trim())
                 ));
             }
-            _ => {
-                let proj = project_block(&slice, &parsed, None, |items| {
-                    let sig: String = items.iter().map(|i| i.key.as_str()).collect::<Vec<_>>().join(";");
-                    label_by_key.get(&sig).cloned()
-                });
+            folio_core::BlockData::BulletItem { .. } => {
+                let proj = folio_core::project_block_data(data, None, resolve);
+                body.push_str(&format!(
+                    "<ul><li>{}</li></ul>\n",
+                    escape_html(proj.display_text.trim())
+                ));
+            }
+            folio_core::BlockData::NumberedItem { .. } => {
+                let proj = folio_core::project_block_data(data, None, resolve);
+                body.push_str(&format!(
+                    "<ol><li>{}</li></ol>\n",
+                    escape_html(proj.display_text.trim())
+                ));
+            }
+            folio_core::BlockData::Quote { .. } => {
+                let proj = folio_core::project_block_data(data, None, resolve);
+                body.push_str(&format!(
+                    "<blockquote>{}</blockquote>\n",
+                    escape_html(proj.display_text.trim())
+                ));
+            }
+            folio_core::BlockData::Text { .. } => {
+                let proj = folio_core::project_block_data(data, None, resolve);
                 let txt = proj.display_text.trim();
                 if !txt.is_empty() {
                     body.push_str(&format!("<p>{}</p>\n", escape_html(txt)));

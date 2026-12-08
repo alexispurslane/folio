@@ -7,8 +7,8 @@ use folio_cite::{
     format_document_citations, read_firefox_bookmarks_wal_safe,
 };
 use folio_core::{
-    DocumentBuffer, EditorCommand, EditorSession, detect_active_citation_trigger,
-    extract_document_citations, upsert_managed_bibliography,
+    BlockType, DocPos, DocumentBuffer, EditorCommand, EditorSession,
+    detect_active_citation_trigger, extract_document_citations, upsert_managed_bibliography,
 };
 use folio_typo::{
     FontLibrary, GlyphAtlas, MathLayoutEngine, ParagraphLayoutEngine, RasterMode, TypographyConfig,
@@ -117,14 +117,11 @@ fn end_to_end_firefox_wal_to_citation_autocomplete_csl_render_and_exports() {
 
     // 3. Simulate typing `[@knuth` in a document, detecting trigger, pressing Tab to insert.
     let mut doc = DocumentBuffer::from_markdown("# Essay\n\nOptimal spacing matters [@knuth");
-    let cursor = doc.len_bytes();
-    let b_idx = doc.block_at_byte(cursor);
-    let block = &doc.blocks()[b_idx];
-    let slice = doc.slice_block(b_idx);
-    let rel = cursor - block.byte_range.start;
-    let trigger = detect_active_citation_trigger(&slice, rel).expect("trigger");
-    let replace_start = block.byte_range.start + trigger.replace_range.start;
-    let replace_end = block.byte_range.start + trigger.replace_range.end;
+    let cursor = doc.end_pos();
+    let slice = doc.block_text(cursor.block);
+    let trigger = detect_active_citation_trigger(&slice, cursor.offset).expect("trigger");
+    let replace_start = DocPos::new(cursor.block, trigger.replace_range.start);
+    let replace_end = DocPos::new(cursor.block, trigger.replace_range.end);
     let inserted = format!("[@{chosen_key}]");
     doc.replace_range(replace_start..replace_end, &inserted, cursor);
 
@@ -193,6 +190,8 @@ fn end_to_end_firefox_wal_to_citation_autocomplete_csl_render_and_exports() {
         typewriter_scroll: false,
         ime_preedit: None,
         show_caret: true,
+        drop_indicator_y: None,
+        dragging_block: None,
     };
     let frame = build_document_frame(
         &mut doc,
@@ -280,11 +279,26 @@ fn seeded_invariant_soak_over_document_emacs_undo_kill_ring_and_workspace_tabs()
             }
         }
         assert!(
-            session.cursor <= doc.len_bytes(),
-            "seed={seed:#x} step={step}: cursor out of bounds"
+            session.cursor.block < doc.block_count(),
+            "seed={seed:#x} step={step}: cursor block out of bounds"
+        );
+        assert!(
+            session.cursor.offset <= doc.block_text_len(session.cursor.block),
+            "seed={seed:#x} step={step}: cursor offset out of bounds"
         );
         doc.check_invariants();
     }
+
+    // Verify native `.folio` JSON persistence round-trips empty placeholder blocks 1:1.
+    let mut folio_doc = DocumentBuffer::from_markdown("# Title\n\nBody");
+    folio_doc.insert_block(1, BlockType::Heading2.default_data(), DocPos::ZERO);
+    folio_doc.insert_block(2, BlockType::Latex.default_data(), DocPos::ZERO);
+    let json = folio_doc.to_folio_json().expect("serialize .folio");
+    let restored = DocumentBuffer::from_folio_json(&json).expect("deserialize .folio");
+    assert_eq!(restored.block_count(), folio_doc.block_count());
+    assert_eq!(restored.block(1).data.block_type(), BlockType::Heading2);
+    assert_eq!(restored.block(2).data.block_type(), BlockType::Latex);
+    restored.check_invariants();
 
     // Part B: 1,000 chaotic split-pane tab opens, drags, edge splits, and Emacs pane ops.
     let mut ws = WorkspaceLayout::new_with_tab(DocId(1), "doc-1.md");
@@ -375,7 +389,7 @@ fn verifies_200k_word_open_edit_resize_and_50k_bookmark_search_budgets() {
     let mid_block = doc.block_count() / 2;
     let mid_y = doc.block_y_offset(mid_block);
     let mut session = EditorSession::new();
-    session.cursor = doc.blocks()[mid_block].byte_range.start + 12;
+    session.cursor = DocPos::new(mid_block, 12);
 
     let mut params = DocumentFrameParams {
         viewport_width: 1280.0,
@@ -389,6 +403,8 @@ fn verifies_200k_word_open_edit_resize_and_50k_bookmark_search_budgets() {
         typewriter_scroll: false,
         ime_preedit: None,
         show_caret: true,
+        drop_indicator_y: None,
+        dragging_block: None,
     };
 
     // Warm the glyph atlas once (standard startup frame), then measure steady-state edits & resize.
