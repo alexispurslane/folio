@@ -1,0 +1,8 @@
+/target
+**/*.rs.bk
+*.profraw
+*.profdata
+.direnv/
+.DS_Store
+*.sqlite-shm
+*.sqlite-wal

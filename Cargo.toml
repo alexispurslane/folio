@@ -1,0 +1,56 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/folio-core",
+    "crates/folio-typo",
+    "crates/folio-cite",
+    "crates/folio-ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+folio-core = { path = "crates/folio-core" }
+folio-typo = { path = "crates/folio-typo" }
+folio-cite = { path = "crates/folio-cite" }
+
+arc-swap = "1.9"
+bytemuck = { version = "1.25", features = ["derive"] }
+chrono = { version = "0.4", features = ["serde"] }
+citationberg = "0.7"
+crossbeam-channel = "0.5"
+dirs = "6"
+etagere = "0.3"
+fontique = "0.14"
+harfrust = "0.16"
+hayagriva = "0.10"
+hyphenation = { version = "0.8", features = ["embed_en-us"] }
+iced = { version = "0.14", features = ["wgpu", "advanced", "tokio", "lazy", "image"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+notify = "9"
+nucleo-matcher = "0.3"
+parley = "0.14"
+pulldown-cmark = "0.13"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "charset", "http2"] }
+rfd = "0.18"
+ropey = "1.6"
+rusqlite = { version = "0.43", features = ["bundled", "functions"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+skrifa = "0.50"
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+unicode-segmentation = "1.13"
+zeno = "0.3"
+
+# Optimize dependencies in dev/test builds so typography, SQLite, and 200k-word
+# tests run at high speed while workspace crates recompile incrementally.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

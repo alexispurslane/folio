@@ -1,0 +1,20 @@
+[package]
+name = "folio-cite"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+arc-swap.workspace = true
+chrono.workspace = true
+citationberg.workspace = true
+dirs.workspace = true
+folio-core.workspace = true
+hayagriva.workspace = true
+notify.workspace = true
+nucleo-matcher.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true

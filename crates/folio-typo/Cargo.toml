@@ -1,0 +1,16 @@
+[package]
+name = "folio-typo"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+crossbeam-channel.workspace = true
+etagere.workspace = true
+folio-core.workspace = true
+fontique.workspace = true
+harfrust.workspace = true
+hyphenation.workspace = true
+image.workspace = true
+parley.workspace = true
+skrifa.workspace = true
+zeno.workspace = true

@@ -1,0 +1,4 @@
+[profile.default]
+test-threads = "num-cpus"
+slow-timeout = { period = "10s", terminate-after = 3 }
+fail-fast = false
