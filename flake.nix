@@ -66,7 +66,7 @@
 
             # Single fixed-output vendor derivation (runs locally once instead of
             # dispatching 600+ per-crate unpack derivations over SSH to nix-rosetta).
-            cargoHash = "sha256-jDKA8+Ux7XAs68qnAqavKjLPxx5zL6nZ/EUIDNky5Wg=";
+            cargoHash = "sha256-mVSgd9YeD2G5hdxmaXwgq6mhdPhpF4gvpno/5eFmtd0=";
 
             # Heavy Rust workspace build: require big-parallel so low-power laptops
             # delegate compilation to remote builders instead of compiling locally.
