@@ -81,28 +81,32 @@ Folio uses three complementary layers of verification (documented in [AGENTS.md]
 
 ![Three-tier verification architecture and captured stateful PBT and mutation testing telemetry](docs/screenshots/high-assurance.png)
 
-1. Tier 1 (red-green TDD, contracts, and mutation testing): red-green TDD tests (128 across five crates) lock in each feature's intended happy-path behavior and edge cases before implementation, while internal contracts verify core data-structure invariants after every operation. Mutation testing alters production logic on purpose to prove those tests actually catch behavior drift (`17/17` viable automated mutants caught on split-pane geometry and `13/13` viable semantic fault injections killed across Layer 1 and Layer 2 with `0` survivors).
-2. Tier 2 (transitive two-layer model checking): Layer 1 drives thousands of randomized internal state actions against both Folio's complex, heavily cached application state and a simple, uncached reference model of idealized behavior, proving they never diverge across caches, tabs, nested splits, text and block edits, undo/redo, and cold relaunches. Layer 2 drives real clicks, drags, and typing against the live widget tree, proving rendered UI state (pane pixel bounds, tab labels, dirty indicators, status-bar metrics, Outline headings, and modal backdrop isolation) matches the application state. Together, they prove transitively that end-to-end UI behavior matches the idealized model for any sequence of user actions.
+1. Tier 1 (red-green TDD, contracts, and mutation testing): red-green TDD tests (128 across five crates) lock in each feature's intended happy-path behavior and edge cases before implementation, while internal contracts verify core data-structure invariants after every operation. Mutation testing (`cargo-mutants` plus targeted semantic mutants when needed) alters production logic on purpose to prove tests actually catch behavior drift.
+2. Tier 2 (transitive two-layer model checking and mutation testing): Layer 1 drives thousands of randomized internal state actions against both Folio's complex, heavily cached application state and a simple, uncached reference model of idealized behavior, proving they never diverge across caches, tabs, nested splits, text and block edits, undo/redo, and cold relaunches. Layer 2 drives real clicks, drags, and typing against the live widget tree, proving rendered UI state (pane pixel bounds, tab labels, dirty indicators, status-bar metrics, Outline headings, and modal backdrop isolation) matches the application state. Together, they prove transitively that end-to-end UI behavior matches the idealized model for any sequence of user actions, and mutation testing across both layers (`17/17` viable `cargo-mutants` caught on split-pane geometry and `13/13` viable semantic fault injections killed across Layer 1 and Layer 2 with `0` survivors) proves each layer catches broken state or UI logic.
 3. Tier 3 (headless visual and UX QA critics): autonomous `gemini-4-hydrogen` subagents operate Folio headlessly under Wayland using only mouse and keyboard input and inspect screenshots like a human user. This catches qualitative visual and UX issues (spacing, contrast, alignment, typography, borders, and visual clutter) that functional and state checks cannot judge.
 
 ## Supported platforms and installation
 
-Folio supports Linux (`x86_64` and `aarch64`) and macOS (Apple Silicon `aarch64`). Every tagged release builds portable archives containing the `folio` binary, the bundled typefaces, and the compiled 886,841-word offline dictionary.
+Folio supports Linux (`x86_64` and `aarch64`) and macOS (Apple Silicon `aarch64`). The Nix flake produces every release artifact directly: two self-contained Linux AppImages and one standalone macOS `Folio.app` bundle, each including the `folio` binary, bundled typefaces, and compiled 886,841-word offline dictionary.
 
-| Platform | Target triple | Release artifact |
+| Platform | Nix system | Release artifact |
 |---|---|---|
-| Linux x86_64 | `x86_64-unknown-linux-gnu` | `folio-<tag>-x86_64-unknown-linux-gnu.tar.gz` |
-| Linux ARM64 | `aarch64-unknown-linux-gnu` | `folio-<tag>-aarch64-unknown-linux-gnu.tar.gz` |
-| macOS Apple Silicon | `aarch64-apple-darwin` | `Folio-<tag>-aarch64-apple-darwin.app.zip` and `.tar.gz` |
+| Linux x86_64 | `x86_64-linux` | `Folio-<tag>-x86_64.AppImage` |
+| Linux ARM64 | `aarch64-linux` | `Folio-<tag>-aarch64.AppImage` |
+| macOS Apple Silicon | `aarch64-darwin` | `Folio-<tag>-aarch64-apple-darwin.app.zip` |
 
-### Download a release binary
+### Download a release artifact
 
-Download the archive for your platform from [GitHub Releases](https://github.com/alexispurslane/folio/releases), verify it against `SHA256SUMS.txt`, unpack it, and run `bin/folio` (or open `Folio.app` on macOS). Folio finds its bundled fonts and dictionary automatically relative to the executable.
+Download the artifact for your platform from [GitHub Releases](https://github.com/alexispurslane/folio/releases) and verify its checksum against `SHA256SUMS.txt`.
 
-### Run or install with Nix
+- On Linux, mark the AppImage executable (`chmod +x Folio-<tag>-<arch>.AppImage`) and run it directly.
+- On macOS, unzip `Folio-<tag>-aarch64-apple-darwin.app.zip` and open `Folio.app`.
+
+### Run or build with Nix
 
 ```bash
-nix run github:alexispurslane/folio
+nix run github:alexispurslane/folio           # run Folio directly
+nix build github:alexispurslane/folio#release # build the AppImage (Linux) or Folio.app (macOS)
 ```
 
 ### Build and test from source

@@ -1,10 +1,20 @@
 {
   description = "Folio: high-speed WYSIWYG Markdown focus writer with print typography and Firefox citation sync";
 
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/c555305170f8bdcc9d420912c04cdf3d6d61d08c";
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/c555305170f8bdcc9d420912c04cdf3d6d61d08c";
+    nix-appimage = {
+      url = "github:ralismark/nix-appimage/28b2101de3f7d0a30e3fff0ed4b6862adba42939";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+  };
 
   outputs =
-    { self, nixpkgs }:
+    {
+      self,
+      nixpkgs,
+      nix-appimage,
+    }:
     let
       systems = [
         "x86_64-linux"
@@ -12,6 +22,7 @@
         "aarch64-darwin"
       ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+      folioVersion = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
 
       mkCommon =
         pkgs:
@@ -27,7 +38,6 @@
             pkgs.libxi
             pkgs.fontconfig
             pkgs.sqlite
-            pkgs.openssl
           ];
 
           bundledFonts = pkgs.symlinkJoin {
@@ -59,9 +69,11 @@
               ./crates
             ];
           };
+          bundledFontconfig = pkgs.makeFontsConf { fontDirectories = [ bundledFonts ]; };
+
           folio = pkgs.rustPlatform.buildRustPackage {
             pname = "folio";
-            version = "0.1.0";
+            version = folioVersion;
             src = folioSrc;
 
             # Single fixed-output vendor derivation (runs locally once instead of
@@ -87,7 +99,7 @@
             ++ linuxRuntimeLibs;
 
             FOLIO_FONT_DIR = "${bundledFonts}/share/fonts";
-            FONTCONFIG_FILE = pkgs.makeFontsConf { fontDirectories = [ bundledFonts ]; };
+            FONTCONFIG_FILE = bundledFontconfig;
             ICED_TEST_BACKEND = "tiny-skia";
             SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
 
@@ -98,7 +110,7 @@
                 genericName = "Markdown Focus Writer";
                 comment = "High-speed WYSIWYG Markdown focus writer with print typography and citation sync";
                 exec = "folio %F";
-                icon = "accessories-text-editor";
+                icon = "folio";
                 terminal = false;
                 categories = [
                   "Office"
@@ -128,6 +140,7 @@
 
             postInstall = ''
               install -Dm644 "$TMPDIR/folio-dict/en.fst" "$out/share/folio/en.fst"
+              install -Dm644 "${./assets/folio.svg}" "$out/share/icons/hicolor/scalable/apps/folio.svg"
               rm -f "$out/bin/folio-dict-build"
             '';
 
@@ -139,6 +152,7 @@
               )
               ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
                 wrapArgs+=(
+                  --run 'if [ -z "''${FONTCONFIG_FILE:-}" ] && [ ! -e /etc/fonts/fonts.conf ]; then export FONTCONFIG_FILE="${bundledFontconfig}"; fi'
                   --prefix LD_LIBRARY_PATH : "${pkgs.lib.makeLibraryPath linuxRuntimeLibs}"
                 )
               ''}
@@ -152,6 +166,364 @@
               mainProgram = "folio";
             };
           };
+
+          linuxPackages = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux (
+            let
+              archLabel = if pkgs.stdenv.hostPlatform.isAarch64 then "aarch64" else "x86_64";
+              runtime =
+                nix-appimage.appimage-runtimes.${pkgs.stdenv.hostPlatform.system}.appimage-type2-runtime;
+              runtimeLibDirs = pkgs.lib.makeLibraryPath (linuxRuntimeLibs ++ [ pkgs.glibc ]);
+
+              appimage =
+                pkgs.runCommand "Folio-${folioVersion}-${archLabel}.AppImage"
+                  {
+                    nativeBuildInputs = [
+                      pkgs.patchelf
+                      pkgs.squashfsTools
+                      pkgs.glibc.bin
+                      pkgs.binutils
+                    ];
+                  }
+                  ''
+                    set -euo pipefail
+
+                    appdir="$TMPDIR/AppDir"
+                    mkdir -p \
+                      "$appdir/usr/bin" \
+                      "$appdir/usr/lib" \
+                      "$appdir/usr/share/folio/fonts" \
+                      "$appdir/usr/share/applications" \
+                      "$appdir/usr/share/icons/hicolor/scalable/apps" \
+                      "$appdir/etc/ssl/certs" \
+                      "$appdir/etc/fonts"
+
+                    folioBin="${folio}/bin/.folio-wrapped"
+                    if [ ! -f "$folioBin" ]; then
+                      folioBin="${folio}/bin/folio"
+                    fi
+
+                    cp "$folioBin" "$appdir/usr/bin/folio"
+                    chmod 0755 "$appdir/usr/bin/folio"
+
+                    # Bundle compiled spellcheck dictionary, fonts, CA certificates, desktop entry, and icon.
+                    cp "${folio}/share/folio/en.fst" "$appdir/usr/share/folio/en.fst"
+                    cp -rL "${bundledFonts}/share/fonts/." "$appdir/usr/share/folio/fonts/"
+                    cp -L "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt" "$appdir/etc/ssl/certs/ca-bundle.crt"
+                    cp -L "${folio}/share/applications/folio.desktop" "$appdir/folio.desktop"
+                    cp -L "${folio}/share/applications/folio.desktop" "$appdir/usr/share/applications/folio.desktop"
+                    cp -L "${./assets/folio.svg}" "$appdir/folio.svg"
+                    cp -L "${./assets/folio.svg}" "$appdir/.DirIcon"
+                    cp -L "${./assets/folio.svg}" "$appdir/usr/share/icons/hicolor/scalable/apps/folio.svg"
+
+                    cat > "$appdir/etc/fonts/fonts.conf" <<'EOF'
+                    <?xml version="1.0"?>
+                    <!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+                    <fontconfig>
+                      <dir prefix="xdg">fonts</dir>
+                      <dir>~/.local/share/fonts</dir>
+                    </fontconfig>
+                    EOF
+
+                    # Bundle the dynamic linker (ld-linux-x86-64.so.2 or ld-linux-aarch64.so.1)
+                    # so Folio runs cleanly across Linux distributions without userns/chroot.
+                    interp=$(patchelf --print-interpreter "$folioBin")
+                    cp -L "$interp" "$appdir/usr/lib/ld-linux.so"
+                    chmod 0755 "$appdir/usr/lib/ld-linux.so"
+
+                    bundle_so() {
+                      local src="$1"
+                      [ -e "$src" ] || return 0
+                      local linkName real realBase
+                      linkName=$(basename "$src")
+                      real=$(readlink -f "$src")
+                      realBase=$(basename "$real")
+
+                      case "$linkName" in
+                        ld-linux*.so*) return 0 ;;
+                      esac
+                      case "$realBase" in
+                        ld-linux*.so*) return 0 ;;
+                      esac
+
+                      # Skip GNU ld linker scripts (such as libc.so) and copy only real ELF shared objects.
+                      if ! readelf -h "$real" >/dev/null 2>&1; then
+                        return 0
+                      fi
+
+                      if [ ! -e "$appdir/usr/lib/$realBase" ]; then
+                        cp -L "$real" "$appdir/usr/lib/$realBase"
+                        chmod 0755 "$appdir/usr/lib/$realBase"
+
+                        local soname
+                        soname=$(patchelf --print-soname "$real" 2>/dev/null || true)
+                        if [ -n "$soname" ] && [ "$soname" != "$realBase" ] && [ ! -e "$appdir/usr/lib/$soname" ]; then
+                          ln -s "$realBase" "$appdir/usr/lib/$soname"
+                        fi
+
+                        local deps dep
+                        deps=$(LD_LIBRARY_PATH="${runtimeLibDirs}" ldd "$real" 2>/dev/null \
+                          | awk '/=> \// { print $3 } /^\t\// { print $1 }' \
+                          | sort -u || true)
+                        for dep in $deps; do
+                          bundle_so "$dep"
+                        done
+                      fi
+
+                      if [ "$linkName" != "$realBase" ] && [ ! -e "$appdir/usr/lib/$linkName" ]; then
+                        ln -s "$realBase" "$appdir/usr/lib/$linkName"
+                      fi
+                    }
+
+                    # 1. Direct and transitive DT_NEEDED dependencies of folio.
+                    for dep in $(LD_LIBRARY_PATH="${runtimeLibDirs}" ldd "$folioBin" \
+                      | awk '/=> \// { print $3 } /^\t\// { print $1 }' \
+                      | sort -u); do
+                      bundle_so "$dep"
+                    done
+
+                    # 2. dlopen'd windowing, GPU loader, fontconfig, SQLite, and glibc DNS/NSS libraries.
+                    IFS=':' read -r -a libDirs <<< "${runtimeLibDirs}"
+                    for dir in "''${libDirs[@]}"; do
+                      [ -d "$dir" ] || continue
+                      for so in "$dir"/*.so "$dir"/*.so.[0-9]*; do
+                        [ -e "$so" ] || continue
+                        base=$(basename "$so")
+                        case "$base" in
+                          libwayland-*.so*|libxkbcommon*.so*|libvulkan.so*|libGL*.so*|libEGL*.so*|libOpenGL.so*|libX11*.so*|libXcursor.so*|libXrandr.so*|libXi.so*|libfontconfig.so*|libsqlite3.so*|libnss_files.so*|libnss_dns.so*|libresolv.so*)
+                            bundle_so "$so"
+                            ;;
+                        esac
+                      done
+                    done
+
+                    # Strip /nix/store RPATH/RUNPATH from every bundled ELF so zero Nix store refs remain.
+                    patchelf --remove-rpath "$appdir/usr/bin/folio"
+                    for elf in "$appdir/usr/lib"/*.so*; do
+                      [ -f "$elf" ] && [ ! -L "$elf" ] || continue
+                      [ "$(basename "$elf")" = "ld-linux.so" ] && continue
+                      patchelf --remove-rpath "$elf" 2>/dev/null || true
+                    done
+
+                    for elf in "$appdir/usr/bin/folio" "$appdir/usr/lib"/*.so*; do
+                      [ -f "$elf" ] && [ ! -L "$elf" ] || continue
+                      [ "$(basename "$elf")" = "ld-linux.so" ] && continue
+                      if patchelf --print-rpath "$elf" 2>/dev/null | grep -q '/nix/store/'; then
+                        echo "ERROR: $elf still has /nix/store RPATH" >&2
+                        exit 1
+                      fi
+                    done
+
+                    # Portable POSIX AppRun: zero user namespaces (works under Ubuntu 24.04 AppArmor),
+                    # zero chroot, and zero LD_LIBRARY_PATH pollution of host child processes (xdg-open).
+                    cat > "$appdir/AppRun" <<'EOF'
+                    #!/bin/sh
+                    set -eu
+                    APPDIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+                    export FOLIO_FONT_DIR="''${FOLIO_FONT_DIR:-$APPDIR/usr/share/folio/fonts}"
+                    export FOLIO_DICT_DIR="''${FOLIO_DICT_DIR:-$APPDIR/usr/share/folio}"
+                    export SSL_CERT_FILE="''${SSL_CERT_FILE:-$APPDIR/etc/ssl/certs/ca-bundle.crt}"
+                    if [ -z "''${FONTCONFIG_FILE:-}" ] && [ ! -e /etc/fonts/fonts.conf ]; then
+                      export FONTCONFIG_FILE="$APPDIR/etc/fonts/fonts.conf"
+                    fi
+                    exec "$APPDIR/usr/lib/ld-linux.so" \
+                      --inhibit-cache \
+                      --argv0 "''${ARGV0:-$0}" \
+                      --library-path "$APPDIR/usr/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}:/run/opengl-driver/lib:/usr/lib/x86_64-linux-gnu:/usr/lib/aarch64-linux-gnu:/usr/lib64:/usr/lib" \
+                      "$APPDIR/usr/bin/folio" "$@"
+                    EOF
+                    chmod 0755 "$appdir/AppRun"
+
+                    runtimeSize=$(stat -L -c%s "${runtime}")
+                    mksquashfs "$appdir" "$out" \
+                      -offset "$runtimeSize" \
+                      -comp zstd \
+                      -Xcompression-level 12 \
+                      -all-root \
+                      -noappend
+                    dd if="${runtime}" of="$out" conv=notrunc status=none
+                    chmod 0755 "$out"
+                  '';
+            in
+            {
+              inherit appimage;
+              release = appimage;
+            }
+          );
+
+          darwinPackages = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin (
+            let
+              macosApp = pkgs.stdenv.mkDerivation {
+                pname = "folio-macos-app";
+                version = folioVersion;
+                dontUnpack = true;
+                dontFixup = true;
+
+                nativeBuildInputs = [
+                  pkgs.darwin.cctools
+                  pkgs.darwin.sigtool
+                ];
+
+                installPhase = ''
+                  runHook preInstall
+
+                  app="$out/Folio.app"
+                  mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/fonts" "$app/Contents/Frameworks"
+
+                  # Copy the real Mach-O binary rather than the Nix wrapProgram bash script.
+                  if [ -f "${folio}/bin/.folio-wrapped" ]; then
+                    cp "${folio}/bin/.folio-wrapped" "$app/Contents/MacOS/folio"
+                  else
+                    cp "${folio}/bin/folio" "$app/Contents/MacOS/folio"
+                  fi
+                  chmod 0755 "$app/Contents/MacOS/folio"
+
+                  # Bundle the compiled spellcheck FST and dereferenced bundled fonts.
+                  # Folio resolves ../Resources/en.fst and ../Resources/fonts relative to the executable.
+                  cp "${folio}/share/folio/en.fst" "$app/Contents/Resources/en.fst"
+                  cp -rL "${bundledFonts}/share/fonts/." "$app/Contents/Resources/fonts/"
+
+                  get_nix_rpaths() {
+                    otool -l "$1" | awk '
+                      /cmd LC_RPATH/ { in_rpath = 1; next }
+                      in_rpath && /path / { print $2; in_rpath = 0 }
+                    ' | grep '^/nix/store/' || true
+                  }
+
+                  # Recursively copy every /nix/store/*.dylib (direct or @rpath) into Contents/Frameworks/
+                  # so Folio.app runs cleanly on any Apple Silicon Mac without Nix installed.
+                  relocate_dylibs() {
+                    local target="$1"
+                    local rpaths
+                    rpaths=$(get_nix_rpaths "$target")
+                    local deps
+                    deps=$(otool -L "$target" | tail -n +2 | awk '{print $1}')
+
+                    for dep in $deps; do
+                      local resolved=""
+                      case "$dep" in
+                        /nix/store/*)
+                          resolved="$dep"
+                          ;;
+                        @rpath/*)
+                          local rel="''${dep#@rpath/}"
+                          for rp in $rpaths; do
+                            if [ -e "$rp/$rel" ]; then
+                              resolved="$rp/$rel"
+                              break
+                            fi
+                          done
+                          ;;
+                        *)
+                          continue
+                          ;;
+                      esac
+
+                      if [ -z "$resolved" ]; then
+                        echo "ERROR: could not resolve $dep for $target" >&2
+                        exit 1
+                      fi
+
+                      local base
+                      base=$(basename "$resolved")
+                      local dest="$app/Contents/Frameworks/$base"
+                      if [ ! -f "$dest" ]; then
+                        cp -L "$resolved" "$dest"
+                        chmod 0755 "$dest"
+                        install_name_tool -id "@executable_path/../Frameworks/$base" "$dest"
+                        relocate_dylibs "$dest"
+                      fi
+                      install_name_tool -change "$dep" "@executable_path/../Frameworks/$base" "$target"
+                    done
+
+                    for rp in $rpaths; do
+                      install_name_tool -delete_rpath "$rp" "$target"
+                    done
+                  }
+
+                  relocate_dylibs "$app/Contents/MacOS/folio"
+
+                  # Fail the build if any Mach-O binary or rpath still references /nix/store.
+                  for bin in "$app/Contents/MacOS/folio" "$app/Contents/Frameworks"/*.dylib; do
+                    [ -e "$bin" ] || continue
+                    if otool -L "$bin" | grep -q '/nix/store/'; then
+                      echo "ERROR: $bin still links /nix/store:" >&2
+                      otool -L "$bin" >&2
+                      exit 1
+                    fi
+                    if [ -n "$(get_nix_rpaths "$bin")" ]; then
+                      echo "ERROR: $bin still has /nix/store LC_RPATH:" >&2
+                      get_nix_rpaths "$bin" >&2
+                      exit 1
+                    fi
+                  done
+
+                  rmdir "$app/Contents/Frameworks" 2>/dev/null || true
+
+                  cat > "$app/Contents/Info.plist" <<EOF
+                  <?xml version="1.0" encoding="UTF-8"?>
+                  <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+                  <plist version="1.0">
+                  <dict>
+                    <key>CFBundleDevelopmentRegion</key>
+                    <string>en</string>
+                    <key>CFBundleExecutable</key>
+                    <string>folio</string>
+                    <key>CFBundleIdentifier</key>
+                    <string>dev.alexispurslane.folio</string>
+                    <key>CFBundleInfoDictionaryVersion</key>
+                    <string>6.0</string>
+                    <key>CFBundleName</key>
+                    <string>Folio</string>
+                    <key>CFBundlePackageType</key>
+                    <string>APPL</string>
+                    <key>CFBundleShortVersionString</key>
+                    <string>${folioVersion}</string>
+                    <key>CFBundleVersion</key>
+                    <string>${folioVersion}</string>
+                    <key>LSMinimumSystemVersion</key>
+                    <string>13.0</string>
+                    <key>NSHighResolutionCapable</key>
+                    <true/>
+                    <key>CFBundleDocumentTypes</key>
+                    <array>
+                      <dict>
+                        <key>CFBundleTypeName</key>
+                        <string>Markdown Document</string>
+                        <key>CFBundleTypeRole</key>
+                        <string>Editor</string>
+                        <key>CFBundleTypeExtensions</key>
+                        <array>
+                          <string>md</string>
+                          <string>markdown</string>
+                          <string>folio</string>
+                        </array>
+                      </dict>
+                    </array>
+                  </dict>
+                  </plist>
+                  EOF
+
+                  # Ad-hoc sign every Mach-O binary so Folio.app executes on Apple Silicon.
+                  source "${pkgs.darwin.signingUtils}"
+                  for lib in "$app/Contents/Frameworks"/*.dylib; do
+                    [ -e "$lib" ] || continue
+                    sign "$lib"
+                  done
+                  sign "$app/Contents/MacOS/folio"
+
+                  runHook postInstall
+                '';
+
+                meta = folio.meta // {
+                  description = "Standalone macOS Folio.app application bundle";
+                };
+              };
+            in
+            {
+              macos-app = macosApp;
+              release = macosApp;
+            }
+          );
         in
         {
           inherit folio;
@@ -165,6 +537,8 @@
             ];
           };
         }
+        // linuxPackages
+        // darwinPackages
       );
 
       devShells = forAllSystems (

@@ -139,6 +139,8 @@ jobs:
 
   nix-build:
     name: Nix flake build (${{ matrix.system }})
+    needs: [lint, test]
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -158,7 +160,26 @@ jobs:
           extra-conf: |
             system-features = nixos-test benchmark big-parallel
 
-      - name: Build and verify Nix package
+      - name: Build and verify Nix package and release artifact
+        shell: bash
         run: |
-          nix build .#folio --print-out-paths
-          ./result/bin/folio --version
+          set -euo pipefail
+          nix build .#folio -o folio-out --print-out-paths
+          ./folio-out/bin/folio --version
+
+          nix build .#release -o release-out --print-out-paths
+          if [[ "${{ runner.os }}" == "Linux" ]]; then
+            ls -lhL release-out
+            ./release-out --appimage-extract-and-run --version
+          else
+            ls -la release-out/Folio.app/Contents/MacOS
+            for bin in release-out/Folio.app/Contents/MacOS/folio release-out/Folio.app/Contents/Frameworks/*.dylib; do
+              [ -e "$bin" ] || continue
+              if otool -L "$bin" | grep -q '/nix/store/'; then
+                echo "Unexpected /nix/store dependency in $bin:" >&2
+                otool -L "$bin" >&2
+                exit 1
+              fi
+            done
+            ./release-out/Folio.app/Contents/MacOS/folio --version
+          fi
