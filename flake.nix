@@ -393,19 +393,18 @@
                   # so Folio.app runs cleanly on any Apple Silicon Mac without Nix installed.
                   relocate_dylibs() {
                     local target="$1"
-                    local rpaths
+                    local rpaths deps dep resolved rel rp base dest
                     rpaths=$(get_nix_rpaths "$target")
-                    local deps
                     deps=$(otool -L "$target" | tail -n +2 | awk '{print $1}')
 
                     for dep in $deps; do
-                      local resolved=""
+                      resolved=""
                       case "$dep" in
                         /nix/store/*)
                           resolved="$dep"
                           ;;
                         @rpath/*)
-                          local rel="''${dep#@rpath/}"
+                          rel="''${dep#@rpath/}"
                           for rp in $rpaths; do
                             if [ -e "$rp/$rel" ]; then
                               resolved="$rp/$rel"
@@ -423,9 +422,8 @@
                         exit 1
                       fi
 
-                      local base
                       base=$(basename "$resolved")
-                      local dest="$app/Contents/Frameworks/$base"
+                      dest="$app/Contents/Frameworks/$base"
                       if [ ! -f "$dest" ]; then
                         cp -L "$resolved" "$dest"
                         chmod 0755 "$dest"
