@@ -20,9 +20,9 @@ mod workspace_view;
 pub use search_ops::{SearchPanelMode, SearchPanelState};
 pub use widgets::map_global_keyboard_event;
 
+use crate::doc_map::DocumentMapData;
 use crate::doc_widget::{DocumentSignal, LiveTabModel, SharedRenderServices};
 use crate::font_preview::{FontPreviewKey, FontPreviewViewport, render_font_preview_rgba};
-use crate::match_review::{MatchMinimapData, build_match_minimap_from_spell};
 use crate::render_list::{
     FocusDimmingMode, SearchHighlightOverlay, UiBlockCache, VisibleBlockRect, VisibleCitationRect,
 };
@@ -119,6 +119,7 @@ pub struct FolioUiSnapshot {
     pub default_citation_style: CitationStyle,
     pub default_placement: BibliographyPlacement,
     pub panels: PanelSettings,
+    pub left_drawer_tab: LeftDrawer,
     pub right_drawer_tab: RightDrawer,
     pub overlays: OverlaySnapshot,
     pub settings_tab: SettingsTab,
@@ -160,13 +161,21 @@ pub fn run() -> iced::Result {
     app.run()
 }
 
-/// Which tab is active inside the right Inspector panel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum RightDrawer {
-    DocumentCitations,
-    AllBookmarks,
+/// Which tab is active inside the left Document panel (`Outline`, `Search`, `Spelling`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum LeftDrawer {
+    #[default]
+    Outline,
     Search,
     Spelling,
+}
+
+/// Which tab is active inside the right Sources panel (`Citations`, `Library`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum RightDrawer {
+    #[default]
+    DocumentCitations,
+    AllBookmarks,
 }
 
 /// Submenu expanded alongside the titlebar File dropdown.
@@ -202,6 +211,7 @@ pub(super) struct ChromeState {
     pub(super) outline_open: bool,
     pub(super) right_panel_open: bool,
     pub(super) window_maximized: bool,
+    pub(super) left_drawer_tab: LeftDrawer,
     pub(super) right_drawer_tab: RightDrawer,
     pub(super) settings_tab: SettingsTab,
     pub(super) file_menu_sub: FileMenuSubmenu,
@@ -401,6 +411,7 @@ pub struct OpenDocument {
     pub formatted: FormattedDocumentCitations,
     pub headings: Vec<HeadingEntry>,
     pub outline_version: u64,
+    pub collapsed_headings: Arc<std::collections::BTreeSet<u64>>,
     pub citation_job_seq: u64,
     pub citation_style: CitationStyle,
     pub placement: BibliographyPlacement,
@@ -548,8 +559,11 @@ pub enum Message {
     StepLineHeight(f32),
     StepMeasure(f32),
 
-    // Left Outline, right Inspector, and tabbed Settings modal
+    // Left Document panel (Outline, Search, Spelling), right Sources panel, and Settings modal
     ToggleOutline,
+    SelectLeftDrawer(LeftDrawer),
+    ToggleLeftDrawer(LeftDrawer),
+    ToggleDocumentMapSection(u64),
     ToggleRightPanel,
     SelectRightDrawer(RightDrawer),
     ToggleDrawer(RightDrawer),
@@ -726,7 +740,8 @@ pub struct FolioApp {
     pub(super) personal_dict: PersonalDictionary,
     pub(super) session_ignore_words: HashSet<String>,
     pub(super) last_spell_revision: u64,
-    pub(super) spell_minimap_data: Arc<MatchMinimapData>,
+    pub(super) doc_map_data: Arc<DocumentMapData>,
+    pub(super) doc_map_key: Option<(DocId, u64, LeftDrawer)>,
     pub(super) focused_spell_issue_idx: Option<usize>,
     pub(super) focused_spell_issue: Option<(usize, std::ops::Range<usize>)>,
     pub search: SearchPanelState,
@@ -948,6 +963,7 @@ fn build_initial_document(
             formatted: FormattedDocumentCitations::default(),
             headings: first_headings,
             outline_version: first_version,
+            collapsed_headings: Arc::new(std::collections::BTreeSet::new()),
             citation_job_seq: 0,
             citation_style: first_cite_cfg.citation_style,
             placement: first_cite_cfg.placement,
@@ -1139,7 +1155,8 @@ impl FolioApp {
             personal_dict,
             session_ignore_words: HashSet::new(),
             last_spell_revision: 0,
-            spell_minimap_data: Arc::new(MatchMinimapData::default()),
+            doc_map_data: Arc::new(DocumentMapData::default()),
+            doc_map_key: None,
             focused_spell_issue_idx: None,
             focused_spell_issue: None,
             search: SearchPanelState::default(),
@@ -1148,6 +1165,7 @@ impl FolioApp {
                 outline_open: settings.panels.outline_open,
                 right_panel_open: settings.panels.right_panel_open,
                 window_maximized: false,
+                left_drawer_tab: settings.left_drawer_tab,
                 right_drawer_tab: settings.right_drawer_tab,
                 settings_tab: SettingsTab::Typography,
                 file_menu_sub: FileMenuSubmenu::None,
@@ -1195,27 +1213,18 @@ impl FolioApp {
         if app.is_right_drawer_open(RightDrawer::AllBookmarks) {
             boot_tasks.push(app.refresh_bookmarks_drawer_cache());
         }
-        if app.is_right_drawer_open(RightDrawer::Search) {
+        if app.is_left_drawer_open(LeftDrawer::Search) {
             app.recompute_active_search();
         }
+        app.refresh_active_doc_map();
         if app.cloud_sync.creds.is_some() {
             boot_tasks.push(app.spawn_cloud_sync());
         }
         (app, Task::batch(boot_tasks))
     }
 
-    pub(super) fn refresh_spell_minimap_cache(&mut self) {
-        if !self.spellcheck_enabled {
-            self.spell_minimap_data = self
-                .active_document()
-                .and_then(|open| open.doc.lock().ok())
-                .map(|buf| Arc::new(crate::match_review::build_match_minimap_from_doc(&buf, &[])))
-                .unwrap_or_default();
-            return;
-        }
-        let minimap = self.services.spell_cache.minimap();
-        let issues = self.services.spell_cache.doc_issues();
-        self.spell_minimap_data = Arc::new(build_match_minimap_from_spell(&minimap, &issues));
+    pub(super) fn is_left_drawer_open(&self, drawer: LeftDrawer) -> bool {
+        self.chrome.outline_open && self.chrome.left_drawer_tab == drawer
     }
 
     pub(super) fn is_right_drawer_open(&self, drawer: RightDrawer) -> bool {
@@ -1223,6 +1232,7 @@ impl FolioApp {
     }
 
     pub(super) fn refresh_active_outline(&mut self) {
+        let mut expected_key = None;
         if let Some(doc_id) = self.active_doc_id()
             && let Some(open) = self.documents.get_mut(&doc_id)
             && let Ok(buf) = open.doc.lock()
@@ -1232,6 +1242,10 @@ impl FolioApp {
                 open.headings = extract_headings(&buf);
                 open.outline_version = ver;
             }
+            expected_key = Some((doc_id, ver, self.chrome.left_drawer_tab));
+        }
+        if self.doc_map_key != expected_key {
+            self.refresh_active_doc_map();
         }
     }
 
@@ -1305,6 +1319,7 @@ impl FolioApp {
                 outline_open: self.chrome.outline_open,
                 right_panel_open: self.chrome.right_panel_open,
             },
+            left_drawer_tab: self.chrome.left_drawer_tab,
             right_drawer_tab: self.chrome.right_drawer_tab,
             recent_files: self.recent_files.clone(),
             document_citations: self.document_citations.clone(),

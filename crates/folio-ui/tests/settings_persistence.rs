@@ -2,7 +2,7 @@ use folio_cite::{BibliographyPlacement, CitationStyle};
 use folio_core::KeymapMode;
 use folio_spell::{PersonalDictionary, SpellDictionary};
 use folio_typo::{AlignmentMode, ArticleFont, FontLibrary, RasterMode};
-use folio_ui::app::{FolioBootConfig, Message, RightDrawer};
+use folio_ui::app::{FolioBootConfig, LeftDrawer, Message, RightDrawer};
 use folio_ui::settings::{
     AppSettings, DocumentCitationSettings, MAX_RECENT_FILES, OpenTypeSettings, PanelSettings,
     SETTINGS_SCHEMA_VERSION, default_settings_path,
@@ -66,7 +66,8 @@ fn settings_round_trip_every_field_through_json_file_atomically() {
             outline_open: true,
             right_panel_open: true,
         },
-        right_drawer_tab: RightDrawer::Spelling,
+        left_drawer_tab: LeftDrawer::Spelling,
+        right_drawer_tab: RightDrawer::AllBookmarks,
         recent_files: vec![PathBuf::from("/tmp/a.md"), PathBuf::from("/tmp/b.folio")],
         document_citations: BTreeMap::from([(
             PathBuf::from("/tmp/a.md"),
@@ -117,13 +118,26 @@ fn settings_migrates_legacy_active_drawer_and_deduplicates_capped_recent_files()
         RightDrawer::DocumentCitations
     );
 
-    // Legacy `"active_drawer": "Spelling"` opens the right Inspector panel on Spelling.
+    // Legacy `"active_drawer": "Spelling"` opens the left Document panel on Spelling.
     let legacy_spell = dir.path().join("legacy_spell.json");
     fs::write(&legacy_spell, r#"{"active_drawer":"Spelling"}"#).expect("write");
     let loaded_spell = AppSettings::load_from_path(&legacy_spell);
-    assert!(!loaded_spell.panels.outline_open);
-    assert!(loaded_spell.panels.right_panel_open);
-    assert_eq!(loaded_spell.right_drawer_tab, RightDrawer::Spelling);
+    assert!(loaded_spell.panels.outline_open);
+    assert!(!loaded_spell.panels.right_panel_open);
+    assert_eq!(loaded_spell.left_drawer_tab, LeftDrawer::Spelling);
+
+    // Pre-split `"right_drawer_tab": "Search"` / `"Spelling"` migrates onto `left_drawer_tab`.
+    let legacy_right_search = dir.path().join("legacy_right_search.json");
+    fs::write(
+        &legacy_right_search,
+        r#"{"right_panel_open":true,"right_drawer_tab":"Search"}"#,
+    )
+    .expect("write");
+    let migrated = AppSettings::load_from_path(&legacy_right_search);
+    assert!(migrated.panels.outline_open);
+    assert!(!migrated.panels.right_panel_open);
+    assert_eq!(migrated.left_drawer_tab, LeftDrawer::Search);
+    assert_eq!(migrated.right_drawer_tab, RightDrawer::DocumentCitations);
 
     // Recent files stay newest-first, deduplicated, and capped at MAX_RECENT_FILES.
     let mut s = AppSettings::default();
@@ -172,6 +186,26 @@ fn settings_load_recovers_missing_partial_and_corrupt_files_with_defaults() {
     assert_eq!(
         AppSettings::load_from_path(&corrupt),
         AppSettings::default()
+    );
+
+    let unknown_tabs = dir.path().join("unknown_tabs.json");
+    fs::write(
+        &unknown_tabs,
+        r#"{"theme":"DarkInk","outline_open":true,"right_panel_open":true,"left_drawer_tab":"Bogus","right_drawer_tab":"Citations"}"#,
+    )
+    .expect("write unknown tabs");
+    let loaded_unknown = AppSettings::load_from_path(&unknown_tabs);
+    assert_eq!(
+        loaded_unknown.theme,
+        PaperTheme::DarkInk,
+        "unknown drawer tab values must not discard the rest of settings.json"
+    );
+    assert!(loaded_unknown.panels.outline_open);
+    assert!(loaded_unknown.panels.right_panel_open);
+    assert_eq!(loaded_unknown.left_drawer_tab, LeftDrawer::Outline);
+    assert_eq!(
+        loaded_unknown.right_drawer_tab,
+        RightDrawer::DocumentCitations
     );
 }
 

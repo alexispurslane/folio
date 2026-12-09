@@ -8,7 +8,7 @@ Every UI surface in Folio falls into one of two archetypes. Pick the archetype b
 
 | Archetype | Where to use it | Visual goal | Primitives to use | Avoid |
 |---|---|---|---|---|
-| Embedded utility panel | Right Inspector drawers (`Citations`, `Library`, `Search`, `Spelling`), Left `Outline`, titlebar, floating menus, hover cards | Dense, embedded, utilitarian chrome for one live workflow next to the manuscript | Edge-to-edge `kit::hairline_h`, `kit::tinted_band_surface`, `kit::segmented_control`, `kit::toggle_chip_group`, `kit::match_stepper`, `kit::subtle_button` | `kit::topic_section` headings, nested `kit::grouped_card` boxes |
+| Embedded utility panel | Left Document panel (`Outline`, `Search`, `Spelling`), Right Sources panel (`Citations`, `Library`), titlebar, floating menus, hover cards | Dense, embedded, utilitarian chrome for one live workflow next to the manuscript | Edge-to-edge `kit::hairline_h`, `kit::tinted_band_surface`, `kit::segmented_control`, `kit::toggle_chip_group`, `kit::match_stepper`, `kit::subtle_button` | `kit::topic_section` headings, nested `kit::grouped_card` boxes |
 | Multi-topic page or form | `Settings` modal tabs, `Citation Editor` modal, multi-section configuration or import dialogs | Scannable standalone surface covering several distinct topics or attribute groups | `kit::topic_section`, `kit::grouped_card`, `kit::labeled_row`, `kit::labeled_field`, `kit::modal_dialog`, bespoke compound cards for tightly coupled instruments (such as the Font workbench) | Flat stacks of unrelated controls, faint 11 px muted text acting as section titles |
 
 ### The one-question test

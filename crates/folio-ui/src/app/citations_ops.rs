@@ -3,11 +3,11 @@
 
 use super::widgets::citation_items_equal;
 use super::{
-    AutocompleteState, BOOKMARKS_PAGE_SIZE, ContextSpellHit, FolioApp, ManualAutocompleteEntry,
-    Message, OpenDocument, RightDrawer,
+    AutocompleteState, BOOKMARKS_PAGE_SIZE, ContextSpellHit, FolioApp, LeftDrawer,
+    ManualAutocompleteEntry, Message, OpenDocument, RightDrawer,
 };
+use crate::doc_map::focused_document_map_y;
 use crate::kit::rgba;
-use crate::spell_minimap::focused_issue_minimap_y;
 use crate::workspace::{DocId, PaneId};
 use arc_swap::ArcSwap;
 use crossbeam_channel::{Sender, unbounded};
@@ -804,9 +804,10 @@ impl FolioApp {
             }
         }
 
-        if self.is_right_drawer_open(RightDrawer::Spelling) {
-            let minimap = self.services.spell_cache.minimap();
-            if let Some(pill_y) = focused_issue_minimap_y(&minimap, &issues, idx, 290.0) {
+        if self.is_left_drawer_open(LeftDrawer::Spelling) {
+            let collapsed = self.active_collapsed_headings();
+            if let Some(pill_y) = focused_document_map_y(&self.doc_map_data, &collapsed, idx, 296.0)
+            {
                 return operation::scroll_to(
                     Id::new("spelling-minimap-scroll"),
                     scrollable::AbsoluteOffset {

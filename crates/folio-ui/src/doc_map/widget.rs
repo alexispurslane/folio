@@ -1,0 +1,931 @@
+use super::{
+    DocumentMapData, DocumentMapHit, DocumentMapItem, DocumentMapItemVisual, DocumentMapLayout,
+    DocumentMapPill, PAD_X, compute_document_map_layout, hit_test_document_map,
+};
+use crate::match_review::MatchReviewColors;
+use crate::theme::ThemePalette;
+use iced::advanced::layout::{self, Layout};
+use iced::advanced::renderer::{self, Quad};
+use iced::advanced::text::{self as adv_text, Renderer as TextRenderer};
+use iced::advanced::widget::Operation;
+use iced::advanced::widget::tree::{self, Tree};
+use iced::advanced::{Clipboard, Shell, Widget};
+use iced::mouse;
+use iced::{
+    Background, Border, Color, Element, Event, Font, Length, Pixels, Point, Rectangle, Shadow, Size,
+};
+use std::collections::BTreeSet;
+use std::ops::Range;
+use std::sync::Arc;
+
+#[derive(Default)]
+struct DocMapWidgetState {
+    cached_data: Option<Arc<DocumentMapData>>,
+    cached_collapsed: Option<Arc<BTreeSet<u64>>>,
+    cached_width_q: u32,
+    layout: DocumentMapLayout,
+}
+
+impl DocMapWidgetState {
+    fn ensure_layout(
+        &mut self,
+        data: &Arc<DocumentMapData>,
+        collapsed: &Arc<BTreeSet<u64>>,
+        width: f32,
+    ) -> &DocumentMapLayout {
+        let w_q = (width.max(120.0) * 2.0).round() as u32;
+        let same_data = self
+            .cached_data
+            .as_ref()
+            .is_some_and(|prev| Arc::ptr_eq(prev, data));
+        let same_collapsed = self
+            .cached_collapsed
+            .as_ref()
+            .is_some_and(|prev| Arc::ptr_eq(prev, collapsed));
+        if !same_data || !same_collapsed || self.cached_width_q != w_q {
+            self.layout = compute_document_map_layout(data, collapsed, width);
+            self.cached_data = Some(Arc::clone(data));
+            self.cached_collapsed = Some(Arc::clone(collapsed));
+            self.cached_width_q = w_q;
+        }
+        &self.layout
+    }
+}
+
+/// Immutable presentation parameters for [`UnifiedDocumentMap`].
+#[derive(Debug, Clone)]
+pub struct UnifiedDocumentMapView {
+    pub data: Arc<DocumentMapData>,
+    pub collapsed_headings: Arc<BTreeSet<u64>>,
+    pub viewport_blocks: Option<Range<usize>>,
+    pub show_highlights: bool,
+    pub focused_match_idx: Option<usize>,
+    pub colors: MatchReviewColors,
+    pub palette: ThemePalette,
+}
+
+/// Callbacks dispatched when clicking chevrons, highlighted matches, or blocks in the map.
+pub struct UnifiedDocumentMapHandlers<Message> {
+    pub on_toggle_collapse: Option<Box<dyn Fn(u64) -> Message>>,
+    pub on_select_match: Box<dyn Fn(usize) -> Message>,
+    pub on_select_block: Box<dyn Fn(usize) -> Message>,
+}
+
+/// Virtualized unified interactive document map widget shared by Outline, Search, and Spelling.
+pub struct UnifiedDocumentMap<Message> {
+    view: UnifiedDocumentMapView,
+    handlers: UnifiedDocumentMapHandlers<Message>,
+}
+
+impl<Message> UnifiedDocumentMap<Message> {
+    pub fn new(
+        view: UnifiedDocumentMapView,
+        handlers: UnifiedDocumentMapHandlers<Message>,
+    ) -> Self {
+        Self { view, handlers }
+    }
+}
+
+struct DrawPalette {
+    ink: Color,
+    muted_ink: Color,
+    pill_normal: Color,
+    border: Color,
+    paper: Color,
+    code_bg: Color,
+    chrome_bg: Color,
+    accent: Color,
+    highlight: Color,
+    focus_bg: Color,
+    show_highlights: bool,
+    focused_match_idx: Option<usize>,
+}
+
+fn fill_simple_quad<Renderer: iced::advanced::graphics::core::Renderer>(
+    renderer: &mut Renderer,
+    bounds: Rectangle,
+    color: Color,
+    radius: f32,
+) {
+    renderer.fill_quad(
+        Quad {
+            bounds,
+            border: Border {
+                radius: radius.into(),
+                ..Border::default()
+            },
+            shadow: Shadow::default(),
+            snap: true,
+        },
+        Background::Color(color),
+    );
+}
+
+fn fill_bordered_quad<Renderer: iced::advanced::graphics::core::Renderer>(
+    renderer: &mut Renderer,
+    bounds: Rectangle,
+    fill: Color,
+    border_col: Color,
+    radius: f32,
+) {
+    renderer.fill_quad(
+        Quad {
+            bounds,
+            border: Border {
+                color: border_col,
+                width: 1.0,
+                radius: radius.into(),
+            },
+            shadow: Shadow::default(),
+            snap: true,
+        },
+        Background::Color(fill),
+    );
+}
+
+fn draw_chevron_quads<Renderer: iced::advanced::graphics::core::Renderer>(
+    renderer: &mut Renderer,
+    cx: f32,
+    cy: f32,
+    collapsed: bool,
+    color: Color,
+) {
+    if collapsed {
+        // Right-pointing miniature triangle (▸) built from 3 crisp vertical steps.
+        fill_simple_quad(
+            renderer,
+            Rectangle::new(Point::new(cx - 2.0, cy - 3.0), Size::new(1.5, 6.0)),
+            color,
+            0.5,
+        );
+        fill_simple_quad(
+            renderer,
+            Rectangle::new(Point::new(cx - 0.5, cy - 2.0), Size::new(1.5, 4.0)),
+            color,
+            0.5,
+        );
+        fill_simple_quad(
+            renderer,
+            Rectangle::new(Point::new(cx + 1.0, cy - 1.0), Size::new(1.5, 2.0)),
+            color,
+            0.5,
+        );
+    } else {
+        // Down-pointing miniature triangle (▾) built from 3 crisp horizontal steps.
+        fill_simple_quad(
+            renderer,
+            Rectangle::new(Point::new(cx - 3.0, cy - 2.0), Size::new(6.0, 1.5)),
+            color,
+            0.5,
+        );
+        fill_simple_quad(
+            renderer,
+            Rectangle::new(Point::new(cx - 2.0, cy - 0.5), Size::new(4.0, 1.5)),
+            color,
+            0.5,
+        );
+        fill_simple_quad(
+            renderer,
+            Rectangle::new(Point::new(cx - 1.0, cy + 1.0), Size::new(2.0, 1.5)),
+            color,
+            0.5,
+        );
+    }
+}
+
+fn draw_viewport_bracket<Renderer: iced::advanced::graphics::core::Renderer>(
+    renderer: &mut Renderer,
+    layout: &DocumentMapLayout,
+    viewport_blocks: &Range<usize>,
+    bounds: Rectangle,
+    accent: [f32; 4],
+) {
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for it in &layout.items {
+        let overlaps =
+            it.block_idx < viewport_blocks.end && it.covered_block_end > viewport_blocks.start;
+        if overlaps {
+            min_y = min_y.min(it.y_top);
+            max_y = max_y.max(it.y_bot);
+        }
+    }
+    if !min_y.is_finite() || !max_y.is_finite() {
+        return;
+    }
+    let band = Rectangle {
+        x: bounds.x + 4.0,
+        y: bounds.y + (min_y - 3.0).max(2.0),
+        width: (bounds.width - 8.0).max(16.0),
+        height: (max_y - min_y + 6.0).max(10.0),
+    };
+    let tint = Color::from_rgba(accent[0], accent[1], accent[2], 0.08);
+    fill_simple_quad(renderer, band, tint, 5.0);
+    let rail = Rectangle {
+        x: band.x,
+        y: band.y + 1.0,
+        width: 2.5,
+        height: (band.height - 2.0).max(4.0),
+    };
+    fill_simple_quad(
+        renderer,
+        rail,
+        Color::from_rgba(accent[0], accent[1], accent[2], 0.85),
+        1.5,
+    );
+}
+
+fn draw_pill<Renderer: iced::advanced::graphics::core::Renderer>(
+    renderer: &mut Renderer,
+    pill: &DocumentMapPill,
+    origin: Point,
+    dp: &DrawPalette,
+) {
+    let rect = Rectangle {
+        x: origin.x + pill.x,
+        y: origin.y + pill.y,
+        width: pill.width,
+        height: pill.height,
+    };
+    let is_hit = dp.show_highlights && pill.match_idx.is_some();
+    let is_focused =
+        is_hit && dp.focused_match_idx.is_some() && pill.match_idx == dp.focused_match_idx;
+
+    if is_focused {
+        renderer.fill_quad(
+            Quad {
+                bounds: Rectangle {
+                    x: rect.x - 2.0,
+                    y: rect.y - 2.0,
+                    width: rect.width + 4.0,
+                    height: rect.height + 4.0,
+                },
+                border: Border {
+                    color: dp.accent,
+                    width: 1.5,
+                    radius: 3.5.into(),
+                },
+                shadow: Shadow::default(),
+                snap: true,
+            },
+            Background::Color(dp.focus_bg),
+        );
+    }
+
+    let fill = if is_hit { dp.highlight } else { dp.pill_normal };
+    let draw_rect = if is_hit {
+        Rectangle {
+            y: rect.y - 0.5,
+            height: rect.height + 1.0,
+            ..rect
+        }
+    } else {
+        rect
+    };
+    fill_simple_quad(renderer, draw_rect, fill, draw_rect.height * 0.5);
+}
+
+fn item_highlight_state(item: &DocumentMapItem, dp: &DrawPalette) -> (bool, bool) {
+    if !dp.show_highlights {
+        return (false, false);
+    }
+    let direct_hit = item.first_match.is_some();
+    let direct_focus = dp
+        .focused_match_idx
+        .is_some_and(|f| item.has_match_indices.contains(&f));
+    (direct_hit, direct_focus)
+}
+
+fn draw_heading_item<Renderer>(
+    renderer: &mut Renderer,
+    item: &DocumentMapItem,
+    bounds: Rectangle,
+    dp: &DrawPalette,
+) where
+    Renderer: iced::advanced::graphics::core::Renderer + TextRenderer<Font = Font>,
+{
+    let DocumentMapItemVisual::Heading {
+        level,
+        ref title,
+        has_children,
+        collapsed,
+        chevron_x,
+        text_x,
+        collapsed_match_count,
+        ref collapsed_match_range,
+        ..
+    } = item.visual
+    else {
+        return;
+    };
+
+    let row_y = bounds.y + item.y_top;
+    let row_h = item.y_bot - item.y_top;
+    let (direct_hit, direct_focus) = item_highlight_state(item, dp);
+    let collapsed_has_hit = dp.show_highlights && collapsed && collapsed_match_count > 0;
+    let collapsed_focus = collapsed_has_hit
+        && dp
+            .focused_match_idx
+            .is_some_and(|f| collapsed_match_range.contains(&f));
+
+    if direct_hit {
+        let hi_rect = Rectangle::new(
+            Point::new(bounds.x + text_x - 3.0, row_y + 1.0),
+            Size::new((bounds.width - text_x - PAD_X + 3.0).max(20.0), row_h - 2.0),
+        );
+        let bg = if direct_focus {
+            dp.focus_bg
+        } else {
+            Color::from_rgba(dp.highlight.r, dp.highlight.g, dp.highlight.b, 0.16)
+        };
+        let border = if direct_focus {
+            dp.accent
+        } else {
+            Color::from_rgba(dp.highlight.r, dp.highlight.g, dp.highlight.b, 0.55)
+        };
+        fill_bordered_quad(renderer, hi_rect, bg, border, 4.0);
+    }
+
+    if has_children {
+        draw_chevron_quads(
+            renderer,
+            bounds.x + chevron_x + 5.0,
+            row_y + row_h * 0.5,
+            collapsed,
+            dp.muted_ink,
+        );
+    }
+
+    let dot_reserve = if collapsed_has_hit { 14.0 } else { 0.0 };
+    let text_w = (bounds.width - text_x - PAD_X - dot_reserve).max(24.0);
+    let (size_px, weight, color) = match level {
+        1 => (11.5, iced::font::Weight::Semibold, dp.ink),
+        2 => (11.0, iced::font::Weight::Semibold, dp.ink),
+        _ => (10.5, iced::font::Weight::Medium, dp.muted_ink),
+    };
+    let clip = Rectangle::new(
+        Point::new(bounds.x + text_x, row_y),
+        Size::new(text_w, row_h),
+    );
+    renderer.fill_text(
+        adv_text::Text {
+            content: title.clone(),
+            bounds: Size::new(text_w, row_h),
+            size: Pixels(size_px),
+            line_height: adv_text::LineHeight::default(),
+            font: Font {
+                weight,
+                ..Font::DEFAULT
+            },
+            align_x: adv_text::Alignment::Left,
+            align_y: iced::alignment::Vertical::Center,
+            shaping: adv_text::Shaping::Advanced,
+            wrapping: adv_text::Wrapping::None,
+        },
+        Point::new(bounds.x + text_x, row_y + row_h * 0.5),
+        color,
+        clip,
+    );
+
+    if collapsed_has_hit {
+        let dot_x = bounds.x + bounds.width - PAD_X - 7.0;
+        let dot_y = row_y + row_h * 0.5 - 3.5;
+        if collapsed_focus {
+            fill_bordered_quad(
+                renderer,
+                Rectangle::new(Point::new(dot_x - 2.0, dot_y - 2.0), Size::new(11.0, 11.0)),
+                dp.focus_bg,
+                dp.accent,
+                5.5,
+            );
+        }
+        fill_simple_quad(
+            renderer,
+            Rectangle::new(Point::new(dot_x, dot_y), Size::new(7.0, 7.0)),
+            dp.highlight,
+            3.5,
+        );
+    }
+}
+
+fn draw_code_item<Renderer: iced::advanced::graphics::core::Renderer>(
+    renderer: &mut Renderer,
+    rect: Rectangle,
+    line_count: u8,
+    hit: (bool, bool),
+    dp: &DrawPalette,
+) {
+    let (is_hit, is_focus) = hit;
+    let fill = if is_focus {
+        dp.focus_bg
+    } else if is_hit {
+        Color::from_rgba(dp.highlight.r, dp.highlight.g, dp.highlight.b, 0.16)
+    } else {
+        dp.code_bg
+    };
+    let border = if is_focus {
+        dp.accent
+    } else if is_hit {
+        dp.highlight
+    } else {
+        dp.border
+    };
+    fill_bordered_quad(renderer, rect, fill, border, 4.0);
+
+    let vis_lines = line_count.clamp(2, 5);
+    let inner_w = (rect.width - 12.0).max(12.0);
+    let widths = [0.58_f32, 0.78, 0.44, 0.68, 0.36];
+    let indents = [0.0_f32, 8.0, 8.0, 4.0, 0.0];
+    let bar_col = if is_hit { dp.highlight } else { dp.pill_normal };
+    for i in 0..usize::from(vis_lines) {
+        let bw = (inner_w * widths[i % widths.len()]).max(10.0);
+        let bx = rect.x + 6.0 + indents[i % indents.len()].min(inner_w * 0.25);
+        let by = rect.y + 4.5 + (i as f32) * 4.5;
+        fill_simple_quad(
+            renderer,
+            Rectangle::new(Point::new(bx, by), Size::new(bw, 2.5)),
+            bar_col,
+            1.25,
+        );
+    }
+}
+
+fn draw_latex_item<Renderer: iced::advanced::graphics::core::Renderer>(
+    renderer: &mut Renderer,
+    rect: Rectangle,
+    hit: (bool, bool),
+    dp: &DrawPalette,
+) {
+    let (is_hit, is_focus) = hit;
+    let fill = if is_focus {
+        dp.focus_bg
+    } else if is_hit {
+        Color::from_rgba(dp.highlight.r, dp.highlight.g, dp.highlight.b, 0.16)
+    } else {
+        dp.chrome_bg
+    };
+    let border = if is_focus {
+        dp.accent
+    } else if is_hit {
+        dp.highlight
+    } else {
+        dp.border
+    };
+    fill_bordered_quad(renderer, rect, fill, border, 4.0);
+
+    let seg_col = if is_hit {
+        dp.highlight
+    } else {
+        Color::from_rgba(dp.muted_ink.r, dp.muted_ink.g, dp.muted_ink.b, 0.55)
+    };
+    let cy = rect.y + rect.height * 0.5 - 1.5;
+    let total_w = (rect.width * 0.46).clamp(32.0, 74.0);
+    let start_x = rect.x + (rect.width - total_w) * 0.5;
+    let w1 = total_w * 0.28;
+    let w2 = total_w * 0.36;
+    let w3 = total_w * 0.22;
+    fill_simple_quad(
+        renderer,
+        Rectangle::new(Point::new(start_x, cy), Size::new(w1, 3.0)),
+        seg_col,
+        1.5,
+    );
+    fill_simple_quad(
+        renderer,
+        Rectangle::new(Point::new(start_x + w1 + 4.0, cy), Size::new(w2, 3.0)),
+        seg_col,
+        1.5,
+    );
+    fill_simple_quad(
+        renderer,
+        Rectangle::new(Point::new(start_x + w1 + w2 + 8.0, cy), Size::new(w3, 3.0)),
+        seg_col,
+        1.5,
+    );
+}
+
+fn draw_table_item<Renderer: iced::advanced::graphics::core::Renderer>(
+    renderer: &mut Renderer,
+    rect: Rectangle,
+    dims: (u8, u8),
+    hit: (bool, bool),
+    dp: &DrawPalette,
+) {
+    let (rows, cols) = dims;
+    let (is_hit, is_focus) = hit;
+    let border = if is_focus {
+        dp.accent
+    } else if is_hit {
+        dp.highlight
+    } else {
+        dp.border
+    };
+    let header_fill = if is_focus {
+        dp.focus_bg
+    } else if is_hit {
+        Color::from_rgba(dp.highlight.r, dp.highlight.g, dp.highlight.b, 0.20)
+    } else {
+        dp.chrome_bg
+    };
+    fill_bordered_quad(renderer, rect, dp.paper, border, 3.0);
+
+    let vis_rows = usize::from(rows.clamp(1, 4)) + 1;
+    let vis_cols = usize::from(cols.clamp(2, 5));
+    let row_h = (rect.height - 2.0) / (vis_rows as f32);
+    fill_simple_quad(
+        renderer,
+        Rectangle::new(
+            Point::new(rect.x + 1.0, rect.y + 1.0),
+            Size::new((rect.width - 2.0).max(1.0), row_h),
+        ),
+        header_fill,
+        1.5,
+    );
+    for r in 1..vis_rows {
+        let ly = rect.y + 1.0 + (r as f32) * row_h;
+        fill_simple_quad(
+            renderer,
+            Rectangle::new(
+                Point::new(rect.x + 1.0, ly),
+                Size::new((rect.width - 2.0).max(1.0), 1.0),
+            ),
+            dp.border,
+            0.0,
+        );
+    }
+    let col_w = (rect.width - 2.0) / (vis_cols as f32);
+    for c in 1..vis_cols {
+        let lx = rect.x + 1.0 + (c as f32) * col_w;
+        fill_simple_quad(
+            renderer,
+            Rectangle::new(
+                Point::new(lx, rect.y + 1.0),
+                Size::new(1.0, (rect.height - 2.0).max(1.0)),
+            ),
+            dp.border,
+            0.0,
+        );
+    }
+}
+
+fn draw_image_item<Renderer: iced::advanced::graphics::core::Renderer>(
+    renderer: &mut Renderer,
+    rect: Rectangle,
+    hit: (bool, bool),
+    dp: &DrawPalette,
+) {
+    let (is_hit, is_focus) = hit;
+    let border = if is_focus {
+        dp.accent
+    } else if is_hit {
+        dp.highlight
+    } else {
+        dp.border
+    };
+    fill_bordered_quad(renderer, rect, dp.chrome_bg, border, 4.0);
+
+    // Subtle geometric horizon + sun dot silhouette inside the frame.
+    let sil = Color::from_rgba(dp.muted_ink.r, dp.muted_ink.g, dp.muted_ink.b, 0.28);
+    let inner_x = rect.x + 6.0;
+    let inner_w = (rect.width - 12.0).max(8.0);
+    let base_y = rect.y + rect.height - 5.0;
+    fill_simple_quad(
+        renderer,
+        Rectangle::new(Point::new(inner_x, base_y), Size::new(inner_w, 2.0)),
+        sil,
+        1.0,
+    );
+    fill_simple_quad(
+        renderer,
+        Rectangle::new(
+            Point::new(inner_x + inner_w * 0.14, base_y - 4.0),
+            Size::new(inner_w * 0.34, 4.0),
+        ),
+        sil,
+        1.5,
+    );
+    fill_simple_quad(
+        renderer,
+        Rectangle::new(
+            Point::new(inner_x + inner_w * 0.48, base_y - 6.0),
+            Size::new(inner_w * 0.30, 6.0),
+        ),
+        sil,
+        1.5,
+    );
+    fill_simple_quad(
+        renderer,
+        Rectangle::new(
+            Point::new(rect.x + rect.width - 13.0, rect.y + 5.0),
+            Size::new(4.0, 4.0),
+        ),
+        sil,
+        2.0,
+    );
+}
+
+fn draw_item<Renderer>(
+    renderer: &mut Renderer,
+    item: &DocumentMapItem,
+    pills: &[DocumentMapPill],
+    bounds: Rectangle,
+    dp: &DrawPalette,
+) where
+    Renderer: iced::advanced::graphics::core::Renderer + TextRenderer<Font = Font>,
+{
+    let origin = Point::new(bounds.x, bounds.y);
+    let hit = item_highlight_state(item, dp);
+
+    match item.visual {
+        DocumentMapItemVisual::Heading { .. } => draw_heading_item(renderer, item, bounds, dp),
+        DocumentMapItemVisual::Paragraph | DocumentMapItemVisual::BibliographyEntry => {
+            for pill in pills {
+                draw_pill(renderer, pill, origin, dp);
+            }
+        }
+        DocumentMapItemVisual::Quote { bar_x } => {
+            let rail = Rectangle::new(
+                Point::new(bounds.x + bar_x, bounds.y + item.y_top),
+                Size::new(2.0, (item.y_bot - item.y_top).max(4.0)),
+            );
+            fill_simple_quad(
+                renderer,
+                rail,
+                Color::from_rgba(dp.muted_ink.r, dp.muted_ink.g, dp.muted_ink.b, 0.55),
+                1.0,
+            );
+            for pill in pills {
+                draw_pill(renderer, pill, origin, dp);
+            }
+        }
+        DocumentMapItemVisual::BulletItem { marker_x } => {
+            fill_simple_quad(
+                renderer,
+                Rectangle::new(
+                    Point::new(bounds.x + marker_x, bounds.y + item.y_top + 0.5),
+                    Size::new(3.0, 3.0),
+                ),
+                Color::from_rgba(dp.muted_ink.r, dp.muted_ink.g, dp.muted_ink.b, 0.65),
+                1.5,
+            );
+            for pill in pills {
+                draw_pill(renderer, pill, origin, dp);
+            }
+        }
+        DocumentMapItemVisual::NumberedItem { marker_x } => {
+            fill_simple_quad(
+                renderer,
+                Rectangle::new(
+                    Point::new(bounds.x + marker_x, bounds.y + item.y_top + 0.5),
+                    Size::new(5.0, 2.5),
+                ),
+                Color::from_rgba(dp.muted_ink.r, dp.muted_ink.g, dp.muted_ink.b, 0.65),
+                1.0,
+            );
+            for pill in pills {
+                draw_pill(renderer, pill, origin, dp);
+            }
+        }
+        DocumentMapItemVisual::Code {
+            x,
+            width,
+            line_count,
+        } => {
+            let rect = Rectangle::new(
+                Point::new(bounds.x + x, bounds.y + item.y_top),
+                Size::new(width, item.y_bot - item.y_top),
+            );
+            draw_code_item(renderer, rect, line_count, hit, dp);
+        }
+        DocumentMapItemVisual::Latex { x, width } => {
+            let rect = Rectangle::new(
+                Point::new(bounds.x + x, bounds.y + item.y_top),
+                Size::new(width, item.y_bot - item.y_top),
+            );
+            draw_latex_item(renderer, rect, hit, dp);
+        }
+        DocumentMapItemVisual::Table {
+            x,
+            width,
+            rows,
+            cols,
+        } => {
+            let rect = Rectangle::new(
+                Point::new(bounds.x + x, bounds.y + item.y_top),
+                Size::new(width, item.y_bot - item.y_top),
+            );
+            draw_table_item(renderer, rect, (rows, cols), hit, dp);
+        }
+        DocumentMapItemVisual::Image { x, width, height } => {
+            let rect = Rectangle::new(
+                Point::new(bounds.x + x, bounds.y + item.y_top),
+                Size::new(width, height),
+            );
+            draw_image_item(renderer, rect, hit, dp);
+        }
+        DocumentMapItemVisual::Divider { x, width } => {
+            let cy = bounds.y + (item.y_top + item.y_bot) * 0.5;
+            fill_simple_quad(
+                renderer,
+                Rectangle::new(Point::new(bounds.x + x, cy), Size::new(width, 1.0)),
+                dp.border,
+                0.5,
+            );
+        }
+    }
+}
+
+impl<Message, Theme, Renderer> Widget<Message, Theme, Renderer> for UnifiedDocumentMap<Message>
+where
+    Renderer: iced::advanced::graphics::core::Renderer + TextRenderer<Font = Font>,
+{
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<DocMapWidgetState>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(DocMapWidgetState::default())
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size {
+            width: Length::Fill,
+            height: Length::Shrink,
+        }
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        _renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        let state = tree.state.downcast_mut::<DocMapWidgetState>();
+        let w = limits.max().width.clamp(120.0, 600.0);
+        let computed = state.ensure_layout(&self.view.data, &self.view.collapsed_headings, w);
+        let h = computed.total_height;
+        layout::Node::new(limits.resolve(Length::Fill, Length::Fixed(h), Size::new(w, h)))
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        _renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        let bounds = layout.bounds();
+        let state = tree.state.downcast_mut::<DocMapWidgetState>();
+        let computed =
+            state.ensure_layout(&self.view.data, &self.view.collapsed_headings, bounds.width);
+        for item in &computed.items {
+            if let DocumentMapItemVisual::Heading {
+                ref title, text_x, ..
+            } = item.visual
+            {
+                let rect = Rectangle {
+                    x: bounds.x + text_x,
+                    y: bounds.y + item.y_top,
+                    width: (bounds.width - text_x - PAD_X).max(20.0),
+                    height: (item.y_bot - item.y_top).max(1.0),
+                };
+                operation.text(None, rect, title);
+            }
+        }
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        _renderer: &Renderer,
+        _clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        _viewport: &Rectangle,
+    ) {
+        let Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) = event else {
+            return;
+        };
+        let bounds = layout.bounds();
+        let Some(pos) = cursor.position_in(bounds) else {
+            return;
+        };
+        let state = tree.state.downcast_mut::<DocMapWidgetState>();
+        let computed =
+            state.ensure_layout(&self.view.data, &self.view.collapsed_headings, bounds.width);
+        let Some(hit) = hit_test_document_map(computed, pos.x, pos.y, self.view.show_highlights)
+        else {
+            return;
+        };
+        match hit {
+            DocumentMapHit::ToggleCollapse(block_id) => {
+                if let Some(ref on_toggle) = self.handlers.on_toggle_collapse {
+                    shell.publish(on_toggle(block_id));
+                }
+            }
+            DocumentMapHit::Match(idx) => {
+                shell.publish((self.handlers.on_select_match)(idx));
+            }
+            DocumentMapHit::Block(blk) => {
+                shell.publish((self.handlers.on_select_block)(blk));
+            }
+        }
+        shell.capture_event();
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        _viewport: &Rectangle,
+        _renderer: &Renderer,
+    ) -> mouse::Interaction {
+        let bounds = layout.bounds();
+        if let Some(pos) = cursor.position_in(bounds) {
+            let state = tree.state.downcast_ref::<DocMapWidgetState>();
+            if hit_test_document_map(&state.layout, pos.x, pos.y, self.view.show_highlights)
+                .is_some()
+            {
+                return mouse::Interaction::Pointer;
+            }
+        }
+        mouse::Interaction::default()
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        _theme: &Theme,
+        _style: &renderer::Style,
+        layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        let Some(visible) = bounds.intersection(viewport) else {
+            return;
+        };
+
+        let p = self.view.palette;
+        let to_color = |c: [f32; 4], alpha: f32| Color::from_rgba(c[0], c[1], c[2], c[3] * alpha);
+        fill_bordered_quad(
+            renderer,
+            bounds,
+            to_color(p.paper, 1.0),
+            to_color(p.border, 1.0),
+            6.0,
+        );
+
+        let state = tree.state.downcast_ref::<DocMapWidgetState>();
+        let computed = &state.layout;
+        if computed.items.is_empty() {
+            return;
+        }
+
+        let vis_top = (visible.y - bounds.y - 16.0).max(0.0);
+        let vis_bot = (visible.y + visible.height - bounds.y + 16.0).max(vis_top);
+        let start_idx = computed.items.partition_point(|it| it.y_bot < vis_top);
+
+        let dp = DrawPalette {
+            ink: to_color(p.ink, 1.0),
+            muted_ink: to_color(p.muted_ink, 1.0),
+            pill_normal: to_color(p.muted_ink, 0.30),
+            border: to_color(p.border, 1.0),
+            paper: to_color(p.paper, 1.0),
+            code_bg: to_color(p.code_bg, 1.0),
+            chrome_bg: to_color(p.chrome_bg, 1.0),
+            accent: to_color(p.accent, 1.0),
+            highlight: to_color(self.view.colors.highlight, 0.96),
+            focus_bg: to_color(self.view.colors.focus_bg, 1.0),
+            show_highlights: self.view.show_highlights,
+            focused_match_idx: self.view.focused_match_idx,
+        };
+
+        renderer.with_layer(visible, |renderer| {
+            if let Some(ref vp_blocks) = self.view.viewport_blocks {
+                draw_viewport_bracket(renderer, computed, vp_blocks, bounds, p.accent);
+            }
+            for item in &computed.items[start_idx..] {
+                if item.y_top > vis_bot {
+                    break;
+                }
+                let pills = &computed.pills[item.pill_start..item.pill_end];
+                draw_item(renderer, item, pills, bounds, &dp);
+            }
+        });
+    }
+}
+
+impl<'a, Message: 'a, Theme: 'a, Renderer> From<UnifiedDocumentMap<Message>>
+    for Element<'a, Message, Theme, Renderer>
+where
+    Renderer: iced::advanced::graphics::core::Renderer + TextRenderer<Font = Font> + 'a,
+{
+    fn from(w: UnifiedDocumentMap<Message>) -> Self {
+        Self::new(w)
+    }
+}

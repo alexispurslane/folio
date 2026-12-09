@@ -4,9 +4,11 @@ use super::citations_ops::StoreWriteOp;
 use super::widgets::load_document_from_text;
 use super::{
     BlockMenuState, CachedImage, ContextMenuState, ExportFormat, FolioApp, KillRingPickerState,
-    Message, OpenDocument, RightDrawer,
+    LeftDrawer, Message, OpenDocument, RightDrawer,
 };
+use crate::doc_map::{DocumentMapData, build_document_map};
 use crate::doc_widget::{DocumentSignal, LiveTabModel};
+use crate::match_review::MatchAnchor;
 use crate::render_list::{VisibleImageRect, compute_image_display_rect};
 use crate::settings::DocumentCitationSettings;
 use crate::workspace::{DocId, PaneId, SplitAxis, TabId};
@@ -47,8 +49,11 @@ impl FolioApp {
             self.refresh_active_outline();
         }
         self.resubmit_active_spell_job();
-        if self.is_right_drawer_open(RightDrawer::Search) || !self.search.query.is_empty() {
+        if self.is_left_drawer_open(LeftDrawer::Search) || !self.search.query.is_empty() {
             self.recompute_active_search();
+        }
+        if self.chrome.outline_open {
+            self.refresh_active_doc_map();
         } else {
             self.sync_search_highlights();
         }
@@ -291,7 +296,7 @@ impl FolioApp {
             }
             DocumentSignal::Unfocused { .. } => {
                 if self.is_right_drawer_open(RightDrawer::AllBookmarks)
-                    || self.is_right_drawer_open(RightDrawer::Search)
+                    || self.is_left_drawer_open(LeftDrawer::Search)
                     || self.editing_citation.is_some()
                 {
                     self.input.editor_has_focus = false;
@@ -335,9 +340,6 @@ impl FolioApp {
                 has_selection,
                 click_pos,
             ),
-            DocumentSignal::StepSpellingIssue { forward, .. } => {
-                self.update(Message::StepSpellingIssue { forward })
-            }
             DocumentSignal::ClearSpellFocus { .. } => {
                 self.focused_spell_issue = None;
                 Task::none()
@@ -515,10 +517,13 @@ impl FolioApp {
         }
         self.record_typed_words(delta_words as u64);
         self.workspace.update_doc_meta(id, None, true);
-        if self.active_doc_id() == Some(id)
-            && (self.is_right_drawer_open(RightDrawer::Search) || !self.search.query.is_empty())
-        {
-            self.recompute_active_search();
+        if self.active_doc_id() == Some(id) {
+            if self.is_left_drawer_open(LeftDrawer::Search) || !self.search.query.is_empty() {
+                self.recompute_active_search();
+            }
+            if self.chrome.outline_open {
+                self.refresh_active_outline();
+            }
         }
         self.refresh_document_citations(id, false)
     }
@@ -629,6 +634,7 @@ impl FolioApp {
                 formatted: FormattedDocumentCitations::default(),
                 headings,
                 outline_version,
+                collapsed_headings: Arc::new(std::collections::BTreeSet::new()),
                 citation_job_seq: 0,
                 citation_style: self.citation_style,
                 placement: self.placement,
@@ -684,6 +690,7 @@ impl FolioApp {
                 formatted: FormattedDocumentCitations::default(),
                 headings,
                 outline_version,
+                collapsed_headings: Arc::new(std::collections::BTreeSet::new()),
                 citation_job_seq: 0,
                 citation_style: cite_cfg.citation_style,
                 placement: cite_cfg.placement,
@@ -701,9 +708,38 @@ impl FolioApp {
         self.focused_spell_issue_idx = None;
         self.focused_spell_issue = None;
         self.resubmit_active_spell_job();
+        if self.is_left_drawer_open(LeftDrawer::Search) || !self.search.query.is_empty() {
+            self.recompute_active_search();
+        }
+        if self.chrome.outline_open {
+            self.refresh_active_doc_map();
+        }
         self.record_recent_file(path.clone());
         self.status_toast = format!("Opened {} ({words} words)", path.display());
         self.refresh_document_citations(id, true)
+    }
+
+    pub(super) fn on_left_drawer_activated(&mut self, drawer: LeftDrawer) -> Task<Message> {
+        match drawer {
+            LeftDrawer::Outline => {
+                self.refresh_active_outline();
+                self.refresh_active_doc_map();
+                self.input.editor_has_focus = true;
+                Task::none()
+            }
+            LeftDrawer::Search => {
+                self.input.editor_has_focus = false;
+                self.refresh_search_on_drawer_activate();
+                self.refresh_active_doc_map();
+                operation::focus(Id::new("search-query-input"))
+            }
+            LeftDrawer::Spelling => {
+                self.resubmit_active_spell_job();
+                self.refresh_active_doc_map();
+                self.input.editor_has_focus = true;
+                Task::none()
+            }
+        }
     }
 
     pub(super) fn on_right_drawer_activated(&mut self, drawer: RightDrawer) -> Task<Message> {
@@ -713,20 +749,106 @@ impl FolioApp {
                 let fav_task = self.refresh_bookmarks_drawer_cache();
                 Task::batch([operation::focus(Id::new("bookmarks-search")), fav_task])
             }
-            RightDrawer::Search => {
-                self.input.editor_has_focus = false;
-                self.refresh_search_on_drawer_activate();
-                operation::focus(Id::new("search-query-input"))
-            }
-            RightDrawer::Spelling => {
-                self.resubmit_active_spell_job();
-                self.refresh_spell_minimap_cache();
-                self.input.editor_has_focus = true;
-                Task::none()
-            }
             RightDrawer::DocumentCitations => {
                 self.input.editor_has_focus = true;
                 Task::none()
+            }
+        }
+    }
+
+    /// Rebuilds the unified left-panel [`DocumentMapData`] for the active document and active
+    /// [`LeftDrawer`] mode (`Outline` monochrome, `Search` amber matches, or `Spelling` red issues).
+    pub(super) fn refresh_active_doc_map(&mut self) {
+        let Some((doc_id, doc_arc)) = self.active_doc_id().and_then(|id| {
+            self.documents
+                .get(&id)
+                .map(|open| (id, Arc::clone(&open.doc)))
+        }) else {
+            self.doc_map_data = Arc::new(DocumentMapData::default());
+            self.doc_map_key = None;
+            return;
+        };
+        let Ok(buf) = doc_arc.lock() else {
+            return;
+        };
+        let ver = buf.version();
+        let mut aspects = std::collections::HashMap::with_capacity(self.image_cache.len());
+        for (path, cached) in &self.image_cache {
+            if cached.height > 0 {
+                let ratio = ((u64::from(cached.width) * 100) / u64::from(cached.height))
+                    .clamp(50, 300) as u16;
+                aspects.insert(path.clone(), ratio);
+            }
+        }
+        let anchors: Vec<MatchAnchor> = match self.chrome.left_drawer_tab {
+            LeftDrawer::Outline => Vec::new(),
+            LeftDrawer::Search => self
+                .search
+                .matches
+                .iter()
+                .map(|m| MatchAnchor {
+                    block_idx: m.block_idx,
+                    raw_range: m.raw_range.clone(),
+                })
+                .collect(),
+            LeftDrawer::Spelling => {
+                if self.spellcheck_enabled {
+                    self.services
+                        .spell_cache
+                        .doc_issues()
+                        .iter()
+                        .map(|i| MatchAnchor {
+                            block_idx: i.block,
+                            raw_range: i.raw_range.clone(),
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            }
+        };
+        self.doc_map_data = Arc::new(build_document_map(&buf, &anchors, &aspects));
+        self.doc_map_key = Some((doc_id, ver, self.chrome.left_drawer_tab));
+    }
+
+    /// Returns the active document's collapsed heading block IDs for [`UnifiedDocumentMap`].
+    pub(super) fn active_collapsed_headings(&self) -> Arc<std::collections::BTreeSet<u64>> {
+        self.active_document()
+            .map(|d| Arc::clone(&d.collapsed_headings))
+            .unwrap_or_default()
+    }
+
+    /// Computes the active pane's currently visible block index range for the document map's
+    /// live viewport reading bracket.
+    pub(super) fn active_viewport_blocks(&self) -> Option<std::ops::Range<usize>> {
+        let tab_arc = self.active_tab_model()?;
+        let tab = tab_arc.lock().ok()?;
+        let doc_arc = Arc::clone(&tab.doc);
+        let doc = doc_arc.lock().ok()?;
+        let count = doc.block_count();
+        if count == 0 {
+            return None;
+        }
+        let top_pad = 56.0_f64;
+        let vp_h = f64::from(tab.last_viewport_height.max(180.0));
+        let doc_top = (tab.scroll_y - top_pad).max(0.0);
+        let vis = doc.visible_blocks(doc_top, vp_h);
+        if vis.is_empty() {
+            let b = tab.session.cursor.block.min(count - 1);
+            Some(b..(b + 1))
+        } else {
+            Some(vis)
+        }
+    }
+
+    /// Toggles collapsed/expanded state for heading `block_id` on the active document.
+    pub(super) fn toggle_doc_map_section(&mut self, block_id: u64) {
+        if let Some(doc_id) = self.active_doc_id()
+            && let Some(open) = self.documents.get_mut(&doc_id)
+        {
+            let set = Arc::make_mut(&mut open.collapsed_headings);
+            if !set.remove(&block_id) {
+                set.insert(block_id);
             }
         }
     }
@@ -906,8 +1028,11 @@ impl FolioApp {
         self.workspace.update_doc_meta(doc_id, None, true);
         if self.active_doc_id() == Some(doc_id) {
             self.resubmit_active_spell_job();
-            if self.is_right_drawer_open(RightDrawer::Search) || !self.search.query.is_empty() {
+            if self.is_left_drawer_open(LeftDrawer::Search) || !self.search.query.is_empty() {
                 self.recompute_active_search();
+            }
+            if self.chrome.outline_open {
+                self.refresh_active_doc_map();
             }
         }
     }

@@ -2,7 +2,7 @@ use folio_core::{DocumentBuffer, EditorSession};
 use folio_spell::{PersonalDictionary, SpellDictionary};
 use folio_typo::{FontLibrary, GlyphAtlas, ParagraphLayoutEngine, RasterMode, TypographyConfig};
 use folio_ui::app::{
-    FolioBootConfig, Message, RightDrawer, SearchPanelMode, map_global_keyboard_event,
+    FolioBootConfig, LeftDrawer, Message, SearchPanelMode, map_global_keyboard_event,
 };
 use folio_ui::{
     DocumentFrameParams, FocusDimmingMode, FolioApp, FrameRenderResources, MatchAnchor,
@@ -53,7 +53,8 @@ fn search_panel_find_only_omits_replace_card_and_replace_mode_adapts_preview() {
     // 1. Open Search in Find-only mode: shows matches + minimap, ZERO replace card or replace input.
     let _ = app.update(Message::OpenSearchPanel { replace: false });
     let _ = app.update(Message::SearchQueryChanged(r"\bcat\b".into()));
-    assert_eq!(app.inspect_ui_state().right_drawer_tab, RightDrawer::Search);
+    assert!(app.inspect_ui_state().panels.outline_open);
+    assert_eq!(app.inspect_ui_state().left_drawer_tab, LeftDrawer::Search);
     assert_eq!(app.search.mode, SearchPanelMode::Find);
     assert_eq!(app.search.matches.len(), 3);
     assert_eq!(app.search.focused_idx, Some(0));
@@ -129,7 +130,7 @@ fn spelling_drawer_shares_stepper_and_advances_on_first_next_click() {
 
     // 1. With Spelling drawer CLOSED, F7 (StepSpellingIssue forward) jumps to issue 0 ("philosohy", 1 / 2).
     let _ = app.update(Message::StepSpellingIssue { forward: true });
-    let _ = app.update(Message::SelectRightDrawer(RightDrawer::Spelling));
+    let _ = app.update(Message::SelectLeftDrawer(LeftDrawer::Spelling));
     {
         let mut sim_f7 = Simulator::with_size(
             iced::Settings::default(),
@@ -152,7 +153,7 @@ fn spelling_drawer_shares_stepper_and_advances_on_first_next_click() {
         ])),
     );
     app2.flush_background_workers_sync();
-    let _ = app2.update(Message::SelectRightDrawer(RightDrawer::Spelling));
+    let _ = app2.update(Message::SelectLeftDrawer(LeftDrawer::Spelling));
 
     {
         let mut sim = Simulator::with_size(
@@ -230,8 +231,8 @@ fn search_preserves_custom_preview_edit_when_switching_inspector_tabs() {
     let _ = app.update(Message::SearchReplacementChanged("hound".into()));
     let _ = app.update(Message::SearchPreviewOverrideChanged("Panther".into()));
 
-    let _ = app.update(Message::SelectRightDrawer(RightDrawer::Spelling));
-    let _ = app.update(Message::SelectRightDrawer(RightDrawer::Search));
+    let _ = app.update(Message::SelectLeftDrawer(LeftDrawer::Spelling));
+    let _ = app.update(Message::SelectLeftDrawer(LeftDrawer::Search));
     assert_eq!(
         app.search.preview_override, "Panther",
         "switching inspector tabs without mutating the document must preserve custom preview edits"
@@ -489,6 +490,41 @@ fn global_keyboard_mapper_routes_f3_always_and_ctrl_search_shortcuts_when_unhand
         map_global_keyboard_event(ctrl_h, event::Status::Captured, id).is_none(),
         "already-captured Ctrl+H from DocumentWidget must not double-fire"
     );
+
+    let f7 = iced::Event::Keyboard(keyboard::Event::KeyPressed {
+        key: keyboard::Key::Named(Named::F7),
+        modified_key: keyboard::Key::Named(Named::F7),
+        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::F7),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::empty(),
+        text: None,
+        repeat: false,
+    });
+    assert!(matches!(
+        map_global_keyboard_event(f7.clone(), event::Status::Ignored, id),
+        Some(Message::StepSpellingIssue { forward: true })
+    ));
+    assert!(
+        matches!(
+            map_global_keyboard_event(f7, event::Status::Captured, id),
+            Some(Message::StepSpellingIssue { forward: true })
+        ),
+        "F7 must step spelling issues globally even when a sidebar or input holds focus"
+    );
+
+    let shift_f7 = iced::Event::Keyboard(keyboard::Event::KeyPressed {
+        key: keyboard::Key::Named(Named::F7),
+        modified_key: keyboard::Key::Named(Named::F7),
+        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::F7),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::SHIFT,
+        text: None,
+        repeat: false,
+    });
+    assert!(matches!(
+        map_global_keyboard_event(shift_f7, event::Status::Ignored, id),
+        Some(Message::StepSpellingIssue { forward: false })
+    ));
 }
 
 #[test]

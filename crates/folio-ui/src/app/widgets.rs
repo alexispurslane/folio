@@ -45,20 +45,29 @@ pub fn map_global_keyboard_event(
             if is_escape {
                 return Some(Message::DismissOverlay);
             }
-            if matches!(key, keyboard::Key::Named(keyboard::key::Named::F3))
-                && !modifiers.control()
-                && !modifiers.alt()
-                && !modifiers.logo()
-            {
-                return Some(Message::StepSearchMatch {
-                    forward: !modifiers.shift(),
-                });
+            if let Some(msg) = map_global_function_key(&key, modifiers) {
+                return Some(msg);
             }
             if status == event::Status::Captured {
                 return None;
             }
             map_unhandled_global_shortcut(&key, modifiers)
         }
+        _ => None,
+    }
+}
+
+fn map_global_function_key(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> Option<Message> {
+    if modifiers.control() || modifiers.alt() || modifiers.logo() {
+        return None;
+    }
+    match key {
+        keyboard::Key::Named(keyboard::key::Named::F3) => Some(Message::StepSearchMatch {
+            forward: !modifiers.shift(),
+        }),
+        keyboard::Key::Named(keyboard::key::Named::F7) => Some(Message::StepSpellingIssue {
+            forward: !modifiers.shift(),
+        }),
         _ => None,
     }
 }

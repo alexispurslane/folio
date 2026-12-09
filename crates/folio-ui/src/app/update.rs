@@ -3,7 +3,7 @@
 
 use super::{
     ActiveChromeOverlay, DraggedTab, ExportFormat, FileMenuSubmenu, FocusDimmingChoice, FolioApp,
-    FontChoice, Message, PlacementChoice, RasterChoice, RightDrawer, SettingsTab, StyleChoice,
+    FontChoice, LeftDrawer, Message, PlacementChoice, RasterChoice, SettingsTab, StyleChoice,
     ThemeChoice,
 };
 use crate::doc_widget::LiveTabModel;
@@ -87,6 +87,9 @@ impl FolioApp {
             | Message::CloseSettings
             | Message::DismissOverlay
             | Message::ToggleOutline
+            | Message::SelectLeftDrawer(_)
+            | Message::ToggleLeftDrawer(_)
+            | Message::ToggleDocumentMapSection(_)
             | Message::ToggleRightPanel
             | Message::SelectRightDrawer(_)
             | Message::ToggleDrawer(_)
@@ -207,11 +210,14 @@ impl FolioApp {
             && tab.images_layout_epoch != self.last_images_epoch
         {
             self.last_images_epoch = tab.images_layout_epoch;
+            if self.chrome.outline_open {
+                self.refresh_active_doc_map();
+            }
         }
         let spell_rev = self.services.spell_cache.revision();
         if spell_rev != self.last_spell_revision {
             self.last_spell_revision = spell_rev;
-            self.refresh_spell_minimap_cache();
+            self.refresh_active_doc_map();
             self.reconcile_focused_spell_issue();
         }
         if self.chrome.outline_open {
@@ -356,8 +362,8 @@ impl FolioApp {
                 match scene.as_str() {
                     "sidebars" => {
                         tasks.push(self.update(Message::ToggleOutline));
+                        tasks.push(self.update(Message::SelectLeftDrawer(LeftDrawer::Spelling)));
                         tasks.push(self.update(Message::ToggleRightPanel));
-                        tasks.push(self.update(Message::SelectRightDrawer(RightDrawer::Spelling)));
                     }
                     "settings_dark" => {
                         tasks.push(
@@ -741,7 +747,7 @@ impl FolioApp {
             }
         }
         self.resubmit_active_spell_job();
-        self.refresh_spell_minimap_cache();
+        self.refresh_active_doc_map();
         self.status_toast = if self.spellcheck_enabled {
             "Spellcheck enabled".into()
         } else {
@@ -778,11 +784,40 @@ impl FolioApp {
             Message::ToggleOutline => {
                 self.chrome.close_file_menu();
                 self.chrome.outline_open = !self.chrome.outline_open;
-                if self.chrome.outline_open {
-                    self.refresh_active_outline();
-                }
                 self.persist_settings();
+                self.sync_search_highlights();
+                if self.chrome.outline_open {
+                    return self.on_left_drawer_activated(self.chrome.left_drawer_tab);
+                }
                 self.input.editor_has_focus = true;
+                Task::none()
+            }
+            Message::SelectLeftDrawer(drawer) => {
+                self.chrome.close_file_menu();
+                self.chrome.outline_open = true;
+                self.chrome.left_drawer_tab = drawer;
+                self.persist_settings();
+                self.sync_search_highlights();
+                self.on_left_drawer_activated(drawer)
+            }
+            Message::ToggleLeftDrawer(drawer) => {
+                self.chrome.active_overlay = ActiveChromeOverlay::None;
+                self.chrome.file_menu_sub = FileMenuSubmenu::None;
+                if self.chrome.outline_open && self.chrome.left_drawer_tab == drawer {
+                    self.chrome.outline_open = false;
+                    self.persist_settings();
+                    self.sync_search_highlights();
+                    self.input.editor_has_focus = true;
+                    return Task::none();
+                }
+                self.chrome.outline_open = true;
+                self.chrome.left_drawer_tab = drawer;
+                self.persist_settings();
+                self.sync_search_highlights();
+                self.on_left_drawer_activated(drawer)
+            }
+            Message::ToggleDocumentMapSection(block_id) => {
+                self.toggle_doc_map_section(block_id);
                 Task::none()
             }
             Message::ToggleRightPanel => {
@@ -792,7 +827,6 @@ impl FolioApp {
                 if self.chrome.right_panel_open {
                     return self.on_right_drawer_activated(self.chrome.right_drawer_tab);
                 }
-                self.sync_search_highlights();
                 self.input.editor_has_focus = true;
                 Task::none()
             }
@@ -801,7 +835,6 @@ impl FolioApp {
                 self.chrome.right_panel_open = true;
                 self.chrome.right_drawer_tab = drawer;
                 self.persist_settings();
-                self.sync_search_highlights();
                 self.on_right_drawer_activated(drawer)
             }
             Message::ToggleDrawer(drawer) => {
@@ -810,14 +843,12 @@ impl FolioApp {
                 if self.chrome.right_panel_open && self.chrome.right_drawer_tab == drawer {
                     self.chrome.right_panel_open = false;
                     self.persist_settings();
-                    self.sync_search_highlights();
                     self.input.editor_has_focus = true;
                     return Task::none();
                 }
                 self.chrome.right_panel_open = true;
                 self.chrome.right_drawer_tab = drawer;
                 self.persist_settings();
-                self.sync_search_highlights();
                 self.on_right_drawer_activated(drawer)
             }
             Message::JumpToBlock(block_idx) => self.jump_to_block(block_idx),

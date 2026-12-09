@@ -149,7 +149,9 @@ impl<Message> SpellingMinimap<Message> {
 impl<'a, Message: 'a, Theme: 'a, Renderer> From<SpellingMinimap<Message>>
     for Element<'a, Message, Theme, Renderer>
 where
-    Renderer: iced::advanced::graphics::core::Renderer + 'a,
+    Renderer: iced::advanced::graphics::core::Renderer
+        + iced::advanced::text::Renderer<Font = iced::Font>
+        + 'a,
 {
     fn from(w: SpellingMinimap<Message>) -> Self {
         w.0.into()

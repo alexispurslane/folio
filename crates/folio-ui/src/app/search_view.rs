@@ -4,6 +4,7 @@
 use super::search_ops::SearchPanelMode;
 use super::widgets::truncate;
 use super::{FolioApp, Message};
+use crate::doc_map::UnifiedDocumentMapView;
 use crate::kit::{self, SegmentOption};
 use crate::match_review::{MatchReviewColors, MatchReviewPanelSpec, view_match_review_panel};
 use folio_core::SearchMatch;
@@ -59,13 +60,21 @@ impl FolioApp {
             on_next: Message::StepSearchMatch { forward: true },
             focused_section,
             map_hint,
-            minimap_data: Arc::clone(&self.search.minimap_data),
-            colors: MatchReviewColors {
-                highlight: p.search_minimap_pill,
-                focus_bg: p.search_match,
+            map_view: UnifiedDocumentMapView {
+                data: Arc::clone(&self.doc_map_data),
+                collapsed_headings: self.active_collapsed_headings(),
+                viewport_blocks: self.active_viewport_blocks(),
+                show_highlights: true,
+                focused_match_idx: self.search.focused_idx,
+                colors: MatchReviewColors {
+                    highlight: p.search_minimap_pill,
+                    focus_bg: p.search_match,
+                },
+                palette: p,
             },
             minimap_scroll_id: "search-minimap-scroll",
             palette: p,
+            on_toggle_collapse: Box::new(Message::ToggleDocumentMapSection),
             on_select_match: Box::new(Message::FocusSearchMatchAt),
             on_select_block: Box::new(Message::JumpToBlock),
         })

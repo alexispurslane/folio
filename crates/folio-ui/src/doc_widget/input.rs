@@ -437,14 +437,6 @@ impl<Message> DocumentWidget<Message> {
         modifiers: keyboard::Modifiers,
         shell: &mut Shell<'_, Message>,
     ) -> bool {
-        if matches!(key, keyboard::Key::Named(Named::F7)) {
-            shell.publish((self.on_signal)(DocumentSignal::StepSpellingIssue {
-                pane_id: self.pane_id,
-                forward: !modifiers.shift(),
-            }));
-            shell.capture_event();
-            return true;
-        }
         if matches!(key, keyboard::Key::Named(Named::Tab))
             && !modifiers.shift()
             && !modifiers.control()

@@ -1,10 +1,9 @@
 //! Search & Replace panel state, Emacs smart-case regex matching, editable replacement preview,
 //! atomic Replace All, and per-document ignored-match management.
 
-use super::{ActiveChromeOverlay, FileMenuSubmenu, FolioApp, Message, RightDrawer};
-use crate::match_review::{
-    MatchAnchor, MatchMinimapData, build_match_minimap_from_doc, focused_match_minimap_y,
-};
+use super::{ActiveChromeOverlay, FileMenuSubmenu, FolioApp, LeftDrawer, Message};
+use crate::doc_map::focused_document_map_y;
+use crate::match_review::{MatchAnchor, MatchMinimapData, build_match_minimap_from_doc};
 use crate::render_list::{SearchHighlightOverlay, SearchHighlightSpan};
 use crate::workspace::DocId;
 use folio_core::{
@@ -163,8 +162,8 @@ impl FolioApp {
         } else {
             SearchPanelMode::Find
         };
-        self.chrome.right_panel_open = true;
-        self.chrome.right_drawer_tab = RightDrawer::Search;
+        self.chrome.outline_open = true;
+        self.chrome.left_drawer_tab = LeftDrawer::Search;
         self.input.editor_has_focus = false;
         self.persist_settings();
         self.recompute_active_search();
@@ -272,12 +271,15 @@ impl FolioApp {
         }
         drop(buf);
         self.sync_search_highlights();
+        if self.chrome.outline_open && self.chrome.left_drawer_tab == LeftDrawer::Search {
+            self.refresh_active_doc_map();
+        }
     }
 
     /// Publishes the active document's Search highlight spans to `SharedRenderServices` when the
     /// Search drawer is visible, or clears highlights when another drawer is active.
     pub(super) fn sync_search_highlights(&self) {
-        if !self.is_right_drawer_open(RightDrawer::Search) || self.search.matches.is_empty() {
+        if !self.is_left_drawer_open(LeftDrawer::Search) || self.search.matches.is_empty() {
             self.services
                 .search_highlights
                 .store(Arc::new(SearchHighlightOverlay::default()));
@@ -310,12 +312,12 @@ impl FolioApp {
     }
 
     fn step_search_match(&mut self, forward: bool) -> Task<Message> {
-        if !self.is_right_drawer_open(RightDrawer::Search) {
+        if !self.is_left_drawer_open(LeftDrawer::Search) {
             if self.search.query.is_empty() {
                 return self.open_search_panel(false);
             }
-            self.chrome.right_panel_open = true;
-            self.chrome.right_drawer_tab = RightDrawer::Search;
+            self.chrome.outline_open = true;
+            self.chrome.left_drawer_tab = LeftDrawer::Search;
             self.recompute_active_search();
         }
         let total = self.search.matches.len();
@@ -377,7 +379,8 @@ impl FolioApp {
                 tab.scroll_caret_into_view(&doc);
             }
         }
-        if let Some(pill_y) = focused_match_minimap_y(&self.search.minimap_data, idx, 320.0) {
+        let collapsed = self.active_collapsed_headings();
+        if let Some(pill_y) = focused_document_map_y(&self.doc_map_data, &collapsed, idx, 296.0) {
             return operation::scroll_to(
                 Id::new("search-minimap-scroll"),
                 operation::AbsoluteOffset {

@@ -1090,8 +1090,8 @@ impl FolioApp {
                 }
             }
             _ => {
-                let drawer_showing_first = self.chrome.right_panel_open
-                    && self.chrome.right_drawer_tab == super::RightDrawer::Spelling
+                let drawer_showing_first = self.chrome.outline_open
+                    && self.chrome.left_drawer_tab == super::LeftDrawer::Spelling
                     && issues.len() > 1;
                 if forward && drawer_showing_first {
                     1

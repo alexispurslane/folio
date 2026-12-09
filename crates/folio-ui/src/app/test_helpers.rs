@@ -447,6 +447,7 @@ impl FolioApp {
                 outline_open: self.chrome.outline_open,
                 right_panel_open: self.chrome.right_panel_open,
             },
+            left_drawer_tab: self.chrome.left_drawer_tab,
             right_drawer_tab: self.chrome.right_drawer_tab,
             overlays: OverlaySnapshot {
                 settings_open: self.chrome.settings_open(),

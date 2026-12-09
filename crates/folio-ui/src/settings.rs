@@ -1,6 +1,6 @@
 //! Persistent user settings stored in `$XDG_CONFIG_HOME/folio/settings.json`.
 
-use crate::app::RightDrawer;
+use crate::app::{LeftDrawer, RightDrawer};
 use crate::render_list::FocusDimmingMode;
 use crate::theme::PaperTheme;
 use folio_cite::{BibliographyPlacement, CitationStyle};
@@ -48,6 +48,10 @@ fn default_true() -> bool {
 
 fn default_ghost_min_chars() -> u8 {
     DEFAULT_GHOST_MIN_CHARS as u8
+}
+
+fn default_left_drawer() -> LeftDrawer {
+    LeftDrawer::Outline
 }
 
 fn default_right_drawer() -> RightDrawer {
@@ -128,7 +132,10 @@ pub struct AppSettings {
     pub ghost_min_chars: u8,
     #[serde(flatten)]
     pub panels: PanelSettings,
-    /// Last active tab inside the right Inspector sidebar (`Citations`, `Library`, `Spelling`).
+    /// Last active tab inside the left Document sidebar (`Outline`, `Search`, `Spelling`).
+    #[serde(default = "default_left_drawer")]
+    pub left_drawer_tab: LeftDrawer,
+    /// Last active tab inside the right Sources sidebar (`Citations`, `Library`).
     #[serde(default = "default_right_drawer")]
     pub right_drawer_tab: RightDrawer,
     /// Newest-first list of recently opened or saved document paths (capped at `MAX_RECENT_FILES`).
@@ -175,6 +182,7 @@ impl Default for AppSettings {
                 outline_open: false,
                 right_panel_open: false,
             },
+            left_drawer_tab: LeftDrawer::Outline,
             right_drawer_tab: RightDrawer::DocumentCitations,
             recent_files: Vec::new(),
             document_citations: BTreeMap::new(),
@@ -286,12 +294,16 @@ impl AppSettings {
     }
 
     /// Loads settings from `path`, falling back to defaults if missing or invalid JSON
-    /// and migrating any legacy `"active_drawer"` entry into `outline_open` / `right_panel_open`.
+    /// and migrating any legacy `"active_drawer"` or pre-split `"right_drawer_tab"` values.
     pub fn load_from_path(path: &Path) -> Self {
         let Ok(raw) = fs::read_to_string(path) else {
             return Self::default();
         };
-        let Ok(parsed) = serde_json::from_str::<RawAppSettings>(&raw) else {
+        let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return Self::default();
+        };
+        migrate_legacy_drawer_json(&mut value);
+        let Ok(parsed) = serde_json::from_value::<RawAppSettings>(value) else {
             return Self::default();
         };
         let mut settings = parsed.current;
@@ -302,6 +314,7 @@ impl AppSettings {
             match legacy {
                 "HeadingOutline" => {
                     settings.panels.outline_open = true;
+                    settings.left_drawer_tab = LeftDrawer::Outline;
                 }
                 "DocumentCitations" => {
                     settings.panels.right_panel_open = true;
@@ -312,8 +325,12 @@ impl AppSettings {
                     settings.right_drawer_tab = RightDrawer::AllBookmarks;
                 }
                 "Spelling" => {
-                    settings.panels.right_panel_open = true;
-                    settings.right_drawer_tab = RightDrawer::Spelling;
+                    settings.panels.outline_open = true;
+                    settings.left_drawer_tab = LeftDrawer::Spelling;
+                }
+                "Search" => {
+                    settings.panels.outline_open = true;
+                    settings.left_drawer_tab = LeftDrawer::Search;
                 }
                 _ => {}
             }
@@ -355,6 +372,60 @@ impl AppSettings {
             return Ok(());
         };
         self.save_to_path(&path)
+    }
+}
+
+/// Migrates older `settings.json` files where `"Search"` or `"Spelling"` lived in
+/// `"right_drawer_tab"` onto the left Document panel (`"left_drawer_tab"`).
+fn migrate_legacy_drawer_json(value: &mut serde_json::Value) {
+    let Some(obj) = value.as_object_mut() else {
+        return;
+    };
+    let legacy_tab = obj
+        .get("right_drawer_tab")
+        .and_then(|v| v.as_str())
+        .filter(|s| matches!(*s, "Search" | "Spelling"))
+        .map(str::to_owned);
+    if let Some(tab) = legacy_tab {
+        obj.insert(
+            "right_drawer_tab".to_owned(),
+            serde_json::Value::String("DocumentCitations".to_owned()),
+        );
+        obj.entry("left_drawer_tab".to_owned())
+            .or_insert_with(|| serde_json::Value::String(tab));
+        let right_open = obj
+            .get("right_panel_open")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let left_open = obj
+            .get("outline_open")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        if right_open && !left_open {
+            obj.insert("outline_open".to_owned(), serde_json::Value::Bool(true));
+            obj.insert(
+                "right_panel_open".to_owned(),
+                serde_json::Value::Bool(false),
+            );
+        }
+    }
+    if obj
+        .get("right_drawer_tab")
+        .is_some_and(|v| !matches!(v.as_str(), Some("DocumentCitations" | "AllBookmarks")))
+    {
+        obj.insert(
+            "right_drawer_tab".to_owned(),
+            serde_json::Value::String("DocumentCitations".to_owned()),
+        );
+    }
+    if obj
+        .get("left_drawer_tab")
+        .is_some_and(|v| !matches!(v.as_str(), Some("Outline" | "Search" | "Spelling")))
+    {
+        obj.insert(
+            "left_drawer_tab".to_owned(),
+            serde_json::Value::String("Outline".to_owned()),
+        );
     }
 }
 

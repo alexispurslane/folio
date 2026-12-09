@@ -26,8 +26,8 @@ use folio_core::{BlockType, EditorCommand, KeymapMode};
 use folio_spell::{PersonalDictionary, SpellDictionary};
 use folio_typo::{AlignmentMode, ArticleFont, FontLibrary, RasterMode};
 use folio_ui::app::{
-    FileMenuSubmenu, FocusDimmingChoice, FolioApp, FolioBootConfig, FontChoice, Message,
-    PlacementChoice, RasterChoice, RightDrawer, SettingsTab, StyleChoice, ThemeChoice,
+    FileMenuSubmenu, FocusDimmingChoice, FolioApp, FolioBootConfig, FontChoice, LeftDrawer,
+    Message, PlacementChoice, RasterChoice, RightDrawer, SettingsTab, StyleChoice, ThemeChoice,
     map_global_keyboard_event,
 };
 use folio_ui::settings::{AppSettings, DocumentCitationSettings, MAX_RECENT_FILES};
@@ -367,6 +367,7 @@ enum UiAction {
 
     // Sidebars & right Inspector
     ToggleOutline,
+    SelectLeftDrawer(LeftDrawer),
     ToggleRightPanel,
     SelectRightDrawer(RightDrawer),
 
@@ -550,12 +551,16 @@ fn arb_ui_action(profile: SwarmProfile) -> impl Strategy<Value = UiAction> {
         ],
         w_chrome => prop_oneof![
             Just(UiAction::ToggleOutline),
+            prop_oneof![
+                Just(LeftDrawer::Outline),
+                Just(LeftDrawer::Search),
+                Just(LeftDrawer::Spelling),
+            ]
+            .prop_map(UiAction::SelectLeftDrawer),
             Just(UiAction::ToggleRightPanel),
             prop_oneof![
                 Just(RightDrawer::DocumentCitations),
                 Just(RightDrawer::AllBookmarks),
-                Just(RightDrawer::Search),
-                Just(RightDrawer::Spelling),
             ]
             .prop_map(UiAction::SelectRightDrawer),
             Just(UiAction::ToggleFileMenu),
@@ -1841,6 +1846,10 @@ fn assert_chrome_and_oracles_match(
         "step {step_idx}: outline_open"
     );
     assert_eq!(
+        snap.left_drawer_tab, model.settings.left_drawer_tab,
+        "step {step_idx}: left_drawer_tab"
+    );
+    assert_eq!(
         snap.panels.right_panel_open, model.settings.panels.right_panel_open,
         "step {step_idx}: right_panel_open"
     );
@@ -2421,6 +2430,13 @@ fn execute_chrome_and_settings_action(
             model.file_menu_sub = FileMenuSubmenu::None;
             model.settings.panels.outline_open = !model.settings.panels.outline_open;
         }
+        UiAction::SelectLeftDrawer(drawer) => {
+            let _ = app.update(Message::SelectLeftDrawer(*drawer));
+            model.file_menu_open = false;
+            model.file_menu_sub = FileMenuSubmenu::None;
+            model.settings.panels.outline_open = true;
+            model.settings.left_drawer_tab = *drawer;
+        }
         UiAction::ToggleRightPanel => {
             let _ = app.update(Message::ToggleRightPanel);
             model.file_menu_open = false;
@@ -2643,6 +2659,7 @@ enum ViewInteraction {
         target_pane_slot: usize,
         zone: SimDropZone,
     },
+    SwitchLeftDocumentTabs(LeftDrawer),
     SwitchRightInspectorTabs(RightDrawer),
     ClickResetDocumentCitationsIfPresent,
     ToggleOutlineSidebar,
@@ -2682,10 +2699,14 @@ fn arb_view_interaction() -> impl Strategy<Value = ViewInteraction> {
                 }
             }),
         1 => prop_oneof![
+            Just(LeftDrawer::Outline),
+            Just(LeftDrawer::Search),
+            Just(LeftDrawer::Spelling),
+        ]
+        .prop_map(ViewInteraction::SwitchLeftDocumentTabs),
+        1 => prop_oneof![
             Just(RightDrawer::DocumentCitations),
             Just(RightDrawer::AllBookmarks),
-            Just(RightDrawer::Search),
-            Just(RightDrawer::Spelling),
         ]
         .prop_map(ViewInteraction::SwitchRightInspectorTabs),
         1 => Just(ViewInteraction::ClickResetDocumentCitationsIfPresent),
@@ -2866,21 +2887,23 @@ fn assert_iced_hud_and_sidebars(
 
     if snap.panels.outline_open {
         assert!(
-            sim.find("Outline").is_ok(),
-            "step {step}: outline_open is true but 'Outline' header is missing from view"
+            sim.find(iced_test::selector::id("left-tab-outline"))
+                .is_ok(),
+            "step {step}: outline_open is true but Outline tab is missing from view"
         );
         for (_, heading_title) in &snap.active_doc_headings {
             if !heading_title.is_empty() {
                 assert!(
                     sim.find(heading_title.as_str()).is_ok(),
-                    "step {step}: Outline sidebar missing heading {heading_title:?}"
+                    "step {step}: Unified Document Map missing heading {heading_title:?}"
                 );
             }
         }
     } else {
         assert!(
-            sim.find("Outline").is_err(),
-            "step {step}: outline_open is false but 'Outline' header still appeared in view"
+            sim.find(iced_test::selector::id("left-tab-outline"))
+                .is_err(),
+            "step {step}: outline_open is false but Outline tab still appeared in view"
         );
     }
 
@@ -2888,13 +2911,13 @@ fn assert_iced_hud_and_sidebars(
         sim.find(iced_test::selector::id("inspector-tab-citations"))
             .is_ok(),
         snap.panels.right_panel_open,
-        "step {step}: Right Inspector view presence diverged from right_panel_open"
+        "step {step}: Right Sources panel presence diverged from right_panel_open"
     );
     assert_eq!(
         sim.find(iced_test::selector::id("inspector-tab-search"))
             .is_ok(),
-        snap.panels.right_panel_open,
-        "step {step}: Search inspector tab presence diverged from right_panel_open"
+        snap.panels.outline_open,
+        "step {step}: Left Search tab presence diverged from outline_open"
     );
     assert_eq!(
         sim.find(iced_test::selector::id("settings-nav-typography"))
@@ -2968,7 +2991,7 @@ proptest! {
 
                     if *test_padding_click {
                         let menu_x = if app.inspect_ui_state().panels.outline_open {
-                            255.0
+                            335.0
                         } else {
                             44.0
                         };
@@ -3230,6 +3253,38 @@ proptest! {
                     app.check_internal_invariants();
                 }
 
+                ViewInteraction::SwitchLeftDocumentTabs(drawer) => {
+                    if app.inspect_ui_state().overlays.file_menu_open {
+                        let _ = app.update(Message::CloseFileMenu);
+                    }
+                    if app.inspect_ui_state().overlays.settings_open {
+                        let _ = app.update(Message::CloseSettings);
+                    }
+                    if !app.inspect_ui_state().panels.outline_open {
+                        let _ = app.update(Message::ToggleOutline);
+                    }
+                    let tab_id = match drawer {
+                        LeftDrawer::Outline => "left-tab-outline",
+                        LeftDrawer::Search => "inspector-tab-search",
+                        LeftDrawer::Spelling => "inspector-tab-spelling",
+                    };
+                    click_id_through_view(&mut app, tab_id).expect("click left document tab");
+                    let snap = app.inspect_ui_state();
+                    assert_eq!(snap.left_drawer_tab, *drawer);
+                    if *drawer == LeftDrawer::Search {
+                        let mut sim = build_sim(&app);
+                        assert!(
+                            sim.find(iced_test::selector::id("search-mode-find")).is_ok(),
+                            "Search drawer must expose Find mode toggle"
+                        );
+                        assert!(
+                            sim.find(iced_test::selector::id("search-mode-replace"))
+                                .is_ok(),
+                            "Search drawer must expose Replace mode toggle"
+                        );
+                    }
+                }
+
                 ViewInteraction::SwitchRightInspectorTabs(drawer) => {
                     if app.inspect_ui_state().overlays.file_menu_open {
                         let _ = app.update(Message::CloseFileMenu);
@@ -3243,10 +3298,8 @@ proptest! {
                     let tab_id = match drawer {
                         RightDrawer::DocumentCitations => "inspector-tab-citations",
                         RightDrawer::AllBookmarks => "inspector-tab-library",
-                        RightDrawer::Search => "inspector-tab-search",
-                        RightDrawer::Spelling => "inspector-tab-spelling",
                     };
-                    click_id_through_view(&mut app, tab_id).expect("click right inspector tab");
+                    click_id_through_view(&mut app, tab_id).expect("click right sources tab");
                     let snap = app.inspect_ui_state();
                     assert_eq!(snap.right_drawer_tab, *drawer);
                     if *drawer == RightDrawer::DocumentCitations {
@@ -3258,17 +3311,6 @@ proptest! {
                         assert!(
                             sim.find("History").is_err(),
                             "Renamed 'Library' tab must not display 'History' while on Citations tab"
-                        );
-                    } else if *drawer == RightDrawer::Search {
-                        let mut sim = build_sim(&app);
-                        assert!(
-                            sim.find(iced_test::selector::id("search-mode-find")).is_ok(),
-                            "Search drawer must expose Find mode toggle"
-                        );
-                        assert!(
-                            sim.find(iced_test::selector::id("search-mode-replace"))
-                                .is_ok(),
-                            "Search drawer must expose Replace mode toggle"
                         );
                     }
                 }

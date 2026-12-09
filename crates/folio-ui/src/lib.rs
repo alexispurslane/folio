@@ -1,6 +1,7 @@
 //! Folio Iced shell and direct wgpu document renderer.
 
 pub mod app;
+pub mod doc_map;
 pub mod doc_widget;
 pub mod font_preview;
 pub mod icons;
@@ -13,7 +14,13 @@ pub mod theme;
 pub mod wgpu_doc;
 pub mod workspace;
 
-pub use app::{FolioApp, run};
+pub use app::{FolioApp, LeftDrawer, RightDrawer, run};
+pub use doc_map::{
+    DocumentMapBlock, DocumentMapBlockKind, DocumentMapData, DocumentMapHit, DocumentMapItem,
+    DocumentMapItemVisual, DocumentMapLayout, DocumentMapPill, UnifiedDocumentMap,
+    UnifiedDocumentMapHandlers, UnifiedDocumentMapView, build_document_map,
+    compute_document_map_layout, focused_document_map_y, hit_test_document_map,
+};
 pub use font_preview::{
     FontPreviewKey, FontPreviewViewport, RenderedFontPreview, render_font_preview_handle,
     render_font_preview_rgba,

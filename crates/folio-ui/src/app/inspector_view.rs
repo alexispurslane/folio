@@ -1,7 +1,9 @@
-//! Left Outline sidebar and right Inspector drawers (Citations, Library, Search, Spelling).
+//! Left Document sidebar (`Outline`, `Search`, `Spelling`) over `UnifiedDocumentMap`
+//! and right Sources sidebar (`Citations`, `Library`).
 
 use super::widgets::truncate;
-use super::{FolioApp, Message, PlacementChoice, RightDrawer, StyleChoice};
+use super::{FolioApp, LeftDrawer, Message, PlacementChoice, RightDrawer, StyleChoice};
+use crate::doc_map::{UnifiedDocumentMap, UnifiedDocumentMapHandlers, UnifiedDocumentMapView};
 use crate::icons;
 use crate::kit::{self, SegmentOption};
 use crate::match_review::{MatchReviewColors, MatchReviewPanelSpec, view_match_review_panel};
@@ -11,86 +13,62 @@ use iced::widget::{Id, button, column, container, row, scrollable, space, text};
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
 use std::sync::Arc;
 
-impl FolioApp {
-    pub(super) fn view_outline_sidebar(&self) -> Element<'_, Message> {
-        let p = self.theme.palette();
-        let heading_count = self.active_document().map_or(0, |doc| doc.headings.len());
+/// Fixed logical width of the left Document sidebar (`Outline`, `Search`, `Spelling`).
+pub(super) const LEFT_SIDEBAR_WIDTH: f32 = 324.0;
 
-        let mut header_row = row![
-            kit::icon_button(icons::PANEL_LEFT_SVG, 16.0, true, Message::ToggleOutline, p),
-            text("Outline").size(12.5).color(kit::rgba(p.ink)),
-            self.view_titlebar_drag_spacer(),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
+struct SidebarTabSpec<'a> {
+    id_str: &'static str,
+    icon_bytes: &'static [u8],
+    label: &'a str,
+    active: bool,
+    badge: (usize, [f32; 4]),
+    on_press: Message,
+}
 
-        if heading_count > 0 {
-            header_row = header_row.push(kit::count_badge(
-                heading_count,
-                p.paper,
-                kit::rgba(p.muted_ink),
-                Some(p.border),
-            ));
-        }
-
-        let header = container(header_row)
-            .height(Length::Fixed(40.0))
-            .padding(Padding {
-                top: 0.0,
-                right: 10.0,
-                bottom: 0.0,
-                left: 10.0,
-            })
-            .width(Length::Fill)
-            .align_y(Alignment::Center);
-
-        let body = container(self.view_outline_drawer())
-            .padding([10, 10])
-            .width(Length::Fill)
-            .height(Length::Fill);
-
-        let inner_r = self.window_inner_radius();
-        container(column![header, kit::hairline_h(p.border), body].height(Length::Fill))
-            .width(Length::Fixed(244.0))
-            .height(Length::Fill)
-            .style(move |_| {
-                kit::rounded_surface(
-                    p.chrome_bg,
-                    iced::border::Radius {
-                        top_left: inner_r,
-                        top_right: 0.0,
-                        bottom_right: 0.0,
-                        bottom_left: 0.0,
-                    },
-                )
-            })
-            .into()
+fn view_sidebar_tab<'a>(
+    spec: SidebarTabSpec<'a>,
+    p: crate::theme::ThemePalette,
+) -> Element<'a, Message> {
+    let (badge_count, badge_col) = spec.badge;
+    let fg = kit::rgba(if spec.active { p.accent } else { p.muted_ink });
+    let mut inner = row![
+        icons::icon_svg(spec.icon_bytes, 13.0, fg),
+        text(spec.label)
+            .size(11.0)
+            .wrapping(text::Wrapping::None)
+            .color(fg),
+    ]
+    .spacing(4)
+    .align_y(Alignment::Center);
+    if badge_count > 0 {
+        inner = inner.push(kit::count_badge(badge_count, badge_col, Color::WHITE, None));
     }
+    container(
+        button(container(inner).width(Length::Fill).center_x(Length::Fill))
+            .width(Length::Fill)
+            .padding([6, 4])
+            .style(move |_, status| kit::tab_toggle_style(spec.active, status, p))
+            .on_press(spec.on_press),
+    )
+    .id(Id::new(spec.id_str))
+    .width(Length::Fill)
+    .into()
+}
 
-    pub(super) fn view_right_inspector(&self, drawer: RightDrawer) -> Element<'_, Message> {
-        let p = self.theme.palette();
-        let spell_issue_count = if self.spellcheck_enabled {
-            self.services.spell_cache.doc_issues().len()
-        } else {
-            0
-        };
-        let search_match_count = self.search.matches.len();
+struct SidebarShellSpec<'a> {
+    header: Element<'a, Message>,
+    tabs: Element<'a, Message>,
+    body: Element<'a, Message>,
+    body_pad: [u16; 2],
+    width: f32,
+    radius: iced::border::Radius,
+}
 
-        let top_header = container(
-            row![
-                kit::icon_button(
-                    icons::PANEL_RIGHT_SVG,
-                    16.0,
-                    true,
-                    Message::ToggleRightPanel,
-                    p,
-                ),
-                self.view_titlebar_drag_spacer(),
-                self.view_window_controls(),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-        )
+fn view_sidebar_shell<'a>(
+    spec: SidebarShellSpec<'a>,
+    p: crate::theme::ThemePalette,
+) -> Element<'a, Message> {
+    let header_box = container(spec.header)
         .height(Length::Fixed(40.0))
         .padding(Padding {
             top: 0.0,
@@ -101,113 +79,179 @@ impl FolioApp {
         .width(Length::Fill)
         .align_y(Alignment::Center);
 
-        let inspector_tab = |target: RightDrawer,
-                             id_str: &'static str,
-                             icon_bytes: &'static [u8],
-                             label: &'static str,
-                             badge: (usize, [f32; 4])|
-         -> Element<'_, Message> {
-            let (badge_count, badge_col) = badge;
-            let active = drawer == target;
-            let fg = kit::rgba(if active { p.accent } else { p.muted_ink });
-            let mut inner = row![
-                icons::icon_svg(icon_bytes, 13.0, fg),
-                text(label)
-                    .size(11.0)
-                    .wrapping(text::Wrapping::None)
-                    .color(fg),
-            ]
-            .spacing(4)
-            .align_y(Alignment::Center);
-            if badge_count > 0 {
-                inner = inner.push(kit::count_badge(badge_count, badge_col, Color::WHITE, None));
-            }
-            container(
-                button(container(inner).width(Length::Fill).center_x(Length::Fill))
-                    .width(Length::Fill)
-                    .padding([6, 4])
-                    .style(move |_, status| kit::tab_toggle_style(active, status, p))
-                    .on_press(Message::SelectRightDrawer(target)),
-            )
-            .id(Id::new(id_str))
-            .width(Length::Fill)
-            .into()
+    container(
+        column![
+            header_box,
+            kit::hairline_h(p.border),
+            container(spec.tabs).padding([8, 10]),
+            kit::hairline_h(p.border),
+            container(spec.body)
+                .padding(spec.body_pad)
+                .width(Length::Fill)
+                .height(Length::Fill),
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill),
+    )
+    .width(Length::Fixed(spec.width))
+    .height(Length::Fill)
+    .style(move |_| kit::rounded_surface(p.chrome_bg, spec.radius))
+    .into()
+}
+
+impl FolioApp {
+    pub(super) fn view_outline_sidebar(&self) -> Element<'_, Message> {
+        let p = self.theme.palette();
+        let drawer = self.chrome.left_drawer_tab;
+        let spell_issue_count = if self.spellcheck_enabled {
+            self.services.spell_cache.doc_issues().len()
+        } else {
+            0
         };
+        let search_match_count = self.search.matches.len();
+
+        let header = row![
+            kit::icon_button(icons::PANEL_LEFT_SVG, 16.0, true, Message::ToggleOutline, p),
+            text("Document").size(12.5).color(kit::rgba(p.ink)),
+            self.view_titlebar_drag_spacer(),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .into();
 
         let tabs = row![
-            inspector_tab(
-                RightDrawer::DocumentCitations,
-                "inspector-tab-citations",
-                icons::BOOK_OPEN_SVG,
-                "Citations",
-                (0, p.accent),
+            view_sidebar_tab(
+                SidebarTabSpec {
+                    id_str: "left-tab-outline",
+                    icon_bytes: icons::OUTLINE_SVG,
+                    label: "Outline",
+                    active: drawer == LeftDrawer::Outline,
+                    badge: (0, p.accent),
+                    on_press: Message::SelectLeftDrawer(LeftDrawer::Outline),
+                },
+                p,
             ),
-            inspector_tab(
-                RightDrawer::AllBookmarks,
-                "inspector-tab-library",
-                icons::LIBRARY_SVG,
-                "Library",
-                (0, p.accent),
+            view_sidebar_tab(
+                SidebarTabSpec {
+                    id_str: "inspector-tab-search",
+                    icon_bytes: icons::SEARCH_SVG,
+                    label: "Search",
+                    active: drawer == LeftDrawer::Search,
+                    badge: (search_match_count, p.search_minimap_pill),
+                    on_press: Message::SelectLeftDrawer(LeftDrawer::Search),
+                },
+                p,
             ),
-            inspector_tab(
-                RightDrawer::Search,
-                "inspector-tab-search",
-                icons::SEARCH_SVG,
-                "Search",
-                (search_match_count, p.search_minimap_pill),
-            ),
-            inspector_tab(
-                RightDrawer::Spelling,
-                "inspector-tab-spelling",
-                icons::SPELL_CHECK_SVG,
-                "Spelling",
-                (spell_issue_count, p.spell_error),
+            view_sidebar_tab(
+                SidebarTabSpec {
+                    id_str: "inspector-tab-spelling",
+                    icon_bytes: icons::SPELL_CHECK_SVG,
+                    label: "Spelling",
+                    active: drawer == LeftDrawer::Spelling,
+                    badge: (spell_issue_count, p.spell_error),
+                    on_press: Message::SelectLeftDrawer(LeftDrawer::Spelling),
+                },
+                p,
             ),
         ]
         .spacing(4)
-        .align_y(Alignment::Center);
+        .align_y(Alignment::Center)
+        .into();
+
+        let body: Element<'_, Message> = match drawer {
+            LeftDrawer::Outline => self.view_outline_drawer(),
+            LeftDrawer::Search => self.view_search_drawer(),
+            LeftDrawer::Spelling => self.view_spelling_drawer(),
+        };
+
+        let inner_r = self.window_inner_radius();
+        view_sidebar_shell(
+            SidebarShellSpec {
+                header,
+                tabs,
+                body,
+                body_pad: [0, 0],
+                width: LEFT_SIDEBAR_WIDTH,
+                radius: iced::border::Radius {
+                    top_left: inner_r,
+                    top_right: 0.0,
+                    bottom_right: 0.0,
+                    bottom_left: 0.0,
+                },
+            },
+            p,
+        )
+    }
+
+    pub(super) fn view_right_inspector(&self, drawer: RightDrawer) -> Element<'_, Message> {
+        let p = self.theme.palette();
+
+        let header = row![
+            kit::icon_button(
+                icons::PANEL_RIGHT_SVG,
+                16.0,
+                true,
+                Message::ToggleRightPanel,
+                p,
+            ),
+            text("Sources").size(12.5).color(kit::rgba(p.ink)),
+            self.view_titlebar_drag_spacer(),
+            self.view_window_controls(),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .into();
+
+        let tabs = row![
+            view_sidebar_tab(
+                SidebarTabSpec {
+                    id_str: "inspector-tab-citations",
+                    icon_bytes: icons::BOOK_OPEN_SVG,
+                    label: "Citations",
+                    active: drawer == RightDrawer::DocumentCitations,
+                    badge: (0, p.accent),
+                    on_press: Message::SelectRightDrawer(RightDrawer::DocumentCitations),
+                },
+                p,
+            ),
+            view_sidebar_tab(
+                SidebarTabSpec {
+                    id_str: "inspector-tab-library",
+                    icon_bytes: icons::LIBRARY_SVG,
+                    label: "Library",
+                    active: drawer == RightDrawer::AllBookmarks,
+                    badge: (0, p.accent),
+                    on_press: Message::SelectRightDrawer(RightDrawer::AllBookmarks),
+                },
+                p,
+            ),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center)
+        .into();
 
         let body: Element<'_, Message> = match drawer {
             RightDrawer::DocumentCitations => self.view_document_citations_drawer(),
             RightDrawer::AllBookmarks => self.view_all_bookmarks_drawer(),
-            RightDrawer::Search => self.view_search_drawer(),
-            RightDrawer::Spelling => self.view_spelling_drawer(),
-        };
-
-        let body_pad: [u16; 2] = match drawer {
-            RightDrawer::Search | RightDrawer::Spelling => [0, 0],
-            RightDrawer::DocumentCitations | RightDrawer::AllBookmarks => [12, 14],
         };
 
         let inner_r = self.window_inner_radius();
-        container(
-            column![
-                top_header,
-                kit::hairline_h(p.border),
-                container(tabs).padding([8, 10]),
-                kit::hairline_h(p.border),
-                container(body)
-                    .padding(body_pad)
-                    .width(Length::Fill)
-                    .height(Length::Fill),
-            ]
-            .width(Length::Fill)
-            .height(Length::Fill),
-        )
-        .width(Length::Fixed(404.0))
-        .height(Length::Fill)
-        .style(move |_| {
-            kit::rounded_surface(
-                p.chrome_bg,
-                iced::border::Radius {
+        view_sidebar_shell(
+            SidebarShellSpec {
+                header,
+                tabs,
+                body,
+                body_pad: [12, 14],
+                width: 340.0,
+                radius: iced::border::Radius {
                     top_left: 0.0,
                     top_right: inner_r,
                     bottom_right: 0.0,
                     bottom_left: 0.0,
                 },
-            )
-        })
-        .into()
+            },
+            p,
+        )
     }
 
     fn view_document_citations_drawer(&self) -> Element<'_, Message> {
@@ -478,36 +522,46 @@ impl FolioApp {
 
     fn view_outline_drawer(&self) -> Element<'_, Message> {
         let p = self.theme.palette();
-        let Some(doc) = self.active_document() else {
-            return text("No active document").size(12.0).into();
-        };
-        if doc.headings.is_empty() {
+        if self.active_document().is_none() {
             return container(
-                text("Add a # heading to navigate your document.")
-                    .size(11.5)
+                text("No active document")
+                    .size(12.0)
                     .color(kit::rgba(p.muted_ink)),
             )
-            .padding([8, 6])
+            .padding([12, 14])
             .into();
         }
-        let mut list = column![].spacing(2);
-        for h in doc.headings.iter().take(200) {
-            let indent = (h.level.saturating_sub(1) as f32) * 12.0;
-            let font_sz = if h.level == 1 { 12.5 } else { 12.0 };
-            let fg = if h.level == 1 { p.ink } else { p.muted_ink };
-            let btn = button(text(&h.title).size(font_sz).color(kit::rgba(fg)))
-                .width(Length::Fill)
-                .padding(Padding {
-                    top: 6.0,
-                    right: 8.0,
-                    bottom: 6.0,
-                    left: 8.0 + indent,
-                })
-                .style(move |_, status| kit::menu_row_style(status, p))
-                .on_press(Message::JumpToBlock(h.block_idx));
-            list = list.push(btn);
-        }
-        scrollable(list).height(Length::Fill).into()
+        let map_widget: Element<'_, Message> = UnifiedDocumentMap::new(
+            UnifiedDocumentMapView {
+                data: Arc::clone(&self.doc_map_data),
+                collapsed_headings: self.active_collapsed_headings(),
+                viewport_blocks: self.active_viewport_blocks(),
+                show_highlights: false,
+                focused_match_idx: None,
+                colors: MatchReviewColors {
+                    highlight: p.accent,
+                    focus_bg: p.selection,
+                },
+                palette: p,
+            },
+            UnifiedDocumentMapHandlers {
+                on_toggle_collapse: Some(Box::new(Message::ToggleDocumentMapSection)),
+                on_select_match: Box::new(Message::JumpToBlock),
+                on_select_block: Box::new(Message::JumpToBlock),
+            },
+        )
+        .into();
+
+        container(
+            scrollable(map_widget)
+                .id(Id::new("outline-map-scroll"))
+                .height(Length::Fill)
+                .width(Length::Fill),
+        )
+        .padding([10, 14])
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
     }
 
     fn view_focused_spelling_section<'a>(
@@ -647,13 +701,21 @@ impl FolioApp {
             on_next: Message::StepSpellingIssue { forward: true },
             focused_section,
             map_hint: "F7 / Shift+F7 · Tab fixes",
-            minimap_data: Arc::clone(&self.spell_minimap_data),
-            colors: MatchReviewColors {
-                highlight: p.spell_error,
-                focus_bg: p.spell_focus_bg,
+            map_view: UnifiedDocumentMapView {
+                data: Arc::clone(&self.doc_map_data),
+                collapsed_headings: self.active_collapsed_headings(),
+                viewport_blocks: self.active_viewport_blocks(),
+                show_highlights: self.spellcheck_enabled && dict_loaded,
+                focused_match_idx: effective_focus,
+                colors: MatchReviewColors {
+                    highlight: p.spell_error,
+                    focus_bg: p.spell_focus_bg,
+                },
+                palette: p,
             },
             minimap_scroll_id: "spelling-minimap-scroll",
             palette: p,
+            on_toggle_collapse: Box::new(Message::ToggleDocumentMapSection),
             on_select_match: Box::new(Message::FocusSpellingIssueAt),
             on_select_block: Box::new(Message::JumpToBlock),
         })

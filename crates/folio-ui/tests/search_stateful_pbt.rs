@@ -5,7 +5,7 @@
 use folio_core::BlockType;
 use folio_spell::{PersonalDictionary, SpellDictionary};
 use folio_typo::FontLibrary;
-use folio_ui::app::{FolioBootConfig, Message, RightDrawer, SearchPanelMode};
+use folio_ui::app::{FolioBootConfig, LeftDrawer, Message, SearchPanelMode};
 use folio_ui::{FolioApp, MatchMinimapData, SearchHighlightOverlay};
 use iced::{Rectangle, Settings as IcedSettings, Size};
 use iced_test::Simulator;
@@ -160,8 +160,8 @@ struct NaiveDoc {
 struct NaiveSearchModel {
     docs: Vec<NaiveDoc>,
     active_doc: usize,
-    right_panel_open: bool,
-    right_drawer: RightDrawer,
+    left_panel_open: bool,
+    left_drawer: LeftDrawer,
     mode: SearchPanelMode,
     preset_idx: Option<usize>,
     pattern: String,
@@ -187,8 +187,8 @@ impl NaiveSearchModel {
                 },
             ],
             active_doc: 0,
-            right_panel_open: false,
-            right_drawer: RightDrawer::DocumentCitations,
+            left_panel_open: false,
+            left_drawer: LeftDrawer::Outline,
             mode: SearchPanelMode::Find,
             preset_idx: None,
             pattern: String::new(),
@@ -379,8 +379,8 @@ enum SearchAction {
     ClearIgnored,
     UndoDoc,
     SwitchTab(usize),
-    ToggleRightPanel,
-    SelectDrawer(RightDrawer),
+    ToggleLeftPanel,
+    SelectDrawer(LeftDrawer),
 }
 
 fn arb_search_action() -> impl Strategy<Value = SearchAction> {
@@ -401,11 +401,11 @@ fn arb_search_action() -> impl Strategy<Value = SearchAction> {
         2 => Just(SearchAction::ClearIgnored),
         2 => Just(SearchAction::UndoDoc),
         2 => (0usize..2).prop_map(SearchAction::SwitchTab),
-        2 => Just(SearchAction::ToggleRightPanel),
+        2 => Just(SearchAction::ToggleLeftPanel),
         2 => prop_oneof![
-            Just(RightDrawer::DocumentCitations),
-            Just(RightDrawer::Search),
-            Just(RightDrawer::Spelling),
+            Just(LeftDrawer::Outline),
+            Just(LeftDrawer::Search),
+            Just(LeftDrawer::Spelling),
         ]
         .prop_map(SearchAction::SelectDrawer),
     ]
@@ -449,7 +449,7 @@ fn execute_search_action(app: &mut FolioApp, model: &mut NaiveSearchModel, actio
         | SearchAction::ClearIgnored
         | SearchAction::UndoDoc
         | SearchAction::SwitchTab(_)
-        | SearchAction::ToggleRightPanel
+        | SearchAction::ToggleLeftPanel
         | SearchAction::SelectDrawer(_) => execute_search_mutation_action(app, model, action),
     }
 }
@@ -462,8 +462,8 @@ fn execute_search_query_action(
     match action {
         SearchAction::OpenSearch { replace } => {
             let _ = app.update(Message::OpenSearchPanel { replace: *replace });
-            model.right_panel_open = true;
-            model.right_drawer = RightDrawer::Search;
+            model.left_panel_open = true;
+            model.left_drawer = LeftDrawer::Search;
             model.mode = if *replace {
                 SearchPanelMode::Replace
             } else {
@@ -513,9 +513,9 @@ fn execute_search_query_action(
         }
         SearchAction::StepMatch { forward } => {
             let _ = app.update(Message::StepSearchMatch { forward: *forward });
-            if !model.right_panel_open || model.right_drawer != RightDrawer::Search {
-                model.right_panel_open = true;
-                model.right_drawer = RightDrawer::Search;
+            if !model.left_panel_open || model.left_drawer != LeftDrawer::Search {
+                model.left_panel_open = true;
+                model.left_drawer = LeftDrawer::Search;
                 if model.pattern.is_empty() {
                     model.mode = SearchPanelMode::Find;
                     model.sync_focus_and_preview(model.focused_idx);
@@ -678,7 +678,7 @@ fn execute_search_mutation_action(
             };
             let _ = app.update(Message::ContextUndo);
             model.docs[model.active_doc].blocks = prev;
-            if (model.right_panel_open && model.right_drawer == RightDrawer::Search)
+            if (model.left_panel_open && model.left_drawer == LeftDrawer::Search)
                 || !model.pattern.is_empty()
             {
                 model.sync_focus_and_preview(model.focused_idx);
@@ -688,27 +688,27 @@ fn execute_search_mutation_action(
             let root = app.workspace.focused_pane;
             let _ = app.update(Message::SelectTab(root, *tab_idx));
             model.active_doc = *tab_idx;
-            if (model.right_panel_open && model.right_drawer == RightDrawer::Search)
+            if (model.left_panel_open && model.left_drawer == LeftDrawer::Search)
                 || !model.pattern.is_empty()
             {
                 model.sync_focus_and_preview(model.focused_idx);
             }
         }
-        SearchAction::ToggleRightPanel => {
-            let _ = app.update(Message::ToggleRightPanel);
-            model.right_panel_open = !model.right_panel_open;
-            if model.right_panel_open
-                && model.right_drawer == RightDrawer::Search
+        SearchAction::ToggleLeftPanel => {
+            let _ = app.update(Message::ToggleOutline);
+            model.left_panel_open = !model.left_panel_open;
+            if model.left_panel_open
+                && model.left_drawer == LeftDrawer::Search
                 && model.focused_idx.is_none()
             {
                 model.sync_focus_and_preview(None);
             }
         }
         SearchAction::SelectDrawer(drawer) => {
-            let _ = app.update(Message::SelectRightDrawer(*drawer));
-            model.right_panel_open = true;
-            model.right_drawer = *drawer;
-            if *drawer == RightDrawer::Search && model.focused_idx.is_none() {
+            let _ = app.update(Message::SelectLeftDrawer(*drawer));
+            model.left_panel_open = true;
+            model.left_drawer = *drawer;
+            if *drawer == LeftDrawer::Search && model.focused_idx.is_none() {
                 model.sync_focus_and_preview(None);
             }
         }
@@ -742,12 +742,12 @@ fn assert_search_matches_model(
         "step {step} ({action:?}): active DocumentBuffer blocks diverged from naive model"
     );
     assert_eq!(
-        snap.panels.right_panel_open, model.right_panel_open,
-        "step {step} ({action:?}): right_panel_open diverged"
+        snap.panels.outline_open, model.left_panel_open,
+        "step {step} ({action:?}): left_panel_open diverged"
     );
     assert_eq!(
-        snap.right_drawer_tab, model.right_drawer,
-        "step {step} ({action:?}): right_drawer_tab diverged"
+        snap.left_drawer_tab, model.left_drawer,
+        "step {step} ({action:?}): left_drawer_tab diverged"
     );
     assert_eq!(
         app.search.mode, model.mode,
@@ -810,7 +810,7 @@ fn assert_search_matches_model(
     // Verify wgpu highlight overlay coherence: empty whenever Search panel is hidden or empty,
     // exact match spans + single focused flag whenever Search panel is visible with matches.
     let overlay: Arc<SearchHighlightOverlay> = app.services.search_highlights.load_full();
-    let search_visible = model.right_panel_open && model.right_drawer == RightDrawer::Search;
+    let search_visible = model.left_panel_open && model.left_drawer == LeftDrawer::Search;
     if !search_visible || app.search.matches.is_empty() {
         assert!(
             overlay.spans.is_empty(),
@@ -920,7 +920,7 @@ fn click_id(app: &mut FolioApp, id_str: &'static str) -> Result<Rectangle, Strin
 fn assert_search_view_matches_state(app: &FolioApp, step: usize, op: &SearchViewOp) {
     let snap = app.inspect_ui_state();
     let mut sim = build_sim(app);
-    let search_open = snap.panels.right_panel_open && snap.right_drawer_tab == RightDrawer::Search;
+    let search_open = snap.panels.outline_open && snap.left_drawer_tab == LeftDrawer::Search;
     if !search_open {
         assert!(
             sim.find(iced_test::selector::id("search-query-input"))
@@ -1005,8 +1005,8 @@ proptest! {
         let _ = app.update(Message::OpenSearchPanel { replace: false });
 
         for (step, op) in ops.iter().enumerate() {
-            let search_open = app.inspect_ui_state().panels.right_panel_open
-                && app.inspect_ui_state().right_drawer_tab == RightDrawer::Search;
+            let search_open = app.inspect_ui_state().panels.outline_open
+                && app.inspect_ui_state().left_drawer_tab == LeftDrawer::Search;
             match op {
                 SearchViewOp::ClickSearchTab => {
                     click_id(&mut app, "inspector-tab-search").expect("click Search tab");

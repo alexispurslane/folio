@@ -83,10 +83,6 @@ pub enum DocumentSignal {
         has_selection: bool,
         click_pos: DocPos,
     },
-    StepSpellingIssue {
-        pane_id: u64,
-        forward: bool,
-    },
     ClearSpellFocus {
         pane_id: u64,
     },

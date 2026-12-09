@@ -453,7 +453,7 @@ impl FolioApp {
         let is_emacs = self.keymap_mode == KeymapMode::Emacs;
         let focused_pane = self.workspace.focused_pane;
         let menu_x = if self.chrome.outline_open {
-            255.0
+            super::inspector_view::LEFT_SIDEBAR_WIDTH + 11.0
         } else {
             44.0
         };
