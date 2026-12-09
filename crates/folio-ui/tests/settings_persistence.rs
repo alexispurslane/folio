@@ -2,9 +2,12 @@ use folio_cite::{BibliographyPlacement, CitationStyle};
 use folio_core::KeymapMode;
 use folio_typo::{AlignmentMode, ArticleFont, RasterMode};
 use folio_ui::app::RightDrawer;
-use folio_ui::settings::{AppSettings, SETTINGS_SCHEMA_VERSION, default_settings_path};
+use folio_ui::settings::{
+    AppSettings, MAX_RECENT_FILES, SETTINGS_SCHEMA_VERSION, default_settings_path,
+};
 use folio_ui::{FocusDimmingMode, PaperTheme};
 use std::fs;
+use std::path::PathBuf;
 use tempfile::tempdir;
 
 #[test]
@@ -21,7 +24,10 @@ fn settings_default_to_cua_keymap_and_spellcheck_enabled() {
     assert!(!s.typewriter_scroll);
     assert_eq!(s.citation_style, CitationStyle::Mla);
     assert_eq!(s.placement, BibliographyPlacement::Bibliography);
-    assert_eq!(s.active_drawer, None);
+    assert!(!s.outline_open);
+    assert!(!s.right_panel_open);
+    assert_eq!(s.right_drawer_tab, RightDrawer::DocumentCitations);
+    assert!(s.recent_files.is_empty());
 }
 
 #[test]
@@ -47,7 +53,10 @@ fn settings_round_trip_every_field_through_json_file_atomically() {
         citation_style: CitationStyle::ChicagoAuthorDate,
         placement: BibliographyPlacement::Footnote,
         spellcheck_enabled: false,
-        active_drawer: Some(RightDrawer::HeadingOutline),
+        outline_open: true,
+        right_panel_open: true,
+        right_drawer_tab: RightDrawer::Spelling,
+        recent_files: vec![PathBuf::from("/tmp/a.md"), PathBuf::from("/tmp/b.folio")],
     };
 
     custom.save_to_path(&path).expect("save settings");
@@ -73,6 +82,47 @@ fn settings_round_trip_every_field_through_json_file_atomically() {
     assert!(!typo.enable_ligatures);
     assert!(!typo.enable_hyphenation);
     assert!(!typo.enable_hanging_punctuation);
+}
+
+#[test]
+fn settings_migrates_legacy_active_drawer_and_deduplicates_capped_recent_files() {
+    let dir = tempdir().expect("tempdir");
+
+    // Legacy `"active_drawer": "HeadingOutline"` opens the left Outline panel.
+    let legacy_outline = dir.path().join("legacy_outline.json");
+    fs::write(&legacy_outline, r#"{"active_drawer":"HeadingOutline"}"#).expect("write");
+    let loaded_outline = AppSettings::load_from_path(&legacy_outline);
+    assert!(loaded_outline.outline_open);
+    assert!(!loaded_outline.right_panel_open);
+    assert_eq!(loaded_outline.right_drawer_tab, RightDrawer::DocumentCitations);
+
+    // Legacy `"active_drawer": "Spelling"` opens the right Inspector panel on Spelling.
+    let legacy_spell = dir.path().join("legacy_spell.json");
+    fs::write(&legacy_spell, r#"{"active_drawer":"Spelling"}"#).expect("write");
+    let loaded_spell = AppSettings::load_from_path(&legacy_spell);
+    assert!(!loaded_spell.outline_open);
+    assert!(loaded_spell.right_panel_open);
+    assert_eq!(loaded_spell.right_drawer_tab, RightDrawer::Spelling);
+
+    // Recent files stay newest-first, deduplicated, and capped at MAX_RECENT_FILES.
+    let mut s = AppSettings::default();
+    for i in 0..(MAX_RECENT_FILES + 4) {
+        s.record_recent_file(PathBuf::from(format!("/tmp/doc_{i}.md")));
+    }
+    assert_eq!(s.recent_files.len(), MAX_RECENT_FILES);
+    assert_eq!(
+        s.recent_files.first(),
+        Some(&PathBuf::from(format!("/tmp/doc_{}.md", MAX_RECENT_FILES + 3)))
+    );
+    // Re-recording an existing entry promotes it to index 0 without duplicating it.
+    let promoted = PathBuf::from(format!("/tmp/doc_{}.md", MAX_RECENT_FILES));
+    s.record_recent_file(promoted.clone());
+    assert_eq!(s.recent_files.len(), MAX_RECENT_FILES);
+    assert_eq!(s.recent_files.first(), Some(&promoted));
+    assert_eq!(s.recent_files.iter().filter(|p| *p == &promoted).count(), 1);
+
+    s.clear_recent_files();
+    assert!(s.recent_files.is_empty());
 }
 
 #[test]

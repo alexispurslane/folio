@@ -7,12 +7,16 @@ use folio_cite::{BibliographyPlacement, CitationStyle};
 use folio_core::KeymapMode;
 use folio_typo::{AlignmentMode, ArticleFont, RasterMode, TypographyConfig};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
 /// Current JSON schema version for persisted Folio settings.
 pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
+
+/// Maximum number of entries kept in the persisted `Open Recent` list.
+pub const MAX_RECENT_FILES: usize = 10;
 
 const MIN_FONT_SIZE_PX: f32 = 12.0;
 const MAX_FONT_SIZE_PX: f32 = 28.0;
@@ -39,6 +43,10 @@ fn default_measure_px() -> f32 {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_right_drawer() -> RightDrawer {
+    RightDrawer::DocumentCitations
 }
 
 /// Complete set of user-configurable Folio settings persisted across launches.
@@ -70,7 +78,24 @@ pub struct AppSettings {
     pub placement: BibliographyPlacement,
     #[serde(default = "default_true")]
     pub spellcheck_enabled: bool,
-    pub active_drawer: Option<RightDrawer>,
+    /// Whether the dedicated left Outline sidebar is open.
+    pub outline_open: bool,
+    /// Whether the right Inspector sidebar is open.
+    pub right_panel_open: bool,
+    /// Last active tab inside the right Inspector sidebar (`Citations`, `History`, `Spelling`).
+    #[serde(default = "default_right_drawer")]
+    pub right_drawer_tab: RightDrawer,
+    /// Newest-first list of recently opened or saved document paths (capped at `MAX_RECENT_FILES`).
+    pub recent_files: Vec<PathBuf>,
+}
+
+/// Deserialization helper that also migrates pre-sweep `"active_drawer"` keys cleanly.
+#[derive(Debug, Deserialize)]
+struct RawAppSettings {
+    #[serde(flatten)]
+    current: AppSettings,
+    #[serde(default)]
+    active_drawer: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -94,13 +119,17 @@ impl Default for AppSettings {
             citation_style: CitationStyle::default(),
             placement: BibliographyPlacement::default(),
             spellcheck_enabled: true,
-            active_drawer: None,
+            outline_open: false,
+            right_panel_open: false,
+            right_drawer_tab: RightDrawer::DocumentCitations,
+            recent_files: Vec::new(),
         }
     }
 }
 
 impl AppSettings {
-    /// Clamps numeric fields to safe UI ranges and resets non-finite values to defaults.
+    /// Clamps numeric fields to safe UI ranges, resets non-finite values to defaults,
+    /// and deduplicates/caps `recent_files`.
     pub fn sanitized(mut self) -> Self {
         let defaults = Self::default();
         self.version = SETTINGS_SCHEMA_VERSION;
@@ -120,7 +149,34 @@ impl AppSettings {
         } else {
             defaults.line_height_mult
         };
+
+        let mut seen = HashSet::new();
+        let mut cleaned = Vec::with_capacity(self.recent_files.len().min(MAX_RECENT_FILES));
+        for p in self.recent_files {
+            if !p.as_os_str().is_empty() && seen.insert(p.clone()) {
+                cleaned.push(p);
+                if cleaned.len() >= MAX_RECENT_FILES {
+                    break;
+                }
+            }
+        }
+        self.recent_files = cleaned;
         self
+    }
+
+    /// Inserts or promotes `path` to the front of `recent_files`, enforcing `MAX_RECENT_FILES`.
+    pub fn record_recent_file(&mut self, path: PathBuf) {
+        if path.as_os_str().is_empty() {
+            return;
+        }
+        self.recent_files.retain(|existing| existing != &path);
+        self.recent_files.insert(0, path);
+        self.recent_files.truncate(MAX_RECENT_FILES);
+    }
+
+    /// Clears all persisted recent-file entries.
+    pub fn clear_recent_files(&mut self) {
+        self.recent_files.clear();
     }
 
     /// Builds the `TypographyConfig` corresponding to the persisted typography settings.
@@ -138,14 +194,40 @@ impl AppSettings {
         }
     }
 
-    /// Loads settings from `path`, falling back to defaults if missing or invalid JSON.
+    /// Loads settings from `path`, falling back to defaults if missing or invalid JSON
+    /// and migrating any legacy `"active_drawer"` entry into `outline_open` / `right_panel_open`.
     pub fn load_from_path(path: &Path) -> Self {
         let Ok(raw) = fs::read_to_string(path) else {
             return Self::default();
         };
-        serde_json::from_str::<Self>(&raw)
-            .unwrap_or_default()
-            .sanitized()
+        let Ok(parsed) = serde_json::from_str::<RawAppSettings>(&raw) else {
+            return Self::default();
+        };
+        let mut settings = parsed.current;
+        if let Some(legacy) = parsed.active_drawer.as_deref()
+            && !settings.outline_open
+            && !settings.right_panel_open
+        {
+            match legacy {
+                "HeadingOutline" => {
+                    settings.outline_open = true;
+                }
+                "DocumentCitations" => {
+                    settings.right_panel_open = true;
+                    settings.right_drawer_tab = RightDrawer::DocumentCitations;
+                }
+                "AllBookmarks" => {
+                    settings.right_panel_open = true;
+                    settings.right_drawer_tab = RightDrawer::AllBookmarks;
+                }
+                "Spelling" => {
+                    settings.right_panel_open = true;
+                    settings.right_drawer_tab = RightDrawer::Spelling;
+                }
+                _ => {}
+            }
+        }
+        settings.sanitized()
     }
 
     /// Writes settings atomically to `path` via a sibling temporary file and rename.

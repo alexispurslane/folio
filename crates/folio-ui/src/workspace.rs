@@ -114,6 +114,21 @@ impl WorkspaceLayout {
         id
     }
 
+    pub fn is_single_pane(&self) -> bool {
+        matches!(self.root, PaneNode::Leaf { .. })
+    }
+
+    pub fn single_pane_leaf(&self) -> Option<(PaneId, &[TabEntry], usize)> {
+        match &self.root {
+            PaneNode::Leaf {
+                pane_id,
+                tabs,
+                active_tab,
+            } => Some((*pane_id, tabs.as_slice(), *active_tab)),
+            PaneNode::Split { .. } => None,
+        }
+    }
+
     pub fn open_tab_in_pane(
         &mut self,
         pane_id: PaneId,

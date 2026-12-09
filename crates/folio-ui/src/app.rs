@@ -831,7 +831,13 @@ impl FolioApp {
             last_spell_revision: 0,
             focused_spell_issue_idx: None,
             focused_spell_issue: None,
-            active_drawer: settings.active_drawer,
+            active_drawer: if settings.right_panel_open {
+                Some(settings.right_drawer_tab)
+            } else if settings.outline_open {
+                Some(RightDrawer::HeadingOutline)
+            } else {
+                None
+            },
             settings_open: false,
             editor_has_focus: true,
             words_typed_today,
@@ -892,7 +898,23 @@ impl FolioApp {
             citation_style: self.citation_style,
             placement: self.placement,
             spellcheck_enabled: self.spellcheck_enabled,
-            active_drawer: self.active_drawer,
+            outline_open: self.active_drawer == Some(RightDrawer::HeadingOutline),
+            right_panel_open: matches!(
+                self.active_drawer,
+                Some(
+                    RightDrawer::DocumentCitations
+                        | RightDrawer::AllBookmarks
+                        | RightDrawer::Spelling
+                )
+            ),
+            right_drawer_tab: match self.active_drawer {
+                Some(
+                    d @ (RightDrawer::DocumentCitations
+                    | RightDrawer::AllBookmarks
+                    | RightDrawer::Spelling),
+                ) => d,
+                _ => RightDrawer::DocumentCitations,
+            },
             ..AppSettings::default()
         }
     }

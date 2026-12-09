@@ -2,6 +2,8 @@
 
 pub mod app;
 pub mod doc_widget;
+pub mod font_preview;
+pub mod icons;
 pub mod render_list;
 pub mod settings;
 pub mod spell_minimap;
@@ -10,7 +12,12 @@ pub mod wgpu_doc;
 pub mod workspace;
 
 pub use app::{FolioApp, run};
-pub use settings::{AppSettings, SETTINGS_SCHEMA_VERSION, default_settings_path};
+pub use font_preview::{
+    FontPreviewKey, RenderedFontPreview, render_font_preview_handle, render_font_preview_rgba,
+};
+pub use settings::{
+    AppSettings, MAX_RECENT_FILES, SETTINGS_SCHEMA_VERSION, default_settings_path,
+};
 pub use spell_minimap::{
     MinimapBlockSpan, MinimapHit, MinimapLayout, MinimapPill, SpellingMinimap,
     compute_minimap_layout, focused_issue_minimap_y, hit_test_minimap,
