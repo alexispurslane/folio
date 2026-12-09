@@ -101,16 +101,18 @@ pub fn render_font_preview_rgba(
         rgba.extend_from_slice(&bg_u8);
     }
 
-    let pad_x = 14.0_f32;
-    let pad_y = 12.0_f32;
+    let pad_x = 16.0_f32;
+    let pad_y = 11.0_f32;
     let inner_w = (width_logical as f32 - pad_x * 2.0).max(160.0);
 
-    // Clamp preview font scale slightly so 28 pt still fits cleanly inside the specimen card
-    // while accurately reflecting relative size, line height, and family metrics.
+    // Clamp preview size and leading gently so even extreme settings (28 pt / 2.4x) stay
+    // legible and unclipped inside the fixed-height specimen box while clearly showing changes.
+    let preview_size = (typo.font_size_px * 0.74).clamp(11.0, 16.2);
+    let preview_leading = typo.line_height_mult.clamp(1.15, 1.78);
     let preview_typo = TypographyConfig {
         article_font: typo.article_font,
-        font_size_px: (typo.font_size_px * 0.88).clamp(11.5, 22.0),
-        line_height_mult: typo.line_height_mult,
+        font_size_px: preview_size,
+        line_height_mult: preview_leading,
         measure_px: inner_w,
         alignment: typo.alignment,
         enable_ligatures: typo.enable_ligatures,
@@ -131,14 +133,16 @@ pub fn render_font_preview_rgba(
             continue;
         };
         if matches!(block, BlockData::Heading { .. }) {
-            block_typo.font_size_px = (preview_typo.font_size_px * 1.18).clamp(14.0, 24.0);
-            block_typo.line_height_mult = 1.25;
+            block_typo.font_size_px = (preview_size * 1.16).clamp(13.5, 19.5);
+            block_typo.line_height_mult = 1.18;
         }
         let proj = project_block_data(block, None, |_| None);
         let shaped = layout_engine.layout_projection(&proj, &block_typo);
+        // Trim any intrinsic top block margin from Heading layout so the specimen starts cleanly at `pad_y`.
+        let top_trim = shaped.lines.first().map_or(0.0, |l| l.y_top);
 
         for line in &shaped.lines {
-            let baseline_phys_y = ((cursor_y + line.baseline_y) * scale).round();
+            let baseline_phys_y = ((cursor_y + (line.baseline_y - top_trim)) * scale).round();
             for g in &line.glyphs {
                 let phys_x = (pad_x + g.x) * scale;
                 let phys_size = g.font_size * scale;
@@ -202,7 +206,11 @@ pub fn render_font_preview_rgba(
             }
         }
         let _ = bg_lin;
-        cursor_y += shaped.total_height + 6.0;
+        let used_h = shaped
+            .lines
+            .last()
+            .map_or(shaped.total_height, |l| (l.y_top - top_trim) + l.line_height);
+        cursor_y += used_h + 7.0;
     }
 
     RenderedFontPreview {

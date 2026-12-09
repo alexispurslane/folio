@@ -248,3 +248,31 @@ fn cua_mode_binds_ctrl_shift_a_to_select_all_and_ctrl_shift_f_to_find() {
 fn keymap_mode_defaults_to_cua() {
     assert_eq!(KeymapMode::default(), KeymapMode::Cua);
 }
+
+#[test]
+fn cua_binds_ctrl_shift_s_to_save_as_and_ctrl_t_to_new_tab() {
+    let mut km = KeymapDispatcher::new(KeymapMode::Cua);
+    let ctrl_shift = Modifiers {
+        ctrl: true,
+        shift: true,
+        ..Modifiers::NONE
+    };
+    assert_eq!(
+        km.dispatch(KeyStroke::new(Key::Char('s'), ctrl_shift)),
+        KeyOutcome::Command(folio_core::EditorCommand::SaveFileAs)
+    );
+    assert_eq!(
+        km.dispatch(KeyStroke::ctrl('t')),
+        KeyOutcome::Command(folio_core::EditorCommand::NewTab)
+    );
+    // Emacs mode keeps Ctrl+X Ctrl+W as SaveFileAs.
+    let mut em = KeymapDispatcher::new(KeymapMode::Emacs);
+    assert_eq!(
+        em.dispatch(KeyStroke::ctrl('x')),
+        KeyOutcome::PendingPrefix(folio_core::KeyPrefix::CtrlX)
+    );
+    assert_eq!(
+        em.dispatch(KeyStroke::ctrl('w')),
+        KeyOutcome::Command(folio_core::EditorCommand::SaveFileAs)
+    );
+}

@@ -7,7 +7,7 @@ use folio_cite::{BibliographyPlacement, CitationStyle};
 use folio_core::KeymapMode;
 use folio_typo::{AlignmentMode, ArticleFont, RasterMode, TypographyConfig};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -49,6 +49,13 @@ fn default_right_drawer() -> RightDrawer {
     RightDrawer::DocumentCitations
 }
 
+/// Per-document citation style and bibliography placement override keyed by file path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentCitationSettings {
+    pub citation_style: CitationStyle,
+    pub placement: BibliographyPlacement,
+}
+
 /// Complete set of user-configurable Folio settings persisted across launches.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -74,7 +81,9 @@ pub struct AppSettings {
     pub focus_dimming: FocusDimmingMode,
     pub typewriter_scroll: bool,
     pub keymap_mode: KeymapMode,
+    /// Default citation style applied to newly created documents and files without overrides.
     pub citation_style: CitationStyle,
+    /// Default bibliography placement applied to newly created documents and files without overrides.
     pub placement: BibliographyPlacement,
     #[serde(default = "default_true")]
     pub spellcheck_enabled: bool,
@@ -82,11 +91,14 @@ pub struct AppSettings {
     pub outline_open: bool,
     /// Whether the right Inspector sidebar is open.
     pub right_panel_open: bool,
-    /// Last active tab inside the right Inspector sidebar (`Citations`, `History`, `Spelling`).
+    /// Last active tab inside the right Inspector sidebar (`Citations`, `Library`, `Spelling`).
     #[serde(default = "default_right_drawer")]
     pub right_drawer_tab: RightDrawer,
     /// Newest-first list of recently opened or saved document paths (capped at `MAX_RECENT_FILES`).
     pub recent_files: Vec<PathBuf>,
+    /// Per-document citation overrides saved for specific file paths.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub document_citations: BTreeMap<PathBuf, DocumentCitationSettings>,
 }
 
 /// Deserialization helper that also migrates pre-sweep `"active_drawer"` keys cleanly.
@@ -123,6 +135,7 @@ impl Default for AppSettings {
             right_panel_open: false,
             right_drawer_tab: RightDrawer::DocumentCitations,
             recent_files: Vec::new(),
+            document_citations: BTreeMap::new(),
         }
     }
 }
@@ -161,7 +174,40 @@ impl AppSettings {
             }
         }
         self.recent_files = cleaned;
+        self.document_citations
+            .retain(|path, _| !path.as_os_str().is_empty());
         self
+    }
+
+    /// Resolves effective citation settings for `path`: returns any saved per-document override,
+    /// otherwise falls back to the global defaults for new documents.
+    pub fn citation_settings_for_path(&self, path: Option<&Path>) -> DocumentCitationSettings {
+        if let Some(p) = path
+            && let Some(&override_cfg) = self.document_citations.get(p)
+        {
+            return override_cfg;
+        }
+        DocumentCitationSettings {
+            citation_style: self.citation_style,
+            placement: self.placement,
+        }
+    }
+
+    /// Saves an explicit per-document citation override for `path`.
+    pub fn set_document_citation_settings(
+        &mut self,
+        path: PathBuf,
+        settings: DocumentCitationSettings,
+    ) {
+        if path.as_os_str().is_empty() {
+            return;
+        }
+        self.document_citations.insert(path, settings);
+    }
+
+    /// Removes any saved per-document citation override for `path` so it inherits defaults again.
+    pub fn clear_document_citation_settings(&mut self, path: &Path) {
+        self.document_citations.remove(path);
     }
 
     /// Inserts or promotes `path` to the front of `recent_files`, enforcing `MAX_RECENT_FILES`.

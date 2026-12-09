@@ -268,7 +268,7 @@ pub struct SharedRenderServices {
     pub math: Option<MathLayoutEngine>,
     pub atlas: SharedGlyphAtlas,
     pub block_cache: Arc<UiBlockCache>,
-    pub inline_citation_labels: ArcSwap<HashMap<String, String>>,
+    pub inline_citation_labels: ArcSwap<HashMap<u64, Arc<HashMap<String, String>>>>,
     pub labels_epoch: AtomicU64,
     pub image_dimensions: ArcSwap<HashMap<String, (u32, u32)>>,
     pub observed_scale: Arc<AtomicU32>,
@@ -282,6 +282,15 @@ pub struct SharedRenderServices {
 }
 
 impl SharedRenderServices {
+    /// Returns the resolved inline citation label map for `doc_id` (empty if none formatted yet).
+    pub fn citation_labels_for_doc(&self, doc_id: u64) -> Arc<HashMap<String, String>> {
+        self.inline_citation_labels
+            .load()
+            .get(&doc_id)
+            .cloned()
+            .unwrap_or_else(|| Arc::new(HashMap::new()))
+    }
+
     /// Queues an off-UI-thread viewport-first spellcheck pass over `snapshot`.
     pub fn submit_spell_job(
         &self,
@@ -879,7 +888,7 @@ where
         let Ok(mut atlas) = self.services.atlas.0.lock() else {
             return;
         };
-        let labels = self.services.inline_citation_labels.load();
+        let labels = self.services.citation_labels_for_doc(tab.doc_id);
         let labels_epoch = self.services.labels_epoch.load(Ordering::Relaxed);
         let img_dims_guard = self.services.image_dimensions.load();
         let image_dimensions = if img_dims_guard.is_empty() {
@@ -977,7 +986,7 @@ impl<Message> DocumentWidget<Message> {
         let Ok(mut layout_engine) = self.services.layout.lock() else {
             return tab.session.cursor;
         };
-        let labels = self.services.inline_citation_labels.load();
+        let labels = self.services.citation_labels_for_doc(tab.doc_id);
 
         // Prefer the exact rendered geometry from `tab.visible_blocks` so hit-testing on wrapped
         // lines 2, 3, 4+ always matches the pixels drawn on screen regardless of HiDPI scale.
@@ -1339,7 +1348,7 @@ impl<Message> DocumentWidget<Message> {
         let Ok(mut layout_engine) = self.services.layout.lock() else {
             return;
         };
-        let labels = self.services.inline_citation_labels.load();
+        let labels = self.services.citation_labels_for_doc(tab.doc_id);
 
         if extend_selection {
             tab.session.ensure_shift_mark();

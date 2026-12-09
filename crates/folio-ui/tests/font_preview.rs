@@ -66,3 +66,49 @@ fn font_preview_renders_distinct_non_blank_specimens_across_fonts_themes_and_ali
     let key_ragged = FontPreviewKey::from_state(&ragged_typo, PaperTheme::PaperLight, 500, 128, 2.0);
     assert_ne!(key_quattro, key_ragged);
 }
+
+#[test]
+fn font_preview_keeps_bottom_margin_unclipped_across_all_bundled_fonts_and_leading() {
+    let mut layout = ParagraphLayoutEngine::new(FontLibrary::load_default());
+
+    for font in ArticleFont::all() {
+        for (size_px, leading) in [
+            (14.0, 1.40),
+            (18.0, 1.65),
+            (18.0, 1.75),
+            (22.0, 1.85),
+            (28.0, 2.40),
+        ] {
+            let typo = TypographyConfig {
+                article_font: font,
+                font_size_px: size_px,
+                line_height_mult: leading,
+                ..TypographyConfig::default()
+            };
+            let rendered =
+                render_font_preview_rgba(&mut layout, &typo, PaperTheme::DarkInk, 506, 142, 2.0);
+            let bg = PaperTheme::DarkInk.palette().paper;
+            let bg_r = (bg[0] * 255.0).round() as u8;
+            let bg_g = (bg[1] * 255.0).round() as u8;
+            let bg_b = (bg[2] * 255.0).round() as u8;
+
+            // Check the final 8 physical pixel rows (4 logical px) contain zero clipped ink.
+            let stride = (rendered.width as usize) * 4;
+            let bottom_start = (rendered.height as usize - 8) * stride;
+            let clipped_ink = rendered.rgba[bottom_start..]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|px| {
+                    px[0].abs_diff(bg_r) > 8
+                        || px[1].abs_diff(bg_g) > 8
+                        || px[2].abs_diff(bg_b) > 8
+                })
+                .count();
+            assert_eq!(
+                clipped_ink, 0,
+                "font preview clipped bottom line for {font:?} at {size_px}pt / {leading}x"
+            );
+        }
+    }
+}

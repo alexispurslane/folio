@@ -3,9 +3,11 @@ use folio_core::KeymapMode;
 use folio_typo::{AlignmentMode, ArticleFont, RasterMode};
 use folio_ui::app::RightDrawer;
 use folio_ui::settings::{
-    AppSettings, MAX_RECENT_FILES, SETTINGS_SCHEMA_VERSION, default_settings_path,
+    AppSettings, DocumentCitationSettings, MAX_RECENT_FILES, SETTINGS_SCHEMA_VERSION,
+    default_settings_path,
 };
 use folio_ui::{FocusDimmingMode, PaperTheme};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use tempfile::tempdir;
@@ -28,6 +30,7 @@ fn settings_default_to_cua_keymap_and_spellcheck_enabled() {
     assert!(!s.right_panel_open);
     assert_eq!(s.right_drawer_tab, RightDrawer::DocumentCitations);
     assert!(s.recent_files.is_empty());
+    assert!(s.document_citations.is_empty());
 }
 
 #[test]
@@ -57,6 +60,13 @@ fn settings_round_trip_every_field_through_json_file_atomically() {
         right_panel_open: true,
         right_drawer_tab: RightDrawer::Spelling,
         recent_files: vec![PathBuf::from("/tmp/a.md"), PathBuf::from("/tmp/b.folio")],
+        document_citations: BTreeMap::from([(
+            PathBuf::from("/tmp/a.md"),
+            DocumentCitationSettings {
+                citation_style: CitationStyle::ChicagoNotes,
+                placement: BibliographyPlacement::Footnote,
+            },
+        )]),
     };
 
     custom.save_to_path(&path).expect("save settings");
@@ -123,6 +133,7 @@ fn settings_migrates_legacy_active_drawer_and_deduplicates_capped_recent_files()
 
     s.clear_recent_files();
     assert!(s.recent_files.is_empty());
+    assert!(s.document_citations.is_empty());
 }
 
 #[test]
@@ -182,6 +193,64 @@ fn settings_load_clamps_out_of_range_and_non_finite_typography_values() {
     assert_eq!(non_finite.font_size_px, defaults.font_size_px);
     assert_eq!(non_finite.measure_px, defaults.measure_px);
     assert_eq!(non_finite.line_height_mult, defaults.line_height_mult);
+}
+
+#[test]
+fn settings_resolves_per_document_citations_separately_from_new_document_defaults() {
+    let dir = tempdir().expect("tempdir");
+    let settings_path = dir.path().join("settings.json");
+    let doc_a = PathBuf::from("/tmp/essay-a.md");
+    let doc_b = PathBuf::from("/tmp/essay-b.md");
+
+    let mut s = AppSettings::default();
+    assert_eq!(
+        s.citation_settings_for_path(Some(&doc_a)),
+        DocumentCitationSettings {
+            citation_style: CitationStyle::Mla,
+            placement: BibliographyPlacement::Bibliography,
+        }
+    );
+
+    // Override only doc_a; doc_b and untitled documents still inherit defaults.
+    let custom_a = DocumentCitationSettings {
+        citation_style: CitationStyle::ChicagoNotes,
+        placement: BibliographyPlacement::Footnote,
+    };
+    s.set_document_citation_settings(doc_a.clone(), custom_a);
+
+    // Changing global defaults for new documents must NOT clobber doc_a's override.
+    s.citation_style = CitationStyle::ChicagoAuthorDate;
+    s.placement = BibliographyPlacement::Bibliography;
+
+    s.save_to_path(&settings_path).expect("save");
+    let loaded = AppSettings::load_from_path(&settings_path);
+
+    assert_eq!(loaded.citation_settings_for_path(Some(&doc_a)), custom_a);
+    assert_eq!(
+        loaded.citation_settings_for_path(Some(&doc_b)),
+        DocumentCitationSettings {
+            citation_style: CitationStyle::ChicagoAuthorDate,
+            placement: BibliographyPlacement::Bibliography,
+        }
+    );
+    assert_eq!(
+        loaded.citation_settings_for_path(None),
+        DocumentCitationSettings {
+            citation_style: CitationStyle::ChicagoAuthorDate,
+            placement: BibliographyPlacement::Bibliography,
+        }
+    );
+
+    // Clearing doc_a's override restores inheritance from the global defaults.
+    let mut cleared = loaded;
+    cleared.clear_document_citation_settings(&doc_a);
+    assert_eq!(
+        cleared.citation_settings_for_path(Some(&doc_a)),
+        DocumentCitationSettings {
+            citation_style: CitationStyle::ChicagoAuthorDate,
+            placement: BibliographyPlacement::Bibliography,
+        }
+    );
 }
 
 #[test]

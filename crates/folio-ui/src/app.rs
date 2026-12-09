@@ -6,11 +6,13 @@
 use crate::doc_widget::{
     DocumentSignal, DocumentWidget, LiveTabModel, SharedRenderServices, UnclampedPin,
 };
+use crate::font_preview::{FontPreviewKey, render_font_preview_handle};
+use crate::icons;
 use crate::render_list::{
     FocusDimmingMode, UiBlockCache, VisibleBlockRect, VisibleCitationRect, VisibleImageRect,
     citation_popup_rect, compute_image_display_rect, resolve_gripper_target,
 };
-use crate::settings::AppSettings;
+use crate::settings::{AppSettings, DocumentCitationSettings, MAX_RECENT_FILES};
 use crate::spell_minimap::{SpellingMinimap, focused_issue_minimap_y};
 use crate::theme::PaperTheme;
 use crate::wgpu_doc::SharedGlyphAtlas;
@@ -41,15 +43,15 @@ use folio_typo::{
 };
 use iced::clipboard;
 use iced::widget::{
-    Id, button, column, container, image, mouse_area, opaque, operation, pick_list, pin, row, rule,
-    scrollable, space, stack, svg, text, text_input,
+    Id, button, checkbox, column, container, image, mouse_area, opaque, operation, pick_list, pin,
+    radio, row, rule, scrollable, space, stack, text, text_input,
 };
 use iced::{
     Alignment, Background, Border, Color, Element, Event, Font, Length, Padding, Shadow,
-    Subscription, Task, Theme, Vector, event, keyboard, mouse, time,
+    Subscription, Task, Theme, Vector, event, keyboard, mouse, time, window,
 };
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -148,12 +150,6 @@ fn spawn_store_writer(
     tx
 }
 
-/// Crisp 24x24 single-stroke gear icon (Lucide geometry) for the tab-bar settings button.
-const GEAR_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>"#;
-
-/// Crisp 16x16 six-dot drag gripper icon for Notion-style block reordering.
-const GRIP_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><circle cx="5.5" cy="3.5" r="1.35"/><circle cx="10.5" cy="3.5" r="1.35"/><circle cx="5.5" cy="8" r="1.35"/><circle cx="10.5" cy="8" r="1.35"/><circle cx="5.5" cy="12.5" r="1.35"/><circle cx="10.5" cy="12.5" r="1.35"/></svg>"#;
-
 /// Launches the Folio native desktop application.
 pub fn run() -> iced::Result {
     let fonts = FontLibrary::load_default();
@@ -170,6 +166,7 @@ pub fn run() -> iced::Result {
     .theme(FolioApp::theme)
     .subscription(FolioApp::subscription)
     .window_size((1380.0, 900.0))
+    .decorations(false)
     .centered();
 
     if let Some(bytes) = ui_font_bytes {
@@ -181,13 +178,31 @@ pub fn run() -> iced::Result {
     app.run()
 }
 
-/// Which structured side drawer is currently open.
+/// Which tab is active inside the right Inspector panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum RightDrawer {
     DocumentCitations,
     AllBookmarks,
-    HeadingOutline,
     Spelling,
+}
+
+/// Submenu expanded alongside the titlebar File dropdown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FileMenuSubmenu {
+    #[default]
+    None,
+    Recent,
+    Export,
+}
+
+/// Active category page inside the GNOME-style Settings modal sidebar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsTab {
+    #[default]
+    Typography,
+    Writing,
+    Citations,
+    FirefoxSync,
 }
 
 /// Active tab drag state while dragging a tab pill across panes or drop zones.
@@ -335,7 +350,11 @@ pub struct OpenDocument {
     pub citations: Vec<CitationOccurrence>,
     pub formatted: FormattedDocumentCitations,
     pub headings: Vec<HeadingEntry>,
+    pub outline_version: u64,
     pub citation_job_seq: u64,
+    pub citation_style: CitationStyle,
+    pub placement: BibliographyPlacement,
+    pub has_custom_citation_settings: bool,
 }
 
 impl OpenDocument {
@@ -386,6 +405,29 @@ impl fmt::Display for PlacementChoice {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RasterChoice(pub RasterMode);
+impl fmt::Display for RasterChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            RasterMode::Grayscale => f.write_str("Grayscale"),
+            RasterMode::LcdSubpixel => f.write_str("LCD RGB subpixel"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FocusDimmingChoice(pub FocusDimmingMode);
+impl fmt::Display for FocusDimmingChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            FocusDimmingMode::Off => f.write_str("Off"),
+            FocusDimmingMode::Paragraph => f.write_str("Paragraph"),
+            FocusDimmingMode::Sentence => f.write_str("Sentence"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExportFormat {
     pub label: &'static str,
     pub ext: &'static str,
@@ -407,9 +449,24 @@ pub enum Message {
     TabDropOn(PaneId, DropZone),
     TabDragCancel,
 
-    // File & export actions
+    // Custom titlebar & window controls
+    TitlebarDrag,
+    WindowDragResize(window::Direction),
+    WindowMinimize,
+    WindowToggleMaximize,
+    WindowMaximizedQueried(window::Id, bool),
+    WindowSystemMenu,
+    WindowClose,
+
+    // File menu, Save As, recent files, and export actions
+    ToggleFileMenu,
+    CloseFileMenu,
+    SetFileMenuSubmenu(FileMenuSubmenu),
     OpenFileDialog,
+    OpenRecentFile(PathBuf),
+    ClearRecentFiles,
     SaveActiveDocument,
+    SaveAsActiveDocument,
     ExportMarkdown,
     ExportBibtex,
     ExportCslJson,
@@ -419,21 +476,34 @@ pub enum Message {
     // Typography, focus, and citation preferences
     SelectArticleFont(FontChoice),
     SelectTheme(ThemeChoice),
-    SelectCitationStyle(StyleChoice),
-    SelectPlacement(PlacementChoice),
+    SelectDefaultCitationStyle(StyleChoice),
+    SelectDefaultPlacement(BibliographyPlacement),
+    SelectDocumentCitationStyle(StyleChoice),
+    SelectDocumentPlacement(PlacementChoice),
+    ResetDocumentCitationsToDefault,
     SetAlignment(AlignmentMode),
-    ToggleAlignment,
-    ToggleRasterMode,
+    SetRasterMode(RasterChoice),
+    SetLigatures(bool),
+    SetHyphenation(bool),
+    SetHangingPunctuation(bool),
+    SetFocusDimming(FocusDimmingChoice),
     CycleFocusDimming,
+    SetTypewriter(bool),
     ToggleTypewriter,
-    ToggleKeymap,
+    SetKeymap(KeymapMode),
+    SetSpellcheck(bool),
     ToggleChrome,
     StepFontSize(f32),
+    StepLineHeight(f32),
     StepMeasure(f32),
 
-    // Drawers & centered settings popover
+    // Left Outline, right Inspector, and tabbed Settings modal
+    ToggleOutline,
+    ToggleRightPanel,
+    SelectRightDrawer(RightDrawer),
     ToggleDrawer(RightDrawer),
     ToggleSettings,
+    SelectSettingsTab(SettingsTab),
     CloseSettings,
     DismissOverlay,
     JumpToBlock(usize),
@@ -586,8 +656,17 @@ pub struct FolioApp {
     focused_spell_issue_idx: Option<usize>,
     focused_spell_issue: Option<(usize, std::ops::Range<usize>)>,
 
-    active_drawer: Option<RightDrawer>,
+    outline_open: bool,
+    right_panel_open: bool,
+    right_drawer_tab: RightDrawer,
+    recent_files: Vec<PathBuf>,
+    document_citations: BTreeMap<PathBuf, DocumentCitationSettings>,
+    window_maximized: bool,
+    file_menu_open: bool,
+    file_menu_sub: FileMenuSubmenu,
     settings_open: bool,
+    settings_tab: SettingsTab,
+    font_preview_cache: Option<(FontPreviewKey, image::Handle)>,
     editor_has_focus: bool,
     words_typed_today: u64,
     dragging_tab: Option<DraggedTab>,
@@ -756,17 +835,23 @@ impl FolioApp {
         let first_words = first_buf.total_words();
         let first_paragraphs = first_buf.non_empty_block_count();
         let first_headings = extract_headings(&first_buf);
+        let first_version = first_buf.version();
         let first_cites = extract_document_citations(&first_buf);
         let first_arc = Arc::new(Mutex::new(first_buf));
 
         height_worker.submit_job(ConvergenceJob {
             snapshot: first_arc.lock().expect("doc lock").snapshot(),
             config: clamped_frame_typography(&initial_typo, 1280.0),
-            citation_labels: services.inline_citation_labels.load_full(),
+            citation_labels: services.citation_labels_for_doc(first_doc_id.0),
             labels_epoch: services.labels_epoch.load(Ordering::Relaxed),
             scope: ConvergenceScope::OnlyUnmeasured,
         });
 
+        let first_recent_path = first_path.clone();
+        let first_has_custom_cite = first_path
+            .as_ref()
+            .is_some_and(|p| settings.document_citations.contains_key(p));
+        let first_cite_cfg = settings.citation_settings_for_path(first_path.as_deref());
         documents.insert(
             first_doc_id,
             OpenDocument {
@@ -780,7 +865,11 @@ impl FolioApp {
                 citations: first_cites,
                 formatted: FormattedDocumentCitations::default(),
                 headings: first_headings,
+                outline_version: first_version,
                 citation_job_seq: 0,
+                citation_style: first_cite_cfg.citation_style,
+                placement: first_cite_cfg.placement,
+                has_custom_citation_settings: first_has_custom_cite,
             },
         );
         tab_models.insert(
@@ -831,14 +920,17 @@ impl FolioApp {
             last_spell_revision: 0,
             focused_spell_issue_idx: None,
             focused_spell_issue: None,
-            active_drawer: if settings.right_panel_open {
-                Some(settings.right_drawer_tab)
-            } else if settings.outline_open {
-                Some(RightDrawer::HeadingOutline)
-            } else {
-                None
-            },
+            outline_open: settings.outline_open,
+            right_panel_open: settings.right_panel_open,
+            right_drawer_tab: settings.right_drawer_tab,
+            recent_files: settings.recent_files,
+            document_citations: settings.document_citations,
+            window_maximized: false,
+            file_menu_open: false,
+            file_menu_sub: FileMenuSubmenu::None,
             settings_open: false,
+            settings_tab: SettingsTab::Typography,
+            font_preview_cache: None,
             editor_has_focus: true,
             words_typed_today,
             dragging_tab: None,
@@ -861,7 +953,10 @@ impl FolioApp {
             status_toast: String::new(),
         };
 
-        // Open any additional CLI paths as tabs in the root pane.
+        // Record CLI-opened file in Open Recent and open any additional CLI paths as tabs.
+        if let Some(p) = first_recent_path {
+            app.record_recent_file(p);
+        }
         let mut boot_tasks = Vec::new();
         let root_pane = app.workspace.focused_pane;
         for extra in cli_paths.into_iter().skip(1) {
@@ -871,13 +966,61 @@ impl FolioApp {
         app.ensure_document_images_loaded(first_doc_id);
         app.resubmit_active_spell_job();
         boot_tasks.push(app.refresh_document_citations(first_doc_id, true));
-        if app.active_drawer == Some(RightDrawer::AllBookmarks) {
+        if app.is_right_drawer_open(RightDrawer::AllBookmarks) {
             boot_tasks.push(app.refresh_bookmarks_drawer_cache());
         }
         if app.sync_creds.is_some() {
             boot_tasks.push(app.spawn_cloud_sync());
         }
         (app, Task::batch(boot_tasks))
+    }
+
+    fn is_right_drawer_open(&self, drawer: RightDrawer) -> bool {
+        self.right_panel_open && self.right_drawer_tab == drawer
+    }
+
+    fn refresh_active_outline(&mut self) {
+        if let Some(doc_id) = self.active_doc_id()
+            && let Some(open) = self.documents.get_mut(&doc_id)
+            && let Ok(buf) = open.doc.lock()
+        {
+            let ver = buf.version();
+            if ver != open.outline_version || open.headings.is_empty() {
+                open.headings = extract_headings(&buf);
+                open.outline_version = ver;
+            }
+        }
+    }
+
+    fn record_recent_file(&mut self, path: PathBuf) {
+        if path.as_os_str().is_empty() {
+            return;
+        }
+        self.recent_files.retain(|existing| existing != &path);
+        self.recent_files.insert(0, path);
+        self.recent_files.truncate(MAX_RECENT_FILES);
+        self.persist_settings();
+    }
+
+    fn ensure_font_preview_fresh(&mut self) {
+        const PREVIEW_W: u32 = 506;
+        const PREVIEW_H: u32 = 142;
+        const PREVIEW_SCALE: f32 = 2.0;
+        let key = FontPreviewKey::from_state(&self.typo, self.theme, PREVIEW_W, PREVIEW_H, PREVIEW_SCALE);
+        if self.font_preview_cache.as_ref().is_some_and(|(k, _)| *k == key) {
+            return;
+        }
+        if let Ok(mut layout) = self.services.layout.lock() {
+            let handle = render_font_preview_handle(
+                &mut layout,
+                &self.typo,
+                self.theme,
+                PREVIEW_W,
+                PREVIEW_H,
+                PREVIEW_SCALE,
+            );
+            self.font_preview_cache = Some((key, handle));
+        }
     }
 
     fn snapshot_settings(&self) -> AppSettings {
@@ -898,23 +1041,11 @@ impl FolioApp {
             citation_style: self.citation_style,
             placement: self.placement,
             spellcheck_enabled: self.spellcheck_enabled,
-            outline_open: self.active_drawer == Some(RightDrawer::HeadingOutline),
-            right_panel_open: matches!(
-                self.active_drawer,
-                Some(
-                    RightDrawer::DocumentCitations
-                        | RightDrawer::AllBookmarks
-                        | RightDrawer::Spelling
-                )
-            ),
-            right_drawer_tab: match self.active_drawer {
-                Some(
-                    d @ (RightDrawer::DocumentCitations
-                    | RightDrawer::AllBookmarks
-                    | RightDrawer::Spelling),
-                ) => d,
-                _ => RightDrawer::DocumentCitations,
-            },
+            outline_open: self.outline_open,
+            right_panel_open: self.right_panel_open,
+            right_drawer_tab: self.right_drawer_tab,
+            recent_files: self.recent_files.clone(),
+            document_citations: self.document_citations.clone(),
             ..AppSettings::default()
         }
     }
@@ -966,8 +1097,8 @@ impl FolioApp {
             }));
         }
 
-        // Track Shift modifier state so Shift-clicking left drag handles toggles individual blocks
-        // in or out of multi-block selection while the Block Action Menu stays available.
+        // Track Shift modifier state and handle Escape dismissal via one always-on keyboard
+        // subscription so opening/closing modals never races dynamic subscription activation.
         subs.push(event::listen_with(|ev, _status, _id| match ev {
             Event::Keyboard(keyboard::Event::ModifiersChanged(mods)) => {
                 Some(Message::ShiftHeldChanged(mods.shift()))
@@ -980,6 +1111,26 @@ impl FolioApp {
                 key: keyboard::Key::Named(keyboard::key::Named::Shift),
                 ..
             }) => Some(Message::ShiftHeldChanged(false)),
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key,
+                modified_key,
+                physical_key,
+                text,
+                ..
+            }) if matches!(key, keyboard::Key::Named(keyboard::key::Named::Escape))
+                || matches!(
+                    modified_key,
+                    keyboard::Key::Named(keyboard::key::Named::Escape)
+                )
+                || matches!(
+                    physical_key,
+                    keyboard::key::Physical::Code(keyboard::key::Code::Escape)
+                )
+                || matches!(key, keyboard::Key::Character(ref c) if c.as_str() == "\u{1b}")
+                || text.as_deref() == Some("\u{1b}") =>
+            {
+                Some(Message::DismissOverlay)
+            }
             _ => None,
         }));
 
@@ -993,24 +1144,6 @@ impl FolioApp {
                         ),
                     ..
                 }) => Some(Message::DeleteSelectedBlocks),
-                _ => None,
-            }));
-        }
-
-        // Dismiss modal popovers, menus, or autocomplete cleanly on Escape.
-        if self.settings_open
-            || self.editing_citation.is_some()
-            || self.kill_ring_picker.is_some()
-            || self.autocomplete.is_some()
-            || self.insert_picker.is_some()
-            || self.block_menu.is_some()
-            || self.context_menu.is_some()
-        {
-            subs.push(event::listen_with(|ev, _status, _id| match ev {
-                Event::Keyboard(keyboard::Event::KeyPressed {
-                    key: keyboard::Key::Named(keyboard::key::Named::Escape),
-                    ..
-                }) => Some(Message::DismissOverlay),
                 _ => None,
             }));
         }
@@ -1051,12 +1184,17 @@ impl FolioApp {
                     self.last_spell_revision = spell_rev;
                     self.reconcile_focused_spell_issue();
                 }
+                if self.outline_open {
+                    self.refresh_active_outline();
+                }
                 Task::none()
             }
 
             Message::Document(sig) => self.handle_document_signal(sig),
 
             Message::NewTabInPane(pane_id) => {
+                self.file_menu_open = false;
+                self.file_menu_sub = FileMenuSubmenu::None;
                 let doc_id = self.create_untitled_document();
                 let title = self.documents[&doc_id].title.clone();
                 let doc_arc = Arc::clone(&self.documents[&doc_id].doc);
@@ -1077,6 +1215,9 @@ impl FolioApp {
                 self.autocomplete = None;
                 self.editor_has_focus = true;
                 self.sync_active_inline_labels();
+                if self.outline_open {
+                    self.refresh_active_outline();
+                }
                 self.resubmit_active_spell_job();
                 Task::none()
             }
@@ -1091,6 +1232,9 @@ impl FolioApp {
                 self.focused_spell_issue = None;
                 self.editor_has_focus = true;
                 self.sync_active_inline_labels();
+                if self.outline_open {
+                    self.refresh_active_outline();
+                }
                 self.resubmit_active_spell_job();
                 Task::none()
             }
@@ -1102,17 +1246,37 @@ impl FolioApp {
                 self.dismiss_pane_popups();
                 self.hovered_block = None;
                 self.autocomplete = None;
+                self.status_toast.clear();
+                self.sync_active_inline_labels();
+                if self.outline_open {
+                    self.refresh_active_outline();
+                }
+                self.resubmit_active_spell_job();
                 Task::none()
             }
 
             Message::TabDragStart(pane_id, tab_idx, title) => {
                 self.workspace.select_tab(pane_id, tab_idx);
-                self.dragging_tab = Some(DraggedTab {
-                    from_pane: pane_id,
-                    from_tab_idx: tab_idx,
-                    title,
-                });
+                let sole_tab = self.workspace.is_single_pane()
+                    && self
+                        .workspace
+                        .tabs_of(pane_id)
+                        .is_some_and(|t| t.len() <= 1);
+                if sole_tab {
+                    self.dragging_tab = None;
+                } else {
+                    self.dragging_tab = Some(DraggedTab {
+                        from_pane: pane_id,
+                        from_tab_idx: tab_idx,
+                        title,
+                    });
+                }
                 self.hovered_drop = None;
+                self.sync_active_inline_labels();
+                if self.outline_open {
+                    self.refresh_active_outline();
+                }
+                self.resubmit_active_spell_job();
                 Task::none()
             }
 
@@ -1124,10 +1288,14 @@ impl FolioApp {
             }
 
             Message::TabDropOn(to_pane, zone) => {
-                if let Some(drag) = self.dragging_tab.take() {
-                    let _ = self
+                if let Some(drag) = self.dragging_tab.take()
+                    && self
                         .workspace
-                        .drop_tab(drag.from_pane, drag.from_tab_idx, to_pane, zone);
+                        .drop_tab(drag.from_pane, drag.from_tab_idx, to_pane, zone)
+                {
+                    self.sync_active_inline_labels();
+                    self.refresh_active_outline();
+                    self.resubmit_active_spell_job();
                 }
                 self.hovered_drop = None;
                 Task::none()
@@ -1139,8 +1307,86 @@ impl FolioApp {
                 Task::none()
             }
 
+            Message::TitlebarDrag => {
+                self.file_menu_open = false;
+                self.file_menu_sub = FileMenuSubmenu::None;
+                window::oldest().then(|id| id.map(window::drag).unwrap_or_else(Task::none))
+            }
+
+            Message::WindowDragResize(dir) => {
+                self.file_menu_open = false;
+                self.file_menu_sub = FileMenuSubmenu::None;
+                window::oldest()
+                    .then(move |id| id.map(|w| window::drag_resize(w, dir)).unwrap_or_else(Task::none))
+            }
+
+            Message::WindowMinimize => {
+                self.file_menu_open = false;
+                self.file_menu_sub = FileMenuSubmenu::None;
+                window::oldest()
+                    .then(|id| id.map(|w| window::minimize(w, true)).unwrap_or_else(Task::none))
+            }
+
+            Message::WindowToggleMaximize => {
+                self.file_menu_open = false;
+                self.file_menu_sub = FileMenuSubmenu::None;
+                window::oldest().then(|id| {
+                    id.map(|w| {
+                        window::is_maximized(w).map(move |m| Message::WindowMaximizedQueried(w, m))
+                    })
+                    .unwrap_or_else(Task::none)
+                })
+            }
+
+            Message::WindowMaximizedQueried(id, is_max) => {
+                let target = !is_max;
+                self.window_maximized = target;
+                window::maximize(id, target)
+            }
+
+            Message::WindowSystemMenu => {
+                self.file_menu_open = false;
+                self.file_menu_sub = FileMenuSubmenu::None;
+                window::oldest()
+                    .then(|id| id.map(window::show_system_menu).unwrap_or_else(Task::none))
+            }
+
+            Message::WindowClose => {
+                window::oldest().then(|id| id.map(window::close).unwrap_or_else(Task::none))
+            }
+
+            Message::ToggleFileMenu => {
+                self.file_menu_open = !self.file_menu_open;
+                self.file_menu_sub = FileMenuSubmenu::None;
+                if self.file_menu_open {
+                    self.settings_open = false;
+                    self.dismiss_pane_popups();
+                } else {
+                    self.editor_has_focus = true;
+                }
+                Task::none()
+            }
+
+            Message::CloseFileMenu => {
+                self.file_menu_open = false;
+                self.file_menu_sub = FileMenuSubmenu::None;
+                self.editor_has_focus = true;
+                Task::none()
+            }
+
+            Message::SetFileMenuSubmenu(sub) => {
+                self.file_menu_sub = if self.file_menu_sub == sub {
+                    FileMenuSubmenu::None
+                } else {
+                    sub
+                };
+                Task::none()
+            }
+
             Message::OpenFileDialog => {
                 self.settings_open = false;
+                self.file_menu_open = false;
+                self.file_menu_sub = FileMenuSubmenu::None;
                 if let Some(path) = rfd::FileDialog::new()
                     .add_filter("Folio & Markdown", &["folio", "md", "markdown", "txt"])
                     .pick_file()
@@ -1151,14 +1397,42 @@ impl FolioApp {
                 Task::none()
             }
 
+            Message::OpenRecentFile(path) => {
+                self.file_menu_open = false;
+                self.file_menu_sub = FileMenuSubmenu::None;
+                self.settings_open = false;
+                let pane = self.workspace.focused_pane;
+                self.open_path_in_pane(pane, path)
+            }
+
+            Message::ClearRecentFiles => {
+                self.recent_files.clear();
+                self.file_menu_sub = FileMenuSubmenu::None;
+                self.persist_settings();
+                self.status_toast = "Cleared recent files".into();
+                Task::none()
+            }
+
             Message::SaveActiveDocument => {
                 self.settings_open = false;
-                self.save_active_document();
+                self.file_menu_open = false;
+                self.file_menu_sub = FileMenuSubmenu::None;
+                self.save_active_document(false);
+                Task::none()
+            }
+
+            Message::SaveAsActiveDocument => {
+                self.settings_open = false;
+                self.file_menu_open = false;
+                self.file_menu_sub = FileMenuSubmenu::None;
+                self.save_active_document(true);
                 Task::none()
             }
 
             Message::ExportMarkdown => {
                 self.settings_open = false;
+                self.file_menu_open = false;
+                self.file_menu_sub = FileMenuSubmenu::None;
                 self.export_active(ExportFormat {
                     label: "Markdown",
                     ext: "md",
@@ -1168,6 +1442,8 @@ impl FolioApp {
 
             Message::ExportBibtex => {
                 self.settings_open = false;
+                self.file_menu_open = false;
+                self.file_menu_sub = FileMenuSubmenu::None;
                 self.export_active(ExportFormat {
                     label: "BibTeX",
                     ext: "bib",
@@ -1176,6 +1452,8 @@ impl FolioApp {
             }
             Message::ExportCslJson => {
                 self.settings_open = false;
+                self.file_menu_open = false;
+                self.file_menu_sub = FileMenuSubmenu::None;
                 self.export_active(ExportFormat {
                     label: "CSL-JSON",
                     ext: "json",
@@ -1184,6 +1462,8 @@ impl FolioApp {
             }
             Message::ExportHayagrivaYaml => {
                 self.settings_open = false;
+                self.file_menu_open = false;
+                self.file_menu_sub = FileMenuSubmenu::None;
                 self.export_active(ExportFormat {
                     label: "Hayagriva YAML",
                     ext: "yaml",
@@ -1192,6 +1472,8 @@ impl FolioApp {
             }
             Message::ExportHtml => {
                 self.settings_open = false;
+                self.file_menu_open = false;
+                self.file_menu_sub = FileMenuSubmenu::None;
                 self.export_active(ExportFormat {
                     label: "HTML Essay",
                     ext: "html",
@@ -1203,25 +1485,108 @@ impl FolioApp {
                 self.typo.article_font = font;
                 self.persist_settings();
                 self.resubmit_active_convergence();
+                if self.settings_open {
+                    self.ensure_font_preview_fresh();
+                }
                 Task::none()
             }
 
             Message::SelectTheme(ThemeChoice(theme)) => {
                 self.theme = theme;
                 self.persist_settings();
+                if self.settings_open {
+                    self.ensure_font_preview_fresh();
+                }
                 Task::none()
             }
 
-            Message::SelectCitationStyle(StyleChoice(style)) => {
+            Message::SelectDefaultCitationStyle(StyleChoice(style)) => {
                 self.citation_style = style;
                 self.persist_settings();
-                self.reformat_all_open_documents()
+                self.status_toast =
+                    format!("Default citation style set to {}", style.display_name());
+                Task::none()
             }
 
-            Message::SelectPlacement(PlacementChoice(placement)) => {
+            Message::SelectDefaultPlacement(placement) => {
                 self.placement = placement;
                 self.persist_settings();
-                self.reformat_all_open_documents()
+                self.status_toast =
+                    format!("Default placement set to {}", placement.display_name());
+                Task::none()
+            }
+
+            Message::SelectDocumentCitationStyle(StyleChoice(style)) => {
+                let Some(doc_id) = self.active_doc_id() else {
+                    return Task::none();
+                };
+                let saved_path = if let Some(open) = self.documents.get_mut(&doc_id) {
+                    open.citation_style = style;
+                    open.has_custom_citation_settings = true;
+                    open.path.clone().map(|p| {
+                        (
+                            p,
+                            DocumentCitationSettings {
+                                citation_style: open.citation_style,
+                                placement: open.placement,
+                            },
+                        )
+                    })
+                } else {
+                    None
+                };
+                if let Some((path, cfg)) = saved_path {
+                    self.document_citations.insert(path, cfg);
+                    self.persist_settings();
+                }
+                self.refresh_document_citations(doc_id, true)
+            }
+
+            Message::SelectDocumentPlacement(PlacementChoice(placement)) => {
+                let Some(doc_id) = self.active_doc_id() else {
+                    return Task::none();
+                };
+                let saved_path = if let Some(open) = self.documents.get_mut(&doc_id) {
+                    open.placement = placement;
+                    open.has_custom_citation_settings = true;
+                    open.path.clone().map(|p| {
+                        (
+                            p,
+                            DocumentCitationSettings {
+                                citation_style: open.citation_style,
+                                placement: open.placement,
+                            },
+                        )
+                    })
+                } else {
+                    None
+                };
+                if let Some((path, cfg)) = saved_path {
+                    self.document_citations.insert(path, cfg);
+                    self.persist_settings();
+                }
+                self.refresh_document_citations(doc_id, true)
+            }
+
+            Message::ResetDocumentCitationsToDefault => {
+                let Some(doc_id) = self.active_doc_id() else {
+                    return Task::none();
+                };
+                let default_style = self.citation_style;
+                let default_placement = self.placement;
+                let saved_path = if let Some(open) = self.documents.get_mut(&doc_id) {
+                    open.citation_style = default_style;
+                    open.placement = default_placement;
+                    open.has_custom_citation_settings = false;
+                    open.path.clone()
+                } else {
+                    None
+                };
+                if let Some(path) = saved_path {
+                    self.document_citations.remove(&path);
+                    self.persist_settings();
+                }
+                self.refresh_document_citations(doc_id, true)
             }
 
             Message::SetAlignment(mode) => {
@@ -1229,26 +1594,62 @@ impl FolioApp {
                     self.typo.alignment = mode;
                     self.persist_settings();
                     self.resubmit_active_convergence();
+                    if self.settings_open {
+                        self.ensure_font_preview_fresh();
+                    }
                 }
                 Task::none()
             }
 
-            Message::ToggleAlignment => {
-                self.typo.alignment = match self.typo.alignment {
-                    AlignmentMode::Justified => AlignmentMode::RaggedRight,
-                    AlignmentMode::RaggedRight => AlignmentMode::Justified,
-                };
-                self.persist_settings();
-                self.resubmit_active_convergence();
+            Message::SetRasterMode(RasterChoice(mode)) => {
+                if self.raster_mode != mode {
+                    self.raster_mode = mode;
+                    self.persist_settings();
+                }
                 Task::none()
             }
 
-            Message::ToggleRasterMode => {
-                self.raster_mode = match self.raster_mode {
-                    RasterMode::Grayscale => RasterMode::LcdSubpixel,
-                    RasterMode::LcdSubpixel => RasterMode::Grayscale,
-                };
-                self.persist_settings();
+            Message::SetLigatures(enabled) => {
+                if self.typo.enable_ligatures != enabled {
+                    self.typo.enable_ligatures = enabled;
+                    self.persist_settings();
+                    self.resubmit_active_convergence();
+                    if self.settings_open {
+                        self.ensure_font_preview_fresh();
+                    }
+                }
+                Task::none()
+            }
+
+            Message::SetHyphenation(enabled) => {
+                if self.typo.enable_hyphenation != enabled {
+                    self.typo.enable_hyphenation = enabled;
+                    self.persist_settings();
+                    self.resubmit_active_convergence();
+                    if self.settings_open {
+                        self.ensure_font_preview_fresh();
+                    }
+                }
+                Task::none()
+            }
+
+            Message::SetHangingPunctuation(enabled) => {
+                if self.typo.enable_hanging_punctuation != enabled {
+                    self.typo.enable_hanging_punctuation = enabled;
+                    self.persist_settings();
+                    self.resubmit_active_convergence();
+                    if self.settings_open {
+                        self.ensure_font_preview_fresh();
+                    }
+                }
+                Task::none()
+            }
+
+            Message::SetFocusDimming(FocusDimmingChoice(mode)) => {
+                if self.focus_dimming != mode {
+                    self.focus_dimming = mode;
+                    self.persist_settings();
+                }
                 Task::none()
             }
 
@@ -1262,34 +1663,76 @@ impl FolioApp {
                 Task::none()
             }
 
+            Message::SetTypewriter(enabled) => {
+                if self.typewriter_scroll != enabled {
+                    self.typewriter_scroll = enabled;
+                    self.persist_settings();
+                }
+                Task::none()
+            }
+
             Message::ToggleTypewriter => {
                 self.typewriter_scroll = !self.typewriter_scroll;
                 self.persist_settings();
                 Task::none()
             }
 
-            Message::ToggleKeymap => {
-                self.keymap_mode = match self.keymap_mode {
-                    KeymapMode::Emacs => KeymapMode::Cua,
-                    KeymapMode::Cua => KeymapMode::Emacs,
-                };
-                for tab_arc in self.tab_models.values() {
-                    if let Ok(mut tab) = tab_arc.lock() {
-                        tab.keymap.set_mode(self.keymap_mode);
+            Message::SetKeymap(mode) => {
+                if self.keymap_mode != mode {
+                    self.keymap_mode = mode;
+                    for tab_arc in self.tab_models.values() {
+                        if let Ok(mut tab) = tab_arc.lock() {
+                            tab.keymap.set_mode(self.keymap_mode);
+                        }
                     }
+                    self.persist_settings();
+                    self.status_toast = match self.keymap_mode {
+                        KeymapMode::Emacs => "Switched to Emacs keybindings".into(),
+                        KeymapMode::Cua => "Switched to CUA keybindings".into(),
+                    };
                 }
-                self.persist_settings();
-                self.status_toast = match self.keymap_mode {
-                    KeymapMode::Emacs => "Switched to Emacs keybindings".into(),
-                    KeymapMode::Cua => "Switched to CUA keybindings".into(),
-                };
+                Task::none()
+            }
+
+            Message::SetSpellcheck(enabled) => {
+                if self.spellcheck_enabled != enabled {
+                    self.spellcheck_enabled = enabled;
+                    self.persist_settings();
+                    if !self.spellcheck_enabled {
+                        self.focused_spell_issue_idx = None;
+                        self.focused_spell_issue = None;
+                        for tab_arc in self.tab_models.values() {
+                            if let Ok(mut tab) = tab_arc.lock() {
+                                tab.active_word_ghost = None;
+                            }
+                        }
+                    }
+                    self.resubmit_active_spell_job();
+                    self.status_toast = if self.spellcheck_enabled {
+                        "Spellcheck enabled".into()
+                    } else {
+                        "Spellcheck paused".into()
+                    };
+                }
                 Task::none()
             }
 
             Message::ToggleChrome | Message::ToggleSettings => {
+                self.file_menu_open = false;
+                self.file_menu_sub = FileMenuSubmenu::None;
                 self.settings_open = !self.settings_open;
-                if !self.settings_open {
+                if self.settings_open {
+                    self.ensure_font_preview_fresh();
+                } else {
                     self.editor_has_focus = true;
+                }
+                Task::none()
+            }
+
+            Message::SelectSettingsTab(tab) => {
+                self.settings_tab = tab;
+                if tab == SettingsTab::Typography {
+                    self.ensure_font_preview_fresh();
                 }
                 Task::none()
             }
@@ -1302,7 +1745,11 @@ impl FolioApp {
 
             Message::DismissOverlay => {
                 let dismissed_block_menu = self.block_menu.take().is_some();
-                if self.editing_citation.take().is_some() {
+                if self.file_menu_open {
+                    self.file_menu_open = false;
+                    self.file_menu_sub = FileMenuSubmenu::None;
+                    self.editor_has_focus = true;
+                } else if self.editing_citation.take().is_some() {
                     self.editor_has_focus = true;
                 } else if dismissed_block_menu {
                     self.clear_active_block_selection();
@@ -1326,6 +1773,20 @@ impl FolioApp {
                 self.typo.font_size_px = (self.typo.font_size_px + delta).clamp(12.0, 28.0);
                 self.persist_settings();
                 self.resubmit_active_convergence();
+                if self.settings_open {
+                    self.ensure_font_preview_fresh();
+                }
+                Task::none()
+            }
+
+            Message::StepLineHeight(delta) => {
+                let next = ((self.typo.line_height_mult + delta) * 20.0).round() / 20.0;
+                self.typo.line_height_mult = next.clamp(1.1, 2.4);
+                self.persist_settings();
+                self.resubmit_active_convergence();
+                if self.settings_open {
+                    self.ensure_font_preview_fresh();
+                }
                 Task::none()
             }
 
@@ -1336,31 +1797,53 @@ impl FolioApp {
                 Task::none()
             }
 
-            Message::ToggleDrawer(drawer) => {
-                self.settings_open = false;
-                self.active_drawer = if self.active_drawer == Some(drawer) {
-                    None
-                } else {
-                    Some(drawer)
-                };
+            Message::ToggleOutline => {
+                self.file_menu_open = false;
+                self.file_menu_sub = FileMenuSubmenu::None;
+                self.outline_open = !self.outline_open;
+                if self.outline_open {
+                    self.refresh_active_outline();
+                }
                 self.persist_settings();
-                if self.active_drawer == Some(RightDrawer::HeadingOutline)
-                    && let Some(doc_id) = self.active_doc_id()
-                    && let Some(open) = self.documents.get_mut(&doc_id)
-                    && let Ok(buf) = open.doc.lock()
-                {
-                    open.headings = extract_headings(&buf);
-                }
-                if self.active_drawer == Some(RightDrawer::AllBookmarks) {
-                    self.editor_has_focus = false;
-                    let fav_task = self.refresh_bookmarks_drawer_cache();
-                    return Task::batch([operation::focus(Id::new("bookmarks-search")), fav_task]);
-                }
-                if self.active_drawer == Some(RightDrawer::Spelling) {
-                    self.resubmit_active_spell_job();
+                self.editor_has_focus = true;
+                Task::none()
+            }
+
+            Message::ToggleRightPanel => {
+                self.file_menu_open = false;
+                self.file_menu_sub = FileMenuSubmenu::None;
+                self.right_panel_open = !self.right_panel_open;
+                self.persist_settings();
+                if self.right_panel_open {
+                    return self.on_right_drawer_activated(self.right_drawer_tab);
                 }
                 self.editor_has_focus = true;
                 Task::none()
+            }
+
+            Message::SelectRightDrawer(drawer) => {
+                self.file_menu_open = false;
+                self.file_menu_sub = FileMenuSubmenu::None;
+                self.right_panel_open = true;
+                self.right_drawer_tab = drawer;
+                self.persist_settings();
+                self.on_right_drawer_activated(drawer)
+            }
+
+            Message::ToggleDrawer(drawer) => {
+                self.settings_open = false;
+                self.file_menu_open = false;
+                self.file_menu_sub = FileMenuSubmenu::None;
+                if self.right_panel_open && self.right_drawer_tab == drawer {
+                    self.right_panel_open = false;
+                    self.persist_settings();
+                    self.editor_has_focus = true;
+                    return Task::none();
+                }
+                self.right_panel_open = true;
+                self.right_drawer_tab = drawer;
+                self.persist_settings();
+                self.on_right_drawer_activated(drawer)
             }
 
             Message::ToggleSpellcheck => {
@@ -2393,7 +2876,7 @@ impl FolioApp {
                             cite_key: cite_key.clone(),
                             patch: Box::new(patch),
                         });
-                        if self.active_drawer == Some(RightDrawer::AllBookmarks) {
+                        if self.is_right_drawer_open(RightDrawer::AllBookmarks) {
                             let _ = self.refresh_bookmarks_drawer_cache();
                         }
                         self.status_toast = format!("Enriched scholarly metadata for @{cite_key}");
@@ -2548,7 +3031,7 @@ impl FolioApp {
                         cite_key: ed.cite_key.clone(),
                         patch: Box::new(patch),
                     });
-                    if self.active_drawer == Some(RightDrawer::AllBookmarks) {
+                    if self.is_right_drawer_open(RightDrawer::AllBookmarks) {
                         let _ = self.refresh_bookmarks_drawer_cache();
                     }
                     self.editor_has_focus = true;
@@ -2574,7 +3057,7 @@ impl FolioApp {
             } => {
                 self.status_toast = toast;
                 let mut tasks = Vec::new();
-                if self.active_drawer == Some(RightDrawer::AllBookmarks) {
+                if self.is_right_drawer_open(RightDrawer::AllBookmarks) {
                     tasks.push(self.refresh_bookmarks_drawer_cache());
                 }
                 if !domains_to_warm.is_empty() {
@@ -2788,7 +3271,7 @@ impl FolioApp {
             DocumentSignal::Unfocused { .. } => {
                 // Only yield editor focus to the right drawer when a text input is open there
                 // (Bookmarks search or Citation metadata editor), not when clicking Outline headings.
-                if self.active_drawer == Some(RightDrawer::AllBookmarks)
+                if self.is_right_drawer_open(RightDrawer::AllBookmarks)
                     || self.editing_citation.is_some()
                 {
                     self.editor_has_focus = false;
@@ -2992,7 +3475,10 @@ impl FolioApp {
                 let pid = PaneId(pane_id);
                 match command {
                     EditorCommand::SaveFile => {
-                        self.save_active_document();
+                        self.save_active_document(false);
+                    }
+                    EditorCommand::SaveFileAs => {
+                        self.save_active_document(true);
                     }
                     EditorCommand::OpenFile => {
                         if let Some(path) = rfd::FileDialog::new()
@@ -3001,6 +3487,9 @@ impl FolioApp {
                         {
                             return self.open_path_in_pane(pid, path);
                         }
+                    }
+                    EditorCommand::NewTab => {
+                        return self.update(Message::NewTabInPane(pid));
                     }
                     EditorCommand::SplitPaneBelow => {
                         self.split_pane_sharing_active_doc(pid, SplitAxis::Horizontal);
@@ -3039,7 +3528,7 @@ impl FolioApp {
                         return self.update(Message::ToggleDrawer(RightDrawer::AllBookmarks));
                     }
                     EditorCommand::ToggleOutlineDrawer => {
-                        return self.update(Message::ToggleDrawer(RightDrawer::HeadingOutline));
+                        return self.update(Message::ToggleOutline);
                     }
                     EditorCommand::ToggleFocusDimming => {
                         return self.update(Message::CycleFocusDimming);
@@ -3182,7 +3671,7 @@ impl FolioApp {
         }
         if let Some(domain) = added_domain {
             tasks.push(self.queue_missing_favicons(vec![domain]));
-            if self.active_drawer == Some(RightDrawer::AllBookmarks) {
+            if self.is_right_drawer_open(RightDrawer::AllBookmarks) {
                 tasks.push(self.refresh_bookmarks_drawer_cache());
             }
         }
@@ -3377,8 +3866,8 @@ impl FolioApp {
         doc_id: DocId,
         force_reformat: bool,
     ) -> Task<Message> {
-        let outline_open = self.active_drawer == Some(RightDrawer::HeadingOutline);
-        let (usage_tag, occs, seq) = {
+        let outline_open = self.outline_open;
+        let (usage_tag, occs, seq, style, placement) = {
             let Some(open) = self.documents.get_mut(&doc_id) else {
                 return Task::none();
             };
@@ -3401,7 +3890,13 @@ impl FolioApp {
                 return Task::none();
             }
             open.citation_job_seq = open.citation_job_seq.wrapping_add(1);
-            (usage_tag, occs, open.citation_job_seq)
+            (
+                usage_tag,
+                occs,
+                open.citation_job_seq,
+                open.citation_style,
+                open.placement,
+            )
         };
 
         let keys: Vec<String> = occs
@@ -3425,8 +3920,6 @@ impl FolioApp {
         }
 
         let snap = self.search_index.load_full();
-        let style = self.citation_style;
-        let placement = self.placement;
 
         Task::perform(
             async move {
@@ -3453,7 +3946,7 @@ impl FolioApp {
     /// Synchronous lock-free citation reconciliation used ONLY right before explicit user
     /// Save/Export file writes so the written file always reflects the latest edits.
     fn ensure_citations_formatted_sync(&mut self, doc_id: DocId) {
-        let (occs, seq) = {
+        let (occs, seq, style, placement) = {
             let Some(open) = self.documents.get_mut(&doc_id) else {
                 return;
             };
@@ -3468,13 +3961,12 @@ impl FolioApp {
                 return;
             }
             open.citation_job_seq = open.citation_job_seq.wrapping_add(1);
-            (occs, open.citation_job_seq)
+            (occs, open.citation_job_seq, open.citation_style, open.placement)
         };
         let snap = self.search_index.load();
         let library_map =
             snap.collect_by_keys(occs.iter().flat_map(|o| o.items.iter().map(|i| i.key.as_str())));
-        let formatted =
-            format_document_citations(&occs, &library_map, self.citation_style, self.placement);
+        let formatted = format_document_citations(&occs, &library_map, style, placement);
         self.apply_formatted_citations(doc_id, seq, occs, formatted);
     }
 
@@ -3485,7 +3977,7 @@ impl FolioApp {
         occs: Vec<CitationOccurrence>,
         formatted: FormattedDocumentCitations,
     ) {
-        let outline_open = self.active_drawer == Some(RightDrawer::HeadingOutline);
+        let outline_open = self.outline_open;
         let (bib_changed, block_count_after) = {
             let Some(open) = self.documents.get_mut(&doc_id) else {
                 return;
@@ -3532,9 +4024,7 @@ impl FolioApp {
             }
         }
 
-        if self.active_doc_id() == Some(doc_id) {
-            self.sync_active_inline_labels();
-        }
+        self.sync_document_inline_labels(doc_id);
     }
 
     fn reformat_all_open_documents(&mut self) -> Task<Message> {
@@ -3547,7 +4037,13 @@ impl FolioApp {
     }
 
     fn sync_active_inline_labels(&self) {
-        let Some(doc) = self.active_document() else {
+        if let Some(doc_id) = self.active_doc_id() {
+            self.sync_document_inline_labels(doc_id);
+        }
+    }
+
+    fn sync_document_inline_labels(&self, doc_id: DocId) {
+        let Some(doc) = self.documents.get(&doc_id) else {
             return;
         };
         let mut map = HashMap::new();
@@ -3575,11 +4071,17 @@ impl FolioApp {
             map.entry(key_sig).or_insert_with(|| label.clone());
         }
         let has_labels = !map.is_empty();
-        self.services.inline_citation_labels.store(Arc::new(map));
+        let mut all_docs = (**self.services.inline_citation_labels.load()).clone();
+        all_docs.insert(doc_id.0, Arc::new(map));
+        self.services
+            .inline_citation_labels
+            .store(Arc::new(all_docs));
         self.services.labels_epoch.fetch_add(1, Ordering::Relaxed);
-        self.sync_active_cited_authors(doc);
-        if has_labels {
-            self.resubmit_active_convergence();
+        if self.active_doc_id() == Some(doc_id) {
+            self.sync_active_cited_authors(doc);
+            if has_labels {
+                self.resubmit_active_convergence();
+            }
         }
     }
 
@@ -3715,7 +4217,7 @@ impl FolioApp {
             }
         }
 
-        if self.active_drawer == Some(RightDrawer::Spelling) {
+        if self.is_right_drawer_open(RightDrawer::Spelling) {
             let minimap = self.services.spell_cache.minimap();
             if let Some(pill_y) = focused_issue_minimap_y(&minimap, &issues, idx, 290.0) {
                 return operation::scroll_to(
@@ -3738,6 +4240,7 @@ impl FolioApp {
         let words = buf.total_words();
         let paragraphs = buf.non_empty_block_count();
         let headings = extract_headings(&buf);
+        let outline_version = buf.version();
         self.documents.insert(
             id,
             OpenDocument {
@@ -3751,7 +4254,11 @@ impl FolioApp {
                 citations: Vec::new(),
                 formatted: FormattedDocumentCitations::default(),
                 headings,
+                outline_version,
                 citation_job_seq: 0,
+                citation_style: self.citation_style,
+                placement: self.placement,
+                has_custom_citation_settings: false,
             },
         );
         id
@@ -3774,9 +4281,18 @@ impl FolioApp {
         let words = buf.total_words();
         let paragraphs = buf.non_empty_block_count();
         let headings = extract_headings(&buf);
+        let outline_version = buf.version();
         let cites = extract_document_citations(&buf);
         self.submit_convergence_snapshot(buf.snapshot(), ConvergenceScope::OnlyUnmeasured);
         let arc = Arc::new(Mutex::new(buf));
+
+        let has_custom_citation_settings = self.document_citations.contains_key(&path);
+        let cite_cfg = self.document_citations.get(&path).copied().unwrap_or(
+            DocumentCitationSettings {
+                citation_style: self.citation_style,
+                placement: self.placement,
+            },
+        );
 
         self.documents.insert(
             id,
@@ -3791,7 +4307,11 @@ impl FolioApp {
                 citations: cites,
                 formatted: FormattedDocumentCitations::default(),
                 headings,
+                outline_version,
                 citation_job_seq: 0,
+                citation_style: cite_cfg.citation_style,
+                placement: cite_cfg.placement,
+                has_custom_citation_settings,
             },
         );
 
@@ -3805,8 +4325,28 @@ impl FolioApp {
         self.focused_spell_issue_idx = None;
         self.focused_spell_issue = None;
         self.resubmit_active_spell_job();
+        self.record_recent_file(path.clone());
         self.status_toast = format!("Opened {} ({words} words)", path.display());
         self.refresh_document_citations(id, true)
+    }
+
+    fn on_right_drawer_activated(&mut self, drawer: RightDrawer) -> Task<Message> {
+        match drawer {
+            RightDrawer::AllBookmarks => {
+                self.editor_has_focus = false;
+                let fav_task = self.refresh_bookmarks_drawer_cache();
+                Task::batch([operation::focus(Id::new("bookmarks-search")), fav_task])
+            }
+            RightDrawer::Spelling => {
+                self.resubmit_active_spell_job();
+                self.editor_has_focus = true;
+                Task::none()
+            }
+            RightDrawer::DocumentCitations => {
+                self.editor_has_focus = true;
+                Task::none()
+            }
+        }
     }
 
     fn split_pane_sharing_active_doc(&mut self, pane_id: PaneId, axis: SplitAxis) {
@@ -3832,24 +4372,31 @@ impl FolioApp {
         }
     }
 
-    fn save_active_document(&mut self) {
+    fn save_active_document(&mut self, force_dialog: bool) {
         let Some(doc_id) = self.active_doc_id() else {
             return;
         };
         // Ensure derived bibliography blocks stay reconciled right before saving.
         self.ensure_citations_formatted_sync(doc_id);
 
-        let Some(open) = self.documents.get_mut(&doc_id) else {
-            return;
-        };
-        let target_path = if let Some(ref p) = open.path {
-            Some(p.clone())
-        } else {
-            rfd::FileDialog::new()
-                .set_file_name(&open.title)
-                .add_filter("Folio Document", &["folio"])
-                .add_filter("Markdown", &["md"])
-                .save_file()
+        let target_path = {
+            let Some(open) = self.documents.get(&doc_id) else {
+                return;
+            };
+            if !force_dialog
+                && let Some(ref p) = open.path
+            {
+                Some(p.clone())
+            } else {
+                let mut dialog = rfd::FileDialog::new()
+                    .set_file_name(&open.title)
+                    .add_filter("Folio Document", &["folio"])
+                    .add_filter("Markdown", &["md"]);
+                if let Some(parent) = open.path.as_ref().and_then(|p| p.parent()) {
+                    dialog = dialog.set_directory(parent);
+                }
+                dialog.save_file()
+            }
         };
         let Some(path) = target_path else {
             return;
@@ -3859,15 +4406,17 @@ impl FolioApp {
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "md" | "markdown" | "txt"));
-        let content = open
-            .doc
-            .lock()
-            .map(|b| {
-                if is_md {
-                    b.to_markdown()
-                } else {
-                    b.to_folio_json().unwrap_or_else(|_| b.to_markdown())
-                }
+        let content = self
+            .documents
+            .get(&doc_id)
+            .and_then(|open| {
+                open.doc.lock().ok().map(|b| {
+                    if is_md {
+                        b.to_markdown()
+                    } else {
+                        b.to_folio_json().unwrap_or_else(|_| b.to_markdown())
+                    }
+                })
             })
             .unwrap_or_default();
         match fs::write(&path, content) {
@@ -3877,11 +4426,27 @@ impl FolioApp {
                     .and_then(|n| n.to_str())
                     .unwrap_or("Document.folio")
                     .to_owned();
-                open.path = Some(path.clone());
-                open.title = new_title.clone();
-                open.dirty = false;
+                let custom_cite_cfg = if let Some(open) = self.documents.get_mut(&doc_id) {
+                    open.path = Some(path.clone());
+                    open.title = new_title.clone();
+                    open.dirty = false;
+                    if open.has_custom_citation_settings {
+                        Some(DocumentCitationSettings {
+                            citation_style: open.citation_style,
+                            placement: open.placement,
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(cfg) = custom_cite_cfg {
+                    self.document_citations.insert(path.clone(), cfg);
+                }
                 self.workspace
                     .update_doc_meta(doc_id, Some(&new_title), false);
+                self.record_recent_file(path.clone());
                 self.status_toast = format!("Saved {}", path.display());
             }
             Err(err) => {
@@ -3971,10 +4536,11 @@ impl FolioApp {
             .and_then(|t| t.try_lock().ok().map(|m| m.last_viewport_width))
             .filter(|&w| w > 240.0)
             .unwrap_or(1280.0);
+        let active_doc_id = self.active_doc_id().map_or(0, |d| d.0);
         self.height_worker.submit_job(ConvergenceJob {
             snapshot,
             config: clamped_frame_typography(&self.typo, pane_w),
-            citation_labels: self.services.inline_citation_labels.load_full(),
+            citation_labels: self.services.citation_labels_for_doc(active_doc_id),
             labels_epoch: self.services.labels_epoch.load(Ordering::Relaxed),
             scope,
         });
@@ -4030,28 +4596,33 @@ impl FolioApp {
         let palette = self.theme.palette();
 
         let workspace_view = self.view_pane_node(&self.workspace.root);
-
-        let body: Element<'_, Message> = if let Some(drawer) = self.active_drawer {
-            row![
-                container(workspace_view)
-                    .width(Length::Fill)
-                    .height(Length::Fill),
-                hairline_v(palette.border),
-                container(self.view_drawer(drawer))
-                    .width(Length::Fixed(372.0))
-                    .height(Length::Fill)
-                    .style(move |_| flat_surface(palette.chrome_bg)),
-            ]
-            .height(Length::Fill)
-            .into()
-        } else {
+        let center_col = column![
+            self.view_center_titlebar(),
+            hairline_h(palette.border),
             container(workspace_view)
                 .width(Length::Fill)
-                .height(Length::Fill)
-                .into()
-        };
+                .height(Length::Fill),
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill);
 
-        let root_col = column![body, hairline_h(palette.border), self.view_status_hud()];
+        let mut main_row = row![].height(Length::Fill).width(Length::Fill);
+
+        if self.outline_open {
+            main_row = main_row
+                .push(self.view_outline_sidebar())
+                .push(hairline_v(palette.border));
+        }
+
+        main_row = main_row.push(center_col);
+
+        if self.right_panel_open {
+            main_row = main_row
+                .push(hairline_v(palette.border))
+                .push(self.view_right_inspector(self.right_drawer_tab));
+        }
+
+        let root_col = column![main_row, hairline_h(palette.border), self.view_status_hud()];
 
         let base: Element<'_, Message> = container(root_col)
             .width(Length::Fill)
@@ -4060,6 +4631,14 @@ impl FolioApp {
             .into();
 
         let mut layers = stack![base];
+
+        if !self.window_maximized {
+            layers = layers.push(self.view_window_resize_handles());
+        }
+
+        if self.file_menu_open {
+            layers = layers.push(self.view_file_menu());
+        }
 
         if self.settings_open {
             layers = layers.push(self.view_settings_popover());
@@ -4076,322 +4655,1282 @@ impl FolioApp {
         layers.into()
     }
 
+    fn view_window_resize_handles(&self) -> Element<'_, Message> {
+        let edge_bar = |dir: window::Direction,
+                        w: Length,
+                        h: Length,
+                        cursor: mouse::Interaction|
+         -> Element<'_, Message> {
+            mouse_area(space::horizontal().width(w).height(h))
+                .interaction(cursor)
+                .on_press(Message::WindowDragResize(dir))
+                .into()
+        };
+
+        let top_row = row![
+            edge_bar(
+                window::Direction::NorthWest,
+                Length::Fixed(8.0),
+                Length::Fixed(3.0),
+                mouse::Interaction::ResizingDiagonallyDown,
+            ),
+            edge_bar(
+                window::Direction::North,
+                Length::Fill,
+                Length::Fixed(3.0),
+                mouse::Interaction::ResizingVertically,
+            ),
+            edge_bar(
+                window::Direction::NorthEast,
+                Length::Fixed(8.0),
+                Length::Fixed(3.0),
+                mouse::Interaction::ResizingDiagonallyUp,
+            ),
+        ]
+        .width(Length::Fill);
+
+        let bottom_row = row![
+            edge_bar(
+                window::Direction::SouthWest,
+                Length::Fixed(8.0),
+                Length::Fixed(5.0),
+                mouse::Interaction::ResizingDiagonallyUp,
+            ),
+            edge_bar(
+                window::Direction::South,
+                Length::Fill,
+                Length::Fixed(5.0),
+                mouse::Interaction::ResizingVertically,
+            ),
+            edge_bar(
+                window::Direction::SouthEast,
+                Length::Fixed(8.0),
+                Length::Fixed(5.0),
+                mouse::Interaction::ResizingDiagonallyDown,
+            ),
+        ]
+        .width(Length::Fill);
+
+        let left_strip = edge_bar(
+            window::Direction::West,
+            Length::Fixed(4.0),
+            Length::Fill,
+            mouse::Interaction::ResizingHorizontally,
+        );
+        let right_strip = edge_bar(
+            window::Direction::East,
+            Length::Fixed(4.0),
+            Length::Fill,
+            mouse::Interaction::ResizingHorizontally,
+        );
+
+        stack![
+            container(top_row)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_top(Length::Fill),
+            container(bottom_row)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_bottom(Length::Fill),
+            container(left_strip)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding(Padding {
+                    top: 3.0,
+                    right: 0.0,
+                    bottom: 5.0,
+                    left: 0.0,
+                })
+                .align_left(Length::Fill),
+            container(right_strip)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding(Padding {
+                    top: 3.0,
+                    right: 0.0,
+                    bottom: 5.0,
+                    left: 0.0,
+                })
+                .align_right(Length::Fill),
+        ]
+        .into()
+    }
+
+    fn view_titlebar_drag_spacer(&self) -> Element<'_, Message> {
+        mouse_area(space::horizontal().width(Length::Fill).height(Length::Fill))
+            .on_press(Message::TitlebarDrag)
+            .on_double_click(Message::WindowToggleMaximize)
+            .on_right_press(Message::WindowSystemMenu)
+            .into()
+    }
+
+    fn view_window_controls(&self) -> Element<'_, Message> {
+        let p = self.theme.palette();
+        let max_icon = if self.window_maximized {
+            icons::WIN_RESTORE_SVG
+        } else {
+            icons::WIN_MAXIMIZE_SVG
+        };
+        let min_btn = icon_chrome_btn(icons::WIN_MINIMIZE_SVG, 14.0, false, Message::WindowMinimize, p);
+        let max_btn = icon_chrome_btn(max_icon, 13.5, false, Message::WindowToggleMaximize, p);
+        let close_btn = button(icons::icon_svg(icons::CLOSE_SVG, 14.0, rgba(p.muted_ink)))
+            .padding([6, 7])
+            .style(move |_, status| {
+                let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                button::Style {
+                    background: if hovered {
+                        Some(Background::Color(Color::from_rgba(
+                            p.spell_error[0],
+                            p.spell_error[1],
+                            p.spell_error[2],
+                            0.18,
+                        )))
+                    } else {
+                        None
+                    },
+                    text_color: rgba(if hovered { p.spell_error } else { p.muted_ink }),
+                    border: Border {
+                        radius: 6.0.into(),
+                        ..Border::default()
+                    },
+                    ..button::Style::default()
+                }
+            })
+            .on_press(Message::WindowClose);
+
+        row![min_btn, max_btn, close_btn]
+            .spacing(2)
+            .align_y(Alignment::Center)
+            .into()
+    }
+
+    fn view_center_titlebar(&self) -> Element<'_, Message> {
+        let p = self.theme.palette();
+        let is_dragging = self.dragging_tab.is_some();
+
+        let mut bar = row![].spacing(6).align_y(Alignment::Center);
+
+        if !self.outline_open {
+            bar = bar.push(icon_chrome_btn(
+                icons::PANEL_LEFT_SVG,
+                16.0,
+                false,
+                Message::ToggleOutline,
+                p,
+            ));
+        }
+
+        // File menu trigger button
+        let file_fg = rgba(if self.file_menu_open { p.accent } else { p.ink });
+        let file_btn = button(
+            row![
+                text("File").size(12.5).color(file_fg),
+                icons::icon_svg(icons::CHEVRON_DOWN_SVG, 12.0, file_fg),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center),
+        )
+        .padding([5, 9])
+        .style(move |_, status| chrome_toggle_style(self.file_menu_open, status, p))
+        .on_press(Message::ToggleFileMenu);
+        bar = bar.push(file_btn);
+
+        bar = bar.push(subtle_v_sep(p.border));
+
+        if let Some((pane_id, tabs, active_tab)) = self.workspace.single_pane_leaf() {
+            let is_focused = self.workspace.focused_pane == pane_id;
+            bar = bar.push(self.view_tab_pills(pane_id, tabs, active_tab, is_focused));
+
+            let tail_slot = DropZone::TabSlot(tabs.len());
+            let tail_area: Element<'_, Message> = if is_dragging {
+                mouse_area(space::horizontal().width(Length::Fill).height(Length::Fill))
+                    .on_enter(Message::TabHoverDrop(Some((pane_id, tail_slot))))
+                    .on_release(Message::TabDropOn(pane_id, tail_slot))
+                    .into()
+            } else {
+                self.view_titlebar_drag_spacer()
+            };
+            bar = bar.push(tail_area);
+        } else {
+            let active_title = self
+                .active_document()
+                .map(|d| d.title.as_str())
+                .unwrap_or("Folio");
+            bar = bar
+                .push(text(active_title).size(12.0).color(rgba(p.muted_ink)))
+                .push(self.view_titlebar_drag_spacer());
+        }
+
+        bar = bar.push(icon_chrome_btn(
+            icons::SETTINGS_SVG,
+            16.0,
+            self.settings_open,
+            Message::ToggleSettings,
+            p,
+        ));
+
+        if !self.right_panel_open {
+            bar = bar
+                .push(icon_chrome_btn(
+                    icons::PANEL_RIGHT_SVG,
+                    16.0,
+                    false,
+                    Message::ToggleRightPanel,
+                    p,
+                ))
+                .push(subtle_v_sep(p.border))
+                .push(self.view_window_controls());
+        }
+
+        container(bar)
+            .height(Length::Fixed(40.0))
+            .padding(Padding {
+                top: 0.0,
+                right: 10.0,
+                bottom: 0.0,
+                left: 10.0,
+            })
+            .width(Length::Fill)
+            .align_y(Alignment::Center)
+            .style(move |_| flat_surface(p.chrome_bg))
+            .into()
+    }
+
+    fn view_tab_pills<'a>(
+        &'a self,
+        pane_id: PaneId,
+        tabs: &'a [crate::workspace::TabEntry],
+        active_tab: usize,
+        is_focused: bool,
+    ) -> Element<'a, Message> {
+        let p = self.theme.palette();
+        let is_dragging = self.dragging_tab.is_some();
+        let mut tab_row = row![].spacing(4).align_y(Alignment::Center);
+
+        for (idx, entry) in tabs.iter().enumerate() {
+            let is_active = idx == active_tab;
+            let is_drop_hovered = self.hovered_drop == Some((pane_id, DropZone::TabSlot(idx)));
+            let label = if entry.dirty {
+                format!("{} ·", entry.title)
+            } else {
+                entry.title.clone()
+            };
+
+            let close_icon = icons::icon_svg(icons::CLOSE_SVG, 11.0, rgba(p.muted_ink));
+            let pill_content = row![
+                text(label)
+                    .size(12.0)
+                    .color(rgba(if is_active { p.ink } else { p.muted_ink })),
+                button(close_icon)
+                    .padding([2, 3])
+                    .style(move |_, status| menu_row_style(status, p))
+                    .on_press(Message::CloseTab(pane_id, idx)),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center);
+
+            let pill = container(pill_content).padding([4, 9]).style(move |_| {
+                let bg = if is_drop_hovered {
+                    rgba(p.selection)
+                } else if is_active {
+                    rgba(p.paper)
+                } else {
+                    Color::TRANSPARENT
+                };
+                let (border_col, border_w) = if is_drop_hovered {
+                    (rgba(p.accent), 1.5)
+                } else if is_active && is_focused {
+                    (rgba(p.border), 1.0)
+                } else {
+                    (Color::TRANSPARENT, 0.0)
+                };
+                container::Style {
+                    background: Some(Background::Color(bg)),
+                    border: Border {
+                        color: border_col,
+                        width: border_w,
+                        radius: 6.0.into(),
+                    },
+                    text_color: Some(rgba(if is_active { p.ink } else { p.muted_ink })),
+                    ..container::Style::default()
+                }
+            });
+
+            let area = if is_dragging {
+                mouse_area(pill)
+                    .on_enter(Message::TabHoverDrop(Some((pane_id, DropZone::TabSlot(idx)))))
+                    .on_exit(Message::TabHoverDrop(None))
+                    .on_release(Message::TabDropOn(pane_id, DropZone::TabSlot(idx)))
+            } else {
+                mouse_area(pill).on_press(Message::TabDragStart(
+                    pane_id,
+                    idx,
+                    entry.title.clone(),
+                ))
+            };
+            tab_row = tab_row.push(area);
+        }
+
+        tab_row = tab_row.push(icon_chrome_btn(
+            icons::PLUS_SVG,
+            14.0,
+            false,
+            Message::NewTabInPane(pane_id),
+            p,
+        ));
+        tab_row.into()
+    }
+
+    fn view_outline_sidebar(&self) -> Element<'_, Message> {
+        let p = self.theme.palette();
+        let heading_count = self
+            .active_document()
+            .map_or(0, |doc| doc.headings.len());
+
+        let mut header_row = row![
+            icon_chrome_btn(
+                icons::PANEL_LEFT_SVG,
+                16.0,
+                true,
+                Message::ToggleOutline,
+                p,
+            ),
+            text("Outline").size(12.5).color(rgba(p.ink)),
+            self.view_titlebar_drag_spacer(),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        if heading_count > 0 {
+            header_row = header_row.push(
+                container(
+                    text(format!("{heading_count}"))
+                        .size(10.5)
+                        .color(rgba(p.muted_ink)),
+                )
+                .padding([1, 6])
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(rgba(p.paper))),
+                    border: Border {
+                        color: rgba(p.border),
+                        width: 1.0,
+                        radius: 8.0.into(),
+                    },
+                    ..container::Style::default()
+                }),
+            );
+        }
+
+        let header = container(header_row)
+            .height(Length::Fixed(40.0))
+            .padding(Padding {
+                top: 0.0,
+                right: 10.0,
+                bottom: 0.0,
+                left: 10.0,
+            })
+            .width(Length::Fill)
+            .align_y(Alignment::Center);
+
+        let body = container(self.view_outline_drawer())
+            .padding([10, 10])
+            .width(Length::Fill)
+            .height(Length::Fill);
+
+        container(column![header, hairline_h(p.border), body].height(Length::Fill))
+            .width(Length::Fixed(244.0))
+            .height(Length::Fill)
+            .style(move |_| flat_surface(p.chrome_bg))
+            .into()
+    }
+
+    fn view_file_menu(&self) -> Element<'_, Message> {
+        let p = self.theme.palette();
+        let is_emacs = self.keymap_mode == KeymapMode::Emacs;
+        let focused_pane = self.workspace.focused_pane;
+
+        let menu_x = if self.outline_open { 255.0 } else { 44.0 };
+        let menu_y = 44.0;
+        let menu_w = 236.0;
+
+        let file_row = |icon_bytes: &'static [u8],
+                        label: &'static str,
+                        shortcut: &'static str,
+                        active: bool,
+                        has_sub: bool,
+                        msg: Message|
+         -> Element<'_, Message> {
+            let fg = rgba(if active { p.accent } else { p.ink });
+            let ic_col = rgba(if active { p.accent } else { p.muted_ink });
+            let mut inner = row![
+                icons::icon_svg(icon_bytes, 14.0, ic_col),
+                text(label).size(12.0).color(fg),
+                space::horizontal(),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+            if has_sub {
+                inner = inner.push(icons::icon_svg(icons::CHEVRON_RIGHT_SVG, 13.0, ic_col));
+            } else if !shortcut.is_empty() {
+                inner = inner.push(text(shortcut).size(10.5).color(rgba(p.muted_ink)));
+            }
+            button(inner)
+                .width(Length::Fill)
+                .padding([6, 10])
+                .style(move |_, status| {
+                    if active {
+                        pill_toggle_style(true, status, p)
+                    } else {
+                        menu_row_style(status, p)
+                    }
+                })
+                .on_press(msg)
+                .into()
+        };
+
+        let primary_col = column![
+            file_row(
+                icons::FILE_PLUS_SVG,
+                "New Tab",
+                if is_emacs { "" } else { "Ctrl+T" },
+                false,
+                false,
+                Message::NewTabInPane(focused_pane),
+            ),
+            file_row(
+                icons::FOLDER_OPEN_SVG,
+                "Open…",
+                if is_emacs { "C-x C-f" } else { "Ctrl+O" },
+                false,
+                false,
+                Message::OpenFileDialog,
+            ),
+            file_row(
+                icons::CLOCK_SVG,
+                "Open Recent",
+                "",
+                self.file_menu_sub == FileMenuSubmenu::Recent,
+                true,
+                Message::SetFileMenuSubmenu(FileMenuSubmenu::Recent),
+            ),
+            hairline_h(p.border),
+            file_row(
+                icons::SAVE_SVG,
+                "Save",
+                if is_emacs { "C-x C-s" } else { "Ctrl+S" },
+                false,
+                false,
+                Message::SaveActiveDocument,
+            ),
+            file_row(
+                icons::SAVE_ALL_SVG,
+                "Save As…",
+                if is_emacs { "C-x C-w" } else { "Ctrl+Shift+S" },
+                false,
+                false,
+                Message::SaveAsActiveDocument,
+            ),
+            hairline_h(p.border),
+            file_row(
+                icons::EXPORT_SVG,
+                "Export As",
+                "",
+                self.file_menu_sub == FileMenuSubmenu::Export,
+                true,
+                Message::SetFileMenuSubmenu(FileMenuSubmenu::Export),
+            ),
+        ]
+        .spacing(2);
+
+        let primary_card = opaque(
+            container(primary_col)
+                .width(Length::Fixed(menu_w))
+                .padding(6)
+                .style(move |_| elevated_popover_style(p)),
+        );
+
+        let backdrop = mouse_area(
+            container(space::horizontal())
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .on_press(Message::CloseFileMenu);
+
+        let menu_cluster: Element<'_, Message> = match self.file_menu_sub {
+            FileMenuSubmenu::None => primary_card,
+            FileMenuSubmenu::Recent => {
+                let mut sub_col = column![].spacing(2);
+                if self.recent_files.is_empty() {
+                    sub_col = sub_col.push(
+                        container(
+                            text("No recent files yet")
+                                .size(11.5)
+                                .color(rgba(p.muted_ink)),
+                        )
+                        .padding([8, 10]),
+                    );
+                } else {
+                    for path in &self.recent_files {
+                        let name = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("Document")
+                            .to_owned();
+                        let parent = path
+                            .parent()
+                            .and_then(|dir| dir.to_str())
+                            .map(|s| truncate(s, 36))
+                            .unwrap_or_default();
+                        let item = button(
+                            column![
+                                text(truncate(&name, 30)).size(12.0).color(rgba(p.ink)),
+                                text(parent).size(10.0).color(rgba(p.muted_ink)),
+                            ]
+                            .spacing(1),
+                        )
+                        .width(Length::Fill)
+                        .padding([5, 10])
+                        .style(move |_, status| menu_row_style(status, p))
+                        .on_press(Message::OpenRecentFile(path.clone()));
+                        sub_col = sub_col.push(item);
+                    }
+                    sub_col = sub_col.push(hairline_h(p.border)).push(
+                        button(
+                            row![
+                                icons::icon_svg(icons::TRASH_SVG, 13.0, rgba(p.muted_ink)),
+                                text("Clear Recent").size(11.5).color(rgba(p.muted_ink)),
+                            ]
+                            .spacing(7)
+                            .align_y(Alignment::Center),
+                        )
+                        .width(Length::Fill)
+                        .padding([6, 10])
+                        .style(move |_, status| menu_row_style(status, p))
+                        .on_press(Message::ClearRecentFiles),
+                    );
+                }
+                let sub_card = opaque(
+                    container(sub_col)
+                        .width(Length::Fixed(256.0))
+                        .padding(6)
+                        .style(move |_| elevated_popover_style(p)),
+                );
+                row![
+                    primary_card,
+                    container(sub_card).padding(Padding {
+                        top: 56.0,
+                        right: 0.0,
+                        bottom: 0.0,
+                        left: 0.0,
+                    }),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Start)
+                .into()
+            }
+            FileMenuSubmenu::Export => {
+                let export_row = |label: &'static str, ext: &'static str, msg: Message| {
+                    button(
+                        row![
+                            icons::icon_svg(icons::FILE_TEXT_SVG, 13.5, rgba(p.muted_ink)),
+                            text(label).size(12.0).color(rgba(p.ink)),
+                            space::horizontal(),
+                            text(ext).size(10.5).color(rgba(p.muted_ink)),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    )
+                    .width(Length::Fill)
+                    .padding([6, 10])
+                    .style(move |_, status| menu_row_style(status, p))
+                    .on_press(msg)
+                };
+                let sub_col = column![
+                    export_row("Markdown", ".md", Message::ExportMarkdown),
+                    export_row("BibTeX", ".bib", Message::ExportBibtex),
+                    export_row("CSL-JSON", ".json", Message::ExportCslJson),
+                    export_row("Hayagriva YAML", ".yaml", Message::ExportHayagrivaYaml),
+                    export_row("HTML Essay", ".html", Message::ExportHtml),
+                ]
+                .spacing(2);
+                let sub_card = opaque(
+                    container(sub_col)
+                        .width(Length::Fixed(214.0))
+                        .padding(6)
+                        .style(move |_| elevated_popover_style(p)),
+                );
+                row![
+                    primary_card,
+                    container(sub_card).padding(Padding {
+                        top: 158.0,
+                        right: 0.0,
+                        bottom: 0.0,
+                        left: 0.0,
+                    }),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Start)
+                .into()
+            }
+        };
+
+        stack![backdrop, pin(menu_cluster).x(menu_x).y(menu_y)].into()
+    }
+
     fn view_settings_popover(&self) -> Element<'_, Message> {
         let p = self.theme.palette();
         let snap = self.search_index.load();
-        let archive_total = snap.len();
         let bm_count = snap.bookmarks_count();
         let hist_count = snap.history_count();
         let styles = CitationStyle::all().map(StyleChoice);
-        let placements = [
-            PlacementChoice(BibliographyPlacement::Bibliography),
-            PlacementChoice(BibliographyPlacement::Footnote),
+        let fonts = ArticleFont::all().map(FontChoice);
+        let raster_modes = [
+            RasterChoice(RasterMode::Grayscale),
+            RasterChoice(RasterMode::LcdSubpixel),
+        ];
+        let focus_modes = [
+            FocusDimmingChoice(FocusDimmingMode::Off),
+            FocusDimmingChoice(FocusDimmingMode::Paragraph),
+            FocusDimmingChoice(FocusDimmingMode::Sentence),
         ];
 
-        let font_btn = |font: ArticleFont, label: &'static str| {
-            let active = self.typo.article_font == font;
-            segment_btn(
-                label,
-                active,
-                Message::SelectArticleFont(FontChoice(font)),
-                p,
-            )
-        };
-
-        let theme_swatch = |theme: PaperTheme, label: &'static str| {
-            let active = self.theme == theme;
-            let tp = theme.palette();
+        let nav_item = |tab: SettingsTab, icon_bytes: &'static [u8], label: &'static str| {
+            let active = self.settings_tab == tab;
+            let icon_col = rgba(if active { p.accent } else { p.muted_ink });
+            let text_col = rgba(if active { p.accent } else { p.ink });
             button(
                 row![
-                    container(
-                        space::horizontal()
-                            .width(Length::Fixed(10.0))
-                            .height(Length::Fixed(10.0)),
-                    )
-                    .style(move |_| container::Style {
-                        background: Some(Background::Color(rgba(tp.paper))),
-                        border: Border {
-                            color: rgba(tp.ink),
-                            width: 1.0,
-                            radius: 5.0.into(),
-                        },
-                        ..container::Style::default()
-                    }),
-                    text(label)
-                        .size(11.5)
-                        .color(rgba(if active { p.accent } else { p.ink })),
+                    icons::icon_svg(icon_bytes, 15.0, icon_col),
+                    text(label).size(12.5).color(text_col),
                 ]
-                .spacing(6)
+                .spacing(9)
                 .align_y(Alignment::Center),
             )
-            .padding([6, 10])
             .width(Length::Fill)
-            .style(move |_, status| pill_toggle_style(active, status, p))
-            .on_press(Message::SelectTheme(ThemeChoice(theme)))
+            .padding([8, 10])
+            .style(move |_, status| settings_nav_style(active, status, p))
+            .on_press(Message::SelectSettingsTab(tab))
         };
 
-        let history_label = format!("History ({archive_total})");
+        let sidebar_header = container(text("Settings").size(14.5).color(rgba(p.ink)))
+            .height(Length::Fixed(48.0))
+            .width(Length::Fill)
+            .padding(Padding {
+                top: 0.0,
+                right: 16.0,
+                bottom: 0.0,
+                left: 16.0,
+            })
+            .align_y(Alignment::Center);
 
-        let sync_section: Element<'_, Message> = if let Some(ref creds) = self.sync_creds {
-            let acct = creds
-                .email
-                .as_deref()
-                .unwrap_or("Mozilla Account connected");
-            let sync_btn_label = if self.cloud_sync_in_flight {
-                "Syncing…"
-            } else {
-                "Sync Now"
-            };
-            column![
-                row![
-                    text(format!("{acct} · {bm_count} bookmarks · {hist_count} history"))
-                        .size(11.5)
-                        .color(rgba(p.ink)),
-                    space::horizontal(),
-                    quiet_btn(sync_btn_label, self.cloud_sync_in_flight, Message::TriggerCloudSync, p),
-                    quiet_btn("Disconnect", false, Message::DisconnectFirefoxSync, p),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center),
-            ]
-            .spacing(6)
-            .into()
-        } else if self.pending_fxa.is_some() {
-            column![
-                text("Sign in via your browser, then paste the redirect URL or code:")
-                    .size(11.0)
-                    .color(rgba(p.muted_ink)),
-                row![
-                    text_input(
-                        "https://accounts.firefox.com/oauth/success/...?code=...",
-                        &self.fxa_redirect_input,
-                    )
-                    .id(Id::new("fxa-redirect-input"))
-                    .on_input(Message::FxaRedirectInputChanged)
-                    .on_submit(Message::CompleteFirefoxSyncSignIn)
-                    .size(11.5)
-                    .padding([6, 8])
-                    .style(move |_, status| text_input_style(status, p)),
-                    action_btn("Connect", Message::CompleteFirefoxSyncSignIn, p),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center),
-                row![
-                    quiet_btn("Copy Sign-In URL", false, Message::CopyFirefoxAuthUrl, p),
-                    quiet_btn("Cancel", false, Message::CancelFirefoxSyncSignIn, p),
-                ]
-                .spacing(6),
-            ]
-            .spacing(6)
-            .into()
-        } else {
-            row![
-                text(format!(
-                    "Archive: {bm_count} bookmarks · {hist_count} history"
-                ))
-                .size(11.5)
-                .color(rgba(p.muted_ink)),
-                space::horizontal(),
-                action_btn(
-                    "Sign in with Firefox Sync",
-                    Message::StartFirefoxSyncSignIn,
-                    p,
-                ),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center)
-            .into()
-        };
-
-        let panel_body = column![
-            row![
-                text("Settings").size(15.0).color(rgba(p.ink)),
-                space::horizontal(),
-                quiet_btn("Close", false, Message::CloseSettings, p),
-            ]
-            .align_y(Alignment::Center),
-            hairline_h(p.border),
-            text("File and export").size(11.0).color(rgba(p.muted_ink)),
-            row![
-                action_btn("Open…", Message::OpenFileDialog, p),
-                action_btn("Save", Message::SaveActiveDocument, p),
-                space::horizontal(),
-                quiet_btn("Markdown", false, Message::ExportMarkdown, p),
-                quiet_btn("BibTeX", false, Message::ExportBibtex, p),
-                quiet_btn("CSL-JSON", false, Message::ExportCslJson, p),
-                quiet_btn("YAML", false, Message::ExportHayagrivaYaml, p),
-                quiet_btn("HTML", false, Message::ExportHtml, p),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-            text("Panels").size(11.0).color(rgba(p.muted_ink)),
-            row![
-                segment_btn(
-                    "Citations",
-                    self.active_drawer == Some(RightDrawer::DocumentCitations),
-                    Message::ToggleDrawer(RightDrawer::DocumentCitations),
-                    p,
-                ),
-                segment_btn_owned(
-                    history_label,
-                    self.active_drawer == Some(RightDrawer::AllBookmarks),
-                    Message::ToggleDrawer(RightDrawer::AllBookmarks),
-                    p,
-                ),
-                segment_btn(
-                    "Outline",
-                    self.active_drawer == Some(RightDrawer::HeadingOutline),
-                    Message::ToggleDrawer(RightDrawer::HeadingOutline),
-                    p,
-                ),
-                segment_btn(
-                    "Spelling",
-                    self.active_drawer == Some(RightDrawer::Spelling),
-                    Message::ToggleDrawer(RightDrawer::Spelling),
-                    p,
-                ),
-            ]
-            .spacing(6),
-            hairline_h(p.border),
-            text("Firefox Sync archive").size(11.0).color(rgba(p.muted_ink)),
-            sync_section,
-            hairline_h(p.border),
-            text("Typography").size(11.0).color(rgba(p.muted_ink)),
-            row![
-                font_btn(ArticleFont::IaWriterQuattro, "Quattro"),
-                font_btn(ArticleFont::IaWriterDuospace, "Duospace"),
-                font_btn(ArticleFont::IaWriterMono, "Mono"),
-                font_btn(ArticleFont::StixTwoText, "STIX Two"),
-            ]
-            .spacing(6),
-            row![
-                theme_swatch(PaperTheme::PaperLight, "Paper"),
-                theme_swatch(PaperTheme::WarmSepia, "Sepia"),
-                theme_swatch(PaperTheme::DarkInk, "Dark"),
-            ]
-            .spacing(6),
-            row![
-                row![
-                    text("Size").size(11.5).color(rgba(p.muted_ink)),
-                    space::horizontal(),
-                    quiet_btn("−", false, Message::StepFontSize(-1.0), p),
-                    text(format!("{:.0} pt", self.typo.font_size_px))
-                        .size(12.0)
-                        .color(rgba(p.ink)),
-                    quiet_btn("+", false, Message::StepFontSize(1.0), p),
-                ]
-                .spacing(4)
-                .width(Length::Fill)
-                .align_y(Alignment::Center),
-                space::horizontal().width(Length::Fixed(18.0)),
-                row![
-                    text("Width").size(11.5).color(rgba(p.muted_ink)),
-                    space::horizontal(),
-                    quiet_btn("−", false, Message::StepMeasure(-40.0), p),
-                    text(format!("{:.0} px", self.typo.measure_px))
-                        .size(12.0)
-                        .color(rgba(p.ink)),
-                    quiet_btn("+", false, Message::StepMeasure(40.0), p),
-                ]
-                .spacing(4)
-                .width(Length::Fill)
-                .align_y(Alignment::Center),
-            ]
-            .align_y(Alignment::Center),
-            row![
-                segment_btn(
-                    "Justified",
-                    self.typo.alignment == AlignmentMode::Justified,
-                    Message::SetAlignment(AlignmentMode::Justified),
-                    p,
-                ),
-                segment_btn(
-                    "Ragged",
-                    self.typo.alignment == AlignmentMode::RaggedRight,
-                    Message::SetAlignment(AlignmentMode::RaggedRight),
-                    p,
-                ),
-                segment_btn(
-                    match self.raster_mode {
-                        RasterMode::Grayscale => "Raster: Grayscale",
-                        RasterMode::LcdSubpixel => "Raster: LCD RGB",
-                    },
-                    self.raster_mode == RasterMode::LcdSubpixel,
-                    Message::ToggleRasterMode,
-                    p,
-                ),
-            ]
-            .spacing(6),
-            hairline_h(p.border),
-            text("Writing and citations").size(11.0).color(rgba(p.muted_ink)),
-            row![
-                segment_btn(
-                    match self.focus_dimming {
-                        FocusDimmingMode::Off => "Focus: Off",
-                        FocusDimmingMode::Paragraph => "Focus: Paragraph",
-                        FocusDimmingMode::Sentence => "Focus: Sentence",
-                    },
-                    self.focus_dimming != FocusDimmingMode::Off,
-                    Message::CycleFocusDimming,
-                    p,
-                ),
-                segment_btn(
-                    "Typewriter",
-                    self.typewriter_scroll,
-                    Message::ToggleTypewriter,
-                    p,
-                ),
-                segment_btn(
-                    match self.keymap_mode {
-                        KeymapMode::Emacs => "Keys: Emacs",
-                        KeymapMode::Cua => "Keys: CUA",
-                    },
-                    self.keymap_mode == KeymapMode::Cua,
-                    Message::ToggleKeymap,
-                    p,
-                ),
-                segment_btn(
-                    if self.spellcheck_enabled {
-                        "Spell: On"
-                    } else {
-                        "Spell: Off"
-                    },
-                    self.spellcheck_enabled,
-                    Message::ToggleSpellcheck,
-                    p,
-                ),
-            ]
-            .spacing(6),
-            row![
-                pick_list(
-                    styles,
-                    Some(StyleChoice(self.citation_style)),
-                    Message::SelectCitationStyle,
-                )
-                .width(Length::Fill)
-                .text_size(12.0)
-                .padding([6, 10])
-                .style(move |_, status| pick_list_style(status, p))
-                .menu_style(move |_| pick_list_menu_style(p)),
-                pick_list(
-                    placements,
-                    Some(PlacementChoice(self.placement)),
-                    Message::SelectPlacement,
-                )
-                .width(Length::Fill)
-                .text_size(12.0)
-                .padding([6, 10])
-                .style(move |_, status| pick_list_style(status, p))
-                .menu_style(move |_| pick_list_menu_style(p)),
-            ]
-            .spacing(8),
+        let sidebar_nav = column![
+            nav_item(SettingsTab::Typography, icons::TYPE_FACE_SVG, "Typography"),
+            nav_item(SettingsTab::Writing, icons::PEN_LINE_SVG, "Writing"),
+            nav_item(SettingsTab::Citations, icons::BOOK_OPEN_SVG, "Citations"),
+            nav_item(SettingsTab::FirefoxSync, icons::FIREFOX_SVG, "Firefox Sync"),
         ]
-        .spacing(10);
+        .spacing(4)
+        .padding([10, 10]);
 
-        let card = container(panel_body)
-            .width(Length::Fixed(520.0))
-            .padding(20)
-            .style(move |_| elevated_popover_style(p));
+        let sidebar = container(column![sidebar_header, hairline_h(p.border), sidebar_nav])
+            .width(Length::Fixed(190.0))
+            .height(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(rgba(p.chrome_bg))),
+                border: Border {
+                    radius: iced::border::Radius {
+                        top_left: 9.0,
+                        top_right: 0.0,
+                        bottom_right: 0.0,
+                        bottom_left: 9.0,
+                    },
+                    ..Border::default()
+                },
+                ..container::Style::default()
+            });
+
+        let page_title = match self.settings_tab {
+            SettingsTab::Typography => "Typography",
+            SettingsTab::Writing => "Writing",
+            SettingsTab::Citations => "Citations",
+            SettingsTab::FirefoxSync => "Firefox Sync",
+        };
+
+        let content_header = container(
+            row![
+                text(page_title).size(14.5).color(rgba(p.ink)),
+                space::horizontal(),
+                icon_chrome_btn(icons::CLOSE_SVG, 15.0, false, Message::CloseSettings, p),
+            ]
+            .align_y(Alignment::Center),
+        )
+        .height(Length::Fixed(48.0))
+        .width(Length::Fill)
+        .padding(Padding {
+            top: 0.0,
+            right: 14.0,
+            bottom: 0.0,
+            left: 20.0,
+        })
+        .align_y(Alignment::Center);
+
+        let page_body: Element<'_, Message> = match self.settings_tab {
+            SettingsTab::Typography => {
+                let font_picker = row![
+                    text("Font family").size(12.0).color(rgba(p.ink)),
+                    space::horizontal(),
+                    pick_list(
+                        fonts,
+                        Some(FontChoice(self.typo.article_font)),
+                        Message::SelectArticleFont,
+                    )
+                    .width(Length::Fixed(236.0))
+                    .text_size(12.0)
+                    .padding([6, 10])
+                    .style(move |_, status| pick_list_style(status, p))
+                    .menu_style(move |_| pick_list_menu_style(p)),
+                ]
+                .align_y(Alignment::Center);
+
+                let preview_caption = format!(
+                    "{} · {:.0} pt · {:.2}× leading · {:.0} px · {}",
+                    self.typo.article_font.display_name(),
+                    self.typo.font_size_px,
+                    self.typo.line_height_mult,
+                    self.typo.measure_px,
+                    match self.typo.alignment {
+                        AlignmentMode::Justified => "Justified",
+                        AlignmentMode::RaggedRight => "Ragged right",
+                    },
+                );
+
+                let preview_content: Element<'_, Message> =
+                    if let Some((_, ref handle)) = self.font_preview_cache {
+                        image(handle.clone())
+                            .width(Length::Fill)
+                            .height(Length::Fixed(142.0))
+                            .content_fit(iced::ContentFit::Contain)
+                            .into()
+                    } else {
+                        container(
+                            text("Print Typography preview")
+                                .size(13.0)
+                                .color(rgba(p.muted_ink)),
+                        )
+                        .height(Length::Fixed(142.0))
+                        .center_x(Length::Fill)
+                        .center_y(Length::Fill)
+                        .into()
+                    };
+
+                let preview_card = container(
+                    column![
+                        container(preview_content)
+                            .width(Length::Fill)
+                            .clip(true),
+                        hairline_h(p.border),
+                        container(
+                            text(preview_caption)
+                                .size(10.5)
+                                .color(rgba(p.muted_ink)),
+                        )
+                        .padding([5, 12])
+                        .width(Length::Fill)
+                        .style(move |_| flat_surface(p.chrome_bg)),
+                    ],
+                )
+                .width(Length::Fill)
+                .padding(1)
+                .clip(true)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(rgba(p.paper))),
+                    border: Border {
+                        color: rgba(p.border),
+                        width: 1.0,
+                        radius: 8.0.into(),
+                    },
+                    ..container::Style::default()
+                });
+
+                let theme_radios = column![
+                    text("Theme").size(11.0).color(rgba(p.muted_ink)),
+                    row![
+                        radio(
+                            "Paper Light",
+                            PaperTheme::PaperLight,
+                            Some(self.theme),
+                            |t| Message::SelectTheme(ThemeChoice(t)),
+                        )
+                        .size(15.0)
+                        .spacing(7)
+                        .text_size(12.0)
+                        .style(move |_, status| radio_style(status, p)),
+                        radio(
+                            "Warm Sepia",
+                            PaperTheme::WarmSepia,
+                            Some(self.theme),
+                            |t| Message::SelectTheme(ThemeChoice(t)),
+                        )
+                        .size(15.0)
+                        .spacing(7)
+                        .text_size(12.0)
+                        .style(move |_, status| radio_style(status, p)),
+                        radio(
+                            "Dark Ink",
+                            PaperTheme::DarkInk,
+                            Some(self.theme),
+                            |t| Message::SelectTheme(ThemeChoice(t)),
+                        )
+                        .size(15.0)
+                        .spacing(7)
+                        .text_size(12.0)
+                        .style(move |_, status| radio_style(status, p)),
+                    ]
+                    .spacing(22)
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(6);
+
+                let stepper = |label: &'static str,
+                               value: String,
+                               dec: Message,
+                               inc: Message|
+                 -> Element<'_, Message> {
+                    column![
+                        text(label).size(11.0).color(rgba(p.muted_ink)),
+                        row![
+                            icon_chrome_btn(icons::MINUS_SVG, 13.0, false, dec, p),
+                            text(value)
+                                .size(12.0)
+                                .color(rgba(p.ink))
+                                .width(Length::Fill)
+                                .align_x(Alignment::Center),
+                            icon_chrome_btn(icons::PLUS_SVG, 13.0, false, inc, p),
+                        ]
+                        .spacing(4)
+                        .align_y(Alignment::Center),
+                    ]
+                    .spacing(4)
+                    .width(Length::Fill)
+                    .into()
+                };
+
+                let alignment_and_raster = row![
+                    column![
+                        text("Alignment").size(11.0).color(rgba(p.muted_ink)),
+                        row![
+                            radio(
+                                "Justified",
+                                AlignmentMode::Justified,
+                                Some(self.typo.alignment),
+                                Message::SetAlignment,
+                            )
+                            .size(15.0)
+                            .spacing(7)
+                            .text_size(12.0)
+                            .style(move |_, status| radio_style(status, p)),
+                            radio(
+                                "Ragged right",
+                                AlignmentMode::RaggedRight,
+                                Some(self.typo.alignment),
+                                Message::SetAlignment,
+                            )
+                            .size(15.0)
+                            .spacing(7)
+                            .text_size(12.0)
+                            .style(move |_, status| radio_style(status, p)),
+                        ]
+                        .spacing(16)
+                        .align_y(Alignment::Center),
+                    ]
+                    .spacing(8)
+                    .width(Length::Fill),
+                    column![
+                        text("Rasterization").size(11.0).color(rgba(p.muted_ink)),
+                        pick_list(
+                            raster_modes,
+                            Some(RasterChoice(self.raster_mode)),
+                            Message::SetRasterMode,
+                        )
+                        .width(Length::Fixed(180.0))
+                        .text_size(12.0)
+                        .padding([5, 9])
+                        .style(move |_, status| pick_list_style(status, p))
+                        .menu_style(move |_| pick_list_menu_style(p)),
+                    ]
+                    .spacing(5),
+                ]
+                .spacing(16)
+                .align_y(Alignment::Start);
+
+                let opentype_checks = column![
+                    text("OpenType features").size(11.0).color(rgba(p.muted_ink)),
+                    row![
+                        checkbox(self.typo.enable_ligatures)
+                            .label("Ligatures")
+                            .on_toggle(Message::SetLigatures)
+                            .size(15.0)
+                            .spacing(7)
+                            .text_size(12.0)
+                            .style(move |_, status| checkbox_style(status, p)),
+                        checkbox(self.typo.enable_hyphenation)
+                            .label("Hyphenation")
+                            .on_toggle(Message::SetHyphenation)
+                            .size(15.0)
+                            .spacing(7)
+                            .text_size(12.0)
+                            .style(move |_, status| checkbox_style(status, p)),
+                        checkbox(self.typo.enable_hanging_punctuation)
+                            .label("Hanging punctuation")
+                            .on_toggle(Message::SetHangingPunctuation)
+                            .size(15.0)
+                            .spacing(7)
+                            .text_size(12.0)
+                            .style(move |_, status| checkbox_style(status, p)),
+                    ]
+                    .spacing(18)
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(7);
+
+                column![
+                    font_picker,
+                    preview_card,
+                    theme_radios,
+                    row![
+                        stepper(
+                            "Font size",
+                            format!("{:.0} pt", self.typo.font_size_px),
+                            Message::StepFontSize(-1.0),
+                            Message::StepFontSize(1.0),
+                        ),
+                        stepper(
+                            "Line height",
+                            format!("{:.2}×", self.typo.line_height_mult),
+                            Message::StepLineHeight(-0.05),
+                            Message::StepLineHeight(0.05),
+                        ),
+                        stepper(
+                            "Column width",
+                            format!("{:.0} px", self.typo.measure_px),
+                            Message::StepMeasure(-40.0),
+                            Message::StepMeasure(40.0),
+                        ),
+                    ]
+                    .spacing(12),
+                    alignment_and_raster,
+                    opentype_checks,
+                ]
+                .spacing(13)
+                .into()
+            }
+
+            SettingsTab::Writing => {
+                let custom_words = self.personal_dict.words().len();
+                let dict_note = if custom_words == 1 {
+                    "1 custom word saved in dictionary.txt · F7 / Shift+F7 steps issues · Tab accepts inline suggestions".to_owned()
+                } else {
+                    format!(
+                        "{custom_words} custom words saved in dictionary.txt · F7 / Shift+F7 steps issues · Tab accepts inline suggestions"
+                    )
+                };
+
+                column![
+                    column![
+                        text("Focus").size(11.0).color(rgba(p.muted_ink)),
+                        row![
+                            text("Focus dimming").size(12.0).color(rgba(p.ink)),
+                            space::horizontal(),
+                            pick_list(
+                                focus_modes,
+                                Some(FocusDimmingChoice(self.focus_dimming)),
+                                Message::SetFocusDimming,
+                            )
+                            .width(Length::Fixed(180.0))
+                            .text_size(12.0)
+                            .padding([6, 10])
+                            .style(move |_, status| pick_list_style(status, p))
+                            .menu_style(move |_| pick_list_menu_style(p)),
+                        ]
+                        .align_y(Alignment::Center),
+                        checkbox(self.typewriter_scroll)
+                            .label("Typewriter scroll (keep active line centered)")
+                            .on_toggle(Message::SetTypewriter)
+                            .size(15.0)
+                            .spacing(8)
+                            .text_size(12.0)
+                            .style(move |_, status| checkbox_style(status, p)),
+                    ]
+                    .spacing(10),
+                    hairline_h(p.border),
+                    column![
+                        text("Keybindings").size(11.0).color(rgba(p.muted_ink)),
+                        column![
+                            radio(
+                                "Hybrid CUA",
+                                KeymapMode::Cua,
+                                Some(self.keymap_mode),
+                                Message::SetKeymap,
+                            )
+                            .size(15.0)
+                            .spacing(8)
+                            .text_size(12.5)
+                            .style(move |_, status| radio_style(status, p)),
+                            container(
+                                text("Ctrl+C/X/V/Z/Y clipboard and undo, Ctrl+Shift+A select all, Ctrl+Shift+F find, plus Emacs Ctrl+A/E/F/B/P/N/K/D.")
+                                    .size(11.0)
+                                    .color(rgba(p.muted_ink)),
+                            )
+                            .padding(Padding {
+                                top: 0.0,
+                                right: 0.0,
+                                bottom: 0.0,
+                                left: 23.0,
+                            }),
+                        ]
+                        .spacing(3),
+                        column![
+                            radio(
+                                "Emacs",
+                                KeymapMode::Emacs,
+                                Some(self.keymap_mode),
+                                Message::SetKeymap,
+                            )
+                            .size(15.0)
+                            .spacing(8)
+                            .text_size(12.5)
+                            .style(move |_, status| radio_style(status, p)),
+                            container(
+                                text("Full Emacs bindings: C-x/C-c chords, kill ring C-k/C-w/M-w/C-y/M-y, and lossless C-/ undo.")
+                                    .size(11.0)
+                                    .color(rgba(p.muted_ink)),
+                            )
+                            .padding(Padding {
+                                top: 0.0,
+                                right: 0.0,
+                                bottom: 0.0,
+                                left: 23.0,
+                            }),
+                        ]
+                        .spacing(3),
+                    ]
+                    .spacing(10),
+                    hairline_h(p.border),
+                    column![
+                        text("Spellcheck").size(11.0).color(rgba(p.muted_ink)),
+                        checkbox(self.spellcheck_enabled)
+                            .label("Enable live spellcheck and inline suggestions")
+                            .on_toggle(Message::SetSpellcheck)
+                            .size(15.0)
+                            .spacing(8)
+                            .text_size(12.0)
+                            .style(move |_, status| checkbox_style(status, p)),
+                        container(text(dict_note).size(11.0).color(rgba(p.muted_ink))).padding(
+                            Padding {
+                                top: 0.0,
+                                right: 0.0,
+                                bottom: 0.0,
+                                left: 23.0,
+                            },
+                        ),
+                    ]
+                    .spacing(7),
+                ]
+                .spacing(16)
+                .into()
+            }
+
+            SettingsTab::Citations => column![
+                column![
+                    text("Defaults for new documents")
+                        .size(12.5)
+                        .color(rgba(p.ink)),
+                    text("New documents and files without their own override inherit these settings. Change the current document in the right Citations panel.")
+                        .size(11.5)
+                        .color(rgba(p.muted_ink)),
+                ]
+                .spacing(4),
+                hairline_h(p.border),
+                row![
+                    text("Default style").size(12.0).color(rgba(p.ink)),
+                    space::horizontal(),
+                    pick_list(
+                        styles,
+                        Some(StyleChoice(self.citation_style)),
+                        Message::SelectDefaultCitationStyle,
+                    )
+                    .width(Length::Fixed(300.0))
+                    .text_size(12.0)
+                    .padding([6, 10])
+                    .style(move |_, status| pick_list_style(status, p))
+                    .menu_style(move |_| pick_list_menu_style(p)),
+                ]
+                .align_y(Alignment::Center),
+                column![
+                    text("Default placement")
+                        .size(11.0)
+                        .color(rgba(p.muted_ink)),
+                    radio(
+                        BibliographyPlacement::Bibliography.display_name(),
+                        BibliographyPlacement::Bibliography,
+                        Some(self.placement),
+                        Message::SelectDefaultPlacement,
+                    )
+                    .size(15.0)
+                    .spacing(8)
+                    .text_size(12.0)
+                    .style(move |_, status| radio_style(status, p)),
+                    radio(
+                        BibliographyPlacement::Footnote.display_name(),
+                        BibliographyPlacement::Footnote,
+                        Some(self.placement),
+                        Message::SelectDefaultPlacement,
+                    )
+                    .size(15.0)
+                    .spacing(8)
+                    .text_size(12.0)
+                    .style(move |_, status| radio_style(status, p)),
+                ]
+                .spacing(9),
+            ]
+            .spacing(16)
+            .into(),
+
+            SettingsTab::FirefoxSync => {
+                let sync_section: Element<'_, Message> = if let Some(ref creds) = self.sync_creds {
+                    let acct = creds
+                        .email
+                        .as_deref()
+                        .unwrap_or("Mozilla Account connected");
+                    let sync_btn_label = if self.cloud_sync_in_flight {
+                        "Syncing…"
+                    } else {
+                        "Sync Now"
+                    };
+                    column![
+                        text(acct).size(12.5).color(rgba(p.ink)),
+                        text(format!("{bm_count} bookmarks · {hist_count} history entries"))
+                            .size(11.5)
+                            .color(rgba(p.muted_ink)),
+                        row![
+                            action_btn(sync_btn_label, Message::TriggerCloudSync, p),
+                            quiet_btn("Disconnect", false, Message::DisconnectFirefoxSync, p),
+                        ]
+                        .spacing(6),
+                    ]
+                    .spacing(8)
+                    .into()
+                } else if self.pending_fxa.is_some() {
+                    column![
+                        text("Sign in via your browser, then paste the redirect URL or code:")
+                            .size(11.5)
+                            .color(rgba(p.muted_ink)),
+                        row![
+                            text_input(
+                                "https://accounts.firefox.com/oauth/success/...?code=...",
+                                &self.fxa_redirect_input,
+                            )
+                            .id(Id::new("fxa-redirect-input"))
+                            .on_input(Message::FxaRedirectInputChanged)
+                            .on_submit(Message::CompleteFirefoxSyncSignIn)
+                            .size(11.5)
+                            .padding([6, 8])
+                            .style(move |_, status| text_input_style(status, p)),
+                            action_btn("Connect", Message::CompleteFirefoxSyncSignIn, p),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                        row![
+                            quiet_btn("Copy Sign-In URL", false, Message::CopyFirefoxAuthUrl, p),
+                            quiet_btn("Cancel", false, Message::CancelFirefoxSyncSignIn, p),
+                        ]
+                        .spacing(6),
+                    ]
+                    .spacing(8)
+                    .into()
+                } else {
+                    let sign_in_btn = button(
+                        row![
+                            icons::icon_svg(icons::FIREFOX_SVG, 14.0, rgba(p.accent)),
+                            text("Sign in with Firefox Sync")
+                                .size(11.5)
+                                .color(rgba(p.ink)),
+                        ]
+                        .spacing(7)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([6, 12])
+                    .style(move |_, status| pill_toggle_style(false, status, p))
+                    .on_press(Message::StartFirefoxSyncSignIn);
+
+                    row![
+                        column![
+                            text("Local browser archive").size(12.5).color(rgba(p.ink)),
+                            text(format!("{bm_count} bookmarks · {hist_count} history entries"))
+                                .size(11.0)
+                                .color(rgba(p.muted_ink)),
+                        ]
+                        .spacing(3),
+                        space::horizontal(),
+                        sign_in_btn,
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center)
+                    .into()
+                };
+
+                column![
+                    row![
+                        icons::icon_svg(icons::FIREFOX_SVG, 26.0, rgba(p.accent)),
+                        column![
+                            text("Firefox Sync").size(13.0).color(rgba(p.ink)),
+                            text("Sync Firefox bookmarks and browsing history into Folio's citation Library.")
+                                .size(11.5)
+                                .color(rgba(p.muted_ink)),
+                        ]
+                        .spacing(2),
+                    ]
+                    .spacing(12)
+                    .align_y(Alignment::Center),
+                    container(sync_section)
+                        .width(Length::Fill)
+                        .padding(14)
+                        .style(move |_| container::Style {
+                            background: Some(Background::Color(rgba(p.chrome_bg))),
+                            border: Border {
+                                color: rgba(p.border),
+                                width: 1.0,
+                                radius: 8.0.into(),
+                            },
+                            ..container::Style::default()
+                        }),
+                ]
+                .spacing(14)
+                .into()
+            }
+        };
+
+        let right_pane = column![
+            content_header,
+            hairline_h(p.border),
+            container(page_body)
+                .padding([16, 20])
+                .width(Length::Fill)
+                .height(Length::Fill),
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+        let card = container(
+            row![sidebar, hairline_v(p.border), right_pane]
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .width(Length::Fixed(740.0))
+        .height(Length::Fixed(560.0))
+        .padding(1)
+        .style(move |_| elevated_popover_style(p));
 
         let backdrop = mouse_area(
             container(space::horizontal())
@@ -4784,135 +6323,49 @@ impl FolioApp {
         let is_focused = self.workspace.focused_pane == pane_id;
         let is_dragging = self.dragging_tab.is_some();
 
-        // Quiet tab strip: active tab sits smoothly on the paper tone; inactive tabs stay borderless.
-        let mut tab_row = row![].spacing(4).align_y(Alignment::Center);
-        for (idx, entry) in tabs.iter().enumerate() {
-            let is_active = idx == active_tab;
-            let is_drop_hovered =
-                self.hovered_drop == Some((pane_id, DropZone::TabSlot(idx)));
-            let label = if entry.dirty {
-                format!("{} ·", entry.title)
+        let is_single_pane = self.workspace.is_single_pane();
+        let tab_bar = (!is_single_pane).then(|| {
+            let tail_slot = DropZone::TabSlot(tabs.len());
+            let tail_area: Element<'_, Message> = if is_dragging {
+                mouse_area(space::horizontal())
+                    .on_enter(Message::TabHoverDrop(Some((pane_id, tail_slot))))
+                    .on_release(Message::TabDropOn(pane_id, tail_slot))
+                    .into()
             } else {
-                entry.title.clone()
+                space::horizontal().into()
             };
-
-            let pill_content = row![
-                text(label)
-                    .size(12.0)
-                    .color(rgba(if is_active { p.ink } else { p.muted_ink })),
-                button(text("×").size(11.0).color(rgba(p.muted_ink)))
-                    .padding([0, 3])
-                    .style(move |_, status| menu_row_style(status, p))
-                    .on_press(Message::CloseTab(pane_id, idx)),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center);
-
-            let pill = container(pill_content)
-                .padding([5, 11])
-                .style(move |_| {
-                    let bg = if is_drop_hovered {
-                        rgba(p.selection)
-                    } else if is_active {
-                        rgba(p.paper)
-                    } else {
-                        Color::TRANSPARENT
-                    };
-                    let (border_col, border_w) = if is_drop_hovered {
-                        (rgba(p.accent), 1.5)
-                    } else if is_active && is_focused {
-                        (rgba(p.border), 1.0)
-                    } else {
-                        (Color::TRANSPARENT, 0.0)
-                    };
-                    container::Style {
-                        background: Some(Background::Color(bg)),
-                        border: Border {
-                            color: border_col,
-                            width: border_w,
-                            radius: 6.0.into(),
-                        },
-                        text_color: Some(rgba(if is_active { p.ink } else { p.muted_ink })),
-                        ..container::Style::default()
-                    }
-                });
-
-            let area = if is_dragging {
-                mouse_area(pill)
-                    .on_enter(Message::TabHoverDrop(Some((pane_id, DropZone::TabSlot(idx)))))
-                    .on_exit(Message::TabHoverDrop(None))
-                    .on_release(Message::TabDropOn(pane_id, DropZone::TabSlot(idx)))
-            } else {
-                mouse_area(pill).on_press(Message::TabDragStart(
-                    pane_id,
-                    idx,
-                    entry.title.clone(),
-                ))
-            };
-            tab_row = tab_row.push(area);
-        }
-
-        // Inline `+` button sits cleanly beside the tabs; trailing empty space accepts tab drops.
-        tab_row = tab_row.push(quiet_btn("+", false, Message::NewTabInPane(pane_id), p));
-
-        let tail_slot = DropZone::TabSlot(tabs.len());
-        let tail_area: Element<'_, Message> = if is_dragging {
-            mouse_area(space::horizontal())
-                .on_enter(Message::TabHoverDrop(Some((pane_id, tail_slot))))
-                .on_release(Message::TabDropOn(pane_id, tail_slot))
-                .into()
-        } else {
-            space::horizontal().into()
-        };
-        tab_row = tab_row.push(tail_area);
-
-        // Place the vector gear button at the far right of the top-right pane's tab bar.
-        if self.is_top_right_pane(pane_id) {
-            let gear_color = if self.settings_open {
+            let focus_bar_color = if is_focused {
                 rgba(p.accent)
             } else {
-                rgba(p.muted_ink)
+                Color::TRANSPARENT
             };
-            let gear_icon = svg(svg::Handle::from_memory(GEAR_SVG))
-                .width(Length::Fixed(16.0))
-                .height(Length::Fixed(16.0))
-                .style(move |_, _| svg::Style {
-                    color: Some(gear_color),
+            let focus_strip = container(space::horizontal())
+                .width(Length::Fill)
+                .height(Length::Fixed(2.0))
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(focus_bar_color)),
+                    ..container::Style::default()
                 });
-            let gear_btn = button(gear_icon)
-                .padding([5, 7])
-                .style(move |_, status| {
-                    let bg = if self.settings_open {
-                        Some(Background::Color(rgba(p.selection)))
-                    } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
-                        Some(Background::Color(rgba(p.code_bg)))
-                    } else {
-                        None
-                    };
-                    button::Style {
-                        background: bg,
-                        text_color: gear_color,
-                        border: Border {
-                            radius: 6.0.into(),
-                            ..Border::default()
-                        },
-                        ..button::Style::default()
-                    }
-                })
-                .on_press(Message::ToggleSettings);
-            tab_row = tab_row.push(gear_btn);
-        }
-
-        let tab_bar = container(tab_row)
-            .padding([5, 12])
+            let tab_row = row![
+                self.view_tab_pills(pane_id, tabs, active_tab, is_focused),
+                tail_area,
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center);
+            container(column![
+                focus_strip,
+                container(tab_row).padding([4, 10]).width(Length::Fill),
+            ])
             .width(Length::Fill)
-            .style(move |_| flat_surface(p.chrome_bg));
+            .style(move |_| flat_surface(p.chrome_bg))
+        });
 
         // Document canvas rendered via direct wgpu Primitive.
         let active_entry = tabs.get(active_tab);
         let active_tab_arc = active_entry.and_then(|e| self.tab_models.get(&e.tab_id));
         let drag_for_pane = self.block_drag.as_ref().filter(|d| d.pane_id == pane_id);
         let modal_open = self.settings_open
+            || self.file_menu_open
             || self.kill_ring_picker.is_some()
             || self.insert_picker.is_some()
             || self.block_menu.is_some()
@@ -4983,6 +6436,7 @@ impl FolioApp {
         if !is_dragging
             && self.block_drag.is_none()
             && !self.settings_open
+            && !self.file_menu_open
             && self.kill_ring_picker.is_none()
             && self.context_menu.is_none()
             && self.block_menu.is_none()
@@ -5213,6 +6667,7 @@ impl FolioApp {
         if !is_dragging
             && self.block_drag.is_none()
             && !self.settings_open
+            && !self.file_menu_open
             && self.kill_ring_picker.is_none()
             && self.insert_picker.is_none()
             && self.context_menu.is_none()
@@ -5231,12 +6686,11 @@ impl FolioApp {
         {
             let grip_x = (br.x - 32.0).max(4.0);
             let grip_y = br.grip_y.max(4.0);
-            let grip_icon = svg(svg::Handle::from_memory(GRIP_SVG))
-                .width(Length::Fixed(14.0))
-                .height(Length::Fixed(14.0))
-                .style(move |_, _| svg::Style {
-                    color: Some(rgba(if is_selected { p.accent } else { p.muted_ink })),
-                });
+            let grip_icon = icons::icon_svg(
+                icons::GRIP_SVG,
+                14.0,
+                rgba(if is_selected { p.accent } else { p.muted_ink }),
+            );
             let grip_visual = container(grip_icon)
                 .width(Length::Fixed(22.0))
                 .height(Length::Fixed(24.0))
@@ -5292,7 +6746,11 @@ impl FolioApp {
         }
 
         // Show translucent edge split drop zones over every pane while dragging a tab.
-        if is_dragging {
+        let can_drop_onto_pane = self.dragging_tab.as_ref().is_some_and(|drag| {
+            drag.from_pane != pane_id
+                || self.workspace.tabs_of(drag.from_pane).is_some_and(|t| t.len() > 1)
+        });
+        if can_drop_onto_pane {
             layers = layers.push(self.view_split_drop_overlay(pane_id));
         }
 
@@ -5301,10 +6759,14 @@ impl FolioApp {
             .height(Length::Fill)
             .clip(true);
 
-        column![tab_bar, hairline_h(p.border), clipped_layers]
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+        if let Some(bar) = tab_bar {
+            column![bar, hairline_h(p.border), clipped_layers]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        } else {
+            clipped_layers.into()
+        }
     }
 
     fn view_insert_picker<'a>(&'a self, picker: &'a InsertPickerState) -> Element<'a, Message> {
@@ -5819,55 +7281,126 @@ impl FolioApp {
             .into()
     }
 
-    fn view_drawer(&self, drawer: RightDrawer) -> Element<'_, Message> {
+    fn view_right_inspector(&self, drawer: RightDrawer) -> Element<'_, Message> {
         let p = self.theme.palette();
+        let spell_issue_count = if self.spellcheck_enabled {
+            self.services.spell_cache.doc_issues().len()
+        } else {
+            0
+        };
+
+        let top_header = container(
+            row![
+                icon_chrome_btn(
+                    icons::PANEL_RIGHT_SVG,
+                    16.0,
+                    true,
+                    Message::ToggleRightPanel,
+                    p,
+                ),
+                self.view_titlebar_drag_spacer(),
+                self.view_window_controls(),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .height(Length::Fixed(40.0))
+        .padding(Padding {
+            top: 0.0,
+            right: 10.0,
+            bottom: 0.0,
+            left: 10.0,
+        })
+        .width(Length::Fill)
+        .align_y(Alignment::Center);
+
+        let inspector_tab = |target: RightDrawer,
+                             icon_bytes: &'static [u8],
+                             label: &'static str,
+                             badge_count: usize|
+         -> Element<'_, Message> {
+            let active = drawer == target;
+            let fg = rgba(if active { p.accent } else { p.muted_ink });
+            let mut inner = row![
+                icons::icon_svg(icon_bytes, 13.5, fg),
+                text(label)
+                    .size(11.5)
+                    .wrapping(text::Wrapping::None)
+                    .color(fg),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center);
+            if badge_count > 0 {
+                inner = inner.push(
+                    container(
+                        text(format!("{badge_count}"))
+                            .size(9.5)
+                            .color(Color::WHITE),
+                    )
+                    .padding([1, 5])
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(rgba(p.spell_error))),
+                        border: Border {
+                            radius: 8.0.into(),
+                            ..Border::default()
+                        },
+                        ..container::Style::default()
+                    }),
+                );
+            }
+            button(
+                container(inner)
+                    .width(Length::Fill)
+                    .center_x(Length::Fill),
+            )
+            .width(Length::Fill)
+            .padding([6, 6])
+            .style(move |_, status| pill_toggle_style(active, status, p))
+            .on_press(Message::SelectRightDrawer(target))
+            .into()
+        };
+
         let tabs = row![
-            segment_btn(
+            inspector_tab(
+                RightDrawer::DocumentCitations,
+                icons::BOOK_OPEN_SVG,
                 "Citations",
-                drawer == RightDrawer::DocumentCitations,
-                Message::ToggleDrawer(RightDrawer::DocumentCitations),
-                p,
+                0,
             ),
-            segment_btn(
-                "History",
-                drawer == RightDrawer::AllBookmarks,
-                Message::ToggleDrawer(RightDrawer::AllBookmarks),
-                p,
-            ),
-            segment_btn(
-                "Outline",
-                drawer == RightDrawer::HeadingOutline,
-                Message::ToggleDrawer(RightDrawer::HeadingOutline),
-                p,
-            ),
-            segment_btn(
+            inspector_tab(RightDrawer::AllBookmarks, icons::LIBRARY_SVG, "Library", 0),
+            inspector_tab(
+                RightDrawer::Spelling,
+                icons::SPELL_CHECK_SVG,
                 "Spelling",
-                drawer == RightDrawer::Spelling,
-                Message::ToggleDrawer(RightDrawer::Spelling),
-                p,
+                spell_issue_count,
             ),
-            quiet_btn("×", false, Message::ToggleDrawer(drawer), p),
         ]
-        .spacing(4)
+        .spacing(5)
         .align_y(Alignment::Center);
 
         let body: Element<'_, Message> = match drawer {
             RightDrawer::DocumentCitations => self.view_document_citations_drawer(),
             RightDrawer::AllBookmarks => self.view_all_bookmarks_drawer(),
-            RightDrawer::HeadingOutline => self.view_outline_drawer(),
             RightDrawer::Spelling => self.view_spelling_drawer(),
         };
 
-        column![
-            container(tabs).padding([10, 12]),
-            hairline_h(p.border),
-            container(body)
-                .padding([12, 14])
-                .width(Length::Fill)
-                .height(Length::Fill),
-        ]
-        .width(Length::Fill)
+        container(
+            column![
+                top_header,
+                hairline_h(p.border),
+                container(tabs).padding([8, 10]),
+                hairline_h(p.border),
+                container(body)
+                    .padding([12, 14])
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+            ]
+            .width(Length::Fill)
+            .height(Length::Fill),
+        )
+        .width(Length::Fixed(372.0))
         .height(Length::Fill)
+        .style(move |_| flat_surface(p.chrome_bg))
         .into()
     }
 
@@ -5882,11 +7415,34 @@ impl FolioApp {
             PlacementChoice(BibliographyPlacement::Footnote),
         ];
 
+        let is_custom = doc.has_custom_citation_settings
+            || doc.citation_style != self.citation_style
+            || doc.placement != self.placement;
+        let scope_header: Element<'_, Message> = row![
+            text("This document")
+                .size(11.0)
+                .color(rgba(p.muted_ink)),
+            space::horizontal(),
+            if is_custom {
+                quiet_btn(
+                    "Reset to default",
+                    false,
+                    Message::ResetDocumentCitationsToDefault,
+                    p,
+                )
+            } else {
+                text("Default").size(10.5).color(rgba(p.muted_ink)).into()
+            },
+        ]
+        .align_y(Alignment::Center)
+        .into();
+
         let mut col = column![
+            scope_header,
             pick_list(
                 styles,
-                Some(StyleChoice(self.citation_style)),
-                Message::SelectCitationStyle,
+                Some(StyleChoice(doc.citation_style)),
+                Message::SelectDocumentCitationStyle,
             )
             .width(Length::Fill)
             .text_size(12.0)
@@ -5895,8 +7451,8 @@ impl FolioApp {
             .menu_style(move |_| pick_list_menu_style(p)),
             pick_list(
                 placements,
-                Some(PlacementChoice(self.placement)),
-                Message::SelectPlacement,
+                Some(PlacementChoice(doc.placement)),
+                Message::SelectDocumentPlacement,
             )
             .width(Length::Fill)
             .text_size(12.0)
@@ -6116,15 +7672,20 @@ impl FolioApp {
             return text("No active document").size(12.0).into();
         };
         if doc.headings.is_empty() {
-            return text("No headings in this document.")
-                .size(12.0)
-                .color(rgba(p.muted_ink))
-                .into();
+            return container(
+                text("Add a # heading to navigate your document.")
+                    .size(11.5)
+                    .color(rgba(p.muted_ink)),
+            )
+            .padding([8, 6])
+            .into();
         }
         let mut list = column![].spacing(2);
         for h in doc.headings.iter().take(200) {
-            let indent = (h.level.saturating_sub(1) as f32) * 14.0;
-            let btn = button(text(&h.title).size(12.5).color(rgba(p.ink)))
+            let indent = (h.level.saturating_sub(1) as f32) * 12.0;
+            let font_sz = if h.level == 1 { 12.5 } else { 12.0 };
+            let fg = if h.level == 1 { p.ink } else { p.muted_ink };
+            let btn = button(text(&h.title).size(font_sz).color(rgba(fg)))
                 .width(Length::Fill)
                 .padding(Padding {
                     top: 6.0,
@@ -6377,24 +7938,6 @@ impl FolioApp {
         stack![backdrop, centered].into()
     }
 
-    fn is_top_right_pane(&self, pane_id: PaneId) -> bool {
-        fn top_right_leaf(node: &PaneNode) -> PaneId {
-            match node {
-                PaneNode::Leaf { pane_id, .. } => *pane_id,
-                PaneNode::Split {
-                    axis,
-                    first,
-                    second,
-                    ..
-                } => match axis {
-                    SplitAxis::Vertical => top_right_leaf(second),
-                    SplitAxis::Horizontal => top_right_leaf(first),
-                },
-            }
-        }
-        top_right_leaf(&self.workspace.root) == pane_id
-    }
-
     fn view_status_hud(&self) -> Element<'_, Message> {
         let p = self.theme.palette();
         let (words, paragraphs) = self
@@ -6503,6 +8046,57 @@ fn hairline_h<'a>(border_col: [f32; 4]) -> Element<'a, Message> {
         .into()
 }
 
+fn subtle_v_sep<'a>(border_col: [f32; 4]) -> Element<'a, Message> {
+    container(space::vertical())
+        .width(Length::Fixed(1.0))
+        .height(Length::Fixed(16.0))
+        .style(move |_| flat_surface(border_col))
+        .into()
+}
+
+fn chrome_toggle_style(
+    active: bool,
+    status: button::Status,
+    p: crate::theme::ThemePalette,
+) -> button::Style {
+    let bg = if active {
+        Some(Background::Color(rgba(p.selection)))
+    } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+        Some(Background::Color(rgba(p.code_bg)))
+    } else {
+        None
+    };
+    button::Style {
+        background: bg,
+        text_color: rgba(if active { p.accent } else { p.muted_ink }),
+        border: Border {
+            color: if active {
+                rgba(p.accent)
+            } else {
+                Color::TRANSPARENT
+            },
+            width: if active { 1.0 } else { 0.0 },
+            radius: 6.0.into(),
+        },
+        ..button::Style::default()
+    }
+}
+
+fn icon_chrome_btn<'a>(
+    svg_bytes: &'static [u8],
+    size: f32,
+    active: bool,
+    msg: Message,
+    p: crate::theme::ThemePalette,
+) -> Element<'a, Message> {
+    let icon_col = rgba(if active { p.accent } else { p.muted_ink });
+    button(icons::icon_svg(svg_bytes, size, icon_col))
+        .padding([6, 7])
+        .style(move |_, status| chrome_toggle_style(active, status, p))
+        .on_press(msg)
+        .into()
+}
+
 fn hairline_v<'a>(border_col: [f32; 4]) -> Element<'a, Message> {
     container(space::vertical())
         .width(Length::Fixed(1.0))
@@ -6553,6 +8147,82 @@ fn menu_row_style(status: button::Status, p: crate::theme::ThemePalette) -> butt
     }
 }
 
+fn settings_nav_style(
+    active: bool,
+    status: button::Status,
+    p: crate::theme::ThemePalette,
+) -> button::Style {
+    let bg = if active {
+        Some(Background::Color(rgba(p.selection)))
+    } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+        Some(Background::Color(rgba(p.code_bg)))
+    } else {
+        None
+    };
+    button::Style {
+        background: bg,
+        text_color: rgba(if active { p.accent } else { p.ink }),
+        border: Border {
+            radius: 7.0.into(),
+            ..Border::default()
+        },
+        ..button::Style::default()
+    }
+}
+
+fn checkbox_style(
+    status: checkbox::Status,
+    p: crate::theme::ThemePalette,
+) -> checkbox::Style {
+    let (is_checked, hovered) = match status {
+        checkbox::Status::Active { is_checked } => (is_checked, false),
+        checkbox::Status::Hovered { is_checked } => (is_checked, true),
+        checkbox::Status::Disabled { is_checked } => (is_checked, false),
+    };
+    checkbox::Style {
+        background: Background::Color(if is_checked {
+            rgba(p.accent)
+        } else if hovered {
+            rgba(p.chrome_bg)
+        } else {
+            rgba(p.paper)
+        }),
+        icon_color: Color::WHITE,
+        border: Border {
+            color: if is_checked || hovered {
+                rgba(p.accent)
+            } else {
+                rgba(p.border)
+            },
+            width: 1.25,
+            radius: 4.0.into(),
+        },
+        text_color: Some(rgba(p.ink)),
+    }
+}
+
+fn radio_style(status: radio::Status, p: crate::theme::ThemePalette) -> radio::Style {
+    let (is_selected, hovered) = match status {
+        radio::Status::Active { is_selected } => (is_selected, false),
+        radio::Status::Hovered { is_selected } => (is_selected, true),
+    };
+    radio::Style {
+        background: Background::Color(if hovered {
+            rgba(if is_selected { p.selection } else { p.chrome_bg })
+        } else {
+            rgba(p.paper)
+        }),
+        dot_color: rgba(p.accent),
+        border_width: if is_selected { 1.5 } else { 1.25 },
+        border_color: if is_selected || hovered {
+            rgba(p.accent)
+        } else {
+            rgba(p.muted_ink)
+        },
+        text_color: Some(rgba(p.ink)),
+    }
+}
+
 fn pill_toggle_style(
     active: bool,
     status: button::Status,
@@ -6579,24 +8249,6 @@ fn pill_toggle_style(
 
 fn segment_btn<'a>(
     label: &'a str,
-    active: bool,
-    msg: Message,
-    p: crate::theme::ThemePalette,
-) -> Element<'a, Message> {
-    button(
-        text(label)
-            .size(11.5)
-            .color(rgba(if active { p.accent } else { p.ink })),
-    )
-    .width(Length::Fill)
-    .padding([6, 10])
-    .style(move |_, status| pill_toggle_style(active, status, p))
-    .on_press(msg)
-    .into()
-}
-
-fn segment_btn_owned<'a>(
-    label: String,
     active: bool,
     msg: Message,
     p: crate::theme::ThemePalette,
@@ -6763,7 +8415,7 @@ fn default_welcome_markdown() -> String {
          | Shortcut | Action |\n\
          | --- | --- |\n\
          | `C-c c` | Toggle Document Citations drawer |\n\
-         | `C-c b` | Toggle History and Bookmarks drawer |\n\
+         | `C-c b` | Toggle Library drawer |\n\
          | `C-c o` | Toggle Heading Outline drawer |\n\
          | `C-c y` | Open Fuzzy Kill Ring picker |\n",
     )

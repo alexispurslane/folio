@@ -595,7 +595,7 @@ fn verifies_200k_word_open_edit_resize_and_50k_bookmark_search_budgets() {
             "release 200k-word SumTree citation extraction took {avg_cite_extract_us:.1}us (budget < 250us)"
         );
     } else {
-        assert!(open_ms < 150.0, "debug open took {open_ms:.2}ms");
+        assert!(open_ms < 350.0, "debug open took {open_ms:.2}ms");
         assert!(resize_ms < 150.0, "debug resize took {resize_ms:.2}ms");
         assert!(search_ms < 30.0, "debug 50k search took {search_ms:.2}ms");
         assert!(

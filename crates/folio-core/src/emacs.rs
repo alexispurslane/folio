@@ -162,7 +162,9 @@ pub enum EditorCommand {
 
     // Workspace / App-level commands
     SaveFile,
+    SaveFileAs,
     OpenFile,
+    NewTab,
     SplitPaneBelow,
     SplitPaneRight,
     ClosePane,
@@ -310,6 +312,7 @@ fn dispatch_after_prefix(prefix: KeyPrefix, stroke: KeyStroke) -> KeyOutcome {
             if stroke.mods.ctrl {
                 match stroke.key {
                     Key::Char('s' | 'S') => KeyOutcome::Command(EditorCommand::SaveFile),
+                    Key::Char('w' | 'W') => KeyOutcome::Command(EditorCommand::SaveFileAs),
                     Key::Char('f' | 'F') => KeyOutcome::Command(EditorCommand::OpenFile),
                     _ => KeyOutcome::Unhandled,
                 }
@@ -358,8 +361,10 @@ fn dispatch_cua(stroke: KeyStroke) -> KeyOutcome {
             Key::Home => return KeyOutcome::Command(EditorCommand::BufferStart),
             Key::End => return KeyOutcome::Command(EditorCommand::BufferEnd),
             Key::Char(c) => match c.to_ascii_lowercase() {
+                's' if stroke.mods.shift => return KeyOutcome::Command(EditorCommand::SaveFileAs),
                 's' => return KeyOutcome::Command(EditorCommand::SaveFile),
                 'o' => return KeyOutcome::Command(EditorCommand::OpenFile),
+                't' => return KeyOutcome::Command(EditorCommand::NewTab),
                 'z' if stroke.mods.shift => return KeyOutcome::Command(EditorCommand::Redo),
                 'z' => return KeyOutcome::Command(EditorCommand::Undo),
                 'y' => return KeyOutcome::Command(EditorCommand::Redo),
