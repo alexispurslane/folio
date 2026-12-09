@@ -443,7 +443,7 @@
                   # Fail the build if any Mach-O binary or rpath still references /nix/store.
                   for bin in "$app/Contents/MacOS/folio" "$app/Contents/Frameworks"/*.dylib; do
                     [ -e "$bin" ] || continue
-                    if otool -L "$bin" | grep -q '/nix/store/'; then
+                    if otool -L "$bin" | tail -n +2 | grep -q '/nix/store/'; then
                       echo "ERROR: $bin still links /nix/store:" >&2
                       otool -L "$bin" >&2
                       exit 1

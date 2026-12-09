@@ -95,7 +95,7 @@ jobs:
 
           for bin in "${APP}/Contents/MacOS/folio" "${APP}/Contents/Frameworks"/*.dylib; do
             [ -e "$bin" ] || continue
-            if otool -L "$bin" | grep -q '/nix/store/'; then
+            if otool -L "$bin" | tail -n +2 | grep -q '/nix/store/'; then
               echo "ERROR: $bin still references /nix/store:" >&2
               otool -L "$bin" >&2
               exit 1

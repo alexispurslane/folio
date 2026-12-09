@@ -175,7 +175,7 @@ jobs:
             ls -la release-out/Folio.app/Contents/MacOS
             for bin in release-out/Folio.app/Contents/MacOS/folio release-out/Folio.app/Contents/Frameworks/*.dylib; do
               [ -e "$bin" ] || continue
-              if otool -L "$bin" | grep -q '/nix/store/'; then
+              if otool -L "$bin" | tail -n +2 | grep -q '/nix/store/'; then
                 echo "Unexpected /nix/store dependency in $bin:" >&2
                 otool -L "$bin" >&2
                 exit 1
