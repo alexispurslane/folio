@@ -66,7 +66,7 @@
 
             # Single fixed-output vendor derivation (runs locally once instead of
             # dispatching 600+ per-crate unpack derivations over SSH to nix-rosetta).
-            cargoHash = "sha256-+wzNVOT+7FY6hOgW3GlvUL/sOwQvKWmWpc3nMyUCsPs=";
+            cargoHash = "sha256-6kmt2mneYrAo4fjMnFRSQiE+aHTZxssQsVax7+nYbhU=";
 
             # Heavy Rust workspace build: require big-parallel so low-power laptops
             # delegate compilation to remote builders instead of compiling locally.
@@ -87,6 +87,8 @@
             ++ linuxRuntimeLibs;
 
             FOLIO_FONT_DIR = "${bundledFonts}/share/fonts";
+            FONTCONFIG_FILE = pkgs.makeFontsConf { fontDirectories = [ bundledFonts ]; };
+            ICED_TEST_BACKEND = "tiny-skia";
             SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
 
             desktopItems = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
@@ -182,7 +184,8 @@
               ++ linuxRuntimeLibs;
 
               FOLIO_FONT_DIR = "${bundledFonts}/share/fonts";
-            SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
+              ICED_TEST_BACKEND = "tiny-skia";
+              SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
               RUST_BACKTRACE = "1";
             }
             // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
