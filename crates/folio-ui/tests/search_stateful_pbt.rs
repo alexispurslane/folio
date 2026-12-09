@@ -697,16 +697,19 @@ fn execute_search_mutation_action(
         SearchAction::ToggleRightPanel => {
             let _ = app.update(Message::ToggleRightPanel);
             model.right_panel_open = !model.right_panel_open;
-            if model.right_panel_open && model.right_drawer == RightDrawer::Search {
-                model.sync_focus_and_preview(model.focused_idx);
+            if model.right_panel_open
+                && model.right_drawer == RightDrawer::Search
+                && model.focused_idx.is_none()
+            {
+                model.sync_focus_and_preview(None);
             }
         }
         SearchAction::SelectDrawer(drawer) => {
             let _ = app.update(Message::SelectRightDrawer(*drawer));
             model.right_panel_open = true;
             model.right_drawer = *drawer;
-            if *drawer == RightDrawer::Search {
-                model.sync_focus_and_preview(model.focused_idx);
+            if *drawer == RightDrawer::Search && model.focused_idx.is_none() {
+                model.sync_focus_and_preview(None);
             }
         }
         _ => {}

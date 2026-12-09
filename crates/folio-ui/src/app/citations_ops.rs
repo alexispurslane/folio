@@ -1,11 +1,12 @@
 //! Citation autocomplete, Hayagriva CSL formatting, bibliography reconciliation,
 //! background SQLite store writer, Firefox Sync cloud helpers, favicons, and spellcheck jobs.
 
-use super::widgets::{citation_items_equal, rgba};
+use super::widgets::citation_items_equal;
 use super::{
     AutocompleteState, BOOKMARKS_PAGE_SIZE, ContextSpellHit, FolioApp, ManualAutocompleteEntry,
     Message, OpenDocument, RightDrawer,
 };
+use crate::kit::rgba;
 use crate::spell_minimap::focused_issue_minimap_y;
 use crate::workspace::{DocId, PaneId};
 use arc_swap::ArcSwap;

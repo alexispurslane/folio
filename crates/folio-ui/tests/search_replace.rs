@@ -19,13 +19,16 @@ use std::fs;
 use std::sync::Arc;
 use tempfile::tempdir;
 
-fn boot_test_app(markdown: &str) -> (FolioApp, tempfile::TempDir) {
+fn boot_test_app_with_dict(
+    markdown: &str,
+    spell_dict: Arc<SpellDictionary>,
+) -> (FolioApp, tempfile::TempDir) {
     let dir = tempdir().expect("tempdir");
     let doc_path = dir.path().join("essay.md");
     fs::write(&doc_path, markdown).expect("write markdown");
     let (app, _) = FolioApp::boot_with_config(FolioBootConfig {
         fonts: FontLibrary::load_default(),
-        spell_dict: Arc::new(SpellDictionary::empty()),
+        spell_dict,
         personal_dict: PersonalDictionary::default(),
         cli_paths: vec![doc_path],
         settings_path: Some(dir.path().join("settings.json")),
@@ -34,6 +37,10 @@ fn boot_test_app(markdown: &str) -> (FolioApp, tempfile::TempDir) {
         load_sync_creds: false,
     });
     (app, dir)
+}
+
+fn boot_test_app(markdown: &str) -> (FolioApp, tempfile::TempDir) {
+    boot_test_app_with_dict(markdown, Arc::new(SpellDictionary::empty()))
 }
 
 #[test]
@@ -57,7 +64,20 @@ fn search_panel_find_only_omits_replace_card_and_replace_mode_adapts_preview() {
             Size::new(1280.0, 800.0),
             app.view(),
         );
-        assert!(sim_find.find("Match 1 of 3").is_ok());
+        assert!(sim_find.find("1 / 3").is_ok());
+        assert!(
+            sim_find
+                .find(iced_test::selector::id("match-step-prev"))
+                .is_ok(),
+            "Find-only mode must render the shared previous-match stepper button"
+        );
+        assert!(
+            sim_find
+                .find(iced_test::selector::id("match-step-next"))
+                .is_ok(),
+            "Find-only mode must render the shared next-match stepper button"
+        );
+        assert!(sim_find.find("Document map").is_ok());
         assert!(
             sim_find
                 .find(iced_test::selector::id("search-preview-input"))
@@ -82,13 +102,140 @@ fn search_panel_find_only_omits_replace_card_and_replace_mode_adapts_preview() {
         Size::new(1280.0, 800.0),
         app.view(),
     );
+    assert!(sim_replace.find("1 / 3").is_ok());
     assert!(
         sim_replace
             .find(iced_test::selector::id("search-preview-input"))
             .is_ok(),
         "Replace mode must render the editable replacement preview input"
     );
-    assert!(sim_replace.find("Replace this match with").is_ok());
+    assert!(sim_replace.find("Smart-case").is_ok());
+    assert!(sim_replace.find("Document map").is_ok());
+}
+
+#[test]
+fn spelling_drawer_shares_stepper_and_advances_on_first_next_click() {
+    let dict = Arc::new(SpellDictionary::from_entries([
+        ("philosophy", 1),
+        ("ontology", 1),
+        ("and", 1),
+        ("the", 1),
+        ("studies", 1),
+    ]));
+    let md = "The studies philosohy and ontolgy.";
+    let (mut app, _dir) = boot_test_app_with_dict(md, dict);
+    app.flush_background_workers_sync();
+    assert_eq!(app.inspect_ui_state().spell_issue_count, 2);
+
+    // 1. With Spelling drawer CLOSED, F7 (StepSpellingIssue forward) jumps to issue 0 ("philosohy", 1 / 2).
+    let _ = app.update(Message::StepSpellingIssue { forward: true });
+    let _ = app.update(Message::SelectRightDrawer(RightDrawer::Spelling));
+    {
+        let mut sim_f7 = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(sim_f7.find("1 / 2").is_ok());
+        assert!(sim_f7.find("philosohy").is_ok());
+    }
+
+    // 2. Opening Spelling drawer directly shows 1 / 2 ("philosohy"); first Next click advances to 2 / 2 ("ontolgy").
+    let (mut app2, _dir2) = boot_test_app_with_dict(
+        md,
+        Arc::new(SpellDictionary::from_entries([
+            ("philosophy", 1),
+            ("ontology", 1),
+            ("and", 1),
+            ("the", 1),
+            ("studies", 1),
+        ])),
+    );
+    app2.flush_background_workers_sync();
+    let _ = app2.update(Message::SelectRightDrawer(RightDrawer::Spelling));
+
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app2.view(),
+        );
+        assert!(sim.find("Live check active").is_ok());
+        assert!(sim.find("1 / 2").is_ok());
+        assert!(sim.find("philosohy").is_ok());
+        assert!(sim.find("Document map").is_ok());
+        assert!(
+            sim.find(iced_test::selector::id("spelling-toggle-pause"))
+                .is_ok()
+        );
+        assert!(
+            sim.find(iced_test::selector::id("spelling-fix-all"))
+                .is_ok()
+        );
+        assert!(
+            sim.find(iced_test::selector::id("spelling-fix-focused"))
+                .is_ok()
+        );
+
+        // Clicking the shared Next stepper button while 1 / 2 is already shown must advance to 2 / 2.
+        let _ = sim.click(iced_test::selector::id("match-step-next"));
+        for msg in sim.into_messages() {
+            let _ = app2.update(msg);
+        }
+    }
+
+    let mut sim_stepped = Simulator::with_size(
+        iced::Settings::default(),
+        Size::new(1280.0, 800.0),
+        app2.view(),
+    );
+    assert!(
+        sim_stepped.find("2 / 2").is_ok(),
+        "Next click when Spelling drawer already displays 1 / 2 must step immediately to 2 / 2"
+    );
+    assert!(sim_stepped.find("ontolgy").is_ok());
+
+    // 2. Pausing hides Fix / Fix All and shows Spellcheck paused + Enable.
+    let _ = sim_stepped.click(iced_test::selector::id("spelling-toggle-pause"));
+    for msg in sim_stepped.into_messages() {
+        let _ = app2.update(msg);
+    }
+    let mut sim_paused = Simulator::with_size(
+        iced::Settings::default(),
+        Size::new(1280.0, 800.0),
+        app2.view(),
+    );
+    assert!(sim_paused.find("Spellcheck paused").is_ok());
+    assert!(sim_paused.find("Click Enable to resume checking").is_ok());
+    assert!(sim_paused.find("Enable").is_ok());
+    assert!(
+        sim_paused
+            .find(iced_test::selector::id("spelling-fix-all"))
+            .is_err()
+    );
+    assert!(
+        sim_paused
+            .find(iced_test::selector::id("spelling-fix-focused"))
+            .is_err()
+    );
+}
+
+#[test]
+fn search_preserves_custom_preview_edit_when_switching_inspector_tabs() {
+    let md = "Cat sat beside cat.";
+    let (mut app, _dir) = boot_test_app(md);
+
+    let _ = app.update(Message::OpenSearchPanel { replace: true });
+    let _ = app.update(Message::SearchQueryChanged("cat".into()));
+    let _ = app.update(Message::SearchReplacementChanged("hound".into()));
+    let _ = app.update(Message::SearchPreviewOverrideChanged("Panther".into()));
+
+    let _ = app.update(Message::SelectRightDrawer(RightDrawer::Spelling));
+    let _ = app.update(Message::SelectRightDrawer(RightDrawer::Search));
+    assert_eq!(
+        app.search.preview_override, "Panther",
+        "switching inspector tabs without mutating the document must preserve custom preview edits"
+    );
 }
 
 #[test]

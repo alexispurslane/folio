@@ -1,24 +1,18 @@
 //! Modal dialogs, floating popovers, citation hover cards, autocomplete, block menus,
 //! right-click context menu, and Emacs kill-ring picker.
 
-use super::widgets::{
-    action_btn, elevated_popover_style, ghost_button_style, hairline_h, menu_row_style,
-    modal_scrim_style, pick_list_menu_style, pick_list_style, pill_toggle_style, quiet_btn, rgba,
-    text_input_style, truncate,
-};
+use super::widgets::truncate;
 use super::{
     AutocompleteRowSpec, AutocompleteState, BlockMenuState, CitationEditorState, ContextMenuState,
     FolioApp, InsertPickerState, KillRingPickerState, Message,
 };
+use crate::kit;
 use crate::render_list::VisibleCitationRect;
 use crate::workspace::DocId;
 use folio_cite::{BookmarkCitation, CitationKind};
 use folio_core::{BlockType, KeymapMode};
-use iced::widget::{
-    Id, button, column, container, mouse_area, opaque, pick_list, row, scrollable, space, stack,
-    text, text_input,
-};
-use iced::{Alignment, Background, Border, Color, Element, Length, Shadow, Vector};
+use iced::widget::{Id, button, column, container, opaque, row, scrollable, space, text};
+use iced::{Alignment, Element, Length};
 
 fn format_fallback_citation_text(r: &BookmarkCitation) -> String {
     let mut parts = Vec::new();
@@ -42,32 +36,22 @@ fn view_block_convert_item<'a>(
     active: bool,
     p: crate::theme::ThemePalette,
 ) -> Element<'a, Message> {
-    let badge = container(text(bt.short_badge()).size(10.5).color(rgba(if active {
-        p.accent
-    } else {
-        p.muted_ink
-    })))
+    let badge_bg = if active { p.selection } else { p.chrome_bg };
+    let badge = container(
+        text(bt.short_badge())
+            .size(10.5)
+            .color(kit::rgba(if active { p.accent } else { p.muted_ink })),
+    )
     .width(Length::Fixed(28.0))
     .center_x(Length::Fixed(28.0))
     .padding([2, 3])
-    .style(move |_| container::Style {
-        background: Some(Background::Color(rgba(if active {
-            p.selection
-        } else {
-            p.chrome_bg
-        }))),
-        border: Border {
-            radius: 4.0.into(),
-            ..Border::default()
-        },
-        ..container::Style::default()
-    });
+    .style(move |_| kit::rounded_surface(badge_bg, 4.0.into()));
     button(
         row![
             badge,
             text(bt.display_name())
                 .size(12.0)
-                .color(rgba(if active { p.accent } else { p.ink })),
+                .color(kit::rgba(if active { p.accent } else { p.ink })),
         ]
         .spacing(7)
         .align_y(Alignment::Center),
@@ -76,9 +60,9 @@ fn view_block_convert_item<'a>(
     .padding([5, 7])
     .style(move |_, status| {
         if active {
-            pill_toggle_style(true, status, p)
+            kit::tab_toggle_style(true, status, p)
         } else {
-            menu_row_style(status, p)
+            kit::menu_row_style(status, p)
         }
     })
     .on_press(Message::BlockMenuConvert(menu.pane_id, menu.block_idx, bt))
@@ -102,24 +86,24 @@ impl FolioApp {
                 column![
                     text(format!("Edit citation @{}", ed.cite_key))
                         .size(15.0)
-                        .color(rgba(p.ink)),
+                        .color(kit::rgba(p.ink)),
                     text(truncate(&ed.url, 68))
                         .size(11.0)
-                        .color(rgba(p.muted_ink)),
+                        .color(kit::rgba(p.muted_ink)),
                 ]
                 .spacing(2),
                 space::horizontal(),
-                quiet_btn("Close", false, Message::CloseCitationEditor, p),
+                kit::subtle_button("Close", Message::CloseCitationEditor, p),
             ]
             .align_y(Alignment::Center),
-            hairline_h(p.border),
+            kit::hairline_h(p.border),
             self.view_citation_editor_fields(ed),
-            hairline_h(p.border),
+            kit::hairline_h(p.border),
             row![
-                quiet_btn(enrich_label, ed.enriching, Message::EnrichFromEditor, p),
+                kit::subtle_button(enrich_label, Message::EnrichFromEditor, p),
                 space::horizontal(),
-                quiet_btn("Cancel", false, Message::CloseCitationEditor, p),
-                action_btn("Save changes", Message::SaveCitationEditor, p),
+                kit::secondary_button("Cancel", Message::CloseCitationEditor, p),
+                kit::primary_button("Save changes", Message::SaveCitationEditor, p),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
@@ -129,24 +113,14 @@ impl FolioApp {
         let card = container(body)
             .width(Length::Fixed(580.0))
             .padding(20)
-            .style(move |_| elevated_popover_style(p));
+            .style(move |_| kit::elevated_popover_surface(p));
 
-        let outer_radius = self.window_outer_radius();
-        let backdrop = mouse_area(
-            container(space::horizontal())
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .style(move |_| modal_scrim_style(0.24, outer_radius)),
+        kit::modal_dialog(
+            card,
+            self.window_outer_radius(),
+            0.24,
+            Message::CloseCitationEditor,
         )
-        .on_press(Message::CloseCitationEditor);
-
-        let centered = container(opaque(card))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .center_x(Length::Fill)
-            .center_y(Length::Fill);
-
-        stack![backdrop, centered].into()
     }
 
     fn view_citation_editor_fields<'a>(
@@ -156,61 +130,60 @@ impl FolioApp {
         let p = self.theme.palette();
         let kinds = CitationKind::all();
         let field_label =
-            move |label: &'static str| text(label).size(11.0).color(rgba(p.muted_ink));
+            move |label: &'static str| text(label).size(11.0).color(kit::rgba(p.muted_ink));
 
         column![
             column![
                 field_label("Title"),
-                text_input("Article, paper, book, or page title", &ed.title)
-                    .id(Id::new("citation-editor-title"))
-                    .on_input(Message::EditorTitleChanged)
-                    .on_submit(Message::SaveCitationEditor)
-                    .size(12.5)
-                    .padding([7, 9])
-                    .style(move |_, status| text_input_style(status, p)),
+                kit::text_field(
+                    "Article, paper, book, or page title",
+                    &ed.title,
+                    Message::EditorTitleChanged,
+                    p,
+                )
+                .id(Id::new("citation-editor-title"))
+                .on_submit(Message::SaveCitationEditor),
             ]
             .spacing(4),
             column![
                 field_label("Authors (separate multiple with ;)"),
-                text_input("Knuth, Donald E.; Plass, Michael F.", &ed.authors)
-                    .on_input(Message::EditorAuthorsChanged)
-                    .on_submit(Message::SaveCitationEditor)
-                    .size(12.5)
-                    .padding([7, 9])
-                    .style(move |_, status| text_input_style(status, p)),
+                kit::text_field(
+                    "Knuth, Donald E.; Plass, Michael F.",
+                    &ed.authors,
+                    Message::EditorAuthorsChanged,
+                    p,
+                )
+                .on_submit(Message::SaveCitationEditor),
             ]
             .spacing(4),
             row![
                 column![
                     field_label("Source type"),
-                    pick_list(kinds, Some(ed.entry_type), Message::EditorEntryTypeSelected)
-                        .width(Length::Fill)
-                        .text_size(12.0)
-                        .padding([7, 9])
-                        .style(move |_, status| pick_list_style(status, p))
-                        .menu_style(move |_| pick_list_menu_style(p)),
+                    kit::dropdown(
+                        kinds,
+                        Some(ed.entry_type),
+                        Message::EditorEntryTypeSelected,
+                        p,
+                    ),
                 ]
                 .spacing(4)
                 .width(Length::FillPortion(5)),
                 column![
                     field_label("Published date"),
-                    text_input("YYYY-MM-DD", &ed.date)
-                        .on_input(Message::EditorDateChanged)
-                        .on_submit(Message::SaveCitationEditor)
-                        .size(12.0)
-                        .padding([7, 9])
-                        .style(move |_, status| text_input_style(status, p)),
+                    kit::text_field("YYYY-MM-DD", &ed.date, Message::EditorDateChanged, p)
+                        .on_submit(Message::SaveCitationEditor),
                 ]
                 .spacing(4)
                 .width(Length::FillPortion(4)),
                 column![
                     field_label("Accessed date"),
-                    text_input("YYYY-MM-DD", &ed.accessed_at)
-                        .on_input(Message::EditorAccessedChanged)
-                        .on_submit(Message::SaveCitationEditor)
-                        .size(12.0)
-                        .padding([7, 9])
-                        .style(move |_, status| text_input_style(status, p)),
+                    kit::text_field(
+                        "YYYY-MM-DD",
+                        &ed.accessed_at,
+                        Message::EditorAccessedChanged,
+                        p,
+                    )
+                    .on_submit(Message::SaveCitationEditor),
                 ]
                 .spacing(4)
                 .width(Length::FillPortion(4)),
@@ -219,23 +192,25 @@ impl FolioApp {
             row![
                 column![
                     field_label("Journal / Proceedings / Book"),
-                    text_input("Container title (optional)", &ed.container_title)
-                        .on_input(Message::EditorContainerChanged)
-                        .on_submit(Message::SaveCitationEditor)
-                        .size(12.0)
-                        .padding([7, 9])
-                        .style(move |_, status| text_input_style(status, p)),
+                    kit::text_field(
+                        "Container title (optional)",
+                        &ed.container_title,
+                        Message::EditorContainerChanged,
+                        p,
+                    )
+                    .on_submit(Message::SaveCitationEditor),
                 ]
                 .spacing(4)
                 .width(Length::FillPortion(6)),
                 column![
                     field_label("Publisher / Site"),
-                    text_input("Publisher or site name", &ed.publisher)
-                        .on_input(Message::EditorPublisherChanged)
-                        .on_submit(Message::SaveCitationEditor)
-                        .size(12.0)
-                        .padding([7, 9])
-                        .style(move |_, status| text_input_style(status, p)),
+                    kit::text_field(
+                        "Publisher or site name",
+                        &ed.publisher,
+                        Message::EditorPublisherChanged,
+                        p,
+                    )
+                    .on_submit(Message::SaveCitationEditor),
                 ]
                 .spacing(4)
                 .width(Length::FillPortion(5)),
@@ -244,45 +219,29 @@ impl FolioApp {
             row![
                 column![
                     field_label("Volume"),
-                    text_input("42", &ed.volume)
-                        .on_input(Message::EditorVolumeChanged)
-                        .on_submit(Message::SaveCitationEditor)
-                        .size(12.0)
-                        .padding([7, 9])
-                        .style(move |_, status| text_input_style(status, p)),
+                    kit::text_field("42", &ed.volume, Message::EditorVolumeChanged, p)
+                        .on_submit(Message::SaveCitationEditor),
                 ]
                 .spacing(4)
                 .width(Length::FillPortion(2)),
                 column![
                     field_label("Issue"),
-                    text_input("3", &ed.issue)
-                        .on_input(Message::EditorIssueChanged)
-                        .on_submit(Message::SaveCitationEditor)
-                        .size(12.0)
-                        .padding([7, 9])
-                        .style(move |_, status| text_input_style(status, p)),
+                    kit::text_field("3", &ed.issue, Message::EditorIssueChanged, p)
+                        .on_submit(Message::SaveCitationEditor),
                 ]
                 .spacing(4)
                 .width(Length::FillPortion(2)),
                 column![
                     field_label("Pages"),
-                    text_input("112-128", &ed.pages)
-                        .on_input(Message::EditorPagesChanged)
-                        .on_submit(Message::SaveCitationEditor)
-                        .size(12.0)
-                        .padding([7, 9])
-                        .style(move |_, status| text_input_style(status, p)),
+                    kit::text_field("112-128", &ed.pages, Message::EditorPagesChanged, p)
+                        .on_submit(Message::SaveCitationEditor),
                 ]
                 .spacing(4)
                 .width(Length::FillPortion(3)),
                 column![
                     field_label("DOI"),
-                    text_input("10.1145/...", &ed.doi)
-                        .on_input(Message::EditorDoiChanged)
-                        .on_submit(Message::SaveCitationEditor)
-                        .size(12.0)
-                        .padding([7, 9])
-                        .style(move |_, status| text_input_style(status, p)),
+                    kit::text_field("10.1145/...", &ed.doi, Message::EditorDoiChanged, p)
+                        .on_submit(Message::SaveCitationEditor),
                 ]
                 .spacing(4)
                 .width(Length::FillPortion(5)),
@@ -306,7 +265,7 @@ impl FolioApp {
         let mut card_col = column![].spacing(8);
         for (i, key) in cit.keys.iter().enumerate() {
             if i > 0 {
-                card_col = card_col.push(hairline_h(p.border));
+                card_col = card_col.push(kit::hairline_h(p.border));
             }
             let record = snap.get_by_key(key);
             let bib_text = open_doc
@@ -328,23 +287,20 @@ impl FolioApp {
             if !domain.is_empty() {
                 eyebrow = eyebrow.push(self.view_domain_icon(&domain));
             }
-            let kind_pill = container(text(kind_label).size(10.0).color(rgba(p.accent)))
+            let kind_pill = container(text(kind_label).size(10.0).color(kit::rgba(p.accent)))
                 .padding([2, 6])
-                .style(move |_| container::Style {
-                    background: Some(Background::Color(rgba(p.selection))),
-                    border: Border {
-                        radius: 8.0.into(),
-                        ..Border::default()
-                    },
-                    ..container::Style::default()
-                });
+                .style(move |_| kit::rounded_surface(p.selection, 8.0.into()));
             eyebrow = eyebrow
                 .push(kind_pill)
-                .push(text(eyebrow_right).size(10.5).color(rgba(p.muted_ink)));
+                .push(text(eyebrow_right).size(10.5).color(kit::rgba(p.muted_ink)));
 
-            let mut footer = row![text(format!("@{key}")).size(10.5).color(rgba(p.accent))]
-                .spacing(6)
-                .align_y(Alignment::Center);
+            let mut footer = row![
+                text(format!("@{key}"))
+                    .size(10.5)
+                    .color(kit::rgba(p.accent))
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center);
 
             if let Some(r) = record
                 && !r.accessed_at.is_empty()
@@ -352,21 +308,19 @@ impl FolioApp {
                 footer = footer.push(
                     text(format!("· Accessed {}", r.accessed_at))
                         .size(10.5)
-                        .color(rgba(p.muted_ink)),
+                        .color(kit::rgba(p.muted_ink)),
                 );
             }
             footer = footer.push(space::horizontal());
             if record.is_some() {
                 footer = footer
-                    .push(quiet_btn(
+                    .push(kit::subtle_button(
                         "Enrich",
-                        false,
                         Message::TriggerEnrich(key.clone()),
                         p,
                     ))
-                    .push(quiet_btn(
+                    .push(kit::subtle_button(
                         "Edit",
-                        false,
                         Message::OpenCitationEditor(key.clone()),
                         p,
                     ));
@@ -375,7 +329,7 @@ impl FolioApp {
             card_col = card_col.push(
                 column![
                     eyebrow,
-                    text(bib_text).size(12.5).color(rgba(p.ink)),
+                    text(bib_text).size(12.5).color(kit::rgba(p.ink)),
                     footer,
                 ]
                 .spacing(6),
@@ -385,7 +339,7 @@ impl FolioApp {
         container(opaque(card_col))
             .width(Length::Fixed(card_w))
             .padding(12)
-            .style(move |_| elevated_popover_style(p))
+            .style(move |_| kit::elevated_popover_surface(p))
             .into()
     }
 
@@ -396,34 +350,32 @@ impl FolioApp {
         let p = self.theme.palette();
         let all = BlockType::insertable_all();
         let mut grid = column![
-            text("Insert block").size(11.0).color(rgba(p.muted_ink)),
-            hairline_h(p.border),
+            text("Insert block")
+                .size(11.0)
+                .color(kit::rgba(p.muted_ink)),
+            kit::hairline_h(p.border),
         ]
         .spacing(5);
 
         for pair in all.chunks(2) {
             let mut r = row![].spacing(4);
             for &bt in pair {
-                let badge = container(text(bt.short_badge()).size(10.5).color(rgba(p.accent)))
+                let badge = container(text(bt.short_badge()).size(10.5).color(kit::rgba(p.accent)))
                     .width(Length::Fixed(28.0))
                     .center_x(Length::Fixed(28.0))
                     .padding([2, 3])
-                    .style(move |_| container::Style {
-                        background: Some(Background::Color(rgba(p.chrome_bg))),
-                        border: Border {
-                            radius: 4.0.into(),
-                            ..Border::default()
-                        },
-                        ..container::Style::default()
-                    });
+                    .style(move |_| kit::rounded_surface(p.chrome_bg, 4.0.into()));
                 let item = button(
-                    row![badge, text(bt.display_name()).size(12.0).color(rgba(p.ink))]
-                        .spacing(7)
-                        .align_y(Alignment::Center),
+                    row![
+                        badge,
+                        text(bt.display_name()).size(12.0).color(kit::rgba(p.ink))
+                    ]
+                    .spacing(7)
+                    .align_y(Alignment::Center),
                 )
                 .width(Length::Fill)
                 .padding([5, 7])
-                .style(move |_, status| menu_row_style(status, p))
+                .style(move |_, status| kit::menu_row_style(status, p))
                 .on_press(Message::InsertBlockType(
                     picker.pane_id,
                     picker.after_block,
@@ -437,7 +389,7 @@ impl FolioApp {
         container(grid)
             .width(Length::Fixed(316.0))
             .padding(10)
-            .style(move |_| elevated_popover_style(p))
+            .style(move |_| kit::elevated_popover_surface(p))
             .into()
     }
 
@@ -454,26 +406,26 @@ impl FolioApp {
                 row![
                     text(format!("{selected_count} blocks selected"))
                         .size(11.5)
-                        .color(rgba(p.accent)),
+                        .color(kit::rgba(p.accent)),
                     space::horizontal(),
                     text("Hold Shift to add")
                         .size(10.0)
-                        .color(rgba(p.muted_ink)),
+                        .color(kit::rgba(p.muted_ink)),
                 ]
                 .align_y(Alignment::Center),
             );
-            col = col.push(hairline_h(p.border));
+            col = col.push(kit::hairline_h(p.border));
         }
 
         col = col
             .push(
                 row![
-                    action_btn(
+                    kit::secondary_button(
                         "Duplicate",
                         Message::BlockMenuDuplicate(menu.pane_id, menu.block_idx),
                         p,
                     ),
-                    action_btn(
+                    kit::secondary_button(
                         "Delete",
                         Message::BlockMenuDelete(menu.pane_id, menu.block_idx),
                         p,
@@ -481,8 +433,8 @@ impl FolioApp {
                 ]
                 .spacing(6),
             )
-            .push(hairline_h(p.border))
-            .push(text("Turn into").size(11.0).color(rgba(p.muted_ink)));
+            .push(kit::hairline_h(p.border))
+            .push(text("Turn into").size(11.0).color(kit::rgba(p.muted_ink)));
 
         for pair in BlockType::convertible_all().chunks(2) {
             let mut r = row![].spacing(4);
@@ -494,17 +446,17 @@ impl FolioApp {
         }
 
         if selected_count == 1 {
-            col = col.push(hairline_h(p.border)).push(
+            col = col.push(kit::hairline_h(p.border)).push(
                 text("Hold Shift + click handles to select more")
                     .size(10.0)
-                    .color(rgba(p.muted_ink)),
+                    .color(kit::rgba(p.muted_ink)),
             );
         }
 
         container(col)
             .width(Length::Fixed(300.0))
             .padding(10)
-            .style(move |_| elevated_popover_style(p))
+            .style(move |_| kit::elevated_popover_surface(p))
             .into()
     }
 
@@ -518,9 +470,9 @@ impl FolioApp {
             let fg = if enabled { p.ink } else { p.dimmed_ink };
             let mut btn = button(
                 row![
-                    text(label).size(12.0).color(rgba(fg)),
+                    text(label).size(12.0).color(kit::rgba(fg)),
                     space::horizontal(),
-                    text(shortcut).size(10.5).color(rgba(p.muted_ink)),
+                    text(shortcut).size(10.5).color(kit::rgba(p.muted_ink)),
                 ]
                 .align_y(Alignment::Center),
             )
@@ -528,9 +480,9 @@ impl FolioApp {
             .padding([5, 10])
             .style(move |_, status| {
                 if enabled {
-                    menu_row_style(status, p)
+                    kit::menu_row_style(status, p)
                 } else {
-                    ghost_button_style(p.dimmed_ink)
+                    kit::ghost_button_style(p.dimmed_ink)
                 }
             });
             if let Some(m) = msg {
@@ -548,7 +500,7 @@ impl FolioApp {
                     container(
                         text("No spelling suggestions")
                             .size(11.5)
-                            .color(rgba(p.muted_ink)),
+                            .color(kit::rgba(p.muted_ink)),
                     )
                     .padding([4, 10]),
                 );
@@ -557,15 +509,15 @@ impl FolioApp {
                     let s_label = sugg.clone();
                     let btn = button(
                         row![
-                            text(s_label).size(12.0).color(rgba(p.accent)),
+                            text(s_label).size(12.0).color(kit::rgba(p.accent)),
                             space::horizontal(),
-                            text("Replace").size(10.0).color(rgba(p.muted_ink)),
+                            text("Replace").size(10.0).color(kit::rgba(p.muted_ink)),
                         ]
                         .align_y(Alignment::Center),
                     )
                     .width(Length::Fill)
                     .padding([5, 10])
-                    .style(move |_, status| menu_row_style(status, p))
+                    .style(move |_, status| kit::menu_row_style(status, p))
                     .on_press(Message::ApplySpellSuggestion {
                         block: hit.block,
                         raw_range: hit.raw_range.clone(),
@@ -578,27 +530,27 @@ impl FolioApp {
             let add_btn = button(
                 text(format!("Add \"{}\" to dictionary", truncate(&hit.word, 18)))
                     .size(11.5)
-                    .color(rgba(p.ink)),
+                    .color(kit::rgba(p.ink)),
             )
             .width(Length::Fill)
             .padding([5, 10])
-            .style(move |_, status| menu_row_style(status, p))
+            .style(move |_, status| kit::menu_row_style(status, p))
             .on_press(Message::AddWordToDictionary(hit.word.clone()));
             let ignore_btn = button(
                 text("Ignore in session")
                     .size(11.5)
-                    .color(rgba(p.muted_ink)),
+                    .color(kit::rgba(p.muted_ink)),
             )
             .width(Length::Fill)
             .padding([5, 10])
-            .style(move |_, status| menu_row_style(status, p))
+            .style(move |_, status| kit::menu_row_style(status, p))
             .on_press(Message::IgnoreWordInSession(hit.word.clone()));
 
             items = items
-                .push(hairline_h(p.border))
+                .push(kit::hairline_h(p.border))
                 .push(add_btn)
                 .push(ignore_btn)
-                .push(hairline_h(p.border));
+                .push(kit::hairline_h(p.border));
         }
 
         items = items
@@ -622,7 +574,7 @@ impl FolioApp {
                 if is_emacs { "C-x h" } else { "Ctrl+Shift+A" },
                 Some(Message::ContextSelectAll),
             ))
-            .push(hairline_h(p.border))
+            .push(kit::hairline_h(p.border))
             .push(menu_item(
                 "Undo",
                 if is_emacs { "C-/" } else { "Ctrl+Z" },
@@ -633,7 +585,7 @@ impl FolioApp {
                 if is_emacs { "C-g C-/" } else { "Ctrl+Y" },
                 Some(Message::ContextRedo),
             ))
-            .push(hairline_h(p.border))
+            .push(kit::hairline_h(p.border))
             .push(menu_item(
                 "Insert Citation…",
                 "[@",
@@ -643,7 +595,7 @@ impl FolioApp {
         container(items)
             .width(Length::Fixed(232.0))
             .padding(6)
-            .style(move |_| elevated_popover_style(p))
+            .style(move |_| kit::elevated_popover_surface(p))
             .into()
     }
 
@@ -658,16 +610,16 @@ impl FolioApp {
             row![
                 text(format!("Cite: [@{query_preview}"))
                     .size(11.0)
-                    .color(rgba(p.muted_ink)),
+                    .color(kit::rgba(p.muted_ink)),
                 space::horizontal(),
                 text("Tab / Enter to insert")
                     .size(10.0)
                     .wrapping(text::Wrapping::None)
-                    .color(rgba(p.muted_ink)),
+                    .color(kit::rgba(p.muted_ink)),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
-            hairline_h(p.border),
+            kit::hairline_h(p.border),
         ]
         .spacing(4);
 
@@ -716,10 +668,10 @@ impl FolioApp {
                 column![
                     text("No matching history or bookmarks")
                         .size(12.0)
-                        .color(rgba(p.muted_ink)),
+                        .color(kit::rgba(p.muted_ink)),
                     text("Paste or type any URL or DOI after [@ to add it to your library.")
                         .size(10.5)
-                        .color(rgba(p.muted_ink)),
+                        .color(kit::rgba(p.muted_ink)),
                 ]
                 .spacing(3)
                 .padding([4, 2]),
@@ -734,20 +686,7 @@ impl FolioApp {
         container(list)
             .width(Length::Fixed(460.0))
             .padding(8)
-            .style(move |_| container::Style {
-                background: Some(Background::Color(rgba(p.paper))),
-                border: Border {
-                    color: rgba(p.border),
-                    width: 1.0,
-                    radius: 8.0.into(),
-                },
-                shadow: Shadow {
-                    color: Color::from_rgba(0.0, 0.0, 0.0, 0.16),
-                    offset: Vector::new(0.0, 4.0),
-                    blur_radius: 16.0,
-                },
-                ..container::Style::default()
-            })
+            .style(move |_| kit::elevated_popover_surface(p))
             .into()
     }
 
@@ -759,7 +698,9 @@ impl FolioApp {
     ) -> Element<'a, Message> {
         let p = self.theme.palette();
         let mut item_col = column![
-            text(truncate(spec.title, 48)).size(12.5).color(rgba(p.ink)),
+            text(truncate(spec.title, 48))
+                .size(12.5)
+                .color(kit::rgba(p.ink)),
             text(format!(
                 "@{} · {} · {}",
                 spec.cite_key,
@@ -767,12 +708,12 @@ impl FolioApp {
                 spec.source_tag
             ))
             .size(10.5)
-            .color(rgba(p.muted_ink)),
+            .color(kit::rgba(p.muted_ink)),
         ]
         .spacing(2);
 
         if let Some(note) = spec.note {
-            item_col = item_col.push(text(note).size(10.0).color(rgba(p.accent)));
+            item_col = item_col.push(text(note).size(10.0).color(kit::rgba(p.accent)));
         }
 
         let mut row_inner = row![self.view_domain_icon(spec.domain), item_col]
@@ -784,37 +725,17 @@ impl FolioApp {
                 text(label)
                     .size(10.0)
                     .wrapping(text::Wrapping::None)
-                    .color(rgba(p.accent)),
+                    .color(kit::rgba(p.accent)),
             )
             .padding([2, 6])
-            .style(move |_| container::Style {
-                background: Some(Background::Color(rgba(p.selection))),
-                border: Border {
-                    color: rgba(p.border),
-                    width: 1.0,
-                    radius: 4.0.into(),
-                },
-                ..container::Style::default()
-            });
+            .style(move |_| kit::rounded_surface(p.selection, 4.0.into()));
             row_inner = row_inner.push(space::horizontal()).push(pill);
         }
 
         button(row_inner)
             .width(Length::Fill)
             .padding([5, 8])
-            .style(move |_, _| button::Style {
-                background: Some(Background::Color(if selected {
-                    rgba(p.selection)
-                } else {
-                    Color::TRANSPARENT
-                })),
-                text_color: rgba(p.ink),
-                border: Border {
-                    radius: 4.0.into(),
-                    ..Border::default()
-                },
-                ..button::Style::default()
-            })
+            .style(move |_, status| kit::nav_item_style(selected, status, p))
             .on_press(Message::AcceptAutocompleteIndex(item_idx))
             .into()
     }
@@ -833,12 +754,15 @@ impl FolioApp {
             .unwrap_or_default();
 
         let first_pick = matches.first().map(|m| m.index);
-        let mut input = text_input("Fuzzy search Emacs kill ring...", &picker.query)
-            .id(Id::new("kill-ring-search"))
-            .on_input(Message::KillRingQueryChanged)
-            .size(13.0)
-            .padding(8)
-            .style(move |_, status| text_input_style(status, p));
+        let mut input = kit::text_field(
+            "Fuzzy search Emacs kill ring...",
+            &picker.query,
+            Message::KillRingQueryChanged,
+            p,
+        )
+        .id(Id::new("kill-ring-search"))
+        .size(13.0)
+        .padding(8);
         if let Some(idx) = first_pick {
             input = input.on_submit(Message::KillRingPick(idx));
         }
@@ -848,7 +772,7 @@ impl FolioApp {
             list = list.push(
                 text("Kill ring is empty or has no matches.")
                     .size(12.0)
-                    .color(rgba(p.muted_ink)),
+                    .color(kit::rgba(p.muted_ink)),
             );
         } else {
             for m in matches.into_iter().take(12) {
@@ -857,14 +781,14 @@ impl FolioApp {
                     row![
                         text(format!("#{}", m.index + 1))
                             .size(11.0)
-                            .color(rgba(p.accent)),
-                        text(preview).size(12.5).color(rgba(p.ink)),
+                            .color(kit::rgba(p.accent)),
+                        text(preview).size(12.5).color(kit::rgba(p.ink)),
                     ]
                     .spacing(8),
                 )
                 .width(Length::Fill)
                 .padding([6, 8])
-                .style(move |_, _| ghost_button_style(p.ink))
+                .style(move |_, status| kit::menu_row_style(status, p))
                 .on_press(Message::KillRingPick(m.index));
                 list = list.push(btn);
             }
@@ -875,36 +799,26 @@ impl FolioApp {
                 row![
                     text("Emacs Kill Ring (C-c y / M-y)")
                         .size(13.0)
-                        .color(rgba(p.accent)),
+                        .color(kit::rgba(p.accent)),
                     space::horizontal(),
-                    quiet_btn("Close", false, Message::CloseKillRingPicker, p),
+                    kit::subtle_button("Close", Message::CloseKillRingPicker, p),
                 ]
                 .align_y(Alignment::Center),
                 input,
-                hairline_h(p.border),
+                kit::hairline_h(p.border),
                 scrollable(list).height(Length::Fixed(280.0)),
             ]
             .spacing(8),
         )
         .width(Length::Fixed(540.0))
         .padding(14)
-        .style(move |_| elevated_popover_style(p));
+        .style(move |_| kit::elevated_popover_surface(p));
 
-        let outer_radius = self.window_outer_radius();
-        let backdrop = mouse_area(
-            container(space::horizontal())
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .style(move |_| modal_scrim_style(0.28, outer_radius)),
+        kit::modal_dialog(
+            modal,
+            self.window_outer_radius(),
+            0.28,
+            Message::CloseKillRingPicker,
         )
-        .on_press(Message::CloseKillRingPicker);
-
-        let centered = container(opaque(modal))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .center_x(Length::Fill)
-            .center_y(Length::Fill);
-
-        stack![backdrop, centered].into()
     }
 }

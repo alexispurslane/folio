@@ -1,16 +1,14 @@
-//! Right Inspector Search & Replace drawer built on the shared Match Review panel and
-//! zoomed-out `DocumentMatchMinimap`.
+//! Right Inspector Search & Replace drawer built on `crate::kit` and the shared
+//! flat-hairline Match Review panel.
 
 use super::search_ops::SearchPanelMode;
-use super::widgets::{
-    action_btn, bordered_card_surface, pill_toggle_style, quiet_btn, rgba, text_input_style,
-    truncate,
-};
+use super::widgets::truncate;
 use super::{FolioApp, Message};
+use crate::kit::{self, SegmentOption};
 use crate::match_review::{MatchReviewColors, MatchReviewPanelSpec, view_match_review_panel};
 use folio_core::SearchMatch;
-use iced::widget::{Id, button, column, container, row, space, text, text_input};
-use iced::{Alignment, Element, Length};
+use iced::widget::{Id, column, row, space, text};
+use iced::{Alignment, Element};
 use std::sync::Arc;
 
 impl FolioApp {
@@ -20,75 +18,48 @@ impl FolioApp {
         let is_replace = self.search.mode == SearchPanelMode::Replace;
         let ignored_count = self.search.ignored_count_for(self.active_doc_id());
 
-        let header = self.view_search_header(is_replace);
+        let header = self.view_search_header(is_replace, ignored_count);
 
-        let (status_label, status_color) = if self.search.error.is_some() {
+        let (empty_status_label, empty_status_color) = if self.search.error.is_some() {
             ("Invalid regular expression".to_owned(), p.spell_error)
         } else if self.search.query.is_empty() {
             ("Type a pattern to search".to_owned(), p.muted_ink)
-        } else if total == 0 {
-            ("No matches".to_owned(), p.muted_ink)
-        } else if let Some(idx) = self.search.focused_idx.filter(|&i| i < total) {
-            (format!("Match {} of {total}", idx + 1), p.ink)
         } else {
-            (
-                format!("{total} match{}", if total == 1 { "" } else { "es" }),
-                p.ink,
-            )
+            ("No matches".to_owned(), p.muted_ink)
         };
 
-        let status_trailing: Option<Element<'_, Message>> = (ignored_count > 0).then(|| {
-            container(
-                button(
-                    text(format!("{ignored_count} ignored · Clear"))
-                        .size(10.5)
-                        .wrapping(text::Wrapping::None)
-                        .color(rgba(p.accent)),
-                )
-                .padding([3, 7])
-                .style(move |_, status| pill_toggle_style(false, status, p))
-                .on_press(Message::ClearIgnoredSearchMatches),
+        let bulk_action = is_replace.then(|| {
+            kit::with_id(
+                "search-replace-all",
+                kit::secondary_button("Replace All", Message::ReplaceAllSearchMatches, p),
             )
-            .id(Id::new("search-clear-ignored"))
-            .into()
         });
 
-        let bulk_actions: Option<Element<'_, Message>> = is_replace.then(|| {
-            container(quiet_btn(
-                "Replace All",
-                false,
-                Message::ReplaceAllSearchMatches,
-                p,
-            ))
-            .id(Id::new("search-replace-all"))
-            .into()
-        });
-
-        let action_card: Option<Element<'_, Message>> = if is_replace && total > 0 {
+        let focused_section = if is_replace && total > 0 {
             let focus_idx = self.search.focused_idx.filter(|&i| i < total).unwrap_or(0);
-            Some(self.view_focused_search_replace_card(&self.search.matches[focus_idx]))
+            Some(self.view_focused_search_replace_section(&self.search.matches[focus_idx]))
         } else {
             None
         };
 
-        let hint = if is_replace {
-            "F3 / Shift+F3 step · Enter replaces · $1 / ${name} captures"
+        let map_hint = if is_replace && self.search.regex_mode {
+            "F3 / Shift+F3 · $1 / ${name}"
         } else {
-            "F3 / Shift+F3 step · Enter finds · Smart case"
+            "F3 / Shift+F3"
         };
 
         view_match_review_panel(MatchReviewPanelSpec {
-            header: Some(header),
-            status_label,
-            status_color,
-            status_trailing,
+            header,
+            total_matches: total,
+            focused_match_idx: self.search.focused_idx,
+            empty_status_label,
+            empty_status_color,
+            bulk_action,
             on_prev: Message::StepSearchMatch { forward: false },
             on_next: Message::StepSearchMatch { forward: true },
-            bulk_actions,
-            hint,
-            action_card,
+            focused_section,
+            map_hint,
             minimap_data: Arc::clone(&self.search.minimap_data),
-            focused_match_idx: self.search.focused_idx,
             colors: MatchReviewColors {
                 highlight: p.search_minimap_pill,
                 focus_bg: p.search_match,
@@ -100,75 +71,84 @@ impl FolioApp {
         })
     }
 
-    fn view_search_header(&self, is_replace: bool) -> Element<'_, Message> {
+    fn view_search_header(&self, is_replace: bool, ignored_count: usize) -> Element<'_, Message> {
         let p = self.theme.palette();
-        let mode_pill =
-            |label: &'static str, active: bool, mode: SearchPanelMode, id: &'static str| {
-                container(
-                    button(
-                        text(label)
-                            .size(11.5)
-                            .wrapping(text::Wrapping::None)
-                            .color(rgba(if active { p.accent } else { p.ink })),
-                    )
-                    .padding([5, 11])
-                    .style(move |_, status| pill_toggle_style(active, status, p))
-                    .on_press(Message::SetSearchMode(mode)),
-                )
-                .id(Id::new(id))
-            };
-        let mode_and_flags = row![
-            mode_pill(
-                "Find",
-                !is_replace,
-                SearchPanelMode::Find,
-                "search-mode-find"
-            ),
-            mode_pill(
-                "Replace",
-                is_replace,
-                SearchPanelMode::Replace,
-                "search-mode-replace",
-            ),
-            space::horizontal(),
-            container(quiet_btn(
-                ".*",
-                self.search.regex_mode,
-                Message::ToggleSearchRegex,
-                p,
-            ))
-            .id(Id::new("search-toggle-regex")),
-            container(quiet_btn(
-                "Aa",
-                self.search.exact_case,
-                Message::ToggleSearchExactCase,
-                p,
-            ))
-            .id(Id::new("search-toggle-case")),
-        ]
-        .spacing(4)
-        .align_y(Alignment::Center);
+        let mode_switch = kit::segmented_control(
+            [
+                SegmentOption {
+                    label: "Find",
+                    active: !is_replace,
+                    on_press: Message::SetSearchMode(SearchPanelMode::Find),
+                    id: Some("search-mode-find"),
+                },
+                SegmentOption {
+                    label: "Replace",
+                    active: is_replace,
+                    on_press: Message::SetSearchMode(SearchPanelMode::Replace),
+                    id: Some("search-mode-replace"),
+                },
+            ],
+            false,
+            p,
+        );
+
+        let mut top_row = row![mode_switch, space::horizontal()]
+            .spacing(6)
+            .align_y(Alignment::Center);
+        if ignored_count > 0 {
+            top_row = top_row.push(kit::with_id(
+                "search-clear-ignored",
+                kit::accent_chip(
+                    format!("{ignored_count} ignored · Clear"),
+                    Message::ClearIgnoredSearchMatches,
+                    p,
+                ),
+            ));
+        }
 
         let find_placeholder = if self.search.regex_mode {
             "Find regex pattern..."
         } else {
             "Find literal text..."
         };
-        let find_input = text_input(find_placeholder, &self.search.query)
-            .id(Id::new("search-query-input"))
-            .on_input(Message::SearchQueryChanged)
-            .on_submit(Message::StepSearchMatch { forward: true })
-            .size(12.5)
-            .padding([7, 10])
-            .style(move |_, status| text_input_style(status, p));
+        let find_input = kit::text_field(
+            find_placeholder,
+            &self.search.query,
+            Message::SearchQueryChanged,
+            p,
+        )
+        .id(Id::new("search-query-input"))
+        .on_submit(Message::StepSearchMatch { forward: true });
 
-        let mut header_col = column![mode_and_flags, find_input].spacing(6);
+        let query_flags = kit::toggle_chip_group(
+            [
+                SegmentOption {
+                    label: ".*",
+                    active: self.search.regex_mode,
+                    on_press: Message::ToggleSearchRegex,
+                    id: Some("search-toggle-regex"),
+                },
+                SegmentOption {
+                    label: "Aa",
+                    active: self.search.exact_case,
+                    on_press: Message::ToggleSearchExactCase,
+                    id: Some("search-toggle-case"),
+                },
+            ],
+            p,
+        );
+
+        let find_row = row![find_input, query_flags]
+            .spacing(6)
+            .align_y(Alignment::Center);
+
+        let mut header_col = column![top_row, find_row].spacing(7);
 
         if let Some(ref err) = self.search.error {
             header_col = header_col.push(
                 text(truncate(err, 58))
                     .size(10.5)
-                    .color(rgba(p.spell_error)),
+                    .color(kit::rgba(p.spell_error)),
             );
         }
 
@@ -178,94 +158,77 @@ impl FolioApp {
             } else {
                 "Replace with..."
             };
-            let replace_input = text_input(replace_placeholder, &self.search.replacement)
-                .id(Id::new("search-replace-input"))
-                .on_input(Message::SearchReplacementChanged)
-                .on_submit(Message::ReplaceFocusedSearchMatch)
-                .size(12.5)
-                .padding([7, 10])
-                .style(move |_, status| text_input_style(status, p));
+            let replace_input = kit::text_field(
+                replace_placeholder,
+                &self.search.replacement,
+                Message::SearchReplacementChanged,
+                p,
+            )
+            .id(Id::new("search-replace-input"))
+            .on_submit(Message::ReplaceFocusedSearchMatch);
             header_col = header_col.push(replace_input);
         }
 
         header_col.into()
     }
 
-    fn view_focused_search_replace_card<'a>(
+    fn view_focused_search_replace_section<'a>(
         &'a self,
         focused: &SearchMatch,
     ) -> Element<'a, Message> {
         let p = self.theme.palette();
         let is_edited = self.search.preview_override != focused.expanded_replacement;
         let case_note = if is_edited {
-            "Edited preview"
+            "Edited"
         } else if self.search.search_query().is_case_insensitive() {
-            "Smart-case preview"
+            "Smart-case"
         } else {
-            "Exact-case preview"
+            "Exact-case"
         };
 
-        let top_row = row![
-            text(format!("\"{}\"", truncate(&focused.matched_text, 24)))
-                .size(12.5)
-                .color(rgba(p.search_minimap_pill)),
-            space::horizontal(),
-            container(quiet_btn(
-                "Ignore",
-                false,
-                Message::IgnoreFocusedSearchMatch,
-                p,
-            ))
-            .id(Id::new("search-ignore-focused")),
-        ]
-        .spacing(4)
-        .align_y(Alignment::Center);
-
-        let preview_input = text_input("Replacement preview...", &self.search.preview_override)
-            .id(Id::new("search-preview-input"))
-            .on_input(Message::SearchPreviewOverrideChanged)
-            .on_submit(Message::ReplaceFocusedSearchMatch)
-            .size(12.0)
-            .padding([6, 8])
-            .style(move |_, status| text_input_style(status, p));
-
-        let mut footer_row = row![
-            text(case_note).size(10.5).color(rgba(p.muted_ink)),
+        let mut top_row = row![
+            kit::token_badge(
+                format!("\"{}\"", truncate(&focused.matched_text, 22)),
+                kit::rgba(p.search_match),
+                kit::rgba(p.ink),
+            ),
+            text(case_note).size(10.5).color(kit::rgba(p.muted_ink)),
             space::horizontal(),
         ]
-        .spacing(4)
+        .spacing(6)
         .align_y(Alignment::Center);
 
         if is_edited {
-            footer_row = footer_row.push(
-                container(quiet_btn(
-                    "Reset",
-                    false,
-                    Message::ResetSearchPreviewOverride,
-                    p,
-                ))
-                .id(Id::new("search-preview-reset")),
-            );
+            top_row = top_row.push(kit::with_id(
+                "search-preview-reset",
+                kit::subtle_button("Reset", Message::ResetSearchPreviewOverride, p),
+            ));
         }
-        footer_row = footer_row.push(
-            container(action_btn("Replace", Message::ReplaceFocusedSearchMatch, p))
-                .id(Id::new("search-card-replace")),
-        );
+        top_row = top_row.push(kit::with_id(
+            "search-ignore-focused",
+            kit::subtle_button("Ignore", Message::IgnoreFocusedSearchMatch, p),
+        ));
 
-        container(
-            column![
-                top_row,
-                text("Replace this match with")
-                    .size(10.5)
-                    .color(rgba(p.muted_ink)),
-                preview_input,
-                footer_row,
-            ]
-            .spacing(6),
+        let preview_input = kit::text_field(
+            "Replacement preview...",
+            &self.search.preview_override,
+            Message::SearchPreviewOverrideChanged,
+            p,
         )
-        .padding([8, 10])
-        .width(Length::Fill)
-        .style(move |_| bordered_card_surface(p))
-        .into()
+        .id(Id::new("search-preview-input"))
+        .on_submit(Message::ReplaceFocusedSearchMatch)
+        .size(12.0);
+
+        let action_row = row![
+            preview_input,
+            kit::with_id(
+                "search-card-replace",
+                kit::primary_button("Replace", Message::ReplaceFocusedSearchMatch, p),
+            ),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+        column![top_row, action_row].spacing(7).into()
     }
 }

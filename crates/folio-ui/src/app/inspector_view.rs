@@ -1,18 +1,13 @@
-//! Left Outline sidebar and right Inspector drawers (Citations, Library, Spelling).
+//! Left Outline sidebar and right Inspector drawers (Citations, Library, Search, Spelling).
 
-use super::widgets::{
-    action_btn, bordered_card_surface, hairline_h, icon_chrome_btn, menu_row_style,
-    pick_list_menu_style, pick_list_style, pill_toggle_style, quiet_btn, rgba, rounded_surface,
-    segment_btn, text_input_style, truncate,
-};
+use super::widgets::truncate;
 use super::{FolioApp, Message, PlacementChoice, RightDrawer, StyleChoice};
 use crate::icons;
+use crate::kit::{self, SegmentOption};
 use crate::match_review::{MatchReviewColors, MatchReviewPanelSpec, view_match_review_panel};
 use folio_cite::{BibliographyPlacement, CitationStyle, LibraryFilter};
 use folio_spell::DocSpellIssue;
-use iced::widget::{
-    Id, button, column, container, pick_list, row, scrollable, space, text, text_input,
-};
+use iced::widget::{Id, button, column, container, row, scrollable, space, text};
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
 use std::sync::Arc;
 
@@ -22,31 +17,20 @@ impl FolioApp {
         let heading_count = self.active_document().map_or(0, |doc| doc.headings.len());
 
         let mut header_row = row![
-            icon_chrome_btn(icons::PANEL_LEFT_SVG, 16.0, true, Message::ToggleOutline, p,),
-            text("Outline").size(12.5).color(rgba(p.ink)),
+            kit::icon_button(icons::PANEL_LEFT_SVG, 16.0, true, Message::ToggleOutline, p),
+            text("Outline").size(12.5).color(kit::rgba(p.ink)),
             self.view_titlebar_drag_spacer(),
         ]
         .spacing(8)
         .align_y(Alignment::Center);
 
         if heading_count > 0 {
-            header_row = header_row.push(
-                container(
-                    text(format!("{heading_count}"))
-                        .size(10.5)
-                        .color(rgba(p.muted_ink)),
-                )
-                .padding([1, 6])
-                .style(move |_| container::Style {
-                    background: Some(Background::Color(rgba(p.paper))),
-                    border: Border {
-                        color: rgba(p.border),
-                        width: 1.0,
-                        radius: 8.0.into(),
-                    },
-                    ..container::Style::default()
-                }),
-            );
+            header_row = header_row.push(kit::count_badge(
+                heading_count,
+                p.paper,
+                kit::rgba(p.muted_ink),
+                Some(p.border),
+            ));
         }
 
         let header = container(header_row)
@@ -66,11 +50,11 @@ impl FolioApp {
             .height(Length::Fill);
 
         let inner_r = self.window_inner_radius();
-        container(column![header, hairline_h(p.border), body].height(Length::Fill))
+        container(column![header, kit::hairline_h(p.border), body].height(Length::Fill))
             .width(Length::Fixed(244.0))
             .height(Length::Fill)
             .style(move |_| {
-                rounded_surface(
+                kit::rounded_surface(
                     p.chrome_bg,
                     iced::border::Radius {
                         top_left: inner_r,
@@ -94,7 +78,7 @@ impl FolioApp {
 
         let top_header = container(
             row![
-                icon_chrome_btn(
+                kit::icon_button(
                     icons::PANEL_RIGHT_SVG,
                     16.0,
                     true,
@@ -125,7 +109,7 @@ impl FolioApp {
          -> Element<'_, Message> {
             let (badge_count, badge_col) = badge;
             let active = drawer == target;
-            let fg = rgba(if active { p.accent } else { p.muted_ink });
+            let fg = kit::rgba(if active { p.accent } else { p.muted_ink });
             let mut inner = row![
                 icons::icon_svg(icon_bytes, 13.0, fg),
                 text(label)
@@ -136,24 +120,13 @@ impl FolioApp {
             .spacing(4)
             .align_y(Alignment::Center);
             if badge_count > 0 {
-                inner = inner.push(
-                    container(text(format!("{badge_count}")).size(9.5).color(Color::WHITE))
-                        .padding([1, 5])
-                        .style(move |_| container::Style {
-                            background: Some(Background::Color(rgba(badge_col))),
-                            border: Border {
-                                radius: 8.0.into(),
-                                ..Border::default()
-                            },
-                            ..container::Style::default()
-                        }),
-                );
+                inner = inner.push(kit::count_badge(badge_count, badge_col, Color::WHITE, None));
             }
             container(
                 button(container(inner).width(Length::Fill).center_x(Length::Fill))
                     .width(Length::Fill)
                     .padding([6, 4])
-                    .style(move |_, status| pill_toggle_style(active, status, p))
+                    .style(move |_, status| kit::tab_toggle_style(active, status, p))
                     .on_press(Message::SelectRightDrawer(target)),
             )
             .id(Id::new(id_str))
@@ -201,15 +174,20 @@ impl FolioApp {
             RightDrawer::Spelling => self.view_spelling_drawer(),
         };
 
+        let body_pad: [u16; 2] = match drawer {
+            RightDrawer::Search | RightDrawer::Spelling => [0, 0],
+            RightDrawer::DocumentCitations | RightDrawer::AllBookmarks => [12, 14],
+        };
+
         let inner_r = self.window_inner_radius();
         container(
             column![
                 top_header,
-                hairline_h(p.border),
+                kit::hairline_h(p.border),
                 container(tabs).padding([8, 10]),
-                hairline_h(p.border),
+                kit::hairline_h(p.border),
                 container(body)
-                    .padding([12, 14])
+                    .padding(body_pad)
                     .width(Length::Fill)
                     .height(Length::Fill),
             ]
@@ -219,7 +197,7 @@ impl FolioApp {
         .width(Length::Fixed(404.0))
         .height(Length::Fill)
         .style(move |_| {
-            rounded_surface(
+            kit::rounded_surface(
                 p.chrome_bg,
                 iced::border::Radius {
                     top_left: 0.0,
@@ -247,17 +225,21 @@ impl FolioApp {
             || doc.citation_style != self.citation_style
             || doc.placement != self.placement;
         let scope_header: Element<'_, Message> = row![
-            text("This document").size(11.0).color(rgba(p.muted_ink)),
+            text("This document")
+                .size(11.0)
+                .color(kit::rgba(p.muted_ink)),
             space::horizontal(),
             if is_custom {
-                quiet_btn(
+                kit::subtle_button(
                     "Reset to default",
-                    false,
                     Message::ResetDocumentCitationsToDefault,
                     p,
                 )
             } else {
-                text("Default").size(10.5).color(rgba(p.muted_ink)).into()
+                text("Default")
+                    .size(10.5)
+                    .color(kit::rgba(p.muted_ink))
+                    .into()
             },
         ]
         .align_y(Alignment::Center)
@@ -265,27 +247,19 @@ impl FolioApp {
 
         let mut col = column![
             scope_header,
-            pick_list(
+            kit::dropdown(
                 styles,
                 Some(StyleChoice(doc.citation_style)),
                 Message::SelectDocumentCitationStyle,
-            )
-            .width(Length::Fill)
-            .text_size(12.0)
-            .padding([6, 10])
-            .style(move |_, status| pick_list_style(status, p))
-            .menu_style(move |_| pick_list_menu_style(p)),
-            pick_list(
+                p,
+            ),
+            kit::dropdown(
                 placements,
                 Some(PlacementChoice(doc.placement)),
                 Message::SelectDocumentPlacement,
-            )
-            .width(Length::Fill)
-            .text_size(12.0)
-            .padding([6, 10])
-            .style(move |_, status| pick_list_style(status, p))
-            .menu_style(move |_| pick_list_menu_style(p)),
-            hairline_h(p.border),
+                p,
+            ),
+            kit::hairline_h(p.border),
         ]
         .spacing(8);
 
@@ -293,7 +267,7 @@ impl FolioApp {
             col = col.push(
                 text("No citations in this document yet. Type [@ anywhere in the editor to search and insert from your bookmarks.")
                     .size(12.0)
-                    .color(rgba(p.muted_ink)),
+                    .color(kit::rgba(p.muted_ink)),
             );
         } else {
             let mut entries_col = column![].spacing(4);
@@ -313,26 +287,26 @@ impl FolioApp {
                     row![
                         text(format!("[{}] @{}", entry.number, entry.cite_key))
                             .size(12.0)
-                            .color(rgba(p.accent)),
+                            .color(kit::rgba(p.accent)),
                         space::horizontal(),
                         text(format!("{occ_count}×"))
                             .size(11.0)
-                            .color(rgba(p.muted_ink)),
+                            .color(kit::rgba(p.muted_ink)),
                     ],
-                    text(&entry.formatted_text).size(12.0).color(rgba(p.ink)),
+                    text(&entry.formatted_text)
+                        .size(12.0)
+                        .color(kit::rgba(p.ink)),
                     row![
-                        quiet_btn("Jump", false, Message::JumpToBlock(first_block), p),
-                        quiet_btn(
+                        kit::subtle_button("Jump", Message::JumpToBlock(first_block), p),
+                        kit::subtle_button(
                             "Enrich",
-                            false,
                             Message::TriggerEnrich(entry.cite_key.clone()),
-                            p
+                            p,
                         ),
-                        quiet_btn(
+                        kit::subtle_button(
                             "Edit",
-                            false,
                             Message::OpenCitationEditor(entry.cite_key.clone()),
-                            p
+                            p,
                         ),
                     ]
                     .spacing(4),
@@ -346,7 +320,7 @@ impl FolioApp {
                 });
                 entries_col = entries_col.push(item);
                 if idx + 1 < doc.formatted.entries.len() {
-                    entries_col = entries_col.push(hairline_h(p.border));
+                    entries_col = entries_col.push(kit::hairline_h(p.border));
                 }
             }
             col = col.push(scrollable(entries_col).height(Length::Fill));
@@ -381,8 +355,10 @@ impl FolioApp {
             let header = row![
                 self.view_domain_icon(&hit.domain),
                 column![
-                    text(truncate(&hit.title, 42)).size(12.5).color(rgba(p.ink)),
-                    text(meta_line).size(10.5).color(rgba(p.muted_ink)),
+                    text(truncate(&hit.title, 42))
+                        .size(12.5)
+                        .color(kit::rgba(p.ink)),
+                    text(meta_line).size(10.5).color(kit::rgba(p.muted_ink)),
                 ]
                 .spacing(2),
             ]
@@ -392,22 +368,23 @@ impl FolioApp {
             let mut row_col = column![header].spacing(4);
 
             if !hit.folder.is_empty() {
-                row_col = row_col.push(text(hit.folder).size(10.0).color(rgba(p.muted_ink)));
+                row_col = row_col.push(text(hit.folder).size(10.0).color(kit::rgba(p.muted_ink)));
             }
 
             if !hit.used_in_docs.is_empty() {
                 let mut tags_row = row![].spacing(4);
                 for doc_tag in hit.used_in_docs.iter().take(3) {
-                    let pill = container(text(doc_tag.clone()).size(10.0).color(rgba(p.accent)))
-                        .padding([2, 6])
-                        .style(move |_| container::Style {
-                            background: Some(Background::Color(rgba(p.selection))),
-                            border: Border {
-                                radius: 10.0.into(),
-                                ..Border::default()
-                            },
-                            ..container::Style::default()
-                        });
+                    let pill =
+                        container(text(doc_tag.clone()).size(10.0).color(kit::rgba(p.accent)))
+                            .padding([2, 6])
+                            .style(move |_| container::Style {
+                                background: Some(Background::Color(kit::rgba(p.selection))),
+                                border: Border {
+                                    radius: 10.0.into(),
+                                    ..Border::default()
+                                },
+                                ..container::Style::default()
+                            });
                     tags_row = tags_row.push(pill);
                 }
                 row_col = row_col.push(tags_row);
@@ -415,22 +392,12 @@ impl FolioApp {
 
             row_col = row_col.push(
                 row![
-                    quiet_btn(
-                        "Cite",
-                        false,
-                        Message::CiteBookmarkKey(hit.cite_key.clone()),
-                        p
-                    ),
-                    quiet_btn(
-                        "Enrich",
-                        false,
-                        Message::TriggerEnrich(hit.cite_key.clone()),
-                        p
-                    ),
-                    quiet_btn("Edit", false, Message::OpenCitationEditor(hit.cite_key), p),
+                    kit::subtle_button("Cite", Message::CiteBookmarkKey(hit.cite_key.clone()), p),
+                    kit::subtle_button("Enrich", Message::TriggerEnrich(hit.cite_key.clone()), p),
+                    kit::subtle_button("Edit", Message::OpenCitationEditor(hit.cite_key), p),
                     space::horizontal(),
-                    quiet_btn("Forget", false, Message::ForgetUrl(hit.url.clone()), p),
-                    quiet_btn("Site", false, Message::ForgetDomain(hit.domain), p),
+                    kit::subtle_button("Forget", Message::ForgetUrl(hit.url.clone()), p),
+                    kit::subtle_button("Site", Message::ForgetDomain(hit.domain), p),
                 ]
                 .spacing(3)
                 .align_y(Alignment::Center),
@@ -447,31 +414,34 @@ impl FolioApp {
                     .width(Length::Fill),
             );
             if idx + 1 < count {
-                list = list.push(hairline_h(p.border));
+                list = list.push(kit::hairline_h(p.border));
             }
         }
 
-        let filter_row = row![
-            segment_btn(
-                "All",
-                self.library_filter == LibraryFilter::All,
-                Message::SetLibraryFilter(LibraryFilter::All),
-                p,
-            ),
-            segment_btn(
-                "History",
-                self.library_filter == LibraryFilter::History,
-                Message::SetLibraryFilter(LibraryFilter::History),
-                p,
-            ),
-            segment_btn(
-                "Bookmarks",
-                self.library_filter == LibraryFilter::Bookmarks,
-                Message::SetLibraryFilter(LibraryFilter::Bookmarks),
-                p,
-            ),
-        ]
-        .spacing(4);
+        let filter_row = kit::segmented_control(
+            [
+                SegmentOption {
+                    label: "All",
+                    active: self.library_filter == LibraryFilter::All,
+                    on_press: Message::SetLibraryFilter(LibraryFilter::All),
+                    id: None,
+                },
+                SegmentOption {
+                    label: "History",
+                    active: self.library_filter == LibraryFilter::History,
+                    on_press: Message::SetLibraryFilter(LibraryFilter::History),
+                    id: None,
+                },
+                SegmentOption {
+                    label: "Bookmarks",
+                    active: self.library_filter == LibraryFilter::Bookmarks,
+                    on_press: Message::SetLibraryFilter(LibraryFilter::Bookmarks),
+                    id: None,
+                },
+            ],
+            true,
+            p,
+        );
 
         let pager = row![
             text(format!(
@@ -480,27 +450,25 @@ impl FolioApp {
                 self.bookmarks_page + 1
             ))
             .size(11.0)
-            .color(rgba(p.muted_ink)),
+            .color(kit::rgba(p.muted_ink)),
             space::horizontal(),
-            quiet_btn("Prev", false, Message::BookmarksPageStep(-1), p),
-            quiet_btn("Next", false, Message::BookmarksPageStep(1), p),
+            kit::subtle_button("Prev", Message::BookmarksPageStep(-1), p),
+            kit::subtle_button("Next", Message::BookmarksPageStep(1), p),
         ]
         .align_y(Alignment::Center)
         .spacing(4);
 
         column![
-            text_input(
+            kit::text_field(
                 "Search history and bookmarks by title or URL...",
-                &self.bookmarks_query
+                &self.bookmarks_query,
+                Message::BookmarksQueryChanged,
+                p,
             )
-            .id(Id::new("bookmarks-search"))
-            .on_input(Message::BookmarksQueryChanged)
-            .size(12.5)
-            .padding([7, 10])
-            .style(move |_, status| text_input_style(status, p)),
+            .id(Id::new("bookmarks-search")),
             filter_row,
             pager,
-            hairline_h(p.border),
+            kit::hairline_h(p.border),
             scrollable(list).height(Length::Fill),
         ]
         .spacing(8)
@@ -517,7 +485,7 @@ impl FolioApp {
             return container(
                 text("Add a # heading to navigate your document.")
                     .size(11.5)
-                    .color(rgba(p.muted_ink)),
+                    .color(kit::rgba(p.muted_ink)),
             )
             .padding([8, 6])
             .into();
@@ -527,7 +495,7 @@ impl FolioApp {
             let indent = (h.level.saturating_sub(1) as f32) * 12.0;
             let font_sz = if h.level == 1 { 12.5 } else { 12.0 };
             let fg = if h.level == 1 { p.ink } else { p.muted_ink };
-            let btn = button(text(&h.title).size(font_sz).color(rgba(fg)))
+            let btn = button(text(&h.title).size(font_sz).color(kit::rgba(fg)))
                 .width(Length::Fill)
                 .padding(Padding {
                     top: 6.0,
@@ -535,140 +503,151 @@ impl FolioApp {
                     bottom: 6.0,
                     left: 8.0 + indent,
                 })
-                .style(move |_, status| menu_row_style(status, p))
+                .style(move |_, status| kit::menu_row_style(status, p))
                 .on_press(Message::JumpToBlock(h.block_idx));
             list = list.push(btn);
         }
         scrollable(list).height(Length::Fill).into()
     }
 
-    fn view_focused_spelling_card<'a>(&'a self, focused: &DocSpellIssue) -> Element<'a, Message> {
+    fn view_focused_spelling_section<'a>(
+        &'a self,
+        focused: &DocSpellIssue,
+    ) -> Element<'a, Message> {
         let p = self.theme.palette();
         let suggestions = self.suggest_for_word(&focused.word, 3);
+        let has_suggestions = !suggestions.is_empty();
 
-        let mut sugg_row = row![].spacing(4);
-        if suggestions.is_empty() {
-            sugg_row = sugg_row.push(text("No suggestions").size(11.0).color(rgba(p.muted_ink)));
-        } else {
-            for s in suggestions {
-                let s_label = truncate(&s, 22);
-                sugg_row = sugg_row.push(
-                    button(
-                        text(s_label)
-                            .size(11.0)
-                            .wrapping(text::Wrapping::None)
-                            .color(rgba(p.accent)),
-                    )
-                    .padding([3, 7])
-                    .style(move |_, status| pill_toggle_style(false, status, p))
-                    .on_press(Message::ApplySpellSuggestion {
-                        block: focused.block,
-                        raw_range: focused.raw_range.clone(),
-                        word: focused.word.clone(),
-                        replacement: s,
-                    }),
-                );
+        let top_row = row![
+            kit::token_badge(
+                truncate(&focused.word, 24),
+                kit::spell_badge_bg(p),
+                kit::rgba(p.spell_error),
+            ),
+            space::horizontal(),
+            kit::subtle_button("Add", Message::AddWordToDictionary(focused.word.clone()), p),
+            kit::subtle_button(
+                "Ignore",
+                Message::IgnoreWordInSession(focused.word.clone()),
+                p,
+            ),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center);
+
+        let chips_el: Element<'a, Message> = if has_suggestions {
+            let mut sugg_row = row![].spacing(5).align_y(Alignment::Center);
+            for (idx, s) in suggestions.into_iter().enumerate() {
+                let s_label = truncate(&s, 18);
+                let msg = Message::ApplySpellSuggestion {
+                    block: focused.block,
+                    raw_range: focused.raw_range.clone(),
+                    word: focused.word.clone(),
+                    replacement: s,
+                };
+                let chip = if idx == 0 {
+                    kit::accent_chip(s_label, msg, p)
+                } else {
+                    kit::secondary_button(s_label, msg, p)
+                };
+                sugg_row = sugg_row.push(chip);
             }
+            sugg_row.wrap().into()
+        } else {
+            text("No suggestions")
+                .size(11.0)
+                .color(kit::rgba(p.muted_ink))
+                .into()
+        };
+
+        let mut action_row = row![container(chips_el).width(Length::Fill)]
+            .spacing(6)
+            .align_y(Alignment::Center);
+        if has_suggestions {
+            action_row = action_row.push(kit::with_id(
+                "spelling-fix-focused",
+                kit::primary_button("Fix", Message::AutoCorrectFocusedIssue, p),
+            ));
         }
 
-        container(
-            column![
-                row![
-                    text(truncate(&focused.word, 26))
-                        .size(13.0)
-                        .color(rgba(p.spell_error)),
-                    space::horizontal(),
-                    quiet_btn(
-                        "Add",
-                        false,
-                        Message::AddWordToDictionary(focused.word.clone()),
-                        p,
-                    ),
-                    quiet_btn(
-                        "Ignore",
-                        false,
-                        Message::IgnoreWordInSession(focused.word.clone()),
-                        p,
-                    ),
-                ]
-                .spacing(4)
-                .align_y(Alignment::Center),
-                sugg_row,
-            ]
-            .spacing(6),
-        )
-        .padding([8, 10])
-        .width(Length::Fill)
-        .style(move |_| bordered_card_surface(p))
-        .into()
+        column![top_row, action_row].spacing(7).into()
     }
 
     fn view_spelling_drawer(&self) -> Element<'_, Message> {
         let p = self.theme.palette();
         let issues = self.services.spell_cache.doc_issues();
-        let total = issues.len();
+        let dict_loaded = !self.services.spell_dict.is_empty();
+        let active_total = if self.spellcheck_enabled && dict_loaded {
+            issues.len()
+        } else {
+            0
+        };
 
-        let status_label = if !self.spellcheck_enabled {
-            "Spellcheck is paused".to_owned()
-        } else if self.services.spell_dict.is_empty() {
-            "Dictionary not loaded".to_owned()
-        } else if total == 0 {
+        let (header_title, dot_color) = if !self.spellcheck_enabled {
+            ("Spellcheck paused", kit::rgba(p.muted_ink))
+        } else if !dict_loaded {
+            ("Dictionary not loaded", kit::rgba(p.muted_ink))
+        } else {
+            ("Live check active", Color::from_rgb(0.12, 0.56, 0.31))
+        };
+
+        let header = row![
+            kit::status_dot(dot_color),
+            text(header_title).size(12.0).color(kit::rgba(p.ink)),
+            space::horizontal(),
+            kit::with_id(
+                "spelling-toggle-pause",
+                kit::secondary_button(
+                    if self.spellcheck_enabled {
+                        "Pause"
+                    } else {
+                        "Enable"
+                    },
+                    Message::ToggleSpellcheck,
+                    p,
+                ),
+            ),
+        ]
+        .spacing(7)
+        .align_y(Alignment::Center)
+        .into();
+
+        let empty_status_label = if !self.spellcheck_enabled {
+            "Click Enable to resume checking".to_owned()
+        } else if !dict_loaded {
+            "Add en.fst dictionary to enable checking".to_owned()
+        } else {
             "No spelling issues".to_owned()
-        } else if let Some(idx) = self.focused_spell_issue_idx.filter(|&i| i < total) {
-            format!("Issue {} of {total}", idx + 1)
-        } else {
-            format!(
-                "{total} spelling issue{}",
-                if total == 1 { "" } else { "s" }
-            )
         };
 
-        let status_color = if total > 0 && self.spellcheck_enabled {
-            p.spell_error
-        } else {
-            p.muted_ink
-        };
-        let status_trailing = Some(quiet_btn(
-            if self.spellcheck_enabled {
-                "Pause"
-            } else {
-                "Enable"
-            },
-            !self.spellcheck_enabled,
-            Message::ToggleSpellcheck,
-            p,
-        ));
-        let bulk_actions = Some(
-            row![
-                action_btn("Fix", Message::AutoCorrectFocusedIssue, p),
-                quiet_btn("Fix All", false, Message::AutoCorrectAllIssues, p),
-            ]
-            .spacing(4)
-            .align_y(Alignment::Center)
-            .into(),
-        );
-        let action_card = if self.spellcheck_enabled && !issues.is_empty() {
-            let focus_idx = self
-                .focused_spell_issue_idx
-                .filter(|&i| i < issues.len())
-                .unwrap_or(0);
-            Some(self.view_focused_spelling_card(&issues[focus_idx]))
-        } else {
-            None
-        };
+        let effective_focus = (active_total > 0).then(|| {
+            self.focused_spell_issue_idx
+                .filter(|&i| i < active_total)
+                .unwrap_or(0)
+        });
+
+        let bulk_action = (active_total > 0).then(|| {
+            kit::with_id(
+                "spelling-fix-all",
+                kit::secondary_button("Fix All", Message::AutoCorrectAllIssues, p),
+            )
+        });
+
+        let focused_section =
+            effective_focus.map(|idx| self.view_focused_spelling_section(&issues[idx]));
 
         view_match_review_panel(MatchReviewPanelSpec {
-            header: None,
-            status_label,
-            status_color,
-            status_trailing,
+            header,
+            total_matches: active_total,
+            focused_match_idx: effective_focus,
+            empty_status_label,
+            empty_status_color: p.muted_ink,
+            bulk_action,
             on_prev: Message::StepSpellingIssue { forward: false },
             on_next: Message::StepSpellingIssue { forward: true },
-            bulk_actions,
-            hint: "F7 / Shift+F7 step · Tab fixes active word",
-            action_card,
+            focused_section,
+            map_hint: "F7 / Shift+F7 · Tab fixes",
             minimap_data: Arc::clone(&self.spell_minimap_data),
-            focused_match_idx: self.focused_spell_issue_idx,
             colors: MatchReviewColors {
                 highlight: p.spell_error,
                 focus_bg: p.spell_focus_bg,

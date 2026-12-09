@@ -1,12 +1,9 @@
 //! Root `FolioApp::view`, custom window chrome, titlebar, tab pills, File menu, and status HUD.
 
-use super::widgets::{
-    chrome_toggle_style, elevated_popover_style, hairline_h, hairline_v, icon_chrome_btn,
-    menu_row_style, pill_toggle_style, rgba, rounded_surface, subtle_v_sep, truncate,
-};
+use super::widgets::truncate;
 use super::{FileMenuSubmenu, FolioApp, Message};
-use crate::icons;
 use crate::workspace::{DropZone, PaneId};
+use crate::{icons, kit};
 use folio_core::{KeyPrefix, KeymapMode};
 use iced::widget::{
     Id, button, column, container, mouse_area, opaque, pin, row, space, stack, text,
@@ -20,7 +17,7 @@ impl FolioApp {
         let workspace_view = self.view_pane_node(&self.workspace.root);
         let center_col = column![
             self.view_center_titlebar(),
-            hairline_h(palette.border),
+            kit::hairline_h(palette.border),
             container(workspace_view)
                 .id(Id::new("workspace-root"))
                 .width(Length::Fill)
@@ -34,18 +31,22 @@ impl FolioApp {
         if self.chrome.outline_open {
             main_row = main_row
                 .push(self.view_outline_sidebar())
-                .push(hairline_v(palette.border));
+                .push(kit::hairline_v(palette.border));
         }
 
         main_row = main_row.push(center_col);
 
         if self.chrome.right_panel_open {
             main_row = main_row
-                .push(hairline_v(palette.border))
+                .push(kit::hairline_v(palette.border))
                 .push(self.view_right_inspector(self.chrome.right_drawer_tab));
         }
 
-        let root_col = column![main_row, hairline_h(palette.border), self.view_status_hud()];
+        let root_col = column![
+            main_row,
+            kit::hairline_h(palette.border),
+            self.view_status_hud()
+        ];
         let outer_radius = self.window_outer_radius();
         let outer_border_width = if self.chrome.window_maximized {
             0.0
@@ -58,9 +59,9 @@ impl FolioApp {
             .height(Length::Fill)
             .padding(outer_border_width)
             .style(move |_| container::Style {
-                background: Some(Background::Color(rgba(palette.paper))),
+                background: Some(Background::Color(kit::rgba(palette.paper))),
                 border: Border {
-                    color: rgba(palette.border),
+                    color: kit::rgba(palette.border),
                     width: outer_border_width,
                     radius: outer_radius.into(),
                 },
@@ -210,38 +211,37 @@ impl FolioApp {
         } else {
             icons::WIN_MAXIMIZE_SVG
         };
-        let min_btn = icon_chrome_btn(
+        let min_btn = kit::icon_button(
             icons::WIN_MINIMIZE_SVG,
             14.0,
             false,
             Message::WindowMinimize,
             p,
         );
-        let max_btn = icon_chrome_btn(max_icon, 13.5, false, Message::WindowToggleMaximize, p);
-        let close_btn = button(icons::icon_svg(icons::CLOSE_SVG, 14.0, rgba(p.muted_ink)))
-            .padding([6, 7])
-            .style(move |_, status| {
-                let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
-                button::Style {
-                    background: if hovered {
-                        Some(Background::Color(Color::from_rgba(
-                            p.spell_error[0],
-                            p.spell_error[1],
-                            p.spell_error[2],
-                            0.18,
-                        )))
-                    } else {
-                        None
-                    },
-                    text_color: rgba(if hovered { p.spell_error } else { p.muted_ink }),
-                    border: Border {
-                        radius: 6.0.into(),
-                        ..Border::default()
-                    },
-                    ..button::Style::default()
-                }
-            })
-            .on_press(Message::WindowClose);
+        let max_btn = kit::icon_button(max_icon, 13.5, false, Message::WindowToggleMaximize, p);
+        let close_btn = button(icons::icon_svg(
+            icons::CLOSE_SVG,
+            14.0,
+            kit::rgba(p.muted_ink),
+        ))
+        .padding([6, 7])
+        .style(move |_, status| {
+            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: if hovered {
+                    Some(Background::Color(kit::rgba_alpha(p.spell_error, 0.18)))
+                } else {
+                    None
+                },
+                text_color: kit::rgba(if hovered { p.spell_error } else { p.muted_ink }),
+                border: Border {
+                    radius: 6.0.into(),
+                    ..Border::default()
+                },
+                ..button::Style::default()
+            }
+        })
+        .on_press(Message::WindowClose);
 
         row![min_btn, max_btn, close_btn]
             .spacing(2)
@@ -257,7 +257,7 @@ impl FolioApp {
         let mut bar = row![].spacing(6).align_y(Alignment::Center);
 
         if !self.chrome.outline_open {
-            bar = bar.push(icon_chrome_btn(
+            bar = bar.push(kit::icon_button(
                 icons::PANEL_LEFT_SVG,
                 16.0,
                 false,
@@ -266,7 +266,7 @@ impl FolioApp {
             ));
         }
 
-        let file_fg = rgba(if file_menu_open { p.accent } else { p.ink });
+        let file_fg = kit::rgba(if file_menu_open { p.accent } else { p.ink });
         let file_btn = button(
             row![
                 text("File").size(12.5).color(file_fg),
@@ -276,11 +276,11 @@ impl FolioApp {
             .align_y(Alignment::Center),
         )
         .padding([5, 9])
-        .style(move |_, status| chrome_toggle_style(file_menu_open, status, p))
+        .style(move |_, status| kit::chrome_toggle_style(file_menu_open, status, p))
         .on_press(Message::ToggleFileMenu);
         bar = bar.push(file_btn);
 
-        bar = bar.push(subtle_v_sep(p.border));
+        bar = bar.push(kit::subtle_v_sep(p.border));
 
         if let Some((pane_id, tabs, active_tab)) = self.workspace.single_pane_leaf() {
             let is_focused = self.workspace.focused_pane == pane_id;
@@ -302,11 +302,11 @@ impl FolioApp {
                 .map(|d| d.title.as_str())
                 .unwrap_or("Folio");
             bar = bar
-                .push(text(active_title).size(12.0).color(rgba(p.muted_ink)))
+                .push(text(active_title).size(12.0).color(kit::rgba(p.muted_ink)))
                 .push(self.view_titlebar_drag_spacer());
         }
 
-        bar = bar.push(icon_chrome_btn(
+        bar = bar.push(kit::icon_button(
             icons::SETTINGS_SVG,
             16.0,
             self.chrome.settings_open(),
@@ -316,14 +316,14 @@ impl FolioApp {
 
         if !self.chrome.right_panel_open {
             bar = bar
-                .push(icon_chrome_btn(
+                .push(kit::icon_button(
                     icons::PANEL_RIGHT_SVG,
                     16.0,
                     false,
                     Message::ToggleRightPanel,
                     p,
                 ))
-                .push(subtle_v_sep(p.border))
+                .push(kit::subtle_v_sep(p.border))
                 .push(self.view_window_controls());
         }
 
@@ -349,7 +349,7 @@ impl FolioApp {
             .width(Length::Fill)
             .align_y(Alignment::Center)
             .style(move |_| {
-                rounded_surface(
+                kit::rounded_surface(
                     p.chrome_bg,
                     iced::border::Radius {
                         top_left,
@@ -382,14 +382,16 @@ impl FolioApp {
                 entry.title.clone()
             };
 
-            let close_icon = icons::icon_svg(icons::CLOSE_SVG, 11.0, rgba(p.muted_ink));
+            let close_icon = icons::icon_svg(icons::CLOSE_SVG, 11.0, kit::rgba(p.muted_ink));
             let pill_content = row![
-                text(label)
-                    .size(12.0)
-                    .color(rgba(if is_active { p.ink } else { p.muted_ink })),
+                text(label).size(12.0).color(kit::rgba(if is_active {
+                    p.ink
+                } else {
+                    p.muted_ink
+                })),
                 button(close_icon)
                     .padding([2, 3])
-                    .style(move |_, status| menu_row_style(status, p))
+                    .style(move |_, status| kit::menu_row_style(status, p))
                     .on_press(Message::CloseTab(pane_id, idx)),
             ]
             .spacing(5)
@@ -397,16 +399,16 @@ impl FolioApp {
 
             let pill = container(pill_content).padding([4, 9]).style(move |_| {
                 let bg = if is_drop_hovered {
-                    rgba(p.selection)
+                    kit::rgba(p.selection)
                 } else if is_active {
-                    rgba(p.paper)
+                    kit::rgba(p.paper)
                 } else {
                     Color::TRANSPARENT
                 };
                 let (border_col, border_w) = if is_drop_hovered {
-                    (rgba(p.accent), 1.5)
+                    (kit::rgba(p.accent), 1.5)
                 } else if is_active && is_focused {
-                    (rgba(p.border), 1.0)
+                    (kit::rgba(p.border), 1.0)
                 } else {
                     (Color::TRANSPARENT, 0.0)
                 };
@@ -417,7 +419,7 @@ impl FolioApp {
                         width: border_w,
                         radius: 6.0.into(),
                     },
-                    text_color: Some(rgba(if is_active { p.ink } else { p.muted_ink })),
+                    text_color: Some(kit::rgba(if is_active { p.ink } else { p.muted_ink })),
                     ..container::Style::default()
                 }
             });
@@ -436,7 +438,7 @@ impl FolioApp {
             tab_row = tab_row.push(area);
         }
 
-        tab_row = tab_row.push(icon_chrome_btn(
+        tab_row = tab_row.push(kit::icon_button(
             icons::PLUS_SVG,
             14.0,
             false,
@@ -465,8 +467,8 @@ impl FolioApp {
                         has_sub: bool,
                         msg: Message|
          -> Element<'_, Message> {
-            let fg = rgba(if active { p.accent } else { p.ink });
-            let ic_col = rgba(if active { p.accent } else { p.muted_ink });
+            let fg = kit::rgba(if active { p.accent } else { p.ink });
+            let ic_col = kit::rgba(if active { p.accent } else { p.muted_ink });
             let mut inner = row![
                 icons::icon_svg(icon_bytes, 14.0, ic_col),
                 text(label).size(12.0).color(fg),
@@ -477,16 +479,16 @@ impl FolioApp {
             if has_sub {
                 inner = inner.push(icons::icon_svg(icons::CHEVRON_RIGHT_SVG, 13.0, ic_col));
             } else if !shortcut.is_empty() {
-                inner = inner.push(text(shortcut).size(10.5).color(rgba(p.muted_ink)));
+                inner = inner.push(text(shortcut).size(10.5).color(kit::rgba(p.muted_ink)));
             }
             button(inner)
                 .width(Length::Fill)
                 .padding([6, 10])
                 .style(move |_, status| {
                     if active {
-                        pill_toggle_style(true, status, p)
+                        kit::tab_toggle_style(true, status, p)
                     } else {
-                        menu_row_style(status, p)
+                        kit::menu_row_style(status, p)
                     }
                 })
                 .on_press(msg)
@@ -518,7 +520,7 @@ impl FolioApp {
                 true,
                 Message::SetFileMenuSubmenu(FileMenuSubmenu::Recent),
             ),
-            hairline_h(p.border),
+            kit::hairline_h(p.border),
             file_row(
                 icons::SAVE_SVG,
                 "Save",
@@ -535,7 +537,7 @@ impl FolioApp {
                 false,
                 Message::SaveAsActiveDocument,
             ),
-            hairline_h(p.border),
+            kit::hairline_h(p.border),
             file_row(
                 icons::EXPORT_SVG,
                 "Export As",
@@ -551,7 +553,7 @@ impl FolioApp {
             container(primary_col)
                 .width(Length::Fixed(menu_w))
                 .padding(6)
-                .style(move |_| elevated_popover_style(p)),
+                .style(move |_| kit::elevated_popover_surface(p)),
         );
 
         let backdrop = mouse_area(
@@ -581,7 +583,7 @@ impl FolioApp {
                 container(
                     text("No recent files yet")
                         .size(11.5)
-                        .color(rgba(p.muted_ink)),
+                        .color(kit::rgba(p.muted_ink)),
                 )
                 .padding([8, 10]),
             );
@@ -599,29 +601,31 @@ impl FolioApp {
                     .unwrap_or_default();
                 let item = button(
                     column![
-                        text(truncate(&name, 30)).size(12.0).color(rgba(p.ink)),
-                        text(parent).size(10.0).color(rgba(p.muted_ink)),
+                        text(truncate(&name, 30)).size(12.0).color(kit::rgba(p.ink)),
+                        text(parent).size(10.0).color(kit::rgba(p.muted_ink)),
                     ]
                     .spacing(1),
                 )
                 .width(Length::Fill)
                 .padding([5, 10])
-                .style(move |_, status| menu_row_style(status, p))
+                .style(move |_, status| kit::menu_row_style(status, p))
                 .on_press(Message::OpenRecentFile(path.clone()));
                 sub_col = sub_col.push(item);
             }
-            sub_col = sub_col.push(hairline_h(p.border)).push(
+            sub_col = sub_col.push(kit::hairline_h(p.border)).push(
                 button(
                     row![
-                        icons::icon_svg(icons::TRASH_SVG, 13.0, rgba(p.muted_ink)),
-                        text("Clear Recent").size(11.5).color(rgba(p.muted_ink)),
+                        icons::icon_svg(icons::TRASH_SVG, 13.0, kit::rgba(p.muted_ink)),
+                        text("Clear Recent")
+                            .size(11.5)
+                            .color(kit::rgba(p.muted_ink)),
                     ]
                     .spacing(7)
                     .align_y(Alignment::Center),
                 )
                 .width(Length::Fill)
                 .padding([6, 10])
-                .style(move |_, status| menu_row_style(status, p))
+                .style(move |_, status| kit::menu_row_style(status, p))
                 .on_press(Message::ClearRecentFiles),
             );
         }
@@ -629,7 +633,7 @@ impl FolioApp {
             container(sub_col)
                 .width(Length::Fixed(256.0))
                 .padding(6)
-                .style(move |_| elevated_popover_style(p)),
+                .style(move |_| kit::elevated_popover_surface(p)),
         );
         row![
             primary_card,
@@ -653,17 +657,17 @@ impl FolioApp {
         let export_row = |label: &'static str, ext: &'static str, msg: Message| {
             button(
                 row![
-                    icons::icon_svg(icons::FILE_TEXT_SVG, 13.5, rgba(p.muted_ink)),
-                    text(label).size(12.0).color(rgba(p.ink)),
+                    icons::icon_svg(icons::FILE_TEXT_SVG, 13.5, kit::rgba(p.muted_ink)),
+                    text(label).size(12.0).color(kit::rgba(p.ink)),
                     space::horizontal(),
-                    text(ext).size(10.5).color(rgba(p.muted_ink)),
+                    text(ext).size(10.5).color(kit::rgba(p.muted_ink)),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
             )
             .width(Length::Fill)
             .padding([6, 10])
-            .style(move |_, status| menu_row_style(status, p))
+            .style(move |_, status| kit::menu_row_style(status, p))
             .on_press(msg)
         };
         let sub_col = column![
@@ -678,7 +682,7 @@ impl FolioApp {
             container(sub_col)
                 .width(Length::Fixed(214.0))
                 .padding(6)
-                .style(move |_| elevated_popover_style(p)),
+                .style(move |_| kit::elevated_popover_surface(p)),
         );
         row![
             primary_card,
@@ -739,14 +743,14 @@ impl FolioApp {
         };
 
         let mut hud = row![
-            text(metrics).size(11.5).color(rgba(p.muted_ink)),
+            text(metrics).size(11.5).color(kit::rgba(p.muted_ink)),
             space::horizontal(),
         ]
         .spacing(8)
         .align_y(Alignment::Center);
 
         if !transient.is_empty() {
-            hud = hud.push(text(transient).size(11.5).color(rgba(if is_accent {
+            hud = hud.push(text(transient).size(11.5).color(kit::rgba(if is_accent {
                 p.accent
             } else {
                 p.muted_ink
@@ -758,7 +762,7 @@ impl FolioApp {
             .padding([5, 16])
             .width(Length::Fill)
             .style(move |_| {
-                rounded_surface(
+                kit::rounded_surface(
                     p.chrome_bg,
                     iced::border::Radius {
                         top_left: 0.0,

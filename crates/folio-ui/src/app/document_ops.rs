@@ -715,7 +715,7 @@ impl FolioApp {
             }
             RightDrawer::Search => {
                 self.input.editor_has_focus = false;
-                self.recompute_active_search();
+                self.refresh_search_on_drawer_activate();
                 operation::focus(Id::new("search-query-input"))
             }
             RightDrawer::Spelling => {

@@ -1205,6 +1205,14 @@ impl FolioApp {
     }
 
     pub(super) fn refresh_spell_minimap_cache(&mut self) {
+        if !self.spellcheck_enabled {
+            self.spell_minimap_data = self
+                .active_document()
+                .and_then(|open| open.doc.lock().ok())
+                .map(|buf| Arc::new(crate::match_review::build_match_minimap_from_doc(&buf, &[])))
+                .unwrap_or_default();
+            return;
+        }
         let minimap = self.services.spell_cache.minimap();
         let issues = self.services.spell_cache.doc_issues();
         self.spell_minimap_data = Arc::new(build_match_minimap_from_spell(&minimap, &issues));

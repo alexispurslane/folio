@@ -187,8 +187,24 @@ impl FolioApp {
     }
 
     /// Re-runs the active search query against the active document and refreshes both the
+    /// Recomputes all matches for the active document and synchronizes both the
     /// zoomed-out match minimap and wgpu highlight overlay.
     pub(super) fn recompute_active_search(&mut self) {
+        self.recompute_active_search_inner(false);
+    }
+
+    /// Recomputes matches and minimap when returning to the Search tab, preserving
+    /// any custom edited preview if the focused match itself has not changed.
+    pub(super) fn refresh_search_on_drawer_activate(&mut self) {
+        self.recompute_active_search_inner(true);
+    }
+
+    fn recompute_active_search_inner(&mut self, preserve_unchanged_preview: bool) {
+        let prev_focused = preserve_unchanged_preview
+            .then(|| self.search.focused_match().cloned())
+            .flatten();
+        let prev_override = self.search.preview_override.clone();
+
         let Some(doc_id) = self.active_doc_id() else {
             self.search.matches.clear();
             self.search.focused_idx = None;
@@ -233,10 +249,17 @@ impl FolioApp {
                     )
                 };
                 self.search.focused_idx = next_focus;
-                self.search.preview_override = next_focus
-                    .and_then(|i| found.get(i))
-                    .map(|m| m.expanded_replacement.clone())
-                    .unwrap_or_default();
+                let next_match = next_focus.and_then(|i| found.get(i));
+                let keep_custom = preserve_unchanged_preview
+                    && next_match.is_some()
+                    && next_match == prev_focused.as_ref();
+                self.search.preview_override = if keep_custom {
+                    prev_override
+                } else {
+                    next_match
+                        .map(|m| m.expanded_replacement.clone())
+                        .unwrap_or_default()
+                };
                 self.search.matches = found;
             }
             Err(err) => {

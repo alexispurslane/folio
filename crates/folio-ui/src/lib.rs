@@ -4,6 +4,7 @@ pub mod app;
 pub mod doc_widget;
 pub mod font_preview;
 pub mod icons;
+pub mod kit;
 pub mod match_review;
 pub mod render_list;
 pub mod settings;

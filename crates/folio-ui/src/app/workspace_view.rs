@@ -1,9 +1,9 @@
 //! Recursive split-pane tree rendering, leaf document surfaces, block hover chrome, and drag overlays.
 
-use super::widgets::{flat_surface, hairline_h, rgba};
 use super::{FolioApp, Message};
 use crate::doc_widget::{DocumentWidget, DocumentWidgetFlags, LiveTabModel, UnclampedPin};
 use crate::icons;
+use crate::kit;
 use crate::render_list::{
     VisibleBlockRect, VisibleImageRect, citation_popup_rect, resolve_gripper_target,
 };
@@ -112,7 +112,7 @@ impl FolioApp {
             .clip(true);
 
         let pane_body: Element<'_, Message> = if let Some(bar) = tab_bar {
-            column![bar, hairline_h(p.border), clipped_layers]
+            column![bar, kit::hairline_h(p.border), clipped_layers]
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .into()
@@ -145,7 +145,7 @@ impl FolioApp {
             space::horizontal().into()
         };
         let focus_bar_color = if is_focused {
-            rgba(p.accent)
+            kit::rgba(p.accent)
         } else {
             Color::TRANSPARENT
         };
@@ -167,7 +167,7 @@ impl FolioApp {
             container(tab_row).padding([4, 10]).width(Length::Fill),
         ])
         .width(Length::Fill)
-        .style(move |_| flat_surface(p.chrome_bg))
+        .style(move |_| kit::flat_surface(p.chrome_bg))
         .into()
     }
 
@@ -299,31 +299,22 @@ impl FolioApp {
                     )
                 },
             );
-        let replace_btn = button(text("Replace image…").size(11.5).color(rgba(p.ink)))
-            .padding([4, 9])
-            .style(move |_, status| {
-                let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
-                button::Style {
-                    background: Some(Background::Color(rgba(if hovered {
-                        p.selection
-                    } else {
-                        p.paper
-                    }))),
-                    text_color: rgba(if hovered { p.accent } else { p.ink }),
-                    border: Border {
-                        color: rgba(if hovered { p.accent } else { p.border }),
-                        width: 1.0,
-                        radius: 6.0.into(),
-                    },
-                    shadow: Shadow {
-                        color: Color::from_rgba(0.0, 0.0, 0.0, 0.18),
-                        offset: Vector::new(0.0, 2.0),
-                        blur_radius: 6.0,
-                    },
-                    ..button::Style::default()
-                }
-            })
-            .on_press(Message::ReplaceImageBlock(pane_id, br.block_idx));
+        let replace_btn = button(
+            text("Replace image…")
+                .size(11.5)
+                .wrapping(text::Wrapping::None)
+                .color(kit::rgba(p.ink)),
+        )
+        .padding([4, 9])
+        .style(move |_, status| button::Style {
+            shadow: Shadow {
+                color: Color::from_rgba(0.0, 0.0, 0.0, 0.18),
+                offset: Vector::new(0.0, 2.0),
+                blur_radius: 6.0,
+            },
+            ..kit::secondary_button_style(status, p)
+        })
+        .on_press(Message::ReplaceImageBlock(pane_id, br.block_idx));
         pin(replace_btn).x(btn_x).y(btn_y).into()
     }
 
@@ -336,19 +327,19 @@ impl FolioApp {
         let bar_y = (br.y + br.height - 11.0).max(8.0);
         let picker_x = (br.x + (br.width * 0.5 - 155.0).max(0.0)).max(16.0);
         let picker_y = bar_y + 20.0;
-        let plus_pill = button(text("+").size(12.0).color(rgba(p.muted_ink)))
+        let plus_pill = button(text("+").size(12.0).color(kit::rgba(p.muted_ink)))
             .padding([0, 7])
             .style(move |_, status| {
                 let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
                 button::Style {
                     background: Some(Background::Color(if hovered {
-                        rgba(p.selection)
+                        kit::rgba(p.selection)
                     } else {
-                        rgba(p.paper)
+                        kit::rgba(p.paper)
                     })),
-                    text_color: rgba(if hovered { p.accent } else { p.muted_ink }),
+                    text_color: kit::rgba(if hovered { p.accent } else { p.muted_ink }),
                     border: Border {
-                        color: rgba(if hovered { p.accent } else { p.border }),
+                        color: kit::rgba(if hovered { p.accent } else { p.border }),
                         width: 1.0,
                         radius: 9.0.into(),
                     },
@@ -362,8 +353,7 @@ impl FolioApp {
                 picker_y,
             ));
 
-        let mut subtle_line = rgba(p.border);
-        subtle_line.a = 0.65;
+        let subtle_line = kit::rgba_alpha(p.border, 0.65);
         let line_seg = move || {
             container(space::horizontal())
                 .width(Length::Fill)
@@ -516,7 +506,7 @@ impl FolioApp {
         let grip_icon = icons::icon_svg(
             icons::GRIP_SVG,
             14.0,
-            rgba(if is_selected { p.accent } else { p.muted_ink }),
+            kit::rgba(if is_selected { p.accent } else { p.muted_ink }),
         );
         let grip_visual = container(grip_icon)
             .width(Length::Fixed(22.0))
@@ -524,13 +514,13 @@ impl FolioApp {
             .center_x(Length::Fixed(22.0))
             .center_y(Length::Fixed(24.0))
             .style(move |_| container::Style {
-                background: Some(Background::Color(rgba(if is_selected {
+                background: Some(Background::Color(kit::rgba(if is_selected {
                     p.selection
                 } else {
                     p.chrome_bg
                 }))),
                 border: Border {
-                    color: rgba(if is_selected { p.accent } else { p.border }),
+                    color: kit::rgba(if is_selected { p.accent } else { p.border }),
                     width: 1.0,
                     radius: 5.0.into(),
                 },
@@ -563,7 +553,7 @@ impl FolioApp {
                 DropZone::Center => "center",
                 DropZone::TabSlot(_) => "slot",
             };
-            let box_el = container(text(label).size(12.0).color(rgba(if hovered {
+            let box_el = container(text(label).size(12.0).color(kit::rgba(if hovered {
                 p.paper
             } else {
                 p.accent
@@ -574,12 +564,11 @@ impl FolioApp {
             .center_x(w)
             .center_y(h)
             .style(move |_| {
-                let mut accent = rgba(p.accent);
-                accent.a = if hovered { 0.45 } else { 0.10 };
+                let accent = kit::rgba_alpha(p.accent, if hovered { 0.45 } else { 0.10 });
                 container::Style {
                     background: Some(Background::Color(accent)),
                     border: Border {
-                        color: rgba(p.accent),
+                        color: kit::rgba(p.accent),
                         width: if hovered { 2.0 } else { 1.0 },
                         radius: 4.0.into(),
                     },

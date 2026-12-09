@@ -741,6 +741,7 @@ impl FolioApp {
             }
         }
         self.resubmit_active_spell_job();
+        self.refresh_spell_minimap_cache();
         self.status_toast = if self.spellcheck_enabled {
             "Spellcheck enabled".into()
         } else {

@@ -5,6 +5,7 @@
 //! bulk actions, an optional focused-match action card slot, and a virtually clipped miniature
 //! document map highlighting every match pill across the manuscript.
 
+use crate::kit;
 use crate::theme::ThemePalette;
 use folio_core::{BlockData, DocumentBuffer};
 use folio_spell::{DocSpellIssue, DocumentMinimap};
@@ -13,7 +14,7 @@ use iced::advanced::renderer::{self, Quad};
 use iced::advanced::widget::tree::{self, Tree};
 use iced::advanced::{Clipboard, Shell, Widget};
 use iced::mouse;
-use iced::widget::{Id, button, column, container, row, scrollable, space, text};
+use iced::widget::{Id, column, container, row, scrollable, space, text};
 use iced::{Alignment, Background, Border, Color, Element, Event, Length, Rectangle, Shadow, Size};
 use std::ops::Range;
 use std::sync::Arc;
@@ -645,20 +646,27 @@ where
     }
 }
 
-/// Pluggable specification for the shared Match Review inspector panel (used by both Spelling
-/// and Search & Replace).
+/// Pluggable specification for the shared flat-hairline Match Review inspector panel
+/// (used by both Spelling and Search & Replace).
 pub struct MatchReviewPanelSpec<'a, Message> {
-    pub header: Option<Element<'a, Message>>,
-    pub status_label: String,
-    pub status_color: [f32; 4],
-    pub status_trailing: Option<Element<'a, Message>>,
+    /// Top feature header zone (Search mode/inputs or Spelling live-check bar).
+    pub header: Element<'a, Message>,
+    /// Number of active matches or issues available to step through.
+    pub total_matches: usize,
+    /// Zero-based index of the currently focused match/issue (if any).
+    pub focused_match_idx: Option<usize>,
+    /// Status text displayed in the toolbar when `total_matches == 0`.
+    pub empty_status_label: String,
+    pub empty_status_color: [f32; 4],
+    /// Optional document-wide secondary action on the right of the toolbar (`Replace All` / `Fix All`).
+    pub bulk_action: Option<Element<'a, Message>>,
     pub on_prev: Message,
     pub on_next: Message,
-    pub bulk_actions: Option<Element<'a, Message>>,
-    pub hint: &'a str,
-    pub action_card: Option<Element<'a, Message>>,
+    /// Optional flat focused-match action section rendered above the Document Map.
+    pub focused_section: Option<Element<'a, Message>>,
+    /// Quiet shortcut cue aligned right in the Document Map header.
+    pub map_hint: &'a str,
     pub minimap_data: Arc<MatchMinimapData>,
-    pub focused_match_idx: Option<usize>,
     pub colors: MatchReviewColors,
     pub minimap_scroll_id: &'static str,
     pub palette: ThemePalette,
@@ -666,98 +674,71 @@ pub struct MatchReviewPanelSpec<'a, Message> {
     pub on_select_block: Box<dyn Fn(usize) -> Message>,
 }
 
-fn rgba_color(c: [f32; 4]) -> Color {
-    Color::from_rgba(c[0], c[1], c[2], c[3])
-}
-
-fn nav_pill_btn<'a, Message: Clone + 'a>(
-    label: &'static str,
-    on_press: Message,
-    p: ThemePalette,
-) -> Element<'a, Message> {
-    button(
-        text(label)
-            .size(11.5)
-            .wrapping(text::Wrapping::None)
-            .color(rgba_color(p.ink)),
-    )
-    .padding([4, 9])
-    .style(move |_, status| {
-        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
-        button::Style {
-            background: if hovered {
-                Some(Background::Color(rgba_color(p.code_bg)))
-            } else {
-                None
-            },
-            text_color: rgba_color(p.ink),
-            border: Border {
-                color: rgba_color(p.border),
-                width: 1.0,
-                radius: 6.0.into(),
-            },
-            ..button::Style::default()
-        }
-    })
-    .on_press(on_press)
-    .into()
-}
-
-/// Renders the shared Match Review panel layout: optional feature header, status bar, Prev/Next
-/// navigation with optional bulk actions, hint line, optional focused-match action card, and the
-/// scrollable `DocumentMatchMinimap`.
+/// Renders the shared flat-hairline Match Review panel layout: top feature header,
+/// dedicated slim stepper + bulk toolbar, optional focused-match band above the map,
+/// and the framed scrollable `DocumentMatchMinimap`.
 pub fn view_match_review_panel<'a, Message: Clone + 'a>(
     spec: MatchReviewPanelSpec<'a, Message>,
 ) -> Element<'a, Message> {
     let p = spec.palette;
-    let mut col = column![].spacing(8);
+    let mut col = column![
+        container(spec.header).padding([10, 14]).width(Length::Fill),
+        kit::hairline_h(p.border),
+    ];
 
-    if let Some(header) = spec.header {
-        col = col.push(header);
+    let leading: Element<'a, Message> = if spec.total_matches > 0 {
+        let display_idx = spec
+            .focused_match_idx
+            .filter(|&i| i < spec.total_matches)
+            .unwrap_or(0);
+        kit::match_stepper(
+            display_idx + 1,
+            spec.total_matches,
+            spec.on_prev,
+            spec.on_next,
+            p,
+        )
+    } else {
+        text(spec.empty_status_label)
+            .size(11.5)
+            .color(kit::rgba(spec.empty_status_color))
+            .into()
+    };
+
+    let mut toolbar_row = row![leading, space::horizontal()]
+        .align_y(Alignment::Center)
+        .spacing(6);
+    if let Some(bulk) = spec.bulk_action {
+        toolbar_row = toolbar_row.push(bulk);
+    }
+    col = col.push(
+        container(toolbar_row)
+            .padding([7, 14])
+            .width(Length::Fill)
+            .align_y(Alignment::Center),
+    );
+
+    if let Some(section) = spec.focused_section {
+        col = col.push(kit::hairline_h(p.border));
+        col = col.push(
+            container(section)
+                .padding([10, 14])
+                .width(Length::Fill)
+                .style(move |_| kit::tinted_band_surface(p)),
+        );
     }
 
-    let mut status_row = row![
-        text(spec.status_label)
-            .size(12.0)
-            .color(rgba_color(spec.status_color)),
+    col = col.push(kit::hairline_h(p.border));
+
+    let map_header = row![
+        text("Document map")
+            .size(10.5)
+            .color(kit::rgba(p.muted_ink)),
         space::horizontal(),
+        text(spec.map_hint).size(10.5).color(kit::rgba(p.muted_ink)),
     ]
     .align_y(Alignment::Center)
     .spacing(6);
-    if let Some(trailing) = spec.status_trailing {
-        status_row = status_row.push(trailing);
-    }
-    col = col.push(status_row);
-
-    let mut nav_row = row![
-        nav_pill_btn("Prev", spec.on_prev, p),
-        nav_pill_btn("Next", spec.on_next, p),
-        space::horizontal(),
-    ]
-    .spacing(4)
-    .align_y(Alignment::Center);
-    if let Some(bulk) = spec.bulk_actions {
-        nav_row = nav_row.push(bulk);
-    }
-    col = col.push(nav_row);
-
-    if !spec.hint.is_empty() {
-        col = col.push(text(spec.hint).size(10.0).color(rgba_color(p.muted_ink)));
-    }
-
-    col = col.push(
-        container(space::horizontal())
-            .width(Length::Fill)
-            .height(Length::Fixed(1.0))
-            .style(move |_| container::Style {
-                background: Some(Background::Color(rgba_color(p.border))),
-                ..container::Style::default()
-            }),
-    );
-
-    if let Some(card) = spec.action_card {
-        col = col.push(card);
-    }
 
     let map_widget: Element<'a, Message> = DocumentMatchMinimap {
         data: spec.minimap_data,
@@ -769,12 +750,20 @@ pub fn view_match_review_panel<'a, Message: Clone + 'a>(
     }
     .into();
 
-    col = col.push(
-        scrollable(map_widget)
-            .id(Id::new(spec.minimap_scroll_id))
-            .height(Length::Fill)
-            .width(Length::Fill),
-    );
+    let map_zone = container(
+        column![
+            map_header,
+            scrollable(map_widget)
+                .id(Id::new(spec.minimap_scroll_id))
+                .height(Length::Fill)
+                .width(Length::Fill),
+        ]
+        .spacing(6)
+        .height(Length::Fill),
+    )
+    .padding([10, 14])
+    .width(Length::Fill)
+    .height(Length::Fill);
 
-    col.height(Length::Fill).into()
+    col.push(map_zone).height(Length::Fill).into()
 }
