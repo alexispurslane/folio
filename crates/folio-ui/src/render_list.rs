@@ -8,6 +8,7 @@ use folio_core::{
     BlockData, BlockType, CitationToken, DocPos, DocumentBuffer, EditorSession, RunStyle,
     project_block_data,
 };
+use folio_spell::{ActiveWordGhost, GhostKind, SharedSpellCache, SpellSpan};
 use folio_typo::{
     AlignmentMode, ArticleFont, BULLET_INDENT_PX, BlockCacheKey, BlockCacheLookup, GlyphAtlas,
     GlyphKey, MathLayout, MathLayoutEngine, NUMBERED_INDENT_PX, ParagraphLayoutEngine,
@@ -19,19 +20,19 @@ use std::ops::Range;
 use std::sync::Arc;
 
 /// GPU instance vertex payload shared by solid rectangles (`kind = 0`), grayscale glyphs
-/// (`kind = 1`), and RGB LCD subpixel glyphs (`kind = 2`).
+/// (`kind = 1`), RGB LCD subpixel glyphs (`kind = 2`), and analytical wavy underlines (`kind = 3`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct GpuQuad {
     /// Destination rect in physical pixels `[x, y, w, h]`.
     pub pos_size: [f32; 4],
-    /// Normalized atlas UV rect `[u0, v0, u1, v1]` (unused for solid rects).
+    /// Normalized atlas UV rect `[u0, v0, u1, v1]` (or local physical bounds `[0, 0, w, h]` for `kind = 3`).
     pub uv_rect: [f32; 4],
     /// Foreground sRGB `[r, g, b, a]`.
     pub fg_color: [f32; 4],
-    /// Background sRGB `[r, g, b, a]` directly beneath this glyph (for exact WGSL linear-light blending).
+    /// Background sRGB `[r, g, b, a]` directly beneath this glyph (or wave params for `kind = 3`).
     pub bg_color: [f32; 4],
-    /// `0 = solid rect`, `1 = grayscale glyph`, `2 = RGB LCD subpixel glyph`.
+    /// `0 = solid rect`, `1 = grayscale glyph`, `2 = RGB LCD subpixel glyph`, `3 = wavy underline`.
     pub kind: u32,
     pub _pad: [u32; 3],
 }
@@ -157,6 +158,30 @@ pub fn citation_popup_rect(
     (x, y, card_w, est_h)
 }
 
+/// Spellcheck rendering inputs passed into `build_document_frame`.
+#[derive(Clone, Default)]
+pub struct SpellFrameParams {
+    pub cache: Option<Arc<SharedSpellCache>>,
+    pub dict_epoch: u64,
+    pub enabled: bool,
+    /// Currently targeted misspelled word `(block_idx, raw_byte_range)` from Next/Prev or minimap click.
+    pub focused_issue: Option<(usize, Range<usize>)>,
+    /// Active inline ghost completion or autocorrection preview at the caret.
+    pub active_ghost: Option<ActiveWordGhost>,
+}
+
+impl std::fmt::Debug for SpellFrameParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpellFrameParams")
+            .field("has_cache", &self.cache.is_some())
+            .field("dict_epoch", &self.dict_epoch)
+            .field("enabled", &self.enabled)
+            .field("focused_issue", &self.focused_issue)
+            .field("active_ghost", &self.active_ghost)
+            .finish()
+    }
+}
+
 /// Parameters controlling how one document viewport frame is rendered.
 #[derive(Debug, Clone)]
 pub struct DocumentFrameParams {
@@ -183,6 +208,8 @@ pub struct DocumentFrameParams {
     /// Monotonic epoch incremented whenever resolved inline citation labels change, letting the
     /// generation-keyed block render cache skip re-projection on unchanged scroll frames.
     pub labels_epoch: u64,
+    /// Optional off-thread spellcheck cache, focused error highlight, and inline word ghost.
+    pub spell: SpellFrameParams,
 }
 
 /// Output of `build_document_frame`, ready to submit to `wgpu` and inspect in tests.
@@ -212,6 +239,8 @@ pub struct BlockQuadStyleKey {
     /// so cached 1/4-pixel subpixel glyph rasterization stays exact across vertical scrolling.
     pub origin_x_frac_bits: u32,
     pub has_math_engine: bool,
+    /// Fingerprint of this block's cached `SpellSpan` ranges (`0` when clean or spellcheck disabled).
+    pub spell_state_hash: u64,
 }
 
 /// Block-local inline citation bounding box in logical pixels relative to `(origin_x, origin_y)`.
@@ -1030,10 +1059,29 @@ where
     let has_search_overlap = search_match
         .as_ref()
         .is_some_and(|r| r.start.block <= block_idx && block_idx <= r.end.block);
+    let focused_spell_range = params
+        .spell
+        .focused_issue
+        .as_ref()
+        .and_then(|(b, r)| (*b == block_idx).then_some(r.clone()));
+    let spell_spans: Option<Arc<[SpellSpan]>> = if params.spell.enabled {
+        params
+            .spell
+            .cache
+            .as_ref()
+            .and_then(|c| c.block_spans(block_generation, params.spell.dict_epoch))
+    } else {
+        None
+    };
+    let spell_slice: &[SpellSpan] = spell_spans.as_deref().unwrap_or(&[]);
 
     // Three-state fast path for inactive, unhighlighted prose blocks:
     // NotCached -> shape + emit Full, Shaped -> emit Full, Full -> shift & copy quads only.
-    if cursor_in_block.is_none() && !has_selection_overlap && !has_search_overlap {
+    if cursor_in_block.is_none()
+        && !has_selection_overlap
+        && !has_search_overlap
+        && focused_spell_range.is_none()
+    {
         let ox_phys = origin_x * scale;
         let ox_floor = ox_phys.floor();
         let ox_frac = ox_phys - ox_floor;
@@ -1047,6 +1095,7 @@ where
             is_selected_block,
             origin_x_frac_bits: ox_frac.to_bits(),
             has_math_engine: math_engine.is_some(),
+            spell_state_hash: hash_spell_spans(spell_slice),
         };
 
         let (laid, full) = match block_cache.lookup(cache_key, style_key) {
@@ -1058,6 +1107,7 @@ where
                     ox_frac / scale,
                     is_dimmed_block,
                     is_selected_block,
+                    spell_slice,
                     palette,
                     typo,
                     scale,
@@ -1084,6 +1134,7 @@ where
                     ox_frac / scale,
                     is_dimmed_block,
                     is_selected_block,
+                    spell_slice,
                     palette,
                     typo,
                     scale,
@@ -1152,12 +1203,29 @@ where
     let search_disp = search_match
         .as_ref()
         .and_then(|r| intersect_docpos_to_display(r, block_idx, raw_len, &proj));
+    let spell_focus_disp = focused_spell_range.as_ref().map(|r| {
+        let s = proj.raw_to_display(r.start.min(raw_len));
+        let e = proj.raw_to_display(r.end.min(raw_len));
+        s..e
+    });
 
     let sel_covers_whole_empty = selection.as_ref().is_some_and(|r| {
         raw_len == 0 && r.start.block <= block_idx && r.end.block > block_idx
     });
 
     for line in &laid.lines {
+        if let Some(ref sfr) = spell_focus_disp {
+            emit_range_highlight(
+                line,
+                sfr,
+                origin_x,
+                origin_y,
+                palette.spell_focus_bg,
+                scale,
+                quads,
+                rect_count,
+            );
+        }
         if let Some(ref sr) = sel_disp {
             emit_range_highlight(
                 line,
@@ -1327,6 +1395,22 @@ where
         }
     }
 
+    if !spell_slice.is_empty() {
+        emit_spell_underlines(
+            &proj,
+            &laid,
+            spell_slice,
+            cursor_in_block,
+            focused_spell_range.as_ref(),
+            origin_x,
+            origin_y,
+            palette.spell_error,
+            scale,
+            quads,
+            rect_count,
+        );
+    }
+
     if let Some(raw_c) = cursor_in_block {
         let disp_c = proj.raw_to_display(raw_c);
         let local = laid.caret_rect_for_display_byte(disp_c);
@@ -1336,6 +1420,28 @@ where
             width: local.width,
             height: local.height,
         };
+
+        if let Some(ref ghost) = params.spell.active_ghost
+            && ghost.block == block_idx
+            && ghost.word_raw_range.end == raw_c
+        {
+            emit_active_word_ghost(
+                ghost,
+                &laid,
+                local,
+                origin_x,
+                origin_y,
+                typo,
+                palette,
+                scale,
+                params.raster_mode,
+                layout_engine,
+                atlas,
+                quads,
+                rect_count,
+                glyph_count,
+            );
+        }
     }
 
     laid.total_height
@@ -1350,6 +1456,7 @@ fn emit_static_block_quads(
     local_origin_x: f32,
     is_dimmed_block: bool,
     is_selected_block: bool,
+    spell_spans: &[SpellSpan],
     palette: &ThemePalette,
     typo: &TypographyConfig,
     scale: f32,
@@ -1365,6 +1472,7 @@ fn emit_static_block_quads(
             local_origin_x,
             is_dimmed_block,
             is_selected_block,
+            spell_spans,
             palette,
             typo,
             scale,
@@ -1383,6 +1491,7 @@ fn emit_static_block_quads(
         local_origin_x,
         is_dimmed_block,
         is_selected_block,
+        spell_spans,
         palette,
         typo,
         scale,
@@ -1400,6 +1509,7 @@ fn emit_static_block_quads_once(
     local_origin_x: f32,
     is_dimmed_block: bool,
     is_selected_block: bool,
+    spell_spans: &[SpellSpan],
     palette: &ThemePalette,
     typo: &TypographyConfig,
     scale: f32,
@@ -1540,11 +1650,236 @@ fn emit_static_block_quads_once(
         }
     }
 
+    if !spell_spans.is_empty() {
+        emit_spell_underlines(
+            proj,
+            laid,
+            spell_spans,
+            None,
+            None,
+            local_origin_x,
+            0.0,
+            palette.spell_error,
+            scale,
+            &mut quads,
+            &mut rect_count,
+        );
+    }
+
     CachedBlockQuads {
         quads,
         glyph_count,
         rect_count,
         citation_rects,
+    }
+}
+
+fn hash_spell_spans(spans: &[SpellSpan]) -> u64 {
+    if spans.is_empty() {
+        return 0;
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for sp in spans {
+        for v in [sp.raw_range.start as u64, sp.raw_range.end as u64] {
+            h ^= v;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    if h == 0 { 1 } else { h }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_spell_underlines(
+    proj: &folio_core::DisplayProjection,
+    laid: &PositionedParagraph,
+    spans: &[SpellSpan],
+    cursor_in_block: Option<usize>,
+    focused_range: Option<&Range<usize>>,
+    origin_x: f32,
+    origin_y: f32,
+    color: [f32; 4],
+    scale: f32,
+    quads: &mut Vec<GpuQuad>,
+    rect_count: &mut usize,
+) {
+    for sp in spans {
+        let is_focused = focused_range.is_some_and(|fr| fr == &sp.raw_range);
+        if !is_focused
+            && let Some(raw_c) = cursor_in_block
+            && sp.raw_range.start <= raw_c
+            && raw_c <= sp.raw_range.end
+        {
+            // Suppress wavy underline on the word actively being typed under the caret.
+            continue;
+        }
+        let disp_start = proj.raw_to_display(sp.raw_range.start);
+        let disp_end = proj.raw_to_display(sp.raw_range.end);
+        if disp_start >= disp_end {
+            continue;
+        }
+        for line in &laid.lines {
+            let mut min_x = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            for g in &line.glyphs {
+                if g.display_byte_range.start < disp_end && g.display_byte_range.end > disp_start {
+                    min_x = min_x.min(g.x);
+                    max_x = max_x.max(g.x + g.advance);
+                }
+            }
+            if min_x.is_finite() && max_x > min_x {
+                push_wavy_underline(
+                    quads,
+                    rect_count,
+                    origin_x + min_x,
+                    origin_y + line.baseline_y + 1.8,
+                    max_x - min_x,
+                    color,
+                    scale,
+                );
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_wavy_underline(
+    quads: &mut Vec<GpuQuad>,
+    rect_count: &mut usize,
+    x: f32,
+    y: f32,
+    w: f32,
+    color: [f32; 4],
+    scale: f32,
+) {
+    let w_phys = (w * scale).max(2.0);
+    let h_phys = (3.6 * scale).max(3.6);
+    let x_phys = (x * scale).round();
+    let y_phys = (y * scale).round();
+    quads.push(GpuQuad {
+        pos_size: [x_phys, y_phys, w_phys, h_phys],
+        uv_rect: [0.0, 0.0, w_phys, h_phys],
+        fg_color: color,
+        bg_color: [5.5 * scale, 0.68 * scale, h_phys, 0.0],
+        kind: 3,
+        _pad: [0; 3],
+    });
+    *rect_count += 1;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_active_word_ghost(
+    ghost: &ActiveWordGhost,
+    laid: &PositionedParagraph,
+    local_caret: Rect,
+    origin_x: f32,
+    origin_y: f32,
+    typo: &TypographyConfig,
+    palette: &ThemePalette,
+    scale: f32,
+    raster_mode: RasterMode,
+    layout_engine: &mut ParagraphLayoutEngine,
+    atlas: &mut GlyphAtlas,
+    quads: &mut Vec<GpuQuad>,
+    rect_count: &mut usize,
+    glyph_count: &mut usize,
+) {
+    let text = ghost.display_ghost_text();
+    if text.is_empty() {
+        return;
+    }
+
+    // Locate the line containing the caret so ghost glyphs sit on the exact same baseline.
+    let active_line = laid
+        .lines
+        .iter()
+        .min_by(|a, b| {
+            let da = (a.y_top - local_caret.y).abs();
+            let db = (b.y_top - local_caret.y).abs();
+            da.total_cmp(&db)
+        });
+    let Some(line) = active_line else {
+        return;
+    };
+
+    let has_trailing_glyphs = line
+        .glyphs
+        .iter()
+        .any(|g| g.x >= local_caret.x - 0.5 && g.advance > 0.0);
+
+    let mut ghost_typo = typo.clone();
+    ghost_typo.alignment = AlignmentMode::RaggedRight;
+    ghost_typo.enable_hyphenation = false;
+    ghost_typo.measure_px = 600.0;
+
+    let ghost_proj = project_block_data(&BlockData::text(&text), None, |_| None);
+    let ghost_laid = layout_engine.layout_projection(&ghost_proj, &ghost_typo);
+    let Some(g_line) = ghost_laid.lines.first() else {
+        return;
+    };
+
+    let ghost_w: f32 = g_line
+        .glyphs
+        .last()
+        .map(|g| g.x + g.advance)
+        .unwrap_or(0.0);
+    if ghost_w <= 0.5 {
+        return;
+    }
+
+    let ghost_x = origin_x + local_caret.x + 2.0;
+    let baseline_shift_y = origin_y + line.baseline_y - g_line.baseline_y;
+
+    // When editing mid-line (glyphs exist to the right of the caret) or showing an autocorrect
+    // hint, back the ghost with a subtle paper pill so it never collides visually with prose.
+    let bg_color = if has_trailing_glyphs || ghost.kind == GhostKind::Autocorrect {
+        let pad_x = 4.0;
+        let pill_x = ghost_x - pad_x * 0.5;
+        let pill_y = origin_y + line.y_top + 2.0;
+        let pill_w = ghost_w + pad_x * 1.5;
+        let pill_h = (line.line_height - 4.0).max(16.0);
+        push_rect(
+            quads,
+            rect_count,
+            pill_x - 1.0,
+            pill_y - 1.0,
+            pill_w + 2.0,
+            pill_h + 2.0,
+            palette.border,
+            scale,
+        );
+        push_rect(
+            quads,
+            rect_count,
+            pill_x,
+            pill_y,
+            pill_w,
+            pill_h,
+            palette.paper,
+            scale,
+        );
+        palette.paper
+    } else {
+        palette.paper
+    };
+
+    let fg_color = match ghost.kind {
+        GhostKind::Completion => palette.dimmed_ink,
+        GhostKind::Autocorrect => palette.muted_ink,
+    };
+
+    for g in &g_line.glyphs {
+        emit_positioned_glyph(
+            g,
+            ghost_x,
+            baseline_shift_y,
+            fg_color,
+            bg_color,
+            scale,
+            raster_mode,
+            atlas,
+            quads,
+            glyph_count,
+        );
     }
 }
 

@@ -1,0 +1,185 @@
+use folio_core::{DocPos, DocumentBuffer, EditorSession};
+use folio_spell::{
+    ActiveWordGhost, GhostKind, SharedSpellCache, SpellDictionary, SpellJob, SpellWorker,
+};
+use folio_typo::{FontLibrary, GlyphAtlas, ParagraphLayoutEngine, RasterMode, TypographyConfig};
+use folio_ui::{
+    DocumentFrameParams, FocusDimmingMode, PaperTheme, SpellFrameParams, UiBlockCache,
+    build_document_frame,
+};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+fn run_spell_worker(doc: &DocumentBuffer) -> Arc<SharedSpellCache> {
+    let dict = Arc::new(SpellDictionary::from_entries([
+        ("philosophy", 1),
+        ("and", 1),
+        ("of", 1),
+        ("the", 1),
+        ("world", 1),
+        ("phenomenology", 2),
+        ("hylomorphism", 3),
+    ]));
+    let cache = Arc::new(SharedSpellCache::new());
+    let worker = SpellWorker::spawn(dict, Arc::clone(&cache));
+    worker.submit(SpellJob {
+        snapshot: doc.snapshot(),
+        viewport_blocks: 0..doc.block_count(),
+        dict_epoch: 1,
+        personal: Arc::new(HashSet::new()),
+        session_ignore: Arc::new(HashSet::new()),
+        cited_authors: Arc::new(HashSet::new()),
+        enabled: true,
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while worker.has_pending_work() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    cache
+}
+
+fn frame_params(spell: SpellFrameParams) -> DocumentFrameParams {
+    DocumentFrameParams {
+        viewport_width: 960.0,
+        viewport_height: 700.0,
+        scroll_y: 0.0,
+        scale_factor: 1.0,
+        theme: PaperTheme::PaperLight,
+        typo: TypographyConfig::default(),
+        raster_mode: RasterMode::Grayscale,
+        focus_dimming: FocusDimmingMode::Off,
+        typewriter_scroll: false,
+        ime_preedit: None,
+        show_caret: true,
+        drop_indicator_y: None,
+        dragging_block: None,
+        selected_blocks: BTreeSet::new(),
+        image_dimensions: HashMap::new(),
+        labels_epoch: 0,
+        spell,
+    }
+}
+
+#[test]
+fn emits_wgsl_wavy_quads_for_misspelled_words_and_suppresses_word_under_caret() {
+    let mut doc = DocumentBuffer::from_markdown(
+        "The philosohy of the world.\n\nSecond block with hylomoprhism error.",
+    );
+    let spell_cache = run_spell_worker(&doc);
+    let mut layout = ParagraphLayoutEngine::new(FontLibrary::load_default());
+    let mut atlas = GlyphAtlas::new(1024, 1024);
+    let block_cache = UiBlockCache::new();
+
+    // Place caret on "philosohy" (bytes 4..13) in block 0 -> block 0 suppresses its squiggle
+    // while typing, whereas inactive block 1 still emits its wavy underline (kind == 3).
+    let mut session = EditorSession::new();
+    session.cursor = DocPos::new(0, 8);
+
+    let params = frame_params(SpellFrameParams {
+        cache: Some(Arc::clone(&spell_cache)),
+        dict_epoch: 1,
+        enabled: true,
+        focused_issue: None,
+        active_ghost: None,
+    });
+    let frame_typing = build_document_frame(
+        &mut doc,
+        &session,
+        &mut layout,
+        None,
+        &mut atlas,
+        &block_cache,
+        &params,
+        |_| None,
+    );
+    let wavy_while_typing: Vec<_> = frame_typing.quads.iter().filter(|q| q.kind == 3).collect();
+    // Block 1 has "Second", "block", "with", "hylomoprhism", "error" (all unknown in tiny dict -> >= 1 wavy quad).
+    let block0_wavy_count = wavy_while_typing
+        .iter()
+        .filter(|q| q.pos_size[1] < 90.0)
+        .count();
+    assert_eq!(block0_wavy_count, 0, "word under active caret must suppress squiggle");
+    assert!(!wavy_while_typing.is_empty(), "inactive misspelled block must emit kind=3 wavy quads");
+
+    // Move caret away from "philosohy" -> block 0 now emits its wavy underline quad!
+    session.cursor = DocPos::new(0, 0);
+    let frame_after = build_document_frame(
+        &mut doc,
+        &session,
+        &mut layout,
+        None,
+        &mut atlas,
+        &block_cache,
+        &params,
+        |_| None,
+    );
+    let block0_wavy_after = frame_after
+        .quads
+        .iter()
+        .filter(|q| q.kind == 3 && q.pos_size[1] < 90.0)
+        .count();
+    assert_eq!(block0_wavy_after, 1, "leaving misspelled word must reveal wavy underline");
+}
+
+#[test]
+fn emits_focused_spell_highlight_and_inline_word_ghost_glyphs_to_right_of_caret() {
+    let mut doc = DocumentBuffer::from_markdown("The phenomenol");
+    let spell_cache = run_spell_worker(&doc);
+    let mut layout = ParagraphLayoutEngine::new(FontLibrary::load_default());
+    let mut atlas = GlyphAtlas::new(1024, 1024);
+    let block_cache = UiBlockCache::new();
+    let mut session = EditorSession::new();
+    session.cursor = DocPos::new(0, 14);
+
+    let baseline_frame = build_document_frame(
+        &mut doc,
+        &session,
+        &mut layout,
+        None,
+        &mut atlas,
+        &block_cache,
+        &frame_params(SpellFrameParams::default()),
+        |_| None,
+    );
+
+    let ghost_frame = build_document_frame(
+        &mut doc,
+        &session,
+        &mut layout,
+        None,
+        &mut atlas,
+        &block_cache,
+        &frame_params(SpellFrameParams {
+            cache: Some(spell_cache),
+            dict_epoch: 1,
+            enabled: true,
+            focused_issue: Some((0, 4..14)),
+            active_ghost: Some(ActiveWordGhost {
+                block: 0,
+                word_raw_range: 4..14,
+                typed: "phenomenol".into(),
+                replacement: "phenomenology".into(),
+                kind: GhostKind::Completion,
+            }),
+        }),
+        |_| None,
+    );
+
+    assert!(
+        ghost_frame.glyph_count > baseline_frame.glyph_count,
+        "inline ghost 'ogy' must emit extra glyph quads"
+    );
+    assert!(
+        ghost_frame.quads.iter().any(|q| q.kind == 3),
+        "explicitly focused spelling issue must keep wavy underline visible"
+    );
+    let focus_color = PaperTheme::PaperLight.palette().spell_focus_bg;
+    assert!(
+        ghost_frame
+            .quads
+            .iter()
+            .any(|q| q.kind == 0 && q.fg_color == focus_color),
+        "focused spelling issue must emit spell_focus_bg highlight quad"
+    );
+}

@@ -208,6 +208,7 @@ fn end_to_end_firefox_wal_to_citation_autocomplete_csl_render_and_exports() {
         selected_blocks: BTreeSet::new(),
         image_dimensions: HashMap::new(),
         labels_epoch: 0,
+        spell: folio_ui::SpellFrameParams::default(),
     };
     let cache = UiBlockCache::new();
     let frame = build_document_frame(
@@ -426,6 +427,7 @@ fn verifies_200k_word_open_edit_resize_and_50k_bookmark_search_budgets() {
         selected_blocks: BTreeSet::new(),
         image_dimensions: HashMap::new(),
         labels_epoch: 0,
+        spell: folio_ui::SpellFrameParams::default(),
     };
 
     let cache = UiBlockCache::new();

@@ -36,6 +36,8 @@ impl PaperTheme {
                 code_bg: [0.937, 0.925, 0.898, 1.0],
                 border: [0.890, 0.875, 0.843, 1.0],
                 caret: [0.114, 0.306, 0.847, 1.0],
+                spell_error: [0.835, 0.196, 0.196, 0.92],
+                spell_focus_bg: [0.996, 0.878, 0.878, 1.0],
             },
             Self::WarmSepia => ThemePalette {
                 paper: [0.965, 0.941, 0.886, 1.0],
@@ -49,6 +51,8 @@ impl PaperTheme {
                 code_bg: [0.922, 0.886, 0.808, 1.0],
                 border: [0.859, 0.816, 0.729, 1.0],
                 caret: [0.604, 0.204, 0.071, 1.0],
+                spell_error: [0.765, 0.180, 0.145, 0.92],
+                spell_focus_bg: [0.955, 0.840, 0.790, 1.0],
             },
             Self::DarkInk => ThemePalette {
                 paper: [0.090, 0.094, 0.106, 1.0],
@@ -62,6 +66,8 @@ impl PaperTheme {
                 code_bg: [0.137, 0.145, 0.169, 1.0],
                 border: [0.184, 0.196, 0.227, 1.0],
                 caret: [0.431, 0.678, 0.988, 1.0],
+                spell_error: [0.945, 0.412, 0.412, 0.95],
+                spell_focus_bg: [0.365, 0.165, 0.180, 1.0],
             },
         }
     }
@@ -97,4 +103,6 @@ pub struct ThemePalette {
     pub code_bg: [f32; 4],
     pub border: [f32; 4],
     pub caret: [f32; 4],
+    pub spell_error: [f32; 4],
+    pub spell_focus_bg: [f32; 4],
 }

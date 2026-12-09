@@ -92,6 +92,27 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         return vec4<f32>(rgb, in.fg_color.a);
     }
 
+    if (in.kind == 3u) {
+        // Analytical gradient-corrected anti-aliased wavy spellcheck underline.
+        // `in.uv` carries local physical pixel coords `(x, y)` inside `[0..w, 0..h]`;
+        // `in.bg_color` packs `(period_px, half_stroke_px, quad_height_px, 0)`.
+        let period = max(in.bg_color.x, 4.0);
+        let half_stroke = max(in.bg_color.y, 0.55);
+        let h = max(in.bg_color.z, 3.0);
+        let amp = max((h - half_stroke * 2.0 - 0.8) * 0.5, 0.75);
+        let mid_y = h * 0.5;
+        let phase = (in.uv.x / period) * 6.2831853;
+        let wave_y = mid_y + amp * sin(phase);
+        let dy_dx = amp * (6.2831853 / period) * cos(phase);
+        let dist = abs(in.uv.y - wave_y) / sqrt(1.0 + dy_dx * dy_dx);
+        let alpha = (1.0 - smoothstep(half_stroke - 0.55, half_stroke + 0.55, dist)) * in.fg_color.a;
+        if (alpha <= 0.004) {
+            discard;
+        }
+        let rgb = select(in.fg_color.rgb, srgb_to_linear(in.fg_color.rgb), u.target_is_srgb != 0u);
+        return vec4<f32>(rgb, alpha);
+    }
+
     let sample_cov = textureSample(atlas_tex, atlas_samp, in.uv);
     let cov = select(vec3<f32>(sample_cov.r), sample_cov.rgb, in.kind == 2u) * in.fg_color.a;
     if (max(cov.x, max(cov.y, cov.z)) <= 0.002) {

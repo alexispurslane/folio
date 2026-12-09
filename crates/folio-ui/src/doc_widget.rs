@@ -802,6 +802,7 @@ where
             selected_blocks: tab.selected_blocks.clone(),
             image_dimensions,
             labels_epoch,
+            spell: crate::render_list::SpellFrameParams::default(),
         };
 
         let prepared = build_document_frame(

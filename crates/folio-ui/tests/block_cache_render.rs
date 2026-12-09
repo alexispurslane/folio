@@ -29,6 +29,7 @@ fn base_params(scroll_y: f64, labels_epoch: u64) -> DocumentFrameParams {
         selected_blocks: BTreeSet::new(),
         image_dimensions: HashMap::new(),
         labels_epoch,
+        spell: folio_ui::SpellFrameParams::default(),
     }
 }
 
