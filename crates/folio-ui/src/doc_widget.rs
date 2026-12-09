@@ -6,16 +6,22 @@
 //! auto-scroll, and IME input on the hot path without rebuilding Iced's view tree per keystroke.
 
 use crate::render_list::{
-    DocumentFrameParams, FocusDimmingMode, UiBlockCache, VisibleBlockRect, VisibleCitationRect,
-    VisibleImageRect, block_content_insets, build_document_frame, citation_popup_rect,
+    DocumentFrameParams, FocusDimmingMode, SpellFrameParams, UiBlockCache, VisibleBlockRect,
+    VisibleCitationRect, VisibleImageRect, block_content_insets, build_document_frame,
+    citation_popup_rect,
 };
 use crate::theme::PaperTheme;
 use crate::wgpu_doc::{DocumentPrimitive, SharedGlyphAtlas};
 use arc_swap::ArcSwap;
 use folio_core::{
-    BlockData, CitationTrigger, CommandEffect, DocPos, DocumentBuffer, EditorCommand,
-    EditorSession, Key, KeyOutcome, KeyPrefix, KeyStroke, KeymapDispatcher, KeymapMode,
-    detect_active_citation_trigger, project_block_data, resolve_citation_label, word_range_at,
+    BlockData, CitationTrigger, CommandEffect, DocPos, DocumentBuffer, DocumentSnapshot,
+    EditorCommand, EditorSession, Key, KeyOutcome, KeyPrefix, KeyStroke, KeymapDispatcher,
+    KeymapMode, detect_active_citation_trigger, project_block_data, resolve_citation_label,
+    word_range_at,
+};
+use folio_spell::{
+    ActiveWordGhost, CheckContext, SharedSpellCache, SpellDictionary, SpellJob, SpellWorker,
+    predict_word_ghost, word_ending_at,
 };
 use folio_typo::{
     AlignmentMode, ArticleFont, BlockCacheKey, MathLayoutEngine, ParagraphLayoutEngine, RasterMode,
@@ -30,7 +36,7 @@ use iced::keyboard::{self, key::Named};
 use iced::mouse;
 use iced::{Element, Event, Length, Rectangle, Size};
 use iced_wgpu::primitive::Renderer as PrimitiveRenderer;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -77,6 +83,14 @@ pub enum DocumentSignal {
         pane_local_x: f32,
         pane_local_y: f32,
         has_selection: bool,
+        click_pos: DocPos,
+    },
+    StepSpellingIssue {
+        pane_id: u64,
+        forward: bool,
+    },
+    ClearSpellFocus {
+        pane_id: u64,
     },
     AppCommand {
         pane_id: u64,
@@ -142,6 +156,7 @@ pub struct LiveTabModel {
     pub selected_blocks: BTreeSet<usize>,
     pub hovered_block: Option<usize>,
     pub hovered_citation: Option<VisibleCitationRect>,
+    pub active_word_ghost: Option<ActiveWordGhost>,
     drag_selection: Option<SelectionDragMode>,
     last_click_time: Option<Instant>,
     last_click_pos: (f32, f32),
@@ -179,6 +194,7 @@ impl LiveTabModel {
             selected_blocks: BTreeSet::new(),
             hovered_block: None,
             hovered_citation: None,
+            active_word_ghost: None,
             drag_selection: None,
             last_click_time: None,
             last_click_pos: (0.0, 0.0),
@@ -256,6 +272,65 @@ pub struct SharedRenderServices {
     pub labels_epoch: AtomicU64,
     pub image_dimensions: ArcSwap<HashMap<String, (u32, u32)>>,
     pub observed_scale: Arc<AtomicU32>,
+    pub spell_dict: Arc<SpellDictionary>,
+    pub spell_cache: Arc<SharedSpellCache>,
+    pub spell_worker: SpellWorker,
+    pub spell_dict_epoch: AtomicU64,
+    pub spell_personal: ArcSwap<HashSet<String>>,
+    pub spell_ignore: ArcSwap<HashSet<String>>,
+    pub spell_cited_authors: ArcSwap<HashSet<String>>,
+}
+
+impl SharedRenderServices {
+    /// Queues an off-UI-thread viewport-first spellcheck pass over `snapshot`.
+    pub fn submit_spell_job(
+        &self,
+        snapshot: DocumentSnapshot,
+        viewport_blocks: Range<usize>,
+        enabled: bool,
+    ) {
+        self.spell_worker.submit(SpellJob {
+            snapshot,
+            viewport_blocks,
+            dict_epoch: self.spell_dict_epoch.load(Ordering::Acquire),
+            personal: self.spell_personal.load_full(),
+            session_ignore: self.spell_ignore.load_full(),
+            cited_authors: self.spell_cited_authors.load_full(),
+            enabled,
+        });
+    }
+
+    /// Computes an inline completion or autocorrect ghost for the word directly behind the caret.
+    pub fn predict_active_ghost(
+        &self,
+        doc: &DocumentBuffer,
+        session: &EditorSession,
+        enabled: bool,
+    ) -> Option<ActiveWordGhost> {
+        if !enabled || self.spell_dict.is_empty() || session.selection().is_some() {
+            return None;
+        }
+        let pos = doc.clamp_pos(session.cursor);
+        let block = doc.block(pos.block);
+        let (prev_word, cur_word) = word_ending_at(&block.data, pos.offset)?;
+        let personal = self.spell_personal.load();
+        let ignore = self.spell_ignore.load();
+        let authors = self.spell_cited_authors.load();
+        let ctx = CheckContext {
+            personal: &personal,
+            session_ignore: &ignore,
+            cited_authors: &authors,
+        };
+        let ngrams = self.spell_cache.ngrams();
+        predict_word_ghost(
+            pos.block,
+            prev_word.as_deref(),
+            &cur_word,
+            &self.spell_dict,
+            &ngrams,
+            &ctx,
+        )
+    }
 }
 
 /// Custom Iced widget rendering a two-level typed-block document via direct `wgpu` `Primitive`.
@@ -268,6 +343,8 @@ pub struct DocumentWidget<Message> {
     pub block_drag_pending: bool,
     pub block_drag_active: Option<usize>,
     pub drop_indicator_y: Option<f32>,
+    pub spellcheck_enabled: bool,
+    pub focused_spell_issue: Option<(usize, Range<usize>)>,
     pub tab: Arc<Mutex<LiveTabModel>>,
     pub services: Arc<SharedRenderServices>,
     pub theme: PaperTheme,
@@ -576,6 +653,11 @@ where
                             pane_id: self.pane_id,
                         }));
                     }
+                    if self.focused_spell_issue.is_some() {
+                        shell.publish((self.on_signal)(DocumentSignal::ClearSpellFocus {
+                            pane_id: self.pane_id,
+                        }));
+                    }
                     shell.request_redraw();
                     shell.capture_event();
                 } else if self.accepts_keyboard
@@ -629,13 +711,15 @@ where
                             pane_id: self.pane_id,
                         }));
                     }
-                    let has_selection = self.handle_right_press(pos.x, pos.y, bounds.width);
+                    let (has_selection, click_pos) =
+                        self.handle_right_press(pos.x, pos.y, bounds.width);
                     shell.request_redraw();
                     shell.publish((self.on_signal)(DocumentSignal::ContextMenuRequested {
                         pane_id: self.pane_id,
                         pane_local_x: pos.x,
                         pane_local_y: pos.y,
                         has_selection,
+                        click_pos,
                     }));
                     shell.capture_event();
                 }
@@ -721,6 +805,27 @@ where
                     }
                 }
 
+                if !self.autocomplete_open {
+                    if matches!(key, keyboard::Key::Named(Named::F7)) {
+                        shell.publish((self.on_signal)(DocumentSignal::StepSpellingIssue {
+                            pane_id: self.pane_id,
+                            forward: !modifiers.shift(),
+                        }));
+                        shell.capture_event();
+                        return;
+                    }
+                    if matches!(key, keyboard::Key::Named(Named::Tab))
+                        && !modifiers.shift()
+                        && !modifiers.control()
+                        && !modifiers.alt()
+                        && !modifiers.logo()
+                        && self.try_accept_active_word_ghost(shell)
+                    {
+                        shell.capture_event();
+                        return;
+                    }
+                }
+
                 let Some(stroke) = translate_iced_key(key, *modifiers, text.as_deref()) else {
                     return;
                 };
@@ -802,7 +907,17 @@ where
             selected_blocks: tab.selected_blocks.clone(),
             image_dimensions,
             labels_epoch,
-            spell: crate::render_list::SpellFrameParams::default(),
+            spell: SpellFrameParams {
+                cache: Some(Arc::clone(&self.services.spell_cache)),
+                dict_epoch: self.services.spell_dict_epoch.load(Ordering::Acquire),
+                enabled: self.spellcheck_enabled,
+                focused_issue: self.focused_spell_issue.clone(),
+                active_ghost: if self.accepts_keyboard && !self.autocomplete_open {
+                    tab.active_word_ghost.clone()
+                } else {
+                    None
+                },
+            },
         };
 
         let prepared = build_document_frame(
@@ -1022,6 +1137,11 @@ impl<Message> DocumentWidget<Message> {
         if tab.session.cursor.block != prev_block && prev_block < doc.block_count() {
             doc.commit_transient_edit(prev_block);
         }
+        tab.active_word_ghost = self.services.predict_active_ghost(
+            &doc,
+            &tab.session,
+            self.spellcheck_enabled && !self.autocomplete_open,
+        );
         had_block_sel && tab.selected_blocks.is_empty()
     }
 
@@ -1124,13 +1244,13 @@ impl<Message> DocumentWidget<Message> {
         }
     }
 
-    fn handle_right_press(&self, local_x: f32, local_y: f32, viewport_width: f32) -> bool {
+    fn handle_right_press(&self, local_x: f32, local_y: f32, viewport_width: f32) -> (bool, DocPos) {
         let Ok(mut tab) = self.tab.lock() else {
-            return false;
+            return (false, DocPos::new(0, 0));
         };
         let doc_arc = Arc::clone(&tab.doc);
         let Ok(doc) = doc_arc.lock() else {
-            return false;
+            return (false, DocPos::new(0, 0));
         };
         let pos = self.hit_test_pos(&doc, &tab, local_x, local_y, viewport_width);
         let inside_existing = tab
@@ -1141,7 +1261,71 @@ impl<Message> DocumentWidget<Message> {
             tab.session.cursor = pos;
             tab.session.clear_selection();
         }
-        tab.session.selection().is_some()
+        (tab.session.selection().is_some(), pos)
+    }
+
+    fn visible_block_range_for(tab: &LiveTabModel, doc: &DocumentBuffer) -> Range<usize> {
+        let total = doc.block_count();
+        if let (Some(first), Some(last)) = (tab.visible_blocks.first(), tab.visible_blocks.last()) {
+            first.block_idx..(last.block_idx + 1).min(total)
+        } else {
+            let cur = doc.clamp_pos(tab.session.cursor).block;
+            cur.saturating_sub(10)..(cur + 30).min(total)
+        }
+    }
+
+    fn try_accept_active_word_ghost(&self, shell: &mut Shell<'_, Message>) -> bool {
+        let Ok(mut tab) = self.tab.lock() else {
+            return false;
+        };
+        let Some(ghost) = tab.active_word_ghost.clone() else {
+            return false;
+        };
+        if tab.session.selection().is_some()
+            || tab.session.cursor != DocPos::new(ghost.block, ghost.word_raw_range.end)
+        {
+            return false;
+        }
+        let doc_arc = Arc::clone(&tab.doc);
+        let Ok(mut doc) = doc_arc.lock() else {
+            return false;
+        };
+        if ghost.block >= doc.block_count() {
+            return false;
+        }
+        let current_text = doc.block_text(ghost.block);
+        if current_text.get(ghost.word_raw_range.clone()) != Some(ghost.typed.as_str()) {
+            tab.active_word_ghost = None;
+            return false;
+        }
+        let range = DocPos::new(ghost.block, ghost.word_raw_range.start)
+            ..DocPos::new(ghost.block, ghost.word_raw_range.end);
+        let out = doc.replace_range(range, &ghost.replacement, tab.session.cursor);
+        tab.session.cursor = out.new_cursor;
+        tab.session.clear_selection();
+        tab.active_word_ghost = None;
+        if !self.typewriter_scroll {
+            tab.scroll_caret_into_view(&doc);
+        }
+        let vis = Self::visible_block_range_for(&tab, &doc);
+        self.services
+            .submit_spell_job(doc.snapshot(), vis, self.spellcheck_enabled);
+        let doc_id = tab.doc_id;
+        let version = doc.version();
+        let word_count = doc.total_words();
+        let block_count = doc.non_empty_block_count();
+        drop(doc);
+        drop(tab);
+
+        shell.request_redraw();
+        shell.publish((self.on_signal)(DocumentSignal::DocumentMutated {
+            pane_id: self.pane_id,
+            doc_id,
+            version,
+            word_count,
+            block_count,
+        }));
+        true
     }
 
     fn move_visual_vertical(
@@ -1231,11 +1415,19 @@ impl<Message> DocumentWidget<Message> {
         if !self.typewriter_scroll {
             tab.scroll_caret_into_view(&doc);
         }
+        let trigger = check_trigger(&doc, tab.session.cursor);
+        tab.active_word_ghost = self.services.predict_active_ghost(
+            &doc,
+            &tab.session,
+            self.spellcheck_enabled && trigger.is_none(),
+        );
+        let vis = Self::visible_block_range_for(&tab, &doc);
+        self.services
+            .submit_spell_job(doc.snapshot(), vis, self.spellcheck_enabled);
         let doc_id = tab.doc_id;
         let version = doc.version();
         let word_count = doc.total_words();
         let block_count = doc.non_empty_block_count();
-        let trigger = check_trigger(&doc, tab.session.cursor);
         let caret_rect = tab.last_caret_rect;
         drop(doc);
         drop(tab);
@@ -1522,12 +1714,28 @@ impl<Message> DocumentWidget<Message> {
             || prev_block_had_citations
             || cur_block_has_citations;
         let trigger = check_trigger(&doc, tab.session.cursor);
+        tab.active_word_ghost = self.services.predict_active_ghost(
+            &doc,
+            &tab.session,
+            self.spellcheck_enabled && trigger.is_none(),
+        );
+        if mutated {
+            let vis = Self::visible_block_range_for(&tab, &doc);
+            self.services
+                .submit_spell_job(doc.snapshot(), vis, self.spellcheck_enabled);
+        }
         let caret_rect = tab.last_caret_rect;
         let isearch_q = tab.session.isearch.as_ref().map(|s| s.query.clone());
         drop(doc);
         drop(tab);
 
         shell.request_redraw();
+
+        if self.focused_spell_issue.is_some() {
+            shell.publish((self.on_signal)(DocumentSignal::ClearSpellFocus {
+                pane_id: self.pane_id,
+            }));
+        }
 
         if cleared_block_sel {
             shell.publish((self.on_signal)(DocumentSignal::BlockSelectionCleared {

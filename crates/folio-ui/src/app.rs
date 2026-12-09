@@ -11,6 +11,7 @@ use crate::render_list::{
     citation_popup_rect, compute_image_display_rect, resolve_gripper_target,
 };
 use crate::settings::AppSettings;
+use crate::spell_minimap::{SpellingMinimap, focused_issue_minimap_y};
 use crate::theme::PaperTheme;
 use crate::wgpu_doc::SharedGlyphAtlas;
 use crate::workspace::{DocId, DropZone, PaneId, PaneNode, SplitAxis, TabId, WorkspaceLayout};
@@ -29,6 +30,9 @@ use folio_core::{
     BlockData, BlockType, CitationOccurrence, CitationTrigger, CommandEffect, DocPos,
     DocumentBuffer, EditorCommand, HeadingEntry, KeyPrefix, KeymapMode,
     extract_document_citations, extract_headings, reconcile_bibliography,
+};
+use folio_spell::{
+    CheckContext, PersonalDictionary, SharedSpellCache, SpellDictionary, SpellWorker,
 };
 use folio_typo::{
     AlignmentMode, ArticleFont, ConvergenceJob, ConvergenceScope, FontLibrary,
@@ -183,6 +187,7 @@ pub enum RightDrawer {
     DocumentCitations,
     AllBookmarks,
     HeadingOutline,
+    Spelling,
 }
 
 /// Active tab drag state while dragging a tab pill across panes or drop zones.
@@ -280,6 +285,15 @@ struct CachedImage {
     height: u32,
 }
 
+/// Spelling context captured when the user right-clicks a red-underlined word.
+#[derive(Debug, Clone)]
+struct ContextSpellHit {
+    block: usize,
+    raw_range: std::ops::Range<usize>,
+    word: String,
+    suggestions: Vec<String>,
+}
+
 /// Floating right-click editor context menu.
 #[derive(Debug, Clone)]
 struct ContextMenuState {
@@ -287,6 +301,7 @@ struct ContextMenuState {
     x: f32,
     y: f32,
     has_selection: bool,
+    spell_hit: Option<ContextSpellHit>,
 }
 
 /// Centered modal editor state for editing a stored citation's full scholarly metadata.
@@ -506,6 +521,23 @@ pub enum Message {
     KillRingQueryChanged(String),
     KillRingPick(usize),
     CloseKillRingPicker,
+
+    // Spellcheck controls, right-click suggestions, and Spelling minimap drawer
+    ToggleSpellcheck,
+    ApplySpellSuggestion {
+        block: usize,
+        raw_range: std::ops::Range<usize>,
+        word: String,
+        replacement: String,
+    },
+    AddWordToDictionary(String),
+    IgnoreWordInSession(String),
+    StepSpellingIssue {
+        forward: bool,
+    },
+    FocusSpellingIssueAt(usize),
+    AutoCorrectFocusedIssue,
+    AutoCorrectAllIssues,
 }
 
 /// Root Iced application state for Folio.
@@ -548,6 +580,12 @@ pub struct FolioApp {
     pub placement: BibliographyPlacement,
     pub spellcheck_enabled: bool,
 
+    personal_dict: PersonalDictionary,
+    session_ignore_words: HashSet<String>,
+    last_spell_revision: u64,
+    focused_spell_issue_idx: Option<usize>,
+    focused_spell_issue: Option<(usize, std::ops::Range<usize>)>,
+
     active_drawer: Option<RightDrawer>,
     settings_open: bool,
     editor_has_focus: bool,
@@ -583,6 +621,11 @@ impl FolioApp {
             .map(|d| MathLayoutEngine::new(Arc::clone(d), 0));
         let layout_engine = ParagraphLayoutEngine::new(fonts);
         let block_cache = Arc::new(UiBlockCache::new());
+        let spell_dict = Arc::new(SpellDictionary::load_default().unwrap_or_else(SpellDictionary::empty));
+        let spell_cache = Arc::new(SharedSpellCache::new());
+        let spell_worker = SpellWorker::spawn(Arc::clone(&spell_dict), Arc::clone(&spell_cache));
+        let personal_dict = PersonalDictionary::load_default();
+        let initial_personal = Arc::new(personal_dict.words().clone());
         let services = Arc::new(SharedRenderServices {
             layout: Mutex::new(layout_engine),
             math: math_engine,
@@ -592,6 +635,13 @@ impl FolioApp {
             labels_epoch: AtomicU64::new(0),
             image_dimensions: ArcSwap::from_pointee(HashMap::new()),
             observed_scale: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
+            spell_dict,
+            spell_cache,
+            spell_worker,
+            spell_dict_epoch: AtomicU64::new(1),
+            spell_personal: ArcSwap::new(initial_personal),
+            spell_ignore: ArcSwap::from_pointee(HashSet::new()),
+            spell_cited_authors: ArcSwap::from_pointee(HashSet::new()),
         });
 
         let height_worker = HeightConvergenceWorker::spawn_with_cache(block_cache);
@@ -776,6 +826,11 @@ impl FolioApp {
             citation_style: settings.citation_style,
             placement: settings.placement,
             spellcheck_enabled: settings.spellcheck_enabled,
+            personal_dict,
+            session_ignore_words: HashSet::new(),
+            last_spell_revision: 0,
+            focused_spell_issue_idx: None,
+            focused_spell_issue: None,
             active_drawer: settings.active_drawer,
             settings_open: false,
             editor_has_focus: true,
@@ -808,6 +863,7 @@ impl FolioApp {
         }
 
         app.ensure_document_images_loaded(first_doc_id);
+        app.resubmit_active_spell_job();
         boot_tasks.push(app.refresh_document_citations(first_doc_id, true));
         if app.active_drawer == Some(RightDrawer::AllBookmarks) {
             boot_tasks.push(app.refresh_bookmarks_drawer_cache());
@@ -861,9 +917,11 @@ impl FolioApp {
     fn subscription(&self) -> Subscription<Message> {
         let mut subs = Vec::new();
 
-        // Only poll for background height convergence or favicon batches while work is actually
-        // in flight so idle reading and steady-state scrolling consume zero CPU/GPU wakeups.
+        // Only poll for background height convergence, spellcheck, or favicon batches while work
+        // is actually in flight so idle reading and steady-state scrolling consume zero wakeups.
         if self.height_worker.has_pending_work()
+            || self.services.spell_worker.has_pending_work()
+            || self.last_spell_revision != self.services.spell_cache.revision()
             || self.has_pending_bg_favicons.load(Ordering::Acquire)
         {
             subs.push(time::every(Duration::from_millis(75)).map(|_| Message::ConvergenceTick));
@@ -966,6 +1024,11 @@ impl FolioApp {
                 {
                     self.last_images_epoch = tab.images_layout_epoch;
                 }
+                let spell_rev = self.services.spell_cache.revision();
+                if spell_rev != self.last_spell_revision {
+                    self.last_spell_revision = spell_rev;
+                    self.reconcile_focused_spell_issue();
+                }
                 Task::none()
             }
 
@@ -992,6 +1055,7 @@ impl FolioApp {
                 self.autocomplete = None;
                 self.editor_has_focus = true;
                 self.sync_active_inline_labels();
+                self.resubmit_active_spell_job();
                 Task::none()
             }
 
@@ -1001,8 +1065,11 @@ impl FolioApp {
                 self.dismiss_pane_popups();
                 self.hovered_block = None;
                 self.autocomplete = None;
+                self.focused_spell_issue_idx = None;
+                self.focused_spell_issue = None;
                 self.editor_has_focus = true;
                 self.sync_active_inline_labels();
+                self.resubmit_active_spell_job();
                 Task::none()
             }
 
@@ -1267,7 +1334,222 @@ impl FolioApp {
                     let fav_task = self.refresh_bookmarks_drawer_cache();
                     return Task::batch([operation::focus(Id::new("bookmarks-search")), fav_task]);
                 }
+                if self.active_drawer == Some(RightDrawer::Spelling) {
+                    self.resubmit_active_spell_job();
+                }
                 self.editor_has_focus = true;
+                Task::none()
+            }
+
+            Message::ToggleSpellcheck => {
+                self.spellcheck_enabled = !self.spellcheck_enabled;
+                self.persist_settings();
+                if !self.spellcheck_enabled {
+                    self.focused_spell_issue_idx = None;
+                    self.focused_spell_issue = None;
+                    for tab_arc in self.tab_models.values() {
+                        if let Ok(mut tab) = tab_arc.lock() {
+                            tab.active_word_ghost = None;
+                        }
+                    }
+                }
+                self.resubmit_active_spell_job();
+                self.status_toast = if self.spellcheck_enabled {
+                    "Spellcheck enabled".into()
+                } else {
+                    "Spellcheck paused".into()
+                };
+                Task::none()
+            }
+
+            Message::ApplySpellSuggestion {
+                block,
+                raw_range,
+                word,
+                replacement,
+            } => {
+                self.context_menu = None;
+                self.editor_has_focus = true;
+                let mut mutated_doc = None;
+                if let Some(tab_arc) = self.active_tab_model()
+                    && let Ok(mut tab) = tab_arc.lock()
+                {
+                    let doc_arc = Arc::clone(&tab.doc);
+                    if let Ok(mut doc) = doc_arc.lock()
+                        && block < doc.block_count()
+                        && doc.block_text(block).get(raw_range.clone()) == Some(word.as_str())
+                    {
+                        let r = DocPos::new(block, raw_range.start)..DocPos::new(block, raw_range.end);
+                        let out = doc.replace_range(r, &replacement, tab.session.cursor);
+                        tab.session.cursor = out.new_cursor;
+                        tab.session.clear_selection();
+                        tab.active_word_ghost = None;
+                        mutated_doc = Some(DocId(tab.doc_id));
+                    }
+                }
+                self.focused_spell_issue = None;
+                if let Some(id) = mutated_doc {
+                    if let Some(open) = self.documents.get_mut(&id) {
+                        open.dirty = true;
+                    }
+                    self.workspace.update_doc_meta(id, None, true);
+                    self.resubmit_active_spell_job();
+                    return self.refresh_document_citations(id, false);
+                }
+                Task::none()
+            }
+
+            Message::AddWordToDictionary(word) => {
+                self.context_menu = None;
+                self.editor_has_focus = true;
+                if self.personal_dict.add_word(&word) {
+                    let _ = self.personal_dict.save_default();
+                    self.services
+                        .spell_personal
+                        .store(Arc::new(self.personal_dict.words().clone()));
+                    self.services
+                        .spell_dict_epoch
+                        .fetch_add(1, Ordering::AcqRel);
+                    self.focused_spell_issue = None;
+                    self.resubmit_active_spell_job();
+                    self.status_toast = format!("Added \"{word}\" to personal dictionary");
+                }
+                Task::none()
+            }
+
+            Message::IgnoreWordInSession(word) => {
+                self.context_menu = None;
+                self.editor_has_focus = true;
+                if self.session_ignore_words.insert(word.clone()) {
+                    self.services
+                        .spell_ignore
+                        .store(Arc::new(self.session_ignore_words.clone()));
+                    self.services
+                        .spell_dict_epoch
+                        .fetch_add(1, Ordering::AcqRel);
+                    self.focused_spell_issue = None;
+                    self.resubmit_active_spell_job();
+                    self.status_toast = format!("Ignoring \"{word}\" for this session");
+                }
+                Task::none()
+            }
+
+            Message::StepSpellingIssue { forward } => {
+                self.context_menu = None;
+                self.editor_has_focus = true;
+                let issues = self.services.spell_cache.doc_issues();
+                if issues.is_empty() {
+                    self.focused_spell_issue_idx = None;
+                    self.focused_spell_issue = None;
+                    self.status_toast = "No spelling issues in this document".into();
+                    return Task::none();
+                }
+                let next_idx = match self.focused_spell_issue_idx {
+                    Some(cur) if cur < issues.len() => {
+                        if forward {
+                            (cur + 1) % issues.len()
+                        } else if cur == 0 {
+                            issues.len() - 1
+                        } else {
+                            cur - 1
+                        }
+                    }
+                    _ => {
+                        if forward {
+                            0
+                        } else {
+                            issues.len() - 1
+                        }
+                    }
+                };
+                self.focus_spelling_issue(next_idx)
+            }
+
+            Message::FocusSpellingIssueAt(idx) => {
+                self.context_menu = None;
+                self.editor_has_focus = true;
+                self.focus_spelling_issue(idx)
+            }
+
+            Message::AutoCorrectFocusedIssue => {
+                let issues = self.services.spell_cache.doc_issues();
+                if issues.is_empty() {
+                    self.status_toast = "No spelling issues to fix".into();
+                    return Task::none();
+                }
+                let idx = self
+                    .focused_spell_issue_idx
+                    .filter(|&i| i < issues.len())
+                    .unwrap_or(0);
+                let issue = issues[idx].clone();
+                let suggestions = self.suggest_for_word(&issue.word, 1);
+                if let Some(replacement) = suggestions.into_iter().next() {
+                    let msg = Message::ApplySpellSuggestion {
+                        block: issue.block,
+                        raw_range: issue.raw_range,
+                        word: issue.word,
+                        replacement,
+                    };
+                    return self.update(msg);
+                } else {
+                    self.status_toast = format!("No automatic suggestion for \"{}\"", issue.word);
+                }
+                Task::none()
+            }
+
+            Message::AutoCorrectAllIssues => {
+                let issues = self.services.spell_cache.doc_issues();
+                if issues.is_empty() {
+                    self.status_toast = "No spelling issues to fix".into();
+                    return Task::none();
+                }
+                // Apply corrections in reverse document order so earlier byte offsets never shift.
+                let mut fixed = 0usize;
+                let mut mutated_doc = None;
+                if let Some(tab_arc) = self.active_tab_model()
+                    && let Ok(mut tab) = tab_arc.lock()
+                {
+                    let doc_arc = Arc::clone(&tab.doc);
+                    if let Ok(mut doc) = doc_arc.lock() {
+                        for issue in issues.iter().rev() {
+                            if issue.block >= doc.block_count() {
+                                continue;
+                            }
+                            if doc.block_text(issue.block).get(issue.raw_range.clone())
+                                != Some(issue.word.as_str())
+                            {
+                                continue;
+                            }
+                            if let Some(replacement) =
+                                self.suggest_for_word(&issue.word, 1).into_iter().next()
+                            {
+                                let r = DocPos::new(issue.block, issue.raw_range.start)
+                                    ..DocPos::new(issue.block, issue.raw_range.end);
+                                let out = doc.replace_range(r, &replacement, tab.session.cursor);
+                                tab.session.cursor = out.new_cursor;
+                                fixed += 1;
+                            }
+                        }
+                        if fixed > 0 {
+                            tab.session.clear_selection();
+                            tab.active_word_ghost = None;
+                            mutated_doc = Some(DocId(tab.doc_id));
+                        }
+                    }
+                }
+                self.focused_spell_issue_idx = None;
+                self.focused_spell_issue = None;
+                if let Some(id) = mutated_doc {
+                    if let Some(open) = self.documents.get_mut(&id) {
+                        open.dirty = true;
+                    }
+                    self.workspace.update_doc_meta(id, None, true);
+                    self.resubmit_active_spell_job();
+                    self.status_toast = format!("Auto-corrected {fixed} spelling issue(s)");
+                    return self.refresh_document_citations(id, false);
+                } else {
+                    self.status_toast = "No confident automatic fixes found".into();
+                }
                 Task::none()
             }
 
@@ -1703,6 +1985,7 @@ impl FolioApp {
                     }
                     if pasted {
                         self.mark_document_dirty(tab_entry.doc_id);
+                        self.resubmit_active_spell_job();
                         let cite_task = self.refresh_document_citations(tab_entry.doc_id, false);
                         if let Some(trig) = trigger_out {
                             let fav_task = self.open_or_update_autocomplete(pane, trig, caret_rect);
@@ -2460,6 +2743,7 @@ impl FolioApp {
         let mut tasks = Vec::new();
         if mark_dirty && mutated {
             self.mark_document_dirty(tab_entry.doc_id);
+            self.resubmit_active_spell_job();
             tasks.push(self.refresh_document_citations(tab_entry.doc_id, false));
         }
         if let Some(s) = copied_text {
@@ -2584,18 +2868,30 @@ impl FolioApp {
                 pane_local_x,
                 pane_local_y,
                 has_selection,
+                click_pos,
             } => {
                 let pid = PaneId(pane_id);
                 self.workspace.focused_pane = pid;
                 self.insert_picker = None;
                 self.block_menu = None;
                 self.autocomplete = None;
+                let spell_hit = self.lookup_context_spell_hit(pid, click_pos);
                 self.context_menu = Some(ContextMenuState {
                     pane_id: pid,
                     x: pane_local_x,
                     y: pane_local_y,
                     has_selection,
+                    spell_hit,
                 });
+                Task::none()
+            }
+
+            DocumentSignal::StepSpellingIssue { forward, .. } => {
+                self.update(Message::StepSpellingIssue { forward })
+            }
+
+            DocumentSignal::ClearSpellFocus { .. } => {
+                self.focused_spell_issue = None;
                 Task::none()
             }
 
@@ -3259,9 +3555,157 @@ impl FolioApp {
         let has_labels = !map.is_empty();
         self.services.inline_citation_labels.store(Arc::new(map));
         self.services.labels_epoch.fetch_add(1, Ordering::Relaxed);
+        self.sync_active_cited_authors(doc);
         if has_labels {
             self.resubmit_active_convergence();
         }
+    }
+
+    fn sync_active_cited_authors(&self, doc: &OpenDocument) {
+        let mut authors = HashSet::new();
+        if !doc.citations.is_empty() {
+            let snap = self.search_index.load();
+            let cited_map = snap.collect_by_keys(
+                doc.citations
+                    .iter()
+                    .flat_map(|occ| occ.items.iter().map(|i| i.key.as_str())),
+            );
+            for rec in cited_map.values() {
+                for author in &rec.authors {
+                    for raw_tok in author.split(|c: char| !c.is_alphabetic() && c != '-') {
+                        let trimmed = raw_tok.trim_matches('-');
+                        if trimmed.chars().count() >= 2 {
+                            authors.insert(trimmed.to_lowercase());
+                        }
+                    }
+                }
+            }
+        }
+        let current = self.services.spell_cited_authors.load();
+        if *current.as_ref() != authors {
+            self.services.spell_cited_authors.store(Arc::new(authors));
+            self.services
+                .spell_dict_epoch
+                .fetch_add(1, Ordering::AcqRel);
+            self.resubmit_active_spell_job();
+        }
+    }
+
+    fn suggest_for_word(&self, word: &str, max_results: usize) -> Vec<String> {
+        let personal = self.services.spell_personal.load();
+        let ignore = self.services.spell_ignore.load();
+        let authors = self.services.spell_cited_authors.load();
+        let ctx = CheckContext {
+            personal: &personal,
+            session_ignore: &ignore,
+            cited_authors: &authors,
+        };
+        self.services.spell_dict.suggest(word, max_results, &ctx)
+    }
+
+    fn lookup_context_spell_hit(&self, pane_id: PaneId, click_pos: DocPos) -> Option<ContextSpellHit> {
+        if !self.spellcheck_enabled || self.services.spell_dict.is_empty() {
+            return None;
+        }
+        let tab_entry = self.workspace.active_tab_of(pane_id)?;
+        let tab_arc = self.tab_models.get(&tab_entry.tab_id)?;
+        let tab = tab_arc.lock().ok()?;
+        let doc = tab.doc.lock().ok()?;
+        if click_pos.block >= doc.block_count() {
+            return None;
+        }
+        let block_gen = doc.block(click_pos.block).generation;
+        let epoch = self.services.spell_dict_epoch.load(Ordering::Acquire);
+        let spans = self.services.spell_cache.block_spans(block_gen, epoch)?;
+        let hit = spans
+            .iter()
+            .find(|s| s.raw_range.start <= click_pos.offset && click_pos.offset <= s.raw_range.end)?;
+        let suggestions = self.suggest_for_word(&hit.word, 5);
+        Some(ContextSpellHit {
+            block: click_pos.block,
+            raw_range: hit.raw_range.clone(),
+            word: hit.word.clone(),
+            suggestions,
+        })
+    }
+
+    fn resubmit_active_spell_job(&self) {
+        let Some(tab_arc) = self.active_tab_model() else {
+            return;
+        };
+        let Ok(tab) = tab_arc.lock() else {
+            return;
+        };
+        let Ok(doc) = tab.doc.lock() else {
+            return;
+        };
+        let total = doc.block_count();
+        let vp = if let (Some(first), Some(last)) = (tab.visible_blocks.first(), tab.visible_blocks.last()) {
+            first.block_idx..(last.block_idx + 1).min(total)
+        } else {
+            let cur = doc.clamp_pos(tab.session.cursor).block;
+            cur.saturating_sub(10)..(cur + 30).min(total)
+        };
+        self.services
+            .submit_spell_job(doc.snapshot(), vp, self.spellcheck_enabled);
+    }
+
+    fn reconcile_focused_spell_issue(&mut self) {
+        let issues = self.services.spell_cache.doc_issues();
+        if issues.is_empty() {
+            self.focused_spell_issue_idx = None;
+            self.focused_spell_issue = None;
+            return;
+        }
+        if let Some(idx) = self.focused_spell_issue_idx {
+            let clamped = idx.min(issues.len() - 1);
+            self.focused_spell_issue_idx = Some(clamped);
+            if self.focused_spell_issue.is_some() {
+                let it = &issues[clamped];
+                self.focused_spell_issue = Some((it.block, it.raw_range.clone()));
+            }
+        }
+    }
+
+    fn focus_spelling_issue(&mut self, idx: usize) -> Task<Message> {
+        let issues = self.services.spell_cache.doc_issues();
+        if idx >= issues.len() {
+            return Task::none();
+        }
+        let issue = issues[idx].clone();
+        self.focused_spell_issue_idx = Some(idx);
+        self.focused_spell_issue = Some((issue.block, issue.raw_range.clone()));
+
+        if let Some(tab_arc) = self.active_tab_model()
+            && let Ok(mut tab) = tab_arc.lock()
+        {
+            let doc_arc = Arc::clone(&tab.doc);
+            if let Ok(doc) = doc_arc.lock()
+                && issue.block < doc.block_count()
+            {
+                tab.session.cursor = doc.clamp_pos(DocPos::new(issue.block, issue.raw_range.end));
+                tab.session.clear_selection();
+                tab.active_word_ghost = None;
+                let vh = f64::from(tab.last_viewport_height.max(160.0));
+                let max_scroll = (doc.total_height() - vh + 200.0).max(0.0);
+                let target_y = doc.block_y_offset(issue.block) - vh * 0.28;
+                tab.scroll_y = target_y.clamp(0.0, max_scroll);
+            }
+        }
+
+        if self.active_drawer == Some(RightDrawer::Spelling) {
+            let minimap = self.services.spell_cache.minimap();
+            if let Some(pill_y) = focused_issue_minimap_y(&minimap, &issues, idx, 290.0) {
+                return operation::scroll_to(
+                    Id::new("spelling-minimap-scroll"),
+                    scrollable::AbsoluteOffset {
+                        x: Some(0.0),
+                        y: Some((pill_y - 120.0).max(0.0)),
+                    },
+                );
+            }
+        }
+        Task::none()
     }
 
     fn create_untitled_document(&mut self) -> DocId {
@@ -3336,6 +3780,9 @@ impl FolioApp {
             );
         }
         self.ensure_document_images_loaded(id);
+        self.focused_spell_issue_idx = None;
+        self.focused_spell_issue = None;
+        self.resubmit_active_spell_job();
         self.status_toast = format!("Opened {} ({words} words)", path.display());
         self.refresh_document_citations(id, true)
     }
@@ -3569,7 +4016,7 @@ impl FolioApp {
                     .height(Length::Fill),
                 hairline_v(palette.border),
                 container(self.view_drawer(drawer))
-                    .width(Length::Fixed(348.0))
+                    .width(Length::Fixed(372.0))
                     .height(Length::Fill)
                     .style(move |_| flat_surface(palette.chrome_bg)),
             ]
@@ -3775,6 +4222,12 @@ impl FolioApp {
                     Message::ToggleDrawer(RightDrawer::HeadingOutline),
                     p,
                 ),
+                segment_btn(
+                    "Spelling",
+                    self.active_drawer == Some(RightDrawer::Spelling),
+                    Message::ToggleDrawer(RightDrawer::Spelling),
+                    p,
+                ),
             ]
             .spacing(6),
             hairline_h(p.border),
@@ -3871,8 +4324,18 @@ impl FolioApp {
                         KeymapMode::Emacs => "Keys: Emacs",
                         KeymapMode::Cua => "Keys: CUA",
                     },
-                    self.keymap_mode == KeymapMode::Emacs,
+                    self.keymap_mode == KeymapMode::Cua,
                     Message::ToggleKeymap,
+                    p,
+                ),
+                segment_btn(
+                    if self.spellcheck_enabled {
+                        "Spell: On"
+                    } else {
+                        "Spell: Off"
+                    },
+                    self.spellcheck_enabled,
+                    Message::ToggleSpellcheck,
                     p,
                 ),
             ]
@@ -4449,6 +4912,10 @@ impl FolioApp {
                     .filter(|d| d.moved)
                     .map(|d| d.from_block),
                 drop_indicator_y: drag_for_pane.and_then(|d| d.drop_indicator_y),
+                spellcheck_enabled: self.spellcheck_enabled,
+                focused_spell_issue: is_focused
+                    .then(|| self.focused_spell_issue.clone())
+                    .flatten(),
                 tab: Arc::clone(tab_arc),
                 services: Arc::clone(&self.services),
                 theme: self.theme,
@@ -5007,45 +5474,106 @@ impl FolioApp {
         };
 
         let is_emacs = self.keymap_mode == KeymapMode::Emacs;
-        let items = column![
-            menu_item(
+        let mut items = column![].spacing(2);
+
+        if let Some(ref hit) = cm.spell_hit {
+            if hit.suggestions.is_empty() {
+                items = items.push(
+                    container(
+                        text("No spelling suggestions")
+                            .size(11.5)
+                            .color(rgba(p.muted_ink)),
+                    )
+                    .padding([4, 10]),
+                );
+            } else {
+                for sugg in &hit.suggestions {
+                    let s_label = sugg.clone();
+                    let btn = button(
+                        row![
+                            text(s_label).size(12.0).color(rgba(p.accent)),
+                            space::horizontal(),
+                            text("Replace").size(10.0).color(rgba(p.muted_ink)),
+                        ]
+                        .align_y(Alignment::Center),
+                    )
+                    .width(Length::Fill)
+                    .padding([5, 10])
+                    .style(move |_, status| menu_row_style(status, p))
+                    .on_press(Message::ApplySpellSuggestion {
+                        block: hit.block,
+                        raw_range: hit.raw_range.clone(),
+                        word: hit.word.clone(),
+                        replacement: sugg.clone(),
+                    });
+                    items = items.push(btn);
+                }
+            }
+            let add_btn = button(
+                text(format!("Add \"{}\" to dictionary", truncate(&hit.word, 18)))
+                    .size(11.5)
+                    .color(rgba(p.ink)),
+            )
+            .width(Length::Fill)
+            .padding([5, 10])
+            .style(move |_, status| menu_row_style(status, p))
+            .on_press(Message::AddWordToDictionary(hit.word.clone()));
+            let ignore_btn = button(
+                text("Ignore in session").size(11.5).color(rgba(p.muted_ink)),
+            )
+            .width(Length::Fill)
+            .padding([5, 10])
+            .style(move |_, status| menu_row_style(status, p))
+            .on_press(Message::IgnoreWordInSession(hit.word.clone()));
+
+            items = items
+                .push(hairline_h(p.border))
+                .push(add_btn)
+                .push(ignore_btn)
+                .push(hairline_h(p.border));
+        }
+
+        items = items
+            .push(menu_item(
                 "Cut",
                 if is_emacs { "C-w" } else { "Ctrl+X" },
                 cm.has_selection.then_some(Message::ContextCut),
-            ),
-            menu_item(
+            ))
+            .push(menu_item(
                 "Copy",
                 if is_emacs { "M-w" } else { "Ctrl+C" },
                 cm.has_selection.then_some(Message::ContextCopy),
-            ),
-            menu_item(
+            ))
+            .push(menu_item(
                 "Paste",
                 if is_emacs { "C-y" } else { "Ctrl+V" },
                 Some(Message::ContextPaste),
-            ),
-            menu_item(
+            ))
+            .push(menu_item(
                 "Select All",
                 if is_emacs { "C-x h" } else { "Ctrl+Shift+A" },
                 Some(Message::ContextSelectAll),
-            ),
-            hairline_h(p.border),
-            menu_item(
+            ))
+            .push(hairline_h(p.border))
+            .push(menu_item(
                 "Undo",
                 if is_emacs { "C-/" } else { "Ctrl+Z" },
                 Some(Message::ContextUndo),
-            ),
-            menu_item(
+            ))
+            .push(menu_item(
                 "Redo",
                 if is_emacs { "C-g C-/" } else { "Ctrl+Y" },
                 Some(Message::ContextRedo),
-            ),
-            hairline_h(p.border),
-            menu_item("Insert Citation…", "[@", Some(Message::ContextInsertCitation)),
-        ]
-        .spacing(2);
+            ))
+            .push(hairline_h(p.border))
+            .push(menu_item(
+                "Insert Citation…",
+                "[@",
+                Some(Message::ContextInsertCitation),
+            ));
 
         container(items)
-            .width(Length::Fixed(204.0))
+            .width(Length::Fixed(232.0))
             .padding(6)
             .style(move |_| elevated_popover_style(p))
             .into()
@@ -5290,6 +5818,12 @@ impl FolioApp {
                 Message::ToggleDrawer(RightDrawer::HeadingOutline),
                 p,
             ),
+            segment_btn(
+                "Spelling",
+                drawer == RightDrawer::Spelling,
+                Message::ToggleDrawer(RightDrawer::Spelling),
+                p,
+            ),
             quiet_btn("×", false, Message::ToggleDrawer(drawer), p),
         ]
         .spacing(4)
@@ -5299,6 +5833,7 @@ impl FolioApp {
             RightDrawer::DocumentCitations => self.view_document_citations_drawer(),
             RightDrawer::AllBookmarks => self.view_all_bookmarks_drawer(),
             RightDrawer::HeadingOutline => self.view_outline_drawer(),
+            RightDrawer::Spelling => self.view_spelling_drawer(),
         };
 
         column![
@@ -5580,6 +6115,156 @@ impl FolioApp {
             list = list.push(btn);
         }
         scrollable(list).height(Length::Fill).into()
+    }
+
+    fn view_spelling_drawer(&self) -> Element<'_, Message> {
+        let p = self.theme.palette();
+        let issues = self.services.spell_cache.doc_issues();
+        let minimap = self.services.spell_cache.minimap();
+        let total = issues.len();
+
+        let status_label = if !self.spellcheck_enabled {
+            "Spellcheck is paused".to_owned()
+        } else if self.services.spell_dict.is_empty() {
+            "Dictionary not loaded".to_owned()
+        } else if total == 0 {
+            "No spelling issues".to_owned()
+        } else if let Some(idx) = self.focused_spell_issue_idx.filter(|&i| i < total) {
+            format!("Issue {} of {total}", idx + 1)
+        } else {
+            format!("{total} spelling issue{}", if total == 1 { "" } else { "s" })
+        };
+
+        let header_row = row![
+            text(status_label)
+                .size(12.0)
+                .color(rgba(if total > 0 && self.spellcheck_enabled {
+                    p.spell_error
+                } else {
+                    p.muted_ink
+                })),
+            space::horizontal(),
+            quiet_btn(
+                if self.spellcheck_enabled { "Pause" } else { "Enable" },
+                !self.spellcheck_enabled,
+                Message::ToggleSpellcheck,
+                p,
+            ),
+        ]
+        .align_y(Alignment::Center)
+        .spacing(6);
+
+        let nav_row = row![
+            quiet_btn("Prev", false, Message::StepSpellingIssue { forward: false }, p),
+            quiet_btn("Next", false, Message::StepSpellingIssue { forward: true }, p),
+            space::horizontal(),
+            action_btn("Fix", Message::AutoCorrectFocusedIssue, p),
+            quiet_btn("Fix All", false, Message::AutoCorrectAllIssues, p),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center);
+
+        let hint_row = text("F7 / Shift+F7 step · Tab fixes active word")
+            .size(10.0)
+            .color(rgba(p.muted_ink));
+
+        let mut col = column![header_row, nav_row, hint_row, hairline_h(p.border)].spacing(8);
+
+        if self.spellcheck_enabled && !issues.is_empty() {
+            let focus_idx = self
+                .focused_spell_issue_idx
+                .filter(|&i| i < issues.len())
+                .unwrap_or(0);
+            let focused = &issues[focus_idx];
+            let suggestions = self.suggest_for_word(&focused.word, 3);
+
+            let mut sugg_row = row![].spacing(4);
+            if suggestions.is_empty() {
+                sugg_row = sugg_row.push(
+                    text("No suggestions")
+                        .size(11.0)
+                        .color(rgba(p.muted_ink)),
+                );
+            } else {
+                for s in suggestions {
+                    let s_label = truncate(&s, 22);
+                    sugg_row = sugg_row.push(
+                        button(
+                            text(s_label)
+                                .size(11.0)
+                                .wrapping(text::Wrapping::None)
+                                .color(rgba(p.accent)),
+                        )
+                        .padding([3, 7])
+                        .style(move |_, status| pill_toggle_style(false, status, p))
+                        .on_press(Message::ApplySpellSuggestion {
+                            block: focused.block,
+                            raw_range: focused.raw_range.clone(),
+                            word: focused.word.clone(),
+                            replacement: s,
+                        }),
+                    );
+                }
+            }
+
+            let card = container(
+                column![
+                    row![
+                        text(truncate(&focused.word, 26))
+                            .size(13.0)
+                            .color(rgba(p.spell_error)),
+                        space::horizontal(),
+                        quiet_btn(
+                            "Add",
+                            false,
+                            Message::AddWordToDictionary(focused.word.clone()),
+                            p,
+                        ),
+                        quiet_btn(
+                            "Ignore",
+                            false,
+                            Message::IgnoreWordInSession(focused.word.clone()),
+                            p,
+                        ),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                    sugg_row,
+                ]
+                .spacing(6),
+            )
+            .padding([8, 10])
+            .width(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(rgba(p.paper))),
+                border: Border {
+                    color: rgba(p.border),
+                    width: 1.0,
+                    radius: 6.0.into(),
+                },
+                ..container::Style::default()
+            });
+            col = col.push(card);
+        }
+
+        let map_widget: Element<'_, Message> = SpellingMinimap::new(
+            minimap,
+            issues,
+            self.focused_spell_issue_idx,
+            p,
+            Message::FocusSpellingIssueAt,
+            Message::JumpToBlock,
+        )
+        .into();
+
+        col = col.push(
+            scrollable(map_widget)
+                .id(Id::new("spelling-minimap-scroll"))
+                .height(Length::Fill)
+                .width(Length::Fill),
+        );
+
+        col.height(Length::Fill).into()
     }
 
     fn view_kill_ring_picker<'a>(&'a self, picker: &'a KillRingPickerState) -> Element<'a, Message> {

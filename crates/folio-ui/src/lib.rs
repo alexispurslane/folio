@@ -4,12 +4,17 @@ pub mod app;
 pub mod doc_widget;
 pub mod render_list;
 pub mod settings;
+pub mod spell_minimap;
 pub mod theme;
 pub mod wgpu_doc;
 pub mod workspace;
 
 pub use app::{FolioApp, run};
 pub use settings::{AppSettings, SETTINGS_SCHEMA_VERSION, default_settings_path};
+pub use spell_minimap::{
+    MinimapBlockSpan, MinimapHit, MinimapLayout, MinimapPill, SpellingMinimap,
+    compute_minimap_layout, focused_issue_minimap_y, hit_test_minimap,
+};
 
 pub use doc_widget::{
     DocumentSignal, DocumentWidget, LiveTabModel, SharedRenderServices, UnclampedPin,

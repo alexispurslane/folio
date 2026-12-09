@@ -183,3 +183,47 @@ fn emits_focused_spell_highlight_and_inline_word_ghost_glyphs_to_right_of_caret(
         "focused spelling issue must emit spell_focus_bg highlight quad"
     );
 }
+
+#[test]
+fn spelling_minimap_lays_out_word_pills_and_hit_tests_red_error_pills_and_blocks() {
+    use folio_ui::{MinimapHit, compute_minimap_layout, focused_issue_minimap_y, hit_test_minimap};
+
+    let doc = DocumentBuffer::from_markdown(
+        "# Philosophy\n\nThe philosohy of the world and hylomoprhism.\n\nThe phenomenology of the world.",
+    );
+    let cache = run_spell_worker(&doc);
+    let minimap = cache.minimap();
+    let issues = cache.doc_issues();
+    assert_eq!(issues.len(), 2, "expected philosohy and hylomoprhism");
+
+    let layout = compute_minimap_layout(&minimap, &issues, 320.0);
+    assert_eq!(layout.blocks.len(), 3);
+    assert!(layout.total_height > 40.0);
+
+    let err_pills: Vec<_> = layout.pills.iter().filter(|p| p.is_error).collect();
+    assert_eq!(err_pills.len(), 2);
+    assert_eq!(err_pills[0].global_issue_idx, Some(0));
+    assert_eq!(err_pills[1].global_issue_idx, Some(1));
+
+    // Clicking center of the second red pill resolves directly to Issue(1).
+    let p1 = err_pills[1];
+    assert_eq!(
+        hit_test_minimap(&layout, p1.x + p1.width * 0.5, p1.y + p1.height * 0.5),
+        Some(MinimapHit::Issue(1))
+    );
+
+    // Clicking a clean word pill in block 2 resolves to Block(2).
+    let blk2 = layout.blocks[2];
+    let clean_pill = layout.pills[blk2.pill_start];
+    assert!(!clean_pill.is_error);
+    assert_eq!(
+        hit_test_minimap(
+            &layout,
+            clean_pill.x + clean_pill.width * 0.5,
+            clean_pill.y + clean_pill.height * 0.5
+        ),
+        Some(MinimapHit::Block(2))
+    );
+
+    assert_eq!(focused_issue_minimap_y(&minimap, &issues, 1, 320.0), Some(p1.y));
+}
