@@ -4,6 +4,7 @@ members = [
     "crates/folio-core",
     "crates/folio-typo",
     "crates/folio-cite",
+    "crates/folio-spell",
     "crates/folio-ui",
 ]
 
@@ -16,6 +17,7 @@ license = "MIT"
 folio-core = { path = "crates/folio-core" }
 folio-typo = { path = "crates/folio-typo" }
 folio-cite = { path = "crates/folio-cite" }
+folio-spell = { path = "crates/folio-spell" }
 
 arc-swap = "1.9"
 aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
@@ -26,13 +28,16 @@ citationberg = "0.7"
 crossbeam-channel = "0.5"
 dirs = "6"
 etagere = "0.3"
+flate2 = "1"
 fontique = "0.14"
+fst = "0.4.7"
 harfrust = "0.16"
 hayagriva = "0.10"
 hex = "0.4"
 hyphenation = { version = "0.8", features = ["embed_en-us"] }
 iced = { version = "0.14", features = ["wgpu", "advanced", "tokio", "lazy", "image", "svg"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "ico"] }
+levenshtein_automata = { version = "0.2.1", features = ["fst_automaton"] }
 notify = "9"
 nucleo-matcher = "0.3"
 parley = "0.14"
@@ -47,6 +52,7 @@ skrifa = "0.50"
 subtle = "2.6"
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+unicode-normalization = "0.1.26"
 unicode-segmentation = "1.13"
 url = "2"
 zeno = "0.3"

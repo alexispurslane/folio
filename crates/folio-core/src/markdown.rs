@@ -1165,7 +1165,7 @@ fn try_parse_list_item(block_text: &str) -> Option<(bool, String, usize)> {
 
 /// Single-pass linear inline Markdown scanner supporting code spans, inline LaTeX math,
 /// images, Pandoc citations, footnote references, links, bold, italic, and strikethrough.
-fn parse_inlines(text: &str, start_offset: usize) -> Vec<InlineSpan> {
+pub fn parse_inlines(text: &str, start_offset: usize) -> Vec<InlineSpan> {
     let bytes = text.as_bytes();
     let len = bytes.len();
     let mut i = start_offset.min(len);

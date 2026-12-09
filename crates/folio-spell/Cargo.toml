@@ -1,0 +1,21 @@
+[package]
+name = "folio-spell"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "folio-dict-build"
+path = "src/bin/folio-dict-build.rs"
+
+[dependencies]
+arc-swap.workspace = true
+crossbeam-channel.workspace = true
+dirs.workspace = true
+flate2.workspace = true
+folio-core.workspace = true
+fst.workspace = true
+levenshtein_automata.workspace = true
+unicode-normalization.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

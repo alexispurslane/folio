@@ -1,6 +1,6 @@
 ---
 id: fol-gf3s
-status: open
+status: in_progress
 deps: [fol-g5l0]
 links: []
 created: 2026-12-09T01:00:26Z

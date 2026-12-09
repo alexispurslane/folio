@@ -1,0 +1,23 @@
+//! High-speed off-UI-thread spellchecking, Damerau-Levenshtein DFA suggestions,
+//! document n-gram completion, and zoomed-out spelling minimap support for Folio.
+
+pub mod builder;
+pub mod dict;
+pub mod ngram;
+pub mod personal;
+pub mod tokenize;
+pub mod worker;
+
+pub use builder::{BuildStats, build_dictionary_fst, parse_wiktionary_entry};
+pub use dict::{
+    CheckContext, PROPER_NOUN_ONLY, SpellDictionary, TIER_MASK, candidate_system_dict_paths,
+};
+pub use ngram::{ActiveWordGhost, DocNgramModel, GhostKind, predict_word_ghost};
+pub use personal::{PersonalDictionary, default_personal_dict_path};
+pub use tokenize::{
+    MiniWord, SpellSpan, TokenizedWord, check_block_spelling, is_prose_block, tokenize_prose_block,
+    tokenize_prose_str, word_ending_at,
+};
+pub use worker::{
+    DocSpellIssue, DocumentMinimap, MiniBlock, SharedSpellCache, SpellJob, SpellWorker,
+};

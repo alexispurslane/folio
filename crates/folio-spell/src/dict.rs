@@ -1,0 +1,626 @@
+//! Tiered FST spellcheck dictionary with Damerau-Levenshtein DFA suggestions.
+
+use fst::{IntoStreamer, Map, MapBuilder, Streamer};
+use levenshtein_automata::LevenshteinAutomatonBuilder;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use unicode_normalization::UnicodeNormalization;
+
+/// Bit flag in the FST `u64` value indicating that only capitalized forms are valid
+/// (e.g. proper nouns such as `Heidegger`, `Spinoza`, or `Aristotle`).
+pub const PROPER_NOUN_ONLY: u64 = 1 << 8;
+
+/// Mask for the 4-bit frequency tier in the FST `u64` value (1 = common core .. 4 = extended).
+pub const TIER_MASK: u64 = 0x0F;
+
+/// Borrowed dynamic word sets checked alongside the immutable FST dictionary.
+#[derive(Debug, Clone, Copy)]
+pub struct CheckContext<'a> {
+    pub personal: &'a HashSet<String>,
+    pub session_ignore: &'a HashSet<String>,
+    pub cited_authors: &'a HashSet<String>,
+}
+
+impl CheckContext<'static> {
+    pub fn empty() -> Self {
+        static EMPTY: OnceLock<HashSet<String>> = OnceLock::new();
+        let set = EMPTY.get_or_init(HashSet::new);
+        Self {
+            personal: set,
+            session_ignore: set,
+            cited_authors: set,
+        }
+    }
+}
+
+/// Common productive academic/philosophical prefixes accepted on hyphenated compounds
+/// (e.g. `quasi-transcendental`, `onto-theology`, `meta-ontology`, `post-structuralist`).
+const HYPHEN_PREFIXES: &[&str] = &[
+    "anti", "auto", "bi", "bio", "co", "counter", "cross", "cyber", "de", "dis", "eco", "ethno",
+    "ex", "extra", "geo", "hemi", "hetero", "homo", "hyper", "hypo", "infra", "inter", "intra",
+    "macro", "meta", "micro", "mid", "mini", "mis", "mono", "multi", "neo", "neuro", "non",
+    "omni", "onto", "out", "over", "pan", "para", "peri", "philo", "poly", "post", "pre", "pro",
+    "proto", "pseudo", "psycho", "quasi", "re", "self", "semi", "socio", "sub", "super", "supra",
+    "tele", "theo", "trans", "tri", "ultra", "un", "under", "uni", "ur",
+];
+
+/// Immutable tiered spellcheck dictionary backed by a compact `fst::Map<Arc<[u8]>>`.
+pub struct SpellDictionary {
+    map: Map<Arc<[u8]>>,
+}
+
+impl std::fmt::Debug for SpellDictionary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpellDictionary")
+            .field("len", &self.map.len())
+            .finish()
+    }
+}
+
+impl SpellDictionary {
+    /// Creates an empty dictionary (fallback when no compiled `en.fst` is found on disk).
+    pub fn empty() -> Self {
+        let builder = MapBuilder::memory();
+        let bytes = builder.into_inner().expect("empty FST builds");
+        Self {
+            map: Map::new(Arc::<[u8]>::from(bytes)).expect("empty FST valid"),
+        }
+    }
+
+    /// Loads a compiled `en.fst` dictionary directly from raw bytes with zero parsing overhead.
+    pub fn from_fst_bytes(bytes: Arc<[u8]>) -> Result<Self, String> {
+        let map = Map::new(bytes).map_err(|e| format!("invalid FST dictionary: {e}"))?;
+        Ok(Self { map })
+    }
+
+    /// Loads a compiled `en.fst` dictionary file from disk.
+    pub fn load_from_file(path: &Path) -> Result<Self, String> {
+        let raw = fs::read(path)
+            .map_err(|e| format!("failed to read dictionary {}: {e}", path.display()))?;
+        Self::from_fst_bytes(Arc::from(raw))
+    }
+
+    /// Resolves and loads the default bundled `en.fst` dictionary from `FOLIO_DICT_DIR`,
+    /// `$XDG_DATA_HOME/folio/en.fst`, or `./share/folio/en.fst`.
+    pub fn load_default() -> Option<Self> {
+        for candidate in candidate_system_dict_paths() {
+            if candidate.is_file()
+                && let Ok(dict) = Self::load_from_file(&candidate)
+            {
+                return Some(dict);
+            }
+        }
+        None
+    }
+
+    /// Builds an in-memory `SpellDictionary` from `(word, packed_value)` pairs (used in tests).
+    pub fn from_entries<I, S>(entries: I) -> Self
+    where
+        I: IntoIterator<Item = (S, u64)>,
+        S: AsRef<str>,
+    {
+        let mut merged: HashMap<String, u64> = HashMap::new();
+        for (w, val) in entries {
+            let key = normalize_key(w.as_ref());
+            if key.is_empty() {
+                continue;
+            }
+            merged
+                .entry(key)
+                .and_modify(|prev| {
+                    let prev_tier = *prev & TIER_MASK;
+                    let next_tier = val & TIER_MASK;
+                    let proper = (*prev & PROPER_NOUN_ONLY) & (val & PROPER_NOUN_ONLY);
+                    *prev = prev_tier.min(next_tier) | proper;
+                })
+                .or_insert(val);
+        }
+        let mut sorted: Vec<(String, u64)> = merged.into_iter().collect();
+        sorted.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+
+        let mut builder = MapBuilder::memory();
+        for (k, v) in sorted {
+            builder.insert(k.as_bytes(), v).expect("sorted FST insert");
+        }
+        let bytes = builder.into_inner().expect("FST finish");
+        Self {
+            map: Map::new(Arc::<[u8]>::from(bytes)).expect("valid FST"),
+        }
+    }
+
+    /// Returns `true` when the dictionary contains zero entries.
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    /// Returns the number of word keys stored in the FST.
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    /// Looks up the raw packed tier/flag value for an already-normalized lowercase key.
+    pub fn raw_value(&self, lower_key: &str) -> Option<u64> {
+        self.map.get(lower_key.as_bytes())
+    }
+
+    /// Returns `true` if `word` is accepted by the FST, personal list, session ignore list,
+    /// cited author surnames, possessive rules, or hyphenated compound rules.
+    pub fn check_word(&self, word: &str, ctx: &CheckContext<'_>) -> bool {
+        if word.is_empty() {
+            return true;
+        }
+        if self.check_exact_or_possessive(word, ctx) {
+            return true;
+        }
+        // Hyphenated compounds: valid when every non-empty component is valid (or a
+        // recognized productive prefix like `quasi-`, `onto-`, `meta-`, `non-`).
+        if word.contains('-') {
+            let parts: Vec<&str> = word.split('-').collect();
+            if parts.len() >= 2 && parts.iter().all(|p| !p.is_empty()) {
+                let last_idx = parts.len() - 1;
+                let all_ok = parts.iter().enumerate().all(|(i, part)| {
+                    self.check_exact_or_possessive(part, ctx)
+                        || (i < last_idx && is_hyphen_prefix(part))
+                });
+                if all_ok {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn check_exact_or_possessive(&self, word: &str, ctx: &CheckContext<'_>) -> bool {
+        if self.check_single(word, ctx) {
+            return true;
+        }
+        // Strip English possessive `'s` / `’s` or trailing plural possessive `'`.
+        if let Some(stem) = strip_possessive(word)
+            && !stem.is_empty()
+            && self.check_single(stem, ctx)
+        {
+            return true;
+        }
+        false
+    }
+
+    fn check_single(&self, word: &str, ctx: &CheckContext<'_>) -> bool {
+        let norm = normalize_apostrophes(word);
+        let lower = norm.to_lowercase();
+
+        // 1. Personal dictionary and session ignore list.
+        if ctx.personal.contains(norm.as_ref())
+            || ctx.personal.contains(&lower)
+            || ctx.session_ignore.contains(norm.as_ref())
+            || ctx.session_ignore.contains(&lower)
+        {
+            return true;
+        }
+
+        let starts_upper = norm.chars().next().is_some_and(char::is_uppercase);
+
+        // 2. Cited author surnames from the active document (accepted when capitalized).
+        if starts_upper && ctx.cited_authors.contains(&lower) {
+            return true;
+        }
+
+        // 3. Exact NFC lowercase lookup in the FST.
+        if let Some(val) = self.map.get(lower.as_bytes())
+            && ((val & PROPER_NOUN_ONLY) == 0 || starts_upper)
+        {
+            return true;
+        }
+
+        // 4. Accent-folded lookup when the token contains non-ASCII diacritics.
+        if !lower.is_ascii() {
+            let folded = strip_diacritics(&lower);
+            if folded != lower
+                && let Some(val) = self.map.get(folded.as_bytes())
+                && ((val & PROPER_NOUN_ONLY) == 0 || starts_upper)
+            {
+                return true;
+            }
+        }
+
+        false
+    }
+
+    /// Returns up to `max_results` ranked spelling suggestions for `word` using a bounded
+    /// Damerau-Levenshtein DFA over the FST plus personal words, cited authors, and split words.
+    pub fn suggest(
+        &self,
+        word: &str,
+        max_results: usize,
+        ctx: &CheckContext<'_>,
+    ) -> Vec<String> {
+        if max_results == 0 || word.is_empty() {
+            return Vec::new();
+        }
+        let norm = normalize_apostrophes(word);
+        let lower = norm.to_lowercase();
+        let word_chars: Vec<char> = lower.chars().collect();
+        let input_title = is_title_case(&norm);
+        let input_all_upper = norm.chars().count() > 1
+            && norm.chars().all(|c| !c.is_alphabetic() || c.is_uppercase());
+
+        // Candidate: (display_string, score)
+        let mut best_by_lower: HashMap<String, (String, u32)> = HashMap::new();
+        fn consider(
+            map: &mut HashMap<String, (String, u32)>,
+            cand_lower: &str,
+            display: String,
+            score: u32,
+        ) {
+            map.entry(cand_lower.to_owned())
+                .and_modify(|e| {
+                    if score < e.1 {
+                        *e = (display.clone(), score);
+                    }
+                })
+                .or_insert((display, score));
+        }
+
+        // 1. Capitalization-only fix (e.g. `heidegger` -> `Heidegger`).
+        if let Some(val) = self.map.get(lower.as_bytes())
+            && (val & PROPER_NOUN_ONLY) != 0
+        {
+            consider(&mut best_by_lower, &lower, title_case(&lower), 10);
+        }
+        if ctx.cited_authors.contains(&lower) {
+            consider(&mut best_by_lower, &lower, title_case(&lower), 10);
+        }
+
+        // 2. Damerau-Levenshtein distance-1 DFA over the FST (instant, covers transpositions).
+        let mut d1_count = 0usize;
+        if word_chars.len() <= 40 && !self.map.is_empty() {
+            let dfa1 = dfa_builder_1().build_dfa(&lower);
+            let mut stream = self.map.search(&dfa1).into_stream();
+            while let Some((k_bytes, val)) = stream.next() {
+                if let Ok(cand) = std::str::from_utf8(k_bytes) {
+                    if cand == lower {
+                        continue;
+                    }
+                    let tier = (val & TIER_MASK) as u32;
+                    let proper_only = (val & PROPER_NOUN_ONLY) != 0;
+                    let score =
+                        score_candidate(&word_chars, cand, 1, tier, proper_only && !input_title);
+                    let display = format_suggestion(cand, proper_only, input_title, input_all_upper);
+                    consider(&mut best_by_lower, cand, display, score);
+                    d1_count += 1;
+                    if d1_count >= 512 {
+                        break;
+                    }
+                }
+            }
+
+            // 3. Distance-2 DFA when distance-1 returned few candidates (or for longer words).
+            if (d1_count < max_results * 2 || word_chars.len() >= 6) && word_chars.len() >= 3 {
+                let dfa2 = dfa_builder_2().build_dfa(&lower);
+                let mut stream2 = self.map.search(&dfa2).into_stream();
+                let mut d2_count = 0usize;
+                while let Some((k_bytes, val)) = stream2.next() {
+                    if let Ok(cand) = std::str::from_utf8(k_bytes) {
+                        if cand == lower || best_by_lower.contains_key(cand) {
+                            continue;
+                        }
+                        let dist = damerau_levenshtein(&word_chars, cand);
+                        if dist > 2 {
+                            continue;
+                        }
+                        let tier = (val & TIER_MASK) as u32;
+                        let proper_only = (val & PROPER_NOUN_ONLY) != 0;
+                        let score = score_candidate(
+                            &word_chars,
+                            cand,
+                            dist as u32,
+                            tier,
+                            proper_only && !input_title,
+                        );
+                        let display =
+                            format_suggestion(cand, proper_only, input_title, input_all_upper);
+                        consider(&mut best_by_lower, cand, display, score);
+                        d2_count += 1;
+                        if d2_count >= 768 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Personal dictionary and cited author candidates within Damerau-Levenshtein <= 2.
+        for pw in ctx.personal {
+            let pl = pw.to_lowercase();
+            let dist = damerau_levenshtein(&word_chars, &pl);
+            if dist > 0 && dist <= 2 {
+                let score = score_candidate(&word_chars, &pl, dist as u32, 1, false);
+                consider(&mut best_by_lower, &pl, pw.clone(), score);
+            }
+        }
+        for author in ctx.cited_authors {
+            let dist = damerau_levenshtein(&word_chars, author);
+            if dist > 0 && dist <= 2 {
+                let score = score_candidate(&word_chars, author, dist as u32, 2, !input_title);
+                consider(&mut best_by_lower, author, title_case(author), score);
+            }
+        }
+
+        // 5. Missing-space split suggestion (e.g. `alot` -> `a lot`, `ofthe` -> `of the`).
+        if word_chars.len() >= 4 && word_chars.len() <= 24 {
+            for split_idx in 1..word_chars.len() {
+                let byte_split = lower
+                    .char_indices()
+                    .nth(split_idx)
+                    .map(|(b, _)| b)
+                    .unwrap_or(lower.len());
+                let left = &lower[..byte_split];
+                let right = &lower[byte_split..];
+                if let (Some(vl), Some(vr)) = (
+                    self.map.get(left.as_bytes()),
+                    self.map.get(right.as_bytes()),
+                ) {
+                    let tl = vl & TIER_MASK;
+                    let tr = vr & TIER_MASK;
+                    if tl == 1 && tr == 1 && (vl & PROPER_NOUN_ONLY) == 0 && (vr & PROPER_NOUN_ONLY) == 0
+                    {
+                        let joined = format!("{left} {right}");
+                        let display = if input_title {
+                            title_case(&joined)
+                        } else {
+                            joined.clone()
+                        };
+                        consider(&mut best_by_lower, &joined, display, 1_550);
+                    }
+                }
+            }
+        }
+
+        let mut ranked: Vec<(String, u32)> = best_by_lower.into_values().collect();
+        ranked.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        ranked.truncate(max_results);
+        ranked.into_iter().map(|(s, _)| s).collect()
+    }
+
+    /// Finds the highest-priority dictionary word strictly extending `prefix` (O(log N) range scan).
+    pub fn best_prefix_completion(&self, prefix: &str, max_tier: u8) -> Option<String> {
+        let lower = normalize_apostrophes(prefix).to_lowercase();
+        if lower.chars().count() < 3 || self.map.is_empty() {
+            return None;
+        }
+        let upper = prefix_upper_bound(lower.as_bytes());
+        let mut range = self.map.range().ge(lower.as_bytes());
+        if let Some(ref u) = upper {
+            range = range.lt(u.as_slice());
+        }
+        let mut stream = range.into_stream();
+        let mut best: Option<(String, u32)> = None;
+        let mut scanned = 0usize;
+        while let Some((k_bytes, val)) = stream.next() {
+            scanned += 1;
+            if scanned > 384 {
+                break;
+            }
+            let tier = (val & TIER_MASK) as u8;
+            if tier > max_tier {
+                continue;
+            }
+            if let Ok(cand) = std::str::from_utf8(k_bytes) {
+                if cand.len() <= lower.len() || cand.contains('\'') {
+                    continue;
+                }
+                let proper_only = (val & PROPER_NOUN_ONLY) != 0;
+                // Prefer lowest tier (common words), then concise completions.
+                let score = (tier as u32) * 100 + (cand.len() as u32);
+                if best.as_ref().is_none_or(|b| score < b.1) {
+                    let display = if proper_only {
+                        title_case(cand)
+                    } else {
+                        cand.to_owned()
+                    };
+                    best = Some((display, score));
+                }
+            }
+        }
+        best.map(|(s, _)| s)
+    }
+}
+
+/// Candidate paths checked by `SpellDictionary::load_default`.
+pub fn candidate_system_dict_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Ok(dir) = std::env::var("FOLIO_DICT_DIR")
+        && !dir.is_empty()
+    {
+        paths.push(PathBuf::from(dir).join("en.fst"));
+    }
+    if let Some(data_dir) = dirs::data_local_dir() {
+        paths.push(data_dir.join("folio").join("en.fst"));
+    }
+    paths.push(PathBuf::from("share/folio/en.fst"));
+    paths
+}
+
+fn dfa_builder_1() -> &'static LevenshteinAutomatonBuilder {
+    static B1: OnceLock<LevenshteinAutomatonBuilder> = OnceLock::new();
+    B1.get_or_init(|| LevenshteinAutomatonBuilder::new(1, true))
+}
+
+fn dfa_builder_2() -> &'static LevenshteinAutomatonBuilder {
+    static B2: OnceLock<LevenshteinAutomatonBuilder> = OnceLock::new();
+    B2.get_or_init(|| LevenshteinAutomatonBuilder::new(2, true))
+}
+
+fn score_candidate(
+    input_chars: &[char],
+    cand: &str,
+    dist: u32,
+    tier: u32,
+    case_mismatch_proper: bool,
+) -> u32 {
+    let cand_chars: Vec<char> = cand.chars().collect();
+    let first_mismatch = if input_chars.first() == cand_chars.first() {
+        0
+    } else {
+        110
+    };
+    let len_diff = input_chars.len().abs_diff(cand_chars.len()) as u32;
+    let common_prefix = input_chars
+        .iter()
+        .zip(cand_chars.iter())
+        .take_while(|(a, b)| a == b)
+        .count() as u32;
+    let prefix_bonus = (common_prefix.min(4)) * 12;
+    let proper_penalty = if case_mismatch_proper { 220 } else { 0 };
+    // Adjacent transposition bonus (same length, exact character swap like `teh` -> `the`).
+    let transposition_bonus = if dist == 1 && is_single_transposition(input_chars, &cand_chars) {
+        60
+    } else {
+        0
+    };
+    (dist * 1_000 + tier * 110 + first_mismatch + len_diff * 25 + proper_penalty)
+        .saturating_sub(prefix_bonus + transposition_bonus)
+}
+
+fn is_single_transposition(a: &[char], b: &[char]) -> bool {
+    if a.len() != b.len() || a.len() < 2 {
+        return false;
+    }
+    let diffs: Vec<usize> = a
+        .iter()
+        .zip(b.iter())
+        .enumerate()
+        .filter_map(|(i, (x, y))| (x != y).then_some(i))
+        .collect();
+    diffs.len() == 2
+        && diffs[1] == diffs[0] + 1
+        && a[diffs[0]] == b[diffs[1]]
+        && a[diffs[1]] == b[diffs[0]]
+}
+
+fn format_suggestion(
+    cand_lower: &str,
+    proper_only: bool,
+    input_title: bool,
+    input_all_upper: bool,
+) -> String {
+    if proper_only {
+        title_case(cand_lower)
+    } else if input_all_upper {
+        cand_lower.to_uppercase()
+    } else if input_title {
+        title_case(cand_lower)
+    } else {
+        cand_lower.to_owned()
+    }
+}
+
+pub(crate) fn title_case(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(first) => {
+            let mut out = String::with_capacity(s.len());
+            for u in first.to_uppercase() {
+                out.push(u);
+            }
+            out.push_str(chars.as_str());
+            out
+        }
+        None => String::new(),
+    }
+}
+
+pub(crate) fn is_title_case(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_uppercase() && chars.any(char::is_lowercase)
+}
+
+pub(crate) fn normalize_apostrophes(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.contains('\u{2019}') || s.contains('\u{2018}') {
+        std::borrow::Cow::Owned(s.replace(['\u{2019}', '\u{2018}'], "'"))
+    } else {
+        std::borrow::Cow::Borrowed(s)
+    }
+}
+
+pub(crate) fn normalize_key(s: &str) -> String {
+    normalize_apostrophes(s).nfc().collect::<String>().to_lowercase()
+}
+
+fn strip_diacritics(s: &str) -> String {
+    s.nfd()
+        .filter(|&c| !('\u{0300}'..='\u{036F}').contains(&c))
+        .collect()
+}
+
+fn strip_possessive(word: &str) -> Option<&str> {
+    for suffix in ["'s", "\u{2019}s", "'S", "\u{2019}S"] {
+        if let Some(stem) = word.strip_suffix(suffix) {
+            return Some(stem);
+        }
+    }
+    for suffix in ["'", "\u{2019}"] {
+        if let Some(stem) = word.strip_suffix(suffix)
+            && stem.ends_with(['s', 'S'])
+        {
+            return Some(stem);
+        }
+    }
+    None
+}
+
+fn is_hyphen_prefix(part: &str) -> bool {
+    let lower = part.to_lowercase();
+    HYPHEN_PREFIXES.binary_search(&lower.as_str()).is_ok()
+}
+
+fn prefix_upper_bound(prefix: &[u8]) -> Option<Vec<u8>> {
+    let mut bound = prefix.to_vec();
+    while let Some(last) = bound.pop() {
+        if last < u8::MAX {
+            bound.push(last + 1);
+            return Some(bound);
+        }
+    }
+    None
+}
+
+/// Optimal String Alignment (restricted Damerau-Levenshtein) distance for small candidate ranking.
+pub(crate) fn damerau_levenshtein(a: &[char], b_str: &str) -> usize {
+    let b: Vec<char> = b_str.chars().collect();
+    let n = a.len();
+    let m = b.len();
+    if n.abs_diff(m) > 3 {
+        return n.abs_diff(m);
+    }
+    if n == 0 {
+        return m;
+    }
+    if m == 0 {
+        return n;
+    }
+    let mut prev2 = vec![0usize; m + 1];
+    let mut prev1: Vec<usize> = (0..=m).collect();
+    let mut curr = vec![0usize; m + 1];
+
+    for i in 1..=n {
+        curr[0] = i;
+        for j in 1..=m {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let mut best = (prev1[j] + 1)
+                .min(curr[j - 1] + 1)
+                .min(prev1[j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                best = best.min(prev2[j - 2] + 1);
+            }
+            curr[j] = best;
+        }
+        std::mem::swap(&mut prev2, &mut prev1);
+        std::mem::swap(&mut prev1, &mut curr);
+    }
+    prev1[m]
+}
