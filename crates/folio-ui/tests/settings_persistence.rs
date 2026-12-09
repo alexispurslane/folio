@@ -1,15 +1,17 @@
 use folio_cite::{BibliographyPlacement, CitationStyle};
 use folio_core::KeymapMode;
-use folio_typo::{AlignmentMode, ArticleFont, RasterMode};
-use folio_ui::app::RightDrawer;
+use folio_spell::{PersonalDictionary, SpellDictionary};
+use folio_typo::{AlignmentMode, ArticleFont, FontLibrary, RasterMode};
+use folio_ui::app::{FolioBootConfig, Message, RightDrawer};
 use folio_ui::settings::{
     AppSettings, DocumentCitationSettings, MAX_RECENT_FILES, OpenTypeSettings, PanelSettings,
     SETTINGS_SCHEMA_VERSION, default_settings_path,
 };
-use folio_ui::{FocusDimmingMode, PaperTheme};
+use folio_ui::{FocusDimmingMode, FolioApp, PaperTheme};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 use tempfile::tempdir;
 
 #[test]
@@ -18,6 +20,7 @@ fn settings_default_to_cua_keymap_and_spellcheck_enabled() {
     assert_eq!(s.version, SETTINGS_SCHEMA_VERSION);
     assert_eq!(s.keymap_mode, KeymapMode::Cua);
     assert!(s.spellcheck_enabled);
+    assert_eq!(s.ghost_min_chars, 3);
     assert_eq!(s.theme, PaperTheme::PaperLight);
     assert_eq!(s.article_font, ArticleFont::IaWriterQuattro);
     assert_eq!(s.alignment, AlignmentMode::Justified);
@@ -58,6 +61,7 @@ fn settings_round_trip_every_field_through_json_file_atomically() {
         citation_style: CitationStyle::ChicagoAuthorDate,
         placement: BibliographyPlacement::Footnote,
         spellcheck_enabled: false,
+        ghost_min_chars: 5,
         panels: PanelSettings {
             outline_open: true,
             right_panel_open: true,
@@ -177,24 +181,27 @@ fn settings_load_clamps_out_of_range_and_non_finite_typography_values() {
     let extreme = dir.path().join("extreme.json");
     fs::write(
         &extreme,
-        r#"{"font_size_px":999.0,"measure_px":10.0,"line_height_mult":0.1}"#,
+        r#"{"font_size_px":999.0,"measure_px":10.0,"line_height_mult":0.1,"ghost_min_chars":50}"#,
     )
     .expect("write extreme");
     let loaded = AppSettings::load_from_path(&extreme);
     assert_eq!(loaded.font_size_px, 28.0);
     assert_eq!(loaded.measure_px, 440.0);
     assert_eq!(loaded.line_height_mult, 1.1);
+    assert_eq!(loaded.ghost_min_chars, 12);
 
     let lower_and_upper = AppSettings {
         font_size_px: 2.0,
         measure_px: 4000.0,
         line_height_mult: 9.0,
+        ghost_min_chars: 0,
         ..AppSettings::default()
     }
     .sanitized();
     assert_eq!(lower_and_upper.font_size_px, 12.0);
     assert_eq!(lower_and_upper.measure_px, 960.0);
     assert_eq!(lower_and_upper.line_height_mult, 2.4);
+    assert_eq!(lower_and_upper.ghost_min_chars, 1);
 
     let defaults = AppSettings::default();
     let non_finite = AppSettings {
@@ -276,5 +283,59 @@ fn settings_default_path_uses_xdg_config_directory_layout() {
         path.ends_with("folio/settings.json"),
         "expected path ending in folio/settings.json, got {}",
         path.display()
+    );
+}
+
+#[test]
+fn app_persists_font_size_and_ghost_min_chars_across_relaunch() {
+    let dir = tempdir().expect("tempdir");
+    let settings_path = dir.path().join("settings.json");
+    let doc_path = dir.path().join("note.md");
+    fs::write(&doc_path, "Alpha beta gamma.\n").expect("write note");
+    let fonts = FontLibrary::load_default();
+
+    let (mut app, _) = FolioApp::boot_with_config(FolioBootConfig {
+        fonts: fonts.clone(),
+        spell_dict: Arc::new(SpellDictionary::empty()),
+        personal_dict: PersonalDictionary::default(),
+        cli_paths: vec![doc_path.clone()],
+        settings_path: Some(settings_path.clone()),
+        citations_db_path: None,
+        enable_firefox_watcher: false,
+        load_sync_creds: false,
+    });
+    assert_eq!(app.ghost_min_chars, 3);
+    let initial_size = app.typo.font_size_px;
+
+    let _ = app.update(Message::StepFontSize(3.0));
+    let _ = app.update(Message::StepGhostMinChars(2));
+    assert_eq!(app.typo.font_size_px, initial_size + 3.0);
+    assert_eq!(app.ghost_min_chars, 5);
+    assert_eq!(
+        app.services
+            .ghost_min_chars
+            .load(std::sync::atomic::Ordering::Acquire),
+        5
+    );
+
+    // Relaunch with the same settings file and confirm both preferences survive.
+    let (relaunched, _) = FolioApp::boot_with_config(FolioBootConfig {
+        fonts,
+        spell_dict: Arc::new(SpellDictionary::empty()),
+        personal_dict: PersonalDictionary::default(),
+        cli_paths: vec![doc_path],
+        settings_path: Some(settings_path),
+        citations_db_path: None,
+        enable_firefox_watcher: false,
+        load_sync_creds: false,
+    });
+    assert_eq!(relaunched.typo.font_size_px, initial_size + 3.0);
+    assert_eq!(relaunched.ghost_min_chars, 5);
+    assert_eq!(
+        relaunched
+            .services
+            .ghost_min_chars
+            .load(std::sync::atomic::Ordering::Acquire),
+        5
     );
 }

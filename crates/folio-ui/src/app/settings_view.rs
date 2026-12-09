@@ -2,8 +2,8 @@
 
 use super::widgets::{
     action_btn, checkbox_style, elevated_popover_style, flat_surface, hairline_h, hairline_v,
-    icon_chrome_btn, pick_list_menu_style, pick_list_style, pill_toggle_style, quiet_btn,
-    radio_style, rgba, settings_nav_style, text_input_style,
+    icon_chrome_btn, modal_scrim_style, pick_list_menu_style, pick_list_style, pill_toggle_style,
+    quiet_btn, radio_style, rgba, settings_nav_style, text_input_style,
 };
 use super::{
     FocusDimmingChoice, FolioApp, FontChoice, Message, RasterChoice, SettingsTab, StyleChoice,
@@ -19,7 +19,7 @@ use iced::widget::{
     Id, button, checkbox, column, container, image, mouse_area, opaque, pick_list, radio, row,
     space, stack, text, text_input,
 };
-use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
+use iced::{Alignment, Background, Border, Element, Length, Padding};
 
 impl FolioApp {
     pub(super) fn view_settings_popover(&self) -> Element<'_, Message> {
@@ -160,14 +160,12 @@ impl FolioApp {
         .padding(1)
         .style(move |_| elevated_popover_style(p));
 
+        let outer_radius = self.window_outer_radius();
         let backdrop = mouse_area(
             container(space::horizontal())
                 .width(Length::Fill)
                 .height(Length::Fill)
-                .style(|_| container::Style {
-                    background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.22))),
-                    ..container::Style::default()
-                }),
+                .style(move |_| modal_scrim_style(0.22, outer_radius)),
         )
         .on_press(Message::CloseSettings);
 
@@ -458,14 +456,6 @@ impl FolioApp {
             FocusDimmingChoice(FocusDimmingMode::Paragraph),
             FocusDimmingChoice(FocusDimmingMode::Sentence),
         ];
-        let custom_words = self.personal_dict.words().len();
-        let dict_note = if custom_words == 1 {
-            "1 custom word saved in dictionary.txt · F7 / Shift+F7 steps issues · Tab accepts inline suggestions".to_owned()
-        } else {
-            format!(
-                "{custom_words} custom words saved in dictionary.txt · F7 / Shift+F7 steps issues · Tab accepts inline suggestions"
-            )
-        };
 
         column![
             column![
@@ -554,25 +544,76 @@ impl FolioApp {
             ]
             .spacing(10),
             hairline_h(p.border),
-            column![
-                text("Spellcheck").size(11.0).color(rgba(p.muted_ink)),
-                checkbox(self.spellcheck_enabled)
-                    .label("Enable live spellcheck and inline suggestions")
-                    .on_toggle(Message::SetSpellcheck)
-                    .size(15.0)
-                    .spacing(8)
-                    .text_size(12.0)
-                    .style(move |_, status| checkbox_style(status, p)),
-                container(text(dict_note).size(11.0).color(rgba(p.muted_ink))).padding(Padding {
-                    top: 0.0,
-                    right: 0.0,
-                    bottom: 0.0,
-                    left: 23.0,
-                }),
-            ]
-            .spacing(7),
+            self.view_settings_spellcheck_section(),
         ]
         .spacing(16)
+        .into()
+    }
+
+    fn view_settings_spellcheck_section(&self) -> Element<'_, Message> {
+        let p = self.theme.palette();
+        let custom_words = self.personal_dict.words().len();
+        let dict_note = if custom_words == 1 {
+            "1 custom word saved in dictionary.txt · F7 / Shift+F7 steps issues · Tab accepts inline suggestions".to_owned()
+        } else {
+            format!(
+                "{custom_words} custom words saved in dictionary.txt · F7 / Shift+F7 steps issues · Tab accepts inline suggestions"
+            )
+        };
+        let threshold_label = if self.ghost_min_chars == 1 {
+            "1 char".to_owned()
+        } else {
+            format!("{} chars", self.ghost_min_chars)
+        };
+        column![
+            text("Spellcheck").size(11.0).color(rgba(p.muted_ink)),
+            checkbox(self.spellcheck_enabled)
+                .label("Enable live spellcheck and inline suggestions")
+                .on_toggle(Message::SetSpellcheck)
+                .size(15.0)
+                .spacing(8)
+                .text_size(12.0)
+                .style(move |_, status| checkbox_style(status, p)),
+            row![
+                text("Inline suggestions after")
+                    .size(12.0)
+                    .color(rgba(p.ink)),
+                space::horizontal(),
+                row![
+                    container(icon_chrome_btn(
+                        icons::MINUS_SVG,
+                        13.0,
+                        false,
+                        Message::StepGhostMinChars(-1),
+                        p,
+                    ))
+                    .id(Id::new("settings-ghost-min-dec")),
+                    text(threshold_label)
+                        .size(12.0)
+                        .color(rgba(p.ink))
+                        .width(Length::Fixed(64.0))
+                        .align_x(Alignment::Center),
+                    container(icon_chrome_btn(
+                        icons::PLUS_SVG,
+                        13.0,
+                        false,
+                        Message::StepGhostMinChars(1),
+                        p,
+                    ))
+                    .id(Id::new("settings-ghost-min-inc")),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            ]
+            .align_y(Alignment::Center),
+            container(text(dict_note).size(11.0).color(rgba(p.muted_ink))).padding(Padding {
+                top: 0.0,
+                right: 0.0,
+                bottom: 0.0,
+                left: 23.0,
+            }),
+        ]
+        .spacing(8)
         .into()
     }
 

@@ -3,7 +3,7 @@
 
 use crate::theme::ThemePalette;
 use folio_core::{BlockData, CitationToken, DisplayProjection, project_block_data};
-use folio_spell::SpellSpan;
+use folio_spell::{GhostKind, SpellSpan};
 use folio_typo::{
     BlockCacheKey, BlockCacheLookup, FullBlockPayload, GlyphAtlas, MathLayoutEngine,
     PositionedLine, PositionedParagraph, RasterMode, Rect, TypographyConfig,
@@ -225,7 +225,12 @@ where
         .search_match
         .as_ref()
         .and_then(|r| intersect_docpos_to_display(r, spec.block_idx, raw_len, &proj));
-    let spell_focus_disp = focused_spell_range.map(|r| {
+    let active_autocorrect_range = ctx.params.spell.active_ghost.as_ref().and_then(|g| {
+        (g.block == spec.block_idx && g.kind == GhostKind::Autocorrect)
+            .then(|| g.word_raw_range.clone())
+    });
+    let highlight_spell_range = focused_spell_range.or(active_autocorrect_range.as_ref());
+    let spell_focus_disp = highlight_spell_range.map(|r| {
         let s = proj.raw_to_display(r.start.min(raw_len));
         let e = proj.raw_to_display(r.end.min(raw_len));
         s..e
@@ -254,13 +259,14 @@ where
         &mut ctx.citation_rects,
     );
 
-    if !spell_slice.is_empty() {
+    if !spell_slice.is_empty() || active_autocorrect_range.is_some() {
         let spell_params = SpellUnderlineParams {
             proj: &proj,
             laid: &laid,
             spans: spell_slice,
             cursor_in_block: spec.cursor_in_block,
             focused_range: focused_spell_range,
+            autocorrect_range: active_autocorrect_range.as_ref(),
             origin: spec.origin,
             color: ctx.palette.spell_error,
             scale: ctx.scale,
@@ -516,6 +522,7 @@ fn emit_static_block_quads_once(
             spans: params.spell_spans,
             cursor_in_block: None,
             focused_range: None,
+            autocorrect_range: None,
             origin,
             color: params.palette.spell_error,
             scale: params.scale,

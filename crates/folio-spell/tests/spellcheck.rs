@@ -1,8 +1,8 @@
 use folio_core::{BlockData, DocumentBuffer};
 use folio_spell::{
-    CheckContext, DocNgramModel, GhostKind, PROPER_NOUN_ONLY, PersonalDictionary, SharedSpellCache,
-    SpellDictionary, SpellJob, SpellWorker, WordGhostInput, check_block_spelling,
-    predict_word_ghost, tokenize_prose_block, word_ending_at,
+    CheckContext, DEFAULT_GHOST_MIN_CHARS, DocNgramModel, GhostKind, PROPER_NOUN_ONLY,
+    PersonalDictionary, SharedSpellCache, SpellDictionary, SpellJob, SpellWorker, WordGhostInput,
+    check_block_spelling, predict_word_ghost, tokenize_prose_block, word_ending_at,
 };
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -209,6 +209,7 @@ fn ghost_prediction_uses_document_bigrams_prefix_completion_and_end_of_word_auto
             block: 0,
             prev_word: prev1.as_deref(),
             typed_word: &cur1,
+            min_chars: DEFAULT_GHOST_MIN_CHARS,
         },
         &dict,
         &ngrams,
@@ -226,6 +227,7 @@ fn ghost_prediction_uses_document_bigrams_prefix_completion_and_end_of_word_auto
             block: 0,
             prev_word: prev2.as_deref(),
             typed_word: &cur2,
+            min_chars: DEFAULT_GHOST_MIN_CHARS,
         },
         &dict,
         &ngrams,
@@ -243,6 +245,7 @@ fn ghost_prediction_uses_document_bigrams_prefix_completion_and_end_of_word_auto
             block: 0,
             prev_word: prev3.as_deref(),
             typed_word: &cur3,
+            min_chars: DEFAULT_GHOST_MIN_CHARS,
         },
         &dict,
         &ngrams,
@@ -261,6 +264,7 @@ fn ghost_prediction_uses_document_bigrams_prefix_completion_and_end_of_word_auto
                 block: 0,
                 prev_word: prev4.as_deref(),
                 typed_word: &cur4,
+                min_chars: DEFAULT_GHOST_MIN_CHARS,
             },
             &dict,
             &ngrams,
@@ -268,6 +272,85 @@ fn ghost_prediction_uses_document_bigrams_prefix_completion_and_end_of_word_auto
         )
         .is_none()
     );
+}
+
+#[test]
+fn predict_word_ghost_respects_configured_min_chars_threshold() {
+    let dict = test_dict();
+    let empty = CheckContext::empty();
+    let mut ngrams = DocNgramModel::default();
+    ngrams.record_tokens(&["transcendental", "deduction", "transcendental", "deduction"]);
+
+    // 2-character prefix "de" is suppressed at default min_chars = 3, but completes at min_chars = 2.
+    let para_short = BlockData::text("transcendental de");
+    let (prev_s, cur_s) =
+        word_ending_at(&para_short, para_short.editable_text().len()).expect("active word");
+    assert!(
+        predict_word_ghost(
+            WordGhostInput {
+                block: 0,
+                prev_word: prev_s.as_deref(),
+                typed_word: &cur_s,
+                min_chars: 3,
+            },
+            &dict,
+            &ngrams,
+            &empty,
+        )
+        .is_none(),
+        "2-char prefix must stay hidden when min_chars is 3"
+    );
+    let g_two = predict_word_ghost(
+        WordGhostInput {
+            block: 0,
+            prev_word: prev_s.as_deref(),
+            typed_word: &cur_s,
+            min_chars: 2,
+        },
+        &dict,
+        &ngrams,
+        &empty,
+    )
+    .expect("2-char prefix must complete when min_chars is 2");
+    assert_eq!(g_two.kind, GhostKind::Completion);
+    assert_eq!(g_two.replacement, "deduction");
+
+    // Raising min_chars to 6 hides a 5-char prefix ("haecc") and reveals a 6-char prefix ("haecce").
+    let para_five = BlockData::text("About haecc");
+    let (prev_5, cur_5) =
+        word_ending_at(&para_five, para_five.editable_text().len()).expect("active word");
+    assert!(
+        predict_word_ghost(
+            WordGhostInput {
+                block: 0,
+                prev_word: prev_5.as_deref(),
+                typed_word: &cur_5,
+                min_chars: 6,
+            },
+            &dict,
+            &ngrams,
+            &empty,
+        )
+        .is_none(),
+        "5-char prefix must stay hidden when min_chars is 6"
+    );
+    let para_six = BlockData::text("About haecce");
+    let (prev_6, cur_6) =
+        word_ending_at(&para_six, para_six.editable_text().len()).expect("active word");
+    let g_six = predict_word_ghost(
+        WordGhostInput {
+            block: 0,
+            prev_word: prev_6.as_deref(),
+            typed_word: &cur_6,
+            min_chars: 6,
+        },
+        &dict,
+        &ngrams,
+        &empty,
+    )
+    .expect("6-char prefix must complete when min_chars is 6");
+    assert_eq!(g_six.kind, GhostKind::Completion);
+    assert_eq!(g_six.replacement, "haecceity");
 }
 
 #[test]
@@ -759,6 +842,7 @@ fn assert_ngram_ghost_boundaries(dict: &SpellDictionary, empty: &CheckContext<'_
             block: 0,
             prev_word: Some("About"),
             typed_word: &cur_u,
+            min_chars: DEFAULT_GHOST_MIN_CHARS,
         },
         dict,
         &ngrams,
@@ -779,6 +863,7 @@ fn assert_ngram_ghost_boundaries(dict: &SpellDictionary, empty: &CheckContext<'_
                 block: 0,
                 prev_word: p_t1.as_deref(),
                 typed_word: &c_t1,
+                min_chars: DEFAULT_GHOST_MIN_CHARS,
             },
             dict,
             &ngrams2,

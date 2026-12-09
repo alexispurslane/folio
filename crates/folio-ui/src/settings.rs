@@ -5,6 +5,7 @@ use crate::render_list::FocusDimmingMode;
 use crate::theme::PaperTheme;
 use folio_cite::{BibliographyPlacement, CitationStyle};
 use folio_core::KeymapMode;
+use folio_spell::{DEFAULT_GHOST_MIN_CHARS, MAX_GHOST_MIN_CHARS, MIN_GHOST_MIN_CHARS};
 use folio_typo::{AlignmentMode, ArticleFont, RasterMode, TypographyConfig};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -43,6 +44,10 @@ fn default_measure_px() -> f32 {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_ghost_min_chars() -> u8 {
+    DEFAULT_GHOST_MIN_CHARS as u8
 }
 
 fn default_right_drawer() -> RightDrawer {
@@ -118,6 +123,9 @@ pub struct AppSettings {
     pub placement: BibliographyPlacement,
     #[serde(default = "default_true")]
     pub spellcheck_enabled: bool,
+    /// Minimum typed characters before inline ghost completion or autocorrect suggestions appear.
+    #[serde(default = "default_ghost_min_chars")]
+    pub ghost_min_chars: u8,
     #[serde(flatten)]
     pub panels: PanelSettings,
     /// Last active tab inside the right Inspector sidebar (`Citations`, `Library`, `Spelling`).
@@ -162,6 +170,7 @@ impl Default for AppSettings {
             citation_style: CitationStyle::default(),
             placement: BibliographyPlacement::default(),
             spellcheck_enabled: true,
+            ghost_min_chars: default_ghost_min_chars(),
             panels: PanelSettings {
                 outline_open: false,
                 right_panel_open: false,
@@ -195,6 +204,9 @@ impl AppSettings {
         } else {
             defaults.line_height_mult
         };
+        self.ghost_min_chars = self
+            .ghost_min_chars
+            .clamp(MIN_GHOST_MIN_CHARS as u8, MAX_GHOST_MIN_CHARS as u8);
 
         let mut seen = HashSet::new();
         let mut cleaned = Vec::with_capacity(self.recent_files.len().min(MAX_RECENT_FILES));

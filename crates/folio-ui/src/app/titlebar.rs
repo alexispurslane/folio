@@ -1,8 +1,8 @@
 //! Root `FolioApp::view`, custom window chrome, titlebar, tab pills, File menu, and status HUD.
 
 use super::widgets::{
-    chrome_toggle_style, elevated_popover_style, flat_surface, hairline_h, hairline_v,
-    icon_chrome_btn, menu_row_style, pill_toggle_style, rgba, subtle_v_sep, truncate,
+    chrome_toggle_style, elevated_popover_style, hairline_h, hairline_v, icon_chrome_btn,
+    menu_row_style, pill_toggle_style, rgba, rounded_surface, subtle_v_sep, truncate,
 };
 use super::{FileMenuSubmenu, FolioApp, Message};
 use crate::icons;
@@ -46,11 +46,26 @@ impl FolioApp {
         }
 
         let root_col = column![main_row, hairline_h(palette.border), self.view_status_hud()];
+        let outer_radius = self.window_outer_radius();
+        let outer_border_width = if self.chrome.window_maximized {
+            0.0
+        } else {
+            1.0
+        };
 
         let base: Element<'_, Message> = container(root_col)
             .width(Length::Fill)
             .height(Length::Fill)
-            .style(move |_| flat_surface(palette.paper))
+            .padding(outer_border_width)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(rgba(palette.paper))),
+                border: Border {
+                    color: rgba(palette.border),
+                    width: outer_border_width,
+                    radius: outer_radius.into(),
+                },
+                ..container::Style::default()
+            })
             .into();
 
         let mut layers = stack![base];
@@ -312,6 +327,17 @@ impl FolioApp {
                 .push(self.view_window_controls());
         }
 
+        let inner_r = self.window_inner_radius();
+        let top_left = if self.chrome.outline_open {
+            0.0
+        } else {
+            inner_r
+        };
+        let top_right = if self.chrome.right_panel_open {
+            0.0
+        } else {
+            inner_r
+        };
         container(bar)
             .height(Length::Fixed(40.0))
             .padding(Padding {
@@ -322,7 +348,17 @@ impl FolioApp {
             })
             .width(Length::Fill)
             .align_y(Alignment::Center)
-            .style(move |_| flat_surface(p.chrome_bg))
+            .style(move |_| {
+                rounded_surface(
+                    p.chrome_bg,
+                    iced::border::Radius {
+                        top_left,
+                        top_right,
+                        bottom_right: 0.0,
+                        bottom_left: 0.0,
+                    },
+                )
+            })
             .into()
     }
 
@@ -717,10 +753,21 @@ impl FolioApp {
             })));
         }
 
+        let inner_r = self.window_inner_radius();
         container(hud)
             .padding([5, 16])
             .width(Length::Fill)
-            .style(move |_| flat_surface(p.chrome_bg))
+            .style(move |_| {
+                rounded_surface(
+                    p.chrome_bg,
+                    iced::border::Radius {
+                        top_left: 0.0,
+                        top_right: 0.0,
+                        bottom_right: inner_r,
+                        bottom_left: inner_r,
+                    },
+                )
+            })
             .into()
     }
 }

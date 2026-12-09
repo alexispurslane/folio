@@ -3,8 +3,8 @@
 
 use super::widgets::{
     action_btn, elevated_popover_style, ghost_button_style, hairline_h, menu_row_style,
-    pick_list_menu_style, pick_list_style, pill_toggle_style, quiet_btn, rgba, text_input_style,
-    truncate,
+    modal_scrim_style, pick_list_menu_style, pick_list_style, pill_toggle_style, quiet_btn, rgba,
+    text_input_style, truncate,
 };
 use super::{
     AutocompleteRowSpec, AutocompleteState, BlockMenuState, CitationEditorState, ContextMenuState,
@@ -131,14 +131,12 @@ impl FolioApp {
             .padding(20)
             .style(move |_| elevated_popover_style(p));
 
+        let outer_radius = self.window_outer_radius();
         let backdrop = mouse_area(
             container(space::horizontal())
                 .width(Length::Fill)
                 .height(Length::Fill)
-                .style(|_| container::Style {
-                    background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.24))),
-                    ..container::Style::default()
-                }),
+                .style(move |_| modal_scrim_style(0.24, outer_radius)),
         )
         .on_press(Message::CloseCitationEditor);
 
@@ -892,14 +890,12 @@ impl FolioApp {
         .padding(14)
         .style(move |_| elevated_popover_style(p));
 
+        let outer_radius = self.window_outer_radius();
         let backdrop = mouse_area(
             container(space::horizontal())
                 .width(Length::Fill)
                 .height(Length::Fill)
-                .style(|_| container::Style {
-                    background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.28))),
-                    ..container::Style::default()
-                }),
+                .style(move |_| modal_scrim_style(0.28, outer_radius)),
         )
         .on_press(Message::CloseKillRingPicker);
 

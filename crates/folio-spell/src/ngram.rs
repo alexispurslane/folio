@@ -119,12 +119,20 @@ impl DocNgramModel {
     }
 }
 
+/// Default number of typed characters before inline ghost completions or autocorrections appear.
+pub const DEFAULT_GHOST_MIN_CHARS: usize = 3;
+/// Minimum configurable character threshold for inline ghost suggestions.
+pub const MIN_GHOST_MIN_CHARS: usize = 1;
+/// Maximum configurable character threshold for inline ghost suggestions.
+pub const MAX_GHOST_MIN_CHARS: usize = 12;
+
 /// Inputs identifying the word ending at the caret for inline ghost prediction.
 #[derive(Debug, Clone, Copy)]
 pub struct WordGhostInput<'a> {
     pub block: usize,
     pub prev_word: Option<&'a str>,
     pub typed_word: &'a TokenizedWord,
+    pub min_chars: usize,
 }
 
 /// Predicts an inline ghost completion or autocorrection for the word ending at the caret.
@@ -132,7 +140,7 @@ pub struct WordGhostInput<'a> {
 /// Priority:
 /// 1. Document bigram completion (when `prev_word` + `prefix` matches a document phrase).
 /// 2. Document unigram completion (when `typed` is unfinished or extends a recurring term).
-/// 3. FST prefix completion (when `typed` is not yet a valid word and >= 4 chars).
+/// 3. FST prefix completion (when `typed` is not yet a valid word and reaches `min_chars`).
 /// 4. Autocorrect suggestion via Damerau-Levenshtein DFA (when `typed` is misspelled).
 pub fn predict_word_ghost(
     input: WordGhostInput<'_>,
@@ -144,10 +152,12 @@ pub fn predict_word_ghost(
         block,
         prev_word,
         typed_word,
+        min_chars,
     } = input;
     let typed = typed_word.text.as_str();
     let char_len = typed.chars().count();
-    if char_len < 3 {
+    let min_chars = min_chars.clamp(MIN_GHOST_MIN_CHARS, MAX_GHOST_MIN_CHARS);
+    if char_len < min_chars {
         return None;
     }
 
@@ -191,10 +201,8 @@ pub fn predict_word_ghost(
         });
     }
 
-    // 3. FST dictionary prefix completion (for unfinished >= 4-char prefixes like `phenomenol`).
-    if char_len >= 4
-        && let Some(comp) = dict.best_prefix_completion(typed, 5)
-    {
+    // 3. FST dictionary prefix completion (for unfinished prefixes meeting `min_chars`).
+    if let Some(comp) = dict.best_prefix_completion(typed, 5) {
         return Some(ActiveWordGhost {
             block,
             word_raw_range: typed_word.raw_range.clone(),
@@ -206,7 +214,7 @@ pub fn predict_word_ghost(
 
     // 4. Autocorrect top suggestion via Damerau-Levenshtein DFA (`hylomoprhism`, `teh`, `recieve`).
     let top = dict.suggest(typed, 1, ctx).into_iter().next()?;
-    if top.eq_ignore_ascii_case(typed) && top == typed {
+    if top == typed {
         return None;
     }
     Some(ActiveWordGhost {

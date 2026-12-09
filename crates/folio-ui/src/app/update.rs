@@ -76,6 +76,7 @@ impl FolioApp {
             | Message::ToggleTypewriter
             | Message::SetKeymap(_)
             | Message::SetSpellcheck(_)
+            | Message::StepGhostMinChars(_)
             | Message::StepFontSize(_)
             | Message::StepLineHeight(_)
             | Message::StepMeasure(_) => self.update_preferences(message),
@@ -591,6 +592,19 @@ impl FolioApp {
             }
             Message::SetKeymap(mode) => self.apply_keymap_mode(mode),
             Message::SetSpellcheck(enabled) => self.apply_spellcheck_enabled(enabled),
+            Message::StepGhostMinChars(delta) => {
+                let next = (i16::from(self.ghost_min_chars) + i16::from(delta)).clamp(
+                    folio_spell::MIN_GHOST_MIN_CHARS as i16,
+                    folio_spell::MAX_GHOST_MIN_CHARS as i16,
+                ) as u8;
+                if self.ghost_min_chars != next {
+                    self.ghost_min_chars = next;
+                    self.services.ghost_min_chars.store(next, Ordering::Release);
+                    self.refresh_active_word_ghost();
+                    self.persist_settings();
+                }
+                Task::none()
+            }
             Message::StepFontSize(delta) => {
                 self.typo.font_size_px = (self.typo.font_size_px + delta).clamp(12.0, 28.0);
                 self.apply_typography_change();
@@ -679,6 +693,20 @@ impl FolioApp {
             };
         }
         Task::none()
+    }
+
+    pub(super) fn refresh_active_word_ghost(&mut self) {
+        let Some(tab_arc) = self.active_tab_model() else {
+            return;
+        };
+        if let Ok(mut tab) = tab_arc.lock() {
+            let doc_arc = Arc::clone(&tab.doc);
+            if let Ok(doc) = doc_arc.lock() {
+                tab.active_word_ghost =
+                    self.services
+                        .predict_active_ghost(&doc, &tab.session, self.spellcheck_enabled);
+            }
+        }
     }
 
     pub(super) fn apply_spellcheck_enabled(&mut self, enabled: bool) -> Task<Message> {

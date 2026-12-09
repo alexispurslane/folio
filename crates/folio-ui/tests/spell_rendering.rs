@@ -202,6 +202,135 @@ fn emits_focused_spell_highlight_and_inline_word_ghost_glyphs_to_right_of_caret(
 }
 
 #[test]
+fn autocorrect_ghost_reveals_wavy_underline_and_highlight_while_completion_suppresses_them() {
+    let mut doc = DocumentBuffer::from_markdown("Teh philosohy");
+    let spell_cache = run_spell_worker(&doc);
+    let mut layout = ParagraphLayoutEngine::new(FontLibrary::load_default());
+    let mut atlas = GlyphAtlas::new(1024, 1024);
+    let block_cache = UiBlockCache::new();
+    let mut session = EditorSession::new();
+    session.cursor = DocPos::new(0, 13);
+
+    let autocorrect_ghost = ActiveWordGhost {
+        block: 0,
+        word_raw_range: 4..13,
+        typed: "philosohy".into(),
+        replacement: "philosophy".into(),
+        kind: GhostKind::Autocorrect,
+    };
+
+    // Even when the background spell cache has not reported this span yet, an active autocorrect
+    // ghost (`→ philosophy`) must underline and subtly highlight the misspelled word.
+    let frame_no_cache = build_document_frame(
+        &mut doc,
+        &session,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &block_cache,
+        },
+        &frame_params(SpellFrameParams {
+            cache: None,
+            dict_epoch: 1,
+            enabled: true,
+            focused_issue: None,
+            active_ghost: Some(autocorrect_ghost.clone()),
+        }),
+        |_| None,
+    );
+    let focus_color = PaperTheme::PaperLight.palette().spell_focus_bg;
+    assert_eq!(
+        frame_no_cache.quads.iter().filter(|q| q.kind == 3).count(),
+        1,
+        "autocorrect ghost must emit a wavy underline under the misspelled word even without cache"
+    );
+    assert!(
+        frame_no_cache
+            .quads
+            .iter()
+            .any(|q| q.kind == 0 && q.fg_color == focus_color),
+        "autocorrect ghost must highlight the misspelled word to distinguish it from completion"
+    );
+
+    // When the background spell cache ALSO contains both the earlier misspelling ("Teh") and the
+    // active autocorrect word ("philosohy"), emit exactly two wavy underlines (never double-drawing
+    // or dropping the active autocorrect span).
+    let frame_with_cache = build_document_frame(
+        &mut doc,
+        &session,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &block_cache,
+        },
+        &frame_params(SpellFrameParams {
+            cache: Some(Arc::clone(&spell_cache)),
+            dict_epoch: 1,
+            enabled: true,
+            focused_issue: None,
+            active_ghost: Some(autocorrect_ghost),
+        }),
+        |_| None,
+    );
+    assert_eq!(
+        frame_with_cache
+            .quads
+            .iter()
+            .filter(|q| q.kind == 3)
+            .count(),
+        2,
+        "autocorrect ghost + two cached spell spans must emit exactly two wavy underlines"
+    );
+
+    // Plain suffix completion under the active caret keeps the word clean (no wavy underline or error tint).
+    let mut comp_doc = DocumentBuffer::from_markdown("The phenomenol");
+    let comp_cache = run_spell_worker(&comp_doc);
+    session.cursor = DocPos::new(0, 14);
+    let completion_frame = build_document_frame(
+        &mut comp_doc,
+        &session,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &block_cache,
+        },
+        &frame_params(SpellFrameParams {
+            cache: Some(comp_cache),
+            dict_epoch: 1,
+            enabled: true,
+            focused_issue: None,
+            active_ghost: Some(ActiveWordGhost {
+                block: 0,
+                word_raw_range: 4..14,
+                typed: "phenomenol".into(),
+                replacement: "phenomenology".into(),
+                kind: GhostKind::Completion,
+            }),
+        }),
+        |_| None,
+    );
+    assert_eq!(
+        completion_frame
+            .quads
+            .iter()
+            .filter(|q| q.kind == 3)
+            .count(),
+        0,
+        "completion ghost must keep the typed prefix free of red wavy underlines"
+    );
+    assert!(
+        !completion_frame
+            .quads
+            .iter()
+            .any(|q| q.kind == 0 && q.fg_color == focus_color),
+        "completion ghost must not apply spell_focus_bg error highlight"
+    );
+}
+
+#[test]
 fn spelling_minimap_lays_out_word_pills_and_hit_tests_red_error_pills_and_blocks() {
     use folio_ui::{MinimapHit, compute_minimap_layout, focused_issue_minimap_y, hit_test_minimap};
 

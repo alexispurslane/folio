@@ -22,7 +22,7 @@ use crate::font_preview::{FontPreviewKey, FontPreviewViewport, render_font_previ
 use crate::render_list::{FocusDimmingMode, UiBlockCache, VisibleBlockRect, VisibleCitationRect};
 use crate::settings::{
     AppSettings, DocumentCitationSettings, MAX_RECENT_FILES, OpenTypeSettings, PanelSettings,
-    default_settings_path,
+    SETTINGS_SCHEMA_VERSION, default_settings_path,
 };
 use crate::theme::PaperTheme;
 use crate::wgpu_doc::SharedGlyphAtlas;
@@ -47,13 +47,13 @@ use folio_typo::{
     TypographyConfig, clamped_frame_typography,
 };
 use iced::widget::image;
-use iced::{Event, Font, Subscription, Task, Theme, event, keyboard, mouse, time, window};
+use iced::{Color, Event, Font, Subscription, Task, Theme, event, keyboard, mouse, time, window};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use widgets::{default_welcome_markdown, load_document_from_text};
@@ -138,9 +138,11 @@ pub fn run() -> iced::Result {
     )
     .title(FolioApp::title)
     .theme(FolioApp::theme)
+    .style(FolioApp::style)
     .subscription(FolioApp::subscription)
     .window_size((1380.0, 900.0))
     .decorations(false)
+    .transparent(true)
     .centered();
 
     if let Some(bytes) = ui_font_bytes {
@@ -533,6 +535,7 @@ pub enum Message {
     ToggleTypewriter,
     SetKeymap(KeymapMode),
     SetSpellcheck(bool),
+    StepGhostMinChars(i8),
     ToggleChrome,
     StepFontSize(f32),
     StepLineHeight(f32),
@@ -691,6 +694,7 @@ pub struct FolioApp {
     pub citation_style: CitationStyle,
     pub placement: BibliographyPlacement,
     pub spellcheck_enabled: bool,
+    pub ghost_min_chars: u8,
 
     pub(super) personal_dict: PersonalDictionary,
     pub(super) session_ignore_words: HashSet<String>,
@@ -729,6 +733,7 @@ fn build_render_services(
     fonts: FontLibrary,
     spell_dict: Arc<SpellDictionary>,
     personal_dict: &PersonalDictionary,
+    ghost_min_chars: u8,
 ) -> (Arc<SharedRenderServices>, HeightConvergenceWorker) {
     let math_engine = fonts
         .math_font_data
@@ -758,6 +763,7 @@ fn build_render_services(
         spell_personal: ArcSwap::new(initial_personal),
         spell_ignore: ArcSwap::from_pointee(HashSet::new()),
         spell_cited_authors: ArcSwap::from_pointee(HashSet::new()),
+        ghost_min_chars: AtomicU8::new(ghost_min_chars),
     });
     let height_worker =
         HeightConvergenceWorker::spawn_with_cache_and_fonts(block_cache, conv_fonts);
@@ -1037,7 +1043,8 @@ impl FolioApp {
             .map(AppSettings::load_from_path)
             .unwrap_or_default();
         let initial_typo = settings.to_typography_config();
-        let (services, height_worker) = build_render_services(fonts, spell_dict, &personal_dict);
+        let (services, height_worker) =
+            build_render_services(fonts, spell_dict, &personal_dict, settings.ghost_min_chars);
         let cite = open_citation_backend(citations_db_path.as_deref(), enable_firefox_watcher);
         let sync_creds = if load_sync_creds {
             FirefoxSyncCredentials::default_path()
@@ -1098,6 +1105,7 @@ impl FolioApp {
             citation_style: settings.citation_style,
             placement: settings.placement,
             spellcheck_enabled: settings.spellcheck_enabled,
+            ghost_min_chars: settings.ghost_min_chars,
             personal_dict,
             session_ignore_words: HashSet::new(),
             last_spell_revision: 0,
@@ -1218,9 +1226,10 @@ impl FolioApp {
 
     pub(super) fn snapshot_settings(&self) -> AppSettings {
         AppSettings {
+            version: SETTINGS_SCHEMA_VERSION,
             theme: self.theme,
             article_font: self.typo.article_font,
-            /* ~ changed by cargo-mutants ~ */
+            font_size_px: self.typo.font_size_px,
             line_height_mult: self.typo.line_height_mult,
             measure_px: self.typo.measure_px,
             alignment: self.typo.alignment,
@@ -1236,6 +1245,7 @@ impl FolioApp {
             citation_style: self.citation_style,
             placement: self.placement,
             spellcheck_enabled: self.spellcheck_enabled,
+            ghost_min_chars: self.ghost_min_chars,
             panels: PanelSettings {
                 outline_open: self.chrome.outline_open,
                 right_panel_open: self.chrome.right_panel_open,
@@ -1243,7 +1253,22 @@ impl FolioApp {
             right_drawer_tab: self.chrome.right_drawer_tab,
             recent_files: self.recent_files.clone(),
             document_citations: self.document_citations.clone(),
-            ..AppSettings::default()
+        }
+    }
+
+    pub(super) fn window_outer_radius(&self) -> f32 {
+        if self.chrome.window_maximized {
+            0.0
+        } else {
+            10.0
+        }
+    }
+
+    pub(super) fn window_inner_radius(&self) -> f32 {
+        if self.chrome.window_maximized {
+            0.0
+        } else {
+            9.0
         }
     }
 
@@ -1299,6 +1324,13 @@ impl FolioApp {
 
     fn theme(&self) -> Theme {
         self.theme.to_iced_theme()
+    }
+
+    fn style(&self, theme: &Theme) -> iced::theme::Style {
+        iced::theme::Style {
+            background_color: Color::TRANSPARENT,
+            text_color: theme.palette().text,
+        }
     }
 
     fn subscription(&self) -> Subscription<Message> {

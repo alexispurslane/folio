@@ -85,6 +85,28 @@ pub(super) fn flat_surface(bg: [f32; 4]) -> container::Style {
     }
 }
 
+pub(super) fn rounded_surface(bg: [f32; 4], radius: iced::border::Radius) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(rgba(bg))),
+        border: Border {
+            radius,
+            ..Border::default()
+        },
+        ..container::Style::default()
+    }
+}
+
+pub(super) fn modal_scrim_style(alpha: f32, outer_radius: f32) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, alpha))),
+        border: Border {
+            radius: outer_radius.into(),
+            ..Border::default()
+        },
+        ..container::Style::default()
+    }
+}
+
 pub(super) fn hairline_h<'a>(border_col: [f32; 4]) -> Element<'a, Message> {
     container(space::horizontal())
         .width(Length::Fill)

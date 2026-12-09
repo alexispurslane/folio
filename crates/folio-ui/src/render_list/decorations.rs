@@ -221,6 +221,7 @@ pub(super) struct SpellUnderlineParams<'a> {
     pub(super) spans: &'a [SpellSpan],
     pub(super) cursor_in_block: Option<usize>,
     pub(super) focused_range: Option<&'a Range<usize>>,
+    pub(super) autocorrect_range: Option<&'a Range<usize>>,
     pub(super) origin: (f32, f32),
     pub(super) color: [f32; 4],
     pub(super) scale: f32,
@@ -262,14 +263,23 @@ pub(super) fn hash_spell_spans(spans: &[SpellSpan]) -> u64 {
 }
 
 pub(super) fn emit_spell_underlines(params: &SpellUnderlineParams<'_>, sink: &mut QuadSink) {
+    let mut emitted_autocorrect = false;
     for sp in params.spans {
         let is_focused = params.focused_range.is_some_and(|fr| fr == &sp.raw_range);
+        let is_autocorrect = params
+            .autocorrect_range
+            .is_some_and(|ar| ar == &sp.raw_range);
+        if is_autocorrect {
+            emitted_autocorrect = true;
+        }
         if !is_focused
+            && !is_autocorrect
             && let Some(raw_c) = params.cursor_in_block
             && sp.raw_range.start <= raw_c
             && raw_c <= sp.raw_range.end
         {
-            // Suppress wavy underline on the word actively being typed under the caret.
+            // Suppress wavy underline on the word actively being typed unless it has an active
+            // autocorrect replacement ghost (`→ correction`) or is explicitly focused.
             continue;
         }
         let disp_start = params.proj.raw_to_display(sp.raw_range.start);
@@ -278,6 +288,13 @@ pub(super) fn emit_spell_underlines(params: &SpellUnderlineParams<'_>, sink: &mu
             continue;
         }
         emit_span_wavy_lines(params, disp_start..disp_end, sink);
+    }
+    if !emitted_autocorrect && let Some(ar) = params.autocorrect_range {
+        let disp_start = params.proj.raw_to_display(ar.start);
+        let disp_end = params.proj.raw_to_display(ar.end);
+        if disp_start < disp_end {
+            emit_span_wavy_lines(params, disp_start..disp_end, sink);
+        }
     }
 }
 

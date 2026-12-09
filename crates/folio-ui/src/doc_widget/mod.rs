@@ -35,7 +35,7 @@ use iced_wgpu::primitive::Renderer as PrimitiveRenderer;
 use input::UpdateContext;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -288,6 +288,7 @@ pub struct SharedRenderServices {
     pub spell_cache: Arc<SharedSpellCache>,
     pub spell_worker: SpellWorker,
     pub spell_dict_epoch: AtomicU64,
+    pub ghost_min_chars: AtomicU8,
     pub spell_personal: ArcSwap<HashSet<String>>,
     pub spell_ignore: ArcSwap<HashSet<String>>,
     pub spell_cited_authors: ArcSwap<HashSet<String>>,
@@ -348,6 +349,7 @@ impl SharedRenderServices {
                 block: pos.block,
                 prev_word: prev_word.as_deref(),
                 typed_word: &cur_word,
+                min_chars: usize::from(self.ghost_min_chars.load(Ordering::Acquire)),
             },
             &self.spell_dict,
             &ngrams,

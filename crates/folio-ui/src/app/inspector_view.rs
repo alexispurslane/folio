@@ -1,8 +1,8 @@
 //! Left Outline sidebar and right Inspector drawers (Citations, Library, Spelling).
 
 use super::widgets::{
-    action_btn, flat_surface, hairline_h, icon_chrome_btn, menu_row_style, pick_list_menu_style,
-    pick_list_style, pill_toggle_style, quiet_btn, rgba, segment_btn, text_input_style, truncate,
+    action_btn, hairline_h, icon_chrome_btn, menu_row_style, pick_list_menu_style, pick_list_style,
+    pill_toggle_style, quiet_btn, rgba, rounded_surface, segment_btn, text_input_style, truncate,
 };
 use super::{FolioApp, Message, PlacementChoice, RightDrawer, StyleChoice};
 use crate::icons;
@@ -63,10 +63,21 @@ impl FolioApp {
             .width(Length::Fill)
             .height(Length::Fill);
 
+        let inner_r = self.window_inner_radius();
         container(column![header, hairline_h(p.border), body].height(Length::Fill))
             .width(Length::Fixed(244.0))
             .height(Length::Fill)
-            .style(move |_| flat_surface(p.chrome_bg))
+            .style(move |_| {
+                rounded_surface(
+                    p.chrome_bg,
+                    iced::border::Radius {
+                        top_left: inner_r,
+                        top_right: 0.0,
+                        bottom_right: 0.0,
+                        bottom_left: 0.0,
+                    },
+                )
+            })
             .into()
     }
 
@@ -178,6 +189,7 @@ impl FolioApp {
             RightDrawer::Spelling => self.view_spelling_drawer(),
         };
 
+        let inner_r = self.window_inner_radius();
         container(
             column![
                 top_header,
@@ -194,7 +206,17 @@ impl FolioApp {
         )
         .width(Length::Fixed(372.0))
         .height(Length::Fill)
-        .style(move |_| flat_surface(p.chrome_bg))
+        .style(move |_| {
+            rounded_surface(
+                p.chrome_bg,
+                iced::border::Radius {
+                    top_left: 0.0,
+                    top_right: inner_r,
+                    bottom_right: 0.0,
+                    bottom_left: 0.0,
+                },
+            )
+        })
         .into()
     }
 
