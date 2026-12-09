@@ -129,127 +129,141 @@ impl FolioApp {
     ) -> Element<'a, Message> {
         let p = self.theme.palette();
         let kinds = CitationKind::all();
-        let field_label =
-            move |label: &'static str| text(label).size(11.0).color(kit::rgba(p.muted_ink));
 
-        column![
-            column![
-                field_label("Title"),
+        let title_field = kit::labeled_field(
+            "Title",
+            kit::text_field(
+                "Article, paper, book, or page title",
+                &ed.title,
+                Message::EditorTitleChanged,
+                p,
+            )
+            .id(Id::new("citation-editor-title"))
+            .on_submit(Message::SaveCitationEditor),
+            p,
+        );
+
+        let authors_field = kit::labeled_field(
+            "Authors (separate multiple with ;)",
+            kit::text_field(
+                "Knuth, Donald E.; Plass, Michael F.",
+                &ed.authors,
+                Message::EditorAuthorsChanged,
+                p,
+            )
+            .on_submit(Message::SaveCitationEditor),
+            p,
+        );
+
+        let type_and_dates: Element<'a, Message> = row![
+            container(kit::labeled_field(
+                "Source type",
+                kit::dropdown(
+                    kinds,
+                    Some(ed.entry_type),
+                    Message::EditorEntryTypeSelected,
+                    p,
+                ),
+                p,
+            ))
+            .width(Length::FillPortion(5)),
+            container(kit::labeled_field(
+                "Published date",
+                kit::text_field("YYYY-MM-DD", &ed.date, Message::EditorDateChanged, p)
+                    .on_submit(Message::SaveCitationEditor),
+                p,
+            ))
+            .width(Length::FillPortion(4)),
+            container(kit::labeled_field(
+                "Accessed date",
                 kit::text_field(
-                    "Article, paper, book, or page title",
-                    &ed.title,
-                    Message::EditorTitleChanged,
+                    "YYYY-MM-DD",
+                    &ed.accessed_at,
+                    Message::EditorAccessedChanged,
                     p,
                 )
-                .id(Id::new("citation-editor-title"))
                 .on_submit(Message::SaveCitationEditor),
-            ]
-            .spacing(4),
-            column![
-                field_label("Authors (separate multiple with ;)"),
-                kit::text_field(
-                    "Knuth, Donald E.; Plass, Michael F.",
-                    &ed.authors,
-                    Message::EditorAuthorsChanged,
-                    p,
-                )
-                .on_submit(Message::SaveCitationEditor),
-            ]
-            .spacing(4),
-            row![
-                column![
-                    field_label("Source type"),
-                    kit::dropdown(
-                        kinds,
-                        Some(ed.entry_type),
-                        Message::EditorEntryTypeSelected,
-                        p,
-                    ),
-                ]
-                .spacing(4)
-                .width(Length::FillPortion(5)),
-                column![
-                    field_label("Published date"),
-                    kit::text_field("YYYY-MM-DD", &ed.date, Message::EditorDateChanged, p)
-                        .on_submit(Message::SaveCitationEditor),
-                ]
-                .spacing(4)
-                .width(Length::FillPortion(4)),
-                column![
-                    field_label("Accessed date"),
-                    kit::text_field(
-                        "YYYY-MM-DD",
-                        &ed.accessed_at,
-                        Message::EditorAccessedChanged,
-                        p,
-                    )
-                    .on_submit(Message::SaveCitationEditor),
-                ]
-                .spacing(4)
-                .width(Length::FillPortion(4)),
-            ]
-            .spacing(8),
-            row![
-                column![
-                    field_label("Journal / Proceedings / Book"),
-                    kit::text_field(
-                        "Container title (optional)",
-                        &ed.container_title,
-                        Message::EditorContainerChanged,
-                        p,
-                    )
-                    .on_submit(Message::SaveCitationEditor),
-                ]
-                .spacing(4)
-                .width(Length::FillPortion(6)),
-                column![
-                    field_label("Publisher / Site"),
-                    kit::text_field(
-                        "Publisher or site name",
-                        &ed.publisher,
-                        Message::EditorPublisherChanged,
-                        p,
-                    )
-                    .on_submit(Message::SaveCitationEditor),
-                ]
-                .spacing(4)
-                .width(Length::FillPortion(5)),
-            ]
-            .spacing(8),
-            row![
-                column![
-                    field_label("Volume"),
-                    kit::text_field("42", &ed.volume, Message::EditorVolumeChanged, p)
-                        .on_submit(Message::SaveCitationEditor),
-                ]
-                .spacing(4)
-                .width(Length::FillPortion(2)),
-                column![
-                    field_label("Issue"),
-                    kit::text_field("3", &ed.issue, Message::EditorIssueChanged, p)
-                        .on_submit(Message::SaveCitationEditor),
-                ]
-                .spacing(4)
-                .width(Length::FillPortion(2)),
-                column![
-                    field_label("Pages"),
-                    kit::text_field("112-128", &ed.pages, Message::EditorPagesChanged, p)
-                        .on_submit(Message::SaveCitationEditor),
-                ]
-                .spacing(4)
-                .width(Length::FillPortion(3)),
-                column![
-                    field_label("DOI"),
-                    kit::text_field("10.1145/...", &ed.doi, Message::EditorDoiChanged, p)
-                        .on_submit(Message::SaveCitationEditor),
-                ]
-                .spacing(4)
-                .width(Length::FillPortion(5)),
-            ]
-            .spacing(8),
+                p,
+            ))
+            .width(Length::FillPortion(4)),
         ]
-        .spacing(10)
-        .into()
+        .spacing(8)
+        .into();
+
+        let container_and_pub: Element<'a, Message> = row![
+            container(kit::labeled_field(
+                "Journal / Proceedings / Book",
+                kit::text_field(
+                    "Container title (optional)",
+                    &ed.container_title,
+                    Message::EditorContainerChanged,
+                    p,
+                )
+                .on_submit(Message::SaveCitationEditor),
+                p,
+            ))
+            .width(Length::FillPortion(6)),
+            container(kit::labeled_field(
+                "Publisher / Site",
+                kit::text_field(
+                    "Publisher or site name",
+                    &ed.publisher,
+                    Message::EditorPublisherChanged,
+                    p,
+                )
+                .on_submit(Message::SaveCitationEditor),
+                p,
+            ))
+            .width(Length::FillPortion(5)),
+        ]
+        .spacing(8)
+        .into();
+
+        let locator_and_doi: Element<'a, Message> = row![
+            container(kit::labeled_field(
+                "Volume",
+                kit::text_field("42", &ed.volume, Message::EditorVolumeChanged, p)
+                    .on_submit(Message::SaveCitationEditor),
+                p,
+            ))
+            .width(Length::FillPortion(2)),
+            container(kit::labeled_field(
+                "Issue",
+                kit::text_field("3", &ed.issue, Message::EditorIssueChanged, p)
+                    .on_submit(Message::SaveCitationEditor),
+                p,
+            ))
+            .width(Length::FillPortion(2)),
+            container(kit::labeled_field(
+                "Pages",
+                kit::text_field("112-128", &ed.pages, Message::EditorPagesChanged, p)
+                    .on_submit(Message::SaveCitationEditor),
+                p,
+            ))
+            .width(Length::FillPortion(3)),
+            container(kit::labeled_field(
+                "DOI",
+                kit::text_field("10.1145/...", &ed.doi, Message::EditorDoiChanged, p)
+                    .on_submit(Message::SaveCitationEditor),
+                p,
+            ))
+            .width(Length::FillPortion(5)),
+        ]
+        .spacing(8)
+        .into();
+
+        let work_section = kit::topic_section(
+            "Work",
+            kit::grouped_card(vec![title_field, authors_field, type_and_dates], p),
+            p,
+        );
+        let pub_section = kit::topic_section(
+            "Publication",
+            kit::grouped_card(vec![container_and_pub, locator_and_doi], p),
+            p,
+        );
+
+        column![work_section, pub_section].spacing(14).into()
     }
 
     pub(super) fn view_citation_hover_card<'a>(

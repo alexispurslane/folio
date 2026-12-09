@@ -5,6 +5,21 @@
 //! contrast directly from [`ThemePalette`] so views express semantic role (primary,
 //! secondary, subtle, segmented control, match stepper) instead of hand-styling raw
 //! Iced widgets.
+//!
+//! ## Two-surface layout mindset
+//!
+//! Every surface in Folio uses one of two explicit layout archetypes:
+//!
+//! 1. **Embedded utility panel** (Right Inspector drawers, Left Outline, Titlebar,
+//!    floating menus): dense, embedded, utilitarian chrome for ONE coherent workflow
+//!    alongside the manuscript. Separate zones with edge-to-edge [`hairline_h`] dividers
+//!    and [`tinted_band_surface`] rather than topic headings or nested grouped cards.
+//! 2. **Multi-topic page or form** (Settings tabs, Citation Editor, multi-section dialogs):
+//!    standalone pages containing several distinct topics or attribute groups. Split
+//!    topics with [`topic_section`] (13 px semibold heading) and group related rows
+//!    inside [`grouped_card`] with [`labeled_row`] or [`labeled_field`].
+//!
+//! See `docs/ui-kit.md` for the full component catalog and decision rules.
 
 use crate::icons;
 use crate::theme::ThemePalette;
@@ -970,31 +985,44 @@ pub fn status_dot<'a, Message: 'a>(color: Color) -> Element<'a, Message> {
 }
 
 // =========================================================================
-// Settings layout sections & grouped preference cards
+// Multi-topic page sections & grouped cards (for dialogs and long forms,
+// NOT embedded utility side panels)
 // =========================================================================
 
-/// Noticeable semibold topic heading paired with its grouped settings content below.
-pub fn settings_section<'a, Message: 'a>(
-    title: &'a str,
-    body: impl Into<Element<'a, Message>>,
-    p: ThemePalette,
-) -> Element<'a, Message> {
-    let heading = text(title)
+/// Noticeable 13 px semibold topic heading for multi-topic pages and dialogs.
+///
+/// Use on standalone pages that cover several unrelated topics (such as Settings tabs
+/// or multi-group forms). Do not use in dense embedded utility sidebars.
+pub fn section_title<'a, Message: 'a>(title: &'a str, p: ThemePalette) -> Element<'a, Message> {
+    text(title)
         .size(13.0)
         .font(Font {
             weight: iced::font::Weight::Semibold,
             ..Font::DEFAULT
         })
-        .color(rgba(p.ink));
-    column![heading, body.into()]
+        .color(rgba(p.ink))
+        .into()
+}
+
+/// Pairs a noticeable [`section_title`] heading with its grouped content below
+/// (a [`grouped_card`] or a cohesive compound widget such as the Font specimen card).
+pub fn topic_section<'a, Message: 'a>(
+    title: &'a str,
+    body: impl Into<Element<'a, Message>>,
+    p: ThemePalette,
+) -> Element<'a, Message> {
+    column![section_title(title, p), body.into()]
         .spacing(7)
         .width(Length::Fill)
         .into()
 }
 
-/// Rounded preference group card (`p.chrome_bg` with `1 px` border) that automatically
-/// separates rows with edge-to-edge hairlines.
-pub fn settings_group<'a, Message: 'a>(
+/// Rounded preference or form group card (`p.chrome_bg` with `1 px` border) that
+/// pads each row and separates rows with edge-to-edge hairlines.
+///
+/// Use inside [`topic_section`] on standalone pages and dialogs; avoid in dense
+/// embedded sidebars where flat hairlines keep chrome embedded.
+pub fn grouped_card<'a, Message: 'a>(
     rows: Vec<Element<'a, Message>>,
     p: ThemePalette,
 ) -> Element<'a, Message> {
@@ -1020,8 +1048,8 @@ pub fn settings_group<'a, Message: 'a>(
         .into()
 }
 
-/// Standard two-column preference row with a label on the left and a control on the right.
-pub fn setting_row<'a, Message: 'a>(
+/// Horizontal two-column preference row: 12 px ink label on the left, control on the right.
+pub fn labeled_row<'a, Message: 'a>(
     label: &'a str,
     control: impl Into<Element<'a, Message>>,
     p: ThemePalette,
@@ -1033,5 +1061,19 @@ pub fn setting_row<'a, Message: 'a>(
     ]
     .spacing(12)
     .align_y(Alignment::Center)
+    .into()
+}
+
+/// Vertical stacked form field: 10.5 px muted caption positioned 4 px above its control.
+pub fn labeled_field<'a, Message: 'a>(
+    label: &'a str,
+    control: impl Into<Element<'a, Message>>,
+    p: ThemePalette,
+) -> Element<'a, Message> {
+    column![
+        text(label).size(10.5).color(rgba(p.muted_ink)),
+        control.into(),
+    ]
+    .spacing(4)
     .into()
 }

@@ -180,14 +180,13 @@ impl FolioApp {
     fn view_settings_typography(&self) -> Element<'_, Message> {
         let p = self.theme.palette();
 
-        let font_section = kit::settings_section("Font", self.view_typography_font_compound(), p);
-        let rendering_section = kit::settings_section(
+        let font_section = kit::topic_section("Font", self.view_typography_font_compound(), p);
+        let rendering_section = kit::topic_section(
             "Rendering & OpenType",
             self.view_typography_rendering_group(),
             p,
         );
-        let page_section =
-            kit::settings_section("Page layout", self.view_typography_page_group(), p);
+        let page_section = kit::topic_section("Page layout", self.view_typography_page_group(), p);
 
         column![font_section, rendering_section, page_section]
             .spacing(16)
@@ -221,19 +220,19 @@ impl FolioApp {
 
         let controls_bar = container(
             row![
-                column![
-                    text("Font family").size(10.5).color(kit::rgba(p.muted_ink)),
+                container(kit::labeled_field(
+                    "Font family",
                     kit::dropdown(
                         fonts,
                         Some(FontChoice(self.typo.article_font)),
                         Message::SelectArticleFont,
                         p,
                     ),
-                ]
-                .spacing(4)
+                    p,
+                ))
                 .width(Length::FillPortion(5)),
-                column![
-                    text("Font size").size(10.5).color(kit::rgba(p.muted_ink)),
+                container(kit::labeled_field(
+                    "Font size",
                     container(kit::value_stepper(
                         format!("{:.0} pt", self.typo.font_size_px),
                         Message::StepFontSize(-1.0),
@@ -242,11 +241,11 @@ impl FolioApp {
                     ))
                     .height(Length::Fixed(28.0))
                     .align_y(Alignment::Center),
-                ]
-                .spacing(4)
+                    p,
+                ))
                 .width(Length::FillPortion(3)),
-                column![
-                    text("Line height").size(10.5).color(kit::rgba(p.muted_ink)),
+                container(kit::labeled_field(
+                    "Line height",
                     container(kit::value_stepper(
                         format!("{:.2}×", self.typo.line_height_mult),
                         Message::StepLineHeight(-0.05),
@@ -255,8 +254,8 @@ impl FolioApp {
                     ))
                     .height(Length::Fixed(28.0))
                     .align_y(Alignment::Center),
-                ]
-                .spacing(4)
+                    p,
+                ))
                 .width(Length::FillPortion(3)),
             ]
             .spacing(12)
@@ -285,7 +284,7 @@ impl FolioApp {
             RasterChoice(RasterMode::LcdSubpixel),
         ];
 
-        let raster_row = kit::setting_row(
+        let raster_row = kit::labeled_row(
             "Glyph rasterization",
             kit::dropdown(
                 raster_modes,
@@ -327,7 +326,7 @@ impl FolioApp {
         .spacing(7)
         .into();
 
-        kit::settings_group(vec![raster_row, opentype_row], p)
+        kit::grouped_card(vec![raster_row, opentype_row], p)
     }
 
     fn view_typography_page_group(&self) -> Element<'_, Message> {
@@ -401,11 +400,11 @@ impl FolioApp {
         ))
         .width(Length::Fixed(140.0));
 
-        kit::settings_group(
+        kit::grouped_card(
             vec![
-                kit::setting_row("Theme", theme_radios, p),
-                kit::setting_row("Alignment", alignment_radios, p),
-                kit::setting_row("Column width", measure_control, p),
+                kit::labeled_row("Theme", theme_radios, p),
+                kit::labeled_row("Alignment", alignment_radios, p),
+                kit::labeled_row("Column width", measure_control, p),
             ],
             p,
         )
@@ -419,9 +418,9 @@ impl FolioApp {
             FocusDimmingChoice(FocusDimmingMode::Sentence),
         ];
 
-        let focus_group = kit::settings_group(
+        let focus_group = kit::grouped_card(
             vec![
-                kit::setting_row(
+                kit::labeled_row(
                     "Focus dimming",
                     kit::dropdown(
                         focus_modes,
@@ -443,7 +442,7 @@ impl FolioApp {
             p,
         );
 
-        let keymap_group = kit::settings_group(
+        let keymap_group = kit::grouped_card(
             vec![
                 column![
                     kit::with_id(
@@ -502,9 +501,9 @@ impl FolioApp {
         );
 
         column![
-            kit::settings_section("Focus", focus_group, p),
-            kit::settings_section("Keybindings", keymap_group, p),
-            kit::settings_section("Spellcheck", self.view_settings_spellcheck_group(), p),
+            kit::topic_section("Focus", focus_group, p),
+            kit::topic_section("Keybindings", keymap_group, p),
+            kit::topic_section("Spellcheck", self.view_settings_spellcheck_group(), p),
         ]
         .spacing(16)
         .into()
@@ -544,7 +543,7 @@ impl FolioApp {
         .spacing(4)
         .align_y(Alignment::Center);
 
-        kit::settings_group(
+        kit::grouped_card(
             vec![
                 column![
                     kit::checkbox_option(
@@ -564,7 +563,7 @@ impl FolioApp {
                 ]
                 .spacing(4)
                 .into(),
-                kit::setting_row("Inline suggestions after", threshold_stepper, p),
+                kit::labeled_row("Inline suggestions after", threshold_stepper, p),
             ],
             p,
         )
@@ -574,7 +573,7 @@ impl FolioApp {
         let p = self.theme.palette();
         let styles = CitationStyle::all().map(StyleChoice);
 
-        let style_row = kit::setting_row(
+        let style_row = kit::labeled_row(
             "Default style",
             kit::dropdown(
                 styles,
@@ -618,11 +617,11 @@ impl FolioApp {
             text("New documents and files without a per-document override inherit these defaults. Override the current document in the right Citations panel.")
                 .size(11.5)
                 .color(kit::rgba(p.muted_ink)),
-            kit::settings_group(vec![style_row, placement_row], p),
+            kit::grouped_card(vec![style_row, placement_row], p),
         ]
         .spacing(10);
 
-        kit::settings_section("Defaults for new documents", body, p)
+        kit::topic_section("Defaults for new documents", body, p)
     }
 
     fn view_settings_sync(&self) -> Element<'_, Message> {
@@ -724,9 +723,9 @@ impl FolioApp {
             .into()
         };
 
-        kit::settings_section(
+        kit::topic_section(
             "Mozilla account & library sync",
-            kit::settings_group(vec![header_row, sync_row], p),
+            kit::grouped_card(vec![header_row, sync_row], p),
             p,
         )
     }
