@@ -1,0 +1,675 @@
+//! Recursive split-pane tree rendering, leaf document surfaces, block hover chrome, and drag overlays.
+
+use super::widgets::{flat_surface, hairline_h, rgba};
+use super::{FolioApp, Message};
+use crate::doc_widget::{DocumentWidget, DocumentWidgetFlags, LiveTabModel, UnclampedPin};
+use crate::icons;
+use crate::render_list::{
+    VisibleBlockRect, VisibleImageRect, citation_popup_rect, resolve_gripper_target,
+};
+use crate::workspace::{DropZone, PaneId, PaneNode, SplitAxis, TabEntry};
+use folio_core::BlockType;
+use iced::widget::{
+    Id, button, column, container, image, mouse_area, opaque, pin, row, rule, space, stack, text,
+};
+use iced::{Alignment, Background, Border, Color, Element, Length, Shadow, Vector, mouse};
+use std::sync::{Arc, Mutex};
+
+impl FolioApp {
+    pub(super) fn view_pane_node<'a>(&'a self, node: &'a PaneNode) -> Element<'a, Message> {
+        match node {
+            PaneNode::Split {
+                axis,
+                ratio,
+                first,
+                second,
+            } => {
+                let first_portion = ((*ratio * 100.0).round() as u16).clamp(10, 90);
+                let second_portion = 100 - first_portion;
+                let a = self.view_pane_node(first);
+                let b = self.view_pane_node(second);
+                match axis {
+                    SplitAxis::Vertical => row![
+                        container(a)
+                            .width(Length::FillPortion(first_portion))
+                            .height(Length::Fill),
+                        rule::vertical(1),
+                        container(b)
+                            .width(Length::FillPortion(second_portion))
+                            .height(Length::Fill),
+                    ]
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into(),
+                    SplitAxis::Horizontal => column![
+                        container(a)
+                            .width(Length::Fill)
+                            .height(Length::FillPortion(first_portion)),
+                        rule::horizontal(1),
+                        container(b)
+                            .width(Length::Fill)
+                            .height(Length::FillPortion(second_portion)),
+                    ]
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into(),
+                }
+            }
+            PaneNode::Leaf {
+                pane_id,
+                tabs,
+                active_tab,
+            } => self.view_leaf_pane(*pane_id, tabs, *active_tab),
+        }
+    }
+
+    fn view_leaf_pane<'a>(
+        &'a self,
+        pane_id: PaneId,
+        tabs: &'a [TabEntry],
+        active_tab: usize,
+    ) -> Element<'a, Message> {
+        let p = self.theme.palette();
+        let is_focused = self.workspace.focused_pane == pane_id;
+        let tab_bar = (!self.workspace.is_single_pane())
+            .then(|| self.view_pane_tab_bar(pane_id, tabs, active_tab, is_focused));
+
+        let active_entry = tabs.get(active_tab);
+        let active_tab_arc = active_entry.and_then(|e| self.tab_models.get(&e.tab_id));
+        let canvas = self.view_pane_document_canvas(pane_id, is_focused, active_tab_arc);
+        let mut layers = stack![canvas];
+
+        let visible_images = active_tab_arc
+            .map(|arc| self.visible_images_for_tab(arc))
+            .unwrap_or_default();
+        for img_rect in &visible_images {
+            if let Some(cached) = self.image_cache.get(&img_rect.path) {
+                let img_widget = image(cached.handle.clone())
+                    .width(Length::Fixed(img_rect.width))
+                    .height(Length::Fixed(img_rect.height))
+                    .content_fit(iced::ContentFit::Fill);
+                layers = layers.push(UnclampedPin::new(
+                    img_widget,
+                    img_rect.x,
+                    img_rect.y,
+                    img_rect.width,
+                    img_rect.height,
+                ));
+            }
+        }
+
+        for overlay in self.view_pane_hover_chrome(pane_id, active_tab_arc, &visible_images) {
+            layers = layers.push(overlay);
+        }
+
+        for popup in self.view_pane_popups(pane_id, active_entry, active_tab_arc) {
+            layers = layers.push(popup);
+        }
+
+        let clipped_layers = container(layers)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .clip(true);
+
+        let pane_body: Element<'_, Message> = if let Some(bar) = tab_bar {
+            column![bar, hairline_h(p.border), clipped_layers]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        } else {
+            clipped_layers.into()
+        };
+
+        container(pane_body)
+            .id(Id::from(format!("workspace-pane-{}", pane_id.0)))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn view_pane_tab_bar<'a>(
+        &'a self,
+        pane_id: PaneId,
+        tabs: &'a [TabEntry],
+        active_tab: usize,
+        is_focused: bool,
+    ) -> Element<'a, Message> {
+        let p = self.theme.palette();
+        let tail_slot = DropZone::TabSlot(tabs.len());
+        let tail_area: Element<'_, Message> = if self.dragging_tab.is_some() {
+            mouse_area(space::horizontal())
+                .on_enter(Message::TabHoverDrop(Some((pane_id, tail_slot))))
+                .on_release(Message::TabDropOn(pane_id, tail_slot))
+                .into()
+        } else {
+            space::horizontal().into()
+        };
+        let focus_bar_color = if is_focused {
+            rgba(p.accent)
+        } else {
+            Color::TRANSPARENT
+        };
+        let focus_strip = container(space::horizontal())
+            .width(Length::Fill)
+            .height(Length::Fixed(2.0))
+            .style(move |_| container::Style {
+                background: Some(Background::Color(focus_bar_color)),
+                ..container::Style::default()
+            });
+        let tab_row = row![
+            self.view_tab_pills(pane_id, tabs, active_tab, is_focused),
+            tail_area,
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center);
+        container(column![
+            focus_strip,
+            container(tab_row).padding([4, 10]).width(Length::Fill),
+        ])
+        .width(Length::Fill)
+        .style(move |_| flat_surface(p.chrome_bg))
+        .into()
+    }
+
+    fn view_pane_document_canvas<'a>(
+        &'a self,
+        pane_id: PaneId,
+        is_focused: bool,
+        active_tab_arc: Option<&'a Arc<Mutex<LiveTabModel>>>,
+    ) -> Element<'a, Message> {
+        let drag_for_pane = self.block_drag.as_ref().filter(|d| d.pane_id == pane_id);
+        let modal_open = self.chrome.settings_open()
+            || self.chrome.file_menu_open()
+            || self.kill_ring_picker.is_some()
+            || self.insert_picker.is_some()
+            || self.block_menu.is_some()
+            || self.context_menu.is_some();
+
+        let Some(tab_arc) = active_tab_arc else {
+            return container(text("No open document"))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into();
+        };
+        let ac_open = self
+            .autocomplete
+            .as_ref()
+            .is_some_and(|a| a.pane_id == pane_id);
+        DocumentWidget {
+            pane_id: pane_id.0,
+            flags: DocumentWidgetFlags::NONE
+                .with_focused(is_focused)
+                .with_accepts_keyboard(is_focused && self.input.editor_has_focus && !modal_open)
+                .with_autocomplete_open(ac_open)
+                .with_block_menu_open(self.block_menu.is_some())
+                .with_block_drag_pending(drag_for_pane.is_some())
+                .with_spellcheck_enabled(self.spellcheck_enabled)
+                .with_typewriter_scroll(self.typewriter_scroll),
+            block_drag_active: drag_for_pane.filter(|d| d.moved).map(|d| d.from_block),
+            drop_indicator_y: drag_for_pane.and_then(|d| d.drop_indicator_y),
+            focused_spell_issue: is_focused
+                .then(|| self.focused_spell_issue.clone())
+                .flatten(),
+            tab: Arc::clone(tab_arc),
+            services: Arc::clone(&self.services),
+            theme: self.theme,
+            typo: self.typo.clone(),
+            raster_mode: self.raster_mode,
+            focus_dimming: self.focus_dimming,
+            on_signal: Box::new(Message::Document),
+        }
+        .into()
+    }
+
+    fn view_pane_hover_chrome<'a>(
+        &'a self,
+        pane_id: PaneId,
+        active_tab_arc: Option<&'a Arc<Mutex<LiveTabModel>>>,
+        visible_images: &[VisibleImageRect],
+    ) -> Vec<Element<'a, Message>> {
+        let mut out = Vec::new();
+        let chrome_blocked = self.dragging_tab.is_some()
+            || self.block_drag.is_some()
+            || self.chrome.settings_open()
+            || self.chrome.file_menu_open()
+            || self.kill_ring_picker.is_some()
+            || self.context_menu.is_some()
+            || self.block_menu.is_some()
+            || self.input.shift_held;
+        if chrome_blocked {
+            return out;
+        }
+        let Some((hp, cached_br)) = self.hovered_block else {
+            return out;
+        };
+        if hp != pane_id {
+            return out;
+        }
+        let (br, vp_h) = active_tab_arc
+            .and_then(|arc| arc.lock().ok())
+            .map(|t| {
+                let found = t
+                    .visible_blocks
+                    .iter()
+                    .copied()
+                    .find(|r| r.block_idx == cached_br.block_idx)
+                    .unwrap_or(cached_br);
+                (found, t.last_viewport_height)
+            })
+            .unwrap_or((cached_br, 800.0));
+
+        if br.block_type == BlockType::BibliographyEntry
+            || br.y + br.height <= 12.0
+            || br.height <= 4.0
+        {
+            return out;
+        }
+
+        if br.block_type == BlockType::Image {
+            out.push(self.view_replace_image_button(pane_id, br, vp_h, visible_images));
+        }
+        if br.y + br.height >= 24.0 {
+            out.push(self.view_block_insert_bar(pane_id, br));
+        }
+        out
+    }
+
+    fn view_replace_image_button<'a>(
+        &'a self,
+        pane_id: PaneId,
+        br: VisibleBlockRect,
+        vp_h: f32,
+        visible_images: &[VisibleImageRect],
+    ) -> Element<'a, Message> {
+        let p = self.theme.palette();
+        let (btn_x, btn_y) = visible_images
+            .iter()
+            .find(|im| im.block_idx == br.block_idx)
+            .map_or_else(
+                || {
+                    (
+                        (br.x + br.width - 118.0).max(br.x + 6.0),
+                        (br.y + 8.0).clamp(8.0, (vp_h - 36.0).max(8.0)),
+                    )
+                },
+                |img| {
+                    (
+                        (img.x + img.width - 118.0).max(img.x + 6.0),
+                        (img.y + 8.0).clamp(8.0, (vp_h - 36.0).max(8.0)),
+                    )
+                },
+            );
+        let replace_btn = button(text("Replace image…").size(11.5).color(rgba(p.ink)))
+            .padding([4, 9])
+            .style(move |_, status| {
+                let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                button::Style {
+                    background: Some(Background::Color(rgba(if hovered {
+                        p.selection
+                    } else {
+                        p.paper
+                    }))),
+                    text_color: rgba(if hovered { p.accent } else { p.ink }),
+                    border: Border {
+                        color: rgba(if hovered { p.accent } else { p.border }),
+                        width: 1.0,
+                        radius: 6.0.into(),
+                    },
+                    shadow: Shadow {
+                        color: Color::from_rgba(0.0, 0.0, 0.0, 0.18),
+                        offset: Vector::new(0.0, 2.0),
+                        blur_radius: 6.0,
+                    },
+                    ..button::Style::default()
+                }
+            })
+            .on_press(Message::ReplaceImageBlock(pane_id, br.block_idx));
+        pin(replace_btn).x(btn_x).y(btn_y).into()
+    }
+
+    fn view_block_insert_bar<'a>(
+        &'a self,
+        pane_id: PaneId,
+        br: VisibleBlockRect,
+    ) -> Element<'a, Message> {
+        let p = self.theme.palette();
+        let bar_y = (br.y + br.height - 11.0).max(8.0);
+        let picker_x = (br.x + (br.width * 0.5 - 155.0).max(0.0)).max(16.0);
+        let picker_y = bar_y + 20.0;
+        let plus_pill = button(text("+").size(12.0).color(rgba(p.muted_ink)))
+            .padding([0, 7])
+            .style(move |_, status| {
+                let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                button::Style {
+                    background: Some(Background::Color(if hovered {
+                        rgba(p.selection)
+                    } else {
+                        rgba(p.paper)
+                    })),
+                    text_color: rgba(if hovered { p.accent } else { p.muted_ink }),
+                    border: Border {
+                        color: rgba(if hovered { p.accent } else { p.border }),
+                        width: 1.0,
+                        radius: 9.0.into(),
+                    },
+                    ..button::Style::default()
+                }
+            })
+            .on_press(Message::OpenInsertPicker(
+                pane_id,
+                br.block_idx,
+                picker_x,
+                picker_y,
+            ));
+
+        let mut subtle_line = rgba(p.border);
+        subtle_line.a = 0.65;
+        let line_seg = move || {
+            container(space::horizontal())
+                .width(Length::Fill)
+                .height(Length::Fixed(1.0))
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(subtle_line)),
+                    ..container::Style::default()
+                })
+        };
+        let insert_bar = row![line_seg(), plus_pill, line_seg()]
+            .spacing(6)
+            .width(Length::Fixed(br.width))
+            .align_y(Alignment::Center);
+        pin(insert_bar).x(br.x).y(bar_y).into()
+    }
+
+    fn view_pane_popups<'a>(
+        &'a self,
+        pane_id: PaneId,
+        active_entry: Option<&'a TabEntry>,
+        active_tab_arc: Option<&'a Arc<Mutex<LiveTabModel>>>,
+    ) -> Vec<Element<'a, Message>> {
+        let mut out = Vec::new();
+        let (vp_w, vp_h) = active_tab_arc
+            .and_then(|arc| arc.lock().ok())
+            .map_or((1200.0, 800.0), |t| {
+                (t.last_viewport_width, t.last_viewport_height)
+            });
+
+        if self.dragging_tab.is_none()
+            && !self.chrome.settings_open()
+            && self.editing_citation.is_none()
+            && self.kill_ring_picker.is_none()
+            && self.autocomplete.is_none()
+            && self.insert_picker.is_none()
+            && self.block_menu.is_none()
+            && self.context_menu.is_none()
+            && let Some((cp, ref cit)) = self.hovered_citation
+            && cp == pane_id
+            && let Some(entry) = active_entry
+        {
+            let (cx, cy, card_w, _card_h) = citation_popup_rect(cit, vp_w, vp_h);
+            let card = self.view_citation_hover_card(entry.doc_id, cit, card_w);
+            out.push(pin(card).x(cx).y(cy).into());
+        }
+
+        if let Some(ref ac) = self.autocomplete
+            && ac.pane_id == pane_id
+        {
+            let popup = self.view_citation_autocomplete(ac);
+            let px = ac.caret_rect.x.clamp(16.0, (vp_w - 476.0).max(16.0));
+            let py = (ac.caret_rect.y + ac.caret_rect.height + 6.0)
+                .clamp(16.0, (vp_h - 340.0).max(16.0));
+            out.push(pin(opaque(popup)).x(px).y(py).into());
+        }
+
+        if let Some(ref picker) = self.insert_picker
+            && picker.pane_id == pane_id
+        {
+            out.push(dismiss_backdrop());
+            let px = picker.x.clamp(16.0, (vp_w - 332.0).max(16.0));
+            let py = picker.y.clamp(16.0, (vp_h - 260.0).max(16.0));
+            out.push(
+                pin(opaque(self.view_insert_picker(picker)))
+                    .x(px)
+                    .y(py)
+                    .into(),
+            );
+        }
+
+        if let Some(ref menu) = self.block_menu
+            && menu.pane_id == pane_id
+        {
+            let (selected_count, uniform_type) =
+                block_menu_selection_summary(active_tab_arc, menu.block_idx);
+            let min_menu_x = 44.0_f32;
+            let px = menu.x.clamp(min_menu_x, (vp_w - 316.0).max(min_menu_x));
+            let py = menu.y.clamp(16.0, (vp_h - 350.0).max(16.0));
+            out.push(
+                pin(opaque(self.view_block_menu(
+                    menu,
+                    selected_count,
+                    uniform_type,
+                )))
+                .x(px)
+                .y(py)
+                .into(),
+            );
+        }
+
+        if let Some(gripper) = self.view_pane_drag_gripper(pane_id, active_tab_arc) {
+            out.push(gripper);
+        }
+
+        if let Some(ref cm) = self.context_menu
+            && cm.pane_id == pane_id
+        {
+            out.push(dismiss_backdrop());
+            let px = cm.x.clamp(12.0, (vp_w - 220.0).max(12.0));
+            let py = cm.y.clamp(12.0, (vp_h - 270.0).max(12.0));
+            out.push(pin(opaque(self.view_context_menu(cm))).x(px).y(py).into());
+        }
+
+        let can_drop_onto_pane = self.dragging_tab.as_ref().is_some_and(|drag| {
+            drag.from_pane != pane_id
+                || self
+                    .workspace
+                    .tabs_of(drag.from_pane)
+                    .is_some_and(|t| t.len() > 1)
+        });
+        if can_drop_onto_pane {
+            out.push(self.view_split_drop_overlay(pane_id));
+        }
+
+        out
+    }
+
+    fn view_pane_drag_gripper<'a>(
+        &'a self,
+        pane_id: PaneId,
+        active_tab_arc: Option<&'a Arc<Mutex<LiveTabModel>>>,
+    ) -> Option<Element<'a, Message>> {
+        if self.dragging_tab.is_some()
+            || self.block_drag.is_some()
+            || self.chrome.settings_open()
+            || self.chrome.file_menu_open()
+            || self.kill_ring_picker.is_some()
+            || self.insert_picker.is_some()
+            || self.context_menu.is_some()
+        {
+            return None;
+        }
+        let (hp, cached_br) = self.hovered_block?;
+        if hp != pane_id {
+            return None;
+        }
+        let (br, is_selected) = active_tab_arc
+            .and_then(|arc| arc.lock().ok())
+            .and_then(|t| {
+                resolve_gripper_target(
+                    cached_br,
+                    &t.visible_blocks,
+                    &t.selected_blocks,
+                    self.input.shift_held,
+                )
+            })?;
+        let p = self.theme.palette();
+        let grip_x = (br.x - 32.0).max(4.0);
+        let grip_y = br.grip_y.max(4.0);
+        let grip_icon = icons::icon_svg(
+            icons::GRIP_SVG,
+            14.0,
+            rgba(if is_selected { p.accent } else { p.muted_ink }),
+        );
+        let grip_visual = container(grip_icon)
+            .width(Length::Fixed(22.0))
+            .height(Length::Fixed(24.0))
+            .center_x(Length::Fixed(22.0))
+            .center_y(Length::Fixed(24.0))
+            .style(move |_| container::Style {
+                background: Some(Background::Color(rgba(if is_selected {
+                    p.selection
+                } else {
+                    p.chrome_bg
+                }))),
+                border: Border {
+                    color: rgba(if is_selected { p.accent } else { p.border }),
+                    width: 1.0,
+                    radius: 5.0.into(),
+                },
+                ..container::Style::default()
+            });
+        let grip_btn = mouse_area(grip_visual)
+            .interaction(if self.input.shift_held {
+                mouse::Interaction::Pointer
+            } else {
+                mouse::Interaction::Grab
+            })
+            .on_press(Message::BlockGripperPress(
+                pane_id,
+                br.block_idx,
+                (grip_x + 28.0).max(44.0),
+                grip_y,
+            ));
+        Some(pin(grip_btn).x(grip_x).y(grip_y).into())
+    }
+
+    fn view_split_drop_overlay(&self, pane_id: PaneId) -> Element<'_, Message> {
+        let p = self.theme.palette();
+        let make_zone = |zone: DropZone, label: &'static str, w: Length, h: Length| {
+            let hovered = self.hovered_drop == Some((pane_id, zone));
+            let slug = match zone {
+                DropZone::Top => "top",
+                DropZone::Bottom => "bottom",
+                DropZone::Left => "left",
+                DropZone::Right => "right",
+                DropZone::Center => "center",
+                DropZone::TabSlot(_) => "slot",
+            };
+            let box_el = container(text(label).size(12.0).color(rgba(if hovered {
+                p.paper
+            } else {
+                p.accent
+            })))
+            .id(Id::from(format!("drop-zone-{}-{slug}", pane_id.0)))
+            .width(w)
+            .height(h)
+            .center_x(w)
+            .center_y(h)
+            .style(move |_| {
+                let mut accent = rgba(p.accent);
+                accent.a = if hovered { 0.45 } else { 0.10 };
+                container::Style {
+                    background: Some(Background::Color(accent)),
+                    border: Border {
+                        color: rgba(p.accent),
+                        width: if hovered { 2.0 } else { 1.0 },
+                        radius: 4.0.into(),
+                    },
+                    ..container::Style::default()
+                }
+            });
+            mouse_area(box_el)
+                .on_enter(Message::TabHoverDrop(Some((pane_id, zone))))
+                .on_exit(Message::TabHoverDrop(None))
+                .on_release(Message::TabDropOn(pane_id, zone))
+        };
+
+        column![
+            make_zone(
+                DropZone::Top,
+                "Split Top",
+                Length::Fill,
+                Length::FillPortion(2)
+            ),
+            row![
+                make_zone(
+                    DropZone::Left,
+                    "Split Left",
+                    Length::FillPortion(2),
+                    Length::Fill
+                ),
+                make_zone(
+                    DropZone::Center,
+                    "Move Tab Here",
+                    Length::FillPortion(6),
+                    Length::Fill
+                ),
+                make_zone(
+                    DropZone::Right,
+                    "Split Right",
+                    Length::FillPortion(2),
+                    Length::Fill
+                ),
+            ]
+            .height(Length::FillPortion(6))
+            .width(Length::Fill),
+            make_zone(
+                DropZone::Bottom,
+                "Split Bottom",
+                Length::Fill,
+                Length::FillPortion(2)
+            ),
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    }
+}
+
+fn dismiss_backdrop<'a>() -> Element<'a, Message> {
+    mouse_area(
+        container(space::horizontal())
+            .width(Length::Fill)
+            .height(Length::Fill),
+    )
+    .on_press(Message::DismissOverlay)
+    .into()
+}
+
+fn block_menu_selection_summary(
+    active_tab_arc: Option<&Arc<Mutex<LiveTabModel>>>,
+    fallback_block: usize,
+) -> (usize, Option<BlockType>) {
+    let Some(tab_arc) = active_tab_arc else {
+        return (1, Some(BlockType::Text));
+    };
+    let Ok(t) = tab_arc.lock() else {
+        return (1, Some(BlockType::Text));
+    };
+    let indices: Vec<usize> = if t.selected_blocks.is_empty() {
+        vec![fallback_block]
+    } else {
+        t.selected_blocks.iter().copied().collect()
+    };
+    let count = indices.len().max(1);
+    let utype = t.doc.lock().ok().and_then(|d| {
+        let first = indices
+            .first()
+            .copied()
+            .filter(|&i| i < d.block_count())
+            .map(|i| d.block(i).data.block_type())?;
+        let all_same = indices
+            .iter()
+            .all(|&i| i < d.block_count() && d.block(i).data.block_type() == first);
+        all_same.then_some(first)
+    });
+    (count, utype)
+}

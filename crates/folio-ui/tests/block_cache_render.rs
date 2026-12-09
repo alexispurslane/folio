@@ -5,7 +5,8 @@ use folio_typo::{
     clamped_frame_typography, effective_block_typography,
 };
 use folio_ui::{
-    DocumentFrameParams, FocusDimmingMode, PaperTheme, UiBlockCache, build_document_frame,
+    DocumentFrameParams, FocusDimmingMode, FrameRenderResources, PaperTheme, UiBlockCache,
+    build_document_frame,
 };
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -85,10 +86,12 @@ fn renderer_promotes_worker_shaped_blocks_to_full_and_matches_uncached_scroll_qu
     let _frame1 = build_document_frame(
         &mut doc,
         &session,
-        &mut layout,
-        math.as_ref(),
-        &mut atlas,
-        &cache,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: math.as_ref(),
+            atlas: &mut atlas,
+            block_cache: &cache,
+        },
         &params1,
         |items| resolve_citation_label(items, &labels),
     );
@@ -104,10 +107,12 @@ fn renderer_promotes_worker_shaped_blocks_to_full_and_matches_uncached_scroll_qu
     let cached_scroll = build_document_frame(
         &mut doc,
         &session,
-        &mut layout,
-        math.as_ref(),
-        &mut atlas,
-        &cache,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: math.as_ref(),
+            atlas: &mut atlas,
+            block_cache: &cache,
+        },
         &params_scrolled,
         |items| resolve_citation_label(items, &labels),
     );
@@ -119,10 +124,12 @@ fn renderer_promotes_worker_shaped_blocks_to_full_and_matches_uncached_scroll_qu
     let uncached_scroll = build_document_frame(
         &mut fresh_doc,
         &session,
-        &mut fresh_layout,
-        math.as_ref(),
-        &mut fresh_atlas,
-        &fresh_cache,
+        FrameRenderResources {
+            layout_engine: &mut fresh_layout,
+            math_engine: math.as_ref(),
+            atlas: &mut fresh_atlas,
+            block_cache: &fresh_cache,
+        },
         &params_scrolled,
         |items| resolve_citation_label(items, &labels),
     );
@@ -168,10 +175,12 @@ fn full_cache_refreshes_quads_when_theme_scale_dimming_or_atlas_epoch_changes() 
     let f_light = build_document_frame(
         &mut doc,
         &session,
-        &mut layout,
-        None,
-        &mut atlas,
-        &cache,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &cache,
+        },
         &params,
         |_| None,
     );
@@ -190,10 +199,12 @@ fn full_cache_refreshes_quads_when_theme_scale_dimming_or_atlas_epoch_changes() 
     let f_dark = build_document_frame(
         &mut doc,
         &session,
-        &mut layout,
-        None,
-        &mut atlas,
-        &cache,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &cache,
+        },
         &params,
         |_| None,
     );
@@ -226,10 +237,12 @@ fn full_cache_refreshes_quads_when_theme_scale_dimming_or_atlas_epoch_changes() 
     let _f_after_clear = build_document_frame(
         &mut doc,
         &session,
-        &mut layout,
-        None,
-        &mut atlas,
-        &cache,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &cache,
+        },
         &params,
         |_| None,
     );
@@ -243,10 +256,12 @@ fn full_cache_refreshes_quads_when_theme_scale_dimming_or_atlas_epoch_changes() 
     let f_half_px = build_document_frame(
         &mut doc,
         &session,
-        &mut layout,
-        None,
-        &mut atlas,
-        &cache,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &cache,
+        },
         &params,
         |_| None,
     );
@@ -270,10 +285,12 @@ fn selection_and_search_overlays_render_live_without_corrupting_static_full_cach
     let f_plain = build_document_frame(
         &mut doc,
         &session,
-        &mut layout,
-        None,
-        &mut atlas,
-        &cache,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &cache,
+        },
         &params,
         |_| None,
     );
@@ -291,10 +308,12 @@ fn selection_and_search_overlays_render_live_without_corrupting_static_full_cach
     let f_sel = build_document_frame(
         &mut doc,
         &session,
-        &mut layout,
-        None,
-        &mut atlas,
-        &cache,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &cache,
+        },
         &params,
         |_| None,
     );
@@ -311,10 +330,12 @@ fn selection_and_search_overlays_render_live_without_corrupting_static_full_cach
     let f_restored = build_document_frame(
         &mut doc,
         &session,
-        &mut layout,
-        None,
-        &mut atlas,
-        &cache,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &cache,
+        },
         &params,
         |_| None,
     );
@@ -356,20 +377,24 @@ fn shared_block_cache_never_collides_across_separate_open_documents() {
     let frame_a = build_document_frame(
         &mut doc_a,
         &session,
-        &mut layout,
-        None,
-        &mut atlas,
-        &shared_cache,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &shared_cache,
+        },
         &params,
         |_| None,
     );
     let frame_b = build_document_frame(
         &mut doc_b,
         &session,
-        &mut layout,
-        None,
-        &mut atlas,
-        &shared_cache,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &shared_cache,
+        },
         &params,
         |_| None,
     );
@@ -379,10 +404,12 @@ fn shared_block_cache_never_collides_across_separate_open_documents() {
     let frame_a_again = build_document_frame(
         &mut doc_a,
         &session,
-        &mut layout,
-        None,
-        &mut atlas,
-        &shared_cache,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &shared_cache,
+        },
         &params,
         |_| None,
     );

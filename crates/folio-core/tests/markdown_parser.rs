@@ -120,12 +120,10 @@ fn live_preview_hides_markers_outside_cursor_and_reveals_raw_markdown_when_curso
         outside
             .runs
             .iter()
-            .any(|r| r.style.bold && &outside.display_text[r.display_range.clone()] == "bold")
+            .any(|r| r.style.is_bold() && &outside.display_text[r.display_range.clone()] == "bold")
     );
-    assert!(
-        outside.runs.iter().any(|r| r.style.citation
-            && &outside.display_text[r.display_range.clone()] == "(Smith 2020)")
-    );
+    assert!(outside.runs.iter().any(|r| r.style.is_citation()
+        && &outside.display_text[r.display_range.clone()] == "(Smith 2020)"));
     assert_eq!(outside.citations.len(), 1);
     assert_eq!(outside.citations[0].keys, vec!["smith2020"]);
     assert_eq!(
@@ -208,6 +206,18 @@ fn detects_active_citation_trigger_and_extracts_citations_and_headings() {
     assert_eq!(headings[1].title, "Second");
 }
 
+fn assert_bib_entry(doc: &DocumentBuffer, idx: usize, expected_key: &str, expected_substr: &str) {
+    assert_eq!(
+        doc.block(idx).data.block_type(),
+        BlockType::BibliographyEntry
+    );
+    let BlockData::BibliographyEntry { cite_key, text } = &doc.block(idx).data else {
+        panic!("expected BibliographyEntry at block {idx}");
+    };
+    assert_eq!(cite_key, expected_key);
+    assert!(text.to_string().contains(expected_substr));
+}
+
 #[test]
 fn reconciles_bibliography_heading_and_entry_blocks_without_polluting_undo() {
     let mut doc = DocumentBuffer::from_markdown("Essay body.");
@@ -236,12 +246,7 @@ fn reconciles_bibliography_heading_and_entry_blocks_without_polluting_undo() {
     assert_eq!(doc.block_count(), 3);
     assert_eq!(doc.block(1).data.block_type(), BlockType::Heading2);
     assert_eq!(doc.block(1).data.editable_text(), "Works Cited");
-    assert_eq!(doc.block(2).data.block_type(), BlockType::BibliographyEntry);
-    assert!(matches!(
-        &doc.block(2).data,
-        BlockData::BibliographyEntry { cite_key, text }
-            if cite_key == "smith2020" && text.to_string().contains("Smith, Jane.")
-    ));
+    assert_bib_entry(&doc, 2, "smith2020", "Smith, Jane.");
     let v1 = doc.version();
     assert!(v1 > v_after_edit);
 
@@ -262,14 +267,8 @@ fn reconciles_bibliography_heading_and_entry_blocks_without_polluting_undo() {
     doc.check_invariants();
     assert_eq!(doc.block_count(), 4);
     assert_eq!(doc.block(1).data.editable_text(), "Bibliography");
-    assert!(matches!(
-        &doc.block(2).data,
-        BlockData::BibliographyEntry { cite_key, .. } if cite_key == "knuth1984"
-    ));
-    assert!(matches!(
-        &doc.block(3).data,
-        BlockData::BibliographyEntry { cite_key, .. } if cite_key == "smith2020"
-    ));
+    assert_bib_entry(&doc, 2, "knuth1984", "Knuth, Donald.");
+    assert_bib_entry(&doc, 3, "smith2020", "Smith, Jane.");
 
     // 4. Undo must undo the prose citation edit directly, NOT fight the derived bibliography!
     let _ = doc.undo();

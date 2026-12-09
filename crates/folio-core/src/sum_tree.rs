@@ -237,14 +237,7 @@ impl BlockSumTree {
                     children,
                     ..
                 } => {
-                    let mut chosen = children.len() - 1;
-                    for (i, cs) in child_summaries.iter().enumerate() {
-                        if rem < cs.block_count {
-                            chosen = i;
-                            break;
-                        }
-                        rem -= cs.block_count;
-                    }
+                    let (chosen, _) = select_child_by_block(child_summaries, &mut rem);
                     cur = &children[chosen];
                 }
             }
@@ -266,14 +259,7 @@ impl BlockSumTree {
                     children,
                     ..
                 } => {
-                    let mut chosen = children.len() - 1;
-                    for (i, cs) in child_summaries.iter().enumerate() {
-                        if rem < cs.block_count {
-                            chosen = i;
-                            break;
-                        }
-                        rem -= cs.block_count;
-                    }
+                    let (chosen, _) = select_child_by_block(child_summaries, &mut rem);
                     cur = &children[chosen];
                 }
             }
@@ -304,15 +290,8 @@ impl BlockSumTree {
                     children,
                     ..
                 } => {
-                    let mut chosen = children.len() - 1;
-                    for (i, cs) in child_summaries.iter().enumerate() {
-                        if rem < cs.block_count {
-                            chosen = i;
-                            break;
-                        }
-                        rem -= cs.block_count;
-                        y += cs.total_height_px;
-                    }
+                    let (chosen, skipped_y) = select_child_by_block(child_summaries, &mut rem);
+                    y += skipped_y;
                     cur = &children[chosen];
                 }
             }
@@ -337,29 +316,14 @@ impl BlockSumTree {
         loop {
             match cur {
                 Node::Leaf { items, .. } => {
-                    for (i, b) in items.iter().enumerate() {
-                        let h = f64::from(b.height());
-                        if rem_y < h || i + 1 == items.len() {
-                            return (idx + i).min(n - 1);
-                        }
-                        rem_y -= h;
-                    }
-                    return n - 1;
+                    return select_leaf_by_y(items, rem_y, idx, n);
                 }
                 Node::Internal {
                     child_summaries,
                     children,
                     ..
                 } => {
-                    let mut chosen = children.len() - 1;
-                    for (i, cs) in child_summaries.iter().enumerate() {
-                        if rem_y < cs.total_height_px || i + 1 == children.len() {
-                            chosen = i;
-                            break;
-                        }
-                        rem_y -= cs.total_height_px;
-                        idx += cs.block_count;
-                    }
+                    let chosen = select_child_by_y(child_summaries, &mut rem_y, &mut idx);
                     cur = &children[chosen];
                 }
             }
@@ -547,17 +511,33 @@ impl<'a> BlockRangeIter<'a> {
                     children,
                     ..
                 } => {
-                    let mut chosen = children.len() - 1;
-                    for (i, cs) in child_summaries.iter().enumerate() {
-                        if rem < cs.block_count {
-                            chosen = i;
-                            break;
-                        }
-                        rem -= cs.block_count;
-                    }
+                    let (chosen, _) = select_child_by_block(child_summaries, &mut rem);
                     self.stack.push((node, chosen + 1));
                     node = &children[chosen];
                 }
+            }
+        }
+    }
+
+    fn step_node(&mut self, node: &'a Node, pos: usize) -> Option<&'a Block> {
+        match node {
+            Node::Leaf { items, .. } => {
+                let item = items.get(pos)?.as_ref();
+                if pos + 1 < items.len() {
+                    self.stack.push((node, pos + 1));
+                }
+                self.remaining -= 1;
+                Some(item)
+            }
+            Node::Internal { children, .. } => {
+                if pos >= children.len() {
+                    return None;
+                }
+                if pos + 1 < children.len() {
+                    self.stack.push((node, pos + 1));
+                }
+                self.seek(&children[pos], 0);
+                None
             }
         }
     }
@@ -571,25 +551,8 @@ impl<'a> Iterator for BlockRangeIter<'a> {
             return None;
         }
         while let Some((node, pos)) = self.stack.pop() {
-            match node {
-                Node::Leaf { items, .. } => {
-                    if pos < items.len() {
-                        let item = items[pos].as_ref();
-                        if pos + 1 < items.len() {
-                            self.stack.push((node, pos + 1));
-                        }
-                        self.remaining -= 1;
-                        return Some(item);
-                    }
-                }
-                Node::Internal { children, .. } => {
-                    if pos < children.len() {
-                        if pos + 1 < children.len() {
-                            self.stack.push((node, pos + 1));
-                        }
-                        self.seek(&children[pos], 0);
-                    }
-                }
+            if let Some(item) = self.step_node(node, pos) {
+                return Some(item);
             }
         }
         None
@@ -987,102 +950,128 @@ fn collect_bib_indices_node(node: &Node, base_idx: usize, out: &mut Vec<usize>) 
     }
 }
 
+fn select_child_by_block(child_summaries: &[BlockSummary], rem: &mut usize) -> (usize, f64) {
+    let mut skipped_y = 0.0_f64;
+    for (i, cs) in child_summaries.iter().enumerate() {
+        if *rem < cs.block_count {
+            return (i, skipped_y);
+        }
+        *rem -= cs.block_count;
+        skipped_y += cs.total_height_px;
+    }
+    (child_summaries.len() - 1, skipped_y)
+}
+
+fn select_leaf_by_y(
+    items: &[Arc<Block>],
+    mut rem_y: f64,
+    base_idx: usize,
+    total_len: usize,
+) -> usize {
+    for (i, b) in items.iter().enumerate() {
+        let h = f64::from(b.height());
+        if rem_y < h || i + 1 == items.len() {
+            return (base_idx + i).min(total_len - 1);
+        }
+        rem_y -= h;
+    }
+    total_len - 1
+}
+
+fn select_child_by_y(child_summaries: &[BlockSummary], rem_y: &mut f64, idx: &mut usize) -> usize {
+    for (i, cs) in child_summaries.iter().enumerate() {
+        if *rem_y < cs.total_height_px || i + 1 == child_summaries.len() {
+            return i;
+        }
+        *rem_y -= cs.total_height_px;
+        *idx += cs.block_count;
+    }
+    child_summaries.len() - 1
+}
+
+fn assert_summary_eq(actual: BlockSummary, expected: BlockSummary, height_tol: f64, label: &str) {
+    assert_eq!(actual.block_count, expected.block_count);
+    assert_eq!(actual.total_words, expected.total_words);
+    assert_eq!(actual.non_empty_blocks, expected.non_empty_blocks);
+    assert_eq!(actual.unmeasured_count, expected.unmeasured_count);
+    assert_eq!(actual.citation_count, expected.citation_count);
+    assert_eq!(
+        actual.bibliography_entry_count,
+        expected.bibliography_entry_count
+    );
+    assert!(
+        (actual.total_height_px - expected.total_height_px).abs() < height_tol,
+        "{label} height summary drift: {} vs {}",
+        actual.total_height_px,
+        expected.total_height_px
+    );
+}
+
+fn verify_leaf(items: &[Arc<Block>], summary: BlockSummary, is_root: bool) -> (u8, BlockSummary) {
+    assert!(items.len() <= MAX_ITEMS, "leaf overflow: {}", items.len());
+    if !is_root {
+        assert!(
+            items.len() >= MIN_ITEMS,
+            "non-root leaf underflow: {}",
+            items.len()
+        );
+    }
+    for b in items {
+        let expected_cites = crate::markdown::extract_block_citations(&b.data);
+        assert_eq!(
+            b.citations, expected_cites,
+            "block {} cached citations drifted from block data",
+            b.id
+        );
+    }
+    let exact = BlockSummary::sum_blocks(items);
+    assert_summary_eq(summary, exact, 1e-4, "leaf");
+    (0, summary)
+}
+
+fn verify_internal(
+    height: u8,
+    summary: BlockSummary,
+    child_summaries: &[BlockSummary],
+    children: &[Arc<Node>],
+    is_root: bool,
+) -> (u8, BlockSummary) {
+    assert!(height >= 1, "internal node must have height >= 1");
+    assert_eq!(children.len(), child_summaries.len());
+    assert!(
+        children.len() <= MAX_ITEMS,
+        "internal overflow: {}",
+        children.len()
+    );
+    let min_children = if is_root { 2 } else { MIN_ITEMS };
+    assert!(
+        children.len() >= min_children,
+        "internal node underflow: {} < {min_children} (is_root={is_root})",
+        children.len()
+    );
+    let mut exact = BlockSummary::default();
+    for (c, cs) in children.iter().zip(child_summaries.iter()) {
+        let (ch, c_sum) = verify_node(c, false);
+        assert_eq!(
+            ch + 1,
+            height,
+            "unbalanced child height {ch} under parent height {height}"
+        );
+        assert_summary_eq(*cs, c_sum, 1e-4, "child");
+        exact.add_assign(c_sum);
+    }
+    assert_summary_eq(summary, exact, 1e-3, "internal");
+    (height, summary)
+}
+
 fn verify_node(node: &Node, is_root: bool) -> (u8, BlockSummary) {
     match node {
-        Node::Leaf { summary, items } => {
-            assert!(items.len() <= MAX_ITEMS, "leaf overflow: {}", items.len());
-            if !is_root {
-                assert!(
-                    items.len() >= MIN_ITEMS,
-                    "non-root leaf underflow: {}",
-                    items.len()
-                );
-            }
-            for b in items {
-                let expected_cites = crate::markdown::extract_block_citations(&b.data);
-                assert_eq!(
-                    b.citations, expected_cites,
-                    "block {} cached citations drifted from block data",
-                    b.id
-                );
-            }
-            let exact = BlockSummary::sum_blocks(items);
-            assert_eq!(summary.block_count, exact.block_count);
-            assert_eq!(summary.total_words, exact.total_words);
-            assert_eq!(summary.non_empty_blocks, exact.non_empty_blocks);
-            assert_eq!(summary.unmeasured_count, exact.unmeasured_count);
-            assert_eq!(summary.citation_count, exact.citation_count);
-            assert_eq!(
-                summary.bibliography_entry_count,
-                exact.bibliography_entry_count
-            );
-            assert!(
-                (summary.total_height_px - exact.total_height_px).abs() < 1e-4,
-                "leaf height summary drift: {} vs {}",
-                summary.total_height_px,
-                exact.total_height_px
-            );
-            (0, *summary)
-        }
+        Node::Leaf { summary, items } => verify_leaf(items, *summary, is_root),
         Node::Internal {
             height,
             summary,
             child_summaries,
             children,
-        } => {
-            assert!(*height >= 1, "internal node must have height >= 1");
-            assert_eq!(children.len(), child_summaries.len());
-            assert!(
-                children.len() <= MAX_ITEMS,
-                "internal overflow: {}",
-                children.len()
-            );
-            if !is_root {
-                assert!(
-                    children.len() >= MIN_ITEMS,
-                    "non-root internal underflow: {}",
-                    children.len()
-                );
-            } else {
-                assert!(
-                    children.len() >= 2,
-                    "root internal node must have at least 2 children, got {}",
-                    children.len()
-                );
-            }
-            let mut exact = BlockSummary::default();
-            for (c, cs) in children.iter().zip(child_summaries.iter()) {
-                let (ch, c_sum) = verify_node(c, false);
-                assert_eq!(
-                    ch + 1,
-                    *height,
-                    "unbalanced child height {ch} under parent height {height}"
-                );
-                assert_eq!(cs.block_count, c_sum.block_count);
-                assert_eq!(cs.total_words, c_sum.total_words);
-                assert_eq!(cs.non_empty_blocks, c_sum.non_empty_blocks);
-                assert_eq!(cs.unmeasured_count, c_sum.unmeasured_count);
-                assert_eq!(cs.citation_count, c_sum.citation_count);
-                assert_eq!(cs.bibliography_entry_count, c_sum.bibliography_entry_count);
-                assert!((cs.total_height_px - c_sum.total_height_px).abs() < 1e-4);
-                exact.add_assign(c_sum);
-            }
-            assert_eq!(summary.block_count, exact.block_count);
-            assert_eq!(summary.total_words, exact.total_words);
-            assert_eq!(summary.non_empty_blocks, exact.non_empty_blocks);
-            assert_eq!(summary.unmeasured_count, exact.unmeasured_count);
-            assert_eq!(summary.citation_count, exact.citation_count);
-            assert_eq!(
-                summary.bibliography_entry_count,
-                exact.bibliography_entry_count
-            );
-            assert!(
-                (summary.total_height_px - exact.total_height_px).abs() < 1e-3,
-                "internal height summary drift: {} vs {}",
-                summary.total_height_px,
-                exact.total_height_px
-            );
-            (*height, *summary)
-        }
+        } => verify_internal(*height, *summary, child_summaries, children, is_root),
     }
 }

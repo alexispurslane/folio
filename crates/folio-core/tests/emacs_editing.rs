@@ -163,14 +163,7 @@ fn cua_mode_supports_copy_paste_undo_redo_and_shift_word_select() {
         &mut km,
         &mut session,
         &mut doc,
-        KeyStroke::new(
-            Key::ArrowRight,
-            Modifiers {
-                ctrl: true,
-                shift: true,
-                ..Modifiers::NONE
-            },
-        ),
+        KeyStroke::new(Key::ArrowRight, Modifiers::CTRL | Modifiers::SHIFT),
     );
     let sel = session.selection().expect("ctrl+shift+right selects word");
     assert_eq!(doc.extract_range_text(sel), "Hello");
@@ -236,11 +229,7 @@ fn cua_mode_binds_ctrl_shift_a_to_select_all_and_ctrl_shift_f_to_find() {
     let mut session = EditorSession::new();
     let mut km = KeymapDispatcher::new(KeymapMode::Cua);
 
-    let ctrl_shift = Modifiers {
-        ctrl: true,
-        shift: true,
-        ..Modifiers::NONE
-    };
+    let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
     run_key(
         &mut km,
         &mut session,
@@ -278,11 +267,7 @@ fn keymap_mode_defaults_to_cua() {
 #[test]
 fn cua_binds_ctrl_shift_s_to_save_as_and_ctrl_t_to_new_tab() {
     let mut km = KeymapDispatcher::new(KeymapMode::Cua);
-    let ctrl_shift = Modifiers {
-        ctrl: true,
-        shift: true,
-        ..Modifiers::NONE
-    };
+    let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
     assert_eq!(
         km.dispatch(KeyStroke::new(Key::Char('s'), ctrl_shift)),
         KeyOutcome::Command(folio_core::EditorCommand::SaveFileAs)

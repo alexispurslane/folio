@@ -606,6 +606,10 @@ fn extracts_dois_from_doi_org_acm_springer_arxiv_and_parses_crossref_and_csl_jso
 
     // Verify Hayagriva formats the enriched ACM paper with proceedings, pages, publisher,
     // and proper surname-only inline citations in Chicago Author-Date and MLA.
+    assert_enriched_acm_csl_formatting(&parsed);
+}
+
+fn assert_enriched_acm_csl_formatting(parsed: &MetadataUpdate) {
     let mut store = CitationStore::open_in_memory().unwrap();
     store
         .upsert_firefox_bookmarks(&[RawFirefoxBookmark {
@@ -617,7 +621,7 @@ fn extracts_dois_from_doi_org_acm_springer_arxiv_and_parses_crossref_and_csl_jso
         }])
         .unwrap();
     let key = store.list_all_with_usage().unwrap()[0].cite_key.clone();
-    assert!(store.update_metadata(&key, &parsed).unwrap());
+    assert!(store.update_metadata(&key, parsed).unwrap());
     let stored = store.get_by_key(&key).unwrap().unwrap();
     assert_eq!(stored.entry_type, CitationKind::ConferencePaper);
     assert_eq!(

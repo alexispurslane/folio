@@ -1,8 +1,8 @@
 use folio_core::{BlockData, DocumentBuffer};
 use folio_spell::{
     CheckContext, DocNgramModel, GhostKind, PROPER_NOUN_ONLY, PersonalDictionary, SharedSpellCache,
-    SpellDictionary, SpellJob, SpellWorker, check_block_spelling, predict_word_ghost,
-    tokenize_prose_block, word_ending_at,
+    SpellDictionary, SpellJob, SpellWorker, WordGhostInput, check_block_spelling,
+    predict_word_ghost, tokenize_prose_block, word_ending_at,
 };
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -204,31 +204,70 @@ fn ghost_prediction_uses_document_bigrams_prefix_completion_and_end_of_word_auto
     let para1 = BlockData::text("transcendental ded");
     let (prev1, cur1) = word_ending_at(&para1, para1.editable_text().len()).expect("active word");
     assert_eq!(prev1.as_deref(), Some("transcendental"));
-    let g1 = predict_word_ghost(0, prev1.as_deref(), &cur1, &dict, &ngrams, &empty)
-        .expect("bigram ghost");
+    let g1 = predict_word_ghost(
+        WordGhostInput {
+            block: 0,
+            prev_word: prev1.as_deref(),
+            typed_word: &cur1,
+        },
+        &dict,
+        &ngrams,
+        &empty,
+    )
+    .expect("bigram ghost");
     assert_eq!(g1.kind, GhostKind::Completion);
     assert_eq!(g1.replacement, "deduction");
 
     // 2. Unfinished technical word prefix predicts FST completion ("phenomenol|" -> "phenomenology").
     let para2 = BlockData::text("The phenomenol");
     let (prev2, cur2) = word_ending_at(&para2, para2.editable_text().len()).expect("active word");
-    let g2 = predict_word_ghost(0, prev2.as_deref(), &cur2, &dict, &ngrams, &empty)
-        .expect("prefix completion ghost");
+    let g2 = predict_word_ghost(
+        WordGhostInput {
+            block: 0,
+            prev_word: prev2.as_deref(),
+            typed_word: &cur2,
+        },
+        &dict,
+        &ngrams,
+        &empty,
+    )
+    .expect("prefix completion ghost");
     assert_eq!(g2.kind, GhostKind::Completion);
     assert_eq!(g2.replacement, "phenomenology");
 
     // 3. Misspelled word at end of typing shows Autocorrect ghost ("hylomoprhism|" -> "hylomorphism").
     let para3 = BlockData::text("About hylomoprhism");
     let (prev3, cur3) = word_ending_at(&para3, para3.editable_text().len()).expect("active word");
-    let g3 = predict_word_ghost(0, prev3.as_deref(), &cur3, &dict, &ngrams, &empty)
-        .expect("autocorrect ghost");
+    let g3 = predict_word_ghost(
+        WordGhostInput {
+            block: 0,
+            prev_word: prev3.as_deref(),
+            typed_word: &cur3,
+        },
+        &dict,
+        &ngrams,
+        &empty,
+    )
+    .expect("autocorrect ghost");
     assert_eq!(g3.kind, GhostKind::Autocorrect);
     assert_eq!(g3.replacement, "hylomorphism");
 
     // 4. Already-valid common word does not flicker a spurious ghost.
     let para4 = BlockData::text("about the");
     let (prev4, cur4) = word_ending_at(&para4, para4.editable_text().len()).expect("active word");
-    assert!(predict_word_ghost(0, prev4.as_deref(), &cur4, &dict, &ngrams, &empty).is_none());
+    assert!(
+        predict_word_ghost(
+            WordGhostInput {
+                block: 0,
+                prev_word: prev4.as_deref(),
+                typed_word: &cur4,
+            },
+            &dict,
+            &ngrams,
+            &empty,
+        )
+        .is_none()
+    );
 }
 
 #[test]
@@ -307,6 +346,219 @@ fn spell_worker_populates_cache_minimap_and_ngrams_viewport_first_off_ui_thread(
     );
 }
 
+const CURATED_PHILOSOPHY_WORDS: &[&str] = &[
+    "haecceity",
+    "quiddity",
+    "apophatic",
+    "kataphatic",
+    "cataphatic",
+    "hylomorphism",
+    "mereology",
+    "mereological",
+    "epiphenomenalism",
+    "supervenience",
+    "sublation",
+    "aufhebung",
+    "dasein",
+    "noumenal",
+    "noumenon",
+    "phenomenal",
+    "phronesis",
+    "eudaimonia",
+    "aporia",
+    "praxis",
+    "episteme",
+    "anamnesis",
+    "akrasia",
+    "ataraxia",
+    "noema",
+    "noesis",
+    "epoche",
+    "epoché",
+    "deontic",
+    "paraconsistent",
+    "panpsychism",
+    "eliminativism",
+    "fideism",
+    "occasionalism",
+    "compatibilism",
+    "incompatibilism",
+    "nomological",
+    "indexical",
+    "extensionality",
+    "intensionality",
+    "soteriology",
+    "theodicy",
+    "eschatology",
+    "hermeneutics",
+    "teleological",
+    "solipsism",
+    "immanence",
+    "transcendence",
+    "deterritorialization",
+    "rhizomatic",
+    "différance",
+    "differance",
+    "pharmakon",
+    "jouissance",
+    "sinthome",
+    "lebenswelt",
+    "zuhandenheit",
+    "vorhandenheit",
+    "mitsein",
+    "paralogism",
+    "antinomy",
+    "syllogism",
+    "enthymeme",
+    "elenchus",
+    "henology",
+    "monadology",
+    "perspectivism",
+    "foundationalism",
+    "coherentism",
+    "reliabilism",
+    "internalism",
+    "externalism",
+    "qualia",
+    "quale",
+    "intentionality",
+    "alterity",
+    "ipseity",
+    "aseity",
+    "conatus",
+    "telos",
+    "techne",
+    "poiesis",
+    "oikos",
+    "polis",
+    "nomos",
+    "physis",
+    "logos",
+    "mythos",
+    "kairos",
+];
+
+// 61 UNCURATED obscure academic/theological/mathematical/rhetorical terms from Wiktionary/SCOWL.
+const UNCURATED_OBSCURE_WORDS: &[&str] = &[
+    "synderesis",
+    "synechism",
+    "tychism",
+    "agapism",
+    "panentheism",
+    "henotheism",
+    "monolatry",
+    "docetism",
+    "Pelagianism",
+    "Semi-Pelagianism",
+    "Jansenism",
+    "Molinism",
+    "Socinianism",
+    "antinomianism",
+    "supralapsarianism",
+    "infralapsarianism",
+    "latitudinarianism",
+    "ultramontanism",
+    "Gallicanism",
+    "Erastianism",
+    "psychologism",
+    "logicism",
+    "formalism",
+    "finitism",
+    "ultrafinitism",
+    "predicativism",
+    "impredicativity",
+    "mereotopology",
+    "endofunctor",
+    "homomorphism",
+    "diffeomorphism",
+    "homeomorphism",
+    "catamorphism",
+    "anamorphism",
+    "isomorphism",
+    "epimorphism",
+    "monomorphism",
+    "automorphism",
+    "bijection",
+    "prolegomena",
+    "prolegomenon",
+    "florilegium",
+    "vademecum",
+    "zeitgeist",
+    "bildungsroman",
+    "künstlerroman",
+    "ekphrasis",
+    "synecdoche",
+    "metonymy",
+    "catachresis",
+    "anacoluthon",
+    "chiasmus",
+    "zeugma",
+    "aposiopesis",
+    "paraleipsis",
+    "epanalepsis",
+    "anadiplosis",
+    "polyptoton",
+    "hendiadys",
+    "litotes",
+    "enallage",
+];
+
+const COMMON_AND_TECHNICAL_TYPOS: &[&str] = &[
+    "teh",
+    "adn",
+    "recieve",
+    "seperate",
+    "definately",
+    "occured",
+    "philosohy",
+    "epistmology",
+    "hylomoprhism",
+    "mereologcal",
+    "phenomenolgy",
+    "accomodate",
+    "untill",
+    "wierd",
+    "thier",
+    "becuase",
+    "arguement",
+    "independant",
+    "neccessary",
+    "existance",
+    "knowlege",
+    "langauge",
+    "managment",
+    "realy",
+    "sence",
+    "tommorow",
+    "truely",
+    "writting",
+    "heideger",
+    "spinozza",
+    "kierkegard",
+    "wittgenstien",
+    "derrrida",
+    "foucualt",
+    "nietzche",
+    "schopenhuer",
+    "apophtic",
+    "supervenince",
+    "subaltion",
+    "compatablism",
+    "eliminatvism",
+    "paraconsistant",
+    "deontik",
+    "eudamonia",
+    "phronessis",
+    "akrazia",
+    "ataraxya",
+    "noemma",
+    "solipism",
+    "teleologcal",
+    "hte",
+    "taht",
+    "wiht",
+];
+
 #[test]
 fn compiled_wiktionary_scowl_fst_hits_obscure_philosophy_rejects_typos_and_stays_fast() {
     let Some(dict) = SpellDictionary::load_default() else {
@@ -320,98 +572,7 @@ fn compiled_wiktionary_scowl_fst_hits_obscure_philosophy_rejects_typos_and_stays
         dict.len()
     );
 
-    let phil_words = [
-        "haecceity",
-        "quiddity",
-        "apophatic",
-        "kataphatic",
-        "cataphatic",
-        "hylomorphism",
-        "mereology",
-        "mereological",
-        "epiphenomenalism",
-        "supervenience",
-        "sublation",
-        "aufhebung",
-        "dasein",
-        "noumenal",
-        "noumenon",
-        "phenomenal",
-        "phronesis",
-        "eudaimonia",
-        "aporia",
-        "praxis",
-        "episteme",
-        "anamnesis",
-        "akrasia",
-        "ataraxia",
-        "noema",
-        "noesis",
-        "epoche",
-        "epoché",
-        "deontic",
-        "paraconsistent",
-        "panpsychism",
-        "eliminativism",
-        "fideism",
-        "occasionalism",
-        "compatibilism",
-        "incompatibilism",
-        "nomological",
-        "indexical",
-        "extensionality",
-        "intensionality",
-        "soteriology",
-        "theodicy",
-        "eschatology",
-        "hermeneutics",
-        "teleological",
-        "solipsism",
-        "immanence",
-        "transcendence",
-        "deterritorialization",
-        "rhizomatic",
-        "différance",
-        "differance",
-        "pharmakon",
-        "jouissance",
-        "sinthome",
-        "lebenswelt",
-        "zuhandenheit",
-        "vorhandenheit",
-        "mitsein",
-        "paralogism",
-        "antinomy",
-        "syllogism",
-        "enthymeme",
-        "elenchus",
-        "henology",
-        "monadology",
-        "perspectivism",
-        "foundationalism",
-        "coherentism",
-        "reliabilism",
-        "internalism",
-        "externalism",
-        "qualia",
-        "quale",
-        "intentionality",
-        "alterity",
-        "ipseity",
-        "aseity",
-        "conatus",
-        "telos",
-        "techne",
-        "poiesis",
-        "oikos",
-        "polis",
-        "nomos",
-        "physis",
-        "logos",
-        "mythos",
-        "kairos",
-    ];
-    let phil_missing: Vec<&str> = phil_words
+    let phil_missing: Vec<&str> = CURATED_PHILOSOPHY_WORDS
         .iter()
         .copied()
         .filter(|w| !dict.check_word(w, &empty))
@@ -421,71 +582,7 @@ fn compiled_wiktionary_scowl_fst_hits_obscure_philosophy_rejects_typos_and_stays
         "missing curated philosophy terms: {phil_missing:?}"
     );
 
-    // 61 UNCURATED obscure academic/theological/mathematical/rhetorical terms from Wiktionary/SCOWL.
-    let uncurated_obscure = [
-        "synderesis",
-        "synechism",
-        "tychism",
-        "agapism",
-        "panentheism",
-        "henotheism",
-        "monolatry",
-        "docetism",
-        "Pelagianism",
-        "Semi-Pelagianism",
-        "Jansenism",
-        "Molinism",
-        "Socinianism",
-        "antinomianism",
-        "supralapsarianism",
-        "infralapsarianism",
-        "latitudinarianism",
-        "ultramontanism",
-        "Gallicanism",
-        "Erastianism",
-        "psychologism",
-        "logicism",
-        "formalism",
-        "finitism",
-        "ultrafinitism",
-        "predicativism",
-        "impredicativity",
-        "mereotopology",
-        "endofunctor",
-        "homomorphism",
-        "diffeomorphism",
-        "homeomorphism",
-        "catamorphism",
-        "anamorphism",
-        "isomorphism",
-        "epimorphism",
-        "monomorphism",
-        "automorphism",
-        "bijection",
-        "prolegomena",
-        "prolegomenon",
-        "florilegium",
-        "vademecum",
-        "zeitgeist",
-        "bildungsroman",
-        "künstlerroman",
-        "ekphrasis",
-        "synecdoche",
-        "metonymy",
-        "catachresis",
-        "anacoluthon",
-        "chiasmus",
-        "zeugma",
-        "aposiopesis",
-        "paraleipsis",
-        "epanalepsis",
-        "anadiplosis",
-        "polyptoton",
-        "hendiadys",
-        "litotes",
-        "enallage",
-    ];
-    let unc_missing: Vec<&str> = uncurated_obscure
+    let unc_missing: Vec<&str> = UNCURATED_OBSCURE_WORDS
         .iter()
         .copied()
         .filter(|w| !dict.check_word(w, &empty))
@@ -494,66 +591,10 @@ fn compiled_wiktionary_scowl_fst_hits_obscure_philosophy_rejects_typos_and_stays
         unc_missing.len() <= 3,
         "too many uncurated obscure terms missed ({}/{}): {unc_missing:?}",
         unc_missing.len(),
-        uncurated_obscure.len()
+        UNCURATED_OBSCURE_WORDS.len()
     );
 
-    // Common and technical typos must be rejected.
-    let typos = [
-        "teh",
-        "adn",
-        "recieve",
-        "seperate",
-        "definately",
-        "occured",
-        "philosohy",
-        "epistmology",
-        "hylomoprhism",
-        "mereologcal",
-        "phenomenolgy",
-        "accomodate",
-        "untill",
-        "wierd",
-        "thier",
-        "becuase",
-        "arguement",
-        "independant",
-        "neccessary",
-        "existance",
-        "knowlege",
-        "langauge",
-        "managment",
-        "realy",
-        "sence",
-        "tommorow",
-        "truely",
-        "writting",
-        "heideger",
-        "spinozza",
-        "kierkegard",
-        "wittgenstien",
-        "derrrida",
-        "foucualt",
-        "nietzche",
-        "schopenhuer",
-        "apophtic",
-        "supervenince",
-        "subaltion",
-        "compatablism",
-        "eliminatvism",
-        "paraconsistant",
-        "deontik",
-        "eudamonia",
-        "phronessis",
-        "akrazia",
-        "ataraxya",
-        "noemma",
-        "solipism",
-        "teleologcal",
-        "hte",
-        "taht",
-        "wiht",
-    ];
-    let leaked: Vec<&str> = typos
+    let leaked: Vec<&str> = COMMON_AND_TECHNICAL_TYPOS
         .iter()
         .copied()
         .filter(|w| dict.check_word(w, &empty))
@@ -630,12 +671,16 @@ fn compiled_wiktionary_scowl_fst_hits_obscure_philosophy_rejects_typos_and_stays
     );
 }
 
-#[test]
-fn hardening_locks_in_ngram_boundaries_personal_dict_errors_and_tokenizer_edge_cases() {
-    use folio_spell::{ActiveWordGhost, default_personal_dict_path, tokenize_prose_str};
+fn wait_for_worker_settle(worker: &SpellWorker, msg: &str) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while worker.has_pending_work() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(!worker.has_pending_work(), "{msg}");
+}
 
-    let dict = test_dict();
-    let empty = CheckContext::empty();
+fn assert_ngram_ghost_boundaries(dict: &SpellDictionary, empty: &CheckContext<'_>) {
+    use folio_spell::ActiveWordGhost;
 
     // ActiveWordGhost::display_ghost_text renders exact suffix for Completion and arrow for Autocorrect.
     let g_comp = ActiveWordGhost {
@@ -709,8 +754,17 @@ fn hardening_locks_in_ngram_boundaries_personal_dict_errors_and_tokenizer_edge_c
     // Unfinished document unigram completion wins before FST fallback.
     let para_u = BlockData::text("About haecc");
     let (_, cur_u) = word_ending_at(&para_u, para_u.editable_text().len()).expect("word");
-    let gu = predict_word_ghost(0, Some("About"), &cur_u, &dict, &ngrams, &empty)
-        .expect("unigram ghost");
+    let gu = predict_word_ghost(
+        WordGhostInput {
+            block: 0,
+            prev_word: Some("About"),
+            typed_word: &cur_u,
+        },
+        dict,
+        &ngrams,
+        empty,
+    )
+    .expect("unigram ghost");
     assert_eq!(gu.kind, GhostKind::Completion);
     assert_eq!(gu.replacement, "haecceity");
 
@@ -720,13 +774,26 @@ fn hardening_locks_in_ngram_boundaries_personal_dict_errors_and_tokenizer_edge_c
     let para_t1 = BlockData::text("about the");
     let (p_t1, c_t1) = word_ending_at(&para_t1, para_t1.editable_text().len()).expect("word");
     assert!(
-        predict_word_ghost(0, p_t1.as_deref(), &c_t1, &dict, &ngrams2, &empty).is_none(),
+        predict_word_ghost(
+            WordGhostInput {
+                block: 0,
+                prev_word: p_t1.as_deref(),
+                typed_word: &c_t1,
+            },
+            dict,
+            &ngrams2,
+            empty,
+        )
+        .is_none(),
         "valid Tier-1 word must not fire bigram ghost"
     );
+}
+
+fn assert_tokenizer_and_personal_dict_edge_cases(dir: &std::path::Path) {
+    use folio_spell::{default_personal_dict_path, tokenize_prose_str};
 
     // PersonalDictionary comments, blank lines, whitespace-only reject, negative contains, and XDG path.
-    let dir = tempdir().expect("tempdir");
-    let pd_path = dir.path().join("dictionary.txt");
+    let pd_path = dir.join("dictionary.txt");
     std::fs::write(&pd_path, "# comment line\n\n  CustomWord  \n").expect("write");
     let mut pd = PersonalDictionary::load_from_path(&pd_path);
     assert!(pd.contains("CustomWord"));
@@ -763,21 +830,27 @@ fn hardening_locks_in_ngram_boundaries_personal_dict_errors_and_tokenizer_edge_c
 
     assert!(word_ending_at(&BlockData::text("hello"), 0).is_none());
     assert!(word_ending_at(&BlockData::code("rust", "hello"), 5).is_none());
+}
 
+fn assert_dict_errors_and_worker_disable(
+    dict: SpellDictionary,
+    empty: &CheckContext<'_>,
+    dir: &std::path::Path,
+) {
     // Dictionary error paths, empty dictionary, plural possessives, ALL-CAPS suggestions,
     // personal + cited author fuzzy suggestions, and SpellWorker disabled mode.
     let empty_dict = SpellDictionary::empty();
     assert!(empty_dict.is_empty());
-    assert!(empty_dict.suggest("teh", 5, &empty).is_empty());
+    assert!(empty_dict.suggest("teh", 5, empty).is_empty());
     assert!(empty_dict.best_prefix_completion("phen", 3).is_none());
-    assert!(SpellDictionary::load_from_file(&dir.path().join("missing.fst")).is_err());
-    let bad_fst = dir.path().join("bad.fst");
+    assert!(SpellDictionary::load_from_file(&dir.join("missing.fst")).is_err());
+    let bad_fst = dir.join("bad.fst");
     std::fs::write(&bad_fst, b"not an fst").expect("write bad fst");
     assert!(SpellDictionary::load_from_file(&bad_fst).is_err());
-    assert!(dict.check_word("", &empty));
-    assert!(dict.check_word("analysis'", &empty));
+    assert!(dict.check_word("", empty));
+    assert!(dict.check_word("analysis'", empty));
     assert_eq!(
-        dict.suggest("PHILOSOHY", 3, &empty)
+        dict.suggest("PHILOSOHY", 3, empty)
             .first()
             .map(String::as_str),
         Some("PHILOSOPHY")
@@ -818,14 +891,7 @@ fn hardening_locks_in_ngram_boundaries_personal_dict_errors_and_tokenizer_edge_c
         cited_authors: Arc::new(HashSet::new()),
         enabled: true,
     });
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while worker.has_pending_work() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    assert!(
-        !worker.has_pending_work(),
-        "worker must settle after enabled job"
-    );
+    wait_for_worker_settle(&worker, "worker must settle after enabled job");
     let rev1 = cache.revision();
     assert!(rev1 >= 1);
     assert_eq!(cache.doc_issues().len(), 1);
@@ -838,14 +904,7 @@ fn hardening_locks_in_ngram_boundaries_personal_dict_errors_and_tokenizer_edge_c
         cited_authors: Arc::new(HashSet::new()),
         enabled: false,
     });
-    let deadline2 = Instant::now() + Duration::from_secs(2);
-    while worker.has_pending_work() && Instant::now() < deadline2 {
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    assert!(
-        !worker.has_pending_work(),
-        "worker must settle after disabled job"
-    );
+    wait_for_worker_settle(&worker, "worker must settle after disabled job");
     assert!(
         cache.revision() > rev1,
         "disabling spellcheck must bump cache revision"
@@ -855,8 +914,129 @@ fn hardening_locks_in_ngram_boundaries_personal_dict_errors_and_tokenizer_edge_c
 }
 
 #[test]
+fn hardening_locks_in_ngram_boundaries_personal_dict_errors_and_tokenizer_edge_cases() {
+    let dict = test_dict();
+    let empty = CheckContext::empty();
+    let dir = tempdir().expect("tempdir");
+
+    assert_ngram_ghost_boundaries(&dict, &empty);
+    assert_tokenizer_and_personal_dict_edge_cases(dir.path());
+    assert_dict_errors_and_worker_disable(dict, &empty, dir.path());
+}
+
+fn assert_merged_dict_and_prefixes(merged: &SpellDictionary, empty: &CheckContext<'_>) {
+    use folio_spell::{PROPER_NOUN_ONLY, TIER_MASK};
+
+    let kant_val = merged.raw_value("kant").expect("kant present");
+    assert_eq!(kant_val & TIER_MASK, 2);
+    assert_eq!(kant_val & PROPER_NOUN_ONLY, 0);
+    let hegel_val = merged.raw_value("hegel").expect("hegel present");
+    assert_eq!(hegel_val & TIER_MASK, 1);
+    assert_eq!(hegel_val & PROPER_NOUN_ONLY, PROPER_NOUN_ONLY);
+    assert!(merged.raw_value("absent_xyz").is_none());
+
+    // Proper noun check respects merged flags; hyphen prefixes validate prefix AND root.
+    assert!(merged.check_word("kant", empty));
+    assert!(!merged.check_word("hegel", empty));
+    assert!(merged.check_word("Hegel", empty));
+    assert!(merged.check_word("meta-ontology", empty));
+    assert!(!merged.check_word("blarg-ontology", empty));
+    assert!(!merged.check_word("meta-blarg", empty));
+
+    // ASCII diacritic stripping fallback + both left and right curly apostrophes.
+    assert!(merged.check_word("na\u{00EF}ve", empty));
+    assert!(merged.check_word("caf\u{00E9}", empty));
+    assert!(merged.check_word("can\u{2019}t", empty));
+    assert!(merged.check_word("can\u{2018}t", empty));
+
+    // Prefix completion obeys minimum prefix length and tier priority.
+    assert_eq!(merged.best_prefix_completion("ph", 3), None);
+    assert_eq!(
+        merged.best_prefix_completion("phen", 3).as_deref(),
+        Some("phenomena"),
+        "Tier-1 phenomena must outrank Tier-2 phenomenology and Tier-4 phenomenalism"
+    );
+    assert_eq!(
+        merged.best_prefix_completion("phenomeno", 3).as_deref(),
+        Some("phenomenology")
+    );
+    assert_eq!(
+        merged.best_prefix_completion("phenomenology", 3),
+        None,
+        "exact word must not return itself as a completion"
+    );
+
+    // Transposition ranking on small deterministic FST kills damerau_levenshtein mutants.
+    assert_eq!(
+        merged.suggest("teh", 3, empty).first().map(String::as_str),
+        Some("the")
+    );
+    assert_eq!(
+        merged
+            .suggest("recieve", 3, empty)
+            .first()
+            .map(String::as_str),
+        Some("receive")
+    );
+    assert_eq!(
+        merged
+            .suggest("hylomoprhism", 3, empty)
+            .first()
+            .map(String::as_str),
+        Some("hylomorphism")
+    );
+}
+
+fn assert_worker_epoch_invalidation(merged: SpellDictionary) {
+    let cache = Arc::new(SharedSpellCache::new());
+    let worker = SpellWorker::spawn(Arc::new(merged), Arc::clone(&cache));
+    let doc = DocumentBuffer::from_markdown("The neologismx of ontology.");
+    let blk_gen = doc.block(0).generation;
+    worker.submit(SpellJob {
+        snapshot: doc.snapshot(),
+        viewport_blocks: 0..1,
+        dict_epoch: 1,
+        personal: Arc::new(HashSet::new()),
+        session_ignore: Arc::new(HashSet::new()),
+        cited_authors: Arc::new(HashSet::new()),
+        enabled: true,
+    });
+    wait_for_worker_settle(&worker, "worker must settle after epoch 1 job");
+    assert_eq!(
+        cache.block_spans(blk_gen, 1).expect("epoch 1 cached").len(),
+        1
+    );
+    assert!(
+        cache.block_spans(blk_gen, 2).is_none(),
+        "stale epoch must miss cache"
+    );
+    let rev_e1 = cache.revision();
+
+    let mut personal = HashSet::new();
+    personal.insert("neologismx".to_owned());
+    worker.submit(SpellJob {
+        snapshot: doc.snapshot(),
+        viewport_blocks: 0..1,
+        dict_epoch: 2,
+        personal: Arc::new(personal),
+        session_ignore: Arc::new(HashSet::new()),
+        cited_authors: Arc::new(HashSet::new()),
+        enabled: true,
+    });
+    wait_for_worker_settle(&worker, "worker must settle after epoch 2 job");
+    assert!(cache.revision() > rev_e1);
+    assert!(
+        cache
+            .block_spans(blk_gen, 2)
+            .expect("epoch 2 cached")
+            .is_empty()
+    );
+    assert!(cache.doc_issues().is_empty());
+}
+
+#[test]
 fn hardening_locks_in_dict_merging_diacritics_hyphen_prefixes_prefixes_and_worker_epochs() {
-    use folio_spell::{PROPER_NOUN_ONLY, TIER_MASK, tokenize_prose_str};
+    use folio_spell::{PROPER_NOUN_ONLY, tokenize_prose_str};
 
     let empty = CheckContext::empty();
 
@@ -880,64 +1060,7 @@ fn hardening_locks_in_dict_merging_diacritics_hyphen_prefixes_prefixes_and_worke
         ("of", 1),
         ("hylomorphism", 2),
     ]);
-    let kant_val = merged.raw_value("kant").expect("kant present");
-    assert_eq!(kant_val & TIER_MASK, 2);
-    assert_eq!(kant_val & PROPER_NOUN_ONLY, 0);
-    let hegel_val = merged.raw_value("hegel").expect("hegel present");
-    assert_eq!(hegel_val & TIER_MASK, 1);
-    assert_eq!(hegel_val & PROPER_NOUN_ONLY, PROPER_NOUN_ONLY);
-    assert!(merged.raw_value("absent_xyz").is_none());
-
-    // Proper noun check respects merged flags; hyphen prefixes validate prefix AND root.
-    assert!(merged.check_word("kant", &empty));
-    assert!(!merged.check_word("hegel", &empty));
-    assert!(merged.check_word("Hegel", &empty));
-    assert!(merged.check_word("meta-ontology", &empty));
-    assert!(!merged.check_word("blarg-ontology", &empty));
-    assert!(!merged.check_word("meta-blarg", &empty));
-
-    // ASCII diacritic stripping fallback + both left and right curly apostrophes.
-    assert!(merged.check_word("na\u{00EF}ve", &empty));
-    assert!(merged.check_word("caf\u{00E9}", &empty));
-    assert!(merged.check_word("can\u{2019}t", &empty));
-    assert!(merged.check_word("can\u{2018}t", &empty));
-
-    // Prefix completion obeys minimum prefix length and tier priority.
-    assert_eq!(merged.best_prefix_completion("ph", 3), None);
-    assert_eq!(
-        merged.best_prefix_completion("phen", 3).as_deref(),
-        Some("phenomena"),
-        "Tier-1 phenomena must outrank Tier-2 phenomenology and Tier-4 phenomenalism"
-    );
-    assert_eq!(
-        merged.best_prefix_completion("phenomeno", 3).as_deref(),
-        Some("phenomenology")
-    );
-    assert_eq!(
-        merged.best_prefix_completion("phenomenology", 3),
-        None,
-        "exact word must not return itself as a completion"
-    );
-
-    // Transposition ranking on small deterministic FST kills damerau_levenshtein mutants.
-    assert_eq!(
-        merged.suggest("teh", 3, &empty).first().map(String::as_str),
-        Some("the")
-    );
-    assert_eq!(
-        merged
-            .suggest("recieve", 3, &empty)
-            .first()
-            .map(String::as_str),
-        Some("receive")
-    );
-    assert_eq!(
-        merged
-            .suggest("hylomoprhism", 3, &empty)
-            .first()
-            .map(String::as_str),
-        Some("hylomorphism")
-    );
+    assert_merged_dict_and_prefixes(&merged, &empty);
 
     // PersonalDictionary ignores comment lines starting with `#` even when non-empty.
     let dir = tempdir().expect("tempdir");
@@ -967,56 +1090,5 @@ fn hardening_locks_in_dict_merging_diacritics_hyphen_prefixes_prefixes_and_worke
     }
 
     // SpellWorker cache invalidation on dict_epoch bump (recomputes block when personal dict adds word).
-    let cache = Arc::new(SharedSpellCache::new());
-    let worker = SpellWorker::spawn(Arc::new(merged), Arc::clone(&cache));
-    let doc = DocumentBuffer::from_markdown("The neologismx of ontology.");
-    let blk_gen = doc.block(0).generation;
-    worker.submit(SpellJob {
-        snapshot: doc.snapshot(),
-        viewport_blocks: 0..1,
-        dict_epoch: 1,
-        personal: Arc::new(HashSet::new()),
-        session_ignore: Arc::new(HashSet::new()),
-        cited_authors: Arc::new(HashSet::new()),
-        enabled: true,
-    });
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while worker.has_pending_work() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    assert!(!worker.has_pending_work());
-    assert_eq!(
-        cache.block_spans(blk_gen, 1).expect("epoch 1 cached").len(),
-        1
-    );
-    assert!(
-        cache.block_spans(blk_gen, 2).is_none(),
-        "stale epoch must miss cache"
-    );
-    let rev_e1 = cache.revision();
-
-    let mut personal = HashSet::new();
-    personal.insert("neologismx".to_owned());
-    worker.submit(SpellJob {
-        snapshot: doc.snapshot(),
-        viewport_blocks: 0..1,
-        dict_epoch: 2,
-        personal: Arc::new(personal),
-        session_ignore: Arc::new(HashSet::new()),
-        cited_authors: Arc::new(HashSet::new()),
-        enabled: true,
-    });
-    let deadline2 = Instant::now() + Duration::from_secs(2);
-    while worker.has_pending_work() && Instant::now() < deadline2 {
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    assert!(!worker.has_pending_work());
-    assert!(cache.revision() > rev_e1);
-    assert!(
-        cache
-            .block_spans(blk_gen, 2)
-            .expect("epoch 2 cached")
-            .is_empty()
-    );
-    assert!(cache.doc_issues().is_empty());
+    assert_worker_epoch_invalidation(merged);
 }

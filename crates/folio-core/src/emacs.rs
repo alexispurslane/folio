@@ -18,39 +18,74 @@ use ropey::Rope;
 use std::collections::VecDeque;
 use std::ops::Range;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Modifiers {
-    pub ctrl: bool,
-    pub alt: bool,
-    pub shift: bool,
-    pub meta: bool,
-}
+/// Compact bitmask of keyboard modifier keys held during a `KeyStroke`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub struct Modifiers(u8);
 
 impl Modifiers {
-    pub const NONE: Self = Self {
-        ctrl: false,
-        alt: false,
-        shift: false,
-        meta: false,
-    };
-    pub const CTRL: Self = Self {
-        ctrl: true,
-        alt: false,
-        shift: false,
-        meta: false,
-    };
-    pub const ALT: Self = Self {
-        ctrl: false,
-        alt: true,
-        shift: false,
-        meta: false,
-    };
-    pub const SHIFT: Self = Self {
-        ctrl: false,
-        alt: false,
-        shift: true,
-        meta: false,
-    };
+    pub const NONE: Self = Self(0);
+    pub const CTRL: Self = Self(1 << 0);
+    pub const ALT: Self = Self(1 << 1);
+    pub const SHIFT: Self = Self(1 << 2);
+    pub const META: Self = Self(1 << 3);
+
+    pub const fn bits(&self) -> u8 {
+        self.0
+    }
+
+    pub const fn with_ctrl(self, enabled: bool) -> Self {
+        self.with_flag(Self::CTRL, enabled)
+    }
+
+    pub const fn with_alt(self, enabled: bool) -> Self {
+        self.with_flag(Self::ALT, enabled)
+    }
+
+    pub const fn with_shift(self, enabled: bool) -> Self {
+        self.with_flag(Self::SHIFT, enabled)
+    }
+
+    pub const fn with_meta(self, enabled: bool) -> Self {
+        self.with_flag(Self::META, enabled)
+    }
+
+    const fn with_flag(self, flag: Self, enabled: bool) -> Self {
+        if enabled {
+            Self(self.0 | flag.0)
+        } else {
+            Self(self.0 & !flag.0)
+        }
+    }
+
+    pub const fn ctrl(&self) -> bool {
+        (self.0 & Self::CTRL.0) != 0
+    }
+
+    pub const fn alt(&self) -> bool {
+        (self.0 & Self::ALT.0) != 0
+    }
+
+    pub const fn shift(&self) -> bool {
+        (self.0 & Self::SHIFT.0) != 0
+    }
+
+    pub const fn meta(&self) -> bool {
+        (self.0 & Self::META.0) != 0
+    }
+}
+
+impl std::ops::BitOr for Modifiers {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl std::ops::BitOrAssign for Modifiers {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -230,22 +265,12 @@ impl KeymapDispatcher {
 
     fn dispatch_emacs(&mut self, stroke: KeyStroke) -> KeyOutcome {
         let m = stroke.mods;
-        if m.ctrl && !m.alt && !m.meta {
+        if m.ctrl() && !m.alt() && !m.meta() {
+            if let Some(cmd) = dispatch_common_primary_nav(stroke) {
+                return KeyOutcome::Command(cmd);
+            }
             match stroke.key {
                 Key::Space => return KeyOutcome::Command(EditorCommand::SetMark),
-                Key::Enter => return KeyOutcome::Command(EditorCommand::ExitBlockNewline),
-                Key::Backspace => return KeyOutcome::Command(EditorCommand::KillBackwardWord),
-                Key::Delete => return KeyOutcome::Command(EditorCommand::KillForwardWord),
-                Key::ArrowLeft if m.shift => {
-                    return KeyOutcome::Command(EditorCommand::SelectBackwardWord);
-                }
-                Key::ArrowRight if m.shift => {
-                    return KeyOutcome::Command(EditorCommand::SelectForwardWord);
-                }
-                Key::ArrowLeft => return KeyOutcome::Command(EditorCommand::BackwardWord),
-                Key::ArrowRight => return KeyOutcome::Command(EditorCommand::ForwardWord),
-                Key::Home => return KeyOutcome::Command(EditorCommand::BufferStart),
-                Key::End => return KeyOutcome::Command(EditorCommand::BufferEnd),
                 Key::Char(c) => match c.to_ascii_lowercase() {
                     'f' => return KeyOutcome::Command(EditorCommand::ForwardChar),
                     'b' => return KeyOutcome::Command(EditorCommand::BackwardChar),
@@ -277,22 +302,19 @@ impl KeymapDispatcher {
             }
         }
 
-        if m.alt && !m.ctrl && !m.meta {
-            match stroke.key {
-                Key::Backspace => return KeyOutcome::Command(EditorCommand::KillBackwardWord),
-                Key::Char(c) => match c.to_ascii_lowercase() {
-                    'f' => return KeyOutcome::Command(EditorCommand::ForwardWord),
-                    'b' => return KeyOutcome::Command(EditorCommand::BackwardWord),
-                    'd' => return KeyOutcome::Command(EditorCommand::KillForwardWord),
-                    'w' => return KeyOutcome::Command(EditorCommand::CopyRegion),
-                    'y' => return KeyOutcome::Command(EditorCommand::YankPop),
-                    'v' => return KeyOutcome::Command(EditorCommand::PageUp),
-                    '<' => return KeyOutcome::Command(EditorCommand::BufferStart),
-                    '>' => return KeyOutcome::Command(EditorCommand::BufferEnd),
-                    _ => return KeyOutcome::Unhandled,
-                },
-                _ => return KeyOutcome::Unhandled,
+        if m.alt() && !m.ctrl() && !m.meta() {
+            if let Some(cmd) = dispatch_common_alt(stroke) {
+                return KeyOutcome::Command(cmd);
             }
+            if let Key::Char(c) = stroke.key {
+                return match c.to_ascii_lowercase() {
+                    'w' => KeyOutcome::Command(EditorCommand::CopyRegion),
+                    'y' => KeyOutcome::Command(EditorCommand::YankPop),
+                    'v' => KeyOutcome::Command(EditorCommand::PageUp),
+                    _ => KeyOutcome::Unhandled,
+                };
+            }
+            return KeyOutcome::Unhandled;
         }
 
         dispatch_common_unmodified(stroke)
@@ -300,7 +322,7 @@ impl KeymapDispatcher {
 }
 
 fn dispatch_after_prefix(prefix: KeyPrefix, stroke: KeyStroke) -> KeyOutcome {
-    if stroke.mods.ctrl && matches!(stroke.key, Key::Char('g' | 'G')) {
+    if stroke.mods.ctrl() && matches!(stroke.key, Key::Char('g' | 'G')) {
         return KeyOutcome::Command(EditorCommand::KeyboardQuit);
     }
     if matches!(stroke.key, Key::Escape) {
@@ -309,7 +331,7 @@ fn dispatch_after_prefix(prefix: KeyPrefix, stroke: KeyStroke) -> KeyOutcome {
 
     match prefix {
         KeyPrefix::CtrlX => {
-            if stroke.mods.ctrl {
+            if stroke.mods.ctrl() {
                 match stroke.key {
                     Key::Char('s' | 'S') => KeyOutcome::Command(EditorCommand::SaveFile),
                     Key::Char('w' | 'W') => KeyOutcome::Command(EditorCommand::SaveFileAs),
@@ -343,77 +365,82 @@ fn dispatch_after_prefix(prefix: KeyPrefix, stroke: KeyStroke) -> KeyOutcome {
     }
 }
 
-fn dispatch_cua(stroke: KeyStroke) -> KeyOutcome {
-    let primary = stroke.mods.ctrl || stroke.mods.meta;
-    if primary && !stroke.mods.alt {
-        match stroke.key {
-            Key::Enter => return KeyOutcome::Command(EditorCommand::ExitBlockNewline),
-            Key::Backspace => return KeyOutcome::Command(EditorCommand::KillBackwardWord),
-            Key::Delete => return KeyOutcome::Command(EditorCommand::KillForwardWord),
-            Key::ArrowLeft if stroke.mods.shift => {
-                return KeyOutcome::Command(EditorCommand::SelectBackwardWord);
-            }
-            Key::ArrowRight if stroke.mods.shift => {
-                return KeyOutcome::Command(EditorCommand::SelectForwardWord);
-            }
-            Key::ArrowLeft => return KeyOutcome::Command(EditorCommand::BackwardWord),
-            Key::ArrowRight => return KeyOutcome::Command(EditorCommand::ForwardWord),
-            Key::Home => return KeyOutcome::Command(EditorCommand::BufferStart),
-            Key::End => return KeyOutcome::Command(EditorCommand::BufferEnd),
-            Key::Char(c) => match c.to_ascii_lowercase() {
-                's' if stroke.mods.shift => return KeyOutcome::Command(EditorCommand::SaveFileAs),
-                's' => return KeyOutcome::Command(EditorCommand::SaveFile),
-                'o' => return KeyOutcome::Command(EditorCommand::OpenFile),
-                't' => return KeyOutcome::Command(EditorCommand::NewTab),
-                'z' if stroke.mods.shift => return KeyOutcome::Command(EditorCommand::Redo),
-                'z' => return KeyOutcome::Command(EditorCommand::Undo),
-                'y' => return KeyOutcome::Command(EditorCommand::Redo),
-                'c' => return KeyOutcome::Command(EditorCommand::CopyRegion),
-                'x' => return KeyOutcome::Command(EditorCommand::KillRegion),
-                'v' => return KeyOutcome::Command(EditorCommand::Yank),
-                'a' if stroke.mods.shift => {
-                    return KeyOutcome::Command(EditorCommand::MarkWholeBuffer);
-                }
-                'a' => return KeyOutcome::Command(EditorCommand::LineStart),
-                'e' => return KeyOutcome::Command(EditorCommand::LineEnd),
-                'f' if stroke.mods.shift => {
-                    return KeyOutcome::Command(EditorCommand::ISearchForward);
-                }
-                'f' => return KeyOutcome::Command(EditorCommand::ForwardChar),
-                'b' => return KeyOutcome::Command(EditorCommand::BackwardChar),
-                'n' => return KeyOutcome::Command(EditorCommand::NextLine),
-                'p' => return KeyOutcome::Command(EditorCommand::PreviousLine),
-                'k' => return KeyOutcome::Command(EditorCommand::KillLine),
-                'd' => return KeyOutcome::Command(EditorCommand::DeleteForwardChar),
-                'g' => return KeyOutcome::Command(EditorCommand::KeyboardQuit),
-                'w' => return KeyOutcome::Command(EditorCommand::CloseTab),
-                _ => return KeyOutcome::Unhandled,
-            },
-            _ => return KeyOutcome::Unhandled,
-        }
+fn dispatch_common_primary_nav(stroke: KeyStroke) -> Option<EditorCommand> {
+    match stroke.key {
+        Key::Enter => Some(EditorCommand::ExitBlockNewline),
+        Key::Backspace => Some(EditorCommand::KillBackwardWord),
+        Key::Delete => Some(EditorCommand::KillForwardWord),
+        Key::ArrowLeft if stroke.mods.shift() => Some(EditorCommand::SelectBackwardWord),
+        Key::ArrowRight if stroke.mods.shift() => Some(EditorCommand::SelectForwardWord),
+        Key::ArrowLeft => Some(EditorCommand::BackwardWord),
+        Key::ArrowRight => Some(EditorCommand::ForwardWord),
+        Key::Home => Some(EditorCommand::BufferStart),
+        Key::End => Some(EditorCommand::BufferEnd),
+        _ => None,
     }
-    if stroke.mods.alt && !stroke.mods.ctrl && !stroke.mods.meta {
-        match stroke.key {
-            Key::Backspace => return KeyOutcome::Command(EditorCommand::KillBackwardWord),
-            Key::Char(c) => match c.to_ascii_lowercase() {
-                'f' => return KeyOutcome::Command(EditorCommand::ForwardWord),
-                'b' => return KeyOutcome::Command(EditorCommand::BackwardWord),
-                'd' => return KeyOutcome::Command(EditorCommand::KillForwardWord),
-                '<' => return KeyOutcome::Command(EditorCommand::BufferStart),
-                '>' => return KeyOutcome::Command(EditorCommand::BufferEnd),
-                _ => return KeyOutcome::Unhandled,
-            },
-            _ => return KeyOutcome::Unhandled,
+}
+
+fn dispatch_common_alt(stroke: KeyStroke) -> Option<EditorCommand> {
+    match stroke.key {
+        Key::Backspace => Some(EditorCommand::KillBackwardWord),
+        Key::Char(c) => match c.to_ascii_lowercase() {
+            'f' => Some(EditorCommand::ForwardWord),
+            'b' => Some(EditorCommand::BackwardWord),
+            'd' => Some(EditorCommand::KillForwardWord),
+            '<' => Some(EditorCommand::BufferStart),
+            '>' => Some(EditorCommand::BufferEnd),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn dispatch_cua(stroke: KeyStroke) -> KeyOutcome {
+    let primary = stroke.mods.ctrl() || stroke.mods.meta();
+    if primary && !stroke.mods.alt() {
+        if let Some(cmd) = dispatch_common_primary_nav(stroke) {
+            return KeyOutcome::Command(cmd);
         }
+        if let Key::Char(c) = stroke.key {
+            return match c.to_ascii_lowercase() {
+                's' if stroke.mods.shift() => KeyOutcome::Command(EditorCommand::SaveFileAs),
+                's' => KeyOutcome::Command(EditorCommand::SaveFile),
+                'o' => KeyOutcome::Command(EditorCommand::OpenFile),
+                't' => KeyOutcome::Command(EditorCommand::NewTab),
+                'z' if stroke.mods.shift() => KeyOutcome::Command(EditorCommand::Redo),
+                'z' => KeyOutcome::Command(EditorCommand::Undo),
+                'y' => KeyOutcome::Command(EditorCommand::Redo),
+                'c' => KeyOutcome::Command(EditorCommand::CopyRegion),
+                'x' => KeyOutcome::Command(EditorCommand::KillRegion),
+                'v' => KeyOutcome::Command(EditorCommand::Yank),
+                'a' if stroke.mods.shift() => KeyOutcome::Command(EditorCommand::MarkWholeBuffer),
+                'a' => KeyOutcome::Command(EditorCommand::LineStart),
+                'e' => KeyOutcome::Command(EditorCommand::LineEnd),
+                'f' if stroke.mods.shift() => KeyOutcome::Command(EditorCommand::ISearchForward),
+                'f' => KeyOutcome::Command(EditorCommand::ForwardChar),
+                'b' => KeyOutcome::Command(EditorCommand::BackwardChar),
+                'n' => KeyOutcome::Command(EditorCommand::NextLine),
+                'p' => KeyOutcome::Command(EditorCommand::PreviousLine),
+                'k' => KeyOutcome::Command(EditorCommand::KillLine),
+                'd' => KeyOutcome::Command(EditorCommand::DeleteForwardChar),
+                'g' => KeyOutcome::Command(EditorCommand::KeyboardQuit),
+                'w' => KeyOutcome::Command(EditorCommand::CloseTab),
+                _ => KeyOutcome::Unhandled,
+            };
+        }
+        return KeyOutcome::Unhandled;
+    }
+    if stroke.mods.alt() && !stroke.mods.ctrl() && !stroke.mods.meta() {
+        return dispatch_common_alt(stroke).map_or(KeyOutcome::Unhandled, KeyOutcome::Command);
     }
     dispatch_common_unmodified(stroke)
 }
 
 fn dispatch_common_unmodified(stroke: KeyStroke) -> KeyOutcome {
-    if stroke.mods.ctrl || stroke.mods.alt || stroke.mods.meta {
+    if stroke.mods.ctrl() || stroke.mods.alt() || stroke.mods.meta() {
         return KeyOutcome::Unhandled;
     }
-    if stroke.mods.shift {
+    if stroke.mods.shift() {
         match stroke.key {
             Key::ArrowLeft => return KeyOutcome::Command(EditorCommand::SelectBackwardChar),
             Key::ArrowRight => return KeyOutcome::Command(EditorCommand::SelectForwardChar),
@@ -686,6 +713,21 @@ impl EditorSession {
     /// Executes an `EditorCommand` against `doc`, returning clipboard or workspace effects.
     pub fn execute(&mut self, doc: &mut DocumentBuffer, cmd: EditorCommand) -> CommandEffect {
         let prev_block = self.cursor.block;
+        let prev_was_kill = self.prepare_command_state(doc, cmd);
+
+        let effect = if let Some(motion_effect) = self.execute_motion_command(doc, cmd) {
+            motion_effect
+        } else {
+            self.execute_edit_or_search_command(doc, cmd, prev_was_kill)
+        };
+
+        if self.cursor.block != prev_block && prev_block < doc.block_count() {
+            doc.commit_transient_edit(prev_block);
+        }
+        effect
+    }
+
+    fn prepare_command_state(&mut self, doc: &mut DocumentBuffer, cmd: EditorCommand) -> bool {
         self.cursor = doc.clamp_pos(self.cursor);
         if let Some(m) = self.mark {
             self.mark = Some(doc.clamp_pos(m));
@@ -714,11 +756,9 @@ impl EditorSession {
                 | EditorCommand::ISearchBackward
                 | EditorCommand::KeyboardQuit
         );
-        let is_undo_cmd = matches!(cmd, EditorCommand::Undo | EditorCommand::Redo);
-        if !is_undo_cmd {
+        if !matches!(cmd, EditorCommand::Undo | EditorCommand::Redo) {
             doc.break_undo_chain();
         }
-
         if !is_vertical_cmd {
             self.preferred_column = None;
         }
@@ -731,8 +771,21 @@ impl EditorSession {
 
         let prev_was_kill = self.last_was_kill;
         self.last_was_kill = is_kill_cmd;
+        prev_was_kill
+    }
 
-        let effect = match cmd {
+    fn clear_shift_selection(&mut self) {
+        if self.mark_from_shift {
+            self.clear_selection();
+        }
+    }
+
+    fn execute_motion_command(
+        &mut self,
+        doc: &DocumentBuffer,
+        cmd: EditorCommand,
+    ) -> Option<CommandEffect> {
+        match cmd {
             // Unshifted motion collapses transient shift/mouse selections cleanly (preserving
             // explicit Emacs `C-Space` marks).
             EditorCommand::ForwardChar => {
@@ -742,12 +795,9 @@ impl EditorSession {
                     self.cursor = sel.end;
                     self.clear_selection();
                 } else {
-                    if self.mark_from_shift {
-                        self.clear_selection();
-                    }
+                    self.clear_shift_selection();
                     self.cursor = step_char_forward(doc, self.cursor);
                 }
-                CommandEffect::Handled
             }
             EditorCommand::BackwardChar => {
                 if self.mark_from_shift
@@ -756,137 +806,126 @@ impl EditorSession {
                     self.cursor = sel.start;
                     self.clear_selection();
                 } else {
-                    if self.mark_from_shift {
-                        self.clear_selection();
-                    }
+                    self.clear_shift_selection();
                     self.cursor = step_char_backward(doc, self.cursor);
                 }
-                CommandEffect::Handled
             }
             EditorCommand::ForwardWord => {
-                if self.mark_from_shift {
-                    self.clear_selection();
-                }
+                self.clear_shift_selection();
                 self.cursor = step_word_forward(doc, self.cursor);
-                CommandEffect::Handled
             }
             EditorCommand::BackwardWord => {
-                if self.mark_from_shift {
-                    self.clear_selection();
-                }
+                self.clear_shift_selection();
                 self.cursor = step_word_backward(doc, self.cursor);
-                CommandEffect::Handled
             }
             EditorCommand::LineStart => {
-                if self.mark_from_shift {
-                    self.clear_selection();
-                }
+                self.clear_shift_selection();
                 self.cursor = hard_line_start(doc, self.cursor);
-                CommandEffect::Handled
             }
             EditorCommand::LineEnd => {
-                if self.mark_from_shift {
-                    self.clear_selection();
-                }
+                self.clear_shift_selection();
                 self.cursor = hard_line_end(doc, self.cursor);
-                CommandEffect::Handled
             }
             EditorCommand::NextLine => {
-                if self.mark_from_shift {
-                    self.clear_selection();
-                }
+                self.clear_shift_selection();
                 self.move_vertical(doc, 1);
-                CommandEffect::Handled
             }
             EditorCommand::PreviousLine => {
-                if self.mark_from_shift {
-                    self.clear_selection();
-                }
+                self.clear_shift_selection();
                 self.move_vertical(doc, -1);
-                CommandEffect::Handled
             }
             EditorCommand::PageDown => {
-                if self.mark_from_shift {
-                    self.clear_selection();
-                }
+                self.clear_shift_selection();
                 self.move_vertical(doc, 16);
-                CommandEffect::Handled
             }
             EditorCommand::PageUp => {
-                if self.mark_from_shift {
-                    self.clear_selection();
-                }
+                self.clear_shift_selection();
                 self.move_vertical(doc, -16);
-                CommandEffect::Handled
             }
             EditorCommand::BufferStart => {
-                if self.mark_from_shift {
-                    self.clear_selection();
-                }
+                self.clear_shift_selection();
                 self.cursor = DocPos::ZERO;
-                CommandEffect::Handled
             }
             EditorCommand::BufferEnd => {
-                if self.mark_from_shift {
-                    self.clear_selection();
-                }
+                self.clear_shift_selection();
                 self.cursor = doc.end_pos();
-                CommandEffect::Handled
             }
-
-            // Shift-extended selection motion.
             EditorCommand::SelectForwardChar => {
                 self.ensure_shift_mark();
                 self.cursor = step_char_forward(doc, self.cursor);
-                CommandEffect::Handled
             }
             EditorCommand::SelectBackwardChar => {
                 self.ensure_shift_mark();
                 self.cursor = step_char_backward(doc, self.cursor);
-                CommandEffect::Handled
             }
             EditorCommand::SelectForwardWord => {
                 self.ensure_shift_mark();
                 self.cursor = step_word_forward(doc, self.cursor);
-                CommandEffect::Handled
             }
             EditorCommand::SelectBackwardWord => {
                 self.ensure_shift_mark();
                 self.cursor = step_word_backward(doc, self.cursor);
-                CommandEffect::Handled
             }
             EditorCommand::SelectLineStart => {
                 self.ensure_shift_mark();
                 self.cursor = hard_line_start(doc, self.cursor);
-                CommandEffect::Handled
             }
             EditorCommand::SelectLineEnd => {
                 self.ensure_shift_mark();
                 self.cursor = hard_line_end(doc, self.cursor);
-                CommandEffect::Handled
             }
             EditorCommand::SelectNextLine => {
                 self.ensure_shift_mark();
                 self.move_vertical(doc, 1);
-                CommandEffect::Handled
             }
             EditorCommand::SelectPreviousLine => {
                 self.ensure_shift_mark();
                 self.move_vertical(doc, -1);
-                CommandEffect::Handled
             }
+            EditorCommand::SetMark => {
+                self.mark = Some(self.cursor);
+                self.mark_from_shift = false;
+            }
+            EditorCommand::MarkWholeBuffer => {
+                self.mark = Some(DocPos::ZERO);
+                self.mark_from_shift = true;
+                self.cursor = doc.end_pos();
+            }
+            _ => return None,
+        }
+        Some(CommandEffect::Handled)
+    }
 
-            // Editing & Kill Ring
+    fn kill_range(
+        &mut self,
+        doc: &mut DocumentBuffer,
+        range: Range<DocPos>,
+        append_to_kill: bool,
+        prepend: bool,
+    ) -> CommandEffect {
+        let killed = doc.extract_range_text(range.clone());
+        self.kill_ring.push(killed.clone(), append_to_kill, prepend);
+        let out = doc.replace_range(range, "", self.cursor);
+        self.cursor = out.new_cursor;
+        self.clear_selection();
+        CommandEffect::CopiedToClipboard(self.kill_ring.current().unwrap_or(&killed).to_owned())
+    }
+
+    fn execute_edit_or_search_command(
+        &mut self,
+        doc: &mut DocumentBuffer,
+        cmd: EditorCommand,
+        prev_was_kill: bool,
+    ) -> CommandEffect {
+        match cmd {
             EditorCommand::DeleteForwardChar => {
-                let sel = self.selection();
-                let out = doc.smart_delete_forward(self.cursor, sel);
+                let out = doc.smart_delete_forward(self.cursor, self.selection());
                 self.cursor = out.new_cursor;
                 self.clear_selection();
                 CommandEffect::Handled
             }
             EditorCommand::DeleteBackwardChar => {
-                let sel = self.selection();
-                let out = doc.smart_backspace(self.cursor, sel);
+                let out = doc.smart_backspace(self.cursor, self.selection());
                 self.cursor = out.new_cursor;
                 self.clear_selection();
                 CommandEffect::Handled
@@ -894,14 +933,7 @@ impl EditorSession {
             EditorCommand::KillForwardWord => {
                 let end = step_word_forward(doc, self.cursor);
                 if end > self.cursor {
-                    let killed = doc.extract_range_text(self.cursor..end);
-                    self.kill_ring.push(killed.clone(), prev_was_kill, false);
-                    let out = doc.replace_range(self.cursor..end, "", self.cursor);
-                    self.cursor = out.new_cursor;
-                    self.clear_selection();
-                    CommandEffect::CopiedToClipboard(
-                        self.kill_ring.current().unwrap_or(&killed).to_owned(),
-                    )
+                    self.kill_range(doc, self.cursor..end, prev_was_kill, false)
                 } else {
                     CommandEffect::Handled
                 }
@@ -909,96 +941,21 @@ impl EditorSession {
             EditorCommand::KillBackwardWord => {
                 let start = step_word_backward(doc, self.cursor);
                 if start < self.cursor {
-                    let killed = doc.extract_range_text(start..self.cursor);
-                    self.kill_ring.push(killed.clone(), prev_was_kill, true);
-                    let out = doc.replace_range(start..self.cursor, "", self.cursor);
-                    self.cursor = out.new_cursor;
-                    self.clear_selection();
-                    CommandEffect::CopiedToClipboard(
-                        self.kill_ring.current().unwrap_or(&killed).to_owned(),
-                    )
+                    self.kill_range(doc, start..self.cursor, prev_was_kill, true)
                 } else {
                     CommandEffect::Handled
                 }
             }
-            EditorCommand::KillLine => {
-                let eol = hard_line_end(doc, self.cursor);
-                if eol > self.cursor {
-                    let killed = doc.extract_range_text(self.cursor..eol);
-                    self.kill_ring.push(killed.clone(), prev_was_kill, false);
-                    let out = doc.replace_range(self.cursor..eol, "", self.cursor);
-                    self.cursor = out.new_cursor;
-                    self.clear_selection();
-                    CommandEffect::CopiedToClipboard(
-                        self.kill_ring.current().unwrap_or(&killed).to_owned(),
-                    )
-                } else if self.cursor.block + 1 < doc.block_count()
-                    || self.cursor.offset < doc.block_text_len(self.cursor.block)
-                {
-                    // At end of line/block, kill the newline / join next block (Emacs C-k).
-                    self.kill_ring.push("\n".to_owned(), prev_was_kill, false);
-                    let out = doc.smart_delete_forward(self.cursor, None);
-                    self.cursor = out.new_cursor;
-                    self.clear_selection();
-                    CommandEffect::CopiedToClipboard(
-                        self.kill_ring.current().unwrap_or("\n").to_owned(),
-                    )
-                } else {
-                    CommandEffect::Handled
-                }
-            }
-            EditorCommand::KillRegion => {
-                if let Some(sel) = self.selection() {
-                    let killed = doc.extract_range_text(sel.clone());
-                    self.kill_ring.push(killed.clone(), false, false);
-                    let out = doc.replace_range(sel, "", self.cursor);
-                    self.cursor = out.new_cursor;
-                    self.clear_selection();
-                    CommandEffect::CopiedToClipboard(killed)
-                } else {
-                    CommandEffect::Handled
-                }
-            }
-            EditorCommand::CopyRegion => {
-                if let Some(sel) = self.selection() {
-                    let copied = doc.extract_range_text(sel);
-                    self.kill_ring.push(copied.clone(), false, false);
-                    if !self.mark_from_shift {
-                        self.clear_selection();
-                    }
-                    CommandEffect::CopiedToClipboard(copied)
-                } else {
-                    CommandEffect::Handled
-                }
-            }
-            EditorCommand::Yank => {
-                self.kill_ring.reset_yank_pointer();
-                if let Some(text) = self.kill_ring.current().map(str::to_owned) {
-                    let range = self.selection().unwrap_or(self.cursor..self.cursor);
-                    let start = range.start;
-                    let out = doc.replace_range(range, &text, self.cursor);
-                    self.cursor = out.new_cursor;
-                    self.clear_selection();
-                    self.last_yank_range = Some(start..out.new_cursor);
-                }
-                CommandEffect::Handled
-            }
-            EditorCommand::YankPop => {
-                if let Some(prev_range) = self.last_yank_range.clone() {
-                    if let Some(text) = self.kill_ring.rotate_pop().map(str::to_owned) {
-                        let start = prev_range.start;
-                        let out = doc.replace_range(prev_range, &text, self.cursor);
-                        self.cursor = out.new_cursor;
-                        self.last_yank_range = Some(start..out.new_cursor);
-                    }
-                    CommandEffect::Handled
-                } else {
-                    CommandEffect::AppAction(EditorCommand::BrowseKillRing)
-                }
-            }
+            EditorCommand::KillLine => self.execute_kill_line(doc, prev_was_kill),
+            EditorCommand::KillRegion => match self.selection() {
+                Some(sel) => self.kill_range(doc, sel, false, false),
+                None => CommandEffect::Handled,
+            },
+            EditorCommand::CopyRegion => self.execute_copy_region(doc),
+            EditorCommand::Yank => self.execute_yank(doc),
+            EditorCommand::YankPop => self.execute_yank_pop(doc),
             EditorCommand::InsertNewline => {
-                let sel = self.selection();
-                let out = doc.smart_enter(self.cursor, sel);
+                let out = doc.smart_enter(self.cursor, self.selection());
                 self.cursor = out.new_cursor;
                 self.clear_selection();
                 CommandEffect::Handled
@@ -1027,17 +984,6 @@ impl EditorSession {
                 }
                 CommandEffect::Handled
             }
-            EditorCommand::SetMark => {
-                self.mark = Some(self.cursor);
-                self.mark_from_shift = false;
-                CommandEffect::Handled
-            }
-            EditorCommand::MarkWholeBuffer => {
-                self.mark = Some(DocPos::ZERO);
-                self.mark_from_shift = true;
-                self.cursor = doc.end_pos();
-                CommandEffect::Handled
-            }
             EditorCommand::KeyboardQuit => {
                 if let Some(search) = self.isearch.take() {
                     self.cursor = doc.clamp_pos(search.origin_cursor);
@@ -1054,12 +1000,69 @@ impl EditorSession {
                 CommandEffect::Handled
             }
             other => CommandEffect::AppAction(other),
-        };
-
-        if self.cursor.block != prev_block && prev_block < doc.block_count() {
-            doc.commit_transient_edit(prev_block);
         }
-        effect
+    }
+
+    fn execute_kill_line(
+        &mut self,
+        doc: &mut DocumentBuffer,
+        prev_was_kill: bool,
+    ) -> CommandEffect {
+        let eol = hard_line_end(doc, self.cursor);
+        if eol > self.cursor {
+            return self.kill_range(doc, self.cursor..eol, prev_was_kill, false);
+        }
+        if self.cursor.block + 1 < doc.block_count()
+            || self.cursor.offset < doc.block_text_len(self.cursor.block)
+        {
+            // At end of line/block, kill the newline / join next block (Emacs C-k).
+            self.kill_ring.push("\n".to_owned(), prev_was_kill, false);
+            let out = doc.smart_delete_forward(self.cursor, None);
+            self.cursor = out.new_cursor;
+            self.clear_selection();
+            return CommandEffect::CopiedToClipboard(
+                self.kill_ring.current().unwrap_or("\n").to_owned(),
+            );
+        }
+        CommandEffect::Handled
+    }
+
+    fn execute_copy_region(&mut self, doc: &DocumentBuffer) -> CommandEffect {
+        let Some(sel) = self.selection() else {
+            return CommandEffect::Handled;
+        };
+        let copied = doc.extract_range_text(sel);
+        self.kill_ring.push(copied.clone(), false, false);
+        if !self.mark_from_shift {
+            self.clear_selection();
+        }
+        CommandEffect::CopiedToClipboard(copied)
+    }
+
+    fn execute_yank(&mut self, doc: &mut DocumentBuffer) -> CommandEffect {
+        self.kill_ring.reset_yank_pointer();
+        if let Some(text) = self.kill_ring.current().map(str::to_owned) {
+            let range = self.selection().unwrap_or(self.cursor..self.cursor);
+            let start = range.start;
+            let out = doc.replace_range(range, &text, self.cursor);
+            self.cursor = out.new_cursor;
+            self.clear_selection();
+            self.last_yank_range = Some(start..out.new_cursor);
+        }
+        CommandEffect::Handled
+    }
+
+    fn execute_yank_pop(&mut self, doc: &mut DocumentBuffer) -> CommandEffect {
+        let Some(prev_range) = self.last_yank_range.clone() else {
+            return CommandEffect::AppAction(EditorCommand::BrowseKillRing);
+        };
+        if let Some(text) = self.kill_ring.rotate_pop().map(str::to_owned) {
+            let start = prev_range.start;
+            let out = doc.replace_range(prev_range, &text, self.cursor);
+            self.cursor = out.new_cursor;
+            self.last_yank_range = Some(start..out.new_cursor);
+        }
+        CommandEffect::Handled
     }
 
     /// Promotes entry `index` from the kill ring to the front and yanks it at the cursor.

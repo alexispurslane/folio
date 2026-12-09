@@ -1,7 +1,7 @@
 use folio_typo::{
     AlignmentMode, ArticleFont, FontLibrary, ParagraphLayoutEngine, TypographyConfig,
 };
-use folio_ui::{FontPreviewKey, PaperTheme, render_font_preview_rgba};
+use folio_ui::{FontPreviewKey, FontPreviewViewport, PaperTheme, render_font_preview_rgba};
 
 #[test]
 fn font_preview_renders_distinct_non_blank_specimens_across_fonts_themes_and_alignment() {
@@ -16,15 +16,14 @@ fn font_preview_renders_distinct_non_blank_specimens_across_fonts_themes_and_ali
         ..TypographyConfig::default()
     };
 
+    let viewport = FontPreviewViewport {
+        width_logical: 500,
+        height_logical: 128,
+        scale_factor: 2.0,
+    };
     let key_quattro = FontPreviewKey::from_state(&base_typo, PaperTheme::PaperLight, 500, 128, 2.0);
-    let img_quattro = render_font_preview_rgba(
-        &mut layout,
-        &base_typo,
-        PaperTheme::PaperLight,
-        500,
-        128,
-        2.0,
-    );
+    let img_quattro =
+        render_font_preview_rgba(&mut layout, &base_typo, PaperTheme::PaperLight, viewport);
     assert_eq!(img_quattro.width, 1000);
     assert_eq!(img_quattro.height, 256);
     assert_eq!(img_quattro.rgba.len(), 1000 * 256 * 4);
@@ -55,21 +54,14 @@ fn font_preview_renders_distinct_non_blank_specimens_across_fonts_themes_and_ali
     };
     let key_stix = FontPreviewKey::from_state(&stix_typo, PaperTheme::PaperLight, 500, 128, 2.0);
     assert_ne!(key_quattro, key_stix);
-    let img_stix = render_font_preview_rgba(
-        &mut layout,
-        &stix_typo,
-        PaperTheme::PaperLight,
-        500,
-        128,
-        2.0,
-    );
+    let img_stix =
+        render_font_preview_rgba(&mut layout, &stix_typo, PaperTheme::PaperLight, viewport);
     assert_ne!(img_quattro.rgba, img_stix.rgba);
 
     // Switching theme to DarkInk must change background and ink colors.
     let key_dark = FontPreviewKey::from_state(&base_typo, PaperTheme::DarkInk, 500, 128, 2.0);
     assert_ne!(key_quattro, key_dark);
-    let img_dark =
-        render_font_preview_rgba(&mut layout, &base_typo, PaperTheme::DarkInk, 500, 128, 2.0);
+    let img_dark = render_font_preview_rgba(&mut layout, &base_typo, PaperTheme::DarkInk, viewport);
     assert_ne!(img_quattro.rgba, img_dark.rgba);
     // Top-left corner pixel matches DarkInk paper color.
     let dark_bg = PaperTheme::DarkInk.palette().paper;
@@ -103,8 +95,16 @@ fn font_preview_keeps_bottom_margin_unclipped_across_all_bundled_fonts_and_leadi
                 line_height_mult: leading,
                 ..TypographyConfig::default()
             };
-            let rendered =
-                render_font_preview_rgba(&mut layout, &typo, PaperTheme::DarkInk, 506, 142, 2.0);
+            let rendered = render_font_preview_rgba(
+                &mut layout,
+                &typo,
+                PaperTheme::DarkInk,
+                FontPreviewViewport {
+                    width_logical: 506,
+                    height_logical: 142,
+                    scale_factor: 2.0,
+                },
+            );
             let bg = PaperTheme::DarkInk.palette().paper;
             let bg_r = (bg[0] * 255.0).round() as u8;
             let bg_g = (bg[1] * 255.0).round() as u8;

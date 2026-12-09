@@ -69,3 +69,19 @@ opt-level = 2
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+[workspace.lints.rust]
+warnings = "deny"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+cognitive_complexity = "deny"
+too_many_lines = "deny"
+too_many_arguments = "deny"
+excessive_nesting = "deny"
+struct_excessive_bools = "deny"
+fn_params_excessive_bools = "deny"
+type_complexity = "deny"
+large_enum_variant = "deny"
+large_futures = "deny"
+large_stack_arrays = "deny"

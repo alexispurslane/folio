@@ -1,0 +1,726 @@
+//! Root `FolioApp::view`, custom window chrome, titlebar, tab pills, File menu, and status HUD.
+
+use super::widgets::{
+    chrome_toggle_style, elevated_popover_style, flat_surface, hairline_h, hairline_v,
+    icon_chrome_btn, menu_row_style, pill_toggle_style, rgba, subtle_v_sep, truncate,
+};
+use super::{FileMenuSubmenu, FolioApp, Message};
+use crate::icons;
+use crate::workspace::{DropZone, PaneId};
+use folio_core::{KeyPrefix, KeymapMode};
+use iced::widget::{
+    Id, button, column, container, mouse_area, opaque, pin, row, space, stack, text,
+};
+use iced::{Alignment, Background, Border, Color, Element, Length, Padding, mouse, window};
+
+impl FolioApp {
+    pub fn view(&self) -> Element<'_, Message> {
+        let palette = self.theme.palette();
+
+        let workspace_view = self.view_pane_node(&self.workspace.root);
+        let center_col = column![
+            self.view_center_titlebar(),
+            hairline_h(palette.border),
+            container(workspace_view)
+                .id(Id::new("workspace-root"))
+                .width(Length::Fill)
+                .height(Length::Fill),
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+        let mut main_row = row![].height(Length::Fill).width(Length::Fill);
+
+        if self.chrome.outline_open {
+            main_row = main_row
+                .push(self.view_outline_sidebar())
+                .push(hairline_v(palette.border));
+        }
+
+        main_row = main_row.push(center_col);
+
+        if self.chrome.right_panel_open {
+            main_row = main_row
+                .push(hairline_v(palette.border))
+                .push(self.view_right_inspector(self.chrome.right_drawer_tab));
+        }
+
+        let root_col = column![main_row, hairline_h(palette.border), self.view_status_hud()];
+
+        let base: Element<'_, Message> = container(root_col)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(move |_| flat_surface(palette.paper))
+            .into();
+
+        let mut layers = stack![base];
+
+        if !self.chrome.window_maximized {
+            layers = layers.push(self.view_window_resize_handles());
+        }
+
+        if self.chrome.file_menu_open() {
+            layers = layers.push(self.view_file_menu());
+        }
+
+        if self.chrome.settings_open() {
+            layers = layers.push(self.view_settings_popover());
+        }
+
+        if let Some(ref ed) = self.editing_citation {
+            layers = layers.push(self.view_citation_editor_modal(ed));
+        }
+
+        if let Some(ref picker) = self.kill_ring_picker {
+            layers = layers.push(self.view_kill_ring_picker(picker));
+        }
+
+        layers.into()
+    }
+
+    fn view_window_resize_handles(&self) -> Element<'_, Message> {
+        let edge_bar = |dir: window::Direction,
+                        w: Length,
+                        h: Length,
+                        cursor: mouse::Interaction|
+         -> Element<'_, Message> {
+            mouse_area(space::horizontal().width(w).height(h))
+                .interaction(cursor)
+                .on_press(Message::WindowDragResize(dir))
+                .into()
+        };
+
+        let top_row = row![
+            edge_bar(
+                window::Direction::NorthWest,
+                Length::Fixed(8.0),
+                Length::Fixed(3.0),
+                mouse::Interaction::ResizingDiagonallyDown,
+            ),
+            edge_bar(
+                window::Direction::North,
+                Length::Fill,
+                Length::Fixed(3.0),
+                mouse::Interaction::ResizingVertically,
+            ),
+            edge_bar(
+                window::Direction::NorthEast,
+                Length::Fixed(8.0),
+                Length::Fixed(3.0),
+                mouse::Interaction::ResizingDiagonallyUp,
+            ),
+        ]
+        .width(Length::Fill);
+
+        let bottom_row = row![
+            edge_bar(
+                window::Direction::SouthWest,
+                Length::Fixed(8.0),
+                Length::Fixed(5.0),
+                mouse::Interaction::ResizingDiagonallyUp,
+            ),
+            edge_bar(
+                window::Direction::South,
+                Length::Fill,
+                Length::Fixed(5.0),
+                mouse::Interaction::ResizingVertically,
+            ),
+            edge_bar(
+                window::Direction::SouthEast,
+                Length::Fixed(8.0),
+                Length::Fixed(5.0),
+                mouse::Interaction::ResizingDiagonallyDown,
+            ),
+        ]
+        .width(Length::Fill);
+
+        let left_strip = edge_bar(
+            window::Direction::West,
+            Length::Fixed(4.0),
+            Length::Fill,
+            mouse::Interaction::ResizingHorizontally,
+        );
+        let right_strip = edge_bar(
+            window::Direction::East,
+            Length::Fixed(4.0),
+            Length::Fill,
+            mouse::Interaction::ResizingHorizontally,
+        );
+
+        stack![
+            container(top_row)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_top(Length::Fill),
+            container(bottom_row)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_bottom(Length::Fill),
+            container(left_strip)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding(Padding {
+                    top: 3.0,
+                    right: 0.0,
+                    bottom: 5.0,
+                    left: 0.0,
+                })
+                .align_left(Length::Fill),
+            container(right_strip)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding(Padding {
+                    top: 3.0,
+                    right: 0.0,
+                    bottom: 5.0,
+                    left: 0.0,
+                })
+                .align_right(Length::Fill),
+        ]
+        .into()
+    }
+
+    pub(super) fn view_titlebar_drag_spacer(&self) -> Element<'_, Message> {
+        mouse_area(space::horizontal().width(Length::Fill).height(Length::Fill))
+            .on_press(Message::TitlebarDrag)
+            .on_double_click(Message::WindowToggleMaximize)
+            .on_right_press(Message::WindowSystemMenu)
+            .into()
+    }
+
+    pub(super) fn view_window_controls(&self) -> Element<'_, Message> {
+        let p = self.theme.palette();
+        let max_icon = if self.chrome.window_maximized {
+            icons::WIN_RESTORE_SVG
+        } else {
+            icons::WIN_MAXIMIZE_SVG
+        };
+        let min_btn = icon_chrome_btn(
+            icons::WIN_MINIMIZE_SVG,
+            14.0,
+            false,
+            Message::WindowMinimize,
+            p,
+        );
+        let max_btn = icon_chrome_btn(max_icon, 13.5, false, Message::WindowToggleMaximize, p);
+        let close_btn = button(icons::icon_svg(icons::CLOSE_SVG, 14.0, rgba(p.muted_ink)))
+            .padding([6, 7])
+            .style(move |_, status| {
+                let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                button::Style {
+                    background: if hovered {
+                        Some(Background::Color(Color::from_rgba(
+                            p.spell_error[0],
+                            p.spell_error[1],
+                            p.spell_error[2],
+                            0.18,
+                        )))
+                    } else {
+                        None
+                    },
+                    text_color: rgba(if hovered { p.spell_error } else { p.muted_ink }),
+                    border: Border {
+                        radius: 6.0.into(),
+                        ..Border::default()
+                    },
+                    ..button::Style::default()
+                }
+            })
+            .on_press(Message::WindowClose);
+
+        row![min_btn, max_btn, close_btn]
+            .spacing(2)
+            .align_y(Alignment::Center)
+            .into()
+    }
+
+    fn view_center_titlebar(&self) -> Element<'_, Message> {
+        let p = self.theme.palette();
+        let is_dragging = self.dragging_tab.is_some();
+        let file_menu_open = self.chrome.file_menu_open();
+
+        let mut bar = row![].spacing(6).align_y(Alignment::Center);
+
+        if !self.chrome.outline_open {
+            bar = bar.push(icon_chrome_btn(
+                icons::PANEL_LEFT_SVG,
+                16.0,
+                false,
+                Message::ToggleOutline,
+                p,
+            ));
+        }
+
+        let file_fg = rgba(if file_menu_open { p.accent } else { p.ink });
+        let file_btn = button(
+            row![
+                text("File").size(12.5).color(file_fg),
+                icons::icon_svg(icons::CHEVRON_DOWN_SVG, 12.0, file_fg),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center),
+        )
+        .padding([5, 9])
+        .style(move |_, status| chrome_toggle_style(file_menu_open, status, p))
+        .on_press(Message::ToggleFileMenu);
+        bar = bar.push(file_btn);
+
+        bar = bar.push(subtle_v_sep(p.border));
+
+        if let Some((pane_id, tabs, active_tab)) = self.workspace.single_pane_leaf() {
+            let is_focused = self.workspace.focused_pane == pane_id;
+            bar = bar.push(self.view_tab_pills(pane_id, tabs, active_tab, is_focused));
+
+            let tail_slot = DropZone::TabSlot(tabs.len());
+            let tail_area: Element<'_, Message> = if is_dragging {
+                mouse_area(space::horizontal().width(Length::Fill).height(Length::Fill))
+                    .on_enter(Message::TabHoverDrop(Some((pane_id, tail_slot))))
+                    .on_release(Message::TabDropOn(pane_id, tail_slot))
+                    .into()
+            } else {
+                self.view_titlebar_drag_spacer()
+            };
+            bar = bar.push(tail_area);
+        } else {
+            let active_title = self
+                .active_document()
+                .map(|d| d.title.as_str())
+                .unwrap_or("Folio");
+            bar = bar
+                .push(text(active_title).size(12.0).color(rgba(p.muted_ink)))
+                .push(self.view_titlebar_drag_spacer());
+        }
+
+        bar = bar.push(icon_chrome_btn(
+            icons::SETTINGS_SVG,
+            16.0,
+            self.chrome.settings_open(),
+            Message::ToggleSettings,
+            p,
+        ));
+
+        if !self.chrome.right_panel_open {
+            bar = bar
+                .push(icon_chrome_btn(
+                    icons::PANEL_RIGHT_SVG,
+                    16.0,
+                    false,
+                    Message::ToggleRightPanel,
+                    p,
+                ))
+                .push(subtle_v_sep(p.border))
+                .push(self.view_window_controls());
+        }
+
+        container(bar)
+            .height(Length::Fixed(40.0))
+            .padding(Padding {
+                top: 0.0,
+                right: 10.0,
+                bottom: 0.0,
+                left: 10.0,
+            })
+            .width(Length::Fill)
+            .align_y(Alignment::Center)
+            .style(move |_| flat_surface(p.chrome_bg))
+            .into()
+    }
+
+    pub(super) fn view_tab_pills<'a>(
+        &'a self,
+        pane_id: PaneId,
+        tabs: &'a [crate::workspace::TabEntry],
+        active_tab: usize,
+        is_focused: bool,
+    ) -> Element<'a, Message> {
+        let p = self.theme.palette();
+        let is_dragging = self.dragging_tab.is_some();
+        let mut tab_row = row![].spacing(4).align_y(Alignment::Center);
+
+        for (idx, entry) in tabs.iter().enumerate() {
+            let is_active = idx == active_tab;
+            let is_drop_hovered = self.hovered_drop == Some((pane_id, DropZone::TabSlot(idx)));
+            let label = if entry.dirty {
+                format!("{} ·", entry.title)
+            } else {
+                entry.title.clone()
+            };
+
+            let close_icon = icons::icon_svg(icons::CLOSE_SVG, 11.0, rgba(p.muted_ink));
+            let pill_content = row![
+                text(label)
+                    .size(12.0)
+                    .color(rgba(if is_active { p.ink } else { p.muted_ink })),
+                button(close_icon)
+                    .padding([2, 3])
+                    .style(move |_, status| menu_row_style(status, p))
+                    .on_press(Message::CloseTab(pane_id, idx)),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center);
+
+            let pill = container(pill_content).padding([4, 9]).style(move |_| {
+                let bg = if is_drop_hovered {
+                    rgba(p.selection)
+                } else if is_active {
+                    rgba(p.paper)
+                } else {
+                    Color::TRANSPARENT
+                };
+                let (border_col, border_w) = if is_drop_hovered {
+                    (rgba(p.accent), 1.5)
+                } else if is_active && is_focused {
+                    (rgba(p.border), 1.0)
+                } else {
+                    (Color::TRANSPARENT, 0.0)
+                };
+                container::Style {
+                    background: Some(Background::Color(bg)),
+                    border: Border {
+                        color: border_col,
+                        width: border_w,
+                        radius: 6.0.into(),
+                    },
+                    text_color: Some(rgba(if is_active { p.ink } else { p.muted_ink })),
+                    ..container::Style::default()
+                }
+            });
+
+            let area = if is_dragging {
+                mouse_area(pill)
+                    .on_enter(Message::TabHoverDrop(Some((
+                        pane_id,
+                        DropZone::TabSlot(idx),
+                    ))))
+                    .on_exit(Message::TabHoverDrop(None))
+                    .on_release(Message::TabDropOn(pane_id, DropZone::TabSlot(idx)))
+            } else {
+                mouse_area(pill).on_press(Message::TabDragStart(pane_id, idx, entry.title.clone()))
+            };
+            tab_row = tab_row.push(area);
+        }
+
+        tab_row = tab_row.push(icon_chrome_btn(
+            icons::PLUS_SVG,
+            14.0,
+            false,
+            Message::NewTabInPane(pane_id),
+            p,
+        ));
+        tab_row.into()
+    }
+
+    fn view_file_menu(&self) -> Element<'_, Message> {
+        let p = self.theme.palette();
+        let is_emacs = self.keymap_mode == KeymapMode::Emacs;
+        let focused_pane = self.workspace.focused_pane;
+        let menu_x = if self.chrome.outline_open {
+            255.0
+        } else {
+            44.0
+        };
+        let menu_y = 44.0;
+        let menu_w = 236.0;
+
+        let file_row = |icon_bytes: &'static [u8],
+                        label: &'static str,
+                        shortcut: &'static str,
+                        active: bool,
+                        has_sub: bool,
+                        msg: Message|
+         -> Element<'_, Message> {
+            let fg = rgba(if active { p.accent } else { p.ink });
+            let ic_col = rgba(if active { p.accent } else { p.muted_ink });
+            let mut inner = row![
+                icons::icon_svg(icon_bytes, 14.0, ic_col),
+                text(label).size(12.0).color(fg),
+                space::horizontal(),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+            if has_sub {
+                inner = inner.push(icons::icon_svg(icons::CHEVRON_RIGHT_SVG, 13.0, ic_col));
+            } else if !shortcut.is_empty() {
+                inner = inner.push(text(shortcut).size(10.5).color(rgba(p.muted_ink)));
+            }
+            button(inner)
+                .width(Length::Fill)
+                .padding([6, 10])
+                .style(move |_, status| {
+                    if active {
+                        pill_toggle_style(true, status, p)
+                    } else {
+                        menu_row_style(status, p)
+                    }
+                })
+                .on_press(msg)
+                .into()
+        };
+
+        let primary_col = column![
+            file_row(
+                icons::FILE_PLUS_SVG,
+                "New Tab",
+                if is_emacs { "" } else { "Ctrl+T" },
+                false,
+                false,
+                Message::NewTabInPane(focused_pane),
+            ),
+            file_row(
+                icons::FOLDER_OPEN_SVG,
+                "Open…",
+                if is_emacs { "C-x C-f" } else { "Ctrl+O" },
+                false,
+                false,
+                Message::OpenFileDialog,
+            ),
+            file_row(
+                icons::CLOCK_SVG,
+                "Open Recent",
+                "",
+                self.chrome.file_menu_sub == FileMenuSubmenu::Recent,
+                true,
+                Message::SetFileMenuSubmenu(FileMenuSubmenu::Recent),
+            ),
+            hairline_h(p.border),
+            file_row(
+                icons::SAVE_SVG,
+                "Save",
+                if is_emacs { "C-x C-s" } else { "Ctrl+S" },
+                false,
+                false,
+                Message::SaveActiveDocument,
+            ),
+            file_row(
+                icons::SAVE_ALL_SVG,
+                "Save As…",
+                if is_emacs { "C-x C-w" } else { "Ctrl+Shift+S" },
+                false,
+                false,
+                Message::SaveAsActiveDocument,
+            ),
+            hairline_h(p.border),
+            file_row(
+                icons::EXPORT_SVG,
+                "Export As",
+                "",
+                self.chrome.file_menu_sub == FileMenuSubmenu::Export,
+                true,
+                Message::SetFileMenuSubmenu(FileMenuSubmenu::Export),
+            ),
+        ]
+        .spacing(2);
+
+        let primary_card = opaque(
+            container(primary_col)
+                .width(Length::Fixed(menu_w))
+                .padding(6)
+                .style(move |_| elevated_popover_style(p)),
+        );
+
+        let backdrop = mouse_area(
+            container(space::horizontal())
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .on_press(Message::CloseFileMenu);
+
+        let menu_cluster: Element<'_, Message> = match self.chrome.file_menu_sub {
+            FileMenuSubmenu::None => primary_card,
+            FileMenuSubmenu::Recent => self.view_file_menu_recent_submenu(primary_card),
+            FileMenuSubmenu::Export => self.view_file_menu_export_submenu(primary_card),
+        };
+
+        stack![backdrop, pin(menu_cluster).x(menu_x).y(menu_y)].into()
+    }
+
+    fn view_file_menu_recent_submenu<'a>(
+        &'a self,
+        primary_card: Element<'a, Message>,
+    ) -> Element<'a, Message> {
+        let p = self.theme.palette();
+        let mut sub_col = column![].spacing(2);
+        if self.recent_files.is_empty() {
+            sub_col = sub_col.push(
+                container(
+                    text("No recent files yet")
+                        .size(11.5)
+                        .color(rgba(p.muted_ink)),
+                )
+                .padding([8, 10]),
+            );
+        } else {
+            for path in &self.recent_files {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("Document")
+                    .to_owned();
+                let parent = path
+                    .parent()
+                    .and_then(|dir| dir.to_str())
+                    .map(|s| truncate(s, 36))
+                    .unwrap_or_default();
+                let item = button(
+                    column![
+                        text(truncate(&name, 30)).size(12.0).color(rgba(p.ink)),
+                        text(parent).size(10.0).color(rgba(p.muted_ink)),
+                    ]
+                    .spacing(1),
+                )
+                .width(Length::Fill)
+                .padding([5, 10])
+                .style(move |_, status| menu_row_style(status, p))
+                .on_press(Message::OpenRecentFile(path.clone()));
+                sub_col = sub_col.push(item);
+            }
+            sub_col = sub_col.push(hairline_h(p.border)).push(
+                button(
+                    row![
+                        icons::icon_svg(icons::TRASH_SVG, 13.0, rgba(p.muted_ink)),
+                        text("Clear Recent").size(11.5).color(rgba(p.muted_ink)),
+                    ]
+                    .spacing(7)
+                    .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .padding([6, 10])
+                .style(move |_, status| menu_row_style(status, p))
+                .on_press(Message::ClearRecentFiles),
+            );
+        }
+        let sub_card = opaque(
+            container(sub_col)
+                .width(Length::Fixed(256.0))
+                .padding(6)
+                .style(move |_| elevated_popover_style(p)),
+        );
+        row![
+            primary_card,
+            container(sub_card).padding(Padding {
+                top: 56.0,
+                right: 0.0,
+                bottom: 0.0,
+                left: 0.0,
+            }),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Start)
+        .into()
+    }
+
+    fn view_file_menu_export_submenu<'a>(
+        &'a self,
+        primary_card: Element<'a, Message>,
+    ) -> Element<'a, Message> {
+        let p = self.theme.palette();
+        let export_row = |label: &'static str, ext: &'static str, msg: Message| {
+            button(
+                row![
+                    icons::icon_svg(icons::FILE_TEXT_SVG, 13.5, rgba(p.muted_ink)),
+                    text(label).size(12.0).color(rgba(p.ink)),
+                    space::horizontal(),
+                    text(ext).size(10.5).color(rgba(p.muted_ink)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([6, 10])
+            .style(move |_, status| menu_row_style(status, p))
+            .on_press(msg)
+        };
+        let sub_col = column![
+            export_row("Markdown", ".md", Message::ExportMarkdown),
+            export_row("BibTeX", ".bib", Message::ExportBibtex),
+            export_row("CSL-JSON", ".json", Message::ExportCslJson),
+            export_row("Hayagriva YAML", ".yaml", Message::ExportHayagrivaYaml),
+            export_row("HTML Essay", ".html", Message::ExportHtml),
+        ]
+        .spacing(2);
+        let sub_card = opaque(
+            container(sub_col)
+                .width(Length::Fixed(214.0))
+                .padding(6)
+                .style(move |_| elevated_popover_style(p)),
+        );
+        row![
+            primary_card,
+            container(sub_card).padding(Padding {
+                top: 158.0,
+                right: 0.0,
+                bottom: 0.0,
+                left: 0.0,
+            }),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Start)
+        .into()
+    }
+
+    fn view_status_hud(&self) -> Element<'_, Message> {
+        let p = self.theme.palette();
+        let (words, paragraphs) = self
+            .active_document()
+            .map_or((0, 0), |d| (d.word_count, d.paragraph_count));
+        let percent = self
+            .active_tab_model()
+            .and_then(|arc| arc.lock().ok().map(|t| t.progress_percent()))
+            .unwrap_or(0);
+        let pages = if words == 0 { 0 } else { words.div_ceil(250) };
+        let read_mins = if words == 0 { 0 } else { words.div_ceil(230) };
+        let today = self.words_typed_today;
+
+        let word_label = if words == 1 { "word" } else { "words" };
+        let para_label = if paragraphs == 1 {
+            "paragraph"
+        } else {
+            "paragraphs"
+        };
+        let page_label = if pages == 1 { "page" } else { "pages" };
+
+        let metrics = format!(
+            "{percent}%  ·  {words} {word_label}  ·  {paragraphs} {para_label}  ·  {pages} {page_label}  ·  {read_mins} min read  ·  {today} typed today"
+        );
+
+        let (transient, is_accent) = if let Some(ref q) = self.active_isearch {
+            (format!("I-search: {q}"), true)
+        } else if let Some(prefix) = self.active_prefix {
+            (
+                match prefix {
+                    KeyPrefix::CtrlX => "C-x-".into(),
+                    KeyPrefix::CtrlC => "C-c-".into(),
+                },
+                true,
+            )
+        } else if let Some(ref drag) = self.dragging_tab {
+            (
+                format!("Drop '{}' on a tab bar or pane edge", drag.title),
+                true,
+            )
+        } else {
+            (self.status_toast.clone(), false)
+        };
+
+        let mut hud = row![
+            text(metrics).size(11.5).color(rgba(p.muted_ink)),
+            space::horizontal(),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        if !transient.is_empty() {
+            hud = hud.push(text(transient).size(11.5).color(rgba(if is_accent {
+                p.accent
+            } else {
+                p.muted_ink
+            })));
+        }
+
+        container(hud)
+            .padding([5, 16])
+            .width(Length::Fill)
+            .style(move |_| flat_surface(p.chrome_bg))
+            .into()
+    }
+}

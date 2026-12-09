@@ -1,0 +1,792 @@
+//! Prose block rendering (cached static fast path and live cursor/selection overlay path),
+//! inline code pills, and pixel-accurate range highlights.
+
+use crate::theme::ThemePalette;
+use folio_core::{BlockData, CitationToken, DisplayProjection, project_block_data};
+use folio_spell::SpellSpan;
+use folio_typo::{
+    BlockCacheKey, BlockCacheLookup, FullBlockPayload, GlyphAtlas, MathLayoutEngine,
+    PositionedLine, PositionedParagraph, RasterMode, Rect, TypographyConfig,
+};
+use std::ops::Range;
+use std::sync::Arc;
+
+use super::decorations::{
+    CachedQuadShift, GlyphDrawStyle, QuadSink, SpellUnderlineParams, WordGhostParams,
+    append_shifted_cached_quads, choose_glyph_color, emit_active_word_ghost, emit_spell_underlines,
+    hash_spell_spans, intersect_docpos_to_display, sentence_range_around,
+};
+use super::{
+    BlockQuadStyleKey, CachedBlockQuads, FocusDimmingMode, FrameContext, LocalCitationRect,
+    VisibleCitationRect,
+};
+
+/// Per-block metadata passed into prose rendering.
+pub(super) struct ProseBlockSpec<'a> {
+    pub(super) data: &'a BlockData,
+    pub(super) generation: u64,
+    pub(super) effective_labels_epoch: u64,
+    pub(super) block_idx: usize,
+    pub(super) cursor_in_block: Option<usize>,
+    pub(super) origin: (f32, f32),
+    pub(super) is_dimmed: bool,
+    pub(super) is_selected: bool,
+    pub(super) typo: &'a TypographyConfig,
+}
+
+struct LiveLineHighlights<'a> {
+    active_sentence_disp: &'a Option<Range<usize>>,
+    sel_disp: &'a Option<Range<usize>>,
+    search_disp: &'a Option<Range<usize>>,
+    spell_focus_disp: &'a Option<Range<usize>>,
+    sel_covers_whole_empty: bool,
+}
+
+struct StaticEmitParams<'a> {
+    proj: &'a DisplayProjection,
+    laid: &'a PositionedParagraph,
+    local_origin_x: f32,
+    is_dimmed_block: bool,
+    is_selected_block: bool,
+    spell_spans: &'a [SpellSpan],
+    palette: &'a ThemePalette,
+    typo: &'a TypographyConfig,
+    scale: f32,
+    raster_mode: RasterMode,
+    math_engine: Option<&'a MathLayoutEngine>,
+}
+
+struct InlineBoxStyle<'a> {
+    origin: (f32, f32),
+    is_dimmed: bool,
+    font_size_px: f32,
+    scale: f32,
+    raster_mode: RasterMode,
+    palette: &'a ThemePalette,
+}
+
+pub(super) fn render_prose_block<F>(ctx: &mut FrameContext<'_, F>, spec: &ProseBlockSpec<'_>) -> f32
+where
+    F: Fn(&[CitationToken]) -> Option<String>,
+{
+    let cache_key = BlockCacheKey::new(spec.generation, spec.effective_labels_epoch, spec.typo);
+    let has_selection_overlap = ctx
+        .selection
+        .as_ref()
+        .is_some_and(|r| r.start.block <= spec.block_idx && spec.block_idx <= r.end.block);
+    let has_search_overlap = ctx
+        .search_match
+        .as_ref()
+        .is_some_and(|r| r.start.block <= spec.block_idx && spec.block_idx <= r.end.block);
+    let focused_spell_range = ctx
+        .params
+        .spell
+        .focused_issue
+        .as_ref()
+        .and_then(|(b, r)| (*b == spec.block_idx).then_some(r.clone()));
+    let spell_spans: Option<Arc<[SpellSpan]>> = if ctx.params.spell.enabled {
+        ctx.params
+            .spell
+            .cache
+            .as_ref()
+            .and_then(|c| c.block_spans(spec.generation, ctx.params.spell.dict_epoch))
+    } else {
+        None
+    };
+    let spell_slice: &[SpellSpan] = spell_spans.as_deref().unwrap_or(&[]);
+
+    if spec.cursor_in_block.is_none()
+        && !has_selection_overlap
+        && !has_search_overlap
+        && focused_spell_range.is_none()
+    {
+        return render_cached_static_prose(ctx, spec, cache_key, spell_slice);
+    }
+
+    render_live_prose(
+        ctx,
+        spec,
+        cache_key,
+        spell_slice,
+        focused_spell_range.as_ref(),
+    )
+}
+
+fn render_cached_static_prose<F>(
+    ctx: &mut FrameContext<'_, F>,
+    spec: &ProseBlockSpec<'_>,
+    cache_key: BlockCacheKey,
+    spell_slice: &[SpellSpan],
+) -> f32
+where
+    F: Fn(&[CitationToken]) -> Option<String>,
+{
+    let ox_phys = spec.origin.0 * ctx.scale;
+    let ox_floor = ox_phys.floor();
+    let ox_frac = ox_phys - ox_floor;
+    let oy_round = (spec.origin.1 * ctx.scale).round();
+    let mut style_key = BlockQuadStyleKey {
+        theme: ctx.params.theme,
+        scale_bits: ctx.scale.to_bits(),
+        raster_mode: ctx.params.raster_mode,
+        atlas_epoch: ctx.atlas.epoch(),
+        is_dimmed_block: spec.is_dimmed,
+        is_selected_block: spec.is_selected,
+        origin_x_frac_bits: ox_frac.to_bits(),
+        has_math_engine: ctx.math_engine.is_some(),
+        spell_state_hash: hash_spell_spans(spell_slice),
+    };
+
+    let (laid, full) = match ctx.block_cache.lookup(cache_key, style_key) {
+        BlockCacheLookup::Full { layout, full, .. } => (layout, full),
+        other => {
+            let (projection, layout) = match other {
+                BlockCacheLookup::Shaped { projection, layout } => (projection, layout),
+                _ => {
+                    let projection =
+                        Arc::new(project_block_data(spec.data, None, &ctx.resolve_citation));
+                    let layout = ctx
+                        .layout_engine
+                        .layout_projection_cached(&projection, spec.typo);
+                    (projection, layout)
+                }
+            };
+            let static_params = StaticEmitParams {
+                proj: &projection,
+                laid: &layout,
+                local_origin_x: ox_frac / ctx.scale,
+                is_dimmed_block: spec.is_dimmed,
+                is_selected_block: spec.is_selected,
+                spell_spans: spell_slice,
+                palette: &ctx.palette,
+                typo: spec.typo,
+                scale: ctx.scale,
+                raster_mode: ctx.params.raster_mode,
+                math_engine: ctx.math_engine,
+            };
+            let (final_epoch, built) = emit_static_block_quads(&static_params, ctx.atlas);
+            style_key.atlas_epoch = final_epoch;
+            ctx.block_cache.promote_full(
+                cache_key,
+                FullBlockPayload {
+                    style_key,
+                    projection,
+                    layout: Arc::clone(&layout),
+                    full: Arc::clone(&built),
+                },
+            );
+            (layout, built)
+        }
+    };
+
+    append_shifted_cached_quads(
+        &full,
+        CachedQuadShift {
+            shift_x_phys: ox_floor,
+            shift_y_phys: oy_round,
+            origin_x_logical: spec.origin.0,
+            origin_y_logical: spec.origin.1,
+            block_idx: spec.block_idx,
+        },
+        &mut ctx.sink,
+        &mut ctx.citation_rects,
+    );
+    laid.total_height
+}
+
+fn render_live_prose<F>(
+    ctx: &mut FrameContext<'_, F>,
+    spec: &ProseBlockSpec<'_>,
+    cache_key: BlockCacheKey,
+    spell_slice: &[SpellSpan],
+    focused_spell_range: Option<&Range<usize>>,
+) -> f32
+where
+    F: Fn(&[CitationToken]) -> Option<String>,
+{
+    let (proj, laid) = resolve_live_layout(ctx, spec, cache_key);
+
+    let active_sentence_disp: Option<Range<usize>> = if ctx.params.focus_dimming
+        == FocusDimmingMode::Sentence
+        && let Some(raw_c) = spec.cursor_in_block
+    {
+        let disp_c = proj.raw_to_display(raw_c);
+        Some(sentence_range_around(&proj.display_text, disp_c))
+    } else {
+        None
+    };
+
+    let raw_len = spec.data.editable_len();
+    let sel_disp = ctx
+        .selection
+        .as_ref()
+        .and_then(|r| intersect_docpos_to_display(r, spec.block_idx, raw_len, &proj));
+    let search_disp = ctx
+        .search_match
+        .as_ref()
+        .and_then(|r| intersect_docpos_to_display(r, spec.block_idx, raw_len, &proj));
+    let spell_focus_disp = focused_spell_range.map(|r| {
+        let s = proj.raw_to_display(r.start.min(raw_len));
+        let e = proj.raw_to_display(r.end.min(raw_len));
+        s..e
+    });
+    let sel_covers_whole_empty = ctx.selection.as_ref().is_some_and(|r| {
+        raw_len == 0 && r.start.block <= spec.block_idx && r.end.block > spec.block_idx
+    });
+
+    let highlights = LiveLineHighlights {
+        active_sentence_disp: &active_sentence_disp,
+        sel_disp: &sel_disp,
+        search_disp: &search_disp,
+        spell_focus_disp: &spell_focus_disp,
+        sel_covers_whole_empty,
+    };
+
+    for line in &laid.lines {
+        emit_live_prose_line(ctx, spec, line, &highlights);
+    }
+
+    collect_visible_citations(
+        &proj,
+        &laid,
+        spec.block_idx,
+        spec.origin,
+        &mut ctx.citation_rects,
+    );
+
+    if !spell_slice.is_empty() {
+        let spell_params = SpellUnderlineParams {
+            proj: &proj,
+            laid: &laid,
+            spans: spell_slice,
+            cursor_in_block: spec.cursor_in_block,
+            focused_range: focused_spell_range,
+            origin: spec.origin,
+            color: ctx.palette.spell_error,
+            scale: ctx.scale,
+        };
+        emit_spell_underlines(&spell_params, &mut ctx.sink);
+    }
+
+    if let Some(raw_c) = spec.cursor_in_block {
+        update_caret_and_ghost(ctx, spec, &proj, &laid, raw_c);
+    }
+
+    laid.total_height
+}
+
+fn resolve_live_layout<F>(
+    ctx: &mut FrameContext<'_, F>,
+    spec: &ProseBlockSpec<'_>,
+    cache_key: BlockCacheKey,
+) -> (Arc<DisplayProjection>, Arc<PositionedParagraph>)
+where
+    F: Fn(&[CitationToken]) -> Option<String>,
+{
+    if spec.cursor_in_block.is_none() {
+        if let Some(hit) = ctx.block_cache.lookup_shaped(cache_key) {
+            return hit;
+        }
+        let p = Arc::new(project_block_data(spec.data, None, &ctx.resolve_citation));
+        let l = ctx.layout_engine.layout_projection_cached(&p, spec.typo);
+        ctx.block_cache
+            .promote_shaped(cache_key, Arc::clone(&p), Arc::clone(&l));
+        (p, l)
+    } else {
+        let p = Arc::new(project_block_data(
+            spec.data,
+            spec.cursor_in_block,
+            &ctx.resolve_citation,
+        ));
+        let l = ctx.layout_engine.layout_projection_cached(&p, spec.typo);
+        (p, l)
+    }
+}
+
+fn emit_live_prose_line<F>(
+    ctx: &mut FrameContext<'_, F>,
+    spec: &ProseBlockSpec<'_>,
+    line: &PositionedLine,
+    highlights: &LiveLineHighlights<'_>,
+) where
+    F: Fn(&[CitationToken]) -> Option<String>,
+{
+    if let Some(sfr) = highlights.spell_focus_disp {
+        emit_range_highlight(
+            line,
+            sfr,
+            spec.origin,
+            (ctx.palette.spell_focus_bg, ctx.scale),
+            &mut ctx.sink,
+        );
+    }
+    if let Some(sr) = highlights.sel_disp {
+        emit_range_highlight(
+            line,
+            sr,
+            spec.origin,
+            (ctx.palette.selection, ctx.scale),
+            &mut ctx.sink,
+        );
+    } else if highlights.sel_covers_whole_empty {
+        ctx.sink.push_rect(
+            Rect {
+                x: spec.origin.0,
+                y: spec.origin.1 + line.y_top,
+                width: 10.0,
+                height: line.line_height,
+            },
+            ctx.palette.selection,
+            ctx.scale,
+        );
+    }
+    if let Some(mr) = highlights.search_disp {
+        emit_range_highlight(
+            line,
+            mr,
+            spec.origin,
+            (ctx.palette.search_match, ctx.scale),
+            &mut ctx.sink,
+        );
+    }
+
+    emit_inline_code_pills(
+        line,
+        spec.origin,
+        (ctx.palette.code_bg, ctx.scale),
+        &mut ctx.sink,
+    );
+
+    for g in &line.glyphs {
+        let dimmed_sentence = highlights.active_sentence_disp.as_ref().is_some_and(|sr| {
+            g.display_byte_range.end <= sr.start || g.display_byte_range.start >= sr.end
+        });
+        let in_sel = highlights.sel_disp.as_ref().is_some_and(|sr| {
+            g.display_byte_range.start < sr.end && g.display_byte_range.end > sr.start
+        });
+        let bg = if in_sel || spec.is_selected {
+            ctx.palette.selection
+        } else if g.style.is_code() {
+            ctx.palette.code_bg
+        } else {
+            ctx.palette.paper
+        };
+        let fg = choose_glyph_color(g.style, spec.is_dimmed || dimmed_sentence, &ctx.palette);
+        let draw_style = GlyphDrawStyle {
+            fg,
+            bg,
+            scale: ctx.scale,
+            raster_mode: ctx.params.raster_mode,
+        };
+        ctx.sink
+            .emit_positioned_glyph(g, spec.origin, draw_style, ctx.atlas);
+        emit_glyph_decorations(
+            g,
+            spec.origin,
+            line.baseline_y,
+            (fg, ctx.palette.accent, ctx.scale),
+            &mut ctx.sink,
+        );
+    }
+
+    let box_style = InlineBoxStyle {
+        origin: spec.origin,
+        is_dimmed: spec.is_dimmed,
+        font_size_px: spec.typo.font_size_px,
+        scale: ctx.scale,
+        raster_mode: ctx.params.raster_mode,
+        palette: &ctx.palette,
+    };
+    emit_inline_boxes(line, &box_style, ctx.math_engine, ctx.atlas, &mut ctx.sink);
+}
+
+fn update_caret_and_ghost<F>(
+    ctx: &mut FrameContext<'_, F>,
+    spec: &ProseBlockSpec<'_>,
+    proj: &DisplayProjection,
+    laid: &PositionedParagraph,
+    raw_c: usize,
+) where
+    F: Fn(&[CitationToken]) -> Option<String>,
+{
+    let disp_c = proj.raw_to_display(raw_c);
+    let local = laid.caret_rect_for_display_byte(disp_c);
+    ctx.caret_viewport_rect = Rect {
+        x: spec.origin.0 + local.x,
+        y: spec.origin.1 + local.y,
+        width: local.width,
+        height: local.height,
+    };
+
+    if let Some(ref ghost) = ctx.params.spell.active_ghost
+        && ghost.block == spec.block_idx
+        && ghost.word_raw_range.end == raw_c
+    {
+        let ghost_params = WordGhostParams {
+            ghost,
+            laid,
+            local_caret: local,
+            origin: spec.origin,
+            typo: spec.typo,
+            palette: &ctx.palette,
+            scale: ctx.scale,
+            raster_mode: ctx.params.raster_mode,
+        };
+        emit_active_word_ghost(&ghost_params, ctx.layout_engine, ctx.atlas, &mut ctx.sink);
+    }
+}
+
+/// Emits block-local GPU quads and inline citation rects for an inactive prose block, retrying
+/// once if `GlyphAtlas::clear()` fires mid-block so no `Full` cache entry ever holds mixed-epoch UVs.
+fn emit_static_block_quads(
+    params: &StaticEmitParams<'_>,
+    atlas: &mut GlyphAtlas,
+) -> (u64, Arc<CachedBlockQuads>) {
+    for _attempt in 0..2 {
+        let epoch_before = atlas.epoch();
+        let built = emit_static_block_quads_once(params, atlas);
+        if atlas.epoch() == epoch_before {
+            return (epoch_before, Arc::new(built));
+        }
+    }
+    let final_epoch = atlas.epoch();
+    let built = emit_static_block_quads_once(params, atlas);
+    (final_epoch, Arc::new(built))
+}
+
+fn emit_static_block_quads_once(
+    params: &StaticEmitParams<'_>,
+    atlas: &mut GlyphAtlas,
+) -> CachedBlockQuads {
+    let est_glyphs: usize = params.laid.lines.iter().map(|l| l.glyphs.len()).sum();
+    let mut sink = QuadSink::with_capacity(est_glyphs + 8);
+    let mut citation_rects = Vec::new();
+    let origin = (params.local_origin_x, 0.0);
+
+    for line in &params.laid.lines {
+        emit_inline_code_pills(
+            line,
+            origin,
+            (params.palette.code_bg, params.scale),
+            &mut sink,
+        );
+
+        for g in &line.glyphs {
+            let bg = if params.is_selected_block {
+                params.palette.selection
+            } else if g.style.is_code() {
+                params.palette.code_bg
+            } else {
+                params.palette.paper
+            };
+            let fg = choose_glyph_color(g.style, params.is_dimmed_block, params.palette);
+            let draw_style = GlyphDrawStyle {
+                fg,
+                bg,
+                scale: params.scale,
+                raster_mode: params.raster_mode,
+            };
+            sink.emit_positioned_glyph(g, origin, draw_style, atlas);
+            emit_glyph_decorations(
+                g,
+                origin,
+                line.baseline_y,
+                (fg, params.palette.accent, params.scale),
+                &mut sink,
+            );
+        }
+
+        let box_style = InlineBoxStyle {
+            origin,
+            is_dimmed: params.is_dimmed_block,
+            font_size_px: params.typo.font_size_px,
+            scale: params.scale,
+            raster_mode: params.raster_mode,
+            palette: params.palette,
+        };
+        emit_inline_boxes(line, &box_style, params.math_engine, atlas, &mut sink);
+    }
+
+    collect_local_citations(params.proj, params.laid, &mut citation_rects);
+
+    if !params.spell_spans.is_empty() {
+        let spell_params = SpellUnderlineParams {
+            proj: params.proj,
+            laid: params.laid,
+            spans: params.spell_spans,
+            cursor_in_block: None,
+            focused_range: None,
+            origin,
+            color: params.palette.spell_error,
+            scale: params.scale,
+        };
+        emit_spell_underlines(&spell_params, &mut sink);
+    }
+
+    CachedBlockQuads {
+        quads: sink.quads,
+        glyph_count: sink.glyph_count,
+        rect_count: sink.rect_count,
+        citation_rects,
+    }
+}
+
+fn emit_glyph_decorations(
+    g: &folio_typo::PositionedGlyph,
+    origin: (f32, f32),
+    baseline_y: f32,
+    colors_scale: ([f32; 4], [f32; 4], f32),
+    sink: &mut QuadSink,
+) {
+    let (fg, accent, scale) = colors_scale;
+    if g.style.is_strikethrough() {
+        sink.push_rect(
+            Rect {
+                x: origin.0 + g.x,
+                y: origin.1 + baseline_y - g.font_size * 0.28,
+                width: g.advance,
+                height: 1.2,
+            },
+            fg,
+            scale,
+        );
+    }
+    if g.style.is_link() {
+        sink.push_rect(
+            Rect {
+                x: origin.0 + g.x,
+                y: origin.1 + baseline_y + 2.5,
+                width: g.advance,
+                height: 1.0,
+            },
+            accent,
+            scale,
+        );
+    }
+}
+
+fn emit_inline_boxes(
+    line: &PositionedLine,
+    style: &InlineBoxStyle<'_>,
+    math_engine: Option<&MathLayoutEngine>,
+    atlas: &mut GlyphAtlas,
+    sink: &mut QuadSink,
+) {
+    let math_fg = if style.is_dimmed {
+        style.palette.dimmed_ink
+    } else {
+        style.palette.ink
+    };
+    let draw_style = GlyphDrawStyle {
+        fg: math_fg,
+        bg: style.palette.paper,
+        scale: style.scale,
+        raster_mode: style.raster_mode,
+    };
+
+    for ib in &line.inline_boxes {
+        match &ib.object {
+            folio_core::InlineObject::Math { tex } => {
+                let Some(math_eng) = math_engine else {
+                    continue;
+                };
+                let ml = math_eng.layout(tex, style.font_size_px, false);
+                sink.emit_math_layout(
+                    &ml,
+                    (style.origin.0 + ib.rect.x, style.origin.1 + ib.baseline_y),
+                    draw_style,
+                    atlas,
+                );
+            }
+            folio_core::InlineObject::Image { .. } => {
+                sink.push_rect(
+                    Rect {
+                        x: style.origin.0 + ib.rect.x,
+                        y: style.origin.1 + ib.rect.y,
+                        width: ib.rect.width,
+                        height: ib.rect.height,
+                    },
+                    style.palette.code_bg,
+                    style.scale,
+                );
+            }
+        }
+    }
+}
+
+fn line_range_x_bounds(line: &PositionedLine, display_range: &Range<usize>) -> Option<(f32, f32)> {
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    for g in &line.glyphs {
+        if g.display_byte_range.start < display_range.end
+            && g.display_byte_range.end > display_range.start
+        {
+            min_x = min_x.min(g.x);
+            max_x = max_x.max(g.x + g.advance);
+        }
+    }
+    (min_x.is_finite() && max_x > min_x).then_some((min_x, max_x))
+}
+
+fn collect_visible_citations(
+    proj: &DisplayProjection,
+    laid: &PositionedParagraph,
+    block_idx: usize,
+    origin: (f32, f32),
+    out: &mut Vec<VisibleCitationRect>,
+) {
+    for cspan in &proj.citations {
+        for line in &laid.lines {
+            let Some((min_x, max_x)) = line_range_x_bounds(line, &cspan.display_range) else {
+                continue;
+            };
+            out.push(VisibleCitationRect {
+                block_idx,
+                keys: cspan.keys.clone(),
+                x: origin.0 + min_x,
+                y: origin.1 + line.y_top,
+                width: (max_x - min_x).max(8.0),
+                height: line.line_height.max(16.0),
+            });
+        }
+    }
+}
+
+fn collect_local_citations(
+    proj: &DisplayProjection,
+    laid: &PositionedParagraph,
+    out: &mut Vec<LocalCitationRect>,
+) {
+    for cspan in &proj.citations {
+        for line in &laid.lines {
+            let Some((min_x, max_x)) = line_range_x_bounds(line, &cspan.display_range) else {
+                continue;
+            };
+            out.push(LocalCitationRect {
+                keys: cspan.keys.clone(),
+                x: min_x,
+                y: line.y_top,
+                width: (max_x - min_x).max(8.0),
+                height: line.line_height.max(16.0),
+            });
+        }
+    }
+}
+
+pub(super) fn emit_inline_code_pills(
+    line: &PositionedLine,
+    origin: (f32, f32),
+    color_scale: ([f32; 4], f32),
+    sink: &mut QuadSink,
+) {
+    let (color, scale) = color_scale;
+    let mut run_start: Option<f32> = None;
+    let mut run_end: f32 = 0.0;
+    let pad_x = 3.5_f32;
+    let pill_y = origin.1 + line.y_top + 3.0;
+    let pill_h = (line.line_height - 6.0).max(14.0);
+
+    for g in &line.glyphs {
+        if g.style.is_code() {
+            match run_start {
+                Some(_) if g.x - run_end <= 10.0 => {
+                    run_end = run_end.max(g.x + g.advance);
+                }
+                Some(s) => {
+                    sink.push_rect(
+                        Rect {
+                            x: origin.0 + s - pad_x,
+                            y: pill_y,
+                            width: (run_end - s) + pad_x * 2.0,
+                            height: pill_h,
+                        },
+                        color,
+                        scale,
+                    );
+                    run_start = Some(g.x);
+                    run_end = g.x + g.advance;
+                }
+                None => {
+                    run_start = Some(g.x);
+                    run_end = g.x + g.advance;
+                }
+            }
+        } else if let Some(s) = run_start.take() {
+            sink.push_rect(
+                Rect {
+                    x: origin.0 + s - pad_x,
+                    y: pill_y,
+                    width: (run_end - s) + pad_x * 2.0,
+                    height: pill_h,
+                },
+                color,
+                scale,
+            );
+        }
+    }
+    if let Some(s) = run_start {
+        sink.push_rect(
+            Rect {
+                x: origin.0 + s - pad_x,
+                y: pill_y,
+                width: (run_end - s) + pad_x * 2.0,
+                height: pill_h,
+            },
+            color,
+            scale,
+        );
+    }
+}
+
+/// Highlights `range` using `line.caret_spans` so selections advance pixel-by-pixel across
+/// every glyph, justified space, trailing space, inline math box, and blank line.
+pub(super) fn emit_range_highlight(
+    line: &PositionedLine,
+    range: &Range<usize>,
+    origin: (f32, f32),
+    color_scale: ([f32; 4], f32),
+    sink: &mut QuadSink,
+) {
+    let (color, scale) = color_scale;
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    for span in &line.caret_spans {
+        let s = span.display_byte_range.start;
+        let e = span.display_byte_range.end;
+        if s < range.end && e > range.start {
+            let total = (e - s).max(1) as f32;
+            let f0 = (range.start.saturating_sub(s) as f32 / total).clamp(0.0, 1.0);
+            let f1 = (range.end.min(e).saturating_sub(s) as f32 / total).clamp(0.0, 1.0);
+            let sx = span.x_start + (span.x_end - span.x_start) * f0;
+            let ex = span.x_start + (span.x_end - span.x_start) * f1;
+            min_x = min_x.min(sx);
+            max_x = max_x.max(ex);
+        }
+    }
+    if min_x < max_x {
+        sink.push_rect(
+            Rect {
+                x: origin.0 + min_x,
+                y: origin.1 + line.y_top,
+                width: max_x - min_x,
+                height: line.line_height,
+            },
+            color,
+            scale,
+        );
+    } else if line.caret_spans.is_empty()
+        && range.start <= line.display_byte_range.start
+        && range.end > line.display_byte_range.start
+    {
+        sink.push_rect(
+            Rect {
+                x: origin.0,
+                y: origin.1 + line.y_top,
+                width: 10.0,
+                height: line.line_height,
+            },
+            color,
+            scale,
+        );
+    }
+}

@@ -1,0 +1,1235 @@
+//! Domain update handlers for Firefox Sync, block actions, context menu, citations,
+//! kill-ring picker, and spellcheck.
+
+use super::citations_ops::StoreWriteOp;
+use super::widgets::{open_url_in_browser, truncate};
+use super::{
+    BlockDragState, BlockMenuState, CitationEditorState, FolioApp, InsertPickerState, Message,
+    RightDrawer,
+};
+use crate::workspace::{DocId, PaneId};
+use arc_swap::ArcSwap;
+use folio_cite::{
+    CitationSearchIndex, CitationStore, CloudSyncBatch, FirefoxSyncCredentials, MetadataUpdate,
+    PendingFxAuth, SyncEndpoints, exchange_code_for_credentials, normalize_domain,
+    revoke_refresh_token,
+};
+use folio_core::{BlockData, BlockType, DocPos, DocumentBuffer, EditorCommand};
+use folio_typo::Rect;
+use iced::Task;
+use iced::clipboard;
+use iced::widget::{Id, image, operation};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+
+fn forget_url_blocking(
+    store: &Arc<Mutex<CitationStore>>,
+    index: &Arc<ArcSwap<CitationSearchIndex>>,
+    url: &str,
+) {
+    let Ok(mut guard) = store.lock() else {
+        return;
+    };
+    let _ = guard.forget_url(url);
+    if let Ok(all) = guard.list_all_with_usage() {
+        index.store(Arc::new(CitationSearchIndex::build(all)));
+    }
+}
+
+fn forget_domain_blocking(
+    store: &Arc<Mutex<CitationStore>>,
+    index: &Arc<ArcSwap<CitationSearchIndex>>,
+    dom: String,
+) -> (usize, String) {
+    let Ok(mut guard) = store.lock() else {
+        return (0, dom);
+    };
+    let n = guard.forget_domain(&dom).unwrap_or(0);
+    if let Ok(all) = guard.list_all_with_usage() {
+        index.store(Arc::new(CitationSearchIndex::build(all)));
+    }
+    (n, dom)
+}
+
+fn persist_cloud_sync_batch(
+    store: &Arc<Mutex<CitationStore>>,
+    index: &Arc<ArcSwap<CitationSearchIndex>>,
+    batch: &CloudSyncBatch,
+) -> (String, Vec<String>) {
+    let mut domains_to_warm: Vec<String> = Vec::new();
+    let mut bm_added = 0usize;
+    let mut hist_added = 0usize;
+    if let Ok(mut guard) = store.lock() {
+        if !batch.bookmarks.is_empty()
+            && let Ok(st) = guard.upsert_firefox_bookmarks(&batch.bookmarks)
+        {
+            bm_added = st.inserted;
+        }
+        if !batch.history.is_empty()
+            && let Ok(st) = guard.upsert_history_entries(&batch.history)
+        {
+            hist_added = st.inserted;
+        }
+        if let Ok(all) = guard.list_all_with_usage() {
+            for e in all.iter().take(24) {
+                domains_to_warm.push(e.domain());
+            }
+            index.store(Arc::new(CitationSearchIndex::build(all)));
+        }
+    }
+    (
+        format!("Firefox Sync archived +{bm_added} bookmarks, +{hist_added} history"),
+        domains_to_warm,
+    )
+}
+
+fn apply_patch_to_citation_editor(ed: &mut CitationEditorState, patch: &MetadataUpdate) {
+    if let Some(ref t) = patch.title
+        && !t.trim().is_empty()
+    {
+        ed.title = t.trim().to_owned();
+    }
+    if let Some(ref authors) = patch.authors
+        && !authors.is_empty()
+    {
+        ed.authors = authors.join("; ");
+    }
+    if let Some(ref d) = patch.date
+        && !d.trim().is_empty()
+    {
+        ed.date = d.trim().to_owned();
+    }
+    if let Some(et) = patch.entry_type {
+        ed.entry_type = et;
+    }
+    if let Some(ref ct) = patch.container_title
+        && !ct.trim().is_empty()
+    {
+        ed.container_title = ct.trim().to_owned();
+    }
+    if let Some(ref pub_name) = patch.publisher
+        && !pub_name.trim().is_empty()
+    {
+        ed.publisher = pub_name.trim().to_owned();
+    }
+    if let Some(ref vol) = patch.volume
+        && !vol.trim().is_empty()
+    {
+        ed.volume = vol.trim().to_owned();
+    }
+    if let Some(ref iss) = patch.issue
+        && !iss.trim().is_empty()
+    {
+        ed.issue = iss.trim().to_owned();
+    }
+    if let Some(ref pages) = patch.pages
+        && !pages.trim().is_empty()
+    {
+        ed.pages = pages.trim().to_owned();
+    }
+    if let Some(ref doi) = patch.doi
+        && !doi.trim().is_empty()
+    {
+        ed.doi = doi.trim().to_owned();
+    }
+}
+
+impl FolioApp {
+    pub(super) fn forget_url_async(&self, url: String) -> Task<Message> {
+        let store = Arc::clone(&self.citation_store);
+        let index = Arc::clone(&self.search_index);
+        let label = truncate(&url, 48);
+        Task::perform(
+            async move {
+                let _ =
+                    tokio::task::spawn_blocking(move || forget_url_blocking(&store, &index, &url))
+                        .await;
+                format!("Forgot {label}")
+            },
+            |toast| Message::LibraryReloaded {
+                toast,
+                domains_to_warm: Vec::new(),
+            },
+        )
+    }
+
+    pub(super) fn forget_domain_async(&mut self, url_or_domain: String) -> Task<Message> {
+        let dom = normalize_domain(&url_or_domain);
+        self.favicon_handles.remove(&dom);
+        let store = Arc::clone(&self.citation_store);
+        let index = Arc::clone(&self.search_index);
+        Task::perform(
+            async move {
+                let removed = tokio::task::spawn_blocking(move || {
+                    forget_domain_blocking(&store, &index, dom)
+                })
+                .await
+                .unwrap_or_else(|_| (0, String::new()));
+                format!("Forgot {} entries from {}", removed.0, removed.1)
+            },
+            |toast| Message::LibraryReloaded {
+                toast,
+                domains_to_warm: Vec::new(),
+            },
+        )
+    }
+
+    pub(super) fn update_firefox_sync(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::StartFirefoxSyncSignIn => {
+                match PendingFxAuth::begin(SyncEndpoints::default()) {
+                    Ok(pending) => {
+                        let url = pending.auth_url.clone();
+                        open_url_in_browser(&url);
+                        self.cloud_sync.pending_fxa = Some(pending);
+                        self.cloud_sync.fxa_redirect_input.clear();
+                        self.status_toast =
+                            "Browser opened for Mozilla Accounts. Paste redirect URL in Settings."
+                                .into();
+                        return operation::focus(Id::new("fxa-redirect-input"));
+                    }
+                    Err(e) => {
+                        self.status_toast = format!("Could not start Firefox Sync sign-in: {e}");
+                    }
+                }
+                Task::none()
+            }
+            Message::FxaRedirectInputChanged(v) => {
+                self.cloud_sync.fxa_redirect_input = v;
+                Task::none()
+            }
+            Message::CopyFirefoxAuthUrl => {
+                if let Some(ref pending) = self.cloud_sync.pending_fxa {
+                    self.status_toast = "Copied Mozilla Accounts sign-in URL".into();
+                    return clipboard::write(pending.auth_url.clone());
+                }
+                Task::none()
+            }
+            Message::CancelFirefoxSyncSignIn => {
+                self.cloud_sync.pending_fxa = None;
+                self.cloud_sync.fxa_redirect_input.clear();
+                Task::none()
+            }
+            Message::CompleteFirefoxSyncSignIn => self.complete_firefox_sync_signin(),
+            Message::FirefoxSignInFinished(res) => self.handle_firefox_signin_finished(res),
+            Message::TriggerCloudSync => self.spawn_cloud_sync(),
+            Message::CloudSyncFinished(res) => self.handle_cloud_sync_finished(res),
+            Message::DisconnectFirefoxSync => self.disconnect_firefox_sync(),
+            Message::FaviconFetched(domain, png_opt) => {
+                self.favicon_fetching.remove(&domain);
+                if let Some(png) = png_opt {
+                    let _ = self.store_writer.send(StoreWriteOp::UpsertFavicon {
+                        domain: domain.clone(),
+                        png_bytes: png.clone(),
+                    });
+                    self.favicon_missing.remove(&domain);
+                    self.favicon_handles
+                        .insert(domain, image::Handle::from_bytes(png));
+                } else {
+                    self.favicon_missing.insert(domain);
+                }
+                Task::none()
+            }
+            _ => Task::none(),
+        }
+    }
+
+    fn complete_firefox_sync_signin(&mut self) -> Task<Message> {
+        let Some(pending) = self.cloud_sync.pending_fxa.clone() else {
+            return Task::none();
+        };
+        let input = self.cloud_sync.fxa_redirect_input.trim().to_owned();
+        if input.is_empty() {
+            self.status_toast = "Paste the redirect URL or code from your browser".into();
+            return Task::none();
+        }
+        self.cloud_sync.in_flight = true;
+        self.status_toast = "Connecting Mozilla Accounts…".into();
+        let client = self.http_client.clone();
+        Task::perform(
+            async move {
+                exchange_code_for_credentials(&client, &pending, &input)
+                    .await
+                    .map_err(|e| e.to_string())
+            },
+            Message::FirefoxSignInFinished,
+        )
+    }
+
+    fn handle_firefox_signin_finished(
+        &mut self,
+        res: Result<FirefoxSyncCredentials, String>,
+    ) -> Task<Message> {
+        self.cloud_sync.in_flight = false;
+        match res {
+            Ok(creds) => {
+                if let Some(path) = FirefoxSyncCredentials::default_path() {
+                    let _ = creds.save(&path);
+                }
+                let label = creds
+                    .email
+                    .clone()
+                    .unwrap_or_else(|| "Mozilla Account".to_owned());
+                self.cloud_sync.creds = Some(creds);
+                self.cloud_sync.pending_fxa = None;
+                self.cloud_sync.fxa_redirect_input.clear();
+                self.status_toast = format!("Connected {label}; syncing history…");
+                self.spawn_cloud_sync()
+            }
+            Err(err) => {
+                self.status_toast = format!("Firefox Sync sign-in failed: {err}");
+                Task::none()
+            }
+        }
+    }
+
+    fn handle_cloud_sync_finished(
+        &mut self,
+        res: Result<(FirefoxSyncCredentials, CloudSyncBatch), String>,
+    ) -> Task<Message> {
+        self.cloud_sync.in_flight = false;
+        match res {
+            Ok((updated_creds, batch)) => {
+                if let Some(path) = FirefoxSyncCredentials::default_path() {
+                    let _ = updated_creds.save(&path);
+                }
+                self.cloud_sync.creds = Some(updated_creds);
+                let store = Arc::clone(&self.citation_store);
+                let index = Arc::clone(&self.search_index);
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            persist_cloud_sync_batch(&store, &index, &batch)
+                        })
+                        .await
+                        .unwrap_or_else(|_| ("Firefox Sync finished".into(), Vec::new()))
+                    },
+                    |(toast, domains_to_warm)| Message::LibraryReloaded {
+                        toast,
+                        domains_to_warm,
+                    },
+                )
+            }
+            Err(err) => {
+                self.status_toast = format!("Firefox Sync error: {err}");
+                Task::none()
+            }
+        }
+    }
+
+    fn disconnect_firefox_sync(&mut self) -> Task<Message> {
+        self.cloud_sync.pending_fxa = None;
+        self.cloud_sync.fxa_redirect_input.clear();
+        let Some(creds) = self.cloud_sync.creds.take() else {
+            return Task::none();
+        };
+        if let Some(path) = FirefoxSyncCredentials::default_path() {
+            let _ = FirefoxSyncCredentials::delete(&path);
+        }
+        let client = self.http_client.clone();
+        self.status_toast = "Disconnected Firefox Sync (local history archive kept)".into();
+        Task::perform(
+            async move {
+                let _ = revoke_refresh_token(&client, &creds).await;
+            },
+            |()| Message::ConvergenceTick,
+        )
+    }
+
+    pub(super) fn update_block_actions(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::OpenInsertPicker(pane_id, after_block, x, y) => {
+                let pane_changed = self.workspace.focused_pane != pane_id;
+                self.workspace.focused_pane = pane_id;
+                self.block_menu = None;
+                self.context_menu = None;
+                self.autocomplete = None;
+                if pane_changed {
+                    self.sync_active_document_views();
+                }
+                self.insert_picker = Some(InsertPickerState {
+                    pane_id,
+                    after_block,
+                    x,
+                    y,
+                });
+                Task::none()
+            }
+            Message::InsertBlockType(pane_id, after_block, block_type) => {
+                self.insert_block_type(pane_id, after_block, block_type)
+            }
+            Message::ReplaceImageBlock(pane_id, block_idx) => {
+                self.replace_image_block(pane_id, block_idx)
+            }
+            Message::ShiftHeldChanged(held) => {
+                self.input.shift_held = held;
+                Task::none()
+            }
+            Message::BlockGripperPress(pane_id, block_idx, anchor_x, anchor_y) => {
+                self.handle_block_gripper_press(pane_id, block_idx, anchor_x, anchor_y)
+            }
+            Message::BlockDragMove(window_y) => {
+                self.handle_block_drag_move(window_y);
+                Task::none()
+            }
+            Message::BlockDragRelease => self.handle_block_drag_release(),
+            Message::DeleteSelectedBlocks => {
+                let (pane_id, fallback_idx) = self
+                    .block_menu
+                    .as_ref()
+                    .map_or((self.workspace.focused_pane, 0), |m| {
+                        (m.pane_id, m.block_idx)
+                    });
+                self.update(Message::BlockMenuDelete(pane_id, fallback_idx))
+            }
+            Message::BlockMenuConvert(pane_id, block_idx, target_type) => {
+                self.block_menu = None;
+                self.input.editor_has_focus = true;
+                self.apply_block_menu_op(pane_id, block_idx, |doc, targets, cur| {
+                    doc.convert_blocks_type(targets, target_type, cur)
+                        .new_cursor
+                })
+            }
+            Message::BlockMenuDuplicate(pane_id, block_idx) => {
+                self.block_menu = None;
+                self.input.editor_has_focus = true;
+                self.apply_block_menu_op(pane_id, block_idx, |doc, targets, cur| {
+                    doc.duplicate_blocks(targets, cur).new_cursor
+                })
+            }
+            Message::BlockMenuDelete(pane_id, block_idx) => {
+                self.block_menu = None;
+                self.hovered_block = None;
+                self.input.editor_has_focus = true;
+                self.apply_block_menu_op(pane_id, block_idx, |doc, targets, cur| {
+                    doc.delete_blocks(targets, cur).new_cursor
+                })
+            }
+            _ => Task::none(),
+        }
+    }
+
+    fn pick_and_load_image(&mut self, title: &str) -> Option<(String, String)> {
+        let picked = rfd::FileDialog::new()
+            .set_title(title)
+            .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif", "bmp"])
+            .pick_file()?;
+        let path_str = picked.to_string_lossy().into_owned();
+        let alt = picked
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Image")
+            .to_owned();
+        self.ensure_image_loaded(&path_str, None);
+        Some((path_str, alt))
+    }
+
+    fn insert_block_type(
+        &mut self,
+        pane_id: PaneId,
+        after_block: usize,
+        block_type: BlockType,
+    ) -> Task<Message> {
+        self.insert_picker = None;
+        self.input.editor_has_focus = true;
+        let block_data = if block_type == BlockType::Image {
+            let Some((path, alt)) = self.pick_and_load_image("Insert Image") else {
+                return Task::none();
+            };
+            BlockData::Image {
+                alt,
+                path,
+                raw_edit: None,
+            }
+        } else {
+            block_type.default_data()
+        };
+
+        self.edit_pane_doc_and_refresh(pane_id, |tab, doc| {
+            let prev_block = tab.session.cursor.block;
+            if prev_block < doc.block_count() {
+                doc.commit_transient_edit(prev_block);
+            }
+            let cur = tab.session.cursor;
+            let out = doc.insert_block(after_block + 1, block_data, cur);
+            tab.session.cursor = out.new_cursor;
+            tab.session.clear_selection();
+            tab.selected_blocks.clear();
+            tab.scroll_caret_into_view(doc);
+        })
+    }
+
+    fn replace_image_block(&mut self, pane_id: PaneId, block_idx: usize) -> Task<Message> {
+        self.dismiss_pane_popups();
+        self.input.editor_has_focus = true;
+        let Some((path_str, alt)) = self.pick_and_load_image("Replace Image") else {
+            return Task::none();
+        };
+
+        self.edit_pane_doc_and_refresh(pane_id, |tab, doc| {
+            let cur = tab.session.cursor;
+            let out = doc.set_image_block(block_idx, path_str, alt, cur);
+            tab.session.cursor = out.new_cursor;
+            tab.session.clear_selection();
+        })
+    }
+
+    fn handle_block_gripper_press(
+        &mut self,
+        pane_id: PaneId,
+        block_idx: usize,
+        anchor_x: f32,
+        anchor_y: f32,
+    ) -> Task<Message> {
+        let pane_changed = self.workspace.focused_pane != pane_id;
+        self.workspace.focused_pane = pane_id;
+        self.insert_picker = None;
+        self.context_menu = None;
+        self.autocomplete = None;
+        if pane_changed {
+            self.sync_active_document_views();
+        }
+        if self.input.shift_held {
+            self.toggle_shift_block_selection(pane_id, block_idx, anchor_x, anchor_y);
+            return Task::none();
+        }
+        self.block_menu = None;
+        let start_wy = self
+            .workspace
+            .active_tab_of(pane_id)
+            .and_then(|e| self.tab_models.get(&e.tab_id))
+            .and_then(|arc| arc.lock().ok())
+            .map(|t| {
+                if t.last_pointer_window_y > 0.0 {
+                    t.last_pointer_window_y
+                } else {
+                    t.canvas_origin_y + anchor_y + 12.0
+                }
+            })
+            .unwrap_or(anchor_y + 48.0);
+        self.block_drag = Some(BlockDragState {
+            pane_id,
+            from_block: block_idx,
+            anchor_x,
+            anchor_y,
+            start_window_y: start_wy,
+            moved: false,
+            drop_idx: block_idx,
+            drop_indicator_y: None,
+        });
+        Task::none()
+    }
+
+    fn toggle_shift_block_selection(
+        &mut self,
+        pane_id: PaneId,
+        block_idx: usize,
+        anchor_x: f32,
+        anchor_y: f32,
+    ) {
+        let Some(tab_entry) = self.workspace.active_tab_of(pane_id) else {
+            return;
+        };
+        let Some(tab_arc) = self.tab_models.get(&tab_entry.tab_id) else {
+            return;
+        };
+        let Ok(mut tab) = tab_arc.lock() else {
+            return;
+        };
+        if tab.selected_blocks.contains(&block_idx) {
+            tab.selected_blocks.remove(&block_idx);
+        } else {
+            tab.selected_blocks.insert(block_idx);
+        }
+        tab.session.clear_selection();
+        let anchor_blk = if tab.selected_blocks.contains(&block_idx) {
+            Some(block_idx)
+        } else {
+            tab.selected_blocks.iter().next_back().copied()
+        };
+        self.block_menu = anchor_blk.map(|blk| {
+            let (mx, my) = tab
+                .visible_blocks
+                .iter()
+                .find(|br| br.block_idx == blk)
+                .map_or((anchor_x, anchor_y), |br| {
+                    ((br.x - 4.0).max(44.0), br.grip_y.max(16.0))
+                });
+            BlockMenuState {
+                pane_id,
+                block_idx: blk,
+                x: mx,
+                y: my,
+            }
+        });
+    }
+
+    fn handle_block_drag_move(&mut self, window_y: f32) {
+        let Some(ref mut drag) = self.block_drag else {
+            return;
+        };
+        if (window_y - drag.start_window_y).abs() > 6.0 {
+            drag.moved = true;
+        }
+        if drag.moved
+            && let Some(tab_entry) = self.workspace.active_tab_of(drag.pane_id)
+            && let Some(tab_arc) = self.tab_models.get(&tab_entry.tab_id)
+            && let Ok(tab) = tab_arc.lock()
+        {
+            let local_y = window_y - tab.canvas_origin_y;
+            let total_blocks = tab.doc.lock().map(|d| d.block_count()).unwrap_or(1);
+            let (drop_idx, drop_y) = tab.compute_block_drop_target(local_y, total_blocks);
+            drag.drop_idx = drop_idx;
+            drag.drop_indicator_y = Some(drop_y);
+        }
+    }
+
+    fn handle_block_drag_release(&mut self) -> Task<Message> {
+        let Some(drag) = self.block_drag.take() else {
+            return Task::none();
+        };
+        if !drag.moved {
+            if let Some(tab_entry) = self.workspace.active_tab_of(drag.pane_id)
+                && let Some(tab_arc) = self.tab_models.get(&tab_entry.tab_id)
+                && let Ok(mut tab) = tab_arc.lock()
+            {
+                if !tab.selected_blocks.contains(&drag.from_block) {
+                    tab.selected_blocks.clear();
+                    tab.selected_blocks.insert(drag.from_block);
+                }
+                tab.session.clear_selection();
+            }
+            self.block_menu = Some(BlockMenuState {
+                pane_id: drag.pane_id,
+                block_idx: drag.from_block,
+                x: drag.anchor_x,
+                y: drag.anchor_y,
+            });
+            return Task::none();
+        }
+        let Some(tab_entry) = self.workspace.active_tab_of(drag.pane_id).cloned() else {
+            return Task::none();
+        };
+        let Some(tab_arc) = self.tab_models.get(&tab_entry.tab_id).cloned() else {
+            return Task::none();
+        };
+        let moved_any = self.commit_block_drag_move(&tab_arc, &drag);
+        self.hovered_block = None;
+        self.input.editor_has_focus = true;
+        if moved_any {
+            self.mark_document_dirty(tab_entry.doc_id);
+            return self.refresh_document_citations(tab_entry.doc_id, false);
+        }
+        Task::none()
+    }
+
+    fn commit_block_drag_move(
+        &self,
+        tab_arc: &Arc<Mutex<crate::doc_widget::LiveTabModel>>,
+        drag: &BlockDragState,
+    ) -> bool {
+        let Ok(mut tab) = tab_arc.lock() else {
+            return false;
+        };
+        let doc_arc = Arc::clone(&tab.doc);
+        let Ok(mut doc) = doc_arc.lock() else {
+            return false;
+        };
+        let cur = tab.session.cursor;
+        let mut moved_any = false;
+        if tab.selected_blocks.len() > 1 && tab.selected_blocks.contains(&drag.from_block) {
+            let indices: Vec<usize> = tab.selected_blocks.iter().copied().collect();
+            let prev_ver = doc.version();
+            let out = doc.move_blocks(&indices, drag.drop_idx, cur);
+            if doc.version() != prev_ver {
+                tab.session.cursor = out.new_cursor;
+                tab.session.clear_selection();
+                moved_any = true;
+            }
+        } else {
+            let from = drag.from_block;
+            let gap = drag.drop_idx;
+            if gap != from && gap != from + 1 {
+                let target = if gap > from + 1 { gap - 1 } else { gap };
+                let out = doc.move_block(from, target, cur);
+                tab.session.cursor = out.new_cursor;
+                tab.session.clear_selection();
+                moved_any = true;
+            }
+        }
+        tab.selected_blocks.clear();
+        moved_any
+    }
+
+    fn apply_block_menu_op<F>(&mut self, pane_id: PaneId, block_idx: usize, op: F) -> Task<Message>
+    where
+        F: FnOnce(&mut DocumentBuffer, &[usize], DocPos) -> DocPos,
+    {
+        self.edit_pane_doc_and_refresh(pane_id, |tab, doc| {
+            let cur = tab.session.cursor;
+            let targets: Vec<usize> = if tab.selected_blocks.is_empty() {
+                vec![block_idx]
+            } else {
+                tab.selected_blocks.iter().copied().collect()
+            };
+            let new_cursor = op(doc, &targets, cur);
+            tab.session.cursor = new_cursor;
+            tab.session.clear_selection();
+            tab.selected_blocks.clear();
+        })
+    }
+
+    pub(super) fn update_context_menu(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::ContextCut => self.run_context_command(EditorCommand::KillRegion, true),
+            Message::ContextCopy => self.run_context_command(EditorCommand::CopyRegion, false),
+            Message::ContextPaste => {
+                self.context_menu = None;
+                self.input.editor_has_focus = true;
+                clipboard::read().map(Message::ContextPasteReady)
+            }
+            Message::ContextPasteReady(clip) => self.paste_clipboard_into_focused_pane(clip),
+            Message::ContextSelectAll => {
+                self.run_context_command(EditorCommand::MarkWholeBuffer, false)
+            }
+            Message::ContextUndo => self.run_context_command(EditorCommand::Undo, true),
+            Message::ContextRedo => self.run_context_command(EditorCommand::Redo, true),
+            Message::ContextInsertCitation => self.insert_citation_trigger_in_focused_pane(),
+            _ => Task::none(),
+        }
+    }
+
+    fn paste_clipboard_into_focused_pane(&mut self, clip: Option<String>) -> Task<Message> {
+        let pane = self.workspace.focused_pane;
+        let Some(tab_entry) = self.workspace.active_tab_of(pane).cloned() else {
+            return Task::none();
+        };
+        let Some(tab_arc) = self.tab_models.get(&tab_entry.tab_id).cloned() else {
+            return Task::none();
+        };
+        let (pasted, trigger_out, caret_rect) = apply_paste_to_tab(&tab_arc, clip);
+        if pasted {
+            self.mark_document_dirty(tab_entry.doc_id);
+            self.resubmit_active_spell_job();
+            let cite_task = self.refresh_document_citations(tab_entry.doc_id, false);
+            if let Some(trig) = trigger_out {
+                let fav_task = self.open_or_update_autocomplete(pane, trig, caret_rect);
+                return Task::batch([cite_task, fav_task]);
+            }
+            return cite_task;
+        }
+        Task::none()
+    }
+
+    fn insert_citation_trigger_in_focused_pane(&mut self) -> Task<Message> {
+        let Some((pane, doc_id, tab_arc)) = self.prepare_focused_context_tab() else {
+            return Task::none();
+        };
+        let mut trigger_out = None;
+        let mut caret_rect = Rect {
+            x: 120.0,
+            y: 120.0,
+            width: 2.0,
+            height: 24.0,
+        };
+        if let Ok(mut tab) = tab_arc.lock() {
+            let doc_arc = Arc::clone(&tab.doc);
+            if let Ok(mut doc) = doc_arc.lock() {
+                tab.session.insert_text(&mut doc, "[@");
+                let pos = doc.clamp_pos(tab.session.cursor);
+                let text = doc.block_text(pos.block);
+                if let Some(mut trig) =
+                    folio_core::detect_active_citation_trigger(&text, pos.offset)
+                {
+                    trig.block_idx = pos.block;
+                    trigger_out = Some(trig);
+                }
+                caret_rect = tab.last_caret_rect;
+            }
+        }
+        self.mark_document_dirty(doc_id);
+        if let Some(trig) = trigger_out {
+            return self.open_or_update_autocomplete(pane, trig, caret_rect);
+        }
+        Task::none()
+    }
+
+    pub(super) fn update_citations(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::AcceptAutocompleteIndex(idx) => self.accept_autocomplete(idx),
+            Message::CloseAutocomplete => {
+                self.autocomplete = None;
+                Task::none()
+            }
+            Message::TriggerEnrich(cite_key) => self.spawn_enrichment(&cite_key, None),
+            Message::EnrichmentFinished { cite_key, result } => {
+                self.handle_enrichment_finished(cite_key, result)
+            }
+            Message::OpenCitationEditor(cite_key) => self.open_citation_editor(cite_key),
+            Message::CloseCitationEditor => {
+                self.editing_citation = None;
+                self.input.editor_has_focus = true;
+                Task::none()
+            }
+            Message::EnrichFromEditor => {
+                if let Some(ref mut ed) = self.editing_citation {
+                    ed.enriching = true;
+                    let key = ed.cite_key.clone();
+                    let doi_override =
+                        (!ed.doi.trim().is_empty()).then(|| ed.doi.trim().to_owned());
+                    return self.spawn_enrichment(&key, doi_override);
+                }
+                Task::none()
+            }
+            Message::SaveCitationEditor => self.save_citation_editor(),
+            Message::CitationsFormatted {
+                doc_id,
+                seq,
+                occs,
+                formatted,
+            } => {
+                self.apply_formatted_citations(doc_id, seq, occs, formatted);
+                Task::none()
+            }
+            Message::LibraryReloaded {
+                toast,
+                domains_to_warm,
+            } => {
+                self.status_toast = toast;
+                let mut tasks = Vec::new();
+                if self.is_right_drawer_open(RightDrawer::AllBookmarks) {
+                    tasks.push(self.refresh_bookmarks_drawer_cache());
+                }
+                if !domains_to_warm.is_empty() {
+                    tasks.push(self.queue_missing_favicons(domains_to_warm));
+                }
+                Task::batch(tasks)
+            }
+            other => {
+                self.update_citation_editor_field(other);
+                Task::none()
+            }
+        }
+    }
+
+    fn update_citation_editor_field(&mut self, message: Message) {
+        let Some(ref mut ed) = self.editing_citation else {
+            return;
+        };
+        match message {
+            Message::EditorTitleChanged(v) => ed.title = v,
+            Message::EditorAuthorsChanged(v) => ed.authors = v,
+            Message::EditorDateChanged(v) => ed.date = v,
+            Message::EditorAccessedChanged(v) => ed.accessed_at = v,
+            Message::EditorEntryTypeSelected(kind) => ed.entry_type = kind,
+            Message::EditorContainerChanged(v) => ed.container_title = v,
+            Message::EditorPublisherChanged(v) => ed.publisher = v,
+            Message::EditorVolumeChanged(v) => ed.volume = v,
+            Message::EditorIssueChanged(v) => ed.issue = v,
+            Message::EditorPagesChanged(v) => ed.pages = v,
+            Message::EditorDoiChanged(v) => ed.doi = v,
+            _ => {}
+        }
+    }
+
+    fn handle_enrichment_finished(
+        &mut self,
+        cite_key: String,
+        result: Result<MetadataUpdate, String>,
+    ) -> Task<Message> {
+        if let Some(ref mut ed) = self.editing_citation
+            && ed.cite_key == cite_key
+        {
+            ed.enriching = false;
+        }
+        match result {
+            Ok(patch) => {
+                if let Some(ref mut ed) = self.editing_citation
+                    && ed.cite_key == cite_key
+                {
+                    apply_patch_to_citation_editor(ed, &patch);
+                }
+                if let Some(updated) = self.search_index.load().with_patched_key(&cite_key, &patch)
+                {
+                    self.search_index.store(Arc::new(updated));
+                }
+                let _ = self.store_writer.send(StoreWriteOp::UpdateMetadata {
+                    cite_key: cite_key.clone(),
+                    patch: Box::new(patch),
+                });
+                if self.is_right_drawer_open(RightDrawer::AllBookmarks) {
+                    let _ = self.refresh_bookmarks_drawer_cache();
+                }
+                self.status_toast = format!("Enriched scholarly metadata for @{cite_key}");
+                self.reformat_all_open_documents()
+            }
+            Err(err) => {
+                self.status_toast = format!("Offline fallback for @{cite_key}: {err}");
+                Task::none()
+            }
+        }
+    }
+
+    fn open_citation_editor(&mut self, cite_key: String) -> Task<Message> {
+        if let Some(cite) = self.search_index.load().get_by_key(&cite_key).cloned() {
+            self.chrome.close_settings();
+            self.dismiss_pane_popups();
+            self.hovered_citation = None;
+            self.input.editor_has_focus = false;
+            self.editing_citation = Some(CitationEditorState {
+                cite_key: cite.cite_key,
+                url: cite.url,
+                title: cite.title,
+                authors: cite.authors.join("; "),
+                date: cite.date.unwrap_or_default(),
+                accessed_at: cite.accessed_at,
+                entry_type: cite.entry_type,
+                container_title: cite.container_title.unwrap_or_default(),
+                publisher: cite.publisher.unwrap_or_default(),
+                volume: cite.volume.unwrap_or_default(),
+                issue: cite.issue.unwrap_or_default(),
+                pages: cite.pages.unwrap_or_default(),
+                doi: cite.doi.unwrap_or_default(),
+                enriching: false,
+            });
+            return operation::focus(Id::new("citation-editor-title"));
+        }
+        self.status_toast = format!("Could not find citation @{cite_key} in library");
+        Task::none()
+    }
+
+    fn save_citation_editor(&mut self) -> Task<Message> {
+        let Some(ed) = self.editing_citation.take() else {
+            return Task::none();
+        };
+        let authors: Vec<String> = ed
+            .authors
+            .split(';')
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let patch = MetadataUpdate {
+            title: Some(ed.title),
+            authors: Some(authors),
+            date: Some(ed.date),
+            publisher: Some(ed.publisher),
+            doi: Some(ed.doi),
+            entry_type: Some(ed.entry_type),
+            container_title: Some(ed.container_title),
+            volume: Some(ed.volume),
+            issue: Some(ed.issue),
+            pages: Some(ed.pages),
+            accessed_at: (!ed.accessed_at.trim().is_empty()).then_some(ed.accessed_at),
+            enriched: Some(true),
+        };
+        if let Some(updated) = self
+            .search_index
+            .load()
+            .with_patched_key(&ed.cite_key, &patch)
+        {
+            self.search_index.store(Arc::new(updated));
+        }
+        let _ = self.store_writer.send(StoreWriteOp::UpdateMetadata {
+            cite_key: ed.cite_key.clone(),
+            patch: Box::new(patch),
+        });
+        if self.is_right_drawer_open(RightDrawer::AllBookmarks) {
+            let _ = self.refresh_bookmarks_drawer_cache();
+        }
+        self.input.editor_has_focus = true;
+        self.status_toast = format!("Saved citation metadata for @{}", ed.cite_key);
+        self.reformat_all_open_documents()
+    }
+
+    pub(super) fn update_kill_ring(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::KillRingQueryChanged(q) => {
+                if let Some(ref mut picker) = self.kill_ring_picker {
+                    picker.query = q;
+                }
+                Task::none()
+            }
+            Message::KillRingPick(ring_index) => self.pick_kill_ring_entry(ring_index),
+            Message::CloseKillRingPicker => {
+                self.kill_ring_picker = None;
+                self.input.editor_has_focus = true;
+                Task::none()
+            }
+            _ => Task::none(),
+        }
+    }
+
+    fn pick_kill_ring_entry(&mut self, ring_index: usize) -> Task<Message> {
+        self.input.editor_has_focus = true;
+        let Some(picker) = self.kill_ring_picker.take() else {
+            return Task::none();
+        };
+        let Some(tab_entry) = self.workspace.active_tab_of(picker.pane_id) else {
+            return Task::none();
+        };
+        let Some(tab_arc) = self.tab_models.get(&tab_entry.tab_id).cloned() else {
+            return Task::none();
+        };
+        let doc_id = tab_entry.doc_id;
+        if let Ok(mut tab) = tab_arc.lock() {
+            let doc_arc = Arc::clone(&tab.doc);
+            if let Ok(mut doc) = doc_arc.lock() {
+                tab.session.yank_from_kill_ring(&mut doc, ring_index);
+            }
+        }
+        self.mark_document_dirty(doc_id);
+        self.refresh_document_citations(doc_id, false)
+    }
+
+    pub(super) fn update_spellcheck(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::ToggleSpellcheck => self.apply_spellcheck_enabled(!self.spellcheck_enabled),
+            Message::ApplySpellSuggestion {
+                block,
+                raw_range,
+                word,
+                replacement,
+            } => self.apply_spell_suggestion(block, raw_range, &word, &replacement),
+            Message::AddWordToDictionary(word) => {
+                self.context_menu = None;
+                self.input.editor_has_focus = true;
+                if self.personal_dict.add_word(&word) {
+                    let _ = self.personal_dict.save_default();
+                    self.services
+                        .spell_personal
+                        .store(Arc::new(self.personal_dict.words().clone()));
+                    self.services
+                        .spell_dict_epoch
+                        .fetch_add(1, Ordering::AcqRel);
+                    self.focused_spell_issue = None;
+                    self.resubmit_active_spell_job();
+                    self.status_toast = format!("Added \"{word}\" to personal dictionary");
+                }
+                Task::none()
+            }
+            Message::IgnoreWordInSession(word) => {
+                self.context_menu = None;
+                self.input.editor_has_focus = true;
+                if self.session_ignore_words.insert(word.clone()) {
+                    self.services
+                        .spell_ignore
+                        .store(Arc::new(self.session_ignore_words.clone()));
+                    self.services
+                        .spell_dict_epoch
+                        .fetch_add(1, Ordering::AcqRel);
+                    self.focused_spell_issue = None;
+                    self.resubmit_active_spell_job();
+                    self.status_toast = format!("Ignoring \"{word}\" for this session");
+                }
+                Task::none()
+            }
+            Message::StepSpellingIssue { forward } => self.step_spelling_issue(forward),
+            Message::FocusSpellingIssueAt(idx) => {
+                self.context_menu = None;
+                self.input.editor_has_focus = true;
+                self.focus_spelling_issue(idx)
+            }
+            Message::AutoCorrectFocusedIssue => self.autocorrect_focused_issue(),
+            Message::AutoCorrectAllIssues => self.autocorrect_all_issues(),
+            _ => Task::none(),
+        }
+    }
+
+    fn apply_spell_suggestion(
+        &mut self,
+        block: usize,
+        raw_range: std::ops::Range<usize>,
+        word: &str,
+        replacement: &str,
+    ) -> Task<Message> {
+        self.context_menu = None;
+        self.input.editor_has_focus = true;
+        let mut mutated_doc = None;
+        if let Some(tab_arc) = self.active_tab_model()
+            && let Ok(mut tab) = tab_arc.lock()
+        {
+            let doc_arc = Arc::clone(&tab.doc);
+            if let Ok(mut doc) = doc_arc.lock()
+                && block < doc.block_count()
+                && doc.block_text(block).get(raw_range.clone()) == Some(word)
+            {
+                let r = DocPos::new(block, raw_range.start)..DocPos::new(block, raw_range.end);
+                let out = doc.replace_range(r, replacement, tab.session.cursor);
+                tab.session.cursor = out.new_cursor;
+                tab.session.clear_selection();
+                tab.active_word_ghost = None;
+                mutated_doc = Some(DocId(tab.doc_id));
+            }
+        }
+        self.focused_spell_issue = None;
+        if let Some(id) = mutated_doc {
+            if let Some(open) = self.documents.get_mut(&id) {
+                open.dirty = true;
+            }
+            self.workspace.update_doc_meta(id, None, true);
+            self.resubmit_active_spell_job();
+            return self.refresh_document_citations(id, false);
+        }
+        Task::none()
+    }
+
+    fn step_spelling_issue(&mut self, forward: bool) -> Task<Message> {
+        self.context_menu = None;
+        self.input.editor_has_focus = true;
+        let issues = self.services.spell_cache.doc_issues();
+        if issues.is_empty() {
+            self.focused_spell_issue_idx = None;
+            self.focused_spell_issue = None;
+            self.status_toast = "No spelling issues in this document".into();
+            return Task::none();
+        }
+        let next_idx = match self.focused_spell_issue_idx {
+            Some(cur) if cur < issues.len() => {
+                if forward {
+                    (cur + 1) % issues.len()
+                } else if cur == 0 {
+                    issues.len() - 1
+                } else {
+                    cur - 1
+                }
+            }
+            _ => {
+                if forward {
+                    0
+                } else {
+                    issues.len() - 1
+                }
+            }
+        };
+        self.focus_spelling_issue(next_idx)
+    }
+
+    fn autocorrect_focused_issue(&mut self) -> Task<Message> {
+        let issues = self.services.spell_cache.doc_issues();
+        if issues.is_empty() {
+            self.status_toast = "No spelling issues to fix".into();
+            return Task::none();
+        }
+        let idx = self
+            .focused_spell_issue_idx
+            .filter(|&i| i < issues.len())
+            .unwrap_or(0);
+        let issue = issues[idx].clone();
+        if let Some(replacement) = self.suggest_for_word(&issue.word, 1).into_iter().next() {
+            return self.apply_spell_suggestion(
+                issue.block,
+                issue.raw_range,
+                &issue.word,
+                &replacement,
+            );
+        }
+        self.status_toast = format!("No automatic suggestion for \"{}\"", issue.word);
+        Task::none()
+    }
+
+    fn autocorrect_all_issues(&mut self) -> Task<Message> {
+        let issues = self.services.spell_cache.doc_issues();
+        if issues.is_empty() {
+            self.status_toast = "No spelling issues to fix".into();
+            return Task::none();
+        }
+        let (fixed, mutated_doc) = self.apply_autocorrect_batch(&issues);
+        self.focused_spell_issue_idx = None;
+        self.focused_spell_issue = None;
+        if let Some(id) = mutated_doc {
+            if let Some(open) = self.documents.get_mut(&id) {
+                open.dirty = true;
+            }
+            self.workspace.update_doc_meta(id, None, true);
+            self.resubmit_active_spell_job();
+            self.status_toast = format!("Auto-corrected {fixed} spelling issue(s)");
+            return self.refresh_document_citations(id, false);
+        }
+        self.status_toast = "No confident automatic fixes found".into();
+        Task::none()
+    }
+
+    fn apply_autocorrect_batch(
+        &self,
+        issues: &[folio_spell::DocSpellIssue],
+    ) -> (usize, Option<DocId>) {
+        let Some(tab_arc) = self.active_tab_model() else {
+            return (0, None);
+        };
+        let Ok(mut tab) = tab_arc.lock() else {
+            return (0, None);
+        };
+        let doc_arc = Arc::clone(&tab.doc);
+        let Ok(mut doc) = doc_arc.lock() else {
+            return (0, None);
+        };
+        let mut fixed = 0usize;
+        for issue in issues.iter().rev() {
+            if issue.block >= doc.block_count()
+                || doc.block_text(issue.block).get(issue.raw_range.clone())
+                    != Some(issue.word.as_str())
+            {
+                continue;
+            }
+            let Some(replacement) = self.suggest_for_word(&issue.word, 1).into_iter().next() else {
+                continue;
+            };
+            let r = DocPos::new(issue.block, issue.raw_range.start)
+                ..DocPos::new(issue.block, issue.raw_range.end);
+            let out = doc.replace_range(r, &replacement, tab.session.cursor);
+            tab.session.cursor = out.new_cursor;
+            fixed += 1;
+        }
+        if fixed > 0 {
+            tab.session.clear_selection();
+            tab.active_word_ghost = None;
+            return (fixed, Some(DocId(tab.doc_id)));
+        }
+        (0, None)
+    }
+}
+
+fn apply_paste_to_tab(
+    tab_arc: &Arc<Mutex<crate::doc_widget::LiveTabModel>>,
+    clip: Option<String>,
+) -> (bool, Option<folio_core::CitationTrigger>, Rect) {
+    let mut pasted = false;
+    let mut trigger_out = None;
+    let mut caret_rect = Rect {
+        x: 120.0,
+        y: 120.0,
+        width: 2.0,
+        height: 24.0,
+    };
+    let Ok(mut tab) = tab_arc.lock() else {
+        return (false, None, caret_rect);
+    };
+    let doc_arc = Arc::clone(&tab.doc);
+    let Ok(mut doc) = doc_arc.lock() else {
+        return (false, None, caret_rect);
+    };
+    if let Some(text) = clip.filter(|s| !s.is_empty()) {
+        if tab.session.kill_ring.current() != Some(text.as_str()) {
+            tab.session.kill_ring.push(text, false, false);
+        }
+        let _ = tab.session.execute(&mut doc, EditorCommand::Yank);
+        tab.scroll_caret_into_view(&doc);
+        pasted = true;
+    } else if tab.session.kill_ring.current().is_some() {
+        let _ = tab.session.execute(&mut doc, EditorCommand::Yank);
+        tab.scroll_caret_into_view(&doc);
+        pasted = true;
+    }
+    if pasted {
+        let pos = doc.clamp_pos(tab.session.cursor);
+        if doc.block(pos.block).data.supports_inline_markdown() {
+            let text = doc.block_text(pos.block);
+            if let Some(mut trig) = folio_core::detect_active_citation_trigger(&text, pos.offset) {
+                trig.block_idx = pos.block;
+                trigger_out = Some(trig);
+            }
+        }
+        caret_rect = tab.last_caret_rect;
+    }
+    (pasted, trigger_out, caret_rect)
+}

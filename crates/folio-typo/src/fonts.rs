@@ -126,40 +126,20 @@ impl FontLibrary {
             });
             let registered = collection.register_fonts(blob, info_override);
             for (family_id, _infos) in registered {
-                if let Some(name) = collection.family_name(family_id).map(str::to_owned) {
-                    let lower = name.to_ascii_lowercase();
-                    if lower.contains("quattro") {
-                        family_by_preset
-                            .entry(ArticleFont::IaWriterQuattro)
-                            .and_modify(|cur| {
-                                if lower.contains("quattro v") {
-                                    *cur = name.clone();
-                                }
-                            })
-                            .or_insert_with(|| name.clone());
-                    } else if lower.contains("duo") {
-                        family_by_preset
-                            .entry(ArticleFont::IaWriterDuospace)
-                            .or_insert_with(|| name.clone());
-                    } else if lower.contains("ia writer mono") || lower.contains("iawritermono") {
-                        family_by_preset
-                            .entry(ArticleFont::IaWriterMono)
-                            .or_insert_with(|| name.clone());
-                        code_family = name.clone();
-                    } else if lower.contains("stix two text") {
-                        family_by_preset
-                            .entry(ArticleFont::StixTwoText)
-                            .or_insert_with(|| name.clone());
-                    } else if lower.contains("inter") {
-                        ui_family = name.clone();
-                    }
-
-                    faces.push(LoadedFontFace {
-                        family_name: name,
-                        path: path.clone(),
-                        data: Arc::clone(&data),
-                    });
-                }
+                let Some(name) = collection.family_name(family_id).map(str::to_owned) else {
+                    continue;
+                };
+                classify_registered_family(
+                    &name,
+                    &mut family_by_preset,
+                    &mut ui_family,
+                    &mut code_family,
+                );
+                faces.push(LoadedFontFace {
+                    family_name: name,
+                    path: path.clone(),
+                    data: Arc::clone(&data),
+                });
             }
         }
 
@@ -234,6 +214,40 @@ pub fn candidate_font_dirs_for_exe(exe_path: &Path) -> Vec<PathBuf> {
         dirs.push(exe_dir.join("fonts"));
     }
     dirs
+}
+
+fn classify_registered_family(
+    name: &str,
+    family_by_preset: &mut HashMap<ArticleFont, String>,
+    ui_family: &mut String,
+    code_family: &mut String,
+) {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("quattro") {
+        family_by_preset
+            .entry(ArticleFont::IaWriterQuattro)
+            .and_modify(|cur| {
+                if lower.contains("quattro v") {
+                    *cur = name.to_owned();
+                }
+            })
+            .or_insert_with(|| name.to_owned());
+    } else if lower.contains("duo") {
+        family_by_preset
+            .entry(ArticleFont::IaWriterDuospace)
+            .or_insert_with(|| name.to_owned());
+    } else if lower.contains("ia writer mono") || lower.contains("iawritermono") {
+        family_by_preset
+            .entry(ArticleFont::IaWriterMono)
+            .or_insert_with(|| name.to_owned());
+        *code_family = name.to_owned();
+    } else if lower.contains("stix two text") {
+        family_by_preset
+            .entry(ArticleFont::StixTwoText)
+            .or_insert_with(|| name.to_owned());
+    } else if lower.contains("inter") {
+        *ui_family = name.to_owned();
+    }
 }
 
 fn resolve_default_font_dir() -> Option<PathBuf> {

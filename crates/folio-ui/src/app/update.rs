@@ -1,0 +1,839 @@
+//! Top-level `FolioApp::update` router and workspace, window, file-menu, preference, panel,
+//! and diagnostic capture handlers.
+
+use super::{
+    ActiveChromeOverlay, DraggedTab, ExportFormat, FileMenuSubmenu, FocusDimmingChoice, FolioApp,
+    FontChoice, Message, PlacementChoice, RasterChoice, RightDrawer, SettingsTab, StyleChoice,
+    ThemeChoice,
+};
+use crate::doc_widget::LiveTabModel;
+use crate::render_list::FocusDimmingMode;
+use crate::settings::DocumentCitationSettings;
+use crate::theme::PaperTheme;
+use crate::workspace::DropZone;
+use folio_core::{DocPos, KeymapMode};
+use folio_typo::ArticleFont;
+use iced::widget::image;
+use iced::{Task, window};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+
+impl FolioApp {
+    pub fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::ConvergenceTick => self.update_convergence_tick(),
+            Message::Document(sig) => self.handle_document_signal(sig),
+
+            Message::NewTabInPane(_)
+            | Message::SelectTab(_, _)
+            | Message::CloseTab(_, _)
+            | Message::TabDragStart(_, _, _)
+            | Message::TabHoverDrop(_)
+            | Message::TabDropOn(_, _)
+            | Message::TabDragCancel => self.update_workspace(message),
+
+            Message::TitlebarDrag
+            | Message::WindowDragResize(_)
+            | Message::WindowMinimize
+            | Message::WindowToggleMaximize
+            | Message::WindowMaximizedQueried(_, _)
+            | Message::WindowSystemMenu
+            | Message::WindowClose => self.update_window(message),
+
+            Message::DiagnosticCaptureStage(_) | Message::DiagnosticScreenshotReady(_) => {
+                self.update_diagnostic_capture(message)
+            }
+
+            Message::ToggleFileMenu
+            | Message::CloseFileMenu
+            | Message::SetFileMenuSubmenu(_)
+            | Message::OpenFileDialog
+            | Message::OpenRecentFile(_)
+            | Message::ClearRecentFiles
+            | Message::SaveActiveDocument
+            | Message::SaveAsActiveDocument
+            | Message::ExportMarkdown
+            | Message::ExportBibtex
+            | Message::ExportCslJson
+            | Message::ExportHayagrivaYaml
+            | Message::ExportHtml => self.update_file_menu(message),
+
+            Message::SelectArticleFont(_)
+            | Message::SelectTheme(_)
+            | Message::SelectDefaultCitationStyle(_)
+            | Message::SelectDefaultPlacement(_)
+            | Message::SelectDocumentCitationStyle(_)
+            | Message::SelectDocumentPlacement(_)
+            | Message::ResetDocumentCitationsToDefault
+            | Message::SetAlignment(_)
+            | Message::SetRasterMode(_)
+            | Message::SetLigatures(_)
+            | Message::SetHyphenation(_)
+            | Message::SetHangingPunctuation(_)
+            | Message::SetFocusDimming(_)
+            | Message::CycleFocusDimming
+            | Message::SetTypewriter(_)
+            | Message::ToggleTypewriter
+            | Message::SetKeymap(_)
+            | Message::SetSpellcheck(_)
+            | Message::StepFontSize(_)
+            | Message::StepLineHeight(_)
+            | Message::StepMeasure(_) => self.update_preferences(message),
+
+            Message::ToggleChrome
+            | Message::ToggleSettings
+            | Message::SelectSettingsTab(_)
+            | Message::CloseSettings
+            | Message::DismissOverlay
+            | Message::ToggleOutline
+            | Message::ToggleRightPanel
+            | Message::SelectRightDrawer(_)
+            | Message::ToggleDrawer(_)
+            | Message::JumpToBlock(_)
+            | Message::BookmarksQueryChanged(_)
+            | Message::BookmarksPageStep(_)
+            | Message::SetLibraryFilter(_)
+            | Message::CiteBookmarkKey(_)
+            | Message::ForgetUrl(_)
+            | Message::ForgetDomain(_) => self.update_panels(message),
+
+            Message::StartFirefoxSyncSignIn
+            | Message::FxaRedirectInputChanged(_)
+            | Message::CompleteFirefoxSyncSignIn
+            | Message::CancelFirefoxSyncSignIn
+            | Message::CopyFirefoxAuthUrl
+            | Message::FirefoxSignInFinished(_)
+            | Message::TriggerCloudSync
+            | Message::CloudSyncFinished(_)
+            | Message::DisconnectFirefoxSync
+            | Message::FaviconFetched(_, _) => self.update_firefox_sync(message),
+
+            Message::OpenInsertPicker(_, _, _, _)
+            | Message::InsertBlockType(_, _, _)
+            | Message::ReplaceImageBlock(_, _)
+            | Message::BlockGripperPress(_, _, _, _)
+            | Message::BlockDragMove(_)
+            | Message::BlockDragRelease
+            | Message::ShiftHeldChanged(_)
+            | Message::DeleteSelectedBlocks
+            | Message::BlockMenuConvert(_, _, _)
+            | Message::BlockMenuDuplicate(_, _)
+            | Message::BlockMenuDelete(_, _) => self.update_block_actions(message),
+
+            Message::ContextCut
+            | Message::ContextCopy
+            | Message::ContextPaste
+            | Message::ContextPasteReady(_)
+            | Message::ContextSelectAll
+            | Message::ContextUndo
+            | Message::ContextRedo
+            | Message::ContextInsertCitation => self.update_context_menu(message),
+
+            Message::AcceptAutocompleteIndex(_)
+            | Message::CloseAutocomplete
+            | Message::TriggerEnrich(_)
+            | Message::EnrichmentFinished { .. }
+            | Message::OpenCitationEditor(_)
+            | Message::CloseCitationEditor
+            | Message::EditorTitleChanged(_)
+            | Message::EditorAuthorsChanged(_)
+            | Message::EditorDateChanged(_)
+            | Message::EditorAccessedChanged(_)
+            | Message::EditorEntryTypeSelected(_)
+            | Message::EditorContainerChanged(_)
+            | Message::EditorPublisherChanged(_)
+            | Message::EditorVolumeChanged(_)
+            | Message::EditorIssueChanged(_)
+            | Message::EditorPagesChanged(_)
+            | Message::EditorDoiChanged(_)
+            | Message::EnrichFromEditor
+            | Message::SaveCitationEditor
+            | Message::CitationsFormatted { .. }
+            | Message::LibraryReloaded { .. } => self.update_citations(message),
+
+            Message::KillRingQueryChanged(_)
+            | Message::KillRingPick(_)
+            | Message::CloseKillRingPicker => self.update_kill_ring(message),
+
+            Message::ToggleSpellcheck
+            | Message::ApplySpellSuggestion { .. }
+            | Message::AddWordToDictionary(_)
+            | Message::IgnoreWordInSession(_)
+            | Message::StepSpellingIssue { .. }
+            | Message::FocusSpellingIssueAt(_)
+            | Message::AutoCorrectFocusedIssue
+            | Message::AutoCorrectAllIssues => self.update_spellcheck(message),
+        }
+    }
+
+    fn update_convergence_tick(&mut self) -> Task<Message> {
+        let measured = self.height_worker.drain_ready();
+        if !measured.is_empty()
+            && let Some(doc) = self.active_document()
+            && let Ok(mut buf) = doc.doc.lock()
+        {
+            for m in measured {
+                let _ = buf.apply_measured_height(m.block_idx, m.generation, m.height_px);
+            }
+        }
+        if self.has_pending_bg_favicons.swap(false, Ordering::AcqRel)
+            && let Ok(mut pending) = self.pending_bg_favicons.try_lock()
+            && !pending.is_empty()
+        {
+            for (dom, bytes) in pending.drain(..) {
+                self.favicon_missing.remove(&dom);
+                self.favicon_handles
+                    .insert(dom, image::Handle::from_bytes(bytes));
+            }
+        }
+        if let Some(tab_arc) = self.active_tab_model()
+            && let Ok(tab) = tab_arc.try_lock()
+            && tab.images_layout_epoch != self.last_images_epoch
+        {
+            self.last_images_epoch = tab.images_layout_epoch;
+        }
+        let spell_rev = self.services.spell_cache.revision();
+        if spell_rev != self.last_spell_revision {
+            self.last_spell_revision = spell_rev;
+            self.reconcile_focused_spell_issue();
+        }
+        if self.chrome.outline_open {
+            self.refresh_active_outline();
+        }
+        Task::none()
+    }
+
+    fn update_workspace(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::NewTabInPane(pane_id) => {
+                self.chrome.active_overlay = ActiveChromeOverlay::None;
+                self.chrome.file_menu_sub = FileMenuSubmenu::None;
+                let doc_id = self.create_untitled_document();
+                let title = self.documents[&doc_id].title.clone();
+                let doc_arc = Arc::clone(&self.documents[&doc_id].doc);
+                if let Some(tab_id) = self.workspace.open_tab_in_pane(pane_id, doc_id, title) {
+                    self.tab_models.insert(
+                        tab_id,
+                        Arc::new(Mutex::new(LiveTabModel::new(
+                            doc_id.0,
+                            doc_arc,
+                            self.keymap_mode,
+                        ))),
+                    );
+                }
+                self.workspace.focused_pane = pane_id;
+                self.on_active_document_changed();
+                Task::none()
+            }
+            Message::SelectTab(pane_id, idx) => {
+                self.workspace.select_tab(pane_id, idx);
+                self.workspace.focused_pane = pane_id;
+                self.on_active_document_changed();
+                Task::none()
+            }
+            Message::CloseTab(pane_id, idx) => {
+                if let Some(removed) = self.workspace.close_tab(pane_id, idx) {
+                    self.tab_models.remove(&removed.tab_id);
+                }
+                self.status_toast.clear();
+                self.on_active_document_changed();
+                Task::none()
+            }
+            Message::TabDragStart(pane_id, tab_idx, title) => {
+                self.workspace.select_tab(pane_id, tab_idx);
+                let sole_tab = self.workspace.is_single_pane()
+                    && self
+                        .workspace
+                        .tabs_of(pane_id)
+                        .is_some_and(|t| t.len() <= 1);
+                if sole_tab {
+                    self.dragging_tab = None;
+                } else {
+                    self.dragging_tab = Some(DraggedTab {
+                        from_pane: pane_id,
+                        from_tab_idx: tab_idx,
+                        title,
+                    });
+                }
+                self.hovered_drop = None;
+                self.sync_active_document_views();
+                Task::none()
+            }
+            Message::TabHoverDrop(target) => {
+                if self.dragging_tab.is_some() {
+                    self.hovered_drop = target;
+                }
+                Task::none()
+            }
+            Message::TabDropOn(to_pane, zone) => {
+                if let Some(drag) = self.dragging_tab.take()
+                    && self
+                        .workspace
+                        .drop_tab(drag.from_pane, drag.from_tab_idx, to_pane, zone)
+                {
+                    self.on_active_document_changed();
+                }
+                self.hovered_drop = None;
+                Task::none()
+            }
+            Message::TabDragCancel => {
+                self.dragging_tab = None;
+                self.hovered_drop = None;
+                Task::none()
+            }
+            _ => Task::none(),
+        }
+    }
+
+    fn update_window(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::TitlebarDrag => {
+                self.chrome.close_file_menu();
+                window::oldest().then(|id| id.map(window::drag).unwrap_or_else(Task::none))
+            }
+            Message::WindowDragResize(dir) => {
+                self.chrome.close_file_menu();
+                window::oldest().then(move |id| {
+                    id.map(|w| window::drag_resize(w, dir))
+                        .unwrap_or_else(Task::none)
+                })
+            }
+            Message::WindowMinimize => {
+                self.chrome.close_file_menu();
+                window::oldest().then(|id| {
+                    id.map(|w| window::minimize(w, true))
+                        .unwrap_or_else(Task::none)
+                })
+            }
+            Message::WindowToggleMaximize => {
+                self.chrome.close_file_menu();
+                window::oldest().then(|id| {
+                    id.map(|w| {
+                        window::is_maximized(w).map(move |m| Message::WindowMaximizedQueried(w, m))
+                    })
+                    .unwrap_or_else(Task::none)
+                })
+            }
+            Message::WindowMaximizedQueried(id, is_max) => {
+                let target = !is_max;
+                self.chrome.window_maximized = target;
+                window::maximize(id, target)
+            }
+            Message::WindowSystemMenu => {
+                self.chrome.close_file_menu();
+                window::oldest()
+                    .then(|id| id.map(window::show_system_menu).unwrap_or_else(Task::none))
+            }
+            Message::WindowClose => {
+                window::oldest().then(|id| id.map(window::close).unwrap_or_else(Task::none))
+            }
+            _ => Task::none(),
+        }
+    }
+
+    fn update_diagnostic_capture(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::DiagnosticCaptureStage(0) => {
+                let scene = std::env::var("FOLIO_SCREENSHOT_SCENE").unwrap_or_default();
+                let mut tasks = Vec::new();
+                match scene.as_str() {
+                    "sidebars" => {
+                        tasks.push(self.update(Message::ToggleOutline));
+                        tasks.push(self.update(Message::ToggleRightPanel));
+                        tasks.push(self.update(Message::SelectRightDrawer(RightDrawer::Spelling)));
+                    }
+                    "settings_dark" => {
+                        tasks.push(
+                            self.update(Message::SelectTheme(ThemeChoice(PaperTheme::DarkInk))),
+                        );
+                        tasks.push(self.update(Message::SelectArticleFont(FontChoice(
+                            ArticleFont::StixTwoText,
+                        ))));
+                        tasks.push(self.update(Message::ToggleSettings));
+                    }
+                    "split" => {
+                        let pane_id = self.workspace.focused_pane;
+                        let tab_count = self
+                            .workspace
+                            .tabs_of(pane_id)
+                            .map(|tabs| tabs.len())
+                            .unwrap_or(0);
+                        if tab_count >= 2 {
+                            tasks.push(self.update(Message::TabDragStart(
+                                pane_id,
+                                tab_count - 1,
+                                String::from("split"),
+                            )));
+                            tasks.push(self.update(Message::TabDropOn(pane_id, DropZone::Right)));
+                        }
+                    }
+                    _ => {}
+                }
+                tasks.push(Task::perform(
+                    tokio::time::sleep(std::time::Duration::from_millis(500)),
+                    |_| Message::DiagnosticCaptureStage(1),
+                ));
+                Task::batch(tasks)
+            }
+            Message::DiagnosticCaptureStage(_) => window::oldest().then(|id| {
+                id.map(|w| window::screenshot(w).map(Message::DiagnosticScreenshotReady))
+                    .unwrap_or_else(Task::none)
+            }),
+            Message::DiagnosticScreenshotReady(shot) => {
+                if let Ok(path) = std::env::var("FOLIO_SCREENSHOT_OUT")
+                    && !path.is_empty()
+                {
+                    if let Err(err) = ::image::save_buffer(
+                        &path,
+                        &shot.rgba,
+                        shot.size.width,
+                        shot.size.height,
+                        ::image::ColorType::Rgba8,
+                    ) {
+                        eprintln!("FOLIO_SCREENSHOT_ERR {err}");
+                    } else {
+                        eprintln!(
+                            "FOLIO_SCREENSHOT_OK {}x{} scale={} path={}",
+                            shot.size.width, shot.size.height, shot.scale_factor, path
+                        );
+                    }
+                }
+                iced::exit()
+            }
+            _ => Task::none(),
+        }
+    }
+
+    fn update_file_menu(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::ToggleFileMenu => {
+                if self.chrome.file_menu_open() {
+                    self.chrome.close_file_menu();
+                    self.input.editor_has_focus = true;
+                } else {
+                    self.chrome.open_file_menu();
+                    self.dismiss_pane_popups();
+                }
+                Task::none()
+            }
+            Message::CloseFileMenu => {
+                self.chrome.close_file_menu();
+                self.input.editor_has_focus = true;
+                Task::none()
+            }
+            Message::SetFileMenuSubmenu(sub) => {
+                self.chrome.file_menu_sub = if self.chrome.file_menu_sub == sub {
+                    FileMenuSubmenu::None
+                } else {
+                    sub
+                };
+                Task::none()
+            }
+            Message::OpenFileDialog => {
+                self.chrome.active_overlay = ActiveChromeOverlay::None;
+                self.chrome.file_menu_sub = FileMenuSubmenu::None;
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Folio & Markdown", &["folio", "md", "markdown", "txt"])
+                    .pick_file()
+                {
+                    let pane = self.workspace.focused_pane;
+                    return self.open_path_in_pane(pane, path);
+                }
+                Task::none()
+            }
+            Message::OpenRecentFile(path) => {
+                self.chrome.active_overlay = ActiveChromeOverlay::None;
+                self.chrome.file_menu_sub = FileMenuSubmenu::None;
+                let pane = self.workspace.focused_pane;
+                self.open_path_in_pane(pane, path)
+            }
+            Message::ClearRecentFiles => {
+                self.recent_files.clear();
+                self.chrome.file_menu_sub = FileMenuSubmenu::None;
+                self.persist_settings();
+                self.status_toast = "Cleared recent files".into();
+                Task::none()
+            }
+            Message::SaveActiveDocument => {
+                self.chrome.active_overlay = ActiveChromeOverlay::None;
+                self.chrome.file_menu_sub = FileMenuSubmenu::None;
+                self.save_active_document(false);
+                Task::none()
+            }
+            Message::SaveAsActiveDocument => {
+                self.chrome.active_overlay = ActiveChromeOverlay::None;
+                self.chrome.file_menu_sub = FileMenuSubmenu::None;
+                self.save_active_document(true);
+                Task::none()
+            }
+            Message::ExportMarkdown => self.run_export_menu_action("Markdown", "md"),
+            Message::ExportBibtex => self.run_export_menu_action("BibTeX", "bib"),
+            Message::ExportCslJson => self.run_export_menu_action("CSL-JSON", "json"),
+            Message::ExportHayagrivaYaml => self.run_export_menu_action("Hayagriva YAML", "yaml"),
+            Message::ExportHtml => self.run_export_menu_action("HTML Essay", "html"),
+            _ => Task::none(),
+        }
+    }
+
+    fn run_export_menu_action(&mut self, label: &'static str, ext: &'static str) -> Task<Message> {
+        self.chrome.active_overlay = ActiveChromeOverlay::None;
+        self.chrome.file_menu_sub = FileMenuSubmenu::None;
+        self.export_active(ExportFormat { label, ext });
+        Task::none()
+    }
+
+    fn apply_typography_change(&mut self) {
+        self.persist_settings();
+        self.resubmit_active_convergence();
+        if self.chrome.settings_open() {
+            self.ensure_font_preview_fresh();
+        }
+    }
+
+    fn update_preferences(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::SelectArticleFont(FontChoice(font)) => {
+                self.typo.article_font = font;
+                self.apply_typography_change();
+                Task::none()
+            }
+            Message::SelectTheme(ThemeChoice(theme)) => {
+                self.theme = theme;
+                self.persist_settings();
+                if self.chrome.settings_open() {
+                    self.ensure_font_preview_fresh();
+                }
+                Task::none()
+            }
+            Message::SelectDefaultCitationStyle(StyleChoice(style)) => {
+                self.citation_style = style;
+                self.persist_settings();
+                self.status_toast =
+                    format!("Default citation style set to {}", style.display_name());
+                Task::none()
+            }
+            Message::SelectDefaultPlacement(placement) => {
+                self.placement = placement;
+                self.persist_settings();
+                self.status_toast =
+                    format!("Default placement set to {}", placement.display_name());
+                Task::none()
+            }
+            Message::SelectDocumentCitationStyle(StyleChoice(style)) => {
+                self.update_active_doc_citation_settings(Some(style), None)
+            }
+            Message::SelectDocumentPlacement(PlacementChoice(placement)) => {
+                self.update_active_doc_citation_settings(None, Some(placement))
+            }
+            Message::ResetDocumentCitationsToDefault => self.reset_active_doc_citation_settings(),
+            Message::SetAlignment(mode) => {
+                if self.typo.alignment != mode {
+                    self.typo.alignment = mode;
+                    self.apply_typography_change();
+                }
+                Task::none()
+            }
+            Message::SetRasterMode(RasterChoice(mode)) => {
+                if self.raster_mode != mode {
+                    self.raster_mode = mode;
+                    self.persist_settings();
+                }
+                Task::none()
+            }
+            Message::SetLigatures(enabled) => {
+                if self.typo.enable_ligatures != enabled {
+                    self.typo.enable_ligatures = enabled;
+                    self.apply_typography_change();
+                }
+                Task::none()
+            }
+            Message::SetHyphenation(enabled) => {
+                if self.typo.enable_hyphenation != enabled {
+                    self.typo.enable_hyphenation = enabled;
+                    self.apply_typography_change();
+                }
+                Task::none()
+            }
+            Message::SetHangingPunctuation(enabled) => {
+                if self.typo.enable_hanging_punctuation != enabled {
+                    self.typo.enable_hanging_punctuation = enabled;
+                    self.apply_typography_change();
+                }
+                Task::none()
+            }
+            Message::SetFocusDimming(FocusDimmingChoice(mode)) => {
+                if self.focus_dimming != mode {
+                    self.focus_dimming = mode;
+                    self.persist_settings();
+                }
+                Task::none()
+            }
+            Message::CycleFocusDimming => {
+                self.focus_dimming = match self.focus_dimming {
+                    FocusDimmingMode::Off => FocusDimmingMode::Paragraph,
+                    FocusDimmingMode::Paragraph => FocusDimmingMode::Sentence,
+                    FocusDimmingMode::Sentence => FocusDimmingMode::Off,
+                };
+                self.persist_settings();
+                Task::none()
+            }
+            Message::SetTypewriter(enabled) => {
+                if self.typewriter_scroll != enabled {
+                    self.typewriter_scroll = enabled;
+                    self.persist_settings();
+                }
+                Task::none()
+            }
+            Message::ToggleTypewriter => {
+                self.typewriter_scroll = !self.typewriter_scroll;
+                self.persist_settings();
+                Task::none()
+            }
+            Message::SetKeymap(mode) => self.apply_keymap_mode(mode),
+            Message::SetSpellcheck(enabled) => self.apply_spellcheck_enabled(enabled),
+            Message::StepFontSize(delta) => {
+                self.typo.font_size_px = (self.typo.font_size_px + delta).clamp(12.0, 28.0);
+                self.apply_typography_change();
+                Task::none()
+            }
+            Message::StepLineHeight(delta) => {
+                let next = ((self.typo.line_height_mult + delta) * 20.0).round() / 20.0;
+                self.typo.line_height_mult = next.clamp(1.1, 2.4);
+                self.apply_typography_change();
+                Task::none()
+            }
+            Message::StepMeasure(delta) => {
+                self.typo.measure_px = (self.typo.measure_px + delta).clamp(440.0, 960.0);
+                self.persist_settings();
+                self.resubmit_active_convergence();
+                Task::none()
+            }
+            _ => Task::none(),
+        }
+    }
+
+    fn update_active_doc_citation_settings(
+        &mut self,
+        style: Option<folio_cite::CitationStyle>,
+        placement: Option<folio_cite::BibliographyPlacement>,
+    ) -> Task<Message> {
+        let Some(doc_id) = self.active_doc_id() else {
+            return Task::none();
+        };
+        let saved_path = self.documents.get_mut(&doc_id).and_then(|open| {
+            if let Some(s) = style {
+                open.citation_style = s;
+            }
+            if let Some(p) = placement {
+                open.placement = p;
+            }
+            open.has_custom_citation_settings = true;
+            open.path.clone().map(|p| {
+                (
+                    p,
+                    DocumentCitationSettings {
+                        citation_style: open.citation_style,
+                        placement: open.placement,
+                    },
+                )
+            })
+        });
+        if let Some((path, cfg)) = saved_path {
+            self.document_citations.insert(path, cfg);
+            self.persist_settings();
+        }
+        self.refresh_document_citations(doc_id, true)
+    }
+
+    fn reset_active_doc_citation_settings(&mut self) -> Task<Message> {
+        let Some(doc_id) = self.active_doc_id() else {
+            return Task::none();
+        };
+        let default_style = self.citation_style;
+        let default_placement = self.placement;
+        let saved_path = self.documents.get_mut(&doc_id).and_then(|open| {
+            open.citation_style = default_style;
+            open.placement = default_placement;
+            open.has_custom_citation_settings = false;
+            open.path.clone()
+        });
+        if let Some(path) = saved_path {
+            self.document_citations.remove(&path);
+            self.persist_settings();
+        }
+        self.refresh_document_citations(doc_id, true)
+    }
+
+    fn apply_keymap_mode(&mut self, mode: KeymapMode) -> Task<Message> {
+        if self.keymap_mode != mode {
+            self.keymap_mode = mode;
+            for tab_arc in self.tab_models.values() {
+                if let Ok(mut tab) = tab_arc.lock() {
+                    tab.keymap.set_mode(self.keymap_mode);
+                }
+            }
+            self.persist_settings();
+            self.status_toast = match self.keymap_mode {
+                KeymapMode::Emacs => "Switched to Emacs keybindings".into(),
+                KeymapMode::Cua => "Switched to CUA keybindings".into(),
+            };
+        }
+        Task::none()
+    }
+
+    pub(super) fn apply_spellcheck_enabled(&mut self, enabled: bool) -> Task<Message> {
+        if self.spellcheck_enabled == enabled {
+            return Task::none();
+        }
+        self.spellcheck_enabled = enabled;
+        self.persist_settings();
+        if !self.spellcheck_enabled {
+            self.focused_spell_issue_idx = None;
+            self.focused_spell_issue = None;
+            for tab_arc in self.tab_models.values() {
+                if let Ok(mut tab) = tab_arc.lock() {
+                    tab.active_word_ghost = None;
+                }
+            }
+        }
+        self.resubmit_active_spell_job();
+        self.status_toast = if self.spellcheck_enabled {
+            "Spellcheck enabled".into()
+        } else {
+            "Spellcheck paused".into()
+        };
+        Task::none()
+    }
+
+    fn update_panels(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::ToggleChrome | Message::ToggleSettings => {
+                if self.chrome.settings_open() {
+                    self.chrome.close_settings();
+                    self.input.editor_has_focus = true;
+                } else {
+                    self.chrome.open_settings();
+                    self.ensure_font_preview_fresh();
+                }
+                Task::none()
+            }
+            Message::SelectSettingsTab(tab) => {
+                self.chrome.settings_tab = tab;
+                if tab == SettingsTab::Typography {
+                    self.ensure_font_preview_fresh();
+                }
+                Task::none()
+            }
+            Message::CloseSettings => {
+                self.chrome.close_settings();
+                self.input.editor_has_focus = true;
+                Task::none()
+            }
+            Message::DismissOverlay => self.dismiss_top_overlay(),
+            Message::ToggleOutline => {
+                self.chrome.close_file_menu();
+                self.chrome.outline_open = !self.chrome.outline_open;
+                if self.chrome.outline_open {
+                    self.refresh_active_outline();
+                }
+                self.persist_settings();
+                self.input.editor_has_focus = true;
+                Task::none()
+            }
+            Message::ToggleRightPanel => {
+                self.chrome.close_file_menu();
+                self.chrome.right_panel_open = !self.chrome.right_panel_open;
+                self.persist_settings();
+                if self.chrome.right_panel_open {
+                    return self.on_right_drawer_activated(self.chrome.right_drawer_tab);
+                }
+                self.input.editor_has_focus = true;
+                Task::none()
+            }
+            Message::SelectRightDrawer(drawer) => {
+                self.chrome.close_file_menu();
+                self.chrome.right_panel_open = true;
+                self.chrome.right_drawer_tab = drawer;
+                self.persist_settings();
+                self.on_right_drawer_activated(drawer)
+            }
+            Message::ToggleDrawer(drawer) => {
+                self.chrome.active_overlay = ActiveChromeOverlay::None;
+                self.chrome.file_menu_sub = FileMenuSubmenu::None;
+                if self.chrome.right_panel_open && self.chrome.right_drawer_tab == drawer {
+                    self.chrome.right_panel_open = false;
+                    self.persist_settings();
+                    self.input.editor_has_focus = true;
+                    return Task::none();
+                }
+                self.chrome.right_panel_open = true;
+                self.chrome.right_drawer_tab = drawer;
+                self.persist_settings();
+                self.on_right_drawer_activated(drawer)
+            }
+            Message::JumpToBlock(block_idx) => self.jump_to_block(block_idx),
+            Message::BookmarksQueryChanged(q) => {
+                self.bookmarks_query = q;
+                self.bookmarks_page = 0;
+                self.refresh_bookmarks_drawer_cache()
+            }
+            Message::BookmarksPageStep(delta) => {
+                let next = (self.bookmarks_page as isize + delta).max(0) as usize;
+                self.bookmarks_page = next;
+                self.refresh_bookmarks_drawer_cache()
+            }
+            Message::SetLibraryFilter(filter) => {
+                self.library_filter = filter;
+                self.bookmarks_page = 0;
+                self.refresh_bookmarks_drawer_cache()
+            }
+            Message::CiteBookmarkKey(cite_key) => self.insert_citation_at_active_cursor(&cite_key),
+            Message::ForgetUrl(url) => self.forget_url_async(url),
+            Message::ForgetDomain(url_or_domain) => self.forget_domain_async(url_or_domain),
+            _ => Task::none(),
+        }
+    }
+
+    fn dismiss_top_overlay(&mut self) -> Task<Message> {
+        let dismissed_block_menu = self.block_menu.take().is_some();
+        if self.chrome.file_menu_open() {
+            self.chrome.close_file_menu();
+            self.input.editor_has_focus = true;
+        } else if self.editing_citation.take().is_some() {
+            self.input.editor_has_focus = true;
+        } else if dismissed_block_menu {
+            self.clear_active_block_selection();
+            self.input.editor_has_focus = true;
+        } else if self.context_menu.take().is_some() || self.insert_picker.take().is_some() {
+            self.input.editor_has_focus = true;
+        } else if self.kill_ring_picker.is_some() {
+            self.kill_ring_picker = None;
+            self.input.editor_has_focus = true;
+        } else if self.chrome.settings_open() {
+            self.chrome.close_settings();
+            self.input.editor_has_focus = true;
+        } else if self.autocomplete.is_some() {
+            self.autocomplete = None;
+        }
+        Task::none()
+    }
+
+    fn jump_to_block(&mut self, block_idx: usize) -> Task<Message> {
+        self.input.editor_has_focus = true;
+        self.dismiss_pane_popups();
+        if let Some(tab_arc) = self.active_tab_model()
+            && let Ok(mut tab) = tab_arc.lock()
+        {
+            let doc_arc = Arc::clone(&tab.doc);
+            if let Ok(doc) = doc_arc.lock() {
+                let clamped_block = block_idx.min(doc.block_count().saturating_sub(1));
+                tab.session.cursor = DocPos::new(clamped_block, 0);
+                tab.session.clear_selection();
+                let max_scroll =
+                    (doc.total_height() - f64::from(tab.last_viewport_height) + 200.0).max(0.0);
+                tab.scroll_y = (doc.block_y_offset(clamped_block) - 48.0).clamp(0.0, max_scroll);
+            }
+        }
+        Task::none()
+    }
+}

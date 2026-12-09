@@ -1,0 +1,496 @@
+//! Low-level GPU quad emission, glyph rasterization, math layout emission, spellcheck underlines,
+//! active-word ghosts, and text range helpers shared across block renderers.
+
+use crate::theme::ThemePalette;
+use folio_core::{BlockData, DocPos, RunStyle, project_block_data};
+use folio_spell::{ActiveWordGhost, GhostKind, SpellSpan};
+use folio_typo::{
+    AlignmentMode, GlyphAtlas, GlyphKey, GlyphRequest, MathLayout, ParagraphLayoutEngine,
+    PositionedGlyph, PositionedParagraph, RasterMode, Rect, TypographyConfig,
+};
+use std::ops::Range;
+
+use super::{CachedBlockQuads, GpuQuad, VisibleCitationRect};
+
+/// Accumulator for GPU quads and primitive counters emitted during a single frame or cached block.
+pub(super) struct QuadSink {
+    pub(super) quads: Vec<GpuQuad>,
+    pub(super) rect_count: usize,
+    pub(super) glyph_count: usize,
+}
+
+impl QuadSink {
+    pub(super) fn with_capacity(cap: usize) -> Self {
+        Self {
+            quads: Vec::with_capacity(cap),
+            rect_count: 0,
+            glyph_count: 0,
+        }
+    }
+
+    pub(super) fn push_rect(&mut self, rect: Rect, color: [f32; 4], scale: f32) {
+        self.quads.push(GpuQuad {
+            pos_size: [
+                rect.x * scale,
+                rect.y * scale,
+                (rect.width * scale).max(1.0),
+                (rect.height * scale).max(1.0),
+            ],
+            uv_rect: [0.0; 4],
+            fg_color: color,
+            bg_color: color,
+            kind: 0,
+            _pad: [0; 3],
+        });
+        self.rect_count += 1;
+    }
+
+    pub(super) fn push_frame_border(&mut self, rect: Rect, border_col: [f32; 4], scale: f32) {
+        self.push_rect(
+            Rect {
+                x: rect.x,
+                y: rect.y,
+                width: rect.width,
+                height: 1.0,
+            },
+            border_col,
+            scale,
+        );
+        self.push_rect(
+            Rect {
+                x: rect.x,
+                y: rect.y + rect.height - 1.0,
+                width: rect.width,
+                height: 1.0,
+            },
+            border_col,
+            scale,
+        );
+        self.push_rect(
+            Rect {
+                x: rect.x,
+                y: rect.y,
+                width: 1.0,
+                height: rect.height,
+            },
+            border_col,
+            scale,
+        );
+        self.push_rect(
+            Rect {
+                x: rect.x + rect.width - 1.0,
+                y: rect.y,
+                width: 1.0,
+                height: rect.height,
+            },
+            border_col,
+            scale,
+        );
+    }
+
+    pub(super) fn push_wavy_underline(
+        &mut self,
+        origin: (f32, f32),
+        width: f32,
+        color: [f32; 4],
+        scale: f32,
+    ) {
+        let w_phys = (width * scale).max(2.0);
+        let h_phys = (3.6 * scale).max(3.6);
+        let x_phys = (origin.0 * scale).round();
+        let y_phys = (origin.1 * scale).round();
+        self.quads.push(GpuQuad {
+            pos_size: [x_phys, y_phys, w_phys, h_phys],
+            uv_rect: [0.0, 0.0, w_phys, h_phys],
+            fg_color: color,
+            bg_color: [5.5 * scale, 0.68 * scale, h_phys, 0.0],
+            kind: 3,
+            _pad: [0; 3],
+        });
+        self.rect_count += 1;
+    }
+
+    pub(super) fn emit_positioned_glyph(
+        &mut self,
+        g: &PositionedGlyph,
+        origin: (f32, f32),
+        style: GlyphDrawStyle,
+        atlas: &mut GlyphAtlas,
+    ) {
+        let phys_x = (origin.0 + g.x) * style.scale;
+        let phys_y = (origin.1 + g.y) * style.scale;
+        let (key, snapped_x) = GlyphKey::from_position(
+            GlyphRequest {
+                font_data: &g.font_data,
+                font_index: g.font_index,
+                glyph_id: g.glyph_id,
+                font_size: g.font_size * style.scale,
+                normalized_coords: g.normalized_coords.as_slice(),
+            },
+            phys_x,
+            style.raster_mode,
+        );
+        if let Some(ag) =
+            atlas.get_or_rasterize_with_coords(&g.font_data, key, g.normalized_coords.as_slice())
+        {
+            self.push_atlas_glyph(ag, atlas.dimensions(), (snapped_x, phys_y), style);
+        }
+    }
+
+    pub(super) fn emit_math_layout(
+        &mut self,
+        ml: &MathLayout,
+        origin: (f32, f32),
+        style: GlyphDrawStyle,
+        atlas: &mut GlyphAtlas,
+    ) {
+        for rule in &ml.rules {
+            self.push_rect(
+                Rect {
+                    x: origin.0 + rule.x,
+                    y: origin.1 + rule.y,
+                    width: rule.width,
+                    height: rule.height.max(1.0),
+                },
+                style.fg,
+                style.scale,
+            );
+        }
+
+        for mg in &ml.glyphs {
+            let phys_x = (origin.0 + mg.x) * style.scale;
+            let phys_y = (origin.1 + mg.y) * style.scale;
+            let (key, snapped_x) = GlyphKey::from_position(
+                GlyphRequest {
+                    font_data: &mg.font_data,
+                    font_index: mg.font_index,
+                    glyph_id: mg.glyph_id,
+                    font_size: mg.font_size * style.scale,
+                    normalized_coords: &[],
+                },
+                phys_x,
+                style.raster_mode,
+            );
+            if let Some(ag) = atlas.get_or_rasterize(&mg.font_data, key) {
+                self.push_atlas_glyph(ag, atlas.dimensions(), (snapped_x, phys_y), style);
+            }
+        }
+    }
+
+    fn push_atlas_glyph(
+        &mut self,
+        ag: folio_typo::AtlasGlyph,
+        atlas_dims: (u32, u32),
+        pos_phys: (f32, f32),
+        style: GlyphDrawStyle,
+    ) {
+        let inv_aw = 1.0 / atlas_dims.0 as f32;
+        let inv_ah = 1.0 / atlas_dims.1 as f32;
+        let gx = pos_phys.0 + ag.placement_left as f32;
+        let gy = pos_phys.1.round() - ag.placement_top as f32;
+        self.quads.push(GpuQuad {
+            pos_size: [gx, gy, ag.width as f32, ag.height as f32],
+            uv_rect: [
+                ag.atlas_x as f32 * inv_aw,
+                ag.atlas_y as f32 * inv_ah,
+                (ag.atlas_x + ag.width) as f32 * inv_aw,
+                (ag.atlas_y + ag.height) as f32 * inv_ah,
+            ],
+            fg_color: style.fg,
+            bg_color: style.bg,
+            kind: if ag.is_lcd { 2 } else { 1 },
+            _pad: [0; 3],
+        });
+        self.glyph_count += 1;
+    }
+}
+
+/// Color, scale, and rasterization mode for emitting one glyph or math run.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct GlyphDrawStyle {
+    pub(super) fg: [f32; 4],
+    pub(super) bg: [f32; 4],
+    pub(super) scale: f32,
+    pub(super) raster_mode: RasterMode,
+}
+
+/// Parameters for emitting spellcheck wavy underlines across one block.
+pub(super) struct SpellUnderlineParams<'a> {
+    pub(super) proj: &'a folio_core::DisplayProjection,
+    pub(super) laid: &'a PositionedParagraph,
+    pub(super) spans: &'a [SpellSpan],
+    pub(super) cursor_in_block: Option<usize>,
+    pub(super) focused_range: Option<&'a Range<usize>>,
+    pub(super) origin: (f32, f32),
+    pub(super) color: [f32; 4],
+    pub(super) scale: f32,
+}
+
+/// Parameters for rendering an inline word completion or autocorrect ghost at the caret.
+pub(super) struct WordGhostParams<'a> {
+    pub(super) ghost: &'a ActiveWordGhost,
+    pub(super) laid: &'a PositionedParagraph,
+    pub(super) local_caret: Rect,
+    pub(super) origin: (f32, f32),
+    pub(super) typo: &'a TypographyConfig,
+    pub(super) palette: &'a ThemePalette,
+    pub(super) scale: f32,
+    pub(super) raster_mode: RasterMode,
+}
+
+/// Physical and logical offsets used to stamp a cached block into the viewport frame.
+pub(super) struct CachedQuadShift {
+    pub(super) shift_x_phys: f32,
+    pub(super) shift_y_phys: f32,
+    pub(super) origin_x_logical: f32,
+    pub(super) origin_y_logical: f32,
+    pub(super) block_idx: usize,
+}
+
+pub(super) fn hash_spell_spans(spans: &[SpellSpan]) -> u64 {
+    if spans.is_empty() {
+        return 0;
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for sp in spans {
+        for v in [sp.raw_range.start as u64, sp.raw_range.end as u64] {
+            h ^= v;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    if h == 0 { 1 } else { h }
+}
+
+pub(super) fn emit_spell_underlines(params: &SpellUnderlineParams<'_>, sink: &mut QuadSink) {
+    for sp in params.spans {
+        let is_focused = params.focused_range.is_some_and(|fr| fr == &sp.raw_range);
+        if !is_focused
+            && let Some(raw_c) = params.cursor_in_block
+            && sp.raw_range.start <= raw_c
+            && raw_c <= sp.raw_range.end
+        {
+            // Suppress wavy underline on the word actively being typed under the caret.
+            continue;
+        }
+        let disp_start = params.proj.raw_to_display(sp.raw_range.start);
+        let disp_end = params.proj.raw_to_display(sp.raw_range.end);
+        if disp_start >= disp_end {
+            continue;
+        }
+        emit_span_wavy_lines(params, disp_start..disp_end, sink);
+    }
+}
+
+fn emit_span_wavy_lines(
+    params: &SpellUnderlineParams<'_>,
+    disp_range: Range<usize>,
+    sink: &mut QuadSink,
+) {
+    for line in &params.laid.lines {
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        for g in &line.glyphs {
+            if g.display_byte_range.start < disp_range.end
+                && g.display_byte_range.end > disp_range.start
+            {
+                min_x = min_x.min(g.x);
+                max_x = max_x.max(g.x + g.advance);
+            }
+        }
+        if min_x.is_finite() && max_x > min_x {
+            sink.push_wavy_underline(
+                (
+                    params.origin.0 + min_x,
+                    params.origin.1 + line.baseline_y + 1.8,
+                ),
+                max_x - min_x,
+                params.color,
+                params.scale,
+            );
+        }
+    }
+}
+
+pub(super) fn emit_active_word_ghost(
+    params: &WordGhostParams<'_>,
+    layout_engine: &mut ParagraphLayoutEngine,
+    atlas: &mut GlyphAtlas,
+    sink: &mut QuadSink,
+) {
+    let text = params.ghost.display_ghost_text();
+    if text.is_empty() {
+        return;
+    }
+
+    // Locate the line containing the caret so ghost glyphs sit on the exact same baseline.
+    let active_line = params.laid.lines.iter().min_by(|a, b| {
+        let da = (a.y_top - params.local_caret.y).abs();
+        let db = (b.y_top - params.local_caret.y).abs();
+        da.total_cmp(&db)
+    });
+    let Some(line) = active_line else {
+        return;
+    };
+
+    let has_trailing_glyphs = line
+        .glyphs
+        .iter()
+        .any(|g| g.x >= params.local_caret.x - 0.5 && g.advance > 0.0);
+
+    let mut ghost_typo = params.typo.clone();
+    ghost_typo.alignment = AlignmentMode::RaggedRight;
+    ghost_typo.enable_hyphenation = false;
+    ghost_typo.measure_px = 600.0;
+
+    let ghost_proj = project_block_data(&BlockData::text(&text), None, |_| None);
+    let ghost_laid = layout_engine.layout_projection(&ghost_proj, &ghost_typo);
+    let Some(g_line) = ghost_laid.lines.first() else {
+        return;
+    };
+
+    let ghost_w: f32 = g_line.glyphs.last().map(|g| g.x + g.advance).unwrap_or(0.0);
+    if ghost_w <= 0.5 {
+        return;
+    }
+
+    let ghost_x = params.origin.0 + params.local_caret.x + 2.0;
+    let baseline_shift_y = params.origin.1 + line.baseline_y - g_line.baseline_y;
+
+    // When editing mid-line (glyphs exist to the right of the caret) or showing an autocorrect
+    // hint, back the ghost with a subtle paper pill so it never collides visually with prose.
+    let bg_color = if has_trailing_glyphs || params.ghost.kind == GhostKind::Autocorrect {
+        let pad_x = 4.0;
+        let pill_x = ghost_x - pad_x * 0.5;
+        let pill_y = params.origin.1 + line.y_top + 2.0;
+        let pill_w = ghost_w + pad_x * 1.5;
+        let pill_h = (line.line_height - 4.0).max(16.0);
+        sink.push_rect(
+            Rect {
+                x: pill_x - 1.0,
+                y: pill_y - 1.0,
+                width: pill_w + 2.0,
+                height: pill_h + 2.0,
+            },
+            params.palette.border,
+            params.scale,
+        );
+        sink.push_rect(
+            Rect {
+                x: pill_x,
+                y: pill_y,
+                width: pill_w,
+                height: pill_h,
+            },
+            params.palette.paper,
+            params.scale,
+        );
+        params.palette.paper
+    } else {
+        params.palette.paper
+    };
+
+    let fg_color = match params.ghost.kind {
+        GhostKind::Completion => params.palette.dimmed_ink,
+        GhostKind::Autocorrect => params.palette.muted_ink,
+    };
+    let draw_style = GlyphDrawStyle {
+        fg: fg_color,
+        bg: bg_color,
+        scale: params.scale,
+        raster_mode: params.raster_mode,
+    };
+
+    for g in &g_line.glyphs {
+        sink.emit_positioned_glyph(g, (ghost_x, baseline_shift_y), draw_style, atlas);
+    }
+}
+
+pub(super) fn append_shifted_cached_quads(
+    cached: &CachedBlockQuads,
+    shift: CachedQuadShift,
+    sink: &mut QuadSink,
+    citation_rects: &mut Vec<VisibleCitationRect>,
+) {
+    sink.quads.reserve(cached.quads.len());
+    for q in &cached.quads {
+        let mut shifted = *q;
+        shifted.pos_size[0] += shift.shift_x_phys;
+        shifted.pos_size[1] += shift.shift_y_phys;
+        sink.quads.push(shifted);
+    }
+    sink.rect_count += cached.rect_count;
+    sink.glyph_count += cached.glyph_count;
+    for cr in &cached.citation_rects {
+        citation_rects.push(VisibleCitationRect {
+            block_idx: shift.block_idx,
+            keys: cr.keys.clone(),
+            x: shift.origin_x_logical + cr.x,
+            y: shift.origin_y_logical + cr.y,
+            width: cr.width,
+            height: cr.height,
+        });
+    }
+}
+
+pub(super) fn choose_glyph_color(
+    style: RunStyle,
+    dimmed: bool,
+    palette: &ThemePalette,
+) -> [f32; 4] {
+    if dimmed {
+        return palette.dimmed_ink;
+    }
+    if style.is_syntax_marker() {
+        return palette.muted_ink;
+    }
+    if style.is_citation() || style.is_link() || style.is_footnote_ref() {
+        return palette.accent;
+    }
+    palette.ink
+}
+
+pub(super) fn intersect_docpos_to_display(
+    sel: &Range<DocPos>,
+    block_idx: usize,
+    raw_len: usize,
+    proj: &folio_core::DisplayProjection,
+) -> Option<Range<usize>> {
+    if block_idx < sel.start.block || block_idx > sel.end.block {
+        return None;
+    }
+    let raw_start = if block_idx == sel.start.block {
+        sel.start.offset.min(raw_len)
+    } else {
+        0
+    };
+    let raw_end = if block_idx == sel.end.block {
+        sel.end.offset.min(raw_len)
+    } else {
+        raw_len
+    };
+    if raw_start >= raw_end {
+        return None;
+    }
+    let ds = proj.raw_to_display(raw_start);
+    let de = proj.raw_to_display(raw_end);
+    (ds < de).then_some(ds..de)
+}
+
+pub(super) fn sentence_range_around(text: &str, byte_pos: usize) -> Range<usize> {
+    let clamped = byte_pos.min(text.len());
+    let mut start = 0usize;
+    for (idx, ch) in text[..clamped].char_indices().rev() {
+        if matches!(ch, '.' | '!' | '?' | '\n') {
+            start = idx + ch.len_utf8();
+            break;
+        }
+    }
+    let mut end = text.len();
+    for (rel, ch) in text[clamped..].char_indices() {
+        if matches!(ch, '.' | '!' | '?' | '\n') {
+            end = clamped + rel + ch.len_utf8();
+            break;
+        }
+    }
+    start..end
+}

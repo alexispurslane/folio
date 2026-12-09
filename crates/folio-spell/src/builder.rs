@@ -957,6 +957,71 @@ fn load_wiktionary_parallel(dz_path: &Path) -> Result<(usize, HashMap<String, u6
     Ok((total_entries, merged))
 }
 
+struct DictSliceParser {
+    synced: bool,
+    headword: Option<String>,
+    body_lines: Vec<String>,
+    count: usize,
+    local_map: HashMap<String, u64>,
+}
+
+impl DictSliceParser {
+    fn new(synced: bool) -> Self {
+        Self {
+            synced,
+            headword: None,
+            body_lines: Vec::with_capacity(64),
+            count: 0,
+            local_map: HashMap::with_capacity(96_000),
+        }
+    }
+
+    fn is_idle(&self) -> bool {
+        self.headword.is_none() && self.synced
+    }
+
+    /// Feeds one uncompressed line into the parser. Returns `true` once the slice has
+    /// finished its trailing boundary entry past `end_chunk`.
+    fn feed_line(&mut self, line: &str, in_owned_range: bool) -> bool {
+        if !self.synced {
+            if line.starts_with("Ref: ") {
+                self.synced = true;
+            }
+            return false;
+        }
+        if line.is_empty() || line.starts_with(char::is_whitespace) {
+            if self.headword.is_some() {
+                self.body_lines.push(line.to_owned());
+            }
+            return false;
+        }
+        if let Some(hw) = self.headword.take() {
+            parse_wiktionary_entry(&hw, &self.body_lines, &mut self.local_map);
+            self.body_lines.clear();
+            self.count += 1;
+        }
+        if !in_owned_range {
+            // Next headword belongs to the next thread's slice.
+            return true;
+        }
+        if !line.starts_with("00-database-")
+            && !line.starts_with("http://")
+            && !line.starts_with("Ref: ")
+        {
+            self.headword = Some(line.to_owned());
+        }
+        false
+    }
+
+    fn finish(mut self) -> (usize, HashMap<String, u64>) {
+        if let Some(hw) = self.headword.take() {
+            parse_wiktionary_entry(&hw, &self.body_lines, &mut self.local_map);
+            self.count += 1;
+        }
+        (self.count, self.local_map)
+    }
+}
+
 /// Processes all Wiktionary entries whose headword starts inside `[start_chunk, end_chunk)`.
 /// Non-zero slices skip past the first `Ref: ` boundary line so split entries are parsed once.
 fn process_dictzip_slice(
@@ -966,16 +1031,12 @@ fn process_dictzip_slice(
     end_chunk: usize,
 ) -> Result<(usize, HashMap<String, u64>), String> {
     let mut f = File::open(dz_path).map_err(|e| e.to_string())?;
-    let mut local_map: HashMap<String, u64> = HashMap::with_capacity(96_000);
-    let mut count = 0usize;
+    let mut parser = DictSliceParser::new(start_chunk == 0);
 
     let mut comp_buf = Vec::with_capacity(65_536);
     let mut out_buf = Vec::with_capacity(idx.uncompressed_chunk_len + 4096);
     let mut line_carry = Vec::<u8>::new();
-
-    let mut synced = start_chunk == 0;
-    let mut headword: Option<String> = None;
-    let mut body_lines: Vec<String> = Vec::with_capacity(64);
+    let mut scratch = vec![0u8; 32_768];
 
     let total_chunks = idx.chunk_sizes.len();
     let mut chunk_idx = start_chunk;
@@ -983,7 +1044,7 @@ fn process_dictzip_slice(
     while chunk_idx < total_chunks {
         let in_owned_range = chunk_idx < end_chunk;
         // Once past owned range and we finished the trailing boundary entry, stop.
-        if !in_owned_range && headword.is_none() && synced {
+        if !in_owned_range && parser.is_idle() {
             break;
         }
 
@@ -996,7 +1057,6 @@ fn process_dictzip_slice(
         out_buf.clear();
         let mut decomp = Decompress::new(false);
         let mut in_pos = 0usize;
-        let mut scratch = [0u8; 32_768];
         loop {
             let before_in = decomp.total_in() as usize;
             let before_out = decomp.total_out() as usize;
@@ -1016,44 +1076,25 @@ fn process_dictzip_slice(
 
         let mut start = 0usize;
         for (i, &b) in out_buf.iter().enumerate() {
-            if b == b'\n' {
-                let raw_line = if line_carry.is_empty() {
-                    &out_buf[start..i]
-                } else {
-                    line_carry.extend_from_slice(&out_buf[start..i]);
-                    line_carry.as_slice()
-                };
-                let line = String::from_utf8_lossy(raw_line);
-                let line = line.strip_suffix('\r').unwrap_or(&line);
-
-                if !synced {
-                    if line.starts_with("Ref: ") {
-                        synced = true;
-                    }
-                } else if !line.is_empty() && !line.starts_with(char::is_whitespace) {
-                    if let Some(hw) = headword.take() {
-                        parse_wiktionary_entry(&hw, &body_lines, &mut local_map);
-                        body_lines.clear();
-                        count += 1;
-                    }
-                    if !in_owned_range {
-                        // Next headword belongs to the next thread's slice.
-                        line_carry.clear();
-                        return Ok((count, local_map));
-                    }
-                    if !line.starts_with("00-database-")
-                        && !line.starts_with("http://")
-                        && !line.starts_with("Ref: ")
-                    {
-                        headword = Some(line.to_owned());
-                    }
-                } else if headword.is_some() {
-                    body_lines.push(line.to_owned());
-                }
-
-                line_carry.clear();
-                start = i + 1;
+            if b != b'\n' {
+                continue;
             }
+            let raw_line = if line_carry.is_empty() {
+                &out_buf[start..i]
+            } else {
+                line_carry.extend_from_slice(&out_buf[start..i]);
+                line_carry.as_slice()
+            };
+            let line = String::from_utf8_lossy(raw_line);
+            let line = line.strip_suffix('\r').unwrap_or(&line);
+
+            if parser.feed_line(line, in_owned_range) {
+                line_carry.clear();
+                return Ok((parser.count, parser.local_map));
+            }
+
+            line_carry.clear();
+            start = i + 1;
         }
         if start < out_buf.len() {
             line_carry.extend_from_slice(&out_buf[start..]);
@@ -1062,12 +1103,7 @@ fn process_dictzip_slice(
         chunk_idx += 1;
     }
 
-    if let Some(hw) = headword.take() {
-        parse_wiktionary_entry(&hw, &body_lines, &mut local_map);
-        count += 1;
-    }
-
-    Ok((count, local_map))
+    Ok(parser.finish())
 }
 
 /// Parses one Wiktionary DICT entry and inserts valid English / academic-loanword entries.

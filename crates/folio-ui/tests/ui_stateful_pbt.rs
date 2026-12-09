@@ -702,8 +702,7 @@ impl ModelDoc {
         title: String,
         path: Option<PathBuf>,
         blocks: Vec<ModelBlock>,
-        citation_style: CitationStyle,
-        placement: BibliographyPlacement,
+        cite_cfg: DocumentCitationSettings,
         has_custom_citations: bool,
     ) -> Self {
         Self {
@@ -714,8 +713,8 @@ impl ModelDoc {
             undo_log: Vec::new(),
             undo_cursor: None,
             redo_indices: Vec::new(),
-            citation_style,
-            placement,
+            citation_style: cite_cfg.citation_style,
+            placement: cite_cfg.placement,
             has_custom_citations,
         }
     }
@@ -1303,17 +1302,7 @@ impl ReferenceUiModel {
             settings.record_recent_file(p);
         }
 
-        docs.insert(
-            1,
-            ModelDoc::new(
-                title,
-                path,
-                blocks,
-                cite_cfg.citation_style,
-                cite_cfg.placement,
-                has_custom,
-            ),
-        );
+        docs.insert(1, ModelDoc::new(title, path, blocks, cite_cfg, has_custom));
 
         Self {
             docs,
@@ -1361,6 +1350,17 @@ impl ReferenceUiModel {
         self.layout.panes().get(dfs_idx).map(|p| p.id)
     }
 
+    fn reorder_tab_in_pane(&mut self, from_pid: usize, from_tab: usize, slot: usize) {
+        if let Some((tabs, active)) = self.layout.find_leaf_mut(from_pid) {
+            let doc = tabs.remove(from_tab);
+            let raw_slot = if slot > from_tab { slot - 1 } else { slot };
+            let insert_at = raw_slot.min(tabs.len());
+            tabs.insert(insert_at, doc);
+            *active = insert_at;
+        }
+        self.focused_pane_id = from_pid;
+    }
+
     fn new_tab(&mut self) {
         let id = self.next_doc_id;
         self.next_doc_id += 1;
@@ -1371,8 +1371,10 @@ impl ReferenceUiModel {
                 title,
                 None,
                 vec![ModelBlock::new(BlockType::Heading1, "Untitled")],
-                self.settings.citation_style,
-                self.settings.placement,
+                DocumentCitationSettings {
+                    citation_style: self.settings.citation_style,
+                    placement: self.settings.placement,
+                },
                 false,
             ),
         );
@@ -1402,14 +1404,7 @@ impl ReferenceUiModel {
         let cite_cfg = self.settings.citation_settings_for_path(Some(&path));
         self.docs.insert(
             id,
-            ModelDoc::new(
-                title,
-                Some(path.clone()),
-                blocks,
-                cite_cfg.citation_style,
-                cite_cfg.placement,
-                has_custom,
-            ),
+            ModelDoc::new(title, Some(path.clone()), blocks, cite_cfg, has_custom),
         );
         if let Some((tabs, active)) = self.layout.find_leaf_mut(self.focused_pane_id) {
             tabs.push(id);
@@ -1501,17 +1496,7 @@ impl ReferenceUiModel {
             match zone {
                 SimDropZone::Center => return,
                 SimDropZone::TabSlot(slot) => {
-                    if let Some((tabs, active)) = self.layout.find_leaf_mut(from_pid) {
-                        let doc = tabs.remove(from_tab);
-                        let insert_at = if slot > from_tab {
-                            (slot - 1).min(tabs.len())
-                        } else {
-                            slot.min(tabs.len())
-                        };
-                        tabs.insert(insert_at, doc);
-                        *active = insert_at;
-                    }
-                    self.focused_pane_id = from_pid;
+                    self.reorder_tab_in_pane(from_pid, from_tab, slot);
                     return;
                 }
                 SimDropZone::Left | SimDropZone::Right | SimDropZone::Top | SimDropZone::Bottom => {
@@ -1751,19 +1736,19 @@ fn boot_headless_app(settings_path: PathBuf, cli_paths: Vec<PathBuf>) -> FolioAp
     app
 }
 
-fn assert_app_matches_model(
-    app: &mut FolioApp,
+struct StepCheckCtx<'a> {
+    settings_path: &'a Path,
+    step_idx: usize,
+    action: &'a UiAction,
+    verify_render_cache: bool,
+}
+
+fn assert_panes_and_doc_match(
+    snap: &folio_ui::app::FolioUiSnapshot,
     model: &ReferenceUiModel,
-    settings_path: &Path,
     step_idx: usize,
     action: &UiAction,
-    verify_render_cache: bool,
 ) {
-    app.check_internal_invariants();
-    app.flush_background_workers_sync();
-    let snap = app.inspect_ui_state();
-
-    // 1. Nested split-pane geometry (`PaneRect` in `[0, 1]^2`), tab titles, dirty dots, active tab, focus
     let expected_panes = model.expected_panes_view();
     assert_eq!(
         snap.panes.len(),
@@ -1802,7 +1787,6 @@ fn assert_app_matches_model(
         "step {step_idx} ({action:?}): focused pane index diverged"
     );
 
-    // 2. Exact block types, plain-String text content, and model-derived document statistics!
     let active_model = model.active_doc();
     assert_eq!(
         snap.active_doc_blocks,
@@ -1819,8 +1803,6 @@ fn assert_app_matches_model(
         active_model.paragraph_count(),
         "step {step_idx} ({action:?}): live status-bar paragraph_count diverged from model"
     );
-
-    // 3. Per-document citation settings vs global defaults (strict separation!)
     assert_eq!(
         snap.active_doc_citation_style,
         Some(active_model.citation_style),
@@ -1843,14 +1825,22 @@ fn assert_app_matches_model(
         snap.default_placement, model.settings.placement,
         "step {step_idx} ({action:?}): global default placement diverged"
     );
+}
 
-    // 4. Chrome overlays, sidebars, and recent files
+fn assert_chrome_and_oracles_match(
+    app: &FolioApp,
+    snap: &folio_ui::app::FolioUiSnapshot,
+    model: &ReferenceUiModel,
+    ctx: &StepCheckCtx<'_>,
+) {
+    let step_idx = ctx.step_idx;
+    let action = ctx.action;
     assert_eq!(
-        snap.outline_open, model.settings.outline_open,
+        snap.panels.outline_open, model.settings.panels.outline_open,
         "step {step_idx}: outline_open"
     );
     assert_eq!(
-        snap.right_panel_open, model.settings.right_panel_open,
+        snap.panels.right_panel_open, model.settings.panels.right_panel_open,
         "step {step_idx}: right_panel_open"
     );
     assert_eq!(
@@ -1858,7 +1848,7 @@ fn assert_app_matches_model(
         "step {step_idx}: right_drawer_tab"
     );
     assert_eq!(
-        snap.settings_open, model.settings_open,
+        snap.overlays.settings_open, model.settings_open,
         "step {step_idx}: settings_open"
     );
     assert_eq!(
@@ -1866,7 +1856,7 @@ fn assert_app_matches_model(
         "step {step_idx}: settings_tab"
     );
     assert_eq!(
-        snap.file_menu_open, model.file_menu_open,
+        snap.overlays.file_menu_open, model.file_menu_open,
         "step {step_idx}: file_menu_open"
     );
     assert_eq!(
@@ -1882,12 +1872,11 @@ fn assert_app_matches_model(
         "recent_files exceeded MAX_RECENT_FILES"
     );
     assert!(
-        !snap.is_dragging_tab,
+        !snap.overlays.is_dragging_tab,
         "step {step_idx} ({action:?}): dragging_tab must never remain stuck active"
     );
 
-    // 5. Live Outline recomputation oracle derived purely from `ModelDoc::blocks`
-    if snap.outline_open {
+    if snap.panels.outline_open {
         let fresh_headings = app.recompute_active_headings();
         assert_eq!(
             snap.active_doc_headings, fresh_headings,
@@ -1895,12 +1884,11 @@ fn assert_app_matches_model(
         );
         assert_eq!(
             snap.active_doc_headings,
-            active_model.headings(),
+            model.active_doc().headings(),
             "step {step_idx} ({action:?}): Outline headings diverged from model blocks"
         );
     }
 
-    // 6. Spellcheck badge & exact issue-range differential oracle (when real en.fst is loaded)
     if !shared_spell_dict().is_empty() {
         let fresh_issues = app.recompute_active_spell_issues();
         assert_eq!(
@@ -1915,55 +1903,110 @@ fn assert_app_matches_model(
         }
     }
 
-    // 7. Persisted settings.json disk consistency oracle
-    if settings_path.exists() {
-        let on_disk = AppSettings::load_from_path(settings_path);
+    if ctx.settings_path.exists() {
+        let on_disk = AppSettings::load_from_path(ctx.settings_path);
         assert_eq!(
             on_disk,
             model.settings.clone().sanitized(),
             "step {step_idx} ({action:?}): settings.json on disk diverged from model"
         );
     }
+}
 
-    // 8. Cross-document multi-pane render-cache differential oracle using each pane's actual rect width!
-    if verify_render_cache {
-        for pane in &snap.panes {
-            let pane_w = (1280.0 * pane.rect.width).max(240.0);
-            let pane_h = (760.0 * pane.rect.height).max(200.0);
-            let (cached, uncached) = app
-                .render_pane_cached_vs_uncached(pane.pane_id, pane_w, pane_h)
-                .expect("visible pane renders cached vs uncached pair");
-            assert_eq!(
-                cached.glyph_count, uncached.glyph_count,
-                "step {step_idx} ({action:?}): pane {:?} cached glyph_count ({}) != fresh uncached ({})",
-                pane.pane_id, cached.glyph_count, uncached.glyph_count
-            );
-            assert_eq!(
-                cached.rect_count, uncached.rect_count,
-                "step {step_idx} ({action:?}): pane {:?} cached rect_count ({}) != fresh uncached ({})",
-                pane.pane_id, cached.rect_count, uncached.rect_count
-            );
-            assert_eq!(
-                cached.visible_blocks, uncached.visible_blocks,
-                "step {step_idx} ({action:?}): pane {:?} visible_blocks diverged from uncached render",
-                pane.pane_id
-            );
-            assert_eq!(
-                cached.block_rects.len(),
-                uncached.block_rects.len(),
-                "step {step_idx} ({action:?}): pane {:?} block_rects count diverged",
-                pane.pane_id
-            );
-        }
+fn assert_render_cache_matches(
+    app: &FolioApp,
+    snap: &folio_ui::app::FolioUiSnapshot,
+    step_idx: usize,
+    action: &UiAction,
+) {
+    for pane in &snap.panes {
+        let pane_w = (1280.0 * pane.rect.width).max(240.0);
+        let pane_h = (760.0 * pane.rect.height).max(200.0);
+        let (cached, uncached) = app
+            .render_pane_cached_vs_uncached(pane.pane_id, pane_w, pane_h)
+            .expect("visible pane renders cached vs uncached pair");
+        assert_eq!(
+            cached.glyph_count, uncached.glyph_count,
+            "step {step_idx} ({action:?}): pane {:?} cached glyph_count ({}) != fresh uncached ({})",
+            pane.pane_id, cached.glyph_count, uncached.glyph_count
+        );
+        assert_eq!(
+            cached.rect_count, uncached.rect_count,
+            "step {step_idx} ({action:?}): pane {:?} cached rect_count ({}) != fresh uncached ({})",
+            pane.pane_id, cached.rect_count, uncached.rect_count
+        );
+        assert_eq!(
+            cached.visible_blocks, uncached.visible_blocks,
+            "step {step_idx} ({action:?}): pane {:?} visible_blocks diverged from uncached render",
+            pane.pane_id
+        );
+        assert_eq!(
+            cached.block_rects.len(),
+            uncached.block_rects.len(),
+            "step {step_idx} ({action:?}): pane {:?} block_rects count diverged",
+            pane.pane_id
+        );
     }
+}
+
+fn assert_app_matches_model(app: &mut FolioApp, model: &ReferenceUiModel, ctx: &StepCheckCtx<'_>) {
+    app.check_internal_invariants();
+    app.flush_background_workers_sync();
+    let snap = app.inspect_ui_state();
+    assert_panes_and_doc_match(&snap, model, ctx.step_idx, ctx.action);
+    assert_chrome_and_oracles_match(app, &snap, model, ctx);
+    if ctx.verify_render_cache {
+        assert_render_cache_matches(app, &snap, ctx.step_idx, ctx.action);
+    }
+}
+
+struct StepHarness<'a> {
+    fixtures: &'a [PathBuf],
+    save_paths: &'a [PathBuf],
+    settings_path: &'a Path,
 }
 
 fn execute_step(
     app: &mut FolioApp,
     model: &mut ReferenceUiModel,
-    fixtures: &[PathBuf],
-    save_paths: &[PathBuf],
-    settings_path: &Path,
+    harness: &StepHarness<'_>,
+    action: &UiAction,
+) {
+    match action {
+        UiAction::NewTab
+        | UiAction::OpenFixtureOrSaved(_)
+        | UiAction::SelectTab { .. }
+        | UiAction::CloseTab { .. }
+        | UiAction::SaveActiveToSlot(_)
+        | UiAction::DragTab { .. }
+        | UiAction::SplitPaneKeyboard { .. }
+        | UiAction::FocusNextPane
+        | UiAction::FocusPaneClick(_)
+        | UiAction::NextTabKeyboard
+        | UiAction::CloseTabKeyboard
+        | UiAction::CloseCurrentPane
+        | UiAction::KeepOnlyCurrentPane => execute_workspace_action(app, model, harness, action),
+
+        UiAction::TypeInBlock { .. }
+        | UiAction::PressEnter { .. }
+        | UiAction::PressBackspace { .. }
+        | UiAction::InsertBlock { .. }
+        | UiAction::ConvertBlock { .. }
+        | UiAction::DuplicateBlock(_)
+        | UiAction::DeleteBlock(_)
+        | UiAction::MoveBlock { .. }
+        | UiAction::ContextUndo
+        | UiAction::ContextRedo => execute_editing_action(app, model, action),
+
+        UiAction::MutateSetting(m) => execute_typo_mutation(app, model, *m),
+        _ => execute_chrome_and_settings_action(app, model, harness, action),
+    }
+}
+
+fn execute_workspace_action(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    harness: &StepHarness<'_>,
     action: &UiAction,
 ) {
     let pane_ids: Vec<PaneId> = app
@@ -1972,6 +2015,8 @@ fn execute_step(
         .iter()
         .map(|p| p.pane_id)
         .collect();
+    let fixtures = harness.fixtures;
+    let save_paths = harness.save_paths;
     match action {
         UiAction::NewTab => {
             let focused = app.workspace.focused_pane;
@@ -2026,33 +2071,12 @@ fn execute_step(
             to_pane_slot,
             zone,
         } => {
-            let fp_idx = from_pane_slot % pane_ids.len();
-            let tp_idx = to_pane_slot % pane_ids.len();
-            let from_pid = pane_ids[fp_idx];
-            let to_pid = pane_ids[tp_idx];
-            let tabs_len = app
-                .workspace
-                .tabs_of(from_pid)
-                .map_or(1, |t| t.len())
-                .max(1);
-            let ft_idx = from_tab_slot % tabs_len;
-            let title = app
-                .workspace
-                .tabs_of(from_pid)
-                .and_then(|t| t.get(ft_idx))
-                .map(|t| t.title.clone())
-                .unwrap_or_default();
-
-            let _ = app.update(Message::TabDragStart(from_pid, ft_idx, title));
-            if pane_ids.len() == 1 && tabs_len <= 1 {
-                assert!(
-                    !app.inspect_ui_state().is_dragging_tab,
-                    "lone tab drag in single pane must NOT activate dragging_tab"
-                );
-            }
-            let _ = app.update(Message::TabHoverDrop(Some((to_pid, zone.to_drop_zone()))));
-            let _ = app.update(Message::TabDropOn(to_pid, zone.to_drop_zone()));
-            model.drag_tab(fp_idx, ft_idx, tp_idx, *zone);
+            execute_drag_tab_action(
+                app,
+                model,
+                &pane_ids,
+                (*from_pane_slot, *from_tab_slot, *to_pane_slot, *zone),
+            );
         }
         UiAction::SplitPaneKeyboard { vertical } => {
             let focused = app.workspace.focused_pane;
@@ -2115,6 +2139,48 @@ fn execute_step(
             }));
             model.keep_only_current_pane();
         }
+        _ => {}
+    }
+}
+
+fn execute_drag_tab_action(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    pane_ids: &[PaneId],
+    drag: (usize, usize, usize, SimDropZone),
+) {
+    let (from_pane_slot, from_tab_slot, to_pane_slot, zone) = drag;
+    let fp_idx = from_pane_slot % pane_ids.len();
+    let tp_idx = to_pane_slot % pane_ids.len();
+    let from_pid = pane_ids[fp_idx];
+    let to_pid = pane_ids[tp_idx];
+    let tabs_len = app
+        .workspace
+        .tabs_of(from_pid)
+        .map_or(1, |t| t.len())
+        .max(1);
+    let ft_idx = from_tab_slot % tabs_len;
+    let title = app
+        .workspace
+        .tabs_of(from_pid)
+        .and_then(|t| t.get(ft_idx))
+        .map(|t| t.title.clone())
+        .unwrap_or_default();
+
+    let _ = app.update(Message::TabDragStart(from_pid, ft_idx, title));
+    if pane_ids.len() == 1 && tabs_len <= 1 {
+        assert!(
+            !app.inspect_ui_state().overlays.is_dragging_tab,
+            "lone tab drag in single pane must NOT activate dragging_tab"
+        );
+    }
+    let _ = app.update(Message::TabHoverDrop(Some((to_pid, zone.to_drop_zone()))));
+    let _ = app.update(Message::TabDropOn(to_pid, zone.to_drop_zone()));
+    model.drag_tab(fp_idx, ft_idx, tp_idx, zone);
+}
+
+fn execute_editing_action(app: &mut FolioApp, model: &mut ReferenceUiModel, action: &UiAction) {
+    match action {
         UiAction::TypeInBlock {
             block_slot,
             pos_kind,
@@ -2210,25 +2276,65 @@ fn execute_step(
             let _ = app.update(Message::ContextRedo);
             model.active_doc_mut().redo();
         }
-        UiAction::ToggleOutline => {
-            let _ = app.update(Message::ToggleOutline);
-            model.file_menu_open = false;
-            model.file_menu_sub = FileMenuSubmenu::None;
-            model.settings.outline_open = !model.settings.outline_open;
+        _ => {}
+    }
+}
+
+fn execute_typo_mutation(app: &mut FolioApp, model: &mut ReferenceUiModel, m: TypoMutation) {
+    match m {
+        TypoMutation::Theme(t) => {
+            let _ = app.update(Message::SelectTheme(ThemeChoice(t)));
+            model.settings.theme = t;
         }
-        UiAction::ToggleRightPanel => {
-            let _ = app.update(Message::ToggleRightPanel);
-            model.file_menu_open = false;
-            model.file_menu_sub = FileMenuSubmenu::None;
-            model.settings.right_panel_open = !model.settings.right_panel_open;
+        TypoMutation::Font(f) => {
+            let _ = app.update(Message::SelectArticleFont(FontChoice(f)));
+            model.settings.article_font = f;
         }
-        UiAction::SelectRightDrawer(drawer) => {
-            let _ = app.update(Message::SelectRightDrawer(*drawer));
-            model.file_menu_open = false;
-            model.file_menu_sub = FileMenuSubmenu::None;
-            model.settings.right_panel_open = true;
-            model.settings.right_drawer_tab = *drawer;
+        TypoMutation::Alignment(a) => {
+            let _ = app.update(Message::SetAlignment(a));
+            model.settings.alignment = a;
         }
+        TypoMutation::Raster(r) => {
+            let _ = app.update(Message::SetRasterMode(RasterChoice(r)));
+            model.settings.raster_mode = r;
+        }
+        TypoMutation::Ligatures(v) => {
+            let _ = app.update(Message::SetLigatures(v));
+            model.settings.opentype.enable_ligatures = v;
+        }
+        TypoMutation::Hyphenation(v) => {
+            let _ = app.update(Message::SetHyphenation(v));
+            model.settings.opentype.enable_hyphenation = v;
+        }
+        TypoMutation::HangingPunct(v) => {
+            let _ = app.update(Message::SetHangingPunctuation(v));
+            model.settings.opentype.enable_hanging_punctuation = v;
+        }
+        TypoMutation::FocusDimming(fd) => {
+            let _ = app.update(Message::SetFocusDimming(FocusDimmingChoice(fd)));
+            model.settings.focus_dimming = fd;
+        }
+        TypoMutation::Typewriter(v) => {
+            let _ = app.update(Message::SetTypewriter(v));
+            model.settings.typewriter_scroll = v;
+        }
+        TypoMutation::Keymap(km) => {
+            let _ = app.update(Message::SetKeymap(km));
+            model.settings.keymap_mode = km;
+        }
+        TypoMutation::Spellcheck(v) => {
+            let _ = app.update(Message::SetSpellcheck(v));
+            model.settings.spellcheck_enabled = v;
+        }
+    }
+}
+
+fn execute_citation_settings_action(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    action: &UiAction,
+) {
+    match action {
         UiAction::SetDocCitationStyle(style) => {
             let _ = app.update(Message::SelectDocumentCitationStyle(StyleChoice(*style)));
             let path_and_cfg = {
@@ -2294,6 +2400,44 @@ fn execute_step(
             let _ = app.update(Message::SelectDefaultPlacement(*placement));
             model.settings.placement = *placement;
         }
+        _ => {}
+    }
+}
+
+fn execute_chrome_and_settings_action(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    harness: &StepHarness<'_>,
+    action: &UiAction,
+) {
+    let fixtures = harness.fixtures;
+    let save_paths = harness.save_paths;
+    let settings_path = harness.settings_path;
+    match action {
+        UiAction::ToggleOutline => {
+            let _ = app.update(Message::ToggleOutline);
+            model.file_menu_open = false;
+            model.file_menu_sub = FileMenuSubmenu::None;
+            model.settings.panels.outline_open = !model.settings.panels.outline_open;
+        }
+        UiAction::ToggleRightPanel => {
+            let _ = app.update(Message::ToggleRightPanel);
+            model.file_menu_open = false;
+            model.file_menu_sub = FileMenuSubmenu::None;
+            model.settings.panels.right_panel_open = !model.settings.panels.right_panel_open;
+        }
+        UiAction::SelectRightDrawer(drawer) => {
+            let _ = app.update(Message::SelectRightDrawer(*drawer));
+            model.file_menu_open = false;
+            model.file_menu_sub = FileMenuSubmenu::None;
+            model.settings.panels.right_panel_open = true;
+            model.settings.right_drawer_tab = *drawer;
+        }
+        UiAction::SetDocCitationStyle(_)
+        | UiAction::SetDocPlacement(_)
+        | UiAction::ResetDocCitations
+        | UiAction::SetDefaultCitationStyle(_)
+        | UiAction::SetDefaultPlacement(_) => execute_citation_settings_action(app, model, action),
         UiAction::ToggleFileMenu => {
             let _ = app.update(Message::ToggleFileMenu);
             model.file_menu_open = !model.file_menu_open;
@@ -2329,52 +2473,6 @@ fn execute_step(
                 model.settings_tab = *tab;
             }
         }
-        UiAction::MutateSetting(m) => match *m {
-            TypoMutation::Theme(t) => {
-                let _ = app.update(Message::SelectTheme(ThemeChoice(t)));
-                model.settings.theme = t;
-            }
-            TypoMutation::Font(f) => {
-                let _ = app.update(Message::SelectArticleFont(FontChoice(f)));
-                model.settings.article_font = f;
-            }
-            TypoMutation::Alignment(a) => {
-                let _ = app.update(Message::SetAlignment(a));
-                model.settings.alignment = a;
-            }
-            TypoMutation::Raster(r) => {
-                let _ = app.update(Message::SetRasterMode(RasterChoice(r)));
-                model.settings.raster_mode = r;
-            }
-            TypoMutation::Ligatures(v) => {
-                let _ = app.update(Message::SetLigatures(v));
-                model.settings.enable_ligatures = v;
-            }
-            TypoMutation::Hyphenation(v) => {
-                let _ = app.update(Message::SetHyphenation(v));
-                model.settings.enable_hyphenation = v;
-            }
-            TypoMutation::HangingPunct(v) => {
-                let _ = app.update(Message::SetHangingPunctuation(v));
-                model.settings.enable_hanging_punctuation = v;
-            }
-            TypoMutation::FocusDimming(fd) => {
-                let _ = app.update(Message::SetFocusDimming(FocusDimmingChoice(fd)));
-                model.settings.focus_dimming = fd;
-            }
-            TypoMutation::Typewriter(v) => {
-                let _ = app.update(Message::SetTypewriter(v));
-                model.settings.typewriter_scroll = v;
-            }
-            TypoMutation::Keymap(km) => {
-                let _ = app.update(Message::SetKeymap(km));
-                model.settings.keymap_mode = km;
-            }
-            TypoMutation::Spellcheck(v) => {
-                let _ = app.update(Message::SetSpellcheck(v));
-                model.settings.spellcheck_enabled = v;
-            }
-        },
         UiAction::PressEscape => {
             let ev = Event::Keyboard(keyboard::Event::KeyPressed {
                 key: keyboard::Key::Named(keyboard::key::Named::Escape),
@@ -2417,6 +2515,7 @@ fn execute_step(
             let disk = model.disk_files.clone();
             *model = ReferenceUiModel::boot(persisted, disk, cli_path);
         }
+        _ => {}
     }
 }
 
@@ -2451,18 +2550,25 @@ proptest! {
         let mut app = boot_headless_app(settings_path.clone(), vec![start_file.clone()]);
         let mut model = ReferenceUiModel::boot(AppSettings::default(), disk_files, Some(start_file));
 
+        let harness = StepHarness {
+            fixtures: &fixtures,
+            save_paths: &save_paths,
+            settings_path: &settings_path,
+        };
         assert_app_matches_model(
             &mut app,
             &model,
-            &settings_path,
-            0,
-            &UiAction::OpenFixtureOrSaved(initial_fixture),
-            true,
+            &StepCheckCtx {
+                settings_path: &settings_path,
+                step_idx: 0,
+                action: &UiAction::OpenFixtureOrSaved(initial_fixture),
+                verify_render_cache: true,
+            },
         );
         L1_CACHE_CHECKS.fetch_add(1, Ordering::Relaxed);
 
         for (i, action) in actions.iter().enumerate() {
-            execute_step(&mut app, &mut model, &fixtures, &save_paths, &settings_path, action);
+            execute_step(&mut app, &mut model, &harness, action);
             L1_ACTIONS.fetch_add(1, Ordering::Relaxed);
             let check_cache = matches!(
                 action,
@@ -2494,7 +2600,16 @@ proptest! {
             if check_cache {
                 L1_CACHE_CHECKS.fetch_add(model.layout.leaf_count(), Ordering::Relaxed);
             }
-            assert_app_matches_model(&mut app, &model, &settings_path, i + 1, action, check_cache);
+            assert_app_matches_model(
+                &mut app,
+                &model,
+                &StepCheckCtx {
+                    settings_path: &settings_path,
+                    step_idx: i + 1,
+                    action,
+                    verify_render_cache: check_cache,
+                },
+            );
         }
 
         let done_cases = L1_CASES.fetch_add(1, Ordering::Relaxed) + 1;
@@ -2719,7 +2834,14 @@ fn assert_iced_view_reflects_app_state(app: &FolioApp, step: usize) {
         }
     }
 
-    // Verify rendered bottom status HUD displays the exact live word, paragraph, page, and daily counts.
+    assert_iced_hud_and_sidebars(&mut sim, &snap, step);
+}
+
+fn assert_iced_hud_and_sidebars(
+    sim: &mut iced_test::Simulator<'_, Message>,
+    snap: &folio_ui::app::FolioUiSnapshot,
+    step: usize,
+) {
     let words = snap.active_doc_word_count;
     let paragraphs = snap.active_doc_paragraph_count;
     let pages = if words == 0 { 0 } else { words.div_ceil(250) };
@@ -2740,8 +2862,7 @@ fn assert_iced_view_reflects_app_state(app: &FolioApp, step: usize) {
         "step {step}: status HUD missing exact live stats {expected_stats:?}"
     );
 
-    // Verify Outline sidebar visibility and rendered headings match app state.
-    if snap.outline_open {
+    if snap.panels.outline_open {
         assert!(
             sim.find("Outline").is_ok(),
             "step {step}: outline_open is true but 'Outline' header is missing from view"
@@ -2761,17 +2882,16 @@ fn assert_iced_view_reflects_app_state(app: &FolioApp, step: usize) {
         );
     }
 
-    // Verify Right Inspector and Settings modal visibility match app state.
     assert_eq!(
         sim.find(iced_test::selector::id("inspector-tab-citations"))
             .is_ok(),
-        snap.right_panel_open,
+        snap.panels.right_panel_open,
         "step {step}: Right Inspector view presence diverged from right_panel_open"
     );
     assert_eq!(
         sim.find(iced_test::selector::id("settings-nav-typography"))
             .is_ok(),
-        snap.settings_open,
+        snap.overlays.settings_open,
         "step {step}: Settings modal view presence diverged from settings_open"
     );
 }
@@ -2813,14 +2933,14 @@ proptest! {
         for (step, interaction) in interactions.iter().enumerate() {
             match interaction {
                 ViewInteraction::OpenFileMenuAndSwitchSubmenus { test_padding_click } => {
-                    if app.inspect_ui_state().settings_open {
+                    if app.inspect_ui_state().overlays.settings_open {
                         let _ = app.update(Message::CloseSettings);
                     }
-                    if !app.inspect_ui_state().file_menu_open {
+                    if !app.inspect_ui_state().overlays.file_menu_open {
                         click_text_through_view(&mut app, "File").expect("click File button");
                     }
                     assert!(
-                        app.inspect_ui_state().file_menu_open,
+                        app.inspect_ui_state().overlays.file_menu_open,
                         "step {step}: clicking File must open File menu"
                     );
 
@@ -2839,7 +2959,7 @@ proptest! {
                     }
 
                     if *test_padding_click {
-                        let menu_x = if app.inspect_ui_state().outline_open {
+                        let menu_x = if app.inspect_ui_state().panels.outline_open {
                             255.0
                         } else {
                             44.0
@@ -2853,14 +2973,14 @@ proptest! {
                         };
                         apply_messages(&mut app, msgs);
                         assert!(
-                            app.inspect_ui_state().file_menu_open,
+                            app.inspect_ui_state().overlays.file_menu_open,
                             "step {step}: clicking File menu inner padding leaked to backdrop and closed the menu!"
                         );
                     }
 
                     click_text_through_view(&mut app, "Export As").expect("click Export As");
                     assert!(
-                        app.inspect_ui_state().file_menu_open,
+                        app.inspect_ui_state().overlays.file_menu_open,
                         "step {step}: clicking Export As while Open Recent is open must NOT dismiss menu"
                     );
                     assert_eq!(
@@ -2875,10 +2995,10 @@ proptest! {
                 }
 
                 ViewInteraction::OpenSettingsAndClickNav(tab) => {
-                    if app.inspect_ui_state().file_menu_open {
+                    if app.inspect_ui_state().overlays.file_menu_open {
                         let _ = app.update(Message::CloseFileMenu);
                     }
-                    if !app.inspect_ui_state().settings_open {
+                    if !app.inspect_ui_state().overlays.settings_open {
                         let _ = app.update(Message::ToggleSettings);
                     }
                     let nav_id = match tab {
@@ -2889,7 +3009,7 @@ proptest! {
                     };
                     click_id_through_view(&mut app, nav_id).expect("click GNOME Settings sidebar row");
                     let snap = app.inspect_ui_state();
-                    assert!(snap.settings_open);
+                    assert!(snap.overlays.settings_open);
                     assert_eq!(snap.settings_tab, *tab);
 
                     let mut sim = build_sim(&app);
@@ -2921,10 +3041,10 @@ proptest! {
                 }
 
                 ViewInteraction::ClickTypographyRadioOrCheck(choice) => {
-                    if app.inspect_ui_state().file_menu_open {
+                    if app.inspect_ui_state().overlays.file_menu_open {
                         let _ = app.update(Message::CloseFileMenu);
                     }
-                    if !app.inspect_ui_state().settings_open {
+                    if !app.inspect_ui_state().overlays.settings_open {
                         let _ = app.update(Message::ToggleSettings);
                     }
                     let _ = app.update(Message::SelectSettingsTab(SettingsTab::Typography));
@@ -2948,20 +3068,23 @@ proptest! {
                         }
                         4 => {
                             click_text_through_view(&mut app, "Ligatures").unwrap();
-                            assert_eq!(app.typo.enable_ligatures, !before.enable_ligatures);
+                            assert_eq!(app.typo.enable_ligatures, !before.opentype.enable_ligatures);
                         }
                         _ => {
                             click_text_through_view(&mut app, "Hyphenation").unwrap();
-                            assert_eq!(app.typo.enable_hyphenation, !before.enable_hyphenation);
+                            assert_eq!(
+                                app.typo.enable_hyphenation,
+                                !before.opentype.enable_hyphenation
+                            );
                         }
                     }
                 }
 
                 ViewInteraction::ClickWritingControl(choice) => {
-                    if app.inspect_ui_state().file_menu_open {
+                    if app.inspect_ui_state().overlays.file_menu_open {
                         let _ = app.update(Message::CloseFileMenu);
                     }
-                    if !app.inspect_ui_state().settings_open {
+                    if !app.inspect_ui_state().overlays.settings_open {
                         let _ = app.update(Message::ToggleSettings);
                     }
                     let _ = app.update(Message::SelectSettingsTab(SettingsTab::Writing));
@@ -2987,10 +3110,10 @@ proptest! {
                 }
 
                 ViewInteraction::ClickCitationsDefaultPlacement(placement) => {
-                    if app.inspect_ui_state().file_menu_open {
+                    if app.inspect_ui_state().overlays.file_menu_open {
                         let _ = app.update(Message::CloseFileMenu);
                     }
-                    if !app.inspect_ui_state().settings_open {
+                    if !app.inspect_ui_state().overlays.settings_open {
                         let _ = app.update(Message::ToggleSettings);
                     }
                     let _ = app.update(Message::SelectSettingsTab(SettingsTab::Citations));
@@ -3012,10 +3135,10 @@ proptest! {
                     target_pane_slot,
                     zone,
                 } => {
-                    if app.inspect_ui_state().file_menu_open {
+                    if app.inspect_ui_state().overlays.file_menu_open {
                         let _ = app.update(Message::CloseFileMenu);
                     }
-                    if app.inspect_ui_state().settings_open {
+                    if app.inspect_ui_state().overlays.settings_open {
                         let _ = app.update(Message::CloseSettings);
                     }
                     let snap_before = app.inspect_ui_state();
@@ -3059,7 +3182,7 @@ proptest! {
                         sim.into_messages().collect()
                     };
                     apply_messages(&mut app, press_msgs);
-                    if !app.inspect_ui_state().is_dragging_tab {
+                    if !app.inspect_ui_state().overlays.is_dragging_tab {
                         continue;
                     }
 
@@ -3095,18 +3218,18 @@ proptest! {
                     };
                     apply_messages(&mut app, drop_msgs);
 
-                    assert!(!app.inspect_ui_state().is_dragging_tab);
+                    assert!(!app.inspect_ui_state().overlays.is_dragging_tab);
                     app.check_internal_invariants();
                 }
 
                 ViewInteraction::SwitchRightInspectorTabs(drawer) => {
-                    if app.inspect_ui_state().file_menu_open {
+                    if app.inspect_ui_state().overlays.file_menu_open {
                         let _ = app.update(Message::CloseFileMenu);
                     }
-                    if app.inspect_ui_state().settings_open {
+                    if app.inspect_ui_state().overlays.settings_open {
                         let _ = app.update(Message::CloseSettings);
                     }
-                    if !app.inspect_ui_state().right_panel_open {
+                    if !app.inspect_ui_state().panels.right_panel_open {
                         let _ = app.update(Message::ToggleRightPanel);
                     }
                     let tab_id = match drawer {
@@ -3131,10 +3254,10 @@ proptest! {
                 }
 
                 ViewInteraction::ClickResetDocumentCitationsIfPresent => {
-                    if app.inspect_ui_state().file_menu_open {
+                    if app.inspect_ui_state().overlays.file_menu_open {
                         let _ = app.update(Message::CloseFileMenu);
                     }
-                    if app.inspect_ui_state().settings_open {
+                    if app.inspect_ui_state().overlays.settings_open {
                         let _ = app.update(Message::CloseSettings);
                     }
                     let _ = app.update(Message::SelectRightDrawer(RightDrawer::DocumentCitations));
@@ -3164,8 +3287,8 @@ proptest! {
                 }
 
                 ViewInteraction::PressEscapeKey => {
-                    let had_file_menu = app.inspect_ui_state().file_menu_open;
-                    let had_settings = app.inspect_ui_state().settings_open;
+                    let had_file_menu = app.inspect_ui_state().overlays.file_menu_open;
+                    let had_settings = app.inspect_ui_state().overlays.settings_open;
                     let ev = Event::Keyboard(keyboard::Event::KeyPressed {
                         key: keyboard::Key::Named(keyboard::key::Named::Escape),
                         modified_key: keyboard::Key::Named(keyboard::key::Named::Escape),
@@ -3184,10 +3307,10 @@ proptest! {
                     }
                     let snap = app.inspect_ui_state();
                     if had_file_menu {
-                        assert!(!snap.file_menu_open);
+                        assert!(!snap.overlays.file_menu_open);
                         assert_eq!(snap.file_menu_sub, FileMenuSubmenu::None);
                     } else if had_settings {
-                        assert!(!snap.settings_open);
+                        assert!(!snap.overlays.settings_open);
                     }
                 }
             }

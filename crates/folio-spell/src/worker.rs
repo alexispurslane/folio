@@ -150,107 +150,16 @@ impl SpellWorker {
     pub fn spawn(dict: Arc<SpellDictionary>, cache: Arc<SharedSpellCache>) -> Self {
         let (job_tx, job_rx) = unbounded::<(u64, SpellJob)>();
         let completed_seq = Arc::new(AtomicU64::new(0));
-        let completed_bg = Arc::clone(&completed_seq);
+        let worker_loop = SpellWorkerLoop {
+            job_rx,
+            dict,
+            cache,
+            completed_seq: Arc::clone(&completed_seq),
+        };
 
         let handle = thread::Builder::new()
             .name("folio-spellcheck".into())
-            .spawn(move || {
-                while let Ok((mut seq, mut job)) = job_rx.recv() {
-                    // Coalesce queued jobs so rapid typing only checks the newest snapshot.
-                    while let Ok((newer_seq, newer_job)) = job_rx.try_recv() {
-                        seq = newer_seq;
-                        job = newer_job;
-                    }
-
-                    if !job.enabled || dict.is_empty() {
-                        cache.clear_outputs();
-                        completed_bg.store(seq, Ordering::Release);
-                        continue;
-                    }
-
-                    let ctx = CheckContext {
-                        personal: &job.personal,
-                        session_ignore: &job.session_ignore,
-                        cited_authors: &job.cited_authors,
-                    };
-
-                    let total = job.snapshot.block_count();
-                    let vp_start = job.viewport_blocks.start.min(total);
-                    let vp_end = job.viewport_blocks.end.min(total);
-
-                    // Phase 1: Viewport blocks FIRST (< 0.5 ms) so visible red squiggles land immediately.
-                    let mut viewport_updated = false;
-                    for block_idx in vp_start..vp_end {
-                        if !job_rx.is_empty() {
-                            break;
-                        }
-                        let block = job.snapshot.block(block_idx);
-                        if cache.get_cached(block.generation, job.dict_epoch).is_none() {
-                            let entry =
-                                compute_block_entry(&block.data, job.dict_epoch, &dict, &ctx);
-                            cache.insert_cached(block.generation, entry);
-                            viewport_updated = true;
-                        }
-                    }
-                    if viewport_updated {
-                        cache.revision.fetch_add(1, Ordering::Release);
-                    }
-
-                    if !job_rx.is_empty() {
-                        continue;
-                    }
-
-                    // Phase 2: Full-document sweep reusing cached generations while assembling
-                    // the ordered DocSpellIssue list, zoomed-out DocumentMinimap, and DocNgramModel.
-                    let mut all_issues = Vec::new();
-                    let mut mini_blocks = Vec::with_capacity(total);
-                    let mut ngrams = DocNgramModel::default();
-                    let mut aborted = false;
-
-                    for block_idx in 0..total {
-                        if block_idx % 64 == 0 && !job_rx.is_empty() {
-                            aborted = true;
-                            break;
-                        }
-                        let block = job.snapshot.block(block_idx);
-                        let entry = match cache.get_cached(block.generation, job.dict_epoch) {
-                            Some(hit) => hit,
-                            None => {
-                                let built =
-                                    compute_block_entry(&block.data, job.dict_epoch, &dict, &ctx);
-                                cache.insert_cached(block.generation, built.clone());
-                                built
-                            }
-                        };
-
-                        for sp in entry.spans.iter() {
-                            all_issues.push(DocSpellIssue {
-                                block: block_idx,
-                                raw_range: sp.raw_range.clone(),
-                                word: sp.word.clone(),
-                            });
-                        }
-                        if !entry.valid_words.is_empty() {
-                            ngrams.record_tokens(entry.valid_words.as_ref());
-                        }
-                        mini_blocks.push(MiniBlock {
-                            block_idx,
-                            is_heading: matches!(block.data, BlockData::Heading { .. }),
-                            words: entry.minimap_words,
-                        });
-                    }
-
-                    if !aborted {
-                        cache.doc_issues.store(Arc::new(all_issues));
-                        cache.minimap.store(Arc::new(DocumentMinimap {
-                            blocks: mini_blocks,
-                        }));
-                        cache.ngrams.store(Arc::new(ngrams));
-                        cache.revision.fetch_add(1, Ordering::Release);
-                        completed_bg.store(seq, Ordering::Release);
-                    }
-                }
-            })
+            .spawn(move || worker_loop.run())
             .expect("failed to spawn spellcheck worker");
 
         Self {
@@ -270,6 +179,122 @@ impl SpellWorker {
     /// Returns `true` while any submitted snapshot has not yet published its outputs.
     pub fn has_pending_work(&self) -> bool {
         self.completed_seq.load(Ordering::Acquire) < self.submitted_seq.load(Ordering::Acquire)
+    }
+}
+
+struct SpellWorkerLoop {
+    job_rx: crossbeam_channel::Receiver<(u64, SpellJob)>,
+    dict: Arc<SpellDictionary>,
+    cache: Arc<SharedSpellCache>,
+    completed_seq: Arc<AtomicU64>,
+}
+
+impl SpellWorkerLoop {
+    fn run(self) {
+        while let Ok((mut seq, mut job)) = self.job_rx.recv() {
+            // Coalesce queued jobs so rapid typing only checks the newest snapshot.
+            while let Ok((newer_seq, newer_job)) = self.job_rx.try_recv() {
+                seq = newer_seq;
+                job = newer_job;
+            }
+            self.process_job(seq, job);
+        }
+    }
+
+    fn process_job(&self, seq: u64, job: SpellJob) {
+        if !job.enabled || self.dict.is_empty() {
+            self.cache.clear_outputs();
+            self.completed_seq.store(seq, Ordering::Release);
+            return;
+        }
+
+        let ctx = CheckContext {
+            personal: &job.personal,
+            session_ignore: &job.session_ignore,
+            cited_authors: &job.cited_authors,
+        };
+
+        self.warm_viewport(&job, &ctx);
+        if !self.job_rx.is_empty() {
+            return;
+        }
+
+        self.sweep_document(seq, &job, &ctx);
+    }
+
+    /// Phase 1: Viewport blocks FIRST (< 0.5 ms) so visible red squiggles land immediately.
+    fn warm_viewport(&self, job: &SpellJob, ctx: &CheckContext<'_>) {
+        let total = job.snapshot.block_count();
+        let vp_start = job.viewport_blocks.start.min(total);
+        let vp_end = job.viewport_blocks.end.min(total);
+
+        let mut viewport_updated = false;
+        for block_idx in vp_start..vp_end {
+            if !self.job_rx.is_empty() {
+                break;
+            }
+            let block = job.snapshot.block(block_idx);
+            if self
+                .cache
+                .get_cached(block.generation, job.dict_epoch)
+                .is_none()
+            {
+                let entry = compute_block_entry(&block.data, job.dict_epoch, &self.dict, ctx);
+                self.cache.insert_cached(block.generation, entry);
+                viewport_updated = true;
+            }
+        }
+        if viewport_updated {
+            self.cache.revision.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// Phase 2: Full-document sweep reusing cached generations while assembling
+    /// the ordered DocSpellIssue list, zoomed-out DocumentMinimap, and DocNgramModel.
+    fn sweep_document(&self, seq: u64, job: &SpellJob, ctx: &CheckContext<'_>) {
+        let total = job.snapshot.block_count();
+        let mut all_issues = Vec::new();
+        let mut mini_blocks = Vec::with_capacity(total);
+        let mut ngrams = DocNgramModel::default();
+
+        for block_idx in 0..total {
+            if block_idx % 64 == 0 && !self.job_rx.is_empty() {
+                return;
+            }
+            let block = job.snapshot.block(block_idx);
+            let entry = self
+                .cache
+                .get_cached(block.generation, job.dict_epoch)
+                .unwrap_or_else(|| {
+                    let built = compute_block_entry(&block.data, job.dict_epoch, &self.dict, ctx);
+                    self.cache.insert_cached(block.generation, built.clone());
+                    built
+                });
+
+            for sp in entry.spans.iter() {
+                all_issues.push(DocSpellIssue {
+                    block: block_idx,
+                    raw_range: sp.raw_range.clone(),
+                    word: sp.word.clone(),
+                });
+            }
+            if !entry.valid_words.is_empty() {
+                ngrams.record_tokens(entry.valid_words.as_ref());
+            }
+            mini_blocks.push(MiniBlock {
+                block_idx,
+                is_heading: matches!(block.data, BlockData::Heading { .. }),
+                words: entry.minimap_words,
+            });
+        }
+
+        self.cache.doc_issues.store(Arc::new(all_issues));
+        self.cache.minimap.store(Arc::new(DocumentMinimap {
+            blocks: mini_blocks,
+        }));
+        self.cache.ngrams.store(Arc::new(ngrams));
+        self.cache.revision.fetch_add(1, Ordering::Release);
+        self.completed_seq.store(seq, Ordering::Release);
     }
 }
 

@@ -159,21 +159,21 @@ pub fn break_lines_knuth_plass_with_indent<T>(
     }
     breakpoints.push(n);
 
+    let problem = KpProblem {
+        items,
+        breakpoints: &breakpoints,
+        sum_w: &sum_w,
+        sum_y: &sum_y,
+        sum_z: &sum_z,
+        target_w,
+        hanging_indent_px: hang,
+        alignment,
+    };
+
     // Try standard tolerance first, then relax smoothly (TeX emergency stretch) so
     // narrow columns or unbreakable tokens always yield a clean feasible solution.
     for &(max_ratio, emergency_stretch) in &[(2.5_f32, 0.0_f32), (6.0, 24.0), (50.0, 120.0)] {
-        if let Some(lines) = solve_kp_dp(
-            items,
-            &breakpoints,
-            &sum_w,
-            &sum_y,
-            &sum_z,
-            target_w,
-            hang,
-            alignment,
-            max_ratio,
-            emergency_stretch,
-        ) {
+        if let Some(lines) = solve_kp_dp(&problem, max_ratio, emergency_stretch) {
             return lines;
         }
     }
@@ -194,19 +194,32 @@ struct DpNode {
     line_demerits: f32,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn solve_kp_dp<T>(
-    items: &[KpItem<T>],
-    breakpoints: &[usize],
-    sum_w: &[f64],
-    sum_y: &[f64],
-    sum_z: &[f64],
+struct KpProblem<'a, T> {
+    items: &'a [KpItem<T>],
+    breakpoints: &'a [usize],
+    sum_w: &'a [f64],
+    sum_y: &'a [f64],
+    sum_z: &'a [f64],
     target_w: f32,
     hanging_indent_px: f32,
     alignment: AlignmentMode,
+}
+
+fn solve_kp_dp<T>(
+    problem: &KpProblem<'_, T>,
     max_ratio: f32,
     emergency_stretch: f32,
 ) -> Option<Vec<BrokenLine>> {
+    let KpProblem {
+        items,
+        breakpoints,
+        sum_w,
+        sum_y,
+        sum_z,
+        target_w,
+        hanging_indent_px,
+        alignment,
+    } = *problem;
     let m = breakpoints.len();
     let mut best: Vec<Option<DpNode>> = vec![None; m];
     best[0] = Some(DpNode {
@@ -268,10 +281,12 @@ fn solve_kp_dp<T>(
 
             let is_forced_last = is_final_end || pen_val <= FORCED_BREAK_PENALTY;
             let ratio = compute_ratio(
-                raw_w,
-                line_target_w,
-                stretch,
-                shrink,
+                LineMeasure {
+                    raw_w,
+                    target_w: line_target_w,
+                    stretch,
+                    shrink,
+                },
                 alignment,
                 is_forced_last,
             );
@@ -434,10 +449,12 @@ pub fn break_lines_greedy<T>(items: &[KpItem<T>], line_width: f32) -> Vec<Broken
 
         let is_last = end >= n;
         let ratio = compute_ratio(
-            used_w,
-            target_w,
-            used_y,
-            used_z,
+            LineMeasure {
+                raw_w: used_w,
+                target_w,
+                stretch: used_y,
+                shrink: used_z,
+            },
             AlignmentMode::Justified,
             is_last,
         )
@@ -509,25 +526,25 @@ fn count_boxes<T>(items: &[KpItem<T>], start: usize, end: usize) -> usize {
         .count()
 }
 
-fn compute_ratio(
+struct LineMeasure {
     raw_w: f32,
     target_w: f32,
     stretch: f32,
     shrink: f32,
-    alignment: AlignmentMode,
-    is_forced_last: bool,
-) -> f32 {
-    if raw_w < target_w {
+}
+
+fn compute_ratio(measure: LineMeasure, alignment: AlignmentMode, is_forced_last: bool) -> f32 {
+    if measure.raw_w < measure.target_w {
         if is_forced_last || alignment == AlignmentMode::RaggedRight {
             0.0
-        } else if stretch > 1e-4 {
-            (target_w - raw_w) / stretch
+        } else if measure.stretch > 1e-4 {
+            (measure.target_w - measure.raw_w) / measure.stretch
         } else {
             INFINITY_PENALTY
         }
-    } else if raw_w > target_w {
-        if shrink > 1e-4 {
-            (target_w - raw_w) / shrink
+    } else if measure.raw_w > measure.target_w {
+        if measure.shrink > 1e-4 {
+            (measure.target_w - measure.raw_w) / measure.shrink
         } else {
             -INFINITY_PENALTY
         }

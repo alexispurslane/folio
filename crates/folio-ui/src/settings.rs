@@ -56,6 +56,41 @@ pub struct DocumentCitationSettings {
     pub placement: BibliographyPlacement,
 }
 
+/// OpenType and micro-typography toggles persisted as flat keys in `settings.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OpenTypeSettings {
+    #[serde(default = "default_true")]
+    pub enable_ligatures: bool,
+    #[serde(default = "default_true")]
+    pub enable_hyphenation: bool,
+    #[serde(default = "default_true")]
+    pub enable_hanging_punctuation: bool,
+}
+
+impl Default for OpenTypeSettings {
+    fn default() -> Self {
+        let typo = TypographyConfig::default();
+        Self {
+            enable_ligatures: typo.enable_ligatures,
+            enable_hyphenation: typo.enable_hyphenation,
+            enable_hanging_punctuation: typo.enable_hanging_punctuation,
+        }
+    }
+}
+
+/// Sidebar open/closed toggles persisted as flat keys in `settings.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PanelSettings {
+    /// Whether the dedicated left Outline sidebar is open.
+    #[serde(default)]
+    pub outline_open: bool,
+    /// Whether the right Inspector sidebar is open.
+    #[serde(default)]
+    pub right_panel_open: bool,
+}
+
 /// Complete set of user-configurable Folio settings persisted across launches.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -71,12 +106,8 @@ pub struct AppSettings {
     #[serde(default = "default_measure_px")]
     pub measure_px: f32,
     pub alignment: AlignmentMode,
-    #[serde(default = "default_true")]
-    pub enable_ligatures: bool,
-    #[serde(default = "default_true")]
-    pub enable_hyphenation: bool,
-    #[serde(default = "default_true")]
-    pub enable_hanging_punctuation: bool,
+    #[serde(flatten)]
+    pub opentype: OpenTypeSettings,
     pub raster_mode: RasterMode,
     pub focus_dimming: FocusDimmingMode,
     pub typewriter_scroll: bool,
@@ -87,10 +118,8 @@ pub struct AppSettings {
     pub placement: BibliographyPlacement,
     #[serde(default = "default_true")]
     pub spellcheck_enabled: bool,
-    /// Whether the dedicated left Outline sidebar is open.
-    pub outline_open: bool,
-    /// Whether the right Inspector sidebar is open.
-    pub right_panel_open: bool,
+    #[serde(flatten)]
+    pub panels: PanelSettings,
     /// Last active tab inside the right Inspector sidebar (`Citations`, `Library`, `Spelling`).
     #[serde(default = "default_right_drawer")]
     pub right_drawer_tab: RightDrawer,
@@ -121,9 +150,11 @@ impl Default for AppSettings {
             line_height_mult: typo.line_height_mult,
             measure_px: typo.measure_px,
             alignment: typo.alignment,
-            enable_ligatures: typo.enable_ligatures,
-            enable_hyphenation: typo.enable_hyphenation,
-            enable_hanging_punctuation: typo.enable_hanging_punctuation,
+            opentype: OpenTypeSettings {
+                enable_ligatures: typo.enable_ligatures,
+                enable_hyphenation: typo.enable_hyphenation,
+                enable_hanging_punctuation: typo.enable_hanging_punctuation,
+            },
             raster_mode: RasterMode::default(),
             focus_dimming: FocusDimmingMode::default(),
             typewriter_scroll: false,
@@ -131,8 +162,10 @@ impl Default for AppSettings {
             citation_style: CitationStyle::default(),
             placement: BibliographyPlacement::default(),
             spellcheck_enabled: true,
-            outline_open: false,
-            right_panel_open: false,
+            panels: PanelSettings {
+                outline_open: false,
+                right_panel_open: false,
+            },
             right_drawer_tab: RightDrawer::DocumentCitations,
             recent_files: Vec::new(),
             document_citations: BTreeMap::new(),
@@ -233,9 +266,9 @@ impl AppSettings {
             line_height_mult: self.line_height_mult,
             measure_px: self.measure_px,
             alignment: self.alignment,
-            enable_ligatures: self.enable_ligatures,
-            enable_hyphenation: self.enable_hyphenation,
-            enable_hanging_punctuation: self.enable_hanging_punctuation,
+            enable_ligatures: self.opentype.enable_ligatures,
+            enable_hyphenation: self.opentype.enable_hyphenation,
+            enable_hanging_punctuation: self.opentype.enable_hanging_punctuation,
             ..TypographyConfig::default()
         }
     }
@@ -251,23 +284,23 @@ impl AppSettings {
         };
         let mut settings = parsed.current;
         if let Some(legacy) = parsed.active_drawer.as_deref()
-            && !settings.outline_open
-            && !settings.right_panel_open
+            && !settings.panels.outline_open
+            && !settings.panels.right_panel_open
         {
             match legacy {
                 "HeadingOutline" => {
-                    settings.outline_open = true;
+                    settings.panels.outline_open = true;
                 }
                 "DocumentCitations" => {
-                    settings.right_panel_open = true;
+                    settings.panels.right_panel_open = true;
                     settings.right_drawer_tab = RightDrawer::DocumentCitations;
                 }
                 "AllBookmarks" => {
-                    settings.right_panel_open = true;
+                    settings.panels.right_panel_open = true;
                     settings.right_drawer_tab = RightDrawer::AllBookmarks;
                 }
                 "Spelling" => {
-                    settings.right_panel_open = true;
+                    settings.panels.right_panel_open = true;
                     settings.right_drawer_tab = RightDrawer::Spelling;
                 }
                 _ => {}

@@ -1,0 +1,859 @@
+use super::markdown_blocks::{is_gfm_separator_row, split_pipe_row};
+use super::text_utils::{
+    count_words_rope, count_words_str, estimate_block_height_px, replace_rope_range_incremental,
+    rope_has_non_whitespace, rope_to_cow,
+};
+use crate::markdown::CitationOccurrence;
+use ropey::Rope;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::borrow::Cow;
+use std::ops::Range;
+
+/// Default logical line height (pixels) used to estimate heading heights.
+const ESTIMATED_HEADING_LINE_HEIGHT_PX: f32 = 29.0;
+
+mod serde_rope {
+    use super::*;
+
+    pub fn serialize<S: Serializer>(rope: &Rope, serializer: S) -> Result<S::Ok, S::Error> {
+        if let Some(s) = rope.slice(..).as_str() {
+            serializer.serialize_str(s)
+        } else {
+            serializer.serialize_str(&rope.to_string())
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Rope, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        Ok(Rope::from_str(&s))
+    }
+}
+
+/// Selectable block type used by the hover `+` inserter, left gripper menu, and Markdown shortcuts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BlockType {
+    Text,
+    Heading1,
+    Heading2,
+    Heading3,
+    Heading4,
+    Heading5,
+    Heading6,
+    BulletItem,
+    NumberedItem,
+    Quote,
+    Code,
+    Latex,
+    Image,
+    Table,
+    Divider,
+    BibliographyEntry,
+}
+
+impl BlockType {
+    /// Block types presented in the hover `+` inserter menu.
+    pub fn insertable_all() -> &'static [Self] {
+        &[
+            Self::Text,
+            Self::Heading1,
+            Self::Heading2,
+            Self::Heading3,
+            Self::BulletItem,
+            Self::NumberedItem,
+            Self::Quote,
+            Self::Code,
+            Self::Latex,
+            Self::Table,
+            Self::Image,
+            Self::Divider,
+        ]
+    }
+
+    /// Block types presented in the gripper "Turn into" menu.
+    pub fn convertible_all() -> &'static [Self] {
+        &[
+            Self::Text,
+            Self::Heading1,
+            Self::Heading2,
+            Self::Heading3,
+            Self::BulletItem,
+            Self::NumberedItem,
+            Self::Quote,
+            Self::Code,
+            Self::Latex,
+            Self::Divider,
+        ]
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Text => "Text",
+            Self::Heading1 => "Heading 1",
+            Self::Heading2 => "Heading 2",
+            Self::Heading3 => "Heading 3",
+            Self::Heading4 => "Heading 4",
+            Self::Heading5 => "Heading 5",
+            Self::Heading6 => "Heading 6",
+            Self::BulletItem => "Bullet List",
+            Self::NumberedItem => "Numbered List",
+            Self::Quote => "Quote",
+            Self::Code => "Code Block",
+            Self::Latex => "LaTeX Math",
+            Self::Image => "Image",
+            Self::Table => "Table",
+            Self::Divider => "Divider",
+            Self::BibliographyEntry => "Bibliography Entry",
+        }
+    }
+
+    pub fn short_badge(self) -> &'static str {
+        match self {
+            Self::Text => "T",
+            Self::Heading1 => "H1",
+            Self::Heading2 => "H2",
+            Self::Heading3 => "H3",
+            Self::Heading4 => "H4",
+            Self::Heading5 => "H5",
+            Self::Heading6 => "H6",
+            Self::BulletItem => "•",
+            Self::NumberedItem => "1.",
+            Self::Quote => "❝",
+            Self::Code => "</>",
+            Self::Latex => "∑",
+            Self::Image => "IMG",
+            Self::Table => "TBL",
+            Self::Divider => "—",
+            Self::BibliographyEntry => "BIB",
+        }
+    }
+
+    /// Creates a clean empty/default `BlockData` for this type.
+    pub fn default_data(self) -> BlockData {
+        match self {
+            Self::Text => BlockData::Text { text: Rope::new() },
+            Self::Heading1 => BlockData::Heading {
+                level: 1,
+                text: Rope::new(),
+            },
+            Self::Heading2 => BlockData::Heading {
+                level: 2,
+                text: Rope::new(),
+            },
+            Self::Heading3 => BlockData::Heading {
+                level: 3,
+                text: Rope::new(),
+            },
+            Self::Heading4 => BlockData::Heading {
+                level: 4,
+                text: Rope::new(),
+            },
+            Self::Heading5 => BlockData::Heading {
+                level: 5,
+                text: Rope::new(),
+            },
+            Self::Heading6 => BlockData::Heading {
+                level: 6,
+                text: Rope::new(),
+            },
+            Self::BulletItem => BlockData::BulletItem { text: Rope::new() },
+            Self::NumberedItem => BlockData::NumberedItem { text: Rope::new() },
+            Self::Quote => BlockData::Quote { text: Rope::new() },
+            Self::Code => BlockData::Code {
+                language: String::new(),
+                code: Rope::new(),
+            },
+            Self::Latex => BlockData::Latex { tex: Rope::new() },
+            Self::Image => BlockData::Image {
+                alt: "Caption".to_owned(),
+                path: String::new(),
+                raw_edit: None,
+            },
+            Self::Table => BlockData::Table {
+                headers: vec!["Column 1".to_owned(), "Column 2".to_owned()],
+                rows: vec![vec![String::new(), String::new()]],
+                raw_edit: None,
+            },
+            Self::Divider => BlockData::Divider,
+            Self::BibliographyEntry => BlockData::BibliographyEntry {
+                cite_key: String::new(),
+                text: Rope::new(),
+            },
+        }
+    }
+}
+
+/// Typed content owned by a single block in the vertical document list.
+///
+/// All text-bearing variants store a persistent `ropey::Rope` so intra-block edits remain
+/// O(log N_block) and `Arc::make_mut` metadata updates never copy text bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum BlockData {
+    Text {
+        #[serde(with = "serde_rope")]
+        text: Rope,
+    },
+    Heading {
+        level: u8,
+        #[serde(with = "serde_rope")]
+        text: Rope,
+    },
+    BulletItem {
+        #[serde(with = "serde_rope")]
+        text: Rope,
+    },
+    NumberedItem {
+        #[serde(with = "serde_rope")]
+        text: Rope,
+    },
+    Quote {
+        #[serde(with = "serde_rope")]
+        text: Rope,
+    },
+    Code {
+        #[serde(default)]
+        language: String,
+        #[serde(with = "serde_rope")]
+        code: Rope,
+    },
+    Latex {
+        #[serde(with = "serde_rope")]
+        tex: Rope,
+    },
+    Image {
+        #[serde(default)]
+        alt: String,
+        #[serde(default)]
+        path: String,
+        #[serde(skip)]
+        raw_edit: Option<Rope>,
+    },
+    Table {
+        headers: Vec<String>,
+        rows: Vec<Vec<String>>,
+        #[serde(skip)]
+        raw_edit: Option<Rope>,
+    },
+    Divider,
+    BibliographyEntry {
+        #[serde(default)]
+        cite_key: String,
+        #[serde(default, with = "serde_rope")]
+        text: Rope,
+    },
+}
+
+impl BlockData {
+    pub fn text(s: impl AsRef<str>) -> Self {
+        Self::Text {
+            text: Rope::from_str(s.as_ref()),
+        }
+    }
+
+    pub fn heading(level: u8, s: impl AsRef<str>) -> Self {
+        Self::Heading {
+            level: level.clamp(1, 6),
+            text: Rope::from_str(s.as_ref()),
+        }
+    }
+
+    pub fn bullet_item(s: impl AsRef<str>) -> Self {
+        Self::BulletItem {
+            text: Rope::from_str(s.as_ref()),
+        }
+    }
+
+    pub fn numbered_item(s: impl AsRef<str>) -> Self {
+        Self::NumberedItem {
+            text: Rope::from_str(s.as_ref()),
+        }
+    }
+
+    pub fn quote(s: impl AsRef<str>) -> Self {
+        Self::Quote {
+            text: Rope::from_str(s.as_ref()),
+        }
+    }
+
+    pub fn code(language: impl Into<String>, s: impl AsRef<str>) -> Self {
+        Self::Code {
+            language: language.into(),
+            code: Rope::from_str(s.as_ref()),
+        }
+    }
+
+    pub fn latex(s: impl AsRef<str>) -> Self {
+        Self::Latex {
+            tex: Rope::from_str(s.as_ref()),
+        }
+    }
+
+    pub fn bibliography_entry(cite_key: impl Into<String>, text: impl AsRef<str>) -> Self {
+        Self::BibliographyEntry {
+            cite_key: cite_key.into(),
+            text: Rope::from_str(text.as_ref()),
+        }
+    }
+
+    pub fn block_type(&self) -> BlockType {
+        match self {
+            Self::Text { .. } => BlockType::Text,
+            Self::Heading { level, .. } => match *level {
+                1 => BlockType::Heading1,
+                2 => BlockType::Heading2,
+                3 => BlockType::Heading3,
+                4 => BlockType::Heading4,
+                5 => BlockType::Heading5,
+                _ => BlockType::Heading6,
+            },
+            Self::BulletItem { .. } => BlockType::BulletItem,
+            Self::NumberedItem { .. } => BlockType::NumberedItem,
+            Self::Quote { .. } => BlockType::Quote,
+            Self::Code { .. } => BlockType::Code,
+            Self::Latex { .. } => BlockType::Latex,
+            Self::Image { .. } => BlockType::Image,
+            Self::Table { .. } => BlockType::Table,
+            Self::Divider => BlockType::Divider,
+            Self::BibliographyEntry { .. } => BlockType::BibliographyEntry,
+        }
+    }
+
+    pub fn supports_inline_markdown(&self) -> bool {
+        matches!(
+            self,
+            Self::Text { .. }
+                | Self::Heading { .. }
+                | Self::BulletItem { .. }
+                | Self::NumberedItem { .. }
+                | Self::Quote { .. }
+        )
+    }
+
+    pub fn allows_internal_newlines(&self) -> bool {
+        matches!(
+            self,
+            Self::Code { .. } | Self::Latex { .. } | Self::Table { .. }
+        )
+    }
+
+    /// Returns whether this block counts as a non-empty content block for status-bar stats.
+    pub fn is_non_empty(&self) -> bool {
+        match self {
+            Self::Divider => true,
+            Self::Table { headers, rows, .. } => !headers.is_empty() || !rows.is_empty(),
+            Self::Image { path, alt, .. } => !path.is_empty() || !alt.is_empty(),
+            Self::Text { text }
+            | Self::Heading { text, .. }
+            | Self::BulletItem { text }
+            | Self::NumberedItem { text }
+            | Self::Quote { text }
+            | Self::BibliographyEntry { text, .. } => rope_has_non_whitespace(text),
+            Self::Code { code, .. } => rope_has_non_whitespace(code),
+            Self::Latex { tex } => rope_has_non_whitespace(tex),
+        }
+    }
+
+    /// Borrows the inner `Rope` directly in O(1) for rope-backed blocks (zero text copy).
+    pub fn editable_rope(&self) -> Cow<'_, Rope> {
+        match self {
+            Self::Text { text }
+            | Self::Heading { text, .. }
+            | Self::BulletItem { text }
+            | Self::NumberedItem { text }
+            | Self::Quote { text }
+            | Self::BibliographyEntry { text, .. } => Cow::Borrowed(text),
+            Self::Code { code, .. } => Cow::Borrowed(code),
+            Self::Latex { tex } => Cow::Borrowed(tex),
+            Self::Image {
+                alt,
+                path,
+                raw_edit,
+            } => {
+                if let Some(raw) = raw_edit {
+                    Cow::Borrowed(raw)
+                } else {
+                    Cow::Owned(Rope::from_str(&format!("![{alt}]({path})")))
+                }
+            }
+            Self::Table {
+                headers,
+                rows,
+                raw_edit,
+            } => {
+                if let Some(raw) = raw_edit {
+                    Cow::Borrowed(raw)
+                } else {
+                    Cow::Owned(Rope::from_str(&format_table_editable(headers, rows)))
+                }
+            }
+            Self::Divider => Cow::Owned(Rope::new()),
+        }
+    }
+
+    /// Returns a `&str` borrow when the block fits in a single rope chunk, or allocates if split.
+    pub fn editable_text(&self) -> Cow<'_, str> {
+        match self {
+            Self::Text { text }
+            | Self::Heading { text, .. }
+            | Self::BulletItem { text }
+            | Self::NumberedItem { text }
+            | Self::Quote { text }
+            | Self::BibliographyEntry { text, .. } => rope_to_cow(text),
+            Self::Code { code, .. } => rope_to_cow(code),
+            Self::Latex { tex } => rope_to_cow(tex),
+            Self::Image {
+                alt,
+                path,
+                raw_edit,
+            } => {
+                if let Some(raw) = raw_edit {
+                    rope_to_cow(raw)
+                } else {
+                    Cow::Owned(format!("![{alt}]({path})"))
+                }
+            }
+            Self::Table {
+                headers,
+                rows,
+                raw_edit,
+            } => {
+                if let Some(raw) = raw_edit {
+                    rope_to_cow(raw)
+                } else {
+                    Cow::Owned(format_table_editable(headers, rows))
+                }
+            }
+            Self::Divider => Cow::Borrowed(""),
+        }
+    }
+
+    /// Zero-allocation check for whether this block's editable rope contains `"[@"`.
+    pub fn contains_citation_start(&self) -> bool {
+        let rope = self.editable_rope();
+        let mut prev_lbracket = false;
+        for chunk in rope.chunks() {
+            let bytes = chunk.as_bytes();
+            if prev_lbracket && bytes.first() == Some(&b'@') {
+                return true;
+            }
+            if chunk.contains("[@") {
+                return true;
+            }
+            prev_lbracket = bytes.last() == Some(&b'[');
+        }
+        false
+    }
+
+    /// O(1) UTF-8 byte length of the editable text.
+    pub fn editable_len(&self) -> usize {
+        match self {
+            Self::Text { text }
+            | Self::Heading { text, .. }
+            | Self::BulletItem { text }
+            | Self::NumberedItem { text }
+            | Self::Quote { text }
+            | Self::BibliographyEntry { text, .. } => text.len_bytes(),
+            Self::Code { code, .. } => code.len_bytes(),
+            Self::Latex { tex } => tex.len_bytes(),
+            Self::Image {
+                alt,
+                path,
+                raw_edit,
+            } => {
+                if let Some(raw) = raw_edit {
+                    raw.len_bytes()
+                } else {
+                    alt.len() + path.len() + 5
+                }
+            }
+            Self::Table {
+                headers,
+                rows,
+                raw_edit,
+            } => {
+                if let Some(raw) = raw_edit {
+                    raw.len_bytes()
+                } else {
+                    format_table_editable(headers, rows).len()
+                }
+            }
+            Self::Divider => 0,
+        }
+    }
+
+    /// Replaces `byte_range` in O(log N_block) on the inner `Rope` and returns
+    /// `(removed_text, exact_word_count_delta)` without rescanning the block.
+    pub fn replace_editable_range_incremental(
+        &mut self,
+        byte_range: Range<usize>,
+        replacement: &str,
+    ) -> (String, Option<isize>) {
+        match self {
+            Self::Text { text }
+            | Self::Heading { text, .. }
+            | Self::BulletItem { text }
+            | Self::NumberedItem { text }
+            | Self::Quote { text }
+            | Self::BibliographyEntry { text, .. } => {
+                let (rem, delta) = replace_rope_range_incremental(text, byte_range, replacement);
+                (rem, Some(delta))
+            }
+            Self::Code { code, .. } => {
+                let (rem, delta) = replace_rope_range_incremental(code, byte_range, replacement);
+                (rem, Some(delta))
+            }
+            Self::Latex { tex } => {
+                let (rem, delta) = replace_rope_range_incremental(tex, byte_range, replacement);
+                (rem, Some(delta))
+            }
+            Self::Image {
+                alt,
+                path,
+                raw_edit,
+            } => {
+                let buf =
+                    raw_edit.get_or_insert_with(|| Rope::from_str(&format!("![{alt}]({path})")));
+                let (rem, _) = replace_rope_range_incremental(buf, byte_range, replacement);
+                let s = buf.to_string();
+                if let Some((new_alt, new_path)) = parse_image_markdown(&s) {
+                    *alt = new_alt;
+                    *path = new_path;
+                }
+                (rem, None)
+            }
+            Self::Table {
+                headers,
+                rows,
+                raw_edit,
+            } => {
+                let buf = raw_edit
+                    .get_or_insert_with(|| Rope::from_str(&format_table_editable(headers, rows)));
+                let (rem, _) = replace_rope_range_incremental(buf, byte_range, replacement);
+                let s = buf.to_string();
+                if let Some((new_h, new_r)) = parse_table_editable(&s) {
+                    *headers = new_h;
+                    *rows = new_r;
+                }
+                (rem, None)
+            }
+            Self::Divider => (String::new(), Some(0)),
+        }
+    }
+
+    pub fn commit_transient_edit(&mut self) {
+        match self {
+            Self::Image {
+                alt,
+                path,
+                raw_edit,
+            } => {
+                if let Some(raw) = raw_edit.take() {
+                    let s = raw.to_string();
+                    if let Some((new_alt, new_path)) = parse_image_markdown(&s) {
+                        *alt = new_alt;
+                        *path = new_path;
+                    }
+                }
+            }
+            Self::Table {
+                headers,
+                rows,
+                raw_edit,
+            } => {
+                if let Some(raw) = raw_edit.take() {
+                    let s = raw.to_string();
+                    if let Some((new_h, new_r)) = parse_table_editable(&s) {
+                        *headers = new_h;
+                        *rows = new_r;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Converts this block to `target` in O(1) by sharing the persistent inner `Rope`.
+    pub fn converted_to(&self, target: BlockType) -> Self {
+        let rope = self.editable_rope().into_owned();
+        make_block_with_rope(target, self, rope)
+    }
+
+    pub fn count_words(&self) -> usize {
+        match self {
+            Self::Divider => 0,
+            Self::Table { headers, rows, .. } => {
+                let h: usize = headers.iter().map(|c| count_words_str(c)).sum();
+                let r: usize = rows
+                    .iter()
+                    .flat_map(|row| row.iter())
+                    .map(|c| count_words_str(c))
+                    .sum();
+                h + r
+            }
+            Self::Text { text }
+            | Self::Heading { text, .. }
+            | Self::BulletItem { text }
+            | Self::NumberedItem { text }
+            | Self::Quote { text } => count_words_rope(text.slice(..)),
+            Self::Code { code, .. } => count_words_rope(code.slice(..)),
+            Self::Latex { tex } => count_words_rope(tex.slice(..)),
+            Self::BibliographyEntry { text, .. } => count_words_rope(text.slice(..)),
+            Self::Image { .. } => count_words_str(&self.editable_text()),
+        }
+    }
+
+    pub fn to_markdown(&self, numbered_ordinal: usize) -> String {
+        match self {
+            Self::Text { text } => text.to_string(),
+            Self::Heading { level, text } => {
+                let hashes = "#".repeat((*level).clamp(1, 6) as usize);
+                format!("{hashes} {text}")
+            }
+            Self::BulletItem { text } => format!("- {text}"),
+            Self::NumberedItem { text } => format!("{numbered_ordinal}. {text}"),
+            Self::Quote { text } => text
+                .to_string()
+                .lines()
+                .map(|l| format!("> {l}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            Self::Code { language, code } => {
+                if code.len_bytes() == 0 {
+                    format!("```{language}\n```")
+                } else {
+                    format!("```{language}\n{code}\n```")
+                }
+            }
+            Self::Latex { tex } => {
+                let s = tex.to_string();
+                if s.contains('\n') || s.is_empty() {
+                    format!("$$\n{s}\n$$")
+                } else {
+                    format!("$${s}$$")
+                }
+            }
+            Self::Image { alt, path, .. } => format!("![{alt}]({path})"),
+            Self::Table { headers, rows, .. } => format_table_markdown(headers, rows),
+            Self::Divider => "---".to_owned(),
+            Self::BibliographyEntry { text, .. } => text.to_string(),
+        }
+    }
+
+    pub fn estimate_height_px(&self) -> f32 {
+        match self {
+            Self::Divider => 28.0,
+            Self::Latex { tex } => {
+                let lines = tex.len_lines().max(1) as f32;
+                (lines * 28.0 + 36.0).max(56.0)
+            }
+            Self::Image { .. } => 140.0,
+            Self::Table { rows, .. } => ((rows.len() + 1) as f32) * 34.0 + 24.0,
+            Self::Code { code, .. } => {
+                let lines = code.len_lines().max(1) as f32;
+                lines * 24.0 + 36.0
+            }
+            Self::Heading { level, text } => {
+                let scale = match *level {
+                    1 => 1.85,
+                    2 => 1.45,
+                    3 => 1.25,
+                    _ => 1.10,
+                };
+                let lines = (text.len_bytes() / 48).max(1) as f32;
+                lines * ESTIMATED_HEADING_LINE_HEIGHT_PX * scale + 28.0
+            }
+            _ => estimate_block_height_px(self.editable_len()),
+        }
+    }
+}
+
+/// Exact position inside a typed block document: `(block_idx, byte_offset_within_block)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct DocPos {
+    pub block: usize,
+    pub offset: usize,
+}
+
+impl DocPos {
+    pub const ZERO: Self = Self {
+        block: 0,
+        offset: 0,
+    };
+
+    pub const fn new(block: usize, offset: usize) -> Self {
+        Self { block, offset }
+    }
+}
+
+/// Whether a block's height in logical pixels is estimated or measured by typography.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum HeightState {
+    Estimated(f32),
+    Measured(f32),
+}
+
+impl HeightState {
+    pub fn pixels(self) -> f32 {
+        match self {
+            Self::Estimated(px) | Self::Measured(px) => px,
+        }
+    }
+
+    pub fn is_measured(self) -> bool {
+        matches!(self, Self::Measured(_))
+    }
+}
+
+/// One typed block stored inside `BlockSumTree`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Block {
+    pub id: u64,
+    pub data: BlockData,
+    pub word_count: usize,
+    pub citations: Vec<CitationOccurrence>,
+    pub height_state: HeightState,
+    pub generation: u64,
+}
+
+impl Block {
+    pub fn height(&self) -> f32 {
+        self.height_state.pixels()
+    }
+}
+
+pub(super) fn make_block_with_rope(
+    target: BlockType,
+    existing: &BlockData,
+    rope: Rope,
+) -> BlockData {
+    match target {
+        BlockType::Text => BlockData::Text { text: rope },
+        BlockType::Heading1 => BlockData::Heading {
+            level: 1,
+            text: rope,
+        },
+        BlockType::Heading2 => BlockData::Heading {
+            level: 2,
+            text: rope,
+        },
+        BlockType::Heading3 => BlockData::Heading {
+            level: 3,
+            text: rope,
+        },
+        BlockType::Heading4 => BlockData::Heading {
+            level: 4,
+            text: rope,
+        },
+        BlockType::Heading5 => BlockData::Heading {
+            level: 5,
+            text: rope,
+        },
+        BlockType::Heading6 => BlockData::Heading {
+            level: 6,
+            text: rope,
+        },
+        BlockType::BulletItem => BlockData::BulletItem { text: rope },
+        BlockType::NumberedItem => BlockData::NumberedItem { text: rope },
+        BlockType::Quote => BlockData::Quote { text: rope },
+        BlockType::Code => BlockData::Code {
+            language: match existing {
+                BlockData::Code { language, .. } => language.clone(),
+                _ => String::new(),
+            },
+            code: rope,
+        },
+        BlockType::Latex => BlockData::Latex { tex: rope },
+        BlockType::Image => {
+            let s = rope.to_string();
+            if let Some((alt, path)) = parse_image_markdown(&s) {
+                BlockData::Image {
+                    alt,
+                    path,
+                    raw_edit: None,
+                }
+            } else {
+                BlockData::Image {
+                    alt: if s.is_empty() {
+                        "Caption".to_owned()
+                    } else {
+                        s
+                    },
+                    path: String::new(),
+                    raw_edit: None,
+                }
+            }
+        }
+        BlockType::Table => {
+            let s = rope.to_string();
+            if let Some((headers, rows)) = parse_table_editable(&s) {
+                BlockData::Table {
+                    headers,
+                    rows,
+                    raw_edit: None,
+                }
+            } else {
+                BlockType::Table.default_data()
+            }
+        }
+        BlockType::Divider => BlockData::Divider,
+        BlockType::BibliographyEntry => BlockData::BibliographyEntry {
+            cite_key: match existing {
+                BlockData::BibliographyEntry { cite_key, .. } => cite_key.clone(),
+                _ => String::new(),
+            },
+            text: rope,
+        },
+    }
+}
+
+fn format_table_editable(headers: &[String], rows: &[Vec<String>]) -> String {
+    let mut lines = Vec::with_capacity(rows.len() + 1);
+    lines.push(format!("| {} |", headers.join(" | ")));
+    for row in rows {
+        lines.push(format!("| {} |", row.join(" | ")));
+    }
+    lines.join("\n")
+}
+
+fn format_table_markdown(headers: &[String], rows: &[Vec<String>]) -> String {
+    let mut lines = Vec::with_capacity(rows.len() + 2);
+    lines.push(format!("| {} |", headers.join(" | ")));
+    let sep = vec!["---"; headers.len().max(1)].join(" | ");
+    lines.push(format!("| {sep} |"));
+    for row in rows {
+        lines.push(format!("| {} |", row.join(" | ")));
+    }
+    lines.join("\n")
+}
+
+fn parse_table_editable(raw: &str) -> Option<(Vec<String>, Vec<Vec<String>>)> {
+    let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let headers = split_pipe_row(lines[0]);
+    if headers.is_empty() {
+        return None;
+    }
+    let cols = headers.len();
+    let mut rows = Vec::new();
+    for (idx, line) in lines.iter().enumerate().skip(1) {
+        if idx == 1 && is_gfm_separator_row(line) {
+            continue;
+        }
+        let mut cells = split_pipe_row(line);
+        cells.resize(cols, String::new());
+        rows.push(cells);
+    }
+    Some((headers, rows))
+}
+
+pub(super) fn parse_image_markdown(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    let rest = trimmed.strip_prefix("![")?;
+    let close_bracket = rest.find("](")?;
+    let alt = rest[..close_bracket].to_owned();
+    let after = &rest[close_bracket + 2..];
+    let path = after.strip_suffix(')')?.to_owned();
+    Some((alt, path))
+}

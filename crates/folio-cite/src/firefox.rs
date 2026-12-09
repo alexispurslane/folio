@@ -355,37 +355,8 @@ impl FirefoxSyncWatcher {
         let handle = thread::Builder::new()
             .name("folio-firefox-sync".into())
             .spawn(move || {
-                type PlacesSnapshot = (
-                    Vec<RawFirefoxBookmark>,
-                    Vec<RawHistoryEntry>,
-                    Vec<(String, Vec<u8>)>,
-                );
-                let read_places = |dirs: &[PathBuf], include_favicons: bool| -> PlacesSnapshot {
-                    let mut all_bm = Vec::new();
-                    let mut all_hist = Vec::new();
-                    let mut all_favs = Vec::new();
-                    for dir in dirs {
-                        let db = dir.join("places.sqlite");
-                        if db.is_file()
-                            && let Ok((mut bm, mut hist)) = read_firefox_places_wal_safe(&db)
-                        {
-                            all_bm.append(&mut bm);
-                            all_hist.append(&mut hist);
-                        }
-                        if include_favicons {
-                            let fav_db = dir.join("favicons.sqlite");
-                            if fav_db.is_file()
-                                && let Ok(mut favs) = read_firefox_favicons_wal_safe(&fav_db)
-                            {
-                                all_favs.append(&mut favs);
-                            }
-                        }
-                    }
-                    (all_bm, all_hist, all_favs)
-                };
-
                 // Initial immediate read on background startup.
-                let (bm, hist, favs) = read_places(&profile_dirs, true);
+                let (bm, hist, favs) = read_profile_places(&profile_dirs, true);
                 on_snapshot(bm, hist, favs);
 
                 let (fs_tx, fs_rx) = mpsc::channel::<notify::Result<Event>>();
@@ -418,31 +389,15 @@ impl FirefoxSyncWatcher {
                     if stop_rx.try_recv().is_ok() {
                         break;
                     }
-                    while let Ok(Ok(ev)) = fs_rx.try_recv() {
-                        for p in &ev.paths {
-                            if let Some(n) = p.file_name().and_then(|n| n.to_str()) {
-                                if n.starts_with("places.sqlite") {
-                                    pending_places = true;
-                                } else if n.starts_with("favicons.sqlite") {
-                                    pending_favs = true;
-                                }
-                            }
-                        }
-                    }
+                    drain_fs_events(&fs_rx, &mut pending_places, &mut pending_favs);
                     for dir in &profile_dirs {
-                        let cur_p = wal_mtime(dir, "places.sqlite");
-                        if last_places_mtimes.get(dir).copied().flatten() != cur_p {
-                            last_places_mtimes.insert(dir.clone(), cur_p);
-                            pending_places = true;
-                        }
-                        let cur_f = wal_mtime(dir, "favicons.sqlite");
-                        if last_fav_mtimes.get(dir).copied().flatten() != cur_f {
-                            last_fav_mtimes.insert(dir.clone(), cur_f);
-                            pending_favs = true;
-                        }
+                        pending_places |=
+                            poll_profile_mtime(dir, "places.sqlite", &mut last_places_mtimes);
+                        pending_favs |=
+                            poll_profile_mtime(dir, "favicons.sqlite", &mut last_fav_mtimes);
                     }
                     if (pending_places || pending_favs) && last_sync.elapsed() >= RESYNC_COOLDOWN {
-                        let (bm, hist, favs) = read_places(&profile_dirs, pending_favs);
+                        let (bm, hist, favs) = read_profile_places(&profile_dirs, pending_favs);
                         on_snapshot(bm, hist, favs);
                         pending_places = false;
                         pending_favs = false;
@@ -464,6 +419,69 @@ impl Drop for FirefoxSyncWatcher {
     fn drop(&mut self) {
         let _ = self.stop_tx.send(());
     }
+}
+
+type PlacesSnapshot = (
+    Vec<RawFirefoxBookmark>,
+    Vec<RawHistoryEntry>,
+    Vec<(String, Vec<u8>)>,
+);
+
+fn read_profile_places(dirs: &[PathBuf], include_favicons: bool) -> PlacesSnapshot {
+    let mut all_bm = Vec::new();
+    let mut all_hist = Vec::new();
+    let mut all_favs = Vec::new();
+    for dir in dirs {
+        let db = dir.join("places.sqlite");
+        if db.is_file()
+            && let Ok((mut bm, mut hist)) = read_firefox_places_wal_safe(&db)
+        {
+            all_bm.append(&mut bm);
+            all_hist.append(&mut hist);
+        }
+        if !include_favicons {
+            continue;
+        }
+        let fav_db = dir.join("favicons.sqlite");
+        if fav_db.is_file()
+            && let Ok(mut favs) = read_firefox_favicons_wal_safe(&fav_db)
+        {
+            all_favs.append(&mut favs);
+        }
+    }
+    (all_bm, all_hist, all_favs)
+}
+
+fn drain_fs_events(
+    fs_rx: &mpsc::Receiver<notify::Result<Event>>,
+    pending_places: &mut bool,
+    pending_favs: &mut bool,
+) {
+    while let Ok(Ok(ev)) = fs_rx.try_recv() {
+        for p in &ev.paths {
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.starts_with("places.sqlite") {
+                *pending_places = true;
+            } else if name.starts_with("favicons.sqlite") {
+                *pending_favs = true;
+            }
+        }
+    }
+}
+
+fn poll_profile_mtime(
+    dir: &Path,
+    base_name: &str,
+    last_mtimes: &mut HashMap<PathBuf, Option<SystemTime>>,
+) -> bool {
+    let cur = wal_mtime(dir, base_name);
+    if last_mtimes.get(dir).copied().flatten() == cur {
+        return false;
+    }
+    last_mtimes.insert(dir.to_path_buf(), cur);
+    true
 }
 
 fn wal_mtime(profile_dir: &Path, base_name: &str) -> Option<SystemTime> {

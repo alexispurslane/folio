@@ -1,0 +1,1352 @@
+//! Folio Iced 0.14 application shell integrating draggable split-pane tabs,
+//! direct wgpu `DocumentWidget` panes, WAL-safe Firefox bookmark sync,
+//! `[@` fuzzy citation autocomplete, Hayagriva MLA/Chicago live formatting,
+//! Document Citations & windowed All Bookmarks drawers, and Emacs kill-ring search.
+
+mod citations_ops;
+mod document_ops;
+mod inspector_view;
+mod overlays;
+mod settings_view;
+mod test_helpers;
+mod titlebar;
+mod update;
+mod update_actions;
+mod widgets;
+mod workspace_view;
+
+pub use widgets::map_global_keyboard_event;
+
+use crate::doc_widget::{DocumentSignal, LiveTabModel, SharedRenderServices};
+use crate::font_preview::{FontPreviewKey, FontPreviewViewport, render_font_preview_handle};
+use crate::render_list::{FocusDimmingMode, UiBlockCache, VisibleBlockRect, VisibleCitationRect};
+use crate::settings::{
+    AppSettings, DocumentCitationSettings, MAX_RECENT_FILES, OpenTypeSettings, PanelSettings,
+    default_settings_path,
+};
+use crate::theme::PaperTheme;
+use crate::wgpu_doc::SharedGlyphAtlas;
+use crate::workspace::{DocId, DropZone, PaneId, PaneRect, TabId, WorkspaceLayout};
+use arc_swap::ArcSwap;
+use citations_ops::{FaviconQueue, StoreWriteOp, spawn_store_writer};
+use crossbeam_channel::Sender;
+use folio_cite::{
+    BibliographyPlacement, CitationKind, CitationSearchIndex, CitationStore, CitationStyle,
+    CloudSyncBatch, FirefoxSyncCredentials, FirefoxSyncWatcher, FormattedDocumentCitations,
+    LibraryFilter, ManualCitationLink, MetadataUpdate, PendingFxAuth, SearchHit,
+    discover_firefox_profiles,
+};
+use folio_core::{
+    BlockType, CitationOccurrence, CitationTrigger, DocumentBuffer, HeadingEntry, KeyPrefix,
+    KeymapMode, extract_document_citations, extract_headings,
+};
+use folio_spell::{PersonalDictionary, SharedSpellCache, SpellDictionary, SpellWorker};
+use folio_typo::{
+    AlignmentMode, ArticleFont, ConvergenceJob, ConvergenceScope, FontLibrary,
+    HeightConvergenceWorker, MathLayoutEngine, ParagraphLayoutEngine, RasterMode, Rect,
+    TypographyConfig, clamped_frame_typography,
+};
+use iced::widget::image;
+use iced::{Event, Font, Subscription, Task, Theme, event, keyboard, mouse, time, window};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use widgets::{default_welcome_markdown, load_document_from_text};
+
+pub(super) const BOOKMARKS_PAGE_SIZE: usize = 25;
+
+/// Dependency-injected boot configuration allowing `FolioApp` to launch cleanly in both
+/// production desktop mode and isolated headless test / PBT harnesses.
+pub struct FolioBootConfig {
+    pub fonts: FontLibrary,
+    pub spell_dict: Arc<SpellDictionary>,
+    pub personal_dict: PersonalDictionary,
+    pub cli_paths: Vec<PathBuf>,
+    pub settings_path: Option<PathBuf>,
+    pub citations_db_path: Option<PathBuf>,
+    pub enable_firefox_watcher: bool,
+    pub load_sync_creds: bool,
+}
+
+/// Snapshot of one visible leaf pane: its ID, normalized `[0.0, 1.0]^2` layout rect,
+/// ordered tabs `(title, dirty)`, and active tab index.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PaneSnapshot {
+    pub pane_id: PaneId,
+    pub rect: PaneRect,
+    pub tabs: Vec<(String, bool)>,
+    pub active_tab: usize,
+}
+
+/// Snapshot of transient chrome overlays and tab-drag state for headless model-checking oracles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct OverlaySnapshot {
+    pub settings_open: bool,
+    pub file_menu_open: bool,
+    pub is_dragging_tab: bool,
+}
+
+/// Read-only snapshot of observable `FolioApp` UI state for headless model-checking oracles.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FolioUiSnapshot {
+    pub panes: Vec<PaneSnapshot>,
+    pub focused_pane: PaneId,
+    pub is_single_pane: bool,
+    pub active_doc_id: Option<DocId>,
+    pub active_doc_title: Option<String>,
+    pub active_doc_path: Option<PathBuf>,
+    pub active_doc_dirty: bool,
+    pub active_doc_blocks: Vec<(BlockType, String)>,
+    pub active_doc_word_count: usize,
+    pub active_doc_paragraph_count: usize,
+    pub active_scroll_percent: u8,
+    pub words_typed_today: u64,
+    pub active_doc_citation_style: Option<CitationStyle>,
+    pub active_doc_placement: Option<BibliographyPlacement>,
+    pub active_doc_has_custom_citations: bool,
+    pub active_doc_headings: Vec<(u8, String)>,
+    pub default_citation_style: CitationStyle,
+    pub default_placement: BibliographyPlacement,
+    pub panels: PanelSettings,
+    pub right_drawer_tab: RightDrawer,
+    pub overlays: OverlaySnapshot,
+    pub settings_tab: SettingsTab,
+    pub file_menu_sub: FileMenuSubmenu,
+    pub recent_files: Vec<PathBuf>,
+    pub spell_issue_count: usize,
+    pub spell_issues: Vec<(usize, std::ops::Range<usize>, String)>,
+    pub status_toast: String,
+    pub persisted_settings: AppSettings,
+}
+
+/// Launches the Folio native desktop application.
+pub fn run() -> iced::Result {
+    let fonts = FontLibrary::load_default();
+    let ui_font_bytes = fonts.ui_font_bytes();
+    let ui_family_static: &'static str = Box::leak(fonts.ui_family.clone().into_boxed_str());
+    let cli_paths: Vec<PathBuf> = std::env::args().skip(1).map(PathBuf::from).collect();
+
+    let mut app = iced::application(
+        move || FolioApp::boot(fonts.clone(), cli_paths.clone()),
+        FolioApp::update,
+        FolioApp::view,
+    )
+    .title(FolioApp::title)
+    .theme(FolioApp::theme)
+    .subscription(FolioApp::subscription)
+    .window_size((1380.0, 900.0))
+    .decorations(false)
+    .centered();
+
+    if let Some(bytes) = ui_font_bytes {
+        app = app
+            .font(Cow::Owned((*bytes).clone()))
+            .default_font(Font::with_name(ui_family_static));
+    }
+
+    app.run()
+}
+
+/// Which tab is active inside the right Inspector panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum RightDrawer {
+    DocumentCitations,
+    AllBookmarks,
+    Spelling,
+}
+
+/// Submenu expanded alongside the titlebar File dropdown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FileMenuSubmenu {
+    #[default]
+    None,
+    Recent,
+    Export,
+}
+
+/// Active category page inside the GNOME-style Settings modal sidebar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsTab {
+    #[default]
+    Typography,
+    Writing,
+    Citations,
+    FirefoxSync,
+}
+
+/// Mutually exclusive chrome overlay modal/dropdown state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum ActiveChromeOverlay {
+    #[default]
+    None,
+    Settings,
+    FileMenu,
+}
+
+/// Window chrome, panel visibility, and modal/menu navigation state.
+pub(super) struct ChromeState {
+    pub(super) outline_open: bool,
+    pub(super) right_panel_open: bool,
+    pub(super) window_maximized: bool,
+    pub(super) right_drawer_tab: RightDrawer,
+    pub(super) settings_tab: SettingsTab,
+    pub(super) file_menu_sub: FileMenuSubmenu,
+    pub(super) active_overlay: ActiveChromeOverlay,
+}
+
+impl ChromeState {
+    pub(super) fn settings_open(&self) -> bool {
+        self.active_overlay == ActiveChromeOverlay::Settings
+    }
+
+    pub(super) fn file_menu_open(&self) -> bool {
+        self.active_overlay == ActiveChromeOverlay::FileMenu
+    }
+
+    pub(super) fn open_file_menu(&mut self) {
+        self.active_overlay = ActiveChromeOverlay::FileMenu;
+        self.file_menu_sub = FileMenuSubmenu::None;
+    }
+
+    pub(super) fn close_file_menu(&mut self) {
+        if self.active_overlay == ActiveChromeOverlay::FileMenu {
+            self.active_overlay = ActiveChromeOverlay::None;
+        }
+        self.file_menu_sub = FileMenuSubmenu::None;
+    }
+
+    pub(super) fn open_settings(&mut self) {
+        self.active_overlay = ActiveChromeOverlay::Settings;
+        self.file_menu_sub = FileMenuSubmenu::None;
+    }
+
+    pub(super) fn close_settings(&mut self) {
+        if self.active_overlay == ActiveChromeOverlay::Settings {
+            self.active_overlay = ActiveChromeOverlay::None;
+        }
+    }
+}
+
+/// Global keyboard focus and modifier state tracked outside individual panes.
+pub(super) struct InputState {
+    pub(super) editor_has_focus: bool,
+    pub(super) shift_held: bool,
+}
+
+/// Firefox Sync Cloud OAuth credentials, in-flight state, and pending sign-in flow.
+pub(super) struct CloudSyncState {
+    pub(super) creds: Option<FirefoxSyncCredentials>,
+    pub(super) pending_fxa: Option<PendingFxAuth>,
+    pub(super) fxa_redirect_input: String,
+    pub(super) in_flight: bool,
+}
+
+/// Active tab drag state while dragging a tab pill across panes or drop zones.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct DraggedTab {
+    pub(super) from_pane: PaneId,
+    pub(super) from_tab_idx: usize,
+    pub(super) title: String,
+}
+
+/// Homologous presentation data for one row in the `[@` autocomplete popup, shared by both
+/// newly typed/pasted links and pre-existing library entries so layout, spacing, and copy stay
+/// identical.
+pub(super) struct AutocompleteRowSpec<'a> {
+    pub(super) domain: &'a str,
+    pub(super) title: &'a str,
+    pub(super) cite_key: &'a str,
+    pub(super) source_tag: &'static str,
+    pub(super) note: Option<String>,
+    pub(super) badge: Option<&'static str>,
+}
+
+/// One-step manual URL/DOI option surfaced at index 0 inside `[@` autocomplete when the user
+/// pastes or types a link not yet in the citation database.
+#[derive(Debug, Clone)]
+pub(super) struct ManualAutocompleteEntry {
+    pub(super) link: ManualCitationLink,
+    pub(super) preview_cite_key: String,
+}
+
+/// Active `[@` fuzzy citation autocomplete popup state.
+#[derive(Debug, Clone)]
+pub(super) struct AutocompleteState {
+    pub(super) pane_id: PaneId,
+    pub(super) trigger: CitationTrigger,
+    pub(super) caret_rect: Rect,
+    pub(super) manual_link: Option<ManualAutocompleteEntry>,
+    pub(super) hits: Vec<SearchHit>,
+    pub(super) exact_url_match: bool,
+    pub(super) selected: usize,
+}
+
+impl AutocompleteState {
+    pub(super) fn manual_offset(&self) -> usize {
+        usize::from(self.manual_link.is_some())
+    }
+
+    pub(super) fn total_items(&self) -> usize {
+        self.manual_offset() + self.hits.len()
+    }
+}
+
+/// Active floating Emacs kill-ring fuzzy picker (`C-c y` or `M-y` outside yank chain).
+#[derive(Debug, Clone)]
+pub(super) struct KillRingPickerState {
+    pub(super) pane_id: PaneId,
+    pub(super) query: String,
+}
+
+/// Active Notion-style left-gripper drag state for block reordering.
+#[derive(Debug, Clone)]
+pub(super) struct BlockDragState {
+    pub(super) pane_id: PaneId,
+    pub(super) from_block: usize,
+    pub(super) anchor_x: f32,
+    pub(super) anchor_y: f32,
+    pub(super) start_window_y: f32,
+    pub(super) moved: bool,
+    pub(super) drop_idx: usize,
+    pub(super) drop_indicator_y: Option<f32>,
+}
+
+/// Floating block-type inserter popover opened from the hover `+` bar below a block.
+#[derive(Debug, Clone)]
+pub(super) struct InsertPickerState {
+    pub(super) pane_id: PaneId,
+    pub(super) after_block: usize,
+    pub(super) x: f32,
+    pub(super) y: f32,
+}
+
+/// Floating block action menu opened by clicking (without dragging) a block's left gripper.
+#[derive(Debug, Clone)]
+pub(super) struct BlockMenuState {
+    pub(super) pane_id: PaneId,
+    pub(super) block_idx: usize,
+    pub(super) x: f32,
+    pub(super) y: f32,
+}
+
+/// Decoded handle and natural dimensions cached for a document Image block path.
+pub(super) struct CachedImage {
+    pub(super) handle: image::Handle,
+    pub(super) width: u32,
+    pub(super) height: u32,
+}
+
+/// Spelling context captured when the user right-clicks a red-underlined word.
+#[derive(Debug, Clone)]
+pub(super) struct ContextSpellHit {
+    pub(super) block: usize,
+    pub(super) raw_range: std::ops::Range<usize>,
+    pub(super) word: String,
+    pub(super) suggestions: Vec<String>,
+}
+
+/// Floating right-click editor context menu.
+#[derive(Debug, Clone)]
+pub(super) struct ContextMenuState {
+    pub(super) pane_id: PaneId,
+    pub(super) x: f32,
+    pub(super) y: f32,
+    pub(super) has_selection: bool,
+    pub(super) spell_hit: Option<ContextSpellHit>,
+}
+
+/// Centered modal editor state for editing a stored citation's full scholarly metadata.
+#[derive(Debug, Clone)]
+pub(super) struct CitationEditorState {
+    pub(super) cite_key: String,
+    pub(super) url: String,
+    pub(super) title: String,
+    pub(super) authors: String,
+    pub(super) date: String,
+    pub(super) accessed_at: String,
+    pub(super) entry_type: CitationKind,
+    pub(super) container_title: String,
+    pub(super) publisher: String,
+    pub(super) volume: String,
+    pub(super) issue: String,
+    pub(super) pages: String,
+    pub(super) doi: String,
+    pub(super) enriching: bool,
+}
+
+/// One open Markdown document shared across any tabs/panes viewing it.
+pub struct OpenDocument {
+    pub id: DocId,
+    pub path: Option<PathBuf>,
+    pub title: String,
+    pub doc: Arc<Mutex<DocumentBuffer>>,
+    pub dirty: bool,
+    pub word_count: usize,
+    pub paragraph_count: usize,
+    pub citations: Vec<CitationOccurrence>,
+    pub formatted: FormattedDocumentCitations,
+    pub headings: Vec<HeadingEntry>,
+    pub outline_version: u64,
+    pub citation_job_seq: u64,
+    pub citation_style: CitationStyle,
+    pub placement: BibliographyPlacement,
+    pub has_custom_citation_settings: bool,
+}
+
+impl OpenDocument {
+    /// Stable identifier recorded in `CitationStore` for document-usage tags.
+    pub fn usage_tag(&self) -> String {
+        if let Some(ref p) = self.path {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_owned)
+                .unwrap_or_else(|| p.display().to_string())
+        } else {
+            self.title.clone()
+        }
+    }
+}
+
+/// Wrapper types implementing `Display` cleanly for Iced `pick_list` controls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FontChoice(pub ArticleFont);
+impl fmt::Display for FontChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0.display_name())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThemeChoice(pub PaperTheme);
+impl fmt::Display for ThemeChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0.display_name())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StyleChoice(pub CitationStyle);
+impl fmt::Display for StyleChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0.display_name())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlacementChoice(pub BibliographyPlacement);
+impl fmt::Display for PlacementChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0.display_name())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RasterChoice(pub RasterMode);
+impl fmt::Display for RasterChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            RasterMode::Grayscale => f.write_str("Grayscale"),
+            RasterMode::LcdSubpixel => f.write_str("LCD RGB subpixel"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FocusDimmingChoice(pub FocusDimmingMode);
+impl fmt::Display for FocusDimmingChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            FocusDimmingMode::Off => f.write_str("Off"),
+            FocusDimmingMode::Paragraph => f.write_str("Paragraph"),
+            FocusDimmingMode::Sentence => f.write_str("Sentence"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExportFormat {
+    pub label: &'static str,
+    pub ext: &'static str,
+}
+
+/// Top-level Iced messages (kept off the hot typing path; only fired on chrome,
+/// citation triggers, drags, drawer interactions, and background ticks).
+#[derive(Debug, Clone)]
+pub enum Message {
+    Document(DocumentSignal),
+    ConvergenceTick,
+
+    // Workspace & draggable tabs
+    NewTabInPane(PaneId),
+    SelectTab(PaneId, usize),
+    CloseTab(PaneId, usize),
+    TabDragStart(PaneId, usize, String),
+    TabHoverDrop(Option<(PaneId, DropZone)>),
+    TabDropOn(PaneId, DropZone),
+    TabDragCancel,
+
+    // Custom titlebar & window controls
+    TitlebarDrag,
+    WindowDragResize(window::Direction),
+    WindowMinimize,
+    WindowToggleMaximize,
+    WindowMaximizedQueried(window::Id, bool),
+    WindowSystemMenu,
+    WindowClose,
+
+    // File menu, Save As, recent files, and export actions
+    ToggleFileMenu,
+    CloseFileMenu,
+    SetFileMenuSubmenu(FileMenuSubmenu),
+    OpenFileDialog,
+    OpenRecentFile(PathBuf),
+    ClearRecentFiles,
+    SaveActiveDocument,
+    SaveAsActiveDocument,
+    ExportMarkdown,
+    ExportBibtex,
+    ExportCslJson,
+    ExportHayagrivaYaml,
+    ExportHtml,
+
+    // Typography, focus, and citation preferences
+    SelectArticleFont(FontChoice),
+    SelectTheme(ThemeChoice),
+    SelectDefaultCitationStyle(StyleChoice),
+    SelectDefaultPlacement(BibliographyPlacement),
+    SelectDocumentCitationStyle(StyleChoice),
+    SelectDocumentPlacement(PlacementChoice),
+    ResetDocumentCitationsToDefault,
+    SetAlignment(AlignmentMode),
+    SetRasterMode(RasterChoice),
+    SetLigatures(bool),
+    SetHyphenation(bool),
+    SetHangingPunctuation(bool),
+    SetFocusDimming(FocusDimmingChoice),
+    CycleFocusDimming,
+    SetTypewriter(bool),
+    ToggleTypewriter,
+    SetKeymap(KeymapMode),
+    SetSpellcheck(bool),
+    ToggleChrome,
+    StepFontSize(f32),
+    StepLineHeight(f32),
+    StepMeasure(f32),
+
+    // Left Outline, right Inspector, and tabbed Settings modal
+    ToggleOutline,
+    ToggleRightPanel,
+    SelectRightDrawer(RightDrawer),
+    ToggleDrawer(RightDrawer),
+    ToggleSettings,
+    SelectSettingsTab(SettingsTab),
+    CloseSettings,
+    DismissOverlay,
+    JumpToBlock(usize),
+    BookmarksQueryChanged(String),
+    BookmarksPageStep(isize),
+    SetLibraryFilter(LibraryFilter),
+    CiteBookmarkKey(String),
+    ForgetUrl(String),
+    ForgetDomain(String),
+
+    // Direct Firefox Sync cloud account & on-demand favicons
+    StartFirefoxSyncSignIn,
+    FxaRedirectInputChanged(String),
+    CompleteFirefoxSyncSignIn,
+    CancelFirefoxSyncSignIn,
+    CopyFirefoxAuthUrl,
+    FirefoxSignInFinished(Result<FirefoxSyncCredentials, String>),
+    TriggerCloudSync,
+    CloudSyncFinished(Result<(FirefoxSyncCredentials, CloudSyncBatch), String>),
+    DisconnectFirefoxSync,
+    FaviconFetched(String, Option<Vec<u8>>),
+
+    // Notion-style hover block inserter, left drag gripper, block selection, and image blocks
+    OpenInsertPicker(PaneId, usize, f32, f32),
+    InsertBlockType(PaneId, usize, BlockType),
+    ReplaceImageBlock(PaneId, usize),
+    BlockGripperPress(PaneId, usize, f32, f32),
+    BlockDragMove(f32),
+    BlockDragRelease,
+    ShiftHeldChanged(bool),
+    DeleteSelectedBlocks,
+    BlockMenuConvert(PaneId, usize, BlockType),
+    BlockMenuDuplicate(PaneId, usize),
+    BlockMenuDelete(PaneId, usize),
+
+    // Floating right-click context menu
+    ContextCut,
+    ContextCopy,
+    ContextPaste,
+    ContextPasteReady(Option<String>),
+    ContextSelectAll,
+    ContextUndo,
+    ContextRedo,
+    ContextInsertCitation,
+
+    // Autocomplete & enrichment
+    AcceptAutocompleteIndex(usize),
+    CloseAutocomplete,
+    TriggerEnrich(String),
+    EnrichmentFinished {
+        cite_key: String,
+        result: Result<MetadataUpdate, String>,
+    },
+
+    // Citation metadata modal editor
+    OpenCitationEditor(String),
+    CloseCitationEditor,
+    EditorTitleChanged(String),
+    EditorAuthorsChanged(String),
+    EditorDateChanged(String),
+    EditorAccessedChanged(String),
+    EditorEntryTypeSelected(CitationKind),
+    EditorContainerChanged(String),
+    EditorPublisherChanged(String),
+    EditorVolumeChanged(String),
+    EditorIssueChanged(String),
+    EditorPagesChanged(String),
+    EditorDoiChanged(String),
+    EnrichFromEditor,
+    SaveCitationEditor,
+
+    // Background worker completions (zero SQLite / Hayagriva on UI thread)
+    CitationsFormatted {
+        doc_id: DocId,
+        seq: u64,
+        occs: Vec<CitationOccurrence>,
+        formatted: FormattedDocumentCitations,
+    },
+    LibraryReloaded {
+        toast: String,
+        domains_to_warm: Vec<String>,
+    },
+
+    // Kill ring fuzzy picker (`C-c y` / `M-y`)
+    KillRingQueryChanged(String),
+    KillRingPick(usize),
+    CloseKillRingPicker,
+
+    // Spellcheck controls, right-click suggestions, and Spelling minimap drawer
+    ToggleSpellcheck,
+    ApplySpellSuggestion {
+        block: usize,
+        raw_range: std::ops::Range<usize>,
+        word: String,
+        replacement: String,
+    },
+    AddWordToDictionary(String),
+    IgnoreWordInSession(String),
+    StepSpellingIssue {
+        forward: bool,
+    },
+    FocusSpellingIssueAt(usize),
+    AutoCorrectFocusedIssue,
+    AutoCorrectAllIssues,
+
+    // Headless GPU screenshot verification (`FOLIO_SCREENSHOT_OUT`)
+    DiagnosticCaptureStage(u8),
+    DiagnosticScreenshotReady(window::Screenshot),
+}
+
+/// Root Iced application state for Folio.
+pub struct FolioApp {
+    pub workspace: WorkspaceLayout,
+    pub documents: HashMap<DocId, OpenDocument>,
+    pub tab_models: HashMap<TabId, Arc<Mutex<LiveTabModel>>>,
+    pub(super) next_doc_id: u64,
+
+    pub services: Arc<SharedRenderServices>,
+    pub(super) height_worker: HeightConvergenceWorker,
+
+    pub citation_store: Arc<Mutex<CitationStore>>,
+    store_writer: Sender<StoreWriteOp>,
+    pub search_index: Arc<ArcSwap<CitationSearchIndex>>,
+    pub(super) _firefox_watcher: Option<FirefoxSyncWatcher>,
+    pub(super) pending_bg_favicons: FaviconQueue,
+    pub(super) has_pending_bg_favicons: Arc<AtomicBool>,
+    pub(super) http_client: reqwest::Client,
+    pub(super) favicon_client: reqwest::Client,
+
+    pub(super) cloud_sync: CloudSyncState,
+    pub(super) favicon_handles: HashMap<String, image::Handle>,
+    pub(super) favicon_fetching: HashSet<String>,
+    pub(super) favicon_missing: HashSet<String>,
+    pub(super) image_cache: HashMap<String, CachedImage>,
+    pub(super) last_images_epoch: u64,
+    pub(super) library_filter: LibraryFilter,
+
+    pub theme: PaperTheme,
+    pub typo: TypographyConfig,
+    pub raster_mode: RasterMode,
+    pub focus_dimming: FocusDimmingMode,
+    pub typewriter_scroll: bool,
+    pub keymap_mode: KeymapMode,
+    pub citation_style: CitationStyle,
+    pub placement: BibliographyPlacement,
+    pub spellcheck_enabled: bool,
+
+    pub(super) personal_dict: PersonalDictionary,
+    pub(super) session_ignore_words: HashSet<String>,
+    pub(super) last_spell_revision: u64,
+    pub(super) focused_spell_issue_idx: Option<usize>,
+    pub(super) focused_spell_issue: Option<(usize, std::ops::Range<usize>)>,
+
+    pub(super) settings_path: Option<PathBuf>,
+    pub(super) chrome: ChromeState,
+    pub(super) recent_files: Vec<PathBuf>,
+    pub(super) document_citations: BTreeMap<PathBuf, DocumentCitationSettings>,
+    pub(super) font_preview_cache: Option<(FontPreviewKey, image::Handle)>,
+    pub(super) input: InputState,
+    pub(super) words_typed_today: u64,
+    pub(super) dragging_tab: Option<DraggedTab>,
+    pub(super) hovered_drop: Option<(PaneId, DropZone)>,
+    pub(super) hovered_block: Option<(PaneId, VisibleBlockRect)>,
+    pub(super) hovered_citation: Option<(PaneId, VisibleCitationRect)>,
+    pub(super) block_drag: Option<BlockDragState>,
+    pub(super) insert_picker: Option<InsertPickerState>,
+    pub(super) block_menu: Option<BlockMenuState>,
+    pub(super) context_menu: Option<ContextMenuState>,
+    pub(super) autocomplete: Option<AutocompleteState>,
+    pub(super) kill_ring_picker: Option<KillRingPickerState>,
+    pub(super) editing_citation: Option<CitationEditorState>,
+
+    pub(super) bookmarks_query: String,
+    pub(super) bookmarks_page: usize,
+    pub(super) bookmarks_page_hits: Vec<SearchHit>,
+    pub(super) active_prefix: Option<KeyPrefix>,
+    pub(super) active_isearch: Option<String>,
+    pub(super) status_toast: String,
+}
+
+fn build_render_services(
+    fonts: FontLibrary,
+    spell_dict: Arc<SpellDictionary>,
+    personal_dict: &PersonalDictionary,
+) -> (Arc<SharedRenderServices>, HeightConvergenceWorker) {
+    let math_engine = fonts
+        .math_font_data
+        .as_ref()
+        .map(|d| MathLayoutEngine::new(Arc::clone(d), 0));
+    let conv_fonts = fonts.clone();
+    let layout_engine = ParagraphLayoutEngine::new(fonts);
+    let block_cache = Arc::new(UiBlockCache::new());
+    let spell_cache = Arc::new(SharedSpellCache::new());
+    let spell_worker = SpellWorker::spawn(Arc::clone(&spell_dict), Arc::clone(&spell_cache));
+    let initial_personal = Arc::new(personal_dict.words().clone());
+    let services = Arc::new(SharedRenderServices {
+        layout: Mutex::new(layout_engine),
+        math: math_engine,
+        atlas: SharedGlyphAtlas(Arc::new(Mutex::new(folio_typo::GlyphAtlas::new(
+            2048, 2048,
+        )))),
+        block_cache: Arc::clone(&block_cache),
+        inline_citation_labels: ArcSwap::from_pointee(HashMap::new()),
+        labels_epoch: AtomicU64::new(0),
+        image_dimensions: ArcSwap::from_pointee(HashMap::new()),
+        observed_scale: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
+        spell_dict,
+        spell_cache,
+        spell_worker,
+        spell_dict_epoch: AtomicU64::new(1),
+        spell_personal: ArcSwap::new(initial_personal),
+        spell_ignore: ArcSwap::from_pointee(HashSet::new()),
+        spell_cited_authors: ArcSwap::from_pointee(HashSet::new()),
+    });
+    let height_worker =
+        HeightConvergenceWorker::spawn_with_cache_and_fonts(block_cache, conv_fonts);
+    (services, height_worker)
+}
+
+type FirefoxWatcherBatch = (
+    Vec<folio_cite::RawFirefoxBookmark>,
+    Vec<folio_cite::RawHistoryEntry>,
+    Vec<(String, Vec<u8>)>,
+);
+
+fn apply_firefox_watcher_batch(
+    store_bg: &Arc<Mutex<CitationStore>>,
+    idx_bg: &Arc<ArcSwap<CitationSearchIndex>>,
+    fav_bg: &FaviconQueue,
+    fav_flag: &Arc<AtomicBool>,
+    batch: FirefoxWatcherBatch,
+) {
+    let (raw_bookmarks, raw_history, raw_favicons) = batch;
+    let Ok(mut guard) = store_bg.lock() else {
+        return;
+    };
+    let mut changed = false;
+    if !raw_bookmarks.is_empty() && guard.upsert_firefox_bookmarks(&raw_bookmarks).is_ok() {
+        changed = true;
+    }
+    if !raw_history.is_empty() && guard.upsert_history_entries(&raw_history).is_ok() {
+        changed = true;
+    }
+    if !raw_favicons.is_empty() {
+        let _ = guard.upsert_domain_favicons(&raw_favicons);
+        if let Ok(mut q) = fav_bg.lock() {
+            q.extend(raw_favicons);
+            fav_flag.store(true, Ordering::Release);
+        }
+    }
+    if changed && let Ok(all) = guard.list_all_with_usage() {
+        idx_bg.store(Arc::new(CitationSearchIndex::build(all)));
+    }
+}
+
+fn spawn_firefox_watcher(
+    enable: bool,
+    citation_store: &Arc<Mutex<CitationStore>>,
+    search_index: &Arc<ArcSwap<CitationSearchIndex>>,
+    pending_bg_favicons: &FaviconQueue,
+    has_pending_bg_favicons: &Arc<AtomicBool>,
+) -> Option<FirefoxSyncWatcher> {
+    if !enable {
+        return None;
+    }
+    let profiles = discover_firefox_profiles();
+    if profiles.is_empty() {
+        return None;
+    }
+    let store_bg = Arc::clone(citation_store);
+    let idx_bg = Arc::clone(search_index);
+    let fav_bg = Arc::clone(pending_bg_favicons);
+    let fav_flag = Arc::clone(has_pending_bg_favicons);
+    Some(FirefoxSyncWatcher::spawn_full(
+        profiles,
+        move |raw_bookmarks, raw_history, raw_favicons| {
+            apply_firefox_watcher_batch(
+                &store_bg,
+                &idx_bg,
+                &fav_bg,
+                &fav_flag,
+                (raw_bookmarks, raw_history, raw_favicons),
+            );
+        },
+    ))
+}
+
+struct InitialDocumentBundle {
+    workspace: WorkspaceLayout,
+    documents: HashMap<DocId, OpenDocument>,
+    tab_models: HashMap<TabId, Arc<Mutex<LiveTabModel>>>,
+    first_doc_id: DocId,
+    first_recent_path: Option<PathBuf>,
+    next_doc_id: u64,
+}
+
+fn build_initial_document(
+    cli_paths: &[PathBuf],
+    settings: &AppSettings,
+    initial_typo: &TypographyConfig,
+    services: &SharedRenderServices,
+    height_worker: &HeightConvergenceWorker,
+) -> InitialDocumentBundle {
+    let mut documents = HashMap::new();
+    let mut tab_models = HashMap::new();
+    let first_doc_id = DocId(1);
+    let next_doc_id = 2u64;
+
+    let (first_title, first_buf, first_path) = if let Some(path) = cli_paths.first() {
+        let text = fs::read_to_string(path).unwrap_or_else(|_| default_welcome_markdown());
+        let title = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Untitled.folio")
+            .to_owned();
+        (
+            title,
+            load_document_from_text(Some(path), &text),
+            Some(path.clone()),
+        )
+    } else {
+        (
+            "Welcome.folio".to_owned(),
+            DocumentBuffer::from_markdown(&default_welcome_markdown()),
+            None,
+        )
+    };
+
+    let workspace = WorkspaceLayout::new_with_tab(first_doc_id, &first_title);
+    let first_tab_id = workspace
+        .active_tab_of(workspace.focused_pane)
+        .expect("initial tab")
+        .tab_id;
+    let first_words = first_buf.total_words();
+    let first_paragraphs = first_buf.non_empty_block_count();
+    let first_headings = extract_headings(&first_buf);
+    let first_version = first_buf.version();
+    let first_cites = extract_document_citations(&first_buf);
+    let first_arc = Arc::new(Mutex::new(first_buf));
+
+    height_worker.submit_job(ConvergenceJob {
+        snapshot: first_arc.lock().expect("doc lock").snapshot(),
+        config: clamped_frame_typography(initial_typo, 1280.0),
+        citation_labels: services.citation_labels_for_doc(first_doc_id.0),
+        labels_epoch: services.labels_epoch.load(Ordering::Relaxed),
+        scope: ConvergenceScope::OnlyUnmeasured,
+    });
+
+    let first_recent_path = first_path.clone();
+    let first_has_custom_cite = first_path
+        .as_ref()
+        .is_some_and(|p| settings.document_citations.contains_key(p));
+    let first_cite_cfg = settings.citation_settings_for_path(first_path.as_deref());
+    documents.insert(
+        first_doc_id,
+        OpenDocument {
+            id: first_doc_id,
+            path: first_path,
+            title: first_title,
+            doc: Arc::clone(&first_arc),
+            dirty: false,
+            word_count: first_words,
+            paragraph_count: first_paragraphs,
+            citations: first_cites,
+            formatted: FormattedDocumentCitations::default(),
+            headings: first_headings,
+            outline_version: first_version,
+            citation_job_seq: 0,
+            citation_style: first_cite_cfg.citation_style,
+            placement: first_cite_cfg.placement,
+            has_custom_citation_settings: first_has_custom_cite,
+        },
+    );
+    tab_models.insert(
+        first_tab_id,
+        Arc::new(Mutex::new(LiveTabModel::new(
+            first_doc_id.0,
+            first_arc,
+            settings.keymap_mode,
+        ))),
+    );
+
+    InitialDocumentBundle {
+        workspace,
+        documents,
+        tab_models,
+        first_doc_id,
+        first_recent_path,
+        next_doc_id,
+    }
+}
+
+struct CitationBackendBundle {
+    citation_store: Arc<Mutex<CitationStore>>,
+    search_index: Arc<ArcSwap<CitationSearchIndex>>,
+    store_writer: Sender<StoreWriteOp>,
+    pending_bg_favicons: FaviconQueue,
+    has_pending_bg_favicons: Arc<AtomicBool>,
+    favicon_handles: HashMap<String, image::Handle>,
+    firefox_watcher: Option<FirefoxSyncWatcher>,
+    words_typed_today: u64,
+}
+
+fn open_citation_backend(
+    citations_db_path: Option<&std::path::Path>,
+    enable_firefox_watcher: bool,
+) -> CitationBackendBundle {
+    let store = citations_db_path
+        .and_then(|p| CitationStore::open(p).ok())
+        .unwrap_or_else(|| {
+            CitationStore::open_in_memory().expect("in-memory SQLite store must initialize")
+        });
+    let initial_entries = store.list_all_with_usage().unwrap_or_default();
+    let initial_favicons = store.load_all_favicons().unwrap_or_default();
+    let words_typed_today = store.words_typed_today().unwrap_or(0);
+    let citation_store = Arc::new(Mutex::new(store));
+    let search_index = Arc::new(ArcSwap::from_pointee(CitationSearchIndex::build(
+        initial_entries,
+    )));
+    let store_writer = spawn_store_writer(Arc::clone(&citation_store), Arc::clone(&search_index));
+    let pending_bg_favicons: FaviconQueue = Arc::new(Mutex::new(Vec::new()));
+    let has_pending_bg_favicons = Arc::new(AtomicBool::new(false));
+    let favicon_handles: HashMap<String, image::Handle> = initial_favicons
+        .into_iter()
+        .map(|(dom, bytes)| (dom, image::Handle::from_bytes(bytes)))
+        .collect();
+    let firefox_watcher = spawn_firefox_watcher(
+        enable_firefox_watcher,
+        &citation_store,
+        &search_index,
+        &pending_bg_favicons,
+        &has_pending_bg_favicons,
+    );
+    CitationBackendBundle {
+        citation_store,
+        search_index,
+        store_writer,
+        pending_bg_favicons,
+        has_pending_bg_favicons,
+        favicon_handles,
+        firefox_watcher,
+        words_typed_today,
+    }
+}
+
+impl FolioApp {
+    fn boot(fonts: FontLibrary, cli_paths: Vec<PathBuf>) -> (Self, Task<Message>) {
+        let spell_dict =
+            Arc::new(SpellDictionary::load_default().unwrap_or_else(SpellDictionary::empty));
+        let personal_dict = PersonalDictionary::load_default();
+        let citations_db_path =
+            dirs::data_local_dir().map(|d| d.join("folio").join("citations.sqlite"));
+        let (app, boot_task) = Self::boot_with_config(FolioBootConfig {
+            fonts,
+            spell_dict,
+            personal_dict,
+            cli_paths,
+            settings_path: default_settings_path(),
+            citations_db_path,
+            enable_firefox_watcher: true,
+            load_sync_creds: true,
+        });
+        let capture_task =
+            if std::env::var_os("FOLIO_SCREENSHOT_OUT").is_some_and(|v| !v.is_empty()) {
+                Task::perform(
+                    tokio::time::sleep(std::time::Duration::from_millis(900)),
+                    |_| Message::DiagnosticCaptureStage(0),
+                )
+            } else {
+                Task::none()
+            };
+        (app, Task::batch([boot_task, capture_task]))
+    }
+
+    /// Boots `FolioApp` using explicit dependency-injected paths and services (production and
+    /// headless PBT share this exact boot path).
+    pub fn boot_with_config(cfg: FolioBootConfig) -> (Self, Task<Message>) {
+        let FolioBootConfig {
+            fonts,
+            spell_dict,
+            personal_dict,
+            cli_paths,
+            settings_path,
+            citations_db_path,
+            enable_firefox_watcher,
+            load_sync_creds,
+        } = cfg;
+        let settings = settings_path
+            .as_deref()
+            .map(AppSettings::load_from_path)
+            .unwrap_or_default();
+        let initial_typo = settings.to_typography_config();
+        let (services, height_worker) = build_render_services(fonts, spell_dict, &personal_dict);
+        let cite = open_citation_backend(citations_db_path.as_deref(), enable_firefox_watcher);
+        let sync_creds = if load_sync_creds {
+            FirefoxSyncCredentials::default_path()
+                .and_then(|p| FirefoxSyncCredentials::load(&p).ok().flatten())
+        } else {
+            None
+        };
+        let http_client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        let favicon_client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(4))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+
+        let init = build_initial_document(
+            &cli_paths,
+            &settings,
+            &initial_typo,
+            &services,
+            &height_worker,
+        );
+
+        let mut app = Self {
+            workspace: init.workspace,
+            documents: init.documents,
+            tab_models: init.tab_models,
+            next_doc_id: init.next_doc_id,
+            services,
+            height_worker,
+            citation_store: cite.citation_store,
+            store_writer: cite.store_writer,
+            search_index: cite.search_index,
+            _firefox_watcher: cite.firefox_watcher,
+            pending_bg_favicons: cite.pending_bg_favicons,
+            has_pending_bg_favicons: cite.has_pending_bg_favicons,
+            http_client,
+            favicon_client,
+            cloud_sync: CloudSyncState {
+                creds: sync_creds,
+                pending_fxa: None,
+                fxa_redirect_input: String::new(),
+                in_flight: false,
+            },
+            favicon_handles: cite.favicon_handles,
+            favicon_fetching: HashSet::new(),
+            favicon_missing: HashSet::new(),
+            image_cache: HashMap::new(),
+            last_images_epoch: 0,
+            library_filter: LibraryFilter::All,
+            theme: settings.theme,
+            typo: initial_typo,
+            raster_mode: settings.raster_mode,
+            focus_dimming: settings.focus_dimming,
+            typewriter_scroll: settings.typewriter_scroll,
+            keymap_mode: settings.keymap_mode,
+            citation_style: settings.citation_style,
+            placement: settings.placement,
+            spellcheck_enabled: settings.spellcheck_enabled,
+            personal_dict,
+            session_ignore_words: HashSet::new(),
+            last_spell_revision: 0,
+            focused_spell_issue_idx: None,
+            focused_spell_issue: None,
+            settings_path,
+            chrome: ChromeState {
+                outline_open: settings.panels.outline_open,
+                right_panel_open: settings.panels.right_panel_open,
+                window_maximized: false,
+                right_drawer_tab: settings.right_drawer_tab,
+                settings_tab: SettingsTab::Typography,
+                file_menu_sub: FileMenuSubmenu::None,
+                active_overlay: ActiveChromeOverlay::None,
+            },
+            recent_files: settings.recent_files,
+            document_citations: settings.document_citations,
+            font_preview_cache: None,
+            input: InputState {
+                editor_has_focus: true,
+                shift_held: false,
+            },
+            words_typed_today: cite.words_typed_today,
+            dragging_tab: None,
+            hovered_drop: None,
+            hovered_block: None,
+            hovered_citation: None,
+            block_drag: None,
+            insert_picker: None,
+            block_menu: None,
+            context_menu: None,
+            autocomplete: None,
+            kill_ring_picker: None,
+            editing_citation: None,
+            bookmarks_query: String::new(),
+            bookmarks_page: 0,
+            bookmarks_page_hits: Vec::new(),
+            active_prefix: None,
+            active_isearch: None,
+            status_toast: String::new(),
+        };
+
+        if let Some(p) = init.first_recent_path {
+            app.record_recent_file(p);
+        }
+        let mut boot_tasks = Vec::new();
+        let root_pane = app.workspace.focused_pane;
+        for extra in cli_paths.into_iter().skip(1) {
+            boot_tasks.push(app.open_path_in_pane(root_pane, extra));
+        }
+
+        app.ensure_document_images_loaded(init.first_doc_id);
+        app.resubmit_active_spell_job();
+        boot_tasks.push(app.refresh_document_citations(init.first_doc_id, true));
+        if app.is_right_drawer_open(RightDrawer::AllBookmarks) {
+            boot_tasks.push(app.refresh_bookmarks_drawer_cache());
+        }
+        if app.cloud_sync.creds.is_some() {
+            boot_tasks.push(app.spawn_cloud_sync());
+        }
+        (app, Task::batch(boot_tasks))
+    }
+
+    pub(super) fn is_right_drawer_open(&self, drawer: RightDrawer) -> bool {
+        self.chrome.right_panel_open && self.chrome.right_drawer_tab == drawer
+    }
+
+    pub(super) fn refresh_active_outline(&mut self) {
+        if let Some(doc_id) = self.active_doc_id()
+            && let Some(open) = self.documents.get_mut(&doc_id)
+            && let Ok(buf) = open.doc.lock()
+        {
+            let ver = buf.version();
+            if ver != open.outline_version || open.headings.is_empty() {
+                open.headings = extract_headings(&buf);
+                open.outline_version = ver;
+            }
+        }
+    }
+
+    pub(super) fn record_recent_file(&mut self, path: PathBuf) {
+        if path.as_os_str().is_empty() {
+            return;
+        }
+        self.recent_files.retain(|existing| existing != &path);
+        self.recent_files.insert(0, path);
+        self.recent_files.truncate(MAX_RECENT_FILES);
+        self.persist_settings();
+    }
+
+    pub(super) fn ensure_font_preview_fresh(&mut self) {
+        const PREVIEW_W: u32 = 506;
+        const PREVIEW_H: u32 = 142;
+        const PREVIEW_SCALE: f32 = 2.0;
+        let key =
+            FontPreviewKey::from_state(&self.typo, self.theme, PREVIEW_W, PREVIEW_H, PREVIEW_SCALE);
+        if self
+            .font_preview_cache
+            .as_ref()
+            .is_some_and(|(k, _)| *k == key)
+        {
+            return;
+        }
+        if let Ok(mut layout) = self.services.layout.lock() {
+            let handle = render_font_preview_handle(
+                &mut layout,
+                &self.typo,
+                self.theme,
+                FontPreviewViewport {
+                    width_logical: PREVIEW_W,
+                    height_logical: PREVIEW_H,
+                    scale_factor: PREVIEW_SCALE,
+                },
+            );
+            self.font_preview_cache = Some((key, handle));
+        }
+    }
+
+    pub(super) fn snapshot_settings(&self) -> AppSettings {
+        AppSettings {
+            theme: self.theme,
+            article_font: self.typo.article_font,
+            /* ~ changed by cargo-mutants ~ */
+            line_height_mult: self.typo.line_height_mult,
+            measure_px: self.typo.measure_px,
+            alignment: self.typo.alignment,
+            opentype: OpenTypeSettings {
+                enable_ligatures: self.typo.enable_ligatures,
+                enable_hyphenation: self.typo.enable_hyphenation,
+                enable_hanging_punctuation: self.typo.enable_hanging_punctuation,
+            },
+            raster_mode: self.raster_mode,
+            focus_dimming: self.focus_dimming,
+            typewriter_scroll: self.typewriter_scroll,
+            keymap_mode: self.keymap_mode,
+            citation_style: self.citation_style,
+            placement: self.placement,
+            spellcheck_enabled: self.spellcheck_enabled,
+            panels: PanelSettings {
+                outline_open: self.chrome.outline_open,
+                right_panel_open: self.chrome.right_panel_open,
+            },
+            right_drawer_tab: self.chrome.right_drawer_tab,
+            recent_files: self.recent_files.clone(),
+            document_citations: self.document_citations.clone(),
+            ..AppSettings::default()
+        }
+    }
+
+    pub(super) fn persist_settings(&self) {
+        if let Some(ref path) = self.settings_path {
+            let _ = self.snapshot_settings().save_to_path(path);
+        }
+    }
+
+    /// Runs `WorkspaceLayout::check_invariants()`, verifies `tab_models` matches live workspace
+    /// tabs 1-to-1, and checks every open `DocumentBuffer`'s and `UiBlockCache`'s invariants.
+    pub fn check_internal_invariants(&self) {
+        self.workspace.check_invariants();
+        let live_tabs: HashSet<TabId> = self
+            .workspace
+            .pane_ids()
+            .into_iter()
+            .flat_map(|pid| {
+                self.workspace
+                    .tabs_of(pid)
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|t| t.tab_id)
+            })
+            .collect();
+        assert_eq!(
+            self.tab_models.len(),
+            live_tabs.len(),
+            "tab_models map leaked or missed tabs relative to workspace"
+        );
+        for tid in &live_tabs {
+            assert!(
+                self.tab_models.contains_key(tid),
+                "workspace tab {tid:?} missing LiveTabModel"
+            );
+        }
+        for open in self.documents.values() {
+            if let Ok(buf) = open.doc.lock() {
+                buf.check_invariants();
+            }
+        }
+        self.services.block_cache.check_invariants();
+    }
+
+    fn title(&self) -> String {
+        if let Some(doc) = self.active_document() {
+            let mark = if doc.dirty { " *" } else { "" };
+            format!("{}{mark} · Folio", doc.title)
+        } else {
+            "Folio".into()
+        }
+    }
+
+    fn theme(&self) -> Theme {
+        self.theme.to_iced_theme()
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        let mut subs = Vec::new();
+
+        // Only poll for background height convergence, spellcheck, or favicon batches while work
+        // is actually in flight so idle reading and steady-state scrolling consume zero wakeups.
+        if self.height_worker.has_pending_work()
+            || self.services.spell_worker.has_pending_work()
+            || self.last_spell_revision != self.services.spell_cache.revision()
+            || self.has_pending_bg_favicons.load(Ordering::Acquire)
+        {
+            subs.push(time::every(Duration::from_millis(75)).map(|_| Message::ConvergenceTick));
+        }
+
+        // Periodically refresh Firefox Sync Cloud every 10 minutes when connected.
+        if self.cloud_sync.creds.is_some() && !self.cloud_sync.in_flight {
+            subs.push(time::every(Duration::from_secs(600)).map(|_| Message::TriggerCloudSync));
+        }
+
+        // Clear drag state if the mouse button is released outside a valid drop target.
+        if self.dragging_tab.is_some() {
+            subs.push(event::listen_with(|ev, _status, _id| match ev {
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                    Some(Message::TabDragCancel)
+                }
+                _ => None,
+            }));
+        }
+
+        // Track Shift modifier state and handle Escape dismissal via one always-on keyboard
+        // subscription so opening/closing modals never races dynamic subscription activation.
+        subs.push(event::listen_with(map_global_keyboard_event));
+
+        // Allow immediate Backspace/Delete on selected blocks while the Block Action Menu is open.
+        if self.block_menu.is_some() {
+            subs.push(event::listen_with(|ev, _status, _id| match ev {
+                Event::Keyboard(keyboard::Event::KeyPressed {
+                    key:
+                        keyboard::Key::Named(
+                            keyboard::key::Named::Backspace | keyboard::key::Named::Delete,
+                        ),
+                    ..
+                }) => Some(Message::DeleteSelectedBlocks),
+                _ => None,
+            }));
+        }
+
+        Subscription::batch(subs)
+    }
+}

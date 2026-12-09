@@ -30,3 +30,6 @@ iced_test = "0.14"
 proptest = "1"
 rusqlite.workspace = true
 tempfile.workspace = true
+
+[lints]
+workspace = true

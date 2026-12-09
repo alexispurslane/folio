@@ -14,6 +14,37 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+struct SyncBatchContext<'a> {
+    tx: rusqlite::Transaction<'a>,
+    today: String,
+    now_secs: i64,
+    ignored_urls: HashSet<String>,
+    ignored_domains: Vec<String>,
+    existing_keys: HashSet<String>,
+    stats: SyncStats,
+}
+
+impl SyncBatchContext<'_> {
+    fn is_ignored(&self, url: &str) -> bool {
+        CitationStore::is_ignored(url, &self.ignored_urls, &self.ignored_domains)
+    }
+
+    fn alloc_cite_key(&mut self, title: &str, url: &str) -> String {
+        let key = generate_unique_cite_key(title, url, &self.existing_keys);
+        self.existing_keys.insert(key.clone());
+        key
+    }
+
+    fn finish(mut self) -> Result<SyncStats, CiteError> {
+        let total: i64 = self
+            .tx
+            .query_row("SELECT COUNT(*) FROM citations", [], |r| r.get(0))?;
+        self.tx.commit()?;
+        self.stats.total = total as usize;
+        Ok(self.stats)
+    }
+}
+
 /// Authoritative append-only SQLite store for synced Firefox bookmarks, filtered browser
 /// history, enriched citation metadata, manual forget rules, and per-document usage backlinks.
 pub struct CitationStore {
@@ -162,37 +193,56 @@ impl CitationStore {
         ignored_domains.iter().any(|ig| domain_matches(&dom, ig))
     }
 
+    fn load_existing_cite_keys(
+        tx: &rusqlite::Transaction<'_>,
+    ) -> Result<HashSet<String>, CiteError> {
+        let mut existing_keys = HashSet::new();
+        let mut stmt = tx.prepare("SELECT cite_key FROM citations")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        for k in rows.flatten() {
+            existing_keys.insert(k);
+        }
+        Ok(existing_keys)
+    }
+
+    fn begin_sync_batch(&mut self) -> Result<SyncBatchContext<'_>, CiteError> {
+        let today = Utc::now().format("%Y-%m-%d").to_string();
+        let now_secs = Utc::now().timestamp();
+        let tx = self.conn.transaction()?;
+        let (ignored_urls, ignored_domains) = Self::load_ignore_sets(&tx)?;
+        let existing_keys = Self::load_existing_cite_keys(&tx)?;
+        Ok(SyncBatchContext {
+            tx,
+            today,
+            now_secs,
+            ignored_urls,
+            ignored_domains,
+            existing_keys,
+            stats: SyncStats {
+                inserted: 0,
+                updated: 0,
+                skipped_filtered: 0,
+                skipped_ignored: 0,
+                total: 0,
+            },
+        })
+    }
+
     /// Upserts a batch of Firefox bookmarks into the permanent archive without deleting
     /// older entries or overwriting enriched/user-edited metadata.
     pub fn upsert_firefox_bookmarks(
         &mut self,
         raw: &[RawFirefoxBookmark],
     ) -> Result<SyncStats, CiteError> {
-        let today = Utc::now().format("%Y-%m-%d").to_string();
-        let now_secs = Utc::now().timestamp();
-        let tx = self.conn.transaction()?;
-        let (ignored_urls, ignored_domains) = Self::load_ignore_sets(&tx)?;
-
-        let mut existing_keys: HashSet<String> = HashSet::new();
-        {
-            let mut stmt = tx.prepare("SELECT cite_key FROM citations")?;
-            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-            for k in rows.flatten() {
-                existing_keys.insert(k);
-            }
-        }
-
-        let mut inserted = 0usize;
-        let mut updated = 0usize;
-        let mut skipped_ignored = 0usize;
-
+        let mut ctx = self.begin_sync_batch()?;
         for item in raw {
-            if Self::is_ignored(&item.url, &ignored_urls, &ignored_domains) {
-                skipped_ignored += 1;
+            if ctx.is_ignored(&item.url) {
+                ctx.stats.skipped_ignored += 1;
                 continue;
             }
             let tags_json = serde_json::to_string(&item.tags).unwrap_or_else(|_| "[]".into());
-            let existing: Option<(i64, i64, String, i64)> = tx
+            let existing: Option<(i64, i64, String, i64)> = ctx
+                .tx
                 .query_row(
                     "SELECT id, enriched, source, frecency FROM citations WHERE url = ?1",
                     params![item.url],
@@ -208,7 +258,7 @@ impl CitationStore {
                 };
                 let new_frecency = old_frecency.max(250);
                 if enriched == 0 {
-                    tx.execute(
+                    ctx.tx.execute(
                         "UPDATE citations
                          SET title = ?1, folder = ?2, firefox_tags_json = ?3,
                              is_bookmark = 1, source = ?4, frecency = ?5
@@ -223,7 +273,7 @@ impl CitationStore {
                         ],
                     )?;
                 } else {
-                    tx.execute(
+                    ctx.tx.execute(
                         "UPDATE citations
                          SET folder = ?1, firefox_tags_json = ?2,
                              is_bookmark = 1, source = ?3, frecency = ?4
@@ -231,12 +281,11 @@ impl CitationStore {
                         params![item.folder, tags_json, new_source, new_frecency, id],
                     )?;
                 }
-                updated += 1;
+                ctx.stats.updated += 1;
             } else {
-                let key = generate_unique_cite_key(&item.title, &item.url, &existing_keys);
-                existing_keys.insert(key.clone());
-                let frecency = compute_frecency(1, item.date_added_secs, now_secs, true);
-                tx.execute(
+                let key = ctx.alloc_cite_key(&item.title, &item.url);
+                let frecency = compute_frecency(1, item.date_added_secs, ctx.now_secs, true);
+                ctx.tx.execute(
                     "INSERT INTO citations
                      (cite_key, title, url, folder, firefox_tags_json, accessed_at,
                       is_bookmark, visit_count, last_visit_secs, frecency, source)
@@ -247,25 +296,15 @@ impl CitationStore {
                         item.url,
                         item.folder,
                         tags_json,
-                        today,
+                        ctx.today,
                         item.date_added_secs.max(0),
                         frecency
                     ],
                 )?;
-                inserted += 1;
+                ctx.stats.inserted += 1;
             }
         }
-
-        let total: i64 = tx.query_row("SELECT COUNT(*) FROM citations", [], |r| r.get(0))?;
-        tx.commit()?;
-
-        Ok(SyncStats {
-            inserted,
-            updated,
-            skipped_filtered: 0,
-            skipped_ignored,
-            total: total as usize,
-        })
+        ctx.finish()
     }
 
     /// Inserts or reuses a manually added web citation from a pasted or typed URL after `[@`.
@@ -309,14 +348,7 @@ impl CitationStore {
                 .ok_or(CiteError::Sqlite(rusqlite::Error::QueryReturnedNoRows));
         }
 
-        let mut existing_keys: HashSet<String> = HashSet::new();
-        {
-            let mut stmt = tx.prepare("SELECT cite_key FROM citations")?;
-            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-            for k in rows.flatten() {
-                existing_keys.insert(k);
-            }
-        }
+        let existing_keys = Self::load_existing_cite_keys(&tx)?;
         let cite_key = if !record.cite_key.is_empty() && !existing_keys.contains(&record.cite_key) {
             record.cite_key.clone()
         } else {
@@ -377,37 +409,20 @@ impl CitationStore {
         &mut self,
         raw: &[RawHistoryEntry],
     ) -> Result<SyncStats, CiteError> {
-        let today = Utc::now().format("%Y-%m-%d").to_string();
-        let now_secs = Utc::now().timestamp();
-        let tx = self.conn.transaction()?;
-        let (ignored_urls, ignored_domains) = Self::load_ignore_sets(&tx)?;
-
-        let mut existing_keys: HashSet<String> = HashSet::new();
-        {
-            let mut stmt = tx.prepare("SELECT cite_key FROM citations")?;
-            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-            for k in rows.flatten() {
-                existing_keys.insert(k);
-            }
-        }
-
-        let mut inserted = 0usize;
-        let mut updated = 0usize;
-        let mut skipped_filtered = 0usize;
-        let mut skipped_ignored = 0usize;
-
+        let mut ctx = self.begin_sync_batch()?;
         for item in raw {
             if !should_index_history_entry(&item.url, &item.title, item.hidden, &item.visit_types) {
-                skipped_filtered += 1;
+                ctx.stats.skipped_filtered += 1;
                 continue;
             }
-            if Self::is_ignored(&item.url, &ignored_urls, &ignored_domains) {
-                skipped_ignored += 1;
+            if ctx.is_ignored(&item.url) {
+                ctx.stats.skipped_ignored += 1;
                 continue;
             }
 
             let title = item.title.trim();
-            let existing: Option<(i64, i64, i64, i64, i64, i64)> = tx
+            let existing: Option<(i64, i64, i64, i64, i64, i64)> = ctx
+                .tx
                 .query_row(
                     "SELECT id, enriched, is_bookmark, visit_count, last_visit_secs, frecency
                      FROM citations WHERE url = ?1",
@@ -428,7 +443,7 @@ impl CitationStore {
             if let Some((id, enriched, is_bm, old_vc, old_last, old_frec)) = existing {
                 let new_vc = (old_vc.max(0) as u32).max(item.visit_count);
                 let new_last = old_last.max(item.last_visit_secs);
-                let computed_frec = compute_frecency(new_vc, new_last, now_secs, is_bm != 0);
+                let computed_frec = compute_frecency(new_vc, new_last, ctx.now_secs, is_bm != 0);
                 let new_frec = old_frec.max(item.frecency).max(computed_frec);
                 let new_source = if is_bm != 0 {
                     SourceKind::Both.as_db_str()
@@ -436,7 +451,7 @@ impl CitationStore {
                     SourceKind::History.as_db_str()
                 };
                 if enriched == 0 && is_bm == 0 {
-                    tx.execute(
+                    ctx.tx.execute(
                         "UPDATE citations
                          SET title = ?1, visit_count = ?2, last_visit_secs = ?3,
                              frecency = ?4, source = ?5
@@ -444,7 +459,7 @@ impl CitationStore {
                         params![title, i64::from(new_vc), new_last, new_frec, new_source, id],
                     )?;
                 } else {
-                    tx.execute(
+                    ctx.tx.execute(
                         "UPDATE citations
                          SET visit_count = ?1, last_visit_secs = ?2,
                              frecency = ?3, source = ?4
@@ -452,17 +467,16 @@ impl CitationStore {
                         params![i64::from(new_vc), new_last, new_frec, new_source, id],
                     )?;
                 }
-                updated += 1;
+                ctx.stats.updated += 1;
             } else {
-                let key = generate_unique_cite_key(title, &item.url, &existing_keys);
-                existing_keys.insert(key.clone());
+                let key = ctx.alloc_cite_key(title, &item.url);
                 let frec = item.frecency.max(compute_frecency(
                     item.visit_count,
                     item.last_visit_secs,
-                    now_secs,
+                    ctx.now_secs,
                     false,
                 ));
-                tx.execute(
+                ctx.tx.execute(
                     "INSERT INTO citations
                      (cite_key, title, url, folder, firefox_tags_json, accessed_at,
                       is_bookmark, visit_count, last_visit_secs, frecency, source)
@@ -471,26 +485,16 @@ impl CitationStore {
                         key,
                         title,
                         item.url,
-                        today,
+                        ctx.today,
                         i64::from(item.visit_count.max(1)),
                         item.last_visit_secs.max(0),
                         frec
                     ],
                 )?;
-                inserted += 1;
+                ctx.stats.inserted += 1;
             }
         }
-
-        let total: i64 = tx.query_row("SELECT COUNT(*) FROM citations", [], |r| r.get(0))?;
-        tx.commit()?;
-
-        Ok(SyncStats {
-            inserted,
-            updated,
-            skipped_filtered,
-            skipped_ignored,
-            total: total as usize,
-        })
+        ctx.finish()
     }
 
     /// Permanently removes a specific URL from the archive and records an ignore rule so

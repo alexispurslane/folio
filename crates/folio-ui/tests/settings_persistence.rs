@@ -3,8 +3,8 @@ use folio_core::KeymapMode;
 use folio_typo::{AlignmentMode, ArticleFont, RasterMode};
 use folio_ui::app::RightDrawer;
 use folio_ui::settings::{
-    AppSettings, DocumentCitationSettings, MAX_RECENT_FILES, SETTINGS_SCHEMA_VERSION,
-    default_settings_path,
+    AppSettings, DocumentCitationSettings, MAX_RECENT_FILES, OpenTypeSettings, PanelSettings,
+    SETTINGS_SCHEMA_VERSION, default_settings_path,
 };
 use folio_ui::{FocusDimmingMode, PaperTheme};
 use std::collections::BTreeMap;
@@ -26,8 +26,8 @@ fn settings_default_to_cua_keymap_and_spellcheck_enabled() {
     assert!(!s.typewriter_scroll);
     assert_eq!(s.citation_style, CitationStyle::Mla);
     assert_eq!(s.placement, BibliographyPlacement::Bibliography);
-    assert!(!s.outline_open);
-    assert!(!s.right_panel_open);
+    assert!(!s.panels.outline_open);
+    assert!(!s.panels.right_panel_open);
     assert_eq!(s.right_drawer_tab, RightDrawer::DocumentCitations);
     assert!(s.recent_files.is_empty());
     assert!(s.document_citations.is_empty());
@@ -46,9 +46,11 @@ fn settings_round_trip_every_field_through_json_file_atomically() {
         line_height_mult: 1.8,
         measure_px: 760.0,
         alignment: AlignmentMode::RaggedRight,
-        enable_ligatures: false,
-        enable_hyphenation: false,
-        enable_hanging_punctuation: false,
+        opentype: OpenTypeSettings {
+            enable_ligatures: false,
+            enable_hyphenation: false,
+            enable_hanging_punctuation: false,
+        },
         raster_mode: RasterMode::LcdSubpixel,
         focus_dimming: FocusDimmingMode::Sentence,
         typewriter_scroll: true,
@@ -56,8 +58,10 @@ fn settings_round_trip_every_field_through_json_file_atomically() {
         citation_style: CitationStyle::ChicagoAuthorDate,
         placement: BibliographyPlacement::Footnote,
         spellcheck_enabled: false,
-        outline_open: true,
-        right_panel_open: true,
+        panels: PanelSettings {
+            outline_open: true,
+            right_panel_open: true,
+        },
         right_drawer_tab: RightDrawer::Spelling,
         recent_files: vec![PathBuf::from("/tmp/a.md"), PathBuf::from("/tmp/b.folio")],
         document_citations: BTreeMap::from([(
@@ -102,8 +106,8 @@ fn settings_migrates_legacy_active_drawer_and_deduplicates_capped_recent_files()
     let legacy_outline = dir.path().join("legacy_outline.json");
     fs::write(&legacy_outline, r#"{"active_drawer":"HeadingOutline"}"#).expect("write");
     let loaded_outline = AppSettings::load_from_path(&legacy_outline);
-    assert!(loaded_outline.outline_open);
-    assert!(!loaded_outline.right_panel_open);
+    assert!(loaded_outline.panels.outline_open);
+    assert!(!loaded_outline.panels.right_panel_open);
     assert_eq!(
         loaded_outline.right_drawer_tab,
         RightDrawer::DocumentCitations
@@ -113,8 +117,8 @@ fn settings_migrates_legacy_active_drawer_and_deduplicates_capped_recent_files()
     let legacy_spell = dir.path().join("legacy_spell.json");
     fs::write(&legacy_spell, r#"{"active_drawer":"Spelling"}"#).expect("write");
     let loaded_spell = AppSettings::load_from_path(&legacy_spell);
-    assert!(!loaded_spell.outline_open);
-    assert!(loaded_spell.right_panel_open);
+    assert!(!loaded_spell.panels.outline_open);
+    assert!(loaded_spell.panels.right_panel_open);
     assert_eq!(loaded_spell.right_drawer_tab, RightDrawer::Spelling);
 
     // Recent files stay newest-first, deduplicated, and capped at MAX_RECENT_FILES.

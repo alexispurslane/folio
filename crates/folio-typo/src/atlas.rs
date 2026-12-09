@@ -45,38 +45,29 @@ pub struct GlyphKey {
     pub coords_hash: u64,
 }
 
-impl GlyphKey {
-    /// Builds a `GlyphKey` for a static/default location and returns `(key, snapped_integer_x)`.
-    pub fn from_position(
-        font_data: &[u8],
-        font_index: u32,
-        glyph_id: u32,
-        font_size: f32,
-        x_px: f32,
-        mode: RasterMode,
-    ) -> (Self, f32) {
-        Self::from_position_with_coords(font_data, font_index, glyph_id, font_size, x_px, mode, &[])
-    }
+/// Font, glyph, size, and variable-axis parameters identifying a glyph to key.
+#[derive(Debug, Clone, Copy)]
+pub struct GlyphRequest<'a> {
+    pub font_data: &'a [u8],
+    pub font_index: u32,
+    pub glyph_id: u32,
+    pub font_size: f32,
+    pub normalized_coords: &'a [i16],
+}
 
-    /// Builds a `GlyphKey` including variable-font `normalized_coords` and returns `(key, snapped_integer_x)`.
-    pub fn from_position_with_coords(
-        font_data: &[u8],
-        font_index: u32,
-        glyph_id: u32,
-        font_size: f32,
-        x_px: f32,
-        mode: RasterMode,
-        normalized_coords: &[i16],
-    ) -> (Self, f32) {
+impl GlyphKey {
+    /// Builds a `GlyphKey` for `req` at horizontal pixel position `x_px` and returns
+    /// `(key, snapped_integer_x)`.
+    pub fn from_position(req: GlyphRequest<'_>, x_px: f32, mode: RasterMode) -> (Self, f32) {
         let floor_x = x_px.floor();
         let frac = (x_px - floor_x).clamp(0.0, 0.9999);
         let bin = ((frac * 4.0).floor() as u8).min(3);
-        let coords_hash = hash_coords(normalized_coords);
+        let coords_hash = hash_coords(req.normalized_coords);
         let key = Self {
-            font_ptr: font_data.as_ptr() as usize,
-            font_index,
-            glyph_id,
-            size_quarter_px: (font_size * 4.0).round().max(4.0) as u32,
+            font_ptr: req.font_data.as_ptr() as usize,
+            font_index: req.font_index,
+            glyph_id: req.glyph_id,
+            size_quarter_px: (req.font_size * 4.0).round().max(4.0) as u32,
             subpixel_x_bin: bin,
             mode,
             coords_hash,

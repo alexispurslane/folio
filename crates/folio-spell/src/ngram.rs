@@ -119,6 +119,14 @@ impl DocNgramModel {
     }
 }
 
+/// Inputs identifying the word ending at the caret for inline ghost prediction.
+#[derive(Debug, Clone, Copy)]
+pub struct WordGhostInput<'a> {
+    pub block: usize,
+    pub prev_word: Option<&'a str>,
+    pub typed_word: &'a TokenizedWord,
+}
+
 /// Predicts an inline ghost completion or autocorrection for the word ending at the caret.
 ///
 /// Priority:
@@ -127,13 +135,16 @@ impl DocNgramModel {
 /// 3. FST prefix completion (when `typed` is not yet a valid word and >= 4 chars).
 /// 4. Autocorrect suggestion via Damerau-Levenshtein DFA (when `typed` is misspelled).
 pub fn predict_word_ghost(
-    block: usize,
-    prev_word: Option<&str>,
-    typed_word: &TokenizedWord,
+    input: WordGhostInput<'_>,
     dict: &SpellDictionary,
     ngrams: &DocNgramModel,
     ctx: &CheckContext<'_>,
 ) -> Option<ActiveWordGhost> {
+    let WordGhostInput {
+        block,
+        prev_word,
+        typed_word,
+    } = input;
     let typed = typed_word.text.as_str();
     let char_len = typed.chars().count();
     if char_len < 3 {

@@ -160,6 +160,15 @@ pub struct BlockCacheStats {
     pub full_limit: usize,
 }
 
+/// Style-keyed render payload and shaped geometry promoted together into `SharedBlockCache`.
+#[derive(Debug)]
+pub struct FullBlockPayload<S, F> {
+    pub style_key: S,
+    pub projection: Arc<DisplayProjection>,
+    pub layout: Arc<PositionedParagraph>,
+    pub full: Arc<F>,
+}
+
 struct CacheEntry<S, F> {
     projection: Arc<DisplayProjection>,
     layout: Arc<PositionedParagraph>,
@@ -362,14 +371,13 @@ where
     ///
     /// If promoting a new `Full` entry would exceed `full_limit`, demotes the oldest quarter of
     /// `Full` entries back to `Shaped` so their shaped geometry stays warm.
-    pub fn promote_full(
-        &self,
-        key: BlockCacheKey,
-        style_key: S,
-        projection: Arc<DisplayProjection>,
-        layout: Arc<PositionedParagraph>,
-        full: Arc<F>,
-    ) {
+    pub fn promote_full(&self, key: BlockCacheKey, payload: FullBlockPayload<S, F>) {
+        let FullBlockPayload {
+            style_key,
+            projection,
+            layout,
+            full,
+        } = payload;
         let tick = self.next_tick();
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
 

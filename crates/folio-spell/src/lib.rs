@@ -12,7 +12,7 @@ pub use builder::{BuildStats, build_dictionary_fst, parse_wiktionary_entry};
 pub use dict::{
     CheckContext, PROPER_NOUN_ONLY, SpellDictionary, TIER_MASK, candidate_system_dict_paths,
 };
-pub use ngram::{ActiveWordGhost, DocNgramModel, GhostKind, predict_word_ghost};
+pub use ngram::{ActiveWordGhost, DocNgramModel, GhostKind, WordGhostInput, predict_word_ghost};
 pub use personal::{PersonalDictionary, default_personal_dict_path};
 pub use tokenize::{
     MiniWord, SpellSpan, TokenizedWord, check_block_spelling, is_prose_block, tokenize_prose_block,

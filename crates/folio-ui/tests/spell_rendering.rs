@@ -4,8 +4,8 @@ use folio_spell::{
 };
 use folio_typo::{FontLibrary, GlyphAtlas, ParagraphLayoutEngine, RasterMode, TypographyConfig};
 use folio_ui::{
-    DocumentFrameParams, FocusDimmingMode, PaperTheme, SpellFrameParams, UiBlockCache,
-    build_document_frame,
+    DocumentFrameParams, FocusDimmingMode, FrameRenderResources, PaperTheme, SpellFrameParams,
+    UiBlockCache, build_document_frame,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -86,10 +86,12 @@ fn emits_wgsl_wavy_quads_for_misspelled_words_and_suppresses_word_under_caret() 
     let frame_typing = build_document_frame(
         &mut doc,
         &session,
-        &mut layout,
-        None,
-        &mut atlas,
-        &block_cache,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &block_cache,
+        },
         &params,
         |_| None,
     );
@@ -113,10 +115,12 @@ fn emits_wgsl_wavy_quads_for_misspelled_words_and_suppresses_word_under_caret() 
     let frame_after = build_document_frame(
         &mut doc,
         &session,
-        &mut layout,
-        None,
-        &mut atlas,
-        &block_cache,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &block_cache,
+        },
         &params,
         |_| None,
     );
@@ -144,10 +148,12 @@ fn emits_focused_spell_highlight_and_inline_word_ghost_glyphs_to_right_of_caret(
     let baseline_frame = build_document_frame(
         &mut doc,
         &session,
-        &mut layout,
-        None,
-        &mut atlas,
-        &block_cache,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &block_cache,
+        },
         &frame_params(SpellFrameParams::default()),
         |_| None,
     );
@@ -155,10 +161,12 @@ fn emits_focused_spell_highlight_and_inline_word_ghost_glyphs_to_right_of_caret(
     let ghost_frame = build_document_frame(
         &mut doc,
         &session,
-        &mut layout,
-        None,
-        &mut atlas,
-        &block_cache,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &block_cache,
+        },
         &frame_params(SpellFrameParams {
             cache: Some(spell_cache),
             dict_epoch: 1,

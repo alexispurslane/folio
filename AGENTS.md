@@ -77,13 +77,21 @@ Use headless Sway QA strictly as the final qualitative check after Tier 1 and Ti
   - Visual inconsistency, such as mismatched icon weights, duplicate icons for the same action, button spam where a native dropdown, radio button, or checkbox belongs, or inconsistent row shapes across related popups.
   - Visual noise and lack of restraint, such as extra badges, borders, or helper text where quiet whitespace and clear hierarchy belong.
 
+## Compile-time code quality gates
+
+Every crate inherits `[workspace.lints]` from `Cargo.toml`, so `rustc` warnings and all enabled Clippy lints fail compilation automatically during `cargo check`, `cargo build`, `cargo test`, and `cargo clippy`. Do not silence these gates with `#[allow(...)]`. Refactor the underlying module, function, or struct instead.
+
+- Compiler and Clippy errors (`Cargo.toml` and `clippy.toml`): `warnings = "deny"`, `clippy::all = "deny"`, `cognitive-complexity-threshold = 25`, `too-many-lines-threshold = 150`, `too-many-arguments-threshold = 5`, `excessive-nesting-threshold = 5`, `max-struct-bools = 3`, `max-fn-params-bools = 3`, `type-complexity-threshold = 250`, `enum-variant-size-threshold = 200`, `large_futures = "deny"`, and `large_stack_arrays = "deny"`.
+- File length and copy-paste duplication (`crates/folio-ui/build.rs`): runs automatically during `cargo clippy`, `cargo check`, `cargo build`, and `cargo test` with zero external scripts or Node.js tools. The build script rejects any production `.rs` file in `crates/*/src/` over `1,500` lines and any duplicated production token sequence of `80` or more tokens spanning at least `6` lines.
+- Module layout: keep `crates/folio-core/src/document/`, `crates/folio-core/src/markdown/`, `crates/folio-ui/src/render_list/`, `crates/folio-ui/src/doc_widget/`, and `crates/folio-ui/src/app/` split cleanly by knowledge boundary.
+
 ## Build, test, and Nix commands
 
 Run all Cargo and test commands inside the Nix dev shell:
 
 ```bash
 nix develop --command bash -c 'FOLIO_DICT_DIR=/tmp/folio-dict-test cargo test --workspace --no-fail-fast'
-nix develop --command bash -c 'cargo clippy --workspace --all-targets -- -D warnings'
+nix develop --command bash -c 'cargo clippy --workspace --all-targets'
 ```
 
 Run a deep UI PBT stress pass in release mode:

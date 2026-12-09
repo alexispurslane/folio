@@ -603,12 +603,18 @@ pub fn encrypt_keys_jwe_for_test(
     ))
 }
 
+/// Hawk v1 credentials (`id` and shared HMAC `key`) for Firefox Sync 1.5 requests.
+#[derive(Debug, Clone, Copy)]
+pub struct HawkCredentials<'a> {
+    pub id: &'a str,
+    pub key: &'a str,
+}
+
 /// Builds a Hawk v1 SHA-256 `Authorization` header for Firefox Sync 1.5 requests.
 pub fn build_hawk_header(
     method: &str,
     url: &Url,
-    hawk_id: &str,
-    hawk_key: &str,
+    creds: HawkCredentials<'_>,
     ts_secs: u64,
     nonce: &str,
 ) -> Result<String, CiteError> {
@@ -627,11 +633,12 @@ pub fn build_hawk_header(
         "hawk.1.header\n{ts_secs}\n{nonce}\n{}\n{resource}\n{host}\n{port}\n\n\n",
         method.to_ascii_uppercase()
     );
-    let key = hmac::Key::new(hmac::HMAC_SHA256, hawk_key.as_bytes());
+    let key = hmac::Key::new(hmac::HMAC_SHA256, creds.key.as_bytes());
     let sig = hmac::sign(&key, normalized.as_bytes());
     let mac = B64_STD.encode(sig.as_ref());
     Ok(format!(
-        "Hawk id=\"{hawk_id}\", ts=\"{ts_secs}\", nonce=\"{nonce}\", mac=\"{mac}\""
+        "Hawk id=\"{}\", ts=\"{ts_secs}\", nonce=\"{nonce}\", mac=\"{mac}\"",
+        creds.id
     ))
 }
 
@@ -825,12 +832,14 @@ pub async fn sync_cloud_collections(
     let k_sync = KeyBundle::from_scoped_key_b64(&creds.k_b64)?;
     let crypto_keys_url = Url::parse(&format!("{api_base}/storage/crypto/keys"))
         .map_err(|e| CiteError::Http(format!("invalid crypto/keys URL: {e}")))?;
-    let (keys_body, _) = hawk_get(client, &crypto_keys_url, &sync_tok.id, &sync_tok.key).await?;
+    let hawk_creds = HawkCredentials {
+        id: &sync_tok.id,
+        key: &sync_tok.key,
+    };
+    let (keys_body, _) = hawk_get(client, &crypto_keys_url, hawk_creds).await?;
 
     #[derive(Deserialize)]
     struct RawBso {
-        #[allow(dead_code)]
-        id: String,
         payload: String,
     }
     let keys_bso: RawBso = serde_json::from_str(&keys_body)
@@ -862,8 +871,7 @@ pub async fn sync_cloud_collections(
         api_base,
         "bookmarks",
         creds.last_bookmarks_modified,
-        &sync_tok.id,
-        &sync_tok.key,
+        hawk_creds,
     )
     .await?;
     let bookmarks = decrypt_bookmarks_collection(&bm_bsos, &bookmarks_bundle);
@@ -877,8 +885,7 @@ pub async fn sync_cloud_collections(
         api_base,
         "history",
         creds.last_history_modified,
-        &sync_tok.id,
-        &sync_tok.key,
+        hawk_creds,
     )
     .await?;
     let history = decrypt_history_collection(&hist_bsos, &history_bundle);
@@ -897,8 +904,7 @@ struct CollectionBso {
 async fn hawk_get(
     client: &reqwest::Client,
     url: &Url,
-    hawk_id: &str,
-    hawk_key: &str,
+    creds: HawkCredentials<'_>,
 ) -> Result<(String, reqwest::header::HeaderMap), CiteError> {
     let rng = SystemRandom::new();
     let mut nonce_bytes = [0u8; 6];
@@ -906,7 +912,7 @@ async fn hawk_get(
         .map_err(|_| CiteError::Crypto("CSPRNG failure for HAWK nonce".into()))?;
     let nonce = hex::encode(nonce_bytes);
     let ts = Utc::now().timestamp().max(0) as u64;
-    let auth = build_hawk_header("GET", url, hawk_id, hawk_key, ts, &nonce)?;
+    let auth = build_hawk_header("GET", url, creds, ts, &nonce)?;
 
     let resp = client
         .get(url.as_str())
@@ -939,8 +945,7 @@ async fn fetch_collection_bsos(
     api_base: &str,
     collection: &str,
     newer: Option<f64>,
-    hawk_id: &str,
-    hawk_key: &str,
+    creds: HawkCredentials<'_>,
 ) -> Result<(Vec<CollectionBso>, Option<f64>), CiteError> {
     let mut all = Vec::new();
     let mut next_offset: Option<String> = None;
@@ -962,7 +967,7 @@ async fn fetch_collection_bsos(
             }
         }
 
-        let (body, headers) = hawk_get(client, &url, hawk_id, hawk_key).await?;
+        let (body, headers) = hawk_get(client, &url, creds).await?;
         if let Some(ts_val) = headers
             .get("x-weave-timestamp")
             .and_then(|v| v.to_str().ok())

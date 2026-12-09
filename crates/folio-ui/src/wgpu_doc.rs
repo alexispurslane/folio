@@ -185,66 +185,17 @@ pub struct DocumentPipeline {
 }
 
 impl DocumentPipeline {
-    fn ensure_pane_slot(&mut self, device: &wgpu::Device, pane_id: u64) -> &mut PaneGpuSlot {
-        self.panes.entry(pane_id).or_insert_with(|| {
-            let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("folio-doc-uniforms"),
-                size: std::mem::size_of::<Uniforms>() as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("folio-doc-bg"),
-                layout: &self.bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: uniform_buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&self.atlas_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&self.sampler),
-                    },
-                ],
-            });
-            let instance_capacity = 16_384usize;
-            let instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("folio-doc-instances"),
-                size: (instance_capacity * std::mem::size_of::<GpuQuad>()) as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            PaneGpuSlot {
-                uniform_buffer,
-                bind_group,
-                instance_buffer,
-                instance_capacity,
-                quad_count: 0,
-            }
-        })
-    }
-}
-
-impl Pipeline for DocumentPipeline {
-    fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
-        let atlas_width = 2048u32;
-        let atlas_height = 2048u32;
-        let target_is_srgb = format.is_srgb();
-
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("folio-document-shader"),
-            source: wgpu::ShaderSource::Wgsl(DOCUMENT_SHADER_WGSL.into()),
-        });
-
-        let atlas_texture = device.create_texture(&wgpu::TextureDescriptor {
+    fn create_atlas_resources(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+    ) -> (wgpu::Texture, wgpu::TextureView, wgpu::Sampler) {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("folio-glyph-atlas"),
             size: wgpu::Extent3d {
-                width: atlas_width,
-                height: atlas_height,
+                width,
+                height,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -255,11 +206,10 @@ impl Pipeline for DocumentPipeline {
             view_formats: &[],
         });
 
-        // Clear initial atlas texture to zero.
-        let zeros = vec![0u8; (atlas_width * atlas_height * 4) as usize];
+        let zeros = vec![0u8; (width * height * 4) as usize];
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
-                texture: &atlas_texture,
+                texture: &texture,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
@@ -267,22 +217,33 @@ impl Pipeline for DocumentPipeline {
             &zeros,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(atlas_width * 4),
-                rows_per_image: Some(atlas_height),
+                bytes_per_row: Some(width * 4),
+                rows_per_image: Some(height),
             },
             wgpu::Extent3d {
-                width: atlas_width,
-                height: atlas_height,
+                width,
+                height,
                 depth_or_array_layers: 1,
             },
         );
 
-        let atlas_view = atlas_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("folio-atlas-sampler"),
             mag_filter: wgpu::FilterMode::Nearest,
             min_filter: wgpu::FilterMode::Nearest,
             ..Default::default()
+        });
+        (texture, view, sampler)
+    }
+
+    fn create_render_pipeline(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+    ) -> (wgpu::BindGroupLayout, wgpu::RenderPipeline) {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("folio-document-shader"),
+            source: wgpu::ShaderSource::Wgsl(DOCUMENT_SHADER_WGSL.into()),
         });
 
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -382,6 +343,101 @@ impl Pipeline for DocumentPipeline {
             cache: None,
         });
 
+        (bind_group_layout, pipeline)
+    }
+
+    fn upload_dirty_atlas(&mut self, shared_atlas: &SharedGlyphAtlas, queue: &wgpu::Queue) {
+        let Ok(mut atlas) = shared_atlas.0.lock() else {
+            return;
+        };
+        let (aw, ah) = atlas.dimensions();
+        if aw != self.atlas_width || ah != self.atlas_height {
+            return;
+        }
+        if !self.uploaded_full_once {
+            let _ = atlas.take_dirty_regions();
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.atlas_texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                atlas.pixels(),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(aw * 4),
+                    rows_per_image: Some(ah),
+                },
+                wgpu::Extent3d {
+                    width: aw,
+                    height: ah,
+                    depth_or_array_layers: 1,
+                },
+            );
+            self.uploaded_full_once = true;
+            return;
+        }
+        let dirty = atlas.take_dirty_regions();
+        let pixels = atlas.pixels();
+        for rect in dirty {
+            upload_dirty_rect(queue, &self.atlas_texture, pixels, aw, rect);
+        }
+    }
+
+    fn ensure_pane_slot(&mut self, device: &wgpu::Device, pane_id: u64) -> &mut PaneGpuSlot {
+        self.panes.entry(pane_id).or_insert_with(|| {
+            let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("folio-doc-uniforms"),
+                size: std::mem::size_of::<Uniforms>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("folio-doc-bg"),
+                layout: &self.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniform_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&self.atlas_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                ],
+            });
+            let instance_capacity = 16_384usize;
+            let instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("folio-doc-instances"),
+                size: (instance_capacity * std::mem::size_of::<GpuQuad>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            PaneGpuSlot {
+                uniform_buffer,
+                bind_group,
+                instance_buffer,
+                instance_capacity,
+                quad_count: 0,
+            }
+        })
+    }
+}
+
+impl Pipeline for DocumentPipeline {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
+        let atlas_width = 2048u32;
+        let atlas_height = 2048u32;
+        let target_is_srgb = format.is_srgb();
+        let (atlas_texture, atlas_view, sampler) =
+            Self::create_atlas_resources(device, queue, atlas_width, atlas_height);
+        let (bind_group_layout, pipeline) = Self::create_render_pipeline(device, format);
+
         Self {
             pipeline,
             bind_group_layout,
@@ -395,6 +451,47 @@ impl Pipeline for DocumentPipeline {
             panes: HashMap::new(),
         }
     }
+}
+
+fn upload_dirty_rect(
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    pixels: &[u8],
+    atlas_width: u32,
+    r: folio_typo::AtlasDirtyRegion,
+) {
+    if r.width == 0 || r.height == 0 {
+        return;
+    }
+    let row_bytes = (r.width * 4) as usize;
+    let mut staging = Vec::with_capacity(row_bytes * r.height as usize);
+    for row in 0..r.height {
+        let src_start = (((r.y + row) * atlas_width + r.x) * 4) as usize;
+        staging.extend_from_slice(&pixels[src_start..src_start + row_bytes]);
+    }
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d {
+                x: r.x,
+                y: r.y,
+                z: 0,
+            },
+            aspect: wgpu::TextureAspect::All,
+        },
+        &staging,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(r.width * 4),
+            rows_per_image: Some(r.height),
+        },
+        wgpu::Extent3d {
+            width: r.width,
+            height: r.height,
+            depth_or_array_layers: 1,
+        },
+    );
 }
 
 impl Primitive for DocumentPrimitive {
@@ -427,71 +524,7 @@ impl Primitive for DocumentPrimitive {
         };
 
         // Upload dirty regions from the CPU glyph atlas into the GPU texture.
-        if let Ok(mut atlas) = self.atlas.0.lock() {
-            let (aw, ah) = atlas.dimensions();
-            if aw == pipeline.atlas_width && ah == pipeline.atlas_height {
-                if !pipeline.uploaded_full_once {
-                    let _ = atlas.take_dirty_regions();
-                    queue.write_texture(
-                        wgpu::TexelCopyTextureInfo {
-                            texture: &pipeline.atlas_texture,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d::ZERO,
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        atlas.pixels(),
-                        wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(aw * 4),
-                            rows_per_image: Some(ah),
-                        },
-                        wgpu::Extent3d {
-                            width: aw,
-                            height: ah,
-                            depth_or_array_layers: 1,
-                        },
-                    );
-                    pipeline.uploaded_full_once = true;
-                } else {
-                    let dirty = atlas.take_dirty_regions();
-                    let pixels = atlas.pixels();
-                    for r in dirty {
-                        if r.width == 0 || r.height == 0 {
-                            continue;
-                        }
-                        let row_bytes = (r.width * 4) as usize;
-                        let mut staging = Vec::with_capacity(row_bytes * r.height as usize);
-                        for row in 0..r.height {
-                            let src_start = (((r.y + row) * aw + r.x) * 4) as usize;
-                            staging.extend_from_slice(&pixels[src_start..src_start + row_bytes]);
-                        }
-                        queue.write_texture(
-                            wgpu::TexelCopyTextureInfo {
-                                texture: &pipeline.atlas_texture,
-                                mip_level: 0,
-                                origin: wgpu::Origin3d {
-                                    x: r.x,
-                                    y: r.y,
-                                    z: 0,
-                                },
-                                aspect: wgpu::TextureAspect::All,
-                            },
-                            &staging,
-                            wgpu::TexelCopyBufferLayout {
-                                offset: 0,
-                                bytes_per_row: Some(r.width * 4),
-                                rows_per_image: Some(r.height),
-                            },
-                            wgpu::Extent3d {
-                                width: r.width,
-                                height: r.height,
-                                depth_or_array_layers: 1,
-                            },
-                        );
-                    }
-                }
-            }
-        }
+        pipeline.upload_dirty_atlas(&self.atlas, queue);
 
         // Write this pane's uniforms and instance buffer into its own GPU slot so multiple
         // split panes never overwrite each other inside a single frame.

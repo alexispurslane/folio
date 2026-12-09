@@ -3,8 +3,9 @@ use folio_core::{
 };
 use folio_typo::{
     AlignmentMode, BlockCacheKey, BlockCacheLookup, BlockCacheStage, ConvergenceJob,
-    ConvergenceScope, FontLibrary, GlyphAtlas, HeightConvergenceWorker, ParagraphLayoutEngine,
-    SharedBlockCache, TypographyConfig, clamped_frame_typography, effective_block_typography,
+    ConvergenceScope, FontLibrary, FullBlockPayload, GlyphAtlas, HeightConvergenceWorker,
+    ParagraphLayoutEngine, SharedBlockCache, TypographyConfig, clamped_frame_typography,
+    effective_block_typography,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -51,10 +52,12 @@ fn block_cache_progresses_monotonically_from_not_cached_to_shaped_to_full() {
     let full_a = Arc::new(vec![1u32, 2, 3, 4]);
     cache.promote_full(
         key,
-        style_a,
-        Arc::clone(&proj),
-        Arc::clone(&laid),
-        Arc::clone(&full_a),
+        FullBlockPayload {
+            style_key: style_a,
+            projection: Arc::clone(&proj),
+            layout: Arc::clone(&laid),
+            full: Arc::clone(&full_a),
+        },
     );
     assert_eq!(cache.stage(key, Some(style_a)), BlockCacheStage::Full);
     assert_eq!(cache.stage(key, None), BlockCacheStage::Full);
@@ -95,10 +98,12 @@ fn block_cache_returns_shaped_when_style_key_changes_without_losing_shaping() {
     let (proj, laid) = sample_shaped(&mut engine, "Theme switch preserves shaping.", &cfg);
     cache.promote_full(
         key,
-        1,
-        Arc::clone(&proj),
-        Arc::clone(&laid),
-        Arc::new("light".into()),
+        FullBlockPayload {
+            style_key: 1,
+            projection: Arc::clone(&proj),
+            layout: Arc::clone(&laid),
+            full: Arc::new("light".into()),
+        },
     );
 
     assert_eq!(cache.stage(key, Some(1)), BlockCacheStage::Full);
@@ -114,10 +119,12 @@ fn block_cache_returns_shaped_when_style_key_changes_without_losing_shaping() {
 
     cache.promote_full(
         key,
-        2,
-        Arc::clone(&proj),
-        Arc::clone(&laid),
-        Arc::new("dark".into()),
+        FullBlockPayload {
+            style_key: 2,
+            projection: Arc::clone(&proj),
+            layout: Arc::clone(&laid),
+            full: Arc::new("dark".into()),
+        },
     );
     assert_eq!(cache.stats().full_entries, 1);
     assert_eq!(cache.stage(key, Some(2)), BlockCacheStage::Full);
@@ -134,7 +141,15 @@ fn block_cache_demotes_oldest_full_entries_to_shaped_when_full_limit_is_reached(
     for i in 0..4usize {
         let key = BlockCacheKey::new(100 + i as u64, 0, &cfg);
         let (p, l) = sample_shaped(&mut engine, &format!("Block {i}"), &cfg);
-        cache.promote_full(key, 1, p, l, Arc::new(i));
+        cache.promote_full(
+            key,
+            FullBlockPayload {
+                style_key: 1,
+                projection: p,
+                layout: l,
+                full: Arc::new(i),
+            },
+        );
         keys.push(key);
     }
 
@@ -147,7 +162,15 @@ fn block_cache_demotes_oldest_full_entries_to_shaped_when_full_limit_is_reached(
     // Promoting a 5th block to Full must demote cold Full entry (key 1) to Shaped, not evict it.
     let key4 = BlockCacheKey::new(104, 0, &cfg);
     let (p4, l4) = sample_shaped(&mut engine, "Block 4", &cfg);
-    cache.promote_full(key4, 1, p4, l4, Arc::new(4));
+    cache.promote_full(
+        key4,
+        FullBlockPayload {
+            style_key: 1,
+            projection: p4,
+            layout: l4,
+            full: Arc::new(4),
+        },
+    );
 
     let stats = cache.stats();
     assert_eq!(
@@ -183,7 +206,15 @@ fn worker_inserts_never_evict_full_or_ui_touched_blocks_when_shaped_limit_is_rea
     for i in 0..3usize {
         let k = BlockCacheKey::new(10 + i as u64, 0, &cfg);
         let (p, l) = sample_shaped(&mut engine, &format!("Visible Full {i}"), &cfg);
-        cache.promote_full(k, 1, p, l, Arc::new(i));
+        cache.promote_full(
+            k,
+            FullBlockPayload {
+                style_key: 1,
+                projection: p,
+                layout: l,
+                full: Arc::new(i),
+            },
+        );
         full_keys.push(k);
     }
     let ui_shaped = BlockCacheKey::new(19, 0, &cfg);
@@ -224,7 +255,15 @@ fn worker_inserts_never_evict_full_or_ui_touched_blocks_when_shaped_limit_is_rea
     for i in 0..3usize {
         let k = BlockCacheKey::new(200 + i as u64, 0, &cfg);
         let (p, l) = sample_shaped(&mut engine, &format!("Tight Full {i}"), &cfg);
-        tight.promote_full(k, 1, p, l, Arc::new(i));
+        tight.promote_full(
+            k,
+            FullBlockPayload {
+                style_key: 1,
+                projection: p,
+                layout: l,
+                full: Arc::new(i),
+            },
+        );
     }
     let wk = BlockCacheKey::new(999, 0, &cfg);
     let (pw, lw) = sample_shaped(&mut engine, "Worker overflow", &cfg);
@@ -391,11 +430,27 @@ fn shared_block_cache_concurrent_worker_and_ui_soak_preserves_invariants() {
         match cache.lookup(k, style) {
             BlockCacheLookup::Full { .. } => {}
             BlockCacheLookup::Shaped { projection, layout } => {
-                cache.promote_full(k, style, projection, layout, Arc::new(i));
+                cache.promote_full(
+                    k,
+                    FullBlockPayload {
+                        style_key: style,
+                        projection,
+                        layout,
+                        full: Arc::new(i),
+                    },
+                );
             }
             BlockCacheLookup::NotCached => {
                 let (p, l) = sample_shaped(&mut ui_engine, &format!("UI line {}", i % 40), &cfg);
-                cache.promote_full(k, style, p, l, Arc::new(i));
+                cache.promote_full(
+                    k,
+                    FullBlockPayload {
+                        style_key: style,
+                        projection: p,
+                        layout: l,
+                        full: Arc::new(i),
+                    },
+                );
             }
         }
         if i % 25 == 0 {
@@ -470,11 +525,27 @@ fn quarter_demotion_and_eviction_boundaries_maintain_exact_counts_and_invariants
     for i in 0..8usize {
         let k = BlockCacheKey::new(i as u64, 0, &cfg);
         let (p, l) = sample_shaped(&mut engine, &format!("F {i}"), &cfg);
-        cache8.promote_full(k, 1, p, l, Arc::new(i));
+        cache8.promote_full(
+            k,
+            FullBlockPayload {
+                style_key: 1,
+                projection: p,
+                layout: l,
+                full: Arc::new(i),
+            },
+        );
     }
     let k8 = BlockCacheKey::new(8, 0, &cfg);
     let (p8, l8) = sample_shaped(&mut engine, "F 8", &cfg);
-    cache8.promote_full(k8, 1, p8, l8, Arc::new(8));
+    cache8.promote_full(
+        k8,
+        FullBlockPayload {
+            style_key: 1,
+            projection: p8,
+            layout: l8,
+            full: Arc::new(8),
+        },
+    );
     assert_eq!(cache8.stats().shaped_entries, 9);
     assert_eq!(
         cache8.stats().full_entries,
@@ -501,8 +572,24 @@ fn quarter_demotion_and_eviction_boundaries_maintain_exact_counts_and_invariants
     let b = BlockCacheKey::new(2, 0, &cfg);
     let (pa, la) = sample_shaped(&mut engine, "A", &cfg);
     let (pb, lb) = sample_shaped(&mut engine, "B", &cfg);
-    cache1.promote_full(a, 1, pa, la, Arc::new(1));
-    cache1.promote_full(b, 1, pb, lb, Arc::new(2));
+    cache1.promote_full(
+        a,
+        FullBlockPayload {
+            style_key: 1,
+            projection: pa,
+            layout: la,
+            full: Arc::new(1),
+        },
+    );
+    cache1.promote_full(
+        b,
+        FullBlockPayload {
+            style_key: 1,
+            projection: pb,
+            layout: lb,
+            full: Arc::new(2),
+        },
+    );
     assert_eq!(cache1.stats().full_entries, 1);
     assert_eq!(cache1.stage(a, Some(1)), BlockCacheStage::Shaped);
     assert_eq!(cache1.stage(b, Some(1)), BlockCacheStage::Full);
@@ -529,7 +616,15 @@ fn quarter_demotion_and_eviction_boundaries_maintain_exact_counts_and_invariants
     let tiny: SharedBlockCache<u64, usize> = SharedBlockCache::with_limits(1, 0);
     let (p0, l0) = sample_shaped(&mut engine, "Tiny 0", &cfg);
     let (p1, l1) = sample_shaped(&mut engine, "Tiny 1", &cfg);
-    tiny.promote_full(a, 1, p0, l0, Arc::new(0));
+    tiny.promote_full(
+        a,
+        FullBlockPayload {
+            style_key: 1,
+            projection: p0,
+            layout: l0,
+            full: Arc::new(0),
+        },
+    );
     assert_eq!(tiny.stats().full_entries, 0);
     assert_eq!(tiny.stage(a, None), BlockCacheStage::Shaped);
     tiny.promote_shaped(b, p1, l1);
@@ -542,11 +637,27 @@ fn quarter_demotion_and_eviction_boundaries_maintain_exact_counts_and_invariants
     for i in 0..4usize {
         let k = BlockCacheKey::new(300 + i as u64, 0, &cfg);
         let (p, l) = sample_shaped(&mut engine, &format!("TightUI {i}"), &cfg);
-        tight_ui.promote_full(k, 1, p, l, Arc::new(i));
+        tight_ui.promote_full(
+            k,
+            FullBlockPayload {
+                style_key: 1,
+                projection: p,
+                layout: l,
+                full: Arc::new(i),
+            },
+        );
     }
     let k_new = BlockCacheKey::new(304, 0, &cfg);
     let (pn, ln) = sample_shaped(&mut engine, "TightUI 4", &cfg);
-    tight_ui.promote_full(k_new, 1, pn, ln, Arc::new(4));
+    tight_ui.promote_full(
+        k_new,
+        FullBlockPayload {
+            style_key: 1,
+            projection: pn,
+            layout: ln,
+            full: Arc::new(4),
+        },
+    );
     assert_eq!(tight_ui.stats().shaped_entries, 4);
     assert_eq!(tight_ui.stats().full_entries, 4);
     assert_eq!(tight_ui.stage(k_new, Some(1)), BlockCacheStage::Full);
@@ -576,10 +687,12 @@ fn seeded_chaotic_block_cache_soak_preserves_all_invariants_across_3000_ops() {
             1 => cache.promote_shaped(key, Arc::clone(&proj), Arc::clone(&laid)),
             2 => cache.promote_full(
                 key,
-                style,
-                Arc::clone(&proj),
-                Arc::clone(&laid),
-                Arc::new(step),
+                FullBlockPayload {
+                    style_key: style,
+                    projection: Arc::clone(&proj),
+                    layout: Arc::clone(&laid),
+                    full: Arc::new(step),
+                },
             ),
             3 => {
                 let _ = cache.lookup(key, style);

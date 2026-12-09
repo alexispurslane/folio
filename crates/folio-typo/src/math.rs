@@ -154,6 +154,13 @@ pub struct MathLayoutEngine {
     font_index: u32,
 }
 
+struct MathLayoutCtx<'a> {
+    font: &'a FontRef<'a>,
+    font_size: f32,
+    display_style: bool,
+    c: ScaledMathConstants,
+}
+
 impl MathLayoutEngine {
     pub fn new(font_data: Arc<Vec<u8>>, font_index: u32) -> Self {
         Self {
@@ -230,17 +237,22 @@ impl MathLayoutEngine {
         font_size: f32,
         display_style: bool,
     ) -> MathLayout {
-        let c = ScaledMathConstants::read_from_font(font, font_size, display_style);
+        let ctx = MathLayoutCtx {
+            font,
+            font_size,
+            display_style,
+            c: ScaledMathConstants::read_from_font(font, font_size, display_style),
+        };
         match node {
             MathNode::Char { ch, italic } => {
                 let mapped = if *italic { to_math_italic(*ch) } else { *ch };
                 self.layout_single_char(font, mapped, *ch, font_size)
             }
             MathNode::Text(s) => {
-                let mut seq = Vec::new();
-                for ch in s.chars() {
-                    seq.push(MathNode::Char { ch, italic: false });
-                }
+                let seq: Vec<MathNode> = s
+                    .chars()
+                    .map(|ch| MathNode::Char { ch, italic: false })
+                    .collect();
                 self.layout_seq(font, &seq, font_size, display_style)
             }
             MathNode::BigOp(ch) => {
@@ -253,263 +265,316 @@ impl MathLayoutEngine {
             }
             MathNode::Group(inner) => self.layout_seq(font, inner, font_size, display_style),
             MathNode::Scripts { base, sub, sup } => {
-                let mut base_box = self.layout_node(font, base, font_size, display_style);
-                let script_size = (font_size * c.script_scale).max(8.0);
-                let is_limits_op = matches!(base.as_ref(), MathNode::BigOp('∑' | '∏'));
-
-                if is_limits_op && display_style {
-                    // Display limits above and below large operators (e.g. \sum_{i=1}^{n}).
-                    let mut sub_box = sub
-                        .as_ref()
-                        .map(|n| self.layout_node(font, n, script_size, false));
-                    let mut sup_box = sup
-                        .as_ref()
-                        .map(|n| self.layout_node(font, n, script_size, false));
-
-                    let total_w = base_box
-                        .width
-                        .max(sub_box.as_ref().map_or(0.0, |b| b.width))
-                        .max(sup_box.as_ref().map_or(0.0, |b| b.width));
-
-                    let base_dx = (total_w - base_box.width) * 0.5;
-                    base_box.shift(base_dx, 0.0);
-
-                    let mut out = MathLayout {
-                        width: total_w + c.space_after_script,
-                        ascent: base_box.ascent,
-                        descent: base_box.descent,
-                        glyphs: base_box.glyphs,
-                        rules: base_box.rules,
-                    };
-
-                    if let Some(ref mut sb) = sub_box {
-                        let dy = base_box.descent + sb.ascent + font_size * 0.12;
-                        let dx = (total_w - sb.width) * 0.5;
-                        sb.shift(dx, dy);
-                        out.descent = out.descent.max(dy + sb.descent);
-                        out.glyphs.append(&mut sb.glyphs);
-                        out.rules.append(&mut sb.rules);
-                    }
-                    if let Some(ref mut sp) = sup_box {
-                        let dy = -(base_box.ascent + sp.descent + font_size * 0.12);
-                        let dx = (total_w - sp.width) * 0.5;
-                        sp.shift(dx, dy);
-                        out.ascent = out.ascent.max(-dy + sp.ascent);
-                        out.glyphs.append(&mut sp.glyphs);
-                        out.rules.append(&mut sp.rules);
-                    }
-                    out
-                } else {
-                    // Standard right-side subscript and superscript positioning.
-                    let script_x = base_box.width + font_size * 0.04;
-                    let mut extra_w = 0.0_f32;
-                    let mut out = MathLayout {
-                        width: base_box.width,
-                        ascent: base_box.ascent,
-                        descent: base_box.descent,
-                        glyphs: base_box.glyphs,
-                        rules: base_box.rules,
-                    };
-
-                    if let Some(sub_node) = sub {
-                        let mut sb = self.layout_node(font, sub_node, script_size, false);
-                        let dy = c.subscript_shift_down;
-                        sb.shift(script_x, dy);
-                        extra_w = extra_w.max(sb.width);
-                        out.descent = out.descent.max(dy + sb.descent);
-                        out.glyphs.extend(sb.glyphs);
-                        out.rules.extend(sb.rules);
-                    }
-                    if let Some(sup_node) = sup {
-                        let mut sp = self.layout_node(font, sup_node, script_size, false);
-                        let dy = -c.superscript_shift_up;
-                        sp.shift(script_x, dy);
-                        extra_w = extra_w.max(sp.width);
-                        out.ascent = out.ascent.max(-dy + sp.ascent);
-                        out.glyphs.extend(sp.glyphs);
-                        out.rules.extend(sp.rules);
-                    }
-
-                    out.width = script_x + extra_w + c.space_after_script;
-                    out
-                }
+                self.layout_scripts(&ctx, base, sub.as_deref(), sup.as_deref())
             }
-            MathNode::Frac { num, den } => {
-                let child_size = if display_style {
-                    font_size * 0.92
-                } else {
-                    font_size * c.script_scale
-                };
-                let mut num_box = self.layout_node(font, num, child_size, false);
-                let mut den_box = self.layout_node(font, den, child_size, false);
-
-                let bar_w = num_box.width.max(den_box.width) + font_size * 0.20;
-                let rule_y = -c.axis_height;
-                let num_shift = c.fraction_num_shift_up.max(
-                    c.axis_height
-                        + c.fraction_rule_thickness * 0.5
-                        + c.fraction_num_gap_min
-                        + num_box.descent,
-                );
-                let den_shift = c.fraction_den_shift_down.max(
-                    -c.axis_height
-                        + c.fraction_rule_thickness * 0.5
-                        + c.fraction_den_gap_min
-                        + den_box.ascent,
-                );
-
-                num_box.shift((bar_w - num_box.width) * 0.5, -num_shift);
-                den_box.shift((bar_w - den_box.width) * 0.5, den_shift);
-
-                let mut glyphs = num_box.glyphs;
-                glyphs.extend(den_box.glyphs);
-                let mut rules = num_box.rules;
-                rules.extend(den_box.rules);
-                rules.push(MathRule {
-                    x: 0.0,
-                    y: rule_y - c.fraction_rule_thickness * 0.5,
-                    width: bar_w,
-                    height: c.fraction_rule_thickness,
-                });
-
-                MathLayout {
-                    width: bar_w,
-                    ascent: num_shift + num_box.ascent,
-                    descent: den_shift + den_box.descent,
-                    glyphs,
-                    rules,
-                }
-            }
-            MathNode::Sqrt { radicand } => {
-                let mut inner = self.layout_node(font, radicand, font_size, display_style);
-                let rad_size = (inner.total_height() * 1.05).max(font_size * 1.08);
-                let rad_box = self.layout_single_char(font, '√', '√', rad_size);
-                let bar_y = -(rad_box.ascent - c.radical_rule_thickness * 0.5)
-                    .max(inner.ascent + c.radical_vertical_gap);
-                inner.shift(rad_box.width, 0.0);
-
-                let mut glyphs = rad_box.glyphs;
-                glyphs.extend(inner.glyphs);
-                let mut rules = inner.rules;
-                rules.push(MathRule {
-                    x: rad_box.width - font_size * 0.04,
-                    y: bar_y,
-                    width: inner.width + font_size * 0.14,
-                    height: c.radical_rule_thickness,
-                });
-
-                MathLayout {
-                    width: rad_box.width + inner.width + font_size * 0.14,
-                    ascent: (-bar_y) + c.radical_extra_ascender,
-                    descent: inner.descent.max(rad_box.descent),
-                    glyphs,
-                    rules,
-                }
-            }
+            MathNode::Frac { num, den } => self.layout_frac(&ctx, num, den),
+            MathNode::Sqrt { radicand } => self.layout_sqrt(&ctx, radicand),
             MathNode::Delimited { left, right, inner } => {
-                let mut body = self.layout_seq(font, inner, font_size, display_style);
-                let delim_size = (body.total_height() * 0.95).max(font_size);
-                let l_box = self.layout_single_char(font, *left, *left, delim_size);
-                let mut r_box = self.layout_single_char(font, *right, *right, delim_size);
-
-                body.shift(l_box.width, 0.0);
-                r_box.shift(l_box.width + body.width, 0.0);
-
-                let mut glyphs = l_box.glyphs;
-                glyphs.extend(body.glyphs);
-                glyphs.extend(r_box.glyphs);
-
-                MathLayout {
-                    width: l_box.width + body.width + r_box.width,
-                    ascent: body.ascent.max(l_box.ascent).max(r_box.ascent),
-                    descent: body.descent.max(l_box.descent).max(r_box.descent),
-                    glyphs,
-                    rules: body.rules,
-                }
+                self.layout_delimited(&ctx, *left, *right, inner)
             }
-            MathNode::Matrix { left, right, rows } => {
-                let cell_size = font_size * 0.92;
-                let row_gap = font_size * 0.35;
-                let col_gap = font_size * 0.70;
+            MathNode::Matrix { left, right, rows } => self.layout_matrix(&ctx, *left, *right, rows),
+        }
+    }
 
-                let mut cell_grid: Vec<Vec<MathLayout>> = Vec::with_capacity(rows.len());
-                let mut num_cols = 0usize;
-                for row in rows {
-                    let laid_row: Vec<MathLayout> = row
-                        .iter()
-                        .map(|cell| self.layout_seq(font, cell, cell_size, false))
-                        .collect();
-                    num_cols = num_cols.max(laid_row.len());
-                    cell_grid.push(laid_row);
-                }
+    fn layout_scripts(
+        &self,
+        ctx: &MathLayoutCtx<'_>,
+        base: &MathNode,
+        sub: Option<&MathNode>,
+        sup: Option<&MathNode>,
+    ) -> MathLayout {
+        let base_box = self.layout_node(ctx.font, base, ctx.font_size, ctx.display_style);
+        let is_limits_op = matches!(base, MathNode::BigOp('∑' | '∏'));
 
-                let mut col_widths = vec![0.0_f32; num_cols];
-                let mut row_heights = Vec::with_capacity(cell_grid.len());
-                for row in &cell_grid {
-                    let mut rh = cell_size;
-                    for (ci, cell) in row.iter().enumerate() {
-                        col_widths[ci] = col_widths[ci].max(cell.width);
-                        rh = rh.max(cell.total_height());
-                    }
-                    row_heights.push(rh);
-                }
+        if is_limits_op && ctx.display_style {
+            self.layout_display_limits(ctx, base_box, sub, sup)
+        } else {
+            self.layout_side_scripts(ctx, base_box, sub, sup)
+        }
+    }
 
-                let inner_w: f32 =
-                    col_widths.iter().sum::<f32>() + col_gap * (num_cols.saturating_sub(1) as f32);
-                let inner_h: f32 = row_heights.iter().sum::<f32>()
-                    + row_gap * (row_heights.len().saturating_sub(1) as f32);
+    fn layout_display_limits(
+        &self,
+        ctx: &MathLayoutCtx<'_>,
+        mut base_box: MathLayout,
+        sub: Option<&MathNode>,
+        sup: Option<&MathNode>,
+    ) -> MathLayout {
+        let script_size = (ctx.font_size * ctx.c.script_scale).max(8.0);
+        // Display limits above and below large operators (e.g. \sum_{i=1}^{n}).
+        let mut sub_box = sub.map(|n| self.layout_node(ctx.font, n, script_size, false));
+        let mut sup_box = sup.map(|n| self.layout_node(ctx.font, n, script_size, false));
 
-                let mut body = MathLayout {
-                    width: inner_w,
-                    ascent: inner_h * 0.5 + c.axis_height,
-                    descent: (inner_h * 0.5 - c.axis_height).max(0.0),
-                    glyphs: Vec::new(),
-                    rules: Vec::new(),
-                };
+        let total_w = base_box
+            .width
+            .max(sub_box.as_ref().map_or(0.0, |b| b.width))
+            .max(sup_box.as_ref().map_or(0.0, |b| b.width));
 
-                let mut y_top = -body.ascent;
-                for (ri, row) in cell_grid.into_iter().enumerate() {
-                    let rh = row_heights[ri];
-                    let baseline_y = y_top + rh * 0.72;
-                    let mut x = 0.0_f32;
-                    for (ci, mut cell) in row.into_iter().enumerate() {
-                        let dx = x + (col_widths[ci] - cell.width) * 0.5;
-                        cell.shift(dx, baseline_y);
-                        body.glyphs.extend(cell.glyphs);
-                        body.rules.extend(cell.rules);
-                        x += col_widths[ci] + col_gap;
-                    }
-                    y_top += rh + row_gap;
-                }
+        let base_dx = (total_w - base_box.width) * 0.5;
+        base_box.shift(base_dx, 0.0);
 
-                let delim_size = (inner_h * 0.95).max(font_size * 1.2);
-                let l_box = left.map(|ch| self.layout_single_char(font, ch, ch, delim_size));
-                let mut r_box = right.map(|ch| self.layout_single_char(font, ch, ch, delim_size));
+        let mut out = MathLayout {
+            width: total_w + ctx.c.space_after_script,
+            ascent: base_box.ascent,
+            descent: base_box.descent,
+            glyphs: base_box.glyphs,
+            rules: base_box.rules,
+        };
 
-                let lx = l_box.as_ref().map_or(0.0, |b| b.width + font_size * 0.12);
-                body.shift(lx, 0.0);
-                if let Some(ref mut rb) = r_box {
-                    rb.shift(lx + body.width + font_size * 0.12, 0.0);
-                }
+        if let Some(ref mut sb) = sub_box {
+            let dy = base_box.descent + sb.ascent + ctx.font_size * 0.12;
+            let dx = (total_w - sb.width) * 0.5;
+            sb.shift(dx, dy);
+            out.descent = out.descent.max(dy + sb.descent);
+            out.glyphs.append(&mut sb.glyphs);
+            out.rules.append(&mut sb.rules);
+        }
+        if let Some(ref mut sp) = sup_box {
+            let dy = -(base_box.ascent + sp.descent + ctx.font_size * 0.12);
+            let dx = (total_w - sp.width) * 0.5;
+            sp.shift(dx, dy);
+            out.ascent = out.ascent.max(-dy + sp.ascent);
+            out.glyphs.append(&mut sp.glyphs);
+            out.rules.append(&mut sp.rules);
+        }
+        out
+    }
 
-                let mut glyphs = Vec::new();
-                if let Some(lb) = l_box {
-                    glyphs.extend(lb.glyphs);
-                }
-                glyphs.extend(body.glyphs);
-                let rx = r_box.as_ref().map_or(0.0, |b| b.width + font_size * 0.12);
-                if let Some(rb) = r_box {
-                    glyphs.extend(rb.glyphs);
-                }
+    fn layout_side_scripts(
+        &self,
+        ctx: &MathLayoutCtx<'_>,
+        base_box: MathLayout,
+        sub: Option<&MathNode>,
+        sup: Option<&MathNode>,
+    ) -> MathLayout {
+        let script_size = (ctx.font_size * ctx.c.script_scale).max(8.0);
+        // Standard right-side subscript and superscript positioning.
+        let script_x = base_box.width + ctx.font_size * 0.04;
+        let mut extra_w = 0.0_f32;
+        let mut out = MathLayout {
+            width: base_box.width,
+            ascent: base_box.ascent,
+            descent: base_box.descent,
+            glyphs: base_box.glyphs,
+            rules: base_box.rules,
+        };
 
-                MathLayout {
-                    width: lx + body.width + rx,
-                    ascent: body.ascent,
-                    descent: body.descent,
-                    glyphs,
-                    rules: body.rules,
-                }
+        if let Some(sub_node) = sub {
+            let mut sb = self.layout_node(ctx.font, sub_node, script_size, false);
+            let dy = ctx.c.subscript_shift_down;
+            sb.shift(script_x, dy);
+            extra_w = extra_w.max(sb.width);
+            out.descent = out.descent.max(dy + sb.descent);
+            out.glyphs.extend(sb.glyphs);
+            out.rules.extend(sb.rules);
+        }
+        if let Some(sup_node) = sup {
+            let mut sp = self.layout_node(ctx.font, sup_node, script_size, false);
+            let dy = -ctx.c.superscript_shift_up;
+            sp.shift(script_x, dy);
+            extra_w = extra_w.max(sp.width);
+            out.ascent = out.ascent.max(-dy + sp.ascent);
+            out.glyphs.extend(sp.glyphs);
+            out.rules.extend(sp.rules);
+        }
+
+        out.width = script_x + extra_w + ctx.c.space_after_script;
+        out
+    }
+
+    fn layout_frac(&self, ctx: &MathLayoutCtx<'_>, num: &MathNode, den: &MathNode) -> MathLayout {
+        let child_size = if ctx.display_style {
+            ctx.font_size * 0.92
+        } else {
+            ctx.font_size * ctx.c.script_scale
+        };
+        let mut num_box = self.layout_node(ctx.font, num, child_size, false);
+        let mut den_box = self.layout_node(ctx.font, den, child_size, false);
+
+        let bar_w = num_box.width.max(den_box.width) + ctx.font_size * 0.20;
+        let rule_y = -ctx.c.axis_height;
+        let num_shift = ctx.c.fraction_num_shift_up.max(
+            ctx.c.axis_height
+                + ctx.c.fraction_rule_thickness * 0.5
+                + ctx.c.fraction_num_gap_min
+                + num_box.descent,
+        );
+        let den_shift = ctx.c.fraction_den_shift_down.max(
+            -ctx.c.axis_height
+                + ctx.c.fraction_rule_thickness * 0.5
+                + ctx.c.fraction_den_gap_min
+                + den_box.ascent,
+        );
+
+        num_box.shift((bar_w - num_box.width) * 0.5, -num_shift);
+        den_box.shift((bar_w - den_box.width) * 0.5, den_shift);
+
+        let mut glyphs = num_box.glyphs;
+        glyphs.extend(den_box.glyphs);
+        let mut rules = num_box.rules;
+        rules.extend(den_box.rules);
+        rules.push(MathRule {
+            x: 0.0,
+            y: rule_y - ctx.c.fraction_rule_thickness * 0.5,
+            width: bar_w,
+            height: ctx.c.fraction_rule_thickness,
+        });
+
+        MathLayout {
+            width: bar_w,
+            ascent: num_shift + num_box.ascent,
+            descent: den_shift + den_box.descent,
+            glyphs,
+            rules,
+        }
+    }
+
+    fn layout_sqrt(&self, ctx: &MathLayoutCtx<'_>, radicand: &MathNode) -> MathLayout {
+        let mut inner = self.layout_node(ctx.font, radicand, ctx.font_size, ctx.display_style);
+        let rad_size = (inner.total_height() * 1.05).max(ctx.font_size * 1.08);
+        let rad_box = self.layout_single_char(ctx.font, '√', '√', rad_size);
+        let bar_y = -(rad_box.ascent - ctx.c.radical_rule_thickness * 0.5)
+            .max(inner.ascent + ctx.c.radical_vertical_gap);
+        inner.shift(rad_box.width, 0.0);
+
+        let mut glyphs = rad_box.glyphs;
+        glyphs.extend(inner.glyphs);
+        let mut rules = inner.rules;
+        rules.push(MathRule {
+            x: rad_box.width - ctx.font_size * 0.04,
+            y: bar_y,
+            width: inner.width + ctx.font_size * 0.14,
+            height: ctx.c.radical_rule_thickness,
+        });
+
+        MathLayout {
+            width: rad_box.width + inner.width + ctx.font_size * 0.14,
+            ascent: (-bar_y) + ctx.c.radical_extra_ascender,
+            descent: inner.descent.max(rad_box.descent),
+            glyphs,
+            rules,
+        }
+    }
+
+    fn layout_delimited(
+        &self,
+        ctx: &MathLayoutCtx<'_>,
+        left: char,
+        right: char,
+        inner: &[MathNode],
+    ) -> MathLayout {
+        let mut body = self.layout_seq(ctx.font, inner, ctx.font_size, ctx.display_style);
+        let delim_size = (body.total_height() * 0.95).max(ctx.font_size);
+        let l_box = self.layout_single_char(ctx.font, left, left, delim_size);
+        let mut r_box = self.layout_single_char(ctx.font, right, right, delim_size);
+
+        body.shift(l_box.width, 0.0);
+        r_box.shift(l_box.width + body.width, 0.0);
+
+        let mut glyphs = l_box.glyphs;
+        glyphs.extend(body.glyphs);
+        glyphs.extend(r_box.glyphs);
+
+        MathLayout {
+            width: l_box.width + body.width + r_box.width,
+            ascent: body.ascent.max(l_box.ascent).max(r_box.ascent),
+            descent: body.descent.max(l_box.descent).max(r_box.descent),
+            glyphs,
+            rules: body.rules,
+        }
+    }
+
+    fn layout_matrix(
+        &self,
+        ctx: &MathLayoutCtx<'_>,
+        left: Option<char>,
+        right: Option<char>,
+        rows: &[Vec<Vec<MathNode>>],
+    ) -> MathLayout {
+        let cell_size = ctx.font_size * 0.92;
+        let row_gap = ctx.font_size * 0.35;
+        let col_gap = ctx.font_size * 0.70;
+
+        let mut cell_grid: Vec<Vec<MathLayout>> = Vec::with_capacity(rows.len());
+        let mut num_cols = 0usize;
+        for row in rows {
+            let laid_row: Vec<MathLayout> = row
+                .iter()
+                .map(|cell| self.layout_seq(ctx.font, cell, cell_size, false))
+                .collect();
+            num_cols = num_cols.max(laid_row.len());
+            cell_grid.push(laid_row);
+        }
+
+        let mut col_widths = vec![0.0_f32; num_cols];
+        let mut row_heights = Vec::with_capacity(cell_grid.len());
+        for row in &cell_grid {
+            let mut rh = cell_size;
+            for (ci, cell) in row.iter().enumerate() {
+                col_widths[ci] = col_widths[ci].max(cell.width);
+                rh = rh.max(cell.total_height());
             }
+            row_heights.push(rh);
+        }
+
+        let inner_w: f32 =
+            col_widths.iter().sum::<f32>() + col_gap * (num_cols.saturating_sub(1) as f32);
+        let inner_h: f32 = row_heights.iter().sum::<f32>()
+            + row_gap * (row_heights.len().saturating_sub(1) as f32);
+
+        let mut body = MathLayout {
+            width: inner_w,
+            ascent: inner_h * 0.5 + ctx.c.axis_height,
+            descent: (inner_h * 0.5 - ctx.c.axis_height).max(0.0),
+            glyphs: Vec::new(),
+            rules: Vec::new(),
+        };
+
+        let mut y_top = -body.ascent;
+        for (ri, row) in cell_grid.into_iter().enumerate() {
+            let rh = row_heights[ri];
+            let baseline_y = y_top + rh * 0.72;
+            let mut x = 0.0_f32;
+            for (ci, mut cell) in row.into_iter().enumerate() {
+                let dx = x + (col_widths[ci] - cell.width) * 0.5;
+                cell.shift(dx, baseline_y);
+                body.glyphs.extend(cell.glyphs);
+                body.rules.extend(cell.rules);
+                x += col_widths[ci] + col_gap;
+            }
+            y_top += rh + row_gap;
+        }
+
+        let delim_size = (inner_h * 0.95).max(ctx.font_size * 1.2);
+        let l_box = left.map(|ch| self.layout_single_char(ctx.font, ch, ch, delim_size));
+        let mut r_box = right.map(|ch| self.layout_single_char(ctx.font, ch, ch, delim_size));
+
+        let lx = l_box
+            .as_ref()
+            .map_or(0.0, |b| b.width + ctx.font_size * 0.12);
+        body.shift(lx, 0.0);
+        if let Some(ref mut rb) = r_box {
+            rb.shift(lx + body.width + ctx.font_size * 0.12, 0.0);
+        }
+
+        let mut glyphs = Vec::new();
+        if let Some(lb) = l_box {
+            glyphs.extend(lb.glyphs);
+        }
+        glyphs.extend(body.glyphs);
+        let rx = r_box
+            .as_ref()
+            .map_or(0.0, |b| b.width + ctx.font_size * 0.12);
+        if let Some(rb) = r_box {
+            glyphs.extend(rb.glyphs);
+        }
+
+        MathLayout {
+            width: lx + body.width + rx,
+            ascent: body.ascent,
+            descent: body.descent,
+            glyphs,
+            rules: body.rules,
         }
     }
 
@@ -650,50 +715,47 @@ impl<'a> TexParser<'a> {
         let mut nodes = Vec::new();
         loop {
             self.skip_ws();
-            if self.pos >= self.src.len() {
+            if self.pos >= self.src.len() || stops.iter().any(|s| self.rest().starts_with(s)) {
                 break;
             }
-            if stops.iter().any(|s| self.rest().starts_with(s)) {
-                break;
-            }
-            if let Some(mut atom) = self.parse_atom() {
-                // Attach any trailing `_` and `^` scripts in either order.
-                let mut sub: Option<Box<MathNode>> = None;
-                let mut sup: Option<Box<MathNode>> = None;
-                loop {
-                    self.skip_ws();
-                    if self.rest().starts_with('_') && sub.is_none() {
-                        self.pos += 1;
-                        if let Some(arg) = self.parse_atom() {
-                            sub = Some(Box::new(arg));
-                        }
-                    } else if self.rest().starts_with('^') && sup.is_none() {
-                        self.pos += 1;
-                        if let Some(arg) = self.parse_atom() {
-                            sup = Some(Box::new(arg));
-                        }
-                    } else {
-                        break;
-                    }
-                }
-                if sub.is_some() || sup.is_some() {
-                    atom = MathNode::Scripts {
-                        base: Box::new(atom),
-                        sub,
-                        sup,
-                    };
-                }
-                nodes.push(atom);
-            } else {
+            let Some(atom) = self.parse_atom() else {
                 // Safety progress if an unexpected character appears.
-                if let Some(ch) = self.rest().chars().next() {
-                    self.pos += ch.len_utf8();
-                } else {
+                let Some(ch) = self.rest().chars().next() else {
                     break;
-                }
-            }
+                };
+                self.pos += ch.len_utf8();
+                continue;
+            };
+            nodes.push(self.parse_scripts(atom));
         }
         nodes
+    }
+
+    /// Attaches any trailing `_` and `^` scripts to `base` in either order.
+    fn parse_scripts(&mut self, base: MathNode) -> MathNode {
+        let mut sub: Option<Box<MathNode>> = None;
+        let mut sup: Option<Box<MathNode>> = None;
+        loop {
+            self.skip_ws();
+            if self.rest().starts_with('_') && sub.is_none() {
+                self.pos += 1;
+                sub = self.parse_atom().map(Box::new);
+            } else if self.rest().starts_with('^') && sup.is_none() {
+                self.pos += 1;
+                sup = self.parse_atom().map(Box::new);
+            } else {
+                break;
+            }
+        }
+        if sub.is_some() || sup.is_some() {
+            MathNode::Scripts {
+                base: Box::new(base),
+                sub,
+                sup,
+            }
+        } else {
+            base
+        }
     }
 
     fn parse_atom(&mut self) -> Option<MathNode> {

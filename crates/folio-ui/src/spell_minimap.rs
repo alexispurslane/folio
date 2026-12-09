@@ -222,6 +222,14 @@ impl MinimapWidgetState {
     }
 }
 
+/// Immutable snapshot of document minimap geometry and spelling issues for `SpellingMinimap`.
+#[derive(Debug, Clone)]
+pub struct MinimapSnapshot {
+    pub minimap: Arc<DocumentMinimap>,
+    pub issues: Arc<Vec<DocSpellIssue>>,
+    pub focused_issue_idx: Option<usize>,
+}
+
 /// Custom Iced widget painting the zoomed-out miniature word-pill map with virtual clipping.
 pub struct SpellingMinimap<Message> {
     minimap: Arc<DocumentMinimap>,
@@ -234,22 +242,88 @@ pub struct SpellingMinimap<Message> {
 
 impl<Message> SpellingMinimap<Message> {
     pub fn new(
-        minimap: Arc<DocumentMinimap>,
-        issues: Arc<Vec<DocSpellIssue>>,
-        focused_issue_idx: Option<usize>,
+        snapshot: MinimapSnapshot,
         palette: ThemePalette,
         on_select_issue: impl Fn(usize) -> Message + 'static,
         on_select_block: impl Fn(usize) -> Message + 'static,
     ) -> Self {
         Self {
-            minimap,
-            issues,
-            focused_issue_idx,
+            minimap: snapshot.minimap,
+            issues: snapshot.issues,
+            focused_issue_idx: snapshot.focused_issue_idx,
             palette,
             on_select_issue: Box::new(on_select_issue),
             on_select_block: Box::new(on_select_block),
         }
     }
+}
+
+struct MinimapDrawColors {
+    normal: Color,
+    heading: Color,
+    error: Color,
+    focus_bg: Color,
+    focus_ring: Color,
+}
+
+fn draw_minimap_pill<Renderer>(
+    renderer: &mut Renderer,
+    pill: &MinimapPill,
+    origin: (f32, f32),
+    is_focused: bool,
+    colors: &MinimapDrawColors,
+) where
+    Renderer: iced::advanced::graphics::core::Renderer,
+{
+    let rect = Rectangle {
+        x: origin.0 + pill.x,
+        y: origin.1 + pill.y,
+        width: pill.width,
+        height: pill.height,
+    };
+
+    if is_focused {
+        // Accent focus ring + soft halo around the currently active red pill.
+        renderer.fill_quad(
+            Quad {
+                bounds: Rectangle {
+                    x: rect.x - 2.5,
+                    y: rect.y - 2.5,
+                    width: rect.width + 5.0,
+                    height: rect.height + 5.0,
+                },
+                border: Border {
+                    color: colors.focus_ring,
+                    width: 1.5,
+                    radius: 4.0.into(),
+                },
+                shadow: Shadow::default(),
+                snap: true,
+            },
+            Background::Color(colors.focus_bg),
+        );
+    }
+
+    let fill = if pill.is_error {
+        colors.error
+    } else if pill.is_heading {
+        colors.heading
+    } else {
+        colors.normal
+    };
+
+    renderer.fill_quad(
+        Quad {
+            bounds: rect,
+            border: Border {
+                radius: (pill.height * 0.5).into(),
+                ..Border::default()
+            },
+            shadow: Shadow::default(),
+            snap: true,
+        },
+        Background::Color(fill),
+    );
 }
 
 impl<Message, Theme, Renderer> Widget<Message, Theme, Renderer> for SpellingMinimap<Message>
@@ -372,11 +446,14 @@ where
         let vis_bot = (visible.y + visible.height - bounds.y + 12.0).max(vis_top);
 
         let start_block = computed.blocks.partition_point(|b| b.y_bot < vis_top);
-        let normal_color = to_color(p.muted_ink, 0.28);
-        let heading_color = to_color(p.muted_ink, 0.50);
-        let error_color = to_color(p.spell_error, 0.96);
-        let focus_bg = to_color(p.spell_focus_bg, 1.0);
-        let focus_ring = to_color(p.accent, 1.0);
+        let colors = MinimapDrawColors {
+            normal: to_color(p.muted_ink, 0.28),
+            heading: to_color(p.muted_ink, 0.50),
+            error: to_color(p.spell_error, 0.96),
+            focus_bg: to_color(p.spell_focus_bg, 1.0),
+            focus_ring: to_color(p.accent, 1.0),
+        };
+        let origin = (bounds.x, bounds.y);
 
         renderer.with_layer(visible, |renderer| {
             for b in &computed.blocks[start_block..] {
@@ -386,55 +463,7 @@ where
                 for pill in &computed.pills[b.pill_start..b.pill_end] {
                     let is_focused = self.focused_issue_idx.is_some()
                         && pill.global_issue_idx == self.focused_issue_idx;
-                    let rect = Rectangle {
-                        x: bounds.x + pill.x,
-                        y: bounds.y + pill.y,
-                        width: pill.width,
-                        height: pill.height,
-                    };
-
-                    if is_focused {
-                        // Accent focus ring + soft halo around the currently active red pill.
-                        renderer.fill_quad(
-                            Quad {
-                                bounds: Rectangle {
-                                    x: rect.x - 2.5,
-                                    y: rect.y - 2.5,
-                                    width: rect.width + 5.0,
-                                    height: rect.height + 5.0,
-                                },
-                                border: Border {
-                                    color: focus_ring,
-                                    width: 1.5,
-                                    radius: 4.0.into(),
-                                },
-                                shadow: Shadow::default(),
-                                snap: true,
-                            },
-                            Background::Color(focus_bg),
-                        );
-                    }
-
-                    let fill = if pill.is_error {
-                        error_color
-                    } else if pill.is_heading {
-                        heading_color
-                    } else {
-                        normal_color
-                    };
-
-                    renderer.fill_quad(
-                        Quad {
-                            bounds: rect,
-                            border: Border {
-                                radius: (pill.height * 0.5).into(),
-                                ..Border::default()
-                            },
-                            shadow: Shadow::default(),
-                            snap: true,
-                        },
-                        Background::Color(fill),
-                    );
+                    draw_minimap_pill(renderer, pill, origin, is_focused, &colors);
                 }
             }
         });

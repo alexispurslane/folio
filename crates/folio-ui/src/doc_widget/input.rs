@@ -1,0 +1,1387 @@
+//! Pointer, wheel, keyboard, clipboard, and IME event handling for `DocumentWidget`.
+
+use super::geometry::{
+    HitTestPoint, VerticalMove, check_trigger, is_buffer_mutating_command,
+    selected_blocks_to_markdown,
+};
+use super::{DocumentSignal, DocumentWidget, LiveTabModel, SelectionDragMode};
+use crate::render_list::{VisibleBlockRect, VisibleCitationRect, citation_popup_rect};
+use folio_core::{
+    BlockData, CitationTrigger, CommandEffect, DocPos, DocumentBuffer, EditorCommand, Key,
+    KeyOutcome, KeyPrefix, KeyStroke, word_range_at,
+};
+use folio_typo::Rect;
+use iced::advanced::{Clipboard, Shell, input_method};
+use iced::keyboard::{self, key::Named};
+use iced::mouse;
+use iced::{Event, Rectangle};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+pub(super) struct UpdateContext<'a, 'b, Message> {
+    pub(super) bounds: Rectangle,
+    pub(super) cursor: mouse::Cursor,
+    pub(super) clipboard: &'a mut dyn Clipboard,
+    pub(super) shell: &'a mut Shell<'b, Message>,
+}
+
+struct DocumentMutationInfo {
+    doc_id: u64,
+    version: u64,
+    word_count: usize,
+    block_count: usize,
+}
+
+struct KeyStrokeMutationSummary {
+    mutation: Option<DocumentMutationInfo>,
+    cleared_block_sel: bool,
+    app_cmd: Option<EditorCommand>,
+    had_prefix: Option<KeyPrefix>,
+    now_prefix: Option<KeyPrefix>,
+    had_isearch: bool,
+    isearch_q: Option<String>,
+    trigger: Option<CitationTrigger>,
+    caret_rect: Rect,
+}
+
+impl<Message> DocumentWidget<Message> {
+    pub(super) fn handle_update_event(
+        &self,
+        event: &Event,
+        ctx: &mut UpdateContext<'_, '_, Message>,
+    ) {
+        self.request_ime_if_needed(ctx.bounds, ctx.shell);
+
+        match event {
+            Event::Keyboard(keyboard::Event::ModifiersChanged(mods)) => {
+                if let Ok(mut tab) = self.tab.lock() {
+                    tab.current_modifiers = *mods;
+                }
+            }
+            Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
+                self.handle_wheel_scrolled(*delta, ctx.bounds, ctx.cursor, ctx.shell);
+            }
+            Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                self.handle_cursor_moved(*position, ctx.bounds, ctx.cursor, ctx.shell);
+            }
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                self.handle_left_button_pressed(ctx.bounds, ctx.cursor, ctx.shell);
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                self.handle_left_button_released(ctx.shell);
+            }
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) => {
+                self.handle_right_button_pressed(ctx.bounds, ctx.cursor, ctx.shell);
+            }
+            Event::InputMethod(ime_ev) if self.flags.is_accepts_keyboard() => {
+                self.handle_ime_event(ime_ev, ctx.shell);
+            }
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key,
+                modifiers,
+                text,
+                ..
+            }) if self.flags.is_accepts_keyboard() => {
+                self.handle_key_pressed(key, *modifiers, text.as_deref(), ctx);
+            }
+            _ => {}
+        }
+    }
+
+    fn request_ime_if_needed(&self, bounds: Rectangle, shell: &mut Shell<'_, Message>) {
+        if !self.flags.is_accepts_keyboard() {
+            return;
+        }
+        let Ok(tab) = self.tab.lock() else {
+            return;
+        };
+        let r = tab.last_caret_rect;
+        shell.request_input_method(&input_method::InputMethod::Enabled {
+            cursor: Rectangle {
+                x: bounds.x + r.x,
+                y: bounds.y + r.y,
+                width: r.width.max(2.0),
+                height: r.height.max(16.0),
+            },
+            purpose: input_method::Purpose::Normal,
+            preedit: tab
+                .ime_preedit
+                .as_ref()
+                .map(|content| input_method::Preedit {
+                    content: content.clone(),
+                    selection: None,
+                    text_size: Some(iced::Pixels(self.typo.font_size_px)),
+                }),
+        });
+    }
+
+    fn handle_wheel_scrolled(
+        &self,
+        delta: mouse::ScrollDelta,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        let pointer_in_pane = cursor.is_over(bounds)
+            || self
+                .tab
+                .lock()
+                .ok()
+                .is_some_and(|t| bounds.contains(t.last_pointer_window_pos));
+        if !pointer_in_pane {
+            return;
+        }
+        let dy = match delta {
+            mouse::ScrollDelta::Lines { y, .. } => -f64::from(y) * 54.0,
+            mouse::ScrollDelta::Pixels { y, .. } => -f64::from(y),
+        };
+        let (hovered_after, cit_hovered_after, needs_viewport_sync) =
+            if let Ok(mut tab) = self.tab.lock() {
+                let doc_arc = Arc::clone(&tab.doc);
+                let sync_images = if let Ok(doc) = doc_arc.lock() {
+                    let sync = apply_wheel_scroll(&mut tab, &doc, dy, bounds.height);
+                    shell.request_redraw();
+                    shell.capture_event();
+                    sync
+                } else {
+                    false
+                };
+                (
+                    tab.hovered_block.take(),
+                    tab.hovered_citation.take(),
+                    sync_images,
+                )
+            } else {
+                (None, None, false)
+            };
+
+        if hovered_after.is_some() {
+            shell.publish((self.on_signal)(DocumentSignal::HoverChanged {
+                pane_id: self.pane_id,
+                hovered: None,
+            }));
+        }
+        if cit_hovered_after.is_some() {
+            shell.publish((self.on_signal)(DocumentSignal::CitationHoverChanged {
+                pane_id: self.pane_id,
+                hovered: None,
+            }));
+        }
+        if needs_viewport_sync {
+            shell.publish((self.on_signal)(DocumentSignal::ViewportChanged {
+                pane_id: self.pane_id,
+            }));
+        }
+    }
+
+    fn handle_cursor_moved(
+        &self,
+        position: iced::Point,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        if let Ok(mut tab) = self.tab.lock() {
+            tab.last_pointer_window_y = position.y;
+            tab.last_pointer_window_pos = position;
+        }
+        if self.flags.is_block_drag_pending() {
+            shell.publish((self.on_signal)(DocumentSignal::BlockDragMoved {
+                pane_id: self.pane_id,
+                window_y: position.y,
+            }));
+            shell.request_redraw();
+            shell.capture_event();
+            return;
+        }
+        let is_dragging = self
+            .tab
+            .lock()
+            .ok()
+            .is_some_and(|t| t.drag_selection.is_some());
+        if is_dragging {
+            if let Some(abs_pos) = cursor.position() {
+                let local_x = abs_pos.x - bounds.x;
+                let local_y = abs_pos.y - bounds.y;
+                self.handle_drag_move(local_x, local_y, bounds.width, bounds.height);
+                shell.request_redraw();
+                shell.capture_event();
+            }
+            return;
+        }
+
+        let Some(pos) = cursor.position_in(bounds) else {
+            return;
+        };
+        let (emit_change, emit_cit_change) = if let Ok(mut tab) = self.tab.lock() {
+            update_hover_state(&mut tab, pos, bounds)
+        } else {
+            (None, None)
+        };
+        if let Some(hovered) = emit_change {
+            shell.publish((self.on_signal)(DocumentSignal::HoverChanged {
+                pane_id: self.pane_id,
+                hovered,
+            }));
+        }
+        if let Some(hovered) = emit_cit_change {
+            shell.publish((self.on_signal)(DocumentSignal::CitationHoverChanged {
+                pane_id: self.pane_id,
+                hovered,
+            }));
+        }
+    }
+
+    fn handle_left_button_pressed(
+        &self,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        if let Some(pos) = cursor.position_in(bounds) {
+            if !self.flags.is_focused() || !self.flags.is_accepts_keyboard() {
+                shell.publish((self.on_signal)(DocumentSignal::Focused {
+                    pane_id: self.pane_id,
+                }));
+            }
+            let cleared_cit = self
+                .tab
+                .lock()
+                .ok()
+                .is_some_and(|mut t| t.hovered_citation.take().is_some());
+            if cleared_cit {
+                shell.publish((self.on_signal)(DocumentSignal::CitationHoverChanged {
+                    pane_id: self.pane_id,
+                    hovered: None,
+                }));
+            }
+            let cleared_blocks = self.handle_left_press(pos.x, pos.y, bounds.width);
+            if cleared_blocks || self.flags.is_block_menu_open() {
+                shell.publish((self.on_signal)(DocumentSignal::BlockSelectionCleared {
+                    pane_id: self.pane_id,
+                }));
+            }
+            if self.focused_spell_issue.is_some() {
+                shell.publish((self.on_signal)(DocumentSignal::ClearSpellFocus {
+                    pane_id: self.pane_id,
+                }));
+            }
+            shell.request_redraw();
+            shell.capture_event();
+        } else if self.flags.is_accepts_keyboard()
+            && cursor
+                .position()
+                .is_some_and(|pt| pt.x >= bounds.x + bounds.width && pt.y >= bounds.y)
+        {
+            shell.publish((self.on_signal)(DocumentSignal::Unfocused {
+                pane_id: self.pane_id,
+            }));
+        }
+    }
+
+    fn handle_left_button_released(&self, shell: &mut Shell<'_, Message>) {
+        if self.flags.is_block_drag_pending() {
+            shell.publish((self.on_signal)(DocumentSignal::BlockDragReleased {
+                pane_id: self.pane_id,
+            }));
+            shell.request_redraw();
+            shell.capture_event();
+            return;
+        }
+        let open_block_menu_anchor = self.finish_drag_selection(shell);
+        if let Some(anchor_block) = open_block_menu_anchor {
+            shell.publish((self.on_signal)(
+                DocumentSignal::BlockSelectionMenuRequested {
+                    pane_id: self.pane_id,
+                    anchor_block,
+                },
+            ));
+        }
+    }
+
+    fn finish_drag_selection(&self, shell: &mut Shell<'_, Message>) -> Option<usize> {
+        let Ok(mut tab) = self.tab.lock() else {
+            return None;
+        };
+        tab.drag_selection.take()?;
+        shell.request_redraw();
+        if !tab.selected_blocks.is_empty() {
+            let anchor = tab.selected_blocks.iter().next_back().copied();
+            if let Some(a) = anchor {
+                tab.hovered_block = Some(a);
+            }
+            return anchor;
+        }
+        if tab.session.mark == Some(tab.session.cursor) {
+            tab.session.clear_selection();
+        }
+        None
+    }
+
+    fn handle_right_button_pressed(
+        &self,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        let Some(pos) = cursor.position_in(bounds) else {
+            return;
+        };
+        if !self.flags.is_focused() || !self.flags.is_accepts_keyboard() {
+            shell.publish((self.on_signal)(DocumentSignal::Focused {
+                pane_id: self.pane_id,
+            }));
+        }
+        let (has_selection, click_pos) = self.handle_right_press(pos.x, pos.y, bounds.width);
+        shell.request_redraw();
+        shell.publish((self.on_signal)(DocumentSignal::ContextMenuRequested {
+            pane_id: self.pane_id,
+            pane_local_x: pos.x,
+            pane_local_y: pos.y,
+            has_selection,
+            click_pos,
+        }));
+        shell.capture_event();
+    }
+
+    fn handle_ime_event(&self, ime_ev: &input_method::Event, shell: &mut Shell<'_, Message>) {
+        match ime_ev {
+            input_method::Event::Preedit(text, _) => {
+                if let Ok(mut tab) = self.tab.lock() {
+                    tab.ime_preedit = (!text.is_empty()).then(|| text.clone());
+                    shell.request_redraw();
+                    shell.capture_event();
+                }
+            }
+            input_method::Event::Commit(text) => {
+                if !text.is_empty() {
+                    self.apply_text_insert(text, shell);
+                    shell.request_redraw();
+                    shell.capture_event();
+                }
+            }
+            input_method::Event::Closed => {
+                if let Ok(mut tab) = self.tab.lock() {
+                    tab.ime_preedit = None;
+                    shell.request_redraw();
+                }
+            }
+            input_method::Event::Opened => {}
+        }
+    }
+
+    fn handle_key_pressed(
+        &self,
+        key: &keyboard::Key,
+        modifiers: keyboard::Modifiers,
+        text: Option<&str>,
+        ctx: &mut UpdateContext<'_, '_, Message>,
+    ) {
+        let cleared_cit = if let Ok(mut tab) = self.tab.lock() {
+            tab.current_modifiers = modifiers;
+            tab.hovered_citation.take().is_some()
+        } else {
+            false
+        };
+        if cleared_cit {
+            ctx.shell
+                .publish((self.on_signal)(DocumentSignal::CitationHoverChanged {
+                    pane_id: self.pane_id,
+                    hovered: None,
+                }));
+        }
+        if self.flags.is_autocomplete_open() && self.handle_autocomplete_key(key, ctx.shell) {
+            return;
+        }
+        if !self.flags.is_autocomplete_open() && self.handle_shortcut_key(key, modifiers, ctx.shell)
+        {
+            return;
+        }
+
+        let Some(stroke) = translate_iced_key(key, modifiers, text) else {
+            return;
+        };
+
+        self.handle_key_stroke(stroke, ctx);
+        ctx.shell.capture_event();
+    }
+
+    fn handle_autocomplete_key(&self, key: &keyboard::Key, shell: &mut Shell<'_, Message>) -> bool {
+        let signal = match key {
+            keyboard::Key::Named(Named::Tab) | keyboard::Key::Named(Named::Enter) => {
+                DocumentSignal::AcceptCitationAutocomplete {
+                    pane_id: self.pane_id,
+                }
+            }
+            keyboard::Key::Named(Named::Escape) => DocumentSignal::CloseAutocomplete {
+                pane_id: self.pane_id,
+            },
+            keyboard::Key::Named(Named::ArrowDown) => DocumentSignal::AutocompleteMove {
+                pane_id: self.pane_id,
+                delta: 1,
+            },
+            keyboard::Key::Named(Named::ArrowUp) => DocumentSignal::AutocompleteMove {
+                pane_id: self.pane_id,
+                delta: -1,
+            },
+            _ => return false,
+        };
+        shell.publish((self.on_signal)(signal));
+        shell.capture_event();
+        true
+    }
+
+    fn handle_shortcut_key(
+        &self,
+        key: &keyboard::Key,
+        modifiers: keyboard::Modifiers,
+        shell: &mut Shell<'_, Message>,
+    ) -> bool {
+        if matches!(key, keyboard::Key::Named(Named::F7)) {
+            shell.publish((self.on_signal)(DocumentSignal::StepSpellingIssue {
+                pane_id: self.pane_id,
+                forward: !modifiers.shift(),
+            }));
+            shell.capture_event();
+            return true;
+        }
+        if matches!(key, keyboard::Key::Named(Named::Tab))
+            && !modifiers.shift()
+            && !modifiers.control()
+            && !modifiers.alt()
+            && !modifiers.logo()
+            && self.try_accept_active_word_ghost(shell)
+        {
+            shell.capture_event();
+            return true;
+        }
+        false
+    }
+
+    fn handle_left_press(&self, local_x: f32, local_y: f32, viewport_width: f32) -> bool {
+        let Ok(mut tab) = self.tab.lock() else {
+            return false;
+        };
+        let doc_arc = Arc::clone(&tab.doc);
+        let Ok(mut doc) = doc_arc.lock() else {
+            return false;
+        };
+
+        let had_block_sel = !tab.selected_blocks.is_empty();
+        tab.selected_blocks.clear();
+
+        let prev_block = tab.session.cursor.block;
+        let pos = self.hit_test_pos(
+            &doc,
+            &tab,
+            HitTestPoint {
+                local_x,
+                local_y,
+                viewport_width,
+            },
+        );
+        tab.preferred_visual_x = None;
+
+        // Detect double-click (word) and triple-click (whole block).
+        let now = Instant::now();
+        let is_multi = tab.last_click_time.is_some_and(|t| {
+            now.duration_since(t) <= Duration::from_millis(500)
+                && (local_x - tab.last_click_pos.0).hypot(local_y - tab.last_click_pos.1) <= 6.0
+        });
+        tab.click_streak = if is_multi {
+            (tab.click_streak % 3) + 1
+        } else {
+            1
+        };
+        tab.last_click_time = Some(now);
+        tab.last_click_pos = (local_x, local_y);
+
+        if tab.current_modifiers.shift() {
+            tab.session.ensure_shift_mark();
+            let anchor = tab.session.mark.unwrap_or(tab.session.cursor);
+            if pos.block != anchor.block {
+                select_block_range(&mut tab, anchor.block, pos.block);
+            } else {
+                tab.session.cursor = pos;
+            }
+            tab.drag_selection = Some(SelectionDragMode::Char(anchor));
+        } else {
+            match tab.click_streak {
+                2 => {
+                    let text = doc.block_text(pos.block).into_owned();
+                    let wr = word_range_at(&text, pos.offset);
+                    tab.session.mark = Some(DocPos::new(pos.block, wr.start));
+                    tab.session.mark_from_shift = true;
+                    tab.session.cursor = DocPos::new(pos.block, wr.end);
+                    tab.drag_selection = Some(SelectionDragMode::Word {
+                        block: pos.block,
+                        anchor: wr,
+                    });
+                }
+                3 => {
+                    let len = doc.block_text_len(pos.block);
+                    tab.session.mark = Some(DocPos::new(pos.block, 0));
+                    tab.session.mark_from_shift = true;
+                    tab.session.cursor = DocPos::new(pos.block, len);
+                    tab.drag_selection = Some(SelectionDragMode::Block {
+                        anchor_block: pos.block,
+                    });
+                }
+                _ => {
+                    tab.session.cursor = pos;
+                    tab.session.clear_selection();
+                    tab.drag_selection = Some(SelectionDragMode::Char(pos));
+                }
+            }
+        }
+
+        if tab.session.cursor.block != prev_block && prev_block < doc.block_count() {
+            doc.commit_transient_edit(prev_block);
+        }
+        tab.active_word_ghost = self.services.predict_active_ghost(
+            &doc,
+            &tab.session,
+            self.flags.is_spellcheck_enabled() && !self.flags.is_autocomplete_open(),
+        );
+        had_block_sel && tab.selected_blocks.is_empty()
+    }
+
+    fn handle_drag_move(
+        &self,
+        local_x: f32,
+        local_y: f32,
+        viewport_width: f32,
+        viewport_height: f32,
+    ) {
+        let Ok(mut tab) = self.tab.lock() else {
+            return;
+        };
+        let Some(mode) = tab.drag_selection.clone() else {
+            return;
+        };
+        let doc_arc = Arc::clone(&tab.doc);
+        let Ok(doc) = doc_arc.lock() else {
+            return;
+        };
+
+        // Gentle edge auto-scroll when dragging past top/bottom of viewport.
+        if local_y < 16.0 {
+            tab.scroll_y = (tab.scroll_y - 24.0).max(0.0);
+        } else if local_y > viewport_height - 16.0 {
+            let max_s = (doc.total_height() - f64::from(viewport_height) + 200.0).max(0.0);
+            tab.scroll_y = (tab.scroll_y + 24.0).min(max_s);
+        }
+
+        let pos = self.hit_test_pos(
+            &doc,
+            &tab,
+            HitTestPoint {
+                local_x,
+                local_y: local_y.clamp(0.0, viewport_height),
+                viewport_width,
+            },
+        );
+
+        match mode {
+            SelectionDragMode::Char(anchor) => {
+                if pos.block != anchor.block {
+                    // Dragging across block boundaries promotes cleanly to whole-block selection
+                    // so releasing opens the Block Action Menu just like Shift-clicking handles.
+                    select_block_range(&mut tab, anchor.block, pos.block);
+                } else {
+                    tab.selected_blocks.clear();
+                    if pos != anchor {
+                        tab.session.mark = Some(anchor);
+                        tab.session.mark_from_shift = true;
+                        tab.session.cursor = pos;
+                    } else {
+                        tab.session.cursor = pos;
+                        tab.session.clear_selection();
+                    }
+                }
+            }
+            SelectionDragMode::Word { block, anchor } => {
+                if pos.block != block {
+                    select_block_range(&mut tab, block, pos.block);
+                } else {
+                    tab.selected_blocks.clear();
+                    let text = doc.block_text(pos.block).into_owned();
+                    let cur_wr = word_range_at(&text, pos.offset);
+                    let anchor_start = DocPos::new(block, anchor.start);
+                    let anchor_end = DocPos::new(block, anchor.end);
+                    let cur_start = DocPos::new(pos.block, cur_wr.start);
+                    let cur_end = DocPos::new(pos.block, cur_wr.end);
+                    if cur_end >= anchor_end {
+                        tab.session.mark = Some(anchor_start);
+                        tab.session.cursor = cur_end;
+                    } else {
+                        tab.session.mark = Some(anchor_end);
+                        tab.session.cursor = cur_start;
+                    }
+                    tab.session.mark_from_shift = true;
+                }
+            }
+            SelectionDragMode::Block { anchor_block } => {
+                if pos.block != anchor_block {
+                    let lo = anchor_block.min(pos.block);
+                    let hi = anchor_block.max(pos.block);
+                    tab.selected_blocks = (lo..=hi).collect();
+                    tab.session.clear_selection();
+                    tab.session.cursor = DocPos::new(pos.block, 0);
+                } else {
+                    tab.selected_blocks.clear();
+                    let hi_len = doc.block_text_len(anchor_block);
+                    tab.session.mark = Some(DocPos::new(anchor_block, 0));
+                    tab.session.cursor = DocPos::new(anchor_block, hi_len);
+                    tab.session.mark_from_shift = true;
+                }
+            }
+        }
+    }
+
+    fn handle_right_press(
+        &self,
+        local_x: f32,
+        local_y: f32,
+        viewport_width: f32,
+    ) -> (bool, DocPos) {
+        let Ok(mut tab) = self.tab.lock() else {
+            return (false, DocPos::new(0, 0));
+        };
+        let doc_arc = Arc::clone(&tab.doc);
+        let Ok(doc) = doc_arc.lock() else {
+            return (false, DocPos::new(0, 0));
+        };
+        let pos = self.hit_test_pos(
+            &doc,
+            &tab,
+            HitTestPoint {
+                local_x,
+                local_y,
+                viewport_width,
+            },
+        );
+        let inside_existing = tab
+            .session
+            .selection()
+            .is_some_and(|sel| pos >= sel.start && pos <= sel.end);
+        if !inside_existing {
+            tab.session.cursor = pos;
+            tab.session.clear_selection();
+        }
+        (tab.session.selection().is_some(), pos)
+    }
+
+    fn try_accept_active_word_ghost(&self, shell: &mut Shell<'_, Message>) -> bool {
+        let Ok(mut tab) = self.tab.lock() else {
+            return false;
+        };
+        let Some(ghost) = tab.active_word_ghost.clone() else {
+            return false;
+        };
+        if tab.session.selection().is_some()
+            || tab.session.cursor != DocPos::new(ghost.block, ghost.word_raw_range.end)
+        {
+            return false;
+        }
+        let doc_arc = Arc::clone(&tab.doc);
+        let Ok(mut doc) = doc_arc.lock() else {
+            return false;
+        };
+        if ghost.block >= doc.block_count() {
+            return false;
+        }
+        let current_text = doc.block_text(ghost.block);
+        if current_text.get(ghost.word_raw_range.clone()) != Some(ghost.typed.as_str()) {
+            tab.active_word_ghost = None;
+            return false;
+        }
+        let range = DocPos::new(ghost.block, ghost.word_raw_range.start)
+            ..DocPos::new(ghost.block, ghost.word_raw_range.end);
+        let out = doc.replace_range(range, &ghost.replacement, tab.session.cursor);
+        tab.session.cursor = out.new_cursor;
+        tab.session.clear_selection();
+        tab.active_word_ghost = None;
+        if !self.flags.is_typewriter_scroll() {
+            tab.scroll_caret_into_view(&doc);
+        }
+        let vis = tab.visible_block_range(&doc);
+        self.services
+            .submit_spell_job(doc.snapshot(), vis, self.flags.is_spellcheck_enabled());
+        let doc_id = tab.doc_id;
+        let version = doc.version();
+        let word_count = doc.total_words();
+        let block_count = doc.non_empty_block_count();
+        drop(doc);
+        drop(tab);
+
+        shell.request_redraw();
+        shell.publish((self.on_signal)(DocumentSignal::DocumentMutated {
+            pane_id: self.pane_id,
+            doc_id,
+            version,
+            word_count,
+            block_count,
+        }));
+        true
+    }
+
+    fn apply_text_insert(&self, text: &str, shell: &mut Shell<'_, Message>) {
+        let Ok(mut tab) = self.tab.lock() else {
+            return;
+        };
+        tab.ime_preedit = None;
+        tab.preferred_visual_x = None;
+        let doc_arc = Arc::clone(&tab.doc);
+        let Ok(mut doc) = doc_arc.lock() else {
+            return;
+        };
+        let cur = doc.clamp_pos(tab.session.cursor);
+        if matches!(
+            doc.block(cur.block).data,
+            BlockData::BibliographyEntry { .. }
+        ) {
+            return;
+        }
+        tab.session.insert_text(&mut doc, text);
+        if !self.flags.is_typewriter_scroll() {
+            tab.scroll_caret_into_view(&doc);
+        }
+        let trigger = check_trigger(&doc, tab.session.cursor);
+        tab.active_word_ghost = self.services.predict_active_ghost(
+            &doc,
+            &tab.session,
+            self.flags.is_spellcheck_enabled() && trigger.is_none(),
+        );
+        let vis = tab.visible_block_range(&doc);
+        self.services
+            .submit_spell_job(doc.snapshot(), vis, self.flags.is_spellcheck_enabled());
+        let doc_id = tab.doc_id;
+        let version = doc.version();
+        let word_count = doc.total_words();
+        let block_count = doc.non_empty_block_count();
+        let caret_rect = tab.last_caret_rect;
+        drop(doc);
+        drop(tab);
+
+        if trigger.is_some() || self.flags.is_autocomplete_open() {
+            shell.publish((self.on_signal)(DocumentSignal::CitationTriggerChanged {
+                pane_id: self.pane_id,
+                trigger,
+                caret_rect,
+            }));
+        }
+        shell.publish((self.on_signal)(DocumentSignal::DocumentMutated {
+            pane_id: self.pane_id,
+            doc_id,
+            version,
+            word_count,
+            block_count,
+        }));
+    }
+
+    fn handle_key_stroke(&self, stroke: KeyStroke, ctx: &mut UpdateContext<'_, '_, Message>) {
+        let Ok(mut tab) = self.tab.lock() else {
+            return;
+        };
+        let doc_arc = Arc::clone(&tab.doc);
+        let Ok(mut doc) = doc_arc.lock() else {
+            return;
+        };
+
+        // Route typing, Enter, and Escape directly inside active incremental search (`C-s` / `C-r`).
+        let had_isearch = tab.session.isearch.is_some();
+        if had_isearch && self.handle_isearch_key_stroke(&mut tab, &doc, stroke, ctx.shell) {
+            return;
+        }
+
+        let prev_version = doc.version();
+        let prev_words = doc.total_words();
+        let prev_blocks = doc.non_empty_block_count();
+        let prev_citations = doc.citation_count();
+        let prev_block_had_citations = !doc
+            .block(doc.clamp_pos(tab.session.cursor).block)
+            .citations
+            .is_empty();
+        let had_prefix = tab.keymap.pending_prefix();
+        let outcome = tab.keymap.dispatch(stroke);
+        let now_prefix = tab.keymap.pending_prefix();
+
+        let is_visual_vert = matches!(
+            outcome,
+            KeyOutcome::Command(
+                EditorCommand::NextLine
+                    | EditorCommand::PreviousLine
+                    | EditorCommand::SelectNextLine
+                    | EditorCommand::SelectPreviousLine
+            )
+        );
+        if !is_visual_vert {
+            tab.preferred_visual_x = None;
+        }
+
+        // Any non-isearch command exits active I-search cleanly before running.
+        if had_isearch && !is_isearch_preserving_outcome(&outcome) {
+            tab.session.isearch = None;
+        }
+
+        let (app_cmd, cleared_block_sel) = if !tab.selected_blocks.is_empty() {
+            (
+                None,
+                handle_block_selection_outcome(&mut doc, &mut tab, stroke, &outcome, ctx.clipboard),
+            )
+        } else {
+            (
+                self.handle_editor_outcome(&mut doc, &mut tab, &outcome, ctx),
+                false,
+            )
+        };
+
+        if !self.flags.is_typewriter_scroll() {
+            tab.scroll_caret_into_view(&doc);
+        }
+
+        let mutated = doc.version() != prev_version;
+        let word_count = doc.total_words();
+        let block_count = doc.non_empty_block_count();
+        let cur_citations = doc.citation_count();
+        let cur_block_has_citations = !doc
+            .block(doc.clamp_pos(tab.session.cursor).block)
+            .citations
+            .is_empty();
+        let citation_touched =
+            cur_citations != prev_citations || prev_block_had_citations || cur_block_has_citations;
+        let trigger = check_trigger(&doc, tab.session.cursor);
+        tab.active_word_ghost = self.services.predict_active_ghost(
+            &doc,
+            &tab.session,
+            self.flags.is_spellcheck_enabled() && trigger.is_none(),
+        );
+        if mutated {
+            let vis = tab.visible_block_range(&doc);
+            self.services
+                .submit_spell_job(doc.snapshot(), vis, self.flags.is_spellcheck_enabled());
+        }
+        let publish_mutation = mutated
+            && (matches!(outcome, KeyOutcome::Command(_))
+                || word_count != prev_words
+                || block_count != prev_blocks
+                || citation_touched
+                || prev_version <= 1
+                || matches!(&outcome, KeyOutcome::InsertText(s) if s.contains('\n') || s.contains(']')));
+        let summary = KeyStrokeMutationSummary {
+            mutation: publish_mutation.then_some(DocumentMutationInfo {
+                doc_id: tab.doc_id,
+                version: doc.version(),
+                word_count,
+                block_count,
+            }),
+            cleared_block_sel,
+            app_cmd,
+            had_prefix,
+            now_prefix,
+            had_isearch,
+            isearch_q: tab.session.isearch.as_ref().map(|s| s.query.clone()),
+            trigger,
+            caret_rect: tab.last_caret_rect,
+        };
+        drop(doc);
+        drop(tab);
+
+        self.publish_key_stroke_signals(summary, ctx.shell);
+    }
+
+    fn handle_isearch_key_stroke(
+        &self,
+        tab: &mut LiveTabModel,
+        doc: &DocumentBuffer,
+        stroke: KeyStroke,
+        shell: &mut Shell<'_, Message>,
+    ) -> bool {
+        let isearch_query = match stroke.key {
+            Key::Enter if !stroke.mods.ctrl() && !stroke.mods.alt() => {
+                // Accept the current match and exit I-search without inserting a newline.
+                tab.session.isearch = None;
+                None
+            }
+            Key::Escape => {
+                if let Some(st) = tab.session.isearch.take() {
+                    tab.session.cursor = doc.clamp_pos(st.origin_cursor);
+                    tab.scroll_caret_into_view(doc);
+                }
+                None
+            }
+            Key::Char(c) if !stroke.mods.ctrl() && !stroke.mods.alt() && !stroke.mods.meta() => {
+                tab.session.isearch_push_char(doc, c);
+                tab.scroll_caret_into_view(doc);
+                tab.session.isearch.as_ref().map(|s| s.query.clone())
+            }
+            Key::Space if !stroke.mods.ctrl() && !stroke.mods.alt() => {
+                tab.session.isearch_push_char(doc, ' ');
+                tab.scroll_caret_into_view(doc);
+                tab.session.isearch.as_ref().map(|s| s.query.clone())
+            }
+            Key::Backspace => {
+                tab.session.isearch_backspace(doc);
+                tab.scroll_caret_into_view(doc);
+                tab.session.isearch.as_ref().map(|s| s.query.clone())
+            }
+            _ => return false,
+        };
+
+        shell.request_redraw();
+        shell.publish((self.on_signal)(DocumentSignal::StatusChanged {
+            pane_id: self.pane_id,
+            prefix: None,
+            isearch_query,
+        }));
+        true
+    }
+
+    fn handle_editor_outcome(
+        &self,
+        doc: &mut DocumentBuffer,
+        tab: &mut LiveTabModel,
+        outcome: &KeyOutcome,
+        ctx: &mut UpdateContext<'_, '_, Message>,
+    ) -> Option<EditorCommand> {
+        let viewport_width = ctx.bounds.width;
+        match outcome {
+            KeyOutcome::InsertText(s) => {
+                insert_text_at_cursor(doc, tab, s);
+                None
+            }
+            KeyOutcome::PendingPrefix(_) | KeyOutcome::Unhandled => None,
+            KeyOutcome::Command(EditorCommand::NextLine) => {
+                doc.break_undo_chain();
+                self.move_visual_vertical(
+                    doc,
+                    tab,
+                    VerticalMove {
+                        delta: 1,
+                        extend_selection: false,
+                        viewport_width,
+                    },
+                );
+                None
+            }
+            KeyOutcome::Command(EditorCommand::PreviousLine) => {
+                doc.break_undo_chain();
+                self.move_visual_vertical(
+                    doc,
+                    tab,
+                    VerticalMove {
+                        delta: -1,
+                        extend_selection: false,
+                        viewport_width,
+                    },
+                );
+                None
+            }
+            KeyOutcome::Command(EditorCommand::SelectNextLine) => {
+                doc.break_undo_chain();
+                self.move_visual_vertical(
+                    doc,
+                    tab,
+                    VerticalMove {
+                        delta: 1,
+                        extend_selection: true,
+                        viewport_width,
+                    },
+                );
+                None
+            }
+            KeyOutcome::Command(EditorCommand::SelectPreviousLine) => {
+                doc.break_undo_chain();
+                self.move_visual_vertical(
+                    doc,
+                    tab,
+                    VerticalMove {
+                        delta: -1,
+                        extend_selection: true,
+                        viewport_width,
+                    },
+                );
+                None
+            }
+            KeyOutcome::Command(EditorCommand::Yank) => {
+                self.handle_yank(doc, tab, ctx.clipboard);
+                None
+            }
+            KeyOutcome::Command(cmd) => execute_editor_command(doc, tab, *cmd, ctx.clipboard),
+        }
+    }
+
+    fn handle_yank(
+        &self,
+        doc: &mut DocumentBuffer,
+        tab: &mut LiveTabModel,
+        clipboard: &mut dyn Clipboard,
+    ) {
+        let cur = doc.clamp_pos(tab.session.cursor);
+        if matches!(
+            doc.block(cur.block).data,
+            BlockData::BibliographyEntry { .. }
+        ) {
+            return;
+        }
+        // Sync external OS clipboard changes into the top of the kill ring (Emacs
+        // `interprogram-paste-function` semantics) before yanking. When pasting a
+        // single-line link into active `[@` citation autocomplete, strip trailing
+        // newlines/spaces so the trigger does not split across blocks.
+        if let Some(raw_clip) = clipboard.read(iced::advanced::clipboard::Kind::Standard)
+            && !raw_clip.is_empty()
+        {
+            let clip = if self.flags.is_autocomplete_open() && !raw_clip.trim().contains('\n') {
+                raw_clip.trim().to_owned()
+            } else {
+                raw_clip
+            };
+            if !clip.is_empty() && tab.session.kill_ring.current() != Some(clip.as_str()) {
+                tab.session.kill_ring.push(clip, false, false);
+            }
+        }
+        let _ = tab.session.execute(doc, EditorCommand::Yank);
+    }
+
+    fn publish_key_stroke_signals(
+        &self,
+        summary: KeyStrokeMutationSummary,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        shell.request_redraw();
+
+        if self.focused_spell_issue.is_some() {
+            shell.publish((self.on_signal)(DocumentSignal::ClearSpellFocus {
+                pane_id: self.pane_id,
+            }));
+        }
+        if summary.cleared_block_sel {
+            shell.publish((self.on_signal)(DocumentSignal::BlockSelectionCleared {
+                pane_id: self.pane_id,
+            }));
+        }
+        if let Some(command) = summary.app_cmd {
+            shell.publish((self.on_signal)(DocumentSignal::AppCommand {
+                pane_id: self.pane_id,
+                command,
+            }));
+        }
+        if summary.had_prefix != summary.now_prefix
+            || summary.had_isearch != summary.isearch_q.is_some()
+            || summary.isearch_q.is_some()
+        {
+            shell.publish((self.on_signal)(DocumentSignal::StatusChanged {
+                pane_id: self.pane_id,
+                prefix: summary.now_prefix,
+                isearch_query: summary.isearch_q,
+            }));
+        }
+        if summary.trigger.is_some() || self.flags.is_autocomplete_open() {
+            shell.publish((self.on_signal)(DocumentSignal::CitationTriggerChanged {
+                pane_id: self.pane_id,
+                trigger: summary.trigger,
+                caret_rect: summary.caret_rect,
+            }));
+        }
+        if let Some(m) = summary.mutation {
+            shell.publish((self.on_signal)(DocumentSignal::DocumentMutated {
+                pane_id: self.pane_id,
+                doc_id: m.doc_id,
+                version: m.version,
+                word_count: m.word_count,
+                block_count: m.block_count,
+            }));
+        }
+    }
+}
+
+fn apply_wheel_scroll(
+    tab: &mut LiveTabModel,
+    doc: &DocumentBuffer,
+    dy: f64,
+    viewport_height: f32,
+) -> bool {
+    let old_scroll = tab.scroll_y;
+    let max_scroll = (doc.total_height() - f64::from(viewport_height) + 200.0).max(0.0);
+    tab.scroll_y = (tab.scroll_y + dy).clamp(0.0, max_scroll);
+    let applied_dy = (tab.scroll_y - old_scroll) as f32;
+    if applied_dy.abs() <= 0.01 {
+        return false;
+    }
+    for img in &mut tab.visible_images {
+        img.y -= applied_dy;
+    }
+    for br in &mut tab.visible_blocks {
+        br.y -= applied_dy;
+        br.grip_y -= applied_dy;
+    }
+    for cit in &mut tab.visible_citations {
+        cit.y -= applied_dy;
+    }
+    let doc_top = (tab.scroll_y - 48.0).max(0.0);
+    let vis = doc.visible_blocks(doc_top, f64::from(viewport_height) + 180.0);
+    let has_vis_image = vis
+        .into_iter()
+        .any(|idx| matches!(doc.block(idx).data, BlockData::Image { .. }));
+    !tab.visible_images.is_empty() || has_vis_image
+}
+
+fn update_hover_state(
+    tab: &mut LiveTabModel,
+    pos: iced::Point,
+    bounds: Rectangle,
+) -> (
+    Option<Option<VisibleBlockRect>>,
+    Option<Option<VisibleCitationRect>>,
+) {
+    let mut emit_change = None;
+    let found = find_hovered_block(tab, pos);
+    let new_idx = found.map(|b| b.block_idx);
+    if new_idx != tab.hovered_block {
+        tab.hovered_block = new_idx;
+        emit_change = Some(found);
+    }
+
+    let mut emit_cit_change = None;
+    let next_cit = find_hovered_citation(tab, pos, bounds);
+    let cit_changed = match (&next_cit, &tab.hovered_citation) {
+        (None, None) => false,
+        (Some(a), Some(b)) => a.block_idx != b.block_idx || a.keys != b.keys,
+        _ => true,
+    };
+    if cit_changed {
+        tab.hovered_citation = next_cit.clone();
+        emit_cit_change = Some(next_cit);
+    }
+    (emit_change, emit_cit_change)
+}
+
+fn find_hovered_block(tab: &LiveTabModel, pos: iced::Point) -> Option<VisibleBlockRect> {
+    // Sticky control apron: keep the currently hovered block active while
+    // the pointer is moving onto its left drag gripper OR its bottom `+` bar
+    // so moving down to click `+` never flips hover to the next block early.
+    let sticky_current = tab.hovered_block.and_then(|cur_idx| {
+        tab.visible_blocks
+            .iter()
+            .copied()
+            .find(|br| br.block_idx == cur_idx)
+            .filter(|br| {
+                let on_left_grip = pos.x >= (br.x - 52.0).max(0.0)
+                    && pos.x <= br.x + 8.0
+                    && pos.y >= br.y - 4.0
+                    && pos.y <= br.y + br.height + 4.0;
+                let on_bottom_plus = pos.x >= br.x
+                    && pos.x <= br.x + br.width
+                    && pos.y >= br.y + br.height - 16.0
+                    && pos.y <= br.y + br.height + 12.0;
+                on_left_grip || on_bottom_plus
+            })
+    });
+    if sticky_current.is_some() {
+        return sticky_current;
+    }
+    let last_idx = tab.visible_blocks.len().saturating_sub(1);
+    tab.visible_blocks.iter().enumerate().find_map(|(i, &br)| {
+        let extra_bot = if i == last_idx { 16.0 } else { 0.0 };
+        let in_x = pos.x >= (br.x - 52.0).max(0.0) && pos.x <= br.x + br.width + 20.0;
+        let in_y = pos.y >= br.y && pos.y < br.y + br.height + extra_bot;
+        (in_x && in_y).then_some(br)
+    })
+}
+
+fn find_hovered_citation(
+    tab: &LiveTabModel,
+    pos: iced::Point,
+    bounds: Rectangle,
+) -> Option<VisibleCitationRect> {
+    // Wikipedia-style inline citation hover card hit-testing with sticky
+    // bridge apron so moving the pointer onto the card keeps it open.
+    let direct_cit = tab
+        .visible_citations
+        .iter()
+        .find(|c| {
+            pos.x >= c.x - 2.0
+                && pos.x <= c.x + c.width + 2.0
+                && pos.y >= c.y - 2.0
+                && pos.y <= c.y + c.height + 2.0
+        })
+        .cloned();
+    if direct_cit.is_some() {
+        return direct_cit;
+    }
+    tab.hovered_citation.as_ref().and_then(|cur| {
+        let (cx, cy, cw, ch) = citation_popup_rect(cur, bounds.width, bounds.height);
+        let in_card = pos.x >= cx - 6.0
+            && pos.x <= cx + cw + 6.0
+            && pos.y >= cy - 10.0
+            && pos.y <= cy + ch + 10.0;
+        let min_y = cy.min(cur.y);
+        let max_y = (cy + ch).max(cur.y + cur.height);
+        let in_bridge = pos.x >= cur.x.min(cx) - 4.0
+            && pos.x <= (cur.x + cur.width).max(cx + cw) + 4.0
+            && pos.y >= min_y - 4.0
+            && pos.y <= max_y + 4.0;
+        (in_card || in_bridge).then(|| cur.clone())
+    })
+}
+
+fn is_isearch_preserving_outcome(outcome: &KeyOutcome) -> bool {
+    matches!(
+        outcome,
+        KeyOutcome::Command(
+            EditorCommand::ISearchForward
+                | EditorCommand::ISearchBackward
+                | EditorCommand::KeyboardQuit
+        ) | KeyOutcome::PendingPrefix(_)
+    )
+}
+
+fn handle_block_selection_outcome(
+    doc: &mut DocumentBuffer,
+    tab: &mut LiveTabModel,
+    stroke: KeyStroke,
+    outcome: &KeyOutcome,
+    clipboard: &mut dyn Clipboard,
+) -> bool {
+    let indices: Vec<usize> = tab.selected_blocks.iter().copied().collect();
+    match outcome {
+        KeyOutcome::Command(
+            EditorCommand::DeleteBackwardChar | EditorCommand::DeleteForwardChar,
+        ) => {
+            let cur = tab.session.cursor;
+            let out = doc.delete_blocks(&indices, cur);
+            tab.session.cursor = out.new_cursor;
+            tab.session.clear_selection();
+            tab.selected_blocks.clear();
+            true
+        }
+        KeyOutcome::Command(EditorCommand::KeyboardQuit) => {
+            tab.selected_blocks.clear();
+            true
+        }
+        KeyOutcome::Unhandled if matches!(stroke.key, Key::Escape) => {
+            tab.selected_blocks.clear();
+            true
+        }
+        KeyOutcome::Command(EditorCommand::CopyRegion) => {
+            let md = selected_blocks_to_markdown(doc, &indices);
+            tab.session.kill_ring.push(md.clone(), false, false);
+            clipboard.write(iced::advanced::clipboard::Kind::Standard, md);
+            false
+        }
+        KeyOutcome::Command(EditorCommand::KillRegion) => {
+            let md = selected_blocks_to_markdown(doc, &indices);
+            tab.session.kill_ring.push(md.clone(), false, false);
+            clipboard.write(iced::advanced::clipboard::Kind::Standard, md);
+            let cur = tab.session.cursor;
+            let out = doc.delete_blocks(&indices, cur);
+            tab.session.cursor = out.new_cursor;
+            tab.session.clear_selection();
+            tab.selected_blocks.clear();
+            true
+        }
+        _ => false,
+    }
+}
+
+fn insert_text_at_cursor(doc: &mut DocumentBuffer, tab: &mut LiveTabModel, s: &str) {
+    let cur = doc.clamp_pos(tab.session.cursor);
+    if matches!(
+        doc.block(cur.block).data,
+        BlockData::BibliographyEntry { .. }
+    ) {
+        // Derived bibliography entries are read-only; edits happen in prose citations.
+    } else if matches!(doc.block(cur.block).data, BlockData::Image { .. }) {
+        // Typing while an Image block is focused creates a Text block right below
+        // instead of corrupting the image path.
+        let out = doc.insert_block(cur.block + 1, BlockData::text(s), cur);
+        tab.session.cursor = DocPos::new(out.new_cursor.block, s.len());
+        tab.session.clear_selection();
+    } else {
+        tab.session.insert_text(doc, s);
+    }
+}
+
+fn execute_editor_command(
+    doc: &mut DocumentBuffer,
+    tab: &mut LiveTabModel,
+    cmd: EditorCommand,
+    clipboard: &mut dyn Clipboard,
+) -> Option<EditorCommand> {
+    let cur = doc.clamp_pos(tab.session.cursor);
+    let on_read_only_bib = matches!(
+        doc.block(cur.block).data,
+        BlockData::BibliographyEntry { .. }
+    );
+    if on_read_only_bib && is_buffer_mutating_command(cmd) {
+        // Derived bibliography entries are read-only; allow navigation, copy, undo,
+        // search, and app actions while ignoring local text edits.
+        return None;
+    }
+    match tab.session.execute(doc, cmd) {
+        CommandEffect::Handled => None,
+        CommandEffect::CopiedToClipboard(copied) => {
+            clipboard.write(iced::advanced::clipboard::Kind::Standard, copied);
+            None
+        }
+        CommandEffect::AppAction(action) => Some(action),
+    }
+}
+
+fn translate_iced_key(
+    key: &keyboard::Key,
+    mods: keyboard::Modifiers,
+    text: Option<&str>,
+) -> Option<KeyStroke> {
+    let m = folio_core::Modifiers::NONE
+        .with_ctrl(mods.control())
+        .with_alt(mods.alt())
+        .with_shift(mods.shift())
+        .with_meta(mods.logo());
+
+    let k = match key {
+        keyboard::Key::Named(named) => match named {
+            Named::Space => Key::Space,
+            Named::Enter => Key::Enter,
+            Named::Tab => Key::Tab,
+            Named::Backspace => Key::Backspace,
+            Named::Delete => Key::Delete,
+            Named::Escape => Key::Escape,
+            Named::ArrowLeft => Key::ArrowLeft,
+            Named::ArrowRight => Key::ArrowRight,
+            Named::ArrowUp => Key::ArrowUp,
+            Named::ArrowDown => Key::ArrowDown,
+            Named::Home => Key::Home,
+            Named::End => Key::End,
+            Named::PageUp => Key::PageUp,
+            Named::PageDown => Key::PageDown,
+            _ => return None,
+        },
+        keyboard::Key::Character(s) => {
+            if !m.ctrl()
+                && !m.alt()
+                && !m.meta()
+                && let Some(t) = text
+                && let Some(ch) = t.chars().next()
+                && !ch.is_control()
+            {
+                Key::Char(ch)
+            } else {
+                let ch = s.chars().next()?;
+                Key::Char(ch)
+            }
+        }
+        keyboard::Key::Unidentified => return None,
+    };
+
+    Some(KeyStroke::new(k, m))
+}
+
+fn select_block_range(tab: &mut LiveTabModel, anchor_block: usize, target_block: usize) {
+    let lo = anchor_block.min(target_block);
+    let hi = anchor_block.max(target_block);
+    tab.selected_blocks = (lo..=hi).collect();
+    tab.session.clear_selection();
+    tab.session.cursor = DocPos::new(target_block, 0);
+}

@@ -4,7 +4,7 @@
 use crate::block_cache::hash_typography_config;
 use crate::fonts::{ArticleFont, FontLibrary};
 use crate::knuth_plass::{
-    AlignmentMode, KpItem, break_lines_knuth_plass_with_indent, hyphenate_word_en_us,
+    AlignmentMode, BrokenLine, KpItem, break_lines_knuth_plass_with_indent, hyphenate_word_en_us,
     optical_protrusion_factors,
 };
 use crate::math::MathLayoutEngine;
@@ -419,40 +419,15 @@ impl ParagraphLayoutEngine {
     ) -> PositionedParagraph {
         let full_text = projection.display_text.as_str();
         let base_line_height = (config.font_size_px * config.line_height_mult).max(12.0);
-        let heading_lvl = projection
-            .runs
-            .iter()
-            .map(|r| r.style.heading_level)
-            .max()
-            .unwrap_or(0);
-        // Editorial spacing: more breathing room above a heading than below it.
-        let heading_top_pad = match heading_lvl {
-            1 => config.font_size_px * 0.55,
-            2 => config.font_size_px * 1.05,
-            3..=6 => config.font_size_px * 0.80,
-            _ => 0.0,
-        };
-        let paragraph_gap_px = if heading_lvl > 0 {
-            config.font_size_px * 0.55
-        } else {
-            config.font_size_px * 0.78
-        };
+        let (heading_top_pad, paragraph_gap_px) = paragraph_vertical_padding(projection, config);
 
         if full_text.is_empty() {
             return PositionedParagraph {
-                lines: vec![PositionedLine {
-                    y_top: heading_top_pad,
-                    baseline_y: heading_top_pad + base_line_height * 0.74,
-                    line_height: base_line_height,
-                    width: 0.0,
-                    left_hang_px: 0.0,
-                    right_hang_px: 0.0,
-                    ends_with_hyphen: false,
-                    display_byte_range: 0..0,
-                    glyphs: Vec::new(),
-                    inline_boxes: Vec::new(),
-                    caret_spans: Vec::new(),
-                }],
+                lines: vec![empty_positioned_line(
+                    heading_top_pad,
+                    base_line_height,
+                    0..0,
+                )],
                 total_height: heading_top_pad + base_line_height + paragraph_gap_px,
                 paragraph_gap_px,
             };
@@ -467,19 +442,11 @@ impl ParagraphLayoutEngine {
         for hard_line in full_text.split('\n') {
             let hard_line_end = hard_line_start + hard_line.len();
             if hard_line.is_empty() {
-                lines.push(PositionedLine {
-                    y_top: y_cursor,
-                    baseline_y: y_cursor + base_line_height * 0.74,
-                    line_height: base_line_height,
-                    width: 0.0,
-                    left_hang_px: 0.0,
-                    right_hang_px: 0.0,
-                    ends_with_hyphen: false,
-                    display_byte_range: hard_line_start..hard_line_start,
-                    glyphs: Vec::new(),
-                    inline_boxes: Vec::new(),
-                    caret_spans: Vec::new(),
-                });
+                lines.push(empty_positioned_line(
+                    y_cursor,
+                    base_line_height,
+                    hard_line_start..hard_line_start,
+                ));
                 y_cursor += base_line_height;
                 hard_line_start = hard_line_end + 1;
                 continue;
@@ -494,19 +461,11 @@ impl ParagraphLayoutEngine {
             }
 
             if atoms.is_empty() {
-                lines.push(PositionedLine {
-                    y_top: y_cursor,
-                    baseline_y: y_cursor + base_line_height * 0.74,
-                    line_height: base_line_height,
-                    width: 0.0,
-                    left_hang_px: 0.0,
-                    right_hang_px: 0.0,
-                    ends_with_hyphen: false,
-                    display_byte_range: hard_line_start..hard_line_end,
-                    glyphs: Vec::new(),
-                    inline_boxes: Vec::new(),
-                    caret_spans: Vec::new(),
-                });
+                lines.push(empty_positioned_line(
+                    y_cursor,
+                    base_line_height,
+                    hard_line_start..hard_line_end,
+                ));
                 y_cursor += base_line_height;
                 hard_line_start = hard_line_end + 1;
                 continue;
@@ -520,193 +479,17 @@ impl ParagraphLayoutEngine {
                 config.alignment,
             );
             let last_line_idx = broken.len().saturating_sub(1);
+            let ctx = HardLineContext {
+                kp_items: &kp_items,
+                glue_ranges: &glue_ranges,
+                config,
+                hard_line_start,
+            };
 
             for (line_idx, bl) in broken.iter().enumerate() {
-                let mut max_font_size = config.font_size_px;
-                let mut max_obj_height = 0.0_f32;
-                for item in &kp_items[bl.item_range.clone()] {
-                    if let KpItem::Box { payload, .. } = item {
-                        for atom in &payload.atoms {
-                            max_font_size = max_font_size.max(atom.font_size);
-                            if let Some((_, _, h)) = atom.inline_object {
-                                max_obj_height = max_obj_height.max(h);
-                            }
-                        }
-                    }
-                }
-                let line_height = (max_font_size * config.line_height_mult)
-                    .max(max_obj_height + 6.0)
-                    .max(12.0);
-                let baseline_y = y_cursor + line_height * 0.74;
-
-                let line_indent = if line_idx > 0 {
-                    config.hanging_indent_px.max(0.0)
-                } else {
-                    0.0
-                };
-                let mut x = line_indent - bl.left_hang_px;
-                let mut glyphs = Vec::new();
-                let mut inline_boxes = Vec::new();
-                let mut caret_spans = Vec::new();
-                let mut line_byte_start: Option<usize> = None;
-                let mut line_byte_end: usize = hard_line_start;
-                let mut last_glyph_font: Option<LastGlyphFont> = None;
-
-                let is_justified_line = config.alignment == AlignmentMode::Justified
-                    && line_idx < last_line_idx
-                    && bl.adjustment_ratio.is_finite();
-
-                for item_idx in bl.item_range.clone() {
-                    match &kp_items[item_idx] {
-                        KpItem::Box { payload, .. } => {
-                            for atom in &payload.atoms {
-                                line_byte_start.get_or_insert(atom.byte_range.start);
-                                line_byte_end = line_byte_end.max(atom.byte_range.end);
-
-                                if let Some((ref obj, w, h)) = atom.inline_object {
-                                    inline_boxes.push(PositionedInlineObject {
-                                        rect: Rect {
-                                            x,
-                                            y: baseline_y - h * 0.8,
-                                            width: w,
-                                            height: h,
-                                        },
-                                        baseline_y,
-                                        object: obj.clone(),
-                                        display_byte_range: atom.byte_range.clone(),
-                                    });
-                                    caret_spans.push(CaretSpan {
-                                        x_start: x,
-                                        x_end: x + w,
-                                        display_byte_range: atom.byte_range.clone(),
-                                    });
-                                    x += w;
-                                } else if atom.is_space {
-                                    let space_w = atom.advance.max(atom.font_size * 0.25);
-                                    caret_spans.push(CaretSpan {
-                                        x_start: x,
-                                        x_end: x + space_w,
-                                        display_byte_range: atom.byte_range.clone(),
-                                    });
-                                    x += space_w;
-                                } else {
-                                    let mut gx = x;
-                                    for rg in &atom.glyphs {
-                                        glyphs.push(PositionedGlyph {
-                                            font_data: Arc::clone(&atom.font_data),
-                                            font_index: atom.font_index,
-                                            font_size: atom.font_size,
-                                            normalized_coords: atom.normalized_coords,
-                                            glyph_id: rg.id,
-                                            x: gx + rg.x_offset,
-                                            y: baseline_y - rg.y_offset,
-                                            advance: rg.advance,
-                                            style: atom.style,
-                                            display_byte_range: atom.byte_range.clone(),
-                                        });
-                                        gx += rg.advance;
-                                    }
-                                    let span_w = if atom.advance > 0.0 {
-                                        atom.advance
-                                    } else {
-                                        (gx - x).max(0.0)
-                                    };
-                                    caret_spans.push(CaretSpan {
-                                        x_start: x,
-                                        x_end: x + span_w,
-                                        display_byte_range: atom.byte_range.clone(),
-                                    });
-                                    last_glyph_font = Some((
-                                        Arc::clone(&atom.font_data),
-                                        atom.font_index,
-                                        atom.font_size,
-                                        atom.normalized_coords,
-                                        atom.style,
-                                    ));
-                                    x += atom.advance;
-                                }
-                            }
-                        }
-                        KpItem::Glue {
-                            width,
-                            stretch,
-                            shrink,
-                        } => {
-                            let w = if is_justified_line {
-                                if bl.adjustment_ratio >= 0.0 {
-                                    width + bl.adjustment_ratio * stretch
-                                } else {
-                                    (width + bl.adjustment_ratio * shrink).max(width * 0.5)
-                                }
-                            } else {
-                                *width
-                            };
-                            if let Some(ref gr) = glue_ranges[item_idx] {
-                                line_byte_start.get_or_insert(gr.start);
-                                line_byte_end = line_byte_end.max(gr.end);
-                                caret_spans.push(CaretSpan {
-                                    x_start: x,
-                                    x_end: x + w,
-                                    display_byte_range: gr.clone(),
-                                });
-                            }
-                            x += w;
-                        }
-                        KpItem::Penalty { .. } => {}
-                    }
-                }
-
-                // Include the consumed wrap-boundary space at the end of a wrapped line so
-                // caret movement and selection highlight pass smoothly through wrap spaces.
-                if line_idx < last_line_idx
-                    && bl.item_range.end < kp_items.len()
-                    && let KpItem::Glue { width, .. } = kp_items[bl.item_range.end]
-                    && let Some(ref gr) = glue_ranges[bl.item_range.end]
-                {
-                    line_byte_end = line_byte_end.max(gr.end);
-                    caret_spans.push(CaretSpan {
-                        x_start: x,
-                        x_end: x + width,
-                        display_byte_range: gr.clone(),
-                    });
-                }
-
-                // Append discretionary hyphen glyph when Knuth-Plass broke inside a word.
-                if bl.ends_with_hyphen
-                    && let Some((font_data, font_index, font_size, normalized_coords, style)) =
-                        last_glyph_font
-                    && let Some((gid, adv)) = lookup_hyphen_glyph(&font_data, font_index, font_size)
-                {
-                    glyphs.push(PositionedGlyph {
-                        font_data,
-                        font_index,
-                        font_size,
-                        normalized_coords,
-                        glyph_id: gid,
-                        x,
-                        y: baseline_y,
-                        advance: adv,
-                        style,
-                        display_byte_range: line_byte_end..line_byte_end,
-                    });
-                    x += adv;
-                }
-
-                let byte_start = line_byte_start.unwrap_or(hard_line_start);
-                lines.push(PositionedLine {
-                    y_top: y_cursor,
-                    baseline_y,
-                    line_height,
-                    width: x + bl.left_hang_px,
-                    left_hang_px: bl.left_hang_px,
-                    right_hang_px: bl.right_hang_px,
-                    ends_with_hyphen: bl.ends_with_hyphen,
-                    display_byte_range: byte_start..line_byte_end,
-                    glyphs,
-                    inline_boxes,
-                    caret_spans,
-                });
-                y_cursor += line_height;
+                let line = position_broken_line(bl, line_idx, last_line_idx, &ctx, y_cursor);
+                y_cursor += line.line_height;
+                lines.push(line);
             }
 
             hard_line_start = hard_line_end + 1;
@@ -784,14 +567,14 @@ impl ParagraphLayoutEngine {
                     r.clone(),
                 );
                 builder.push(StyleProperty::FontWeight(FontWeight::BOLD), r.clone());
-            } else if run.style.bold {
+            } else if run.style.is_bold() {
                 builder.push(StyleProperty::FontWeight(FontWeight::BOLD), r.clone());
             }
 
-            if run.style.italic {
+            if run.style.is_italic() {
                 builder.push(StyleProperty::FontStyle(FontStyle::Italic), r.clone());
             }
-            if run.style.code {
+            if run.style.is_code() {
                 builder.push(
                     StyleProperty::FontFamily(FontFamily::named(&code_family)),
                     r.clone(),
@@ -1192,6 +975,317 @@ fn estimate_inline_object_size(
     }
 }
 
+fn paragraph_vertical_padding(
+    projection: &DisplayProjection,
+    config: &TypographyConfig,
+) -> (f32, f32) {
+    let heading_lvl = projection
+        .runs
+        .iter()
+        .map(|r| r.style.heading_level)
+        .max()
+        .unwrap_or(0);
+    // Editorial spacing: more breathing room above a heading than below it.
+    let heading_top_pad = match heading_lvl {
+        1 => config.font_size_px * 0.55,
+        2 => config.font_size_px * 1.05,
+        3..=6 => config.font_size_px * 0.80,
+        _ => 0.0,
+    };
+    let paragraph_gap_px = if heading_lvl > 0 {
+        config.font_size_px * 0.55
+    } else {
+        config.font_size_px * 0.78
+    };
+    (heading_top_pad, paragraph_gap_px)
+}
+
+fn empty_positioned_line(
+    y_top: f32,
+    line_height: f32,
+    display_byte_range: Range<usize>,
+) -> PositionedLine {
+    PositionedLine {
+        y_top,
+        baseline_y: y_top + line_height * 0.74,
+        line_height,
+        width: 0.0,
+        left_hang_px: 0.0,
+        right_hang_px: 0.0,
+        ends_with_hyphen: false,
+        display_byte_range,
+        glyphs: Vec::new(),
+        inline_boxes: Vec::new(),
+        caret_spans: Vec::new(),
+    }
+}
+
+struct HardLineContext<'a> {
+    kp_items: &'a [KpItem<BoxPayload>],
+    glue_ranges: &'a [Option<Range<usize>>],
+    config: &'a TypographyConfig,
+    hard_line_start: usize,
+}
+
+fn compute_line_height(items: &[KpItem<BoxPayload>], config: &TypographyConfig) -> f32 {
+    let mut max_font_size = config.font_size_px;
+    let mut max_obj_height = 0.0_f32;
+    for item in items {
+        let KpItem::Box { payload, .. } = item else {
+            continue;
+        };
+        for atom in &payload.atoms {
+            max_font_size = max_font_size.max(atom.font_size);
+            if let Some((_, _, h)) = atom.inline_object {
+                max_obj_height = max_obj_height.max(h);
+            }
+        }
+    }
+    (max_font_size * config.line_height_mult)
+        .max(max_obj_height + 6.0)
+        .max(12.0)
+}
+
+fn adjusted_glue_width(width: f32, stretch: f32, shrink: f32, justified_ratio: Option<f32>) -> f32 {
+    let Some(ratio) = justified_ratio else {
+        return width;
+    };
+    if ratio >= 0.0 {
+        width + ratio * stretch
+    } else {
+        (width + ratio * shrink).max(width * 0.5)
+    }
+}
+
+struct LineAssembler {
+    y_top: f32,
+    line_height: f32,
+    baseline_y: f32,
+    x: f32,
+    glyphs: Vec<PositionedGlyph>,
+    inline_boxes: Vec<PositionedInlineObject>,
+    caret_spans: Vec<CaretSpan>,
+    byte_start: Option<usize>,
+    byte_end: usize,
+    last_glyph_font: Option<LastGlyphFont>,
+}
+
+impl LineAssembler {
+    fn new(y_top: f32, line_height: f32, start_x: f32, hard_line_start: usize) -> Self {
+        Self {
+            y_top,
+            line_height,
+            baseline_y: y_top + line_height * 0.74,
+            x: start_x,
+            glyphs: Vec::new(),
+            inline_boxes: Vec::new(),
+            caret_spans: Vec::new(),
+            byte_start: None,
+            byte_end: hard_line_start,
+            last_glyph_font: None,
+        }
+    }
+
+    fn emit_box(&mut self, payload: &BoxPayload) {
+        for atom in &payload.atoms {
+            self.emit_atom(atom);
+        }
+    }
+
+    fn emit_atom(&mut self, atom: &ShapedAtom) {
+        self.byte_start.get_or_insert(atom.byte_range.start);
+        self.byte_end = self.byte_end.max(atom.byte_range.end);
+
+        if let Some((ref obj, w, h)) = atom.inline_object {
+            self.inline_boxes.push(PositionedInlineObject {
+                rect: Rect {
+                    x: self.x,
+                    y: self.baseline_y - h * 0.8,
+                    width: w,
+                    height: h,
+                },
+                baseline_y: self.baseline_y,
+                object: obj.clone(),
+                display_byte_range: atom.byte_range.clone(),
+            });
+            self.caret_spans.push(CaretSpan {
+                x_start: self.x,
+                x_end: self.x + w,
+                display_byte_range: atom.byte_range.clone(),
+            });
+            self.x += w;
+            return;
+        }
+
+        if atom.is_space {
+            let space_w = atom.advance.max(atom.font_size * 0.25);
+            self.caret_spans.push(CaretSpan {
+                x_start: self.x,
+                x_end: self.x + space_w,
+                display_byte_range: atom.byte_range.clone(),
+            });
+            self.x += space_w;
+            return;
+        }
+
+        let mut gx = self.x;
+        for rg in &atom.glyphs {
+            self.glyphs.push(PositionedGlyph {
+                font_data: Arc::clone(&atom.font_data),
+                font_index: atom.font_index,
+                font_size: atom.font_size,
+                normalized_coords: atom.normalized_coords,
+                glyph_id: rg.id,
+                x: gx + rg.x_offset,
+                y: self.baseline_y - rg.y_offset,
+                advance: rg.advance,
+                style: atom.style,
+                display_byte_range: atom.byte_range.clone(),
+            });
+            gx += rg.advance;
+        }
+        let span_w = if atom.advance > 0.0 {
+            atom.advance
+        } else {
+            (gx - self.x).max(0.0)
+        };
+        self.caret_spans.push(CaretSpan {
+            x_start: self.x,
+            x_end: self.x + span_w,
+            display_byte_range: atom.byte_range.clone(),
+        });
+        self.last_glyph_font = Some((
+            Arc::clone(&atom.font_data),
+            atom.font_index,
+            atom.font_size,
+            atom.normalized_coords,
+            atom.style,
+        ));
+        self.x += atom.advance;
+    }
+
+    fn emit_glue(&mut self, width: f32, range: Option<&Range<usize>>) {
+        if let Some(gr) = range {
+            self.byte_start.get_or_insert(gr.start);
+            self.byte_end = self.byte_end.max(gr.end);
+            self.caret_spans.push(CaretSpan {
+                x_start: self.x,
+                x_end: self.x + width,
+                display_byte_range: gr.clone(),
+            });
+        }
+        self.x += width;
+    }
+
+    fn append_wrap_space(&mut self, width: f32, range: &Range<usize>) {
+        self.byte_end = self.byte_end.max(range.end);
+        self.caret_spans.push(CaretSpan {
+            x_start: self.x,
+            x_end: self.x + width,
+            display_byte_range: range.clone(),
+        });
+    }
+
+    fn append_discretionary_hyphen(&mut self) {
+        let Some((font_data, font_index, font_size, normalized_coords, style)) =
+            self.last_glyph_font.take()
+        else {
+            return;
+        };
+        let Some((gid, adv)) = lookup_hyphen_glyph(&font_data, font_index, font_size) else {
+            return;
+        };
+        self.glyphs.push(PositionedGlyph {
+            font_data,
+            font_index,
+            font_size,
+            normalized_coords,
+            glyph_id: gid,
+            x: self.x,
+            y: self.baseline_y,
+            advance: adv,
+            style,
+            display_byte_range: self.byte_end..self.byte_end,
+        });
+        self.x += adv;
+    }
+
+    fn finish(self, bl: &BrokenLine, default_start: usize) -> PositionedLine {
+        let byte_start = self.byte_start.unwrap_or(default_start);
+        PositionedLine {
+            y_top: self.y_top,
+            baseline_y: self.baseline_y,
+            line_height: self.line_height,
+            width: self.x + bl.left_hang_px,
+            left_hang_px: bl.left_hang_px,
+            right_hang_px: bl.right_hang_px,
+            ends_with_hyphen: bl.ends_with_hyphen,
+            display_byte_range: byte_start..self.byte_end,
+            glyphs: self.glyphs,
+            inline_boxes: self.inline_boxes,
+            caret_spans: self.caret_spans,
+        }
+    }
+}
+
+fn position_broken_line(
+    bl: &BrokenLine,
+    line_idx: usize,
+    last_line_idx: usize,
+    ctx: &HardLineContext<'_>,
+    y_cursor: f32,
+) -> PositionedLine {
+    let line_height = compute_line_height(&ctx.kp_items[bl.item_range.clone()], ctx.config);
+    let line_indent = if line_idx > 0 {
+        ctx.config.hanging_indent_px.max(0.0)
+    } else {
+        0.0
+    };
+    let mut assembler = LineAssembler::new(
+        y_cursor,
+        line_height,
+        line_indent - bl.left_hang_px,
+        ctx.hard_line_start,
+    );
+
+    let justified_ratio = (ctx.config.alignment == AlignmentMode::Justified
+        && line_idx < last_line_idx
+        && bl.adjustment_ratio.is_finite())
+    .then_some(bl.adjustment_ratio);
+
+    for item_idx in bl.item_range.clone() {
+        match &ctx.kp_items[item_idx] {
+            KpItem::Box { payload, .. } => assembler.emit_box(payload),
+            KpItem::Glue {
+                width,
+                stretch,
+                shrink,
+            } => {
+                let w = adjusted_glue_width(*width, *stretch, *shrink, justified_ratio);
+                assembler.emit_glue(w, ctx.glue_ranges[item_idx].as_ref());
+            }
+            KpItem::Penalty { .. } => {}
+        }
+    }
+
+    // Include the consumed wrap-boundary space at the end of a wrapped line so
+    // caret movement and selection highlight pass smoothly through wrap spaces.
+    if line_idx < last_line_idx
+        && bl.item_range.end < ctx.kp_items.len()
+        && let KpItem::Glue { width, .. } = ctx.kp_items[bl.item_range.end]
+        && let Some(ref gr) = ctx.glue_ranges[bl.item_range.end]
+    {
+        assembler.append_wrap_space(width, gr);
+    }
+
+    // Append discretionary hyphen glyph when Knuth-Plass broke inside a word.
+    if bl.ends_with_hyphen {
+        assembler.append_discretionary_hyphen();
+    }
+
+    assembler.finish(bl, ctx.hard_line_start)
+}
+
 fn evict_oldest_quarter<K, V, F>(map: &mut HashMap<K, V>, stamp: F)
 where
     K: Eq + Hash + Copy,
@@ -1214,15 +1308,15 @@ fn hash_projection_key(projection: &DisplayProjection, config: &TypographyConfig
     for r in &projection.runs {
         r.display_range.start.hash(&mut h);
         r.display_range.end.hash(&mut h);
-        r.style.bold.hash(&mut h);
-        r.style.italic.hash(&mut h);
-        r.style.strikethrough.hash(&mut h);
-        r.style.code.hash(&mut h);
+        r.style.is_bold().hash(&mut h);
+        r.style.is_italic().hash(&mut h);
+        r.style.is_strikethrough().hash(&mut h);
+        r.style.is_code().hash(&mut h);
         r.style.heading_level.hash(&mut h);
-        r.style.syntax_marker.hash(&mut h);
-        r.style.link.hash(&mut h);
-        r.style.citation.hash(&mut h);
-        r.style.footnote_ref.hash(&mut h);
+        r.style.is_syntax_marker().hash(&mut h);
+        r.style.is_link().hash(&mut h);
+        r.style.is_citation().hash(&mut h);
+        r.style.is_footnote_ref().hash(&mut h);
         r.object.is_some().hash(&mut h);
     }
     hash_typography_config(config).hash(&mut h);

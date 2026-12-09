@@ -6,6 +6,10 @@
 //! - Every `StyledRun::display_range` lies within `0..display_text.len()` on UTF-8 char boundaries.
 //! - `raw_to_display` and `display_to_raw` are monotonically non-decreasing and map within bounds.
 
+mod inlines;
+
+pub use inlines::parse_inlines;
+
 use crate::{BlockData, DocPos, DocumentBuffer};
 use std::ops::Range;
 
@@ -93,17 +97,137 @@ pub enum InlineObject {
     Image { alt: String, path: String },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// Compact bitflag style attributes for one projected display run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub struct RunStyle {
-    pub bold: bool,
-    pub italic: bool,
-    pub code: bool,
-    pub strikethrough: bool,
-    pub link: bool,
-    pub citation: bool,
-    pub footnote_ref: bool,
-    pub syntax_marker: bool,
+    flags: u8,
     pub heading_level: u8,
+}
+
+impl RunStyle {
+    const BOLD: u8 = 1 << 0;
+    const ITALIC: u8 = 1 << 1;
+    const CODE: u8 = 1 << 2;
+    const STRIKETHROUGH: u8 = 1 << 3;
+    const LINK: u8 = 1 << 4;
+    const CITATION: u8 = 1 << 5;
+    const FOOTNOTE_REF: u8 = 1 << 6;
+    const SYNTAX_MARKER: u8 = 1 << 7;
+
+    pub const fn is_bold(&self) -> bool {
+        (self.flags & Self::BOLD) != 0
+    }
+
+    pub const fn is_italic(&self) -> bool {
+        (self.flags & Self::ITALIC) != 0
+    }
+
+    pub const fn is_code(&self) -> bool {
+        (self.flags & Self::CODE) != 0
+    }
+
+    pub const fn is_strikethrough(&self) -> bool {
+        (self.flags & Self::STRIKETHROUGH) != 0
+    }
+
+    pub const fn is_link(&self) -> bool {
+        (self.flags & Self::LINK) != 0
+    }
+
+    pub const fn is_citation(&self) -> bool {
+        (self.flags & Self::CITATION) != 0
+    }
+
+    pub const fn is_footnote_ref(&self) -> bool {
+        (self.flags & Self::FOOTNOTE_REF) != 0
+    }
+
+    pub const fn is_syntax_marker(&self) -> bool {
+        (self.flags & Self::SYNTAX_MARKER) != 0
+    }
+
+    const fn with_flag(self, mask: u8, enabled: bool) -> Self {
+        let flags = if enabled {
+            self.flags | mask
+        } else {
+            self.flags & !mask
+        };
+        Self {
+            flags,
+            heading_level: self.heading_level,
+        }
+    }
+
+    pub const fn with_bold(self, enabled: bool) -> Self {
+        self.with_flag(Self::BOLD, enabled)
+    }
+
+    pub const fn with_italic(self, enabled: bool) -> Self {
+        self.with_flag(Self::ITALIC, enabled)
+    }
+
+    pub const fn with_code(self, enabled: bool) -> Self {
+        self.with_flag(Self::CODE, enabled)
+    }
+
+    pub const fn with_strikethrough(self, enabled: bool) -> Self {
+        self.with_flag(Self::STRIKETHROUGH, enabled)
+    }
+
+    pub const fn with_link(self, enabled: bool) -> Self {
+        self.with_flag(Self::LINK, enabled)
+    }
+
+    pub const fn with_citation(self, enabled: bool) -> Self {
+        self.with_flag(Self::CITATION, enabled)
+    }
+
+    pub const fn with_footnote_ref(self, enabled: bool) -> Self {
+        self.with_flag(Self::FOOTNOTE_REF, enabled)
+    }
+
+    pub const fn with_syntax_marker(self, enabled: bool) -> Self {
+        self.with_flag(Self::SYNTAX_MARKER, enabled)
+    }
+
+    pub const fn with_heading_level(self, heading_level: u8) -> Self {
+        Self {
+            flags: self.flags,
+            heading_level,
+        }
+    }
+
+    pub fn set_bold(&mut self, enabled: bool) {
+        *self = self.with_bold(enabled);
+    }
+
+    pub fn set_italic(&mut self, enabled: bool) {
+        *self = self.with_italic(enabled);
+    }
+
+    pub fn set_code(&mut self, enabled: bool) {
+        *self = self.with_code(enabled);
+    }
+
+    pub fn set_strikethrough(&mut self, enabled: bool) {
+        *self = self.with_strikethrough(enabled);
+    }
+
+    pub fn set_link(&mut self, enabled: bool) {
+        *self = self.with_link(enabled);
+    }
+
+    pub fn set_citation(&mut self, enabled: bool) {
+        *self = self.with_citation(enabled);
+    }
+
+    pub fn set_footnote_ref(&mut self, enabled: bool) {
+        *self = self.with_footnote_ref(enabled);
+    }
+
+    pub fn set_syntax_marker(&mut self, enabled: bool) {
+        *self = self.with_syntax_marker(enabled);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -352,235 +476,31 @@ where
     F: Fn(&[CitationToken]) -> Option<String>,
 {
     let base_style = match parsed.kind {
-        BlockKind::Heading { level, .. } => RunStyle {
-            heading_level: level,
-            bold: true,
-            ..RunStyle::default()
-        },
+        BlockKind::Heading { level, .. } => RunStyle::default()
+            .with_heading_level(level)
+            .with_bold(true),
         _ => RunStyle::default(),
     };
 
-    let mut display_text = String::with_capacity(block_text.len());
-    let mut runs = Vec::new();
-    let mut citations = Vec::new();
-    let mut segments = Vec::new();
-
-    // Optionally hide ATX heading `# ` prefix or unordered list `- ` prefix when cursor is outside it.
-    let mut raw_pos = 0usize;
-    if let BlockKind::Heading { prefix_bytes, .. } = parsed.kind {
-        let cursor_on_prefix = cursor_in_block.is_some_and(|c| c <= prefix_bytes);
-        if cursor_on_prefix {
-            let d_start = display_text.len();
-            display_text.push_str(&block_text[..prefix_bytes]);
-            let d_end = display_text.len();
-            segments.push((0..prefix_bytes, d_start..d_end));
-            runs.push(StyledRun {
-                display_range: d_start..d_end,
-                style: RunStyle {
-                    syntax_marker: true,
-                    ..base_style
-                },
-                object: None,
-            });
-        } else {
-            segments.push((0..prefix_bytes, 0..0));
-        }
-        raw_pos = prefix_bytes;
-    } else if let BlockKind::ListItem { ordered: false, .. } = parsed.kind
-        && let Some(prefix_bytes) = list_marker_prefix_len(block_text)
-    {
-        let cursor_on_prefix = cursor_in_block.is_some_and(|c| c <= prefix_bytes);
-        if cursor_on_prefix {
-            let d_start = display_text.len();
-            display_text.push_str(&block_text[..prefix_bytes]);
-            let d_end = display_text.len();
-            segments.push((0..prefix_bytes, d_start..d_end));
-            runs.push(StyledRun {
-                display_range: d_start..d_end,
-                style: RunStyle {
-                    syntax_marker: true,
-                    ..base_style
-                },
-                object: None,
-            });
-        } else {
-            segments.push((0..prefix_bytes, 0..0));
-        }
-        raw_pos = prefix_bytes;
-    }
+    let mut proj = ProjectionBuilder::new(block_text);
+    let mut raw_pos = proj.project_block_prefix(&parsed.kind, cursor_in_block, base_style);
 
     for span in &parsed.inlines {
         if span.raw_range.start < raw_pos || span.raw_range.end > block_text.len() {
             continue;
         }
-        // Plain text gap before this inline span.
         if raw_pos < span.raw_range.start {
-            let slice = &block_text[raw_pos..span.raw_range.start];
-            let d_start = display_text.len();
-            display_text.push_str(slice);
-            let d_end = display_text.len();
-            segments.push((raw_pos..span.raw_range.start, d_start..d_end));
-            runs.push(StyledRun {
-                display_range: d_start..d_end,
-                style: base_style,
-                object: None,
-            });
+            proj.push_verbatim(raw_pos..span.raw_range.start, base_style);
         }
-
-        let cursor_inside =
-            cursor_in_block.is_some_and(|c| span.raw_range.start <= c && c <= span.raw_range.end);
-
-        let semantic_style = style_for_inline(&span.kind, base_style);
-        let marker_style = RunStyle {
-            syntax_marker: true,
-            ..base_style
-        };
-
-        if cursor_inside {
-            // Reveal raw Markdown syntax markers around the active span.
-            let d_span_start = display_text.len();
-            let prefix_r = span.raw_range.start..span.content_range.start;
-            let content_r = span.content_range.clone();
-            let suffix_r = span.content_range.end..span.raw_range.end;
-
-            push_verbatim(
-                block_text,
-                prefix_r,
-                marker_style,
-                &mut display_text,
-                &mut runs,
-                &mut segments,
-            );
-            push_verbatim(
-                block_text,
-                content_r,
-                semantic_style,
-                &mut display_text,
-                &mut runs,
-                &mut segments,
-            );
-            push_verbatim(
-                block_text,
-                suffix_r,
-                marker_style,
-                &mut display_text,
-                &mut runs,
-                &mut segments,
-            );
-            let d_span_end = display_text.len();
-            if let InlineKind::Citation { items } = &span.kind {
-                citations.push(ProjectedCitationSpan {
-                    display_range: d_span_start..d_span_end,
-                    keys: items.iter().map(|i| i.key.clone()).collect(),
-                });
-            }
-        } else {
-            match &span.kind {
-                InlineKind::Strong
-                | InlineKind::Emphasis
-                | InlineKind::StrongEmphasis
-                | InlineKind::Code
-                | InlineKind::Strikethrough
-                | InlineKind::Link { .. } => {
-                    let cur_d = display_text.len();
-                    if span.raw_range.start < span.content_range.start {
-                        segments
-                            .push((span.raw_range.start..span.content_range.start, cur_d..cur_d));
-                    }
-                    push_verbatim(
-                        block_text,
-                        span.content_range.clone(),
-                        semantic_style,
-                        &mut display_text,
-                        &mut runs,
-                        &mut segments,
-                    );
-                    let after_d = display_text.len();
-                    if span.content_range.end < span.raw_range.end {
-                        segments
-                            .push((span.content_range.end..span.raw_range.end, after_d..after_d));
-                    }
-                }
-                InlineKind::Citation { items } => {
-                    let resolved = resolve_citation(items).unwrap_or_else(|| {
-                        let keys: Vec<&str> = items.iter().map(|i| i.key.as_str()).collect();
-                        format!("({})", keys.join("; "))
-                    });
-                    let d_start = display_text.len();
-                    display_text.push_str(&resolved);
-                    let d_end = display_text.len();
-                    segments.push((span.raw_range.clone(), d_start..d_end));
-                    runs.push(StyledRun {
-                        display_range: d_start..d_end,
-                        style: semantic_style,
-                        object: None,
-                    });
-                    citations.push(ProjectedCitationSpan {
-                        display_range: d_start..d_end,
-                        keys: items.iter().map(|i| i.key.clone()).collect(),
-                    });
-                }
-                InlineKind::InlineMath { tex } => {
-                    let d_start = display_text.len();
-                    display_text.push('\u{FFFC}');
-                    let d_end = display_text.len();
-                    segments.push((span.raw_range.clone(), d_start..d_end));
-                    runs.push(StyledRun {
-                        display_range: d_start..d_end,
-                        style: base_style,
-                        object: Some(InlineObject::Math { tex: tex.clone() }),
-                    });
-                }
-                InlineKind::Image { alt, path } => {
-                    let d_start = display_text.len();
-                    display_text.push('\u{FFFC}');
-                    let d_end = display_text.len();
-                    segments.push((span.raw_range.clone(), d_start..d_end));
-                    runs.push(StyledRun {
-                        display_range: d_start..d_end,
-                        style: base_style,
-                        object: Some(InlineObject::Image {
-                            alt: alt.clone(),
-                            path: path.clone(),
-                        }),
-                    });
-                }
-                InlineKind::FootnoteRef { label } => {
-                    let d_start = display_text.len();
-                    display_text.push_str(label);
-                    let d_end = display_text.len();
-                    segments.push((span.raw_range.clone(), d_start..d_end));
-                    runs.push(StyledRun {
-                        display_range: d_start..d_end,
-                        style: semantic_style,
-                        object: None,
-                    });
-                }
-            }
-        }
-
+        proj.project_inline_span(span, cursor_in_block, base_style, &resolve_citation);
         raw_pos = span.raw_range.end;
     }
 
-    // Trailing plain text after last inline span.
     if raw_pos < block_text.len() {
-        push_verbatim(
-            block_text,
-            raw_pos..block_text.len(),
-            base_style,
-            &mut display_text,
-            &mut runs,
-            &mut segments,
-        );
+        proj.push_verbatim(raw_pos..block_text.len(), base_style);
     }
 
-    DisplayProjection {
-        display_text,
-        runs,
-        citations,
-        raw_len: block_text.len(),
-        segments,
-    }
+    proj.finish()
 }
 
 /// Projects one typed `BlockData` into cursor-contextual WYSIWYG inline display text,
@@ -606,11 +526,7 @@ where
         | BlockData::Image { .. }
         | BlockData::Table { .. } => {
             let raw = data.editable_text();
-            let style = RunStyle {
-                code: true,
-                ..RunStyle::default()
-            };
-            verbatim_projection(&raw, style)
+            verbatim_projection(&raw, RunStyle::default().with_code(true))
         }
         BlockData::BibliographyEntry { .. } => {
             let text = data.editable_text();
@@ -956,54 +872,189 @@ pub fn reconcile_bibliography(
     true
 }
 
-fn push_verbatim(
-    block_text: &str,
-    raw_range: Range<usize>,
-    style: RunStyle,
-    display_text: &mut String,
-    runs: &mut Vec<StyledRun>,
-    segments: &mut Vec<(Range<usize>, Range<usize>)>,
-) {
-    if raw_range.is_empty() {
-        return;
+struct ProjectionBuilder<'a> {
+    block_text: &'a str,
+    display_text: String,
+    runs: Vec<StyledRun>,
+    citations: Vec<ProjectedCitationSpan>,
+    segments: Vec<(Range<usize>, Range<usize>)>,
+}
+
+impl<'a> ProjectionBuilder<'a> {
+    fn new(block_text: &'a str) -> Self {
+        Self {
+            block_text,
+            display_text: String::with_capacity(block_text.len()),
+            runs: Vec::new(),
+            citations: Vec::new(),
+            segments: Vec::new(),
+        }
     }
-    let d_start = display_text.len();
-    display_text.push_str(&block_text[raw_range.clone()]);
-    let d_end = display_text.len();
-    segments.push((raw_range, d_start..d_end));
-    runs.push(StyledRun {
-        display_range: d_start..d_end,
-        style,
-        object: None,
-    });
+
+    fn push_verbatim(&mut self, raw_range: Range<usize>, style: RunStyle) {
+        if raw_range.is_empty() {
+            return;
+        }
+        let d_start = self.display_text.len();
+        self.display_text
+            .push_str(&self.block_text[raw_range.clone()]);
+        let d_end = self.display_text.len();
+        self.segments.push((raw_range, d_start..d_end));
+        self.runs.push(StyledRun {
+            display_range: d_start..d_end,
+            style,
+            object: None,
+        });
+    }
+
+    fn push_replacement(
+        &mut self,
+        raw_range: Range<usize>,
+        replacement: &str,
+        style: RunStyle,
+        object: Option<InlineObject>,
+    ) -> Range<usize> {
+        let d_start = self.display_text.len();
+        self.display_text.push_str(replacement);
+        let d_end = self.display_text.len();
+        self.segments.push((raw_range, d_start..d_end));
+        self.runs.push(StyledRun {
+            display_range: d_start..d_end,
+            style,
+            object,
+        });
+        d_start..d_end
+    }
+
+    fn project_block_prefix(
+        &mut self,
+        kind: &BlockKind,
+        cursor_in_block: Option<usize>,
+        base_style: RunStyle,
+    ) -> usize {
+        let prefix_bytes = match kind {
+            BlockKind::Heading { prefix_bytes, .. } => *prefix_bytes,
+            BlockKind::ListItem { ordered: false, .. } => {
+                let Some(len) = list_marker_prefix_len(self.block_text) else {
+                    return 0;
+                };
+                len
+            }
+            _ => return 0,
+        };
+
+        if cursor_in_block.is_some_and(|c| c <= prefix_bytes) {
+            self.push_verbatim(0..prefix_bytes, base_style.with_syntax_marker(true));
+        } else {
+            self.segments.push((0..prefix_bytes, 0..0));
+        }
+        prefix_bytes
+    }
+
+    fn project_inline_span(
+        &mut self,
+        span: &InlineSpan,
+        cursor_in_block: Option<usize>,
+        base_style: RunStyle,
+        resolve_citation: &dyn Fn(&[CitationToken]) -> Option<String>,
+    ) {
+        let cursor_inside =
+            cursor_in_block.is_some_and(|c| span.raw_range.start <= c && c <= span.raw_range.end);
+        let semantic_style = style_for_inline(&span.kind, base_style);
+        let marker_style = base_style.with_syntax_marker(true);
+
+        if cursor_inside {
+            let d_span_start = self.display_text.len();
+            self.push_verbatim(span.raw_range.start..span.content_range.start, marker_style);
+            self.push_verbatim(span.content_range.clone(), semantic_style);
+            self.push_verbatim(span.content_range.end..span.raw_range.end, marker_style);
+            let d_span_end = self.display_text.len();
+            if let InlineKind::Citation { items } = &span.kind {
+                self.citations.push(ProjectedCitationSpan {
+                    display_range: d_span_start..d_span_end,
+                    keys: items.iter().map(|i| i.key.clone()).collect(),
+                });
+            }
+            return;
+        }
+
+        match &span.kind {
+            InlineKind::Strong
+            | InlineKind::Emphasis
+            | InlineKind::StrongEmphasis
+            | InlineKind::Code
+            | InlineKind::Strikethrough
+            | InlineKind::Link { .. } => {
+                let cur_d = self.display_text.len();
+                if span.raw_range.start < span.content_range.start {
+                    self.segments
+                        .push((span.raw_range.start..span.content_range.start, cur_d..cur_d));
+                }
+                self.push_verbatim(span.content_range.clone(), semantic_style);
+                let after_d = self.display_text.len();
+                if span.content_range.end < span.raw_range.end {
+                    self.segments
+                        .push((span.content_range.end..span.raw_range.end, after_d..after_d));
+                }
+            }
+            InlineKind::Citation { items } => {
+                let resolved = resolve_citation(items).unwrap_or_else(|| {
+                    let keys: Vec<&str> = items.iter().map(|i| i.key.as_str()).collect();
+                    format!("({})", keys.join("; "))
+                });
+                let range =
+                    self.push_replacement(span.raw_range.clone(), &resolved, semantic_style, None);
+                self.citations.push(ProjectedCitationSpan {
+                    display_range: range,
+                    keys: items.iter().map(|i| i.key.clone()).collect(),
+                });
+            }
+            InlineKind::InlineMath { tex } => {
+                self.push_replacement(
+                    span.raw_range.clone(),
+                    "\u{FFFC}",
+                    base_style,
+                    Some(InlineObject::Math { tex: tex.clone() }),
+                );
+            }
+            InlineKind::Image { alt, path } => {
+                self.push_replacement(
+                    span.raw_range.clone(),
+                    "\u{FFFC}",
+                    base_style,
+                    Some(InlineObject::Image {
+                        alt: alt.clone(),
+                        path: path.clone(),
+                    }),
+                );
+            }
+            InlineKind::FootnoteRef { label } => {
+                self.push_replacement(span.raw_range.clone(), label, semantic_style, None);
+            }
+        }
+    }
+
+    fn finish(self) -> DisplayProjection {
+        DisplayProjection {
+            display_text: self.display_text,
+            runs: self.runs,
+            citations: self.citations,
+            raw_len: self.block_text.len(),
+            segments: self.segments,
+        }
+    }
 }
 
 fn style_for_inline(kind: &InlineKind, base: RunStyle) -> RunStyle {
     match kind {
-        InlineKind::Strong => RunStyle { bold: true, ..base },
-        InlineKind::Emphasis => RunStyle {
-            italic: true,
-            ..base
-        },
-        InlineKind::StrongEmphasis => RunStyle {
-            bold: true,
-            italic: true,
-            ..base
-        },
-        InlineKind::Code => RunStyle { code: true, ..base },
-        InlineKind::Strikethrough => RunStyle {
-            strikethrough: true,
-            ..base
-        },
-        InlineKind::Link { .. } => RunStyle { link: true, ..base },
-        InlineKind::Citation { .. } => RunStyle {
-            citation: true,
-            ..base
-        },
-        InlineKind::FootnoteRef { .. } => RunStyle {
-            footnote_ref: true,
-            ..base
-        },
+        InlineKind::Strong => base.with_bold(true),
+        InlineKind::Emphasis => base.with_italic(true),
+        InlineKind::StrongEmphasis => base.with_bold(true).with_italic(true),
+        InlineKind::Code => base.with_code(true),
+        InlineKind::Strikethrough => base.with_strikethrough(true),
+        InlineKind::Link { .. } => base.with_link(true),
+        InlineKind::Citation { .. } => base.with_citation(true),
+        InlineKind::FootnoteRef { .. } => base.with_footnote_ref(true),
         InlineKind::InlineMath { .. } | InlineKind::Image { .. } => base,
     }
 }
@@ -1183,256 +1234,4 @@ fn try_parse_list_item(block_text: &str) -> Option<(bool, String, usize)> {
         return Some((true, rest[..=digits].to_owned(), leading + digits + 2));
     }
     None
-}
-
-/// Single-pass linear inline Markdown scanner supporting code spans, inline LaTeX math,
-/// images, Pandoc citations, footnote references, links, bold, italic, and strikethrough.
-pub fn parse_inlines(text: &str, start_offset: usize) -> Vec<InlineSpan> {
-    let bytes = text.as_bytes();
-    let len = bytes.len();
-    let mut i = start_offset.min(len);
-    let mut spans = Vec::new();
-
-    while i < len {
-        match bytes[i] {
-            b'\\' => {
-                // Skip escaped character.
-                i += 1;
-                if i < len {
-                    i += text[i..].chars().next().map_or(1, char::len_utf8);
-                }
-            }
-            b'`' => {
-                let tick_count = bytes[i..].iter().take_while(|&&b| b == b'`').count();
-                let content_start = i + tick_count;
-                if let Some(close_rel) = find_closing_ticks(bytes, content_start, tick_count) {
-                    let content_end = content_start + close_rel;
-                    let raw_end = content_end + tick_count;
-                    spans.push(InlineSpan {
-                        raw_range: i..raw_end,
-                        content_range: content_start..content_end,
-                        kind: InlineKind::Code,
-                    });
-                    i = raw_end;
-                    continue;
-                }
-                i += tick_count;
-            }
-            b'$' if bytes.get(i + 1) != Some(&b'$') => {
-                let content_start = i + 1;
-                if content_start < len
-                    && !bytes[content_start].is_ascii_whitespace()
-                    && let Some(rel) = find_closing_dollar(bytes, content_start)
-                    && rel > 0
-                {
-                    let content_end = content_start + rel;
-                    let tex = text[content_start..content_end].to_owned();
-                    let raw_end = content_end + 1;
-                    spans.push(InlineSpan {
-                        raw_range: i..raw_end,
-                        content_range: content_start..content_end,
-                        kind: InlineKind::InlineMath { tex },
-                    });
-                    i = raw_end;
-                    continue;
-                }
-                i += 1;
-            }
-            b'!' if bytes.get(i + 1) == Some(&b'[') => {
-                if let Some((alt_range, url_range, raw_end)) = parse_bracket_paren(text, i + 1) {
-                    let alt = text[alt_range.clone()].to_owned();
-                    let path = text[url_range].to_owned();
-                    spans.push(InlineSpan {
-                        raw_range: i..raw_end,
-                        content_range: alt_range,
-                        kind: InlineKind::Image { alt, path },
-                    });
-                    i = raw_end;
-                    continue;
-                }
-                i += 1;
-            }
-            b'[' => {
-                // Pandoc citation: `[@key]` / `[@key, p. 42; @b]`
-                if bytes.get(i + 1) == Some(&b'@')
-                    && let Some(close_rel) = text[i + 1..].find(']')
-                {
-                    let content_start = i + 1;
-                    let content_end = content_start + close_rel;
-                    let raw_end = content_end + 1;
-                    if let Some(items) = parse_citation_items(&text[content_start..content_end]) {
-                        spans.push(InlineSpan {
-                            raw_range: i..raw_end,
-                            content_range: content_start..content_end,
-                            kind: InlineKind::Citation { items },
-                        });
-                        i = raw_end;
-                        continue;
-                    }
-                }
-                // Footnote reference: `[^label]` (not followed by `:`)
-                if bytes.get(i + 1) == Some(&b'^')
-                    && let Some(close_rel) = text[i + 2..].find(']')
-                {
-                    let content_start = i + 2;
-                    let content_end = content_start + close_rel;
-                    let raw_end = content_end + 1;
-                    if bytes.get(raw_end) != Some(&b':')
-                        && content_start < content_end
-                        && !text[content_start..content_end].contains(char::is_whitespace)
-                    {
-                        spans.push(InlineSpan {
-                            raw_range: i..raw_end,
-                            content_range: content_start..content_end,
-                            kind: InlineKind::FootnoteRef {
-                                label: text[content_start..content_end].to_owned(),
-                            },
-                        });
-                        i = raw_end;
-                        continue;
-                    }
-                }
-                // Standard Markdown link: `[label](url)`
-                if let Some((label_range, url_range, raw_end)) = parse_bracket_paren(text, i) {
-                    spans.push(InlineSpan {
-                        raw_range: i..raw_end,
-                        content_range: label_range,
-                        kind: InlineKind::Link {
-                            url: text[url_range].to_owned(),
-                        },
-                    });
-                    i = raw_end;
-                    continue;
-                }
-                i += 1;
-            }
-            b'~' if bytes.get(i + 1) == Some(&b'~') => {
-                if let Some(rel) = text[i + 2..].find("~~")
-                    && rel > 0
-                {
-                    let content_start = i + 2;
-                    let content_end = content_start + rel;
-                    spans.push(InlineSpan {
-                        raw_range: i..(content_end + 2),
-                        content_range: content_start..content_end,
-                        kind: InlineKind::Strikethrough,
-                    });
-                    i = content_end + 2;
-                    continue;
-                }
-                i += 2;
-            }
-            b'*' | b'_' => {
-                let delim = bytes[i];
-                let run_len = bytes[i..]
-                    .iter()
-                    .take_while(|&&b| b == delim)
-                    .count()
-                    .min(3);
-                let marker = std::str::from_utf8(&bytes[i..i + run_len]).unwrap_or("");
-                let content_start = i + run_len;
-                if content_start < len
-                    && !bytes[content_start].is_ascii_whitespace()
-                    && let Some(rel) = text[content_start..].find(marker)
-                    && rel > 0
-                    && !bytes[content_start + rel - 1].is_ascii_whitespace()
-                {
-                    let content_end = content_start + rel;
-                    let raw_end = content_end + run_len;
-                    let kind = match run_len {
-                        3 => InlineKind::StrongEmphasis,
-                        2 => InlineKind::Strong,
-                        _ => InlineKind::Emphasis,
-                    };
-                    spans.push(InlineSpan {
-                        raw_range: i..raw_end,
-                        content_range: content_start..content_end,
-                        kind,
-                    });
-                    i = raw_end;
-                    continue;
-                }
-                i += run_len;
-            }
-            _ => {
-                i += text[i..].chars().next().map_or(1, char::len_utf8);
-            }
-        }
-    }
-
-    spans
-}
-
-fn find_closing_ticks(bytes: &[u8], start: usize, count: usize) -> Option<usize> {
-    let mut j = start;
-    while j < bytes.len() {
-        if bytes[j] == b'`' {
-            let run = bytes[j..].iter().take_while(|&&b| b == b'`').count();
-            if run == count {
-                return Some(j - start);
-            }
-            j += run;
-        } else {
-            j += 1;
-        }
-    }
-    None
-}
-
-fn find_closing_dollar(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut j = start;
-    while j < bytes.len() {
-        if bytes[j] == b'\\' {
-            j += 2;
-            continue;
-        }
-        if bytes[j] == b'\n' {
-            return None;
-        }
-        if bytes[j] == b'$' && !bytes[j - 1].is_ascii_whitespace() {
-            return Some(j - start);
-        }
-        j += 1;
-    }
-    None
-}
-
-fn parse_bracket_paren(
-    text: &str,
-    open_bracket: usize,
-) -> Option<(Range<usize>, Range<usize>, usize)> {
-    let close_bracket = open_bracket + 1 + text[open_bracket + 1..].find(']')?;
-    if text.as_bytes().get(close_bracket + 1) != Some(&b'(') {
-        return None;
-    }
-    let url_start = close_bracket + 2;
-    let url_end = url_start + text[url_start..].find(')')?;
-    Some((
-        (open_bracket + 1)..close_bracket,
-        url_start..url_end,
-        url_end + 1,
-    ))
-}
-
-fn parse_citation_items(inner: &str) -> Option<Vec<CitationToken>> {
-    let mut items = Vec::new();
-    for part in inner.split(';') {
-        let p = part.trim();
-        let after_at = p.strip_prefix('@')?;
-        let (key_part, locator) = match after_at.split_once(',') {
-            Some((k, loc)) => {
-                let loc = loc.trim();
-                (k.trim(), (!loc.is_empty()).then(|| loc.to_owned()))
-            }
-            None => (after_at.trim(), None),
-        };
-        if key_part.is_empty() || key_part.contains(char::is_whitespace) {
-            return None;
-        }
-        items.push(CitationToken {
-            key: key_part.to_owned(),
-            locator,
-        });
-    }
-    if items.is_empty() { None } else { Some(items) }
 }

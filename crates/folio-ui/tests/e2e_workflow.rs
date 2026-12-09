@@ -3,9 +3,8 @@
 
 use folio_cite::{
     BibliographyPlacement, BookmarkCitation, CitationKind, CitationSearchIndex, CitationStore,
-    CitationStyle, RawFirefoxBookmark, SourceKind, export_bibtex, export_csl_json,
-    export_hayagriva_yaml, export_html, export_markdown, format_document_citations,
-    read_firefox_bookmarks_wal_safe,
+    CitationStyle, SourceKind, export_bibtex, export_csl_json, export_hayagriva_yaml, export_html,
+    export_markdown, format_document_citations, read_firefox_bookmarks_wal_safe,
 };
 use folio_core::{
     BibliographyEntrySpec, BlockType, DocPos, DocumentBuffer, EditorCommand, EditorSession,
@@ -15,8 +14,8 @@ use folio_typo::{
     FontLibrary, GlyphAtlas, MathLayoutEngine, ParagraphLayoutEngine, RasterMode, TypographyConfig,
 };
 use folio_ui::{
-    DocId, DocumentFrameParams, DropZone, FocusDimmingMode, PaperTheme, SplitAxis, UiBlockCache,
-    WorkspaceLayout, build_document_frame,
+    DocId, DocumentFrameParams, DropZone, FocusDimmingMode, FrameRenderResources, PaperTheme,
+    SplitAxis, UiBlockCache, WorkspaceLayout, build_document_frame,
 };
 use rusqlite::Connection;
 use std::collections::{BTreeSet, HashMap};
@@ -61,6 +60,32 @@ fn generate_200k_word_markdown() -> String {
         doc.push_str("\n\n");
     }
     doc
+}
+
+fn e2e_frame_params(
+    viewport_width: f32,
+    viewport_height: f32,
+    scroll_y: f64,
+) -> DocumentFrameParams {
+    DocumentFrameParams {
+        viewport_width,
+        viewport_height,
+        scroll_y,
+        scale_factor: 1.0,
+        theme: PaperTheme::PaperLight,
+        typo: TypographyConfig::default(),
+        raster_mode: RasterMode::Grayscale,
+        focus_dimming: FocusDimmingMode::Off,
+        typewriter_scroll: false,
+        ime_preedit: None,
+        show_caret: true,
+        drop_indicator_y: None,
+        dragging_block: None,
+        selected_blocks: BTreeSet::new(),
+        image_dimensions: HashMap::new(),
+        labels_epoch: 0,
+        spell: folio_ui::SpellFrameParams::default(),
+    }
 }
 
 #[test]
@@ -191,33 +216,17 @@ fn end_to_end_firefox_wal_to_citation_autocomplete_csl_render_and_exports() {
     let mut layout = ParagraphLayoutEngine::new(fonts);
     let mut atlas = GlyphAtlas::new(1024, 1024);
     let session = EditorSession::new();
-    let params = DocumentFrameParams {
-        viewport_width: 1100.0,
-        viewport_height: 800.0,
-        scroll_y: 0.0,
-        scale_factor: 1.0,
-        theme: PaperTheme::PaperLight,
-        typo: TypographyConfig::default(),
-        raster_mode: RasterMode::Grayscale,
-        focus_dimming: FocusDimmingMode::Off,
-        typewriter_scroll: false,
-        ime_preedit: None,
-        show_caret: true,
-        drop_indicator_y: None,
-        dragging_block: None,
-        selected_blocks: BTreeSet::new(),
-        image_dimensions: HashMap::new(),
-        labels_epoch: 0,
-        spell: folio_ui::SpellFrameParams::default(),
-    };
+    let params = e2e_frame_params(1100.0, 800.0, 0.0);
     let cache = UiBlockCache::new();
     let frame = build_document_frame(
         &mut doc,
         &session,
-        &mut layout,
-        math.as_ref(),
-        &mut atlas,
-        &cache,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: math.as_ref(),
+            atlas: &mut atlas,
+            block_cache: &cache,
+        },
         &params,
         |_| Some("¹".into()),
     );
@@ -387,6 +396,68 @@ fn seeded_invariant_soak_over_document_emacs_undo_kill_ring_and_workspace_tabs()
     }
 }
 
+fn build_50k_bookmark_index() -> CitationSearchIndex {
+    let entries: Vec<BookmarkCitation> = (0..50_000usize)
+        .map(|i| BookmarkCitation {
+            id: i as i64,
+            cite_key: format!("ref-{i}"),
+            title: if i == 42_123 {
+                "Knuth-Plass Digital Typography Archive".into()
+            } else {
+                format!("Research Note {i} on Distributed Systems")
+            },
+            url: format!("https://archive.example.org/papers/{i}"),
+            folder: "Reading".into(),
+            firefox_tags: Vec::new(),
+            authors: Vec::new(),
+            date: None,
+            publisher: None,
+            doi: None,
+            entry_type: CitationKind::Webpage,
+            container_title: None,
+            volume: None,
+            issue: None,
+            pages: None,
+            accessed_at: "2026-12-08".into(),
+            enriched: false,
+            used_in_docs: Vec::new(),
+            is_bookmark: true,
+            visit_count: 0,
+            last_visit_secs: 0,
+            frecency: 100,
+            source: SourceKind::Bookmark,
+        })
+        .collect();
+    CitationSearchIndex::build(entries)
+}
+
+fn benchmark_200k_word_citations(doc: &mut DocumentBuffer) -> (f64, f64) {
+    let total_blocks = doc.block_count();
+    let mut specs = Vec::with_capacity(50);
+    for i in 0..50usize {
+        let b = ((i + 1) * (total_blocks / 55)).min(total_blocks - 1);
+        let len = doc.block_text_len(b);
+        let key = format!("ref_{i}");
+        doc.insert_text(DocPos::new(b, len), &format!(" [@{key}]"));
+        specs.push(BibliographyEntrySpec {
+            cite_key: key,
+            formatted_markdown: format!("Author {i}. *Work {i}*. 2024."),
+        });
+    }
+    let t_cite = Instant::now();
+    for _ in 0..100 {
+        let occs = extract_document_citations(doc);
+        assert_eq!(occs.len(), 50);
+    }
+    let avg_cite_extract_us = (t_cite.elapsed().as_secs_f64() * 1_000_000.0) / 100.0;
+
+    let t_reconcile = Instant::now();
+    assert!(reconcile_bibliography(doc, "Works Cited", &specs));
+    let reconcile_us = t_reconcile.elapsed().as_secs_f64() * 1_000_000.0;
+    assert_eq!(doc.bibliography_entry_count(), 50);
+    (avg_cite_extract_us, reconcile_us)
+}
+
 #[test]
 fn verifies_200k_word_open_edit_resize_and_50k_bookmark_search_budgets() {
     let text = generate_200k_word_markdown();
@@ -415,35 +486,19 @@ fn verifies_200k_word_open_edit_resize_and_50k_bookmark_search_budgets() {
     let mut session = EditorSession::new();
     session.cursor = DocPos::new(mid_block, 12);
 
-    let mut params = DocumentFrameParams {
-        viewport_width: 1280.0,
-        viewport_height: 820.0,
-        scroll_y: mid_y,
-        scale_factor: 1.0,
-        theme: PaperTheme::PaperLight,
-        typo: TypographyConfig::default(),
-        raster_mode: RasterMode::Grayscale,
-        focus_dimming: FocusDimmingMode::Off,
-        typewriter_scroll: false,
-        ime_preedit: None,
-        show_caret: true,
-        drop_indicator_y: None,
-        dragging_block: None,
-        selected_blocks: BTreeSet::new(),
-        image_dimensions: HashMap::new(),
-        labels_epoch: 0,
-        spell: folio_ui::SpellFrameParams::default(),
-    };
+    let mut params = e2e_frame_params(1280.0, 820.0, mid_y);
 
     let cache = UiBlockCache::new();
     // Warm the glyph atlas once (standard startup frame), then measure steady-state edits, scroll & resize.
     let _ = build_document_frame(
         &mut doc,
         &session,
-        &mut layout,
-        math.as_ref(),
-        &mut atlas,
-        &cache,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: math.as_ref(),
+            atlas: &mut atlas,
+            block_cache: &cache,
+        },
         &params,
         |_| None,
     );
@@ -455,10 +510,12 @@ fn verifies_200k_word_open_edit_resize_and_50k_bookmark_search_budgets() {
         let _ = build_document_frame(
             &mut doc,
             &session,
-            &mut layout,
-            math.as_ref(),
-            &mut atlas,
-            &cache,
+            FrameRenderResources {
+                layout_engine: &mut layout,
+                math_engine: math.as_ref(),
+                atlas: &mut atlas,
+                block_cache: &cache,
+            },
             &params,
             |_| None,
         );
@@ -472,10 +529,12 @@ fn verifies_200k_word_open_edit_resize_and_50k_bookmark_search_budgets() {
         let _ = build_document_frame(
             &mut doc,
             &session,
-            &mut layout,
-            math.as_ref(),
-            &mut atlas,
-            &cache,
+            FrameRenderResources {
+                layout_engine: &mut layout,
+                math_engine: math.as_ref(),
+                atlas: &mut atlas,
+                block_cache: &cache,
+            },
             &params,
             |_| None,
         );
@@ -490,10 +549,12 @@ fn verifies_200k_word_open_edit_resize_and_50k_bookmark_search_budgets() {
     let resized = build_document_frame(
         &mut doc,
         &session,
-        &mut layout,
-        math.as_ref(),
-        &mut atlas,
-        &cache,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: math.as_ref(),
+            atlas: &mut atlas,
+            block_cache: &cache,
+        },
         &params,
         |_| None,
     );
@@ -502,50 +563,7 @@ fn verifies_200k_word_open_edit_resize_and_50k_bookmark_search_budgets() {
     cache.check_invariants();
 
     // 5. 50,000-bookmark fuzzy search.
-    let mut raw = Vec::with_capacity(50_000);
-    for i in 0..50_000usize {
-        raw.push(RawFirefoxBookmark {
-            title: if i == 42_123 {
-                "Knuth-Plass Digital Typography Archive".into()
-            } else {
-                format!("Research Note {i} on Distributed Systems")
-            },
-            url: format!("https://archive.example.org/papers/{i}"),
-            folder: "Reading".into(),
-            tags: Vec::new(),
-            date_added_secs: 1_700_000_000,
-        });
-    }
-    let entries: Vec<BookmarkCitation> = raw
-        .into_iter()
-        .enumerate()
-        .map(|(i, r)| BookmarkCitation {
-            id: i as i64,
-            cite_key: format!("ref-{i}"),
-            title: r.title,
-            url: r.url,
-            folder: r.folder,
-            firefox_tags: r.tags,
-            authors: Vec::new(),
-            date: None,
-            publisher: None,
-            doi: None,
-            entry_type: CitationKind::Webpage,
-            container_title: None,
-            volume: None,
-            issue: None,
-            pages: None,
-            accessed_at: "2026-12-08".into(),
-            enriched: false,
-            used_in_docs: Vec::new(),
-            is_bookmark: true,
-            visit_count: 0,
-            last_visit_secs: 0,
-            frecency: 100,
-            source: SourceKind::Bookmark,
-        })
-        .collect();
-    let index = CitationSearchIndex::build(entries);
+    let index = build_50k_bookmark_index();
     let t_search = Instant::now();
     let hits = index.search("knuth typography", 10);
     let search_ms = t_search.elapsed().as_secs_f64() * 1000.0;
@@ -553,29 +571,7 @@ fn verifies_200k_word_open_edit_resize_and_50k_bookmark_search_budgets() {
 
     // 6. Verify O(C log B) SumTree citation extraction + O(E log B) bibliography reconciliation
     // on a 200,000-word manuscript with 50 scattered citations (zero full-prose scan).
-    let total_blocks = doc.block_count();
-    let mut specs = Vec::with_capacity(50);
-    for i in 0..50usize {
-        let b = ((i + 1) * (total_blocks / 55)).min(total_blocks - 1);
-        let len = doc.block_text_len(b);
-        let key = format!("ref_{i}");
-        doc.insert_text(DocPos::new(b, len), &format!(" [@{key}]"));
-        specs.push(BibliographyEntrySpec {
-            cite_key: key.clone(),
-            formatted_markdown: format!("Author {i}. *Work {i}*. 2024."),
-        });
-    }
-    let t_cite = Instant::now();
-    for _ in 0..100 {
-        let occs = extract_document_citations(&doc);
-        assert_eq!(occs.len(), 50);
-    }
-    let avg_cite_extract_us = (t_cite.elapsed().as_secs_f64() * 1_000_000.0) / 100.0;
-
-    let t_reconcile = Instant::now();
-    assert!(reconcile_bibliography(&mut doc, "Works Cited", &specs));
-    let reconcile_us = t_reconcile.elapsed().as_secs_f64() * 1_000_000.0;
-    assert_eq!(doc.bibliography_entry_count(), 50);
+    let (avg_cite_extract_us, reconcile_us) = benchmark_200k_word_citations(&mut doc);
 
     eprintln!(
         "[200k-word perf] open={open_ms:.2}ms avg_keystroke_frame={avg_keystroke_frame_ms:.2}ms avg_cached_scroll={avg_cached_scroll_ms:.3}ms resize={resize_ms:.2}ms search_50k={search_ms:.2}ms cite_extract_50={avg_cite_extract_us:.1}us reconcile_50={reconcile_us:.1}us"

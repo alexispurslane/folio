@@ -543,12 +543,13 @@ pub fn parse_html_metadata(_url: &str, html: &str) -> MetadataUpdate {
     let all_of = |keys: &[&str]| -> Vec<String> {
         let mut out = Vec::new();
         for &k in keys {
-            for (name, val) in &metas {
-                if name.eq_ignore_ascii_case(k) {
-                    let clean = decode_html_entities(val.trim());
-                    if !clean.is_empty() && !out.contains(&clean) {
-                        out.push(clean);
-                    }
+            for (_, val) in metas
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case(k))
+            {
+                let clean = decode_html_entities(val.trim());
+                if !clean.is_empty() && !out.contains(&clean) {
+                    out.push(clean);
                 }
             }
             if !out.is_empty() {

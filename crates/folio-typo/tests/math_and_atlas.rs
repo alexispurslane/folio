@@ -1,4 +1,4 @@
-use folio_typo::{FontLibrary, GlyphAtlas, GlyphKey, MathLayoutEngine, RasterMode};
+use folio_typo::{FontLibrary, GlyphAtlas, GlyphKey, GlyphRequest, MathLayoutEngine, RasterMode};
 use skrifa::{FontRef, MetadataProvider};
 use std::time::Instant;
 
@@ -64,8 +64,15 @@ fn glyph_atlas_rasterizes_quarter_pixel_bins_in_grayscale_and_lcd_subpixel_modes
     atlas.check_invariants();
 
     // Rasterize 'R' at subpixel phase 0.0 and 0.50 -> distinct atlas entries & dirty regions.
-    let (k0, x0) = GlyphKey::from_position(&face.data, 0, gid, 20.0, 10.0, RasterMode::Grayscale);
-    let (k2, x2) = GlyphKey::from_position(&face.data, 0, gid, 20.0, 10.55, RasterMode::Grayscale);
+    let req_20 = GlyphRequest {
+        font_data: &face.data,
+        font_index: 0,
+        glyph_id: gid,
+        font_size: 20.0,
+        normalized_coords: &[],
+    };
+    let (k0, x0) = GlyphKey::from_position(req_20, 10.0, RasterMode::Grayscale);
+    let (k2, x2) = GlyphKey::from_position(req_20, 10.55, RasterMode::Grayscale);
     assert_eq!(x0, 10.0);
     assert_eq!(x2, 10.0);
     assert_eq!(k0.subpixel_x_bin, 0);
@@ -90,8 +97,14 @@ fn glyph_atlas_rasterizes_quarter_pixel_bins_in_grayscale_and_lcd_subpixel_modes
     assert!(atlas.take_dirty_regions().is_empty());
 
     // Rasterize LCD subpixel mode -> produces non-zero RGB subpixel coverage.
-    let (k_lcd, _) =
-        GlyphKey::from_position(&face.data, 0, gid, 16.0, 4.25, RasterMode::LcdSubpixel);
+    let req_16 = GlyphRequest {
+        font_data: &face.data,
+        font_index: 0,
+        glyph_id: gid,
+        font_size: 16.0,
+        normalized_coords: &[],
+    };
+    let (k_lcd, _) = GlyphKey::from_position(req_16, 4.25, RasterMode::LcdSubpixel);
     let g_lcd = atlas
         .get_or_rasterize(&face.data, k_lcd)
         .expect("rasterize LCD");
@@ -127,8 +140,17 @@ fn glyph_baseline_placement_keeps_periods_on_baseline_hyphens_centered_and_desce
 
     let raster = |atlas: &mut GlyphAtlas, ch: char| {
         let gid = font_ref.charmap().map(ch).expect("mapped").to_u32();
-        let (key, _) =
-            GlyphKey::from_position(&quattro.data, 0, gid, 24.0, 0.0, RasterMode::Grayscale);
+        let (key, _) = GlyphKey::from_position(
+            GlyphRequest {
+                font_data: &quattro.data,
+                font_index: 0,
+                glyph_id: gid,
+                font_size: 24.0,
+                normalized_coords: &[],
+            },
+            0.0,
+            RasterMode::Grayscale,
+        );
         atlas
             .get_or_rasterize(&quattro.data, key)
             .expect("rasterized")
@@ -201,29 +223,25 @@ fn variable_font_bold_renders_heavier_ink_coverage_than_regular() {
         let mut total = 0u64;
         for line in &laid.lines {
             for g in &line.glyphs {
-                let (key, _) = GlyphKey::from_position_with_coords(
-                    &g.font_data,
-                    g.font_index,
-                    g.glyph_id,
-                    g.font_size,
+                let (key, _) = GlyphKey::from_position(
+                    GlyphRequest {
+                        font_data: &g.font_data,
+                        font_index: g.font_index,
+                        glyph_id: g.glyph_id,
+                        font_size: g.font_size,
+                        normalized_coords: g.normalized_coords.as_slice(),
+                    },
                     0.0,
                     RasterMode::Grayscale,
-                    g.normalized_coords.as_slice(),
                 );
-                if let Some(ag) = atlas.get_or_rasterize_with_coords(
+                let Some(ag) = atlas.get_or_rasterize_with_coords(
                     &g.font_data,
                     key,
                     g.normalized_coords.as_slice(),
-                ) {
-                    let (aw, _) = atlas.dimensions();
-                    let px = atlas.pixels();
-                    for dy in 0..ag.height {
-                        for dx in 0..ag.width {
-                            let idx = (((ag.atlas_y + dy) * aw + (ag.atlas_x + dx)) * 4) as usize;
-                            total += u64::from(px[idx]);
-                        }
-                    }
-                }
+                ) else {
+                    continue;
+                };
+                total += sum_glyph_ink(atlas, ag);
             }
         }
         total
@@ -235,4 +253,17 @@ fn variable_font_bold_renders_heavier_ink_coverage_than_regular() {
         bold_ink > (regular_ink as f64 * 1.25) as u64,
         "expected variable font Bold ({bold_ink}) to have >25% more ink than Regular ({regular_ink})"
     );
+}
+
+fn sum_glyph_ink(atlas: &GlyphAtlas, ag: folio_typo::AtlasGlyph) -> u64 {
+    let (aw, _) = atlas.dimensions();
+    let px = atlas.pixels();
+    let mut total = 0u64;
+    for dy in 0..ag.height {
+        for dx in 0..ag.width {
+            let idx = (((ag.atlas_y + dy) * aw + (ag.atlas_x + dx)) * 4) as usize;
+            total += u64::from(px[idx]);
+        }
+    }
+    total
 }

@@ -1,0 +1,763 @@
+//! Custom Iced `Widget` hosting the direct `wgpu` `DocumentPrimitive`.
+//!
+//! Handles click-drag selection (char, double-click word, triple-click block, Shift+click),
+//! visual wrapped-line vertical navigation, hover block tracking for the Notion-style left
+//! drag gripper & bottom `+` inserter, right-click context menus, external OS clipboard sync,
+//! auto-scroll, and IME input on the hot path without rebuilding Iced's view tree per keystroke.
+
+mod geometry;
+mod input;
+
+use crate::render_list::{
+    DocumentFrameParams, FocusDimmingMode, FrameRenderResources, SpellFrameParams, UiBlockCache,
+    VisibleBlockRect, VisibleCitationRect, VisibleImageRect, build_document_frame,
+};
+use crate::theme::PaperTheme;
+use crate::wgpu_doc::{DocumentPrimitive, SharedGlyphAtlas};
+use arc_swap::ArcSwap;
+use folio_core::{
+    CitationTrigger, DocPos, DocumentBuffer, DocumentSnapshot, EditorCommand, EditorSession,
+    KeyPrefix, KeymapDispatcher, KeymapMode, resolve_citation_label,
+};
+use folio_spell::{
+    ActiveWordGhost, CheckContext, SharedSpellCache, SpellDictionary, SpellJob, SpellWorker,
+    WordGhostInput, predict_word_ghost, word_ending_at,
+};
+use folio_typo::{MathLayoutEngine, ParagraphLayoutEngine, RasterMode, Rect, TypographyConfig};
+use iced::advanced::layout::{self, Layout};
+use iced::advanced::renderer;
+use iced::advanced::widget::tree::{self, Tree};
+use iced::advanced::{Clipboard, Shell, Widget};
+use iced::keyboard;
+use iced::mouse;
+use iced::{Element, Event, Length, Rectangle, Size};
+use iced_wgpu::primitive::Renderer as PrimitiveRenderer;
+use input::UpdateContext;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ops::Range;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+/// Cross-boundary events emitted from `DocumentWidget` up to the Iced shell ONLY when
+/// app chrome (hover block change, right-click menu, autocomplete, drawers, splits, stats)
+/// needs updating.
+#[derive(Debug, Clone)]
+pub enum DocumentSignal {
+    Focused {
+        pane_id: u64,
+    },
+    Unfocused {
+        pane_id: u64,
+    },
+    HoverChanged {
+        pane_id: u64,
+        hovered: Option<VisibleBlockRect>,
+    },
+    CitationHoverChanged {
+        pane_id: u64,
+        hovered: Option<VisibleCitationRect>,
+    },
+    BlockDragMoved {
+        pane_id: u64,
+        window_y: f32,
+    },
+    BlockDragReleased {
+        pane_id: u64,
+    },
+    BlockSelectionMenuRequested {
+        pane_id: u64,
+        anchor_block: usize,
+    },
+    BlockSelectionCleared {
+        pane_id: u64,
+    },
+    ViewportChanged {
+        pane_id: u64,
+    },
+    ContextMenuRequested {
+        pane_id: u64,
+        pane_local_x: f32,
+        pane_local_y: f32,
+        has_selection: bool,
+        click_pos: DocPos,
+    },
+    StepSpellingIssue {
+        pane_id: u64,
+        forward: bool,
+    },
+    ClearSpellFocus {
+        pane_id: u64,
+    },
+    AppCommand {
+        pane_id: u64,
+        command: EditorCommand,
+    },
+    CitationTriggerChanged {
+        pane_id: u64,
+        trigger: Option<CitationTrigger>,
+        caret_rect: Rect,
+    },
+    AcceptCitationAutocomplete {
+        pane_id: u64,
+    },
+    CloseAutocomplete {
+        pane_id: u64,
+    },
+    AutocompleteMove {
+        pane_id: u64,
+        delta: isize,
+    },
+    DocumentMutated {
+        pane_id: u64,
+        doc_id: u64,
+        version: u64,
+        word_count: usize,
+        block_count: usize,
+    },
+    StatusChanged {
+        pane_id: u64,
+        prefix: Option<KeyPrefix>,
+        isearch_query: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum SelectionDragMode {
+    Char(DocPos),
+    Word { block: usize, anchor: Range<usize> },
+    Block { anchor_block: usize },
+}
+
+/// Shared mutable document & per-tab editor state manipulated directly by `DocumentWidget`
+/// on the hot typing and pointer path.
+pub struct LiveTabModel {
+    pub doc_id: u64,
+    pub doc: Arc<Mutex<DocumentBuffer>>,
+    pub session: EditorSession,
+    pub keymap: KeymapDispatcher,
+    pub scroll_y: f64,
+    pub last_viewport_width: f32,
+    pub last_viewport_height: f32,
+    pub canvas_origin_x: f32,
+    pub canvas_origin_y: f32,
+    pub last_pointer_window_y: f32,
+    pub last_pointer_window_pos: iced::Point,
+    pub ime_preedit: Option<String>,
+    pub last_caret_rect: Rect,
+    pub visible_blocks: Vec<VisibleBlockRect>,
+    pub visible_images: Vec<VisibleImageRect>,
+    pub visible_citations: Vec<VisibleCitationRect>,
+    pub images_layout_epoch: u64,
+    pub last_drawn_scroll_y: f64,
+    pub selected_blocks: BTreeSet<usize>,
+    pub hovered_block: Option<usize>,
+    pub hovered_citation: Option<VisibleCitationRect>,
+    pub active_word_ghost: Option<ActiveWordGhost>,
+    pub(super) drag_selection: Option<SelectionDragMode>,
+    pub(super) last_click_time: Option<Instant>,
+    pub(super) last_click_pos: (f32, f32),
+    pub(super) click_streak: u8,
+    pub(super) current_modifiers: keyboard::Modifiers,
+    pub(super) preferred_visual_x: Option<f32>,
+}
+
+impl LiveTabModel {
+    pub fn new(doc_id: u64, doc: Arc<Mutex<DocumentBuffer>>, mode: KeymapMode) -> Self {
+        Self {
+            doc_id,
+            doc,
+            session: EditorSession::new(),
+            keymap: KeymapDispatcher::new(mode),
+            scroll_y: 0.0,
+            last_viewport_width: 1200.0,
+            last_viewport_height: 800.0,
+            canvas_origin_x: 0.0,
+            canvas_origin_y: 0.0,
+            last_pointer_window_y: 0.0,
+            last_pointer_window_pos: iced::Point::ORIGIN,
+            ime_preedit: None,
+            last_caret_rect: Rect {
+                x: 48.0,
+                y: 48.0,
+                width: 2.0,
+                height: 28.0,
+            },
+            visible_blocks: Vec::new(),
+            visible_images: Vec::new(),
+            visible_citations: Vec::new(),
+            images_layout_epoch: 0,
+            last_drawn_scroll_y: 0.0,
+            selected_blocks: BTreeSet::new(),
+            hovered_block: None,
+            hovered_citation: None,
+            active_word_ghost: None,
+            drag_selection: None,
+            last_click_time: None,
+            last_click_pos: (0.0, 0.0),
+            click_streak: 0,
+            current_modifiers: keyboard::Modifiers::empty(),
+            preferred_visual_x: None,
+        }
+    }
+
+    /// Returns the half-open block index range currently visible in the viewport, or a window
+    /// around the cursor before the first rendered frame populates `visible_blocks`.
+    pub fn visible_block_range(&self, doc: &DocumentBuffer) -> Range<usize> {
+        let total = doc.block_count();
+        if let (Some(first), Some(last)) = (self.visible_blocks.first(), self.visible_blocks.last())
+        {
+            first.block_idx..(last.block_idx + 1).min(total)
+        } else {
+            let cur = doc.clamp_pos(self.session.cursor).block;
+            cur.saturating_sub(10)..(cur + 30).min(total)
+        }
+    }
+
+    /// Computes reading/editing progress through the document as `0..=100`.
+    pub fn progress_percent(&self) -> u8 {
+        let Ok(doc) = self.doc.lock() else {
+            return 0;
+        };
+        let max_scroll =
+            (doc.total_height() - f64::from(self.last_viewport_height) + 96.0).max(0.0);
+        if max_scroll > 24.0 {
+            ((self.scroll_y / max_scroll).clamp(0.0, 1.0) * 100.0).round() as u8
+        } else {
+            let n = doc.block_count();
+            if n <= 1 {
+                let len = doc.block_text_len(0);
+                if len == 0 {
+                    0
+                } else {
+                    ((self.session.cursor.offset.min(len) as f64 / len as f64) * 100.0).round()
+                        as u8
+                }
+            } else {
+                let frac = self.session.cursor.block as f64 / (n - 1) as f64;
+                (frac.clamp(0.0, 1.0) * 100.0).round() as u8
+            }
+        }
+    }
+
+    /// Computes the drop insertion index and horizontal indicator Y coordinate for gripper drag.
+    pub fn compute_block_drop_target(&self, local_y: f32, total_blocks: usize) -> (usize, f32) {
+        if self.visible_blocks.is_empty() {
+            return (0, 48.0);
+        }
+        for br in &self.visible_blocks {
+            let mid_y = br.y + br.height * 0.5;
+            if local_y < mid_y {
+                return (br.block_idx, br.y - 2.0);
+            }
+        }
+        let last = self.visible_blocks.last().unwrap();
+        let idx = (last.block_idx + 1).min(total_blocks);
+        (idx, last.y + last.height - 6.0)
+    }
+
+    /// Ensures the caret remains comfortably inside `[36.0, viewport_height - 52.0]`.
+    pub fn scroll_caret_into_view(&mut self, doc: &DocumentBuffer) {
+        let block_y = doc.block_y_offset(self.session.cursor.block) + 48.0;
+        let block_h = f64::from(doc.block(self.session.cursor.block).height());
+        let vh = f64::from(self.last_viewport_height.max(120.0));
+        let top_margin = 36.0;
+        let bot_margin = 56.0;
+
+        if block_y - self.scroll_y < top_margin {
+            self.scroll_y = (block_y - top_margin).max(0.0);
+        } else if (block_y + block_h.min(vh * 0.5)) - self.scroll_y > vh - bot_margin {
+            let target = (block_y + block_h.min(vh * 0.5)) - (vh - bot_margin);
+            let max_scroll = (doc.total_height() - vh + 200.0).max(0.0);
+            self.scroll_y = target.clamp(0.0, max_scroll);
+        }
+    }
+}
+
+/// Shared rendering services owned by the application and borrowed during widget draw/hit-test.
+pub struct SharedRenderServices {
+    pub layout: Mutex<ParagraphLayoutEngine>,
+    pub math: Option<MathLayoutEngine>,
+    pub atlas: SharedGlyphAtlas,
+    pub block_cache: Arc<UiBlockCache>,
+    pub inline_citation_labels: ArcSwap<HashMap<u64, Arc<HashMap<String, String>>>>,
+    pub labels_epoch: AtomicU64,
+    pub image_dimensions: ArcSwap<HashMap<String, (u32, u32)>>,
+    pub observed_scale: Arc<AtomicU32>,
+    pub spell_dict: Arc<SpellDictionary>,
+    pub spell_cache: Arc<SharedSpellCache>,
+    pub spell_worker: SpellWorker,
+    pub spell_dict_epoch: AtomicU64,
+    pub spell_personal: ArcSwap<HashSet<String>>,
+    pub spell_ignore: ArcSwap<HashSet<String>>,
+    pub spell_cited_authors: ArcSwap<HashSet<String>>,
+}
+
+impl SharedRenderServices {
+    /// Returns the resolved inline citation label map for `doc_id` (empty if none formatted yet).
+    pub fn citation_labels_for_doc(&self, doc_id: u64) -> Arc<HashMap<String, String>> {
+        self.inline_citation_labels
+            .load()
+            .get(&doc_id)
+            .cloned()
+            .unwrap_or_else(|| Arc::new(HashMap::new()))
+    }
+
+    /// Queues an off-UI-thread viewport-first spellcheck pass over `snapshot`.
+    pub fn submit_spell_job(
+        &self,
+        snapshot: DocumentSnapshot,
+        viewport_blocks: Range<usize>,
+        enabled: bool,
+    ) {
+        self.spell_worker.submit(SpellJob {
+            snapshot,
+            viewport_blocks,
+            dict_epoch: self.spell_dict_epoch.load(Ordering::Acquire),
+            personal: self.spell_personal.load_full(),
+            session_ignore: self.spell_ignore.load_full(),
+            cited_authors: self.spell_cited_authors.load_full(),
+            enabled,
+        });
+    }
+
+    /// Computes an inline completion or autocorrect ghost for the word directly behind the caret.
+    pub fn predict_active_ghost(
+        &self,
+        doc: &DocumentBuffer,
+        session: &EditorSession,
+        enabled: bool,
+    ) -> Option<ActiveWordGhost> {
+        if !enabled || self.spell_dict.is_empty() || session.selection().is_some() {
+            return None;
+        }
+        let pos = doc.clamp_pos(session.cursor);
+        let block = doc.block(pos.block);
+        let (prev_word, cur_word) = word_ending_at(&block.data, pos.offset)?;
+        let personal = self.spell_personal.load();
+        let ignore = self.spell_ignore.load();
+        let authors = self.spell_cited_authors.load();
+        let ctx = CheckContext {
+            personal: &personal,
+            session_ignore: &ignore,
+            cited_authors: &authors,
+        };
+        let ngrams = self.spell_cache.ngrams();
+        predict_word_ghost(
+            WordGhostInput {
+                block: pos.block,
+                prev_word: prev_word.as_deref(),
+                typed_word: &cur_word,
+            },
+            &self.spell_dict,
+            &ngrams,
+            &ctx,
+        )
+    }
+}
+
+/// Compact bitmask of boolean UI and interaction flags passed into `DocumentWidget`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub struct DocumentWidgetFlags(u8);
+
+impl DocumentWidgetFlags {
+    pub const NONE: Self = Self(0);
+    pub const FOCUSED: Self = Self(1 << 0);
+    pub const ACCEPTS_KEYBOARD: Self = Self(1 << 1);
+    pub const AUTOCOMPLETE_OPEN: Self = Self(1 << 2);
+    pub const BLOCK_MENU_OPEN: Self = Self(1 << 3);
+    pub const BLOCK_DRAG_PENDING: Self = Self(1 << 4);
+    pub const SPELLCHECK_ENABLED: Self = Self(1 << 5);
+    pub const TYPEWRITER_SCROLL: Self = Self(1 << 6);
+
+    pub const fn bits(&self) -> u8 {
+        self.0
+    }
+
+    pub const fn with_focused(self, enabled: bool) -> Self {
+        self.with_flag(Self::FOCUSED, enabled)
+    }
+
+    pub const fn with_accepts_keyboard(self, enabled: bool) -> Self {
+        self.with_flag(Self::ACCEPTS_KEYBOARD, enabled)
+    }
+
+    pub const fn with_autocomplete_open(self, enabled: bool) -> Self {
+        self.with_flag(Self::AUTOCOMPLETE_OPEN, enabled)
+    }
+
+    pub const fn with_block_menu_open(self, enabled: bool) -> Self {
+        self.with_flag(Self::BLOCK_MENU_OPEN, enabled)
+    }
+
+    pub const fn with_block_drag_pending(self, enabled: bool) -> Self {
+        self.with_flag(Self::BLOCK_DRAG_PENDING, enabled)
+    }
+
+    pub const fn with_spellcheck_enabled(self, enabled: bool) -> Self {
+        self.with_flag(Self::SPELLCHECK_ENABLED, enabled)
+    }
+
+    pub const fn with_typewriter_scroll(self, enabled: bool) -> Self {
+        self.with_flag(Self::TYPEWRITER_SCROLL, enabled)
+    }
+
+    const fn with_flag(self, flag: Self, enabled: bool) -> Self {
+        if enabled {
+            Self(self.0 | flag.0)
+        } else {
+            Self(self.0 & !flag.0)
+        }
+    }
+
+    pub const fn is_focused(&self) -> bool {
+        (self.0 & Self::FOCUSED.0) != 0
+    }
+
+    pub const fn is_accepts_keyboard(&self) -> bool {
+        (self.0 & Self::ACCEPTS_KEYBOARD.0) != 0
+    }
+
+    pub const fn is_autocomplete_open(&self) -> bool {
+        (self.0 & Self::AUTOCOMPLETE_OPEN.0) != 0
+    }
+
+    pub const fn is_block_menu_open(&self) -> bool {
+        (self.0 & Self::BLOCK_MENU_OPEN.0) != 0
+    }
+
+    pub const fn is_block_drag_pending(&self) -> bool {
+        (self.0 & Self::BLOCK_DRAG_PENDING.0) != 0
+    }
+
+    pub const fn is_spellcheck_enabled(&self) -> bool {
+        (self.0 & Self::SPELLCHECK_ENABLED.0) != 0
+    }
+
+    pub const fn is_typewriter_scroll(&self) -> bool {
+        (self.0 & Self::TYPEWRITER_SCROLL.0) != 0
+    }
+}
+
+impl std::ops::BitOr for DocumentWidgetFlags {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl std::ops::BitOrAssign for DocumentWidgetFlags {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+/// Custom Iced widget rendering a two-level typed-block document via direct `wgpu` `Primitive`.
+pub struct DocumentWidget<Message> {
+    pub pane_id: u64,
+    pub flags: DocumentWidgetFlags,
+    pub block_drag_active: Option<usize>,
+    pub drop_indicator_y: Option<f32>,
+    pub focused_spell_issue: Option<(usize, Range<usize>)>,
+    pub tab: Arc<Mutex<LiveTabModel>>,
+    pub services: Arc<SharedRenderServices>,
+    pub theme: PaperTheme,
+    pub typo: TypographyConfig,
+    pub raster_mode: RasterMode,
+    pub focus_dimming: FocusDimmingMode,
+    pub on_signal: Box<dyn Fn(DocumentSignal) -> Message>,
+}
+
+impl<Message, Theme, Renderer> Widget<Message, Theme, Renderer> for DocumentWidget<Message>
+where
+    Renderer: iced::advanced::graphics::core::Renderer + PrimitiveRenderer,
+{
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::stateless()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::None
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size {
+            width: Length::Fill,
+            height: Length::Fill,
+        }
+    }
+
+    fn layout(
+        &mut self,
+        _tree: &mut Tree,
+        _renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        layout::atomic(limits, Length::Fill, Length::Fill)
+    }
+
+    fn update(
+        &mut self,
+        _tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        _renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        _viewport: &Rectangle,
+    ) {
+        let mut ctx = UpdateContext {
+            bounds: layout.bounds(),
+            cursor,
+            clipboard,
+            shell,
+        };
+        self.handle_update_event(event, &mut ctx);
+    }
+
+    fn mouse_interaction(
+        &self,
+        _tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        _viewport: &Rectangle,
+        _renderer: &Renderer,
+    ) -> mouse::Interaction {
+        if self.block_drag_active.is_some() {
+            return mouse::Interaction::Grabbing;
+        }
+        if cursor.is_over(layout.bounds()) {
+            mouse::Interaction::Text
+        } else {
+            mouse::Interaction::default()
+        }
+    }
+
+    fn draw(
+        &self,
+        _tree: &Tree,
+        renderer: &mut Renderer,
+        _theme: &Theme,
+        _style: &renderer::Style,
+        layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+        _viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        let Ok(mut tab) = self.tab.lock() else {
+            return;
+        };
+        let doc_arc = Arc::clone(&tab.doc);
+        let Ok(mut doc) = doc_arc.lock() else {
+            return;
+        };
+        let Ok(mut layout_engine) = self.services.layout.lock() else {
+            return;
+        };
+        let Ok(mut atlas) = self.services.atlas.0.lock() else {
+            return;
+        };
+        let labels = self.services.citation_labels_for_doc(tab.doc_id);
+        let labels_epoch = self.services.labels_epoch.load(Ordering::Relaxed);
+        let img_dims_guard = self.services.image_dimensions.load();
+        let image_dimensions = if img_dims_guard.is_empty() {
+            HashMap::new()
+        } else {
+            (**img_dims_guard).clone()
+        };
+
+        let scale_factor =
+            f32::from_bits(self.services.observed_scale.load(Ordering::Relaxed)).clamp(0.5, 4.0);
+        let params = DocumentFrameParams {
+            viewport_width: bounds.width.max(1.0),
+            viewport_height: bounds.height.max(1.0),
+            scroll_y: tab.scroll_y,
+            scale_factor,
+            theme: self.theme,
+            typo: self.typo.clone(),
+            raster_mode: self.raster_mode,
+            focus_dimming: self.focus_dimming,
+            typewriter_scroll: self.flags.is_typewriter_scroll(),
+            ime_preedit: tab.ime_preedit.clone(),
+            show_caret: self.flags.is_accepts_keyboard(),
+            drop_indicator_y: self.drop_indicator_y,
+            dragging_block: self.block_drag_active,
+            selected_blocks: tab.selected_blocks.clone(),
+            image_dimensions,
+            labels_epoch,
+            spell: SpellFrameParams {
+                cache: Some(Arc::clone(&self.services.spell_cache)),
+                dict_epoch: self.services.spell_dict_epoch.load(Ordering::Acquire),
+                enabled: self.flags.is_spellcheck_enabled(),
+                focused_issue: self.focused_spell_issue.clone(),
+                active_ghost: if self.flags.is_accepts_keyboard()
+                    && !self.flags.is_autocomplete_open()
+                {
+                    tab.active_word_ghost.clone()
+                } else {
+                    None
+                },
+            },
+        };
+
+        let prepared = build_document_frame(
+            &mut doc,
+            &tab.session,
+            FrameRenderResources {
+                layout_engine: &mut layout_engine,
+                math_engine: self.services.math.as_ref(),
+                atlas: &mut atlas,
+                block_cache: &self.services.block_cache,
+            },
+            &params,
+            |items| resolve_citation_label(items, &labels),
+        );
+
+        tab.last_viewport_width = bounds.width.max(1.0);
+        tab.last_viewport_height = bounds.height.max(1.0);
+        tab.canvas_origin_x = bounds.x;
+        tab.canvas_origin_y = bounds.y;
+        tab.last_caret_rect = prepared.caret_viewport_rect;
+        tab.visible_blocks = prepared.block_rects;
+        tab.visible_citations = prepared.citation_rects;
+        if tab.visible_images != prepared.image_rects {
+            tab.visible_images = prepared.image_rects;
+            tab.images_layout_epoch = tab.images_layout_epoch.wrapping_add(1);
+        }
+        tab.last_drawn_scroll_y = tab.scroll_y;
+        if self.flags.is_typewriter_scroll() {
+            tab.scroll_y = prepared.target_scroll_y;
+        }
+        drop(atlas);
+        drop(layout_engine);
+        drop(doc);
+        drop(tab);
+
+        renderer.draw_primitive(
+            bounds,
+            DocumentPrimitive {
+                pane_id: self.pane_id,
+                scale_factor,
+                observed_scale: Arc::clone(&self.services.observed_scale),
+                quads: Arc::from(prepared.quads),
+                atlas: self.services.atlas.clone(),
+                atlas_generation: 0,
+            },
+        );
+    }
+}
+
+impl<'a, Message: 'a, Theme: 'a, Renderer> From<DocumentWidget<Message>>
+    for Element<'a, Message, Theme, Renderer>
+where
+    Renderer: iced::advanced::graphics::core::Renderer + PrimitiveRenderer + 'a,
+{
+    fn from(w: DocumentWidget<Message>) -> Self {
+        Self::new(w)
+    }
+}
+
+/// Positions a passive visual overlay (such as a rendered document image) at exact `(x, y)`
+/// with fixed `(width, height)` WITHOUT shrinking layout limits when it extends past the top
+/// (`y < 0`) or bottom (`y + height > pane_height`) of the pane, while hardware-clipping
+/// drawing strictly inside the parent pane bounds.
+pub struct UnclampedPin<'a, Message, Theme = iced::Theme, Renderer = iced::Renderer> {
+    content: Element<'a, Message, Theme, Renderer>,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+}
+
+impl<'a, Message, Theme, Renderer> UnclampedPin<'a, Message, Theme, Renderer> {
+    pub fn new(
+        content: impl Into<Element<'a, Message, Theme, Renderer>>,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+    ) -> Self {
+        Self {
+            content: content.into(),
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+}
+
+impl<Message, Theme, Renderer> Widget<Message, Theme, Renderer>
+    for UnclampedPin<'_, Message, Theme, Renderer>
+where
+    Renderer: iced::advanced::graphics::core::Renderer,
+{
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size {
+            width: Length::Fill,
+            height: Length::Fill,
+        }
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        let exact = Size::new(self.width.max(1.0), self.height.max(1.0));
+        let child_limits = layout::Limits::new(exact, exact);
+        let child = self
+            .content
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, &child_limits)
+            .move_to(iced::Point::new(self.x, self.y));
+        layout::Node::with_children(limits.max(), vec![child])
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        if let Some(clip) = bounds.intersection(viewport)
+            && let Some(child_layout) = layout.children().next()
+        {
+            renderer.with_layer(clip, |renderer| {
+                self.content.as_widget().draw(
+                    &tree.children[0],
+                    renderer,
+                    theme,
+                    style,
+                    child_layout,
+                    cursor,
+                    &clip,
+                );
+            });
+        }
+    }
+}
+
+impl<'a, Message: 'a, Theme: 'a, Renderer: iced::advanced::graphics::core::Renderer + 'a>
+    From<UnclampedPin<'a, Message, Theme, Renderer>> for Element<'a, Message, Theme, Renderer>
+{
+    fn from(p: UnclampedPin<'a, Message, Theme, Renderer>) -> Self {
+        Self::new(p)
+    }
+}

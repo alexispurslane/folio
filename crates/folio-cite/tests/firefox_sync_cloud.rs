@@ -5,8 +5,8 @@
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD as B64_URL};
 use folio_cite::{
-    BookmarkCitation, CitationKind, CitationSearchIndex, CitationStore, KeyBundle, LibraryFilter,
-    PendingFxAuth, RawFirefoxBookmark, RawHistoryEntry, SourceKind, SyncEndpoints,
+    BookmarkCitation, CitationKind, CitationSearchIndex, CitationStore, HawkCredentials, KeyBundle,
+    LibraryFilter, PendingFxAuth, RawFirefoxBookmark, RawHistoryEntry, SourceKind, SyncEndpoints,
     build_hawk_header, decrypt_keys_jwe, encrypt_keys_jwe_for_test, exchange_code_for_credentials,
     parse_oauth_redirect_input, should_index_history_entry, sync_cloud_collections,
 };
@@ -142,8 +142,10 @@ fn ecdh_es_a256gcm_keys_jwe_and_aes_cbc_hmac_bso_round_trip_and_reject_tampering
     let hawk = build_hawk_header(
         "GET",
         &target,
-        "id123",
-        "secret-key",
+        HawkCredentials {
+            id: "id123",
+            key: "secret-key",
+        },
         1_700_000_000,
         "a1b2c3",
     )
@@ -406,6 +408,103 @@ fn search_index_boosts_cited_and_bookmarked_items_and_scales_to_100k_urls() {
     );
 }
 
+struct MockSyncContext {
+    kid: String,
+    jwe: String,
+    server_base: String,
+    crypto_keys_payload: String,
+    bm_bso_payload: String,
+    hist_bso_payload: String,
+}
+
+fn handle_mock_sync_request(
+    path: &str,
+    req_str: &str,
+    ctx: &MockSyncContext,
+) -> (&'static str, &'static str, String) {
+    if path == "/v1/token" {
+        let body = if req_str.contains("authorization_code") {
+            serde_json::json!({
+                "access_token": "tok-initial",
+                "refresh_token": "rt-mock-1",
+                "keys_jwe": ctx.jwe,
+                "expires_in": 3600
+            })
+        } else {
+            serde_json::json!({
+                "access_token": "tok-refreshed",
+                "expires_in": 3600
+            })
+        };
+        return ("200 OK", "", body.to_string());
+    }
+    if path == "/v1/profile" {
+        return (
+            "200 OK",
+            "",
+            serde_json::json!({ "email": "writer@example.org" }).to_string(),
+        );
+    }
+    if path == "/1.0/sync/1.5" {
+        // Verify modern OAuth X-KeyID header is sent!
+        assert!(
+            req_str
+                .to_ascii_lowercase()
+                .contains(&format!("x-keyid: {}", ctx.kid)),
+            "Token Server request missing X-KeyID header:\n{req_str}"
+        );
+        return (
+            "200 OK",
+            "",
+            serde_json::json!({
+                "id": "hawk-id-1",
+                "key": "hawk-secret-1",
+                "api_endpoint": format!("{}/1.5/99", ctx.server_base),
+                "uid": 99,
+                "duration": 300
+            })
+            .to_string(),
+        );
+    }
+    if path == "/1.5/99/storage/crypto/keys" {
+        assert!(
+            req_str
+                .to_ascii_lowercase()
+                .contains("authorization: hawk id=\"hawk-id-1\"")
+        );
+        return (
+            "200 OK",
+            "X-Weave-Timestamp: 1700000100.50\r\n",
+            serde_json::json!({ "id": "keys", "payload": ctx.crypto_keys_payload }).to_string(),
+        );
+    }
+    if path.starts_with("/1.5/99/storage/bookmarks") {
+        assert!(
+            req_str
+                .to_ascii_lowercase()
+                .contains("authorization: hawk id=\"hawk-id-1\"")
+        );
+        return (
+            "200 OK",
+            "X-Weave-Timestamp: 1700000200.25\r\n",
+            serde_json::json!([{ "id": "b1", "payload": ctx.bm_bso_payload }]).to_string(),
+        );
+    }
+    if path.starts_with("/1.5/99/storage/history") {
+        assert!(
+            req_str
+                .to_ascii_lowercase()
+                .contains("authorization: hawk id=\"hawk-id-1\"")
+        );
+        return (
+            "200 OK",
+            "X-Weave-Timestamp: 1700000300.75\r\n",
+            serde_json::json!([{ "id": "h1", "payload": ctx.hist_bso_payload }]).to_string(),
+        );
+    }
+    ("404 Not Found", "", "{}".into())
+}
+
 #[tokio::test]
 async fn end_to_end_mock_firefox_sync_15_protocol_auth_tokenserver_hawk_and_bso_decrypt() {
     // Prepare cryptographic material identical to live Mozilla Sync 1.5.
@@ -489,7 +588,14 @@ async fn end_to_end_mock_firefox_sync_15_protocol_auth_tokenserver_hawk_and_bso_
     let jwe = encrypt_keys_jwe_for_test(&keys_jwk, kid, &k_sync_b64).unwrap();
     let expected_state = pending.state.clone();
 
-    let server_base = base.clone();
+    let mock_ctx = MockSyncContext {
+        kid: kid.to_owned(),
+        jwe,
+        server_base: base.clone(),
+        crypto_keys_payload,
+        bm_bso_payload,
+        hist_bso_payload,
+    };
     let server = tokio::spawn(async move {
         // Serve 7 sequential requests: token(code), profile, token(refresh), tokenserver,
         // crypto/keys, bookmarks, history.
@@ -501,92 +607,7 @@ async fn end_to_end_mock_firefox_sync_15_protocol_auth_tokenserver_hawk_and_bso_
             let first_line = req_str.lines().next().unwrap_or("");
             let path = first_line.split_whitespace().nth(1).unwrap_or("/");
 
-            let (status, extra_headers, body) = if path == "/v1/token" {
-                if req_str.contains("authorization_code") {
-                    (
-                        "200 OK",
-                        "",
-                        serde_json::json!({
-                            "access_token": "tok-initial",
-                            "refresh_token": "rt-mock-1",
-                            "keys_jwe": jwe,
-                            "expires_in": 3600
-                        })
-                        .to_string(),
-                    )
-                } else {
-                    (
-                        "200 OK",
-                        "",
-                        serde_json::json!({
-                            "access_token": "tok-refreshed",
-                            "expires_in": 3600
-                        })
-                        .to_string(),
-                    )
-                }
-            } else if path == "/v1/profile" {
-                (
-                    "200 OK",
-                    "",
-                    serde_json::json!({ "email": "writer@example.org" }).to_string(),
-                )
-            } else if path == "/1.0/sync/1.5" {
-                // Verify modern OAuth X-KeyID header is sent!
-                assert!(
-                    req_str
-                        .to_ascii_lowercase()
-                        .contains(&format!("x-keyid: {kid}")),
-                    "Token Server request missing X-KeyID header:\n{req_str}"
-                );
-                (
-                    "200 OK",
-                    "",
-                    serde_json::json!({
-                        "id": "hawk-id-1",
-                        "key": "hawk-secret-1",
-                        "api_endpoint": format!("{server_base}/1.5/99"),
-                        "uid": 99,
-                        "duration": 300
-                    })
-                    .to_string(),
-                )
-            } else if path == "/1.5/99/storage/crypto/keys" {
-                assert!(
-                    req_str
-                        .to_ascii_lowercase()
-                        .contains("authorization: hawk id=\"hawk-id-1\"")
-                );
-                (
-                    "200 OK",
-                    "X-Weave-Timestamp: 1700000100.50\r\n",
-                    serde_json::json!({ "id": "keys", "payload": crypto_keys_payload }).to_string(),
-                )
-            } else if path.starts_with("/1.5/99/storage/bookmarks") {
-                assert!(
-                    req_str
-                        .to_ascii_lowercase()
-                        .contains("authorization: hawk id=\"hawk-id-1\"")
-                );
-                (
-                    "200 OK",
-                    "X-Weave-Timestamp: 1700000200.25\r\n",
-                    serde_json::json!([{ "id": "b1", "payload": bm_bso_payload }]).to_string(),
-                )
-            } else if path.starts_with("/1.5/99/storage/history") {
-                assert!(
-                    req_str
-                        .to_ascii_lowercase()
-                        .contains("authorization: hawk id=\"hawk-id-1\"")
-                );
-                (
-                    "200 OK",
-                    "X-Weave-Timestamp: 1700000300.75\r\n",
-                    serde_json::json!([{ "id": "h1", "payload": hist_bso_payload }]).to_string(),
-                )
-            } else {
-                ("404 Not Found", "", "{}".into())
-            };
+            let (status, extra_headers, body) = handle_mock_sync_request(path, &req_str, &mock_ctx);
 
             let resp = format!(
                 "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",

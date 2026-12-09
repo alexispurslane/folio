@@ -3,8 +3,8 @@ use folio_typo::{
     FontLibrary, GlyphAtlas, MathLayoutEngine, ParagraphLayoutEngine, RasterMode, TypographyConfig,
 };
 use folio_ui::{
-    DOCUMENT_SHADER_WGSL, DocumentFrameParams, FocusDimmingMode, PaperTheme, UiBlockCache,
-    build_document_frame,
+    DOCUMENT_SHADER_WGSL, DocumentFrameParams, FocusDimmingMode, FrameRenderResources, PaperTheme,
+    UiBlockCache, build_document_frame,
 };
 use std::collections::{BTreeSet, HashMap};
 use std::time::Instant;
@@ -61,10 +61,12 @@ fn builds_visible_viewport_frame_on_200000_word_document_without_shaping_offscre
     let frame = build_document_frame(
         &mut doc,
         &session,
-        &mut layout,
-        math.as_ref(),
-        &mut atlas,
-        &cache,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: math.as_ref(),
+            atlas: &mut atlas,
+            block_cache: &cache,
+        },
         &params,
         |_| None,
     );
@@ -147,10 +149,12 @@ fn renders_gfm_tables_display_math_rules_citations_and_lcd_subpixel_quads() {
     let frame = build_document_frame(
         &mut doc,
         &session,
-        &mut layout,
-        math.as_ref(),
-        &mut atlas,
-        &cache,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: math.as_ref(),
+            atlas: &mut atlas,
+            block_cache: &cache,
+        },
         &params,
         |_| Some("(Bringhurst 2004)".into()),
     );
@@ -221,10 +225,12 @@ fn selection_highlight_expands_continuously_through_spaces_and_across_blocks() {
     let frame_spaces = build_document_frame(
         &mut doc,
         &session,
-        &mut layout,
-        None,
-        &mut atlas,
-        &cache,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &cache,
+        },
         &params,
         |_| None,
     );
@@ -245,10 +251,12 @@ fn selection_highlight_expands_continuously_through_spaces_and_across_blocks() {
     let frame_multi = build_document_frame(
         &mut doc,
         &session,
-        &mut layout,
-        None,
-        &mut atlas,
-        &cache,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &cache,
+        },
         &params,
         |_| None,
     );
@@ -306,10 +314,12 @@ fn caret_hidden_when_active_block_scrolls_off_screen() {
     let frame = build_document_frame(
         &mut doc,
         &session,
-        &mut layout,
-        None,
-        &mut atlas,
-        &cache,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &cache,
+        },
         &params,
         |_| None,
     );
@@ -364,10 +374,12 @@ fn editing_paragraph_keeps_lower_blocks_stable_without_vertical_bounce() {
     let f1 = build_document_frame(
         &mut doc,
         &session,
-        &mut layout,
-        None,
-        &mut atlas,
-        &cache,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &cache,
+        },
         &params,
         |_| None,
     );
@@ -378,10 +390,12 @@ fn editing_paragraph_keeps_lower_blocks_stable_without_vertical_bounce() {
     let f2 = build_document_frame(
         &mut doc,
         &session,
-        &mut layout,
-        None,
-        &mut atlas,
-        &cache,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &cache,
+        },
         &params,
         |_| None,
     );
@@ -400,20 +414,24 @@ fn editing_paragraph_keeps_lower_blocks_stable_without_vertical_bounce() {
     let f3 = build_document_frame(
         &mut doc,
         &session,
-        &mut layout,
-        None,
-        &mut atlas,
-        &cache,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &cache,
+        },
         &params,
         |_| None,
     );
     let f4 = build_document_frame(
         &mut doc,
         &session,
-        &mut layout,
-        None,
-        &mut atlas,
-        &cache,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &cache,
+        },
         &params,
         |_| None,
     );
@@ -462,10 +480,12 @@ fn selected_blocks_render_whole_block_highlights_and_hide_caret() {
     let frame = build_document_frame(
         &mut doc,
         &session,
-        &mut layout,
-        None,
-        &mut atlas,
-        &cache,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &cache,
+        },
         &params,
         |_| None,
     );
@@ -535,10 +555,12 @@ fn image_block_emits_aspect_preserved_rect_even_when_focused() {
     let frame = build_document_frame(
         &mut doc,
         &session,
-        &mut layout,
-        None,
-        &mut atlas,
-        &cache,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &cache,
+        },
         &params,
         |_| None,
     );
@@ -612,10 +634,12 @@ fn bibliography_entry_renders_with_hanging_indent_and_no_blinking_caret() {
     let frame = build_document_frame(
         &mut doc,
         &session,
-        &mut layout,
-        None,
-        &mut atlas,
-        &cache,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &cache,
+        },
         &params,
         |_| None,
     );

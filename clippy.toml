@@ -1,0 +1,9 @@
+# Workspace code quality thresholds enforced as compile errors via [workspace.lints.clippy].
+cognitive-complexity-threshold = 25
+too-many-lines-threshold = 150
+too-many-arguments-threshold = 5
+excessive-nesting-threshold = 5
+max-struct-bools = 3
+max-fn-params-bools = 3
+type-complexity-threshold = 250
+enum-variant-size-threshold = 200

@@ -236,93 +236,32 @@ impl SpellDictionary {
         let norm = normalize_apostrophes(word);
         let lower = norm.to_lowercase();
         let word_chars: Vec<char> = lower.chars().collect();
-        let input_title = is_title_case(&norm);
-        let input_all_upper = norm.chars().count() > 1
-            && norm.chars().all(|c| !c.is_alphabetic() || c.is_uppercase());
+        let query = SuggestQuery {
+            lower: &lower,
+            word_chars: &word_chars,
+            input_title: is_title_case(&norm),
+            input_all_upper: norm.chars().count() > 1
+                && norm.chars().all(|c| !c.is_alphabetic() || c.is_uppercase()),
+        };
 
         // Candidate: (display_string, score)
         let mut best_by_lower: HashMap<String, (String, u32)> = HashMap::new();
-        fn consider(
-            map: &mut HashMap<String, (String, u32)>,
-            cand_lower: &str,
-            display: String,
-            score: u32,
-        ) {
-            map.entry(cand_lower.to_owned())
-                .and_modify(|e| {
-                    if score < e.1 {
-                        *e = (display.clone(), score);
-                    }
-                })
-                .or_insert((display, score));
-        }
 
         // 1. Capitalization-only fix (e.g. `heidegger` -> `Heidegger`).
         if let Some(val) = self.map.get(lower.as_bytes())
             && (val & PROPER_NOUN_ONLY) != 0
         {
-            consider(&mut best_by_lower, &lower, title_case(&lower), 10);
+            consider_candidate(&mut best_by_lower, &lower, title_case(&lower), 10);
         }
         if ctx.cited_authors.contains(&lower) {
-            consider(&mut best_by_lower, &lower, title_case(&lower), 10);
+            consider_candidate(&mut best_by_lower, &lower, title_case(&lower), 10);
         }
 
-        // 2. Damerau-Levenshtein distance-1 DFA over the FST (instant, covers transpositions).
-        let mut d1_count = 0usize;
+        // 2 & 3. Damerau-Levenshtein distance-1 and distance-2 DFAs over the FST.
         if word_chars.len() <= 40 && !self.map.is_empty() {
-            let dfa1 = dfa_builder_1().build_dfa(&lower);
-            let mut stream = self.map.search(&dfa1).into_stream();
-            while let Some((k_bytes, val)) = stream.next() {
-                if let Ok(cand) = std::str::from_utf8(k_bytes) {
-                    if cand == lower {
-                        continue;
-                    }
-                    let tier = (val & TIER_MASK) as u32;
-                    let proper_only = (val & PROPER_NOUN_ONLY) != 0;
-                    let score =
-                        score_candidate(&word_chars, cand, 1, tier, proper_only && !input_title);
-                    let display =
-                        format_suggestion(cand, proper_only, input_title, input_all_upper);
-                    consider(&mut best_by_lower, cand, display, score);
-                    d1_count += 1;
-                    if d1_count >= 512 {
-                        break;
-                    }
-                }
-            }
-
-            // 3. Distance-2 DFA when distance-1 returned few candidates (or for longer words).
+            let d1_count = self.collect_dfa_distance1(&query, &mut best_by_lower);
             if (d1_count < max_results * 2 || word_chars.len() >= 6) && word_chars.len() >= 3 {
-                let dfa2 = dfa_builder_2().build_dfa(&lower);
-                let mut stream2 = self.map.search(&dfa2).into_stream();
-                let mut d2_count = 0usize;
-                while let Some((k_bytes, val)) = stream2.next() {
-                    if let Ok(cand) = std::str::from_utf8(k_bytes) {
-                        if cand == lower || best_by_lower.contains_key(cand) {
-                            continue;
-                        }
-                        let dist = damerau_levenshtein(&word_chars, cand);
-                        if dist > 2 {
-                            continue;
-                        }
-                        let tier = (val & TIER_MASK) as u32;
-                        let proper_only = (val & PROPER_NOUN_ONLY) != 0;
-                        let score = score_candidate(
-                            &word_chars,
-                            cand,
-                            dist as u32,
-                            tier,
-                            proper_only && !input_title,
-                        );
-                        let display =
-                            format_suggestion(cand, proper_only, input_title, input_all_upper);
-                        consider(&mut best_by_lower, cand, display, score);
-                        d2_count += 1;
-                        if d2_count >= 768 {
-                            break;
-                        }
-                    }
-                }
+                self.collect_dfa_distance2(&query, &mut best_by_lower);
             }
         }
 
@@ -332,54 +271,127 @@ impl SpellDictionary {
             let dist = damerau_levenshtein(&word_chars, &pl);
             if dist > 0 && dist <= 2 {
                 let score = score_candidate(&word_chars, &pl, dist as u32, 1, false);
-                consider(&mut best_by_lower, &pl, pw.clone(), score);
+                consider_candidate(&mut best_by_lower, &pl, pw.clone(), score);
             }
         }
         for author in ctx.cited_authors {
             let dist = damerau_levenshtein(&word_chars, author);
             if dist > 0 && dist <= 2 {
-                let score = score_candidate(&word_chars, author, dist as u32, 2, !input_title);
-                consider(&mut best_by_lower, author, title_case(author), score);
+                let score =
+                    score_candidate(&word_chars, author, dist as u32, 2, !query.input_title);
+                consider_candidate(&mut best_by_lower, author, title_case(author), score);
             }
         }
 
         // 5. Missing-space split suggestion (e.g. `alot` -> `a lot`, `ofthe` -> `of the`).
         if word_chars.len() >= 4 && word_chars.len() <= 24 {
-            for split_idx in 1..word_chars.len() {
-                let byte_split = lower
-                    .char_indices()
-                    .nth(split_idx)
-                    .map(|(b, _)| b)
-                    .unwrap_or(lower.len());
-                let left = &lower[..byte_split];
-                let right = &lower[byte_split..];
-                if let (Some(vl), Some(vr)) = (
-                    self.map.get(left.as_bytes()),
-                    self.map.get(right.as_bytes()),
-                ) {
-                    let tl = vl & TIER_MASK;
-                    let tr = vr & TIER_MASK;
-                    if tl == 1
-                        && tr == 1
-                        && (vl & PROPER_NOUN_ONLY) == 0
-                        && (vr & PROPER_NOUN_ONLY) == 0
-                    {
-                        let joined = format!("{left} {right}");
-                        let display = if input_title {
-                            title_case(&joined)
-                        } else {
-                            joined.clone()
-                        };
-                        consider(&mut best_by_lower, &joined, display, 1_550);
-                    }
-                }
-            }
+            self.collect_split_suggestions(&query, &mut best_by_lower);
         }
 
         let mut ranked: Vec<(String, u32)> = best_by_lower.into_values().collect();
         ranked.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
         ranked.truncate(max_results);
         ranked.into_iter().map(|(s, _)| s).collect()
+    }
+
+    fn collect_dfa_distance1(
+        &self,
+        q: &SuggestQuery<'_>,
+        best_by_lower: &mut HashMap<String, (String, u32)>,
+    ) -> usize {
+        let dfa1 = dfa_builder_1().build_dfa(q.lower);
+        let mut stream = self.map.search(&dfa1).into_stream();
+        let mut d1_count = 0usize;
+        while let Some((k_bytes, val)) = stream.next() {
+            let Ok(cand) = std::str::from_utf8(k_bytes) else {
+                continue;
+            };
+            if cand == q.lower {
+                continue;
+            }
+            let tier = (val & TIER_MASK) as u32;
+            let proper_only = (val & PROPER_NOUN_ONLY) != 0;
+            let score = score_candidate(q.word_chars, cand, 1, tier, proper_only && !q.input_title);
+            let display = format_suggestion(cand, proper_only, q.input_title, q.input_all_upper);
+            consider_candidate(best_by_lower, cand, display, score);
+            d1_count += 1;
+            if d1_count >= 512 {
+                break;
+            }
+        }
+        d1_count
+    }
+
+    fn collect_dfa_distance2(
+        &self,
+        q: &SuggestQuery<'_>,
+        best_by_lower: &mut HashMap<String, (String, u32)>,
+    ) {
+        let dfa2 = dfa_builder_2().build_dfa(q.lower);
+        let mut stream2 = self.map.search(&dfa2).into_stream();
+        let mut d2_count = 0usize;
+        while let Some((k_bytes, val)) = stream2.next() {
+            let Ok(cand) = std::str::from_utf8(k_bytes) else {
+                continue;
+            };
+            if cand == q.lower || best_by_lower.contains_key(cand) {
+                continue;
+            }
+            let dist = damerau_levenshtein(q.word_chars, cand);
+            if dist > 2 {
+                continue;
+            }
+            let tier = (val & TIER_MASK) as u32;
+            let proper_only = (val & PROPER_NOUN_ONLY) != 0;
+            let score = score_candidate(
+                q.word_chars,
+                cand,
+                dist as u32,
+                tier,
+                proper_only && !q.input_title,
+            );
+            let display = format_suggestion(cand, proper_only, q.input_title, q.input_all_upper);
+            consider_candidate(best_by_lower, cand, display, score);
+            d2_count += 1;
+            if d2_count >= 768 {
+                break;
+            }
+        }
+    }
+
+    fn collect_split_suggestions(
+        &self,
+        q: &SuggestQuery<'_>,
+        best_by_lower: &mut HashMap<String, (String, u32)>,
+    ) {
+        for split_idx in 1..q.word_chars.len() {
+            let byte_split = q
+                .lower
+                .char_indices()
+                .nth(split_idx)
+                .map(|(b, _)| b)
+                .unwrap_or(q.lower.len());
+            let left = &q.lower[..byte_split];
+            let right = &q.lower[byte_split..];
+            let (Some(vl), Some(vr)) = (
+                self.map.get(left.as_bytes()),
+                self.map.get(right.as_bytes()),
+            ) else {
+                continue;
+            };
+            let tl = vl & TIER_MASK;
+            let tr = vr & TIER_MASK;
+            if tl != 1 || tr != 1 || (vl & PROPER_NOUN_ONLY) != 0 || (vr & PROPER_NOUN_ONLY) != 0 {
+                continue;
+            }
+            let joined = format!("{left} {right}");
+            let display = if q.input_title {
+                title_case(&joined)
+            } else {
+                joined.clone()
+            };
+            consider_candidate(best_by_lower, &joined, display, 1_550);
+        }
     }
 
     /// Finds the highest-priority dictionary word strictly extending `prefix` (O(log N) range scan).
@@ -405,25 +417,48 @@ impl SpellDictionary {
             if tier > max_tier {
                 continue;
             }
-            if let Ok(cand) = std::str::from_utf8(k_bytes) {
-                if cand.len() <= lower.len() || cand.contains('\'') {
-                    continue;
-                }
-                let proper_only = (val & PROPER_NOUN_ONLY) != 0;
-                // Prefer lowest tier (common words), then concise completions.
-                let score = (tier as u32) * 100 + (cand.len() as u32);
-                if best.as_ref().is_none_or(|b| score < b.1) {
-                    let display = if proper_only {
-                        title_case(cand)
-                    } else {
-                        cand.to_owned()
-                    };
-                    best = Some((display, score));
-                }
+            let Ok(cand) = std::str::from_utf8(k_bytes) else {
+                continue;
+            };
+            if cand.len() <= lower.len() || cand.contains('\'') {
+                continue;
+            }
+            let proper_only = (val & PROPER_NOUN_ONLY) != 0;
+            // Prefer lowest tier (common words), then concise completions.
+            let score = (tier as u32) * 100 + (cand.len() as u32);
+            if best.as_ref().is_none_or(|b| score < b.1) {
+                let display = if proper_only {
+                    title_case(cand)
+                } else {
+                    cand.to_owned()
+                };
+                best = Some((display, score));
             }
         }
         best.map(|(s, _)| s)
     }
+}
+
+struct SuggestQuery<'a> {
+    lower: &'a str,
+    word_chars: &'a [char],
+    input_title: bool,
+    input_all_upper: bool,
+}
+
+fn consider_candidate(
+    map: &mut HashMap<String, (String, u32)>,
+    cand_lower: &str,
+    display: String,
+    score: u32,
+) {
+    map.entry(cand_lower.to_owned())
+        .and_modify(|e| {
+            if score < e.1 {
+                *e = (display.clone(), score);
+            }
+        })
+        .or_insert((display, score));
 }
 
 /// Returns executable-relative `en.fst` locations for portable tarballs and macOS `.app` bundles.
