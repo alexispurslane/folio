@@ -529,7 +529,7 @@ fn arb_ui_action(profile: SwarmProfile) -> impl Strategy<Value = UiAction> {
             3 => (0usize..8, 0usize..8)
                 .prop_map(|(from_slot, to_slot)| UiAction::MoveBlock { from_slot, to_slot }),
             2 => Just(UiAction::ContextUndo),
-            1 => Just(UiAction::ContextRedo),
+            2 => Just(UiAction::ContextRedo),
         ],
         w_cite => prop_oneof![
             arb_style().prop_map(UiAction::SetDocCitationStyle),

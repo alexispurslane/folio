@@ -534,3 +534,17 @@ fn atomic_multi_block_convert_duplicate_move_delete_and_no_height_bounce_on_edit
     doc.undo().expect("undo image update");
     assert_eq!(doc.block_text(0), "Four");
 }
+
+#[test]
+fn move_block_clears_pending_redo_stack_after_undo() {
+    let mut doc = DocumentBuffer::from_markdown("First\n\nSecond\n\nThird");
+    doc.insert_text(DocPos::new(0, 5), " edited");
+    doc.undo().expect("undo insert");
+    assert_eq!(doc.block_text(0), "First");
+
+    // Reordering starts a fresh edit branch, so CUA redo must not replay the superseded edit.
+    doc.move_block(0, 2, DocPos::ZERO);
+    assert!(doc.redo().is_none(), "move_block must clear redo_indices");
+    assert_eq!(doc.block_text(0), "Second");
+    assert_eq!(doc.block_text(2), "First");
+}
