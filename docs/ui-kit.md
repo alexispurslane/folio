@@ -30,4 +30,4 @@ Every clickable text button belongs to one of four explicit roles. Never invent 
 | Subtle | `kit::subtle_button` | Quiet tinted hover pill with `p.muted_ink` text | Low-stakes inline actions (`Ignore`, `Add`, `Reset`, `Jump`, `Enrich`, `Edit`, `Close`) |
 | Accent chip | `kit::accent_chip` | Soft `p.selection` fill with `p.accent` text and soft accent border | Highlighted top recommendation (`philosophy`) or resettable active filter pill (`1 ignored · Clear`) |
 
-Icon controls use `kit::icon_button` (toolbar/header toggles) or `kit::icon_step_button` (24x24 bordered step buttons with even 14 px icons so integer pixel centering avoids nearest-neighbor stroke decimation).
+Icon controls use `kit::icon_button` (toolbar/header toggles) or `kit::icon_step_button` (24x24 bordered step buttons with even 14 px icons so integer pixel centering avoids nearest-neighbor stroke decimation). Dropdown triggers (`kit::dropdown`) share the same interactive surface fill and crisp border as secondary buttons across all three themes so they read as clickable controls rather than disabled chrome boxes.

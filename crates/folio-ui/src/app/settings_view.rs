@@ -193,18 +193,21 @@ impl FolioApp {
             .into()
     }
 
-    /// Single coherent compound widget unifying the live typeface specimen preview with
-    /// Font family, Font size, and Line height controls.
+    /// Single coherent compound widget unifying Font family, Font size, and Line height
+    /// controls above a live 1:1 typeface specimen preview.
+    ///
+    /// Placing the control strip at the top keeps the `-` / `+` buttons stationary under
+    /// the pointer while the true-size specimen expands downward for larger point sizes.
     fn view_typography_font_compound(&self) -> Element<'_, Message> {
         let p = self.theme.palette();
         let fonts = ArticleFont::all().map(FontChoice);
 
         let preview_content: Element<'_, Message> =
-            if let Some((_, ref handle)) = self.font_preview_cache {
+            if let Some((_, ref handle, logical_h)) = self.font_preview_cache {
                 image(handle.clone())
-                    .width(Length::Fill)
-                    .height(Length::Fixed(142.0))
-                    .content_fit(iced::ContentFit::Contain)
+                    .width(Length::Fixed(505.0))
+                    .height(Length::Fixed(logical_h as f32))
+                    .content_fit(iced::ContentFit::Fill)
                     .into()
             } else {
                 container(
@@ -212,7 +215,7 @@ impl FolioApp {
                         .size(13.0)
                         .color(kit::rgba(p.muted_ink)),
                 )
-                .height(Length::Fixed(142.0))
+                .height(Length::Fixed(136.0))
                 .center_x(Length::Fill)
                 .center_y(Length::Fill)
                 .into()
@@ -266,9 +269,9 @@ impl FolioApp {
         .style(move |_| kit::flat_surface(p.chrome_bg));
 
         container(column![
-            container(preview_content).width(Length::Fill).clip(true),
-            kit::hairline_h(p.border),
             controls_bar,
+            kit::hairline_h(p.border),
+            container(preview_content).width(Length::Fill).clip(true),
         ])
         .width(Length::Fill)
         .padding(1)

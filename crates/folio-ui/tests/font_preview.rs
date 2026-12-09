@@ -25,8 +25,12 @@ fn font_preview_renders_distinct_non_blank_specimens_across_fonts_themes_and_ali
     let img_quattro =
         render_font_preview_rgba(&mut layout, &base_typo, PaperTheme::PaperLight, viewport);
     assert_eq!(img_quattro.width, 1000);
-    assert_eq!(img_quattro.height, 256);
-    assert_eq!(img_quattro.rgba.len(), 1000 * 256 * 4);
+    assert!(img_quattro.logical_height >= 128);
+    assert_eq!(img_quattro.height, img_quattro.logical_height * 2);
+    assert_eq!(
+        img_quattro.rgba.len(),
+        (img_quattro.width as usize) * (img_quattro.height as usize) * 4
+    );
 
     // Must actually draw ink pixels on top of the paper background.
     let bg = PaperTheme::PaperLight.palette().paper;
@@ -127,4 +131,107 @@ fn font_preview_keeps_bottom_margin_unclipped_across_all_bundled_fonts_and_leadi
             );
         }
     }
+}
+
+fn ink_vertical_span_px(rendered: &folio_ui::RenderedFontPreview, theme: PaperTheme) -> u32 {
+    let bg = theme.palette().paper;
+    let bg_r = (bg[0] * 255.0).round() as u8;
+    let bg_g = (bg[1] * 255.0).round() as u8;
+    let bg_b = (bg[2] * 255.0).round() as u8;
+    let stride = (rendered.width as usize) * 4;
+    let mut first_row = None;
+    let mut last_row = None;
+    for y in 0..rendered.height as usize {
+        let row = &rendered.rgba[y * stride..(y + 1) * stride];
+        let has_ink = row.as_chunks::<4>().0.iter().any(|px| {
+            px[0].abs_diff(bg_r) > 8 || px[1].abs_diff(bg_g) > 8 || px[2].abs_diff(bg_b) > 8
+        });
+        if has_ink {
+            if first_row.is_none() {
+                first_row = Some(y as u32);
+            }
+            last_row = Some(y as u32);
+        }
+    }
+    match (first_row, last_row) {
+        (Some(top), Some(bot)) => bot - top + 1,
+        _ => 0,
+    }
+}
+
+#[test]
+fn font_preview_renders_body_at_true_unscaled_size_through_maximum_pt() {
+    let mut layout = ParagraphLayoutEngine::new(FontLibrary::load_default());
+    let viewport = FontPreviewViewport {
+        width_logical: 505,
+        height_logical: 136,
+        scale_factor: 2.0,
+    };
+
+    let render_at = |layout: &mut ParagraphLayoutEngine, size_px: f32| {
+        let typo = TypographyConfig {
+            article_font: ArticleFont::IaWriterQuattro,
+            font_size_px: size_px,
+            line_height_mult: 1.50,
+            ..TypographyConfig::default()
+        };
+        render_font_preview_rgba(layout, &typo, PaperTheme::PaperLight, viewport)
+    };
+
+    let img_14 = render_at(&mut layout, 14.0);
+    let img_18 = render_at(&mut layout, 18.0);
+    let img_22 = render_at(&mut layout, 22.0);
+    let img_28 = render_at(&mut layout, 28.0);
+
+    // Stepping up to maximum size must keep changing the rendered specimen (no 16.2 px clamp).
+    assert!(
+        img_22.rgba != img_28.rgba,
+        "28 pt must render larger than 22 pt"
+    );
+
+    let span_14 = ink_vertical_span_px(&img_14, PaperTheme::PaperLight);
+    let span_18 = ink_vertical_span_px(&img_18, PaperTheme::PaperLight);
+    let span_22 = ink_vertical_span_px(&img_22, PaperTheme::PaperLight);
+    let span_28 = ink_vertical_span_px(&img_28, PaperTheme::PaperLight);
+    assert!(
+        span_14 < span_18 && span_18 < span_22 && span_22 < span_28,
+        "vertical ink span must grow monotonically from 14 pt through 28 pt: {span_14}, {span_18}, {span_22}, {span_28}"
+    );
+}
+
+#[test]
+fn font_preview_renders_true_unclamped_leading_through_maximum_multiplier() {
+    let mut layout = ParagraphLayoutEngine::new(FontLibrary::load_default());
+    let viewport = FontPreviewViewport {
+        width_logical: 505,
+        height_logical: 136,
+        scale_factor: 2.0,
+    };
+
+    let render_at = |layout: &mut ParagraphLayoutEngine, leading: f32| {
+        let typo = TypographyConfig {
+            article_font: ArticleFont::IaWriterMono,
+            font_size_px: 18.0,
+            line_height_mult: leading,
+            ..TypographyConfig::default()
+        };
+        render_font_preview_rgba(layout, &typo, PaperTheme::PaperLight, viewport)
+    };
+
+    let img_140 = render_at(&mut layout, 1.40);
+    let img_185 = render_at(&mut layout, 1.85);
+    let img_240 = render_at(&mut layout, 2.40);
+
+    // Leading above 1.78x must remain unclamped and visibly increase vertical span.
+    assert!(
+        img_185.rgba != img_240.rgba,
+        "2.40x leading must differ from 1.85x"
+    );
+    let span_140 = ink_vertical_span_px(&img_140, PaperTheme::PaperLight);
+    let span_185 = ink_vertical_span_px(&img_185, PaperTheme::PaperLight);
+    let span_240 = ink_vertical_span_px(&img_240, PaperTheme::PaperLight);
+    assert!(
+        span_140 < span_185 && span_185 < span_240,
+        "vertical ink span must grow monotonically with leading: {span_140}, {span_185}, {span_240}"
+    );
 }

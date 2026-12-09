@@ -21,7 +21,7 @@ pub use search_ops::{SearchPanelMode, SearchPanelState};
 pub use widgets::map_global_keyboard_event;
 
 use crate::doc_widget::{DocumentSignal, LiveTabModel, SharedRenderServices};
-use crate::font_preview::{FontPreviewKey, FontPreviewViewport, render_font_preview_handle};
+use crate::font_preview::{FontPreviewKey, FontPreviewViewport, render_font_preview_rgba};
 use crate::match_review::{MatchMinimapData, build_match_minimap_from_spell};
 use crate::render_list::{
     FocusDimmingMode, SearchHighlightOverlay, UiBlockCache, VisibleBlockRect, VisibleCitationRect,
@@ -735,7 +735,7 @@ pub struct FolioApp {
     pub(super) chrome: ChromeState,
     pub(super) recent_files: Vec<PathBuf>,
     pub(super) document_citations: BTreeMap<PathBuf, DocumentCitationSettings>,
-    pub(super) font_preview_cache: Option<(FontPreviewKey, image::Handle)>,
+    pub(super) font_preview_cache: Option<(FontPreviewKey, image::Handle, u32)>,
     pub(super) input: InputState,
     pub(super) words_typed_today: u64,
     pub(super) dragging_tab: Option<DraggedTab>,
@@ -1246,30 +1246,36 @@ impl FolioApp {
     }
 
     pub(super) fn ensure_font_preview_fresh(&mut self) {
-        const PREVIEW_W: u32 = 506;
-        const PREVIEW_H: u32 = 142;
+        const PREVIEW_W: u32 = 505;
+        const PREVIEW_MIN_H: u32 = 136;
         const PREVIEW_SCALE: f32 = 2.0;
-        let key =
-            FontPreviewKey::from_state(&self.typo, self.theme, PREVIEW_W, PREVIEW_H, PREVIEW_SCALE);
+        let key = FontPreviewKey::from_state(
+            &self.typo,
+            self.theme,
+            PREVIEW_W,
+            PREVIEW_MIN_H,
+            PREVIEW_SCALE,
+        );
         if self
             .font_preview_cache
             .as_ref()
-            .is_some_and(|(k, _)| *k == key)
+            .is_some_and(|(k, _, _)| *k == key)
         {
             return;
         }
         if let Ok(mut layout) = self.services.layout.lock() {
-            let handle = render_font_preview_handle(
+            let rendered = render_font_preview_rgba(
                 &mut layout,
                 &self.typo,
                 self.theme,
                 FontPreviewViewport {
                     width_logical: PREVIEW_W,
-                    height_logical: PREVIEW_H,
+                    height_logical: PREVIEW_MIN_H,
                     scale_factor: PREVIEW_SCALE,
                 },
             );
-            self.font_preview_cache = Some((key, handle));
+            let handle = image::Handle::from_rgba(rendered.width, rendered.height, rendered.rgba);
+            self.font_preview_cache = Some((key, handle, rendered.logical_height));
         }
     }
 

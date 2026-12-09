@@ -69,6 +69,7 @@ pub struct FontPreviewViewport {
 pub struct RenderedFontPreview {
     pub width: u32,
     pub height: u32,
+    pub logical_height: u32,
     pub rgba: Vec<u8>,
 }
 
@@ -126,7 +127,77 @@ fn blit_atlas_glyph(
     }
 }
 
-/// Renders a live typography specimen into an RGBA8 buffer at `viewport.scale_factor` resolution.
+struct LaidOutPreviewBlock {
+    shaped: folio_typo::PositionedParagraph,
+    top_trim: f32,
+    used_h: f32,
+}
+
+fn layout_preview_block(
+    layout_engine: &mut ParagraphLayoutEngine,
+    block: &BlockData,
+    preview_typo: &TypographyConfig,
+) -> Option<LaidOutPreviewBlock> {
+    let block_typo = effective_block_typography(block, preview_typo)?;
+    let proj = project_block_data(block, None, |_| None);
+    let shaped = layout_engine.layout_projection(&proj, &block_typo);
+    let top_trim = shaped.lines.first().map_or(0.0, |l| l.y_top);
+    let used_h = shaped.lines.last().map_or(shaped.total_height, |l| {
+        (l.y_top - top_trim) + l.line_height
+    });
+    Some(LaidOutPreviewBlock {
+        shaped,
+        top_trim,
+        used_h,
+    })
+}
+
+fn blit_preview_block(
+    target: &mut GlyphBlitTarget<'_>,
+    atlas: &mut GlyphAtlas,
+    laid: &LaidOutPreviewBlock,
+    origin: (f32, f32, f32),
+) {
+    let (pad_x, cursor_y, scale) = origin;
+    for line in &laid.shaped.lines {
+        let baseline_phys_y = ((cursor_y + (line.baseline_y - laid.top_trim)) * scale).round();
+        for g in &line.glyphs {
+            let phys_x = (pad_x + g.x) * scale;
+            let phys_size = g.font_size * scale;
+            let (key, snapped_x) = GlyphKey::from_position(
+                GlyphRequest {
+                    font_data: &g.font_data,
+                    font_index: g.font_index,
+                    glyph_id: g.glyph_id,
+                    font_size: phys_size,
+                    normalized_coords: g.normalized_coords.as_slice(),
+                },
+                phys_x,
+                RasterMode::Grayscale,
+            );
+            let Some(ag) = atlas.get_or_rasterize_with_coords(
+                &g.font_data,
+                key,
+                g.normalized_coords.as_slice(),
+            ) else {
+                continue;
+            };
+            if ag.width == 0 || ag.height == 0 {
+                continue;
+            }
+            let dst_x0 = snapped_x as i32 + ag.placement_left;
+            let dst_y0 = baseline_phys_y as i32 - ag.placement_top;
+            blit_atlas_glyph(target, atlas, &ag, (dst_x0, dst_y0));
+        }
+    }
+}
+
+/// Renders a live typography specimen at true 1:1 `typo.font_size_px` and
+/// `typo.line_height_mult` into an RGBA8 buffer at `viewport.scale_factor` resolution.
+///
+/// `viewport.height_logical` acts as a minimum height; the returned `logical_height`
+/// expands when larger point sizes or line heights require more vertical room so
+/// every line renders unclipped and unscaled.
 pub fn render_font_preview_rgba(
     layout_engine: &mut ParagraphLayoutEngine,
     typo: &TypographyConfig,
@@ -134,8 +205,42 @@ pub fn render_font_preview_rgba(
     viewport: FontPreviewViewport,
 ) -> RenderedFontPreview {
     let scale = viewport.scale_factor.clamp(1.0, 3.0);
+    let pad_x = 16.0_f32;
+    let pad_y = 14.0_f32;
+    let block_gap = (typo.font_size_px * 0.42).round().max(6.0);
+    let inner_w = (viewport.width_logical as f32 - pad_x * 2.0).max(160.0);
+
+    // Render at exact 1:1 document font size and line height (no artificial scaling or clamping).
+    let preview_typo = TypographyConfig {
+        article_font: typo.article_font,
+        font_size_px: typo.font_size_px,
+        line_height_mult: typo.line_height_mult,
+        measure_px: inner_w,
+        alignment: typo.alignment,
+        enable_ligatures: typo.enable_ligatures,
+        enable_hyphenation: typo.enable_hyphenation,
+        enable_hanging_punctuation: typo.enable_hanging_punctuation,
+        hanging_indent_px: 0.0,
+        display_scale: 1.0,
+    };
+
+    let heading_block = BlockData::heading(3, PREVIEW_HEADING);
+    let body_block = BlockData::text(PREVIEW_BODY);
+    let laid_blocks: Vec<LaidOutPreviewBlock> = [&heading_block, &body_block]
+        .into_iter()
+        .filter_map(|b| layout_preview_block(layout_engine, b, &preview_typo))
+        .collect();
+
+    let mut content_h = pad_y;
+    for (idx, laid) in laid_blocks.iter().enumerate() {
+        if idx > 0 {
+            content_h += block_gap;
+        }
+        content_h += laid.used_h;
+    }
+    let logical_height = ((content_h + pad_y).ceil() as u32).max(viewport.height_logical);
     let phys_w = ((viewport.width_logical as f32) * scale).round().max(1.0) as u32;
-    let phys_h = ((viewport.height_logical as f32) * scale).round().max(1.0) as u32;
+    let phys_h = ((logical_height as f32) * scale).round().max(1.0) as u32;
 
     let palette = theme.palette();
     let fg_lin = [
@@ -155,31 +260,7 @@ pub fn render_font_preview_rgba(
         rgba.extend_from_slice(&bg_u8);
     }
 
-    let pad_x = 16.0_f32;
-    let pad_y = 11.0_f32;
-    let inner_w = (viewport.width_logical as f32 - pad_x * 2.0).max(160.0);
-
-    // Clamp preview size and leading gently so even extreme settings (28 pt / 2.4x) stay
-    // legible and unclipped inside the fixed-height specimen box while clearly showing changes.
-    let preview_size = (typo.font_size_px * 0.74).clamp(11.0, 16.2);
-    let preview_leading = typo.line_height_mult.clamp(1.15, 1.78);
-    let preview_typo = TypographyConfig {
-        article_font: typo.article_font,
-        font_size_px: preview_size,
-        line_height_mult: preview_leading,
-        measure_px: inner_w,
-        alignment: typo.alignment,
-        enable_ligatures: typo.enable_ligatures,
-        enable_hyphenation: typo.enable_hyphenation,
-        enable_hanging_punctuation: typo.enable_hanging_punctuation,
-        hanging_indent_px: 0.0,
-        display_scale: 1.0,
-    };
-
-    let heading_block = BlockData::heading(2, PREVIEW_HEADING);
-    let body_block = BlockData::text(PREVIEW_BODY);
-
-    let mut atlas = GlyphAtlas::new(512, 512);
+    let mut atlas = GlyphAtlas::new(1024, 1024);
     let mut cursor_y = pad_y;
     let mut target = GlyphBlitTarget {
         rgba: &mut rgba,
@@ -188,59 +269,18 @@ pub fn render_font_preview_rgba(
         fg_lin,
     };
 
-    for block in [&heading_block, &body_block] {
-        let Some(mut block_typo) = effective_block_typography(block, &preview_typo) else {
-            continue;
-        };
-        if matches!(block, BlockData::Heading { .. }) {
-            block_typo.font_size_px = (preview_size * 1.16).clamp(13.5, 19.5);
-            block_typo.line_height_mult = 1.18;
+    for (idx, laid) in laid_blocks.iter().enumerate() {
+        if idx > 0 {
+            cursor_y += block_gap;
         }
-        let proj = project_block_data(block, None, |_| None);
-        let shaped = layout_engine.layout_projection(&proj, &block_typo);
-        // Trim any intrinsic top block margin from Heading layout so the specimen starts cleanly at `pad_y`.
-        let top_trim = shaped.lines.first().map_or(0.0, |l| l.y_top);
-
-        for line in &shaped.lines {
-            let baseline_phys_y = ((cursor_y + (line.baseline_y - top_trim)) * scale).round();
-            for g in &line.glyphs {
-                let phys_x = (pad_x + g.x) * scale;
-                let phys_size = g.font_size * scale;
-                let (key, snapped_x) = GlyphKey::from_position(
-                    GlyphRequest {
-                        font_data: &g.font_data,
-                        font_index: g.font_index,
-                        glyph_id: g.glyph_id,
-                        font_size: phys_size,
-                        normalized_coords: g.normalized_coords.as_slice(),
-                    },
-                    phys_x,
-                    RasterMode::Grayscale,
-                );
-                let Some(ag) = atlas.get_or_rasterize_with_coords(
-                    &g.font_data,
-                    key,
-                    g.normalized_coords.as_slice(),
-                ) else {
-                    continue;
-                };
-                if ag.width == 0 || ag.height == 0 {
-                    continue;
-                }
-                let dst_x0 = snapped_x as i32 + ag.placement_left;
-                let dst_y0 = baseline_phys_y as i32 - ag.placement_top;
-                blit_atlas_glyph(&mut target, &atlas, &ag, (dst_x0, dst_y0));
-            }
-        }
-        let used_h = shaped.lines.last().map_or(shaped.total_height, |l| {
-            (l.y_top - top_trim) + l.line_height
-        });
-        cursor_y += used_h + 7.0;
+        blit_preview_block(&mut target, &mut atlas, laid, (pad_x, cursor_y, scale));
+        cursor_y += laid.used_h;
     }
 
     RenderedFontPreview {
         width: phys_w,
         height: phys_h,
+        logical_height,
         rgba,
     }
 }

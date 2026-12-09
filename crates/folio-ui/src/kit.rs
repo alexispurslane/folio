@@ -82,6 +82,56 @@ fn accent_hover_color(p: ThemePalette) -> Color {
     )
 }
 
+/// Interactive button/dropdown surface that lifts cleanly off `p.chrome_bg` across all themes.
+fn control_button_bg(p: ThemePalette, hovered: bool) -> Color {
+    if is_dark_palette(p) {
+        let lift = if hovered { 0.054 } else { 0.022 };
+        Color::from_rgba(
+            (p.code_bg[0] + lift).clamp(0.0, 1.0),
+            (p.code_bg[1] + lift).clamp(0.0, 1.0),
+            (p.code_bg[2] + lift * 1.1).clamp(0.0, 1.0),
+            1.0,
+        )
+    } else if hovered {
+        rgba(p.code_bg)
+    } else {
+        rgba(p.paper)
+    }
+}
+
+/// Crisp physical outline for secondary buttons and dropdown triggers (stronger than flat hairlines).
+fn control_button_border(p: ThemePalette) -> Color {
+    if is_dark_palette(p) {
+        Color::from_rgba(
+            (p.border[0] + 0.06).clamp(0.0, 1.0),
+            (p.border[1] + 0.06).clamp(0.0, 1.0),
+            (p.border[2] + 0.06).clamp(0.0, 1.0),
+            1.0,
+        )
+    } else {
+        Color::from_rgba(
+            (p.border[0] * 0.90).clamp(0.0, 1.0),
+            (p.border[1] * 0.90).clamp(0.0, 1.0),
+            (p.border[2] * 0.90).clamp(0.0, 1.0),
+            1.0,
+        )
+    }
+}
+
+/// Readable chevron affordance color for dropdown triggers.
+fn dropdown_handle_color(p: ThemePalette, active: bool) -> Color {
+    if active {
+        return rgba(p.accent);
+    }
+    let t = 0.55_f32;
+    Color::from_rgba(
+        p.muted_ink[0] + (p.ink[0] - p.muted_ink[0]) * t,
+        p.muted_ink[1] + (p.ink[1] - p.muted_ink[1]) * t,
+        p.muted_ink[2] + (p.ink[2] - p.muted_ink[2]) * t,
+        1.0,
+    )
+}
+
 /// Wraps any element in a container tagged with a stable widget [`Id`].
 pub fn with_id<'a, Message: 'a>(
     id: &'static str,
@@ -305,14 +355,10 @@ pub fn secondary_button<'a, Message: Clone + 'a>(
 pub fn secondary_button_style(status: button::Status, p: ThemePalette) -> button::Style {
     let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
     button::Style {
-        background: Some(Background::Color(rgba(if hovered {
-            p.code_bg
-        } else {
-            p.paper
-        }))),
+        background: Some(Background::Color(control_button_bg(p, hovered))),
         text_color: rgba(p.ink),
         border: Border {
-            color: rgba(p.border),
+            color: control_button_border(p),
             width: 1.0,
             radius: 6.0.into(),
         },
@@ -785,17 +831,23 @@ where
         .menu_style(move |_| pick_list_menu_style(p))
 }
 
-/// Standard Folio pick list trigger style.
+/// Standard Folio pick list trigger style matching [`secondary_button_style`] so
+/// dropdowns read as interactive button controls rather than flat chrome boxes.
 pub fn pick_list_style(status: pick_list::Status, p: ThemePalette) -> pick_list::Style {
-    let border_col = match status {
-        pick_list::Status::Hovered | pick_list::Status::Opened { .. } => rgba(p.accent),
-        _ => rgba(p.border),
+    let active = matches!(
+        status,
+        pick_list::Status::Hovered | pick_list::Status::Opened { .. }
+    );
+    let border_col = if active {
+        rgba(p.accent)
+    } else {
+        control_button_border(p)
     };
     pick_list::Style {
         text_color: rgba(p.ink),
         placeholder_color: rgba(p.muted_ink),
-        handle_color: rgba(p.muted_ink),
-        background: Background::Color(rgba(p.chrome_bg)),
+        handle_color: dropdown_handle_color(p, active),
+        background: Background::Color(control_button_bg(p, active)),
         border: Border {
             color: border_col,
             width: 1.0,
