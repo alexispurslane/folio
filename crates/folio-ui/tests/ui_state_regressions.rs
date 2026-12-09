@@ -57,11 +57,17 @@ fn keyboard_pane_split_preserves_dirty_indicator_on_new_sibling_tab() {
     app.check_internal_invariants();
     let snap = app.inspect_ui_state();
     assert_eq!(snap.panes.len(), 2);
-    for (pid, tabs, _) in &snap.panes {
-        assert_eq!(tabs.len(), 1, "pane {pid:?} should hold one shared tab");
+    for pane in &snap.panes {
+        assert_eq!(
+            pane.tabs.len(),
+            1,
+            "pane {:?} should hold one shared tab",
+            pane.pane_id
+        );
         assert!(
-            tabs[0].1,
-            "pane {pid:?} sibling tab for a dirty document must also carry dirty = true"
+            pane.tabs[0].1,
+            "pane {:?} sibling tab for a dirty document must also carry dirty = true",
+            pane.pane_id
         );
     }
 }

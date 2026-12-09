@@ -1,25 +1,28 @@
-//! Prototype: Red-Green Stateful Model-Based Property Testing for Folio's Iced UI.
+//! Two-layer headless stateful model-based property testing for Folio's Iced UI.
 //!
-//! Demonstrates two complementary headless UI PBT layers that replace slow, LLM-driven Sway QA
-//! for functional correctness while shrinking any failure to a minimal reproducible action trace:
+//! 1. **Layer 1 (Elm State + Block/Text Buffer + Nested Pane Geometry + Render-Cache + Persistence):**
+//!    Generates swarm-weighted sequences of `UiAction`s covering:
+//!    - Tabs, nested binary splits, 5-zone drag-and-drop, and pane collapse
+//!    - Full block and plain-`String` text editing (`TypeInBlock` at Start/Middle/End, `PressEnter`,
+//!      `PressBackspace`, `InsertBlock` between existing blocks or at end, `ConvertBlock` across
+//!      all 10 block types, `DuplicateBlock`, `DeleteBlock`, `MoveBlock`, `ContextUndo`, `ContextRedo`)
+//!    - Per-document vs global default citations, sidebars, Settings, File menu, Escape dismissal,
+//!      lossless `.folio` save, and cold relaunch from `settings.json` + disk
 //!
-//! 1. **Layer 1 (Elm State + Multi-Pane Render-Cache + Persistence Model Checker):**
-//!    Generates swarm-weighted sequences of `UiAction`s (tabs, splits, 5-zone drag-and-drop,
-//!    typing, headings, spellcheck typos, per-document vs global default citations, sidebars,
-//!    Settings, File menu, Escape dismissal, Save, and cold relaunch from `settings.json`),
-//!    executes each action on BOTH the real `FolioApp` and a ~160-line independent
-//!    `ReferenceUiModel`, and also cross-checks every visible pane's cached `UiBlockCache` frame
-//!    against a fresh uncached reference render.
+//!    Executes every action on BOTH `FolioApp` and an independent `ReferenceUiModel` (with zero
+//!    readback from `FolioApp`), checking exact block types/strings, derived word/paragraph/heading
+//!    counts, normalized nested `PaneRect` geometry, differential spellcheck, and multi-pane
+//!    cached-vs-uncached render frames.
 //!
-//! 2. **Layer 2 (Real Iced Widget-Tree & Hit-Test Event Simulator PBT):**
+//! 2. **Layer 2 (Real Iced Widget-Tree, Hit-Test & Laid-Out Pane Geometry Simulator PBT):**
 //!    Drives the unmodified `FolioApp::view()` through `iced_test::Simulator` (pure-CPU
-//!    `tiny-skia` backend at 1280x800, zero Wayland/Sway/GPU), executing real widget-tree clicks,
-//!    4 px container-padding clicks (catching missing `opaque(...)` backdrop leaks), submenu
-//!    switches, drag-and-drop across laid-out drop-zone bounds, GNOME Settings native controls,
-//!    and `Escape` key taps via the shared `map_global_keyboard_event` production function.
+//!    `tiny-skia` backend at 1280x800, zero Wayland/Sway/GPU), verifying real clicks, inner-padding
+//!    `opaque(...)` isolation, submenu switches, nested multi-pane drag-and-drop splits, GNOME
+//!    Settings controls, `Escape` dismissal, and exact laid-out pixel bounds of `"workspace-root"`
+//!    and every `"workspace-pane-{id}"` against normalized `PaneRect` geometry.
 
 use folio_cite::{BibliographyPlacement, CitationStyle};
-use folio_core::{EditorCommand, KeymapMode};
+use folio_core::{BlockType, EditorCommand, KeymapMode};
 use folio_spell::{PersonalDictionary, SpellDictionary};
 use folio_typo::{AlignmentMode, ArticleFont, FontLibrary, RasterMode};
 use folio_ui::app::{
@@ -28,10 +31,12 @@ use folio_ui::app::{
     map_global_keyboard_event,
 };
 use folio_ui::settings::{AppSettings, DocumentCitationSettings, MAX_RECENT_FILES};
-use folio_ui::{DocumentSignal, DropZone, FocusDimmingMode, PaneId, PaperTheme};
+use folio_ui::{
+    DocumentSignal, DropZone, FocusDimmingMode, PaneId, PaneRect, PaperTheme, SplitAxis,
+};
 use iced::keyboard;
 use iced::mouse;
-use iced::{Event, Point, Settings as IcedSettings, Size};
+use iced::{Event, Point, Rectangle, Settings as IcedSettings, Size};
 use iced_test::Simulator;
 use proptest::prelude::*;
 use std::collections::{BTreeMap, HashSet};
@@ -82,50 +87,147 @@ fn ensure_cpu_simulator_backend() {
 struct FixtureSpec {
     filename: &'static str,
     markdown: &'static str,
-    initial_headings: &'static [(u8, &'static str)],
-    /// Misspelled tokens present in `markdown` (only counted when a real dictionary is loaded).
-    initial_typos: usize,
+    initial_blocks: &'static [(BlockType, &'static str)],
 }
 
 const FIXTURES: &[FixtureSpec] = &[
     FixtureSpec {
         filename: "alpha.md",
         markdown: "# Alpha Essay\n\nHeidegger studies philosohy and epistmology in the first pane.\n\n## Parts\n\nEvery part belongs to a whole.",
-        initial_headings: &[(1, "Alpha Essay"), (2, "Parts")],
-        initial_typos: 2,
+        initial_blocks: &[
+            (BlockType::Heading1, "Alpha Essay"),
+            (
+                BlockType::Text,
+                "Heidegger studies philosohy and epistmology in the first pane.",
+            ),
+            (BlockType::Heading2, "Parts"),
+            (BlockType::Text, "Every part belongs to a whole."),
+        ],
     },
     FixtureSpec {
         filename: "beta.md",
         markdown: "# Beta Notes\n\nPhenomenology explores lived experience in the second pane.",
-        initial_headings: &[(1, "Beta Notes")],
-        initial_typos: 0,
+        initial_blocks: &[
+            (BlockType::Heading1, "Beta Notes"),
+            (
+                BlockType::Text,
+                "Phenomenology explores lived experience in the second pane.",
+            ),
+        ],
     },
     FixtureSpec {
         filename: "gamma.md",
         markdown: "# Gamma Draft\n\nMereology examines parts and wholes with a third paragraph.\n\n## Modalities\n\nSupervenience links ontology across worlds.",
-        initial_headings: &[(1, "Gamma Draft"), (2, "Modalities")],
-        initial_typos: 0,
+        initial_blocks: &[
+            (BlockType::Heading1, "Gamma Draft"),
+            (
+                BlockType::Text,
+                "Mereology examines parts and wholes with a third paragraph.",
+            ),
+            (BlockType::Heading2, "Modalities"),
+            (BlockType::Text, "Supervenience links ontology across worlds."),
+        ],
     },
     FixtureSpec {
         filename: "delta.md",
         markdown: "# Delta Study\n\nOne clear sentence with hylomoprhism misspelled once.",
-        initial_headings: &[(1, "Delta Study")],
-        initial_typos: 1,
+        initial_blocks: &[
+            (BlockType::Heading1, "Delta Study"),
+            (
+                BlockType::Text,
+                "One clear sentence with hylomoprhism misspelled once.",
+            ),
+        ],
     },
 ];
 
-const TEXT_SNIPPETS: &[(&str, usize)] = &[
-    (" clear prose", 0),
-    (" and teh", 1),
-    (" with recieve", 1),
-    (" regarding Dasein", 0),
+/// Exact block sequence of Folio's built-in `Welcome.folio` draft for cold-boot without CLI files.
+const WELCOME_BLOCKS: &[(BlockType, &str)] = &[
+    (BlockType::Heading1, "Welcome to Folio"),
+    (
+        BlockType::Text,
+        "Folio is a native block-based Markdown writer for long-form essays and academic manuscripts. Place the cursor inside any **bold**, *italic*, or `code` span to edit its raw Markdown in place, and move outside to read clean typeset prose.",
+    ),
+    (BlockType::Heading2, "Print Typography and Mathematics"),
+    (
+        BlockType::Text,
+        "Every paragraph uses OpenType ligatures, Liang dictionary hyphenation, optical hanging punctuation, and Knuth-Plass line breaking in **iA Writer Quattro**, **iA Writer Duospace**, **iA Writer Mono**, or **STIX Two Text**.",
+    ),
+    (
+        BlockType::Text,
+        "Inline math such as $E = mc^2$ renders through the GPU glyph atlas using STIX Two Math, and display equations sit centered on the page:",
+    ),
+    (
+        BlockType::Latex,
+        "\\int_0^\\infty e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}",
+    ),
+    (
+        BlockType::Quote,
+        "Good typography makes structure visible before a reader notices the formatting.",
+    ),
+    (BlockType::Heading2, "Blocks, Emacs Editing, and Citations"),
+    (
+        BlockType::BulletItem,
+        "Hover over any block to reorder it with the left drag gripper, click the gripper to turn it into another block type, or click the `+` bar below it to insert a new block.",
+    ),
+    (
+        BlockType::BulletItem,
+        "Type Markdown shortcuts like `# `, `- `, `1. `, `> `, `---`, `$$`, or triple backticks at the start of a text block.",
+    ),
+    (
+        BlockType::BulletItem,
+        "Move with `C-f`, `C-b`, `C-n`, `C-p`, `C-a`, `C-e`, `M-f`, and `M-b`, or select across blocks with `Shift+Arrow` and click-drag.",
+    ),
+    (
+        BlockType::BulletItem,
+        "Kill and yank with `C-k`, `C-w`, `M-w`, `C-y`, `M-y`, search the kill ring with `C-c y`, and undo losslessly with `C-/`.",
+    ),
+    (
+        BlockType::NumberedItem,
+        "Press `Enter` at the end of a block to create the next block automatically.",
+    ),
+    (
+        BlockType::NumberedItem,
+        "Press `Enter` at the start of a block to insert a blank block above it.",
+    ),
+    (
+        BlockType::NumberedItem,
+        "Type `[@` anywhere to search synced browser bookmarks and press `Tab` to insert an MLA or Chicago citation.",
+    ),
+    (
+        BlockType::Code,
+        "fn hello_folio(blocks: usize) {\nprintln!(\"Ready with {blocks} typed blocks.\");\n}",
+    ),
+    (
+        BlockType::Table,
+        "| Shortcut | Action |\n| `C-c c` | Toggle Document Citations drawer |\n| `C-c b` | Toggle Library drawer |\n| `C-c o` | Toggle Heading Outline drawer |\n| `C-c y` | Open Fuzzy Kill Ring picker |",
+    ),
 ];
 
-const HEADING_TITLES: &[&str] = &[
-    "Section One",
-    "Modal Extension",
-    "Ontology Notes",
-    "Final Remarks",
+const SAVE_SLOT_COUNT: usize = 4;
+
+/// Text snippets mixing plain words, typos, and multi-byte UTF-8 glyphs so byte-offset slicing,
+/// word counts, Outline syncing, and spellcheck are exercised across Start/Middle/End positions.
+const TEXT_SNIPPETS: &[&str] = &[
+    " clear prose",
+    " and teh",
+    " with recieve",
+    " regarding Dasein",
+    " différance ",
+    "Note: ",
+];
+
+const EDITABLE_BLOCK_TYPES: &[BlockType] = &[
+    BlockType::Text,
+    BlockType::Heading1,
+    BlockType::Heading2,
+    BlockType::Heading3,
+    BlockType::BulletItem,
+    BlockType::NumberedItem,
+    BlockType::Quote,
+    BlockType::Code,
+    BlockType::Latex,
+    BlockType::Divider,
 ];
 
 // =========================================================================
@@ -156,6 +258,32 @@ impl SimDropZone {
 }
 
 #[derive(Debug, Clone, Copy)]
+enum BlockOffsetPos {
+    Start,
+    Middle,
+    End,
+}
+
+impl BlockOffsetPos {
+    fn byte_offset(self, text: &str) -> usize {
+        match self {
+            Self::Start => 0,
+            Self::End => text.len(),
+            Self::Middle => {
+                let chars = text.chars().count();
+                if chars <= 1 {
+                    text.len()
+                } else {
+                    text.char_indices()
+                        .nth(chars / 2)
+                        .map_or(text.len(), |(b, _)| b)
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
 enum TypoMutation {
     Theme(PaperTheme),
     Font(ArticleFont),
@@ -174,7 +302,7 @@ enum TypoMutation {
 enum UiAction {
     // Document & tab lifecycle
     NewTab,
-    OpenFixture(usize),
+    OpenFixtureOrSaved(usize),
     SelectTab { pane_slot: usize, tab_slot: usize },
     CloseTab { pane_slot: usize, tab_slot: usize },
     SaveActiveToSlot(usize),
@@ -194,14 +322,37 @@ enum UiAction {
     CloseCurrentPane,
     KeepOnlyCurrentPane,
 
-    // Prose, heading, block-menu & spell-fix edits
-    InsertText(usize),
-    AppendHeading { level: u8, title_idx: usize },
+    // Block structure, plain-text typing, Enter, Backspace, reorder & lossless Undo/Redo
+    TypeInBlock {
+        block_slot: usize,
+        pos_kind: BlockOffsetPos,
+        snippet_idx: usize,
+    },
+    PressEnter {
+        block_slot: usize,
+        pos_kind: BlockOffsetPos,
+    },
+    PressBackspace {
+        block_slot: usize,
+        pos_kind: BlockOffsetPos,
+    },
+    InsertBlock {
+        after_slot: usize,
+        at_end: bool,
+        block_type: BlockType,
+    },
+    ConvertBlock {
+        block_slot: usize,
+        target: BlockType,
+    },
     DuplicateBlock(usize),
     DeleteBlock(usize),
-    ConvertBlock { block_slot: usize, to_code: bool },
-    AutoCorrectAll,
+    MoveBlock {
+        from_slot: usize,
+        to_slot: usize,
+    },
     ContextUndo,
+    ContextRedo,
 
     // Sidebars & right Inspector
     ToggleOutline,
@@ -224,8 +375,8 @@ enum UiAction {
     MutateSetting(TypoMutation),
     PressEscape,
 
-    // Cold relaunch from persisted settings.json
-    Relaunch { cli_fixture: Option<usize> },
+    // Cold relaunch from persisted settings.json + saved .folio / fixture files
+    Relaunch { cli_slot: Option<usize> },
 }
 
 fn arb_style() -> impl Strategy<Value = CitationStyle> {
@@ -252,6 +403,18 @@ fn arb_drop_zone() -> impl Strategy<Value = SimDropZone> {
         Just(SimDropZone::Center),
         (0usize..4).prop_map(SimDropZone::TabSlot),
     ]
+}
+
+fn arb_offset_pos() -> impl Strategy<Value = BlockOffsetPos> {
+    prop_oneof![
+        Just(BlockOffsetPos::Start),
+        Just(BlockOffsetPos::Middle),
+        Just(BlockOffsetPos::End),
+    ]
+}
+
+fn arb_block_type() -> impl Strategy<Value = BlockType> {
+    (0usize..EDITABLE_BLOCK_TYPES.len()).prop_map(|i| EDITABLE_BLOCK_TYPES[i])
 }
 
 fn arb_typo_mutation() -> impl Strategy<Value = TypoMutation> {
@@ -294,31 +457,34 @@ fn arb_typo_mutation() -> impl Strategy<Value = TypoMutation> {
     ]
 }
 
-/// Swarm profiles vary action weights across generated histories so tiling-heavy, citation-heavy,
-/// editing-heavy, and persistence-heavy sequences all receive deep exploration.
+/// Swarm profiles vary action weights across generated histories so tiling-heavy,
+/// block-editing-heavy, citation-heavy, and persistence-heavy sequences all get deep exploration.
 #[derive(Debug, Clone, Copy)]
 enum SwarmProfile {
     Balanced,
     TilingHeavy,
+    BlocksAndEditingHeavy,
     CitationsHeavy,
     ChromeAndRelaunch,
 }
 
 fn arb_ui_action(profile: SwarmProfile) -> impl Strategy<Value = UiAction> {
     let (w_tabs, w_tile, w_edit, w_cite, w_chrome, w_relaunch) = match profile {
-        SwarmProfile::Balanced => (12, 16, 12, 14, 16, 4),
-        SwarmProfile::TilingHeavy => (16, 36, 8, 6, 8, 2),
-        SwarmProfile::CitationsHeavy => (12, 8, 6, 32, 10, 8),
-        SwarmProfile::ChromeAndRelaunch => (10, 8, 10, 12, 32, 10),
+        SwarmProfile::Balanced => (12, 16, 22, 12, 14, 4),
+        SwarmProfile::TilingHeavy => (14, 38, 12, 6, 8, 2),
+        SwarmProfile::BlocksAndEditingHeavy => (8, 8, 46, 6, 8, 4),
+        SwarmProfile::CitationsHeavy => (12, 8, 10, 32, 10, 8),
+        SwarmProfile::ChromeAndRelaunch => (10, 8, 12, 10, 30, 10),
     };
 
+    let open_choices = FIXTURES.len() + SAVE_SLOT_COUNT;
     prop_oneof![
         w_tabs => prop_oneof![
             Just(UiAction::NewTab),
-            (0usize..FIXTURES.len()).prop_map(UiAction::OpenFixture),
+            (0usize..open_choices).prop_map(UiAction::OpenFixtureOrSaved),
             (0usize..4, 0usize..6).prop_map(|(pane_slot, tab_slot)| UiAction::SelectTab { pane_slot, tab_slot }),
             (0usize..4, 0usize..6).prop_map(|(pane_slot, tab_slot)| UiAction::CloseTab { pane_slot, tab_slot }),
-            (0usize..4).prop_map(UiAction::SaveActiveToSlot),
+            (0usize..SAVE_SLOT_COUNT).prop_map(UiAction::SaveActiveToSlot),
         ],
         w_tile => prop_oneof![
             (0usize..4, 0usize..6, 0usize..4, arb_drop_zone()).prop_map(
@@ -338,15 +504,32 @@ fn arb_ui_action(profile: SwarmProfile) -> impl Strategy<Value = UiAction> {
             Just(UiAction::KeepOnlyCurrentPane),
         ],
         w_edit => prop_oneof![
-            3 => (0usize..TEXT_SNIPPETS.len()).prop_map(UiAction::InsertText),
-            2 => (1u8..=3, 0usize..HEADING_TITLES.len())
-                .prop_map(|(level, title_idx)| UiAction::AppendHeading { level, title_idx }),
-            1 => (0usize..6).prop_map(UiAction::DuplicateBlock),
-            1 => (0usize..6).prop_map(UiAction::DeleteBlock),
-            1 => (0usize..6, any::<bool>())
-                .prop_map(|(block_slot, to_code)| UiAction::ConvertBlock { block_slot, to_code }),
-            1 => Just(UiAction::AutoCorrectAll),
-            1 => Just(UiAction::ContextUndo),
+            4 => (0usize..8, arb_offset_pos(), 0usize..TEXT_SNIPPETS.len()).prop_map(
+                |(block_slot, pos_kind, snippet_idx)| UiAction::TypeInBlock {
+                    block_slot,
+                    pos_kind,
+                    snippet_idx,
+                }
+            ),
+            4 => (0usize..8, arb_offset_pos())
+                .prop_map(|(block_slot, pos_kind)| UiAction::PressEnter { block_slot, pos_kind }),
+            4 => (0usize..8, arb_offset_pos())
+                .prop_map(|(block_slot, pos_kind)| UiAction::PressBackspace { block_slot, pos_kind }),
+            3 => (0usize..8, any::<bool>(), arb_block_type()).prop_map(
+                |(after_slot, at_end, block_type)| UiAction::InsertBlock {
+                    after_slot,
+                    at_end,
+                    block_type,
+                }
+            ),
+            3 => (0usize..8, arb_block_type())
+                .prop_map(|(block_slot, target)| UiAction::ConvertBlock { block_slot, target }),
+            2 => (0usize..8).prop_map(UiAction::DuplicateBlock),
+            2 => (0usize..8).prop_map(UiAction::DeleteBlock),
+            3 => (0usize..8, 0usize..8)
+                .prop_map(|(from_slot, to_slot)| UiAction::MoveBlock { from_slot, to_slot }),
+            2 => Just(UiAction::ContextUndo),
+            1 => Just(UiAction::ContextRedo),
         ],
         w_cite => prop_oneof![
             arb_style().prop_map(UiAction::SetDocCitationStyle),
@@ -383,8 +566,8 @@ fn arb_ui_action(profile: SwarmProfile) -> impl Strategy<Value = UiAction> {
             arb_typo_mutation().prop_map(UiAction::MutateSetting),
             Just(UiAction::PressEscape),
         ],
-        w_relaunch => prop::option::of(0usize..FIXTURES.len())
-            .prop_map(|cli_fixture| UiAction::Relaunch { cli_fixture }),
+        w_relaunch => prop::option::of(0usize..open_choices)
+            .prop_map(|cli_slot| UiAction::Relaunch { cli_slot }),
     ]
 }
 
@@ -392,55 +575,680 @@ fn arb_action_trace() -> impl Strategy<Value = (SwarmProfile, Vec<UiAction>)> {
     prop_oneof![
         Just(SwarmProfile::Balanced),
         Just(SwarmProfile::TilingHeavy),
+        Just(SwarmProfile::BlocksAndEditingHeavy),
         Just(SwarmProfile::CitationsHeavy),
         Just(SwarmProfile::ChromeAndRelaunch),
     ]
     .prop_flat_map(|profile| {
         (
             Just(profile),
-            prop::collection::vec(arb_ui_action(profile), 10..42),
+            prop::collection::vec(arb_ui_action(profile), 12..46),
         )
     })
 }
 
 // =========================================================================
-// Independent Simplified Stateful Reference Model (~180 lines)
+// Independent Simplified Reference Model:
+//   1. `ModelBlock` + `ModelDoc` (plain `Vec<(BlockType, String)>` + lossless undo/redo)
+//   2. `ModelLayout` (recursive binary split tree -> normalized `[0, 1]^2` `PaneRect`s)
+//   3. `ReferenceUiModel` (zero readbacks from `FolioApp`)
 // =========================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ModelBlock {
+    kind: BlockType,
+    text: String,
+}
+
+impl ModelBlock {
+    fn new(kind: BlockType, text: impl Into<String>) -> Self {
+        Self {
+            kind,
+            text: text.into(),
+        }
+    }
+
+    fn empty_text() -> Self {
+        Self::new(BlockType::Text, String::new())
+    }
+
+    fn from_pairs(pairs: &[(BlockType, &str)]) -> Vec<Self> {
+        pairs.iter().map(|&(k, t)| Self::new(k, t)).collect()
+    }
+
+    fn allows_internal_newlines(&self) -> bool {
+        matches!(self.kind, BlockType::Code | BlockType::Latex | BlockType::Table)
+    }
+
+    fn supports_inline_markdown(&self) -> bool {
+        matches!(
+            self.kind,
+            BlockType::Text
+                | BlockType::Heading1
+                | BlockType::Heading2
+                | BlockType::Heading3
+                | BlockType::Heading4
+                | BlockType::Heading5
+                | BlockType::Heading6
+                | BlockType::BulletItem
+                | BlockType::NumberedItem
+                | BlockType::Quote
+                | BlockType::BibliographyEntry
+        )
+    }
+
+    fn is_text_editable(&self) -> bool {
+        !matches!(
+            self.kind,
+            BlockType::Divider
+                | BlockType::Table
+                | BlockType::Image
+                | BlockType::BibliographyEntry
+        )
+    }
+
+    fn word_count(&self) -> usize {
+        match self.kind {
+            BlockType::Divider => 0,
+            BlockType::Table => self
+                .text
+                .lines()
+                .flat_map(|line| line.trim().trim_matches('|').split('|'))
+                .map(|cell| cell.split_whitespace().count())
+                .sum(),
+            _ => self.text.split_whitespace().count(),
+        }
+    }
+
+    fn is_non_empty(&self) -> bool {
+        match self.kind {
+            BlockType::Divider | BlockType::Table => true,
+            _ => !self.text.trim().is_empty(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ModelUndoEntry {
+    before: Vec<ModelBlock>,
+}
 
 #[derive(Debug, Clone)]
 struct ModelDoc {
     title: String,
     path: Option<PathBuf>,
     dirty: bool,
-    headings: Vec<(u8, String)>,
-    typos: usize,
+    blocks: Vec<ModelBlock>,
+    undo_log: Vec<ModelUndoEntry>,
+    undo_cursor: Option<usize>,
+    redo_indices: Vec<usize>,
     citation_style: CitationStyle,
     placement: BibliographyPlacement,
     has_custom_citations: bool,
 }
 
+impl ModelDoc {
+    fn new(
+        title: String,
+        path: Option<PathBuf>,
+        blocks: Vec<ModelBlock>,
+        citation_style: CitationStyle,
+        placement: BibliographyPlacement,
+        has_custom_citations: bool,
+    ) -> Self {
+        Self {
+            title,
+            path,
+            dirty: false,
+            blocks,
+            undo_log: Vec::new(),
+            undo_cursor: None,
+            redo_indices: Vec::new(),
+            citation_style,
+            placement,
+            has_custom_citations,
+        }
+    }
+
+    fn blocks_view(&self) -> Vec<(BlockType, String)> {
+        self.blocks
+            .iter()
+            .map(|b| (b.kind, b.text.clone()))
+            .collect()
+    }
+
+    fn word_count(&self) -> usize {
+        self.blocks.iter().map(ModelBlock::word_count).sum()
+    }
+
+    fn paragraph_count(&self) -> usize {
+        self.blocks.iter().filter(|b| b.is_non_empty()).count()
+    }
+
+    fn headings(&self) -> Vec<(u8, String)> {
+        self.blocks
+            .iter()
+            .filter_map(|b| {
+                let level = match b.kind {
+                    BlockType::Heading1 => 1,
+                    BlockType::Heading2 => 2,
+                    BlockType::Heading3 => 3,
+                    BlockType::Heading4 => 4,
+                    BlockType::Heading5 => 5,
+                    BlockType::Heading6 => 6,
+                    _ => return None,
+                };
+                Some((level, b.text.trim().to_owned()))
+            })
+            .collect()
+    }
+
+    fn record_mutation(&mut self, before: Vec<ModelBlock>) {
+        self.undo_cursor = None;
+        self.redo_indices.clear();
+        self.undo_log.push(ModelUndoEntry { before });
+        self.dirty = true;
+    }
+
+    fn type_in_block(&mut self, block_idx: usize, byte_offset: usize, snippet: &str) {
+        if block_idx >= self.blocks.len() || !self.blocks[block_idx].is_text_editable() {
+            return;
+        }
+        let before = self.blocks.clone();
+        let off = byte_offset.min(self.blocks[block_idx].text.len());
+        self.blocks[block_idx].text.insert_str(off, snippet);
+        self.record_mutation(before);
+    }
+
+    fn press_enter(&mut self, block_idx: usize, byte_offset: usize) {
+        if block_idx >= self.blocks.len() || self.blocks[block_idx].kind == BlockType::Table {
+            return;
+        }
+        let before = self.blocks.clone();
+        let cur = self.blocks[block_idx].clone();
+        let off = byte_offset.min(cur.text.len());
+
+        if cur.allows_internal_newlines() {
+            self.blocks[block_idx].text.insert(off, '\n');
+            self.record_mutation(before);
+            return;
+        }
+
+        if cur.kind == BlockType::Text && cur.text.len() <= 64 {
+            let trimmed = cur.text.trim();
+            if matches!(trimmed, "---" | "***" | "___") {
+                self.blocks.splice(
+                    block_idx..=block_idx,
+                    [
+                        ModelBlock::new(BlockType::Divider, ""),
+                        ModelBlock::empty_text(),
+                    ],
+                );
+                self.record_mutation(before);
+                return;
+            }
+            if trimmed == "$$" {
+                self.blocks[block_idx] = ModelBlock::new(BlockType::Latex, "");
+                self.record_mutation(before);
+                return;
+            }
+            if let Some(rest) = trimmed.strip_prefix("```")
+                && !rest.contains('`')
+            {
+                self.blocks[block_idx] = ModelBlock::new(BlockType::Code, "");
+                self.record_mutation(before);
+                return;
+            }
+        }
+
+        if matches!(
+            cur.kind,
+            BlockType::BulletItem | BlockType::NumberedItem | BlockType::Quote
+        ) && cur.text.is_empty()
+        {
+            self.blocks[block_idx] = ModelBlock::empty_text();
+            self.record_mutation(before);
+            return;
+        }
+
+        if matches!(
+            cur.kind,
+            BlockType::Divider | BlockType::Image | BlockType::BibliographyEntry
+        ) {
+            self.blocks.insert(block_idx + 1, ModelBlock::empty_text());
+            self.record_mutation(before);
+            return;
+        }
+
+        if off == 0 && !cur.text.is_empty() {
+            let before_kind = match cur.kind {
+                BlockType::BulletItem => BlockType::BulletItem,
+                BlockType::NumberedItem => BlockType::NumberedItem,
+                _ => BlockType::Text,
+            };
+            self.blocks
+                .insert(block_idx, ModelBlock::new(before_kind, ""));
+            self.record_mutation(before);
+            return;
+        }
+
+        let (left, right) = cur.text.split_at(off);
+        let next_kind = match cur.kind {
+            BlockType::BulletItem => BlockType::BulletItem,
+            BlockType::NumberedItem => BlockType::NumberedItem,
+            BlockType::Quote => BlockType::Quote,
+            _ => BlockType::Text,
+        };
+        self.blocks.splice(
+            block_idx..=block_idx,
+            [
+                ModelBlock::new(cur.kind, left),
+                ModelBlock::new(next_kind, right),
+            ],
+        );
+        self.record_mutation(before);
+    }
+
+    fn press_backspace(&mut self, block_idx: usize, byte_offset: usize) {
+        if block_idx >= self.blocks.len() || self.blocks[block_idx].kind == BlockType::Table {
+            return;
+        }
+        let cur = self.blocks[block_idx].clone();
+        let off = byte_offset.min(cur.text.len());
+
+        if off > 0 {
+            let before = self.blocks.clone();
+            let prev = cur.text[..off]
+                .char_indices()
+                .next_back()
+                .map_or(0, |(i, _)| i);
+            self.blocks[block_idx].text.drain(prev..off);
+            self.record_mutation(before);
+            return;
+        }
+
+        if matches!(
+            cur.kind,
+            BlockType::Heading1
+                | BlockType::Heading2
+                | BlockType::Heading3
+                | BlockType::Heading4
+                | BlockType::Heading5
+                | BlockType::Heading6
+                | BlockType::BulletItem
+                | BlockType::NumberedItem
+                | BlockType::Quote
+        ) {
+            let before = self.blocks.clone();
+            self.blocks[block_idx].kind = BlockType::Text;
+            self.record_mutation(before);
+            return;
+        }
+
+        if matches!(cur.kind, BlockType::Code | BlockType::Latex) && !cur.text.is_empty() {
+            let before = self.blocks.clone();
+            let split_lines: Vec<ModelBlock> = cur
+                .text
+                .split('\n')
+                .map(|line| ModelBlock::new(BlockType::Text, line))
+                .collect();
+            self.blocks.splice(block_idx..=block_idx, split_lines);
+            self.record_mutation(before);
+            return;
+        }
+
+        if matches!(cur.kind, BlockType::Divider | BlockType::Image)
+            || (matches!(cur.kind, BlockType::Code | BlockType::Latex) && cur.text.is_empty())
+        {
+            let before = self.blocks.clone();
+            if self.blocks.len() == 1 {
+                self.blocks[0] = ModelBlock::empty_text();
+            } else {
+                self.blocks.remove(block_idx);
+            }
+            self.record_mutation(before);
+            return;
+        }
+
+        if block_idx == 0 {
+            return;
+        }
+
+        let prev = self.blocks[block_idx - 1].clone();
+        if prev.kind == BlockType::Divider
+            || (prev.kind == BlockType::Text && prev.text.is_empty())
+        {
+            let before = self.blocks.clone();
+            self.blocks.remove(block_idx - 1);
+            self.record_mutation(before);
+            return;
+        }
+
+        if !prev.supports_inline_markdown() {
+            if cur.text.is_empty() {
+                let before = self.blocks.clone();
+                self.blocks.remove(block_idx);
+                self.record_mutation(before);
+            }
+            return;
+        }
+
+        let before = self.blocks.clone();
+        self.blocks[block_idx - 1].text.push_str(&cur.text);
+        self.blocks.remove(block_idx);
+        self.record_mutation(before);
+    }
+
+    fn insert_block(&mut self, after_block: usize, kind: BlockType) {
+        let before = self.blocks.clone();
+        let idx = (after_block + 1).min(self.blocks.len());
+        self.blocks.insert(idx, ModelBlock::new(kind, ""));
+        self.record_mutation(before);
+    }
+
+    fn convert_block(&mut self, block_idx: usize, target: BlockType) {
+        if block_idx >= self.blocks.len() {
+            return;
+        }
+        let before = self.blocks.clone();
+        if target == BlockType::Divider {
+            self.blocks[block_idx] = ModelBlock::new(BlockType::Divider, "");
+        } else {
+            self.blocks[block_idx].kind = target;
+        }
+        self.record_mutation(before);
+    }
+
+    fn duplicate_block(&mut self, block_idx: usize) {
+        if block_idx >= self.blocks.len() {
+            return;
+        }
+        let before = self.blocks.clone();
+        let copy = self.blocks[block_idx].clone();
+        self.blocks.insert(block_idx + 1, copy);
+        self.record_mutation(before);
+    }
+
+    fn delete_block(&mut self, block_idx: usize) {
+        if block_idx >= self.blocks.len() {
+            return;
+        }
+        let before = self.blocks.clone();
+        if self.blocks.len() == 1 {
+            self.blocks[0] = ModelBlock::empty_text();
+        } else {
+            self.blocks.remove(block_idx);
+        }
+        self.record_mutation(before);
+    }
+
+    fn move_block(&mut self, from: usize, to: usize) {
+        let len = self.blocks.len();
+        if from >= len || len <= 1 {
+            return;
+        }
+        let target = to.min(len - 1);
+        if from == target {
+            return;
+        }
+        let before = self.blocks.clone();
+        let item = self.blocks.remove(from);
+        self.blocks.insert(target, item);
+        self.record_mutation(before);
+    }
+
+    fn undo(&mut self) {
+        if self.undo_log.is_empty() {
+            return;
+        }
+        let idx = match self.undo_cursor {
+            Some(0) => return,
+            Some(c) => c - 1,
+            None => self.undo_log.len() - 1,
+        };
+        let target = self.undo_log[idx].before.clone();
+        let prev = std::mem::replace(&mut self.blocks, target);
+        self.undo_cursor = Some(idx);
+        self.undo_log.push(ModelUndoEntry { before: prev });
+        let inv_idx = self.undo_log.len() - 1;
+        self.redo_indices.push(inv_idx);
+        self.dirty = true;
+    }
+
+    fn redo(&mut self) {
+        let Some(inv_idx) = self.redo_indices.pop() else {
+            return;
+        };
+        let Some(target) = self.undo_log.get(inv_idx).map(|e| e.before.clone()) else {
+            return;
+        };
+        let prev = std::mem::replace(&mut self.blocks, target);
+        self.undo_log.push(ModelUndoEntry { before: prev });
+        if let Some(ref mut c) = self.undo_cursor {
+            *c = (*c + 1).min(self.undo_log.len());
+        }
+        self.dirty = true;
+    }
+}
+
+/// Independent binary split-layout model tracking nested relative visual rectangles (`[0, 1]^2`).
 #[derive(Debug, Clone)]
-struct ModelPane {
-    /// Each tab references a logical document ID in `ReferenceUiModel::docs`.
+enum ModelLayout {
+    Leaf {
+        id: usize,
+        tabs: Vec<usize>,
+        active_tab: usize,
+    },
+    Split {
+        axis: SplitAxis,
+        first: Box<ModelLayout>,
+        second: Box<ModelLayout>,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct ModelPaneSummary {
+    id: usize,
+    rect: PaneRect,
     tabs: Vec<usize>,
     active_tab: usize,
 }
 
-type DiskFileMap = BTreeMap<PathBuf, (Vec<(u8, String)>, usize)>;
+impl ModelLayout {
+    fn collect_panes(&self, area: PaneRect, out: &mut Vec<ModelPaneSummary>) {
+        match self {
+            Self::Leaf {
+                id,
+                tabs,
+                active_tab,
+            } => out.push(ModelPaneSummary {
+                id: *id,
+                rect: area,
+                tabs: tabs.clone(),
+                active_tab: *active_tab,
+            }),
+            Self::Split {
+                axis,
+                first,
+                second,
+            } => {
+                // Independent `[0, 1]^2` half-split geometry calculation (matching default 50/50 split).
+                let (a, b) = match axis {
+                    SplitAxis::Vertical => {
+                        let half_w = area.width * 0.5;
+                        (
+                            PaneRect {
+                                x: area.x,
+                                y: area.y,
+                                width: half_w,
+                                height: area.height,
+                            },
+                            PaneRect {
+                                x: area.x + half_w,
+                                y: area.y,
+                                width: area.width - half_w,
+                                height: area.height,
+                            },
+                        )
+                    }
+                    SplitAxis::Horizontal => {
+                        let half_h = area.height * 0.5;
+                        (
+                            PaneRect {
+                                x: area.x,
+                                y: area.y,
+                                width: area.width,
+                                height: half_h,
+                            },
+                            PaneRect {
+                                x: area.x,
+                                y: area.y + half_h,
+                                width: area.width,
+                                height: area.height - half_h,
+                            },
+                        )
+                    }
+                };
+                first.collect_panes(a, out);
+                second.collect_panes(b, out);
+            }
+        }
+    }
+
+    fn panes(&self) -> Vec<ModelPaneSummary> {
+        let mut out = Vec::new();
+        self.collect_panes(PaneRect::FULL, &mut out);
+        out
+    }
+
+    fn leaf_count(&self) -> usize {
+        match self {
+            Self::Leaf { .. } => 1,
+            Self::Split { first, second, .. } => first.leaf_count() + second.leaf_count(),
+        }
+    }
+
+    fn first_leaf_id(&self) -> usize {
+        match self {
+            Self::Leaf { id, .. } => *id,
+            Self::Split { first, .. } => first.first_leaf_id(),
+        }
+    }
+
+    fn find_leaf(&self, target_id: usize) -> Option<(&[usize], usize)> {
+        match self {
+            Self::Leaf {
+                id,
+                tabs,
+                active_tab,
+            } if *id == target_id => Some((tabs, *active_tab)),
+            Self::Leaf { .. } => None,
+            Self::Split { first, second, .. } => first
+                .find_leaf(target_id)
+                .or_else(|| second.find_leaf(target_id)),
+        }
+    }
+
+    fn find_leaf_mut(&mut self, target_id: usize) -> Option<(&mut Vec<usize>, &mut usize)> {
+        match self {
+            Self::Leaf {
+                id,
+                tabs,
+                active_tab,
+            } if *id == target_id => Some((tabs, active_tab)),
+            Self::Leaf { .. } => None,
+            Self::Split { first, second, .. } => first
+                .find_leaf_mut(target_id)
+                .or_else(|| second.find_leaf_mut(target_id)),
+        }
+    }
+
+    fn split_leaf(
+        &mut self,
+        target_id: usize,
+        axis: SplitAxis,
+        place_first: bool,
+        new_leaf: ModelLayout,
+    ) -> bool {
+        match self {
+            Self::Leaf { id, .. } if *id == target_id => {
+                let placeholder = Self::Leaf {
+                    id: 0,
+                    tabs: Vec::new(),
+                    active_tab: 0,
+                };
+                let existing = std::mem::replace(self, placeholder);
+                *self = if place_first {
+                    Self::Split {
+                        axis,
+                        first: Box::new(new_leaf),
+                        second: Box::new(existing),
+                    }
+                } else {
+                    Self::Split {
+                        axis,
+                        first: Box::new(existing),
+                        second: Box::new(new_leaf),
+                    }
+                };
+                true
+            }
+            Self::Leaf { .. } => false,
+            Self::Split { first, second, .. } => {
+                if first.split_leaf(target_id, axis, place_first, new_leaf.clone()) {
+                    true
+                } else {
+                    second.split_leaf(target_id, axis, place_first, new_leaf)
+                }
+            }
+        }
+    }
+
+    fn remove_leaf(self, target_id: usize) -> Option<Self> {
+        match self {
+            Self::Leaf { id, .. } if id == target_id => None,
+            leaf @ Self::Leaf { .. } => Some(leaf),
+            Self::Split {
+                axis,
+                first,
+                second,
+            } => match (first.remove_leaf(target_id), second.remove_leaf(target_id)) {
+                (Some(f), Some(s)) => Some(Self::Split {
+                    axis,
+                    first: Box::new(f),
+                    second: Box::new(s),
+                }),
+                (Some(only), None) | (None, Some(only)) => Some(only),
+                (None, None) => None,
+            },
+        }
+    }
+
+    fn clone_leaf(&self, target_id: usize) -> Option<Self> {
+        match self {
+            Self::Leaf { id, .. } if *id == target_id => Some(self.clone()),
+            Self::Leaf { .. } => None,
+            Self::Split { first, second, .. } => first
+                .clone_leaf(target_id)
+                .or_else(|| second.clone_leaf(target_id)),
+        }
+    }
+}
+
+type DiskFileMap = BTreeMap<PathBuf, Vec<ModelBlock>>;
 
 /// Completely independent specification of Folio's UI state machine.
-/// Uses flat `Vec`/`BTreeMap` structures with zero production caches or split trees.
+/// Never reads back document state, layout rects, headings, or stats from `FolioApp`.
 #[derive(Debug, Clone)]
 struct ReferenceUiModel {
     docs: BTreeMap<usize, ModelDoc>,
     next_doc_id: usize,
-    /// Ordered list of visible panes (matches `WorkspaceLayout::pane_ids()` DFS order).
-    panes: Vec<ModelPane>,
-    focused_pane_idx: usize,
+    layout: ModelLayout,
+    next_pane_id: usize,
+    focused_pane_id: usize,
 
-    // Persisted application settings
+    // Persisted application settings & on-disk file snapshots
     settings: AppSettings,
-    /// Disk snapshot of each fixture file (updated whenever Save overwrites a fixture path).
     disk_files: DiskFileMap,
 
     // Transient chrome overlays
@@ -458,27 +1266,22 @@ impl ReferenceUiModel {
     ) -> Self {
         let mut settings = initial_settings.sanitized();
         let mut docs = BTreeMap::new();
-        let (title, path, headings, typos) = if let Some(p) = cli_path.clone() {
+        let (title, path, blocks) = if let Some(p) = cli_path.clone() {
             let name = p
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("Untitled.folio")
                 .to_owned();
-            let (h, t) = disk_files
+            let blocks = disk_files
                 .get(&p)
                 .cloned()
-                .unwrap_or_else(|| (Vec::new(), 0));
-            (name, Some(p), h, t)
+                .unwrap_or_else(|| vec![ModelBlock::empty_text()]);
+            (name, Some(p), blocks)
         } else {
             (
                 "Welcome.folio".to_owned(),
                 None,
-                vec![
-                    (1, "Welcome to Folio".to_owned()),
-                    (2, "Print Typography and Mathematics".to_owned()),
-                    (2, "Blocks, Emacs Editing, and Citations".to_owned()),
-                ],
-                1,
+                ModelBlock::from_pairs(WELCOME_BLOCKS),
             )
         };
 
@@ -493,26 +1296,26 @@ impl ReferenceUiModel {
 
         docs.insert(
             1,
-            ModelDoc {
+            ModelDoc::new(
                 title,
                 path,
-                dirty: false,
-                headings,
-                typos,
-                citation_style: cite_cfg.citation_style,
-                placement: cite_cfg.placement,
-                has_custom_citations: has_custom,
-            },
+                blocks,
+                cite_cfg.citation_style,
+                cite_cfg.placement,
+                has_custom,
+            ),
         );
 
         Self {
             docs,
             next_doc_id: 2,
-            panes: vec![ModelPane {
+            layout: ModelLayout::Leaf {
+                id: 1,
                 tabs: vec![1],
                 active_tab: 0,
-            }],
-            focused_pane_idx: 0,
+            },
+            next_pane_id: 2,
+            focused_pane_id: 1,
             settings,
             disk_files,
             file_menu_open: false,
@@ -522,9 +1325,18 @@ impl ReferenceUiModel {
         }
     }
 
+    fn alloc_pane_id(&mut self) -> usize {
+        let id = self.next_pane_id;
+        self.next_pane_id += 1;
+        id
+    }
+
     fn active_doc_id(&self) -> usize {
-        let pane = &self.panes[self.focused_pane_idx];
-        pane.tabs[pane.active_tab]
+        let (tabs, active) = self
+            .layout
+            .find_leaf(self.focused_pane_id)
+            .expect("focused model pane exists");
+        tabs[active]
     }
 
     fn active_doc(&self) -> &ModelDoc {
@@ -536,26 +1348,29 @@ impl ReferenceUiModel {
         self.docs.get_mut(&id).expect("active model doc exists")
     }
 
+    fn pane_id_at_dfs(&self, dfs_idx: usize) -> Option<usize> {
+        self.layout.panes().get(dfs_idx).map(|p| p.id)
+    }
+
     fn new_tab(&mut self) {
         let id = self.next_doc_id;
         self.next_doc_id += 1;
         let title = format!("Untitled-{id}.folio");
         self.docs.insert(
             id,
-            ModelDoc {
+            ModelDoc::new(
                 title,
-                path: None,
-                dirty: false,
-                headings: vec![(1, "Untitled".to_owned())],
-                typos: 0,
-                citation_style: self.settings.citation_style,
-                placement: self.settings.placement,
-                has_custom_citations: false,
-            },
+                None,
+                vec![ModelBlock::new(BlockType::Heading1, "Untitled")],
+                self.settings.citation_style,
+                self.settings.placement,
+                false,
+            ),
         );
-        let pane = &mut self.panes[self.focused_pane_idx];
-        pane.tabs.push(id);
-        pane.active_tab = pane.tabs.len() - 1;
+        if let Some((tabs, active)) = self.layout.find_leaf_mut(self.focused_pane_id) {
+            tabs.push(id);
+            *active = tabs.len() - 1;
+        }
         self.file_menu_open = false;
         self.file_menu_sub = FileMenuSubmenu::None;
         self.settings_open = false;
@@ -569,234 +1384,256 @@ impl ReferenceUiModel {
             .and_then(|n| n.to_str())
             .unwrap_or("Document.folio")
             .to_owned();
-        let (headings, typos) = self
+        let blocks = self
             .disk_files
             .get(&path)
             .cloned()
-            .unwrap_or_else(|| (Vec::new(), 0));
+            .unwrap_or_else(|| vec![ModelBlock::empty_text()]);
         let has_custom = self.settings.document_citations.contains_key(&path);
         let cite_cfg = self.settings.citation_settings_for_path(Some(&path));
         self.docs.insert(
             id,
-            ModelDoc {
+            ModelDoc::new(
                 title,
-                path: Some(path.clone()),
-                dirty: false,
-                headings,
-                typos,
-                citation_style: cite_cfg.citation_style,
-                placement: cite_cfg.placement,
-                has_custom_citations: has_custom,
-            },
+                Some(path.clone()),
+                blocks,
+                cite_cfg.citation_style,
+                cite_cfg.placement,
+                has_custom,
+            ),
         );
-        let pane = &mut self.panes[self.focused_pane_idx];
-        pane.tabs.push(id);
-        pane.active_tab = pane.tabs.len() - 1;
+        if let Some((tabs, active)) = self.layout.find_leaf_mut(self.focused_pane_id) {
+            tabs.push(id);
+            *active = tabs.len() - 1;
+        }
         self.settings.record_recent_file(path);
     }
 
-    fn select_tab(&mut self, pane_idx: usize, tab_idx: usize) {
-        if pane_idx < self.panes.len() && tab_idx < self.panes[pane_idx].tabs.len() {
-            self.panes[pane_idx].active_tab = tab_idx;
-            self.focused_pane_idx = pane_idx;
+    fn select_tab(&mut self, pane_dfs_idx: usize, tab_idx: usize) {
+        let Some(pid) = self.pane_id_at_dfs(pane_dfs_idx) else {
+            return;
+        };
+        if let Some((tabs, active)) = self.layout.find_leaf_mut(pid)
+            && tab_idx < tabs.len()
+        {
+            *active = tab_idx;
+            self.focused_pane_id = pid;
         }
     }
 
-    fn close_tab(&mut self, pane_idx: usize, tab_idx: usize) {
-        if pane_idx >= self.panes.len() || tab_idx >= self.panes[pane_idx].tabs.len() {
+    fn close_tab(&mut self, pane_dfs_idx: usize, tab_idx: usize) {
+        let Some(pid) = self.pane_id_at_dfs(pane_dfs_idx) else {
+            return;
+        };
+        let pane_count = self.layout.leaf_count();
+        let Some((tabs_len, _)) = self.layout.find_leaf(pid).map(|(t, a)| (t.len(), a)) else {
+            return;
+        };
+        if tab_idx >= tabs_len || (pane_count == 1 && tabs_len == 1) {
             return;
         }
-        if self.panes.len() == 1 && self.panes[0].tabs.len() == 1 {
-            return;
-        }
-        self.panes[pane_idx].tabs.remove(tab_idx);
-        if self.panes[pane_idx].tabs.is_empty() {
-            self.panes.remove(pane_idx);
-            if pane_idx == self.focused_pane_idx {
-                self.focused_pane_idx = 0;
-            } else if pane_idx < self.focused_pane_idx {
-                self.focused_pane_idx -= 1;
+        if let Some((tabs, active)) = self.layout.find_leaf_mut(pid) {
+            tabs.remove(tab_idx);
+            if !tabs.is_empty() {
+                *active = (*active).min(tabs.len() - 1);
             }
-        } else {
-            let pane = &mut self.panes[pane_idx];
-            pane.active_tab = pane.active_tab.min(pane.tabs.len() - 1);
+        }
+        if tabs_len == 1 {
+            self.remove_pane_by_id(pid);
+        }
+    }
+
+    fn remove_pane_by_id(&mut self, pid: usize) {
+        let placeholder = ModelLayout::Leaf {
+            id: 0,
+            tabs: Vec::new(),
+            active_tab: 0,
+        };
+        let old = std::mem::replace(&mut self.layout, placeholder);
+        if let Some(next_layout) = old.remove_leaf(pid) {
+            self.layout = next_layout;
+            if self.focused_pane_id == pid {
+                self.focused_pane_id = self.layout.first_leaf_id();
+            }
         }
     }
 
     fn drag_tab(
         &mut self,
-        from_pane: usize,
+        from_pane_dfs: usize,
         from_tab: usize,
-        to_pane: usize,
+        to_pane_dfs: usize,
         zone: SimDropZone,
     ) {
-        if from_pane >= self.panes.len()
-            || to_pane >= self.panes.len()
-            || from_tab >= self.panes[from_pane].tabs.len()
-        {
+        let Some(from_pid) = self.pane_id_at_dfs(from_pane_dfs) else {
+            return;
+        };
+        let Some(to_pid) = self.pane_id_at_dfs(to_pane_dfs) else {
+            return;
+        };
+        let Some(from_len) = self.layout.find_leaf(from_pid).map(|(t, _)| t.len()) else {
+            return;
+        };
+        if from_tab >= from_len {
             return;
         }
         // Pressing a tab selects it first (`TabDragStart`).
-        self.panes[from_pane].active_tab = from_tab;
-        self.focused_pane_idx = from_pane;
+        if let Some((_, active)) = self.layout.find_leaf_mut(from_pid) {
+            *active = from_tab;
+        }
+        self.focused_pane_id = from_pid;
 
-        // Lone tab in single-pane workspace never starts a drag.
-        if self.panes.len() == 1 && self.panes[0].tabs.len() <= 1 {
+        // Lone tab in a single-pane workspace never starts a drag.
+        if self.layout.leaf_count() == 1 && from_len <= 1 {
             return;
         }
 
-        if from_pane == to_pane {
+        if from_pid == to_pid {
             match zone {
                 SimDropZone::Center => return,
                 SimDropZone::TabSlot(slot) => {
-                    let pane = &mut self.panes[from_pane];
-                    let doc = pane.tabs.remove(from_tab);
-                    let insert_at = if slot > from_tab {
-                        (slot - 1).min(pane.tabs.len())
-                    } else {
-                        slot.min(pane.tabs.len())
-                    };
-                    pane.tabs.insert(insert_at, doc);
-                    pane.active_tab = insert_at;
-                    self.focused_pane_idx = from_pane;
+                    if let Some((tabs, active)) = self.layout.find_leaf_mut(from_pid) {
+                        let doc = tabs.remove(from_tab);
+                        let insert_at = if slot > from_tab {
+                            (slot - 1).min(tabs.len())
+                        } else {
+                            slot.min(tabs.len())
+                        };
+                        tabs.insert(insert_at, doc);
+                        *active = insert_at;
+                    }
+                    self.focused_pane_id = from_pid;
                     return;
                 }
-                SimDropZone::Left | SimDropZone::Right | SimDropZone::Top | SimDropZone::Bottom => {
-                    if self.panes[from_pane].tabs.len() <= 1 {
+                SimDropZone::Left
+                | SimDropZone::Right
+                | SimDropZone::Top
+                | SimDropZone::Bottom => {
+                    if from_len <= 1 {
                         return;
                     }
                 }
             }
         }
 
-        let dragged_doc = self.panes[from_pane].tabs.remove(from_tab);
-        if !self.panes[from_pane].tabs.is_empty() {
-            let p = &mut self.panes[from_pane];
-            p.active_tab = p.active_tab.min(p.tabs.len() - 1);
-        }
+        let dragged_doc = {
+            let (tabs, active) = self
+                .layout
+                .find_leaf_mut(from_pid)
+                .expect("from_pid exists");
+            let doc = tabs.remove(from_tab);
+            if !tabs.is_empty() {
+                *active = (*active).min(tabs.len() - 1);
+            }
+            doc
+        };
 
-        let mut target_focus_pane = to_pane;
+        let mut target_focus = to_pid;
         match zone {
             SimDropZone::Center => {
-                let p = &mut self.panes[to_pane];
-                p.tabs.push(dragged_doc);
-                p.active_tab = p.tabs.len() - 1;
+                if let Some((tabs, active)) = self.layout.find_leaf_mut(to_pid) {
+                    tabs.push(dragged_doc);
+                    *active = tabs.len() - 1;
+                }
             }
             SimDropZone::TabSlot(slot) => {
-                let p = &mut self.panes[to_pane];
-                let idx = slot.min(p.tabs.len());
-                p.tabs.insert(idx, dragged_doc);
-                p.active_tab = idx;
-            }
-            SimDropZone::Left | SimDropZone::Top => {
-                // `first_new = true`: new leaf sits BEFORE `to_pane` in DFS order.
-                self.panes.insert(
-                    to_pane,
-                    ModelPane {
-                        tabs: vec![dragged_doc],
-                        active_tab: 0,
-                    },
-                );
-                target_focus_pane = to_pane;
-                // Adjust `from_pane` index if it shifted right.
-                let shifted_from = if from_pane >= to_pane {
-                    from_pane + 1
-                } else {
-                    from_pane
-                };
-                if self.panes[shifted_from].tabs.is_empty() {
-                    self.panes.remove(shifted_from);
-                    if shifted_from < target_focus_pane {
-                        target_focus_pane -= 1;
-                    }
+                if let Some((tabs, active)) = self.layout.find_leaf_mut(to_pid) {
+                    let idx = slot.min(tabs.len());
+                    tabs.insert(idx, dragged_doc);
+                    *active = idx;
                 }
-                self.focused_pane_idx = target_focus_pane;
-                return;
             }
-            SimDropZone::Right | SimDropZone::Bottom => {
-                // `first_new = false`: new leaf sits AFTER `to_pane` in DFS order.
-                self.panes.insert(
-                    to_pane + 1,
-                    ModelPane {
-                        tabs: vec![dragged_doc],
-                        active_tab: 0,
-                    },
-                );
-                target_focus_pane = to_pane + 1;
-                let shifted_from = if from_pane > to_pane {
-                    from_pane + 1
-                } else {
-                    from_pane
+            SimDropZone::Left | SimDropZone::Right | SimDropZone::Top | SimDropZone::Bottom => {
+                let (axis, place_first) = match zone {
+                    SimDropZone::Left => (SplitAxis::Vertical, true),
+                    SimDropZone::Right => (SplitAxis::Vertical, false),
+                    SimDropZone::Top => (SplitAxis::Horizontal, true),
+                    SimDropZone::Bottom => (SplitAxis::Horizontal, false),
+                    _ => unreachable!(),
                 };
-                if self.panes[shifted_from].tabs.is_empty() {
-                    self.panes.remove(shifted_from);
-                    if shifted_from < target_focus_pane {
-                        target_focus_pane -= 1;
-                    }
-                }
-                self.focused_pane_idx = target_focus_pane;
-                return;
+                let new_id = self.alloc_pane_id();
+                let new_leaf = ModelLayout::Leaf {
+                    id: new_id,
+                    tabs: vec![dragged_doc],
+                    active_tab: 0,
+                };
+                self.layout.split_leaf(to_pid, axis, place_first, new_leaf);
+                target_focus = new_id;
             }
         }
 
-        if self.panes[from_pane].tabs.is_empty() {
-            self.panes.remove(from_pane);
-            if from_pane < target_focus_pane {
-                target_focus_pane -= 1;
-            }
+        if from_pid != target_focus
+            && self
+                .layout
+                .find_leaf(from_pid)
+                .is_some_and(|(tabs, _)| tabs.is_empty())
+        {
+            self.remove_pane_by_id(from_pid);
         }
-        self.focused_pane_idx = target_focus_pane;
+        self.focused_pane_id = target_focus;
     }
 
-    fn split_focused_keyboard(&mut self) {
+    fn split_focused_keyboard(&mut self, vertical: bool) {
         let doc_id = self.active_doc_id();
-        let insert_at = self.focused_pane_idx + 1;
-        self.panes.insert(
-            insert_at,
-            ModelPane {
-                tabs: vec![doc_id],
-                active_tab: 0,
-            },
-        );
-        self.focused_pane_idx = insert_at;
+        let axis = if vertical {
+            SplitAxis::Vertical
+        } else {
+            SplitAxis::Horizontal
+        };
+        let new_id = self.alloc_pane_id();
+        let new_leaf = ModelLayout::Leaf {
+            id: new_id,
+            tabs: vec![doc_id],
+            active_tab: 0,
+        };
+        self.layout
+            .split_leaf(self.focused_pane_id, axis, false, new_leaf);
+        self.focused_pane_id = new_id;
     }
 
     fn focus_next_pane(&mut self) {
-        self.focused_pane_idx = (self.focused_pane_idx + 1) % self.panes.len();
+        let panes = self.layout.panes();
+        let cur_idx = panes
+            .iter()
+            .position(|p| p.id == self.focused_pane_id)
+            .unwrap_or(0);
+        self.focused_pane_id = panes[(cur_idx + 1) % panes.len()].id;
     }
 
-    fn focus_pane(&mut self, pane_idx: usize) {
-        if pane_idx < self.panes.len() {
-            self.focused_pane_idx = pane_idx;
+    fn focus_pane(&mut self, pane_dfs_idx: usize) {
+        if let Some(pid) = self.pane_id_at_dfs(pane_dfs_idx) {
+            self.focused_pane_id = pid;
             self.settings_open = false;
         }
     }
 
     fn next_tab_in_focused_pane(&mut self) {
-        let pane = &mut self.panes[self.focused_pane_idx];
-        if pane.tabs.len() > 1 {
-            pane.active_tab = (pane.active_tab + 1) % pane.tabs.len();
+        if let Some((tabs, active)) = self.layout.find_leaf_mut(self.focused_pane_id)
+            && tabs.len() > 1
+        {
+            *active = (*active + 1) % tabs.len();
         }
     }
 
     fn close_active_tab_in_focused_pane(&mut self) {
-        let p_idx = self.focused_pane_idx;
-        let t_idx = self.panes[p_idx].active_tab;
-        self.close_tab(p_idx, t_idx);
+        let panes = self.layout.panes();
+        if let Some(p_idx) = panes.iter().position(|p| p.id == self.focused_pane_id) {
+            let t_idx = panes[p_idx].active_tab;
+            self.close_tab(p_idx, t_idx);
+        }
     }
 
     fn close_current_pane(&mut self) {
-        if self.panes.len() <= 1 {
+        if self.layout.leaf_count() <= 1 {
             return;
         }
-        self.panes.remove(self.focused_pane_idx);
-        self.focused_pane_idx = 0;
+        self.remove_pane_by_id(self.focused_pane_id);
     }
 
     fn keep_only_current_pane(&mut self) {
-        let kept = self.panes[self.focused_pane_idx].clone();
-        self.panes = vec![kept];
-        self.focused_pane_idx = 0;
+        if let Some(leaf) = self.layout.clone_leaf(self.focused_pane_id) {
+            self.layout = leaf;
+        }
     }
 
     fn save_active_to(&mut self, path: PathBuf) {
@@ -805,7 +1642,7 @@ impl ReferenceUiModel {
             .and_then(|n| n.to_str())
             .unwrap_or("Document.folio")
             .to_owned();
-        let (headings, typos, custom_cfg) = {
+        let (blocks, custom_cfg) = {
             let doc = self.active_doc_mut();
             doc.path = Some(path.clone());
             doc.title = new_title;
@@ -814,9 +1651,9 @@ impl ReferenceUiModel {
                 citation_style: doc.citation_style,
                 placement: doc.placement,
             });
-            (doc.headings.clone(), doc.typos, cfg)
+            (doc.blocks.clone(), cfg)
         };
-        self.disk_files.insert(path.clone(), (headings, typos));
+        self.disk_files.insert(path.clone(), blocks);
         if let Some(cfg) = custom_cfg {
             self.settings
                 .set_document_citation_settings(path.clone(), cfg);
@@ -832,10 +1669,20 @@ impl ReferenceUiModel {
             self.settings_open = false;
         }
     }
+}
 
-    fn expected_panes_view(&self) -> Vec<(Vec<(String, bool)>, usize)> {
-        self.panes
-            .iter()
+#[derive(Debug, Clone)]
+struct ExpectedPaneView {
+    rect: PaneRect,
+    tabs: Vec<(String, bool)>,
+    active_tab: usize,
+}
+
+impl ReferenceUiModel {
+    fn expected_panes_view(&self) -> Vec<ExpectedPaneView> {
+        self.layout
+            .panes()
+            .into_iter()
             .map(|p| {
                 let tabs = p
                     .tabs
@@ -845,9 +1692,21 @@ impl ReferenceUiModel {
                         (d.title.clone(), d.dirty)
                     })
                     .collect();
-                (tabs, p.active_tab)
+                ExpectedPaneView {
+                    rect: p.rect,
+                    tabs,
+                    active_tab: p.active_tab,
+                }
             })
             .collect()
+    }
+
+    fn focused_pane_dfs_idx(&self) -> usize {
+        self.layout
+            .panes()
+            .iter()
+            .position(|p| p.id == self.focused_pane_id)
+            .expect("focused model pane in layout")
     }
 }
 
@@ -855,21 +1714,19 @@ impl ReferenceUiModel {
 // Test Harness executing actions on FolioApp + asserting differential oracle
 // =========================================================================
 
-fn setup_fixtures(dir: &Path) -> (Vec<PathBuf>, DiskFileMap) {
-    let mut paths = Vec::new();
+fn setup_fixtures(dir: &Path) -> (Vec<PathBuf>, Vec<PathBuf>, DiskFileMap) {
+    let mut fixture_paths = Vec::new();
     let mut disk = BTreeMap::new();
     for fx in FIXTURES {
         let p = dir.join(fx.filename);
         fs::write(&p, fx.markdown).expect("write fixture");
-        let headings = fx
-            .initial_headings
-            .iter()
-            .map(|&(lvl, t)| (lvl, t.to_owned()))
-            .collect();
-        disk.insert(p.clone(), (headings, fx.initial_typos));
-        paths.push(p);
+        disk.insert(p.clone(), ModelBlock::from_pairs(fx.initial_blocks));
+        fixture_paths.push(p);
     }
-    (paths, disk)
+    let save_paths = (0..SAVE_SLOT_COUNT)
+        .map(|slot| dir.join(format!("saved-{slot}.folio")))
+        .collect();
+    (fixture_paths, save_paths, disk)
 }
 
 fn boot_headless_app(settings_path: PathBuf, cli_paths: Vec<PathBuf>) -> FolioApp {
@@ -898,34 +1755,64 @@ fn assert_app_matches_model(
     app.flush_background_workers_sync();
     let snap = app.inspect_ui_state();
 
-    // 1. Workspace pane topology, tab titles, dirty dots, active tab, and focused pane
-    let actual_panes: Vec<(Vec<(String, bool)>, usize)> = snap
-        .panes
-        .iter()
-        .map(|(_, tabs, active)| (tabs.clone(), *active))
-        .collect();
+    // 1. Nested split-pane geometry (`PaneRect` in `[0, 1]^2`), tab titles, dirty dots, active tab, focus
+    let expected_panes = model.expected_panes_view();
     assert_eq!(
-        actual_panes,
-        model.expected_panes_view(),
-        "step {step_idx} ({action:?}): pane/tab tree diverged"
+        snap.panes.len(),
+        expected_panes.len(),
+        "step {step_idx} ({action:?}): visible pane count diverged"
     );
+    for (idx, (actual, expected)) in snap.panes.iter().zip(expected_panes.iter()).enumerate() {
+        assert!(
+            actual.rect.approx_eq(expected.rect, 1e-4),
+            "step {step_idx} ({action:?}): pane {idx} normalized rect diverged: actual {:?} != model {:?}",
+            actual.rect,
+            expected.rect
+        );
+        assert_eq!(
+            actual.tabs, expected.tabs,
+            "step {step_idx} ({action:?}): pane {idx} tabs diverged"
+        );
+        assert_eq!(
+            actual.active_tab, expected.active_tab,
+            "step {step_idx} ({action:?}): pane {idx} active_tab diverged"
+        );
+    }
     assert_eq!(
         snap.is_single_pane,
-        model.panes.len() == 1,
+        expected_panes.len() == 1,
         "step {step_idx} ({action:?}): is_single_pane mismatch"
     );
     let actual_focus_idx = snap
         .panes
         .iter()
-        .position(|(pid, _, _)| *pid == snap.focused_pane)
+        .position(|p| p.pane_id == snap.focused_pane)
         .expect("focused pane must exist in pane list");
     assert_eq!(
-        actual_focus_idx, model.focused_pane_idx,
+        actual_focus_idx,
+        model.focused_pane_dfs_idx(),
         "step {step_idx} ({action:?}): focused pane index diverged"
     );
 
-    // 2. Per-document citation settings vs global defaults (strict separation!)
+    // 2. Exact block types, plain-String text content, and model-derived document statistics!
     let active_model = model.active_doc();
+    assert_eq!(
+        snap.active_doc_blocks,
+        active_model.blocks_view(),
+        "step {step_idx} ({action:?}): active document blocks (type, text) diverged from naive String model"
+    );
+    assert_eq!(
+        snap.active_doc_word_count,
+        active_model.word_count(),
+        "step {step_idx} ({action:?}): live status-bar word_count diverged from model"
+    );
+    assert_eq!(
+        snap.active_doc_paragraph_count,
+        active_model.paragraph_count(),
+        "step {step_idx} ({action:?}): live status-bar paragraph_count diverged from model"
+    );
+
+    // 3. Per-document citation settings vs global defaults (strict separation!)
     assert_eq!(
         snap.active_doc_citation_style,
         Some(active_model.citation_style),
@@ -950,7 +1837,7 @@ fn assert_app_matches_model(
         "step {step_idx} ({action:?}): global default placement diverged"
     );
 
-    // 3. Chrome overlays, sidebars, and recent files
+    // 4. Chrome overlays, sidebars, and recent files
     assert_eq!(snap.outline_open, model.settings.outline_open, "step {step_idx}: outline_open");
     assert_eq!(
         snap.right_panel_open, model.settings.right_panel_open,
@@ -974,7 +1861,7 @@ fn assert_app_matches_model(
         "step {step_idx} ({action:?}): dragging_tab must never remain stuck active"
     );
 
-    // 4. Live Outline recomputation oracle (when Outline sidebar is open)
+    // 5. Live Outline recomputation oracle derived purely from `ModelDoc::blocks`
     if snap.outline_open {
         let fresh_headings = app.recompute_active_headings();
         assert_eq!(
@@ -982,30 +1869,28 @@ fn assert_app_matches_model(
             "step {step_idx} ({action:?}): cached Outline headings lagged behind DocumentBuffer"
         );
         assert_eq!(
-            snap.active_doc_headings, active_model.headings,
-            "step {step_idx} ({action:?}): Outline headings diverged from model"
+            snap.active_doc_headings,
+            active_model.headings(),
+            "step {step_idx} ({action:?}): Outline headings diverged from model blocks"
         );
     }
 
-    // 5. Spellcheck badge & exact issue-range differential oracle (when real en.fst is loaded)
+    // 6. Spellcheck badge & exact issue-range differential oracle (when real en.fst is loaded)
     if !shared_spell_dict().is_empty() {
         let fresh_issues = app.recompute_active_spell_issues();
         assert_eq!(
             snap.spell_issues, fresh_issues,
-            "step {step_idx} ({action:?}): SharedSpellCache doc_issues diverged from active DocumentBuffer!"
+            "step {step_idx} ({action:?}): SharedSpellCache doc_issues diverged from active DocumentBuffer"
         );
-        let expected_issues = if model.settings.spellcheck_enabled {
-            active_model.typos
-        } else {
-            0
-        };
-        assert_eq!(
-            snap.spell_issue_count, expected_issues,
-            "step {step_idx} ({action:?}): active doc spell issue count diverged from model"
-        );
+        if !model.settings.spellcheck_enabled {
+            assert_eq!(
+                snap.spell_issue_count, 0,
+                "step {step_idx} ({action:?}): spell issue count must be 0 when spellcheck is off"
+            );
+        }
     }
 
-    // 6. Persisted settings.json disk consistency oracle
+    // 7. Persisted settings.json disk consistency oracle
     if settings_path.exists() {
         let on_disk = AppSettings::load_from_path(settings_path);
         assert_eq!(
@@ -1015,34 +1900,34 @@ fn assert_app_matches_model(
         );
     }
 
-    // 7. Cross-document multi-pane render-cache differential oracle!
-    // Renders EVERY visible pane on identical DocumentBuffer clones: once through the real
-    // shared UiBlockCache + GlyphAtlas, and once through a brand-new uncached UiBlockCache.
-    // Any cross-document generation collision or stale cached quad immediately diverges!
+    // 8. Cross-document multi-pane render-cache differential oracle using each pane's actual rect width!
     if verify_render_cache {
-        let pane_w = (1280.0 / (snap.panes.len().max(1) as f32)).max(320.0);
-        for &(pid, _, _) in &snap.panes {
+        for pane in &snap.panes {
+            let pane_w = (1280.0 * pane.rect.width).max(240.0);
+            let pane_h = (760.0 * pane.rect.height).max(200.0);
             let (cached, uncached) = app
-                .render_pane_cached_vs_uncached(pid, pane_w, 720.0)
+                .render_pane_cached_vs_uncached(pane.pane_id, pane_w, pane_h)
                 .expect("visible pane renders cached vs uncached pair");
             assert_eq!(
                 cached.glyph_count, uncached.glyph_count,
-                "step {step_idx} ({action:?}): pane {pid:?} cached glyph_count ({}) != fresh uncached ({}) — stale cross-document cache!",
-                cached.glyph_count, uncached.glyph_count
+                "step {step_idx} ({action:?}): pane {:?} cached glyph_count ({}) != fresh uncached ({})",
+                pane.pane_id, cached.glyph_count, uncached.glyph_count
             );
             assert_eq!(
                 cached.rect_count, uncached.rect_count,
-                "step {step_idx} ({action:?}): pane {pid:?} cached rect_count ({}) != fresh uncached ({})",
-                cached.rect_count, uncached.rect_count
+                "step {step_idx} ({action:?}): pane {:?} cached rect_count ({}) != fresh uncached ({})",
+                pane.pane_id, cached.rect_count, uncached.rect_count
             );
             assert_eq!(
                 cached.visible_blocks, uncached.visible_blocks,
-                "step {step_idx} ({action:?}): pane {pid:?} visible_blocks diverged from uncached render"
+                "step {step_idx} ({action:?}): pane {:?} visible_blocks diverged from uncached render",
+                pane.pane_id
             );
             assert_eq!(
                 cached.block_rects.len(),
                 uncached.block_rects.len(),
-                "step {step_idx} ({action:?}): pane {pid:?} block_rects count diverged"
+                "step {step_idx} ({action:?}): pane {:?} block_rects count diverged",
+                pane.pane_id
             );
         }
     }
@@ -1052,18 +1937,33 @@ fn execute_step(
     app: &mut FolioApp,
     model: &mut ReferenceUiModel,
     fixtures: &[PathBuf],
+    save_paths: &[PathBuf],
     settings_path: &Path,
     action: &UiAction,
 ) {
-    let pane_ids: Vec<PaneId> = app.inspect_ui_state().panes.iter().map(|(id, _, _)| *id).collect();
+    let pane_ids: Vec<PaneId> = app
+        .inspect_ui_state()
+        .panes
+        .iter()
+        .map(|p| p.pane_id)
+        .collect();
     match action {
         UiAction::NewTab => {
             let focused = app.workspace.focused_pane;
             let _ = app.update(Message::NewTabInPane(focused));
             model.new_tab();
         }
-        UiAction::OpenFixture(idx) => {
-            let path = fixtures[idx % fixtures.len()].clone();
+        UiAction::OpenFixtureOrSaved(idx) => {
+            let path = if *idx < fixtures.len() {
+                fixtures[*idx].clone()
+            } else {
+                let save_p = &save_paths[(*idx - fixtures.len()) % save_paths.len()];
+                if save_p.exists() {
+                    save_p.clone()
+                } else {
+                    fixtures[*idx % fixtures.len()].clone()
+                }
+            };
             let _ = app.open_file_in_focused_pane(path.clone());
             model.open_file(path);
         }
@@ -1084,9 +1984,9 @@ fn execute_step(
             model.close_tab(p_idx, t_idx);
         }
         UiAction::SaveActiveToSlot(slot) => {
-            let path = fixtures[slot % fixtures.len()].clone();
+            let path = save_paths[slot % save_paths.len()].clone();
             app.save_active_document_to_path(path.clone())
-                .expect("save active doc to fixture path");
+                .expect("save active doc to .folio slot");
             model.save_active_to(path);
         }
         UiAction::DragTab {
@@ -1109,7 +2009,6 @@ fn execute_step(
                 .unwrap_or_default();
 
             let _ = app.update(Message::TabDragStart(from_pid, ft_idx, title));
-            // Verify lone-tab drag invariant immediately mid-drag!
             if pane_ids.len() == 1 && tabs_len <= 1 {
                 assert!(
                     !app.inspect_ui_state().is_dragging_tab,
@@ -1131,7 +2030,7 @@ fn execute_step(
                 pane_id: focused.0,
                 command,
             }));
-            model.split_focused_keyboard();
+            model.split_focused_keyboard(*vertical);
         }
         UiAction::FocusNextPane => {
             let focused = app.workspace.focused_pane;
@@ -1179,132 +2078,100 @@ fn execute_step(
             }));
             model.keep_only_current_pane();
         }
-        UiAction::InsertText(idx) => {
-            let (snippet, added_typos) = TEXT_SNIPPETS[idx % TEXT_SNIPPETS.len()];
-            app.insert_text_in_active_pane(snippet);
-            let doc = model.active_doc_mut();
-            doc.dirty = true;
-            doc.typos += added_typos;
+        UiAction::TypeInBlock {
+            block_slot,
+            pos_kind,
+            snippet_idx,
+        } => {
+            let b_count = model.active_doc().blocks.len().max(1);
+            let b_idx = block_slot % b_count;
+            let block = &model.active_doc().blocks[b_idx];
+            if !block.is_text_editable() {
+                return;
+            }
+            let offset = pos_kind.byte_offset(&block.text);
+            let snippet = TEXT_SNIPPETS[snippet_idx % TEXT_SNIPPETS.len()];
+            app.type_in_block_at(b_idx, offset, snippet);
+            model.active_doc_mut().type_in_block(b_idx, offset, snippet);
         }
-        UiAction::AppendHeading { level, title_idx } => {
-            let title = HEADING_TITLES[title_idx % HEADING_TITLES.len()];
-            app.append_heading_in_active_pane(*level, title);
-            let doc = model.active_doc_mut();
-            doc.dirty = true;
-            doc.headings.push((*level, title.to_owned()));
+        UiAction::PressEnter {
+            block_slot,
+            pos_kind,
+        } => {
+            let b_count = model.active_doc().blocks.len().max(1);
+            let b_idx = block_slot % b_count;
+            let block = &model.active_doc().blocks[b_idx];
+            if block.kind == BlockType::Table {
+                return;
+            }
+            let offset = pos_kind.byte_offset(&block.text);
+            app.press_enter_at(b_idx, offset);
+            model.active_doc_mut().press_enter(b_idx, offset);
+        }
+        UiAction::PressBackspace {
+            block_slot,
+            pos_kind,
+        } => {
+            let b_count = model.active_doc().blocks.len().max(1);
+            let b_idx = block_slot % b_count;
+            let block = &model.active_doc().blocks[b_idx];
+            if block.kind == BlockType::Table {
+                return;
+            }
+            let offset = pos_kind.byte_offset(&block.text);
+            app.press_backspace_at(b_idx, offset);
+            model.active_doc_mut().press_backspace(b_idx, offset);
+        }
+        UiAction::InsertBlock {
+            after_slot,
+            at_end,
+            block_type,
+        } => {
+            let pane_id = app.workspace.focused_pane;
+            let b_count = model.active_doc().blocks.len().max(1);
+            let after_idx = if *at_end {
+                b_count - 1
+            } else {
+                after_slot % b_count
+            };
+            let _ = app.update(Message::InsertBlockType(pane_id, after_idx, *block_type));
+            model.active_doc_mut().insert_block(after_idx, *block_type);
+        }
+        UiAction::ConvertBlock { block_slot, target } => {
+            let pane_id = app.workspace.focused_pane;
+            let b_count = model.active_doc().blocks.len().max(1);
+            let b_idx = block_slot % b_count;
+            let _ = app.update(Message::BlockMenuConvert(pane_id, b_idx, *target));
+            model.active_doc_mut().convert_block(b_idx, *target);
         }
         UiAction::DuplicateBlock(slot) => {
             let pane_id = app.workspace.focused_pane;
-            let b_count = app
-                .workspace
-                .active_tab_of(pane_id)
-                .and_then(|t| app.tab_models.get(&t.tab_id))
-                .and_then(|m| m.lock().ok())
-                .and_then(|t| t.doc.lock().ok().map(|b| b.block_count()))
-                .unwrap_or(1)
-                .max(1);
-            let target = slot % b_count;
-            let _ = app.update(Message::BlockMenuDuplicate(pane_id, target));
-            let fresh_h = app.recompute_active_headings();
-            let fresh_t = app.recompute_active_spell_issues().len();
-            let spell_on = model.settings.spellcheck_enabled;
-            let doc = model.active_doc_mut();
-            doc.dirty = true;
-            doc.headings = fresh_h;
-            if spell_on {
-                doc.typos = fresh_t;
-            }
+            let b_count = model.active_doc().blocks.len().max(1);
+            let b_idx = slot % b_count;
+            let _ = app.update(Message::BlockMenuDuplicate(pane_id, b_idx));
+            model.active_doc_mut().duplicate_block(b_idx);
         }
         UiAction::DeleteBlock(slot) => {
             let pane_id = app.workspace.focused_pane;
-            let b_count = app
-                .workspace
-                .active_tab_of(pane_id)
-                .and_then(|t| app.tab_models.get(&t.tab_id))
-                .and_then(|m| m.lock().ok())
-                .and_then(|t| t.doc.lock().ok().map(|b| b.block_count()))
-                .unwrap_or(1)
-                .max(1);
-            let target = slot % b_count;
-            let _ = app.update(Message::BlockMenuDelete(pane_id, target));
-            let fresh_h = app.recompute_active_headings();
-            let fresh_t = app.recompute_active_spell_issues().len();
-            let spell_on = model.settings.spellcheck_enabled;
-            let doc = model.active_doc_mut();
-            doc.dirty = true;
-            doc.headings = fresh_h;
-            if spell_on {
-                doc.typos = fresh_t;
-            }
+            let b_count = model.active_doc().blocks.len().max(1);
+            let b_idx = slot % b_count;
+            let _ = app.update(Message::BlockMenuDelete(pane_id, b_idx));
+            model.active_doc_mut().delete_block(b_idx);
         }
-        UiAction::ConvertBlock { block_slot, to_code } => {
-            let pane_id = app.workspace.focused_pane;
-            let b_count = app
-                .workspace
-                .active_tab_of(pane_id)
-                .and_then(|t| app.tab_models.get(&t.tab_id))
-                .and_then(|m| m.lock().ok())
-                .and_then(|t| t.doc.lock().ok().map(|b| b.block_count()))
-                .unwrap_or(1)
-                .max(1);
-            let target = block_slot % b_count;
-            let bt = if *to_code {
-                folio_core::BlockType::Code
-            } else {
-                folio_core::BlockType::Text
-            };
-            let _ = app.update(Message::BlockMenuConvert(pane_id, target, bt));
-            let fresh_h = app.recompute_active_headings();
-            let fresh_t = app.recompute_active_spell_issues().len();
-            let spell_on = model.settings.spellcheck_enabled;
-            let doc = model.active_doc_mut();
-            doc.dirty = true;
-            doc.headings = fresh_h;
-            if spell_on {
-                doc.typos = fresh_t;
-            }
-        }
-        UiAction::AutoCorrectAll => {
-            let before_issues = app.recompute_active_spell_issues();
-            let _ = app.update(Message::AutoCorrectAllIssues);
-            let after_issues = app.recompute_active_spell_issues();
-            if after_issues != before_issues {
-                let doc = model.active_doc_mut();
-                doc.dirty = true;
-                doc.typos = after_issues.len();
-            }
+        UiAction::MoveBlock { from_slot, to_slot } => {
+            let b_count = model.active_doc().blocks.len().max(1);
+            let from = from_slot % b_count;
+            let to = to_slot % b_count;
+            app.move_block_in_active_pane(from, to);
+            model.active_doc_mut().move_block(from, to);
         }
         UiAction::ContextUndo => {
-            let before_h = app.recompute_active_headings();
-            let before_t = app.recompute_active_spell_issues();
-            let before_ver = app
-                .workspace
-                .active_tab_of(app.workspace.focused_pane)
-                .and_then(|t| app.tab_models.get(&t.tab_id))
-                .and_then(|m| m.lock().ok())
-                .and_then(|t| t.doc.lock().ok().map(|b| b.version()))
-                .unwrap_or(0);
             let _ = app.update(Message::ContextUndo);
-            let after_ver = app
-                .workspace
-                .active_tab_of(app.workspace.focused_pane)
-                .and_then(|t| app.tab_models.get(&t.tab_id))
-                .and_then(|m| m.lock().ok())
-                .and_then(|t| t.doc.lock().ok().map(|b| b.version()))
-                .unwrap_or(0);
-            if after_ver != before_ver {
-                let fresh_h = app.recompute_active_headings();
-                let fresh_t = app.recompute_active_spell_issues().len();
-                let spell_on = model.settings.spellcheck_enabled;
-                let doc = model.active_doc_mut();
-                doc.dirty = true;
-                if fresh_h != before_h {
-                    doc.headings = fresh_h;
-                }
-                if spell_on && fresh_t != before_t.len() {
-                    doc.typos = fresh_t;
-                }
-            }
+            model.active_doc_mut().undo();
+        }
+        UiAction::ContextRedo => {
+            let _ = app.update(Message::ContextRedo);
+            model.active_doc_mut().redo();
         }
         UiAction::ToggleOutline => {
             let _ = app.update(Message::ToggleOutline);
@@ -1488,8 +2355,19 @@ fn execute_step(
             }
             model.press_escape();
         }
-        UiAction::Relaunch { cli_fixture } => {
-            let cli_path = cli_fixture.map(|i| fixtures[i % fixtures.len()].clone());
+        UiAction::Relaunch { cli_slot } => {
+            let cli_path = cli_slot.map(|i| {
+                if i < fixtures.len() {
+                    fixtures[i].clone()
+                } else {
+                    let save_p = &save_paths[(i - fixtures.len()) % save_paths.len()];
+                    if save_p.exists() {
+                        save_p.clone()
+                    } else {
+                        fixtures[i % fixtures.len()].clone()
+                    }
+                }
+            });
             let cli_vec = cli_path.clone().into_iter().collect();
             *app = boot_headless_app(settings_path.to_path_buf(), cli_vec);
             let persisted = if settings_path.exists() {
@@ -1504,7 +2382,7 @@ fn execute_step(
 }
 
 // =========================================================================
-// Layer 1: Stateful Model-Based PBT over FolioApp + Shared Render Cache
+// Layer 1: Stateful Model-Based PBT over FolioApp + Blocks + Layout + Cache
 // =========================================================================
 
 proptest! {
@@ -1527,24 +2405,30 @@ proptest! {
         let start = *L1_START.get_or_init(Instant::now);
 
         let tmp = TempDir::new().expect("tempdir");
-        let (fixtures, disk_files) = setup_fixtures(tmp.path());
+        let (fixtures, save_paths, disk_files) = setup_fixtures(tmp.path());
         let settings_path = tmp.path().join("settings.json");
         let start_file = fixtures[initial_fixture].clone();
 
         let mut app = boot_headless_app(settings_path.clone(), vec![start_file.clone()]);
         let mut model = ReferenceUiModel::boot(AppSettings::default(), disk_files, Some(start_file));
 
-        assert_app_matches_model(&mut app, &model, &settings_path, 0, &UiAction::OpenFixture(initial_fixture), true);
+        assert_app_matches_model(
+            &mut app,
+            &model,
+            &settings_path,
+            0,
+            &UiAction::OpenFixtureOrSaved(initial_fixture),
+            true,
+        );
         L1_CACHE_CHECKS.fetch_add(1, Ordering::Relaxed);
 
         for (i, action) in actions.iter().enumerate() {
-            execute_step(&mut app, &mut model, &fixtures, &settings_path, action);
+            execute_step(&mut app, &mut model, &fixtures, &save_paths, &settings_path, action);
             L1_ACTIONS.fetch_add(1, Ordering::Relaxed);
-            // Run the full uncached-vs-cached multi-pane frame check on every structural/edit/citation step!
             let check_cache = matches!(
                 action,
                 UiAction::NewTab
-                    | UiAction::OpenFixture(_)
+                    | UiAction::OpenFixtureOrSaved(_)
                     | UiAction::SelectTab { .. }
                     | UiAction::CloseTab { .. }
                     | UiAction::DragTab { .. }
@@ -1555,18 +2439,21 @@ proptest! {
                     | UiAction::CloseTabKeyboard
                     | UiAction::CloseCurrentPane
                     | UiAction::KeepOnlyCurrentPane
-                    | UiAction::InsertText(_)
-                    | UiAction::AppendHeading { .. }
+                    | UiAction::TypeInBlock { .. }
+                    | UiAction::PressEnter { .. }
+                    | UiAction::PressBackspace { .. }
+                    | UiAction::InsertBlock { .. }
+                    | UiAction::ConvertBlock { .. }
                     | UiAction::DuplicateBlock(_)
                     | UiAction::DeleteBlock(_)
-                    | UiAction::ConvertBlock { .. }
-                    | UiAction::AutoCorrectAll
+                    | UiAction::MoveBlock { .. }
                     | UiAction::ContextUndo
+                    | UiAction::ContextRedo
                     | UiAction::MutateSetting(_)
                     | UiAction::Relaunch { .. }
             );
             if check_cache {
-                L1_CACHE_CHECKS.fetch_add(model.panes.len(), Ordering::Relaxed);
+                L1_CACHE_CHECKS.fetch_add(model.layout.leaf_count(), Ordering::Relaxed);
             }
             assert_app_matches_model(&mut app, &model, &settings_path, i + 1, action, check_cache);
         }
@@ -1585,7 +2472,7 @@ proptest! {
 }
 
 // =========================================================================
-// Layer 2: Real Iced Widget-Tree & Hit-Test Event Simulator PBT
+// Layer 2: Real Iced Widget-Tree, Hit-Test & Laid-Out Pane Geometry PBT
 // =========================================================================
 
 #[derive(Debug, Clone)]
@@ -1595,7 +2482,10 @@ enum ViewInteraction {
     ClickTypographyRadioOrCheck(usize),
     ClickWritingControl(usize),
     ClickCitationsDefaultPlacement(BibliographyPlacement),
-    DragSecondTabOntoDropZone(SimDropZone),
+    DragSecondTabOntoDropZone {
+        target_pane_slot: usize,
+        zone: SimDropZone,
+    },
     SwitchRightInspectorTabs(RightDrawer),
     ClickResetDocumentCitationsIfPresent,
     PressEscapeKey,
@@ -1603,35 +2493,43 @@ enum ViewInteraction {
 
 fn arb_view_interaction() -> impl Strategy<Value = ViewInteraction> {
     prop_oneof![
-        any::<bool>().prop_map(|test_padding_click| {
+        1 => any::<bool>().prop_map(|test_padding_click| {
             ViewInteraction::OpenFileMenuAndSwitchSubmenus { test_padding_click }
         }),
-        prop_oneof![
+        1 => prop_oneof![
             Just(SettingsTab::Typography),
             Just(SettingsTab::Writing),
             Just(SettingsTab::Citations),
             Just(SettingsTab::FirefoxSync),
         ]
         .prop_map(ViewInteraction::OpenSettingsAndClickNav),
-        (0usize..6).prop_map(ViewInteraction::ClickTypographyRadioOrCheck),
-        (0usize..3).prop_map(ViewInteraction::ClickWritingControl),
-        arb_placement().prop_map(ViewInteraction::ClickCitationsDefaultPlacement),
-        prop_oneof![
-            Just(SimDropZone::Right),
-            Just(SimDropZone::Bottom),
-            Just(SimDropZone::Left),
-            Just(SimDropZone::Top),
-            Just(SimDropZone::Center),
-        ]
-        .prop_map(ViewInteraction::DragSecondTabOntoDropZone),
-        prop_oneof![
+        1 => (0usize..6).prop_map(ViewInteraction::ClickTypographyRadioOrCheck),
+        1 => (0usize..3).prop_map(ViewInteraction::ClickWritingControl),
+        1 => arb_placement().prop_map(ViewInteraction::ClickCitationsDefaultPlacement),
+        3 => (
+            0usize..4,
+            prop_oneof![
+                Just(SimDropZone::Right),
+                Just(SimDropZone::Bottom),
+                Just(SimDropZone::Left),
+                Just(SimDropZone::Top),
+                Just(SimDropZone::Center),
+            ],
+        )
+            .prop_map(|(target_pane_slot, zone)| {
+                ViewInteraction::DragSecondTabOntoDropZone {
+                    target_pane_slot,
+                    zone,
+                }
+            }),
+        1 => prop_oneof![
             Just(RightDrawer::DocumentCitations),
             Just(RightDrawer::AllBookmarks),
             Just(RightDrawer::Spelling),
         ]
         .prop_map(ViewInteraction::SwitchRightInspectorTabs),
-        Just(ViewInteraction::ClickResetDocumentCitationsIfPresent),
-        Just(ViewInteraction::PressEscapeKey),
+        1 => Just(ViewInteraction::ClickResetDocumentCitationsIfPresent),
+        1 => Just(ViewInteraction::PressEscapeKey),
     ]
 }
 
@@ -1648,7 +2546,7 @@ fn apply_messages(app: &mut FolioApp, msgs: Vec<Message>) -> usize {
     count
 }
 
-fn click_id_through_view(app: &mut FolioApp, id_str: &'static str) -> Result<iced::Rectangle, String> {
+fn click_id_through_view(app: &mut FolioApp, id_str: &'static str) -> Result<Rectangle, String> {
     let (bounds, msgs) = {
         let mut sim = build_sim(app);
         let target = sim
@@ -1668,7 +2566,7 @@ fn click_id_through_view(app: &mut FolioApp, id_str: &'static str) -> Result<ice
     Ok(bounds)
 }
 
-fn click_text_through_view(app: &mut FolioApp, label: &str) -> Result<iced::Rectangle, String> {
+fn click_text_through_view(app: &mut FolioApp, label: &str) -> Result<Rectangle, String> {
     let (bounds, msgs) = {
         let mut sim = build_sim(app);
         let target = sim
@@ -1688,6 +2586,71 @@ fn click_text_through_view(app: &mut FolioApp, label: &str) -> Result<iced::Rect
     Ok(bounds)
 }
 
+/// Verifies that Iced's ACTUAL laid-out pixel `Rectangle` for every visible pane in `FolioApp::view()`
+/// matches its normalized `[0, 1]^2` `PaneRect` (allowing small 1 px split-divider shifts), stays
+/// strictly inside `"workspace-root"`, and never overlaps a sibling pane.
+fn assert_iced_pane_geometry_matches(app: &FolioApp, step: usize) {
+    let snap = app.inspect_ui_state();
+    let mut sim = build_sim(app);
+    let root_bounds = sim
+        .find(iced_test::selector::id("workspace-root"))
+        .expect("workspace-root container must exist in FolioApp::view()")
+        .bounds();
+    assert!(
+        root_bounds.width > 100.0 && root_bounds.height > 100.0,
+        "step {step}: workspace-root collapsed to {root_bounds:?}"
+    );
+
+    let mut pixel_rects: Vec<(PaneId, Rectangle)> = Vec::with_capacity(snap.panes.len());
+    for pane in &snap.panes {
+        let widget_id = format!("workspace-pane-{}", pane.pane_id.0);
+        let pb = sim
+            .find(iced_test::selector::id(widget_id.clone()))
+            .unwrap_or_else(|e| panic!("step {step}: missing {widget_id} in FolioApp::view(): {e:?}"))
+            .bounds();
+
+        assert!(
+            pb.width >= 20.0 && pb.height >= 20.0,
+            "step {step}: pane {:?} collapsed to tiny pixel rect {pb:?}",
+            pane.pane_id
+        );
+        assert!(
+            pb.x >= root_bounds.x - 1.0
+                && pb.y >= root_bounds.y - 1.0
+                && pb.x + pb.width <= root_bounds.x + root_bounds.width + 1.0
+                && pb.y + pb.height <= root_bounds.y + root_bounds.height + 1.0,
+            "step {step}: pane {:?} rect {pb:?} escaped workspace-root {root_bounds:?}",
+            pane.pane_id
+        );
+
+        let actual_norm = PaneRect {
+            x: (pb.x - root_bounds.x) / root_bounds.width,
+            y: (pb.y - root_bounds.y) / root_bounds.height,
+            width: pb.width / root_bounds.width,
+            height: pb.height / root_bounds.height,
+        };
+        assert!(
+            actual_norm.approx_eq(pane.rect, 0.025),
+            "step {step}: Iced laid-out geometry for pane {:?} diverged from split tree! laid out {:?} ({pb:?}) vs expected {:?} inside root {root_bounds:?}",
+            pane.pane_id,
+            actual_norm,
+            pane.rect
+        );
+        pixel_rects.push((pane.pane_id, pb));
+    }
+
+    for (i, &(pid_a, a)) in pixel_rects.iter().enumerate() {
+        for &(pid_b, b) in pixel_rects.iter().skip(i + 1) {
+            let x_overlap = a.x < b.x + b.width - 0.5 && b.x < a.x + a.width - 0.5;
+            let y_overlap = a.y < b.y + b.height - 0.5 && b.y < a.y + a.height - 0.5;
+            assert!(
+                !(x_overlap && y_overlap),
+                "step {step}: Iced laid-out panes {pid_a:?} ({a:?}) and {pid_b:?} ({b:?}) overlap!"
+            );
+        }
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig {
         cases: env_cases("FOLIO_PBT_L2_CASES", 24),
@@ -1698,8 +2661,8 @@ proptest! {
 
     /// Drives the REAL unmodified `FolioApp::view()` widget tree through `iced_test::Simulator`
     /// (pure CPU `tiny-skia` at 1280x800, zero Sway/Wayland/GPU), verifying widget hit-testing,
-    /// `opaque(...)` backdrop isolation, submenu switching, 5-zone drag-and-drop bounds,
-    /// GNOME Settings native radios/checkboxes, and visible UI invariants!
+    /// `opaque(...)` backdrop isolation, submenu switching, multi-level nested drag-and-drop
+    /// splits, GNOME Settings controls, and real laid-out pixel bounds of every split pane.
     #[test]
     fn simulator_view_tree_pbt_exercises_real_iced_clicks_drags_opaque_and_escape(
         interactions in prop::collection::vec(arb_view_interaction(), 6..18),
@@ -1710,7 +2673,7 @@ proptest! {
         let start = *L2_START.get_or_init(Instant::now);
 
         let tmp = TempDir::new().expect("tempdir");
-        let (fixtures, _) = setup_fixtures(tmp.path());
+        let (fixtures, _, _) = setup_fixtures(tmp.path());
         let settings_path = tmp.path().join("settings.json");
 
         // Boot with two files so both tab-bar merging and drag-and-drop splits are reachable.
@@ -1720,12 +2683,11 @@ proptest! {
         );
         // Open right panel initially so right Inspector tabs are also reachable via clicks.
         let _ = app.update(Message::ToggleRightPanel);
+        assert_iced_pane_geometry_matches(&app, 0);
 
-        // Track what the real UI layout must contain after each widget-tree interaction.
         for (step, interaction) in interactions.iter().enumerate() {
             match interaction {
                 ViewInteraction::OpenFileMenuAndSwitchSubmenus { test_padding_click } => {
-                    // Close Settings first if open so titlebar "File" is unobstructed.
                     if app.inspect_ui_state().settings_open {
                         let _ = app.update(Message::CloseSettings);
                     }
@@ -1737,14 +2699,12 @@ proptest! {
                         "step {step}: clicking File must open File menu"
                     );
 
-                    // Click "Open Recent" through the real view tree.
                     let recent_bounds =
                         click_text_through_view(&mut app, "Open Recent").expect("click Open Recent");
                     assert_eq!(
                         app.inspect_ui_state().file_menu_sub,
                         FileMenuSubmenu::Recent
                     );
-                    // Both CLI-opened files MUST appear inside the real Open Recent submenu!
                     {
                         let mut sim = build_sim(&app);
                         assert!(
@@ -1753,9 +2713,6 @@ proptest! {
                         );
                     }
 
-                    // Padding-click probe: clicking 3 px inside primary_card's 6 px left container
-                    // padding (strictly outside every menu button!) must NOT leak through to the
-                    // backdrop and close the File menu!
                     if *test_padding_click {
                         let menu_x = if app.inspect_ui_state().outline_open {
                             255.0
@@ -1776,7 +2733,6 @@ proptest! {
                         );
                     }
 
-                    // Switch directly from Open Recent -> Export As without closing!
                     click_text_through_view(&mut app, "Export As").expect("click Export As");
                     assert!(
                         app.inspect_ui_state().file_menu_open,
@@ -1811,7 +2767,6 @@ proptest! {
                     assert!(snap.settings_open);
                     assert_eq!(snap.settings_tab, *tab);
 
-                    // Verify every Settings page exposes its expected native controls in the real view!
                     let mut sim = build_sim(&app);
                     match tab {
                         SettingsTab::Typography => {
@@ -1922,16 +2877,16 @@ proptest! {
                     click_id_through_view(&mut app, radio_id).unwrap();
                     let snap = app.inspect_ui_state();
                     assert_eq!(snap.default_placement, *placement);
-                    // CRITICAL INVARIANT: clicking Settings Default placement must NEVER
-                    // overwrite the currently open document's placement!
                     assert_eq!(
                         snap.active_doc_placement, doc_before,
                         "step {step}: Settings default placement mutated already-open document!"
                     );
                 }
 
-                ViewInteraction::DragSecondTabOntoDropZone(zone) => {
-                    // Close modals so tab pills and split drop zones are unobstructed.
+                ViewInteraction::DragSecondTabOntoDropZone {
+                    target_pane_slot,
+                    zone,
+                } => {
                     if app.inspect_ui_state().file_menu_open {
                         let _ = app.update(Message::CloseFileMenu);
                     }
@@ -1939,18 +2894,25 @@ proptest! {
                         let _ = app.update(Message::CloseSettings);
                     }
                     let snap_before = app.inspect_ui_state();
-                    // Ensure at least 2 tabs exist in a single pane or 2 panes so drag is valid.
-                    if snap_before.is_single_pane && snap_before.panes[0].1.len() < 2 {
-                        let _ = app.open_file_in_focused_pane(fixtures[1].clone());
+                    // Allow nested splits up to 4 panes (keeping panes wide enough for drop-zone labels).
+                    if snap_before.panes.len() < 4
+                        && snap_before.panes.iter().all(|p| p.tabs.len() < 2)
+                    {
+                        let fx = &fixtures[(step + snap_before.panes.len()) % fixtures.len()];
+                        let _ = app.open_file_in_focused_pane(fx.clone());
                     }
-                    let target_tab_title = app
-                        .inspect_ui_state()
+                    let snap_ready = app.inspect_ui_state();
+                    let target_pane =
+                        &snap_ready.panes[target_pane_slot % snap_ready.panes.len()];
+                    let target_pane_id = target_pane.pane_id;
+                    let target_tab_title = snap_ready
                         .panes
                         .iter()
-                        .find_map(|(_, tabs, _)| tabs.last().map(|(t, _)| t.clone()))
+                        .find(|p| p.tabs.len() >= 2)
+                        .or_else(|| snap_ready.panes.first())
+                        .and_then(|p| p.tabs.last().map(|(t, _)| t.clone()))
                         .expect("at least one tab");
 
-                    // 1. Press down on the laid-out tab pill in `app.view()`.
                     let press_msgs: Vec<Message> = {
                         let mut sim = build_sim(&app);
                         let target = sim
@@ -1968,29 +2930,27 @@ proptest! {
                         continue;
                     }
 
-                    // 2. Real view MUST now render all 5 split drop zones!
-                    let zone_label = match zone {
-                        SimDropZone::Top => "Split Top",
-                        SimDropZone::Bottom => "Split Bottom",
-                        SimDropZone::Left => "Split Left",
-                        SimDropZone::Right => "Split Right",
-                        SimDropZone::Center | SimDropZone::TabSlot(_) => "Move Tab Here",
+                    let zone_slug = match zone {
+                        SimDropZone::Top => "top",
+                        SimDropZone::Bottom => "bottom",
+                        SimDropZone::Left => "left",
+                        SimDropZone::Right => "right",
+                        SimDropZone::Center | SimDropZone::TabSlot(_) => "center",
                     };
                     let drop_msgs: Vec<Message> = {
                         let mut sim = build_sim(&app);
-                        for expected_zone in [
-                            "Split Top",
-                            "Split Bottom",
-                            "Split Left",
-                            "Split Right",
-                            "Move Tab Here",
-                        ] {
+                        for slug in ["top", "bottom", "left", "right", "center"] {
+                            let zid = format!("drop-zone-{}-{slug}", target_pane_id.0);
                             assert!(
-                                sim.find(expected_zone).is_ok(),
-                                "step {step}: mid-drag overlay missing drop zone {expected_zone:?}"
+                                sim.find(iced_test::selector::id(zid.clone())).is_ok(),
+                                "step {step}: mid-drag overlay on pane {target_pane_id:?} missing {zid}"
                             );
                         }
-                        let z_bounds = sim.find(zone_label).expect("drop zone bounds").bounds();
+                        let target_zone_id = format!("drop-zone-{}-{zone_slug}", target_pane_id.0);
+                        let z_bounds = sim
+                            .find(iced_test::selector::id(target_zone_id))
+                            .expect("drop zone bounds")
+                            .bounds();
                         sim.point_at(z_bounds.center());
                         let _ = sim.simulate([
                             Event::Mouse(mouse::Event::CursorMoved {
@@ -2002,7 +2962,6 @@ proptest! {
                     };
                     apply_messages(&mut app, drop_msgs);
 
-                    // Drop must clear dragging_tab and keep workspace invariants intact.
                     assert!(!app.inspect_ui_state().is_dragging_tab);
                     app.check_internal_invariants();
                 }
@@ -2031,7 +2990,6 @@ proptest! {
                             sim.find("This document").is_ok(),
                             "Citations drawer must show 'This document' header"
                         );
-                        // Ensure legacy top-level "History" tab rename did not regress!
                         assert!(
                             sim.find("History").is_err(),
                             "Renamed 'Library' tab must not display 'History' while on Citations tab"
@@ -2087,8 +3045,8 @@ proptest! {
                 }
             }
 
-            // Universal view-tree invariant: real Iced layout must never panic at any UI state.
-            let _ = build_sim(&app);
+            // Universal view-tree invariant: real Iced layout matches nested `PaneRect`s with zero overlaps.
+            assert_iced_pane_geometry_matches(&app, step + 1);
             let _ = HashSet::<PaneId>::from_iter(app.workspace.pane_ids());
             L2_INTERACTIONS.fetch_add(1, Ordering::Relaxed);
         }
@@ -2098,7 +3056,7 @@ proptest! {
             let ms = start.elapsed().as_millis().max(1);
             let steps = L2_INTERACTIONS.load(Ordering::Relaxed);
             eprintln!(
-                "[PBT Layer 2] {done_cases} simulator traces | {steps} real widget-tree click/drag/layout steps in {ms} ms ({:.0} steps/s)",
+                "[PBT Layer 2] {done_cases} simulator traces | {steps} real widget-tree click/drag/geometry steps in {ms} ms ({:.0} steps/s)",
                 (steps as f64) * 1000.0 / (ms as f64)
             );
         }

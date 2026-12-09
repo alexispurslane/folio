@@ -35,8 +35,8 @@ Every feature and bug fix uses three complementary test layers. Each layer has a
 
 `crates/folio-ui/tests/ui_stateful_pbt.rs` has two headless CPU layers that run without Wayland, Sway, or Vulkan:
 
-- Layer 1 (Elm state, persistence, and cache model checker) uses `proptest` swarm profiles to generate action sequences (`UiAction`), executes each step on both `FolioApp` and the independent flat `ReferenceUiModel`, verifies `check_internal_invariants()`, checks `settings.json` persistence across cold relaunches, and runs differential cache checks.
-- Layer 2 (Iced widget-tree and hit-test simulator PBT) drives the unmodified `FolioApp::view()` through `iced_test::Simulator` at 1280x800 on `tiny-skia` to check real widget clicks, `opaque(...)` inner-padding backdrop isolation, submenu switches, 5-zone drag-and-drop bounds, Settings controls, and `Escape` dismissal.
+- Layer 1 (Elm state, block buffer, nested layout, persistence, and cache model checker) uses `proptest` swarm profiles to generate action sequences (`UiAction`), executes each step on both `FolioApp` and the independent `ReferenceUiModel` (tracking each document's plain `Vec<ModelBlock>` text, lossless undo/redo, derived stats, and recursive binary `ModelLayout` `[0, 1]^2` pane rectangles with zero readback from `FolioApp`), verifies `check_internal_invariants()`, checks `settings.json` and `.folio` persistence across cold relaunches, and runs differential cache checks.
+- Layer 2 (Iced widget-tree, hit-test, and laid-out pane geometry simulator PBT) drives the unmodified `FolioApp::view()` through `iced_test::Simulator` at 1280x800 on `tiny-skia` to check real widget clicks, `opaque(...)` inner-padding backdrop isolation, submenu switches, asymmetric nested multi-pane drag-and-drop splits, Settings controls, `Escape` dismissal, and laid-out pixel bounds of `"workspace-root"` and every `"workspace-pane-{id}"` against normalized `PaneRect` ratios.
 
 Follow these rules whenever you change Folio:
 

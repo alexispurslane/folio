@@ -19,7 +19,9 @@ use crate::settings::{
 use crate::spell_minimap::{SpellingMinimap, focused_issue_minimap_y};
 use crate::theme::PaperTheme;
 use crate::wgpu_doc::SharedGlyphAtlas;
-use crate::workspace::{DocId, DropZone, PaneId, PaneNode, SplitAxis, TabId, WorkspaceLayout};
+use crate::workspace::{
+    DocId, DropZone, PaneId, PaneNode, PaneRect, SplitAxis, TabId, WorkspaceLayout,
+};
 use arc_swap::ArcSwap;
 use crossbeam_channel::{Sender, unbounded};
 use folio_cite::{
@@ -208,8 +210,15 @@ pub struct FolioBootConfig {
     pub load_sync_creds: bool,
 }
 
-/// Snapshot of one visible pane: `(pane_id, tabs as (title, dirty), active_tab_index)`.
-pub type PaneSnapshot = (PaneId, Vec<(String, bool)>, usize);
+/// Snapshot of one visible leaf pane: its ID, normalized `[0.0, 1.0]^2` layout rect,
+/// ordered tabs `(title, dirty)`, and active tab index.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PaneSnapshot {
+    pub pane_id: PaneId,
+    pub rect: PaneRect,
+    pub tabs: Vec<(String, bool)>,
+    pub active_tab: usize,
+}
 
 /// Read-only snapshot of observable `FolioApp` UI state for headless model-checking oracles.
 #[derive(Debug, Clone, PartialEq)]
@@ -221,6 +230,9 @@ pub struct FolioUiSnapshot {
     pub active_doc_title: Option<String>,
     pub active_doc_path: Option<PathBuf>,
     pub active_doc_dirty: bool,
+    pub active_doc_blocks: Vec<(BlockType, String)>,
+    pub active_doc_word_count: usize,
+    pub active_doc_paragraph_count: usize,
     pub active_doc_citation_style: Option<CitationStyle>,
     pub active_doc_placement: Option<BibliographyPlacement>,
     pub active_doc_has_custom_citations: bool,
@@ -1303,6 +1315,173 @@ impl FolioApp {
         self.resubmit_active_spell_job();
     }
 
+    /// Inserts `snippet` at `(block_idx, byte_offset)` inside the active document and routes
+    /// `DocumentSignal::DocumentMutated` identically to live typing.
+    pub fn type_in_block_at(&mut self, block_idx: usize, byte_offset: usize, snippet: &str) {
+        let pane_id = self.workspace.focused_pane;
+        let Some(tab_arc) = self.active_tab_model() else {
+            return;
+        };
+        let (doc_id, doc_arc) = {
+            let Ok(tab) = tab_arc.lock() else {
+                return;
+            };
+            (tab.doc_id, Arc::clone(&tab.doc))
+        };
+        let (new_cursor, version, word_count, block_count) = if let Ok(mut buf) = doc_arc.lock() {
+            if block_idx >= buf.block_count()
+                || matches!(
+                    buf.block(block_idx).data,
+                    BlockData::Divider
+                        | BlockData::Table { .. }
+                        | BlockData::Image { .. }
+                        | BlockData::BibliographyEntry { .. }
+                )
+            {
+                return;
+            }
+            let pos = buf.clamp_pos(DocPos::new(block_idx, byte_offset));
+            let out = buf.replace_range(pos..pos, snippet, pos);
+            (
+                out.new_cursor,
+                out.version,
+                buf.total_words(),
+                buf.non_empty_block_count(),
+            )
+        } else {
+            return;
+        };
+        if let Ok(mut tab) = tab_arc.lock() {
+            tab.session.cursor = new_cursor;
+        }
+        let _ = self.update(Message::Document(DocumentSignal::DocumentMutated {
+            pane_id: pane_id.0,
+            doc_id,
+            version,
+            word_count,
+            block_count,
+        }));
+        self.resubmit_active_spell_job();
+    }
+
+    /// Invokes `DocumentBuffer::smart_enter` at `(block_idx, byte_offset)` in the active document
+    /// and routes `DocumentSignal::DocumentMutated` identically to pressing Enter in the editor.
+    pub fn press_enter_at(&mut self, block_idx: usize, byte_offset: usize) {
+        let pane_id = self.workspace.focused_pane;
+        let Some(tab_arc) = self.active_tab_model() else {
+            return;
+        };
+        let (doc_id, doc_arc) = {
+            let Ok(tab) = tab_arc.lock() else {
+                return;
+            };
+            (tab.doc_id, Arc::clone(&tab.doc))
+        };
+        let (new_cursor, version, word_count, block_count) = if let Ok(mut buf) = doc_arc.lock() {
+            let pos = buf.clamp_pos(DocPos::new(block_idx, byte_offset));
+            let out = buf.smart_enter(pos, None);
+            (
+                out.new_cursor,
+                out.version,
+                buf.total_words(),
+                buf.non_empty_block_count(),
+            )
+        } else {
+            return;
+        };
+        if let Ok(mut tab) = tab_arc.lock() {
+            tab.session.cursor = new_cursor;
+            tab.session.clear_selection();
+        }
+        let _ = self.update(Message::Document(DocumentSignal::DocumentMutated {
+            pane_id: pane_id.0,
+            doc_id,
+            version,
+            word_count,
+            block_count,
+        }));
+        self.resubmit_active_spell_job();
+    }
+
+    /// Invokes `DocumentBuffer::smart_backspace` at `(block_idx, byte_offset)` in the active
+    /// document and routes `DocumentSignal::DocumentMutated` identically to pressing Backspace.
+    pub fn press_backspace_at(&mut self, block_idx: usize, byte_offset: usize) {
+        let pane_id = self.workspace.focused_pane;
+        let Some(tab_arc) = self.active_tab_model() else {
+            return;
+        };
+        let (doc_id, doc_arc) = {
+            let Ok(tab) = tab_arc.lock() else {
+                return;
+            };
+            (tab.doc_id, Arc::clone(&tab.doc))
+        };
+        let (mutated, new_cursor, version, word_count, block_count) =
+            if let Ok(mut buf) = doc_arc.lock() {
+                let prev_ver = buf.version();
+                let pos = buf.clamp_pos(DocPos::new(block_idx, byte_offset));
+                let out = buf.smart_backspace(pos, None);
+                (
+                    buf.version() != prev_ver,
+                    out.new_cursor,
+                    out.version,
+                    buf.total_words(),
+                    buf.non_empty_block_count(),
+                )
+            } else {
+                return;
+            };
+        if let Ok(mut tab) = tab_arc.lock() {
+            tab.session.cursor = new_cursor;
+            tab.session.clear_selection();
+        }
+        if mutated {
+            let _ = self.update(Message::Document(DocumentSignal::DocumentMutated {
+                pane_id: pane_id.0,
+                doc_id,
+                version,
+                word_count,
+                block_count,
+            }));
+            self.resubmit_active_spell_job();
+        }
+    }
+
+    /// Reorders block `from` to index `to` in the active document through the same path as
+    /// gripper drag-and-drop (`DocumentBuffer::move_block` + `mark_document_dirty` + citations).
+    pub fn move_block_in_active_pane(&mut self, from: usize, to: usize) {
+        let Some(tab_entry) = self
+            .workspace
+            .active_tab_of(self.workspace.focused_pane)
+            .cloned()
+        else {
+            return;
+        };
+        let Some(tab_arc) = self.tab_models.get(&tab_entry.tab_id).cloned() else {
+            return;
+        };
+        let mut moved = false;
+        if let Ok(mut tab) = tab_arc.lock() {
+            let doc_arc = Arc::clone(&tab.doc);
+            if let Ok(mut doc) = doc_arc.lock() {
+                let prev_ver = doc.version();
+                let cur = tab.session.cursor;
+                let out = doc.move_block(from, to, cur);
+                if doc.version() != prev_ver {
+                    tab.session.cursor = out.new_cursor;
+                    tab.session.clear_selection();
+                    tab.selected_blocks.clear();
+                    moved = true;
+                }
+            }
+        }
+        if moved {
+            self.hovered_block = None;
+            self.mark_document_dirty(tab_entry.doc_id);
+            let _ = self.refresh_document_citations(tab_entry.doc_id, false);
+        }
+    }
+
     /// Deterministically waits for the active spellcheck pass to finish (zero real sleeps)
     /// and pumps `ConvergenceTick`.
     pub fn flush_background_workers_sync(&mut self) {
@@ -1460,9 +1639,9 @@ impl FolioApp {
     pub fn inspect_ui_state(&self) -> FolioUiSnapshot {
         let panes = self
             .workspace
-            .pane_ids()
+            .pane_rects()
             .into_iter()
-            .map(|pid| {
+            .map(|(pid, rect)| {
                 let tabs = self
                     .workspace
                     .tabs_of(pid)
@@ -1470,11 +1649,27 @@ impl FolioApp {
                     .iter()
                     .map(|t| (t.title.clone(), t.dirty))
                     .collect();
-                let active_idx = self.workspace.active_tab_index_of(pid).unwrap_or(0);
-                (pid, tabs, active_idx)
+                let active_tab = self.workspace.active_tab_index_of(pid).unwrap_or(0);
+                PaneSnapshot {
+                    pane_id: pid,
+                    rect,
+                    tabs,
+                    active_tab,
+                }
             })
             .collect();
         let active_doc = self.active_document();
+        let active_doc_blocks = active_doc
+            .and_then(|d| d.doc.lock().ok())
+            .map(|buf| {
+                (0..buf.block_count())
+                    .map(|i| {
+                        let data = &buf.block(i).data;
+                        (data.block_type(), data.editable_text().into_owned())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         FolioUiSnapshot {
             panes,
             focused_pane: self.workspace.focused_pane,
@@ -1483,6 +1678,9 @@ impl FolioApp {
             active_doc_title: active_doc.map(|d| d.title.clone()),
             active_doc_path: active_doc.and_then(|d| d.path.clone()),
             active_doc_dirty: active_doc.is_some_and(|d| d.dirty),
+            active_doc_blocks,
+            active_doc_word_count: active_doc.map_or(0, |d| d.word_count),
+            active_doc_paragraph_count: active_doc.map_or(0, |d| d.paragraph_count),
             active_doc_citation_style: active_doc.map(|d| d.citation_style),
             active_doc_placement: active_doc.map(|d| d.placement),
             active_doc_has_custom_citations: active_doc
@@ -5169,6 +5367,7 @@ impl FolioApp {
             self.view_center_titlebar(),
             hairline_h(palette.border),
             container(workspace_view)
+                .id(Id::new("workspace-root"))
                 .width(Length::Fill)
                 .height(Length::Fill),
         ]
@@ -7382,14 +7581,20 @@ impl FolioApp {
             .height(Length::Fill)
             .clip(true);
 
-        if let Some(bar) = tab_bar {
+        let pane_body: Element<'_, Message> = if let Some(bar) = tab_bar {
             column![bar, hairline_h(p.border), clipped_layers]
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .into()
         } else {
             clipped_layers.into()
-        }
+        };
+
+        container(pane_body)
+            .id(Id::from(format!("workspace-pane-{}", pane_id.0)))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
     }
 
     fn view_insert_picker<'a>(&'a self, picker: &'a InsertPickerState) -> Element<'a, Message> {
@@ -7690,11 +7895,20 @@ impl FolioApp {
         let p = self.theme.palette();
         let make_zone = |zone: DropZone, label: &'static str, w: Length, h: Length| {
             let hovered = self.hovered_drop == Some((pane_id, zone));
+            let slug = match zone {
+                DropZone::Top => "top",
+                DropZone::Bottom => "bottom",
+                DropZone::Left => "left",
+                DropZone::Right => "right",
+                DropZone::Center => "center",
+                DropZone::TabSlot(_) => "slot",
+            };
             let box_el = container(
                 text(label)
                     .size(12.0)
                     .color(rgba(if hovered { p.paper } else { p.accent })),
             )
+            .id(Id::from(format!("drop-zone-{}-{slug}", pane_id.0)))
             .width(w)
             .height(h)
             .center_x(w)

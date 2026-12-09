@@ -56,6 +56,75 @@ pub struct TabEntry {
     pub dirty: bool,
 }
 
+/// Normalized spatial rectangle of one visible leaf pane inside the workspace (`[0.0, 1.0]^2`).
+///
+/// Coordinates are unitless fractions of total workspace width and height, where `(0.0, 0.0)`
+/// is the top-left corner and `(1.0, 1.0)` is the bottom-right corner.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PaneRect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl PaneRect {
+    pub const FULL: Self = Self {
+        x: 0.0,
+        y: 0.0,
+        width: 1.0,
+        height: 1.0,
+    };
+
+    pub fn approx_eq(self, other: Self, eps: f32) -> bool {
+        (self.x - other.x).abs() <= eps
+            && (self.y - other.y).abs() <= eps
+            && (self.width - other.width).abs() <= eps
+            && (self.height - other.height).abs() <= eps
+    }
+
+    pub fn split(self, axis: SplitAxis, first_frac: f32) -> (Self, Self) {
+        match axis {
+            SplitAxis::Vertical => {
+                let w1 = self.width * first_frac;
+                let w2 = self.width - w1;
+                (
+                    Self {
+                        x: self.x,
+                        y: self.y,
+                        width: w1,
+                        height: self.height,
+                    },
+                    Self {
+                        x: self.x + w1,
+                        y: self.y,
+                        width: w2,
+                        height: self.height,
+                    },
+                )
+            }
+            SplitAxis::Horizontal => {
+                let h1 = self.height * first_frac;
+                let h2 = self.height - h1;
+                (
+                    Self {
+                        x: self.x,
+                        y: self.y,
+                        width: self.width,
+                        height: h1,
+                    },
+                    Self {
+                        x: self.x,
+                        y: self.y + h1,
+                        width: self.width,
+                        height: h2,
+                    },
+                )
+            }
+        }
+    }
+}
+
 /// Binary split tree node.
 #[derive(Debug, Clone)]
 pub enum PaneNode {
@@ -369,6 +438,14 @@ impl WorkspaceLayout {
         ids
     }
 
+    /// Computes each visible leaf pane's normalized `[0.0, 1.0]^2` rectangle in depth-first
+    /// tree order, matching the clamped integer `FillPortion` split ratios rendered by `view_pane_node`.
+    pub fn pane_rects(&self) -> Vec<(PaneId, PaneRect)> {
+        let mut out = Vec::new();
+        collect_pane_rects(&self.root, PaneRect::FULL, &mut out);
+        out
+    }
+
     pub fn active_tab_of(&self, pane_id: PaneId) -> Option<&TabEntry> {
         let (tabs, active) = find_leaf(&self.root, pane_id)?;
         tabs.get(active)
@@ -392,6 +469,31 @@ impl WorkspaceLayout {
             pane_ids.contains(&self.focused_pane),
             "focused_pane {:?} missing from tree",
             self.focused_pane
+        );
+        // Geometric tiling invariants: all leaf rects stay inside [0, 1]^2, have strictly
+        // positive area, do not overlap, and partition the full workspace area (= 1.0).
+        let rects = self.pane_rects();
+        assert_eq!(rects.len(), pane_ids.len());
+        let mut area_sum = 0.0_f32;
+        for (i, &(_, a)) in rects.iter().enumerate() {
+            assert!(a.width > 0.0 && a.height > 0.0, "non-positive pane rect {a:?}");
+            assert!(
+                a.x >= -1e-5 && a.y >= -1e-5 && a.x + a.width <= 1.0 + 1e-5 && a.y + a.height <= 1.0 + 1e-5,
+                "pane rect out of unit workspace bounds: {a:?}"
+            );
+            area_sum += a.width * a.height;
+            for &(_, b) in rects.iter().skip(i + 1) {
+                let x_overlap = a.x < b.x + b.width - 1e-5 && b.x < a.x + a.width - 1e-5;
+                let y_overlap = a.y < b.y + b.height - 1e-5 && b.y < a.y + a.height - 1e-5;
+                assert!(
+                    !(x_overlap && y_overlap),
+                    "overlapping split pane rects: {a:?} vs {b:?}"
+                );
+            }
+        }
+        assert!(
+            (area_sum - 1.0).abs() <= 1e-4,
+            "pane rects must partition full workspace area 1.0, got {area_sum}"
         );
     }
 
@@ -529,6 +631,24 @@ fn collect_pane_ids(node: &PaneNode, out: &mut Vec<PaneId>) {
         PaneNode::Split { first, second, .. } => {
             collect_pane_ids(first, out);
             collect_pane_ids(second, out);
+        }
+    }
+}
+
+fn collect_pane_rects(node: &PaneNode, area: PaneRect, out: &mut Vec<(PaneId, PaneRect)>) {
+    match node {
+        PaneNode::Leaf { pane_id, .. } => out.push((*pane_id, area)),
+        PaneNode::Split {
+            axis,
+            ratio,
+            first,
+            second,
+        } => {
+            let first_portion = ((*ratio * 100.0).round() as u16).clamp(10, 90);
+            let first_frac = f32::from(first_portion) / 100.0;
+            let (a, b) = area.split(*axis, first_frac);
+            collect_pane_rects(first, a, out);
+            collect_pane_rects(second, b, out);
         }
     }
 }
