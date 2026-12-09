@@ -9,10 +9,13 @@ use crate::doc_widget::{
 use crate::font_preview::{FontPreviewKey, render_font_preview_handle};
 use crate::icons;
 use crate::render_list::{
-    FocusDimmingMode, UiBlockCache, VisibleBlockRect, VisibleCitationRect, VisibleImageRect,
+    DocumentFrameParams, FocusDimmingMode, PreparedDocumentFrame, SpellFrameParams, UiBlockCache,
+    VisibleBlockRect, VisibleCitationRect, VisibleImageRect, build_document_frame,
     citation_popup_rect, compute_image_display_rect, resolve_gripper_target,
 };
-use crate::settings::{AppSettings, DocumentCitationSettings, MAX_RECENT_FILES};
+use crate::settings::{
+    AppSettings, DocumentCitationSettings, MAX_RECENT_FILES, default_settings_path,
+};
 use crate::spell_minimap::{SpellingMinimap, focused_issue_minimap_y};
 use crate::theme::PaperTheme;
 use crate::wgpu_doc::SharedGlyphAtlas;
@@ -31,7 +34,7 @@ use folio_cite::{
 use folio_core::{
     BlockData, BlockType, CitationOccurrence, CitationTrigger, CommandEffect, DocPos,
     DocumentBuffer, EditorCommand, HeadingEntry, KeyPrefix, KeymapMode,
-    extract_document_citations, extract_headings, reconcile_bibliography,
+    extract_document_citations, extract_headings, reconcile_bibliography, resolve_citation_label,
 };
 use folio_spell::{
     CheckContext, PersonalDictionary, SharedSpellCache, SpellDictionary, SpellWorker,
@@ -148,6 +151,95 @@ fn spawn_store_writer(
             }
         });
     tx
+}
+
+/// Pure keyboard event mapper shared by `FolioApp::subscription()` and headless UI simulators.
+pub fn map_global_keyboard_event(
+    ev: Event,
+    _status: event::Status,
+    _id: window::Id,
+) -> Option<Message> {
+    match ev {
+        Event::Keyboard(keyboard::Event::ModifiersChanged(mods)) => {
+            Some(Message::ShiftHeldChanged(mods.shift()))
+        }
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Shift),
+            ..
+        }) => Some(Message::ShiftHeldChanged(true)),
+        Event::Keyboard(keyboard::Event::KeyReleased {
+            key: keyboard::Key::Named(keyboard::key::Named::Shift),
+            ..
+        }) => Some(Message::ShiftHeldChanged(false)),
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key,
+            modified_key,
+            physical_key,
+            text,
+            ..
+        }) if matches!(key, keyboard::Key::Named(keyboard::key::Named::Escape))
+            || matches!(
+                modified_key,
+                keyboard::Key::Named(keyboard::key::Named::Escape)
+            )
+            || matches!(
+                physical_key,
+                keyboard::key::Physical::Code(keyboard::key::Code::Escape)
+            )
+            || matches!(key, keyboard::Key::Character(ref c) if c.as_str() == "\u{1b}")
+            || text.as_deref() == Some("\u{1b}") =>
+        {
+            Some(Message::DismissOverlay)
+        }
+        _ => None,
+    }
+}
+
+/// Dependency-injected boot configuration allowing `FolioApp` to launch cleanly in both
+/// production desktop mode and isolated headless test / PBT harnesses.
+pub struct FolioBootConfig {
+    pub fonts: FontLibrary,
+    pub spell_dict: Arc<SpellDictionary>,
+    pub personal_dict: PersonalDictionary,
+    pub cli_paths: Vec<PathBuf>,
+    pub settings_path: Option<PathBuf>,
+    pub citations_db_path: Option<PathBuf>,
+    pub enable_firefox_watcher: bool,
+    pub load_sync_creds: bool,
+}
+
+/// Snapshot of one visible pane: `(pane_id, tabs as (title, dirty), active_tab_index)`.
+pub type PaneSnapshot = (PaneId, Vec<(String, bool)>, usize);
+
+/// Read-only snapshot of observable `FolioApp` UI state for headless model-checking oracles.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FolioUiSnapshot {
+    pub panes: Vec<PaneSnapshot>,
+    pub focused_pane: PaneId,
+    pub is_single_pane: bool,
+    pub active_doc_id: Option<DocId>,
+    pub active_doc_title: Option<String>,
+    pub active_doc_path: Option<PathBuf>,
+    pub active_doc_dirty: bool,
+    pub active_doc_citation_style: Option<CitationStyle>,
+    pub active_doc_placement: Option<BibliographyPlacement>,
+    pub active_doc_has_custom_citations: bool,
+    pub active_doc_headings: Vec<(u8, String)>,
+    pub default_citation_style: CitationStyle,
+    pub default_placement: BibliographyPlacement,
+    pub outline_open: bool,
+    pub right_panel_open: bool,
+    pub right_drawer_tab: RightDrawer,
+    pub settings_open: bool,
+    pub settings_tab: SettingsTab,
+    pub file_menu_open: bool,
+    pub file_menu_sub: FileMenuSubmenu,
+    pub recent_files: Vec<PathBuf>,
+    pub is_dragging_tab: bool,
+    pub spell_issue_count: usize,
+    pub spell_issues: Vec<(usize, std::ops::Range<usize>, String)>,
+    pub status_toast: String,
+    pub persisted_settings: AppSettings,
 }
 
 /// Launches the Folio native desktop application.
@@ -656,6 +748,7 @@ pub struct FolioApp {
     focused_spell_issue_idx: Option<usize>,
     focused_spell_issue: Option<(usize, std::ops::Range<usize>)>,
 
+    settings_path: Option<PathBuf>,
     outline_open: bool,
     right_panel_open: bool,
     right_drawer_tab: RightDrawer,
@@ -692,18 +785,50 @@ pub struct FolioApp {
 
 impl FolioApp {
     fn boot(fonts: FontLibrary, cli_paths: Vec<PathBuf>) -> (Self, Task<Message>) {
-        let settings = AppSettings::load_default();
+        let spell_dict =
+            Arc::new(SpellDictionary::load_default().unwrap_or_else(SpellDictionary::empty));
+        let personal_dict = PersonalDictionary::load_default();
+        let citations_db_path =
+            dirs::data_local_dir().map(|d| d.join("folio").join("citations.sqlite"));
+        Self::boot_with_config(FolioBootConfig {
+            fonts,
+            spell_dict,
+            personal_dict,
+            cli_paths,
+            settings_path: default_settings_path(),
+            citations_db_path,
+            enable_firefox_watcher: true,
+            load_sync_creds: true,
+        })
+    }
+
+    /// Boots `FolioApp` using explicit dependency-injected paths and services (production and
+    /// headless PBT share this exact boot path).
+    pub fn boot_with_config(cfg: FolioBootConfig) -> (Self, Task<Message>) {
+        let FolioBootConfig {
+            fonts,
+            spell_dict,
+            personal_dict,
+            cli_paths,
+            settings_path,
+            citations_db_path,
+            enable_firefox_watcher,
+            load_sync_creds,
+        } = cfg;
+        let settings = settings_path
+            .as_deref()
+            .map(AppSettings::load_from_path)
+            .unwrap_or_default();
         let initial_typo = settings.to_typography_config();
         let math_engine = fonts
             .math_font_data
             .as_ref()
             .map(|d| MathLayoutEngine::new(Arc::clone(d), 0));
+        let conv_fonts = fonts.clone();
         let layout_engine = ParagraphLayoutEngine::new(fonts);
         let block_cache = Arc::new(UiBlockCache::new());
-        let spell_dict = Arc::new(SpellDictionary::load_default().unwrap_or_else(SpellDictionary::empty));
         let spell_cache = Arc::new(SharedSpellCache::new());
         let spell_worker = SpellWorker::spawn(Arc::clone(&spell_dict), Arc::clone(&spell_cache));
-        let personal_dict = PersonalDictionary::load_default();
         let initial_personal = Arc::new(personal_dict.words().clone());
         let services = Arc::new(SharedRenderServices {
             layout: Mutex::new(layout_engine),
@@ -723,12 +848,13 @@ impl FolioApp {
             spell_cited_authors: ArcSwap::from_pointee(HashSet::new()),
         });
 
-        let height_worker = HeightConvergenceWorker::spawn_with_cache(block_cache);
+        let height_worker =
+            HeightConvergenceWorker::spawn_with_cache_and_fonts(block_cache, conv_fonts);
 
         // Open persistent local SQLite citation store (falling back to in-memory cleanly).
-        let store = dirs::data_local_dir()
-            .map(|d| d.join("folio").join("citations.sqlite"))
-            .and_then(|p| CitationStore::open(&p).ok())
+        let store = citations_db_path
+            .as_deref()
+            .and_then(|p| CitationStore::open(p).ok())
             .unwrap_or_else(|| {
                 CitationStore::open_in_memory().expect("in-memory SQLite store must initialize")
             });
@@ -750,7 +876,11 @@ impl FolioApp {
             .collect();
 
         // Spawn WAL-safe local Firefox/Zen watcher (bookmarks + filtered history + favicons).
-        let profiles = discover_firefox_profiles();
+        let profiles = if enable_firefox_watcher {
+            discover_firefox_profiles()
+        } else {
+            Vec::new()
+        };
         let firefox_watcher = if !profiles.is_empty() {
             let store_bg = Arc::clone(&citation_store);
             let idx_bg = Arc::clone(&search_index);
@@ -788,8 +918,12 @@ impl FolioApp {
             None
         };
 
-        let sync_creds = FirefoxSyncCredentials::default_path()
-            .and_then(|p| FirefoxSyncCredentials::load(&p).ok().flatten());
+        let sync_creds = if load_sync_creds {
+            FirefoxSyncCredentials::default_path()
+                .and_then(|p| FirefoxSyncCredentials::load(&p).ok().flatten())
+        } else {
+            None
+        };
 
         let http_client = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
@@ -920,6 +1054,7 @@ impl FolioApp {
             last_spell_revision: 0,
             focused_spell_issue_idx: None,
             focused_spell_issue: None,
+            settings_path,
             outline_open: settings.outline_open,
             right_panel_open: settings.right_panel_open,
             right_drawer_tab: settings.right_drawer_tab,
@@ -1051,7 +1186,421 @@ impl FolioApp {
     }
 
     fn persist_settings(&self) {
-        let _ = self.snapshot_settings().save_default();
+        if let Some(ref path) = self.settings_path {
+            let _ = self.snapshot_settings().save_to_path(path);
+        }
+    }
+
+    /// Opens `path` as a new tab in the currently focused pane (headless helper matching File -> Open).
+    pub fn open_file_in_focused_pane(&mut self, path: PathBuf) -> Task<Message> {
+        let pane = self.workspace.focused_pane;
+        self.open_path_in_pane(pane, path)
+    }
+
+    /// Writes the active document directly to `path` without opening an OS file dialog.
+    pub fn save_active_document_to_path(&mut self, path: PathBuf) -> Result<(), String> {
+        let Some(doc_id) = self.active_doc_id() else {
+            return Err("no active document".into());
+        };
+        self.ensure_citations_formatted_sync(doc_id);
+        self.write_document_to_path(doc_id, path)
+    }
+
+    /// Appends `snippet` to the last prose paragraph of the active document (creating a prose
+    /// block after a heading-only untitled draft) and routes `DocumentSignal::DocumentMutated`.
+    pub fn insert_text_in_active_pane(&mut self, snippet: &str) {
+        let pane_id = self.workspace.focused_pane;
+        let Some(tab_arc) = self.active_tab_model() else {
+            return;
+        };
+        let (doc_id, doc_arc, cursor) = {
+            let Ok(tab) = tab_arc.lock() else {
+                return;
+            };
+            (tab.doc_id, Arc::clone(&tab.doc), tab.session.cursor)
+        };
+        let (new_cursor, version, word_count, block_count) = if let Ok(mut buf) = doc_arc.lock() {
+            let out = if let Some(para_idx) = (0..buf.block_count())
+                .rev()
+                .find(|&i| matches!(buf.block(i).data, BlockData::Text { .. }))
+            {
+                let end = DocPos::new(para_idx, buf.block(para_idx).data.editable_len());
+                buf.replace_range(end..end, snippet, end)
+            } else {
+                let end_idx = buf.block_count();
+                buf.insert_block(
+                    end_idx,
+                    BlockData::Text {
+                        text: snippet.trim_start().into(),
+                    },
+                    cursor,
+                )
+            };
+            (
+                out.new_cursor,
+                out.version,
+                buf.total_words(),
+                buf.non_empty_block_count(),
+            )
+        } else {
+            return;
+        };
+        if let Ok(mut tab) = tab_arc.lock() {
+            tab.session.cursor = new_cursor;
+        }
+        let _ = self.update(Message::Document(DocumentSignal::DocumentMutated {
+            pane_id: pane_id.0,
+            doc_id,
+            version,
+            word_count,
+            block_count,
+        }));
+        self.resubmit_active_spell_job();
+    }
+
+    /// Appends a typed Markdown heading block to the active document and routes
+    /// `DocumentSignal::DocumentMutated`.
+    pub fn append_heading_in_active_pane(&mut self, level: u8, title: &str) {
+        let pane_id = self.workspace.focused_pane;
+        let Some(tab_arc) = self.active_tab_model() else {
+            return;
+        };
+        let (doc_id, doc_arc, cursor) = {
+            let Ok(tab) = tab_arc.lock() else {
+                return;
+            };
+            (tab.doc_id, Arc::clone(&tab.doc), tab.session.cursor)
+        };
+        let (new_cursor, version, word_count, block_count) = if let Ok(mut buf) = doc_arc.lock() {
+            let end_idx = buf.block_count();
+            let out = buf.insert_block(
+                end_idx,
+                BlockData::Heading {
+                    level: level.clamp(1, 6),
+                    text: title.into(),
+                },
+                cursor,
+            );
+            (
+                out.new_cursor,
+                out.version,
+                buf.total_words(),
+                buf.non_empty_block_count(),
+            )
+        } else {
+            return;
+        };
+        if let Ok(mut tab) = tab_arc.lock() {
+            tab.session.cursor = new_cursor;
+        }
+        let _ = self.update(Message::Document(DocumentSignal::DocumentMutated {
+            pane_id: pane_id.0,
+            doc_id,
+            version,
+            word_count,
+            block_count,
+        }));
+        self.resubmit_active_spell_job();
+    }
+
+    /// Deterministically waits for the active spellcheck pass to finish (zero real sleeps)
+    /// and pumps `ConvergenceTick`.
+    pub fn flush_background_workers_sync(&mut self) {
+        for _ in 0..50_000 {
+            if !self.services.spell_worker.has_pending_work() {
+                break;
+            }
+            thread::yield_now();
+        }
+        let _ = self.update(Message::ConvergenceTick);
+    }
+
+    /// Renders `pane_id` through the real shared `UiBlockCache`, `SharedSpellCache`, and
+    /// `inline_citation_labels`, returning the prepared frame for differential cache checking.
+    pub fn render_pane_frame(
+        &self,
+        pane_id: PaneId,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) -> Option<PreparedDocumentFrame> {
+        let active_entry = self.workspace.active_tab_of(pane_id)?;
+        let tab_arc = self.tab_models.get(&active_entry.tab_id)?;
+        let tab = tab_arc.lock().ok()?;
+        let mut doc = tab.doc.lock().ok()?;
+        let mut layout_engine = self.services.layout.lock().ok()?;
+        let mut atlas = self.services.atlas.0.lock().ok()?;
+        let labels = self.services.citation_labels_for_doc(tab.doc_id);
+        let labels_epoch = self.services.labels_epoch.load(Ordering::Relaxed);
+        let is_focused = self.workspace.focused_pane == pane_id;
+        let params = DocumentFrameParams {
+            viewport_width: viewport_w.max(1.0),
+            viewport_height: viewport_h.max(1.0),
+            scroll_y: tab.scroll_y,
+            scale_factor: 1.0,
+            theme: self.theme,
+            typo: self.typo.clone(),
+            raster_mode: self.raster_mode,
+            focus_dimming: self.focus_dimming,
+            typewriter_scroll: self.typewriter_scroll,
+            ime_preedit: None,
+            show_caret: is_focused && self.editor_has_focus,
+            drop_indicator_y: None,
+            dragging_block: None,
+            selected_blocks: tab.selected_blocks.clone(),
+            image_dimensions: HashMap::new(),
+            labels_epoch,
+            spell: SpellFrameParams {
+                cache: Some(Arc::clone(&self.services.spell_cache)),
+                dict_epoch: self.services.spell_dict_epoch.load(Ordering::Acquire),
+                enabled: self.spellcheck_enabled,
+                focused_issue: is_focused.then(|| self.focused_spell_issue.clone()).flatten(),
+                active_ghost: None,
+            },
+        };
+        Some(build_document_frame(
+            &mut doc,
+            &tab.session,
+            &mut layout_engine,
+            self.services.math.as_ref(),
+            &mut atlas,
+            &self.services.block_cache,
+            &params,
+            |items| resolve_citation_label(items, &labels),
+        ))
+    }
+
+    /// Renders `pane_id` twice on identical copies of its `DocumentBuffer`: once through the real
+    /// shared `UiBlockCache` + `GlyphAtlas`, and once through a fresh uncached `UiBlockCache` +
+    /// `GlyphAtlas`. Any cross-document generation collision or stale cached quad immediately
+    /// causes `(cached, uncached)` to diverge!
+    pub fn render_pane_cached_vs_uncached(
+        &self,
+        pane_id: PaneId,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) -> Option<(PreparedDocumentFrame, PreparedDocumentFrame)> {
+        let active_entry = self.workspace.active_tab_of(pane_id)?;
+        let tab_arc = self.tab_models.get(&active_entry.tab_id)?;
+        let tab = tab_arc.lock().ok()?;
+        let mut doc = tab.doc.lock().ok()?;
+        let mut layout_engine = self.services.layout.lock().ok()?;
+        let mut atlas = self.services.atlas.0.lock().ok()?;
+        let labels = self.services.citation_labels_for_doc(tab.doc_id);
+        let labels_epoch = self.services.labels_epoch.load(Ordering::Relaxed);
+        let is_focused = self.workspace.focused_pane == pane_id;
+        let params = DocumentFrameParams {
+            viewport_width: viewport_w.max(1.0),
+            viewport_height: viewport_h.max(1.0),
+            scroll_y: tab.scroll_y,
+            scale_factor: 1.0,
+            theme: self.theme,
+            typo: self.typo.clone(),
+            raster_mode: self.raster_mode,
+            focus_dimming: self.focus_dimming,
+            typewriter_scroll: self.typewriter_scroll,
+            ime_preedit: None,
+            show_caret: is_focused && self.editor_has_focus,
+            drop_indicator_y: None,
+            dragging_block: None,
+            selected_blocks: tab.selected_blocks.clone(),
+            image_dimensions: HashMap::new(),
+            labels_epoch,
+            spell: SpellFrameParams {
+                cache: Some(Arc::clone(&self.services.spell_cache)),
+                dict_epoch: self.services.spell_dict_epoch.load(Ordering::Acquire),
+                enabled: self.spellcheck_enabled,
+                focused_issue: is_focused.then(|| self.focused_spell_issue.clone()).flatten(),
+                active_ghost: None,
+            },
+        };
+
+        // Pass 1: warm the shared UiBlockCache and settle height estimates on the live buffer.
+        let _ = build_document_frame(
+            &mut doc,
+            &tab.session,
+            &mut layout_engine,
+            self.services.math.as_ref(),
+            &mut atlas,
+            &self.services.block_cache,
+            &params,
+            |items| resolve_citation_label(items, &labels),
+        );
+
+        // Pass 2 & 3: compare shared-cache render vs brand-new uncached render on IDENTICAL
+        // DocumentBuffer snapshots so height-estimate drift in lookahead blocks cannot create
+        // false divergence while any real cache bug diverges immediately.
+        let mut doc_cached = doc.clone();
+        let mut doc_uncached = doc.clone();
+        let cached = build_document_frame(
+            &mut doc_cached,
+            &tab.session,
+            &mut layout_engine,
+            self.services.math.as_ref(),
+            &mut atlas,
+            &self.services.block_cache,
+            &params,
+            |items| resolve_citation_label(items, &labels),
+        );
+        let mut fresh_atlas = folio_typo::GlyphAtlas::new(2048, 2048);
+        let fresh_cache = UiBlockCache::new();
+        let uncached = build_document_frame(
+            &mut doc_uncached,
+            &tab.session,
+            &mut layout_engine,
+            self.services.math.as_ref(),
+            &mut fresh_atlas,
+            &fresh_cache,
+            &params,
+            |items| resolve_citation_label(items, &labels),
+        );
+        Some((cached, uncached))
+    }
+
+    /// Captures a read-only snapshot of observable UI state for stateful model-checking tests.
+    pub fn inspect_ui_state(&self) -> FolioUiSnapshot {
+        let panes = self
+            .workspace
+            .pane_ids()
+            .into_iter()
+            .map(|pid| {
+                let tabs = self
+                    .workspace
+                    .tabs_of(pid)
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|t| (t.title.clone(), t.dirty))
+                    .collect();
+                let active_idx = self.workspace.active_tab_index_of(pid).unwrap_or(0);
+                (pid, tabs, active_idx)
+            })
+            .collect();
+        let active_doc = self.active_document();
+        FolioUiSnapshot {
+            panes,
+            focused_pane: self.workspace.focused_pane,
+            is_single_pane: self.workspace.is_single_pane(),
+            active_doc_id: active_doc.map(|d| d.id),
+            active_doc_title: active_doc.map(|d| d.title.clone()),
+            active_doc_path: active_doc.and_then(|d| d.path.clone()),
+            active_doc_dirty: active_doc.is_some_and(|d| d.dirty),
+            active_doc_citation_style: active_doc.map(|d| d.citation_style),
+            active_doc_placement: active_doc.map(|d| d.placement),
+            active_doc_has_custom_citations: active_doc
+                .is_some_and(|d| d.has_custom_citation_settings),
+            active_doc_headings: active_doc
+                .map(|d| d.headings.iter().map(|h| (h.level, h.title.clone())).collect())
+                .unwrap_or_default(),
+            default_citation_style: self.citation_style,
+            default_placement: self.placement,
+            outline_open: self.outline_open,
+            right_panel_open: self.right_panel_open,
+            right_drawer_tab: self.right_drawer_tab,
+            settings_open: self.settings_open,
+            settings_tab: self.settings_tab,
+            file_menu_open: self.file_menu_open,
+            file_menu_sub: self.file_menu_sub,
+            recent_files: self.recent_files.clone(),
+            is_dragging_tab: self.dragging_tab.is_some(),
+            spell_issue_count: if self.spellcheck_enabled {
+                self.services.spell_cache.doc_issues().len()
+            } else {
+                0
+            },
+            spell_issues: if self.spellcheck_enabled {
+                self.services
+                    .spell_cache
+                    .doc_issues()
+                    .iter()
+                    .map(|i| (i.block, i.raw_range.clone(), i.word.clone()))
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            status_toast: self.status_toast.clone(),
+            persisted_settings: self.snapshot_settings(),
+        }
+    }
+
+    /// Returns the fresh independent headings extracted directly from the active document buffer.
+    pub fn recompute_active_headings(&self) -> Vec<(u8, String)> {
+        self.active_document()
+            .and_then(|d| d.doc.lock().ok())
+            .map(|buf| {
+                extract_headings(&buf)
+                    .into_iter()
+                    .map(|h| (h.level, h.title))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Recomputes every `(block_idx, raw_range, word)` spelling issue directly from the active
+    /// `DocumentBuffer`, bypassing `SharedSpellCache`, as an independent differential oracle.
+    pub fn recompute_active_spell_issues(&self) -> Vec<(usize, std::ops::Range<usize>, String)> {
+        if !self.spellcheck_enabled || self.services.spell_dict.is_empty() {
+            return Vec::new();
+        }
+        let Some(open) = self.active_document() else {
+            return Vec::new();
+        };
+        let Ok(buf) = open.doc.lock() else {
+            return Vec::new();
+        };
+        let personal = self.services.spell_personal.load();
+        let ignore = self.services.spell_ignore.load();
+        let authors = self.services.spell_cited_authors.load();
+        let ctx = CheckContext {
+            personal: &personal,
+            session_ignore: &ignore,
+            cited_authors: &authors,
+        };
+        let mut out = Vec::new();
+        for idx in 0..buf.block_count() {
+            let (spans, _) = folio_spell::check_block_spelling(
+                &buf.block(idx).data,
+                &self.services.spell_dict,
+                &ctx,
+            );
+            for sp in spans {
+                out.push((idx, sp.raw_range, sp.word));
+            }
+        }
+        out
+    }
+
+    /// Runs `WorkspaceLayout::check_invariants()`, verifies `tab_models` matches live workspace
+    /// tabs 1-to-1, and checks every open `DocumentBuffer`'s and `UiBlockCache`'s invariants.
+    pub fn check_internal_invariants(&self) {
+        self.workspace.check_invariants();
+        let live_tabs: HashSet<TabId> = self
+            .workspace
+            .pane_ids()
+            .into_iter()
+            .flat_map(|pid| {
+                self.workspace
+                    .tabs_of(pid)
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|t| t.tab_id)
+            })
+            .collect();
+        assert_eq!(
+            self.tab_models.len(),
+            live_tabs.len(),
+            "tab_models map leaked or missed tabs relative to workspace"
+        );
+        for tid in &live_tabs {
+            assert!(
+                self.tab_models.contains_key(tid),
+                "workspace tab {tid:?} missing LiveTabModel"
+            );
+        }
+        for open in self.documents.values() {
+            if let Ok(buf) = open.doc.lock() {
+                buf.check_invariants();
+            }
+        }
+        self.services.block_cache.check_invariants();
     }
 
     fn title(&self) -> String {
@@ -1099,40 +1648,7 @@ impl FolioApp {
 
         // Track Shift modifier state and handle Escape dismissal via one always-on keyboard
         // subscription so opening/closing modals never races dynamic subscription activation.
-        subs.push(event::listen_with(|ev, _status, _id| match ev {
-            Event::Keyboard(keyboard::Event::ModifiersChanged(mods)) => {
-                Some(Message::ShiftHeldChanged(mods.shift()))
-            }
-            Event::Keyboard(keyboard::Event::KeyPressed {
-                key: keyboard::Key::Named(keyboard::key::Named::Shift),
-                ..
-            }) => Some(Message::ShiftHeldChanged(true)),
-            Event::Keyboard(keyboard::Event::KeyReleased {
-                key: keyboard::Key::Named(keyboard::key::Named::Shift),
-                ..
-            }) => Some(Message::ShiftHeldChanged(false)),
-            Event::Keyboard(keyboard::Event::KeyPressed {
-                key,
-                modified_key,
-                physical_key,
-                text,
-                ..
-            }) if matches!(key, keyboard::Key::Named(keyboard::key::Named::Escape))
-                || matches!(
-                    modified_key,
-                    keyboard::Key::Named(keyboard::key::Named::Escape)
-                )
-                || matches!(
-                    physical_key,
-                    keyboard::key::Physical::Code(keyboard::key::Code::Escape)
-                )
-                || matches!(key, keyboard::Key::Character(ref c) if c.as_str() == "\u{1b}")
-                || text.as_deref() == Some("\u{1b}") =>
-            {
-                Some(Message::DismissOverlay)
-            }
-            _ => None,
-        }));
+        subs.push(event::listen_with(map_global_keyboard_event));
 
         // Allow immediate Backspace/Delete on selected blocks while the Block Action Menu is open.
         if self.block_menu.is_some() {
@@ -1210,32 +1726,14 @@ impl FolioApp {
                 }
                 self.workspace.focused_pane = pane_id;
                 self.settings_open = false;
-                self.dismiss_pane_popups();
-                self.hovered_block = None;
-                self.autocomplete = None;
-                self.editor_has_focus = true;
-                self.sync_active_inline_labels();
-                if self.outline_open {
-                    self.refresh_active_outline();
-                }
-                self.resubmit_active_spell_job();
+                self.on_active_document_changed();
                 Task::none()
             }
 
             Message::SelectTab(pane_id, idx) => {
                 self.workspace.select_tab(pane_id, idx);
                 self.workspace.focused_pane = pane_id;
-                self.dismiss_pane_popups();
-                self.hovered_block = None;
-                self.autocomplete = None;
-                self.focused_spell_issue_idx = None;
-                self.focused_spell_issue = None;
-                self.editor_has_focus = true;
-                self.sync_active_inline_labels();
-                if self.outline_open {
-                    self.refresh_active_outline();
-                }
-                self.resubmit_active_spell_job();
+                self.on_active_document_changed();
                 Task::none()
             }
 
@@ -1243,15 +1741,8 @@ impl FolioApp {
                 if let Some(removed) = self.workspace.close_tab(pane_id, idx) {
                     self.tab_models.remove(&removed.tab_id);
                 }
-                self.dismiss_pane_popups();
-                self.hovered_block = None;
-                self.autocomplete = None;
                 self.status_toast.clear();
-                self.sync_active_inline_labels();
-                if self.outline_open {
-                    self.refresh_active_outline();
-                }
-                self.resubmit_active_spell_job();
+                self.on_active_document_changed();
                 Task::none()
             }
 
@@ -1272,11 +1763,7 @@ impl FolioApp {
                     });
                 }
                 self.hovered_drop = None;
-                self.sync_active_inline_labels();
-                if self.outline_open {
-                    self.refresh_active_outline();
-                }
-                self.resubmit_active_spell_job();
+                self.sync_active_document_views();
                 Task::none()
             }
 
@@ -1293,9 +1780,7 @@ impl FolioApp {
                         .workspace
                         .drop_tab(drag.from_pane, drag.from_tab_idx, to_pane, zone)
                 {
-                    self.sync_active_inline_labels();
-                    self.refresh_active_outline();
-                    self.resubmit_active_spell_job();
+                    self.on_active_document_changed();
                 }
                 self.hovered_drop = None;
                 Task::none()
@@ -2079,10 +2564,14 @@ impl FolioApp {
             }
 
             Message::OpenInsertPicker(pane_id, after_block, x, y) => {
+                let pane_changed = self.workspace.focused_pane != pane_id;
                 self.workspace.focused_pane = pane_id;
                 self.block_menu = None;
                 self.context_menu = None;
                 self.autocomplete = None;
+                if pane_changed {
+                    self.sync_active_document_views();
+                }
                 self.insert_picker = Some(InsertPickerState {
                     pane_id,
                     after_block,
@@ -2185,10 +2674,14 @@ impl FolioApp {
             }
 
             Message::BlockGripperPress(pane_id, block_idx, anchor_x, anchor_y) => {
+                let pane_changed = self.workspace.focused_pane != pane_id;
                 self.workspace.focused_pane = pane_id;
                 self.insert_picker = None;
                 self.context_menu = None;
                 self.autocomplete = None;
+                if pane_changed {
+                    self.sync_active_document_views();
+                }
 
                 // While Shift is held, clicking any block's drag handle toggles that block in
                 // the multi-block selection and keeps the Block Action Menu synced live.
@@ -3108,6 +3601,44 @@ impl FolioApp {
         self.hovered_citation = None;
     }
 
+    /// Synchronizes every document-scoped sidebar, inline label table, and spellcheck job
+    /// whenever the focused pane or its active tab changes.
+    fn sync_active_document_views(&mut self) {
+        self.focused_spell_issue_idx = None;
+        self.focused_spell_issue = None;
+        self.sync_active_inline_labels();
+        if self.outline_open {
+            self.refresh_active_outline();
+        }
+        self.resubmit_active_spell_job();
+    }
+
+    /// Single-owner transition called whenever user navigation switches the active document.
+    fn on_active_document_changed(&mut self) {
+        self.dismiss_pane_popups();
+        self.hovered_block = None;
+        self.autocomplete = None;
+        self.editor_has_focus = true;
+        self.sync_active_document_views();
+    }
+
+    /// Drops any `LiveTabModel` whose `TabId` is no longer present in `self.workspace`.
+    fn prune_orphaned_tab_models(&mut self) {
+        let live: HashSet<TabId> = self
+            .workspace
+            .pane_ids()
+            .into_iter()
+            .flat_map(|pid| {
+                self.workspace
+                    .tabs_of(pid)
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|t| t.tab_id)
+            })
+            .collect();
+        self.tab_models.retain(|tab_id, _| live.contains(tab_id));
+    }
+
     fn clear_active_block_selection(&self) {
         if let Some(tab_arc) = self.active_tab_model()
             && let Ok(mut tab) = tab_arc.lock()
@@ -3260,11 +3791,17 @@ impl FolioApp {
     fn handle_document_signal(&mut self, sig: DocumentSignal) -> Task<Message> {
         match sig {
             DocumentSignal::Focused { pane_id } => {
-                self.workspace.focused_pane = PaneId(pane_id);
+                let target = PaneId(pane_id);
+                let pane_changed = self.workspace.focused_pane != target;
+                self.workspace.focused_pane = target;
                 self.settings_open = false;
-                self.dismiss_pane_popups();
-                self.editor_has_focus = true;
-                self.sync_active_inline_labels();
+                if pane_changed {
+                    self.on_active_document_changed();
+                } else {
+                    self.dismiss_pane_popups();
+                    self.editor_has_focus = true;
+                    self.sync_active_inline_labels();
+                }
                 Task::none()
             }
 
@@ -3325,10 +3862,14 @@ impl FolioApp {
                 anchor_block,
             } => {
                 let pid = PaneId(pane_id);
+                let pane_changed = self.workspace.focused_pane != pid;
                 self.workspace.focused_pane = pid;
                 self.insert_picker = None;
                 self.context_menu = None;
                 self.autocomplete = None;
+                if pane_changed {
+                    self.sync_active_document_views();
+                }
                 let anchor_rect = self
                     .workspace
                     .active_tab_of(pid)
@@ -3376,10 +3917,14 @@ impl FolioApp {
                 click_pos,
             } => {
                 let pid = PaneId(pane_id);
+                let pane_changed = self.workspace.focused_pane != pid;
                 self.workspace.focused_pane = pid;
                 self.insert_picker = None;
                 self.block_menu = None;
                 self.autocomplete = None;
+                if pane_changed {
+                    self.sync_active_document_views();
+                }
                 let spell_hit = self.lookup_context_spell_hit(pid, click_pos);
                 self.context_menu = Some(ContextMenuState {
                     pane_id: pid,
@@ -3498,27 +4043,39 @@ impl FolioApp {
                         self.split_pane_sharing_active_doc(pid, SplitAxis::Vertical);
                     }
                     EditorCommand::ClosePane => {
-                        let _ = self.workspace.close_pane(pid);
+                        if self.workspace.close_pane(pid) {
+                            self.prune_orphaned_tab_models();
+                            self.on_active_document_changed();
+                        }
                     }
                     EditorCommand::KeepOnlyPane => {
                         self.workspace.keep_only_pane(pid);
+                        self.prune_orphaned_tab_models();
+                        self.on_active_document_changed();
                     }
                     EditorCommand::FocusNextPane => {
-                        let _ = self.workspace.focus_next_pane();
-                        self.sync_active_inline_labels();
+                        let prev = self.workspace.focused_pane;
+                        let next = self.workspace.focus_next_pane();
+                        if next != prev {
+                            self.on_active_document_changed();
+                        } else {
+                            self.sync_active_inline_labels();
+                        }
                     }
                     EditorCommand::NextTab => {
-                        let _ = self.workspace.cycle_next_tab(pid);
-                        self.sync_active_inline_labels();
+                        if self.workspace.cycle_next_tab(pid) {
+                            self.on_active_document_changed();
+                        } else {
+                            self.sync_active_inline_labels();
+                        }
                     }
                     EditorCommand::CloseTab => {
                         if let Some(tabs) = self.workspace.tabs_of(pid)
                             && !tabs.is_empty()
                             && let Some(active) = self.workspace.active_tab_of(pid).cloned()
                             && let Some(idx) = tabs.iter().position(|t| t.tab_id == active.tab_id)
-                            && let Some(removed) = self.workspace.close_tab(pid, idx)
                         {
-                            self.tab_models.remove(&removed.tab_id);
+                            return self.update(Message::CloseTab(pid, idx));
                         }
                     }
                     EditorCommand::ToggleCitationsDrawer => {
@@ -4358,9 +4915,13 @@ impl FolioApp {
         };
         let doc_arc = Arc::clone(&open.doc);
         let title = open.title.clone();
+        let dirty = open.dirty;
         if let Some((_new_pane, new_tab)) =
             self.workspace.split_pane(pane_id, axis, active.doc_id, title)
         {
+            if dirty {
+                self.workspace.update_doc_meta(active.doc_id, None, true);
+            }
             self.tab_models.insert(
                 new_tab,
                 Arc::new(Mutex::new(LiveTabModel::new(
@@ -4401,7 +4962,10 @@ impl FolioApp {
         let Some(path) = target_path else {
             return;
         };
+        let _ = self.write_document_to_path(doc_id, path);
+    }
 
+    fn write_document_to_path(&mut self, doc_id: DocId, path: PathBuf) -> Result<(), String> {
         let is_md = path
             .extension()
             .and_then(|e| e.to_str())
@@ -4448,9 +5012,11 @@ impl FolioApp {
                     .update_doc_meta(doc_id, Some(&new_title), false);
                 self.record_recent_file(path.clone());
                 self.status_toast = format!("Saved {}", path.display());
+                Ok(())
             }
             Err(err) => {
                 self.status_toast = format!("Save failed: {err}");
+                Err(err.to_string())
             }
         }
     }
@@ -4516,6 +5082,9 @@ impl FolioApp {
         }
         self.record_typed_words(delta as u64);
         self.workspace.update_doc_meta(doc_id, None, true);
+        if self.active_doc_id() == Some(doc_id) {
+            self.resubmit_active_spell_job();
+        }
     }
 
     fn record_typed_words(&mut self, delta: u64) {
@@ -5295,22 +5864,29 @@ impl FolioApp {
             FocusDimmingChoice(FocusDimmingMode::Sentence),
         ];
 
-        let nav_item = |tab: SettingsTab, icon_bytes: &'static [u8], label: &'static str| {
+        let nav_item = |tab: SettingsTab,
+                        id_str: &'static str,
+                        icon_bytes: &'static [u8],
+                        label: &'static str| {
             let active = self.settings_tab == tab;
             let icon_col = rgba(if active { p.accent } else { p.muted_ink });
             let text_col = rgba(if active { p.accent } else { p.ink });
-            button(
-                row![
-                    icons::icon_svg(icon_bytes, 15.0, icon_col),
-                    text(label).size(12.5).color(text_col),
-                ]
-                .spacing(9)
-                .align_y(Alignment::Center),
+            container(
+                button(
+                    row![
+                        icons::icon_svg(icon_bytes, 15.0, icon_col),
+                        text(label).size(12.5).color(text_col),
+                    ]
+                    .spacing(9)
+                    .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .padding([8, 10])
+                .style(move |_, status| settings_nav_style(active, status, p))
+                .on_press(Message::SelectSettingsTab(tab)),
             )
+            .id(Id::new(id_str))
             .width(Length::Fill)
-            .padding([8, 10])
-            .style(move |_, status| settings_nav_style(active, status, p))
-            .on_press(Message::SelectSettingsTab(tab))
         };
 
         let sidebar_header = container(text("Settings").size(14.5).color(rgba(p.ink)))
@@ -5325,10 +5901,30 @@ impl FolioApp {
             .align_y(Alignment::Center);
 
         let sidebar_nav = column![
-            nav_item(SettingsTab::Typography, icons::TYPE_FACE_SVG, "Typography"),
-            nav_item(SettingsTab::Writing, icons::PEN_LINE_SVG, "Writing"),
-            nav_item(SettingsTab::Citations, icons::BOOK_OPEN_SVG, "Citations"),
-            nav_item(SettingsTab::FirefoxSync, icons::FIREFOX_SVG, "Firefox Sync"),
+            nav_item(
+                SettingsTab::Typography,
+                "settings-nav-typography",
+                icons::TYPE_FACE_SVG,
+                "Typography",
+            ),
+            nav_item(
+                SettingsTab::Writing,
+                "settings-nav-writing",
+                icons::PEN_LINE_SVG,
+                "Writing",
+            ),
+            nav_item(
+                SettingsTab::Citations,
+                "settings-nav-citations",
+                icons::BOOK_OPEN_SVG,
+                "Citations",
+            ),
+            nav_item(
+                SettingsTab::FirefoxSync,
+                "settings-nav-firefox-sync",
+                icons::FIREFOX_SVG,
+                "Firefox Sync",
+            ),
         ]
         .spacing(4)
         .padding([10, 10]);
@@ -5456,36 +6052,45 @@ impl FolioApp {
                 let theme_radios = column![
                     text("Theme").size(11.0).color(rgba(p.muted_ink)),
                     row![
-                        radio(
-                            "Paper Light",
-                            PaperTheme::PaperLight,
-                            Some(self.theme),
-                            |t| Message::SelectTheme(ThemeChoice(t)),
+                        container(
+                            radio(
+                                "Paper Light",
+                                PaperTheme::PaperLight,
+                                Some(self.theme),
+                                |t| Message::SelectTheme(ThemeChoice(t)),
+                            )
+                            .size(15.0)
+                            .spacing(7)
+                            .text_size(12.0)
+                            .style(move |_, status| radio_style(status, p)),
                         )
-                        .size(15.0)
-                        .spacing(7)
-                        .text_size(12.0)
-                        .style(move |_, status| radio_style(status, p)),
-                        radio(
-                            "Warm Sepia",
-                            PaperTheme::WarmSepia,
-                            Some(self.theme),
-                            |t| Message::SelectTheme(ThemeChoice(t)),
+                        .id(Id::new("settings-theme-paper")),
+                        container(
+                            radio(
+                                "Warm Sepia",
+                                PaperTheme::WarmSepia,
+                                Some(self.theme),
+                                |t| Message::SelectTheme(ThemeChoice(t)),
+                            )
+                            .size(15.0)
+                            .spacing(7)
+                            .text_size(12.0)
+                            .style(move |_, status| radio_style(status, p)),
                         )
-                        .size(15.0)
-                        .spacing(7)
-                        .text_size(12.0)
-                        .style(move |_, status| radio_style(status, p)),
-                        radio(
-                            "Dark Ink",
-                            PaperTheme::DarkInk,
-                            Some(self.theme),
-                            |t| Message::SelectTheme(ThemeChoice(t)),
+                        .id(Id::new("settings-theme-sepia")),
+                        container(
+                            radio(
+                                "Dark Ink",
+                                PaperTheme::DarkInk,
+                                Some(self.theme),
+                                |t| Message::SelectTheme(ThemeChoice(t)),
+                            )
+                            .size(15.0)
+                            .spacing(7)
+                            .text_size(12.0)
+                            .style(move |_, status| radio_style(status, p)),
                         )
-                        .size(15.0)
-                        .spacing(7)
-                        .text_size(12.0)
-                        .style(move |_, status| radio_style(status, p)),
+                        .id(Id::new("settings-theme-dark")),
                     ]
                     .spacing(22)
                     .align_y(Alignment::Center),
@@ -5520,26 +6125,32 @@ impl FolioApp {
                     column![
                         text("Alignment").size(11.0).color(rgba(p.muted_ink)),
                         row![
-                            radio(
-                                "Justified",
-                                AlignmentMode::Justified,
-                                Some(self.typo.alignment),
-                                Message::SetAlignment,
+                            container(
+                                radio(
+                                    "Justified",
+                                    AlignmentMode::Justified,
+                                    Some(self.typo.alignment),
+                                    Message::SetAlignment,
+                                )
+                                .size(15.0)
+                                .spacing(7)
+                                .text_size(12.0)
+                                .style(move |_, status| radio_style(status, p)),
                             )
-                            .size(15.0)
-                            .spacing(7)
-                            .text_size(12.0)
-                            .style(move |_, status| radio_style(status, p)),
-                            radio(
-                                "Ragged right",
-                                AlignmentMode::RaggedRight,
-                                Some(self.typo.alignment),
-                                Message::SetAlignment,
+                            .id(Id::new("settings-align-justified")),
+                            container(
+                                radio(
+                                    "Ragged right",
+                                    AlignmentMode::RaggedRight,
+                                    Some(self.typo.alignment),
+                                    Message::SetAlignment,
+                                )
+                                .size(15.0)
+                                .spacing(7)
+                                .text_size(12.0)
+                                .style(move |_, status| radio_style(status, p)),
                             )
-                            .size(15.0)
-                            .spacing(7)
-                            .text_size(12.0)
-                            .style(move |_, status| radio_style(status, p)),
+                            .id(Id::new("settings-align-ragged")),
                         ]
                         .spacing(16)
                         .align_y(Alignment::Center),
@@ -5667,16 +6278,19 @@ impl FolioApp {
                     column![
                         text("Keybindings").size(11.0).color(rgba(p.muted_ink)),
                         column![
-                            radio(
-                                "Hybrid CUA",
-                                KeymapMode::Cua,
-                                Some(self.keymap_mode),
-                                Message::SetKeymap,
+                            container(
+                                radio(
+                                    "Hybrid CUA",
+                                    KeymapMode::Cua,
+                                    Some(self.keymap_mode),
+                                    Message::SetKeymap,
+                                )
+                                .size(15.0)
+                                .spacing(8)
+                                .text_size(12.5)
+                                .style(move |_, status| radio_style(status, p)),
                             )
-                            .size(15.0)
-                            .spacing(8)
-                            .text_size(12.5)
-                            .style(move |_, status| radio_style(status, p)),
+                            .id(Id::new("settings-keymap-cua")),
                             container(
                                 text("Ctrl+C/X/V/Z/Y clipboard and undo, Ctrl+Shift+A select all, Ctrl+Shift+F find, plus Emacs Ctrl+A/E/F/B/P/N/K/D.")
                                     .size(11.0)
@@ -5691,16 +6305,19 @@ impl FolioApp {
                         ]
                         .spacing(3),
                         column![
-                            radio(
-                                "Emacs",
-                                KeymapMode::Emacs,
-                                Some(self.keymap_mode),
-                                Message::SetKeymap,
+                            container(
+                                radio(
+                                    "Emacs",
+                                    KeymapMode::Emacs,
+                                    Some(self.keymap_mode),
+                                    Message::SetKeymap,
+                                )
+                                .size(15.0)
+                                .spacing(8)
+                                .text_size(12.5)
+                                .style(move |_, status| radio_style(status, p)),
                             )
-                            .size(15.0)
-                            .spacing(8)
-                            .text_size(12.5)
-                            .style(move |_, status| radio_style(status, p)),
+                            .id(Id::new("settings-keymap-emacs")),
                             container(
                                 text("Full Emacs bindings: C-x/C-c chords, kill ring C-k/C-w/M-w/C-y/M-y, and lossless C-/ undo.")
                                     .size(11.0)
@@ -5771,26 +6388,32 @@ impl FolioApp {
                     text("Default placement")
                         .size(11.0)
                         .color(rgba(p.muted_ink)),
-                    radio(
-                        BibliographyPlacement::Bibliography.display_name(),
-                        BibliographyPlacement::Bibliography,
-                        Some(self.placement),
-                        Message::SelectDefaultPlacement,
+                    container(
+                        radio(
+                            BibliographyPlacement::Bibliography.display_name(),
+                            BibliographyPlacement::Bibliography,
+                            Some(self.placement),
+                            Message::SelectDefaultPlacement,
+                        )
+                        .size(15.0)
+                        .spacing(8)
+                        .text_size(12.0)
+                        .style(move |_, status| radio_style(status, p)),
                     )
-                    .size(15.0)
-                    .spacing(8)
-                    .text_size(12.0)
-                    .style(move |_, status| radio_style(status, p)),
-                    radio(
-                        BibliographyPlacement::Footnote.display_name(),
-                        BibliographyPlacement::Footnote,
-                        Some(self.placement),
-                        Message::SelectDefaultPlacement,
+                    .id(Id::new("settings-default-placement-bib")),
+                    container(
+                        radio(
+                            BibliographyPlacement::Footnote.display_name(),
+                            BibliographyPlacement::Footnote,
+                            Some(self.placement),
+                            Message::SelectDefaultPlacement,
+                        )
+                        .size(15.0)
+                        .spacing(8)
+                        .text_size(12.0)
+                        .style(move |_, status| radio_style(status, p)),
                     )
-                    .size(15.0)
-                    .spacing(8)
-                    .text_size(12.0)
-                    .style(move |_, status| radio_style(status, p)),
+                    .id(Id::new("settings-default-placement-footnote")),
                 ]
                 .spacing(9),
             ]
@@ -7315,6 +7938,7 @@ impl FolioApp {
         .align_y(Alignment::Center);
 
         let inspector_tab = |target: RightDrawer,
+                             id_str: &'static str,
                              icon_bytes: &'static [u8],
                              label: &'static str,
                              badge_count: usize|
@@ -7348,28 +7972,40 @@ impl FolioApp {
                     }),
                 );
             }
-            button(
-                container(inner)
-                    .width(Length::Fill)
-                    .center_x(Length::Fill),
+            container(
+                button(
+                    container(inner)
+                        .width(Length::Fill)
+                        .center_x(Length::Fill),
+                )
+                .width(Length::Fill)
+                .padding([6, 6])
+                .style(move |_, status| pill_toggle_style(active, status, p))
+                .on_press(Message::SelectRightDrawer(target)),
             )
+            .id(Id::new(id_str))
             .width(Length::Fill)
-            .padding([6, 6])
-            .style(move |_, status| pill_toggle_style(active, status, p))
-            .on_press(Message::SelectRightDrawer(target))
             .into()
         };
 
         let tabs = row![
             inspector_tab(
                 RightDrawer::DocumentCitations,
+                "inspector-tab-citations",
                 icons::BOOK_OPEN_SVG,
                 "Citations",
                 0,
             ),
-            inspector_tab(RightDrawer::AllBookmarks, icons::LIBRARY_SVG, "Library", 0),
+            inspector_tab(
+                RightDrawer::AllBookmarks,
+                "inspector-tab-library",
+                icons::LIBRARY_SVG,
+                "Library",
+                0,
+            ),
             inspector_tab(
                 RightDrawer::Spelling,
+                "inspector-tab-spelling",
                 icons::SPELL_CHECK_SVG,
                 "Spelling",
                 spell_issue_count,

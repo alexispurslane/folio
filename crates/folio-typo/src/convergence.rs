@@ -66,6 +66,18 @@ impl HeightConvergenceWorker {
         S: Eq + Copy + Send + Sync + 'static,
         F: Send + Sync + 'static,
     {
+        Self::spawn_with_cache_and_fonts(cache, FontLibrary::load_default())
+    }
+
+    /// Spawns the background convergence worker reusing a pre-loaded `FontLibrary`.
+    pub fn spawn_with_cache_and_fonts<S, F>(
+        cache: Arc<SharedBlockCache<S, F>>,
+        fonts: FontLibrary,
+    ) -> Self
+    where
+        S: Eq + Copy + Send + Sync + 'static,
+        F: Send + Sync + 'static,
+    {
         let (job_tx, job_rx) = unbounded::<ConvergenceJob>();
         let (result_tx, result_rx) = bounded::<MeasuredBlockHeight>(4096);
         let active = Arc::new(AtomicBool::new(false));
@@ -74,7 +86,7 @@ impl HeightConvergenceWorker {
         let handle = thread::Builder::new()
             .name("folio-height-convergence".into())
             .spawn(move || {
-                let mut engine = ParagraphLayoutEngine::new(FontLibrary::load_default());
+                let mut engine = ParagraphLayoutEngine::new(fonts);
 
                 while let Ok(mut job) = job_rx.recv() {
                     active_bg.store(true, Ordering::Release);
