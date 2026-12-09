@@ -12,7 +12,7 @@ use std::path::PathBuf;
 /// Pure keyboard event mapper shared by `FolioApp::subscription()` and headless UI simulators.
 pub fn map_global_keyboard_event(
     ev: Event,
-    _status: event::Status,
+    status: event::Status,
     _id: window::Id,
 ) -> Option<Message> {
     match ev {
@@ -31,24 +31,58 @@ pub fn map_global_keyboard_event(
             key,
             modified_key,
             physical_key,
+            modifiers,
             text,
             ..
-        }) if matches!(key, keyboard::Key::Named(keyboard::key::Named::Escape))
-            || matches!(
-                modified_key,
-                keyboard::Key::Named(keyboard::key::Named::Escape)
-            )
-            || matches!(
-                physical_key,
-                keyboard::key::Physical::Code(keyboard::key::Code::Escape)
-            )
-            || matches!(key, keyboard::Key::Character(ref c) if c.as_str() == "\u{1b}")
-            || text.as_deref() == Some("\u{1b}") =>
-        {
-            Some(Message::DismissOverlay)
+        }) => {
+            let is_escape = matches!(key, keyboard::Key::Named(keyboard::key::Named::Escape))
+                || matches!(
+                    modified_key,
+                    keyboard::Key::Named(keyboard::key::Named::Escape)
+                )
+                || matches!(
+                    physical_key,
+                    keyboard::key::Physical::Code(keyboard::key::Code::Escape)
+                )
+                || matches!(key, keyboard::Key::Character(ref c) if c.as_str() == "\u{1b}")
+                || text.as_deref() == Some("\u{1b}");
+            if is_escape {
+                return Some(Message::DismissOverlay);
+            }
+            if matches!(key, keyboard::Key::Named(keyboard::key::Named::F3))
+                && !modifiers.control()
+                && !modifiers.alt()
+                && !modifiers.logo()
+            {
+                return Some(Message::StepSearchMatch {
+                    forward: !modifiers.shift(),
+                });
+            }
+            if status == event::Status::Captured {
+                return None;
+            }
+            map_unhandled_global_shortcut(&key, modifiers)
         }
         _ => None,
     }
+}
+
+fn map_unhandled_global_shortcut(
+    key: &keyboard::Key,
+    modifiers: keyboard::Modifiers,
+) -> Option<Message> {
+    if (modifiers.control() || modifiers.logo())
+        && !modifiers.alt()
+        && let keyboard::Key::Character(c) = key
+    {
+        if c.eq_ignore_ascii_case("f") && modifiers.shift() {
+            return Some(Message::OpenSearchPanel { replace: false });
+        }
+        if c.eq_ignore_ascii_case("h") {
+            return Some(Message::OpenSearchPanel { replace: true });
+        }
+    }
+    None
 }
 
 pub(super) fn open_url_in_browser(url: &str) {
@@ -91,6 +125,18 @@ pub(super) fn rounded_surface(bg: [f32; 4], radius: iced::border::Radius) -> con
         border: Border {
             radius,
             ..Border::default()
+        },
+        ..container::Style::default()
+    }
+}
+
+pub(super) fn bordered_card_surface(p: crate::theme::ThemePalette) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(rgba(p.paper))),
+        border: Border {
+            color: rgba(p.border),
+            width: 1.0,
+            radius: 6.0.into(),
         },
         ..container::Style::default()
     }

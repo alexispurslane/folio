@@ -112,6 +112,14 @@ impl DocumentSnapshot {
     delegate_sum_tree_queries!();
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct TextEditUndo {
+    pub block_idx: usize,
+    pub byte_start: usize,
+    pub removed: String,
+    pub inserted: String,
+}
+
 /// One reversible operation recorded on the append-only lossless Emacs undo log.
 #[derive(Debug, Clone)]
 enum BlockUndoOp {
@@ -121,6 +129,7 @@ enum BlockUndoOp {
         removed: String,
         inserted: String,
     },
+    EditTextBatch(Vec<TextEditUndo>),
     SpliceBlocks {
         start: usize,
         removed: Vec<BlockData>,
@@ -562,6 +571,28 @@ impl DocumentBuffer {
                     },
                     b..(b + 1),
                 )
+            }
+            BlockUndoOp::EditTextBatch(edits) => {
+                let mut inv = Vec::with_capacity(edits.len());
+                let mut min_b = usize::MAX;
+                let mut max_b = 0usize;
+                for edit in edits.iter().rev() {
+                    let b = edit.block_idx.min(self.block_count().saturating_sub(1));
+                    let cur_len = self.block_text_len(b);
+                    let s = edit.byte_start.min(cur_len);
+                    let e = (s + edit.inserted.len()).min(cur_len);
+                    let actually_removed = self.apply_edit_text(b, s..e, &edit.removed);
+                    min_b = min_b.min(b);
+                    max_b = max_b.max(b + 1);
+                    inv.push(TextEditUndo {
+                        block_idx: b,
+                        byte_start: s,
+                        removed: actually_removed,
+                        inserted: edit.removed.clone(),
+                    });
+                }
+                let dirty = if min_b < max_b { min_b..max_b } else { 0..0 };
+                (BlockUndoOp::EditTextBatch(inv), dirty)
             }
             BlockUndoOp::SpliceBlocks {
                 start,

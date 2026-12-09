@@ -554,6 +554,7 @@ fn arb_ui_action(profile: SwarmProfile) -> impl Strategy<Value = UiAction> {
             prop_oneof![
                 Just(RightDrawer::DocumentCitations),
                 Just(RightDrawer::AllBookmarks),
+                Just(RightDrawer::Search),
                 Just(RightDrawer::Spelling),
             ]
             .prop_map(UiAction::SelectRightDrawer),
@@ -2683,6 +2684,7 @@ fn arb_view_interaction() -> impl Strategy<Value = ViewInteraction> {
         1 => prop_oneof![
             Just(RightDrawer::DocumentCitations),
             Just(RightDrawer::AllBookmarks),
+            Just(RightDrawer::Search),
             Just(RightDrawer::Spelling),
         ]
         .prop_map(ViewInteraction::SwitchRightInspectorTabs),
@@ -2887,6 +2889,12 @@ fn assert_iced_hud_and_sidebars(
             .is_ok(),
         snap.panels.right_panel_open,
         "step {step}: Right Inspector view presence diverged from right_panel_open"
+    );
+    assert_eq!(
+        sim.find(iced_test::selector::id("inspector-tab-search"))
+            .is_ok(),
+        snap.panels.right_panel_open,
+        "step {step}: Search inspector tab presence diverged from right_panel_open"
     );
     assert_eq!(
         sim.find(iced_test::selector::id("settings-nav-typography"))
@@ -3235,6 +3243,7 @@ proptest! {
                     let tab_id = match drawer {
                         RightDrawer::DocumentCitations => "inspector-tab-citations",
                         RightDrawer::AllBookmarks => "inspector-tab-library",
+                        RightDrawer::Search => "inspector-tab-search",
                         RightDrawer::Spelling => "inspector-tab-spelling",
                     };
                     click_id_through_view(&mut app, tab_id).expect("click right inspector tab");
@@ -3249,6 +3258,17 @@ proptest! {
                         assert!(
                             sim.find("History").is_err(),
                             "Renamed 'Library' tab must not display 'History' while on Citations tab"
+                        );
+                    } else if *drawer == RightDrawer::Search {
+                        let mut sim = build_sim(&app);
+                        assert!(
+                            sim.find(iced_test::selector::id("search-mode-find")).is_ok(),
+                            "Search drawer must expose Find mode toggle"
+                        );
+                        assert!(
+                            sim.find(iced_test::selector::id("search-mode-replace"))
+                                .is_ok(),
+                            "Search drawer must expose Replace mode toggle"
                         );
                     }
                 }

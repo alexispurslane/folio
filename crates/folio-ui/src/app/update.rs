@@ -164,6 +164,21 @@ impl FolioApp {
             | Message::FocusSpellingIssueAt(_)
             | Message::AutoCorrectFocusedIssue
             | Message::AutoCorrectAllIssues => self.update_spellcheck(message),
+
+            Message::OpenSearchPanel { .. }
+            | Message::SetSearchMode(_)
+            | Message::SearchQueryChanged(_)
+            | Message::SearchReplacementChanged(_)
+            | Message::SearchPreviewOverrideChanged(_)
+            | Message::ResetSearchPreviewOverride
+            | Message::ToggleSearchRegex
+            | Message::ToggleSearchExactCase
+            | Message::StepSearchMatch { .. }
+            | Message::FocusSearchMatchAt(_)
+            | Message::ReplaceFocusedSearchMatch
+            | Message::ReplaceAllSearchMatches
+            | Message::IgnoreFocusedSearchMatch
+            | Message::ClearIgnoredSearchMatches => self.update_search(message),
         }
     }
 
@@ -196,6 +211,7 @@ impl FolioApp {
         let spell_rev = self.services.spell_cache.revision();
         if spell_rev != self.last_spell_revision {
             self.last_spell_revision = spell_rev;
+            self.refresh_spell_minimap_cache();
             self.reconcile_focused_spell_issue();
         }
         if self.chrome.outline_open {
@@ -775,6 +791,7 @@ impl FolioApp {
                 if self.chrome.right_panel_open {
                     return self.on_right_drawer_activated(self.chrome.right_drawer_tab);
                 }
+                self.sync_search_highlights();
                 self.input.editor_has_focus = true;
                 Task::none()
             }
@@ -783,6 +800,7 @@ impl FolioApp {
                 self.chrome.right_panel_open = true;
                 self.chrome.right_drawer_tab = drawer;
                 self.persist_settings();
+                self.sync_search_highlights();
                 self.on_right_drawer_activated(drawer)
             }
             Message::ToggleDrawer(drawer) => {
@@ -791,12 +809,14 @@ impl FolioApp {
                 if self.chrome.right_panel_open && self.chrome.right_drawer_tab == drawer {
                     self.chrome.right_panel_open = false;
                     self.persist_settings();
+                    self.sync_search_highlights();
                     self.input.editor_has_focus = true;
                     return Task::none();
                 }
                 self.chrome.right_panel_open = true;
                 self.chrome.right_drawer_tab = drawer;
                 self.persist_settings();
+                self.sync_search_highlights();
                 self.on_right_drawer_activated(drawer)
             }
             Message::JumpToBlock(block_idx) => self.jump_to_block(block_idx),

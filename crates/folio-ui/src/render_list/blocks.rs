@@ -4,7 +4,7 @@
 use folio_core::{BlockData, CitationToken, project_block_data};
 use folio_typo::{AlignmentMode, Rect, TypographyConfig};
 
-use super::decorations::{GlyphDrawStyle, intersect_docpos_to_display};
+use super::decorations::GlyphDrawStyle;
 use super::prose::{emit_inline_code_pills, emit_range_highlight};
 use super::{FrameContext, VisibleImageRect, compute_image_display_rect};
 
@@ -68,14 +68,10 @@ where
     emit_frame_badge(ctx, spec.badge, spec.code_typo, origin_y);
 
     let raw_len = spec.data.editable_len();
-    let sel_disp = ctx
-        .selection
-        .as_ref()
-        .and_then(|r| intersect_docpos_to_display(r, spec.block_idx, raw_len, &proj));
-    let search_disp = ctx
-        .search_match
-        .as_ref()
-        .and_then(|r| intersect_docpos_to_display(r, spec.block_idx, raw_len, &proj));
+    let block_hl = ctx.block_selection_and_search_ranges(spec.block_idx, raw_len, &proj);
+    let sel_disp = block_hl.sel;
+    let search_disp = block_hl.isearch;
+    let panel_search_disp = block_hl.panel_search;
 
     let fg = if spec.is_dimmed {
         ctx.palette.dimmed_ink
@@ -108,6 +104,16 @@ where
                 (ctx.palette.search_match, ctx.scale),
                 &mut ctx.sink,
             );
+        }
+        for (mr, is_focused) in &panel_search_disp {
+            if mr.start < mr.end {
+                let col = if *is_focused {
+                    ctx.palette.search_focus_match
+                } else {
+                    ctx.palette.search_match
+                };
+                emit_range_highlight(line, mr, text_origin, (col, ctx.scale), &mut ctx.sink);
+            }
         }
         for g in &line.glyphs {
             ctx.sink

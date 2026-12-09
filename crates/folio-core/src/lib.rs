@@ -5,6 +5,7 @@
 pub mod document;
 pub mod emacs;
 pub mod markdown;
+pub mod search;
 pub mod sum_tree;
 
 pub use document::{
@@ -23,5 +24,10 @@ pub use markdown::{
     detect_active_citation_trigger, extract_block_citations, extract_document_citations,
     extract_headings, is_managed_bibliography_heading, parse_block, parse_inlines, project_block,
     project_block_data, reconcile_bibliography, replace_inline_citations, resolve_citation_label,
+};
+pub use search::{
+    IgnoredMatch, SearchIgnoreSet, SearchMatch, SearchQuery, SearchQueryKey,
+    adapt_replacement_case, escape_regex_literal, find_document_matches,
+    regex_pattern_has_uppercase_literal, replace_all_search_matches, replace_search_match,
 };
 pub use sum_tree::{BlockRangeIter, BlockSumTree, BlockSummary};

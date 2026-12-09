@@ -14,7 +14,7 @@ use std::sync::Arc;
 use super::decorations::{
     CachedQuadShift, GlyphDrawStyle, QuadSink, SpellUnderlineParams, WordGhostParams,
     append_shifted_cached_quads, choose_glyph_color, emit_active_word_ghost, emit_spell_underlines,
-    hash_spell_spans, intersect_docpos_to_display, sentence_range_around,
+    hash_spell_spans, sentence_range_around,
 };
 use super::{
     BlockQuadStyleKey, CachedBlockQuads, FocusDimmingMode, FrameContext, LocalCitationRect,
@@ -38,6 +38,7 @@ struct LiveLineHighlights<'a> {
     active_sentence_disp: &'a Option<Range<usize>>,
     sel_disp: &'a Option<Range<usize>>,
     search_disp: &'a Option<Range<usize>>,
+    panel_search_disp: &'a [(Range<usize>, bool)],
     spell_focus_disp: &'a Option<Range<usize>>,
     sel_covers_whole_empty: bool,
 }
@@ -77,7 +78,8 @@ where
     let has_search_overlap = ctx
         .search_match
         .as_ref()
-        .is_some_and(|r| r.start.block <= spec.block_idx && spec.block_idx <= r.end.block);
+        .is_some_and(|r| r.start.block <= spec.block_idx && spec.block_idx <= r.end.block)
+        || !ctx.panel_search_spans(spec.block_idx).is_empty();
     let focused_spell_range = ctx
         .params
         .spell
@@ -217,14 +219,10 @@ where
     };
 
     let raw_len = spec.data.editable_len();
-    let sel_disp = ctx
-        .selection
-        .as_ref()
-        .and_then(|r| intersect_docpos_to_display(r, spec.block_idx, raw_len, &proj));
-    let search_disp = ctx
-        .search_match
-        .as_ref()
-        .and_then(|r| intersect_docpos_to_display(r, spec.block_idx, raw_len, &proj));
+    let block_hl = ctx.block_selection_and_search_ranges(spec.block_idx, raw_len, &proj);
+    let sel_disp = block_hl.sel;
+    let search_disp = block_hl.isearch;
+    let panel_search_disp = block_hl.panel_search;
     let active_autocorrect_range = ctx.params.spell.active_ghost.as_ref().and_then(|g| {
         (g.block == spec.block_idx && g.kind == GhostKind::Autocorrect)
             .then(|| g.word_raw_range.clone())
@@ -243,12 +241,34 @@ where
         active_sentence_disp: &active_sentence_disp,
         sel_disp: &sel_disp,
         search_disp: &search_disp,
+        panel_search_disp: &panel_search_disp,
         spell_focus_disp: &spell_focus_disp,
         sel_covers_whole_empty,
     };
 
     for line in &laid.lines {
         emit_live_prose_line(ctx, spec, line, &highlights);
+    }
+
+    for (mr, is_focused) in &panel_search_disp {
+        if mr.start == mr.end {
+            let local = laid.caret_rect_for_display_byte(mr.start);
+            let col = if *is_focused {
+                ctx.palette.search_focus_match
+            } else {
+                ctx.palette.search_match
+            };
+            ctx.sink.push_rect(
+                Rect {
+                    x: spec.origin.0 + local.x,
+                    y: spec.origin.1 + local.y,
+                    width: 2.5,
+                    height: local.height.max(12.0),
+                },
+                col,
+                ctx.scale,
+            );
+        }
     }
 
     collect_visible_citations(
@@ -354,6 +374,16 @@ fn emit_live_prose_line<F>(
             (ctx.palette.search_match, ctx.scale),
             &mut ctx.sink,
         );
+    }
+    for (mr, is_focused) in highlights.panel_search_disp {
+        if mr.start < mr.end {
+            let col = if *is_focused {
+                ctx.palette.search_focus_match
+            } else {
+                ctx.palette.search_match
+            };
+            emit_range_highlight(line, mr, spec.origin, (col, ctx.scale), &mut ctx.sink);
+        }
     }
 
     emit_inline_code_pills(

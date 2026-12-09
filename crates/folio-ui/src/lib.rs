@@ -4,6 +4,7 @@ pub mod app;
 pub mod doc_widget;
 pub mod font_preview;
 pub mod icons;
+pub mod match_review;
 pub mod render_list;
 pub mod settings;
 pub mod spell_minimap;
@@ -15,6 +16,13 @@ pub use app::{FolioApp, run};
 pub use font_preview::{
     FontPreviewKey, FontPreviewViewport, RenderedFontPreview, render_font_preview_handle,
     render_font_preview_rgba,
+};
+pub use match_review::{
+    DocumentMatchMinimap, MatchAnchor, MatchMinimapBlock, MatchMinimapBlockSpan, MatchMinimapData,
+    MatchMinimapHit, MatchMinimapLayout, MatchMinimapPill, MatchMinimapView, MatchMinimapWord,
+    MatchReviewColors, MatchReviewPanelSpec, build_match_minimap_from_doc,
+    build_match_minimap_from_spell, compute_match_minimap_layout, focused_match_minimap_y,
+    hit_test_match_minimap, view_match_review_panel,
 };
 pub use settings::{
     AppSettings, MAX_RECENT_FILES, OpenTypeSettings, PanelSettings, SETTINGS_SCHEMA_VERSION,
@@ -31,9 +39,10 @@ pub use doc_widget::{
 };
 pub use render_list::{
     BlockQuadStyleKey, CachedBlockQuads, DocumentFrameParams, FocusDimmingMode,
-    FrameRenderResources, GpuQuad, LocalCitationRect, PreparedDocumentFrame, SpellFrameParams,
-    UiBlockCache, VisibleBlockRect, VisibleCitationRect, VisibleImageRect, build_document_frame,
-    citation_popup_rect, compute_image_display_rect, resolve_gripper_target,
+    FrameRenderResources, GpuQuad, LocalCitationRect, PreparedDocumentFrame,
+    SearchHighlightOverlay, SearchHighlightSpan, SpellFrameParams, UiBlockCache, VisibleBlockRect,
+    VisibleCitationRect, VisibleImageRect, build_document_frame, citation_popup_rect,
+    compute_image_display_rect, resolve_gripper_target,
 };
 pub use theme::{PaperTheme, ThemePalette};
 pub use wgpu_doc::{DOCUMENT_SHADER_WGSL, DocumentPipeline, DocumentPrimitive, SharedGlyphAtlas};

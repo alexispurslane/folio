@@ -9,8 +9,9 @@ mod geometry;
 mod input;
 
 use crate::render_list::{
-    DocumentFrameParams, FocusDimmingMode, FrameRenderResources, SpellFrameParams, UiBlockCache,
-    VisibleBlockRect, VisibleCitationRect, VisibleImageRect, build_document_frame,
+    DocumentFrameParams, FocusDimmingMode, FrameRenderResources, SearchHighlightOverlay,
+    SpellFrameParams, UiBlockCache, VisibleBlockRect, VisibleCitationRect, VisibleImageRect,
+    build_document_frame,
 };
 use crate::theme::PaperTheme;
 use crate::wgpu_doc::{DocumentPrimitive, SharedGlyphAtlas};
@@ -292,6 +293,7 @@ pub struct SharedRenderServices {
     pub spell_personal: ArcSwap<HashSet<String>>,
     pub spell_ignore: ArcSwap<HashSet<String>>,
     pub spell_cited_authors: ArcSwap<HashSet<String>>,
+    pub search_highlights: ArcSwap<SearchHighlightOverlay>,
 }
 
 impl SharedRenderServices {
@@ -572,6 +574,9 @@ where
 
         let scale_factor =
             f32::from_bits(self.services.observed_scale.load(Ordering::Relaxed)).clamp(0.5, 4.0);
+        let search_ov = self.services.search_highlights.load_full();
+        let search_highlights =
+            (search_ov.doc_id == tab.doc_id && !search_ov.spans.is_empty()).then_some(search_ov);
         let params = DocumentFrameParams {
             viewport_width: bounds.width.max(1.0),
             viewport_height: bounds.height.max(1.0),
@@ -602,6 +607,7 @@ where
                     None
                 },
             },
+            search_highlights,
         };
 
         let prepared = build_document_frame(

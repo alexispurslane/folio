@@ -1,7 +1,7 @@
 use super::block::{BlockData, BlockType, DocPos, make_block_with_rope};
 use super::markdown_blocks::parse_single_line_or_text;
 use super::text_utils::{rope_next_char_boundary, rope_prev_char_boundary};
-use super::{BlockUndoOp, DocumentBuffer, EditOutcome, SpliceOp, UndoRecord};
+use super::{BlockUndoOp, DocumentBuffer, EditOutcome, SpliceOp, TextEditUndo, UndoRecord};
 use ropey::Rope;
 use std::collections::HashSet;
 use std::ops::Range;
@@ -870,6 +870,72 @@ impl DocumentBuffer {
             cursor_before: self.clamp_pos(cursor_before),
             cursor_after: DocPos::new(new_first, 0),
         })
+    }
+
+    /// Applies a batch of non-overlapping intra-block text replacements in ONE atomic undoable
+    /// step. Callers must pass `(block_idx, byte_range, replacement)` tuples ordered in reverse
+    /// `(block_idx, byte_range.start)` order so earlier byte offsets stay valid as edits run.
+    pub fn apply_text_replacements(
+        &mut self,
+        replacements: &[(usize, Range<usize>, String)],
+        cursor_before: DocPos,
+    ) -> EditOutcome {
+        let cursor_before = self.clamp_pos(cursor_before);
+        if replacements.is_empty() {
+            return EditOutcome {
+                version: self.version,
+                dirty_blocks: 0..0,
+                new_cursor: cursor_before,
+            };
+        }
+        self.undo_cursor = None;
+        self.redo_indices.clear();
+
+        let mut undo_edits = Vec::with_capacity(replacements.len());
+        let mut min_b = usize::MAX;
+        let mut max_b = 0usize;
+        let mut last_cursor = cursor_before;
+
+        for (block_idx, range, replacement) in replacements {
+            let b = *block_idx;
+            if b >= self.block_count() {
+                continue;
+            }
+            let len = self.block_text_len(b);
+            if range.start > range.end || range.end > len {
+                continue;
+            }
+            let removed = self.apply_edit_text(b, range.clone(), replacement);
+            min_b = min_b.min(b);
+            max_b = max_b.max(b + 1);
+            last_cursor = DocPos::new(b, range.start + replacement.len());
+            undo_edits.push(TextEditUndo {
+                block_idx: b,
+                byte_start: range.start,
+                removed,
+                inserted: replacement.clone(),
+            });
+        }
+
+        if undo_edits.is_empty() {
+            return EditOutcome {
+                version: self.version,
+                dirty_blocks: 0..0,
+                new_cursor: cursor_before,
+            };
+        }
+
+        let cursor_after = self.clamp_pos(last_cursor);
+        self.undo_log.push(UndoRecord {
+            op: BlockUndoOp::EditTextBatch(undo_edits),
+            cursor_before,
+            cursor_after,
+        });
+        EditOutcome {
+            version: self.version,
+            dirty_blocks: min_b..max_b,
+            new_cursor: cursor_after,
+        }
     }
 
     fn normalize_block_indices(&self, indices: &[usize]) -> Vec<usize> {

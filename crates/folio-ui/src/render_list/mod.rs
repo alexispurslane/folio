@@ -166,6 +166,33 @@ pub fn citation_popup_rect(
     (x, y, card_w, est_h)
 }
 
+/// One active regex/literal Search match highlighted inside the document canvas.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchHighlightSpan {
+    pub block_idx: usize,
+    pub raw_range: Range<usize>,
+    pub is_focused: bool,
+}
+
+/// Active Search panel highlight overlay for one document, read lock-free during `draw()`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SearchHighlightOverlay {
+    pub doc_id: u64,
+    pub spans: Vec<SearchHighlightSpan>,
+}
+
+impl SearchHighlightOverlay {
+    /// Returns the sorted slice of search highlight spans belonging to `block_idx` in O(log M).
+    pub fn spans_for_block(&self, block_idx: usize) -> &[SearchHighlightSpan] {
+        let start = self.spans.partition_point(|s| s.block_idx < block_idx);
+        let mut end = start;
+        while end < self.spans.len() && self.spans[end].block_idx == block_idx {
+            end += 1;
+        }
+        &self.spans[start..end]
+    }
+}
+
 /// Spellcheck rendering inputs passed into `build_document_frame`.
 #[derive(Clone, Default)]
 pub struct SpellFrameParams {
@@ -218,6 +245,8 @@ pub struct DocumentFrameParams {
     pub labels_epoch: u64,
     /// Optional off-thread spellcheck cache, focused error highlight, and inline word ghost.
     pub spell: SpellFrameParams,
+    /// Optional Search & Replace match highlight spans for the rendered document.
+    pub search_highlights: Option<Arc<SearchHighlightOverlay>>,
 }
 
 /// Output of `build_document_frame`, ready to submit to `wgpu` and inspect in tests.
@@ -327,6 +356,51 @@ struct FrameContext<'a, F> {
     image_rects: Vec<VisibleImageRect>,
     citation_rects: Vec<VisibleCitationRect>,
     caret_viewport_rect: Rect,
+}
+
+pub(super) struct BlockDisplayHighlights {
+    pub sel: Option<Range<usize>>,
+    pub isearch: Option<Range<usize>>,
+    pub panel_search: Vec<(Range<usize>, bool)>,
+}
+
+impl<F> FrameContext<'_, F> {
+    pub(super) fn panel_search_spans(&self, block_idx: usize) -> &[SearchHighlightSpan] {
+        self.params
+            .search_highlights
+            .as_deref()
+            .map_or(&[], |ov| ov.spans_for_block(block_idx))
+    }
+
+    pub(super) fn block_selection_and_search_ranges(
+        &self,
+        block_idx: usize,
+        raw_len: usize,
+        proj: &folio_core::DisplayProjection,
+    ) -> BlockDisplayHighlights {
+        let sel = self
+            .selection
+            .as_ref()
+            .and_then(|r| decorations::intersect_docpos_to_display(r, block_idx, raw_len, proj));
+        let isearch = self
+            .search_match
+            .as_ref()
+            .and_then(|r| decorations::intersect_docpos_to_display(r, block_idx, raw_len, proj));
+        let panel_search = self
+            .panel_search_spans(block_idx)
+            .iter()
+            .map(|s| {
+                let start = proj.raw_to_display(s.raw_range.start.min(raw_len));
+                let end = proj.raw_to_display(s.raw_range.end.min(raw_len));
+                (start..end, s.is_focused)
+            })
+            .collect();
+        BlockDisplayHighlights {
+            sel,
+            isearch,
+            panel_search,
+        }
+    }
 }
 
 struct BlockPassState {

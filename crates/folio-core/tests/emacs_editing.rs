@@ -241,21 +241,37 @@ fn cua_mode_binds_ctrl_shift_a_to_select_all_and_ctrl_shift_f_to_find() {
         .expect("Ctrl+Shift+A selects entire buffer");
     assert_eq!(doc.extract_range_text(sel), "First alpha\n\nSecond beta");
 
-    run_key(
-        &mut km,
-        &mut session,
-        &mut doc,
-        KeyStroke::new(Key::Char('f'), ctrl_shift),
+    assert_eq!(
+        km.dispatch(KeyStroke::new(Key::Char('f'), ctrl_shift)),
+        KeyOutcome::Command(folio_core::EditorCommand::OpenFindPanel),
+        "Ctrl+Shift+F opens the Find panel in Hybrid CUA"
     );
-    assert!(
-        session.isearch.is_some(),
-        "Ctrl+Shift+F enters incremental search"
+    assert_eq!(
+        km.dispatch(KeyStroke::ctrl('f')),
+        KeyOutcome::Command(folio_core::EditorCommand::ForwardChar),
+        "Ctrl+F stays Emacs forward-char in Hybrid CUA"
     );
-    session.isearch_push_char(&doc, 'b');
-    session.isearch_push_char(&doc, 'e');
-    session.isearch_push_char(&doc, 't');
-    session.isearch_push_char(&doc, 'a');
-    assert_eq!(session.cursor.block, 1);
+    assert_eq!(
+        km.dispatch(KeyStroke::ctrl('h')),
+        KeyOutcome::Command(folio_core::EditorCommand::OpenReplacePanel),
+        "Ctrl+H opens Find & Replace in Hybrid CUA"
+    );
+    assert_eq!(
+        km.dispatch(KeyStroke::new(Key::Char('h'), ctrl_shift)),
+        KeyOutcome::Command(folio_core::EditorCommand::OpenReplacePanel),
+        "Ctrl+Shift+H opens Find & Replace in Hybrid CUA"
+    );
+
+    // Emacs mode keeps C-s/C-r inline I-search and binds Alt+% to Find & Replace.
+    let mut em = KeymapDispatcher::new(KeymapMode::Emacs);
+    assert_eq!(
+        em.dispatch(KeyStroke::alt('%')),
+        KeyOutcome::Command(folio_core::EditorCommand::OpenReplacePanel)
+    );
+    assert_eq!(
+        em.dispatch(KeyStroke::ctrl('s')),
+        KeyOutcome::Command(folio_core::EditorCommand::ISearchForward)
+    );
     session.check_invariants(&doc);
 }
 

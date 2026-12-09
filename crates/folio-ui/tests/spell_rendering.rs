@@ -58,6 +58,7 @@ fn frame_params(spell: SpellFrameParams) -> DocumentFrameParams {
         image_dimensions: HashMap::new(),
         labels_epoch: 0,
         spell,
+        search_highlights: None,
     }
 }
 

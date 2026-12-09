@@ -241,6 +241,10 @@ impl FolioApp {
                     .flatten(),
                 active_ghost: None,
             },
+            search_highlights: {
+                let ov = self.services.search_highlights.load_full();
+                (ov.doc_id == tab.doc_id && !ov.spans.is_empty()).then_some(ov)
+            },
         }
     }
 

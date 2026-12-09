@@ -85,6 +85,7 @@ fn e2e_frame_params(
         image_dimensions: HashMap::new(),
         labels_epoch: 0,
         spell: folio_ui::SpellFrameParams::default(),
+        search_highlights: None,
     }
 }
 

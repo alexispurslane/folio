@@ -1063,11 +1063,7 @@ impl FolioApp {
         }
         self.focused_spell_issue = None;
         if let Some(id) = mutated_doc {
-            if let Some(open) = self.documents.get_mut(&id) {
-                open.dirty = true;
-            }
-            self.workspace.update_doc_meta(id, None, true);
-            self.resubmit_active_spell_job();
+            self.mark_document_dirty(id);
             return self.refresh_document_citations(id, false);
         }
         Task::none()
@@ -1137,11 +1133,7 @@ impl FolioApp {
         self.focused_spell_issue_idx = None;
         self.focused_spell_issue = None;
         if let Some(id) = mutated_doc {
-            if let Some(open) = self.documents.get_mut(&id) {
-                open.dirty = true;
-            }
-            self.workspace.update_doc_meta(id, None, true);
-            self.resubmit_active_spell_job();
+            self.mark_document_dirty(id);
             self.status_toast = format!("Auto-corrected {fixed} spelling issue(s)");
             return self.refresh_document_citations(id, false);
         }

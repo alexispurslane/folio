@@ -54,6 +54,7 @@ fn builds_visible_viewport_frame_on_200000_word_document_without_shaping_offscre
         image_dimensions: HashMap::new(),
         labels_epoch: 0,
         spell: folio_ui::SpellFrameParams::default(),
+        search_highlights: None,
     };
 
     let cache = UiBlockCache::new();
@@ -143,6 +144,7 @@ fn renders_gfm_tables_display_math_rules_citations_and_lcd_subpixel_quads() {
         image_dimensions: HashMap::new(),
         labels_epoch: 0,
         spell: folio_ui::SpellFrameParams::default(),
+        search_highlights: None,
     };
 
     let cache = UiBlockCache::new();
@@ -214,6 +216,7 @@ fn selection_highlight_expands_continuously_through_spaces_and_across_blocks() {
         image_dimensions: HashMap::new(),
         labels_epoch: 0,
         spell: folio_ui::SpellFrameParams::default(),
+        search_highlights: None,
     };
 
     let palette = PaperTheme::PaperLight.palette();
@@ -308,6 +311,7 @@ fn caret_hidden_when_active_block_scrolls_off_screen() {
         image_dimensions: HashMap::new(),
         labels_epoch: 0,
         spell: folio_ui::SpellFrameParams::default(),
+        search_highlights: None,
     };
 
     let cache = UiBlockCache::new();
@@ -367,6 +371,7 @@ fn editing_paragraph_keeps_lower_blocks_stable_without_vertical_bounce() {
         image_dimensions: HashMap::new(),
         labels_epoch: 0,
         spell: folio_ui::SpellFrameParams::default(),
+        search_highlights: None,
     };
 
     let cache = UiBlockCache::new();
@@ -474,6 +479,7 @@ fn selected_blocks_render_whole_block_highlights_and_hide_caret() {
         image_dimensions: HashMap::new(),
         labels_epoch: 0,
         spell: folio_ui::SpellFrameParams::default(),
+        search_highlights: None,
     };
 
     let cache = UiBlockCache::new();
@@ -549,6 +555,7 @@ fn image_block_emits_aspect_preserved_rect_even_when_focused() {
         image_dimensions: dims,
         labels_epoch: 0,
         spell: folio_ui::SpellFrameParams::default(),
+        search_highlights: None,
     };
 
     let cache = UiBlockCache::new();
@@ -628,6 +635,7 @@ fn bibliography_entry_renders_with_hanging_indent_and_no_blinking_caret() {
         image_dimensions: HashMap::new(),
         labels_epoch: 0,
         spell: folio_ui::SpellFrameParams::default(),
+        search_highlights: None,
     };
 
     let cache = UiBlockCache::new();

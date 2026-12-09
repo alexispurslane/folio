@@ -213,6 +213,8 @@ pub enum EditorCommand {
     ToggleFocusDimming,
     ToggleTypewriterScroll,
     BrowseKillRing,
+    OpenFindPanel,
+    OpenReplacePanel,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -272,7 +274,11 @@ impl KeymapDispatcher {
             match stroke.key {
                 Key::Space => return KeyOutcome::Command(EditorCommand::SetMark),
                 Key::Char(c) => match c.to_ascii_lowercase() {
+                    'f' if m.shift() => return KeyOutcome::Command(EditorCommand::OpenFindPanel),
                     'f' => return KeyOutcome::Command(EditorCommand::ForwardChar),
+                    'h' if m.shift() => {
+                        return KeyOutcome::Command(EditorCommand::OpenReplacePanel);
+                    }
                     'b' => return KeyOutcome::Command(EditorCommand::BackwardChar),
                     'n' => return KeyOutcome::Command(EditorCommand::NextLine),
                     'p' => return KeyOutcome::Command(EditorCommand::PreviousLine),
@@ -311,6 +317,7 @@ impl KeymapDispatcher {
                     'w' => KeyOutcome::Command(EditorCommand::CopyRegion),
                     'y' => KeyOutcome::Command(EditorCommand::YankPop),
                     'v' => KeyOutcome::Command(EditorCommand::PageUp),
+                    '%' => KeyOutcome::Command(EditorCommand::OpenReplacePanel),
                     _ => KeyOutcome::Unhandled,
                 };
             }
@@ -416,8 +423,9 @@ fn dispatch_cua(stroke: KeyStroke) -> KeyOutcome {
                 'a' if stroke.mods.shift() => KeyOutcome::Command(EditorCommand::MarkWholeBuffer),
                 'a' => KeyOutcome::Command(EditorCommand::LineStart),
                 'e' => KeyOutcome::Command(EditorCommand::LineEnd),
-                'f' if stroke.mods.shift() => KeyOutcome::Command(EditorCommand::ISearchForward),
+                'f' if stroke.mods.shift() => KeyOutcome::Command(EditorCommand::OpenFindPanel),
                 'f' => KeyOutcome::Command(EditorCommand::ForwardChar),
+                'h' => KeyOutcome::Command(EditorCommand::OpenReplacePanel),
                 'b' => KeyOutcome::Command(EditorCommand::BackwardChar),
                 'n' => KeyOutcome::Command(EditorCommand::NextLine),
                 'p' => KeyOutcome::Command(EditorCommand::PreviousLine),

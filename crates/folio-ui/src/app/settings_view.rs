@@ -502,7 +502,7 @@ impl FolioApp {
                     )
                     .id(Id::new("settings-keymap-cua")),
                     container(
-                        text("Ctrl+C/X/V/Z/Y clipboard and undo, Ctrl+Shift+A select all, Ctrl+Shift+F find, plus Emacs Ctrl+A/E/F/B/P/N/K/D.")
+                        text("Ctrl+C/X/V/Z/Y clipboard and undo, Ctrl+Shift+A select all, Ctrl+Shift+F find, Ctrl+H replace, plus Emacs Ctrl+A/E/F/B/P/N/K/D.")
                             .size(11.0)
                             .color(rgba(p.muted_ink)),
                     )
@@ -529,7 +529,7 @@ impl FolioApp {
                     )
                     .id(Id::new("settings-keymap-emacs")),
                     container(
-                        text("Full Emacs bindings: C-x/C-c chords, kill ring C-k/C-w/M-w/C-y/M-y, and lossless C-/ undo.")
+                        text("Full Emacs bindings: C-x/C-c chords, kill ring C-k/C-w/M-w/C-y/M-y, Alt+% replace, and lossless C-/ undo.")
                             .size(11.0)
                             .color(rgba(p.muted_ink)),
                     )

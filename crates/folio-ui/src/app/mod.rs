@@ -7,6 +7,8 @@ mod citations_ops;
 mod document_ops;
 mod inspector_view;
 mod overlays;
+mod search_ops;
+mod search_view;
 mod settings_view;
 mod test_helpers;
 mod titlebar;
@@ -15,11 +17,15 @@ mod update_actions;
 mod widgets;
 mod workspace_view;
 
+pub use search_ops::{SearchPanelMode, SearchPanelState};
 pub use widgets::map_global_keyboard_event;
 
 use crate::doc_widget::{DocumentSignal, LiveTabModel, SharedRenderServices};
 use crate::font_preview::{FontPreviewKey, FontPreviewViewport, render_font_preview_handle};
-use crate::render_list::{FocusDimmingMode, UiBlockCache, VisibleBlockRect, VisibleCitationRect};
+use crate::match_review::{MatchMinimapData, build_match_minimap_from_spell};
+use crate::render_list::{
+    FocusDimmingMode, SearchHighlightOverlay, UiBlockCache, VisibleBlockRect, VisibleCitationRect,
+};
 use crate::settings::{
     AppSettings, DocumentCitationSettings, MAX_RECENT_FILES, OpenTypeSettings, PanelSettings,
     SETTINGS_SCHEMA_VERSION, default_settings_path,
@@ -159,6 +165,7 @@ pub fn run() -> iced::Result {
 pub enum RightDrawer {
     DocumentCitations,
     AllBookmarks,
+    Search,
     Spelling,
 }
 
@@ -653,6 +660,26 @@ pub enum Message {
     AutoCorrectFocusedIssue,
     AutoCorrectAllIssues,
 
+    // Document Search & Replace panel (Emacs smart-case regex, editable preview, session ignores)
+    OpenSearchPanel {
+        replace: bool,
+    },
+    SetSearchMode(SearchPanelMode),
+    SearchQueryChanged(String),
+    SearchReplacementChanged(String),
+    SearchPreviewOverrideChanged(String),
+    ResetSearchPreviewOverride,
+    ToggleSearchRegex,
+    ToggleSearchExactCase,
+    StepSearchMatch {
+        forward: bool,
+    },
+    FocusSearchMatchAt(usize),
+    ReplaceFocusedSearchMatch,
+    ReplaceAllSearchMatches,
+    IgnoreFocusedSearchMatch,
+    ClearIgnoredSearchMatches,
+
     // Headless GPU screenshot verification (`FOLIO_SCREENSHOT_OUT`)
     DiagnosticCaptureStage(u8),
     DiagnosticScreenshotReady(window::Screenshot),
@@ -699,8 +726,10 @@ pub struct FolioApp {
     pub(super) personal_dict: PersonalDictionary,
     pub(super) session_ignore_words: HashSet<String>,
     pub(super) last_spell_revision: u64,
+    pub(super) spell_minimap_data: Arc<MatchMinimapData>,
     pub(super) focused_spell_issue_idx: Option<usize>,
     pub(super) focused_spell_issue: Option<(usize, std::ops::Range<usize>)>,
+    pub search: SearchPanelState,
 
     pub(super) settings_path: Option<PathBuf>,
     pub(super) chrome: ChromeState,
@@ -764,6 +793,7 @@ fn build_render_services(
         spell_ignore: ArcSwap::from_pointee(HashSet::new()),
         spell_cited_authors: ArcSwap::from_pointee(HashSet::new()),
         ghost_min_chars: AtomicU8::new(ghost_min_chars),
+        search_highlights: ArcSwap::from_pointee(SearchHighlightOverlay::default()),
     });
     let height_worker =
         HeightConvergenceWorker::spawn_with_cache_and_fonts(block_cache, conv_fonts);
@@ -1109,8 +1139,10 @@ impl FolioApp {
             personal_dict,
             session_ignore_words: HashSet::new(),
             last_spell_revision: 0,
+            spell_minimap_data: Arc::new(MatchMinimapData::default()),
             focused_spell_issue_idx: None,
             focused_spell_issue: None,
+            search: SearchPanelState::default(),
             settings_path,
             chrome: ChromeState {
                 outline_open: settings.panels.outline_open,
@@ -1163,10 +1195,19 @@ impl FolioApp {
         if app.is_right_drawer_open(RightDrawer::AllBookmarks) {
             boot_tasks.push(app.refresh_bookmarks_drawer_cache());
         }
+        if app.is_right_drawer_open(RightDrawer::Search) {
+            app.recompute_active_search();
+        }
         if app.cloud_sync.creds.is_some() {
             boot_tasks.push(app.spawn_cloud_sync());
         }
         (app, Task::batch(boot_tasks))
+    }
+
+    pub(super) fn refresh_spell_minimap_cache(&mut self) {
+        let minimap = self.services.spell_cache.minimap();
+        let issues = self.services.spell_cache.doc_issues();
+        self.spell_minimap_data = Arc::new(build_match_minimap_from_spell(&minimap, &issues));
     }
 
     pub(super) fn is_right_drawer_open(&self, drawer: RightDrawer) -> bool {

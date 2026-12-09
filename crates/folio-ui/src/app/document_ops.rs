@@ -47,6 +47,11 @@ impl FolioApp {
             self.refresh_active_outline();
         }
         self.resubmit_active_spell_job();
+        if self.is_right_drawer_open(RightDrawer::Search) || !self.search.query.is_empty() {
+            self.recompute_active_search();
+        } else {
+            self.sync_search_highlights();
+        }
     }
 
     /// Single-owner transition called whenever user navigation switches the active document.
@@ -286,6 +291,7 @@ impl FolioApp {
             }
             DocumentSignal::Unfocused { .. } => {
                 if self.is_right_drawer_open(RightDrawer::AllBookmarks)
+                    || self.is_right_drawer_open(RightDrawer::Search)
                     || self.editing_citation.is_some()
                 {
                     self.input.editor_has_focus = false;
@@ -509,6 +515,11 @@ impl FolioApp {
         }
         self.record_typed_words(delta_words as u64);
         self.workspace.update_doc_meta(id, None, true);
+        if self.active_doc_id() == Some(id)
+            && (self.is_right_drawer_open(RightDrawer::Search) || !self.search.query.is_empty())
+        {
+            self.recompute_active_search();
+        }
         self.refresh_document_citations(id, false)
     }
 
@@ -583,6 +594,12 @@ impl FolioApp {
                     query: String::new(),
                 });
                 return operation::focus(Id::new("kill-ring-search"));
+            }
+            EditorCommand::OpenFindPanel => {
+                return self.update(Message::OpenSearchPanel { replace: false });
+            }
+            EditorCommand::OpenReplacePanel => {
+                return self.update(Message::OpenSearchPanel { replace: true });
             }
             _ => {}
         }
@@ -696,8 +713,14 @@ impl FolioApp {
                 let fav_task = self.refresh_bookmarks_drawer_cache();
                 Task::batch([operation::focus(Id::new("bookmarks-search")), fav_task])
             }
+            RightDrawer::Search => {
+                self.input.editor_has_focus = false;
+                self.recompute_active_search();
+                operation::focus(Id::new("search-query-input"))
+            }
             RightDrawer::Spelling => {
                 self.resubmit_active_spell_job();
+                self.refresh_spell_minimap_cache();
                 self.input.editor_has_focus = true;
                 Task::none()
             }
@@ -883,6 +906,9 @@ impl FolioApp {
         self.workspace.update_doc_meta(doc_id, None, true);
         if self.active_doc_id() == Some(doc_id) {
             self.resubmit_active_spell_job();
+            if self.is_right_drawer_open(RightDrawer::Search) || !self.search.query.is_empty() {
+                self.recompute_active_search();
+            }
         }
     }
 
