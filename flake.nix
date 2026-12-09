@@ -66,7 +66,7 @@
 
             # Single fixed-output vendor derivation (runs locally once instead of
             # dispatching 600+ per-crate unpack derivations over SSH to nix-rosetta).
-            cargoHash = "sha256-z1g5g0jUQnOWZGQAa9yszFoXa8YqrKTbFD3ARsYhr4Y=";
+            cargoHash = "sha256-+wzNVOT+7FY6hOgW3GlvUL/sOwQvKWmWpc3nMyUCsPs=";
 
             # Heavy Rust workspace build: require big-parallel so low-power laptops
             # delegate compilation to remote builders instead of compiling locally.
@@ -110,9 +110,29 @@
               })
             ];
 
+            postBuild = ''
+              dictBuilder=$(find target -maxdepth 3 -path '*/release/folio-dict-build' -type f | head -n 1)
+              if [ -z "$dictBuilder" ]; then
+                echo "folio-dict-build binary not found in target/" >&2
+                exit 1
+              fi
+              mkdir -p "$TMPDIR/folio-dict"
+              "$dictBuilder" \
+                --scowl-dir "${pkgs.scowl}/share/dict" \
+                --wiktionary-dz "${pkgs.dictdDBs.wiktionary}/share/dictd/wiktionary-en.dict.dz" \
+                --output "$TMPDIR/folio-dict/en.fst"
+              export FOLIO_DICT_DIR="$TMPDIR/folio-dict"
+            '';
+
+            postInstall = ''
+              install -Dm644 "$TMPDIR/folio-dict/en.fst" "$out/share/folio/en.fst"
+              rm -f "$out/bin/folio-dict-build"
+            '';
+
             postFixup = ''
               wrapArgs=(
                 --set-default FOLIO_FONT_DIR "${bundledFonts}/share/fonts"
+                --set-default FOLIO_DICT_DIR "$out/share/folio"
                 --set-default SSL_CERT_FILE "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
               )
               ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
