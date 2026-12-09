@@ -1,0 +1,168 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  assets:
+    name: Build bundled fonts & spellcheck FST
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: DeterminateSystems/nix-installer-action@main
+        with:
+          extra-conf: |
+            system-features = nixos-test benchmark big-parallel
+
+      - uses: DeterminateSystems/magic-nix-cache-action@main
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: assets
+
+      - name: Fetch pinned fonts and dictionary sources via Nix
+        run: |
+          nix build .#bundled-fonts -o bundled-fonts
+          nix build .#dict-sources -o dict-sources
+
+      - name: Compile en.fst dictionary and stage shared assets
+        run: |
+          cargo build --release -p folio-spell --bin folio-dict-build
+          mkdir -p ci-assets/fonts
+          cp -rL bundled-fonts/share/fonts/. ci-assets/fonts/
+          ./target/release/folio-dict-build \
+            --scowl-dir dict-sources/share/dict \
+            --wiktionary-dz dict-sources/share/dictd/wiktionary-en.dict.dz \
+            --output ci-assets/en.fst
+          ls -lh ci-assets/en.fst
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: folio-assets
+          path: ci-assets
+          retention-days: 1
+
+  lint:
+    name: Format & Clippy
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake pkg-config libwayland-dev libxkbcommon-dev \
+            libfontconfig1-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: lint
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+  test:
+    name: Test (${{ matrix.target }})
+    needs: assets
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+          - target: aarch64-apple-darwin
+            os: macos-15
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: folio-assets
+          path: ci-assets
+
+      - name: Install Linux dependencies and configure fontconfig
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake pkg-config libwayland-dev libxkbcommon-dev \
+            libfontconfig1-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev
+          cat > "$GITHUB_WORKSPACE/ci-fonts.conf" <<EOF
+          <?xml version="1.0"?>
+          <!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+          <fontconfig>
+            <dir>$GITHUB_WORKSPACE/ci-assets/fonts</dir>
+          </fontconfig>
+          EOF
+          echo "FONTCONFIG_FILE=$GITHUB_WORKSPACE/ci-fonts.conf" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: test-${{ matrix.target }}
+
+      - name: Run full workspace test suite (unit, soak, Layer 1 & Layer 2 PBT)
+        env:
+          FOLIO_FONT_DIR: ${{ github.workspace }}/ci-assets/fonts
+          FOLIO_DICT_DIR: ${{ github.workspace }}/ci-assets
+          ICED_TEST_BACKEND: tiny-skia
+          RUST_BACKTRACE: "1"
+        run: cargo test --workspace --no-fail-fast
+
+      - name: Build binary and smoke-test CLI
+        run: |
+          cargo build --bin folio
+          ./target/debug/folio --version
+
+  nix-build:
+    name: Nix flake build (${{ matrix.system }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: x86_64-linux
+            os: ubuntu-24.04
+          - system: aarch64-linux
+            os: ubuntu-24.04-arm
+          - system: aarch64-darwin
+            os: macos-15
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: DeterminateSystems/nix-installer-action@main
+        with:
+          extra-conf: |
+            system-features = nixos-test benchmark big-parallel
+
+      - uses: DeterminateSystems/magic-nix-cache-action@main
+
+      - name: Build and verify Nix package
+        run: |
+          nix build .#folio --print-out-paths
+          ./result/bin/folio --version

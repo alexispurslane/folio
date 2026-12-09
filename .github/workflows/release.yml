@@ -1,0 +1,265 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Optional version label for manual artifact build (no GitHub Release published unless triggered by tag)
+        required: false
+        default: dev
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  assets:
+    name: Build release fonts & spellcheck FST
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: DeterminateSystems/nix-installer-action@main
+        with:
+          extra-conf: |
+            system-features = nixos-test benchmark big-parallel
+
+      - uses: DeterminateSystems/magic-nix-cache-action@main
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-assets
+
+      - name: Fetch pinned fonts and dictionary sources via Nix
+        run: |
+          nix build .#bundled-fonts -o bundled-fonts
+          nix build .#dict-sources -o dict-sources
+
+      - name: Compile en.fst dictionary and stage release assets
+        run: |
+          cargo build --release -p folio-spell --bin folio-dict-build
+          mkdir -p release-shared/fonts
+          cp -rL bundled-fonts/share/fonts/. release-shared/fonts/
+          ./target/release/folio-dict-build \
+            --scowl-dir dict-sources/share/dict \
+            --wiktionary-dz dict-sources/share/dictd/wiktionary-en.dict.dz \
+            --output release-shared/en.fst
+          ls -lh release-shared/en.fst
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: folio-release-shared-assets
+          path: release-shared
+          retention-days: 1
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: assets
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+          - target: aarch64-apple-darwin
+            os: macos-15
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: folio-release-shared-assets
+          path: release-shared
+
+      - name: Determine release version label
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            TAG="${{ github.ref_name }}"
+          else
+            TAG="${{ inputs.tag || 'dev' }}"
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake pkg-config libwayland-dev libxkbcommon-dev \
+            libfontconfig1-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build optimized release binary
+        run: cargo build --release --bin folio
+
+      - name: Package portable Linux tarball
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          TARGET="${{ matrix.target }}"
+          STAGE="folio-${TAG}-${TARGET}"
+          mkdir -p "${STAGE}/bin" "${STAGE}/share/folio/fonts" "${STAGE}/share/applications" dist
+
+          cp target/release/folio "${STAGE}/bin/folio"
+          chmod 0755 "${STAGE}/bin/folio"
+          cp release-shared/en.fst "${STAGE}/share/folio/en.fst"
+          cp -r release-shared/fonts/. "${STAGE}/share/folio/fonts/"
+          cp README.md LICENSE "${STAGE}/"
+
+          cat > "${STAGE}/share/applications/folio.desktop" <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=Folio
+          GenericName=Markdown Focus Writer
+          Comment=Native WYSIWYG Markdown focus writer with print typography and Firefox Sync citation management
+          Exec=folio %F
+          Icon=accessories-text-editor
+          Terminal=false
+          Categories=Office;WordProcessor;TextEditor;
+          MimeType=text/markdown;text/x-markdown;
+          EOF
+
+          "${STAGE}/bin/folio" --version
+
+          tar -czf "dist/${STAGE}.tar.gz" "${STAGE}"
+          (cd dist && sha256sum "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256")
+          ls -lh dist/
+
+      - name: Package macOS tarball and Folio.app bundle
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          VERSION="${{ steps.meta.outputs.version }}"
+          TARGET="${{ matrix.target }}"
+          STAGE="folio-${TAG}-${TARGET}"
+          mkdir -p "${STAGE}/bin" "${STAGE}/share/folio/fonts" dist
+
+          cp target/release/folio "${STAGE}/bin/folio"
+          chmod 0755 "${STAGE}/bin/folio"
+          cp release-shared/en.fst "${STAGE}/share/folio/en.fst"
+          cp -r release-shared/fonts/. "${STAGE}/share/folio/fonts/"
+          cp README.md LICENSE "${STAGE}/"
+
+          "${STAGE}/bin/folio" --version
+          tar -czf "dist/${STAGE}.tar.gz" "${STAGE}"
+
+          # Build standalone Folio.app bundle (fonts & en.fst resolve via Contents/Resources)
+          APP="Folio.app"
+          mkdir -p "${APP}/Contents/MacOS" "${APP}/Contents/Resources/fonts"
+          cp target/release/folio "${APP}/Contents/MacOS/folio"
+          chmod 0755 "${APP}/Contents/MacOS/folio"
+          cp release-shared/en.fst "${APP}/Contents/Resources/en.fst"
+          cp -r release-shared/fonts/. "${APP}/Contents/Resources/fonts/"
+
+          cat > "${APP}/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDevelopmentRegion</key>
+            <string>en</string>
+            <key>CFBundleExecutable</key>
+            <string>folio</string>
+            <key>CFBundleIdentifier</key>
+            <string>dev.alexispurslane.folio</string>
+            <key>CFBundleInfoDictionaryVersion</key>
+            <string>6.0</string>
+            <key>CFBundleName</key>
+            <string>Folio</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${VERSION}</string>
+            <key>CFBundleVersion</key>
+            <string>${VERSION}</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>13.0</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+            <key>CFBundleDocumentTypes</key>
+            <array>
+              <dict>
+                <key>CFBundleTypeName</key>
+                <string>Markdown Document</string>
+                <key>CFBundleTypeRole</key>
+                <string>Editor</string>
+                <key>CFBundleTypeExtensions</key>
+                <array>
+                  <string>md</string>
+                  <string>markdown</string>
+                  <string>folio</string>
+                </array>
+              </dict>
+            </array>
+          </dict>
+          </plist>
+          EOF
+
+          codesign --force --deep --sign - "${APP}"
+          APP_ZIP="Folio-${TAG}-${TARGET}.app.zip"
+          ditto -c -k --sequesterRsrc --keepParent "${APP}" "dist/${APP_ZIP}"
+
+          (cd dist && shasum -a 256 "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256")
+          (cd dist && shasum -a 256 "${APP_ZIP}" > "${APP_ZIP}.sha256")
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*
+          retention-days: 14
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release-dist
+          merge-multiple: true
+
+      - name: Generate unified SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-dist
+          cat *.sha256 | sort -k2 > SHA256SUMS.txt
+          rm -f *.sha256
+          cat SHA256SUMS.txt
+          ls -lh
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          files: |
+            release-dist/*.tar.gz
+            release-dist/*.zip
+            release-dist/SHA256SUMS.txt
