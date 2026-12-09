@@ -192,6 +192,18 @@ struct DraggedTab {
     title: String,
 }
 
+/// Homologous presentation data for one row in the `[@` autocomplete popup, shared by both
+/// newly typed/pasted links and pre-existing library entries so layout, spacing, and copy stay
+/// identical.
+struct AutocompleteRowSpec<'a> {
+    domain: &'a str,
+    title: &'a str,
+    cite_key: &'a str,
+    source_tag: &'static str,
+    note: Option<String>,
+    badge: Option<&'static str>,
+}
+
 /// One-step manual URL/DOI option surfaced at index 0 inside `[@` autocomplete when the user
 /// pastes or types a link not yet in the citation database.
 #[derive(Debug, Clone)]
@@ -5041,23 +5053,15 @@ impl FolioApp {
 
     fn view_citation_autocomplete<'a>(&'a self, ac: &'a AutocompleteState) -> Element<'a, Message> {
         let p = self.theme.palette();
-        let query_preview = truncate(&ac.trigger.query, 32);
-        let (header_left, header_right) = if ac.manual_link.is_some() {
-            ("Add & cite link".to_owned(), "Enter / Tab to add")
-        } else if ac.exact_url_match {
-            ("Link already in library".to_owned(), "Enter / Tab to cite")
-        } else {
-            (
-                format!("Cite from library: [@{query_preview}"),
-                "Tab / Enter to insert",
-            )
-        };
+        let query_preview = truncate(&ac.trigger.query, 34);
 
         let mut list = column![
             row![
-                text(header_left).size(11.0).color(rgba(p.muted_ink)),
+                text(format!("Cite: [@{query_preview}"))
+                    .size(11.0)
+                    .color(rgba(p.muted_ink)),
                 space::horizontal(),
-                text(header_right)
+                text("Tab / Enter to insert")
                     .size(10.0)
                     .wrapping(text::Wrapping::None)
                     .color(rgba(p.muted_ink)),
@@ -5068,109 +5072,47 @@ impl FolioApp {
         ]
         .spacing(4);
 
+        let mut rows: Vec<(usize, AutocompleteRowSpec<'_>)> = Vec::with_capacity(ac.total_items());
         if let Some(ref manual) = ac.manual_link {
-            let selected = ac.selected == 0;
-            let icon: Element<'_, Message> = if self.favicon_handles.contains_key(&manual.link.domain)
-            {
-                self.view_domain_icon(&manual.link.domain)
+            let note = if let Some(ref doi) = manual.link.doi {
+                Some(format!("Adds to library · DOI {}", truncate(doi, 34)))
             } else {
-                container(text("+").size(12.5).color(rgba(p.accent)))
-                    .width(Length::Fixed(18.0))
-                    .height(Length::Fixed(18.0))
-                    .center_x(Length::Fixed(18.0))
-                    .center_y(Length::Fixed(18.0))
-                    .style(move |_| container::Style {
-                        background: Some(Background::Color(rgba(p.selection))),
-                        border: Border {
-                            color: rgba(p.accent),
-                            width: 1.0,
-                            radius: 4.0.into(),
-                        },
-                        ..container::Style::default()
-                    })
-                    .into()
+                Some("Adds to library".to_owned())
             };
-
-            let detail_line = if let Some(ref doi) = manual.link.doi {
-                format!("DOI {} · Auto-fetches Crossref metadata", truncate(doi, 34))
-            } else {
-                format!(
-                    "{} · Auto-fetches metadata",
-                    truncate(&manual.link.url, 38)
-                )
-            };
-
-            let item_col = column![
-                text(truncate(&manual.link.fallback_title, 44))
-                    .size(12.5)
-                    .color(rgba(p.ink)),
-                text(format!(
-                    "@{} · {} · Saves to library",
-                    manual.preview_cite_key,
-                    truncate(&manual.link.domain, 24)
-                ))
-                .size(10.5)
-                .color(rgba(p.muted_ink)),
-                text(detail_line).size(10.0).color(rgba(p.accent)),
-            ]
-            .spacing(2);
-
-            let badge = container(
-                text("+ Add")
-                    .size(10.0)
-                    .wrapping(text::Wrapping::None)
-                    .color(rgba(p.accent)),
-            )
-            .padding([2, 6])
-            .style(move |_| container::Style {
-                background: Some(Background::Color(rgba(p.selection))),
-                border: Border {
-                    color: rgba(p.accent),
-                    width: 1.0,
-                    radius: 4.0.into(),
+            rows.push((
+                0,
+                AutocompleteRowSpec {
+                    domain: &manual.link.domain,
+                    title: &manual.link.fallback_title,
+                    cite_key: &manual.preview_cite_key,
+                    source_tag: "New link",
+                    note,
+                    badge: Some("New"),
                 },
-                ..container::Style::default()
-            });
-
-            let row_inner = row![icon, item_col, space::horizontal(), badge]
-                .spacing(9)
-                .align_y(Alignment::Center);
-
-            let btn = button(row_inner)
-                .width(Length::Fill)
-                .padding([6, 8])
-                .style(move |_, _| button::Style {
-                    background: Some(Background::Color(if selected {
-                        rgba(p.selection)
-                    } else {
-                        Color::TRANSPARENT
-                    })),
-                    text_color: rgba(p.ink),
-                    border: Border {
-                        color: if selected {
-                            rgba(p.accent)
-                        } else {
-                            Color::TRANSPARENT
-                        },
-                        width: if selected { 1.0 } else { 0.0 },
-                        radius: 5.0.into(),
-                    },
-                    ..button::Style::default()
-                })
-                .on_press(Message::AcceptAutocompleteIndex(0));
-            list = list.push(btn);
-
-            if !ac.hits.is_empty() {
-                list = list.push(hairline_h(p.border));
-                list = list.push(
-                    text("Related in library")
-                        .size(10.0)
-                        .color(rgba(p.muted_ink)),
-                );
-            }
+            ));
         }
 
-        if ac.hits.is_empty() && ac.manual_link.is_none() {
+        let offset = ac.manual_offset();
+        for (idx, hit) in ac.hits.iter().enumerate() {
+            let item_idx = offset + idx;
+            let source_tag = if hit.is_bookmark { "★" } else { "History" };
+            let note = (!hit.used_in_docs.is_empty())
+                .then(|| format!("Cited in: {}", hit.used_in_docs.join(", ")));
+            let badge = (ac.exact_url_match && idx == 0).then_some("In library");
+            rows.push((
+                item_idx,
+                AutocompleteRowSpec {
+                    domain: &hit.domain,
+                    title: &hit.title,
+                    cite_key: &hit.cite_key,
+                    source_tag,
+                    note,
+                    badge,
+                },
+            ));
+        }
+
+        if rows.is_empty() {
             list = list.push(
                 column![
                     text("No matching history or bookmarks")
@@ -5184,76 +5126,8 @@ impl FolioApp {
                 .padding([4, 2]),
             );
         } else {
-            let offset = ac.manual_offset();
-            for (idx, hit) in ac.hits.iter().enumerate() {
-                let item_idx = offset + idx;
-                let selected = item_idx == ac.selected;
-                let source_tag = if hit.is_bookmark { "★" } else { "History" };
-                let mut item_col = column![
-                    text(truncate(&hit.title, 52))
-                        .size(12.5)
-                        .color(rgba(p.ink)),
-                    text(format!(
-                        "@{} · {} · {}",
-                        hit.cite_key,
-                        truncate(&hit.domain, 28),
-                        source_tag
-                    ))
-                    .size(10.5)
-                    .color(rgba(p.muted_ink)),
-                ]
-                .spacing(2);
-
-                if !hit.used_in_docs.is_empty() {
-                    item_col = item_col.push(
-                        text(format!("Cited in: {}", hit.used_in_docs.join(", ")))
-                            .size(10.0)
-                            .color(rgba(p.accent)),
-                    );
-                }
-
-                let mut row_inner = row![self.view_domain_icon(&hit.domain), item_col]
-                    .spacing(9)
-                    .align_y(Alignment::Center);
-
-                if ac.exact_url_match && idx == 0 {
-                    let existing_badge = container(
-                        text("In library")
-                            .size(10.0)
-                            .wrapping(text::Wrapping::None)
-                            .color(rgba(p.accent)),
-                    )
-                    .padding([2, 6])
-                    .style(move |_| container::Style {
-                        background: Some(Background::Color(rgba(p.selection))),
-                        border: Border {
-                            color: rgba(p.border),
-                            width: 1.0,
-                            radius: 4.0.into(),
-                        },
-                        ..container::Style::default()
-                    });
-                    row_inner = row_inner.push(space::horizontal()).push(existing_badge);
-                }
-
-                let btn = button(row_inner)
-                    .width(Length::Fill)
-                    .padding([5, 8])
-                    .style(move |_, _| button::Style {
-                        background: Some(Background::Color(if selected {
-                            rgba(p.selection)
-                        } else {
-                            Color::TRANSPARENT
-                        })),
-                        text_color: rgba(p.ink),
-                        border: Border {
-                            radius: 4.0.into(),
-                            ..Border::default()
-                        },
-                        ..button::Style::default()
-                    })
-                    .on_press(Message::AcceptAutocompleteIndex(item_idx));
-                list = list.push(btn);
+            for (item_idx, spec) in rows {
+                list = list.push(self.view_autocomplete_row(item_idx, item_idx == ac.selected, spec));
             }
         }
 
@@ -5274,6 +5148,76 @@ impl FolioApp {
                 },
                 ..container::Style::default()
             })
+            .into()
+    }
+
+    fn view_autocomplete_row<'a>(
+        &'a self,
+        item_idx: usize,
+        selected: bool,
+        spec: AutocompleteRowSpec<'a>,
+    ) -> Element<'a, Message> {
+        let p = self.theme.palette();
+        let mut item_col = column![
+            text(truncate(spec.title, 48))
+                .size(12.5)
+                .color(rgba(p.ink)),
+            text(format!(
+                "@{} · {} · {}",
+                spec.cite_key,
+                truncate(spec.domain, 26),
+                spec.source_tag
+            ))
+            .size(10.5)
+            .color(rgba(p.muted_ink)),
+        ]
+        .spacing(2);
+
+        if let Some(note) = spec.note {
+            item_col = item_col.push(text(note).size(10.0).color(rgba(p.accent)));
+        }
+
+        let mut row_inner = row![self.view_domain_icon(spec.domain), item_col]
+            .spacing(9)
+            .align_y(Alignment::Center);
+
+        if let Some(label) = spec.badge {
+            let pill = container(
+                text(label)
+                    .size(10.0)
+                    .wrapping(text::Wrapping::None)
+                    .color(rgba(p.accent)),
+            )
+            .padding([2, 6])
+            .style(move |_| container::Style {
+                background: Some(Background::Color(rgba(p.selection))),
+                border: Border {
+                    color: rgba(p.border),
+                    width: 1.0,
+                    radius: 4.0.into(),
+                },
+                ..container::Style::default()
+            });
+            row_inner = row_inner.push(space::horizontal()).push(pill);
+        }
+
+        button(row_inner)
+            .width(Length::Fill)
+            .padding([5, 8])
+            .style(move |_, _| button::Style {
+                background: Some(Background::Color(if selected {
+                    rgba(p.selection)
+                } else {
+                    Color::TRANSPARENT
+                })),
+                text_color: rgba(p.ink),
+                border: Border {
+                    radius: 4.0.into(),
+                    ..Border::default()
+                },
+                ..button::Style::default()
+            })
+            .on_press(Message::AcceptAutocompleteIndex(item_idx))
             .into()
     }
 
