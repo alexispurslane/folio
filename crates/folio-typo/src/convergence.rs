@@ -9,7 +9,7 @@ use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use folio_core::{BlockData, DocumentSnapshot, project_block_data, resolve_citation_label};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -44,9 +44,10 @@ pub struct ConvergenceJob {
 
 /// Handle to the background height convergence worker thread.
 pub struct HeightConvergenceWorker {
-    job_tx: Sender<ConvergenceJob>,
+    job_tx: Sender<(u64, ConvergenceJob)>,
     result_rx: Receiver<MeasuredBlockHeight>,
-    active: Arc<AtomicBool>,
+    submitted_seq: AtomicU64,
+    completed_seq: Arc<AtomicU64>,
     _handle: Option<JoinHandle<()>>,
 }
 
@@ -78,34 +79,36 @@ impl HeightConvergenceWorker {
         S: Eq + Copy + Send + Sync + 'static,
         F: Send + Sync + 'static,
     {
-        let (job_tx, job_rx) = unbounded::<ConvergenceJob>();
+        let (job_tx, job_rx) = unbounded::<(u64, ConvergenceJob)>();
         let (result_tx, result_rx) = bounded::<MeasuredBlockHeight>(4096);
-        let active = Arc::new(AtomicBool::new(false));
-        let active_bg = Arc::clone(&active);
+        let completed_seq = Arc::new(AtomicU64::new(0));
+        let completed_bg = Arc::clone(&completed_seq);
 
         let handle = thread::Builder::new()
             .name("folio-height-convergence".into())
             .spawn(move || {
                 let mut engine = ParagraphLayoutEngine::new(fonts);
 
-                while let Ok(mut job) = job_rx.recv() {
-                    active_bg.store(true, Ordering::Release);
+                while let Ok((mut seq, mut job)) = job_rx.recv() {
                     // Drain to the newest queued job so stale edits are skipped immediately,
                     // preserving `AllBlocks` if any coalesced job requested a full re-layout.
                     let mut scope = job.scope;
-                    while let Ok(newer) = job_rx.try_recv() {
+                    while let Ok((newer_seq, newer)) = job_rx.try_recv() {
                         if newer.scope == ConvergenceScope::AllBlocks {
                             scope = ConvergenceScope::AllBlocks;
                         }
+                        seq = newer_seq;
                         job = newer;
                     }
                     job.scope = scope;
 
                     let total_blocks = job.snapshot.block_count();
                     let mut next_idx = 0usize;
+                    let mut aborted = false;
                     loop {
                         // Abort early if a newer job arrived while shaping off-screen blocks.
                         if !job_rx.is_empty() {
+                            aborted = true;
                             break;
                         }
                         let block_idx = match job.scope {
@@ -163,31 +166,30 @@ impl HeightConvergenceWorker {
                             height_px,
                         };
                         if result_tx.send(msg).is_err() {
-                            active_bg.store(false, Ordering::Release);
                             return;
                         }
                         next_idx = block_idx + 1;
                     }
-                    if job_rx.is_empty() {
-                        active_bg.store(false, Ordering::Release);
+                    if !aborted {
+                        completed_bg.store(seq, Ordering::Release);
                     }
                 }
-                active_bg.store(false, Ordering::Release);
             })
             .expect("failed to spawn height convergence worker");
 
         Self {
             job_tx,
             result_rx,
-            active,
+            submitted_seq: AtomicU64::new(0),
+            completed_seq,
             _handle: Some(handle),
         }
     }
 
     /// Submits a full `ConvergenceJob` with citation labels and scan scope, superseding older queued jobs.
     pub fn submit_job(&self, job: ConvergenceJob) {
-        self.active.store(true, Ordering::Release);
-        let _ = self.job_tx.send(job);
+        let seq = self.submitted_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let _ = self.job_tx.send((seq, job));
     }
 
     /// Submits a snapshot with default empty citation labels and `OnlyUnmeasured` scope.
@@ -201,10 +203,11 @@ impl HeightConvergenceWorker {
         });
     }
 
-    /// Returns `true` while the background worker is still measuring off-screen blocks or
-    /// has buffered results waiting to be drained, allowing the UI to turn off polling when idle.
+    /// Returns `true` while any submitted convergence job has not yet completed or buffered
+    /// results are waiting to be drained, allowing the UI to turn off polling when idle.
     pub fn has_pending_work(&self) -> bool {
-        self.active.load(Ordering::Acquire) || !self.result_rx.is_empty()
+        self.completed_seq.load(Ordering::Acquire) < self.submitted_seq.load(Ordering::Acquire)
+            || !self.result_rx.is_empty()
     }
 
     /// Non-blocking drain of all ready background height measurements.

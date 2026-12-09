@@ -263,3 +263,40 @@ fn block_menu_mutations_resubmit_spellcheck_without_stale_block_indices() {
         app.recompute_active_spell_issues()
     );
 }
+
+#[test]
+fn rapid_document_switches_never_report_spell_worker_idle_with_stale_issues() {
+    let tmp = TempDir::new().expect("tempdir");
+    let dirty_doc = tmp.path().join("alpha.md");
+    let clean_doc = tmp.path().join("beta.md");
+    fs::write(
+        &dirty_doc,
+        "# Alpha\n\nHeidegger studies philosohy and epistmology.",
+    )
+    .expect("write alpha");
+    fs::write(&clean_doc, "# Beta\n\nClean prose without typos.").expect("write beta");
+
+    let mut app = boot_test_app(
+        tmp.path().join("settings.json"),
+        vec![dirty_doc, clean_doc],
+    );
+    if shared_spell_dict().is_empty() {
+        return;
+    }
+
+    let pane = app.workspace.focused_pane;
+    // Rapidly alternate tabs 60 times; once has_pending_work() returns false, the published
+    // SharedSpellCache outputs must always match the newest active document (zero TOCTOU race).
+    for i in 0..60 {
+        let tab_idx = i % 2;
+        let _ = app.update(Message::SelectTab(pane, tab_idx));
+        app.flush_background_workers_sync();
+        let snap = app.inspect_ui_state();
+        let expected_count = if tab_idx == 0 { 2 } else { 0 };
+        assert_eq!(
+            snap.spell_issue_count, expected_count,
+            "iteration {i}: SpellWorker reported idle before publishing tab {tab_idx}"
+        );
+        assert_eq!(snap.spell_issues, app.recompute_active_spell_issues());
+    }
+}

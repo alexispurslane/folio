@@ -10,7 +10,7 @@ use crossbeam_channel::{Sender, unbounded};
 use folio_core::{BlockData, DocumentSnapshot};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
@@ -139,33 +139,32 @@ pub struct SpellJob {
 
 /// Dedicated background spellcheck worker thread (`folio-spellcheck`).
 pub struct SpellWorker {
-    job_tx: Sender<SpellJob>,
-    active: Arc<AtomicBool>,
+    job_tx: Sender<(u64, SpellJob)>,
+    submitted_seq: AtomicU64,
+    completed_seq: Arc<AtomicU64>,
     _handle: Option<JoinHandle<()>>,
 }
 
 impl SpellWorker {
     /// Spawns the background spellcheck worker sharing `dict` and `cache`.
     pub fn spawn(dict: Arc<SpellDictionary>, cache: Arc<SharedSpellCache>) -> Self {
-        let (job_tx, job_rx) = unbounded::<SpellJob>();
-        let active = Arc::new(AtomicBool::new(false));
-        let active_bg = Arc::clone(&active);
+        let (job_tx, job_rx) = unbounded::<(u64, SpellJob)>();
+        let completed_seq = Arc::new(AtomicU64::new(0));
+        let completed_bg = Arc::clone(&completed_seq);
 
         let handle = thread::Builder::new()
             .name("folio-spellcheck".into())
             .spawn(move || {
-                while let Ok(mut job) = job_rx.recv() {
-                    active_bg.store(true, Ordering::Release);
+                while let Ok((mut seq, mut job)) = job_rx.recv() {
                     // Coalesce queued jobs so rapid typing only checks the newest snapshot.
-                    while let Ok(newer) = job_rx.try_recv() {
-                        job = newer;
+                    while let Ok((newer_seq, newer_job)) = job_rx.try_recv() {
+                        seq = newer_seq;
+                        job = newer_job;
                     }
 
                     if !job.enabled || dict.is_empty() {
                         cache.clear_outputs();
-                        if job_rx.is_empty() {
-                            active_bg.store(false, Ordering::Release);
-                        }
+                        completed_bg.store(seq, Ordering::Release);
                         continue;
                     }
 
@@ -247,32 +246,29 @@ impl SpellWorker {
                             .store(Arc::new(DocumentMinimap { blocks: mini_blocks }));
                         cache.ngrams.store(Arc::new(ngrams));
                         cache.revision.fetch_add(1, Ordering::Release);
-                    }
-
-                    if job_rx.is_empty() {
-                        active_bg.store(false, Ordering::Release);
+                        completed_bg.store(seq, Ordering::Release);
                     }
                 }
-                active_bg.store(false, Ordering::Release);
             })
             .expect("failed to spawn spellcheck worker");
 
         Self {
             job_tx,
-            active,
+            submitted_seq: AtomicU64::new(0),
+            completed_seq,
             _handle: Some(handle),
         }
     }
 
     /// Submits a new snapshot job, superseding any queued older jobs.
     pub fn submit(&self, job: SpellJob) {
-        self.active.store(true, Ordering::Release);
-        let _ = self.job_tx.send(job);
+        let seq = self.submitted_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let _ = self.job_tx.send((seq, job));
     }
 
-    /// Returns `true` while the worker is processing a queued snapshot.
+    /// Returns `true` while any submitted snapshot has not yet published its outputs.
     pub fn has_pending_work(&self) -> bool {
-        self.active.load(Ordering::Acquire)
+        self.completed_seq.load(Ordering::Acquire) < self.submitted_seq.load(Ordering::Acquire)
     }
 }
 
