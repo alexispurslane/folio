@@ -230,3 +230,67 @@ fn selection_and_search_overlays_render_live_without_corrupting_static_full_cach
     assert_eq!(f_restored.quads.len(), f_plain.quads.len());
     cache.check_invariants();
 }
+
+#[test]
+fn shared_block_cache_never_collides_across_separate_open_documents() {
+    let mut doc_a = DocumentBuffer::from_markdown("# Alpha\n\nShort alpha body.");
+    let mut doc_b = DocumentBuffer::from_markdown(
+        "# Beta Document Title\n\nMuch longer beta paragraph with many extra glyphs so cached quads must differ completely.",
+    );
+
+    assert_ne!(
+        doc_a.block(0).generation,
+        doc_b.block(0).generation,
+        "distinct DocumentBuffer instances must allocate globally unique block generations"
+    );
+    assert_ne!(
+        doc_a.block(1).generation,
+        doc_b.block(1).generation,
+        "distinct DocumentBuffer instances must allocate globally unique block generations"
+    );
+
+    let mut session = EditorSession::new();
+    session.cursor = DocPos::new(0, 0);
+    let mut layout = ParagraphLayoutEngine::new(FontLibrary::load_default());
+    let mut atlas = GlyphAtlas::new(2048, 2048);
+    let shared_cache = UiBlockCache::new();
+    let params = base_params(0.0, 0);
+
+    let frame_a = build_document_frame(
+        &mut doc_a,
+        &session,
+        &mut layout,
+        None,
+        &mut atlas,
+        &shared_cache,
+        &params,
+        |_| None,
+    );
+    let frame_b = build_document_frame(
+        &mut doc_b,
+        &session,
+        &mut layout,
+        None,
+        &mut atlas,
+        &shared_cache,
+        &params,
+        |_| None,
+    );
+
+    // Re-rendering doc_a through the same shared cache must match its original glyph count,
+    // never serving doc_b's longer body paragraph.
+    let frame_a_again = build_document_frame(
+        &mut doc_a,
+        &session,
+        &mut layout,
+        None,
+        &mut atlas,
+        &shared_cache,
+        &params,
+        |_| None,
+    );
+
+    assert_ne!(frame_a.glyph_count, frame_b.glyph_count);
+    assert_eq!(frame_a.glyph_count, frame_a_again.glyph_count);
+    shared_cache.check_invariants();
+}

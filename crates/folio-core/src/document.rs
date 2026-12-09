@@ -20,6 +20,17 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Process-wide monotonic block generation counter so distinct `DocumentBuffer` instances
+/// never collide inside shared shaping (`SharedBlockCache`) or spellcheck (`SharedSpellCache`)
+/// caches when multiple documents are open across tabs or split panes.
+static NEXT_GLOBAL_BLOCK_GEN: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn alloc_block_generation() -> u64 {
+    NEXT_GLOBAL_BLOCK_GEN.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Default logical line height (pixels) used to estimate unshaped paragraph heights.
 const ESTIMATED_LINE_HEIGHT_PX: f32 = 29.0;
@@ -835,7 +846,6 @@ pub struct DocumentBuffer {
     tree: BlockSumTree,
     version: u64,
     next_id: u64,
-    next_generation: u64,
     undo_log: Vec<UndoRecord>,
     undo_cursor: Option<usize>,
     redo_indices: Vec<usize>,
@@ -851,7 +861,6 @@ impl DocumentBuffer {
         };
 
         let mut next_id = 1u64;
-        let mut next_generation = 1u64;
         let mut nodes = Vec::with_capacity(list.len());
 
         for data in list {
@@ -864,17 +873,15 @@ impl DocumentBuffer {
                 word_count,
                 citations,
                 height_state: HeightState::Estimated(est),
-                generation: next_generation,
+                generation: alloc_block_generation(),
             }));
             next_id += 1;
-            next_generation += 1;
         }
 
         Self {
             tree: BlockSumTree::from_blocks(nodes),
             version: 1,
             next_id,
-            next_generation,
             undo_log: Vec::new(),
             undo_cursor: None,
             redo_indices: Vec::new(),
@@ -890,7 +897,6 @@ impl DocumentBuffer {
     pub fn from_folio_json(json_str: &str) -> Result<Self, serde_json::Error> {
         let parsed: FolioDocumentFile = serde_json::from_str(json_str)?;
         let mut next_id = 1u64;
-        let mut next_generation = 1u64;
         let mut nodes = Vec::with_capacity(parsed.blocks.len().max(1));
         let mut used_ids = HashSet::new();
 
@@ -922,16 +928,14 @@ impl DocumentBuffer {
                 word_count,
                 citations,
                 height_state: HeightState::Estimated(est),
-                generation: next_generation,
+                generation: alloc_block_generation(),
             }));
-            next_generation += 1;
         }
 
         Ok(Self {
             tree: BlockSumTree::from_blocks(nodes),
             version: 1,
             next_id,
-            next_generation,
             undo_log: Vec::new(),
             undo_cursor: None,
             redo_indices: Vec::new(),
@@ -1111,8 +1115,7 @@ impl DocumentBuffer {
             }
         );
         if needs_commit {
-            let next_gen = self.next_generation;
-            self.next_generation += 1;
+            let next_gen = alloc_block_generation();
             self.tree.update_at(block_idx, |b| {
                 b.data.commit_transient_edit();
                 b.word_count = b.data.count_words();
@@ -2132,8 +2135,7 @@ impl DocumentBuffer {
         byte_range: Range<usize>,
         replacement: &str,
     ) -> String {
-        let next_gen = self.next_generation;
-        self.next_generation += 1;
+        let next_gen = alloc_block_generation();
         let removed = self
             .tree
             .update_at(block_idx, |b| {
@@ -2171,8 +2173,7 @@ impl DocumentBuffer {
             let est = data.estimate_height_px();
             let id = self.next_id;
             self.next_id += 1;
-            let generation = self.next_generation;
-            self.next_generation += 1;
+            let generation = alloc_block_generation();
             new_nodes.push(Arc::new(Block {
                 id,
                 data: data.clone(),
@@ -2190,8 +2191,7 @@ impl DocumentBuffer {
             let est = data.estimate_height_px();
             let id = self.next_id;
             self.next_id += 1;
-            let generation = self.next_generation;
-            self.next_generation += 1;
+            let generation = alloc_block_generation();
             self.tree.insert(
                 0,
                 Arc::new(Block {
