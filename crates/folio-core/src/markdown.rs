@@ -771,8 +771,25 @@ pub fn detect_active_citation_trigger(
         return None;
     }
     let query = &before[open + 2..];
-    // Closing `]`, backtick, newline, or runaway length means this is not an active citation query.
-    if query.contains(']') || query.contains('`') || query.contains('\n') || query.len() > 80 {
+    // Closing `]`, backtick, or newline means this is not an active citation query.
+    if query.contains(']') || query.contains('`') || query.contains('\n') {
+        return None;
+    }
+    // Allow long pasted or typed URLs/DOIs (no whitespace, up to 2048 bytes) while capping
+    // free-form prose queries at 80 bytes so an unclosed `[@` does not run away across a block.
+    let max_len = if !query.chars().any(char::is_whitespace)
+        && (query.contains("://")
+            || query.contains('/')
+            || query.starts_with("www.")
+            || query.starts_with("doi:")
+            || query.starts_with("DOI:")
+            || query.starts_with("10."))
+    {
+        2048
+    } else {
+        80
+    };
+    if query.len() > max_len {
         return None;
     }
     let mut replace_end = cursor;

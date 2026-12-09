@@ -1,9 +1,165 @@
 //! On-first-cite scholarly and web metadata enrichment (DOI / Crossref / DataCite CSL-JSON
 //! plus HTML Highwire `citation_*`, OpenGraph, and Dublin Core).
 
+use crate::filter::normalize_domain;
 use crate::model::{CitationKind, CiteError, MetadataUpdate};
 use serde_json::Value;
 use std::time::Duration;
+
+/// Parsed web URL or DOI typed or pasted manually after `[@` in the editor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManualCitationLink {
+    pub url: String,
+    pub domain: String,
+    pub doi: Option<String>,
+    pub fallback_title: String,
+}
+
+const COMMON_BARE_TLDS: &[&str] = &[
+    "ac", "ai", "app", "art", "au", "be", "br", "ca", "ch", "cn", "co", "com", "de", "dev", "edu",
+    "es", "eu", "fr", "gg", "gov", "in", "info", "int", "io", "it", "jp", "kr", "ly", "me", "mil",
+    "net", "news", "nl", "no", "nz", "org", "pl", "press", "pub", "rs", "science", "se", "sh",
+    "to", "tv", "uk", "wiki", "xyz",
+];
+
+/// Parses a manually typed or pasted web link (`https://...`, `http://...`, `www....`,
+/// `domain.tld/path`, bare known-TLD domain, `doi:10.xxxx/...`, or bare `10.xxxx/...`) into a
+/// normalized `ManualCitationLink`. Returns `None` for plain search text or unsafe schemes.
+pub fn parse_manual_citation_url(raw: &str) -> Option<ManualCitationLink> {
+    let trimmed = raw
+        .trim()
+        .trim_start_matches('<')
+        .trim_end_matches('>')
+        .trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+
+    // 1. Explicit `doi:` URN or bare `10.xxxx/...` DOI.
+    let doi_candidate = trimmed
+        .strip_prefix("doi:")
+        .or_else(|| trimmed.strip_prefix("DOI:"))
+        .unwrap_or(trimmed);
+    if doi_candidate.starts_with("10.")
+        && !doi_candidate.contains("://")
+        && let Some(doi) = sanitize_doi(doi_candidate)
+    {
+        let url = format!("https://doi.org/{doi}");
+        return Some(ManualCitationLink {
+            url,
+            domain: "doi.org".to_owned(),
+            fallback_title: format!("DOI {doi}"),
+            doi: Some(doi),
+        });
+    }
+
+    // 2. Reject explicit non-HTTP(S) schemes (such as `javascript:`, `file:`, `mailto:`).
+    let normalized_input = if let Some(scheme_end) = trimmed.find(':') {
+        let before_colon = &trimmed[..scheme_end];
+        let after_colon = &trimmed[scheme_end + 1..];
+        if after_colon.starts_with("//") {
+            if !before_colon.eq_ignore_ascii_case("http")
+                && !before_colon.eq_ignore_ascii_case("https")
+            {
+                return None;
+            }
+            trimmed.to_owned()
+        } else if before_colon.chars().all(|c| c.is_ascii_alphabetic())
+            && !before_colon.contains('.')
+            && !after_colon.chars().next().is_some_and(|c| c.is_ascii_digit())
+        {
+            // Explicit non-HTTP scheme like `javascript:alert(1)` or `mailto:a@b`.
+            return None;
+        } else {
+            format!("https://{trimmed}")
+        }
+    } else {
+        // Scheme-less input: require a plausible web host with a dot and valid TLD.
+        let host_part = trimmed.split('/').next().unwrap_or("");
+        let has_path = trimmed.contains('/');
+        let has_www = host_part.to_ascii_lowercase().starts_with("www.");
+        let labels: Vec<&str> = host_part.split('.').collect();
+        if labels.len() < 2 || labels.iter().any(|l| l.is_empty()) {
+            return None;
+        }
+        let tld = labels.last()?.to_ascii_lowercase();
+        let tld_alpha = tld.len() >= 2 && tld.len() <= 12 && tld.chars().all(|c| c.is_ascii_alphabetic());
+        if !tld_alpha {
+            return None;
+        }
+        if !has_www && !has_path && !COMMON_BARE_TLDS.contains(&tld.as_str()) {
+            return None;
+        }
+        format!("https://{trimmed}")
+    };
+
+    let parsed = url::Url::parse(&normalized_input).ok()?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    if !host.contains('.') || host.starts_with('.') || host.ends_with('.') {
+        return None;
+    }
+    let domain = normalize_domain(parsed.as_str());
+    if domain.is_empty() || !domain.contains('.') {
+        return None;
+    }
+
+    // Preserve exact user URL string (trimmed of `<>`, with `https://` added only when omitted)
+    // rather than adding a synthetic trailing `/` on bare domain URLs.
+    let final_url = if trimmed.contains("://") {
+        trimmed.to_owned()
+    } else {
+        normalized_input
+    };
+    let doi = extract_doi_from_url(&final_url);
+    let fallback_title = derive_fallback_title_from_url(&parsed, &domain, doi.as_deref());
+
+    Some(ManualCitationLink {
+        url: final_url,
+        domain,
+        doi,
+        fallback_title,
+    })
+}
+
+fn derive_fallback_title_from_url(parsed: &url::Url, domain: &str, doi: Option<&str>) -> String {
+    let slug = parsed
+        .path_segments()
+        .and_then(|segs| {
+            segs.filter(|s| !s.is_empty())
+                .rfind(|s| s.chars().any(|c| c.is_ascii_alphabetic()))
+        })
+        .map(percent_decode);
+
+    if let Some(raw_seg) = slug {
+        let stem = raw_seg
+            .trim_end_matches(".html")
+            .trim_end_matches(".htm")
+            .trim_end_matches(".pdf")
+            .trim_end_matches(".php");
+        let words: Vec<&str> = stem
+            .split(['-', '_', '+'])
+            .filter(|w| !w.is_empty())
+            .collect();
+        let has_readable_word = words
+            .iter()
+            .any(|w| w.len() >= 3 && w.chars().all(|c| c.is_ascii_alphabetic()));
+        if words.len() >= 2 && has_readable_word {
+            let joined = words.join(" ");
+            let mut chars = joined.chars();
+            if let Some(first) = chars.next() {
+                return format!("{}{}", first.to_ascii_uppercase(), chars.as_str());
+            }
+        }
+    }
+
+    if let Some(d) = doi {
+        return format!("DOI {d}");
+    }
+    domain.to_owned()
+}
 
 /// Extracts a normalized DOI (`10.xxxx/...`) from a DOI string, `doi.org` link, publisher URL
 /// (such as `dl.acm.org/doi/...`, `link.springer.com/article/...`, Wiley, IEEE, Taylor & Francis),

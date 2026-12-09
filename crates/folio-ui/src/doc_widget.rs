@@ -1456,12 +1456,23 @@ impl<Message> DocumentWidget<Message> {
                     let cur = doc.clamp_pos(tab.session.cursor);
                     if !matches!(doc.block(cur.block).data, BlockData::BibliographyEntry { .. }) {
                         // Sync external OS clipboard changes into the top of the kill ring (Emacs
-                        // `interprogram-paste-function` semantics) before yanking.
-                        if let Some(clip) = clipboard.read(iced::advanced::clipboard::Kind::Standard)
-                            && !clip.is_empty()
-                            && tab.session.kill_ring.current() != Some(clip.as_str())
+                        // `interprogram-paste-function` semantics) before yanking. When pasting a
+                        // single-line link into active `[@` citation autocomplete, strip trailing
+                        // newlines/spaces so the trigger does not split across blocks.
+                        if let Some(raw_clip) =
+                            clipboard.read(iced::advanced::clipboard::Kind::Standard)
+                            && !raw_clip.is_empty()
                         {
-                            tab.session.kill_ring.push(clip, false, false);
+                            let clip = if self.autocomplete_open && !raw_clip.trim().contains('\n') {
+                                raw_clip.trim().to_owned()
+                            } else {
+                                raw_clip
+                            };
+                            if !clip.is_empty()
+                                && tab.session.kill_ring.current() != Some(clip.as_str())
+                            {
+                                tab.session.kill_ring.push(clip, false, false);
+                            }
                         }
                         let _ = tab.session.execute(&mut doc, EditorCommand::Yank);
                     }

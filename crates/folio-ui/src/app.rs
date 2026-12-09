@@ -18,11 +18,11 @@ use crossbeam_channel::{Sender, unbounded};
 use folio_cite::{
     BibliographyPlacement, BookmarkCitation, CitationKind, CitationSearchIndex, CitationStore,
     CitationStyle, CloudSyncBatch, FirefoxSyncCredentials, FirefoxSyncWatcher,
-    FormattedDocumentCitations, LibraryFilter, MetadataUpdate, PendingFxAuth, SearchHit,
-    SyncEndpoints, discover_firefox_profiles, exchange_code_for_credentials, export_bibtex,
-    export_csl_json, export_hayagriva_yaml, export_html, export_markdown, fetch_citation_metadata,
-    fetch_domain_favicon, format_document_citations, normalize_domain, revoke_refresh_token,
-    sync_cloud_collections,
+    FormattedDocumentCitations, LibraryFilter, ManualCitationLink, MetadataUpdate, PendingFxAuth,
+    SearchHit, SyncEndpoints, discover_firefox_profiles, exchange_code_for_credentials,
+    export_bibtex, export_csl_json, export_hayagriva_yaml, export_html, export_markdown,
+    fetch_citation_metadata, fetch_domain_favicon, format_document_citations, normalize_domain,
+    parse_manual_citation_url, revoke_refresh_token, sync_cloud_collections,
 };
 use folio_core::{
     BlockData, BlockType, CitationOccurrence, CitationTrigger, CommandEffect, DocPos,
@@ -61,6 +61,7 @@ type FaviconQueue = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
 /// typing, block creation, citation editing, and scrolling never lock SQLite on the UI thread.
 enum StoreWriteOp {
     AddWords(u64),
+    InsertManualCitation(Box<BookmarkCitation>),
     RecordDocUsages {
         doc_tag: String,
         keys: Vec<String>,
@@ -85,12 +86,14 @@ fn spawn_store_writer(
         .spawn(move || {
             while let Ok(first) = rx.recv() {
                 let mut words_batch = 0u64;
+                let mut manual_citations: Vec<Box<BookmarkCitation>> = Vec::new();
                 let mut usage_batches: HashMap<String, Vec<String>> = HashMap::new();
                 let mut meta_updates: Vec<(String, Box<MetadataUpdate>)> = Vec::new();
                 let mut favicons: Vec<(String, Vec<u8>)> = Vec::new();
 
                 let mut enqueue = |op: StoreWriteOp| match op {
                     StoreWriteOp::AddWords(d) => words_batch = words_batch.saturating_add(d),
+                    StoreWriteOp::InsertManualCitation(rec) => manual_citations.push(rec),
                     StoreWriteOp::RecordDocUsages { doc_tag, keys } => {
                         usage_batches.insert(doc_tag, keys);
                     }
@@ -109,6 +112,11 @@ fn spawn_store_writer(
                 if let Ok(mut guard) = store.lock() {
                     if words_batch > 0 {
                         let _ = guard.add_words_typed_today(words_batch);
+                    }
+                    // Persist newly added manual citations first so metadata patches and
+                    // document usage backlinks in the same batch always find the inserted row.
+                    for rec in manual_citations {
+                        let _ = guard.upsert_manual_citation(&rec);
                     }
                     if !favicons.is_empty() {
                         let _ = guard.upsert_domain_favicons(&favicons);
@@ -184,14 +192,34 @@ struct DraggedTab {
     title: String,
 }
 
+/// One-step manual URL/DOI option surfaced at index 0 inside `[@` autocomplete when the user
+/// pastes or types a link not yet in the citation database.
+#[derive(Debug, Clone)]
+struct ManualAutocompleteEntry {
+    link: ManualCitationLink,
+    preview_cite_key: String,
+}
+
 /// Active `[@` fuzzy citation autocomplete popup state.
 #[derive(Debug, Clone)]
 struct AutocompleteState {
     pane_id: PaneId,
     trigger: CitationTrigger,
     caret_rect: Rect,
+    manual_link: Option<ManualAutocompleteEntry>,
     hits: Vec<SearchHit>,
+    exact_url_match: bool,
     selected: usize,
+}
+
+impl AutocompleteState {
+    fn manual_offset(&self) -> usize {
+        usize::from(self.manual_link.is_some())
+    }
+
+    fn total_items(&self) -> usize {
+        self.manual_offset() + self.hits.len()
+    }
 }
 
 /// Active floating Emacs kill-ring fuzzy picker (`C-c y` or `M-y` outside yank chain).
@@ -1576,6 +1604,13 @@ impl FolioApp {
                     && let Some(tab_arc) = self.tab_models.get(&tab_entry.tab_id).cloned()
                 {
                     let mut pasted = false;
+                    let mut trigger_out = None;
+                    let mut caret_rect = Rect {
+                        x: 120.0,
+                        y: 120.0,
+                        width: 2.0,
+                        height: 24.0,
+                    };
                     if let Ok(mut tab) = tab_arc.lock() {
                         let doc_arc = Arc::clone(&tab.doc);
                         if let Ok(mut doc) = doc_arc.lock() {
@@ -1591,11 +1626,29 @@ impl FolioApp {
                                 tab.scroll_caret_into_view(&doc);
                                 pasted = true;
                             }
+                            if pasted {
+                                let pos = doc.clamp_pos(tab.session.cursor);
+                                if doc.block(pos.block).data.supports_inline_markdown() {
+                                    let text = doc.block_text(pos.block);
+                                    if let Some(mut trig) =
+                                        folio_core::detect_active_citation_trigger(&text, pos.offset)
+                                    {
+                                        trig.block_idx = pos.block;
+                                        trigger_out = Some(trig);
+                                    }
+                                }
+                                caret_rect = tab.last_caret_rect;
+                            }
                         }
                     }
                     if pasted {
                         self.mark_document_dirty(tab_entry.doc_id);
-                        return self.refresh_document_citations(tab_entry.doc_id, false);
+                        let cite_task = self.refresh_document_citations(tab_entry.doc_id, false);
+                        if let Some(trig) = trigger_out {
+                            let fav_task = self.open_or_update_autocomplete(pane, trig, caret_rect);
+                            return Task::batch([cite_task, fav_task]);
+                        }
+                        return cite_task;
                     }
                 }
                 Task::none()
@@ -1636,16 +1689,7 @@ impl FolioApp {
                     }
                     self.mark_document_dirty(tab_entry.doc_id);
                     if let Some(trig) = trigger_out {
-                        let hits = self.search_index.load().search(&trig.query, 6);
-                        let domains: Vec<String> = hits.iter().map(|h| h.domain.clone()).collect();
-                        self.autocomplete = Some(AutocompleteState {
-                            pane_id: pane,
-                            trigger: trig,
-                            caret_rect,
-                            hits,
-                            selected: 0,
-                        });
-                        return self.queue_missing_favicons(domains);
+                        return self.open_or_update_autocomplete(pane, trig, caret_rect);
                     }
                 }
                 Task::none()
@@ -2516,16 +2560,7 @@ impl FolioApp {
                 caret_rect,
             } => {
                 if let Some(trig) = trigger {
-                    let hits = self.search_index.load().search(&trig.query, 6);
-                    let domains: Vec<String> = hits.iter().map(|h| h.domain.clone()).collect();
-                    self.autocomplete = Some(AutocompleteState {
-                        pane_id: PaneId(pane_id),
-                        trigger: trig,
-                        caret_rect,
-                        hits,
-                        selected: 0,
-                    });
-                    return self.queue_missing_favicons(domains);
+                    return self.open_or_update_autocomplete(PaneId(pane_id), trig, caret_rect);
                 } else {
                     self.autocomplete = None;
                 }
@@ -2533,11 +2568,12 @@ impl FolioApp {
             }
 
             DocumentSignal::AutocompleteMove { delta, .. } => {
-                if let Some(ref mut ac) = self.autocomplete
-                    && !ac.hits.is_empty()
-                {
-                    let len = ac.hits.len() as isize;
-                    ac.selected = (ac.selected as isize + delta).rem_euclid(len) as usize;
+                if let Some(ref mut ac) = self.autocomplete {
+                    let total = ac.total_items();
+                    if total > 0 {
+                        let len = total as isize;
+                        ac.selected = (ac.selected as isize + delta).rem_euclid(len) as usize;
+                    }
                 }
                 Task::none()
             }
@@ -2648,14 +2684,95 @@ impl FolioApp {
         }
     }
 
-    fn accept_autocomplete(&mut self, hit_idx: usize) -> Task<Message> {
+    fn open_or_update_autocomplete(
+        &mut self,
+        pane_id: PaneId,
+        trigger: CitationTrigger,
+        caret_rect: Rect,
+    ) -> Task<Message> {
+        let snap = self.search_index.load();
+        let mut manual_link = None;
+        let mut exact_url_match = false;
+        let mut domains: Vec<String> = Vec::new();
+        let hits: Vec<SearchHit> = if let Some(parsed) = parse_manual_citation_url(&trigger.query) {
+            domains.push(parsed.domain.clone());
+            if let Some(exact_hit) = snap.hit_by_url(&parsed.url) {
+                exact_url_match = true;
+                let mut combined = Vec::with_capacity(6);
+                let exact_key = exact_hit.cite_key.clone();
+                combined.push(exact_hit);
+                for h in snap.search(&parsed.domain, 5) {
+                    if h.cite_key != exact_key && combined.len() < 5 {
+                        combined.push(h);
+                    }
+                }
+                combined
+            } else {
+                let preview = snap.build_manual_record(&parsed);
+                let related = snap.search(&parsed.domain, 4);
+                manual_link = Some(ManualAutocompleteEntry {
+                    link: parsed,
+                    preview_cite_key: preview.cite_key,
+                });
+                related
+            }
+        } else {
+            snap.search(&trigger.query, 6)
+        };
+
+        for h in &hits {
+            domains.push(h.domain.clone());
+        }
+        self.autocomplete = Some(AutocompleteState {
+            pane_id,
+            trigger,
+            caret_rect,
+            manual_link,
+            hits,
+            exact_url_match,
+            selected: 0,
+        });
+        self.queue_missing_favicons(domains)
+    }
+
+    fn accept_autocomplete(&mut self, item_idx: usize) -> Task<Message> {
         let Some(ac) = self.autocomplete.take() else {
             return Task::none();
         };
-        let Some(hit) = ac.hits.get(hit_idx) else {
-            return Task::none();
+
+        let mut added_domain: Option<String> = None;
+        let mut enrich_doi: Option<String> = None;
+        let mut force_enrich = false;
+
+        let cite_key = if let Some(ref manual) = ac.manual_link
+            && item_idx == 0
+        {
+            let snap = self.search_index.load();
+            if let Some(existing) = snap.get_by_url(&manual.link.url) {
+                existing.cite_key.clone()
+            } else {
+                let record = snap.build_manual_record(&manual.link);
+                let key = record.cite_key.clone();
+                enrich_doi = record.doi.clone();
+                added_domain = Some(manual.link.domain.clone());
+                force_enrich = true;
+
+                let updated_idx = snap.with_added_entry(record.clone());
+                self.search_index.store(Arc::new(updated_idx));
+                let _ = self
+                    .store_writer
+                    .send(StoreWriteOp::InsertManualCitation(Box::new(record)));
+                self.status_toast = format!("Added & cited @{key} (fetching metadata...)");
+                key
+            }
+        } else {
+            let hit_idx = item_idx.saturating_sub(ac.manual_offset());
+            let Some(hit) = ac.hits.get(hit_idx) else {
+                return Task::none();
+            };
+            hit.cite_key.clone()
         };
-        let cite_key = hit.cite_key.clone();
+
         let Some(tab_entry) = self.workspace.active_tab_of(ac.pane_id).cloned() else {
             return Task::none();
         };
@@ -2679,9 +2796,19 @@ impl FolioApp {
         }
 
         self.mark_document_dirty(tab_entry.doc_id);
-        let cite_task = self.refresh_document_citations(tab_entry.doc_id, true);
-        let enrich_task = self.maybe_enrich_on_first_cite(&cite_key);
-        Task::batch([cite_task, enrich_task])
+        let mut tasks = vec![self.refresh_document_citations(tab_entry.doc_id, true)];
+        if force_enrich {
+            tasks.push(self.spawn_enrichment(&cite_key, enrich_doi));
+        } else {
+            tasks.push(self.maybe_enrich_on_first_cite(&cite_key));
+        }
+        if let Some(domain) = added_domain {
+            tasks.push(self.queue_missing_favicons(vec![domain]));
+            if self.active_drawer == Some(RightDrawer::AllBookmarks) {
+                tasks.push(self.refresh_bookmarks_drawer_cache());
+            }
+        }
+        Task::batch(tasks)
     }
 
     fn insert_citation_at_active_cursor(&mut self, cite_key: &str) -> Task<Message> {
@@ -4454,14 +4581,21 @@ impl FolioApp {
             layers = layers.push(pin(card).x(cx).y(cy));
         }
 
-        // Anchor the floating `[@` citation autocomplete popup beside the caret in this pane.
+        // Anchor the floating `[@` citation autocomplete popup beside the caret in this pane,
+        // clamping against live pane dimensions so long pasted URLs never clip off-screen.
         if let Some(ref ac) = self.autocomplete
             && ac.pane_id == pane_id
         {
+            let (vp_w, vp_h) = active_tab_arc
+                .and_then(|arc| arc.lock().ok())
+                .map_or((1200.0, 800.0), |t| {
+                    (t.last_viewport_width, t.last_viewport_height)
+                });
             let popup = self.view_citation_autocomplete(ac);
-            let px = ac.caret_rect.x.clamp(24.0, 680.0);
-            let py = (ac.caret_rect.y + ac.caret_rect.height + 6.0).clamp(24.0, 560.0);
-            layers = layers.push(pin(popup).x(px).y(py));
+            let px = ac.caret_rect.x.clamp(16.0, (vp_w - 476.0).max(16.0));
+            let py = (ac.caret_rect.y + ac.caret_rect.height + 6.0)
+                .clamp(16.0, (vp_h - 340.0).max(16.0));
+            layers = layers.push(pin(opaque(popup)).x(px).y(py));
         }
 
         // Floating Insert Block Picker popover (opened from the hover `+` bar).
@@ -4907,14 +5041,23 @@ impl FolioApp {
 
     fn view_citation_autocomplete<'a>(&'a self, ac: &'a AutocompleteState) -> Element<'a, Message> {
         let p = self.theme.palette();
-        let query_preview = truncate(&ac.trigger.query, 30);
+        let query_preview = truncate(&ac.trigger.query, 32);
+        let (header_left, header_right) = if ac.manual_link.is_some() {
+            ("Add & cite link".to_owned(), "Enter / Tab to add")
+        } else if ac.exact_url_match {
+            ("Link already in library".to_owned(), "Enter / Tab to cite")
+        } else {
+            (
+                format!("Cite from library: [@{query_preview}"),
+                "Tab / Enter to insert",
+            )
+        };
+
         let mut list = column![
             row![
-                text(format!("Cite from history: [@{query_preview}"))
-                    .size(11.0)
-                    .color(rgba(p.muted_ink)),
+                text(header_left).size(11.0).color(rgba(p.muted_ink)),
                 space::horizontal(),
-                text("Tab to insert")
+                text(header_right)
                     .size(10.0)
                     .wrapping(text::Wrapping::None)
                     .color(rgba(p.muted_ink)),
@@ -4925,18 +5068,129 @@ impl FolioApp {
         ]
         .spacing(4);
 
-        if ac.hits.is_empty() {
+        if let Some(ref manual) = ac.manual_link {
+            let selected = ac.selected == 0;
+            let icon: Element<'_, Message> = if self.favicon_handles.contains_key(&manual.link.domain)
+            {
+                self.view_domain_icon(&manual.link.domain)
+            } else {
+                container(text("+").size(12.5).color(rgba(p.accent)))
+                    .width(Length::Fixed(18.0))
+                    .height(Length::Fixed(18.0))
+                    .center_x(Length::Fixed(18.0))
+                    .center_y(Length::Fixed(18.0))
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(rgba(p.selection))),
+                        border: Border {
+                            color: rgba(p.accent),
+                            width: 1.0,
+                            radius: 4.0.into(),
+                        },
+                        ..container::Style::default()
+                    })
+                    .into()
+            };
+
+            let detail_line = if let Some(ref doi) = manual.link.doi {
+                format!("DOI {} · Auto-fetches Crossref metadata", truncate(doi, 34))
+            } else {
+                format!(
+                    "{} · Auto-fetches metadata",
+                    truncate(&manual.link.url, 38)
+                )
+            };
+
+            let item_col = column![
+                text(truncate(&manual.link.fallback_title, 44))
+                    .size(12.5)
+                    .color(rgba(p.ink)),
+                text(format!(
+                    "@{} · {} · Saves to library",
+                    manual.preview_cite_key,
+                    truncate(&manual.link.domain, 24)
+                ))
+                .size(10.5)
+                .color(rgba(p.muted_ink)),
+                text(detail_line).size(10.0).color(rgba(p.accent)),
+            ]
+            .spacing(2);
+
+            let badge = container(
+                text("+ Add")
+                    .size(10.0)
+                    .wrapping(text::Wrapping::None)
+                    .color(rgba(p.accent)),
+            )
+            .padding([2, 6])
+            .style(move |_| container::Style {
+                background: Some(Background::Color(rgba(p.selection))),
+                border: Border {
+                    color: rgba(p.accent),
+                    width: 1.0,
+                    radius: 4.0.into(),
+                },
+                ..container::Style::default()
+            });
+
+            let row_inner = row![icon, item_col, space::horizontal(), badge]
+                .spacing(9)
+                .align_y(Alignment::Center);
+
+            let btn = button(row_inner)
+                .width(Length::Fill)
+                .padding([6, 8])
+                .style(move |_, _| button::Style {
+                    background: Some(Background::Color(if selected {
+                        rgba(p.selection)
+                    } else {
+                        Color::TRANSPARENT
+                    })),
+                    text_color: rgba(p.ink),
+                    border: Border {
+                        color: if selected {
+                            rgba(p.accent)
+                        } else {
+                            Color::TRANSPARENT
+                        },
+                        width: if selected { 1.0 } else { 0.0 },
+                        radius: 5.0.into(),
+                    },
+                    ..button::Style::default()
+                })
+                .on_press(Message::AcceptAutocompleteIndex(0));
+            list = list.push(btn);
+
+            if !ac.hits.is_empty() {
+                list = list.push(hairline_h(p.border));
+                list = list.push(
+                    text("Related in library")
+                        .size(10.0)
+                        .color(rgba(p.muted_ink)),
+                );
+            }
+        }
+
+        if ac.hits.is_empty() && ac.manual_link.is_none() {
             list = list.push(
-                text("No matching history or bookmarks")
-                    .size(12.0)
-                    .color(rgba(p.muted_ink)),
+                column![
+                    text("No matching history or bookmarks")
+                        .size(12.0)
+                        .color(rgba(p.muted_ink)),
+                    text("Paste or type any URL or DOI after [@ to add it to your library.")
+                        .size(10.5)
+                        .color(rgba(p.muted_ink)),
+                ]
+                .spacing(3)
+                .padding([4, 2]),
             );
         } else {
+            let offset = ac.manual_offset();
             for (idx, hit) in ac.hits.iter().enumerate() {
-                let selected = idx == ac.selected;
+                let item_idx = offset + idx;
+                let selected = item_idx == ac.selected;
                 let source_tag = if hit.is_bookmark { "★" } else { "History" };
                 let mut item_col = column![
-                    text(truncate(&hit.title, 56))
+                    text(truncate(&hit.title, 52))
                         .size(12.5)
                         .color(rgba(p.ink)),
                     text(format!(
@@ -4958,9 +5212,29 @@ impl FolioApp {
                     );
                 }
 
-                let row_inner = row![self.view_domain_icon(&hit.domain), item_col]
+                let mut row_inner = row![self.view_domain_icon(&hit.domain), item_col]
                     .spacing(9)
                     .align_y(Alignment::Center);
+
+                if ac.exact_url_match && idx == 0 {
+                    let existing_badge = container(
+                        text("In library")
+                            .size(10.0)
+                            .wrapping(text::Wrapping::None)
+                            .color(rgba(p.accent)),
+                    )
+                    .padding([2, 6])
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(rgba(p.selection))),
+                        border: Border {
+                            color: rgba(p.border),
+                            width: 1.0,
+                            radius: 4.0.into(),
+                        },
+                        ..container::Style::default()
+                    });
+                    row_inner = row_inner.push(space::horizontal()).push(existing_badge);
+                }
 
                 let btn = button(row_inner)
                     .width(Length::Fill)
@@ -4978,7 +5252,7 @@ impl FolioApp {
                         },
                         ..button::Style::default()
                     })
-                    .on_press(Message::AcceptAutocompleteIndex(idx));
+                    .on_press(Message::AcceptAutocompleteIndex(item_idx));
                 list = list.push(btn);
             }
         }

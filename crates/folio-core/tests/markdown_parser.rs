@@ -297,3 +297,25 @@ fn citation_trigger_ignores_inline_code_backticks_and_prose_after_backtick() {
     let trig = detect_active_citation_trigger(real, real.len()).expect("active trigger");
     assert_eq!(trig.query, "bring");
 }
+
+#[test]
+fn citation_trigger_accepts_long_urls_and_dois_while_rejecting_long_prose() {
+    let long_url = "https://link.springer.com/article/10.1007/s00236-020-00375-5?utm_source=research&section=microtypography#abstract";
+    assert!(long_url.len() > 80);
+    let line = format!("See [@{long_url}");
+    let trig = detect_active_citation_trigger(&line, line.len())
+        .expect("long URL after [@ must keep citation trigger active");
+    assert_eq!(trig.query, long_url);
+    assert_eq!(trig.replace_range, 4..line.len());
+
+    // Bare domain with path > 80 chars also stays active while typing or pasting.
+    let bare_long = "en.wikipedia.org/wiki/Knuth_Plass_line_breaking_algorithm_for_proportional_digital_typography";
+    let line_bare = format!("Compare [@{bare_long}");
+    let trig_bare = detect_active_citation_trigger(&line_bare, line_bare.len())
+        .expect("long scheme-less URL after [@ must stay active");
+    assert_eq!(trig_bare.query, bare_long);
+
+    // Runaway plain prose > 80 chars with spaces still terminates cleanly.
+    let runaway = "See [@this is a very long unclosed prose sentence that clearly is not a citation query or a link at all anywhere in the paragraph";
+    assert!(detect_active_citation_trigger(runaway, runaway.len()).is_none());
+}

@@ -15,8 +15,9 @@ pub mod sync_cloud;
 
 pub use csl::{FormattedBibEntry, FormattedDocumentCitations, format_document_citations};
 pub use enrich::{
-    extract_doi_from_url, fetch_citation_metadata, fetch_doi_metadata, fetch_url_metadata,
-    parse_crossref_json, parse_csl_json, parse_html_metadata,
+    ManualCitationLink, extract_doi_from_url, fetch_citation_metadata, fetch_doi_metadata,
+    fetch_url_metadata, parse_crossref_json, parse_csl_json, parse_html_metadata,
+    parse_manual_citation_url,
 };
 pub use export::{
     export_bibtex, export_csl_json, export_hayagriva_yaml, export_html, export_markdown,
@@ -38,7 +39,7 @@ pub use model::{
     LibraryFilter, MetadataUpdate, RawFirefoxBookmark, RawHistoryEntry, SourceKind, SyncStats,
 };
 pub use search::{CitationSearchIndex, SearchHit};
-pub use store::CitationStore;
+pub use store::{CitationStore, build_manual_citation_record};
 pub use sync_cloud::{
     CloudSyncBatch, DEFAULT_FXA_CLIENT_ID, DEFAULT_FXA_REDIRECT_URI, FULL_OAUTH_SCOPE,
     FirefoxSyncCredentials, KeyBundle, OLDSYNC_SCOPE, PendingFxAuth, ScopedSyncKey, SyncEndpoints,

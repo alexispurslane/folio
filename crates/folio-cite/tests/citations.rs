@@ -718,3 +718,92 @@ fn accessed_date_flows_into_inline_chicago_author_date_when_publication_date_is_
         Some("2021")
     );
 }
+
+#[test]
+fn parses_manual_citation_urls_bare_domains_and_dois_while_rejecting_plain_queries() {
+    let full = folio_cite::parse_manual_citation_url(
+        "https://blog.example.org/posts/digital-microtypography-notes",
+    )
+    .expect("full https URL");
+    assert_eq!(
+        full.url,
+        "https://blog.example.org/posts/digital-microtypography-notes"
+    );
+    assert_eq!(full.domain, "blog.example.org");
+    assert_eq!(full.doi, None);
+    assert_eq!(full.fallback_title, "Digital microtypography notes");
+
+    let arxiv = folio_cite::parse_manual_citation_url("arxiv.org/abs/2305.10403v2")
+        .expect("bare domain with path");
+    assert_eq!(arxiv.url, "https://arxiv.org/abs/2305.10403v2");
+    assert_eq!(arxiv.domain, "arxiv.org");
+    assert_eq!(arxiv.doi.as_deref(), Some("10.48550/arXiv.2305.10403"));
+
+    let www = folio_cite::parse_manual_citation_url("www.nature.com/articles/s41586-024-00001-1")
+        .expect("www URL");
+    assert_eq!(www.url, "https://www.nature.com/articles/s41586-024-00001-1");
+    assert_eq!(www.domain, "nature.com");
+
+    let bare_domain = folio_cite::parse_manual_citation_url("nature.com").expect("known TLD");
+    assert_eq!(bare_domain.url, "https://nature.com");
+    assert_eq!(bare_domain.fallback_title, "nature.com");
+
+    let bare_doi = folio_cite::parse_manual_citation_url("10.1145/3591285").expect("bare DOI");
+    assert_eq!(bare_doi.url, "https://doi.org/10.1145/3591285");
+    assert_eq!(bare_doi.doi.as_deref(), Some("10.1145/3591285"));
+
+    let prefixed_doi =
+        folio_cite::parse_manual_citation_url("doi:10.1145/3591285").expect("doi: prefix");
+    assert_eq!(prefixed_doi.url, "https://doi.org/10.1145/3591285");
+    assert_eq!(prefixed_doi.doi.as_deref(), Some("10.1145/3591285"));
+
+    // Reject plain search queries, incomplete schemes, non-TLD abbreviations, and unsafe schemes.
+    assert!(folio_cite::parse_manual_citation_url("").is_none());
+    assert!(folio_cite::parse_manual_citation_url("bringhurst").is_none());
+    assert!(folio_cite::parse_manual_citation_url("smith 2020").is_none());
+    assert!(folio_cite::parse_manual_citation_url("https://").is_none());
+    assert!(folio_cite::parse_manual_citation_url("dr.smith").is_none());
+    assert!(folio_cite::parse_manual_citation_url("javascript:alert(1)").is_none());
+    assert!(folio_cite::parse_manual_citation_url("file:///etc/passwd").is_none());
+}
+
+#[test]
+fn citation_store_and_search_index_upsert_manual_url_deduplicate_and_unignore() {
+    let mut store = CitationStore::open_in_memory().unwrap();
+    let link = folio_cite::parse_manual_citation_url("https://example.org/essays/page-rhythm")
+        .expect("valid URL");
+
+    let existing_keys = std::collections::HashSet::new();
+    let rec = folio_cite::build_manual_citation_record(&link, &existing_keys);
+    assert_eq!(rec.url, "https://example.org/essays/page-rhythm");
+    assert!(rec.is_bookmark);
+    assert_eq!(rec.folder, "Manual");
+    assert!(!rec.cite_key.is_empty());
+
+    // Insert into in-memory lock-free search index with O(1) URL lookup (trailing-slash tolerant).
+    let idx = CitationSearchIndex::build(vec![]).with_added_entry(rec.clone());
+    assert_eq!(
+        idx.get_by_key(&rec.cite_key).map(|c| c.url.as_str()),
+        Some("https://example.org/essays/page-rhythm")
+    );
+    assert_eq!(
+        idx.get_by_url("https://example.org/essays/page-rhythm/")
+            .map(|c| c.cite_key.as_str()),
+        Some(rec.cite_key.as_str())
+    );
+    assert!(!idx.search("page rhythm", 5).is_empty());
+
+    // Persist to SQLite, then re-upserting the same URL must return the existing row without duplicating.
+    let saved1 = store.upsert_manual_citation(&rec).unwrap();
+    assert_eq!(saved1.cite_key, rec.cite_key);
+    let saved2 = store.upsert_manual_citation(&rec).unwrap();
+    assert_eq!(saved2.cite_key, saved1.cite_key);
+    assert_eq!(store.list_all_with_usage().unwrap().len(), 1);
+
+    // If a URL was previously forgotten, explicitly re-adding it manually clears its ignore rule.
+    store.forget_url(&rec.url).unwrap();
+    assert_eq!(store.list_all_with_usage().unwrap().len(), 0);
+    let readded = store.upsert_manual_citation(&rec).unwrap();
+    assert_eq!(readded.url, rec.url);
+    assert_eq!(store.list_all_with_usage().unwrap().len(), 1);
+}

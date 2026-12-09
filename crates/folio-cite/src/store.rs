@@ -1,6 +1,7 @@
 //! Permanent append-only SQLite (WAL) archive for synced Firefox bookmarks, browser history,
 //! enriched citation metadata, ignored URL/domain rules, and document usage backlinks.
 
+use crate::enrich::ManualCitationLink;
 use crate::filter::{
     compute_frecency, domain_matches, normalize_domain, should_index_history_entry,
 };
@@ -267,6 +268,106 @@ impl CitationStore {
             skipped_ignored,
             total: total as usize,
         })
+    }
+
+    /// Inserts or reuses a manually added web citation from a pasted or typed URL after `[@`.
+    ///
+    /// Deduplicates on normalized URL (ignoring trailing slashes), preserves existing enriched
+    /// metadata if the URL is already stored, and removes any exact-URL ignore rule so an
+    /// explicit manual add always succeeds.
+    pub fn upsert_manual_citation(
+        &mut self,
+        record: &BookmarkCitation,
+    ) -> Result<BookmarkCitation, CiteError> {
+        let tx = self.conn.transaction()?;
+        let trimmed_url = record.url.trim();
+        let alt_url = if let Some(stripped) = trimmed_url.strip_suffix('/') {
+            stripped.to_owned()
+        } else {
+            format!("{trimmed_url}/")
+        };
+
+        tx.execute(
+            "DELETE FROM ignored_rules WHERE kind = 'url' AND (pattern = ?1 OR pattern = ?2)",
+            params![trimmed_url, alt_url],
+        )?;
+
+        let existing_key: Option<String> = tx
+            .query_row(
+                "SELECT cite_key FROM citations WHERE url = ?1 OR url = ?2 LIMIT 1",
+                params![trimmed_url, alt_url],
+                |r| r.get(0),
+            )
+            .optional()?;
+
+        if let Some(key) = existing_key {
+            tx.execute(
+                "UPDATE citations SET is_bookmark = 1 WHERE cite_key = ?1",
+                params![key],
+            )?;
+            tx.commit()?;
+            return self
+                .get_by_key(&key)?
+                .ok_or(CiteError::Sqlite(rusqlite::Error::QueryReturnedNoRows));
+        }
+
+        let mut existing_keys: HashSet<String> = HashSet::new();
+        {
+            let mut stmt = tx.prepare("SELECT cite_key FROM citations")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            for k in rows.flatten() {
+                existing_keys.insert(k);
+            }
+        }
+        let cite_key = if !record.cite_key.is_empty() && !existing_keys.contains(&record.cite_key) {
+            record.cite_key.clone()
+        } else {
+            generate_unique_cite_key(&record.title, trimmed_url, &existing_keys)
+        };
+
+        let tags_json = serde_json::to_string(&record.firefox_tags).unwrap_or_else(|_| "[]".into());
+        let authors_json = serde_json::to_string(&record.authors).unwrap_or_else(|_| "[]".into());
+        let accessed_at = if record.accessed_at.is_empty() {
+            Utc::now().format("%Y-%m-%d").to_string()
+        } else {
+            record.accessed_at.clone()
+        };
+        let now_secs = Utc::now().timestamp();
+        let frecency = record.frecency.max(500);
+
+        tx.execute(
+            "INSERT INTO citations
+             (cite_key, title, url, folder, firefox_tags_json, authors_json, date, publisher, doi,
+              accessed_at, enriched, is_bookmark, visit_count, last_visit_secs, frecency, source,
+              entry_type, container_title, volume, issue, pages)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12, ?13, ?14, 'bookmark',
+                     ?15, ?16, ?17, ?18, ?19)",
+            params![
+                cite_key,
+                record.title,
+                trimmed_url,
+                record.folder,
+                tags_json,
+                authors_json,
+                record.date,
+                record.publisher,
+                record.doi,
+                accessed_at,
+                if record.enriched { 1 } else { 0 },
+                i64::from(record.visit_count),
+                record.last_visit_secs.max(now_secs),
+                frecency,
+                record.entry_type.as_db_str(),
+                record.container_title,
+                record.volume,
+                record.issue,
+                record.pages,
+            ],
+        )?;
+        tx.commit()?;
+
+        self.get_by_key(&cite_key)?
+            .ok_or(CiteError::Sqlite(rusqlite::Error::QueryReturnedNoRows))
     }
 
     /// Appends filtered Firefox Sync / local browser history into the permanent SQLite archive.
@@ -806,7 +907,60 @@ fn row_to_citation(r: &rusqlite::Row<'_>) -> rusqlite::Result<BookmarkCitation> 
     })
 }
 
+/// Constructs a new `BookmarkCitation` ready for immediate in-memory indexing and async SQLite
+/// persistence from a manually pasted or typed `ManualCitationLink`.
+pub fn build_manual_citation_record(
+    link: &ManualCitationLink,
+    existing_keys: &HashSet<String>,
+) -> BookmarkCitation {
+    build_manual_citation_record_with(link, |k| existing_keys.contains(k))
+}
+
+pub(crate) fn build_manual_citation_record_with<F>(
+    link: &ManualCitationLink,
+    key_exists: F,
+) -> BookmarkCitation
+where
+    F: Fn(&str) -> bool,
+{
+    let cite_key = generate_unique_cite_key_with(&link.fallback_title, &link.url, key_exists);
+    let today = Utc::now().format("%Y-%m-%d").to_string();
+    let now_secs = Utc::now().timestamp();
+    BookmarkCitation {
+        id: 0,
+        cite_key,
+        title: link.fallback_title.clone(),
+        url: link.url.clone(),
+        folder: "Manual".to_owned(),
+        firefox_tags: Vec::new(),
+        authors: Vec::new(),
+        date: None,
+        publisher: None,
+        doi: link.doi.clone(),
+        entry_type: CitationKind::Webpage,
+        container_title: None,
+        volume: None,
+        issue: None,
+        pages: None,
+        accessed_at: today,
+        enriched: false,
+        used_in_docs: Vec::new(),
+        is_bookmark: true,
+        visit_count: 1,
+        last_visit_secs: now_secs,
+        frecency: 500,
+        source: SourceKind::Bookmark,
+    }
+}
+
 fn generate_unique_cite_key(title: &str, url: &str, existing: &HashSet<String>) -> String {
+    generate_unique_cite_key_with(title, url, |k| existing.contains(k))
+}
+
+fn generate_unique_cite_key_with<F>(title: &str, url: &str, key_exists: F) -> String
+where
+    F: Fn(&str) -> bool,
+{
     let host = extract_domain_slug(url);
     let words: Vec<String> = title
         .split(|c: char| !c.is_ascii_alphanumeric())
@@ -833,13 +987,13 @@ fn generate_unique_cite_key(title: &str, url: &str, existing: &HashSet<String>) 
         format!("{host}-{}", words.join("-"))
     };
 
-    if !existing.contains(&base) {
+    if !key_exists(&base) {
         return base;
     }
     let mut n = 2usize;
     loop {
         let candidate = format!("{base}-{n}");
-        if !existing.contains(&candidate) {
+        if !key_exists(&candidate) {
             return candidate;
         }
         n += 1;

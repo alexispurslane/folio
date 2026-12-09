@@ -1,7 +1,9 @@
 //! Lock-free `nucleo-matcher` fuzzy search index over synced Firefox bookmarks and archived
 //! browser history with bookmark, frecency, and cited-in-document ranking boosts.
 
+use crate::enrich::ManualCitationLink;
 use crate::model::{BookmarkCitation, LibraryFilter, MetadataUpdate, SourceKind};
+use crate::store::build_manual_citation_record_with;
 use chrono::Utc;
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
@@ -31,6 +33,8 @@ pub struct CitationSearchIndex {
     entries: Vec<BookmarkCitation>,
     /// O(1) lock-free lookup table mapping `cite_key -> index in entries`.
     by_key: HashMap<String, usize>,
+    /// O(1) lock-free lookup table mapping trailing-slash-normalized `url -> index in entries`.
+    by_url: HashMap<String, usize>,
     /// Pre-concatenated searchable haystacks (`title + url + authors + container + doi + folder + tags`)
     /// so queries perform zero string allocations per item.
     haystacks: Vec<String>,
@@ -59,6 +63,7 @@ impl CitationSearchIndex {
         let mut bookmarks_count = 0usize;
         let mut history_count = 0usize;
         let mut by_key = HashMap::with_capacity(entries.len());
+        let mut by_url = HashMap::with_capacity(entries.len());
         let mut haystacks = Vec::with_capacity(entries.len());
         let mut boosts = Vec::with_capacity(entries.len());
 
@@ -70,6 +75,7 @@ impl CitationSearchIndex {
                 history_count += 1;
             }
             by_key.insert(e.cite_key.clone(), idx);
+            by_url.entry(normalize_url_key(&e.url)).or_insert(idx);
             haystacks.push(build_haystack(e));
             boosts.push(compute_entry_boost(e, now_secs));
         }
@@ -77,6 +83,7 @@ impl CitationSearchIndex {
         Self {
             entries,
             by_key,
+            by_url,
             haystacks,
             boosts,
             bookmarks_count,
@@ -88,6 +95,53 @@ impl CitationSearchIndex {
     pub fn get_by_key(&self, cite_key: &str) -> Option<&BookmarkCitation> {
         let &idx = self.by_key.get(cite_key)?;
         self.entries.get(idx)
+    }
+
+    /// O(1) lock-free citation lookup by URL (ignoring leading/trailing whitespace and trailing `/`).
+    pub fn get_by_url(&self, url: &str) -> Option<&BookmarkCitation> {
+        let &idx = self.by_url.get(&normalize_url_key(url))?;
+        self.entries.get(idx)
+    }
+
+    /// Returns a `SearchHit` for an exact URL already present in the library, if any.
+    pub fn hit_by_url(&self, url: &str) -> Option<SearchHit> {
+        let &idx = self.by_url.get(&normalize_url_key(url))?;
+        let entry = self.entries.get(idx)?;
+        Some(hit_from_entry(idx, entry, u32::MAX))
+    }
+
+    /// Builds a new `BookmarkCitation` for a manually typed/pasted link with an O(1) collision-free
+    /// `cite_key` probe against `by_key` (zero full-library key set copies on keystrokes).
+    pub fn build_manual_record(&self, link: &ManualCitationLink) -> BookmarkCitation {
+        build_manual_citation_record_with(link, |k| self.by_key.contains_key(k))
+    }
+
+    /// Returns all currently indexed `cite_key` values for collision-free key generation.
+    pub fn existing_keys(&self) -> HashSet<String> {
+        self.by_key.keys().cloned().collect()
+    }
+
+    /// Returns a cloned snapshot with `entry` inserted (or untouched if its key/URL already exists).
+    pub fn with_added_entry(&self, entry: BookmarkCitation) -> Self {
+        let url_key = normalize_url_key(&entry.url);
+        if self.by_key.contains_key(&entry.cite_key) || self.by_url.contains_key(&url_key) {
+            return self.clone();
+        }
+        let now_secs = Utc::now().timestamp();
+        let mut next = self.clone();
+        let idx = next.entries.len();
+        if entry.is_bookmark {
+            next.bookmarks_count += 1;
+        }
+        if matches!(entry.source, SourceKind::History | SourceKind::Both) {
+            next.history_count += 1;
+        }
+        next.by_key.insert(entry.cite_key.clone(), idx);
+        next.by_url.insert(url_key, idx);
+        next.haystacks.push(build_haystack(&entry));
+        next.boosts.push(compute_entry_boost(&entry, now_secs));
+        next.entries.push(entry);
+        next
     }
 
     /// Builds a map containing only the requested `cite_keys` with zero SQLite access.
@@ -281,6 +335,10 @@ fn compute_entry_boost(e: &BookmarkCitation, now_secs: i64) -> u32 {
         }
     }
     boost
+}
+
+fn normalize_url_key(url: &str) -> String {
+    url.trim().trim_end_matches('/').to_owned()
 }
 
 fn hit_from_entry(index: usize, e: &BookmarkCitation, score: u32) -> SearchHit {
