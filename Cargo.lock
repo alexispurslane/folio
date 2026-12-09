@@ -1352,6 +1352,7 @@ dependencies = [
  "dirs",
  "folio-cite",
  "folio-core",
+ "folio-spell",
  "folio-typo",
  "iced",
  "iced_wgpu",

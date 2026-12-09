@@ -226,4 +226,12 @@ fn spelling_minimap_lays_out_word_pills_and_hit_tests_red_error_pills_and_blocks
     );
 
     assert_eq!(focused_issue_minimap_y(&minimap, &issues, 1, 320.0), Some(p1.y));
+    assert_eq!(focused_issue_minimap_y(&minimap, &issues, 99, 320.0), None);
+
+    // Empty minimap and out-of-bounds clicks return None safely.
+    let empty_layout = compute_minimap_layout(&folio_spell::DocumentMinimap::default(), &[], 320.0);
+    assert!(empty_layout.blocks.is_empty());
+    assert!(empty_layout.total_height >= 96.0);
+    assert_eq!(hit_test_minimap(&empty_layout, 10.0, 10.0), None);
+    assert_eq!(hit_test_minimap(&layout, 10.0, layout.total_height + 200.0), None);
 }

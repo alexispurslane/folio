@@ -107,6 +107,31 @@ fn settings_load_clamps_out_of_range_and_non_finite_typography_values() {
     assert_eq!(loaded.font_size_px, 28.0);
     assert_eq!(loaded.measure_px, 440.0);
     assert_eq!(loaded.line_height_mult, 1.1);
+
+    let lower_and_upper = AppSettings {
+        font_size_px: 2.0,
+        measure_px: 4000.0,
+        line_height_mult: 9.0,
+        ..AppSettings::default()
+    }
+    .sanitized();
+    assert_eq!(lower_and_upper.font_size_px, 12.0);
+    assert_eq!(lower_and_upper.measure_px, 960.0);
+    assert_eq!(lower_and_upper.line_height_mult, 2.4);
+
+    let defaults = AppSettings::default();
+    let non_finite = AppSettings {
+        version: 999,
+        font_size_px: f32::NAN,
+        measure_px: f32::INFINITY,
+        line_height_mult: f32::NEG_INFINITY,
+        ..AppSettings::default()
+    }
+    .sanitized();
+    assert_eq!(non_finite.version, SETTINGS_SCHEMA_VERSION);
+    assert_eq!(non_finite.font_size_px, defaults.font_size_px);
+    assert_eq!(non_finite.measure_px, defaults.measure_px);
+    assert_eq!(non_finite.line_height_mult, defaults.line_height_mult);
 }
 
 #[test]

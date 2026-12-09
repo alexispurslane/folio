@@ -192,8 +192,8 @@ pub fn focused_issue_minimap_y(
 
 #[derive(Default)]
 struct MinimapWidgetState {
-    cached_minimap_ptr: usize,
-    cached_issues_ptr: usize,
+    cached_minimap: Option<Arc<DocumentMinimap>>,
+    cached_issues: Option<Arc<Vec<DocSpellIssue>>>,
     cached_width_q: u32,
     layout: MinimapLayout,
 }
@@ -205,16 +205,19 @@ impl MinimapWidgetState {
         issues: &Arc<Vec<DocSpellIssue>>,
         width: f32,
     ) -> &MinimapLayout {
-        let m_ptr = Arc::as_ptr(minimap) as usize;
-        let i_ptr = Arc::as_ptr(issues) as usize;
         let w_q = (width.max(80.0) * 2.0).round() as u32;
-        if self.cached_minimap_ptr != m_ptr
-            || self.cached_issues_ptr != i_ptr
-            || self.cached_width_q != w_q
-        {
+        let minimap_same = self
+            .cached_minimap
+            .as_ref()
+            .is_some_and(|prev| Arc::ptr_eq(prev, minimap));
+        let issues_same = self
+            .cached_issues
+            .as_ref()
+            .is_some_and(|prev| Arc::ptr_eq(prev, issues));
+        if !minimap_same || !issues_same || self.cached_width_q != w_q {
             self.layout = compute_minimap_layout(minimap, issues, width);
-            self.cached_minimap_ptr = m_ptr;
-            self.cached_issues_ptr = i_ptr;
+            self.cached_minimap = Some(Arc::clone(minimap));
+            self.cached_issues = Some(Arc::clone(issues));
             self.cached_width_q = w_q;
         }
         &self.layout
