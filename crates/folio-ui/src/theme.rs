@@ -1,7 +1,7 @@
 //! Curated literary typography and paper themes (Paper Light, Warm Sepia, Dark Ink).
 
 /// Curated writing theme preset.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
 pub enum PaperTheme {
     #[default]
     PaperLight,

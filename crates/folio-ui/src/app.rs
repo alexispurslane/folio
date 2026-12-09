@@ -10,6 +10,7 @@ use crate::render_list::{
     FocusDimmingMode, UiBlockCache, VisibleBlockRect, VisibleCitationRect, VisibleImageRect,
     citation_popup_rect, compute_image_display_rect, resolve_gripper_target,
 };
+use crate::settings::AppSettings;
 use crate::theme::PaperTheme;
 use crate::wgpu_doc::SharedGlyphAtlas;
 use crate::workspace::{DocId, DropZone, PaneId, PaneNode, SplitAxis, TabId, WorkspaceLayout};
@@ -177,7 +178,7 @@ pub fn run() -> iced::Result {
 }
 
 /// Which structured side drawer is currently open.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum RightDrawer {
     DocumentCitations,
     AllBookmarks,
@@ -545,6 +546,7 @@ pub struct FolioApp {
     pub keymap_mode: KeymapMode,
     pub citation_style: CitationStyle,
     pub placement: BibliographyPlacement,
+    pub spellcheck_enabled: bool,
 
     active_drawer: Option<RightDrawer>,
     settings_open: bool,
@@ -573,6 +575,8 @@ pub struct FolioApp {
 
 impl FolioApp {
     fn boot(fonts: FontLibrary, cli_paths: Vec<PathBuf>) -> (Self, Task<Message>) {
+        let settings = AppSettings::load_default();
+        let initial_typo = settings.to_typography_config();
         let math_engine = fonts
             .math_font_data
             .as_ref()
@@ -707,7 +711,7 @@ impl FolioApp {
 
         height_worker.submit_job(ConvergenceJob {
             snapshot: first_arc.lock().expect("doc lock").snapshot(),
-            config: clamped_frame_typography(&TypographyConfig::default(), 1280.0),
+            config: clamped_frame_typography(&initial_typo, 1280.0),
             citation_labels: services.inline_citation_labels.load_full(),
             labels_epoch: services.labels_epoch.load(Ordering::Relaxed),
             scope: ConvergenceScope::OnlyUnmeasured,
@@ -734,7 +738,7 @@ impl FolioApp {
             Arc::new(Mutex::new(LiveTabModel::new(
                 first_doc_id.0,
                 first_arc,
-                KeymapMode::Emacs,
+                settings.keymap_mode,
             ))),
         );
 
@@ -763,15 +767,16 @@ impl FolioApp {
             image_cache: HashMap::new(),
             last_images_epoch: 0,
             library_filter: LibraryFilter::All,
-            theme: PaperTheme::PaperLight,
-            typo: TypographyConfig::default(),
-            raster_mode: RasterMode::Grayscale,
-            focus_dimming: FocusDimmingMode::Off,
-            typewriter_scroll: false,
-            keymap_mode: KeymapMode::Emacs,
-            citation_style: CitationStyle::Mla,
-            placement: BibliographyPlacement::Bibliography,
-            active_drawer: None,
+            theme: settings.theme,
+            typo: initial_typo,
+            raster_mode: settings.raster_mode,
+            focus_dimming: settings.focus_dimming,
+            typewriter_scroll: settings.typewriter_scroll,
+            keymap_mode: settings.keymap_mode,
+            citation_style: settings.citation_style,
+            placement: settings.placement,
+            spellcheck_enabled: settings.spellcheck_enabled,
+            active_drawer: settings.active_drawer,
             settings_open: false,
             editor_has_focus: true,
             words_typed_today,
@@ -804,10 +809,40 @@ impl FolioApp {
 
         app.ensure_document_images_loaded(first_doc_id);
         boot_tasks.push(app.refresh_document_citations(first_doc_id, true));
+        if app.active_drawer == Some(RightDrawer::AllBookmarks) {
+            boot_tasks.push(app.refresh_bookmarks_drawer_cache());
+        }
         if app.sync_creds.is_some() {
             boot_tasks.push(app.spawn_cloud_sync());
         }
         (app, Task::batch(boot_tasks))
+    }
+
+    fn snapshot_settings(&self) -> AppSettings {
+        AppSettings {
+            theme: self.theme,
+            article_font: self.typo.article_font,
+            font_size_px: self.typo.font_size_px,
+            line_height_mult: self.typo.line_height_mult,
+            measure_px: self.typo.measure_px,
+            alignment: self.typo.alignment,
+            enable_ligatures: self.typo.enable_ligatures,
+            enable_hyphenation: self.typo.enable_hyphenation,
+            enable_hanging_punctuation: self.typo.enable_hanging_punctuation,
+            raster_mode: self.raster_mode,
+            focus_dimming: self.focus_dimming,
+            typewriter_scroll: self.typewriter_scroll,
+            keymap_mode: self.keymap_mode,
+            citation_style: self.citation_style,
+            placement: self.placement,
+            spellcheck_enabled: self.spellcheck_enabled,
+            active_drawer: self.active_drawer,
+            ..AppSettings::default()
+        }
+    }
+
+    fn persist_settings(&self) {
+        let _ = self.snapshot_settings().save_default();
     }
 
     fn title(&self) -> String {
@@ -1077,28 +1112,33 @@ impl FolioApp {
 
             Message::SelectArticleFont(FontChoice(font)) => {
                 self.typo.article_font = font;
+                self.persist_settings();
                 self.resubmit_active_convergence();
                 Task::none()
             }
 
             Message::SelectTheme(ThemeChoice(theme)) => {
                 self.theme = theme;
+                self.persist_settings();
                 Task::none()
             }
 
             Message::SelectCitationStyle(StyleChoice(style)) => {
                 self.citation_style = style;
+                self.persist_settings();
                 self.reformat_all_open_documents()
             }
 
             Message::SelectPlacement(PlacementChoice(placement)) => {
                 self.placement = placement;
+                self.persist_settings();
                 self.reformat_all_open_documents()
             }
 
             Message::SetAlignment(mode) => {
                 if self.typo.alignment != mode {
                     self.typo.alignment = mode;
+                    self.persist_settings();
                     self.resubmit_active_convergence();
                 }
                 Task::none()
@@ -1109,6 +1149,7 @@ impl FolioApp {
                     AlignmentMode::Justified => AlignmentMode::RaggedRight,
                     AlignmentMode::RaggedRight => AlignmentMode::Justified,
                 };
+                self.persist_settings();
                 self.resubmit_active_convergence();
                 Task::none()
             }
@@ -1118,6 +1159,7 @@ impl FolioApp {
                     RasterMode::Grayscale => RasterMode::LcdSubpixel,
                     RasterMode::LcdSubpixel => RasterMode::Grayscale,
                 };
+                self.persist_settings();
                 Task::none()
             }
 
@@ -1127,11 +1169,13 @@ impl FolioApp {
                     FocusDimmingMode::Paragraph => FocusDimmingMode::Sentence,
                     FocusDimmingMode::Sentence => FocusDimmingMode::Off,
                 };
+                self.persist_settings();
                 Task::none()
             }
 
             Message::ToggleTypewriter => {
                 self.typewriter_scroll = !self.typewriter_scroll;
+                self.persist_settings();
                 Task::none()
             }
 
@@ -1145,9 +1189,10 @@ impl FolioApp {
                         tab.keymap.set_mode(self.keymap_mode);
                     }
                 }
+                self.persist_settings();
                 self.status_toast = match self.keymap_mode {
                     KeymapMode::Emacs => "Switched to Emacs keybindings".into(),
-                    KeymapMode::Cua => "Switched to standard CUA keybindings".into(),
+                    KeymapMode::Cua => "Switched to CUA keybindings".into(),
                 };
                 Task::none()
             }
@@ -1190,12 +1235,14 @@ impl FolioApp {
 
             Message::StepFontSize(delta) => {
                 self.typo.font_size_px = (self.typo.font_size_px + delta).clamp(12.0, 28.0);
+                self.persist_settings();
                 self.resubmit_active_convergence();
                 Task::none()
             }
 
             Message::StepMeasure(delta) => {
                 self.typo.measure_px = (self.typo.measure_px + delta).clamp(440.0, 960.0);
+                self.persist_settings();
                 self.resubmit_active_convergence();
                 Task::none()
             }
@@ -1207,6 +1254,7 @@ impl FolioApp {
                 } else {
                     Some(drawer)
                 };
+                self.persist_settings();
                 if self.active_drawer == Some(RightDrawer::HeadingOutline)
                     && let Some(doc_id) = self.active_doc_id()
                     && let Some(open) = self.documents.get_mut(&doc_id)
@@ -4977,7 +5025,7 @@ impl FolioApp {
             ),
             menu_item(
                 "Select All",
-                if is_emacs { "C-x h" } else { "Ctrl+A" },
+                if is_emacs { "C-x h" } else { "Ctrl+Shift+A" },
                 Some(Message::ContextSelectAll),
             ),
             hairline_h(p.border),

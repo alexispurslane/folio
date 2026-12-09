@@ -18,7 +18,7 @@ use zeno::{Command, Format, Mask, Origin, Transform, Vector};
 const ATLAS_PAD: i32 = 1;
 
 /// Glyph rasterization mode for the GPU atlas.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
 pub enum RasterMode {
     /// 8-bit grayscale coverage packed into RGB=coverage, A=255 (ideal for HiDPI 2x+ screens).
     #[default]

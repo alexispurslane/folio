@@ -1,0 +1,191 @@
+//! Persistent user settings stored in `$XDG_CONFIG_HOME/folio/settings.json`.
+
+use crate::app::RightDrawer;
+use crate::render_list::FocusDimmingMode;
+use crate::theme::PaperTheme;
+use folio_cite::{BibliographyPlacement, CitationStyle};
+use folio_core::KeymapMode;
+use folio_typo::{AlignmentMode, ArticleFont, RasterMode, TypographyConfig};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// Current JSON schema version for persisted Folio settings.
+pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
+
+const MIN_FONT_SIZE_PX: f32 = 12.0;
+const MAX_FONT_SIZE_PX: f32 = 28.0;
+const MIN_MEASURE_PX: f32 = 440.0;
+const MAX_MEASURE_PX: f32 = 960.0;
+const MIN_LINE_HEIGHT_MULT: f32 = 1.1;
+const MAX_LINE_HEIGHT_MULT: f32 = 2.4;
+
+fn default_version() -> u32 {
+    SETTINGS_SCHEMA_VERSION
+}
+
+fn default_font_size_px() -> f32 {
+    TypographyConfig::default().font_size_px
+}
+
+fn default_line_height_mult() -> f32 {
+    TypographyConfig::default().line_height_mult
+}
+
+fn default_measure_px() -> f32 {
+    TypographyConfig::default().measure_px
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Complete set of user-configurable Folio settings persisted across launches.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppSettings {
+    #[serde(default = "default_version")]
+    pub version: u32,
+    pub theme: PaperTheme,
+    pub article_font: ArticleFont,
+    #[serde(default = "default_font_size_px")]
+    pub font_size_px: f32,
+    #[serde(default = "default_line_height_mult")]
+    pub line_height_mult: f32,
+    #[serde(default = "default_measure_px")]
+    pub measure_px: f32,
+    pub alignment: AlignmentMode,
+    #[serde(default = "default_true")]
+    pub enable_ligatures: bool,
+    #[serde(default = "default_true")]
+    pub enable_hyphenation: bool,
+    #[serde(default = "default_true")]
+    pub enable_hanging_punctuation: bool,
+    pub raster_mode: RasterMode,
+    pub focus_dimming: FocusDimmingMode,
+    pub typewriter_scroll: bool,
+    pub keymap_mode: KeymapMode,
+    pub citation_style: CitationStyle,
+    pub placement: BibliographyPlacement,
+    #[serde(default = "default_true")]
+    pub spellcheck_enabled: bool,
+    pub active_drawer: Option<RightDrawer>,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        let typo = TypographyConfig::default();
+        Self {
+            version: SETTINGS_SCHEMA_VERSION,
+            theme: PaperTheme::default(),
+            article_font: typo.article_font,
+            font_size_px: typo.font_size_px,
+            line_height_mult: typo.line_height_mult,
+            measure_px: typo.measure_px,
+            alignment: typo.alignment,
+            enable_ligatures: typo.enable_ligatures,
+            enable_hyphenation: typo.enable_hyphenation,
+            enable_hanging_punctuation: typo.enable_hanging_punctuation,
+            raster_mode: RasterMode::default(),
+            focus_dimming: FocusDimmingMode::default(),
+            typewriter_scroll: false,
+            keymap_mode: KeymapMode::default(),
+            citation_style: CitationStyle::default(),
+            placement: BibliographyPlacement::default(),
+            spellcheck_enabled: true,
+            active_drawer: None,
+        }
+    }
+}
+
+impl AppSettings {
+    /// Clamps numeric fields to safe UI ranges and resets non-finite values to defaults.
+    pub fn sanitized(mut self) -> Self {
+        let defaults = Self::default();
+        self.version = SETTINGS_SCHEMA_VERSION;
+        self.font_size_px = if self.font_size_px.is_finite() {
+            self.font_size_px.clamp(MIN_FONT_SIZE_PX, MAX_FONT_SIZE_PX)
+        } else {
+            defaults.font_size_px
+        };
+        self.measure_px = if self.measure_px.is_finite() {
+            self.measure_px.clamp(MIN_MEASURE_PX, MAX_MEASURE_PX)
+        } else {
+            defaults.measure_px
+        };
+        self.line_height_mult = if self.line_height_mult.is_finite() {
+            self.line_height_mult
+                .clamp(MIN_LINE_HEIGHT_MULT, MAX_LINE_HEIGHT_MULT)
+        } else {
+            defaults.line_height_mult
+        };
+        self
+    }
+
+    /// Builds the `TypographyConfig` corresponding to the persisted typography settings.
+    pub fn to_typography_config(&self) -> TypographyConfig {
+        TypographyConfig {
+            article_font: self.article_font,
+            font_size_px: self.font_size_px,
+            line_height_mult: self.line_height_mult,
+            measure_px: self.measure_px,
+            alignment: self.alignment,
+            enable_ligatures: self.enable_ligatures,
+            enable_hyphenation: self.enable_hyphenation,
+            enable_hanging_punctuation: self.enable_hanging_punctuation,
+            ..TypographyConfig::default()
+        }
+    }
+
+    /// Loads settings from `path`, falling back to defaults if missing or invalid JSON.
+    pub fn load_from_path(path: &Path) -> Self {
+        let Ok(raw) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        serde_json::from_str::<Self>(&raw)
+            .unwrap_or_default()
+            .sanitized()
+    }
+
+    /// Writes settings atomically to `path` via a sibling temporary file and rename.
+    pub fn save_to_path(&self, path: &Path) -> io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let sanitized = self.clone().sanitized();
+        let json = serde_json::to_string_pretty(&sanitized)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let tmp_name = format!(
+            ".{}.tmp.{}",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("settings.json"),
+            std::process::id()
+        );
+        let tmp_path = path.with_file_name(tmp_name);
+        fs::write(&tmp_path, format!("{json}\n"))?;
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    }
+
+    /// Loads settings from the XDG config path (`$XDG_CONFIG_HOME/folio/settings.json`).
+    pub fn load_default() -> Self {
+        default_settings_path()
+            .map(|p| Self::load_from_path(&p))
+            .unwrap_or_default()
+    }
+
+    /// Saves settings to the XDG config path (`$XDG_CONFIG_HOME/folio/settings.json`).
+    pub fn save_default(&self) -> io::Result<()> {
+        let Some(path) = default_settings_path() else {
+            return Ok(());
+        };
+        self.save_to_path(&path)
+    }
+}
+
+/// Resolves the XDG-compatible settings file path (`$XDG_CONFIG_HOME/folio/settings.json`).
+pub fn default_settings_path() -> Option<PathBuf> {
+    dirs::config_dir().map(|d| d.join("folio").join("settings.json"))
+}

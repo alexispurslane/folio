@@ -12,5 +12,6 @@ harfrust.workspace = true
 hyphenation.workspace = true
 image.workspace = true
 parley.workspace = true
+serde.workspace = true
 skrifa.workspace = true
 zeno.workspace = true

@@ -174,3 +174,77 @@ fn cua_mode_supports_copy_paste_undo_redo_and_shift_word_select() {
     assert_eq!(doc.block_text(0), " brave world");
     session.check_invariants(&doc);
 }
+
+#[test]
+fn cua_mode_supports_emacs_basic_line_motion_and_killing() {
+    let mut doc = DocumentBuffer::from_markdown("Alpha beta\n\nGamma delta");
+    let mut session = EditorSession::new();
+    let mut km = KeymapDispatcher::new(KeymapMode::Cua);
+
+    // Ctrl+E jumps to end of block; Ctrl+A returns to start of block (not Select All).
+    run_key(&mut km, &mut session, &mut doc, KeyStroke::ctrl('e'));
+    assert_eq!(session.cursor, DocPos::new(0, 10));
+    assert!(session.selection().is_none());
+
+    run_key(&mut km, &mut session, &mut doc, KeyStroke::ctrl('a'));
+    assert_eq!(session.cursor, DocPos::new(0, 0));
+    assert!(session.selection().is_none());
+
+    // Ctrl+F / Ctrl+B move forward and backward by one character.
+    run_key(&mut km, &mut session, &mut doc, KeyStroke::ctrl('f'));
+    run_key(&mut km, &mut session, &mut doc, KeyStroke::ctrl('f'));
+    assert_eq!(session.cursor, DocPos::new(0, 2));
+    run_key(&mut km, &mut session, &mut doc, KeyStroke::ctrl('b'));
+    assert_eq!(session.cursor, DocPos::new(0, 1));
+
+    // Ctrl+N / Ctrl+P move between lines/blocks.
+    run_key(&mut km, &mut session, &mut doc, KeyStroke::ctrl('n'));
+    assert_eq!(session.cursor.block, 1);
+    run_key(&mut km, &mut session, &mut doc, KeyStroke::ctrl('p'));
+    assert_eq!(session.cursor.block, 0);
+
+    // Ctrl+D deletes forward character; Ctrl+K kills to end of line.
+    run_key(&mut km, &mut session, &mut doc, KeyStroke::ctrl('a'));
+    run_key(&mut km, &mut session, &mut doc, KeyStroke::ctrl('d'));
+    assert_eq!(doc.block_text(0), "lpha beta");
+
+    run_key(&mut km, &mut session, &mut doc, KeyStroke::alt('f'));
+    let eff = run_key(&mut km, &mut session, &mut doc, KeyStroke::ctrl('k'));
+    assert_eq!(eff, Some(CommandEffect::CopiedToClipboard(" beta".into())));
+    assert_eq!(doc.block_text(0), "lpha");
+
+    // Ctrl+Z still undoes and Ctrl+V still pastes.
+    run_key(&mut km, &mut session, &mut doc, KeyStroke::ctrl('z'));
+    assert_eq!(doc.block_text(0), "lpha beta");
+    session.check_invariants(&doc);
+}
+
+#[test]
+fn cua_mode_binds_ctrl_shift_a_to_select_all_and_ctrl_shift_f_to_find() {
+    let mut doc = DocumentBuffer::from_markdown("First alpha\n\nSecond beta");
+    let mut session = EditorSession::new();
+    let mut km = KeymapDispatcher::new(KeymapMode::Cua);
+
+    let ctrl_shift = Modifiers {
+        ctrl: true,
+        shift: true,
+        ..Modifiers::NONE
+    };
+    run_key(&mut km, &mut session, &mut doc, KeyStroke::new(Key::Char('a'), ctrl_shift));
+    let sel = session.selection().expect("Ctrl+Shift+A selects entire buffer");
+    assert_eq!(doc.extract_range_text(sel), "First alpha\n\nSecond beta");
+
+    run_key(&mut km, &mut session, &mut doc, KeyStroke::new(Key::Char('f'), ctrl_shift));
+    assert!(session.isearch.is_some(), "Ctrl+Shift+F enters incremental search");
+    session.isearch_push_char(&doc, 'b');
+    session.isearch_push_char(&doc, 'e');
+    session.isearch_push_char(&doc, 't');
+    session.isearch_push_char(&doc, 'a');
+    assert_eq!(session.cursor.block, 1);
+    session.check_invariants(&doc);
+}
+
+#[test]
+fn keymap_mode_defaults_to_cua() {
+    assert_eq!(KeymapMode::default(), KeymapMode::Cua);
+}

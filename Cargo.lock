@@ -1322,6 +1322,7 @@ dependencies = [
  "hyphenation",
  "image",
  "parley",
+ "serde",
  "skrifa 0.50.0",
  "zeno",
 ]
@@ -1343,6 +1344,8 @@ dependencies = [
  "reqwest",
  "rfd",
  "rusqlite",
+ "serde",
+ "serde_json",
  "tempfile",
  "tokio",
 ]

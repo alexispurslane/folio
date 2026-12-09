@@ -96,9 +96,10 @@ impl KeyStroke {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum KeymapMode {
     Emacs,
+    #[default]
     Cua,
 }
 
@@ -365,9 +366,36 @@ fn dispatch_cua(stroke: KeyStroke) -> KeyOutcome {
                 'c' => return KeyOutcome::Command(EditorCommand::CopyRegion),
                 'x' => return KeyOutcome::Command(EditorCommand::KillRegion),
                 'v' => return KeyOutcome::Command(EditorCommand::Yank),
-                'a' => return KeyOutcome::Command(EditorCommand::MarkWholeBuffer),
-                'f' => return KeyOutcome::Command(EditorCommand::ISearchForward),
+                'a' if stroke.mods.shift => {
+                    return KeyOutcome::Command(EditorCommand::MarkWholeBuffer);
+                }
+                'a' => return KeyOutcome::Command(EditorCommand::LineStart),
+                'e' => return KeyOutcome::Command(EditorCommand::LineEnd),
+                'f' if stroke.mods.shift => {
+                    return KeyOutcome::Command(EditorCommand::ISearchForward);
+                }
+                'f' => return KeyOutcome::Command(EditorCommand::ForwardChar),
+                'b' => return KeyOutcome::Command(EditorCommand::BackwardChar),
+                'n' => return KeyOutcome::Command(EditorCommand::NextLine),
+                'p' => return KeyOutcome::Command(EditorCommand::PreviousLine),
+                'k' => return KeyOutcome::Command(EditorCommand::KillLine),
+                'd' => return KeyOutcome::Command(EditorCommand::DeleteForwardChar),
+                'g' => return KeyOutcome::Command(EditorCommand::KeyboardQuit),
                 'w' => return KeyOutcome::Command(EditorCommand::CloseTab),
+                _ => return KeyOutcome::Unhandled,
+            },
+            _ => return KeyOutcome::Unhandled,
+        }
+    }
+    if stroke.mods.alt && !stroke.mods.ctrl && !stroke.mods.meta {
+        match stroke.key {
+            Key::Backspace => return KeyOutcome::Command(EditorCommand::KillBackwardWord),
+            Key::Char(c) => match c.to_ascii_lowercase() {
+                'f' => return KeyOutcome::Command(EditorCommand::ForwardWord),
+                'b' => return KeyOutcome::Command(EditorCommand::BackwardWord),
+                'd' => return KeyOutcome::Command(EditorCommand::KillForwardWord),
+                '<' => return KeyOutcome::Command(EditorCommand::BufferStart),
+                '>' => return KeyOutcome::Command(EditorCommand::BufferEnd),
                 _ => return KeyOutcome::Unhandled,
             },
             _ => return KeyOutcome::Unhandled,

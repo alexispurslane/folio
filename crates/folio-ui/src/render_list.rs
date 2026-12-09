@@ -37,7 +37,7 @@ pub struct GpuQuad {
 }
 
 /// Focus dimming mode controlling which portion of the document stays full-contrast.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum FocusDimmingMode {
     #[default]
     Off,
