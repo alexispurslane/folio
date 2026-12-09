@@ -73,6 +73,49 @@ pub struct VisibleBlockRect {
     pub grip_y: f32,
 }
 
+fn gripper_is_renderable(br: VisibleBlockRect) -> bool {
+    br.block_type != BlockType::BibliographyEntry
+        && br.y + br.height > 12.0
+        && br.height > 4.0
+        && br.grip_y >= -12.0
+}
+
+/// Resolves which block should display the left-margin drag gripper on hover and whether that
+/// gripper represents a selected block or multi-block selection.
+///
+/// When multiple blocks are selected and `shift_held` is `false`, hovering anywhere across the
+/// selected block span anchors the gripper on the top-most visible selected block so the user
+/// can grab and drag the entire selection together even while the Block Action Menu is open.
+pub fn resolve_gripper_target(
+    hovered: VisibleBlockRect,
+    visible_blocks: &[VisibleBlockRect],
+    selected_blocks: &BTreeSet<usize>,
+    shift_held: bool,
+) -> Option<(VisibleBlockRect, bool)> {
+    if !shift_held
+        && selected_blocks.len() > 1
+        && let (Some(&min_sel), Some(&max_sel)) = (
+            selected_blocks.iter().next(),
+            selected_blocks.iter().next_back(),
+        )
+        && hovered.block_idx >= min_sel
+        && hovered.block_idx <= max_sel
+    {
+        return visible_blocks
+            .iter()
+            .copied()
+            .find(|&br| selected_blocks.contains(&br.block_idx) && gripper_is_renderable(br))
+            .map(|br| (br, true));
+    }
+
+    let resolved = visible_blocks
+        .iter()
+        .copied()
+        .find(|br| br.block_idx == hovered.block_idx)
+        .unwrap_or(hovered);
+    gripper_is_renderable(resolved).then(|| (resolved, selected_blocks.contains(&resolved.block_idx)))
+}
+
 /// Viewport geometry for one visible image block rendered by Iced's native image widget layer.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VisibleImageRect {

@@ -264,6 +264,7 @@ pub struct DocumentWidget<Message> {
     pub is_focused: bool,
     pub accepts_keyboard: bool,
     pub autocomplete_open: bool,
+    pub block_menu_open: bool,
     pub block_drag_pending: bool,
     pub block_drag_active: Option<usize>,
     pub drop_indicator_y: Option<f32>,
@@ -570,7 +571,7 @@ where
                         }));
                     }
                     let cleared_blocks = self.handle_left_press(pos.x, pos.y, bounds.width);
-                    if cleared_blocks {
+                    if cleared_blocks || self.block_menu_open {
                         shell.publish((self.on_signal)(DocumentSignal::BlockSelectionCleared {
                             pane_id: self.pane_id,
                         }));
@@ -603,6 +604,9 @@ where
                 {
                     if !tab.selected_blocks.is_empty() {
                         open_block_menu_anchor = tab.selected_blocks.iter().next_back().copied();
+                        if let Some(anchor) = open_block_menu_anchor {
+                            tab.hovered_block = Some(anchor);
+                        }
                     } else if tab.session.mark == Some(tab.session.cursor) {
                         tab.session.clear_selection();
                     }

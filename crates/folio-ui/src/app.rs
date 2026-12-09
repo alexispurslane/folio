@@ -8,7 +8,7 @@ use crate::doc_widget::{
 };
 use crate::render_list::{
     FocusDimmingMode, UiBlockCache, VisibleBlockRect, VisibleCitationRect, VisibleImageRect,
-    citation_popup_rect, compute_image_display_rect,
+    citation_popup_rect, compute_image_display_rect, resolve_gripper_target,
 };
 use crate::theme::PaperTheme;
 use crate::wgpu_doc::SharedGlyphAtlas;
@@ -517,7 +517,6 @@ pub struct FolioApp {
     block_drag: Option<BlockDragState>,
     insert_picker: Option<InsertPickerState>,
     block_menu: Option<BlockMenuState>,
-    block_menu_suspended: Option<BlockMenuState>,
     shift_held: bool,
     context_menu: Option<ContextMenuState>,
     autocomplete: Option<AutocompleteState>,
@@ -743,7 +742,6 @@ impl FolioApp {
             block_drag: None,
             insert_picker: None,
             block_menu: None,
-            block_menu_suspended: None,
             shift_held: false,
             context_menu: None,
             autocomplete: None,
@@ -813,8 +811,8 @@ impl FolioApp {
             }));
         }
 
-        // Track Shift modifier state so holding Shift hides the Block Action Menu and lets the
-        // user Shift-click left drag handles across multiple blocks, then restores the menu on release.
+        // Track Shift modifier state so Shift-clicking left drag handles toggles individual blocks
+        // in or out of multi-block selection while the Block Action Menu stays available.
         subs.push(event::listen_with(|ev, _status, _id| match ev {
             Event::Keyboard(keyboard::Event::ModifiersChanged(mods)) => {
                 Some(Message::ShiftHeldChanged(mods.shift()))
@@ -851,7 +849,6 @@ impl FolioApp {
             || self.autocomplete.is_some()
             || self.insert_picker.is_some()
             || self.block_menu.is_some()
-            || self.block_menu_suspended.is_some()
             || self.context_menu.is_some()
         {
             subs.push(event::listen_with(|ev, _status, _id| match ev {
@@ -1130,8 +1127,7 @@ impl FolioApp {
             }
 
             Message::DismissOverlay => {
-                let dismissed_block_menu = self.block_menu.take().is_some()
-                    || self.block_menu_suspended.take().is_some();
+                let dismissed_block_menu = self.block_menu.take().is_some();
                 if self.editing_citation.take().is_some() {
                     self.editor_has_focus = true;
                 } else if dismissed_block_menu {
@@ -1309,35 +1305,7 @@ impl FolioApp {
             }
 
             Message::ShiftHeldChanged(held) => {
-                if self.shift_held == held {
-                    return Task::none();
-                }
                 self.shift_held = held;
-                if held {
-                    if let Some(menu) = self.block_menu.take() {
-                        self.block_menu_suspended = Some(menu);
-                    }
-                } else if let Some(mut menu) = self.block_menu_suspended.take() {
-                    let has_selected = self
-                        .workspace
-                        .active_tab_of(menu.pane_id)
-                        .and_then(|e| self.tab_models.get(&e.tab_id))
-                        .and_then(|arc| arc.lock().ok())
-                        .is_some_and(|t| {
-                            if let Some(br) = t
-                                .visible_blocks
-                                .iter()
-                                .find(|br| br.block_idx == menu.block_idx)
-                            {
-                                menu.x = (br.x - 4.0).max(16.0);
-                                menu.y = br.grip_y.max(16.0);
-                            }
-                            !t.selected_blocks.is_empty()
-                        });
-                    if has_selected {
-                        self.block_menu = Some(menu);
-                    }
-                }
                 Task::none()
             }
 
@@ -1348,10 +1316,8 @@ impl FolioApp {
                 self.autocomplete = None;
 
                 // While Shift is held, clicking any block's drag handle toggles that block in
-                // the multi-block selection and keeps the Block Action Menu suspended until Shift
-                // is released.
+                // the multi-block selection and keeps the Block Action Menu synced live.
                 if self.shift_held {
-                    self.block_menu = None;
                     if let Some(tab_entry) = self.workspace.active_tab_of(pane_id)
                         && let Some(tab_arc) = self.tab_models.get(&tab_entry.tab_id)
                         && let Ok(mut tab) = tab_arc.lock()
@@ -1367,21 +1333,27 @@ impl FolioApp {
                         } else {
                             tab.selected_blocks.iter().next_back()
                         } {
-                            self.block_menu_suspended = Some(BlockMenuState {
+                            let (mx, my) = tab
+                                .visible_blocks
+                                .iter()
+                                .find(|br| br.block_idx == anchor_blk)
+                                .map_or((anchor_x, anchor_y), |br| {
+                                    ((br.x - 4.0).max(44.0), br.grip_y.max(16.0))
+                                });
+                            self.block_menu = Some(BlockMenuState {
                                 pane_id,
                                 block_idx: anchor_blk,
-                                x: anchor_x,
-                                y: anchor_y,
+                                x: mx,
+                                y: my,
                             });
                         } else {
-                            self.block_menu_suspended = None;
+                            self.block_menu = None;
                         }
                     }
                     return Task::none();
                 }
 
                 self.block_menu = None;
-                self.block_menu_suspended = None;
                 let start_wy = self
                     .workspace
                     .active_tab_of(pane_id)
@@ -1448,7 +1420,6 @@ impl FolioApp {
                             }
                             tab.session.clear_selection();
                         }
-                        self.block_menu_suspended = None;
                         self.block_menu = Some(BlockMenuState {
                             pane_id: drag.pane_id,
                             block_idx: drag.from_block,
@@ -1512,7 +1483,6 @@ impl FolioApp {
 
             Message::BlockMenuConvert(pane_id, block_idx, target_type) => {
                 self.block_menu = None;
-                self.block_menu_suspended = None;
                 self.editor_has_focus = true;
                 if let Some(tab_entry) = self.workspace.active_tab_of(pane_id).cloned()
                     && let Some(tab_arc) = self.tab_models.get(&tab_entry.tab_id).cloned()
@@ -1540,7 +1510,6 @@ impl FolioApp {
 
             Message::BlockMenuDuplicate(pane_id, block_idx) => {
                 self.block_menu = None;
-                self.block_menu_suspended = None;
                 self.editor_has_focus = true;
                 if let Some(tab_entry) = self.workspace.active_tab_of(pane_id).cloned()
                     && let Some(tab_arc) = self.tab_models.get(&tab_entry.tab_id).cloned()
@@ -1568,7 +1537,6 @@ impl FolioApp {
 
             Message::BlockMenuDelete(pane_id, block_idx) => {
                 self.block_menu = None;
-                self.block_menu_suspended = None;
                 self.hovered_block = None;
                 self.editor_has_focus = true;
                 if let Some(tab_entry) = self.workspace.active_tab_of(pane_id).cloned()
@@ -2243,7 +2211,6 @@ impl FolioApp {
     fn dismiss_pane_popups(&mut self) {
         self.insert_picker = None;
         self.block_menu = None;
-        self.block_menu_suspended = None;
         self.context_menu = None;
         self.block_drag = None;
         self.hovered_citation = None;
@@ -2422,7 +2389,6 @@ impl FolioApp {
             DocumentSignal::HoverChanged { pane_id, hovered } => {
                 if self.block_drag.is_none()
                     && self.insert_picker.is_none()
-                    && self.block_menu.is_none()
                     && self.context_menu.is_none()
                 {
                     self.hovered_block = hovered.map(|rect| (PaneId(pane_id), rect));
@@ -2470,8 +2436,7 @@ impl FolioApp {
                 self.insert_picker = None;
                 self.context_menu = None;
                 self.autocomplete = None;
-                self.block_menu_suspended = None;
-                let (x, y) = self
+                let anchor_rect = self
                     .workspace
                     .active_tab_of(pid)
                     .and_then(|e| self.tab_models.get(&e.tab_id))
@@ -2479,14 +2444,20 @@ impl FolioApp {
                     .and_then(|t| {
                         t.visible_blocks
                             .iter()
+                            .copied()
                             .find(|br| br.block_idx == anchor_block)
                             .or_else(|| {
                                 t.visible_blocks
                                     .iter()
+                                    .copied()
                                     .find(|br| t.selected_blocks.contains(&br.block_idx))
                             })
-                            .map(|br| ((br.x - 4.0).max(16.0), br.grip_y.max(16.0)))
-                    })
+                    });
+                if let Some(br) = anchor_rect {
+                    self.hovered_block = Some((pid, br));
+                }
+                let (x, y) = anchor_rect
+                    .map(|br| ((br.x - 4.0).max(44.0), br.grip_y.max(16.0)))
                     .unwrap_or((120.0, 120.0));
                 self.block_menu = Some(BlockMenuState {
                     pane_id: pid,
@@ -2499,7 +2470,6 @@ impl FolioApp {
 
             DocumentSignal::BlockSelectionCleared { .. } => {
                 self.block_menu = None;
-                self.block_menu_suspended = None;
                 Task::none()
             }
 
@@ -4286,6 +4256,7 @@ impl FolioApp {
                 is_focused,
                 accepts_keyboard: is_focused && self.editor_has_focus && !modal_open,
                 autocomplete_open: ac_open,
+                block_menu_open: self.block_menu.is_some(),
                 block_drag_pending: drag_for_pane.is_some(),
                 block_drag_active: drag_for_pane
                     .filter(|d| d.moved)
@@ -4330,19 +4301,20 @@ impl FolioApp {
             }
         }
 
-        // Notion-style hover chrome: left-margin drag gripper (`⋮⋮`), bottom `+` inserter, and
-        // top-right `Replace image…` hover button on Image blocks.
+        // Notion-style hover chrome (bottom `+` inserter and top-right `Replace image…` button).
+        // These stay hidden while the Block Action Menu is open; the left-margin drag gripper is
+        // rendered separately above the menu so dragging and type changes are never mutually exclusive.
         if !is_dragging
             && self.block_drag.is_none()
             && !self.settings_open
             && self.kill_ring_picker.is_none()
             && self.context_menu.is_none()
             && self.block_menu.is_none()
+            && !self.shift_held
             && let Some((hp, cached_br)) = self.hovered_block
             && hp == pane_id
         {
-            // Refresh geometry and multi-block selection state from the latest laid-out frame.
-            let (br, is_selected, vp_h) = active_tab_arc
+            let (br, vp_h) = active_tab_arc
                 .and_then(|arc| arc.lock().ok())
                 .map(|t| {
                     let found = t
@@ -4351,61 +4323,16 @@ impl FolioApp {
                         .copied()
                         .find(|r| r.block_idx == cached_br.block_idx)
                         .unwrap_or(cached_br);
-                    let sel = t.selected_blocks.contains(&found.block_idx);
-                    (found, sel, t.last_viewport_height)
+                    (found, t.last_viewport_height)
                 })
-                .unwrap_or((cached_br, false, 800.0));
+                .unwrap_or((cached_br, 800.0));
 
             if br.block_type != BlockType::BibliographyEntry
                 && br.y + br.height > 12.0
                 && br.height > 4.0
             {
-                // 1. Left-margin 6-dot drag gripper (`⋮⋮`): drag to reorder, click for Block Action
-                // Menu, Shift-click to add/toggle blocks in multi-block selection.
-                if br.grip_y >= -12.0 {
-                    let grip_x = (br.x - 32.0).max(4.0);
-                    let grip_y = br.grip_y.max(4.0);
-                    let grip_icon = svg(svg::Handle::from_memory(GRIP_SVG))
-                        .width(Length::Fixed(14.0))
-                        .height(Length::Fixed(14.0))
-                        .style(move |_, _| svg::Style {
-                            color: Some(rgba(if is_selected { p.accent } else { p.muted_ink })),
-                        });
-                    let grip_visual = container(grip_icon)
-                        .width(Length::Fixed(22.0))
-                        .height(Length::Fixed(24.0))
-                        .center_x(Length::Fixed(22.0))
-                        .center_y(Length::Fixed(24.0))
-                        .style(move |_| container::Style {
-                            background: Some(Background::Color(rgba(if is_selected {
-                                p.selection
-                            } else {
-                                p.chrome_bg
-                            }))),
-                            border: Border {
-                                color: rgba(if is_selected { p.accent } else { p.border }),
-                                width: 1.0,
-                                radius: 5.0.into(),
-                            },
-                            ..container::Style::default()
-                        });
-                    let grip_btn = mouse_area(grip_visual)
-                        .interaction(if self.shift_held {
-                            mouse::Interaction::Pointer
-                        } else {
-                            mouse::Interaction::Grab
-                        })
-                        .on_press(Message::BlockGripperPress(
-                            pane_id,
-                            br.block_idx,
-                            grip_x + 28.0,
-                            grip_y,
-                        ));
-                    layers = layers.push(pin(grip_btn).x(grip_x).y(grip_y));
-                }
-
-                // 2. Top-right `Replace image…` hover button for Image blocks.
-                if br.block_type == BlockType::Image && !self.shift_held {
+                // 1. Top-right `Replace image…` hover button for Image blocks.
+                if br.block_type == BlockType::Image {
                     let (btn_x, btn_y) = if let Some(img) =
                         visible_images.iter().find(|im| im.block_idx == br.block_idx)
                     {
@@ -4450,8 +4377,8 @@ impl FolioApp {
                     layers = layers.push(pin(replace_btn).x(btn_x).y(btn_y));
                 }
 
-                // 3. Subtle bottom `+` inserter bar sitting cleanly in the gap below the hovered block.
-                if !self.shift_held && br.y + br.height >= 24.0 {
+                // 2. Subtle bottom `+` inserter bar sitting cleanly in the gap below the hovered block.
+                if br.y + br.height >= 24.0 {
                     let bar_y = (br.y + br.height - 11.0).max(8.0);
                     let picker_x = (br.x + (br.width * 0.5 - 155.0).max(0.0)).max(16.0);
                     let picker_y = bar_y + 20.0;
@@ -4558,16 +4485,13 @@ impl FolioApp {
             layers = layers.push(pin(opaque(self.view_insert_picker(picker))).x(px).y(py));
         }
 
-        // Floating Block Action Menu (opened by clicking a left gripper or dragging across blocks).
+        // Floating Block Action Menu (opened by clicking a left gripper or selecting blocks).
+        // Intentionally uses no full-pane backdrop so hover tracking and the left-margin drag
+        // grippers stay interactive alongside the menu; clicking document text dismisses via
+        // `DocumentWidget` in one click.
         if let Some(ref menu) = self.block_menu
             && menu.pane_id == pane_id
         {
-            let dismiss_bg = mouse_area(
-                container(space::horizontal())
-                    .width(Length::Fill)
-                    .height(Length::Fill),
-            )
-            .on_press(Message::DismissOverlay);
             let (vp_w, vp_h, selected_count, uniform_type) = active_tab_arc
                 .and_then(|arc| arc.lock().ok())
                 .map_or((1200.0, 800.0, 1usize, Some(BlockType::Text)), |t| {
@@ -4590,14 +4514,77 @@ impl FolioApp {
                     });
                     (t.last_viewport_width, t.last_viewport_height, count, utype)
                 });
-            let px = menu.x.clamp(16.0, (vp_w - 316.0).max(16.0));
+            let min_menu_x = 44.0_f32;
+            let px = menu.x.clamp(min_menu_x, (vp_w - 316.0).max(min_menu_x));
             let py = menu.y.clamp(16.0, (vp_h - 350.0).max(16.0));
-            layers = layers.push(dismiss_bg);
             layers = layers.push(
                 pin(opaque(self.view_block_menu(menu, selected_count, uniform_type)))
                     .x(px)
                     .y(py),
             );
+        }
+
+        // Left-margin 6-dot drag gripper (`⋮⋮`): rendered above `block_menu` so dragging blocks
+        // (including dragging a whole multi-block selection from its top selected block) works
+        // even while the Block Action Menu is open.
+        if !is_dragging
+            && self.block_drag.is_none()
+            && !self.settings_open
+            && self.kill_ring_picker.is_none()
+            && self.insert_picker.is_none()
+            && self.context_menu.is_none()
+            && let Some((hp, cached_br)) = self.hovered_block
+            && hp == pane_id
+            && let Some((br, is_selected)) = active_tab_arc
+                .and_then(|arc| arc.lock().ok())
+                .and_then(|t| {
+                    resolve_gripper_target(
+                        cached_br,
+                        &t.visible_blocks,
+                        &t.selected_blocks,
+                        self.shift_held,
+                    )
+                })
+        {
+            let grip_x = (br.x - 32.0).max(4.0);
+            let grip_y = br.grip_y.max(4.0);
+            let grip_icon = svg(svg::Handle::from_memory(GRIP_SVG))
+                .width(Length::Fixed(14.0))
+                .height(Length::Fixed(14.0))
+                .style(move |_, _| svg::Style {
+                    color: Some(rgba(if is_selected { p.accent } else { p.muted_ink })),
+                });
+            let grip_visual = container(grip_icon)
+                .width(Length::Fixed(22.0))
+                .height(Length::Fixed(24.0))
+                .center_x(Length::Fixed(22.0))
+                .center_y(Length::Fixed(24.0))
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(rgba(if is_selected {
+                        p.selection
+                    } else {
+                        p.chrome_bg
+                    }))),
+                    border: Border {
+                        color: rgba(if is_selected { p.accent } else { p.border }),
+                        width: 1.0,
+                        radius: 5.0.into(),
+                    },
+                    ..container::Style::default()
+                });
+            let grip_btn = mouse_area(grip_visual)
+                .interaction(if self.shift_held {
+                    mouse::Interaction::Pointer
+                } else {
+                    mouse::Interaction::Grab
+                })
+                .on_press(Message::BlockGripperPress(
+                    pane_id,
+                    br.block_idx,
+                    (grip_x + 28.0).max(44.0),
+                    grip_y,
+                ));
+            layers = layers.push(pin(grip_btn).x(grip_x).y(grip_y));
         }
 
         // Floating Right-Click Context Menu.

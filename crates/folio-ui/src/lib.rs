@@ -16,6 +16,7 @@ pub use render_list::{
     BlockQuadStyleKey, CachedBlockQuads, DocumentFrameParams, FocusDimmingMode, GpuQuad,
     LocalCitationRect, PreparedDocumentFrame, UiBlockCache, VisibleBlockRect, VisibleCitationRect,
     VisibleImageRect, build_document_frame, citation_popup_rect, compute_image_display_rect,
+    resolve_gripper_target,
 };
 pub use theme::{PaperTheme, ThemePalette};
 pub use wgpu_doc::{DOCUMENT_SHADER_WGSL, DocumentPipeline, DocumentPrimitive, SharedGlyphAtlas};
