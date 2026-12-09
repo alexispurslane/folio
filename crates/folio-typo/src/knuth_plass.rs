@@ -51,6 +51,7 @@ pub enum KpItem<T> {
         width: f32,
         penalty: f32,
         flagged: bool,
+        right_protrusion: f32,
     },
 }
 
@@ -238,16 +239,17 @@ fn solve_kp_dp<T>(
         let end_pos = breakpoints[b_idx];
         let is_final_end = end_pos == n;
 
-        let (pen_w, pen_val, pen_flagged) = if is_final_end {
-            (0.0_f32, FORCED_BREAK_PENALTY, false)
+        let (pen_w, pen_val, pen_flagged, pen_right_protrusion) = if is_final_end {
+            (0.0_f32, FORCED_BREAK_PENALTY, false, 0.0_f32)
         } else {
             match items[end_pos] {
                 KpItem::Penalty {
                     width,
                     penalty,
                     flagged,
-                } => (width, penalty, flagged),
-                _ => (0.0, 0.0, false),
+                    right_protrusion,
+                } => (width, penalty, flagged, right_protrusion),
+                _ => (0.0, 0.0, false, 0.0),
             }
         };
 
@@ -264,8 +266,7 @@ fn solve_kp_dp<T>(
 
             let left_hang = first_box_left_protrusion(items, start_pos, end_pos);
             let right_hang = if pen_flagged && pen_w > 0.0 {
-                // Discretionary hyphen protrudes into right margin.
-                pen_w * 0.65
+                pen_right_protrusion
             } else {
                 last_box_right_protrusion(items, start_pos, end_pos)
             };
@@ -425,6 +426,7 @@ pub fn break_lines_greedy<T>(items: &[KpItem<T>], line_width: f32) -> Vec<Broken
                     width: pw,
                     penalty,
                     flagged,
+                    ..
                 } => {
                     if penalty <= FORCED_BREAK_PENALTY {
                         last_legal_break = Some((i, width + pw, stretch, shrink, flagged));
@@ -466,6 +468,17 @@ pub fn break_lines_greedy<T>(items: &[KpItem<T>], line_width: f32) -> Vec<Broken
         };
         let demerits = (LINE_PENALTY + badness).powi(2);
 
+        let right_hang_px = if hyphen
+            && end < n
+            && let KpItem::Penalty {
+                right_protrusion, ..
+            } = items[end]
+        {
+            right_protrusion
+        } else {
+            last_box_right_protrusion(items, start, end)
+        };
+
         lines.push(BrokenLine {
             item_range: start..end,
             adjustment_ratio: if is_last && used_w <= target_w {
@@ -475,7 +488,7 @@ pub fn break_lines_greedy<T>(items: &[KpItem<T>], line_width: f32) -> Vec<Broken
             },
             ends_with_hyphen: hyphen,
             left_hang_px: first_box_left_protrusion(items, start, end),
-            right_hang_px: last_box_right_protrusion(items, start, end),
+            right_hang_px,
             demerits,
         });
 

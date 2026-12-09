@@ -5,9 +5,9 @@ use crate::block_cache::hash_typography_config;
 use crate::fonts::{ArticleFont, FontLibrary};
 use crate::knuth_plass::{
     AlignmentMode, BrokenLine, KpItem, break_lines_knuth_plass_with_indent, hyphenate_word_en_us,
-    optical_protrusion_factors,
 };
 use crate::math::MathLayoutEngine;
+use crate::optical_margin::{OpticalFaceRef, OpticalMarginCache};
 use folio_core::{DisplayProjection, InlineObject, RunStyle, StyledRun};
 use parley::setting::Tag;
 use parley::{
@@ -66,7 +66,7 @@ pub struct Rect {
 }
 
 /// Stack-stored normalized variable-font axis coordinates (up to 4 axes, zero heap allocation).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct VarCoords {
     coords: [i16; 4],
     len: u8,
@@ -335,6 +335,8 @@ pub struct ParagraphLayoutEngine {
     layout_cx: parley::LayoutContext<RunStyle>,
     /// Cache mapping font blob raw pointer -> `Arc<Vec<u8>>` to avoid copying font bytes per glyph.
     blob_cache: HashMap<usize, Arc<Vec<u8>>>,
+    /// Per-face optical margin profiles derived once from OpenType metrics via `skrifa`.
+    optical_cache: OpticalMarginCache,
     /// LRU-evicted memoization cache of shaped paragraphs so active-block cursor moves and
     /// repeated snippets skip re-shaping unchanged `(display_text, runs, config)` tuples.
     para_cache: HashMap<u64, CachedParagraph>,
@@ -352,6 +354,7 @@ impl ParagraphLayoutEngine {
             math,
             layout_cx: parley::LayoutContext::new(),
             blob_cache: HashMap::new(),
+            optical_cache: OpticalMarginCache::new(),
             para_cache: HashMap::new(),
             cache_clock: 0,
         }
@@ -471,7 +474,8 @@ impl ParagraphLayoutEngine {
                 continue;
             }
 
-            let (kp_items, glue_ranges) = build_kp_items(full_text, &atoms, config);
+            let (kp_items, glue_ranges) =
+                build_kp_items(full_text, &atoms, config, &mut self.optical_cache);
             let broken = break_lines_knuth_plass_with_indent(
                 &kp_items,
                 config.measure_px,
@@ -701,6 +705,7 @@ fn build_kp_items(
     text: &str,
     atoms: &[ShapedAtom],
     config: &TypographyConfig,
+    optical_cache: &mut OpticalMarginCache,
 ) -> (Vec<KpItem<BoxPayload>>, Vec<Option<Range<usize>>>) {
     let mut items = Vec::with_capacity(atoms.len());
     let mut glue_ranges: Vec<Option<Range<usize>>> = Vec::with_capacity(atoms.len());
@@ -721,6 +726,7 @@ fn build_kp_items(
                 width: 0.0,
                 penalty: -10_000.0,
                 flagged: false,
+                right_protrusion: 0.0,
             });
             glue_ranges.push(None);
             i += 1;
@@ -779,7 +785,7 @@ fn build_kp_items(
         }
         let word_atoms = &atoms[word_start..i];
         let before_len = items.len();
-        emit_word_with_hyphenation(text, word_atoms, config, &mut items);
+        emit_word_with_hyphenation(text, word_atoms, config, optical_cache, &mut items);
         glue_ranges.resize(items.len(), None);
         let _ = before_len;
     }
@@ -787,10 +793,40 @@ fn build_kp_items(
     (items, glue_ranges)
 }
 
+fn atom_face_ref(atom: &ShapedAtom) -> OpticalFaceRef<'_> {
+    OpticalFaceRef {
+        data: &atom.font_data,
+        index: atom.font_index,
+        coords: atom.normalized_coords,
+    }
+}
+
+fn word_margin_protrusions(
+    word_str: &str,
+    word_atoms: &[ShapedAtom],
+    config: &TypographyConfig,
+    optical_cache: &mut OpticalMarginCache,
+) -> (f32, f32) {
+    if !config.enable_hanging_punctuation {
+        return (0.0, 0.0);
+    }
+    let left = word_str.chars().next().map_or(0.0, |c| {
+        let first = &word_atoms[0];
+        optical_cache.left_protrusion_px(atom_face_ref(first), c, first.font_size)
+    });
+    let right = word_str.chars().last().map_or(0.0, |c| {
+        word_atoms.last().map_or(0.0, |last| {
+            optical_cache.right_protrusion_px(atom_face_ref(last), c, last.font_size)
+        })
+    });
+    (left, right)
+}
+
 fn emit_word_with_hyphenation(
     text: &str,
     word_atoms: &[ShapedAtom],
     config: &TypographyConfig,
+    optical_cache: &mut OpticalMarginCache,
     out: &mut Vec<KpItem<BoxPayload>>,
 ) {
     if word_atoms.is_empty() {
@@ -800,22 +836,8 @@ fn emit_word_with_hyphenation(
     let first_byte = word_atoms.first().map_or(0, |a| a.byte_range.start);
     let last_byte = word_atoms.last().map_or(0, |a| a.byte_range.end);
     let word_str = text.get(first_byte..last_byte).unwrap_or("");
-
-    let left_protrusion = if config.enable_hanging_punctuation {
-        word_str.chars().next().map_or(0.0, |c| {
-            optical_protrusion_factors(c).0 * word_atoms[0].advance
-        })
-    } else {
-        0.0
-    };
-    let right_protrusion = if config.enable_hanging_punctuation {
-        word_str.chars().last().map_or(0.0, |c| {
-            let last_adv = word_atoms.last().map_or(0.0, |a| a.advance);
-            optical_protrusion_factors(c).1 * last_adv
-        })
-    } else {
-        0.0
-    };
+    let (left_protrusion, right_protrusion) =
+        word_margin_protrusions(word_str, word_atoms, config, optical_cache);
 
     // Apply Liang hyphenation to pure alphabetic words (or words with trailing punctuation stripped).
     let alpha_word = word_str.trim_matches(|c: char| !c.is_alphabetic());
@@ -867,6 +889,7 @@ fn emit_word_with_hyphenation(
                     width: 0.0,
                     penalty: 60.0,
                     flagged: false,
+                    right_protrusion: 0.0,
                 });
                 seg_start = split_at;
             }
@@ -894,6 +917,12 @@ fn emit_word_with_hyphenation(
         word_atoms[0].font_size,
     )
     .map_or(word_atoms[0].font_size * 0.33, |(_, adv)| adv);
+    let hyphen_right_protrusion = if config.enable_hanging_punctuation {
+        let first = &word_atoms[0];
+        optical_cache.right_protrusion_px(atom_face_ref(first), '-', first.font_size)
+    } else {
+        0.0
+    };
 
     let abs_breaks: Vec<usize> = breaks
         .into_iter()
@@ -926,6 +955,7 @@ fn emit_word_with_hyphenation(
                 width: hyphen_w,
                 penalty: 50.0,
                 flagged: true,
+                right_protrusion: hyphen_right_protrusion,
             });
             seg_start = idx;
             emitted_any = true;

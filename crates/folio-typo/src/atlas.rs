@@ -356,8 +356,8 @@ fn apply_stem_darkening(coverage: u8, darken: f32) -> u8 {
 }
 
 #[derive(Default)]
-struct ZenoPen {
-    commands: Vec<Command>,
+pub(crate) struct ZenoPen {
+    pub(crate) commands: Vec<Command>,
 }
 
 impl OutlinePen for ZenoPen {

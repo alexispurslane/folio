@@ -101,6 +101,7 @@ fn knuth_plass_beats_greedy_on_uneven_prose_and_inserts_discretionary_hyphens() 
                 width: 6.0,
                 penalty: 50.0,
                 flagged: true,
+                right_protrusion: 3.9,
             });
             items.push(KpItem::Box {
                 width: 34.0,
@@ -112,6 +113,7 @@ fn knuth_plass_beats_greedy_on_uneven_prose_and_inserts_discretionary_hyphens() 
                 width: 6.0,
                 penalty: 50.0,
                 flagged: true,
+                right_protrusion: 3.9,
             });
             items.push(KpItem::Box {
                 width: 46.0,

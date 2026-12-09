@@ -10,6 +10,7 @@ pub mod fonts;
 pub mod knuth_plass;
 pub mod layout;
 pub mod math;
+pub mod optical_margin;
 
 pub use atlas::{AtlasDirtyRegion, AtlasGlyph, GlyphAtlas, GlyphKey, GlyphRequest, RasterMode};
 pub use block_cache::{
@@ -31,3 +32,7 @@ pub use layout::{
     PositionedParagraph, Rect, TypographyConfig, VarCoords,
 };
 pub use math::{MathGlyph, MathLayout, MathLayoutEngine, MathRule};
+pub use optical_margin::{
+    FontOpticalProfile, GRID_NARROW_LETTER_RATIO, GlyphMarginMetrics, INNER_GAP_TAPER_LIMIT_EM,
+    MarginReference, OpticalFaceRef, OpticalMarginCache, compute_margin_protrusion_em,
+};
