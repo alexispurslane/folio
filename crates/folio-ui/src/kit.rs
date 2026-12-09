@@ -9,10 +9,10 @@
 use crate::icons;
 use crate::theme::ThemePalette;
 use iced::widget::{
-    Id, button, checkbox, container, mouse_area, opaque, pick_list, radio, row, space, stack, text,
-    text_input,
+    Id, button, checkbox, column, container, mouse_area, opaque, pick_list, radio, row, space,
+    stack, text, text_input,
 };
-use iced::{Alignment, Background, Border, Color, Element, Length, Shadow, Vector};
+use iced::{Alignment, Background, Border, Color, Element, Font, Length, Shadow, Vector};
 use std::borrow::Borrow;
 
 // =========================================================================
@@ -967,4 +967,71 @@ pub fn status_dot<'a, Message: 'a>(color: Color) -> Element<'a, Message> {
             ..container::Style::default()
         })
         .into()
+}
+
+// =========================================================================
+// Settings layout sections & grouped preference cards
+// =========================================================================
+
+/// Noticeable semibold topic heading paired with its grouped settings content below.
+pub fn settings_section<'a, Message: 'a>(
+    title: &'a str,
+    body: impl Into<Element<'a, Message>>,
+    p: ThemePalette,
+) -> Element<'a, Message> {
+    let heading = text(title)
+        .size(13.0)
+        .font(Font {
+            weight: iced::font::Weight::Semibold,
+            ..Font::DEFAULT
+        })
+        .color(rgba(p.ink));
+    column![heading, body.into()]
+        .spacing(7)
+        .width(Length::Fill)
+        .into()
+}
+
+/// Rounded preference group card (`p.chrome_bg` with `1 px` border) that automatically
+/// separates rows with edge-to-edge hairlines.
+pub fn settings_group<'a, Message: 'a>(
+    rows: Vec<Element<'a, Message>>,
+    p: ThemePalette,
+) -> Element<'a, Message> {
+    let total = rows.len();
+    let mut col = column![];
+    for (idx, item) in rows.into_iter().enumerate() {
+        col = col.push(container(item).padding([10, 12]).width(Length::Fill));
+        if idx + 1 < total {
+            col = col.push(hairline_h(p.border));
+        }
+    }
+    container(col)
+        .width(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(rgba(p.chrome_bg))),
+            border: Border {
+                color: rgba(p.border),
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            ..container::Style::default()
+        })
+        .into()
+}
+
+/// Standard two-column preference row with a label on the left and a control on the right.
+pub fn setting_row<'a, Message: 'a>(
+    label: &'a str,
+    control: impl Into<Element<'a, Message>>,
+    p: ThemePalette,
+) -> Element<'a, Message> {
+    row![
+        text(label).size(12.0).color(rgba(p.ink)),
+        space::horizontal(),
+        control.into(),
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center)
+    .into()
 }

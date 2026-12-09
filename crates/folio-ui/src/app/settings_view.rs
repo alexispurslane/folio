@@ -1,4 +1,5 @@
-//! Tabbed Settings modal (Typography, Writing, Citations, Firefox Sync).
+//! Tabbed Settings modal (Typography, Writing, Citations, Firefox Sync) built on
+//! `crate::kit` topic sections and grouped preference cards.
 
 use super::{
     FocusDimmingChoice, FolioApp, FontChoice, Message, RasterChoice, SettingsTab, StyleChoice,
@@ -11,8 +12,8 @@ use crate::theme::PaperTheme;
 use folio_cite::{BibliographyPlacement, CitationStyle};
 use folio_core::KeymapMode;
 use folio_typo::{AlignmentMode, ArticleFont, RasterMode};
-use iced::widget::{Id, button, column, container, image, row, space, text};
-use iced::{Alignment, Background, Border, Element, Length, Padding};
+use iced::widget::{Id, button, column, container, image, row, scrollable, space, text};
+use iced::{Alignment, Element, Font, Length, Padding};
 
 impl FolioApp {
     pub(super) fn view_settings_popover(&self) -> Element<'_, Message> {
@@ -43,16 +44,24 @@ impl FolioApp {
             .width(Length::Fill)
         };
 
-        let sidebar_header = container(text("Settings").size(14.5).color(kit::rgba(p.ink)))
-            .height(Length::Fixed(48.0))
-            .width(Length::Fill)
-            .padding(Padding {
-                top: 0.0,
-                right: 16.0,
-                bottom: 0.0,
-                left: 16.0,
-            })
-            .align_y(Alignment::Center);
+        let sidebar_header = container(
+            text("Settings")
+                .size(14.5)
+                .font(Font {
+                    weight: iced::font::Weight::Semibold,
+                    ..Font::DEFAULT
+                })
+                .color(kit::rgba(p.ink)),
+        )
+        .height(Length::Fixed(48.0))
+        .width(Length::Fill)
+        .padding(Padding {
+            top: 0.0,
+            right: 16.0,
+            bottom: 0.0,
+            left: 16.0,
+        })
+        .align_y(Alignment::Center);
 
         let sidebar_nav = column![
             nav_item(
@@ -111,7 +120,13 @@ impl FolioApp {
 
         let content_header = container(
             row![
-                text(page_title).size(14.5).color(kit::rgba(p.ink)),
+                text(page_title)
+                    .size(14.5)
+                    .font(Font {
+                        weight: iced::font::Weight::Semibold,
+                        ..Font::DEFAULT
+                    })
+                    .color(kit::rgba(p.ink)),
                 space::horizontal(),
                 kit::icon_button(icons::CLOSE_SVG, 15.0, false, Message::CloseSettings, p),
             ]
@@ -137,8 +152,7 @@ impl FolioApp {
         let right_pane = column![
             content_header,
             kit::hairline_h(p.border),
-            container(page_body)
-                .padding([16, 20])
+            scrollable(container(page_body).padding([16, 20]).width(Length::Fill))
                 .width(Length::Fill)
                 .height(Length::Fill),
         ]
@@ -151,7 +165,7 @@ impl FolioApp {
                 .height(Length::Fill),
         )
         .width(Length::Fixed(740.0))
-        .height(Length::Fixed(560.0))
+        .height(Length::Fixed(636.0))
         .padding(1)
         .style(move |_| kit::elevated_popover_surface(p));
 
@@ -165,118 +179,26 @@ impl FolioApp {
 
     fn view_settings_typography(&self) -> Element<'_, Message> {
         let p = self.theme.palette();
-        let fonts = ArticleFont::all().map(FontChoice);
 
-        let font_picker = row![
-            text("Font family").size(12.0).color(kit::rgba(p.ink)),
-            space::horizontal(),
-            kit::dropdown(
-                fonts,
-                Some(FontChoice(self.typo.article_font)),
-                Message::SelectArticleFont,
-                p,
-            )
-            .width(Length::Fixed(236.0)),
-        ]
-        .align_y(Alignment::Center);
+        let font_section = kit::settings_section("Font", self.view_typography_font_compound(), p);
+        let rendering_section = kit::settings_section(
+            "Rendering & OpenType",
+            self.view_typography_rendering_group(),
+            p,
+        );
+        let page_section =
+            kit::settings_section("Page layout", self.view_typography_page_group(), p);
 
-        let theme_radios = column![
-            text("Theme").size(11.0).color(kit::rgba(p.muted_ink)),
-            row![
-                kit::with_id(
-                    "settings-theme-paper",
-                    kit::radio_option(
-                        "Paper Light",
-                        PaperTheme::PaperLight,
-                        Some(self.theme),
-                        |t| Message::SelectTheme(ThemeChoice(t)),
-                        p,
-                    ),
-                ),
-                kit::with_id(
-                    "settings-theme-sepia",
-                    kit::radio_option(
-                        "Warm Sepia",
-                        PaperTheme::WarmSepia,
-                        Some(self.theme),
-                        |t| Message::SelectTheme(ThemeChoice(t)),
-                        p,
-                    ),
-                ),
-                kit::with_id(
-                    "settings-theme-dark",
-                    kit::radio_option(
-                        "Dark Ink",
-                        PaperTheme::DarkInk,
-                        Some(self.theme),
-                        |t| Message::SelectTheme(ThemeChoice(t)),
-                        p,
-                    ),
-                ),
-            ]
-            .spacing(22)
-            .align_y(Alignment::Center),
-        ]
-        .spacing(6);
-
-        let stepper = |label: &'static str,
-                       value: String,
-                       dec: Message,
-                       inc: Message|
-         -> Element<'_, Message> {
-            column![
-                text(label).size(11.0).color(kit::rgba(p.muted_ink)),
-                kit::value_stepper(value, dec, inc, p),
-            ]
-            .spacing(4)
-            .width(Length::Fill)
+        column![font_section, rendering_section, page_section]
+            .spacing(16)
             .into()
-        };
-
-        column![
-            font_picker,
-            self.view_typography_preview_card(),
-            theme_radios,
-            row![
-                stepper(
-                    "Font size",
-                    format!("{:.0} pt", self.typo.font_size_px),
-                    Message::StepFontSize(-1.0),
-                    Message::StepFontSize(1.0),
-                ),
-                stepper(
-                    "Line height",
-                    format!("{:.2}×", self.typo.line_height_mult),
-                    Message::StepLineHeight(-0.05),
-                    Message::StepLineHeight(0.05),
-                ),
-                stepper(
-                    "Column width",
-                    format!("{:.0} px", self.typo.measure_px),
-                    Message::StepMeasure(-40.0),
-                    Message::StepMeasure(40.0),
-                ),
-            ]
-            .spacing(12),
-            self.view_typography_alignment_and_opentype(),
-        ]
-        .spacing(13)
-        .into()
     }
 
-    fn view_typography_preview_card(&self) -> Element<'_, Message> {
+    /// Single coherent compound widget unifying the live typeface specimen preview with
+    /// Font family, Font size, and Line height controls.
+    fn view_typography_font_compound(&self) -> Element<'_, Message> {
         let p = self.theme.palette();
-        let preview_caption = format!(
-            "{} · {:.0} pt · {:.2}× leading · {:.0} px · {}",
-            self.typo.article_font.display_name(),
-            self.typo.font_size_px,
-            self.typo.line_height_mult,
-            self.typo.measure_px,
-            match self.typo.alignment {
-                AlignmentMode::Justified => "Justified",
-                AlignmentMode::RaggedRight => "Ragged right",
-            },
-        );
+        let fonts = ArticleFont::all().map(FontChoice);
 
         let preview_content: Element<'_, Message> =
             if let Some((_, ref handle)) = self.font_preview_cache {
@@ -297,17 +219,57 @@ impl FolioApp {
                 .into()
             };
 
+        let controls_bar = container(
+            row![
+                column![
+                    text("Font family").size(10.5).color(kit::rgba(p.muted_ink)),
+                    kit::dropdown(
+                        fonts,
+                        Some(FontChoice(self.typo.article_font)),
+                        Message::SelectArticleFont,
+                        p,
+                    ),
+                ]
+                .spacing(4)
+                .width(Length::FillPortion(5)),
+                column![
+                    text("Font size").size(10.5).color(kit::rgba(p.muted_ink)),
+                    container(kit::value_stepper(
+                        format!("{:.0} pt", self.typo.font_size_px),
+                        Message::StepFontSize(-1.0),
+                        Message::StepFontSize(1.0),
+                        p,
+                    ))
+                    .height(Length::Fixed(28.0))
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(4)
+                .width(Length::FillPortion(3)),
+                column![
+                    text("Line height").size(10.5).color(kit::rgba(p.muted_ink)),
+                    container(kit::value_stepper(
+                        format!("{:.2}×", self.typo.line_height_mult),
+                        Message::StepLineHeight(-0.05),
+                        Message::StepLineHeight(0.05),
+                        p,
+                    ))
+                    .height(Length::Fixed(28.0))
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(4)
+                .width(Length::FillPortion(3)),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Start),
+        )
+        .padding([10, 12])
+        .width(Length::Fill)
+        .style(move |_| kit::flat_surface(p.chrome_bg));
+
         container(column![
             container(preview_content).width(Length::Fill).clip(true),
             kit::hairline_h(p.border),
-            container(
-                text(preview_caption)
-                    .size(10.5)
-                    .color(kit::rgba(p.muted_ink)),
-            )
-            .padding([5, 12])
-            .width(Length::Fill)
-            .style(move |_| kit::flat_surface(p.chrome_bg)),
+            controls_bar,
         ])
         .width(Length::Fill)
         .padding(1)
@@ -316,61 +278,26 @@ impl FolioApp {
         .into()
     }
 
-    fn view_typography_alignment_and_opentype(&self) -> Element<'_, Message> {
+    fn view_typography_rendering_group(&self) -> Element<'_, Message> {
         let p = self.theme.palette();
         let raster_modes = [
             RasterChoice(RasterMode::Grayscale),
             RasterChoice(RasterMode::LcdSubpixel),
         ];
 
-        let alignment_and_raster = row![
-            column![
-                text("Alignment").size(11.0).color(kit::rgba(p.muted_ink)),
-                row![
-                    kit::with_id(
-                        "settings-align-justified",
-                        kit::radio_option(
-                            "Justified",
-                            AlignmentMode::Justified,
-                            Some(self.typo.alignment),
-                            Message::SetAlignment,
-                            p,
-                        ),
-                    ),
-                    kit::with_id(
-                        "settings-align-ragged",
-                        kit::radio_option(
-                            "Ragged right",
-                            AlignmentMode::RaggedRight,
-                            Some(self.typo.alignment),
-                            Message::SetAlignment,
-                            p,
-                        ),
-                    ),
-                ]
-                .spacing(16)
-                .align_y(Alignment::Center),
-            ]
-            .spacing(8)
-            .width(Length::Fill),
-            column![
-                text("Rasterization")
-                    .size(11.0)
-                    .color(kit::rgba(p.muted_ink)),
-                kit::dropdown(
-                    raster_modes,
-                    Some(RasterChoice(self.raster_mode)),
-                    Message::SetRasterMode,
-                    p,
-                )
-                .width(Length::Fixed(180.0)),
-            ]
-            .spacing(5),
-        ]
-        .spacing(16)
-        .align_y(Alignment::Start);
+        let raster_row = kit::setting_row(
+            "Glyph rasterization",
+            kit::dropdown(
+                raster_modes,
+                Some(RasterChoice(self.raster_mode)),
+                Message::SetRasterMode,
+                p,
+            )
+            .width(Length::Fixed(184.0)),
+            p,
+        );
 
-        let opentype_checks = column![
+        let opentype_row: Element<'_, Message> = column![
             text("OpenType features")
                 .size(11.0)
                 .color(kit::rgba(p.muted_ink)),
@@ -397,11 +324,91 @@ impl FolioApp {
             .spacing(18)
             .align_y(Alignment::Center),
         ]
-        .spacing(7);
+        .spacing(7)
+        .into();
 
-        column![alignment_and_raster, opentype_checks]
-            .spacing(13)
-            .into()
+        kit::settings_group(vec![raster_row, opentype_row], p)
+    }
+
+    fn view_typography_page_group(&self) -> Element<'_, Message> {
+        let p = self.theme.palette();
+
+        let theme_radios = row![
+            kit::with_id(
+                "settings-theme-paper",
+                kit::radio_option(
+                    "Paper Light",
+                    PaperTheme::PaperLight,
+                    Some(self.theme),
+                    |t| Message::SelectTheme(ThemeChoice(t)),
+                    p,
+                ),
+            ),
+            kit::with_id(
+                "settings-theme-sepia",
+                kit::radio_option(
+                    "Warm Sepia",
+                    PaperTheme::WarmSepia,
+                    Some(self.theme),
+                    |t| Message::SelectTheme(ThemeChoice(t)),
+                    p,
+                ),
+            ),
+            kit::with_id(
+                "settings-theme-dark",
+                kit::radio_option(
+                    "Dark Ink",
+                    PaperTheme::DarkInk,
+                    Some(self.theme),
+                    |t| Message::SelectTheme(ThemeChoice(t)),
+                    p,
+                ),
+            ),
+        ]
+        .spacing(16)
+        .align_y(Alignment::Center);
+
+        let alignment_radios = row![
+            kit::with_id(
+                "settings-align-justified",
+                kit::radio_option(
+                    "Justified",
+                    AlignmentMode::Justified,
+                    Some(self.typo.alignment),
+                    Message::SetAlignment,
+                    p,
+                ),
+            ),
+            kit::with_id(
+                "settings-align-ragged",
+                kit::radio_option(
+                    "Ragged right",
+                    AlignmentMode::RaggedRight,
+                    Some(self.typo.alignment),
+                    Message::SetAlignment,
+                    p,
+                ),
+            ),
+        ]
+        .spacing(16)
+        .align_y(Alignment::Center);
+
+        let measure_control = container(kit::value_stepper(
+            format!("{:.0} px", self.typo.measure_px),
+            Message::StepMeasure(-40.0),
+            Message::StepMeasure(40.0),
+            p,
+        ))
+        .width(Length::Fixed(140.0));
+
+        kit::settings_group(
+            vec![
+                kit::setting_row("Theme", theme_radios, p),
+                kit::setting_row("Alignment", alignment_radios, p),
+                kit::setting_row("Column width", measure_control, p),
+            ],
+            p,
+        )
     }
 
     fn view_settings_writing(&self) -> Element<'_, Message> {
@@ -412,32 +419,32 @@ impl FolioApp {
             FocusDimmingChoice(FocusDimmingMode::Sentence),
         ];
 
-        column![
-            column![
-                text("Focus").size(11.0).color(kit::rgba(p.muted_ink)),
-                row![
-                    text("Focus dimming").size(12.0).color(kit::rgba(p.ink)),
-                    space::horizontal(),
+        let focus_group = kit::settings_group(
+            vec![
+                kit::setting_row(
+                    "Focus dimming",
                     kit::dropdown(
                         focus_modes,
                         Some(FocusDimmingChoice(self.focus_dimming)),
                         Message::SetFocusDimming,
                         p,
                     )
-                    .width(Length::Fixed(180.0)),
-                ]
-                .align_y(Alignment::Center),
+                    .width(Length::Fixed(184.0)),
+                    p,
+                ),
                 kit::checkbox_option(
                     self.typewriter_scroll,
                     "Typewriter scroll (keep active line centered)",
                     Message::SetTypewriter,
                     p,
-                ),
-            ]
-            .spacing(10),
-            kit::hairline_h(p.border),
-            column![
-                text("Keybindings").size(11.0).color(kit::rgba(p.muted_ink)),
+                )
+                .into(),
+            ],
+            p,
+        );
+
+        let keymap_group = kit::settings_group(
+            vec![
                 column![
                     kit::with_id(
                         "settings-keymap-cua",
@@ -459,10 +466,11 @@ impl FolioApp {
                         top: 0.0,
                         right: 0.0,
                         bottom: 0.0,
-                        left: 23.0,
+                        left: 22.0,
                     }),
                 ]
-                .spacing(3),
+                .spacing(3)
+                .into(),
                 column![
                     kit::with_id(
                         "settings-keymap-emacs",
@@ -484,20 +492,25 @@ impl FolioApp {
                         top: 0.0,
                         right: 0.0,
                         bottom: 0.0,
-                        left: 23.0,
+                        left: 22.0,
                     }),
                 ]
-                .spacing(3),
-            ]
-            .spacing(10),
-            kit::hairline_h(p.border),
-            self.view_settings_spellcheck_section(),
+                .spacing(3)
+                .into(),
+            ],
+            p,
+        );
+
+        column![
+            kit::settings_section("Focus", focus_group, p),
+            kit::settings_section("Keybindings", keymap_group, p),
+            kit::settings_section("Spellcheck", self.view_settings_spellcheck_group(), p),
         ]
         .spacing(16)
         .into()
     }
 
-    fn view_settings_spellcheck_section(&self) -> Element<'_, Message> {
+    fn view_settings_spellcheck_group(&self) -> Element<'_, Message> {
         let p = self.theme.palette();
         let custom_words = self.personal_dict.words().len();
         let dict_note = if custom_words == 1 {
@@ -512,105 +525,104 @@ impl FolioApp {
         } else {
             format!("{} chars", self.ghost_min_chars)
         };
-        column![
-            text("Spellcheck").size(11.0).color(kit::rgba(p.muted_ink)),
-            kit::checkbox_option(
-                self.spellcheck_enabled,
-                "Enable live spellcheck and inline suggestions",
-                Message::SetSpellcheck,
-                p,
+
+        let threshold_stepper = row![
+            kit::with_id(
+                "settings-ghost-min-dec",
+                kit::icon_step_button(icons::MINUS_SVG, Message::StepGhostMinChars(-1), p),
             ),
-            row![
-                text("Inline suggestions after")
-                    .size(12.0)
-                    .color(kit::rgba(p.ink)),
-                space::horizontal(),
-                row![
-                    kit::with_id(
-                        "settings-ghost-min-dec",
-                        kit::icon_step_button(icons::MINUS_SVG, Message::StepGhostMinChars(-1), p,),
+            text(threshold_label)
+                .size(12.0)
+                .color(kit::rgba(p.ink))
+                .width(Length::Fixed(64.0))
+                .align_x(Alignment::Center),
+            kit::with_id(
+                "settings-ghost-min-inc",
+                kit::icon_step_button(icons::PLUS_SVG, Message::StepGhostMinChars(1), p),
+            ),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center);
+
+        kit::settings_group(
+            vec![
+                column![
+                    kit::checkbox_option(
+                        self.spellcheck_enabled,
+                        "Enable live spellcheck and inline suggestions",
+                        Message::SetSpellcheck,
+                        p,
                     ),
-                    text(threshold_label)
-                        .size(12.0)
-                        .color(kit::rgba(p.ink))
-                        .width(Length::Fixed(64.0))
-                        .align_x(Alignment::Center),
-                    kit::with_id(
-                        "settings-ghost-min-inc",
-                        kit::icon_step_button(icons::PLUS_SVG, Message::StepGhostMinChars(1), p,),
+                    container(text(dict_note).size(11.0).color(kit::rgba(p.muted_ink))).padding(
+                        Padding {
+                            top: 0.0,
+                            right: 0.0,
+                            bottom: 0.0,
+                            left: 22.0,
+                        },
                     ),
                 ]
                 .spacing(4)
-                .align_y(Alignment::Center),
-            ]
-            .align_y(Alignment::Center),
-            container(text(dict_note).size(11.0).color(kit::rgba(p.muted_ink))).padding(Padding {
-                top: 0.0,
-                right: 0.0,
-                bottom: 0.0,
-                left: 23.0,
-            }),
-        ]
-        .spacing(8)
-        .into()
+                .into(),
+                kit::setting_row("Inline suggestions after", threshold_stepper, p),
+            ],
+            p,
+        )
     }
 
     fn view_settings_citations(&self) -> Element<'_, Message> {
         let p = self.theme.palette();
         let styles = CitationStyle::all().map(StyleChoice);
 
-        column![
-            column![
-                text("Defaults for new documents")
-                    .size(12.5)
-                    .color(kit::rgba(p.ink)),
-                text("New documents and files without their own override inherit these settings. Change the current document in the right Citations panel.")
-                    .size(11.5)
-                    .color(kit::rgba(p.muted_ink)),
-            ]
-            .spacing(4),
-            kit::hairline_h(p.border),
-            row![
-                text("Default style").size(12.0).color(kit::rgba(p.ink)),
-                space::horizontal(),
-                kit::dropdown(
-                    styles,
-                    Some(StyleChoice(self.citation_style)),
-                    Message::SelectDefaultCitationStyle,
+        let style_row = kit::setting_row(
+            "Default style",
+            kit::dropdown(
+                styles,
+                Some(StyleChoice(self.citation_style)),
+                Message::SelectDefaultCitationStyle,
+                p,
+            )
+            .width(Length::Fixed(290.0)),
+            p,
+        );
+
+        let placement_row: Element<'_, Message> = column![
+            text("Default placement")
+                .size(11.0)
+                .color(kit::rgba(p.muted_ink)),
+            kit::with_id(
+                "settings-default-placement-bib",
+                kit::radio_option(
+                    BibliographyPlacement::Bibliography.display_name(),
+                    BibliographyPlacement::Bibliography,
+                    Some(self.placement),
+                    Message::SelectDefaultPlacement,
                     p,
-                )
-                .width(Length::Fixed(300.0)),
-            ]
-            .align_y(Alignment::Center),
-            column![
-                text("Default placement")
-                    .size(11.0)
-                    .color(kit::rgba(p.muted_ink)),
-                kit::with_id(
-                    "settings-default-placement-bib",
-                    kit::radio_option(
-                        BibliographyPlacement::Bibliography.display_name(),
-                        BibliographyPlacement::Bibliography,
-                        Some(self.placement),
-                        Message::SelectDefaultPlacement,
-                        p,
-                    ),
                 ),
-                kit::with_id(
-                    "settings-default-placement-footnote",
-                    kit::radio_option(
-                        BibliographyPlacement::Footnote.display_name(),
-                        BibliographyPlacement::Footnote,
-                        Some(self.placement),
-                        Message::SelectDefaultPlacement,
-                        p,
-                    ),
+            ),
+            kit::with_id(
+                "settings-default-placement-footnote",
+                kit::radio_option(
+                    BibliographyPlacement::Footnote.display_name(),
+                    BibliographyPlacement::Footnote,
+                    Some(self.placement),
+                    Message::SelectDefaultPlacement,
+                    p,
                 ),
-            ]
-            .spacing(9),
+            ),
         ]
-        .spacing(16)
-        .into()
+        .spacing(8)
+        .into();
+
+        let body = column![
+            text("New documents and files without a per-document override inherit these defaults. Override the current document in the right Citations panel.")
+                .size(11.5)
+                .color(kit::rgba(p.muted_ink)),
+            kit::settings_group(vec![style_row, placement_row], p),
+        ]
+        .spacing(10);
+
+        kit::settings_section("Defaults for new documents", body, p)
     }
 
     fn view_settings_sync(&self) -> Element<'_, Message> {
@@ -619,7 +631,21 @@ impl FolioApp {
         let bm_count = snap.bookmarks_count();
         let hist_count = snap.history_count();
 
-        let sync_section: Element<'_, Message> = if let Some(ref creds) = self.cloud_sync.creds {
+        let header_row: Element<'_, Message> = row![
+            icons::icon_svg(icons::FIREFOX_SVG, 24.0, kit::rgba(p.accent)),
+            column![
+                text("Firefox Sync").size(12.5).color(kit::rgba(p.ink)),
+                text("Sync Firefox bookmarks and browsing history into Folio's citation Library.")
+                    .size(11.5)
+                    .color(kit::rgba(p.muted_ink)),
+            ]
+            .spacing(2),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center)
+        .into();
+
+        let sync_row: Element<'_, Message> = if let Some(ref creds) = self.cloud_sync.creds {
             let acct = creds
                 .email
                 .as_deref()
@@ -698,35 +724,10 @@ impl FolioApp {
             .into()
         };
 
-        column![
-            row![
-                icons::icon_svg(icons::FIREFOX_SVG, 26.0, kit::rgba(p.accent)),
-                column![
-                    text("Firefox Sync").size(13.0).color(kit::rgba(p.ink)),
-                    text(
-                        "Sync Firefox bookmarks and browsing history into Folio's citation Library."
-                    )
-                    .size(11.5)
-                    .color(kit::rgba(p.muted_ink)),
-                ]
-                .spacing(2),
-            ]
-            .spacing(12)
-            .align_y(Alignment::Center),
-            container(sync_section)
-                .width(Length::Fill)
-                .padding(14)
-                .style(move |_| container::Style {
-                    background: Some(Background::Color(kit::rgba(p.chrome_bg))),
-                    border: Border {
-                        color: kit::rgba(p.border),
-                        width: 1.0,
-                        radius: 8.0.into(),
-                    },
-                    ..container::Style::default()
-                }),
-        ]
-        .spacing(14)
-        .into()
+        kit::settings_section(
+            "Mozilla account & library sync",
+            kit::settings_group(vec![header_row, sync_row], p),
+            p,
+        )
     }
 }
