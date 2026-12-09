@@ -374,6 +374,11 @@ impl WorkspaceLayout {
         tabs.get(active)
     }
 
+    pub fn active_tab_index_of(&self, pane_id: PaneId) -> Option<usize> {
+        let (_, active) = find_leaf(&self.root, pane_id)?;
+        Some(active)
+    }
+
     pub fn tabs_of(&self, pane_id: PaneId) -> Option<&[TabEntry]> {
         find_leaf(&self.root, pane_id).map(|(tabs, _)| tabs)
     }
