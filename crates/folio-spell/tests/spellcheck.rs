@@ -1177,3 +1177,98 @@ fn hardening_locks_in_dict_merging_diacritics_hyphen_prefixes_prefixes_and_worke
     // SpellWorker cache invalidation on dict_epoch bump (recomputes block when personal dict adds word).
     assert_worker_epoch_invalidation(merged);
 }
+
+#[test]
+fn accepts_novel_stuttering_hyphenation_while_flagging_real_typos() {
+    let dict = SpellDictionary::from_entries([
+        ("i", 1 | PROPER_NOUN_ONLY),
+        ("i'm", 1 | PROPER_NOUN_ONLY),
+        ("it's", 1),
+        ("what", 1),
+        ("that", 1),
+        ("sorry", 1),
+        ("she's", 1),
+        ("baby", 1),
+        ("heidegger", 2 | PROPER_NOUN_ONLY),
+        ("philosophy", 1),
+    ]);
+    let empty = CheckContext::empty();
+
+    for stutter in [
+        "i-it's",
+        "i-it\u{2019}s",
+        "I-it's",
+        "I-I'm",
+        "I-i'm",
+        "I-I",
+        "w-what",
+        "W-what",
+        "w-w-what",
+        "th-that",
+        "Th-that",
+        "s-s-sorry",
+        "sh-she's",
+        "b-ba-baby",
+        "H-heidegger",
+    ] {
+        assert!(
+            dict.check_word(stutter, &empty),
+            "expected novel stutter {stutter:?} to be accepted"
+        );
+    }
+
+    for typo in [
+        "x-what",
+        "x-it's",
+        "i-itss",
+        "ph-philosohy",
+        "th-teh",
+        "mispel-sorry",
+        "b-blarg",
+    ] {
+        assert!(
+            !dict.check_word(typo, &empty),
+            "expected invalid hyphenated typo {typo:?} to still be flagged"
+        );
+    }
+}
+
+#[test]
+fn personal_dictionary_and_session_ignore_match_curly_and_straight_apostrophes() {
+    let dict = SpellDictionary::from_entries([("the", 1), ("lookin", 1)]);
+    let dir = tempdir().expect("tempdir");
+    let pd_path = dir.path().join("dictionary.txt");
+
+    let mut pd = PersonalDictionary::default();
+    assert!(pd.add_word("hippie\u{2019}d"));
+    assert!(pd.contains("hippie\u{2019}d"));
+    assert!(pd.contains("hippie'd"));
+    pd.save_to_path(&pd_path).expect("save personal dict");
+    let reloaded = PersonalDictionary::load_from_path(&pd_path);
+
+    let mut raw_ignore = HashSet::new();
+    raw_ignore.insert("y\u{2019}all".to_owned());
+    let empty_authors = HashSet::new();
+    let ctx = CheckContext {
+        personal: reloaded.words(),
+        session_ignore: &raw_ignore,
+        cited_authors: &empty_authors,
+    };
+
+    assert!(
+        dict.check_word("hippie\u{2019}d", &ctx),
+        "curly-apostrophe word added to PersonalDictionary must check valid"
+    );
+    assert!(
+        dict.check_word("hippie'd", &ctx),
+        "straight-apostrophe equivalent must also check valid"
+    );
+    assert!(
+        dict.check_word("y\u{2019}all", &ctx),
+        "curly-apostrophe word in session_ignore must check valid"
+    );
+    assert!(
+        dict.check_word("y'all", &ctx),
+        "straight-apostrophe equivalent of ignored word must also check valid"
+    );
+}

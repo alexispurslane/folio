@@ -440,17 +440,25 @@ impl BlockSumTree {
 
     /// Moves the block at `from` so it lands at index `to` in O(log B) time.
     pub fn move_block(&mut self, from: usize, to: usize) {
+        self.move_block_range(from, 1, to);
+    }
+
+    /// Moves the contiguous range `from_start..from_start + len` so its first block lands at
+    /// `to_start` in O(log B) time, preserving every moved block's `id`, `generation`, and height.
+    pub fn move_block_range(&mut self, from_start: usize, len: usize, to_start: usize) {
         let n = self.len();
-        if from >= n || n <= 1 {
+        if len == 0 || from_start >= n || from_start + len > n || n <= len {
             return;
         }
-        let target = to.min(n - 1);
-        if from == target {
+        let target = to_start.min(n - len);
+        if from_start == target {
             return;
         }
-        if let Some(item) = self.remove(from) {
-            self.insert(target, item);
-        }
+        let (left, rest) = self.split_at(from_start);
+        let (moved, right) = rest.split_at(len);
+        let without = Self::concat(left, right);
+        let (before, after) = without.split_at(target);
+        *self = Self::concat(Self::concat(before, moved), after);
     }
 
     /// Collects all inline citation occurrences across the document in exact document order

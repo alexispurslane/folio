@@ -1,10 +1,18 @@
 use folio_core::{BlockData, DocumentBuffer};
+use folio_spell::{PersonalDictionary, SpellDictionary};
+use folio_typo::FontLibrary;
+use folio_ui::FolioApp;
+use folio_ui::app::{FolioBootConfig, Message};
 use folio_ui::doc_map::{
-    DocumentMapHit, DocumentMapItemVisual, build_document_map, compute_document_map_layout,
-    focused_document_map_y, hit_test_document_map,
+    DocumentMapHit, DocumentMapItemVisual, build_document_map, compute_document_map_drop_target,
+    compute_document_map_layout, focused_document_map_y, hit_test_document_map,
+    hit_test_document_map_drag_source, viewport_bracket_y_range,
 };
 use folio_ui::match_review::MatchAnchor;
 use std::collections::{BTreeSet, HashMap};
+use std::fs;
+use std::sync::Arc;
+use tempfile::tempdir;
 
 fn sample_rich_document() -> DocumentBuffer {
     DocumentBuffer::from_blocks(vec![
@@ -176,7 +184,7 @@ fn document_map_collapses_heading_subtrees_tracks_hidden_matches_and_hit_tests_c
         other => panic!("expected collapsed heading, got {other:?}"),
     };
 
-    // Clicking the chevron toggles collapse; clicking the title jumps to block 3.
+    // Clicking anywhere on a collapsible heading row (chevron OR title) toggles collapse.
     let mid_y = (h2_item.y_top + h2_item.y_bot) * 0.5;
     assert_eq!(
         hit_test_document_map(&layout, chevron_x + 4.0, mid_y, false),
@@ -184,7 +192,11 @@ fn document_map_collapses_heading_subtrees_tracks_hidden_matches_and_hit_tests_c
     );
     assert_eq!(
         hit_test_document_map(&layout, text_x + 20.0, mid_y, false),
-        Some(DocumentMapHit::Block(3))
+        Some(DocumentMapHit::ToggleCollapse(h2_modal_id))
+    );
+    assert_eq!(
+        hit_test_document_map(&layout, text_x + 20.0, mid_y, true),
+        Some(DocumentMapHit::ToggleCollapse(h2_modal_id))
     );
 
     // Focusing hidden match 1 (inside collapsed table) resolves its scroll Y to the collapsed H2.
@@ -254,5 +266,156 @@ fn document_map_supports_headingless_documents_at_base_indent() {
     assert!(
         first_pill_x <= 12.0,
         "headingless doc should start near left margin, got {first_pill_x}"
+    );
+}
+
+#[test]
+fn document_map_drag_source_and_drop_target_support_blocks_and_heading_subtrees() {
+    let doc = sample_rich_document();
+    let data = build_document_map(&doc, &[], &HashMap::new());
+    let layout = compute_document_map_layout(&data, &BTreeSet::new(), 296.0);
+
+    // Dragging H2 "1. The Modal Turn" (block 3) drags its entire subtree 3..13 even when expanded.
+    let h2_item = &layout.items[3];
+    let h2_mid = (h2_item.y_top + h2_item.y_bot) * 0.5;
+    let h2_range = hit_test_document_map_drag_source(&layout, h2_mid).expect("h2 drag range");
+    assert_eq!(h2_range, 3..13);
+
+    // Dropping inside its own subtree (e.g. onto H3 at block 9) is a no-op -> None.
+    let h3_mid = (layout.items[9].y_top + layout.items[9].y_bot) * 0.5;
+    assert!(
+        compute_document_map_drop_target(&layout, &h2_range, h3_mid).is_none(),
+        "dropping a heading inside its own subtree must be suppressed"
+    );
+
+    // Dropping below block 14 ("2. Objections" body) targets gap 15 (before BibliographyEntry).
+    let obj_body = &layout.items[14];
+    let drop_after_obj = compute_document_map_drop_target(&layout, &h2_range, obj_body.y_bot + 1.0)
+        .expect("drop after objections");
+    assert_eq!(drop_after_obj.target_gap, 15);
+
+    // Auto-generated BibliographyEntry (block 15) is read-only and non-draggable.
+    let bib_mid = (layout.items[15].y_top + layout.items[15].y_bot) * 0.5;
+    assert!(hit_test_document_map_drag_source(&layout, bib_mid).is_none());
+
+    // Dragging a single paragraph (block 4) targets gap 6 when dropped below block 5.
+    let para_mid = (layout.items[4].y_top + layout.items[4].y_bot) * 0.5;
+    let para_range = hit_test_document_map_drag_source(&layout, para_mid).expect("para range");
+    assert_eq!(para_range, 4..5);
+    let drop_below_5 =
+        compute_document_map_drop_target(&layout, &para_range, layout.items[5].y_bot + 1.0)
+            .expect("drop below bullet");
+    assert_eq!(drop_below_5.target_gap, 6);
+
+    // Viewport bracket bounds track visible block ranges accurately.
+    let vp_bounds = viewport_bracket_y_range(&layout, &(3..6)).expect("vp bracket");
+    assert_eq!(vp_bounds.0, layout.items[3].y_top);
+    assert_eq!(vp_bounds.1, layout.items[5].y_bot);
+}
+
+#[test]
+fn document_map_centers_clicked_block_reorders_sections_and_scrolls_viewport_from_wheel() {
+    let mut md = String::from("# Section One\n\n");
+    for i in 0..18 {
+        md.push_str(&format!(
+            "Paragraph {i} explores long-form manuscript navigation and centering.\n\n"
+        ));
+    }
+    md.push_str("## Section Two\n\nSecond section opening paragraph.\n\nSecond section closing paragraph.\n");
+
+    let dir = tempdir().expect("tempdir");
+    let doc_path = dir.path().join("long.md");
+    fs::write(&doc_path, &md).expect("write long.md");
+    let (mut app, _) = FolioApp::boot_with_config(FolioBootConfig {
+        fonts: FontLibrary::load_default(),
+        spell_dict: Arc::new(SpellDictionary::empty()),
+        personal_dict: PersonalDictionary::default(),
+        cli_paths: vec![doc_path],
+        settings_path: Some(dir.path().join("settings.json")),
+        citations_db_path: None,
+        enable_firefox_watcher: false,
+        load_sync_creds: false,
+    });
+    let _ = app.update(Message::ToggleOutline);
+
+    // Give every block explicit measured heights and a realistic viewport height.
+    let (block_10_y, block_10_h, section_two_id) = {
+        let tab_arc = app.tab_models.values().next().expect("tab").clone();
+        let mut tab = tab_arc.lock().expect("tab lock");
+        tab.last_viewport_height = 600.0;
+        let doc_arc = Arc::clone(&tab.doc);
+        let mut doc = doc_arc.lock().expect("doc lock");
+        for i in 0..doc.block_count() {
+            let g = doc.block(i).generation;
+            doc.apply_measured_height(i, g, 80.0);
+        }
+        (
+            doc.block_y_offset(10),
+            f64::from(doc.block(10).height()),
+            doc.block(19).id,
+        )
+    };
+
+    // 1. Clicking block 10 centers it vertically in the 600 px viewport.
+    let _ = app.update(Message::JumpToBlock(10));
+    let scroll_after_jump = app
+        .tab_models
+        .values()
+        .next()
+        .expect("tab")
+        .lock()
+        .expect("tab lock")
+        .scroll_y;
+    let expected_centered = block_10_y + 48.0 + block_10_h * 0.5 - 300.0;
+    assert!(
+        (scroll_after_jump - expected_centered).abs() < 1.0,
+        "clicking a block must center it: got {scroll_after_jump}, expected {expected_centered}"
+    );
+
+    // 2. Scroll wheel on the document map moves the active pane's viewport scroll_y.
+    let _ = app.update(Message::ScrollActivePaneFromMap {
+        delta_y: 162.0,
+        map_viewport_height: 400.0,
+    });
+    let scroll_after_wheel = app
+        .tab_models
+        .values()
+        .next()
+        .expect("tab")
+        .lock()
+        .expect("tab lock")
+        .scroll_y;
+    assert!(
+        (scroll_after_wheel - (scroll_after_jump + 162.0)).abs() < 1.0,
+        "wheel scroll on document map must move the viewport window"
+    );
+
+    // 3. Collapse Section Two, drag it to top (gap 0): stays collapsed and moves whole subtree!
+    let _ = app.update(Message::ToggleDocumentMapSection(section_two_id));
+    let _ = app.update(Message::MoveDocumentMapBlocks {
+        range: 19..22,
+        target_gap: 0,
+    });
+    let state = app.inspect_ui_state();
+    assert_eq!(state.active_doc_blocks[0].1, "Section Two");
+    assert_eq!(
+        state.active_doc_blocks[1].1,
+        "Second section opening paragraph."
+    );
+    assert_eq!(
+        state.active_doc_blocks[2].1,
+        "Second section closing paragraph."
+    );
+    assert_eq!(state.active_doc_blocks[3].1, "Section One");
+    let still_collapsed = app
+        .documents
+        .values()
+        .next()
+        .expect("doc")
+        .collapsed_headings
+        .contains(&section_two_id);
+    assert!(
+        still_collapsed,
+        "dragging a collapsed heading must preserve its collapsed state via stable block ID"
     );
 }

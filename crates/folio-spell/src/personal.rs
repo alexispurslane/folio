@@ -1,5 +1,6 @@
 //! Persistent personal dictionary stored at `$XDG_CONFIG_HOME/folio/dictionary.txt`.
 
+use crate::dict::normalize_word_entry;
 use std::collections::HashSet;
 use std::fs;
 use std::io;
@@ -21,7 +22,8 @@ impl PersonalDictionary {
             .lines()
             .map(str::trim)
             .filter(|l| !l.is_empty() && !l.starts_with('#'))
-            .map(ToOwned::to_owned)
+            .map(normalize_word_entry)
+            .filter(|w| !w.is_empty())
             .collect();
         Self { words }
     }
@@ -66,17 +68,19 @@ impl PersonalDictionary {
         self.save_to_path(&path)
     }
 
-    /// Adds a trimmed word to the personal dictionary. Returns `true` if newly inserted.
+    /// Adds a trimmed, apostrophe-normalized word to the personal dictionary.
+    /// Returns `true` if newly inserted.
     pub fn add_word(&mut self, word: &str) -> bool {
-        let trimmed = word.trim();
-        if trimmed.is_empty() {
+        let normalized = normalize_word_entry(word);
+        if normalized.is_empty() {
             return false;
         }
-        self.words.insert(trimmed.to_owned())
+        self.words.insert(normalized)
     }
 
     pub fn contains(&self, word: &str) -> bool {
-        self.words.contains(word) || self.words.contains(&word.to_lowercase())
+        let normalized = normalize_word_entry(word);
+        self.words.contains(&normalized) || self.words.contains(&normalized.to_lowercase())
     }
 
     pub fn words(&self) -> &HashSet<String> {

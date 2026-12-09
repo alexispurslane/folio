@@ -155,7 +155,9 @@ impl SpellDictionary {
             return true;
         }
         // Hyphenated compounds: valid when every non-empty component is valid (or a
-        // recognized productive prefix like `quasi-`, `onto-`, `meta-`, `non-`).
+        // recognized productive prefix like `quasi-`, `onto-`, `meta-`, `non-`),
+        // or when leading parts represent a literary stutter of a valid final word
+        // (e.g. `i-it's`, `w-what`, `th-that`, `s-s-sorry`, `I-I'm`).
         if word.contains('-') {
             let parts: Vec<&str> = word.split('-').collect();
             if parts.len() >= 2 && parts.iter().all(|p| !p.is_empty()) {
@@ -164,12 +166,39 @@ impl SpellDictionary {
                     self.check_exact_or_possessive(part, ctx)
                         || (i < last_idx && is_hyphen_prefix(part))
                 });
-                if all_ok {
+                if all_ok || self.check_stuttered_hyphenated(word, &parts, ctx) {
                     return true;
                 }
             }
         }
         false
+    }
+
+    fn check_stuttered_hyphenated(
+        &self,
+        full_word: &str,
+        parts: &[&str],
+        ctx: &CheckContext<'_>,
+    ) -> bool {
+        let Some(&final_part) = parts.last() else {
+            return false;
+        };
+        let full_starts_upper = full_word.chars().next().is_some_and(char::is_uppercase);
+        let final_valid = self.check_exact_or_possessive(final_part, ctx)
+            || (full_starts_upper && self.check_exact_or_possessive(&title_case(final_part), ctx));
+        if !final_valid {
+            return false;
+        }
+        let final_lower = normalize_key(final_part);
+        let final_len = final_lower.chars().count();
+        parts[..parts.len() - 1].iter().all(|part| {
+            let p = normalize_key(part);
+            let p_len = p.chars().count();
+            (1..=4).contains(&p_len)
+                && p.chars().all(char::is_alphabetic)
+                && (p_len < final_len || final_len == 1)
+                && final_lower.starts_with(&p)
+        })
     }
 
     fn check_exact_or_possessive(&self, word: &str, ctx: &CheckContext<'_>) -> bool {
@@ -187,14 +216,12 @@ impl SpellDictionary {
     }
 
     fn check_single(&self, word: &str, ctx: &CheckContext<'_>) -> bool {
-        let norm = normalize_apostrophes(word);
+        let norm = normalize_word_entry(word);
         let lower = norm.to_lowercase();
 
-        // 1. Personal dictionary and session ignore list.
-        if ctx.personal.contains(norm.as_ref())
-            || ctx.personal.contains(&lower)
-            || ctx.session_ignore.contains(norm.as_ref())
-            || ctx.session_ignore.contains(&lower)
+        // 1. Personal dictionary and session ignore list (matching straight or curly apostrophes).
+        if set_contains_word(ctx.personal, &norm, &lower)
+            || set_contains_word(ctx.session_ignore, &norm, &lower)
         {
             return true;
         }
@@ -590,11 +617,33 @@ pub(crate) fn is_title_case(s: &str) -> bool {
 }
 
 pub(crate) fn normalize_apostrophes(s: &str) -> std::borrow::Cow<'_, str> {
-    if s.contains('\u{2019}') || s.contains('\u{2018}') {
-        std::borrow::Cow::Owned(s.replace(['\u{2019}', '\u{2018}'], "'"))
+    if s.contains(['\u{2019}', '\u{2018}', '\u{02BC}']) {
+        std::borrow::Cow::Owned(s.replace(['\u{2019}', '\u{2018}', '\u{02BC}'], "'"))
     } else {
         std::borrow::Cow::Borrowed(s)
     }
+}
+
+/// Normalizes a user-supplied dictionary or ignore entry: trims whitespace, converts
+/// typographic apostrophes (`’`, `‘`, `ʼ`) to ASCII `'`, and normalizes Unicode to NFC
+/// while preserving letter casing.
+pub fn normalize_word_entry(word: &str) -> String {
+    normalize_apostrophes(word.trim()).nfc().collect()
+}
+
+fn set_contains_word(set: &HashSet<String>, norm: &str, lower: &str) -> bool {
+    if set.is_empty() {
+        return false;
+    }
+    if set.contains(norm) || set.contains(lower) {
+        return true;
+    }
+    if norm.contains('\'') {
+        let curly = norm.replace('\'', "\u{2019}");
+        let curly_lower = lower.replace('\'', "\u{2019}");
+        return set.contains(&curly) || set.contains(&curly_lower);
+    }
+    false
 }
 
 pub(crate) fn normalize_key(s: &str) -> String {

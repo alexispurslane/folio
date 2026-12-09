@@ -1010,7 +1010,11 @@ impl FolioApp {
             Message::IgnoreWordInSession(word) => {
                 self.context_menu = None;
                 self.input.editor_has_focus = true;
-                if self.session_ignore_words.insert(word.clone()) {
+                let normalized = folio_spell::normalize_word_entry(&word);
+                let inserted = !normalized.is_empty()
+                    && (self.session_ignore_words.insert(normalized.clone())
+                        | self.session_ignore_words.insert(normalized.to_lowercase()));
+                if inserted {
                     self.services
                         .spell_ignore
                         .store(Arc::new(self.session_ignore_words.clone()));

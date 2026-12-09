@@ -1,6 +1,8 @@
 use super::{
-    DocumentMapData, DocumentMapHit, DocumentMapItem, DocumentMapItemVisual, DocumentMapLayout,
-    DocumentMapPill, PAD_X, compute_document_map_layout, hit_test_document_map,
+    DocumentMapData, DocumentMapDropTarget, DocumentMapHit, DocumentMapItem, DocumentMapItemVisual,
+    DocumentMapLayout, DocumentMapPill, PAD_X, compute_document_map_drop_target,
+    compute_document_map_layout, hit_test_document_map, hit_test_document_map_drag_source,
+    hit_test_document_map_item_index, viewport_bracket_y_range,
 };
 use crate::match_review::MatchReviewColors;
 use crate::theme::ThemePalette;
@@ -10,13 +12,23 @@ use iced::advanced::text::{self as adv_text, Renderer as TextRenderer};
 use iced::advanced::widget::Operation;
 use iced::advanced::widget::tree::{self, Tree};
 use iced::advanced::{Clipboard, Shell, Widget};
-use iced::mouse;
 use iced::{
-    Background, Border, Color, Element, Event, Font, Length, Pixels, Point, Rectangle, Shadow, Size,
+    Background, Border, Color, Element, Event, Font, Length, Pixels, Point, Rectangle, Shadow,
+    Size, keyboard, mouse,
 };
 use std::collections::BTreeSet;
 use std::ops::Range;
 use std::sync::Arc;
+
+const DRAG_THRESHOLD_PX: f32 = 5.0;
+
+struct DocMapPress {
+    start_pos: Point,
+    hit: Option<DocumentMapHit>,
+    drag_range: Option<Range<usize>>,
+    dragging: bool,
+    drop_target: Option<DocumentMapDropTarget>,
+}
 
 #[derive(Default)]
 struct DocMapWidgetState {
@@ -24,6 +36,8 @@ struct DocMapWidgetState {
     cached_collapsed: Option<Arc<BTreeSet<u64>>>,
     cached_width_q: u32,
     layout: DocumentMapLayout,
+    press: Option<DocMapPress>,
+    hovered_item: Option<usize>,
 }
 
 impl DocMapWidgetState {
@@ -64,11 +78,19 @@ pub struct UnifiedDocumentMapView {
     pub palette: ThemePalette,
 }
 
-/// Callbacks dispatched when clicking chevrons, highlighted matches, or blocks in the map.
+/// Callback invoked when dragging a block or heading subtree to a target block gap.
+pub type MoveBlocksHandler<Message> = Box<dyn Fn(Range<usize>, usize) -> Message>;
+
+/// Callback invoked when scrolling the wheel over the document map `(delta_y_px, visible_height)`.
+pub type ScrollViewportHandler<Message> = Box<dyn Fn(f64, f32) -> Message>;
+
+/// Callbacks dispatched when clicking, dragging, or scrolling inside the document map.
 pub struct UnifiedDocumentMapHandlers<Message> {
     pub on_toggle_collapse: Option<Box<dyn Fn(u64) -> Message>>,
     pub on_select_match: Box<dyn Fn(usize) -> Message>,
     pub on_select_block: Box<dyn Fn(usize) -> Message>,
+    pub on_move_blocks: Option<MoveBlocksHandler<Message>>,
+    pub on_scroll_viewport: Option<ScrollViewportHandler<Message>>,
 }
 
 /// Virtualized unified interactive document map widget shared by Outline, Search, and Spelling.
@@ -200,19 +222,9 @@ fn draw_viewport_bracket<Renderer: iced::advanced::graphics::core::Renderer>(
     bounds: Rectangle,
     accent: [f32; 4],
 ) {
-    let mut min_y = f32::INFINITY;
-    let mut max_y = f32::NEG_INFINITY;
-    for it in &layout.items {
-        let overlaps =
-            it.block_idx < viewport_blocks.end && it.covered_block_end > viewport_blocks.start;
-        if overlaps {
-            min_y = min_y.min(it.y_top);
-            max_y = max_y.max(it.y_bot);
-        }
-    }
-    if !min_y.is_finite() || !max_y.is_finite() {
+    let Some((min_y, max_y)) = viewport_bracket_y_range(layout, viewport_blocks) else {
         return;
-    }
+    };
     let band = Rectangle {
         x: bounds.x + 4.0,
         y: bounds.y + (min_y - 3.0).max(2.0),
@@ -232,6 +244,86 @@ fn draw_viewport_bracket<Renderer: iced::advanced::graphics::core::Renderer>(
         rail,
         Color::from_rgba(accent[0], accent[1], accent[2], 0.85),
         1.5,
+    );
+}
+
+fn draw_hover_or_drag_highlights<Renderer: iced::advanced::graphics::core::Renderer>(
+    renderer: &mut Renderer,
+    state: &DocMapWidgetState,
+    bounds: Rectangle,
+    dp: &DrawPalette,
+) {
+    if let Some(ref press) = state.press
+        && press.dragging
+        && let Some(ref range) = press.drag_range
+    {
+        let drag_tint = Color::from_rgba(dp.accent.r, dp.accent.g, dp.accent.b, 0.16);
+        for it in &state.layout.items {
+            if it.block_idx >= range.start && it.block_idx < range.end {
+                let row_rect = Rectangle {
+                    x: bounds.x + 6.0,
+                    y: bounds.y + it.y_top - 1.5,
+                    width: (bounds.width - 12.0).max(12.0),
+                    height: (it.y_bot - it.y_top + 3.0).max(6.0),
+                };
+                fill_simple_quad(renderer, row_rect, drag_tint, 4.0);
+            }
+        }
+        return;
+    }
+
+    if let Some(hover_idx) = state.hovered_item
+        && let Some(it) = state.layout.items.get(hover_idx)
+    {
+        let hover_tint = Color::from_rgba(dp.muted_ink.r, dp.muted_ink.g, dp.muted_ink.b, 0.09);
+        let row_rect = Rectangle {
+            x: bounds.x + 6.0,
+            y: bounds.y + it.y_top - 1.5,
+            width: (bounds.width - 12.0).max(12.0),
+            height: (it.y_bot - it.y_top + 3.0).max(6.0),
+        };
+        fill_simple_quad(renderer, row_rect, hover_tint, 4.0);
+    }
+}
+
+fn draw_drop_indicator<Renderer: iced::advanced::graphics::core::Renderer>(
+    renderer: &mut Renderer,
+    state: &DocMapWidgetState,
+    bounds: Rectangle,
+    accent: Color,
+) {
+    let Some(ref press) = state.press else {
+        return;
+    };
+    if !press.dragging {
+        return;
+    }
+    let Some(target) = press.drop_target else {
+        return;
+    };
+    let y = bounds.y + target.line_y;
+    let bar_x = bounds.x + 8.0;
+    let bar_w = (bounds.width - 16.0).max(16.0);
+    fill_simple_quad(
+        renderer,
+        Rectangle::new(Point::new(bar_x, y - 1.0), Size::new(bar_w, 2.0)),
+        accent,
+        1.0,
+    );
+    fill_simple_quad(
+        renderer,
+        Rectangle::new(Point::new(bar_x - 2.5, y - 2.5), Size::new(5.0, 5.0)),
+        accent,
+        2.5,
+    );
+    fill_simple_quad(
+        renderer,
+        Rectangle::new(
+            Point::new(bar_x + bar_w - 2.5, y - 2.5),
+            Size::new(5.0, 5.0),
+        ),
+        accent,
+        2.5,
     );
 }
 
@@ -735,6 +827,128 @@ fn draw_item<Renderer>(
     }
 }
 
+impl<Message> UnifiedDocumentMap<Message> {
+    fn dispatch_click_hit(&self, hit: DocumentMapHit, shell: &mut Shell<'_, Message>) {
+        match hit {
+            DocumentMapHit::ToggleCollapse(block_id) => {
+                if let Some(ref on_toggle) = self.handlers.on_toggle_collapse {
+                    shell.publish(on_toggle(block_id));
+                }
+            }
+            DocumentMapHit::Match(idx) => {
+                shell.publish((self.handlers.on_select_match)(idx));
+            }
+            DocumentMapHit::Block(blk) => {
+                shell.publish((self.handlers.on_select_block)(blk));
+            }
+        }
+    }
+
+    fn handle_wheel_event(
+        &self,
+        delta: mouse::ScrollDelta,
+        visible: Option<Rectangle>,
+        cursor: mouse::Cursor,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        let Some(vis) = visible else {
+            return;
+        };
+        if !cursor.is_over(vis) {
+            return;
+        }
+        let Some(ref on_scroll) = self.handlers.on_scroll_viewport else {
+            return;
+        };
+        let dy = match delta {
+            mouse::ScrollDelta::Lines { y, .. } => -f64::from(y) * 54.0,
+            mouse::ScrollDelta::Pixels { y, .. } => -f64::from(y),
+        };
+        shell.publish(on_scroll(dy, vis.height));
+        shell.capture_event();
+    }
+
+    fn handle_press_event(
+        &self,
+        state: &mut DocMapWidgetState,
+        bounds: Rectangle,
+        pos: Point,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        let computed =
+            state.ensure_layout(&self.view.data, &self.view.collapsed_headings, bounds.width);
+        let hit = hit_test_document_map(computed, pos.x, pos.y, self.view.show_highlights);
+        let drag_range = if self.handlers.on_move_blocks.is_some() {
+            hit_test_document_map_drag_source(computed, pos.y)
+        } else {
+            None
+        };
+        if hit.is_some() || drag_range.is_some() {
+            state.press = Some(DocMapPress {
+                start_pos: pos,
+                hit,
+                drag_range,
+                dragging: false,
+                drop_target: None,
+            });
+            shell.capture_event();
+        }
+    }
+
+    fn handle_cursor_moved_event(
+        &self,
+        state: &mut DocMapWidgetState,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        if let Some(ref mut press) = state.press {
+            let Some(win_pos) = cursor.position() else {
+                return;
+            };
+            let local_pos = Point::new(win_pos.x - bounds.x, win_pos.y - bounds.y);
+            if let Some(ref range) = press.drag_range {
+                if !press.dragging && press.start_pos.distance(local_pos) >= DRAG_THRESHOLD_PX {
+                    press.dragging = true;
+                }
+                if press.dragging {
+                    press.drop_target =
+                        compute_document_map_drop_target(&state.layout, range, local_pos.y);
+                    shell.request_redraw();
+                }
+            }
+            return;
+        }
+
+        let next_hover = cursor
+            .position_in(bounds)
+            .and_then(|pos| hit_test_document_map_item_index(&state.layout, pos.y));
+        if next_hover != state.hovered_item {
+            state.hovered_item = next_hover;
+            shell.request_redraw();
+        }
+    }
+
+    fn handle_release_event(&self, state: &mut DocMapWidgetState, shell: &mut Shell<'_, Message>) {
+        let Some(press) = state.press.take() else {
+            return;
+        };
+        if press.dragging {
+            if let (Some(range), Some(target), Some(on_move)) = (
+                press.drag_range,
+                press.drop_target,
+                self.handlers.on_move_blocks.as_ref(),
+            ) {
+                shell.publish(on_move(range, target.target_gap));
+            }
+        } else if let Some(hit) = press.hit {
+            self.dispatch_click_hit(hit, shell);
+        }
+        shell.request_redraw();
+        shell.capture_event();
+    }
+}
+
 impl<Message, Theme, Renderer> Widget<Message, Theme, Renderer> for UnifiedDocumentMap<Message>
 where
     Renderer: iced::advanced::graphics::core::Renderer + TextRenderer<Font = Font>,
@@ -803,36 +1017,45 @@ where
         _renderer: &Renderer,
         _clipboard: &mut dyn Clipboard,
         shell: &mut Shell<'_, Message>,
-        _viewport: &Rectangle,
+        viewport: &Rectangle,
     ) {
-        let Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) = event else {
-            return;
-        };
         let bounds = layout.bounds();
-        let Some(pos) = cursor.position_in(bounds) else {
-            return;
-        };
+        let visible = bounds.intersection(viewport);
         let state = tree.state.downcast_mut::<DocMapWidgetState>();
-        let computed =
-            state.ensure_layout(&self.view.data, &self.view.collapsed_headings, bounds.width);
-        let Some(hit) = hit_test_document_map(computed, pos.x, pos.y, self.view.show_highlights)
-        else {
-            return;
-        };
-        match hit {
-            DocumentMapHit::ToggleCollapse(block_id) => {
-                if let Some(ref on_toggle) = self.handlers.on_toggle_collapse {
-                    shell.publish(on_toggle(block_id));
+
+        match event {
+            Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
+                self.handle_wheel_event(*delta, visible, cursor, shell);
+            }
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                if visible.is_some_and(|v| cursor.is_over(v))
+                    && let Some(pos) = cursor.position_in(bounds)
+                {
+                    self.handle_press_event(state, bounds, pos, shell);
                 }
             }
-            DocumentMapHit::Match(idx) => {
-                shell.publish((self.handlers.on_select_match)(idx));
+            Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                let effective_cursor =
+                    if state.press.is_some() || visible.is_some_and(|v| cursor.is_over(v)) {
+                        cursor
+                    } else {
+                        mouse::Cursor::Unavailable
+                    };
+                self.handle_cursor_moved_event(state, bounds, effective_cursor, shell);
             }
-            DocumentMapHit::Block(blk) => {
-                shell.publish((self.handlers.on_select_block)(blk));
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                self.handle_release_event(state, shell);
             }
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                ..
+            }) if state.press.as_ref().is_some_and(|p| p.dragging) => {
+                state.press = None;
+                shell.request_redraw();
+                shell.capture_event();
+            }
+            _ => {}
         }
-        shell.capture_event();
     }
 
     fn mouse_interaction(
@@ -840,17 +1063,20 @@ where
         tree: &Tree,
         layout: Layout<'_>,
         cursor: mouse::Cursor,
-        _viewport: &Rectangle,
+        viewport: &Rectangle,
         _renderer: &Renderer,
     ) -> mouse::Interaction {
+        let state = tree.state.downcast_ref::<DocMapWidgetState>();
+        if state.press.as_ref().is_some_and(|p| p.dragging) {
+            return mouse::Interaction::Grabbing;
+        }
         let bounds = layout.bounds();
-        if let Some(pos) = cursor.position_in(bounds) {
-            let state = tree.state.downcast_ref::<DocMapWidgetState>();
-            if hit_test_document_map(&state.layout, pos.x, pos.y, self.view.show_highlights)
-                .is_some()
-            {
-                return mouse::Interaction::Pointer;
-            }
+        let visible = bounds.intersection(viewport);
+        if visible.is_some_and(|v| cursor.is_over(v))
+            && let Some(pos) = cursor.position_in(bounds)
+            && hit_test_document_map_item_index(&state.layout, pos.y).is_some()
+        {
+            return mouse::Interaction::Pointer;
         }
         mouse::Interaction::default()
     }
@@ -909,6 +1135,7 @@ where
             if let Some(ref vp_blocks) = self.view.viewport_blocks {
                 draw_viewport_bracket(renderer, computed, vp_blocks, bounds, p.accent);
             }
+            draw_hover_or_drag_highlights(renderer, state, bounds, &dp);
             for item in &computed.items[start_idx..] {
                 if item.y_top > vis_bot {
                     break;
@@ -916,6 +1143,7 @@ where
                 let pills = &computed.pills[item.pill_start..item.pill_end];
                 draw_item(renderer, item, pills, bounds, &dp);
             }
+            draw_drop_indicator(renderer, state, bounds, dp.accent);
         });
     }
 }

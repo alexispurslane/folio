@@ -139,7 +139,7 @@ impl<Message> DocumentWidget<Message> {
             if let Ok(mut tab) = self.tab.lock() {
                 let doc_arc = Arc::clone(&tab.doc);
                 let sync_images = if let Ok(doc) = doc_arc.lock() {
-                    let sync = apply_wheel_scroll(&mut tab, &doc, dy, bounds.height);
+                    let sync = tab.apply_scroll_delta(&doc, dy, bounds.height);
                     shell.request_redraw();
                     shell.capture_event();
                     sync
@@ -1088,35 +1088,34 @@ impl<Message> DocumentWidget<Message> {
     }
 }
 
-fn apply_wheel_scroll(
-    tab: &mut LiveTabModel,
-    doc: &DocumentBuffer,
-    dy: f64,
-    viewport_height: f32,
-) -> bool {
-    let old_scroll = tab.scroll_y;
-    let max_scroll = (doc.total_height() - f64::from(viewport_height) + 200.0).max(0.0);
-    tab.scroll_y = (tab.scroll_y + dy).clamp(0.0, max_scroll);
-    let applied_dy = (tab.scroll_y - old_scroll) as f32;
-    if applied_dy.abs() <= 0.01 {
-        return false;
+impl LiveTabModel {
+    /// Applies vertical scroll `dy` clamped to document bounds and shifts cached visible rects.
+    /// Returns `true` when `scroll_y` actually moved.
+    pub(crate) fn apply_scroll_delta(
+        &mut self,
+        doc: &DocumentBuffer,
+        dy: f64,
+        viewport_height: f32,
+    ) -> bool {
+        let old_scroll = self.scroll_y;
+        let max_scroll = (doc.total_height() - f64::from(viewport_height) + 200.0).max(0.0);
+        self.scroll_y = (self.scroll_y + dy).clamp(0.0, max_scroll);
+        let applied_dy = (self.scroll_y - old_scroll) as f32;
+        if applied_dy.abs() <= 0.01 {
+            return false;
+        }
+        for img in &mut self.visible_images {
+            img.y -= applied_dy;
+        }
+        for br in &mut self.visible_blocks {
+            br.y -= applied_dy;
+            br.grip_y -= applied_dy;
+        }
+        for cit in &mut self.visible_citations {
+            cit.y -= applied_dy;
+        }
+        true
     }
-    for img in &mut tab.visible_images {
-        img.y -= applied_dy;
-    }
-    for br in &mut tab.visible_blocks {
-        br.y -= applied_dy;
-        br.grip_y -= applied_dy;
-    }
-    for cit in &mut tab.visible_citations {
-        cit.y -= applied_dy;
-    }
-    let doc_top = (tab.scroll_y - 48.0).max(0.0);
-    let vis = doc.visible_blocks(doc_top, f64::from(viewport_height) + 180.0);
-    let has_vis_image = vis
-        .into_iter()
-        .any(|idx| matches!(doc.block(idx).data, BlockData::Image { .. }));
-    !tab.visible_images.is_empty() || has_vis_image
 }
 
 fn update_hover_state(

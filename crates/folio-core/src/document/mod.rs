@@ -139,6 +139,11 @@ enum BlockUndoOp {
         from: usize,
         to: usize,
     },
+    MoveBlockRange {
+        from_start: usize,
+        to_start: usize,
+        len: usize,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -622,6 +627,29 @@ impl DocumentBuffer {
                     BlockUndoOp::MoveBlock {
                         from: cur_from,
                         to: cur_to,
+                    },
+                    lo..hi,
+                )
+            }
+            BlockUndoOp::MoveBlockRange {
+                from_start,
+                to_start,
+                len,
+            } => {
+                let count = self.block_count();
+                let span = (*len).min(count);
+                let max_start = count.saturating_sub(span);
+                let cur_from = (*to_start).min(max_start);
+                let cur_to = (*from_start).min(max_start);
+                self.tree.move_block_range(cur_from, span, cur_to);
+                self.version += 1;
+                let lo = cur_from.min(cur_to);
+                let hi = (cur_from.max(cur_to) + span).min(count);
+                (
+                    BlockUndoOp::MoveBlockRange {
+                        from_start: cur_from,
+                        to_start: cur_to,
+                        len: span,
                     },
                     lo..hi,
                 )

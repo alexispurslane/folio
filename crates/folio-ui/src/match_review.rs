@@ -336,6 +336,8 @@ impl<Message> DocumentMatchMinimap<Message> {
                 on_toggle_collapse: None,
                 on_select_match: Box::new(on_select_match),
                 on_select_block: Box::new(on_select_block),
+                on_move_blocks: None,
+                on_scroll_viewport: None,
             },
         ))
     }
@@ -373,11 +375,9 @@ pub struct MatchReviewPanelSpec<'a, Message> {
     /// Quiet shortcut cue aligned right in the Document Map header.
     pub map_hint: &'a str,
     pub map_view: UnifiedDocumentMapView,
+    pub map_handlers: UnifiedDocumentMapHandlers<Message>,
     pub minimap_scroll_id: &'static str,
     pub palette: ThemePalette,
-    pub on_toggle_collapse: Box<dyn Fn(u64) -> Message>,
-    pub on_select_match: Box<dyn Fn(usize) -> Message>,
-    pub on_select_block: Box<dyn Fn(usize) -> Message>,
 }
 
 /// Renders the shared flat-hairline Match Review panel layout: top feature header,
@@ -446,15 +446,8 @@ pub fn view_match_review_panel<'a, Message: Clone + 'a>(
     .align_y(Alignment::Center)
     .spacing(6);
 
-    let map_widget: Element<'a, Message> = UnifiedDocumentMap::new(
-        spec.map_view,
-        UnifiedDocumentMapHandlers {
-            on_toggle_collapse: Some(spec.on_toggle_collapse),
-            on_select_match: spec.on_select_match,
-            on_select_block: spec.on_select_block,
-        },
-    )
-    .into();
+    let map_widget: Element<'a, Message> =
+        UnifiedDocumentMap::new(spec.map_view, spec.map_handlers).into();
 
     let map_zone = container(
         column![

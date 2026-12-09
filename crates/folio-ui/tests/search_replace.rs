@@ -554,3 +554,33 @@ fn context_undo_recomputes_active_search_matches_and_overlay() {
         "ContextUndo must restore wgpu search highlight overlay spans immediately"
     );
 }
+
+#[test]
+fn spelling_ignore_and_add_clear_curly_apostrophe_words_immediately() {
+    let dict = Arc::new(SpellDictionary::from_entries([
+        ("she", 1),
+        ("was", 1),
+        ("and", 1),
+        ("so", 1),
+    ]));
+    let md = "She was hippie\u{2019}d and y\u{2019}all.";
+    let (mut app, _dir) = boot_test_app_with_dict(md, dict);
+    app.flush_background_workers_sync();
+    assert_eq!(app.inspect_ui_state().spell_issue_count, 2);
+
+    let _ = app.update(Message::IgnoreWordInSession("hippie\u{2019}d".into()));
+    app.flush_background_workers_sync();
+    assert_eq!(
+        app.inspect_ui_state().spell_issue_count,
+        1,
+        "ignoring a curly-apostrophe word must clear it immediately"
+    );
+
+    let _ = app.update(Message::AddWordToDictionary("y\u{2019}all".into()));
+    app.flush_background_workers_sync();
+    assert_eq!(
+        app.inspect_ui_state().spell_issue_count,
+        0,
+        "adding a curly-apostrophe word to personal dictionary must clear it immediately"
+    );
+}

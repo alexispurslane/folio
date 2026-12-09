@@ -676,6 +676,54 @@ impl DocumentBuffer {
         }
     }
 
+    /// Moves the contiguous range `range` to gap index `target_gap` (`0..=block_count()`)
+    /// in O(log B) time as ONE atomic undoable step, preserving every moved block's `id`,
+    /// `generation`, and measured height.
+    pub fn move_block_range(
+        &mut self,
+        range: Range<usize>,
+        target_gap: usize,
+        cursor_before: DocPos,
+    ) -> EditOutcome {
+        let count = self.block_count();
+        let start = range.start.min(count);
+        let end = range.end.min(count).max(start);
+        let span = end - start;
+        let gap = target_gap.min(count);
+        if span == 0 || count <= span || (gap >= start && gap <= end) {
+            return EditOutcome {
+                version: self.version,
+                dirty_blocks: 0..0,
+                new_cursor: self.clamp_pos(cursor_before),
+            };
+        }
+        let to_start = if gap > end { gap - span } else { gap };
+        let cursor_before = self.clamp_pos(cursor_before);
+        self.undo_cursor = None;
+        self.redo_indices.clear();
+
+        self.tree.move_block_range(start, span, to_start);
+        self.version += 1;
+        let cursor_after = DocPos::new(to_start, 0);
+        self.undo_log.push(UndoRecord {
+            op: BlockUndoOp::MoveBlockRange {
+                from_start: start,
+                to_start,
+                len: span,
+            },
+            cursor_before,
+            cursor_after,
+        });
+
+        let lo = start.min(to_start);
+        let hi = (start.max(to_start) + span).min(count);
+        EditOutcome {
+            version: self.version,
+            dirty_blocks: lo..hi,
+            new_cursor: cursor_after,
+        }
+    }
+
     /// Updates an existing `Image` block's file path and caption as one undoable step.
     pub fn set_image_block(
         &mut self,

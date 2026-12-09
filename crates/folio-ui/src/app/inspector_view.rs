@@ -520,6 +520,26 @@ impl FolioApp {
         .into()
     }
 
+    pub(super) fn doc_map_handlers(
+        &self,
+        on_select_match: impl Fn(usize) -> Message + 'static,
+    ) -> UnifiedDocumentMapHandlers<Message> {
+        UnifiedDocumentMapHandlers {
+            on_toggle_collapse: Some(Box::new(Message::ToggleDocumentMapSection)),
+            on_select_match: Box::new(on_select_match),
+            on_select_block: Box::new(Message::JumpToBlock),
+            on_move_blocks: Some(Box::new(|range, target_gap| {
+                Message::MoveDocumentMapBlocks { range, target_gap }
+            })),
+            on_scroll_viewport: Some(Box::new(|delta_y, map_viewport_height| {
+                Message::ScrollActivePaneFromMap {
+                    delta_y,
+                    map_viewport_height,
+                }
+            })),
+        }
+    }
+
     fn view_outline_drawer(&self) -> Element<'_, Message> {
         let p = self.theme.palette();
         if self.active_document().is_none() {
@@ -544,11 +564,7 @@ impl FolioApp {
                 },
                 palette: p,
             },
-            UnifiedDocumentMapHandlers {
-                on_toggle_collapse: Some(Box::new(Message::ToggleDocumentMapSection)),
-                on_select_match: Box::new(Message::JumpToBlock),
-                on_select_block: Box::new(Message::JumpToBlock),
-            },
+            self.doc_map_handlers(Message::JumpToBlock),
         )
         .into();
 
@@ -713,11 +729,9 @@ impl FolioApp {
                 },
                 palette: p,
             },
+            map_handlers: self.doc_map_handlers(Message::FocusSpellingIssueAt),
             minimap_scroll_id: "spelling-minimap-scroll",
             palette: p,
-            on_toggle_collapse: Box::new(Message::ToggleDocumentMapSection),
-            on_select_match: Box::new(Message::FocusSpellingIssueAt),
-            on_select_block: Box::new(Message::JumpToBlock),
         })
     }
 }

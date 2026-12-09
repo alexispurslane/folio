@@ -122,9 +122,13 @@ pub enum DocumentMapItemVisual {
 pub struct DocumentMapItem {
     pub block_idx: usize,
     pub block_id: u64,
-    /// Exclusive upper block index owned by this item (greater than `block_idx + 1` for
-    /// collapsed headings that absorb descendant blocks).
+    /// Exclusive upper block index owned by this visible row (greater than `block_idx + 1`
+    /// for collapsed headings that absorb descendant blocks).
     pub covered_block_end: usize,
+    /// Exclusive upper block index owned by this block's logical subtree when dragged
+    /// (`block_idx + 1` for body blocks, or full heading section end for headings regardless
+    /// of whether they are currently collapsed or expanded).
+    pub subtree_block_end: usize,
     pub y_top: f32,
     pub y_bot: f32,
     pub pill_start: usize,
@@ -148,6 +152,15 @@ pub enum DocumentMapHit {
     ToggleCollapse(u64),
     Match(usize),
     Block(usize),
+}
+
+/// Resolved insertion gap when dragging a block or heading subtree inside `UnifiedDocumentMap`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DocumentMapDropTarget {
+    /// Target gap index (`0..=block_count`) where the dragged block range will be inserted.
+    pub target_gap: usize,
+    /// Local Y coordinate inside the document map where the horizontal drop bar renders.
+    pub line_y: f32,
 }
 
 pub(crate) fn tokenize_words_for_block(
@@ -437,6 +450,7 @@ impl<'a> LayoutCursor<'a> {
             } else {
                 blk.block_idx + 1
             },
+            subtree_block_end: end_idx,
             y_top,
             y_bot,
             pill_start: pill_pos,
@@ -593,6 +607,7 @@ impl<'a> LayoutCursor<'a> {
             block_idx: blk.block_idx,
             block_id: blk.block_id,
             covered_block_end: blk.block_idx + 1,
+            subtree_block_end: blk.block_idx + 1,
             y_top,
             y_bot,
             pill_start,
@@ -661,7 +676,7 @@ fn hit_test_item_pills(
     None
 }
 
-/// Hit-tests `(local_x, local_y)` against laid-out chevrons, highlighted matches, and blocks.
+/// Hit-tests `(local_x, local_y)` against collapsible headings, highlighted matches, and blocks.
 pub fn hit_test_document_map(
     layout: &DocumentMapLayout,
     local_x: f32,
@@ -675,17 +690,13 @@ pub fn hit_test_document_map(
     let lo = idx.saturating_sub(1);
     let hi = (idx + 1).min(layout.items.len());
 
-    // Priority 1: disclosure chevron on collapsible headings.
+    // Priority 1: anywhere across a collapsible heading row toggles collapse/expand.
     for it in &layout.items[lo..hi] {
         if local_y >= it.y_top - 2.0
             && local_y <= it.y_bot + 2.0
             && let DocumentMapItemVisual::Heading {
-                has_children: true,
-                chevron_x,
-                ..
+                has_children: true, ..
             } = it.visual
-            && local_x >= chevron_x - 4.0
-            && local_x <= chevron_x + CHEVRON_W + 1.0
         {
             return Some(DocumentMapHit::ToggleCollapse(it.block_id));
         }
@@ -702,27 +713,111 @@ pub fn hit_test_document_map(
         }
     }
 
-    // Priority 3: item row itself (non-prose match, collapsed section match, or block jump).
+    // Priority 3: body block row or leaf heading (highlighted match or centered block jump).
     for it in &layout.items[lo..hi] {
         if local_y >= it.y_top - 2.5 && local_y <= it.y_bot + 2.5 {
-            if show_highlights {
-                if let Some(m_idx) = it.first_match {
-                    return Some(DocumentMapHit::Match(m_idx));
-                }
-                if let DocumentMapItemVisual::Heading {
-                    collapsed: true,
-                    collapsed_first_match: Some(m_idx),
-                    ..
-                } = it.visual
-                {
-                    return Some(DocumentMapHit::Match(m_idx));
-                }
+            if show_highlights && let Some(m_idx) = it.first_match {
+                return Some(DocumentMapHit::Match(m_idx));
             }
             return Some(DocumentMapHit::Block(it.block_idx));
         }
     }
 
     None
+}
+
+/// Returns the visible item index at `local_y` (used for hover highlights and drag start).
+pub(crate) fn hit_test_document_map_item_index(
+    layout: &DocumentMapLayout,
+    local_y: f32,
+) -> Option<usize> {
+    if layout.items.is_empty() {
+        return None;
+    }
+    let idx = layout.items.partition_point(|it| it.y_bot + 2.5 < local_y);
+    let lo = idx.saturating_sub(1);
+    let hi = (idx + 1).min(layout.items.len());
+    (lo..hi).find(|&i| {
+        let it = &layout.items[i];
+        local_y >= it.y_top - 2.5 && local_y <= it.y_bot + 2.5
+    })
+}
+
+/// Resolves the draggable block range (`block_idx..subtree_block_end`) under `local_y`.
+/// Auto-generated `BibliographyEntry` items are read-only and return `None`.
+pub fn hit_test_document_map_drag_source(
+    layout: &DocumentMapLayout,
+    local_y: f32,
+) -> Option<Range<usize>> {
+    let idx = hit_test_document_map_item_index(layout, local_y)?;
+    let item = &layout.items[idx];
+    if matches!(item.visual, DocumentMapItemVisual::BibliographyEntry) {
+        return None;
+    }
+    Some(item.block_idx..item.subtree_block_end)
+}
+
+/// Resolves the drop insertion gap and horizontal bar Y position for dragging `drag_range`
+/// to `local_y`. Returns `None` when `local_y` maps to a no-op gap inside `drag_range`.
+pub fn compute_document_map_drop_target(
+    layout: &DocumentMapLayout,
+    drag_range: &Range<usize>,
+    local_y: f32,
+) -> Option<DocumentMapDropTarget> {
+    let movable_len = layout
+        .items
+        .iter()
+        .position(|it| matches!(it.visual, DocumentMapItemVisual::BibliographyEntry))
+        .unwrap_or(layout.items.len());
+    let movable = &layout.items[..movable_len];
+    if movable.is_empty() {
+        return None;
+    }
+
+    let first_mid = (movable[0].y_top + movable[0].y_bot) * 0.5;
+    let (target_gap, line_y) = if local_y < first_mid {
+        (movable[0].block_idx, (movable[0].y_top - 2.5).max(3.0))
+    } else {
+        let mut after_idx = 0usize;
+        for (i, it) in movable.iter().enumerate() {
+            if (it.y_top + it.y_bot) * 0.5 <= local_y {
+                after_idx = i;
+            } else {
+                break;
+            }
+        }
+        let gap = movable[after_idx].covered_block_end;
+        let y = if after_idx + 1 < movable.len() {
+            (movable[after_idx].y_bot + movable[after_idx + 1].y_top) * 0.5
+        } else {
+            movable[after_idx].y_bot + 3.0
+        };
+        (gap, y)
+    };
+
+    if target_gap >= drag_range.start && target_gap <= drag_range.end {
+        return None;
+    }
+    Some(DocumentMapDropTarget { target_gap, line_y })
+}
+
+/// Computes the vertical `(min_y, max_y)` bounds of the viewport reading bracket for
+/// `viewport_blocks` inside `layout`.
+pub fn viewport_bracket_y_range(
+    layout: &DocumentMapLayout,
+    viewport_blocks: &Range<usize>,
+) -> Option<(f32, f32)> {
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for it in &layout.items {
+        let overlaps =
+            it.block_idx < viewport_blocks.end && it.covered_block_end > viewport_blocks.start;
+        if overlaps {
+            min_y = min_y.min(it.y_top);
+            max_y = max_y.max(it.y_bot);
+        }
+    }
+    (min_y.is_finite() && max_y.is_finite()).then_some((min_y, max_y))
 }
 
 /// Computes the Y coordinate of `focused_match_idx` inside the document map (falling back

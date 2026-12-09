@@ -90,6 +90,8 @@ impl FolioApp {
             | Message::SelectLeftDrawer(_)
             | Message::ToggleLeftDrawer(_)
             | Message::ToggleDocumentMapSection(_)
+            | Message::MoveDocumentMapBlocks { .. }
+            | Message::ScrollActivePaneFromMap { .. }
             | Message::ToggleRightPanel
             | Message::SelectRightDrawer(_)
             | Message::ToggleDrawer(_)
@@ -133,6 +135,12 @@ impl FolioApp {
             | Message::ContextRedo
             | Message::ContextInsertCitation => self.update_context_menu(message),
 
+            other => self.update_editing_and_tools(other),
+        }
+    }
+
+    fn update_editing_and_tools(&mut self, message: Message) -> Task<Message> {
+        match message {
             Message::AcceptAutocompleteIndex(_)
             | Message::CloseAutocomplete
             | Message::TriggerEnrich(_)
@@ -182,6 +190,8 @@ impl FolioApp {
             | Message::ReplaceAllSearchMatches
             | Message::IgnoreFocusedSearchMatch
             | Message::ClearIgnoredSearchMatches => self.update_search(message),
+
+            _ => Task::none(),
         }
     }
 
@@ -820,6 +830,13 @@ impl FolioApp {
                 self.toggle_doc_map_section(block_id);
                 Task::none()
             }
+            Message::MoveDocumentMapBlocks { range, target_gap } => {
+                self.move_document_map_blocks(range, target_gap)
+            }
+            Message::ScrollActivePaneFromMap {
+                delta_y,
+                map_viewport_height,
+            } => self.scroll_active_pane_from_map(delta_y, map_viewport_height),
             Message::ToggleRightPanel => {
                 self.chrome.close_file_menu();
                 self.chrome.right_panel_open = !self.chrome.right_panel_open;
@@ -909,9 +926,17 @@ impl FolioApp {
                 let clamped_block = block_idx.min(doc.block_count().saturating_sub(1));
                 tab.session.cursor = DocPos::new(clamped_block, 0);
                 tab.session.clear_selection();
-                let max_scroll =
-                    (doc.total_height() - f64::from(tab.last_viewport_height) + 200.0).max(0.0);
-                tab.scroll_y = (doc.block_y_offset(clamped_block) - 48.0).clamp(0.0, max_scroll);
+                let top_pad = 48.0_f64;
+                let vh = f64::from(tab.last_viewport_height.max(160.0));
+                let block_y = doc.block_y_offset(clamped_block);
+                let block_h = f64::from(doc.block(clamped_block).height()).max(24.0);
+                let target_y = if block_h >= vh * 0.85 {
+                    block_y + top_pad - 48.0
+                } else {
+                    block_y + top_pad + block_h * 0.5 - vh * 0.5
+                };
+                let max_scroll = (doc.total_height() - vh + 200.0).max(0.0);
+                tab.scroll_y = target_y.clamp(0.0, max_scroll);
             }
         }
         Task::none()

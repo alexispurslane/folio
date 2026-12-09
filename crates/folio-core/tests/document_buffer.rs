@@ -555,3 +555,87 @@ fn move_block_clears_pending_redo_stack_after_undo() {
     assert_eq!(doc.block_text(0), "Second");
     assert_eq!(doc.block_text(2), "First");
 }
+
+#[test]
+fn move_block_range_reorders_heading_subtrees_preserving_ids_heights_and_atomic_undo() {
+    let mut doc = DocumentBuffer::from_blocks(vec![
+        BlockData::heading(1, "Alpha"),
+        BlockData::text("Alpha body"),
+        BlockData::heading(2, "Alpha sub"),
+        BlockData::text("Alpha sub body"),
+        BlockData::heading(1, "Beta"),
+        BlockData::text("Beta body"),
+    ]);
+    for i in 0..doc.block_count() {
+        let g = doc.block(i).generation;
+        doc.apply_measured_height(i, g, 30.0 + (i as f32) * 5.0);
+    }
+    let orig_ids: Vec<u64> = (0..doc.block_count()).map(|i| doc.block(i).id).collect();
+    let orig_heights: Vec<f32> = (0..doc.block_count())
+        .map(|i| doc.block(i).height())
+        .collect();
+
+    // No-op drop inside own subtree leaves version and order untouched.
+    let v0 = doc.version();
+    let noop = doc.move_block_range(0..4, 2, DocPos::ZERO);
+    assert_eq!(noop.version, v0);
+    assert!(noop.dirty_blocks.is_empty());
+
+    // Drag Alpha section (blocks 0..4) past Beta section (gap = 6).
+    let out = doc.move_block_range(0..4, 6, DocPos::new(1, 0));
+    doc.check_invariants();
+    assert_eq!(out.new_cursor, DocPos::new(2, 0));
+    let texts: Vec<String> = (0..doc.block_count())
+        .map(|i| doc.block_text(i).into_owned())
+        .collect();
+    assert_eq!(
+        texts,
+        vec![
+            "Beta",
+            "Beta body",
+            "Alpha",
+            "Alpha body",
+            "Alpha sub",
+            "Alpha sub body"
+        ]
+    );
+    let moved_ids: Vec<u64> = (0..doc.block_count()).map(|i| doc.block(i).id).collect();
+    assert_eq!(
+        moved_ids,
+        vec![
+            orig_ids[4],
+            orig_ids[5],
+            orig_ids[0],
+            orig_ids[1],
+            orig_ids[2],
+            orig_ids[3]
+        ],
+        "moving a heading subtree must preserve every block ID for collapsed section state"
+    );
+    let moved_heights: Vec<f32> = (0..doc.block_count())
+        .map(|i| doc.block(i).height())
+        .collect();
+    assert_eq!(
+        moved_heights,
+        vec![
+            orig_heights[4],
+            orig_heights[5],
+            orig_heights[0],
+            orig_heights[1],
+            orig_heights[2],
+            orig_heights[3]
+        ],
+        "moving a heading subtree must preserve measured heights with zero relayout bounce"
+    );
+
+    // One atomic undo restores exact order and IDs, and redo reapplies cleanly.
+    doc.undo().expect("undo section move");
+    doc.check_invariants();
+    let undone_ids: Vec<u64> = (0..doc.block_count()).map(|i| doc.block(i).id).collect();
+    assert_eq!(undone_ids, orig_ids);
+
+    doc.redo().expect("redo section move");
+    doc.check_invariants();
+    let redone_ids: Vec<u64> = (0..doc.block_count()).map(|i| doc.block(i).id).collect();
+    assert_eq!(redone_ids, moved_ids);
+}

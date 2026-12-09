@@ -72,11 +72,9 @@ impl FolioApp {
                 },
                 palette: p,
             },
+            map_handlers: self.doc_map_handlers(Message::FocusSearchMatchAt),
             minimap_scroll_id: "search-minimap-scroll",
             palette: p,
-            on_toggle_collapse: Box::new(Message::ToggleDocumentMapSection),
-            on_select_match: Box::new(Message::FocusSearchMatchAt),
-            on_select_block: Box::new(Message::JumpToBlock),
         })
     }
 

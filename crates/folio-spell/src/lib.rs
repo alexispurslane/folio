@@ -11,6 +11,7 @@ pub mod worker;
 pub use builder::{BuildStats, build_dictionary_fst, parse_wiktionary_entry};
 pub use dict::{
     CheckContext, PROPER_NOUN_ONLY, SpellDictionary, TIER_MASK, candidate_system_dict_paths,
+    normalize_word_entry,
 };
 pub use ngram::{
     ActiveWordGhost, DEFAULT_GHOST_MIN_CHARS, DocNgramModel, GhostKind, MAX_GHOST_MIN_CHARS,
