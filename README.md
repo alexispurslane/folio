@@ -4,7 +4,7 @@
 [![Release](https://github.com/alexispurslane/folio/actions/workflows/release.yml/badge.svg)](https://github.com/alexispurslane/folio/actions/workflows/release.yml)
 [![License: 0BSD](https://img.shields.io/badge/license-0BSD-blue.svg)](LICENSE)
 
-Folio is a native WYSIWYG Markdown focus writer in Rust for long-form essays and academic manuscripts. It combines Iced 0.14 application chrome with a direct `wgpu` document canvas, print-grade typography, Firefox Sync citation management, and a bundled philosophy spellcheck lexicon.
+Folio is a native Markdown focus writer in Rust for long-form essays and academic manuscripts. It combines print-grade typography, automatic citation formatting, Firefox Sync research archiving, block-based editing with split panes, and fast offline academic spellcheck in one GPU-rendered desktop app.
 
 ![Folio writing workspace with Outline sidebar, GPU typeset prose, display LaTeX equation, and Citations inspector](docs/screenshots/hero.png)
 
@@ -12,76 +12,82 @@ Folio is a native WYSIWYG Markdown focus writer in Rust for long-form essays and
 
 ### Typography
 
-Folio treats every paragraph as a unified geometric block rather than breaking lines greedily word by word. The typography engine shapes text through HarfRust, runs Knuth-Plass optimal line breaking with Liang English hyphenation, aligns optical margins with hanging punctuation, and reads OpenType `MATH` tables from STIX Two Math for inline and display equations.
+Folio formats each paragraph as a whole rather than breaking lines one word at a time. Whole-paragraph justification (using the Knuth-Plass algorithm) pairs with automatic English hyphenation so lines keep even spacing without wide gaps, while hanging punctuation nudges commas, periods, and quotes slightly into the margins so the edges of the column look straight to the eye.
 
-- Bundled typefaces: iA Writer Quattro, iA Writer Duospace, iA Writer Mono, STIX Two Text, STIX Two Math, and Inter for UI chrome.
-- Live typography settings: switch Paper Light, Warm Sepia, and Dark Ink themes, adjust size, leading, and column measure, choose justified or ragged-right text, toggle OpenType ligatures, hyphenation, and hanging punctuation, and inspect changes live in the Font Preview specimen.
-- Subpixel GPU rendering: 1/4-pixel horizontal glyph bins, stem darkening, grayscale or RGB LCD subpixel rasterization, and linear-light WGSL blending.
+- Bundled typefaces: iA Writer Quattro, iA Writer Duospace, iA Writer Mono, STIX Two Text, STIX Two Math, and Inter for UI chrome, all ready out of the box with no font setup.
+- Built-in mathematics: write inline equations like `$E = mc^2$` or centered display equations in LaTeX, laid out with proper baselines, fractions, roots, integrals, and scripts directly on the GPU.
+- Live typography settings: switch between Paper Light, Warm Sepia, and Dark Ink themes, tune font size, line height, and column width, pick justified or ragged-right text, toggle ligatures, hyphenation, and hanging punctuation, and preview every change live before closing Settings.
+- Crisp text rendering: quarter-pixel horizontal glyph placement, stem darkening, gamma-correct blending, and selectable grayscale or RGB subpixel rendering keep small prose sharp on both standard and HiDPI displays.
 
-![Folio Settings Typography page in Dark Ink theme showing STIX Two Text live font preview and OpenType controls](docs/screenshots/typography.png)
+![Folio Settings Typography page in Dark Ink theme showing STIX Two Text live font preview and typography controls](docs/screenshots/typography.png)
 
 ### Citation management
 
-Type `[@` anywhere in a paragraph to search your citation library, or paste a URL or DOI directly after `[@` to add and cite a new source on the spot. Folio keeps inline citations and the managed bibliography or footnotes synchronized through Hayagriva and CSL 1.0.2.
+Type `[@` anywhere in your prose to search your citation library instantly, or paste a web URL or DOI straight after `[@` to save and cite a new source on the spot. Folio keeps inline citations, footnotes, and your bibliography synchronized automatically as you write.
 
-- Styles and placement: MLA (9th ed.), Chicago Author-Date (18th ed.), and Chicago Notes & Bibliography (18th ed.), in either inline plus bibliography mode or superscript footnote mode.
-- Scoped overrides: configure global defaults for new documents in Settings and override individual manuscripts in the right Inspector Citations drawer.
-- Automatic enrichment and export: fetch HTML metadata, OpenGraph, Dublin Core, Highwire tags, and Crossref DOI records off the UI thread, and export to Markdown, BibTeX (`.bib`), CSL-JSON (`.json`), Hayagriva YAML (`.yaml`), or self-contained HTML (`.html`).
+- Automatic academic styles: formats manuscripts in MLA (9th ed.), Chicago Author-Date (18th ed.), and Chicago Notes & Bibliography (18th ed.), with a choice of inline citations plus a Works Cited / References section or superscript footnotes.
+- Per-document overrides: set global defaults for new manuscripts in Settings, and override the style or placement for any individual document in the Citations panel without affecting your other open files.
+- Background metadata lookup: fetches article titles, authors, dates, journal details, and Crossref DOI records automatically in the background when you cite a link.
+- Portable exports: export finished manuscripts and bibliographies to clean Markdown, BibTeX (`.bib`), CSL-JSON (`.json`), YAML (`.yaml`), or a self-contained HTML page (`.html`).
 
 ![Floating citation autocomplete popup over STIX Two Text prose with managed Works Cited bibliography and Citations inspector](docs/screenshots/citations.png)
 
 ### Firefox Sync integration
 
-Folio indexes both local Firefox and Zen Browser profiles and cloud Firefox Sync 1.5 accounts into a permanent local SQLite archive so cited sources remain searchable even after browser history expires.
+Folio turns your Firefox and Zen Browser bookmarks and reading history into a searchable citation library, keeping a permanent local copy so older references remain citable even after your browser clears expired history.
 
-- Local profile snapshots: watches `places.sqlite` and `-wal` files in Firefox and Zen Browser profiles, copies snapshots into temporary directories so the browser never locks, and caches normalized domain favicons.
-- Firefox Sync 1.5 cloud client: authenticates with Mozilla accounts over OAuth PKCE, fetches scoped keys (`kSync` / `kXCS`), negotiates Hawk Tokenserver credentials, decrypts `crypto/keys` and bookmark/history BSO records using `aws-lc-rs`, and stores sync tokens with restrictive file permissions.
-- Archive controls: filter the Library drawer by All, History, or Bookmarks, see which manuscripts cite each source, and forget individual URLs or entire domains permanently.
+- Automatic local browser indexing: watches local Firefox and Zen Browser profiles and reads safe temporary snapshots without ever locking the browser, caching site icons for quick visual scanning.
+- Optional Firefox Sync sign-in: sign in to your Mozilla account directly from Folio to pull bookmarks and browsing history across devices. Sync data is decrypted locally on your machine with end-to-end encryption, and saved credentials stay restricted to your user account.
+- Full archive control: filter your Library panel by All, History, or Bookmarks, see which manuscripts cite each source, and permanently forget individual URLs or entire domains whenever you choose.
 
 ![Settings Firefox Sync panel in Warm Sepia over the synced citation Library drawer](docs/screenshots/firefox-sync.png)
 
 ### Block-based editing
 
-Every paragraph, heading, list item, blockquote, code fence, math equation, image, table, and divider is an independently measured block stored in an augmented `SumTree`. Raw Markdown reveals itself inline only when the caret enters a span, keeping surrounding prose clean and readable.
+Every paragraph, heading, bullet item, numbered item, quote, code block, display equation, image, table, and divider is an independent block. Raw Markdown syntax appears only inside the formatting span where your cursor sits, keeping the rest of the page clean and readable.
 
-- Structured manipulation: reorder blocks with the left drag gripper, click the gripper to convert, duplicate, or delete one or many Shift-selected blocks, insert new blocks from the inline `+` bar, and rely on Notion-style smart `Enter` and smart `Backspace`.
-- Split-pane workspaces: drag any tab onto a pane's top, bottom, left, right, or center drop zone to create nested splits or merge tabs across panes, or drive splits from the keyboard.
-- Hybrid CUA and Emacs keymaps: defaults to familiar CUA shortcuts plus Emacs line motion (`Ctrl+a`, `Ctrl+e`, `Ctrl+f`, `Ctrl+b`, `Ctrl+k`), with a full Emacs preset (`C-x` / `C-c` prefixes, kill ring with fuzzy search, incremental search, and lossless non-destructive branching undo).
-- Philosophy-aware spellcheck: bundles a 372,000-word FST dictionary built from SCOWL and Wiktionary plus curated philosophical terms (`Heidegger`, `Merleau-Ponty`, `Dasein`, `hylomorphism`, `différance`), WGSL red wavy underlines, inline `Tab` completion and autocorrect ghosts, and a zoomed-out Spelling minimap.
+- Direct block controls: drag any block by its left handle to reorder it, click the handle to convert, duplicate, or delete one or many Shift-selected blocks at once, or click the inline `+` bar to insert a new block anywhere. Smart `Enter` and `Backspace` split, continue, or downgrade lists, headings, quotes, and code blocks cleanly.
+- Nested split-pane tiling: drag any tab onto a pane's top, bottom, left, right, or center drop zone to create arbitrary nested splits or merge tabs across panes, or control splits from the keyboard.
+- Hybrid CUA and Emacs keymaps: defaults to familiar CUA shortcuts (copy, paste, undo, redo) paired with Emacs line motion (`Ctrl+a`, `Ctrl+e`, `Ctrl+f`, `Ctrl+b`, `Ctrl+k`), plus a full Emacs preset with kill ring, fuzzy yank search, incremental search, and lossless branching undo that never discards earlier edit history.
+- Academic and philosophy spellcheck: ships with an 886,841-word offline dictionary that recognizes specialized scholarly and philosophical vocabulary (`Heidegger`, `Merleau-Ponty`, `Dasein`, `hylomorphism`, `différance`) while skipping code, math, URLs, and citations. Typos receive crisp red wavy underlines, right-click suggestions, one-key `Tab` completion and autocorrect hints, and red markers on a zoomed-out document minimap.
 
-![Two-pane split workspace showing typed Markdown blocks, Outline sidebar, WGSL spelling squiggles, and Spelling minimap](docs/screenshots/block-editing.png)
+![Two-pane split workspace showing typed Markdown blocks, Outline sidebar, spelling underlines, and Spelling minimap](docs/screenshots/block-editing.png)
 
 ### Performance
 
-Folio keeps raw UTF-8 Markdown in a persistent `ropey::Rope` indexed by a block `SumTree`, shapes only paragraphs intersecting the viewport on the hot path, and runs height convergence, spellcheck, Firefox Sync, and metadata enrichment on background threads over O(1) snapshots. Ordinary keystrokes and smooth scrolling never rebuild the Iced view tree.
+Folio is engineered so a 200,000-word book feels as responsive as a one-page note. Text edits inside a block scale logarithmically with block length (`O(log N)`), and structural edits across the document (inserting, deleting, splitting, or reordering blocks) scale logarithmically with block count (`O(log B)`). Only the paragraphs visible on screen are shaped during typing or scrolling, while document height measurement, spellcheck, citation lookup, and browser sync all run off the UI thread over immutable snapshots so typing never stalls.
+
+Spellcheck follows the same design: all 886,841 English, academic, and philosophy word forms are compiled ahead of time into a compact **4.7 MB** read-only binary dictionary that loads straight from disk with zero text parsing. Scanning every word of a 200,000-word manuscript takes **27.6 ms** (**138 ns per word**), ranking spelling suggestions takes **0.94 ms**, and the background spellcheck worker prioritizes paragraphs currently on screen so red underlines and inline hints appear immediately without touching the UI thread.
 
 ![Folio displaying a 205,590-word manuscript across 24 chapters with live Outline navigation and bottom metrics HUD](docs/screenshots/performance.png)
 
-Measured in release mode on `x86_64-linux` (`cargo test --release -p folio-ui --test e2e_workflow verifies_200k_word_open_edit_resize_and_50k_bookmark_search_budgets -- --nocapture`) against a generated 200,000-word (~1.3 MB) manuscript and a 50,000-bookmark index:
+Measured in release mode on `x86_64-linux` against a generated 200,000-word (~1.3 MB) manuscript, the full 886,841-word dictionary, and a 50,000-bookmark library:
 
-| Workload | Budget | Measured (release) |
+| Workload | Target budget | Measured (release) |
 |---|---|---|
 | Open 200,000-word Markdown file to first frame | < 16 ms | 6.74 ms |
 | Keystroke edit + paragraph reshape + viewport frame | < 2 ms | 0.35 ms |
 | Smooth scroll frame over cached blocks | < 1 ms | 0.032 ms |
 | Viewport resize + reflow first frame | < 16 ms | 0.92 ms |
+| Full-document spellcheck scan across 200,000 words | off UI thread | 27.6 ms (138 ns/word) |
+| Ranked spelling suggestions for a misspelled word | < 5 ms | 0.94 ms |
 | Fuzzy citation search across 50,000 bookmarks | < 5 ms | 0.62 ms |
-| `SumTree` extraction of 50 scattered citations in 200k words | < 250 µs | 2.4 µs |
-| Bibliography reconciliation for 50 entries | < 1 ms | 41.6 µs |
+| Extract 50 scattered citations from 200,000 words | < 250 µs | 2.4 µs |
+| Update managed bibliography for 50 cited entries | < 1 ms | 41.6 µs |
 
 ### High-assurance development
 
-Folio uses three complementary layers of verification (documented in [AGENTS.md](AGENTS.md)) so every feature is checked from unit logic up to human-perceived visual craft.
+Folio uses three complementary layers of verification (documented in [AGENTS.md](AGENTS.md)) so every feature is checked from core logic up to human-perceived visual craft.
 
 ![Three-tier verification architecture and captured stateful PBT and mutation testing telemetry](docs/screenshots/high-assurance.png)
 
-1. Tier 1 (red-green TDD, contracts, and mutation testing): red-green TDD tests (128 across five crates) lock in each feature's intended happy-path behavior and edge cases before implementation, while contracts verify internal data-structure invariants. Mutation testing alters production logic on purpose to prove those tests actually catch behavior drift (`17/17` viable `cargo-mutants` caught on split-pane geometry and `13/13` viable semantic fault injections killed across Layer 1 and Layer 2 with `0` survivors).
-2. Tier 2 (transitive two-layer model checking): Layer 1 drives thousands of randomized internal state actions against both Folio's complex, heavily cached application state and a naive, uncached reference model of idealized behavior, proving the two stay consistent across caches, tabs, nested splits, text and block edits, undo/redo, and cold relaunches. Layer 2 drives clicks, drags, and text entry against the real Iced widget tree, proving rendered UI state (pane pixel bounds, tab labels, dirty dots, HUD stats, Outline headings, and backdrop isolation) matches the application state. Together, they prove transitively that end-to-end UI behavior matches the idealized model for any sequence of user actions.
-3. Tier 3 (headless visual and UX QA critics): autonomous `gemini-4-hydrogen` subagents launch Folio headlessly under Wayland using only mouse and keyboard input and inspect screenshots like a real user. This catches qualitative visual and UX issues (spacing, contrast, alignment, typography, borders, and visual clutter) that functional and state checks cannot judge.
+1. Tier 1 (red-green TDD, contracts, and mutation testing): red-green TDD tests (128 across five crates) lock in each feature's intended happy-path behavior and edge cases before implementation, while internal contracts verify core data-structure invariants after every operation. Mutation testing alters production logic on purpose to prove those tests actually catch behavior drift (`17/17` viable automated mutants caught on split-pane geometry and `13/13` viable semantic fault injections killed across Layer 1 and Layer 2 with `0` survivors).
+2. Tier 2 (transitive two-layer model checking): Layer 1 drives thousands of randomized internal state actions against both Folio's complex, heavily cached application state and a simple, uncached reference model of idealized behavior, proving they never diverge across caches, tabs, nested splits, text and block edits, undo/redo, and cold relaunches. Layer 2 drives real clicks, drags, and typing against the live widget tree, proving rendered UI state (pane pixel bounds, tab labels, dirty indicators, status-bar metrics, Outline headings, and modal backdrop isolation) matches the application state. Together, they prove transitively that end-to-end UI behavior matches the idealized model for any sequence of user actions.
+3. Tier 3 (headless visual and UX QA critics): autonomous `gemini-4-hydrogen` subagents operate Folio headlessly under Wayland using only mouse and keyboard input and inspect screenshots like a human user. This catches qualitative visual and UX issues (spacing, contrast, alignment, typography, borders, and visual clutter) that functional and state checks cannot judge.
 
 ## Supported platforms and installation
 
-Folio supports Linux (`x86_64` and `aarch64`) and macOS (Apple Silicon `aarch64`). Every tagged release builds portable archives containing the `folio` binary, the bundled typefaces, and the compiled `en.fst` spellcheck dictionary.
+Folio supports Linux (`x86_64` and `aarch64`) and macOS (Apple Silicon `aarch64`). Every tagged release builds portable archives containing the `folio` binary, the bundled typefaces, and the compiled 886,841-word offline dictionary.
 
 | Platform | Target triple | Release artifact |
 |---|---|---|
@@ -91,7 +97,7 @@ Folio supports Linux (`x86_64` and `aarch64`) and macOS (Apple Silicon `aarch64`
 
 ### Download a release binary
 
-Download the archive for your platform from [GitHub Releases](https://github.com/alexispurslane/folio/releases), verify it against `SHA256SUMS.txt`, unpack it, and run `bin/folio` (or open `Folio.app` on macOS). Folio resolves bundled fonts and `en.fst` automatically relative to the executable.
+Download the archive for your platform from [GitHub Releases](https://github.com/alexispurslane/folio/releases), verify it against `SHA256SUMS.txt`, unpack it, and run `bin/folio` (or open `Folio.app` on macOS). Folio finds its bundled fonts and dictionary automatically relative to the executable.
 
 ### Run or install with Nix
 
@@ -110,7 +116,7 @@ nix develop --command bash -c 'cargo test --workspace --no-fail-fast'
 nix develop --command bash -c 'cargo run --release --bin folio'
 ```
 
-Run a deep release stateful UI PBT pass:
+Run a deep release stateful UI property-testing pass:
 
 ```bash
 nix develop --command bash -c 'FOLIO_PBT_L1_CASES=512 FOLIO_PBT_L2_CASES=96 cargo test --release -p folio-ui --test ui_stateful_pbt -- --nocapture'
@@ -120,11 +126,11 @@ nix develop --command bash -c 'FOLIO_PBT_L1_CASES=512 FOLIO_PBT_L2_CASES=96 carg
 
 | Crate | Responsibility |
 |---|---|
-| `folio-core` | Persistent rope `DocumentBuffer`, block `SumTree`, Markdown and math parser, cursor-contextual projection, bibliography reconciliation, CUA and Emacs command engine |
-| `folio-typo` | HarfRust shaping, Knuth-Plass line breaking, Liang hyphenation, optical margin alignment, OpenType `MATH` layout, 1/4-pixel glyph atlas, background height convergence |
-| `folio-cite` | WAL-safe Firefox and Zen Browser profile reader, Firefox Sync 1.5 cloud client, local SQLite citation archive, lock-free `nucleo` fuzzy index, Hayagriva CSL formatter, exporters |
-| `folio-spell` | SCOWL plus Wiktionary FST dictionary compiler (`folio-dict-build`), philosophy-aware Markdown tokenizer, background spell worker, inline ghost predictor, personal dictionary |
-| `folio-ui` | Iced 0.14 shell, custom CSD titlebar, nested split-pane tab container, direct `wgpu` document canvas and WGSL shaders, GNOME-style Settings, Outline, Citations, Library, and Spelling minimap |
+| `folio-core` | Logarithmic document buffer, incremental Markdown and math parser, live-preview projection, bibliography updater, CUA and Emacs editing engine |
+| `folio-typo` | Whole-paragraph line breaking, English hyphenation, hanging punctuation, mathematical typesetting, subpixel glyph cache, off-thread height measurement |
+| `folio-cite` | Local Firefox and Zen Browser indexer, encrypted Firefox Sync cloud client, permanent SQLite citation archive, fast fuzzy search, academic style formatter, exporters |
+| `folio-spell` | Offline 886,841-word dictionary builder and reader, Markdown-aware prose tokenizer, background spellcheck worker, inline word completion and autocorrect, personal dictionary |
+| `folio-ui` | Desktop window shell, custom titlebar, nested split-pane workspaces, GPU document renderer, Settings modal, Outline, Citations, Library, and Spelling minimap |
 
 See [docs/plans/2026-12-08-folio-architecture.md](docs/plans/2026-12-08-folio-architecture.md) for performance budgets and internal invariants, and [AGENTS.md](AGENTS.md) for testing and contributor guidelines.
 
