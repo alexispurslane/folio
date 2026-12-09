@@ -106,17 +106,25 @@ Run bounded mutation testing on Layer 1 or Layer 2 targets (on a clean committed
 nix develop --command bash -c 'FOLIO_DICT_DIR=/tmp/folio-dict-test CARGO_BUILD_JOBS=$(( $(nproc) / 2 )) nice -n 15 cargo mutants --in-place -f crates/folio-ui/src/workspace.rs -- --test ui_stateful_pbt'
 ```
 
-Build the Nix package and platform release artifacts:
+Build the Nix package and platform release artifacts (on `aleph`, Nix dispatches `aarch64-linux` to `nix-rosetta` and `aarch64-darwin` to `Alexiss-Mac-Studio` automatically):
 
 ```bash
 nix build .#folio                    # standard Nix package for the host system
 nix build .#appimage                 # Linux AppImage (x86_64-linux or aarch64-linux)
-nix build .#macos-app                # macOS Folio.app bundle (aarch64-darwin)
-nix build .#release                  # platform release artifact (AppImage on Linux, Folio.app on macOS)
+nix build .#macos-app                # unpacked macOS Folio.app bundle (aarch64-darwin)
+nix build .#release                  # platform release file (AppImage on Linux, .app.zip on macOS)
+```
+
+Run macOS tests via the remote `aarch64-darwin` builder and post the `macos / aarch64-darwin` GitHub commit status, or publish a full cross-platform release:
+
+```bash
+nix run .#check-macos                # builds packages.aarch64-darwin.release and posts GitHub commit status
+nix run .#release -- v0.1.1          # tags, pushes for Linux CI, builds macOS in parallel, uploads zip and SHA256SUMS.txt
+nix run .#release-macos -- v0.1.1    # builds and uploads the macOS zip for an existing tag
 ```
 
 When adding or changing crates in `Cargo.toml` or `Cargo.lock`:
 
 1. Run `git add` on any new files so the git Nix flake sees them.
 2. Update `cargoHash` in `flake.nix`.
-3. Verify `x86_64-linux` and `aarch64-linux` Nix builds pass (`nix build .#packages.x86_64-linux.release` and `nix build .#packages.aarch64-linux.release`), which builds `folio` (running the full workspace test suite including `ui_stateful_pbt` inside the Nix sandbox) and packs both Linux AppImages.
+3. Verify `x86_64-linux`, `aarch64-linux`, and `aarch64-darwin` Nix builds pass (`nix build .#packages.x86_64-linux.release`, `nix build .#packages.aarch64-linux.release`, and `nix build .#packages.aarch64-darwin.release`), which builds `folio` (running the full workspace test suite including `ui_stateful_pbt` inside Nix) and packs all three release artifacts.

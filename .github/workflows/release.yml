@@ -28,9 +28,6 @@ jobs:
           - system: aarch64-linux
             os: ubuntu-24.04-arm
             arch: aarch64
-          - system: aarch64-darwin
-            os: macos-latest
-            arch: aarch64-apple-darwin
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -57,7 +54,6 @@ jobs:
         run: nix build .#release -o release-out --print-out-paths
 
       - name: Stage and verify Linux AppImage
-        if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
@@ -71,42 +67,6 @@ jobs:
 
           "dist/${ARTIFACT}" --appimage-extract-and-run --version
           (cd dist && sha256sum "${ARTIFACT}" > "${ARTIFACT}.sha256")
-          ls -lh dist/
-
-      - name: Stage, sign, verify, and archive macOS Folio.app
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          set -euo pipefail
-          TAG="${{ steps.meta.outputs.tag }}"
-          VERSION="${{ steps.meta.outputs.version }}"
-          ARCH="${{ matrix.arch }}"
-          APP="Folio.app"
-          ARTIFACT="Folio-${TAG}-${ARCH}.app.zip"
-
-          mkdir -p dist
-          cp -R release-out/Folio.app "${APP}"
-          chmod -R u+w "${APP}"
-
-          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
-            /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "${APP}/Contents/Info.plist"
-            /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${VERSION}" "${APP}/Contents/Info.plist"
-          fi
-
-          for bin in "${APP}/Contents/MacOS/folio" "${APP}/Contents/Frameworks"/*.dylib; do
-            [ -e "$bin" ] || continue
-            if otool -L "$bin" | tail -n +2 | grep -q '/nix/store/'; then
-              echo "ERROR: $bin still references /nix/store:" >&2
-              otool -L "$bin" >&2
-              exit 1
-            fi
-          done
-
-          /usr/bin/codesign --force --deep --sign - "${APP}"
-          "${APP}/Contents/MacOS/folio" --version
-
-          ditto -c -k --sequesterRsrc --keepParent "${APP}" "dist/${ARTIFACT}"
-          (cd dist && shasum -a 256 "${ARTIFACT}" > "${ARTIFACT}.sha256")
           ls -lh dist/
 
       - uses: actions/upload-artifact@v4
@@ -144,5 +104,4 @@ jobs:
           prerelease: ${{ contains(github.ref_name, '-') }}
           files: |
             release-dist/*.AppImage
-            release-dist/*.app.zip
             release-dist/SHA256SUMS.txt

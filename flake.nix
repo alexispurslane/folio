@@ -510,6 +510,9 @@
                   done
                   sign "$app/Contents/MacOS/folio"
 
+                  # Verify the standalone bundle executes cleanly with an empty environment.
+                  env -i HOME=/tmp PATH=/usr/bin:/bin "$app/Contents/MacOS/folio" --version
+
                   runHook postInstall
                 '';
 
@@ -517,10 +520,21 @@
                   description = "Standalone macOS Folio.app application bundle";
                 };
               };
+
+              macosZip =
+                pkgs.runCommand "Folio-${folioVersion}-aarch64-apple-darwin.app.zip"
+                  {
+                    nativeBuildInputs = [ pkgs.zip ];
+                  }
+                  ''
+                    cd "${macosApp}"
+                    zip -r -y -q "$out" Folio.app
+                  '';
             in
             {
               macos-app = macosApp;
-              release = macosApp;
+              macos-zip = macosZip;
+              release = macosZip;
             }
           );
         in
@@ -538,6 +552,38 @@
         }
         // linuxPackages
         // darwinPackages
+      );
+
+      apps = forAllSystems (
+        pkgs:
+        let
+          mkMacosApp =
+            subcmd:
+            let
+              drv = pkgs.writeShellApplication {
+                name = "folio-${subcmd}";
+                runtimeInputs = [
+                  pkgs.coreutils
+                  pkgs.gh
+                  pkgs.git
+                  pkgs.gnugrep
+                  pkgs.gnused
+                ];
+                text = ''
+                  exec ${pkgs.bash}/bin/bash ${./scripts/macos-release.sh} ${subcmd} "$@"
+                '';
+              };
+            in
+            {
+              type = "app";
+              program = "${drv}/bin/folio-${subcmd}";
+            };
+        in
+        {
+          check-macos = mkMacosApp "check-macos";
+          release-macos = mkMacosApp "release-macos";
+          release = mkMacosApp "release";
+        }
       );
 
       devShells = forAllSystems (

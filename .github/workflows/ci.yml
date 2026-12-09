@@ -91,8 +91,6 @@ jobs:
             os: ubuntu-24.04
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
-          - target: aarch64-apple-darwin
-            os: macos-latest
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -103,7 +101,6 @@ jobs:
           path: ci-assets
 
       - name: Install Linux dependencies and configure fontconfig
-        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -149,8 +146,6 @@ jobs:
             os: ubuntu-24.04
           - system: aarch64-linux
             os: ubuntu-24.04-arm
-          - system: aarch64-darwin
-            os: macos-latest
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -160,7 +155,7 @@ jobs:
           extra-conf: |
             system-features = nixos-test benchmark big-parallel
 
-      - name: Build and verify Nix package and release artifact
+      - name: Build and verify Nix package and AppImage
         shell: bash
         run: |
           set -euo pipefail
@@ -168,18 +163,5 @@ jobs:
           ./folio-out/bin/folio --version
 
           nix build .#release -o release-out --print-out-paths
-          if [[ "${{ runner.os }}" == "Linux" ]]; then
-            ls -lhL release-out
-            ./release-out --appimage-extract-and-run --version
-          else
-            ls -la release-out/Folio.app/Contents/MacOS
-            for bin in release-out/Folio.app/Contents/MacOS/folio release-out/Folio.app/Contents/Frameworks/*.dylib; do
-              [ -e "$bin" ] || continue
-              if otool -L "$bin" | tail -n +2 | grep -q '/nix/store/'; then
-                echo "Unexpected /nix/store dependency in $bin:" >&2
-                otool -L "$bin" >&2
-                exit 1
-              fi
-            done
-            ./release-out/Folio.app/Contents/MacOS/folio --version
-          fi
+          ls -lhL release-out
+          ./release-out --appimage-extract-and-run --version
