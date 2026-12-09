@@ -174,9 +174,11 @@ impl FontLibrary {
         }
     }
 
-    /// Loads fonts using `FOLIO_FONT_DIR` if present, falling back to system fonts.
+    /// Loads fonts using `FOLIO_FONT_DIR` if present, then bundled directories adjacent to the
+    /// executable (`../share/folio/fonts`, `../Resources/fonts`, `./fonts`), falling back to
+    /// system fonts.
     pub fn load_default() -> Self {
-        let dir = std::env::var_os("FOLIO_FONT_DIR").map(PathBuf::from);
+        let dir = resolve_default_font_dir();
         Self::load_from_dir(dir.as_deref())
     }
 
@@ -214,5 +216,50 @@ fn collect_font_files(dir: &Path, out: &mut Vec<PathBuf>) {
         {
             out.push(path);
         }
+    }
+}
+
+/// Returns portable bundled-font candidate directories relative to an executable path.
+pub fn candidate_font_dirs_for_exe(exe_path: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(exe_dir) = exe_path.parent() {
+        if let Some(prefix) = exe_dir.parent() {
+            dirs.push(prefix.join("share").join("folio").join("fonts"));
+            dirs.push(prefix.join("Resources").join("fonts"));
+        }
+        dirs.push(exe_dir.join("fonts"));
+    }
+    dirs
+}
+
+fn resolve_default_font_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("FOLIO_FONT_DIR").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for cand in candidate_font_dirs_for_exe(&exe) {
+            if cand.is_dir() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn portable_font_dirs_cover_unix_tarball_macos_bundle_and_flat_layout() {
+        let dirs = candidate_font_dirs_for_exe(Path::new("/opt/folio/bin/folio"));
+        assert_eq!(
+            dirs,
+            vec![
+                PathBuf::from("/opt/folio/share/folio/fonts"),
+                PathBuf::from("/opt/folio/Resources/fonts"),
+                PathBuf::from("/opt/folio/bin/fonts"),
+            ]
+        );
     }
 }

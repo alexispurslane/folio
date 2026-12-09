@@ -147,7 +147,7 @@
 
             meta = with pkgs.lib; {
               description = "High-speed native WYSIWYG Markdown focus writer with print typography and Firefox/Zen citation sync";
-              license = licenses.mit;
+              license = licenses.bsd0;
               platforms = platforms.unix;
               mainProgram = "folio";
             };
@@ -156,6 +156,14 @@
         {
           inherit folio;
           default = folio;
+          bundled-fonts = bundledFonts;
+          dict-sources = pkgs.symlinkJoin {
+            name = "folio-dict-sources";
+            paths = [
+              pkgs.scowl
+              pkgs.dictdDBs.wiktionary
+            ];
+          };
         }
       );
 

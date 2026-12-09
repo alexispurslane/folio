@@ -427,6 +427,19 @@ impl SpellDictionary {
     }
 }
 
+/// Returns executable-relative `en.fst` locations for portable tarballs and macOS `.app` bundles.
+pub fn candidate_dict_paths_for_exe(exe_path: &Path) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(exe_dir) = exe_path.parent() {
+        if let Some(prefix) = exe_dir.parent() {
+            paths.push(prefix.join("share").join("folio").join("en.fst"));
+            paths.push(prefix.join("Resources").join("en.fst"));
+        }
+        paths.push(exe_dir.join("en.fst"));
+    }
+    paths
+}
+
 /// Candidate paths checked by `SpellDictionary::load_default`.
 pub fn candidate_system_dict_paths() -> Vec<PathBuf> {
     let mut paths = Vec::new();
@@ -434,6 +447,9 @@ pub fn candidate_system_dict_paths() -> Vec<PathBuf> {
         && !dir.is_empty()
     {
         paths.push(PathBuf::from(dir).join("en.fst"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        paths.extend(candidate_dict_paths_for_exe(&exe));
     }
     if let Some(data_dir) = dirs::data_local_dir() {
         paths.push(data_dir.join("folio").join("en.fst"));
@@ -623,4 +639,22 @@ pub(crate) fn damerau_levenshtein(a: &[char], b_str: &str) -> usize {
         std::mem::swap(&mut prev1, &mut curr);
     }
     prev1[m]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn portable_dict_paths_cover_unix_tarball_macos_bundle_and_flat_layout() {
+        let paths = candidate_dict_paths_for_exe(Path::new("/Applications/Folio.app/Contents/MacOS/folio"));
+        assert_eq!(
+            paths,
+            vec![
+                PathBuf::from("/Applications/Folio.app/Contents/share/folio/en.fst"),
+                PathBuf::from("/Applications/Folio.app/Contents/Resources/en.fst"),
+                PathBuf::from("/Applications/Folio.app/Contents/MacOS/en.fst"),
+            ]
+        );
+    }
 }

@@ -2488,6 +2488,8 @@ enum ViewInteraction {
     },
     SwitchRightInspectorTabs(RightDrawer),
     ClickResetDocumentCitationsIfPresent,
+    ToggleOutlineSidebar,
+    EditActiveDocAndVerifyView(usize),
     PressEscapeKey,
 }
 
@@ -2529,6 +2531,8 @@ fn arb_view_interaction() -> impl Strategy<Value = ViewInteraction> {
         ]
         .prop_map(ViewInteraction::SwitchRightInspectorTabs),
         1 => Just(ViewInteraction::ClickResetDocumentCitationsIfPresent),
+        1 => Just(ViewInteraction::ToggleOutlineSidebar),
+        1 => (0usize..4).prop_map(ViewInteraction::EditActiveDocAndVerifyView),
         1 => Just(ViewInteraction::PressEscapeKey),
     ]
 }
@@ -2586,10 +2590,14 @@ fn click_text_through_view(app: &mut FolioApp, label: &str) -> Result<Rectangle,
     Ok(bounds)
 }
 
-/// Verifies that Iced's ACTUAL laid-out pixel `Rectangle` for every visible pane in `FolioApp::view()`
-/// matches its normalized `[0, 1]^2` `PaneRect` (allowing small 1 px split-divider shifts), stays
-/// strictly inside `"workspace-root"`, and never overlaps a sibling pane.
-fn assert_iced_pane_geometry_matches(app: &FolioApp, step: usize) {
+/// Verifies that Iced's ACTUAL rendered `FolioApp::view()` matches `FolioApp`'s live state:
+/// 1. Laid-out pixel `Rectangle` of `"workspace-root"` and every `"workspace-pane-{id}"` matches
+///    its normalized `[0, 1]^2` `PaneRect` with positive dimensions and zero sibling overlap.
+/// 2. Every open tab renders its exact title and dirty dot (`" ·"`).
+/// 3. The status HUD renders the active document's exact live word and paragraph counts.
+/// 4. The Outline sidebar presence and rendered headings match `outline_open` and `active_doc_headings`.
+/// 5. The Right Inspector and Settings modal presence match `right_panel_open` and `settings_open`.
+fn assert_iced_view_reflects_app_state(app: &FolioApp, step: usize) {
     let snap = app.inspect_ui_state();
     let mut sim = build_sim(app);
     let root_bounds = sim
@@ -2637,6 +2645,20 @@ fn assert_iced_pane_geometry_matches(app: &FolioApp, step: usize) {
             pane.rect
         );
         pixel_rects.push((pane.pane_id, pb));
+
+        // Verify every visible tab renders its exact title and dirty dot in the view tree.
+        for (title, dirty) in &pane.tabs {
+            let expected_label = if *dirty {
+                format!("{title} ·")
+            } else {
+                title.clone()
+            };
+            assert!(
+                sim.find(expected_label.as_str()).is_ok(),
+                "step {step}: rendered view missing tab label {expected_label:?} for pane {:?}",
+                pane.pane_id
+            );
+        }
     }
 
     for (i, &(pid_a, a)) in pixel_rects.iter().enumerate() {
@@ -2649,6 +2671,60 @@ fn assert_iced_pane_geometry_matches(app: &FolioApp, step: usize) {
             );
         }
     }
+
+    // Verify rendered bottom status HUD displays the exact live word, paragraph, page, and daily counts.
+    let words = snap.active_doc_word_count;
+    let paragraphs = snap.active_doc_paragraph_count;
+    let pages = if words == 0 { 0 } else { words.div_ceil(250) };
+    let read_mins = if words == 0 { 0 } else { words.div_ceil(230) };
+    let word_label = if words == 1 { "word" } else { "words" };
+    let para_label = if paragraphs == 1 {
+        "paragraph"
+    } else {
+        "paragraphs"
+    };
+    let page_label = if pages == 1 { "page" } else { "pages" };
+    let expected_stats = format!(
+        "{}%  ·  {words} {word_label}  ·  {paragraphs} {para_label}  ·  {pages} {page_label}  ·  {read_mins} min read  ·  {} typed today",
+        snap.active_scroll_percent, snap.words_typed_today
+    );
+    assert!(
+        sim.find(expected_stats.as_str()).is_ok(),
+        "step {step}: status HUD missing exact live stats {expected_stats:?}"
+    );
+
+    // Verify Outline sidebar visibility and rendered headings match app state.
+    if snap.outline_open {
+        assert!(
+            sim.find("Outline").is_ok(),
+            "step {step}: outline_open is true but 'Outline' header is missing from view"
+        );
+        for (_, heading_title) in &snap.active_doc_headings {
+            if !heading_title.is_empty() {
+                assert!(
+                    sim.find(heading_title.as_str()).is_ok(),
+                    "step {step}: Outline sidebar missing heading {heading_title:?}"
+                );
+            }
+        }
+    } else {
+        assert!(
+            sim.find("Outline").is_err(),
+            "step {step}: outline_open is false but 'Outline' header still appeared in view"
+        );
+    }
+
+    // Verify Right Inspector and Settings modal visibility match app state.
+    assert_eq!(
+        sim.find(iced_test::selector::id("inspector-tab-citations")).is_ok(),
+        snap.right_panel_open,
+        "step {step}: Right Inspector view presence diverged from right_panel_open"
+    );
+    assert_eq!(
+        sim.find(iced_test::selector::id("settings-nav-typography")).is_ok(),
+        snap.settings_open,
+        "step {step}: Settings modal view presence diverged from settings_open"
+    );
 }
 
 proptest! {
@@ -2683,7 +2759,7 @@ proptest! {
         );
         // Open right panel initially so right Inspector tabs are also reachable via clicks.
         let _ = app.update(Message::ToggleRightPanel);
-        assert_iced_pane_geometry_matches(&app, 0);
+        assert_iced_view_reflects_app_state(&app, 0);
 
         for (step, interaction) in interactions.iter().enumerate() {
             match interaction {
@@ -2910,7 +2986,15 @@ proptest! {
                         .iter()
                         .find(|p| p.tabs.len() >= 2)
                         .or_else(|| snap_ready.panes.first())
-                        .and_then(|p| p.tabs.last().map(|(t, _)| t.clone()))
+                        .and_then(|p| {
+                            p.tabs.last().map(|(t, dirty)| {
+                                if *dirty {
+                                    format!("{t} ·")
+                                } else {
+                                    t.clone()
+                                }
+                            })
+                        })
                         .expect("at least one tab");
 
                     let press_msgs: Vec<Message> = {
@@ -3016,6 +3100,20 @@ proptest! {
                     assert_eq!(snap.active_doc_placement, Some(snap.default_placement));
                 }
 
+                ViewInteraction::ToggleOutlineSidebar => {
+                    let _ = app.update(Message::ToggleOutline);
+                }
+
+                ViewInteraction::EditActiveDocAndVerifyView(choice) => {
+                    match choice % 2 {
+                        0 => app.insert_text_in_active_pane(" extra words"),
+                        _ => {
+                            let titles = ["Axiom One", "Proof Sketch", "Closing Note", "Lemma"];
+                            app.append_heading_in_active_pane(2, titles[choice % titles.len()]);
+                        }
+                    }
+                }
+
                 ViewInteraction::PressEscapeKey => {
                     let had_file_menu = app.inspect_ui_state().file_menu_open;
                     let had_settings = app.inspect_ui_state().settings_open;
@@ -3045,8 +3143,8 @@ proptest! {
                 }
             }
 
-            // Universal view-tree invariant: real Iced layout matches nested `PaneRect`s with zero overlaps.
-            assert_iced_pane_geometry_matches(&app, step + 1);
+            // Universal view-tree invariant: real Iced layout and rendered chrome match app state.
+            assert_iced_view_reflects_app_state(&app, step + 1);
             let _ = HashSet::<PaneId>::from_iter(app.workspace.pane_ids());
             L2_INTERACTIONS.fetch_add(1, Ordering::Relaxed);
         }

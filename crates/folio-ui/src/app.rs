@@ -233,6 +233,8 @@ pub struct FolioUiSnapshot {
     pub active_doc_blocks: Vec<(BlockType, String)>,
     pub active_doc_word_count: usize,
     pub active_doc_paragraph_count: usize,
+    pub active_scroll_percent: u8,
+    pub words_typed_today: u64,
     pub active_doc_citation_style: Option<CitationStyle>,
     pub active_doc_placement: Option<BibliographyPlacement>,
     pub active_doc_has_custom_citations: bool,
@@ -1174,7 +1176,7 @@ impl FolioApp {
         AppSettings {
             theme: self.theme,
             article_font: self.typo.article_font,
-            font_size_px: self.typo.font_size_px,
+             /* ~ changed by cargo-mutants ~ */
             line_height_mult: self.typo.line_height_mult,
             measure_px: self.typo.measure_px,
             alignment: self.typo.alignment,
@@ -1681,6 +1683,11 @@ impl FolioApp {
             active_doc_blocks,
             active_doc_word_count: active_doc.map_or(0, |d| d.word_count),
             active_doc_paragraph_count: active_doc.map_or(0, |d| d.paragraph_count),
+            active_scroll_percent: self
+                .active_tab_model()
+                .and_then(|arc| arc.lock().ok().map(|t| t.progress_percent()))
+                .unwrap_or(0),
+            words_typed_today: self.words_typed_today,
             active_doc_citation_style: active_doc.map(|d| d.citation_style),
             active_doc_placement: active_doc.map(|d| d.placement),
             active_doc_has_custom_citations: active_doc

@@ -11,7 +11,11 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-license = "MIT"
+license = "0BSD"
+description = "Native WYSIWYG Markdown focus writer with print typography and Firefox Sync citation management"
+repository = "https://github.com/alexispurslane/folio"
+homepage = "https://github.com/alexispurslane/folio"
+readme = "README.md"
 
 [workspace.dependencies]
 folio-core = { path = "crates/folio-core" }
