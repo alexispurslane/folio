@@ -137,7 +137,9 @@ fn citation_store_preserves_enriched_metadata_on_resync_and_tracks_document_usag
     assert_eq!(doc_cites[0].1, 2);
 
     // Removing the citation from essay-one.md updates the bookmark's usage tags cleanly.
-    store.record_document_citations("essay-one.md", &[]).unwrap();
+    store
+        .record_document_citations("essay-one.md", &[])
+        .unwrap();
     let updated_tags = store.get_by_key(&butt_key).unwrap().unwrap();
     assert_eq!(updated_tags.used_in_docs, vec!["novel-draft.md"]);
 }
@@ -411,8 +413,14 @@ fn export_markdown_preserves_inline_formatting_and_distinct_locators_for_same_ke
     assert!(md.contains("**carefully**"), "bold preserved: {md}");
     assert!(md.contains("`code`"), "inline code preserved: {md}");
     assert!(md.contains("$x^2$"), "inline math preserved: {md}");
-    assert!(md.contains("12") && md.contains("45"), "distinct page locators preserved: {md}");
-    assert!(md.contains("## Bibliography"), "bibliography heading present: {md}");
+    assert!(
+        md.contains("12") && md.contains("45"),
+        "distinct page locators preserved: {md}"
+    );
+    assert!(
+        md.contains("## Bibliography"),
+        "bibliography heading present: {md}"
+    );
 }
 
 #[test]
@@ -434,10 +442,18 @@ fn parses_html_highwire_opengraph_and_dublin_core_metadata_offline() {
     "#;
 
     let meta = parse_html_metadata("https://example.org/knuth", html);
-    assert_eq!(meta.title.as_deref(), Some("Digital Microtypography in Practice"));
+    assert_eq!(
+        meta.title.as_deref(),
+        Some("Digital Microtypography in Practice")
+    );
     assert_eq!(
         meta.authors.as_deref(),
-        Some(&["Knuth, Donald E.".to_string(), "Plass, Michael F.".to_string()][..])
+        Some(
+            &[
+                "Knuth, Donald E.".to_string(),
+                "Plass, Michael F.".to_string()
+            ][..]
+        )
     );
     assert_eq!(meta.date.as_deref(), Some("1981-11-01"));
     assert_eq!(
@@ -471,8 +487,14 @@ fn discovers_both_firefox_and_zen_browser_profiles() {
     }
 
     let found = discover_firefox_profiles_in_home(fake_home.path());
-    assert!(found.contains(&ff_profile), "missing Firefox profile: {found:?}");
-    assert!(found.contains(&zen_profile), "missing ~/.zen profile: {found:?}");
+    assert!(
+        found.contains(&ff_profile),
+        "missing Firefox profile: {found:?}"
+    );
+    assert!(
+        found.contains(&zen_profile),
+        "missing ~/.zen profile: {found:?}"
+    );
     assert!(
         found.contains(&zen_config_profile),
         "missing ~/.config/zen profile: {found:?}"
@@ -515,10 +537,7 @@ fn extracts_dois_from_doi_org_acm_springer_arxiv_and_parses_crossref_and_csl_jso
         extract_doi_from_url("https://arxiv.org/abs/2301.12345v2").as_deref(),
         Some("10.48550/arXiv.2301.12345")
     );
-    assert_eq!(
-        extract_doi_from_url("https://example.org/blog/post"),
-        None
-    );
+    assert_eq!(extract_doi_from_url("https://example.org/blog/post"), None);
 
     let crossref = r#"{
         "status": "ok",
@@ -539,10 +558,18 @@ fn extracts_dois_from_doi_org_acm_springer_arxiv_and_parses_crossref_and_csl_jso
         }
     }"#;
     let parsed = parse_crossref_json(crossref).expect("parse crossref");
-    assert_eq!(parsed.title.as_deref(), Some("Direct Manipulation Typography"));
+    assert_eq!(
+        parsed.title.as_deref(),
+        Some("Direct Manipulation Typography")
+    );
     assert_eq!(
         parsed.authors.as_deref(),
-        Some(&["Knuth, Donald E.".to_string(), "Plass, Michael F.".to_string()][..])
+        Some(
+            &[
+                "Knuth, Donald E.".to_string(),
+                "Plass, Michael F.".to_string()
+            ][..]
+        )
     );
     assert_eq!(parsed.entry_type, Some(CitationKind::ConferencePaper));
     assert_eq!(
@@ -571,7 +598,10 @@ fn extracts_dois_from_doi_org_acm_springer_arxiv_and_parses_crossref_and_csl_jso
     }"#;
     let csl_meta = parse_csl_json(csl).expect("parse csl");
     assert_eq!(csl_meta.entry_type, Some(CitationKind::JournalArticle));
-    assert_eq!(csl_meta.authors.as_deref(), Some(&["Lovelace, Ada".to_string()][..]));
+    assert_eq!(
+        csl_meta.authors.as_deref(),
+        Some(&["Lovelace, Ada".to_string()][..])
+    );
     assert_eq!(csl_meta.date.as_deref(), Some("2023-01"));
 
     // Verify Hayagriva formats the enriched ACM paper with proceedings, pages, publisher,
@@ -630,7 +660,9 @@ fn extracts_dois_from_doi_org_acm_springer_arxiv_and_parses_crossref_and_csl_jso
     );
     assert!(
         mla.entries[0].formatted_text.contains("112")
-            && mla.entries[0].formatted_text.contains("Association for Computing Machinery"),
+            && mla.entries[0]
+                .formatted_text
+                .contains("Association for Computing Machinery"),
         "expected MLA conference entry with pages + publisher, got: {}",
         mla.entries[0].formatted_text
     );
@@ -646,7 +678,9 @@ fn extracts_dois_from_doi_org_acm_springer_arxiv_and_parses_crossref_and_csl_jso
         BibliographyPlacement::Bibliography,
     );
     assert!(
-        chi_journal.entries[0].formatted_text.contains("42 (3): 112"),
+        chi_journal.entries[0]
+            .formatted_text
+            .contains("42 (3): 112"),
         "expected journal vol (issue): pages, got: {}",
         chi_journal.entries[0].formatted_text
     );
@@ -714,7 +748,9 @@ fn accessed_date_flows_into_inline_chicago_author_date_when_publication_date_is_
         )
         .expect("patched snapshot");
     assert_eq!(
-        patched.get_by_key("undated-blog").and_then(|c| c.date.as_deref()),
+        patched
+            .get_by_key("undated-blog")
+            .and_then(|c| c.date.as_deref()),
         Some("2021")
     );
 }
@@ -741,7 +777,10 @@ fn parses_manual_citation_urls_bare_domains_and_dois_while_rejecting_plain_queri
 
     let www = folio_cite::parse_manual_citation_url("www.nature.com/articles/s41586-024-00001-1")
         .expect("www URL");
-    assert_eq!(www.url, "https://www.nature.com/articles/s41586-024-00001-1");
+    assert_eq!(
+        www.url,
+        "https://www.nature.com/articles/s41586-024-00001-1"
+    );
     assert_eq!(www.domain, "nature.com");
 
     let bare_domain = folio_cite::parse_manual_citation_url("nature.com").expect("known TLD");

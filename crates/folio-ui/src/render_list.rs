@@ -114,7 +114,8 @@ pub fn resolve_gripper_target(
         .copied()
         .find(|br| br.block_idx == hovered.block_idx)
         .unwrap_or(hovered);
-    gripper_is_renderable(resolved).then(|| (resolved, selected_blocks.contains(&resolved.block_idx)))
+    gripper_is_renderable(resolved)
+        .then(|| (resolved, selected_blocks.contains(&resolved.block_idx)))
 }
 
 /// Viewport geometry for one visible image block rendered by Iced's native image widget layer.
@@ -340,7 +341,10 @@ where
     } else {
         None
     };
-    let search_match = session.isearch.as_ref().and_then(|s| s.matched_range.clone());
+    let search_match = session
+        .isearch
+        .as_ref()
+        .and_then(|s| s.matched_range.clone());
 
     let mut caret_viewport_rect = Rect {
         x: margin_x,
@@ -381,8 +385,8 @@ where
         let is_active = block_idx == active_block;
         let cursor_in_block = is_active.then_some(active_pos.offset);
         let is_selected_block = params.selected_blocks.contains(&block_idx);
-        let is_dragged_block = params.dragging_block == Some(block_idx)
-            || (dragging_multi && is_selected_block);
+        let is_dragged_block =
+            params.dragging_block == Some(block_idx) || (dragging_multi && is_selected_block);
         let is_dimmed_block =
             (params.focus_dimming != FocusDimmingMode::Off && !is_active) || is_dragged_block;
 
@@ -695,7 +699,8 @@ where
                 } else {
                     params.labels_epoch
                 };
-                let dot_y = block_y_f32 + (list_typo.font_size_px * list_typo.line_height_mult) * 0.44;
+                let dot_y =
+                    block_y_f32 + (list_typo.font_size_px * list_typo.line_height_mult) * 0.44;
                 push_rect(
                     &mut quads,
                     &mut rect_count,
@@ -984,7 +989,8 @@ where
         if let Some(ref preedit) = params.ime_preedit
             && !preedit.is_empty()
         {
-            let preedit_w = (preedit.chars().count() as f32 * frame_typo.font_size_px * 0.55).max(16.0);
+            let preedit_w =
+                (preedit.chars().count() as f32 * frame_typo.font_size_px * 0.55).max(16.0);
             push_rect(
                 &mut quads,
                 &mut rect_count,
@@ -1209,9 +1215,9 @@ where
         s..e
     });
 
-    let sel_covers_whole_empty = selection.as_ref().is_some_and(|r| {
-        raw_len == 0 && r.start.block <= block_idx && r.end.block > block_idx
-    });
+    let sel_covers_whole_empty = selection
+        .as_ref()
+        .is_some_and(|r| raw_len == 0 && r.start.block <= block_idx && r.end.block > block_idx);
 
     for line in &laid.lines {
         if let Some(ref sfr) = spell_focus_disp {
@@ -1789,14 +1795,11 @@ fn emit_active_word_ghost(
     }
 
     // Locate the line containing the caret so ghost glyphs sit on the exact same baseline.
-    let active_line = laid
-        .lines
-        .iter()
-        .min_by(|a, b| {
-            let da = (a.y_top - local_caret.y).abs();
-            let db = (b.y_top - local_caret.y).abs();
-            da.total_cmp(&db)
-        });
+    let active_line = laid.lines.iter().min_by(|a, b| {
+        let da = (a.y_top - local_caret.y).abs();
+        let db = (b.y_top - local_caret.y).abs();
+        da.total_cmp(&db)
+    });
     let Some(line) = active_line else {
         return;
     };
@@ -1817,11 +1820,7 @@ fn emit_active_word_ghost(
         return;
     };
 
-    let ghost_w: f32 = g_line
-        .glyphs
-        .last()
-        .map(|g| g.x + g.advance)
-        .unwrap_or(0.0);
+    let ghost_w: f32 = g_line.glyphs.last().map(|g| g.x + g.advance).unwrap_or(0.0);
     if ghost_w <= 0.5 {
         return;
     }
@@ -1962,7 +1961,9 @@ fn render_framed_editable_block(
     } else {
         palette.border
     };
-    push_rect(quads, rect_count, origin_x, origin_y, measure, 1.0, border_col, scale);
+    push_rect(
+        quads, rect_count, origin_x, origin_y, measure, 1.0, border_col, scale,
+    );
     push_rect(
         quads,
         rect_count,
@@ -1973,7 +1974,9 @@ fn render_framed_editable_block(
         border_col,
         scale,
     );
-    push_rect(quads, rect_count, origin_x, origin_y, 1.0, box_h, border_col, scale);
+    push_rect(
+        quads, rect_count, origin_x, origin_y, 1.0, box_h, border_col, scale,
+    );
     push_rect(
         quads,
         rect_count,
@@ -2099,12 +2102,22 @@ fn render_latex_display(
 ) -> f32 {
     if tex.trim().is_empty() {
         let h = 44.0_f32;
-        push_rect(quads, rect_count, margin_x, block_y, measure, h, palette.code_bg, scale);
+        push_rect(
+            quads,
+            rect_count,
+            margin_x,
+            block_y,
+            measure,
+            h,
+            palette.code_bg,
+            scale,
+        );
         let mut ph_typo = frame_typo.clone();
         ph_typo.font_size_px = 13.5;
         ph_typo.alignment = AlignmentMode::RaggedRight;
         ph_typo.measure_px = (measure - 24.0).max(120.0);
-        let laid = layout_engine.layout_plain("Empty LaTeX block (click to write equation)", &ph_typo);
+        let laid =
+            layout_engine.layout_plain("Empty LaTeX block (click to write equation)", &ph_typo);
         if let Some(line) = laid.lines.first() {
             for g in &line.glyphs {
                 emit_positioned_glyph(
@@ -2212,7 +2225,11 @@ fn render_image_block(
         } else {
             palette.border
         };
-        let border_w = if is_active || is_selected_block { 2.0 } else { 1.0 };
+        let border_w = if is_active || is_selected_block {
+            2.0
+        } else {
+            1.0
+        };
         push_rect(
             quads,
             rect_count,
@@ -2283,11 +2300,42 @@ fn render_image_block(
     } else {
         palette.border
     };
-    push_rect(quads, rect_count, margin_x, block_y, measure, h, palette.code_bg, scale);
-    push_rect(quads, rect_count, margin_x, block_y, measure, 1.0, border_col, scale);
-    push_rect(quads, rect_count, margin_x, block_y + h - 1.0, measure, 1.0, border_col, scale);
-    push_rect(quads, rect_count, margin_x, block_y, 1.0, h, border_col, scale);
-    push_rect(quads, rect_count, margin_x + measure - 1.0, block_y, 1.0, h, border_col, scale);
+    push_rect(
+        quads,
+        rect_count,
+        margin_x,
+        block_y,
+        measure,
+        h,
+        palette.code_bg,
+        scale,
+    );
+    push_rect(
+        quads, rect_count, margin_x, block_y, measure, 1.0, border_col, scale,
+    );
+    push_rect(
+        quads,
+        rect_count,
+        margin_x,
+        block_y + h - 1.0,
+        measure,
+        1.0,
+        border_col,
+        scale,
+    );
+    push_rect(
+        quads, rect_count, margin_x, block_y, 1.0, h, border_col, scale,
+    );
+    push_rect(
+        quads,
+        rect_count,
+        margin_x + measure - 1.0,
+        block_y,
+        1.0,
+        h,
+        border_col,
+        scale,
+    );
 
     let title = if alt.trim().is_empty() {
         "Image block"
@@ -2566,11 +2614,9 @@ fn emit_positioned_glyph(
         raster_mode,
         g.normalized_coords.as_slice(),
     );
-    if let Some(ag) = atlas.get_or_rasterize_with_coords(
-        &g.font_data,
-        key,
-        g.normalized_coords.as_slice(),
-    ) {
+    if let Some(ag) =
+        atlas.get_or_rasterize_with_coords(&g.font_data, key, g.normalized_coords.as_slice())
+    {
         let (aw, ah) = atlas.dimensions();
         let inv_aw = 1.0 / aw as f32;
         let inv_ah = 1.0 / ah as f32;
@@ -2729,7 +2775,12 @@ fn push_rect(
     scale: f32,
 ) {
     quads.push(GpuQuad {
-        pos_size: [x * scale, y * scale, (w * scale).max(1.0), (h * scale).max(1.0)],
+        pos_size: [
+            x * scale,
+            y * scale,
+            (w * scale).max(1.0),
+            (h * scale).max(1.0),
+        ],
         uv_rect: [0.0; 4],
         fg_color: color,
         bg_color: color,

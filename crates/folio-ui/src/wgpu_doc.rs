@@ -510,11 +510,7 @@ impl Primitive for DocumentPrimitive {
         }
 
         if !self.quads.is_empty() {
-            queue.write_buffer(
-                &slot.instance_buffer,
-                0,
-                bytemuck::cast_slice(&self.quads),
-            );
+            queue.write_buffer(&slot.instance_buffer, 0, bytemuck::cast_slice(&self.quads));
         }
         slot.quad_count = self.quads.len() as u32;
     }

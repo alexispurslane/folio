@@ -18,7 +18,9 @@ use zeno::{Command, Format, Mask, Origin, Transform, Vector};
 const ATLAS_PAD: i32 = 1;
 
 /// Glyph rasterization mode for the GPU atlas.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
 pub enum RasterMode {
     /// 8-bit grayscale coverage packed into RGB=coverage, A=255 (ideal for HiDPI 2x+ screens).
     #[default]
@@ -251,11 +253,14 @@ impl GlyphAtlas {
 
         let alloc_w = placement.width as i32 + ATLAS_PAD * 2;
         let alloc_h = placement.height as i32 + ATLAS_PAD * 2;
-        let alloc = self.allocator.allocate(size2(alloc_w, alloc_h)).or_else(|| {
-            // Atlas full: evict and re-allocate cleanly.
-            self.clear();
-            self.allocator.allocate(size2(alloc_w, alloc_h))
-        })?;
+        let alloc = self
+            .allocator
+            .allocate(size2(alloc_w, alloc_h))
+            .or_else(|| {
+                // Atlas full: evict and re-allocate cleanly.
+                self.clear();
+                self.allocator.allocate(size2(alloc_w, alloc_h))
+            })?;
 
         let dst_x = (alloc.rectangle.min.x + ATLAS_PAD) as u32;
         let dst_y = (alloc.rectangle.min.y + ATLAS_PAD) as u32;

@@ -1,4 +1,6 @@
-use folio_typo::{AlignmentMode, ArticleFont, FontLibrary, ParagraphLayoutEngine, TypographyConfig};
+use folio_typo::{
+    AlignmentMode, ArticleFont, FontLibrary, ParagraphLayoutEngine, TypographyConfig,
+};
 use folio_ui::{FontPreviewKey, PaperTheme, render_font_preview_rgba};
 
 #[test]
@@ -15,7 +17,14 @@ fn font_preview_renders_distinct_non_blank_specimens_across_fonts_themes_and_ali
     };
 
     let key_quattro = FontPreviewKey::from_state(&base_typo, PaperTheme::PaperLight, 500, 128, 2.0);
-    let img_quattro = render_font_preview_rgba(&mut layout, &base_typo, PaperTheme::PaperLight, 500, 128, 2.0);
+    let img_quattro = render_font_preview_rgba(
+        &mut layout,
+        &base_typo,
+        PaperTheme::PaperLight,
+        500,
+        128,
+        2.0,
+    );
     assert_eq!(img_quattro.width, 1000);
     assert_eq!(img_quattro.height, 256);
     assert_eq!(img_quattro.rgba.len(), 1000 * 256 * 4);
@@ -46,13 +55,21 @@ fn font_preview_renders_distinct_non_blank_specimens_across_fonts_themes_and_ali
     };
     let key_stix = FontPreviewKey::from_state(&stix_typo, PaperTheme::PaperLight, 500, 128, 2.0);
     assert_ne!(key_quattro, key_stix);
-    let img_stix = render_font_preview_rgba(&mut layout, &stix_typo, PaperTheme::PaperLight, 500, 128, 2.0);
+    let img_stix = render_font_preview_rgba(
+        &mut layout,
+        &stix_typo,
+        PaperTheme::PaperLight,
+        500,
+        128,
+        2.0,
+    );
     assert_ne!(img_quattro.rgba, img_stix.rgba);
 
     // Switching theme to DarkInk must change background and ink colors.
     let key_dark = FontPreviewKey::from_state(&base_typo, PaperTheme::DarkInk, 500, 128, 2.0);
     assert_ne!(key_quattro, key_dark);
-    let img_dark = render_font_preview_rgba(&mut layout, &base_typo, PaperTheme::DarkInk, 500, 128, 2.0);
+    let img_dark =
+        render_font_preview_rgba(&mut layout, &base_typo, PaperTheme::DarkInk, 500, 128, 2.0);
     assert_ne!(img_quattro.rgba, img_dark.rgba);
     // Top-left corner pixel matches DarkInk paper color.
     let dark_bg = PaperTheme::DarkInk.palette().paper;
@@ -63,7 +80,8 @@ fn font_preview_renders_distinct_non_blank_specimens_across_fonts_themes_and_ali
         alignment: AlignmentMode::RaggedRight,
         ..base_typo
     };
-    let key_ragged = FontPreviewKey::from_state(&ragged_typo, PaperTheme::PaperLight, 500, 128, 2.0);
+    let key_ragged =
+        FontPreviewKey::from_state(&ragged_typo, PaperTheme::PaperLight, 500, 128, 2.0);
     assert_ne!(key_quattro, key_ragged);
 }
 
@@ -100,9 +118,7 @@ fn font_preview_keeps_bottom_margin_unclipped_across_all_bundled_fonts_and_leadi
                 .0
                 .iter()
                 .filter(|px| {
-                    px[0].abs_diff(bg_r) > 8
-                        || px[1].abs_diff(bg_g) > 8
-                        || px[2].abs_diff(bg_b) > 8
+                    px[0].abs_diff(bg_r) > 8 || px[1].abs_diff(bg_g) > 8 || px[2].abs_diff(bg_b) > 8
                 })
                 .count();
             assert_eq!(

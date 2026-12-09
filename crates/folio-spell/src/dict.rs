@@ -40,10 +40,10 @@ impl CheckContext<'static> {
 const HYPHEN_PREFIXES: &[&str] = &[
     "anti", "auto", "bi", "bio", "co", "counter", "cross", "cyber", "de", "dis", "eco", "ethno",
     "ex", "extra", "geo", "hemi", "hetero", "homo", "hyper", "hypo", "infra", "inter", "intra",
-    "macro", "meta", "micro", "mid", "mini", "mis", "mono", "multi", "neo", "neuro", "non",
-    "omni", "onto", "out", "over", "pan", "para", "peri", "philo", "poly", "post", "pre", "pro",
-    "proto", "pseudo", "psycho", "quasi", "re", "self", "semi", "socio", "sub", "super", "supra",
-    "tele", "theo", "trans", "tri", "ultra", "un", "under", "uni", "ur",
+    "macro", "meta", "micro", "mid", "mini", "mis", "mono", "multi", "neo", "neuro", "non", "omni",
+    "onto", "out", "over", "pan", "para", "peri", "philo", "poly", "post", "pre", "pro", "proto",
+    "pseudo", "psycho", "quasi", "re", "self", "semi", "socio", "sub", "super", "supra", "tele",
+    "theo", "trans", "tri", "ultra", "un", "under", "uni", "ur",
 ];
 
 /// Immutable tiered spellcheck dictionary backed by a compact `fst::Map<Arc<[u8]>>`.
@@ -229,12 +229,7 @@ impl SpellDictionary {
 
     /// Returns up to `max_results` ranked spelling suggestions for `word` using a bounded
     /// Damerau-Levenshtein DFA over the FST plus personal words, cited authors, and split words.
-    pub fn suggest(
-        &self,
-        word: &str,
-        max_results: usize,
-        ctx: &CheckContext<'_>,
-    ) -> Vec<String> {
+    pub fn suggest(&self, word: &str, max_results: usize, ctx: &CheckContext<'_>) -> Vec<String> {
         if max_results == 0 || word.is_empty() {
             return Vec::new();
         }
@@ -286,7 +281,8 @@ impl SpellDictionary {
                     let proper_only = (val & PROPER_NOUN_ONLY) != 0;
                     let score =
                         score_candidate(&word_chars, cand, 1, tier, proper_only && !input_title);
-                    let display = format_suggestion(cand, proper_only, input_title, input_all_upper);
+                    let display =
+                        format_suggestion(cand, proper_only, input_title, input_all_upper);
                     consider(&mut best_by_lower, cand, display, score);
                     d1_count += 1;
                     if d1_count >= 512 {
@@ -363,7 +359,10 @@ impl SpellDictionary {
                 ) {
                     let tl = vl & TIER_MASK;
                     let tr = vr & TIER_MASK;
-                    if tl == 1 && tr == 1 && (vl & PROPER_NOUN_ONLY) == 0 && (vr & PROPER_NOUN_ONLY) == 0
+                    if tl == 1
+                        && tr == 1
+                        && (vl & PROPER_NOUN_ONLY) == 0
+                        && (vr & PROPER_NOUN_ONLY) == 0
                     {
                         let joined = format!("{left} {right}");
                         let display = if input_title {
@@ -564,7 +563,10 @@ pub(crate) fn normalize_apostrophes(s: &str) -> std::borrow::Cow<'_, str> {
 }
 
 pub(crate) fn normalize_key(s: &str) -> String {
-    normalize_apostrophes(s).nfc().collect::<String>().to_lowercase()
+    normalize_apostrophes(s)
+        .nfc()
+        .collect::<String>()
+        .to_lowercase()
 }
 
 fn strip_diacritics(s: &str) -> String {
@@ -627,9 +629,7 @@ pub(crate) fn damerau_levenshtein(a: &[char], b_str: &str) -> usize {
         curr[0] = i;
         for j in 1..=m {
             let cost = usize::from(a[i - 1] != b[j - 1]);
-            let mut best = (prev1[j] + 1)
-                .min(curr[j - 1] + 1)
-                .min(prev1[j - 1] + cost);
+            let mut best = (prev1[j] + 1).min(curr[j - 1] + 1).min(prev1[j - 1] + cost);
             if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
                 best = best.min(prev2[j - 2] + 1);
             }
@@ -647,7 +647,8 @@ mod tests {
 
     #[test]
     fn portable_dict_paths_cover_unix_tarball_macos_bundle_and_flat_layout() {
-        let paths = candidate_dict_paths_for_exe(Path::new("/Applications/Folio.app/Contents/MacOS/folio"));
+        let paths =
+            candidate_dict_paths_for_exe(Path::new("/Applications/Folio.app/Contents/MacOS/folio"));
         assert_eq!(
             paths,
             vec![

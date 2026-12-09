@@ -165,28 +165,74 @@ fn full_cache_refreshes_quads_when_theme_scale_dimming_or_atlas_epoch_changes() 
     let cache = UiBlockCache::new();
 
     let mut params = base_params(0.0, 0);
-    let f_light = build_document_frame(&mut doc, &session, &mut layout, None, &mut atlas, &cache, &params, |_| None);
+    let f_light = build_document_frame(
+        &mut doc,
+        &session,
+        &mut layout,
+        None,
+        &mut atlas,
+        &cache,
+        &params,
+        |_| None,
+    );
 
     let frame_typo = clamped_frame_typography(&params.typo, params.viewport_width);
     let b1 = doc.block(1);
-    let b1_key = BlockCacheKey::new(b1.generation, 0, &effective_block_typography(&b1.data, &frame_typo).unwrap());
+    let b1_key = BlockCacheKey::new(
+        b1.generation,
+        0,
+        &effective_block_typography(&b1.data, &frame_typo).unwrap(),
+    );
     let (_, shaped_before) = cache.lookup_shaped(b1_key).unwrap();
 
     // Switch theme to DarkInk: Full quads must refresh colors while reusing Shaped layout!
     params.theme = PaperTheme::DarkInk;
-    let f_dark = build_document_frame(&mut doc, &session, &mut layout, None, &mut atlas, &cache, &params, |_| None);
+    let f_dark = build_document_frame(
+        &mut doc,
+        &session,
+        &mut layout,
+        None,
+        &mut atlas,
+        &cache,
+        &params,
+        |_| None,
+    );
     let (_, shaped_after_theme) = cache.lookup_shaped(b1_key).unwrap();
     assert!(Arc::ptr_eq(&shaped_before, &shaped_after_theme));
     let dark_ink = PaperTheme::DarkInk.palette().ink;
     let light_ink = PaperTheme::PaperLight.palette().ink;
-    assert!(f_light.quads.iter().any(|q| q.kind == 1 && q.fg_color == light_ink));
-    assert!(f_dark.quads.iter().any(|q| q.kind == 1 && q.fg_color == dark_ink));
-    assert!(!f_dark.quads.iter().any(|q| q.kind == 1 && q.fg_color == light_ink));
+    assert!(
+        f_light
+            .quads
+            .iter()
+            .any(|q| q.kind == 1 && q.fg_color == light_ink)
+    );
+    assert!(
+        f_dark
+            .quads
+            .iter()
+            .any(|q| q.kind == 1 && q.fg_color == dark_ink)
+    );
+    assert!(
+        !f_dark
+            .quads
+            .iter()
+            .any(|q| q.kind == 1 && q.fg_color == light_ink)
+    );
 
     // Clear GlyphAtlas (bumping atlas.epoch()): next render must re-rasterize glyphs and update Full!
     atlas.clear();
     assert_eq!(atlas.cached_count(), 0);
-    let _f_after_clear = build_document_frame(&mut doc, &session, &mut layout, None, &mut atlas, &cache, &params, |_| None);
+    let _f_after_clear = build_document_frame(
+        &mut doc,
+        &session,
+        &mut layout,
+        None,
+        &mut atlas,
+        &cache,
+        &params,
+        |_| None,
+    );
     assert!(
         atlas.cached_count() > 0,
         "clearing GlyphAtlas must invalidate Full UVs and re-populate the atlas"
@@ -194,7 +240,16 @@ fn full_cache_refreshes_quads_when_theme_scale_dimming_or_atlas_epoch_changes() 
 
     // Odd viewport width shifts centered margin_x by 0.5 px (new subpixel X phase): must refresh cleanly.
     params.viewport_width = 1121.0;
-    let f_half_px = build_document_frame(&mut doc, &session, &mut layout, None, &mut atlas, &cache, &params, |_| None);
+    let f_half_px = build_document_frame(
+        &mut doc,
+        &session,
+        &mut layout,
+        None,
+        &mut atlas,
+        &cache,
+        &params,
+        |_| None,
+    );
     assert!(f_half_px.glyph_count > 0);
     cache.check_invariants();
 }
@@ -212,21 +267,63 @@ fn selection_and_search_overlays_render_live_without_corrupting_static_full_cach
     let params = base_params(0.0, 0);
 
     // Populate static Full cache on block 1.
-    let f_plain = build_document_frame(&mut doc, &session, &mut layout, None, &mut atlas, &cache, &params, |_| None);
+    let f_plain = build_document_frame(
+        &mut doc,
+        &session,
+        &mut layout,
+        None,
+        &mut atlas,
+        &cache,
+        &params,
+        |_| None,
+    );
     let palette = PaperTheme::PaperLight.palette();
-    assert!(!f_plain.quads.iter().any(|q| q.kind == 0 && q.fg_color == palette.selection));
+    assert!(
+        !f_plain
+            .quads
+            .iter()
+            .any(|q| q.kind == 0 && q.fg_color == palette.selection)
+    );
 
     // Select a span inside block 1: selection quads must render!
     session.mark = Some(DocPos::new(1, 0));
     session.cursor = DocPos::new(1, 12);
-    let f_sel = build_document_frame(&mut doc, &session, &mut layout, None, &mut atlas, &cache, &params, |_| None);
-    assert!(f_sel.quads.iter().any(|q| q.kind == 0 && q.fg_color == palette.selection));
+    let f_sel = build_document_frame(
+        &mut doc,
+        &session,
+        &mut layout,
+        None,
+        &mut atlas,
+        &cache,
+        &params,
+        |_| None,
+    );
+    assert!(
+        f_sel
+            .quads
+            .iter()
+            .any(|q| q.kind == 0 && q.fg_color == palette.selection)
+    );
 
     // Clear selection and move cursor back to block 0: block 1 must render clean without selection!
     session.mark = None;
     session.cursor = DocPos::new(0, 0);
-    let f_restored = build_document_frame(&mut doc, &session, &mut layout, None, &mut atlas, &cache, &params, |_| None);
-    assert!(!f_restored.quads.iter().any(|q| q.kind == 0 && q.fg_color == palette.selection));
+    let f_restored = build_document_frame(
+        &mut doc,
+        &session,
+        &mut layout,
+        None,
+        &mut atlas,
+        &cache,
+        &params,
+        |_| None,
+    );
+    assert!(
+        !f_restored
+            .quads
+            .iter()
+            .any(|q| q.kind == 0 && q.fg_color == palette.selection)
+    );
     assert_eq!(f_restored.quads.len(), f_plain.quads.len());
     cache.check_invariants();
 }

@@ -160,7 +160,9 @@ impl PendingFxAuth {
             .map_err(|_| CiteError::Crypto("failed to compute P-256 public key".into()))?;
         let pub_bytes = pub_key.as_ref();
         if pub_bytes.len() != 65 || pub_bytes[0] != 0x04 {
-            return Err(CiteError::Crypto("unexpected P-256 public key encoding".into()));
+            return Err(CiteError::Crypto(
+                "unexpected P-256 public key encoding".into(),
+            ));
         }
         let x_b64 = B64_URL.encode(&pub_bytes[1..33]);
         let y_b64 = B64_URL.encode(&pub_bytes[33..65]);
@@ -210,7 +212,9 @@ impl PendingFxAuth {
 pub fn parse_oauth_redirect_input(input: &str) -> Result<(String, Option<String>), CiteError> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
-        return Err(CiteError::Auth("paste the redirect URL or authorization code".into()));
+        return Err(CiteError::Auth(
+            "paste the redirect URL or authorization code".into(),
+        ));
     }
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         let parsed = Url::parse(trimmed)
@@ -319,7 +323,9 @@ impl KeyBundle {
         if expected_mac.len() != computed.as_ref().len()
             || !bool::from(expected_mac.as_slice().ct_eq(computed.as_ref()))
         {
-            return Err(CiteError::Crypto("BSO HMAC-SHA256 verification failed".into()));
+            return Err(CiteError::Crypto(
+                "BSO HMAC-SHA256 verification failed".into(),
+            ));
         }
 
         let iv_bytes = B64_STD
@@ -363,7 +369,10 @@ impl KeyBundle {
             .map_err(|_| CiteError::Crypto("failed to initialize AES-256-CBC encryptor".into()))?;
         let mut buf = plaintext.to_vec();
         let _ = encryptor
-            .less_safe_encrypt(&mut buf, EncryptionContext::Iv128(FixedLength::from(iv_arr)))
+            .less_safe_encrypt(
+                &mut buf,
+                EncryptionContext::Iv128(FixedLength::from(iv_arr)),
+            )
             .map_err(|_| CiteError::Crypto("AES-256-CBC encryption failed".into()))?;
 
         let ciphertext = B64_STD.encode(&buf);
@@ -450,7 +459,9 @@ pub fn decrypt_keys_jwe(
         .decode(&header.epk.y)
         .map_err(|e| CiteError::Crypto(format!("invalid epk.y base64: {e}")))?;
     if x.len() != 32 || y.len() != 32 {
-        return Err(CiteError::Crypto("P-256 epk coordinates must be 32 bytes each".into()));
+        return Err(CiteError::Crypto(
+            "P-256 epk coordinates must be 32 bytes each".into(),
+        ));
     }
     let mut peer_uncompressed = Vec::with_capacity(65);
     peer_uncompressed.push(0x04);
@@ -458,9 +469,12 @@ pub fn decrypt_keys_jwe(
     peer_uncompressed.extend_from_slice(&y);
 
     let peer_pub = UnparsedPublicKey::new(&ECDH_P256, peer_uncompressed);
-    let cek = agreement::agree_ephemeral(private_key, peer_pub, CiteError::Crypto("ECDH failed".into()), |z| {
-        Ok(concat_kdf_a256gcm(z))
-    })?;
+    let cek = agreement::agree_ephemeral(
+        private_key,
+        peer_pub,
+        CiteError::Crypto("ECDH failed".into()),
+        |z| Ok(concat_kdf_a256gcm(z)),
+    )?;
 
     let iv = B64_URL
         .decode(iv_b64)
@@ -975,10 +989,7 @@ async fn fetch_collection_bsos(
     Ok((all, latest_ts))
 }
 
-fn decrypt_history_collection(
-    bsos: &[CollectionBso],
-    bundle: &KeyBundle,
-) -> Vec<RawHistoryEntry> {
+fn decrypt_history_collection(bsos: &[CollectionBso], bundle: &KeyBundle) -> Vec<RawHistoryEntry> {
     #[derive(Deserialize)]
     struct SyncVisit {
         #[serde(default)]

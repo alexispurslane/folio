@@ -177,10 +177,8 @@ impl BlockSumTree {
         if blocks.is_empty() {
             return Self::empty();
         }
-        let mut nodes: Vec<Arc<Node>> = chunk_balanced(blocks)
-            .into_iter()
-            .map(Node::leaf)
-            .collect();
+        let mut nodes: Vec<Arc<Node>> =
+            chunk_balanced(blocks).into_iter().map(Node::leaf).collect();
         let mut height = 1u8;
         while nodes.len() > 1 {
             nodes = chunk_balanced(nodes)
@@ -195,7 +193,9 @@ impl BlockSumTree {
     }
 
     pub fn summary(&self) -> BlockSummary {
-        self.root.as_ref().map_or_else(BlockSummary::default, |r| r.summary())
+        self.root
+            .as_ref()
+            .map_or_else(BlockSummary::default, |r| r.summary())
     }
 
     pub fn len(&self) -> usize {
@@ -1063,10 +1063,7 @@ fn verify_node(node: &Node, is_root: bool) -> (u8, BlockSummary) {
                 assert_eq!(cs.non_empty_blocks, c_sum.non_empty_blocks);
                 assert_eq!(cs.unmeasured_count, c_sum.unmeasured_count);
                 assert_eq!(cs.citation_count, c_sum.citation_count);
-                assert_eq!(
-                    cs.bibliography_entry_count,
-                    c_sum.bibliography_entry_count
-                );
+                assert_eq!(cs.bibliography_entry_count, c_sum.bibliography_entry_count);
                 assert!((cs.total_height_px - c_sum.total_height_px).abs() < 1e-4);
                 exact.add_assign(c_sum);
             }

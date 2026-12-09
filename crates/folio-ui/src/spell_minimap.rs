@@ -146,9 +146,7 @@ pub fn hit_test_minimap(layout: &MinimapLayout, local_x: f32, local_y: f32) -> O
     if layout.blocks.is_empty() {
         return None;
     }
-    let idx = layout
-        .blocks
-        .partition_point(|b| b.y_bot + 4.0 < local_y);
+    let idx = layout.blocks.partition_point(|b| b.y_bot + 4.0 < local_y);
     let lo = idx.saturating_sub(1);
     let hi = (idx + 1).min(layout.blocks.len());
 

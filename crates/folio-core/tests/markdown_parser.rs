@@ -61,34 +61,45 @@ fn parses_inline_emphasis_links_images_math_and_pandoc_citations() {
     let text = "Read *italic*, **bold**, `code`, $E=mc^2$, ![fig](a.png), [site](https://x.io), and [@smith2020, p. 42; @jones2021].";
     let parsed = parse_block(text);
 
-    assert!(parsed.inlines.iter().any(|s| s.kind == InlineKind::Emphasis));
+    assert!(
+        parsed
+            .inlines
+            .iter()
+            .any(|s| s.kind == InlineKind::Emphasis)
+    );
     assert!(parsed.inlines.iter().any(|s| s.kind == InlineKind::Strong));
     assert!(parsed.inlines.iter().any(|s| s.kind == InlineKind::Code));
-    assert!(parsed.inlines.iter().any(|s| s.kind == InlineKind::InlineMath { tex: "E=mc^2".into() }));
+    assert!(parsed.inlines.iter().any(|s| s.kind
+        == InlineKind::InlineMath {
+            tex: "E=mc^2".into()
+        }));
     assert!(parsed.inlines.iter().any(|s| {
-        s.kind == InlineKind::Image {
-            alt: "fig".into(),
-            path: "a.png".into(),
-        }
+        s.kind
+            == InlineKind::Image {
+                alt: "fig".into(),
+                path: "a.png".into(),
+            }
     }));
     assert!(parsed.inlines.iter().any(|s| {
-        s.kind == InlineKind::Link {
-            url: "https://x.io".into(),
-        }
+        s.kind
+            == InlineKind::Link {
+                url: "https://x.io".into(),
+            }
     }));
     assert!(parsed.inlines.iter().any(|s| {
-        s.kind == InlineKind::Citation {
-            items: vec![
-                CitationToken {
-                    key: "smith2020".into(),
-                    locator: Some("p. 42".into()),
-                },
-                CitationToken {
-                    key: "jones2021".into(),
-                    locator: None,
-                },
-            ],
-        }
+        s.kind
+            == InlineKind::Citation {
+                items: vec![
+                    CitationToken {
+                        key: "smith2020".into(),
+                        locator: Some("p. 42".into()),
+                    },
+                    CitationToken {
+                        key: "jones2021".into(),
+                        locator: None,
+                    },
+                ],
+            }
     }));
 }
 
@@ -101,16 +112,32 @@ fn live_preview_hides_markers_outside_cursor_and_reveals_raw_markdown_when_curso
     // inline math becomes U+FFFC inline object.
     let outside = project_block(raw, &parsed, Some(0), |_| Some("(Smith 2020)".into()));
     outside.check_invariants();
-    assert_eq!(outside.display_text, "Hello bold and (Smith 2020) plus \u{FFFC}.");
-    assert!(outside.runs.iter().any(|r| r.style.bold && &outside.display_text[r.display_range.clone()] == "bold"));
-    assert!(outside.runs.iter().any(|r| r.style.citation && &outside.display_text[r.display_range.clone()] == "(Smith 2020)"));
+    assert_eq!(
+        outside.display_text,
+        "Hello bold and (Smith 2020) plus \u{FFFC}."
+    );
+    assert!(
+        outside
+            .runs
+            .iter()
+            .any(|r| r.style.bold && &outside.display_text[r.display_range.clone()] == "bold")
+    );
+    assert!(
+        outside.runs.iter().any(|r| r.style.citation
+            && &outside.display_text[r.display_range.clone()] == "(Smith 2020)")
+    );
     assert_eq!(outside.citations.len(), 1);
     assert_eq!(outside.citations[0].keys, vec!["smith2020"]);
     assert_eq!(
         &outside.display_text[outside.citations[0].display_range.clone()],
         "(Smith 2020)"
     );
-    assert!(outside.runs.iter().any(|r| r.object == Some(InlineObject::Math { tex: "x^2".into() })));
+    assert!(
+        outside
+            .runs
+            .iter()
+            .any(|r| r.object == Some(InlineObject::Math { tex: "x^2".into() }))
+    );
 
     // Bidirectional byte map stays consistent across hidden markers.
     let raw_b = raw.find("bold").unwrap();
@@ -119,15 +146,25 @@ fn live_preview_hides_markers_outside_cursor_and_reveals_raw_markdown_when_curso
     assert_eq!(outside.display_to_raw(disp_b), raw_b);
 
     // Cursor inside `**bold**` reveals `**bold**` while keeping `[@smith2020]` rendered as `(Smith 2020)`.
-    let inside_bold = project_block(raw, &parsed, Some(raw_b + 2), |_| Some("(Smith 2020)".into()));
+    let inside_bold = project_block(raw, &parsed, Some(raw_b + 2), |_| {
+        Some("(Smith 2020)".into())
+    });
     inside_bold.check_invariants();
-    assert_eq!(inside_bold.display_text, "Hello **bold** and (Smith 2020) plus \u{FFFC}.");
+    assert_eq!(
+        inside_bold.display_text,
+        "Hello **bold** and (Smith 2020) plus \u{FFFC}."
+    );
 
     // Cursor inside `[@smith2020]` expands raw citation syntax while hiding `**`.
     let raw_cite = raw.find("[@smith2020]").unwrap() + 3;
-    let inside_cite = project_block(raw, &parsed, Some(raw_cite), |_| Some("(Smith 2020)".into()));
+    let inside_cite = project_block(raw, &parsed, Some(raw_cite), |_| {
+        Some("(Smith 2020)".into())
+    });
     inside_cite.check_invariants();
-    assert_eq!(inside_cite.display_text, "Hello bold and [@smith2020] plus \u{FFFC}.");
+    assert_eq!(
+        inside_cite.display_text,
+        "Hello bold and [@smith2020] plus \u{FFFC}."
+    );
 }
 
 #[test]
@@ -263,7 +300,9 @@ fn converting_prose_with_citation_to_code_clears_sum_tree_citations_and_scales_t
     let mut big = String::with_capacity(1_800_000);
     for i in 0..3000 {
         if i % 100 == 0 {
-            big.push_str(&format!("Cited passage number {i} referencing [@ref{i}].\n\n"));
+            big.push_str(&format!(
+                "Cited passage number {i} referencing [@ref{i}].\n\n"
+            ));
         } else {
             big.push_str(&filler);
             big.push_str("\n\n");
@@ -279,7 +318,11 @@ fn converting_prose_with_citation_to_code_clears_sum_tree_citations_and_scales_t
     }
     let avg_us = (t0.elapsed().as_secs_f64() * 1_000_000.0) / 100.0;
     assert_eq!(found_len, 30);
-    let budget_us = if cfg!(debug_assertions) { 2_500.0 } else { 250.0 };
+    let budget_us = if cfg!(debug_assertions) {
+        2_500.0
+    } else {
+        250.0
+    };
     assert!(
         avg_us < budget_us,
         "O(C log B) SumTree citation extraction took {avg_us:.1} us avg (budget < {budget_us:.1} us)"

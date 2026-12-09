@@ -45,9 +45,7 @@ pub fn clamped_frame_typography(
     viewport_width: f32,
 ) -> TypographyConfig {
     let mut frame_typo = base_typo.clone();
-    frame_typo.measure_px = base_typo
-        .measure_px
-        .min((viewport_width - 96.0).max(240.0));
+    frame_typo.measure_px = base_typo.measure_px.min((viewport_width - 96.0).max(240.0));
     frame_typo.display_scale = 1.0;
     frame_typo
 }
@@ -376,10 +374,7 @@ where
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
 
         let already_present = inner.entries.contains_key(&key);
-        let already_full = inner
-            .entries
-            .get(&key)
-            .is_some_and(|e| e.full.is_some());
+        let already_full = inner.entries.get(&key).is_some_and(|e| e.full.is_some());
 
         if !already_present && inner.entries.len() >= self.shaped_limit {
             let _ = self.evict_shaped_quarter(&mut inner, true);
@@ -521,11 +516,7 @@ where
     /// 1. Worker-only `Shaped` entries (oldest first)
     /// 2. UI-touched `Shaped` entries (oldest first)
     /// 3. `Full` entries (only when `allow_evict_full` is true)
-    fn evict_shaped_quarter(
-        &self,
-        inner: &mut CacheInner<S, F>,
-        allow_evict_full: bool,
-    ) -> bool {
+    fn evict_shaped_quarter(&self, inner: &mut CacheInner<S, F>, allow_evict_full: bool) -> bool {
         let mut candidates: Vec<(u8, u64, BlockCacheKey)> = inner
             .entries
             .iter()

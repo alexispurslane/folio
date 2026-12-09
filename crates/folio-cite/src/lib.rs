@@ -35,15 +35,14 @@ pub use firefox::{
     read_firefox_bookmarks_wal_safe, read_firefox_history_wal_safe, read_firefox_places_wal_safe,
 };
 pub use model::{
-    BibliographyPlacement, BookmarkCitation, CitationKind, CitationStyle, CiteError,
-    LibraryFilter, MetadataUpdate, RawFirefoxBookmark, RawHistoryEntry, SourceKind, SyncStats,
+    BibliographyPlacement, BookmarkCitation, CitationKind, CitationStyle, CiteError, LibraryFilter,
+    MetadataUpdate, RawFirefoxBookmark, RawHistoryEntry, SourceKind, SyncStats,
 };
 pub use search::{CitationSearchIndex, SearchHit};
 pub use store::{CitationStore, build_manual_citation_record};
 pub use sync_cloud::{
     CloudSyncBatch, DEFAULT_FXA_CLIENT_ID, DEFAULT_FXA_REDIRECT_URI, FULL_OAUTH_SCOPE,
     FirefoxSyncCredentials, KeyBundle, OLDSYNC_SCOPE, PendingFxAuth, ScopedSyncKey, SyncEndpoints,
-    build_hawk_header, decrypt_keys_jwe, encrypt_keys_jwe_for_test,
-    exchange_code_for_credentials, parse_oauth_redirect_input, revoke_refresh_token,
-    sync_cloud_collections,
+    build_hawk_header, decrypt_keys_jwe, encrypt_keys_jwe_for_test, exchange_code_for_credentials,
+    parse_oauth_redirect_input, revoke_refresh_token, sync_cloud_collections,
 };

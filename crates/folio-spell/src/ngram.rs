@@ -65,7 +65,8 @@ impl DocNgramModel {
 
             if let Some(ref prev) = prev_lower {
                 let list = self.bigrams.entry(prev.clone()).or_default();
-                if let Some(existing) = list.iter_mut().find(|(w, _)| w.eq_ignore_ascii_case(word)) {
+                if let Some(existing) = list.iter_mut().find(|(w, _)| w.eq_ignore_ascii_case(word))
+                {
                     existing.1 = existing.1.saturating_add(1);
                 } else if list.len() < MAX_BIGRAM_FOLLOWERS {
                     list.push((word.to_owned(), 1));
@@ -94,7 +95,9 @@ impl DocNgramModel {
         let prev_lower = prev_word.to_lowercase();
         let list = self.bigrams.get(&prev_lower)?;
         list.iter()
-            .find(|(w, _)| w.len() > prefix_lower.len() && w.to_lowercase().starts_with(prefix_lower))
+            .find(|(w, _)| {
+                w.len() > prefix_lower.len() && w.to_lowercase().starts_with(prefix_lower)
+            })
             .map(|(w, _)| w.as_str())
     }
 

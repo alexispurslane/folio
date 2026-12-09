@@ -14,8 +14,7 @@ use folio_typo::{
 use iced::widget::image;
 
 const PREVIEW_HEADING: &str = "Print Typography";
-const PREVIEW_BODY: &str =
-    "The *quick* brown fox jumps over **fine** ligatures (fi, fl, ffi) across balanced, optical lines.";
+const PREVIEW_BODY: &str = "The *quick* brown fox jumps over **fine** ligatures (fi, fl, ffi) across balanced, optical lines.";
 
 /// Cache key identifying a unique rendered font specimen bitmap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -206,10 +205,9 @@ pub fn render_font_preview_rgba(
             }
         }
         let _ = bg_lin;
-        let used_h = shaped
-            .lines
-            .last()
-            .map_or(shaped.total_height, |l| (l.y_top - top_trim) + l.line_height);
+        let used_h = shaped.lines.last().map_or(shaped.total_height, |l| {
+            (l.y_top - top_trim) + l.line_height
+        });
         cursor_y += used_h + 7.0;
     }
 

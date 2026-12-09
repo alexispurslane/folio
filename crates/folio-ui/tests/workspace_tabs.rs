@@ -61,8 +61,12 @@ fn emacs_pane_split_focus_and_close_preserve_invariants() {
     let p0 = ws.focused_pane;
 
     // C-x 3 (split right), C-x 2 (split below).
-    let (p1, _) = ws.split_pane(p0, SplitAxis::Vertical, DocId(1), "draft.md").unwrap();
-    let (p2, _) = ws.split_pane(p1, SplitAxis::Horizontal, DocId(2), "outline.md").unwrap();
+    let (p1, _) = ws
+        .split_pane(p0, SplitAxis::Vertical, DocId(1), "draft.md")
+        .unwrap();
+    let (p2, _) = ws
+        .split_pane(p1, SplitAxis::Horizontal, DocId(2), "outline.md")
+        .unwrap();
     ws.check_invariants();
     assert_eq!(ws.pane_ids().len(), 3);
 

@@ -70,14 +70,34 @@ fn builds_visible_viewport_frame_on_200000_word_document_without_shaping_offscre
     );
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-    assert!(frame.visible_blocks.len() < 30, "only viewport blocks should render: {:?}", frame.visible_blocks);
-    assert!(frame.glyph_count > 100, "expected rasterized visible glyphs");
-    assert!(frame.rect_count >= 2, "expected paper background + caret quads");
+    assert!(
+        frame.visible_blocks.len() < 30,
+        "only viewport blocks should render: {:?}",
+        frame.visible_blocks
+    );
+    assert!(
+        frame.glyph_count > 100,
+        "expected rasterized visible glyphs"
+    );
+    assert!(
+        frame.rect_count >= 2,
+        "expected paper background + caret quads"
+    );
     assert!(frame.caret_viewport_rect.height > 10.0);
     // Focus dimming must dim at least one non-active paragraph while active paragraph uses full ink.
     let palette = PaperTheme::PaperLight.palette();
-    assert!(frame.quads.iter().any(|q| q.kind == 1 && q.fg_color == palette.ink));
-    assert!(frame.quads.iter().any(|q| q.kind == 1 && q.fg_color == palette.dimmed_ink));
+    assert!(
+        frame
+            .quads
+            .iter()
+            .any(|q| q.kind == 1 && q.fg_color == palette.ink)
+    );
+    assert!(
+        frame
+            .quads
+            .iter()
+            .any(|q| q.kind == 1 && q.fg_color == palette.dimmed_ink)
+    );
 
     // Typewriter target centers active block near 45% of viewport height.
     assert!(frame.target_scroll_y >= 0.0);
@@ -137,7 +157,10 @@ fn renders_gfm_tables_display_math_rules_citations_and_lcd_subpixel_quads() {
 
     // Expect LCD subpixel glyphs (`kind == 2`), visible block rects, visible inline citation rects
     // (for Wikipedia-style hover cards), and solid rects (`kind == 0`).
-    assert!(!frame.block_rects.is_empty(), "expected visible block rects for hover controls");
+    assert!(
+        !frame.block_rects.is_empty(),
+        "expected visible block rects for hover controls"
+    );
     assert_eq!(frame.block_rects[0].block_type, BlockType::Heading1);
     assert_eq!(
         frame.citation_rects.len(),
@@ -146,13 +169,18 @@ fn renders_gfm_tables_display_math_rules_citations_and_lcd_subpixel_quads() {
     );
     assert_eq!(frame.citation_rects[0].keys, vec!["bringhurst2004"]);
     assert!(frame.citation_rects[0].width > 30.0 && frame.citation_rects[0].height > 14.0);
-    assert!(frame.quads.iter().any(|q| q.kind == 2), "expected LCD subpixel glyph quads");
+    assert!(
+        frame.quads.iter().any(|q| q.kind == 2),
+        "expected LCD subpixel glyph quads"
+    );
     assert!(
         frame.rect_count >= 7,
         "expected paper + math rule + table borders + drop indicator + caret + IME underline, got {}",
         frame.rect_count
     );
-    assert!(DOCUMENT_SHADER_WGSL.contains("srgb_to_linear") && DOCUMENT_SHADER_WGSL.contains("fs_main"));
+    assert!(
+        DOCUMENT_SHADER_WGSL.contains("srgb_to_linear") && DOCUMENT_SHADER_WGSL.contains("fs_main")
+    );
     atlas.check_invariants();
 }
 
@@ -240,7 +268,9 @@ fn selection_highlight_expands_continuously_through_spaces_and_across_blocks() {
 fn caret_hidden_when_active_block_scrolls_off_screen() {
     let mut md = String::new();
     for i in 0..40 {
-        md.push_str(&format!("Paragraph {i} with enough words to fill a line cleanly.\n\n"));
+        md.push_str(&format!(
+            "Paragraph {i} with enough words to fill a line cleanly.\n\n"
+        ));
     }
     let mut doc = DocumentBuffer::from_markdown(&md);
     let mut session = EditorSession::new();
@@ -331,12 +361,30 @@ fn editing_paragraph_keeps_lower_blocks_stable_without_vertical_bounce() {
 
     let cache = UiBlockCache::new();
     // Frame 1 converges initial heights.
-    let f1 = build_document_frame(&mut doc, &session, &mut layout, None, &mut atlas, &cache, &params, |_| None);
+    let f1 = build_document_frame(
+        &mut doc,
+        &session,
+        &mut layout,
+        None,
+        &mut atlas,
+        &cache,
+        &params,
+        |_| None,
+    );
     let y1_before = f1.block_rects[1].y;
 
     // Insert one character (does NOT add a line): block 1 must NOT move by even 0.5px on the next frame!
     session.insert_text(&mut doc, "x");
-    let f2 = build_document_frame(&mut doc, &session, &mut layout, None, &mut atlas, &cache, &params, |_| None);
+    let f2 = build_document_frame(
+        &mut doc,
+        &session,
+        &mut layout,
+        None,
+        &mut atlas,
+        &cache,
+        &params,
+        |_| None,
+    );
     let y1_after_char = f2.block_rects[1].y;
     assert!(
         (y1_after_char - y1_before).abs() < 0.5,
@@ -349,9 +397,30 @@ fn editing_paragraph_keeps_lower_blocks_stable_without_vertical_bounce() {
         &mut doc,
         " adding enough extra prose right here so that the paragraph wraps onto at least one more visual line cleanly",
     );
-    let f3 = build_document_frame(&mut doc, &session, &mut layout, None, &mut atlas, &cache, &params, |_| None);
-    let f4 = build_document_frame(&mut doc, &session, &mut layout, None, &mut atlas, &cache, &params, |_| None);
-    assert!(f3.block_rects[1].y > y1_before + 15.0, "block 1 should shift down immediately on wrap");
+    let f3 = build_document_frame(
+        &mut doc,
+        &session,
+        &mut layout,
+        None,
+        &mut atlas,
+        &cache,
+        &params,
+        |_| None,
+    );
+    let f4 = build_document_frame(
+        &mut doc,
+        &session,
+        &mut layout,
+        None,
+        &mut atlas,
+        &cache,
+        &params,
+        |_| None,
+    );
+    assert!(
+        f3.block_rects[1].y > y1_before + 15.0,
+        "block 1 should shift down immediately on wrap"
+    );
     assert!(
         (f3.block_rects[1].y - f4.block_rects[1].y).abs() < 0.5,
         "block 1 must already be at its exact final Y on frame 3 without 1-frame bounce: f3={}, f4={}",
@@ -390,19 +459,35 @@ fn selected_blocks_render_whole_block_highlights_and_hide_caret() {
     };
 
     let cache = UiBlockCache::new();
-    let frame = build_document_frame(&mut doc, &session, &mut layout, None, &mut atlas, &cache, &params, |_| None);
+    let frame = build_document_frame(
+        &mut doc,
+        &session,
+        &mut layout,
+        None,
+        &mut atlas,
+        &cache,
+        &params,
+        |_| None,
+    );
     let sel_quads: Vec<_> = frame
         .quads
         .iter()
         .filter(|q| q.kind == 0 && q.fg_color == palette.selection && q.pos_size[2] > 500.0)
         .collect();
-    assert_eq!(sel_quads.len(), 2, "expected full-width highlight quads for blocks 0 and 2");
+    assert_eq!(
+        sel_quads.len(),
+        2,
+        "expected full-width highlight quads for blocks 0 and 2"
+    );
     let caret_quads = frame
         .quads
         .iter()
         .filter(|q| q.kind == 0 && q.fg_color == palette.caret)
         .count();
-    assert_eq!(caret_quads, 0, "whole-block selection must hide the inline text caret");
+    assert_eq!(
+        caret_quads, 0,
+        "whole-block selection must hide the inline text caret"
+    );
 }
 
 #[test]
@@ -447,13 +532,29 @@ fn image_block_emits_aspect_preserved_rect_even_when_focused() {
     };
 
     let cache = UiBlockCache::new();
-    let frame = build_document_frame(&mut doc, &session, &mut layout, None, &mut atlas, &cache, &params, |_| None);
-    assert_eq!(frame.image_rects.len(), 1, "focused Image block must still render visually");
+    let frame = build_document_frame(
+        &mut doc,
+        &session,
+        &mut layout,
+        None,
+        &mut atlas,
+        &cache,
+        &params,
+        |_| None,
+    );
+    assert_eq!(
+        frame.image_rects.len(),
+        1,
+        "focused Image block must still render visually"
+    );
     let ir = &frame.image_rects[0];
     assert_eq!(ir.block_idx, 1);
     assert_eq!(ir.path, "/tmp/example.png");
     let aspect = ir.width / ir.height;
-    assert!((aspect - 2.0).abs() < 0.05, "expected 2:1 aspect ratio, got {aspect}");
+    assert!(
+        (aspect - 2.0).abs() < 0.05,
+        "expected 2:1 aspect ratio, got {aspect}"
+    );
     assert!(ir.width <= params.typo.measure_px + 1.0);
     // Focused Image block must draw its wide accent frame, NOT a narrow blinking text caret.
     let palette = PaperTheme::PaperLight.palette();
@@ -508,7 +609,16 @@ fn bibliography_entry_renders_with_hanging_indent_and_no_blinking_caret() {
     };
 
     let cache = UiBlockCache::new();
-    let frame = build_document_frame(&mut doc, &session, &mut layout, None, &mut atlas, &cache, &params, |_| None);
+    let frame = build_document_frame(
+        &mut doc,
+        &session,
+        &mut layout,
+        None,
+        &mut atlas,
+        &cache,
+        &params,
+        |_| None,
+    );
     let bib_rect = frame
         .block_rects
         .iter()
@@ -566,5 +676,8 @@ fn bibliography_entry_renders_with_hanging_indent_and_no_blinking_caret() {
                 && q.pos_size[2] <= 3.0
         })
         .count();
-    assert_eq!(accent_bars, 1, "focused BibliographyEntry should show its subtle left accent bar");
+    assert_eq!(
+        accent_bars, 1,
+        "focused BibliographyEntry should show its subtle left accent bar"
+    );
 }

@@ -31,7 +31,10 @@ fn block_cache_progresses_monotonically_from_not_cached_to_shaped_to_full() {
     let style_a = 100u64;
 
     assert_eq!(cache.stage(key, Some(style_a)), BlockCacheStage::NotCached);
-    assert!(matches!(cache.lookup(key, style_a), BlockCacheLookup::NotCached));
+    assert!(matches!(
+        cache.lookup(key, style_a),
+        BlockCacheLookup::NotCached
+    ));
 
     let (proj, laid) = sample_shaped(&mut engine, "First progressive block.", &cfg);
     cache.insert_worker_shaped(key, Arc::clone(&proj), Arc::clone(&laid));
@@ -46,12 +49,22 @@ fn block_cache_progresses_monotonically_from_not_cached_to_shaped_to_full() {
     }
 
     let full_a = Arc::new(vec![1u32, 2, 3, 4]);
-    cache.promote_full(key, style_a, Arc::clone(&proj), Arc::clone(&laid), Arc::clone(&full_a));
+    cache.promote_full(
+        key,
+        style_a,
+        Arc::clone(&proj),
+        Arc::clone(&laid),
+        Arc::clone(&full_a),
+    );
     assert_eq!(cache.stage(key, Some(style_a)), BlockCacheStage::Full);
     assert_eq!(cache.stage(key, None), BlockCacheStage::Full);
 
     match cache.lookup(key, style_a) {
-        BlockCacheLookup::Full { projection, layout, full } => {
+        BlockCacheLookup::Full {
+            projection,
+            layout,
+            full,
+        } => {
             assert!(Arc::ptr_eq(&projection, &proj));
             assert!(Arc::ptr_eq(&layout, &laid));
             assert!(Arc::ptr_eq(&full, &full_a));
@@ -80,7 +93,13 @@ fn block_cache_returns_shaped_when_style_key_changes_without_losing_shaping() {
 
     let key = BlockCacheKey::new(7, 0, &cfg);
     let (proj, laid) = sample_shaped(&mut engine, "Theme switch preserves shaping.", &cfg);
-    cache.promote_full(key, 1, Arc::clone(&proj), Arc::clone(&laid), Arc::new("light".into()));
+    cache.promote_full(
+        key,
+        1,
+        Arc::clone(&proj),
+        Arc::clone(&laid),
+        Arc::new("light".into()),
+    );
 
     assert_eq!(cache.stage(key, Some(1)), BlockCacheStage::Full);
     assert_eq!(cache.stage(key, Some(2)), BlockCacheStage::Shaped);
@@ -93,7 +112,13 @@ fn block_cache_returns_shaped_when_style_key_changes_without_losing_shaping() {
         _ => panic!("mismatched style_key should return Shaped without losing projection/layout"),
     }
 
-    cache.promote_full(key, 2, Arc::clone(&proj), Arc::clone(&laid), Arc::new("dark".into()));
+    cache.promote_full(
+        key,
+        2,
+        Arc::clone(&proj),
+        Arc::clone(&laid),
+        Arc::new("dark".into()),
+    );
     assert_eq!(cache.stats().full_entries, 1);
     assert_eq!(cache.stage(key, Some(2)), BlockCacheStage::Full);
     cache.check_invariants();
@@ -114,7 +139,10 @@ fn block_cache_demotes_oldest_full_entries_to_shaped_when_full_limit_is_reached(
     }
 
     // Touch key 0 so it is newer than key 1.
-    assert!(matches!(cache.lookup(keys[0], 1), BlockCacheLookup::Full { .. }));
+    assert!(matches!(
+        cache.lookup(keys[0], 1),
+        BlockCacheLookup::Full { .. }
+    ));
 
     // Promoting a 5th block to Full must demote cold Full entry (key 1) to Shaped, not evict it.
     let key4 = BlockCacheKey::new(104, 0, &cfg);
@@ -122,10 +150,25 @@ fn block_cache_demotes_oldest_full_entries_to_shaped_when_full_limit_is_reached(
     cache.promote_full(key4, 1, p4, l4, Arc::new(4));
 
     let stats = cache.stats();
-    assert_eq!(stats.shaped_entries, 5, "demotion must keep all 5 blocks at least Shaped");
-    assert!(stats.full_entries <= 4, "full_entries {} exceeded limit 4", stats.full_entries);
-    assert_eq!(cache.stage(keys[0], Some(1)), BlockCacheStage::Full, "hot entry must stay Full");
-    assert_eq!(cache.stage(keys[1], Some(1)), BlockCacheStage::Shaped, "oldest Full entry should demote to Shaped");
+    assert_eq!(
+        stats.shaped_entries, 5,
+        "demotion must keep all 5 blocks at least Shaped"
+    );
+    assert!(
+        stats.full_entries <= 4,
+        "full_entries {} exceeded limit 4",
+        stats.full_entries
+    );
+    assert_eq!(
+        cache.stage(keys[0], Some(1)),
+        BlockCacheStage::Full,
+        "hot entry must stay Full"
+    );
+    assert_eq!(
+        cache.stage(keys[1], Some(1)),
+        BlockCacheStage::Shaped,
+        "oldest Full entry should demote to Shaped"
+    );
     assert_eq!(cache.stage(key4, Some(1)), BlockCacheStage::Full);
     cache.check_invariants();
 }
@@ -157,9 +200,17 @@ fn worker_inserts_never_evict_full_or_ui_touched_blocks_when_shaped_limit_is_rea
     }
 
     for k in &full_keys {
-        assert_eq!(cache.stage(*k, Some(1)), BlockCacheStage::Full, "worker must never evict Full block");
+        assert_eq!(
+            cache.stage(*k, Some(1)),
+            BlockCacheStage::Full,
+            "worker must never evict Full block"
+        );
     }
-    assert_eq!(cache.stage(ui_shaped, None), BlockCacheStage::Shaped, "worker must prefer evicting worker entries over UI-touched blocks");
+    assert_eq!(
+        cache.stage(ui_shaped, None),
+        BlockCacheStage::Shaped,
+        "worker must prefer evicting worker entries over UI-touched blocks"
+    );
     assert_eq!(
         cache.stage(last_worker_key, None),
         BlockCacheStage::Shaped,
@@ -207,7 +258,8 @@ fn effective_block_typography_matches_every_prose_block_kind_and_skips_non_prose
     let num_t = effective_block_typography(&BlockData::numbered_item("Item"), &base).unwrap();
     assert_eq!(num_t.measure_px, 680.0 - 26.0);
 
-    let bib_t = effective_block_typography(&BlockData::bibliography_entry("k", "Entry"), &base).unwrap();
+    let bib_t =
+        effective_block_typography(&BlockData::bibliography_entry("k", "Entry"), &base).unwrap();
     assert_eq!(bib_t.alignment, AlignmentMode::RaggedRight);
     assert_eq!(bib_t.hanging_indent_px, 28.0);
     assert!((bib_t.font_size_px - (18.0 * 0.94)).abs() < 0.01);
@@ -270,7 +322,9 @@ fn convergence_worker_writes_shaped_entries_with_citation_labels_directly_into_s
     let t0 = effective_block_typography(&b0.data, &base).unwrap();
     let k0 = BlockCacheKey::new(b0.generation, 3, &t0);
     assert_eq!(cache.stage(k0, None), BlockCacheStage::Shaped);
-    let (p0, l0) = cache.lookup_shaped(k0).expect("cited block must be Shaped in shared cache");
+    let (p0, l0) = cache
+        .lookup_shaped(k0)
+        .expect("cited block must be Shaped in shared cache");
     assert!(
         p0.display_text.contains("(Smith 2020)"),
         "expected formatted citation in worker projection, got {:?}",
@@ -307,7 +361,9 @@ fn convergence_worker_writes_shaped_entries_with_citation_labels_directly_into_s
     while cache.stage(k0_new, None) != BlockCacheStage::Shaped && Instant::now() < deadline2 {
         let _ = worker.recv_timeout(Duration::from_millis(50));
     }
-    let (p0_new, _) = cache.lookup_shaped(k0_new).expect("AllBlocks re-convergence must populate new labels_epoch");
+    let (p0_new, _) = cache
+        .lookup_shaped(k0_new)
+        .expect("AllBlocks re-convergence must populate new labels_epoch");
     assert!(p0_new.display_text.contains("(Smith, 2020)"));
     cache.check_invariants();
 }
@@ -347,7 +403,9 @@ fn shared_block_cache_concurrent_worker_and_ui_soak_preserves_invariants() {
         }
     }
 
-    worker_handle.join().expect("worker thread must finish cleanly");
+    worker_handle
+        .join()
+        .expect("worker thread must finish cleanly");
     cache.check_invariants();
 }
 
@@ -367,15 +425,23 @@ fn block_cache_key_distinguishes_typography_changes_and_peek_does_not_mark_ui_to
     let key_a = BlockCacheKey::new(1, 0, &cfg_a);
     let key_b = BlockCacheKey::new(1, 0, &cfg_b);
     let key_c = BlockCacheKey::new(1, 0, &cfg_c);
-    assert_ne!(key_a, key_b, "measure change must produce a distinct BlockCacheKey");
-    assert_ne!(key_a, key_c, "font size change must produce a distinct BlockCacheKey");
+    assert_ne!(
+        key_a, key_b,
+        "measure change must produce a distinct BlockCacheKey"
+    );
+    assert_ne!(
+        key_a, key_c,
+        "font size change must produce a distinct BlockCacheKey"
+    );
 
     let cache: SharedBlockCache<u64, usize> = SharedBlockCache::with_limits(4, 2);
     let (pa, la) = sample_shaped(&mut engine, "Worker peekable block", &cfg_a);
     cache.insert_worker_shaped(key_a, Arc::clone(&pa), Arc::clone(&la));
 
     // peek_shaped returns the exact Arc without flipping ui_touched=true.
-    let (peek_p, peek_l) = cache.peek_shaped(key_a).expect("peek_shaped must return cached entry");
+    let (peek_p, peek_l) = cache
+        .peek_shaped(key_a)
+        .expect("peek_shaped must return cached entry");
     assert!(Arc::ptr_eq(&peek_p, &pa));
     assert!(Arc::ptr_eq(&peek_l, &la));
 
@@ -410,10 +476,23 @@ fn quarter_demotion_and_eviction_boundaries_maintain_exact_counts_and_invariants
     let (p8, l8) = sample_shaped(&mut engine, "F 8", &cfg);
     cache8.promote_full(k8, 1, p8, l8, Arc::new(8));
     assert_eq!(cache8.stats().shaped_entries, 9);
-    assert_eq!(cache8.stats().full_entries, 7, "quarter of 8 (2) demotes, then +1 leaves 7 Full");
-    assert_eq!(cache8.stage(BlockCacheKey::new(0, 0, &cfg), Some(1)), BlockCacheStage::Shaped);
-    assert_eq!(cache8.stage(BlockCacheKey::new(1, 0, &cfg), Some(1)), BlockCacheStage::Shaped);
-    assert_eq!(cache8.stage(BlockCacheKey::new(2, 0, &cfg), Some(1)), BlockCacheStage::Full);
+    assert_eq!(
+        cache8.stats().full_entries,
+        7,
+        "quarter of 8 (2) demotes, then +1 leaves 7 Full"
+    );
+    assert_eq!(
+        cache8.stage(BlockCacheKey::new(0, 0, &cfg), Some(1)),
+        BlockCacheStage::Shaped
+    );
+    assert_eq!(
+        cache8.stage(BlockCacheKey::new(1, 0, &cfg), Some(1)),
+        BlockCacheStage::Shaped
+    );
+    assert_eq!(
+        cache8.stage(BlockCacheKey::new(2, 0, &cfg), Some(1)),
+        BlockCacheStage::Full
+    );
     cache8.check_invariants();
 
     // 2. Single-slot full_limit=1 boundary (demote_count == full_keys.len() == 1).
@@ -439,7 +518,11 @@ fn quarter_demotion_and_eviction_boundaries_maintain_exact_counts_and_invariants
     let k12 = BlockCacheKey::new(12, 0, &cfg);
     let (p12, l12) = sample_shaped(&mut engine, "S 12", &cfg);
     cache12.insert_worker_shaped(k12, p12, l12);
-    assert_eq!(cache12.stats().shaped_entries, 10, "quarter of 12 (3) evicts, then +1 leaves 10");
+    assert_eq!(
+        cache12.stats().shaped_entries,
+        10,
+        "quarter of 12 (3) evicts, then +1 leaves 10"
+    );
     cache12.check_invariants();
 
     // 4. Single-slot shaped_limit=1, full_limit=0 boundary (evict_count == candidates.len() == 1).
@@ -491,7 +574,13 @@ fn seeded_chaotic_block_cache_soak_preserves_all_invariants_across_3000_ops() {
         match next_u64() % 6 {
             0 => cache.insert_worker_shaped(key, Arc::clone(&proj), Arc::clone(&laid)),
             1 => cache.promote_shaped(key, Arc::clone(&proj), Arc::clone(&laid)),
-            2 => cache.promote_full(key, style, Arc::clone(&proj), Arc::clone(&laid), Arc::new(step)),
+            2 => cache.promote_full(
+                key,
+                style,
+                Arc::clone(&proj),
+                Arc::clone(&laid),
+                Arc::new(step),
+            ),
             3 => {
                 let _ = cache.lookup(key, style);
             }

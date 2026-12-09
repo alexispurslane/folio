@@ -125,10 +125,14 @@ fn query_bookmarks(conn: &Connection) -> Result<Vec<RawFirefoxBookmark>, CiteErr
     let mut folders: HashMap<i64, (i64, String)> = HashMap::new();
     let mut tags_root_id: Option<i64> = None;
     {
-        let mut stmt =
-            conn.prepare("SELECT id, parent, COALESCE(title, '') FROM moz_bookmarks WHERE type = 2")?;
+        let mut stmt = conn
+            .prepare("SELECT id, parent, COALESCE(title, '') FROM moz_bookmarks WHERE type = 2")?;
         let rows = stmt.query_map([], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+            ))
         })?;
         for row in rows.flatten() {
             let (id, parent, title) = row;
@@ -151,9 +155,8 @@ fn query_bookmarks(conn: &Connection) -> Result<Vec<RawFirefoxBookmark>, CiteErr
 
     let mut url_tags: HashMap<i64, Vec<String>> = HashMap::new();
     if !tag_folders.is_empty() {
-        let mut stmt = conn.prepare(
-            "SELECT fk, parent FROM moz_bookmarks WHERE type = 1 AND fk IS NOT NULL",
-        )?;
+        let mut stmt =
+            conn.prepare("SELECT fk, parent FROM moz_bookmarks WHERE type = 1 AND fk IS NOT NULL")?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
         for row in rows.flatten() {
             let (fk, parent) = row;
@@ -299,7 +302,8 @@ fn build_folder_path(mut folder_id: i64, folders: &HashMap<i64, (i64, String)>) 
             break;
         }
         let trimmed = name.trim();
-        if !trimmed.is_empty() && !matches!(trimmed, "root" | "Bookmarks Menu" | "menu" | "unfiled") {
+        if !trimmed.is_empty() && !matches!(trimmed, "root" | "Bookmarks Menu" | "menu" | "unfiled")
+        {
             parts.push(trimmed.to_owned());
         }
         if *parent <= 1 {

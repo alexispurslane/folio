@@ -66,7 +66,10 @@ pub fn parse_manual_citation_url(raw: &str) -> Option<ManualCitationLink> {
             trimmed.to_owned()
         } else if before_colon.chars().all(|c| c.is_ascii_alphabetic())
             && !before_colon.contains('.')
-            && !after_colon.chars().next().is_some_and(|c| c.is_ascii_digit())
+            && !after_colon
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit())
         {
             // Explicit non-HTTP scheme like `javascript:alert(1)` or `mailto:a@b`.
             return None;
@@ -83,7 +86,8 @@ pub fn parse_manual_citation_url(raw: &str) -> Option<ManualCitationLink> {
             return None;
         }
         let tld = labels.last()?.to_ascii_lowercase();
-        let tld_alpha = tld.len() >= 2 && tld.len() <= 12 && tld.chars().all(|c| c.is_ascii_alphabetic());
+        let tld_alpha =
+            tld.len() >= 2 && tld.len() <= 12 && tld.chars().all(|c| c.is_ascii_alphabetic());
         if !tld_alpha {
             return None;
         }
@@ -198,9 +202,7 @@ pub fn extract_doi_from_url(input: &str) -> Option<String> {
     if host == "arxiv.org" || host.ends_with(".arxiv.org") {
         for prefix in ["/abs/", "/pdf/", "/html/"] {
             if let Some(rest) = decoded_path.strip_prefix(prefix) {
-                let id_raw = rest
-                    .trim_end_matches(".pdf")
-                    .trim_matches('/');
+                let id_raw = rest.trim_end_matches(".pdf").trim_matches('/');
                 let id = strip_arxiv_version(id_raw);
                 if looks_like_arxiv_id(id) {
                     return Some(format!("10.48550/arXiv.{id}"));
@@ -387,7 +389,8 @@ fn parse_work_object(work: &Value) -> Result<MetadataUpdate, CiteError> {
     let doi = first_string_or_array(work.get("DOI"))
         .or_else(|| first_string_or_array(work.get("doi")))
         .and_then(|d| sanitize_doi(&d));
-    let entry_type = first_string_or_array(work.get("type")).map(|t| CitationKind::from_type_str(&t));
+    let entry_type =
+        first_string_or_array(work.get("type")).map(|t| CitationKind::from_type_str(&t));
 
     let authors = extract_work_authors(work.get("author"))
         .or_else(|| extract_work_authors(work.get("editor")));
@@ -488,8 +491,14 @@ fn extract_date_parts(val: Option<&Value>) -> Option<String> {
     if !(1000..=2999).contains(&year) {
         return None;
     }
-    let month = parts.get(1).and_then(Value::as_i64).filter(|m| (1..=12).contains(m));
-    let day = parts.get(2).and_then(Value::as_i64).filter(|d| (1..=31).contains(d));
+    let month = parts
+        .get(1)
+        .and_then(Value::as_i64)
+        .filter(|m| (1..=12).contains(m));
+    let day = parts
+        .get(2)
+        .and_then(Value::as_i64)
+        .filter(|d| (1..=31).contains(d));
     Some(match (month, day) {
         (Some(m), Some(d)) => format!("{year:04}-{m:02}-{d:02}"),
         (Some(m), None) => format!("{year:04}-{m:02}"),
@@ -627,8 +636,8 @@ pub async fn fetch_doi_metadata(
     client: &reqwest::Client,
     doi: &str,
 ) -> Result<MetadataUpdate, CiteError> {
-    let clean_doi = sanitize_doi(doi)
-        .ok_or_else(|| CiteError::Format(format!("invalid DOI: {doi}")))?;
+    let clean_doi =
+        sanitize_doi(doi).ok_or_else(|| CiteError::Format(format!("invalid DOI: {doi}")))?;
     let encoded = percent_encode_doi(&clean_doi);
 
     // 1. Crossref REST API (fast, open, authoritative for ACM/IEEE/Springer/Elsevier/Wiley/etc.).
@@ -636,7 +645,10 @@ pub async fn fetch_doi_metadata(
     if let Ok(resp) = client
         .get(&crossref_url)
         .timeout(Duration::from_secs(8))
-        .header("User-Agent", "Folio/0.1 (Academic Markdown Writer; mailto:folio@local)")
+        .header(
+            "User-Agent",
+            "Folio/0.1 (Academic Markdown Writer; mailto:folio@local)",
+        )
         .header("Accept", "application/json")
         .send()
         .await
@@ -663,7 +675,9 @@ pub async fn fetch_doi_metadata(
 
     let status = resp.status();
     if !status.is_success() {
-        return Err(CiteError::Http(format!("DOI lookup HTTP {status} for {clean_doi}")));
+        return Err(CiteError::Http(format!(
+            "DOI lookup HTTP {status} for {clean_doi}"
+        )));
     }
 
     let body = resp

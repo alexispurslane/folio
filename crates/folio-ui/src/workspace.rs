@@ -476,9 +476,15 @@ impl WorkspaceLayout {
         assert_eq!(rects.len(), pane_ids.len());
         let mut area_sum = 0.0_f32;
         for (i, &(_, a)) in rects.iter().enumerate() {
-            assert!(a.width > 0.0 && a.height > 0.0, "non-positive pane rect {a:?}");
             assert!(
-                a.x >= -1e-5 && a.y >= -1e-5 && a.x + a.width <= 1.0 + 1e-5 && a.y + a.height <= 1.0 + 1e-5,
+                a.width > 0.0 && a.height > 0.0,
+                "non-positive pane rect {a:?}"
+            );
+            assert!(
+                a.x >= -1e-5
+                    && a.y >= -1e-5
+                    && a.x + a.width <= 1.0 + 1e-5
+                    && a.y + a.height <= 1.0 + 1e-5,
                 "pane rect out of unit workspace bounds: {a:?}"
             );
             area_sum += a.width * a.height;
@@ -499,7 +505,8 @@ impl WorkspaceLayout {
 
     fn remove_empty_pane(&mut self, pane_id: PaneId) -> bool {
         let removed = remove_pane_node(&mut self.root, pane_id);
-        if removed && !self.pane_ids().contains(&self.focused_pane)
+        if removed
+            && !self.pane_ids().contains(&self.focused_pane)
             && let Some(first) = self.pane_ids().first().copied()
         {
             self.focused_pane = first;

@@ -13,7 +13,7 @@
 //!   `word_count == count_words_rope(&block.data)`.
 
 use crate::markdown::{CitationOccurrence, extract_block_citations};
-use crate::sum_tree::{BlockRangeIter, BlockSummary, BlockSumTree};
+use crate::sum_tree::{BlockRangeIter, BlockSumTree, BlockSummary};
 use ropey::{Rope, RopeSlice};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::borrow::Cow;
@@ -394,7 +394,11 @@ impl BlockData {
             | Self::BibliographyEntry { text, .. } => Cow::Borrowed(text),
             Self::Code { code, .. } => Cow::Borrowed(code),
             Self::Latex { tex } => Cow::Borrowed(tex),
-            Self::Image { alt, path, raw_edit } => {
+            Self::Image {
+                alt,
+                path,
+                raw_edit,
+            } => {
                 if let Some(raw) = raw_edit {
                     Cow::Borrowed(raw)
                 } else {
@@ -427,7 +431,11 @@ impl BlockData {
             | Self::BibliographyEntry { text, .. } => rope_to_cow(text),
             Self::Code { code, .. } => rope_to_cow(code),
             Self::Latex { tex } => rope_to_cow(tex),
-            Self::Image { alt, path, raw_edit } => {
+            Self::Image {
+                alt,
+                path,
+                raw_edit,
+            } => {
                 if let Some(raw) = raw_edit {
                     rope_to_cow(raw)
                 } else {
@@ -477,7 +485,11 @@ impl BlockData {
             | Self::BibliographyEntry { text, .. } => text.len_bytes(),
             Self::Code { code, .. } => code.len_bytes(),
             Self::Latex { tex } => tex.len_bytes(),
-            Self::Image { alt, path, raw_edit } => {
+            Self::Image {
+                alt,
+                path,
+                raw_edit,
+            } => {
                 if let Some(raw) = raw_edit {
                     raw.len_bytes()
                 } else {
@@ -529,8 +541,8 @@ impl BlockData {
                 path,
                 raw_edit,
             } => {
-                let buf = raw_edit
-                    .get_or_insert_with(|| Rope::from_str(&format!("![{alt}]({path})")));
+                let buf =
+                    raw_edit.get_or_insert_with(|| Rope::from_str(&format!("![{alt}]({path})")));
                 let (rem, _) = replace_rope_range_incremental(buf, byte_range, replacement);
                 let s = buf.to_string();
                 if let Some((new_alt, new_path)) = parse_image_markdown(&s) {
@@ -1198,7 +1210,11 @@ impl DocumentBuffer {
     ) -> EditOutcome {
         let start = self.clamp_pos(range.start);
         let end = self.clamp_pos(range.end);
-        let (start, end) = if start <= end { (start, end) } else { (end, start) };
+        let (start, end) = if start <= end {
+            (start, end)
+        } else {
+            (end, start)
+        };
         let cursor_before = self.clamp_pos(cursor_before);
 
         self.undo_cursor = None;
@@ -1335,10 +1351,7 @@ impl DocumentBuffer {
                 return self.splice_with_undo(
                     block_idx,
                     1,
-                    vec![
-                        BlockData::Divider,
-                        BlockData::Text { text: Rope::new() },
-                    ],
+                    vec![BlockData::Divider, BlockData::Text { text: Rope::new() }],
                     pos,
                     DocPos::new(block_idx + 1, 0),
                 );
@@ -1452,7 +1465,11 @@ impl DocumentBuffer {
     }
 
     /// Notion-style smart `Backspace` in O(log B + log N_block).
-    pub fn smart_backspace(&mut self, pos: DocPos, selection: Option<Range<DocPos>>) -> EditOutcome {
+    pub fn smart_backspace(
+        &mut self,
+        pos: DocPos,
+        selection: Option<Range<DocPos>>,
+    ) -> EditOutcome {
         if let Some(sel) = selection {
             return self.replace_range(sel, "", pos);
         }
@@ -1539,13 +1556,7 @@ impl DocumentBuffer {
         if matches!(prev_data, BlockData::Divider)
             || matches!(prev_data, BlockData::Text { ref text } if text.len_bytes() == 0)
         {
-            return self.splice_with_undo(
-                b_idx - 1,
-                1,
-                Vec::new(),
-                pos,
-                DocPos::new(b_idx - 1, 0),
-            );
+            return self.splice_with_undo(b_idx - 1, 1, Vec::new(), pos, DocPos::new(b_idx - 1, 0));
         }
 
         let cur_rope = data.editable_rope().into_owned();
@@ -1593,7 +1604,10 @@ impl DocumentBuffer {
         }
         let pos = self.clamp_pos(pos);
         let b_idx = pos.block;
-        if matches!(self.block(b_idx).data, BlockData::Divider | BlockData::Image { .. }) {
+        if matches!(
+            self.block(b_idx).data,
+            BlockData::Divider | BlockData::Image { .. }
+        ) {
             return self.delete_block(b_idx, pos);
         }
         let len = self.block_text_len(b_idx);
@@ -1911,10 +1925,7 @@ impl DocumentBuffer {
             };
         }
         let insert_at = sorted[sorted.len() - 1] + 1;
-        let copies: Vec<BlockData> = sorted
-            .iter()
-            .map(|&i| self.block(i).data.clone())
-            .collect();
+        let copies: Vec<BlockData> = sorted.iter().map(|&i| self.block(i).data.clone()).collect();
         self.splice_with_undo(
             insert_at,
             0,
@@ -2065,7 +2076,10 @@ impl DocumentBuffer {
 
     /// Verifies all `BlockSumTree`, block ID, height, and exact word-count invariants on demand.
     pub fn check_invariants(&self) {
-        assert!(self.block_count() >= 1, "document must hold at least one block");
+        assert!(
+            self.block_count() >= 1,
+            "document must hold at least one block"
+        );
         self.tree.check_invariants();
 
         let mut word_sum = 0usize;
@@ -2367,8 +2381,7 @@ fn replace_rope_range_incremental(
     };
 
     let before_transitions = count_word_transitions(prev_is_word, removed.chars(), next_is_word);
-    let after_transitions =
-        count_word_transitions(prev_is_word, replacement.chars(), next_is_word);
+    let after_transitions = count_word_transitions(prev_is_word, replacement.chars(), next_is_word);
     let word_delta = after_transitions - before_transitions;
 
     if start_c < end_c {
@@ -2489,7 +2502,11 @@ fn make_block_with_rope(target: BlockType, existing: &BlockData, rope: Rope) -> 
                 }
             } else {
                 BlockData::Image {
-                    alt: if s.is_empty() { "Caption".to_owned() } else { s },
+                    alt: if s.is_empty() {
+                        "Caption".to_owned()
+                    } else {
+                        s
+                    },
                     path: String::new(),
                     raw_edit: None,
                 }
@@ -2642,7 +2659,10 @@ pub fn parse_markdown_to_blocks(md: &str) -> Vec<BlockData> {
             // Skip legacy HTML comment bibliography wrapper blocks; derived bibliography
             // entries are reconciled automatically from inline prose citations on load.
             i += 1;
-            while i < lines.len() && !lines[i].trim().starts_with(crate::markdown::BIBLIOGRAPHY_END)
+            while i < lines.len()
+                && !lines[i]
+                    .trim()
+                    .starts_with(crate::markdown::BIBLIOGRAPHY_END)
             {
                 i += 1;
             }
@@ -2666,7 +2686,9 @@ pub fn parse_markdown_to_blocks(md: &str) -> Vec<BlockData> {
             continue;
         }
 
-        if let Some(inner) = trimmed.strip_prefix("$$").and_then(|s| s.strip_suffix("$$"))
+        if let Some(inner) = trimmed
+            .strip_prefix("$$")
+            .and_then(|s| s.strip_suffix("$$"))
             && trimmed.len() >= 4
         {
             out.push(BlockData::latex(inner.trim()));

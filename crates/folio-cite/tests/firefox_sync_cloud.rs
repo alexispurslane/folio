@@ -139,8 +139,15 @@ fn ecdh_es_a256gcm_keys_jwe_and_aes_cbc_hmac_bso_round_trip_and_reject_tampering
 
     // Hawk header deterministic structure check.
     let target = Url::parse("https://sync.example.org/1.5/42/storage/history?full=1").unwrap();
-    let hawk = build_hawk_header("GET", &target, "id123", "secret-key", 1_700_000_000, "a1b2c3")
-        .expect("hawk header");
+    let hawk = build_hawk_header(
+        "GET",
+        &target,
+        "id123",
+        "secret-key",
+        1_700_000_000,
+        "a1b2c3",
+    )
+    .expect("hawk header");
     assert!(hawk.starts_with("Hawk id=\"id123\", ts=\"1700000000\", nonce=\"a1b2c3\", mac=\""));
 
     // Redirect input parsing supports both full URL and bare code.
@@ -198,7 +205,9 @@ fn permanent_archive_never_deletes_expired_history_and_enforces_forget_url_and_d
             visit_types: vec![1],
         },
     ];
-    let st1 = store.upsert_history_entries(&batch1).expect("upsert batch1");
+    let st1 = store
+        .upsert_history_entries(&batch1)
+        .expect("upsert batch1");
     assert_eq!(st1.inserted, 3);
     assert_eq!(st1.skipped_filtered, 1);
 
@@ -213,10 +222,15 @@ fn permanent_archive_never_deletes_expired_history_and_enforces_forget_url_and_d
         hidden: false,
         visit_types: vec![1],
     }];
-    store.upsert_history_entries(&batch2).expect("upsert batch2");
+    store
+        .upsert_history_entries(&batch2)
+        .expect("upsert batch2");
     let all = store.list_all_with_usage().expect("list all");
     assert!(all.iter().any(|e| e.url == "https://tug.org/knuth-plass"));
-    assert!(all.iter().any(|e| e.url == "https://typographica.org/review"));
+    assert!(
+        all.iter()
+            .any(|e| e.url == "https://typographica.org/review")
+    );
 
     // 3. Merging a bookmark for an existing history URL upgrades source to `Both` + `is_bookmark = true`.
     store
@@ -246,7 +260,9 @@ fn permanent_archive_never_deletes_expired_history_and_enforces_forget_url_and_d
     assert_eq!(st_re.skipped_ignored, 1);
 
     // 5. Forget domain removes domain + subdomains and blocks future syncs from that site.
-    let removed_dom = store.forget_domain("https://noisy.example.com/post-1").unwrap();
+    let removed_dom = store
+        .forget_domain("https://noisy.example.com/post-1")
+        .unwrap();
     assert_eq!(removed_dom, 2);
     let st_dom = store.upsert_history_entries(&batch1).unwrap();
     assert_eq!(st_dom.inserted, 0);
@@ -518,7 +534,9 @@ async fn end_to_end_mock_firefox_sync_15_protocol_auth_tokenserver_hawk_and_bso_
             } else if path == "/1.0/sync/1.5" {
                 // Verify modern OAuth X-KeyID header is sent!
                 assert!(
-                    req_str.to_ascii_lowercase().contains(&format!("x-keyid: {kid}")),
+                    req_str
+                        .to_ascii_lowercase()
+                        .contains(&format!("x-keyid: {kid}")),
                     "Token Server request missing X-KeyID header:\n{req_str}"
                 );
                 (
@@ -534,21 +552,33 @@ async fn end_to_end_mock_firefox_sync_15_protocol_auth_tokenserver_hawk_and_bso_
                     .to_string(),
                 )
             } else if path == "/1.5/99/storage/crypto/keys" {
-                assert!(req_str.to_ascii_lowercase().contains("authorization: hawk id=\"hawk-id-1\""));
+                assert!(
+                    req_str
+                        .to_ascii_lowercase()
+                        .contains("authorization: hawk id=\"hawk-id-1\"")
+                );
                 (
                     "200 OK",
                     "X-Weave-Timestamp: 1700000100.50\r\n",
                     serde_json::json!({ "id": "keys", "payload": crypto_keys_payload }).to_string(),
                 )
             } else if path.starts_with("/1.5/99/storage/bookmarks") {
-                assert!(req_str.to_ascii_lowercase().contains("authorization: hawk id=\"hawk-id-1\""));
+                assert!(
+                    req_str
+                        .to_ascii_lowercase()
+                        .contains("authorization: hawk id=\"hawk-id-1\"")
+                );
                 (
                     "200 OK",
                     "X-Weave-Timestamp: 1700000200.25\r\n",
                     serde_json::json!([{ "id": "b1", "payload": bm_bso_payload }]).to_string(),
                 )
             } else if path.starts_with("/1.5/99/storage/history") {
-                assert!(req_str.to_ascii_lowercase().contains("authorization: hawk id=\"hawk-id-1\""));
+                assert!(
+                    req_str
+                        .to_ascii_lowercase()
+                        .contains("authorization: hawk id=\"hawk-id-1\"")
+                );
                 (
                     "200 OK",
                     "X-Weave-Timestamp: 1700000300.75\r\n",

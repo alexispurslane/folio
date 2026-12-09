@@ -48,7 +48,12 @@ fn emacs_motion_and_shift_selection_flow_across_spaces_and_blocks() {
     assert_eq!(session.cursor, DocPos::new(0, 7));
 
     // Emacs `C-Space` sets persistent mark that extends across blocks with `C-n` / `C-e`.
-    run_key(&mut km, &mut session, &mut doc, KeyStroke::new(Key::Space, Modifiers::CTRL));
+    run_key(
+        &mut km,
+        &mut session,
+        &mut doc,
+        KeyStroke::new(Key::Space, Modifiers::CTRL),
+    );
     run_key(&mut km, &mut session, &mut doc, KeyStroke::ctrl('n'));
     run_key(&mut km, &mut session, &mut doc, KeyStroke::ctrl('e'));
     let cross_sel = session.selection().expect("cross-block selection");
@@ -118,7 +123,10 @@ fn emacs_lossless_undo_never_destroys_branching_history() {
             break;
         }
     }
-    assert!(saw_a_b, "lossless Emacs undo must reach prior branch 'Base A B'");
+    assert!(
+        saw_a_b,
+        "lossless Emacs undo must reach prior branch 'Base A B'"
+    );
     session.check_invariants(&doc);
 }
 
@@ -134,7 +142,10 @@ fn emacs_isearch_and_word_range_at_work_across_blocks() {
     }
     assert_eq!(session.cursor.block, 1);
     assert_eq!(
-        session.isearch.as_ref().and_then(|s| s.matched_range.clone()),
+        session
+            .isearch
+            .as_ref()
+            .and_then(|s| s.matched_range.clone()),
         Some(DocPos::new(1, 7)..DocPos::new(1, 11))
     );
 
@@ -230,12 +241,27 @@ fn cua_mode_binds_ctrl_shift_a_to_select_all_and_ctrl_shift_f_to_find() {
         shift: true,
         ..Modifiers::NONE
     };
-    run_key(&mut km, &mut session, &mut doc, KeyStroke::new(Key::Char('a'), ctrl_shift));
-    let sel = session.selection().expect("Ctrl+Shift+A selects entire buffer");
+    run_key(
+        &mut km,
+        &mut session,
+        &mut doc,
+        KeyStroke::new(Key::Char('a'), ctrl_shift),
+    );
+    let sel = session
+        .selection()
+        .expect("Ctrl+Shift+A selects entire buffer");
     assert_eq!(doc.extract_range_text(sel), "First alpha\n\nSecond beta");
 
-    run_key(&mut km, &mut session, &mut doc, KeyStroke::new(Key::Char('f'), ctrl_shift));
-    assert!(session.isearch.is_some(), "Ctrl+Shift+F enters incremental search");
+    run_key(
+        &mut km,
+        &mut session,
+        &mut doc,
+        KeyStroke::new(Key::Char('f'), ctrl_shift),
+    );
+    assert!(
+        session.isearch.is_some(),
+        "Ctrl+Shift+F enters incremental search"
+    );
     session.isearch_push_char(&doc, 'b');
     session.isearch_push_char(&doc, 'e');
     session.isearch_push_char(&doc, 't');

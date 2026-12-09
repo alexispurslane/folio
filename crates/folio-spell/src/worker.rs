@@ -186,7 +186,8 @@ impl SpellWorker {
                         }
                         let block = job.snapshot.block(block_idx);
                         if cache.get_cached(block.generation, job.dict_epoch).is_none() {
-                            let entry = compute_block_entry(&block.data, job.dict_epoch, &dict, &ctx);
+                            let entry =
+                                compute_block_entry(&block.data, job.dict_epoch, &dict, &ctx);
                             cache.insert_cached(block.generation, entry);
                             viewport_updated = true;
                         }
@@ -241,9 +242,9 @@ impl SpellWorker {
 
                     if !aborted {
                         cache.doc_issues.store(Arc::new(all_issues));
-                        cache
-                            .minimap
-                            .store(Arc::new(DocumentMinimap { blocks: mini_blocks }));
+                        cache.minimap.store(Arc::new(DocumentMinimap {
+                            blocks: mini_blocks,
+                        }));
                         cache.ngrams.store(Arc::new(ngrams));
                         cache.revision.fetch_add(1, Ordering::Release);
                         completed_bg.store(seq, Ordering::Release);

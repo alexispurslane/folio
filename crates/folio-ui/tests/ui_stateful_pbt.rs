@@ -125,7 +125,10 @@ const FIXTURES: &[FixtureSpec] = &[
                 "Mereology examines parts and wholes with a third paragraph.",
             ),
             (BlockType::Heading2, "Modalities"),
-            (BlockType::Text, "Supervenience links ontology across worlds."),
+            (
+                BlockType::Text,
+                "Supervenience links ontology across worlds.",
+            ),
         ],
     },
     FixtureSpec {
@@ -303,8 +306,14 @@ enum UiAction {
     // Document & tab lifecycle
     NewTab,
     OpenFixtureOrSaved(usize),
-    SelectTab { pane_slot: usize, tab_slot: usize },
-    CloseTab { pane_slot: usize, tab_slot: usize },
+    SelectTab {
+        pane_slot: usize,
+        tab_slot: usize,
+    },
+    CloseTab {
+        pane_slot: usize,
+        tab_slot: usize,
+    },
     SaveActiveToSlot(usize),
 
     // Pane tiling & drop zones
@@ -314,7 +323,9 @@ enum UiAction {
         to_pane_slot: usize,
         zone: SimDropZone,
     },
-    SplitPaneKeyboard { vertical: bool },
+    SplitPaneKeyboard {
+        vertical: bool,
+    },
     FocusNextPane,
     FocusPaneClick(usize),
     NextTabKeyboard,
@@ -376,7 +387,9 @@ enum UiAction {
     PressEscape,
 
     // Cold relaunch from persisted settings.json + saved .folio / fixture files
-    Relaunch { cli_slot: Option<usize> },
+    Relaunch {
+        cli_slot: Option<usize>,
+    },
 }
 
 fn arb_style() -> impl Strategy<Value = CitationStyle> {
@@ -437,11 +450,8 @@ fn arb_typo_mutation() -> impl Strategy<Value = TypoMutation> {
             Just(AlignmentMode::RaggedRight),
         ]
         .prop_map(TypoMutation::Alignment),
-        prop_oneof![
-            Just(RasterMode::Grayscale),
-            Just(RasterMode::LcdSubpixel),
-        ]
-        .prop_map(TypoMutation::Raster),
+        prop_oneof![Just(RasterMode::Grayscale), Just(RasterMode::LcdSubpixel),]
+            .prop_map(TypoMutation::Raster),
         any::<bool>().prop_map(TypoMutation::Ligatures),
         any::<bool>().prop_map(TypoMutation::Hyphenation),
         any::<bool>().prop_map(TypoMutation::HangingPunct),
@@ -617,7 +627,10 @@ impl ModelBlock {
     }
 
     fn allows_internal_newlines(&self) -> bool {
-        matches!(self.kind, BlockType::Code | BlockType::Latex | BlockType::Table)
+        matches!(
+            self.kind,
+            BlockType::Code | BlockType::Latex | BlockType::Table
+        )
     }
 
     fn supports_inline_markdown(&self) -> bool {
@@ -640,10 +653,7 @@ impl ModelBlock {
     fn is_text_editable(&self) -> bool {
         !matches!(
             self.kind,
-            BlockType::Divider
-                | BlockType::Table
-                | BlockType::Image
-                | BlockType::BibliographyEntry
+            BlockType::Divider | BlockType::Table | BlockType::Image | BlockType::BibliographyEntry
         )
     }
 
@@ -915,8 +925,7 @@ impl ModelDoc {
         }
 
         let prev = self.blocks[block_idx - 1].clone();
-        if prev.kind == BlockType::Divider
-            || (prev.kind == BlockType::Text && prev.text.is_empty())
+        if prev.kind == BlockType::Divider || (prev.kind == BlockType::Text && prev.text.is_empty())
         {
             let before = self.blocks.clone();
             self.blocks.remove(block_idx - 1);
@@ -1505,10 +1514,7 @@ impl ReferenceUiModel {
                     self.focused_pane_id = from_pid;
                     return;
                 }
-                SimDropZone::Left
-                | SimDropZone::Right
-                | SimDropZone::Top
-                | SimDropZone::Bottom => {
+                SimDropZone::Left | SimDropZone::Right | SimDropZone::Top | SimDropZone::Bottom => {
                     if from_len <= 1 {
                         return;
                     }
@@ -1647,10 +1653,12 @@ impl ReferenceUiModel {
             doc.path = Some(path.clone());
             doc.title = new_title;
             doc.dirty = false;
-            let cfg = doc.has_custom_citations.then_some(DocumentCitationSettings {
-                citation_style: doc.citation_style,
-                placement: doc.placement,
-            });
+            let cfg = doc
+                .has_custom_citations
+                .then_some(DocumentCitationSettings {
+                    citation_style: doc.citation_style,
+                    placement: doc.placement,
+                });
             (doc.blocks.clone(), cfg)
         };
         self.disk_files.insert(path.clone(), blocks);
@@ -1824,8 +1832,7 @@ fn assert_app_matches_model(
         "step {step_idx} ({action:?}): active document placement diverged"
     );
     assert_eq!(
-        snap.active_doc_has_custom_citations,
-        active_model.has_custom_citations,
+        snap.active_doc_has_custom_citations, active_model.has_custom_citations,
         "step {step_idx} ({action:?}): active document custom-citation flag diverged"
     );
     assert_eq!(
@@ -1838,7 +1845,10 @@ fn assert_app_matches_model(
     );
 
     // 4. Chrome overlays, sidebars, and recent files
-    assert_eq!(snap.outline_open, model.settings.outline_open, "step {step_idx}: outline_open");
+    assert_eq!(
+        snap.outline_open, model.settings.outline_open,
+        "step {step_idx}: outline_open"
+    );
     assert_eq!(
         snap.right_panel_open, model.settings.right_panel_open,
         "step {step_idx}: right_panel_open"
@@ -1847,11 +1857,26 @@ fn assert_app_matches_model(
         snap.right_drawer_tab, model.settings.right_drawer_tab,
         "step {step_idx}: right_drawer_tab"
     );
-    assert_eq!(snap.settings_open, model.settings_open, "step {step_idx}: settings_open");
-    assert_eq!(snap.settings_tab, model.settings_tab, "step {step_idx}: settings_tab");
-    assert_eq!(snap.file_menu_open, model.file_menu_open, "step {step_idx}: file_menu_open");
-    assert_eq!(snap.file_menu_sub, model.file_menu_sub, "step {step_idx}: file_menu_sub");
-    assert_eq!(snap.recent_files, model.settings.recent_files, "step {step_idx}: recent_files");
+    assert_eq!(
+        snap.settings_open, model.settings_open,
+        "step {step_idx}: settings_open"
+    );
+    assert_eq!(
+        snap.settings_tab, model.settings_tab,
+        "step {step_idx}: settings_tab"
+    );
+    assert_eq!(
+        snap.file_menu_open, model.file_menu_open,
+        "step {step_idx}: file_menu_open"
+    );
+    assert_eq!(
+        snap.file_menu_sub, model.file_menu_sub,
+        "step {step_idx}: file_menu_sub"
+    );
+    assert_eq!(
+        snap.recent_files, model.settings.recent_files,
+        "step {step_idx}: recent_files"
+    );
     assert!(
         snap.recent_files.len() <= MAX_RECENT_FILES,
         "recent_files exceeded MAX_RECENT_FILES"
@@ -1967,7 +1992,10 @@ fn execute_step(
             let _ = app.open_file_in_focused_pane(path.clone());
             model.open_file(path);
         }
-        UiAction::SelectTab { pane_slot, tab_slot } => {
+        UiAction::SelectTab {
+            pane_slot,
+            tab_slot,
+        } => {
             let p_idx = pane_slot % pane_ids.len();
             let pid = pane_ids[p_idx];
             let tabs_len = app.workspace.tabs_of(pid).map_or(1, |t| t.len()).max(1);
@@ -1975,7 +2003,10 @@ fn execute_step(
             let _ = app.update(Message::SelectTab(pid, t_idx));
             model.select_tab(p_idx, t_idx);
         }
-        UiAction::CloseTab { pane_slot, tab_slot } => {
+        UiAction::CloseTab {
+            pane_slot,
+            tab_slot,
+        } => {
             let p_idx = pane_slot % pane_ids.len();
             let pid = pane_ids[p_idx];
             let tabs_len = app.workspace.tabs_of(pid).map_or(1, |t| t.len()).max(1);
@@ -1999,7 +2030,11 @@ fn execute_step(
             let tp_idx = to_pane_slot % pane_ids.len();
             let from_pid = pane_ids[fp_idx];
             let to_pid = pane_ids[tp_idx];
-            let tabs_len = app.workspace.tabs_of(from_pid).map_or(1, |t| t.len()).max(1);
+            let tabs_len = app
+                .workspace
+                .tabs_of(from_pid)
+                .map_or(1, |t| t.len())
+                .max(1);
             let ft_idx = from_tab_slot % tabs_len;
             let title = app
                 .workspace
@@ -2043,7 +2078,9 @@ fn execute_step(
         UiAction::FocusPaneClick(slot) => {
             let p_idx = slot % pane_ids.len();
             let pid = pane_ids[p_idx];
-            let _ = app.update(Message::Document(DocumentSignal::Focused { pane_id: pid.0 }));
+            let _ = app.update(Message::Document(DocumentSignal::Focused {
+                pane_id: pid.0,
+            }));
             model.focus_pane(p_idx);
         }
         UiAction::NextTabKeyboard => {
@@ -2213,7 +2250,9 @@ fn execute_step(
             }
         }
         UiAction::SetDocPlacement(placement) => {
-            let _ = app.update(Message::SelectDocumentPlacement(PlacementChoice(*placement)));
+            let _ = app.update(Message::SelectDocumentPlacement(PlacementChoice(
+                *placement,
+            )));
             let path_and_cfg = {
                 let doc = model.active_doc_mut();
                 doc.placement = *placement;
@@ -2477,7 +2516,9 @@ proptest! {
 
 #[derive(Debug, Clone)]
 enum ViewInteraction {
-    OpenFileMenuAndSwitchSubmenus { test_padding_click: bool },
+    OpenFileMenuAndSwitchSubmenus {
+        test_padding_click: bool,
+    },
     OpenSettingsAndClickNav(SettingsTab),
     ClickTypographyRadioOrCheck(usize),
     ClickWritingControl(usize),
@@ -2539,7 +2580,11 @@ fn arb_view_interaction() -> impl Strategy<Value = ViewInteraction> {
 
 fn build_sim<'a>(app: &'a FolioApp) -> Simulator<'a, Message> {
     ensure_cpu_simulator_backend();
-    Simulator::with_size(IcedSettings::default(), Size::new(1280.0, 800.0), app.view())
+    Simulator::with_size(
+        IcedSettings::default(),
+        Size::new(1280.0, 800.0),
+        app.view(),
+    )
 }
 
 fn apply_messages(app: &mut FolioApp, msgs: Vec<Message>) -> usize {
@@ -2614,7 +2659,9 @@ fn assert_iced_view_reflects_app_state(app: &FolioApp, step: usize) {
         let widget_id = format!("workspace-pane-{}", pane.pane_id.0);
         let pb = sim
             .find(iced_test::selector::id(widget_id.clone()))
-            .unwrap_or_else(|e| panic!("step {step}: missing {widget_id} in FolioApp::view(): {e:?}"))
+            .unwrap_or_else(|e| {
+                panic!("step {step}: missing {widget_id} in FolioApp::view(): {e:?}")
+            })
             .bounds();
 
         assert!(
@@ -2716,12 +2763,14 @@ fn assert_iced_view_reflects_app_state(app: &FolioApp, step: usize) {
 
     // Verify Right Inspector and Settings modal visibility match app state.
     assert_eq!(
-        sim.find(iced_test::selector::id("inspector-tab-citations")).is_ok(),
+        sim.find(iced_test::selector::id("inspector-tab-citations"))
+            .is_ok(),
         snap.right_panel_open,
         "step {step}: Right Inspector view presence diverged from right_panel_open"
     );
     assert_eq!(
-        sim.find(iced_test::selector::id("settings-nav-typography")).is_ok(),
+        sim.find(iced_test::selector::id("settings-nav-typography"))
+            .is_ok(),
         snap.settings_open,
         "step {step}: Settings modal view presence diverged from settings_open"
     );

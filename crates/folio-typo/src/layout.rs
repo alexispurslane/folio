@@ -11,8 +11,8 @@ use crate::math::MathLayoutEngine;
 use folio_core::{DisplayProjection, InlineObject, RunStyle, StyledRun};
 use parley::setting::Tag;
 use parley::{
-    FontFamily, FontFeature, FontFeatures, FontStyle, FontWeight, GenericFamily, InlineBox,
-    Layout, StyleProperty, VerticalAlign,
+    FontFamily, FontFeature, FontFeatures, FontStyle, FontWeight, GenericFamily, InlineBox, Layout,
+    StyleProperty, VerticalAlign,
 };
 use skrifa::{
     MetadataProvider,
@@ -154,7 +154,9 @@ impl PositionedParagraph {
             return 0;
         }
         for (idx, line) in self.lines.iter().enumerate() {
-            if idx + 1 < self.lines.len() && display_byte >= self.lines[idx + 1].display_byte_range.start {
+            if idx + 1 < self.lines.len()
+                && display_byte >= self.lines[idx + 1].display_byte_range.start
+            {
                 continue;
             }
             if display_byte <= line.display_byte_range.end {
@@ -251,7 +253,10 @@ impl PositionedParagraph {
         if next_idx < 0 || next_idx >= self.lines.len() as isize {
             return None;
         }
-        Some(display_byte_on_line(&self.lines[next_idx as usize], preferred_x))
+        Some(display_byte_on_line(
+            &self.lines[next_idx as usize],
+            preferred_x,
+        ))
     }
 
     /// Maps `preferred_x` onto either the first (`from_top == true`) or last visual line.
@@ -507,8 +512,7 @@ impl ParagraphLayoutEngine {
                 continue;
             }
 
-            let (kp_items, glue_ranges) =
-                build_kp_items(full_text, &atoms, config);
+            let (kp_items, glue_ranges) = build_kp_items(full_text, &atoms, config);
             let broken = break_lines_knuth_plass_with_indent(
                 &kp_items,
                 config.measure_px,
@@ -578,8 +582,7 @@ impl ParagraphLayoutEngine {
                                     });
                                     x += w;
                                 } else if atom.is_space {
-                                    let space_w =
-                                        atom.advance.max(atom.font_size * 0.25);
+                                    let space_w = atom.advance.max(atom.font_size * 0.25);
                                     caret_spans.push(CaretSpan {
                                         x_start: x,
                                         x_end: x + space_w,
@@ -729,14 +732,13 @@ impl ParagraphLayoutEngine {
         // Always shape in logical pixels (`scale = 1.0`) so line breaking, heights, and
         // pointer hit-testing remain strictly invariant across 1x/1.5x/2x HiDPI monitors;
         // `render_list` applies the physical display scale once when rasterizing glyphs.
-        let mut builder = self.layout_cx.ranged_builder(
-            &mut self.fonts.font_cx,
-            text,
-            1.0,
-            false,
-        );
+        let mut builder = self
+            .layout_cx
+            .ranged_builder(&mut self.fonts.font_cx, text, 1.0, false);
 
-        builder.push_default(StyleProperty::FontFamily(FontFamily::named(&primary_family)));
+        builder.push_default(StyleProperty::FontFamily(FontFamily::named(
+            &primary_family,
+        )));
         builder.push_default(StyleProperty::FontSize(config.font_size_px));
         if matches!(
             config.article_font,
@@ -777,7 +779,10 @@ impl ParagraphLayoutEngine {
                     4 => 1.12,
                     _ => 1.05,
                 };
-                builder.push(StyleProperty::FontSize(config.font_size_px * scale), r.clone());
+                builder.push(
+                    StyleProperty::FontSize(config.font_size_px * scale),
+                    r.clone(),
+                );
                 builder.push(StyleProperty::FontWeight(FontWeight::BOLD), r.clone());
             } else if run.style.bold {
                 builder.push(StyleProperty::FontWeight(FontWeight::BOLD), r.clone());
@@ -791,11 +796,15 @@ impl ParagraphLayoutEngine {
                     StyleProperty::FontFamily(FontFamily::named(&code_family)),
                     r.clone(),
                 );
-                builder.push(StyleProperty::FontSize(config.font_size_px * 0.90), r.clone());
+                builder.push(
+                    StyleProperty::FontSize(config.font_size_px * 0.90),
+                    r.clone(),
+                );
             }
 
             if let Some(ref obj) = run.object {
-                let (w, h) = estimate_inline_object_size(obj, config.font_size_px, self.math.as_ref());
+                let (w, h) =
+                    estimate_inline_object_size(obj, config.font_size_px, self.math.as_ref());
                 builder.push_inline_box(InlineBox {
                     id: obj_id as u64,
                     index: clamped_start,
@@ -1010,10 +1019,9 @@ fn emit_word_with_hyphenation(
     let word_str = text.get(first_byte..last_byte).unwrap_or("");
 
     let left_protrusion = if config.enable_hanging_punctuation {
-        word_str
-            .chars()
-            .next()
-            .map_or(0.0, |c| optical_protrusion_factors(c).0 * word_atoms[0].advance)
+        word_str.chars().next().map_or(0.0, |c| {
+            optical_protrusion_factors(c).0 * word_atoms[0].advance
+        })
     } else {
         0.0
     };
@@ -1171,7 +1179,10 @@ fn estimate_inline_object_size(
         InlineObject::Math { tex } => {
             if let Some(eng) = math {
                 let ml = eng.layout(tex, font_size, false);
-                ((ml.width + 2.0).max(font_size * 0.5), ml.total_height().max(font_size * 1.15))
+                (
+                    (ml.width + 2.0).max(font_size * 0.5),
+                    ml.total_height().max(font_size * 1.15),
+                )
             } else {
                 let chars = tex.chars().count().max(1) as f32;
                 ((chars * font_size * 0.55).max(font_size), font_size * 1.35)

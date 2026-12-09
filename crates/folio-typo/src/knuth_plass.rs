@@ -21,7 +21,9 @@ fn en_us_hyphenator() -> &'static Standard {
 }
 
 /// Paragraph horizontal alignment mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
 pub enum AlignmentMode {
     #[default]
     Justified,

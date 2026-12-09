@@ -1089,7 +1089,8 @@ impl EditorSession {
         let forward = state.forward;
         let query = state.query.clone();
         let found = if forward {
-            find_forward(doc, &query, search_from).or_else(|| find_forward(doc, &query, DocPos::ZERO))
+            find_forward(doc, &query, search_from)
+                .or_else(|| find_forward(doc, &query, DocPos::ZERO))
         } else {
             find_backward(doc, &query, search_from)
                 .or_else(|| find_backward(doc, &query, doc.end_pos()))
@@ -1243,8 +1244,7 @@ impl EditorSession {
             );
             let mr = doc.block_rope(m.block);
             assert!(
-                m.offset <= mr.len_bytes()
-                    && rope_floor_char_boundary(&mr, m.offset) == m.offset,
+                m.offset <= mr.len_bytes() && rope_floor_char_boundary(&mr, m.offset) == m.offset,
                 "mark offset {} invalid for block len {}",
                 m.offset,
                 mr.len_bytes()
@@ -1271,7 +1271,9 @@ pub fn word_range_at(text: &str, offset: usize) -> Range<usize> {
     while start > 0 {
         let p = prev_char_boundary(text, start);
         let ch = text[p..start].chars().next().unwrap_or(' ');
-        if is_word(ch) == target_is_word && !ch.is_whitespace() == !text[pivot..].chars().next().unwrap_or(' ').is_whitespace() {
+        if is_word(ch) == target_is_word
+            && !ch.is_whitespace() == !text[pivot..].chars().next().unwrap_or(' ').is_whitespace()
+        {
             start = p;
         } else {
             break;
@@ -1281,7 +1283,9 @@ pub fn word_range_at(text: &str, offset: usize) -> Range<usize> {
     while end < text.len() {
         let n = next_char_boundary(text, end);
         let ch = text[end..n].chars().next().unwrap_or(' ');
-        if is_word(ch) == target_is_word && !ch.is_whitespace() == !text[pivot..].chars().next().unwrap_or(' ').is_whitespace() {
+        if is_word(ch) == target_is_word
+            && !ch.is_whitespace() == !text[pivot..].chars().next().unwrap_or(' ').is_whitespace()
+        {
             end = n;
         } else {
             break;

@@ -30,7 +30,9 @@ fn load_style(style: CitationStyle) -> &'static IndependentStyle {
         Style::Dependent(_) => panic!("archived primary style must be independent"),
     };
     match style {
-        CitationStyle::Mla => MLA_STYLE.get_or_init(|| extract(ArchivedStyle::ModernLanguageAssociation)),
+        CitationStyle::Mla => {
+            MLA_STYLE.get_or_init(|| extract(ArchivedStyle::ModernLanguageAssociation))
+        }
         CitationStyle::ChicagoAuthorDate => {
             CHICAGO_AUTHOR_DATE_STYLE.get_or_init(|| extract(ArchivedStyle::ChicagoAuthorDate))
         }
@@ -306,8 +308,16 @@ pub fn bookmark_to_hayagriva_entry(cite: &BookmarkCitation) -> Entry {
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let clean_vol = cite.volume.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    let clean_issue = cite.issue.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let clean_vol = cite
+        .volume
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let clean_issue = cite
+        .issue
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
     if let Some(p_kind) = parent_type {
         let mut parent = Entry::new(&format!("{}-parent", cite.cite_key), p_kind);
@@ -335,7 +345,10 @@ pub fn bookmark_to_hayagriva_entry(cite: &BookmarkCitation) -> Entry {
             has_parent_info = true;
         }
         if let Some(pub_name) = clean_pub {
-            parent.set_publisher(Publisher::new(Some(FormatString::from(pub_name.to_owned())), None));
+            parent.set_publisher(Publisher::new(
+                Some(FormatString::from(pub_name.to_owned())),
+                None,
+            ));
             has_parent_info = true;
         }
         if has_parent_info {
@@ -349,7 +362,10 @@ pub fn bookmark_to_hayagriva_entry(cite: &BookmarkCitation) -> Entry {
             entry.set_volume(num);
         }
         if let Some(pub_name) = clean_pub.or(clean_container) {
-            entry.set_publisher(Publisher::new(Some(FormatString::from(pub_name.to_owned())), None));
+            entry.set_publisher(Publisher::new(
+                Some(FormatString::from(pub_name.to_owned())),
+                None,
+            ));
         }
     }
 
@@ -483,8 +499,10 @@ fn elem_children_to_markdown(children: &ElemChildren) -> String {
 fn append_child(child: &ElemChild, out: &mut String, markdown: bool) {
     match child {
         ElemChild::Text(formatted) => {
-            let italic = markdown && formatted.formatting.font_style == citationberg::FontStyle::Italic;
-            let bold = markdown && formatted.formatting.font_weight == citationberg::FontWeight::Bold;
+            let italic =
+                markdown && formatted.formatting.font_style == citationberg::FontStyle::Italic;
+            let bold =
+                markdown && formatted.formatting.font_weight == citationberg::FontWeight::Bold;
             if bold {
                 out.push_str("**");
             }
@@ -512,6 +530,9 @@ fn append_child(child: &ElemChild, out: &mut String, markdown: bool) {
                 out.push_str(&text.text);
             }
         }
-        ElemChild::Transparent { cite_idx: _, format: _ } => {}
+        ElemChild::Transparent {
+            cite_idx: _,
+            format: _,
+        } => {}
     }
 }

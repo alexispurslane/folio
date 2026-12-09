@@ -1,6 +1,4 @@
-use folio_core::{
-    Block, BlockData, BlockSumTree, BlockType, DocPos, DocumentBuffer, HeightState,
-};
+use folio_core::{Block, BlockData, BlockSumTree, BlockType, DocPos, DocumentBuffer, HeightState};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -71,7 +69,14 @@ fn block_sum_tree_maintains_exact_heights_visible_ranges_and_unmeasured_jumps() 
 fn block_sum_tree_randomized_structural_stress_preserves_all_invariants() {
     let mut tree = BlockSumTree::from_blocks(
         (1..=120)
-            .map(|i| make_test_block(i, &format!("word{i} item"), 24.0 + (i % 7) as f32, i % 3 == 0))
+            .map(|i| {
+                make_test_block(
+                    i,
+                    &format!("word{i} item"),
+                    24.0 + (i % 7) as f32,
+                    i % 3 == 0,
+                )
+            })
             .collect(),
     );
     let mut model: Vec<(u64, f32, bool)> = (1..=120)
@@ -80,7 +85,9 @@ fn block_sum_tree_randomized_structural_stress_preserves_all_invariants() {
     let mut next_id = 121u64;
     let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
     let mut next_rand = || -> u64 {
-        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         seed >> 16
     };
 

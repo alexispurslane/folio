@@ -245,7 +245,12 @@ fn block_menu_mutations_resubmit_spellcheck_without_stale_block_indices() {
         app.recompute_active_spell_issues(),
         "BlockMenuDuplicate must resubmit spellcheck so shifted block indices stay exact"
     );
-    assert!(app.inspect_ui_state().spell_issues.iter().all(|(b, _, _)| *b == 2));
+    assert!(
+        app.inspect_ui_state()
+            .spell_issues
+            .iter()
+            .all(|(b, _, _)| *b == 2)
+    );
 
     // 2. Converting the misspelled paragraph (block 2) into a Code block clears its prose typos.
     let _ = app.update(Message::BlockMenuConvert(pane, 2, BlockType::Code));
@@ -282,10 +287,7 @@ fn rapid_document_switches_never_report_spell_worker_idle_with_stale_issues() {
     .expect("write alpha");
     fs::write(&clean_doc, "# Beta\n\nClean prose without typos.").expect("write beta");
 
-    let mut app = boot_test_app(
-        tmp.path().join("settings.json"),
-        vec![dirty_doc, clean_doc],
-    );
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![dirty_doc, clean_doc]);
     if shared_spell_dict().is_empty() {
         return;
     }

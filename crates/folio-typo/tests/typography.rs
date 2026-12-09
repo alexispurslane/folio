@@ -9,19 +9,28 @@ use std::time::{Duration, Instant};
 #[test]
 fn loads_bundled_ia_writer_inter_and_stix_two_math_fonts() {
     let lib = FontLibrary::load_default();
-    assert!(!lib.faces.is_empty(), "expected bundled fonts from FOLIO_FONT_DIR");
     assert!(
-        lib.family_name(ArticleFont::IaWriterQuattro).to_lowercase().contains("quattro"),
+        !lib.faces.is_empty(),
+        "expected bundled fonts from FOLIO_FONT_DIR"
+    );
+    assert!(
+        lib.family_name(ArticleFont::IaWriterQuattro)
+            .to_lowercase()
+            .contains("quattro"),
         "got {}",
         lib.family_name(ArticleFont::IaWriterQuattro)
     );
     assert!(
-        lib.family_name(ArticleFont::IaWriterDuospace).to_lowercase().contains("duo"),
+        lib.family_name(ArticleFont::IaWriterDuospace)
+            .to_lowercase()
+            .contains("duo"),
         "got {}",
         lib.family_name(ArticleFont::IaWriterDuospace)
     );
     assert!(
-        lib.family_name(ArticleFont::IaWriterMono).to_lowercase().contains("mono"),
+        lib.family_name(ArticleFont::IaWriterMono)
+            .to_lowercase()
+            .contains("mono"),
         "got {}",
         lib.family_name(ArticleFont::IaWriterMono)
     );
@@ -30,13 +39,19 @@ fn loads_bundled_ia_writer_inter_and_stix_two_math_fonts() {
         "got {}",
         lib.ui_family
     );
-    assert!(lib.math_font_data.is_some(), "expected STIX Two Math font bytes");
+    assert!(
+        lib.math_font_data.is_some(),
+        "expected STIX Two Math font bytes"
+    );
 }
 
 #[test]
 fn liang_hyphenation_splits_long_english_words_at_valid_syllable_boundaries() {
     let breaks = hyphenate_word_en_us("typography");
-    assert!(!breaks.is_empty(), "expected hyphenation points in typography");
+    assert!(
+        !breaks.is_empty(),
+        "expected hyphenation points in typography"
+    );
     // Verify each break falls on a valid UTF-8 boundary inside the word.
     for &b in &breaks {
         assert!(b > 0 && b < "typography".len());
@@ -397,7 +412,10 @@ fn hanging_indent_shifts_continuation_lines_without_overflowing_measure() {
     );
     let line0_x = laid.lines[0].glyphs.first().expect("line 0 glyph").x;
     let line1_x = laid.lines[1].glyphs.first().expect("line 1 glyph").x;
-    assert!(line0_x < 6.0, "line 0 should start flush left, got x={line0_x}");
+    assert!(
+        line0_x < 6.0,
+        "line 0 should start flush left, got x={line0_x}"
+    );
     assert!(
         (line1_x - 28.0).abs() < 4.0,
         "continuation line 1 should start at hanging indent ~28px, got x={line1_x}"

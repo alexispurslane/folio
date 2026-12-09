@@ -806,8 +806,7 @@ fn load_scowl_tiers(scowl_dir: &Path, entries: &mut HashMap<String, u64>) -> Res
         if !path.is_file() {
             continue;
         }
-        let f = File::open(&path)
-            .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+        let f = File::open(&path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
         let mut reader = BufReader::new(f);
         let mut buf = Vec::new();
         while reader
@@ -915,9 +914,7 @@ fn parse_dictzip_header(path: &Path) -> Result<DictZipIndex, String> {
     })
 }
 
-fn load_wiktionary_parallel(
-    dz_path: &Path,
-) -> Result<(usize, HashMap<String, u64>), String> {
+fn load_wiktionary_parallel(dz_path: &Path) -> Result<(usize, HashMap<String, u64>), String> {
     let idx = parse_dictzip_header(dz_path)?;
     let num_chunks = idx.chunk_sizes.len();
     let num_threads = std::env::var("NIX_BUILD_CORES")
@@ -940,9 +937,9 @@ fn load_wiktionary_parallel(
             }
             let end_chunk = ((tid + 1) * chunks_per_thread).min(num_chunks);
             let idx_ref = &idx;
-            handles.push(s.spawn(move || {
-                process_dictzip_slice(dz_path, idx_ref, start_chunk, end_chunk)
-            }));
+            handles.push(
+                s.spawn(move || process_dictzip_slice(dz_path, idx_ref, start_chunk, end_chunk)),
+            );
         }
         let mut out = Vec::with_capacity(handles.len());
         for h in handles {

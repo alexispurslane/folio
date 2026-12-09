@@ -104,7 +104,10 @@ fn settings_migrates_legacy_active_drawer_and_deduplicates_capped_recent_files()
     let loaded_outline = AppSettings::load_from_path(&legacy_outline);
     assert!(loaded_outline.outline_open);
     assert!(!loaded_outline.right_panel_open);
-    assert_eq!(loaded_outline.right_drawer_tab, RightDrawer::DocumentCitations);
+    assert_eq!(
+        loaded_outline.right_drawer_tab,
+        RightDrawer::DocumentCitations
+    );
 
     // Legacy `"active_drawer": "Spelling"` opens the right Inspector panel on Spelling.
     let legacy_spell = dir.path().join("legacy_spell.json");
@@ -122,7 +125,10 @@ fn settings_migrates_legacy_active_drawer_and_deduplicates_capped_recent_files()
     assert_eq!(s.recent_files.len(), MAX_RECENT_FILES);
     assert_eq!(
         s.recent_files.first(),
-        Some(&PathBuf::from(format!("/tmp/doc_{}.md", MAX_RECENT_FILES + 3)))
+        Some(&PathBuf::from(format!(
+            "/tmp/doc_{}.md",
+            MAX_RECENT_FILES + 3
+        )))
     );
     // Re-recording an existing entry promotes it to index 0 without duplicating it.
     let promoted = PathBuf::from(format!("/tmp/doc_{}.md", MAX_RECENT_FILES));
@@ -140,7 +146,10 @@ fn settings_migrates_legacy_active_drawer_and_deduplicates_capped_recent_files()
 fn settings_load_recovers_missing_partial_and_corrupt_files_with_defaults() {
     let dir = tempdir().expect("tempdir");
     let missing = dir.path().join("does-not-exist.json");
-    assert_eq!(AppSettings::load_from_path(&missing), AppSettings::default());
+    assert_eq!(
+        AppSettings::load_from_path(&missing),
+        AppSettings::default()
+    );
 
     let partial = dir.path().join("partial.json");
     fs::write(&partial, r#"{"theme":"WarmSepia","font_size_px":22.0}"#).expect("write partial");
@@ -152,7 +161,10 @@ fn settings_load_recovers_missing_partial_and_corrupt_files_with_defaults() {
 
     let corrupt = dir.path().join("corrupt.json");
     fs::write(&corrupt, "{ not valid json").expect("write corrupt");
-    assert_eq!(AppSettings::load_from_path(&corrupt), AppSettings::default());
+    assert_eq!(
+        AppSettings::load_from_path(&corrupt),
+        AppSettings::default()
+    );
 }
 
 #[test]

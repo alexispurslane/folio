@@ -23,7 +23,9 @@ fn main() {
     }
 
     let (Some(scowl), Some(wiki), Some(out)) = (scowl_dir, wiktionary_dz, output) else {
-        eprintln!("Usage: folio-dict-build --scowl-dir <DIR> --wiktionary-dz <FILE> --output <FST>");
+        eprintln!(
+            "Usage: folio-dict-build --scowl-dir <DIR> --wiktionary-dz <FILE> --output <FST>"
+        );
         std::process::exit(2);
     };
 

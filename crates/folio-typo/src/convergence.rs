@@ -144,9 +144,10 @@ impl HeightConvergenceWorker {
                             if let Some((_, existing_laid)) = cache.peek_shaped(key) {
                                 existing_laid.total_height
                             } else {
-                                let proj = Arc::new(project_block_data(&block.data, None, |items| {
-                                    resolve_citation_label(items, &job.citation_labels)
-                                }));
+                                let proj =
+                                    Arc::new(project_block_data(&block.data, None, |items| {
+                                        resolve_citation_label(items, &job.citation_labels)
+                                    }));
                                 let laid = engine.layout_projection_cached(&proj, &block_typo);
                                 let h = laid.total_height;
                                 cache.insert_worker_shaped(key, proj, laid);

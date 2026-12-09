@@ -78,7 +78,10 @@ pub fn tokenize_prose_str(raw: &str) -> Vec<TokenizedWord> {
                     skip.push(sp.content_range.end..sp.raw_range.end);
                 }
             }
-            InlineKind::Strong | InlineKind::Emphasis | InlineKind::StrongEmphasis | InlineKind::Strikethrough => {}
+            InlineKind::Strong
+            | InlineKind::Emphasis
+            | InlineKind::StrongEmphasis
+            | InlineKind::Strikethrough => {}
         }
     }
     skip.sort_by_key(|r| (r.start, r.end));
@@ -129,7 +132,10 @@ fn scan_prose_segment(raw: &str, seg_start: usize, seg_end: usize, out: &mut Vec
         if start < i {
             let chunk = &slice[start..i];
             let trimmed = chunk.trim_matches(|c: char| {
-                matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | '"' | ',' | '.' | ';' | ':')
+                matches!(
+                    c,
+                    '(' | ')' | '[' | ']' | '<' | '>' | '"' | ',' | '.' | ';' | ':'
+                )
             });
             if !is_url_doi_or_email(trimmed) {
                 scan_segment_words(raw, seg_start + start, seg_start + i, out);
@@ -178,7 +184,10 @@ pub fn check_block_spelling(
 
 /// If `raw_offset` lies right at the end of a checkable prose word (with no trailing letters),
 /// returns `(previous_word, current_word)` for inline ghost completion / autocorrection.
-pub fn word_ending_at(data: &BlockData, raw_offset: usize) -> Option<(Option<String>, TokenizedWord)> {
+pub fn word_ending_at(
+    data: &BlockData,
+    raw_offset: usize,
+) -> Option<(Option<String>, TokenizedWord)> {
     if !is_prose_block(data) || raw_offset == 0 {
         return None;
     }
@@ -303,10 +312,7 @@ fn should_skip_word(word: &str) -> bool {
     if !word.contains('-')
         && !word.contains('\'')
         && !word.contains('\u{2019}')
-        && word
-            .chars()
-            .skip(1)
-            .any(char::is_uppercase)
+        && word.chars().skip(1).any(char::is_uppercase)
         && word.chars().any(char::is_lowercase)
     {
         return true;

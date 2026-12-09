@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Built-in prose font families available in Folio.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
 pub enum ArticleFont {
     #[default]
     IaWriterQuattro,
@@ -94,7 +96,9 @@ impl FontLibrary {
             };
             let data = Arc::new(bytes);
 
-            if file_name.contains("stixtwomath") && (math_font_data.is_none() || file_name.ends_with(".otf")) {
+            if file_name.contains("stixtwomath")
+                && (math_font_data.is_none() || file_name.ends_with(".otf"))
+            {
                 math_font_data = Some(Arc::clone(&data));
             }
 

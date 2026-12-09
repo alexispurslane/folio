@@ -89,12 +89,16 @@ impl ScaledMathConstants {
                 axis_height: s(c.axis_height().value().to_i16()),
                 fraction_rule_thickness: s(c.fraction_rule_thickness().value().to_i16()).max(1.0),
                 fraction_num_shift_up: if display_style {
-                    s(c.fraction_numerator_display_style_shift_up().value().to_i16())
+                    s(c.fraction_numerator_display_style_shift_up()
+                        .value()
+                        .to_i16())
                 } else {
                     s(c.fraction_numerator_shift_up().value().to_i16())
                 },
                 fraction_den_shift_down: if display_style {
-                    s(c.fraction_denominator_display_style_shift_down().value().to_i16())
+                    s(c.fraction_denominator_display_style_shift_down()
+                        .value()
+                        .to_i16())
                 } else {
                     s(c.fraction_denominator_shift_down().value().to_i16())
                 },
@@ -108,8 +112,10 @@ impl ScaledMathConstants {
                 } else {
                     s(c.fraction_denominator_gap_min().value().to_i16())
                 },
-                superscript_shift_up: s(c.superscript_shift_up().value().to_i16()).max(font_size * 0.35),
-                subscript_shift_down: s(c.subscript_shift_down().value().to_i16()).max(font_size * 0.20),
+                superscript_shift_up: s(c.superscript_shift_up().value().to_i16())
+                    .max(font_size * 0.35),
+                subscript_shift_down: s(c.subscript_shift_down().value().to_i16())
+                    .max(font_size * 0.20),
                 space_after_script: s(c.space_after_script().value().to_i16()).max(1.0),
                 radical_rule_thickness: s(c.radical_rule_thickness().value().to_i16()).max(1.0),
                 radical_vertical_gap: if display_style {
@@ -227,11 +233,7 @@ impl MathLayoutEngine {
         let c = ScaledMathConstants::read_from_font(font, font_size, display_style);
         match node {
             MathNode::Char { ch, italic } => {
-                let mapped = if *italic {
-                    to_math_italic(*ch)
-                } else {
-                    *ch
-                };
+                let mapped = if *italic { to_math_italic(*ch) } else { *ch };
                 self.layout_single_char(font, mapped, *ch, font_size)
             }
             MathNode::Text(s) => {
@@ -343,12 +345,18 @@ impl MathLayoutEngine {
 
                 let bar_w = num_box.width.max(den_box.width) + font_size * 0.20;
                 let rule_y = -c.axis_height;
-                let num_shift = c
-                    .fraction_num_shift_up
-                    .max(c.axis_height + c.fraction_rule_thickness * 0.5 + c.fraction_num_gap_min + num_box.descent);
-                let den_shift = c
-                    .fraction_den_shift_down
-                    .max(-c.axis_height + c.fraction_rule_thickness * 0.5 + c.fraction_den_gap_min + den_box.ascent);
+                let num_shift = c.fraction_num_shift_up.max(
+                    c.axis_height
+                        + c.fraction_rule_thickness * 0.5
+                        + c.fraction_num_gap_min
+                        + num_box.descent,
+                );
+                let den_shift = c.fraction_den_shift_down.max(
+                    -c.axis_height
+                        + c.fraction_rule_thickness * 0.5
+                        + c.fraction_den_gap_min
+                        + den_box.ascent,
+                );
 
                 num_box.shift((bar_w - num_box.width) * 0.5, -num_shift);
                 den_box.shift((bar_w - den_box.width) * 0.5, den_shift);
@@ -446,8 +454,8 @@ impl MathLayoutEngine {
                     row_heights.push(rh);
                 }
 
-                let inner_w: f32 = col_widths.iter().sum::<f32>()
-                    + col_gap * (num_cols.saturating_sub(1) as f32);
+                let inner_w: f32 =
+                    col_widths.iter().sum::<f32>() + col_gap * (num_cols.saturating_sub(1) as f32);
                 let inner_h: f32 = row_heights.iter().sum::<f32>()
                     + row_gap * (row_heights.len().saturating_sub(1) as f32);
 
@@ -546,7 +554,10 @@ impl MathLayoutEngine {
 
 #[derive(Debug, Clone)]
 enum MathNode {
-    Char { ch: char, italic: bool },
+    Char {
+        ch: char,
+        italic: bool,
+    },
     Text(String),
     BigOp(char),
     Group(Vec<MathNode>),
@@ -578,7 +589,22 @@ fn is_spaced_operator(node: &MathNode) -> bool {
     matches!(
         node,
         MathNode::Char {
-            ch: '+' | '-' | '=' | '<' | '>' | '≤' | '≥' | '≠' | '≈' | '≡' | '±' | '×' | '·' | '→' | '⇒' | '∈',
+            ch: '+'
+                | '-'
+                | '='
+                | '<'
+                | '>'
+                | '≤'
+                | '≥'
+                | '≠'
+                | '≈'
+                | '≡'
+                | '±'
+                | '×'
+                | '·'
+                | '→'
+                | '⇒'
+                | '∈',
             ..
         }
     )
@@ -693,7 +719,10 @@ impl<'a> TexParser<'a> {
             }
             c if c.is_ascii_alphabetic() => {
                 self.pos += c.len_utf8();
-                Some(MathNode::Char { ch: c, italic: true })
+                Some(MathNode::Char {
+                    ch: c,
+                    italic: true,
+                })
             }
             c => {
                 self.pos += c.len_utf8();
@@ -797,9 +826,18 @@ impl<'a> TexParser<'a> {
             "prod" => Some(MathNode::BigOp('∏')),
             "int" => Some(MathNode::BigOp('∫')),
             "oint" => Some(MathNode::BigOp('∮')),
-            "{" => Some(MathNode::Char { ch: '{', italic: false }),
-            "}" => Some(MathNode::Char { ch: '}', italic: false }),
-            "," | ";" | ":" | " " | "quad" => Some(MathNode::Char { ch: ' ', italic: false }),
+            "{" => Some(MathNode::Char {
+                ch: '{',
+                italic: false,
+            }),
+            "}" => Some(MathNode::Char {
+                ch: '}',
+                italic: false,
+            }),
+            "," | ";" | ":" | " " | "quad" => Some(MathNode::Char {
+                ch: ' ',
+                italic: false,
+            }),
             other => {
                 if let Some(ch) = lookup_latex_symbol(other) {
                     Some(MathNode::Char { ch, italic: false })

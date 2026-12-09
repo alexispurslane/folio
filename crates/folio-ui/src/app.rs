@@ -35,8 +35,8 @@ use folio_cite::{
 };
 use folio_core::{
     BlockData, BlockType, CitationOccurrence, CitationTrigger, CommandEffect, DocPos,
-    DocumentBuffer, EditorCommand, HeadingEntry, KeyPrefix, KeymapMode,
-    extract_document_citations, extract_headings, reconcile_bibliography, resolve_citation_label,
+    DocumentBuffer, EditorCommand, HeadingEntry, KeyPrefix, KeymapMode, extract_document_citations,
+    extract_headings, reconcile_bibliography, resolve_citation_label,
 };
 use folio_spell::{
     CheckContext, PersonalDictionary, SharedSpellCache, SpellDictionary, SpellWorker,
@@ -847,7 +847,9 @@ impl FolioApp {
         let services = Arc::new(SharedRenderServices {
             layout: Mutex::new(layout_engine),
             math: math_engine,
-            atlas: SharedGlyphAtlas(Arc::new(Mutex::new(folio_typo::GlyphAtlas::new(2048, 2048)))),
+            atlas: SharedGlyphAtlas(Arc::new(Mutex::new(folio_typo::GlyphAtlas::new(
+                2048, 2048,
+            )))),
             block_cache: Arc::clone(&block_cache),
             inline_citation_labels: ArcSwap::from_pointee(HashMap::new()),
             labels_epoch: AtomicU64::new(0),
@@ -963,7 +965,12 @@ impl FolioApp {
                     .to_owned();
                 let id = DocId(next_doc_id);
                 next_doc_id += 1;
-                (id, title, load_document_from_text(Some(path), &text), Some(path.clone()))
+                (
+                    id,
+                    title,
+                    load_document_from_text(Some(path), &text),
+                    Some(path.clone()),
+                )
             } else {
                 let id = DocId(next_doc_id);
                 next_doc_id += 1;
@@ -1155,8 +1162,13 @@ impl FolioApp {
         const PREVIEW_W: u32 = 506;
         const PREVIEW_H: u32 = 142;
         const PREVIEW_SCALE: f32 = 2.0;
-        let key = FontPreviewKey::from_state(&self.typo, self.theme, PREVIEW_W, PREVIEW_H, PREVIEW_SCALE);
-        if self.font_preview_cache.as_ref().is_some_and(|(k, _)| *k == key) {
+        let key =
+            FontPreviewKey::from_state(&self.typo, self.theme, PREVIEW_W, PREVIEW_H, PREVIEW_SCALE);
+        if self
+            .font_preview_cache
+            .as_ref()
+            .is_some_and(|(k, _)| *k == key)
+        {
             return;
         }
         if let Ok(mut layout) = self.services.layout.lock() {
@@ -1176,7 +1188,7 @@ impl FolioApp {
         AppSettings {
             theme: self.theme,
             article_font: self.typo.article_font,
-             /* ~ changed by cargo-mutants ~ */
+            /* ~ changed by cargo-mutants ~ */
             line_height_mult: self.typo.line_height_mult,
             measure_px: self.typo.measure_px,
             alignment: self.typo.alignment,
@@ -1534,7 +1546,9 @@ impl FolioApp {
                 cache: Some(Arc::clone(&self.services.spell_cache)),
                 dict_epoch: self.services.spell_dict_epoch.load(Ordering::Acquire),
                 enabled: self.spellcheck_enabled,
-                focused_issue: is_focused.then(|| self.focused_spell_issue.clone()).flatten(),
+                focused_issue: is_focused
+                    .then(|| self.focused_spell_issue.clone())
+                    .flatten(),
                 active_ghost: None,
             },
         };
@@ -1590,7 +1604,9 @@ impl FolioApp {
                 cache: Some(Arc::clone(&self.services.spell_cache)),
                 dict_epoch: self.services.spell_dict_epoch.load(Ordering::Acquire),
                 enabled: self.spellcheck_enabled,
-                focused_issue: is_focused.then(|| self.focused_spell_issue.clone()).flatten(),
+                focused_issue: is_focused
+                    .then(|| self.focused_spell_issue.clone())
+                    .flatten(),
                 active_ghost: None,
             },
         };
@@ -1693,7 +1709,12 @@ impl FolioApp {
             active_doc_has_custom_citations: active_doc
                 .is_some_and(|d| d.has_custom_citation_settings),
             active_doc_headings: active_doc
-                .map(|d| d.headings.iter().map(|h| (h.level, h.title.clone())).collect())
+                .map(|d| {
+                    d.headings
+                        .iter()
+                        .map(|h| (h.level, h.title.clone()))
+                        .collect()
+                })
                 .unwrap_or_default(),
             default_citation_style: self.citation_style,
             default_placement: self.placement,
@@ -1836,9 +1857,7 @@ impl FolioApp {
 
         // Periodically refresh Firefox Sync Cloud every 10 minutes when connected.
         if self.sync_creds.is_some() && !self.cloud_sync_in_flight {
-            subs.push(
-                time::every(Duration::from_secs(600)).map(|_| Message::TriggerCloudSync),
-            );
+            subs.push(time::every(Duration::from_secs(600)).map(|_| Message::TriggerCloudSync));
         }
 
         // Clear drag state if the mouse button is released outside a valid drop target.
@@ -2006,15 +2025,19 @@ impl FolioApp {
             Message::WindowDragResize(dir) => {
                 self.file_menu_open = false;
                 self.file_menu_sub = FileMenuSubmenu::None;
-                window::oldest()
-                    .then(move |id| id.map(|w| window::drag_resize(w, dir)).unwrap_or_else(Task::none))
+                window::oldest().then(move |id| {
+                    id.map(|w| window::drag_resize(w, dir))
+                        .unwrap_or_else(Task::none)
+                })
             }
 
             Message::WindowMinimize => {
                 self.file_menu_open = false;
                 self.file_menu_sub = FileMenuSubmenu::None;
-                window::oldest()
-                    .then(|id| id.map(|w| window::minimize(w, true)).unwrap_or_else(Task::none))
+                window::oldest().then(|id| {
+                    id.map(|w| window::minimize(w, true))
+                        .unwrap_or_else(Task::none)
+                })
             }
 
             Message::WindowToggleMaximize => {
@@ -2574,7 +2597,8 @@ impl FolioApp {
                         && block < doc.block_count()
                         && doc.block_text(block).get(raw_range.clone()) == Some(word.as_str())
                     {
-                        let r = DocPos::new(block, raw_range.start)..DocPos::new(block, raw_range.end);
+                        let r =
+                            DocPos::new(block, raw_range.start)..DocPos::new(block, raw_range.end);
                         let out = doc.replace_range(r, &replacement, tab.session.cursor);
                         tab.session.cursor = out.new_cursor;
                         tab.session.clear_selection();
@@ -2759,10 +2783,11 @@ impl FolioApp {
                         let clamped_block = block_idx.min(doc.block_count().saturating_sub(1));
                         tab.session.cursor = DocPos::new(clamped_block, 0);
                         tab.session.clear_selection();
-                        let max_scroll =
-                            (doc.total_height() - f64::from(tab.last_viewport_height) + 200.0)
-                                .max(0.0);
-                        tab.scroll_y = (doc.block_y_offset(clamped_block) - 48.0).clamp(0.0, max_scroll);
+                        let max_scroll = (doc.total_height() - f64::from(tab.last_viewport_height)
+                            + 200.0)
+                            .max(0.0);
+                        tab.scroll_y =
+                            (doc.block_y_offset(clamped_block) - 48.0).clamp(0.0, max_scroll);
                     }
                 }
                 Task::none()
@@ -2964,11 +2989,7 @@ impl FolioApp {
                         && let Ok(tab) = tab_arc.lock()
                     {
                         let local_y = window_y - tab.canvas_origin_y;
-                        let total_blocks = tab
-                            .doc
-                            .lock()
-                            .map(|d| d.block_count())
-                            .unwrap_or(1);
+                        let total_blocks = tab.doc.lock().map(|d| d.block_count()).unwrap_or(1);
                         let (drop_idx, drop_y) =
                             tab.compute_block_drop_target(local_y, total_blocks);
                         drag.drop_idx = drop_idx;
@@ -3050,7 +3071,9 @@ impl FolioApp {
                 let (pane_id, fallback_idx) = self
                     .block_menu
                     .as_ref()
-                    .map_or((self.workspace.focused_pane, 0), |m| (m.pane_id, m.block_idx));
+                    .map_or((self.workspace.focused_pane, 0), |m| {
+                        (m.pane_id, m.block_idx)
+                    });
                 self.update(Message::BlockMenuDelete(pane_id, fallback_idx))
             }
 
@@ -3176,7 +3199,9 @@ impl FolioApp {
                                 if doc.block(pos.block).data.supports_inline_markdown() {
                                     let text = doc.block_text(pos.block);
                                     if let Some(mut trig) =
-                                        folio_core::detect_active_citation_trigger(&text, pos.offset)
+                                        folio_core::detect_active_citation_trigger(
+                                            &text, pos.offset,
+                                        )
                                     {
                                         trig.block_idx = pos.block;
                                         trigger_out = Some(trig);
@@ -3692,7 +3717,8 @@ impl FolioApp {
                 if let Some(ref mut ed) = self.editing_citation {
                     ed.enriching = true;
                     let key = ed.cite_key.clone();
-                    let doi_override = (!ed.doi.trim().is_empty()).then(|| ed.doi.trim().to_owned());
+                    let doi_override =
+                        (!ed.doi.trim().is_empty()).then(|| ed.doi.trim().to_owned());
                     return self.spawn_enrichment(&key, doi_override);
                 }
                 Task::none()
@@ -3720,8 +3746,10 @@ impl FolioApp {
                         accessed_at: (!ed.accessed_at.trim().is_empty()).then_some(ed.accessed_at),
                         enriched: Some(true),
                     };
-                    if let Some(updated) =
-                        self.search_index.load().with_patched_key(&ed.cite_key, &patch)
+                    if let Some(updated) = self
+                        .search_index
+                        .load()
+                        .with_patched_key(&ed.cite_key, &patch)
                     {
                         self.search_index.store(Arc::new(updated));
                     }
@@ -3852,7 +3880,11 @@ impl FolioApp {
         }
     }
 
-    fn ensure_image_loaded(&mut self, raw_path: &str, base_dir: Option<&Path>) -> Option<(u32, u32)> {
+    fn ensure_image_loaded(
+        &mut self,
+        raw_path: &str,
+        base_dir: Option<&Path>,
+    ) -> Option<(u32, u32)> {
         let key = raw_path.trim();
         if key.is_empty() {
             return None;
@@ -3896,7 +3928,11 @@ impl FolioApp {
             let Some(open) = self.documents.get(&doc_id) else {
                 return;
             };
-            let base = open.path.as_deref().and_then(Path::parent).map(Path::to_path_buf);
+            let base = open
+                .path
+                .as_deref()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf);
             let mut found = Vec::new();
             if let Ok(buf) = open.doc.lock() {
                 for idx in 0..buf.block_count() {
@@ -4413,7 +4449,10 @@ impl FolioApp {
         if let Ok(mut tab) = tab_arc.lock() {
             let doc_arc = Arc::clone(&tab.doc);
             if let Ok(mut doc) = doc_arc.lock() {
-                let b_idx = ac.trigger.block_idx.min(doc.block_count().saturating_sub(1));
+                let b_idx = ac
+                    .trigger
+                    .block_idx
+                    .min(doc.block_count().saturating_sub(1));
                 let b_len = doc.block_text_len(b_idx);
                 let start = DocPos::new(b_idx, ac.trigger.replace_range.start.min(b_len));
                 let end = DocPos::new(b_idx, ac.trigger.replace_range.end.min(b_len));
@@ -4564,9 +4603,9 @@ impl FolioApp {
             .find(|c| c.is_ascii_alphanumeric())
             .map(|c| c.to_ascii_uppercase().to_string())
             .unwrap_or_else(|| "·".into());
-        let hash: u32 = domain
-            .bytes()
-            .fold(2166136261u32, |acc, b| acc.wrapping_mul(16777619) ^ u32::from(b));
+        let hash: u32 = domain.bytes().fold(2166136261u32, |acc, b| {
+            acc.wrapping_mul(16777619) ^ u32::from(b)
+        });
         let palette_tints = [
             [0.24, 0.45, 0.78, 0.16],
             [0.18, 0.56, 0.44, 0.16],
@@ -4592,11 +4631,7 @@ impl FolioApp {
             .into()
     }
 
-    fn spawn_enrichment(
-        &mut self,
-        cite_key: &str,
-        doi_override: Option<String>,
-    ) -> Task<Message> {
+    fn spawn_enrichment(&mut self, cite_key: &str, doi_override: Option<String>) -> Task<Message> {
         let info = self
             .search_index
             .load()
@@ -4623,11 +4658,7 @@ impl FolioApp {
     /// Checks whether `doc_id`'s citations changed using O(C log B) `BlockSumTree` pruning.
     /// When work is needed, offloads Hayagriva CSL formatting and SQLite usage recording
     /// completely off the UI thread so typing, block creation, and scrolling never stall.
-    fn refresh_document_citations(
-        &mut self,
-        doc_id: DocId,
-        force_reformat: bool,
-    ) -> Task<Message> {
+    fn refresh_document_citations(&mut self, doc_id: DocId, force_reformat: bool) -> Task<Message> {
         let outline_open = self.outline_open;
         let (usage_tag, occs, seq, style, placement) = {
             let Some(open) = self.documents.get_mut(&doc_id) else {
@@ -4687,7 +4718,8 @@ impl FolioApp {
             async move {
                 tokio::task::spawn_blocking(move || {
                     let library_map = snap.collect_by_keys(
-                        occs.iter().flat_map(|o| o.items.iter().map(|i| i.key.as_str())),
+                        occs.iter()
+                            .flat_map(|o| o.items.iter().map(|i| i.key.as_str())),
                     );
                     let formatted =
                         format_document_citations(&occs, &library_map, style, placement);
@@ -4723,11 +4755,18 @@ impl FolioApp {
                 return;
             }
             open.citation_job_seq = open.citation_job_seq.wrapping_add(1);
-            (occs, open.citation_job_seq, open.citation_style, open.placement)
+            (
+                occs,
+                open.citation_job_seq,
+                open.citation_style,
+                open.placement,
+            )
         };
         let snap = self.search_index.load();
-        let library_map =
-            snap.collect_by_keys(occs.iter().flat_map(|o| o.items.iter().map(|i| i.key.as_str())));
+        let library_map = snap.collect_by_keys(
+            occs.iter()
+                .flat_map(|o| o.items.iter().map(|i| i.key.as_str())),
+        );
         let formatted = format_document_citations(&occs, &library_map, style, placement);
         self.apply_formatted_citations(doc_id, seq, occs, formatted);
     }
@@ -4809,11 +4848,7 @@ impl FolioApp {
             return;
         };
         let mut map = HashMap::new();
-        for (occ, label) in doc
-            .citations
-            .iter()
-            .zip(doc.formatted.inline_labels.iter())
-        {
+        for (occ, label) in doc.citations.iter().zip(doc.formatted.inline_labels.iter()) {
             let full_sig: String = occ
                 .items
                 .iter()
@@ -4889,7 +4924,11 @@ impl FolioApp {
         self.services.spell_dict.suggest(word, max_results, &ctx)
     }
 
-    fn lookup_context_spell_hit(&self, pane_id: PaneId, click_pos: DocPos) -> Option<ContextSpellHit> {
+    fn lookup_context_spell_hit(
+        &self,
+        pane_id: PaneId,
+        click_pos: DocPos,
+    ) -> Option<ContextSpellHit> {
         if !self.spellcheck_enabled || self.services.spell_dict.is_empty() {
             return None;
         }
@@ -4903,9 +4942,9 @@ impl FolioApp {
         let block_gen = doc.block(click_pos.block).generation;
         let epoch = self.services.spell_dict_epoch.load(Ordering::Acquire);
         let spans = self.services.spell_cache.block_spans(block_gen, epoch)?;
-        let hit = spans
-            .iter()
-            .find(|s| s.raw_range.start <= click_pos.offset && click_pos.offset <= s.raw_range.end)?;
+        let hit = spans.iter().find(|s| {
+            s.raw_range.start <= click_pos.offset && click_pos.offset <= s.raw_range.end
+        })?;
         let suggestions = self.suggest_for_word(&hit.word, 5);
         Some(ContextSpellHit {
             block: click_pos.block,
@@ -4926,7 +4965,9 @@ impl FolioApp {
             return;
         };
         let total = doc.block_count();
-        let vp = if let (Some(first), Some(last)) = (tab.visible_blocks.first(), tab.visible_blocks.last()) {
+        let vp = if let (Some(first), Some(last)) =
+            (tab.visible_blocks.first(), tab.visible_blocks.last())
+        {
             first.block_idx..(last.block_idx + 1).min(total)
         } else {
             let cur = doc.clamp_pos(tab.session.cursor).block;
@@ -5049,12 +5090,14 @@ impl FolioApp {
         let arc = Arc::new(Mutex::new(buf));
 
         let has_custom_citation_settings = self.document_citations.contains_key(&path);
-        let cite_cfg = self.document_citations.get(&path).copied().unwrap_or(
-            DocumentCitationSettings {
-                citation_style: self.citation_style,
-                placement: self.placement,
-            },
-        );
+        let cite_cfg =
+            self.document_citations
+                .get(&path)
+                .copied()
+                .unwrap_or(DocumentCitationSettings {
+                    citation_style: self.citation_style,
+                    placement: self.placement,
+                });
 
         self.documents.insert(
             id,
@@ -5122,7 +5165,8 @@ impl FolioApp {
         let title = open.title.clone();
         let dirty = open.dirty;
         if let Some((_new_pane, new_tab)) =
-            self.workspace.split_pane(pane_id, axis, active.doc_id, title)
+            self.workspace
+                .split_pane(pane_id, axis, active.doc_id, title)
         {
             if dirty {
                 self.workspace.update_doc_meta(active.doc_id, None, true);
@@ -5149,9 +5193,7 @@ impl FolioApp {
             let Some(open) = self.documents.get(&doc_id) else {
                 return;
             };
-            if !force_dialog
-                && let Some(ref p) = open.path
-            {
+            if !force_dialog && let Some(ref p) = open.path {
                 Some(p.clone())
             } else {
                 let mut dialog = rfd::FileDialog::new()
@@ -5547,7 +5589,13 @@ impl FolioApp {
         } else {
             icons::WIN_MAXIMIZE_SVG
         };
-        let min_btn = icon_chrome_btn(icons::WIN_MINIMIZE_SVG, 14.0, false, Message::WindowMinimize, p);
+        let min_btn = icon_chrome_btn(
+            icons::WIN_MINIMIZE_SVG,
+            14.0,
+            false,
+            Message::WindowMinimize,
+            p,
+        );
         let max_btn = icon_chrome_btn(max_icon, 13.5, false, Message::WindowToggleMaximize, p);
         let close_btn = button(icons::icon_svg(icons::CLOSE_SVG, 14.0, rgba(p.muted_ink)))
             .padding([6, 7])
@@ -5734,15 +5782,14 @@ impl FolioApp {
 
             let area = if is_dragging {
                 mouse_area(pill)
-                    .on_enter(Message::TabHoverDrop(Some((pane_id, DropZone::TabSlot(idx)))))
+                    .on_enter(Message::TabHoverDrop(Some((
+                        pane_id,
+                        DropZone::TabSlot(idx),
+                    ))))
                     .on_exit(Message::TabHoverDrop(None))
                     .on_release(Message::TabDropOn(pane_id, DropZone::TabSlot(idx)))
             } else {
-                mouse_area(pill).on_press(Message::TabDragStart(
-                    pane_id,
-                    idx,
-                    entry.title.clone(),
-                ))
+                mouse_area(pill).on_press(Message::TabDragStart(pane_id, idx, entry.title.clone()))
             };
             tab_row = tab_row.push(area);
         }
@@ -5759,18 +5806,10 @@ impl FolioApp {
 
     fn view_outline_sidebar(&self) -> Element<'_, Message> {
         let p = self.theme.palette();
-        let heading_count = self
-            .active_document()
-            .map_or(0, |doc| doc.headings.len());
+        let heading_count = self.active_document().map_or(0, |doc| doc.headings.len());
 
         let mut header_row = row![
-            icon_chrome_btn(
-                icons::PANEL_LEFT_SVG,
-                16.0,
-                true,
-                Message::ToggleOutline,
-                p,
-            ),
+            icon_chrome_btn(icons::PANEL_LEFT_SVG, 16.0, true, Message::ToggleOutline, p,),
             text("Outline").size(12.5).color(rgba(p.ink)),
             self.view_titlebar_drag_spacer(),
         ]
@@ -6781,13 +6820,15 @@ impl FolioApp {
         stack![backdrop, centered].into()
     }
 
-    fn view_citation_editor_modal<'a>(&'a self, ed: &'a CitationEditorState) -> Element<'a, Message> {
+    fn view_citation_editor_modal<'a>(
+        &'a self,
+        ed: &'a CitationEditorState,
+    ) -> Element<'a, Message> {
         let p = self.theme.palette();
         let kinds = CitationKind::all();
 
-        let field_label = move |label: &'static str| {
-            text(label).size(11.0).color(rgba(p.muted_ink))
-        };
+        let field_label =
+            move |label: &'static str| text(label).size(11.0).color(rgba(p.muted_ink));
 
         let enrich_label = if ed.enriching {
             "Fetching DOI / URL…"
@@ -6835,16 +6876,12 @@ impl FolioApp {
             row![
                 column![
                     field_label("Source type"),
-                    pick_list(
-                        kinds,
-                        Some(ed.entry_type),
-                        Message::EditorEntryTypeSelected,
-                    )
-                    .width(Length::Fill)
-                    .text_size(12.0)
-                    .padding([7, 9])
-                    .style(move |_, status| pick_list_style(status, p))
-                    .menu_style(move |_| pick_list_menu_style(p)),
+                    pick_list(kinds, Some(ed.entry_type), Message::EditorEntryTypeSelected,)
+                        .width(Length::Fill)
+                        .text_size(12.0)
+                        .padding([7, 9])
+                        .style(move |_, status| pick_list_style(status, p))
+                        .menu_style(move |_| pick_list_menu_style(p)),
                 ]
                 .spacing(4)
                 .width(Length::FillPortion(5)),
@@ -7046,11 +7083,9 @@ impl FolioApp {
                 .push(kind_pill)
                 .push(text(eyebrow_right).size(10.5).color(rgba(p.muted_ink)));
 
-            let mut footer = row![
-                text(format!("@{key}")).size(10.5).color(rgba(p.accent)),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center);
+            let mut footer = row![text(format!("@{key}")).size(10.5).color(rgba(p.accent)),]
+                .spacing(6)
+                .align_y(Alignment::Center);
 
             if let Some(r) = record
                 && !r.accessed_at.is_empty()
@@ -7212,9 +7247,7 @@ impl FolioApp {
                 autocomplete_open: ac_open,
                 block_menu_open: self.block_menu.is_some(),
                 block_drag_pending: drag_for_pane.is_some(),
-                block_drag_active: drag_for_pane
-                    .filter(|d| d.moved)
-                    .map(|d| d.from_block),
+                block_drag_active: drag_for_pane.filter(|d| d.moved).map(|d| d.from_block),
                 drop_indicator_y: drag_for_pane.and_then(|d| d.drop_indicator_y),
                 spellcheck_enabled: self.spellcheck_enabled,
                 focused_spell_issue: is_focused
@@ -7292,8 +7325,9 @@ impl FolioApp {
             {
                 // 1. Top-right `Replace image…` hover button for Image blocks.
                 if br.block_type == BlockType::Image {
-                    let (btn_x, btn_y) = if let Some(img) =
-                        visible_images.iter().find(|im| im.block_idx == br.block_idx)
+                    let (btn_x, btn_y) = if let Some(img) = visible_images
+                        .iter()
+                        .find(|im| im.block_idx == br.block_idx)
                     {
                         (
                             (img.x + img.width - 118.0).max(img.x + 6.0),
@@ -7308,10 +7342,8 @@ impl FolioApp {
                     let replace_btn = button(text("Replace image…").size(11.5).color(rgba(p.ink)))
                         .padding([4, 9])
                         .style(move |_, status| {
-                            let hovered = matches!(
-                                status,
-                                button::Status::Hovered | button::Status::Pressed
-                            );
+                            let hovered =
+                                matches!(status, button::Status::Hovered | button::Status::Pressed);
                             button::Style {
                                 background: Some(Background::Color(rgba(if hovered {
                                     p.selection
@@ -7344,10 +7376,8 @@ impl FolioApp {
                     let plus_pill = button(text("+").size(12.0).color(rgba(p.muted_ink)))
                         .padding([0, 7])
                         .style(move |_, status| {
-                            let hovered = matches!(
-                                status,
-                                button::Status::Hovered | button::Status::Pressed
-                            );
+                            let hovered =
+                                matches!(status, button::Status::Hovered | button::Status::Pressed);
                             button::Style {
                                 background: Some(Background::Color(if hovered {
                                     rgba(p.selection)
@@ -7484,9 +7514,13 @@ impl FolioApp {
             let px = menu.x.clamp(min_menu_x, (vp_w - 316.0).max(min_menu_x));
             let py = menu.y.clamp(16.0, (vp_h - 350.0).max(16.0));
             layers = layers.push(
-                pin(opaque(self.view_block_menu(menu, selected_count, uniform_type)))
-                    .x(px)
-                    .y(py),
+                pin(opaque(self.view_block_menu(
+                    menu,
+                    selected_count,
+                    uniform_type,
+                )))
+                .x(px)
+                .y(py),
             );
         }
 
@@ -7577,7 +7611,10 @@ impl FolioApp {
         // Show translucent edge split drop zones over every pane while dragging a tab.
         let can_drop_onto_pane = self.dragging_tab.as_ref().is_some_and(|drag| {
             drag.from_pane != pane_id
-                || self.workspace.tabs_of(drag.from_pane).is_some_and(|t| t.len() > 1)
+                || self
+                    .workspace
+                    .tabs_of(drag.from_pane)
+                    .is_some_and(|t| t.len() > 1)
         });
         if can_drop_onto_pane {
             layers = layers.push(self.view_split_drop_overlay(pane_id));
@@ -7700,11 +7737,11 @@ impl FolioApp {
             let mut r = row![].spacing(4);
             for &bt in pair {
                 let active = uniform_type == Some(bt);
-                let badge = container(
-                    text(bt.short_badge())
-                        .size(10.5)
-                        .color(rgba(if active { p.accent } else { p.muted_ink })),
-                )
+                let badge = container(text(bt.short_badge()).size(10.5).color(rgba(if active {
+                    p.accent
+                } else {
+                    p.muted_ink
+                })))
                 .width(Length::Fixed(28.0))
                 .center_x(Length::Fixed(28.0))
                 .padding([2, 3])
@@ -7723,9 +7760,11 @@ impl FolioApp {
                 let item = button(
                     row![
                         badge,
-                        text(bt.display_name())
-                            .size(12.0)
-                            .color(rgba(if active { p.accent } else { p.ink })),
+                        text(bt.display_name()).size(12.0).color(rgba(if active {
+                            p.accent
+                        } else {
+                            p.ink
+                        })),
                     ]
                     .spacing(7)
                     .align_y(Alignment::Center),
@@ -7838,7 +7877,9 @@ impl FolioApp {
             .style(move |_, status| menu_row_style(status, p))
             .on_press(Message::AddWordToDictionary(hit.word.clone()));
             let ignore_btn = button(
-                text("Ignore in session").size(11.5).color(rgba(p.muted_ink)),
+                text("Ignore in session")
+                    .size(11.5)
+                    .color(rgba(p.muted_ink)),
             )
             .width(Length::Fill)
             .padding([5, 10])
@@ -7910,11 +7951,11 @@ impl FolioApp {
                 DropZone::Center => "center",
                 DropZone::TabSlot(_) => "slot",
             };
-            let box_el = container(
-                text(label)
-                    .size(12.0)
-                    .color(rgba(if hovered { p.paper } else { p.accent })),
-            )
+            let box_el = container(text(label).size(12.0).color(rgba(if hovered {
+                p.paper
+            } else {
+                p.accent
+            })))
             .id(Id::from(format!("drop-zone-{}-{slug}", pane_id.0)))
             .width(w)
             .height(h)
@@ -7940,15 +7981,40 @@ impl FolioApp {
         };
 
         column![
-            make_zone(DropZone::Top, "Split Top", Length::Fill, Length::FillPortion(2)),
+            make_zone(
+                DropZone::Top,
+                "Split Top",
+                Length::Fill,
+                Length::FillPortion(2)
+            ),
             row![
-                make_zone(DropZone::Left, "Split Left", Length::FillPortion(2), Length::Fill),
-                make_zone(DropZone::Center, "Move Tab Here", Length::FillPortion(6), Length::Fill),
-                make_zone(DropZone::Right, "Split Right", Length::FillPortion(2), Length::Fill),
+                make_zone(
+                    DropZone::Left,
+                    "Split Left",
+                    Length::FillPortion(2),
+                    Length::Fill
+                ),
+                make_zone(
+                    DropZone::Center,
+                    "Move Tab Here",
+                    Length::FillPortion(6),
+                    Length::Fill
+                ),
+                make_zone(
+                    DropZone::Right,
+                    "Split Right",
+                    Length::FillPortion(2),
+                    Length::Fill
+                ),
             ]
             .height(Length::FillPortion(6))
             .width(Length::Fill),
-            make_zone(DropZone::Bottom, "Split Bottom", Length::Fill, Length::FillPortion(2)),
+            make_zone(
+                DropZone::Bottom,
+                "Split Bottom",
+                Length::Fill,
+                Length::FillPortion(2)
+            ),
         ]
         .width(Length::Fill)
         .height(Length::Fill)
@@ -8031,7 +8097,8 @@ impl FolioApp {
             );
         } else {
             for (item_idx, spec) in rows {
-                list = list.push(self.view_autocomplete_row(item_idx, item_idx == ac.selected, spec));
+                list =
+                    list.push(self.view_autocomplete_row(item_idx, item_idx == ac.selected, spec));
             }
         }
 
@@ -8063,9 +8130,7 @@ impl FolioApp {
     ) -> Element<'a, Message> {
         let p = self.theme.palette();
         let mut item_col = column![
-            text(truncate(spec.title, 48))
-                .size(12.5)
-                .color(rgba(p.ink)),
+            text(truncate(spec.title, 48)).size(12.5).color(rgba(p.ink)),
             text(format!(
                 "@{} · {} · {}",
                 spec.cite_key,
@@ -8177,32 +8242,24 @@ impl FolioApp {
             .align_y(Alignment::Center);
             if badge_count > 0 {
                 inner = inner.push(
-                    container(
-                        text(format!("{badge_count}"))
-                            .size(9.5)
-                            .color(Color::WHITE),
-                    )
-                    .padding([1, 5])
-                    .style(move |_| container::Style {
-                        background: Some(Background::Color(rgba(p.spell_error))),
-                        border: Border {
-                            radius: 8.0.into(),
-                            ..Border::default()
-                        },
-                        ..container::Style::default()
-                    }),
+                    container(text(format!("{badge_count}")).size(9.5).color(Color::WHITE))
+                        .padding([1, 5])
+                        .style(move |_| container::Style {
+                            background: Some(Background::Color(rgba(p.spell_error))),
+                            border: Border {
+                                radius: 8.0.into(),
+                                ..Border::default()
+                            },
+                            ..container::Style::default()
+                        }),
                 );
             }
             container(
-                button(
-                    container(inner)
-                        .width(Length::Fill)
-                        .center_x(Length::Fill),
-                )
-                .width(Length::Fill)
-                .padding([6, 6])
-                .style(move |_, status| pill_toggle_style(active, status, p))
-                .on_press(Message::SelectRightDrawer(target)),
+                button(container(inner).width(Length::Fill).center_x(Length::Fill))
+                    .width(Length::Fill)
+                    .padding([6, 6])
+                    .style(move |_, status| pill_toggle_style(active, status, p))
+                    .on_press(Message::SelectRightDrawer(target)),
             )
             .id(Id::new(id_str))
             .width(Length::Fill)
@@ -8276,9 +8333,7 @@ impl FolioApp {
             || doc.citation_style != self.citation_style
             || doc.placement != self.placement;
         let scope_header: Element<'_, Message> = row![
-            text("This document")
-                .size(11.0)
-                .color(rgba(p.muted_ink)),
+            text("This document").size(11.0).color(rgba(p.muted_ink)),
             space::horizontal(),
             if is_custom {
                 quiet_btn(
@@ -8353,8 +8408,18 @@ impl FolioApp {
                     text(&entry.formatted_text).size(12.0).color(rgba(p.ink)),
                     row![
                         quiet_btn("Jump", false, Message::JumpToBlock(first_block), p),
-                        quiet_btn("Enrich", false, Message::TriggerEnrich(entry.cite_key.clone()), p),
-                        quiet_btn("Edit", false, Message::OpenCitationEditor(entry.cite_key.clone()), p),
+                        quiet_btn(
+                            "Enrich",
+                            false,
+                            Message::TriggerEnrich(entry.cite_key.clone()),
+                            p
+                        ),
+                        quiet_btn(
+                            "Edit",
+                            false,
+                            Message::OpenCitationEditor(entry.cite_key.clone()),
+                            p
+                        ),
                     ]
                     .spacing(4),
                 ]
@@ -8413,11 +8478,7 @@ impl FolioApp {
             let mut row_col = column![header].spacing(4);
 
             if !hit.folder.is_empty() {
-                row_col = row_col.push(
-                    text(hit.folder)
-                        .size(10.0)
-                        .color(rgba(p.muted_ink)),
-                );
+                row_col = row_col.push(text(hit.folder).size(10.0).color(rgba(p.muted_ink)));
             }
 
             if !hit.used_in_docs.is_empty() {
@@ -8440,8 +8501,18 @@ impl FolioApp {
 
             row_col = row_col.push(
                 row![
-                    quiet_btn("Cite", false, Message::CiteBookmarkKey(hit.cite_key.clone()), p),
-                    quiet_btn("Enrich", false, Message::TriggerEnrich(hit.cite_key.clone()), p),
+                    quiet_btn(
+                        "Cite",
+                        false,
+                        Message::CiteBookmarkKey(hit.cite_key.clone()),
+                        p
+                    ),
+                    quiet_btn(
+                        "Enrich",
+                        false,
+                        Message::TriggerEnrich(hit.cite_key.clone()),
+                        p
+                    ),
                     quiet_btn("Edit", false, Message::OpenCitationEditor(hit.cite_key), p),
                     space::horizontal(),
                     quiet_btn("Forget", false, Message::ForgetUrl(hit.url.clone()), p),
@@ -8572,7 +8643,10 @@ impl FolioApp {
         } else if let Some(idx) = self.focused_spell_issue_idx.filter(|&i| i < total) {
             format!("Issue {} of {total}", idx + 1)
         } else {
-            format!("{total} spelling issue{}", if total == 1 { "" } else { "s" })
+            format!(
+                "{total} spelling issue{}",
+                if total == 1 { "" } else { "s" }
+            )
         };
 
         let header_row = row![
@@ -8585,7 +8659,11 @@ impl FolioApp {
                 })),
             space::horizontal(),
             quiet_btn(
-                if self.spellcheck_enabled { "Pause" } else { "Enable" },
+                if self.spellcheck_enabled {
+                    "Pause"
+                } else {
+                    "Enable"
+                },
                 !self.spellcheck_enabled,
                 Message::ToggleSpellcheck,
                 p,
@@ -8595,8 +8673,18 @@ impl FolioApp {
         .spacing(6);
 
         let nav_row = row![
-            quiet_btn("Prev", false, Message::StepSpellingIssue { forward: false }, p),
-            quiet_btn("Next", false, Message::StepSpellingIssue { forward: true }, p),
+            quiet_btn(
+                "Prev",
+                false,
+                Message::StepSpellingIssue { forward: false },
+                p
+            ),
+            quiet_btn(
+                "Next",
+                false,
+                Message::StepSpellingIssue { forward: true },
+                p
+            ),
             space::horizontal(),
             action_btn("Fix", Message::AutoCorrectFocusedIssue, p),
             quiet_btn("Fix All", false, Message::AutoCorrectAllIssues, p),
@@ -8620,11 +8708,8 @@ impl FolioApp {
 
             let mut sugg_row = row![].spacing(4);
             if suggestions.is_empty() {
-                sugg_row = sugg_row.push(
-                    text("No suggestions")
-                        .size(11.0)
-                        .color(rgba(p.muted_ink)),
-                );
+                sugg_row =
+                    sugg_row.push(text("No suggestions").size(11.0).color(rgba(p.muted_ink)));
             } else {
                 for s in suggestions {
                     let s_label = truncate(&s, 22);
@@ -8707,7 +8792,10 @@ impl FolioApp {
         col.height(Length::Fill).into()
     }
 
-    fn view_kill_ring_picker<'a>(&'a self, picker: &'a KillRingPickerState) -> Element<'a, Message> {
+    fn view_kill_ring_picker<'a>(
+        &'a self,
+        picker: &'a KillRingPickerState,
+    ) -> Element<'a, Message> {
         let p = self.theme.palette();
         let matches = self
             .workspace
@@ -8831,7 +8919,10 @@ impl FolioApp {
                 true,
             )
         } else if let Some(ref drag) = self.dragging_tab {
-            (format!("Drop '{}' on a tab bar or pane edge", drag.title), true)
+            (
+                format!("Drop '{}' on a tab bar or pane edge", drag.title),
+                true,
+            )
         } else {
             (self.status_toast.clone(), false)
         };
@@ -8844,11 +8935,11 @@ impl FolioApp {
         .align_y(Alignment::Center);
 
         if !transient.is_empty() {
-            hud = hud.push(
-                text(transient)
-                    .size(11.5)
-                    .color(rgba(if is_accent { p.accent } else { p.muted_ink })),
-            );
+            hud = hud.push(text(transient).size(11.5).color(rgba(if is_accent {
+                p.accent
+            } else {
+                p.muted_ink
+            })));
         }
 
         container(hud)
@@ -8871,9 +8962,7 @@ fn load_document_from_text(path: Option<&PathBuf>, contents: &str) -> DocumentBu
         .and_then(|p| p.extension())
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("folio"));
-    if is_folio
-        && let Ok(doc) = DocumentBuffer::from_folio_json(contents)
-    {
+    if is_folio && let Ok(doc) = DocumentBuffer::from_folio_json(contents) {
         return doc;
     }
     if contents.trim_start().starts_with('{')
@@ -8990,7 +9079,9 @@ fn ghost_button_style(text_col: [f32; 4]) -> button::Style {
 
 fn menu_row_style(status: button::Status, p: crate::theme::ThemePalette) -> button::Style {
     let bg = match status {
-        button::Status::Hovered | button::Status::Pressed => Some(Background::Color(rgba(p.code_bg))),
+        button::Status::Hovered | button::Status::Pressed => {
+            Some(Background::Color(rgba(p.code_bg)))
+        }
         _ => None,
     };
     button::Style {
@@ -9027,10 +9118,7 @@ fn settings_nav_style(
     }
 }
 
-fn checkbox_style(
-    status: checkbox::Status,
-    p: crate::theme::ThemePalette,
-) -> checkbox::Style {
+fn checkbox_style(status: checkbox::Status, p: crate::theme::ThemePalette) -> checkbox::Style {
     let (is_checked, hovered) = match status {
         checkbox::Status::Active { is_checked } => (is_checked, false),
         checkbox::Status::Hovered { is_checked } => (is_checked, true),
@@ -9065,7 +9153,11 @@ fn radio_style(status: radio::Status, p: crate::theme::ThemePalette) -> radio::S
     };
     radio::Style {
         background: Background::Color(if hovered {
-            rgba(if is_selected { p.selection } else { p.chrome_bg })
+            rgba(if is_selected {
+                p.selection
+            } else {
+                p.chrome_bg
+            })
         } else {
             rgba(p.paper)
         }),
@@ -9096,7 +9188,11 @@ fn pill_toggle_style(
         background: Some(Background::Color(bg)),
         text_color: rgba(if active { p.accent } else { p.ink }),
         border: Border {
-            color: if active { rgba(p.accent) } else { Color::TRANSPARENT },
+            color: if active {
+                rgba(p.accent)
+            } else {
+                Color::TRANSPARENT
+            },
             width: if active { 1.0 } else { 0.0 },
             radius: 6.0.into(),
         },
@@ -9134,10 +9230,7 @@ fn action_btn<'a>(
         .into()
 }
 
-fn pick_list_style(
-    status: pick_list::Status,
-    p: crate::theme::ThemePalette,
-) -> pick_list::Style {
+fn pick_list_style(status: pick_list::Status, p: crate::theme::ThemePalette) -> pick_list::Style {
     let border_col = match status {
         pick_list::Status::Hovered | pick_list::Status::Opened { .. } => rgba(p.accent),
         _ => rgba(p.border),

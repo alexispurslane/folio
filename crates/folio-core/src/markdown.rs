@@ -201,7 +201,11 @@ impl DisplayProjection {
         let mut prev_raw = 0usize;
         for d in 0..=disp_len {
             let r = self.display_to_raw(d);
-            assert!(r <= self.raw_len, "display_to_raw({d}) = {r} > {}", self.raw_len);
+            assert!(
+                r <= self.raw_len,
+                "display_to_raw({d}) = {r} > {}",
+                self.raw_len
+            );
             assert!(r >= prev_raw, "display_to_raw not monotonic at {d}");
             prev_raw = r;
         }
@@ -423,8 +427,8 @@ where
             });
         }
 
-        let cursor_inside = cursor_in_block
-            .is_some_and(|c| span.raw_range.start <= c && c <= span.raw_range.end);
+        let cursor_inside =
+            cursor_in_block.is_some_and(|c| span.raw_range.start <= c && c <= span.raw_range.end);
 
         let semantic_style = style_for_inline(&span.kind, base_style);
         let marker_style = RunStyle {
@@ -439,9 +443,30 @@ where
             let content_r = span.content_range.clone();
             let suffix_r = span.content_range.end..span.raw_range.end;
 
-            push_verbatim(block_text, prefix_r, marker_style, &mut display_text, &mut runs, &mut segments);
-            push_verbatim(block_text, content_r, semantic_style, &mut display_text, &mut runs, &mut segments);
-            push_verbatim(block_text, suffix_r, marker_style, &mut display_text, &mut runs, &mut segments);
+            push_verbatim(
+                block_text,
+                prefix_r,
+                marker_style,
+                &mut display_text,
+                &mut runs,
+                &mut segments,
+            );
+            push_verbatim(
+                block_text,
+                content_r,
+                semantic_style,
+                &mut display_text,
+                &mut runs,
+                &mut segments,
+            );
+            push_verbatim(
+                block_text,
+                suffix_r,
+                marker_style,
+                &mut display_text,
+                &mut runs,
+                &mut segments,
+            );
             let d_span_end = display_text.len();
             if let InlineKind::Citation { items } = &span.kind {
                 citations.push(ProjectedCitationSpan {
@@ -459,7 +484,8 @@ where
                 | InlineKind::Link { .. } => {
                     let cur_d = display_text.len();
                     if span.raw_range.start < span.content_range.start {
-                        segments.push((span.raw_range.start..span.content_range.start, cur_d..cur_d));
+                        segments
+                            .push((span.raw_range.start..span.content_range.start, cur_d..cur_d));
                     }
                     push_verbatim(
                         block_text,
@@ -471,7 +497,8 @@ where
                     );
                     let after_d = display_text.len();
                     if span.content_range.end < span.raw_range.end {
-                        segments.push((span.content_range.end..span.raw_range.end, after_d..after_d));
+                        segments
+                            .push((span.content_range.end..span.raw_range.end, after_d..after_d));
                     }
                 }
                 InlineKind::Citation { items } => {
@@ -615,9 +642,7 @@ where
             };
             project_block(&text, &parsed, cursor_in_block, resolve_citation)
         }
-        BlockData::BulletItem { .. }
-        | BlockData::NumberedItem { .. }
-        | BlockData::Quote { .. } => {
+        BlockData::BulletItem { .. } | BlockData::NumberedItem { .. } | BlockData::Quote { .. } => {
             let text = data.editable_text();
             let parsed = ParsedBlock {
                 kind: BlockKind::Paragraph,
@@ -852,11 +877,8 @@ pub fn reconcile_bibliography(
             return false;
         }
         let first = existing[0];
-        let has_heading =
-            first > 0 && is_standard_bib_heading_block(&doc.block(first - 1).data);
-        let is_contiguous = existing
-            .windows(2)
-            .all(|w| w[1] == w[0] + 1);
+        let has_heading = first > 0 && is_standard_bib_heading_block(&doc.block(first - 1).data);
+        let is_contiguous = existing.windows(2).all(|w| w[1] == w[0] + 1);
         if is_contiguous {
             let start = if has_heading { first - 1 } else { first };
             let count = existing.len() + usize::from(has_heading);
@@ -865,7 +887,8 @@ pub fn reconcile_bibliography(
             for &idx in existing.iter().rev() {
                 doc.replace_blocks_without_undo(idx, 1, &[]);
             }
-            if has_heading && first - 1 < doc.block_count()
+            if has_heading
+                && first - 1 < doc.block_count()
                 && is_standard_bib_heading_block(&doc.block(first - 1).data)
             {
                 doc.replace_blocks_without_undo(first - 1, 1, &[]);
@@ -875,9 +898,8 @@ pub fn reconcile_bibliography(
     }
 
     let first = existing.first().copied();
-    let has_heading = first.is_some_and(|f| {
-        f > 0 && is_standard_bib_heading_block(&doc.block(f - 1).data)
-    });
+    let has_heading =
+        first.is_some_and(|f| f > 0 && is_standard_bib_heading_block(&doc.block(f - 1).data));
     let is_contiguous = !existing.is_empty() && existing.windows(2).all(|w| w[1] == w[0] + 1);
 
     // Fast path: check whether existing heading + entry blocks already match 1:1.
@@ -1302,7 +1324,11 @@ pub fn parse_inlines(text: &str, start_offset: usize) -> Vec<InlineSpan> {
             }
             b'*' | b'_' => {
                 let delim = bytes[i];
-                let run_len = bytes[i..].iter().take_while(|&&b| b == delim).count().min(3);
+                let run_len = bytes[i..]
+                    .iter()
+                    .take_while(|&&b| b == delim)
+                    .count()
+                    .min(3);
                 let marker = std::str::from_utf8(&bytes[i..i + run_len]).unwrap_or("");
                 let content_start = i + run_len;
                 if content_start < len
@@ -1371,7 +1397,10 @@ fn find_closing_dollar(bytes: &[u8], start: usize) -> Option<usize> {
     None
 }
 
-fn parse_bracket_paren(text: &str, open_bracket: usize) -> Option<(Range<usize>, Range<usize>, usize)> {
+fn parse_bracket_paren(
+    text: &str,
+    open_bracket: usize,
+) -> Option<(Range<usize>, Range<usize>, usize)> {
     let close_bracket = open_bracket + 1 + text[open_bracket + 1..].find(']')?;
     if text.as_bytes().get(close_bracket + 1) != Some(&b'(') {
         return None;

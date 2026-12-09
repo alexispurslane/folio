@@ -242,7 +242,8 @@ fn seeded_invariant_soak_over_document_emacs_undo_kill_ring_and_workspace_tabs()
     let mut rng = Rng(seed);
 
     // Part A: 1,500 chaotic editing, Emacs kill-ring, UTF-8/kaomoji, and branching lossless undo ops.
-    let mut doc = DocumentBuffer::from_markdown("# Soak Seed\n\nAlpha beta gamma.\n\nDelta epsilon.");
+    let mut doc =
+        DocumentBuffer::from_markdown("# Soak Seed\n\nAlpha beta gamma.\n\nDelta epsilon.");
     let mut session = EditorSession::new();
     let snippets = [
         "hello ",
@@ -394,7 +395,11 @@ fn verifies_200k_word_open_edit_resize_and_50k_bookmark_search_budgets() {
     let t_open = Instant::now();
     let mut doc = DocumentBuffer::from_markdown(&text);
     let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
-    assert!(doc.total_words() >= 200_000, "got {} words", doc.total_words());
+    assert!(
+        doc.total_words() >= 200_000,
+        "got {} words",
+        doc.total_words()
+    );
 
     let fonts = FontLibrary::load_default();
     let math = fonts
@@ -577,7 +582,10 @@ fn verifies_200k_word_open_edit_resize_and_50k_bookmark_search_budgets() {
     );
 
     if !cfg!(debug_assertions) {
-        assert!(open_ms < 16.0, "release open took {open_ms:.2}ms (budget < 16ms)");
+        assert!(
+            open_ms < 16.0,
+            "release open took {open_ms:.2}ms (budget < 16ms)"
+        );
         assert!(
             avg_keystroke_frame_ms < 2.0,
             "release keystroke+frame took {avg_keystroke_frame_ms:.2}ms (budget < 2ms)"

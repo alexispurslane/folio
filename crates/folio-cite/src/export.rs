@@ -36,10 +36,7 @@ pub fn export_bibtex(citations: &[BookmarkCitation]) -> String {
                 CitationKind::ConferencePaper | CitationKind::BookChapter => "booktitle",
                 _ => "journal",
             };
-            out.push_str(&format!(
-                "  {field} = {{{}}},\n",
-                escape_bibtex(container)
-            ));
+            out.push_str(&format!("  {field} = {{{}}},\n", escape_bibtex(container)));
         }
         if let Some(ref date) = cite.date {
             out.push_str(&format!("  date = {{{}}},\n", escape_bibtex(date)));
@@ -75,7 +72,10 @@ pub fn export_csl_json(citations: &[BookmarkCitation]) -> String {
         .iter()
         .map(|cite| {
             let mut obj = serde_json::Map::new();
-            obj.insert("id".into(), serde_json::Value::String(cite.cite_key.clone()));
+            obj.insert(
+                "id".into(),
+                serde_json::Value::String(cite.cite_key.clone()),
+            );
             let effective = if cite.entry_type == CitationKind::Webpage && cite.doi.is_some() {
                 CitationKind::JournalArticle
             } else {
@@ -91,7 +91,10 @@ pub fn export_csl_json(citations: &[BookmarkCitation]) -> String {
                 CitationKind::Webpage => "webpage",
             };
             obj.insert("type".into(), serde_json::Value::String(csl_type.into()));
-            obj.insert("title".into(), serde_json::Value::String(cite.title.clone()));
+            obj.insert(
+                "title".into(),
+                serde_json::Value::String(cite.title.clone()),
+            );
             obj.insert("URL".into(), serde_json::Value::String(cite.url.clone()));
             if let Some(ref container) = cite.container_title {
                 obj.insert("container-title".into(), container.clone().into());
@@ -157,9 +160,9 @@ pub fn export_hayagriva_yaml(citations: &[BookmarkCitation]) -> String {
             cite.entry_type
         };
         let kind = match effective {
-            CitationKind::JournalArticle | CitationKind::ConferencePaper | CitationKind::Preprint => {
-                "Article"
-            }
+            CitationKind::JournalArticle
+            | CitationKind::ConferencePaper
+            | CitationKind::Preprint => "Article",
             CitationKind::Book => "Book",
             CitationKind::BookChapter => "Chapter",
             CitationKind::Report => "Report",
@@ -169,7 +172,10 @@ pub fn export_hayagriva_yaml(citations: &[BookmarkCitation]) -> String {
         out.push_str(&format!("  type: {kind}\n"));
         out.push_str(&format!("  title: \"{}\"\n", escape_yaml(&cite.title)));
         if cite.authors.len() == 1 {
-            out.push_str(&format!("  author: \"{}\"\n", escape_yaml(&cite.authors[0])));
+            out.push_str(&format!(
+                "  author: \"{}\"\n",
+                escape_yaml(&cite.authors[0])
+            ));
         } else if cite.authors.len() > 1 {
             out.push_str("  author:\n");
             for a in &cite.authors {
@@ -204,9 +210,16 @@ pub fn export_hayagriva_yaml(citations: &[BookmarkCitation]) -> String {
         } else if let Some(ref pub_name) = cite.publisher {
             out.push_str(&format!("  publisher: \"{}\"\n", escape_yaml(pub_name)));
         }
-        out.push_str(&format!("  url:\n    value: \"{}\"\n    date: {}\n", escape_yaml(&cite.url), cite.accessed_at));
+        out.push_str(&format!(
+            "  url:\n    value: \"{}\"\n    date: {}\n",
+            escape_yaml(&cite.url),
+            cite.accessed_at
+        ));
         if let Some(ref doi) = cite.doi {
-            out.push_str(&format!("  serial-number:\n    doi: \"{}\"\n", escape_yaml(doi)));
+            out.push_str(&format!(
+                "  serial-number:\n    doi: \"{}\"\n",
+                escape_yaml(doi)
+            ));
         }
         out.push('\n');
     }
@@ -216,11 +229,9 @@ pub fn export_hayagriva_yaml(citations: &[BookmarkCitation]) -> String {
 /// Exports the full document as publication-ready Markdown where every inline Pandoc citation
 /// (`[@cite_key]`) is replaced by its chosen style's rendered citation (for example
 /// `(Bringhurst 2004)` or Markdown footnotes `[^1]`), followed by the formatted bibliography.
-pub fn export_markdown(
-    doc: &DocumentBuffer,
-    formatted: &FormattedDocumentCitations,
-) -> String {
-    let mut blocks_out: Vec<String> = Vec::with_capacity(doc.block_count() + formatted.entries.len());
+pub fn export_markdown(doc: &DocumentBuffer, formatted: &FormattedDocumentCitations) -> String {
+    let mut blocks_out: Vec<String> =
+        Vec::with_capacity(doc.block_count() + formatted.entries.len());
     let mut occ_idx = 0usize;
     let mut numbered_ordinal = 0usize;
 
@@ -431,7 +442,10 @@ pub fn export_html(
             escape_html(heading)
         ));
         for entry in &formatted.entries {
-            body.push_str(&format!("<li>{}</li>\n", escape_html(&entry.formatted_text)));
+            body.push_str(&format!(
+                "<li>{}</li>\n",
+                escape_html(&entry.formatted_text)
+            ));
         }
         body.push_str("</ol></section>\n");
     }

@@ -99,8 +99,14 @@ fn emits_wgsl_wavy_quads_for_misspelled_words_and_suppresses_word_under_caret() 
         .iter()
         .filter(|q| q.pos_size[1] < 90.0)
         .count();
-    assert_eq!(block0_wavy_count, 0, "word under active caret must suppress squiggle");
-    assert!(!wavy_while_typing.is_empty(), "inactive misspelled block must emit kind=3 wavy quads");
+    assert_eq!(
+        block0_wavy_count, 0,
+        "word under active caret must suppress squiggle"
+    );
+    assert!(
+        !wavy_while_typing.is_empty(),
+        "inactive misspelled block must emit kind=3 wavy quads"
+    );
 
     // Move caret away from "philosohy" -> block 0 now emits its wavy underline quad!
     session.cursor = DocPos::new(0, 0);
@@ -119,7 +125,10 @@ fn emits_wgsl_wavy_quads_for_misspelled_words_and_suppresses_word_under_caret() 
         .iter()
         .filter(|q| q.kind == 3 && q.pos_size[1] < 90.0)
         .count();
-    assert_eq!(block0_wavy_after, 1, "leaving misspelled word must reveal wavy underline");
+    assert_eq!(
+        block0_wavy_after, 1,
+        "leaving misspelled word must reveal wavy underline"
+    );
 }
 
 #[test]
@@ -225,7 +234,10 @@ fn spelling_minimap_lays_out_word_pills_and_hit_tests_red_error_pills_and_blocks
         Some(MinimapHit::Block(2))
     );
 
-    assert_eq!(focused_issue_minimap_y(&minimap, &issues, 1, 320.0), Some(p1.y));
+    assert_eq!(
+        focused_issue_minimap_y(&minimap, &issues, 1, 320.0),
+        Some(p1.y)
+    );
     assert_eq!(focused_issue_minimap_y(&minimap, &issues, 99, 320.0), None);
 
     // Empty minimap and out-of-bounds clicks return None safely.
@@ -233,5 +245,8 @@ fn spelling_minimap_lays_out_word_pills_and_hit_tests_red_error_pills_and_blocks
     assert!(empty_layout.blocks.is_empty());
     assert!(empty_layout.total_height >= 96.0);
     assert_eq!(hit_test_minimap(&empty_layout, 10.0, 10.0), None);
-    assert_eq!(hit_test_minimap(&layout, 10.0, layout.total_height + 200.0), None);
+    assert_eq!(
+        hit_test_minimap(&layout, 10.0, layout.total_height + 200.0),
+        None
+    );
 }

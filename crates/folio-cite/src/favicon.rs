@@ -75,9 +75,9 @@ pub fn read_firefox_favicons_wal_safe(
          JOIN moz_icons i ON i.id = m.icon_id
          WHERE i.data IS NOT NULL AND length(i.data) > 0 AND length(i.data) <= 524288
          ORDER BY ABS(COALESCE(i.width, 32) - 32) ASC",
-    ) && let Ok(rows) =
-        stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)))
-    {
+    ) && let Ok(rows) = stmt.query_map([], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+    }) {
         for (page_url, blob) in rows.flatten() {
             let dom = normalize_domain(&page_url);
             if dom.is_empty() || by_domain.contains_key(&dom) {
@@ -95,9 +95,9 @@ pub fn read_firefox_favicons_wal_safe(
          FROM moz_icons
          WHERE data IS NOT NULL AND length(data) > 0 AND length(data) <= 524288
          ORDER BY ABS(COALESCE(width, 32) - 32) ASC",
-    ) && let Ok(rows) =
-        stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)))
-    {
+    ) && let Ok(rows) = stmt.query_map([], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+    }) {
         for (icon_url, blob) in rows.flatten() {
             let dom = normalize_domain(&icon_url);
             if dom.is_empty() || by_domain.contains_key(&dom) {

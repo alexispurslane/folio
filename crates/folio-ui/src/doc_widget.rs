@@ -209,7 +209,8 @@ impl LiveTabModel {
         let Ok(doc) = self.doc.lock() else {
             return 0;
         };
-        let max_scroll = (doc.total_height() - f64::from(self.last_viewport_height) + 96.0).max(0.0);
+        let max_scroll =
+            (doc.total_height() - f64::from(self.last_viewport_height) + 96.0).max(0.0);
         if max_scroll > 24.0 {
             ((self.scroll_y / max_scroll).clamp(0.0, 1.0) * 100.0).round() as u8
         } else {
@@ -219,7 +220,8 @@ impl LiveTabModel {
                 if len == 0 {
                     0
                 } else {
-                    ((self.session.cursor.offset.min(len) as f64 / len as f64) * 100.0).round() as u8
+                    ((self.session.cursor.offset.min(len) as f64 / len as f64) * 100.0).round()
+                        as u8
                 }
             } else {
                 let frac = self.session.cursor.block as f64 / (n - 1) as f64;
@@ -417,11 +419,14 @@ where
                     height: r.height.max(16.0),
                 },
                 purpose: input_method::Purpose::Normal,
-                preedit: tab.ime_preedit.as_ref().map(|content| input_method::Preedit {
-                    content: content.clone(),
-                    selection: None,
-                    text_size: Some(iced::Pixels(self.typo.font_size_px)),
-                }),
+                preedit: tab
+                    .ime_preedit
+                    .as_ref()
+                    .map(|content| input_method::Preedit {
+                        content: content.clone(),
+                        selection: None,
+                        text_size: Some(iced::Pixels(self.typo.font_size_px)),
+                    }),
             });
         }
 
@@ -446,46 +451,46 @@ where
                     mouse::ScrollDelta::Lines { y, .. } => -f64::from(y) * 54.0,
                     mouse::ScrollDelta::Pixels { y, .. } => -f64::from(y),
                 };
-                let (hovered_after, cit_hovered_after, needs_viewport_sync) =
-                    if let Ok(mut tab) = self.tab.lock() {
-                        let doc_arc = Arc::clone(&tab.doc);
-                        let mut sync_images = false;
-                        if let Ok(doc) = doc_arc.lock() {
-                            let old_scroll = tab.scroll_y;
-                            let max_scroll =
-                                (doc.total_height() - f64::from(bounds.height) + 200.0).max(0.0);
-                            tab.scroll_y = (tab.scroll_y + dy).clamp(0.0, max_scroll);
-                            let applied_dy = (tab.scroll_y - old_scroll) as f32;
-                            if applied_dy.abs() > 0.01 {
-                                for img in &mut tab.visible_images {
-                                    img.y -= applied_dy;
-                                }
-                                for br in &mut tab.visible_blocks {
-                                    br.y -= applied_dy;
-                                    br.grip_y -= applied_dy;
-                                }
-                                for cit in &mut tab.visible_citations {
-                                    cit.y -= applied_dy;
-                                }
-                                let doc_top = (tab.scroll_y - 48.0).max(0.0);
-                                let vis =
-                                    doc.visible_blocks(doc_top, f64::from(bounds.height) + 180.0);
-                                let has_vis_image = vis.into_iter().any(|idx| {
-                                    matches!(doc.block(idx).data, BlockData::Image { .. })
-                                });
-                                sync_images = !tab.visible_images.is_empty() || has_vis_image;
+                let (hovered_after, cit_hovered_after, needs_viewport_sync) = if let Ok(mut tab) =
+                    self.tab.lock()
+                {
+                    let doc_arc = Arc::clone(&tab.doc);
+                    let mut sync_images = false;
+                    if let Ok(doc) = doc_arc.lock() {
+                        let old_scroll = tab.scroll_y;
+                        let max_scroll =
+                            (doc.total_height() - f64::from(bounds.height) + 200.0).max(0.0);
+                        tab.scroll_y = (tab.scroll_y + dy).clamp(0.0, max_scroll);
+                        let applied_dy = (tab.scroll_y - old_scroll) as f32;
+                        if applied_dy.abs() > 0.01 {
+                            for img in &mut tab.visible_images {
+                                img.y -= applied_dy;
                             }
-                            shell.request_redraw();
-                            shell.capture_event();
+                            for br in &mut tab.visible_blocks {
+                                br.y -= applied_dy;
+                                br.grip_y -= applied_dy;
+                            }
+                            for cit in &mut tab.visible_citations {
+                                cit.y -= applied_dy;
+                            }
+                            let doc_top = (tab.scroll_y - 48.0).max(0.0);
+                            let vis = doc.visible_blocks(doc_top, f64::from(bounds.height) + 180.0);
+                            let has_vis_image = vis
+                                .into_iter()
+                                .any(|idx| matches!(doc.block(idx).data, BlockData::Image { .. }));
+                            sync_images = !tab.visible_images.is_empty() || has_vis_image;
                         }
-                        (
-                            tab.hovered_block.take(),
-                            tab.hovered_citation.take(),
-                            sync_images,
-                        )
-                    } else {
-                        (None, None, false)
-                    };
+                        shell.request_redraw();
+                        shell.capture_event();
+                    }
+                    (
+                        tab.hovered_block.take(),
+                        tab.hovered_citation.take(),
+                        sync_images,
+                    )
+                } else {
+                    (None, None, false)
+                };
                 if hovered_after.is_some() {
                     shell.publish((self.on_signal)(DocumentSignal::HoverChanged {
                         pane_id: self.pane_id,
@@ -564,17 +569,13 @@ where
 
                         let found = sticky_current.or_else(|| {
                             let last_idx = tab.visible_blocks.len().saturating_sub(1);
-                            tab.visible_blocks
-                                .iter()
-                                .enumerate()
-                                .find_map(|(i, &br)| {
-                                    let extra_bot = if i == last_idx { 16.0 } else { 0.0 };
-                                    let in_x = pos.x >= (br.x - 52.0).max(0.0)
-                                        && pos.x <= br.x + br.width + 20.0;
-                                    let in_y =
-                                        pos.y >= br.y && pos.y < br.y + br.height + extra_bot;
-                                    (in_x && in_y).then_some(br)
-                                })
+                            tab.visible_blocks.iter().enumerate().find_map(|(i, &br)| {
+                                let extra_bot = if i == last_idx { 16.0 } else { 0.0 };
+                                let in_x = pos.x >= (br.x - 52.0).max(0.0)
+                                    && pos.x <= br.x + br.width + 20.0;
+                                let in_y = pos.y >= br.y && pos.y < br.y + br.height + extra_bot;
+                                (in_x && in_y).then_some(br)
+                            })
                         });
                         let new_idx = found.map(|b| b.block_idx);
                         if new_idx != tab.hovered_block {
@@ -897,8 +898,8 @@ where
             (**img_dims_guard).clone()
         };
 
-        let scale_factor = f32::from_bits(self.services.observed_scale.load(Ordering::Relaxed))
-            .clamp(0.5, 4.0);
+        let scale_factor =
+            f32::from_bits(self.services.observed_scale.load(Ordering::Relaxed)).clamp(0.5, 4.0);
         let params = DocumentFrameParams {
             viewport_width: bounds.width.max(1.0),
             viewport_height: bounds.height.max(1.0),
@@ -1253,7 +1254,12 @@ impl<Message> DocumentWidget<Message> {
         }
     }
 
-    fn handle_right_press(&self, local_x: f32, local_y: f32, viewport_width: f32) -> (bool, DocPos) {
+    fn handle_right_press(
+        &self,
+        local_x: f32,
+        local_y: f32,
+        viewport_width: f32,
+    ) -> (bool, DocPos) {
         let Ok(mut tab) = self.tab.lock() else {
             return (false, DocPos::new(0, 0));
         };
@@ -1417,7 +1423,10 @@ impl<Message> DocumentWidget<Message> {
             return;
         };
         let cur = doc.clamp_pos(tab.session.cursor);
-        if matches!(doc.block(cur.block).data, BlockData::BibliographyEntry { .. }) {
+        if matches!(
+            doc.block(cur.block).data,
+            BlockData::BibliographyEntry { .. }
+        ) {
             return;
         }
         tab.session.insert_text(&mut doc, text);
@@ -1625,7 +1634,10 @@ impl<Message> DocumentWidget<Message> {
             match outcome {
                 KeyOutcome::InsertText(ref s) => {
                     let cur = doc.clamp_pos(tab.session.cursor);
-                    if matches!(doc.block(cur.block).data, BlockData::BibliographyEntry { .. }) {
+                    if matches!(
+                        doc.block(cur.block).data,
+                        BlockData::BibliographyEntry { .. }
+                    ) {
                         // Derived bibliography entries are read-only; edits happen in prose citations.
                     } else if matches!(doc.block(cur.block).data, BlockData::Image { .. }) {
                         // Typing while an Image block is focused creates a Text block right below
@@ -1656,7 +1668,10 @@ impl<Message> DocumentWidget<Message> {
                 }
                 KeyOutcome::Command(EditorCommand::Yank) => {
                     let cur = doc.clamp_pos(tab.session.cursor);
-                    if !matches!(doc.block(cur.block).data, BlockData::BibliographyEntry { .. }) {
+                    if !matches!(
+                        doc.block(cur.block).data,
+                        BlockData::BibliographyEntry { .. }
+                    ) {
                         // Sync external OS clipboard changes into the top of the kill ring (Emacs
                         // `interprogram-paste-function` semantics) before yanking. When pasting a
                         // single-line link into active `[@` citation autocomplete, strip trailing
@@ -1665,7 +1680,8 @@ impl<Message> DocumentWidget<Message> {
                             clipboard.read(iced::advanced::clipboard::Kind::Standard)
                             && !raw_clip.is_empty()
                         {
-                            let clip = if self.autocomplete_open && !raw_clip.trim().contains('\n') {
+                            let clip = if self.autocomplete_open && !raw_clip.trim().contains('\n')
+                            {
                                 raw_clip.trim().to_owned()
                             } else {
                                 raw_clip
@@ -1692,8 +1708,7 @@ impl<Message> DocumentWidget<Message> {
                         match tab.session.execute(&mut doc, cmd) {
                             CommandEffect::Handled => {}
                             CommandEffect::CopiedToClipboard(copied) => {
-                                clipboard
-                                    .write(iced::advanced::clipboard::Kind::Standard, copied);
+                                clipboard.write(iced::advanced::clipboard::Kind::Standard, copied);
                             }
                             CommandEffect::AppAction(action) => {
                                 app_cmd = Some(action);
@@ -1719,9 +1734,8 @@ impl<Message> DocumentWidget<Message> {
             let c = doc.clamp_pos(tab.session.cursor);
             !doc.block(c.block).citations.is_empty()
         };
-        let citation_touched = cur_citations != prev_citations
-            || prev_block_had_citations
-            || cur_block_has_citations;
+        let citation_touched =
+            cur_citations != prev_citations || prev_block_had_citations || cur_block_has_citations;
         let trigger = check_trigger(&doc, tab.session.cursor);
         tab.active_word_ghost = self.services.predict_active_ghost(
             &doc,

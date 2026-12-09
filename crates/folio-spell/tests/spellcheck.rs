@@ -1,8 +1,8 @@
 use folio_core::{BlockData, DocumentBuffer};
 use folio_spell::{
-    CheckContext, DocNgramModel, GhostKind, PROPER_NOUN_ONLY, PersonalDictionary,
-    SharedSpellCache, SpellDictionary, SpellJob, SpellWorker, check_block_spelling,
-    predict_word_ghost, tokenize_prose_block, word_ending_at,
+    CheckContext, DocNgramModel, GhostKind, PROPER_NOUN_ONLY, PersonalDictionary, SharedSpellCache,
+    SpellDictionary, SpellJob, SpellWorker, check_block_spelling, predict_word_ghost,
+    tokenize_prose_block, word_ending_at,
 };
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -118,7 +118,9 @@ fn suggestions_rank_common_transpositions_splits_and_technical_terms_accurately(
         Some("the")
     );
     assert_eq!(
-        dict.suggest("recieve", 5, &empty).first().map(String::as_str),
+        dict.suggest("recieve", 5, &empty)
+            .first()
+            .map(String::as_str),
         Some("receive")
     );
 
@@ -146,9 +148,7 @@ fn suggestions_rank_common_transpositions_splits_and_technical_terms_accurately(
 
     // Split-word suggestion for missing space between common words.
     assert!(
-        dict.suggest("alot", 5, &empty)
-            .iter()
-            .any(|s| s == "a lot"),
+        dict.suggest("alot", 5, &empty).iter().any(|s| s == "a lot"),
         "expected 'a lot' suggestion for 'alot'"
     );
 }
@@ -179,7 +179,10 @@ fn tokenizer_skips_code_math_citations_urls_dois_acronyms_roman_numerals_and_non
     let (spans, minimap) = check_block_spelling(&para, &dict, &empty);
     assert_eq!(spans.len(), 1);
     assert_eq!(spans[0].word, "philosohy");
-    assert_eq!(&para.editable_text()[spans[0].raw_range.clone()], "philosohy");
+    assert_eq!(
+        &para.editable_text()[spans[0].raw_range.clone()],
+        "philosohy"
+    );
     assert_eq!(minimap.iter().filter(|w| w.is_error).count(), 1);
 
     // Non-prose blocks produce zero spelling errors.
@@ -281,9 +284,7 @@ fn spell_worker_populates_cache_minimap_and_ngrams_viewport_first_off_ui_thread(
         std::thread::sleep(Duration::from_millis(5));
     }
 
-    let spans5 = cache
-        .block_spans(gen5, 1)
-        .expect("block 5 must be cached");
+    let spans5 = cache.block_spans(gen5, 1).expect("block 5 must be cached");
     assert_eq!(spans5.len(), 1);
     assert_eq!(spans5[0].word, "philosohy");
 
@@ -299,7 +300,11 @@ fn spell_worker_populates_cache_minimap_and_ngrams_viewport_first_off_ui_thread(
     assert!(minimap.blocks[5].words.iter().any(|w| w.is_error));
 
     let ngrams = cache.ngrams();
-    assert!(ngrams.bigram_followers("transcendental").contains(&"deduction"));
+    assert!(
+        ngrams
+            .bigram_followers("transcendental")
+            .contains(&"deduction")
+    );
 }
 
 #[test]
@@ -309,25 +314,102 @@ fn compiled_wiktionary_scowl_fst_hits_obscure_philosophy_rejects_typos_and_stays
         return;
     };
     let empty = CheckContext::empty();
-    assert!(dict.len() > 800_000, "expected >800k words, got {}", dict.len());
+    assert!(
+        dict.len() > 800_000,
+        "expected >800k words, got {}",
+        dict.len()
+    );
 
     let phil_words = [
-        "haecceity", "quiddity", "apophatic", "kataphatic", "cataphatic",
-        "hylomorphism", "mereology", "mereological", "epiphenomenalism", "supervenience",
-        "sublation", "aufhebung", "dasein", "noumenal", "noumenon", "phenomenal",
-        "phronesis", "eudaimonia", "aporia", "praxis", "episteme", "anamnesis",
-        "akrasia", "ataraxia", "noema", "noesis", "epoche", "epoché",
-        "deontic", "paraconsistent", "panpsychism", "eliminativism", "fideism",
-        "occasionalism", "compatibilism", "incompatibilism", "nomological", "indexical",
-        "extensionality", "intensionality", "soteriology", "theodicy", "eschatology",
-        "hermeneutics", "teleological", "solipsism", "immanence", "transcendence",
-        "deterritorialization", "rhizomatic", "différance", "differance", "pharmakon",
-        "jouissance", "sinthome", "lebenswelt", "zuhandenheit", "vorhandenheit",
-        "mitsein", "paralogism", "antinomy", "syllogism", "enthymeme", "elenchus",
-        "henology", "monadology", "perspectivism", "foundationalism", "coherentism",
-        "reliabilism", "internalism", "externalism", "qualia", "quale", "intentionality",
-        "alterity", "ipseity", "aseity", "conatus", "telos", "techne", "poiesis",
-        "oikos", "polis", "nomos", "physis", "logos", "mythos", "kairos",
+        "haecceity",
+        "quiddity",
+        "apophatic",
+        "kataphatic",
+        "cataphatic",
+        "hylomorphism",
+        "mereology",
+        "mereological",
+        "epiphenomenalism",
+        "supervenience",
+        "sublation",
+        "aufhebung",
+        "dasein",
+        "noumenal",
+        "noumenon",
+        "phenomenal",
+        "phronesis",
+        "eudaimonia",
+        "aporia",
+        "praxis",
+        "episteme",
+        "anamnesis",
+        "akrasia",
+        "ataraxia",
+        "noema",
+        "noesis",
+        "epoche",
+        "epoché",
+        "deontic",
+        "paraconsistent",
+        "panpsychism",
+        "eliminativism",
+        "fideism",
+        "occasionalism",
+        "compatibilism",
+        "incompatibilism",
+        "nomological",
+        "indexical",
+        "extensionality",
+        "intensionality",
+        "soteriology",
+        "theodicy",
+        "eschatology",
+        "hermeneutics",
+        "teleological",
+        "solipsism",
+        "immanence",
+        "transcendence",
+        "deterritorialization",
+        "rhizomatic",
+        "différance",
+        "differance",
+        "pharmakon",
+        "jouissance",
+        "sinthome",
+        "lebenswelt",
+        "zuhandenheit",
+        "vorhandenheit",
+        "mitsein",
+        "paralogism",
+        "antinomy",
+        "syllogism",
+        "enthymeme",
+        "elenchus",
+        "henology",
+        "monadology",
+        "perspectivism",
+        "foundationalism",
+        "coherentism",
+        "reliabilism",
+        "internalism",
+        "externalism",
+        "qualia",
+        "quale",
+        "intentionality",
+        "alterity",
+        "ipseity",
+        "aseity",
+        "conatus",
+        "telos",
+        "techne",
+        "poiesis",
+        "oikos",
+        "polis",
+        "nomos",
+        "physis",
+        "logos",
+        "mythos",
+        "kairos",
     ];
     let phil_missing: Vec<&str> = phil_words
         .iter()
@@ -341,18 +423,67 @@ fn compiled_wiktionary_scowl_fst_hits_obscure_philosophy_rejects_typos_and_stays
 
     // 61 UNCURATED obscure academic/theological/mathematical/rhetorical terms from Wiktionary/SCOWL.
     let uncurated_obscure = [
-        "synderesis", "synechism", "tychism", "agapism", "panentheism", "henotheism",
-        "monolatry", "docetism", "Pelagianism", "Semi-Pelagianism", "Jansenism", "Molinism",
-        "Socinianism", "antinomianism", "supralapsarianism", "infralapsarianism",
-        "latitudinarianism", "ultramontanism", "Gallicanism", "Erastianism",
-        "psychologism", "logicism", "formalism", "finitism", "ultrafinitism",
-        "predicativism", "impredicativity", "mereotopology", "endofunctor",
-        "homomorphism", "diffeomorphism", "homeomorphism", "catamorphism", "anamorphism",
-        "isomorphism", "epimorphism", "monomorphism", "automorphism", "bijection",
-        "prolegomena", "prolegomenon", "florilegium", "vademecum", "zeitgeist",
-        "bildungsroman", "künstlerroman", "ekphrasis", "synecdoche", "metonymy",
-        "catachresis", "anacoluthon", "chiasmus", "zeugma", "aposiopesis", "paraleipsis",
-        "epanalepsis", "anadiplosis", "polyptoton", "hendiadys", "litotes", "enallage",
+        "synderesis",
+        "synechism",
+        "tychism",
+        "agapism",
+        "panentheism",
+        "henotheism",
+        "monolatry",
+        "docetism",
+        "Pelagianism",
+        "Semi-Pelagianism",
+        "Jansenism",
+        "Molinism",
+        "Socinianism",
+        "antinomianism",
+        "supralapsarianism",
+        "infralapsarianism",
+        "latitudinarianism",
+        "ultramontanism",
+        "Gallicanism",
+        "Erastianism",
+        "psychologism",
+        "logicism",
+        "formalism",
+        "finitism",
+        "ultrafinitism",
+        "predicativism",
+        "impredicativity",
+        "mereotopology",
+        "endofunctor",
+        "homomorphism",
+        "diffeomorphism",
+        "homeomorphism",
+        "catamorphism",
+        "anamorphism",
+        "isomorphism",
+        "epimorphism",
+        "monomorphism",
+        "automorphism",
+        "bijection",
+        "prolegomena",
+        "prolegomenon",
+        "florilegium",
+        "vademecum",
+        "zeitgeist",
+        "bildungsroman",
+        "künstlerroman",
+        "ekphrasis",
+        "synecdoche",
+        "metonymy",
+        "catachresis",
+        "anacoluthon",
+        "chiasmus",
+        "zeugma",
+        "aposiopesis",
+        "paraleipsis",
+        "epanalepsis",
+        "anadiplosis",
+        "polyptoton",
+        "hendiadys",
+        "litotes",
+        "enallage",
     ];
     let unc_missing: Vec<&str> = uncurated_obscure
         .iter()
@@ -368,15 +499,59 @@ fn compiled_wiktionary_scowl_fst_hits_obscure_philosophy_rejects_typos_and_stays
 
     // Common and technical typos must be rejected.
     let typos = [
-        "teh", "adn", "recieve", "seperate", "definately", "occured", "philosohy",
-        "epistmology", "hylomoprhism", "mereologcal", "phenomenolgy", "accomodate",
-        "untill", "wierd", "thier", "becuase", "arguement", "independant",
-        "neccessary", "existance", "knowlege", "langauge", "managment", "realy",
-        "sence", "tommorow", "truely", "writting", "heideger", "spinozza",
-        "kierkegard", "wittgenstien", "derrrida", "foucualt", "nietzche",
-        "schopenhuer", "apophtic", "supervenince", "subaltion", "compatablism",
-        "eliminatvism", "paraconsistant", "deontik", "eudamonia", "phronessis",
-        "akrazia", "ataraxya", "noemma", "solipism", "teleologcal", "hte", "taht", "wiht",
+        "teh",
+        "adn",
+        "recieve",
+        "seperate",
+        "definately",
+        "occured",
+        "philosohy",
+        "epistmology",
+        "hylomoprhism",
+        "mereologcal",
+        "phenomenolgy",
+        "accomodate",
+        "untill",
+        "wierd",
+        "thier",
+        "becuase",
+        "arguement",
+        "independant",
+        "neccessary",
+        "existance",
+        "knowlege",
+        "langauge",
+        "managment",
+        "realy",
+        "sence",
+        "tommorow",
+        "truely",
+        "writting",
+        "heideger",
+        "spinozza",
+        "kierkegard",
+        "wittgenstien",
+        "derrrida",
+        "foucualt",
+        "nietzche",
+        "schopenhuer",
+        "apophtic",
+        "supervenince",
+        "subaltion",
+        "compatablism",
+        "eliminatvism",
+        "paraconsistant",
+        "deontik",
+        "eudamonia",
+        "phronessis",
+        "akrazia",
+        "ataraxya",
+        "noemma",
+        "solipism",
+        "teleologcal",
+        "hte",
+        "taht",
+        "wiht",
     ];
     let leaked: Vec<&str> = typos
         .iter()
@@ -392,7 +567,9 @@ fn compiled_wiktionary_scowl_fst_hits_obscure_philosophy_rejects_typos_and_stays
     assert!(dict.check_word("Heidegger", &empty));
     assert!(!dict.check_word("heidegger", &empty));
     assert_eq!(
-        dict.suggest("heidegger", 5, &empty).first().map(String::as_str),
+        dict.suggest("heidegger", 5, &empty)
+            .first()
+            .map(String::as_str),
         Some("Heidegger")
     );
     assert_eq!(
@@ -400,7 +577,9 @@ fn compiled_wiktionary_scowl_fst_hits_obscure_philosophy_rejects_typos_and_stays
         Some("the")
     );
     assert_eq!(
-        dict.suggest("recieve", 5, &empty).first().map(String::as_str),
+        dict.suggest("recieve", 5, &empty)
+            .first()
+            .map(String::as_str),
         Some("receive")
     );
     assert_eq!(
@@ -440,7 +619,11 @@ fn compiled_wiktionary_scowl_fst_hits_obscure_philosophy_rejects_typos_and_stays
         "Full 1M-word FST: checked {checked} words in {elapsed_ms:.1} ms ({:.0} ns/word), suggestion={sugg_ms:.2} ms, uncurated_miss={unc_missing:?}",
         (elapsed_ms * 1_000_000.0) / checked as f64
     );
-    let check_budget_ms = if cfg!(debug_assertions) { 3000.0 } else { 300.0 };
+    let check_budget_ms = if cfg!(debug_assertions) {
+        3000.0
+    } else {
+        300.0
+    };
     assert!(
         elapsed_ms < check_budget_ms,
         "200k-word spellcheck took {elapsed_ms:.1} ms (budget {check_budget_ms} ms)"
@@ -639,7 +822,10 @@ fn hardening_locks_in_ngram_boundaries_personal_dict_errors_and_tokenizer_edge_c
     while worker.has_pending_work() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(2));
     }
-    assert!(!worker.has_pending_work(), "worker must settle after enabled job");
+    assert!(
+        !worker.has_pending_work(),
+        "worker must settle after enabled job"
+    );
     let rev1 = cache.revision();
     assert!(rev1 >= 1);
     assert_eq!(cache.doc_issues().len(), 1);
@@ -656,8 +842,14 @@ fn hardening_locks_in_ngram_boundaries_personal_dict_errors_and_tokenizer_edge_c
     while worker.has_pending_work() && Instant::now() < deadline2 {
         std::thread::sleep(Duration::from_millis(2));
     }
-    assert!(!worker.has_pending_work(), "worker must settle after disabled job");
-    assert!(cache.revision() > rev1, "disabling spellcheck must bump cache revision");
+    assert!(
+        !worker.has_pending_work(),
+        "worker must settle after disabled job"
+    );
+    assert!(
+        cache.revision() > rev1,
+        "disabling spellcheck must bump cache revision"
+    );
     assert!(cache.doc_issues().is_empty());
     assert!(cache.minimap().blocks.is_empty());
 }
@@ -733,7 +925,10 @@ fn hardening_locks_in_dict_merging_diacritics_hyphen_prefixes_prefixes_and_worke
         Some("the")
     );
     assert_eq!(
-        merged.suggest("recieve", 3, &empty).first().map(String::as_str),
+        merged
+            .suggest("recieve", 3, &empty)
+            .first()
+            .map(String::as_str),
         Some("receive")
     );
     assert_eq!(
@@ -790,8 +985,14 @@ fn hardening_locks_in_dict_merging_diacritics_hyphen_prefixes_prefixes_and_worke
         std::thread::sleep(Duration::from_millis(2));
     }
     assert!(!worker.has_pending_work());
-    assert_eq!(cache.block_spans(blk_gen, 1).expect("epoch 1 cached").len(), 1);
-    assert!(cache.block_spans(blk_gen, 2).is_none(), "stale epoch must miss cache");
+    assert_eq!(
+        cache.block_spans(blk_gen, 1).expect("epoch 1 cached").len(),
+        1
+    );
+    assert!(
+        cache.block_spans(blk_gen, 2).is_none(),
+        "stale epoch must miss cache"
+    );
     let rev_e1 = cache.revision();
 
     let mut personal = HashSet::new();
@@ -811,6 +1012,11 @@ fn hardening_locks_in_dict_merging_diacritics_hyphen_prefixes_prefixes_and_worke
     }
     assert!(!worker.has_pending_work());
     assert!(cache.revision() > rev_e1);
-    assert!(cache.block_spans(blk_gen, 2).expect("epoch 2 cached").is_empty());
+    assert!(
+        cache
+            .block_spans(blk_gen, 2)
+            .expect("epoch 2 cached")
+            .is_empty()
+    );
     assert!(cache.doc_issues().is_empty());
 }

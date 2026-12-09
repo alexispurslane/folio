@@ -118,9 +118,7 @@ impl CitationStore {
     }
 
     fn ensure_column(&self, table: &str, col: &str, def: &str) -> Result<(), CiteError> {
-        let mut stmt = self
-            .conn
-            .prepare(&format!("PRAGMA table_info({table})"))?;
+        let mut stmt = self.conn.prepare(&format!("PRAGMA table_info({table})"))?;
         let exists = stmt
             .query_map([], |r| r.get::<_, String>(1))?
             .flatten()
@@ -399,12 +397,7 @@ impl CitationStore {
         let mut skipped_ignored = 0usize;
 
         for item in raw {
-            if !should_index_history_entry(
-                &item.url,
-                &item.title,
-                item.hidden,
-                &item.visit_types,
-            ) {
+            if !should_index_history_entry(&item.url, &item.title, item.hidden, &item.visit_types) {
                 skipped_filtered += 1;
                 continue;
             }
@@ -544,7 +537,10 @@ impl CitationStore {
         for id in to_delete {
             removed += tx.execute("DELETE FROM citations WHERE id = ?1", params![id])?;
         }
-        let _ = tx.execute("DELETE FROM domain_favicons WHERE domain = ?1", params![dom]);
+        let _ = tx.execute(
+            "DELETE FROM domain_favicons WHERE domain = ?1",
+            params![dom],
+        );
         tx.commit()?;
         Ok(removed)
     }
@@ -582,7 +578,9 @@ impl CitationStore {
         let mut stmt = self
             .conn
             .prepare("SELECT domain, png_bytes FROM domain_favicons")?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+        })?;
         let mut out = HashMap::new();
         for (dom, bytes) in rows.flatten() {
             if !bytes.is_empty() {
@@ -781,7 +779,8 @@ impl CitationStore {
             let mut stmt = self
                 .conn
                 .prepare("SELECT cite_key, doc_path FROM document_usages ORDER BY doc_path ASC")?;
-            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            let rows =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
             for row in rows.flatten() {
                 usage_map.entry(row.0).or_default().push(row.1);
             }
@@ -867,9 +866,9 @@ impl CitationStore {
     }
 
     fn usage_docs_for_key(&self, cite_key: &str) -> Result<Vec<String>, CiteError> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT doc_path FROM document_usages WHERE cite_key = ?1 ORDER BY doc_path ASC")?;
+        let mut stmt = self.conn.prepare(
+            "SELECT doc_path FROM document_usages WHERE cite_key = ?1 ORDER BY doc_path ASC",
+        )?;
         let rows = stmt.query_map(params![cite_key], |r| r.get::<_, String>(0))?;
         Ok(rows.flatten().collect())
     }

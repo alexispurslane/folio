@@ -23,8 +23,14 @@ fn math_engine_reads_stix_two_math_table_and_lays_out_fractions_scripts_roots_an
     let base_y = scripts.glyphs[0].y;
     let sub_y = scripts.glyphs[1].y;
     let sup_y = scripts.glyphs[2].y;
-    assert!(sub_y > base_y, "subscript y ({sub_y}) should sit below base ({base_y})");
-    assert!(sup_y < base_y, "superscript y ({sup_y}) should sit above base ({base_y})");
+    assert!(
+        sub_y > base_y,
+        "subscript y ({sub_y}) should sit below base ({base_y})"
+    );
+    assert!(
+        sup_y < base_y,
+        "superscript y ({sup_y}) should sit above base ({base_y})"
+    );
 
     // Square root produces radical glyph + overbar rule.
     let root = math.layout(r"\sqrt{x^2 + y^2}", 20.0, true);
@@ -65,8 +71,12 @@ fn glyph_atlas_rasterizes_quarter_pixel_bins_in_grayscale_and_lcd_subpixel_modes
     assert_eq!(k0.subpixel_x_bin, 0);
     assert_eq!(k2.subpixel_x_bin, 2);
 
-    let g0 = atlas.get_or_rasterize(&face.data, k0).expect("rasterize bin 0");
-    let g2 = atlas.get_or_rasterize(&face.data, k2).expect("rasterize bin 2");
+    let g0 = atlas
+        .get_or_rasterize(&face.data, k0)
+        .expect("rasterize bin 0");
+    let g2 = atlas
+        .get_or_rasterize(&face.data, k2)
+        .expect("rasterize bin 2");
     assert!(g0.width > 4 && g0.height > 6);
     assert!(!g0.is_lcd);
     assert_ne!((g0.atlas_x, g0.atlas_y), (g2.atlas_x, g2.atlas_y));
@@ -82,7 +92,9 @@ fn glyph_atlas_rasterizes_quarter_pixel_bins_in_grayscale_and_lcd_subpixel_modes
     // Rasterize LCD subpixel mode -> produces non-zero RGB subpixel coverage.
     let (k_lcd, _) =
         GlyphKey::from_position(&face.data, 0, gid, 16.0, 4.25, RasterMode::LcdSubpixel);
-    let g_lcd = atlas.get_or_rasterize(&face.data, k_lcd).expect("rasterize LCD");
+    let g_lcd = atlas
+        .get_or_rasterize(&face.data, k_lcd)
+        .expect("rasterize LCD");
     assert!(g_lcd.is_lcd);
     assert!(g_lcd.width > 4 && g_lcd.height > 6);
 
@@ -117,7 +129,9 @@ fn glyph_baseline_placement_keeps_periods_on_baseline_hyphens_centered_and_desce
         let gid = font_ref.charmap().map(ch).expect("mapped").to_u32();
         let (key, _) =
             GlyphKey::from_position(&quattro.data, 0, gid, 24.0, 0.0, RasterMode::Grayscale);
-        atlas.get_or_rasterize(&quattro.data, key).expect("rasterized")
+        atlas
+            .get_or_rasterize(&quattro.data, key)
+            .expect("rasterized")
     };
 
     let cap_h = raster(&mut atlas, 'H');
@@ -137,7 +151,9 @@ fn glyph_baseline_placement_keeps_periods_on_baseline_hyphens_centered_and_desce
     // '.' sits ON the baseline (small positive top, NOT floating up at cap-height).
     let dot_bottom = dot.height as i32 - dot.placement_top;
     assert!(
-        dot.placement_top > 0 && dot.placement_top < cap_h.placement_top / 2 && dot_bottom.abs() <= 2,
+        dot.placement_top > 0
+            && dot.placement_top < cap_h.placement_top / 2
+            && dot_bottom.abs() <= 2,
         "period '.' floated off baseline: top={} height={} (H top={})",
         dot.placement_top,
         dot.height,
