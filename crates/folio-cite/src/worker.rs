@@ -350,9 +350,11 @@ impl CitationWorker {
             occs.iter()
                 .flat_map(|o| o.items.iter().map(|i| i.key.as_str())),
         );
-        let formatted = format_document_citations(&occs, &library_map, config.style, config.placement);
+        let formatted =
+            format_document_citations(&occs, &library_map, config.style, config.placement);
         let specs = formatted.bibliography_specs();
-        if let Some(wb) = build_bibliography_writeback(doc_id, &snap, &formatted.heading_title, &specs)
+        if let Some(wb) =
+            build_bibliography_writeback(doc_id, &snap, &formatted.heading_title, &specs)
         {
             let _ = doc.apply_writeback(wb);
         }
@@ -369,7 +371,8 @@ impl CitationWorker {
             inline_labels,
             cited_authors,
         });
-        self.cache.publish_doc(doc_id, Arc::clone(&output), labels_changed);
+        self.cache
+            .publish_doc(doc_id, Arc::clone(&output), labels_changed);
         output
     }
 
@@ -476,7 +479,12 @@ impl CitationWorkerLoop {
                 || self.last_notified_active_doc != Some(event.doc_id))
     }
 
-    fn emit_cited_authors(&mut self, doc_id: u64, authors: Arc<HashSet<String>>, mark_active: bool) {
+    fn emit_cited_authors(
+        &mut self,
+        doc_id: u64,
+        authors: Arc<HashSet<String>>,
+        mark_active: bool,
+    ) {
         if let Some(ref cb) = self.hooks.on_cited_authors {
             cb(doc_id, authors);
         }
@@ -503,8 +511,12 @@ impl CitationWorkerLoop {
                 match snap.composed_delta_since(prev.doc_version) {
                     Some(None) => (prev.occurrences.clone(), true),
                     Some(Some(delta)) if delta.new_len <= INCREMENTAL_PATCH_MAX_BLOCKS => {
-                        let patched =
-                            patch_occurrences_incrementally(&prev.occurrences, &snap, delta, &self.cache);
+                        let patched = patch_occurrences_incrementally(
+                            &prev.occurrences,
+                            &snap,
+                            delta,
+                            &self.cache,
+                        );
                         self.cache
                             .incremental_patch_count
                             .fetch_add(1, Ordering::Relaxed);
@@ -642,7 +654,8 @@ impl CitationWorkerLoop {
         self.cache.publish_doc(doc_id, output, labels_changed);
 
         let specs = formatted.bibliography_specs();
-        if let Some(wb) = build_bibliography_writeback(doc_id, snap, &formatted.heading_title, &specs)
+        if let Some(wb) =
+            build_bibliography_writeback(doc_id, snap, &formatted.heading_title, &specs)
         {
             let _ = self.writeback_tx.send(wb);
         }

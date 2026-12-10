@@ -32,10 +32,10 @@ pub use markdown::{
     CitationToken, CitationTrigger, DisplayProjection, HeadingEntry, InlineKind, InlineObject,
     InlineSpan, ParsedBlock, ProjectedCitationSpan, RunStyle, StyledRun, TableAlign,
     bibliography_matches_snapshot, build_bibliography_writeback, detect_active_citation_trigger,
-    extract_block_citations,
-    extract_document_citations, extract_headings, extract_snapshot_citations,
-    is_managed_bibliography_heading, parse_block, parse_inlines, project_block, project_block_data,
-    reconcile_bibliography, replace_inline_citations, resolve_citation_label,
+    extract_block_citations, extract_document_citations, extract_headings,
+    extract_snapshot_citations, is_managed_bibliography_heading, parse_block, parse_inlines,
+    project_block, project_block_data, reconcile_bibliography, replace_inline_citations,
+    resolve_citation_label,
 };
 pub use search::{
     CompiledSearchPattern, IgnoredMatch, SearchIgnoreSet, SearchIgnoreStore, SearchMatch,
@@ -43,6 +43,4 @@ pub use search::{
     apply_precomputed_replacements, escape_regex_literal, find_document_matches,
     regex_pattern_has_uppercase_literal, replace_all_search_matches, replace_search_match,
 };
-pub use sum_tree::{
-    BlockRangeIter, BlockSumTree, BlockSummary, MeasuredHeightEntry, TreeRootPin,
-};
+pub use sum_tree::{BlockRangeIter, BlockSumTree, BlockSummary, MeasuredHeightEntry, TreeRootPin};

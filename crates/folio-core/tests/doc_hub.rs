@@ -235,7 +235,11 @@ fn shared_document_broadcasts_on_content_edit_and_suppresses_layout_loops() {
     hub.register(Arc::clone(&sub_a) as Arc<dyn DocIndexSubscriber>);
     hub.register(Arc::clone(&sub_b) as Arc<dyn DocIndexSubscriber>);
 
-    let shared = SharedDocument::new(7, DocumentBuffer::from_markdown("Hello world."), Arc::clone(&hub));
+    let shared = SharedDocument::new(
+        7,
+        DocumentBuffer::from_markdown("Hello world."),
+        Arc::clone(&hub),
+    );
     hub.activate_document(7, shared.snapshot(), 0..1);
     assert_eq!(sub_a.take().len(), 1);
     assert_eq!(sub_b.take().len(), 1);
@@ -326,7 +330,11 @@ fn hub_writeback_queue_bounds_active_tracking_and_doc_id_accessors() {
     assert!(hub.has_pending_writebacks());
 
     let drained_two = hub.drain_writebacks(2);
-    assert_eq!(drained_two.len(), 2, "drain_writebacks must respect max_count cap");
+    assert_eq!(
+        drained_two.len(),
+        2,
+        "drain_writebacks must respect max_count cap"
+    );
     assert!(hub.has_pending_writebacks());
 
     let drained_rest = hub.drain_writebacks(2);
@@ -478,13 +486,8 @@ fn bibliography_writeback_tracks_exact_delta_on_replace_and_empty_document_fallb
     assert_eq!(doc.block_count(), 3);
 
     let snap_mid = doc.snapshot();
-    let wb2 = build_bibliography_writeback(
-        1,
-        &snap_mid,
-        "Works Cited",
-        &[spec_a, spec_b],
-    )
-    .expect("replace bibliography writeback");
+    let wb2 = build_bibliography_writeback(1, &snap_mid, "Works Cited", &[spec_a, spec_b])
+        .expect("replace bibliography writeback");
     let delta2 = wb2.candidate_delta.expect("contiguous splice delta");
     assert_eq!(delta2.start_block, 1);
     assert_eq!(delta2.old_len, 2);

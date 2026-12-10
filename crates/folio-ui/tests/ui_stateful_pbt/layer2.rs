@@ -405,26 +405,35 @@ fn assert_iced_hud_and_sidebars(
     );
 
     if snap.panels.outline_open {
-        assert!(sim.find(iced_test::selector::id("left-tab-outline")).is_ok());
+        assert!(
+            sim.find(iced_test::selector::id("left-tab-outline"))
+                .is_ok()
+        );
         for (_, heading_title) in &snap.active_doc_headings {
             if !heading_title.is_empty() {
                 assert!(sim.find(heading_title.as_str()).is_ok());
             }
         }
     } else {
-        assert!(sim.find(iced_test::selector::id("left-tab-outline")).is_err());
+        assert!(
+            sim.find(iced_test::selector::id("left-tab-outline"))
+                .is_err()
+        );
     }
 
     assert_eq!(
-        sim.find(iced_test::selector::id("inspector-tab-citations")).is_ok(),
+        sim.find(iced_test::selector::id("inspector-tab-citations"))
+            .is_ok(),
         snap.panels.right_panel_open
     );
     assert_eq!(
-        sim.find(iced_test::selector::id("inspector-tab-search")).is_ok(),
+        sim.find(iced_test::selector::id("inspector-tab-search"))
+            .is_ok(),
         snap.panels.outline_open
     );
     assert_eq!(
-        sim.find(iced_test::selector::id("settings-nav-typography")).is_ok(),
+        sim.find(iced_test::selector::id("settings-nav-typography"))
+            .is_ok(),
         snap.overlays.settings_open
     );
 }
@@ -439,7 +448,10 @@ fn run_file_menu_interaction(app: &mut FolioApp, step: usize, test_padding_click
     assert!(app.inspect_ui_state().overlays.file_menu_open);
 
     let recent_bounds = click_text_through_view(app, "Open Recent").expect("click Open Recent");
-    assert_eq!(app.inspect_ui_state().file_menu_sub, FileMenuSubmenu::Recent);
+    assert_eq!(
+        app.inspect_ui_state().file_menu_sub,
+        FileMenuSubmenu::Recent
+    );
     {
         let mut sim = build_sim(app);
         assert!(sim.find("Clear Recent").is_ok());
@@ -466,7 +478,10 @@ fn run_file_menu_interaction(app: &mut FolioApp, step: usize, test_padding_click
 
     click_text_through_view(app, "Export As").expect("click Export As");
     assert!(app.inspect_ui_state().overlays.file_menu_open);
-    assert_eq!(app.inspect_ui_state().file_menu_sub, FileMenuSubmenu::Export);
+    assert_eq!(
+        app.inspect_ui_state().file_menu_sub,
+        FileMenuSubmenu::Export
+    );
     let mut sim = build_sim(app);
     assert!(sim.find("BibTeX").is_ok());
     assert!(sim.find("CSL-JSON").is_ok());
@@ -482,14 +497,26 @@ fn run_settings_nav_interaction(app: &mut FolioApp, tab: SettingsTab) {
     match tab {
         SettingsTab::Typography => {
             assert!(sim.find("Font family").is_ok());
-            assert!(sim.find(iced_test::selector::id("settings-theme-paper")).is_ok());
-            assert!(sim.find(iced_test::selector::id("settings-theme-dark")).is_ok());
+            assert!(
+                sim.find(iced_test::selector::id("settings-theme-paper"))
+                    .is_ok()
+            );
+            assert!(
+                sim.find(iced_test::selector::id("settings-theme-dark"))
+                    .is_ok()
+            );
             assert!(sim.find("Ligatures").is_ok());
         }
         SettingsTab::Writing => {
             assert!(sim.find("Focus dimming").is_ok());
-            assert!(sim.find(iced_test::selector::id("settings-keymap-cua")).is_ok());
-            assert!(sim.find(iced_test::selector::id("settings-keymap-emacs")).is_ok());
+            assert!(
+                sim.find(iced_test::selector::id("settings-keymap-cua"))
+                    .is_ok()
+            );
+            assert!(
+                sim.find(iced_test::selector::id("settings-keymap-emacs"))
+                    .is_ok()
+            );
         }
         SettingsTab::Citations => {
             assert!(sim.find("Defaults for new documents").is_ok());
@@ -606,9 +633,11 @@ fn run_tab_drag_interaction(
         .find(|p| p.tabs.len() >= 2)
         .or_else(|| snap_ready.panes.first())
         .and_then(|p| {
-            p.tabs.last().map(|(t, dirty)| {
-                if *dirty { format!("{t} ·") } else { t.clone() }
-            })
+            p.tabs.last().map(
+                |(t, dirty)| {
+                    if *dirty { format!("{t} ·") } else { t.clone() }
+                },
+            )
         })
         .expect("at least one tab");
 
@@ -704,7 +733,10 @@ fn run_citation_reset_via_ui(app: &mut FolioApp) {
         .expect("Reset to default button must appear after per-doc override");
     let snap = app.inspect_ui_state();
     assert!(!snap.active_doc_has_custom_citations);
-    assert_eq!(snap.active_doc_citation_style, Some(snap.default_citation_style));
+    assert_eq!(
+        snap.active_doc_citation_style,
+        Some(snap.default_citation_style)
+    );
     assert_eq!(snap.active_doc_placement, Some(snap.default_placement));
 }
 
@@ -728,8 +760,14 @@ fn run_sidebar_and_editor_interaction(
             assert_eq!(app.inspect_ui_state().left_drawer_tab, *drawer);
             if *drawer == LeftDrawer::Search {
                 let mut sim = build_sim(app);
-                assert!(sim.find(iced_test::selector::id("search-mode-find")).is_ok());
-                assert!(sim.find(iced_test::selector::id("search-mode-replace")).is_ok());
+                assert!(
+                    sim.find(iced_test::selector::id("search-mode-find"))
+                        .is_ok()
+                );
+                assert!(
+                    sim.find(iced_test::selector::id("search-mode-replace"))
+                        .is_ok()
+                );
             }
         }
         ViewInteraction::SwitchRightInspectorTabs(drawer) => {

@@ -207,12 +207,18 @@ pub fn execute_step(
         }
 
         UiAction::MutateSetting(m) => {
-            harness.coverage.chrome_relaunch.fetch_add(1, Ordering::Relaxed);
+            harness
+                .coverage
+                .chrome_relaunch
+                .fetch_add(1, Ordering::Relaxed);
             execute_typo_mutation(app, model, *m);
         }
 
         _ => {
-            harness.coverage.chrome_relaunch.fetch_add(1, Ordering::Relaxed);
+            harness
+                .coverage
+                .chrome_relaunch
+                .fetch_add(1, Ordering::Relaxed);
             execute_chrome_and_relaunch_action(app, model, harness.paths, action);
         }
     }
@@ -463,11 +469,18 @@ fn execute_editing_action(app: &mut FolioApp, model: &mut ReferenceUiModel, acti
                 0
             };
             app.press_backspace_at(b_idx, offset);
-            if model.active_doc_mut().press_backspace(b_idx, offset).is_some() {
+            if model
+                .active_doc_mut()
+                .press_backspace(b_idx, offset)
+                .is_some()
+            {
                 if offset > 0 {
-                    model
-                        .search
-                        .adjust_ignores_for_block_edit(doc_id, old_uid, prev_char..offset, 0);
+                    model.search.adjust_ignores_for_block_edit(
+                        doc_id,
+                        old_uid,
+                        prev_char..offset,
+                        0,
+                    );
                 }
                 model.sync_search_after_context_change(model.search.focused_idx);
             }
@@ -566,7 +579,9 @@ fn execute_block_structure_action(
                 after_slot % b_count
             };
             let _ = app.update(Message::InsertBlockType(pane_id, after_idx, *block_type));
-            let _ = model.active_doc_mut().insert_block(after_idx, *block_type, "");
+            let _ = model
+                .active_doc_mut()
+                .insert_block(after_idx, *block_type, "");
             model.sync_search_after_context_change(model.search.focused_idx);
         }
         UiAction::ConvertBlock { block_slot, target } => {
@@ -616,11 +631,7 @@ pub fn live_single_block_selection(
     if cur == m || cur.block != m.block || cur.block >= user_len {
         return None;
     }
-    if m < cur {
-        Some(m..cur)
-    } else {
-        Some(cur..m)
-    }
+    if m < cur { Some(m..cur) } else { Some(cur..m) }
 }
 
 fn live_selection_search_seed(app: &FolioApp, model: &ReferenceUiModel) -> Option<String> {
@@ -883,9 +894,11 @@ fn execute_replace_focused(app: &mut FolioApp, model: &mut ReferenceUiModel) {
     if target.block_idx >= model.active_doc().blocks.len() {
         return;
     }
-    model
-        .active_doc_mut()
-        .replace_single_block_range(target.block_idx, target.raw_range.clone(), &repl);
+    model.active_doc_mut().replace_single_block_range(
+        target.block_idx,
+        target.raw_range.clone(),
+        &repl,
+    );
     model.search.adjust_ignores_for_block_edit(
         doc_id,
         target.block_uid,
@@ -1031,7 +1044,10 @@ fn execute_doc_map_action(app: &mut FolioApp, model: &mut ReferenceUiModel, acti
             let idx = slot % len;
             let _ = app.update(Message::JumpToBlock(idx));
             assert!(app.active_autocomplete_snapshot().is_none());
-            assert_eq!(app.active_tab_cursor_and_mark(), Some((DocPos::new(idx, 0), None)));
+            assert_eq!(
+                app.active_tab_cursor_and_mark(),
+                Some((DocPos::new(idx, 0), None))
+            );
         }
         _ => {}
     }
@@ -1197,11 +1213,9 @@ fn execute_press_escape(app: &mut FolioApp) {
         text: None,
         repeat: false,
     });
-    if let Some(msg) = map_global_keyboard_event(
-        ev,
-        iced::event::Status::Ignored,
-        iced::window::Id::unique(),
-    ) {
+    if let Some(msg) =
+        map_global_keyboard_event(ev, iced::event::Status::Ignored, iced::window::Id::unique())
+    {
         let _ = app.update(msg);
     }
     let after = app.inspect_ui_state();

@@ -1,4 +1,6 @@
-use folio_core::{DocIndexSubscriber, DocPos, DocumentBuffer, DocumentIndexHub, EditOrigin, SharedDocument};
+use folio_core::{
+    DocIndexSubscriber, DocPos, DocumentBuffer, DocumentIndexHub, EditOrigin, SharedDocument,
+};
 use folio_spell::{SharedSpellCache, SpellDictionary, SpellWorker};
 use std::collections::HashSet;
 use std::sync::Arc;

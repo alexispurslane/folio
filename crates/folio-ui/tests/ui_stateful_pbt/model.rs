@@ -7,7 +7,9 @@
 use crate::actions::SimDropZone;
 use crate::fixtures::WELCOME_BLOCKS;
 use crate::search_model::ModelSearchState;
-use folio_cite::{BibliographyPlacement, BookmarkCitation, CitationStyle, MetadataUpdate, normalize_domain};
+use folio_cite::{
+    BibliographyPlacement, BookmarkCitation, CitationStyle, MetadataUpdate, normalize_domain,
+};
 use folio_core::{BlockType, DocPos, KeymapMode};
 use folio_spell::normalize_word_entry;
 use folio_ui::app::{LeftDrawer, RightDrawer, SearchPanelMode};
@@ -206,7 +208,12 @@ impl ModelDoc {
         self.redo_indices.clear();
     }
 
-    pub fn type_in_block(&mut self, block_idx: usize, byte_offset: usize, snippet: &str) -> Option<(u64, Range<usize>)> {
+    pub fn type_in_block(
+        &mut self,
+        block_idx: usize,
+        byte_offset: usize,
+        snippet: &str,
+    ) -> Option<(u64, Range<usize>)> {
         if block_idx >= self.blocks.len() || !self.blocks[block_idx].is_text_editable() {
             return None;
         }
@@ -229,7 +236,9 @@ impl ModelDoc {
         }
         let before = self.blocks.clone();
         let uid = self.blocks[block_idx].uid;
-        self.blocks[block_idx].text.replace_range(range, replacement);
+        self.blocks[block_idx]
+            .text
+            .replace_range(range, replacement);
         self.record_mutation(before);
         Some(uid)
     }
@@ -416,7 +425,11 @@ impl ModelDoc {
         self.merge_with_prev_on_backspace(block_idx, cur)
     }
 
-    fn merge_with_prev_on_backspace(&mut self, block_idx: usize, cur: ModelBlock) -> Option<DocPos> {
+    fn merge_with_prev_on_backspace(
+        &mut self,
+        block_idx: usize,
+        cur: ModelBlock,
+    ) -> Option<DocPos> {
         if block_idx == 0 {
             return None;
         }
@@ -455,7 +468,8 @@ impl ModelDoc {
         let before = self.blocks.clone();
         let idx = (after_block + 1).min(self.blocks.len());
         let uid = self.alloc_uid();
-        self.blocks.insert(idx, ModelBlock::with_uid(uid, kind, text));
+        self.blocks
+            .insert(idx, ModelBlock::with_uid(uid, kind, text));
         self.record_mutation(before);
         DocPos::new(idx, 0)
     }
@@ -481,7 +495,11 @@ impl ModelDoc {
         }
         let before = self.blocks.clone();
         let uid = self.alloc_uid();
-        let copy = ModelBlock::with_uid(uid, self.blocks[block_idx].kind, self.blocks[block_idx].text.clone());
+        let copy = ModelBlock::with_uid(
+            uid,
+            self.blocks[block_idx].kind,
+            self.blocks[block_idx].text.clone(),
+        );
         self.blocks.insert(block_idx + 1, copy);
         self.record_mutation(before);
     }
@@ -946,11 +964,13 @@ impl ReferenceUiModel {
         let doc_id = self.active_doc_id();
         let live_uids: HashSet<u64> = self.active_doc().blocks.iter().map(|b| b.uid).collect();
         self.search.retain_live_uids(doc_id, &live_uids);
-        if (self.settings.panels.outline_open && self.settings.left_drawer_tab == LeftDrawer::Search)
+        if (self.settings.panels.outline_open
+            && self.settings.left_drawer_tab == LeftDrawer::Search)
             || !self.search.pattern.is_empty()
         {
             let blocks = self.active_doc().blocks.clone();
-            self.search.sync_focus_on_blocks(doc_id, &blocks, keep_index);
+            self.search
+                .sync_focus_on_blocks(doc_id, &blocks, keep_index);
         }
     }
 

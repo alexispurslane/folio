@@ -14,9 +14,9 @@ mod search_model;
 use actions::{SwarmProfile, UiAction, arb_trace_for};
 use executor::{ActionCoverage, StepHarness, action_requires_settle, execute_step};
 use fixtures::{FIXTURES, boot_headless_app, env_cases, setup_fixtures};
+use folio_ui::settings::AppSettings;
 use model::ReferenceUiModel;
 use oracles::{StepCheckCtx, assert_app_matches_model};
-use folio_ui::settings::AppSettings;
 use proptest::prelude::*;
 use std::collections::HashSet;
 use std::sync::OnceLock;
@@ -189,7 +189,11 @@ swarm_profile_test!(
     SwarmProfile::EditAndKillRingHeavy,
     24
 );
-swarm_profile_test!(pbt_l1_cite_and_spell_heavy, SwarmProfile::CiteAndSpellHeavy, 24);
+swarm_profile_test!(
+    pbt_l1_cite_and_spell_heavy,
+    SwarmProfile::CiteAndSpellHeavy,
+    24
+);
 swarm_profile_test!(
     pbt_l1_doc_map_and_concurrency_heavy,
     SwarmProfile::DocMapAndConcurrencyHeavy,

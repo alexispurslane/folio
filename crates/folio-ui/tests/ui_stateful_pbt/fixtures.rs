@@ -426,7 +426,11 @@ pub struct FixturePaths {
 pub fn setup_fixtures(
     dir: &Path,
     include_large: bool,
-) -> (FixturePaths, DiskFileMap, BTreeMap<String, BookmarkCitation>) {
+) -> (
+    FixturePaths,
+    DiskFileMap,
+    BTreeMap<String, BookmarkCitation>,
+) {
     let mut fixture_paths = Vec::new();
     let mut disk = BTreeMap::new();
     for fx in FIXTURES {

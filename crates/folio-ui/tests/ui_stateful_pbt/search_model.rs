@@ -342,9 +342,7 @@ pub fn naive_adapt_case(matched: &str, expanded: &str) -> String {
         .collect();
     if words.len() >= 2
         && words.iter().all(|w| {
-            let mut cs = w
-                .chars()
-                .filter(|c| c.is_uppercase() || c.is_lowercase());
+            let mut cs = w.chars().filter(|c| c.is_uppercase() || c.is_lowercase());
             cs.next().is_some_and(char::is_uppercase) && cs.all(char::is_lowercase)
         })
     {

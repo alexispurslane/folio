@@ -833,7 +833,8 @@ impl DocumentBuffer {
         let selected: HashSet<usize> = sorted.iter().copied().collect();
         let user_end = self.managed_bibliography_tail_start();
         let leaves_no_user_blocks = user_end > 0 && (0..user_end).all(|i| selected.contains(&i));
-        let mut kept: Vec<BlockData> = Vec::with_capacity((last - first + 1) + usize::from(leaves_no_user_blocks));
+        let mut kept: Vec<BlockData> =
+            Vec::with_capacity((last - first + 1) + usize::from(leaves_no_user_blocks));
         if leaves_no_user_blocks {
             kept.push(BlockData::Text {
                 text: BlockText::new(),
@@ -861,7 +862,12 @@ impl DocumentBuffer {
 
     fn managed_bibliography_tail_start(&self) -> usize {
         let mut end = self.block_count();
-        while end > 0 && matches!(self.block(end - 1).data, BlockData::BibliographyEntry { .. }) {
+        while end > 0
+            && matches!(
+                self.block(end - 1).data,
+                BlockData::BibliographyEntry { .. }
+            )
+        {
             end -= 1;
         }
         if end < self.block_count()

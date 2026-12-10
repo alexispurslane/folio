@@ -579,7 +579,12 @@ impl BlockSumTree {
             return None;
         }
         let (new_root, applied) = apply_heights_batch_node(root, 0, &normalized)?;
-        Some((Self { root: Some(new_root) }, applied))
+        Some((
+            Self {
+                root: Some(new_root),
+            },
+            applied,
+        ))
     }
 
     /// Counts how many `Arc<Node>` allocations are shared by pointer identity between `self`

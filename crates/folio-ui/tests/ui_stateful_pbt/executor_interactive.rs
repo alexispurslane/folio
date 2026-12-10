@@ -13,8 +13,8 @@ use crate::fixtures::{
 use crate::model::{ModelBlock, ReferenceUiModel};
 use folio_cite::MetadataUpdate;
 use folio_core::{BlockType, DocPos, Key, KeyPrefix, KeyStroke, KeymapMode, Modifiers};
-use folio_ui::app::{FolioApp, LeftDrawer, Message, RightDrawer, StyleChoice};
 use folio_ui::FocusDimmingMode;
+use folio_ui::app::{FolioApp, LeftDrawer, Message, RightDrawer, StyleChoice};
 
 // =========================================================================
 // Action Group 2: Keymap, Chords, Selection, Kill-Ring & Context Menu
@@ -52,37 +52,81 @@ fn execute_emacs_chord(app: &mut FolioApp, model: &mut ReferenceUiModel, chord: 
         model.set_keymap_mode(KeymapMode::Emacs);
     }
     let (prefix, p_stroke, second) = match chord {
-        EmacsChord::SplitBelow => (KeyPrefix::CtrlX, KeyStroke::ctrl('x'), KeyStroke::plain('2')),
-        EmacsChord::SplitRight => (KeyPrefix::CtrlX, KeyStroke::ctrl('x'), KeyStroke::plain('3')),
-        EmacsChord::ClosePane => (KeyPrefix::CtrlX, KeyStroke::ctrl('x'), KeyStroke::plain('0')),
-        EmacsChord::KeepOnlyPane => (KeyPrefix::CtrlX, KeyStroke::ctrl('x'), KeyStroke::plain('1')),
-        EmacsChord::FocusNextPane => {
-            (KeyPrefix::CtrlX, KeyStroke::ctrl('x'), KeyStroke::plain('o'))
-        }
-        EmacsChord::NextTab => (KeyPrefix::CtrlX, KeyStroke::ctrl('x'), KeyStroke::plain('b')),
-        EmacsChord::CloseTab => (KeyPrefix::CtrlX, KeyStroke::ctrl('x'), KeyStroke::plain('k')),
-        EmacsChord::MarkWholeBuffer => {
-            (KeyPrefix::CtrlX, KeyStroke::ctrl('x'), KeyStroke::plain('h'))
-        }
-        EmacsChord::Undo => (KeyPrefix::CtrlX, KeyStroke::ctrl('x'), KeyStroke::plain('u')),
-        EmacsChord::ToggleOutline => {
-            (KeyPrefix::CtrlC, KeyStroke::ctrl('c'), KeyStroke::plain('o'))
-        }
-        EmacsChord::ToggleCitations => {
-            (KeyPrefix::CtrlC, KeyStroke::ctrl('c'), KeyStroke::plain('c'))
-        }
-        EmacsChord::ToggleBookmarks => {
-            (KeyPrefix::CtrlC, KeyStroke::ctrl('c'), KeyStroke::plain('b'))
-        }
-        EmacsChord::ToggleFocusDimming => {
-            (KeyPrefix::CtrlC, KeyStroke::ctrl('c'), KeyStroke::plain('f'))
-        }
-        EmacsChord::ToggleTypewriter => {
-            (KeyPrefix::CtrlC, KeyStroke::ctrl('c'), KeyStroke::plain('t'))
-        }
-        EmacsChord::BrowseKillRing => {
-            (KeyPrefix::CtrlC, KeyStroke::ctrl('c'), KeyStroke::plain('y'))
-        }
+        EmacsChord::SplitBelow => (
+            KeyPrefix::CtrlX,
+            KeyStroke::ctrl('x'),
+            KeyStroke::plain('2'),
+        ),
+        EmacsChord::SplitRight => (
+            KeyPrefix::CtrlX,
+            KeyStroke::ctrl('x'),
+            KeyStroke::plain('3'),
+        ),
+        EmacsChord::ClosePane => (
+            KeyPrefix::CtrlX,
+            KeyStroke::ctrl('x'),
+            KeyStroke::plain('0'),
+        ),
+        EmacsChord::KeepOnlyPane => (
+            KeyPrefix::CtrlX,
+            KeyStroke::ctrl('x'),
+            KeyStroke::plain('1'),
+        ),
+        EmacsChord::FocusNextPane => (
+            KeyPrefix::CtrlX,
+            KeyStroke::ctrl('x'),
+            KeyStroke::plain('o'),
+        ),
+        EmacsChord::NextTab => (
+            KeyPrefix::CtrlX,
+            KeyStroke::ctrl('x'),
+            KeyStroke::plain('b'),
+        ),
+        EmacsChord::CloseTab => (
+            KeyPrefix::CtrlX,
+            KeyStroke::ctrl('x'),
+            KeyStroke::plain('k'),
+        ),
+        EmacsChord::MarkWholeBuffer => (
+            KeyPrefix::CtrlX,
+            KeyStroke::ctrl('x'),
+            KeyStroke::plain('h'),
+        ),
+        EmacsChord::Undo => (
+            KeyPrefix::CtrlX,
+            KeyStroke::ctrl('x'),
+            KeyStroke::plain('u'),
+        ),
+        EmacsChord::ToggleOutline => (
+            KeyPrefix::CtrlC,
+            KeyStroke::ctrl('c'),
+            KeyStroke::plain('o'),
+        ),
+        EmacsChord::ToggleCitations => (
+            KeyPrefix::CtrlC,
+            KeyStroke::ctrl('c'),
+            KeyStroke::plain('c'),
+        ),
+        EmacsChord::ToggleBookmarks => (
+            KeyPrefix::CtrlC,
+            KeyStroke::ctrl('c'),
+            KeyStroke::plain('b'),
+        ),
+        EmacsChord::ToggleFocusDimming => (
+            KeyPrefix::CtrlC,
+            KeyStroke::ctrl('c'),
+            KeyStroke::plain('f'),
+        ),
+        EmacsChord::ToggleTypewriter => (
+            KeyPrefix::CtrlC,
+            KeyStroke::ctrl('c'),
+            KeyStroke::plain('t'),
+        ),
+        EmacsChord::BrowseKillRing => (
+            KeyPrefix::CtrlC,
+            KeyStroke::ctrl('c'),
+            KeyStroke::plain('y'),
+        ),
         EmacsChord::AbortCtrlX => (KeyPrefix::CtrlX, KeyStroke::ctrl('x'), KeyStroke::ctrl('g')),
         EmacsChord::AbortCtrlC => (
             KeyPrefix::CtrlC,
@@ -141,7 +185,9 @@ fn apply_emacs_chord_to_model(app: &FolioApp, model: &mut ReferenceUiModel, chor
                 model.sync_search_after_context_change(None);
             }
         }
-        EmacsChord::ToggleCitations => toggle_right_drawer_model(model, RightDrawer::DocumentCitations),
+        EmacsChord::ToggleCitations => {
+            toggle_right_drawer_model(model, RightDrawer::DocumentCitations)
+        }
         EmacsChord::ToggleBookmarks => toggle_right_drawer_model(model, RightDrawer::AllBookmarks),
         EmacsChord::ToggleFocusDimming => {
             model.settings.focus_dimming = match model.settings.focus_dimming {
@@ -293,9 +339,8 @@ fn execute_kill_region(app: &mut FolioApp, model: &mut ReferenceUiModel, user_le
     if !model.active_doc().blocks[sel.start.block].is_text_editable() {
         return;
     }
-    let killed =
-        model.active_doc().blocks[sel.start.block].text[sel.start.offset..sel.end.offset]
-            .to_owned();
+    let killed = model.active_doc().blocks[sel.start.block].text[sel.start.offset..sel.end.offset]
+        .to_owned();
     let uid = model.active_doc().blocks[sel.start.block].uid;
     app.set_active_cursor_and_mark(sel.end, Some(sel.start));
     let stroke = if is_emacs {
@@ -314,12 +359,9 @@ fn execute_kill_region(app: &mut FolioApp, model: &mut ReferenceUiModel, user_le
         sel.start.offset..sel.end.offset,
         "",
     );
-    model.search.adjust_ignores_for_block_edit(
-        doc_id,
-        uid,
-        sel.start.offset..sel.end.offset,
-        0,
-    );
+    model
+        .search
+        .adjust_ignores_for_block_edit(doc_id, uid, sel.start.offset..sel.end.offset, 0);
     model.sync_search_after_context_change(model.search.focused_idx);
 }
 
@@ -328,9 +370,8 @@ fn execute_copy_region(app: &mut FolioApp, model: &mut ReferenceUiModel, user_le
     let Some(sel) = live_single_block_selection(app, user_len) else {
         return;
     };
-    let copied =
-        model.active_doc().blocks[sel.start.block].text[sel.start.offset..sel.end.offset]
-            .to_owned();
+    let copied = model.active_doc().blocks[sel.start.block].text[sel.start.offset..sel.end.offset]
+        .to_owned();
     app.set_active_cursor_and_mark(sel.end, Some(sel.start));
     let stroke = if is_emacs {
         KeyStroke::alt('w')
@@ -402,7 +443,8 @@ fn execute_yank_pop(app: &mut FolioApp, model: &mut ReferenceUiModel, cur: DocPo
 
     let before_text = &before_blocks[cur.block].1;
     let after_text = &after_blocks[cur.block].1;
-    let Some((start, end, inserted)) = diff_yank_pop_single_block(before_text, after_text, cur.offset)
+    let Some((start, end, inserted)) =
+        diff_yank_pop_single_block(before_text, after_text, cur.offset)
     else {
         model.active_doc_mut().break_undo_chain();
         return;
@@ -483,9 +525,12 @@ fn execute_kill_ring_picker(
             model
                 .active_doc_mut()
                 .type_in_block(cur.block, cur.offset, &picked);
-            model
-                .search
-                .adjust_ignores_for_block_edit(doc_id, uid, cur.offset..cur.offset, picked.len());
+            model.search.adjust_ignores_for_block_edit(
+                doc_id,
+                uid,
+                cur.offset..cur.offset,
+                picked.len(),
+            );
             model.sync_search_after_context_change(model.search.focused_idx);
             return;
         }
@@ -516,9 +561,12 @@ fn execute_context_menu_op(app: &mut FolioApp, model: &mut ReferenceUiModel, op:
             model
                 .active_doc_mut()
                 .type_in_block(cur.block, cur.offset, text);
-            model
-                .search
-                .adjust_ignores_for_block_edit(doc_id, uid, cur.offset..cur.offset, text.len());
+            model.search.adjust_ignores_for_block_edit(
+                doc_id,
+                uid,
+                cur.offset..cur.offset,
+                text.len(),
+            );
             model.sync_search_after_context_change(model.search.focused_idx);
         }
         ContextOpKind::Cut => {
@@ -528,9 +576,9 @@ fn execute_context_menu_op(app: &mut FolioApp, model: &mut ReferenceUiModel, op:
             if !model.active_doc().blocks[sel.start.block].is_text_editable() {
                 return;
             }
-            let killed =
-                model.active_doc().blocks[sel.start.block].text[sel.start.offset..sel.end.offset]
-                    .to_owned();
+            let killed = model.active_doc().blocks[sel.start.block].text
+                [sel.start.offset..sel.end.offset]
+                .to_owned();
             let uid = model.active_doc().blocks[sel.start.block].uid;
             app.set_active_cursor_and_mark(sel.end, Some(sel.start));
             let _ = app.update(Message::ContextCut);
@@ -556,9 +604,9 @@ fn execute_context_menu_op(app: &mut FolioApp, model: &mut ReferenceUiModel, op:
             let Some(sel) = live_single_block_selection(app, user_len) else {
                 return;
             };
-            let copied =
-                model.active_doc().blocks[sel.start.block].text[sel.start.offset..sel.end.offset]
-                    .to_owned();
+            let copied = model.active_doc().blocks[sel.start.block].text
+                [sel.start.offset..sel.end.offset]
+                .to_owned();
             app.set_active_cursor_and_mark(sel.end, Some(sel.start));
             let _ = app.update(Message::ContextCopy);
             assert_eq!(
@@ -612,7 +660,8 @@ pub fn execute_markdown_and_raw_action(
             if model.active_doc().blocks[b_idx].kind != BlockType::Text {
                 return;
             }
-            let (prefix, target_kind) = MD_PREFIX_SHORTCUTS[shortcut_idx % MD_PREFIX_SHORTCUTS.len()];
+            let (prefix, target_kind) =
+                MD_PREFIX_SHORTCUTS[shortcut_idx % MD_PREFIX_SHORTCUTS.len()];
             app.set_active_cursor_and_mark(DocPos::new(b_idx, 0), None);
             for ch in prefix.chars() {
                 let stroke = if ch == ' ' {
@@ -634,7 +683,8 @@ pub fn execute_markdown_and_raw_action(
             }
             let before_conv = model.active_doc().blocks.clone();
             let uid = model.active_doc_mut().alloc_uid();
-            model.active_doc_mut().blocks[b_idx] = ModelBlock::with_uid(uid, target_kind, orig_text);
+            model.active_doc_mut().blocks[b_idx] =
+                ModelBlock::with_uid(uid, target_kind, orig_text);
             model.active_doc_mut().record_mutation(before_conv);
             model.sync_search_after_context_change(model.search.focused_idx);
         }
@@ -650,13 +700,19 @@ pub fn execute_markdown_and_raw_action(
             let after_idx = block_slot % user_len;
             let trigger_str = ENTER_TRIGGER_TEXTS[trigger_idx % ENTER_TRIGGER_TEXTS.len()];
             // Insert a fresh empty Text block, type trigger text, then press Enter.
-            let _ = app.update(Message::InsertBlockType(pane_id, after_idx, BlockType::Text));
+            let _ = app.update(Message::InsertBlockType(
+                pane_id,
+                after_idx,
+                BlockType::Text,
+            ));
             let new_idx = model
                 .active_doc_mut()
                 .insert_block(after_idx, BlockType::Text, "")
                 .block;
             app.type_in_block_at(new_idx, 0, trigger_str);
-            model.active_doc_mut().type_in_block(new_idx, 0, trigger_str);
+            model
+                .active_doc_mut()
+                .type_in_block(new_idx, 0, trigger_str);
             app.set_active_cursor_and_mark(DocPos::new(new_idx, trigger_str.len()), None);
             app.dispatch_editor_key_stroke(KeyStroke::new(Key::Enter, Modifiers::NONE));
             let _ = model
@@ -741,7 +797,11 @@ fn execute_raw_edit_lifecycle(
         }
     } else {
         let pane_id = app.workspace.focused_pane;
-        let _ = app.update(Message::InsertBlockType(pane_id, after_idx, BlockType::Table));
+        let _ = app.update(Message::InsertBlockType(
+            pane_id,
+            after_idx,
+            BlockType::Table,
+        ));
         let default_table = "| Column 1 | Column 2 |\n|  |  |";
         let tbl_idx = model
             .active_doc_mut()
@@ -804,9 +864,12 @@ pub fn execute_spell_action(app: &mut FolioApp, model: &mut ReferenceUiModel, ac
                 raw_range.clone(),
                 &replacement,
             ) {
-                model
-                    .search
-                    .adjust_ignores_for_block_edit(doc_id, uid, raw_range, replacement.len());
+                model.search.adjust_ignores_for_block_edit(
+                    doc_id,
+                    uid,
+                    raw_range,
+                    replacement.len(),
+                );
                 model.sync_search_after_context_change(model.search.focused_idx);
             }
         }
@@ -965,7 +1028,11 @@ fn execute_type_and_accept_ghost(
 // Action Group 5: Live Citations, `[@` Autocomplete & CitationEditor
 // =========================================================================
 
-pub fn execute_citation_action(app: &mut FolioApp, model: &mut ReferenceUiModel, action: &UiAction) {
+pub fn execute_citation_action(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    action: &UiAction,
+) {
     match action {
         UiAction::TriggerCitationAutocomplete {
             block_slot,
@@ -1003,9 +1070,12 @@ pub fn execute_citation_action(app: &mut FolioApp, model: &mut ReferenceUiModel,
             model
                 .active_doc_mut()
                 .type_in_block(cur.block, cur.offset, &insertion);
-            model
-                .search
-                .adjust_ignores_for_block_edit(doc_id, uid, cur.offset..cur.offset, insertion.len());
+            model.search.adjust_ignores_for_block_edit(
+                doc_id,
+                uid,
+                cur.offset..cur.offset,
+                insertion.len(),
+            );
             model.sync_search_after_context_change(model.search.focused_idx);
         }
         UiAction::EditCitationModal {

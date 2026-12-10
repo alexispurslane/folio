@@ -1,7 +1,7 @@
-use folio_core::{DocIndexSubscriber, DocPos, DocumentBuffer, DocumentIndexHub, EditOrigin, SharedDocument};
-use folio_typo::{
-    FontLibrary, HeightConvergenceWorker, SharedBlockCache, TypographyConfig,
+use folio_core::{
+    DocIndexSubscriber, DocPos, DocumentBuffer, DocumentIndexHub, EditOrigin, SharedDocument,
 };
+use folio_typo::{FontLibrary, HeightConvergenceWorker, SharedBlockCache, TypographyConfig};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};

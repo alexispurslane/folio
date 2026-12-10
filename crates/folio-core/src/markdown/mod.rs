@@ -999,8 +999,8 @@ pub fn build_bibliography_writeback(
                 );
             }
             let new_total = candidate.len();
-            let actual_new_len = (new_total as isize - old_total as isize + actual_old_len as isize)
-                .max(0) as usize;
+            let actual_new_len =
+                (new_total as isize - old_total as isize + actual_old_len as isize).max(0) as usize;
             Some(TreeWriteback {
                 doc_id,
                 base_buffer_id: snap.buffer_id(),

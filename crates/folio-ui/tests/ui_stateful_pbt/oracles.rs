@@ -226,7 +226,10 @@ fn assert_panes_and_doc_match(
             snap.active_doc_blocks, full_view,
             "step {step_idx} ({action:?}): settled DocumentBuffer blocks diverged from unified model + bibliography oracle"
         );
-        let expected_words: usize = expected_full_blocks.iter().map(ModelBlock::word_count).sum();
+        let expected_words: usize = expected_full_blocks
+            .iter()
+            .map(ModelBlock::word_count)
+            .sum();
         let expected_paras: usize = expected_full_blocks
             .iter()
             .filter(|b| b.is_non_empty())
@@ -347,7 +350,10 @@ fn assert_chrome_and_overlays_match(
     assert!(snap.recent_files.len() <= MAX_RECENT_FILES);
     assert!(!snap.overlays.is_dragging_tab);
 
-    if ctx.settled && snap.panels.outline_open && snap.active_doc_blocks.len() <= VIRTUAL_WINDOW_BLOCK_THRESHOLD {
+    if ctx.settled
+        && snap.panels.outline_open
+        && snap.active_doc_blocks.len() <= VIRTUAL_WINDOW_BLOCK_THRESHOLD
+    {
         let fresh_headings = app.recompute_active_headings();
         assert_eq!(
             snap.active_doc_headings, fresh_headings,
@@ -421,9 +427,7 @@ fn assert_search_oracle_matches(
                             .expect("resolvable match");
                         NaiveMatch {
                             block_idx: m.block_idx,
-                            block_uid: expected_full_blocks
-                                .get(m.block_idx)
-                                .map_or(0, |b| b.uid),
+                            block_uid: expected_full_blocks.get(m.block_idx).map_or(0, |b| b.uid),
                             raw_range: m.raw_range,
                             matched_text: m.matched_text,
                             expected_replacement: m.expanded_replacement,
@@ -451,8 +455,8 @@ fn assert_search_oracle_matches(
     }
 
     let overlay: Arc<SearchHighlightOverlay> = app.services.search_highlights.load_full();
-    let search_visible = model.settings.panels.outline_open
-        && model.settings.left_drawer_tab == LeftDrawer::Search;
+    let search_visible =
+        model.settings.panels.outline_open && model.settings.left_drawer_tab == LeftDrawer::Search;
     if !search_visible || app.search.matches.is_empty() {
         assert!(
             overlay.is_empty(),
@@ -690,7 +694,9 @@ fn assert_doc_map_oracle_matches(
         .active_doc()
         .blocks
         .iter()
-        .filter(|b| b.heading_level().is_some() && model.active_doc().collapsed_headings.contains(&b.uid))
+        .filter(|b| {
+            b.heading_level().is_some() && model.active_doc().collapsed_headings.contains(&b.uid)
+        })
         .count();
     let active_ids = app.active_doc_block_ids();
     let live_collapsed_count = active_ids
@@ -726,8 +732,9 @@ fn naive_hidden_block_indices(
         {
             let mut j = i + 1;
             while j < total {
-                if let folio_core::BlockData::Heading { level: next_lvl, .. } =
-                    source.snapshot.block(j).data
+                if let folio_core::BlockData::Heading {
+                    level: next_lvl, ..
+                } = source.snapshot.block(j).data
                     && next_lvl <= level
                 {
                     break;
@@ -743,11 +750,7 @@ fn naive_hidden_block_indices(
     hidden
 }
 
-fn assert_render_cache_matches(
-    app: &FolioApp,
-    snap: &FolioUiSnapshot,
-    ctx: &StepCheckCtx<'_>,
-) {
+fn assert_render_cache_matches(app: &FolioApp, snap: &FolioUiSnapshot, ctx: &StepCheckCtx<'_>) {
     let step_idx = ctx.step_idx;
     let action = ctx.action;
     for pane in &snap.panes {

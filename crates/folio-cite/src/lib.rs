@@ -49,6 +49,6 @@ pub use sync_cloud::{
     sync_cloud_collections,
 };
 pub use worker::{
-    CitationDocConfig, CitationDocOutput, CitationWorker, CitationWorkerHooks,
-    SharedCitationCache, build_inline_labels_map, citation_items_equal, collect_author_tokens,
+    CitationDocConfig, CitationDocOutput, CitationWorker, CitationWorkerHooks, SharedCitationCache,
+    build_inline_labels_map, citation_items_equal, collect_author_tokens,
 };

@@ -3,7 +3,9 @@ use folio_cite::{
     BibliographyPlacement, BookmarkCitation, CitationDocConfig, CitationKind, CitationSearchIndex,
     CitationStyle, CitationWorker, CitationWorkerHooks, SharedCitationCache, SourceKind,
 };
-use folio_core::{DocIndexSubscriber, DocPos, DocumentBuffer, DocumentIndexHub, EditOrigin, SharedDocument};
+use folio_core::{
+    DocIndexSubscriber, DocPos, DocumentBuffer, DocumentIndexHub, EditOrigin, SharedDocument,
+};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -47,9 +49,9 @@ fn wait_idle(worker: &CitationWorker) {
 #[test]
 fn citation_worker_formats_broadcast_edits_emits_writeback_and_stops_at_fixed_point() {
     let hub = DocumentIndexHub::new();
-    let index = Arc::new(ArcSwap::from_pointee(CitationSearchIndex::build(
-        vec![sample_citation("smith2020", "Alice Smith", "Book One")],
-    )));
+    let index = Arc::new(ArcSwap::from_pointee(CitationSearchIndex::build(vec![
+        sample_citation("smith2020", "Alice Smith", "Book One"),
+    ])));
     let cache = Arc::new(SharedCitationCache::new());
     let authors_seen: Arc<Mutex<Vec<HashSet<String>>>> = Arc::new(Mutex::new(Vec::new()));
     let authors_cb = Arc::clone(&authors_seen);
@@ -71,7 +73,11 @@ fn citation_worker_formats_broadcast_edits_emits_writeback_and_stops_at_fixed_po
     ));
     hub.register(Arc::clone(&worker) as Arc<dyn DocIndexSubscriber>);
 
-    let shared = SharedDocument::new(1, DocumentBuffer::from_markdown("Intro paragraph."), Arc::clone(&hub));
+    let shared = SharedDocument::new(
+        1,
+        DocumentBuffer::from_markdown("Intro paragraph."),
+        Arc::clone(&hub),
+    );
     hub.activate_document(1, shared.snapshot(), 0..1);
     wait_idle(&worker);
     assert!(cache.doc_output(1).occurrences.is_empty());
@@ -92,15 +98,16 @@ fn citation_worker_formats_broadcast_edits_emits_writeback_and_stops_at_fixed_po
     assert_eq!(out.occurrences.len(), 1);
     assert!(!out.inline_labels.is_empty());
     assert!(out.cited_authors.contains("smith"));
-    assert!(authors_seen.lock().unwrap().iter().any(|s| s.contains("smith")));
+    assert!(
+        authors_seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.contains("smith"))
+    );
 
     let snap = shared.snapshot();
-    assert!(cache.block_has_citations(
-        snap.block(0).generation,
-        1,
-        snap.version,
-        || false,
-    ));
+    assert!(cache.block_has_citations(snap.block(0).generation, 1, snap.version, || false,));
 
     // Apply emitted persistent bibliography writeback -> O(1) root swap!
     let writebacks = hub.drain_writebacks(16);
@@ -121,9 +128,9 @@ fn citation_worker_formats_broadcast_edits_emits_writeback_and_stops_at_fixed_po
 #[test]
 fn citation_worker_patches_incrementally_and_skips_reformat_on_prose_edit() {
     let hub = DocumentIndexHub::new();
-    let index = Arc::new(ArcSwap::from_pointee(CitationSearchIndex::build(
-        vec![sample_citation("smith2020", "Alice Smith", "Book One")],
-    )));
+    let index = Arc::new(ArcSwap::from_pointee(CitationSearchIndex::build(vec![
+        sample_citation("smith2020", "Alice Smith", "Book One"),
+    ])));
     let cache = Arc::new(SharedCitationCache::new());
     let usages_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let usages_cb = Arc::clone(&usages_calls);
@@ -197,9 +204,9 @@ fn citation_worker_patches_incrementally_and_skips_reformat_on_prose_edit() {
 #[test]
 fn citation_worker_flush_sync_reconciles_immediately_before_save() {
     let hub = DocumentIndexHub::new();
-    let index = Arc::new(ArcSwap::from_pointee(CitationSearchIndex::build(
-        vec![sample_citation("knuth1984", "Donald Knuth", "The TeXbook")],
-    )));
+    let index = Arc::new(ArcSwap::from_pointee(CitationSearchIndex::build(vec![
+        sample_citation("knuth1984", "Donald Knuth", "The TeXbook"),
+    ])));
     let cache = Arc::new(SharedCitationCache::new());
     let worker = Arc::new(CitationWorker::spawn(
         Arc::clone(&cache),

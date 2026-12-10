@@ -109,9 +109,8 @@ fn pump_all_four_workers(app: &mut FolioApp) {
 
 #[test]
 fn single_shared_document_edit_drives_all_four_subscribed_workers_without_loops() {
-    let (mut app, _dir) = boot_app_with_seeded_library(
-        "# Draft\n\nOpening paragraph about typography.\n",
-    );
+    let (mut app, _dir) =
+        boot_app_with_seeded_library("# Draft\n\nOpening paragraph about typography.\n");
     let _ = app.update(Message::OpenSearchPanel { replace: false });
     let _ = app.update(Message::SearchQueryChanged("typography".into()));
     pump_all_four_workers(&mut app);
@@ -155,15 +154,21 @@ fn single_shared_document_edit_drives_all_four_subscribed_workers_without_loops(
         "CitationWorker TreeWriteback must install managed bibliography blocks"
     );
     assert!(
-        app.services
-            .citation_cache
-            .block_has_citations(block1_gen, doc_id.0, settled_version, || false),
+        app.services.citation_cache.block_has_citations(
+            block1_gen,
+            doc_id.0,
+            settled_version,
+            || false
+        ),
         "sparse citation cache must report cited block 1 as cited without fallback"
     );
     assert!(
-        !app.services
-            .citation_cache
-            .block_has_citations(block0_gen, doc_id.0, settled_version, || true),
+        !app.services.citation_cache.block_has_citations(
+            block0_gen,
+            doc_id.0,
+            settled_version,
+            || true
+        ),
         "sparse citation cache must report uncited heading block 0 as uncited without fallback"
     );
 
@@ -207,9 +212,8 @@ fn single_shared_document_edit_drives_all_four_subscribed_workers_without_loops(
 
 #[test]
 fn concurrent_edit_while_height_writeback_is_in_flight_rebases_without_losing_keystrokes() {
-    let (mut app, _dir) = boot_app_with_seeded_library(
-        "# Title\n\nFirst paragraph.\n\nSecond paragraph.\n",
-    );
+    let (mut app, _dir) =
+        boot_app_with_seeded_library("# Title\n\nFirst paragraph.\n\nSecond paragraph.\n");
     pump_all_four_workers(&mut app);
 
     let doc_id = app.inspect_ui_state().active_doc_id.expect("active doc");

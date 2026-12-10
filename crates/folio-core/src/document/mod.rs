@@ -32,7 +32,9 @@ pub use text_utils::{
 use crate::block_eval::BlockEvalPool;
 use crate::doc_hub::{EditOrigin, TreePatch, TreeWriteback, WritebackOutcome};
 use crate::markdown::reconcile_bibliography;
-use crate::sum_tree::{BlockRangeIter, BlockSumTree, BlockSummary, MeasuredHeightEntry, TreeRootPin};
+use crate::sum_tree::{
+    BlockRangeIter, BlockSumTree, BlockSummary, MeasuredHeightEntry, TreeRootPin,
+};
 use ropey::Rope;
 use std::borrow::Cow;
 use std::collections::HashSet;
