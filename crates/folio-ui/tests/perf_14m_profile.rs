@@ -47,6 +47,51 @@ fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.0
 }
 
+fn t_crit_975(df: usize) -> f64 {
+    match df {
+        1 => 12.7062,
+        2 => 4.3027,
+        3 => 3.1824,
+        4 => 2.7764,
+        5 => 2.5706,
+        6 => 2.4469,
+        7 => 2.3646,
+        8 => 2.3060,
+        9 => 2.2622,
+        10..=14 => 2.1788,
+        15..=24 => 2.0860,
+        25..=39 => 2.0423,
+        40..=59 => 2.0096, // exact for df=49 (n=50)
+        60..=100 => 1.9899,
+        101..=150 => 1.9801, // exact for df=119 (n=120)
+        151..=300 => 1.9699, // exact for df=239 (n=240)
+        _ => 1.9600,
+    }
+}
+
+/// Computes `(geometric_mean, pi95_low, pi95_high)` using the exact log-normal Student-t
+/// 95% prediction interval: `exp(mean(ln x) +/- t_{0.975, n-1} * s_{ln x} * sqrt(1 + 1/n))`.
+fn log_t_pi95(samples: &[f64]) -> (f64, f64, f64) {
+    let n = samples.len();
+    if n == 0 {
+        return (0.0, 0.0, 0.0);
+    }
+    let logs: Vec<f64> = samples.iter().map(|&x| x.max(1e-4).ln()).collect();
+    let mean_ln = logs.iter().sum::<f64>() / n as f64;
+    if n == 1 {
+        let g = mean_ln.exp();
+        return (g, g, g);
+    }
+    let var_ln = logs.iter().map(|&y| (y - mean_ln).powi(2)).sum::<f64>() / (n - 1) as f64;
+    let sd_ln = var_ln.sqrt();
+    let half = t_crit_975(n - 1) * sd_ln * (1.0 + 1.0 / n as f64).sqrt();
+    (
+        mean_ln.exp(),
+        (mean_ln - half).exp(),
+        (mean_ln + half).exp(),
+    )
+}
+
 fn summarize(label: &str, samples_ms: &[f64]) {
     let mut sorted = samples_ms.to_vec();
     sorted.sort_by(|a, b| a.total_cmp(b));
@@ -57,8 +102,9 @@ fn summarize(label: &str, samples_ms: &[f64]) {
     let max = sorted.last().copied().unwrap_or(0.0);
     let sum: f64 = sorted.iter().sum();
     let avg = if n > 0 { sum / n as f64 } else { 0.0 };
+    let (gmean, pi_lo, pi_hi) = log_t_pi95(samples_ms);
     println!(
-        "{label:44} | avg={avg:7.2} ms  p50={p50:7.2} ms  p95={p95:7.2} ms  max={max:7.2} ms  min={min:7.2} ms"
+        "{label:44} | p50={p50:7.2}  gmean={gmean:7.2}  PI95=[{pi_lo:6.2}, {pi_hi:7.2}]  p95={p95:7.2}  max={max:7.2}  (avg={avg:.2}, min={min:.2})"
     );
 }
 
@@ -477,8 +523,7 @@ fn profile_navigation_and_workers(app: &mut FolioApp, pane: folio_ui::workspace:
 
 fn settle_search(app: &mut FolioApp) {
     let start = Instant::now();
-    while app.services.search_worker.has_pending_work()
-        && start.elapsed() < Duration::from_secs(10)
+    while app.services.search_worker.has_pending_work() && start.elapsed() < Duration::from_secs(10)
     {
         std::thread::sleep(Duration::from_micros(50));
     }
@@ -570,7 +615,10 @@ fn profile_incremental_and_replace(app: &mut FolioApp) {
         replace_one_settled.push(ms(t.elapsed()));
     }
     summarize("1-block Replace Focused (UI step, 10x)", &replace_one_ui);
-    summarize("1-block Replace Focused (settled, 10x)", &replace_one_settled);
+    summarize(
+        "1-block Replace Focused (settled, 10x)",
+        &replace_one_settled,
+    );
 }
 
 fn bench_cold_open_spell_save_n10(path: &std::path::Path) -> (FolioApp, tempfile::TempDir) {
@@ -693,7 +741,9 @@ fn bench_interactive_n50(app: &mut FolioApp) {
         .map_or(1, |d| d.doc.read(DocumentBuffer::block_count));
     let _ = app.update(Message::StepFontSize(1.0));
     let start_blk = block_count / 2;
-    let span = (block_count.saturating_sub(10)).saturating_sub(start_blk).max(50);
+    let span = (block_count.saturating_sub(10))
+        .saturating_sub(start_blk)
+        .max(50);
     let mut jump_ms = Vec::with_capacity(50);
     for i in 0..50 {
         let target = (start_blk + (span * i) / 50).min(block_count.saturating_sub(1));
@@ -724,7 +774,10 @@ fn bench_workers_and_replace_n10_n50(app: &mut FolioApp) {
         search_full_ms.push(ms(t.elapsed()));
         expected_hits = app.search.matches.len();
     }
-    assert!(expected_hits >= 90, "expected >= 90 matches, got {expected_hits}");
+    assert!(
+        expected_hits >= 90,
+        "expected >= 90 matches, got {expected_hits}"
+    );
     summarize("Full regex search (n=10)", &search_full_ms);
 
     // 2. Full Replace All (n=10, alternating foundations <-> bedrock across all matches)
