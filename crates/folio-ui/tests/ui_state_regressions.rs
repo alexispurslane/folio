@@ -1229,3 +1229,44 @@ fn splitting_pane_and_context_select_all_dismiss_citation_autocomplete() {
         "splitting a pane must dismiss citation autocomplete from the previous pane"
     );
 }
+
+#[test]
+fn dropping_folio_app_releases_index_hub_and_worker_snapshots() {
+    let dir = TempDir::new().expect("tempdir");
+    let doc_path = dir.path().join("doc.md");
+    std::fs::write(&doc_path, "Hello world.\n").expect("write doc");
+    let app = boot_test_app(dir.path().join("settings.json"), vec![doc_path]);
+    let weak_hub = Arc::downgrade(&app.services.index_hub);
+    let weak_cite = Arc::downgrade(&app.services.citation_worker);
+    let weak_spell = Arc::downgrade(&app.services.spell_worker);
+    let weak_height = Arc::downgrade(&app.services.height_worker);
+
+    drop(app);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    while (weak_hub.upgrade().is_some()
+        || weak_cite.upgrade().is_some()
+        || weak_spell.upgrade().is_some()
+        || weak_height.upgrade().is_some())
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    assert!(
+        weak_hub.upgrade().is_none(),
+        "DocumentIndexHub must drop when FolioApp drops (no Arc cycle through CitationWorkerHooks)"
+    );
+    assert!(
+        weak_cite.upgrade().is_none(),
+        "CitationWorker must drop when FolioApp drops"
+    );
+    assert!(
+        weak_spell.upgrade().is_none(),
+        "SpellWorker must drop when FolioApp drops"
+    );
+    assert!(
+        weak_height.upgrade().is_none(),
+        "HeightConvergenceWorker must drop when FolioApp drops"
+    );
+}

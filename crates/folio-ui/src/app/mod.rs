@@ -824,9 +824,9 @@ fn build_render_services(init: RenderServicesInit<'_>) -> Arc<SharedRenderServic
         labels_provider,
     ));
 
-    let hub_for_authors = Arc::clone(&init.index_hub);
-    let spell_for_authors = Arc::clone(&spell_worker);
-    let height_for_labels = Arc::clone(&height_worker);
+    let hub_for_authors = Arc::downgrade(&init.index_hub);
+    let spell_for_authors = Arc::downgrade(&spell_worker);
+    let height_for_labels = Arc::downgrade(&height_worker);
     let tags_for_usages = Arc::clone(&doc_usage_tags);
     let writer_for_usages = init.store_writer;
     let citation_worker = Arc::new(CitationWorker::spawn(
@@ -839,12 +839,18 @@ fn build_render_services(init: RenderServicesInit<'_>) -> Arc<SharedRenderServic
         },
         CitationWorkerHooks {
             on_cited_authors: Some(Arc::new(move |doc_id, authors| {
-                if hub_for_authors.active_doc_id() == doc_id {
-                    spell_for_authors.set_cited_authors(authors);
+                if hub_for_authors
+                    .upgrade()
+                    .is_some_and(|hub| hub.active_doc_id() == doc_id)
+                    && let Some(spell) = spell_for_authors.upgrade()
+                {
+                    spell.set_cited_authors(authors);
                 }
             })),
             on_labels_changed: Some(Arc::new(move |doc_id, _epoch| {
-                height_for_labels.notify_labels_changed(doc_id);
+                if let Some(height) = height_for_labels.upgrade() {
+                    height.notify_labels_changed(doc_id);
+                }
             })),
             on_usages_changed: Some(Arc::new(move |doc_id, keys| {
                 let doc_tag = tags_for_usages
