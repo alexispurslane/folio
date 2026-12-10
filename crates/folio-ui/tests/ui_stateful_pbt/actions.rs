@@ -407,6 +407,9 @@ fn arb_typo_mutation() -> impl Strategy<Value = TypoMutation> {
             Just(ArticleFont::IaWriterQuattro),
             Just(ArticleFont::IaWriterDuospace),
             Just(ArticleFont::IaWriterMono),
+            Just(ArticleFont::IosevkaEtoile),
+            Just(ArticleFont::IosevkaComfyDuo),
+            Just(ArticleFont::CourierPrime),
             Just(ArticleFont::StixTwoText),
         ]
         .prop_map(TypoMutation::Font),

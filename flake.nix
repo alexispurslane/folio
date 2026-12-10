@@ -41,12 +41,36 @@
             pkgs.dbus
           ];
 
+          iosevkaEtoileProse =
+            let
+              src = pkgs.iosevka-bin.override { variant = "Etoile"; };
+            in
+            pkgs.runCommand "folio-iosevka-etoile-prose" { } ''
+              mkdir -p "$out/share/fonts/truetype"
+              ln -s "${src}/share/fonts/truetype/IosevkaEtoile-Regular.ttc" "$out/share/fonts/truetype/"
+              ln -s "${src}/share/fonts/truetype/IosevkaEtoile-Bold.ttc" "$out/share/fonts/truetype/"
+            '';
+
+          iosevkaComfyDuoProse =
+            let
+              src = pkgs.iosevka-comfy.comfy-wide-motion-duo;
+            in
+            pkgs.runCommand "folio-iosevka-comfy-duo-prose" { } ''
+              mkdir -p "$out/share/fonts/truetype"
+              for style in normalregularupright normalregularitalic normalboldupright normalbolditalic; do
+                ln -s "${src}/share/fonts/truetype/iosevka-comfy-wide-motion-duo-$style.ttf" "$out/share/fonts/truetype/"
+              done
+            '';
+
           bundledFonts = pkgs.symlinkJoin {
             name = "folio-bundled-fonts";
             paths = [
               pkgs.ia-writer-quattro
               pkgs.ia-writer-duospace
               pkgs.ia-writer-mono
+              iosevkaEtoileProse
+              iosevkaComfyDuoProse
+              pkgs.courier-prime
               pkgs.inter
               pkgs.stix-two
             ];

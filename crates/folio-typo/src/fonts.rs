@@ -17,6 +17,9 @@ pub enum ArticleFont {
     IaWriterQuattro,
     IaWriterDuospace,
     IaWriterMono,
+    IosevkaEtoile,
+    IosevkaComfyDuo,
+    CourierPrime,
     StixTwoText,
 }
 
@@ -26,15 +29,21 @@ impl ArticleFont {
             Self::IaWriterQuattro => "iA Writer Quattro",
             Self::IaWriterDuospace => "iA Writer Duospace",
             Self::IaWriterMono => "iA Writer Mono",
+            Self::IosevkaEtoile => "Iosevka Etoile",
+            Self::IosevkaComfyDuo => "Iosevka Comfy Duo",
+            Self::CourierPrime => "Courier Prime",
             Self::StixTwoText => "STIX Two Text",
         }
     }
 
-    pub fn all() -> [Self; 4] {
+    pub fn all() -> [Self; 7] {
         [
             Self::IaWriterQuattro,
             Self::IaWriterDuospace,
             Self::IaWriterMono,
+            Self::IosevkaEtoile,
+            Self::IosevkaComfyDuo,
+            Self::CourierPrime,
             Self::StixTwoText,
         ]
     }
@@ -225,7 +234,24 @@ fn classify_registered_family(
                 }
             })
             .or_insert_with(|| name.to_owned());
-    } else if lower.contains("duo") {
+    } else if lower.contains("iosevka comfy") && lower.contains("duo") {
+        family_by_preset
+            .entry(ArticleFont::IosevkaComfyDuo)
+            .and_modify(|cur| {
+                if !lower.ends_with(" ex") {
+                    *cur = name.to_owned();
+                }
+            })
+            .or_insert_with(|| name.to_owned());
+    } else if lower.contains("iosevka etoile") && !lower.contains("oblique") {
+        family_by_preset
+            .entry(ArticleFont::IosevkaEtoile)
+            .or_insert_with(|| name.to_owned());
+    } else if lower.contains("courier prime") {
+        family_by_preset
+            .entry(ArticleFont::CourierPrime)
+            .or_insert_with(|| name.to_owned());
+    } else if lower.contains("ia writer duo") || lower.contains("duospace") {
         family_by_preset
             .entry(ArticleFont::IaWriterDuospace)
             .or_insert_with(|| name.to_owned());

@@ -46,6 +46,53 @@ fn loads_bundled_ia_writer_inter_and_stix_two_math_fonts() {
 }
 
 #[test]
+fn loads_bundled_serif_and_slab_fonts_without_colliding_with_ia_writer_duo() {
+    let lib = FontLibrary::load_default();
+    let etoile = lib.family_name(ArticleFont::IosevkaEtoile).to_lowercase();
+    assert!(
+        etoile.contains("iosevka etoile") && !etoile.contains("oblique"),
+        "expected Iosevka Etoile upright family, got {etoile:?}"
+    );
+    let comfy = lib.family_name(ArticleFont::IosevkaComfyDuo).to_lowercase();
+    assert!(
+        comfy.contains("iosevka comfy") && comfy.contains("duo"),
+        "expected Iosevka Comfy Wide Motion Duo family, got {comfy:?}"
+    );
+    let courier = lib.family_name(ArticleFont::CourierPrime).to_lowercase();
+    assert!(
+        courier.contains("courier prime"),
+        "expected Courier Prime family, got {courier:?}"
+    );
+    let ia_duo = lib
+        .family_name(ArticleFont::IaWriterDuospace)
+        .to_lowercase();
+    assert!(
+        ia_duo.contains("ia writer") && ia_duo.contains("duo"),
+        "iA Writer Duospace must not collide with Iosevka Comfy Duo, got {ia_duo:?}"
+    );
+
+    let mut engine = ParagraphLayoutEngine::new(lib);
+    let raw = "Regular **bold** and *italic* literary prose.";
+    let parsed = parse_block(raw);
+    let proj = project_block(raw, &parsed, None, |_| None);
+    for font in [
+        ArticleFont::IosevkaEtoile,
+        ArticleFont::IosevkaComfyDuo,
+        ArticleFont::CourierPrime,
+    ] {
+        let cfg = TypographyConfig {
+            article_font: font,
+            ..TypographyConfig::default()
+        };
+        let shaped = engine.layout_projection(&proj, &cfg);
+        assert!(
+            !shaped.lines.is_empty() && shaped.lines[0].glyphs.len() >= 10,
+            "expected shaped glyphs for {font:?}"
+        );
+    }
+}
+
+#[test]
 fn liang_hyphenation_splits_long_english_words_at_valid_syllable_boundaries() {
     let breaks = hyphenate_word_en_us("typography");
     assert!(
