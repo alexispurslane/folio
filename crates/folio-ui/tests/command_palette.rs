@@ -570,3 +570,127 @@ fn command_palette_spotlight_ui_renders_pills_paths_navigation_and_keymap_hotkey
     let _ = app.update(Message::DismissOverlay);
     assert!(!app.is_command_palette_open());
 }
+
+#[test]
+fn command_palette_global_hotkeys_ignore_remapped_physical_escape_and_work_from_captured_inputs() {
+    use folio_ui::app::map_global_keyboard_event;
+    use iced::{Event, Size, event, keyboard, window};
+    use iced_test::Simulator;
+
+    // 1. A synthesized/remapped key whose logical key is 'p' or 'x' must never trigger
+    //    DismissOverlay merely because its physical scancode is Code::Escape (as with wtype
+    //    or XKB Escape remaps), and must open the palette even when a widget captured the event.
+    let ctrl_shift_p = Event::Keyboard(keyboard::Event::KeyPressed {
+        key: keyboard::Key::Character("p".into()),
+        modified_key: keyboard::Key::Character("p".into()),
+        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT,
+        text: Some("\u{10}".into()),
+        repeat: false,
+    });
+    assert!(matches!(
+        map_global_keyboard_event(
+            ctrl_shift_p.clone(),
+            event::Status::Captured,
+            window::Id::unique()
+        ),
+        Some(Message::Palette(PaletteMessage::Hotkey(
+            PaletteHotkey::CtrlShiftP
+        )))
+    ));
+
+    let alt_x = Event::Keyboard(keyboard::Event::KeyPressed {
+        key: keyboard::Key::Character("x".into()),
+        modified_key: keyboard::Key::Character("x".into()),
+        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::ALT,
+        text: Some("x".into()),
+        repeat: false,
+    });
+    assert!(matches!(
+        map_global_keyboard_event(alt_x.clone(), event::Status::Captured, window::Id::unique()),
+        Some(Message::Palette(PaletteMessage::Hotkey(
+            PaletteHotkey::AltX
+        )))
+    ));
+
+    // Real Escape (Named::Escape or Unidentified + Code::Escape) still fires DismissOverlay.
+    let named_esc = Event::Keyboard(keyboard::Event::KeyPressed {
+        key: keyboard::Key::Named(keyboard::key::Named::Escape),
+        modified_key: keyboard::Key::Named(keyboard::key::Named::Escape),
+        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::empty(),
+        text: None,
+        repeat: false,
+    });
+    assert!(matches!(
+        map_global_keyboard_event(named_esc, event::Status::Ignored, window::Id::unique()),
+        Some(Message::DismissOverlay)
+    ));
+    let unid_esc = Event::Keyboard(keyboard::Event::KeyPressed {
+        key: keyboard::Key::Unidentified,
+        modified_key: keyboard::Key::Unidentified,
+        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::empty(),
+        text: None,
+        repeat: false,
+    });
+    assert!(matches!(
+        map_global_keyboard_event(unid_esc, event::Status::Ignored, window::Id::unique()),
+        Some(Message::DismissOverlay)
+    ));
+
+    // 2. End-to-end through Simulator + map_global_keyboard_event: pressing Ctrl+Shift+P in CUA
+    //    (with editor focused) opens the palette once (no open+close double-fire) and pressing it
+    //    again toggles it closed; same for Alt+X in Emacs mode.
+    let tmp = TempDir::new().expect("tempdir");
+    let mut app = boot_palette_app(tmp.path().join("settings.json"), Vec::new());
+
+    let dispatch_key = |app: &mut FolioApp, ev: Event| {
+        let (status, mut msgs) = {
+            let mut sim = Simulator::with_size(
+                iced::Settings::default(),
+                Size::new(1280.0, 800.0),
+                app.view(),
+            );
+            let statuses = sim.simulate([ev.clone()]);
+            let status = statuses
+                .into_iter()
+                .fold(event::Status::Ignored, event::Status::merge);
+            (status, sim.into_messages().collect::<Vec<_>>())
+        };
+        if let Some(g) = map_global_keyboard_event(ev, status, window::Id::unique()) {
+            msgs.push(g);
+        }
+        for m in msgs {
+            let _ = app.update(m);
+        }
+    };
+
+    dispatch_key(&mut app, ctrl_shift_p.clone());
+    assert!(
+        app.is_command_palette_open(),
+        "Ctrl+Shift+P must open the Command Palette in CUA mode without double-firing"
+    );
+    dispatch_key(&mut app, ctrl_shift_p);
+    assert!(
+        !app.is_command_palette_open(),
+        "second Ctrl+Shift+P must toggle the Command Palette closed"
+    );
+
+    let _ = app.update(Message::SetKeymap(KeymapMode::Emacs));
+    dispatch_key(&mut app, alt_x.clone());
+    assert!(
+        app.is_command_palette_open(),
+        "Alt+X must open the Command Palette in Emacs mode without double-firing"
+    );
+    dispatch_key(&mut app, alt_x);
+    assert!(
+        !app.is_command_palette_open(),
+        "second Alt+X must toggle the Command Palette closed"
+    );
+}

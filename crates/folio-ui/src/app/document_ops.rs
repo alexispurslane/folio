@@ -707,9 +707,8 @@ impl FolioApp {
                 return self.update(Message::OpenSearchPanel { replace: true });
             }
             EditorCommand::OpenCommandPalette => {
-                return self.update(Message::Palette(
-                    crate::command_palette::PaletteMessage::Open,
-                ));
+                // Handled globally by `map_global_keyboard_event` as the single hotkey owner
+                // so Command Palette toggles cleanly from any focus state without double-firing.
             }
             _ => {}
         }

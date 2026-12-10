@@ -32,19 +32,25 @@ pub fn map_global_keyboard_event(
             text,
             ..
         }) => {
+            let unidentified_key = matches!(key, keyboard::Key::Unidentified)
+                && matches!(modified_key, keyboard::Key::Unidentified);
             let is_escape = matches!(key, keyboard::Key::Named(keyboard::key::Named::Escape))
                 || matches!(
                     modified_key,
                     keyboard::Key::Named(keyboard::key::Named::Escape)
                 )
-                || matches!(
-                    physical_key,
-                    keyboard::key::Physical::Code(keyboard::key::Code::Escape)
-                )
+                || (unidentified_key
+                    && matches!(
+                        physical_key,
+                        keyboard::key::Physical::Code(keyboard::key::Code::Escape)
+                    ))
                 || matches!(key, keyboard::Key::Character(ref c) if c.as_str() == "\u{1b}")
                 || text.as_deref() == Some("\u{1b}");
             if is_escape {
                 return Some(Message::DismissOverlay);
+            }
+            if let Some(msg) = map_global_palette_hotkey(&key, modifiers) {
+                return Some(msg);
             }
             if let Some(msg) = map_palette_navigation_key(&key, modifiers) {
                 return Some(msg);
@@ -71,12 +77,15 @@ fn map_global_function_key(
     if modifiers.control() || modifiers.alt() || modifiers.logo() {
         return None;
     }
+    let unidentified_key = matches!(key, keyboard::Key::Unidentified)
+        && matches!(modified_key, keyboard::Key::Unidentified);
     let is_f3 = matches!(key, keyboard::Key::Named(keyboard::key::Named::F3))
         || matches!(modified_key, keyboard::Key::Named(keyboard::key::Named::F3))
-        || matches!(
-            physical_key,
-            keyboard::key::Physical::Code(keyboard::key::Code::F3)
-        );
+        || (unidentified_key
+            && matches!(
+                physical_key,
+                keyboard::key::Physical::Code(keyboard::key::Code::F3)
+            ));
     if is_f3 {
         return Some(Message::StepSearchMatch {
             forward: !modifiers.shift(),
@@ -84,14 +93,44 @@ fn map_global_function_key(
     }
     let is_f7 = matches!(key, keyboard::Key::Named(keyboard::key::Named::F7))
         || matches!(modified_key, keyboard::Key::Named(keyboard::key::Named::F7))
-        || matches!(
-            physical_key,
-            keyboard::key::Physical::Code(keyboard::key::Code::F7)
-        );
+        || (unidentified_key
+            && matches!(
+                physical_key,
+                keyboard::key::Physical::Code(keyboard::key::Code::F7)
+            ));
     if is_f7 {
         return Some(Message::StepSpellingIssue {
             forward: !modifiers.shift(),
         });
+    }
+    None
+}
+
+fn map_global_palette_hotkey(
+    key: &keyboard::Key,
+    modifiers: keyboard::Modifiers,
+) -> Option<Message> {
+    let keyboard::Key::Character(c) = key else {
+        return None;
+    };
+    if (modifiers.control() || modifiers.logo())
+        && modifiers.shift()
+        && !modifiers.alt()
+        && c.eq_ignore_ascii_case("p")
+    {
+        return Some(Message::Palette(PaletteMessage::Hotkey(
+            PaletteHotkey::CtrlShiftP,
+        )));
+    }
+    if modifiers.alt()
+        && !modifiers.control()
+        && !modifiers.logo()
+        && !modifiers.shift()
+        && c.eq_ignore_ascii_case("x")
+    {
+        return Some(Message::Palette(PaletteMessage::Hotkey(
+            PaletteHotkey::AltX,
+        )));
     }
     None
 }
@@ -138,27 +177,12 @@ fn map_unhandled_global_shortcut(
         && !modifiers.alt()
         && let keyboard::Key::Character(c) = key
     {
-        if c.eq_ignore_ascii_case("p") && modifiers.shift() {
-            return Some(Message::Palette(PaletteMessage::Hotkey(
-                PaletteHotkey::CtrlShiftP,
-            )));
-        }
         if c.eq_ignore_ascii_case("f") && modifiers.shift() {
             return Some(Message::OpenSearchPanel { replace: false });
         }
         if c.eq_ignore_ascii_case("h") {
             return Some(Message::OpenSearchPanel { replace: true });
         }
-    }
-    if modifiers.alt()
-        && !modifiers.control()
-        && !modifiers.logo()
-        && let keyboard::Key::Character(c) = key
-        && c.eq_ignore_ascii_case("x")
-    {
-        return Some(Message::Palette(PaletteMessage::Hotkey(
-            PaletteHotkey::AltX,
-        )));
     }
     None
 }
