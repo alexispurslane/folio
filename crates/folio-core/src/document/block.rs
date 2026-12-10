@@ -5,6 +5,7 @@ use crate::markdown::CitationOccurrence;
 use ropey::Rope;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
+use std::fmt::Write as _;
 use std::ops::Range;
 
 /// Default logical line height (pixels) used to estimate heading heights.
@@ -627,41 +628,74 @@ impl BlockData {
         }
     }
 
-    pub fn to_markdown(&self, numbered_ordinal: usize) -> String {
+    /// Appends clean portable Markdown for this block directly into `out` without allocating a
+    /// temporary `String` per block.
+    pub fn write_markdown(&self, numbered_ordinal: usize, out: &mut String) {
         match self {
-            Self::Text { text } => text.to_string(),
+            Self::Text { text } | Self::BibliographyEntry { text, .. } => text.write_to(out),
             Self::Heading { level, text } => {
-                let hashes = "#".repeat((*level).clamp(1, 6) as usize);
-                format!("{hashes} {text}")
-            }
-            Self::BulletItem { text } => format!("- {text}"),
-            Self::NumberedItem { text } => format!("{numbered_ordinal}. {text}"),
-            Self::Quote { text } => text
-                .to_string()
-                .lines()
-                .map(|l| format!("> {l}"))
-                .collect::<Vec<_>>()
-                .join("\n"),
-            Self::Code { language, code } => {
-                if code.len_bytes() == 0 {
-                    format!("```{language}\n```")
-                } else {
-                    format!("```{language}\n{code}\n```")
+                for _ in 0..(*level).clamp(1, 6) {
+                    out.push('#');
                 }
+                out.push(' ');
+                text.write_to(out);
+            }
+            Self::BulletItem { text } => {
+                out.push_str("- ");
+                text.write_to(out);
+            }
+            Self::NumberedItem { text } => {
+                let _ = write!(out, "{numbered_ordinal}. ");
+                text.write_to(out);
+            }
+            Self::Quote { text } => {
+                let cow = text.as_cow();
+                for (idx, line) in cow.lines().enumerate() {
+                    if idx > 0 {
+                        out.push('\n');
+                    }
+                    out.push_str("> ");
+                    out.push_str(line);
+                }
+            }
+            Self::Code { language, code } => {
+                out.push_str("```");
+                out.push_str(language);
+                out.push('\n');
+                if code.len_bytes() > 0 {
+                    code.write_to(out);
+                    out.push('\n');
+                }
+                out.push_str("```");
             }
             Self::Latex { tex } => {
-                let s = tex.to_string();
-                if s.contains('\n') || s.is_empty() {
-                    format!("$$\n{s}\n$$")
+                let cow = tex.as_cow();
+                if cow.contains('\n') || cow.is_empty() {
+                    out.push_str("$$\n");
+                    out.push_str(&cow);
+                    out.push_str("\n$$");
                 } else {
-                    format!("$${s}$$")
+                    out.push_str("$$");
+                    out.push_str(&cow);
+                    out.push_str("$$");
                 }
             }
-            Self::Image { alt, path, .. } => format!("![{alt}]({path})"),
-            Self::Table { headers, rows, .. } => format_table_markdown(headers, rows),
-            Self::Divider => "---".to_owned(),
-            Self::BibliographyEntry { text, .. } => text.to_string(),
+            Self::Image { alt, path, .. } => {
+                out.push_str("![");
+                out.push_str(alt);
+                out.push_str("](");
+                out.push_str(path);
+                out.push(')');
+            }
+            Self::Table { headers, rows, .. } => write_table_markdown(headers, rows, out),
+            Self::Divider => out.push_str("---"),
         }
+    }
+
+    pub fn to_markdown(&self, numbered_ordinal: usize) -> String {
+        let mut out = String::with_capacity(self.editable_len().saturating_add(16));
+        self.write_markdown(numbered_ordinal, &mut out);
+        out
     }
 
     pub fn estimate_height_px(&self) -> f32 {
@@ -822,15 +856,32 @@ fn format_table_editable(headers: &[String], rows: &[Vec<String>]) -> String {
     lines.join("\n")
 }
 
-fn format_table_markdown(headers: &[String], rows: &[Vec<String>]) -> String {
-    let mut lines = Vec::with_capacity(rows.len() + 2);
-    lines.push(format!("| {} |", headers.join(" | ")));
-    let sep = vec!["---"; headers.len().max(1)].join(" | ");
-    lines.push(format!("| {sep} |"));
-    for row in rows {
-        lines.push(format!("| {} |", row.join(" | ")));
+fn write_table_markdown(headers: &[String], rows: &[Vec<String>], out: &mut String) {
+    write_pipe_row(headers, out);
+    out.push_str("\n| ");
+    let cols = headers.len().max(1);
+    for col in 0..cols {
+        if col > 0 {
+            out.push_str(" | ");
+        }
+        out.push_str("---");
     }
-    lines.join("\n")
+    out.push_str(" |");
+    for row in rows {
+        out.push('\n');
+        write_pipe_row(row, out);
+    }
+}
+
+fn write_pipe_row(cells: &[String], out: &mut String) {
+    out.push_str("| ");
+    for (idx, cell) in cells.iter().enumerate() {
+        if idx > 0 {
+            out.push_str(" | ");
+        }
+        out.push_str(cell);
+    }
+    out.push_str(" |");
 }
 
 fn parse_table_editable(raw: &str) -> Option<(Vec<String>, Vec<Vec<String>>)> {

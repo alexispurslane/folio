@@ -1407,27 +1407,52 @@ fn rope_line_col_to_char(rope: &Rope, line: usize, col: usize) -> usize {
     rope.line_to_char(line) + col.min(chars)
 }
 
+fn find_in_slice(
+    text: &str,
+    range: Range<usize>,
+    needle_lower: &str,
+    reverse: bool,
+) -> Option<Range<usize>> {
+    let sub = &text[range.clone()];
+    if needle_lower.is_ascii() && sub.is_ascii() {
+        let nb = needle_lower.as_bytes();
+        let eq = |w: &[u8]| w.iter().zip(nb).all(|(&a, &b)| a.to_ascii_lowercase() == b);
+        let mut wins = sub.as_bytes().windows(nb.len());
+        let rel = if reverse {
+            wins.rposition(eq)
+        } else {
+            wins.position(eq)
+        }?;
+        let s = range.start + rel;
+        return Some(s..(s + nb.len()));
+    }
+    let lower = sub.to_lowercase();
+    let rel = if reverse {
+        lower.rfind(needle_lower)
+    } else {
+        lower.find(needle_lower)
+    }?;
+    let s = floor_char_boundary(text, range.start + rel);
+    let e = floor_char_boundary(text, (s + needle_lower.len()).min(text.len()));
+    Some(s..e)
+}
+
 fn find_forward(doc: &DocumentBuffer, needle: &str, from: DocPos) -> Option<Range<DocPos>> {
     if needle.is_empty() {
         return None;
     }
     let needle_lower = needle.to_lowercase();
     let from = doc.clamp_pos(from);
-    for b_idx in from.block..doc.block_count() {
-        let text = doc.block_text(b_idx);
-        let lower = text.to_lowercase();
+    for (rel_idx, block) in doc.iter_blocks(from.block..doc.block_count()).enumerate() {
+        let b_idx = from.block + rel_idx;
+        let text = block.data.editable_text();
         let start_off = if b_idx == from.block {
-            from.offset.min(lower.len())
+            floor_char_boundary(&text, from.offset)
         } else {
             0
         };
-        if start_off <= lower.len()
-            && lower.is_char_boundary(start_off)
-            && let Some(rel) = lower[start_off..].find(&needle_lower)
-        {
-            let s = floor_char_boundary(&text, start_off + rel);
-            let e = floor_char_boundary(&text, (s + needle.len()).min(text.len()));
-            return Some(DocPos::new(b_idx, s)..DocPos::new(b_idx, e));
+        if let Some(hit) = find_in_slice(&text, start_off..text.len(), &needle_lower, false) {
+            return Some(DocPos::new(b_idx, hit.start)..DocPos::new(b_idx, hit.end));
         }
     }
     None
@@ -1441,18 +1466,13 @@ fn find_backward(doc: &DocumentBuffer, needle: &str, before: DocPos) -> Option<R
     let before = doc.clamp_pos(before);
     for b_idx in (0..=before.block).rev() {
         let text = doc.block_text(b_idx);
-        let lower = text.to_lowercase();
         let limit = if b_idx == before.block {
-            before.offset.min(lower.len())
+            floor_char_boundary(&text, before.offset)
         } else {
-            lower.len()
+            text.len()
         };
-        if lower.is_char_boundary(limit)
-            && let Some(pos) = lower[..limit].rfind(&needle_lower)
-        {
-            let s = floor_char_boundary(&text, pos);
-            let e = floor_char_boundary(&text, (s + needle.len()).min(text.len()));
-            return Some(DocPos::new(b_idx, s)..DocPos::new(b_idx, e));
+        if let Some(hit) = find_in_slice(&text, 0..limit, &needle_lower, true) {
+            return Some(DocPos::new(b_idx, hit.start)..DocPos::new(b_idx, hit.end));
         }
     }
     None

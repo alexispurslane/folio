@@ -230,6 +230,13 @@ pub fn export_hayagriva_yaml(citations: &[BookmarkCitation]) -> String {
 /// (`[@cite_key]`) is replaced by its chosen style's rendered citation (for example
 /// `(Bringhurst 2004)` or Markdown footnotes `[^1]`), followed by the formatted bibliography.
 pub fn export_markdown(doc: &DocumentBuffer, formatted: &FormattedDocumentCitations) -> String {
+    if doc.citation_count() == 0
+        && doc.bibliography_entry_count() == 0
+        && formatted.entries.is_empty()
+    {
+        return doc.to_markdown();
+    }
+    let managed_bib_heading = find_managed_bib_heading_idx(doc);
     let mut blocks_out: Vec<String> =
         Vec::with_capacity(doc.block_count() + formatted.entries.len());
     let mut occ_idx = 0usize;
@@ -249,11 +256,9 @@ pub fn export_markdown(doc: &DocumentBuffer, formatted: &FormattedDocumentCitati
         label
     };
 
-    for idx in 0..doc.block_count() {
-        let data = &doc.block(idx).data;
-        if matches!(data, BlockData::BibliographyEntry { .. })
-            || folio_core::is_managed_bibliography_heading(doc, idx)
-        {
+    for (idx, block) in doc.iter_blocks(0..doc.block_count()).enumerate() {
+        let data = &block.data;
+        if matches!(data, BlockData::BibliographyEntry { .. }) || managed_bib_heading == Some(idx) {
             numbered_ordinal = 0;
             continue;
         }
@@ -338,14 +343,13 @@ pub fn export_html(
     formatted: &FormattedDocumentCitations,
     title: &str,
 ) -> String {
+    let managed_bib_heading = find_managed_bib_heading_idx(doc);
     let occ_idx = Cell::new(0usize);
 
     let mut body = String::new();
-    for idx in 0..doc.block_count() {
-        let data = &doc.block(idx).data;
-        if matches!(data, BlockData::BibliographyEntry { .. })
-            || folio_core::is_managed_bibliography_heading(doc, idx)
-        {
+    for (idx, block) in doc.iter_blocks(0..doc.block_count()).enumerate() {
+        let data = &block.data;
+        if matches!(data, BlockData::BibliographyEntry { .. }) || managed_bib_heading == Some(idx) {
             continue;
         }
         let resolve = |_items: &[folio_core::CitationToken]| {
@@ -454,6 +458,15 @@ pub fn export_html(
         "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\" />\n<title>{}</title>\n<style>body {{ max-width: 68ch; margin: 4rem auto; padding: 0 1.5rem; font-family: 'iA Writer Quattro S', Georgia, serif; font-size: 18px; line-height: 1.65; color: #1c1917; background: #faf8f5; }} pre, code {{ font-family: 'iA Writer Mono V', monospace; }} table {{ border-collapse: collapse; width: 100%; }} th, td {{ border: 1px solid #d6d3d1; padding: 0.4rem 0.6rem; }}</style>\n</head>\n<body>\n{body}</body>\n</html>\n",
         escape_html(title)
     )
+}
+
+fn find_managed_bib_heading_idx(doc: &DocumentBuffer) -> Option<usize> {
+    if doc.bibliography_entry_count() == 0 {
+        return None;
+    }
+    let first_entry = *doc.bibliography_entry_indices().first()?;
+    let candidate = first_entry.checked_sub(1)?;
+    folio_core::is_managed_bibliography_heading(doc, candidate).then_some(candidate)
 }
 
 fn escape_bibtex(s: &str) -> String {

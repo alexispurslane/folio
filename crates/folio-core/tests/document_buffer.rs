@@ -728,3 +728,62 @@ fn block_text_uses_compact_storage_below_threshold_and_promotes_seamlessly_to_ro
     let roundtrip: BlockText = serde_json::from_str(&json).expect("deserialize BlockText");
     assert_eq!(roundtrip, short);
 }
+
+#[test]
+fn parallel_to_markdown_matches_sequential_across_split_numbered_lists_and_all_block_types() {
+    let mut blocks = Vec::with_capacity(6_000);
+    for g in 0..100usize {
+        blocks.push(BlockData::heading(
+            (g % 6 + 1) as u8,
+            format!("Heading {g}"),
+        ));
+        blocks.push(BlockData::text(format!(
+            "Body paragraph {g} with **bold** text."
+        )));
+        blocks.push(BlockData::quote(format!(
+            "Quote {g} line 1\nQuote {g} line 2"
+        )));
+        blocks.push(BlockData::bullet_item(format!("Bullet {g}")));
+        blocks.push(BlockData::code(
+            "rust",
+            if g % 5 == 0 {
+                ""
+            } else {
+                "let a = 1;\nlet b = 2;"
+            },
+        ));
+        blocks.push(BlockData::latex(if g % 2 == 0 {
+            "x^2 + y^2"
+        } else {
+            "a\n+\nb"
+        }));
+        blocks.push(BlockData::Image {
+            alt: format!("Pic {g}"),
+            path: format!("img_{}.png", g % 4),
+            raw_edit: None,
+        });
+        blocks.push(BlockData::Table {
+            headers: vec!["A".into(), "B".into()],
+            rows: vec![vec![format!("{g}"), "ok".into()]],
+            raw_edit: None,
+        });
+        blocks.push(BlockData::Divider);
+        // 51 contiguous numbered items so chunk splits hit mid-list ordinals!
+        for n in 0..51 {
+            blocks.push(BlockData::numbered_item(format!("Step {g}.{n}")));
+        }
+    }
+    let doc = DocumentBuffer::from_blocks(blocks);
+    let par_md = doc.to_markdown();
+    let seq_md = doc.to_markdown_sequential();
+    assert_eq!(
+        par_md, seq_md,
+        "parallel to_markdown must match sequential output byte-for-byte across numbered lists"
+    );
+
+    // Borrowed streaming JSON serializer must round-trip small doc identically.
+    let small = DocumentBuffer::from_markdown("# Title\n\nHello.\n\n1. One\n2. Two\n");
+    let json = small.to_folio_json().expect("serialize folio json");
+    let reloaded = DocumentBuffer::from_folio_json(&json).expect("reload folio json");
+    assert_eq!(reloaded.to_markdown(), small.to_markdown());
+}

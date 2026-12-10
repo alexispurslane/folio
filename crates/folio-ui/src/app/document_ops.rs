@@ -1230,15 +1230,31 @@ impl FolioApp {
         snapshot: folio_core::DocumentSnapshot,
         scope: ConvergenceScope,
     ) {
-        let pane_w = self
+        let (pane_w, viewport_center) = self
             .active_tab_model()
-            .and_then(|t| t.try_lock().ok().map(|m| m.last_viewport_width))
-            .filter(|&w| w > 240.0)
-            .unwrap_or(1280.0);
+            .and_then(|t| {
+                t.try_lock().ok().map(|m| {
+                    let w = if m.last_viewport_width > 240.0 {
+                        m.last_viewport_width
+                    } else {
+                        1280.0
+                    };
+                    let vp_h = f64::from(m.last_viewport_height.max(180.0));
+                    let doc_top = (m.scroll_y - 48.0).max(0.0);
+                    let vis = snapshot.visible_blocks(doc_top, vp_h);
+                    let center = if vis.is_empty() {
+                        m.session
+                            .cursor
+                            .block
+                            .min(snapshot.block_count().saturating_sub(1))
+                    } else {
+                        vis.start + vis.len() / 2
+                    };
+                    (w, center)
+                })
+            })
+            .unwrap_or((1280.0, 0));
         let active_doc_id = self.active_doc_id().map_or(0, |d| d.0);
-        let viewport_center = self
-            .active_viewport_blocks()
-            .map_or(0, |r| r.start + r.len() / 2);
         self.height_worker.submit_job(ConvergenceJob {
             snapshot,
             config: clamped_frame_typography(&self.typo, pane_w),
@@ -1281,10 +1297,11 @@ impl FolioApp {
     }
 
     pub(super) fn resubmit_active_convergence(&self) {
-        if let Some(open) = self.active_document()
-            && let Ok(buf) = open.doc.lock()
-        {
-            self.submit_convergence_snapshot(buf.snapshot(), ConvergenceScope::AllBlocks);
+        let snap = self
+            .active_document()
+            .and_then(|open| open.doc.lock().ok().map(|buf| buf.snapshot()));
+        if let Some(snap) = snap {
+            self.submit_convergence_snapshot(snap, ConvergenceScope::AllBlocks);
         }
     }
 
