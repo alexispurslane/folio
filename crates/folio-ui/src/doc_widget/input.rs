@@ -67,7 +67,9 @@ pub(crate) fn accept_active_word_ghost_in_tab(
     let doc_handle = tab.doc.clone();
     doc_handle.edit(EditOrigin::User, |doc| {
         if ghost.block >= doc.block_count()
-            || doc.block_text(ghost.block).get(ghost.word_raw_range.clone())
+            || doc
+                .block_text(ghost.block)
+                .get(ghost.word_raw_range.clone())
                 != Some(ghost.typed.as_str())
         {
             tab.active_word_ghost = None;
@@ -456,11 +458,14 @@ impl<Message> DocumentWidget<Message> {
         text: Option<&str>,
         ctx: &mut UpdateContext<'_, '_, Message>,
     ) {
-        let cleared_cit = if let Ok(mut tab) = self.tab.lock() {
+        let (cleared_cit, has_pending_prefix) = if let Ok(mut tab) = self.tab.lock() {
             tab.current_modifiers = modifiers;
-            tab.hovered_citation.take().is_some()
+            (
+                tab.hovered_citation.take().is_some(),
+                tab.keymap.pending_prefix().is_some(),
+            )
         } else {
-            false
+            (false, false)
         };
         if cleared_cit {
             ctx.shell
@@ -469,10 +474,15 @@ impl<Message> DocumentWidget<Message> {
                     hovered: None,
                 }));
         }
-        if self.flags.is_autocomplete_open() && self.handle_autocomplete_key(key, ctx.shell) {
+        if !has_pending_prefix
+            && self.flags.is_autocomplete_open()
+            && self.handle_autocomplete_key(key, ctx.shell)
+        {
             return;
         }
-        if !self.flags.is_autocomplete_open() && self.handle_shortcut_key(key, modifiers, ctx.shell)
+        if !has_pending_prefix
+            && !self.flags.is_autocomplete_open()
+            && self.handle_shortcut_key(key, modifiers, ctx.shell)
         {
             return;
         }

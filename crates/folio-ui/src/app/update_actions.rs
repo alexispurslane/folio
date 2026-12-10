@@ -1139,7 +1139,7 @@ impl FolioApp {
         };
         let doc_handle = tab.doc.clone();
         doc_handle.edit(EditOrigin::User, |doc| {
-            let mut fixed = 0usize;
+            let mut batch: Vec<(usize, std::ops::Range<usize>, String)> = Vec::new();
             for issue in issues.iter().rev() {
                 if issue.block >= doc.block_count()
                     || doc.block_text(issue.block).get(issue.raw_range.clone())
@@ -1151,13 +1151,12 @@ impl FolioApp {
                 else {
                     continue;
                 };
-                let r = DocPos::new(issue.block, issue.raw_range.start)
-                    ..DocPos::new(issue.block, issue.raw_range.end);
-                let out = doc.replace_range(r, &replacement, tab.session.cursor);
-                tab.session.cursor = out.new_cursor;
-                fixed += 1;
+                batch.push((issue.block, issue.raw_range.clone(), replacement));
             }
+            let fixed = batch.len();
             if fixed > 0 {
+                let out = doc.apply_text_replacements(&batch, tab.session.cursor);
+                tab.session.cursor = out.new_cursor;
                 tab.session.clear_selection();
                 tab.session.reset_kill_yank_chain();
                 tab.active_word_ghost = None;

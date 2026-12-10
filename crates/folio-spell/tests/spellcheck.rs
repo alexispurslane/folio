@@ -1580,3 +1580,85 @@ fn spell_worker_incremental_patch_respects_256_block_cap_epoch_and_small_minimap
         "small-doc incremental patch must update legacy DocumentMinimap error flags"
     );
 }
+
+#[test]
+fn superseded_incremental_spell_patch_never_double_shifts_doc_issues() {
+    use folio_core::{BlockData, DocPos};
+
+    let dict = Arc::new(SpellDictionary::from_entries([
+        ("the", 1),
+        ("of", 1),
+        ("and", 1),
+        ("in", 1),
+        ("mind", 1),
+        ("ontology", 1),
+        ("phenomenology", 1),
+        ("perception", 1),
+        ("structure", 1),
+        ("reflection", 1),
+    ]));
+    let cache = Arc::new(SharedSpellCache::new());
+    let worker = SpellWorker::spawn(Arc::clone(&dict), Arc::clone(&cache));
+    let submit_async = |doc: &DocumentBuffer| {
+        worker.submit(SpellJob {
+            snapshot: doc.snapshot(),
+            viewport_blocks: 0..20,
+            dict_epoch: 1,
+            personal: Arc::new(HashSet::new()),
+            session_ignore: Arc::new(HashSet::new()),
+            cited_authors: Arc::new(HashSet::new()),
+            enabled: true,
+        });
+    };
+
+    // Small document (<= MAX_LEGACY_MINIMAP_BLOCKS) with enough words per block so
+    // build_bounded_ngrams takes longer than the splice step, exposing any
+    // commit-before-supersession bug when a follow-up edit arrives mid-patch.
+    let mut blocks = vec![
+        BlockData::text(
+            "The phenomenology of perception and the structure of mind in reflection."
+        );
+        250
+    ];
+    blocks.push(BlockData::text("The ontolgy of perception."));
+    let mut doc = DocumentBuffer::from_blocks(blocks);
+    submit_async(&doc);
+    wait_for_worker_settle(&worker, "initial sweep must settle");
+    assert_eq!(cache.doc_issues().len(), 1);
+    assert_eq!(cache.doc_issues()[0].block, 250);
+
+    for round in 0..40 {
+        let prev_rev = cache.revision();
+        doc.replace_blocks_without_undo(0, 0, &[BlockData::text("The mind of perception.")]);
+        submit_async(&doc);
+        // Spin briefly until worker picks up job 1 (or finishes), then supersede it mid-patch.
+        for _ in 0..(round * 32) {
+            std::hint::spin_loop();
+            if cache.revision() != prev_rev {
+                break;
+            }
+        }
+        let end = doc.block_text_len(0);
+        doc.insert_text(DocPos::new(0, end), " mind");
+        submit_async(&doc);
+        wait_for_worker_settle(&worker, "burst must settle");
+
+        let expected_block = doc.block_count() - 1;
+        let issues = cache.doc_issues();
+        assert_eq!(
+            issues.len(),
+            1,
+            "round {round}: expected 1 issue, got {issues:?}"
+        );
+        assert_eq!(
+            issues[0].block, expected_block,
+            "round {round}: superseded incremental patch shifted issue to {} instead of {expected_block}",
+            issues[0].block
+        );
+        assert_eq!(
+            cache.minimap().blocks.len(),
+            doc.block_count(),
+            "round {round}: minimap block count drifted from DocumentBuffer"
+        );
+    }
+}

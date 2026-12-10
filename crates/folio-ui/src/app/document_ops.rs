@@ -457,6 +457,9 @@ impl FolioApp {
                 isearch_query,
                 ..
             } => {
+                if prefix.is_some() {
+                    self.autocomplete = None;
+                }
                 self.active_prefix = prefix;
                 self.active_isearch = isearch_query;
                 Task::none()

@@ -407,21 +407,15 @@ impl SpellWorkerLoop {
         }
 
         let prev_issues = self.cache.doc_issues();
-        if let Some(patched_issues) = splice_spell_issues(&prev_issues, delta, &dirty_matched) {
-            self.cache.doc_issues.store(Arc::new(patched_issues));
-        }
+        let patched_issues = splice_spell_issues(&prev_issues, delta, &dirty_matched);
 
         let total = job.snapshot.block_count();
-        if total <= MAX_LEGACY_MINIMAP_BLOCKS {
+        let (patched_map, next_ngrams) = if total <= MAX_LEGACY_MINIMAP_BLOCKS {
             let prev_map = self.cache.minimap();
             let patched_map =
                 splice_small_doc_minimap(&prev_map, delta, &job.snapshot, &self.dict, ctx);
-            self.cache.minimap.store(Arc::new(patched_map));
             let ngrams = self.build_bounded_ngrams(seq, job, ctx, total);
-            if self.is_superseded(seq) {
-                return true;
-            }
-            self.cache.ngrams.store(Arc::new(ngrams));
+            (Some(patched_map), Some(ngrams))
         } else if !dirty_range.is_empty() {
             let mut next_ngrams = (*self.cache.ngrams()).clone();
             record_range_ngrams(
@@ -431,7 +425,22 @@ impl SpellWorkerLoop {
                 &self.dict,
                 ctx,
             );
-            self.cache.ngrams.store(Arc::new(next_ngrams));
+            (None, Some(next_ngrams))
+        } else {
+            (None, None)
+        };
+        if self.is_superseded(seq) {
+            return true;
+        }
+
+        if let Some(issues) = patched_issues {
+            self.cache.doc_issues.store(Arc::new(issues));
+        }
+        if let Some(map) = patched_map {
+            self.cache.minimap.store(Arc::new(map));
+        }
+        if let Some(ngrams) = next_ngrams {
+            self.cache.ngrams.store(Arc::new(ngrams));
         }
 
         self.last_published = Some(LastSpellState {

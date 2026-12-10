@@ -252,8 +252,7 @@ impl FolioApp {
     pub fn forget_domain_sync(&mut self, url_or_domain: &str) {
         let dom = normalize_domain(url_or_domain);
         self.favicon_handles.remove(&dom);
-        let (n, clean_dom) =
-            forget_domain_blocking(&self.citation_store, &self.search_index, dom);
+        let (n, clean_dom) = forget_domain_blocking(&self.citation_store, &self.search_index, dom);
         let _ = self.update(Message::LibraryReloaded {
             toast: format!("Forgot {n} entries from {clean_dom}"),
             domains_to_warm: Vec::new(),
@@ -325,7 +324,12 @@ impl FolioApp {
 
     /// Edits an `Image` or `Table` block's transient `raw_edit` buffer directly and routes
     /// `DocumentSignal::DocumentMutated`.
-    pub fn edit_block_raw_transient(&mut self, block_idx: usize, byte_offset: usize, snippet: &str) {
+    pub fn edit_block_raw_transient(
+        &mut self,
+        block_idx: usize,
+        byte_offset: usize,
+        snippet: &str,
+    ) {
         self.apply_active_pane_edit(true, false, |buf, _| {
             if block_idx >= buf.block_count()
                 || !matches!(
@@ -360,10 +364,15 @@ impl FolioApp {
     /// `DocumentSignal` pipeline without requiring an Iced window.
     pub fn dispatch_editor_key_stroke(&mut self, stroke: KeyStroke) {
         let pane_id = self.workspace.focused_pane;
-        if self.autocomplete.is_some() && self.handle_headless_autocomplete_key(pane_id, stroke) {
+        let has_pending_prefix = self.active_tab_pending_prefix().is_some();
+        if !has_pending_prefix
+            && self.autocomplete.is_some()
+            && self.handle_headless_autocomplete_key(pane_id, stroke)
+        {
             return;
         }
-        if self.autocomplete.is_none()
+        if !has_pending_prefix
+            && self.autocomplete.is_none()
             && stroke == KeyStroke::new(Key::Tab, Modifiers::NONE)
             && self.try_accept_active_ghost_headless(pane_id)
         {
@@ -455,9 +464,9 @@ impl FolioApp {
 
     fn handle_headless_autocomplete_key(&mut self, pane_id: PaneId, stroke: KeyStroke) -> bool {
         let sig = match stroke.key {
-            Key::Tab | Key::Enter => DocumentSignal::AcceptCitationAutocomplete {
-                pane_id: pane_id.0,
-            },
+            Key::Tab | Key::Enter => {
+                DocumentSignal::AcceptCitationAutocomplete { pane_id: pane_id.0 }
+            }
             Key::Escape => DocumentSignal::CloseAutocomplete { pane_id: pane_id.0 },
             Key::ArrowDown => DocumentSignal::AutocompleteMove {
                 pane_id: pane_id.0,
@@ -532,11 +541,8 @@ impl FolioApp {
     pub fn active_doc_block_ids(&self) -> Vec<u64> {
         self.active_document()
             .map(|open| {
-                open.doc.read(|buf| {
-                    (0..buf.block_count())
-                        .map(|i| buf.block(i).id)
-                        .collect()
-                })
+                open.doc
+                    .read(|buf| (0..buf.block_count()).map(|i| buf.block(i).id).collect())
             })
             .unwrap_or_default()
     }
@@ -692,14 +698,7 @@ impl FolioApp {
         let params = self.pane_frame_params(pane_id, &tab, viewport_w, viewport_h);
         let resolve = |items: &[folio_core::CitationToken]| resolve_citation_label(items, &labels);
         Some(tab.doc.edit(EditOrigin::DerivedLayout, |doc| {
-            f(
-                doc,
-                &tab,
-                &mut layout_engine,
-                &mut atlas,
-                &params,
-                &resolve,
-            )
+            f(doc, &tab, &mut layout_engine, &mut atlas, &params, &resolve)
         }))
     }
 
@@ -966,8 +965,10 @@ fn apply_headless_key_outcome(
         }
         KeyOutcome::Command(cmd) => {
             let cur = doc.clamp_pos(tab.session.cursor);
-            if matches!(doc.block(cur.block).data, BlockData::BibliographyEntry { .. })
-                && is_buffer_mutating_command(*cmd)
+            if matches!(
+                doc.block(cur.block).data,
+                BlockData::BibliographyEntry { .. }
+            ) && is_buffer_mutating_command(*cmd)
             {
                 return None;
             }

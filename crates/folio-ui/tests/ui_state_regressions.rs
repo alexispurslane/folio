@@ -400,7 +400,10 @@ fn narrow_split_pane_keeps_new_tab_button_inside_pane_bounds_and_clickable() {
         }));
     }
     let focused = app.workspace.focused_pane;
-    let tabs_before = app.workspace.tabs_of(focused).map_or(0, <[folio_ui::TabEntry]>::len);
+    let tabs_before = app
+        .workspace
+        .tabs_of(focused)
+        .map_or(0, <[folio_ui::TabEntry]>::len);
     let pane_id_str = format!("workspace-pane-{}", focused.0);
     let btn_id_str = format!("pane-new-tab-{}", focused.0);
 
@@ -434,7 +437,10 @@ fn narrow_split_pane_keeps_new_tab_button_inside_pane_bounds_and_clickable() {
     for msg in msgs {
         let _ = app.update(msg);
     }
-    let tabs_after = app.workspace.tabs_of(focused).map_or(0, <[folio_ui::TabEntry]>::len);
+    let tabs_after = app
+        .workspace
+        .tabs_of(focused)
+        .map_or(0, <[folio_ui::TabEntry]>::len);
     assert_eq!(tabs_after, tabs_before + 1);
 }
 
@@ -1147,7 +1153,11 @@ fn stepping_search_match_or_spelling_issue_dismisses_citation_autocomplete() {
 
     let tmp = TempDir::new().expect("tempdir");
     let alpha = tmp.path().join("alpha.md");
-    fs::write(&alpha, "First target word with hylomoprhism.\n\nSecond paragraph.").expect("write");
+    fs::write(
+        &alpha,
+        "First target word with hylomoprhism.\n\nSecond paragraph.",
+    )
+    .expect("write");
 
     let mut app = boot_test_app(tmp.path().join("settings.json"), vec![alpha]);
     let _ = app.update(Message::SearchQueryChanged("target".into()));
@@ -1268,5 +1278,100 @@ fn dropping_folio_app_releases_index_hub_and_worker_snapshots() {
     assert!(
         weak_height.upgrade().is_none(),
         "HeightConvergenceWorker must drop when FolioApp drops"
+    );
+}
+
+#[test]
+fn emacs_prefix_chord_from_open_citation_autocomplete_dismisses_popup_and_aborts_cleanly() {
+    use folio_core::{DocPos, Key, KeyPrefix, KeyStroke, KeymapMode, Modifiers};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let alpha = tmp.path().join("alpha.md");
+    fs::write(&alpha, "Body paragraph.").expect("write alpha");
+
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![alpha]);
+    let _ = app.update(Message::SetKeymap(KeymapMode::Emacs));
+    app.set_active_cursor_and_mark(DocPos::new(0, 15), None);
+
+    for ch in " [@kant".chars() {
+        let stroke = if ch == ' ' {
+            KeyStroke::new(Key::Space, Modifiers::NONE)
+        } else {
+            KeyStroke::plain(ch)
+        };
+        app.dispatch_editor_key_stroke(stroke);
+    }
+    assert!(
+        app.active_autocomplete_snapshot().is_some(),
+        "typing ' [@kant' must open citation autocomplete"
+    );
+
+    // Entering an Emacs prefix chord (`C-c`) while autocomplete is open must dismiss autocomplete
+    // so a subsequent `Escape` aborts the pending chord rather than being swallowed by the popup.
+    app.dispatch_editor_key_stroke(KeyStroke::ctrl('c'));
+    assert_eq!(
+        app.active_tab_pending_prefix(),
+        Some(KeyPrefix::CtrlC),
+        "C-c must enter CtrlC pending prefix"
+    );
+    assert!(
+        app.active_autocomplete_snapshot().is_none(),
+        "entering an Emacs prefix chord must dismiss active citation autocomplete"
+    );
+
+    app.dispatch_editor_key_stroke(KeyStroke::new(Key::Escape, Modifiers::NONE));
+    assert_eq!(
+        app.active_tab_pending_prefix(),
+        None,
+        "Escape after C-c must clear pending prefix"
+    );
+}
+
+#[test]
+fn autocorrect_all_issues_is_a_single_atomic_undo_step() {
+    let tmp = TempDir::new().expect("tempdir");
+    let doc_path = tmp.path().join("typos.md");
+    let original = "Heidegger studies philosohy and epistmology.";
+    fs::write(&doc_path, original).expect("write doc");
+
+    let dict = Arc::new(SpellDictionary::from_entries([
+        ("heidegger", 100),
+        ("studies", 100),
+        ("philosophy", 100),
+        ("and", 100),
+        ("epistemology", 100),
+    ]));
+    let (mut app, _task) = FolioApp::boot_with_config(FolioBootConfig {
+        fonts: shared_fonts(),
+        spell_dict: dict,
+        personal_dict: PersonalDictionary::default(),
+        cli_paths: vec![doc_path],
+        settings_path: Some(tmp.path().join("settings.json")),
+        citations_db_path: None,
+        enable_firefox_watcher: false,
+        load_sync_creds: false,
+    });
+    app.flush_background_workers_sync();
+    assert_eq!(
+        app.services.spell_cache.doc_issues().len(),
+        2,
+        "both typos must be flagged before AutoCorrectAllIssues"
+    );
+
+    let _ = app.update(Message::AutoCorrectAllIssues);
+    app.flush_background_workers_sync();
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[0].1,
+        "Heidegger studies philosophy and epistemology.",
+        "AutoCorrectAllIssues must fix both typos"
+    );
+
+    // One Undo must revert the entire Fix All batch, not only the last typo.
+    let _ = app.update(Message::ContextUndo);
+    app.flush_background_workers_sync();
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[0].1,
+        original,
+        "one ContextUndo must revert all fixes made by AutoCorrectAllIssues"
     );
 }
