@@ -141,12 +141,14 @@ nix build .#macos-app                # unpacked macOS Folio.app bundle (aarch64-
 nix build .#release                  # platform release file (AppImage on Linux, .app.zip on macOS)
 ```
 
-Run macOS tests via the remote `aarch64-darwin` builder and post the `macos / aarch64-darwin` GitHub commit status, or publish a full cross-platform release:
+Run full Nix package tests and release artifact builds in parallel across all three local/remote builders (`x86_64-linux` on `aleph`, `aarch64-linux` on `nix-rosetta`, `aarch64-darwin` on `Alexiss-Mac-Studio`) and post per-target GitHub commit statuses (`nix / <system>`), or publish a full cross-platform GitHub Release directly:
 
 ```bash
-nix run .#check-macos                # builds packages.aarch64-darwin.release and posts GitHub commit status
-nix run .#release -- v0.1.1          # tags, pushes for Linux CI, builds macOS in parallel, uploads zip and SHA256SUMS.txt
-nix run .#release-macos -- v0.1.1    # builds and uploads the macOS zip for an existing tag
+nix run .#check                         # builds x86_64-linux, aarch64-linux, aarch64-darwin in parallel and posts commit statuses
+nix run .#check-linux                   # builds x86_64-linux and aarch64-linux only and posts commit statuses
+nix run .#check-macos                   # builds aarch64-darwin only and posts commit status
+nix run .#release -- v0.2.0             # tags HEAD, pushes, builds all 3 platforms in parallel, posts statuses, publishes GitHub Release + SHA256SUMS.txt
+nix run .#release-tag -- v0.2.0         # builds and publishes all 3 platforms for an existing tag (supports --notes-file)
 ```
 
 When adding or changing crates in `Cargo.toml` or `Cargo.lock`:

@@ -1,13 +1,10 @@
-name: Release
+name: Release (manual GitHub fallback)
 
 on:
-  push:
-    tags:
-      - 'v*'
   workflow_dispatch:
     inputs:
       tag:
-        description: Optional version label for manual artifact build (no GitHub Release published unless triggered by tag)
+        description: Optional version label for manual Linux AppImage build (normal releases run on local Nix builders via `nix run .#release -- vX.Y.Z`)
         required: false
         default: dev
 

@@ -335,6 +335,9 @@
                     EOF
                     chmod 0755 "$appdir/AppRun"
 
+                    # Verify the self-contained AppDir executes cleanly with an empty environment.
+                    env -i HOME="$TMPDIR" PATH="${pkgs.coreutils}/bin" "$appdir/AppRun" --version
+
                     runtimeSize=$(stat -L -c%s "${runtime}")
                     mksquashfs "$appdir" "$out" \
                       -offset "$runtimeSize" \
@@ -558,7 +561,7 @@
       apps = forAllSystems (
         pkgs:
         let
-          mkMacosApp =
+          mkReleaseApp =
             subcmd:
             let
               drv = pkgs.writeShellApplication {
@@ -571,7 +574,7 @@
                   pkgs.gnused
                 ];
                 text = ''
-                  exec ${pkgs.bash}/bin/bash ${./scripts/macos-release.sh} ${subcmd} "$@"
+                  exec ${pkgs.bash}/bin/bash ${./scripts/nix-release.sh} ${subcmd} "$@"
                 '';
               };
             in
@@ -581,9 +584,12 @@
             };
         in
         {
-          check-macos = mkMacosApp "check-macos";
-          release-macos = mkMacosApp "release-macos";
-          release = mkMacosApp "release";
+          check = mkReleaseApp "check";
+          check-linux = mkReleaseApp "check-linux";
+          check-macos = mkReleaseApp "check-macos";
+          release = mkReleaseApp "release";
+          release-tag = mkReleaseApp "release-tag";
+          release-macos = mkReleaseApp "release-macos";
         }
       );
 

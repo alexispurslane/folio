@@ -1,7 +1,7 @@
 # Folio
 
 [![CI](https://github.com/alexispurslane/folio/actions/workflows/ci.yml/badge.svg)](https://github.com/alexispurslane/folio/actions/workflows/ci.yml)
-[![Release](https://github.com/alexispurslane/folio/actions/workflows/release.yml/badge.svg)](https://github.com/alexispurslane/folio/actions/workflows/release.yml)
+[![Release](https://img.shields.io/github/v/release/alexispurslane/folio)](https://github.com/alexispurslane/folio/releases/latest)
 [![License: 0BSD](https://img.shields.io/badge/license-0BSD-blue.svg)](LICENSE)
 
 Folio is a native Markdown focus writer in Rust for long-form essays and academic manuscripts. It combines print-grade typography, automatic citation formatting, Firefox Sync research archiving, block-based editing with split panes, and fast offline academic spellcheck in one GPU-rendered desktop app.

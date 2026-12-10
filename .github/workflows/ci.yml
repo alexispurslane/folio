@@ -133,35 +133,3 @@ jobs:
         run: |
           cargo build --bin folio
           ./target/debug/folio --version
-
-  nix-build:
-    name: Nix flake build (${{ matrix.system }})
-    needs: [lint, test]
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - system: x86_64-linux
-            os: ubuntu-24.04
-          - system: aarch64-linux
-            os: ubuntu-24.04-arm
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: DeterminateSystems/nix-installer-action@main
-        with:
-          extra-conf: |
-            system-features = nixos-test benchmark big-parallel
-
-      - name: Build and verify Nix package and AppImage
-        shell: bash
-        run: |
-          set -euo pipefail
-          nix build .#folio -o folio-out --print-out-paths
-          ./folio-out/bin/folio --version
-
-          nix build .#release -o release-out --print-out-paths
-          ls -lhL release-out
-          ./release-out --appimage-extract-and-run --version
