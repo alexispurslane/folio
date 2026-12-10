@@ -151,6 +151,167 @@ fn command_palette_frecency_promotes_frequent_recent_commands_and_persists_in_se
 }
 
 #[test]
+fn command_palette_availability_tracks_every_contextual_precondition_boundary() {
+    let all_ready = PaletteContext {
+        pane_count: 2,
+        focused_pane_tab_count: 2,
+        undo_depth: 1,
+        redo_depth: 1,
+        kill_ring_len: 1,
+        recent_files_len: 1,
+        has_selection: true,
+        ..default_ctx(KeymapMode::Cua)
+    };
+    for id in [
+        PaletteCommandId::Cut,
+        PaletteCommandId::Copy,
+        PaletteCommandId::BrowseKillRing,
+        PaletteCommandId::Undo,
+        PaletteCommandId::Redo,
+        PaletteCommandId::ClearRecentFiles,
+        PaletteCommandId::ClosePane,
+        PaletteCommandId::KeepOnlyPane,
+        PaletteCommandId::FocusNextPane,
+        PaletteCommandId::NextTab,
+    ] {
+        assert_eq!(
+            command_unavailable_reason(id, &all_ready),
+            None,
+            "{id:?} must be runnable when all contextual preconditions hold"
+        );
+    }
+
+    let none_ready = PaletteContext {
+        pane_count: 1,
+        focused_pane_tab_count: 1,
+        undo_depth: 0,
+        redo_depth: 0,
+        kill_ring_len: 0,
+        recent_files_len: 0,
+        has_selection: false,
+        ..default_ctx(KeymapMode::Cua)
+    };
+    let expected = [
+        (PaletteCommandId::Cut, "Requires text selection"),
+        (PaletteCommandId::Copy, "Requires text selection"),
+        (PaletteCommandId::BrowseKillRing, "Kill ring is empty"),
+        (PaletteCommandId::Undo, "Nothing to undo"),
+        (PaletteCommandId::Redo, "Nothing to redo"),
+        (PaletteCommandId::ClearRecentFiles, "No recent files"),
+        (PaletteCommandId::ClosePane, "Single pane open"),
+        (PaletteCommandId::KeepOnlyPane, "Single pane open"),
+        (PaletteCommandId::FocusNextPane, "Single pane open"),
+        (PaletteCommandId::NextTab, "Single tab in pane"),
+    ];
+    for (id, reason) in expected {
+        assert_eq!(
+            command_unavailable_reason(id, &none_ready),
+            Some(reason),
+            "{id:?} must explain why it is unavailable"
+        );
+    }
+}
+
+#[test]
+fn command_palette_frecency_decay_and_query_boost_obey_recency_and_exact_match_rules() {
+    let ctx = default_ctx(KeymapMode::Cua);
+    let now = 5_000_000_u64;
+    let hour = 3_600_u64;
+
+    // 1. Two fresh uses beat three 96-hour-old uses (half-life decay prevents stale dominance).
+    let mut decay_usage = BTreeMap::new();
+    decay_usage.insert(
+        PaletteCommandId::ExportHtml.stable_key().to_owned(),
+        PaletteUsageEntry {
+            count: 3,
+            last_used_secs: now - 96 * hour,
+        },
+    );
+    decay_usage.insert(
+        PaletteCommandId::ExportCslJson.stable_key().to_owned(),
+        PaletteUsageEntry {
+            count: 2,
+            last_used_secs: now,
+        },
+    );
+    let ranked = rank_palette_commands("", &ctx, &decay_usage, now);
+    assert_eq!(ranked[0].spec.id, PaletteCommandId::ExportCslJson);
+    assert_eq!(ranked[1].spec.id, PaletteCommandId::ExportHtml);
+
+    // 2. One fresh use beats one 24-hour-old use, while three 24-hour-old uses beat one fresh use.
+    let mut recency_usage = BTreeMap::new();
+    recency_usage.insert(
+        PaletteCommandId::ExportBibtex.stable_key().to_owned(),
+        PaletteUsageEntry {
+            count: 1,
+            last_used_secs: now - 24 * hour,
+        },
+    );
+    recency_usage.insert(
+        PaletteCommandId::ExportCslJson.stable_key().to_owned(),
+        PaletteUsageEntry {
+            count: 1,
+            last_used_secs: now,
+        },
+    );
+    let ranked_equal_count = rank_palette_commands("", &ctx, &recency_usage, now);
+    assert_eq!(
+        ranked_equal_count[0].spec.id,
+        PaletteCommandId::ExportCslJson
+    );
+    assert_eq!(
+        ranked_equal_count[1].spec.id,
+        PaletteCommandId::ExportBibtex
+    );
+
+    recency_usage.insert(
+        PaletteCommandId::ExportHtml.stable_key().to_owned(),
+        PaletteUsageEntry {
+            count: 3,
+            last_used_secs: now - 24 * hour,
+        },
+    );
+    let ranked_frequent_recent = rank_palette_commands("", &ctx, &recency_usage, now);
+    assert_eq!(
+        ranked_frequent_recent[0].spec.id,
+        PaletteCommandId::ExportHtml,
+        "three uses from 24 hours ago must still beat a single fresh use"
+    );
+
+    // 3. On a non-empty query ("save"), one stale use of Save As does not hijack exact "Save",
+    //    whereas five fresh uses of Save As promote it ahead of unused "Save".
+    let mut stale_save_as = BTreeMap::new();
+    stale_save_as.insert(
+        PaletteCommandId::SaveFileAs.stable_key().to_owned(),
+        PaletteUsageEntry {
+            count: 1,
+            last_used_secs: now - 96 * hour,
+        },
+    );
+    let save_stale = rank_palette_commands("save", &ctx, &stale_save_as, now);
+    assert_eq!(
+        save_stale[0].spec.id,
+        PaletteCommandId::SaveFile,
+        "one 96-hour-old use of Save As must not hijack an exact 'save' query"
+    );
+
+    let mut heavy_save_as = BTreeMap::new();
+    heavy_save_as.insert(
+        PaletteCommandId::SaveFileAs.stable_key().to_owned(),
+        PaletteUsageEntry {
+            count: 5,
+            last_used_secs: now,
+        },
+    );
+    let save_heavy = rank_palette_commands("save", &ctx, &heavy_save_as, now);
+    assert_eq!(
+        save_heavy[0].spec.id,
+        PaletteCommandId::SaveFileAs,
+        "five fresh uses of Save As must promote it above unused Save on 'save'"
+    );
+}
+
+#[test]
 fn command_palette_shows_unavailable_commands_dimmed_with_reason_and_blocks_execution() {
     let mut ctx = default_ctx(KeymapMode::Cua);
     ctx.has_selection = false;
