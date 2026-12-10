@@ -351,7 +351,76 @@ fn profile_14m_torture_baseline() {
     // Focus back to editor and type with Search active
     let _ = app.update(Message::SelectLeftDrawer(LeftDrawer::Outline));
     profile_typing_suite(&mut app, "Outline OPEN + active Search query");
+    profile_continuous_uncached_scroll(&mut app, pane);
     profile_navigation_and_workers(&mut app, pane);
+}
+
+fn measure_scroll_run(
+    app: &mut FolioApp,
+    pane: folio_ui::workspace::PaneId,
+    label: &str,
+    frames: usize,
+    delta_y: f64,
+) {
+    let before = app.services.block_cache.stats();
+    let mut samples = Vec::with_capacity(frames);
+    let mut drops_60 = 0usize;
+    let mut drops_120 = 0usize;
+    for _ in 0..frames {
+        let t = Instant::now();
+        let _ = app.update(Message::ScrollActivePaneFromMap { delta_y });
+        let _ = app.view();
+        let _ = app.render_pane_frame(pane, 1280.0, 800.0);
+        let dt = ms(t.elapsed());
+        if dt > 16.667 {
+            drops_60 += 1;
+        }
+        if dt > 8.333 {
+            drops_120 += 1;
+        }
+        samples.push(dt);
+    }
+    let after = app.services.block_cache.stats();
+    summarize(label, &samples);
+    println!(
+        "    frame drops ({frames} frames): >16.6ms (60fps)={drops_60}/{frames}  >8.3ms (120fps)={drops_120}/{frames}  new_shaped={} new_full={}",
+        after.shaped_entries.saturating_sub(before.shaped_entries),
+        after.full_entries.saturating_sub(before.full_entries)
+    );
+}
+
+fn profile_continuous_uncached_scroll(app: &mut FolioApp, pane: folio_ui::workspace::PaneId) {
+    let block_count = app
+        .documents
+        .values()
+        .next()
+        .map_or(1, |d| d.doc.read(folio_core::DocumentBuffer::block_count));
+    println!("\n=== 3B. CONTINUOUS SCROLL INTO UNCACHED BLOCKS ===");
+    // Step font size slightly so every block key is genuinely cold (uncached layout key),
+    // then jump to 25% into the document and scroll continuously through fresh chapters.
+    let _ = app.update(Message::StepFontSize(1.0));
+    let _ = app.update(Message::JumpToBlock(block_count / 4));
+    let _ = app.render_pane_frame(pane, 1280.0, 800.0);
+    measure_scroll_run(
+        app,
+        pane,
+        "Continuous uncached scroll (120px/frame)",
+        240,
+        120.0,
+    );
+
+    // Second cold region (60% into the doc) with a fresh font-size key for rapid flick scrolling.
+    let _ = app.update(Message::StepFontSize(1.0));
+    let _ = app.update(Message::JumpToBlock((block_count * 3) / 5));
+    let _ = app.render_pane_frame(pane, 1280.0, 800.0);
+    measure_scroll_run(
+        app,
+        pane,
+        "Rapid flick uncached scroll (360px/frame)",
+        120,
+        360.0,
+    );
+    let _ = app.update(Message::StepFontSize(-2.0));
 }
 
 fn profile_navigation_and_workers(app: &mut FolioApp, pane: folio_ui::workspace::PaneId) {
@@ -395,21 +464,25 @@ fn profile_navigation_and_workers(app: &mut FolioApp, pane: folio_ui::workspace:
         app.services.spell_cache.revision()
     );
 
-    // Measure warm single-keystroke incremental spell + search re-sweep!
-    let _ = drive_single_keystroke(app, "x");
-    let t_resweep = Instant::now();
-    while (app.services.spell_worker.has_pending_work()
-        || app.services.search_worker.has_pending_work())
-        && t_resweep.elapsed() < Duration::from_secs(5)
-    {
-        std::thread::sleep(Duration::from_millis(1));
+    // Measure warm single-block incremental spell + search patch directly without harness sleep!
+    let _ = app.update(Message::SelectLeftDrawer(LeftDrawer::Search));
+    let mut patch_samples = Vec::new();
+    for i in 0..10 {
+        let doc = app.documents.values().next().expect("open doc").doc.clone();
+        let t_patch = Instant::now();
+        doc.edit(folio_core::EditOrigin::User, |buf| {
+            let ch = if i % 2 == 0 { "a" } else { "b" };
+            let _ = buf.insert_text(folio_core::DocPos::new(0, 0), ch);
+        });
+        while (app.services.spell_worker.has_pending_work()
+            || app.services.search_worker.has_pending_work())
+            && t_patch.elapsed() < Duration::from_secs(5)
+        {
+            std::thread::sleep(Duration::from_micros(50));
+        }
+        patch_samples.push(ms(t_patch.elapsed()));
     }
-    println!(
-        "Warm single-edit spell+search patch:         {:8.2} ms (spell_pending={} search_pending={})",
-        ms(t_resweep.elapsed()),
-        app.services.spell_worker.has_pending_work(),
-        app.services.search_worker.has_pending_work()
-    );
+    summarize("Off-thread 1-edit spell+search patch (10x)", &patch_samples);
     println!(
         "HeightWorker cached shaped entries:          {}",
         app.services.block_cache.stats().shaped_entries
