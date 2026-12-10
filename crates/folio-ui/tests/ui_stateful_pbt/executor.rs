@@ -1,0 +1,1238 @@
+//! Executes `UiAction`s identically on `FolioApp` and `ReferenceUiModel` for workspace,
+//! editing, Search & Replace, Document Map, `ConvergenceTick`, chrome, settings, and relaunch.
+
+use crate::actions::{SimDropZone, TypoMutation, UiAction};
+use crate::executor_interactive::{
+    execute_citation_action, execute_keymap_and_kill_action, execute_markdown_and_raw_action,
+    execute_spell_action,
+};
+use crate::fixtures::{FixturePaths, TEXT_SNIPPETS, boot_headless_app};
+use crate::model::ReferenceUiModel;
+use crate::oracles::expected_reconciled_blocks_and_authors;
+use crate::search_model::{PREVIEW_OVERRIDES, SEARCH_PRESETS};
+use folio_core::{BlockType, DocPos, EditorCommand};
+use folio_ui::app::{
+    FileMenuSubmenu, FocusDimmingChoice, FolioApp, FontChoice, LeftDrawer, Message,
+    PlacementChoice, RasterChoice, SearchPanelMode, StyleChoice, ThemeChoice,
+    map_global_keyboard_event,
+};
+use folio_ui::settings::{AppSettings, DocumentCitationSettings};
+use folio_ui::{DocumentSignal, PaneId};
+use iced::{Event, keyboard};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Lightweight behavioral coverage counters verifying every action group is actively hit.
+#[derive(Default)]
+pub struct ActionCoverage {
+    pub workspace: AtomicUsize,
+    pub edit: AtomicUsize,
+    pub search: AtomicUsize,
+    pub keymap_kill: AtomicUsize,
+    pub md_raw: AtomicUsize,
+    pub spell: AtomicUsize,
+    pub cite: AtomicUsize,
+    pub doc_map: AtomicUsize,
+    pub tick: AtomicUsize,
+    pub chrome_relaunch: AtomicUsize,
+}
+
+impl ActionCoverage {
+    pub fn summary(&self) -> String {
+        format!(
+            "ws={} edit={} search={} kill={} md_raw={} spell={} cite={} map={} tick={} chrome={}",
+            self.workspace.load(Ordering::Relaxed),
+            self.edit.load(Ordering::Relaxed),
+            self.search.load(Ordering::Relaxed),
+            self.keymap_kill.load(Ordering::Relaxed),
+            self.md_raw.load(Ordering::Relaxed),
+            self.spell.load(Ordering::Relaxed),
+            self.cite.load(Ordering::Relaxed),
+            self.doc_map.load(Ordering::Relaxed),
+            self.tick.load(Ordering::Relaxed),
+            self.chrome_relaunch.load(Ordering::Relaxed),
+        )
+    }
+}
+
+pub struct StepHarness<'a> {
+    pub paths: &'a FixturePaths,
+    pub coverage: &'a ActionCoverage,
+}
+
+/// Returns `true` when this step requires settled worker state before running full oracles.
+pub fn action_requires_settle(action: &UiAction, async_interleave: bool) -> bool {
+    if !async_interleave {
+        return true;
+    }
+    matches!(
+        action,
+        UiAction::ConvergenceTick
+            | UiAction::SaveActiveToSlot(_)
+            | UiAction::Relaunch { .. }
+            | UiAction::OpenSearchPanel { .. }
+            | UiAction::SetSearchMode(_)
+            | UiAction::ApplySearchPreset(_)
+            | UiAction::ToggleSearchRegex
+            | UiAction::ToggleSearchExactCase
+            | UiAction::StepSearchMatch { .. }
+            | UiAction::FocusSearchMatchAt(_)
+            | UiAction::ReplaceFocusedSearchMatch
+            | UiAction::ReplaceAllSearchMatches
+            | UiAction::IgnoreFocusedSearchMatch
+            | UiAction::ClearIgnoredSearchMatches
+            | UiAction::ApplySpellSuggestion { .. }
+            | UiAction::AddWordToDictionary { .. }
+            | UiAction::IgnoreWordInSession { .. }
+            | UiAction::AutoCorrectFocusedIssue
+            | UiAction::AutoCorrectAllIssues
+            | UiAction::EditCitationModal { .. }
+            | UiAction::ForgetCitationUrl(_)
+            | UiAction::ForgetCitationDomain(_)
+    )
+}
+
+pub fn execute_step(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    harness: &StepHarness<'_>,
+    action: &UiAction,
+) {
+    match action {
+        UiAction::NewTab
+        | UiAction::OpenFixtureOrSaved(_)
+        | UiAction::OpenLargeFixture
+        | UiAction::SelectTab { .. }
+        | UiAction::CloseTab { .. }
+        | UiAction::SaveActiveToSlot(_)
+        | UiAction::DragTab { .. }
+        | UiAction::SplitPaneKeyboard { .. }
+        | UiAction::FocusNextPane
+        | UiAction::FocusPaneClick(_)
+        | UiAction::NextTabKeyboard
+        | UiAction::CloseTabKeyboard
+        | UiAction::CloseCurrentPane
+        | UiAction::KeepOnlyCurrentPane => {
+            harness.coverage.workspace.fetch_add(1, Ordering::Relaxed);
+            execute_workspace_action(app, model, harness.paths, action);
+        }
+
+        UiAction::TypeInBlock { .. }
+        | UiAction::PressEnter { .. }
+        | UiAction::PressBackspace { .. }
+        | UiAction::InsertBlock { .. }
+        | UiAction::ConvertBlock { .. }
+        | UiAction::DuplicateBlock(_)
+        | UiAction::DeleteBlock(_)
+        | UiAction::MoveBlock { .. }
+        | UiAction::ContextUndo
+        | UiAction::ContextRedo => {
+            harness.coverage.edit.fetch_add(1, Ordering::Relaxed);
+            execute_editing_action(app, model, action);
+        }
+
+        UiAction::OpenSearchPanel { .. }
+        | UiAction::SetSearchMode(_)
+        | UiAction::ApplySearchPreset(_)
+        | UiAction::ToggleSearchRegex
+        | UiAction::ToggleSearchExactCase
+        | UiAction::StepSearchMatch { .. }
+        | UiAction::FocusSearchMatchAt(_)
+        | UiAction::SearchPreviewOverrideChanged(_)
+        | UiAction::ResetSearchPreviewOverride
+        | UiAction::ReplaceFocusedSearchMatch
+        | UiAction::ReplaceAllSearchMatches
+        | UiAction::IgnoreFocusedSearchMatch
+        | UiAction::ClearIgnoredSearchMatches => {
+            harness.coverage.search.fetch_add(1, Ordering::Relaxed);
+            execute_search_action(app, model, action);
+        }
+
+        UiAction::EmacsPrefixChord(_)
+        | UiAction::PositionCursorAndSelect { .. }
+        | UiAction::EditorKillOp(_)
+        | UiAction::UseKillRingPicker { .. }
+        | UiAction::ContextMenuOp(_)
+        | UiAction::DeleteSelectedBlocks { .. } => {
+            harness.coverage.keymap_kill.fetch_add(1, Ordering::Relaxed);
+            execute_keymap_and_kill_action(app, model, action);
+        }
+
+        UiAction::TypeMarkdownPrefixShortcut { .. }
+        | UiAction::TriggerEnterBlockShortcut { .. }
+        | UiAction::ExitBlockNewline { .. }
+        | UiAction::RawEditLifecycle { .. } => {
+            harness.coverage.md_raw.fetch_add(1, Ordering::Relaxed);
+            execute_markdown_and_raw_action(app, model, action);
+        }
+
+        UiAction::ApplySpellSuggestion { .. }
+        | UiAction::AddWordToDictionary { .. }
+        | UiAction::IgnoreWordInSession { .. }
+        | UiAction::StepSpellingIssue { .. }
+        | UiAction::FocusSpellingIssueAt(_)
+        | UiAction::AutoCorrectFocusedIssue
+        | UiAction::AutoCorrectAllIssues
+        | UiAction::TypePartialWordAndAcceptGhost { .. }
+        | UiAction::StepGhostMinChars(_) => {
+            harness.coverage.spell.fetch_add(1, Ordering::Relaxed);
+            execute_spell_action(app, model, action);
+        }
+
+        UiAction::TriggerCitationAutocomplete { .. }
+        | UiAction::CiteBookmarkKey(_)
+        | UiAction::EditCitationModal { .. }
+        | UiAction::ForgetCitationUrl(_)
+        | UiAction::ForgetCitationDomain(_)
+        | UiAction::SetDocCitationStyle(_)
+        | UiAction::SetDocPlacement(_)
+        | UiAction::ResetDocCitations
+        | UiAction::SetDefaultCitationStyle(_)
+        | UiAction::SetDefaultPlacement(_) => {
+            harness.coverage.cite.fetch_add(1, Ordering::Relaxed);
+            execute_citation_action(app, model, action);
+        }
+
+        UiAction::ToggleDocumentMapSection(_)
+        | UiAction::MoveDocumentMapBlocks { .. }
+        | UiAction::ScrollActivePaneFromMap(_)
+        | UiAction::ScrubActivePaneFromMap(_)
+        | UiAction::JumpToBlock(_) => {
+            harness.coverage.doc_map.fetch_add(1, Ordering::Relaxed);
+            execute_doc_map_action(app, model, action);
+        }
+
+        UiAction::ConvergenceTick => {
+            harness.coverage.tick.fetch_add(1, Ordering::Relaxed);
+            let _ = app.update(Message::ConvergenceTick);
+        }
+
+        UiAction::MutateSetting(m) => {
+            harness.coverage.chrome_relaunch.fetch_add(1, Ordering::Relaxed);
+            execute_typo_mutation(app, model, *m);
+        }
+
+        _ => {
+            harness.coverage.chrome_relaunch.fetch_add(1, Ordering::Relaxed);
+            execute_chrome_and_relaunch_action(app, model, harness.paths, action);
+        }
+    }
+}
+
+fn execute_workspace_action(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    paths: &FixturePaths,
+    action: &UiAction,
+) {
+    let pane_ids: Vec<PaneId> = app
+        .inspect_ui_state()
+        .panes
+        .iter()
+        .map(|p| p.pane_id)
+        .collect();
+    match action {
+        UiAction::NewTab => {
+            let focused = app.workspace.focused_pane;
+            let _ = app.update(Message::NewTabInPane(focused));
+            model.new_tab();
+        }
+        UiAction::OpenFixtureOrSaved(idx) => {
+            let path = resolve_open_path(paths, *idx);
+            let _ = app.open_file_in_focused_pane(path.clone());
+            model.open_file(path);
+        }
+        UiAction::OpenLargeFixture => {
+            if let Some(ref large) = paths.large_fixture {
+                let _ = app.open_file_in_focused_pane(large.clone());
+                model.open_file(large.clone());
+            }
+        }
+        UiAction::SelectTab {
+            pane_slot,
+            tab_slot,
+        } => {
+            let p_idx = pane_slot % pane_ids.len();
+            let pid = pane_ids[p_idx];
+            let tabs_len = app.workspace.tabs_of(pid).map_or(1, |t| t.len()).max(1);
+            let t_idx = tab_slot % tabs_len;
+            let _ = app.update(Message::SelectTab(pid, t_idx));
+            model.select_tab(p_idx, t_idx);
+        }
+        UiAction::CloseTab {
+            pane_slot,
+            tab_slot,
+        } => {
+            let p_idx = pane_slot % pane_ids.len();
+            let pid = pane_ids[p_idx];
+            let tabs_len = app.workspace.tabs_of(pid).map_or(1, |t| t.len()).max(1);
+            let t_idx = tab_slot % tabs_len;
+            let _ = app.update(Message::CloseTab(pid, t_idx));
+            model.close_tab(p_idx, t_idx);
+        }
+        UiAction::SaveActiveToSlot(slot) => {
+            let path = paths.save_paths[slot % paths.save_paths.len()].clone();
+            app.save_active_document_to_path(path.clone())
+                .expect("save active doc to .folio slot");
+            model.save_active_to(path);
+        }
+        UiAction::DragTab {
+            from_pane_slot,
+            from_tab_slot,
+            to_pane_slot,
+            zone,
+        } => {
+            execute_drag_tab_action(
+                app,
+                model,
+                &pane_ids,
+                (*from_pane_slot, *from_tab_slot, *to_pane_slot, *zone),
+            );
+        }
+        UiAction::SplitPaneKeyboard { vertical } => {
+            let focused = app.workspace.focused_pane;
+            let command = if *vertical {
+                EditorCommand::SplitPaneRight
+            } else {
+                EditorCommand::SplitPaneBelow
+            };
+            let _ = app.update(Message::Document(DocumentSignal::AppCommand {
+                pane_id: focused.0,
+                command,
+            }));
+            model.split_focused_keyboard(*vertical);
+        }
+        UiAction::FocusNextPane => {
+            let focused = app.workspace.focused_pane;
+            let _ = app.update(Message::Document(DocumentSignal::AppCommand {
+                pane_id: focused.0,
+                command: EditorCommand::FocusNextPane,
+            }));
+            model.focus_next_pane();
+        }
+        UiAction::FocusPaneClick(slot) => {
+            let p_idx = slot % pane_ids.len();
+            let pid = pane_ids[p_idx];
+            let _ = app.update(Message::Document(DocumentSignal::Focused {
+                pane_id: pid.0,
+            }));
+            model.focus_pane(p_idx);
+        }
+        UiAction::NextTabKeyboard => {
+            let focused = app.workspace.focused_pane;
+            let _ = app.update(Message::Document(DocumentSignal::AppCommand {
+                pane_id: focused.0,
+                command: EditorCommand::NextTab,
+            }));
+            model.next_tab_in_focused_pane();
+        }
+        UiAction::CloseTabKeyboard => {
+            let focused = app.workspace.focused_pane;
+            let _ = app.update(Message::Document(DocumentSignal::AppCommand {
+                pane_id: focused.0,
+                command: EditorCommand::CloseTab,
+            }));
+            model.close_active_tab_in_focused_pane();
+        }
+        UiAction::CloseCurrentPane => {
+            let focused = app.workspace.focused_pane;
+            let _ = app.update(Message::Document(DocumentSignal::AppCommand {
+                pane_id: focused.0,
+                command: EditorCommand::ClosePane,
+            }));
+            model.close_current_pane();
+        }
+        UiAction::KeepOnlyCurrentPane => {
+            let focused = app.workspace.focused_pane;
+            let _ = app.update(Message::Document(DocumentSignal::AppCommand {
+                pane_id: focused.0,
+                command: EditorCommand::KeepOnlyPane,
+            }));
+            model.keep_only_current_pane();
+        }
+        _ => {}
+    }
+}
+
+fn resolve_open_path(paths: &FixturePaths, idx: usize) -> std::path::PathBuf {
+    if idx < paths.fixtures.len() {
+        paths.fixtures[idx].clone()
+    } else {
+        let save_p = &paths.save_paths[(idx - paths.fixtures.len()) % paths.save_paths.len()];
+        if save_p.exists() {
+            save_p.clone()
+        } else {
+            paths.fixtures[idx % paths.fixtures.len()].clone()
+        }
+    }
+}
+
+fn execute_drag_tab_action(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    pane_ids: &[PaneId],
+    drag: (usize, usize, usize, SimDropZone),
+) {
+    let (from_pane_slot, from_tab_slot, to_pane_slot, zone) = drag;
+    let fp_idx = from_pane_slot % pane_ids.len();
+    let tp_idx = to_pane_slot % pane_ids.len();
+    let from_pid = pane_ids[fp_idx];
+    let to_pid = pane_ids[tp_idx];
+    let tabs_len = app
+        .workspace
+        .tabs_of(from_pid)
+        .map_or(1, |t| t.len())
+        .max(1);
+    let ft_idx = from_tab_slot % tabs_len;
+    let title = app
+        .workspace
+        .tabs_of(from_pid)
+        .and_then(|t| t.get(ft_idx))
+        .map(|t| t.title.clone())
+        .unwrap_or_default();
+
+    let _ = app.update(Message::TabDragStart(from_pid, ft_idx, title));
+    if pane_ids.len() == 1 && tabs_len <= 1 {
+        assert!(
+            !app.inspect_ui_state().overlays.is_dragging_tab,
+            "lone tab drag in single pane must NOT activate dragging_tab"
+        );
+    }
+    let _ = app.update(Message::TabHoverDrop(Some((to_pid, zone.to_drop_zone()))));
+    let _ = app.update(Message::TabDropOn(to_pid, zone.to_drop_zone()));
+    model.drag_tab(fp_idx, ft_idx, tp_idx, zone);
+}
+
+fn execute_editing_action(app: &mut FolioApp, model: &mut ReferenceUiModel, action: &UiAction) {
+    let doc_id = model.active_doc_id();
+    match action {
+        UiAction::TypeInBlock {
+            block_slot,
+            pos_kind,
+            snippet_idx,
+        } => {
+            let b_count = model.active_doc().blocks.len().max(1);
+            let b_idx = block_slot % b_count;
+            let block = &model.active_doc().blocks[b_idx];
+            if !block.is_text_editable() {
+                return;
+            }
+            let offset = pos_kind.byte_offset(&block.text);
+            let snippet = TEXT_SNIPPETS[snippet_idx % TEXT_SNIPPETS.len()];
+            app.type_in_block_at(b_idx, offset, snippet);
+            if let Some((uid, range)) = model.active_doc_mut().type_in_block(b_idx, offset, snippet)
+            {
+                model
+                    .search
+                    .adjust_ignores_for_block_edit(doc_id, uid, range, snippet.len());
+                model.active_tab_mut().cursor = DocPos::new(b_idx, offset + snippet.len());
+                model.active_tab_mut().clear_selection();
+                model.reset_kill_yank_chain_for_doc(doc_id);
+                model.clamp_all_tabs_for_doc(doc_id);
+                model.sync_search_after_context_change(model.search.focused_idx);
+            }
+        }
+        UiAction::PressEnter {
+            block_slot,
+            pos_kind,
+        } => {
+            let b_count = model.active_doc().blocks.len().max(1);
+            let b_idx = block_slot % b_count;
+            let block = &model.active_doc().blocks[b_idx];
+            if matches!(block.kind, BlockType::Table | BlockType::Image) {
+                return;
+            }
+            let offset = pos_kind.byte_offset(&block.text);
+            app.press_enter_at(b_idx, offset);
+            let new_cur = model.active_doc_mut().press_enter(b_idx, offset);
+            model.active_tab_mut().cursor = new_cur;
+            model.active_tab_mut().clear_selection();
+            model.reset_kill_yank_chain_for_doc(doc_id);
+            model.clamp_all_tabs_for_doc(doc_id);
+            model.sync_search_after_context_change(model.search.focused_idx);
+        }
+        UiAction::PressBackspace {
+            block_slot,
+            pos_kind,
+        } => {
+            let b_count = model.active_doc().blocks.len().max(1);
+            let b_idx = block_slot % b_count;
+            let block = &model.active_doc().blocks[b_idx];
+            if matches!(block.kind, BlockType::Table | BlockType::Image) {
+                return;
+            }
+            let offset = pos_kind.byte_offset(&block.text);
+            let old_uid = block.uid;
+            let prev_char = if offset > 0 {
+                block.text[..offset]
+                    .char_indices()
+                    .next_back()
+                    .map_or(0, |(i, _)| i)
+            } else {
+                0
+            };
+            app.press_backspace_at(b_idx, offset);
+            if let Some(new_cur) = model.active_doc_mut().press_backspace(b_idx, offset) {
+                if offset > 0 {
+                    model
+                        .search
+                        .adjust_ignores_for_block_edit(doc_id, old_uid, prev_char..offset, 0);
+                }
+                model.active_tab_mut().cursor = new_cur;
+                model.active_tab_mut().clear_selection();
+                model.reset_kill_yank_chain_for_doc(doc_id);
+                model.clamp_all_tabs_for_doc(doc_id);
+                model.sync_search_after_context_change(model.search.focused_idx);
+            }
+        }
+        UiAction::InsertBlock { .. }
+        | UiAction::ConvertBlock { .. }
+        | UiAction::DuplicateBlock(_)
+        | UiAction::DeleteBlock(_)
+        | UiAction::MoveBlock { .. } => execute_block_structure_action(app, model, action, doc_id),
+        UiAction::ContextUndo => {
+            let before_blocks = model.active_doc().blocks.clone();
+            let _ = app.update(Message::ContextUndo);
+            model.active_tab_mut().reset_kill_yank_chain();
+            if model.active_doc_mut().undo() {
+                sync_model_ignores_after_block_snapshot_transition(model, doc_id, &before_blocks);
+                model.active_tab_mut().clear_selection();
+                model.reset_kill_yank_chain_for_doc(doc_id);
+                model.clamp_all_tabs_for_doc(doc_id);
+                model.sync_search_after_context_change(model.search.focused_idx);
+            }
+        }
+        UiAction::ContextRedo => {
+            let before_blocks = model.active_doc().blocks.clone();
+            let _ = app.update(Message::ContextRedo);
+            model.active_tab_mut().reset_kill_yank_chain();
+            if model.active_doc_mut().redo() {
+                sync_model_ignores_after_block_snapshot_transition(model, doc_id, &before_blocks);
+                model.active_tab_mut().clear_selection();
+                model.reset_kill_yank_chain_for_doc(doc_id);
+                model.clamp_all_tabs_for_doc(doc_id);
+                model.sync_search_after_context_change(model.search.focused_idx);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn sync_model_ignores_after_block_snapshot_transition(
+    model: &mut ReferenceUiModel,
+    doc_id: usize,
+    before: &[crate::model::ModelBlock],
+) {
+    let after = &model.active_doc().blocks;
+    if before.len() != after.len() {
+        return;
+    }
+    let edits: Vec<(u64, std::ops::Range<usize>, usize)> = before
+        .iter()
+        .zip(after.iter())
+        .filter(|(a, b)| a.uid == b.uid && a.text != b.text)
+        .map(|(a, b)| {
+            let (s, old_e, new_len) = minimal_byte_diff(&a.text, &b.text);
+            (a.uid, s..old_e, new_len)
+        })
+        .collect();
+    for (uid, range, ins_len) in edits {
+        model
+            .search
+            .adjust_ignores_for_block_edit(doc_id, uid, range, ins_len);
+    }
+}
+
+fn minimal_byte_diff(old: &str, new: &str) -> (usize, usize, usize) {
+    let ob = old.as_bytes();
+    let nb = new.as_bytes();
+    let mut prefix = 0usize;
+    let min_len = ob.len().min(nb.len());
+    while prefix < min_len && ob[prefix] == nb[prefix] {
+        prefix += 1;
+    }
+    while prefix > 0 && (!old.is_char_boundary(prefix) || !new.is_char_boundary(prefix)) {
+        prefix -= 1;
+    }
+    let mut suffix = 0usize;
+    let rem = min_len - prefix;
+    while suffix < rem && ob[ob.len() - 1 - suffix] == nb[nb.len() - 1 - suffix] {
+        suffix += 1;
+    }
+    while suffix > 0
+        && (!old.is_char_boundary(ob.len() - suffix) || !new.is_char_boundary(nb.len() - suffix))
+    {
+        suffix -= 1;
+    }
+    (prefix, ob.len() - suffix, nb.len() - prefix - suffix)
+}
+
+fn execute_block_structure_action(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    action: &UiAction,
+    doc_id: usize,
+) {
+    match action {
+        UiAction::InsertBlock {
+            after_slot,
+            at_end,
+            block_type,
+        } => {
+            let pane_id = app.workspace.focused_pane;
+            let b_count = model.active_doc().blocks.len().max(1);
+            let after_idx = if *at_end {
+                b_count - 1
+            } else {
+                after_slot % b_count
+            };
+            let _ = app.update(Message::InsertBlockType(pane_id, after_idx, *block_type));
+            let new_cur = model.active_doc_mut().insert_block(after_idx, *block_type, "");
+            model.active_tab_mut().cursor = new_cur;
+            model.active_tab_mut().clear_selection();
+            model.reset_kill_yank_chain_for_doc(doc_id);
+            model.clamp_all_tabs_for_doc(doc_id);
+            model.sync_search_after_context_change(model.search.focused_idx);
+        }
+        UiAction::ConvertBlock { block_slot, target } => {
+            let pane_id = app.workspace.focused_pane;
+            let b_count = model.active_doc().blocks.len().max(1);
+            let b_idx = block_slot % b_count;
+            let _ = app.update(Message::BlockMenuConvert(pane_id, b_idx, *target));
+            model.active_doc_mut().convert_block(b_idx, *target);
+            model.active_tab_mut().clear_selection();
+            model.reset_kill_yank_chain_for_doc(doc_id);
+            model.clamp_all_tabs_for_doc(doc_id);
+            model.sync_search_after_context_change(model.search.focused_idx);
+        }
+        UiAction::DuplicateBlock(slot) => {
+            let pane_id = app.workspace.focused_pane;
+            let b_count = model.active_doc().blocks.len().max(1);
+            let b_idx = slot % b_count;
+            let _ = app.update(Message::BlockMenuDuplicate(pane_id, b_idx));
+            model.active_doc_mut().duplicate_block(b_idx);
+            model.active_tab_mut().clear_selection();
+            model.reset_kill_yank_chain_for_doc(doc_id);
+            model.clamp_all_tabs_for_doc(doc_id);
+            model.sync_search_after_context_change(model.search.focused_idx);
+        }
+        UiAction::DeleteBlock(slot) => {
+            let pane_id = app.workspace.focused_pane;
+            let b_count = model.active_doc().blocks.len().max(1);
+            let b_idx = slot % b_count;
+            let _ = app.update(Message::BlockMenuDelete(pane_id, b_idx));
+            let new_cur = model.active_doc_mut().delete_blocks(&[b_idx]);
+            model.active_tab_mut().cursor = new_cur;
+            model.active_tab_mut().clear_selection();
+            model.reset_kill_yank_chain_for_doc(doc_id);
+            model.clamp_all_tabs_for_doc(doc_id);
+            model.sync_search_after_context_change(model.search.focused_idx);
+        }
+        UiAction::MoveBlock { from_slot, to_slot } => {
+            let b_count = model.active_doc().blocks.len().max(1);
+            let from = from_slot % b_count;
+            let to = to_slot % b_count;
+            app.move_block_in_active_pane(from, to);
+            if model.active_doc_mut().move_block(from, to) {
+                model.active_tab_mut().cursor = DocPos::new(to, 0);
+                model.active_tab_mut().clear_selection();
+                model.reset_kill_yank_chain_for_doc(doc_id);
+                model.clamp_all_tabs_for_doc(doc_id);
+                model.sync_search_after_context_change(model.search.focused_idx);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn execute_search_action(app: &mut FolioApp, model: &mut ReferenceUiModel, action: &UiAction) {
+    // Ensure background workers have settled before reading/acting on live search matches.
+    app.flush_background_workers_sync();
+    match action {
+        UiAction::OpenSearchPanel { replace } => {
+            let _ = app.update(Message::OpenSearchPanel { replace: *replace });
+            apply_open_search_panel_model(model, *replace);
+            sync_selection_after_search_scroll(app, model);
+        }
+        UiAction::SetSearchMode(mode) => {
+            let _ = app.update(Message::SetSearchMode(*mode));
+            model.search.mode = *mode;
+            let doc_id = model.active_doc_id();
+            let (full, _) = expected_reconciled_blocks_and_authors(model);
+            if *mode == SearchPanelMode::Replace
+                && let Ok(matches) = model.search.recompute_matches_on_blocks(doc_id, &full)
+                && let Some(idx) = model.search.focused_idx
+                && let Some(m) = matches.get(idx)
+            {
+                model.search.preview_override = m.expected_replacement.clone();
+            }
+        }
+        UiAction::ApplySearchPreset(slot) => {
+            let idx = slot % SEARCH_PRESETS.len();
+            let preset = SEARCH_PRESETS[idx];
+            if app.search.regex_mode != preset.regex_mode {
+                let _ = app.update(Message::ToggleSearchRegex);
+            }
+            if app.search.exact_case {
+                let _ = app.update(Message::ToggleSearchExactCase);
+            }
+            let _ = app.update(Message::SearchQueryChanged(preset.pattern.to_owned()));
+            let _ = app.update(Message::SearchReplacementChanged(
+                preset.replacement.to_owned(),
+            ));
+            model.search.preset_idx = Some(idx);
+            model.search.regex_mode = preset.regex_mode;
+            model.search.exact_case = false;
+            model.search.pattern = preset.pattern.to_owned();
+            model.search.replacement = preset.replacement.to_owned();
+            let doc_id = model.active_doc_id();
+            let (full, _) = expected_reconciled_blocks_and_authors(model);
+            model
+                .search
+                .sync_focus_and_preview_on_blocks(doc_id, &full, Some(0));
+            sync_selection_after_search_scroll(app, model);
+        }
+        UiAction::ToggleSearchRegex => {
+            let _ = app.update(Message::ToggleSearchRegex);
+            model.search.regex_mode = !model.search.regex_mode;
+            let doc_id = model.active_doc_id();
+            let (full, _) = expected_reconciled_blocks_and_authors(model);
+            model
+                .search
+                .sync_focus_and_preview_on_blocks(doc_id, &full, Some(0));
+            sync_selection_after_search_scroll(app, model);
+        }
+        UiAction::ToggleSearchExactCase => {
+            let _ = app.update(Message::ToggleSearchExactCase);
+            model.search.exact_case = !model.search.exact_case;
+            let doc_id = model.active_doc_id();
+            let (full, _) = expected_reconciled_blocks_and_authors(model);
+            model
+                .search
+                .sync_focus_and_preview_on_blocks(doc_id, &full, Some(0));
+            sync_selection_after_search_scroll(app, model);
+        }
+        UiAction::StepSearchMatch { forward } => execute_step_search_match(app, model, *forward),
+        UiAction::FocusSearchMatchAt(slot) => {
+            let _ = app.update(Message::FocusSearchMatchAt(*slot));
+            let doc_id = model.active_doc_id();
+            let (full, _) = expected_reconciled_blocks_and_authors(model);
+            let matches = model
+                .search
+                .recompute_matches_on_blocks(doc_id, &full)
+                .unwrap_or_default();
+            if matches.is_empty() {
+                model.search.focused_idx = None;
+                model.search.preview_override.clear();
+            } else {
+                let idx = (*slot).min(matches.len() - 1);
+                model.search.focused_idx = Some(idx);
+                model.search.preview_override = matches[idx].expected_replacement.clone();
+                sync_selection_after_search_scroll(app, model);
+            }
+        }
+        UiAction::SearchPreviewOverrideChanged(slot) => {
+            let text = PREVIEW_OVERRIDES[slot % PREVIEW_OVERRIDES.len()];
+            let _ = app.update(Message::SearchPreviewOverrideChanged(text.to_owned()));
+            model.search.preview_override = text.to_owned();
+        }
+        UiAction::ResetSearchPreviewOverride => {
+            let _ = app.update(Message::ResetSearchPreviewOverride);
+            let doc_id = model.active_doc_id();
+            let (full, _) = expected_reconciled_blocks_and_authors(model);
+            if let Ok(matches) = model.search.recompute_matches_on_blocks(doc_id, &full)
+                && let Some(idx) = model.search.focused_idx
+                && let Some(m) = matches.get(idx)
+            {
+                model.search.preview_override = m.expected_replacement.clone();
+            }
+        }
+        UiAction::ReplaceFocusedSearchMatch => execute_replace_focused(app, model),
+        UiAction::ReplaceAllSearchMatches => execute_replace_all(app, model),
+        UiAction::IgnoreFocusedSearchMatch => execute_ignore_focused(app, model),
+        UiAction::ClearIgnoredSearchMatches => {
+            let _ = app.update(Message::ClearIgnoredSearchMatches);
+            let doc_id = model.active_doc_id();
+            model.search.clear_ignored_for_active(doc_id);
+            let (full, _) = expected_reconciled_blocks_and_authors(model);
+            model
+                .search
+                .sync_focus_and_preview_on_blocks(doc_id, &full, model.search.focused_idx);
+            sync_selection_after_search_scroll(app, model);
+        }
+        _ => {}
+    }
+}
+
+fn sync_selection_after_search_scroll(app: &FolioApp, model: &mut ReferenceUiModel) {
+    if let Some(idx) = model.search.focused_idx
+        && idx < app.search.matches.len()
+    {
+        model.active_tab_mut().clear_selection();
+    }
+}
+
+fn active_model_selection_seed(model: &ReferenceUiModel) -> Option<String> {
+    let sel = model.active_tab().selection()?;
+    if sel.start.block != sel.end.block {
+        return None;
+    }
+    let block = model.active_doc().blocks.get(sel.start.block)?;
+    let slice = block.text.get(sel.start.offset..sel.end.offset)?;
+    let chars = slice.chars().count();
+    (chars > 0 && chars <= 80 && !slice.contains('\n')).then(|| slice.to_owned())
+}
+
+fn apply_open_search_panel_model(model: &mut ReferenceUiModel, replace: bool) {
+    if let Some(s) = active_model_selection_seed(model) {
+        let next_q = if model.search.regex_mode {
+            regex::escape(&s)
+        } else {
+            s
+        };
+        if next_q != model.search.pattern {
+            model.search.pattern = next_q;
+            model.search.preset_idx = None;
+            model.search.focused_idx = Some(0);
+        }
+    }
+    model.open_search_panel(replace);
+}
+
+fn execute_step_search_match(app: &mut FolioApp, model: &mut ReferenceUiModel, forward: bool) {
+    let _ = app.update(Message::StepSearchMatch { forward });
+    let doc_id = model.active_doc_id();
+    let (full, _) = expected_reconciled_blocks_and_authors(model);
+    if !model.settings.panels.outline_open || model.settings.left_drawer_tab != LeftDrawer::Search {
+        if model.search.pattern.is_empty() {
+            apply_open_search_panel_model(model, false);
+            sync_selection_after_search_scroll(app, model);
+            return;
+        }
+        model.settings.panels.outline_open = true;
+        model.settings.left_drawer_tab = LeftDrawer::Search;
+        model
+            .search
+            .sync_focus_and_preview_on_blocks(doc_id, &full, model.search.focused_idx);
+    }
+    let matches = model
+        .search
+        .recompute_matches_on_blocks(doc_id, &full)
+        .unwrap_or_default();
+    if matches.is_empty() {
+        model.search.focused_idx = None;
+    } else {
+        let next = match model.search.focused_idx {
+            Some(cur) if cur < matches.len() => {
+                if forward {
+                    (cur + 1) % matches.len()
+                } else if cur == 0 {
+                    matches.len() - 1
+                } else {
+                    cur - 1
+                }
+            }
+            _ => {
+                if forward {
+                    0
+                } else {
+                    matches.len() - 1
+                }
+            }
+        };
+        model.search.focused_idx = Some(next);
+        model.search.preview_override = matches[next].expected_replacement.clone();
+        sync_selection_after_search_scroll(app, model);
+    }
+}
+
+fn execute_replace_focused(app: &mut FolioApp, model: &mut ReferenceUiModel) {
+    let _ = app.update(Message::ReplaceFocusedSearchMatch);
+    if model.search.mode != SearchPanelMode::Replace {
+        return;
+    }
+    let doc_id = model.active_doc_id();
+    let (full, _) = expected_reconciled_blocks_and_authors(model);
+    let matches = model
+        .search
+        .recompute_matches_on_blocks(doc_id, &full)
+        .unwrap_or_default();
+    if matches.is_empty() {
+        return;
+    }
+    let idx = model
+        .search
+        .focused_idx
+        .filter(|&i| i < matches.len())
+        .unwrap_or(0);
+    let target = matches[idx].clone();
+    if target.block_idx >= model.active_doc().blocks.len() {
+        return;
+    }
+    let repl = model.search.preview_override.clone();
+    model
+        .active_doc_mut()
+        .replace_single_block_range(target.block_idx, target.raw_range.clone(), &repl);
+    model.search.adjust_ignores_for_block_edit(
+        doc_id,
+        target.block_uid,
+        target.raw_range,
+        repl.len(),
+    );
+    model.active_tab_mut().clear_selection();
+    model.reset_kill_yank_chain_for_doc(doc_id);
+    model.clamp_all_tabs_for_doc(doc_id);
+    let (full_after, _) = expected_reconciled_blocks_and_authors(model);
+    model
+        .search
+        .sync_focus_and_preview_on_blocks(doc_id, &full_after, Some(idx));
+}
+
+fn execute_replace_all(app: &mut FolioApp, model: &mut ReferenceUiModel) {
+    let _ = app.update(Message::ReplaceAllSearchMatches);
+    // On > 512-block manuscripts, ReplaceAll executes asynchronously on SearchWorker and commits on tick.
+    if app.search.replace_all_in_flight.is_some() {
+        app.flush_background_workers_sync();
+    }
+    if model.search.mode != SearchPanelMode::Replace {
+        return;
+    }
+    let doc_id = model.active_doc_id();
+    let (full, _) = expected_reconciled_blocks_and_authors(model);
+    let mut matches = model
+        .search
+        .recompute_matches_on_blocks(doc_id, &full)
+        .unwrap_or_default();
+    if matches.is_empty() {
+        return;
+    }
+    matches.sort_by(|a, b| {
+        b.block_idx
+            .cmp(&a.block_idx)
+            .then_with(|| b.raw_range.start.cmp(&a.raw_range.start))
+    });
+    let user_len = model.active_doc().blocks.len();
+    let before = model.active_doc().blocks.clone();
+    let mut any = false;
+    for m in &matches {
+        if m.block_idx < user_len {
+            model.active_doc_mut().blocks[m.block_idx]
+                .text
+                .replace_range(m.raw_range.clone(), &m.expected_replacement);
+            any = true;
+        }
+    }
+    if any {
+        model.active_doc_mut().record_mutation(before);
+        model.active_tab_mut().clear_selection();
+        model.reset_kill_yank_chain_for_doc(doc_id);
+    }
+    for m in &matches {
+        model.search.adjust_ignores_for_block_edit(
+            doc_id,
+            m.block_uid,
+            m.raw_range.clone(),
+            m.expected_replacement.len(),
+        );
+    }
+    model.active_tab_mut().clear_selection();
+    model.reset_kill_yank_chain_for_doc(doc_id);
+    model.clamp_all_tabs_for_doc(doc_id);
+    let (full_after, _) = expected_reconciled_blocks_and_authors(model);
+    model
+        .search
+        .sync_focus_and_preview_on_blocks(doc_id, &full_after, None);
+}
+
+fn execute_ignore_focused(app: &mut FolioApp, model: &mut ReferenceUiModel) {
+    let _ = app.update(Message::IgnoreFocusedSearchMatch);
+    let doc_id = model.active_doc_id();
+    let (full, _) = expected_reconciled_blocks_and_authors(model);
+    let matches = model
+        .search
+        .recompute_matches_on_blocks(doc_id, &full)
+        .unwrap_or_default();
+    if matches.is_empty() {
+        return;
+    }
+    let idx = model
+        .search
+        .focused_idx
+        .filter(|&i| i < matches.len())
+        .unwrap_or(0);
+    let target = matches[idx].clone();
+    model.search.ignore_match(doc_id, &target);
+    model
+        .search
+        .sync_focus_and_preview_on_blocks(doc_id, &full, Some(idx));
+    sync_selection_after_search_scroll(app, model);
+}
+
+fn execute_doc_map_action(app: &mut FolioApp, model: &mut ReferenceUiModel, action: &UiAction) {
+    match action {
+        UiAction::ToggleDocumentMapSection(heading_slot) => {
+            let heading_indices: Vec<(usize, u64)> = model
+                .active_doc()
+                .blocks
+                .iter()
+                .enumerate()
+                .filter_map(|(i, b)| b.heading_level().map(|_| (i, b.uid)))
+                .collect();
+            if heading_indices.is_empty() {
+                return;
+            }
+            let (b_idx, uid) = heading_indices[heading_slot % heading_indices.len()];
+            let real_ids = app.active_doc_block_ids();
+            let Some(&real_id) = real_ids.get(b_idx) else {
+                return;
+            };
+            let _ = app.update(Message::ToggleDocumentMapSection(real_id));
+            let set = &mut model.active_doc_mut().collapsed_headings;
+            if !set.remove(&uid) {
+                set.insert(uid);
+            }
+        }
+        UiAction::MoveDocumentMapBlocks {
+            start_slot,
+            span_len,
+            target_gap_slot,
+        } => {
+            let user_len = model.active_doc().blocks.len();
+            if user_len <= 1 {
+                return;
+            }
+            let start = start_slot % user_len;
+            let end = (start + (*span_len).max(1)).min(user_len);
+            let target_gap = target_gap_slot % (user_len + 1);
+            let _ = app.update(Message::MoveDocumentMapBlocks {
+                range: start..end,
+                target_gap,
+            });
+            model.overlays.autocomplete_open = false;
+            let doc_id = model.active_doc_id();
+            if let Some(to_start) = model.active_doc_mut().move_block_range(start..end, target_gap)
+            {
+                model.active_tab_mut().cursor = DocPos::new(to_start, 0);
+                model.active_tab_mut().clear_selection();
+                model.reset_kill_yank_chain_for_doc(doc_id);
+                model.clamp_all_tabs_for_doc(doc_id);
+                model.sync_search_after_context_change(model.search.focused_idx);
+            }
+        }
+        UiAction::ScrollActivePaneFromMap(delta_y) => {
+            let _ = app.update(Message::ScrollActivePaneFromMap {
+                delta_y: f64::from(*delta_y),
+            });
+        }
+        UiAction::ScrubActivePaneFromMap(pct) => {
+            let frac = f64::from(*pct) / 100.0;
+            let _ = app.update(Message::ScrubActivePaneFromMap(frac));
+        }
+        UiAction::JumpToBlock(slot) => {
+            let len = model.active_doc().blocks.len().max(1);
+            let idx = slot % len;
+            let _ = app.update(Message::JumpToBlock(idx));
+            model.overlays.autocomplete_open = false;
+            model.active_tab_mut().cursor = DocPos::new(idx, 0);
+            model.active_tab_mut().clear_selection();
+            model.active_tab_mut().reset_kill_yank_chain();
+        }
+        _ => {}
+    }
+}
+
+fn execute_typo_mutation(app: &mut FolioApp, model: &mut ReferenceUiModel, m: TypoMutation) {
+    match m {
+        TypoMutation::Theme(t) => {
+            let _ = app.update(Message::SelectTheme(ThemeChoice(t)));
+            model.settings.theme = t;
+        }
+        TypoMutation::Font(f) => {
+            let _ = app.update(Message::SelectArticleFont(FontChoice(f)));
+            model.settings.article_font = f;
+        }
+        TypoMutation::Alignment(a) => {
+            let _ = app.update(Message::SetAlignment(a));
+            model.settings.alignment = a;
+        }
+        TypoMutation::Raster(r) => {
+            let _ = app.update(Message::SetRasterMode(RasterChoice(r)));
+            model.settings.raster_mode = r;
+        }
+        TypoMutation::Ligatures(v) => {
+            let _ = app.update(Message::SetLigatures(v));
+            model.settings.opentype.enable_ligatures = v;
+        }
+        TypoMutation::Hyphenation(v) => {
+            let _ = app.update(Message::SetHyphenation(v));
+            model.settings.opentype.enable_hyphenation = v;
+        }
+        TypoMutation::HangingPunct(v) => {
+            let _ = app.update(Message::SetHangingPunctuation(v));
+            model.settings.opentype.enable_hanging_punctuation = v;
+        }
+        TypoMutation::FocusDimming(fd) => {
+            let _ = app.update(Message::SetFocusDimming(FocusDimmingChoice(fd)));
+            model.settings.focus_dimming = fd;
+        }
+        TypoMutation::Typewriter(v) => {
+            let _ = app.update(Message::SetTypewriter(v));
+            model.settings.typewriter_scroll = v;
+        }
+        TypoMutation::Keymap(km) => {
+            let _ = app.update(Message::SetKeymap(km));
+            model.set_keymap_mode(km);
+        }
+        TypoMutation::Spellcheck(v) => {
+            let _ = app.update(Message::SetSpellcheck(v));
+            model.settings.spellcheck_enabled = v;
+        }
+    }
+}
+
+fn execute_chrome_and_relaunch_action(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    paths: &FixturePaths,
+    action: &UiAction,
+) {
+    match action {
+        UiAction::ToggleOutline => {
+            let _ = app.update(Message::ToggleOutline);
+            model.overlays.file_menu_open = false;
+            model.overlays.file_menu_sub = FileMenuSubmenu::None;
+            model.settings.panels.outline_open = !model.settings.panels.outline_open;
+            if model.settings.panels.outline_open
+                && model.settings.left_drawer_tab == LeftDrawer::Search
+                && model.search.focused_idx.is_none()
+            {
+                model.sync_search_after_context_change(None);
+            }
+        }
+        UiAction::SelectLeftDrawer(drawer) => {
+            let _ = app.update(Message::SelectLeftDrawer(*drawer));
+            model.set_left_drawer(*drawer);
+        }
+        UiAction::ToggleRightPanel => {
+            let _ = app.update(Message::ToggleRightPanel);
+            model.overlays.file_menu_open = false;
+            model.overlays.file_menu_sub = FileMenuSubmenu::None;
+            model.settings.panels.right_panel_open = !model.settings.panels.right_panel_open;
+        }
+        UiAction::SelectRightDrawer(drawer) => {
+            let _ = app.update(Message::SelectRightDrawer(*drawer));
+            model.set_right_drawer(*drawer);
+        }
+        UiAction::ToggleFileMenu => {
+            let _ = app.update(Message::ToggleFileMenu);
+            model.overlays.file_menu_open = !model.overlays.file_menu_open;
+            model.overlays.file_menu_sub = FileMenuSubmenu::None;
+            if model.overlays.file_menu_open {
+                model.overlays.settings_open = false;
+                model.overlays.autocomplete_open = false;
+            }
+        }
+        UiAction::SetFileSubmenu(sub) => {
+            if model.overlays.file_menu_open {
+                let _ = app.update(Message::SetFileMenuSubmenu(*sub));
+                model.overlays.file_menu_sub = if model.overlays.file_menu_sub == *sub {
+                    FileMenuSubmenu::None
+                } else {
+                    *sub
+                };
+            }
+        }
+        UiAction::ClearRecentFiles => {
+            let _ = app.update(Message::ClearRecentFiles);
+            model.settings.clear_recent_files();
+            model.overlays.file_menu_sub = FileMenuSubmenu::None;
+        }
+        UiAction::OpenOrToggleSettings => {
+            let _ = app.update(Message::ToggleSettings);
+            model.overlays.file_menu_open = false;
+            model.overlays.file_menu_sub = FileMenuSubmenu::None;
+            model.overlays.settings_open = !model.overlays.settings_open;
+        }
+        UiAction::SelectSettingsTab(tab) => {
+            if model.overlays.settings_open {
+                let _ = app.update(Message::SelectSettingsTab(*tab));
+                model.overlays.settings_tab = *tab;
+            }
+        }
+        UiAction::PressEscape => {
+            let ev = Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                modified_key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::default(),
+                text: None,
+                repeat: false,
+            });
+            if let Some(msg) = map_global_keyboard_event(
+                ev,
+                iced::event::Status::Ignored,
+                iced::window::Id::unique(),
+            ) {
+                let _ = app.update(msg);
+            }
+            model.press_escape();
+        }
+        UiAction::Relaunch { cli_slot } => {
+            app.flush_store_writer_sync();
+            let cli_path = cli_slot.map(|i| resolve_open_path(paths, i));
+            let cli_vec = cli_path.clone().into_iter().collect();
+            *app = boot_headless_app(
+                paths.settings_path.clone(),
+                paths.personal_dict_path.clone(),
+                paths.citations_db_path.clone(),
+                cli_vec,
+            );
+            let persisted = if paths.settings_path.exists() {
+                AppSettings::load_from_path(&paths.settings_path)
+            } else {
+                AppSettings::default()
+            };
+            let disk = model.disk_files.clone();
+            let personal = model.personal_words.clone();
+            let library = model.citation_library.clone();
+            *model = ReferenceUiModel::boot(persisted, disk, personal, library, cli_path);
+        }
+        _ => {}
+    }
+}
+
+pub fn apply_doc_citation_settings(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    style: Option<folio_cite::CitationStyle>,
+    placement: Option<folio_cite::BibliographyPlacement>,
+) {
+    if let Some(s) = style {
+        let _ = app.update(Message::SelectDocumentCitationStyle(StyleChoice(s)));
+    }
+    if let Some(p) = placement {
+        let _ = app.update(Message::SelectDocumentPlacement(PlacementChoice(p)));
+    }
+    let path_and_cfg = {
+        let doc = model.active_doc_mut();
+        if let Some(s) = style {
+            doc.citation_style = s;
+        }
+        if let Some(p) = placement {
+            doc.placement = p;
+        }
+        doc.has_custom_citations = true;
+        doc.path.clone().map(|p| {
+            (
+                p,
+                DocumentCitationSettings {
+                    citation_style: doc.citation_style,
+                    placement: doc.placement,
+                },
+            )
+        })
+    };
+    if let Some((p, cfg)) = path_and_cfg {
+        model.settings.set_document_citation_settings(p, cfg);
+    }
+}

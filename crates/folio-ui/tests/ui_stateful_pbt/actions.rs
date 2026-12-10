@@ -1,0 +1,859 @@
+//! Unified Layer 1 operation AST (`UiAction`) and 7 targeted `SwarmProfile` generators.
+
+use crate::fixtures::{
+    AUTOCOMPLETE_QUERIES, CITATION_EDIT_AUTHORS, CITATION_EDIT_TITLES, EDITABLE_BLOCK_TYPES,
+    ENTER_TRIGGER_TEXTS, FIXTURES, GHOST_PREFIXES, MD_PREFIX_SHORTCUTS, SAVE_SLOT_COUNT,
+    TEXT_SNIPPETS,
+};
+use crate::search_model::{PREVIEW_OVERRIDES, SEARCH_PRESETS};
+use folio_cite::{BibliographyPlacement, CitationStyle};
+use folio_core::{BlockType, KeymapMode};
+use folio_typo::{AlignmentMode, ArticleFont, RasterMode};
+use folio_ui::app::{FileMenuSubmenu, LeftDrawer, RightDrawer, SearchPanelMode, SettingsTab};
+use folio_ui::{DropZone, FocusDimmingMode, PaperTheme};
+use proptest::prelude::*;
+
+#[derive(Debug, Clone, Copy)]
+pub enum SimDropZone {
+    Left,
+    Right,
+    Top,
+    Bottom,
+    Center,
+    TabSlot(usize),
+}
+
+impl SimDropZone {
+    pub fn to_drop_zone(self) -> DropZone {
+        match self {
+            Self::Left => DropZone::Left,
+            Self::Right => DropZone::Right,
+            Self::Top => DropZone::Top,
+            Self::Bottom => DropZone::Bottom,
+            Self::Center => DropZone::Center,
+            Self::TabSlot(idx) => DropZone::TabSlot(idx),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum BlockOffsetPos {
+    Start,
+    Middle,
+    End,
+}
+
+impl BlockOffsetPos {
+    pub fn byte_offset(self, text: &str) -> usize {
+        match self {
+            Self::Start => 0,
+            Self::End => text.len(),
+            Self::Middle => {
+                let chars = text.chars().count();
+                if chars <= 1 {
+                    text.len()
+                } else {
+                    text.char_indices()
+                        .nth(chars / 2)
+                        .map_or(text.len(), |(b, _)| b)
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum TypoMutation {
+    Theme(PaperTheme),
+    Font(ArticleFont),
+    Alignment(AlignmentMode),
+    Raster(RasterMode),
+    Ligatures(bool),
+    Hyphenation(bool),
+    HangingPunct(bool),
+    FocusDimming(FocusDimmingMode),
+    Typewriter(bool),
+    Keymap(KeymapMode),
+    Spellcheck(bool),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum EmacsChord {
+    SplitBelow,
+    SplitRight,
+    ClosePane,
+    KeepOnlyPane,
+    FocusNextPane,
+    NextTab,
+    CloseTab,
+    MarkWholeBuffer,
+    Undo,
+    ToggleOutline,
+    ToggleCitations,
+    ToggleBookmarks,
+    ToggleFocusDimming,
+    ToggleTypewriter,
+    BrowseKillRing,
+    AbortCtrlX,
+    AbortCtrlC,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum SelectMotionKind {
+    CharForward,
+    CharBackward,
+    WordForward,
+    WordBackward,
+    CrossBlockForward,
+    SetMarkForwardWord,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum KillOpKind {
+    KillLine,
+    KillRegion,
+    CopyRegion,
+    Yank,
+    YankPop,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum ContextOpKind {
+    Cut,
+    Copy,
+    Paste(usize),
+    SelectAll,
+}
+
+/// Unified operation AST covering all coupled headless inputs across Folio.
+#[derive(Debug, Clone)]
+pub enum UiAction {
+    // --- Workspace, tabs, splits & persistence ---
+    NewTab,
+    OpenFixtureOrSaved(usize),
+    OpenLargeFixture,
+    SelectTab {
+        pane_slot: usize,
+        tab_slot: usize,
+    },
+    CloseTab {
+        pane_slot: usize,
+        tab_slot: usize,
+    },
+    SaveActiveToSlot(usize),
+    DragTab {
+        from_pane_slot: usize,
+        from_tab_slot: usize,
+        to_pane_slot: usize,
+        zone: SimDropZone,
+    },
+    SplitPaneKeyboard {
+        vertical: bool,
+    },
+    FocusNextPane,
+    FocusPaneClick(usize),
+    NextTabKeyboard,
+    CloseTabKeyboard,
+    CloseCurrentPane,
+    KeepOnlyCurrentPane,
+
+    // --- Core block & text editing ---
+    TypeInBlock {
+        block_slot: usize,
+        pos_kind: BlockOffsetPos,
+        snippet_idx: usize,
+    },
+    PressEnter {
+        block_slot: usize,
+        pos_kind: BlockOffsetPos,
+    },
+    PressBackspace {
+        block_slot: usize,
+        pos_kind: BlockOffsetPos,
+    },
+    InsertBlock {
+        after_slot: usize,
+        at_end: bool,
+        block_type: BlockType,
+    },
+    ConvertBlock {
+        block_slot: usize,
+        target: BlockType,
+    },
+    DuplicateBlock(usize),
+    DeleteBlock(usize),
+    MoveBlock {
+        from_slot: usize,
+        to_slot: usize,
+    },
+    ContextUndo,
+    ContextRedo,
+
+    // --- Action Group 1: Unified Search & Replace ---
+    OpenSearchPanel {
+        replace: bool,
+    },
+    SetSearchMode(SearchPanelMode),
+    ApplySearchPreset(usize),
+    ToggleSearchRegex,
+    ToggleSearchExactCase,
+    StepSearchMatch {
+        forward: bool,
+    },
+    FocusSearchMatchAt(usize),
+    SearchPreviewOverrideChanged(usize),
+    ResetSearchPreviewOverride,
+    ReplaceFocusedSearchMatch,
+    ReplaceAllSearchMatches,
+    IgnoreFocusedSearchMatch,
+    ClearIgnoredSearchMatches,
+
+    // --- Action Group 2: Keymap, Chords, Selection, Kill-Ring & Context Menu ---
+    EmacsPrefixChord(EmacsChord),
+    PositionCursorAndSelect {
+        block_slot: usize,
+        pos_kind: BlockOffsetPos,
+        motion: SelectMotionKind,
+    },
+    EditorKillOp(KillOpKind),
+    UseKillRingPicker {
+        query_slot: usize,
+        pick_slot: usize,
+        accept: bool,
+    },
+    ContextMenuOp(ContextOpKind),
+    DeleteSelectedBlocks {
+        start_slot: usize,
+        count: usize,
+    },
+
+    // --- Action Group 3: Markdown Shortcuts & `raw_edit` Transitions ---
+    TypeMarkdownPrefixShortcut {
+        block_slot: usize,
+        shortcut_idx: usize,
+    },
+    TriggerEnterBlockShortcut {
+        block_slot: usize,
+        trigger_idx: usize,
+    },
+    ExitBlockNewline {
+        block_slot: usize,
+    },
+    RawEditLifecycle {
+        block_slot: usize,
+        is_image: bool,
+        edit_idx: usize,
+        commit: bool,
+    },
+
+    // --- Action Group 4: Interactive Spellcheck & Word-Ghost ---
+    ApplySpellSuggestion {
+        issue_slot: usize,
+        suggestion_slot: usize,
+    },
+    AddWordToDictionary {
+        issue_slot: usize,
+    },
+    IgnoreWordInSession {
+        issue_slot: usize,
+    },
+    StepSpellingIssue {
+        forward: bool,
+    },
+    FocusSpellingIssueAt(usize),
+    AutoCorrectFocusedIssue,
+    AutoCorrectAllIssues,
+    TypePartialWordAndAcceptGhost {
+        block_slot: usize,
+        prefix_idx: usize,
+    },
+    StepGhostMinChars(i8),
+
+    // --- Action Group 5: Live Citations, `[@` Autocomplete & CitationEditor ---
+    TriggerCitationAutocomplete {
+        block_slot: usize,
+        query_idx: usize,
+        move_delta: isize,
+        accept: bool,
+    },
+    CiteBookmarkKey(usize),
+    EditCitationModal {
+        key_slot: usize,
+        title_slot: usize,
+        author_slot: usize,
+        save: bool,
+    },
+    ForgetCitationUrl(usize),
+    ForgetCitationDomain(usize),
+
+    // --- Action Group 6: Document Map & Virtual-Window Navigation ---
+    ToggleDocumentMapSection(usize),
+    MoveDocumentMapBlocks {
+        start_slot: usize,
+        span_len: usize,
+        target_gap_slot: usize,
+    },
+    ScrollActivePaneFromMap(i16),
+    ScrubActivePaneFromMap(u8),
+    JumpToBlock(usize),
+
+    // --- Action Group 7: Explicit Async `ConvergenceTick` Interleaving ---
+    ConvergenceTick,
+
+    // --- Sidebars, citation settings, chrome overlays & cold relaunch ---
+    ToggleOutline,
+    SelectLeftDrawer(LeftDrawer),
+    ToggleRightPanel,
+    SelectRightDrawer(RightDrawer),
+    SetDocCitationStyle(CitationStyle),
+    SetDocPlacement(BibliographyPlacement),
+    ResetDocCitations,
+    SetDefaultCitationStyle(CitationStyle),
+    SetDefaultPlacement(BibliographyPlacement),
+    ToggleFileMenu,
+    SetFileSubmenu(FileMenuSubmenu),
+    ClearRecentFiles,
+    OpenOrToggleSettings,
+    SelectSettingsTab(SettingsTab),
+    MutateSetting(TypoMutation),
+    PressEscape,
+    Relaunch {
+        cli_slot: Option<usize>,
+    },
+}
+
+/// Seven targeted swarm distributions exercising both deep single-subsystem chains
+/// and every cross-cluster bridge without generator dilution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwarmProfile {
+    Balanced,
+    SearchHeavy,
+    EditAndKillRingHeavy,
+    CiteAndSpellHeavy,
+    DocMapAndConcurrencyHeavy,
+    TilingHeavy,
+    ChromeAndRelaunch,
+}
+
+impl SwarmProfile {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Balanced => "Balanced",
+            Self::SearchHeavy => "SearchHeavy",
+            Self::EditAndKillRingHeavy => "EditAndKillRingHeavy",
+            Self::CiteAndSpellHeavy => "CiteAndSpellHeavy",
+            Self::DocMapAndConcurrencyHeavy => "DocMapAndConcurrencyHeavy",
+            Self::TilingHeavy => "TilingHeavy",
+            Self::ChromeAndRelaunch => "ChromeAndRelaunch",
+        }
+    }
+
+    pub fn uses_large_fixture(self) -> bool {
+        matches!(self, Self::DocMapAndConcurrencyHeavy)
+    }
+
+    pub fn async_interleave_mode(self) -> bool {
+        matches!(self, Self::DocMapAndConcurrencyHeavy | Self::Balanced)
+    }
+}
+
+pub fn arb_style() -> impl Strategy<Value = CitationStyle> {
+    prop_oneof![
+        Just(CitationStyle::Mla),
+        Just(CitationStyle::ChicagoAuthorDate),
+        Just(CitationStyle::ChicagoNotes),
+    ]
+}
+
+pub fn arb_placement() -> impl Strategy<Value = BibliographyPlacement> {
+    prop_oneof![
+        Just(BibliographyPlacement::Bibliography),
+        Just(BibliographyPlacement::Footnote),
+    ]
+}
+
+fn arb_drop_zone() -> impl Strategy<Value = SimDropZone> {
+    prop_oneof![
+        Just(SimDropZone::Left),
+        Just(SimDropZone::Right),
+        Just(SimDropZone::Top),
+        Just(SimDropZone::Bottom),
+        Just(SimDropZone::Center),
+        (0usize..4).prop_map(SimDropZone::TabSlot),
+    ]
+}
+
+fn arb_offset_pos() -> impl Strategy<Value = BlockOffsetPos> {
+    prop_oneof![
+        Just(BlockOffsetPos::Start),
+        Just(BlockOffsetPos::Middle),
+        Just(BlockOffsetPos::End),
+    ]
+}
+
+fn arb_block_type() -> impl Strategy<Value = BlockType> {
+    (0usize..EDITABLE_BLOCK_TYPES.len()).prop_map(|i| EDITABLE_BLOCK_TYPES[i])
+}
+
+fn arb_typo_mutation() -> impl Strategy<Value = TypoMutation> {
+    prop_oneof![
+        prop_oneof![
+            Just(PaperTheme::PaperLight),
+            Just(PaperTheme::WarmSepia),
+            Just(PaperTheme::DarkInk),
+        ]
+        .prop_map(TypoMutation::Theme),
+        prop_oneof![
+            Just(ArticleFont::IaWriterQuattro),
+            Just(ArticleFont::IaWriterDuospace),
+            Just(ArticleFont::IaWriterMono),
+            Just(ArticleFont::StixTwoText),
+        ]
+        .prop_map(TypoMutation::Font),
+        prop_oneof![
+            Just(AlignmentMode::Justified),
+            Just(AlignmentMode::RaggedRight),
+        ]
+        .prop_map(TypoMutation::Alignment),
+        prop_oneof![Just(RasterMode::Grayscale), Just(RasterMode::LcdSubpixel)]
+            .prop_map(TypoMutation::Raster),
+        any::<bool>().prop_map(TypoMutation::Ligatures),
+        any::<bool>().prop_map(TypoMutation::Hyphenation),
+        any::<bool>().prop_map(TypoMutation::HangingPunct),
+        prop_oneof![
+            Just(FocusDimmingMode::Off),
+            Just(FocusDimmingMode::Paragraph),
+            Just(FocusDimmingMode::Sentence),
+        ]
+        .prop_map(TypoMutation::FocusDimming),
+        any::<bool>().prop_map(TypoMutation::Typewriter),
+        prop_oneof![Just(KeymapMode::Cua), Just(KeymapMode::Emacs)].prop_map(TypoMutation::Keymap),
+        any::<bool>().prop_map(TypoMutation::Spellcheck),
+    ]
+}
+
+fn arb_search_action() -> impl Strategy<Value = UiAction> {
+    prop_oneof![
+        2 => any::<bool>().prop_map(|replace| UiAction::OpenSearchPanel { replace }),
+        2 => prop_oneof![Just(SearchPanelMode::Find), Just(SearchPanelMode::Replace)]
+            .prop_map(UiAction::SetSearchMode),
+        5 => (0usize..SEARCH_PRESETS.len()).prop_map(UiAction::ApplySearchPreset),
+        2 => Just(UiAction::ToggleSearchRegex),
+        2 => Just(UiAction::ToggleSearchExactCase),
+        3 => any::<bool>().prop_map(|forward| UiAction::StepSearchMatch { forward }),
+        2 => (0usize..6).prop_map(UiAction::FocusSearchMatchAt),
+        2 => (0usize..PREVIEW_OVERRIDES.len()).prop_map(UiAction::SearchPreviewOverrideChanged),
+        1 => Just(UiAction::ResetSearchPreviewOverride),
+        4 => Just(UiAction::ReplaceFocusedSearchMatch),
+        3 => Just(UiAction::ReplaceAllSearchMatches),
+        4 => Just(UiAction::IgnoreFocusedSearchMatch),
+        2 => Just(UiAction::ClearIgnoredSearchMatches),
+    ]
+}
+
+fn arb_keymap_and_kill_action() -> impl Strategy<Value = UiAction> {
+    let chords = prop_oneof![
+        Just(EmacsChord::SplitBelow),
+        Just(EmacsChord::SplitRight),
+        Just(EmacsChord::ClosePane),
+        Just(EmacsChord::KeepOnlyPane),
+        Just(EmacsChord::FocusNextPane),
+        Just(EmacsChord::NextTab),
+        Just(EmacsChord::CloseTab),
+        Just(EmacsChord::MarkWholeBuffer),
+        Just(EmacsChord::Undo),
+        Just(EmacsChord::ToggleOutline),
+        Just(EmacsChord::ToggleCitations),
+        Just(EmacsChord::ToggleBookmarks),
+        Just(EmacsChord::ToggleFocusDimming),
+        Just(EmacsChord::ToggleTypewriter),
+        Just(EmacsChord::BrowseKillRing),
+        Just(EmacsChord::AbortCtrlX),
+        Just(EmacsChord::AbortCtrlC),
+    ];
+    let motions = prop_oneof![
+        Just(SelectMotionKind::CharForward),
+        Just(SelectMotionKind::CharBackward),
+        Just(SelectMotionKind::WordForward),
+        Just(SelectMotionKind::WordBackward),
+        Just(SelectMotionKind::CrossBlockForward),
+        Just(SelectMotionKind::SetMarkForwardWord),
+    ];
+    let kills = prop_oneof![
+        Just(KillOpKind::KillLine),
+        Just(KillOpKind::KillRegion),
+        Just(KillOpKind::CopyRegion),
+        Just(KillOpKind::Yank),
+        Just(KillOpKind::YankPop),
+    ];
+    let ctx_ops = prop_oneof![
+        Just(ContextOpKind::Cut),
+        Just(ContextOpKind::Copy),
+        (0usize..TEXT_SNIPPETS.len()).prop_map(ContextOpKind::Paste),
+        Just(ContextOpKind::SelectAll),
+    ];
+    prop_oneof![
+        3 => chords.prop_map(UiAction::EmacsPrefixChord),
+        4 => (0usize..8, arb_offset_pos(), motions).prop_map(|(block_slot, pos_kind, motion)| {
+            UiAction::PositionCursorAndSelect {
+                block_slot,
+                pos_kind,
+                motion,
+            }
+        }),
+        4 => kills.prop_map(UiAction::EditorKillOp),
+        2 => (0usize..3, 0usize..4, any::<bool>()).prop_map(|(query_slot, pick_slot, accept)| {
+            UiAction::UseKillRingPicker {
+                query_slot,
+                pick_slot,
+                accept,
+            }
+        }),
+        3 => ctx_ops.prop_map(UiAction::ContextMenuOp),
+        2 => (0usize..8, 1usize..=3).prop_map(|(start_slot, count)| {
+            UiAction::DeleteSelectedBlocks { start_slot, count }
+        }),
+    ]
+}
+
+fn arb_markdown_and_raw_action() -> impl Strategy<Value = UiAction> {
+    prop_oneof![
+        3 => (0usize..8, 0usize..MD_PREFIX_SHORTCUTS.len()).prop_map(
+            |(block_slot, shortcut_idx)| UiAction::TypeMarkdownPrefixShortcut {
+                block_slot,
+                shortcut_idx,
+            }
+        ),
+        2 => (0usize..8, 0usize..ENTER_TRIGGER_TEXTS.len()).prop_map(
+            |(block_slot, trigger_idx)| UiAction::TriggerEnterBlockShortcut {
+                block_slot,
+                trigger_idx,
+            }
+        ),
+        2 => (0usize..8).prop_map(|block_slot| UiAction::ExitBlockNewline { block_slot }),
+        3 => (0usize..8, any::<bool>(), 0usize..3, any::<bool>()).prop_map(
+            |(block_slot, is_image, edit_idx, commit)| UiAction::RawEditLifecycle {
+                block_slot,
+                is_image,
+                edit_idx,
+                commit,
+            }
+        ),
+    ]
+}
+
+fn arb_spell_action() -> impl Strategy<Value = UiAction> {
+    prop_oneof![
+        3 => (0usize..6, 0usize..3).prop_map(|(issue_slot, suggestion_slot)| {
+            UiAction::ApplySpellSuggestion {
+                issue_slot,
+                suggestion_slot,
+            }
+        }),
+        2 => (0usize..6).prop_map(|issue_slot| UiAction::AddWordToDictionary { issue_slot }),
+        2 => (0usize..6).prop_map(|issue_slot| UiAction::IgnoreWordInSession { issue_slot }),
+        2 => any::<bool>().prop_map(|forward| UiAction::StepSpellingIssue { forward }),
+        2 => (0usize..6).prop_map(UiAction::FocusSpellingIssueAt),
+        2 => Just(UiAction::AutoCorrectFocusedIssue),
+        2 => Just(UiAction::AutoCorrectAllIssues),
+        3 => (0usize..8, 0usize..GHOST_PREFIXES.len()).prop_map(|(block_slot, prefix_idx)| {
+            UiAction::TypePartialWordAndAcceptGhost {
+                block_slot,
+                prefix_idx,
+            }
+        }),
+        1 => prop_oneof![Just(-1i8), Just(1i8)].prop_map(UiAction::StepGhostMinChars),
+    ]
+}
+
+fn arb_citation_action() -> impl Strategy<Value = UiAction> {
+    prop_oneof![
+        4 => (
+            0usize..8,
+            0usize..AUTOCOMPLETE_QUERIES.len(),
+            -2isize..=2,
+            any::<bool>(),
+        )
+            .prop_map(|(block_slot, query_idx, move_delta, accept)| {
+                UiAction::TriggerCitationAutocomplete {
+                    block_slot,
+                    query_idx,
+                    move_delta,
+                    accept,
+                }
+            }),
+        3 => (0usize..4).prop_map(UiAction::CiteBookmarkKey),
+        3 => (
+            0usize..4,
+            0usize..CITATION_EDIT_TITLES.len(),
+            0usize..CITATION_EDIT_AUTHORS.len(),
+            any::<bool>(),
+        )
+            .prop_map(|(key_slot, title_slot, author_slot, save)| {
+                UiAction::EditCitationModal {
+                    key_slot,
+                    title_slot,
+                    author_slot,
+                    save,
+                }
+            }),
+        1 => (0usize..4).prop_map(UiAction::ForgetCitationUrl),
+        1 => (0usize..4).prop_map(UiAction::ForgetCitationDomain),
+        2 => arb_style().prop_map(UiAction::SetDocCitationStyle),
+        2 => arb_placement().prop_map(UiAction::SetDocPlacement),
+        1 => Just(UiAction::ResetDocCitations),
+        1 => arb_style().prop_map(UiAction::SetDefaultCitationStyle),
+        1 => arb_placement().prop_map(UiAction::SetDefaultPlacement),
+    ]
+}
+
+fn arb_doc_map_action(allow_large_open: bool) -> impl Strategy<Value = UiAction> {
+    let w_open_large = u32::from(allow_large_open) * 2;
+    prop_oneof![
+        3 => (0usize..16).prop_map(UiAction::ToggleDocumentMapSection),
+        3 => (0usize..12, 1usize..=3, 0usize..16).prop_map(
+            |(start_slot, span_len, target_gap_slot)| UiAction::MoveDocumentMapBlocks {
+                start_slot,
+                span_len,
+                target_gap_slot,
+            }
+        ),
+        3 => (-600i16..=600).prop_map(UiAction::ScrollActivePaneFromMap),
+        3 => (0u8..=100).prop_map(UiAction::ScrubActivePaneFromMap),
+        3 => (0usize..16).prop_map(UiAction::JumpToBlock),
+        w_open_large => Just(UiAction::OpenLargeFixture),
+    ]
+}
+
+fn arb_core_edit_action() -> impl Strategy<Value = UiAction> {
+    prop_oneof![
+        4 => (0usize..8, arb_offset_pos(), 0usize..TEXT_SNIPPETS.len()).prop_map(
+            |(block_slot, pos_kind, snippet_idx)| UiAction::TypeInBlock {
+                block_slot,
+                pos_kind,
+                snippet_idx,
+            }
+        ),
+        3 => (0usize..8, arb_offset_pos())
+            .prop_map(|(block_slot, pos_kind)| UiAction::PressEnter { block_slot, pos_kind }),
+        3 => (0usize..8, arb_offset_pos())
+            .prop_map(|(block_slot, pos_kind)| UiAction::PressBackspace { block_slot, pos_kind }),
+        2 => (0usize..8, any::<bool>(), arb_block_type()).prop_map(
+            |(after_slot, at_end, block_type)| UiAction::InsertBlock {
+                after_slot,
+                at_end,
+                block_type,
+            }
+        ),
+        2 => (0usize..8, arb_block_type())
+            .prop_map(|(block_slot, target)| UiAction::ConvertBlock { block_slot, target }),
+        2 => (0usize..8).prop_map(UiAction::DuplicateBlock),
+        2 => (0usize..8).prop_map(UiAction::DeleteBlock),
+        3 => (0usize..8, 0usize..8)
+            .prop_map(|(from_slot, to_slot)| UiAction::MoveBlock { from_slot, to_slot }),
+        2 => Just(UiAction::ContextUndo),
+        2 => Just(UiAction::ContextRedo),
+    ]
+}
+
+fn arb_workspace_and_tiling_action() -> impl Strategy<Value = UiAction> {
+    let open_choices = FIXTURES.len() + SAVE_SLOT_COUNT;
+    prop_oneof![
+        2 => Just(UiAction::NewTab),
+        3 => (0usize..open_choices).prop_map(UiAction::OpenFixtureOrSaved),
+        3 => (0usize..4, 0usize..6)
+            .prop_map(|(pane_slot, tab_slot)| UiAction::SelectTab { pane_slot, tab_slot }),
+        2 => (0usize..4, 0usize..6)
+            .prop_map(|(pane_slot, tab_slot)| UiAction::CloseTab { pane_slot, tab_slot }),
+        2 => (0usize..SAVE_SLOT_COUNT).prop_map(UiAction::SaveActiveToSlot),
+        4 => (0usize..4, 0usize..6, 0usize..4, arb_drop_zone()).prop_map(
+            |(from_pane_slot, from_tab_slot, to_pane_slot, zone)| UiAction::DragTab {
+                from_pane_slot,
+                from_tab_slot,
+                to_pane_slot,
+                zone,
+            }
+        ),
+        3 => any::<bool>().prop_map(|vertical| UiAction::SplitPaneKeyboard { vertical }),
+        2 => Just(UiAction::FocusNextPane),
+        2 => (0usize..4).prop_map(UiAction::FocusPaneClick),
+        2 => Just(UiAction::NextTabKeyboard),
+        2 => Just(UiAction::CloseTabKeyboard),
+        1 => Just(UiAction::CloseCurrentPane),
+        1 => Just(UiAction::KeepOnlyCurrentPane),
+    ]
+}
+
+fn arb_chrome_action() -> impl Strategy<Value = UiAction> {
+    prop_oneof![
+        2 => Just(UiAction::ToggleOutline),
+        3 => prop_oneof![
+            Just(LeftDrawer::Outline),
+            Just(LeftDrawer::Search),
+            Just(LeftDrawer::Spelling),
+        ]
+        .prop_map(UiAction::SelectLeftDrawer),
+        2 => Just(UiAction::ToggleRightPanel),
+        2 => prop_oneof![
+            Just(RightDrawer::DocumentCitations),
+            Just(RightDrawer::AllBookmarks),
+        ]
+        .prop_map(UiAction::SelectRightDrawer),
+        2 => Just(UiAction::ToggleFileMenu),
+        2 => prop_oneof![
+            Just(FileMenuSubmenu::None),
+            Just(FileMenuSubmenu::Recent),
+            Just(FileMenuSubmenu::Export),
+        ]
+        .prop_map(UiAction::SetFileSubmenu),
+        1 => Just(UiAction::ClearRecentFiles),
+        2 => Just(UiAction::OpenOrToggleSettings),
+        2 => prop_oneof![
+            Just(SettingsTab::Typography),
+            Just(SettingsTab::Writing),
+            Just(SettingsTab::Citations),
+            Just(SettingsTab::FirefoxSync),
+        ]
+        .prop_map(UiAction::SelectSettingsTab),
+        3 => arb_typo_mutation().prop_map(UiAction::MutateSetting),
+        3 => Just(UiAction::PressEscape),
+    ]
+}
+
+struct ProfileWeights {
+    workspace: u32,
+    edit: u32,
+    search: u32,
+    keymap_kill: u32,
+    md_raw: u32,
+    spell: u32,
+    cite: u32,
+    doc_map: u32,
+    tick: u32,
+    chrome: u32,
+    relaunch: u32,
+}
+
+fn profile_weights(profile: SwarmProfile) -> ProfileWeights {
+    match profile {
+        SwarmProfile::Balanced => ProfileWeights {
+            workspace: 12,
+            edit: 14,
+            search: 12,
+            keymap_kill: 10,
+            md_raw: 8,
+            spell: 10,
+            cite: 10,
+            doc_map: 8,
+            tick: 6,
+            chrome: 8,
+            relaunch: 2,
+        },
+        SwarmProfile::SearchHeavy => ProfileWeights {
+            workspace: 10,
+            edit: 16,
+            search: 42,
+            keymap_kill: 4,
+            md_raw: 4,
+            spell: 4,
+            cite: 6,
+            doc_map: 6,
+            tick: 2,
+            chrome: 4,
+            relaunch: 2,
+        },
+        SwarmProfile::EditAndKillRingHeavy => ProfileWeights {
+            workspace: 8,
+            edit: 24,
+            search: 4,
+            keymap_kill: 32,
+            md_raw: 20,
+            spell: 4,
+            cite: 2,
+            doc_map: 2,
+            tick: 1,
+            chrome: 2,
+            relaunch: 1,
+        },
+        SwarmProfile::CiteAndSpellHeavy => ProfileWeights {
+            workspace: 8,
+            edit: 10,
+            search: 6,
+            keymap_kill: 4,
+            md_raw: 4,
+            spell: 28,
+            cite: 28,
+            doc_map: 2,
+            tick: 4,
+            chrome: 4,
+            relaunch: 2,
+        },
+        SwarmProfile::DocMapAndConcurrencyHeavy => ProfileWeights {
+            workspace: 8,
+            edit: 16,
+            search: 16,
+            keymap_kill: 4,
+            md_raw: 4,
+            spell: 6,
+            cite: 6,
+            doc_map: 24,
+            tick: 12,
+            chrome: 3,
+            relaunch: 1,
+        },
+        SwarmProfile::TilingHeavy => ProfileWeights {
+            workspace: 44,
+            edit: 14,
+            search: 10,
+            keymap_kill: 8,
+            md_raw: 4,
+            spell: 4,
+            cite: 4,
+            doc_map: 4,
+            tick: 2,
+            chrome: 4,
+            relaunch: 2,
+        },
+        SwarmProfile::ChromeAndRelaunch => ProfileWeights {
+            workspace: 14,
+            edit: 8,
+            search: 10,
+            keymap_kill: 8,
+            md_raw: 4,
+            spell: 8,
+            cite: 8,
+            doc_map: 4,
+            tick: 4,
+            chrome: 22,
+            relaunch: 10,
+        },
+    }
+}
+
+pub fn arb_ui_action(profile: SwarmProfile) -> impl Strategy<Value = UiAction> {
+    let w = profile_weights(profile);
+    let open_choices = FIXTURES.len() + SAVE_SLOT_COUNT;
+    prop_oneof![
+        w.workspace => arb_workspace_and_tiling_action(),
+        w.edit => arb_core_edit_action(),
+        w.search => arb_search_action(),
+        w.keymap_kill => arb_keymap_and_kill_action(),
+        w.md_raw => arb_markdown_and_raw_action(),
+        w.spell => arb_spell_action(),
+        w.cite => arb_citation_action(),
+        w.doc_map => arb_doc_map_action(profile.uses_large_fixture()),
+        w.tick => Just(UiAction::ConvergenceTick),
+        w.chrome => arb_chrome_action(),
+        w.relaunch => prop::option::of(0usize..open_choices)
+            .prop_map(|cli_slot| UiAction::Relaunch { cli_slot }),
+    ]
+}
+
+pub fn arb_trace_for(profile: SwarmProfile) -> impl Strategy<Value = Vec<UiAction>> {
+    let range = if profile.uses_large_fixture() {
+        12..28
+    } else {
+        16..44
+    };
+    prop::collection::vec(arb_ui_action(profile), range)
+}

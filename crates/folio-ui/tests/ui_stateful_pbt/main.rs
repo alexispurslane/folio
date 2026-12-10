@@ -1,0 +1,203 @@
+//! Unified Layer 1 (authoritative naive `ReferenceUiModel` + 6 derived differential oracles
+//! driven across 7 parallel `SwarmProfile` runners) and Layer 2 (`iced_test::Simulator`)
+//! stateful property-based test suite for Folio's Iced UI.
+
+mod actions;
+mod executor;
+mod executor_interactive;
+mod fixtures;
+mod layer2;
+mod model;
+mod oracles;
+mod search_model;
+
+use actions::{SwarmProfile, UiAction, arb_trace_for};
+use executor::{ActionCoverage, StepHarness, action_requires_settle, execute_step};
+use fixtures::{FIXTURES, boot_headless_app, env_cases, setup_fixtures};
+use model::ReferenceUiModel;
+use oracles::{StepCheckCtx, assert_app_matches_model};
+use folio_ui::settings::AppSettings;
+use proptest::prelude::*;
+use std::collections::HashSet;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
+use tempfile::TempDir;
+
+fn should_verify_render_cache(action: &UiAction, is_large_doc: bool) -> bool {
+    if is_large_doc {
+        return matches!(
+            action,
+            UiAction::ConvergenceTick
+                | UiAction::OpenLargeFixture
+                | UiAction::SplitPaneKeyboard { .. }
+                | UiAction::ScrubActivePaneFromMap(_)
+                | UiAction::JumpToBlock(_)
+                | UiAction::MutateSetting(_)
+        );
+    }
+    matches!(
+        action,
+        UiAction::NewTab
+            | UiAction::OpenFixtureOrSaved(_)
+            | UiAction::SelectTab { .. }
+            | UiAction::CloseTab { .. }
+            | UiAction::DragTab { .. }
+            | UiAction::SplitPaneKeyboard { .. }
+            | UiAction::FocusNextPane
+            | UiAction::FocusPaneClick(_)
+            | UiAction::NextTabKeyboard
+            | UiAction::CloseTabKeyboard
+            | UiAction::CloseCurrentPane
+            | UiAction::KeepOnlyCurrentPane
+            | UiAction::TypeInBlock { .. }
+            | UiAction::PressEnter { .. }
+            | UiAction::PressBackspace { .. }
+            | UiAction::InsertBlock { .. }
+            | UiAction::ConvertBlock { .. }
+            | UiAction::DuplicateBlock(_)
+            | UiAction::DeleteBlock(_)
+            | UiAction::MoveBlock { .. }
+            | UiAction::MoveDocumentMapBlocks { .. }
+            | UiAction::ReplaceFocusedSearchMatch
+            | UiAction::ReplaceAllSearchMatches
+            | UiAction::ApplySpellSuggestion { .. }
+            | UiAction::AutoCorrectAllIssues
+            | UiAction::CiteBookmarkKey(_)
+            | UiAction::ContextUndo
+            | UiAction::ContextRedo
+            | UiAction::MutateSetting(_)
+            | UiAction::Relaunch { .. }
+    )
+}
+
+fn run_swarm_trace(
+    profile: SwarmProfile,
+    initial_fixture: usize,
+    actions: &[UiAction],
+    stats: (&AtomicUsize, &AtomicUsize, &ActionCoverage, Instant, u32),
+) {
+    let (done_cases, total_actions, coverage, start, target_cases) = stats;
+    let tmp = TempDir::new().expect("tempdir");
+    let (paths, disk_files, citation_library) =
+        setup_fixtures(tmp.path(), profile.uses_large_fixture());
+
+    let start_file = if profile.uses_large_fixture() && initial_fixture == 0 {
+        paths
+            .large_fixture
+            .clone()
+            .unwrap_or_else(|| paths.fixtures[0].clone())
+    } else {
+        paths.fixtures[initial_fixture % paths.fixtures.len()].clone()
+    };
+
+    let mut app = boot_headless_app(
+        paths.settings_path.clone(),
+        paths.personal_dict_path.clone(),
+        paths.citations_db_path.clone(),
+        vec![start_file.clone()],
+    );
+    let mut model = ReferenceUiModel::boot(
+        AppSettings::default(),
+        disk_files,
+        HashSet::new(),
+        citation_library,
+        Some(start_file),
+    );
+    let harness = StepHarness {
+        paths: &paths,
+        coverage,
+    };
+
+    assert_app_matches_model(
+        &mut app,
+        &model,
+        &StepCheckCtx {
+            settings_path: &paths.settings_path,
+            step_idx: 0,
+            action: &UiAction::OpenFixtureOrSaved(initial_fixture),
+            settled: true,
+            verify_render_cache: true,
+        },
+    );
+
+    let async_mode = profile.async_interleave_mode();
+    for (i, action) in actions.iter().enumerate() {
+        execute_step(&mut app, &mut model, &harness, action);
+        total_actions.fetch_add(1, Ordering::Relaxed);
+        let settled = action_requires_settle(action, async_mode) || i + 1 == actions.len();
+        let is_large = model.active_doc().blocks.len() > 512;
+        let check_cache = settled && should_verify_render_cache(action, is_large);
+        assert_app_matches_model(
+            &mut app,
+            &model,
+            &StepCheckCtx {
+                settings_path: &paths.settings_path,
+                step_idx: i + 1,
+                action,
+                settled,
+                verify_render_cache: check_cache,
+            },
+        );
+    }
+
+    let finished = done_cases.fetch_add(1, Ordering::Relaxed) + 1;
+    if finished == target_cases as usize {
+        let ms = start.elapsed().as_millis().max(1);
+        let acts = total_actions.load(Ordering::Relaxed);
+        eprintln!(
+            "[PBT L1:{}] {finished} traces | {acts} actions in {ms} ms ({:.0} act/s) | {}",
+            profile.name(),
+            (acts as f64) * 1000.0 / (ms as f64),
+            coverage.summary(),
+        );
+    }
+}
+
+macro_rules! swarm_profile_test {
+    ($fn_name:ident, $profile:expr, $default_cases:expr) => {
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                cases: env_cases("FOLIO_PBT_L1_CASES", $default_cases),
+                max_shrink_iters: 300,
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            })]
+
+            #[test]
+            fn $fn_name(
+                actions in arb_trace_for($profile),
+                initial_fixture in 0usize..FIXTURES.len(),
+            ) {
+                static DONE: AtomicUsize = AtomicUsize::new(0);
+                static ACTS: AtomicUsize = AtomicUsize::new(0);
+                static COV: OnceLock<ActionCoverage> = OnceLock::new();
+                static START: OnceLock<Instant> = OnceLock::new();
+                let target = env_cases("FOLIO_PBT_L1_CASES", $default_cases);
+                let start = *START.get_or_init(Instant::now);
+                let cov = COV.get_or_init(ActionCoverage::default);
+                run_swarm_trace($profile, initial_fixture, &actions, (&DONE, &ACTS, cov, start, target));
+            }
+        }
+    };
+}
+
+swarm_profile_test!(pbt_l1_balanced, SwarmProfile::Balanced, 24);
+swarm_profile_test!(pbt_l1_search_heavy, SwarmProfile::SearchHeavy, 24);
+swarm_profile_test!(
+    pbt_l1_edit_and_kill_ring_heavy,
+    SwarmProfile::EditAndKillRingHeavy,
+    24
+);
+swarm_profile_test!(pbt_l1_cite_and_spell_heavy, SwarmProfile::CiteAndSpellHeavy, 24);
+swarm_profile_test!(
+    pbt_l1_doc_map_and_concurrency_heavy,
+    SwarmProfile::DocMapAndConcurrencyHeavy,
+    12
+);
+swarm_profile_test!(pbt_l1_tiling_heavy, SwarmProfile::TilingHeavy, 24);
+swarm_profile_test!(
+    pbt_l1_chrome_and_relaunch,
+    SwarmProfile::ChromeAndRelaunch,
+    24
+);

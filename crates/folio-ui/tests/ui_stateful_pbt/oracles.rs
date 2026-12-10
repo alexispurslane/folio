@@ -1,0 +1,774 @@
+//! Derived differential recomputation oracles attached to the unified Layer 1 step loop:
+//! 1. Pane layout + DocumentBuffer + managed bibliography reconciliation oracle
+//! 2. Independent naive Search & Replace + BlockMatchRun + SearchHighlightOverlay oracle
+//! 3. Independent Spellcheck + personal_dict + session_ignore + cited_authors oracle
+//! 4. Independent CitationCache + library + BibliographyEntry + cited_authors oracle
+//! 5. Independent Virtualized Document Map camera + collapsed-section oracle
+//! 6. Multi-pane `UiBlockCache` cached vs fresh uncached render oracle
+
+use crate::actions::UiAction;
+use crate::fixtures::shared_spell_dict;
+use crate::model::{ModelBlock, ReferenceUiModel};
+use crate::search_model::NaiveMatch;
+use folio_cite::BookmarkCitation;
+use folio_core::{BlockType, DocumentBuffer, extract_document_citations};
+use folio_ui::app::{FolioApp, FolioUiSnapshot, LeftDrawer};
+use folio_ui::settings::{AppSettings, MAX_RECENT_FILES};
+use folio_ui::{
+    BlockMatchRun, DocumentMapViewport, SearchHighlightOverlay, VIRTUAL_WINDOW_BLOCK_THRESHOLD,
+    WordPillLru, compute_viewport_camera_frame,
+};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::Path;
+use std::sync::Arc;
+
+pub struct StepCheckCtx<'a> {
+    pub settings_path: &'a Path,
+    pub step_idx: usize,
+    pub action: &'a UiAction,
+    pub settled: bool,
+    pub verify_render_cache: bool,
+}
+
+const MANAGED_BIB_HEADINGS: &[&str] = &["Works Cited", "Bibliography", "Notes", "References"];
+
+/// Strips any trailing managed bibliography section (`## Works Cited` + `BibliographyEntry`s)
+/// from `blocks` so mid-flight checks can assert user blocks match `ReferenceUiModel` immediately.
+pub fn strip_managed_bibliography_tail(blocks: &[(BlockType, String)]) -> &[(BlockType, String)] {
+    let mut end = blocks.len();
+    while end > 0 && blocks[end - 1].0 == BlockType::BibliographyEntry {
+        end -= 1;
+    }
+    if end < blocks.len()
+        && end > 0
+        && blocks[end - 1].0 == BlockType::Heading2
+        && MANAGED_BIB_HEADINGS
+            .iter()
+            .any(|h| *h == blocks[end - 1].1.trim())
+    {
+        end -= 1;
+    }
+    &blocks[..end]
+}
+
+/// Independently builds a temporary `DocumentBuffer` from `user_blocks` and computes the
+/// expected reconciled full block sequence (user blocks + derived bibliography heading & entries)
+/// plus expected cited author surname tokens.
+pub fn expected_reconciled_blocks_and_authors(
+    model: &ReferenceUiModel,
+) -> (Vec<ModelBlock>, HashSet<String>) {
+    let doc = model.active_doc();
+    let mut full = doc.blocks.clone();
+    let mut temp_buf = DocumentBuffer::from_markdown("");
+    let mut raw_blocks = Vec::with_capacity(doc.blocks.len());
+    for b in &doc.blocks {
+        raw_blocks.push(model_block_to_block_data(b));
+    }
+    if !raw_blocks.is_empty() {
+        temp_buf = DocumentBuffer::from_blocks(raw_blocks);
+    }
+    let occs = extract_document_citations(&temp_buf);
+    if occs.is_empty() {
+        return (full, HashSet::new());
+    }
+    let by_key: HashMap<String, BookmarkCitation> = occs
+        .iter()
+        .flat_map(|o| o.items.iter())
+        .filter_map(|it| {
+            model
+                .citation_library
+                .get(&it.key)
+                .map(|c| (it.key.clone(), c.clone()))
+        })
+        .collect();
+    let formatted =
+        folio_cite::format_document_citations(&occs, &by_key, doc.citation_style, doc.placement);
+    let specs = formatted.bibliography_specs();
+    if !specs.is_empty() {
+        full.push(ModelBlock::with_uid(
+            0,
+            BlockType::Heading2,
+            formatted.heading_title.trim(),
+        ));
+        for spec in specs {
+            full.push(ModelBlock::with_uid(
+                0,
+                BlockType::BibliographyEntry,
+                spec.formatted_markdown,
+            ));
+        }
+    }
+    let mut authors = HashSet::new();
+    for cite in by_key.values() {
+        for author in &cite.authors {
+            for raw_tok in author.split(|c: char| !c.is_alphabetic() && c != '-') {
+                let trimmed = raw_tok.trim_matches('-');
+                if trimmed.chars().count() >= 2 {
+                    authors.insert(trimmed.to_lowercase());
+                }
+            }
+        }
+    }
+    (full, authors)
+}
+
+fn model_block_to_block_data(b: &ModelBlock) -> folio_core::BlockData {
+    use folio_core::BlockData;
+    match b.kind {
+        BlockType::Text => BlockData::text(&b.text),
+        BlockType::Heading1 => BlockData::heading(1, &b.text),
+        BlockType::Heading2 => BlockData::heading(2, &b.text),
+        BlockType::Heading3 => BlockData::heading(3, &b.text),
+        BlockType::Heading4 => BlockData::heading(4, &b.text),
+        BlockType::Heading5 => BlockData::heading(5, &b.text),
+        BlockType::Heading6 => BlockData::heading(6, &b.text),
+        BlockType::BulletItem => BlockData::bullet_item(&b.text),
+        BlockType::NumberedItem => BlockData::numbered_item(&b.text),
+        BlockType::Quote => BlockData::quote(&b.text),
+        BlockType::Code => BlockData::code("", &b.text),
+        BlockType::Latex => BlockData::latex(&b.text),
+        BlockType::Divider => BlockData::Divider,
+        BlockType::Image => BlockData::Image {
+            alt: String::new(),
+            path: String::new(),
+            raw_edit: Some(folio_core::BlockText::from(b.text.as_str())),
+        },
+        BlockType::Table => BlockData::Table {
+            headers: Vec::new(),
+            rows: Vec::new(),
+            raw_edit: Some(folio_core::BlockText::from(b.text.as_str())),
+        },
+        BlockType::BibliographyEntry => BlockData::bibliography_entry("", &b.text),
+    }
+}
+
+pub fn assert_app_matches_model(
+    app: &mut FolioApp,
+    model: &ReferenceUiModel,
+    ctx: &StepCheckCtx<'_>,
+) {
+    app.check_internal_invariants();
+    if ctx.settled {
+        app.flush_background_workers_sync();
+    }
+    app.check_all_tab_session_invariants();
+    let snap = app.inspect_ui_state();
+    let (expected_full_blocks, expected_authors) = expected_reconciled_blocks_and_authors(model);
+
+    assert_panes_and_doc_match(&snap, model, &expected_full_blocks, ctx);
+    assert_chrome_and_overlays_match(app, &snap, model, ctx);
+
+    if ctx.settled {
+        assert_search_oracle_matches(app, &snap, model, &expected_full_blocks, ctx);
+        assert_spell_oracle_matches(app, &snap, model, &expected_authors, ctx);
+        assert_citation_cache_oracle_matches(app, &snap, model, &expected_authors, ctx);
+        assert_doc_map_oracle_matches(app, &snap, model, &expected_full_blocks, ctx);
+    }
+
+    if ctx.verify_render_cache {
+        assert_render_cache_matches(app, &snap, ctx);
+    }
+}
+
+fn assert_panes_and_doc_match(
+    snap: &FolioUiSnapshot,
+    model: &ReferenceUiModel,
+    expected_full_blocks: &[ModelBlock],
+    ctx: &StepCheckCtx<'_>,
+) {
+    let step_idx = ctx.step_idx;
+    let action = ctx.action;
+    let expected_panes = model.expected_panes_view();
+    assert_eq!(
+        snap.panes.len(),
+        expected_panes.len(),
+        "step {step_idx} ({action:?}): visible pane count diverged"
+    );
+    for (idx, (actual, expected)) in snap.panes.iter().zip(expected_panes.iter()).enumerate() {
+        assert!(
+            actual.rect.approx_eq(expected.rect, 1e-4),
+            "step {step_idx} ({action:?}): pane {idx} normalized rect diverged: actual {:?} != model {:?}",
+            actual.rect,
+            expected.rect
+        );
+        assert_eq!(
+            actual.tabs, expected.tabs,
+            "step {step_idx} ({action:?}): pane {idx} tabs diverged"
+        );
+        assert_eq!(
+            actual.active_tab, expected.active_tab,
+            "step {step_idx} ({action:?}): pane {idx} active_tab diverged"
+        );
+    }
+    assert_eq!(
+        snap.is_single_pane,
+        expected_panes.len() == 1,
+        "step {step_idx} ({action:?}): is_single_pane mismatch"
+    );
+    let actual_focus_idx = snap
+        .panes
+        .iter()
+        .position(|p| p.pane_id == snap.focused_pane)
+        .expect("focused pane must exist in pane list");
+    assert_eq!(
+        actual_focus_idx,
+        model.focused_pane_dfs_idx(),
+        "step {step_idx} ({action:?}): focused pane index diverged"
+    );
+
+    let active_model = model.active_doc();
+    if ctx.settled {
+        let full_view: Vec<(BlockType, String)> = expected_full_blocks
+            .iter()
+            .map(|b| (b.kind, b.text.clone()))
+            .collect();
+        assert_eq!(
+            snap.active_doc_blocks, full_view,
+            "step {step_idx} ({action:?}): settled DocumentBuffer blocks diverged from unified model + bibliography oracle"
+        );
+        let expected_words: usize = expected_full_blocks.iter().map(ModelBlock::word_count).sum();
+        let expected_paras: usize = expected_full_blocks
+            .iter()
+            .filter(|b| b.is_non_empty())
+            .count();
+        assert_eq!(
+            snap.active_doc_word_count, expected_words,
+            "step {step_idx} ({action:?}): live word_count diverged from model"
+        );
+        assert_eq!(
+            snap.active_doc_paragraph_count, expected_paras,
+            "step {step_idx} ({action:?}): live paragraph_count diverged from model"
+        );
+    } else {
+        let user_actual = strip_managed_bibliography_tail(&snap.active_doc_blocks);
+        let user_expected = active_model.blocks_view();
+        assert_eq!(
+            user_actual,
+            user_expected.as_slice(),
+            "step {step_idx} ({action:?}): mid-flight user blocks diverged (dropped keystroke or writeback corruption)"
+        );
+    }
+
+    assert_eq!(
+        snap.active_doc_citation_style,
+        Some(active_model.citation_style),
+        "step {step_idx} ({action:?}): active document citation_style diverged"
+    );
+    assert_eq!(
+        snap.active_doc_placement,
+        Some(active_model.placement),
+        "step {step_idx} ({action:?}): active document placement diverged"
+    );
+    assert_eq!(
+        snap.active_doc_has_custom_citations, active_model.has_custom_citations,
+        "step {step_idx} ({action:?}): active document custom-citation flag diverged"
+    );
+    assert_eq!(
+        snap.default_citation_style, model.settings.citation_style,
+        "step {step_idx} ({action:?}): global default citation_style diverged"
+    );
+    assert_eq!(
+        snap.default_placement, model.settings.placement,
+        "step {step_idx} ({action:?}): global default placement diverged"
+    );
+}
+
+fn assert_chrome_and_overlays_match(
+    app: &FolioApp,
+    snap: &FolioUiSnapshot,
+    model: &ReferenceUiModel,
+    ctx: &StepCheckCtx<'_>,
+) {
+    let step_idx = ctx.step_idx;
+    let action = ctx.action;
+    assert_eq!(
+        snap.panels.outline_open, model.settings.panels.outline_open,
+        "step {step_idx} ({action:?}): outline_open"
+    );
+    assert_eq!(
+        snap.left_drawer_tab, model.settings.left_drawer_tab,
+        "step {step_idx} ({action:?}): left_drawer_tab"
+    );
+    assert_eq!(
+        snap.panels.right_panel_open, model.settings.panels.right_panel_open,
+        "step {step_idx} ({action:?}): right_panel_open"
+    );
+    assert_eq!(
+        snap.right_drawer_tab, model.settings.right_drawer_tab,
+        "step {step_idx} ({action:?}): right_drawer_tab"
+    );
+    assert_eq!(
+        snap.overlays.settings_open, model.overlays.settings_open,
+        "step {step_idx} ({action:?}): settings_open"
+    );
+    assert_eq!(
+        snap.settings_tab, model.overlays.settings_tab,
+        "step {step_idx} ({action:?}): settings_tab"
+    );
+    assert_eq!(
+        snap.overlays.file_menu_open, model.overlays.file_menu_open,
+        "step {step_idx} ({action:?}): file_menu_open"
+    );
+    assert_eq!(
+        snap.file_menu_sub, model.overlays.file_menu_sub,
+        "step {step_idx} ({action:?}): file_menu_sub"
+    );
+    assert_eq!(
+        app.is_citation_editor_open(),
+        model.overlays.citation_editor_key.is_some(),
+        "step {step_idx} ({action:?}): citation editor modal state diverged"
+    );
+    assert_eq!(
+        app.is_kill_ring_picker_open(),
+        model.overlays.kill_ring_picker.is_open(),
+        "step {step_idx} ({action:?}): kill ring picker modal state diverged"
+    );
+    assert_eq!(
+        app.active_autocomplete_snapshot().is_some(),
+        model.overlays.autocomplete_open,
+        "step {step_idx} ({action:?}): citation autocomplete popup state diverged"
+    );
+    assert_eq!(
+        app.active_tab_pending_prefix(),
+        model.active_tab().pending_prefix,
+        "step {step_idx} ({action:?}): pending Emacs key prefix diverged"
+    );
+    assert_eq!(
+        snap.recent_files, model.settings.recent_files,
+        "step {step_idx} ({action:?}): recent_files"
+    );
+    assert!(snap.recent_files.len() <= MAX_RECENT_FILES);
+    assert!(!snap.overlays.is_dragging_tab);
+
+    if ctx.settled && snap.panels.outline_open && snap.active_doc_blocks.len() <= VIRTUAL_WINDOW_BLOCK_THRESHOLD {
+        let fresh_headings = app.recompute_active_headings();
+        assert_eq!(
+            snap.active_doc_headings, fresh_headings,
+            "step {step_idx} ({action:?}): cached Outline headings lagged DocumentBuffer"
+        );
+    }
+
+    if ctx.settings_path.exists() {
+        let on_disk = AppSettings::load_from_path(ctx.settings_path);
+        assert_eq!(
+            on_disk,
+            model.settings.clone().sanitized(),
+            "step {step_idx} ({action:?}): settings.json on disk diverged from model"
+        );
+    }
+}
+
+fn assert_search_oracle_matches(
+    app: &FolioApp,
+    snap: &FolioUiSnapshot,
+    model: &ReferenceUiModel,
+    expected_full_blocks: &[ModelBlock],
+    ctx: &StepCheckCtx<'_>,
+) {
+    let step_idx = ctx.step_idx;
+    let action = ctx.action;
+    let active_model_doc_id = model.active_doc_id();
+
+    assert_eq!(
+        app.search.mode, model.search.mode,
+        "step {step_idx} ({action:?}): search mode diverged"
+    );
+    assert_eq!(
+        app.search.query, model.search.pattern,
+        "step {step_idx} ({action:?}): search query diverged"
+    );
+    assert_eq!(
+        app.search.ignored_count_for(snap.active_doc_id),
+        model.search.ignored_count(active_model_doc_id),
+        "step {step_idx} ({action:?}): ignored match count diverged"
+    );
+
+    let expected_res = model
+        .search
+        .recompute_matches_on_blocks(active_model_doc_id, expected_full_blocks);
+    match expected_res {
+        Err(()) => {
+            assert!(
+                app.search.error.is_some(),
+                "step {step_idx} ({action:?}): invalid regex must surface an error message"
+            );
+            assert!(app.search.matches.is_empty());
+            assert_eq!(app.search.focused_idx, None);
+        }
+        Ok(expected_matches) => {
+            assert_eq!(
+                app.search.error, None,
+                "step {step_idx} ({action:?}): valid query must have no regex error"
+            );
+            let active_doc_id = snap.active_doc_id.expect("active doc");
+            let (actual, block_count) = app.documents[&active_doc_id].doc.read(|doc_guard| {
+                let actual: Vec<NaiveMatch> = (0..app.search.matches.len())
+                    .map(|idx| {
+                        let m = app
+                            .search
+                            .resolve_match_at(doc_guard, idx)
+                            .expect("resolvable match");
+                        NaiveMatch {
+                            block_idx: m.block_idx,
+                            block_uid: expected_full_blocks
+                                .get(m.block_idx)
+                                .map_or(0, |b| b.uid),
+                            raw_range: m.raw_range,
+                            matched_text: m.matched_text,
+                            expected_replacement: m.expanded_replacement,
+                        }
+                    })
+                    .collect();
+                (actual, doc_guard.block_count())
+            });
+            assert_eq!(
+                actual, expected_matches,
+                "step {step_idx} ({action:?}): search matches diverged from independent naive oracle"
+            );
+            assert_eq!(
+                app.search.focused_idx, model.search.focused_idx,
+                "step {step_idx} ({action:?}): search focused_idx diverged"
+            );
+            assert_eq!(
+                app.search.preview_override, model.search.preview_override,
+                "step {step_idx} ({action:?}): search preview_override diverged"
+            );
+            let (indexed_total, _) =
+                BlockMatchRun::range_summary(&app.search.block_runs, 0..block_count);
+            assert_eq!(
+                indexed_total,
+                expected_matches.len(),
+                "step {step_idx} ({action:?}): sparse BlockMatchRun index diverged from active matches"
+            );
+        }
+    }
+
+    let overlay: Arc<SearchHighlightOverlay> = app.services.search_highlights.load_full();
+    let search_visible = model.settings.panels.outline_open
+        && model.settings.left_drawer_tab == LeftDrawer::Search;
+    if !search_visible || app.search.matches.is_empty() {
+        assert!(
+            overlay.is_empty(),
+            "step {step_idx} ({action:?}): stale wgpu search highlight overlay leaked when Search hidden/empty"
+        );
+    } else {
+        assert_eq!(
+            Some(overlay.doc_id),
+            snap.active_doc_id.map(|d| d.0),
+            "step {step_idx} ({action:?}): highlight overlay doc_id must match active doc"
+        );
+        assert_eq!(overlay.len(), app.search.matches.len());
+        assert_eq!(overlay.focused_idx, app.search.focused_idx);
+    }
+}
+
+fn assert_spell_oracle_matches(
+    app: &FolioApp,
+    snap: &FolioUiSnapshot,
+    model: &ReferenceUiModel,
+    expected_authors: &HashSet<String>,
+    ctx: &StepCheckCtx<'_>,
+) {
+    let step_idx = ctx.step_idx;
+    let action = ctx.action;
+    assert_eq!(
+        app.active_personal_words(),
+        model.personal_words,
+        "step {step_idx} ({action:?}): SpellWorker personal dictionary diverged from model"
+    );
+    assert_eq!(
+        app.active_session_ignored_words(),
+        model.session_ignored,
+        "step {step_idx} ({action:?}): SpellWorker session_ignore diverged from model"
+    );
+    assert_eq!(
+        app.active_cited_authors(),
+        *expected_authors,
+        "step {step_idx} ({action:?}): SpellWorker cited_authors diverged from cited entries"
+    );
+    if !shared_spell_dict().is_empty() {
+        let fresh_issues = app.recompute_active_spell_issues();
+        assert_eq!(
+            snap.spell_issues, fresh_issues,
+            "step {step_idx} ({action:?}): SharedSpellCache doc_issues diverged from active DocumentBuffer"
+        );
+        if !model.settings.spellcheck_enabled {
+            assert_eq!(
+                snap.spell_issue_count, 0,
+                "step {step_idx} ({action:?}): spell issue count must be 0 when spellcheck is off"
+            );
+        }
+    }
+}
+
+fn assert_citation_cache_oracle_matches(
+    app: &FolioApp,
+    snap: &FolioUiSnapshot,
+    model: &ReferenceUiModel,
+    expected_authors: &HashSet<String>,
+    ctx: &StepCheckCtx<'_>,
+) {
+    let step_idx = ctx.step_idx;
+    let action = ctx.action;
+    let Some(active_doc_id) = snap.active_doc_id else {
+        return;
+    };
+    let Some(open) = app.documents.get(&active_doc_id) else {
+        return;
+    };
+
+    // Verify CitationSearchIndex keys match model's library (after SaveCitationEditor / Forget*).
+    let index_snap = app.search_index.load();
+    let actual_lib_keys: BTreeSet<String> = index_snap
+        .entries()
+        .iter()
+        .map(|c| c.cite_key.clone())
+        .collect();
+    let expected_lib_keys: BTreeSet<String> = model.citation_library.keys().cloned().collect();
+    assert_eq!(
+        actual_lib_keys, expected_lib_keys,
+        "step {step_idx} ({action:?}): CitationSearchIndex library keys diverged from model"
+    );
+
+    let (doc_version, fresh_occs, block_gens) = open.doc.read(|buf| {
+        let gens: Vec<(usize, u64)> = (0..buf.block_count())
+            .map(|i| (i, buf.block(i).generation))
+            .collect();
+        (
+            buf.version(),
+            folio_core::extract_document_citations(buf),
+            gens,
+        )
+    });
+    let by_key: HashMap<String, BookmarkCitation> = fresh_occs
+        .iter()
+        .flat_map(|o| o.items.iter())
+        .filter_map(|it| {
+            index_snap
+                .get_by_key(&it.key)
+                .map(|c| (it.key.clone(), c.clone()))
+        })
+        .collect();
+    let fresh_formatted = folio_cite::format_document_citations(
+        &fresh_occs,
+        &by_key,
+        open.citation_style,
+        open.placement,
+    );
+    let cached = app.services.citation_cache.doc_output(active_doc_id.0);
+    assert_eq!(
+        cached.doc_version, doc_version,
+        "step {step_idx} ({action:?}): SharedCitationCache doc_version lagged active DocumentBuffer"
+    );
+    assert_eq!(
+        cached.occurrences, fresh_occs,
+        "step {step_idx} ({action:?}): SharedCitationCache occurrences diverged"
+    );
+    assert_eq!(
+        cached.formatted.inline_labels, fresh_formatted.inline_labels,
+        "step {step_idx} ({action:?}): SharedCitationCache inline_labels diverged"
+    );
+    assert_eq!(
+        cached.formatted.entries.len(),
+        fresh_formatted.entries.len(),
+        "step {step_idx} ({action:?}): SharedCitationCache entry count diverged"
+    );
+    assert_eq!(
+        *cached.cited_authors, *expected_authors,
+        "step {step_idx} ({action:?}): SharedCitationCache cited_authors diverged from model"
+    );
+
+    let cited_block_indices: HashSet<usize> = fresh_occs.iter().map(|o| o.block_idx).collect();
+    for (block_idx, block_gen) in block_gens {
+        let expected = cited_block_indices.contains(&block_idx);
+        assert_eq!(
+            app.services.citation_cache.block_has_citations(
+                block_gen,
+                active_doc_id.0,
+                doc_version,
+                || !expected
+            ),
+            expected,
+            "step {step_idx} ({action:?}): sparse block_has_citations diverged"
+        );
+    }
+}
+
+fn assert_doc_map_oracle_matches(
+    app: &FolioApp,
+    snap: &FolioUiSnapshot,
+    model: &ReferenceUiModel,
+    expected_full_blocks: &[ModelBlock],
+    ctx: &StepCheckCtx<'_>,
+) {
+    if !snap.panels.outline_open {
+        return;
+    }
+    let step_idx = ctx.step_idx;
+    let action = ctx.action;
+    let source = app.active_doc_map_source();
+    let collapsed_ids = app.active_collapsed_headings_copy();
+    let camera = app.active_doc_map_camera_snapshot();
+
+    assert_eq!(
+        source.block_count(),
+        expected_full_blocks.len(),
+        "step {step_idx} ({action:?}): DocumentMapSource block_count lagged active DocumentBuffer"
+    );
+
+    let mut pill_lru = WordPillLru::new();
+    let frame = compute_viewport_camera_frame(
+        &source,
+        &collapsed_ids,
+        DocumentMapViewport {
+            width: 248.0,
+            height: 620.0,
+            camera,
+        },
+        &mut pill_lru,
+    );
+
+    // Independently compute every collapsed block index from naive heading hierarchy scan.
+    let hidden_blocks = naive_hidden_block_indices(&source, &collapsed_ids);
+    let mut prev_block_idx: Option<usize> = None;
+    let mut prev_y_bot: Option<f32> = None;
+    for item in &frame.layout.items {
+        assert!(
+            !hidden_blocks.contains(&item.block_idx),
+            "step {step_idx} ({action:?}): collapsed block {} leaked into DocumentMapFrame",
+            item.block_idx
+        );
+        assert!(
+            item.y_top <= item.y_bot + 1e-3,
+            "step {step_idx} ({action:?}): DocumentMap item {} inverted height ({}..{})",
+            item.block_idx,
+            item.y_top,
+            item.y_bot
+        );
+        if let Some(pb) = prev_block_idx {
+            assert!(
+                item.block_idx > pb,
+                "step {step_idx} ({action:?}): DocumentMap items not strictly increasing ({pb} -> {})",
+                item.block_idx
+            );
+        }
+        if let Some(py) = prev_y_bot {
+            assert!(
+                item.y_top >= py - 0.05,
+                "step {step_idx} ({action:?}): DocumentMap items overlapped vertically ({py} > {})",
+                item.y_top
+            );
+        }
+        prev_block_idx = Some(item.block_idx);
+        prev_y_bot = Some(item.y_bot);
+    }
+
+    if !expected_full_blocks.is_empty() {
+        let (top, bot) = frame
+            .viewport_bracket
+            .expect("non-empty DocumentMap must have viewport_bracket");
+        assert!(
+            top < bot,
+            "step {step_idx} ({action:?}): viewport_bracket degenerated ({top}..{bot})"
+        );
+        assert!(
+            (0.0..=1.0).contains(&frame.scroll_fraction),
+            "step {step_idx} ({action:?}): scroll_fraction out of [0, 1]: {}",
+            frame.scroll_fraction
+        );
+    }
+
+    // Check collapsed-heading bijection with model on active doc.
+    let expected_collapsed_count = model
+        .active_doc()
+        .blocks
+        .iter()
+        .filter(|b| b.heading_level().is_some() && model.active_doc().collapsed_headings.contains(&b.uid))
+        .count();
+    let active_ids = app.active_doc_block_ids();
+    let live_collapsed_count = active_ids
+        .iter()
+        .enumerate()
+        .filter(|&(i, id)| {
+            expected_full_blocks
+                .get(i)
+                .is_some_and(|b| b.heading_level().is_some())
+                && collapsed_ids.contains(id)
+        })
+        .count();
+    assert_eq!(
+        live_collapsed_count, expected_collapsed_count,
+        "step {step_idx} ({action:?}): active collapsed heading count diverged from model"
+    );
+}
+
+fn naive_hidden_block_indices(
+    source: &folio_ui::DocumentMapSource,
+    collapsed_ids: &BTreeSet<u64>,
+) -> HashSet<usize> {
+    let mut hidden = HashSet::new();
+    if collapsed_ids.is_empty() {
+        return hidden;
+    }
+    let total = source.block_count();
+    let mut i = 0usize;
+    while i < total {
+        let blk = source.snapshot.block(i);
+        if let folio_core::BlockData::Heading { level, .. } = blk.data
+            && collapsed_ids.contains(&blk.id)
+        {
+            let mut j = i + 1;
+            while j < total {
+                if let folio_core::BlockData::Heading { level: next_lvl, .. } =
+                    source.snapshot.block(j).data
+                    && next_lvl <= level
+                {
+                    break;
+                }
+                hidden.insert(j);
+                j += 1;
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    hidden
+}
+
+fn assert_render_cache_matches(
+    app: &FolioApp,
+    snap: &FolioUiSnapshot,
+    ctx: &StepCheckCtx<'_>,
+) {
+    let step_idx = ctx.step_idx;
+    let action = ctx.action;
+    for pane in &snap.panes {
+        let pane_w = (1280.0 * pane.rect.width).max(240.0);
+        let pane_h = (760.0 * pane.rect.height).max(200.0);
+        let (cached, uncached) = app
+            .render_pane_cached_vs_uncached(pane.pane_id, pane_w, pane_h)
+            .expect("visible pane renders cached vs uncached pair");
+        assert_eq!(
+            cached.glyph_count, uncached.glyph_count,
+            "step {step_idx} ({action:?}): pane {:?} cached glyph_count ({}) != fresh uncached ({})",
+            pane.pane_id, cached.glyph_count, uncached.glyph_count
+        );
+        assert_eq!(
+            cached.rect_count, uncached.rect_count,
+            "step {step_idx} ({action:?}): pane {:?} cached rect_count ({}) != fresh uncached ({})",
+            pane.pane_id, cached.rect_count, uncached.rect_count
+        );
+        assert_eq!(
+            cached.visible_blocks, uncached.visible_blocks,
+            "step {step_idx} ({action:?}): pane {:?} visible_blocks diverged",
+            pane.pane_id
+        );
+        assert_eq!(
+            cached.block_rects.len(),
+            uncached.block_rects.len(),
+            "step {step_idx} ({action:?}): pane {:?} block_rects count diverged",
+            pane.pane_id
+        );
+    }
+}

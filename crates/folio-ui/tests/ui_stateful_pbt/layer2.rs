@@ -1,0 +1,893 @@
+//! Layer 2: Pure-UI Real Iced Widget-Tree, Click, Drag, Typing & Shortcut PBT.
+//!
+//! Every transition drives ONLY real `iced_test::Simulator` clicks, drags, keyboard
+//! shortcuts, and `typewrite` events (zero direct `app.update` or buffer shortcuts).
+
+use crate::actions::{SimDropZone, arb_placement};
+use crate::fixtures::{boot_headless_app, ensure_cpu_simulator_backend, env_cases, setup_fixtures};
+use folio_cite::{BibliographyPlacement, CitationStyle};
+use folio_core::KeymapMode;
+use folio_typo::AlignmentMode;
+use folio_ui::app::{
+    FileMenuSubmenu, FolioApp, LeftDrawer, Message, RightDrawer, SettingsTab,
+    map_global_keyboard_event,
+};
+use folio_ui::{PaneId, PaneRect, PaperTheme};
+use iced::{Event, Point, Rectangle, Settings as IcedSettings, Size, keyboard, mouse};
+use iced_test::Simulator;
+use proptest::prelude::*;
+use std::collections::HashSet;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
+use tempfile::TempDir;
+
+#[derive(Debug, Clone)]
+enum ViewInteraction {
+    OpenFileMenuAndSwitchSubmenus {
+        test_padding_click: bool,
+    },
+    OpenSettingsAndClickNav(SettingsTab),
+    ClickTypographyRadioOrCheck(usize),
+    ClickWritingControl(usize),
+    ClickCitationsDefaultPlacement(BibliographyPlacement),
+    DragSecondTabOntoDropZone {
+        target_pane_slot: usize,
+        zone: SimDropZone,
+    },
+    SwitchLeftDocumentTabs(LeftDrawer),
+    SwitchRightInspectorTabs(RightDrawer),
+    TypeInRightBookmarksSearch(usize),
+    ClickResetDocumentCitationsIfPresent,
+    ToggleOutlineSidebar,
+    EditActiveDocAndVerifyView(usize),
+    PressEscapeKey,
+}
+
+const BOOKMARKS_QUERIES: &[&str] = &["kant", "typst", "plato"];
+
+fn arb_view_interaction() -> impl Strategy<Value = ViewInteraction> {
+    prop_oneof![
+        1 => any::<bool>().prop_map(|test_padding_click| {
+            ViewInteraction::OpenFileMenuAndSwitchSubmenus { test_padding_click }
+        }),
+        1 => prop_oneof![
+            Just(SettingsTab::Typography),
+            Just(SettingsTab::Writing),
+            Just(SettingsTab::Citations),
+            Just(SettingsTab::FirefoxSync),
+        ]
+        .prop_map(ViewInteraction::OpenSettingsAndClickNav),
+        1 => (0usize..6).prop_map(ViewInteraction::ClickTypographyRadioOrCheck),
+        1 => (0usize..3).prop_map(ViewInteraction::ClickWritingControl),
+        1 => arb_placement().prop_map(ViewInteraction::ClickCitationsDefaultPlacement),
+        3 => (
+            0usize..4,
+            prop_oneof![
+                Just(SimDropZone::Right),
+                Just(SimDropZone::Bottom),
+                Just(SimDropZone::Left),
+                Just(SimDropZone::Top),
+                Just(SimDropZone::Center),
+            ],
+        )
+            .prop_map(|(target_pane_slot, zone)| {
+                ViewInteraction::DragSecondTabOntoDropZone {
+                    target_pane_slot,
+                    zone,
+                }
+            }),
+        1 => prop_oneof![
+            Just(LeftDrawer::Outline),
+            Just(LeftDrawer::Search),
+            Just(LeftDrawer::Spelling),
+        ]
+        .prop_map(ViewInteraction::SwitchLeftDocumentTabs),
+        1 => prop_oneof![
+            Just(RightDrawer::DocumentCitations),
+            Just(RightDrawer::AllBookmarks),
+        ]
+        .prop_map(ViewInteraction::SwitchRightInspectorTabs),
+        2 => (0usize..BOOKMARKS_QUERIES.len()).prop_map(ViewInteraction::TypeInRightBookmarksSearch),
+        1 => Just(ViewInteraction::ClickResetDocumentCitationsIfPresent),
+        1 => Just(ViewInteraction::ToggleOutlineSidebar),
+        1 => (0usize..4).prop_map(ViewInteraction::EditActiveDocAndVerifyView),
+        1 => Just(ViewInteraction::PressEscapeKey),
+    ]
+}
+
+fn build_sim<'a>(app: &'a FolioApp) -> Simulator<'a, Message> {
+    ensure_cpu_simulator_backend();
+    Simulator::with_size(
+        IcedSettings::default(),
+        Size::new(1280.0, 800.0),
+        app.view(),
+    )
+}
+
+fn apply_messages(app: &mut FolioApp, msgs: Vec<Message>) -> usize {
+    let count = msgs.len();
+    for m in msgs {
+        let _ = app.update(m);
+    }
+    count
+}
+
+fn key_press_char(ch: &str, modifiers: keyboard::Modifiers) -> Event {
+    let key = keyboard::Key::Character(ch.into());
+    Event::Keyboard(keyboard::Event::KeyPressed {
+        key: key.clone(),
+        modified_key: key,
+        physical_key: keyboard::key::Physical::Unidentified(
+            keyboard::key::NativeCode::Unidentified,
+        ),
+        location: keyboard::Location::Standard,
+        modifiers,
+        text: None,
+        repeat: false,
+    })
+}
+
+fn key_press_named(named: keyboard::key::Named, modifiers: keyboard::Modifiers) -> Event {
+    let key = keyboard::Key::Named(named);
+    Event::Keyboard(keyboard::Event::KeyPressed {
+        key: key.clone(),
+        modified_key: key,
+        physical_key: keyboard::key::Physical::Unidentified(
+            keyboard::key::NativeCode::Unidentified,
+        ),
+        location: keyboard::Location::Standard,
+        modifiers,
+        text: None,
+        repeat: false,
+    })
+}
+
+fn send_key_through_view(app: &mut FolioApp, ev: Event) {
+    let (mods, release) = match &ev {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key,
+            modified_key,
+            physical_key,
+            location,
+            modifiers,
+            ..
+        }) => (
+            *modifiers,
+            Some(Event::Keyboard(keyboard::Event::KeyReleased {
+                key: key.clone(),
+                modified_key: modified_key.clone(),
+                physical_key: *physical_key,
+                location: *location,
+                modifiers: *modifiers,
+            })),
+        ),
+        _ => (keyboard::Modifiers::empty(), None),
+    };
+    let (status, mut msgs) = {
+        let mut sim = build_sim(app);
+        if !mods.is_empty() {
+            let _ = sim.simulate([Event::Keyboard(keyboard::Event::ModifiersChanged(mods))]);
+        }
+        let statuses = sim.simulate([ev.clone()]);
+        let status = statuses
+            .into_iter()
+            .fold(iced::event::Status::Ignored, iced::event::Status::merge);
+        if let Some(rel) = release {
+            let _ = sim.simulate([rel]);
+        }
+        if !mods.is_empty() {
+            let _ = sim.simulate([Event::Keyboard(keyboard::Event::ModifiersChanged(
+                keyboard::Modifiers::empty(),
+            ))]);
+        }
+        (status, sim.into_messages().collect::<Vec<_>>())
+    };
+    if let Some(global_msg) = map_global_keyboard_event(ev, status, iced::window::Id::unique()) {
+        msgs.push(global_msg);
+    }
+    apply_messages(app, msgs);
+}
+
+fn click_id_through_view(app: &mut FolioApp, id_str: &str) -> Result<Rectangle, String> {
+    let (bounds, msgs) = {
+        let mut sim = build_sim(app);
+        let target = sim
+            .find(iced_test::selector::id(id_str.to_owned()))
+            .map_err(|e| format!("widget id {id_str:?} not found in FolioApp::view(): {e:?}"))?;
+        let bounds = target.bounds();
+        sim.point_at(bounds.center());
+        let _ = sim.simulate(iced_test::simulator::click());
+        (bounds, sim.into_messages().collect::<Vec<_>>())
+    };
+    let emitted = apply_messages(app, msgs);
+    assert!(
+        emitted > 0,
+        "clicking widget id {id_str:?} at {:?} emitted zero Messages!",
+        bounds.center()
+    );
+    Ok(bounds)
+}
+
+fn click_text_through_view(app: &mut FolioApp, label: &str) -> Result<Rectangle, String> {
+    let (bounds, msgs) = {
+        let mut sim = build_sim(app);
+        let target = sim
+            .find(label)
+            .map_err(|e| format!("selector {label:?} not found in FolioApp::view(): {e:?}"))?;
+        let bounds = target.bounds();
+        sim.point_at(bounds.center());
+        let _ = sim.simulate(iced_test::simulator::click());
+        (bounds, sim.into_messages().collect::<Vec<_>>())
+    };
+    let emitted = apply_messages(app, msgs);
+    assert!(
+        emitted > 0,
+        "clicking visible widget {label:?} at {:?} emitted zero Messages!",
+        bounds.center()
+    );
+    Ok(bounds)
+}
+
+fn dismiss_overlays_via_ui(app: &mut FolioApp) {
+    if app.inspect_ui_state().overlays.file_menu_open {
+        send_key_through_view(
+            app,
+            key_press_named(keyboard::key::Named::Escape, keyboard::Modifiers::empty()),
+        );
+    }
+    if app.inspect_ui_state().overlays.settings_open {
+        click_id_through_view(app, "settings-close").expect("click Settings close button");
+    }
+}
+
+fn open_settings_tab_via_ui(app: &mut FolioApp, tab: SettingsTab) {
+    if app.inspect_ui_state().overlays.file_menu_open {
+        send_key_through_view(
+            app,
+            key_press_named(keyboard::key::Named::Escape, keyboard::Modifiers::empty()),
+        );
+    }
+    if !app.inspect_ui_state().overlays.settings_open {
+        click_id_through_view(app, "titlebar-toggle-settings").expect("click Settings button");
+    }
+    let nav_id = match tab {
+        SettingsTab::Typography => "settings-nav-typography",
+        SettingsTab::Writing => "settings-nav-writing",
+        SettingsTab::Citations => "settings-nav-citations",
+        SettingsTab::FirefoxSync => "settings-nav-firefox-sync",
+    };
+    click_id_through_view(app, nav_id).expect("click Settings sidebar tab");
+}
+
+fn click_focused_editor_canvas(app: &mut FolioApp, step: usize) {
+    let pane_id = app.inspect_ui_state().focused_pane.0;
+    let canvas_id = format!("workspace-pane-canvas-{pane_id}");
+    let msgs = {
+        let mut sim = build_sim(app);
+        let bounds = sim
+            .find(iced_test::selector::id(canvas_id.clone()))
+            .unwrap_or_else(|e| panic!("find editor canvas {canvas_id:?} failed: {e:?}"))
+            .bounds();
+        let max_dx = (bounds.width - 32.0).max(1.0) as usize;
+        let max_dy = (bounds.height - 32.0).max(1.0) as usize;
+        let x = bounds.x + 16.0 + ((step * 37) % max_dx) as f32;
+        let y = bounds.y + 16.0 + ((step * 29) % max_dy) as f32;
+        sim.point_at(Point::new(x, y));
+        let _ = sim.simulate(iced_test::simulator::click());
+        sim.into_messages().collect::<Vec<_>>()
+    };
+    apply_messages(app, msgs);
+}
+
+fn replace_text_in_input_via_ui(app: &mut FolioApp, id_str: &str, text: &str) {
+    let click_msgs = {
+        let mut sim = build_sim(app);
+        sim.click(iced_test::selector::id(id_str.to_owned()))
+            .unwrap_or_else(|e| panic!("click input {id_str:?} failed: {e:?}"));
+        sim.into_messages().collect::<Vec<_>>()
+    };
+    apply_messages(app, click_msgs);
+
+    let edit_msgs = {
+        let mut sim = build_sim(app);
+        sim.click(iced_test::selector::id(id_str.to_owned()))
+            .unwrap_or_else(|e| panic!("re-click input {id_str:?} failed: {e:?}"));
+        let _ = sim.simulate([
+            Event::Keyboard(keyboard::Event::ModifiersChanged(
+                keyboard::Modifiers::COMMAND,
+            )),
+            key_press_char("a", keyboard::Modifiers::COMMAND),
+            Event::Keyboard(keyboard::Event::ModifiersChanged(
+                keyboard::Modifiers::empty(),
+            )),
+            key_press_named(
+                keyboard::key::Named::Backspace,
+                keyboard::Modifiers::empty(),
+            ),
+        ]);
+        if !text.is_empty() {
+            sim.typewrite(text);
+        }
+        sim.into_messages().collect::<Vec<_>>()
+    };
+    apply_messages(app, edit_msgs);
+}
+
+fn assert_iced_view_reflects_app_state(app: &FolioApp, step: usize) {
+    let snap = app.inspect_ui_state();
+    let mut sim = build_sim(app);
+    let root_bounds = sim
+        .find(iced_test::selector::id("workspace-root"))
+        .expect("workspace-root container must exist in FolioApp::view()")
+        .bounds();
+    assert!(
+        root_bounds.width > 100.0 && root_bounds.height > 100.0,
+        "step {step}: workspace-root collapsed to {root_bounds:?}"
+    );
+
+    let mut pixel_rects: Vec<(PaneId, Rectangle)> = Vec::with_capacity(snap.panes.len());
+    for pane in &snap.panes {
+        let widget_id = format!("workspace-pane-{}", pane.pane_id.0);
+        let pb = sim
+            .find(iced_test::selector::id(widget_id.clone()))
+            .unwrap_or_else(|e| {
+                panic!("step {step}: missing {widget_id} in FolioApp::view(): {e:?}")
+            })
+            .bounds();
+
+        assert!(pb.width >= 20.0 && pb.height >= 20.0);
+        assert!(
+            pb.x >= root_bounds.x - 1.0
+                && pb.y >= root_bounds.y - 1.0
+                && pb.x + pb.width <= root_bounds.x + root_bounds.width + 1.0
+                && pb.y + pb.height <= root_bounds.y + root_bounds.height + 1.0
+        );
+        let actual_norm = PaneRect {
+            x: (pb.x - root_bounds.x) / root_bounds.width,
+            y: (pb.y - root_bounds.y) / root_bounds.height,
+            width: pb.width / root_bounds.width,
+            height: pb.height / root_bounds.height,
+        };
+        assert!(actual_norm.approx_eq(pane.rect, 0.025));
+        pixel_rects.push((pane.pane_id, pb));
+
+        for (title, dirty) in &pane.tabs {
+            let expected_label = if *dirty {
+                format!("{title} ·")
+            } else {
+                title.clone()
+            };
+            assert!(
+                sim.find(expected_label.as_str()).is_ok(),
+                "step {step}: rendered view missing tab label {expected_label:?}"
+            );
+        }
+    }
+
+    for (i, &(pid_a, a)) in pixel_rects.iter().enumerate() {
+        for &(pid_b, b) in pixel_rects.iter().skip(i + 1) {
+            let x_overlap = a.x < b.x + b.width - 0.5 && b.x < a.x + a.width - 0.5;
+            let y_overlap = a.y < b.y + b.height - 0.5 && b.y < a.y + a.height - 0.5;
+            assert!(
+                !(x_overlap && y_overlap),
+                "step {step}: Iced laid-out panes {pid_a:?} and {pid_b:?} overlap!"
+            );
+        }
+    }
+
+    assert_iced_hud_and_sidebars(&mut sim, &snap, step);
+}
+
+fn assert_iced_hud_and_sidebars(
+    sim: &mut iced_test::Simulator<'_, Message>,
+    snap: &folio_ui::app::FolioUiSnapshot,
+    step: usize,
+) {
+    let words = snap.active_doc_word_count;
+    let paragraphs = snap.active_doc_paragraph_count;
+    let pages = if words == 0 { 0 } else { words.div_ceil(250) };
+    let read_mins = if words == 0 { 0 } else { words.div_ceil(230) };
+    let word_label = if words == 1 { "word" } else { "words" };
+    let para_label = if paragraphs == 1 {
+        "paragraph"
+    } else {
+        "paragraphs"
+    };
+    let page_label = if pages == 1 { "page" } else { "pages" };
+    let expected_stats = format!(
+        "{}%  ·  {words} {word_label}  ·  {paragraphs} {para_label}  ·  {pages} {page_label}  ·  {read_mins} min read  ·  {} typed today",
+        snap.active_scroll_percent, snap.words_typed_today
+    );
+    assert!(
+        sim.find(expected_stats.as_str()).is_ok(),
+        "step {step}: status HUD missing exact live stats {expected_stats:?}"
+    );
+
+    if snap.panels.outline_open {
+        assert!(sim.find(iced_test::selector::id("left-tab-outline")).is_ok());
+        for (_, heading_title) in &snap.active_doc_headings {
+            if !heading_title.is_empty() {
+                assert!(sim.find(heading_title.as_str()).is_ok());
+            }
+        }
+    } else {
+        assert!(sim.find(iced_test::selector::id("left-tab-outline")).is_err());
+    }
+
+    assert_eq!(
+        sim.find(iced_test::selector::id("inspector-tab-citations")).is_ok(),
+        snap.panels.right_panel_open
+    );
+    assert_eq!(
+        sim.find(iced_test::selector::id("inspector-tab-search")).is_ok(),
+        snap.panels.outline_open
+    );
+    assert_eq!(
+        sim.find(iced_test::selector::id("settings-nav-typography")).is_ok(),
+        snap.overlays.settings_open
+    );
+}
+
+fn run_file_menu_interaction(app: &mut FolioApp, step: usize, test_padding_click: bool) {
+    if app.inspect_ui_state().overlays.settings_open {
+        click_id_through_view(app, "settings-close").expect("close Settings before File menu");
+    }
+    if !app.inspect_ui_state().overlays.file_menu_open {
+        click_text_through_view(app, "File").expect("click File button");
+    }
+    assert!(app.inspect_ui_state().overlays.file_menu_open);
+
+    let recent_bounds = click_text_through_view(app, "Open Recent").expect("click Open Recent");
+    assert_eq!(app.inspect_ui_state().file_menu_sub, FileMenuSubmenu::Recent);
+    {
+        let mut sim = build_sim(app);
+        assert!(sim.find("Clear Recent").is_ok());
+    }
+
+    if test_padding_click {
+        let menu_x = if app.inspect_ui_state().panels.outline_open {
+            335.0
+        } else {
+            44.0
+        };
+        let msgs: Vec<Message> = {
+            let mut sim = build_sim(app);
+            sim.point_at(Point::new(menu_x + 3.0, recent_bounds.center_y()));
+            let _ = sim.simulate(iced_test::simulator::click());
+            sim.into_messages().collect()
+        };
+        apply_messages(app, msgs);
+        assert!(
+            app.inspect_ui_state().overlays.file_menu_open,
+            "step {step}: clicking File menu inner padding leaked to backdrop"
+        );
+    }
+
+    click_text_through_view(app, "Export As").expect("click Export As");
+    assert!(app.inspect_ui_state().overlays.file_menu_open);
+    assert_eq!(app.inspect_ui_state().file_menu_sub, FileMenuSubmenu::Export);
+    let mut sim = build_sim(app);
+    assert!(sim.find("BibTeX").is_ok());
+    assert!(sim.find("CSL-JSON").is_ok());
+}
+
+fn run_settings_nav_interaction(app: &mut FolioApp, tab: SettingsTab) {
+    open_settings_tab_via_ui(app, tab);
+    let snap = app.inspect_ui_state();
+    assert!(snap.overlays.settings_open);
+    assert_eq!(snap.settings_tab, tab);
+
+    let mut sim = build_sim(app);
+    match tab {
+        SettingsTab::Typography => {
+            assert!(sim.find("Font family").is_ok());
+            assert!(sim.find(iced_test::selector::id("settings-theme-paper")).is_ok());
+            assert!(sim.find(iced_test::selector::id("settings-theme-dark")).is_ok());
+            assert!(sim.find("Ligatures").is_ok());
+        }
+        SettingsTab::Writing => {
+            assert!(sim.find("Focus dimming").is_ok());
+            assert!(sim.find(iced_test::selector::id("settings-keymap-cua")).is_ok());
+            assert!(sim.find(iced_test::selector::id("settings-keymap-emacs")).is_ok());
+        }
+        SettingsTab::Citations => {
+            assert!(sim.find("Defaults for new documents").is_ok());
+            assert!(sim.find("Default style").is_ok());
+            assert!(
+                sim.find(iced_test::selector::id(
+                    "settings-default-placement-footnote"
+                ))
+                .is_ok()
+            );
+        }
+        SettingsTab::FirefoxSync => {
+            assert!(sim.find("Local browser archive").is_ok());
+            assert!(sim.find("Sign in with Firefox Sync").is_ok());
+        }
+    }
+}
+
+fn run_settings_control_interaction(
+    app: &mut FolioApp,
+    step: usize,
+    interaction: &ViewInteraction,
+) {
+    match interaction {
+        ViewInteraction::ClickTypographyRadioOrCheck(choice) => {
+            open_settings_tab_via_ui(app, SettingsTab::Typography);
+            let before = app.inspect_ui_state().persisted_settings;
+            match choice % 6 {
+                0 => {
+                    click_id_through_view(app, "settings-theme-paper").unwrap();
+                    assert_eq!(app.theme, PaperTheme::PaperLight);
+                }
+                1 => {
+                    click_id_through_view(app, "settings-theme-dark").unwrap();
+                    assert_eq!(app.theme, PaperTheme::DarkInk);
+                }
+                2 => {
+                    click_id_through_view(app, "settings-align-justified").unwrap();
+                    assert_eq!(app.typo.alignment, AlignmentMode::Justified);
+                }
+                3 => {
+                    click_id_through_view(app, "settings-align-ragged").unwrap();
+                    assert_eq!(app.typo.alignment, AlignmentMode::RaggedRight);
+                }
+                4 => {
+                    click_text_through_view(app, "Ligatures").unwrap();
+                    assert_eq!(app.typo.enable_ligatures, !before.opentype.enable_ligatures);
+                }
+                _ => {
+                    click_text_through_view(app, "Hyphenation").unwrap();
+                    assert_eq!(
+                        app.typo.enable_hyphenation,
+                        !before.opentype.enable_hyphenation
+                    );
+                }
+            }
+        }
+        ViewInteraction::ClickWritingControl(choice) => {
+            open_settings_tab_via_ui(app, SettingsTab::Writing);
+            let before = app.inspect_ui_state().persisted_settings;
+            match choice % 3 {
+                0 => {
+                    click_id_through_view(app, "settings-keymap-emacs").unwrap();
+                    assert_eq!(app.keymap_mode, KeymapMode::Emacs);
+                }
+                1 => {
+                    click_id_through_view(app, "settings-keymap-cua").unwrap();
+                    assert_eq!(app.keymap_mode, KeymapMode::Cua);
+                }
+                _ => {
+                    click_text_through_view(app, "Typewriter scroll (keep active line centered)")
+                        .unwrap();
+                    assert_eq!(app.typewriter_scroll, !before.typewriter_scroll);
+                }
+            }
+        }
+        ViewInteraction::ClickCitationsDefaultPlacement(placement) => {
+            open_settings_tab_via_ui(app, SettingsTab::Citations);
+            let doc_before = app.inspect_ui_state().active_doc_placement;
+            let radio_id = match placement {
+                BibliographyPlacement::Bibliography => "settings-default-placement-bib",
+                BibliographyPlacement::Footnote => "settings-default-placement-footnote",
+            };
+            click_id_through_view(app, radio_id).unwrap();
+            let snap = app.inspect_ui_state();
+            assert_eq!(snap.default_placement, *placement);
+            assert_eq!(
+                snap.active_doc_placement, doc_before,
+                "step {step}: Settings default placement mutated already-open document"
+            );
+        }
+        _ => {}
+    }
+}
+
+fn run_tab_drag_interaction(
+    app: &mut FolioApp,
+    step: usize,
+    target_pane_slot: usize,
+    zone: SimDropZone,
+) {
+    dismiss_overlays_via_ui(app);
+    let snap_before = app.inspect_ui_state();
+    if snap_before.panes.len() < 4 && snap_before.panes.iter().all(|p| p.tabs.len() < 2) {
+        let btn_id = format!("pane-new-tab-{}", snap_before.focused_pane.0);
+        click_id_through_view(app, &btn_id).expect("click pane '+' new tab button");
+    }
+    let snap_ready = app.inspect_ui_state();
+    let target_pane = &snap_ready.panes[target_pane_slot % snap_ready.panes.len()];
+    let target_pane_id = target_pane.pane_id;
+    let target_tab_title = snap_ready
+        .panes
+        .iter()
+        .find(|p| p.tabs.len() >= 2)
+        .or_else(|| snap_ready.panes.first())
+        .and_then(|p| {
+            p.tabs.last().map(|(t, dirty)| {
+                if *dirty { format!("{t} ·") } else { t.clone() }
+            })
+        })
+        .expect("at least one tab");
+
+    let press_msgs: Vec<Message> = {
+        let mut sim = build_sim(app);
+        let b = sim
+            .find(target_tab_title.as_str())
+            .expect("tab title must exist in view")
+            .bounds();
+        sim.point_at(b.center());
+        let _ = sim.simulate([Event::Mouse(mouse::Event::ButtonPressed(
+            mouse::Button::Left,
+        ))]);
+        sim.into_messages().collect()
+    };
+    apply_messages(app, press_msgs);
+    if !app.inspect_ui_state().overlays.is_dragging_tab {
+        return;
+    }
+
+    let zone_slug = match zone {
+        SimDropZone::Top => "top",
+        SimDropZone::Bottom => "bottom",
+        SimDropZone::Left => "left",
+        SimDropZone::Right => "right",
+        SimDropZone::Center | SimDropZone::TabSlot(_) => "center",
+    };
+    let drop_msgs: Vec<Message> = {
+        let mut sim = build_sim(app);
+        for slug in ["top", "bottom", "left", "right", "center"] {
+            let zid = format!("drop-zone-{}-{slug}", target_pane_id.0);
+            assert!(
+                sim.find(iced_test::selector::id(zid.clone())).is_ok(),
+                "step {step}: mid-drag overlay missing {zid}"
+            );
+        }
+        let target_zone_id = format!("drop-zone-{}-{zone_slug}", target_pane_id.0);
+        let z_bounds = sim
+            .find(iced_test::selector::id(target_zone_id))
+            .expect("drop zone bounds")
+            .bounds();
+        sim.point_at(z_bounds.center());
+        let _ = sim.simulate([
+            Event::Mouse(mouse::Event::CursorMoved {
+                position: z_bounds.center(),
+            }),
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        ]);
+        sim.into_messages().collect()
+    };
+    apply_messages(app, drop_msgs);
+    assert!(!app.inspect_ui_state().overlays.is_dragging_tab);
+    app.check_internal_invariants();
+}
+
+fn run_citation_reset_via_ui(app: &mut FolioApp) {
+    dismiss_overlays_via_ui(app);
+    if !app.inspect_ui_state().panels.right_panel_open {
+        click_id_through_view(app, "titlebar-toggle-right-panel").expect("open right sidebar");
+    }
+    click_id_through_view(app, "inspector-tab-citations").expect("click Citations tab");
+
+    let snap = app.inspect_ui_state();
+    let alt_row_idx: usize = if snap.default_citation_style == CitationStyle::all()[0] {
+        1
+    } else {
+        0
+    };
+    let pick_msgs: Vec<Message> = {
+        let mut sim = build_sim(app);
+        let bounds = sim
+            .click(iced_test::selector::id("doc-citation-style-dropdown"))
+            .expect("open document citation style dropdown")
+            .bounds();
+        let option_pt = Point::new(
+            bounds.center_x(),
+            bounds.y + bounds.height + bounds.height * (alt_row_idx as f32 + 0.5),
+        );
+        sim.point_at(option_pt);
+        let _ = sim.simulate([
+            Event::Mouse(mouse::Event::CursorMoved {
+                position: option_pt,
+            }),
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        ]);
+        sim.into_messages().collect()
+    };
+    apply_messages(app, pick_msgs);
+    assert!(app.inspect_ui_state().active_doc_has_custom_citations);
+
+    click_text_through_view(app, "Reset to default")
+        .expect("Reset to default button must appear after per-doc override");
+    let snap = app.inspect_ui_state();
+    assert!(!snap.active_doc_has_custom_citations);
+    assert_eq!(snap.active_doc_citation_style, Some(snap.default_citation_style));
+    assert_eq!(snap.active_doc_placement, Some(snap.default_placement));
+}
+
+fn run_sidebar_and_editor_interaction(
+    app: &mut FolioApp,
+    step: usize,
+    interaction: &ViewInteraction,
+) {
+    match interaction {
+        ViewInteraction::SwitchLeftDocumentTabs(drawer) => {
+            dismiss_overlays_via_ui(app);
+            if !app.inspect_ui_state().panels.outline_open {
+                click_id_through_view(app, "titlebar-toggle-outline").expect("open left sidebar");
+            }
+            let tab_id = match drawer {
+                LeftDrawer::Outline => "left-tab-outline",
+                LeftDrawer::Search => "inspector-tab-search",
+                LeftDrawer::Spelling => "inspector-tab-spelling",
+            };
+            click_id_through_view(app, tab_id).expect("click left document tab");
+            assert_eq!(app.inspect_ui_state().left_drawer_tab, *drawer);
+            if *drawer == LeftDrawer::Search {
+                let mut sim = build_sim(app);
+                assert!(sim.find(iced_test::selector::id("search-mode-find")).is_ok());
+                assert!(sim.find(iced_test::selector::id("search-mode-replace")).is_ok());
+            }
+        }
+        ViewInteraction::SwitchRightInspectorTabs(drawer) => {
+            dismiss_overlays_via_ui(app);
+            if !app.inspect_ui_state().panels.right_panel_open {
+                click_id_through_view(app, "titlebar-toggle-right-panel")
+                    .expect("open right sidebar");
+            }
+            let tab_id = match drawer {
+                RightDrawer::DocumentCitations => "inspector-tab-citations",
+                RightDrawer::AllBookmarks => "inspector-tab-library",
+            };
+            click_id_through_view(app, tab_id).expect("click right sources tab");
+            assert_eq!(app.inspect_ui_state().right_drawer_tab, *drawer);
+            if *drawer == RightDrawer::DocumentCitations {
+                let mut sim = build_sim(app);
+                assert!(sim.find("This document").is_ok());
+                assert!(sim.find("History").is_err());
+            }
+        }
+        ViewInteraction::TypeInRightBookmarksSearch(slot) => {
+            dismiss_overlays_via_ui(app);
+            click_focused_editor_canvas(app, step);
+            if !app.inspect_ui_state().panels.right_panel_open {
+                click_id_through_view(app, "titlebar-toggle-right-panel")
+                    .expect("open right sidebar");
+            }
+            click_id_through_view(app, "inspector-tab-library").expect("click Library tab");
+            let before_blocks = app.inspect_ui_state().active_doc_blocks;
+            replace_text_in_input_via_ui(app, "bookmarks-search", BOOKMARKS_QUERIES[*slot]);
+            assert_eq!(
+                app.inspect_ui_state().active_doc_blocks,
+                before_blocks,
+                "step {step}: typing in right-sidebar bookmarks-search leaked into DocumentBuffer"
+            );
+        }
+        ViewInteraction::ClickResetDocumentCitationsIfPresent => run_citation_reset_via_ui(app),
+        ViewInteraction::ToggleOutlineSidebar => {
+            dismiss_overlays_via_ui(app);
+            let before = app.inspect_ui_state().panels.outline_open;
+            click_id_through_view(app, "titlebar-toggle-outline").expect("toggle left sidebar");
+            assert_eq!(app.inspect_ui_state().panels.outline_open, !before);
+        }
+        ViewInteraction::EditActiveDocAndVerifyView(choice) => {
+            dismiss_overlays_via_ui(app);
+            click_focused_editor_canvas(app, step);
+            let before_blocks = app.inspect_ui_state().active_doc_blocks;
+            let type_msgs: Vec<Message> = {
+                let mut sim = build_sim(app);
+                match choice % 2 {
+                    0 => {
+                        sim.typewrite(" extra words");
+                    }
+                    _ => {
+                        let titles = ["Axiom One", "Proof Sketch", "Closing Note", "Lemma"];
+                        let heading = format!("## {}", titles[choice % titles.len()]);
+                        let _ = sim.simulate([
+                            key_press_named(
+                                keyboard::key::Named::End,
+                                keyboard::Modifiers::empty(),
+                            ),
+                            key_press_named(
+                                keyboard::key::Named::Enter,
+                                keyboard::Modifiers::empty(),
+                            ),
+                        ]);
+                        sim.typewrite(&heading);
+                    }
+                }
+                sim.into_messages().collect()
+            };
+            apply_messages(app, type_msgs);
+            assert_ne!(app.inspect_ui_state().active_doc_blocks, before_blocks);
+        }
+        ViewInteraction::PressEscapeKey => {
+            let had_file_menu = app.inspect_ui_state().overlays.file_menu_open;
+            let had_settings = app.inspect_ui_state().overlays.settings_open;
+            send_key_through_view(
+                app,
+                key_press_named(keyboard::key::Named::Escape, keyboard::Modifiers::empty()),
+            );
+            let snap = app.inspect_ui_state();
+            if had_file_menu {
+                assert!(!snap.overlays.file_menu_open);
+                assert_eq!(snap.file_menu_sub, FileMenuSubmenu::None);
+            } else if had_settings {
+                assert!(!snap.overlays.settings_open);
+            }
+        }
+        _ => {}
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: env_cases("FOLIO_PBT_L2_CASES", 24),
+        max_shrink_iters: 100,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn simulator_view_tree_pbt_exercises_real_iced_clicks_drags_opaque_and_escape(
+        interactions in prop::collection::vec(arb_view_interaction(), 6..18),
+    ) {
+        static L2_CASES: AtomicUsize = AtomicUsize::new(0);
+        static L2_INTERACTIONS: AtomicUsize = AtomicUsize::new(0);
+        static L2_START: OnceLock<Instant> = OnceLock::new();
+        let start = *L2_START.get_or_init(Instant::now);
+
+        let tmp = TempDir::new().expect("tempdir");
+        let (paths, _, _) = setup_fixtures(tmp.path(), false);
+
+        let mut app = boot_headless_app(
+            paths.settings_path.clone(),
+            paths.personal_dict_path.clone(),
+            paths.citations_db_path.clone(),
+            vec![paths.fixtures[0].clone(), paths.fixtures[1].clone()],
+        );
+        click_id_through_view(&mut app, "titlebar-toggle-right-panel")
+            .expect("click right panel toggle");
+        assert_iced_view_reflects_app_state(&app, 0);
+
+        for (step, interaction) in interactions.iter().enumerate() {
+            match interaction {
+                ViewInteraction::OpenFileMenuAndSwitchSubmenus { test_padding_click } => {
+                    run_file_menu_interaction(&mut app, step, *test_padding_click);
+                }
+                ViewInteraction::OpenSettingsAndClickNav(tab) => {
+                    run_settings_nav_interaction(&mut app, *tab);
+                }
+                ViewInteraction::ClickTypographyRadioOrCheck(_)
+                | ViewInteraction::ClickWritingControl(_)
+                | ViewInteraction::ClickCitationsDefaultPlacement(_) => {
+                    run_settings_control_interaction(&mut app, step, interaction);
+                }
+                ViewInteraction::DragSecondTabOntoDropZone {
+                    target_pane_slot,
+                    zone,
+                } => {
+                    run_tab_drag_interaction(&mut app, step, *target_pane_slot, *zone);
+                }
+                _ => run_sidebar_and_editor_interaction(&mut app, step, interaction),
+            }
+
+            assert_iced_view_reflects_app_state(&app, step + 1);
+            let _ = HashSet::<PaneId>::from_iter(app.workspace.pane_ids());
+            L2_INTERACTIONS.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let done_cases = L2_CASES.fetch_add(1, Ordering::Relaxed) + 1;
+        if done_cases == env_cases("FOLIO_PBT_L2_CASES", 24) as usize {
+            let ms = start.elapsed().as_millis().max(1);
+            let steps = L2_INTERACTIONS.load(Ordering::Relaxed);
+            eprintln!(
+                "[PBT Layer 2] {done_cases} simulator traces | {steps} pure-UI click/drag/type/key steps in {ms} ms ({:.0} steps/s)",
+                (steps as f64) * 1000.0 / (ms as f64)
+            );
+        }
+    }
+}
