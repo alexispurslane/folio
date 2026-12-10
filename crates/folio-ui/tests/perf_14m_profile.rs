@@ -8,7 +8,7 @@ use folio_core::{
 use folio_spell::{PersonalDictionary, SpellDictionary};
 use folio_typo::FontLibrary;
 use folio_ui::FolioApp;
-use folio_ui::app::{FolioBootConfig, LeftDrawer, Message};
+use folio_ui::app::{FolioBootConfig, LeftDrawer, Message, SearchPanelMode};
 use iced::Size;
 use iced::keyboard::{self, key::Named};
 use iced_test::Simulator;
@@ -464,25 +464,8 @@ fn profile_navigation_and_workers(app: &mut FolioApp, pane: folio_ui::workspace:
         app.services.spell_cache.revision()
     );
 
-    // Measure warm single-block incremental spell + search patch directly without harness sleep!
-    let _ = app.update(Message::SelectLeftDrawer(LeftDrawer::Search));
-    let mut patch_samples = Vec::new();
-    for i in 0..10 {
-        let doc = app.documents.values().next().expect("open doc").doc.clone();
-        let t_patch = Instant::now();
-        doc.edit(folio_core::EditOrigin::User, |buf| {
-            let ch = if i % 2 == 0 { "a" } else { "b" };
-            let _ = buf.insert_text(folio_core::DocPos::new(0, 0), ch);
-        });
-        while (app.services.spell_worker.has_pending_work()
-            || app.services.search_worker.has_pending_work())
-            && t_patch.elapsed() < Duration::from_secs(5)
-        {
-            std::thread::sleep(Duration::from_micros(50));
-        }
-        patch_samples.push(ms(t_patch.elapsed()));
-    }
-    summarize("Off-thread 1-edit spell+search patch (10x)", &patch_samples);
+    profile_incremental_and_replace(app);
+
     println!(
         "HeightWorker cached shaped entries:          {}",
         app.services.block_cache.stats().shaped_entries
@@ -490,4 +473,88 @@ fn profile_navigation_and_workers(app: &mut FolioApp, pane: folio_ui::workspace:
 
     let (rss_end, hwm_end) = read_proc_mem_mib();
     println!("\nfinal memory: RSS={rss_end:.1} MiB HWM={hwm_end:.1} MiB");
+}
+
+fn settle_search(app: &mut FolioApp) {
+    let start = Instant::now();
+    while (app.search.scanning || app.services.search_worker.has_pending_work())
+        && start.elapsed() < Duration::from_secs(10)
+    {
+        let _ = app.update(Message::ConvergenceTick);
+        std::thread::sleep(Duration::from_micros(50));
+    }
+    let _ = app.update(Message::ConvergenceTick);
+}
+
+fn profile_incremental_and_replace(app: &mut FolioApp) {
+    println!("\n=== 5. INCREMENTAL 1-BLOCK PATCHES & REPLACE ALL ===");
+    let doc = app.documents.values().next().expect("open doc").doc.clone();
+
+    // 1. Pure 1-block SpellWorker incremental patch (with search cleared)
+    let _ = app.update(Message::SearchQueryChanged(String::new()));
+    settle_search(app);
+    let mut spell_patches = Vec::new();
+    for i in 0..10 {
+        let t = Instant::now();
+        doc.edit(folio_core::EditOrigin::User, |buf| {
+            let ch = if i % 2 == 0 { "a" } else { "b" };
+            let _ = buf.insert_text(folio_core::DocPos::new(0, 0), ch);
+        });
+        while app.services.spell_worker.has_pending_work() && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_micros(25));
+        }
+        spell_patches.push(ms(t.elapsed()));
+    }
+    summarize("1-block SpellWorker patch (10x)", &spell_patches);
+
+    // 2. Pure 1-block SearchWorker incremental patch on active 'foundations' query
+    let _ = app.update(Message::SelectLeftDrawer(LeftDrawer::Search));
+    let _ = app.update(Message::SetSearchMode(SearchPanelMode::Replace));
+    let _ = app.update(Message::SearchQueryChanged("foundations".into()));
+    settle_search(app);
+    let match_count = app.search.matches.len();
+
+    let mut search_patches = Vec::new();
+    for i in 0..10 {
+        let t = Instant::now();
+        doc.edit(folio_core::EditOrigin::User, |buf| {
+            let ch = if i % 2 == 0 { "c" } else { "d" };
+            let _ = buf.insert_text(folio_core::DocPos::new(0, 0), ch);
+        });
+        while app.services.search_worker.has_pending_work() && t.elapsed() < Duration::from_secs(5)
+        {
+            std::thread::sleep(Duration::from_micros(25));
+        }
+        let _ = app.update(Message::ConvergenceTick);
+        search_patches.push(ms(t.elapsed()));
+    }
+    summarize("1-block SearchWorker patch (10x)", &search_patches);
+
+    // 3. Full Replace All ('foundations' -> 'bedrock') across all matches
+    let _ = app.update(Message::SearchReplacementChanged("bedrock".into()));
+    let t_ra = Instant::now();
+    let _ = app.update(Message::ReplaceAllSearchMatches);
+    while app.search.replace_all_in_flight.is_some() && t_ra.elapsed() < Duration::from_secs(30) {
+        let _ = app.update(Message::ConvergenceTick);
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    let replace_all_ms = ms(t_ra.elapsed());
+    println!("Replace All ({match_count} hits):                   {replace_all_ms:8.2} ms");
+
+    // 4. 1-block Replace Focused ('bedrock' -> 'foundations') + live preview/search settle
+    let _ = app.update(Message::SearchQueryChanged("bedrock".into()));
+    let _ = app.update(Message::SearchReplacementChanged("foundations".into()));
+    settle_search(app);
+
+    let mut replace_one_ui = Vec::new();
+    let mut replace_one_settled = Vec::new();
+    for _ in 0..10 {
+        let t = Instant::now();
+        let _ = app.update(Message::ReplaceFocusedSearchMatch);
+        replace_one_ui.push(ms(t.elapsed()));
+        settle_search(app);
+        replace_one_settled.push(ms(t.elapsed()));
+    }
+    summarize("1-block Replace Focused (UI step, 10x)", &replace_one_ui);
+    summarize("1-block Replace Focused (settled, 10x)", &replace_one_settled);
 }
