@@ -1413,7 +1413,7 @@ impl FolioApp {
                 buf.check_invariants();
             }
         }
-        self.services.block_cache.check_invariants();
+        self.services.check_invariants();
     }
 
     fn title(&self) -> String {

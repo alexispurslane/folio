@@ -1,28 +1,29 @@
-//! Dedicated parallel off-UI-thread `SearchWorker` and generation-keyed `SharedSearchCache`.
+//! Dedicated parallel off-UI-thread `SearchWorker` and lock-free `SharedSearchCache`
+//! backed by `folio_core::BlockEvalCache` and `folio_core::BlockEvalPool`.
 //!
 //! Architecture:
 //! - Compact 12-byte `SearchMatchSpan` entries (no per-match heap `String`s in `Find` mode)
 //!   paired with a sorted sparse `BlockMatchRun` index for O(log M_blocks) lookup in both the
 //!   wgpu editor renderer and the virtualized Document Map.
-//! - Generation-keyed `span_cache` (`RwLock` for contention-free parallel wave reads) invalidated
-//!   only when `query_epoch` changes, so single-block edits re-scan only the edited block.
-//! - Separate `repl_cache` keyed by `(query_epoch, replacement_epoch, block.generation)` populated
+//! - Lock-free `span_cache` (`BlockEvalCache<u64, Option<BlockSpanList>>`) invalidated in O(1)
+//!   only when `query_epoch` changes, so single-block edits recalculate only the edited block.
+//! - Separate lock-free `repl_cache` (`BlockEvalCache<(u64, u64), Arc<[String]>>`) populated
 //!   only in `Replace` mode and only for matched blocks, so typing in the replacement box never
 //!   invalidates or re-runs regex matching.
-//! - Viewport-first Phase 1 inline scan (`< 1 ms`), followed by ordered parallel Phase 2 waves
-//!   sized from `std::thread::available_parallelism()` with atomic cancellation on the next query.
+//! - Viewport-first Phase 1 inline warm (`< 1 ms`), followed by one parallel `N = ceil(B / M)`
+//!   pass across `BlockEvalPool::global()` with atomic monotonic-sequence cancellation.
 //! - Cancellable parallel `Replace All` producing a precomputed batch verified against
 //!   `doc_version` before committing one atomic undoable edit on the UI thread.
 
 use arc_swap::ArcSwap;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use folio_core::{
-    CompiledSearchPattern, DocumentSnapshot, SearchIgnoreSet, SearchMatchSpan, SearchQuery,
+    BlockEvalCache, BlockEvalPool, CompiledSearchPattern, DocumentSnapshot, EvalCancelToken,
+    SearchIgnoreSet, SearchMatchSpan, SearchQuery,
 };
-use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 /// Documents at or below this block count complete synchronously in Phase 1 with zero frame delay.
@@ -31,17 +32,14 @@ pub const SYNC_SEARCH_BLOCK_THRESHOLD: usize = 512;
 /// Maximum viewport blocks warmed inline on the UI thread before handing off Phase 2.
 const PHASE1_VIEWPORT_MAX_BLOCKS: usize = 128;
 
-/// Blocks scanned per parallel worker chunk in Phase 2 waves.
-const CHUNK_BLOCKS: usize = 4_096;
+/// Minimum floor capacity for the lock-free span cache (grows automatically on larger manuscripts).
+const MIN_SPAN_CACHE_CAPACITY: usize = 65_536;
 
-/// Frequency (in blocks) at which worker threads poll the atomic cancellation sequence.
+/// Minimum floor capacity for the lock-free replacement cache.
+const MIN_REPL_CACHE_CAPACITY: usize = 32_768;
+
+/// Frequency (in matched blocks) at which replacement loops poll the cancellation token.
 const CANCEL_CHECK_INTERVAL: usize = 256;
-
-/// Upper bound on cached per-generation block span entries (holds a 505k-block manuscript).
-const MAX_CACHED_SPAN_BLOCKS: usize = 600_000;
-
-/// Upper bound on cached per-generation block replacement lists (matched blocks in Replace mode).
-const MAX_CACHED_REPL_BLOCKS: usize = 250_000;
 
 /// Compact 12-byte run describing all search matches inside one block.
 /// Runs are strictly sorted by `block_idx`, non-empty (`count > 0`), and contiguous in `matches`.
@@ -92,9 +90,8 @@ pub struct SearchSnapshotMeta {
 pub type ReplaceAllItem = (usize, u64, Range<usize>, String);
 
 type BlockSpanList = Arc<[(u32, u32)]>;
-type SpanCacheEntry = (u64, Option<BlockSpanList>);
-type ReplCacheEntry = (u64, Arc<[String]>);
-type MatchedBlockSpans = (u32, BlockSpanList);
+type ReplEpoch = (u64, u64);
+type ResolvedMatchSpans = (Arc<Vec<SearchMatchSpan>>, Arc<Vec<BlockMatchRun>>);
 
 /// Precomputed replacement tuples ready for a single atomic undoable commit on the UI thread.
 #[derive(Debug, Clone)]
@@ -133,26 +130,13 @@ pub struct ReplaceAllRequest {
     pub ignores: Arc<SearchIgnoreSet>,
 }
 
-#[derive(Default)]
-struct SpanCacheTable {
-    query_epoch: u64,
-    by_gen: HashMap<u64, Option<BlockSpanList>>,
-}
-
-#[derive(Default)]
-struct ReplacementCacheTable {
-    query_epoch: u64,
-    replacement_epoch: u64,
-    by_gen: HashMap<u64, Arc<[String]>>,
-}
-
-/// Lock-free readable search result store and generation-keyed span/replacement cache.
+/// Lock-free readable search result store and generation-keyed span/replacement caches.
 pub struct SharedSearchCache {
-    span_cache: RwLock<SpanCacheTable>,
-    repl_cache: RwLock<ReplacementCacheTable>,
+    span_cache: Arc<BlockEvalCache<u64, Option<BlockSpanList>>>,
+    repl_cache: Arc<BlockEvalCache<ReplEpoch, Arc<[String]>>>,
     publish_lock: Mutex<()>,
-    latest_search_seq: AtomicU64,
-    replace_cancel_seq: AtomicU64,
+    latest_search_seq: Arc<AtomicU64>,
+    replace_cancel_seq: Arc<AtomicU64>,
     matches: ArcSwap<Vec<SearchMatchSpan>>,
     block_runs: ArcSwap<Vec<BlockMatchRun>>,
     error: ArcSwap<Option<String>>,
@@ -170,11 +154,11 @@ impl Default for SharedSearchCache {
 impl SharedSearchCache {
     pub fn new() -> Self {
         Self {
-            span_cache: RwLock::new(SpanCacheTable::default()),
-            repl_cache: RwLock::new(ReplacementCacheTable::default()),
+            span_cache: Arc::new(BlockEvalCache::new(MIN_SPAN_CACHE_CAPACITY)),
+            repl_cache: Arc::new(BlockEvalCache::new(MIN_REPL_CACHE_CAPACITY)),
             publish_lock: Mutex::new(()),
-            latest_search_seq: AtomicU64::new(0),
-            replace_cancel_seq: AtomicU64::new(0),
+            latest_search_seq: Arc::new(AtomicU64::new(0)),
+            replace_cancel_seq: Arc::new(AtomicU64::new(0)),
             matches: ArcSwap::from_pointee(Vec::new()),
             block_runs: ArcSwap::from_pointee(Vec::new()),
             error: ArcSwap::from_pointee(None),
@@ -210,7 +194,7 @@ impl SharedSearchCache {
         Arc::unwrap_or_clone(prev)
     }
 
-    /// Returns a cached expanded replacement string for one match inside `generation` if warmed.
+    /// Wait-free lookup of a cached expanded replacement string for one match inside `generation`.
     pub fn cached_replacement(
         &self,
         generation: u64,
@@ -218,33 +202,25 @@ impl SharedSearchCache {
         replacement_epoch: u64,
         match_offset_in_block: usize,
     ) -> Option<String> {
-        let guard = self.repl_cache.read().expect("search repl cache read");
-        if guard.query_epoch != query_epoch || guard.replacement_epoch != replacement_epoch {
-            return None;
-        }
-        guard
-            .by_gen
-            .get(&generation)
-            .and_then(|list| list.get(match_offset_in_block))
-            .cloned()
-    }
-
-    /// Number of block generations currently cached in the span cache.
-    pub fn cached_span_block_count(&self) -> usize {
-        self.span_cache
-            .read()
-            .expect("search span cache read")
-            .by_gen
-            .len()
-    }
-
-    /// Number of matched block generations currently cached in the replacement cache.
-    pub fn cached_replacement_block_count(&self) -> usize {
         self.repl_cache
-            .read()
-            .expect("search repl cache read")
-            .by_gen
-            .len()
+            .get(&(query_epoch, replacement_epoch), generation)
+            .and_then(|list| list.get(match_offset_in_block).cloned())
+    }
+
+    /// Number of block generations currently cached in the lock-free span cache.
+    pub fn cached_span_block_count(&self) -> usize {
+        self.span_cache.len()
+    }
+
+    /// Number of matched block generations currently cached in the lock-free replacement cache.
+    pub fn cached_replacement_block_count(&self) -> usize {
+        self.repl_cache.len()
+    }
+
+    /// Verifies underlying lock-free cache invariants on demand.
+    pub fn check_invariants(&self) {
+        self.span_cache.check_invariants();
+        self.repl_cache.check_invariants();
     }
 
     fn clear_outputs_for_seq(&self, seq: u64, meta: SearchSnapshotMeta, err: Option<String>) {
@@ -259,7 +235,7 @@ impl SharedSearchCache {
         self.revision.fetch_add(1, Ordering::Release);
     }
 
-    fn publish_wave(
+    fn publish_results(
         &self,
         seq: u64,
         matches: Vec<SearchMatchSpan>,
@@ -277,61 +253,6 @@ impl SharedSearchCache {
         self.revision.fetch_add(1, Ordering::Release);
         true
     }
-
-    fn merge_span_entries(&self, query_epoch: u64, entries: Vec<SpanCacheEntry>) {
-        if entries.is_empty() {
-            return;
-        }
-        let mut guard = self.span_cache.write().expect("search span cache write");
-        if guard.query_epoch != query_epoch {
-            guard.by_gen.clear();
-            guard.query_epoch = query_epoch;
-        }
-        if guard.by_gen.len() + entries.len() > MAX_CACHED_SPAN_BLOCKS {
-            guard.by_gen.clear();
-        }
-        for (gen_id, spans) in entries {
-            guard.by_gen.insert(gen_id, spans);
-        }
-    }
-
-    fn merge_repl_entries(
-        &self,
-        query_epoch: u64,
-        replacement_epoch: u64,
-        entries: Vec<ReplCacheEntry>,
-    ) {
-        if entries.is_empty() {
-            return;
-        }
-        let mut guard = self.repl_cache.write().expect("search repl cache write");
-        if guard.query_epoch != query_epoch || guard.replacement_epoch != replacement_epoch {
-            guard.by_gen.clear();
-            guard.query_epoch = query_epoch;
-            guard.replacement_epoch = replacement_epoch;
-        }
-        if guard.by_gen.len() + entries.len() > MAX_CACHED_REPL_BLOCKS {
-            guard.by_gen.clear();
-        }
-        for (gen_id, repls) in entries {
-            guard.by_gen.insert(gen_id, repls);
-        }
-    }
-
-    fn reset_span_cache_if_stale(&self, query_epoch: u64) {
-        let mut guard = self.span_cache.write().expect("search span cache write");
-        if guard.query_epoch != query_epoch {
-            guard.by_gen.clear();
-            guard.query_epoch = query_epoch;
-        }
-    }
-
-    fn clear_repl_cache(&self) {
-        let mut guard = self.repl_cache.write().expect("search repl cache write");
-        guard.by_gen.clear();
-        guard.query_epoch = 0;
-        guard.replacement_epoch = 0;
-    }
 }
 
 enum WorkerCommand {
@@ -340,17 +261,10 @@ enum WorkerCommand {
     ReplaceAll(Box<ReplaceAllWorkerJob>),
 }
 
-struct ViewportCarry {
-    range: Range<usize>,
-    spans: Vec<SearchMatchSpan>,
-    runs: Vec<BlockMatchRun>,
-}
-
 struct ScanJob {
     seq: u64,
     req: SearchRequest,
-    pattern: CompiledSearchPattern,
-    viewport: ViewportCarry,
+    pattern: Arc<CompiledSearchPattern>,
 }
 
 struct WarmReplacementsJob {
@@ -360,8 +274,8 @@ struct WarmReplacementsJob {
     query_epoch: u64,
     replacement_epoch: u64,
     snapshot: DocumentSnapshot,
-    pattern: CompiledSearchPattern,
-    replacement_template: String,
+    pattern: Arc<CompiledSearchPattern>,
+    replacement_template: Arc<str>,
     runs: Arc<Vec<BlockMatchRun>>,
     matches: Arc<Vec<SearchMatchSpan>>,
 }
@@ -370,10 +284,11 @@ struct ReplaceAllWorkerJob {
     job_id: u64,
     cancel_token: u64,
     req: ReplaceAllRequest,
-    pattern: CompiledSearchPattern,
+    pattern: Arc<CompiledSearchPattern>,
 }
 
-/// Dedicated background search coordinator (`folio-search`) fanning out chunk scans across CPU cores.
+/// Dedicated background search coordinator (`folio-search`) dispatching `N = ceil(B / M)` block
+/// sweeps across `folio_core::BlockEvalPool::global()`.
 pub struct SearchWorker {
     cmd_tx: Sender<WorkerCommand>,
     cache: Arc<SharedSearchCache>,
@@ -431,7 +346,7 @@ impl SearchWorker {
         };
 
         if !req.replace_mode {
-            self.cache.clear_repl_cache();
+            self.cache.repl_cache.clear();
         }
 
         // If match spans for `(doc_id, doc_version, query_epoch)` are already complete,
@@ -443,12 +358,14 @@ impl SearchWorker {
             && prev_meta.query_epoch == req.query_epoch
             && self.cache.error().is_none()
         {
-            self.handle_replacement_epoch_only_change(seq, req, compiled, prev_meta);
+            self.handle_replacement_epoch_only_change(seq, req, Arc::new(compiled), prev_meta);
             return;
         }
 
         let total_blocks = req.snapshot.block_count();
-        self.cache.reset_span_cache_if_stale(req.query_epoch);
+        self.cache
+            .span_cache
+            .prepare_epoch(req.query_epoch, total_blocks);
 
         if total_blocks <= sync_threshold {
             self.run_complete_inline_scan(seq, &req, &compiled);
@@ -461,12 +378,11 @@ impl SearchWorker {
             .end
             .min(total_blocks)
             .min(vp_start.saturating_add(PHASE1_VIEWPORT_MAX_BLOCKS));
-        let vp_range = vp_start..vp_end;
-        let (vp_spans, vp_runs) = self.scan_inline_and_cache(&req, &compiled, vp_range.clone());
-        self.cache.publish_wave(
+        let (vp_spans, vp_runs) = self.scan_inline_and_cache(&req, &compiled, vp_start..vp_end);
+        self.cache.publish_results(
             seq,
-            vp_spans.clone(),
-            vp_runs.clone(),
+            vp_spans,
+            vp_runs,
             SearchSnapshotMeta {
                 doc_id: req.doc_id,
                 doc_version: req.doc_version,
@@ -481,12 +397,7 @@ impl SearchWorker {
         let _ = self.cmd_tx.send(WorkerCommand::Scan(Box::new(ScanJob {
             seq,
             req,
-            pattern: compiled,
-            viewport: ViewportCarry {
-                range: vp_range,
-                spans: vp_spans,
-                runs: vp_runs,
-            },
+            pattern: Arc::new(compiled),
         })));
     }
 
@@ -500,7 +411,7 @@ impl SearchWorker {
             Ok(None) => None,
             Err(e) => Some(e),
         };
-        self.cache.clear_repl_cache();
+        self.cache.repl_cache.clear();
         self.cache.clear_outputs_for_seq(
             seq,
             SearchSnapshotMeta {
@@ -522,27 +433,23 @@ impl SearchWorker {
         pattern: &CompiledSearchPattern,
         range: Range<usize>,
     ) -> (Vec<SearchMatchSpan>, Vec<BlockMatchRun>) {
-        let ctx = ScanChunkCtx {
-            cache: &self.cache,
-            snapshot: &req.snapshot,
-            pattern,
-            ignores: &req.ignores,
-            query_epoch: req.query_epoch,
-        };
-        let chunk = scan_chunk_inner(&ctx, range, || false).expect("inline scan never cancels");
-        self.cache
-            .merge_span_entries(req.query_epoch, chunk.new_entries);
-        let mut spans = Vec::new();
-        let mut runs = Vec::new();
-        append_chunk_matches(&mut spans, &mut runs, &chunk.matched_blocks);
-        (spans, runs)
+        let matched = self.cache.span_cache.eval_range_sparse_inline(
+            &req.snapshot,
+            range,
+            &req.query_epoch,
+            |block| {
+                let found = pattern.find_block_spans(block, &req.ignores);
+                (!found.is_empty()).then(|| Arc::<[(u32, u32)]>::from(found))
+            },
+        );
+        assemble_matched_spans(&matched)
     }
 
     fn handle_replacement_epoch_only_change(
         &self,
         seq: u64,
         req: SearchRequest,
-        pattern: CompiledSearchPattern,
+        pattern: Arc<CompiledSearchPattern>,
         prev_meta: SearchSnapshotMeta,
     ) {
         let runs = self.cache.block_runs();
@@ -578,7 +485,7 @@ impl SearchWorker {
                 replacement_epoch: req.replacement_epoch,
                 snapshot: req.snapshot,
                 pattern,
-                replacement_template: req.query.replacement,
+                replacement_template: Arc::from(req.query.replacement.as_str()),
                 runs,
                 matches,
             },
@@ -595,24 +502,20 @@ impl SearchWorker {
         let (spans, runs) = self.scan_inline_and_cache(req, pattern, range);
         let mut replacements_ready = false;
         if req.replace_mode {
-            let ctx = ReplComputeCtx {
-                cache: &self.cache,
-                doc_id: req.doc_id,
-                doc_version: req.doc_version,
+            let epoch = (req.query_epoch, req.replacement_epoch);
+            self.cache.repl_cache.prepare_epoch(epoch, runs.len());
+            let ctx = ReplInlineCtx {
+                cache: &self.cache.repl_cache,
                 snapshot: &req.snapshot,
                 pattern,
-                replacement_template: &req.query.replacement,
-                query_epoch: req.query_epoch,
-                replacement_epoch: req.replacement_epoch,
+                template: &req.query.replacement,
+                epoch,
                 matches: &spans,
             };
-            let repl_entries =
-                compute_replacements_slice(&ctx, &runs, || false).unwrap_or_default();
-            self.cache
-                .merge_repl_entries(req.query_epoch, req.replacement_epoch, repl_entries);
+            warm_replacements_slice(&ctx, &runs, &EvalCancelToken::never());
             replacements_ready = true;
         }
-        self.cache.publish_wave(
+        self.cache.publish_results(
             seq,
             spans,
             runs,
@@ -631,7 +534,7 @@ impl SearchWorker {
     pub fn cancel_and_clear(&self) {
         self.cancel_replace_all();
         let seq = self.cache.latest_search_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        self.cache.clear_repl_cache();
+        self.cache.repl_cache.clear();
         self.cache
             .clear_outputs_for_seq(seq, SearchSnapshotMeta::default(), None);
     }
@@ -644,23 +547,20 @@ impl SearchWorker {
         let pattern = CompiledSearchPattern::compile(&req.query).ok()??;
         let runs = self.cache.block_runs();
         let matches = self.cache.matches();
-        let ctx = ReplComputeCtx {
-            cache: &self.cache,
-            doc_id: req.doc_id,
-            doc_version: req.doc_version,
+        let ctx = ReplInlineCtx {
+            cache: &self.cache.repl_cache,
             snapshot: &req.snapshot,
             pattern: &pattern,
-            replacement_template: &req.query.replacement,
-            query_epoch: req.query_epoch,
-            replacement_epoch: req.replacement_epoch,
+            template: &req.query.replacement,
+            epoch: (req.query_epoch, req.replacement_epoch),
             matches: &matches,
         };
-        assemble_replace_all_items(&ctx, &runs, || false)
+        assemble_replace_all_items(&ctx, &runs, &EvalCancelToken::never())
     }
 
     /// Submits an async parallel `Replace All` job and returns its monotonic `job_id`.
     pub fn submit_replace_all(&self, req: ReplaceAllRequest) -> Option<u64> {
-        let pattern = CompiledSearchPattern::compile(&req.query).ok()??;
+        let pattern = Arc::new(CompiledSearchPattern::compile(&req.query).ok()??);
         let cancel_token = self.cache.replace_cancel_seq.fetch_add(1, Ordering::AcqRel) + 1;
         self.cache.ready_replace_all.store(Arc::new(None));
         let job_id = self.next_replace_job_id.fetch_add(1, Ordering::AcqRel) + 1;
@@ -738,141 +638,106 @@ impl SearchWorkerLoop {
         current
     }
 
-    fn is_scan_cancelled(&self, seq: u64) -> bool {
-        self.cache.latest_search_seq.load(Ordering::Acquire) != seq
+    fn scan_cancel_token(&self, seq: u64) -> EvalCancelToken {
+        EvalCancelToken::when_neq(Arc::clone(&self.cache.latest_search_seq), seq)
+    }
+
+    fn eval_all_match_spans(
+        &self,
+        snapshot: DocumentSnapshot,
+        query_epoch: u64,
+        matcher: (Arc<CompiledSearchPattern>, Arc<SearchIgnoreSet>),
+        cancel: EvalCancelToken,
+    ) -> Option<(Vec<SearchMatchSpan>, Vec<BlockMatchRun>)> {
+        let (pattern, ignores) = matcher;
+        let matched =
+            self.cache
+                .span_cache
+                .eval_all_sparse(snapshot, query_epoch, cancel, move |block| {
+                    let found = pattern.find_block_spans(block, &ignores);
+                    (!found.is_empty()).then(|| Arc::<[(u32, u32)]>::from(found))
+                })?;
+        Some(assemble_matched_spans(&matched))
     }
 
     fn run_scan_job(&self, job: ScanJob) {
-        let total_blocks = job.req.snapshot.block_count();
-        let workers = parallel_worker_count();
-        let wave_blocks = CHUNK_BLOCKS * workers;
+        let cancel = self.scan_cancel_token(job.seq);
+        let matcher = (Arc::clone(&job.pattern), Arc::clone(&job.req.ignores));
+        let Some((all_matches, all_runs)) = self.eval_all_match_spans(
+            job.req.snapshot.clone(),
+            job.req.query_epoch,
+            matcher,
+            cancel.clone(),
+        ) else {
+            self.completed_scan_seq.fetch_max(job.seq, Ordering::AcqRel);
+            return;
+        };
 
-        let mut all_matches: Vec<SearchMatchSpan> = Vec::new();
-        let mut all_runs: Vec<BlockMatchRun> = Vec::new();
-
-        let mut wave_start = 0usize;
-        while wave_start < total_blocks {
-            if self.is_scan_cancelled(job.seq) {
-                self.completed_scan_seq.fetch_max(job.seq, Ordering::AcqRel);
-                return;
-            }
-            let wave_end = (wave_start + wave_blocks).min(total_blocks);
-            let Some(chunk_outputs) = self.scan_wave_parallel(&job, wave_start..wave_end, workers)
-            else {
-                self.completed_scan_seq.fetch_max(job.seq, Ordering::AcqRel);
-                return;
-            };
-
-            let mut new_cache_entries = Vec::new();
-            for chunk in chunk_outputs {
-                append_chunk_matches(&mut all_matches, &mut all_runs, &chunk.matched_blocks);
-                new_cache_entries.extend(chunk.new_entries);
-            }
-            self.cache
-                .merge_span_entries(job.req.query_epoch, new_cache_entries);
-
-            let is_final = wave_end >= total_blocks;
-            let (pub_matches, pub_runs) = if is_final {
-                (all_matches.clone(), all_runs.clone())
-            } else {
-                assemble_progressive_with_viewport(&all_matches, &all_runs, wave_end, &job.viewport)
-            };
-
-            let published = self.cache.publish_wave(
-                job.seq,
-                pub_matches,
-                pub_runs,
-                SearchSnapshotMeta {
-                    doc_id: job.req.doc_id,
-                    doc_version: job.req.doc_version,
-                    query_epoch: job.req.query_epoch,
-                    replacement_epoch: job.req.replacement_epoch,
-                    scanning: !is_final,
-                    replacements_ready: false,
-                },
-            );
-            if !published {
-                self.completed_scan_seq.fetch_max(job.seq, Ordering::AcqRel);
-                return;
-            }
-            wave_start = wave_end;
-        }
-
-        if job.req.replace_mode && !self.is_scan_cancelled(job.seq) {
-            let ctx = ReplComputeCtx {
-                cache: &self.cache,
+        let published = self.cache.publish_results(
+            job.seq,
+            all_matches,
+            all_runs,
+            SearchSnapshotMeta {
                 doc_id: job.req.doc_id,
                 doc_version: job.req.doc_version,
-                snapshot: &job.req.snapshot,
-                pattern: &job.pattern,
-                replacement_template: &job.req.query.replacement,
                 query_epoch: job.req.query_epoch,
                 replacement_epoch: job.req.replacement_epoch,
-                matches: &all_matches,
+                scanning: false,
+                replacements_ready: false,
+            },
+        );
+
+        if published && job.req.replace_mode && !cancel.is_cancelled() {
+            let warm_job = WarmReplacementsJob {
+                seq: job.seq,
+                doc_id: job.req.doc_id,
+                doc_version: job.req.doc_version,
+                query_epoch: job.req.query_epoch,
+                replacement_epoch: job.req.replacement_epoch,
+                snapshot: job.req.snapshot,
+                pattern: job.pattern,
+                replacement_template: Arc::from(job.req.query.replacement.as_str()),
+                runs: self.cache.block_runs(),
+                matches: self.cache.matches(),
             };
-            self.warm_replacements_parallel(job.seq, &ctx, &all_runs);
+            self.warm_replacements_and_publish(warm_job);
         }
         self.completed_scan_seq.fetch_max(job.seq, Ordering::AcqRel);
-    }
-
-    fn scan_wave_parallel(
-        &self,
-        job: &ScanJob,
-        wave_range: Range<usize>,
-        workers: usize,
-    ) -> Option<Vec<ChunkScanOutput>> {
-        let ranges = partition_ranges(wave_range, CHUNK_BLOCKS);
-        let ctx = ScanChunkCtx {
-            cache: &self.cache,
-            snapshot: &job.req.snapshot,
-            pattern: &job.pattern,
-            ignores: &job.req.ignores,
-            query_epoch: job.req.query_epoch,
-        };
-        run_parallel_chunks(&ctx, ranges, workers, || self.is_scan_cancelled(job.seq))
     }
 
     fn run_warm_replacements(&self, job: WarmReplacementsJob) {
-        if !self.is_scan_cancelled(job.seq) {
-            let ctx = ReplComputeCtx {
-                cache: &self.cache,
-                doc_id: job.doc_id,
-                doc_version: job.doc_version,
-                snapshot: &job.snapshot,
-                pattern: &job.pattern,
-                replacement_template: &job.replacement_template,
-                query_epoch: job.query_epoch,
-                replacement_epoch: job.replacement_epoch,
-                matches: &job.matches,
-            };
-            self.warm_replacements_parallel(job.seq, &ctx, &job.runs);
-        }
-        self.completed_scan_seq.fetch_max(job.seq, Ordering::AcqRel);
+        let seq = job.seq;
+        self.warm_replacements_and_publish(job);
+        self.completed_scan_seq.fetch_max(seq, Ordering::AcqRel);
     }
 
-    fn warm_replacements_parallel(
-        &self,
-        seq: u64,
-        ctx: &ReplComputeCtx<'_>,
-        runs: &[BlockMatchRun],
-    ) {
-        let workers = parallel_worker_count();
-        let Some(entries) =
-            compute_replacements_parallel(ctx, runs, workers, || self.is_scan_cancelled(seq))
-        else {
+    fn warm_replacements_and_publish(&self, job: WarmReplacementsJob) {
+        let cancel = self.scan_cancel_token(job.seq);
+        if cancel.is_cancelled() {
             return;
+        }
+        let warm_req = ReplParallelJob {
+            repl_cache: Arc::clone(&self.cache.repl_cache),
+            snapshot: job.snapshot,
+            pattern: job.pattern,
+            template: job.replacement_template,
+            epoch: (job.query_epoch, job.replacement_epoch),
+            runs: job.runs,
+            matches: job.matches,
+            cancel: cancel.clone(),
         };
-        self.cache
-            .merge_repl_entries(ctx.query_epoch, ctx.replacement_epoch, entries);
+        if !warm_replacements_parallel(warm_req) {
+            return;
+        }
         let _guard = self.cache.publish_lock.lock().expect("search publish lock");
-        if self.cache.latest_search_seq.load(Ordering::Acquire) != seq {
+        if cancel.is_cancelled() {
             return;
         }
         self.cache.meta.store(Arc::new(SearchSnapshotMeta {
-            doc_id: ctx.doc_id,
-            doc_version: ctx.doc_version,
-            query_epoch: ctx.query_epoch,
-            replacement_epoch: ctx.replacement_epoch,
+            doc_id: job.doc_id,
+            doc_version: job.doc_version,
+            query_epoch: job.query_epoch,
+            replacement_epoch: job.replacement_epoch,
             scanning: false,
             replacements_ready: true,
         }));
@@ -880,49 +745,52 @@ impl SearchWorkerLoop {
     }
 
     fn run_replace_all(&self, job: ReplaceAllWorkerJob) {
-        let is_cancelled =
-            || self.cache.replace_cancel_seq.load(Ordering::Acquire) != job.cancel_token;
-        if is_cancelled() {
+        let cancel =
+            EvalCancelToken::when_neq(Arc::clone(&self.cache.replace_cancel_seq), job.cancel_token);
+        if cancel.is_cancelled() {
             self.completed_replace_id
                 .fetch_max(job.job_id, Ordering::AcqRel);
             return;
         }
 
-        let Some((spans, runs)) = self.resolve_spans_for_replace_all(&job, &is_cancelled) else {
+        let Some((spans, runs)) = self.resolve_spans_for_replace_all(&job, &cancel) else {
             self.completed_replace_id
                 .fetch_max(job.job_id, Ordering::AcqRel);
             return;
         };
 
-        let repl_ctx = ReplComputeCtx {
-            cache: &self.cache,
-            doc_id: job.req.doc_id,
-            doc_version: job.req.doc_version,
+        let epoch = (job.req.query_epoch, job.req.replacement_epoch);
+        let warm_ok = warm_replacements_parallel(ReplParallelJob {
+            repl_cache: Arc::clone(&self.cache.repl_cache),
+            snapshot: job.req.snapshot.clone(),
+            pattern: Arc::clone(&job.pattern),
+            template: Arc::from(job.req.query.replacement.as_str()),
+            epoch,
+            runs: Arc::clone(&runs),
+            matches: Arc::clone(&spans),
+            cancel: cancel.clone(),
+        });
+        if !warm_ok {
+            self.completed_replace_id
+                .fetch_max(job.job_id, Ordering::AcqRel);
+            return;
+        }
+
+        let inline_ctx = ReplInlineCtx {
+            cache: &self.cache.repl_cache,
             snapshot: &job.req.snapshot,
             pattern: &job.pattern,
-            replacement_template: &job.req.query.replacement,
-            query_epoch: job.req.query_epoch,
-            replacement_epoch: job.req.replacement_epoch,
+            template: &job.req.query.replacement,
+            epoch,
             matches: &spans,
         };
-        let workers = parallel_worker_count();
-        let Some(new_repls) =
-            compute_replacements_parallel(&repl_ctx, &runs, workers, is_cancelled)
-        else {
-            self.completed_replace_id
-                .fetch_max(job.job_id, Ordering::AcqRel);
-            return;
-        };
-        self.cache
-            .merge_repl_entries(job.req.query_epoch, job.req.replacement_epoch, new_repls);
-
-        let Some(items) = assemble_replace_all_items(&repl_ctx, &runs, is_cancelled) else {
+        let Some(items) = assemble_replace_all_items(&inline_ctx, &runs, &cancel) else {
             self.completed_replace_id
                 .fetch_max(job.job_id, Ordering::AcqRel);
             return;
         };
 
-        if !is_cancelled() {
+        if !cancel.is_cancelled() {
             self.cache
                 .ready_replace_all
                 .store(Arc::new(Some(ReadyReplaceAllBatch {
@@ -942,254 +810,151 @@ impl SearchWorkerLoop {
     fn resolve_spans_for_replace_all(
         &self,
         job: &ReplaceAllWorkerJob,
-        is_cancelled: &(dyn Fn() -> bool + Sync),
-    ) -> Option<(Vec<SearchMatchSpan>, Vec<BlockMatchRun>)> {
+        cancel: &EvalCancelToken,
+    ) -> Option<ResolvedMatchSpans> {
         let meta = self.cache.meta();
         if !meta.scanning
             && meta.doc_id == job.req.doc_id
             && meta.doc_version == job.req.doc_version
             && meta.query_epoch == job.req.query_epoch
         {
-            return Some((
-                self.cache.matches().as_ref().clone(),
-                self.cache.block_runs().as_ref().clone(),
-            ));
+            return Some((self.cache.matches(), self.cache.block_runs()));
         }
 
-        let total = job.req.snapshot.block_count();
-        let workers = parallel_worker_count();
-        let chunk_size = total.div_ceil(workers).max(1);
-        let ranges = partition_ranges(0..total, chunk_size);
-        let ctx = ScanChunkCtx {
-            cache: &self.cache,
-            snapshot: &job.req.snapshot,
-            pattern: &job.pattern,
-            ignores: &job.req.ignores,
-            query_epoch: job.req.query_epoch,
-        };
-        let chunks = run_parallel_chunks(&ctx, ranges, workers, is_cancelled)?;
-        let mut spans = Vec::new();
-        let mut runs = Vec::new();
-        for chunk in chunks {
-            append_chunk_matches(&mut spans, &mut runs, &chunk.matched_blocks);
-        }
-        Some((spans, runs))
+        let matcher = (Arc::clone(&job.pattern), Arc::clone(&job.req.ignores));
+        let (spans, runs) = self.eval_all_match_spans(
+            job.req.snapshot.clone(),
+            job.req.query_epoch,
+            matcher,
+            cancel.clone(),
+        )?;
+        Some((Arc::new(spans), Arc::new(runs)))
     }
 }
 
-struct ScanChunkCtx<'a> {
-    cache: &'a SharedSearchCache,
+struct ReplInlineCtx<'a> {
+    cache: &'a BlockEvalCache<ReplEpoch, Arc<[String]>>,
     snapshot: &'a DocumentSnapshot,
     pattern: &'a CompiledSearchPattern,
-    ignores: &'a SearchIgnoreSet,
-    query_epoch: u64,
-}
-
-struct ReplComputeCtx<'a> {
-    cache: &'a SharedSearchCache,
-    doc_id: u64,
-    doc_version: u64,
-    snapshot: &'a DocumentSnapshot,
-    pattern: &'a CompiledSearchPattern,
-    replacement_template: &'a str,
-    query_epoch: u64,
-    replacement_epoch: u64,
+    template: &'a str,
+    epoch: ReplEpoch,
     matches: &'a [SearchMatchSpan],
 }
 
-struct ChunkScanOutput {
-    matched_blocks: Vec<MatchedBlockSpans>,
-    new_entries: Vec<SpanCacheEntry>,
+struct ReplParallelJob {
+    repl_cache: Arc<BlockEvalCache<ReplEpoch, Arc<[String]>>>,
+    snapshot: DocumentSnapshot,
+    pattern: Arc<CompiledSearchPattern>,
+    template: Arc<str>,
+    epoch: ReplEpoch,
+    runs: Arc<Vec<BlockMatchRun>>,
+    matches: Arc<Vec<SearchMatchSpan>>,
+    cancel: EvalCancelToken,
 }
 
-fn parallel_worker_count() -> usize {
-    thread::available_parallelism()
-        .map(|n| (n.get() / 2).max(1))
-        .unwrap_or(2)
-}
-
-fn partition_ranges(total: Range<usize>, chunk_size: usize) -> Vec<Range<usize>> {
-    let mut ranges = Vec::new();
-    let mut pos = total.start;
-    while pos < total.end {
-        let end = (pos + chunk_size).min(total.end);
-        ranges.push(pos..end);
-        pos = end;
-    }
-    ranges
-}
-
-fn run_parallel_chunks<F>(
-    ctx: &ScanChunkCtx<'_>,
-    ranges: Vec<Range<usize>>,
-    workers: usize,
-    is_cancelled: F,
-) -> Option<Vec<ChunkScanOutput>>
-where
-    F: Fn() -> bool + Sync,
-{
-    if ranges.len() <= 1 || workers <= 1 {
-        let Some(range) = ranges.into_iter().next() else {
-            return Some(Vec::new());
-        };
-        return scan_chunk_inner(ctx, range, &is_cancelled).map(|c| vec![c]);
-    }
-
-    let results: Vec<Option<ChunkScanOutput>> = thread::scope(|scope| {
-        let handles: Vec<_> = ranges
-            .into_iter()
-            .map(|r| {
-                let cancel = &is_cancelled;
-                scope.spawn(move || scan_chunk_inner(ctx, r, cancel))
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().ok().flatten())
-            .collect()
-    });
-
-    let mut ordered = Vec::with_capacity(results.len());
-    for maybe in results {
-        ordered.push(maybe?);
-    }
-    Some(ordered)
-}
-
-fn scan_chunk_inner(
-    ctx: &ScanChunkCtx<'_>,
-    range: Range<usize>,
-    is_cancelled: impl Fn() -> bool,
-) -> Option<ChunkScanOutput> {
-    let mut matched_blocks = Vec::new();
-    let mut new_entries = Vec::new();
-    let guard = ctx.cache.span_cache.read().expect("search span cache read");
-    let use_cache = guard.query_epoch == ctx.query_epoch && !guard.by_gen.is_empty();
-
-    for (offset, block) in ctx.snapshot.iter_blocks(range.clone()).enumerate() {
-        if offset % CANCEL_CHECK_INTERVAL == 0 && is_cancelled() {
-            return None;
-        }
-        let block_idx = range.start + offset;
-        let block_spans = if use_cache && let Some(cached) = guard.by_gen.get(&block.generation) {
-            cached.clone()
-        } else {
-            let found = ctx.pattern.find_block_spans(block, ctx.ignores);
-            let boxed = (!found.is_empty()).then(|| Arc::<[(u32, u32)]>::from(found));
-            new_entries.push((block.generation, boxed.clone()));
-            boxed
-        };
-        if let Some(list) = block_spans
-            && let Ok(b_u32) = u32::try_from(block_idx)
-        {
-            matched_blocks.push((b_u32, list));
-        }
-    }
-    Some(ChunkScanOutput {
-        matched_blocks,
-        new_entries,
-    })
-}
-
-fn append_chunk_matches(
-    all_matches: &mut Vec<SearchMatchSpan>,
-    all_runs: &mut Vec<BlockMatchRun>,
-    matched_blocks: &[MatchedBlockSpans],
-) {
-    for (b_u32, list) in matched_blocks {
-        if let (Ok(first_u32), Ok(count_u32)) =
-            (u32::try_from(all_matches.len()), u32::try_from(list.len()))
-        {
+fn assemble_matched_spans(
+    matched_blocks: &[(usize, BlockSpanList)],
+) -> (Vec<SearchMatchSpan>, Vec<BlockMatchRun>) {
+    let total_spans: usize = matched_blocks.iter().map(|(_, list)| list.len()).sum();
+    let mut all_matches = Vec::with_capacity(total_spans);
+    let mut all_runs = Vec::with_capacity(matched_blocks.len());
+    for (block_idx, list) in matched_blocks {
+        if let (Ok(b_u32), Ok(first_u32), Ok(count_u32)) = (
+            u32::try_from(*block_idx),
+            u32::try_from(all_matches.len()),
+            u32::try_from(list.len()),
+        ) {
             all_runs.push(BlockMatchRun {
-                block_idx: *b_u32,
+                block_idx: b_u32,
                 first_match: first_u32,
                 count: count_u32,
             });
             for &(s, e) in list.iter() {
                 all_matches.push(SearchMatchSpan {
-                    block_idx: *b_u32,
+                    block_idx: b_u32,
                     start: s,
                     end: e,
                 });
             }
         }
     }
+    (all_matches, all_runs)
 }
 
-fn assemble_progressive_with_viewport(
-    all_matches: &[SearchMatchSpan],
-    all_runs: &[BlockMatchRun],
-    wave_end: usize,
-    viewport: &ViewportCarry,
-) -> (Vec<SearchMatchSpan>, Vec<BlockMatchRun>) {
-    if viewport.spans.is_empty() || wave_end > viewport.range.start {
-        return (all_matches.to_vec(), all_runs.to_vec());
+fn warm_replacements_parallel(job: ReplParallelJob) -> bool {
+    if job.runs.is_empty() {
+        return true;
     }
-    let mut matches = Vec::with_capacity(all_matches.len() + viewport.spans.len());
-    matches.extend_from_slice(all_matches);
-    let base_offset = matches.len() as u32;
-    matches.extend_from_slice(&viewport.spans);
-
-    let mut runs = Vec::with_capacity(all_runs.len() + viewport.runs.len());
-    runs.extend_from_slice(all_runs);
-    for r in &viewport.runs {
-        runs.push(BlockMatchRun {
-            block_idx: r.block_idx,
-            first_match: r.first_match + base_offset,
-            count: r.count,
-        });
-    }
-    (matches, runs)
-}
-
-fn compute_replacements_parallel<F>(
-    ctx: &ReplComputeCtx<'_>,
-    runs: &[BlockMatchRun],
-    workers: usize,
-    is_cancelled: F,
-) -> Option<Vec<ReplCacheEntry>>
-where
-    F: Fn() -> bool + Sync,
-{
-    if runs.is_empty() {
-        return Some(Vec::new());
-    }
-    if runs.len() <= 256 || workers <= 1 {
-        return compute_replacements_slice(ctx, runs, &is_cancelled);
+    job.repl_cache.prepare_epoch(job.epoch, job.runs.len());
+    let pool = BlockEvalPool::global();
+    if job.runs.len() <= 256 || pool.worker_count() <= 1 {
+        let ctx = ReplInlineCtx {
+            cache: &job.repl_cache,
+            snapshot: &job.snapshot,
+            pattern: &job.pattern,
+            template: &job.template,
+            epoch: job.epoch,
+            matches: &job.matches,
+        };
+        return warm_replacements_slice(&ctx, &job.runs, &job.cancel);
     }
 
-    let chunk_size = runs.len().div_ceil(workers).max(1);
-    let slices: Vec<&[BlockMatchRun]> = runs.chunks(chunk_size).collect();
-    let results: Vec<Option<Vec<ReplCacheEntry>>> = thread::scope(|scope| {
-        let handles: Vec<_> = slices
-            .into_iter()
-            .map(|slice| {
-                let cancel = &is_cancelled;
-                scope.spawn(move || compute_replacements_slice(ctx, slice, cancel))
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().ok().flatten())
-            .collect()
+    let ranges = BlockEvalPool::partition_blocks(job.runs.len(), pool.worker_count());
+    let shared = Arc::new(job);
+    let outcomes = pool.map_parallel(ranges, move |range| {
+        let ctx = ReplInlineCtx {
+            cache: &shared.repl_cache,
+            snapshot: &shared.snapshot,
+            pattern: &shared.pattern,
+            template: &shared.template,
+            epoch: shared.epoch,
+            matches: &shared.matches,
+        };
+        warm_replacements_slice(&ctx, &shared.runs[range], &shared.cancel)
     });
-
-    let mut out = Vec::new();
-    for maybe in results {
-        out.extend(maybe?);
-    }
-    Some(out)
+    outcomes.into_iter().all(|ok| ok)
 }
 
-fn visit_matched_blocks(
-    ctx: &ReplComputeCtx<'_>,
+fn warm_replacements_slice(
+    ctx: &ReplInlineCtx<'_>,
     runs: &[BlockMatchRun],
-    is_cancelled: impl Fn() -> bool,
-    mut on_block: impl FnMut(&ReplacementCacheTable, usize, &folio_core::Block, &[SearchMatchSpan]),
-) -> Option<()> {
-    let guard = ctx.cache.repl_cache.read().expect("search repl cache read");
+    cancel: &EvalCancelToken,
+) -> bool {
+    let mut scratch_spans: Vec<(u32, u32)> = Vec::new();
     for (idx, run) in runs.iter().enumerate() {
-        if idx % CANCEL_CHECK_INTERVAL == 0 && is_cancelled() {
+        if idx % CANCEL_CHECK_INTERVAL == 0 && cancel.is_cancelled() {
+            return false;
+        }
+        let block_idx = run.block_idx as usize;
+        if block_idx >= ctx.snapshot.block_count() {
+            continue;
+        }
+        let block = ctx.snapshot.block(block_idx);
+        if ctx.cache.get(&ctx.epoch, block.generation).is_some() {
+            continue;
+        }
+        let first = run.first_match as usize;
+        let end = (first + run.count as usize).min(ctx.matches.len());
+        scratch_spans.clear();
+        scratch_spans.extend(ctx.matches[first..end].iter().map(|sp| (sp.start, sp.end)));
+        let repls = ctx
+            .pattern
+            .compute_block_replacements(block, &scratch_spans, ctx.template);
+        ctx.cache
+            .insert(&ctx.epoch, block.generation, Arc::<[String]>::from(repls));
+    }
+    true
+}
+
+fn assemble_replace_all_items(
+    ctx: &ReplInlineCtx<'_>,
+    runs: &[BlockMatchRun],
+    cancel: &EvalCancelToken,
+) -> Option<Vec<ReplaceAllItem>> {
+    let mut items = Vec::with_capacity(ctx.matches.len());
+    let mut scratch_spans: Vec<(u32, u32)> = Vec::new();
+    for (idx, run) in runs.iter().enumerate() {
+        if idx % CANCEL_CHECK_INTERVAL == 0 && cancel.is_cancelled() {
             return None;
         }
         let block_idx = run.block_idx as usize;
@@ -1198,77 +963,26 @@ fn visit_matched_blocks(
         }
         let first = run.first_match as usize;
         let end = (first + run.count as usize).min(ctx.matches.len());
-        on_block(
-            &guard,
-            block_idx,
-            ctx.snapshot.block(block_idx),
-            &ctx.matches[first..end],
-        );
-    }
-    Some(())
-}
-
-fn compute_replacements_slice(
-    ctx: &ReplComputeCtx<'_>,
-    runs: &[BlockMatchRun],
-    is_cancelled: impl Fn() -> bool,
-) -> Option<Vec<ReplCacheEntry>> {
-    let mut new_entries = Vec::new();
-    let mut scratch_spans: Vec<(u32, u32)> = Vec::new();
-    visit_matched_blocks(
-        ctx,
-        runs,
-        is_cancelled,
-        |table, _block_idx, block, spans| {
-            let cache_valid = table.query_epoch == ctx.query_epoch
-                && table.replacement_epoch == ctx.replacement_epoch
-                && table.by_gen.contains_key(&block.generation);
-            if cache_valid {
-                return;
-            }
-            scratch_spans.clear();
-            scratch_spans.extend(spans.iter().map(|sp| (sp.start, sp.end)));
-            let repls = ctx.pattern.compute_block_replacements(
-                block,
-                &scratch_spans,
-                ctx.replacement_template,
-            );
-            new_entries.push((block.generation, Arc::<[String]>::from(repls)));
-        },
-    )?;
-    Some(new_entries)
-}
-
-fn assemble_replace_all_items(
-    ctx: &ReplComputeCtx<'_>,
-    runs: &[BlockMatchRun],
-    is_cancelled: impl Fn() -> bool,
-) -> Option<Vec<ReplaceAllItem>> {
-    let mut items = Vec::with_capacity(ctx.matches.len());
-    let mut scratch_spans: Vec<(u32, u32)> = Vec::new();
-    visit_matched_blocks(ctx, runs, is_cancelled, |table, block_idx, block, spans| {
-        let cache_valid = table.query_epoch == ctx.query_epoch
-            && table.replacement_epoch == ctx.replacement_epoch;
-        let cached = cache_valid
-            .then(|| table.by_gen.get(&block.generation))
-            .flatten()
+        let spans = &ctx.matches[first..end];
+        let block = ctx.snapshot.block(block_idx);
+        let cached = ctx
+            .cache
+            .get(&ctx.epoch, block.generation)
             .filter(|list| list.len() == spans.len());
         let computed;
-        let repls: &[String] = if let Some(hit) = cached {
+        let repls: &[String] = if let Some(ref hit) = cached {
             hit.as_ref()
         } else {
             scratch_spans.clear();
             scratch_spans.extend(spans.iter().map(|sp| (sp.start, sp.end)));
-            computed = ctx.pattern.compute_block_replacements(
-                block,
-                &scratch_spans,
-                ctx.replacement_template,
-            );
+            computed = ctx
+                .pattern
+                .compute_block_replacements(block, &scratch_spans, ctx.template);
             &computed
         };
         for (sp, repl) in spans.iter().zip(repls.iter()) {
             items.push((block_idx, block.id, sp.raw_range(), repl.clone()));
         }
-    })?;
+    }
     Some(items)
 }

@@ -2,11 +2,14 @@
 //! blocks with inner `ropey::Rope` text), inline Markdown parser, live preview projection,
 //! managed bibliography rewriter, native `.folio` JSON persistence, and Emacs engine.
 
+pub mod block_eval;
 pub mod document;
 pub mod emacs;
 pub mod markdown;
 pub mod search;
 pub mod sum_tree;
+
+pub use block_eval::{BlockEvalCache, BlockEvalJob, BlockEvalPool, EvalCancelToken};
 
 pub use document::{
     BLOCK_TEXT_ROPE_THRESHOLD, Block, BlockData, BlockText, BlockType, DocPos, DocumentBuffer,

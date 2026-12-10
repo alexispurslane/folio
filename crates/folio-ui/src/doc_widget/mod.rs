@@ -296,6 +296,13 @@ pub struct SharedRenderServices {
 }
 
 impl SharedRenderServices {
+    /// Verifies invariants of all shared shaping, spellcheck, and search caches on demand.
+    pub fn check_invariants(&self) {
+        self.block_cache.check_invariants();
+        self.spell_cache.check_invariants();
+        self.search_cache.check_invariants();
+    }
+
     /// Returns the resolved inline citation label map for `doc_id` (empty if none formatted yet).
     pub fn citation_labels_for_doc(&self, doc_id: u64) -> Arc<HashMap<String, String>> {
         self.inline_citation_labels

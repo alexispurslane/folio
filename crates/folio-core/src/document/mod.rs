@@ -29,6 +29,7 @@ pub use text_utils::{
     rope_prev_char_boundary,
 };
 
+use crate::block_eval::BlockEvalPool;
 use crate::markdown::{CitationOccurrence, extract_block_citations};
 use crate::sum_tree::{BlockRangeIter, BlockSumTree, BlockSummary};
 use ropey::Rope;
@@ -229,10 +230,8 @@ impl DocumentBuffer {
         };
 
         let total = list.len();
-        let workers = std::thread::available_parallelism()
-            .map(usize::from)
-            .unwrap_or(1)
-            .clamp(1, 32);
+        let pool = BlockEvalPool::global();
+        let workers = pool.worker_count();
 
         if total < 4_096 || workers <= 1 {
             let base_gen = alloc_block_generation_batch(total as u64);
@@ -259,15 +258,8 @@ impl DocumentBuffer {
             offset += take;
         }
 
-        let block_chunks: Vec<Vec<Arc<Block>>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = raw_chunks
-                .into_iter()
-                .map(|(id0, gen0, chunk)| scope.spawn(move || build_block_arcs(chunk, id0, gen0)))
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("block builder worker"))
-                .collect()
+        let block_chunks = pool.map_parallel(raw_chunks, |(id0, gen0, chunk)| {
+            build_block_arcs(chunk, id0, gen0)
         });
 
         Self {
@@ -329,17 +321,8 @@ impl DocumentBuffer {
             offset += len;
         }
 
-        let block_chunks: Vec<Vec<Arc<Block>>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = assigned
-                .into_iter()
-                .map(|(id0, gen0, chunk)| {
-                    scope.spawn(move || wrap_prepared_blocks(chunk, id0, gen0))
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("block wrap worker"))
-                .collect()
+        let block_chunks = BlockEvalPool::global().map_parallel(assigned, |(id0, gen0, chunk)| {
+            wrap_prepared_blocks(chunk, id0, gen0)
         });
 
         Self {

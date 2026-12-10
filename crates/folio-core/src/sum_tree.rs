@@ -243,23 +243,13 @@ impl BlockSumTree {
             }
         }
 
-        let leaf_groups: Vec<Vec<Arc<Node>>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = merged
-                .into_iter()
-                .map(|chunk| {
-                    scope.spawn(move || {
-                        chunk_balanced(chunk)
-                            .into_iter()
-                            .map(Node::leaf)
-                            .collect::<Vec<_>>()
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("sum_tree leaf builder"))
-                .collect()
-        });
+        let leaf_groups: Vec<Vec<Arc<Node>>> = crate::block_eval::BlockEvalPool::global()
+            .map_parallel(merged, |chunk| {
+                chunk_balanced(chunk)
+                    .into_iter()
+                    .map(Node::leaf)
+                    .collect::<Vec<_>>()
+            });
 
         let leaf_count: usize = leaf_groups.iter().map(Vec::len).sum();
         let mut leaves = Vec::with_capacity(leaf_count);

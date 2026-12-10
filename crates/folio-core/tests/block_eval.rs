@@ -1,0 +1,382 @@
+use folio_core::{
+    BlockEvalCache, BlockEvalJob, BlockEvalPool, DocPos, DocumentBuffer, EvalCancelToken,
+    extract_document_citations,
+};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+fn make_doc(blocks: usize) -> DocumentBuffer {
+    let mut md = String::with_capacity(blocks * 48);
+    for i in 0..blocks {
+        if i % 100 == 0 {
+            md.push_str(&format!("# Section {}\n\n", i / 100 + 1));
+        } else if i % 9 == 0 {
+            md.push_str(&format!(
+                "Paragraph {i} cites [@smith2020] and contains target token.\n\n"
+            ));
+        } else {
+            md.push_str(&format!("Plain prose paragraph number {i}.\n\n"));
+        }
+    }
+    DocumentBuffer::from_markdown(&md)
+}
+
+#[test]
+fn partition_blocks_divides_n_blocks_across_m_threads_without_gaps_or_overlaps() {
+    assert!(BlockEvalPool::partition_blocks(0, 4).is_empty());
+    assert_eq!(BlockEvalPool::partition_blocks(1, 4), vec![0..1]);
+    assert_eq!(
+        BlockEvalPool::partition_blocks(3, 8),
+        vec![0..1, 1..2, 2..3]
+    );
+
+    for total in [5usize, 17, 64, 1_003, 10_000] {
+        for workers in [1usize, 2, 3, 4, 7, 16] {
+            let parts = BlockEvalPool::partition_blocks(total, workers);
+            assert!(parts.len() <= workers);
+            let mut expected_start = 0usize;
+            for r in &parts {
+                assert!(!r.is_empty());
+                assert_eq!(r.start, expected_start);
+                expected_start = r.end;
+            }
+            assert_eq!(expected_start, total);
+        }
+    }
+}
+
+#[test]
+fn pool_map_parallel_preserves_exact_order_and_handles_nested_calls_without_deadlock() {
+    let pool = Arc::new(BlockEvalPool::new(2));
+    let inputs: Vec<usize> = (0..64).collect();
+    let pool_inner = Arc::clone(&pool);
+    let results = pool.map_parallel(inputs, move |x| {
+        if x % 8 == 0 {
+            let sub = pool_inner.map_parallel(vec![x, x + 1, x + 2], |y| y * 3);
+            sub.into_iter().sum::<usize>()
+        } else {
+            x * 10
+        }
+    });
+
+    assert_eq!(results.len(), 64);
+    for (x, &val) in results.iter().enumerate() {
+        let expected = if x % 8 == 0 {
+            x * 3 + (x + 1) * 3 + (x + 2) * 3
+        } else {
+            x * 10
+        };
+        assert_eq!(val, expected);
+    }
+}
+
+#[test]
+fn eval_all_sparse_matches_oracle_and_only_recomputes_edited_block_generation() {
+    let mut doc = make_doc(5_000);
+    let pool = BlockEvalPool::new(4);
+    let cache: Arc<BlockEvalCache<u64, Option<usize>>> = Arc::new(BlockEvalCache::new(64));
+
+    let eval_calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = Arc::clone(&eval_calls);
+    let first = pool
+        .eval_sparse(
+            &cache,
+            BlockEvalJob {
+                snapshot: doc.snapshot(),
+                epoch: 1,
+                cancel: EvalCancelToken::never(),
+            },
+            move |block| {
+                calls_ref.fetch_add(1, Ordering::Relaxed);
+                let text = block.data.editable_text();
+                text.contains("target").then_some(text.len())
+            },
+        )
+        .expect("uncancelled sweep");
+
+    assert_eq!(eval_calls.load(Ordering::Relaxed), doc.block_count());
+    assert_eq!(cache.len(), doc.block_count());
+    cache.check_invariants();
+
+    let expected: Vec<(usize, usize)> = doc
+        .iter_blocks(0..doc.block_count())
+        .enumerate()
+        .filter_map(|(idx, b)| {
+            let text = b.data.editable_text();
+            text.contains("target").then_some((idx, text.len()))
+        })
+        .collect();
+    assert_eq!(first, expected);
+
+    // Edit ONE block: next sweep in the same epoch must evaluate ONLY that 1 block.
+    eval_calls.store(0, Ordering::Relaxed);
+    let edit_idx = 2usize;
+    let end = doc.block_text_len(edit_idx);
+    doc.replace_range(
+        DocPos::new(edit_idx, end)..DocPos::new(edit_idx, end),
+        " target added",
+        DocPos::new(edit_idx, end),
+    );
+
+    let calls_ref2 = Arc::clone(&eval_calls);
+    let second = pool
+        .eval_sparse(
+            &cache,
+            BlockEvalJob {
+                snapshot: doc.snapshot(),
+                epoch: 1,
+                cancel: EvalCancelToken::never(),
+            },
+            move |block| {
+                calls_ref2.fetch_add(1, Ordering::Relaxed);
+                let text = block.data.editable_text();
+                text.contains("target").then_some(text.len())
+            },
+        )
+        .expect("uncancelled second sweep");
+
+    assert_eq!(
+        eval_calls.load(Ordering::Relaxed),
+        1,
+        "editing 1 block must bust and recompute only that 1 block generation"
+    );
+    assert_eq!(second.len(), first.len() + 1);
+    assert!(second.iter().any(|&(idx, _)| idx == edit_idx));
+    assert_eq!(cache.len(), doc.block_count() + 1);
+}
+
+#[test]
+fn global_eval_all_sparse_and_inline_range_share_lock_free_cache() {
+    let doc = make_doc(1_500);
+    let cache: Arc<BlockEvalCache<u64, Option<usize>>> = Arc::new(BlockEvalCache::new(64));
+    cache.prepare_epoch(5, doc.block_count());
+
+    // Phase 1 inline warm caches blocks 0..40 directly into the lock-free map.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let vp_hits = cache.eval_range_sparse_inline(&doc.snapshot(), 0..40, &5, |b| {
+        calls.fetch_add(1, Ordering::Relaxed);
+        b.data
+            .editable_text()
+            .contains("target")
+            .then_some(b.word_count)
+    });
+    assert_eq!(calls.load(Ordering::Relaxed), 40);
+    assert!(!vp_hits.is_empty());
+
+    // Phase 2 global pool sweep skips the 40 already-cached viewport blocks.
+    let calls_ref = Arc::clone(&calls);
+    let all = cache
+        .eval_all_sparse(doc.snapshot(), 5, EvalCancelToken::never(), move |b| {
+            calls_ref.fetch_add(1, Ordering::Relaxed);
+            b.data
+                .editable_text()
+                .contains("target")
+                .then_some(b.word_count)
+        })
+        .expect("full sweep");
+    assert_eq!(calls.load(Ordering::Relaxed), doc.block_count());
+    assert!(all.len() >= vp_hits.len());
+}
+
+#[test]
+fn epoch_change_invalidates_all_cached_generations_in_one_swap() {
+    let doc = make_doc(1_200);
+    let pool = BlockEvalPool::new(4);
+    let cache: Arc<BlockEvalCache<u64, Option<u32>>> = Arc::new(BlockEvalCache::new(64));
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c1 = Arc::clone(&calls);
+    let _ = pool
+        .eval_sparse(
+            &cache,
+            BlockEvalJob {
+                snapshot: doc.snapshot(),
+                epoch: 10,
+                cancel: EvalCancelToken::never(),
+            },
+            move |b| {
+                c1.fetch_add(1, Ordering::Relaxed);
+                Some(b.word_count as u32)
+            },
+        )
+        .expect("epoch 10");
+    assert_eq!(calls.load(Ordering::Relaxed), doc.block_count());
+
+    // Wait-free read hits epoch 10 and misses epoch 11.
+    let gen0 = doc.block(0).generation;
+    assert!(cache.get(&10, gen0).is_some());
+    assert!(cache.get(&11, gen0).is_none());
+
+    // Sweeping under epoch 11 atomically swaps the table and re-evaluates all blocks.
+    calls.store(0, Ordering::Relaxed);
+    let c2 = Arc::clone(&calls);
+    let _ = pool
+        .eval_sparse(
+            &cache,
+            BlockEvalJob {
+                snapshot: doc.snapshot(),
+                epoch: 11,
+                cancel: EvalCancelToken::never(),
+            },
+            move |b| {
+                c2.fetch_add(1, Ordering::Relaxed);
+                Some(b.word_count as u32)
+            },
+        )
+        .expect("epoch 11");
+    assert_eq!(calls.load(Ordering::Relaxed), doc.block_count());
+    assert_eq!(cache.len(), doc.block_count());
+    assert!(cache.get(&10, gen0).is_none());
+    assert!(cache.get(&11, gen0).is_some());
+}
+
+#[test]
+fn eval_all_sparse_cancels_when_sequence_advances() {
+    let doc = make_doc(4_000);
+    let pool = BlockEvalPool::new(4);
+    let cache: Arc<BlockEvalCache<u64, Option<u8>>> = Arc::new(BlockEvalCache::new(64));
+    let seq = Arc::new(AtomicU64::new(7));
+    let cancel = EvalCancelToken::when_neq(Arc::clone(&seq), 7);
+
+    let seq_trigger = Arc::clone(&seq);
+    let out = pool.eval_sparse(
+        &cache,
+        BlockEvalJob {
+            snapshot: doc.snapshot(),
+            epoch: 1,
+            cancel,
+        },
+        move |_| {
+            seq_trigger.store(8, Ordering::Release);
+            Some(1)
+        },
+    );
+    assert!(out.is_none(), "advancing sequence must cancel sweep");
+}
+
+#[test]
+fn cache_scales_capacity_above_min_without_self_clearing_mid_sweep() {
+    let doc = make_doc(2_500);
+    let pool = BlockEvalPool::new(4);
+    // Start with a tiny minimum capacity far below doc.block_count().
+    let cache: Arc<BlockEvalCache<u64, Option<u8>>> = Arc::new(BlockEvalCache::new(32));
+
+    let _ = pool
+        .eval_sparse(
+            &cache,
+            BlockEvalJob {
+                snapshot: doc.snapshot(),
+                epoch: 1,
+                cancel: EvalCancelToken::never(),
+            },
+            |_| None,
+        )
+        .expect("sweep");
+
+    assert_eq!(
+        cache.len(),
+        doc.block_count(),
+        "cache must grow to hold the entire document instead of clearing itself mid-sweep"
+    );
+    for idx in [0, 500, 1_500, doc.block_count() - 1] {
+        let g = doc.block(idx).generation;
+        assert_eq!(cache.get(&1, g), Some(None));
+    }
+}
+
+#[test]
+fn from_folio_json_parallel_preserves_citations_words_and_ids_on_large_doc() {
+    let original = make_doc(5_000);
+    let json = original.to_folio_json().expect("serialize");
+    let reloaded = DocumentBuffer::from_folio_json(&json).expect("deserialize");
+
+    reloaded.check_invariants();
+    assert_eq!(reloaded.block_count(), original.block_count());
+    assert_eq!(reloaded.total_words(), original.total_words());
+    assert_eq!(
+        extract_document_citations(&reloaded),
+        extract_document_citations(&original)
+    );
+    for idx in [0, 9, 100, 2_500, original.block_count() - 1] {
+        assert_eq!(reloaded.block(idx).id, original.block(idx).id);
+        assert_eq!(reloaded.block(idx).citations, original.block(idx).citations);
+    }
+}
+
+#[test]
+fn cache_get_or_eval_insert_clear_and_invariants_hold() {
+    let cache: BlockEvalCache<u64, u32> = BlockEvalCache::new(32);
+    assert!(cache.is_empty());
+    cache.check_invariants();
+
+    // Insert before prepare_epoch is safely ignored rather than polluting an empty epoch.
+    cache.insert(&1, 99, 7);
+    assert!(cache.is_empty());
+    assert_eq!(cache.get(&1, 99), None);
+
+    // get_or_eval initializes the epoch, computes once, and caches subsequent lookups.
+    let eval_calls = AtomicUsize::new(0);
+    let first = cache.get_or_eval(&1, 42, || {
+        eval_calls.fetch_add(1, Ordering::Relaxed);
+        123
+    });
+    let second = cache.get_or_eval(&1, 42, || {
+        eval_calls.fetch_add(1, Ordering::Relaxed);
+        999
+    });
+    assert_eq!(first, 123);
+    assert_eq!(second, 123);
+    assert_eq!(eval_calls.load(Ordering::Relaxed), 1);
+    assert!(!cache.is_empty());
+
+    // Direct insert under matching epoch stores value; stale epoch insert is ignored.
+    cache.insert(&1, 43, 456);
+    cache.insert(&2, 44, 789);
+    assert_eq!(cache.get(&1, 43), Some(456));
+    assert_eq!(cache.get(&2, 44), None);
+
+    // clear() resets epoch atomically and leaves zero entries.
+    cache.clear();
+    assert!(cache.is_empty());
+    assert_eq!(cache.get(&1, 42), None);
+    cache.check_invariants();
+}
+
+#[test]
+fn pool_handles_empty_single_item_and_single_worker_cleanly() {
+    let pool1 = BlockEvalPool::new(1);
+    assert_eq!(pool1.worker_count(), 1);
+    assert!(
+        pool1
+            .map_parallel(Vec::<usize>::new(), |x| x + 1)
+            .is_empty()
+    );
+    assert_eq!(pool1.map_parallel(vec![5], |x| x * 2), vec![10]);
+    assert_eq!(
+        pool1.map_parallel(vec![1, 2, 3], |x| x + 10),
+        vec![11, 12, 13]
+    );
+
+    let pool4 = BlockEvalPool::new(4);
+    assert_eq!(pool4.worker_count(), 4);
+    assert!(
+        pool4
+            .map_parallel(Vec::<usize>::new(), |x| x + 1)
+            .is_empty()
+    );
+    assert_eq!(pool4.map_parallel(vec![7], |x| x * 3), vec![21]);
+}
+
+#[test]
+fn cache_evicts_stale_entries_once_dead_generations_exceed_capacity() {
+    let cache: BlockEvalCache<u64, u32> = BlockEvalCache::new(64);
+    cache.prepare_epoch(1, 32);
+    // Floor max_entries is 64; insert 65 distinct generations then prepare_epoch triggers clean swap.
+    for g in 1..=65u64 {
+        cache.insert(&1, g, g as u32);
+    }
+    assert_eq!(cache.len(), 65);
+    cache.prepare_epoch(1, 32);
+    assert_eq!(cache.len(), 0);
+    cache.check_invariants();
+}
