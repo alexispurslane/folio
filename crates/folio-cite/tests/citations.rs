@@ -228,24 +228,38 @@ fn fuzzy_search_matches_title_and_url_under_5ms_across_50000_bookmarks() {
     let index = CitationSearchIndex::build(entries);
     assert_eq!(index.len(), 50_000);
 
-    // Search by title subsequence.
-    let t0 = Instant::now();
-    let title_hits = index.search("typographic style", 10);
-    let title_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    // Warm the index pages once, then measure the median of 5 queries so parallel
+    // checkPhase CPU contention or a single cold-cache miss does not cause a flake.
+    let _ = index.search("typographic style", 10);
+
+    let mut title_times = Vec::with_capacity(5);
+    let mut title_hits = Vec::new();
+    for _ in 0..5 {
+        let t0 = Instant::now();
+        title_hits = index.search("typographic style", 10);
+        title_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    title_times.sort_by(f64::total_cmp);
+    let title_ms = title_times[title_times.len() / 2];
     assert!(!title_hits.is_empty());
     assert_eq!(title_hits[0].cite_key, "bringhurst-elements");
 
-    // Search by URL fragment.
-    let t1 = Instant::now();
-    let url_hits = index.search("zortax.de", 10);
-    let url_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    let mut url_times = Vec::with_capacity(5);
+    let mut url_hits = Vec::new();
+    for _ in 0..5 {
+        let t1 = Instant::now();
+        url_hits = index.search("zortax.de", 10);
+        url_times.push(t1.elapsed().as_secs_f64() * 1000.0);
+    }
+    url_times.sort_by(f64::total_cmp);
+    let url_ms = url_times[url_times.len() / 2];
     assert!(!url_hits.is_empty());
     assert_eq!(url_hits[0].cite_key, "zortax-gpui");
 
     let budget_ms = if cfg!(debug_assertions) { 60.0 } else { 5.0 };
     assert!(
         title_ms < budget_ms && url_ms < budget_ms,
-        "fuzzy search over 50k bookmarks took title={title_ms:.2}ms url={url_ms:.2}ms (budget < {budget_ms:.1}ms)"
+        "fuzzy search over 50k bookmarks median took title={title_ms:.2}ms url={url_ms:.2}ms (budget < {budget_ms:.1}ms)"
     );
 }
 
