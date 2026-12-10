@@ -4,7 +4,7 @@
 use super::search_ops::SearchPanelMode;
 use super::widgets::truncate;
 use super::{FolioApp, Message};
-use crate::doc_map::UnifiedDocumentMapView;
+use crate::doc_map::{DocumentMapBacking, UnifiedDocumentMapView};
 use crate::kit::{self, SegmentOption};
 use crate::match_review::{MatchReviewColors, MatchReviewPanelSpec, view_match_review_panel};
 use folio_core::SearchMatch;
@@ -25,20 +25,38 @@ impl FolioApp {
             ("Invalid regular expression".to_owned(), p.spell_error)
         } else if self.search.query.is_empty() {
             ("Type a pattern to search".to_owned(), p.muted_ink)
+        } else if self.search.scanning {
+            ("Scanning…".to_owned(), p.muted_ink)
         } else {
             ("No matches".to_owned(), p.muted_ink)
         };
 
-        let bulk_action = is_replace.then(|| {
-            kit::with_id(
+        let bulk_action = if !is_replace {
+            None
+        } else if self.search.replace_all_in_flight.is_some() {
+            Some(
+                row![
+                    text("Replacing…").size(10.5).color(kit::rgba(p.muted_ink)),
+                    kit::with_id(
+                        "search-cancel-replace-all",
+                        kit::secondary_button("Cancel", Message::CancelReplaceAll, p),
+                    ),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .into(),
+            )
+        } else {
+            Some(kit::with_id(
                 "search-replace-all",
                 kit::secondary_button("Replace All", Message::ReplaceAllSearchMatches, p),
-            )
-        });
+            ))
+        };
 
         let focused_section = if is_replace && total > 0 {
-            let focus_idx = self.search.focused_idx.filter(|&i| i < total).unwrap_or(0);
-            Some(self.view_focused_search_replace_section(&self.search.matches[focus_idx]))
+            self.search
+                .focused_match()
+                .map(|m| self.view_focused_search_replace_section(m))
         } else {
             None
         };
@@ -53,6 +71,7 @@ impl FolioApp {
             header,
             total_matches: total,
             focused_match_idx: self.search.focused_idx,
+            scanning: self.search.scanning,
             empty_status_label,
             empty_status_color,
             bulk_action,
@@ -61,7 +80,7 @@ impl FolioApp {
             focused_section,
             map_hint,
             map_view: UnifiedDocumentMapView {
-                data: Arc::clone(&self.doc_map_data),
+                backing: DocumentMapBacking::Virtual(Arc::clone(&self.doc_map_source)),
                 collapsed_headings: self.active_collapsed_headings(),
                 viewport_blocks: self.active_viewport_blocks(),
                 show_highlights: true,

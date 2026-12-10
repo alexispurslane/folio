@@ -994,6 +994,17 @@ pub fn token_badge<'a, Message: 'a>(
     .into()
 }
 
+/// Formats badge counts compactly so 6- or 7-digit counts never clip inside narrow tab pills.
+pub fn format_compact_badge_count(count: usize) -> String {
+    if count < 10_000 {
+        format!("{count}")
+    } else if count < 1_000_000 {
+        format!("{}k", count / 1_000)
+    } else {
+        format!("{:.1}M", (count as f64) / 1_000_000.0)
+    }
+}
+
 /// Compact pill count badge used on Inspector tabs and the Outline header.
 pub fn count_badge<'a, Message: 'a>(
     count: usize,
@@ -1002,7 +1013,7 @@ pub fn count_badge<'a, Message: 'a>(
     border: Option<[f32; 4]>,
 ) -> Element<'a, Message> {
     container(
-        text(format!("{count}"))
+        text(format_compact_badge_count(count))
             .size(9.5)
             .wrapping(text::Wrapping::None)
             .color(fg),

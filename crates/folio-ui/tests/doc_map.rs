@@ -1,12 +1,15 @@
 use folio_core::{BlockData, DocumentBuffer};
 use folio_spell::{PersonalDictionary, SpellDictionary};
 use folio_typo::FontLibrary;
+use folio_ui::BlockMatchRun;
 use folio_ui::FolioApp;
 use folio_ui::app::{FolioBootConfig, Message};
 use folio_ui::doc_map::{
-    DocumentMapHit, DocumentMapItemVisual, build_document_map, compute_document_map_drop_target,
-    compute_document_map_layout, ellipsize_heading_for_width, focused_document_map_y,
-    hit_test_document_map, hit_test_document_map_drag_source, viewport_bracket_y_range,
+    DocumentMapHit, DocumentMapItemVisual, DocumentMapMatches, DocumentMapSource, WordPillLru,
+    build_document_map, compute_document_map_drop_target, compute_document_map_layout,
+    compute_source_layout_window, ellipsize_heading_for_width, focused_document_map_y,
+    focused_source_map_y, hit_test_document_map, hit_test_document_map_drag_source,
+    viewport_bracket_y_range, viewport_bracket_y_range_for_source,
 };
 use folio_ui::match_review::MatchAnchor;
 use std::collections::{BTreeSet, HashMap};
@@ -437,4 +440,124 @@ fn document_map_ellipsizes_long_headings_onto_one_clean_line() {
         !truncated.ends_with(" …"),
         "ellipsized heading must trim trailing whitespace before ellipsis"
     );
+}
+
+#[test]
+fn virtualized_document_map_handles_fifty_thousand_blocks_with_bounded_lru_and_log_queries() {
+    let mut blocks = Vec::with_capacity(50_000);
+    for i in 0..50_000 {
+        if i % 250 == 0 {
+            blocks.push(BlockData::heading(1, format!("Chapter {}", i / 250 + 1)));
+        } else if i % 50 == 0 {
+            blocks.push(BlockData::heading(2, format!("Section {i}")));
+        } else {
+            blocks.push(BlockData::text(format!(
+                "Paragraph {i} examining embodied perception and phenomenology."
+            )));
+        }
+    }
+    let doc = DocumentBuffer::from_blocks(blocks);
+    let spans: Vec<folio_core::SearchMatchSpan> = (0..50_000u32)
+        .step_by(100)
+        .map(|b| folio_core::SearchMatchSpan {
+            block_idx: b,
+            start: 0,
+            end: 5,
+        })
+        .collect();
+    let runs: Vec<BlockMatchRun> = spans
+        .iter()
+        .enumerate()
+        .map(|(i, s)| BlockMatchRun {
+            block_idx: s.block_idx,
+            first_match: i as u32,
+            count: 1,
+        })
+        .collect();
+
+    let t0 = std::time::Instant::now();
+    let source = DocumentMapSource {
+        snapshot: doc.snapshot(),
+        matches: Arc::new(DocumentMapMatches::from_search(
+            Arc::new(spans),
+            Arc::new(runs),
+            1,
+        )),
+        image_aspects: Arc::new(HashMap::new()),
+        doc_id: 1,
+        doc_version: doc.version(),
+    };
+    assert!(source.is_virtual_regime());
+
+    let mut lru = WordPillLru::new();
+    let collapsed = BTreeSet::new();
+    let top_win = compute_source_layout_window(&source, &collapsed, 296.0, 0.0..600.0, &mut lru);
+    let mid_y = top_win.total_height * 0.5;
+    let mid_win =
+        compute_source_layout_window(&source, &collapsed, 296.0, mid_y..(mid_y + 600.0), &mut lru);
+    let bot_y = (top_win.total_height - 600.0).max(0.0);
+    let bot_win = compute_source_layout_window(
+        &source,
+        &collapsed,
+        296.0,
+        bot_y..top_win.total_height,
+        &mut lru,
+    );
+    let elapsed_ms = t0.elapsed().as_millis();
+
+    assert!(
+        elapsed_ms < 250,
+        "O(log B) virtualized Document Map open + 3 windows took {elapsed_ms} ms"
+    );
+    assert!(top_win.items.len() <= 256 && !top_win.items.is_empty());
+    assert!(mid_win.items.len() <= 256 && !mid_win.items.is_empty());
+    assert!(bot_win.items.len() <= 256 && !bot_win.items.is_empty());
+    assert!(
+        lru.len() <= 256,
+        "WordPillLru must stay bounded <= 256 entries, got {}",
+        lru.len()
+    );
+    for win in [&top_win, &mid_win, &bot_win] {
+        for pair in win.items.windows(2) {
+            assert!(
+                pair[1].y_top >= pair[0].y_bot,
+                "virtual window items must never overlap"
+            );
+        }
+    }
+    assert!(top_win.items[0].block_idx == 0);
+    assert!(mid_win.items[0].block_idx > 10_000 && mid_win.items[0].block_idx < 40_000);
+    assert!(
+        bot_win.items.last().expect("bot last").block_idx >= 49_950,
+        "scrolling to bottom of virtual map must reach the final chapter, got block {}",
+        bot_win.items.last().expect("bot last").block_idx
+    );
+
+    // Collapsing Chapter 1 (block 0..250) hides its 249 children and reports its 2 hidden matches.
+    let mut col = BTreeSet::new();
+    col.insert(doc.block(0).id);
+    let col_win = compute_source_layout_window(&source, &col, 296.0, 0.0..600.0, &mut lru);
+    assert_eq!(col_win.items[0].block_idx, 0);
+    assert_eq!(col_win.items[0].covered_block_end, 250);
+    assert_eq!(col_win.items[1].block_idx, 250);
+    if let DocumentMapItemVisual::Heading {
+        collapsed: true,
+        collapsed_match_count,
+        ..
+    } = col_win.items[0].visual
+    {
+        // Matches inside 1..250 are at blocks 100 and 200 -> 2 hidden matches.
+        assert_eq!(collapsed_match_count, 2);
+    } else {
+        panic!("expected collapsed Chapter 1 heading");
+    }
+
+    // O(log B) focused match Y and viewport bracket queries are strictly monotonic.
+    let y_early = focused_source_map_y(&source, &collapsed, 5, 296.0).expect("early match y");
+    let y_late = focused_source_map_y(&source, &collapsed, 450, 296.0).expect("late match y");
+    assert!(y_late > y_early);
+    let (vp_min, vp_max, total_h) =
+        viewport_bracket_y_range_for_source(&source, &collapsed, &(25_000..25_020), 296.0)
+            .expect("viewport bracket");
+    assert!(vp_min > 0.0 && vp_max > vp_min && vp_max <= total_h);
 }

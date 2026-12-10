@@ -20,12 +20,13 @@ mod workspace_view;
 pub use search_ops::{SearchPanelMode, SearchPanelState};
 pub use widgets::map_global_keyboard_event;
 
-use crate::doc_map::DocumentMapData;
+use crate::doc_map::{DocumentMapSource, VIRTUAL_WINDOW_BLOCK_THRESHOLD};
 use crate::doc_widget::{DocumentSignal, LiveTabModel, SharedRenderServices};
 use crate::font_preview::{FontPreviewKey, FontPreviewViewport, render_font_preview_rgba};
 use crate::render_list::{
     FocusDimmingMode, SearchHighlightOverlay, UiBlockCache, VisibleBlockRect, VisibleCitationRect,
 };
+use crate::search_worker::{SearchWorker, SharedSearchCache};
 use crate::settings::{
     AppSettings, DocumentCitationSettings, MAX_RECENT_FILES, OpenTypeSettings, PanelSettings,
     SETTINGS_SCHEMA_VERSION, default_settings_path,
@@ -699,6 +700,7 @@ pub enum Message {
     FocusSearchMatchAt(usize),
     ReplaceFocusedSearchMatch,
     ReplaceAllSearchMatches,
+    CancelReplaceAll,
     IgnoreFocusedSearchMatch,
     ClearIgnoredSearchMatches,
 
@@ -748,8 +750,10 @@ pub struct FolioApp {
     pub(super) personal_dict: PersonalDictionary,
     pub(super) session_ignore_words: HashSet<String>,
     pub(super) last_spell_revision: u64,
-    pub(super) doc_map_data: Arc<DocumentMapData>,
+    pub(super) last_search_revision: u64,
+    pub(super) doc_map_source: Arc<DocumentMapSource>,
     pub(super) doc_map_key: Option<(DocId, u64, LeftDrawer)>,
+    pub(super) doc_map_match_revision: u64,
     pub(super) last_doc_map_viewport_height: Option<f32>,
     pub(super) focused_spell_issue_idx: Option<usize>,
     pub(super) focused_spell_issue: Option<(usize, std::ops::Range<usize>)>,
@@ -797,6 +801,8 @@ fn build_render_services(
     let block_cache = Arc::new(UiBlockCache::new());
     let spell_cache = Arc::new(SharedSpellCache::new());
     let spell_worker = SpellWorker::spawn(Arc::clone(&spell_dict), Arc::clone(&spell_cache));
+    let search_cache = Arc::new(SharedSearchCache::new());
+    let search_worker = SearchWorker::spawn(Arc::clone(&search_cache));
     let initial_personal = Arc::new(personal_dict.words().clone());
     let services = Arc::new(SharedRenderServices {
         layout: Mutex::new(layout_engine),
@@ -817,6 +823,8 @@ fn build_render_services(
         spell_ignore: ArcSwap::from_pointee(HashSet::new()),
         spell_cited_authors: ArcSwap::from_pointee(HashSet::new()),
         ghost_min_chars: AtomicU8::new(ghost_min_chars),
+        search_cache,
+        search_worker,
         search_highlights: ArcSwap::from_pointee(SearchHighlightOverlay::default()),
     });
     let height_worker =
@@ -940,7 +948,11 @@ fn build_initial_document(
         .tab_id;
     let first_words = first_buf.total_words();
     let first_paragraphs = first_buf.non_empty_block_count();
-    let first_headings = extract_headings(&first_buf);
+    let first_headings = if first_buf.block_count() <= VIRTUAL_WINDOW_BLOCK_THRESHOLD {
+        extract_headings(&first_buf)
+    } else {
+        Vec::new()
+    };
     let first_version = first_buf.version();
     let first_cites = extract_document_citations(&first_buf);
     let first_arc = Arc::new(Mutex::new(first_buf));
@@ -1164,8 +1176,10 @@ impl FolioApp {
             personal_dict,
             session_ignore_words: HashSet::new(),
             last_spell_revision: 0,
-            doc_map_data: Arc::new(DocumentMapData::default()),
+            last_search_revision: 0,
+            doc_map_source: Arc::new(DocumentMapSource::empty()),
             doc_map_key: None,
+            doc_map_match_revision: 0,
             last_doc_map_viewport_height: None,
             focused_spell_issue_idx: None,
             focused_spell_issue: None,
@@ -1249,7 +1263,11 @@ impl FolioApp {
         {
             let ver = buf.version();
             if ver != open.outline_version || open.headings.is_empty() {
-                open.headings = extract_headings(&buf);
+                if buf.block_count() <= VIRTUAL_WINDOW_BLOCK_THRESHOLD {
+                    open.headings = extract_headings(&buf);
+                } else {
+                    open.headings.clear();
+                }
                 open.outline_version = ver;
             }
             expected_key = Some((doc_id, ver, self.chrome.left_drawer_tab));
@@ -1416,9 +1434,22 @@ impl FolioApp {
     fn subscription(&self) -> Subscription<Message> {
         let mut subs = Vec::new();
 
-        // Only poll for background height convergence, spellcheck, or favicon batches while work
-        // is actually in flight so idle reading and steady-state scrolling consume zero wakeups.
-        if self.height_worker.has_pending_work()
+        // Poll rapidly (30 ms) while async search or Replace All is streaming, 75 ms for
+        // height/spell/favicon background work, and zero wakeups when completely idle.
+        let search_busy = self.services.search_worker.has_pending_work()
+            || self.last_search_revision != self.services.search_cache.revision()
+            || self.search.replace_all_in_flight.is_some();
+        let stale_images = self
+            .active_tab_model()
+            .and_then(|arc| {
+                arc.try_lock()
+                    .ok()
+                    .map(|t| t.images_layout_epoch != self.last_images_epoch)
+            })
+            .unwrap_or(false);
+        if search_busy || stale_images {
+            subs.push(time::every(Duration::from_millis(30)).map(|_| Message::ConvergenceTick));
+        } else if self.height_worker.has_pending_work()
             || self.services.spell_worker.has_pending_work()
             || self.last_spell_revision != self.services.spell_cache.revision()
             || self.has_pending_bg_favicons.load(Ordering::Acquire)

@@ -45,7 +45,8 @@ pub fn map_global_keyboard_event(
             if is_escape {
                 return Some(Message::DismissOverlay);
             }
-            if let Some(msg) = map_global_function_key(&key, modifiers) {
+            if let Some(msg) = map_global_function_key(&key, &modified_key, physical_key, modifiers)
+            {
                 return Some(msg);
             }
             if status == event::Status::Captured {
@@ -57,19 +58,38 @@ pub fn map_global_keyboard_event(
     }
 }
 
-fn map_global_function_key(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> Option<Message> {
+fn map_global_function_key(
+    key: &keyboard::Key,
+    modified_key: &keyboard::Key,
+    physical_key: keyboard::key::Physical,
+    modifiers: keyboard::Modifiers,
+) -> Option<Message> {
     if modifiers.control() || modifiers.alt() || modifiers.logo() {
         return None;
     }
-    match key {
-        keyboard::Key::Named(keyboard::key::Named::F3) => Some(Message::StepSearchMatch {
+    let is_f3 = matches!(key, keyboard::Key::Named(keyboard::key::Named::F3))
+        || matches!(modified_key, keyboard::Key::Named(keyboard::key::Named::F3))
+        || matches!(
+            physical_key,
+            keyboard::key::Physical::Code(keyboard::key::Code::F3)
+        );
+    if is_f3 {
+        return Some(Message::StepSearchMatch {
             forward: !modifiers.shift(),
-        }),
-        keyboard::Key::Named(keyboard::key::Named::F7) => Some(Message::StepSpellingIssue {
-            forward: !modifiers.shift(),
-        }),
-        _ => None,
+        });
     }
+    let is_f7 = matches!(key, keyboard::Key::Named(keyboard::key::Named::F7))
+        || matches!(modified_key, keyboard::Key::Named(keyboard::key::Named::F7))
+        || matches!(
+            physical_key,
+            keyboard::key::Physical::Code(keyboard::key::Code::F7)
+        );
+    if is_f7 {
+        return Some(Message::StepSpellingIssue {
+            forward: !modifiers.shift(),
+        });
+    }
+    None
 }
 
 fn map_unhandled_global_shortcut(

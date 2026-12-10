@@ -257,6 +257,10 @@ where
     if matches!(block.data, BlockData::Divider) {
         return 28.0;
     }
+    if let BlockData::Table { rows, .. } = &block.data {
+        let row_h = (job.config.font_size_px * 1.9).max(30.0);
+        return row_h + 2.0 + (rows.len() as f32) * row_h + 16.0;
+    }
     let proj = project_block_data(&block.data, None, |_| None);
     engine.layout_projection(&proj, &job.config).total_height
 }

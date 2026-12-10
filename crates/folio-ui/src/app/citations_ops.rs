@@ -6,7 +6,7 @@ use super::{
     AutocompleteState, BOOKMARKS_PAGE_SIZE, ContextSpellHit, FolioApp, LeftDrawer,
     ManualAutocompleteEntry, Message, OpenDocument, RightDrawer,
 };
-use crate::doc_map::focused_document_map_y;
+use crate::doc_map::focused_source_map_y;
 use crate::kit::rgba;
 use crate::workspace::{DocId, PaneId};
 use arc_swap::ArcSwap;
@@ -806,7 +806,7 @@ impl FolioApp {
 
         if self.is_left_drawer_open(LeftDrawer::Spelling) {
             let collapsed = self.active_collapsed_headings();
-            if let Some(pill_y) = focused_document_map_y(&self.doc_map_data, &collapsed, idx, 296.0)
+            if let Some(pill_y) = focused_source_map_y(&self.doc_map_source, &collapsed, idx, 296.0)
             {
                 return operation::scroll_to(
                     Id::new("spelling-minimap-scroll"),

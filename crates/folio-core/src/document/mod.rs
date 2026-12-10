@@ -98,6 +98,42 @@ macro_rules! delegate_sum_tree_queries {
         pub fn bibliography_entry_indices(&self) -> Vec<usize> {
             self.tree.bibliography_entry_indices()
         }
+
+        /// O(1) count of heading blocks across the entire document.
+        pub fn heading_count(&self) -> usize {
+            self.tree.heading_count()
+        }
+
+        /// O(log B) exclusive upper block index of the section owned by heading `heading_idx`.
+        pub fn section_end_index(&self, heading_idx: usize, level: u8) -> usize {
+            self.tree.section_end_index(heading_idx, level)
+        }
+
+        /// O(log B) nearest heading strictly before `block_idx`, returning `(idx, level)`.
+        pub fn prev_heading_before(&self, block_idx: usize) -> Option<(usize, u8)> {
+            self.tree.prev_heading_before(block_idx)
+        }
+
+        /// O(H log B) `(block_idx, block_id, level)` list for every heading via SumTree pruning.
+        pub fn collect_heading_locs(&self) -> Vec<(usize, u64, u8)> {
+            self.tree.collect_heading_locs()
+        }
+
+        pub fn total_height(&self) -> f64 {
+            self.tree.total_height()
+        }
+
+        pub fn block_y_offset(&self, block_idx: usize) -> f64 {
+            self.tree.y_offset_of(block_idx)
+        }
+
+        pub fn visible_blocks(&self, scroll_y: f64, viewport_height: f64) -> Range<usize> {
+            self.tree.visible_block_range(scroll_y, viewport_height)
+        }
+
+        pub fn block_at_y(&self, y: f64) -> usize {
+            self.tree.block_at_y(y)
+        }
     };
 }
 
@@ -227,22 +263,6 @@ impl DocumentBuffer {
 
     pub fn non_empty_block_count(&self) -> usize {
         self.tree.non_empty_blocks()
-    }
-
-    pub fn total_height(&self) -> f64 {
-        self.tree.total_height()
-    }
-
-    pub fn block_y_offset(&self, block_idx: usize) -> f64 {
-        self.tree.y_offset_of(block_idx)
-    }
-
-    pub fn visible_blocks(&self, scroll_y: f64, viewport_height: f64) -> Range<usize> {
-        self.tree.visible_block_range(scroll_y, viewport_height)
-    }
-
-    pub fn block_at_y(&self, y: f64) -> usize {
-        self.tree.block_at_y(y)
     }
 
     /// Splices derived blocks (such as reconciled bibliography entries) without recording an undo

@@ -5,8 +5,14 @@
 //! tables, images, dividers, and bibliography entries), collapsible heading subtrees,
 //! a live viewport reading bracket, and optional Search/Spelling match highlights.
 
+mod virtual_map;
 mod widget;
 
+pub use virtual_map::{
+    DocumentMapBacking, DocumentMapMatches, DocumentMapSource, VIRTUAL_WINDOW_BLOCK_THRESHOLD,
+    WordPillLru, compute_source_layout_window, focused_source_map_y,
+    viewport_bracket_y_range_for_source,
+};
 pub use widget::{UnifiedDocumentMap, UnifiedDocumentMapHandlers, UnifiedDocumentMapView};
 
 use crate::match_review::{MatchAnchor, MatchMinimapWord};
@@ -14,8 +20,8 @@ use folio_core::{BlockData, DocumentBuffer};
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 
-const PAD_X: f32 = 10.0;
-const PAD_Y: f32 = 10.0;
+pub(super) const PAD_X: f32 = 10.0;
+pub(super) const PAD_Y: f32 = 10.0;
 const CHEVRON_W: f32 = 13.0;
 const PILL_H: f32 = 3.5;
 const PILL_LINE_STEP: f32 = 6.5;
@@ -217,7 +223,7 @@ pub(crate) fn tokenize_words_for_block(
     words
 }
 
-fn classify_block_kind(
+pub(super) fn classify_block_kind(
     data: &BlockData,
     image_aspects: &HashMap<String, u16>,
 ) -> DocumentMapBlockKind {
@@ -331,7 +337,7 @@ fn heading_indent_px(level: u8) -> f32 {
     f32::from(level.saturating_sub(1).min(3)) * 8.0
 }
 
-fn section_child_x(current_section_level: u8) -> f32 {
+pub(super) fn section_child_x(current_section_level: u8) -> f32 {
     if current_section_level == 0 {
         PAD_X
     } else {
@@ -406,6 +412,232 @@ fn layout_word_pills(
     y + PILL_H
 }
 
+pub(super) struct HeadingItemSpec<'a> {
+    pub block_idx: usize,
+    pub block_id: u64,
+    pub level: u8,
+    pub title: &'a str,
+    pub end_idx: usize,
+    pub is_collapsed: bool,
+    pub collapsed_matches: (usize, Option<usize>, Range<usize>),
+    pub block_matches: Vec<usize>,
+    pub has_prev_item: bool,
+    pub y: f32,
+    pub pill_pos: usize,
+}
+
+pub(super) fn build_heading_item(spec: HeadingItemSpec<'_>) -> (DocumentMapItem, f32) {
+    let mut y = spec.y;
+    if spec.has_prev_item {
+        y += if spec.level <= 2 { 5.0 } else { 3.0 };
+    }
+    let has_children = spec.end_idx > spec.block_idx + 1;
+    let is_collapsed = has_children && spec.is_collapsed;
+    let (collapsed_match_count, collapsed_first_match, collapsed_match_range) = if is_collapsed {
+        spec.collapsed_matches
+    } else {
+        (0, None, 0..0)
+    };
+
+    let chevron_x = PAD_X + heading_indent_px(spec.level);
+    let text_x = chevron_x + CHEVRON_W;
+    let row_h = match spec.level {
+        1 => 20.0,
+        2 => 18.0,
+        _ => 16.0,
+    };
+    let y_top = y;
+    let y_bot = y_top + row_h;
+
+    let item = DocumentMapItem {
+        block_idx: spec.block_idx,
+        block_id: spec.block_id,
+        covered_block_end: if is_collapsed {
+            spec.end_idx
+        } else {
+            spec.block_idx + 1
+        },
+        subtree_block_end: spec.end_idx,
+        y_top,
+        y_bot,
+        pill_start: spec.pill_pos,
+        pill_end: spec.pill_pos,
+        first_match: spec.block_matches.first().copied(),
+        has_match_indices: spec.block_matches,
+        visual: DocumentMapItemVisual::Heading {
+            level: spec.level,
+            title: spec.title.to_owned(),
+            has_children,
+            collapsed: is_collapsed,
+            chevron_x,
+            text_x,
+            collapsed_match_count,
+            collapsed_first_match,
+            collapsed_match_range,
+        },
+    };
+    (item, y_bot + 3.5)
+}
+
+pub(super) struct BodyItemSpec<'a> {
+    pub block_idx: usize,
+    pub block_id: u64,
+    pub kind: &'a DocumentMapBlockKind,
+    pub words: &'a [MatchMinimapWord],
+    pub block_matches: Vec<usize>,
+    pub block_x: f32,
+    pub max_x: f32,
+    pub y_top: f32,
+}
+
+pub(super) fn build_body_item(
+    spec: BodyItemSpec<'_>,
+    pills: &mut Vec<DocumentMapPill>,
+) -> Option<(DocumentMapItem, f32)> {
+    let avail_w = (spec.max_x - spec.block_x).max(40.0);
+    let y_top = spec.y_top;
+    let pill_start = pills.len();
+
+    let (y_bot, visual) = match spec.kind {
+        DocumentMapBlockKind::Paragraph => {
+            let bot = layout_word_pills(
+                spec.words,
+                PillWrapSpec {
+                    start_x: spec.block_x,
+                    wrap_x: spec.block_x,
+                    max_x: spec.max_x,
+                },
+                y_top,
+                pills,
+            );
+            (bot, DocumentMapItemVisual::Paragraph)
+        }
+        DocumentMapBlockKind::Quote => {
+            let bar_x = spec.block_x + 2.0;
+            let pills_x = bar_x + 6.0;
+            let bot = layout_word_pills(
+                spec.words,
+                PillWrapSpec {
+                    start_x: pills_x,
+                    wrap_x: pills_x,
+                    max_x: spec.max_x,
+                },
+                y_top,
+                pills,
+            );
+            (bot, DocumentMapItemVisual::Quote { bar_x })
+        }
+        DocumentMapBlockKind::BulletItem => {
+            let marker_x = spec.block_x + 1.0;
+            let pills_x = spec.block_x + 8.0;
+            let bot = layout_word_pills(
+                spec.words,
+                PillWrapSpec {
+                    start_x: pills_x,
+                    wrap_x: pills_x,
+                    max_x: spec.max_x,
+                },
+                y_top,
+                pills,
+            );
+            (bot, DocumentMapItemVisual::BulletItem { marker_x })
+        }
+        DocumentMapBlockKind::NumberedItem => {
+            let marker_x = spec.block_x;
+            let pills_x = spec.block_x + 8.5;
+            let bot = layout_word_pills(
+                spec.words,
+                PillWrapSpec {
+                    start_x: pills_x,
+                    wrap_x: pills_x,
+                    max_x: spec.max_x,
+                },
+                y_top,
+                pills,
+            );
+            (bot, DocumentMapItemVisual::NumberedItem { marker_x })
+        }
+        DocumentMapBlockKind::BibliographyEntry => {
+            let bot = layout_word_pills(
+                spec.words,
+                PillWrapSpec {
+                    start_x: spec.block_x,
+                    wrap_x: spec.block_x + 7.0,
+                    max_x: spec.max_x,
+                },
+                y_top,
+                pills,
+            );
+            (bot, DocumentMapItemVisual::BibliographyEntry)
+        }
+        DocumentMapBlockKind::Code { line_count } => {
+            let vis_lines = (*line_count).clamp(2, 5);
+            let h = 8.0 + f32::from(vis_lines) * 4.5;
+            (
+                y_top + h,
+                DocumentMapItemVisual::Code {
+                    x: spec.block_x,
+                    width: avail_w,
+                    line_count: *line_count,
+                },
+            )
+        }
+        DocumentMapBlockKind::Latex => (
+            y_top + 16.0,
+            DocumentMapItemVisual::Latex {
+                x: spec.block_x,
+                width: avail_w,
+            },
+        ),
+        DocumentMapBlockKind::Table { rows, cols } => {
+            let vis_rows = (*rows).clamp(1, 4);
+            let h = 2.0 + f32::from(vis_rows + 1) * 5.5;
+            (
+                y_top + h,
+                DocumentMapItemVisual::Table {
+                    x: spec.block_x,
+                    width: avail_w,
+                    rows: *rows,
+                    cols: *cols,
+                },
+            )
+        }
+        DocumentMapBlockKind::Image { aspect_x100 } => {
+            let w = (avail_w * 0.68).clamp(48.0, 140.0);
+            let h = (w * 100.0 / f32::from(*aspect_x100)).clamp(18.0, 38.0);
+            (
+                y_top + h,
+                DocumentMapItemVisual::Image {
+                    x: spec.block_x,
+                    width: w,
+                    height: h,
+                },
+            )
+        }
+        DocumentMapBlockKind::Divider => {
+            let w = (avail_w * 0.45).max(32.0);
+            let x = spec.block_x + (avail_w - w) * 0.5;
+            (y_top + 9.0, DocumentMapItemVisual::Divider { x, width: w })
+        }
+        DocumentMapBlockKind::Heading { .. } => return None,
+    };
+
+    let item = DocumentMapItem {
+        block_idx: spec.block_idx,
+        block_id: spec.block_id,
+        covered_block_end: spec.block_idx + 1,
+        subtree_block_end: spec.block_idx + 1,
+        y_top,
+        y_bot,
+        pill_start,
+        pill_end: pills.len(),
+        first_match: spec.block_matches.first().copied(),
+        has_match_indices: spec.block_matches,
+        visual,
+    };
+    Some((item, y_bot + BLOCK_GAP))
+}
+
 struct LayoutCursor<'a> {
     max_x: f32,
     y: f32,
@@ -417,206 +649,49 @@ struct LayoutCursor<'a> {
 
 impl<'a> LayoutCursor<'a> {
     fn layout_heading(&mut self, idx: usize, level: u8, title: &str) -> usize {
-        if !self.items.is_empty() {
-            self.y += if level <= 2 { 5.0 } else { 3.0 };
-        }
         let end_idx = section_end_index(self.blocks, idx, level);
-        let has_children = end_idx > idx + 1;
-        let is_collapsed = has_children && self.collapsed.contains(&self.blocks[idx].block_id);
-        let (collapsed_match_count, collapsed_first_match, collapsed_match_range) = if is_collapsed
-        {
+        let blk = &self.blocks[idx];
+        let is_collapsed = end_idx > idx + 1 && self.collapsed.contains(&blk.block_id);
+        let collapsed_matches = if is_collapsed {
             summarize_collapsed_matches(self.blocks, idx + 1, end_idx)
         } else {
             (0, None, 0..0)
         };
-
-        let chevron_x = PAD_X + heading_indent_px(level);
-        let text_x = chevron_x + CHEVRON_W;
-        let row_h = match level {
-            1 => 20.0,
-            2 => 18.0,
-            _ => 16.0,
-        };
-        let y_top = self.y;
-        let y_bot = y_top + row_h;
-        let blk = &self.blocks[idx];
-        let pill_pos = self.pills.len();
-
-        self.items.push(DocumentMapItem {
+        let (item, next_y) = build_heading_item(HeadingItemSpec {
             block_idx: blk.block_idx,
             block_id: blk.block_id,
-            covered_block_end: if is_collapsed {
-                end_idx
-            } else {
-                blk.block_idx + 1
-            },
-            subtree_block_end: end_idx,
-            y_top,
-            y_bot,
-            pill_start: pill_pos,
-            pill_end: pill_pos,
-            first_match: blk.block_matches.first().copied(),
-            has_match_indices: blk.block_matches.clone(),
-            visual: DocumentMapItemVisual::Heading {
-                level,
-                title: title.to_owned(),
-                has_children,
-                collapsed: is_collapsed,
-                chevron_x,
-                text_x,
-                collapsed_match_count,
-                collapsed_first_match,
-                collapsed_match_range,
-            },
+            level,
+            title,
+            end_idx,
+            is_collapsed,
+            collapsed_matches,
+            block_matches: blk.block_matches.clone(),
+            has_prev_item: !self.items.is_empty(),
+            y: self.y,
+            pill_pos: self.pills.len(),
         });
-        self.y = y_bot + 3.5;
-
+        self.items.push(item);
+        self.y = next_y;
         if is_collapsed { end_idx } else { idx + 1 }
     }
 
     fn layout_body_block(&mut self, blk: &DocumentMapBlock, block_x: f32) {
-        let avail_w = (self.max_x - block_x).max(40.0);
-        let y_top = self.y;
-        let pill_start = self.pills.len();
-
-        let (y_bot, visual) = match &blk.kind {
-            DocumentMapBlockKind::Paragraph => {
-                let bot = layout_word_pills(
-                    &blk.words,
-                    PillWrapSpec {
-                        start_x: block_x,
-                        wrap_x: block_x,
-                        max_x: self.max_x,
-                    },
-                    y_top,
-                    &mut self.pills,
-                );
-                (bot, DocumentMapItemVisual::Paragraph)
-            }
-            DocumentMapBlockKind::Quote => {
-                let bar_x = block_x + 2.0;
-                let pills_x = bar_x + 6.0;
-                let bot = layout_word_pills(
-                    &blk.words,
-                    PillWrapSpec {
-                        start_x: pills_x,
-                        wrap_x: pills_x,
-                        max_x: self.max_x,
-                    },
-                    y_top,
-                    &mut self.pills,
-                );
-                (bot, DocumentMapItemVisual::Quote { bar_x })
-            }
-            DocumentMapBlockKind::BulletItem => {
-                let marker_x = block_x + 1.0;
-                let pills_x = block_x + 8.0;
-                let bot = layout_word_pills(
-                    &blk.words,
-                    PillWrapSpec {
-                        start_x: pills_x,
-                        wrap_x: pills_x,
-                        max_x: self.max_x,
-                    },
-                    y_top,
-                    &mut self.pills,
-                );
-                (bot, DocumentMapItemVisual::BulletItem { marker_x })
-            }
-            DocumentMapBlockKind::NumberedItem => {
-                let marker_x = block_x;
-                let pills_x = block_x + 8.5;
-                let bot = layout_word_pills(
-                    &blk.words,
-                    PillWrapSpec {
-                        start_x: pills_x,
-                        wrap_x: pills_x,
-                        max_x: self.max_x,
-                    },
-                    y_top,
-                    &mut self.pills,
-                );
-                (bot, DocumentMapItemVisual::NumberedItem { marker_x })
-            }
-            DocumentMapBlockKind::BibliographyEntry => {
-                let bot = layout_word_pills(
-                    &blk.words,
-                    PillWrapSpec {
-                        start_x: block_x,
-                        wrap_x: block_x + 7.0,
-                        max_x: self.max_x,
-                    },
-                    y_top,
-                    &mut self.pills,
-                );
-                (bot, DocumentMapItemVisual::BibliographyEntry)
-            }
-            DocumentMapBlockKind::Code { line_count } => {
-                let vis_lines = (*line_count).clamp(2, 5);
-                let h = 8.0 + f32::from(vis_lines) * 4.5;
-                (
-                    y_top + h,
-                    DocumentMapItemVisual::Code {
-                        x: block_x,
-                        width: avail_w,
-                        line_count: *line_count,
-                    },
-                )
-            }
-            DocumentMapBlockKind::Latex => (
-                y_top + 16.0,
-                DocumentMapItemVisual::Latex {
-                    x: block_x,
-                    width: avail_w,
-                },
-            ),
-            DocumentMapBlockKind::Table { rows, cols } => {
-                let vis_rows = (*rows).clamp(1, 4);
-                let h = 2.0 + f32::from(vis_rows + 1) * 5.5;
-                (
-                    y_top + h,
-                    DocumentMapItemVisual::Table {
-                        x: block_x,
-                        width: avail_w,
-                        rows: *rows,
-                        cols: *cols,
-                    },
-                )
-            }
-            DocumentMapBlockKind::Image { aspect_x100 } => {
-                let w = (avail_w * 0.68).clamp(48.0, 140.0);
-                let h = (w * 100.0 / f32::from(*aspect_x100)).clamp(18.0, 38.0);
-                (
-                    y_top + h,
-                    DocumentMapItemVisual::Image {
-                        x: block_x,
-                        width: w,
-                        height: h,
-                    },
-                )
-            }
-            DocumentMapBlockKind::Divider => {
-                let w = (avail_w * 0.45).max(32.0);
-                let x = block_x + (avail_w - w) * 0.5;
-                (y_top + 9.0, DocumentMapItemVisual::Divider { x, width: w })
-            }
-            DocumentMapBlockKind::Heading { .. } => return,
-        };
-
-        self.items.push(DocumentMapItem {
-            block_idx: blk.block_idx,
-            block_id: blk.block_id,
-            covered_block_end: blk.block_idx + 1,
-            subtree_block_end: blk.block_idx + 1,
-            y_top,
-            y_bot,
-            pill_start,
-            pill_end: self.pills.len(),
-            first_match: blk.block_matches.first().copied(),
-            has_match_indices: blk.block_matches.clone(),
-            visual,
-        });
-        self.y = y_bot + BLOCK_GAP;
+        if let Some((item, next_y)) = build_body_item(
+            BodyItemSpec {
+                block_idx: blk.block_idx,
+                block_id: blk.block_id,
+                kind: &blk.kind,
+                words: &blk.words,
+                block_matches: blk.block_matches.clone(),
+                block_x,
+                max_x: self.max_x,
+                y_top: self.y,
+            },
+            &mut self.pills,
+        ) {
+            self.items.push(item);
+            self.y = next_y;
+        }
     }
 }
 
@@ -861,15 +936,10 @@ pub fn viewport_bracket_y_range(
     (min_y.is_finite() && max_y.is_finite()).then_some((min_y, max_y))
 }
 
-/// Computes the Y coordinate of `focused_match_idx` inside the document map (falling back
-/// to a collapsed ancestor heading when the match lives inside a folded section).
-pub fn focused_document_map_y(
-    data: &DocumentMapData,
-    collapsed_headings: &BTreeSet<u64>,
+pub(super) fn find_focused_match_y_in_layout(
+    layout: &DocumentMapLayout,
     focused_match_idx: usize,
-    width: f32,
 ) -> Option<f32> {
-    let layout = compute_document_map_layout(data, collapsed_headings, width);
     if let Some(pill) = layout
         .pills
         .iter()
@@ -892,4 +962,16 @@ pub fn focused_document_map_y(
         }
     }
     None
+}
+
+/// Computes the Y coordinate of `focused_match_idx` inside the document map (falling back
+/// to a collapsed ancestor heading when the match lives inside a folded section).
+pub fn focused_document_map_y(
+    data: &DocumentMapData,
+    collapsed_headings: &BTreeSet<u64>,
+    focused_match_idx: usize,
+    width: f32,
+) -> Option<f32> {
+    let layout = compute_document_map_layout(data, collapsed_headings, width);
+    find_focused_match_y_in_layout(&layout, focused_match_idx)
 }

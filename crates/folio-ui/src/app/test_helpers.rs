@@ -194,16 +194,20 @@ impl FolioApp {
         }
     }
 
-    /// Deterministically waits for the active spellcheck pass to finish (zero real sleeps)
-    /// and pumps `ConvergenceTick`.
+    /// Deterministically waits for active spellcheck and search passes to finish
+    /// (including any async `Replace All` follow-up scan) and pumps `ConvergenceTick`.
     pub fn flush_background_workers_sync(&mut self) {
-        for _ in 0..50_000 {
-            if !self.services.spell_worker.has_pending_work() {
-                break;
+        for _ in 0..2 {
+            for _ in 0..100_000 {
+                let busy = self.services.spell_worker.has_pending_work()
+                    || self.services.search_worker.has_pending_work();
+                if !busy {
+                    break;
+                }
+                thread::yield_now();
             }
-            thread::yield_now();
+            let _ = self.update(Message::ConvergenceTick);
         }
-        let _ = self.update(Message::ConvergenceTick);
     }
 
     fn pane_frame_params(
@@ -243,7 +247,7 @@ impl FolioApp {
             },
             search_highlights: {
                 let ov = self.services.search_highlights.load_full();
-                (ov.doc_id == tab.doc_id && !ov.spans.is_empty()).then_some(ov)
+                (ov.doc_id == tab.doc_id && !ov.is_empty()).then_some(ov)
             },
         }
     }

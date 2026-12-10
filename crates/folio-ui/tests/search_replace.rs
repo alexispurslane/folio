@@ -264,7 +264,10 @@ fn search_panel_manual_preview_edit_ignore_persistence_and_atomic_replace_all() 
     // 2. Ignore the focused "cat" match: excluded now AND across switching queries and back!
     let _ = app.update(Message::IgnoreFocusedSearchMatch);
     assert_eq!(app.search.matches.len(), 1);
-    assert_eq!(app.search.matches[0].matched_text, "CAT");
+    assert_eq!(
+        app.search.focused_match().expect("focused").matched_text,
+        "CAT"
+    );
     assert_eq!(app.search.preview_override, "HOUND");
 
     let _ = app.update(Message::SearchQueryChanged(r"(?P<n>\d+)-([a-z]+)".into()));
@@ -276,7 +279,10 @@ fn search_panel_manual_preview_edit_ignore_persistence_and_atomic_replace_all() 
     let _ = app.update(Message::SearchQueryChanged(r"\bcat\b".into()));
     let _ = app.update(Message::SearchReplacementChanged("hound".into()));
     assert_eq!(app.search.matches.len(), 1);
-    assert_eq!(app.search.matches[0].matched_text, "CAT");
+    assert_eq!(
+        app.search.focused_match().expect("focused").matched_text,
+        "CAT"
+    );
     assert_eq!(
         app.search
             .ignored_count_for(app.inspect_ui_state().active_doc_id),
@@ -308,7 +314,10 @@ fn search_panel_manual_preview_edit_ignore_persistence_and_atomic_replace_all() 
     // 4. Clear ignored restores the ignored "cat" as a match again!
     let _ = app.update(Message::ClearIgnoredSearchMatches);
     assert_eq!(app.search.matches.len(), 1);
-    assert_eq!(app.search.matches[0].matched_text, "cat");
+    assert_eq!(
+        app.search.focused_match().expect("focused").matched_text,
+        "cat"
+    );
     app.check_internal_invariants();
 }
 
@@ -321,9 +330,9 @@ fn document_frame_renders_search_match_and_focused_match_highlight_quads() {
     let mut atlas = GlyphAtlas::new(1024, 1024);
     let block_cache = UiBlockCache::new();
 
-    let overlay = Arc::new(SearchHighlightOverlay {
-        doc_id: 1,
-        spans: vec![
+    let overlay = Arc::new(SearchHighlightOverlay::from_spans(
+        1,
+        vec![
             SearchHighlightSpan {
                 block_idx: 0,
                 raw_range: 0..3,
@@ -340,7 +349,7 @@ fn document_frame_renders_search_match_and_focused_match_highlight_quads() {
                 is_focused: false,
             },
         ],
-    });
+    ));
 
     let params = DocumentFrameParams {
         viewport_width: 960.0,
@@ -525,6 +534,25 @@ fn global_keyboard_mapper_routes_f3_always_and_ctrl_search_shortcuts_when_unhand
         map_global_keyboard_event(shift_f7, event::Status::Ignored, id),
         Some(Message::StepSpellingIssue { forward: false })
     ));
+
+    // Wayland virtual keyboards may report Key::Unidentified while setting Physical::Code(F7).
+    let physical_only_f7 = iced::Event::Keyboard(keyboard::Event::KeyPressed {
+        key: keyboard::Key::Unidentified,
+        modified_key: keyboard::Key::Unidentified,
+        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::F7),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::empty(),
+        text: None,
+        repeat: false,
+    });
+    assert!(matches!(
+        map_global_keyboard_event(physical_only_f7, event::Status::Ignored, id),
+        Some(Message::StepSpellingIssue { forward: true })
+    ));
+
+    assert_eq!(folio_ui::kit::format_compact_badge_count(9_999), "9999");
+    assert_eq!(folio_ui::kit::format_compact_badge_count(72_170), "72k");
+    assert_eq!(folio_ui::kit::format_compact_badge_count(6_206_123), "6.2M");
 }
 
 #[test]
@@ -540,7 +568,7 @@ fn context_undo_recomputes_active_search_matches_and_overlay() {
     // Replace all 3 matches atomically, then trigger ContextUndo once.
     let _ = app.update(Message::ReplaceAllSearchMatches);
     assert!(app.search.matches.is_empty());
-    assert!(app.services.search_highlights.load().spans.is_empty());
+    assert!(app.services.search_highlights.load().is_empty());
 
     let _ = app.update(Message::ContextUndo);
     assert_eq!(
@@ -549,7 +577,7 @@ fn context_undo_recomputes_active_search_matches_and_overlay() {
         "ContextUndo must recompute active search matches immediately"
     );
     assert_eq!(
-        app.services.search_highlights.load().spans.len(),
+        app.services.search_highlights.load().len(),
         3,
         "ContextUndo must restore wgpu search highlight overlay spans immediately"
     );
@@ -582,5 +610,90 @@ fn spelling_ignore_and_add_clear_curly_apostrophe_words_immediately() {
         app.inspect_ui_state().spell_issue_count,
         0,
         "adding a curly-apostrophe word to personal dictionary must clear it immediately"
+    );
+}
+
+#[test]
+fn large_document_async_search_and_cancellable_replace_all_through_folio_app() {
+    // 900 blocks crosses SYNC_SEARCH_BLOCK_THRESHOLD (512), exercising off-thread parallel waves
+    // and async cancellable Replace All through the real FolioApp shell.
+    let mut md = String::with_capacity(900 * 64);
+    for i in 0..900 {
+        if i % 100 == 0 {
+            md.push_str(&format!("# Chapter {}\n\n", i / 100 + 1));
+        } else if i % 3 == 0 {
+            md.push_str(&format!("Cat watches block {i} and CAT listens.\n\n"));
+        } else {
+            md.push_str(&format!("Quiet prose paragraph {i} with no target.\n\n"));
+        }
+    }
+    let (mut app, _dir) = boot_test_app(&md);
+
+    let _ = app.update(Message::OpenSearchPanel { replace: true });
+    let _ = app.update(Message::SearchQueryChanged(r"\bcat\b".into()));
+    app.flush_background_workers_sync();
+    assert!(!app.search.scanning);
+    let expected_hits = app.search.matches.len();
+    assert!(
+        expected_hits > 500,
+        "expected >500 matches, got {expected_hits}"
+    );
+
+    let _ = app.update(Message::SearchReplacementChanged("hound".into()));
+    app.flush_background_workers_sync();
+    assert_eq!(app.search.matches.len(), expected_hits);
+    assert_eq!(app.search.preview_override, "Hound");
+
+    // Start async Replace All, then cancel before pumping ConvergenceTick -> document unchanged!
+    let _ = app.update(Message::ReplaceAllSearchMatches);
+    assert!(app.search.replace_all_in_flight.is_some());
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(
+            sim.find(iced_test::selector::id("search-cancel-replace-all"))
+                .is_ok(),
+            "in-flight async Replace All must show the Cancel button"
+        );
+    }
+    let _ = app.update(Message::CancelReplaceAll);
+    assert!(app.search.replace_all_in_flight.is_none());
+    app.flush_background_workers_sync();
+    assert_eq!(
+        app.search.matches.len(),
+        expected_hits,
+        "cancelled Replace All must leave all matches intact"
+    );
+
+    // Start async Replace All and mutate the document mid-flight -> doc_version guard cancels it!
+    let _ = app.update(Message::ReplaceAllSearchMatches);
+    assert!(app.search.replace_all_in_flight.is_some());
+    app.type_in_block_at(1, 0, "Edit ");
+    app.flush_background_workers_sync();
+    assert_eq!(
+        app.search.matches.len(),
+        expected_hits,
+        "stale doc_version must prevent committing a Replace All batch"
+    );
+
+    // Run async Replace All cleanly -> all matches replaced in one atomic undoable edit!
+    let _ = app.update(Message::ReplaceAllSearchMatches);
+    app.flush_background_workers_sync();
+    assert!(app.search.replace_all_in_flight.is_none());
+    assert!(
+        app.search.matches.is_empty(),
+        "completed async Replace All must replace all matches"
+    );
+
+    // Single ContextUndo reverts every replacement atomically!
+    let _ = app.update(Message::ContextUndo);
+    app.flush_background_workers_sync();
+    assert_eq!(
+        app.search.matches.len(),
+        expected_hits,
+        "single undo must revert async Replace All atomically"
     );
 }

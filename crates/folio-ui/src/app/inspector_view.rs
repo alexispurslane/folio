@@ -3,7 +3,9 @@
 
 use super::widgets::truncate;
 use super::{FolioApp, LeftDrawer, Message, PlacementChoice, RightDrawer, StyleChoice};
-use crate::doc_map::{UnifiedDocumentMap, UnifiedDocumentMapHandlers, UnifiedDocumentMapView};
+use crate::doc_map::{
+    DocumentMapBacking, UnifiedDocumentMap, UnifiedDocumentMapHandlers, UnifiedDocumentMapView,
+};
 use crate::icons;
 use crate::kit::{self, SegmentOption};
 use crate::match_review::{MatchReviewColors, MatchReviewPanelSpec, view_match_review_panel};
@@ -553,7 +555,7 @@ impl FolioApp {
         }
         let map_widget: Element<'_, Message> = UnifiedDocumentMap::new(
             UnifiedDocumentMapView {
-                data: Arc::clone(&self.doc_map_data),
+                backing: DocumentMapBacking::Virtual(Arc::clone(&self.doc_map_source)),
                 collapsed_headings: self.active_collapsed_headings(),
                 viewport_blocks: self.active_viewport_blocks(),
                 show_highlights: false,
@@ -710,6 +712,7 @@ impl FolioApp {
             header,
             total_matches: active_total,
             focused_match_idx: effective_focus,
+            scanning: false,
             empty_status_label,
             empty_status_color: p.muted_ink,
             bulk_action,
@@ -718,7 +721,7 @@ impl FolioApp {
             focused_section,
             map_hint: "F7 / Shift+F7 · Tab fixes",
             map_view: UnifiedDocumentMapView {
-                data: Arc::clone(&self.doc_map_data),
+                backing: DocumentMapBacking::Virtual(Arc::clone(&self.doc_map_source)),
                 collapsed_headings: self.active_collapsed_headings(),
                 viewport_blocks: self.active_viewport_blocks(),
                 show_highlights: self.spellcheck_enabled && dict_loaded,

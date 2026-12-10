@@ -6,8 +6,9 @@
 //! document map highlighting every match pill across the manuscript.
 
 use crate::doc_map::{
-    DocumentMapBlock, DocumentMapBlockKind, DocumentMapData, UnifiedDocumentMap,
-    UnifiedDocumentMapHandlers, UnifiedDocumentMapView, tokenize_words_for_block,
+    DocumentMapBacking, DocumentMapBlock, DocumentMapBlockKind, DocumentMapData,
+    UnifiedDocumentMap, UnifiedDocumentMapHandlers, UnifiedDocumentMapView,
+    tokenize_words_for_block,
 };
 use crate::kit;
 use crate::theme::ThemePalette;
@@ -324,7 +325,9 @@ impl<Message> DocumentMatchMinimap<Message> {
     ) -> Self {
         Self(UnifiedDocumentMap::new(
             UnifiedDocumentMapView {
-                data: Arc::new(convert_minimap_to_doc_map(&view.data)),
+                backing: DocumentMapBacking::Materialized(Arc::new(convert_minimap_to_doc_map(
+                    &view.data,
+                ))),
                 collapsed_headings: Arc::new(BTreeSet::new()),
                 viewport_blocks: None,
                 show_highlights: true,
@@ -363,6 +366,8 @@ pub struct MatchReviewPanelSpec<'a, Message> {
     pub total_matches: usize,
     /// Zero-based index of the currently focused match/issue (if any).
     pub focused_match_idx: Option<usize>,
+    /// True while a background scan is still streaming additional matches.
+    pub scanning: bool,
     /// Status text displayed in the toolbar when `total_matches == 0`.
     pub empty_status_label: String,
     pub empty_status_color: [f32; 4],
@@ -411,9 +416,11 @@ pub fn view_match_review_panel<'a, Message: Clone + 'a>(
             .into()
     };
 
-    let mut toolbar_row = row![leading, space::horizontal()]
-        .align_y(Alignment::Center)
-        .spacing(6);
+    let mut toolbar_row = row![leading].align_y(Alignment::Center).spacing(6);
+    if spec.scanning && spec.total_matches > 0 {
+        toolbar_row = toolbar_row.push(text("Scanning…").size(10.5).color(kit::rgba(p.muted_ink)));
+    }
+    toolbar_row = toolbar_row.push(space::horizontal());
     if let Some(bulk) = spec.bulk_action {
         toolbar_row = toolbar_row.push(bulk);
     }

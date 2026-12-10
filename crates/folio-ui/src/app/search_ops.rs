@@ -1,14 +1,18 @@
-//! Search & Replace panel state, Emacs smart-case regex matching, editable replacement preview,
-//! atomic Replace All, and per-document ignored-match management.
+//! Search & Replace panel state backed by the off-UI-thread parallel `SearchWorker`,
+//! generation-keyed `SharedSearchCache`, compact 12-byte `SearchMatchSpan` lists,
+//! Emacs smart-case regex matching, lazy focused-match preview resolution,
+//! cancellable async `Replace All`, and per-document ignored-match management.
 
 use super::{ActiveChromeOverlay, FileMenuSubmenu, FolioApp, LeftDrawer, Message};
-use crate::doc_map::focused_document_map_y;
-use crate::match_review::{MatchAnchor, MatchMinimapData, build_match_minimap_from_doc};
-use crate::render_list::{SearchHighlightOverlay, SearchHighlightSpan};
+use crate::doc_map::focused_source_map_y;
+use crate::render_list::SearchHighlightOverlay;
+use crate::search_worker::{
+    BlockMatchRun, ReplaceAllItem, ReplaceAllRequest, SYNC_SEARCH_BLOCK_THRESHOLD, SearchRequest,
+};
 use crate::workspace::DocId;
 use folio_core::{
-    DocPos, SearchIgnoreSet, SearchMatch, SearchQuery, find_document_matches,
-    replace_all_search_matches, replace_search_match,
+    CompiledSearchPattern, DocPos, DocumentBuffer, SearchIgnoreSet, SearchMatch, SearchMatchSpan,
+    SearchQuery, apply_precomputed_replacements, replace_search_match,
 };
 use iced::Task;
 use iced::widget::{Id, operation};
@@ -23,7 +27,7 @@ pub enum SearchPanelMode {
     Replace,
 }
 
-/// UI and document-match state for the right Inspector Search & Replace tab.
+/// UI and compact document-match state for the left Search & Replace drawer.
 #[derive(Debug, Clone)]
 pub struct SearchPanelState {
     pub query: String,
@@ -31,13 +35,18 @@ pub struct SearchPanelState {
     pub mode: SearchPanelMode,
     pub regex_mode: bool,
     pub exact_case: bool,
-    pub matches: Vec<SearchMatch>,
+    pub scanning: bool,
+    pub query_epoch: u64,
+    pub replacement_epoch: u64,
+    pub matches: Arc<Vec<SearchMatchSpan>>,
+    pub block_runs: Arc<Vec<BlockMatchRun>>,
     pub focused_idx: Option<usize>,
+    pub focused_match_cache: Option<SearchMatch>,
     /// Editable per-instance replacement preview synchronized to the focused match and freely
     /// editable by the user before accepting `Replace`.
     pub preview_override: String,
     pub error: Option<String>,
-    pub minimap_data: Arc<MatchMinimapData>,
+    pub replace_all_in_flight: Option<u64>,
     pub ignores_by_doc: HashMap<DocId, SearchIgnoreSet>,
 }
 
@@ -49,11 +58,16 @@ impl Default for SearchPanelState {
             mode: SearchPanelMode::Find,
             regex_mode: true,
             exact_case: false,
-            matches: Vec::new(),
+            scanning: false,
+            query_epoch: 1,
+            replacement_epoch: 1,
+            matches: Arc::new(Vec::new()),
+            block_runs: Arc::new(Vec::new()),
             focused_idx: None,
+            focused_match_cache: None,
             preview_override: String::new(),
             error: None,
-            minimap_data: Arc::new(MatchMinimapData::default()),
+            replace_all_in_flight: None,
             ignores_by_doc: HashMap::new(),
         }
     }
@@ -70,8 +84,19 @@ impl SearchPanelState {
     }
 
     pub fn focused_match(&self) -> Option<&SearchMatch> {
-        let idx = self.focused_idx?;
-        self.matches.get(idx)
+        self.focused_match_cache.as_ref()
+    }
+
+    /// Materializes a full `SearchMatch` (matched text + case-adapted replacement) for `idx`
+    /// in O(single block) time from the compact `SearchMatchSpan` array.
+    pub fn resolve_match_at(&self, doc: &DocumentBuffer, idx: usize) -> Option<SearchMatch> {
+        let span = *self.matches.get(idx)?;
+        let block_idx = span.block_idx as usize;
+        if block_idx >= doc.block_count() {
+            return None;
+        }
+        let pattern = CompiledSearchPattern::compile(&self.search_query()).ok()??;
+        pattern.resolve_focused_match(doc.block(block_idx), block_idx, span, &self.replacement)
     }
 
     pub fn ignored_count_for(&self, doc_id: Option<DocId>) -> usize {
@@ -92,23 +117,17 @@ impl FolioApp {
     pub(super) fn update_search(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::OpenSearchPanel { replace } => self.open_search_panel(replace),
-            Message::SetSearchMode(mode) => {
-                self.search.mode = mode;
-                if mode == SearchPanelMode::Replace
-                    && let Some(m) = self.search.focused_match()
-                {
-                    self.search.preview_override = m.expanded_replacement.clone();
-                }
-                Task::none()
-            }
+            Message::SetSearchMode(mode) => self.set_search_mode(mode),
             Message::SearchQueryChanged(q) => {
                 self.search.query = q;
+                self.search.query_epoch = self.search.query_epoch.saturating_add(1);
                 self.search.focused_idx = Some(0);
                 self.recompute_active_search();
                 self.scroll_to_focused_search_match()
             }
             Message::SearchReplacementChanged(r) => {
                 self.search.replacement = r;
+                self.search.replacement_epoch = self.search.replacement_epoch.saturating_add(1);
                 self.recompute_active_search();
                 Task::none()
             }
@@ -124,12 +143,14 @@ impl FolioApp {
             }
             Message::ToggleSearchRegex => {
                 self.search.regex_mode = !self.search.regex_mode;
+                self.search.query_epoch = self.search.query_epoch.saturating_add(1);
                 self.search.focused_idx = Some(0);
                 self.recompute_active_search();
                 self.scroll_to_focused_search_match()
             }
             Message::ToggleSearchExactCase => {
                 self.search.exact_case = !self.search.exact_case;
+                self.search.query_epoch = self.search.query_epoch.saturating_add(1);
                 self.search.focused_idx = Some(0);
                 self.recompute_active_search();
                 self.scroll_to_focused_search_match()
@@ -138,10 +159,25 @@ impl FolioApp {
             Message::FocusSearchMatchAt(idx) => self.focus_search_match(idx),
             Message::ReplaceFocusedSearchMatch => self.replace_focused_search_match(),
             Message::ReplaceAllSearchMatches => self.replace_all_search_matches(),
+            Message::CancelReplaceAll => self.cancel_replace_all_job(),
             Message::IgnoreFocusedSearchMatch => self.ignore_focused_search_match(),
             Message::ClearIgnoredSearchMatches => self.clear_ignored_search_matches(),
             _ => Task::none(),
         }
+    }
+
+    fn set_search_mode(&mut self, mode: SearchPanelMode) -> Task<Message> {
+        let saved_preview = self.search.preview_override.clone();
+        self.search.mode = mode;
+        if mode == SearchPanelMode::Find {
+            self.services.search_worker.cancel_replace_all();
+            self.search.replace_all_in_flight = None;
+        }
+        self.recompute_active_search_inner(false);
+        if mode == SearchPanelMode::Find || self.search.focused_match().is_none() {
+            self.search.preview_override = saved_preview;
+        }
+        Task::none()
     }
 
     fn open_search_panel(&mut self, replace: bool) -> Task<Message> {
@@ -150,11 +186,16 @@ impl FolioApp {
         self.dismiss_pane_popups();
 
         if let Some(seed) = self.active_selection_search_seed() {
-            self.search.query = if self.search.regex_mode {
+            let next_query = if self.search.regex_mode {
                 folio_core::escape_regex_literal(&seed)
             } else {
                 seed
             };
+            if next_query != self.search.query {
+                self.search.query = next_query;
+                self.search.query_epoch = self.search.query_epoch.saturating_add(1);
+                self.search.focused_idx = Some(0);
+            }
         }
 
         self.search.mode = if replace {
@@ -162,6 +203,10 @@ impl FolioApp {
         } else {
             SearchPanelMode::Find
         };
+        if !replace {
+            self.services.search_worker.cancel_replace_all();
+            self.search.replace_all_in_flight = None;
+        }
         self.chrome.outline_open = true;
         self.chrome.left_drawer_tab = LeftDrawer::Search;
         self.input.editor_has_focus = false;
@@ -185,99 +230,199 @@ impl FolioApp {
         (char_count > 0 && char_count <= 80 && !selected.contains('\n')).then_some(selected)
     }
 
-    /// Re-runs the active search query against the active document and refreshes both the
-    /// Recomputes all matches for the active document and synchronizes both the
-    /// zoomed-out match minimap and wgpu highlight overlay.
+    /// Submits the active search query to `SearchWorker` (Phase 1 viewport-first inline,
+    /// Phase 2 parallel waves off-thread for large documents) and syncs UI state immediately.
     pub(super) fn recompute_active_search(&mut self) {
         self.recompute_active_search_inner(false);
     }
 
-    /// Recomputes matches and minimap when returning to the Search tab, preserving
-    /// any custom edited preview if the focused match itself has not changed.
+    /// Refreshes search when returning to the Search drawer, preserving any custom edited
+    /// preview if the focused match itself has not changed.
     pub(super) fn refresh_search_on_drawer_activate(&mut self) {
         self.recompute_active_search_inner(true);
     }
 
     fn recompute_active_search_inner(&mut self, preserve_unchanged_preview: bool) {
-        let prev_focused = preserve_unchanged_preview
-            .then(|| self.search.focused_match().cloned())
-            .flatten();
-        let prev_override = self.search.preview_override.clone();
-
+        self.search.replace_all_in_flight = None;
         let Some(doc_id) = self.active_doc_id() else {
-            self.search.matches.clear();
-            self.search.focused_idx = None;
-            self.search.preview_override.clear();
-            self.search.error = None;
-            self.search.minimap_data = Arc::new(MatchMinimapData::default());
+            self.services.search_worker.cancel_and_clear();
+            self.last_search_revision = self.services.search_cache.revision();
+            self.clear_local_search_matches();
             self.sync_search_highlights();
             return;
         };
-        let Some(open) = self.documents.get(&doc_id) else {
+        let Some((snapshot, doc_version)) = self.active_doc_snapshot_and_version(doc_id) else {
             return;
         };
-        let Ok(buf) = open.doc.lock() else {
-            return;
-        };
-        let query = self.search.search_query();
-        let empty_ignores = SearchIgnoreSet::default();
-        let ignores = self
-            .search
-            .ignores_by_doc
-            .get(&doc_id)
-            .unwrap_or(&empty_ignores);
 
-        match find_document_matches(&buf, &query, ignores) {
-            Ok(found) => {
-                let anchors: Vec<MatchAnchor> = found
-                    .iter()
-                    .map(|m| MatchAnchor {
-                        block_idx: m.block_idx,
-                        raw_range: m.raw_range.clone(),
-                    })
-                    .collect();
-                self.search.error = None;
-                self.search.minimap_data = Arc::new(build_match_minimap_from_doc(&buf, &anchors));
-                let next_focus = if found.is_empty() {
-                    None
-                } else {
-                    Some(
-                        self.search
-                            .focused_idx
-                            .map_or(0, |cur| cur.min(found.len() - 1)),
-                    )
-                };
-                self.search.focused_idx = next_focus;
-                let next_match = next_focus.and_then(|i| found.get(i));
-                let keep_custom = preserve_unchanged_preview
-                    && next_match.is_some()
-                    && next_match == prev_focused.as_ref();
-                self.search.preview_override = if keep_custom {
-                    prev_override
-                } else {
-                    next_match
-                        .map(|m| m.expanded_replacement.clone())
-                        .unwrap_or_default()
-                };
-                self.search.matches = found;
-            }
-            Err(err) => {
-                self.search.error = Some(err);
-                self.search.matches.clear();
-                self.search.focused_idx = None;
-                self.search.preview_override.clear();
-                self.search.minimap_data = Arc::new(build_match_minimap_from_doc(&buf, &[]));
-            }
+        let ignores = Arc::new(
+            self.search
+                .ignores_by_doc
+                .get(&doc_id)
+                .cloned()
+                .unwrap_or_default(),
+        );
+        let req = SearchRequest {
+            doc_id: doc_id.0,
+            doc_version,
+            query_epoch: self.search.query_epoch,
+            replacement_epoch: self.search.replacement_epoch,
+            snapshot,
+            viewport_blocks: self.active_viewport_blocks().unwrap_or(0..32),
+            query: self.search.search_query(),
+            ignores,
+            replace_mode: self.search.mode == SearchPanelMode::Replace,
+        };
+        self.services.search_worker.submit_search(req);
+        self.last_search_revision = self.services.search_cache.revision();
+        self.pull_search_cache_snapshot(preserve_unchanged_preview);
+    }
+
+    fn active_doc_snapshot_and_version(
+        &self,
+        doc_id: DocId,
+    ) -> Option<(folio_core::DocumentSnapshot, u64)> {
+        let open = self.documents.get(&doc_id)?;
+        let buf = open.doc.lock().ok()?;
+        Some((buf.snapshot(), buf.version()))
+    }
+
+    fn clear_local_search_matches(&mut self) {
+        self.search.matches = Arc::new(Vec::new());
+        self.search.block_runs = Arc::new(Vec::new());
+        self.search.focused_idx = None;
+        self.search.focused_match_cache = None;
+        self.search.preview_override.clear();
+        self.search.error = None;
+        self.search.scanning = false;
+    }
+
+    /// Pulls the latest lock-free search results from `SharedSearchCache`, reconciles the focused
+    /// match lazily in O(single block), updates O(1) highlights, and refreshes the Document Map.
+    fn pull_search_cache_snapshot(&mut self, preserve_unchanged_preview: bool) {
+        let prev_focused = preserve_unchanged_preview
+            .then(|| self.search.focused_match_cache.clone())
+            .flatten();
+        let prev_override = self.search.preview_override.clone();
+
+        let meta = self.services.search_cache.meta();
+        let err = self.services.search_cache.error();
+        let matches = self.services.search_cache.matches();
+        let runs = self.services.search_cache.block_runs();
+
+        self.search.scanning = meta.scanning;
+        if let Some(ref msg) = *err {
+            self.search.error = Some(msg.clone());
+            self.search.matches = Arc::new(Vec::new());
+            self.search.block_runs = Arc::new(Vec::new());
+            self.search.focused_idx = None;
+            self.search.focused_match_cache = None;
+            self.search.preview_override.clear();
+        } else {
+            self.search.error = None;
+            self.search.matches = matches;
+            self.search.block_runs = runs;
+            let next_focus = if self.search.matches.is_empty() {
+                None
+            } else {
+                Some(
+                    self.search
+                        .focused_idx
+                        .map_or(0, |cur| cur.min(self.search.matches.len() - 1)),
+                )
+            };
+            self.search.focused_idx = next_focus;
+            let next_match = next_focus.and_then(|i| self.resolve_focused_match_in_active_doc(i));
+            let keep_custom =
+                preserve_unchanged_preview && next_match.is_some() && next_match == prev_focused;
+            self.search.preview_override = if keep_custom {
+                prev_override
+            } else {
+                next_match
+                    .as_ref()
+                    .map(|m| m.expanded_replacement.clone())
+                    .unwrap_or_default()
+            };
+            self.search.focused_match_cache = next_match;
         }
-        drop(buf);
+
         self.sync_search_highlights();
         if self.chrome.outline_open && self.chrome.left_drawer_tab == LeftDrawer::Search {
             self.refresh_active_doc_map();
         }
     }
 
-    /// Publishes the active document's Search highlight spans to `SharedRenderServices` when the
-    /// Search drawer is visible, or clears highlights when another drawer is active.
+    fn resolve_focused_match_in_active_doc(&self, idx: usize) -> Option<SearchMatch> {
+        let doc_id = self.active_doc_id()?;
+        let span = *self.search.matches.get(idx)?;
+        let open = self.documents.get(&doc_id)?;
+        let buf = open.doc.lock().ok()?;
+        let block_idx = span.block_idx as usize;
+        if block_idx >= buf.block_count() {
+            return None;
+        }
+        let block = buf.block(block_idx);
+        let range = span.raw_range();
+        let text = block.data.editable_text();
+        let matched_text = text.get(range.clone())?.to_owned();
+
+        let cached_repl = BlockMatchRun::find(&self.search.block_runs, block_idx).and_then(|run| {
+            let offset_in_block = idx.checked_sub(run.first_match as usize)?;
+            self.services.search_cache.cached_replacement(
+                block.generation,
+                self.search.query_epoch,
+                self.search.replacement_epoch,
+                offset_in_block,
+            )
+        });
+        let expanded_replacement = if let Some(repl) = cached_repl {
+            repl
+        } else {
+            let pattern = CompiledSearchPattern::compile(&self.search.search_query()).ok()??;
+            pattern
+                .compute_block_replacements(
+                    block,
+                    &[(span.start, span.end)],
+                    &self.search.replacement,
+                )
+                .into_iter()
+                .next()
+                .unwrap_or_default()
+        };
+
+        Some(SearchMatch {
+            block_idx,
+            block_id: block.id,
+            raw_range: range,
+            matched_text,
+            expanded_replacement,
+        })
+    }
+
+    /// Polls `SharedSearchCache` from `ConvergenceTick` to apply streaming Phase 2 match counts
+    /// and commit any completed async parallel `Replace All` batch if `doc_version` still matches.
+    pub(super) fn poll_search_worker_updates(&mut self) -> Task<Message> {
+        let rev = self.services.search_cache.revision();
+        if rev == self.last_search_revision {
+            return Task::none();
+        }
+        self.last_search_revision = rev;
+
+        if let Some(batch) = self.services.search_cache.take_ready_replace_all() {
+            return self.commit_ready_replace_all_batch(batch);
+        }
+
+        let meta = self.services.search_cache.meta();
+        let matches_active = self.active_doc_id().is_some_and(|id| id.0 == meta.doc_id)
+            && meta.query_epoch == self.search.query_epoch;
+        if matches_active {
+            self.pull_search_cache_snapshot(true);
+        }
+        Task::none()
+    }
+
+    /// Publishes the active document's Search highlight spans to `SharedRenderServices` in O(1)
+    /// when the Search drawer is visible, or clears highlights when another drawer is active.
     pub(super) fn sync_search_highlights(&self) {
         if !self.is_left_drawer_open(LeftDrawer::Search) || self.search.matches.is_empty() {
             self.services
@@ -291,23 +436,12 @@ impl FolioApp {
                 .store(Arc::new(SearchHighlightOverlay::default()));
             return;
         };
-        let focused = self.search.focused_idx;
-        let spans = self
-            .search
-            .matches
-            .iter()
-            .enumerate()
-            .map(|(i, m)| SearchHighlightSpan {
-                block_idx: m.block_idx,
-                raw_range: m.raw_range.clone(),
-                is_focused: focused == Some(i),
-            })
-            .collect();
         self.services
             .search_highlights
             .store(Arc::new(SearchHighlightOverlay {
                 doc_id: doc_id.0,
-                spans,
+                matches: Arc::clone(&self.search.matches),
+                focused_idx: self.search.focused_idx,
             }));
     }
 
@@ -323,6 +457,7 @@ impl FolioApp {
         let total = self.search.matches.len();
         if total == 0 {
             self.search.focused_idx = None;
+            self.search.focused_match_cache = None;
             self.sync_search_highlights();
             return Task::none();
         }
@@ -350,13 +485,19 @@ impl FolioApp {
     fn focus_search_match(&mut self, idx: usize) -> Task<Message> {
         if self.search.matches.is_empty() {
             self.search.focused_idx = None;
+            self.search.focused_match_cache = None;
             self.search.preview_override.clear();
             self.sync_search_highlights();
             return Task::none();
         }
         let clamped = idx.min(self.search.matches.len() - 1);
         self.search.focused_idx = Some(clamped);
-        self.search.preview_override = self.search.matches[clamped].expanded_replacement.clone();
+        let resolved = self.resolve_focused_match_in_active_doc(clamped);
+        self.search.preview_override = resolved
+            .as_ref()
+            .map(|m| m.expanded_replacement.clone())
+            .unwrap_or_default();
+        self.search.focused_match_cache = resolved;
         self.sync_search_highlights();
         self.scroll_to_focused_search_match()
     }
@@ -365,7 +506,7 @@ impl FolioApp {
         let Some(idx) = self.search.focused_idx else {
             return Task::none();
         };
-        let Some(m) = self.search.matches.get(idx) else {
+        let Some(span) = self.search.matches.get(idx) else {
             return Task::none();
         };
         if let Some(tab_arc) = self.active_tab_model()
@@ -373,14 +514,15 @@ impl FolioApp {
         {
             let doc_arc = Arc::clone(&tab.doc);
             if let Ok(doc) = doc_arc.lock() {
-                let target = doc.clamp_pos(DocPos::new(m.block_idx, m.raw_range.start));
+                let target =
+                    doc.clamp_pos(DocPos::new(span.block_idx as usize, span.start as usize));
                 tab.session.cursor = target;
                 tab.session.clear_selection();
                 tab.scroll_caret_into_view(&doc);
             }
         }
         let collapsed = self.active_collapsed_headings();
-        if let Some(pill_y) = focused_document_map_y(&self.doc_map_data, &collapsed, idx, 296.0) {
+        if let Some(pill_y) = focused_source_map_y(&self.doc_map_source, &collapsed, idx, 296.0) {
             return operation::scroll_to(
                 Id::new("search-minimap-scroll"),
                 operation::AbsoluteOffset {
@@ -401,7 +543,14 @@ impl FolioApp {
             .focused_idx
             .filter(|&i| i < self.search.matches.len())
             .unwrap_or(0);
-        let target = self.search.matches[idx].clone();
+        let Some(target) = self
+            .search
+            .focused_match()
+            .cloned()
+            .or_else(|| self.resolve_focused_match_in_active_doc(idx))
+        else {
+            return Task::none();
+        };
         let replacement_text = self.search.preview_override.clone();
         let Some(doc_id) = self.active_doc_id() else {
             return Task::none();
@@ -460,17 +609,94 @@ impl FolioApp {
     }
 
     fn replace_all_search_matches(&mut self) -> Task<Message> {
-        if self.search.mode != SearchPanelMode::Replace || self.search.matches.is_empty() {
+        if self.search.mode != SearchPanelMode::Replace
+            || (self.search.matches.is_empty() && !self.search.scanning)
+        {
             return Task::none();
         }
         let Some(doc_id) = self.active_doc_id() else {
             return Task::none();
         };
+        let Some((snapshot, doc_version)) = self.active_doc_snapshot_and_version(doc_id) else {
+            return Task::none();
+        };
+        let block_count = snapshot.block_count();
+        let req = ReplaceAllRequest {
+            doc_id: doc_id.0,
+            doc_version,
+            query_epoch: self.search.query_epoch,
+            replacement_epoch: self.search.replacement_epoch,
+            snapshot,
+            query: self.search.search_query(),
+            ignores: Arc::new(
+                self.search
+                    .ignores_by_doc
+                    .get(&doc_id)
+                    .cloned()
+                    .unwrap_or_default(),
+            ),
+        };
+
+        if block_count <= SYNC_SEARCH_BLOCK_THRESHOLD
+            && self.search.matches.len() <= 1_024
+            && !self.search.scanning
+        {
+            let Some(items) = self
+                .services
+                .search_worker
+                .assemble_inline_replace_all(&req)
+            else {
+                return Task::none();
+            };
+            return self.commit_replace_all_items(doc_id, doc_version, &items);
+        }
+
+        if let Some(job_id) = self.services.search_worker.submit_replace_all(req) {
+            self.search.replace_all_in_flight = Some(job_id);
+            self.status_toast = "Preparing Replace All…".into();
+        }
+        Task::none()
+    }
+
+    fn cancel_replace_all_job(&mut self) -> Task<Message> {
+        self.services.search_worker.cancel_replace_all();
+        self.search.replace_all_in_flight = None;
+        self.status_toast = "Replace All cancelled".into();
+        Task::none()
+    }
+
+    fn commit_ready_replace_all_batch(
+        &mut self,
+        batch: crate::search_worker::ReadyReplaceAllBatch,
+    ) -> Task<Message> {
+        let expected_job = self.search.replace_all_in_flight;
+        self.search.replace_all_in_flight = None;
+        if expected_job != Some(batch.job_id) {
+            return Task::none();
+        }
+        let doc_id = DocId(batch.doc_id);
+        if self.active_doc_id() != Some(doc_id) {
+            self.status_toast = "Document changed; Replace All cancelled".into();
+            return Task::none();
+        }
+        self.commit_replace_all_items(doc_id, batch.doc_version, &batch.items)
+    }
+
+    fn commit_replace_all_items(
+        &mut self,
+        doc_id: DocId,
+        expected_version: u64,
+        items: &[ReplaceAllItem],
+    ) -> Task<Message> {
         let Some(tab_arc) = self.active_tab_model() else {
             return Task::none();
         };
-        let snapshot_matches = self.search.matches.clone();
-        let replaced = self.apply_batch_search_replace(doc_id, &tab_arc, &snapshot_matches);
+        let Some(replaced) =
+            self.apply_batch_precomputed_replace(doc_id, &tab_arc, expected_version, items)
+        else {
+            self.status_toast = "Document changed; Replace All cancelled".into();
+            return Task::none();
+        };
         if replaced == 0 {
             return Task::none();
         }
@@ -485,23 +711,27 @@ impl FolioApp {
         self.finalize_search_mutation(doc_id, label)
     }
 
-    fn apply_batch_search_replace(
+    fn apply_batch_precomputed_replace(
         &mut self,
         doc_id: DocId,
         tab_arc: &Arc<std::sync::Mutex<crate::doc_widget::LiveTabModel>>,
-        matches: &[SearchMatch],
-    ) -> usize {
+        expected_version: u64,
+        items: &[ReplaceAllItem],
+    ) -> Option<usize> {
         let Ok(mut tab) = tab_arc.lock() else {
-            return 0;
+            return Some(0);
         };
         let doc_arc = Arc::clone(&tab.doc);
         let Ok(mut doc) = doc_arc.lock() else {
-            return 0;
+            return Some(0);
         };
+        if doc.version() != expected_version {
+            return None;
+        }
         let cursor_before = tab.session.cursor;
         let ignores = self.search.ignores_by_doc.entry(doc_id).or_default();
         let (count, outcome) =
-            replace_all_search_matches(&mut doc, matches, ignores, cursor_before);
+            apply_precomputed_replacements(&mut doc, items, ignores, cursor_before);
         if let Some(out) = outcome {
             tab.session.cursor = doc.clamp_pos(out.new_cursor);
             tab.session.clear_selection();
@@ -518,7 +748,7 @@ impl FolioApp {
             open.paragraph_count = paragraphs;
             open.dirty = true;
         }
-        count
+        Some(count)
     }
 
     fn finalize_search_mutation(&mut self, doc_id: DocId, toast: String) -> Task<Message> {
@@ -543,13 +773,21 @@ impl FolioApp {
             .focused_idx
             .filter(|&i| i < self.search.matches.len())
             .unwrap_or(0);
-        let m = self.search.matches[idx].clone();
+        let Some(m) = self
+            .search
+            .focused_match()
+            .cloned()
+            .or_else(|| self.resolve_focused_match_in_active_doc(idx))
+        else {
+            return Task::none();
+        };
         let key = self.search.search_query().key();
         self.search
             .ignores_by_doc
             .entry(doc_id)
             .or_default()
             .ignore(key, m.block_id, m.raw_range, m.matched_text);
+        self.search.query_epoch = self.search.query_epoch.saturating_add(1);
         self.search.focused_idx = Some(idx);
         self.recompute_active_search();
         self.status_toast = "Ignored match for this query".into();
@@ -564,6 +802,7 @@ impl FolioApp {
         if let Some(set) = self.search.ignores_by_doc.get_mut(&doc_id) {
             set.clear_for(&key);
         }
+        self.search.query_epoch = self.search.query_epoch.saturating_add(1);
         self.recompute_active_search();
         self.status_toast = "Cleared ignored matches for this query".into();
         self.scroll_to_focused_search_match()

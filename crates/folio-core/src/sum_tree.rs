@@ -35,12 +35,19 @@ pub struct BlockSummary {
     pub unmeasured_count: usize,
     pub citation_count: usize,
     pub bibliography_entry_count: usize,
+    pub heading_count: usize,
+    /// Shallowest heading level (`1..=6`) inside this subtree, or `0` when `heading_count == 0`.
+    pub min_heading_level: u8,
 }
 
 impl BlockSummary {
     pub fn from_block(block: &Block) -> Self {
         let h = f64::from(block.height());
         debug_assert!(h.is_finite() && h >= 0.0, "invalid block height {h}");
+        let (heading_count, min_heading_level) = match block.data {
+            BlockData::Heading { level, .. } => (1, level.clamp(1, 6)),
+            _ => (0, 0),
+        };
         Self {
             block_count: 1,
             total_height_px: h,
@@ -52,6 +59,8 @@ impl BlockSummary {
                 block.data,
                 BlockData::BibliographyEntry { .. }
             )),
+            heading_count,
+            min_heading_level,
         }
     }
 
@@ -63,6 +72,14 @@ impl BlockSummary {
         self.unmeasured_count += other.unmeasured_count;
         self.citation_count += other.citation_count;
         self.bibliography_entry_count += other.bibliography_entry_count;
+        self.heading_count += other.heading_count;
+        if other.min_heading_level != 0 {
+            self.min_heading_level = if self.min_heading_level == 0 {
+                other.min_heading_level
+            } else {
+                self.min_heading_level.min(other.min_heading_level)
+            };
+        }
     }
 
     fn sum_blocks(blocks: &[Arc<Block>]) -> Self {
@@ -488,6 +505,54 @@ impl BlockSumTree {
         }
         let mut out = Vec::with_capacity(total);
         collect_bib_indices_node(root, 0, &mut out);
+        out
+    }
+
+    /// O(1) total heading count across the entire document.
+    pub fn heading_count(&self) -> usize {
+        self.summary().heading_count
+    }
+
+    /// Finds the exclusive upper block index of the section owned by a heading at `heading_idx`
+    /// with level `level` in O(log B) time by pruning subtrees whose `min_heading_level > level`.
+    pub fn section_end_index(&self, heading_idx: usize, level: u8) -> usize {
+        let n = self.len();
+        let search_start = heading_idx.saturating_add(1);
+        if search_start >= n {
+            return n;
+        }
+        let max_level = level.clamp(1, 6);
+        self.root
+            .as_deref()
+            .and_then(|root| find_next_heading_le(root, 0, search_start, max_level))
+            .unwrap_or(n)
+    }
+
+    /// Finds the nearest heading strictly before `block_idx` in O(log B) time, returning
+    /// `(heading_block_idx, heading_level)`.
+    pub fn prev_heading_before(&self, block_idx: usize) -> Option<(usize, u8)> {
+        if block_idx == 0 {
+            return None;
+        }
+        let root = self.root.as_deref()?;
+        if root.summary().heading_count == 0 {
+            return None;
+        }
+        find_prev_heading_before(root, 0, block_idx.min(self.len()))
+    }
+
+    /// Collects `(block_idx, block_id, level)` for every heading in ascending order in O(H log B)
+    /// time by skipping every subtree whose `heading_count == 0`.
+    pub fn collect_heading_locs(&self) -> Vec<(usize, u64, u8)> {
+        let Some(root) = self.root.as_deref() else {
+            return Vec::new();
+        };
+        let total = root.summary().heading_count;
+        if total == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(total);
+        collect_heading_locs_node(root, 0, &mut out);
         out
     }
 
@@ -1007,6 +1072,8 @@ fn assert_summary_eq(actual: BlockSummary, expected: BlockSummary, height_tol: f
         actual.bibliography_entry_count,
         expected.bibliography_entry_count
     );
+    assert_eq!(actual.heading_count, expected.heading_count);
+    assert_eq!(actual.min_heading_level, expected.min_heading_level);
     assert!(
         (actual.total_height_px - expected.total_height_px).abs() < height_tol,
         "{label} height summary drift: {} vs {}",
@@ -1081,5 +1148,115 @@ fn verify_node(node: &Node, is_root: bool) -> (u8, BlockSummary) {
             child_summaries,
             children,
         } => verify_internal(*height, *summary, child_summaries, children, is_root),
+    }
+}
+
+fn find_next_heading_le(
+    node: &Node,
+    base_idx: usize,
+    start_idx: usize,
+    max_level: u8,
+) -> Option<usize> {
+    let sum = node.summary();
+    if sum.min_heading_level == 0
+        || sum.min_heading_level > max_level
+        || base_idx + sum.block_count <= start_idx
+    {
+        return None;
+    }
+    match node {
+        Node::Leaf { items, .. } => {
+            let local_start = start_idx.saturating_sub(base_idx);
+            for (i, b) in items.iter().enumerate().skip(local_start) {
+                if let BlockData::Heading { level, .. } = b.data
+                    && level.clamp(1, 6) <= max_level
+                {
+                    return Some(base_idx + i);
+                }
+            }
+            None
+        }
+        Node::Internal {
+            child_summaries,
+            children,
+            ..
+        } => {
+            let mut cur = base_idx;
+            for (c, cs) in children.iter().zip(child_summaries.iter()) {
+                if cur + cs.block_count > start_idx
+                    && cs.min_heading_level != 0
+                    && cs.min_heading_level <= max_level
+                    && let Some(found) = find_next_heading_le(c, cur, start_idx, max_level)
+                {
+                    return Some(found);
+                }
+                cur += cs.block_count;
+            }
+            None
+        }
+    }
+}
+
+fn find_prev_heading_before(node: &Node, base_idx: usize, limit_idx: usize) -> Option<(usize, u8)> {
+    let sum = node.summary();
+    if sum.heading_count == 0 || base_idx >= limit_idx {
+        return None;
+    }
+    match node {
+        Node::Leaf { items, .. } => {
+            let local_end = (limit_idx - base_idx).min(items.len());
+            for i in (0..local_end).rev() {
+                if let BlockData::Heading { level, .. } = items[i].data {
+                    return Some((base_idx + i, level.clamp(1, 6)));
+                }
+            }
+            None
+        }
+        Node::Internal {
+            child_summaries,
+            children,
+            ..
+        } => {
+            let mut end_idx = base_idx + sum.block_count;
+            for (c, cs) in children.iter().zip(child_summaries.iter()).rev() {
+                let start_idx = end_idx - cs.block_count;
+                if start_idx < limit_idx
+                    && cs.heading_count > 0
+                    && let Some(found) = find_prev_heading_before(c, start_idx, limit_idx)
+                {
+                    return Some(found);
+                }
+                end_idx = start_idx;
+            }
+            None
+        }
+    }
+}
+
+fn collect_heading_locs_node(node: &Node, base_idx: usize, out: &mut Vec<(usize, u64, u8)>) {
+    if node.summary().heading_count == 0 {
+        return;
+    }
+    match node {
+        Node::Leaf { items, .. } => {
+            for (i, b) in items.iter().enumerate() {
+                if let BlockData::Heading { level, .. } = b.data {
+                    out.push((base_idx + i, b.id, level.clamp(1, 6)));
+                }
+            }
+        }
+        Node::Internal {
+            child_summaries,
+            children,
+            ..
+        } => {
+            let mut cur = base_idx;
+            for (c, cs) in children.iter().zip(child_summaries.iter()) {
+                if cs.heading_count > 0 {
+                    collect_heading_locs_node(c, cur, out);
+                }
+                cur += cs.block_count;
+            }
+        }
     }
 }

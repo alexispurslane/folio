@@ -79,7 +79,7 @@ where
         .search_match
         .as_ref()
         .is_some_and(|r| r.start.block <= spec.block_idx && spec.block_idx <= r.end.block)
-        || !ctx.panel_search_spans(spec.block_idx).is_empty();
+        || ctx.has_panel_search_spans(spec.block_idx);
     let focused_spell_range = ctx
         .params
         .spell

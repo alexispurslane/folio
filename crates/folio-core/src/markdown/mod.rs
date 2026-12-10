@@ -680,17 +680,16 @@ pub fn extract_document_citations(doc: &DocumentBuffer) -> Vec<CitationOccurrenc
 
 /// Extracts all typed `Heading` blocks in document order for the outline drawer.
 pub fn extract_headings(doc: &DocumentBuffer) -> Vec<HeadingEntry> {
-    let mut out = Vec::new();
-    for (block_idx, block) in doc.iter_blocks(0..doc.block_count()).enumerate() {
-        if let BlockData::Heading { level, .. } = block.data {
-            let text = block.data.editable_text();
-            out.push(HeadingEntry {
-                block_idx,
-                pos: DocPos::new(block_idx, 0),
-                level,
-                title: text.trim().to_owned(),
-            });
-        }
+    let locs = doc.collect_heading_locs();
+    let mut out = Vec::with_capacity(locs.len());
+    for (block_idx, _, level) in locs {
+        let text = doc.block(block_idx).data.editable_text();
+        out.push(HeadingEntry {
+            block_idx,
+            pos: DocPos::new(block_idx, 0),
+            level,
+            title: text.trim().to_owned(),
+        });
     }
     out
 }

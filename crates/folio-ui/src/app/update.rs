@@ -188,6 +188,7 @@ impl FolioApp {
             | Message::FocusSearchMatchAt(_)
             | Message::ReplaceFocusedSearchMatch
             | Message::ReplaceAllSearchMatches
+            | Message::CancelReplaceAll
             | Message::IgnoreFocusedSearchMatch
             | Message::ClearIgnoredSearchMatches => self.update_search(message),
 
@@ -267,10 +268,11 @@ impl FolioApp {
             self.refresh_active_doc_map();
             self.reconcile_focused_spell_issue();
         }
+        let search_task = self.poll_search_worker_updates();
         if self.chrome.outline_open {
             self.refresh_active_outline();
         }
-        Task::none()
+        search_task
     }
 
     fn update_workspace(&mut self, message: Message) -> Task<Message> {

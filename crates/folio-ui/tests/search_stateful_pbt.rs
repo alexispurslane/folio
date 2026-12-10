@@ -6,7 +6,7 @@ use folio_core::BlockType;
 use folio_spell::{PersonalDictionary, SpellDictionary};
 use folio_typo::FontLibrary;
 use folio_ui::app::{FolioBootConfig, LeftDrawer, Message, SearchPanelMode};
-use folio_ui::{FolioApp, MatchMinimapData, SearchHighlightOverlay};
+use folio_ui::{BlockMatchRun, FolioApp, SearchHighlightOverlay};
 use iced::{Rectangle, Settings as IcedSettings, Size};
 use iced_test::Simulator;
 use proptest::prelude::*;
@@ -716,18 +716,6 @@ fn execute_search_mutation_action(
     }
 }
 
-fn count_highlighted_minimap_matches(data: &MatchMinimapData) -> usize {
-    let mut seen = std::collections::BTreeSet::new();
-    for b in &data.blocks {
-        for w in &b.words {
-            if let Some(idx) = w.match_idx {
-                seen.insert(idx);
-            }
-        }
-    }
-    seen.len()
-}
-
 fn assert_search_matches_model(
     app: &FolioApp,
     model: &NaiveSearchModel,
@@ -774,17 +762,24 @@ fn assert_search_matches_model(
                 app.search.error, None,
                 "step {step} ({action:?}): valid query must have no regex error"
             );
-            let actual: Vec<NaiveMatch> = app
-                .search
-                .matches
-                .iter()
-                .map(|m| NaiveMatch {
-                    block_idx: m.block_idx,
-                    raw_range: m.raw_range.clone(),
-                    matched_text: m.matched_text.clone(),
-                    expected_replacement: m.expanded_replacement.clone(),
+            let active_doc_id = snap.active_doc_id.expect("active doc");
+            let doc_guard = app.documents[&active_doc_id].doc.lock().expect("doc lock");
+            let actual: Vec<NaiveMatch> = (0..app.search.matches.len())
+                .map(|idx| {
+                    let m = app
+                        .search
+                        .resolve_match_at(&doc_guard, idx)
+                        .expect("resolvable match");
+                    NaiveMatch {
+                        block_idx: m.block_idx,
+                        raw_range: m.raw_range,
+                        matched_text: m.matched_text,
+                        expected_replacement: m.expanded_replacement,
+                    }
                 })
                 .collect();
+            let block_count = doc_guard.block_count();
+            drop(doc_guard);
             assert_eq!(
                 actual, expected_matches,
                 "step {step} ({action:?}): search matches diverged from independent naive oracle"
@@ -797,23 +792,23 @@ fn assert_search_matches_model(
                 app.search.preview_override, model.preview_override,
                 "step {step} ({action:?}): preview_override diverged"
             );
-            if !expected_matches.is_empty() {
-                assert_eq!(
-                    count_highlighted_minimap_matches(&app.search.minimap_data),
-                    expected_matches.len(),
-                    "step {step} ({action:?}): every active search match must appear on the minimap"
-                );
-            }
+            let (indexed_total, _) =
+                BlockMatchRun::range_summary(&app.search.block_runs, 0..block_count);
+            assert_eq!(
+                indexed_total,
+                expected_matches.len(),
+                "step {step} ({action:?}): sparse BlockMatchRun index diverged from active matches"
+            );
         }
     }
 
     // Verify wgpu highlight overlay coherence: empty whenever Search panel is hidden or empty,
-    // exact match spans + single focused flag whenever Search panel is visible with matches.
+    // exact compact match spans + focused_idx whenever Search panel is visible with matches.
     let overlay: Arc<SearchHighlightOverlay> = app.services.search_highlights.load_full();
     let search_visible = model.left_panel_open && model.left_drawer == LeftDrawer::Search;
     if !search_visible || app.search.matches.is_empty() {
         assert!(
-            overlay.spans.is_empty(),
+            overlay.is_empty(),
             "step {step} ({action:?}): stale wgpu search highlight overlay leaked when Search hidden/empty"
         );
     } else {
@@ -822,9 +817,8 @@ fn assert_search_matches_model(
             snap.active_doc_id.map(|d| d.0),
             "step {step} ({action:?}): highlight overlay doc_id must match active doc"
         );
-        assert_eq!(overlay.spans.len(), app.search.matches.len());
-        let focused_count = overlay.spans.iter().filter(|s| s.is_focused).count();
-        assert_eq!(focused_count, usize::from(app.search.focused_idx.is_some()));
+        assert_eq!(overlay.len(), app.search.matches.len());
+        assert_eq!(overlay.focused_idx, app.search.focused_idx);
     }
 }
 

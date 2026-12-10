@@ -7,10 +7,10 @@ use super::{
     LeftDrawer, Message, OpenDocument, RightDrawer,
 };
 use crate::doc_map::{
-    DocumentMapData, build_document_map, compute_document_map_layout, viewport_bracket_y_range,
+    DocumentMapMatches, DocumentMapSource, VIRTUAL_WINDOW_BLOCK_THRESHOLD,
+    viewport_bracket_y_range_for_source,
 };
 use crate::doc_widget::{DocumentSignal, LiveTabModel};
-use crate::match_review::MatchAnchor;
 use crate::render_list::{VisibleImageRect, compute_image_display_rect};
 use crate::settings::DocumentCitationSettings;
 use crate::workspace::{DocId, PaneId, SplitAxis, TabId};
@@ -182,14 +182,16 @@ impl FolioApp {
         let measure = self.typo.measure_px.min((vp_w - 96.0).max(240.0));
         let margin_x = ((vp_w - measure) * 0.5).max(48.0);
         let top_pad = 48.0_f64;
-        let doc_top = (tab.scroll_y - top_pad).max(0.0);
+        let max_scroll = (doc.total_height() - f64::from(vp_h) + 200.0).max(0.0);
+        let scroll_y = tab.scroll_y.clamp(0.0, max_scroll);
+        let doc_top = (scroll_y - top_pad).max(0.0);
         let vis = doc.visible_blocks(doc_top, f64::from(vp_h) + 180.0);
         let mut out = Vec::new();
         for idx in vis {
             if let BlockData::Image { ref path, .. } = doc.block(idx).data {
                 let key = path.trim();
                 if let Some(cached) = self.image_cache.get(key) {
-                    let block_y = (doc.block_y_offset(idx) + top_pad - tab.scroll_y) as f32;
+                    let block_y = (doc.block_y_offset(idx) + top_pad - scroll_y) as f32;
                     let (x, y, width, height) = compute_image_display_rect(
                         margin_x,
                         measure,
@@ -625,7 +627,11 @@ impl FolioApp {
         let buf = DocumentBuffer::from_markdown("# Untitled\n\n");
         let words = buf.total_words();
         let paragraphs = buf.non_empty_block_count();
-        let headings = extract_headings(&buf);
+        let headings = if buf.block_count() <= VIRTUAL_WINDOW_BLOCK_THRESHOLD {
+            extract_headings(&buf)
+        } else {
+            Vec::new()
+        };
         let outline_version = buf.version();
         self.documents.insert(
             id,
@@ -667,7 +673,11 @@ impl FolioApp {
         let buf = load_document_from_text(Some(&path), &contents);
         let words = buf.total_words();
         let paragraphs = buf.non_empty_block_count();
-        let headings = extract_headings(&buf);
+        let headings = if buf.block_count() <= VIRTUAL_WINDOW_BLOCK_THRESHOLD {
+            extract_headings(&buf)
+        } else {
+            Vec::new()
+        };
         let outline_version = buf.version();
         let cites = extract_document_citations(&buf);
         self.submit_convergence_snapshot(buf.snapshot(), ConvergenceScope::OnlyUnmeasured);
@@ -763,22 +773,25 @@ impl FolioApp {
         }
     }
 
-    /// Rebuilds the unified left-panel [`DocumentMapData`] for the active document and active
-    /// [`LeftDrawer`] mode (`Outline` monochrome, `Search` amber matches, or `Spelling` red issues).
+    /// Refreshes the zero-copy SumTree-backed [`DocumentMapSource`] for the active document
+    /// and active [`LeftDrawer`] mode in O(1) (Outline / Search) or O(misspelled issues) (Spelling).
     pub(super) fn refresh_active_doc_map(&mut self) {
         let Some((doc_id, doc_arc)) = self.active_doc_id().and_then(|id| {
             self.documents
                 .get(&id)
                 .map(|open| (id, Arc::clone(&open.doc)))
         }) else {
-            self.doc_map_data = Arc::new(DocumentMapData::default());
+            self.doc_map_source = Arc::new(DocumentMapSource::empty());
             self.doc_map_key = None;
             return;
         };
         let Ok(buf) = doc_arc.lock() else {
             return;
         };
+        let snapshot = buf.snapshot();
         let ver = buf.version();
+        drop(buf);
+
         let mut aspects = std::collections::HashMap::with_capacity(self.image_cache.len());
         for (path, cached) in &self.image_cache {
             if cached.height > 0 {
@@ -787,34 +800,34 @@ impl FolioApp {
                 aspects.insert(path.clone(), ratio);
             }
         }
-        let anchors: Vec<MatchAnchor> = match self.chrome.left_drawer_tab {
-            LeftDrawer::Outline => Vec::new(),
-            LeftDrawer::Search => self
-                .search
-                .matches
-                .iter()
-                .map(|m| MatchAnchor {
-                    block_idx: m.block_idx,
-                    raw_range: m.raw_range.clone(),
-                })
-                .collect(),
+        self.doc_map_match_revision = self.doc_map_match_revision.saturating_add(1);
+        let rev = self.doc_map_match_revision;
+        let matches = match self.chrome.left_drawer_tab {
+            LeftDrawer::Outline => DocumentMapMatches {
+                revision: 0,
+                ..DocumentMapMatches::default()
+            },
+            LeftDrawer::Search => DocumentMapMatches::from_search(
+                Arc::clone(&self.search.matches),
+                Arc::clone(&self.search.block_runs),
+                rev,
+            ),
             LeftDrawer::Spelling => {
                 if self.spellcheck_enabled {
-                    self.services
-                        .spell_cache
-                        .doc_issues()
-                        .iter()
-                        .map(|i| MatchAnchor {
-                            block_idx: i.block,
-                            raw_range: i.raw_range.clone(),
-                        })
-                        .collect()
+                    let issues = self.services.spell_cache.doc_issues();
+                    DocumentMapMatches::from_spell_issues(&issues, self.last_spell_revision.max(1))
                 } else {
-                    Vec::new()
+                    DocumentMapMatches::default()
                 }
             }
         };
-        self.doc_map_data = Arc::new(build_document_map(&buf, &anchors, &aspects));
+        self.doc_map_source = Arc::new(DocumentMapSource {
+            snapshot,
+            matches: Arc::new(matches),
+            image_aspects: Arc::new(aspects),
+            doc_id: doc_id.0,
+            doc_version: ver,
+        });
         self.doc_map_key = Some((doc_id, ver, self.chrome.left_drawer_tab));
     }
 
@@ -931,8 +944,12 @@ impl FolioApp {
             return Task::none();
         };
         let collapsed = self.active_collapsed_headings();
-        let layout = compute_document_map_layout(&self.doc_map_data, &collapsed, 296.0);
-        let Some((min_y, max_y)) = viewport_bracket_y_range(&layout, &vp_blocks) else {
+        let Some((min_y, max_y, total_height)) = viewport_bracket_y_range_for_source(
+            &self.doc_map_source,
+            &collapsed,
+            &vp_blocks,
+            296.0,
+        ) else {
             return Task::none();
         };
         let default_h = match self.chrome.left_drawer_tab {
@@ -943,7 +960,7 @@ impl FolioApp {
             .or(self.last_doc_map_viewport_height)
             .unwrap_or(default_h)
             .max(120.0);
-        let max_map_scroll = (layout.total_height - vis_h).max(0.0);
+        let max_map_scroll = (total_height - vis_h).max(0.0);
         let target_map_y = ((min_y + max_y) * 0.5 - vis_h * 0.5).clamp(0.0, max_map_scroll);
         let scroll_id = match self.chrome.left_drawer_tab {
             LeftDrawer::Outline => "outline-map-scroll",

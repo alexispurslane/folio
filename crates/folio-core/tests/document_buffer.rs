@@ -639,3 +639,44 @@ fn move_block_range_reorders_heading_subtrees_preserving_ids_heights_and_atomic_
     let redone_ids: Vec<u64> = (0..doc.block_count()).map(|i| doc.block(i).id).collect();
     assert_eq!(redone_ids, moved_ids);
 }
+
+#[test]
+fn sum_tree_heading_queries_resolve_sections_and_ancestors_in_log_time() {
+    let mut blocks = Vec::new();
+    blocks.push(BlockData::heading(1, "Part One"));
+    for i in 0..40 {
+        blocks.push(BlockData::text(format!("Intro paragraph {i}")));
+    }
+    blocks.push(BlockData::heading(2, "Section 1.1"));
+    for i in 0..35 {
+        blocks.push(BlockData::text(format!("Sec 1.1 paragraph {i}")));
+    }
+    blocks.push(BlockData::heading(3, "Sub 1.1.a"));
+    for i in 0..25 {
+        blocks.push(BlockData::text(format!("Sub paragraph {i}")));
+    }
+    blocks.push(BlockData::heading(2, "Section 1.2"));
+    blocks.push(BlockData::text("Sec 1.2 body"));
+    blocks.push(BlockData::heading(1, "Part Two"));
+    blocks.push(BlockData::text("Part Two body"));
+
+    let doc = DocumentBuffer::from_blocks(blocks);
+    doc.check_invariants();
+    assert_eq!(doc.heading_count(), 5);
+    assert_eq!(doc.section_end_index(0, 1), 105);
+    assert_eq!(doc.section_end_index(41, 2), 103);
+    assert_eq!(doc.section_end_index(77, 3), 103);
+    assert_eq!(doc.section_end_index(103, 2), 105);
+    assert_eq!(doc.section_end_index(105, 1), doc.block_count());
+
+    assert_eq!(doc.prev_heading_before(0), None);
+    assert_eq!(doc.prev_heading_before(40), Some((0, 1)));
+    assert_eq!(doc.prev_heading_before(76), Some((41, 2)));
+    assert_eq!(doc.prev_heading_before(100), Some((77, 3)));
+    assert_eq!(doc.prev_heading_before(104), Some((103, 2)));
+    assert_eq!(doc.prev_heading_before(106), Some((105, 1)));
+
+    let locs = doc.collect_heading_locs();
+    let indices: Vec<(usize, u8)> = locs.into_iter().map(|(i, _, l)| (i, l)).collect();
+    assert_eq!(indices, vec![(0, 1), (41, 2), (77, 3), (103, 2), (105, 1)]);
+}

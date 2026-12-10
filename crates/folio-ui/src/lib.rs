@@ -8,6 +8,7 @@ pub mod icons;
 pub mod kit;
 pub mod match_review;
 pub mod render_list;
+pub mod search_worker;
 pub mod settings;
 pub mod spell_minimap;
 pub mod theme;
@@ -16,10 +17,12 @@ pub mod workspace;
 
 pub use app::{FolioApp, LeftDrawer, RightDrawer, run};
 pub use doc_map::{
-    DocumentMapBlock, DocumentMapBlockKind, DocumentMapData, DocumentMapHit, DocumentMapItem,
-    DocumentMapItemVisual, DocumentMapLayout, DocumentMapPill, UnifiedDocumentMap,
-    UnifiedDocumentMapHandlers, UnifiedDocumentMapView, build_document_map,
-    compute_document_map_layout, focused_document_map_y, hit_test_document_map,
+    DocumentMapBacking, DocumentMapBlock, DocumentMapBlockKind, DocumentMapData, DocumentMapHit,
+    DocumentMapItem, DocumentMapItemVisual, DocumentMapLayout, DocumentMapMatches, DocumentMapPill,
+    DocumentMapSource, UnifiedDocumentMap, UnifiedDocumentMapHandlers, UnifiedDocumentMapView,
+    VIRTUAL_WINDOW_BLOCK_THRESHOLD, WordPillLru, build_document_map, compute_document_map_layout,
+    compute_source_layout_window, focused_document_map_y, focused_source_map_y,
+    hit_test_document_map, viewport_bracket_y_range_for_source,
 };
 pub use font_preview::{
     FontPreviewKey, FontPreviewViewport, RenderedFontPreview, render_font_preview_handle,
@@ -51,6 +54,10 @@ pub use render_list::{
     SearchHighlightOverlay, SearchHighlightSpan, SpellFrameParams, UiBlockCache, VisibleBlockRect,
     VisibleCitationRect, VisibleImageRect, build_document_frame, citation_popup_rect,
     compute_image_display_rect, resolve_gripper_target,
+};
+pub use search_worker::{
+    BlockMatchRun, ReadyReplaceAllBatch, ReplaceAllRequest, SYNC_SEARCH_BLOCK_THRESHOLD,
+    SearchRequest, SearchSnapshotMeta, SearchWorker, SharedSearchCache,
 };
 pub use theme::{PaperTheme, ThemePalette};
 pub use wgpu_doc::{DOCUMENT_SHADER_WGSL, DocumentPipeline, DocumentPrimitive, SharedGlyphAtlas};

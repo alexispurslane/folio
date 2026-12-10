@@ -8,7 +8,9 @@ mod prose;
 
 use crate::theme::{PaperTheme, ThemePalette};
 use bytemuck::{Pod, Zeroable};
-use folio_core::{BlockData, BlockType, CitationToken, DocPos, DocumentBuffer, EditorSession};
+use folio_core::{
+    BlockData, BlockType, CitationToken, DocPos, DocumentBuffer, EditorSession, SearchMatchSpan,
+};
 use folio_spell::{ActiveWordGhost, SharedSpellCache};
 use folio_typo::{
     AlignmentMode, ArticleFont, BULLET_INDENT_PX, GlyphAtlas, MathLayoutEngine, NUMBERED_INDENT_PX,
@@ -175,21 +177,53 @@ pub struct SearchHighlightSpan {
 }
 
 /// Active Search panel highlight overlay for one document, read lock-free during `draw()`.
+/// Shares the compact `Arc<Vec<SearchMatchSpan>>` from `SharedSearchCache` in O(1).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SearchHighlightOverlay {
     pub doc_id: u64,
-    pub spans: Vec<SearchHighlightSpan>,
+    pub matches: Arc<Vec<SearchMatchSpan>>,
+    pub focused_idx: Option<usize>,
 }
 
 impl SearchHighlightOverlay {
-    /// Returns the sorted slice of search highlight spans belonging to `block_idx` in O(log M).
-    pub fn spans_for_block(&self, block_idx: usize) -> &[SearchHighlightSpan] {
-        let start = self.spans.partition_point(|s| s.block_idx < block_idx);
+    /// Builds an overlay from explicit `SearchHighlightSpan` test fixtures.
+    pub fn from_spans(doc_id: u64, spans: Vec<SearchHighlightSpan>) -> Self {
+        let focused_idx = spans.iter().position(|s| s.is_focused);
+        let matches = spans
+            .into_iter()
+            .filter_map(|s| {
+                Some(SearchMatchSpan {
+                    block_idx: u32::try_from(s.block_idx).ok()?,
+                    start: u32::try_from(s.raw_range.start).ok()?,
+                    end: u32::try_from(s.raw_range.end).ok()?,
+                })
+            })
+            .collect();
+        Self {
+            doc_id,
+            matches: Arc::new(matches),
+            focused_idx,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.matches.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.matches.is_empty()
+    }
+
+    /// Returns `(slice, first_match_index)` for `block_idx` in O(log M) with zero allocation.
+    pub fn spans_for_block(&self, block_idx: usize) -> (&[SearchMatchSpan], usize) {
+        let start = self
+            .matches
+            .partition_point(|s| (s.block_idx as usize) < block_idx);
         let mut end = start;
-        while end < self.spans.len() && self.spans[end].block_idx == block_idx {
+        while end < self.matches.len() && (self.matches[end].block_idx as usize) == block_idx {
             end += 1;
         }
-        &self.spans[start..end]
+        (&self.matches[start..end], start)
     }
 }
 
@@ -365,11 +399,11 @@ pub(super) struct BlockDisplayHighlights {
 }
 
 impl<F> FrameContext<'_, F> {
-    pub(super) fn panel_search_spans(&self, block_idx: usize) -> &[SearchHighlightSpan] {
+    pub(super) fn has_panel_search_spans(&self, block_idx: usize) -> bool {
         self.params
             .search_highlights
             .as_deref()
-            .map_or(&[], |ov| ov.spans_for_block(block_idx))
+            .is_some_and(|ov| !ov.spans_for_block(block_idx).0.is_empty())
     }
 
     pub(super) fn block_selection_and_search_ranges(
@@ -387,14 +421,22 @@ impl<F> FrameContext<'_, F> {
             .as_ref()
             .and_then(|r| decorations::intersect_docpos_to_display(r, block_idx, raw_len, proj));
         let panel_search = self
-            .panel_search_spans(block_idx)
-            .iter()
-            .map(|s| {
-                let start = proj.raw_to_display(s.raw_range.start.min(raw_len));
-                let end = proj.raw_to_display(s.raw_range.end.min(raw_len));
-                (start..end, s.is_focused)
+            .params
+            .search_highlights
+            .as_deref()
+            .map(|ov| {
+                let (slice, base) = ov.spans_for_block(block_idx);
+                slice
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| {
+                        let start = proj.raw_to_display((s.start as usize).min(raw_len));
+                        let end = proj.raw_to_display((s.end as usize).min(raw_len));
+                        (start..end, ov.focused_idx == Some(base + i))
+                    })
+                    .collect()
             })
-            .collect();
+            .unwrap_or_default();
         BlockDisplayHighlights {
             sel,
             isearch,

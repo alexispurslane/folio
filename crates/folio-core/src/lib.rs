@@ -26,8 +26,9 @@ pub use markdown::{
     project_block_data, reconcile_bibliography, replace_inline_citations, resolve_citation_label,
 };
 pub use search::{
-    IgnoredMatch, SearchIgnoreSet, SearchMatch, SearchQuery, SearchQueryKey,
-    adapt_replacement_case, escape_regex_literal, find_document_matches,
-    regex_pattern_has_uppercase_literal, replace_all_search_matches, replace_search_match,
+    CompiledSearchPattern, IgnoredMatch, SearchIgnoreSet, SearchMatch, SearchMatchSpan,
+    SearchQuery, SearchQueryKey, adapt_replacement_case, apply_precomputed_replacements,
+    escape_regex_literal, find_document_matches, regex_pattern_has_uppercase_literal,
+    replace_all_search_matches, replace_search_match,
 };
 pub use sum_tree::{BlockRangeIter, BlockSumTree, BlockSummary};
