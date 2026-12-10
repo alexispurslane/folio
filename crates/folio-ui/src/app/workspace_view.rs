@@ -201,12 +201,13 @@ impl FolioApp {
             pane_id: pane_id.0,
             flags: DocumentWidgetFlags::NONE
                 .with_focused(is_focused)
-                .with_accepts_keyboard(is_focused && self.input.editor_has_focus && !modal_open)
+                .with_accepts_keyboard(is_focused && !modal_open)
                 .with_autocomplete_open(ac_open)
                 .with_block_menu_open(self.block_menu.is_some())
                 .with_block_drag_pending(drag_for_pane.is_some())
                 .with_spellcheck_enabled(self.spellcheck_enabled)
                 .with_typewriter_scroll(self.typewriter_scroll),
+            focused_editor_pane: Arc::clone(&self.input.focused_editor_pane),
             block_drag_active: drag_for_pane.filter(|d| d.moved).map(|d| d.from_block),
             drop_indicator_y: drag_for_pane.and_then(|d| d.drop_indicator_y),
             focused_spell_issue: is_focused

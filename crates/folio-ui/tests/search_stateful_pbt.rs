@@ -1017,7 +1017,7 @@ fn send_key_event(app: &mut FolioApp, ev: Event) {
 /// Clicks the `text_input` identified by `id_str`, selects all via `Ctrl+A`, deletes via
 /// `Backspace`, and types `text` via real `Simulator::typewrite` keyboard events.
 fn replace_input_via_ui(app: &mut FolioApp, id_str: &'static str, text: &str) {
-    // Frame 1: click input (focuses input + sidebar FocusScope broadcasts BlurEditor).
+    // Frame 1: click input (focuses input + DocumentWidget blurs itself on outside click).
     let click_msgs = {
         let mut sim = build_sim(app);
         sim.click(iced_test::selector::id(id_str))

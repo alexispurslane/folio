@@ -120,7 +120,6 @@ impl FolioApp {
             self.window_outer_radius(),
             0.24,
             Message::CloseCitationEditor,
-            Message::BlurEditor,
         )
     }
 
@@ -834,7 +833,6 @@ impl FolioApp {
             self.window_outer_radius(),
             0.28,
             Message::CloseKillRingPicker,
-            Message::BlurEditor,
         )
     }
 }

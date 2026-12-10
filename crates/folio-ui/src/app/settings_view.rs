@@ -86,7 +86,6 @@ impl FolioApp {
             self.window_outer_radius(),
             0.22,
             Message::CloseSettings,
-            Message::BlurEditor,
         )
     }
 

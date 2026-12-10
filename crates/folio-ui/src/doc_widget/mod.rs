@@ -28,10 +28,12 @@ use folio_spell::{
 use folio_typo::{MathLayoutEngine, ParagraphLayoutEngine, RasterMode, Rect, TypographyConfig};
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::renderer;
+use iced::advanced::widget::operation::{Focusable, Operation};
 use iced::advanced::widget::tree::{self, Tree};
 use iced::advanced::{Clipboard, Shell, Widget};
 use iced::keyboard;
 use iced::mouse;
+use iced::widget::Id;
 use iced::{Element, Event, Length, Rectangle, Size};
 use iced_wgpu::primitive::Renderer as PrimitiveRenderer;
 use input::UpdateContext;
@@ -454,9 +456,14 @@ impl std::ops::BitOrAssign for DocumentWidgetFlags {
 }
 
 /// Custom Iced widget rendering a two-level typed-block document via direct `wgpu` `Primitive`.
+///
+/// Participates in Iced's native [`Focusable`] protocol through a shared atomic focused-pane ID
+/// (`0` = blurred, `pane_id` = focused) so clicks and `operation::focus` coordinate symmetrically
+/// with every Iced `TextInput` without losing focus across sidebar toggles or pane splits.
 pub struct DocumentWidget<Message> {
     pub pane_id: u64,
     pub flags: DocumentWidgetFlags,
+    pub focused_editor_pane: Arc<AtomicU64>,
     pub block_drag_active: Option<usize>,
     pub drop_indicator_y: Option<f32>,
     pub focused_spell_issue: Option<(usize, Range<usize>)>,
@@ -469,16 +476,77 @@ pub struct DocumentWidget<Message> {
     pub on_signal: Box<dyn Fn(DocumentSignal) -> Message>,
 }
 
+impl<Message> DocumentWidget<Message> {
+    /// Stable Iced focus widget [`Id`] registered in [`Widget::operate`] for `pane_id`.
+    pub fn focus_id(pane_id: u64) -> Id {
+        Id::from(format!("doc-pane-{pane_id}"))
+    }
+
+    /// Returns `true` when this pane holds Iced keyboard focus and no modal overlay blocks input.
+    pub(super) fn is_keyboard_focused(&self) -> bool {
+        self.flags.is_accepts_keyboard()
+            && self.focused_editor_pane.load(Ordering::Acquire) == self.pane_id
+    }
+}
+
+struct DocumentFocusState {
+    pane_id: u64,
+    focused_editor_pane: Arc<AtomicU64>,
+}
+
+impl Focusable for DocumentFocusState {
+    fn is_focused(&self) -> bool {
+        self.focused_editor_pane.load(Ordering::Acquire) == self.pane_id
+    }
+
+    fn focus(&mut self) {
+        self.focused_editor_pane
+            .store(self.pane_id, Ordering::Release);
+    }
+
+    fn unfocus(&mut self) {
+        let _ = self.focused_editor_pane.compare_exchange(
+            self.pane_id,
+            0,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+}
+
 impl<Message, Theme, Renderer> Widget<Message, Theme, Renderer> for DocumentWidget<Message>
 where
     Renderer: iced::advanced::graphics::core::Renderer + PrimitiveRenderer,
 {
     fn tag(&self) -> tree::Tag {
-        tree::Tag::stateless()
+        tree::Tag::of::<DocumentFocusState>()
     }
 
     fn state(&self) -> tree::State {
-        tree::State::None
+        tree::State::new(DocumentFocusState {
+            pane_id: self.pane_id,
+            focused_editor_pane: Arc::clone(&self.focused_editor_pane),
+        })
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        let state = tree.state.downcast_mut::<DocumentFocusState>();
+        state.pane_id = self.pane_id;
+        if !Arc::ptr_eq(&state.focused_editor_pane, &self.focused_editor_pane) {
+            state.focused_editor_pane = Arc::clone(&self.focused_editor_pane);
+        }
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        _renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        let state = tree.state.downcast_mut::<DocumentFocusState>();
+        let id = Self::focus_id(self.pane_id);
+        operation.focusable(Some(&id), layout.bounds(), state);
     }
 
     fn size(&self) -> Size<Length> {
@@ -584,7 +652,7 @@ where
             focus_dimming: self.focus_dimming,
             typewriter_scroll: self.flags.is_typewriter_scroll(),
             ime_preedit: tab.ime_preedit.clone(),
-            show_caret: self.flags.is_accepts_keyboard(),
+            show_caret: self.is_keyboard_focused(),
             drop_indicator_y: self.drop_indicator_y,
             dragging_block: self.block_drag_active,
             selected_blocks: tab.selected_blocks.clone(),
@@ -595,9 +663,7 @@ where
                 dict_epoch: self.services.spell_dict_epoch.load(Ordering::Acquire),
                 enabled: self.flags.is_spellcheck_enabled(),
                 focused_issue: self.focused_spell_issue.clone(),
-                active_ghost: if self.flags.is_accepts_keyboard()
-                    && !self.flags.is_autocomplete_open()
-                {
+                active_ghost: if self.is_keyboard_focused() && !self.flags.is_autocomplete_open() {
                     tab.active_word_ghost.clone()
                 } else {
                     None

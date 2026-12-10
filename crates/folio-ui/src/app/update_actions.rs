@@ -384,26 +384,29 @@ impl FolioApp {
             }
             Message::BlockMenuConvert(pane_id, block_idx, target_type) => {
                 self.block_menu = None;
-                self.input.editor_has_focus = true;
-                self.apply_block_menu_op(pane_id, block_idx, |doc, targets, cur| {
+                let focus_task = self.focus_editor();
+                let op_task = self.apply_block_menu_op(pane_id, block_idx, |doc, targets, cur| {
                     doc.convert_blocks_type(targets, target_type, cur)
                         .new_cursor
-                })
+                });
+                Task::batch([focus_task, op_task])
             }
             Message::BlockMenuDuplicate(pane_id, block_idx) => {
                 self.block_menu = None;
-                self.input.editor_has_focus = true;
-                self.apply_block_menu_op(pane_id, block_idx, |doc, targets, cur| {
+                let focus_task = self.focus_editor();
+                let op_task = self.apply_block_menu_op(pane_id, block_idx, |doc, targets, cur| {
                     doc.duplicate_blocks(targets, cur).new_cursor
-                })
+                });
+                Task::batch([focus_task, op_task])
             }
             Message::BlockMenuDelete(pane_id, block_idx) => {
                 self.block_menu = None;
                 self.hovered_block = None;
-                self.input.editor_has_focus = true;
-                self.apply_block_menu_op(pane_id, block_idx, |doc, targets, cur| {
+                let focus_task = self.focus_editor();
+                let op_task = self.apply_block_menu_op(pane_id, block_idx, |doc, targets, cur| {
                     doc.delete_blocks(targets, cur).new_cursor
-                })
+                });
+                Task::batch([focus_task, op_task])
             }
             _ => Task::none(),
         }
@@ -431,10 +434,10 @@ impl FolioApp {
         block_type: BlockType,
     ) -> Task<Message> {
         self.insert_picker = None;
-        self.input.editor_has_focus = true;
+        let focus_task = self.focus_editor();
         let block_data = if block_type == BlockType::Image {
             let Some((path, alt)) = self.pick_and_load_image("Insert Image") else {
-                return Task::none();
+                return focus_task;
             };
             BlockData::Image {
                 alt,
@@ -445,7 +448,7 @@ impl FolioApp {
             block_type.default_data()
         };
 
-        self.edit_pane_doc_and_refresh(pane_id, |tab, doc| {
+        let edit_task = self.edit_pane_doc_and_refresh(pane_id, |tab, doc| {
             let prev_block = tab.session.cursor.block;
             if prev_block < doc.block_count() {
                 doc.commit_transient_edit(prev_block);
@@ -456,22 +459,24 @@ impl FolioApp {
             tab.session.clear_selection();
             tab.selected_blocks.clear();
             tab.scroll_caret_into_view(doc);
-        })
+        });
+        Task::batch([focus_task, edit_task])
     }
 
     fn replace_image_block(&mut self, pane_id: PaneId, block_idx: usize) -> Task<Message> {
         self.dismiss_pane_popups();
-        self.input.editor_has_focus = true;
+        let focus_task = self.focus_editor();
         let Some((path_str, alt)) = self.pick_and_load_image("Replace Image") else {
-            return Task::none();
+            return focus_task;
         };
 
-        self.edit_pane_doc_and_refresh(pane_id, |tab, doc| {
+        let edit_task = self.edit_pane_doc_and_refresh(pane_id, |tab, doc| {
             let cur = tab.session.cursor;
             let out = doc.set_image_block(block_idx, path_str, alt, cur);
             tab.session.cursor = out.new_cursor;
             tab.session.clear_selection();
-        })
+        });
+        Task::batch([focus_task, edit_task])
     }
 
     fn handle_block_gripper_press(
@@ -615,12 +620,15 @@ impl FolioApp {
         };
         let moved_any = self.commit_block_drag_move(&tab_arc, &drag);
         self.hovered_block = None;
-        self.input.editor_has_focus = true;
+        let focus_task = self.focus_editor();
         if moved_any {
             self.mark_document_dirty(tab_entry.doc_id);
-            return self.refresh_document_citations(tab_entry.doc_id, false);
+            return Task::batch([
+                focus_task,
+                self.refresh_document_citations(tab_entry.doc_id, false),
+            ]);
         }
-        Task::none()
+        focus_task
     }
 
     fn commit_block_drag_move(
@@ -685,8 +693,10 @@ impl FolioApp {
             Message::ContextCopy => self.run_context_command(EditorCommand::CopyRegion, false),
             Message::ContextPaste => {
                 self.context_menu = None;
-                self.input.editor_has_focus = true;
-                clipboard::read().map(Message::ContextPasteReady)
+                Task::batch([
+                    self.focus_editor(),
+                    clipboard::read().map(Message::ContextPasteReady),
+                ])
             }
             Message::ContextPasteReady(clip) => self.paste_clipboard_into_focused_pane(clip),
             Message::ContextSelectAll => {
@@ -768,8 +778,7 @@ impl FolioApp {
             Message::OpenCitationEditor(cite_key) => self.open_citation_editor(cite_key),
             Message::CloseCitationEditor => {
                 self.editing_citation = None;
-                self.input.editor_has_focus = true;
-                Task::none()
+                self.focus_editor()
             }
             Message::EnrichFromEditor => {
                 if let Some(ref mut ed) = self.editing_citation {
@@ -935,9 +944,9 @@ impl FolioApp {
         if self.is_right_drawer_open(RightDrawer::AllBookmarks) {
             let _ = self.refresh_bookmarks_drawer_cache();
         }
-        self.input.editor_has_focus = true;
+        let focus_task = self.focus_editor();
         self.status_toast = format!("Saved citation metadata for @{}", ed.cite_key);
-        self.reformat_all_open_documents()
+        Task::batch([focus_task, self.reformat_all_open_documents()])
     }
 
     pub(super) fn update_kill_ring(&mut self, message: Message) -> Task<Message> {
@@ -951,23 +960,22 @@ impl FolioApp {
             Message::KillRingPick(ring_index) => self.pick_kill_ring_entry(ring_index),
             Message::CloseKillRingPicker => {
                 self.kill_ring_picker = None;
-                self.input.editor_has_focus = true;
-                Task::none()
+                self.focus_editor()
             }
             _ => Task::none(),
         }
     }
 
     fn pick_kill_ring_entry(&mut self, ring_index: usize) -> Task<Message> {
-        self.input.editor_has_focus = true;
+        let focus_task = self.focus_editor();
         let Some(picker) = self.kill_ring_picker.take() else {
-            return Task::none();
+            return focus_task;
         };
         let Some(tab_entry) = self.workspace.active_tab_of(picker.pane_id) else {
-            return Task::none();
+            return focus_task;
         };
         let Some(tab_arc) = self.tab_models.get(&tab_entry.tab_id).cloned() else {
-            return Task::none();
+            return focus_task;
         };
         let doc_id = tab_entry.doc_id;
         if let Ok(mut tab) = tab_arc.lock() {
@@ -977,7 +985,7 @@ impl FolioApp {
             }
         }
         self.mark_document_dirty(doc_id);
-        self.refresh_document_citations(doc_id, false)
+        Task::batch([focus_task, self.refresh_document_citations(doc_id, false)])
     }
 
     pub(super) fn update_spellcheck(&mut self, message: Message) -> Task<Message> {
@@ -991,7 +999,6 @@ impl FolioApp {
             } => self.apply_spell_suggestion(block, raw_range, &word, &replacement),
             Message::AddWordToDictionary(word) => {
                 self.context_menu = None;
-                self.input.editor_has_focus = true;
                 if self.personal_dict.add_word(&word) {
                     let _ = self.personal_dict.save_default();
                     self.services
@@ -1004,11 +1011,10 @@ impl FolioApp {
                     self.resubmit_active_spell_job();
                     self.status_toast = format!("Added \"{word}\" to personal dictionary");
                 }
-                Task::none()
+                self.focus_editor()
             }
             Message::IgnoreWordInSession(word) => {
                 self.context_menu = None;
-                self.input.editor_has_focus = true;
                 let normalized = folio_spell::normalize_word_entry(&word);
                 let inserted = !normalized.is_empty()
                     && (self.session_ignore_words.insert(normalized.clone())
@@ -1024,13 +1030,13 @@ impl FolioApp {
                     self.resubmit_active_spell_job();
                     self.status_toast = format!("Ignoring \"{word}\" for this session");
                 }
-                Task::none()
+                self.focus_editor()
             }
             Message::StepSpellingIssue { forward } => self.step_spelling_issue(forward),
             Message::FocusSpellingIssueAt(idx) => {
                 self.context_menu = None;
-                self.input.editor_has_focus = true;
-                self.focus_spelling_issue(idx)
+                let focus_task = self.focus_editor();
+                Task::batch([focus_task, self.focus_spelling_issue(idx)])
             }
             Message::AutoCorrectFocusedIssue => self.autocorrect_focused_issue(),
             Message::AutoCorrectAllIssues => self.autocorrect_all_issues(),
@@ -1046,7 +1052,7 @@ impl FolioApp {
         replacement: &str,
     ) -> Task<Message> {
         self.context_menu = None;
-        self.input.editor_has_focus = true;
+        let focus_task = self.focus_editor();
         let mut mutated_doc = None;
         if let Some(tab_arc) = self.active_tab_model()
             && let Ok(mut tab) = tab_arc.lock()
@@ -1067,20 +1073,20 @@ impl FolioApp {
         self.focused_spell_issue = None;
         if let Some(id) = mutated_doc {
             self.mark_document_dirty(id);
-            return self.refresh_document_citations(id, false);
+            return Task::batch([focus_task, self.refresh_document_citations(id, false)]);
         }
-        Task::none()
+        focus_task
     }
 
     fn step_spelling_issue(&mut self, forward: bool) -> Task<Message> {
         self.context_menu = None;
-        self.input.editor_has_focus = true;
+        let focus_task = self.focus_editor();
         let issues = self.services.spell_cache.doc_issues();
         if issues.is_empty() {
             self.focused_spell_issue_idx = None;
             self.focused_spell_issue = None;
             self.status_toast = "No spelling issues in this document".into();
-            return Task::none();
+            return focus_task;
         }
         let next_idx = match self.focused_spell_issue_idx {
             Some(cur) if cur < issues.len() => {
@@ -1105,7 +1111,7 @@ impl FolioApp {
                 }
             }
         };
-        self.focus_spelling_issue(next_idx)
+        Task::batch([focus_task, self.focus_spelling_issue(next_idx)])
     }
 
     fn autocorrect_focused_issue(&mut self) -> Task<Message> {

@@ -10,7 +10,7 @@ use crate::doc_map::{
     DocumentMapMatches, DocumentMapSource, VIRTUAL_WINDOW_BLOCK_THRESHOLD,
     viewport_bracket_y_range_for_source,
 };
-use crate::doc_widget::{DocumentSignal, LiveTabModel};
+use crate::doc_widget::{DocumentSignal, DocumentWidget, LiveTabModel};
 use crate::render_list::{VisibleImageRect, compute_image_display_rect};
 use crate::settings::DocumentCitationSettings;
 use crate::workspace::{DocId, PaneId, SplitAxis, TabId};
@@ -61,15 +61,25 @@ impl FolioApp {
         }
     }
 
-    /// Returns keyboard focus to the active editor pane and unfocuses any chrome text input.
+    /// Updates the shared atomic focus stock to mark the active editor pane focused.
+    pub(super) fn mark_editor_focused(&self) {
+        self.input
+            .focused_editor_pane
+            .store(self.workspace.focused_pane.0, Ordering::Release);
+    }
+
+    /// Returns keyboard focus to the active editor pane via Iced's native `Focusable` protocol.
     pub(super) fn focus_editor(&mut self) -> Task<Message> {
-        self.input.editor_has_focus = true;
-        operation::focus(Id::new("workspace-root"))
+        let pane_id = self.workspace.focused_pane.0;
+        self.input
+            .focused_editor_pane
+            .store(pane_id, Ordering::Release);
+        operation::focus(DocumentWidget::<Message>::focus_id(pane_id))
     }
 
     /// Transfers keyboard focus from the editor to the chrome text input identified by `id`.
     pub(super) fn focus_chrome_input(&mut self, id: &'static str) -> Task<Message> {
-        self.input.editor_has_focus = false;
+        self.input.focused_editor_pane.store(0, Ordering::Release);
         operation::focus(Id::new(id))
     }
 
@@ -78,7 +88,7 @@ impl FolioApp {
         self.dismiss_pane_popups();
         self.hovered_block = None;
         self.autocomplete = None;
-        self.input.editor_has_focus = true;
+        self.mark_editor_focused();
         self.sync_active_document_views();
     }
 
@@ -238,7 +248,7 @@ impl FolioApp {
         &mut self,
     ) -> Option<(PaneId, DocId, Arc<Mutex<crate::doc_widget::LiveTabModel>>)> {
         self.context_menu = None;
-        self.input.editor_has_focus = true;
+        self.mark_editor_focused();
         let pane = self.workspace.focused_pane;
         let (doc_id, tab_arc) = self.active_tab_entry_and_model(pane)?;
         Some((pane, doc_id, tab_arc))

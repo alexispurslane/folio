@@ -794,3 +794,114 @@ fn typing_in_search_inputs_after_editor_click_never_types_into_document() {
         "clicking back into the editor must allow typing into the document again"
     );
 }
+
+#[test]
+fn document_widget_native_focusable_handles_same_frame_right_sidebar_split_panes_and_sidebar_toggles()
+ {
+    if std::env::var_os("ICED_TEST_BACKEND").is_none() {
+        // SAFETY: test-local initialization before constructing `Simulator`.
+        unsafe {
+            std::env::set_var("ICED_TEST_BACKEND", "tiny-skia");
+        }
+    }
+    let md = "# Essay\n\nUntouched prose body.\n";
+    let (mut app, _dir) = boot_test_app(md);
+    let _ = app.update(Message::SelectRightDrawer(
+        folio_ui::RightDrawer::AllBookmarks,
+    ));
+
+    // 1. Focus editor, then in ONE single Simulator batch click right-sidebar bookmarks-search
+    //    AND type immediately (zero intermediate app.update round-trip!).
+    let pane1 = app.inspect_ui_state().focused_pane.0;
+    sim_step(&mut app, |sim| {
+        assert!(
+            sim.find(iced_test::selector::id(format!("doc-pane-{pane1}")))
+                .is_ok(),
+            "DocumentWidget must register its Focusable widget id via Widget::operate"
+        );
+        let _ = sim.click(iced_test::selector::id(format!(
+            "workspace-pane-canvas-{pane1}"
+        )));
+    });
+    sim_step(&mut app, |sim| {
+        let _ = sim.click(iced_test::selector::id("bookmarks-search"));
+        sim.typewrite("heidegger");
+    });
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[1].1,
+        "Untouched prose body.",
+        "same-frame click + type in right-sidebar input must never leak into DocumentBuffer"
+    );
+
+    // 2. Click back into the editor, toggle Outline sidebar open and closed, and verify focus
+    //    survives structural widget Tree recreation without losing keyboard input.
+    sim_step(&mut app, |sim| {
+        let _ = sim.click(iced_test::selector::id(format!(
+            "workspace-pane-canvas-{pane1}"
+        )));
+    });
+    sim_step(&mut app, |sim| {
+        let _ = sim.click(iced_test::selector::id("titlebar-toggle-outline"));
+    });
+    let before = app.inspect_ui_state().active_doc_blocks;
+    sim_step(&mut app, |sim| {
+        sim.typewrite("Q");
+    });
+    assert_ne!(
+        app.inspect_ui_state().active_doc_blocks,
+        before,
+        "editor focus must survive toggling the left sidebar without dropping keyboard input"
+    );
+
+    // 3. Split into two panes and click back and forth between them; each pane's outside-click
+    //    compare_exchange must never clobber the sibling pane's newly acquired focus.
+    let _ = app.update(Message::NewTabInPane(folio_ui::PaneId(pane1)));
+    let _ = app.update(Message::TabDragStart(
+        folio_ui::PaneId(pane1),
+        1,
+        "Untitled 2".into(),
+    ));
+    let _ = app.update(Message::TabDropOn(
+        folio_ui::PaneId(pane1),
+        folio_ui::DropZone::Right,
+    ));
+    let pane_ids: Vec<u64> = app
+        .inspect_ui_state()
+        .panes
+        .iter()
+        .map(|p| p.pane_id.0)
+        .collect();
+    assert_eq!(pane_ids.len(), 2);
+    let (left_pane, right_pane) = (pane_ids[0], pane_ids[1]);
+
+    // Click right pane and immediately type in the same batch; then click left pane and type.
+    let right_before = app.inspect_ui_state().active_doc_blocks;
+    sim_step(&mut app, |sim| {
+        let _ = sim.click(iced_test::selector::id(format!(
+            "workspace-pane-canvas-{right_pane}"
+        )));
+        sim.typewrite("R");
+    });
+    assert_eq!(app.inspect_ui_state().focused_pane.0, right_pane);
+    assert_ne!(
+        app.inspect_ui_state().active_doc_blocks,
+        right_before,
+        "clicking right split pane must focus it without left pane's blur clobbering it"
+    );
+
+    sim_step(&mut app, |sim| {
+        let _ = sim.click(iced_test::selector::id(format!(
+            "workspace-pane-canvas-{left_pane}"
+        )));
+    });
+    let left_before = app.inspect_ui_state().active_doc_blocks;
+    sim_step(&mut app, |sim| {
+        sim.typewrite("L");
+    });
+    assert_eq!(app.inspect_ui_state().focused_pane.0, left_pane);
+    assert_ne!(
+        app.inspect_ui_state().active_doc_blocks,
+        left_before,
+        "clicking left split pane must focus it without right pane's blur clobbering it"
+    );
+}

@@ -34,4 +34,4 @@ Icon controls use `kit::icon_button` (toolbar/header toggles) or `kit::icon_step
 
 ## Focus ownership
 
-Chrome surfaces that host non-editor controls wrap their body in `kit::focus_scope(content, on_claim)`. Both sidebars use it once in `view_sidebar_shell`, and `kit::modal_dialog` applies it automatically to every modal card. When a click lands inside a focus scope or a descendant captures keyboard or IME input, the scope publishes `Message::BlurEditor`, so `DocumentWidget` never inspects sidebar geometry and text-input handlers do not clear editor focus manually.
+`DocumentWidget` participates directly in Iced's built-in `Focusable` protocol (`Widget::operate` and the standard left-click inside-focuses / outside-blurs rule) through a shared atomic focused-pane ID (`doc-pane-{pane_id}`). Sidebars and modals need no focus wrapper or blur message because clicking any `kit::text_field` blurs the editor on the same frame and `operation::focus` coordinates focus symmetrically across all `DocumentWidget` panes and Iced `TextInput` controls.

@@ -252,9 +252,10 @@ impl ChromeState {
     }
 }
 
-/// Global keyboard focus and modifier state tracked outside individual panes.
+/// Global keyboard focus and modifier state shared with `DocumentWidget`'s Iced `Focusable` state.
 pub(super) struct InputState {
-    pub(super) editor_has_focus: bool,
+    /// Active editor `PaneId` holding Iced keyboard focus (`0` when blurred or a chrome input is focused).
+    pub(super) focused_editor_pane: Arc<AtomicU64>,
     pub(super) shift_held: bool,
 }
 
@@ -580,7 +581,6 @@ pub enum Message {
     SelectSettingsTab(SettingsTab),
     CloseSettings,
     DismissOverlay,
-    BlurEditor,
     JumpToBlock(usize),
     BookmarksQueryChanged(String),
     BookmarksPageStep(isize),
@@ -1137,6 +1137,7 @@ impl FolioApp {
             &height_worker,
         );
 
+        let initial_focused_pane = init.workspace.focused_pane.0;
         let mut app = Self {
             workspace: init.workspace,
             documents: init.documents,
@@ -1200,7 +1201,7 @@ impl FolioApp {
             document_citations: settings.document_citations,
             font_preview_cache: None,
             input: InputState {
-                editor_has_focus: true,
+                focused_editor_pane: Arc::new(AtomicU64::new(initial_focused_pane)),
                 shift_held: false,
             },
             words_typed_today: cite.words_typed_today,

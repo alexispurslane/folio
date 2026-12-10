@@ -230,7 +230,8 @@ impl FolioApp {
             focus_dimming: self.focus_dimming,
             typewriter_scroll: self.typewriter_scroll,
             ime_preedit: None,
-            show_caret: is_focused && self.input.editor_has_focus,
+            show_caret: is_focused
+                && self.input.focused_editor_pane.load(Ordering::Acquire) == pane_id.0,
             drop_indicator_y: None,
             dragging_block: None,
             selected_blocks: tab.selected_blocks.clone(),

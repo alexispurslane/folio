@@ -81,7 +81,7 @@ fn view_sidebar_shell<'a>(
         .width(Length::Fill)
         .align_y(Alignment::Center);
 
-    let shell = container(
+    container(
         column![
             header_box,
             kit::hairline_h(p.border),
@@ -97,9 +97,8 @@ fn view_sidebar_shell<'a>(
     )
     .width(Length::Fixed(spec.width))
     .height(Length::Fill)
-    .style(move |_| kit::rounded_surface(p.chrome_bg, spec.radius));
-
-    kit::focus_scope(shell, Message::BlurEditor)
+    .style(move |_| kit::rounded_surface(p.chrome_bg, spec.radius))
+    .into()
 }
 
 impl FolioApp {

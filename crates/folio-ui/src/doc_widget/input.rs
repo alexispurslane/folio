@@ -16,6 +16,7 @@ use iced::keyboard::{self, key::Named};
 use iced::mouse;
 use iced::{Event, Rectangle};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 pub(super) struct UpdateContext<'a, 'b, Message> {
@@ -79,7 +80,7 @@ impl<Message> DocumentWidget<Message> {
                 self.handle_right_button_pressed(ctx.bounds, ctx.cursor, ctx.shell);
             }
             Event::InputMethod(ime_ev)
-                if self.flags.is_accepts_keyboard() && !ctx.shell.is_event_captured() =>
+                if self.is_keyboard_focused() && !ctx.shell.is_event_captured() =>
             {
                 self.handle_ime_event(ime_ev, ctx.shell);
             }
@@ -88,7 +89,7 @@ impl<Message> DocumentWidget<Message> {
                 modifiers,
                 text,
                 ..
-            }) if self.flags.is_accepts_keyboard() && !ctx.shell.is_event_captured() => {
+            }) if self.is_keyboard_focused() && !ctx.shell.is_event_captured() => {
                 self.handle_key_pressed(key, *modifiers, text.as_deref(), ctx);
             }
             _ => {}
@@ -96,7 +97,7 @@ impl<Message> DocumentWidget<Message> {
     }
 
     fn request_ime_if_needed(&self, bounds: Rectangle, shell: &mut Shell<'_, Message>) {
-        if !self.flags.is_accepts_keyboard() {
+        if !self.is_keyboard_focused() {
             return;
         }
         let Ok(tab) = self.tab.lock() else {
@@ -246,7 +247,11 @@ impl<Message> DocumentWidget<Message> {
         shell: &mut Shell<'_, Message>,
     ) {
         if let Some(pos) = cursor.position_in(bounds) {
-            if !self.flags.is_focused() || !self.flags.is_accepts_keyboard() {
+            let was_focused = self
+                .focused_editor_pane
+                .swap(self.pane_id, Ordering::AcqRel)
+                == self.pane_id;
+            if !self.flags.is_focused() || !was_focused {
                 shell.publish((self.on_signal)(DocumentSignal::Focused {
                     pane_id: self.pane_id,
                 }));
@@ -275,6 +280,12 @@ impl<Message> DocumentWidget<Message> {
             }
             shell.request_redraw();
             shell.capture_event();
+        } else if self
+            .focused_editor_pane
+            .compare_exchange(self.pane_id, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            shell.request_redraw();
         }
     }
 
@@ -326,7 +337,11 @@ impl<Message> DocumentWidget<Message> {
         let Some(pos) = cursor.position_in(bounds) else {
             return;
         };
-        if !self.flags.is_focused() || !self.flags.is_accepts_keyboard() {
+        let was_focused = self
+            .focused_editor_pane
+            .swap(self.pane_id, Ordering::AcqRel)
+            == self.pane_id;
+        if !self.flags.is_focused() || !was_focused {
             shell.publish((self.on_signal)(DocumentSignal::Focused {
                 pane_id: self.pane_id,
             }));
