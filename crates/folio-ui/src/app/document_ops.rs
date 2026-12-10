@@ -820,9 +820,9 @@ impl FolioApp {
     }
 
     pub(super) fn on_left_drawer_activated(&mut self, drawer: LeftDrawer) -> Task<Message> {
+        self.refresh_active_outline();
         match drawer {
             LeftDrawer::Outline => {
-                self.refresh_active_outline();
                 self.refresh_active_doc_map();
                 self.focus_editor()
             }

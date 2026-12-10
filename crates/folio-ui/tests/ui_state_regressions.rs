@@ -1771,3 +1771,65 @@ fn tonal_focus_wash_moves_active_pane_tabs_to_top_bar_and_gives_unfocused_panes_
         );
     }
 }
+
+#[test]
+fn opening_search_or_spelling_drawer_after_heading_edit_refreshes_outline_and_map() {
+    use folio_ui::LeftDrawer;
+    use iced::Size;
+    use iced_test::Simulator;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let doc_path = tmp.path().join("headings.md");
+    fs::write(&doc_path, "# Original Heading\n\nBody paragraph.").expect("write doc");
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![doc_path]);
+
+    let type_in_editor = |app: &mut FolioApp, s: &str| {
+        let msgs: Vec<Message> = {
+            let mut sim = Simulator::with_size(
+                iced::Settings::default(),
+                Size::new(1280.0, 800.0),
+                app.view(),
+            );
+            sim.typewrite(s);
+            sim.into_messages().collect()
+        };
+        for m in msgs {
+            let _ = app.update(m);
+        }
+    };
+
+    // Ensure left sidebar is closed before editing the heading block.
+    assert!(!app.inspect_ui_state().panels.outline_open);
+    type_in_editor(&mut app, "Revised ");
+
+    // Opening Spelling directly (e.g. from Command Palette) must refresh outline headings + map.
+    let _ = app.update(Message::SelectLeftDrawer(LeftDrawer::Spelling));
+    let snap = app.inspect_ui_state();
+    assert!(snap.panels.outline_open);
+    assert_eq!(snap.left_drawer_tab, LeftDrawer::Spelling);
+    assert_eq!(
+        snap.active_doc_headings.first().map(|(_, t)| t.as_str()),
+        Some("Revised Original Heading"),
+        "opening Spelling drawer after heading edit must refresh active_doc_headings"
+    );
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(sim.find("Revised Original Heading").is_ok());
+    }
+
+    // Close sidebar, edit heading again, and open Search directly.
+    let _ = app.update(Message::ToggleOutline);
+    assert!(!app.inspect_ui_state().panels.outline_open);
+    type_in_editor(&mut app, "Final ");
+    let _ = app.update(Message::SelectLeftDrawer(LeftDrawer::Search));
+    let snap2 = app.inspect_ui_state();
+    assert_eq!(
+        snap2.active_doc_headings.first().map(|(_, t)| t.as_str()),
+        Some("Revised Final Original Heading"),
+        "opening Search drawer after heading edit must refresh active_doc_headings"
+    );
+}
