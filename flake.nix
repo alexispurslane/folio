@@ -38,6 +38,7 @@
             pkgs.libxi
             pkgs.fontconfig
             pkgs.sqlite
+            pkgs.dbus
           ];
 
           bundledFonts = pkgs.symlinkJoin {
@@ -282,7 +283,7 @@
                       bundle_so "$dep"
                     done
 
-                    # 2. dlopen'd windowing, GPU loader, fontconfig, SQLite, and glibc DNS/NSS libraries.
+                    # 2. dlopen'd windowing, GPU loader, fontconfig, SQLite, D-Bus (rfd XDG portal), and glibc DNS/NSS libraries.
                     IFS=':' read -r -a libDirs <<< "${runtimeLibDirs}"
                     for dir in "''${libDirs[@]}"; do
                       [ -d "$dir" ] || continue
@@ -290,7 +291,7 @@
                         [ -e "$so" ] || continue
                         base=$(basename "$so")
                         case "$base" in
-                          libwayland-*.so*|libxkbcommon*.so*|libvulkan.so*|libGL*.so*|libEGL*.so*|libOpenGL.so*|libX11*.so*|libXcursor.so*|libXrandr.so*|libXi.so*|libfontconfig.so*|libsqlite3.so*|libnss_files.so*|libnss_dns.so*|libresolv.so*)
+                          libwayland-*.so*|libxkbcommon*.so*|libvulkan.so*|libGL*.so*|libEGL*.so*|libOpenGL.so*|libX11*.so*|libXcursor.so*|libXrandr.so*|libXi.so*|libfontconfig.so*|libsqlite3.so*|libdbus-1.so*|libnss_files.so*|libnss_dns.so*|libresolv.so*)
                             bundle_so "$so"
                             ;;
                         esac
