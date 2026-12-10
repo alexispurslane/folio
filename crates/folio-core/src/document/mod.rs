@@ -13,12 +13,14 @@
 //!   `word_count == count_words_rope(&block.data)`.
 
 mod block;
+mod block_text;
 mod edits;
 mod markdown_blocks;
 mod serialization;
 mod text_utils;
 
 pub use block::{Block, BlockData, BlockType, DocPos, HeightState};
+pub use block_text::{BLOCK_TEXT_ROPE_THRESHOLD, BlockText};
 pub use markdown_blocks::parse_markdown_to_blocks;
 pub use serialization::{FOLIO_FILE_VERSION, FolioBlockRecord, FolioDocumentFile};
 pub use text_utils::{
@@ -213,7 +215,9 @@ impl DocumentBuffer {
     /// Bulk-builds a `DocumentBuffer` from typed `BlockData` items in O(B) time.
     pub fn from_blocks(raw_blocks: Vec<BlockData>) -> Self {
         let list = if raw_blocks.is_empty() {
-            vec![BlockData::Text { text: Rope::new() }]
+            vec![BlockData::Text {
+                text: BlockText::new(),
+            }]
         } else {
             raw_blocks
         };
@@ -311,8 +315,7 @@ impl DocumentBuffer {
 
     pub fn clamp_pos(&self, pos: DocPos) -> DocPos {
         let b = pos.block.min(self.block_count().saturating_sub(1));
-        let rope = self.block_rope(b);
-        let off = rope_floor_char_boundary(&rope, pos.offset.min(rope.len_bytes()));
+        let off = self.block(b).data.floor_char_boundary(pos.offset);
         DocPos::new(b, off)
     }
 
@@ -552,7 +555,9 @@ impl DocumentBuffer {
         self.tree.splice(start..end, new_nodes);
 
         if self.tree.is_empty() {
-            let data = BlockData::Text { text: Rope::new() };
+            let data = BlockData::Text {
+                text: BlockText::new(),
+            };
             let est = data.estimate_height_px();
             let id = self.next_id;
             self.next_id += 1;

@@ -843,7 +843,7 @@ pub fn reconcile_bibliography(
     for spec in entries {
         desired.push(BlockData::BibliographyEntry {
             cite_key: spec.cite_key.clone(),
-            text: ropey::Rope::from_str(&spec.formatted_markdown),
+            text: crate::BlockText::from_str_slice(&spec.formatted_markdown),
         });
     }
 

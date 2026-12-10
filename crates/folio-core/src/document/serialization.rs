@@ -1,9 +1,9 @@
 use super::DocumentBuffer;
 use super::alloc_block_generation;
 use super::block::{Block, BlockData, HeightState};
+use super::block_text::BlockText;
 use crate::markdown::extract_block_citations;
 use crate::sum_tree::BlockSumTree;
-use ropey::Rope;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -37,7 +37,9 @@ impl DocumentBuffer {
         let records = if parsed.blocks.is_empty() {
             vec![FolioBlockRecord {
                 id: 1,
-                data: BlockData::Text { text: Rope::new() },
+                data: BlockData::Text {
+                    text: BlockText::new(),
+                },
             }]
         } else {
             parsed.blocks

@@ -9,8 +9,9 @@ pub mod search;
 pub mod sum_tree;
 
 pub use document::{
-    Block, BlockData, BlockType, DocPos, DocumentBuffer, DocumentSnapshot, EditOutcome,
-    FOLIO_FILE_VERSION, FolioBlockRecord, FolioDocumentFile, HeightState, parse_markdown_to_blocks,
+    BLOCK_TEXT_ROPE_THRESHOLD, Block, BlockData, BlockText, BlockType, DocPos, DocumentBuffer,
+    DocumentSnapshot, EditOutcome, FOLIO_FILE_VERSION, FolioBlockRecord, FolioDocumentFile,
+    HeightState, parse_markdown_to_blocks,
 };
 pub use emacs::{
     CommandEffect, EditorCommand, EditorSession, ISearchState, Key, KeyOutcome, KeyPrefix,

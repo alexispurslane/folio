@@ -1,5 +1,5 @@
 use super::block::{BlockData, parse_image_markdown};
-use ropey::Rope;
+use super::block_text::BlockText;
 
 pub(super) fn split_pipe_row(line: &str) -> Vec<String> {
     let mut trimmed = line.trim();
@@ -54,7 +54,9 @@ pub(super) fn parse_single_line_or_text(line: &str) -> BlockData {
 pub fn parse_markdown_to_blocks(md: &str) -> Vec<BlockData> {
     let lines: Vec<&str> = md.lines().collect();
     if lines.is_empty() {
-        return vec![BlockData::Text { text: Rope::new() }];
+        return vec![BlockData::Text {
+            text: BlockText::new(),
+        }];
     }
 
     let mut out: Vec<BlockData> = Vec::new();
@@ -76,7 +78,9 @@ pub fn parse_markdown_to_blocks(md: &str) -> Vec<BlockData> {
     }
 
     if out.is_empty() {
-        out.push(BlockData::Text { text: Rope::new() });
+        out.push(BlockData::Text {
+            text: BlockText::new(),
+        });
     }
     out
 }

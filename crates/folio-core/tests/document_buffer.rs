@@ -680,3 +680,51 @@ fn sum_tree_heading_queries_resolve_sections_and_ancestors_in_log_time() {
     let indices: Vec<(usize, u8)> = locs.into_iter().map(|(i, _, l)| (i, l)).collect();
     assert_eq!(indices, vec![(0, 1), (41, 2), (77, 3), (103, 2), (105, 1)]);
 }
+
+#[test]
+fn block_text_uses_compact_storage_below_threshold_and_promotes_seamlessly_to_rope() {
+    use folio_core::{BLOCK_TEXT_ROPE_THRESHOLD, BlockText};
+
+    let short = BlockText::from("Hello café world\nSecond line");
+    assert!(short.is_compact(), "short prose must use compact Arc<str>");
+    assert_eq!(short.len_bytes(), "Hello café world\nSecond line".len());
+    assert_eq!(short.len_lines(), 2);
+    assert_eq!(BlockText::from("").len_lines(), 1);
+    assert_eq!(BlockText::from("a\n").len_lines(), 2);
+
+    // Grow across BLOCK_TEXT_ROPE_THRESHOLD via incremental edits and verify promotion + exact words.
+    let mut growing = BlockText::from("alpha beta ");
+    assert!(growing.is_compact());
+    let chunk = "gamma delta epsilon zeta eta theta ";
+    let mut expected_str = String::from("alpha beta ");
+    let mut expected_words = 2isize;
+    while growing.len_bytes() <= BLOCK_TEXT_ROPE_THRESHOLD + 200 {
+        let pos = growing.len_bytes();
+        let (removed, delta) = growing.replace_range_incremental(pos..pos, chunk);
+        assert!(removed.is_empty());
+        expected_str.push_str(chunk);
+        expected_words += delta;
+        assert_eq!(growing.as_cow().as_ref(), expected_str.as_str());
+        assert_eq!(growing.count_words() as isize, expected_words);
+    }
+    assert!(
+        !growing.is_compact(),
+        "block exceeding BLOCK_TEXT_ROPE_THRESHOLD must promote to persistent Rope"
+    );
+
+    // Content equality holds even across compact vs Rope representations.
+    let big_via_from = BlockText::from(expected_str.as_str());
+    assert_eq!(growing, big_via_from);
+
+    // Split and concat preserve exact text across UTF-8 multibyte boundaries.
+    let multi = BlockText::from("αβγ δεζ");
+    let (left, right) = multi.split_at_byte(4); // mid-char boundary floors safely
+    let rejoined = BlockText::concat(&left, &right);
+    assert_eq!(rejoined, multi);
+
+    // JSON serde round-trip emits a plain string matching .folio schema.
+    let json = serde_json::to_string(&short).expect("serialize BlockText");
+    assert_eq!(json, "\"Hello café world\\nSecond line\"");
+    let roundtrip: BlockText = serde_json::from_str(&json).expect("deserialize BlockText");
+    assert_eq!(roundtrip, short);
+}

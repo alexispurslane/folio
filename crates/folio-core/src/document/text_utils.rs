@@ -15,6 +15,18 @@ pub fn estimate_block_height_px(byte_len: usize) -> f32 {
 }
 
 pub fn count_words_str(s: &str) -> usize {
+    if s.is_ascii() {
+        let mut words = 0usize;
+        let mut in_word = false;
+        for &b in s.as_bytes() {
+            let ws = b.is_ascii_whitespace();
+            if !ws && !in_word {
+                words += 1;
+            }
+            in_word = !ws;
+        }
+        return words;
+    }
     let mut words = 0usize;
     let mut in_word = false;
     for ch in s.chars() {
@@ -61,7 +73,7 @@ pub(super) fn rope_to_cow(rope: &Rope) -> Cow<'_, str> {
 }
 
 /// Counts `(!word -> word)` boundary transitions across `(prev_is_word, chars, next_is_word)`.
-fn count_word_transitions(
+pub(super) fn count_word_transitions(
     prev_is_word: bool,
     chars: impl Iterator<Item = char>,
     next_is_word: bool,

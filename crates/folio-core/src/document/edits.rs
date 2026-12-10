@@ -1,8 +1,7 @@
-use super::block::{BlockData, BlockType, DocPos, make_block_with_rope};
+use super::block::{BlockData, BlockType, DocPos, make_block_with_text};
+use super::block_text::BlockText;
 use super::markdown_blocks::parse_single_line_or_text;
-use super::text_utils::{rope_next_char_boundary, rope_prev_char_boundary};
 use super::{BlockUndoOp, DocumentBuffer, EditOutcome, SpliceOp, TextEditUndo, UndoRecord};
-use ropey::Rope;
 use std::collections::HashSet;
 use std::ops::Range;
 
@@ -15,12 +14,12 @@ impl DocumentBuffer {
             return String::new();
         }
         if start.block == end.block {
-            let r = self.block_rope(start.block);
-            return r.byte_slice(start.offset..end.offset).to_string();
+            let t = self.block(start.block).data.editable_block_text();
+            return t.slice_string(start.offset..end.offset);
         }
         let mut out = String::new();
-        let first = self.block_rope(start.block);
-        out.push_str(&first.byte_slice(start.offset..).to_string());
+        let first = self.block(start.block).data.editable_block_text();
+        out.push_str(&first.slice_string(start.offset..first.len_bytes()));
         for (rel_i, b) in self.iter_blocks((start.block + 1)..end.block).enumerate() {
             let idx = start.block + 1 + rel_i;
             out.push_str("\n\n");
@@ -28,8 +27,8 @@ impl DocumentBuffer {
             out.push_str(&b.data.to_markdown(ord));
         }
         out.push_str("\n\n");
-        let last = self.block_rope(end.block);
-        out.push_str(&last.byte_slice(..end.offset).to_string());
+        let last = self.block(end.block).data.editable_block_text();
+        out.push_str(&last.slice_string(0..end.offset));
         out
     }
 
@@ -87,13 +86,10 @@ impl DocumentBuffer {
             .collect();
 
         let start_data = self.block(start.block).data.clone();
-        let head_rope = {
-            let r = start_data.editable_rope();
-            Rope::from(r.byte_slice(..start.offset))
-        };
-        let tail_rope = {
-            let r = self.block_rope(end.block);
-            Rope::from(r.byte_slice(end.offset..))
+        let head_text = start_data.editable_block_text().byte_slice(0..start.offset);
+        let tail_text = {
+            let end_bt = self.block(end.block).data.editable_block_text();
+            end_bt.byte_slice(end.offset..end_bt.len_bytes())
         };
         let start_type = if matches!(start_data, BlockData::Divider) {
             BlockType::Text
@@ -103,24 +99,22 @@ impl DocumentBuffer {
 
         let mut inserted_blocks: Vec<BlockData> = Vec::new();
         let cursor_after: DocPos = if !replacement.contains('\n') {
-            let mut merged = head_rope;
-            let ins_char = merged.len_chars();
-            merged.insert(ins_char, replacement);
+            let mut merged = head_text;
+            merged.push_str(replacement);
             let caret_off = merged.len_bytes();
-            merged.append(tail_rope);
+            let merged = BlockText::concat(&merged, &tail_text);
             let first = if matches!(start_data, BlockData::Divider) {
                 BlockData::Text { text: merged }
             } else {
-                make_block_with_rope(start_type, &start_data, merged)
+                make_block_with_text(start_type, &start_data, merged)
             };
             inserted_blocks.push(first);
             DocPos::new(start.block, caret_off)
         } else {
             let lines: Vec<&str> = replacement.split('\n').collect();
-            let mut first_rope = head_rope;
-            let c0 = first_rope.len_chars();
-            first_rope.insert(c0, lines[0]);
-            inserted_blocks.push(make_block_with_rope(start_type, &start_data, first_rope));
+            let mut first_text = head_text;
+            first_text.push_str(lines[0]);
+            inserted_blocks.push(make_block_with_text(start_type, &start_data, first_text));
 
             for &mid in &lines[1..lines.len() - 1] {
                 if mid.trim().is_empty() {
@@ -131,8 +125,7 @@ impl DocumentBuffer {
 
             let last_piece = lines[lines.len() - 1];
             let last_caret = last_piece.len();
-            let mut last_rope = Rope::from_str(last_piece);
-            last_rope.append(tail_rope);
+            let last_text = BlockText::concat(&BlockText::from_str_slice(last_piece), &tail_text);
             let next_kind = if matches!(
                 start_type,
                 BlockType::BulletItem | BlockType::NumberedItem | BlockType::Quote
@@ -141,7 +134,7 @@ impl DocumentBuffer {
             } else {
                 BlockType::Text
             };
-            inserted_blocks.push(make_block_with_rope(next_kind, &start_data, last_rope));
+            inserted_blocks.push(make_block_with_text(next_kind, &start_data, last_text));
             DocPos::new(start.block + inserted_blocks.len() - 1, last_caret)
         };
 
@@ -188,7 +181,12 @@ impl DocumentBuffer {
                 return self.splice_with_undo(SpliceOp {
                     start: block_idx,
                     remove_count: 1,
-                    inserted: vec![BlockData::Divider, BlockData::Text { text: Rope::new() }],
+                    inserted: vec![
+                        BlockData::Divider,
+                        BlockData::Text {
+                            text: BlockText::new(),
+                        },
+                    ],
                     cursor_before: pos,
                     cursor_after: DocPos::new(block_idx + 1, 0),
                 });
@@ -197,7 +195,9 @@ impl DocumentBuffer {
                 return self.splice_with_undo(SpliceOp {
                     start: block_idx,
                     remove_count: 1,
-                    inserted: vec![BlockData::Latex { tex: Rope::new() }],
+                    inserted: vec![BlockData::Latex {
+                        tex: BlockText::new(),
+                    }],
                     cursor_before: pos,
                     cursor_after: DocPos::new(block_idx, 0),
                 });
@@ -210,7 +210,7 @@ impl DocumentBuffer {
                     remove_count: 1,
                     inserted: vec![BlockData::Code {
                         language: rest.trim().to_owned(),
-                        code: Rope::new(),
+                        code: BlockText::new(),
                     }],
                     cursor_before: pos,
                     cursor_after: DocPos::new(block_idx, 0),
@@ -228,7 +228,9 @@ impl DocumentBuffer {
             return self.splice_with_undo(SpliceOp {
                 start: block_idx,
                 remove_count: 1,
-                inserted: vec![BlockData::Text { text: Rope::new() }],
+                inserted: vec![BlockData::Text {
+                    text: BlockText::new(),
+                }],
                 cursor_before: pos,
                 cursor_after: DocPos::new(block_idx, 0),
             });
@@ -241,7 +243,9 @@ impl DocumentBuffer {
             return self.splice_with_undo(SpliceOp {
                 start: block_idx + 1,
                 remove_count: 0,
-                inserted: vec![BlockData::Text { text: Rope::new() }],
+                inserted: vec![BlockData::Text {
+                    text: BlockText::new(),
+                }],
                 cursor_before: pos,
                 cursor_after: DocPos::new(block_idx + 1, 0),
             });
@@ -253,9 +257,15 @@ impl DocumentBuffer {
         // Enter at offset 0 of a NON-EMPTY block inserts a blank block BEFORE it and pushes it down.
         if pos.offset == 0 && len_bytes > 0 {
             let before_data = match cur_type {
-                BlockType::BulletItem => BlockData::BulletItem { text: Rope::new() },
-                BlockType::NumberedItem => BlockData::NumberedItem { text: Rope::new() },
-                _ => BlockData::Text { text: Rope::new() },
+                BlockType::BulletItem => BlockData::BulletItem {
+                    text: BlockText::new(),
+                },
+                BlockType::NumberedItem => BlockData::NumberedItem {
+                    text: BlockText::new(),
+                },
+                _ => BlockData::Text {
+                    text: BlockText::new(),
+                },
             };
             return self.splice_with_undo(SpliceOp {
                 start: block_idx,
@@ -266,19 +276,17 @@ impl DocumentBuffer {
             });
         }
 
-        // Split the inner Rope in O(log N_block) and create the guessed next block below.
-        let mut left_rope = data.editable_rope().into_owned();
-        let split_char = left_rope.byte_to_char(pos.offset.min(left_rope.len_bytes()));
-        let right_rope = left_rope.split_off(split_char);
+        // Split the inner BlockText and create the guessed next block below.
+        let (left_text, right_text) = data.editable_block_text().split_at_byte(pos.offset);
 
-        let first_block = make_block_with_rope(cur_type, &data, left_rope);
+        let first_block = make_block_with_text(cur_type, &data, left_text);
         let next_type = match cur_type {
             BlockType::BulletItem => BlockType::BulletItem,
             BlockType::NumberedItem => BlockType::NumberedItem,
             BlockType::Quote => BlockType::Quote,
             _ => BlockType::Text,
         };
-        let second_block = make_block_with_rope(next_type, &data, right_rope);
+        let second_block = make_block_with_text(next_type, &data, right_text);
 
         self.splice_with_undo(SpliceOp {
             start: block_idx,
@@ -295,7 +303,9 @@ impl DocumentBuffer {
         self.splice_with_undo(SpliceOp {
             start: pos.block + 1,
             remove_count: 0,
-            inserted: vec![BlockData::Text { text: Rope::new() }],
+            inserted: vec![BlockData::Text {
+                text: BlockText::new(),
+            }],
             cursor_before: pos,
             cursor_after: DocPos::new(pos.block + 1, 0),
         })
@@ -315,8 +325,7 @@ impl DocumentBuffer {
         let data = self.block(b_idx).data.clone();
 
         if pos.offset > 0 {
-            let rope = data.editable_rope();
-            let prev = rope_prev_char_boundary(&rope, pos.offset);
+            let prev = data.editable_block_text().prev_char_boundary(pos.offset);
             return self.replace_range(DocPos::new(b_idx, prev)..pos, "", pos);
         }
 
@@ -327,7 +336,7 @@ impl DocumentBuffer {
                 | BlockData::NumberedItem { .. }
                 | BlockData::Quote { .. }
         ) {
-            let plain = data.editable_rope().into_owned();
+            let plain = data.editable_block_text().into_owned();
             return self.splice_with_undo(SpliceOp {
                 start: b_idx,
                 remove_count: 1,
@@ -347,7 +356,7 @@ impl DocumentBuffer {
             let text_blocks: Vec<BlockData> = raw
                 .split('\n')
                 .map(|line| BlockData::Text {
-                    text: Rope::from_str(line),
+                    text: BlockText::from_str_slice(line),
                 })
                 .collect();
             return self.splice_with_undo(SpliceOp {
@@ -367,7 +376,9 @@ impl DocumentBuffer {
                 return self.splice_with_undo(SpliceOp {
                     start: 0,
                     remove_count: 1,
-                    inserted: vec![BlockData::Text { text: Rope::new() }],
+                    inserted: vec![BlockData::Text {
+                        text: BlockText::new(),
+                    }],
                     cursor_before: pos,
                     cursor_after: DocPos::ZERO,
                 });
@@ -408,10 +419,10 @@ impl DocumentBuffer {
             });
         }
 
-        let cur_rope = data.editable_rope().into_owned();
+        let cur_text = data.editable_block_text();
         if !prev_data.supports_inline_markdown() {
             let prev_end = prev_data.editable_len();
-            if cur_rope.len_bytes() == 0 {
+            if cur_text.len_bytes() == 0 {
                 return self.splice_with_undo(SpliceOp {
                     start: b_idx,
                     remove_count: 1,
@@ -429,10 +440,10 @@ impl DocumentBuffer {
             };
         }
 
-        let mut merged = prev_data.editable_rope().into_owned();
-        let join_offset = merged.len_bytes();
-        merged.append(cur_rope);
-        let merged_block = make_block_with_rope(prev_data.block_type(), &prev_data, merged);
+        let prev_text = prev_data.editable_block_text();
+        let join_offset = prev_text.len_bytes();
+        let merged = BlockText::concat(&prev_text, &cur_text);
+        let merged_block = make_block_with_text(prev_data.block_type(), &prev_data, merged);
         self.splice_with_undo(SpliceOp {
             start: b_idx - 1,
             remove_count: 2,
@@ -462,8 +473,11 @@ impl DocumentBuffer {
         let len = self.block_text_len(b_idx);
 
         if pos.offset < len {
-            let rope = self.block_rope(b_idx);
-            let next = rope_next_char_boundary(&rope, pos.offset);
+            let next = self
+                .block(b_idx)
+                .data
+                .editable_block_text()
+                .next_char_boundary(pos.offset);
             return self.replace_range(pos..DocPos::new(b_idx, next), "", pos);
         }
 
@@ -490,9 +504,11 @@ impl DocumentBuffer {
 
         let cur_data = self.block(b_idx).data.clone();
         if cur_data.supports_inline_markdown() && next_data.supports_inline_markdown() {
-            let mut merged = cur_data.editable_rope().into_owned();
-            merged.append(next_data.editable_rope().into_owned());
-            let merged_block = make_block_with_rope(cur_data.block_type(), &cur_data, merged);
+            let merged = BlockText::concat(
+                &cur_data.editable_block_text(),
+                &next_data.editable_block_text(),
+            );
+            let merged_block = make_block_with_text(cur_data.block_type(), &cur_data, merged);
             return self.splice_with_undo(SpliceOp {
                 start: b_idx,
                 remove_count: 2,
@@ -519,7 +535,7 @@ impl DocumentBuffer {
         let BlockData::Text { ref text } = self.block(pos.block).data else {
             return None;
         };
-        let prefix = text.byte_slice(..pos.offset).to_string();
+        let prefix = text.slice_string(0..pos.offset);
         let (target, strip_len) = match prefix.as_str() {
             "# " => (BlockType::Heading1, 2),
             "## " => (BlockType::Heading2, 3),
@@ -541,10 +557,8 @@ impl DocumentBuffer {
             }
         };
 
-        let mut remainder = text.clone();
-        let strip_chars = remainder.byte_to_char(strip_len);
-        remainder.remove(0..strip_chars);
-        let converted = make_block_with_rope(target, &target.default_data(), remainder);
+        let remainder = text.byte_slice(strip_len..text.len_bytes());
+        let converted = make_block_with_text(target, &target.default_data(), remainder);
         Some(self.splice_with_undo(SpliceOp {
             start: pos.block,
             remove_count: 1,
@@ -584,7 +598,9 @@ impl DocumentBuffer {
             return self.splice_with_undo(SpliceOp {
                 start: 0,
                 remove_count: 1,
-                inserted: vec![BlockData::Text { text: Rope::new() }],
+                inserted: vec![BlockData::Text {
+                    text: BlockText::new(),
+                }],
                 cursor_before,
                 cursor_after: DocPos::ZERO,
             });
@@ -805,7 +821,9 @@ impl DocumentBuffer {
             return self.splice_with_undo(SpliceOp {
                 start: 0,
                 remove_count: self.block_count(),
-                inserted: vec![BlockData::Text { text: Rope::new() }],
+                inserted: vec![BlockData::Text {
+                    text: BlockText::new(),
+                }],
                 cursor_before,
                 cursor_after: DocPos::ZERO,
             });
