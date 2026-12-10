@@ -7,7 +7,13 @@ use folio_ui::{
     UiBlockCache, build_document_frame,
 };
 use std::collections::{BTreeSet, HashMap};
+use std::sync::OnceLock;
 use std::time::Instant;
+
+fn shared_fonts() -> FontLibrary {
+    static FONTS: OnceLock<FontLibrary> = OnceLock::new();
+    FONTS.get_or_init(FontLibrary::load_default).clone()
+}
 
 #[test]
 fn builds_visible_viewport_frame_on_200000_word_document_without_shaping_offscreen_blocks() {
@@ -27,7 +33,7 @@ fn builds_visible_viewport_frame_on_200000_word_document_without_shaping_offscre
     let mut session = EditorSession::new();
     session.cursor = DocPos::new(1250, 12);
 
-    let fonts = FontLibrary::load_default();
+    let fonts = shared_fonts();
     let math_data = fonts.math_font_data.clone();
     let mut layout = ParagraphLayoutEngine::new(fonts);
     let math = math_data.map(|d| MathLayoutEngine::new(d, 0));
@@ -121,7 +127,7 @@ fn renders_gfm_tables_display_math_rules_citations_and_lcd_subpixel_quads() {
     let mut doc = DocumentBuffer::from_markdown(md);
     let session = EditorSession::new();
 
-    let fonts = FontLibrary::load_default();
+    let fonts = shared_fonts();
     let math_data = fonts.math_font_data.clone();
     let mut layout = ParagraphLayoutEngine::new(fonts);
     let math = math_data.map(|d| MathLayoutEngine::new(d, 0));
@@ -196,7 +202,7 @@ fn renders_gfm_tables_display_math_rules_citations_and_lcd_subpixel_quads() {
 fn selection_highlight_expands_continuously_through_spaces_and_across_blocks() {
     let mut doc = DocumentBuffer::from_markdown("alpha   beta\n\ngamma delta");
     let mut session = EditorSession::new();
-    let fonts = FontLibrary::load_default();
+    let fonts = shared_fonts();
     let mut layout = ParagraphLayoutEngine::new(fonts);
     let mut atlas = GlyphAtlas::new(1024, 1024);
 
@@ -290,7 +296,7 @@ fn caret_hidden_when_active_block_scrolls_off_screen() {
     let mut session = EditorSession::new();
     session.cursor = DocPos::new(0, 4);
 
-    let fonts = FontLibrary::load_default();
+    let fonts = shared_fonts();
     let mut layout = ParagraphLayoutEngine::new(fonts);
     let mut atlas = GlyphAtlas::new(1024, 1024);
     let palette = PaperTheme::PaperLight.palette();
@@ -354,7 +360,7 @@ fn editing_paragraph_keeps_lower_blocks_stable_without_vertical_bounce() {
     let mut session = EditorSession::new();
     session.cursor = DocPos::new(0, 10);
 
-    let fonts = FontLibrary::load_default();
+    let fonts = shared_fonts();
     let mut layout = ParagraphLayoutEngine::new(fonts);
     let mut atlas = GlyphAtlas::new(1024, 1024);
     let params = DocumentFrameParams {
@@ -461,7 +467,7 @@ fn editing_paragraph_keeps_lower_blocks_stable_without_vertical_bounce() {
 fn selected_blocks_render_whole_block_highlights_and_hide_caret() {
     let mut doc = DocumentBuffer::from_markdown("One\n\nTwo\n\nThree");
     let session = EditorSession::new();
-    let fonts = FontLibrary::load_default();
+    let fonts = shared_fonts();
     let mut layout = ParagraphLayoutEngine::new(fonts);
     let mut atlas = GlyphAtlas::new(1024, 1024);
     let palette = PaperTheme::PaperLight.palette();
@@ -537,7 +543,7 @@ fn image_block_emits_aspect_preserved_rect_even_when_focused() {
     let mut session = EditorSession::new();
     session.cursor = DocPos::new(1, 0); // Focus directly on the Image block.
 
-    let fonts = FontLibrary::load_default();
+    let fonts = shared_fonts();
     let mut layout = ParagraphLayoutEngine::new(fonts);
     let mut atlas = GlyphAtlas::new(1024, 1024);
     let mut dims = HashMap::new();
@@ -616,7 +622,7 @@ fn bibliography_entry_renders_with_hanging_indent_and_no_blinking_caret() {
     let mut session = EditorSession::new();
     session.cursor = DocPos::new(1, 0); // Focus directly on the BibliographyEntry block.
 
-    let fonts = FontLibrary::load_default();
+    let fonts = shared_fonts();
     let mut layout = ParagraphLayoutEngine::new(fonts);
     let mut atlas = GlyphAtlas::new(1024, 1024);
 
@@ -726,7 +732,7 @@ fn bibliography_entry_renders_with_hanging_indent_and_no_blinking_caret() {
 fn recessed_pane_surface_uses_paper_recessed_fill_and_glyph_bg_without_cache_leakage() {
     let mut doc = DocumentBuffer::from_markdown("Primary prose.\n\nReference paragraph.");
     let session = EditorSession::new();
-    let fonts = FontLibrary::load_default();
+    let fonts = shared_fonts();
     let mut layout = ParagraphLayoutEngine::new(fonts);
     let mut atlas = GlyphAtlas::new(1024, 1024);
     let cache = UiBlockCache::new();

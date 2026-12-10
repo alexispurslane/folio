@@ -9,15 +9,20 @@ use iced::Size;
 use iced::keyboard::{self, key::Named};
 use iced_test::Simulator;
 use std::fs;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tempfile::tempdir;
+
+fn shared_fonts() -> FontLibrary {
+    static FONTS: OnceLock<FontLibrary> = OnceLock::new();
+    FONTS.get_or_init(FontLibrary::load_default).clone()
+}
 
 fn boot_markdown_app(markdown: &str) -> (FolioApp, tempfile::TempDir) {
     let dir = tempdir().expect("tempdir");
     let doc_path = dir.path().join("manuscript.md");
     fs::write(&doc_path, markdown).expect("write markdown");
     let (app, _) = FolioApp::boot_with_config(FolioBootConfig {
-        fonts: FontLibrary::load_default(),
+        fonts: shared_fonts(),
         spell_dict: Arc::new(SpellDictionary::empty()),
         personal_dict: PersonalDictionary::default(),
         cli_paths: vec![doc_path],
@@ -135,7 +140,7 @@ fn large_doc_loads_images_lazily_around_viewport_and_on_jump() {
     fs::write(&doc_path, &md).expect("write markdown");
 
     let (mut app, _) = FolioApp::boot_with_config(FolioBootConfig {
-        fonts: FontLibrary::load_default(),
+        fonts: shared_fonts(),
         spell_dict: Arc::new(SpellDictionary::empty()),
         personal_dict: PersonalDictionary::default(),
         cli_paths: vec![doc_path],
