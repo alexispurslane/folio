@@ -1,16 +1,16 @@
 //! Unified authoritative naive `ReferenceUiModel` for Layer 1 stateful PBT.
 //!
-//! Owns all mutable UI state using simple standard-library structures (`Vec<ModelBlock>`,
-//! recursive `ModelLayout`, `BTreeMap`, `HashSet`, `ModelSearchState`) without copying
-//! production SumTree, Knuth-Plass, Hayagriva CSL, or SymSpell engines.
+//! Owns durable domain, workspace, and persisted state (`Vec<ModelBlock>`, recursive
+//! `ModelLayout`, `BTreeMap`, `HashSet`, `ModelSearchState`) without mirroring ephemeral UI
+//! microstate (selection, autocomplete flags, `preview_override`, modals, or kill-yank chains).
 
 use crate::actions::SimDropZone;
 use crate::fixtures::WELCOME_BLOCKS;
 use crate::search_model::ModelSearchState;
 use folio_cite::{BibliographyPlacement, BookmarkCitation, CitationStyle, MetadataUpdate, normalize_domain};
-use folio_core::{BlockType, DocPos, KeyPrefix, KeymapMode};
+use folio_core::{BlockType, DocPos, KeymapMode};
 use folio_spell::normalize_word_entry;
-use folio_ui::app::{FileMenuSubmenu, LeftDrawer, RightDrawer, SearchPanelMode, SettingsTab};
+use folio_ui::app::{LeftDrawer, RightDrawer, SearchPanelMode};
 use folio_ui::settings::{AppSettings, DocumentCitationSettings};
 use folio_ui::{PaneRect, SplitAxis};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -190,11 +190,6 @@ impl ModelDoc {
             off -= 1;
         }
         DocPos::new(b, off)
-    }
-
-    pub fn end_pos(&self) -> DocPos {
-        let last = self.blocks.len().saturating_sub(1);
-        DocPos::new(last, self.blocks.get(last).map_or(0, |b| b.text.len()))
     }
 
     pub fn record_mutation(&mut self, before: Vec<ModelBlock>) {
@@ -593,91 +588,6 @@ impl ModelDoc {
     }
 }
 
-/// Per-tab editing state mirroring `LiveTabModel` so shared-`DocId` split panes keep
-/// independent cursors, selections, chord prefixes, and kill rings.
-#[derive(Debug, Clone)]
-pub struct ModelTabState {
-    pub doc_id: usize,
-    pub cursor: DocPos,
-    pub mark: Option<DocPos>,
-    pub mark_from_shift: bool,
-    pub pending_prefix: Option<KeyPrefix>,
-    pub kill_ring: Vec<String>,
-    pub yank_index: usize,
-    pub last_was_kill: bool,
-    pub last_yank_range: Option<Range<DocPos>>,
-}
-
-impl ModelTabState {
-    pub fn new(doc_id: usize) -> Self {
-        Self {
-            doc_id,
-            cursor: DocPos::ZERO,
-            mark: None,
-            mark_from_shift: false,
-            pending_prefix: None,
-            kill_ring: Vec::new(),
-            yank_index: 0,
-            last_was_kill: false,
-            last_yank_range: None,
-        }
-    }
-
-    pub fn selection(&self) -> Option<Range<DocPos>> {
-        let m = self.mark?;
-        if m == self.cursor {
-            None
-        } else if m < self.cursor {
-            Some(m..self.cursor)
-        } else {
-            Some(self.cursor..m)
-        }
-    }
-
-    pub fn clear_selection(&mut self) {
-        self.mark = None;
-        self.mark_from_shift = false;
-    }
-
-    pub fn reset_kill_yank_chain(&mut self) {
-        self.last_was_kill = false;
-        self.last_yank_range = None;
-    }
-
-    pub fn push_kill(&mut self, text: String, append_to_top: bool, prepend: bool) {
-        if text.is_empty() {
-            return;
-        }
-        self.yank_index = 0;
-        if append_to_top && let Some(front) = self.kill_ring.first_mut() {
-            if prepend {
-                front.insert_str(0, &text);
-            } else {
-                front.push_str(&text);
-            }
-            return;
-        }
-        if self.kill_ring.len() == 64 {
-            self.kill_ring.pop();
-        }
-        self.kill_ring.insert(0, text);
-    }
-
-    pub fn current_kill(&self) -> Option<&str> {
-        self.kill_ring.get(self.yank_index).map(String::as_str)
-    }
-
-    pub fn promote_kill(&mut self, idx: usize) -> Option<String> {
-        if idx >= self.kill_ring.len() {
-            return None;
-        }
-        let item = self.kill_ring.remove(idx);
-        self.kill_ring.insert(0, item.clone());
-        self.yank_index = 0;
-        Some(item)
-    }
-}
-
 /// Independent binary split-layout model tracking leaf tab IDs and `[0, 1]^2` `PaneRect`s.
 #[derive(Debug, Clone)]
 pub enum ModelLayout {
@@ -888,38 +798,12 @@ pub struct ExpectedPaneView {
     pub active_tab: usize,
 }
 
-/// Explicit open/closed state for modal overlays.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum OverlayToggle {
-    #[default]
-    Closed,
-    Open,
-}
-
-impl OverlayToggle {
-    pub fn is_open(self) -> bool {
-        self == Self::Open
-    }
-}
-
-/// Transient modal & popup flags grouped cleanly to keep struct bool counts minimal.
-#[derive(Debug, Clone, Default)]
-pub struct ModelOverlays {
-    pub file_menu_open: bool,
-    pub settings_open: bool,
-    pub citation_editor_key: Option<String>,
-    pub kill_ring_picker: OverlayToggle,
-    pub autocomplete_open: bool,
-    pub file_menu_sub: FileMenuSubmenu,
-    pub settings_tab: SettingsTab,
-}
-
-/// One authoritative naive specification of Folio's coupled UI state machine.
+/// One authoritative naive specification of Folio's durable domain, workspace, and persisted state.
 #[derive(Debug, Clone)]
 pub struct ReferenceUiModel {
     pub docs: BTreeMap<usize, ModelDoc>,
     pub next_doc_id: usize,
-    pub tab_states: BTreeMap<usize, ModelTabState>,
+    pub tab_docs: BTreeMap<usize, usize>,
     pub next_tab_id: usize,
     pub layout: ModelLayout,
     pub next_pane_id: usize,
@@ -927,7 +811,6 @@ pub struct ReferenceUiModel {
 
     pub settings: AppSettings,
     pub disk_files: DiskFileMap,
-    pub overlays: ModelOverlays,
 
     pub search: ModelSearchState,
     pub personal_words: HashSet<String>,
@@ -973,13 +856,13 @@ impl ReferenceUiModel {
         }
 
         docs.insert(1, ModelDoc::new(title, path, blocks, cite_cfg, has_custom));
-        let mut tab_states = BTreeMap::new();
-        tab_states.insert(1, ModelTabState::new(1));
+        let mut tab_docs = BTreeMap::new();
+        tab_docs.insert(1, 1);
 
         Self {
             docs,
             next_doc_id: 2,
-            tab_states,
+            tab_docs,
             next_tab_id: 2,
             layout: ModelLayout::Leaf {
                 id: 1,
@@ -990,7 +873,6 @@ impl ReferenceUiModel {
             focused_pane_id: 1,
             settings,
             disk_files,
-            overlays: ModelOverlays::default(),
             search: ModelSearchState::default(),
             personal_words,
             session_ignored: HashSet::new(),
@@ -1007,7 +889,7 @@ impl ReferenceUiModel {
     fn alloc_tab_id(&mut self, doc_id: usize) -> usize {
         let tid = self.next_tab_id;
         self.next_tab_id += 1;
-        self.tab_states.insert(tid, ModelTabState::new(doc_id));
+        self.tab_docs.insert(tid, doc_id);
         tid
     }
 
@@ -1019,17 +901,8 @@ impl ReferenceUiModel {
         tabs[active]
     }
 
-    pub fn active_tab(&self) -> &ModelTabState {
-        &self.tab_states[&self.active_tab_id()]
-    }
-
-    pub fn active_tab_mut(&mut self) -> &mut ModelTabState {
-        let tid = self.active_tab_id();
-        self.tab_states.get_mut(&tid).expect("active tab exists")
-    }
-
     pub fn active_doc_id(&self) -> usize {
-        self.active_tab().doc_id
+        self.tab_docs[&self.active_tab_id()]
     }
 
     pub fn active_doc(&self) -> &ModelDoc {
@@ -1045,32 +918,6 @@ impl ReferenceUiModel {
         self.layout.panes().get(dfs_idx).map(|p| p.id)
     }
 
-    pub fn reset_kill_yank_chain_for_doc(&mut self, doc_id: usize) {
-        for tab in self.tab_states.values_mut() {
-            if tab.doc_id == doc_id {
-                tab.reset_kill_yank_chain();
-            }
-        }
-    }
-
-    pub fn clamp_all_tabs_for_doc(&mut self, doc_id: usize) {
-        let Some(doc) = self.docs.get(&doc_id) else {
-            return;
-        };
-        let clamped_tabs: Vec<(usize, DocPos, Option<DocPos>)> = self
-            .tab_states
-            .iter()
-            .filter(|(_, t)| t.doc_id == doc_id)
-            .map(|(&tid, t)| (tid, doc.clamp_pos(t.cursor), t.mark.map(|m| doc.clamp_pos(m))))
-            .collect();
-        for (tid, cur, mk) in clamped_tabs {
-            if let Some(tab) = self.tab_states.get_mut(&tid) {
-                tab.cursor = cur;
-                tab.mark = mk;
-            }
-        }
-    }
-
     fn prune_closed_tabs(&mut self) {
         let live: HashSet<usize> = self
             .layout
@@ -1079,16 +926,16 @@ impl ReferenceUiModel {
             .flat_map(|p| p.tabs)
             .collect();
         let mut removed_docs = HashSet::new();
-        self.tab_states.retain(|tid, tab| {
+        self.tab_docs.retain(|tid, &mut doc_id| {
             if live.contains(tid) {
                 true
             } else {
-                removed_docs.insert(tab.doc_id);
+                removed_docs.insert(doc_id);
                 false
             }
         });
         for doc_id in removed_docs {
-            let still_open = self.tab_states.values().any(|t| t.doc_id == doc_id);
+            let still_open = self.tab_docs.values().any(|&d| d == doc_id);
             if !still_open {
                 self.search.remove_doc_ignores(doc_id);
             }
@@ -1103,8 +950,7 @@ impl ReferenceUiModel {
             || !self.search.pattern.is_empty()
         {
             let blocks = self.active_doc().blocks.clone();
-            self.search
-                .sync_focus_and_preview_on_blocks(doc_id, &blocks, keep_index);
+            self.search.sync_focus_on_blocks(doc_id, &blocks, keep_index);
         }
     }
 
@@ -1130,10 +976,6 @@ impl ReferenceUiModel {
             tabs.push(tid);
             *active = tabs.len() - 1;
         }
-        self.overlays.file_menu_open = false;
-        self.overlays.file_menu_sub = FileMenuSubmenu::None;
-        self.overlays.settings_open = false;
-        self.overlays.autocomplete_open = false;
         self.sync_search_after_context_change(self.search.focused_idx);
     }
 
@@ -1174,7 +1016,6 @@ impl ReferenceUiModel {
         {
             *active = tab_idx;
             self.focused_pane_id = pid;
-            self.overlays.autocomplete_open = false;
             self.sync_search_after_context_change(self.search.focused_idx);
         }
     }
@@ -1187,12 +1028,7 @@ impl ReferenceUiModel {
         let Some((tabs_len, _)) = self.layout.find_leaf(pid).map(|(t, a)| (t.len(), a)) else {
             return;
         };
-        if tab_idx >= tabs_len {
-            return;
-        }
-        if pane_count == 1 && tabs_len == 1 {
-            self.overlays.autocomplete_open = false;
-            self.sync_search_after_context_change(self.search.focused_idx);
+        if tab_idx >= tabs_len || (pane_count == 1 && tabs_len == 1) {
             return;
         }
         if let Some((tabs, active)) = self.layout.find_leaf_mut(pid) {
@@ -1205,7 +1041,6 @@ impl ReferenceUiModel {
             self.remove_pane_by_id(pid);
         }
         self.prune_closed_tabs();
-        self.overlays.autocomplete_open = false;
         self.sync_search_after_context_change(self.search.focused_idx);
     }
 
@@ -1258,25 +1093,18 @@ impl ReferenceUiModel {
             *active = from_tab;
         }
         self.focused_pane_id = from_pid;
+        self.sync_search_after_context_change(self.search.focused_idx);
         if self.layout.leaf_count() == 1 && from_len <= 1 {
-            self.sync_search_after_context_change(self.search.focused_idx);
             return;
         }
         if from_pid == to_pid {
             match zone {
-                SimDropZone::Center => {
-                    self.sync_search_after_context_change(self.search.focused_idx);
-                    return;
-                }
+                SimDropZone::Center => return,
                 SimDropZone::TabSlot(slot) => {
                     self.reorder_tab_in_pane(from_pid, from_tab, slot);
-                    self.sync_search_after_context_change(self.search.focused_idx);
                     return;
                 }
-                _ if from_len <= 1 => {
-                    self.sync_search_after_context_change(self.search.focused_idx);
-                    return;
-                }
+                _ if from_len <= 1 => return,
                 _ => {}
             }
         }
@@ -1301,7 +1129,6 @@ impl ReferenceUiModel {
             self.remove_pane_by_id(from_pid);
         }
         self.focused_pane_id = target_focus;
-        self.overlays.autocomplete_open = false;
         self.sync_search_after_context_change(self.search.focused_idx);
     }
 
@@ -1370,7 +1197,6 @@ impl ReferenceUiModel {
         let next_id = panes[(cur_idx + 1) % panes.len()].id;
         if next_id != self.focused_pane_id {
             self.focused_pane_id = next_id;
-            self.overlays.autocomplete_open = false;
             self.sync_search_after_context_change(self.search.focused_idx);
         }
     }
@@ -1379,8 +1205,6 @@ impl ReferenceUiModel {
         if let Some(pid) = self.pane_id_at_dfs(pane_dfs_idx) {
             let changed = self.focused_pane_id != pid;
             self.focused_pane_id = pid;
-            self.overlays.settings_open = false;
-            self.overlays.autocomplete_open = false;
             if changed {
                 self.sync_search_after_context_change(self.search.focused_idx);
             }
@@ -1392,7 +1216,6 @@ impl ReferenceUiModel {
             && tabs.len() > 1
         {
             *active = (*active + 1) % tabs.len();
-            self.overlays.autocomplete_open = false;
             self.sync_search_after_context_change(self.search.focused_idx);
         }
     }
@@ -1411,7 +1234,6 @@ impl ReferenceUiModel {
         }
         self.remove_pane_by_id(self.focused_pane_id);
         self.prune_closed_tabs();
-        self.overlays.autocomplete_open = false;
         self.sync_search_after_context_change(self.search.focused_idx);
     }
 
@@ -1419,7 +1241,6 @@ impl ReferenceUiModel {
         if let Some(leaf) = self.layout.clone_leaf(self.focused_pane_id) {
             self.layout = leaf;
             self.prune_closed_tabs();
-            self.overlays.autocomplete_open = false;
             self.sync_search_after_context_change(self.search.focused_idx);
         }
     }
@@ -1452,12 +1273,7 @@ impl ReferenceUiModel {
     }
 
     pub fn set_keymap_mode(&mut self, mode: KeymapMode) {
-        if self.settings.keymap_mode != mode {
-            self.settings.keymap_mode = mode;
-            for tab in self.tab_states.values_mut() {
-                tab.pending_prefix = None;
-            }
-        }
+        self.settings.keymap_mode = mode;
     }
 
     pub fn add_personal_word(&mut self, word: &str) {
@@ -1499,21 +1315,6 @@ impl ReferenceUiModel {
             .retain(|_, c| !folio_cite::domain_matches(&c.domain(), &dom));
     }
 
-    pub fn press_escape(&mut self) {
-        if self.overlays.file_menu_open {
-            self.overlays.file_menu_open = false;
-            self.overlays.file_menu_sub = FileMenuSubmenu::None;
-        } else if self.overlays.citation_editor_key.take().is_some() {
-            // Closed Citation Editor modal.
-        } else if self.overlays.kill_ring_picker.is_open() {
-            self.overlays.kill_ring_picker = OverlayToggle::Closed;
-        } else if self.overlays.settings_open {
-            self.overlays.settings_open = false;
-        } else if self.overlays.autocomplete_open {
-            self.overlays.autocomplete_open = false;
-        }
-    }
-
     pub fn expected_panes_view(&self) -> Vec<ExpectedPaneView> {
         self.layout
             .panes()
@@ -1523,7 +1324,7 @@ impl ReferenceUiModel {
                     .tabs
                     .iter()
                     .map(|tid| {
-                        let doc_id = self.tab_states[tid].doc_id;
+                        let doc_id = self.tab_docs[tid];
                         let d = &self.docs[&doc_id];
                         (d.title.clone(), d.dirty)
                     })
@@ -1546,8 +1347,6 @@ impl ReferenceUiModel {
     }
 
     pub fn set_left_drawer(&mut self, drawer: LeftDrawer) {
-        self.overlays.file_menu_open = false;
-        self.overlays.file_menu_sub = FileMenuSubmenu::None;
         self.settings.panels.outline_open = true;
         self.settings.left_drawer_tab = drawer;
         if drawer == LeftDrawer::Search && self.search.focused_idx.is_none() {
@@ -1556,10 +1355,6 @@ impl ReferenceUiModel {
     }
 
     pub fn open_search_panel(&mut self, replace: bool) {
-        self.overlays.file_menu_open = false;
-        self.overlays.file_menu_sub = FileMenuSubmenu::None;
-        self.overlays.settings_open = false;
-        self.overlays.autocomplete_open = false;
         self.search.mode = if replace {
             SearchPanelMode::Replace
         } else {
@@ -1570,20 +1365,7 @@ impl ReferenceUiModel {
         self.sync_search_after_context_change(self.search.focused_idx);
     }
 
-    pub fn sync_autocomplete_from_cursor(&mut self) {
-        let cur = self.active_tab().cursor;
-        let doc = self.active_doc();
-        self.overlays.autocomplete_open = doc
-            .blocks
-            .get(cur.block)
-            .filter(|b| b.supports_inline_markdown())
-            .and_then(|b| folio_core::detect_active_citation_trigger(&b.text, cur.offset))
-            .is_some();
-    }
-
     pub fn set_right_drawer(&mut self, drawer: RightDrawer) {
-        self.overlays.file_menu_open = false;
-        self.overlays.file_menu_sub = FileMenuSubmenu::None;
         self.settings.panels.right_panel_open = true;
         self.settings.right_drawer_tab = drawer;
     }

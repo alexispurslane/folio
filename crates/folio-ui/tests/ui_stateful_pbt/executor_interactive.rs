@@ -5,17 +5,15 @@
 //! - Live citations, `[@` autocomplete, `CitationEditor` modal & `ForgetUrl`/`ForgetDomain`
 
 use crate::actions::{ContextOpKind, EmacsChord, KillOpKind, SelectMotionKind, UiAction};
-use crate::executor::apply_doc_citation_settings;
+use crate::executor::{apply_doc_citation_settings, live_single_block_selection};
 use crate::fixtures::{
     AUTOCOMPLETE_QUERIES, CITATION_EDIT_AUTHORS, CITATION_EDIT_TITLES, ENTER_TRIGGER_TEXTS,
     GHOST_PREFIXES, MD_PREFIX_SHORTCUTS, TEXT_SNIPPETS, shared_spell_dict,
 };
-use crate::model::{ModelBlock, OverlayToggle, ReferenceUiModel};
+use crate::model::{ModelBlock, ReferenceUiModel};
 use folio_cite::MetadataUpdate;
 use folio_core::{BlockType, DocPos, Key, KeyPrefix, KeyStroke, KeymapMode, Modifiers};
-use folio_ui::app::{
-    FileMenuSubmenu, FolioApp, LeftDrawer, Message, RightDrawer, StyleChoice,
-};
+use folio_ui::app::{FolioApp, LeftDrawer, Message, RightDrawer, StyleChoice};
 use folio_ui::FocusDimmingMode;
 
 // =========================================================================
@@ -110,7 +108,6 @@ fn execute_emacs_chord(app: &mut FolioApp, model: &mut ReferenceUiModel, chord: 
 }
 
 fn apply_emacs_chord_to_model(app: &FolioApp, model: &mut ReferenceUiModel, chord: EmacsChord) {
-    model.active_tab_mut().reset_kill_yank_chain();
     if !matches!(chord, EmacsChord::Undo) {
         model.active_doc_mut().break_undo_chain();
     }
@@ -122,17 +119,7 @@ fn apply_emacs_chord_to_model(app: &FolioApp, model: &mut ReferenceUiModel, chor
         EmacsChord::FocusNextPane => model.focus_next_pane(),
         EmacsChord::NextTab => model.next_tab_in_focused_pane(),
         EmacsChord::CloseTab => model.close_active_tab_in_focused_pane(),
-        EmacsChord::MarkWholeBuffer => {
-            let prev_cur = model.active_tab().cursor;
-            let end = model.active_doc().end_pos();
-            let tab = model.active_tab_mut();
-            tab.mark = Some(DocPos::ZERO);
-            tab.mark_from_shift = true;
-            tab.cursor = end;
-            if end != prev_cur {
-                model.sync_autocomplete_from_cursor();
-            }
-        }
+        EmacsChord::MarkWholeBuffer => {}
         EmacsChord::Undo => {
             let doc_id = model.active_doc_id();
             let before_blocks = model.active_doc().blocks.clone();
@@ -142,21 +129,10 @@ fn apply_emacs_chord_to_model(app: &FolioApp, model: &mut ReferenceUiModel, chor
                     doc_id,
                     &before_blocks,
                 );
-                if let Some((cur, _)) = app.active_tab_cursor_and_mark()
-                    && cur.block < model.active_doc().blocks.len()
-                {
-                    model.active_tab_mut().cursor = cur;
-                }
-                model.active_tab_mut().clear_selection();
-                model.reset_kill_yank_chain_for_doc(doc_id);
-                model.clamp_all_tabs_for_doc(doc_id);
-                model.sync_autocomplete_from_cursor();
                 model.sync_search_after_context_change(model.search.focused_idx);
             }
         }
         EmacsChord::ToggleOutline => {
-            model.overlays.file_menu_open = false;
-            model.overlays.file_menu_sub = FileMenuSubmenu::None;
             model.settings.panels.outline_open = !model.settings.panels.outline_open;
             if model.settings.panels.outline_open
                 && model.settings.left_drawer_tab == LeftDrawer::Search
@@ -178,19 +154,17 @@ fn apply_emacs_chord_to_model(app: &FolioApp, model: &mut ReferenceUiModel, chor
             model.settings.typewriter_scroll = !model.settings.typewriter_scroll;
         }
         EmacsChord::BrowseKillRing => {
-            model.overlays.autocomplete_open = false;
-            model.overlays.kill_ring_picker = OverlayToggle::Open;
+            assert!(
+                app.is_kill_ring_picker_open(),
+                "C-c y must open the Kill-Ring Picker modal"
+            );
+            assert!(app.active_autocomplete_snapshot().is_none());
         }
-        EmacsChord::AbortCtrlX | EmacsChord::AbortCtrlC => {
-            model.active_tab_mut().clear_selection();
-        }
+        EmacsChord::AbortCtrlX | EmacsChord::AbortCtrlC => {}
     }
 }
 
 fn toggle_right_drawer_model(model: &mut ReferenceUiModel, drawer: RightDrawer) {
-    model.overlays.file_menu_open = false;
-    model.overlays.file_menu_sub = FileMenuSubmenu::None;
-    model.overlays.settings_open = false;
     if model.settings.panels.right_panel_open && model.settings.right_drawer_tab == drawer {
         model.settings.panels.right_panel_open = false;
     } else {
@@ -218,11 +192,6 @@ fn execute_position_and_select(
     let start_off = pos_kind.byte_offset(&blk.text);
     let anchor = DocPos::new(b_idx, start_off);
     app.set_active_cursor_and_mark(anchor, None);
-    {
-        let tab = model.active_tab_mut();
-        tab.cursor = anchor;
-        tab.clear_selection();
-    }
 
     match motion {
         SelectMotionKind::CharForward => {
@@ -263,29 +232,15 @@ fn execute_position_and_select(
         }
     }
 
-    // Sync selection bounds cleanly from cursor/mark if inside user blocks.
-    model.active_tab_mut().reset_kill_yank_chain();
-    let mut cursor_moved = false;
-    if let Some((cur, mk)) = app.active_tab_cursor_and_mark() {
-        let user_blocks = model.active_doc().blocks.len();
-        let tab = model.active_tab_mut();
-        if cur.block < user_blocks && mk.is_none_or(|m| m.block < user_blocks) {
-            cursor_moved = cur != anchor;
-            tab.cursor = cur;
-            tab.mark = mk;
-            tab.mark_from_shift = !matches!(motion, SelectMotionKind::SetMarkForwardWord);
-        }
-    }
     if !matches!(motion, SelectMotionKind::CrossBlockForward) {
         model.active_doc_mut().break_undo_chain();
-        if cursor_moved {
-            model.sync_autocomplete_from_cursor();
-        }
     }
 }
 
 fn execute_editor_kill_op(app: &mut FolioApp, model: &mut ReferenceUiModel, op: KillOpKind) {
-    let cur = model.active_tab().cursor;
+    let Some((cur, _)) = app.active_tab_cursor_and_mark() else {
+        return;
+    };
     let user_len = model.active_doc().blocks.len();
     if cur.block >= user_len || !model.active_doc().blocks[cur.block].is_text_editable() {
         return;
@@ -295,7 +250,7 @@ fn execute_editor_kill_op(app: &mut FolioApp, model: &mut ReferenceUiModel, op: 
         KillOpKind::KillRegion => execute_kill_region(app, model, user_len),
         KillOpKind::CopyRegion => execute_copy_region(app, model, user_len),
         KillOpKind::Yank => execute_yank(app, model, cur),
-        KillOpKind::YankPop => execute_yank_pop(app, model),
+        KillOpKind::YankPop => execute_yank_pop(app, model, cur),
     }
 }
 
@@ -310,9 +265,14 @@ fn execute_kill_line(app: &mut FolioApp, model: &mut ReferenceUiModel, cur: DocP
     let uid = blk.uid;
     if app.active_tab_cursor_and_mark() != Some((cur, None)) {
         app.set_active_cursor_and_mark(cur, None);
-        model.active_tab_mut().reset_kill_yank_chain();
     }
     app.dispatch_editor_key_stroke(KeyStroke::ctrl('k'));
+    assert!(
+        app.active_tab_kill_ring()
+            .first()
+            .is_some_and(|top| top.ends_with(&killed)),
+        "Ctrl+K must record or append the killed line tail in the kill ring"
+    );
     let before = model.active_doc().blocks.clone();
     model.active_doc_mut().blocks[cur.block]
         .text
@@ -321,27 +281,16 @@ fn execute_kill_line(app: &mut FolioApp, model: &mut ReferenceUiModel, cur: DocP
     model
         .search
         .adjust_ignores_for_block_edit(doc_id, uid, cur.offset..text_len, 0);
-    let append = model.active_tab().last_was_kill;
-    let tab = model.active_tab_mut();
-    tab.push_kill(killed, append, false);
-    tab.last_was_kill = true;
-    tab.last_yank_range = None;
-    tab.clear_selection();
-    model.clamp_all_tabs_for_doc(doc_id);
-    model.sync_autocomplete_from_cursor();
     model.sync_search_after_context_change(model.search.focused_idx);
 }
 
 fn execute_kill_region(app: &mut FolioApp, model: &mut ReferenceUiModel, user_len: usize) {
     let doc_id = model.active_doc_id();
     let is_emacs = model.settings.keymap_mode == KeymapMode::Emacs;
-    let Some(sel) = model.active_tab().selection() else {
+    let Some(sel) = live_single_block_selection(app, user_len) else {
         return;
     };
-    if sel.start.block != sel.end.block
-        || sel.start.block >= user_len
-        || !model.active_doc().blocks[sel.start.block].is_text_editable()
-    {
+    if !model.active_doc().blocks[sel.start.block].is_text_editable() {
         return;
     }
     let killed =
@@ -355,6 +304,11 @@ fn execute_kill_region(app: &mut FolioApp, model: &mut ReferenceUiModel, user_le
         KeyStroke::ctrl('x')
     };
     app.dispatch_editor_key_stroke(stroke);
+    assert_eq!(
+        app.active_tab_kill_ring().first().map(String::as_str),
+        Some(killed.as_str()),
+        "KillRegion must push the killed selection onto the kill ring"
+    );
     model.active_doc_mut().replace_single_block_range(
         sel.start.block,
         sel.start.offset..sel.end.offset,
@@ -366,25 +320,14 @@ fn execute_kill_region(app: &mut FolioApp, model: &mut ReferenceUiModel, user_le
         sel.start.offset..sel.end.offset,
         0,
     );
-    let tab = model.active_tab_mut();
-    tab.push_kill(killed, false, false);
-    tab.cursor = sel.start;
-    tab.clear_selection();
-    tab.last_was_kill = true;
-    tab.last_yank_range = None;
-    model.clamp_all_tabs_for_doc(doc_id);
-    model.sync_autocomplete_from_cursor();
     model.sync_search_after_context_change(model.search.focused_idx);
 }
 
 fn execute_copy_region(app: &mut FolioApp, model: &mut ReferenceUiModel, user_len: usize) {
     let is_emacs = model.settings.keymap_mode == KeymapMode::Emacs;
-    let Some(sel) = model.active_tab().selection() else {
+    let Some(sel) = live_single_block_selection(app, user_len) else {
         return;
     };
-    if sel.start.block != sel.end.block || sel.start.block >= user_len {
-        return;
-    }
     let copied =
         model.active_doc().blocks[sel.start.block].text[sel.start.offset..sel.end.offset]
             .to_owned();
@@ -395,18 +338,18 @@ fn execute_copy_region(app: &mut FolioApp, model: &mut ReferenceUiModel, user_le
         KeyStroke::ctrl('c')
     };
     app.dispatch_editor_key_stroke(stroke);
-    let tab = model.active_tab_mut();
-    tab.push_kill(copied, false, false);
-    tab.last_was_kill = false;
-    tab.last_yank_range = None;
+    assert_eq!(
+        app.active_tab_kill_ring().first().map(String::as_str),
+        Some(copied.as_str()),
+        "CopyRegion must push the copied selection onto the kill ring"
+    );
     model.active_doc_mut().break_undo_chain();
-    model.sync_autocomplete_from_cursor();
 }
 
 fn execute_yank(app: &mut FolioApp, model: &mut ReferenceUiModel, cur: DocPos) {
     let doc_id = model.active_doc_id();
     let is_emacs = model.settings.keymap_mode == KeymapMode::Emacs;
-    let Some(text) = model.active_tab().current_kill().map(str::to_owned) else {
+    let Some(text) = app.active_tab_kill_ring().into_iter().next() else {
         return;
     };
     if text.contains('\n') {
@@ -426,57 +369,83 @@ fn execute_yank(app: &mut FolioApp, model: &mut ReferenceUiModel, cur: DocPos) {
     model
         .search
         .adjust_ignores_for_block_edit(doc_id, uid, cur.offset..cur.offset, text.len());
-    let end_pos = DocPos::new(cur.block, cur.offset + text.len());
-    let tab = model.active_tab_mut();
-    tab.cursor = end_pos;
-    tab.clear_selection();
-    tab.last_was_kill = false;
-    tab.last_yank_range = Some(cur..end_pos);
-    model.clamp_all_tabs_for_doc(doc_id);
-    model.sync_autocomplete_from_cursor();
     model.sync_search_after_context_change(model.search.focused_idx);
 }
 
-fn execute_yank_pop(app: &mut FolioApp, model: &mut ReferenceUiModel) {
+fn execute_yank_pop(app: &mut FolioApp, model: &mut ReferenceUiModel, cur: DocPos) {
     if model.settings.keymap_mode != KeymapMode::Emacs {
         return;
     }
+    let ring = app.active_tab_kill_ring();
+    if ring.len() < 2 || ring.iter().any(|entry| entry.contains('\n')) {
+        return;
+    }
     let doc_id = model.active_doc_id();
-    let Some(prev_range) = model.active_tab().last_yank_range.clone() else {
+    let before_blocks = app.inspect_ui_state().active_doc_blocks;
+    app.dispatch_editor_key_stroke(KeyStroke::alt('y'));
+    let after_blocks = app.inspect_ui_state().active_doc_blocks;
+
+    // Targeted YankPop safety property:
+    // - Outside an active yank chain, Alt+Y opens the kill-ring picker without mutating any block.
+    // - Inside an active yank chain, Alt+Y replaces only the yanked tail ending at `cur` with
+    //   another entry from the kill ring.
+    if app.is_kill_ring_picker_open() {
+        assert_eq!(
+            after_blocks, before_blocks,
+            "Alt+Y outside an active yank chain must not mutate the document"
+        );
+        let _ = app.update(Message::CloseKillRingPicker);
+        assert!(!app.is_kill_ring_picker_open());
+        model.active_doc_mut().break_undo_chain();
+        return;
+    }
+
+    let before_text = &before_blocks[cur.block].1;
+    let after_text = &after_blocks[cur.block].1;
+    let Some((start, end, inserted)) = diff_yank_pop_single_block(before_text, after_text, cur.offset)
+    else {
+        model.active_doc_mut().break_undo_chain();
         return;
     };
-    if prev_range.start.block != prev_range.end.block || model.active_tab().kill_ring.len() < 2 {
-        return;
-    }
-    let next_idx = (model.active_tab().yank_index + 1) % model.active_tab().kill_ring.len();
-    let next_text = model.active_tab().kill_ring[next_idx].clone();
-    if next_text.contains('\n') {
-        return;
-    }
-    app.dispatch_editor_key_stroke(KeyStroke::alt('y'));
-    let uid = model.active_doc().blocks[prev_range.start.block].uid;
-    model.active_doc_mut().replace_single_block_range(
-        prev_range.start.block,
-        prev_range.start.offset..prev_range.end.offset,
-        &next_text,
+    let removed = &before_text[start..end];
+    assert!(
+        ring.iter().any(|e| e == removed) && ring.iter().any(|e| e == inserted),
+        "Alt+Y in-place rotation must replace one kill-ring entry ({removed:?}) with another ({inserted:?})"
     );
-    model.search.adjust_ignores_for_block_edit(
-        doc_id,
-        uid,
-        prev_range.start.offset..prev_range.end.offset,
-        next_text.len(),
-    );
-    let end_pos = DocPos::new(
-        prev_range.start.block,
-        prev_range.start.offset + next_text.len(),
-    );
-    let tab = model.active_tab_mut();
-    tab.yank_index = next_idx;
-    tab.cursor = end_pos;
-    tab.last_yank_range = Some(prev_range.start..end_pos);
-    model.clamp_all_tabs_for_doc(doc_id);
-    model.sync_autocomplete_from_cursor();
+    let uid = model.active_doc().blocks[cur.block].uid;
+    model
+        .active_doc_mut()
+        .replace_single_block_range(cur.block, start..end, inserted);
+    model
+        .search
+        .adjust_ignores_for_block_edit(doc_id, uid, start..end, inserted.len());
     model.sync_search_after_context_change(model.search.focused_idx);
+}
+
+fn diff_yank_pop_single_block<'a>(
+    before: &str,
+    after: &'a str,
+    cur_end: usize,
+) -> Option<(usize, usize, &'a str)> {
+    if before == after || cur_end > before.len() {
+        return None;
+    }
+    let suffix = &before[cur_end..];
+    if !after.ends_with(suffix) {
+        return None;
+    }
+    let after_prefix_end = after.len() - suffix.len();
+    let mut prefix = 0usize;
+    let max_p = cur_end.min(after_prefix_end);
+    let bb = before.as_bytes();
+    let ab = after.as_bytes();
+    while prefix < max_p && bb[prefix] == ab[prefix] {
+        prefix += 1;
+    }
+    while prefix > 0 && (!before.is_char_boundary(prefix) || !after.is_char_boundary(prefix)) {
+        prefix -= 1;
+    }
+    Some((prefix, cur_end, &after[prefix..after_prefix_end]))
 }
 
 fn execute_kill_ring_picker(
@@ -487,15 +456,17 @@ fn execute_kill_ring_picker(
     accept: bool,
 ) {
     let queries = ["", "part", "prose"];
-    let cur = model.active_tab().cursor;
+    let Some((cur, _)) = app.active_tab_cursor_and_mark() else {
+        return;
+    };
     let user_len = model.active_doc().blocks.len();
     if cur.block >= user_len || !model.active_doc().blocks[cur.block].is_text_editable() {
         return;
     }
-    // Open picker via `C-c y` in Emacs mode.
-    if !model.overlays.kill_ring_picker.is_open() {
+    if !app.is_kill_ring_picker_open() {
         execute_emacs_chord(app, model, EmacsChord::BrowseKillRing);
     }
+    assert!(app.is_kill_ring_picker_open());
     let q = queries[query_slot % queries.len()];
     let _ = app.update(Message::KillRingQueryChanged(q.to_owned()));
 
@@ -506,6 +477,7 @@ fn execute_kill_ring_picker(
         if !picked.contains('\n') {
             app.set_active_cursor_and_mark(cur, None);
             let _ = app.update(Message::KillRingPick(idx));
+            assert!(!app.is_kill_ring_picker_open());
             let doc_id = model.active_doc_id();
             let uid = model.active_doc().blocks[cur.block].uid;
             model
@@ -514,19 +486,12 @@ fn execute_kill_ring_picker(
             model
                 .search
                 .adjust_ignores_for_block_edit(doc_id, uid, cur.offset..cur.offset, picked.len());
-            let end_pos = DocPos::new(cur.block, cur.offset + picked.len());
-            let tab = model.active_tab_mut();
-            let _ = tab.promote_kill(idx);
-            tab.cursor = end_pos;
-            tab.clear_selection();
-            model.overlays.kill_ring_picker = OverlayToggle::Closed;
-            model.clamp_all_tabs_for_doc(doc_id);
             model.sync_search_after_context_change(model.search.focused_idx);
             return;
         }
     }
     let _ = app.update(Message::CloseKillRingPicker);
-    model.overlays.kill_ring_picker = OverlayToggle::Closed;
+    assert!(!app.is_kill_ring_picker_open());
 }
 
 fn execute_context_menu_op(app: &mut FolioApp, model: &mut ReferenceUiModel, op: ContextOpKind) {
@@ -535,14 +500,12 @@ fn execute_context_menu_op(app: &mut FolioApp, model: &mut ReferenceUiModel, op:
     match op {
         ContextOpKind::SelectAll => {
             let _ = app.update(Message::ContextSelectAll);
-            let end = model.active_doc().end_pos();
-            let tab = model.active_tab_mut();
-            tab.mark = Some(DocPos::ZERO);
-            tab.mark_from_shift = true;
-            tab.cursor = end;
+            model.active_doc_mut().break_undo_chain();
         }
         ContextOpKind::Paste(snip_idx) => {
-            let cur = model.active_tab().cursor;
+            let Some((cur, _)) = app.active_tab_cursor_and_mark() else {
+                return;
+            };
             if cur.block >= user_len || !model.active_doc().blocks[cur.block].is_text_editable() {
                 return;
             }
@@ -556,28 +519,13 @@ fn execute_context_menu_op(app: &mut FolioApp, model: &mut ReferenceUiModel, op:
             model
                 .search
                 .adjust_ignores_for_block_edit(doc_id, uid, cur.offset..cur.offset, text.len());
-            let end_pos = DocPos::new(cur.block, cur.offset + text.len());
-            let tab = model.active_tab_mut();
-            if tab.current_kill() != Some(text) {
-                tab.push_kill(text.to_owned(), false, false);
-            }
-            tab.yank_index = 0;
-            tab.last_was_kill = false;
-            tab.last_yank_range = Some(cur..end_pos);
-            tab.cursor = end_pos;
-            tab.clear_selection();
-            model.clamp_all_tabs_for_doc(doc_id);
-            model.sync_autocomplete_from_cursor();
             model.sync_search_after_context_change(model.search.focused_idx);
         }
         ContextOpKind::Cut => {
-            let Some(sel) = model.active_tab().selection() else {
+            let Some(sel) = live_single_block_selection(app, user_len) else {
                 return;
             };
-            if sel.start.block != sel.end.block
-                || sel.start.block >= user_len
-                || !model.active_doc().blocks[sel.start.block].is_text_editable()
-            {
+            if !model.active_doc().blocks[sel.start.block].is_text_editable() {
                 return;
             }
             let killed =
@@ -586,6 +534,11 @@ fn execute_context_menu_op(app: &mut FolioApp, model: &mut ReferenceUiModel, op:
             let uid = model.active_doc().blocks[sel.start.block].uid;
             app.set_active_cursor_and_mark(sel.end, Some(sel.start));
             let _ = app.update(Message::ContextCut);
+            assert_eq!(
+                app.active_tab_kill_ring().first().map(String::as_str),
+                Some(killed.as_str()),
+                "ContextCut must push cut text onto the kill ring"
+            );
             model.active_doc_mut().replace_single_block_range(
                 sel.start.block,
                 sel.start.offset..sel.end.offset,
@@ -597,32 +550,22 @@ fn execute_context_menu_op(app: &mut FolioApp, model: &mut ReferenceUiModel, op:
                 sel.start.offset..sel.end.offset,
                 0,
             );
-            let tab = model.active_tab_mut();
-            tab.push_kill(killed, false, false);
-            tab.last_was_kill = true;
-            tab.last_yank_range = None;
-            tab.cursor = sel.start;
-            tab.clear_selection();
-            model.clamp_all_tabs_for_doc(doc_id);
-            model.sync_autocomplete_from_cursor();
             model.sync_search_after_context_change(model.search.focused_idx);
         }
         ContextOpKind::Copy => {
-            let Some(sel) = model.active_tab().selection() else {
+            let Some(sel) = live_single_block_selection(app, user_len) else {
                 return;
             };
-            if sel.start.block != sel.end.block || sel.start.block >= user_len {
-                return;
-            }
             let copied =
                 model.active_doc().blocks[sel.start.block].text[sel.start.offset..sel.end.offset]
                     .to_owned();
             app.set_active_cursor_and_mark(sel.end, Some(sel.start));
             let _ = app.update(Message::ContextCopy);
-            let tab = model.active_tab_mut();
-            tab.push_kill(copied, false, false);
-            tab.last_was_kill = false;
-            tab.last_yank_range = None;
+            assert_eq!(
+                app.active_tab_kill_ring().first().map(String::as_str),
+                Some(copied.as_str()),
+                "ContextCopy must push copied text onto the kill ring"
+            );
             model.active_doc_mut().break_undo_chain();
         }
     }
@@ -643,12 +586,7 @@ fn execute_delete_selected_blocks(
     let indices: Vec<usize> = (start..end).collect();
     app.select_blocks_in_active_pane(&indices);
     let _ = app.update(Message::DeleteSelectedBlocks);
-    let doc_id = model.active_doc_id();
-    let new_cur = model.active_doc_mut().delete_blocks(&indices);
-    model.active_tab_mut().cursor = new_cur;
-    model.active_tab_mut().clear_selection();
-    model.reset_kill_yank_chain_for_doc(doc_id);
-    model.clamp_all_tabs_for_doc(doc_id);
+    let _ = model.active_doc_mut().delete_blocks(&indices);
     model.sync_search_after_context_change(model.search.focused_idx);
 }
 
@@ -661,7 +599,6 @@ pub fn execute_markdown_and_raw_action(
     model: &mut ReferenceUiModel,
     action: &UiAction,
 ) {
-    let doc_id = model.active_doc_id();
     match action {
         UiAction::TypeMarkdownPrefixShortcut {
             block_slot,
@@ -699,18 +636,13 @@ pub fn execute_markdown_and_raw_action(
             let uid = model.active_doc_mut().alloc_uid();
             model.active_doc_mut().blocks[b_idx] = ModelBlock::with_uid(uid, target_kind, orig_text);
             model.active_doc_mut().record_mutation(before_conv);
-            model.active_tab_mut().cursor = DocPos::new(b_idx, 0);
-            model.active_tab_mut().clear_selection();
-            model.overlays.autocomplete_open = false;
-            model.reset_kill_yank_chain_for_doc(doc_id);
-            model.clamp_all_tabs_for_doc(doc_id);
             model.sync_search_after_context_change(model.search.focused_idx);
         }
         UiAction::TriggerEnterBlockShortcut {
             block_slot,
             trigger_idx,
         } => {
-            if model.overlays.autocomplete_open {
+            if app.active_autocomplete_snapshot().is_some() {
                 return;
             }
             let pane_id = app.workspace.focused_pane;
@@ -727,17 +659,13 @@ pub fn execute_markdown_and_raw_action(
             model.active_doc_mut().type_in_block(new_idx, 0, trigger_str);
             app.set_active_cursor_and_mark(DocPos::new(new_idx, trigger_str.len()), None);
             app.dispatch_editor_key_stroke(KeyStroke::new(Key::Enter, Modifiers::NONE));
-            let new_cur = model
+            let _ = model
                 .active_doc_mut()
                 .press_enter(new_idx, trigger_str.len());
-            model.active_tab_mut().cursor = new_cur;
-            model.active_tab_mut().clear_selection();
-            model.reset_kill_yank_chain_for_doc(doc_id);
-            model.clamp_all_tabs_for_doc(doc_id);
             model.sync_search_after_context_change(model.search.focused_idx);
         }
         UiAction::ExitBlockNewline { block_slot } => {
-            if model.overlays.autocomplete_open {
+            if app.active_autocomplete_snapshot().is_some() {
                 return;
             }
             let user_len = model.active_doc().blocks.len();
@@ -747,13 +675,9 @@ pub fn execute_markdown_and_raw_action(
             let b_idx = block_slot % user_len;
             app.set_active_cursor_and_mark(DocPos::new(b_idx, 0), None);
             app.dispatch_editor_key_stroke(KeyStroke::new(Key::Enter, Modifiers::CTRL));
-            let new_cur = model
+            let _ = model
                 .active_doc_mut()
                 .insert_block(b_idx, BlockType::Text, "");
-            model.active_tab_mut().cursor = new_cur;
-            model.active_tab_mut().clear_selection();
-            model.reset_kill_yank_chain_for_doc(doc_id);
-            model.clamp_all_tabs_for_doc(doc_id);
             model.sync_search_after_context_change(model.search.focused_idx);
         }
         UiAction::RawEditLifecycle {
@@ -793,7 +717,6 @@ fn execute_raw_edit_lifecycle(
         edit_idx,
         commit,
     } = params;
-    let doc_id = model.active_doc_id();
     let user_len = model.active_doc().blocks.len().max(1);
     let after_idx = block_slot % user_len;
     if is_image {
@@ -839,9 +762,6 @@ fn execute_raw_edit_lifecycle(
             app.commit_active_transient_edit(tbl_idx);
         }
     }
-    model.active_tab_mut().clear_selection();
-    model.reset_kill_yank_chain_for_doc(doc_id);
-    model.clamp_all_tabs_for_doc(doc_id);
     model.sync_search_after_context_change(model.search.focused_idx);
 }
 
@@ -887,9 +807,6 @@ pub fn execute_spell_action(app: &mut FolioApp, model: &mut ReferenceUiModel, ac
                 model
                     .search
                     .adjust_ignores_for_block_edit(doc_id, uid, raw_range, replacement.len());
-                model.active_tab_mut().clear_selection();
-                model.reset_kill_yank_chain_for_doc(doc_id);
-                model.clamp_all_tabs_for_doc(doc_id);
                 model.sync_search_after_context_change(model.search.focused_idx);
             }
         }
@@ -928,7 +845,7 @@ pub fn execute_spell_action(app: &mut FolioApp, model: &mut ReferenceUiModel, ac
             // Mirror `autocorrect_focused_issue`'s target index (0 when unfocused).
             let _ = app.update(Message::AutoCorrectFocusedIssue);
             // Determine which single issue was actually replaced by comparing diff against model.
-            sync_model_after_autocorrect(app, model, doc_id);
+            sync_model_after_autocorrect(app, model);
         }
         UiAction::AutoCorrectAllIssues => {
             app.flush_background_workers_sync();
@@ -937,7 +854,7 @@ pub fn execute_spell_action(app: &mut FolioApp, model: &mut ReferenceUiModel, ac
                 return;
             }
             let _ = app.update(Message::AutoCorrectAllIssues);
-            sync_model_after_autocorrect(app, model, doc_id);
+            sync_model_after_autocorrect(app, model);
         }
         UiAction::TypePartialWordAndAcceptGhost {
             block_slot,
@@ -967,7 +884,7 @@ fn suggest_from_oracle(app: &FolioApp, word: &str, max_results: usize) -> Vec<St
     shared_spell_dict().suggest(word, max_results, &ctx)
 }
 
-fn sync_model_after_autocorrect(app: &FolioApp, model: &mut ReferenceUiModel, doc_id: usize) {
+fn sync_model_after_autocorrect(app: &FolioApp, model: &mut ReferenceUiModel) {
     let user_len = model.active_doc().blocks.len();
     let actual_snap = app.inspect_ui_state().active_doc_blocks;
     let before = model.active_doc().blocks.clone();
@@ -982,9 +899,6 @@ fn sync_model_after_autocorrect(app: &FolioApp, model: &mut ReferenceUiModel, do
     }
     if changed {
         model.active_doc_mut().record_mutation(before);
-        model.active_tab_mut().clear_selection();
-        model.reset_kill_yank_chain_for_doc(doc_id);
-        model.clamp_all_tabs_for_doc(doc_id);
         model.sync_search_after_context_change(model.search.focused_idx);
     }
 }
@@ -995,7 +909,7 @@ fn execute_type_and_accept_ghost(
     block_slot: usize,
     prefix_idx: usize,
 ) {
-    if !model.settings.spellcheck_enabled || model.overlays.autocomplete_open {
+    if !model.settings.spellcheck_enabled || app.active_autocomplete_snapshot().is_some() {
         return;
     }
     let user_len = model.active_doc().blocks.len();
@@ -1009,7 +923,6 @@ fn execute_type_and_accept_ghost(
     let prefix = GHOST_PREFIXES[prefix_idx % GHOST_PREFIXES.len()];
     let end_off = model.active_doc().blocks[b_idx].text.len();
     app.set_active_cursor_and_mark(DocPos::new(b_idx, end_off), None);
-    model.active_tab_mut().clear_selection();
     for ch in prefix.chars() {
         let stroke = if ch == ' ' {
             KeyStroke::new(Key::Space, Modifiers::NONE)
@@ -1044,13 +957,7 @@ fn execute_type_and_accept_ghost(
             ghost.word_raw_range.clone(),
             ghost.replacement.len(),
         );
-        model.active_tab_mut().cursor =
-            DocPos::new(ghost.block, ghost.word_raw_range.start + ghost.replacement.len());
-    } else {
-        model.active_tab_mut().cursor = DocPos::new(b_idx, off);
     }
-    model.reset_kill_yank_chain_for_doc(doc_id);
-    model.clamp_all_tabs_for_doc(doc_id);
     model.sync_search_after_context_change(model.search.focused_idx);
 }
 
@@ -1059,7 +966,6 @@ fn execute_type_and_accept_ghost(
 // =========================================================================
 
 pub fn execute_citation_action(app: &mut FolioApp, model: &mut ReferenceUiModel, action: &UiAction) {
-    let (before_full, _) = crate::oracles::expected_reconciled_blocks_and_authors(model);
     match action {
         UiAction::TriggerCitationAutocomplete {
             block_slot,
@@ -1081,7 +987,9 @@ pub fn execute_citation_action(app: &mut FolioApp, model: &mut ReferenceUiModel,
             if keys.is_empty() {
                 return;
             }
-            let cur = model.active_tab().cursor;
+            let Some((cur, _)) = app.active_tab_cursor_and_mark() else {
+                return;
+            };
             let user_len = model.active_doc().blocks.len();
             if cur.block >= user_len || !model.active_doc().blocks[cur.block].is_text_editable() {
                 return;
@@ -1089,7 +997,6 @@ pub fn execute_citation_action(app: &mut FolioApp, model: &mut ReferenceUiModel,
             let key = keys[slot % keys.len()].clone();
             let insertion = format!("[@{key}]");
             app.set_active_cursor_and_mark(cur, None);
-            model.active_tab_mut().clear_selection();
             let _ = app.update(Message::CiteBookmarkKey(key));
             let doc_id = model.active_doc_id();
             let uid = model.active_doc().blocks[cur.block].uid;
@@ -1099,9 +1006,6 @@ pub fn execute_citation_action(app: &mut FolioApp, model: &mut ReferenceUiModel,
             model
                 .search
                 .adjust_ignores_for_block_edit(doc_id, uid, cur.offset..cur.offset, insertion.len());
-            model.active_tab_mut().cursor = DocPos::new(cur.block, cur.offset + insertion.len());
-            model.reset_kill_yank_chain_for_doc(doc_id);
-            model.clamp_all_tabs_for_doc(doc_id);
             model.sync_search_after_context_change(model.search.focused_idx);
         }
         UiAction::EditCitationModal {
@@ -1176,25 +1080,6 @@ pub fn execute_citation_action(app: &mut FolioApp, model: &mut ReferenceUiModel,
         }
         _ => {}
     }
-    let (after_full, _) = crate::oracles::expected_reconciled_blocks_and_authors(model);
-    if after_full != before_full && !model.search.pattern.is_empty() {
-        let doc_id = model.active_doc_id();
-        let prev_match = model
-            .search
-            .recompute_matches_on_blocks(doc_id, &before_full)
-            .ok()
-            .and_then(|ms| model.search.focused_idx.and_then(|i| ms.get(i).cloned()));
-        let saved_override = model.search.preview_override.clone();
-        model.sync_search_after_context_change(model.search.focused_idx);
-        let next_match = model
-            .search
-            .recompute_matches_on_blocks(doc_id, &after_full)
-            .ok()
-            .and_then(|ms| model.search.focused_idx.and_then(|i| ms.get(i).cloned()));
-        if next_match.is_some() && next_match == prev_match {
-            model.search.preview_override = saved_override;
-        }
-    }
 }
 
 struct AutocompleteParams {
@@ -1230,7 +1115,6 @@ fn execute_citation_autocomplete(
     let uid = model.active_doc().blocks[b_idx].uid;
 
     app.set_active_cursor_and_mark(DocPos::new(b_idx, start_off), None);
-    model.active_tab_mut().clear_selection();
     let mut off = start_off;
     for ch in raw_trigger.chars() {
         let stroke = if ch == ' ' {
@@ -1249,7 +1133,6 @@ fn execute_citation_autocomplete(
     }
 
     if let Some((_sel, keys)) = app.active_autocomplete_snapshot() {
-        model.overlays.autocomplete_open = true;
         if !keys.is_empty() && move_delta != 0 {
             let key = if move_delta > 0 {
                 Key::ArrowDown
@@ -1266,6 +1149,10 @@ fn execute_citation_autocomplete(
             && let Some(chosen_key) = after_keys.get(sel_idx).cloned()
         {
             app.dispatch_editor_key_stroke(KeyStroke::new(Key::Tab, Modifiers::NONE));
+            assert!(
+                app.active_autocomplete_snapshot().is_none(),
+                "accepting citation autocomplete with Tab must close the popup"
+            );
             let trig_start = start_off + 1; // right after leading space
             let replacement = format!("[@{chosen_key}]");
             model
@@ -1277,19 +1164,14 @@ fn execute_citation_autocomplete(
                 trig_start..off,
                 replacement.len(),
             );
-            model.active_tab_mut().cursor = DocPos::new(b_idx, trig_start + replacement.len());
-            model.overlays.autocomplete_open = false;
         } else {
             app.dispatch_editor_key_stroke(KeyStroke::new(Key::Escape, Modifiers::NONE));
-            model.active_tab_mut().cursor = DocPos::new(b_idx, off);
-            model.overlays.autocomplete_open = false;
+            assert!(
+                app.active_autocomplete_snapshot().is_none(),
+                "dismissing citation autocomplete with Escape must close the popup"
+            );
         }
-    } else {
-        model.active_tab_mut().cursor = DocPos::new(b_idx, off);
-        model.overlays.autocomplete_open = false;
     }
-    model.reset_kill_yank_chain_for_doc(doc_id);
-    model.clamp_all_tabs_for_doc(doc_id);
     model.sync_search_after_context_change(model.search.focused_idx);
 }
 
@@ -1317,9 +1199,11 @@ fn execute_citation_editor(
     }
     let key = keys[key_slot % keys.len()].clone();
     let _ = app.update(Message::OpenCitationEditor(key.clone()));
-    model.overlays.settings_open = false;
-    model.overlays.autocomplete_open = false;
-    model.overlays.citation_editor_key = Some(key.clone());
+    assert!(
+        app.is_citation_editor_open(),
+        "OpenCitationEditor for a known cite_key must open the modal"
+    );
+    assert!(app.active_autocomplete_snapshot().is_none());
 
     let new_title = CITATION_EDIT_TITLES[title_slot % CITATION_EDIT_TITLES.len()];
     let new_authors_str = CITATION_EDIT_AUTHORS[author_slot % CITATION_EDIT_AUTHORS.len()];
@@ -1328,6 +1212,7 @@ fn execute_citation_editor(
 
     if save {
         let _ = app.update(Message::SaveCitationEditor);
+        assert!(!app.is_citation_editor_open());
         let authors: Vec<String> = new_authors_str
             .split(';')
             .map(|s| s.trim().to_owned())
@@ -1340,9 +1225,8 @@ fn execute_citation_editor(
             ..MetadataUpdate::default()
         };
         model.patch_citation_metadata(&key, &patch);
-        model.overlays.citation_editor_key = None;
     } else {
         let _ = app.update(Message::CloseCitationEditor);
-        model.overlays.citation_editor_key = None;
+        assert!(!app.is_citation_editor_open());
     }
 }

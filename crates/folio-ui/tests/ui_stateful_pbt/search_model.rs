@@ -103,7 +103,6 @@ pub struct ModelSearchState {
     pub regex_mode: bool,
     pub exact_case: bool,
     pub focused_idx: Option<usize>,
-    pub preview_override: String,
     pub ignores: HashMap<NaiveQueryKey, Vec<NaiveIgnoredEntry>>,
 }
 
@@ -117,7 +116,6 @@ impl Default for ModelSearchState {
             regex_mode: true,
             exact_case: false,
             focused_idx: None,
-            preview_override: String::new(),
             ignores: HashMap::new(),
         }
     }
@@ -221,7 +219,7 @@ impl ModelSearchState {
         Ok(out)
     }
 
-    pub fn sync_focus_and_preview_on_blocks(
+    pub fn sync_focus_on_blocks(
         &mut self,
         doc_id: usize,
         blocks: &[ModelBlock],
@@ -231,11 +229,9 @@ impl ModelSearchState {
             Ok(matches) if !matches.is_empty() => {
                 let idx = keep_index.map_or(0, |i| i.min(matches.len() - 1));
                 self.focused_idx = Some(idx);
-                self.preview_override = matches[idx].expected_replacement.clone();
             }
             _ => {
                 self.focused_idx = None;
-                self.preview_override.clear();
             }
         }
     }

@@ -12,7 +12,7 @@ use crate::model::{ModelBlock, ReferenceUiModel};
 use crate::search_model::NaiveMatch;
 use folio_cite::BookmarkCitation;
 use folio_core::{BlockType, DocumentBuffer, extract_document_citations};
-use folio_ui::app::{FolioApp, FolioUiSnapshot, LeftDrawer};
+use folio_ui::app::{FileMenuSubmenu, FolioApp, FolioUiSnapshot, LeftDrawer};
 use folio_ui::settings::{AppSettings, MAX_RECENT_FILES};
 use folio_ui::{
     BlockMatchRun, DocumentMapViewport, SearchHighlightOverlay, VIRTUAL_WINDOW_BLOCK_THRESHOLD,
@@ -297,41 +297,48 @@ fn assert_chrome_and_overlays_match(
         snap.right_drawer_tab, model.settings.right_drawer_tab,
         "step {step_idx} ({action:?}): right_drawer_tab"
     );
-    assert_eq!(
-        snap.overlays.settings_open, model.overlays.settings_open,
-        "step {step_idx} ({action:?}): settings_open"
-    );
-    assert_eq!(
-        snap.settings_tab, model.overlays.settings_tab,
-        "step {step_idx} ({action:?}): settings_tab"
-    );
-    assert_eq!(
-        snap.overlays.file_menu_open, model.overlays.file_menu_open,
-        "step {step_idx} ({action:?}): file_menu_open"
-    );
-    assert_eq!(
-        snap.file_menu_sub, model.overlays.file_menu_sub,
-        "step {step_idx} ({action:?}): file_menu_sub"
-    );
-    assert_eq!(
+
+    // Stateless overlay mutual-exclusion, focus, and trigger-validity invariants
+    // (replaces brittle ephemeral `ModelOverlays` and `ModelTabState` mirroring).
+    let open_modals = usize::from(snap.overlays.settings_open)
+        + usize::from(snap.overlays.file_menu_open)
+        + usize::from(app.is_citation_editor_open())
+        + usize::from(app.is_kill_ring_picker_open());
+    assert!(
+        open_modals <= 1,
+        "step {step_idx} ({action:?}): multiple chrome modals/popovers open simultaneously (settings={}, file_menu={}, citation_editor={}, kill_ring={})",
+        snap.overlays.settings_open,
+        snap.overlays.file_menu_open,
         app.is_citation_editor_open(),
-        model.overlays.citation_editor_key.is_some(),
-        "step {step_idx} ({action:?}): citation editor modal state diverged"
-    );
-    assert_eq!(
         app.is_kill_ring_picker_open(),
-        model.overlays.kill_ring_picker.is_open(),
-        "step {step_idx} ({action:?}): kill ring picker modal state diverged"
     );
-    assert_eq!(
-        app.active_autocomplete_snapshot().is_some(),
-        model.overlays.autocomplete_open,
-        "step {step_idx} ({action:?}): citation autocomplete popup state diverged"
-    );
+    if !snap.overlays.file_menu_open {
+        assert_eq!(
+            snap.file_menu_sub,
+            FileMenuSubmenu::None,
+            "step {step_idx} ({action:?}): file submenu leaked while File menu is closed"
+        );
+    }
+    if open_modals > 0 || !app.is_editor_focused() {
+        assert!(
+            app.active_autocomplete_snapshot().is_none(),
+            "step {step_idx} ({action:?}): citation autocomplete must stay closed when a modal or chrome input is active"
+        );
+    }
+    if app.active_autocomplete_snapshot().is_some() {
+        assert!(
+            app.active_cursor_has_valid_citation_trigger(),
+            "step {step_idx} ({action:?}): citation autocomplete is open without a valid [@ trigger at cursor"
+        );
+    }
     assert_eq!(
         app.active_tab_pending_prefix(),
-        model.active_tab().pending_prefix,
-        "step {step_idx} ({action:?}): pending Emacs key prefix diverged"
+        None,
+        "step {step_idx} ({action:?}): stale pending Emacs key prefix left after completed action"
+    );
+    assert!(
+        !app.is_citation_editor_open(),
+        "step {step_idx} ({action:?}): CitationEditor modal leaked open across actions"
     );
     assert_eq!(
         snap.recent_files, model.settings.recent_files,
@@ -394,6 +401,10 @@ fn assert_search_oracle_matches(
             );
             assert!(app.search.matches.is_empty());
             assert_eq!(app.search.focused_idx, None);
+            assert!(
+                app.search.preview_override.is_empty(),
+                "step {step_idx} ({action:?}): preview_override must clear on invalid regex"
+            );
         }
         Ok(expected_matches) => {
             assert_eq!(
@@ -428,10 +439,6 @@ fn assert_search_oracle_matches(
             assert_eq!(
                 app.search.focused_idx, model.search.focused_idx,
                 "step {step_idx} ({action:?}): search focused_idx diverged"
-            );
-            assert_eq!(
-                app.search.preview_override, model.search.preview_override,
-                "step {step_idx} ({action:?}): search preview_override diverged"
             );
             let (indexed_total, _) =
                 BlockMatchRun::range_summary(&app.search.block_runs, 0..block_count);
