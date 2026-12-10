@@ -35,23 +35,22 @@ use crate::theme::PaperTheme;
 use crate::wgpu_doc::SharedGlyphAtlas;
 use crate::workspace::{DocId, DropZone, PaneId, PaneRect, TabId, WorkspaceLayout};
 use arc_swap::ArcSwap;
-use citations_ops::{FaviconQueue, StoreWriteOp, spawn_store_writer};
+use citations_ops::{FaviconQueue, StoreWriteOp, open_citation_backend};
 use crossbeam_channel::Sender;
 use folio_cite::{
-    BibliographyPlacement, CitationKind, CitationSearchIndex, CitationStore, CitationStyle,
-    CloudSyncBatch, FirefoxSyncCredentials, FirefoxSyncWatcher, FormattedDocumentCitations,
-    LibraryFilter, ManualCitationLink, MetadataUpdate, PendingFxAuth, SearchHit,
-    discover_firefox_profiles,
+    BibliographyPlacement, CitationDocConfig, CitationKind, CitationSearchIndex, CitationStore,
+    CitationStyle, CitationWorker, CitationWorkerHooks, CloudSyncBatch, FirefoxSyncCredentials,
+    FirefoxSyncWatcher, LibraryFilter, ManualCitationLink, MetadataUpdate, PendingFxAuth,
+    SearchHit, SharedCitationCache,
 };
 use folio_core::{
-    BlockType, CitationOccurrence, CitationTrigger, DocumentBuffer, HeadingEntry, KeyPrefix,
-    KeymapMode, extract_document_citations, extract_headings,
+    BlockType, CitationTrigger, DocIndexSubscriber, DocumentBuffer, DocumentIndexHub, HeadingEntry,
+    KeyPrefix, KeymapMode, SharedDocument, extract_headings,
 };
 use folio_spell::{PersonalDictionary, SharedSpellCache, SpellDictionary, SpellWorker};
 use folio_typo::{
-    AlignmentMode, ArticleFont, ConvergenceJob, ConvergenceScope, FontLibrary,
-    HeightConvergenceWorker, MathLayoutEngine, ParagraphLayoutEngine, RasterMode, Rect,
-    TypographyConfig, clamped_frame_typography,
+    AlignmentMode, ArticleFont, FontLibrary, HeightConvergenceWorker, MathLayoutEngine,
+    ParagraphLayoutEngine, RasterMode, Rect, TypographyConfig, clamped_frame_typography,
 };
 use iced::widget::image;
 use iced::{Color, Event, Font, Subscription, Task, Theme, event, keyboard, mouse, time, window};
@@ -61,7 +60,7 @@ use std::fmt;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use widgets::{default_welcome_markdown, load_document_from_text};
 
@@ -405,17 +404,13 @@ pub struct OpenDocument {
     pub id: DocId,
     pub path: Option<PathBuf>,
     pub title: String,
-    pub doc: Arc<Mutex<DocumentBuffer>>,
+    pub doc: SharedDocument,
     pub dirty: bool,
     pub word_count: usize,
     pub paragraph_count: usize,
-    pub citations: Vec<CitationOccurrence>,
-    pub citations_version: u64,
-    pub formatted: FormattedDocumentCitations,
     pub headings: Vec<HeadingEntry>,
     pub outline_version: u64,
     pub collapsed_headings: Arc<std::collections::BTreeSet<u64>>,
-    pub citation_job_seq: u64,
     pub citation_style: CitationStyle,
     pub placement: BibliographyPlacement,
     pub has_custom_citation_settings: bool,
@@ -652,12 +647,6 @@ pub enum Message {
     SaveCitationEditor,
 
     // Background worker completions (zero SQLite / Hayagriva on UI thread)
-    CitationsFormatted {
-        doc_id: DocId,
-        seq: u64,
-        occs: Vec<CitationOccurrence>,
-        formatted: FormattedDocumentCitations,
-    },
     LibraryReloaded {
         toast: String,
         domains_to_warm: Vec<String>,
@@ -719,7 +708,6 @@ pub struct FolioApp {
     pub(super) next_doc_id: u64,
 
     pub services: Arc<SharedRenderServices>,
-    pub(super) height_worker: HeightConvergenceWorker,
 
     pub citation_store: Arc<Mutex<CitationStore>>,
     store_writer: Sender<StoreWriteOp>,
@@ -753,6 +741,7 @@ pub struct FolioApp {
     pub(super) session_ignore_words: HashSet<String>,
     pub(super) last_spell_revision: u64,
     pub(super) last_search_revision: u64,
+    pub(super) last_citation_revision: u64,
     pub(super) doc_map_source: Arc<DocumentMapSource>,
     pub(super) doc_map_key: Option<(DocId, u64, LeftDrawer)>,
     pub(super) doc_map_match_revision: u64,
@@ -788,118 +777,118 @@ pub struct FolioApp {
     pub(super) status_toast: String,
 }
 
-fn build_render_services(
+struct RenderServicesInit<'a> {
+    index_hub: Arc<DocumentIndexHub>,
     fonts: FontLibrary,
     spell_dict: Arc<SpellDictionary>,
-    personal_dict: &PersonalDictionary,
-    ghost_min_chars: u8,
-) -> (Arc<SharedRenderServices>, HeightConvergenceWorker) {
-    let math_engine = fonts
+    personal_dict: &'a PersonalDictionary,
+    settings: &'a AppSettings,
+    initial_typo: &'a TypographyConfig,
+    search_index: Arc<ArcSwap<CitationSearchIndex>>,
+    store_writer: Sender<StoreWriteOp>,
+}
+
+fn build_render_services(init: RenderServicesInit<'_>) -> Arc<SharedRenderServices> {
+    let math_engine = init
+        .fonts
         .math_font_data
         .as_ref()
         .map(|d| MathLayoutEngine::new(Arc::clone(d), 0));
-    let conv_fonts = fonts.clone();
-    let layout_engine = ParagraphLayoutEngine::new(fonts);
+    let conv_fonts = init.fonts.clone();
+    let layout_engine = ParagraphLayoutEngine::new(init.fonts);
     let block_cache = Arc::new(UiBlockCache::new());
     let spell_cache = Arc::new(SharedSpellCache::new());
-    let spell_worker = SpellWorker::spawn(Arc::clone(&spell_dict), Arc::clone(&spell_cache));
+    let spell_worker = Arc::new(SpellWorker::spawn(
+        Arc::clone(&init.spell_dict),
+        Arc::clone(&spell_cache),
+    ));
+    spell_worker.set_personal(Arc::new(init.personal_dict.words().clone()));
+    spell_worker.set_enabled(init.settings.spellcheck_enabled);
+
     let search_cache = Arc::new(SharedSearchCache::new());
-    let search_worker = SearchWorker::spawn(Arc::clone(&search_cache));
-    let initial_personal = Arc::new(personal_dict.words().clone());
-    let services = Arc::new(SharedRenderServices {
+    let search_worker = Arc::new(SearchWorker::spawn(Arc::clone(&search_cache)));
+    let citation_cache = Arc::new(SharedCitationCache::new());
+    let doc_usage_tags: Arc<RwLock<HashMap<u64, String>>> = Arc::new(RwLock::new(HashMap::new()));
+
+    let labels_cache = Arc::clone(&citation_cache);
+    let labels_provider = Arc::new(move |doc_id: u64| {
+        (
+            labels_cache.inline_labels_for_doc(doc_id),
+            labels_cache.labels_epoch(),
+        )
+    });
+    let height_worker = Arc::new(HeightConvergenceWorker::spawn_subscribed(
+        Arc::clone(&block_cache),
+        conv_fonts,
+        init.index_hub.writeback_sender(),
+        clamped_frame_typography(init.initial_typo, 1280.0),
+        labels_provider,
+    ));
+
+    let hub_for_authors = Arc::clone(&init.index_hub);
+    let spell_for_authors = Arc::clone(&spell_worker);
+    let height_for_labels = Arc::clone(&height_worker);
+    let tags_for_usages = Arc::clone(&doc_usage_tags);
+    let writer_for_usages = init.store_writer;
+    let citation_worker = Arc::new(CitationWorker::spawn(
+        Arc::clone(&citation_cache),
+        init.search_index,
+        init.index_hub.writeback_sender(),
+        CitationDocConfig {
+            style: init.settings.citation_style,
+            placement: init.settings.placement,
+        },
+        CitationWorkerHooks {
+            on_cited_authors: Some(Arc::new(move |doc_id, authors| {
+                if hub_for_authors.active_doc_id() == doc_id {
+                    spell_for_authors.set_cited_authors(authors);
+                }
+            })),
+            on_labels_changed: Some(Arc::new(move |doc_id, _epoch| {
+                height_for_labels.notify_labels_changed(doc_id);
+            })),
+            on_usages_changed: Some(Arc::new(move |doc_id, keys| {
+                let doc_tag = tags_for_usages
+                    .read()
+                    .ok()
+                    .and_then(|m| m.get(&doc_id).cloned())
+                    .unwrap_or_else(|| format!("doc-{doc_id}"));
+                let _ = writer_for_usages.send(StoreWriteOp::RecordDocUsages { doc_tag, keys });
+            })),
+        },
+    ));
+
+    init.index_hub
+        .register(Arc::clone(&spell_worker) as Arc<dyn DocIndexSubscriber>);
+    init.index_hub
+        .register(Arc::clone(&search_worker) as Arc<dyn DocIndexSubscriber>);
+    init.index_hub
+        .register(Arc::clone(&citation_worker) as Arc<dyn DocIndexSubscriber>);
+    init.index_hub
+        .register(Arc::clone(&height_worker) as Arc<dyn DocIndexSubscriber>);
+
+    Arc::new(SharedRenderServices {
+        index_hub: init.index_hub,
         layout: Mutex::new(layout_engine),
         math: math_engine,
         atlas: SharedGlyphAtlas(Arc::new(Mutex::new(folio_typo::GlyphAtlas::new(
             2048, 2048,
         )))),
-        block_cache: Arc::clone(&block_cache),
-        inline_citation_labels: ArcSwap::from_pointee(HashMap::new()),
-        labels_epoch: AtomicU64::new(0),
+        block_cache,
+        citation_cache,
+        citation_worker,
+        height_worker,
+        doc_usage_tags,
         image_dimensions: ArcSwap::from_pointee(HashMap::new()),
         observed_scale: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
-        spell_dict,
+        spell_dict: init.spell_dict,
         spell_cache,
         spell_worker,
-        spell_dict_epoch: AtomicU64::new(1),
-        spell_personal: ArcSwap::new(initial_personal),
-        spell_ignore: ArcSwap::from_pointee(HashSet::new()),
-        spell_cited_authors: ArcSwap::from_pointee(HashSet::new()),
-        ghost_min_chars: AtomicU8::new(ghost_min_chars),
+        ghost_min_chars: AtomicU8::new(init.settings.ghost_min_chars),
         search_cache,
         search_worker,
         search_highlights: ArcSwap::from_pointee(SearchHighlightOverlay::default()),
-    });
-    let height_worker =
-        HeightConvergenceWorker::spawn_with_cache_and_fonts(block_cache, conv_fonts);
-    (services, height_worker)
-}
-
-type FirefoxWatcherBatch = (
-    Vec<folio_cite::RawFirefoxBookmark>,
-    Vec<folio_cite::RawHistoryEntry>,
-    Vec<(String, Vec<u8>)>,
-);
-
-fn apply_firefox_watcher_batch(
-    store_bg: &Arc<Mutex<CitationStore>>,
-    idx_bg: &Arc<ArcSwap<CitationSearchIndex>>,
-    fav_bg: &FaviconQueue,
-    fav_flag: &Arc<AtomicBool>,
-    batch: FirefoxWatcherBatch,
-) {
-    let (raw_bookmarks, raw_history, raw_favicons) = batch;
-    let Ok(mut guard) = store_bg.lock() else {
-        return;
-    };
-    let mut changed = false;
-    if !raw_bookmarks.is_empty() && guard.upsert_firefox_bookmarks(&raw_bookmarks).is_ok() {
-        changed = true;
-    }
-    if !raw_history.is_empty() && guard.upsert_history_entries(&raw_history).is_ok() {
-        changed = true;
-    }
-    if !raw_favicons.is_empty() {
-        let _ = guard.upsert_domain_favicons(&raw_favicons);
-        if let Ok(mut q) = fav_bg.lock() {
-            q.extend(raw_favicons);
-            fav_flag.store(true, Ordering::Release);
-        }
-    }
-    if changed && let Ok(all) = guard.list_all_with_usage() {
-        idx_bg.store(Arc::new(CitationSearchIndex::build(all)));
-    }
-}
-
-fn spawn_firefox_watcher(
-    enable: bool,
-    citation_store: &Arc<Mutex<CitationStore>>,
-    search_index: &Arc<ArcSwap<CitationSearchIndex>>,
-    pending_bg_favicons: &FaviconQueue,
-    has_pending_bg_favicons: &Arc<AtomicBool>,
-) -> Option<FirefoxSyncWatcher> {
-    if !enable {
-        return None;
-    }
-    let profiles = discover_firefox_profiles();
-    if profiles.is_empty() {
-        return None;
-    }
-    let store_bg = Arc::clone(citation_store);
-    let idx_bg = Arc::clone(search_index);
-    let fav_bg = Arc::clone(pending_bg_favicons);
-    let fav_flag = Arc::clone(has_pending_bg_favicons);
-    Some(FirefoxSyncWatcher::spawn_full(
-        profiles,
-        move |raw_bookmarks, raw_history, raw_favicons| {
-            apply_firefox_watcher_batch(
-                &store_bg,
-                &idx_bg,
-                &fav_bg,
-                &fav_flag,
-                (raw_bookmarks, raw_history, raw_favicons),
-            );
-        },
-    ))
+    })
 }
 
 struct InitialDocumentBundle {
@@ -914,9 +903,7 @@ struct InitialDocumentBundle {
 fn build_initial_document(
     cli_paths: &[PathBuf],
     settings: &AppSettings,
-    initial_typo: &TypographyConfig,
-    services: &SharedRenderServices,
-    height_worker: &HeightConvergenceWorker,
+    index_hub: &Arc<DocumentIndexHub>,
 ) -> InitialDocumentBundle {
     let mut documents = HashMap::new();
     let mut tab_models = HashMap::new();
@@ -956,17 +943,7 @@ fn build_initial_document(
         Vec::new()
     };
     let first_version = first_buf.version();
-    let first_cites = extract_document_citations(&first_buf);
-    let first_arc = Arc::new(Mutex::new(first_buf));
-
-    height_worker.submit_job(ConvergenceJob {
-        snapshot: first_arc.lock().expect("doc lock").snapshot(),
-        config: clamped_frame_typography(initial_typo, 1280.0),
-        citation_labels: services.citation_labels_for_doc(first_doc_id.0),
-        labels_epoch: services.labels_epoch.load(Ordering::Relaxed),
-        scope: ConvergenceScope::OnlyUnmeasured,
-        viewport_center: 0,
-    });
+    let shared_doc = SharedDocument::new(first_doc_id.0, first_buf, Arc::clone(index_hub));
 
     let first_recent_path = first_path.clone();
     let first_has_custom_cite = first_path
@@ -979,17 +956,13 @@ fn build_initial_document(
             id: first_doc_id,
             path: first_path,
             title: first_title,
-            doc: Arc::clone(&first_arc),
+            doc: shared_doc.clone(),
             dirty: false,
             word_count: first_words,
             paragraph_count: first_paragraphs,
-            citations: first_cites,
-            citations_version: 0,
-            formatted: FormattedDocumentCitations::default(),
             headings: first_headings,
             outline_version: first_version,
             collapsed_headings: Arc::new(std::collections::BTreeSet::new()),
-            citation_job_seq: 0,
             citation_style: first_cite_cfg.citation_style,
             placement: first_cite_cfg.placement,
             has_custom_citation_settings: first_has_custom_cite,
@@ -999,7 +972,7 @@ fn build_initial_document(
         first_tab_id,
         Arc::new(Mutex::new(LiveTabModel::new(
             first_doc_id.0,
-            first_arc,
+            shared_doc,
             settings.keymap_mode,
         ))),
     );
@@ -1011,59 +984,6 @@ fn build_initial_document(
         first_doc_id,
         first_recent_path,
         next_doc_id,
-    }
-}
-
-struct CitationBackendBundle {
-    citation_store: Arc<Mutex<CitationStore>>,
-    search_index: Arc<ArcSwap<CitationSearchIndex>>,
-    store_writer: Sender<StoreWriteOp>,
-    pending_bg_favicons: FaviconQueue,
-    has_pending_bg_favicons: Arc<AtomicBool>,
-    favicon_handles: HashMap<String, image::Handle>,
-    firefox_watcher: Option<FirefoxSyncWatcher>,
-    words_typed_today: u64,
-}
-
-fn open_citation_backend(
-    citations_db_path: Option<&std::path::Path>,
-    enable_firefox_watcher: bool,
-) -> CitationBackendBundle {
-    let store = citations_db_path
-        .and_then(|p| CitationStore::open(p).ok())
-        .unwrap_or_else(|| {
-            CitationStore::open_in_memory().expect("in-memory SQLite store must initialize")
-        });
-    let initial_entries = store.list_all_with_usage().unwrap_or_default();
-    let initial_favicons = store.load_all_favicons().unwrap_or_default();
-    let words_typed_today = store.words_typed_today().unwrap_or(0);
-    let citation_store = Arc::new(Mutex::new(store));
-    let search_index = Arc::new(ArcSwap::from_pointee(CitationSearchIndex::build(
-        initial_entries,
-    )));
-    let store_writer = spawn_store_writer(Arc::clone(&citation_store), Arc::clone(&search_index));
-    let pending_bg_favicons: FaviconQueue = Arc::new(Mutex::new(Vec::new()));
-    let has_pending_bg_favicons = Arc::new(AtomicBool::new(false));
-    let favicon_handles: HashMap<String, image::Handle> = initial_favicons
-        .into_iter()
-        .map(|(dom, bytes)| (dom, image::Handle::from_bytes(bytes)))
-        .collect();
-    let firefox_watcher = spawn_firefox_watcher(
-        enable_firefox_watcher,
-        &citation_store,
-        &search_index,
-        &pending_bg_favicons,
-        &has_pending_bg_favicons,
-    );
-    CitationBackendBundle {
-        citation_store,
-        search_index,
-        store_writer,
-        pending_bg_favicons,
-        has_pending_bg_favicons,
-        favicon_handles,
-        firefox_watcher,
-        words_typed_today,
     }
 }
 
@@ -1114,8 +1034,7 @@ impl FolioApp {
             .map(AppSettings::load_from_path)
             .unwrap_or_default();
         let initial_typo = settings.to_typography_config();
-        let (services, height_worker) =
-            build_render_services(fonts, spell_dict, &personal_dict, settings.ghost_min_chars);
+        let index_hub = DocumentIndexHub::new();
         let (init, (cite, sync_creds, http_client, favicon_client)) = std::thread::scope(|s| {
             let bg = s.spawn(|| {
                 let cite =
@@ -1132,14 +1051,19 @@ impl FolioApp {
                 };
                 (cite, sync_creds, mk_client(15), mk_client(4))
             });
-            let init = build_initial_document(
-                &cli_paths,
-                &settings,
-                &initial_typo,
-                &services,
-                &height_worker,
-            );
+            let init = build_initial_document(&cli_paths, &settings, &index_hub);
             (init, bg.join().expect("boot background services"))
+        });
+
+        let services = build_render_services(RenderServicesInit {
+            index_hub,
+            fonts,
+            spell_dict,
+            personal_dict: &personal_dict,
+            settings: &settings,
+            initial_typo: &initial_typo,
+            search_index: Arc::clone(&cite.search_index),
+            store_writer: cite.store_writer.clone(),
         });
 
         let initial_focused_pane = init.workspace.focused_pane.0;
@@ -1149,7 +1073,6 @@ impl FolioApp {
             tab_models: init.tab_models,
             next_doc_id: init.next_doc_id,
             services,
-            height_worker,
             citation_store: cite.citation_store,
             store_writer: cite.store_writer,
             search_index: cite.search_index,
@@ -1184,6 +1107,7 @@ impl FolioApp {
             session_ignore_words: HashSet::new(),
             last_spell_revision: 0,
             last_search_revision: 0,
+            last_citation_revision: 0,
             doc_map_source: Arc::new(DocumentMapSource::empty()),
             doc_map_key: None,
             doc_map_match_revision: 0,
@@ -1238,14 +1162,11 @@ impl FolioApp {
             boot_tasks.push(app.open_path_in_pane(root_pane, extra));
         }
 
+        app.register_doc_citation_meta(init.first_doc_id);
         app.ensure_document_images_loaded(init.first_doc_id);
-        app.resubmit_active_spell_job();
-        boot_tasks.push(app.refresh_document_citations(init.first_doc_id, true));
+        app.activate_active_document_on_hub();
         if app.is_right_drawer_open(RightDrawer::AllBookmarks) {
             boot_tasks.push(app.refresh_bookmarks_drawer_cache());
-        }
-        if app.is_left_drawer_open(LeftDrawer::Search) {
-            app.recompute_active_search();
         }
         app.refresh_active_doc_map();
         if app.cloud_sync.creds.is_some() {
@@ -1266,17 +1187,20 @@ impl FolioApp {
         let mut expected_key = None;
         if let Some(doc_id) = self.active_doc_id()
             && let Some(open) = self.documents.get_mut(&doc_id)
-            && let Ok(buf) = open.doc.lock()
         {
-            let ver = buf.version();
-            if ver != open.outline_version {
-                if buf.block_count() <= VIRTUAL_WINDOW_BLOCK_THRESHOLD {
-                    open.headings = extract_headings(&buf);
-                } else {
-                    open.headings.clear();
+            let ver = open.doc.read(|buf| {
+                let ver = buf.version();
+                if ver == open.outline_version {
+                    return ver;
                 }
+                open.headings = if buf.block_count() <= VIRTUAL_WINDOW_BLOCK_THRESHOLD {
+                    extract_headings(buf)
+                } else {
+                    Vec::new()
+                };
                 open.outline_version = ver;
-            }
+                ver
+            });
             expected_key = Some((doc_id, ver, self.chrome.left_drawer_tab));
         }
         if self.doc_map_key != expected_key {
@@ -1411,9 +1335,7 @@ impl FolioApp {
             );
         }
         for open in self.documents.values() {
-            if let Ok(buf) = open.doc.lock() {
-                buf.check_invariants();
-            }
+            open.doc.read(DocumentBuffer::check_invariants);
         }
         self.services.check_invariants();
     }
@@ -1455,9 +1377,12 @@ impl FolioApp {
             .unwrap_or(false);
         if search_busy || stale_images {
             subs.push(time::every(Duration::from_millis(30)).map(|_| Message::ConvergenceTick));
-        } else if self.height_worker.has_pending_work()
+        } else if self.services.index_hub.has_pending_writebacks()
+            || self.services.height_worker.has_pending_work()
             || self.services.spell_worker.has_pending_work()
+            || self.services.citation_worker.has_pending_work()
             || self.last_spell_revision != self.services.spell_cache.revision()
+            || self.last_citation_revision != self.services.citation_cache.revision()
             || self.has_pending_bg_favicons.load(Ordering::Acquire)
         {
             subs.push(time::every(Duration::from_millis(75)).map(|_| Message::ConvergenceTick));

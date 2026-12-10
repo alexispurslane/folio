@@ -3,6 +3,7 @@
 //! managed bibliography rewriter, native `.folio` JSON persistence, and Emacs engine.
 
 pub mod block_eval;
+pub mod doc_hub;
 pub mod document;
 pub mod emacs;
 pub mod markdown;
@@ -10,6 +11,10 @@ pub mod search;
 pub mod sum_tree;
 
 pub use block_eval::{BlockEvalCache, BlockEvalJob, BlockEvalPool, EvalCancelToken};
+pub use doc_hub::{
+    DocIndexSubscriber, DocumentEvent, DocumentIndexHub, EditOrigin, SharedDocument, TreePatch,
+    TreeWriteback, WritebackOutcome,
+};
 
 pub use document::{
     BLOCK_TEXT_ROPE_THRESHOLD, Block, BlockData, BlockDelta, BlockText, BlockType,
@@ -26,9 +31,10 @@ pub use markdown::{
     BIBLIOGRAPHY_END, BIBLIOGRAPHY_START, BibliographyEntrySpec, BlockKind, CitationOccurrence,
     CitationToken, CitationTrigger, DisplayProjection, HeadingEntry, InlineKind, InlineObject,
     InlineSpan, ParsedBlock, ProjectedCitationSpan, RunStyle, StyledRun, TableAlign,
-    detect_active_citation_trigger, extract_block_citations, extract_document_citations,
-    extract_headings, is_managed_bibliography_heading, parse_block, parse_inlines, project_block,
-    project_block_data, reconcile_bibliography, replace_inline_citations, resolve_citation_label,
+    build_bibliography_writeback, detect_active_citation_trigger, extract_block_citations,
+    extract_document_citations, extract_headings, extract_snapshot_citations,
+    is_managed_bibliography_heading, parse_block, parse_inlines, project_block, project_block_data,
+    reconcile_bibliography, replace_inline_citations, resolve_citation_label,
 };
 pub use search::{
     CompiledSearchPattern, IgnoredMatch, SearchIgnoreSet, SearchMatch, SearchMatchSpan,
@@ -36,4 +42,6 @@ pub use search::{
     escape_regex_literal, find_document_matches, regex_pattern_has_uppercase_literal,
     replace_all_search_matches, replace_search_match,
 };
-pub use sum_tree::{BlockRangeIter, BlockSumTree, BlockSummary};
+pub use sum_tree::{
+    BlockRangeIter, BlockSumTree, BlockSummary, MeasuredHeightEntry, TreeRootPin,
+};

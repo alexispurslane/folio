@@ -1,7 +1,6 @@
 use super::block_text::BlockText;
 use super::markdown_blocks::{is_gfm_separator_row, split_pipe_row};
 use super::text_utils::{count_words_str, estimate_block_height_px};
-use crate::markdown::CitationOccurrence;
 use ropey::Rope;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -769,7 +768,6 @@ pub struct Block {
     pub id: u64,
     pub data: BlockData,
     pub word_count: usize,
-    pub citations: Vec<CitationOccurrence>,
     pub height_state: HeightState,
     pub generation: u64,
 }

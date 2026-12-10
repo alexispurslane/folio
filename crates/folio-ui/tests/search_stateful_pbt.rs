@@ -795,23 +795,23 @@ fn assert_search_matches_model(
                 "step {step} ({action:?}): valid query must have no regex error"
             );
             let active_doc_id = snap.active_doc_id.expect("active doc");
-            let doc_guard = app.documents[&active_doc_id].doc.lock().expect("doc lock");
-            let actual: Vec<NaiveMatch> = (0..app.search.matches.len())
-                .map(|idx| {
-                    let m = app
-                        .search
-                        .resolve_match_at(&doc_guard, idx)
-                        .expect("resolvable match");
-                    NaiveMatch {
-                        block_idx: m.block_idx,
-                        raw_range: m.raw_range,
-                        matched_text: m.matched_text,
-                        expected_replacement: m.expanded_replacement,
-                    }
-                })
-                .collect();
-            let block_count = doc_guard.block_count();
-            drop(doc_guard);
+            let (actual, block_count) = app.documents[&active_doc_id].doc.read(|doc_guard| {
+                let actual: Vec<NaiveMatch> = (0..app.search.matches.len())
+                    .map(|idx| {
+                        let m = app
+                            .search
+                            .resolve_match_at(doc_guard, idx)
+                            .expect("resolvable match");
+                        NaiveMatch {
+                            block_idx: m.block_idx,
+                            raw_range: m.raw_range,
+                            matched_text: m.matched_text,
+                            expected_replacement: m.expanded_replacement,
+                        }
+                    })
+                    .collect();
+                (actual, doc_guard.block_count())
+            });
             assert_eq!(
                 actual, expected_matches,
                 "step {step} ({action:?}): search matches diverged from independent naive oracle"

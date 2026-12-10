@@ -1913,12 +1913,87 @@ fn assert_chrome_and_oracles_match(
         }
     }
 
+    assert_citation_cache_oracle_matches(app, snap, step_idx, action);
+
     if ctx.settings_path.exists() {
         let on_disk = AppSettings::load_from_path(ctx.settings_path);
         assert_eq!(
             on_disk,
             model.settings.clone().sanitized(),
             "step {step_idx} ({action:?}): settings.json on disk diverged from model"
+        );
+    }
+}
+
+fn assert_citation_cache_oracle_matches(
+    app: &FolioApp,
+    snap: &folio_ui::app::FolioUiSnapshot,
+    step_idx: usize,
+    action: &UiAction,
+) {
+    let Some(active_doc_id) = snap.active_doc_id else {
+        return;
+    };
+    let Some(open) = app.documents.get(&active_doc_id) else {
+        return;
+    };
+    let (doc_version, fresh_occs, block_gens) = open.doc.read(|buf| {
+        let gens: Vec<(usize, u64)> = (0..buf.block_count())
+            .map(|i| (i, buf.block(i).generation))
+            .collect();
+        (
+            buf.version(),
+            folio_core::extract_document_citations(buf),
+            gens,
+        )
+    });
+    let index_snap = app.search_index.load();
+    let by_key: std::collections::HashMap<String, folio_cite::BookmarkCitation> = fresh_occs
+        .iter()
+        .flat_map(|o| o.items.iter())
+        .filter_map(|it| {
+            index_snap
+                .get_by_key(&it.key)
+                .map(|c| (it.key.clone(), c.clone()))
+        })
+        .collect();
+    let fresh_formatted = folio_cite::format_document_citations(
+        &fresh_occs,
+        &by_key,
+        open.citation_style,
+        open.placement,
+    );
+    let cached = app.services.citation_cache.doc_output(active_doc_id.0);
+    assert_eq!(
+        cached.doc_version, doc_version,
+        "step {step_idx} ({action:?}): SharedCitationCache doc_version lagged active DocumentBuffer"
+    );
+    assert_eq!(
+        cached.occurrences, fresh_occs,
+        "step {step_idx} ({action:?}): SharedCitationCache occurrences diverged from fresh extraction"
+    );
+    assert_eq!(
+        cached.formatted.inline_labels, fresh_formatted.inline_labels,
+        "step {step_idx} ({action:?}): SharedCitationCache inline_labels diverged from fresh CSL format"
+    );
+    assert_eq!(
+        cached.formatted.entries.len(),
+        fresh_formatted.entries.len(),
+        "step {step_idx} ({action:?}): SharedCitationCache entry count diverged from fresh CSL format"
+    );
+    let cited_block_indices: std::collections::HashSet<usize> =
+        fresh_occs.iter().map(|o| o.block_idx).collect();
+    for (block_idx, block_gen) in block_gens {
+        let expected = cited_block_indices.contains(&block_idx);
+        assert_eq!(
+            app.services.citation_cache.block_has_citations(
+                block_gen,
+                active_doc_id.0,
+                doc_version,
+                || !expected
+            ),
+            expected,
+            "step {step_idx} ({action:?}): sparse SharedCitationCache::block_has_citations diverged"
         );
     }
 }

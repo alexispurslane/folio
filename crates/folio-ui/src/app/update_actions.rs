@@ -14,12 +14,11 @@ use folio_cite::{
     PendingFxAuth, SyncEndpoints, exchange_code_for_credentials, normalize_domain,
     revoke_refresh_token,
 };
-use folio_core::{BlockData, BlockType, DocPos, DocumentBuffer, EditorCommand};
+use folio_core::{BlockData, BlockType, DocPos, DocumentBuffer, EditOrigin, EditorCommand};
 use folio_typo::Rect;
 use iced::Task;
 use iced::clipboard;
 use iced::widget::image;
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 fn forget_url_blocking(
@@ -582,7 +581,7 @@ impl FolioApp {
             && let Ok(tab) = tab_arc.lock()
         {
             let local_y = window_y - tab.canvas_origin_y;
-            let total_blocks = tab.doc.lock().map(|d| d.block_count()).unwrap_or(1);
+            let total_blocks = tab.doc.read(DocumentBuffer::block_count);
             let (drop_idx, drop_y) = tab.compute_block_drop_target(local_y, total_blocks);
             drag.drop_idx = drop_idx;
             drag.drop_indicator_y = Some(drop_y);
@@ -623,10 +622,6 @@ impl FolioApp {
         let focus_task = self.focus_editor();
         if moved_any {
             self.mark_document_dirty(tab_entry.doc_id);
-            return Task::batch([
-                focus_task,
-                self.refresh_document_citations(tab_entry.doc_id, false),
-            ]);
         }
         focus_task
     }
@@ -639,32 +634,31 @@ impl FolioApp {
         let Ok(mut tab) = tab_arc.lock() else {
             return false;
         };
-        let doc_arc = Arc::clone(&tab.doc);
-        let Ok(mut doc) = doc_arc.lock() else {
-            return false;
-        };
+        let doc_handle = tab.doc.clone();
         let cur = tab.session.cursor;
-        let mut moved_any = false;
-        if tab.selected_blocks.len() > 1 && tab.selected_blocks.contains(&drag.from_block) {
-            let indices: Vec<usize> = tab.selected_blocks.iter().copied().collect();
-            let prev_ver = doc.version();
-            let out = doc.move_blocks(&indices, drag.drop_idx, cur);
-            if doc.version() != prev_ver {
+        let moved_any = doc_handle.edit(EditOrigin::User, |doc| {
+            if tab.selected_blocks.len() > 1 && tab.selected_blocks.contains(&drag.from_block) {
+                let indices: Vec<usize> = tab.selected_blocks.iter().copied().collect();
+                let prev_ver = doc.version();
+                let out = doc.move_blocks(&indices, drag.drop_idx, cur);
+                if doc.version() == prev_ver {
+                    return false;
+                }
                 tab.session.cursor = out.new_cursor;
                 tab.session.clear_selection();
-                moved_any = true;
+                return true;
             }
-        } else {
             let from = drag.from_block;
             let gap = drag.drop_idx;
-            if gap != from && gap != from + 1 {
-                let target = if gap > from + 1 { gap - 1 } else { gap };
-                let out = doc.move_block(from, target, cur);
-                tab.session.cursor = out.new_cursor;
-                tab.session.clear_selection();
-                moved_any = true;
+            if gap == from || gap == from + 1 {
+                return false;
             }
-        }
+            let target = gap.saturating_sub(usize::from(gap > from + 1));
+            let out = doc.move_block(from, target, cur);
+            tab.session.cursor = out.new_cursor;
+            tab.session.clear_selection();
+            true
+        });
         tab.selected_blocks.clear();
         moved_any
     }
@@ -720,13 +714,9 @@ impl FolioApp {
         let (pasted, trigger_out, caret_rect) = apply_paste_to_tab(&tab_arc, clip);
         if pasted {
             self.mark_document_dirty(tab_entry.doc_id);
-            self.resubmit_active_spell_job();
-            let cite_task = self.refresh_document_citations(tab_entry.doc_id, false);
             if let Some(trig) = trigger_out {
-                let fav_task = self.open_or_update_autocomplete(pane, trig, caret_rect);
-                return Task::batch([cite_task, fav_task]);
+                return self.open_or_update_autocomplete(pane, trig, caret_rect);
             }
-            return cite_task;
         }
         Task::none()
     }
@@ -743,9 +733,9 @@ impl FolioApp {
             height: 24.0,
         };
         if let Ok(mut tab) = tab_arc.lock() {
-            let doc_arc = Arc::clone(&tab.doc);
-            if let Ok(mut doc) = doc_arc.lock() {
-                tab.session.insert_text(&mut doc, "[@");
+            let doc_handle = tab.doc.clone();
+            doc_handle.edit(EditOrigin::User, |doc| {
+                tab.session.insert_text(doc, "[@");
                 let pos = doc.clamp_pos(tab.session.cursor);
                 let text = doc.block_text(pos.block);
                 if let Some(mut trig) =
@@ -755,7 +745,7 @@ impl FolioApp {
                     trigger_out = Some(trig);
                 }
                 caret_rect = tab.last_caret_rect;
-            }
+            });
         }
         self.mark_document_dirty(doc_id);
         if let Some(trig) = trigger_out {
@@ -791,20 +781,12 @@ impl FolioApp {
                 Task::none()
             }
             Message::SaveCitationEditor => self.save_citation_editor(),
-            Message::CitationsFormatted {
-                doc_id,
-                seq,
-                occs,
-                formatted,
-            } => {
-                self.apply_formatted_citations(doc_id, seq, occs, formatted);
-                Task::none()
-            }
             Message::LibraryReloaded {
                 toast,
                 domains_to_warm,
             } => {
                 self.status_toast = toast;
+                self.services.citation_worker.notify_library_updated();
                 let mut tasks = Vec::new();
                 if self.is_right_drawer_open(RightDrawer::AllBookmarks) {
                     tasks.push(self.refresh_bookmarks_drawer_cache());
@@ -870,7 +852,8 @@ impl FolioApp {
                     let _ = self.refresh_bookmarks_drawer_cache();
                 }
                 self.status_toast = format!("Enriched scholarly metadata for @{cite_key}");
-                self.reformat_all_open_documents()
+                self.services.citation_worker.notify_library_updated();
+                Task::none()
             }
             Err(err) => {
                 self.status_toast = format!("Offline fallback for @{cite_key}: {err}");
@@ -946,7 +929,8 @@ impl FolioApp {
         }
         let focus_task = self.focus_editor();
         self.status_toast = format!("Saved citation metadata for @{}", ed.cite_key);
-        Task::batch([focus_task, self.reformat_all_open_documents()])
+        self.services.citation_worker.notify_library_updated();
+        focus_task
     }
 
     pub(super) fn update_kill_ring(&mut self, message: Message) -> Task<Message> {
@@ -979,13 +963,13 @@ impl FolioApp {
         };
         let doc_id = tab_entry.doc_id;
         if let Ok(mut tab) = tab_arc.lock() {
-            let doc_arc = Arc::clone(&tab.doc);
-            if let Ok(mut doc) = doc_arc.lock() {
-                tab.session.yank_from_kill_ring(&mut doc, ring_index);
-            }
+            let doc_handle = tab.doc.clone();
+            doc_handle.edit(EditOrigin::User, |doc| {
+                tab.session.yank_from_kill_ring(doc, ring_index);
+            });
         }
         self.mark_document_dirty(doc_id);
-        Task::batch([focus_task, self.refresh_document_citations(doc_id, false)])
+        focus_task
     }
 
     pub(super) fn update_spellcheck(&mut self, message: Message) -> Task<Message> {
@@ -1002,13 +986,9 @@ impl FolioApp {
                 if self.personal_dict.add_word(&word) {
                     let _ = self.personal_dict.save_default();
                     self.services
-                        .spell_personal
-                        .store(Arc::new(self.personal_dict.words().clone()));
-                    self.services
-                        .spell_dict_epoch
-                        .fetch_add(1, Ordering::AcqRel);
+                        .spell_worker
+                        .set_personal(Arc::new(self.personal_dict.words().clone()));
                     self.focused_spell_issue = None;
-                    self.resubmit_active_spell_job();
                     self.status_toast = format!("Added \"{word}\" to personal dictionary");
                 }
                 self.focus_editor()
@@ -1021,13 +1001,9 @@ impl FolioApp {
                         | self.session_ignore_words.insert(normalized.to_lowercase()));
                 if inserted {
                     self.services
-                        .spell_ignore
-                        .store(Arc::new(self.session_ignore_words.clone()));
-                    self.services
-                        .spell_dict_epoch
-                        .fetch_add(1, Ordering::AcqRel);
+                        .spell_worker
+                        .set_session_ignore(Arc::new(self.session_ignore_words.clone()));
                     self.focused_spell_issue = None;
-                    self.resubmit_active_spell_job();
                     self.status_toast = format!("Ignoring \"{word}\" for this session");
                 }
                 self.focus_editor()
@@ -1057,23 +1033,23 @@ impl FolioApp {
         if let Some(tab_arc) = self.active_tab_model()
             && let Ok(mut tab) = tab_arc.lock()
         {
-            let doc_arc = Arc::clone(&tab.doc);
-            if let Ok(mut doc) = doc_arc.lock()
-                && block < doc.block_count()
-                && doc.block_text(block).get(raw_range.clone()) == Some(word)
-            {
-                let r = DocPos::new(block, raw_range.start)..DocPos::new(block, raw_range.end);
-                let out = doc.replace_range(r, replacement, tab.session.cursor);
-                tab.session.cursor = out.new_cursor;
-                tab.session.clear_selection();
-                tab.active_word_ghost = None;
-                mutated_doc = Some(DocId(tab.doc_id));
-            }
+            let doc_handle = tab.doc.clone();
+            doc_handle.edit(EditOrigin::User, |doc| {
+                if block < doc.block_count()
+                    && doc.block_text(block).get(raw_range.clone()) == Some(word)
+                {
+                    let r = DocPos::new(block, raw_range.start)..DocPos::new(block, raw_range.end);
+                    let out = doc.replace_range(r, replacement, tab.session.cursor);
+                    tab.session.cursor = out.new_cursor;
+                    tab.session.clear_selection();
+                    tab.active_word_ghost = None;
+                    mutated_doc = Some(DocId(tab.doc_id));
+                }
+            });
         }
         self.focused_spell_issue = None;
         if let Some(id) = mutated_doc {
             self.mark_document_dirty(id);
-            return Task::batch([focus_task, self.refresh_document_citations(id, false)]);
         }
         focus_task
     }
@@ -1149,7 +1125,7 @@ impl FolioApp {
         if let Some(id) = mutated_doc {
             self.mark_document_dirty(id);
             self.status_toast = format!("Auto-corrected {fixed} spelling issue(s)");
-            return self.refresh_document_citations(id, false);
+            return Task::none();
         }
         self.status_toast = "No confident automatic fixes found".into();
         Task::none()
@@ -1165,33 +1141,33 @@ impl FolioApp {
         let Ok(mut tab) = tab_arc.lock() else {
             return (0, None);
         };
-        let doc_arc = Arc::clone(&tab.doc);
-        let Ok(mut doc) = doc_arc.lock() else {
-            return (0, None);
-        };
-        let mut fixed = 0usize;
-        for issue in issues.iter().rev() {
-            if issue.block >= doc.block_count()
-                || doc.block_text(issue.block).get(issue.raw_range.clone())
-                    != Some(issue.word.as_str())
-            {
-                continue;
+        let doc_handle = tab.doc.clone();
+        doc_handle.edit(EditOrigin::User, |doc| {
+            let mut fixed = 0usize;
+            for issue in issues.iter().rev() {
+                if issue.block >= doc.block_count()
+                    || doc.block_text(issue.block).get(issue.raw_range.clone())
+                        != Some(issue.word.as_str())
+                {
+                    continue;
+                }
+                let Some(replacement) = self.suggest_for_word(&issue.word, 1).into_iter().next()
+                else {
+                    continue;
+                };
+                let r = DocPos::new(issue.block, issue.raw_range.start)
+                    ..DocPos::new(issue.block, issue.raw_range.end);
+                let out = doc.replace_range(r, &replacement, tab.session.cursor);
+                tab.session.cursor = out.new_cursor;
+                fixed += 1;
             }
-            let Some(replacement) = self.suggest_for_word(&issue.word, 1).into_iter().next() else {
-                continue;
-            };
-            let r = DocPos::new(issue.block, issue.raw_range.start)
-                ..DocPos::new(issue.block, issue.raw_range.end);
-            let out = doc.replace_range(r, &replacement, tab.session.cursor);
-            tab.session.cursor = out.new_cursor;
-            fixed += 1;
-        }
-        if fixed > 0 {
-            tab.session.clear_selection();
-            tab.active_word_ghost = None;
-            return (fixed, Some(DocId(tab.doc_id)));
-        }
-        (0, None)
+            if fixed > 0 {
+                tab.session.clear_selection();
+                tab.active_word_ghost = None;
+                return (fixed, Some(DocId(tab.doc_id)));
+            }
+            (0, None)
+        })
     }
 }
 
@@ -1210,32 +1186,33 @@ fn apply_paste_to_tab(
     let Ok(mut tab) = tab_arc.lock() else {
         return (false, None, caret_rect);
     };
-    let doc_arc = Arc::clone(&tab.doc);
-    let Ok(mut doc) = doc_arc.lock() else {
-        return (false, None, caret_rect);
-    };
-    if let Some(text) = clip.filter(|s| !s.is_empty()) {
-        if tab.session.kill_ring.current() != Some(text.as_str()) {
-            tab.session.kill_ring.push(text, false, false);
-        }
-        let _ = tab.session.execute(&mut doc, EditorCommand::Yank);
-        tab.scroll_caret_into_view(&doc);
-        pasted = true;
-    } else if tab.session.kill_ring.current().is_some() {
-        let _ = tab.session.execute(&mut doc, EditorCommand::Yank);
-        tab.scroll_caret_into_view(&doc);
-        pasted = true;
-    }
-    if pasted {
-        let pos = doc.clamp_pos(tab.session.cursor);
-        if doc.block(pos.block).data.supports_inline_markdown() {
-            let text = doc.block_text(pos.block);
-            if let Some(mut trig) = folio_core::detect_active_citation_trigger(&text, pos.offset) {
-                trig.block_idx = pos.block;
-                trigger_out = Some(trig);
+    let doc_handle = tab.doc.clone();
+    doc_handle.edit(EditOrigin::User, |doc| {
+        if let Some(text) = clip.filter(|s| !s.is_empty()) {
+            if tab.session.kill_ring.current() != Some(text.as_str()) {
+                tab.session.kill_ring.push(text, false, false);
             }
+            let _ = tab.session.execute(doc, EditorCommand::Yank);
+            tab.scroll_caret_into_view(doc);
+            pasted = true;
+        } else if tab.session.kill_ring.current().is_some() {
+            let _ = tab.session.execute(doc, EditorCommand::Yank);
+            tab.scroll_caret_into_view(doc);
+            pasted = true;
         }
-        caret_rect = tab.last_caret_rect;
-    }
+        if pasted {
+            let pos = doc.clamp_pos(tab.session.cursor);
+            if doc.block(pos.block).data.supports_inline_markdown() {
+                let text = doc.block_text(pos.block);
+                if let Some(mut trig) =
+                    folio_core::detect_active_citation_trigger(&text, pos.offset)
+                {
+                    trig.block_idx = pos.block;
+                    trigger_out = Some(trig);
+                }
+            }
+            caret_rect = tab.last_caret_rect;
+        }
+    });
     (pasted, trigger_out, caret_rect)
 }

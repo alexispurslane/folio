@@ -380,3 +380,60 @@ fn end_of_document_frame_clamps_scroll_and_never_renders_blank_after_height_shri
         "clamped end-of-document frame must render visible blocks rather than blank paper"
     );
 }
+
+#[test]
+fn narrow_split_pane_keeps_new_tab_button_inside_pane_bounds_and_clickable() {
+    use iced::Size;
+    use iced_test::{Simulator, selector};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let mut app = boot_test_app(tmp.path().join("settings.json"), Vec::new());
+
+    // Open the Outline sidebar and split horizontally three times to create a narrow (~121 px)
+    // pane whose single tab pill is wider than the pane's tab bar.
+    let _ = app.update(Message::ToggleOutline);
+    for _ in 0..3 {
+        let focused = app.workspace.focused_pane;
+        let _ = app.update(Message::Document(DocumentSignal::AppCommand {
+            pane_id: focused.0,
+            command: EditorCommand::SplitPaneRight,
+        }));
+    }
+    let focused = app.workspace.focused_pane;
+    let tabs_before = app.workspace.tabs_of(focused).map_or(0, <[folio_ui::TabEntry]>::len);
+    let pane_id_str = format!("workspace-pane-{}", focused.0);
+    let btn_id_str = format!("pane-new-tab-{}", focused.0);
+
+    let mut sim = Simulator::with_size(
+        iced::Settings::default(),
+        Size::new(1280.0, 800.0),
+        app.view(),
+    );
+    let pane_bounds = sim
+        .find(selector::id(pane_id_str))
+        .expect("narrow pane container must exist")
+        .bounds();
+    let btn_bounds = sim
+        .find(selector::id(btn_id_str.clone()))
+        .expect("narrow pane '+' button must exist")
+        .bounds();
+    assert!(
+        btn_bounds.x >= pane_bounds.x
+            && btn_bounds.x + btn_bounds.width <= pane_bounds.x + pane_bounds.width + 1.0,
+        "'+' button {btn_bounds:?} overflowed narrow pane {pane_bounds:?}"
+    );
+    let _ = sim
+        .click(selector::id(btn_id_str))
+        .expect("click narrow pane '+'");
+    let msgs: Vec<Message> = sim.into_messages().collect();
+    assert!(
+        msgs.iter()
+            .any(|m| matches!(m, Message::NewTabInPane(pid) if *pid == focused)),
+        "clicking '+' in narrow pane must emit Message::NewTabInPane({focused:?}), got {msgs:?}"
+    );
+    for msg in msgs {
+        let _ = app.update(msg);
+    }
+    let tabs_after = app.workspace.tabs_of(focused).map_or(0, <[folio_ui::TabEntry]>::len);
+    assert_eq!(tabs_after, tabs_before + 1);
+}

@@ -274,7 +274,7 @@ impl FolioApp {
     ) -> Element<'a, Message> {
         let p = self.theme.palette();
         let snap = self.search_index.load();
-        let open_doc = self.documents.get(&doc_id);
+        let cite_out = self.services.citation_cache.doc_output(doc_id.0);
 
         let mut card_col = column![].spacing(8);
         for (i, key) in cit.keys.iter().enumerate() {
@@ -282,8 +282,11 @@ impl FolioApp {
                 card_col = card_col.push(kit::hairline_h(p.border));
             }
             let record = snap.get_by_key(key);
-            let bib_text = open_doc
-                .and_then(|d| d.formatted.entries.iter().find(|e| e.cite_key == *key))
+            let bib_text = cite_out
+                .formatted
+                .entries
+                .iter()
+                .find(|e| e.cite_key == *key)
                 .map(|e| e.formatted_text.clone())
                 .or_else(|| record.map(format_fallback_citation_text))
                 .unwrap_or_else(|| format!("Citation @{key} (not yet in library)"));

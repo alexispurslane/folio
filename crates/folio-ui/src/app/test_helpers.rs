@@ -3,12 +3,12 @@
 use super::{FolioApp, FolioUiSnapshot, Message, OverlaySnapshot, PaneSnapshot};
 use crate::doc_widget::DocumentSignal;
 use crate::render_list::{
-    DocumentFrameParams, FrameRenderResources, PreparedDocumentFrame, SpellFrameParams,
-    UiBlockCache, build_document_frame,
+    CitationFrameCtx, DocumentFrameParams, FrameRenderResources, PreparedDocumentFrame,
+    SpellFrameParams, UiBlockCache, build_document_frame_with_citations,
 };
 use crate::settings::PanelSettings;
 use crate::workspace::PaneId;
-use folio_core::{BlockData, DocPos, extract_headings, resolve_citation_label};
+use folio_core::{BlockData, DocPos, EditOrigin, extract_headings, resolve_citation_label};
 use folio_spell::CheckContext;
 use iced::Task;
 use std::collections::HashMap;
@@ -41,28 +41,27 @@ impl FolioApp {
         let Some(tab_arc) = self.active_tab_model() else {
             return;
         };
-        let (doc_id, doc_arc, cursor) = {
+        let (doc_id, doc_handle, cursor) = {
             let Ok(tab) = tab_arc.lock() else {
                 return;
             };
-            (tab.doc_id, Arc::clone(&tab.doc), tab.session.cursor)
+            (tab.doc_id, tab.doc.clone(), tab.session.cursor)
         };
-        let (mutated, new_cursor, version, word_count, block_count) =
-            if let Ok(mut buf) = doc_arc.lock() {
+        let Some((mutated, new_cursor, version, word_count, block_count)) =
+            doc_handle.edit(EditOrigin::User, |buf| {
                 let prev_ver = buf.version();
-                let Some(out) = edit(&mut buf, cursor) else {
-                    return;
-                };
-                (
+                let out = edit(buf, cursor)?;
+                Some((
                     !skip_unchanged || buf.version() != prev_ver,
                     out.new_cursor,
                     out.version,
                     buf.total_words(),
                     buf.non_empty_block_count(),
-                )
-            } else {
-                return;
-            };
+                ))
+            })
+        else {
+            return;
+        };
         if let Ok(mut tab) = tab_arc.lock() {
             tab.session.cursor = new_cursor;
             if clear_selection {
@@ -77,7 +76,6 @@ impl FolioApp {
                 word_count,
                 block_count,
             }));
-            self.resubmit_active_spell_job();
         }
     }
 
@@ -174,8 +172,8 @@ impl FolioApp {
         };
         let mut moved = false;
         if let Ok(mut tab) = tab_arc.lock() {
-            let doc_arc = Arc::clone(&tab.doc);
-            if let Ok(mut doc) = doc_arc.lock() {
+            let doc_handle = tab.doc.clone();
+            moved = doc_handle.edit(EditOrigin::User, |doc| {
                 let prev_ver = doc.version();
                 let cur = tab.session.cursor;
                 let out = doc.move_block(from, to, cur);
@@ -183,30 +181,39 @@ impl FolioApp {
                     tab.session.cursor = out.new_cursor;
                     tab.session.clear_selection();
                     tab.selected_blocks.clear();
-                    moved = true;
+                    true
+                } else {
+                    false
                 }
-            }
+            });
         }
         if moved {
             self.hovered_block = None;
             self.mark_document_dirty(tab_entry.doc_id);
-            let _ = self.refresh_document_citations(tab_entry.doc_id, false);
         }
     }
 
-    /// Deterministically waits for active spellcheck and search passes to finish
-    /// (including any async `Replace All` follow-up scan) and pumps `ConvergenceTick`.
+    /// Deterministically waits for active spellcheck, search, citation, and queued writeback
+    /// passes to finish and pumps `ConvergenceTick`.
     pub fn flush_background_workers_sync(&mut self) {
-        for _ in 0..2 {
+        for _ in 0..4 {
             for _ in 0..100_000 {
                 let busy = self.services.spell_worker.has_pending_work()
-                    || self.services.search_worker.has_pending_work();
+                    || self.services.search_worker.has_pending_work()
+                    || self.services.citation_worker.has_pending_work();
                 if !busy {
                     break;
                 }
                 thread::yield_now();
             }
             let _ = self.update(Message::ConvergenceTick);
+            if !self.services.spell_worker.has_pending_work()
+                && !self.services.search_worker.has_pending_work()
+                && !self.services.citation_worker.has_pending_work()
+                && !self.services.index_hub.has_pending_writebacks()
+            {
+                break;
+            }
         }
     }
 
@@ -217,7 +224,7 @@ impl FolioApp {
         viewport_w: f32,
         viewport_h: f32,
     ) -> DocumentFrameParams {
-        let labels_epoch = self.services.labels_epoch.load(Ordering::Relaxed);
+        let labels_epoch = self.services.citation_cache.labels_epoch();
         let is_focused = self.workspace.focused_pane == pane_id;
         DocumentFrameParams {
             viewport_width: viewport_w.max(1.0),
@@ -239,7 +246,7 @@ impl FolioApp {
             labels_epoch,
             spell: SpellFrameParams {
                 cache: Some(Arc::clone(&self.services.spell_cache)),
-                dict_epoch: self.services.spell_dict_epoch.load(Ordering::Acquire),
+                dict_epoch: self.services.spell_worker.dict_epoch(),
                 enabled: self.spellcheck_enabled,
                 focused_issue: is_focused
                     .then(|| self.focused_spell_issue.clone())
@@ -273,24 +280,25 @@ impl FolioApp {
         let active_entry = self.workspace.active_tab_of(pane_id)?;
         let tab_arc = self.tab_models.get(&active_entry.tab_id)?;
         let tab = tab_arc.lock().ok()?;
-        let mut doc = tab.doc.lock().ok()?;
         let mut layout_engine = self.services.layout.lock().ok()?;
         let mut atlas = self.services.atlas.0.lock().ok()?;
         let labels = self.services.citation_labels_for_doc(tab.doc_id);
         let params = self.pane_frame_params(pane_id, &tab, viewport_w, viewport_h);
         let resolve = |items: &[folio_core::CitationToken]| resolve_citation_label(items, &labels);
-        Some(f(
-            &mut doc,
-            &tab,
-            &mut layout_engine,
-            &mut atlas,
-            &params,
-            &resolve,
-        ))
+        Some(tab.doc.edit(EditOrigin::DerivedLayout, |doc| {
+            f(
+                doc,
+                &tab,
+                &mut layout_engine,
+                &mut atlas,
+                &params,
+                &resolve,
+            )
+        }))
     }
 
     /// Renders `pane_id` through the real shared `UiBlockCache`, `SharedSpellCache`, and
-    /// `inline_citation_labels`, returning the prepared frame for differential cache checking.
+    /// `SharedCitationCache`, returning the prepared frame for differential cache checking.
     pub fn render_pane_frame(
         &self,
         pane_id: PaneId,
@@ -302,7 +310,7 @@ impl FolioApp {
             viewport_w,
             viewport_h,
             |doc, tab, layout_engine, atlas, params, resolve| {
-                build_document_frame(
+                build_document_frame_with_citations(
                     doc,
                     &tab.session,
                     FrameRenderResources {
@@ -312,7 +320,11 @@ impl FolioApp {
                         block_cache: &self.services.block_cache,
                     },
                     params,
-                    resolve,
+                    CitationFrameCtx {
+                        doc_id: tab.doc_id,
+                        cache: Some(&self.services.citation_cache),
+                        resolve,
+                    },
                 )
             },
         )
@@ -333,8 +345,13 @@ impl FolioApp {
             viewport_w,
             viewport_h,
             |doc, tab, layout_engine, atlas, params, resolve| {
+                let make_cite_ctx = || CitationFrameCtx {
+                    doc_id: tab.doc_id,
+                    cache: Some(&self.services.citation_cache),
+                    resolve,
+                };
                 // Pass 1: warm the shared UiBlockCache and settle height estimates on the live buffer.
-                let _ = build_document_frame(
+                let _ = build_document_frame_with_citations(
                     doc,
                     &tab.session,
                     FrameRenderResources {
@@ -344,7 +361,7 @@ impl FolioApp {
                         block_cache: &self.services.block_cache,
                     },
                     params,
-                    resolve,
+                    make_cite_ctx(),
                 );
 
                 // Pass 2 & 3: compare shared-cache render vs brand-new uncached render on IDENTICAL
@@ -352,7 +369,7 @@ impl FolioApp {
                 // false divergence while any real cache bug diverges immediately.
                 let mut doc_cached = doc.clone();
                 let mut doc_uncached = doc.clone();
-                let cached = build_document_frame(
+                let cached = build_document_frame_with_citations(
                     &mut doc_cached,
                     &tab.session,
                     FrameRenderResources {
@@ -362,11 +379,11 @@ impl FolioApp {
                         block_cache: &self.services.block_cache,
                     },
                     params,
-                    resolve,
+                    make_cite_ctx(),
                 );
                 let mut fresh_atlas = folio_typo::GlyphAtlas::new(2048, 2048);
                 let fresh_cache = UiBlockCache::new();
-                let uncached = build_document_frame(
+                let uncached = build_document_frame_with_citations(
                     &mut doc_uncached,
                     &tab.session,
                     FrameRenderResources {
@@ -376,7 +393,7 @@ impl FolioApp {
                         block_cache: &fresh_cache,
                     },
                     params,
-                    resolve,
+                    make_cite_ctx(),
                 );
                 (cached, uncached)
             },
@@ -408,14 +425,15 @@ impl FolioApp {
             .collect();
         let active_doc = self.active_document();
         let active_doc_blocks = active_doc
-            .and_then(|d| d.doc.lock().ok())
-            .map(|buf| {
-                (0..buf.block_count())
-                    .map(|i| {
-                        let data = &buf.block(i).data;
-                        (data.block_type(), data.editable_text().into_owned())
-                    })
-                    .collect()
+            .map(|d| {
+                d.doc.read(|buf| {
+                    (0..buf.block_count())
+                        .map(|i| {
+                            let data = &buf.block(i).data;
+                            (data.block_type(), data.editable_text().into_owned())
+                        })
+                        .collect()
+                })
             })
             .unwrap_or_default();
         FolioUiSnapshot {
@@ -485,12 +503,13 @@ impl FolioApp {
     /// Returns the fresh independent headings extracted directly from the active document buffer.
     pub fn recompute_active_headings(&self) -> Vec<(u8, String)> {
         self.active_document()
-            .and_then(|d| d.doc.lock().ok())
-            .map(|buf| {
-                extract_headings(&buf)
-                    .into_iter()
-                    .map(|h| (h.level, h.title))
-                    .collect()
+            .map(|d| {
+                d.doc.read(|buf| {
+                    extract_headings(buf)
+                        .into_iter()
+                        .map(|h| (h.level, h.title))
+                        .collect()
+                })
             })
             .unwrap_or_default()
     }
@@ -504,28 +523,27 @@ impl FolioApp {
         let Some(open) = self.active_document() else {
             return Vec::new();
         };
-        let Ok(buf) = open.doc.lock() else {
-            return Vec::new();
-        };
-        let personal = self.services.spell_personal.load();
-        let ignore = self.services.spell_ignore.load();
-        let authors = self.services.spell_cited_authors.load();
+        let personal = self.services.spell_worker.personal();
+        let ignore = self.services.spell_worker.session_ignore();
+        let authors = self.services.spell_worker.cited_authors();
         let ctx = CheckContext {
             personal: &personal,
             session_ignore: &ignore,
             cited_authors: &authors,
         };
-        let mut out = Vec::new();
-        for idx in 0..buf.block_count() {
-            let (spans, _) = folio_spell::check_block_spelling(
-                &buf.block(idx).data,
-                &self.services.spell_dict,
-                &ctx,
-            );
-            for sp in spans {
-                out.push((idx, sp.raw_range, sp.word));
+        open.doc.read(|buf| {
+            let mut out = Vec::new();
+            for idx in 0..buf.block_count() {
+                let (spans, _) = folio_spell::check_block_spelling(
+                    &buf.block(idx).data,
+                    &self.services.spell_dict,
+                    &ctx,
+                );
+                for sp in spans {
+                    out.push((idx, sp.raw_range, sp.word));
+                }
             }
-        }
-        out
+            out
+        })
     }
 }

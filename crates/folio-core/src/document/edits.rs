@@ -676,9 +676,8 @@ impl DocumentBuffer {
 
         let lo = from.min(target);
         let hi = from.max(target) + 1;
-        let cites_changed = self.range_has_citations(lo..hi);
         self.tree.move_block(from, target);
-        self.record_mutation(lo, hi - lo, hi - lo, cites_changed);
+        self.record_mutation(lo, hi - lo, hi - lo);
         let cursor_after = DocPos::new(target, 0);
         self.undo_log.push(UndoRecord {
             op: BlockUndoOp::MoveBlock { from, to: target },
@@ -721,9 +720,8 @@ impl DocumentBuffer {
 
         let lo = start.min(to_start);
         let hi = (start.max(to_start) + span).min(count);
-        let cites_changed = self.range_has_citations(lo..hi);
         self.tree.move_block_range(start, span, to_start);
-        self.record_mutation(lo, hi - lo, hi - lo, cites_changed);
+        self.record_mutation(lo, hi - lo, hi - lo);
         let cursor_after = DocPos::new(to_start, 0);
         self.undo_log.push(UndoRecord {
             op: BlockUndoOp::MoveBlockRange {

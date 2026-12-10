@@ -10,7 +10,8 @@ use crate::render_list::{
 use crate::workspace::{DropZone, PaneId, PaneNode, SplitAxis, TabEntry};
 use folio_core::BlockType;
 use iced::widget::{
-    Id, button, column, container, image, mouse_area, opaque, pin, row, rule, space, stack, text,
+    Id, button, column, container, image, mouse_area, opaque, pin, row, rule, scrollable, space,
+    stack, text,
 };
 use iced::{Alignment, Background, Border, Color, Element, Length, Shadow, Vector, mouse};
 use std::sync::{Arc, Mutex};
@@ -157,12 +158,21 @@ impl FolioApp {
                 background: Some(Background::Color(focus_bar_color)),
                 ..container::Style::default()
             });
-        let tab_row = row![
-            self.view_tab_pills(pane_id, tabs, active_tab, is_focused),
-            tail_area,
-        ]
-        .spacing(4)
-        .align_y(Alignment::Center);
+        let tabs_scroller = scrollable(
+            row![
+                self.view_tab_pill_list(pane_id, tabs, active_tab, is_focused),
+                tail_area,
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center),
+        )
+        .direction(scrollable::Direction::Horizontal(
+            scrollable::Scrollbar::hidden(),
+        ))
+        .width(Length::Fill);
+        let tab_row = row![tabs_scroller, self.view_new_tab_button(pane_id)]
+            .spacing(4)
+            .align_y(Alignment::Center);
         container(column![
             focus_strip,
             container(tab_row).padding([4, 10]).width(Length::Fill),
@@ -652,7 +662,7 @@ fn block_menu_selection_summary(
         t.selected_blocks.iter().copied().collect()
     };
     let count = indices.len().max(1);
-    let utype = t.doc.lock().ok().and_then(|d| {
+    let utype = t.doc.read(|d| {
         let first = indices
             .first()
             .copied()

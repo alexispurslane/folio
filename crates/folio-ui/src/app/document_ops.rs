@@ -15,17 +15,14 @@ use crate::render_list::{VisibleImageRect, compute_image_display_rect};
 use crate::settings::DocumentCitationSettings;
 use crate::workspace::{DocId, PaneId, SplitAxis, TabId};
 use folio_cite::{
-    BookmarkCitation, FormattedDocumentCitations, export_bibtex, export_csl_json,
-    export_hayagriva_yaml, export_html, export_markdown,
+    BookmarkCitation, export_bibtex, export_csl_json, export_hayagriva_yaml, export_html,
+    export_markdown,
 };
 use folio_core::{
-    BlockData, CommandEffect, DocPos, DocumentBuffer, EditorCommand, extract_document_citations,
+    BlockData, CommandEffect, DocPos, DocumentBuffer, EditOrigin, EditorCommand, SharedDocument,
     extract_headings,
 };
-use folio_typo::{
-    CONVERGENCE_LARGE_DOC_RADIUS, ConvergenceJob, ConvergenceScope, DEFAULT_SHAPED_LIMIT,
-    clamped_frame_typography,
-};
+use folio_typo::clamped_frame_typography;
 use iced::Task;
 use iced::clipboard;
 use iced::widget::{Id, image, operation, scrollable};
@@ -34,6 +31,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
+
+struct OpenDocumentSpec {
+    id: DocId,
+    path: Option<PathBuf>,
+    title: String,
+    buf: DocumentBuffer,
+    cite_cfg: DocumentCitationSettings,
+    has_custom_citation_settings: bool,
+}
 
 impl FolioApp {
     pub(super) fn dismiss_pane_popups(&mut self) {
@@ -44,21 +50,42 @@ impl FolioApp {
         self.hovered_citation = None;
     }
 
-    /// Synchronizes every document-scoped sidebar, inline label table, and spellcheck job
+    /// Broadcasts one `ActiveSwitch` event on `DocumentIndexHub` so every subscribed worker
+    /// (Spelling, Search, Citations, Height Convergence) updates cleanly for the active document.
+    pub(super) fn activate_active_document_on_hub(&mut self) {
+        let Some(doc_id) = self.active_doc_id() else {
+            self.pull_search_cache_after_context_change();
+            return;
+        };
+        let Some(open) = self.documents.get(&doc_id) else {
+            return;
+        };
+        let snap = open.doc.snapshot();
+        let vp = self
+            .active_viewport_blocks()
+            .unwrap_or_else(|| 0..snap.block_count().min(32));
+        let cited_authors = self
+            .services
+            .citation_cache
+            .doc_output(doc_id.0)
+            .cited_authors
+            .clone();
+        self.services.spell_worker.set_cited_authors(cited_authors);
+        self.services
+            .index_hub
+            .activate_document(doc_id.0, snap, vp);
+        self.pull_search_cache_after_context_change();
+    }
+
+    /// Synchronizes every document-scoped sidebar and broadcasts `ActiveSwitch` on `DocumentIndexHub`
     /// whenever the focused pane or its active tab changes.
     pub(super) fn sync_active_document_views(&mut self) {
         self.focused_spell_issue_idx = None;
         self.focused_spell_issue = None;
-        self.sync_active_inline_labels();
         self.ensure_visible_images_loaded();
+        self.activate_active_document_on_hub();
         if self.chrome.outline_open {
             self.refresh_active_outline();
-        }
-        self.resubmit_active_spell_job();
-        if self.is_left_drawer_open(LeftDrawer::Search) || !self.search.query.is_empty() {
-            self.recompute_active_search();
-        }
-        if self.chrome.outline_open {
             self.refresh_active_doc_map();
         } else {
             self.sync_search_highlights();
@@ -96,7 +123,8 @@ impl FolioApp {
         self.sync_active_document_views();
     }
 
-    /// Drops any `LiveTabModel` whose `TabId` is no longer present in `self.workspace`.
+    /// Drops any `LiveTabModel` whose `TabId` is no longer present in `self.workspace`,
+    /// releasing worker state for documents with zero remaining open tabs.
     pub(super) fn prune_orphaned_tab_models(&mut self) {
         let live: HashSet<TabId> = self
             .workspace
@@ -110,7 +138,26 @@ impl FolioApp {
                     .map(|t| t.tab_id)
             })
             .collect();
-        self.tab_models.retain(|tab_id, _| live.contains(tab_id));
+        let mut removed_docs: HashSet<u64> = HashSet::new();
+        self.tab_models.retain(|tab_id, model| {
+            if live.contains(tab_id) {
+                return true;
+            }
+            if let Ok(tab) = model.lock() {
+                removed_docs.insert(tab.doc_id);
+            }
+            false
+        });
+        for doc_id in removed_docs {
+            let still_open = self
+                .tab_models
+                .values()
+                .any(|m| m.lock().is_ok_and(|tab| tab.doc_id == doc_id));
+            if !still_open {
+                self.services.citation_worker.close_doc(doc_id);
+                self.services.search_worker.remove_doc_ignores(doc_id);
+            }
+        }
     }
 
     pub(super) fn clear_active_block_selection(&self) {
@@ -197,7 +244,7 @@ impl FolioApp {
             .map(Path::to_path_buf);
         let mut paths = Vec::new();
         let mut seen = HashSet::new();
-        if let Ok(buf) = open.doc.lock() {
+        open.doc.read(|buf| {
             let total = buf.block_count();
             let range = match explicit_range {
                 Some(r) => r.start.min(total)..r.end.min(total),
@@ -216,7 +263,7 @@ impl FolioApp {
                     paths.push(trimmed.to_owned());
                 }
             }
-        }
+        });
         for p in paths {
             self.ensure_image_loaded(&p, base_dir.as_deref());
         }
@@ -232,43 +279,44 @@ impl FolioApp {
         if (tab.last_drawn_scroll_y - tab.scroll_y).abs() < 0.5 && !tab.visible_images.is_empty() {
             return tab.visible_images.clone();
         }
-        let Ok(doc) = tab.doc.lock() else {
-            return tab.visible_images.clone();
-        };
         let vp_w = tab.last_viewport_width.max(320.0);
         let vp_h = tab.last_viewport_height.max(240.0);
         let measure = self.typo.measure_px.min((vp_w - 96.0).max(240.0));
         let margin_x = ((vp_w - measure) * 0.5).max(48.0);
         let top_pad = 48.0_f64;
-        let max_scroll = (doc.total_height() - f64::from(vp_h) + 200.0).max(0.0);
-        let scroll_y = tab.scroll_y.clamp(0.0, max_scroll);
-        let doc_top = (scroll_y - top_pad).max(0.0);
-        let vis = doc.visible_blocks(doc_top, f64::from(vp_h) + 180.0);
-        let mut out = Vec::new();
-        for idx in vis {
-            if let BlockData::Image { ref path, .. } = doc.block(idx).data {
+        tab.doc.read(|doc| {
+            let max_scroll = (doc.total_height() - f64::from(vp_h) + 200.0).max(0.0);
+            let scroll_y = tab.scroll_y.clamp(0.0, max_scroll);
+            let doc_top = (scroll_y - top_pad).max(0.0);
+            let vis = doc.visible_blocks(doc_top, f64::from(vp_h) + 180.0);
+            let mut out = Vec::new();
+            for idx in vis {
+                let BlockData::Image { ref path, .. } = doc.block(idx).data else {
+                    continue;
+                };
                 let key = path.trim();
-                if let Some(cached) = self.image_cache.get(key) {
-                    let block_y = (doc.block_y_offset(idx) + top_pad - scroll_y) as f32;
-                    let (x, y, width, height) = compute_image_display_rect(
-                        margin_x,
-                        measure,
-                        block_y,
-                        cached.width,
-                        cached.height,
-                    );
-                    out.push(VisibleImageRect {
-                        block_idx: idx,
-                        path: key.to_owned(),
-                        x,
-                        y,
-                        width,
-                        height,
-                    });
-                }
+                let Some(cached) = self.image_cache.get(key) else {
+                    continue;
+                };
+                let block_y = (doc.block_y_offset(idx) + top_pad - scroll_y) as f32;
+                let (x, y, width, height) = compute_image_display_rect(
+                    margin_x,
+                    measure,
+                    block_y,
+                    cached.width,
+                    cached.height,
+                );
+                out.push(VisibleImageRect {
+                    block_idx: idx,
+                    path: key.to_owned(),
+                    x,
+                    y,
+                    width,
+                    height,
+                });
             }
-        }
-        out
+            out
+        })
     }
 
     pub(super) fn active_tab_entry_and_model(
@@ -298,13 +346,13 @@ impl FolioApp {
             return Task::none();
         };
         if let Ok(mut tab) = tab_arc.lock() {
-            let doc_arc = Arc::clone(&tab.doc);
-            if let Ok(mut doc) = doc_arc.lock() {
-                edit(&mut tab, &mut doc);
-            }
+            let doc_handle = tab.doc.clone();
+            doc_handle.edit(EditOrigin::User, |doc| {
+                edit(&mut tab, doc);
+            });
         }
         self.mark_document_dirty(doc_id);
-        self.refresh_document_citations(doc_id, false)
+        Task::none()
     }
 
     pub(super) fn run_context_command(
@@ -318,26 +366,23 @@ impl FolioApp {
         let mut copied_text: Option<String> = None;
         let mut mutated = false;
         if let Ok(mut tab) = tab_arc.lock() {
-            let doc_arc = Arc::clone(&tab.doc);
-            if let Ok(mut doc) = doc_arc.lock() {
+            let doc_handle = tab.doc.clone();
+            doc_handle.edit(EditOrigin::User, |doc| {
                 let before_ver = doc.version();
-                if let CommandEffect::CopiedToClipboard(s) = tab.session.execute(&mut doc, cmd) {
+                if let CommandEffect::CopiedToClipboard(s) = tab.session.execute(doc, cmd) {
                     copied_text = Some(s);
                 }
                 mutated = doc.version() != before_ver;
-                tab.scroll_caret_into_view(&doc);
-            }
+                tab.scroll_caret_into_view(doc);
+            });
         }
-        let mut tasks = Vec::new();
         if mark_dirty && mutated {
             self.mark_document_dirty(doc_id);
-            self.resubmit_active_spell_job();
-            tasks.push(self.refresh_document_citations(doc_id, false));
         }
         if let Some(s) = copied_text {
-            tasks.push(clipboard::write(s));
+            return clipboard::write(s);
         }
-        Task::batch(tasks)
+        Task::none()
     }
 
     pub(super) fn handle_document_signal(&mut self, sig: DocumentSignal) -> Task<Message> {
@@ -351,7 +396,6 @@ impl FolioApp {
                     self.on_active_document_changed();
                 } else {
                     self.dismiss_pane_popups();
-                    self.sync_active_inline_labels();
                 }
                 self.focus_editor()
             }
@@ -381,7 +425,7 @@ impl FolioApp {
             }
             DocumentSignal::ViewportChanged { .. } => {
                 self.ensure_visible_images_loaded();
-                self.maybe_resubmit_convergence_for_viewport();
+                self.recenter_convergence_for_viewport();
                 if self.chrome.outline_open {
                     return self.scroll_doc_map_to_viewport(None);
                 }
@@ -567,9 +611,9 @@ impl FolioApp {
             open.word_count = word_count;
             open.paragraph_count = block_count;
             open.dirty = true;
-            if let Ok(buf) = open.doc.lock()
-                && let Some((_, hb)) = self.hovered_block
-                && hb.block_idx >= buf.block_count()
+            let total_blocks = open.doc.read(DocumentBuffer::block_count);
+            if let Some((_, hb)) = self.hovered_block
+                && hb.block_idx >= total_blocks
             {
                 self.hovered_block = None;
             }
@@ -577,14 +621,12 @@ impl FolioApp {
         self.record_typed_words(delta_words as u64);
         self.workspace.update_doc_meta(id, None, true);
         if self.active_doc_id() == Some(id) {
-            if self.is_left_drawer_open(LeftDrawer::Search) || !self.search.query.is_empty() {
-                self.recompute_active_search();
-            }
+            self.pull_search_cache_after_context_change();
             if self.chrome.outline_open {
                 self.refresh_active_outline();
             }
         }
-        self.refresh_document_citations(id, false)
+        Task::none()
     }
 
     fn handle_app_command(&mut self, pid: PaneId, command: EditorCommand) -> Task<Message> {
@@ -622,15 +664,11 @@ impl FolioApp {
                 let next = self.workspace.focus_next_pane();
                 if next != prev {
                     self.on_active_document_changed();
-                } else {
-                    self.sync_active_inline_labels();
                 }
             }
             EditorCommand::NextTab => {
                 if self.workspace.cycle_next_tab(pid) {
                     self.on_active_document_changed();
-                } else {
-                    self.sync_active_inline_labels();
                 }
             }
             EditorCommand::CloseTab => {
@@ -669,41 +707,56 @@ impl FolioApp {
         Task::none()
     }
 
+    fn insert_open_document(&mut self, spec: OpenDocumentSpec) -> SharedDocument {
+        let word_count = spec.buf.total_words();
+        let paragraph_count = spec.buf.non_empty_block_count();
+        let headings = if spec.buf.block_count() <= VIRTUAL_WINDOW_BLOCK_THRESHOLD {
+            extract_headings(&spec.buf)
+        } else {
+            Vec::new()
+        };
+        let outline_version = spec.buf.version();
+        let shared_doc =
+            SharedDocument::new(spec.id.0, spec.buf, Arc::clone(&self.services.index_hub));
+        self.documents.insert(
+            spec.id,
+            OpenDocument {
+                id: spec.id,
+                path: spec.path,
+                title: spec.title,
+                doc: shared_doc.clone(),
+                dirty: false,
+                word_count,
+                paragraph_count,
+                headings,
+                outline_version,
+                collapsed_headings: Arc::new(std::collections::BTreeSet::new()),
+                citation_style: spec.cite_cfg.citation_style,
+                placement: spec.cite_cfg.placement,
+                has_custom_citation_settings: spec.has_custom_citation_settings,
+            },
+        );
+        self.register_doc_citation_meta(spec.id);
+        shared_doc
+    }
+
     pub(super) fn create_untitled_document(&mut self) -> DocId {
         let id = DocId(self.next_doc_id);
         self.next_doc_id += 1;
         let title = format!("Untitled-{}.folio", id.0);
         let buf = DocumentBuffer::from_markdown("# Untitled\n\n");
-        let words = buf.total_words();
-        let paragraphs = buf.non_empty_block_count();
-        let headings = if buf.block_count() <= VIRTUAL_WINDOW_BLOCK_THRESHOLD {
-            extract_headings(&buf)
-        } else {
-            Vec::new()
+        let cite_cfg = DocumentCitationSettings {
+            citation_style: self.citation_style,
+            placement: self.placement,
         };
-        let outline_version = buf.version();
-        self.documents.insert(
+        let _ = self.insert_open_document(OpenDocumentSpec {
             id,
-            OpenDocument {
-                id,
-                path: None,
-                title,
-                doc: Arc::new(Mutex::new(buf)),
-                dirty: false,
-                word_count: words,
-                paragraph_count: paragraphs,
-                citations: Vec::new(),
-                citations_version: 0,
-                formatted: FormattedDocumentCitations::default(),
-                headings,
-                outline_version,
-                collapsed_headings: Arc::new(std::collections::BTreeSet::new()),
-                citation_job_seq: 0,
-                citation_style: self.citation_style,
-                placement: self.placement,
-                has_custom_citation_settings: false,
-            },
-        );
+            path: None,
+            title,
+            buf,
+            cite_cfg,
+            has_custom_citation_settings: false,
+        });
         id
     }
 
@@ -721,18 +774,6 @@ impl FolioApp {
         self.next_doc_id += 1;
 
         let buf = load_document_from_text(Some(&path), &contents);
-        let words = buf.total_words();
-        let paragraphs = buf.non_empty_block_count();
-        let headings = if buf.block_count() <= VIRTUAL_WINDOW_BLOCK_THRESHOLD {
-            extract_headings(&buf)
-        } else {
-            Vec::new()
-        };
-        let outline_version = buf.version();
-        let cites = extract_document_citations(&buf);
-        self.submit_convergence_snapshot(buf.snapshot(), ConvergenceScope::OnlyUnmeasured);
-        let arc = Arc::new(Mutex::new(buf));
-
         let has_custom_citation_settings = self.document_citations.contains_key(&path);
         let cite_cfg =
             self.document_citations
@@ -742,49 +783,36 @@ impl FolioApp {
                     citation_style: self.citation_style,
                     placement: self.placement,
                 });
-
-        self.documents.insert(
+        let shared_doc = self.insert_open_document(OpenDocumentSpec {
             id,
-            OpenDocument {
-                id,
-                path: Some(path.clone()),
-                title: title.clone(),
-                doc: Arc::clone(&arc),
-                dirty: false,
-                word_count: words,
-                paragraph_count: paragraphs,
-                citations: cites,
-                citations_version: 0,
-                formatted: FormattedDocumentCitations::default(),
-                headings,
-                outline_version,
-                collapsed_headings: Arc::new(std::collections::BTreeSet::new()),
-                citation_job_seq: 0,
-                citation_style: cite_cfg.citation_style,
-                placement: cite_cfg.placement,
-                has_custom_citation_settings,
-            },
-        );
+            path: Some(path.clone()),
+            title: title.clone(),
+            buf,
+            cite_cfg,
+            has_custom_citation_settings,
+        });
 
         if let Some(tab_id) = self.workspace.open_tab_in_pane(pane_id, id, &title) {
             self.tab_models.insert(
                 tab_id,
-                Arc::new(Mutex::new(LiveTabModel::new(id.0, arc, self.keymap_mode))),
+                Arc::new(Mutex::new(LiveTabModel::new(
+                    id.0,
+                    shared_doc,
+                    self.keymap_mode,
+                ))),
             );
         }
         self.ensure_document_images_loaded(id);
         self.focused_spell_issue_idx = None;
         self.focused_spell_issue = None;
-        self.resubmit_active_spell_job();
-        if self.is_left_drawer_open(LeftDrawer::Search) || !self.search.query.is_empty() {
-            self.recompute_active_search();
-        }
+        self.activate_active_document_on_hub();
         if self.chrome.outline_open {
             self.refresh_active_doc_map();
         }
         self.record_recent_file(path.clone());
+        let words = self.documents.get(&id).map_or(0, |d| d.word_count);
         self.status_toast = format!("Opened {} ({words} words)", path.display());
-        self.refresh_document_citations(id, true)
+        Task::none()
     }
 
     pub(super) fn on_left_drawer_activated(&mut self, drawer: LeftDrawer) -> Task<Message> {
@@ -800,7 +828,6 @@ impl FolioApp {
                 self.focus_chrome_input("search-query-input")
             }
             LeftDrawer::Spelling => {
-                self.resubmit_active_spell_job();
                 self.refresh_active_doc_map();
                 self.focus_editor()
             }
@@ -821,21 +848,16 @@ impl FolioApp {
     /// Refreshes the zero-copy SumTree-backed [`DocumentMapSource`] for the active document
     /// and active [`LeftDrawer`] mode in O(1) (Outline / Search) or O(misspelled issues) (Spelling).
     pub(super) fn refresh_active_doc_map(&mut self) {
-        let Some((doc_id, doc_arc)) = self.active_doc_id().and_then(|id| {
-            self.documents
-                .get(&id)
-                .map(|open| (id, Arc::clone(&open.doc)))
-        }) else {
+        let Some((doc_id, doc_handle)) = self
+            .active_doc_id()
+            .and_then(|id| self.documents.get(&id).map(|open| (id, open.doc.clone())))
+        else {
             self.doc_map_source = Arc::new(DocumentMapSource::empty());
             self.doc_map_key = None;
             return;
         };
-        let Ok(buf) = doc_arc.lock() else {
-            return;
-        };
-        let snapshot = buf.snapshot();
-        let ver = buf.version();
-        drop(buf);
+        let snapshot = doc_handle.snapshot();
+        let ver = snapshot.version;
 
         let mut aspects = std::collections::HashMap::with_capacity(self.image_cache.len());
         for (path, cached) in &self.image_cache {
@@ -888,22 +910,23 @@ impl FolioApp {
     pub(super) fn active_viewport_blocks(&self) -> Option<std::ops::Range<usize>> {
         let tab_arc = self.active_tab_model()?;
         let tab = tab_arc.lock().ok()?;
-        let doc_arc = Arc::clone(&tab.doc);
-        let doc = doc_arc.lock().ok()?;
-        let count = doc.block_count();
-        if count == 0 {
-            return None;
-        }
-        let top_pad = 48.0_f64;
-        let vp_h = f64::from(tab.last_viewport_height.max(180.0));
-        let doc_top = (tab.scroll_y - top_pad).max(0.0);
-        let vis = doc.visible_blocks(doc_top, vp_h);
-        if vis.is_empty() {
-            let b = tab.session.cursor.block.min(count - 1);
-            Some(b..(b + 1))
-        } else {
-            Some(vis)
-        }
+        let doc_handle = tab.doc.clone();
+        doc_handle.read(|doc| {
+            let count = doc.block_count();
+            if count == 0 {
+                return None;
+            }
+            let top_pad = 48.0_f64;
+            let vp_h = f64::from(tab.last_viewport_height.max(180.0));
+            let doc_top = (tab.scroll_y - top_pad).max(0.0);
+            let vis = doc.visible_blocks(doc_top, vp_h);
+            if vis.is_empty() {
+                let b = tab.session.cursor.block.min(count - 1);
+                Some(b..(b + 1))
+            } else {
+                Some(vis)
+            }
+        })
     }
 
     /// Toggles collapsed/expanded state for heading `block_id` on the active document.
@@ -933,8 +956,8 @@ impl FolioApp {
         };
         let mut mutated = false;
         if let Ok(mut tab) = tab_arc.lock() {
-            let doc_arc = Arc::clone(&tab.doc);
-            if let Ok(mut doc) = doc_arc.lock() {
+            let doc_handle = tab.doc.clone();
+            doc_handle.edit(EditOrigin::User, |doc| {
                 let before_ver = doc.version();
                 let out = doc.move_block_range(range, target_gap, tab.session.cursor);
                 if out.version != before_ver {
@@ -944,15 +967,14 @@ impl FolioApp {
                     tab.active_word_ghost = None;
                     mutated = true;
                 }
-            }
+            });
         }
         if !mutated {
             return focus_task;
         }
         self.mark_document_dirty(doc_id);
         self.refresh_active_outline();
-        let cite_task = self.refresh_document_citations(doc_id, false);
-        Task::batch([focus_task, cite_task])
+        focus_task
     }
 
     /// Scrolls the active editor pane from a wheel event on the document map, then smoothly
@@ -968,14 +990,14 @@ impl FolioApp {
         if let Some(tab_arc) = self.active_tab_model()
             && let Ok(mut tab) = tab_arc.lock()
         {
-            let doc_arc = Arc::clone(&tab.doc);
-            if let Ok(doc) = doc_arc.lock() {
+            let doc_handle = tab.doc.clone();
+            doc_handle.read(|doc| {
                 let vh = tab.last_viewport_height.max(180.0);
-                tab.apply_scroll_delta(&doc, delta_y, vh);
-            }
+                tab.apply_scroll_delta(doc, delta_y, vh);
+            });
         }
         self.ensure_visible_images_loaded();
-        self.maybe_resubmit_convergence_for_viewport();
+        self.recenter_convergence_for_viewport();
         self.scroll_doc_map_to_viewport(Some(map_viewport_height))
     }
 
@@ -1031,7 +1053,7 @@ impl FolioApp {
         let Some(open) = self.documents.get(&active.doc_id) else {
             return;
         };
-        let doc_arc = Arc::clone(&open.doc);
+        let doc_handle = open.doc.clone();
         let title = open.title.clone();
         let dirty = open.dirty;
         if let Some((_new_pane, new_tab)) =
@@ -1045,7 +1067,7 @@ impl FolioApp {
                 new_tab,
                 Arc::new(Mutex::new(LiveTabModel::new(
                     active.doc_id.0,
-                    doc_arc,
+                    doc_handle,
                     self.keymap_mode,
                 ))),
             );
@@ -1093,8 +1115,8 @@ impl FolioApp {
         let content = self
             .documents
             .get(&doc_id)
-            .and_then(|open| {
-                open.doc.lock().ok().map(|b| {
+            .map(|open| {
+                open.doc.read(|b| {
                     if is_md {
                         b.to_markdown()
                     } else {
@@ -1120,6 +1142,7 @@ impl FolioApp {
                             placement: open.placement,
                         })
                 });
+                self.register_doc_citation_meta(doc_id);
                 if let Some(cfg) = custom_cite_cfg {
                     self.document_citations.insert(path.clone(), cfg);
                 }
@@ -1159,22 +1182,15 @@ impl FolioApp {
         };
 
         let doc_citations = self.active_document_citation_records();
+        let cite_out = self.services.citation_cache.doc_output(doc_id.0);
         let output = match fmt.ext {
-            "md" => {
-                let Ok(buf) = doc.doc.lock() else {
-                    return;
-                };
-                export_markdown(&buf, &doc.formatted)
-            }
+            "md" => doc.doc.read(|buf| export_markdown(buf, &cite_out.formatted)),
             "bib" => export_bibtex(&doc_citations),
             "json" => export_csl_json(&doc_citations),
             "yaml" => export_hayagriva_yaml(&doc_citations),
-            "html" => {
-                let Ok(buf) = doc.doc.lock() else {
-                    return;
-                };
-                export_html(&buf, &doc.formatted, &doc.title)
-            }
+            "html" => doc
+                .doc
+                .read(|buf| export_html(buf, &cite_out.formatted, &doc.title)),
             _ => return,
         };
 
@@ -1188,20 +1204,17 @@ impl FolioApp {
         let mut delta = 0usize;
         if let Some(open) = self.documents.get_mut(&doc_id) {
             open.dirty = true;
-            if let Ok(buf) = open.doc.lock() {
+            open.doc.read(|buf| {
                 let new_words = buf.total_words();
                 delta = new_words.saturating_sub(open.word_count);
                 open.word_count = new_words;
                 open.paragraph_count = buf.non_empty_block_count();
-            }
+            });
         }
         self.record_typed_words(delta as u64);
         self.workspace.update_doc_meta(doc_id, None, true);
         if self.active_doc_id() == Some(doc_id) {
-            self.resubmit_active_spell_job();
-            if self.is_left_drawer_open(LeftDrawer::Search) || !self.search.query.is_empty() {
-                self.recompute_active_search();
-            }
+            self.pull_search_cache_after_context_change();
             if self.chrome.outline_open {
                 self.refresh_active_outline();
             }
@@ -1216,84 +1229,36 @@ impl FolioApp {
         let _ = self.store_writer.send(StoreWriteOp::AddWords(delta));
     }
 
-    pub(super) fn submit_convergence_snapshot(
-        &self,
-        snapshot: folio_core::DocumentSnapshot,
-        scope: ConvergenceScope,
-    ) {
-        let (pane_w, viewport_center) = self
-            .active_tab_model()
-            .and_then(|t| {
-                t.try_lock().ok().map(|m| {
-                    let w = if m.last_viewport_width > 240.0 {
-                        m.last_viewport_width
-                    } else {
-                        1280.0
-                    };
-                    let vp_h = f64::from(m.last_viewport_height.max(180.0));
-                    let doc_top = (m.scroll_y - 48.0).max(0.0);
-                    let vis = snapshot.visible_blocks(doc_top, vp_h);
-                    let center = if vis.is_empty() {
-                        m.session
-                            .cursor
-                            .block
-                            .min(snapshot.block_count().saturating_sub(1))
-                    } else {
-                        vis.start + vis.len() / 2
-                    };
-                    (w, center)
-                })
-            })
-            .unwrap_or((1280.0, 0));
-        let active_doc_id = self.active_doc_id().map_or(0, |d| d.0);
-        self.height_worker.submit_job(ConvergenceJob {
-            snapshot,
-            config: clamped_frame_typography(&self.typo, pane_w),
-            citation_labels: self.services.citation_labels_for_doc(active_doc_id),
-            labels_epoch: self.services.labels_epoch.load(Ordering::Relaxed),
-            scope,
-            viewport_center,
-        });
-    }
-
     /// Re-centers bounded height convergence when the user scrolls or jumps into an unmeasured
     /// region of a large manuscript (`block_count > DEFAULT_SHAPED_LIMIT`).
-    pub(super) fn maybe_resubmit_convergence_for_viewport(&self) {
+    pub(super) fn recenter_convergence_for_viewport(&self) {
+        let Some(doc_id) = self.active_doc_id() else {
+            return;
+        };
         let Some(vp) = self.active_viewport_blocks() else {
             return;
         };
+        self.services.index_hub.set_active_viewport(vp.clone());
         let center = vp.start + vp.len() / 2;
-        if center.abs_diff(self.height_worker.last_viewport_center())
-            < CONVERGENCE_LARGE_DOC_RADIUS / 2
-        {
-            return;
-        }
-        let Some(open) = self.active_document() else {
-            return;
-        };
-        let Ok(buf) = open.doc.lock() else {
-            return;
-        };
-        if buf.block_count() <= DEFAULT_SHAPED_LIMIT {
-            return;
-        }
-        let has_unmeasured = buf
-            .next_unmeasured_from(vp.start)
-            .is_some_and(|idx| idx < vp.end);
-        if has_unmeasured {
-            let snap = buf.snapshot();
-            drop(buf);
-            self.submit_convergence_snapshot(snap, ConvergenceScope::OnlyUnmeasured);
-        }
+        self.services
+            .height_worker
+            .recenter_viewport(doc_id.0, center);
     }
 
-    pub(super) fn resubmit_active_convergence(&self) {
-        let snap = self
-            .active_document()
-            .and_then(|open| open.doc.lock().ok().map(|buf| buf.snapshot()));
-        if let Some(snap) = snap {
-            self.submit_convergence_snapshot(snap, ConvergenceScope::AllBlocks);
-        }
+    /// Pushes updated frame typography to `HeightConvergenceWorker`, which automatically
+    /// re-measures its already-held snapshot.
+    pub(super) fn notify_typography_changed(&self) {
+        let pane_w = self
+            .active_tab_model()
+            .and_then(|t| {
+                t.try_lock()
+                    .ok()
+                    .map(|m| if m.last_viewport_width > 240.0 { m.last_viewport_width } else { 1280.0 })
+            })
+            .unwrap_or(1280.0);
+        self.services
+            .height_worker
+            .set_typography(clamped_frame_typography(&self.typo, pane_w));
     }
 
     pub(super) fn active_doc_id(&self) -> Option<DocId> {
@@ -1312,13 +1277,14 @@ impl FolioApp {
     }
 
     pub(super) fn active_document_citation_records(&self) -> Vec<BookmarkCitation> {
-        let Some(doc) = self.active_document() else {
+        let Some(doc_id) = self.active_doc_id() else {
             return Vec::new();
         };
+        let cite_out = self.services.citation_cache.doc_output(doc_id.0);
         let snap = self.search_index.load();
         let mut seen = HashSet::new();
         let mut out = Vec::new();
-        for occ in &doc.citations {
+        for occ in &cite_out.occurrences {
             for tok in &occ.items {
                 if seen.insert(tok.key.clone())
                     && let Some(cite) = snap.get_by_key(&tok.key)

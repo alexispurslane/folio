@@ -30,8 +30,9 @@ pub use text_utils::{
 };
 
 use crate::block_eval::BlockEvalPool;
-use crate::markdown::{CitationOccurrence, extract_block_citations};
-use crate::sum_tree::{BlockRangeIter, BlockSumTree, BlockSummary};
+use crate::doc_hub::{EditOrigin, TreePatch, TreeWriteback, WritebackOutcome};
+use crate::markdown::reconcile_bibliography;
+use crate::sum_tree::{BlockRangeIter, BlockSumTree, BlockSummary, MeasuredHeightEntry, TreeRootPin};
 use ropey::Rope;
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -58,7 +59,7 @@ fn alloc_buffer_id() -> u64 {
 }
 
 #[inline]
-pub(super) fn alloc_block_generation() -> u64 {
+pub(crate) fn alloc_block_generation() -> u64 {
     NEXT_GLOBAL_BLOCK_GEN.fetch_add(1, Ordering::Relaxed)
 }
 
@@ -176,16 +177,6 @@ macro_rules! delegate_sum_tree_queries {
             self.tree.next_unmeasured_from(start_idx)
         }
 
-        /// O(1) count of inline citation occurrences across the entire document.
-        pub fn citation_count(&self) -> usize {
-            self.tree.summary().citation_count
-        }
-
-        /// O(C log B) extraction of all inline citations in exact document order via SumTree pruning.
-        pub fn collect_citations(&self) -> Vec<CitationOccurrence> {
-            self.tree.collect_citations()
-        }
-
         /// O(1) count of derived `BibliographyEntry` blocks currently in the document.
         pub fn bibliography_entry_count(&self) -> usize {
             self.tree.summary().bibliography_entry_count
@@ -239,7 +230,7 @@ macro_rules! delegate_sum_tree_queries {
 pub struct DocumentSnapshot {
     pub buffer_id: u64,
     pub version: u64,
-    pub citations_version: u64,
+    next_id: u64,
     tree: BlockSumTree,
     recent_deltas: Arc<Vec<BlockDelta>>,
 }
@@ -253,10 +244,22 @@ impl DocumentSnapshot {
         self.buffer_id
     }
 
-    /// Monotonic counter incremented only when a document mutation alters citations.
+    /// Borrowed view of the underlying persistent `BlockSumTree` for off-thread structural sharing.
     #[inline]
-    pub fn citations_version(&self) -> u64 {
-        self.citations_version
+    pub fn tree(&self) -> &BlockSumTree {
+        &self.tree
+    }
+
+    /// Returns an ABA-safe `TreeRootPin` matching the root `Arc<Node>` of this snapshot.
+    #[inline]
+    pub fn root_pin(&self) -> TreeRootPin {
+        self.tree.root_pin()
+    }
+
+    /// Returns the next unused `Block::id` value at the time this snapshot was captured.
+    #[inline]
+    pub const fn next_id(&self) -> u64 {
+        self.next_id
     }
 
     /// Returns the exact contiguous `BlockDelta` slice from `from_version` to `self.version`,
@@ -354,7 +357,6 @@ pub struct DocumentBuffer {
     buffer_id: u64,
     tree: BlockSumTree,
     version: u64,
-    citations_version: u64,
     next_id: u64,
     undo_log: Vec<UndoRecord>,
     undo_cursor: Option<usize>,
@@ -368,7 +370,6 @@ impl DocumentBuffer {
             buffer_id: alloc_buffer_id(),
             tree,
             version: 1,
-            citations_version: 1,
             next_id,
             undo_log: Vec::new(),
             undo_cursor: None,
@@ -487,11 +488,6 @@ impl DocumentBuffer {
         self.version
     }
 
-    /// Monotonic counter incremented only when a document mutation alters citations.
-    pub fn citations_version(&self) -> u64 {
-        self.citations_version
-    }
-
     delegate_sum_tree_queries!();
 
     pub fn total_words(&self) -> usize {
@@ -584,10 +580,84 @@ impl DocumentBuffer {
         DocumentSnapshot {
             buffer_id: self.buffer_id,
             version: self.version,
-            citations_version: self.citations_version,
+            next_id: self.next_id,
             tree: self.tree.clone(),
             recent_deltas: Arc::clone(&self.recent_deltas),
         }
+    }
+
+    /// Applies a worker-produced `TreeWriteback`.
+    ///
+    /// - Fast path: if the tree root `Arc<Node>` still matches `wb.base_root`, installs
+    ///   `wb.candidate_tree` with a single O(1) root pointer swap.
+    /// - Rebase path: if the user edited or another worker committed first, rebases `wb.patch`
+    ///   onto the live tree using `composed_delta_since` and block-generation checks.
+    pub fn apply_tree_writeback(&mut self, wb: TreeWriteback) -> WritebackOutcome {
+        let origin = wb.origin();
+        if wb.base_buffer_id != self.buffer_id {
+            return WritebackOutcome {
+                changed: false,
+                swapped_root: false,
+                origin,
+            };
+        }
+        if let Some(candidate) = wb.candidate_tree
+            && self.tree.matches_root_pin(&wb.base_root)
+        {
+            self.tree = candidate;
+            self.next_id = self.next_id.max(wb.candidate_next_id);
+            if origin == EditOrigin::DerivedBibliography
+                && let Some(delta) = wb.candidate_delta
+            {
+                self.record_mutation(delta.start_block, delta.old_len, delta.new_len);
+            }
+            return WritebackOutcome {
+                changed: true,
+                swapped_root: true,
+                origin,
+            };
+        }
+        match wb.patch {
+            TreePatch::SetHeights { entries } => {
+                let changed = self.rebase_measured_heights(wb.base_version, &entries);
+                WritebackOutcome {
+                    changed,
+                    swapped_root: false,
+                    origin: EditOrigin::DerivedLayout,
+                }
+            }
+            TreePatch::ReconcileBibliography {
+                heading_title,
+                entries,
+            } => {
+                let changed = reconcile_bibliography(self, &heading_title, &entries);
+                WritebackOutcome {
+                    changed,
+                    swapped_root: false,
+                    origin: EditOrigin::DerivedBibliography,
+                }
+            }
+        }
+    }
+
+    fn rebase_measured_heights(
+        &mut self,
+        base_version: u64,
+        entries: &[MeasuredHeightEntry],
+    ) -> bool {
+        let remapped = match self.snapshot().composed_delta_since(base_version) {
+            Some(None) => entries.to_vec(),
+            Some(Some(delta)) => remap_heights_across_delta(entries, delta),
+            None => return false,
+        };
+        let Some((next_tree, applied)) = self.tree.with_batch_heights(&remapped) else {
+            return false;
+        };
+        if applied == 0 {
+            return false;
+        }
+        self.tree = next_tree;
+        true
     }
 
     /// Applies a measured pixel height in O(log B) without copying block text bytes,
@@ -733,22 +803,9 @@ impl DocumentBuffer {
         }
     }
 
-    pub(super) fn range_has_citations(&self, range: Range<usize>) -> bool {
-        self.citation_count() > 0 && self.iter_blocks(range).any(|b| !b.citations.is_empty())
-    }
-
-    pub(super) fn record_mutation(
-        &mut self,
-        start_block: usize,
-        old_len: usize,
-        new_len: usize,
-        citations_changed: bool,
-    ) {
+    pub(super) fn record_mutation(&mut self, start_block: usize, old_len: usize, new_len: usize) {
         let from_version = self.version;
         self.version += 1;
-        if citations_changed {
-            self.citations_version += 1;
-        }
         let log = Arc::make_mut(&mut self.recent_deltas);
         if log.len() >= MAX_RECENT_DELTAS {
             log.remove(0);
@@ -769,7 +826,7 @@ impl DocumentBuffer {
         replacement: &str,
     ) -> String {
         let next_gen = alloc_block_generation();
-        let (removed, cites_changed) = self
+        let removed = self
             .tree
             .update_at(block_idx, |b| {
                 let (rem, delta) = b
@@ -779,18 +836,15 @@ impl DocumentBuffer {
                     Some(d) => (b.word_count as isize + d).max(0) as usize,
                     None => b.data.count_words(),
                 };
-                let new_citations = extract_block_citations(&b.data);
-                let cites_changed = b.citations != new_citations;
-                b.citations = new_citations;
                 // Keep the previous measured height as the initial estimate while marking
                 // the block stale so lower blocks never bounce down/up on a keystroke frame.
                 let prev_h = b.height().max(16.0);
                 b.height_state = HeightState::Estimated(prev_h);
                 b.generation = next_gen;
-                (rem, cites_changed)
+                rem
             })
             .expect("block index in bounds");
-        self.record_mutation(block_idx, 1, 1, cites_changed);
+        self.record_mutation(block_idx, 1, 1);
         removed
     }
 
@@ -803,17 +857,10 @@ impl DocumentBuffer {
         let old_total = self.block_count();
         let end = (start + remove_count).min(old_total);
         let actual_old_len = end - start;
-        let had_any_cites = self.citation_count() > 0;
-        let removed_had_cites = self.range_has_citations(start..end);
 
-        let mut inserted_had_cites = false;
         let mut new_nodes = Vec::with_capacity(inserted.len());
         for data in inserted {
             let word_count = data.count_words();
-            let citations = extract_block_citations(data);
-            if !citations.is_empty() {
-                inserted_had_cites = true;
-            }
             let est = data.estimate_height_px();
             let id = self.next_id;
             self.next_id += 1;
@@ -822,7 +869,6 @@ impl DocumentBuffer {
                 id,
                 data: data.clone(),
                 word_count,
-                citations,
                 height_state: HeightState::Estimated(est),
                 generation,
             }));
@@ -844,7 +890,6 @@ impl DocumentBuffer {
                     id,
                     data,
                     word_count: 0,
-                    citations: Vec::new(),
                     height_state: HeightState::Estimated(est),
                     generation,
                 }),
@@ -854,10 +899,7 @@ impl DocumentBuffer {
         let new_total = self.tree.len();
         let actual_new_len =
             (new_total as isize - old_total as isize + actual_old_len as isize).max(0) as usize;
-        let cites_changed = removed_had_cites
-            || inserted_had_cites
-            || (had_any_cites && actual_new_len != actual_old_len);
-        self.record_mutation(start, actual_old_len, actual_new_len, cites_changed);
+        self.record_mutation(start, actual_old_len, actual_new_len);
         start..(start + actual_new_len.max(1)).min(new_total)
     }
 
@@ -928,9 +970,8 @@ impl DocumentBuffer {
                 let cur_to = (*from).min(len.saturating_sub(1));
                 let lo = cur_from.min(cur_to);
                 let hi = (cur_from.max(cur_to) + 1).min(len);
-                let cites_changed = self.range_has_citations(lo..hi);
                 self.tree.move_block(cur_from, cur_to);
-                self.record_mutation(lo, hi - lo, hi - lo, cites_changed);
+                self.record_mutation(lo, hi - lo, hi - lo);
                 (
                     BlockUndoOp::MoveBlock {
                         from: cur_from,
@@ -951,9 +992,8 @@ impl DocumentBuffer {
                 let cur_to = (*from_start).min(max_start);
                 let lo = cur_from.min(cur_to);
                 let hi = (cur_from.max(cur_to) + span).min(count);
-                let cites_changed = self.range_has_citations(lo..hi);
                 self.tree.move_block_range(cur_from, span, cur_to);
-                self.record_mutation(lo, hi - lo, hi - lo, cites_changed);
+                self.record_mutation(lo, hi - lo, hi - lo);
                 (
                     BlockUndoOp::MoveBlockRange {
                         from_start: cur_from,
@@ -967,21 +1007,39 @@ impl DocumentBuffer {
     }
 }
 
+fn remap_heights_across_delta(
+    entries: &[MeasuredHeightEntry],
+    delta: ComposedBlockDelta,
+) -> Vec<MeasuredHeightEntry> {
+    let shift = delta.block_shift();
+    let old_end = delta.old_end();
+    let mut out = Vec::with_capacity(entries.len());
+    for &entry in entries {
+        if entry.block_idx < delta.start_block {
+            out.push(entry);
+        } else if entry.block_idx >= old_end {
+            let shifted = (entry.block_idx as isize + shift).max(0) as usize;
+            out.push(MeasuredHeightEntry {
+                block_idx: shifted,
+                ..entry
+            });
+        }
+    }
+    out
+}
+
 struct PreparedBlock {
     data: BlockData,
     word_count: usize,
-    citations: Vec<CitationOccurrence>,
     est_height: f32,
 }
 
 fn prepare_block(data: BlockData) -> PreparedBlock {
     let word_count = data.count_words();
-    let citations = extract_block_citations(&data);
     let est_height = data.estimate_height_px();
     PreparedBlock {
         data,
         word_count,
-        citations,
         est_height,
     }
 }
@@ -995,7 +1053,6 @@ fn wrap_prepared_blocks(chunk: Vec<PreparedBlock>, base_id: u64, base_gen: u64) 
                 id: base_id + i as u64,
                 data: p.data,
                 word_count: p.word_count,
-                citations: p.citations,
                 height_state: HeightState::Estimated(p.est_height),
                 generation: base_gen + i as u64,
             })
@@ -1013,7 +1070,6 @@ fn build_block_arcs(blocks: Vec<BlockData>, base_id: u64, base_gen: u64) -> Vec<
                 id: base_id + i as u64,
                 data: p.data,
                 word_count: p.word_count,
-                citations: p.citations,
                 height_state: HeightState::Estimated(p.est_height),
                 generation: base_gen + i as u64,
             })

@@ -10,12 +10,13 @@ use crate::tokenize::{
 use arc_swap::ArcSwap;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use folio_core::{
-    BlockData, BlockEvalCache, ComposedBlockDelta, DocumentSnapshot, EvalCancelToken,
+    BlockData, BlockEvalCache, ComposedBlockDelta, DocIndexSubscriber, DocumentEvent,
+    DocumentSnapshot, EvalCancelToken,
 };
 use std::collections::HashSet;
 use std::ops::Range;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 /// Maximum block count that populates the legacy eager `DocumentMinimap` snapshot.
@@ -153,11 +154,18 @@ pub struct SpellJob {
     pub enabled: bool,
 }
 
-/// Dedicated background spellcheck coordinator thread (`folio-spellcheck`).
+/// Dedicated background spellcheck coordinator thread (`folio-spellcheck`) subscribed to
+/// `DocumentIndexHub`.
 pub struct SpellWorker {
     job_tx: Sender<(u64, SpellJob)>,
     submitted_seq: Arc<AtomicU64>,
     completed_seq: Arc<AtomicU64>,
+    enabled: AtomicBool,
+    dict_epoch: AtomicU64,
+    personal: ArcSwap<HashSet<String>>,
+    session_ignore: ArcSwap<HashSet<String>>,
+    cited_authors: ArcSwap<HashSet<String>>,
+    last_event: Mutex<Option<(DocumentSnapshot, Range<usize>)>>,
     _handle: Option<JoinHandle<()>>,
 }
 
@@ -185,6 +193,12 @@ impl SpellWorker {
             job_tx,
             submitted_seq,
             completed_seq,
+            enabled: AtomicBool::new(true),
+            dict_epoch: AtomicU64::new(1),
+            personal: ArcSwap::from_pointee(HashSet::new()),
+            session_ignore: ArcSwap::from_pointee(HashSet::new()),
+            cited_authors: ArcSwap::from_pointee(HashSet::new()),
+            last_event: Mutex::new(None),
             _handle: Some(handle),
         }
     }
@@ -198,6 +212,97 @@ impl SpellWorker {
     /// Returns `true` while any submitted snapshot has not yet published its outputs.
     pub fn has_pending_work(&self) -> bool {
         self.completed_seq.load(Ordering::Acquire) < self.submitted_seq.load(Ordering::Acquire)
+    }
+
+    /// Current monotonic dictionary epoch (incremented when personal, ignore, or cited-author
+    /// word sets change).
+    pub fn dict_epoch(&self) -> u64 {
+        self.dict_epoch.load(Ordering::Acquire)
+    }
+
+    /// Wait-free read of the current personal dictionary set.
+    pub fn personal(&self) -> Arc<HashSet<String>> {
+        self.personal.load_full()
+    }
+
+    /// Wait-free read of the current session-ignored word set.
+    pub fn session_ignore(&self) -> Arc<HashSet<String>> {
+        self.session_ignore.load_full()
+    }
+
+    /// Wait-free read of the current cited-author surname set.
+    pub fn cited_authors(&self) -> Arc<HashSet<String>> {
+        self.cited_authors.load_full()
+    }
+
+    /// Enables or disables background spellchecking and re-evaluates the latest held snapshot.
+    pub fn set_enabled(&self, enabled: bool) {
+        let prev = self.enabled.swap(enabled, Ordering::AcqRel);
+        if prev != enabled {
+            self.resubmit_last();
+        }
+    }
+
+    /// Replaces the personal dictionary set, bumps `dict_epoch`, and re-evaluates the held snapshot.
+    pub fn set_personal(&self, personal: Arc<HashSet<String>>) {
+        let current = self.personal.load();
+        if *current.as_ref() != *personal {
+            self.personal.store(personal);
+            self.dict_epoch.fetch_add(1, Ordering::AcqRel);
+            self.resubmit_last();
+        }
+    }
+
+    /// Replaces the session-ignored word set, bumps `dict_epoch`, and re-evaluates the held snapshot.
+    pub fn set_session_ignore(&self, ignore: Arc<HashSet<String>>) {
+        let current = self.session_ignore.load();
+        if *current.as_ref() != *ignore {
+            self.session_ignore.store(ignore);
+            self.dict_epoch.fetch_add(1, Ordering::AcqRel);
+            self.resubmit_last();
+        }
+    }
+
+    /// Replaces the cited-author surname set (typically called from `CitationWorkerHooks`),
+    /// bumps `dict_epoch` only if changed, and re-evaluates the held snapshot.
+    pub fn set_cited_authors(&self, authors: Arc<HashSet<String>>) {
+        let current = self.cited_authors.load();
+        if *current.as_ref() != *authors {
+            self.cited_authors.store(authors);
+            self.dict_epoch.fetch_add(1, Ordering::AcqRel);
+            self.resubmit_last();
+        }
+    }
+
+    fn resubmit_last(&self) {
+        let held = self.last_event.lock().ok().and_then(|g| g.clone());
+        if let Some((snapshot, viewport_blocks)) = held {
+            self.submit_with_config(snapshot, viewport_blocks);
+        }
+    }
+
+    fn submit_with_config(&self, snapshot: DocumentSnapshot, viewport_blocks: Range<usize>) {
+        self.submit(SpellJob {
+            snapshot,
+            viewport_blocks,
+            dict_epoch: self.dict_epoch.load(Ordering::Acquire),
+            personal: self.personal.load_full(),
+            session_ignore: self.session_ignore.load_full(),
+            cited_authors: self.cited_authors.load_full(),
+            enabled: self.enabled.load(Ordering::Acquire),
+        });
+    }
+}
+
+impl DocIndexSubscriber for SpellWorker {
+    fn on_document_event(&self, event: &DocumentEvent) {
+        if !event.is_active {
+            return;
+        }
+        if let Ok(mut guard) = self.last_event.lock() {
+            *guard = Some((event.snapshot.clone(), event.viewport_blocks.clone()));
+        }
+        self.submit_with_config(event.snapshot.clone(), event.viewport_blocks.clone());
     }
 }
 

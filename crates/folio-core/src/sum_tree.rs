@@ -17,10 +17,23 @@
 //!    and every `child_summaries[i]` equals `children[i].summary()`.
 //! 4. Every block height is finite and non-negative.
 
-use crate::document::{Block, BlockData};
-use crate::markdown::CitationOccurrence;
+use crate::document::{Block, BlockData, HeightState};
+use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
+
+/// Opaque root-node pointer pin preventing ABA reuse while checking whether a `BlockSumTree`
+/// root has changed since a worker captured its snapshot.
+#[derive(Debug, Clone)]
+pub struct TreeRootPin(Option<Arc<Node>>);
+
+/// One generation-guarded pixel height measurement produced by a background worker.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeasuredHeightEntry {
+    pub block_idx: usize,
+    pub generation: u64,
+    pub height_px: f32,
+}
 
 const MIN_ITEMS: usize = 8;
 const MAX_ITEMS: usize = 32;
@@ -33,7 +46,6 @@ pub struct BlockSummary {
     pub total_words: usize,
     pub non_empty_blocks: usize,
     pub unmeasured_count: usize,
-    pub citation_count: usize,
     pub bibliography_entry_count: usize,
     pub heading_count: usize,
     /// Shallowest heading level (`1..=6`) inside this subtree, or `0` when `heading_count == 0`.
@@ -54,7 +66,6 @@ impl BlockSummary {
             total_words: block.word_count,
             non_empty_blocks: usize::from(block.data.is_non_empty()),
             unmeasured_count: usize::from(!block.height_state.is_measured()),
-            citation_count: block.citations.len(),
             bibliography_entry_count: usize::from(matches!(
                 block.data,
                 BlockData::BibliographyEntry { .. }
@@ -70,7 +81,6 @@ impl BlockSummary {
         self.total_words += other.total_words;
         self.non_empty_blocks += other.non_empty_blocks;
         self.unmeasured_count += other.unmeasured_count;
-        self.citation_count += other.citation_count;
         self.bibliography_entry_count += other.bibliography_entry_count;
         self.heading_count += other.heading_count;
         if other.min_heading_level != 0 {
@@ -542,19 +552,47 @@ impl BlockSumTree {
         *self = Self::concat(Self::concat(before, moved), after);
     }
 
-    /// Collects all inline citation occurrences across the document in exact document order
-    /// in O(C log B) time by skipping every subtree whose `citation_count == 0`.
-    pub fn collect_citations(&self) -> Vec<CitationOccurrence> {
-        let Some(root) = self.root.as_deref() else {
-            return Vec::new();
-        };
-        let total = root.summary().citation_count;
-        if total == 0 {
-            return Vec::new();
+    /// Returns an ABA-safe `TreeRootPin` referencing the current root `Arc<Node>`.
+    pub fn root_pin(&self) -> TreeRootPin {
+        TreeRootPin(self.root.as_ref().map(Arc::clone))
+    }
+
+    /// Returns `true` when `self` still has the exact same root `Arc<Node>` allocation as `pin`.
+    pub fn matches_root_pin(&self, pin: &TreeRootPin) -> bool {
+        match (&self.root, &pin.0) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
         }
-        let mut out = Vec::with_capacity(total);
-        collect_citations_node(root, 0, &mut out);
-        out
+    }
+
+    /// Applies a batch of generation-guarded height measurements in ONE bottom-up persistent
+    /// path-copy pass, allocating only modified leaves and their ancestor spine (`O(k log B)`)
+    /// while sharing all untouched subtrees via `Arc::clone`.
+    ///
+    /// Returns `None` without allocating when no valid entry changes any block's height state.
+    pub fn with_batch_heights(&self, entries: &[MeasuredHeightEntry]) -> Option<(Self, usize)> {
+        let root = self.root.as_ref()?;
+        let total_len = root.summary().block_count;
+        let normalized = normalize_height_entries(entries, total_len);
+        if normalized.is_empty() {
+            return None;
+        }
+        let (new_root, applied) = apply_heights_batch_node(root, 0, &normalized)?;
+        Some((Self { root: Some(new_root) }, applied))
+    }
+
+    /// Counts how many `Arc<Node>` allocations are shared by pointer identity between `self`
+    /// and `other` (used to verify persistent structural sharing).
+    pub fn count_shared_nodes_with(&self, other: &Self) -> usize {
+        let mut ptrs = HashSet::new();
+        if let Some(root) = self.root.as_ref() {
+            collect_node_ptrs(root, &mut ptrs);
+        }
+        other
+            .root
+            .as_ref()
+            .map_or(0, |root| count_matching_node_ptrs(root, &ptrs))
     }
 
     /// Collects the block indices of all `BibliographyEntry` blocks in ascending order
@@ -1030,36 +1068,151 @@ fn chunk_balanced<T>(mut vec: Vec<T>) -> Vec<Vec<T>> {
     out
 }
 
-fn collect_citations_node(node: &Node, base_idx: usize, out: &mut Vec<CitationOccurrence>) {
-    match node {
-        Node::Leaf { items, .. } => {
-            for (offset, b) in items.iter().enumerate() {
-                if !b.citations.is_empty() {
-                    let block_idx = base_idx + offset;
-                    for occ in &b.citations {
-                        let mut c = occ.clone();
-                        c.block_idx = block_idx;
-                        c.pos_range = crate::document::DocPos::new(block_idx, c.byte_range.start)
-                            ..crate::document::DocPos::new(block_idx, c.byte_range.end);
-                        out.push(c);
-                    }
-                }
+fn normalize_height_entries(
+    entries: &[MeasuredHeightEntry],
+    total_len: usize,
+) -> Vec<MeasuredHeightEntry> {
+    let mut valid: Vec<MeasuredHeightEntry> = entries
+        .iter()
+        .copied()
+        .filter(|e| e.block_idx < total_len && e.height_px.is_finite() && e.height_px >= 0.0)
+        .collect();
+    if valid.len() <= 1 {
+        return valid;
+    }
+    // Stable sort keeps the latest entry last for duplicate block indices.
+    valid.sort_by_key(|e| e.block_idx);
+    let mut deduped: Vec<MeasuredHeightEntry> = Vec::with_capacity(valid.len());
+    for entry in valid {
+        if let Some(last) = deduped.last_mut()
+            && last.block_idx == entry.block_idx
+        {
+            *last = entry;
+        } else {
+            deduped.push(entry);
+        }
+    }
+    deduped
+}
+
+fn height_entry_changes_block(block: &Block, entry: MeasuredHeightEntry) -> bool {
+    block.generation == entry.generation
+        && (!block.height_state.is_measured() || (block.height() - entry.height_px).abs() >= 0.01)
+}
+
+fn apply_heights_leaf(
+    items: &[Arc<Block>],
+    base_idx: usize,
+    entries: &[MeasuredHeightEntry],
+) -> Option<(Arc<Node>, usize)> {
+    let mut changed = 0usize;
+    for &entry in entries {
+        if height_entry_changes_block(&items[entry.block_idx - base_idx], entry) {
+            changed += 1;
+        }
+    }
+    if changed == 0 {
+        return None;
+    }
+    let mut next_items = items.to_vec();
+    for &entry in entries {
+        let local = entry.block_idx - base_idx;
+        if height_entry_changes_block(&next_items[local], entry) {
+            let mut updated = (*next_items[local]).clone();
+            updated.height_state = HeightState::Measured(entry.height_px);
+            next_items[local] = Arc::new(updated);
+        }
+    }
+    Some((Node::leaf(next_items), changed))
+}
+
+fn apply_heights_internal(
+    height: u8,
+    child_summaries: &[BlockSummary],
+    children: &[Arc<Node>],
+    base_idx: usize,
+    entries: &[MeasuredHeightEntry],
+) -> Option<(Arc<Node>, usize)> {
+    let first_target = entries[0].block_idx;
+    let last_target = entries[entries.len() - 1].block_idx;
+    let mut new_children: Option<Vec<Arc<Node>>> = None;
+    let mut new_summaries: Option<Vec<BlockSummary>> = None;
+    let mut total_applied = 0usize;
+    let mut cursor = 0usize;
+    let mut child_base = base_idx;
+
+    for (i, (cs, child)) in child_summaries.iter().zip(children.iter()).enumerate() {
+        let child_end = child_base + cs.block_count;
+        if child_base > last_target {
+            break;
+        }
+        if child_end > first_target {
+            let start = cursor + entries[cursor..].partition_point(|e| e.block_idx < child_base);
+            let end = start + entries[start..].partition_point(|e| e.block_idx < child_end);
+            cursor = end;
+            if start < end
+                && let Some((updated_child, applied)) =
+                    apply_heights_batch_node(child, child_base, &entries[start..end])
+            {
+                let kids = new_children.get_or_insert_with(|| children.to_vec());
+                let sums = new_summaries.get_or_insert_with(|| child_summaries.to_vec());
+                sums[i] = updated_child.summary();
+                kids[i] = updated_child;
+                total_applied += applied;
             }
         }
+        child_base = child_end;
+    }
+
+    let (children, child_summaries) = (new_children?, new_summaries?);
+    let summary = BlockSummary::sum_summaries(&child_summaries);
+    Some((
+        Arc::new(Node::Internal {
+            height,
+            summary,
+            child_summaries,
+            children,
+        }),
+        total_applied,
+    ))
+}
+
+fn apply_heights_batch_node(
+    node: &Arc<Node>,
+    base_idx: usize,
+    entries: &[MeasuredHeightEntry],
+) -> Option<(Arc<Node>, usize)> {
+    if entries.is_empty() {
+        return None;
+    }
+    match node.as_ref() {
+        Node::Leaf { items, .. } => apply_heights_leaf(items, base_idx, entries),
         Node::Internal {
+            height,
             child_summaries,
             children,
             ..
-        } => {
-            let mut cur_base = base_idx;
-            for (cs, child) in child_summaries.iter().zip(children.iter()) {
-                if cs.citation_count > 0 {
-                    collect_citations_node(child, cur_base, out);
-                }
-                cur_base += cs.block_count;
-            }
+        } => apply_heights_internal(*height, child_summaries, children, base_idx, entries),
+    }
+}
+
+fn collect_node_ptrs(node: &Arc<Node>, out: &mut HashSet<usize>) {
+    out.insert(Arc::as_ptr(node) as usize);
+    if let Node::Internal { children, .. } = node.as_ref() {
+        for child in children {
+            collect_node_ptrs(child, out);
         }
     }
+}
+
+fn count_matching_node_ptrs(node: &Arc<Node>, ptrs: &HashSet<usize>) -> usize {
+    let mut count = usize::from(ptrs.contains(&(Arc::as_ptr(node) as usize)));
+    if let Node::Internal { children, .. } = node.as_ref() {
+        for child in children {
+            count += count_matching_node_ptrs(child, ptrs);
+        }
+    }
+    count
 }
 
 fn collect_bib_indices_node(node: &Node, base_idx: usize, out: &mut Vec<usize>) {
@@ -1131,7 +1284,6 @@ fn assert_summary_eq(actual: BlockSummary, expected: BlockSummary, height_tol: f
     assert_eq!(actual.total_words, expected.total_words);
     assert_eq!(actual.non_empty_blocks, expected.non_empty_blocks);
     assert_eq!(actual.unmeasured_count, expected.unmeasured_count);
-    assert_eq!(actual.citation_count, expected.citation_count);
     assert_eq!(
         actual.bibliography_entry_count,
         expected.bibliography_entry_count
@@ -1153,14 +1305,6 @@ fn verify_leaf(items: &[Arc<Block>], summary: BlockSummary, is_root: bool) -> (u
             items.len() >= MIN_ITEMS,
             "non-root leaf underflow: {}",
             items.len()
-        );
-    }
-    for b in items {
-        let expected_cites = crate::markdown::extract_block_citations(&b.data);
-        assert_eq!(
-            b.citations, expected_cites,
-            "block {} cached citations drifted from block data",
-            b.id
         );
     }
     let exact = BlockSummary::sum_blocks(items);

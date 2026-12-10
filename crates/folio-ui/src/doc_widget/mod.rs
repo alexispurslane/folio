@@ -9,23 +9,27 @@ mod geometry;
 mod input;
 
 use crate::render_list::{
-    DocumentFrameParams, FocusDimmingMode, FrameRenderResources, SearchHighlightOverlay,
-    SpellFrameParams, UiBlockCache, VisibleBlockRect, VisibleCitationRect, VisibleImageRect,
-    build_document_frame,
+    CitationFrameCtx, DocumentFrameParams, FocusDimmingMode, FrameRenderResources,
+    SearchHighlightOverlay, SpellFrameParams, UiBlockCache, VisibleBlockRect, VisibleCitationRect,
+    VisibleImageRect, build_document_frame_with_citations,
 };
 use crate::search_worker::{SearchWorker, SharedSearchCache};
 use crate::theme::PaperTheme;
 use crate::wgpu_doc::{DocumentPrimitive, SharedGlyphAtlas};
 use arc_swap::ArcSwap;
+use folio_cite::{CitationWorker, SharedCitationCache};
 use folio_core::{
-    CitationTrigger, DocPos, DocumentBuffer, DocumentSnapshot, EditorCommand, EditorSession,
-    KeyPrefix, KeymapDispatcher, KeymapMode, resolve_citation_label,
+    CitationTrigger, DocPos, DocumentBuffer, DocumentIndexHub, EditOrigin, EditorCommand,
+    EditorSession, KeyPrefix, KeymapDispatcher, KeymapMode, SharedDocument, resolve_citation_label,
 };
 use folio_spell::{
-    ActiveWordGhost, CheckContext, SharedSpellCache, SpellDictionary, SpellJob, SpellWorker,
-    WordGhostInput, predict_word_ghost, word_ending_at,
+    ActiveWordGhost, CheckContext, SharedSpellCache, SpellDictionary, SpellWorker, WordGhostInput,
+    predict_word_ghost, word_ending_at,
 };
-use folio_typo::{MathLayoutEngine, ParagraphLayoutEngine, RasterMode, Rect, TypographyConfig};
+use folio_typo::{
+    HeightConvergenceWorker, MathLayoutEngine, ParagraphLayoutEngine, RasterMode, Rect,
+    TypographyConfig,
+};
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::renderer;
 use iced::advanced::widget::operation::{Focusable, Operation};
@@ -37,10 +41,10 @@ use iced::widget::Id;
 use iced::{Element, Event, Length, Rectangle, Size};
 use iced_wgpu::primitive::Renderer as PrimitiveRenderer;
 use input::UpdateContext;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
 /// Cross-boundary events emitted from `DocumentWidget` up to the Iced shell ONLY when
@@ -130,7 +134,7 @@ pub(super) enum SelectionDragMode {
 /// on the hot typing and pointer path.
 pub struct LiveTabModel {
     pub doc_id: u64,
-    pub doc: Arc<Mutex<DocumentBuffer>>,
+    pub doc: SharedDocument,
     pub session: EditorSession,
     pub keymap: KeymapDispatcher,
     pub scroll_y: f64,
@@ -160,7 +164,7 @@ pub struct LiveTabModel {
 }
 
 impl LiveTabModel {
-    pub fn new(doc_id: u64, doc: Arc<Mutex<DocumentBuffer>>, mode: KeymapMode) -> Self {
+    pub fn new(doc_id: u64, doc: SharedDocument, mode: KeymapMode) -> Self {
         Self {
             doc_id,
             doc,
@@ -213,28 +217,24 @@ impl LiveTabModel {
 
     /// Computes reading/editing progress through the document as `0..=100`.
     pub fn progress_percent(&self) -> u8 {
-        let Ok(doc) = self.doc.lock() else {
-            return 0;
-        };
-        let max_scroll =
-            (doc.total_height() - f64::from(self.last_viewport_height) + 96.0).max(0.0);
-        if max_scroll > 24.0 {
-            ((self.scroll_y / max_scroll).clamp(0.0, 1.0) * 100.0).round() as u8
-        } else {
-            let n = doc.block_count();
-            if n <= 1 {
-                let len = doc.block_text_len(0);
-                if len == 0 {
-                    0
-                } else {
-                    ((self.session.cursor.offset.min(len) as f64 / len as f64) * 100.0).round()
-                        as u8
-                }
-            } else {
-                let frac = self.session.cursor.block as f64 / (n - 1) as f64;
-                (frac.clamp(0.0, 1.0) * 100.0).round() as u8
+        self.doc.read(|doc| {
+            let max_scroll =
+                (doc.total_height() - f64::from(self.last_viewport_height) + 96.0).max(0.0);
+            if max_scroll > 24.0 {
+                return ((self.scroll_y / max_scroll).clamp(0.0, 1.0) * 100.0).round() as u8;
             }
-        }
+            let n = doc.block_count();
+            if n > 1 {
+                let frac = self.session.cursor.block as f64 / (n - 1) as f64;
+                return (frac.clamp(0.0, 1.0) * 100.0).round() as u8;
+            }
+            let len = doc.block_text_len(0);
+            if len == 0 {
+                0
+            } else {
+                ((self.session.cursor.offset.min(len) as f64 / len as f64) * 100.0).round() as u8
+            }
+        })
     }
 
     /// Computes the drop insertion index and horizontal indicator Y coordinate for gripper drag.
@@ -271,26 +271,25 @@ impl LiveTabModel {
     }
 }
 
-/// Shared rendering services owned by the application and borrowed during widget draw/hit-test.
+/// Shared rendering services, central `DocumentIndexHub`, and subscribed background workers.
 pub struct SharedRenderServices {
+    pub index_hub: Arc<DocumentIndexHub>,
     pub layout: Mutex<ParagraphLayoutEngine>,
     pub math: Option<MathLayoutEngine>,
     pub atlas: SharedGlyphAtlas,
     pub block_cache: Arc<UiBlockCache>,
-    pub inline_citation_labels: ArcSwap<HashMap<u64, Arc<HashMap<String, String>>>>,
-    pub labels_epoch: AtomicU64,
+    pub citation_cache: Arc<SharedCitationCache>,
+    pub citation_worker: Arc<CitationWorker>,
+    pub height_worker: Arc<HeightConvergenceWorker>,
+    pub doc_usage_tags: Arc<RwLock<HashMap<u64, String>>>,
     pub image_dimensions: ArcSwap<HashMap<String, (u32, u32)>>,
     pub observed_scale: Arc<AtomicU32>,
     pub spell_dict: Arc<SpellDictionary>,
     pub spell_cache: Arc<SharedSpellCache>,
-    pub spell_worker: SpellWorker,
-    pub spell_dict_epoch: AtomicU64,
+    pub spell_worker: Arc<SpellWorker>,
     pub ghost_min_chars: AtomicU8,
-    pub spell_personal: ArcSwap<HashSet<String>>,
-    pub spell_ignore: ArcSwap<HashSet<String>>,
-    pub spell_cited_authors: ArcSwap<HashSet<String>>,
     pub search_cache: Arc<SharedSearchCache>,
-    pub search_worker: SearchWorker,
+    pub search_worker: Arc<SearchWorker>,
     pub search_highlights: ArcSwap<SearchHighlightOverlay>,
 }
 
@@ -304,29 +303,7 @@ impl SharedRenderServices {
 
     /// Returns the resolved inline citation label map for `doc_id` (empty if none formatted yet).
     pub fn citation_labels_for_doc(&self, doc_id: u64) -> Arc<HashMap<String, String>> {
-        self.inline_citation_labels
-            .load()
-            .get(&doc_id)
-            .cloned()
-            .unwrap_or_else(|| Arc::new(HashMap::new()))
-    }
-
-    /// Queues an off-UI-thread viewport-first spellcheck pass over `snapshot`.
-    pub fn submit_spell_job(
-        &self,
-        snapshot: DocumentSnapshot,
-        viewport_blocks: Range<usize>,
-        enabled: bool,
-    ) {
-        self.spell_worker.submit(SpellJob {
-            snapshot,
-            viewport_blocks,
-            dict_epoch: self.spell_dict_epoch.load(Ordering::Acquire),
-            personal: self.spell_personal.load_full(),
-            session_ignore: self.spell_ignore.load_full(),
-            cited_authors: self.spell_cited_authors.load_full(),
-            enabled,
-        });
+        self.citation_cache.inline_labels_for_doc(doc_id)
     }
 
     /// Computes an inline completion or autocorrect ghost for the word directly behind the caret.
@@ -342,9 +319,9 @@ impl SharedRenderServices {
         let pos = doc.clamp_pos(session.cursor);
         let block = doc.block(pos.block);
         let (prev_word, cur_word) = word_ending_at(&block.data, pos.offset)?;
-        let personal = self.spell_personal.load();
-        let ignore = self.spell_ignore.load();
-        let authors = self.spell_cited_authors.load();
+        let personal = self.spell_worker.personal();
+        let ignore = self.spell_worker.session_ignore();
+        let authors = self.spell_worker.cited_authors();
         let ctx = CheckContext {
             personal: &personal,
             session_ignore: &ignore,
@@ -624,10 +601,7 @@ where
         let Ok(mut tab) = self.tab.lock() else {
             return;
         };
-        let doc_arc = Arc::clone(&tab.doc);
-        let Ok(mut doc) = doc_arc.lock() else {
-            return;
-        };
+        let doc_handle = tab.doc.clone();
         let Ok(mut layout_engine) = self.services.layout.lock() else {
             return;
         };
@@ -635,7 +609,7 @@ where
             return;
         };
         let labels = self.services.citation_labels_for_doc(tab.doc_id);
-        let labels_epoch = self.services.labels_epoch.load(Ordering::Relaxed);
+        let labels_epoch = self.services.citation_cache.labels_epoch();
         let img_dims_guard = self.services.image_dimensions.load();
         let image_dimensions = if img_dims_guard.is_empty() {
             HashMap::new()
@@ -667,7 +641,7 @@ where
             labels_epoch,
             spell: SpellFrameParams {
                 cache: Some(Arc::clone(&self.services.spell_cache)),
-                dict_epoch: self.services.spell_dict_epoch.load(Ordering::Acquire),
+                dict_epoch: self.services.spell_worker.dict_epoch(),
                 enabled: self.flags.is_spellcheck_enabled(),
                 focused_issue: self.focused_spell_issue.clone(),
                 active_ghost: if self.is_keyboard_focused() && !self.flags.is_autocomplete_open() {
@@ -679,18 +653,32 @@ where
             search_highlights,
         };
 
-        let prepared = build_document_frame(
-            &mut doc,
-            &tab.session,
-            FrameRenderResources {
-                layout_engine: &mut layout_engine,
-                math_engine: self.services.math.as_ref(),
-                atlas: &mut atlas,
-                block_cache: &self.services.block_cache,
-            },
-            &params,
-            |items| resolve_citation_label(items, &labels),
-        );
+        let doc_id = tab.doc_id;
+        let prepared = doc_handle.edit(EditOrigin::DerivedLayout, |doc| {
+            build_document_frame_with_citations(
+                doc,
+                &tab.session,
+                FrameRenderResources {
+                    layout_engine: &mut layout_engine,
+                    math_engine: self.services.math.as_ref(),
+                    atlas: &mut atlas,
+                    block_cache: &self.services.block_cache,
+                },
+                &params,
+                CitationFrameCtx {
+                    doc_id,
+                    cache: Some(&self.services.citation_cache),
+                    resolve: |items: &[folio_core::CitationToken]| {
+                        resolve_citation_label(items, &labels)
+                    },
+                },
+            )
+        });
+        if self.services.index_hub.active_doc_id() == doc_id {
+            self.services
+                .index_hub
+                .set_active_viewport(prepared.visible_blocks.clone());
+        }
 
         tab.last_viewport_width = bounds.width.max(1.0);
         tab.last_viewport_height = bounds.height.max(1.0);
@@ -709,7 +697,6 @@ where
         }
         drop(atlas);
         drop(layout_engine);
-        drop(doc);
         drop(tab);
 
         renderer.draw_primitive(

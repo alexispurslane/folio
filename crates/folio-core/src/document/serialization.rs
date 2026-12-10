@@ -2,7 +2,6 @@ use super::block::{Block, BlockData, HeightState};
 use super::block_text::BlockText;
 use super::{DocumentBuffer, DocumentSnapshot, alloc_block_generation_batch};
 use crate::block_eval::BlockEvalPool;
-use crate::markdown::extract_block_citations;
 use crate::sum_tree::BlockSumTree;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -46,7 +45,7 @@ struct BorrowedFolioBlockRecord<'a> {
 
 impl DocumentBuffer {
     /// Loads a native `.folio` JSON document preserving every typed block and ID 1:1,
-    /// fanning out per-block citation extraction, word counting, and SumTree building across
+    /// fanning out per-block word counting and SumTree building across
     /// `BlockEvalPool::global()` on large documents.
     pub fn from_folio_json(json_str: &str) -> Result<Self, serde_json::Error> {
         let parsed: FolioDocumentFile = serde_json::from_str(json_str)?;
@@ -184,13 +183,11 @@ fn build_json_block_arcs(records: Vec<(u64, BlockData)>, base_gen: u64) -> Vec<A
         .enumerate()
         .map(|(i, (id, data))| {
             let word_count = data.count_words();
-            let citations = extract_block_citations(&data);
             let est = data.estimate_height_px();
             Arc::new(Block {
                 id,
                 data,
                 word_count,
-                citations,
                 height_state: HeightState::Estimated(est),
                 generation: base_gen + i as u64,
             })

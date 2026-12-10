@@ -329,8 +329,7 @@ fn profile_14m_torture_baseline() {
         .documents
         .values()
         .next()
-        .and_then(|d| d.doc.lock().ok())
-        .map_or(1, |b| b.block_count());
+        .map_or(1, |d| d.doc.read(folio_core::DocumentBuffer::block_count));
     for &(label, blk) in &[
         ("JumpToBlock 50%", block_count / 2),
         ("JumpToBlock 99%", block_count.saturating_sub(10)),

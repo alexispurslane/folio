@@ -346,17 +346,18 @@ fn document_map_centers_clicked_block_reorders_sections_and_scrolls_viewport_fro
         let tab_arc = app.tab_models.values().next().expect("tab").clone();
         let mut tab = tab_arc.lock().expect("tab lock");
         tab.last_viewport_height = 600.0;
-        let doc_arc = Arc::clone(&tab.doc);
-        let mut doc = doc_arc.lock().expect("doc lock");
-        for i in 0..doc.block_count() {
-            let g = doc.block(i).generation;
-            doc.apply_measured_height(i, g, 80.0);
-        }
-        (
-            doc.block_y_offset(10),
-            f64::from(doc.block(10).height()),
-            doc.block(19).id,
-        )
+        let doc_handle = tab.doc.clone();
+        doc_handle.edit(folio_core::EditOrigin::DerivedLayout, |doc| {
+            for i in 0..doc.block_count() {
+                let g = doc.block(i).generation;
+                doc.apply_measured_height(i, g, 80.0);
+            }
+            (
+                doc.block_y_offset(10),
+                f64::from(doc.block(10).height()),
+                doc.block(19).id,
+            )
+        })
     };
 
     // 1. Clicking block 10 centers it vertically in the 600 px viewport.

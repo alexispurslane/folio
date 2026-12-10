@@ -10,8 +10,13 @@ mod inlines;
 
 pub use inlines::parse_inlines;
 
-use crate::{BlockData, DocPos, DocumentBuffer};
+use crate::block_eval::BlockEvalPool;
+use crate::doc_hub::{TreePatch, TreeWriteback};
+use crate::document::{Block, BlockText, ComposedBlockDelta, HeightState, alloc_block_generation};
+use crate::sum_tree::BlockSumTree;
+use crate::{BlockData, DocPos, DocumentBuffer, DocumentSnapshot};
 use std::ops::Range;
+use std::sync::Arc;
 
 pub const BIBLIOGRAPHY_START: &str = "<!-- folio:bibliography:start -->";
 pub const BIBLIOGRAPHY_END: &str = "<!-- folio:bibliography:end -->";
@@ -672,10 +677,43 @@ where
     out
 }
 
-/// Extracts all Pandoc citations in exact document order in O(C log B) time using
-/// `BlockSumTree`'s cached per-block citations and subtree summary pruning.
+/// Extracts all Pandoc citations in exact document order across `doc` using `BlockEvalPool`.
 pub fn extract_document_citations(doc: &DocumentBuffer) -> Vec<CitationOccurrence> {
-    doc.collect_citations()
+    extract_snapshot_citations(&doc.snapshot())
+}
+
+/// Extracts all Pandoc citations in exact document order across `snapshot` in parallel, skipping
+/// blocks without `"[@"` in O(bytes) sequential scan with zero inline Markdown parsing.
+pub fn extract_snapshot_citations(snapshot: &DocumentSnapshot) -> Vec<CitationOccurrence> {
+    let total = snapshot.block_count();
+    if total == 0 {
+        return Vec::new();
+    }
+    let pool = BlockEvalPool::global();
+    let ranges = BlockEvalPool::partition_blocks(total, pool.worker_count());
+    let snap = snapshot.clone();
+    let slices: Vec<Vec<CitationOccurrence>> = pool.map_parallel(ranges, move |range| {
+        let mut local = Vec::new();
+        for (rel, block) in snap.iter_blocks(range.clone()).enumerate() {
+            if !block.data.supports_inline_markdown() || !block.data.contains_citation_start() {
+                continue;
+            }
+            let block_idx = range.start + rel;
+            for mut occ in extract_block_citations(&block.data) {
+                occ.block_idx = block_idx;
+                occ.pos_range = DocPos::new(block_idx, occ.byte_range.start)
+                    ..DocPos::new(block_idx, occ.byte_range.end);
+                local.push(occ);
+            }
+        }
+        local
+    });
+    let total_hits: usize = slices.iter().map(Vec::len).sum();
+    let mut out = Vec::with_capacity(total_hits);
+    for slice in slices {
+        out.extend(slice);
+    }
+    out
 }
 
 /// Extracts all typed `Heading` blocks in document order for the outline drawer.
@@ -771,6 +809,219 @@ fn is_standard_bib_heading_block(data: &BlockData) -> bool {
     )
 }
 
+enum BibReconcilePlan {
+    NoChange,
+    ContiguousSplice {
+        start: usize,
+        remove_count: usize,
+        desired: Vec<BlockData>,
+    },
+    ScatteredReplace {
+        existing: Vec<usize>,
+        heading_to_remove: Option<usize>,
+        desired: Vec<BlockData>,
+    },
+}
+
+fn plan_bibliography_reconcile(
+    tree: &BlockSumTree,
+    heading_title: &str,
+    entries: &[BibliographyEntrySpec],
+) -> BibReconcilePlan {
+    let existing = tree.bibliography_entry_indices();
+    let heading_clean = heading_title.trim();
+    let first = existing.first().copied();
+    let has_heading = first.is_some_and(|f| {
+        f > 0
+            && tree
+                .get(f - 1)
+                .is_some_and(|b| is_standard_bib_heading_block(&b.data))
+    });
+    let is_contiguous = !existing.is_empty() && existing.windows(2).all(|w| w[1] == w[0] + 1);
+
+    if entries.is_empty() {
+        if existing.is_empty() {
+            return BibReconcilePlan::NoChange;
+        }
+        if is_contiguous {
+            let start = if has_heading {
+                existing[0] - 1
+            } else {
+                existing[0]
+            };
+            return BibReconcilePlan::ContiguousSplice {
+                start,
+                remove_count: existing.len() + usize::from(has_heading),
+                desired: Vec::new(),
+            };
+        }
+        return BibReconcilePlan::ScatteredReplace {
+            existing,
+            heading_to_remove: has_heading.then(|| first.unwrap() - 1),
+            desired: Vec::new(),
+        };
+    }
+
+    if is_contiguous
+        && has_heading
+        && existing.len() == entries.len()
+        && existing_bibliography_matches(tree, &existing, heading_clean, entries)
+    {
+        return BibReconcilePlan::NoChange;
+    }
+
+    let mut desired = Vec::with_capacity(entries.len() + 1);
+    desired.push(BlockData::heading(2, heading_clean));
+    for spec in entries {
+        desired.push(BlockData::BibliographyEntry {
+            cite_key: spec.cite_key.clone(),
+            text: BlockText::from_str_slice(&spec.formatted_markdown),
+        });
+    }
+
+    if is_contiguous {
+        let start = if has_heading {
+            existing[0] - 1
+        } else {
+            existing[0]
+        };
+        BibReconcilePlan::ContiguousSplice {
+            start,
+            remove_count: existing.len() + usize::from(has_heading),
+            desired,
+        }
+    } else if existing.is_empty() {
+        BibReconcilePlan::ContiguousSplice {
+            start: tree.len(),
+            remove_count: 0,
+            desired,
+        }
+    } else {
+        BibReconcilePlan::ScatteredReplace {
+            existing,
+            heading_to_remove: has_heading.then(|| first.unwrap() - 1),
+            desired,
+        }
+    }
+}
+
+fn existing_bibliography_matches(
+    tree: &BlockSumTree,
+    existing: &[usize],
+    heading_clean: &str,
+    entries: &[BibliographyEntrySpec],
+) -> bool {
+    let heading_ok = tree.get(existing[0] - 1).is_some_and(|b| {
+        matches!(
+            &b.data,
+            BlockData::Heading { level: 2, text } if text.to_string().trim() == heading_clean
+        )
+    });
+    if !heading_ok {
+        return false;
+    }
+    existing.iter().zip(entries.iter()).all(|(&idx, spec)| {
+        tree.get(idx).is_some_and(|b| {
+            matches!(
+                &b.data,
+                BlockData::BibliographyEntry { cite_key, text }
+                    if cite_key == &spec.cite_key && *text == spec.formatted_markdown
+            )
+        })
+    })
+}
+
+/// Builds a persistent off-thread `TreeWriteback` reconciling `snap`'s bibliography section
+/// against `entries`. Returns `None` when the bibliography already matches 1:1.
+pub fn build_bibliography_writeback(
+    doc_id: u64,
+    snap: &DocumentSnapshot,
+    heading_title: &str,
+    entries: &[BibliographyEntrySpec],
+) -> Option<TreeWriteback> {
+    let plan = plan_bibliography_reconcile(snap.tree(), heading_title, entries);
+    match plan {
+        BibReconcilePlan::NoChange => None,
+        BibReconcilePlan::ContiguousSplice {
+            start,
+            remove_count,
+            desired,
+        } => {
+            let old_total = snap.block_count();
+            let end = (start + remove_count).min(old_total);
+            let actual_old_len = end - start;
+            let mut next_id = snap.next_id();
+            let mut new_nodes = Vec::with_capacity(desired.len());
+            for data in desired {
+                let word_count = data.count_words();
+                let est = data.estimate_height_px();
+                let id = next_id;
+                next_id += 1;
+                new_nodes.push(Arc::new(Block {
+                    id,
+                    data,
+                    word_count,
+                    height_state: HeightState::Estimated(est),
+                    generation: alloc_block_generation(),
+                }));
+            }
+            let mut candidate = snap.tree().clone();
+            candidate.splice(start..end, new_nodes);
+            if candidate.is_empty() {
+                let data = BlockData::Text {
+                    text: BlockText::new(),
+                };
+                let est = data.estimate_height_px();
+                let id = next_id;
+                next_id += 1;
+                candidate.insert(
+                    0,
+                    Arc::new(Block {
+                        id,
+                        data,
+                        word_count: 0,
+                        height_state: HeightState::Estimated(est),
+                        generation: alloc_block_generation(),
+                    }),
+                );
+            }
+            let new_total = candidate.len();
+            let actual_new_len = (new_total as isize - old_total as isize + actual_old_len as isize)
+                .max(0) as usize;
+            Some(TreeWriteback {
+                doc_id,
+                base_buffer_id: snap.buffer_id(),
+                base_root: snap.root_pin(),
+                base_version: snap.version,
+                candidate_tree: Some(candidate),
+                candidate_delta: Some(ComposedBlockDelta {
+                    start_block: start,
+                    old_len: actual_old_len,
+                    new_len: actual_new_len,
+                }),
+                candidate_next_id: next_id,
+                patch: TreePatch::ReconcileBibliography {
+                    heading_title: heading_title.to_owned(),
+                    entries: entries.to_vec(),
+                },
+            })
+        }
+        BibReconcilePlan::ScatteredReplace { .. } => Some(TreeWriteback {
+            doc_id,
+            base_buffer_id: snap.buffer_id(),
+            base_root: snap.root_pin(),
+            base_version: snap.version,
+            candidate_tree: None,
+            candidate_delta: None,
+            candidate_next_id: snap.next_id(),
+            patch: TreePatch::ReconcileBibliography {
+                heading_title: heading_title.to_owned(),
+                entries: entries.to_vec(),
+            },
+        }),
+    }
+}
+
 /// Reconciles the derived bibliography section (one Level-2 `Heading` followed by one
 /// `BibliographyEntry` block per cited source) against `entries` in O(E log B) time without
 /// recording an undo entry.
@@ -784,91 +1035,38 @@ pub fn reconcile_bibliography(
     heading_title: &str,
     entries: &[BibliographyEntrySpec],
 ) -> bool {
-    let existing = doc.bibliography_entry_indices();
-    let heading_clean = heading_title.trim();
-
-    if entries.is_empty() {
-        if existing.is_empty() {
-            return false;
+    let snap = doc.snapshot();
+    match plan_bibliography_reconcile(snap.tree(), heading_title, entries) {
+        BibReconcilePlan::NoChange => false,
+        BibReconcilePlan::ContiguousSplice {
+            start,
+            remove_count,
+            desired,
+        } => {
+            doc.replace_blocks_without_undo(start, remove_count, &desired);
+            true
         }
-        let first = existing[0];
-        let has_heading = first > 0 && is_standard_bib_heading_block(&doc.block(first - 1).data);
-        let is_contiguous = existing.windows(2).all(|w| w[1] == w[0] + 1);
-        if is_contiguous {
-            let start = if has_heading { first - 1 } else { first };
-            let count = existing.len() + usize::from(has_heading);
-            doc.replace_blocks_without_undo(start, count, &[]);
-        } else {
+        BibReconcilePlan::ScatteredReplace {
+            existing,
+            heading_to_remove,
+            desired,
+        } => {
             for &idx in existing.iter().rev() {
                 doc.replace_blocks_without_undo(idx, 1, &[]);
             }
-            if has_heading
-                && first - 1 < doc.block_count()
-                && is_standard_bib_heading_block(&doc.block(first - 1).data)
+            if let Some(h_idx) = heading_to_remove
+                && h_idx < doc.block_count()
+                && is_standard_bib_heading_block(&doc.block(h_idx).data)
             {
-                doc.replace_blocks_without_undo(first - 1, 1, &[]);
+                doc.replace_blocks_without_undo(h_idx, 1, &[]);
             }
-        }
-        return true;
-    }
-
-    let first = existing.first().copied();
-    let has_heading =
-        first.is_some_and(|f| f > 0 && is_standard_bib_heading_block(&doc.block(f - 1).data));
-    let is_contiguous = !existing.is_empty() && existing.windows(2).all(|w| w[1] == w[0] + 1);
-
-    // Fast path: check whether existing heading + entry blocks already match 1:1.
-    if is_contiguous && has_heading && existing.len() == entries.len() {
-        let heading_idx = existing[0] - 1;
-        let heading_matches = matches!(
-            &doc.block(heading_idx).data,
-            BlockData::Heading { level: 2, text } if text.to_string().trim() == heading_clean
-        );
-        if heading_matches {
-            let all_entries_match = existing.iter().zip(entries.iter()).all(|(&idx, spec)| {
-                matches!(
-                    &doc.block(idx).data,
-                    BlockData::BibliographyEntry { cite_key, text }
-                        if cite_key == &spec.cite_key && *text == spec.formatted_markdown
-                )
-            });
-            if all_entries_match {
-                return false;
+            if !desired.is_empty() {
+                let end = doc.block_count();
+                doc.replace_blocks_without_undo(end, 0, &desired);
             }
+            true
         }
     }
-
-    let mut desired = Vec::with_capacity(entries.len() + 1);
-    desired.push(BlockData::heading(2, heading_clean));
-    for spec in entries {
-        desired.push(BlockData::BibliographyEntry {
-            cite_key: spec.cite_key.clone(),
-            text: crate::BlockText::from_str_slice(&spec.formatted_markdown),
-        });
-    }
-
-    if is_contiguous {
-        let f = existing[0];
-        let start = if has_heading { f - 1 } else { f };
-        let remove_count = existing.len() + usize::from(has_heading);
-        doc.replace_blocks_without_undo(start, remove_count, &desired);
-    } else {
-        if !existing.is_empty() {
-            for &idx in existing.iter().rev() {
-                doc.replace_blocks_without_undo(idx, 1, &[]);
-            }
-            if let Some(f) = first
-                && has_heading
-                && f - 1 < doc.block_count()
-                && is_standard_bib_heading_block(&doc.block(f - 1).data)
-            {
-                doc.replace_blocks_without_undo(f - 1, 1, &[]);
-            }
-        }
-        let end = doc.block_count();
-        doc.replace_blocks_without_undo(end, 0, &desired);
-    }
-    true
 }
 
 struct ProjectionBuilder<'a> {

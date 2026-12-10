@@ -1,7 +1,7 @@
 //! Pure keyboard event mapping, document/browser utilities, and default draft copy.
 
 use super::Message;
-use folio_core::{CitationOccurrence, DocumentBuffer};
+use folio_core::DocumentBuffer;
 use iced::{Event, event, keyboard, window};
 use std::path::PathBuf;
 
@@ -131,10 +131,6 @@ pub(super) fn load_document_from_text(path: Option<&PathBuf>, contents: &str) ->
         return doc;
     }
     DocumentBuffer::from_markdown(contents)
-}
-
-pub(super) fn citation_items_equal(a: &[CitationOccurrence], b: &[CitationOccurrence]) -> bool {
-    a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.items == y.items)
 }
 
 pub(super) fn truncate(s: &str, max_chars: usize) -> String {

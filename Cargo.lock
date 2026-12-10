@@ -1371,6 +1371,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "citationberg",
+ "crossbeam-channel",
  "dirs",
  "folio-core",
  "hayagriva",
@@ -1423,6 +1424,7 @@ dependencies = [
 name = "folio-typo"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "crossbeam-channel",
  "etagere 0.3.1",
  "folio-core",

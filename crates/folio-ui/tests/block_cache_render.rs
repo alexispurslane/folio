@@ -58,6 +58,7 @@ fn renderer_promotes_worker_shaped_blocks_to_full_and_matches_uncached_scroll_qu
     let frame_typo = clamped_frame_typography(&TypographyConfig::default(), 1120.0);
 
     worker.submit_job(ConvergenceJob {
+        doc_id: 1,
         snapshot: doc.snapshot(),
         config: frame_typo.clone(),
         citation_labels: Arc::clone(&labels),

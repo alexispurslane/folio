@@ -378,6 +378,35 @@ impl FolioApp {
         active_tab: usize,
         is_focused: bool,
     ) -> Element<'a, Message> {
+        row![
+            self.view_tab_pill_list(pane_id, tabs, active_tab, is_focused),
+            self.view_new_tab_button(pane_id),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center)
+        .into()
+    }
+
+    pub(super) fn view_new_tab_button(&self, pane_id: PaneId) -> Element<'_, Message> {
+        let p = self.theme.palette();
+        container(kit::icon_button(
+            icons::PLUS_SVG,
+            14.0,
+            false,
+            Message::NewTabInPane(pane_id),
+            p,
+        ))
+        .id(Id::from(format!("pane-new-tab-{}", pane_id.0)))
+        .into()
+    }
+
+    pub(super) fn view_tab_pill_list<'a>(
+        &'a self,
+        pane_id: PaneId,
+        tabs: &'a [crate::workspace::TabEntry],
+        active_tab: usize,
+        is_focused: bool,
+    ) -> Element<'a, Message> {
         let p = self.theme.palette();
         let is_dragging = self.dragging_tab.is_some();
         let mut tab_row = row![].spacing(4).align_y(Alignment::Center);
@@ -393,11 +422,10 @@ impl FolioApp {
 
             let close_icon = icons::icon_svg(icons::CLOSE_SVG, 11.0, kit::rgba(p.muted_ink));
             let pill_content = row![
-                text(label).size(12.0).color(kit::rgba(if is_active {
-                    p.ink
-                } else {
-                    p.muted_ink
-                })),
+                text(label)
+                    .size(12.0)
+                    .wrapping(text::Wrapping::None)
+                    .color(kit::rgba(if is_active { p.ink } else { p.muted_ink })),
                 button(close_icon)
                     .padding([2, 3])
                     .style(move |_, status| kit::menu_row_style(status, p))
@@ -447,16 +475,6 @@ impl FolioApp {
             tab_row = tab_row.push(area);
         }
 
-        tab_row = tab_row.push(
-            container(kit::icon_button(
-                icons::PLUS_SVG,
-                14.0,
-                false,
-                Message::NewTabInPane(pane_id),
-                p,
-            ))
-            .id(Id::from(format!("pane-new-tab-{}", pane_id.0))),
-        );
         tab_row.into()
     }
 

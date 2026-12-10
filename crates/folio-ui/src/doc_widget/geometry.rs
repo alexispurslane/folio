@@ -10,7 +10,6 @@ use folio_typo::{
     AlignmentMode, ArticleFont, BlockCacheKey, TypographyConfig, effective_block_typography,
 };
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct HitTestPoint {
@@ -100,10 +99,16 @@ impl<Message> DocumentWidget<Message> {
         let typo = block_typography_for_hit_test(data, &self.typo, measure, indent_x, is_active);
         let (proj, laid) = if cursor_in_block.is_none() {
             let block_ref = doc.block(block_idx);
-            let eff_epoch = if block_ref.citations.is_empty() {
-                0
+            let has_cites = self.services.citation_cache.block_has_citations(
+                block_ref.generation,
+                tab.doc_id,
+                doc.version(),
+                || block_ref.data.contains_citation_start(),
+            );
+            let eff_epoch = if has_cites {
+                self.services.citation_cache.labels_epoch()
             } else {
-                self.services.labels_epoch.load(Ordering::Relaxed)
+                0
             };
             let key = BlockCacheKey::new(block_ref.generation, eff_epoch, &typo);
             if let Some(hit) = self.services.block_cache.lookup_shaped(key) {

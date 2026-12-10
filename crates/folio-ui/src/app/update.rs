@@ -10,13 +10,62 @@ use crate::doc_widget::LiveTabModel;
 use crate::render_list::FocusDimmingMode;
 use crate::settings::DocumentCitationSettings;
 use crate::theme::PaperTheme;
-use crate::workspace::DropZone;
-use folio_core::{DocPos, KeymapMode};
-use folio_typo::{ArticleFont, MeasuredBlockHeight};
+use crate::workspace::{DocId, DropZone};
+use folio_core::{DocPos, DocumentBuffer, KeymapMode};
+use folio_typo::ArticleFont;
 use iced::widget::image;
 use iced::{Task, window};
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
+
+type ScrollAnchorList = Vec<(Arc<Mutex<LiveTabModel>>, usize, f64)>;
+
+fn capture_doc_scroll_anchors(
+    tab_models: &HashMap<crate::workspace::TabId, Arc<Mutex<LiveTabModel>>>,
+    doc_id: DocId,
+    buf: &DocumentBuffer,
+) -> ScrollAnchorList {
+    let mut anchors = Vec::new();
+    let count = buf.block_count();
+    if count == 0 {
+        return anchors;
+    }
+    for tab_arc in tab_models.values() {
+        let Ok(tab) = tab_arc.lock() else {
+            continue;
+        };
+        if tab.doc_id != doc_id.0 {
+            continue;
+        }
+        let anchor_blk = buf
+            .block_at_y((tab.scroll_y - 48.0).max(0.0))
+            .min(count - 1);
+        anchors.push((
+            Arc::clone(tab_arc),
+            anchor_blk,
+            buf.block_y_offset(anchor_blk),
+        ));
+    }
+    anchors
+}
+
+fn restore_doc_scroll_anchors(buf: &DocumentBuffer, anchors: ScrollAnchorList) {
+    let total_h = buf.total_height();
+    let count = buf.block_count();
+    for (tab_arc, anchor_blk, old_y) in anchors {
+        if anchor_blk >= count {
+            continue;
+        }
+        let Ok(mut tab) = tab_arc.lock() else {
+            continue;
+        };
+        let new_y = buf.block_y_offset(anchor_blk);
+        let vh = f64::from(tab.last_viewport_height.max(160.0));
+        let max_scroll = (total_h - vh + 200.0).max(0.0);
+        tab.scroll_y = (tab.scroll_y + (new_y - old_y)).clamp(0.0, max_scroll);
+    }
+}
 
 impl FolioApp {
     pub fn update(&mut self, message: Message) -> Task<Message> {
@@ -160,7 +209,6 @@ impl FolioApp {
             | Message::EditorDoiChanged(_)
             | Message::EnrichFromEditor
             | Message::SaveCitationEditor
-            | Message::CitationsFormatted { .. }
             | Message::LibraryReloaded { .. } => self.update_citations(message),
 
             Message::KillRingQueryChanged(_)
@@ -196,56 +244,43 @@ impl FolioApp {
         }
     }
 
-    fn apply_measured_heights_with_scroll_anchor(&mut self, measured: &[MeasuredBlockHeight]) {
-        let Some(doc_id) = self.active_doc_id() else {
-            return;
-        };
-        let Some(open) = self.documents.get(&doc_id) else {
-            return;
-        };
-        let Ok(mut buf) = open.doc.lock() else {
-            return;
-        };
-        if buf.block_count() == 0 {
-            return;
-        }
-        let mut anchors: Vec<(Arc<Mutex<LiveTabModel>>, usize, f64)> = Vec::new();
-        for tab_arc in self.tab_models.values() {
-            if let Ok(tab) = tab_arc.lock()
-                && tab.doc_id == doc_id.0
-            {
-                let anchor_blk = buf
-                    .block_at_y((tab.scroll_y - 48.0).max(0.0))
-                    .min(buf.block_count() - 1);
-                anchors.push((
-                    Arc::clone(tab_arc),
-                    anchor_blk,
-                    buf.block_y_offset(anchor_blk),
-                ));
-            }
-        }
-        for m in measured {
-            let _ = buf.apply_measured_height(m.block_idx, m.generation, m.height_px);
-        }
-        let total_h = buf.total_height();
-        for (tab_arc, anchor_blk, old_y) in anchors {
-            if let Ok(mut tab) = tab_arc.lock() {
-                let new_y = buf.block_y_offset(anchor_blk);
-                let vh = f64::from(tab.last_viewport_height.max(160.0));
-                let max_scroll = (total_h - vh + 200.0).max(0.0);
-                tab.scroll_y = (tab.scroll_y + (new_y - old_y)).clamp(0.0, max_scroll);
+    fn drain_index_hub_writebacks(&mut self) {
+        const WRITEBACK_DRAIN_BUDGET: usize = 16;
+        let writebacks = self.services.index_hub.drain_writebacks(WRITEBACK_DRAIN_BUDGET);
+        for wb in writebacks {
+            let doc_id = DocId(wb.doc_id);
+            let Some(doc_handle) = self.documents.get(&doc_id).map(|open| open.doc.clone()) else {
+                continue;
+            };
+            let tab_models = &self.tab_models;
+            let outcome = doc_handle.apply_writeback_observed(
+                wb,
+                |buf| capture_doc_scroll_anchors(tab_models, doc_id, buf),
+                restore_doc_scroll_anchors,
+            );
+
+            if outcome.changed && outcome.origin == folio_core::EditOrigin::DerivedBibliography {
+                let (words, paragraphs, block_count) = doc_handle.read(|buf| {
+                    (
+                        buf.total_words(),
+                        buf.non_empty_block_count(),
+                        buf.block_count(),
+                    )
+                });
+                if let Some(open) = self.documents.get_mut(&doc_id) {
+                    open.word_count = words;
+                    open.paragraph_count = paragraphs;
+                }
+                self.clamp_tab_models_for_doc(doc_id, block_count);
+                if self.chrome.outline_open && self.active_doc_id() == Some(doc_id) {
+                    self.refresh_active_outline();
+                }
             }
         }
     }
 
     fn update_convergence_tick(&mut self) -> Task<Message> {
-        const CONVERGENCE_UI_APPLY_BUDGET: usize = 128;
-        let measured = self
-            .height_worker
-            .drain_ready_up_to(CONVERGENCE_UI_APPLY_BUDGET);
-        if !measured.is_empty() {
-            self.apply_measured_heights_with_scroll_anchor(&measured);
-        }
+        self.drain_index_hub_writebacks();
         if self.has_pending_bg_favicons.swap(false, Ordering::AcqRel)
             && let Ok(mut pending) = self.pending_bg_favicons.try_lock()
             && !pending.is_empty()
@@ -264,6 +299,10 @@ impl FolioApp {
             if self.chrome.outline_open {
                 self.refresh_active_doc_map();
             }
+        }
+        let cite_rev = self.services.citation_cache.revision();
+        if cite_rev != self.last_citation_revision {
+            self.last_citation_revision = cite_rev;
         }
         let spell_rev = self.services.spell_cache.revision();
         if spell_rev != self.last_spell_revision {
@@ -285,13 +324,13 @@ impl FolioApp {
                 self.chrome.file_menu_sub = FileMenuSubmenu::None;
                 let doc_id = self.create_untitled_document();
                 let title = self.documents[&doc_id].title.clone();
-                let doc_arc = Arc::clone(&self.documents[&doc_id].doc);
+                let doc_handle = self.documents[&doc_id].doc.clone();
                 if let Some(tab_id) = self.workspace.open_tab_in_pane(pane_id, doc_id, title) {
                     self.tab_models.insert(
                         tab_id,
                         Arc::new(Mutex::new(LiveTabModel::new(
                             doc_id.0,
-                            doc_arc,
+                            doc_handle,
                             self.keymap_mode,
                         ))),
                     );
@@ -309,6 +348,16 @@ impl FolioApp {
             Message::CloseTab(pane_id, idx) => {
                 if let Some(removed) = self.workspace.close_tab(pane_id, idx) {
                     self.tab_models.remove(&removed.tab_id);
+                    let still_open = self
+                        .tab_models
+                        .values()
+                        .any(|t| t.lock().is_ok_and(|tab| tab.doc_id == removed.doc_id.0));
+                    if !still_open {
+                        self.services.citation_worker.close_doc(removed.doc_id.0);
+                        self.services
+                            .search_worker
+                            .remove_doc_ignores(removed.doc_id.0);
+                    }
                 }
                 self.status_toast.clear();
                 self.on_active_document_changed();
@@ -557,7 +606,7 @@ impl FolioApp {
 
     fn apply_typography_change(&mut self) {
         self.persist_settings();
-        self.resubmit_active_convergence();
+        self.notify_typography_changed();
         if self.chrome.settings_open() {
             self.ensure_font_preview_fresh();
         }
@@ -580,6 +629,12 @@ impl FolioApp {
             }
             Message::SelectDefaultCitationStyle(StyleChoice(style)) => {
                 self.citation_style = style;
+                self.services
+                    .citation_worker
+                    .set_default_config(folio_cite::CitationDocConfig {
+                        style: self.citation_style,
+                        placement: self.placement,
+                    });
                 self.persist_settings();
                 self.status_toast =
                     format!("Default citation style set to {}", style.display_name());
@@ -587,6 +642,12 @@ impl FolioApp {
             }
             Message::SelectDefaultPlacement(placement) => {
                 self.placement = placement;
+                self.services
+                    .citation_worker
+                    .set_default_config(folio_cite::CitationDocConfig {
+                        style: self.citation_style,
+                        placement: self.placement,
+                    });
                 self.persist_settings();
                 self.status_toast =
                     format!("Default placement set to {}", placement.display_name());
@@ -691,7 +752,7 @@ impl FolioApp {
             Message::StepMeasure(delta) => {
                 self.typo.measure_px = (self.typo.measure_px + delta).clamp(440.0, 960.0);
                 self.persist_settings();
-                self.resubmit_active_convergence();
+                self.notify_typography_changed();
                 Task::none()
             }
             _ => Task::none(),
@@ -706,7 +767,10 @@ impl FolioApp {
         let Some(doc_id) = self.active_doc_id() else {
             return Task::none();
         };
-        let saved_path = self.documents.get_mut(&doc_id).and_then(|open| {
+        let (saved_path, next_cfg) = {
+            let Some(open) = self.documents.get_mut(&doc_id) else {
+                return Task::none();
+            };
             if let Some(s) = style {
                 open.citation_style = s;
             }
@@ -714,7 +778,11 @@ impl FolioApp {
                 open.placement = p;
             }
             open.has_custom_citation_settings = true;
-            open.path.clone().map(|p| {
+            let cfg = folio_cite::CitationDocConfig {
+                style: open.citation_style,
+                placement: open.placement,
+            };
+            let saved = open.path.clone().map(|p| {
                 (
                     p,
                     DocumentCitationSettings {
@@ -722,13 +790,15 @@ impl FolioApp {
                         placement: open.placement,
                     },
                 )
-            })
-        });
+            });
+            (saved, cfg)
+        };
         if let Some((path, cfg)) = saved_path {
             self.document_citations.insert(path, cfg);
             self.persist_settings();
         }
-        self.refresh_document_citations(doc_id, true)
+        self.services.citation_worker.set_doc_config(doc_id.0, next_cfg);
+        Task::none()
     }
 
     fn reset_active_doc_citation_settings(&mut self) -> Task<Message> {
@@ -747,7 +817,14 @@ impl FolioApp {
             self.document_citations.remove(&path);
             self.persist_settings();
         }
-        self.refresh_document_citations(doc_id, true)
+        self.services.citation_worker.set_doc_config(
+            doc_id.0,
+            folio_cite::CitationDocConfig {
+                style: default_style,
+                placement: default_placement,
+            },
+        );
+        Task::none()
     }
 
     fn apply_keymap_mode(&mut self, mode: KeymapMode) -> Task<Message> {
@@ -772,12 +849,12 @@ impl FolioApp {
             return;
         };
         if let Ok(mut tab) = tab_arc.lock() {
-            let doc_arc = Arc::clone(&tab.doc);
-            if let Ok(doc) = doc_arc.lock() {
+            let doc_handle = tab.doc.clone();
+            doc_handle.read(|doc| {
                 tab.active_word_ghost =
                     self.services
-                        .predict_active_ghost(&doc, &tab.session, self.spellcheck_enabled);
-            }
+                        .predict_active_ghost(doc, &tab.session, self.spellcheck_enabled);
+            });
         }
     }
 
@@ -796,7 +873,7 @@ impl FolioApp {
                 }
             }
         }
-        self.resubmit_active_spell_job();
+        self.services.spell_worker.set_enabled(self.spellcheck_enabled);
         self.refresh_active_doc_map();
         self.status_toast = if self.spellcheck_enabled {
             "Spellcheck enabled".into()
@@ -955,8 +1032,8 @@ impl FolioApp {
         if let Some(tab_arc) = self.active_tab_model()
             && let Ok(mut tab) = tab_arc.lock()
         {
-            let doc_arc = Arc::clone(&tab.doc);
-            if let Ok(doc) = doc_arc.lock() {
+            let doc_handle = tab.doc.clone();
+            doc_handle.read(|doc| {
                 let clamped_block = block_idx.min(doc.block_count().saturating_sub(1));
                 tab.session.cursor = DocPos::new(clamped_block, 0);
                 tab.session.clear_selection();
@@ -971,10 +1048,10 @@ impl FolioApp {
                 };
                 let max_scroll = (doc.total_height() - vh + 200.0).max(0.0);
                 tab.scroll_y = target_y.clamp(0.0, max_scroll);
-            }
+            });
         }
         self.ensure_visible_images_loaded();
-        self.maybe_resubmit_convergence_for_viewport();
+        self.recenter_convergence_for_viewport();
         focus_task
     }
 }

@@ -317,7 +317,7 @@ fn from_folio_json_parallel_preserves_citations_words_and_ids_on_large_doc() {
     );
     for idx in [0, 9, 100, 2_500, original.block_count() - 1] {
         assert_eq!(reloaded.block(idx).id, original.block(idx).id);
-        assert_eq!(reloaded.block(idx).citations, original.block(idx).citations);
+        assert_eq!(reloaded.block(idx).data, original.block(idx).data);
     }
 }
 
@@ -417,63 +417,6 @@ fn pool_map_parallel_executes_concurrently_on_multiple_threads() {
         distinct.len() >= 2,
         "4-thread pool must run tasks concurrently on at least 2 distinct threads"
     );
-}
-
-#[test]
-fn citations_version_stays_constant_on_prose_edits_and_bumps_when_citations_change() {
-    let mut doc =
-        DocumentBuffer::from_markdown("First prose paragraph.\n\nSecond prose paragraph.");
-    let v0 = doc.citations_version();
-    assert_eq!(v0, doc.snapshot().citations_version());
-
-    // Ordinary prose edit leaves citations_version untouched.
-    doc.insert_text(DocPos::new(0, 5), " edited");
-    assert_eq!(doc.citations_version(), v0);
-
-    // Splitting an uncited block in an uncited document leaves citations_version untouched.
-    doc.smart_enter(DocPos::new(0, 5), None);
-    assert_eq!(doc.citations_version(), v0);
-
-    // Moving an uncited block in an uncited document leaves citations_version untouched.
-    doc.move_block(0, 2, DocPos::new(0, 0));
-    assert_eq!(doc.citations_version(), v0);
-
-    // Inserting a citation bumps citations_version.
-    let end0 = doc.block_text_len(0);
-    doc.insert_text(DocPos::new(0, end0), " [@smith2020]");
-    let v1 = doc.citations_version();
-    assert!(v1 > v0, "adding a citation must bump citations_version");
-
-    // Editing plain prose in a DIFFERENT uncited block of a cited doc leaves citations_version untouched.
-    let end1 = doc.block_text_len(1);
-    doc.insert_text(DocPos::new(1, end1), " more prose");
-    assert_eq!(
-        doc.citations_version(),
-        v1,
-        "prose edit in an uncited block of a cited doc must not bump citations_version"
-    );
-
-    // Editing inside the citation key bumps citations_version.
-    let len0 = doc.block_text_len(0);
-    doc.replace_range(
-        DocPos::new(0, len0 - 2)..DocPos::new(0, len0 - 1),
-        "1",
-        DocPos::new(0, len0 - 1),
-    );
-    let v2 = doc.citations_version();
-    assert!(
-        v2 > v1,
-        "modifying a citation key must bump citations_version"
-    );
-
-    // Moving a block that contains a citation bumps citations_version.
-    doc.move_block(0, 2, DocPos::new(0, 0));
-    let v3 = doc.citations_version();
-    assert!(v3 > v2, "moving a cited block must bump citations_version");
-
-    // Undo of the cited block move bumps citations_version again.
-    let _ = doc.undo();
-    assert!(doc.citations_version() > v3);
 }
 
 #[test]

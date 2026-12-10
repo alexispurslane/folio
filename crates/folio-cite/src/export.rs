@@ -230,9 +230,9 @@ pub fn export_hayagriva_yaml(citations: &[BookmarkCitation]) -> String {
 /// (`[@cite_key]`) is replaced by its chosen style's rendered citation (for example
 /// `(Bringhurst 2004)` or Markdown footnotes `[^1]`), followed by the formatted bibliography.
 pub fn export_markdown(doc: &DocumentBuffer, formatted: &FormattedDocumentCitations) -> String {
-    if doc.citation_count() == 0
-        && doc.bibliography_entry_count() == 0
+    if formatted.inline_labels.is_empty()
         && formatted.entries.is_empty()
+        && doc.bibliography_entry_count() == 0
     {
         return doc.to_markdown();
     }

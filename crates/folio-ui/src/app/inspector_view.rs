@@ -321,7 +321,8 @@ impl FolioApp {
         ]
         .spacing(8);
 
-        if doc.citations.is_empty() {
+        let cite_out = self.services.citation_cache.doc_output(doc.id.0);
+        if cite_out.occurrences.is_empty() {
             col = col.push(
                 text("No citations in this document yet. Type [@ anywhere in the editor to search and insert from your bookmarks.")
                     .size(12.0)
@@ -329,14 +330,14 @@ impl FolioApp {
             );
         } else {
             let mut entries_col = column![].spacing(4);
-            for (idx, entry) in doc.formatted.entries.iter().enumerate() {
-                let first_block = doc
-                    .citations
+            for (idx, entry) in cite_out.formatted.entries.iter().enumerate() {
+                let first_block = cite_out
+                    .occurrences
                     .iter()
                     .find(|o| o.items.iter().any(|t| t.key == entry.cite_key))
                     .map_or(0, |o| o.block_idx);
-                let occ_count = doc
-                    .citations
+                let occ_count = cite_out
+                    .occurrences
                     .iter()
                     .filter(|o| o.items.iter().any(|t| t.key == entry.cite_key))
                     .count();
@@ -351,7 +352,7 @@ impl FolioApp {
                             .size(11.0)
                             .color(kit::rgba(p.muted_ink)),
                     ],
-                    text(&entry.formatted_text)
+                    text(entry.formatted_text.clone())
                         .size(12.0)
                         .color(kit::rgba(p.ink)),
                     row![
@@ -377,7 +378,7 @@ impl FolioApp {
                     left: 0.0,
                 });
                 entries_col = entries_col.push(item);
-                if idx + 1 < doc.formatted.entries.len() {
+                if idx + 1 < cite_out.formatted.entries.len() {
                     entries_col = entries_col.push(kit::hairline_h(p.border));
                 }
             }

@@ -22,9 +22,11 @@
 use arc_swap::ArcSwap;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use folio_core::{
-    BlockEvalCache, BlockEvalPool, CompiledSearchPattern, ComposedBlockDelta, DocumentSnapshot,
-    EvalCancelToken, SearchIgnoreSet, SearchMatchSpan, SearchQuery,
+    BlockEvalCache, BlockEvalPool, CompiledSearchPattern, ComposedBlockDelta, DocIndexSubscriber,
+    DocumentEvent, DocumentSnapshot, EvalCancelToken, SearchIgnoreSet, SearchMatchSpan,
+    SearchQuery,
 };
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -317,11 +319,39 @@ struct ReplaceAllWorkerJob {
     pattern: Arc<CompiledSearchPattern>,
 }
 
+struct SearchSubscriptionConfig {
+    query: SearchQuery,
+    query_epoch: u64,
+    replacement_epoch: u64,
+    replace_mode: bool,
+    ignores_by_doc: HashMap<u64, Arc<SearchIgnoreSet>>,
+    last_event: Option<(u64, DocumentSnapshot, Range<usize>)>,
+}
+
+impl Default for SearchSubscriptionConfig {
+    fn default() -> Self {
+        Self {
+            query: SearchQuery {
+                pattern: String::new(),
+                replacement: String::new(),
+                regex_mode: true,
+                exact_case: false,
+            },
+            query_epoch: 0,
+            replacement_epoch: 0,
+            replace_mode: false,
+            ignores_by_doc: HashMap::new(),
+            last_event: None,
+        }
+    }
+}
+
 /// Dedicated background search coordinator (`folio-search`) dispatching `N = ceil(B / M)` block
 /// sweeps across `folio_core::BlockEvalPool::global()` and patching single-block edits inline.
 pub struct SearchWorker {
     cmd_tx: Sender<WorkerCommand>,
     cache: Arc<SharedSearchCache>,
+    sub_config: Mutex<SearchSubscriptionConfig>,
     submitted_scan_seq: AtomicU64,
     completed_scan_seq: Arc<AtomicU64>,
     next_replace_job_id: AtomicU64,
@@ -349,6 +379,7 @@ impl SearchWorker {
         Self {
             cmd_tx,
             cache,
+            sub_config: Mutex::new(SearchSubscriptionConfig::default()),
             submitted_scan_seq: AtomicU64::new(0),
             completed_scan_seq,
             next_replace_job_id: AtomicU64::new(0),
@@ -360,6 +391,37 @@ impl SearchWorker {
 
     pub fn cache(&self) -> &Arc<SharedSearchCache> {
         &self.cache
+    }
+
+    /// Updates the active search query, epochs, and replace mode used for automatic
+    /// `DocumentIndexHub` broadcasts.
+    pub fn set_active_config(
+        &self,
+        query: SearchQuery,
+        query_epoch: u64,
+        replacement_epoch: u64,
+        replace_mode: bool,
+    ) {
+        if let Ok(mut cfg) = self.sub_config.lock() {
+            cfg.query = query;
+            cfg.query_epoch = query_epoch;
+            cfg.replacement_epoch = replacement_epoch;
+            cfg.replace_mode = replace_mode;
+        }
+    }
+
+    /// Updates the ignored-match set associated with `doc_id`.
+    pub fn set_doc_ignores(&self, doc_id: u64, ignores: Arc<SearchIgnoreSet>) {
+        if let Ok(mut cfg) = self.sub_config.lock() {
+            cfg.ignores_by_doc.insert(doc_id, ignores);
+        }
+    }
+
+    /// Removes stored ignore sets for a closed document.
+    pub fn remove_doc_ignores(&self, doc_id: u64) {
+        if let Ok(mut cfg) = self.sub_config.lock() {
+            cfg.ignores_by_doc.remove(&doc_id);
+        }
     }
 
     /// Submits a search using `SYNC_SEARCH_BLOCK_THRESHOLD` for immediate small-document scans.
@@ -753,6 +815,47 @@ impl SearchWorker {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while self.has_pending_work() && std::time::Instant::now() < deadline {
             thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+}
+
+impl DocIndexSubscriber for SearchWorker {
+    fn on_document_event(&self, event: &DocumentEvent) {
+        if !event.is_active {
+            return;
+        }
+        let req = {
+            let Ok(mut cfg) = self.sub_config.lock() else {
+                return;
+            };
+            cfg.last_event = Some((
+                event.doc_id,
+                event.snapshot.clone(),
+                event.viewport_blocks.clone(),
+            ));
+            if cfg.query.pattern.is_empty() {
+                None
+            } else {
+                let ignores = cfg
+                    .ignores_by_doc
+                    .get(&event.doc_id)
+                    .cloned()
+                    .unwrap_or_else(|| Arc::new(SearchIgnoreSet::default()));
+                Some(SearchRequest {
+                    doc_id: event.doc_id,
+                    doc_version: event.snapshot.version,
+                    query_epoch: cfg.query_epoch,
+                    replacement_epoch: cfg.replacement_epoch,
+                    snapshot: event.snapshot.clone(),
+                    viewport_blocks: event.viewport_blocks.clone(),
+                    query: cfg.query.clone(),
+                    ignores,
+                    replace_mode: cfg.replace_mode,
+                })
+            }
+        };
+        if let Some(req) = req {
+            self.submit_search(req);
         }
     }
 }

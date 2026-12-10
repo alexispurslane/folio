@@ -378,6 +378,8 @@ struct FrameContext<'a, F> {
     math_engine: Option<&'a MathLayoutEngine>,
     atlas: &'a mut GlyphAtlas,
     block_cache: &'a UiBlockCache,
+    citation_cache: Option<(u64, &'a folio_cite::SharedCitationCache)>,
+    doc_version: u64,
     params: &'a DocumentFrameParams,
     palette: ThemePalette,
     frame_typo: TypographyConfig,
@@ -463,6 +465,14 @@ pub struct FrameRenderResources<'a> {
     pub block_cache: &'a UiBlockCache,
 }
 
+/// Citation resolver and optional sparse `SharedCitationCache` passed into
+/// `build_document_frame_with_citations`.
+pub struct CitationFrameCtx<'a, F> {
+    pub doc_id: u64,
+    pub cache: Option<&'a folio_cite::SharedCitationCache>,
+    pub resolve: F,
+}
+
 /// Builds the complete GPU quad list for the currently visible viewport of `doc`.
 ///
 /// Only visible blocks intersecting `[scroll_y, scroll_y + viewport_height]` are projected,
@@ -473,6 +483,31 @@ pub fn build_document_frame<F>(
     resources: FrameRenderResources<'_>,
     params: &DocumentFrameParams,
     resolve_citation: F,
+) -> PreparedDocumentFrame
+where
+    F: Fn(&[CitationToken]) -> Option<String>,
+{
+    build_document_frame_with_citations(
+        doc,
+        session,
+        resources,
+        params,
+        CitationFrameCtx {
+            doc_id: 0,
+            cache: None,
+            resolve: resolve_citation,
+        },
+    )
+}
+
+/// Builds a visible document frame using a sparse lock-free `SharedCitationCache` to avoid
+/// scanning uncited blocks for citation markers on every frame.
+pub fn build_document_frame_with_citations<F>(
+    doc: &mut DocumentBuffer,
+    session: &EditorSession,
+    resources: FrameRenderResources<'_>,
+    params: &DocumentFrameParams,
+    citations: CitationFrameCtx<'_, F>,
 ) -> PreparedDocumentFrame
 where
     F: Fn(&[CitationToken]) -> Option<String>,
@@ -500,6 +535,8 @@ where
         math_engine: resources.math_engine,
         atlas: resources.atlas,
         block_cache: resources.block_cache,
+        citation_cache: citations.cache.map(|c| (citations.doc_id, c)),
+        doc_version: doc.version(),
         params,
         palette,
         frame_typo: frame_typo.clone(),
@@ -507,7 +544,7 @@ where
         margin_x,
         selection,
         search_match,
-        resolve_citation,
+        resolve_citation: citations.resolve,
         sink: QuadSink::with_capacity(2048),
         image_rects: Vec::new(),
         citation_rects: Vec::new(),
@@ -1002,10 +1039,19 @@ where
         typo: &TypographyConfig,
     ) -> f32 {
         let (origin_x, cursor_in_block) = origin_and_cursor;
-        let effective_labels_epoch = if block.citations.is_empty() {
-            0
+        let has_citations = if self.params.labels_epoch == 0 {
+            false
+        } else if let Some((doc_id, cache)) = self.citation_cache {
+            cache.block_has_citations(block.generation, doc_id, self.doc_version, || {
+                block.data.contains_citation_start()
+            })
         } else {
+            block.data.contains_citation_start()
+        };
+        let effective_labels_epoch = if has_citations {
             self.params.labels_epoch
+        } else {
+            0
         };
         render_prose_block(
             self,

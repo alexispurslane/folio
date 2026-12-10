@@ -332,13 +332,15 @@ fn convergence_worker_writes_shaped_entries_with_citation_labels_directly_into_s
     let labels = Arc::new(labels);
 
     // Sanity check shared citation resolver helper.
-    let cited_occ = &doc.block(0).citations[0];
+    let cited_occs = folio_core::extract_block_citations(&doc.block(0).data);
+    let cited_occ = &cited_occs[0];
     assert_eq!(
         resolve_citation_label(&cited_occ.items, &labels).as_deref(),
         Some("(Smith 2020)")
     );
 
     worker.submit_job(ConvergenceJob {
+        doc_id: 0,
         snapshot: doc.snapshot(),
         config: base.clone(),
         citation_labels: Arc::clone(&labels),
@@ -389,6 +391,7 @@ fn convergence_worker_writes_shaped_entries_with_citation_labels_directly_into_s
     let mut labels2 = HashMap::new();
     labels2.insert("smith2020".to_string(), "(Smith, 2020)".to_string());
     worker.submit_job(ConvergenceJob {
+        doc_id: 0,
         snapshot: doc.snapshot(),
         config: base.clone(),
         citation_labels: Arc::new(labels2),
@@ -721,6 +724,7 @@ fn convergence_worker_prioritizes_viewport_center_and_bounds_large_docs() {
     let cfg = TypographyConfig::default();
 
     worker.submit_job(ConvergenceJob {
+        doc_id: 0,
         snapshot: small_doc.snapshot(),
         config: cfg.clone(),
         citation_labels: Arc::new(HashMap::new()),
@@ -756,6 +760,7 @@ fn convergence_worker_prioritizes_viewport_center_and_bounds_large_docs() {
     let big_blocks: Vec<BlockData> = (0..10_000).map(|_| BlockData::Divider).collect();
     let big_doc = DocumentBuffer::from_blocks(big_blocks);
     worker.submit_job(ConvergenceJob {
+        doc_id: 0,
         snapshot: big_doc.snapshot(),
         config: cfg,
         citation_labels: Arc::new(HashMap::new()),

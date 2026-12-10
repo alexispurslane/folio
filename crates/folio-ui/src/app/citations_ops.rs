@@ -1,10 +1,9 @@
 //! Citation autocomplete, Hayagriva CSL formatting, bibliography reconciliation,
 //! background SQLite store writer, Firefox Sync cloud helpers, favicons, and spellcheck jobs.
 
-use super::widgets::citation_items_equal;
 use super::{
     AutocompleteState, BOOKMARKS_PAGE_SIZE, ContextSpellHit, FolioApp, LeftDrawer,
-    ManualAutocompleteEntry, Message, OpenDocument, RightDrawer,
+    ManualAutocompleteEntry, Message, RightDrawer,
 };
 use crate::doc_map::focused_source_map_y;
 use crate::kit::rgba;
@@ -12,23 +11,142 @@ use crate::workspace::{DocId, PaneId};
 use arc_swap::ArcSwap;
 use crossbeam_channel::{Sender, unbounded};
 use folio_cite::{
-    BookmarkCitation, CitationSearchIndex, CitationStore, FormattedDocumentCitations,
-    MetadataUpdate, SearchHit, fetch_citation_metadata, fetch_domain_favicon,
-    format_document_citations, normalize_domain, parse_manual_citation_url, sync_cloud_collections,
+    BookmarkCitation, CitationDocConfig, CitationSearchIndex, CitationStore, FirefoxSyncWatcher,
+    MetadataUpdate, SearchHit, discover_firefox_profiles, fetch_citation_metadata,
+    fetch_domain_favicon, normalize_domain, parse_manual_citation_url, sync_cloud_collections,
 };
-use folio_core::{
-    CitationOccurrence, CitationTrigger, DocPos, extract_document_citations, reconcile_bibliography,
-};
+use folio_core::{CitationTrigger, DocPos, EditOrigin};
 use folio_spell::CheckContext;
 use folio_typo::Rect;
 use iced::widget::{Id, container, image, operation, scrollable, text};
 use iced::{Background, Border, Element, Length, Task};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
 pub(super) type FaviconQueue = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+
+pub(super) struct CitationBackendBundle {
+    pub(super) citation_store: Arc<Mutex<CitationStore>>,
+    pub(super) search_index: Arc<ArcSwap<CitationSearchIndex>>,
+    pub(super) store_writer: Sender<StoreWriteOp>,
+    pub(super) pending_bg_favicons: FaviconQueue,
+    pub(super) has_pending_bg_favicons: Arc<AtomicBool>,
+    pub(super) favicon_handles: HashMap<String, image::Handle>,
+    pub(super) firefox_watcher: Option<FirefoxSyncWatcher>,
+    pub(super) words_typed_today: u64,
+}
+
+type FirefoxWatcherBatch = (
+    Vec<folio_cite::RawFirefoxBookmark>,
+    Vec<folio_cite::RawHistoryEntry>,
+    Vec<(String, Vec<u8>)>,
+);
+
+fn apply_firefox_watcher_batch(
+    store_bg: &Arc<Mutex<CitationStore>>,
+    idx_bg: &Arc<ArcSwap<CitationSearchIndex>>,
+    fav_bg: &FaviconQueue,
+    fav_flag: &Arc<AtomicBool>,
+    batch: FirefoxWatcherBatch,
+) {
+    let (raw_bookmarks, raw_history, raw_favicons) = batch;
+    let Ok(mut guard) = store_bg.lock() else {
+        return;
+    };
+    let mut changed = false;
+    if !raw_bookmarks.is_empty() && guard.upsert_firefox_bookmarks(&raw_bookmarks).is_ok() {
+        changed = true;
+    }
+    if !raw_history.is_empty() && guard.upsert_history_entries(&raw_history).is_ok() {
+        changed = true;
+    }
+    if !raw_favicons.is_empty() {
+        let _ = guard.upsert_domain_favicons(&raw_favicons);
+        if let Ok(mut q) = fav_bg.lock() {
+            q.extend(raw_favicons);
+            fav_flag.store(true, Ordering::Release);
+        }
+    }
+    if changed && let Ok(all) = guard.list_all_with_usage() {
+        idx_bg.store(Arc::new(CitationSearchIndex::build(all)));
+    }
+}
+
+fn spawn_firefox_watcher(
+    enable: bool,
+    citation_store: &Arc<Mutex<CitationStore>>,
+    search_index: &Arc<ArcSwap<CitationSearchIndex>>,
+    pending_bg_favicons: &FaviconQueue,
+    has_pending_bg_favicons: &Arc<AtomicBool>,
+) -> Option<FirefoxSyncWatcher> {
+    if !enable {
+        return None;
+    }
+    let profiles = discover_firefox_profiles();
+    if profiles.is_empty() {
+        return None;
+    }
+    let store_bg = Arc::clone(citation_store);
+    let idx_bg = Arc::clone(search_index);
+    let fav_bg = Arc::clone(pending_bg_favicons);
+    let fav_flag = Arc::clone(has_pending_bg_favicons);
+    Some(FirefoxSyncWatcher::spawn_full(
+        profiles,
+        move |raw_bookmarks, raw_history, raw_favicons| {
+            apply_firefox_watcher_batch(
+                &store_bg,
+                &idx_bg,
+                &fav_bg,
+                &fav_flag,
+                (raw_bookmarks, raw_history, raw_favicons),
+            );
+        },
+    ))
+}
+
+pub(super) fn open_citation_backend(
+    citations_db_path: Option<&std::path::Path>,
+    enable_firefox_watcher: bool,
+) -> CitationBackendBundle {
+    let store = citations_db_path
+        .and_then(|p| CitationStore::open(p).ok())
+        .unwrap_or_else(|| {
+            CitationStore::open_in_memory().expect("in-memory SQLite store must initialize")
+        });
+    let initial_entries = store.list_all_with_usage().unwrap_or_default();
+    let initial_favicons = store.load_all_favicons().unwrap_or_default();
+    let words_typed_today = store.words_typed_today().unwrap_or(0);
+    let citation_store = Arc::new(Mutex::new(store));
+    let search_index = Arc::new(ArcSwap::from_pointee(CitationSearchIndex::build(
+        initial_entries,
+    )));
+    let store_writer = spawn_store_writer(Arc::clone(&citation_store), Arc::clone(&search_index));
+    let pending_bg_favicons: FaviconQueue = Arc::new(Mutex::new(Vec::new()));
+    let has_pending_bg_favicons = Arc::new(AtomicBool::new(false));
+    let favicon_handles: HashMap<String, image::Handle> = initial_favicons
+        .into_iter()
+        .map(|(dom, bytes)| (dom, image::Handle::from_bytes(bytes)))
+        .collect();
+    let firefox_watcher = spawn_firefox_watcher(
+        enable_firefox_watcher,
+        &citation_store,
+        &search_index,
+        &pending_bg_favicons,
+        &has_pending_bg_favicons,
+    );
+    CitationBackendBundle {
+        citation_store,
+        search_index,
+        store_writer,
+        pending_bg_favicons,
+        has_pending_bg_favicons,
+        favicon_handles,
+        firefox_watcher,
+        words_typed_today,
+    }
+}
 
 /// Asynchronous fire-and-forget SQLite persistence operations executed off the UI thread so
 /// typing, block creation, citation editing, and scrolling never lock SQLite on the UI thread.
@@ -151,21 +269,6 @@ fn collect_autocomplete_hits(
     (Some(manual), related, false, domains)
 }
 
-fn collect_author_tokens(cited_map: &HashMap<String, BookmarkCitation>) -> HashSet<String> {
-    let mut authors = HashSet::new();
-    for rec in cited_map.values() {
-        for author in &rec.authors {
-            for raw_tok in author.split(|c: char| !c.is_alphabetic() && c != '-') {
-                let trimmed = raw_tok.trim_matches('-');
-                if trimmed.chars().count() >= 2 {
-                    authors.insert(trimmed.to_lowercase());
-                }
-            }
-        }
-    }
-    authors
-}
-
 impl FolioApp {
     pub(super) fn open_or_update_autocomplete(
         &mut self,
@@ -235,8 +338,8 @@ impl FolioApp {
 
         let replacement = format!("[@{cite_key}]");
         if let Ok(mut tab) = tab_arc.lock() {
-            let doc_arc = Arc::clone(&tab.doc);
-            if let Ok(mut doc) = doc_arc.lock() {
+            let doc_handle = tab.doc.clone();
+            doc_handle.edit(EditOrigin::User, |doc| {
                 let b_idx = ac
                     .trigger
                     .block_idx
@@ -248,11 +351,11 @@ impl FolioApp {
                 let out = doc.replace_range(start..end, &replacement, cursor_before);
                 tab.session.cursor = out.new_cursor;
                 tab.session.clear_selection();
-            }
+            });
         }
 
         self.mark_document_dirty(tab_entry.doc_id);
-        let mut tasks = vec![self.refresh_document_citations(tab_entry.doc_id, true)];
+        let mut tasks = Vec::new();
         if force_enrich {
             tasks.push(self.spawn_enrichment(&cite_key, enrich_doi));
         } else {
@@ -278,15 +381,13 @@ impl FolioApp {
 
         let insertion = format!("[@{cite_key}]");
         if let Ok(mut tab) = tab_arc.lock() {
-            let doc_arc = Arc::clone(&tab.doc);
-            if let Ok(mut doc) = doc_arc.lock() {
-                tab.session.insert_text(&mut doc, &insertion);
-            }
+            let doc_handle = tab.doc.clone();
+            doc_handle.edit(EditOrigin::User, |doc| {
+                tab.session.insert_text(doc, &insertion);
+            });
         }
         self.mark_document_dirty(tab_entry.doc_id);
-        let cite_task = self.refresh_document_citations(tab_entry.doc_id, true);
-        let enrich_task = self.maybe_enrich_on_first_cite(cite_key);
-        Task::batch([cite_task, enrich_task])
+        self.maybe_enrich_on_first_cite(cite_key)
     }
 
     fn maybe_enrich_on_first_cite(&mut self, cite_key: &str) -> Task<Message> {
@@ -446,170 +547,56 @@ impl FolioApp {
         )
     }
 
-    /// Checks whether `doc_id`'s citations changed using O(C log B) `BlockSumTree` pruning.
-    /// When work is needed, offloads Hayagriva CSL formatting and SQLite usage recording
-    /// completely off the UI thread so typing, block creation, and scrolling never stall.
-    pub(super) fn refresh_document_citations(
-        &mut self,
-        doc_id: DocId,
-        force_reformat: bool,
-    ) -> Task<Message> {
-        let (usage_tag, occs, seq, style, placement) = {
-            let Some(open) = self.documents.get_mut(&doc_id) else {
-                return Task::none();
-            };
-            let usage_tag = open.usage_tag();
-            let Ok(buf) = open.doc.lock() else {
-                return Task::none();
-            };
-            open.word_count = buf.total_words();
-            open.paragraph_count = buf.non_empty_block_count();
-            let buf_cite_ver = buf.citations_version();
-            let bib_count = buf.bibliography_entry_count();
-            let bib_matches = bib_count == open.formatted.entries.len();
-            if !force_reformat && open.citations_version == buf_cite_ver && bib_matches {
-                return Task::none();
-            }
-            let occs = extract_document_citations(&buf);
-            let same_items = citation_items_equal(&occs, &open.citations);
-            if !force_reformat && same_items && bib_matches {
-                open.citations = occs;
-                open.citations_version = buf_cite_ver;
-                return Task::none();
-            }
-            open.citation_job_seq = open.citation_job_seq.wrapping_add(1);
-            (
-                usage_tag,
-                occs,
-                open.citation_job_seq,
-                open.citation_style,
-                open.placement,
-            )
+    /// Registers `doc_id`'s usage tag and per-document citation config with `CitationWorker`.
+    pub(super) fn register_doc_citation_meta(&self, doc_id: DocId) {
+        let Some(open) = self.documents.get(&doc_id) else {
+            return;
         };
-
-        let keys: Vec<String> = occs
-            .iter()
-            .flat_map(|o| o.items.iter().map(|i| i.key.clone()))
-            .collect();
-        let _ = self.store_writer.send(StoreWriteOp::RecordDocUsages {
-            doc_tag: usage_tag,
-            keys,
-        });
-
-        if occs.is_empty() {
-            self.apply_formatted_citations(
-                doc_id,
-                seq,
-                occs,
-                FormattedDocumentCitations::default(),
-            );
-            return Task::none();
+        if let Ok(mut tags) = self.services.doc_usage_tags.write() {
+            tags.insert(doc_id.0, open.usage_tag());
         }
-
-        let snap = self.search_index.load_full();
-
-        Task::perform(
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    let library_map = snap.collect_by_keys(
-                        occs.iter()
-                            .flat_map(|o| o.items.iter().map(|i| i.key.as_str())),
-                    );
-                    let formatted =
-                        format_document_citations(&occs, &library_map, style, placement);
-                    (occs, formatted)
-                })
-                .await
-                .unwrap_or_else(|_| (Vec::new(), FormattedDocumentCitations::default()))
+        self.services.citation_worker.set_doc_config(
+            doc_id.0,
+            CitationDocConfig {
+                style: open.citation_style,
+                placement: open.placement,
             },
-            move |(occs, formatted)| Message::CitationsFormatted {
-                doc_id,
-                seq,
-                occs,
-                formatted,
-            },
-        )
-    }
-
-    /// Synchronous lock-free citation reconciliation used ONLY right before explicit user
-    /// Save/Export file writes so the written file always reflects the latest edits.
-    pub(super) fn ensure_citations_formatted_sync(&mut self, doc_id: DocId) {
-        let (occs, seq, style, placement) = {
-            let Some(open) = self.documents.get_mut(&doc_id) else {
-                return;
-            };
-            let Ok(buf) = open.doc.lock() else {
-                return;
-            };
-            let buf_cite_ver = buf.citations_version();
-            let bib_count = buf.bibliography_entry_count();
-            let bib_matches = bib_count == open.formatted.entries.len();
-            if open.citations_version == buf_cite_ver && bib_matches {
-                return;
-            }
-            let occs = extract_document_citations(&buf);
-            if citation_items_equal(&occs, &open.citations) && bib_matches {
-                open.citations = occs;
-                open.citations_version = buf_cite_ver;
-                return;
-            }
-            open.citation_job_seq = open.citation_job_seq.wrapping_add(1);
-            (
-                occs,
-                open.citation_job_seq,
-                open.citation_style,
-                open.placement,
-            )
-        };
-        let snap = self.search_index.load();
-        let library_map = snap.collect_by_keys(
-            occs.iter()
-                .flat_map(|o| o.items.iter().map(|i| i.key.as_str())),
         );
-        let formatted = format_document_citations(&occs, &library_map, style, placement);
-        self.apply_formatted_citations(doc_id, seq, occs, formatted);
     }
 
-    pub(super) fn apply_formatted_citations(
-        &mut self,
-        doc_id: DocId,
-        seq: u64,
-        occs: Vec<CitationOccurrence>,
-        formatted: FormattedDocumentCitations,
-    ) {
-        let (bib_changed, block_count_after) = {
-            let Some(open) = self.documents.get_mut(&doc_id) else {
-                return;
-            };
-            if seq != open.citation_job_seq {
-                return;
-            }
-            let specs = formatted.bibliography_specs();
-            let (changed, count) = if let Ok(mut buf) = open.doc.lock() {
-                let changed = reconcile_bibliography(&mut buf, &formatted.heading_title, &specs);
-                open.word_count = buf.total_words();
-                open.paragraph_count = buf.non_empty_block_count();
-                open.citations_version = buf.citations_version();
-                (changed, buf.block_count())
-            } else {
-                (false, 0)
-            };
-            open.citations = occs;
-            open.formatted = formatted;
-            (changed, count)
+    /// Synchronous lock-free citation flush used ONLY right before explicit Save/Export writes
+    /// so the written file always reflects the latest edits and managed bibliography blocks.
+    pub(super) fn ensure_citations_formatted_sync(&mut self, doc_id: DocId) {
+        let Some((doc_handle, cfg)) = self.documents.get(&doc_id).map(|open| {
+            (
+                open.doc.clone(),
+                CitationDocConfig {
+                    style: open.citation_style,
+                    placement: open.placement,
+                },
+            )
+        }) else {
+            return;
         };
-
-        if bib_changed {
-            self.clamp_tab_models_for_doc(doc_id, block_count_after);
-            if self.chrome.outline_open && self.active_doc_id() == Some(doc_id) {
-                self.refresh_active_outline();
-            }
+        let _ = self
+            .services
+            .citation_worker
+            .flush_sync(doc_id.0, &doc_handle, cfg);
+        let (words, paragraphs, block_count) = doc_handle.read(|buf| {
+            (
+                buf.total_words(),
+                buf.non_empty_block_count(),
+                buf.block_count(),
+            )
+        });
+        if let Some(open) = self.documents.get_mut(&doc_id) {
+            open.word_count = words;
+            open.paragraph_count = paragraphs;
         }
-
-        self.sync_document_inline_labels(doc_id);
+        self.clamp_tab_models_for_doc(doc_id, block_count);
     }
 
-    fn clamp_tab_models_for_doc(&mut self, doc_id: DocId, block_count_after: usize) {
+    pub(super) fn clamp_tab_models_for_doc(&mut self, doc_id: DocId, block_count_after: usize) {
         for tab_arc in self.tab_models.values() {
             let Ok(mut tab) = tab_arc.lock() else {
                 continue;
@@ -617,14 +604,14 @@ impl FolioApp {
             if tab.doc_id != doc_id.0 {
                 continue;
             }
-            let doc_arc = Arc::clone(&tab.doc);
-            if let Ok(buf) = doc_arc.lock() {
+            let doc_handle = tab.doc.clone();
+            doc_handle.read(|buf| {
                 tab.session.cursor = buf.clamp_pos(tab.session.cursor);
                 if let Some(mark) = tab.session.mark {
                     tab.session.mark = Some(buf.clamp_pos(mark));
                 }
                 tab.selected_blocks.retain(|&idx| idx < buf.block_count());
-            }
+            });
         }
         if let Some((_, hb)) = self.hovered_block
             && hb.block_idx >= block_count_after
@@ -633,86 +620,10 @@ impl FolioApp {
         }
     }
 
-    pub(super) fn reformat_all_open_documents(&mut self) -> Task<Message> {
-        let doc_ids: Vec<DocId> = self.documents.keys().copied().collect();
-        let mut tasks = Vec::with_capacity(doc_ids.len());
-        for id in doc_ids {
-            tasks.push(self.refresh_document_citations(id, true));
-        }
-        Task::batch(tasks)
-    }
-
-    pub(super) fn sync_active_inline_labels(&self) {
-        if let Some(doc_id) = self.active_doc_id() {
-            self.sync_document_inline_labels(doc_id);
-        }
-    }
-
-    fn sync_document_inline_labels(&self, doc_id: DocId) {
-        let Some(doc) = self.documents.get(&doc_id) else {
-            return;
-        };
-        let mut map = HashMap::new();
-        for (occ, label) in doc.citations.iter().zip(doc.formatted.inline_labels.iter()) {
-            let full_sig: String = occ
-                .items
-                .iter()
-                .map(|i| match &i.locator {
-                    Some(loc) => format!("{}@{loc}", i.key),
-                    None => i.key.clone(),
-                })
-                .collect::<Vec<_>>()
-                .join(";");
-            map.insert(full_sig, label.clone());
-            let key_sig: String = occ
-                .items
-                .iter()
-                .map(|i| i.key.as_str())
-                .collect::<Vec<_>>()
-                .join(";");
-            map.entry(key_sig).or_insert_with(|| label.clone());
-        }
-        let has_labels = !map.is_empty();
-        let mut all_docs = (**self.services.inline_citation_labels.load()).clone();
-        all_docs.insert(doc_id.0, Arc::new(map));
-        self.services
-            .inline_citation_labels
-            .store(Arc::new(all_docs));
-        self.services.labels_epoch.fetch_add(1, Ordering::Relaxed);
-        if self.active_doc_id() == Some(doc_id) {
-            self.sync_active_cited_authors(doc);
-            if has_labels {
-                self.resubmit_active_convergence();
-            }
-        }
-    }
-
-    fn sync_active_cited_authors(&self, doc: &OpenDocument) {
-        let authors = if doc.citations.is_empty() {
-            HashSet::new()
-        } else {
-            let snap = self.search_index.load();
-            let cited_map = snap.collect_by_keys(
-                doc.citations
-                    .iter()
-                    .flat_map(|occ| occ.items.iter().map(|i| i.key.as_str())),
-            );
-            collect_author_tokens(&cited_map)
-        };
-        let current = self.services.spell_cited_authors.load();
-        if *current.as_ref() != authors {
-            self.services.spell_cited_authors.store(Arc::new(authors));
-            self.services
-                .spell_dict_epoch
-                .fetch_add(1, Ordering::AcqRel);
-            self.resubmit_active_spell_job();
-        }
-    }
-
     pub(super) fn suggest_for_word(&self, word: &str, max_results: usize) -> Vec<String> {
-        let personal = self.services.spell_personal.load();
-        let ignore = self.services.spell_ignore.load();
-        let authors = self.services.spell_cited_authors.load();
+        let personal = self.services.spell_worker.personal();
+        let ignore = self.services.spell_worker.session_ignore();
+        let authors = self.services.spell_worker.cited_authors();
         let ctx = CheckContext {
             personal: &personal,
             session_ignore: &ignore,
@@ -732,12 +643,10 @@ impl FolioApp {
         let tab_entry = self.workspace.active_tab_of(pane_id)?;
         let tab_arc = self.tab_models.get(&tab_entry.tab_id)?;
         let tab = tab_arc.lock().ok()?;
-        let doc = tab.doc.lock().ok()?;
-        if click_pos.block >= doc.block_count() {
-            return None;
-        }
-        let block_gen = doc.block(click_pos.block).generation;
-        let epoch = self.services.spell_dict_epoch.load(Ordering::Acquire);
+        let block_gen = tab.doc.read(|doc| {
+            (click_pos.block < doc.block_count()).then(|| doc.block(click_pos.block).generation)
+        })?;
+        let epoch = self.services.spell_worker.dict_epoch();
         let spans = self.services.spell_cache.block_spans(block_gen, epoch)?;
         let hit = spans.iter().find(|s| {
             s.raw_range.start <= click_pos.offset && click_pos.offset <= s.raw_range.end
@@ -749,21 +658,6 @@ impl FolioApp {
             word: hit.word.clone(),
             suggestions,
         })
-    }
-
-    pub(super) fn resubmit_active_spell_job(&self) {
-        let Some(tab_arc) = self.active_tab_model() else {
-            return;
-        };
-        let Ok(tab) = tab_arc.lock() else {
-            return;
-        };
-        let Ok(doc) = tab.doc.lock() else {
-            return;
-        };
-        let vp = tab.visible_block_range(&doc);
-        self.services
-            .submit_spell_job(doc.snapshot(), vp, self.spellcheck_enabled);
     }
 
     pub(super) fn reconcile_focused_spell_issue(&mut self) {
@@ -795,18 +689,19 @@ impl FolioApp {
         if let Some(tab_arc) = self.active_tab_model()
             && let Ok(mut tab) = tab_arc.lock()
         {
-            let doc_arc = Arc::clone(&tab.doc);
-            if let Ok(doc) = doc_arc.lock()
-                && issue.block < doc.block_count()
-            {
-                tab.session.cursor = doc.clamp_pos(DocPos::new(issue.block, issue.raw_range.end));
-                tab.session.clear_selection();
-                tab.active_word_ghost = None;
-                let vh = f64::from(tab.last_viewport_height.max(160.0));
-                let max_scroll = (doc.total_height() - vh + 200.0).max(0.0);
-                let target_y = doc.block_y_offset(issue.block) - vh * 0.28;
-                tab.scroll_y = target_y.clamp(0.0, max_scroll);
-            }
+            let doc_handle = tab.doc.clone();
+            doc_handle.read(|doc| {
+                if issue.block < doc.block_count() {
+                    tab.session.cursor =
+                        doc.clamp_pos(DocPos::new(issue.block, issue.raw_range.end));
+                    tab.session.clear_selection();
+                    tab.active_word_ghost = None;
+                    let vh = f64::from(tab.last_viewport_height.max(160.0));
+                    let max_scroll = (doc.total_height() - vh + 200.0).max(0.0);
+                    let target_y = doc.block_y_offset(issue.block) - vh * 0.28;
+                    tab.scroll_y = target_y.clamp(0.0, max_scroll);
+                }
+            });
         }
 
         if self.is_left_drawer_open(LeftDrawer::Spelling) {

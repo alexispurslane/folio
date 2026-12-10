@@ -160,8 +160,7 @@ fn large_doc_loads_images_lazily_around_viewport_and_on_jump() {
         .documents
         .values()
         .next()
-        .and_then(|d| d.doc.lock().ok())
-        .map_or(0, |b| b.block_count().saturating_sub(1));
+        .map_or(0, |d| d.doc.read(|b| b.block_count().saturating_sub(1)));
     let _ = app.update(Message::JumpToBlock(last_block));
 
     let dims_after = app.services.image_dimensions.load();

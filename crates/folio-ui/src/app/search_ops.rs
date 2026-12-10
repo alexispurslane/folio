@@ -11,8 +11,8 @@ use crate::search_worker::{
 };
 use crate::workspace::DocId;
 use folio_core::{
-    CompiledSearchPattern, DocPos, DocumentBuffer, SearchIgnoreSet, SearchMatch, SearchMatchSpan,
-    SearchQuery, apply_precomputed_replacements, replace_search_match,
+    CompiledSearchPattern, DocPos, DocumentBuffer, EditOrigin, SearchIgnoreSet, SearchMatch,
+    SearchMatchSpan, SearchQuery, apply_precomputed_replacements, replace_search_match,
 };
 use iced::Task;
 use iced::widget::{Id, operation};
@@ -224,8 +224,7 @@ impl FolioApp {
         if sel.start.block != sel.end.block {
             return None;
         }
-        let doc = tab.doc.lock().ok()?;
-        let selected = doc.extract_range_text(sel);
+        let selected = tab.doc.read(|doc| doc.extract_range_text(sel));
         let char_count = selected.chars().count();
         (char_count > 0 && char_count <= 80 && !selected.contains('\n')).then_some(selected)
     }
@@ -242,8 +241,18 @@ impl FolioApp {
         self.recompute_active_search_inner(true);
     }
 
+    fn sync_search_worker_config(&self) {
+        self.services.search_worker.set_active_config(
+            self.search.search_query(),
+            self.search.query_epoch,
+            self.search.replacement_epoch,
+            self.search.mode == SearchPanelMode::Replace,
+        );
+    }
+
     fn recompute_active_search_inner(&mut self, preserve_unchanged_preview: bool) {
         self.search.replace_all_in_flight = None;
+        self.sync_search_worker_config();
         let Some(doc_id) = self.active_doc_id() else {
             self.services.search_worker.cancel_and_clear();
             self.last_search_revision = self.services.search_cache.revision();
@@ -262,6 +271,9 @@ impl FolioApp {
                 .cloned()
                 .unwrap_or_default(),
         );
+        self.services
+            .search_worker
+            .set_doc_ignores(doc_id.0, Arc::clone(&ignores));
         let req = SearchRequest {
             doc_id: doc_id.0,
             doc_version,
@@ -283,8 +295,9 @@ impl FolioApp {
         doc_id: DocId,
     ) -> Option<(folio_core::DocumentSnapshot, u64)> {
         let open = self.documents.get(&doc_id)?;
-        let buf = open.doc.lock().ok()?;
-        Some((buf.snapshot(), buf.version()))
+        let snapshot = open.doc.snapshot();
+        let version = snapshot.version;
+        Some((snapshot, version))
     }
 
     fn clear_local_search_matches(&mut self) {
@@ -356,47 +369,65 @@ impl FolioApp {
         let doc_id = self.active_doc_id()?;
         let span = *self.search.matches.get(idx)?;
         let open = self.documents.get(&doc_id)?;
-        let buf = open.doc.lock().ok()?;
-        let block_idx = span.block_idx as usize;
-        if block_idx >= buf.block_count() {
-            return None;
-        }
-        let block = buf.block(block_idx);
-        let range = span.raw_range();
-        let text = block.data.editable_text();
-        let matched_text = text.get(range.clone())?.to_owned();
+        open.doc.read(|buf| {
+            let block_idx = span.block_idx as usize;
+            if block_idx >= buf.block_count() {
+                return None;
+            }
+            let block = buf.block(block_idx);
+            let range = span.raw_range();
+            let text = block.data.editable_text();
+            let matched_text = text.get(range.clone())?.to_owned();
 
-        let cached_repl = BlockMatchRun::find(&self.search.block_runs, block_idx).and_then(|run| {
-            let offset_in_block = idx.checked_sub(run.first_match as usize)?;
-            self.services.search_cache.cached_replacement(
-                block.generation,
-                self.search.query_epoch,
-                self.search.replacement_epoch,
-                offset_in_block,
-            )
-        });
-        let expanded_replacement = if let Some(repl) = cached_repl {
-            repl
-        } else {
-            let pattern = CompiledSearchPattern::compile(&self.search.search_query()).ok()??;
-            pattern
-                .compute_block_replacements(
-                    block,
-                    &[(span.start, span.end)],
-                    &self.search.replacement,
-                )
-                .into_iter()
-                .next()
-                .unwrap_or_default()
-        };
+            let cached_repl =
+                BlockMatchRun::find(&self.search.block_runs, block_idx).and_then(|run| {
+                    let offset_in_block = idx.checked_sub(run.first_match as usize)?;
+                    self.services.search_cache.cached_replacement(
+                        block.generation,
+                        self.search.query_epoch,
+                        self.search.replacement_epoch,
+                        offset_in_block,
+                    )
+                });
+            let expanded_replacement = if let Some(repl) = cached_repl {
+                repl
+            } else {
+                let pattern = CompiledSearchPattern::compile(&self.search.search_query()).ok()??;
+                pattern
+                    .compute_block_replacements(
+                        block,
+                        &[(span.start, span.end)],
+                        &self.search.replacement,
+                    )
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default()
+            };
 
-        Some(SearchMatch {
-            block_idx,
-            block_id: block.id,
-            raw_range: range,
-            matched_text,
-            expanded_replacement,
+            Some(SearchMatch {
+                block_idx,
+                block_id: block.id,
+                raw_range: range,
+                matched_text,
+                expanded_replacement,
+            })
         })
+    }
+
+    /// Synchronizes local UI search state immediately after a hub-broadcast document edit or
+    /// active-tab switch (without preserving a stale manual preview override).
+    pub(super) fn pull_search_cache_after_context_change(&mut self) {
+        if self.active_doc_id().is_none() {
+            self.services.search_worker.cancel_and_clear();
+            self.last_search_revision = self.services.search_cache.revision();
+            self.clear_local_search_matches();
+            self.sync_search_highlights();
+            return;
+        }
+        if !self.search.query.is_empty() || self.is_left_drawer_open(LeftDrawer::Search) {
+            self.last_search_revision = self.services.search_cache.revision();
+            self.pull_search_cache_snapshot(false);
+        }
     }
 
     /// Polls `SharedSearchCache` from `ConvergenceTick` to apply streaming Phase 2 match counts
@@ -512,14 +543,14 @@ impl FolioApp {
         if let Some(tab_arc) = self.active_tab_model()
             && let Ok(mut tab) = tab_arc.lock()
         {
-            let doc_arc = Arc::clone(&tab.doc);
-            if let Ok(doc) = doc_arc.lock() {
+            let doc_handle = tab.doc.clone();
+            doc_handle.read(|doc| {
                 let target =
                     doc.clamp_pos(DocPos::new(span.block_idx as usize, span.start as usize));
                 tab.session.cursor = target;
                 tab.session.clear_selection();
-                tab.scroll_caret_into_view(&doc);
-            }
+                tab.scroll_caret_into_view(doc);
+            });
         }
         let collapsed = self.active_collapsed_headings();
         if let Some(pill_y) = focused_source_map_y(&self.doc_map_source, &collapsed, idx, 296.0) {
@@ -582,24 +613,23 @@ impl FolioApp {
         let Ok(mut tab) = tab_arc.lock() else {
             return false;
         };
-        let doc_arc = Arc::clone(&tab.doc);
-        let Ok(mut doc) = doc_arc.lock() else {
-            return false;
-        };
+        let doc_handle = tab.doc.clone();
         let cursor_before = tab.session.cursor;
         let ignores = self.search.ignores_by_doc.entry(doc_id).or_default();
-        let Some(outcome) =
-            replace_search_match(&mut doc, target, replacement_text, ignores, cursor_before)
-        else {
+        let search_worker = Arc::clone(&self.services.search_worker);
+        let outcome_stats = doc_handle.edit(EditOrigin::User, |doc| {
+            let outcome =
+                replace_search_match(doc, target, replacement_text, ignores, cursor_before)?;
+            search_worker.set_doc_ignores(doc_id.0, Arc::new(ignores.clone()));
+            tab.session.cursor = doc.clamp_pos(outcome.new_cursor);
+            tab.session.clear_selection();
+            tab.active_word_ghost = None;
+            Some((doc.total_words(), doc.non_empty_block_count()))
+        });
+        drop(tab);
+        let Some((words, paragraphs)) = outcome_stats else {
             return false;
         };
-        tab.session.cursor = doc.clamp_pos(outcome.new_cursor);
-        tab.session.clear_selection();
-        tab.active_word_ghost = None;
-        let words = doc.total_words();
-        let paragraphs = doc.non_empty_block_count();
-        drop(doc);
-        drop(tab);
         if let Some(open) = self.documents.get_mut(&doc_id) {
             open.word_count = words;
             open.paragraph_count = paragraphs;
@@ -721,26 +751,26 @@ impl FolioApp {
         let Ok(mut tab) = tab_arc.lock() else {
             return Some(0);
         };
-        let doc_arc = Arc::clone(&tab.doc);
-        let Ok(mut doc) = doc_arc.lock() else {
-            return Some(0);
-        };
-        if doc.version() != expected_version {
-            return None;
-        }
+        let doc_handle = tab.doc.clone();
         let cursor_before = tab.session.cursor;
         let ignores = self.search.ignores_by_doc.entry(doc_id).or_default();
-        let (count, outcome) =
-            apply_precomputed_replacements(&mut doc, items, ignores, cursor_before);
-        if let Some(out) = outcome {
-            tab.session.cursor = doc.clamp_pos(out.new_cursor);
-            tab.session.clear_selection();
-            tab.active_word_ghost = None;
-        }
-        let words = doc.total_words();
-        let paragraphs = doc.non_empty_block_count();
-        drop(doc);
+        let search_worker = Arc::clone(&self.services.search_worker);
+        let batch_result = doc_handle.edit(EditOrigin::User, |doc| {
+            if doc.version() != expected_version {
+                return None;
+            }
+            let (count, outcome) =
+                apply_precomputed_replacements(doc, items, ignores, cursor_before);
+            search_worker.set_doc_ignores(doc_id.0, Arc::new(ignores.clone()));
+            if let Some(out) = outcome {
+                tab.session.cursor = doc.clamp_pos(out.new_cursor);
+                tab.session.clear_selection();
+                tab.active_word_ghost = None;
+            }
+            Some((count, doc.total_words(), doc.non_empty_block_count()))
+        });
         drop(tab);
+        let (count, words, paragraphs) = batch_result?;
         if count > 0
             && let Some(open) = self.documents.get_mut(&doc_id)
         {
@@ -756,9 +786,8 @@ impl FolioApp {
         if self.chrome.outline_open {
             self.refresh_active_outline();
         }
-        self.resubmit_active_spell_job();
         self.status_toast = toast;
-        self.refresh_document_citations(doc_id, false)
+        Task::none()
     }
 
     fn ignore_focused_search_match(&mut self) -> Task<Message> {

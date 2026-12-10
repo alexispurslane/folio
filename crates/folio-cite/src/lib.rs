@@ -12,6 +12,7 @@ pub mod model;
 pub mod search;
 pub mod store;
 pub mod sync_cloud;
+pub mod worker;
 
 pub use csl::{FormattedBibEntry, FormattedDocumentCitations, format_document_citations};
 pub use enrich::{
@@ -46,4 +47,8 @@ pub use sync_cloud::{
     ScopedSyncKey, SyncEndpoints, build_hawk_header, decrypt_keys_jwe, encrypt_keys_jwe_for_test,
     exchange_code_for_credentials, parse_oauth_redirect_input, revoke_refresh_token,
     sync_cloud_collections,
+};
+pub use worker::{
+    CitationDocConfig, CitationDocOutput, CitationWorker, CitationWorkerHooks,
+    SharedCitationCache, build_inline_labels_map, citation_items_equal, collect_author_tokens,
 };
