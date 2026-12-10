@@ -17,8 +17,7 @@ use folio_cite::{
     format_document_citations, normalize_domain, parse_manual_citation_url, sync_cloud_collections,
 };
 use folio_core::{
-    CitationOccurrence, CitationTrigger, DocPos, extract_document_citations, extract_headings,
-    reconcile_bibliography,
+    CitationOccurrence, CitationTrigger, DocPos, extract_document_citations, reconcile_bibliography,
 };
 use folio_spell::CheckContext;
 use folio_typo::Rect;
@@ -455,7 +454,6 @@ impl FolioApp {
         doc_id: DocId,
         force_reformat: bool,
     ) -> Task<Message> {
-        let outline_open = self.chrome.outline_open;
         let (usage_tag, occs, seq, style, placement) = {
             let Some(open) = self.documents.get_mut(&doc_id) else {
                 return Task::none();
@@ -466,9 +464,6 @@ impl FolioApp {
             };
             open.word_count = buf.total_words();
             open.paragraph_count = buf.non_empty_block_count();
-            if outline_open {
-                open.headings = extract_headings(&buf);
-            }
             let occs = extract_document_citations(&buf);
             let bib_count = buf.bibliography_entry_count();
             let same_items = citation_items_equal(&occs, &open.citations);
@@ -572,7 +567,6 @@ impl FolioApp {
         occs: Vec<CitationOccurrence>,
         formatted: FormattedDocumentCitations,
     ) {
-        let outline_open = self.chrome.outline_open;
         let (bib_changed, block_count_after) = {
             let Some(open) = self.documents.get_mut(&doc_id) else {
                 return;
@@ -585,9 +579,6 @@ impl FolioApp {
                 let changed = reconcile_bibliography(&mut buf, &formatted.heading_title, &specs);
                 open.word_count = buf.total_words();
                 open.paragraph_count = buf.non_empty_block_count();
-                if outline_open {
-                    open.headings = extract_headings(&buf);
-                }
                 (changed, buf.block_count())
             } else {
                 (false, 0)
@@ -599,6 +590,9 @@ impl FolioApp {
 
         if bib_changed {
             self.clamp_tab_models_for_doc(doc_id, block_count_after);
+            if self.chrome.outline_open && self.active_doc_id() == Some(doc_id) {
+                self.refresh_active_outline();
+            }
         }
 
         self.sync_document_inline_labels(doc_id);

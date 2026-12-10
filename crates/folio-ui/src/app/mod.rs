@@ -1264,7 +1264,7 @@ impl FolioApp {
             && let Ok(buf) = open.doc.lock()
         {
             let ver = buf.version();
-            if ver != open.outline_version || open.headings.is_empty() {
+            if ver != open.outline_version {
                 if buf.block_count() <= VIRTUAL_WINDOW_BLOCK_THRESHOLD {
                     open.headings = extract_headings(&buf);
                 } else {

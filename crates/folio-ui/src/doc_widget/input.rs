@@ -31,6 +31,44 @@ struct DocumentMutationInfo {
     version: u64,
     word_count: usize,
     block_count: usize,
+    citation_touched: bool,
+}
+
+impl DocumentMutationInfo {
+    fn from_edit(
+        tab: &LiveTabModel,
+        doc: &DocumentBuffer,
+        prev_citations: usize,
+        prev_block_had_citations: bool,
+        force_citation_refresh: bool,
+    ) -> Self {
+        let cur_block_has_citations = !doc
+            .block(doc.clamp_pos(tab.session.cursor).block)
+            .citations
+            .is_empty();
+        let citation_touched = force_citation_refresh
+            || doc.citation_count() != prev_citations
+            || prev_block_had_citations
+            || cur_block_has_citations;
+        Self {
+            doc_id: tab.doc_id,
+            version: doc.version(),
+            word_count: doc.total_words(),
+            block_count: doc.non_empty_block_count(),
+            citation_touched,
+        }
+    }
+
+    fn into_signal(self, pane_id: u64) -> DocumentSignal {
+        DocumentSignal::DocumentMutated {
+            pane_id,
+            doc_id: self.doc_id,
+            version: self.version,
+            word_count: self.word_count,
+            block_count: self.block_count,
+            citation_touched: self.citation_touched,
+        }
+    }
 }
 
 struct KeyStrokeMutationSummary {
@@ -702,6 +740,8 @@ impl<Message> DocumentWidget<Message> {
             tab.active_word_ghost = None;
             return false;
         }
+        let prev_citations = doc.citation_count();
+        let prev_block_had_citations = !doc.block(ghost.block).citations.is_empty();
         let range = DocPos::new(ghost.block, ghost.word_raw_range.start)
             ..DocPos::new(ghost.block, ghost.word_raw_range.end);
         let out = doc.replace_range(range, &ghost.replacement, tab.session.cursor);
@@ -714,21 +754,18 @@ impl<Message> DocumentWidget<Message> {
         let vis = tab.visible_block_range(&doc);
         self.services
             .submit_spell_job(doc.snapshot(), vis, self.flags.is_spellcheck_enabled());
-        let doc_id = tab.doc_id;
-        let version = doc.version();
-        let word_count = doc.total_words();
-        let block_count = doc.non_empty_block_count();
+        let mutation = DocumentMutationInfo::from_edit(
+            &tab,
+            &doc,
+            prev_citations,
+            prev_block_had_citations,
+            false,
+        );
         drop(doc);
         drop(tab);
 
         shell.request_redraw();
-        shell.publish((self.on_signal)(DocumentSignal::DocumentMutated {
-            pane_id: self.pane_id,
-            doc_id,
-            version,
-            word_count,
-            block_count,
-        }));
+        shell.publish((self.on_signal)(mutation.into_signal(self.pane_id)));
         true
     }
 
@@ -749,6 +786,8 @@ impl<Message> DocumentWidget<Message> {
         ) {
             return;
         }
+        let prev_citations = doc.citation_count();
+        let prev_block_had_citations = !doc.block(cur.block).citations.is_empty();
         tab.session.insert_text(&mut doc, text);
         if !self.flags.is_typewriter_scroll() {
             tab.scroll_caret_into_view(&doc);
@@ -762,10 +801,13 @@ impl<Message> DocumentWidget<Message> {
         let vis = tab.visible_block_range(&doc);
         self.services
             .submit_spell_job(doc.snapshot(), vis, self.flags.is_spellcheck_enabled());
-        let doc_id = tab.doc_id;
-        let version = doc.version();
-        let word_count = doc.total_words();
-        let block_count = doc.non_empty_block_count();
+        let mutation = DocumentMutationInfo::from_edit(
+            &tab,
+            &doc,
+            prev_citations,
+            prev_block_had_citations,
+            false,
+        );
         let caret_rect = tab.last_caret_rect;
         drop(doc);
         drop(tab);
@@ -777,13 +819,7 @@ impl<Message> DocumentWidget<Message> {
                 caret_rect,
             }));
         }
-        shell.publish((self.on_signal)(DocumentSignal::DocumentMutated {
-            pane_id: self.pane_id,
-            doc_id,
-            version,
-            word_count,
-            block_count,
-        }));
+        shell.publish((self.on_signal)(mutation.into_signal(self.pane_id)));
     }
 
     fn handle_key_stroke(&self, stroke: KeyStroke, ctx: &mut UpdateContext<'_, '_, Message>) {
@@ -848,15 +884,17 @@ impl<Message> DocumentWidget<Message> {
         }
 
         let mutated = doc.version() != prev_version;
-        let word_count = doc.total_words();
-        let block_count = doc.non_empty_block_count();
-        let cur_citations = doc.citation_count();
-        let cur_block_has_citations = !doc
-            .block(doc.clamp_pos(tab.session.cursor).block)
-            .citations
-            .is_empty();
-        let citation_touched =
-            cur_citations != prev_citations || prev_block_had_citations || cur_block_has_citations;
+        let force_cite = matches!(
+            outcome,
+            KeyOutcome::Command(EditorCommand::Undo | EditorCommand::Redo)
+        );
+        let mutation = DocumentMutationInfo::from_edit(
+            &tab,
+            &doc,
+            prev_citations,
+            prev_block_had_citations,
+            force_cite,
+        );
         let trigger = check_trigger(&doc, tab.session.cursor);
         tab.active_word_ghost = self.services.predict_active_ghost(
             &doc,
@@ -870,18 +908,13 @@ impl<Message> DocumentWidget<Message> {
         }
         let publish_mutation = mutated
             && (matches!(outcome, KeyOutcome::Command(_))
-                || word_count != prev_words
-                || block_count != prev_blocks
-                || citation_touched
+                || mutation.word_count != prev_words
+                || mutation.block_count != prev_blocks
+                || mutation.citation_touched
                 || prev_version <= 1
                 || matches!(&outcome, KeyOutcome::InsertText(s) if s.contains('\n') || s.contains(']')));
         let summary = KeyStrokeMutationSummary {
-            mutation: publish_mutation.then_some(DocumentMutationInfo {
-                doc_id: tab.doc_id,
-                version: doc.version(),
-                word_count,
-                block_count,
-            }),
+            mutation: publish_mutation.then_some(mutation),
             cleared_block_sel,
             app_cmd,
             had_prefix,
@@ -1091,13 +1124,7 @@ impl<Message> DocumentWidget<Message> {
             }));
         }
         if let Some(m) = summary.mutation {
-            shell.publish((self.on_signal)(DocumentSignal::DocumentMutated {
-                pane_id: self.pane_id,
-                doc_id: m.doc_id,
-                version: m.version,
-                word_count: m.word_count,
-                block_count: m.block_count,
-            }));
+            shell.publish((self.on_signal)(m.into_signal(self.pane_id)));
         }
     }
 }
