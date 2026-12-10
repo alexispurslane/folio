@@ -10,22 +10,27 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, Default)]
 pub struct PersonalDictionary {
     words: HashSet<String>,
+    path: Option<PathBuf>,
 }
 
 impl PersonalDictionary {
-    /// Loads a newline-delimited personal wordlist from `path` (empty if missing).
+    /// Loads a newline-delimited personal wordlist from `path` (empty if missing) and binds
+    /// subsequent [`Self::save`] calls to `path`.
     pub fn load_from_path(path: &Path) -> Self {
-        let Ok(raw) = fs::read_to_string(path) else {
-            return Self::default();
-        };
-        let words = raw
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty() && !l.starts_with('#'))
-            .map(normalize_word_entry)
-            .filter(|w| !w.is_empty())
-            .collect();
-        Self { words }
+        let words = fs::read_to_string(path)
+            .map(|raw| {
+                raw.lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                    .map(normalize_word_entry)
+                    .filter(|w| !w.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            words,
+            path: Some(path.to_path_buf()),
+        }
     }
 
     /// Loads from the default XDG config path (`$XDG_CONFIG_HOME/folio/dictionary.txt`).
@@ -33,6 +38,15 @@ impl PersonalDictionary {
         default_personal_dict_path()
             .map(|p| Self::load_from_path(&p))
             .unwrap_or_default()
+    }
+
+    /// Atomically persists to the bound path if one was configured via [`Self::load_from_path`]
+    /// or [`Self::load_default`]. In-memory instances created via [`Default`] do not touch disk.
+    pub fn save(&self) -> io::Result<()> {
+        let Some(ref path) = self.path else {
+            return Ok(());
+        };
+        self.save_to_path(path)
     }
 
     /// Atomically writes sorted words to `path` via a sibling temp file and rename.

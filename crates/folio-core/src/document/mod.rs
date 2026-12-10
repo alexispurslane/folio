@@ -68,6 +68,21 @@ pub(super) fn alloc_block_generation_batch(count: u64) -> u64 {
     NEXT_GLOBAL_BLOCK_GEN.fetch_add(count, Ordering::Relaxed)
 }
 
+/// One intra-block byte edit or removed-block event recorded by `DocumentBuffer` so search
+/// ignore spans stay synchronized across every edit path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockContentChange {
+    /// Byte range `byte_start..byte_end` in `block_id` was replaced with `inserted_len` bytes.
+    TextEdit {
+        block_id: u64,
+        byte_start: usize,
+        byte_end: usize,
+        inserted_len: usize,
+    },
+    /// Block `block_id` was deleted or structurally replaced (split, merged, or converted).
+    BlockRemoved { block_id: u64 },
+}
+
 /// One contiguous block-range transition from `from_version` to `to_version`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlockDelta {
@@ -362,6 +377,7 @@ pub struct DocumentBuffer {
     undo_cursor: Option<usize>,
     redo_indices: Vec<usize>,
     recent_deltas: Arc<Vec<BlockDelta>>,
+    pending_content_changes: Vec<BlockContentChange>,
 }
 
 impl DocumentBuffer {
@@ -375,7 +391,13 @@ impl DocumentBuffer {
             undo_cursor: None,
             redo_indices: Vec::new(),
             recent_deltas: Arc::new(Vec::new()),
+            pending_content_changes: Vec::new(),
         }
+    }
+
+    /// Drains all block text edits and removed-block IDs recorded since the last drain.
+    pub fn take_pending_content_changes(&mut self) -> Vec<BlockContentChange> {
+        std::mem::take(&mut self.pending_content_changes)
     }
 
     /// Bulk-builds a `DocumentBuffer` from typed `BlockData` items in O(B) time,
@@ -826,9 +848,13 @@ impl DocumentBuffer {
         replacement: &str,
     ) -> String {
         let next_gen = alloc_block_generation();
-        let removed = self
+        let edit_start = byte_range.start;
+        let edit_end = byte_range.end;
+        let inserted_len = replacement.len();
+        let (block_id, removed) = self
             .tree
             .update_at(block_idx, |b| {
+                let id = b.id;
                 let (rem, delta) = b
                     .data
                     .replace_editable_range_incremental(byte_range, replacement);
@@ -841,9 +867,16 @@ impl DocumentBuffer {
                 let prev_h = b.height().max(16.0);
                 b.height_state = HeightState::Estimated(prev_h);
                 b.generation = next_gen;
-                rem
+                (id, rem)
             })
             .expect("block index in bounds");
+        self.pending_content_changes
+            .push(BlockContentChange::TextEdit {
+                block_id,
+                byte_start: edit_start,
+                byte_end: edit_end,
+                inserted_len,
+            });
         self.record_mutation(block_idx, 1, 1);
         removed
     }
@@ -857,6 +890,14 @@ impl DocumentBuffer {
         let old_total = self.block_count();
         let end = (start + remove_count).min(old_total);
         let actual_old_len = end - start;
+        for idx in start..end {
+            if let Some(removed_block) = self.tree.get(idx) {
+                self.pending_content_changes
+                    .push(BlockContentChange::BlockRemoved {
+                        block_id: removed_block.id,
+                    });
+            }
+        }
 
         let mut new_nodes = Vec::with_capacity(inserted.len());
         for data in inserted {

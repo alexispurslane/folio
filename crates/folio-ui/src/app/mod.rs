@@ -1066,6 +1066,7 @@ impl FolioApp {
         });
 
         let initial_focused_pane = init.workspace.focused_pane.0;
+        let search_ignores = services.search_worker.ignore_store();
         let mut app = Self {
             workspace: init.workspace,
             documents: init.documents,
@@ -1112,7 +1113,7 @@ impl FolioApp {
             doc_map_match_revision: 0,
             focused_spell_issue_idx: None,
             focused_spell_issue: None,
-            search: SearchPanelState::default(),
+            search: SearchPanelState::with_ignore_store(search_ignores),
             settings_path,
             chrome: ChromeState {
                 outline_open: settings.panels.outline_open,

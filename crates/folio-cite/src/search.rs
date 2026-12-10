@@ -2,6 +2,7 @@
 //! browser history with bookmark, frecency, and cited-in-document ranking boosts.
 
 use crate::enrich::ManualCitationLink;
+use crate::filter::{domain_matches, normalize_domain};
 use crate::model::{BookmarkCitation, LibraryFilter, MetadataUpdate, SourceKind};
 use crate::store::build_manual_citation_record_with;
 use chrono::Utc;
@@ -167,6 +168,30 @@ impl CitationSearchIndex {
         next.entries[idx].apply_patch(patch);
         next.haystacks[idx] = build_haystack(&next.entries[idx]);
         Some(next)
+    }
+
+    /// Returns a new index snapshot omitting any entry whose exact URL matches `url`.
+    pub fn with_removed_url(&self, url: &str) -> Self {
+        let trimmed = url.trim();
+        let kept: Vec<BookmarkCitation> = self
+            .entries
+            .iter()
+            .filter(|e| e.url != trimmed)
+            .cloned()
+            .collect();
+        Self::build(kept)
+    }
+
+    /// Returns a new index snapshot omitting every entry matching `domain_or_url` (or its subdomains).
+    pub fn with_removed_domain(&self, domain_or_url: &str) -> Self {
+        let dom = normalize_domain(domain_or_url);
+        let kept: Vec<BookmarkCitation> = self
+            .entries
+            .iter()
+            .filter(|e| !domain_matches(&e.url, &dom))
+            .cloned()
+            .collect();
+        Self::build(kept)
     }
 
     /// Returns a cloned snapshot with `used_in_docs` updated for `doc_tag` (no SQLite scan needed).

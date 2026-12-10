@@ -1,17 +1,27 @@
 //! Headless simulation and differential oracle helpers for `FolioApp` tests and PBT.
 
+use super::citations_ops::StoreWriteOp;
+use super::update_actions::{forget_domain_blocking, forget_url_blocking};
 use super::{FolioApp, FolioUiSnapshot, Message, OverlaySnapshot, PaneSnapshot};
-use crate::doc_widget::DocumentSignal;
+use crate::doc_map::{DocumentMapCamera, DocumentMapSource};
+use crate::doc_widget::{
+    DocumentSignal, accept_active_word_ghost_in_tab, check_trigger, insert_text_at_cursor,
+    is_buffer_mutating_command,
+};
 use crate::render_list::{
     CitationFrameCtx, DocumentFrameParams, FrameRenderResources, PreparedDocumentFrame,
     SpellFrameParams, UiBlockCache, build_document_frame_with_citations,
 };
 use crate::settings::PanelSettings;
 use crate::workspace::PaneId;
-use folio_core::{BlockData, DocPos, EditOrigin, extract_headings, resolve_citation_label};
-use folio_spell::CheckContext;
+use folio_cite::normalize_domain;
+use folio_core::{
+    BlockData, CommandEffect, DocPos, DocumentBuffer, EditOrigin, EditorCommand, Key, KeyOutcome,
+    KeyPrefix, KeyStroke, Modifiers, extract_headings, resolve_citation_label,
+};
+use folio_spell::{ActiveWordGhost, CheckContext};
 use iced::Task;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -64,6 +74,7 @@ impl FolioApp {
         };
         if let Ok(mut tab) = tab_arc.lock() {
             tab.session.cursor = new_cursor;
+            tab.session.reset_kill_yank_chain();
             if clear_selection {
                 tab.session.clear_selection();
             }
@@ -122,7 +133,7 @@ impl FolioApp {
     /// Inserts `snippet` at `(block_idx, byte_offset)` inside the active document and routes
     /// `DocumentSignal::DocumentMutated` identically to live typing.
     pub fn type_in_block_at(&mut self, block_idx: usize, byte_offset: usize, snippet: &str) {
-        self.apply_active_pane_edit(false, false, |buf, _| {
+        self.apply_active_pane_edit(true, false, |buf, _| {
             if block_idx >= buf.block_count()
                 || matches!(
                     buf.block(block_idx).data,
@@ -180,6 +191,7 @@ impl FolioApp {
                 if doc.version() != prev_ver {
                     tab.session.cursor = out.new_cursor;
                     tab.session.clear_selection();
+                    tab.session.reset_kill_yank_chain();
                     tab.selected_blocks.clear();
                     true
                 } else {
@@ -196,7 +208,7 @@ impl FolioApp {
     /// Deterministically waits for active spellcheck, search, citation, and queued writeback
     /// passes to finish and pumps `ConvergenceTick`.
     pub fn flush_background_workers_sync(&mut self) {
-        for _ in 0..4 {
+        for _ in 0..6 {
             for _ in 0..100_000 {
                 let busy = self.services.spell_worker.has_pending_work()
                     || self.services.search_worker.has_pending_work()
@@ -213,6 +225,380 @@ impl FolioApp {
                 && !self.services.index_hub.has_pending_writebacks()
             {
                 break;
+            }
+        }
+    }
+
+    /// Deterministically drains all queued SQLite `store_writer` writes without sleeping.
+    pub fn flush_store_writer_sync(&self) {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        if self.store_writer.send(StoreWriteOp::Flush(tx)).is_ok() {
+            let _ = rx.recv();
+        }
+    }
+
+    /// Synchronously executes `ForgetUrl`'s exact production SQLite/index update and routes
+    /// `Message::LibraryReloaded` for headless PBT without spawning a Tokio task.
+    pub fn forget_url_sync(&mut self, url: &str) {
+        forget_url_blocking(&self.citation_store, &self.search_index, url);
+        let _ = self.update(Message::LibraryReloaded {
+            toast: format!("Forgot {url}"),
+            domains_to_warm: Vec::new(),
+        });
+    }
+
+    /// Synchronously executes `ForgetDomain`'s exact production SQLite/index update and routes
+    /// `Message::LibraryReloaded` for headless PBT without spawning a Tokio task.
+    pub fn forget_domain_sync(&mut self, url_or_domain: &str) {
+        let dom = normalize_domain(url_or_domain);
+        self.favicon_handles.remove(&dom);
+        let (n, clean_dom) =
+            forget_domain_blocking(&self.citation_store, &self.search_index, dom);
+        let _ = self.update(Message::LibraryReloaded {
+            toast: format!("Forgot {n} entries from {clean_dom}"),
+            domains_to_warm: Vec::new(),
+        });
+    }
+
+    /// Positions the active tab's cursor and optional selection mark cleanly (committing any
+    /// transient `Image`/`Table` raw edit when moving off a block) and refreshes inline ghosts.
+    pub fn set_active_cursor_and_mark(&mut self, cursor: DocPos, mark: Option<DocPos>) {
+        let Some(tab_arc) = self.active_tab_model() else {
+            return;
+        };
+        if let Ok(mut tab) = tab_arc.lock() {
+            let doc_handle = tab.doc.clone();
+            doc_handle.edit(EditOrigin::User, |doc| {
+                let prev_block = tab.session.cursor.block;
+                tab.session.cursor = doc.clamp_pos(cursor);
+                tab.session.mark = mark.map(|m| doc.clamp_pos(m));
+                tab.session.mark_from_shift = mark.is_some();
+                tab.session.reset_kill_yank_chain();
+                tab.selected_blocks.clear();
+                if tab.session.cursor.block != prev_block && prev_block < doc.block_count() {
+                    doc.commit_transient_edit(prev_block);
+                }
+                tab.active_word_ghost = self.services.predict_active_ghost(
+                    doc,
+                    &tab.session,
+                    self.spellcheck_enabled && self.autocomplete.is_none(),
+                );
+            });
+        }
+    }
+
+    /// Sets whole-block selection indices on the active pane (mirrors Shift-clicking grippers).
+    pub fn select_blocks_in_active_pane(&mut self, indices: &[usize]) {
+        let Some(tab_arc) = self.active_tab_model() else {
+            return;
+        };
+        if let Ok(mut tab) = tab_arc.lock() {
+            let count = tab.doc.read(DocumentBuffer::block_count);
+            tab.selected_blocks = indices.iter().copied().filter(|&i| i < count).collect();
+            tab.session.clear_selection();
+        }
+    }
+
+    /// Inserts an `Image` block without opening an OS file dialog (headless equivalent of
+    /// `InsertBlockType(..., BlockType::Image)`).
+    pub fn insert_image_block_in_active_pane(&mut self, after_block: usize, alt: &str, path: &str) {
+        let pane_id = self.workspace.focused_pane;
+        let data = BlockData::Image {
+            alt: alt.to_owned(),
+            path: path.to_owned(),
+            raw_edit: None,
+        };
+        let _ = self.edit_pane_doc_and_refresh(pane_id, |tab, doc| {
+            let prev_block = tab.session.cursor.block;
+            if prev_block < doc.block_count() {
+                doc.commit_transient_edit(prev_block);
+            }
+            let cur = tab.session.cursor;
+            let out = doc.insert_block(after_block + 1, data, cur);
+            tab.session.cursor = out.new_cursor;
+            tab.session.clear_selection();
+            tab.selected_blocks.clear();
+        });
+    }
+
+    /// Edits an `Image` or `Table` block's transient `raw_edit` buffer directly and routes
+    /// `DocumentSignal::DocumentMutated`.
+    pub fn edit_block_raw_transient(&mut self, block_idx: usize, byte_offset: usize, snippet: &str) {
+        self.apply_active_pane_edit(true, false, |buf, _| {
+            if block_idx >= buf.block_count()
+                || !matches!(
+                    buf.block(block_idx).data,
+                    BlockData::Image { .. } | BlockData::Table { .. }
+                )
+            {
+                return None;
+            }
+            let pos = buf.clamp_pos(DocPos::new(block_idx, byte_offset));
+            Some(buf.replace_range(pos..pos, snippet, pos))
+        });
+    }
+
+    /// Commits any active transient `raw_edit` on `block_idx` (mirrors blurring/leaving the block).
+    pub fn commit_active_transient_edit(&mut self, block_idx: usize) {
+        let Some(tab_arc) = self.active_tab_model() else {
+            return;
+        };
+        if let Ok(tab) = tab_arc.lock() {
+            let doc_handle = tab.doc.clone();
+            doc_handle.edit(EditOrigin::User, |doc| {
+                if block_idx < doc.block_count() {
+                    doc.commit_transient_edit(block_idx);
+                }
+            });
+        }
+    }
+
+    /// Dispatches one editor `KeyStroke` through the active pane's `KeymapDispatcher`,
+    /// `EditorSession`, word-ghost acceptance, `[@` citation trigger detection, and
+    /// `DocumentSignal` pipeline without requiring an Iced window.
+    pub fn dispatch_editor_key_stroke(&mut self, stroke: KeyStroke) {
+        let pane_id = self.workspace.focused_pane;
+        if self.autocomplete.is_some() && self.handle_headless_autocomplete_key(pane_id, stroke) {
+            return;
+        }
+        if self.autocomplete.is_none()
+            && stroke == KeyStroke::new(Key::Tab, Modifiers::NONE)
+            && self.try_accept_active_ghost_headless(pane_id)
+        {
+            return;
+        }
+        let Some(tab_arc) = self.active_tab_model() else {
+            return;
+        };
+        let summary = {
+            let Ok(mut tab) = tab_arc.lock() else {
+                return;
+            };
+            let doc_handle = tab.doc.clone();
+            let spell_on = self.spellcheck_enabled;
+            let services = Arc::clone(&self.services);
+            doc_handle.edit(EditOrigin::User, |doc| {
+                let prev_ver = doc.version();
+                let prev_cursor = tab.session.cursor;
+                let had_prefix = tab.keymap.pending_prefix();
+                let outcome = tab.keymap.dispatch(stroke);
+                let now_prefix = tab.keymap.pending_prefix();
+                let app_cmd = apply_headless_key_outcome(doc, &mut tab, &outcome);
+                let mutated = doc.version() != prev_ver;
+                let cursor_moved = tab.session.cursor != prev_cursor;
+                let trigger_evaluated = app_cmd.is_none() && (mutated || cursor_moved);
+                let trigger = trigger_evaluated
+                    .then(|| check_trigger(doc, tab.session.cursor))
+                    .flatten();
+                tab.active_word_ghost =
+                    services.predict_active_ghost(doc, &tab.session, spell_on && trigger.is_none());
+                (
+                    mutated,
+                    tab.doc_id,
+                    doc.version(),
+                    doc.total_words(),
+                    doc.non_empty_block_count(),
+                    app_cmd,
+                    had_prefix != now_prefix,
+                    now_prefix,
+                    trigger_evaluated,
+                    trigger,
+                    tab.last_caret_rect,
+                )
+            })
+        };
+        let (
+            mutated,
+            doc_id,
+            version,
+            word_count,
+            block_count,
+            app_cmd,
+            prefix_changed,
+            now_prefix,
+            trigger_evaluated,
+            trigger,
+            caret_rect,
+        ) = summary;
+        if let Some(command) = app_cmd {
+            let _ = self.update(Message::Document(DocumentSignal::AppCommand {
+                pane_id: pane_id.0,
+                command,
+            }));
+        }
+        if prefix_changed {
+            let _ = self.update(Message::Document(DocumentSignal::StatusChanged {
+                pane_id: pane_id.0,
+                prefix: now_prefix,
+                isearch_query: None,
+            }));
+        }
+        if trigger_evaluated && (trigger.is_some() || self.autocomplete.is_some()) {
+            let _ = self.update(Message::Document(DocumentSignal::CitationTriggerChanged {
+                pane_id: pane_id.0,
+                trigger,
+                caret_rect,
+            }));
+        }
+        if mutated {
+            let _ = self.update(Message::Document(DocumentSignal::DocumentMutated {
+                pane_id: pane_id.0,
+                doc_id,
+                version,
+                word_count,
+                block_count,
+            }));
+        }
+    }
+
+    fn handle_headless_autocomplete_key(&mut self, pane_id: PaneId, stroke: KeyStroke) -> bool {
+        let sig = match stroke.key {
+            Key::Tab | Key::Enter => DocumentSignal::AcceptCitationAutocomplete {
+                pane_id: pane_id.0,
+            },
+            Key::Escape => DocumentSignal::CloseAutocomplete { pane_id: pane_id.0 },
+            Key::ArrowDown => DocumentSignal::AutocompleteMove {
+                pane_id: pane_id.0,
+                delta: 1,
+            },
+            Key::ArrowUp => DocumentSignal::AutocompleteMove {
+                pane_id: pane_id.0,
+                delta: -1,
+            },
+            _ => return false,
+        };
+        let _ = self.update(Message::Document(sig));
+        true
+    }
+
+    fn try_accept_active_ghost_headless(&mut self, pane_id: PaneId) -> bool {
+        let Some(tab_arc) = self.active_tab_model() else {
+            return false;
+        };
+        let mutation = {
+            let Ok(mut tab) = tab_arc.lock() else {
+                return false;
+            };
+            accept_active_word_ghost_in_tab(&mut tab, &self.services, self.typewriter_scroll)
+        };
+        if let Some(m) = mutation {
+            let _ = self.update(Message::Document(m.into_signal(pane_id.0)));
+            return true;
+        }
+        false
+    }
+
+    /// Returns `(cursor, mark)` of the focused pane's active tab.
+    pub fn active_tab_cursor_and_mark(&self) -> Option<(DocPos, Option<DocPos>)> {
+        let tab_arc = self.active_tab_model()?;
+        let tab = tab_arc.lock().ok()?;
+        Some((tab.session.cursor, tab.session.mark))
+    }
+
+    /// Returns any pending chord prefix (`C-x` / `C-c`) on the focused pane's active tab.
+    pub fn active_tab_pending_prefix(&self) -> Option<KeyPrefix> {
+        let tab_arc = self.active_tab_model()?;
+        let tab = tab_arc.lock().ok()?;
+        tab.keymap.pending_prefix()
+    }
+
+    /// Returns the kill-ring entries (newest first) of the focused pane's active tab.
+    pub fn active_tab_kill_ring(&self) -> Vec<String> {
+        self.active_tab_model()
+            .and_then(|arc| {
+                arc.lock()
+                    .ok()
+                    .map(|t| t.session.kill_ring.entries().iter().cloned().collect())
+            })
+            .unwrap_or_default()
+    }
+
+    /// Returns the active word completion / autocorrect ghost on the focused pane's active tab.
+    pub fn active_tab_word_ghost(&self) -> Option<ActiveWordGhost> {
+        self.active_tab_model()
+            .and_then(|arc| arc.lock().ok().and_then(|t| t.active_word_ghost.clone()))
+    }
+
+    /// Returns `(scroll_y, viewport_height)` of the focused pane's active tab.
+    pub fn active_tab_scroll_and_viewport(&self) -> Option<(f64, f32)> {
+        let tab_arc = self.active_tab_model()?;
+        let tab = tab_arc.lock().ok()?;
+        Some((tab.scroll_y, tab.last_viewport_height))
+    }
+
+    /// Returns the active document's block IDs in block-index order.
+    pub fn active_doc_block_ids(&self) -> Vec<u64> {
+        self.active_document()
+            .map(|open| {
+                open.doc.read(|buf| {
+                    (0..buf.block_count())
+                        .map(|i| buf.block(i).id)
+                        .collect()
+                })
+            })
+            .unwrap_or_default()
+    }
+
+    /// Returns a copy of the active document's collapsed heading block IDs.
+    pub fn active_collapsed_headings_copy(&self) -> BTreeSet<u64> {
+        self.active_document()
+            .map(|open| (*open.collapsed_headings).clone())
+            .unwrap_or_default()
+    }
+
+    /// Returns the latest `DocumentMapSource` published for the active document.
+    pub fn active_doc_map_source(&self) -> Arc<DocumentMapSource> {
+        Arc::clone(&self.doc_map_source)
+    }
+
+    /// Returns the active pane's authoritative `DocumentMapCamera`.
+    pub fn active_doc_map_camera_snapshot(&self) -> DocumentMapCamera {
+        self.active_doc_map_camera()
+    }
+
+    /// Returns `(selected_index, hit_cite_keys)` when `[@` citation autocomplete is open.
+    pub fn active_autocomplete_snapshot(&self) -> Option<(usize, Vec<String>)> {
+        self.autocomplete.as_ref().map(|ac| {
+            let mut keys = Vec::new();
+            if let Some(ref manual) = ac.manual_link {
+                keys.push(manual.preview_cite_key.clone());
+            }
+            keys.extend(ac.hits.iter().map(|h| h.cite_key.clone()));
+            (ac.selected, keys)
+        })
+    }
+
+    /// Returns `true` when the Citation Editor modal is open.
+    pub fn is_citation_editor_open(&self) -> bool {
+        self.editing_citation.is_some()
+    }
+
+    /// Returns `true` when the Kill-Ring Picker modal is open.
+    pub fn is_kill_ring_picker_open(&self) -> bool {
+        self.kill_ring_picker.is_some()
+    }
+
+    /// Returns a copy of the personal dictionary words currently loaded in `SpellWorker`.
+    pub fn active_personal_words(&self) -> HashSet<String> {
+        (*self.services.spell_worker.personal()).clone()
+    }
+
+    /// Returns a copy of the session-ignored words currently loaded in `SpellWorker`.
+    pub fn active_session_ignored_words(&self) -> HashSet<String> {
+        (*self.services.spell_worker.session_ignore()).clone()
+    }
+
+    /// Returns a copy of the cited author surname tokens currently loaded in `SpellWorker`.
+    pub fn active_cited_authors(&self) -> HashSet<String> {
+        (*self.services.spell_worker.cited_authors()).clone()
+    }
+
+    /// Verifies `EditorSession::check_invariants` on every live `LiveTabModel` across all panes.
+    pub fn check_all_tab_session_invariants(&self) {
+        for tab_arc in self.tab_models.values() {
+            if let Ok(tab) = tab_arc.lock() {
+                let doc_handle = tab.doc.clone();
+                doc_handle.read(|buf| tab.session.check_invariants(buf));
             }
         }
     }
@@ -545,5 +931,31 @@ impl FolioApp {
             }
             out
         })
+    }
+}
+
+fn apply_headless_key_outcome(
+    doc: &mut DocumentBuffer,
+    tab: &mut crate::doc_widget::LiveTabModel,
+    outcome: &KeyOutcome,
+) -> Option<EditorCommand> {
+    match outcome {
+        KeyOutcome::InsertText(s) => {
+            insert_text_at_cursor(doc, tab, s);
+            None
+        }
+        KeyOutcome::Command(cmd) => {
+            let cur = doc.clamp_pos(tab.session.cursor);
+            if matches!(doc.block(cur.block).data, BlockData::BibliographyEntry { .. })
+                && is_buffer_mutating_command(*cmd)
+            {
+                return None;
+            }
+            match tab.session.execute(doc, *cmd) {
+                CommandEffect::AppAction(app_cmd) => Some(app_cmd),
+                CommandEffect::Handled | CommandEffect::CopiedToClipboard(_) => None,
+            }
+        }
+        KeyOutcome::PendingPrefix(_) | KeyOutcome::Unhandled => None,
     }
 }

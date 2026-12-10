@@ -467,3 +467,452 @@ fn step_search_match_persists_opened_search_drawer_to_settings_json() {
         "StepSearchMatch opening the Search drawer must persist left_drawer_tab = Search"
     );
 }
+
+#[test]
+fn shared_doc_split_pane_clamps_sibling_cursor_and_mark_on_block_deletes_and_edits() {
+    use folio_core::{DocPos, KeyStroke, KeymapMode};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let alpha = tmp.path().join("alpha.md");
+    fs::write(&alpha, "First paragraph.\n\nSecond paragraph to delete.").expect("write alpha");
+
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![alpha]);
+    let _ = app.update(Message::SetKeymap(KeymapMode::Cua));
+
+    // Place Pane 0's cursor and mark on block 1 (index 1).
+    app.set_active_cursor_and_mark(DocPos::new(1, 20), Some(DocPos::new(1, 5)));
+
+    // Split pane so Pane 0 and Pane 1 share the same DocId.
+    let p0 = app.workspace.focused_pane;
+    let _ = app.update(Message::Document(DocumentSignal::AppCommand {
+        pane_id: p0.0,
+        command: EditorCommand::SplitPaneRight,
+    }));
+    let p1 = app.workspace.focused_pane;
+    assert_ne!(p0, p1);
+
+    // 1. Shorten block 1 by replacing a selection in Pane 1 with a shorter string (word count stays equal).
+    app.set_active_cursor_and_mark(DocPos::new(1, 26), Some(DocPos::new(1, 7)));
+    app.dispatch_editor_key_stroke(KeyStroke::plain('x'));
+    app.check_all_tab_session_invariants();
+
+    // 2. Delete block 1 from Pane 1 -> doc shrinks to 1 block; Pane 0 cursor/mark must clamp into block 0.
+    let _ = app.update(Message::BlockMenuDelete(p1, 1));
+    app.check_all_tab_session_invariants();
+}
+
+#[test]
+fn search_ignores_track_non_search_edits_prune_deleted_blocks_and_clear_on_close_tab() {
+    let tmp = TempDir::new().expect("tempdir");
+    let alpha = tmp.path().join("alpha.md");
+    let beta = tmp.path().join("beta.md");
+    fs::write(&alpha, "Part one and part two.\n\nSecond paragraph.").expect("write alpha");
+    fs::write(&beta, "Beta part line.").expect("write beta");
+
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![alpha, beta]);
+    // Switch back to alpha.md (tab 0).
+    let p0 = app.workspace.focused_pane;
+    let _ = app.update(Message::SelectTab(p0, 0));
+    let alpha_doc_id = app.inspect_ui_state().active_doc_id.expect("alpha doc");
+
+    let _ = app.update(Message::OpenSearchPanel { replace: false });
+    let _ = app.update(Message::SearchQueryChanged("part".into()));
+    app.flush_background_workers_sync();
+    assert_eq!(app.search.matches.len(), 2);
+
+    // Ignore match 0 ("Part" at 0..4).
+    let _ = app.update(Message::IgnoreFocusedSearchMatch);
+    app.flush_background_workers_sync();
+    assert_eq!(app.search.matches.len(), 1);
+    assert_eq!(app.search.ignored_count_for(Some(alpha_doc_id)), 1);
+
+    // Non-search edit before the ignored match shifts "Part" from 0..4 to 7..11.
+    app.type_in_block_at(0, 0, "Prefix ");
+    app.flush_background_workers_sync();
+    assert_eq!(
+        app.search.matches.len(),
+        1,
+        "ignored match must stay ignored after a non-search edit shifts its byte range"
+    );
+    assert_eq!(app.search.ignored_count_for(Some(alpha_doc_id)), 1);
+
+    // Undo shifts "Part" back to 0..4; it must remain ignored.
+    let _ = app.update(Message::ContextUndo);
+    app.flush_background_workers_sync();
+    assert_eq!(app.search.matches.len(), 1);
+    assert_eq!(app.search.ignored_count_for(Some(alpha_doc_id)), 1);
+
+    // Deleting block 0 removes the block holding the ignored match -> no phantom ignored count.
+    let _ = app.update(Message::BlockMenuDelete(p0, 0));
+    app.flush_background_workers_sync();
+    assert_eq!(
+        app.search.ignored_count_for(Some(alpha_doc_id)),
+        0,
+        "deleting a block must prune ignored search matches belonging to that block"
+    );
+
+    // Switch to beta.md, ignore its match, then close beta.md -> stored ignores must be cleared.
+    let _ = app.update(Message::SelectTab(p0, 1));
+    let beta_doc_id = app.inspect_ui_state().active_doc_id.expect("beta doc");
+    app.flush_background_workers_sync();
+    let _ = app.update(Message::IgnoreFocusedSearchMatch);
+    app.flush_background_workers_sync();
+    assert_eq!(app.search.ignored_count_for(Some(beta_doc_id)), 1);
+
+    let _ = app.update(Message::CloseTab(p0, 1));
+    app.flush_background_workers_sync();
+    assert_eq!(
+        app.search.ignored_count_for(Some(beta_doc_id)),
+        0,
+        "closing the last tab for a document must clear its search ignores"
+    );
+}
+
+#[test]
+fn dismissed_citation_autocomplete_stays_closed_across_emacs_prefix_and_app_commands() {
+    use folio_core::{DocPos, Key, KeyStroke, KeymapMode, Modifiers};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let alpha = tmp.path().join("alpha.md");
+    fs::write(&alpha, "Body paragraph.").expect("write alpha");
+
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![alpha]);
+    let _ = app.update(Message::SetKeymap(KeymapMode::Emacs));
+    app.set_active_cursor_and_mark(DocPos::new(0, 15), None);
+
+    for ch in " [@kant".chars() {
+        let stroke = if ch == ' ' {
+            KeyStroke::new(Key::Space, Modifiers::NONE)
+        } else {
+            KeyStroke::plain(ch)
+        };
+        app.dispatch_editor_key_stroke(stroke);
+    }
+    assert!(
+        app.active_autocomplete_snapshot().is_some(),
+        "typing ' [@kant' must open citation autocomplete"
+    );
+
+    // Dismiss autocomplete with Escape.
+    app.dispatch_editor_key_stroke(KeyStroke::new(Key::Escape, Modifiers::NONE));
+    assert!(
+        app.active_autocomplete_snapshot().is_none(),
+        "Escape must close citation autocomplete"
+    );
+
+    // Starting an Emacs prefix chord (`C-x`) and completing an AppCommand (`0`, ClosePane) must
+    // NOT reopen the dismissed citation autocomplete popup.
+    app.dispatch_editor_key_stroke(KeyStroke::ctrl('x'));
+    assert!(
+        app.active_autocomplete_snapshot().is_none(),
+        "C-x prefix key must not reopen dismissed citation autocomplete"
+    );
+    app.dispatch_editor_key_stroke(KeyStroke::plain('0'));
+    assert!(
+        app.active_autocomplete_snapshot().is_none(),
+        "C-x 0 app command must not reopen dismissed citation autocomplete"
+    );
+}
+
+#[test]
+fn citation_editor_save_is_not_clobbered_by_store_writer_or_forget_url() {
+    use folio_cite::{BookmarkCitation, CitationKind, CitationStore, SourceKind};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let db_path = tmp.path().join("citations.db");
+    {
+        let mut store = CitationStore::open(&db_path).expect("open temp citation store");
+        for (id, key, title, url, author) in [
+            (
+                1,
+                "aristotle-ethics",
+                "Nicomachean Ethics",
+                "https://stanford.edu/aristotle-ethics",
+                "Aristotle",
+            ),
+            (
+                2,
+                "kant-critique",
+                "Critique of Pure Reason",
+                "https://plato.stanford.edu/kant-critique",
+                "Immanuel Kant",
+            ),
+        ] {
+            store
+                .upsert_manual_citation(&BookmarkCitation {
+                    id,
+                    cite_key: key.into(),
+                    title: title.into(),
+                    url: url.into(),
+                    folder: "Philosophy".into(),
+                    firefox_tags: Vec::new(),
+                    authors: vec![author.into()],
+                    date: Some("1781".into()),
+                    publisher: Some("Press".into()),
+                    doi: None,
+                    entry_type: CitationKind::Book,
+                    container_title: None,
+                    volume: None,
+                    issue: None,
+                    pages: None,
+                    accessed_at: "2026-12-01".into(),
+                    enriched: true,
+                    is_bookmark: true,
+                    visit_count: 1,
+                    last_visit_secs: 1_700_000_000,
+                    frecency: 100,
+                    source: SourceKind::Bookmark,
+                    used_in_docs: Vec::new(),
+                })
+                .expect("seed citation");
+        }
+    }
+
+    let alpha = tmp.path().join("alpha.md");
+    fs::write(&alpha, "Discussing [@kant-critique].").expect("write alpha");
+    let (mut app, _task) = FolioApp::boot_with_config(FolioBootConfig {
+        fonts: shared_fonts(),
+        spell_dict: shared_spell_dict(),
+        personal_dict: PersonalDictionary::default(),
+        cli_paths: vec![alpha],
+        settings_path: Some(tmp.path().join("settings.json")),
+        citations_db_path: Some(db_path),
+        enable_firefox_watcher: false,
+        load_sync_creds: false,
+    });
+    app.flush_background_workers_sync();
+
+    // Repeatedly edit kant-critique metadata while CitationWorker pushes concurrent usage batches
+    // onto folio-store-writer; the latest saved title must never be clobbered by a stale snapshot.
+    for i in 0..32 {
+        let title = format!("Revised Title {i}");
+        let _ = app.update(Message::OpenCitationEditor("kant-critique".into()));
+        let _ = app.update(Message::EditorTitleChanged(title.clone()));
+        let _ = app.update(Message::SaveCitationEditor);
+        // Trigger a fresh usage batch concurrently while the next save runs.
+        app.type_in_block_at(0, 0, "a");
+        if i == 31 {
+            // Immediately forget an unrelated URL before store_writer flushes UpdateMetadata.
+            app.forget_url_sync("https://stanford.edu/aristotle-ethics");
+        }
+    }
+    app.flush_store_writer_sync();
+    app.flush_background_workers_sync();
+
+    let snap = app.search_index.load();
+    let rec = snap
+        .get_by_key("kant-critique")
+        .expect("kant-critique must remain in library");
+    assert_eq!(
+        rec.title, "Revised Title 31",
+        "concurrent store_writer usage batch or forget_url must not clobber saved citation title"
+    );
+}
+
+#[test]
+fn deleting_only_user_block_in_cited_document_keeps_empty_block_and_undoes_cleanly() {
+    use folio_cite::{BookmarkCitation, CitationKind, CitationStore, SourceKind};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let db_path = tmp.path().join("citations.db");
+    {
+        let mut store = CitationStore::open(&db_path).expect("open temp citation store");
+        store
+            .upsert_manual_citation(&BookmarkCitation {
+                id: 1,
+                cite_key: "aristotle-ethics".into(),
+                title: "Nicomachean Ethics".into(),
+                url: "https://stanford.edu/aristotle-ethics".into(),
+                folder: "Philosophy".into(),
+                firefox_tags: Vec::new(),
+                authors: vec!["Aristotle".into()],
+                date: Some("2020".into()),
+                publisher: Some("Stanford Encyclopedia".into()),
+                doi: None,
+                entry_type: CitationKind::Book,
+                container_title: None,
+                volume: None,
+                issue: None,
+                pages: None,
+                accessed_at: "2026-12-01".into(),
+                enriched: true,
+                is_bookmark: true,
+                visit_count: 1,
+                last_visit_secs: 1_700_000_000,
+                frecency: 100,
+                source: SourceKind::Bookmark,
+                used_in_docs: Vec::new(),
+            })
+            .expect("seed citation");
+    }
+
+    let alpha = tmp.path().join("alpha.md");
+    fs::write(&alpha, "Only paragraph citing [@aristotle-ethics].").expect("write alpha");
+    let (mut app, _task) = FolioApp::boot_with_config(FolioBootConfig {
+        fonts: shared_fonts(),
+        spell_dict: shared_spell_dict(),
+        personal_dict: PersonalDictionary::default(),
+        cli_paths: vec![alpha],
+        settings_path: Some(tmp.path().join("settings.json")),
+        citations_db_path: Some(db_path),
+        enable_firefox_watcher: false,
+        load_sync_creds: false,
+    });
+    app.flush_background_workers_sync();
+    // Document now has 1 user block + Works Cited heading + 1 BibliographyEntry = 3 blocks.
+    assert_eq!(app.inspect_ui_state().active_doc_blocks.len(), 3);
+
+    // Delete the sole user block (block 0).
+    let p0 = app.workspace.focused_pane;
+    let _ = app.update(Message::BlockMenuDelete(p0, 0));
+
+    // Even before background bibliography removal finishes, block 0 must be an empty Text block
+    // rather than leaving the user with zero editable blocks above Works Cited.
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[0],
+        (BlockType::Text, String::new()),
+        "deleting the sole user block above a managed bibliography must leave an empty Text block"
+    );
+
+    // Settle background workers (bibliography disappears -> only the single empty Text block remains).
+    app.flush_background_workers_sync();
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks,
+        vec![(BlockType::Text, String::new())]
+    );
+
+    // Undo must restore the cited paragraph cleanly with zero phantom empty Text block.
+    let _ = app.update(Message::ContextUndo);
+    app.flush_background_workers_sync();
+    let restored = app.inspect_ui_state().active_doc_blocks;
+    assert_eq!(
+        restored.len(),
+        3,
+        "undoing deletion of the sole user block must not leave a phantom empty block: {restored:?}"
+    );
+    assert_eq!(
+        restored[0],
+        (
+            BlockType::Text,
+            "Only paragraph citing [@aristotle-ethics].".to_owned()
+        )
+    );
+}
+
+#[test]
+fn opening_search_panel_dismisses_active_citation_autocomplete() {
+    use folio_core::{DocPos, Key, KeyStroke, Modifiers};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let alpha = tmp.path().join("alpha.md");
+    fs::write(&alpha, "Body paragraph.").expect("write alpha");
+
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![alpha]);
+    app.set_active_cursor_and_mark(DocPos::new(0, 15), None);
+    for ch in " [@kant".chars() {
+        let stroke = if ch == ' ' {
+            KeyStroke::new(Key::Space, Modifiers::NONE)
+        } else {
+            KeyStroke::plain(ch)
+        };
+        app.dispatch_editor_key_stroke(stroke);
+    }
+    assert!(
+        app.active_autocomplete_snapshot().is_some(),
+        "typing ' [@kant' must open citation autocomplete"
+    );
+
+    let _ = app.update(Message::OpenSearchPanel { replace: true });
+    assert!(
+        app.active_autocomplete_snapshot().is_none(),
+        "OpenSearchPanel must dismiss active citation autocomplete via dismiss_pane_popups"
+    );
+}
+
+#[test]
+fn large_document_phase1_viewport_rescan_preserves_focused_search_match_index() {
+    use std::fmt::Write;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let big_path = tmp.path().join("large.md");
+    let mut md = String::new();
+    // Exceed `SYNC_SEARCH_BLOCK_THRESHOLD` (512 blocks) so `SearchWorker` runs Phase 1 viewport
+    // inline scan (`meta.scanning == true`) followed by Phase 2 off-thread full scan.
+    for i in 0..640 {
+        if i < 12 {
+            let _ = writeln!(md, "Early paragraph {i} contains TARGET once.\n");
+        } else {
+            let _ = writeln!(md, "Filler paragraph {i} with plain prose only.\n");
+        }
+    }
+    fs::write(&big_path, &md).expect("write large doc");
+
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![big_path]);
+    let _ = app.update(Message::OpenSearchPanel { replace: false });
+    let _ = app.update(Message::SearchQueryChanged("TARGET".into()));
+    app.flush_background_workers_sync();
+    assert_eq!(app.search.matches.len(), 12);
+
+    // Focus match 5 (0-based index 5), then scrub the viewport far into the filler region
+    // where Phase 1 viewport scan finds 0 matches.
+    let _ = app.update(Message::FocusSearchMatchAt(5));
+    assert_eq!(app.search.focused_idx, Some(5));
+    let _ = app.update(Message::ScrubActivePaneFromMap(0.75));
+
+    // Re-trigger search (e.g. clearing ignores): Phase 1 returns 0 viewport matches with
+    // `scanning = true`, then Phase 2 finishes with all 12 matches. Focused index must remain 5.
+    let _ = app.update(Message::ClearIgnoredSearchMatches);
+    app.flush_background_workers_sync();
+    assert_eq!(app.search.matches.len(), 12);
+    assert_eq!(
+        app.search.focused_idx,
+        Some(5),
+        "Phase 1 viewport preview must not destructively clamp focused_idx before Phase 2 completes"
+    );
+}
+
+#[test]
+fn non_session_document_edits_break_emacs_yank_pop_chain() {
+    use folio_core::{DocPos, KeyStroke, KeymapMode};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let alpha = tmp.path().join("alpha.md");
+    fs::write(&alpha, "First line\n\nSecond line").expect("write alpha");
+
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![alpha]);
+    let _ = app.update(Message::SetKeymap(KeymapMode::Emacs));
+
+    // Seed two distinct kill-ring entries: kill "Second line", break kill chain, then kill "First line".
+    app.set_active_cursor_and_mark(DocPos::new(1, 0), None);
+    app.dispatch_editor_key_stroke(KeyStroke::ctrl('k'));
+    app.dispatch_editor_key_stroke(KeyStroke::ctrl('p'));
+    app.dispatch_editor_key_stroke(KeyStroke::ctrl('a'));
+    app.dispatch_editor_key_stroke(KeyStroke::ctrl('k'));
+    // Yank "First line" into block 0 -> sets `last_yank_range = 0..10`.
+    app.dispatch_editor_key_stroke(KeyStroke::ctrl('y'));
+    assert_eq!(app.inspect_ui_state().active_doc_blocks[0].1, "First line");
+
+    // Mutate block 0 through a non-session edit (Search Replace).
+    let _ = app.update(Message::OpenSearchPanel { replace: true });
+    let _ = app.update(Message::SearchQueryChanged("First line".into()));
+    let _ = app.update(Message::SearchReplacementChanged("Replaced text".into()));
+    app.flush_background_workers_sync();
+    let _ = app.update(Message::ReplaceFocusedSearchMatch);
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[0].1,
+        "Replaced text"
+    );
+
+    // Pressing Alt+Y after an intervening non-session edit must NOT corrupt "Replaced text"
+    // by overwriting the stale byte range 0..10; it must open the kill-ring picker instead.
+    app.dispatch_editor_key_stroke(KeyStroke::alt('y'));
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[0].1,
+        "Replaced text",
+        "Alt+Y after a non-session document edit must not overwrite stale last_yank_range"
+    );
+    assert!(
+        app.is_kill_ring_picker_open(),
+        "Alt+Y after breaking the yank chain should open the kill-ring picker"
+    );
+}

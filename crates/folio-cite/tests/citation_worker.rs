@@ -503,3 +503,78 @@ fn stale_bibliography_writeback_after_citation_deletion_converges_to_empty() {
         "stale Works Cited heading must also be removed once all citations are deleted"
     );
 }
+
+#[test]
+fn switching_back_to_document_whose_authors_updated_while_inactive_pushes_cited_authors() {
+    let hub = DocumentIndexHub::new();
+    let index = Arc::new(ArcSwap::from_pointee(CitationSearchIndex::build(vec![
+        sample_citation("smith2020", "Alice Smith", "Book One"),
+        sample_citation("jones2021", "Bob Jones", "Book Two"),
+    ])));
+    let cache = Arc::new(SharedCitationCache::new());
+    let active_authors = Arc::new(std::sync::Mutex::new(HashSet::<String>::new()));
+    let authors_sink = Arc::clone(&active_authors);
+    let hub_for_cb = Arc::clone(&hub);
+
+    let worker = Arc::new(CitationWorker::spawn(
+        Arc::clone(&cache),
+        Arc::clone(&index),
+        hub.writeback_sender(),
+        CitationDocConfig {
+            style: CitationStyle::Mla,
+            placement: BibliographyPlacement::Bibliography,
+        },
+        CitationWorkerHooks {
+            on_cited_authors: Some(Arc::new(move |doc_id, set| {
+                if hub_for_cb.active_doc_id() == doc_id {
+                    *authors_sink.lock().unwrap() = (*set).clone();
+                }
+            })),
+            ..CitationWorkerHooks::default()
+        },
+    ));
+    hub.register(Arc::clone(&worker) as Arc<dyn DocIndexSubscriber>);
+
+    let doc1 = SharedDocument::new(
+        1,
+        DocumentBuffer::from_markdown("Citing [@smith2020]."),
+        Arc::clone(&hub),
+    );
+    let doc2 = SharedDocument::new(
+        2,
+        DocumentBuffer::from_markdown("Uncited document."),
+        Arc::clone(&hub),
+    );
+
+    // 1. Activate doc1 -> active authors become {"alice", "smith"}.
+    hub.activate_document(1, doc1.snapshot(), 0..1);
+    wait_idle(&worker);
+    assert!(active_authors.lock().unwrap().contains("smith"));
+
+    // 2. Switch to uncited doc2 -> active authors must clear to empty.
+    hub.activate_document(2, doc2.snapshot(), 0..1);
+    wait_idle(&worker);
+    assert!(
+        active_authors.lock().unwrap().is_empty(),
+        "switching to an uncited document must push empty cited_authors to SpellWorker"
+    );
+
+    // 3. Edit doc1 while doc2 is active to also cite jones2021.
+    doc1.edit(EditOrigin::User, |d| {
+        d.insert_text(DocPos::new(0, 0), "[@jones2021] ");
+    });
+    wait_idle(&worker);
+    assert!(
+        active_authors.lock().unwrap().is_empty(),
+        "background edit on inactive doc1 must not overwrite active doc2 authors"
+    );
+
+    // 4. Switch back to doc1 (same version CitationWorker already processed while inactive!).
+    hub.activate_document(1, doc1.snapshot(), 0..1);
+    wait_idle(&worker);
+    let current = active_authors.lock().unwrap().clone();
+    assert!(
+        current.contains("smith") && current.contains("jones"),
+        "switching back to doc1 must push its updated cited_authors (got {current:?})"
+    );
+}

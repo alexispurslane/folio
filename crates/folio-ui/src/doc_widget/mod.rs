@@ -8,6 +8,9 @@
 mod geometry;
 mod input;
 
+pub(crate) use geometry::{check_trigger, is_buffer_mutating_command};
+pub(crate) use input::{accept_active_word_ghost_in_tab, insert_text_at_cursor};
+
 use crate::render_list::{
     CitationFrameCtx, DocumentFrameParams, FocusDimmingMode, FrameRenderResources,
     SearchHighlightOverlay, SpellFrameParams, UiBlockCache, VisibleBlockRect, VisibleCitationRect,

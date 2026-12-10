@@ -17,9 +17,9 @@ pub use doc_hub::{
 };
 
 pub use document::{
-    BLOCK_TEXT_ROPE_THRESHOLD, Block, BlockData, BlockDelta, BlockText, BlockType,
-    ComposedBlockDelta, DocPos, DocumentBuffer, DocumentSnapshot, EditOutcome, FOLIO_FILE_VERSION,
-    FolioBlockRecord, FolioDocumentFile, HeightState, compose_block_deltas,
+    BLOCK_TEXT_ROPE_THRESHOLD, Block, BlockContentChange, BlockData, BlockDelta, BlockText,
+    BlockType, ComposedBlockDelta, DocPos, DocumentBuffer, DocumentSnapshot, EditOutcome,
+    FOLIO_FILE_VERSION, FolioBlockRecord, FolioDocumentFile, HeightState, compose_block_deltas,
     parse_markdown_to_blocks,
 };
 pub use emacs::{
@@ -38,10 +38,10 @@ pub use markdown::{
     reconcile_bibliography, replace_inline_citations, resolve_citation_label,
 };
 pub use search::{
-    CompiledSearchPattern, IgnoredMatch, SearchIgnoreSet, SearchMatch, SearchMatchSpan,
-    SearchQuery, SearchQueryKey, adapt_replacement_case, apply_precomputed_replacements,
-    escape_regex_literal, find_document_matches, regex_pattern_has_uppercase_literal,
-    replace_all_search_matches, replace_search_match,
+    CompiledSearchPattern, IgnoredMatch, SearchIgnoreSet, SearchIgnoreStore, SearchMatch,
+    SearchMatchSpan, SearchQuery, SearchQueryKey, adapt_replacement_case,
+    apply_precomputed_replacements, escape_regex_literal, find_document_matches,
+    regex_pattern_has_uppercase_literal, replace_all_search_matches, replace_search_match,
 };
 pub use sum_tree::{
     BlockRangeIter, BlockSumTree, BlockSummary, MeasuredHeightEntry, TreeRootPin,

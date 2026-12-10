@@ -1,5 +1,5 @@
 use folio_core::{
-    BibliographyEntrySpec, DocIndexSubscriber, DocPos, DocumentBuffer, DocumentEvent,
+    BibliographyEntrySpec, BlockData, DocIndexSubscriber, DocPos, DocumentBuffer, DocumentEvent,
     DocumentIndexHub, EditOrigin, MeasuredHeightEntry, SharedDocument, TreePatch, TreeWriteback,
     build_bibliography_writeback, extract_document_citations, extract_snapshot_citations,
 };
@@ -495,20 +495,16 @@ fn bibliography_writeback_tracks_exact_delta_on_replace_and_empty_document_fallb
 
     // 2. Removing the bibliography when the document contains ONLY bibliography blocks must
     //    insert one fresh empty Text block with a distinct non-colliding Block::id and advance next_id!
-    let mut bib_only = DocumentBuffer::from_markdown("Temp");
-    let wb_init = build_bibliography_writeback(
-        2,
-        &bib_only.snapshot(),
-        "Works Cited",
-        &[BibliographyEntrySpec {
+    let mut bib_only = DocumentBuffer::from_blocks(vec![
+        BlockData::Heading {
+            level: 2,
+            text: "Works Cited".into(),
+        },
+        BlockData::BibliographyEntry {
             cite_key: "solo".into(),
-            formatted_markdown: "Solo 2022.".into(),
-        }],
-    )
-    .unwrap();
-    let _ = bib_only.apply_tree_writeback(wb_init);
-    // Delete the body paragraph at index 0 so only heading + BibliographyEntry remain.
-    bib_only.delete_blocks(&[0], DocPos::new(0, 0));
+            text: "Solo 2022.".into(),
+        },
+    ]);
     assert_eq!(bib_only.block_count(), 2);
 
     let snap_only = bib_only.snapshot();

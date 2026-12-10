@@ -47,6 +47,7 @@ impl FolioApp {
         self.context_menu = None;
         self.block_drag = None;
         self.hovered_citation = None;
+        self.autocomplete = None;
     }
 
     /// Broadcasts one `ActiveSwitch` event on `DocumentIndexHub` so every subscribed worker
@@ -63,13 +64,6 @@ impl FolioApp {
         let vp = self
             .active_viewport_blocks()
             .unwrap_or_else(|| 0..snap.block_count().min(32));
-        let cited_authors = self
-            .services
-            .citation_cache
-            .doc_output(doc_id.0)
-            .cited_authors
-            .clone();
-        self.services.spell_worker.set_cited_authors(cited_authors);
         self.services
             .index_hub
             .activate_document(doc_id.0, snap, vp);
@@ -117,7 +111,6 @@ impl FolioApp {
     pub(super) fn on_active_document_changed(&mut self) {
         self.dismiss_pane_popups();
         self.hovered_block = None;
-        self.autocomplete = None;
         self.mark_editor_focused();
         self.sync_active_document_views();
     }
@@ -348,6 +341,7 @@ impl FolioApp {
             let doc_handle = tab.doc.clone();
             doc_handle.edit(EditOrigin::User, |doc| {
                 edit(&mut tab, doc);
+                tab.session.reset_kill_yank_chain();
             });
         }
         self.mark_document_dirty(doc_id);
@@ -603,17 +597,14 @@ impl FolioApp {
             .documents
             .get(&id)
             .map_or(0, |open| word_count.saturating_sub(open.word_count));
+        let mut total_blocks = 0usize;
         if let Some(open) = self.documents.get_mut(&id) {
             open.word_count = word_count;
             open.paragraph_count = block_count;
             open.dirty = true;
-            let total_blocks = open.doc.read(DocumentBuffer::block_count);
-            if let Some((_, hb)) = self.hovered_block
-                && hb.block_idx >= total_blocks
-            {
-                self.hovered_block = None;
-            }
+            total_blocks = open.doc.read(DocumentBuffer::block_count);
         }
+        self.clamp_tab_models_for_doc(id, total_blocks);
         self.record_typed_words(delta_words as u64);
         self.workspace.update_doc_meta(id, None, true);
         if self.active_doc_id() == Some(id) {
@@ -686,6 +677,7 @@ impl FolioApp {
             EditorCommand::ToggleFocusDimming => return self.update(Message::CycleFocusDimming),
             EditorCommand::ToggleTypewriterScroll => return self.update(Message::ToggleTypewriter),
             EditorCommand::BrowseKillRing => {
+                self.autocomplete = None;
                 self.kill_ring_picker = Some(KillRingPickerState {
                     pane_id: pid,
                     query: String::new(),
@@ -973,6 +965,7 @@ impl FolioApp {
                 if out.version != before_ver {
                     tab.session.cursor = out.new_cursor;
                     tab.session.clear_selection();
+                    tab.session.reset_kill_yank_chain();
                     tab.selected_blocks.clear();
                     tab.active_word_ghost = None;
                     mutated = true;
@@ -1191,6 +1184,7 @@ impl FolioApp {
 
     pub(super) fn mark_document_dirty(&mut self, doc_id: DocId) {
         let mut delta = 0usize;
+        let mut total_blocks = 0usize;
         if let Some(open) = self.documents.get_mut(&doc_id) {
             open.dirty = true;
             open.doc.read(|buf| {
@@ -1198,8 +1192,10 @@ impl FolioApp {
                 delta = new_words.saturating_sub(open.word_count);
                 open.word_count = new_words;
                 open.paragraph_count = buf.non_empty_block_count();
+                total_blocks = buf.block_count();
             });
         }
+        self.clamp_tab_models_for_doc(doc_id, total_blocks);
         self.record_typed_words(delta as u64);
         self.workspace.update_doc_meta(doc_id, None, true);
         if self.active_doc_id() == Some(doc_id) {

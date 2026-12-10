@@ -2,10 +2,11 @@
 //! case-preserving replacement adaptation, capture group expansion, and per-document
 //! session ignore tracking.
 
-use crate::{Block, BlockData, DocPos, DocumentBuffer, EditOutcome};
+use crate::{Block, BlockContentChange, BlockData, DocPos, DocumentBuffer, EditOutcome};
 use regex::{Regex, RegexBuilder};
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::{Arc, Mutex};
 
 /// Escapes all regex metacharacters in `literal` so it matches as plain text inside regex mode.
 pub fn escape_regex_literal(literal: &str) -> String {
@@ -289,6 +290,33 @@ impl SearchIgnoreSet {
         self.by_query.clear();
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.by_query.is_empty()
+    }
+
+    /// Drops every ignored match anchored to `block_id` after that block is removed or replaced.
+    pub fn remove_block(&mut self, block_id: u64) {
+        for entries in self.by_query.values_mut() {
+            entries.retain(|entry| entry.block_id != block_id);
+        }
+        self.by_query.retain(|_, v| !v.is_empty());
+    }
+
+    /// Applies ordered `DocumentBuffer` text-edit and block-removal changes to all stored ignores.
+    pub fn apply_content_changes(&mut self, changes: &[BlockContentChange]) {
+        for change in changes {
+            match *change {
+                BlockContentChange::TextEdit {
+                    block_id,
+                    byte_start,
+                    byte_end,
+                    inserted_len,
+                } => self.adjust_for_block_edit(block_id, byte_start..byte_end, inserted_len),
+                BlockContentChange::BlockRemoved { block_id } => self.remove_block(block_id),
+            }
+        }
+    }
+
     /// Shifts ignored match byte ranges after an edit inside `block_id`, dropping entries whose
     /// span overlapped the edited region.
     pub fn adjust_for_block_edit(
@@ -316,6 +344,100 @@ impl SearchIgnoreSet {
             });
         }
         self.by_query.retain(|_, v| !v.is_empty());
+    }
+}
+
+/// Thread-safe single-owner store of per-document `SearchIgnoreSet`s shared between the UI and
+/// `SearchWorker`, automatically shifted and pruned on every `DocumentEvent` content change.
+#[derive(Debug, Default)]
+pub struct SearchIgnoreStore {
+    by_doc: Mutex<HashMap<u64, Arc<SearchIgnoreSet>>>,
+}
+
+impl SearchIgnoreStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records one ignored match instance for `(doc_id, key)`.
+    pub fn ignore_match(&self, doc_id: u64, key: SearchQueryKey, matched: &SearchMatch) {
+        if let Ok(mut map) = self.by_doc.lock() {
+            let arc = map
+                .entry(doc_id)
+                .or_insert_with(|| Arc::new(SearchIgnoreSet::default()));
+            Arc::make_mut(arc).ignore(
+                key,
+                matched.block_id,
+                matched.raw_range.clone(),
+                matched.matched_text.clone(),
+            );
+        }
+    }
+
+    /// Clears all ignored matches for `(doc_id, key)`.
+    pub fn clear_for(&self, doc_id: u64, key: &SearchQueryKey) {
+        if let Ok(mut map) = self.by_doc.lock()
+            && let Some(arc) = map.get_mut(&doc_id)
+        {
+            let set = Arc::make_mut(arc);
+            set.clear_for(key);
+            if set.is_empty() {
+                map.remove(&doc_id);
+            }
+        }
+    }
+
+    /// Replaces the stored ignore set for `doc_id`.
+    pub fn set_doc_ignores(&self, doc_id: u64, ignores: Arc<SearchIgnoreSet>) {
+        if let Ok(mut map) = self.by_doc.lock() {
+            if ignores.is_empty() {
+                map.remove(&doc_id);
+            } else {
+                map.insert(doc_id, ignores);
+            }
+        }
+    }
+
+    /// Removes all stored ignores for a closed document.
+    pub fn remove_doc(&self, doc_id: u64) {
+        if let Ok(mut map) = self.by_doc.lock() {
+            map.remove(&doc_id);
+        }
+    }
+
+    /// Applies ordered `DocumentBuffer` content changes to `doc_id`'s ignore set, dropping dead
+    /// block entries and shifting surviving spans after intra-block edits.
+    pub fn apply_content_changes(&self, doc_id: u64, changes: &[BlockContentChange]) {
+        if changes.is_empty() {
+            return;
+        }
+        if let Ok(mut map) = self.by_doc.lock()
+            && let Some(arc) = map.get_mut(&doc_id)
+        {
+            let set = Arc::make_mut(arc);
+            set.apply_content_changes(changes);
+            if set.is_empty() {
+                map.remove(&doc_id);
+            }
+        }
+    }
+
+    /// Returns the number of ignored matches stored for `(doc_id, key)`.
+    pub fn count_for(&self, doc_id: u64, key: &SearchQueryKey) -> usize {
+        self.by_doc
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&doc_id).map(|set| set.count_for(key)))
+            .unwrap_or(0)
+    }
+
+    /// Returns an immutable `Arc<SearchIgnoreSet>` snapshot for `doc_id`.
+    pub fn snapshot_for(&self, doc_id: u64) -> Arc<SearchIgnoreSet> {
+        self.by_doc
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&doc_id).cloned())
+            .unwrap_or_else(|| Arc::new(SearchIgnoreSet::default()))
     }
 }
 

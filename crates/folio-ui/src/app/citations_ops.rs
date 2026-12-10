@@ -164,6 +164,7 @@ pub(super) enum StoreWriteOp {
         domain: String,
         png_bytes: Vec<u8>,
     },
+    Flush(Sender<()>),
 }
 
 pub(super) fn spawn_store_writer(
@@ -180,6 +181,7 @@ pub(super) fn spawn_store_writer(
                 let mut usage_batches: HashMap<String, Vec<String>> = HashMap::new();
                 let mut meta_updates: Vec<(String, Box<MetadataUpdate>)> = Vec::new();
                 let mut favicons: Vec<(String, Vec<u8>)> = Vec::new();
+                let mut flush_waiters: Vec<Sender<()>> = Vec::new();
 
                 let mut enqueue = |op: StoreWriteOp| match op {
                     StoreWriteOp::AddWords(d) => words_batch = words_batch.saturating_add(d),
@@ -193,6 +195,7 @@ pub(super) fn spawn_store_writer(
                     StoreWriteOp::UpsertFavicon { domain, png_bytes } => {
                         favicons.push((domain, png_bytes));
                     }
+                    StoreWriteOp::Flush(done) => flush_waiters.push(done),
                 };
                 enqueue(first);
                 while let Ok(more) = rx.try_recv() {
@@ -218,16 +221,30 @@ pub(super) fn spawn_store_writer(
                 }
 
                 if !usage_batches.is_empty() {
-                    let mut snap = (**search_index.load()).clone();
-                    for (doc_tag, keys) in usage_batches {
-                        let key_set: HashSet<String> = keys.into_iter().collect();
-                        snap = snap.with_updated_doc_usages(&doc_tag, &key_set);
-                    }
-                    search_index.store(Arc::new(snap));
+                    let batches: Vec<(String, HashSet<String>)> = usage_batches
+                        .into_iter()
+                        .map(|(doc_tag, keys)| (doc_tag, keys.into_iter().collect()))
+                        .collect();
+                    search_index.rcu(|current| apply_doc_usage_batches(current, &batches));
+                }
+
+                for waiter in flush_waiters {
+                    let _ = waiter.send(());
                 }
             }
         });
     tx
+}
+
+fn apply_doc_usage_batches(
+    current: &CitationSearchIndex,
+    batches: &[(String, HashSet<String>)],
+) -> CitationSearchIndex {
+    let mut snap = current.clone();
+    for (doc_tag, key_set) in batches {
+        snap = snap.with_updated_doc_usages(doc_tag, key_set);
+    }
+    snap
 }
 
 fn collect_autocomplete_hits(
@@ -312,8 +329,8 @@ impl FolioApp {
                 added_domain = Some(manual.link.domain.clone());
                 force_enrich = true;
 
-                let updated_idx = snap.with_added_entry(record.clone());
-                self.search_index.store(Arc::new(updated_idx));
+                self.search_index
+                    .rcu(|current| current.with_added_entry(record.clone()));
                 let _ = self
                     .store_writer
                     .send(StoreWriteOp::InsertManualCitation(Box::new(record)));
@@ -609,7 +626,13 @@ impl FolioApp {
                 if let Some(mark) = tab.session.mark {
                     tab.session.mark = Some(buf.clamp_pos(mark));
                 }
+                if let Some(ref mut isearch) = tab.session.isearch {
+                    isearch.origin_cursor = buf.clamp_pos(isearch.origin_cursor);
+                }
                 tab.selected_blocks.retain(|&idx| idx < buf.block_count());
+                if tab.hovered_block.is_some_and(|i| i >= buf.block_count()) {
+                    tab.hovered_block = None;
+                }
             });
         }
         if let Some((_, hb)) = self.hovered_block

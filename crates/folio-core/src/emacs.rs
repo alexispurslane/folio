@@ -650,7 +650,9 @@ pub struct EditorSession {
     pub kill_ring: KillRing,
     pub isearch: Option<ISearchState>,
     last_was_kill: bool,
-    last_yank_range: Option<Range<DocPos>>,
+    /// Most recent yanked range together with its exact yanked text so `YankPop` never overwrites
+    /// text modified by an intervening non-session edit or sibling split pane.
+    last_yank_range: Option<(Range<DocPos>, String)>,
     preferred_column: Option<usize>,
 }
 
@@ -688,6 +690,14 @@ impl EditorSession {
     pub fn clear_selection(&mut self) {
         self.mark = None;
         self.mark_from_shift = false;
+    }
+
+    /// Terminates any active Emacs kill-append or `YankPop` chain after a mouse click or
+    /// non-session document mutation.
+    pub fn reset_kill_yank_chain(&mut self) {
+        self.last_was_kill = false;
+        self.last_yank_range = None;
+        self.preferred_column = None;
     }
 
     /// Sets a transient shift/mouse selection anchor if one is not already active.
@@ -1055,20 +1065,28 @@ impl EditorSession {
             let out = doc.replace_range(range, &text, self.cursor);
             self.cursor = out.new_cursor;
             self.clear_selection();
-            self.last_yank_range = Some(start..out.new_cursor);
+            self.last_yank_range = Some((start..out.new_cursor, text));
         }
         CommandEffect::Handled
     }
 
     fn execute_yank_pop(&mut self, doc: &mut DocumentBuffer) -> CommandEffect {
-        let Some(prev_range) = self.last_yank_range.clone() else {
+        let Some((prev_range, prev_text)) = self.last_yank_range.clone() else {
             return CommandEffect::AppAction(EditorCommand::BrowseKillRing);
         };
+        let range_intact = self.cursor == prev_range.end
+            && doc.clamp_pos(prev_range.start) == prev_range.start
+            && doc.clamp_pos(prev_range.end) == prev_range.end
+            && doc.extract_range_text(prev_range.clone()) == prev_text;
+        if !range_intact {
+            self.last_yank_range = None;
+            return CommandEffect::AppAction(EditorCommand::BrowseKillRing);
+        }
         if let Some(text) = self.kill_ring.rotate_pop().map(str::to_owned) {
             let start = prev_range.start;
             let out = doc.replace_range(prev_range, &text, self.cursor);
             self.cursor = out.new_cursor;
-            self.last_yank_range = Some(start..out.new_cursor);
+            self.last_yank_range = Some((start..out.new_cursor, text));
         }
         CommandEffect::Handled
     }
@@ -1084,7 +1102,7 @@ impl EditorSession {
             let out = doc.replace_range(range, &text, self.cursor);
             self.cursor = out.new_cursor;
             self.clear_selection();
-            self.last_yank_range = Some(start..out.new_cursor);
+            self.last_yank_range = Some((start..out.new_cursor, text));
         }
     }
 

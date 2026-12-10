@@ -25,15 +25,15 @@ pub(super) struct UpdateContext<'a, 'b, Message> {
     pub(super) shell: &'a mut Shell<'b, Message>,
 }
 
-struct DocumentMutationInfo {
-    doc_id: u64,
-    version: u64,
-    word_count: usize,
-    block_count: usize,
+pub(crate) struct DocumentMutationInfo {
+    pub(crate) doc_id: u64,
+    pub(crate) version: u64,
+    pub(crate) word_count: usize,
+    pub(crate) block_count: usize,
 }
 
 impl DocumentMutationInfo {
-    fn from_edit(tab: &LiveTabModel, doc: &DocumentBuffer) -> Self {
+    pub(crate) fn from_edit(tab: &LiveTabModel, doc: &DocumentBuffer) -> Self {
         Self {
             doc_id: tab.doc_id,
             version: doc.version(),
@@ -42,7 +42,7 @@ impl DocumentMutationInfo {
         }
     }
 
-    fn into_signal(self, pane_id: u64) -> DocumentSignal {
+    pub(crate) fn into_signal(self, pane_id: u64) -> DocumentSignal {
         DocumentSignal::DocumentMutated {
             pane_id,
             doc_id: self.doc_id,
@@ -53,6 +53,41 @@ impl DocumentMutationInfo {
     }
 }
 
+pub(crate) fn accept_active_word_ghost_in_tab(
+    tab: &mut LiveTabModel,
+    services: &super::SharedRenderServices,
+    typewriter_scroll: bool,
+) -> Option<DocumentMutationInfo> {
+    let ghost = tab.active_word_ghost.clone()?;
+    if tab.session.selection().is_some()
+        || tab.session.cursor != DocPos::new(ghost.block, ghost.word_raw_range.end)
+    {
+        return None;
+    }
+    let doc_handle = tab.doc.clone();
+    doc_handle.edit(EditOrigin::User, |doc| {
+        if ghost.block >= doc.block_count()
+            || doc.block_text(ghost.block).get(ghost.word_raw_range.clone())
+                != Some(ghost.typed.as_str())
+        {
+            tab.active_word_ghost = None;
+            return None;
+        }
+        let range = DocPos::new(ghost.block, ghost.word_raw_range.start)
+            ..DocPos::new(ghost.block, ghost.word_raw_range.end);
+        let out = doc.replace_range(range, &ghost.replacement, tab.session.cursor);
+        tab.session.cursor = out.new_cursor;
+        tab.session.clear_selection();
+        tab.active_word_ghost = None;
+        if !typewriter_scroll {
+            tab.scroll_caret_into_view(doc);
+        }
+        let vis = tab.visible_block_range(doc);
+        services.index_hub.set_active_viewport(vis);
+        Some(DocumentMutationInfo::from_edit(tab, doc))
+    })
+}
+
 struct KeyStrokeMutationSummary {
     mutation: Option<DocumentMutationInfo>,
     cleared_block_sel: bool,
@@ -61,7 +96,7 @@ struct KeyStrokeMutationSummary {
     now_prefix: Option<KeyPrefix>,
     had_isearch: bool,
     isearch_q: Option<String>,
-    trigger: Option<CitationTrigger>,
+    trigger_update: Option<Option<CitationTrigger>>,
     caret_rect: Rect,
 }
 
@@ -504,6 +539,7 @@ impl<Message> DocumentWidget<Message> {
             tab.selected_blocks.clear();
 
             let prev_block = tab.session.cursor.block;
+            tab.session.reset_kill_yank_chain();
             let pos = self.hit_test_pos(
                 doc,
                 &tab,
@@ -655,42 +691,15 @@ impl<Message> DocumentWidget<Message> {
         let Ok(mut tab) = self.tab.lock() else {
             return false;
         };
-        let Some(ghost) = tab.active_word_ghost.clone() else {
+        let Some(mutation) = accept_active_word_ghost_in_tab(
+            &mut tab,
+            &self.services,
+            self.flags.is_typewriter_scroll(),
+        ) else {
             return false;
         };
-        if tab.session.selection().is_some()
-            || tab.session.cursor != DocPos::new(ghost.block, ghost.word_raw_range.end)
-        {
-            return false;
-        }
-        let doc_handle = tab.doc.clone();
-        let mutation = doc_handle.edit(EditOrigin::User, |doc| {
-            if ghost.block >= doc.block_count() {
-                return None;
-            }
-            let current_text = doc.block_text(ghost.block);
-            if current_text.get(ghost.word_raw_range.clone()) != Some(ghost.typed.as_str()) {
-                tab.active_word_ghost = None;
-                return None;
-            }
-            let range = DocPos::new(ghost.block, ghost.word_raw_range.start)
-                ..DocPos::new(ghost.block, ghost.word_raw_range.end);
-            let out = doc.replace_range(range, &ghost.replacement, tab.session.cursor);
-            tab.session.cursor = out.new_cursor;
-            tab.session.clear_selection();
-            tab.active_word_ghost = None;
-            if !self.flags.is_typewriter_scroll() {
-                tab.scroll_caret_into_view(doc);
-            }
-            let vis = tab.visible_block_range(doc);
-            self.services.index_hub.set_active_viewport(vis);
-            Some(DocumentMutationInfo::from_edit(&tab, doc))
-        });
         drop(tab);
 
-        let Some(mutation) = mutation else {
-            return false;
-        };
         shell.request_redraw();
         shell.publish((self.on_signal)(mutation.into_signal(self.pane_id)));
         true
@@ -759,6 +768,8 @@ impl<Message> DocumentWidget<Message> {
             let prev_version = doc.version();
             let prev_words = doc.total_words();
             let prev_blocks = doc.non_empty_block_count();
+            let prev_cursor = tab.session.cursor;
+            let had_selection = tab.session.mark.is_some();
             let had_prefix = tab.keymap.pending_prefix();
             let outcome = tab.keymap.dispatch(stroke);
             let now_prefix = tab.keymap.pending_prefix();
@@ -803,14 +814,23 @@ impl<Message> DocumentWidget<Message> {
                 self.services.index_hub.set_active_viewport(vis);
             }
             let mutation = DocumentMutationInfo::from_edit(&tab, doc);
-            let trigger = check_trigger(doc, tab.session.cursor);
+            let cursor_moved = tab.session.cursor != prev_cursor;
+            let trigger_evaluated = app_cmd.is_none() && (mutated || cursor_moved);
+            let trigger = trigger_evaluated
+                .then(|| check_trigger(doc, tab.session.cursor))
+                .flatten();
+            let trigger_update = (trigger_evaluated
+                && (trigger.is_some() || self.flags.is_autocomplete_open()))
+            .then_some(trigger);
             tab.active_word_ghost = self.services.predict_active_ghost(
                 doc,
                 &tab.session,
-                self.flags.is_spellcheck_enabled() && trigger.is_none(),
+                self.flags.is_spellcheck_enabled()
+                    && trigger_update.as_ref().and_then(Option::as_ref).is_none(),
             );
             let publish_mutation = mutated
                 && (matches!(outcome, KeyOutcome::Command(_))
+                    || had_selection
                     || mutation.word_count != prev_words
                     || mutation.block_count != prev_blocks
                     || prev_version <= 1
@@ -823,7 +843,7 @@ impl<Message> DocumentWidget<Message> {
                 now_prefix,
                 had_isearch,
                 isearch_q: tab.session.isearch.as_ref().map(|s| s.query.clone()),
-                trigger,
+                trigger_update,
                 caret_rect: tab.last_caret_rect,
             })
         });
@@ -1020,10 +1040,10 @@ impl<Message> DocumentWidget<Message> {
                 isearch_query: summary.isearch_q,
             }));
         }
-        if summary.trigger.is_some() || self.flags.is_autocomplete_open() {
+        if let Some(trigger) = summary.trigger_update {
             shell.publish((self.on_signal)(DocumentSignal::CitationTriggerChanged {
                 pane_id: self.pane_id,
-                trigger: summary.trigger,
+                trigger,
                 caret_rect: summary.caret_rect,
             }));
         }
@@ -1221,7 +1241,7 @@ fn handle_block_selection_outcome(
     }
 }
 
-fn insert_text_at_cursor(doc: &mut DocumentBuffer, tab: &mut LiveTabModel, s: &str) {
+pub(crate) fn insert_text_at_cursor(doc: &mut DocumentBuffer, tab: &mut LiveTabModel, s: &str) {
     let cur = doc.clamp_pos(tab.session.cursor);
     if matches!(
         doc.block(cur.block).data,

@@ -16,7 +16,7 @@ use arc_swap::ArcSwap;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use folio_core::{
     BlockEvalCache, CitationOccurrence, ComposedBlockDelta, DocIndexSubscriber, DocPos,
-    DocumentEvent, DocumentSnapshot, SharedDocument, TreeWriteback,
+    DocumentEvent, DocumentSnapshot, EditOrigin, SharedDocument, TreeWriteback,
     bibliography_matches_snapshot, build_bibliography_writeback, extract_block_citations,
     extract_snapshot_citations,
 };
@@ -282,6 +282,7 @@ impl CitationWorker {
                     hooks,
                     default_config,
                     docs: HashMap::new(),
+                    last_notified_active_doc: None,
                     completed_seq: completed_bg,
                 };
                 state.run(&cmd_rx);
@@ -402,6 +403,9 @@ struct CitationWorkerLoop {
     hooks: CitationWorkerHooks,
     default_config: CitationDocConfig,
     docs: HashMap<u64, TrackedCitationDoc>,
+    /// Last active document pushed through `on_cited_authors`, so switching tabs or resuming an
+    /// inactive document whose citations changed always syncs `SpellWorker` from one single writer.
+    last_notified_active_doc: Option<u64>,
     completed_seq: Arc<AtomicU64>,
 }
 
@@ -424,7 +428,7 @@ impl CitationWorkerLoop {
                     if tracked.config != config {
                         tracked.config = config;
                         let snap = tracked.snapshot.clone();
-                        self.reformat_tracked(doc_id, &snap, true);
+                        self.reformat_tracked(doc_id, &snap, true, false);
                     }
                 } else {
                     self.docs.insert(
@@ -453,24 +457,47 @@ impl CitationWorkerLoop {
                     .map(|(&id, d)| (id, d.snapshot.clone()))
                     .collect();
                 for (doc_id, snap) in ids {
-                    self.reformat_tracked(doc_id, &snap, true);
+                    self.reformat_tracked(doc_id, &snap, true, false);
                 }
             }
             CitationCmd::CloseDoc(doc_id) => {
                 self.docs.remove(&doc_id);
                 self.cache.remove_doc(doc_id);
+                if self.last_notified_active_doc == Some(doc_id) {
+                    self.last_notified_active_doc = None;
+                }
             }
+        }
+    }
+
+    fn should_emit_active_authors(&self, event: &DocumentEvent) -> bool {
+        event.is_active
+            && (event.origin == EditOrigin::ActiveSwitch
+                || self.last_notified_active_doc != Some(event.doc_id))
+    }
+
+    fn emit_cited_authors(&mut self, doc_id: u64, authors: Arc<HashSet<String>>, mark_active: bool) {
+        if let Some(ref cb) = self.hooks.on_cited_authors {
+            cb(doc_id, authors);
+        }
+        if mark_active {
+            self.last_notified_active_doc = Some(doc_id);
         }
     }
 
     fn process_doc_event(&mut self, event: DocumentEvent) {
         let doc_id = event.doc_id;
+        let emit_active_authors = self.should_emit_active_authors(&event);
         let snap = event.snapshot;
         let default_cfg = self.default_config;
 
         let (new_occs, prev_had_state) = match self.docs.get(&doc_id) {
             Some(prev) if prev.buffer_id == snap.buffer_id() => {
                 if prev.doc_version == snap.version {
+                    if emit_active_authors {
+                        let authors = Arc::clone(&prev.cited_authors);
+                        self.emit_cited_authors(doc_id, authors, true);
+                    }
                     return;
                 }
                 match snap.composed_delta_since(prev.doc_version) {
@@ -506,6 +533,7 @@ impl CitationWorkerLoop {
         });
 
         if prev_had_state && items_same && bib_matches {
+            let mut authors_to_emit = None;
             if let Some(tracked) = self.docs.get_mut(&doc_id) {
                 tracked.doc_version = snap.version;
                 tracked.snapshot = snap;
@@ -519,6 +547,12 @@ impl CitationWorkerLoop {
                     cited_authors: Arc::clone(&tracked.cited_authors),
                 });
                 self.cache.publish_doc(doc_id, out, false);
+                if emit_active_authors {
+                    authors_to_emit = Some(Arc::clone(&tracked.cited_authors));
+                }
+            }
+            if let Some(authors) = authors_to_emit {
+                self.emit_cited_authors(doc_id, authors, true);
             }
             return;
         }
@@ -548,7 +582,7 @@ impl CitationWorkerLoop {
                     .unwrap_or_else(|| Arc::new(HashSet::new())),
             },
         );
-        self.reformat_tracked(doc_id, &snap, false);
+        self.reformat_tracked(doc_id, &snap, false, emit_active_authors);
     }
 
     fn full_scan_snapshot(&self, snap: &DocumentSnapshot) -> Vec<CitationOccurrence> {
@@ -561,7 +595,13 @@ impl CitationWorkerLoop {
         occs
     }
 
-    fn reformat_tracked(&mut self, doc_id: u64, snap: &DocumentSnapshot, force_emit: bool) {
+    fn reformat_tracked(
+        &mut self,
+        doc_id: u64,
+        snap: &DocumentSnapshot,
+        force_emit: bool,
+        emit_active_authors: bool,
+    ) {
         let Some(tracked) = self.docs.get_mut(&doc_id) else {
             return;
         };
@@ -615,8 +655,8 @@ impl CitationWorkerLoop {
                 .collect();
             cb(doc_id, keys);
         }
-        if authors_changed && let Some(ref cb) = self.hooks.on_cited_authors {
-            cb(doc_id, cited_authors);
+        if authors_changed || emit_active_authors {
+            self.emit_cited_authors(doc_id, cited_authors, emit_active_authors);
         }
         if labels_changed && let Some(ref cb) = self.hooks.on_labels_changed {
             cb(doc_id, self.cache.labels_epoch());

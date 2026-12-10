@@ -21,7 +21,7 @@ use iced::clipboard;
 use iced::widget::image;
 use std::sync::{Arc, Mutex};
 
-fn forget_url_blocking(
+pub(super) fn forget_url_blocking(
     store: &Arc<Mutex<CitationStore>>,
     index: &Arc<ArcSwap<CitationSearchIndex>>,
     url: &str,
@@ -30,12 +30,11 @@ fn forget_url_blocking(
         return;
     };
     let _ = guard.forget_url(url);
-    if let Ok(all) = guard.list_all_with_usage() {
-        index.store(Arc::new(CitationSearchIndex::build(all)));
-    }
+    drop(guard);
+    index.rcu(|current| current.with_removed_url(url));
 }
 
-fn forget_domain_blocking(
+pub(super) fn forget_domain_blocking(
     store: &Arc<Mutex<CitationStore>>,
     index: &Arc<ArcSwap<CitationSearchIndex>>,
     dom: String,
@@ -44,9 +43,8 @@ fn forget_domain_blocking(
         return (0, dom);
     };
     let n = guard.forget_domain(&dom).unwrap_or(0);
-    if let Ok(all) = guard.list_all_with_usage() {
-        index.store(Arc::new(CitationSearchIndex::build(all)));
-    }
+    drop(guard);
+    index.rcu(|current| current.with_removed_domain(&dom));
     (n, dom)
 }
 
@@ -840,10 +838,11 @@ impl FolioApp {
                 {
                     apply_patch_to_citation_editor(ed, &patch);
                 }
-                if let Some(updated) = self.search_index.load().with_patched_key(&cite_key, &patch)
-                {
-                    self.search_index.store(Arc::new(updated));
-                }
+                self.search_index.rcu(|current| {
+                    current
+                        .with_patched_key(&cite_key, &patch)
+                        .map_or_else(|| Arc::clone(current), Arc::new)
+                });
                 let _ = self.store_writer.send(StoreWriteOp::UpdateMetadata {
                     cite_key: cite_key.clone(),
                     patch: Box::new(patch),
@@ -913,13 +912,11 @@ impl FolioApp {
             accessed_at: (!ed.accessed_at.trim().is_empty()).then_some(ed.accessed_at),
             enriched: Some(true),
         };
-        if let Some(updated) = self
-            .search_index
-            .load()
-            .with_patched_key(&ed.cite_key, &patch)
-        {
-            self.search_index.store(Arc::new(updated));
-        }
+        self.search_index.rcu(|current| {
+            current
+                .with_patched_key(&ed.cite_key, &patch)
+                .map_or_else(|| Arc::clone(current), Arc::new)
+        });
         let _ = self.store_writer.send(StoreWriteOp::UpdateMetadata {
             cite_key: ed.cite_key.clone(),
             patch: Box::new(patch),
@@ -984,7 +981,7 @@ impl FolioApp {
             Message::AddWordToDictionary(word) => {
                 self.context_menu = None;
                 if self.personal_dict.add_word(&word) {
-                    let _ = self.personal_dict.save_default();
+                    let _ = self.personal_dict.save();
                     self.services
                         .spell_worker
                         .set_personal(Arc::new(self.personal_dict.words().clone()));
@@ -1042,6 +1039,7 @@ impl FolioApp {
                     let out = doc.replace_range(r, replacement, tab.session.cursor);
                     tab.session.cursor = out.new_cursor;
                     tab.session.clear_selection();
+                    tab.session.reset_kill_yank_chain();
                     tab.active_word_ghost = None;
                     mutated_doc = Some(DocId(tab.doc_id));
                 }
@@ -1163,6 +1161,7 @@ impl FolioApp {
             }
             if fixed > 0 {
                 tab.session.clear_selection();
+                tab.session.reset_kill_yank_chain();
                 tab.active_word_ghost = None;
                 return (fixed, Some(DocId(tab.doc_id)));
             }

@@ -17,7 +17,7 @@
 //!   and never broadcast; `DerivedBibliography` writebacks broadcast so spelling, search, and
 //!   heights cover the bibliography while `CitationWorker` ignores `BibliographyEntry` blocks.
 
-use crate::document::{ComposedBlockDelta, DocumentBuffer, DocumentSnapshot};
+use crate::document::{BlockContentChange, ComposedBlockDelta, DocumentBuffer, DocumentSnapshot};
 use crate::markdown::BibliographyEntrySpec;
 use crate::sum_tree::{BlockSumTree, MeasuredHeightEntry, TreeRootPin};
 use arc_swap::ArcSwapOption;
@@ -48,6 +48,7 @@ pub struct DocumentEvent {
     pub viewport_blocks: Range<usize>,
     pub origin: EditOrigin,
     pub is_active: bool,
+    pub content_changes: Arc<[BlockContentChange]>,
 }
 
 /// Compact semantic patch fallback rebased when a document changed while a worker computed.
@@ -227,12 +228,24 @@ impl DocumentIndexHub {
             viewport_blocks,
             origin: EditOrigin::ActiveSwitch,
             is_active: true,
+            content_changes: Arc::from([]),
         };
         self.broadcast(&event);
     }
 
     /// Publishes one document change event to every registered subscriber.
     pub fn publish(&self, doc_id: u64, snapshot: DocumentSnapshot, origin: EditOrigin) {
+        self.publish_with_changes(doc_id, snapshot, origin, Arc::from([]));
+    }
+
+    /// Publishes one document change event along with its ordered intra-block content changes.
+    pub fn publish_with_changes(
+        &self,
+        doc_id: u64,
+        snapshot: DocumentSnapshot,
+        origin: EditOrigin,
+        content_changes: Arc<[BlockContentChange]>,
+    ) {
         if origin == EditOrigin::DerivedLayout {
             return;
         }
@@ -250,6 +263,7 @@ impl DocumentIndexHub {
             viewport_blocks,
             origin,
             is_active,
+            content_changes,
         };
         self.broadcast(&event);
     }
@@ -314,16 +328,18 @@ impl SharedDocument {
     /// Executes a mutation on the underlying `DocumentBuffer`, releases the mutex, and
     /// automatically broadcasts ONE `DocumentEvent` if `version` increased.
     pub fn edit<R>(&self, origin: EditOrigin, f: impl FnOnce(&mut DocumentBuffer) -> R) -> R {
-        let (result, maybe_snap) = {
+        let (result, maybe_event) = {
             let mut doc = self.inner.lock().expect("shared document lock");
             let before = doc.version();
             let result = f(&mut doc);
+            let changes = doc.take_pending_content_changes();
             let snap = (doc.version() != before && origin != EditOrigin::DerivedLayout)
-                .then(|| doc.snapshot());
+                .then(|| (doc.snapshot(), Arc::<[BlockContentChange]>::from(changes)));
             (result, snap)
         };
-        if let Some(snap) = maybe_snap {
-            self.hub.publish(self.doc_id, snap, origin);
+        if let Some((snap, changes)) = maybe_event {
+            self.hub
+                .publish_with_changes(self.doc_id, snap, origin, changes);
         }
         result
     }
@@ -342,20 +358,25 @@ impl SharedDocument {
         before: impl FnOnce(&DocumentBuffer) -> A,
         after: impl FnOnce(&DocumentBuffer, A),
     ) -> WritebackOutcome {
-        let (outcome, maybe_snap) = {
+        let (outcome, maybe_event) = {
             let mut doc = self.inner.lock().expect("shared document lock");
             let token = before(&doc);
             let outcome = doc.apply_tree_writeback(wb);
             if outcome.changed {
                 after(&doc, token);
             }
+            let changes = doc.take_pending_content_changes();
             let snap = (outcome.changed && outcome.origin == EditOrigin::DerivedBibliography)
-                .then(|| doc.snapshot());
+                .then(|| (doc.snapshot(), Arc::<[BlockContentChange]>::from(changes)));
             (outcome, snap)
         };
-        if let Some(snap) = maybe_snap {
-            self.hub
-                .publish(self.doc_id, snap, EditOrigin::DerivedBibliography);
+        if let Some((snap, changes)) = maybe_event {
+            self.hub.publish_with_changes(
+                self.doc_id,
+                snap,
+                EditOrigin::DerivedBibliography,
+                changes,
+            );
         }
         outcome
     }

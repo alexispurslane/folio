@@ -260,7 +260,7 @@ pub(super) fn selected_blocks_to_markdown(doc: &DocumentBuffer, indices: &[usize
     parts.join("\n\n")
 }
 
-pub(super) fn check_trigger(doc: &DocumentBuffer, cursor: DocPos) -> Option<CitationTrigger> {
+pub(crate) fn check_trigger(doc: &DocumentBuffer, cursor: DocPos) -> Option<CitationTrigger> {
     let pos = doc.clamp_pos(cursor);
     if !doc.block(pos.block).data.supports_inline_markdown() {
         return None;
@@ -271,7 +271,7 @@ pub(super) fn check_trigger(doc: &DocumentBuffer, cursor: DocPos) -> Option<Cita
     Some(trig)
 }
 
-pub(super) fn is_buffer_mutating_command(cmd: EditorCommand) -> bool {
+pub(crate) fn is_buffer_mutating_command(cmd: EditorCommand) -> bool {
     matches!(
         cmd,
         EditorCommand::InsertNewline

@@ -831,12 +831,25 @@ impl DocumentBuffer {
         let first = sorted[0];
         let last = sorted[sorted.len() - 1];
         let selected: HashSet<usize> = sorted.iter().copied().collect();
-        let kept: Vec<BlockData> = (first..=last)
-            .filter(|i| !selected.contains(i))
-            .map(|i| self.block(i).data.clone())
-            .collect();
-        let next_count = self.block_count() - sorted.len();
-        let next_b = first.min(next_count.saturating_sub(1));
+        let user_end = self.managed_bibliography_tail_start();
+        let leaves_no_user_blocks = user_end > 0 && (0..user_end).all(|i| selected.contains(&i));
+        let mut kept: Vec<BlockData> = Vec::with_capacity((last - first + 1) + usize::from(leaves_no_user_blocks));
+        if leaves_no_user_blocks {
+            kept.push(BlockData::Text {
+                text: BlockText::new(),
+            });
+        }
+        kept.extend(
+            (first..=last)
+                .filter(|i| !selected.contains(i))
+                .map(|i| self.block(i).data.clone()),
+        );
+        let next_count = self.block_count() - sorted.len() + usize::from(leaves_no_user_blocks);
+        let next_b = if leaves_no_user_blocks {
+            0
+        } else {
+            first.min(next_count.saturating_sub(1))
+        };
         self.splice_with_undo(SpliceOp {
             start: first,
             remove_count: last - first + 1,
@@ -844,6 +857,20 @@ impl DocumentBuffer {
             cursor_before,
             cursor_after: DocPos::new(next_b, 0),
         })
+    }
+
+    fn managed_bibliography_tail_start(&self) -> usize {
+        let mut end = self.block_count();
+        while end > 0 && matches!(self.block(end - 1).data, BlockData::BibliographyEntry { .. }) {
+            end -= 1;
+        }
+        if end < self.block_count()
+            && end > 0
+            && crate::markdown::is_managed_bibliography_heading(self, end - 1)
+        {
+            end -= 1;
+        }
+        end
     }
 
     /// Duplicates all blocks in `indices`, inserting the copies right after the last selected
