@@ -482,6 +482,7 @@ impl FolioApp {
             }
             self.chrome.outline_open = true;
             self.chrome.left_drawer_tab = LeftDrawer::Search;
+            self.persist_settings();
             self.recompute_active_search();
         }
         let total = self.search.matches.len();

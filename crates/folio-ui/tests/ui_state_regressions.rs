@@ -437,3 +437,33 @@ fn narrow_split_pane_keeps_new_tab_button_inside_pane_bounds_and_clickable() {
     let tabs_after = app.workspace.tabs_of(focused).map_or(0, <[folio_ui::TabEntry]>::len);
     assert_eq!(tabs_after, tabs_before + 1);
 }
+
+#[test]
+fn step_search_match_persists_opened_search_drawer_to_settings_json() {
+    let tmp = TempDir::new().expect("tempdir");
+    let settings_path = tmp.path().join("settings.json");
+    let alpha = tmp.path().join("alpha.md");
+    fs::write(&alpha, "# Alpha\n\nPart one and part two.").expect("write alpha");
+
+    let mut app = boot_test_app(settings_path.clone(), vec![alpha]);
+    let _ = app.update(Message::SearchQueryChanged("part".into()));
+    app.flush_background_workers_sync();
+    // Left drawer is closed while a non-empty query is already set.
+    assert!(!app.inspect_ui_state().panels.outline_open);
+
+    let _ = app.update(Message::StepSearchMatch { forward: true });
+    let snap = app.inspect_ui_state();
+    assert!(snap.panels.outline_open);
+    assert_eq!(snap.left_drawer_tab, folio_ui::app::LeftDrawer::Search);
+
+    let persisted = folio_ui::settings::AppSettings::load_from_path(&settings_path);
+    assert!(
+        persisted.panels.outline_open,
+        "StepSearchMatch opening the Search drawer must persist outline_open = true"
+    );
+    assert_eq!(
+        persisted.left_drawer_tab,
+        folio_ui::app::LeftDrawer::Search,
+        "StepSearchMatch opening the Search drawer must persist left_drawer_tab = Search"
+    );
+}
