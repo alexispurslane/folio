@@ -1,5 +1,9 @@
 use super::block::{BlockData, parse_image_markdown};
 use super::block_text::BlockText;
+use std::thread;
+
+/// Minimum UTF-8 byte length before `parse_markdown_to_blocks` fans out across worker threads.
+const PARALLEL_MD_MIN_BYTES: usize = 128 * 1024;
 
 pub(super) fn split_pipe_row(line: &str) -> Vec<String> {
     let mut trimmed = line.trim();
@@ -13,14 +17,28 @@ pub(super) fn split_pipe_row(line: &str) -> Vec<String> {
 }
 
 pub(super) fn is_gfm_separator_row(line: &str) -> bool {
-    let cells = split_pipe_row(line);
-    !cells.is_empty()
-        && cells.iter().all(|c| {
-            let t = c.trim();
-            !t.is_empty()
-                && t.bytes().all(|b| matches!(b, b'-' | b':'))
-                && t.bytes().any(|b| b == b'-')
-        })
+    let mut trimmed = line.trim();
+    if !trimmed.contains('-') {
+        return false;
+    }
+    if let Some(stripped) = trimmed.strip_prefix('|') {
+        trimmed = stripped;
+    }
+    if let Some(stripped) = trimmed.strip_suffix('|') {
+        trimmed = stripped;
+    }
+    let mut any_cell = false;
+    for cell in trimmed.split('|') {
+        let t = cell.trim();
+        if t.is_empty()
+            || !t.bytes().all(|b| matches!(b, b'-' | b':'))
+            || !t.bytes().any(|b| b == b'-')
+        {
+            return false;
+        }
+        any_cell = true;
+    }
+    any_cell
 }
 
 pub(super) fn parse_single_line_or_text(line: &str) -> BlockData {
@@ -50,16 +68,187 @@ pub(super) fn parse_single_line_or_text(line: &str) -> BlockData {
     BlockData::text(line)
 }
 
-/// Parses a full Markdown document into clean typed Notion-style `BlockData` blocks.
+/// Parses a full Markdown document into clean typed Notion-style `BlockData` blocks,
+/// automatically fanning out across `available_parallelism()` threads on large documents.
 pub fn parse_markdown_to_blocks(md: &str) -> Vec<BlockData> {
-    let lines: Vec<&str> = md.lines().collect();
-    if lines.is_empty() {
+    let worker_count = parallel_worker_count(md.len());
+    if worker_count <= 1 {
+        return parse_markdown_to_blocks_sequential(md);
+    }
+    let chunks = split_markdown_safe_chunks(md, worker_count);
+    if chunks.len() <= 1 {
+        return parse_markdown_to_blocks_sequential(md);
+    }
+
+    let per_chunk: Vec<Vec<BlockData>> = thread::scope(|scope| {
+        let handles: Vec<_> = chunks
+            .into_iter()
+            .map(|slice| scope.spawn(move || parse_markdown_slice(slice)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("markdown parse worker"))
+            .collect()
+    });
+
+    let total: usize = per_chunk.iter().map(Vec::len).sum();
+    if total == 0 {
         return vec![BlockData::Text {
             text: BlockText::new(),
         }];
     }
+    let mut out = Vec::with_capacity(total);
+    for chunk in per_chunk {
+        out.extend(chunk);
+    }
+    out
+}
 
-    let mut out: Vec<BlockData> = Vec::new();
+/// Parses a full Markdown document sequentially (used for small files and differential tests).
+pub fn parse_markdown_to_blocks_sequential(md: &str) -> Vec<BlockData> {
+    let mut out = parse_markdown_slice(md);
+    if out.is_empty() {
+        out.push(BlockData::Text {
+            text: BlockText::new(),
+        });
+    }
+    out
+}
+
+pub(super) fn parallel_worker_count(byte_len: usize) -> usize {
+    if byte_len < PARALLEL_MD_MIN_BYTES {
+        return 1;
+    }
+    let avail = thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .clamp(1, 32);
+    avail.min((byte_len / (PARALLEL_MD_MIN_BYTES / 2)).max(1))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DelimScanState {
+    Normal,
+    Fence { ch: u8, len: usize },
+    Latex,
+    LegacyBib,
+}
+
+/// Splits `md` into up to `target_chunks` byte slices strictly at top-level blank lines outside
+/// fenced code blocks, multi-line `$$` math blocks, and legacy bibliography comment wrappers.
+pub(super) fn split_markdown_safe_chunks(md: &str, target_chunks: usize) -> Vec<&str> {
+    if target_chunks <= 1 || md.len() < PARALLEL_MD_MIN_BYTES {
+        return vec![md];
+    }
+
+    let approx_step = (md.len() / target_chunks).max(1);
+    let mut next_target = approx_step;
+    let mut splits = Vec::with_capacity(target_chunks);
+    let mut state = DelimScanState::Normal;
+    let bytes = md.as_bytes();
+    let mut line_start = 0usize;
+
+    while line_start < bytes.len() {
+        let nl_rel = bytes[line_start..].iter().position(|&b| b == b'\n');
+        let line_end = match nl_rel {
+            Some(rel) => line_start + rel,
+            None => bytes.len(),
+        };
+        let next_start = if nl_rel.is_some() {
+            line_end + 1
+        } else {
+            bytes.len()
+        };
+        let raw_line = &md[line_start..line_end];
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let trimmed = line.trim();
+
+        if state == DelimScanState::Normal && trimmed.is_empty() {
+            if next_start >= next_target && next_start < bytes.len() {
+                splits.push(next_start);
+                next_target = next_start.saturating_add(approx_step);
+                if splits.len() + 1 >= target_chunks {
+                    break;
+                }
+            }
+        } else {
+            state = advance_delim_state(state, trimmed);
+        }
+
+        line_start = next_start;
+    }
+
+    if splits.is_empty() {
+        return vec![md];
+    }
+    let mut out = Vec::with_capacity(splits.len() + 1);
+    let mut start = 0usize;
+    for split in splits {
+        out.push(&md[start..split]);
+        start = split;
+    }
+    if start < md.len() {
+        out.push(&md[start..]);
+    }
+    out
+}
+
+#[inline]
+fn advance_delim_state(state: DelimScanState, trimmed: &str) -> DelimScanState {
+    match state {
+        DelimScanState::Normal => enter_delim_state(trimmed),
+        DelimScanState::Fence { ch, len } => {
+            if is_fence_close(trimmed, ch, len) {
+                DelimScanState::Normal
+            } else {
+                state
+            }
+        }
+        DelimScanState::Latex => {
+            if trimmed == "$$" {
+                DelimScanState::Normal
+            } else {
+                state
+            }
+        }
+        DelimScanState::LegacyBib => {
+            if trimmed.starts_with(crate::markdown::BIBLIOGRAPHY_END) {
+                DelimScanState::Normal
+            } else {
+                state
+            }
+        }
+    }
+}
+
+#[inline]
+fn enter_delim_state(trimmed: &str) -> DelimScanState {
+    match trimmed.as_bytes()[0] {
+        b'`' | b'~' => {
+            if let Some((ch, len, _)) = parse_fence_open(trimmed) {
+                DelimScanState::Fence { ch, len }
+            } else {
+                DelimScanState::Normal
+            }
+        }
+        b'$' if trimmed == "$$" => DelimScanState::Latex,
+        b'<' if trimmed.starts_with(crate::markdown::BIBLIOGRAPHY_START) => {
+            DelimScanState::LegacyBib
+        }
+        _ => DelimScanState::Normal,
+    }
+}
+
+pub(super) fn parse_markdown_slice(md: &str) -> Vec<BlockData> {
+    if md.is_empty() {
+        return Vec::new();
+    }
+    let lines: Vec<&str> = md.lines().collect();
+    if lines.is_empty() {
+        return Vec::new();
+    }
+
+    let mut out: Vec<BlockData> = Vec::with_capacity(lines.len() / 2);
     let mut i = 0usize;
 
     while i < lines.len() {
@@ -77,11 +266,6 @@ pub fn parse_markdown_to_blocks(md: &str) -> Vec<BlockData> {
         }
     }
 
-    if out.is_empty() {
-        out.push(BlockData::Text {
-            text: BlockText::new(),
-        });
-    }
     out
 }
 
@@ -106,7 +290,13 @@ fn parse_next_block(lines: &[&str], i: &mut usize) -> Option<BlockData> {
     let trimmed = raw.trim();
 
     if let Some((ch, fence_len, lang)) = parse_fence_open(trimmed) {
-        return Some(parse_fenced_code_block(lines, i, ch, fence_len, lang));
+        return Some(parse_fenced_code_block(
+            lines,
+            i,
+            ch,
+            fence_len,
+            lang.to_owned(),
+        ));
     }
     if let Some(inner) = trimmed
         .strip_prefix("$$")
@@ -203,30 +393,50 @@ fn parse_table_block(lines: &[&str], i: &mut usize) -> BlockData {
 }
 
 fn parse_blockquote_block(lines: &[&str], i: &mut usize) -> BlockData {
-    let mut q_lines = Vec::new();
+    let start = *i;
     while *i < lines.len() && lines[*i].trim().starts_with('>') {
-        let t = lines[*i].trim();
-        let body = t
-            .strip_prefix("> ")
-            .or_else(|| t.strip_prefix('>'))
-            .unwrap_or(t);
-        q_lines.push(body);
         *i += 1;
     }
-    BlockData::quote(q_lines.join(" "))
+    let slice = &lines[start..*i];
+    if slice.len() == 1 {
+        return BlockData::quote(strip_quote_prefix(slice[0].trim()));
+    }
+    let mut joined = String::new();
+    for (idx, raw) in slice.iter().enumerate() {
+        if idx > 0 {
+            joined.push(' ');
+        }
+        joined.push_str(strip_quote_prefix(raw.trim()));
+    }
+    BlockData::quote(joined)
+}
+
+fn strip_quote_prefix(trimmed: &str) -> &str {
+    trimmed
+        .strip_prefix("> ")
+        .or_else(|| trimmed.strip_prefix('>'))
+        .unwrap_or(trimmed)
 }
 
 fn parse_paragraph_block(lines: &[&str], i: &mut usize) -> BlockData {
-    let mut para = Vec::new();
-    while *i < lines.len() {
-        let l = lines[*i];
-        if is_paragraph_boundary(lines, *i) {
-            break;
-        }
-        para.push(l);
+    let start = *i;
+    *i += 1;
+    while *i < lines.len() && !is_paragraph_boundary(lines, *i) {
         *i += 1;
     }
-    BlockData::text(para.join(" "))
+    let slice = &lines[start..*i];
+    if slice.len() == 1 {
+        return BlockData::text(slice[0]);
+    }
+    let total_len: usize = slice.iter().map(|s| s.len()).sum::<usize>() + slice.len() - 1;
+    let mut joined = String::with_capacity(total_len);
+    for (idx, line) in slice.iter().enumerate() {
+        if idx > 0 {
+            joined.push(' ');
+        }
+        joined.push_str(line);
+    }
+    BlockData::text(joined)
 }
 
 fn is_paragraph_boundary(lines: &[&str], idx: usize) -> bool {
@@ -277,14 +487,30 @@ fn is_thematic_break(trimmed: &str) -> bool {
     if trimmed.len() < 3 {
         return false;
     }
-    let no_space: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
-    no_space.len() >= 3
-        && (no_space.bytes().all(|b| b == b'-')
-            || no_space.bytes().all(|b| b == b'*')
-            || no_space.bytes().all(|b| b == b'_'))
+    let mut marker: Option<u8> = None;
+    let mut count = 0usize;
+    for ch in trimmed.chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        if !ch.is_ascii() {
+            return false;
+        }
+        let b = ch as u8;
+        if !matches!(b, b'-' | b'*' | b'_') {
+            return false;
+        }
+        match marker {
+            None => marker = Some(b),
+            Some(m) if m != b => return false,
+            _ => {}
+        }
+        count += 1;
+    }
+    count >= 3
 }
 
-fn parse_fence_open(trimmed: &str) -> Option<(u8, usize, String)> {
+fn parse_fence_open(trimmed: &str) -> Option<(u8, usize, &str)> {
     let first = *trimmed.as_bytes().first()?;
     if first != b'`' && first != b'~' {
         return None;
@@ -297,7 +523,7 @@ fn parse_fence_open(trimmed: &str) -> Option<(u8, usize, String)> {
     if first == b'`' && info.contains('`') {
         return None;
     }
-    Some((first, count, info.to_owned()))
+    Some((first, count, info))
 }
 
 fn is_fence_close(trimmed: &str, ch: u8, open_len: usize) -> bool {

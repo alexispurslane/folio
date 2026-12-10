@@ -106,3 +106,68 @@ fn small_doc_editing_heading_keeps_outline_headings_in_sync() {
         vec![(1, "First Intro".to_owned())]
     );
 }
+
+fn write_tiny_png(path: &std::path::Path) {
+    const PNG_1X1: &[u8] = &[
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, b'I', b'D', b'A', b'T', 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, b'I',
+        b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+    ];
+    fs::write(path, PNG_1X1).expect("write tiny png");
+}
+
+#[test]
+fn large_doc_loads_images_lazily_around_viewport_and_on_jump() {
+    let dir = tempdir().expect("tempdir");
+    write_tiny_png(&dir.path().join("img_top.png"));
+    write_tiny_png(&dir.path().join("img_far.png"));
+
+    let mut md = String::with_capacity(120_000);
+    md.push_str("# Top\n\n![Top](img_top.png)\n\n");
+    for i in 0..2_600 {
+        md.push_str(&format!("Paragraph {i} filler text.\n\n"));
+    }
+    md.push_str("![Far](img_far.png)\n");
+
+    let doc_path = dir.path().join("illustrated.md");
+    fs::write(&doc_path, &md).expect("write markdown");
+
+    let (mut app, _) = FolioApp::boot_with_config(FolioBootConfig {
+        fonts: FontLibrary::load_default(),
+        spell_dict: Arc::new(SpellDictionary::empty()),
+        personal_dict: PersonalDictionary::default(),
+        cli_paths: vec![doc_path],
+        settings_path: Some(dir.path().join("settings.json")),
+        citations_db_path: None,
+        enable_firefox_watcher: false,
+        load_sync_creds: false,
+    });
+
+    let dims_boot = app.services.image_dimensions.load();
+    assert_eq!(
+        dims_boot.get("img_top.png").copied(),
+        Some((1, 1)),
+        "near-viewport top image must load immediately on boot"
+    );
+    assert!(
+        !dims_boot.contains_key("img_far.png"),
+        "far off-screen image in a >2000-block manuscript must load lazily rather than scanning all blocks on boot"
+    );
+
+    let last_block = app
+        .documents
+        .values()
+        .next()
+        .and_then(|d| d.doc.lock().ok())
+        .map_or(0, |b| b.block_count().saturating_sub(1));
+    let _ = app.update(Message::JumpToBlock(last_block));
+
+    let dims_after = app.services.image_dimensions.load();
+    assert_eq!(
+        dims_after.get("img_far.png").copied(),
+        Some((1, 1)),
+        "jumping to the end must lazily load newly visible images"
+    );
+}

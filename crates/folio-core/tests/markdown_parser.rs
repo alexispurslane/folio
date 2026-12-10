@@ -361,3 +361,71 @@ fn citation_trigger_accepts_long_urls_and_dois_while_rejecting_long_prose() {
     let runaway = "See [@this is a very long unclosed prose sentence that clearly is not a citation query or a link at all anywhere in the paragraph";
     assert!(detect_active_citation_trigger(runaway, runaway.len()).is_none());
 }
+
+#[test]
+fn parallel_markdown_parser_matches_sequential_across_fences_math_tables_and_legacy_bib() {
+    use folio_core::document::parse_markdown_to_blocks_sequential;
+
+    let mut md = String::with_capacity(420_000);
+    for i in 0..700usize {
+        let nl = if i % 3 == 0 { "\r\n" } else { "\n" };
+        md.push_str(&format!("# Chapter {i}{nl}{nl}"));
+        md.push_str(&format!(
+            "First line of paragraph {i} with citation [@ref{i}].{nl}Continuation line {i}.{nl}{nl}"
+        ));
+        md.push_str(&format!(
+            "```rust{nl}fn f_{i}() {{{nl}{nl}    // # fake heading inside fence{nl}    // $${nl}    let x = 1;{nl}}}{nl}```{nl}{nl}"
+        ));
+        md.push_str(&format!("~~~python{nl}# comment{nl}{nl}---{nl}~~~{nl}{nl}"));
+        md.push_str(&format!("$${nl}\\int_0^{i} x dx{nl}{nl}+ y{nl}$${nl}{nl}"));
+        md.push_str(&format!("$$E = m c^2 + {i}$${nl}{nl}"));
+        md.push_str(&format!(
+            "| Col A | Col B |{nl}| :---: | ---: |{nl}| v{i} | w{i} |{nl}{nl}"
+        ));
+        md.push_str(&format!(
+            "> Quote line 1 for {i}{nl}> Quote line 2 for {i}{nl}{nl}"
+        ));
+        md.push_str(&format!("- Bullet {i}{nl}1. Numbered {i}{nl}{nl}"));
+        md.push_str(&format!("![Alt {i}](img_{}.png){nl}{nl}", i % 4));
+        md.push_str(&format!("* * *{nl}{nl}"));
+        if i % 50 == 0 {
+            md.push_str(&format!(
+                "{BIBLIOGRAPHY_START}{nl}{nl}## Legacy References{nl}{nl}Old line{nl}{BIBLIOGRAPHY_END}{nl}{nl}"
+            ));
+        }
+    }
+    assert!(
+        md.len() > 300_000,
+        "fixture must exceed parallel chunk threshold"
+    );
+
+    let seq_blocks = parse_markdown_to_blocks_sequential(&md);
+    let par_blocks = folio_core::parse_markdown_to_blocks(&md);
+    assert_eq!(
+        par_blocks, seq_blocks,
+        "parallel parse_markdown_to_blocks must match sequential parsing block-for-block"
+    );
+
+    let seq_doc = DocumentBuffer::from_blocks(seq_blocks);
+    let par_doc = DocumentBuffer::from_markdown(&md);
+    par_doc.check_invariants();
+    assert_eq!(par_doc.block_count(), seq_doc.block_count());
+    assert_eq!(par_doc.total_words(), seq_doc.total_words());
+    assert_eq!(par_doc.citation_count(), seq_doc.citation_count());
+    assert_eq!(par_doc.heading_count(), seq_doc.heading_count());
+    for idx in 0..seq_doc.block_count() {
+        let a = par_doc.block(idx);
+        let b = seq_doc.block(idx);
+        assert_eq!(a.id, b.id, "block {idx} id mismatch");
+        assert_eq!(a.data, b.data, "block {idx} data mismatch");
+        assert_eq!(
+            a.word_count, b.word_count,
+            "block {idx} word_count mismatch"
+        );
+        assert_eq!(a.citations, b.citations, "block {idx} citations mismatch");
+        assert!(
+            (a.height() - b.height()).abs() < 1e-4,
+            "block {idx} height mismatch"
+        );
+    }
+}

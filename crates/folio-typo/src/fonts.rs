@@ -89,8 +89,15 @@ impl FontLibrary {
                 .unwrap_or("")
                 .to_ascii_lowercase();
 
-            // Skip static/variable duplicate collisions by loading OTF + TTF cleanly, preferring
-            // STIXTwoMath-Regular.otf for math and iA Writer Quattro S/V for prose.
+            // Skip unused font duplicates BEFORE reading bytes from disk.
+            if file_name == "inter.ttc"
+                || (file_name.starts_with("stixtwotext") && file_name.ends_with(".ttf"))
+                || file_name.starts_with("iawriterquattros")
+            {
+                continue;
+            }
+
+            // Prefer static QuattroS and variable/regular fonts; skip duplicates if already loaded.
             let Ok(bytes) = fs::read(&path) else {
                 continue;
             };
@@ -100,20 +107,6 @@ impl FontLibrary {
                 && (math_font_data.is_none() || file_name.ends_with(".otf"))
             {
                 math_font_data = Some(Arc::clone(&data));
-            }
-
-            // Skip Inter.ttc when InterVariable is present to keep registration fast.
-            if file_name == "inter.ttc" {
-                continue;
-            }
-            // Skip duplicate STIXTwoText .ttf when .otf is already loaded.
-            if file_name.starts_with("stixtwotext") && file_name.ends_with(".ttf") {
-                continue;
-            }
-            // Skip static iAWriterQuattroS files because upstream Bold.ttf ships with
-            // OS/2 usWeightClass = 400; iAWriterQuattroV provides true 400..700 variable weights.
-            if file_name.starts_with("iawriterquattros") {
-                continue;
             }
 
             let arc_dyn: Arc<dyn AsRef<[u8]> + Send + Sync> = data.clone();

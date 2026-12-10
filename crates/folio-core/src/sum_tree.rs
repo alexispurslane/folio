@@ -194,8 +194,82 @@ impl BlockSumTree {
         if blocks.is_empty() {
             return Self::empty();
         }
-        let mut nodes: Vec<Arc<Node>> =
-            chunk_balanced(blocks).into_iter().map(Node::leaf).collect();
+        let leaves: Vec<Arc<Node>> = chunk_balanced(blocks).into_iter().map(Node::leaf).collect();
+        Self::from_leaves(leaves)
+    }
+
+    /// Bulk-builds a balanced `BlockSumTree` from pre-partitioned owned chunks, computing leaf
+    /// nodes and `BlockSummary` sums in parallel across worker threads for large documents.
+    pub fn from_block_chunks(raw_chunks: Vec<Vec<Arc<Block>>>) -> Self {
+        let total: usize = raw_chunks.iter().map(Vec::len).sum();
+        if total == 0 {
+            return Self::empty();
+        }
+        if total <= MAX_ITEMS || raw_chunks.len() <= 1 {
+            let mut flat = Vec::with_capacity(total);
+            for chunk in raw_chunks {
+                flat.extend(chunk);
+            }
+            return Self::from_blocks(flat);
+        }
+
+        // Merge any chunk smaller than `MIN_ITEMS` into a neighbor so every chunk builds
+        // strictly balanced leaves (`MIN_ITEMS..=MAX_ITEMS` blocks per leaf).
+        let mut merged: Vec<Vec<Arc<Block>>> = Vec::with_capacity(raw_chunks.len());
+        let mut pending: Vec<Arc<Block>> = Vec::new();
+        for mut chunk in raw_chunks {
+            if chunk.is_empty() {
+                continue;
+            }
+            if !pending.is_empty() {
+                pending.append(&mut chunk);
+                chunk = std::mem::take(&mut pending);
+            }
+            if chunk.len() < MIN_ITEMS {
+                if let Some(prev) = merged.last_mut() {
+                    prev.append(&mut chunk);
+                } else {
+                    pending = chunk;
+                }
+            } else {
+                merged.push(chunk);
+            }
+        }
+        if !pending.is_empty() {
+            if let Some(prev) = merged.last_mut() {
+                prev.append(&mut pending);
+            } else {
+                merged.push(pending);
+            }
+        }
+
+        let leaf_groups: Vec<Vec<Arc<Node>>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = merged
+                .into_iter()
+                .map(|chunk| {
+                    scope.spawn(move || {
+                        chunk_balanced(chunk)
+                            .into_iter()
+                            .map(Node::leaf)
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("sum_tree leaf builder"))
+                .collect()
+        });
+
+        let leaf_count: usize = leaf_groups.iter().map(Vec::len).sum();
+        let mut leaves = Vec::with_capacity(leaf_count);
+        for group in leaf_groups {
+            leaves.extend(group);
+        }
+        Self::from_leaves(leaves)
+    }
+
+    fn from_leaves(mut nodes: Vec<Arc<Node>>) -> Self {
         let mut height = 1u8;
         while nodes.len() > 1 {
             nodes = chunk_balanced(nodes)

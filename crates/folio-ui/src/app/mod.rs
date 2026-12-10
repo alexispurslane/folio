@@ -1114,29 +1114,31 @@ impl FolioApp {
         let initial_typo = settings.to_typography_config();
         let (services, height_worker) =
             build_render_services(fonts, spell_dict, &personal_dict, settings.ghost_min_chars);
-        let cite = open_citation_backend(citations_db_path.as_deref(), enable_firefox_watcher);
-        let sync_creds = if load_sync_creds {
-            FirefoxSyncCredentials::default_path()
-                .and_then(|p| FirefoxSyncCredentials::load(&p).ok().flatten())
-        } else {
-            None
-        };
-        let http_client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        let favicon_client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(4))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-
-        let init = build_initial_document(
-            &cli_paths,
-            &settings,
-            &initial_typo,
-            &services,
-            &height_worker,
-        );
+        let (init, (cite, sync_creds, http_client, favicon_client)) = std::thread::scope(|s| {
+            let bg = s.spawn(|| {
+                let cite =
+                    open_citation_backend(citations_db_path.as_deref(), enable_firefox_watcher);
+                let sync_creds = load_sync_creds
+                    .then(FirefoxSyncCredentials::default_path)
+                    .flatten()
+                    .and_then(|p| FirefoxSyncCredentials::load(&p).ok().flatten());
+                let mk_client = |secs| {
+                    reqwest::Client::builder()
+                        .timeout(Duration::from_secs(secs))
+                        .build()
+                        .unwrap_or_else(|_| reqwest::Client::new())
+                };
+                (cite, sync_creds, mk_client(15), mk_client(4))
+            });
+            let init = build_initial_document(
+                &cli_paths,
+                &settings,
+                &initial_typo,
+                &services,
+                &height_worker,
+            );
+            (init, bg.join().expect("boot background services"))
+        });
 
         let initial_focused_pane = init.workspace.focused_pane.0;
         let mut app = Self {

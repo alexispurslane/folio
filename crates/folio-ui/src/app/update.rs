@@ -973,6 +973,7 @@ impl FolioApp {
                 tab.scroll_y = target_y.clamp(0.0, max_scroll);
             }
         }
+        self.ensure_visible_images_loaded();
         self.maybe_resubmit_convergence_for_viewport();
         focus_task
     }

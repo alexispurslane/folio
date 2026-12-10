@@ -50,6 +50,7 @@ impl FolioApp {
         self.focused_spell_issue_idx = None;
         self.focused_spell_issue = None;
         self.sync_active_inline_labels();
+        self.ensure_visible_images_loaded();
         if self.chrome.outline_open {
             self.refresh_active_outline();
         }
@@ -164,6 +165,28 @@ impl FolioApp {
     }
 
     pub(super) fn ensure_document_images_loaded(&mut self, doc_id: DocId) {
+        self.ensure_images_loaded_in_range(doc_id, None);
+    }
+
+    /// Lazily loads image dimensions and handles for images in or near the active viewport.
+    pub(super) fn ensure_visible_images_loaded(&mut self) {
+        let Some(doc_id) = self.active_doc_id() else {
+            return;
+        };
+        let Some(vp) = self.active_viewport_blocks() else {
+            return;
+        };
+        self.ensure_images_loaded_in_range(
+            doc_id,
+            Some(vp.start.saturating_sub(64)..(vp.end + 96)),
+        );
+    }
+
+    fn ensure_images_loaded_in_range(
+        &mut self,
+        doc_id: DocId,
+        explicit_range: Option<std::ops::Range<usize>>,
+    ) {
         let Some(open) = self.documents.get(&doc_id) else {
             return;
         };
@@ -173,13 +196,23 @@ impl FolioApp {
             .and_then(Path::parent)
             .map(Path::to_path_buf);
         let mut paths = Vec::new();
+        let mut seen = HashSet::new();
         if let Ok(buf) = open.doc.lock() {
-            for idx in 0..buf.block_count() {
-                let BlockData::Image { ref path, .. } = buf.block(idx).data else {
+            let total = buf.block_count();
+            let range = match explicit_range {
+                Some(r) => r.start.min(total)..r.end.min(total),
+                None if total <= VIRTUAL_WINDOW_BLOCK_THRESHOLD => 0..total,
+                None => 0..160.min(total),
+            };
+            for block in buf.iter_blocks(range) {
+                let BlockData::Image { ref path, .. } = block.data else {
                     continue;
                 };
                 let trimmed = path.trim();
-                if !trimmed.is_empty() {
+                if !trimmed.is_empty()
+                    && !self.image_cache.contains_key(trimmed)
+                    && seen.insert(trimmed.to_owned())
+                {
                     paths.push(trimmed.to_owned());
                 }
             }
@@ -347,6 +380,7 @@ impl FolioApp {
                 Task::none()
             }
             DocumentSignal::ViewportChanged { .. } => {
+                self.ensure_visible_images_loaded();
                 self.maybe_resubmit_convergence_for_viewport();
                 if self.chrome.outline_open {
                     return self.scroll_doc_map_to_viewport(None);
@@ -949,6 +983,7 @@ impl FolioApp {
                 tab.apply_scroll_delta(&doc, delta_y, vh);
             }
         }
+        self.ensure_visible_images_loaded();
         self.maybe_resubmit_convergence_for_viewport();
         self.scroll_doc_map_to_viewport(Some(map_viewport_height))
     }

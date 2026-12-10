@@ -21,7 +21,7 @@ mod text_utils;
 
 pub use block::{Block, BlockData, BlockType, DocPos, HeightState};
 pub use block_text::{BLOCK_TEXT_ROPE_THRESHOLD, BlockText};
-pub use markdown_blocks::parse_markdown_to_blocks;
+pub use markdown_blocks::{parse_markdown_to_blocks, parse_markdown_to_blocks_sequential};
 pub use serialization::{FOLIO_FILE_VERSION, FolioBlockRecord, FolioDocumentFile};
 pub use text_utils::{
     count_words_rope, count_words_str, estimate_block_height_px, floor_char_boundary,
@@ -46,6 +46,11 @@ static NEXT_GLOBAL_BLOCK_GEN: AtomicU64 = AtomicU64::new(1);
 #[inline]
 pub(super) fn alloc_block_generation() -> u64 {
     NEXT_GLOBAL_BLOCK_GEN.fetch_add(1, Ordering::Relaxed)
+}
+
+#[inline]
+pub(super) fn alloc_block_generation_batch(count: u64) -> u64 {
+    NEXT_GLOBAL_BLOCK_GEN.fetch_add(count, Ordering::Relaxed)
 }
 
 /// Result returned after any mutating document operation or undo/redo step.
@@ -212,9 +217,10 @@ pub struct DocumentBuffer {
 }
 
 impl DocumentBuffer {
-    /// Bulk-builds a `DocumentBuffer` from typed `BlockData` items in O(B) time.
+    /// Bulk-builds a `DocumentBuffer` from typed `BlockData` items in O(B) time,
+    /// fanning out metadata extraction and `BlockSumTree` leaf building across cores on large inputs.
     pub fn from_blocks(raw_blocks: Vec<BlockData>) -> Self {
-        let list = if raw_blocks.is_empty() {
+        let mut list = if raw_blocks.is_empty() {
             vec![BlockData::Text {
                 text: BlockText::new(),
             }]
@@ -222,37 +228,128 @@ impl DocumentBuffer {
             raw_blocks
         };
 
-        let mut next_id = 1u64;
-        let mut nodes = Vec::with_capacity(list.len());
+        let total = list.len();
+        let workers = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .clamp(1, 32);
 
-        for data in list {
-            let word_count = data.count_words();
-            let citations = extract_block_citations(&data);
-            let est = data.estimate_height_px();
-            nodes.push(Arc::new(Block {
-                id: next_id,
-                data,
-                word_count,
-                citations,
-                height_state: HeightState::Estimated(est),
-                generation: alloc_block_generation(),
-            }));
-            next_id += 1;
+        if total < 4_096 || workers <= 1 {
+            let base_gen = alloc_block_generation_batch(total as u64);
+            let nodes = build_block_arcs(list, 1, base_gen);
+            return Self {
+                tree: BlockSumTree::from_blocks(nodes),
+                version: 1,
+                next_id: total as u64 + 1,
+                undo_log: Vec::new(),
+                undo_cursor: None,
+                redo_indices: Vec::new(),
+            };
         }
 
+        let chunk_count = workers.min(total / 2_048).max(1);
+        let chunk_size = total.div_ceil(chunk_count);
+        let mut raw_chunks: Vec<(u64, u64, Vec<BlockData>)> = Vec::with_capacity(chunk_count);
+        let base_gen = alloc_block_generation_batch(total as u64);
+        let mut offset = 0usize;
+        while !list.is_empty() {
+            let take = chunk_size.min(list.len());
+            let chunk: Vec<BlockData> = list.drain(..take).collect();
+            raw_chunks.push((offset as u64 + 1, base_gen + offset as u64, chunk));
+            offset += take;
+        }
+
+        let block_chunks: Vec<Vec<Arc<Block>>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = raw_chunks
+                .into_iter()
+                .map(|(id0, gen0, chunk)| scope.spawn(move || build_block_arcs(chunk, id0, gen0)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("block builder worker"))
+                .collect()
+        });
+
         Self {
-            tree: BlockSumTree::from_blocks(nodes),
+            tree: BlockSumTree::from_block_chunks(block_chunks),
             version: 1,
-            next_id,
+            next_id: total as u64 + 1,
             undo_log: Vec::new(),
             undo_cursor: None,
             redo_indices: Vec::new(),
         }
     }
 
-    /// Parses standard Markdown text into a typed two-level persistent block document.
+    /// Parses standard Markdown text into a typed two-level persistent block document,
+    /// fusing parallel parsing, block metadata extraction, and SumTree leaf building on large files.
     pub fn from_markdown(md: &str) -> Self {
-        Self::from_blocks(parse_markdown_to_blocks(md))
+        let workers = markdown_blocks::parallel_worker_count(md.len());
+        if workers <= 1 {
+            return Self::from_blocks(parse_markdown_to_blocks_sequential(md));
+        }
+        let slices = markdown_blocks::split_markdown_safe_chunks(md, workers);
+        if slices.len() <= 1 {
+            return Self::from_blocks(parse_markdown_to_blocks_sequential(md));
+        }
+
+        // Phase 1: Parse slices and compute block word counts, citations, and heights in parallel.
+        let prepared: Vec<Vec<PreparedBlock>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = slices
+                .into_iter()
+                .map(|slice| {
+                    scope.spawn(move || {
+                        markdown_blocks::parse_markdown_slice(slice)
+                            .into_iter()
+                            .map(prepare_block)
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("markdown parse worker"))
+                .collect()
+        });
+
+        let total: usize = prepared.iter().map(Vec::len).sum();
+        if total == 0 {
+            return Self::from_blocks(Vec::new());
+        }
+        let base_gen = alloc_block_generation_batch(total as u64);
+
+        // Phase 2: Assign contiguous IDs & generations and wrap into Arc<Block> chunks in parallel.
+        let mut assigned: Vec<(u64, u64, Vec<PreparedBlock>)> = Vec::with_capacity(prepared.len());
+        let mut offset = 0usize;
+        for chunk in prepared {
+            if chunk.is_empty() {
+                continue;
+            }
+            let len = chunk.len();
+            assigned.push((offset as u64 + 1, base_gen + offset as u64, chunk));
+            offset += len;
+        }
+
+        let block_chunks: Vec<Vec<Arc<Block>>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = assigned
+                .into_iter()
+                .map(|(id0, gen0, chunk)| {
+                    scope.spawn(move || wrap_prepared_blocks(chunk, id0, gen0))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("block wrap worker"))
+                .collect()
+        });
+
+        Self {
+            tree: BlockSumTree::from_block_chunks(block_chunks),
+            version: 1,
+            next_id: total as u64 + 1,
+            undo_log: Vec::new(),
+            undo_cursor: None,
+            redo_indices: Vec::new(),
+        }
     }
 
     pub fn version(&self) -> u64 {
@@ -681,4 +778,58 @@ impl DocumentBuffer {
             }
         }
     }
+}
+
+struct PreparedBlock {
+    data: BlockData,
+    word_count: usize,
+    citations: Vec<CitationOccurrence>,
+    est_height: f32,
+}
+
+fn prepare_block(data: BlockData) -> PreparedBlock {
+    let word_count = data.count_words();
+    let citations = extract_block_citations(&data);
+    let est_height = data.estimate_height_px();
+    PreparedBlock {
+        data,
+        word_count,
+        citations,
+        est_height,
+    }
+}
+
+fn wrap_prepared_blocks(chunk: Vec<PreparedBlock>, base_id: u64, base_gen: u64) -> Vec<Arc<Block>> {
+    chunk
+        .into_iter()
+        .enumerate()
+        .map(|(i, p)| {
+            Arc::new(Block {
+                id: base_id + i as u64,
+                data: p.data,
+                word_count: p.word_count,
+                citations: p.citations,
+                height_state: HeightState::Estimated(p.est_height),
+                generation: base_gen + i as u64,
+            })
+        })
+        .collect()
+}
+
+fn build_block_arcs(blocks: Vec<BlockData>, base_id: u64, base_gen: u64) -> Vec<Arc<Block>> {
+    blocks
+        .into_iter()
+        .enumerate()
+        .map(|(i, data)| {
+            let p = prepare_block(data);
+            Arc::new(Block {
+                id: base_id + i as u64,
+                data: p.data,
+                word_count: p.word_count,
+                citations: p.citations,
+                height_state: HeightState::Estimated(p.est_height),
+                generation: base_gen + i as u64,
+            })
+        })
+        .collect()
 }
