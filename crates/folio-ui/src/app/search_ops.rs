@@ -3,7 +3,7 @@
 //! Emacs smart-case regex matching, lazy focused-match preview resolution,
 //! cancellable async `Replace All`, and per-document ignored-match management.
 
-use super::{ActiveChromeOverlay, FileMenuSubmenu, FolioApp, LeftDrawer, Message};
+use super::{FolioApp, LeftDrawer, Message};
 use crate::render_list::SearchHighlightOverlay;
 use crate::search_worker::{
     BlockMatchRun, ReplaceAllItem, ReplaceAllRequest, SYNC_SEARCH_BLOCK_THRESHOLD, SearchRequest,
@@ -181,9 +181,7 @@ impl FolioApp {
     }
 
     fn open_search_panel(&mut self, replace: bool) -> Task<Message> {
-        self.chrome.active_overlay = ActiveChromeOverlay::None;
-        self.chrome.file_menu_sub = FileMenuSubmenu::None;
-        self.dismiss_pane_popups();
+        self.dismiss_all_modals_and_popups();
 
         if let Some(seed) = self.active_selection_search_seed() {
             let next_query = if self.search.regex_mode {
@@ -530,13 +528,14 @@ impl FolioApp {
         self.scroll_to_focused_search_match()
     }
 
-    fn scroll_to_focused_search_match(&self) -> Task<Message> {
+    fn scroll_to_focused_search_match(&mut self) -> Task<Message> {
         let Some(idx) = self.search.focused_idx else {
             return Task::none();
         };
-        let Some(span) = self.search.matches.get(idx) else {
+        let Some(&span) = self.search.matches.get(idx) else {
             return Task::none();
         };
+        self.dismiss_pane_popups();
         if let Some(tab_arc) = self.active_tab_model()
             && let Ok(mut tab) = tab_arc.lock()
         {
@@ -546,6 +545,7 @@ impl FolioApp {
                     doc.clamp_pos(DocPos::new(span.block_idx as usize, span.start as usize));
                 tab.session.cursor = target;
                 tab.session.clear_selection();
+                tab.session.reset_kill_yank_chain();
                 tab.scroll_caret_into_view(doc);
             });
         }

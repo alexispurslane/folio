@@ -916,3 +916,316 @@ fn non_session_document_edits_break_emacs_yank_pop_chain() {
         "Alt+Y after breaking the yank chain should open the kill-ring picker"
     );
 }
+
+#[test]
+fn emacs_kill_append_yank_and_yank_pop_cycle_cleanly() {
+    use folio_core::{DocPos, KeyStroke, KeymapMode};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let alpha = tmp.path().join("alpha.md");
+    fs::write(&alpha, "Alpha\n\nBeta\n\nGamma\n\nTarget").expect("write alpha");
+
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![alpha]);
+    let _ = app.update(Message::SetKeymap(KeymapMode::Emacs));
+
+    // Kill "Alpha", move down (breaks kill-append), kill "Beta", move down, kill "Gamma".
+    app.set_active_cursor_and_mark(DocPos::new(0, 0), None);
+    app.dispatch_editor_key_stroke(KeyStroke::ctrl('k'));
+    app.dispatch_editor_key_stroke(KeyStroke::ctrl('n'));
+    app.dispatch_editor_key_stroke(KeyStroke::ctrl('a'));
+    app.dispatch_editor_key_stroke(KeyStroke::ctrl('k'));
+    app.dispatch_editor_key_stroke(KeyStroke::ctrl('n'));
+    app.dispatch_editor_key_stroke(KeyStroke::ctrl('a'));
+    app.dispatch_editor_key_stroke(KeyStroke::ctrl('k'));
+
+    let ring = app.active_tab_kill_ring();
+    assert_eq!(ring.len(), 3);
+    assert_eq!(ring[0], "Gamma");
+    assert_eq!(ring[1], "Beta");
+    assert_eq!(ring[2], "Alpha");
+
+    // Move to block 3 ("Target"), yank ("Gamma"), then Alt+Y twice to cycle Beta -> Alpha.
+    app.set_active_cursor_and_mark(DocPos::new(3, 6), None);
+    app.dispatch_editor_key_stroke(KeyStroke::ctrl('y'));
+    assert_eq!(app.inspect_ui_state().active_doc_blocks[3].1, "TargetGamma");
+
+    app.dispatch_editor_key_stroke(KeyStroke::alt('y'));
+    assert_eq!(app.inspect_ui_state().active_doc_blocks[3].1, "TargetBeta");
+
+    app.dispatch_editor_key_stroke(KeyStroke::alt('y'));
+    assert_eq!(app.inspect_ui_state().active_doc_blocks[3].1, "TargetAlpha");
+
+    // A non-yank Emacs command (Ctrl+A) must end the yank-pop chain so Alt+Y opens the picker.
+    app.dispatch_editor_key_stroke(KeyStroke::ctrl('a'));
+    app.dispatch_editor_key_stroke(KeyStroke::alt('y'));
+    assert_eq!(app.inspect_ui_state().active_doc_blocks[3].1, "TargetAlpha");
+    assert!(app.is_kill_ring_picker_open());
+}
+
+#[test]
+fn open_search_panel_seeds_query_from_valid_selection_and_clears_selection_on_jump() {
+    use folio_core::DocPos;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let alpha = tmp.path().join("alpha.md");
+    let long_line = "x".repeat(95);
+    fs::write(
+        &alpha,
+        format!("Match a.b+c once.\n\nSecond a.b+c match.\n\n{long_line}"),
+    )
+    .expect("write alpha");
+
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![alpha]);
+
+    // 1. Single-block <= 80-char selection seeds the regex-escaped query and jump clears selection.
+    app.set_active_cursor_and_mark(DocPos::new(0, 11), Some(DocPos::new(0, 6)));
+    let _ = app.update(Message::OpenSearchPanel { replace: false });
+    app.flush_background_workers_sync();
+    assert_eq!(app.search.query, r"a\.b\+c");
+    assert_eq!(app.search.matches.len(), 2);
+    assert_eq!(
+        app.active_tab_cursor_and_mark().and_then(|(_, m)| m),
+        None,
+        "jumping to the focused search match must clear the editor selection"
+    );
+
+    // 2. Selection > 80 chars must NOT overwrite the existing query.
+    app.set_active_cursor_and_mark(DocPos::new(2, 90), Some(DocPos::new(2, 0)));
+    let _ = app.update(Message::OpenSearchPanel { replace: false });
+    assert_eq!(app.search.query, r"a\.b\+c");
+
+    // 3. Cross-block selection must NOT overwrite the existing query.
+    app.set_active_cursor_and_mark(DocPos::new(1, 5), Some(DocPos::new(0, 0)));
+    let _ = app.update(Message::OpenSearchPanel { replace: false });
+    assert_eq!(app.search.query, r"a\.b\+c");
+}
+
+#[test]
+fn search_preview_override_preserves_custom_edit_and_resets_on_step_or_reset() {
+    use folio_ui::app::LeftDrawer;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let alpha = tmp.path().join("alpha.md");
+    fs::write(&alpha, "First alpha token.\n\nSecond alpha token.").expect("write alpha");
+
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![alpha]);
+    let _ = app.update(Message::OpenSearchPanel { replace: true });
+    let _ = app.update(Message::SearchQueryChanged("alpha".into()));
+    let _ = app.update(Message::SearchReplacementChanged("beta".into()));
+    app.flush_background_workers_sync();
+    assert_eq!(app.search.preview_override, "beta");
+
+    // Edit preview override manually, switch away to Outline and back to Search: custom edit stays.
+    let _ = app.update(Message::SearchPreviewOverrideChanged("custom_beta".into()));
+    let _ = app.update(Message::SelectLeftDrawer(LeftDrawer::Outline));
+    let _ = app.update(Message::SelectLeftDrawer(LeftDrawer::Search));
+    assert_eq!(
+        app.search.preview_override, "custom_beta",
+        "returning to Search when the focused match is unchanged must preserve preview_override"
+    );
+
+    // Manual Reset restores the computed replacement.
+    let _ = app.update(Message::ResetSearchPreviewOverride);
+    assert_eq!(app.search.preview_override, "beta");
+
+    // Stepping to the next match resets any custom override to the new match's replacement.
+    let _ = app.update(Message::SearchPreviewOverrideChanged("temp_edit".into()));
+    let _ = app.update(Message::StepSearchMatch { forward: true });
+    assert_eq!(app.search.focused_idx, Some(1));
+    assert_eq!(app.search.preview_override, "beta");
+}
+
+#[test]
+fn chrome_overlays_enforce_mutual_exclusion_and_escape_lifo_priority() {
+    use folio_core::{DocPos, Key, KeyStroke, KeymapMode, Modifiers};
+    use folio_ui::app::FileMenuSubmenu;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let alpha = tmp.path().join("alpha.md");
+    fs::write(&alpha, "Prose body.").expect("write alpha");
+
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![alpha]);
+    let _ = app.update(Message::SetKeymap(KeymapMode::Emacs));
+
+    // Open citation autocomplete, then open Settings: Settings must dismiss autocomplete.
+    app.set_active_cursor_and_mark(DocPos::new(0, 11), None);
+    for ch in " [@kant".chars() {
+        let stroke = if ch == ' ' {
+            KeyStroke::new(Key::Space, Modifiers::NONE)
+        } else {
+            KeyStroke::plain(ch)
+        };
+        app.dispatch_editor_key_stroke(stroke);
+    }
+    assert!(app.active_autocomplete_snapshot().is_some());
+
+    let _ = app.update(Message::ToggleSettings);
+    assert!(app.inspect_ui_state().overlays.settings_open);
+    assert!(
+        app.active_autocomplete_snapshot().is_none(),
+        "opening Settings must dismiss active citation autocomplete"
+    );
+
+    // Opening Kill-Ring Picker (C-c y) while Settings is open must close Settings (never overlap).
+    app.dispatch_editor_key_stroke(KeyStroke::ctrl('c'));
+    app.dispatch_editor_key_stroke(KeyStroke::plain('y'));
+    assert!(app.is_kill_ring_picker_open());
+    assert!(
+        !app.inspect_ui_state().overlays.settings_open,
+        "opening Kill-Ring Picker must close Settings so two modals never stack"
+    );
+
+    // Opening Settings while Kill-Ring Picker is open must close Kill-Ring Picker.
+    let _ = app.update(Message::ToggleSettings);
+    assert!(app.inspect_ui_state().overlays.settings_open);
+    assert!(
+        !app.is_kill_ring_picker_open(),
+        "opening Settings must close Kill-Ring Picker"
+    );
+
+    // Opening File menu while Settings is open closes Settings, and DismissOverlay closes File menu.
+    let _ = app.update(Message::ToggleFileMenu);
+    let _ = app.update(Message::SetFileMenuSubmenu(FileMenuSubmenu::Export));
+    let snap = app.inspect_ui_state();
+    assert!(snap.overlays.file_menu_open);
+    assert!(!snap.overlays.settings_open);
+    assert_eq!(snap.file_menu_sub, FileMenuSubmenu::Export);
+
+    let _ = app.update(Message::DismissOverlay);
+    let after = app.inspect_ui_state();
+    assert!(!after.overlays.file_menu_open);
+    assert_eq!(after.file_menu_sub, FileMenuSubmenu::None);
+}
+
+#[test]
+fn opening_file_or_converting_block_dismisses_stale_citation_autocomplete() {
+    use folio_core::{BlockType, DocPos, Key, KeyStroke, Modifiers};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let alpha = tmp.path().join("alpha.md");
+    let beta = tmp.path().join("beta.md");
+    fs::write(&alpha, "Draft.").expect("write alpha");
+    fs::write(&beta, "Other document.").expect("write beta");
+
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![alpha]);
+    app.set_active_cursor_and_mark(DocPos::new(0, 6), None);
+    for ch in " [@kant".chars() {
+        let stroke = if ch == ' ' {
+            KeyStroke::new(Key::Space, Modifiers::NONE)
+        } else {
+            KeyStroke::plain(ch)
+        };
+        app.dispatch_editor_key_stroke(stroke);
+    }
+    assert!(app.active_autocomplete_snapshot().is_some());
+
+    // 1. Converting the block to Code (which disables inline markdown triggers) must close autocomplete.
+    let p0 = app.workspace.focused_pane;
+    let _ = app.update(Message::BlockMenuConvert(p0, 0, BlockType::Code));
+    assert!(
+        app.active_autocomplete_snapshot().is_none(),
+        "converting a block to Code must dismiss citation autocomplete when the trigger becomes invalid"
+    );
+
+    // Convert back to Text, re-trigger autocomplete, then open another file in a new tab.
+    let _ = app.update(Message::BlockMenuConvert(p0, 0, BlockType::Text));
+    let end_off = app.inspect_ui_state().active_doc_blocks[0].1.len();
+    app.set_active_cursor_and_mark(DocPos::new(0, end_off), None);
+    app.dispatch_editor_key_stroke(KeyStroke::plain('x'));
+    assert!(app.active_autocomplete_snapshot().is_some());
+
+    let _ = app.open_file_in_focused_pane(beta);
+    assert!(
+        app.active_autocomplete_snapshot().is_none(),
+        "opening another file in a new tab must dismiss citation autocomplete from the previous tab"
+    );
+}
+
+#[test]
+fn stepping_search_match_or_spelling_issue_dismisses_citation_autocomplete() {
+    use folio_core::{DocPos, Key, KeyStroke, Modifiers};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let alpha = tmp.path().join("alpha.md");
+    fs::write(&alpha, "First target word with hylomoprhism.\n\nSecond paragraph.").expect("write");
+
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![alpha]);
+    let _ = app.update(Message::SearchQueryChanged("target".into()));
+    app.flush_background_workers_sync();
+    assert_eq!(app.search.matches.len(), 1);
+
+    // Trigger autocomplete in block 1, then step to the search match in block 0.
+    app.set_active_cursor_and_mark(DocPos::new(1, 17), None);
+    for ch in " [@kant".chars() {
+        let stroke = if ch == ' ' {
+            KeyStroke::new(Key::Space, Modifiers::NONE)
+        } else {
+            KeyStroke::plain(ch)
+        };
+        app.dispatch_editor_key_stroke(stroke);
+    }
+    assert!(app.active_autocomplete_snapshot().is_some());
+
+    let _ = app.update(Message::StepSearchMatch { forward: true });
+    assert!(
+        app.active_autocomplete_snapshot().is_none(),
+        "StepSearchMatch cursor jump must dismiss active citation autocomplete"
+    );
+
+    // Re-trigger autocomplete in block 1, then jump to the spelling issue in block 0 (when dict is available).
+    let end_off = app.inspect_ui_state().active_doc_blocks[1].1.len();
+    app.set_active_cursor_and_mark(DocPos::new(1, end_off), None);
+    app.dispatch_editor_key_stroke(KeyStroke::plain('x'));
+    assert!(app.active_autocomplete_snapshot().is_some());
+    app.flush_background_workers_sync();
+    if !app.recompute_active_spell_issues().is_empty() {
+        let _ = app.update(Message::FocusSpellingIssueAt(0));
+        assert!(
+            app.active_autocomplete_snapshot().is_none(),
+            "FocusSpellingIssueAt cursor jump must dismiss active citation autocomplete"
+        );
+    }
+}
+
+#[test]
+fn splitting_pane_and_context_select_all_dismiss_citation_autocomplete() {
+    use folio_core::{DocPos, Key, KeyStroke, KeymapMode, Modifiers};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let alpha = tmp.path().join("alpha.md");
+    fs::write(&alpha, "First paragraph.\n\nSecond paragraph.").expect("write alpha");
+
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![alpha]);
+    let _ = app.update(Message::SetKeymap(KeymapMode::Emacs));
+
+    // 1. Trigger autocomplete in block 0, then ContextSelectAll (jumps cursor to end of block 1).
+    app.set_active_cursor_and_mark(DocPos::new(0, 16), None);
+    for ch in " [@kant".chars() {
+        let stroke = if ch == ' ' {
+            KeyStroke::new(Key::Space, Modifiers::NONE)
+        } else {
+            KeyStroke::plain(ch)
+        };
+        app.dispatch_editor_key_stroke(stroke);
+    }
+    assert!(app.active_autocomplete_snapshot().is_some());
+
+    let _ = app.update(Message::ContextSelectAll);
+    assert!(
+        app.active_autocomplete_snapshot().is_none(),
+        "ContextSelectAll jumping cursor to end of document must dismiss citation autocomplete"
+    );
+
+    // 2. Re-trigger autocomplete in block 0, then split pane below (C-x 2 moves focus to new pane at DocPos::ZERO).
+    let end0 = app.inspect_ui_state().active_doc_blocks[0].1.len();
+    app.set_active_cursor_and_mark(DocPos::new(0, end0), None);
+    app.dispatch_editor_key_stroke(KeyStroke::plain('x'));
+    assert!(app.active_autocomplete_snapshot().is_some());
+
+    app.dispatch_editor_key_stroke(KeyStroke::ctrl('x'));
+    app.dispatch_editor_key_stroke(KeyStroke::plain('2'));
+    assert!(
+        app.active_autocomplete_snapshot().is_none(),
+        "splitting a pane must dismiss citation autocomplete from the previous pane"
+    );
+}

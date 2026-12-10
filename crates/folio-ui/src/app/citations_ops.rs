@@ -292,6 +292,15 @@ impl FolioApp {
         trigger: CitationTrigger,
         caret_rect: Rect,
     ) -> Task<Message> {
+        if self.chrome.file_menu_open()
+            || self.chrome.settings_open()
+            || self.editing_citation.is_some()
+            || self.kill_ring_picker.is_some()
+            || self.input.focused_editor_pane.load(Ordering::Acquire) == 0
+        {
+            self.autocomplete = None;
+            return Task::none();
+        }
         let snap = self.search_index.load();
         let (manual_link, hits, exact_url_match, domains) =
             collect_autocomplete_hits(&snap, &trigger.query);
@@ -640,6 +649,17 @@ impl FolioApp {
         {
             self.hovered_block = None;
         }
+        if self.autocomplete.is_some()
+            && self.active_doc_id() == Some(doc_id)
+            && let Some(tab_arc) = self.active_tab_model()
+            && let Ok(tab) = tab_arc.lock()
+        {
+            let doc_handle = tab.doc.clone();
+            let cur = tab.session.cursor;
+            if doc_handle.read(|buf| crate::doc_widget::check_trigger(buf, cur).is_none()) {
+                self.autocomplete = None;
+            }
+        }
     }
 
     pub(super) fn suggest_for_word(&self, word: &str, max_results: usize) -> Vec<String> {
@@ -705,6 +725,7 @@ impl FolioApp {
             return Task::none();
         }
         let issue = issues[idx].clone();
+        self.dismiss_pane_popups();
         self.focused_spell_issue_idx = Some(idx);
         self.focused_spell_issue = Some((issue.block, issue.raw_range.clone()));
 
@@ -717,6 +738,7 @@ impl FolioApp {
                     tab.session.cursor =
                         doc.clamp_pos(DocPos::new(issue.block, issue.raw_range.end));
                     tab.session.clear_selection();
+                    tab.session.reset_kill_yank_chain();
                     tab.active_word_ghost = None;
                     let vh = f64::from(tab.last_viewport_height.max(160.0));
                     let max_scroll = (doc.total_height() - vh + 200.0).max(0.0);

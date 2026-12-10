@@ -863,9 +863,7 @@ impl FolioApp {
 
     fn open_citation_editor(&mut self, cite_key: String) -> Task<Message> {
         if let Some(cite) = self.search_index.load().get_by_key(&cite_key).cloned() {
-            self.chrome.close_settings();
-            self.dismiss_pane_popups();
-            self.hovered_citation = None;
+            self.dismiss_all_modals_and_popups();
             self.editing_citation = Some(CitationEditorState {
                 cite_key: cite.cite_key,
                 url: cite.url,

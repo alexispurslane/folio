@@ -324,8 +324,7 @@ impl FolioApp {
     fn update_workspace(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::NewTabInPane(pane_id) => {
-                self.chrome.active_overlay = ActiveChromeOverlay::None;
-                self.chrome.file_menu_sub = FileMenuSubmenu::None;
+                self.dismiss_all_modals_and_popups();
                 let doc_id = self.create_untitled_document();
                 let title = self.documents[&doc_id].title.clone();
                 let doc_handle = self.documents[&doc_id].doc.clone();
@@ -539,8 +538,8 @@ impl FolioApp {
                     self.chrome.close_file_menu();
                     return self.focus_editor();
                 }
+                self.dismiss_all_modals_and_popups();
                 self.chrome.open_file_menu();
-                self.dismiss_pane_popups();
                 Task::none()
             }
             Message::CloseFileMenu => {
@@ -898,6 +897,7 @@ impl FolioApp {
                     self.chrome.close_settings();
                     return self.focus_editor();
                 }
+                self.dismiss_all_modals_and_popups();
                 self.chrome.open_settings();
                 self.ensure_font_preview_fresh();
                 Task::none()
@@ -1045,6 +1045,7 @@ impl FolioApp {
                 let clamped_block = block_idx.min(doc.block_count().saturating_sub(1));
                 tab.session.cursor = DocPos::new(clamped_block, 0);
                 tab.session.clear_selection();
+                tab.session.reset_kill_yank_chain();
                 let top_pad = 48.0_f64;
                 let vh = f64::from(tab.last_viewport_height.max(160.0));
                 let block_y = doc.block_y_offset(clamped_block);

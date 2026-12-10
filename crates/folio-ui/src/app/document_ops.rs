@@ -3,8 +3,8 @@
 use super::citations_ops::StoreWriteOp;
 use super::widgets::load_document_from_text;
 use super::{
-    BlockMenuState, CachedImage, ContextMenuState, ExportFormat, FolioApp, KillRingPickerState,
-    LeftDrawer, Message, OpenDocument, RightDrawer,
+    ActiveChromeOverlay, BlockMenuState, CachedImage, ContextMenuState, ExportFormat,
+    FileMenuSubmenu, FolioApp, KillRingPickerState, LeftDrawer, Message, OpenDocument, RightDrawer,
 };
 use crate::doc_map::{
     DocumentMapCamera, DocumentMapMatches, DocumentMapSource, VIRTUAL_WINDOW_BLOCK_THRESHOLD,
@@ -48,6 +48,16 @@ impl FolioApp {
         self.block_drag = None;
         self.hovered_citation = None;
         self.autocomplete = None;
+    }
+
+    /// Single-owner overlay transition enforcing modal mutual exclusion: closes the File menu,
+    /// Settings modal, Citation Editor modal, Kill-Ring Picker modal, and all pane popups.
+    pub(super) fn dismiss_all_modals_and_popups(&mut self) {
+        self.chrome.active_overlay = ActiveChromeOverlay::None;
+        self.chrome.file_menu_sub = FileMenuSubmenu::None;
+        self.editing_citation = None;
+        self.kill_ring_picker = None;
+        self.dismiss_pane_popups();
     }
 
     /// Broadcasts one `ActiveSwitch` event on `DocumentIndexHub` so every subscribed worker
@@ -103,6 +113,7 @@ impl FolioApp {
 
     /// Transfers keyboard focus from the editor to the chrome text input identified by `id`.
     pub(super) fn focus_chrome_input(&mut self, id: &'static str) -> Task<Message> {
+        self.dismiss_pane_popups();
         self.input.focused_editor_pane.store(0, Ordering::Release);
         operation::focus(Id::new(id))
     }
@@ -323,7 +334,7 @@ impl FolioApp {
     pub(super) fn prepare_focused_context_tab(
         &mut self,
     ) -> Option<(PaneId, DocId, Arc<Mutex<crate::doc_widget::LiveTabModel>>)> {
-        self.context_menu = None;
+        self.dismiss_pane_popups();
         self.mark_editor_focused();
         let pane = self.workspace.focused_pane;
         let (doc_id, tab_arc) = self.active_tab_entry_and_model(pane)?;
@@ -677,7 +688,7 @@ impl FolioApp {
             EditorCommand::ToggleFocusDimming => return self.update(Message::CycleFocusDimming),
             EditorCommand::ToggleTypewriterScroll => return self.update(Message::ToggleTypewriter),
             EditorCommand::BrowseKillRing => {
-                self.autocomplete = None;
+                self.dismiss_all_modals_and_popups();
                 self.kill_ring_picker = Some(KillRingPickerState {
                     pane_id: pid,
                     query: String::new(),
@@ -791,12 +802,8 @@ impl FolioApp {
             );
         }
         self.ensure_document_images_loaded(id);
-        self.focused_spell_issue_idx = None;
-        self.focused_spell_issue = None;
-        self.activate_active_document_on_hub();
-        if self.chrome.outline_open {
-            self.refresh_active_doc_map();
-        }
+        self.dismiss_all_modals_and_popups();
+        self.on_active_document_changed();
         self.record_recent_file(path.clone());
         let words = self.documents.get(&id).map_or(0, |d| d.word_count);
         self.status_toast = format!("Opened {} ({words} words)", path.display());
@@ -1051,6 +1058,7 @@ impl FolioApp {
                     self.keymap_mode,
                 ))),
             );
+            self.dismiss_pane_popups();
         }
     }
 

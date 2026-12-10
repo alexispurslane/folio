@@ -263,6 +263,8 @@ impl FolioApp {
     /// Positions the active tab's cursor and optional selection mark cleanly (committing any
     /// transient `Image`/`Table` raw edit when moving off a block) and refreshes inline ghosts.
     pub fn set_active_cursor_and_mark(&mut self, cursor: DocPos, mark: Option<DocPos>) {
+        self.mark_editor_focused();
+        self.autocomplete = None;
         let Some(tab_arc) = self.active_tab_model() else {
             return;
         };
@@ -576,6 +578,24 @@ impl FolioApp {
     /// Returns `true` when the Kill-Ring Picker modal is open.
     pub fn is_kill_ring_picker_open(&self) -> bool {
         self.kill_ring_picker.is_some()
+    }
+
+    /// Returns `true` when keyboard focus currently belongs to an editor pane rather than a chrome input.
+    pub fn is_editor_focused(&self) -> bool {
+        self.input.focused_editor_pane.load(Ordering::Acquire) != 0
+    }
+
+    /// Returns `true` when the focused pane's live cursor currently sits on an active `[@` citation trigger.
+    pub fn active_cursor_has_valid_citation_trigger(&self) -> bool {
+        let Some(tab_arc) = self.active_tab_model() else {
+            return false;
+        };
+        let Ok(tab) = tab_arc.lock() else {
+            return false;
+        };
+        let doc_handle = tab.doc.clone();
+        let cur = tab.session.cursor;
+        doc_handle.read(|buf| check_trigger(buf, cur).is_some())
     }
 
     /// Returns a copy of the personal dictionary words currently loaded in `SpellWorker`.
