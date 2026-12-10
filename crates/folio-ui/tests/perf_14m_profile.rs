@@ -86,19 +86,22 @@ fn drive_single_keystroke(app: &mut FolioApp, ch: &str) -> (f64, f64, f64, f64, 
     (ms(t_view), ms(t_sim), ms(t_widget), ms(t_update), msg_count)
 }
 
-fn drive_named_key(app: &mut FolioApp, key: Named) -> f64 {
+fn drive_named_key(app: &mut FolioApp, key: Named) -> (f64, f64) {
     let t0 = Instant::now();
-    let mut sim = Simulator::with_size(
-        iced::Settings::default(),
-        Size::new(1280.0, 800.0),
-        app.view(),
-    );
+    let elem = app.view();
+    let t_view = t0.elapsed();
+    let mut sim = Simulator::with_size(iced::Settings::default(), Size::new(1280.0, 800.0), elem);
+    let t1 = Instant::now();
     sim.tap_key(keyboard::Key::Named(key));
     let msgs: Vec<Message> = sim.into_messages().collect();
     for m in msgs {
         let _ = app.update(m);
     }
-    ms(t0.elapsed())
+    let t_work = t1.elapsed();
+    let tf = Instant::now();
+    let _ = app.render_pane_frame(app.workspace.focused_pane, 1280.0, 800.0);
+    let t_frame = tf.elapsed();
+    (ms(t_view + t_work), ms(t_view + t_work + t_frame))
 }
 
 fn profile_isolated_components(path: &PathBuf) -> (FontLibrary, Arc<SpellDictionary>) {
@@ -125,10 +128,11 @@ fn profile_isolated_components(path: &PathBuf) -> (FontLibrary, Arc<SpellDiction
     );
 
     let t = Instant::now();
-    let raw = fs::read_to_string(path).expect("read monster_14m.md");
+    let raw = fs::read_to_string(path).expect("read profile markdown");
+    let raw_mb = raw.len() as f64 / (1024.0 * 1024.0);
     let (rss, hwm) = read_proc_mem_mib();
     println!(
-        "fs::read_to_string (97.1 MB):                {:8.2} ms | RSS={rss:.1} MiB HWM={hwm:.1} MiB",
+        "fs::read_to_string ({raw_mb:5.2} MB):              {:8.2} ms | RSS={rss:.1} MiB HWM={hwm:.1} MiB",
         ms(t.elapsed())
     );
 
@@ -198,6 +202,7 @@ fn profile_typing_suite(app: &mut FolioApp, label: &str) {
     let mut widget_ms = Vec::new();
     let mut update_ms = Vec::new();
     let mut frame_ms = Vec::new();
+    let mut e2e_ms = Vec::new();
     let mut total_msgs = 0usize;
 
     for ch in phrase.chars() {
@@ -213,10 +218,13 @@ fn profile_typing_suite(app: &mut FolioApp, label: &str) {
 
         let tf = Instant::now();
         let _ = app.render_pane_frame(app.workspace.focused_pane, 1280.0, 800.0);
-        frame_ms.push(ms(tf.elapsed()));
+        let f_ms = ms(tf.elapsed());
+        frame_ms.push(f_ms);
+        e2e_ms.push(v + w + u + f_ms);
     }
 
     println!("--- Typing ({label}, 20 chars, {total_msgs} msgs) ---");
+    summarize("  e2e keystroke + frame", &e2e_ms);
     summarize("  app total (view + widget + update)", &total_ms);
     summarize("    app.view() only", &view_ms);
     summarize("    Simulator::with_size() harness", &sim_ms);
@@ -228,8 +236,11 @@ fn profile_typing_suite(app: &mut FolioApp, label: &str) {
 #[test]
 #[ignore]
 fn profile_14m_torture_baseline() {
-    let path = PathBuf::from(TORTURE_PATH);
-    assert!(path.exists(), "missing torture file at {TORTURE_PATH}");
+    let path = PathBuf::from(
+        std::env::var("FOLIO_PROFILE_PATH").unwrap_or_else(|_| TORTURE_PATH.to_string()),
+    );
+    assert!(path.exists(), "missing profile file at {}", path.display());
+    println!("=== PROFILE TARGET: {} ===", path.display());
 
     let (fonts, spell_dict) = profile_isolated_components(&path);
 
@@ -247,6 +258,7 @@ fn profile_14m_torture_baseline() {
         load_sync_creds: false,
     });
     let boot_ms = ms(t_boot.elapsed());
+    let t_spell_cold = Instant::now();
     let (rss, hwm) = read_proc_mem_mib();
     println!(
         "FolioApp::boot_with_config:                  {boot_ms:8.2} ms | RSS={rss:.1} MiB HWM={hwm:.1} MiB"
@@ -260,11 +272,24 @@ fn profile_14m_torture_baseline() {
         ms(t.elapsed())
     );
 
-    let t = Instant::now();
-    let _ = app.render_pane_frame(pane, 1280.0, 800.0);
+    let mut warm_frames = Vec::new();
+    for _ in 0..20 {
+        let t = Instant::now();
+        let _ = app.render_pane_frame(pane, 1280.0, 800.0);
+        warm_frames.push(ms(t.elapsed()));
+    }
+    summarize("warm render_pane_frame (20x)", &warm_frames);
+
+    while app.services.spell_worker.has_pending_work()
+        && t_spell_cold.elapsed() < Duration::from_secs(30)
+    {
+        std::thread::sleep(Duration::from_millis(1));
+    }
     println!(
-        "second render_pane_frame (warm):             {:8.2} ms",
-        ms(t.elapsed())
+        "SpellWorker cold full-doc sweep:             {:8.2} ms (issues={} rev={})",
+        ms(t_spell_cold.elapsed()),
+        app.services.spell_cache.doc_issues().len(),
+        app.services.spell_cache.revision()
     );
 
     println!("\n=== 3. TYPING & BACKGROUND CONTENTION ===");
@@ -294,10 +319,14 @@ fn profile_14m_torture_baseline() {
     );
     profile_typing_suite(&mut app, "Outline OPEN");
 
-    let t_enter = drive_named_key(&mut app, Named::Enter);
-    let t_bs = drive_named_key(&mut app, Named::Backspace);
-    println!("Enter (Outline OPEN):                        {t_enter:8.2} ms");
-    println!("Backspace (Outline OPEN):                    {t_bs:8.2} ms");
+    let (t_enter_upd, t_enter_tot) = drive_named_key(&mut app, Named::Enter);
+    let (t_bs_upd, t_bs_tot) = drive_named_key(&mut app, Named::Backspace);
+    println!(
+        "Enter (Outline OPEN):                        upd={t_enter_upd:6.2} ms  total={t_enter_tot:6.2} ms"
+    );
+    println!(
+        "Backspace (Outline OPEN):                    upd={t_bs_upd:6.2} ms  total={t_bs_tot:6.2} ms"
+    );
 
     // Search OPEN with active query while typing
     let t = Instant::now();
@@ -311,7 +340,7 @@ fn profile_14m_torture_baseline() {
     let t_search = Instant::now();
     while app.search.scanning && t_search.elapsed() < Duration::from_secs(10) {
         let _ = app.update(Message::ConvergenceTick);
-        std::thread::sleep(Duration::from_millis(15));
+        std::thread::sleep(Duration::from_millis(1));
     }
     println!(
         "Search 'foundations' finished ({} hits): {:8.2} ms",
@@ -322,7 +351,10 @@ fn profile_14m_torture_baseline() {
     // Focus back to editor and type with Search active
     let _ = app.update(Message::SelectLeftDrawer(LeftDrawer::Outline));
     profile_typing_suite(&mut app, "Outline OPEN + active Search query");
+    profile_navigation_and_workers(&mut app, pane);
+}
 
+fn profile_navigation_and_workers(app: &mut FolioApp, pane: folio_ui::workspace::PaneId) {
     // Scroll jumps via JumpToBlock (0%, 50%, 99%)
     println!("\n=== 4. SCROLLING, JUMPING & MAP INTERACTIONS ===");
     let block_count = app
@@ -363,18 +395,20 @@ fn profile_14m_torture_baseline() {
         app.services.spell_cache.revision()
     );
 
-    // Measure warm single-keystroke full-document spell re-sweep!
-    let _ = drive_single_keystroke(&mut app, "x");
+    // Measure warm single-keystroke incremental spell + search re-sweep!
+    let _ = drive_single_keystroke(app, "x");
     let t_resweep = Instant::now();
-    while app.services.spell_worker.has_pending_work()
+    while (app.services.spell_worker.has_pending_work()
+        || app.services.search_worker.has_pending_work())
         && t_resweep.elapsed() < Duration::from_secs(5)
     {
-        std::thread::sleep(Duration::from_millis(2));
+        std::thread::sleep(Duration::from_millis(1));
     }
     println!(
-        "SpellWorker warm single-edit re-sweep:       {:8.2} ms (pending={})",
+        "Warm single-edit spell+search patch:         {:8.2} ms (spell_pending={} search_pending={})",
         ms(t_resweep.elapsed()),
-        app.services.spell_worker.has_pending_work()
+        app.services.spell_worker.has_pending_work(),
+        app.services.search_worker.has_pending_work()
     );
     println!(
         "HeightWorker cached shaped entries:          {}",

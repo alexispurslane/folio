@@ -55,25 +55,13 @@ Every paragraph, heading, bullet item, numbered item, quote, code block, display
 
 ### Performance
 
-Folio is engineered so a 200,000-word book feels as responsive as a one-page note. Text edits inside a block scale logarithmically with block length (`O(log N)`), and structural edits across the document (inserting, deleting, splitting, or reordering blocks) scale logarithmically with block count (`O(log B)`). Only the paragraphs visible on screen are shaped during typing or scrolling, while document height measurement, spellcheck, citation lookup, and browser sync all run off the UI thread over immutable snapshots so typing never stalls.
+Folio keeps interactive editing in `O(viewport)` and `O(log B)` so a multi-million-word manuscript feels as responsive as a short novella. Text edits inside a block scale logarithmically with block length (`O(log N)`), and structural edits across the document (inserting, deleting, splitting, or reordering blocks) scale logarithmically with block count (`O(log B)`). Only the blocks visible on screen shape during typing or scrolling. Height measurement, spellcheck, regex search, citation indexing, and browser sync all run off the UI thread over immutable snapshots so typing never stalls.
 
-Spellcheck follows the same design: all 886,841 English, academic, and philosophy word forms are compiled ahead of time into a compact **4.7 MB** read-only binary dictionary that loads straight from disk with zero text parsing. Scanning every word of a 200,000-word manuscript takes **27.6 ms** (**138 ns per word**), ranking spelling suggestions takes **0.94 ms**, and the background spellcheck worker prioritizes paragraphs currently on screen so red underlines and inline hints appear immediately without touching the UI thread.
+To set a concrete worst-case floor, Folio is profiled against a 14,000,000-word torture manuscript (`97.1 MB`, `649,476` blocks, `108,246` headings, and `36,082` images, display LaTeX equations, code blocks, and tables) alongside a homologous `35,000`-word novella (`1,620` blocks, `90` images) using the full bundled `886,834`-word binary FST dictionary (`4.9 MB` on disk). Across that `400×` increase in size, typing (`0.48 ms` p50), cached scrolling (`0.01 ms`), and opening the virtualized Document Map (`0.24 ms`) stay flat under `1 ms`, while parallel whole-document regex search (`28.9 ms`) and full spellcheck (`200.8 ms`) complete off the UI thread.
+
+![Folio performance and asymptotic scaling from a 35K-word novella to a 14M-word, 649K-block, 36K-image torture test](docs/screenshots/performance-scaling.png)
 
 ![Folio displaying a 205,590-word manuscript across 24 chapters with live Outline navigation and bottom metrics HUD](docs/screenshots/performance.png)
-
-Measured in release mode on `x86_64-linux` against a generated 200,000-word (~1.3 MB) manuscript, the full 886,841-word dictionary, and a 50,000-bookmark library:
-
-| Workload | Target budget | Measured (release) |
-|---|---|---|
-| Open 200,000-word Markdown file to first frame | < 16 ms | 6.74 ms |
-| Keystroke edit + paragraph reshape + viewport frame | < 2 ms | 0.35 ms |
-| Smooth scroll frame over cached blocks | < 1 ms | 0.032 ms |
-| Viewport resize + reflow first frame | < 16 ms | 0.92 ms |
-| Full-document spellcheck scan across 200,000 words | off UI thread | 27.6 ms (138 ns/word) |
-| Ranked spelling suggestions for a misspelled word | < 5 ms | 0.94 ms |
-| Fuzzy citation search across 50,000 bookmarks | < 5 ms | 0.62 ms |
-| Extract 50 scattered citations from 200,000 words | < 250 µs | 2.4 µs |
-| Update managed bibliography for 50 cited entries | < 1 ms | 41.6 µs |
 
 ### High-assurance development
 
