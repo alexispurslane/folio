@@ -86,14 +86,7 @@ impl DocumentBuffer {
             BlockSumTree::from_block_chunks(block_chunks)
         };
 
-        Ok(Self {
-            tree,
-            version: 1,
-            next_id,
-            undo_log: Vec::new(),
-            undo_cursor: None,
-            redo_indices: Vec::new(),
-        })
+        Ok(Self::from_tree(tree, next_id))
     }
 
     /// Serializes the document to native `.folio` pretty JSON preserving all typed blocks 1:1

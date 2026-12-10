@@ -1,6 +1,6 @@
 use folio_core::{
-    BlockEvalCache, BlockEvalJob, BlockEvalPool, DocPos, DocumentBuffer, EvalCancelToken,
-    extract_document_citations,
+    BlockEvalCache, BlockEvalJob, BlockEvalPool, ComposedBlockDelta, DocPos, DocumentBuffer,
+    EvalCancelToken, extract_document_citations,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -417,4 +417,116 @@ fn pool_map_parallel_executes_concurrently_on_multiple_threads() {
         distinct.len() >= 2,
         "4-thread pool must run tasks concurrently on at least 2 distinct threads"
     );
+}
+
+#[test]
+fn citations_version_stays_constant_on_prose_edits_and_bumps_when_citations_change() {
+    let mut doc =
+        DocumentBuffer::from_markdown("First prose paragraph.\n\nSecond prose paragraph.");
+    let v0 = doc.citations_version();
+    assert_eq!(v0, doc.snapshot().citations_version());
+
+    // Ordinary prose edit leaves citations_version untouched.
+    doc.insert_text(DocPos::new(0, 5), " edited");
+    assert_eq!(doc.citations_version(), v0);
+
+    // Splitting an uncited block in an uncited document leaves citations_version untouched.
+    doc.smart_enter(DocPos::new(0, 5), None);
+    assert_eq!(doc.citations_version(), v0);
+
+    // Moving an uncited block in an uncited document leaves citations_version untouched.
+    doc.move_block(0, 2, DocPos::new(0, 0));
+    assert_eq!(doc.citations_version(), v0);
+
+    // Inserting a citation bumps citations_version.
+    let end0 = doc.block_text_len(0);
+    doc.insert_text(DocPos::new(0, end0), " [@smith2020]");
+    let v1 = doc.citations_version();
+    assert!(v1 > v0, "adding a citation must bump citations_version");
+
+    // Editing plain prose in a DIFFERENT uncited block of a cited doc leaves citations_version untouched.
+    let end1 = doc.block_text_len(1);
+    doc.insert_text(DocPos::new(1, end1), " more prose");
+    assert_eq!(
+        doc.citations_version(),
+        v1,
+        "prose edit in an uncited block of a cited doc must not bump citations_version"
+    );
+
+    // Editing inside the citation key bumps citations_version.
+    let len0 = doc.block_text_len(0);
+    doc.replace_range(
+        DocPos::new(0, len0 - 2)..DocPos::new(0, len0 - 1),
+        "1",
+        DocPos::new(0, len0 - 1),
+    );
+    let v2 = doc.citations_version();
+    assert!(
+        v2 > v1,
+        "modifying a citation key must bump citations_version"
+    );
+
+    // Moving a block that contains a citation bumps citations_version.
+    doc.move_block(0, 2, DocPos::new(0, 0));
+    let v3 = doc.citations_version();
+    assert!(v3 > v2, "moving a cited block must bump citations_version");
+
+    // Undo of the cited block move bumps citations_version again.
+    let _ = doc.undo();
+    assert!(doc.citations_version() > v3);
+}
+
+#[test]
+fn snapshot_composed_delta_tracks_single_edits_splits_merges_and_coalesced_sequences() {
+    let mut doc = DocumentBuffer::from_markdown("Alpha\n\nBeta\n\nGamma\n\nDelta");
+    let other = DocumentBuffer::from_markdown("Other doc");
+    assert_ne!(doc.buffer_id(), other.buffer_id());
+    assert_eq!(doc.snapshot().buffer_id(), doc.buffer_id());
+
+    let v0 = doc.version();
+    assert_eq!(doc.snapshot().composed_delta_since(v0), Some(None));
+
+    // In-block edit at block 1: (start=1, old_len=1, new_len=1).
+    doc.insert_text(DocPos::new(1, 4), "!");
+    let v1 = doc.version();
+    assert_eq!(
+        doc.snapshot().composed_delta_since(v0),
+        Some(Some(ComposedBlockDelta {
+            start_block: 1,
+            old_len: 1,
+            new_len: 1,
+        }))
+    );
+
+    // Coalesced smart_enter split at block 1 followed by typing in the new block 2:
+    // composed delta over v1 -> v3 is (start=1, old_len=1, new_len=2).
+    doc.smart_enter(DocPos::new(1, 2), None);
+    doc.insert_text(DocPos::new(2, 0), "prefix ");
+    let v3 = doc.version();
+    assert_eq!(
+        doc.snapshot().composed_delta_since(v1),
+        Some(Some(ComposedBlockDelta {
+            start_block: 1,
+            old_len: 1,
+            new_len: 2,
+        }))
+    );
+
+    // Backspace merge of blocks 1 and 2 back into 1: (start=1, old_len=2, new_len=1).
+    doc.smart_backspace(DocPos::new(2, 0), None);
+    assert_eq!(
+        doc.snapshot().composed_delta_since(v3),
+        Some(Some(ComposedBlockDelta {
+            start_block: 1,
+            old_len: 2,
+            new_len: 1,
+        }))
+    );
+
+    // More than 64 versions elapsing exceeds retained history and returns None (full sweep fallback).
+    let v_before_burst = doc.version();
+    for _ in 0..70 {
+        doc.insert_text(DocPos::new(0, 0), "a");
+    }
+    assert_eq!(doc.snapshot().composed_delta_since(v_before_burst), None);
 }

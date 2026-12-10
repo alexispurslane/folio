@@ -445,14 +445,8 @@ impl FolioApp {
                 doc_id,
                 word_count,
                 block_count,
-                citation_touched,
                 ..
-            } => self.handle_document_mutated(
-                DocId(doc_id),
-                word_count,
-                block_count,
-                citation_touched,
-            ),
+            } => self.handle_document_mutated(DocId(doc_id), word_count, block_count),
             DocumentSignal::AppCommand { pane_id, command } => {
                 self.handle_app_command(PaneId(pane_id), command)
             }
@@ -564,7 +558,6 @@ impl FolioApp {
         id: DocId,
         word_count: usize,
         block_count: usize,
-        citation_touched: bool,
     ) -> Task<Message> {
         let delta_words = self
             .documents
@@ -591,11 +584,7 @@ impl FolioApp {
                 self.refresh_active_outline();
             }
         }
-        if citation_touched {
-            self.refresh_document_citations(id, false)
-        } else {
-            Task::none()
-        }
+        self.refresh_document_citations(id, false)
     }
 
     fn handle_app_command(&mut self, pid: PaneId, command: EditorCommand) -> Task<Message> {
@@ -704,6 +693,7 @@ impl FolioApp {
                 word_count: words,
                 paragraph_count: paragraphs,
                 citations: Vec::new(),
+                citations_version: 0,
                 formatted: FormattedDocumentCitations::default(),
                 headings,
                 outline_version,
@@ -764,6 +754,7 @@ impl FolioApp {
                 word_count: words,
                 paragraph_count: paragraphs,
                 citations: cites,
+                citations_version: 0,
                 formatted: FormattedDocumentCitations::default(),
                 headings,
                 outline_version,

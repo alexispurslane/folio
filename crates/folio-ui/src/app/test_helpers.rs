@@ -76,7 +76,6 @@ impl FolioApp {
                 version,
                 word_count,
                 block_count,
-                citation_touched: true,
             }));
             self.resubmit_active_spell_job();
         }

@@ -44,6 +44,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// caches when multiple documents are open across tabs or split panes.
 static NEXT_GLOBAL_BLOCK_GEN: AtomicU64 = AtomicU64::new(1);
 
+/// Process-wide monotonic identity for each `DocumentBuffer` so incremental workers never
+/// replay deltas across distinct documents that happen to share the same `version`.
+static NEXT_GLOBAL_BUFFER_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Maximum recent version transitions retained on `DocumentBuffer` / `DocumentSnapshot`
+/// for incremental worker patching before falling back to a full parallel `BlockEvalPool` sweep.
+const MAX_RECENT_DELTAS: usize = 64;
+
+#[inline]
+fn alloc_buffer_id() -> u64 {
+    NEXT_GLOBAL_BUFFER_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 #[inline]
 pub(super) fn alloc_block_generation() -> u64 {
     NEXT_GLOBAL_BLOCK_GEN.fetch_add(1, Ordering::Relaxed)
@@ -52,6 +65,82 @@ pub(super) fn alloc_block_generation() -> u64 {
 #[inline]
 pub(super) fn alloc_block_generation_batch(count: u64) -> u64 {
     NEXT_GLOBAL_BLOCK_GEN.fetch_add(count, Ordering::Relaxed)
+}
+
+/// One contiguous block-range transition from `from_version` to `to_version`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockDelta {
+    pub from_version: u64,
+    pub to_version: u64,
+    pub start_block: usize,
+    pub old_len: usize,
+    pub new_len: usize,
+}
+
+/// Net minimal contiguous block splice obtained by composing one or more sequential `BlockDelta`s.
+///
+/// Invariants relative to the base document `D_0` and target snapshot `D_k`:
+/// - Blocks `0..start_block` are unchanged in both index and `generation`.
+/// - Blocks `(start_block + new_len)..D_k.len()` match `(start_block + old_len)..D_0.len()`
+///   shifted by `new_len as isize - old_len as isize`.
+/// - Only blocks `start_block..(start_block + new_len)` require re-evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ComposedBlockDelta {
+    pub start_block: usize,
+    pub old_len: usize,
+    pub new_len: usize,
+}
+
+impl ComposedBlockDelta {
+    /// Net block-count change (`new_len - old_len`) applied to all blocks at or after `old_end()`.
+    #[inline]
+    pub fn block_shift(self) -> isize {
+        self.new_len as isize - self.old_len as isize
+    }
+
+    /// Exclusive upper index of the replaced slice in the previous document version.
+    #[inline]
+    pub fn old_end(self) -> usize {
+        self.start_block + self.old_len
+    }
+
+    /// Exclusive upper index of the newly dirty slice in the current document snapshot.
+    #[inline]
+    pub fn new_end(self) -> usize {
+        self.start_block + self.new_len
+    }
+}
+
+/// Composes a contiguous slice of `BlockDelta`s into one minimal `ComposedBlockDelta`.
+pub fn compose_block_deltas(deltas: &[BlockDelta]) -> Option<ComposedBlockDelta> {
+    let first = *deltas.first()?;
+    let mut lo = first.start_block;
+    let mut old_len = first.old_len;
+    let mut new_len = first.new_len;
+
+    for d in &deltas[1..] {
+        let start = d.start_block;
+        if start < lo {
+            let prefix = lo - start;
+            lo = start;
+            old_len += prefix;
+            new_len += prefix;
+        }
+        let d_old_end = start + d.old_len;
+        let cur_new_end = lo + new_len;
+        if d_old_end > cur_new_end {
+            let suffix = d_old_end - cur_new_end;
+            old_len += suffix;
+            new_len += suffix;
+        }
+        new_len = new_len - d.old_len + d.new_len;
+    }
+
+    Some(ComposedBlockDelta {
+        start_block: lo,
+        old_len,
+        new_len,
+    })
 }
 
 /// Result returned after any mutating document operation or undo/redo step.
@@ -148,12 +237,65 @@ macro_rules! delegate_sum_tree_queries {
 /// O(1) lock-free immutable document snapshot backed by `BlockSumTree` (single `Arc::clone`).
 #[derive(Debug, Clone)]
 pub struct DocumentSnapshot {
+    pub buffer_id: u64,
     pub version: u64,
+    pub citations_version: u64,
     tree: BlockSumTree,
+    recent_deltas: Arc<Vec<BlockDelta>>,
 }
 
 impl DocumentSnapshot {
     delegate_sum_tree_queries!();
+
+    /// Unique identity of the `DocumentBuffer` that produced this snapshot.
+    #[inline]
+    pub fn buffer_id(&self) -> u64 {
+        self.buffer_id
+    }
+
+    /// Monotonic counter incremented only when a document mutation alters citations.
+    #[inline]
+    pub fn citations_version(&self) -> u64 {
+        self.citations_version
+    }
+
+    /// Returns the exact contiguous `BlockDelta` slice from `from_version` to `self.version`,
+    /// or `None` if `from_version` fell outside the retained tail or is ahead of `self.version`.
+    pub fn deltas_since(&self, from_version: u64) -> Option<&[BlockDelta]> {
+        if from_version == self.version {
+            return Some(&[]);
+        }
+        if from_version > self.version {
+            return None;
+        }
+        let idx = self
+            .recent_deltas
+            .iter()
+            .position(|d| d.from_version == from_version)?;
+        let slice = &self.recent_deltas[idx..];
+        let mut cur = from_version;
+        for d in slice {
+            if d.from_version != cur {
+                return None;
+            }
+            cur = d.to_version;
+        }
+        (cur == self.version).then_some(slice)
+    }
+
+    /// Composes all edits from `from_version` to `self.version` into one `ComposedBlockDelta`.
+    ///
+    /// Returns:
+    /// - `Some(None)` when `from_version == self.version` (zero edits).
+    /// - `Some(Some(delta))` when every intermediate version transition is retained.
+    /// - `None` when a full document rescan is required.
+    pub fn composed_delta_since(&self, from_version: u64) -> Option<Option<ComposedBlockDelta>> {
+        let slice = self.deltas_since(from_version)?;
+        if slice.is_empty() {
+            return Some(None);
+        }
+        Some(compose_block_deltas(slice))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -209,15 +351,32 @@ pub(super) struct SpliceOp {
 /// `ropey::Rope` text) plus lossless Emacs append-only undo log.
 #[derive(Debug, Clone)]
 pub struct DocumentBuffer {
+    buffer_id: u64,
     tree: BlockSumTree,
     version: u64,
+    citations_version: u64,
     next_id: u64,
     undo_log: Vec<UndoRecord>,
     undo_cursor: Option<usize>,
     redo_indices: Vec<usize>,
+    recent_deltas: Arc<Vec<BlockDelta>>,
 }
 
 impl DocumentBuffer {
+    pub(super) fn from_tree(tree: BlockSumTree, next_id: u64) -> Self {
+        Self {
+            buffer_id: alloc_buffer_id(),
+            tree,
+            version: 1,
+            citations_version: 1,
+            next_id,
+            undo_log: Vec::new(),
+            undo_cursor: None,
+            redo_indices: Vec::new(),
+            recent_deltas: Arc::new(Vec::new()),
+        }
+    }
+
     /// Bulk-builds a `DocumentBuffer` from typed `BlockData` items in O(B) time,
     /// fanning out metadata extraction and `BlockSumTree` leaf building across cores on large inputs.
     pub fn from_blocks(raw_blocks: Vec<BlockData>) -> Self {
@@ -236,14 +395,7 @@ impl DocumentBuffer {
         if total < 4_096 || workers <= 1 {
             let base_gen = alloc_block_generation_batch(total as u64);
             let nodes = build_block_arcs(list, 1, base_gen);
-            return Self {
-                tree: BlockSumTree::from_blocks(nodes),
-                version: 1,
-                next_id: total as u64 + 1,
-                undo_log: Vec::new(),
-                undo_cursor: None,
-                redo_indices: Vec::new(),
-            };
+            return Self::from_tree(BlockSumTree::from_blocks(nodes), total as u64 + 1);
         }
 
         let chunk_count = workers.min(total / 2_048).max(1);
@@ -262,14 +414,10 @@ impl DocumentBuffer {
             build_block_arcs(chunk, id0, gen0)
         });
 
-        Self {
-            tree: BlockSumTree::from_block_chunks(block_chunks),
-            version: 1,
-            next_id: total as u64 + 1,
-            undo_log: Vec::new(),
-            undo_cursor: None,
-            redo_indices: Vec::new(),
-        }
+        Self::from_tree(
+            BlockSumTree::from_block_chunks(block_chunks),
+            total as u64 + 1,
+        )
     }
 
     /// Parses standard Markdown text into a typed two-level persistent block document,
@@ -325,18 +473,23 @@ impl DocumentBuffer {
             wrap_prepared_blocks(chunk, id0, gen0)
         });
 
-        Self {
-            tree: BlockSumTree::from_block_chunks(block_chunks),
-            version: 1,
-            next_id: total as u64 + 1,
-            undo_log: Vec::new(),
-            undo_cursor: None,
-            redo_indices: Vec::new(),
-        }
+        Self::from_tree(
+            BlockSumTree::from_block_chunks(block_chunks),
+            total as u64 + 1,
+        )
+    }
+
+    pub fn buffer_id(&self) -> u64 {
+        self.buffer_id
     }
 
     pub fn version(&self) -> u64 {
         self.version
+    }
+
+    /// Monotonic counter incremented only when a document mutation alters citations.
+    pub fn citations_version(&self) -> u64 {
+        self.citations_version
     }
 
     delegate_sum_tree_queries!();
@@ -429,8 +582,11 @@ impl DocumentBuffer {
     /// Creates an O(1) lock-free immutable snapshot via a single root `Arc::clone`.
     pub fn snapshot(&self) -> DocumentSnapshot {
         DocumentSnapshot {
+            buffer_id: self.buffer_id,
             version: self.version,
+            citations_version: self.citations_version,
             tree: self.tree.clone(),
+            recent_deltas: Arc::clone(&self.recent_deltas),
         }
     }
 
@@ -577,6 +733,35 @@ impl DocumentBuffer {
         }
     }
 
+    pub(super) fn range_has_citations(&self, range: Range<usize>) -> bool {
+        self.citation_count() > 0 && self.iter_blocks(range).any(|b| !b.citations.is_empty())
+    }
+
+    pub(super) fn record_mutation(
+        &mut self,
+        start_block: usize,
+        old_len: usize,
+        new_len: usize,
+        citations_changed: bool,
+    ) {
+        let from_version = self.version;
+        self.version += 1;
+        if citations_changed {
+            self.citations_version += 1;
+        }
+        let log = Arc::make_mut(&mut self.recent_deltas);
+        if log.len() >= MAX_RECENT_DELTAS {
+            log.remove(0);
+        }
+        log.push(BlockDelta {
+            from_version,
+            to_version: self.version,
+            start_block,
+            old_len,
+            new_len,
+        });
+    }
+
     pub(super) fn apply_edit_text(
         &mut self,
         block_idx: usize,
@@ -584,7 +769,7 @@ impl DocumentBuffer {
         replacement: &str,
     ) -> String {
         let next_gen = alloc_block_generation();
-        let removed = self
+        let (removed, cites_changed) = self
             .tree
             .update_at(block_idx, |b| {
                 let (rem, delta) = b
@@ -594,16 +779,18 @@ impl DocumentBuffer {
                     Some(d) => (b.word_count as isize + d).max(0) as usize,
                     None => b.data.count_words(),
                 };
-                b.citations = extract_block_citations(&b.data);
+                let new_citations = extract_block_citations(&b.data);
+                let cites_changed = b.citations != new_citations;
+                b.citations = new_citations;
                 // Keep the previous measured height as the initial estimate while marking
                 // the block stale so lower blocks never bounce down/up on a keystroke frame.
                 let prev_h = b.height().max(16.0);
                 b.height_state = HeightState::Estimated(prev_h);
                 b.generation = next_gen;
-                rem
+                (rem, cites_changed)
             })
             .expect("block index in bounds");
-        self.version += 1;
+        self.record_mutation(block_idx, 1, 1, cites_changed);
         removed
     }
 
@@ -613,11 +800,20 @@ impl DocumentBuffer {
         remove_count: usize,
         inserted: &[BlockData],
     ) -> Range<usize> {
-        let end = (start + remove_count).min(self.block_count());
+        let old_total = self.block_count();
+        let end = (start + remove_count).min(old_total);
+        let actual_old_len = end - start;
+        let had_any_cites = self.citation_count() > 0;
+        let removed_had_cites = self.range_has_citations(start..end);
+
+        let mut inserted_had_cites = false;
         let mut new_nodes = Vec::with_capacity(inserted.len());
         for data in inserted {
             let word_count = data.count_words();
             let citations = extract_block_citations(data);
+            if !citations.is_empty() {
+                inserted_had_cites = true;
+            }
             let est = data.estimate_height_px();
             let id = self.next_id;
             self.next_id += 1;
@@ -655,8 +851,14 @@ impl DocumentBuffer {
             );
         }
 
-        self.version += 1;
-        start..(start + inserted.len().max(1)).min(self.block_count())
+        let new_total = self.tree.len();
+        let actual_new_len =
+            (new_total as isize - old_total as isize + actual_old_len as isize).max(0) as usize;
+        let cites_changed = removed_had_cites
+            || inserted_had_cites
+            || (had_any_cites && actual_new_len != actual_old_len);
+        self.record_mutation(start, actual_old_len, actual_new_len, cites_changed);
+        start..(start + actual_new_len.max(1)).min(new_total)
     }
 
     fn apply_inverse(&mut self, op: &BlockUndoOp) -> (BlockUndoOp, Range<usize>) {
@@ -724,10 +926,11 @@ impl DocumentBuffer {
                 let len = self.block_count();
                 let cur_from = (*to).min(len.saturating_sub(1));
                 let cur_to = (*from).min(len.saturating_sub(1));
-                self.tree.move_block(cur_from, cur_to);
-                self.version += 1;
                 let lo = cur_from.min(cur_to);
-                let hi = (cur_from.max(cur_to) + 1).min(self.block_count());
+                let hi = (cur_from.max(cur_to) + 1).min(len);
+                let cites_changed = self.range_has_citations(lo..hi);
+                self.tree.move_block(cur_from, cur_to);
+                self.record_mutation(lo, hi - lo, hi - lo, cites_changed);
                 (
                     BlockUndoOp::MoveBlock {
                         from: cur_from,
@@ -746,10 +949,11 @@ impl DocumentBuffer {
                 let max_start = count.saturating_sub(span);
                 let cur_from = (*to_start).min(max_start);
                 let cur_to = (*from_start).min(max_start);
-                self.tree.move_block_range(cur_from, span, cur_to);
-                self.version += 1;
                 let lo = cur_from.min(cur_to);
                 let hi = (cur_from.max(cur_to) + span).min(count);
+                let cites_changed = self.range_has_citations(lo..hi);
+                self.tree.move_block_range(cur_from, span, cur_to);
+                self.record_mutation(lo, hi - lo, hi - lo, cites_changed);
                 (
                     BlockUndoOp::MoveBlockRange {
                         from_start: cur_from,

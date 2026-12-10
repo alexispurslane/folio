@@ -464,12 +464,17 @@ impl FolioApp {
             };
             open.word_count = buf.total_words();
             open.paragraph_count = buf.non_empty_block_count();
-            let occs = extract_document_citations(&buf);
+            let buf_cite_ver = buf.citations_version();
             let bib_count = buf.bibliography_entry_count();
-            let same_items = citation_items_equal(&occs, &open.citations);
             let bib_matches = bib_count == open.formatted.entries.len();
+            if !force_reformat && open.citations_version == buf_cite_ver && bib_matches {
+                return Task::none();
+            }
+            let occs = extract_document_citations(&buf);
+            let same_items = citation_items_equal(&occs, &open.citations);
             if !force_reformat && same_items && bib_matches {
                 open.citations = occs;
+                open.citations_version = buf_cite_ver;
                 return Task::none();
             }
             open.citation_job_seq = open.citation_job_seq.wrapping_add(1);
@@ -536,11 +541,16 @@ impl FolioApp {
             let Ok(buf) = open.doc.lock() else {
                 return;
             };
-            let occs = extract_document_citations(&buf);
+            let buf_cite_ver = buf.citations_version();
             let bib_count = buf.bibliography_entry_count();
-            if citation_items_equal(&occs, &open.citations)
-                && bib_count == open.formatted.entries.len()
-            {
+            let bib_matches = bib_count == open.formatted.entries.len();
+            if open.citations_version == buf_cite_ver && bib_matches {
+                return;
+            }
+            let occs = extract_document_citations(&buf);
+            if citation_items_equal(&occs, &open.citations) && bib_matches {
+                open.citations = occs;
+                open.citations_version = buf_cite_ver;
                 return;
             }
             open.citation_job_seq = open.citation_job_seq.wrapping_add(1);
@@ -579,6 +589,7 @@ impl FolioApp {
                 let changed = reconcile_bibliography(&mut buf, &formatted.heading_title, &specs);
                 open.word_count = buf.total_words();
                 open.paragraph_count = buf.non_empty_block_count();
+                open.citations_version = buf.citations_version();
                 (changed, buf.block_count())
             } else {
                 (false, 0)

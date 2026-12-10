@@ -410,6 +410,7 @@ pub struct OpenDocument {
     pub word_count: usize,
     pub paragraph_count: usize,
     pub citations: Vec<CitationOccurrence>,
+    pub citations_version: u64,
     pub formatted: FormattedDocumentCitations,
     pub headings: Vec<HeadingEntry>,
     pub outline_version: u64,
@@ -983,6 +984,7 @@ fn build_initial_document(
             word_count: first_words,
             paragraph_count: first_paragraphs,
             citations: first_cites,
+            citations_version: 0,
             formatted: FormattedDocumentCitations::default(),
             headings: first_headings,
             outline_version: first_version,
@@ -1439,8 +1441,7 @@ impl FolioApp {
     fn subscription(&self) -> Subscription<Message> {
         let mut subs = Vec::new();
 
-        // Poll rapidly (30 ms) while async search or Replace All is streaming, 75 ms for
-        // height/spell/favicon background work, and zero wakeups when completely idle.
+        // Poll 30 ms for active search/images, 75 ms for height/spell/favicons, 0 when idle.
         let search_busy = self.services.search_worker.has_pending_work()
             || self.last_search_revision != self.services.search_cache.revision()
             || self.search.replace_all_in_flight.is_some();
@@ -1477,8 +1478,7 @@ impl FolioApp {
             }));
         }
 
-        // Track Shift modifier state and handle Escape dismissal via one always-on keyboard
-        // subscription so opening/closing modals never races dynamic subscription activation.
+        // Track Shift and Escape via one always-on subscription to avoid modal activation races.
         subs.push(event::listen_with(map_global_keyboard_event));
 
         // Allow immediate Backspace/Delete on selected blocks while the Block Action Menu is open.

@@ -111,7 +111,6 @@ pub enum DocumentSignal {
         version: u64,
         word_count: usize,
         block_count: usize,
-        citation_touched: bool,
     },
     StatusChanged {
         pane_id: u64,
