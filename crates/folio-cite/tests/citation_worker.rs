@@ -77,11 +77,16 @@ fn citation_worker_formats_broadcast_edits_emits_writeback_and_stops_at_fixed_po
     assert!(cache.doc_output(1).occurrences.is_empty());
     assert!(hub.drain_writebacks(16).is_empty());
 
+    let epoch_before_add = cache.labels_epoch();
     // Add a citation via SharedDocument::edit -> automatic broadcast!
     shared.edit(EditOrigin::User, |doc| {
         doc.insert_text(DocPos::new(0, 16), " See [@smith2020].");
     });
     wait_idle(&worker);
+    assert!(
+        cache.labels_epoch() > epoch_before_add,
+        "adding a new citation via user edit must bump labels_epoch"
+    );
 
     let out = cache.doc_output(1);
     assert_eq!(out.occurrences.len(), 1);
@@ -120,6 +125,8 @@ fn citation_worker_patches_incrementally_and_skips_reformat_on_prose_edit() {
         vec![sample_citation("smith2020", "Alice Smith", "Book One")],
     )));
     let cache = Arc::new(SharedCitationCache::new());
+    let usages_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let usages_cb = Arc::clone(&usages_calls);
     let worker = Arc::new(CitationWorker::spawn(
         Arc::clone(&cache),
         Arc::clone(&index),
@@ -128,7 +135,12 @@ fn citation_worker_patches_incrementally_and_skips_reformat_on_prose_edit() {
             style: CitationStyle::Mla,
             placement: BibliographyPlacement::Bibliography,
         },
-        CitationWorkerHooks::default(),
+        CitationWorkerHooks {
+            on_usages_changed: Some(Arc::new(move |_doc_id, _keys| {
+                usages_cb.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            })),
+            ..CitationWorkerHooks::default()
+        },
     ));
     hub.register(Arc::clone(&worker) as Arc<dyn DocIndexSubscriber>);
 
@@ -147,6 +159,7 @@ fn citation_worker_patches_incrementally_and_skips_reformat_on_prose_edit() {
     let scans_before = cache.full_scan_count();
     let patches_before = cache.incremental_patch_count();
     let epoch_before = cache.labels_epoch();
+    let usages_before = usages_calls.load(std::sync::atomic::Ordering::Relaxed);
 
     // Edit plain prose in block 1 (no citation change).
     shared.edit(EditOrigin::User, |doc| {
@@ -160,6 +173,11 @@ fn citation_worker_patches_incrementally_and_skips_reformat_on_prose_edit() {
         cache.labels_epoch(),
         epoch_before,
         "prose-only edit must not bump labels_epoch or rerun Hayagriva"
+    );
+    assert_eq!(
+        usages_calls.load(std::sync::atomic::Ordering::Relaxed),
+        usages_before,
+        "prose-only edit must skip reformat_tracked completely"
     );
     assert!(hub.drain_writebacks(16).is_empty());
 
@@ -210,4 +228,219 @@ fn citation_worker_flush_sync_reconciles_immediately_before_save() {
     assert_eq!(out.occurrences.len(), 1);
     assert_eq!(out.formatted.entries.len(), 1);
     assert_eq!(shared.read(|d| d.bibliography_entry_count()), 1);
+
+    // Calling flush_sync a second time with identical inline labels must NOT bump labels_epoch.
+    let epoch_after_first = cache.labels_epoch();
+    let _ = worker.flush_sync(
+        3,
+        &shared,
+        CitationDocConfig {
+            style: CitationStyle::Mla,
+            placement: BibliographyPlacement::Bibliography,
+        },
+    );
+    assert_eq!(
+        cache.labels_epoch(),
+        epoch_after_first,
+        "idempotent flush_sync must not bump labels_epoch when inline labels did not change"
+    );
+}
+
+#[test]
+fn citation_worker_incremental_patch_shifts_suffix_and_ignores_code_blocks() {
+    let hub = DocumentIndexHub::new();
+    let index = Arc::new(ArcSwap::from_pointee(CitationSearchIndex::build(vec![
+        sample_citation("smith2020", "Alice Smith", "Book One"),
+        sample_citation("jones2021", "Bob Jones", "Book Two"),
+    ])));
+    let cache = Arc::new(SharedCitationCache::new());
+    let worker = Arc::new(CitationWorker::spawn(
+        Arc::clone(&cache),
+        Arc::clone(&index),
+        hub.writeback_sender(),
+        CitationDocConfig {
+            style: CitationStyle::Mla,
+            placement: BibliographyPlacement::Bibliography,
+        },
+        CitationWorkerHooks::default(),
+    ));
+    hub.register(Arc::clone(&worker) as Arc<dyn DocIndexSubscriber>);
+
+    assert!(Arc::ptr_eq(worker.cache(), &cache));
+    assert_eq!(cache.revision(), 0);
+    assert_eq!(cache.full_scan_count(), 0);
+
+    // Block 0 has two citations in one block, block 1 is a code block with fake [@fake],
+    // block 2 is plain prose, and block 3 cites [@jones2021].
+    let doc_md = "Lead [@smith2020] and again [@smith2020].\n\n```\n[@fake]\n```\n\nMiddle plain prose.\n\nTail cites [@jones2021].";
+    let doc1 = SharedDocument::new(10, DocumentBuffer::from_markdown(doc_md), Arc::clone(&hub));
+    hub.activate_document(10, doc1.snapshot(), 0..4);
+    wait_idle(&worker);
+    assert!(cache.revision() >= 1);
+    assert_eq!(cache.full_scan_count(), 1);
+    assert_eq!(
+        cache
+            .labels_epoch_atomic()
+            .load(std::sync::atomic::Ordering::Acquire),
+        cache.labels_epoch()
+    );
+    for wb in hub.drain_writebacks(16) {
+        let _ = doc1.apply_writeback(wb);
+    }
+    wait_idle(&worker);
+
+    let out1 = cache.doc_output(10);
+    assert_eq!(out1.occurrences.len(), 3);
+    assert_eq!(out1.occurrences[0].block_idx, 0);
+    assert_eq!(out1.occurrences[1].block_idx, 0);
+    assert_eq!(out1.occurrences[2].block_idx, 3);
+    let (gen3, ver1) = doc1.read(|b| (b.block(3).generation, b.version()));
+    assert!(
+        cache.block_has_citations(gen3, 10, ver1, || false),
+        "second cited block after a multi-citation block must be grouped and recorded under its own generation"
+    );
+
+    // Split prose block 2 via smart_enter so new_len == 2 (rel = 0 and rel = 1!) and insert a
+    // citation into the second split block (rel = 1) -> verifies delta.start_block + rel!
+    let scans_before = cache.full_scan_count();
+    doc1.edit(EditOrigin::User, |buf| {
+        let _ = buf.smart_enter(DocPos::new(2, 6), None);
+        let p = DocPos::new(3, buf.block(3).data.editable_len());
+        let _ = buf.replace_range(p..p, " citing [@smith2020]", p);
+    });
+    wait_idle(&worker);
+    assert_eq!(cache.full_scan_count(), scans_before);
+    let patched = cache.doc_output(10);
+    assert_eq!(patched.occurrences.len(), 4);
+    assert_eq!(patched.occurrences[0].block_idx, 0);
+    assert_eq!(patched.occurrences[1].block_idx, 0);
+    assert_eq!(patched.occurrences[2].block_idx, 3);
+    assert_eq!(patched.occurrences[3].block_idx, 4);
+
+    // Edit code block 1 with fake citation -> incremental patch still skips code blocks.
+    doc1.edit(EditOrigin::User, |buf| {
+        let p = DocPos::new(1, buf.block(1).data.editable_len());
+        let _ = buf.replace_range(p..p, "\n[@smith2020]", p);
+    });
+    wait_idle(&worker);
+    assert_eq!(cache.doc_output(10).occurrences.len(), 4);
+
+    // Replace [@jones2021] with [@smith2020] (same occurrence count, different key!) -> reformats.
+    let _ = hub.drain_writebacks(16);
+    doc1.edit(EditOrigin::User, |buf| {
+        let text = buf.block_text(4).into_owned();
+        let start = text.find("[@jones2021]").expect("jones citation");
+        let end = start + "[@jones2021]".len();
+        let _ = buf.replace_range(
+            DocPos::new(4, start)..DocPos::new(4, end),
+            "[@smith2020]",
+            DocPos::new(4, start),
+        );
+    });
+    wait_idle(&worker);
+    assert_eq!(cache.doc_output(10).formatted.entries.len(), 1);
+    for wb in hub.drain_writebacks(16) {
+        let _ = doc1.apply_writeback(wb);
+    }
+    wait_idle(&worker);
+
+    // Deleting a managed bibliography block triggers re-reconciliation even with unchanged citations.
+    doc1.edit(EditOrigin::User, |buf| {
+        let last = buf.block_count() - 1;
+        let _ = buf.delete_blocks(&[last], DocPos::new(0, 0));
+    });
+    wait_idle(&worker);
+    assert!(!hub.drain_writebacks(16).is_empty());
+}
+
+#[test]
+fn citation_worker_library_update_buffer_swap_and_close_doc_lifecycle() {
+    let hub = DocumentIndexHub::new();
+    let index = Arc::new(ArcSwap::from_pointee(CitationSearchIndex::build(vec![
+        sample_citation("smith2020", "Alice Smith", "Book One"),
+    ])));
+    let cache = Arc::new(SharedCitationCache::new());
+    let labels_events: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+    let labels_cb = Arc::clone(&labels_events);
+    let worker = Arc::new(CitationWorker::spawn(
+        Arc::clone(&cache),
+        Arc::clone(&index),
+        hub.writeback_sender(),
+        CitationDocConfig {
+            style: CitationStyle::Mla,
+            placement: BibliographyPlacement::Bibliography,
+        },
+        CitationWorkerHooks {
+            on_labels_changed: Some(Arc::new(move |_doc_id, epoch| {
+                labels_cb.lock().unwrap().push(epoch);
+            })),
+            ..CitationWorkerHooks::default()
+        },
+    ));
+    hub.register(Arc::clone(&worker) as Arc<dyn DocIndexSubscriber>);
+
+    let doc1 = SharedDocument::new(
+        10,
+        DocumentBuffer::from_markdown("See [@smith2020]."),
+        Arc::clone(&hub),
+    );
+    let doc2 = SharedDocument::new(
+        20,
+        DocumentBuffer::from_markdown("Second document with zero citations."),
+        Arc::clone(&hub),
+    );
+    hub.activate_document(10, doc1.snapshot(), 0..1);
+    wait_idle(&worker);
+    let gen0 = doc1.read(|b| b.block(0).generation);
+    assert!(cache.block_has_citations_any(gen0, || false));
+
+    // Index uncited doc 2 while doc 1 holds citations -> doc 2 still reports false without fallback.
+    hub.activate_document(20, doc2.snapshot(), 0..1);
+    wait_idle(&worker);
+    assert_eq!(cache.full_scan_count(), 2);
+    let (d2_gen0, d2_ver) = doc2.read(|b| (b.block(0).generation, b.version()));
+    assert!(!cache.block_has_citations(d2_gen0, 20, d2_ver, || true));
+
+    // Update citation metadata where ONLY publisher changes (inline label stays identical) and
+    // notify library updated -> force_emit must still bump labels_epoch and notify hooks!
+    let epoch_before = cache.labels_epoch();
+    let mut pub_only = sample_citation("smith2020", "Alice Smith", "Book One");
+    pub_only.publisher = Some("University Press Revised".into());
+    index.store(Arc::new(CitationSearchIndex::build(vec![pub_only])));
+    worker.notify_library_updated();
+    wait_idle(&worker);
+    assert!(
+        cache.labels_epoch() > epoch_before,
+        "notify_library_updated must force-emit labels_epoch even when inline label text is unchanged"
+    );
+
+    // Also update author name so cited_authors updates cleanly.
+    let epoch_before2 = cache.labels_epoch();
+    let mut updated = sample_citation("smith2020", "Zora Zambrano", "Renamed Book");
+    updated.date = Some("2025".into());
+    index.store(Arc::new(CitationSearchIndex::build(vec![updated])));
+    worker.notify_library_updated();
+    wait_idle(&worker);
+    assert!(cache.labels_epoch() > epoch_before2);
+    assert!(cache.doc_output(10).cited_authors.contains("zambrano"));
+    assert!(!labels_events.lock().unwrap().is_empty());
+
+    // Replacing doc 10 with a brand-new DocumentBuffer (different buffer_id) runs a full scan.
+    let scans_before = cache.full_scan_count();
+    let fresh_buf = DocumentBuffer::from_markdown("Fresh buffer with no citations.");
+    hub.activate_document(10, fresh_buf.snapshot(), 0..1);
+    wait_idle(&worker);
+    assert_eq!(cache.full_scan_count(), scans_before + 1);
+    assert!(cache.doc_output(10).occurrences.is_empty());
+
+    // Re-activate cited doc 1 under doc_id 30, then close it while uncited doc 20 remains:
+    // has_any_citations must drop to false so block_has_citations_any falls back cleanly.
+    hub.activate_document(30, doc1.snapshot(), 0..1);
+    wait_idle(&worker);
+    assert!(cache.block_has_citations_any(gen0, || false));
+    let rev_before_close = cache.revision();
+    worker.close_doc(30);
+    wait_idle(&worker);
+    assert!(cache.revision() > rev_before_close);
+    assert!(!cache.block_has_citations_any(gen0, || false));
 }

@@ -1147,7 +1147,7 @@ fn apply_heights_internal(
             break;
         }
         if child_end > first_target {
-            let start = cursor + entries[cursor..].partition_point(|e| e.block_idx < child_base);
+            let start = cursor;
             let end = start + entries[start..].partition_point(|e| e.block_idx < child_end);
             cursor = end;
             if start < end

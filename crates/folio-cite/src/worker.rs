@@ -499,10 +499,9 @@ impl CitationWorkerLoop {
                 .docs
                 .get(&doc_id)
                 .is_some_and(|prev| citation_items_equal(&new_occs, &prev.occurrences));
-        let bib_matches = prev_had_state
-            && self.docs.get(&doc_id).is_some_and(|prev| {
-                snap.bibliography_entry_count() == prev.formatted.entries.len()
-            });
+        let bib_matches = self.docs.get(&doc_id).is_some_and(|prev| {
+            snap.bibliography_entry_count() == prev.formatted.entries.len()
+        });
 
         if prev_had_state && items_same && (bib_matches || event.origin == EditOrigin::DerivedBibliography)
         {

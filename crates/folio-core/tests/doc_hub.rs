@@ -294,6 +294,240 @@ fn shared_document_broadcasts_on_content_edit_and_suppresses_layout_loops() {
 }
 
 #[test]
+fn hub_writeback_queue_bounds_active_tracking_and_doc_id_accessors() {
+    let hub = DocumentIndexHub::new();
+    assert_eq!(hub.active_doc_id(), 0);
+    assert!(hub.latest_active_snapshot().is_none());
+    assert!(!hub.has_pending_writebacks());
+
+    let shared = SharedDocument::new(
+        42,
+        DocumentBuffer::from_markdown("Alpha.\n\nBeta."),
+        Arc::clone(&hub),
+    );
+    assert_eq!(shared.doc_id(), 42);
+    assert_eq!(shared.try_read(DocumentBuffer::block_count), Some(2));
+
+    hub.activate_document(42, shared.snapshot(), 0..2);
+    assert_eq!(hub.active_doc_id(), 42);
+    let (active_id, active_snap) = hub
+        .latest_active_snapshot()
+        .expect("latest active snapshot must populate on activate_document");
+    assert_eq!(active_id, 42);
+    assert_eq!(active_snap.block_count(), 2);
+
+    // Enqueue 3 writebacks and verify has_pending_writebacks + exact max_count drain boundary.
+    let snap = shared.snapshot();
+    let tx = hub.writeback_sender();
+    for _ in 0..3 {
+        tx.send(TreeWriteback::heights(42, &snap, None, Vec::new()))
+            .expect("send writeback");
+    }
+    assert!(hub.has_pending_writebacks());
+
+    let drained_two = hub.drain_writebacks(2);
+    assert_eq!(drained_two.len(), 2, "drain_writebacks must respect max_count cap");
+    assert!(hub.has_pending_writebacks());
+
+    let drained_rest = hub.drain_writebacks(2);
+    assert_eq!(drained_rest.len(), 1);
+    assert!(!hub.has_pending_writebacks());
+    assert!(hub.drain_writebacks(0).is_empty());
+}
+
+#[test]
+fn batch_heights_handles_exact_leaf_boundaries_estimated_equality_and_invalid_inputs() {
+    let doc = make_multi_leaf_doc(200);
+    let snap = doc.snapshot();
+    let tree = snap.tree();
+
+    // Update EVERY block 0..200 in one batch (guaranteed to hit every internal child_base /
+    // child_end boundary!) plus boundary-invalid entries: block_idx == total_len and negative px.
+    let mut entries: Vec<MeasuredHeightEntry> = (0..200)
+        .map(|i| MeasuredHeightEntry {
+            block_idx: i,
+            generation: doc.block(i).generation,
+            // Give block 0 its EXACT existing estimated height so height_entry_changes_block must
+            // still transition Estimated -> Measured even when |old - new| < 0.01!
+            height_px: if i == 0 {
+                doc.block(0).height()
+            } else {
+                32.0 + (i % 17) as f32
+            },
+        })
+        .collect();
+    // Out-of-bounds at exact total_len with positive height, and negative height on valid block.
+    entries.push(MeasuredHeightEntry {
+        block_idx: 200,
+        generation: 0,
+        height_px: 50.0,
+    });
+    entries.push(MeasuredHeightEntry {
+        block_idx: 1,
+        generation: doc.block(1).generation,
+        height_px: -5.0,
+    });
+
+    let (updated, applied) = tree
+        .with_batch_heights(&entries)
+        .expect("all 200 blocks should apply");
+    assert_eq!(applied, 200);
+    updated.check_invariants();
+    assert_eq!(updated.unmeasured_count(), 0);
+    assert!(
+        updated.get(0).unwrap().height_state.is_measured(),
+        "unmeasured block with exact estimated height must still become Measured"
+    );
+    assert!(
+        updated.get(1).unwrap().height() > 0.0,
+        "negative height entry must be rejected by normalize_height_entries"
+    );
+
+    // Also verify single-leaf out-of-bounds entry at exact total_len is filtered cleanly.
+    let small_doc = make_multi_leaf_doc(3);
+    let small_tree = small_doc.snapshot().tree().clone();
+    let oob_only = vec![MeasuredHeightEntry {
+        block_idx: 3,
+        generation: 0,
+        height_px: 40.0,
+    }];
+    assert!(small_tree.with_batch_heights(&oob_only).is_none());
+
+    // Sweep prefix lengths 1..=40 so last_target lands on the exact child_base of leaf 1.
+    for last in 1..=40 {
+        let single_last = vec![MeasuredHeightEntry {
+            block_idx: last,
+            generation: doc.block(last).generation,
+            height_px: 88.0,
+        }];
+        let (updated_k, applied_k) = tree
+            .with_batch_heights(&single_last)
+            .expect("single target at every boundary must apply");
+        assert_eq!(applied_k, 1);
+        assert!((updated_k.get(last).unwrap().height() - 88.0).abs() < 0.001);
+    }
+}
+
+#[test]
+fn rebase_heights_preserves_prefix_blocks_and_shifts_pure_insertion_at_exact_start() {
+    let mut doc = make_multi_leaf_doc(20);
+    let snap = doc.snapshot();
+
+    let batch = vec![
+        MeasuredHeightEntry {
+            block_idx: 2,
+            generation: snap.block(2).generation,
+            height_px: 44.0,
+        },
+        MeasuredHeightEntry {
+            block_idx: 5,
+            generation: snap.block(5).generation,
+            height_px: 71.0,
+        },
+        MeasuredHeightEntry {
+            block_idx: 10,
+            generation: snap.block(10).generation,
+            height_px: 93.0,
+        },
+    ];
+    let (cand, _) = snap.tree().with_batch_heights(&batch).unwrap();
+
+    // Pure insertion at block 5 (old_len == 0, start_block == 5):
+    // - block 2 (< 5) must keep index 2
+    // - old block 5 (== start_block, == old_end) must shift to index 6!
+    // - old block 10 (> 5) must shift to index 11!
+    doc.insert_block(
+        5,
+        folio_core::BlockData::Text {
+            text: "Inserted before block 5.".into(),
+        },
+        DocPos::new(5, 0),
+    );
+
+    let out = doc.apply_tree_writeback(TreeWriteback::heights(1, &snap, Some(cand), batch));
+    assert!(out.changed && !out.swapped_root);
+    assert!((doc.block(2).height() - 44.0).abs() < 0.001);
+    assert!(!doc.block(5).height_state.is_measured());
+    assert!((doc.block(6).height() - 71.0).abs() < 0.001);
+    assert!((doc.block(11).height() - 93.0).abs() < 0.001);
+}
+
+#[test]
+fn bibliography_writeback_tracks_exact_delta_on_replace_and_empty_document_fallback() {
+    // 1. Replace an existing 1-entry bibliography (heading + 1 entry = 2 blocks) with 2 entries (3 blocks)
+    //    and verify exact candidate_delta and composed_delta_since after O(1) swap.
+    let mut doc = DocumentBuffer::from_markdown("Body citing [@a] and [@b].");
+    let spec_a = BibliographyEntrySpec {
+        cite_key: "a".into(),
+        formatted_markdown: "Author A. 2020.".into(),
+    };
+    let spec_b = BibliographyEntrySpec {
+        cite_key: "b".into(),
+        formatted_markdown: "Author B. 2021.".into(),
+    };
+    let wb1 = build_bibliography_writeback(
+        1,
+        &doc.snapshot(),
+        "Works Cited",
+        std::slice::from_ref(&spec_a),
+    )
+    .expect("initial bibliography writeback");
+    assert_eq!(wb1.candidate_delta.unwrap().old_len, 0);
+    assert_eq!(wb1.candidate_delta.unwrap().new_len, 2);
+    let _ = doc.apply_tree_writeback(wb1);
+    assert_eq!(doc.block_count(), 3);
+
+    let snap_mid = doc.snapshot();
+    let wb2 = build_bibliography_writeback(
+        1,
+        &snap_mid,
+        "Works Cited",
+        &[spec_a, spec_b],
+    )
+    .expect("replace bibliography writeback");
+    let delta2 = wb2.candidate_delta.expect("contiguous splice delta");
+    assert_eq!(delta2.start_block, 1);
+    assert_eq!(delta2.old_len, 2);
+    assert_eq!(delta2.new_len, 3);
+    let out2 = doc.apply_tree_writeback(wb2);
+    assert!(out2.changed && out2.swapped_root);
+    assert_eq!(doc.block_count(), 4);
+
+    // 2. Removing the bibliography when the document contains ONLY bibliography blocks must
+    //    insert one fresh empty Text block with a distinct non-colliding Block::id and advance next_id!
+    let mut bib_only = DocumentBuffer::from_markdown("Temp");
+    let wb_init = build_bibliography_writeback(
+        2,
+        &bib_only.snapshot(),
+        "Works Cited",
+        &[BibliographyEntrySpec {
+            cite_key: "solo".into(),
+            formatted_markdown: "Solo 2022.".into(),
+        }],
+    )
+    .unwrap();
+    let _ = bib_only.apply_tree_writeback(wb_init);
+    // Delete the body paragraph at index 0 so only heading + BibliographyEntry remain.
+    bib_only.delete_blocks(&[0], DocPos::new(0, 0));
+    assert_eq!(bib_only.block_count(), 2);
+
+    let snap_only = bib_only.snapshot();
+    let prev_next_id = snap_only.next_id();
+    let wb_clear = build_bibliography_writeback(2, &snap_only, "Works Cited", &[])
+        .expect("clearing bibliography from bib-only doc must produce writeback");
+    assert_eq!(wb_clear.candidate_next_id, prev_next_id + 1);
+    let delta_clear = wb_clear.candidate_delta.expect("clear delta");
+    assert_eq!(delta_clear.start_block, 0);
+    assert_eq!(delta_clear.old_len, 2);
+    assert_eq!(delta_clear.new_len, 1);
+    let out_clear = bib_only.apply_tree_writeback(wb_clear);
+    assert!(out_clear.changed && out_clear.swapped_root);
+    assert_eq!(bib_only.block_count(), 1);
+    assert_eq!(bib_only.block(0).id, prev_next_id);
+    bib_only.check_invariants();
+}
+
+#[test]
 fn extract_citations_scans_in_parallel_without_per_block_citation_storage() {
     let md = (0..120)
         .map(|i| {
