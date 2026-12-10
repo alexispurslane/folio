@@ -1,0 +1,387 @@
+//! Release-mode profiler for 14M-word torture manuscript (`/tmp/folio-qa-torture/monster_14m.md`).
+//! Run with:
+//! `cargo test --release -p folio-ui --test perf_14m_profile -- --ignored --nocapture`
+
+use folio_core::{
+    DocumentBuffer, extract_document_citations, extract_headings, parse_markdown_to_blocks,
+};
+use folio_spell::{PersonalDictionary, SpellDictionary};
+use folio_typo::FontLibrary;
+use folio_ui::FolioApp;
+use folio_ui::app::{FolioBootConfig, LeftDrawer, Message};
+use iced::Size;
+use iced::keyboard::{self, key::Named};
+use iced_test::Simulator;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tempfile::tempdir;
+
+const TORTURE_PATH: &str = "/tmp/folio-qa-torture/monster_14m.md";
+
+fn read_proc_mem_mib() -> (f64, f64) {
+    let Ok(status) = fs::read_to_string("/proc/self/status") else {
+        return (0.0, 0.0);
+    };
+    let mut rss = 0.0;
+    let mut hwm = 0.0;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            rss = parse_kb(rest) / 1024.0;
+        } else if let Some(rest) = line.strip_prefix("VmHWM:") {
+            hwm = parse_kb(rest) / 1024.0;
+        }
+    }
+    (rss, hwm)
+}
+
+fn parse_kb(s: &str) -> f64 {
+    s.split_whitespace()
+        .next()
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or(0.0)
+}
+
+fn ms(d: Duration) -> f64 {
+    d.as_secs_f64() * 1000.0
+}
+
+fn summarize(label: &str, samples_ms: &[f64]) {
+    let mut sorted = samples_ms.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let n = sorted.len();
+    let min = sorted.first().copied().unwrap_or(0.0);
+    let p50 = sorted.get(n / 2).copied().unwrap_or(0.0);
+    let p95 = sorted.get((n * 95) / 100).copied().unwrap_or(0.0);
+    let max = sorted.last().copied().unwrap_or(0.0);
+    let sum: f64 = sorted.iter().sum();
+    let avg = if n > 0 { sum / n as f64 } else { 0.0 };
+    println!(
+        "{label:44} | avg={avg:7.2} ms  p50={p50:7.2} ms  p95={p95:7.2} ms  max={max:7.2} ms  min={min:7.2} ms"
+    );
+}
+
+fn drive_single_keystroke(app: &mut FolioApp, ch: &str) -> (f64, f64, f64, f64, usize) {
+    let t0 = Instant::now();
+    let elem = app.view();
+    let t_view = t0.elapsed();
+
+    let t_sim0 = Instant::now();
+    let mut sim = Simulator::with_size(iced::Settings::default(), Size::new(1280.0, 800.0), elem);
+    let t_sim = t_sim0.elapsed();
+
+    let t1 = Instant::now();
+    sim.typewrite(ch);
+    let msgs: Vec<Message> = sim.into_messages().collect();
+    let t_widget = t1.elapsed();
+
+    let t2 = Instant::now();
+    let msg_count = msgs.len();
+    for m in msgs {
+        let _ = app.update(m);
+    }
+    let t_update = t2.elapsed();
+
+    (ms(t_view), ms(t_sim), ms(t_widget), ms(t_update), msg_count)
+}
+
+fn drive_named_key(app: &mut FolioApp, key: Named) -> f64 {
+    let t0 = Instant::now();
+    let mut sim = Simulator::with_size(
+        iced::Settings::default(),
+        Size::new(1280.0, 800.0),
+        app.view(),
+    );
+    sim.tap_key(keyboard::Key::Named(key));
+    let msgs: Vec<Message> = sim.into_messages().collect();
+    for m in msgs {
+        let _ = app.update(m);
+    }
+    ms(t0.elapsed())
+}
+
+fn profile_isolated_components(path: &PathBuf) -> (FontLibrary, Arc<SpellDictionary>) {
+    println!("=== 1. ISOLATED STARTUP COMPONENTS ===");
+    let (rss0, hwm0) = read_proc_mem_mib();
+    println!("initial memory: RSS={rss0:.1} MiB HWM={hwm0:.1} MiB");
+
+    let t = Instant::now();
+    let fonts = FontLibrary::load_default();
+    let (rss, hwm) = read_proc_mem_mib();
+    println!(
+        "FontLibrary::load_default:                   {:8.2} ms | RSS={rss:.1} MiB HWM={hwm:.1} MiB",
+        ms(t.elapsed())
+    );
+
+    let t = Instant::now();
+    let spell_dict =
+        Arc::new(SpellDictionary::load_default().unwrap_or_else(SpellDictionary::empty));
+    let (rss, hwm) = read_proc_mem_mib();
+    println!(
+        "SpellDictionary::load_default ({} words): {:8.2} ms | RSS={rss:.1} MiB HWM={hwm:.1} MiB",
+        spell_dict.len(),
+        ms(t.elapsed())
+    );
+
+    let t = Instant::now();
+    let raw = fs::read_to_string(path).expect("read monster_14m.md");
+    let (rss, hwm) = read_proc_mem_mib();
+    println!(
+        "fs::read_to_string (97.1 MB):                {:8.2} ms | RSS={rss:.1} MiB HWM={hwm:.1} MiB",
+        ms(t.elapsed())
+    );
+
+    let t = Instant::now();
+    let fused_buf = DocumentBuffer::from_markdown(&raw);
+    let (rss, hwm) = read_proc_mem_mib();
+    println!(
+        "DocumentBuffer::from_markdown ({} blk): {:8.2} ms | RSS={rss:.1} MiB HWM={hwm:.1} MiB",
+        fused_buf.block_count(),
+        ms(t.elapsed())
+    );
+    drop(fused_buf);
+
+    let t = Instant::now();
+    let blocks = parse_markdown_to_blocks(&raw);
+    let n_blocks = blocks.len();
+    let (rss, hwm) = read_proc_mem_mib();
+    println!(
+        "parse_markdown_to_blocks ({n_blocks} blk):   {:8.2} ms | RSS={rss:.1} MiB HWM={hwm:.1} MiB",
+        ms(t.elapsed())
+    );
+    drop(raw);
+
+    let t = Instant::now();
+    let buf = DocumentBuffer::from_blocks(blocks);
+    let (rss, hwm) = read_proc_mem_mib();
+    println!(
+        "DocumentBuffer::from_blocks:                 {:8.2} ms | RSS={rss:.1} MiB HWM={hwm:.1} MiB",
+        ms(t.elapsed())
+    );
+
+    let t = Instant::now();
+    let headings = extract_headings(&buf);
+    println!(
+        "extract_headings ({} headings):          {:8.2} ms",
+        headings.len(),
+        ms(t.elapsed())
+    );
+    drop(headings);
+
+    let t = Instant::now();
+    let cites = extract_document_citations(&buf);
+    println!(
+        "extract_document_citations ({} cites):       {:8.2} ms",
+        cites.len(),
+        ms(t.elapsed())
+    );
+
+    let t = Instant::now();
+    let md_out = buf.to_markdown();
+    println!(
+        "DocumentBuffer::to_markdown ({:.1} MB):      {:8.2} ms",
+        md_out.len() as f64 / (1024.0 * 1024.0),
+        ms(t.elapsed())
+    );
+    drop(md_out);
+    drop(buf);
+
+    (fonts, spell_dict)
+}
+
+fn profile_typing_suite(app: &mut FolioApp, label: &str) {
+    let phrase = "hello world testing ";
+    let mut total_ms = Vec::new();
+    let mut view_ms = Vec::new();
+    let mut sim_ms = Vec::new();
+    let mut widget_ms = Vec::new();
+    let mut update_ms = Vec::new();
+    let mut frame_ms = Vec::new();
+    let mut total_msgs = 0usize;
+
+    for ch in phrase.chars() {
+        let mut s = [0u8; 4];
+        let slice = ch.encode_utf8(&mut s);
+        let (v, sm, w, u, msgs) = drive_single_keystroke(app, slice);
+        total_msgs += msgs;
+        view_ms.push(v);
+        sim_ms.push(sm);
+        widget_ms.push(w);
+        update_ms.push(u);
+        total_ms.push(v + w + u);
+
+        let tf = Instant::now();
+        let _ = app.render_pane_frame(app.workspace.focused_pane, 1280.0, 800.0);
+        frame_ms.push(ms(tf.elapsed()));
+    }
+
+    println!("--- Typing ({label}, 20 chars, {total_msgs} msgs) ---");
+    summarize("  app total (view + widget + update)", &total_ms);
+    summarize("    app.view() only", &view_ms);
+    summarize("    Simulator::with_size() harness", &sim_ms);
+    summarize("    widget.update(typewrite)", &widget_ms);
+    summarize("    app.update(msgs)", &update_ms);
+    summarize("  render_pane_frame()", &frame_ms);
+}
+
+#[test]
+#[ignore]
+fn profile_14m_torture_baseline() {
+    let path = PathBuf::from(TORTURE_PATH);
+    assert!(path.exists(), "missing torture file at {TORTURE_PATH}");
+
+    let (fonts, spell_dict) = profile_isolated_components(&path);
+
+    println!("\n=== 2. FULL COLD BOOT WITH FolioApp::boot_with_config ===");
+    let dir = tempdir().expect("tempdir");
+    let t_boot = Instant::now();
+    let (mut app, _task) = FolioApp::boot_with_config(FolioBootConfig {
+        fonts,
+        spell_dict,
+        personal_dict: PersonalDictionary::default(),
+        cli_paths: vec![path.clone()],
+        settings_path: Some(dir.path().join("settings.json")),
+        citations_db_path: None,
+        enable_firefox_watcher: false,
+        load_sync_creds: false,
+    });
+    let boot_ms = ms(t_boot.elapsed());
+    let (rss, hwm) = read_proc_mem_mib();
+    println!(
+        "FolioApp::boot_with_config:                  {boot_ms:8.2} ms | RSS={rss:.1} MiB HWM={hwm:.1} MiB"
+    );
+
+    let pane = app.workspace.focused_pane;
+    let t = Instant::now();
+    let _ = app.render_pane_frame(pane, 1280.0, 800.0);
+    println!(
+        "first render_pane_frame (cold):              {:8.2} ms",
+        ms(t.elapsed())
+    );
+
+    let t = Instant::now();
+    let _ = app.render_pane_frame(pane, 1280.0, 800.0);
+    println!(
+        "second render_pane_frame (warm):             {:8.2} ms",
+        ms(t.elapsed())
+    );
+
+    println!("\n=== 3. TYPING & BACKGROUND CONTENTION ===");
+    // Outline closed
+    if app.inspect_ui_state().panels.outline_open {
+        let _ = app.update(Message::ToggleOutline);
+    }
+    profile_typing_suite(&mut app, "Outline CLOSED");
+
+    // Let background workers run briefly and measure ConvergenceTick
+    std::thread::sleep(Duration::from_millis(250));
+    let mut tick_samples = Vec::new();
+    for _ in 0..5 {
+        let t = Instant::now();
+        let _ = app.update(Message::ConvergenceTick);
+        tick_samples.push(ms(t.elapsed()));
+        std::thread::sleep(Duration::from_millis(75));
+    }
+    summarize("Message::ConvergenceTick (Outline closed)", &tick_samples);
+
+    // Outline OPEN
+    let t = Instant::now();
+    let _ = app.update(Message::ToggleOutline);
+    println!(
+        "ToggleOutline (open Document Map):           {:8.2} ms",
+        ms(t.elapsed())
+    );
+    profile_typing_suite(&mut app, "Outline OPEN");
+
+    let t_enter = drive_named_key(&mut app, Named::Enter);
+    let t_bs = drive_named_key(&mut app, Named::Backspace);
+    println!("Enter (Outline OPEN):                        {t_enter:8.2} ms");
+    println!("Backspace (Outline OPEN):                    {t_bs:8.2} ms");
+
+    // Search OPEN with active query while typing
+    let t = Instant::now();
+    let _ = app.update(Message::SelectLeftDrawer(LeftDrawer::Search));
+    let _ = app.update(Message::SearchQueryChanged("foundations".into()));
+    println!(
+        "Select Search + submit 'foundations':        {:8.2} ms",
+        ms(t.elapsed())
+    );
+
+    let t_search = Instant::now();
+    while app.search.scanning && t_search.elapsed() < Duration::from_secs(10) {
+        let _ = app.update(Message::ConvergenceTick);
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    println!(
+        "Search 'foundations' finished ({} hits): {:8.2} ms",
+        app.search.matches.len(),
+        ms(t_search.elapsed())
+    );
+
+    // Focus back to editor and type with Search active
+    let _ = app.update(Message::SelectLeftDrawer(LeftDrawer::Outline));
+    profile_typing_suite(&mut app, "Outline OPEN + active Search query");
+
+    // Scroll jumps via JumpToBlock (0%, 50%, 99%)
+    println!("\n=== 4. SCROLLING, JUMPING & MAP INTERACTIONS ===");
+    let block_count = app
+        .documents
+        .values()
+        .next()
+        .and_then(|d| d.doc.lock().ok())
+        .map_or(1, |b| b.block_count());
+    for &(label, blk) in &[
+        ("JumpToBlock 50%", block_count / 2),
+        ("JumpToBlock 99%", block_count.saturating_sub(10)),
+        ("JumpToBlock 0%", 0),
+    ] {
+        let t = Instant::now();
+        let _ = app.update(Message::JumpToBlock(blk));
+        let _ = app.render_pane_frame(pane, 1280.0, 800.0);
+        println!("{label:44} {:8.2} ms", ms(t.elapsed()));
+    }
+
+    let t = Instant::now();
+    let _ = app.update(Message::ToggleDocumentMapSection(0));
+    println!(
+        "ToggleDocumentMapSection(0):                 {:8.2} ms",
+        ms(t.elapsed())
+    );
+
+    // Wait for SpellWorker full 14M-word completion and time it!
+    let t_spell = Instant::now();
+    while app.services.spell_worker.has_pending_work()
+        && t_spell.elapsed() < Duration::from_secs(15)
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    println!(
+        "SpellWorker 14M-word settle wait:            {:8.2} ms (pending={} issues={} rev={})",
+        ms(t_spell.elapsed()),
+        app.services.spell_worker.has_pending_work(),
+        app.services.spell_cache.doc_issues().len(),
+        app.services.spell_cache.revision()
+    );
+
+    // Measure warm single-keystroke full-document spell re-sweep!
+    let _ = drive_single_keystroke(&mut app, "x");
+    let t_resweep = Instant::now();
+    while app.services.spell_worker.has_pending_work()
+        && t_resweep.elapsed() < Duration::from_secs(5)
+    {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    println!(
+        "SpellWorker warm single-edit re-sweep:       {:8.2} ms (pending={})",
+        ms(t_resweep.elapsed()),
+        app.services.spell_worker.has_pending_work()
+    );
+    println!(
+        "HeightWorker cached shaped entries:          {}",
+        app.services.block_cache.stats().shaped_entries
+    );
+
+    let (rss_end, hwm_end) = read_proc_mem_mib();
+    println!("\nfinal memory: RSS={rss_end:.1} MiB HWM={hwm_end:.1} MiB");
+}
