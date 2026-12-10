@@ -308,3 +308,75 @@ fn rapid_document_switches_never_report_spell_worker_idle_with_stale_issues() {
         assert_eq!(snap.spell_issues, app.recompute_active_spell_issues());
     }
 }
+
+#[test]
+fn end_of_document_frame_clamps_scroll_and_never_renders_blank_after_height_shrink() {
+    use folio_core::{DocumentBuffer, EditorSession};
+    use folio_typo::{
+        FontLibrary, GlyphAtlas, ParagraphLayoutEngine, RasterMode, TypographyConfig,
+    };
+    use folio_ui::{
+        DocumentFrameParams, FocusDimmingMode, FrameRenderResources, PaperTheme, UiBlockCache,
+        build_document_frame,
+    };
+
+    let mut md = String::new();
+    for i in 0..400 {
+        md.push_str(&format!(
+            "Paragraph {i} fills out the manuscript so jumping to the end exercises high Y offsets.\n\n"
+        ));
+    }
+    let mut doc = DocumentBuffer::from_markdown(&md);
+    let last = doc.block_count() - 1;
+    // Simulate scroll_y stranded 25,000 px past total_height() after background height shrinkage.
+    let stranded_scroll = doc.total_height() + 25_000.0;
+
+    let fonts = FontLibrary::load_default();
+    let mut layout_engine = ParagraphLayoutEngine::new(fonts);
+    let mut atlas = GlyphAtlas::new(1024, 1024);
+    let block_cache = UiBlockCache::new();
+    let mut session = EditorSession::default();
+    session.cursor = folio_core::DocPos::new(last, 0);
+
+    let params = DocumentFrameParams {
+        viewport_width: 960.0,
+        viewport_height: 700.0,
+        scroll_y: stranded_scroll,
+        scale_factor: 1.0,
+        typo: TypographyConfig::default(),
+        raster_mode: RasterMode::Grayscale,
+        theme: PaperTheme::PaperLight,
+        focus_dimming: FocusDimmingMode::Off,
+        typewriter_scroll: false,
+        show_caret: false,
+        drop_indicator_y: None,
+        dragging_block: None,
+        selected_blocks: std::collections::BTreeSet::new(),
+        ime_preedit: None,
+        image_dimensions: std::collections::HashMap::new(),
+        labels_epoch: 0,
+        spell: folio_ui::SpellFrameParams::default(),
+        search_highlights: None,
+    };
+
+    let frame = build_document_frame(
+        &mut doc,
+        &session,
+        FrameRenderResources {
+            layout_engine: &mut layout_engine,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &block_cache,
+        },
+        &params,
+        |_| None,
+    );
+    assert!(
+        frame.target_scroll_y <= doc.total_height(),
+        "effective scroll must clamp inside document height"
+    );
+    assert!(
+        frame.glyph_count > 20 && !frame.block_rects.is_empty(),
+        "clamped end-of-document frame must render visible blocks rather than blank paper"
+    );
+}

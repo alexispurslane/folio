@@ -12,7 +12,7 @@ use crate::settings::DocumentCitationSettings;
 use crate::theme::PaperTheme;
 use crate::workspace::DropZone;
 use folio_core::{DocPos, KeymapMode};
-use folio_typo::ArticleFont;
+use folio_typo::{ArticleFont, MeasuredBlockHeight};
 use iced::widget::image;
 use iced::{Task, window};
 use std::sync::atomic::Ordering;
@@ -195,15 +195,52 @@ impl FolioApp {
         }
     }
 
+    fn apply_measured_heights_with_scroll_anchor(&mut self, measured: &[MeasuredBlockHeight]) {
+        let Some(doc_id) = self.active_doc_id() else {
+            return;
+        };
+        let Some(open) = self.documents.get(&doc_id) else {
+            return;
+        };
+        let Ok(mut buf) = open.doc.lock() else {
+            return;
+        };
+        if buf.block_count() == 0 {
+            return;
+        }
+        let mut anchors: Vec<(Arc<Mutex<LiveTabModel>>, usize, f64)> = Vec::new();
+        for tab_arc in self.tab_models.values() {
+            if let Ok(tab) = tab_arc.lock()
+                && tab.doc_id == doc_id.0
+            {
+                let anchor_blk = buf
+                    .block_at_y((tab.scroll_y - 48.0).max(0.0))
+                    .min(buf.block_count() - 1);
+                anchors.push((
+                    Arc::clone(tab_arc),
+                    anchor_blk,
+                    buf.block_y_offset(anchor_blk),
+                ));
+            }
+        }
+        for m in measured {
+            let _ = buf.apply_measured_height(m.block_idx, m.generation, m.height_px);
+        }
+        let total_h = buf.total_height();
+        for (tab_arc, anchor_blk, old_y) in anchors {
+            if let Ok(mut tab) = tab_arc.lock() {
+                let new_y = buf.block_y_offset(anchor_blk);
+                let vh = f64::from(tab.last_viewport_height.max(160.0));
+                let max_scroll = (total_h - vh + 200.0).max(0.0);
+                tab.scroll_y = (tab.scroll_y + (new_y - old_y)).clamp(0.0, max_scroll);
+            }
+        }
+    }
+
     fn update_convergence_tick(&mut self) -> Task<Message> {
         let measured = self.height_worker.drain_ready();
-        if !measured.is_empty()
-            && let Some(doc) = self.active_document()
-            && let Ok(mut buf) = doc.doc.lock()
-        {
-            for m in measured {
-                let _ = buf.apply_measured_height(m.block_idx, m.generation, m.height_px);
-            }
+        if !measured.is_empty() {
+            self.apply_measured_heights_with_scroll_anchor(&measured);
         }
         if self.has_pending_bg_favicons.swap(false, Ordering::AcqRel)
             && let Ok(mut pending) = self.pending_bg_favicons.try_lock()

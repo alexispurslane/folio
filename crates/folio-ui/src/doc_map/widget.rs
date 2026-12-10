@@ -1,8 +1,8 @@
 use super::{
     DocumentMapData, DocumentMapDropTarget, DocumentMapHit, DocumentMapItem, DocumentMapItemVisual,
     DocumentMapLayout, DocumentMapPill, PAD_X, compute_document_map_drop_target,
-    compute_document_map_layout, hit_test_document_map, hit_test_document_map_drag_source,
-    hit_test_document_map_item_index, viewport_bracket_y_range,
+    compute_document_map_layout, ellipsize_heading_for_width, hit_test_document_map,
+    hit_test_document_map_drag_source, hit_test_document_map_item_index, viewport_bracket_y_range,
 };
 use crate::match_review::MatchReviewColors;
 use crate::theme::ThemePalette;
@@ -459,10 +459,11 @@ fn draw_heading_item<Renderer>(
         Point::new(bounds.x + text_x, row_y),
         Size::new(text_w, row_h),
     );
+    let label = ellipsize_heading_for_width(title, text_w, size_px);
     renderer.fill_text(
         adv_text::Text {
-            content: title.clone(),
-            bounds: Size::new(text_w, row_h),
+            content: label,
+            bounds: Size::new(f32::INFINITY, row_h),
             size: Pixels(size_px),
             line_height: adv_text::LineHeight::default(),
             font: Font {

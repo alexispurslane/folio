@@ -5,8 +5,8 @@ use folio_ui::FolioApp;
 use folio_ui::app::{FolioBootConfig, Message};
 use folio_ui::doc_map::{
     DocumentMapHit, DocumentMapItemVisual, build_document_map, compute_document_map_drop_target,
-    compute_document_map_layout, focused_document_map_y, hit_test_document_map,
-    hit_test_document_map_drag_source, viewport_bracket_y_range,
+    compute_document_map_layout, ellipsize_heading_for_width, focused_document_map_y,
+    hit_test_document_map, hit_test_document_map_drag_source, viewport_bracket_y_range,
 };
 use folio_ui::match_review::MatchAnchor;
 use std::collections::{BTreeSet, HashMap};
@@ -417,5 +417,24 @@ fn document_map_centers_clicked_block_reorders_sections_and_scrolls_viewport_fro
     assert!(
         still_collapsed,
         "dragging a collapsed heading must preserve its collapsed state via stable block ID"
+    );
+}
+
+#[test]
+fn document_map_ellipsizes_long_headings_onto_one_clean_line() {
+    assert_eq!(
+        ellipsize_heading_for_width("Short Title", 240.0, 11.5),
+        "Short Title"
+    );
+    let long_h1 = "Chapter 1: Foundations of Structure and Perception";
+    let truncated = ellipsize_heading_for_width(long_h1, 210.0, 11.5);
+    assert!(
+        truncated.ends_with('…'),
+        "long heading must truncate with trailing ellipsis, got {truncated:?}"
+    );
+    assert!(truncated.len() < long_h1.len());
+    assert!(
+        !truncated.ends_with(" …"),
+        "ellipsized heading must trim trailing whitespace before ellipsis"
     );
 }

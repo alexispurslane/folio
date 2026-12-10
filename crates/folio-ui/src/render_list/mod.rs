@@ -518,11 +518,12 @@ fn resolve_effective_scroll(
     params: &DocumentFrameParams,
     top_pad: f32,
 ) -> f64 {
+    let max_scroll = (doc.total_height() - f64::from(params.viewport_height) + 200.0).max(0.0);
     if params.typewriter_scroll {
         let active_y = doc.block_y_offset(active_block) + f64::from(top_pad);
-        (active_y - f64::from(params.viewport_height) * 0.42).max(0.0)
+        (active_y - f64::from(params.viewport_height) * 0.42).clamp(0.0, max_scroll)
     } else {
-        params.scroll_y.max(0.0)
+        params.scroll_y.clamp(0.0, max_scroll)
     }
 }
 

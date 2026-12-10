@@ -801,6 +801,47 @@ pub fn compute_document_map_drop_target(
     Some(DocumentMapDropTarget { target_gap, line_y })
 }
 
+/// Truncates a heading title with a trailing ellipsis (`…`) so it always fits on one
+/// single line inside `max_width_px` without wrapping or vertical clipping.
+pub fn ellipsize_heading_for_width(title: &str, max_width_px: f32, font_size_px: f32) -> String {
+    let budget = max_width_px.max(16.0);
+    let size = font_size_px.max(8.0);
+    let total_w: f32 = title.chars().map(|c| heading_char_advance(c, size)).sum();
+    if total_w <= budget {
+        return title.to_owned();
+    }
+    let ellipsis_w = size * 0.90;
+    let limit = (budget - ellipsis_w).max(0.0);
+    let mut used = 0.0_f32;
+    let mut out = String::new();
+    for ch in title.chars() {
+        let adv = heading_char_advance(ch, size);
+        if used + adv > limit {
+            break;
+        }
+        used += adv;
+        out.push(ch);
+    }
+    let trimmed = out.trim_end();
+    if trimmed.is_empty() {
+        "…".to_owned()
+    } else {
+        format!("{trimmed}…")
+    }
+}
+
+fn heading_char_advance(ch: char, font_size_px: f32) -> f32 {
+    let em = match ch {
+        ' ' => 0.28,
+        'i' | 'l' | 't' | 'f' | 'j' | 'r' | 'I' | '1' | '|' | '.' | ',' | ':' | ';' | '\''
+        | '!' | '(' | ')' | '[' | ']' => 0.36,
+        'm' | 'w' | 'M' | 'W' => 0.88,
+        c if c.is_uppercase() => 0.70,
+        _ => 0.58,
+    };
+    em * font_size_px
+}
+
 /// Computes the vertical `(min_y, max_y)` bounds of the viewport reading bracket for
 /// `viewport_blocks` inside `layout`.
 pub fn viewport_bracket_y_range(
