@@ -443,17 +443,31 @@ fn execute_yank_pop(app: &mut FolioApp, model: &mut ReferenceUiModel, cur: DocPo
 
     let before_text = &before_blocks[cur.block].1;
     let after_text = &after_blocks[cur.block].1;
-    let Some((start, end, inserted)) =
-        diff_yank_pop_single_block(before_text, after_text, cur.offset)
-    else {
+    if before_text == after_text || cur.offset > before_text.len() {
         model.active_doc_mut().break_undo_chain();
         return;
+    }
+    let suffix = &before_text[cur.offset..];
+    let matched_pair = ring.iter().find_map(|old_entry| {
+        let start = cur.offset.checked_sub(old_entry.len())?;
+        if before_text.get(start..cur.offset)? != old_entry.as_str() {
+            return None;
+        }
+        let head = &before_text[..start];
+        ring.iter().find_map(|new_entry| {
+            let matches_after = after_text.len() == head.len() + new_entry.len() + suffix.len()
+                && after_text.starts_with(head)
+                && after_text.ends_with(suffix)
+                && &after_text[head.len()..head.len() + new_entry.len()] == new_entry.as_str();
+            matches_after.then_some((start, cur.offset, new_entry.as_str()))
+        })
+    });
+    let Some((start, end, inserted)) = matched_pair else {
+        panic!(
+            "Alt+Y in-place rotation must replace one kill-ring entry ending at {} with another from {ring:?} (before={before_text:?}, after={after_text:?})",
+            cur.offset
+        );
     };
-    let removed = &before_text[start..end];
-    assert!(
-        ring.iter().any(|e| e == removed) && ring.iter().any(|e| e == inserted),
-        "Alt+Y in-place rotation must replace one kill-ring entry ({removed:?}) with another ({inserted:?})"
-    );
     let uid = model.active_doc().blocks[cur.block].uid;
     model
         .active_doc_mut()
@@ -462,32 +476,6 @@ fn execute_yank_pop(app: &mut FolioApp, model: &mut ReferenceUiModel, cur: DocPo
         .search
         .adjust_ignores_for_block_edit(doc_id, uid, start..end, inserted.len());
     model.sync_search_after_context_change(model.search.focused_idx);
-}
-
-fn diff_yank_pop_single_block<'a>(
-    before: &str,
-    after: &'a str,
-    cur_end: usize,
-) -> Option<(usize, usize, &'a str)> {
-    if before == after || cur_end > before.len() {
-        return None;
-    }
-    let suffix = &before[cur_end..];
-    if !after.ends_with(suffix) {
-        return None;
-    }
-    let after_prefix_end = after.len() - suffix.len();
-    let mut prefix = 0usize;
-    let max_p = cur_end.min(after_prefix_end);
-    let bb = before.as_bytes();
-    let ab = after.as_bytes();
-    while prefix < max_p && bb[prefix] == ab[prefix] {
-        prefix += 1;
-    }
-    while prefix > 0 && (!before.is_char_boundary(prefix) || !after.is_char_boundary(prefix)) {
-        prefix -= 1;
-    }
-    Some((prefix, cur_end, &after[prefix..after_prefix_end]))
 }
 
 fn execute_kill_ring_picker(
