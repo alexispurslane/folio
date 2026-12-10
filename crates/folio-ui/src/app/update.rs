@@ -78,6 +78,7 @@ impl FolioApp {
             | Message::CloseTab(_, _)
             | Message::TabDragStart(_, _, _)
             | Message::TabHoverDrop(_)
+            | Message::TabExitDrop(_, _)
             | Message::TabDropOn(_, _)
             | Message::TabDragCancel => self.update_workspace(message),
 
@@ -123,6 +124,7 @@ impl FolioApp {
             | Message::CycleFocusDimming
             | Message::SetTypewriter(_)
             | Message::ToggleTypewriter
+            | Message::SetShowStatusBar(_)
             | Message::SetKeymap(_)
             | Message::SetSpellcheck(_)
             | Message::StepGhostMinChars(_)
@@ -389,6 +391,12 @@ impl FolioApp {
             Message::TabHoverDrop(target) => {
                 if self.dragging_tab.is_some() {
                     self.hovered_drop = target;
+                }
+                Task::none()
+            }
+            Message::TabExitDrop(pane_id, zone) => {
+                if self.hovered_drop == Some((pane_id, zone)) {
+                    self.hovered_drop = None;
                 }
                 Task::none()
             }
@@ -698,34 +706,18 @@ impl FolioApp {
                 }
                 Task::none()
             }
-            Message::SetFocusDimming(FocusDimmingChoice(mode)) => {
-                if self.focus_dimming != mode {
-                    self.focus_dimming = mode;
-                    self.persist_settings();
-                }
-                Task::none()
-            }
+            Message::SetFocusDimming(FocusDimmingChoice(mode)) => self.set_focus_dimming(mode),
             Message::CycleFocusDimming => {
-                self.focus_dimming = match self.focus_dimming {
+                let next = match self.focus_dimming {
                     FocusDimmingMode::Off => FocusDimmingMode::Paragraph,
                     FocusDimmingMode::Paragraph => FocusDimmingMode::Sentence,
                     FocusDimmingMode::Sentence => FocusDimmingMode::Off,
                 };
-                self.persist_settings();
-                Task::none()
+                self.set_focus_dimming(next)
             }
-            Message::SetTypewriter(enabled) => {
-                if self.typewriter_scroll != enabled {
-                    self.typewriter_scroll = enabled;
-                    self.persist_settings();
-                }
-                Task::none()
-            }
-            Message::ToggleTypewriter => {
-                self.typewriter_scroll = !self.typewriter_scroll;
-                self.persist_settings();
-                Task::none()
-            }
+            Message::SetTypewriter(enabled) => self.set_typewriter_scroll(enabled),
+            Message::ToggleTypewriter => self.set_typewriter_scroll(!self.typewriter_scroll),
+            Message::SetShowStatusBar(enabled) => self.set_show_status_bar(enabled),
             Message::SetKeymap(mode) => self.apply_keymap_mode(mode),
             Message::SetSpellcheck(enabled) => self.apply_spellcheck_enabled(enabled),
             Message::StepGhostMinChars(delta) => {
@@ -829,6 +821,30 @@ impl FolioApp {
                 placement: default_placement,
             },
         );
+        Task::none()
+    }
+
+    fn set_focus_dimming(&mut self, mode: FocusDimmingMode) -> Task<Message> {
+        if self.focus_dimming != mode {
+            self.focus_dimming = mode;
+            self.persist_settings();
+        }
+        Task::none()
+    }
+
+    fn set_typewriter_scroll(&mut self, enabled: bool) -> Task<Message> {
+        if self.typewriter_scroll != enabled {
+            self.typewriter_scroll = enabled;
+            self.persist_settings();
+        }
+        Task::none()
+    }
+
+    fn set_show_status_bar(&mut self, enabled: bool) -> Task<Message> {
+        if self.show_status_bar != enabled {
+            self.show_status_bar = enabled;
+            self.persist_settings();
+        }
         Task::none()
     }
 

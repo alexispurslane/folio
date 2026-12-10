@@ -11,7 +11,7 @@
 
 use super::{
     BLOCK_GAP, BodyItemSpec, DocumentMapBlockKind, DocumentMapData, DocumentMapItem,
-    DocumentMapLayout, DocumentMapPill, HEADING_GAP, HeadingItemSpec, PAD_X, PAD_Y,
+    DocumentMapLayout, DocumentMapPill, HEADING_GAP, HeadingItemSpec, PAD_X, PAD_Y, RIGHT_PAD_X,
     build_body_item, build_heading_item, classify_block_kind, heading_top_margin, section_child_x,
     tokenize_words_for_block,
 };
@@ -26,11 +26,8 @@ use std::sync::Arc;
 /// Block count above which `FolioApp` avoids eager full-document `open.headings` allocation.
 pub const VIRTUAL_WINDOW_BLOCK_THRESHOLD: usize = 1_500;
 
-/// Horizontal gutter reserved on the right edge of `UnifiedDocumentMap` for the global scrub rail.
-pub const SCRUB_RAIL_GUTTER_W: f32 = 14.0;
-
-/// Pointer hit width on the right edge of `UnifiedDocumentMap` for clicking/dragging the scrub rail.
-pub const SCRUB_RAIL_HIT_W: f32 = 16.0;
+/// Pointer hit width along the left edge of the blue viewport highlight border for drag-scrubbing.
+pub const VIEWPORT_HANDLE_HIT_W: f32 = 12.5;
 
 /// Reading-zone vertical anchor fraction inside the panel (`35%` down usable height).
 const READING_ZONE_ANCHOR_FRAC: f32 = 0.35;
@@ -41,8 +38,8 @@ const CAMERA_OVERSCAN_PX: f32 = 44.0;
 /// Minimum height of the blue viewport highlight band, in map pixels.
 const MIN_BRACKET_HEIGHT_PX: f32 = 12.0;
 
-/// Minimum height of the interactive global scrub rail thumb, in map pixels.
-const MIN_SCRUB_THUMB_PX: f32 = 24.0;
+/// Minimum interactive vertical grab span for the blue viewport border handle, in map pixels.
+const MIN_VIEWPORT_HANDLE_HIT_H: f32 = 16.0;
 
 /// Editor vertical top margin before block 0 (matches `DocumentWidget`).
 const EDITOR_TOP_PAD_PX: f64 = 48.0;
@@ -369,29 +366,53 @@ impl CollapsedIndex {
     }
 }
 
-/// Computes `(thumb_top_y, thumb_height)` for the slim global scrub rail inside `[PAD_Y, bounds_h - PAD_Y]`.
-pub fn scrub_rail_thumb_rect(
-    bounds_h: f32,
-    scroll_fraction: f32,
-    thumb_fraction: f32,
-) -> (f32, f32) {
-    let track_h = (bounds_h - 2.0 * PAD_Y).max(MIN_SCRUB_THUMB_PX);
-    let max_thumb = (track_h * 0.5).max(MIN_SCRUB_THUMB_PX.min(track_h));
-    let min_thumb = MIN_SCRUB_THUMB_PX.min(max_thumb);
-    let thumb_h = (track_h * thumb_fraction.clamp(0.0, 1.0)).clamp(min_thumb, max_thumb);
-    let travel = (track_h - thumb_h).max(0.0);
-    let thumb_top = PAD_Y + scroll_fraction.clamp(0.0, 1.0) * travel;
-    (thumb_top, thumb_h)
+/// Returns the vertical `(top_y, bot_y)` interactive hit span for the blue left viewport border.
+///
+/// Expands tiny viewport brackets symmetrically around their center to at least
+/// `MIN_VIEWPORT_HANDLE_HIT_H` so even 14M-word documents remain easy to grab.
+pub fn viewport_handle_hit_rect(viewport_bracket: (f32, f32)) -> (f32, f32) {
+    let raw_top = (viewport_bracket.0 - 3.0).max(0.0);
+    let raw_bot = viewport_bracket.1 + 3.0;
+    let raw_h = raw_bot - raw_top;
+    if raw_h >= MIN_VIEWPORT_HANDLE_HIT_H {
+        (raw_top, raw_bot)
+    } else {
+        let mid = (raw_top + raw_bot) * 0.5;
+        let half = MIN_VIEWPORT_HANDLE_HIT_H * 0.5;
+        ((mid - half).max(0.0), mid + half)
+    }
 }
 
-/// Maps a target thumb top coordinate `target_thumb_top_y` back into a clamped `[0.0, 1.0]` scroll fraction.
-pub fn scrub_rail_y_to_fraction(bounds_h: f32, thumb_height: f32, target_thumb_top_y: f32) -> f64 {
-    let track_h = (bounds_h - 2.0 * PAD_Y).max(1.0);
-    let travel = (track_h - thumb_height.max(0.0)).max(0.0);
-    if travel <= 0.5 {
-        return 0.0;
+/// Maps dragging the blue left border of the viewport highlight from `start_y` (at
+/// `start_fraction`) to `current_y` into a smooth, monotonically non-decreasing `[0.0, 1.0]`
+/// document scroll fraction.
+///
+/// Guarantees zero jump on initial press (`current_y == start_y -> start_fraction`), exact
+/// reachability of `0.0` at the top margin and `1.0` at the bottom margin for any document size,
+/// and exact 1:1 cursor tracking when the full map fits inside the panel.
+pub fn viewport_handle_drag_to_fraction(
+    start_y: f32,
+    start_fraction: f32,
+    current_y: f32,
+    bounds_h: f32,
+    handle_h: f32,
+) -> f64 {
+    let half_h = handle_h.max(MIN_BRACKET_HEIGHT_PX) * 0.5;
+    let min_y = (PAD_Y + half_h).min(bounds_h * 0.5);
+    let max_y = (bounds_h - PAD_Y - half_h).max(min_y + 1.0);
+    let anchor_y = start_y.clamp(min_y, max_y);
+    let start_f = f64::from(start_fraction.clamp(0.0, 1.0));
+    let cur = current_y.clamp(min_y, max_y);
+    if (cur - anchor_y).abs() <= f32::EPSILON {
+        return start_f;
     }
-    ((f64::from(target_thumb_top_y) - f64::from(PAD_Y)) / f64::from(travel)).clamp(0.0, 1.0)
+    if cur < anchor_y {
+        let span = f64::from((anchor_y - min_y).max(1.0));
+        (start_f * f64::from(cur - min_y) / span).clamp(0.0, 1.0)
+    } else {
+        let span = f64::from((max_y - anchor_y).max(1.0));
+        (start_f + (1.0 - start_f) * f64::from(cur - anchor_y) / span).clamp(0.0, 1.0)
+    }
 }
 
 struct LaidRow {
@@ -753,7 +774,7 @@ pub(super) fn compute_viewport_camera_frame_with_index(
     }
 
     let clamped_w = viewport.width.max(120.0);
-    let max_x = (clamped_w - PAD_X - SCRUB_RAIL_GUTTER_W).max(PAD_X + 40.0);
+    let max_x = (clamped_w - RIGHT_PAD_X).max(PAD_X + 40.0);
     let slice = compute_editor_slice(&source.snapshot, collapsed, viewport.camera);
 
     let mut ctx = RowBuildCtx {

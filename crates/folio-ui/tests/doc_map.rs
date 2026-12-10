@@ -9,8 +9,8 @@ use folio_ui::doc_map::{
     DocumentMapSource, DocumentMapViewport, WordPillLru, build_document_map,
     compute_document_map_drop_target, compute_document_map_layout, compute_viewport_camera_frame,
     ellipsize_heading_for_width, focused_document_map_y, hit_test_document_map,
-    hit_test_document_map_drag_source, scrub_rail_thumb_rect, scrub_rail_y_to_fraction,
-    viewport_bracket_y_range,
+    hit_test_document_map_drag_source, viewport_bracket_y_range, viewport_handle_drag_to_fraction,
+    viewport_handle_hit_rect,
 };
 use folio_ui::match_review::MatchAnchor;
 use std::collections::{BTreeSet, HashMap};
@@ -265,11 +265,12 @@ fn document_map_supports_headingless_documents_at_base_indent() {
 
     assert_eq!(layout.items.len(), 3);
     assert!(!layout.pills.is_empty());
-    // First pill of block 0 sits right at base left padding (no wasted heading indentation).
+    // First pill of block 0 sits right at base left padding (13 px for the draggable blue left
+    // viewport border, with no wasted heading indentation).
     let first_pill_x = layout.pills[layout.items[0].pill_start].x;
     assert!(
-        first_pill_x <= 12.0,
-        "headingless doc should start near left margin, got {first_pill_x}"
+        (first_pill_x - 13.0).abs() < 0.5,
+        "headingless doc should start at base left margin (13 px), got {first_pill_x}"
     );
 }
 
@@ -915,7 +916,7 @@ fn short_document_pins_block_zero_while_highlight_glides_across_rows() {
 }
 
 #[test]
-fn empty_document_and_scrub_rail_geometry_handle_boundaries_cleanly() {
+fn empty_document_and_viewport_handle_geometry_handle_boundaries_cleanly() {
     let empty_doc = DocumentBuffer::from_blocks(Vec::new());
     let empty_src = DocumentMapSource {
         snapshot: empty_doc.snapshot(),
@@ -940,22 +941,39 @@ fn empty_document_and_scrub_rail_geometry_handle_boundaries_cleanly() {
     assert!(frame.viewport_bracket.is_some());
     assert!(!frame.scrollable);
 
-    // Scrub rail thumb rect & inverse mapping across min-clamped, proportional, and max-clamped thumbs.
-    assert!((scrub_rail_thumb_rect(600.0, 0.0, 0.02).1 - 24.0).abs() < 0.01);
-    assert!((scrub_rail_thumb_rect(600.0, 0.5, 0.25).1 - 145.0).abs() < 0.01);
-    assert!((scrub_rail_thumb_rect(600.0, 1.0, 0.90).1 - 290.0).abs() < 0.01);
-    for frac in [0.0_f32, 0.25, 0.5, 0.75, 1.0] {
-        let (thumb_top, thumb_h) = scrub_rail_thumb_rect(600.0, frac, 0.02);
-        assert!((24.0..=290.0).contains(&thumb_h));
-        assert!(thumb_top >= 10.0 && thumb_top + thumb_h <= 590.5);
-        let round_trip = scrub_rail_y_to_fraction(600.0, thumb_h, thumb_top);
+    // Tiny viewport bracket expands symmetrically to a comfortable >= 16 px vertical grab zone.
+    let (h_top, h_bot) = viewport_handle_hit_rect((100.0, 104.0));
+    assert!(
+        (h_bot - h_top) >= 15.9,
+        "tiny viewport handle hit span must be >= 16 px: {h_top}..{h_bot}"
+    );
+    let (tall_top, tall_bot) = viewport_handle_hit_rect((40.0, 120.0));
+    assert!((tall_top - 37.0).abs() < 0.01 && (tall_bot - 123.0).abs() < 0.01);
+
+    // Anchor-relative drag mapping: zero jump on grab, exact 0.0 / 1.0 endpoints, monotonic.
+    for start_f in [0.0_f32, 0.25, 0.5, 0.75, 1.0] {
+        let start_y = 210.0;
+        let on_grab = viewport_handle_drag_to_fraction(start_y, start_f, start_y, 600.0, 40.0);
         assert!(
-            (round_trip - f64::from(frac)).abs() < 1e-4,
-            "scrub rail inverse mismatch for {frac}: got {round_trip}"
+            (on_grab - f64::from(start_f)).abs() < 1e-6,
+            "grabbing viewport border must not jump: start_f={start_f}, got {on_grab}"
         );
+        assert_eq!(
+            viewport_handle_drag_to_fraction(start_y, start_f, 0.0, 600.0, 40.0),
+            0.0
+        );
+        assert_eq!(
+            viewport_handle_drag_to_fraction(start_y, start_f, 600.0, 600.0, 40.0),
+            1.0
+        );
+        let mut prev = -1.0_f64;
+        for step in 0..=20 {
+            let y = (step as f32) * 30.0;
+            let f = viewport_handle_drag_to_fraction(start_y, start_f, y, 600.0, 40.0);
+            assert!(f >= prev - 1e-9, "drag fraction must be monotonic at y={y}");
+            prev = f;
+        }
     }
-    assert_eq!(scrub_rail_y_to_fraction(600.0, 24.0, -50.0), 0.0);
-    assert_eq!(scrub_rail_y_to_fraction(600.0, 24.0, 999.0), 1.0);
 }
 
 #[test]
@@ -1280,9 +1298,9 @@ fn viewport_camera_pins_top_and_bottom_edges_without_premature_pull() {
 
 #[test]
 fn viewport_camera_clamps_tall_brackets_respects_rail_gutter_and_caps_window_items() {
-    // 1. Right scrub-rail gutter keeps word pills strictly inside [PAD_X, width - PAD_X - SCRUB_RAIL_GUTTER_W].
+    // 1. Removing the right scrub rail reclaims the full width up to RIGHT_PAD_X (10 px).
     let gutter_doc = DocumentBuffer::from_blocks(vec![BlockData::text(
-        "Supercalifragilistic words flowing across multiple miniature lines inside a narrow map panel to verify exact right-edge scrub rail clearance.",
+        "Supercalifragilistic words flowing across multiple miniature lines inside a narrow map panel to verify reclaimed right-edge width.",
     )]);
     let gutter_src = DocumentMapSource {
         snapshot: gutter_doc.snapshot(),
@@ -1309,8 +1327,8 @@ fn viewport_camera_clamps_tall_brackets_respects_rail_gutter_and_caps_window_ite
         .map(|p| p.x + p.width)
         .fold(0.0_f32, f32::max);
     assert!(
-        max_pill_right <= 200.0 - 10.0 - 14.0 + 0.1 && max_pill_right > 140.0,
-        "word pills must fill available width while clearing the 14 px right scrub rail: max_x={max_pill_right}"
+        max_pill_right <= 200.0 - 10.0 + 0.1 && max_pill_right > 160.0,
+        "word pills must reclaim width up to the 10 px right margin: max_x={max_pill_right}"
     );
 
     // 2. Short panel with tall editor viewport clamps bracket inside [PAD_Y, height - PAD_Y]
@@ -1422,6 +1440,16 @@ fn viewport_camera_clamps_tall_brackets_respects_rail_gutter_and_caps_window_ite
     );
 }
 
+fn first_tab_scroll_y(app: &folio_ui::FolioApp) -> f64 {
+    app.tab_models
+        .values()
+        .next()
+        .expect("tab")
+        .lock()
+        .expect("tab lock")
+        .scroll_y
+}
+
 #[test]
 fn left_sidebar_tabs_render_scrollbarless_map_and_support_scrub_rail_and_map_wheel() {
     let tmp = tempdir().expect("tempdir");
@@ -1463,14 +1491,7 @@ fn left_sidebar_tabs_render_scrollbarless_map_and_support_scrub_rail_and_map_whe
 
     // 1. ScrubActivePaneFromMap maps 0.0 / 0.5 / 1.0 cleanly onto [0, max_scroll].
     let _ = app.update(Message::ScrubActivePaneFromMap(0.5));
-    let scroll_half = app
-        .tab_models
-        .values()
-        .next()
-        .expect("tab")
-        .lock()
-        .expect("tab lock")
-        .scroll_y;
+    let scroll_half = first_tab_scroll_y(&app);
     assert!(
         (scroll_half - max_scroll * 0.5).abs() < 1.0,
         "scrubbing to 0.5 must land at half of max_scroll: got {scroll_half}, expected {}",
@@ -1524,17 +1545,11 @@ fn left_sidebar_tabs_render_scrollbarless_map_and_support_scrub_rail_and_map_whe
     for m in msgs {
         let _ = app.update(m);
     }
-    let after_wheel = app
-        .tab_models
-        .values()
-        .next()
-        .expect("tab")
-        .lock()
-        .expect("tab lock")
-        .scroll_y;
-    assert!((after_wheel - 216.0).abs() < 1.0);
+    assert!((first_tab_scroll_y(&app) - 216.0).abs() < 1.0);
 
-    // 4. Clicking on the slim right-edge global scrub rail inside Outline jumps directly via ScrubActivePaneFromMap.
+    // 4. Dragging the blue rounded left border of the viewport highlight scrubs through the document,
+    // while clicking the far right edge no longer triggers a separate right-hand scrub rail.
+    let _ = app.update(Message::ScrubActivePaneFromMap(0.0));
     let mut sim = iced_test::Simulator::with_size(
         iced::Settings::default(),
         iced::Size::new(1280.0, 800.0),
@@ -1544,31 +1559,54 @@ fn left_sidebar_tabs_render_scrollbarless_map_and_support_scrub_rail_and_map_whe
         .find("Chapter 1")
         .expect("Chapter 1 still visible")
         .bounds();
-    // Left sidebar is 320 px wide with 14 px padding -> right edge of map is near x = 306 px,
-    // and scrub rail hit zone spans the rightmost 16 px (`x ~ 290..306`).
-    let rail_pt = iced::Point::new(ch1_bounds.x + ch1_bounds.width + 18.0, 450.0);
-    sim.point_at(rail_pt);
-    let _ = sim.simulate(iced_test::simulator::click());
+    // H1 text starts at map_left + PAD_X (13) + CHEVRON_W (13) = map_left + 26.
+    // The blue left viewport border sits at map local x = 4..8.5 (hit width 0..12.5).
+    let map_left_x = ch1_bounds.x - 26.0;
+    let handle_start = iced::Point::new(map_left_x + 6.0, ch1_bounds.center_y());
+    let drag_target = iced::Point::new(map_left_x + 6.0, 480.0);
+    sim.point_at(handle_start);
+    let _ = sim.simulate([iced::Event::Mouse(iced::mouse::Event::ButtonPressed(
+        iced::mouse::Button::Left,
+    ))]);
+    sim.point_at(drag_target);
+    let _ = sim.simulate([
+        iced::Event::Mouse(iced::mouse::Event::CursorMoved {
+            position: drag_target,
+        }),
+        iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
+            iced::mouse::Button::Left,
+        )),
+    ]);
     let scrub_msgs: Vec<Message> = sim.into_messages().collect();
     assert!(
         scrub_msgs
             .iter()
-            .any(|m| matches!(m, Message::ScrubActivePaneFromMap(f) if *f > 0.3 && *f < 0.85)),
-        "clicking mid-way down the right scrub rail must emit ScrubActivePaneFromMap, got {scrub_msgs:?}"
+            .any(|m| matches!(m, Message::ScrubActivePaneFromMap(f) if *f > 0.35 && *f < 0.90)),
+        "dragging the blue left viewport border downward must emit ScrubActivePaneFromMap, got {scrub_msgs:?}"
     );
     for m in scrub_msgs {
         let _ = app.update(m);
     }
-    let after_scrub = app
-        .tab_models
-        .values()
-        .next()
-        .expect("tab")
-        .lock()
-        .expect("tab lock")
-        .scroll_y;
+    let after_scrub = first_tab_scroll_y(&app);
     assert!(
-        after_scrub > max_scroll * 0.3 && after_scrub < max_scroll * 0.85,
-        "clicking scrub rail must move scroll_y into mid-document, got {after_scrub} / {max_scroll}"
+        after_scrub > max_scroll * 0.35 && after_scrub < max_scroll * 0.90,
+        "dragging blue left viewport border must move scroll_y into mid-document, got {after_scrub} / {max_scroll}"
+    );
+
+    // Clicking the far-right edge where the old scrub rail used to live must not scrub.
+    let mut sim = iced_test::Simulator::with_size(
+        iced::Settings::default(),
+        iced::Size::new(1280.0, 800.0),
+        app.view(),
+    );
+    let right_edge_pt = iced::Point::new(map_left_x + 250.0, 320.0);
+    sim.point_at(right_edge_pt);
+    let _ = sim.simulate(iced_test::simulator::click());
+    let right_msgs: Vec<Message> = sim.into_messages().collect();
+    assert!(
+        !right_msgs
+            .iter()
+            .any(|m| matches!(m, Message::ScrubActivePaneFromMap(_))),
+        "old right-hand rail edge must no longer emit ScrubActivePaneFromMap, got {right_msgs:?}"
     );
 }

@@ -27,6 +27,7 @@ fn settings_default_to_cua_keymap_and_spellcheck_enabled() {
     assert_eq!(s.raster_mode, RasterMode::Grayscale);
     assert_eq!(s.focus_dimming, FocusDimmingMode::Off);
     assert!(!s.typewriter_scroll);
+    assert!(s.show_status_bar);
     assert_eq!(s.citation_style, CitationStyle::Mla);
     assert_eq!(s.placement, BibliographyPlacement::Bibliography);
     assert!(!s.panels.outline_open);
@@ -57,6 +58,7 @@ fn settings_round_trip_every_field_through_json_file_atomically() {
         raster_mode: RasterMode::LcdSubpixel,
         focus_dimming: FocusDimmingMode::Sentence,
         typewriter_scroll: true,
+        show_status_bar: false,
         keymap_mode: KeymapMode::Emacs,
         citation_style: CitationStyle::ChicagoAuthorDate,
         placement: BibliographyPlacement::Footnote,

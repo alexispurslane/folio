@@ -20,10 +20,10 @@ pub use doc_map::{
     DocumentMapBacking, DocumentMapBlock, DocumentMapBlockKind, DocumentMapCamera, DocumentMapData,
     DocumentMapFrame, DocumentMapHit, DocumentMapItem, DocumentMapItemVisual, DocumentMapLayout,
     DocumentMapMatches, DocumentMapPill, DocumentMapSource, DocumentMapViewport,
-    SCRUB_RAIL_GUTTER_W, SCRUB_RAIL_HIT_W, UnifiedDocumentMap, UnifiedDocumentMapHandlers,
-    UnifiedDocumentMapView, VIRTUAL_WINDOW_BLOCK_THRESHOLD, WordPillLru, build_document_map,
-    compute_document_map_layout, compute_viewport_camera_frame, focused_document_map_y,
-    hit_test_document_map, scrub_rail_thumb_rect, scrub_rail_y_to_fraction,
+    UnifiedDocumentMap, UnifiedDocumentMapHandlers, UnifiedDocumentMapView, VIEWPORT_HANDLE_HIT_W,
+    VIRTUAL_WINDOW_BLOCK_THRESHOLD, WordPillLru, build_document_map, compute_document_map_layout,
+    compute_viewport_camera_frame, focused_document_map_y, hit_test_document_map,
+    viewport_handle_drag_to_fraction, viewport_handle_hit_rect,
 };
 pub use font_preview::{
     FontPreviewKey, FontPreviewViewport, RenderedFontPreview, render_font_preview_handle,

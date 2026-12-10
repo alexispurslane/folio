@@ -219,6 +219,19 @@ pub(super) struct ChromeState {
 }
 
 impl ChromeState {
+    pub(super) fn from_settings(settings: &AppSettings) -> Self {
+        Self {
+            outline_open: settings.panels.outline_open,
+            right_panel_open: settings.panels.right_panel_open,
+            window_maximized: false,
+            left_drawer_tab: settings.left_drawer_tab,
+            right_drawer_tab: settings.right_drawer_tab,
+            settings_tab: SettingsTab::Typography,
+            file_menu_sub: FileMenuSubmenu::None,
+            active_overlay: ActiveChromeOverlay::None,
+        }
+    }
+
     pub(super) fn settings_open(&self) -> bool {
         self.active_overlay == ActiveChromeOverlay::Settings
     }
@@ -505,6 +518,7 @@ pub enum Message {
     CloseTab(PaneId, usize),
     TabDragStart(PaneId, usize, String),
     TabHoverDrop(Option<(PaneId, DropZone)>),
+    TabExitDrop(PaneId, DropZone),
     TabDropOn(PaneId, DropZone),
     TabDragCancel,
 
@@ -549,6 +563,7 @@ pub enum Message {
     CycleFocusDimming,
     SetTypewriter(bool),
     ToggleTypewriter,
+    SetShowStatusBar(bool),
     SetKeymap(KeymapMode),
     SetSpellcheck(bool),
     StepGhostMinChars(i8),
@@ -731,6 +746,7 @@ pub struct FolioApp {
     pub raster_mode: RasterMode,
     pub focus_dimming: FocusDimmingMode,
     pub typewriter_scroll: bool,
+    pub show_status_bar: bool,
     pub keymap_mode: KeymapMode,
     pub citation_style: CitationStyle,
     pub placement: BibliographyPlacement,
@@ -1104,6 +1120,7 @@ impl FolioApp {
             raster_mode: settings.raster_mode,
             focus_dimming: settings.focus_dimming,
             typewriter_scroll: settings.typewriter_scroll,
+            show_status_bar: settings.show_status_bar,
             keymap_mode: settings.keymap_mode,
             citation_style: settings.citation_style,
             placement: settings.placement,
@@ -1121,16 +1138,7 @@ impl FolioApp {
             focused_spell_issue: None,
             search: SearchPanelState::with_ignore_store(search_ignores),
             settings_path,
-            chrome: ChromeState {
-                outline_open: settings.panels.outline_open,
-                right_panel_open: settings.panels.right_panel_open,
-                window_maximized: false,
-                left_drawer_tab: settings.left_drawer_tab,
-                right_drawer_tab: settings.right_drawer_tab,
-                settings_tab: SettingsTab::Typography,
-                file_menu_sub: FileMenuSubmenu::None,
-                active_overlay: ActiveChromeOverlay::None,
-            },
+            chrome: ChromeState::from_settings(&settings),
             recent_files: settings.recent_files,
             document_citations: settings.document_citations,
             font_preview_cache: None,
@@ -1274,6 +1282,7 @@ impl FolioApp {
             raster_mode: self.raster_mode,
             focus_dimming: self.focus_dimming,
             typewriter_scroll: self.typewriter_scroll,
+            show_status_bar: self.show_status_bar,
             keymap_mode: self.keymap_mode,
             citation_style: self.citation_style,
             placement: self.placement,

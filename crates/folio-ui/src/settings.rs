@@ -120,6 +120,9 @@ pub struct AppSettings {
     pub raster_mode: RasterMode,
     pub focus_dimming: FocusDimmingMode,
     pub typewriter_scroll: bool,
+    /// Whether the bottom status bar displaying writing metrics is visible.
+    #[serde(default = "default_true")]
+    pub show_status_bar: bool,
     pub keymap_mode: KeymapMode,
     /// Default citation style applied to newly created documents and files without overrides.
     pub citation_style: CitationStyle,
@@ -173,6 +176,7 @@ impl Default for AppSettings {
             raster_mode: RasterMode::default(),
             focus_dimming: FocusDimmingMode::default(),
             typewriter_scroll: false,
+            show_status_bar: true,
             keymap_mode: KeymapMode::default(),
             citation_style: CitationStyle::default(),
             placement: BibliographyPlacement::default(),

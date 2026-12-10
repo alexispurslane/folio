@@ -1375,3 +1375,259 @@ fn autocorrect_all_issues_is_a_single_atomic_undo_step() {
         "one ContextUndo must revert all fixes made by AutoCorrectAllIssues"
     );
 }
+
+#[test]
+fn status_bar_checkbox_hides_and_restores_bottom_metrics_hud_and_persists() {
+    use iced::Size;
+    use iced_test::{Simulator, selector};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let settings_path = tmp.path().join("settings.json");
+    let doc_path = tmp.path().join("draft.md");
+    fs::write(&doc_path, "Alpha beta gamma delta.").expect("write doc");
+
+    let mut app = boot_test_app(settings_path.clone(), vec![doc_path.clone()]);
+    assert!(app.show_status_bar, "status bar must be enabled by default");
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(
+            sim.find(selector::id("status-hud")).is_ok(),
+            "status-hud must render when show_status_bar is true"
+        );
+    }
+
+    // Open Settings -> Writing tab and click the status bar checkbox.
+    let _ = app.update(Message::ToggleSettings);
+    let _ = app.update(Message::SelectSettingsTab(
+        folio_ui::app::SettingsTab::Writing,
+    ));
+    let msgs: Vec<Message> = {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        let _ = sim
+            .click(selector::id("settings-show-status-bar"))
+            .expect("settings-show-status-bar checkbox must exist in Writing settings");
+        sim.into_messages().collect()
+    };
+    for m in msgs {
+        let _ = app.update(m);
+    }
+    assert!(
+        !app.show_status_bar,
+        "clicking checkbox must turn off show_status_bar"
+    );
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(
+            sim.find(selector::id("status-hud")).is_err(),
+            "status-hud must disappear when show_status_bar is false"
+        );
+        assert!(
+            sim.find("typed today").is_err(),
+            "writing metrics must not render when show_status_bar is false"
+        );
+    }
+
+    // Relaunching from settings.json preserves show_status_bar = false.
+    let mut app2 = boot_test_app(settings_path, vec![doc_path]);
+    assert!(
+        !app2.show_status_bar,
+        "show_status_bar = false must persist across relaunch"
+    );
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app2.view(),
+        );
+        assert!(sim.find(selector::id("status-hud")).is_err());
+    }
+
+    // Turning it back on restores the bottom metrics HUD.
+    let _ = app2.update(Message::SetShowStatusBar(true));
+    assert!(app2.show_status_bar);
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app2.view(),
+        );
+        assert!(sim.find(selector::id("status-hud")).is_ok());
+    }
+}
+
+#[test]
+fn single_tab_titlebar_flattens_into_plain_title_without_new_tab_button_until_multi_tab() {
+    use iced::Size;
+    use iced_test::{Simulator, selector};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let doc_path = tmp.path().join("essay.md");
+    fs::write(&doc_path, "# Essay\n\nQuiet writing.").expect("write doc");
+
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![doc_path]);
+    let pane_id = app.workspace.focused_pane;
+    let new_tab_id = format!("pane-new-tab-{}", pane_id.0);
+
+    // Single pane with one tab: flattened window title, no '+' new-tab button.
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(
+            sim.find(selector::id("single-tab-window-title")).is_ok(),
+            "single-tab mode must render flattened single-tab-window-title"
+        );
+        assert!(
+            sim.find("essay.md").is_ok(),
+            "flattened titlebar must show active document title"
+        );
+        assert!(
+            sim.find(selector::id(new_tab_id.clone())).is_err(),
+            "single-tab mode must hide the distracting '+' new-tab button"
+        );
+    }
+
+    // Opening a second tab switches back to interactive tab pills and '+' button.
+    let _ = app.update(Message::NewTabInPane(pane_id));
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(
+            sim.find(selector::id("single-tab-window-title")).is_err(),
+            "multi-tab mode must render full tab pills instead of flattened single title"
+        );
+        assert!(
+            sim.find(selector::id(new_tab_id.clone())).is_ok(),
+            "multi-tab mode must show the '+' new-tab button"
+        );
+    }
+
+    // Closing back down to one tab flattens the titlebar again.
+    let _ = app.update(Message::CloseTab(pane_id, 1));
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(sim.find(selector::id("single-tab-window-title")).is_ok());
+        assert!(sim.find(selector::id(new_tab_id)).is_err());
+    }
+}
+
+#[test]
+fn tab_drag_drop_zones_stay_hidden_on_click_and_tab_bar_until_dragging_over_pane_content() {
+    use folio_ui::DropZone;
+    use iced::Size;
+    use iced_test::Simulator;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let mut app = boot_test_app(tmp.path().join("settings.json"), Vec::new());
+    let pane_id = app.workspace.focused_pane;
+    let _ = app.update(Message::NewTabInPane(pane_id));
+
+    // Clicking a tab starts potential drag state, but split drop labels must NOT appear yet.
+    let _ = app.update(Message::TabDragStart(pane_id, 1, "Untitled 2".into()));
+    assert!(app.inspect_ui_state().overlays.is_dragging_tab);
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        for label in [
+            "Split Top",
+            "Split Bottom",
+            "Split Left",
+            "Split Right",
+            "Move Tab Here",
+        ] {
+            assert!(
+                sim.find(label).is_err(),
+                "drop zone label {label:?} must stay hidden immediately after clicking a tab"
+            );
+        }
+    }
+
+    // Hovering a tab-bar slot while reordering must still keep pane split zones hidden.
+    let _ = app.update(Message::TabHoverDrop(Some((pane_id, DropZone::TabSlot(0)))));
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(
+            sim.find("Split Right").is_err(),
+            "reordering over the tab bar must not show pane split drop zones"
+        );
+    }
+
+    // Dragging over the pane's document content reveals that pane's split drop zones.
+    let _ = app.update(Message::TabHoverDrop(Some((pane_id, DropZone::Right))));
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        for label in [
+            "Split Top",
+            "Split Bottom",
+            "Split Left",
+            "Split Right",
+            "Move Tab Here",
+        ] {
+            assert!(
+                sim.find(label).is_ok(),
+                "dragging over pane document content must show {label:?}"
+            );
+        }
+    }
+
+    // Crossing into an adjacent zone must not flicker if the old zone's exit arrives after enter.
+    let _ = app.update(Message::TabHoverDrop(Some((pane_id, DropZone::Center))));
+    let _ = app.update(Message::TabExitDrop(pane_id, DropZone::Right));
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(
+            sim.find("Move Tab Here").is_ok(),
+            "stale exit from previous zone must not hide active drop zones"
+        );
+    }
+
+    // Leaving the active zone hides the split drop zones cleanly.
+    let _ = app.update(Message::TabExitDrop(pane_id, DropZone::Center));
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(
+            sim.find("Split Right").is_err(),
+            "leaving pane content must hide split drop zones"
+        );
+    }
+}

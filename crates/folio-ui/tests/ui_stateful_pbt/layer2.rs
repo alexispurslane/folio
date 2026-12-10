@@ -59,7 +59,7 @@ fn arb_view_interaction() -> impl Strategy<Value = ViewInteraction> {
         ]
         .prop_map(ViewInteraction::OpenSettingsAndClickNav),
         1 => (0usize..6).prop_map(ViewInteraction::ClickTypographyRadioOrCheck),
-        1 => (0usize..3).prop_map(ViewInteraction::ClickWritingControl),
+        1 => (0usize..4).prop_map(ViewInteraction::ClickWritingControl),
         1 => arb_placement().prop_map(ViewInteraction::ClickCitationsDefaultPlacement),
         3 => (
             0usize..4,
@@ -395,14 +395,21 @@ fn assert_iced_hud_and_sidebars(
         "paragraphs"
     };
     let page_label = if pages == 1 { "page" } else { "pages" };
-    let expected_stats = format!(
-        "{}%  ·  {words} {word_label}  ·  {paragraphs} {para_label}  ·  {pages} {page_label}  ·  {read_mins} min read  ·  {} typed today",
-        snap.active_scroll_percent, snap.words_typed_today
-    );
-    assert!(
-        sim.find(expected_stats.as_str()).is_ok(),
-        "step {step}: status HUD missing exact live stats {expected_stats:?}"
-    );
+    if snap.persisted_settings.show_status_bar {
+        let expected_stats = format!(
+            "{}%  ·  {words} {word_label}  ·  {paragraphs} {para_label}  ·  {pages} {page_label}  ·  {read_mins} min read  ·  {} typed today",
+            snap.active_scroll_percent, snap.words_typed_today
+        );
+        assert!(
+            sim.find(expected_stats.as_str()).is_ok(),
+            "step {step}: status HUD missing exact live stats {expected_stats:?}"
+        );
+    } else {
+        assert!(
+            sim.find(iced_test::selector::id("status-hud")).is_err(),
+            "step {step}: status HUD must be hidden when show_status_bar is false"
+        );
+    }
 
     if snap.panels.outline_open {
         assert!(
@@ -577,7 +584,7 @@ fn run_settings_control_interaction(
         ViewInteraction::ClickWritingControl(choice) => {
             open_settings_tab_via_ui(app, SettingsTab::Writing);
             let before = app.inspect_ui_state().persisted_settings;
-            match choice % 3 {
+            match choice % 4 {
                 0 => {
                     click_id_through_view(app, "settings-keymap-emacs").unwrap();
                     assert_eq!(app.keymap_mode, KeymapMode::Emacs);
@@ -586,10 +593,14 @@ fn run_settings_control_interaction(
                     click_id_through_view(app, "settings-keymap-cua").unwrap();
                     assert_eq!(app.keymap_mode, KeymapMode::Cua);
                 }
-                _ => {
+                2 => {
                     click_text_through_view(app, "Typewriter scroll (keep active line centered)")
                         .unwrap();
                     assert_eq!(app.typewriter_scroll, !before.typewriter_scroll);
+                }
+                _ => {
+                    click_id_through_view(app, "settings-show-status-bar").unwrap();
+                    assert_eq!(app.show_status_bar, !before.show_status_bar);
                 }
             }
         }
@@ -621,8 +632,13 @@ fn run_tab_drag_interaction(
     dismiss_overlays_via_ui(app);
     let snap_before = app.inspect_ui_state();
     if snap_before.panes.len() < 4 && snap_before.panes.iter().all(|p| p.tabs.len() < 2) {
-        let btn_id = format!("pane-new-tab-{}", snap_before.focused_pane.0);
-        click_id_through_view(app, &btn_id).expect("click pane '+' new tab button");
+        if snap_before.is_single_pane {
+            click_text_through_view(app, "File").expect("open File menu for New Tab");
+            click_text_through_view(app, "New Tab").expect("click File -> New Tab");
+        } else {
+            let btn_id = format!("pane-new-tab-{}", snap_before.focused_pane.0);
+            click_id_through_view(app, &btn_id).expect("click pane '+' new tab button");
+        }
     }
     let snap_ready = app.inspect_ui_state();
     let target_pane = &snap_ready.panes[target_pane_slot % snap_ready.panes.len()];

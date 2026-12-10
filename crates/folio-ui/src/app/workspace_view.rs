@@ -141,6 +141,7 @@ impl FolioApp {
         let tail_area: Element<'_, Message> = if self.dragging_tab.is_some() {
             mouse_area(space::horizontal())
                 .on_enter(Message::TabHoverDrop(Some((pane_id, tail_slot))))
+                .on_exit(Message::TabExitDrop(pane_id, tail_slot))
                 .on_release(Message::TabDropOn(pane_id, tail_slot))
                 .into()
         } else {
@@ -478,7 +479,18 @@ impl FolioApp {
                     .is_some_and(|t| t.len() > 1)
         });
         if can_drop_onto_pane {
-            out.push(self.view_split_drop_overlay(pane_id));
+            let show_visual_zones = matches!(
+                self.hovered_drop,
+                Some((
+                    hp,
+                    DropZone::Top
+                        | DropZone::Bottom
+                        | DropZone::Left
+                        | DropZone::Right
+                        | DropZone::Center
+                )) if hp == pane_id
+            );
+            out.push(self.view_split_drop_overlay(pane_id, show_visual_zones));
         }
 
         out
@@ -554,7 +566,7 @@ impl FolioApp {
         Some(pin(grip_btn).x(grip_x).y(grip_y).into())
     }
 
-    fn view_split_drop_overlay(&self, pane_id: PaneId) -> Element<'_, Message> {
+    fn view_split_drop_overlay(&self, pane_id: PaneId, visible: bool) -> Element<'_, Message> {
         let p = self.theme.palette();
         let make_zone = |zone: DropZone, label: &'static str, w: Length, h: Length| {
             let hovered = self.hovered_drop == Some((pane_id, zone));
@@ -566,31 +578,38 @@ impl FolioApp {
                 DropZone::Center => "center",
                 DropZone::TabSlot(_) => "slot",
             };
-            let box_el = container(text(label).size(12.0).color(kit::rgba(if hovered {
-                p.paper
+            let content: Element<'_, Message> = if visible {
+                text(label)
+                    .size(12.0)
+                    .color(kit::rgba(if hovered { p.paper } else { p.accent }))
+                    .into()
             } else {
-                p.accent
-            })))
-            .id(Id::from(format!("drop-zone-{}-{slug}", pane_id.0)))
-            .width(w)
-            .height(h)
-            .center_x(w)
-            .center_y(h)
-            .style(move |_| {
-                let accent = kit::rgba_alpha(p.accent, if hovered { 0.45 } else { 0.10 });
-                container::Style {
-                    background: Some(Background::Color(accent)),
-                    border: Border {
-                        color: kit::rgba(p.accent),
-                        width: if hovered { 2.0 } else { 1.0 },
-                        radius: 4.0.into(),
-                    },
-                    ..container::Style::default()
-                }
-            });
+                space::horizontal().into()
+            };
+            let box_el = container(content)
+                .id(Id::from(format!("drop-zone-{}-{slug}", pane_id.0)))
+                .width(w)
+                .height(h)
+                .center_x(w)
+                .center_y(h)
+                .style(move |_| {
+                    if !visible {
+                        return container::Style::default();
+                    }
+                    let accent = kit::rgba_alpha(p.accent, if hovered { 0.45 } else { 0.10 });
+                    container::Style {
+                        background: Some(Background::Color(accent)),
+                        border: Border {
+                            color: kit::rgba(p.accent),
+                            width: if hovered { 2.0 } else { 1.0 },
+                            radius: 4.0.into(),
+                        },
+                        ..container::Style::default()
+                    }
+                });
             mouse_area(box_el)
                 .on_enter(Message::TabHoverDrop(Some((pane_id, zone))))
-                .on_exit(Message::TabHoverDrop(None))
+                .on_exit(Message::TabExitDrop(pane_id, zone))
                 .on_release(Message::TabDropOn(pane_id, zone))
         };
 

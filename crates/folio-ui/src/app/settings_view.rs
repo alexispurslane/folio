@@ -449,6 +449,15 @@ impl FolioApp {
                     p,
                 )
                 .into(),
+                kit::with_id(
+                    "settings-show-status-bar",
+                    kit::checkbox_option(
+                        self.show_status_bar,
+                        "Show bottom status bar (writing metrics)",
+                        Message::SetShowStatusBar,
+                        p,
+                    ),
+                ),
             ],
             p,
         );

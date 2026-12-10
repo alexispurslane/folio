@@ -42,11 +42,12 @@ impl FolioApp {
                 .push(self.view_right_inspector(self.chrome.right_drawer_tab));
         }
 
-        let root_col = column![
-            main_row,
-            kit::hairline_h(palette.border),
-            self.view_status_hud()
-        ];
+        let mut root_col = column![main_row];
+        if self.show_status_bar {
+            root_col = root_col
+                .push(kit::hairline_h(palette.border))
+                .push(self.view_status_hud());
+        }
         let outer_radius = self.window_outer_radius();
         let outer_border_width = if self.chrome.window_maximized {
             0.0
@@ -287,18 +288,42 @@ impl FolioApp {
 
         if let Some((pane_id, tabs, active_tab)) = self.workspace.single_pane_leaf() {
             let is_focused = self.workspace.focused_pane == pane_id;
-            bar = bar.push(self.view_tab_pills(pane_id, tabs, active_tab, is_focused));
-
-            let tail_slot = DropZone::TabSlot(tabs.len());
-            let tail_area: Element<'_, Message> = if is_dragging {
-                mouse_area(space::horizontal().width(Length::Fill).height(Length::Fill))
-                    .on_enter(Message::TabHoverDrop(Some((pane_id, tail_slot))))
-                    .on_release(Message::TabDropOn(pane_id, tail_slot))
-                    .into()
+            if tabs.len() == 1 && !is_dragging {
+                let entry = &tabs[0];
+                let label = if entry.dirty {
+                    format!("{} ·", entry.title)
+                } else {
+                    entry.title.clone()
+                };
+                let title_el = mouse_area(
+                    container(
+                        text(label)
+                            .size(12.5)
+                            .wrapping(text::Wrapping::None)
+                            .color(kit::rgba(p.ink)),
+                    )
+                    .id(Id::new("single-tab-window-title"))
+                    .padding([4, 4]),
+                )
+                .on_press(Message::TitlebarDrag)
+                .on_double_click(Message::WindowToggleMaximize)
+                .on_right_press(Message::WindowSystemMenu);
+                bar = bar.push(title_el).push(self.view_titlebar_drag_spacer());
             } else {
-                self.view_titlebar_drag_spacer()
-            };
-            bar = bar.push(tail_area);
+                bar = bar.push(self.view_tab_pills(pane_id, tabs, active_tab, is_focused));
+
+                let tail_slot = DropZone::TabSlot(tabs.len());
+                let tail_area: Element<'_, Message> = if is_dragging {
+                    mouse_area(space::horizontal().width(Length::Fill).height(Length::Fill))
+                        .on_enter(Message::TabHoverDrop(Some((pane_id, tail_slot))))
+                        .on_exit(Message::TabExitDrop(pane_id, tail_slot))
+                        .on_release(Message::TabDropOn(pane_id, tail_slot))
+                        .into()
+                } else {
+                    self.view_titlebar_drag_spacer()
+                };
+                bar = bar.push(tail_area);
+            }
         } else {
             let active_title = self
                 .active_document()
@@ -467,7 +492,7 @@ impl FolioApp {
                         pane_id,
                         DropZone::TabSlot(idx),
                     ))))
-                    .on_exit(Message::TabHoverDrop(None))
+                    .on_exit(Message::TabExitDrop(pane_id, DropZone::TabSlot(idx)))
                     .on_release(Message::TabDropOn(pane_id, DropZone::TabSlot(idx)))
             } else {
                 mouse_area(pill).on_press(Message::TabDragStart(pane_id, idx, entry.title.clone()))
@@ -789,6 +814,7 @@ impl FolioApp {
 
         let inner_r = self.window_inner_radius();
         container(hud)
+            .id(Id::new("status-hud"))
             .padding([5, 16])
             .width(Length::Fill)
             .style(move |_| {

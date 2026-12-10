@@ -10,8 +10,8 @@ mod widget;
 
 pub use virtual_map::{
     DocumentMapBacking, DocumentMapCamera, DocumentMapFrame, DocumentMapMatches, DocumentMapSource,
-    DocumentMapViewport, SCRUB_RAIL_GUTTER_W, SCRUB_RAIL_HIT_W, VIRTUAL_WINDOW_BLOCK_THRESHOLD,
-    WordPillLru, compute_viewport_camera_frame, scrub_rail_thumb_rect, scrub_rail_y_to_fraction,
+    DocumentMapViewport, VIEWPORT_HANDLE_HIT_W, VIRTUAL_WINDOW_BLOCK_THRESHOLD, WordPillLru,
+    compute_viewport_camera_frame, viewport_handle_drag_to_fraction, viewport_handle_hit_rect,
 };
 pub use widget::{UnifiedDocumentMap, UnifiedDocumentMapHandlers, UnifiedDocumentMapView};
 
@@ -20,7 +20,8 @@ use folio_core::{BlockData, DocumentBuffer};
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 
-pub(super) const PAD_X: f32 = 10.0;
+pub(super) const PAD_X: f32 = 13.0;
+pub(super) const RIGHT_PAD_X: f32 = 10.0;
 pub(super) const PAD_Y: f32 = 10.0;
 const CHEVRON_W: f32 = 13.0;
 const PILL_H: f32 = 3.5;
