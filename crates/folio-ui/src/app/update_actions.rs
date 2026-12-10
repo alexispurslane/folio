@@ -18,7 +18,7 @@ use folio_core::{BlockData, BlockType, DocPos, DocumentBuffer, EditorCommand};
 use folio_typo::Rect;
 use iced::Task;
 use iced::clipboard;
-use iced::widget::{Id, image, operation};
+use iced::widget::image;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
@@ -186,7 +186,7 @@ impl FolioApp {
                         self.status_toast =
                             "Browser opened for Mozilla Accounts. Paste redirect URL in Settings."
                                 .into();
-                        return operation::focus(Id::new("fxa-redirect-input"));
+                        return self.focus_chrome_input("fxa-redirect-input");
                     }
                     Err(e) => {
                         self.status_toast = format!("Could not start Firefox Sync sign-in: {e}");
@@ -875,7 +875,6 @@ impl FolioApp {
             self.chrome.close_settings();
             self.dismiss_pane_popups();
             self.hovered_citation = None;
-            self.input.editor_has_focus = false;
             self.editing_citation = Some(CitationEditorState {
                 cite_key: cite.cite_key,
                 url: cite.url,
@@ -892,7 +891,7 @@ impl FolioApp {
                 doi: cite.doi.unwrap_or_default(),
                 enriching: false,
             });
-            return operation::focus(Id::new("citation-editor-title"));
+            return self.focus_chrome_input("citation-editor-title");
         }
         self.status_toast = format!("Could not find citation @{cite_key} in library");
         Task::none()

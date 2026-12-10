@@ -119,7 +119,6 @@ impl FolioApp {
             Message::OpenSearchPanel { replace } => self.open_search_panel(replace),
             Message::SetSearchMode(mode) => self.set_search_mode(mode),
             Message::SearchQueryChanged(q) => {
-                self.input.editor_has_focus = false;
                 self.search.query = q;
                 self.search.query_epoch = self.search.query_epoch.saturating_add(1);
                 self.search.focused_idx = Some(0);
@@ -127,14 +126,12 @@ impl FolioApp {
                 self.scroll_to_focused_search_match()
             }
             Message::SearchReplacementChanged(r) => {
-                self.input.editor_has_focus = false;
                 self.search.replacement = r;
                 self.search.replacement_epoch = self.search.replacement_epoch.saturating_add(1);
                 self.recompute_active_search();
                 Task::none()
             }
             Message::SearchPreviewOverrideChanged(text) => {
-                self.input.editor_has_focus = false;
                 self.search.preview_override = text;
                 Task::none()
             }
@@ -212,12 +209,12 @@ impl FolioApp {
         }
         self.chrome.outline_open = true;
         self.chrome.left_drawer_tab = LeftDrawer::Search;
-        self.input.editor_has_focus = false;
+        let focus_task = self.focus_chrome_input("search-query-input");
         self.persist_settings();
         self.recompute_active_search();
 
         let scroll_task = self.scroll_to_focused_search_match();
-        Task::batch([operation::focus(Id::new("search-query-input")), scroll_task])
+        Task::batch([focus_task, scroll_task])
     }
 
     fn active_selection_search_seed(&self) -> Option<String> {

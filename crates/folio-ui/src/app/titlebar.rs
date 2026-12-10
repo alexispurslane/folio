@@ -257,12 +257,15 @@ impl FolioApp {
         let mut bar = row![].spacing(6).align_y(Alignment::Center);
 
         if !self.chrome.outline_open {
-            bar = bar.push(kit::icon_button(
-                icons::PANEL_LEFT_SVG,
-                16.0,
-                false,
-                Message::ToggleOutline,
-                p,
+            bar = bar.push(kit::with_id(
+                "titlebar-toggle-outline",
+                kit::icon_button(
+                    icons::PANEL_LEFT_SVG,
+                    16.0,
+                    false,
+                    Message::ToggleOutline,
+                    p,
+                ),
             ));
         }
 
@@ -306,22 +309,28 @@ impl FolioApp {
                 .push(self.view_titlebar_drag_spacer());
         }
 
-        bar = bar.push(kit::icon_button(
-            icons::SETTINGS_SVG,
-            16.0,
-            self.chrome.settings_open(),
-            Message::ToggleSettings,
-            p,
+        bar = bar.push(kit::with_id(
+            "titlebar-toggle-settings",
+            kit::icon_button(
+                icons::SETTINGS_SVG,
+                16.0,
+                self.chrome.settings_open(),
+                Message::ToggleSettings,
+                p,
+            ),
         ));
 
         if !self.chrome.right_panel_open {
             bar = bar
-                .push(kit::icon_button(
-                    icons::PANEL_RIGHT_SVG,
-                    16.0,
-                    false,
-                    Message::ToggleRightPanel,
-                    p,
+                .push(kit::with_id(
+                    "titlebar-toggle-right-panel",
+                    kit::icon_button(
+                        icons::PANEL_RIGHT_SVG,
+                        16.0,
+                        false,
+                        Message::ToggleRightPanel,
+                        p,
+                    ),
                 ))
                 .push(kit::subtle_v_sep(p.border))
                 .push(self.view_window_controls());
@@ -438,13 +447,16 @@ impl FolioApp {
             tab_row = tab_row.push(area);
         }
 
-        tab_row = tab_row.push(kit::icon_button(
-            icons::PLUS_SVG,
-            14.0,
-            false,
-            Message::NewTabInPane(pane_id),
-            p,
-        ));
+        tab_row = tab_row.push(
+            container(kit::icon_button(
+                icons::PLUS_SVG,
+                14.0,
+                false,
+                Message::NewTabInPane(pane_id),
+                p,
+            ))
+            .id(Id::from(format!("pane-new-tab-{}", pane_id.0))),
+        );
         tab_row.into()
     }
 

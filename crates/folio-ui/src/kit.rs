@@ -23,11 +23,17 @@
 
 use crate::icons;
 use crate::theme::ThemePalette;
+use iced::advanced::widget::{Operation, Tree, tree};
+use iced::advanced::{Clipboard, Layout, Shell, Widget, layout, overlay, renderer};
+use iced::mouse;
 use iced::widget::{
     Id, button, checkbox, column, container, mouse_area, opaque, pick_list, radio, row, space,
     stack, text, text_input,
 };
-use iced::{Alignment, Background, Border, Color, Element, Font, Length, Shadow, Vector};
+use iced::{
+    Alignment, Background, Border, Color, Element, Event, Font, Length, Rectangle, Shadow, Size,
+    Vector,
+};
 use std::borrow::Borrow;
 
 // =========================================================================
@@ -140,6 +146,152 @@ pub fn with_id<'a, Message: 'a>(
     container(content).id(Id::new(id)).into()
 }
 
+/// Transparent layout-preserving wrapper that broadcasts `on_claim` whenever a
+/// pointer click lands inside its bounds or a descendant captures keyboard or IME
+/// input.
+///
+/// Wrap chrome surfaces that host non-editor controls (such as sidebars and modal
+/// cards) so those surfaces unfocus the document editor directly instead of making
+/// the editor inspect panel bounds or scatter manual focus clears across handlers.
+pub fn focus_scope<'a, Message: Clone + 'a>(
+    content: impl Into<Element<'a, Message>>,
+    on_claim: Message,
+) -> Element<'a, Message> {
+    Element::new(FocusScope {
+        content: content.into(),
+        on_claim,
+    })
+}
+
+struct FocusScope<'a, Message> {
+    content: Element<'a, Message>,
+    on_claim: Message,
+}
+
+impl<Message: Clone> Widget<Message, iced::Theme, iced::Renderer> for FocusScope<'_, Message> {
+    fn tag(&self) -> tree::Tag {
+        self.content.as_widget().tag()
+    }
+
+    fn state(&self) -> tree::State {
+        self.content.as_widget().state()
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        self.content.as_widget().children()
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        self.content.as_widget().diff(tree);
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.content.as_widget().size_hint()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        self.content.as_widget_mut().layout(tree, renderer, limits)
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut iced::Renderer,
+        theme: &iced::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.content
+            .as_widget()
+            .draw(tree, renderer, theme, style, layout, cursor, viewport);
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        self.content
+            .as_widget_mut()
+            .operate(tree, layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        let was_captured = shell.is_event_captured();
+        let clicked_inside = matches!(
+            event,
+            Event::Mouse(mouse::Event::ButtonPressed(
+                mouse::Button::Left | mouse::Button::Right
+            ))
+        ) && !was_captured
+            && cursor.is_over(layout.bounds());
+
+        if clicked_inside {
+            shell.publish(self.on_claim.clone());
+        }
+
+        self.content.as_widget_mut().update(
+            tree, event, layout, cursor, renderer, clipboard, shell, viewport,
+        );
+
+        let captured_input = !was_captured
+            && shell.is_event_captured()
+            && matches!(event, Event::Keyboard(_) | Event::InputMethod(_));
+        if captured_input {
+            shell.publish(self.on_claim.clone());
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &iced::Renderer,
+    ) -> mouse::Interaction {
+        self.content
+            .as_widget()
+            .mouse_interaction(tree, layout, cursor, viewport, renderer)
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &iced::Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, iced::Theme, iced::Renderer>> {
+        self.content
+            .as_widget_mut()
+            .overlay(tree, layout, renderer, viewport, translation)
+    }
+}
+
 // =========================================================================
 // Surfaces & dividers
 // =========================================================================
@@ -217,12 +369,14 @@ pub fn modal_scrim_surface(alpha: f32, outer_radius: f32) -> container::Style {
     }
 }
 
-/// Centers a modal `card` over a clickable dimmed backdrop scrim.
+/// Centers a modal `card` over a clickable dimmed backdrop scrim and claims focus
+/// via [`focus_scope`] so clicking or typing inside the card unfocuses the editor.
 pub fn modal_dialog<'a, Message: Clone + 'a>(
     card: impl Into<Element<'a, Message>>,
     outer_radius: f32,
     scrim_alpha: f32,
     on_dismiss: Message,
+    on_claim_focus: Message,
 ) -> Element<'a, Message> {
     let backdrop = mouse_area(
         container(space::horizontal())
@@ -232,7 +386,7 @@ pub fn modal_dialog<'a, Message: Clone + 'a>(
     )
     .on_press(on_dismiss);
 
-    let centered = container(opaque(card))
+    let centered = container(opaque(focus_scope(card, on_claim_focus)))
         .width(Length::Fill)
         .height(Length::Fill)
         .center_x(Length::Fill)

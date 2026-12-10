@@ -49,9 +49,6 @@ pub enum DocumentSignal {
     Focused {
         pane_id: u64,
     },
-    Unfocused {
-        pane_id: u64,
-    },
     HoverChanged {
         pane_id: u64,
         hovered: Option<VisibleBlockRect>,

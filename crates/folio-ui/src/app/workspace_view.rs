@@ -107,6 +107,7 @@ impl FolioApp {
         }
 
         let clipped_layers = container(layers)
+            .id(Id::from(format!("workspace-pane-canvas-{}", pane_id.0)))
             .width(Length::Fill)
             .height(Length::Fill)
             .clip(true);
@@ -180,6 +181,7 @@ impl FolioApp {
         let drag_for_pane = self.block_drag.as_ref().filter(|d| d.pane_id == pane_id);
         let modal_open = self.chrome.settings_open()
             || self.chrome.file_menu_open()
+            || self.editing_citation.is_some()
             || self.kill_ring_picker.is_some()
             || self.insert_picker.is_some()
             || self.block_menu.is_some()

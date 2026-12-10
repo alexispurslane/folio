@@ -5,9 +5,11 @@
 use folio_core::BlockType;
 use folio_spell::{PersonalDictionary, SpellDictionary};
 use folio_typo::FontLibrary;
-use folio_ui::app::{FolioBootConfig, LeftDrawer, Message, SearchPanelMode};
+use folio_ui::app::{
+    FolioBootConfig, LeftDrawer, Message, SearchPanelMode, map_global_keyboard_event,
+};
 use folio_ui::{BlockMatchRun, FolioApp, SearchHighlightOverlay};
-use iced::{Rectangle, Settings as IcedSettings, Size};
+use iced::{Event, Rectangle, Settings as IcedSettings, Size, keyboard};
 use iced_test::Simulator;
 use proptest::prelude::*;
 use regex::RegexBuilder;
@@ -150,10 +152,45 @@ struct NaiveQueryKey {
     exact_case: bool,
 }
 
+type BlockList = Vec<(BlockType, String)>;
+
 #[derive(Debug, Clone)]
 struct NaiveDoc {
-    blocks: Vec<(BlockType, String)>,
-    undo_stack: Vec<Vec<(BlockType, String)>>,
+    blocks: BlockList,
+    /// Lossless Emacs-style undo log storing `(before, after)` document snapshots.
+    undo_log: Vec<(BlockList, BlockList)>,
+    undo_cursor: Option<usize>,
+}
+
+impl NaiveDoc {
+    fn new(blocks: BlockList) -> Self {
+        Self {
+            blocks,
+            undo_log: Vec::new(),
+            undo_cursor: None,
+        }
+    }
+
+    fn record_edit(&mut self, before: BlockList) {
+        self.undo_log.push((before, self.blocks.clone()));
+        self.undo_cursor = None;
+    }
+
+    fn undo(&mut self) -> bool {
+        if self.undo_log.is_empty() {
+            return false;
+        }
+        let idx = match self.undo_cursor {
+            Some(0) => return false,
+            Some(c) => c - 1,
+            None => self.undo_log.len() - 1,
+        };
+        let (before, after) = self.undo_log[idx].clone();
+        self.undo_cursor = Some(idx);
+        self.blocks = before.clone();
+        self.undo_log.push((after, before));
+        true
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -177,14 +214,8 @@ impl NaiveSearchModel {
     fn new() -> Self {
         Self {
             docs: vec![
-                NaiveDoc {
-                    blocks: initial_doc_a_blocks(),
-                    undo_stack: Vec::new(),
-                },
-                NaiveDoc {
-                    blocks: initial_doc_b_blocks(),
-                    undo_stack: Vec::new(),
-                },
+                NaiveDoc::new(initial_doc_a_blocks()),
+                NaiveDoc::new(initial_doc_b_blocks()),
             ],
             active_doc: 0,
             left_panel_open: false,
@@ -601,10 +632,11 @@ fn execute_search_mutation_action(
             let target = matches[idx].clone();
             let repl = model.preview_override.clone();
             let doc = &mut model.docs[model.active_doc];
-            doc.undo_stack.push(doc.blocks.clone());
+            let before = doc.blocks.clone();
             doc.blocks[target.block_idx]
                 .1
                 .replace_range(target.raw_range.clone(), &repl);
+            doc.record_edit(before);
             model.shift_ignores_for_edit(target.block_idx, target.raw_range, repl.len());
             model.sync_focus_and_preview(Some(idx));
         }
@@ -623,12 +655,13 @@ fn execute_search_mutation_action(
                     .then_with(|| b.raw_range.start.cmp(&a.raw_range.start))
             });
             let doc = &mut model.docs[model.active_doc];
-            doc.undo_stack.push(doc.blocks.clone());
+            let before = doc.blocks.clone();
             for m in &matches {
                 doc.blocks[m.block_idx]
                     .1
                     .replace_range(m.raw_range.clone(), &m.expected_replacement);
             }
+            doc.record_edit(before);
             for m in &matches {
                 model.shift_ignores_for_edit(
                     m.block_idx,
@@ -673,11 +706,10 @@ fn execute_search_mutation_action(
             if has_doc_ignores {
                 return;
             }
-            let Some(prev) = model.docs[model.active_doc].undo_stack.pop() else {
+            if !model.docs[model.active_doc].undo() {
                 return;
-            };
+            }
             let _ = app.update(Message::ContextUndo);
-            model.docs[model.active_doc].blocks = prev;
             if (model.left_panel_open && model.left_drawer == LeftDrawer::Search)
                 || !model.pattern.is_empty()
             {
@@ -844,61 +876,211 @@ proptest! {
 }
 
 // =========================================================================
-// Layer 2: Real `iced_test::Simulator` Widget-Tree Clicks & View Invariants
+// Layer 2: Pure-UI `iced_test::Simulator` Widget-Tree Clicks, Typing & Shortcuts
 // =========================================================================
+// Every transition below drives ONLY real `Simulator` pointer clicks, drags,
+// keyboard shortcuts, and `typewrite` events (zero direct `app.update` shortcuts).
 
 #[derive(Debug, Clone)]
 enum SearchViewOp {
     ClickSearchTab,
-    ClickEditorCanvas,
-    TypeInSearchQuery(usize),
-    TypeInReplaceInput(usize),
+    ShortcutOpenSearch { replace: bool },
+    ClickEditorAndType(usize),
+    TypeQueryPreset(usize),
+    TypeReplacePreset(usize),
     ClickMode(SearchPanelMode),
-    ApplyPreset(usize),
     ClickToggleRegex,
     ClickToggleCase,
-    EditPreview(usize),
+    StepViaF3 { forward: bool },
+    ClickStepButton { forward: bool },
+    TypePreviewOverride(usize),
     ClickResetPreviewIfVisible,
     ClickIgnoreIfVisible,
     ClickClearIgnoredIfVisible,
     ClickReplaceIfVisible,
     ClickReplaceAllIfVisible,
     SwitchToSpellingTab,
+    SwitchToOutlineTab,
 }
 
-const TYPED_SNIPPETS: &[&str] = &["a", "cat", "z"];
+const EDITOR_SNIPPETS: &[&str] = &[" part", " note", " 99-zeta"];
 
 fn arb_search_view_op() -> impl Strategy<Value = SearchViewOp> {
     prop_oneof![
         1 => Just(SearchViewOp::ClickSearchTab),
-        2 => Just(SearchViewOp::ClickEditorCanvas),
-        2 => (0usize..TYPED_SNIPPETS.len()).prop_map(SearchViewOp::TypeInSearchQuery),
-        2 => (0usize..TYPED_SNIPPETS.len()).prop_map(SearchViewOp::TypeInReplaceInput),
+        1 => any::<bool>().prop_map(|replace| SearchViewOp::ShortcutOpenSearch { replace }),
+        2 => (0usize..EDITOR_SNIPPETS.len()).prop_map(SearchViewOp::ClickEditorAndType),
+        3 => (0usize..SEARCH_PRESETS.len()).prop_map(SearchViewOp::TypeQueryPreset),
+        2 => (0usize..SEARCH_PRESETS.len()).prop_map(SearchViewOp::TypeReplacePreset),
         2 => prop_oneof![Just(SearchPanelMode::Find), Just(SearchPanelMode::Replace)]
             .prop_map(SearchViewOp::ClickMode),
-        3 => (0usize..SEARCH_PRESETS.len()).prop_map(SearchViewOp::ApplyPreset),
         1 => Just(SearchViewOp::ClickToggleRegex),
         1 => Just(SearchViewOp::ClickToggleCase),
-        2 => (0usize..PREVIEW_OVERRIDES.len()).prop_map(SearchViewOp::EditPreview),
+        1 => any::<bool>().prop_map(|forward| SearchViewOp::StepViaF3 { forward }),
+        1 => any::<bool>().prop_map(|forward| SearchViewOp::ClickStepButton { forward }),
+        2 => (0usize..PREVIEW_OVERRIDES.len()).prop_map(SearchViewOp::TypePreviewOverride),
         1 => Just(SearchViewOp::ClickResetPreviewIfVisible),
         2 => Just(SearchViewOp::ClickIgnoreIfVisible),
         1 => Just(SearchViewOp::ClickClearIgnoredIfVisible),
         2 => Just(SearchViewOp::ClickReplaceIfVisible),
         1 => Just(SearchViewOp::ClickReplaceAllIfVisible),
         1 => Just(SearchViewOp::SwitchToSpellingTab),
+        1 => Just(SearchViewOp::SwitchToOutlineTab),
     ]
 }
 
-fn click_input_and_type(app: &mut FolioApp, id_str: &'static str, text: &str) {
-    let msgs = {
-        let mut sim = build_sim(app);
-        let _ = sim.click(iced_test::selector::id(id_str));
-        sim.typewrite(text);
-        sim.into_messages().collect::<Vec<_>>()
-    };
+fn drain_sim_messages(app: &mut FolioApp, msgs: Vec<Message>) {
     for m in msgs {
         let _ = app.update(m);
     }
+}
+
+fn key_press_char(ch: &str, modifiers: keyboard::Modifiers) -> Event {
+    let key = keyboard::Key::Character(ch.into());
+    Event::Keyboard(keyboard::Event::KeyPressed {
+        key: key.clone(),
+        modified_key: key,
+        physical_key: keyboard::key::Physical::Unidentified(
+            keyboard::key::NativeCode::Unidentified,
+        ),
+        location: keyboard::Location::Standard,
+        modifiers,
+        text: None,
+        repeat: false,
+    })
+}
+
+fn key_press_named(named: keyboard::key::Named, modifiers: keyboard::Modifiers) -> Event {
+    let key = keyboard::Key::Named(named);
+    Event::Keyboard(keyboard::Event::KeyPressed {
+        key: key.clone(),
+        modified_key: key,
+        physical_key: keyboard::key::Physical::Unidentified(
+            keyboard::key::NativeCode::Unidentified,
+        ),
+        location: keyboard::Location::Standard,
+        modifiers,
+        text: None,
+        repeat: false,
+    })
+}
+
+/// Dispatches a real keyboard press + release (with matching modifier transitions) through
+/// the Iced widget tree first, then forwards `(press, real_status)` to
+/// `map_global_keyboard_event` just like Iced's runtime event loop.
+fn send_key_event(app: &mut FolioApp, ev: Event) {
+    let (mods, release) = match &ev {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key,
+            modified_key,
+            physical_key,
+            location,
+            modifiers,
+            ..
+        }) => (
+            *modifiers,
+            Some(Event::Keyboard(keyboard::Event::KeyReleased {
+                key: key.clone(),
+                modified_key: modified_key.clone(),
+                physical_key: *physical_key,
+                location: *location,
+                modifiers: *modifiers,
+            })),
+        ),
+        _ => (keyboard::Modifiers::empty(), None),
+    };
+    let (status, mut msgs) = {
+        let mut sim = build_sim(app);
+        if !mods.is_empty() {
+            let _ = sim.simulate([Event::Keyboard(keyboard::Event::ModifiersChanged(mods))]);
+        }
+        let statuses = sim.simulate([ev.clone()]);
+        let status = statuses
+            .into_iter()
+            .fold(iced::event::Status::Ignored, iced::event::Status::merge);
+        if let Some(rel) = release {
+            let _ = sim.simulate([rel]);
+        }
+        if !mods.is_empty() {
+            let _ = sim.simulate([Event::Keyboard(keyboard::Event::ModifiersChanged(
+                keyboard::Modifiers::empty(),
+            ))]);
+        }
+        (status, sim.into_messages().collect::<Vec<_>>())
+    };
+    if let Some(global_msg) = map_global_keyboard_event(ev, status, iced::window::Id::unique()) {
+        msgs.push(global_msg);
+    }
+    drain_sim_messages(app, msgs);
+}
+
+/// Clicks the `text_input` identified by `id_str`, selects all via `Ctrl+A`, deletes via
+/// `Backspace`, and types `text` via real `Simulator::typewrite` keyboard events.
+fn replace_input_via_ui(app: &mut FolioApp, id_str: &'static str, text: &str) {
+    // Frame 1: click input (focuses input + sidebar FocusScope broadcasts BlurEditor).
+    let click_msgs = {
+        let mut sim = build_sim(app);
+        sim.click(iced_test::selector::id(id_str))
+            .unwrap_or_else(|e| panic!("click input {id_str:?} failed: {e:?}"));
+        sim.into_messages().collect::<Vec<_>>()
+    };
+    drain_sim_messages(app, click_msgs);
+
+    // Frame 2: click + select-all + Backspace + typewrite real text.
+    let edit_msgs = {
+        let mut sim = build_sim(app);
+        sim.click(iced_test::selector::id(id_str))
+            .unwrap_or_else(|e| panic!("re-click input {id_str:?} failed: {e:?}"));
+        let _ = sim.simulate([
+            Event::Keyboard(keyboard::Event::ModifiersChanged(
+                keyboard::Modifiers::COMMAND,
+            )),
+            key_press_char("a", keyboard::Modifiers::COMMAND),
+            Event::Keyboard(keyboard::Event::ModifiersChanged(
+                keyboard::Modifiers::empty(),
+            )),
+            key_press_named(
+                keyboard::key::Named::Backspace,
+                keyboard::Modifiers::empty(),
+            ),
+        ]);
+        if !text.is_empty() {
+            sim.typewrite(text);
+        }
+        sim.into_messages().collect::<Vec<_>>()
+    };
+    drain_sim_messages(app, edit_msgs);
+}
+
+fn click_focused_editor_and_type(app: &mut FolioApp, step: usize, snippet: &str) {
+    let pane_id = app.inspect_ui_state().focused_pane.0;
+    let canvas_id = format!("workspace-pane-canvas-{pane_id}");
+    // Frame 1: click a distinct point inside the focused editor canvas (avoiding artificial
+    // <500 ms same-pixel triple-click detection across consecutive fast proptest steps).
+    let focus_msgs = {
+        let mut sim = build_sim(app);
+        let bounds = sim
+            .find(iced_test::selector::id(canvas_id.clone()))
+            .unwrap_or_else(|e| panic!("find editor canvas {canvas_id:?} failed: {e:?}"))
+            .bounds();
+        let x = bounds.x + 80.0 + ((step * 37) % 240) as f32;
+        let y = bounds.y + 60.0 + ((step * 29) % 160) as f32;
+        sim.point_at(iced::Point::new(
+            x.min(bounds.x + bounds.width - 16.0),
+            y.min(bounds.y + bounds.height - 16.0),
+        ));
+        let _ = sim.simulate(iced_test::simulator::click());
+        sim.into_messages().collect::<Vec<_>>()
+    };
+    drain_sim_messages(app, focus_msgs);
+
+    // Frame 2: type real characters into the focused editor canvas.
+    let type_msgs = {
+        let mut sim = build_sim(app);
+        sim.typewrite(snippet);
+        sim.into_messages().collect::<Vec<_>>()
+    };
+    drain_sim_messages(app, type_msgs);
 }
 
 fn build_sim<'a>(app: &'a FolioApp) -> Simulator<'a, Message> {
@@ -925,10 +1107,184 @@ fn click_id(app: &mut FolioApp, id_str: &'static str) -> Result<Rectangle, Strin
         !msgs.is_empty(),
         "clicking {id_str:?} emitted zero Messages"
     );
-    for m in msgs {
-        let _ = app.update(m);
-    }
+    drain_sim_messages(app, msgs);
     Ok(bounds)
+}
+
+fn execute_search_view_op(app: &mut FolioApp, step: usize, op: &SearchViewOp) {
+    let snap = app.inspect_ui_state();
+    let search_open = snap.panels.outline_open && snap.left_drawer_tab == LeftDrawer::Search;
+    match op {
+        SearchViewOp::ClickSearchTab => {
+            if !snap.panels.outline_open {
+                click_id(app, "titlebar-toggle-outline").expect("open left sidebar");
+            }
+            click_id(app, "inspector-tab-search").expect("click Search tab");
+        }
+        SearchViewOp::ShortcutOpenSearch { replace } => {
+            let ev = if *replace {
+                key_press_char("h", keyboard::Modifiers::CTRL)
+            } else {
+                key_press_char("f", keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT)
+            };
+            send_key_event(app, ev);
+        }
+        SearchViewOp::ClickEditorAndType(slot) => {
+            let query_before = app.search.query.clone();
+            let repl_before = app.search.replacement.clone();
+            let blocks_before = app.inspect_ui_state().active_doc_blocks;
+            click_focused_editor_and_type(app, step, EDITOR_SNIPPETS[*slot]);
+            assert_eq!(
+                app.search.query, query_before,
+                "step {step} ({op:?}): typing in editor mutated search query"
+            );
+            assert_eq!(
+                app.search.replacement, repl_before,
+                "step {step} ({op:?}): typing in editor mutated search replacement"
+            );
+            assert_ne!(
+                app.inspect_ui_state().active_doc_blocks,
+                blocks_before,
+                "step {step} ({op:?}): typing in focused editor canvas failed to update document"
+            );
+        }
+        SearchViewOp::TypeQueryPreset(idx) if search_open => {
+            let preset = SEARCH_PRESETS[*idx];
+            let blocks_before = app.inspect_ui_state().active_doc_blocks;
+            replace_input_via_ui(app, "search-query-input", preset.pattern);
+            assert_eq!(
+                app.search.query, preset.pattern,
+                "step {step} ({op:?}): real UI typing in search-query-input diverged"
+            );
+            assert_eq!(
+                app.inspect_ui_state().active_doc_blocks,
+                blocks_before,
+                "step {step} ({op:?}): typing in search-query-input leaked into DocumentBuffer"
+            );
+        }
+        SearchViewOp::TypeReplacePreset(idx)
+            if search_open && app.search.mode == SearchPanelMode::Replace =>
+        {
+            let preset = SEARCH_PRESETS[*idx];
+            let blocks_before = app.inspect_ui_state().active_doc_blocks;
+            replace_input_via_ui(app, "search-replace-input", preset.replacement);
+            assert_eq!(
+                app.search.replacement, preset.replacement,
+                "step {step} ({op:?}): real UI typing in search-replace-input diverged"
+            );
+            assert_eq!(
+                app.inspect_ui_state().active_doc_blocks,
+                blocks_before,
+                "step {step} ({op:?}): typing in search-replace-input leaked into DocumentBuffer"
+            );
+        }
+        SearchViewOp::TypePreviewOverride(slot)
+            if search_open
+                && app.search.mode == SearchPanelMode::Replace
+                && !app.search.matches.is_empty() =>
+        {
+            let expected = PREVIEW_OVERRIDES[*slot];
+            let blocks_before = app.inspect_ui_state().active_doc_blocks;
+            replace_input_via_ui(app, "search-preview-input", expected);
+            assert_eq!(
+                app.search.preview_override, expected,
+                "step {step} ({op:?}): real UI typing in search-preview-input diverged"
+            );
+            assert_eq!(
+                app.inspect_ui_state().active_doc_blocks,
+                blocks_before,
+                "step {step} ({op:?}): typing in search-preview-input leaked into DocumentBuffer"
+            );
+        }
+        _ => execute_search_view_button_op(app, search_open, op),
+    }
+}
+
+fn execute_search_view_button_op(app: &mut FolioApp, search_open: bool, op: &SearchViewOp) {
+    match op {
+        SearchViewOp::ClickMode(mode) if search_open => {
+            let id = match mode {
+                SearchPanelMode::Find => "search-mode-find",
+                SearchPanelMode::Replace => "search-mode-replace",
+            };
+            click_id(app, id).expect("click search mode");
+        }
+        SearchViewOp::ClickToggleRegex if search_open => {
+            click_id(app, "search-toggle-regex").expect("click regex toggle");
+        }
+        SearchViewOp::ClickToggleCase if search_open => {
+            click_id(app, "search-toggle-case").expect("click case toggle");
+        }
+        SearchViewOp::StepViaF3 { forward } if search_open => {
+            let mods = if *forward {
+                keyboard::Modifiers::empty()
+            } else {
+                keyboard::Modifiers::SHIFT
+            };
+            send_key_event(app, key_press_named(keyboard::key::Named::F3, mods));
+        }
+        SearchViewOp::ClickStepButton { forward }
+            if search_open && !app.search.matches.is_empty() =>
+        {
+            let id = if *forward {
+                "match-step-next"
+            } else {
+                "match-step-prev"
+            };
+            click_id(app, id).expect("click match stepper");
+        }
+        SearchViewOp::ClickResetPreviewIfVisible
+            if search_open
+                && app.search.mode == SearchPanelMode::Replace
+                && app
+                    .search
+                    .focused_match()
+                    .is_some_and(|m| app.search.preview_override != m.expanded_replacement) =>
+        {
+            click_id(app, "search-preview-reset").expect("click Reset preview");
+        }
+        SearchViewOp::ClickIgnoreIfVisible
+            if search_open
+                && app.search.mode == SearchPanelMode::Replace
+                && !app.search.matches.is_empty() =>
+        {
+            click_id(app, "search-ignore-focused").expect("click Ignore");
+        }
+        SearchViewOp::ClickClearIgnoredIfVisible
+            if search_open
+                && app
+                    .search
+                    .ignored_count_for(app.inspect_ui_state().active_doc_id)
+                    > 0 =>
+        {
+            click_id(app, "search-clear-ignored").expect("click Clear ignored");
+        }
+        SearchViewOp::ClickReplaceIfVisible
+            if search_open
+                && app.search.mode == SearchPanelMode::Replace
+                && !app.search.matches.is_empty() =>
+        {
+            click_id(app, "search-card-replace").expect("click Replace");
+        }
+        SearchViewOp::ClickReplaceAllIfVisible
+            if search_open && app.search.mode == SearchPanelMode::Replace =>
+        {
+            click_id(app, "search-replace-all").expect("click Replace All");
+        }
+        SearchViewOp::SwitchToSpellingTab => {
+            if !app.inspect_ui_state().panels.outline_open {
+                click_id(app, "titlebar-toggle-outline").expect("open left sidebar");
+            }
+            click_id(app, "inspector-tab-spelling").expect("click Spelling tab");
+        }
+        SearchViewOp::SwitchToOutlineTab => {
+            if !app.inspect_ui_state().panels.outline_open {
+                click_id(app, "titlebar-toggle-outline").expect("open left sidebar");
+            }
+            click_id(app, "left-tab-outline").expect("click Outline tab");
+        }
+        _ => {}
+    }
 }
 
 fn assert_search_view_matches_state(app: &FolioApp, step: usize, op: &SearchViewOp) {
@@ -1016,113 +1372,16 @@ proptest! {
         ops in prop::collection::vec(arb_search_view_op(), 8..20),
     ) {
         let (mut app, _dir) = boot_two_doc_app();
-        let _ = app.update(Message::OpenSearchPanel { replace: false });
+        // Open Search strictly via the real Ctrl+Shift+F keyboard shortcut!
+        send_key_event(
+            &mut app,
+            key_press_char("f", keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT),
+        );
+        assert!(app.inspect_ui_state().panels.outline_open);
+        assert_eq!(app.inspect_ui_state().left_drawer_tab, LeftDrawer::Search);
 
         for (step, op) in ops.iter().enumerate() {
-            let search_open = app.inspect_ui_state().panels.outline_open
-                && app.inspect_ui_state().left_drawer_tab == LeftDrawer::Search;
-            match op {
-                SearchViewOp::ClickSearchTab => {
-                    click_id(&mut app, "inspector-tab-search").expect("click Search tab");
-                }
-                SearchViewOp::ClickEditorCanvas => {
-                    let msgs = {
-                        let mut sim = build_sim(&app);
-                        let _ = sim.click(iced::Point::new(720.0, 140.0));
-                        sim.into_messages().collect::<Vec<_>>()
-                    };
-                    for m in msgs {
-                        let _ = app.update(m);
-                    }
-                }
-                SearchViewOp::TypeInSearchQuery(slot) if search_open => {
-                    let before_blocks = app.inspect_ui_state().active_doc_blocks;
-                    click_input_and_type(&mut app, "search-query-input", TYPED_SNIPPETS[*slot]);
-                    assert_eq!(
-                        app.inspect_ui_state().active_doc_blocks,
-                        before_blocks,
-                        "step {step} ({op:?}): typing in search-query-input leaked into DocumentBuffer"
-                    );
-                }
-                SearchViewOp::TypeInReplaceInput(slot)
-                    if search_open && app.search.mode == SearchPanelMode::Replace =>
-                {
-                    let before_blocks = app.inspect_ui_state().active_doc_blocks;
-                    click_input_and_type(&mut app, "search-replace-input", TYPED_SNIPPETS[*slot]);
-                    assert_eq!(
-                        app.inspect_ui_state().active_doc_blocks,
-                        before_blocks,
-                        "step {step} ({op:?}): typing in search-replace-input leaked into DocumentBuffer"
-                    );
-                }
-                SearchViewOp::ClickMode(mode) if search_open => {
-                    let id = match mode {
-                        SearchPanelMode::Find => "search-mode-find",
-                        SearchPanelMode::Replace => "search-mode-replace",
-                    };
-                    click_id(&mut app, id).expect("click search mode");
-                }
-                SearchViewOp::ApplyPreset(idx) => {
-                    let preset = SEARCH_PRESETS[*idx];
-                    let _ = app.update(Message::SearchQueryChanged(preset.pattern.to_owned()));
-                    let _ = app.update(Message::SearchReplacementChanged(
-                        preset.replacement.to_owned(),
-                    ));
-                }
-                SearchViewOp::ClickToggleRegex if search_open => {
-                    click_id(&mut app, "search-toggle-regex").expect("click regex toggle");
-                }
-                SearchViewOp::ClickToggleCase if search_open => {
-                    click_id(&mut app, "search-toggle-case").expect("click case toggle");
-                }
-                SearchViewOp::EditPreview(slot) if search_open => {
-                    let _ = app.update(Message::SearchPreviewOverrideChanged(
-                        PREVIEW_OVERRIDES[*slot].to_owned(),
-                    ));
-                }
-                SearchViewOp::ClickResetPreviewIfVisible if search_open => {
-                    if app.search.mode == SearchPanelMode::Replace
-                        && app
-                            .search
-                            .focused_match()
-                            .is_some_and(|m| app.search.preview_override != m.expanded_replacement)
-                    {
-                        click_id(&mut app, "search-preview-reset").expect("click Reset preview");
-                    }
-                }
-                SearchViewOp::ClickIgnoreIfVisible
-                    if search_open
-                        && app.search.mode == SearchPanelMode::Replace
-                        && !app.search.matches.is_empty() =>
-                {
-                    click_id(&mut app, "search-ignore-focused").expect("click Ignore");
-                }
-                SearchViewOp::ClickClearIgnoredIfVisible
-                    if search_open
-                        && app
-                            .search
-                            .ignored_count_for(app.inspect_ui_state().active_doc_id)
-                            > 0 =>
-                {
-                    click_id(&mut app, "search-clear-ignored").expect("click Clear ignored");
-                }
-                SearchViewOp::ClickReplaceIfVisible
-                    if search_open
-                        && app.search.mode == SearchPanelMode::Replace
-                        && !app.search.matches.is_empty() =>
-                {
-                    click_id(&mut app, "search-card-replace").expect("click Replace");
-                }
-                SearchViewOp::ClickReplaceAllIfVisible
-                    if search_open && app.search.mode == SearchPanelMode::Replace =>
-                {
-                    click_id(&mut app, "search-replace-all").expect("click Replace All");
-                }
-                SearchViewOp::SwitchToSpellingTab => {
-                    click_id(&mut app, "inspector-tab-spelling").expect("click Spelling tab");
-                }
-                _ => {}
-            }
+            execute_search_view_op(&mut app, step, op);
             assert_search_view_matches_state(&app, step, op);
         }
     }

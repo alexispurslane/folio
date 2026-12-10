@@ -86,6 +86,7 @@ impl FolioApp {
             | Message::SelectSettingsTab(_)
             | Message::CloseSettings
             | Message::DismissOverlay
+            | Message::BlurEditor
             | Message::ToggleOutline
             | Message::SelectLeftDrawer(_)
             | Message::ToggleLeftDrawer(_)
@@ -810,11 +811,10 @@ impl FolioApp {
             Message::ToggleChrome | Message::ToggleSettings => {
                 if self.chrome.settings_open() {
                     self.chrome.close_settings();
-                    self.input.editor_has_focus = true;
-                } else {
-                    self.chrome.open_settings();
-                    self.ensure_font_preview_fresh();
+                    return self.focus_editor();
                 }
+                self.chrome.open_settings();
+                self.ensure_font_preview_fresh();
                 Task::none()
             }
             Message::SelectSettingsTab(tab) => {
@@ -826,10 +826,13 @@ impl FolioApp {
             }
             Message::CloseSettings => {
                 self.chrome.close_settings();
-                self.input.editor_has_focus = true;
-                Task::none()
+                self.focus_editor()
             }
             Message::DismissOverlay => self.dismiss_top_overlay(),
+            Message::BlurEditor => {
+                self.input.editor_has_focus = false;
+                Task::none()
+            }
             Message::ToggleOutline => {
                 self.chrome.close_file_menu();
                 self.chrome.outline_open = !self.chrome.outline_open;
@@ -838,8 +841,7 @@ impl FolioApp {
                 if self.chrome.outline_open {
                     return self.on_left_drawer_activated(self.chrome.left_drawer_tab);
                 }
-                self.input.editor_has_focus = true;
-                Task::none()
+                self.focus_editor()
             }
             Message::SelectLeftDrawer(drawer) => {
                 self.chrome.close_file_menu();
@@ -856,8 +858,7 @@ impl FolioApp {
                     self.chrome.outline_open = false;
                     self.persist_settings();
                     self.sync_search_highlights();
-                    self.input.editor_has_focus = true;
-                    return Task::none();
+                    return self.focus_editor();
                 }
                 self.chrome.outline_open = true;
                 self.chrome.left_drawer_tab = drawer;
@@ -883,8 +884,7 @@ impl FolioApp {
                 if self.chrome.right_panel_open {
                     return self.on_right_drawer_activated(self.chrome.right_drawer_tab);
                 }
-                self.input.editor_has_focus = true;
-                Task::none()
+                self.focus_editor()
             }
             Message::SelectRightDrawer(drawer) => {
                 self.chrome.close_file_menu();
@@ -899,8 +899,7 @@ impl FolioApp {
                 if self.chrome.right_panel_open && self.chrome.right_drawer_tab == drawer {
                     self.chrome.right_panel_open = false;
                     self.persist_settings();
-                    self.input.editor_has_focus = true;
-                    return Task::none();
+                    return self.focus_editor();
                 }
                 self.chrome.right_panel_open = true;
                 self.chrome.right_drawer_tab = drawer;
@@ -909,7 +908,6 @@ impl FolioApp {
             }
             Message::JumpToBlock(block_idx) => self.jump_to_block(block_idx),
             Message::BookmarksQueryChanged(q) => {
-                self.input.editor_has_focus = false;
                 self.bookmarks_query = q;
                 self.bookmarks_page = 0;
                 self.refresh_bookmarks_drawer_cache()
@@ -935,20 +933,20 @@ impl FolioApp {
         let dismissed_block_menu = self.block_menu.take().is_some();
         if self.chrome.file_menu_open() {
             self.chrome.close_file_menu();
-            self.input.editor_has_focus = true;
+            return self.focus_editor();
         } else if self.editing_citation.take().is_some() {
-            self.input.editor_has_focus = true;
+            return self.focus_editor();
         } else if dismissed_block_menu {
             self.clear_active_block_selection();
-            self.input.editor_has_focus = true;
+            return self.focus_editor();
         } else if self.context_menu.take().is_some() || self.insert_picker.take().is_some() {
-            self.input.editor_has_focus = true;
+            return self.focus_editor();
         } else if self.kill_ring_picker.is_some() {
             self.kill_ring_picker = None;
-            self.input.editor_has_focus = true;
+            return self.focus_editor();
         } else if self.chrome.settings_open() {
             self.chrome.close_settings();
-            self.input.editor_has_focus = true;
+            return self.focus_editor();
         } else if self.autocomplete.is_some() {
             self.autocomplete = None;
         }
@@ -956,7 +954,7 @@ impl FolioApp {
     }
 
     fn jump_to_block(&mut self, block_idx: usize) -> Task<Message> {
-        self.input.editor_has_focus = true;
+        let focus_task = self.focus_editor();
         self.dismiss_pane_popups();
         if let Some(tab_arc) = self.active_tab_model()
             && let Ok(mut tab) = tab_arc.lock()
@@ -979,6 +977,6 @@ impl FolioApp {
                 tab.scroll_y = target_y.clamp(0.0, max_scroll);
             }
         }
-        Task::none()
+        focus_task
     }
 }

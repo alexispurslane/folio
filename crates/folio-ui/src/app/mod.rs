@@ -580,6 +580,7 @@ pub enum Message {
     SelectSettingsTab(SettingsTab),
     CloseSettings,
     DismissOverlay,
+    BlurEditor,
     JumpToBlock(usize),
     BookmarksQueryChanged(String),
     BookmarksPageStep(isize),

@@ -81,7 +81,7 @@ fn view_sidebar_shell<'a>(
         .width(Length::Fill)
         .align_y(Alignment::Center);
 
-    container(
+    let shell = container(
         column![
             header_box,
             kit::hairline_h(p.border),
@@ -97,8 +97,9 @@ fn view_sidebar_shell<'a>(
     )
     .width(Length::Fixed(spec.width))
     .height(Length::Fill)
-    .style(move |_| kit::rounded_surface(p.chrome_bg, spec.radius))
-    .into()
+    .style(move |_| kit::rounded_surface(p.chrome_bg, spec.radius));
+
+    kit::focus_scope(shell, Message::BlurEditor)
 }
 
 impl FolioApp {
@@ -113,7 +114,10 @@ impl FolioApp {
         let search_match_count = self.search.matches.len();
 
         let header = row![
-            kit::icon_button(icons::PANEL_LEFT_SVG, 16.0, true, Message::ToggleOutline, p),
+            kit::with_id(
+                "titlebar-toggle-outline",
+                kit::icon_button(icons::PANEL_LEFT_SVG, 16.0, true, Message::ToggleOutline, p),
+            ),
             text("Document").size(12.5).color(kit::rgba(p.ink)),
             self.view_titlebar_drag_spacer(),
         ]
@@ -189,12 +193,15 @@ impl FolioApp {
         let p = self.theme.palette();
 
         let header = row![
-            kit::icon_button(
-                icons::PANEL_RIGHT_SVG,
-                16.0,
-                true,
-                Message::ToggleRightPanel,
-                p,
+            kit::with_id(
+                "titlebar-toggle-right-panel",
+                kit::icon_button(
+                    icons::PANEL_RIGHT_SVG,
+                    16.0,
+                    true,
+                    Message::ToggleRightPanel,
+                    p,
+                ),
             ),
             text("Sources").size(12.5).color(kit::rgba(p.ink)),
             self.view_titlebar_drag_spacer(),
@@ -293,17 +300,23 @@ impl FolioApp {
 
         let mut col = column![
             scope_header,
-            kit::dropdown(
-                styles,
-                Some(StyleChoice(doc.citation_style)),
-                Message::SelectDocumentCitationStyle,
-                p,
+            kit::with_id(
+                "doc-citation-style-dropdown",
+                kit::dropdown(
+                    styles,
+                    Some(StyleChoice(doc.citation_style)),
+                    Message::SelectDocumentCitationStyle,
+                    p,
+                ),
             ),
-            kit::dropdown(
-                placements,
-                Some(PlacementChoice(doc.placement)),
-                Message::SelectDocumentPlacement,
-                p,
+            kit::with_id(
+                "doc-citation-placement-dropdown",
+                kit::dropdown(
+                    placements,
+                    Some(PlacementChoice(doc.placement)),
+                    Message::SelectDocumentPlacement,
+                    p,
+                ),
             ),
             kit::hairline_h(p.border),
         ]

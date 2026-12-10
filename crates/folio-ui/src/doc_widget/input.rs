@@ -58,6 +58,11 @@ impl<Message> DocumentWidget<Message> {
                     tab.current_modifiers = *mods;
                 }
             }
+            Event::Window(iced::window::Event::Unfocused) => {
+                if let Ok(mut tab) = self.tab.lock() {
+                    tab.current_modifiers = keyboard::Modifiers::default();
+                }
+            }
             Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
                 self.handle_wheel_scrolled(*delta, ctx.bounds, ctx.cursor, ctx.shell);
             }
@@ -270,14 +275,6 @@ impl<Message> DocumentWidget<Message> {
             }
             shell.request_redraw();
             shell.capture_event();
-        } else if self.flags.is_accepts_keyboard()
-            && cursor.position().is_some_and(|pt| {
-                pt.y >= bounds.y && (pt.x < bounds.x || pt.x >= bounds.x + bounds.width)
-            })
-        {
-            shell.publish((self.on_signal)(DocumentSignal::Unfocused {
-                pane_id: self.pane_id,
-            }));
         }
     }
 

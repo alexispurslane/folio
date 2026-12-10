@@ -18,7 +18,80 @@ use iced::{Alignment, Element, Font, Length, Padding};
 impl FolioApp {
     pub(super) fn view_settings_popover(&self) -> Element<'_, Message> {
         let p = self.theme.palette();
+        let sidebar = self.view_settings_sidebar();
 
+        let page_title = match self.chrome.settings_tab {
+            SettingsTab::Typography => "Typography",
+            SettingsTab::Writing => "Writing",
+            SettingsTab::Citations => "Citations",
+            SettingsTab::FirefoxSync => "Firefox Sync",
+        };
+
+        let content_header = container(
+            row![
+                text(page_title)
+                    .size(14.5)
+                    .font(Font {
+                        weight: iced::font::Weight::Semibold,
+                        ..Font::DEFAULT
+                    })
+                    .color(kit::rgba(p.ink)),
+                space::horizontal(),
+                kit::with_id(
+                    "settings-close",
+                    kit::icon_button(icons::CLOSE_SVG, 15.0, false, Message::CloseSettings, p),
+                ),
+            ]
+            .align_y(Alignment::Center),
+        )
+        .height(Length::Fixed(48.0))
+        .width(Length::Fill)
+        .padding(Padding {
+            top: 0.0,
+            right: 14.0,
+            bottom: 0.0,
+            left: 20.0,
+        })
+        .align_y(Alignment::Center);
+
+        let page_body = match self.chrome.settings_tab {
+            SettingsTab::Typography => self.view_settings_typography(),
+            SettingsTab::Writing => self.view_settings_writing(),
+            SettingsTab::Citations => self.view_settings_citations(),
+            SettingsTab::FirefoxSync => self.view_settings_sync(),
+        };
+
+        let right_pane = column![
+            content_header,
+            kit::hairline_h(p.border),
+            scrollable(container(page_body).padding([16, 20]).width(Length::Fill))
+                .width(Length::Fill)
+                .height(Length::Fill),
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+        let card = container(
+            row![sidebar, kit::hairline_v(p.border), right_pane]
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .width(Length::Fixed(740.0))
+        .height(Length::Fixed(636.0))
+        .padding(1)
+        .style(move |_| kit::elevated_popover_surface(p));
+
+        kit::modal_dialog(
+            card,
+            self.window_outer_radius(),
+            0.22,
+            Message::CloseSettings,
+            Message::BlurEditor,
+        )
+    }
+
+    fn view_settings_sidebar(&self) -> Element<'_, Message> {
+        let p = self.theme.palette();
         let nav_item = |tab: SettingsTab,
                         id_str: &'static str,
                         icon_bytes: &'static [u8],
@@ -92,7 +165,7 @@ impl FolioApp {
         .spacing(4)
         .padding([10, 10]);
 
-        let sidebar = container(column![
+        container(column![
             sidebar_header,
             kit::hairline_h(p.border),
             sidebar_nav
@@ -109,72 +182,8 @@ impl FolioApp {
                     bottom_left: 9.0,
                 },
             )
-        });
-
-        let page_title = match self.chrome.settings_tab {
-            SettingsTab::Typography => "Typography",
-            SettingsTab::Writing => "Writing",
-            SettingsTab::Citations => "Citations",
-            SettingsTab::FirefoxSync => "Firefox Sync",
-        };
-
-        let content_header = container(
-            row![
-                text(page_title)
-                    .size(14.5)
-                    .font(Font {
-                        weight: iced::font::Weight::Semibold,
-                        ..Font::DEFAULT
-                    })
-                    .color(kit::rgba(p.ink)),
-                space::horizontal(),
-                kit::icon_button(icons::CLOSE_SVG, 15.0, false, Message::CloseSettings, p),
-            ]
-            .align_y(Alignment::Center),
-        )
-        .height(Length::Fixed(48.0))
-        .width(Length::Fill)
-        .padding(Padding {
-            top: 0.0,
-            right: 14.0,
-            bottom: 0.0,
-            left: 20.0,
         })
-        .align_y(Alignment::Center);
-
-        let page_body = match self.chrome.settings_tab {
-            SettingsTab::Typography => self.view_settings_typography(),
-            SettingsTab::Writing => self.view_settings_writing(),
-            SettingsTab::Citations => self.view_settings_citations(),
-            SettingsTab::FirefoxSync => self.view_settings_sync(),
-        };
-
-        let right_pane = column![
-            content_header,
-            kit::hairline_h(p.border),
-            scrollable(container(page_body).padding([16, 20]).width(Length::Fill))
-                .width(Length::Fill)
-                .height(Length::Fill),
-        ]
-        .width(Length::Fill)
-        .height(Length::Fill);
-
-        let card = container(
-            row![sidebar, kit::hairline_v(p.border), right_pane]
-                .width(Length::Fill)
-                .height(Length::Fill),
-        )
-        .width(Length::Fixed(740.0))
-        .height(Length::Fixed(636.0))
-        .padding(1)
-        .style(move |_| kit::elevated_popover_surface(p));
-
-        kit::modal_dialog(
-            card,
-            self.window_outer_radius(),
-            0.22,
-            Message::CloseSettings,
-        )
+        .into()
     }
 
     fn view_settings_typography(&self) -> Element<'_, Message> {

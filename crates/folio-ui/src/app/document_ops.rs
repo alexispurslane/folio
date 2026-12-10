@@ -61,6 +61,18 @@ impl FolioApp {
         }
     }
 
+    /// Returns keyboard focus to the active editor pane and unfocuses any chrome text input.
+    pub(super) fn focus_editor(&mut self) -> Task<Message> {
+        self.input.editor_has_focus = true;
+        operation::focus(Id::new("workspace-root"))
+    }
+
+    /// Transfers keyboard focus from the editor to the chrome text input identified by `id`.
+    pub(super) fn focus_chrome_input(&mut self, id: &'static str) -> Task<Message> {
+        self.input.editor_has_focus = false;
+        operation::focus(Id::new(id))
+    }
+
     /// Single-owner transition called whenever user navigation switches the active document.
     pub(super) fn on_active_document_changed(&mut self) {
         self.dismiss_pane_popups();
@@ -293,20 +305,9 @@ impl FolioApp {
                     self.on_active_document_changed();
                 } else {
                     self.dismiss_pane_popups();
-                    self.input.editor_has_focus = true;
                     self.sync_active_inline_labels();
                 }
-                operation::focus(Id::new("workspace-root"))
-            }
-            DocumentSignal::Unfocused { pane_id } => {
-                if self.workspace.focused_pane == PaneId(pane_id)
-                    && (self.is_right_drawer_open(RightDrawer::AllBookmarks)
-                        || self.is_left_drawer_open(LeftDrawer::Search)
-                        || self.editing_citation.is_some())
-                {
-                    self.input.editor_has_focus = false;
-                }
-                Task::none()
+                self.focus_editor()
             }
             DocumentSignal::HoverChanged { pane_id, hovered } => {
                 if self.block_drag.is_none()
@@ -603,12 +604,11 @@ impl FolioApp {
             EditorCommand::ToggleFocusDimming => return self.update(Message::CycleFocusDimming),
             EditorCommand::ToggleTypewriterScroll => return self.update(Message::ToggleTypewriter),
             EditorCommand::BrowseKillRing => {
-                self.input.editor_has_focus = false;
                 self.kill_ring_picker = Some(KillRingPickerState {
                     pane_id: pid,
                     query: String::new(),
                 });
-                return operation::focus(Id::new("kill-ring-search"));
+                return self.focus_chrome_input("kill-ring-search");
             }
             EditorCommand::OpenFindPanel => {
                 return self.update(Message::OpenSearchPanel { replace: false });
@@ -742,20 +742,17 @@ impl FolioApp {
             LeftDrawer::Outline => {
                 self.refresh_active_outline();
                 self.refresh_active_doc_map();
-                self.input.editor_has_focus = true;
-                Task::none()
+                self.focus_editor()
             }
             LeftDrawer::Search => {
-                self.input.editor_has_focus = false;
                 self.refresh_search_on_drawer_activate();
                 self.refresh_active_doc_map();
-                operation::focus(Id::new("search-query-input"))
+                self.focus_chrome_input("search-query-input")
             }
             LeftDrawer::Spelling => {
                 self.resubmit_active_spell_job();
                 self.refresh_active_doc_map();
-                self.input.editor_has_focus = true;
-                Task::none()
+                self.focus_editor()
             }
         }
     }
@@ -763,14 +760,11 @@ impl FolioApp {
     pub(super) fn on_right_drawer_activated(&mut self, drawer: RightDrawer) -> Task<Message> {
         match drawer {
             RightDrawer::AllBookmarks => {
-                self.input.editor_has_focus = false;
+                let focus_task = self.focus_chrome_input("bookmarks-search");
                 let fav_task = self.refresh_bookmarks_drawer_cache();
-                Task::batch([operation::focus(Id::new("bookmarks-search")), fav_task])
+                Task::batch([focus_task, fav_task])
             }
-            RightDrawer::DocumentCitations => {
-                self.input.editor_has_focus = true;
-                Task::none()
-            }
+            RightDrawer::DocumentCitations => self.focus_editor(),
         }
     }
 
@@ -881,11 +875,11 @@ impl FolioApp {
         range: std::ops::Range<usize>,
         target_gap: usize,
     ) -> Task<Message> {
-        self.input.editor_has_focus = true;
+        let focus_task = self.focus_editor();
         self.dismiss_pane_popups();
         let pane_id = self.workspace.focused_pane;
         let Some((doc_id, tab_arc)) = self.active_tab_entry_and_model(pane_id) else {
-            return Task::none();
+            return focus_task;
         };
         let mut mutated = false;
         if let Ok(mut tab) = tab_arc.lock() {
@@ -903,11 +897,12 @@ impl FolioApp {
             }
         }
         if !mutated {
-            return Task::none();
+            return focus_task;
         }
         self.mark_document_dirty(doc_id);
         self.refresh_active_outline();
-        self.refresh_document_citations(doc_id, false)
+        let cite_task = self.refresh_document_citations(doc_id, false);
+        Task::batch([focus_task, cite_task])
     }
 
     /// Scrolls the active editor pane from a wheel event on the document map, then smoothly
