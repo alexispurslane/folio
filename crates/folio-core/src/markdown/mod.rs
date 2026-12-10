@@ -931,6 +931,19 @@ fn existing_bibliography_matches(
     })
 }
 
+/// Returns `true` when `snap`'s managed bibliography section already matches `heading_title`
+/// and `entries` 1:1 (including the empty-bibliography case when no entries are expected).
+pub fn bibliography_matches_snapshot(
+    snap: &DocumentSnapshot,
+    heading_title: &str,
+    entries: &[BibliographyEntrySpec],
+) -> bool {
+    matches!(
+        plan_bibliography_reconcile(snap.tree(), heading_title, entries),
+        BibReconcilePlan::NoChange
+    )
+}
+
 /// Builds a persistent off-thread `TreeWriteback` reconciling `snap`'s bibliography section
 /// against `entries`. Returns `None` when the bibliography already matches 1:1.
 pub fn build_bibliography_writeback(

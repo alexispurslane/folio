@@ -444,3 +444,62 @@ fn citation_worker_library_update_buffer_swap_and_close_doc_lifecycle() {
     assert!(cache.revision() > rev_before_close);
     assert!(!cache.block_has_citations_any(gen0, || false));
 }
+
+#[test]
+fn stale_bibliography_writeback_after_citation_deletion_converges_to_empty() {
+    let hub = DocumentIndexHub::new();
+    let index = Arc::new(ArcSwap::from_pointee(CitationSearchIndex::build(vec![
+        sample_citation("smith2020", "Alice Smith", "Book One"),
+    ])));
+    let cache = Arc::new(SharedCitationCache::new());
+    let worker = Arc::new(CitationWorker::spawn(
+        Arc::clone(&cache),
+        Arc::clone(&index),
+        hub.writeback_sender(),
+        CitationDocConfig {
+            style: CitationStyle::Mla,
+            placement: BibliographyPlacement::Bibliography,
+        },
+        CitationWorkerHooks::default(),
+    ));
+    hub.register(Arc::clone(&worker) as Arc<dyn DocIndexSubscriber>);
+
+    // 1. Activate a document citing [@smith2020]. CitationWorker emits WB1 adding Works Cited + Smith,
+    //    but the UI thread has not drained writebacks yet.
+    let shared = SharedDocument::new(
+        99,
+        DocumentBuffer::from_markdown("Cited [@smith2020].\n\nSecond paragraph."),
+        Arc::clone(&hub),
+    );
+    hub.activate_document(99, shared.snapshot(), 0..2);
+    wait_idle(&worker);
+
+    // 2. Before WB1 drains, the user deletes block 0 (removing the only citation).
+    shared.edit(EditOrigin::User, |doc| {
+        let _ = doc.delete_blocks(&[0], DocPos::ZERO);
+    });
+    wait_idle(&worker);
+
+    // 3. Now the UI thread drains the stale WB1 and runs convergence to fixed point.
+    for _ in 0..4 {
+        let writebacks = hub.drain_writebacks(16);
+        if writebacks.is_empty() {
+            break;
+        }
+        for wb in writebacks {
+            let _ = shared.apply_writeback(wb);
+        }
+        wait_idle(&worker);
+    }
+
+    assert_eq!(
+        shared.read(DocumentBuffer::bibliography_entry_count),
+        0,
+        "stale bibliography writeback from before citation deletion must not leave zombie entries"
+    );
+    assert_eq!(
+        shared.read(DocumentBuffer::block_count),
+        1,
+        "stale Works Cited heading must also be removed once all citations are deleted"
+    );
+}

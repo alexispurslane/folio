@@ -16,8 +16,9 @@ use arc_swap::ArcSwap;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use folio_core::{
     BlockEvalCache, CitationOccurrence, ComposedBlockDelta, DocIndexSubscriber, DocPos,
-    DocumentEvent, DocumentSnapshot, EditOrigin, SharedDocument, TreeWriteback,
-    build_bibliography_writeback, extract_block_citations, extract_snapshot_citations,
+    DocumentEvent, DocumentSnapshot, SharedDocument, TreeWriteback,
+    bibliography_matches_snapshot, build_bibliography_writeback, extract_block_citations,
+    extract_snapshot_citations,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -500,11 +501,11 @@ impl CitationWorkerLoop {
                 .get(&doc_id)
                 .is_some_and(|prev| citation_items_equal(&new_occs, &prev.occurrences));
         let bib_matches = self.docs.get(&doc_id).is_some_and(|prev| {
-            snap.bibliography_entry_count() == prev.formatted.entries.len()
+            let specs = prev.formatted.bibliography_specs();
+            bibliography_matches_snapshot(&snap, &prev.formatted.heading_title, &specs)
         });
 
-        if prev_had_state && items_same && (bib_matches || event.origin == EditOrigin::DerivedBibliography)
-        {
+        if prev_had_state && items_same && bib_matches {
             if let Some(tracked) = self.docs.get_mut(&doc_id) {
                 tracked.doc_version = snap.version;
                 tracked.snapshot = snap;
