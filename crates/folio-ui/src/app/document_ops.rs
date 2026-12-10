@@ -22,7 +22,10 @@ use folio_core::{
     BlockData, CommandEffect, DocPos, DocumentBuffer, EditorCommand, extract_document_citations,
     extract_headings,
 };
-use folio_typo::{ConvergenceJob, ConvergenceScope, clamped_frame_typography};
+use folio_typo::{
+    CONVERGENCE_LARGE_DOC_RADIUS, ConvergenceJob, ConvergenceScope, DEFAULT_SHAPED_LIMIT,
+    clamped_frame_typography,
+};
 use iced::Task;
 use iced::clipboard;
 use iced::widget::{Id, image, operation, scrollable};
@@ -344,6 +347,7 @@ impl FolioApp {
                 Task::none()
             }
             DocumentSignal::ViewportChanged { .. } => {
+                self.maybe_resubmit_convergence_for_viewport();
                 if self.chrome.outline_open {
                     return self.scroll_doc_map_to_viewport(None);
                 }
@@ -945,6 +949,7 @@ impl FolioApp {
                 tab.apply_scroll_delta(&doc, delta_y, vh);
             }
         }
+        self.maybe_resubmit_convergence_for_viewport();
         self.scroll_doc_map_to_viewport(Some(map_viewport_height))
     }
 
@@ -1196,13 +1201,48 @@ impl FolioApp {
             .filter(|&w| w > 240.0)
             .unwrap_or(1280.0);
         let active_doc_id = self.active_doc_id().map_or(0, |d| d.0);
+        let viewport_center = self
+            .active_viewport_blocks()
+            .map_or(0, |r| r.start + r.len() / 2);
         self.height_worker.submit_job(ConvergenceJob {
             snapshot,
             config: clamped_frame_typography(&self.typo, pane_w),
             citation_labels: self.services.citation_labels_for_doc(active_doc_id),
             labels_epoch: self.services.labels_epoch.load(Ordering::Relaxed),
             scope,
+            viewport_center,
         });
+    }
+
+    /// Re-centers bounded height convergence when the user scrolls or jumps into an unmeasured
+    /// region of a large manuscript (`block_count > DEFAULT_SHAPED_LIMIT`).
+    pub(super) fn maybe_resubmit_convergence_for_viewport(&self) {
+        let Some(vp) = self.active_viewport_blocks() else {
+            return;
+        };
+        let center = vp.start + vp.len() / 2;
+        if center.abs_diff(self.height_worker.last_viewport_center())
+            < CONVERGENCE_LARGE_DOC_RADIUS / 2
+        {
+            return;
+        }
+        let Some(open) = self.active_document() else {
+            return;
+        };
+        let Ok(buf) = open.doc.lock() else {
+            return;
+        };
+        if buf.block_count() <= DEFAULT_SHAPED_LIMIT {
+            return;
+        }
+        let has_unmeasured = buf
+            .next_unmeasured_from(vp.start)
+            .is_some_and(|idx| idx < vp.end);
+        if has_unmeasured {
+            let snap = buf.snapshot();
+            drop(buf);
+            self.submit_convergence_snapshot(snap, ConvergenceScope::OnlyUnmeasured);
+        }
     }
 
     pub(super) fn resubmit_active_convergence(&self) {

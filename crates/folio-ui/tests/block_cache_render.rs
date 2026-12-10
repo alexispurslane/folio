@@ -63,6 +63,7 @@ fn renderer_promotes_worker_shaped_blocks_to_full_and_matches_uncached_scroll_qu
         citation_labels: Arc::clone(&labels),
         labels_epoch: 1,
         scope: ConvergenceScope::OnlyUnmeasured,
+        viewport_center: 0,
     });
 
     let deadline = Instant::now() + Duration::from_secs(5);

@@ -344,6 +344,7 @@ fn convergence_worker_writes_shaped_entries_with_citation_labels_directly_into_s
         citation_labels: Arc::clone(&labels),
         labels_epoch: 3,
         scope: ConvergenceScope::OnlyUnmeasured,
+        viewport_center: 0,
     });
 
     let mut measured = Vec::new();
@@ -393,6 +394,7 @@ fn convergence_worker_writes_shaped_entries_with_citation_labels_directly_into_s
         citation_labels: Arc::new(labels2),
         labels_epoch: 4,
         scope: ConvergenceScope::AllBlocks,
+        viewport_center: 0,
     });
 
     let k0_new = BlockCacheKey::new(b0.generation, 4, &t0);
@@ -706,4 +708,100 @@ fn seeded_chaotic_block_cache_soak_preserves_all_invariants_across_3000_ops() {
         }
         cache.check_invariants();
     }
+}
+
+#[test]
+fn convergence_worker_prioritizes_viewport_center_and_bounds_large_docs() {
+    use folio_core::BlockData;
+
+    // 1. Outward radial ordering from `viewport_center = 25` on a 40-block document.
+    let small_blocks: Vec<BlockData> = (0..40).map(|_| BlockData::Divider).collect();
+    let small_doc = DocumentBuffer::from_blocks(small_blocks);
+    let worker = HeightConvergenceWorker::spawn();
+    let cfg = TypographyConfig::default();
+
+    worker.submit_job(ConvergenceJob {
+        snapshot: small_doc.snapshot(),
+        config: cfg.clone(),
+        citation_labels: Arc::new(HashMap::new()),
+        labels_epoch: 0,
+        scope: ConvergenceScope::OnlyUnmeasured,
+        viewport_center: 25,
+    });
+
+    let mut order = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while order.len() < 40 && Instant::now() < deadline {
+        if let Some(m) = worker.recv_timeout(Duration::from_millis(200)) {
+            order.push(m.block_idx);
+        }
+    }
+    assert_eq!(order.len(), 40);
+    assert_eq!(
+        order[0],
+        25,
+        "viewport_center block must be measured first, got {:?}",
+        &order[..5]
+    );
+    let pos_26 = order.iter().position(|&i| i == 26).unwrap();
+    let pos_24 = order.iter().position(|&i| i == 24).unwrap();
+    let pos_0 = order.iter().position(|&i| i == 0).unwrap();
+    assert!(
+        pos_26 < pos_0 && pos_24 < pos_0,
+        "immediate neighbors of viewport_center must be measured before distant block 0"
+    );
+
+    // 2. Bounded window around `viewport_center` on > DEFAULT_SHAPED_LIMIT (10,000 blocks)
+    //    finishes cleanly and reaches idle without measuring the entire manuscript.
+    let big_blocks: Vec<BlockData> = (0..10_000).map(|_| BlockData::Divider).collect();
+    let big_doc = DocumentBuffer::from_blocks(big_blocks);
+    worker.submit_job(ConvergenceJob {
+        snapshot: big_doc.snapshot(),
+        config: cfg,
+        citation_labels: Arc::new(HashMap::new()),
+        labels_epoch: 0,
+        scope: ConvergenceScope::OnlyUnmeasured,
+        viewport_center: 5_000,
+    });
+
+    // Give the worker a moment to buffer results, then test `drain_ready_up_to`.
+    let mut big_measured = Vec::new();
+    let big_deadline = Instant::now() + Duration::from_secs(5);
+    let mut checked_cap = false;
+    while Instant::now() < big_deadline {
+        let batch = worker.drain_ready_up_to(128);
+        assert!(
+            batch.len() <= 128,
+            "drain_ready_up_to(128) must never exceed its budget"
+        );
+        if batch.len() == 128 {
+            checked_cap = true;
+        }
+        big_measured.extend(batch);
+        if !worker.has_pending_work() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        !worker.has_pending_work(),
+        "large-doc convergence must finish its viewport window and go idle"
+    );
+    assert!(
+        checked_cap || big_measured.len() > 128,
+        "expected bounded window measurement to produce > 128 blocks"
+    );
+    assert!(
+        big_measured.len() < 4_096,
+        "large-doc convergence should bound its window around viewport_center, measured {}",
+        big_measured.len()
+    );
+    assert!(
+        big_measured.iter().any(|m| m.block_idx == 5_000),
+        "viewport_center block 5000 must be measured"
+    );
+    assert!(
+        !big_measured.iter().any(|m| m.block_idx == 0),
+        "distant block 0 must not be measured when viewport_center is 5000"
+    );
 }

@@ -2,16 +2,23 @@
 //! `DocumentSnapshot` clones, writes `Shaped` entries directly into `SharedBlockCache`,
 //! and streams measured heights so total scroll height converges with zero UI-thread stalls.
 
-use crate::block_cache::{BlockCacheKey, SharedBlockCache, effective_block_typography};
+use crate::block_cache::{
+    BlockCacheKey, DEFAULT_SHAPED_LIMIT, SharedBlockCache, effective_block_typography,
+};
 use crate::fonts::FontLibrary;
 use crate::layout::{ParagraphLayoutEngine, TypographyConfig};
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use folio_core::{BlockData, DocumentSnapshot, project_block_data, resolve_citation_label};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
+
+/// Maximum block radius measured on each side of `viewport_center` when a document exceeds
+/// `DEFAULT_SHAPED_LIMIT` (`8,192` blocks), keeping large-manuscript convergence fast (~2,048
+/// blocks around the active viewport) without thrashing `SharedBlockCache` or spinning forever.
+pub const CONVERGENCE_LARGE_DOC_RADIUS: usize = 1_024;
 
 /// One off-screen block height measurement produced by the background worker.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -40,6 +47,8 @@ pub struct ConvergenceJob {
     pub citation_labels: Arc<HashMap<String, String>>,
     pub labels_epoch: u64,
     pub scope: ConvergenceScope,
+    /// Block index near the active viewport center; convergence radiates outward from here.
+    pub viewport_center: usize,
 }
 
 /// Handle to the background height convergence worker thread.
@@ -48,6 +57,7 @@ pub struct HeightConvergenceWorker {
     result_rx: Receiver<MeasuredBlockHeight>,
     submitted_seq: AtomicU64,
     completed_seq: Arc<AtomicU64>,
+    last_viewport_center: AtomicUsize,
     _handle: Option<JoinHandle<()>>,
 }
 
@@ -97,14 +107,22 @@ impl HeightConvergenceWorker {
             result_rx,
             submitted_seq: AtomicU64::new(0),
             completed_seq,
+            last_viewport_center: AtomicUsize::new(0),
             _handle: Some(handle),
         }
     }
 
     /// Submits a full `ConvergenceJob` with citation labels and scan scope, superseding older queued jobs.
     pub fn submit_job(&self, job: ConvergenceJob) {
+        self.last_viewport_center
+            .store(job.viewport_center, Ordering::Relaxed);
         let seq = self.submitted_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let _ = self.job_tx.send((seq, job));
+    }
+
+    /// Returns the `viewport_center` of the most recently submitted convergence job.
+    pub fn last_viewport_center(&self) -> usize {
+        self.last_viewport_center.load(Ordering::Relaxed)
     }
 
     /// Submits a snapshot with default empty citation labels and `OnlyUnmeasured` scope.
@@ -115,6 +133,7 @@ impl HeightConvergenceWorker {
             citation_labels: Arc::new(HashMap::new()),
             labels_epoch: 0,
             scope: ConvergenceScope::OnlyUnmeasured,
+            viewport_center: 0,
         });
     }
 
@@ -127,8 +146,17 @@ impl HeightConvergenceWorker {
 
     /// Non-blocking drain of all ready background height measurements.
     pub fn drain_ready(&self) -> Vec<MeasuredBlockHeight> {
-        let mut out = Vec::new();
-        while let Ok(m) = self.result_rx.try_recv() {
+        self.drain_ready_up_to(usize::MAX)
+    }
+
+    /// Non-blocking drain of at most `max_count` ready background height measurements so UI
+    /// convergence ticks stay strictly sub-millisecond even on multi-million-word documents.
+    pub fn drain_ready_up_to(&self, max_count: usize) -> Vec<MeasuredBlockHeight> {
+        let mut out = Vec::with_capacity(max_count.min(256));
+        while out.len() < max_count {
+            let Ok(m) = self.result_rx.try_recv() else {
+                break;
+            };
             out.push(m);
         }
         out
@@ -179,8 +207,9 @@ fn coalesce_queued_jobs(
     (seq, job)
 }
 
-/// Measures blocks for one convergence job. Returns `None` if `result_tx` disconnected,
-/// `Some(false)` if aborted early for a newer queued job, and `Some(true)` if finished.
+/// Measures blocks for one convergence job radiating outward from `job.viewport_center`.
+/// Returns `None` if `result_tx` disconnected, `Some(false)` if aborted early for a newer queued
+/// job, and `Some(true)` if finished.
 fn process_convergence_job<S, F>(
     engine: &mut ParagraphLayoutEngine,
     cache: &SharedBlockCache<S, F>,
@@ -193,14 +222,11 @@ where
     F: Send + Sync + 'static,
 {
     let total_blocks = job.snapshot.block_count();
-    let mut next_idx = 0usize;
-    loop {
+    let mut cursor = RadialConvergenceCursor::new(total_blocks, job.viewport_center);
+    while let Some(block_idx) = cursor.next_matching(job) {
         if !job_rx.is_empty() {
             return Some(false);
         }
-        let Some(block_idx) = next_block_for_scope(job, next_idx, total_blocks) else {
-            return Some(true);
-        };
         let block = job.snapshot.block(block_idx);
         let height_px = measure_block_height(engine, cache, job, block_idx);
         let msg = MeasuredBlockHeight {
@@ -210,18 +236,95 @@ where
             height_px,
         };
         result_tx.send(msg).ok()?;
-        next_idx = block_idx + 1;
     }
+    Some(true)
 }
 
-fn next_block_for_scope(
-    job: &ConvergenceJob,
-    next_idx: usize,
-    total_blocks: usize,
-) -> Option<usize> {
-    match job.scope {
-        ConvergenceScope::OnlyUnmeasured => job.snapshot.next_unmeasured_from(next_idx),
-        ConvergenceScope::AllBlocks => (next_idx < total_blocks).then_some(next_idx),
+/// Computes the half-open `[lo, hi)` convergence window and clamped `center` for `total_blocks`.
+/// Documents up to `DEFAULT_SHAPED_LIMIT` (`8,192` blocks) converge completely; larger documents
+/// converge a `2 * CONVERGENCE_LARGE_DOC_RADIUS` (`2,048`) window centered on `viewport_center`.
+fn convergence_window(total_blocks: usize, viewport_center: usize) -> (usize, usize, usize) {
+    if total_blocks == 0 {
+        return (0, 0, 0);
+    }
+    let center = viewport_center.min(total_blocks - 1);
+    if total_blocks <= DEFAULT_SHAPED_LIMIT {
+        return (0, total_blocks, center);
+    }
+    let span = (CONVERGENCE_LARGE_DOC_RADIUS * 2).min(total_blocks);
+    let lo = center
+        .saturating_sub(CONVERGENCE_LARGE_DOC_RADIUS)
+        .min(total_blocks - span);
+    (lo, lo + span, center)
+}
+
+struct RadialConvergenceCursor {
+    lo: usize,
+    hi: usize,
+    right: usize,
+    left_next: Option<usize>,
+    prefer_right: bool,
+}
+
+impl RadialConvergenceCursor {
+    fn new(total_blocks: usize, viewport_center: usize) -> Self {
+        let (lo, hi, center) = convergence_window(total_blocks, viewport_center);
+        Self {
+            lo,
+            hi,
+            right: center,
+            left_next: center.checked_sub(1).filter(|&i| i >= lo),
+            prefer_right: true,
+        }
+    }
+
+    fn next_matching(&mut self, job: &ConvergenceJob) -> Option<usize> {
+        let first_right = self.prefer_right;
+        self.prefer_right = !self.prefer_right;
+        if first_right {
+            self.advance_right(job).or_else(|| self.advance_left(job))
+        } else {
+            self.advance_left(job).or_else(|| self.advance_right(job))
+        }
+    }
+
+    fn advance_right(&mut self, job: &ConvergenceJob) -> Option<usize> {
+        if self.right >= self.hi {
+            return None;
+        }
+        let idx = match job.scope {
+            ConvergenceScope::OnlyUnmeasured => job
+                .snapshot
+                .next_unmeasured_from(self.right)
+                .filter(|&i| i < self.hi),
+            ConvergenceScope::AllBlocks => Some(self.right),
+        };
+        match idx {
+            Some(found) => {
+                self.right = found + 1;
+                Some(found)
+            }
+            None => {
+                self.right = self.hi;
+                None
+            }
+        }
+    }
+
+    fn advance_left(&mut self, job: &ConvergenceJob) -> Option<usize> {
+        while let Some(idx) = self.left_next {
+            self.left_next = if idx > self.lo { Some(idx - 1) } else { None };
+            let needs_work = match job.scope {
+                ConvergenceScope::AllBlocks => true,
+                ConvergenceScope::OnlyUnmeasured => {
+                    !job.snapshot.block(idx).height_state.is_measured()
+                }
+            };
+            if needs_work {
+                return Some(idx);
+            }
+        }
+        None
     }
 }
 

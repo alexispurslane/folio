@@ -239,7 +239,10 @@ impl FolioApp {
     }
 
     fn update_convergence_tick(&mut self) -> Task<Message> {
-        let measured = self.height_worker.drain_ready();
+        const CONVERGENCE_UI_APPLY_BUDGET: usize = 128;
+        let measured = self
+            .height_worker
+            .drain_ready_up_to(CONVERGENCE_UI_APPLY_BUDGET);
         if !measured.is_empty() {
             self.apply_measured_heights_with_scroll_anchor(&measured);
         }
@@ -970,6 +973,7 @@ impl FolioApp {
                 tab.scroll_y = target_y.clamp(0.0, max_scroll);
             }
         }
+        self.maybe_resubmit_convergence_for_viewport();
         focus_task
     }
 }

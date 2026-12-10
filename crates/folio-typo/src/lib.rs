@@ -20,7 +20,8 @@ pub use block_cache::{
     hash_typography_config,
 };
 pub use convergence::{
-    ConvergenceJob, ConvergenceScope, HeightConvergenceWorker, MeasuredBlockHeight,
+    CONVERGENCE_LARGE_DOC_RADIUS, ConvergenceJob, ConvergenceScope, HeightConvergenceWorker,
+    MeasuredBlockHeight,
 };
 pub use fonts::{ArticleFont, FontLibrary, LoadedFontFace};
 pub use knuth_plass::{

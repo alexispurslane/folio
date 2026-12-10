@@ -964,6 +964,7 @@ fn build_initial_document(
         citation_labels: services.citation_labels_for_doc(first_doc_id.0),
         labels_epoch: services.labels_epoch.load(Ordering::Relaxed),
         scope: ConvergenceScope::OnlyUnmeasured,
+        viewport_center: 0,
     });
 
     let first_recent_path = first_path.clone();
