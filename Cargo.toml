@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "0BSD"
 description = "Native WYSIWYG Markdown focus writer with print typography and Firefox Sync citation management"
