@@ -1272,3 +1272,103 @@ fn personal_dictionary_and_session_ignore_match_curly_and_straight_apostrophes()
         "straight-apostrophe equivalent of ignored word must also check valid"
     );
 }
+
+#[test]
+fn large_document_parallel_spell_worker_keeps_cache_intact_past_16k_blocks() {
+    use folio_core::{BlockData, DocPos};
+
+    let dict = Arc::new(SpellDictionary::from_entries([
+        ("the", 1),
+        ("of", 1),
+        ("philosophy", 1),
+        ("ontology", 1),
+        ("phenomenology", 1),
+        ("hylomorphism", 1),
+        ("formal", 1),
+        ("persists", 1),
+        ("here", 1),
+        ("late", 1),
+        ("closing", 1),
+        ("note", 1),
+        ("perception", 1),
+    ]));
+    let cache = Arc::new(SharedSpellCache::new());
+    let worker = SpellWorker::spawn(Arc::clone(&dict), Arc::clone(&cache));
+
+    let mut blocks = Vec::with_capacity(20_000);
+    for i in 0..20_000usize {
+        let text = match i {
+            10 => "The philosohy of perception.",
+            10_000 => "Formal ontolgy persists here.",
+            19_990 => "Late hylomoprhism closing note.",
+            _ => "The phenomenology of perception.",
+        };
+        blocks.push(BlockData::text(text));
+    }
+    let mut doc = DocumentBuffer::from_blocks(blocks);
+    let gen10 = doc.block(10).generation;
+    let gen_tail = doc.block(19_990).generation;
+
+    worker.submit(SpellJob {
+        snapshot: doc.snapshot(),
+        viewport_blocks: 0..25,
+        dict_epoch: 1,
+        personal: Arc::new(HashSet::new()),
+        session_ignore: Arc::new(HashSet::new()),
+        cited_authors: Arc::new(HashSet::new()),
+        enabled: true,
+    });
+    wait_for_worker_settle(&worker, "20k-block parallel spellcheck must settle");
+
+    let issues = cache.doc_issues();
+    let summary: Vec<(usize, &str)> = issues
+        .iter()
+        .map(|it| (it.block, it.word.as_str()))
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            (10, "philosohy"),
+            (10_000, "ontolgy"),
+            (19_990, "hylomoprhism"),
+        ]
+    );
+    assert!(
+        cache.block_spans(gen10, 1).is_some(),
+        "block 10 must stay cached across a 20,000-block sweep without 16k cache-clear thrashing"
+    );
+    assert!(
+        cache.block_spans(gen_tail, 1).is_some(),
+        "tail block 19,990 must be cached"
+    );
+    assert!(
+        cache.minimap().blocks.is_empty(),
+        "above 8,192 blocks, SpellWorker must not allocate a dead legacy DocumentMinimap"
+    );
+
+    // Editing one block in the middle must keep early and tail blocks cached and update issues.
+    doc.replace_range(
+        DocPos::new(10_000, 7)..DocPos::new(10_000, 14),
+        "ontology",
+        DocPos::new(10_000, 14),
+    );
+    worker.submit(SpellJob {
+        snapshot: doc.snapshot(),
+        viewport_blocks: 9_990..10_010,
+        dict_epoch: 1,
+        personal: Arc::new(HashSet::new()),
+        session_ignore: Arc::new(HashSet::new()),
+        cited_authors: Arc::new(HashSet::new()),
+        enabled: true,
+    });
+    wait_for_worker_settle(&worker, "single-block edit re-sweep must settle");
+
+    let issues2 = cache.doc_issues();
+    let summary2: Vec<(usize, &str)> = issues2
+        .iter()
+        .map(|it| (it.block, it.word.as_str()))
+        .collect();
+    assert_eq!(summary2, vec![(10, "philosohy"), (19_990, "hylomoprhism")]);
+    assert!(cache.block_spans(gen10, 1).is_some());
+    assert!(cache.block_spans(gen_tail, 1).is_some());
+}

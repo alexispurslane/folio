@@ -216,6 +216,9 @@ impl SpellDictionary {
     }
 
     fn check_single(&self, word: &str, ctx: &CheckContext<'_>) -> bool {
+        if word.is_ascii() && word.len() <= 64 {
+            return self.check_single_ascii(word, ctx);
+        }
         let norm = normalize_word_entry(word);
         let lower = norm.to_lowercase();
 
@@ -252,6 +255,36 @@ impl SpellDictionary {
         }
 
         false
+    }
+
+    /// Zero-allocation fast path for pure ASCII tokens `<= 64` bytes (already NFC with no curly
+    /// apostrophes), avoiding three heap `String` allocations per word across million-word sweeps.
+    fn check_single_ascii(&self, word: &str, ctx: &CheckContext<'_>) -> bool {
+        let trimmed = word.trim();
+        if trimmed.is_empty() {
+            return true;
+        }
+        let bytes = trimmed.as_bytes();
+        let mut lower_buf = [0u8; 64];
+        for (dst, &b) in lower_buf.iter_mut().zip(bytes) {
+            *dst = b.to_ascii_lowercase();
+        }
+        let lower = std::str::from_utf8(&lower_buf[..bytes.len()]).expect("ascii");
+
+        if set_contains_word(ctx.personal, trimmed, lower)
+            || set_contains_word(ctx.session_ignore, trimmed, lower)
+        {
+            return true;
+        }
+
+        let starts_upper = bytes[0].is_ascii_uppercase();
+        if starts_upper && ctx.cited_authors.contains(lower) {
+            return true;
+        }
+
+        self.map
+            .get(&lower_buf[..bytes.len()])
+            .is_some_and(|val| (val & PROPER_NOUN_ONLY) == 0 || starts_upper)
     }
 
     /// Returns up to `max_results` ranked spelling suggestions for `word` using a bounded
@@ -676,6 +709,14 @@ fn strip_possessive(word: &str) -> Option<&str> {
 }
 
 fn is_hyphen_prefix(part: &str) -> bool {
+    if part.is_ascii() && part.len() <= 16 {
+        let mut buf = [0u8; 16];
+        for (dst, &b) in buf.iter_mut().zip(part.as_bytes()) {
+            *dst = b.to_ascii_lowercase();
+        }
+        let lower = std::str::from_utf8(&buf[..part.len()]).expect("ascii");
+        return HYPHEN_PREFIXES.binary_search(&lower).is_ok();
+    }
     let lower = part.to_lowercase();
     HYPHEN_PREFIXES.binary_search(&lower.as_str()).is_ok()
 }
