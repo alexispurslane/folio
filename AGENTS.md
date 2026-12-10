@@ -56,44 +56,22 @@ Every feature and bug fix uses three complementary verification tiers, with Tier
 
 `crates/folio-ui/tests/ui_stateful_pbt/` runs headlessly on CPU without Wayland, Sway, or Vulkan (`ICED_TEST_BACKEND=tiny-skia`) and proves end-to-end equivalence transitively: Layer 1 checks `App State = Ideal Model`, and Layer 2 checks `UI = App State`.
 
-- Layer 1 (`actions.rs`, `model.rs`, `search_model.rs`, `executor.rs`, `executor_interactive.rs`, `oracles.rs`) builds directly on Folio's Elm architecture (`State`, `Message`, `update`, `view`). `FolioApp` routes state changes through explicit `Message` values and commands. Layer 1 maps those transitions onto `UiAction` variants and runs the same randomized traces on both `FolioApp` and one unified `ReferenceUiModel`. After each step, Layer 1 checks `check_internal_invariants()`, stateless UI invariants, persistence across cold relaunches, and differential recomputation oracles.
+- Layer 1 (`actions.rs`, `model.rs`, `search_model.rs`, `executor.rs`, `executor_interactive.rs`, `oracles.rs`) builds on Folio's Elm architecture (`State`, `Message`, `update`, `view`). It maps `FolioApp`'s explicit `Message` transitions onto `UiAction` variants and replays the same randomized swarm traces against `FolioApp` and one unified `ReferenceUiModel`. Keep one unified model instead of siloed per-feature models so traces reach cross-subsystem bridges (such as `SearchIgnoreSet` spans shifting across block edits). Inside `ReferenceUiModel`, store only the minimal internal state needed to make those transitions meaningful.
 - Layer 2 (`layer2.rs`) drives the unmodified `FolioApp::view()` through `iced_test::Simulator` at `1280x800` using real clicks, drags, text entry, backdrop clicks, submenu switches, and `Escape` presses. After interactions, Layer 2 asserts that rendered UI state matches `FolioApp` state: laid-out pixel bounds of `"workspace-root"` and every `"workspace-pane-{id}"` against normalized `PaneRect` ratios, active tab titles, dirty indicators, bottom status HUD metrics, Outline headings, modal/panel presence, and `opaque(...)` backdrop isolation.
 
-#### Designing the Layer 1 naive model: durable vs. ephemeral state
+Classify every piece of state into one of three categories and follow its testing method and change rule:
 
-Keep one unified `ReferenceUiModel` across all application subsystems instead of separate per-feature models. Cross-subsystem bugs live at the bridges between features, and a siloed model cannot reach them:
+| State category | Definition and examples | How to test it | Rule when adding or changing it |
+|---|---|---|---|
+| Durable state | State that lives across the session and changes incrementally as the user works, so later transitions depend on its accumulated history. Examples: open documents (`Vec<ModelBlock>`), undo/redo, disk files, pane tree, tabs, focused pane, settings (`settings.json`), search query, replacement template, search mode, `SearchIgnoreSet`, citation library, and spelling dictionaries. | Unified `ReferenceUiModel` (`model.rs`, `search_model.rs`), `check_internal_invariants()`, and cold-relaunch persistence checks. | Add `UiAction` variants to Layer 1, update `ReferenceUiModel` with only the minimal state those transitions need, and add `ViewInteraction` coverage in Layer 2 if it has UI controls. |
+| Ephemeral UI state | Short-lived interaction microstate that clears or resets on navigation, focus change, or dismissal and tracks the current widget or gesture. Examples: modals and popovers (settings dialog, file menu, file submenu, citation editor, kill-ring picker, citation autocomplete), focus, cursor, selection, Emacs pending prefix, kill-ring chain, drag flags, and search `preview_override`. | Stateless invariants in `oracles.rs` (such as modal exclusivity, submenu hygiene, focus-vs-popup rules, and valid `[@` autocomplete triggers), single-step transition checks in `executor.rs` and `executor_interactive.rs`, focused unit tests in `ui_state_regressions.rs`, and Layer 2 simulator tests. | Do not mirror it in `ReferenceUiModel`. Mirrors break on refactors and hide real bugs when they copy missing dismissals. Keep its actions in `UiAction` and `ViewInteraction`, enforce safety rules in `oracles.rs` or `executor.rs`, and lock exact behavior in `ui_state_regressions.rs`. |
+| Derived caches and workers | Recomputable secondary views and background worker snapshots built from durable state for speed. Examples: shaped blocks, glyph and image caches, outline headings, search match spans, spelling issues, and formatted citations. | Stateless differential recomputation oracles in `oracles.rs`. | Keep out of `ReferenceUiModel`. Add an oracle in `oracles.rs` comparing cached or worker output against a fresh uncached recomputation on identical input. |
 
-- `SearchIgnoreSet` spans shifting across block edits and block moves.
-- `ReplaceAll` mutating a document shared across split panes.
-- Search replacements triggering bibliography writebacks.
-- Panel, search, and document state surviving cold relaunches.
+Additional Tier 2 rules:
 
-Inside that unified model, store only the minimal internal state needed to make the `UiAction` transitions meaningful. Model durable state, and keep ephemeral UI state out of `ReferenceUiModel`.
-
-| Category | Definition | Analogy | Folio examples | Where it is verified |
-|---|---|---|---|---|
-| Durable state | State that lives across the application's lifecycle and changes gradually over time through user work. It is the data the application manages. | Global store state (such as Redux) | Open documents (`Vec<ModelBlock>`), undo/redo histories, dirty flags, files on disk, workspace pane tree, open tabs and active tab per pane, focused pane ID, persisted settings (`settings.json`), search query, replacement template, search mode, `SearchIgnoreSet`, citation library, personal spelling dictionary, and session-ignored spelling words | Authoritative fields in `ReferenceUiModel` (`model.rs`, `search_model.rs`) |
-| Ephemeral UI state | Short-lived interaction microstate that the UI clears or resets frequently. It stays simple and tracks transient widget interaction. | Local component state (such as React `useState`) | Open or closed chrome modals and popovers (settings dialog, file menu, file submenu, citation editor, kill-ring picker, citation autocomplete popup), editor focus, cursor position, selection mark, Emacs pending prefix (`C-x`, `M-`), kill-ring and `yank_pop` chain state, drag-in-progress flags, and one-shot editable search `preview_override` text | Stateless invariants in `oracles.rs`, per-action transition checks in `executor.rs` and `executor_interactive.rs`, focused unit tests in `ui_state_regressions.rs`, and Layer 2 simulator tests |
-| Derived caches and worker outputs | Recomputable secondary views and background worker snapshots built from durable state. | Memoized selectors or query caches | Shaped lines, glyph and image caches, outline headings, search match spans, spelling issues, and formatted citations | Stateless differential recomputation oracles in `oracles.rs` |
-
-Mirroring ephemeral UI state inside `ReferenceUiModel` creates a shadow copy of `FolioApp`'s dismissal logic. That mirror breaks during UI refactors. It also masks real bugs, such as modal stacking or stale popups, whenever the mirror copies a missing dismissal.
-
-Keep ephemeral UI actions in `UiAction` so random traces still exercise them alongside durable edits. Check their contracts with single-step assertions in `executor.rs` and `executor_interactive.rs`, plus stateless invariants in `oracles.rs`:
-
-- At most one modal is open at once.
-- The file submenu is `None` when the file menu is closed.
-- Citation autocomplete is closed when a modal is open or no editor pane has focus.
-- Every open citation autocomplete sits on a valid `[@` trigger at the active cursor.
-- No Emacs pending prefix remains after a completed action, and `preview_override` is empty when a regex error is active.
-
-Follow these rules whenever you change Folio:
-
-1. When you add a feature, command, shortcut, setting, or workflow that changes durable state, add its `UiAction` variants to Layer 1. Update `ReferenceUiModel` with the minimal state those transitions need, and add `ViewInteraction` coverage in Layer 2 if it has UI controls.
-2. When you add ephemeral UI state (a modal, popover, submenu, focus rule, selection behavior, or transient input override), do not mirror it in `ReferenceUiModel`. Drive it through `UiAction` and `ViewInteraction`, check its rules with stateless invariants in `oracles.rs` or per-action checks in `executor.rs`, and lock down its behavior with unit tests in `crates/folio-ui/tests/ui_state_regressions.rs`.
-3. When you add a cache or background worker (such as block shaping, glyph or image caches, spellcheck, search matches, headings, or formatted citations), add a differential recomputation oracle in `oracles.rs`. Compare the cached or worker output against a fresh uncached recomputation on identical input.
-4. When Tier 2 catches a bug, reduce the shrunk counterexample to a minimal deterministic regression test in `crates/folio-ui/tests/ui_state_regressions.rs` and commit the fix with that regression test.
-5. In Iced 0.14, `Radio` widgets do not publish text through `Widget::operate()`, and duplicate labels across stacked overlays match in widget-tree order. Give interactive radio wrappers, Settings navigation buttons, pane containers, and Right Inspector tabs stable semantic `Id` values so Layer 2 can locate and click them reliably via `iced_test::selector::id(...)`.
-6. Keep default PBT case counts fast for `cargo test --workspace` and the Nix sandbox (`64` Layer 1 traces, `24` Layer 2 traces). Use `FOLIO_PBT_L1_CASES` and `FOLIO_PBT_L2_CASES` (for example `512` and `128`) for deep stress runs.
+1. When Tier 2 catches a bug, reduce the shrunk counterexample to a minimal deterministic regression test in `crates/folio-ui/tests/ui_state_regressions.rs` and commit the fix with that regression test.
+2. In Iced 0.14, `Radio` widgets do not publish text through `Widget::operate()`, and duplicate labels across stacked overlays match in widget-tree order. Give interactive radio wrappers, Settings navigation buttons, pane containers, and Right Inspector tabs stable semantic `Id` values so Layer 2 can locate and click them reliably via `iced_test::selector::id(...)`.
+3. Keep default PBT case counts fast for `cargo test --workspace` and the Nix sandbox (`64` Layer 1 traces, `24` Layer 2 traces). Use `FOLIO_PBT_L1_CASES` and `FOLIO_PBT_L2_CASES` (for example `512` and `128`) for deep stress runs.
 
 ### Mutation testing across Tiers 1 and 2
 
