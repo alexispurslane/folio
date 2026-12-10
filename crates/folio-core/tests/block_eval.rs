@@ -398,3 +398,23 @@ fn cache_evicts_stale_entries_once_dead_generations_exceed_capacity() {
     assert_eq!(cache.len(), 0);
     cache.check_invariants();
 }
+
+#[test]
+fn pool_map_parallel_executes_concurrently_on_multiple_threads() {
+    let pool = BlockEvalPool::new(4);
+    let arrived = Arc::new(AtomicUsize::new(0));
+    let arrived_ref = Arc::clone(&arrived);
+    let thread_ids = pool.map_parallel(vec![0usize, 1, 2, 3], move |_| {
+        arrived_ref.fetch_add(1, Ordering::AcqRel);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+        while arrived_ref.load(Ordering::Acquire) < 2 && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        std::thread::current().id()
+    });
+    let distinct: std::collections::HashSet<_> = thread_ids.into_iter().collect();
+    assert!(
+        distinct.len() >= 2,
+        "4-thread pool must run tasks concurrently on at least 2 distinct threads"
+    );
+}

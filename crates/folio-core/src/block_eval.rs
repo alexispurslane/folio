@@ -587,3 +587,32 @@ where
     }
     Some(matched)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::GenHashBuilder;
+    use std::collections::HashSet;
+    use std::hash::{BuildHasher, Hasher};
+
+    #[test]
+    fn gen_hasher_mixes_sequential_u64_and_bytes_with_high_bit_dispersion() {
+        let builder = GenHashBuilder;
+        let mut hashes = HashSet::new();
+        let mut high_byte_tags = HashSet::new();
+        for g in 1u64..=64 {
+            let mut h = builder.build_hasher();
+            h.write_u64(g);
+            let out = h.finish();
+            assert!(hashes.insert(out), "duplicate hash for generation {g}");
+            high_byte_tags.insert((out >> 56) as u8);
+        }
+        // Full 64-bit avalanche spreads sequential keys across many distinct top-byte H2 tags.
+        assert!(high_byte_tags.len() >= 32);
+
+        let mut hb1 = builder.build_hasher();
+        hb1.write(b"alpha");
+        let mut hb2 = builder.build_hasher();
+        hb2.write(b"alphb");
+        assert_ne!(hb1.finish(), hb2.finish());
+    }
+}
