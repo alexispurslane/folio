@@ -6,7 +6,7 @@
 //! document map highlighting every match pill across the manuscript.
 
 use crate::doc_map::{
-    DocumentMapBacking, DocumentMapBlock, DocumentMapBlockKind, DocumentMapData,
+    DocumentMapBacking, DocumentMapBlock, DocumentMapBlockKind, DocumentMapCamera, DocumentMapData,
     UnifiedDocumentMap, UnifiedDocumentMapHandlers, UnifiedDocumentMapView,
     tokenize_words_for_block,
 };
@@ -14,7 +14,7 @@ use crate::kit;
 use crate::theme::ThemePalette;
 use folio_core::{BlockData, DocumentBuffer};
 use folio_spell::{DocSpellIssue, DocumentMinimap};
-use iced::widget::{Id, column, container, row, scrollable, space, text};
+use iced::widget::{column, container, row, space, text};
 use iced::{Alignment, Element, Font, Length};
 use std::collections::BTreeSet;
 use std::ops::Range;
@@ -329,7 +329,7 @@ impl<Message> DocumentMatchMinimap<Message> {
                     &view.data,
                 ))),
                 collapsed_headings: Arc::new(BTreeSet::new()),
-                viewport_blocks: None,
+                camera: DocumentMapCamera::default(),
                 show_highlights: true,
                 focused_match_idx: view.focused_match_idx,
                 colors: view.colors,
@@ -341,6 +341,7 @@ impl<Message> DocumentMatchMinimap<Message> {
                 on_select_block: Box::new(on_select_block),
                 on_move_blocks: None,
                 on_scroll_viewport: None,
+                on_scrub_fraction: None,
             },
         ))
     }
@@ -381,13 +382,12 @@ pub struct MatchReviewPanelSpec<'a, Message> {
     pub map_hint: &'a str,
     pub map_view: UnifiedDocumentMapView,
     pub map_handlers: UnifiedDocumentMapHandlers<Message>,
-    pub minimap_scroll_id: &'static str,
     pub palette: ThemePalette,
 }
 
 /// Renders the shared flat-hairline Match Review panel layout: top feature header,
 /// dedicated slim stepper + bulk toolbar, optional focused-match band above the map,
-/// and the framed scrollable `DocumentMatchMinimap`.
+/// and the framed scrollbar-less `UnifiedDocumentMap`.
 pub fn view_match_review_panel<'a, Message: Clone + 'a>(
     spec: MatchReviewPanelSpec<'a, Message>,
 ) -> Element<'a, Message> {
@@ -457,15 +457,9 @@ pub fn view_match_review_panel<'a, Message: Clone + 'a>(
         UnifiedDocumentMap::new(spec.map_view, spec.map_handlers).into();
 
     let map_zone = container(
-        column![
-            map_header,
-            scrollable(map_widget)
-                .id(Id::new(spec.minimap_scroll_id))
-                .height(Length::Fill)
-                .width(Length::Fill),
-        ]
-        .spacing(6)
-        .height(Length::Fill),
+        column![map_header, map_widget]
+            .spacing(6)
+            .height(Length::Fill),
     )
     .padding([10, 14])
     .width(Length::Fill)

@@ -141,6 +141,7 @@ impl FolioApp {
             | Message::ToggleDocumentMapSection(_)
             | Message::MoveDocumentMapBlocks { .. }
             | Message::ScrollActivePaneFromMap { .. }
+            | Message::ScrubActivePaneFromMap(_)
             | Message::ToggleRightPanel
             | Message::SelectRightDrawer(_)
             | Message::ToggleDrawer(_)
@@ -246,7 +247,10 @@ impl FolioApp {
 
     fn drain_index_hub_writebacks(&mut self) {
         const WRITEBACK_DRAIN_BUDGET: usize = 16;
-        let writebacks = self.services.index_hub.drain_writebacks(WRITEBACK_DRAIN_BUDGET);
+        let writebacks = self
+            .services
+            .index_hub
+            .drain_writebacks(WRITEBACK_DRAIN_BUDGET);
         for wb in writebacks {
             let doc_id = DocId(wb.doc_id);
             let Some(doc_handle) = self.documents.get(&doc_id).map(|open| open.doc.clone()) else {
@@ -797,7 +801,9 @@ impl FolioApp {
             self.document_citations.insert(path, cfg);
             self.persist_settings();
         }
-        self.services.citation_worker.set_doc_config(doc_id.0, next_cfg);
+        self.services
+            .citation_worker
+            .set_doc_config(doc_id.0, next_cfg);
         Task::none()
     }
 
@@ -873,7 +879,9 @@ impl FolioApp {
                 }
             }
         }
-        self.services.spell_worker.set_enabled(self.spellcheck_enabled);
+        self.services
+            .spell_worker
+            .set_enabled(self.spellcheck_enabled);
         self.refresh_active_doc_map();
         self.status_toast = if self.spellcheck_enabled {
             "Spellcheck enabled".into()
@@ -946,10 +954,10 @@ impl FolioApp {
             Message::MoveDocumentMapBlocks { range, target_gap } => {
                 self.move_document_map_blocks(range, target_gap)
             }
-            Message::ScrollActivePaneFromMap {
-                delta_y,
-                map_viewport_height,
-            } => self.scroll_active_pane_from_map(delta_y, map_viewport_height),
+            Message::ScrollActivePaneFromMap { delta_y } => {
+                self.scroll_active_pane_from_map(delta_y)
+            }
+            Message::ScrubActivePaneFromMap(fraction) => self.scrub_active_pane_from_map(fraction),
             Message::ToggleRightPanel => {
                 self.chrome.close_file_menu();
                 self.chrome.right_panel_open = !self.chrome.right_panel_open;

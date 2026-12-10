@@ -17,12 +17,13 @@ pub mod workspace;
 
 pub use app::{FolioApp, LeftDrawer, RightDrawer, run};
 pub use doc_map::{
-    DocumentMapBacking, DocumentMapBlock, DocumentMapBlockKind, DocumentMapData, DocumentMapHit,
-    DocumentMapItem, DocumentMapItemVisual, DocumentMapLayout, DocumentMapMatches, DocumentMapPill,
-    DocumentMapSource, UnifiedDocumentMap, UnifiedDocumentMapHandlers, UnifiedDocumentMapView,
-    VIRTUAL_WINDOW_BLOCK_THRESHOLD, WordPillLru, build_document_map, compute_document_map_layout,
-    compute_source_layout_window, focused_document_map_y, focused_source_map_y,
-    hit_test_document_map, viewport_bracket_y_range_for_source,
+    DocumentMapBacking, DocumentMapBlock, DocumentMapBlockKind, DocumentMapCamera, DocumentMapData,
+    DocumentMapFrame, DocumentMapHit, DocumentMapItem, DocumentMapItemVisual, DocumentMapLayout,
+    DocumentMapMatches, DocumentMapPill, DocumentMapSource, DocumentMapViewport,
+    SCRUB_RAIL_GUTTER_W, SCRUB_RAIL_HIT_W, UnifiedDocumentMap, UnifiedDocumentMapHandlers,
+    UnifiedDocumentMapView, VIRTUAL_WINDOW_BLOCK_THRESHOLD, WordPillLru, build_document_map,
+    compute_document_map_layout, compute_viewport_camera_frame, focused_document_map_y,
+    hit_test_document_map, scrub_rail_thumb_rect, scrub_rail_y_to_fraction,
 };
 pub use font_preview::{
     FontPreviewKey, FontPreviewViewport, RenderedFontPreview, render_font_preview_handle,

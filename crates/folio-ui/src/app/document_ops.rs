@@ -7,8 +7,7 @@ use super::{
     LeftDrawer, Message, OpenDocument, RightDrawer,
 };
 use crate::doc_map::{
-    DocumentMapMatches, DocumentMapSource, VIRTUAL_WINDOW_BLOCK_THRESHOLD,
-    viewport_bracket_y_range_for_source,
+    DocumentMapCamera, DocumentMapMatches, DocumentMapSource, VIRTUAL_WINDOW_BLOCK_THRESHOLD,
 };
 use crate::doc_widget::{DocumentSignal, DocumentWidget, LiveTabModel};
 use crate::render_list::{VisibleImageRect, compute_image_display_rect};
@@ -25,7 +24,7 @@ use folio_core::{
 use folio_typo::clamped_frame_typography;
 use iced::Task;
 use iced::clipboard;
-use iced::widget::{Id, image, operation, scrollable};
+use iced::widget::{Id, image, operation};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -426,9 +425,6 @@ impl FolioApp {
             DocumentSignal::ViewportChanged { .. } => {
                 self.ensure_visible_images_loaded();
                 self.recenter_convergence_for_viewport();
-                if self.chrome.outline_open {
-                    return self.scroll_doc_map_to_viewport(None);
-                }
                 Task::none()
             }
             DocumentSignal::ContextMenuRequested {
@@ -905,8 +901,22 @@ impl FolioApp {
             .unwrap_or_default()
     }
 
-    /// Computes the active pane's currently visible block index range for the document map's
-    /// live viewport reading bracket.
+    /// Returns the active pane's authoritative editor camera state for [`UnifiedDocumentMap`].
+    pub(super) fn active_doc_map_camera(&self) -> DocumentMapCamera {
+        let Some(tab_arc) = self.active_tab_model() else {
+            return DocumentMapCamera::default();
+        };
+        let Ok(tab) = tab_arc.lock() else {
+            return DocumentMapCamera::default();
+        };
+        DocumentMapCamera {
+            editor_scroll_y: tab.scroll_y,
+            editor_viewport_h: f64::from(tab.last_viewport_height.max(180.0)),
+        }
+    }
+
+    /// Computes the active pane's currently visible block index range for background worker
+    /// viewport prioritization and on-demand image loading.
     pub(super) fn active_viewport_blocks(&self) -> Option<std::ops::Range<usize>> {
         let tab_arc = self.active_tab_model()?;
         let tab = tab_arc.lock().ok()?;
@@ -977,16 +987,9 @@ impl FolioApp {
         focus_task
     }
 
-    /// Scrolls the active editor pane from a wheel event on the document map, then smoothly
-    /// scrolls the document map container so the highlighted viewport bracket stays in view.
-    pub(super) fn scroll_active_pane_from_map(
-        &mut self,
-        delta_y: f64,
-        map_viewport_height: f32,
-    ) -> Task<Message> {
-        if map_viewport_height.is_finite() && map_viewport_height >= 60.0 {
-            self.last_doc_map_viewport_height = Some(map_viewport_height);
-        }
+    /// Scrolls the active editor pane from a wheel event on the document map.
+    /// The document map derives its rendered rows and viewport highlight directly from `scroll_y`.
+    pub(super) fn scroll_active_pane_from_map(&mut self, delta_y: f64) -> Task<Message> {
         if let Some(tab_arc) = self.active_tab_model()
             && let Ok(mut tab) = tab_arc.lock()
         {
@@ -994,56 +997,40 @@ impl FolioApp {
             doc_handle.read(|doc| {
                 let vh = tab.last_viewport_height.max(180.0);
                 tab.apply_scroll_delta(doc, delta_y, vh);
+                let vis = tab.visible_block_range(doc);
+                if self.services.index_hub.active_doc_id() == tab.doc_id {
+                    self.services.index_hub.set_active_viewport(vis);
+                }
             });
         }
         self.ensure_visible_images_loaded();
         self.recenter_convergence_for_viewport();
-        self.scroll_doc_map_to_viewport(Some(map_viewport_height))
+        Task::none()
     }
 
-    /// Scrolls the active left Document Map scrollable so the viewport reading bracket remains
-    /// centered as the user scrolls through the manuscript.
-    pub(super) fn scroll_doc_map_to_viewport(
-        &self,
-        map_viewport_height: Option<f32>,
-    ) -> Task<Message> {
-        if !self.chrome.outline_open {
-            return Task::none();
+    /// Scrubs the active editor pane to a global progress fraction in `[0.0, 1.0]` from the
+    /// document map's slim right-edge global scrub rail.
+    pub(super) fn scrub_active_pane_from_map(&mut self, fraction: f64) -> Task<Message> {
+        let t = fraction.clamp(0.0, 1.0);
+        if let Some(tab_arc) = self.active_tab_model()
+            && let Ok(mut tab) = tab_arc.lock()
+        {
+            let doc_handle = tab.doc.clone();
+            doc_handle.read(|doc| {
+                let vh = tab.last_viewport_height.max(180.0);
+                let max_scroll = (doc.total_height() - f64::from(vh) + 200.0).max(0.0);
+                let target_y = t * max_scroll;
+                let dy = target_y - tab.scroll_y;
+                tab.apply_scroll_delta(doc, dy, vh);
+                let vis = tab.visible_block_range(doc);
+                if self.services.index_hub.active_doc_id() == tab.doc_id {
+                    self.services.index_hub.set_active_viewport(vis);
+                }
+            });
         }
-        let Some(vp_blocks) = self.active_viewport_blocks() else {
-            return Task::none();
-        };
-        let collapsed = self.active_collapsed_headings();
-        let Some((min_y, max_y, total_height)) = viewport_bracket_y_range_for_source(
-            &self.doc_map_source,
-            &collapsed,
-            &vp_blocks,
-            296.0,
-        ) else {
-            return Task::none();
-        };
-        let default_h = match self.chrome.left_drawer_tab {
-            LeftDrawer::Outline => 560.0,
-            LeftDrawer::Search | LeftDrawer::Spelling => 360.0,
-        };
-        let vis_h = map_viewport_height
-            .or(self.last_doc_map_viewport_height)
-            .unwrap_or(default_h)
-            .max(120.0);
-        let max_map_scroll = (total_height - vis_h).max(0.0);
-        let target_map_y = ((min_y + max_y) * 0.5 - vis_h * 0.5).clamp(0.0, max_map_scroll);
-        let scroll_id = match self.chrome.left_drawer_tab {
-            LeftDrawer::Outline => "outline-map-scroll",
-            LeftDrawer::Search => "search-minimap-scroll",
-            LeftDrawer::Spelling => "spelling-minimap-scroll",
-        };
-        operation::scroll_to(
-            Id::new(scroll_id),
-            scrollable::AbsoluteOffset {
-                x: Some(0.0),
-                y: Some(target_map_y),
-            },
-        )
+        self.ensure_visible_images_loaded();
+        self.recenter_convergence_for_viewport();
+        Task::none()
     }
 
     pub(super) fn split_pane_sharing_active_doc(&mut self, pane_id: PaneId, axis: SplitAxis) {
@@ -1184,7 +1171,9 @@ impl FolioApp {
         let doc_citations = self.active_document_citation_records();
         let cite_out = self.services.citation_cache.doc_output(doc_id.0);
         let output = match fmt.ext {
-            "md" => doc.doc.read(|buf| export_markdown(buf, &cite_out.formatted)),
+            "md" => doc
+                .doc
+                .read(|buf| export_markdown(buf, &cite_out.formatted)),
             "bib" => export_bibtex(&doc_citations),
             "json" => export_csl_json(&doc_citations),
             "yaml" => export_hayagriva_yaml(&doc_citations),
@@ -1251,9 +1240,13 @@ impl FolioApp {
         let pane_w = self
             .active_tab_model()
             .and_then(|t| {
-                t.try_lock()
-                    .ok()
-                    .map(|m| if m.last_viewport_width > 240.0 { m.last_viewport_width } else { 1280.0 })
+                t.try_lock().ok().map(|m| {
+                    if m.last_viewport_width > 240.0 {
+                        m.last_viewport_width
+                    } else {
+                        1280.0
+                    }
+                })
             })
             .unwrap_or(1280.0);
         self.services

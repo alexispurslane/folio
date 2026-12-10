@@ -4,7 +4,6 @@
 //! cancellable async `Replace All`, and per-document ignored-match management.
 
 use super::{ActiveChromeOverlay, FileMenuSubmenu, FolioApp, LeftDrawer, Message};
-use crate::doc_map::focused_source_map_y;
 use crate::render_list::SearchHighlightOverlay;
 use crate::search_worker::{
     BlockMatchRun, ReplaceAllItem, ReplaceAllRequest, SYNC_SEARCH_BLOCK_THRESHOLD, SearchRequest,
@@ -15,7 +14,6 @@ use folio_core::{
     SearchMatchSpan, SearchQuery, apply_precomputed_replacements, replace_search_match,
 };
 use iced::Task;
-use iced::widget::{Id, operation};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -392,7 +390,8 @@ impl FolioApp {
             let expanded_replacement = if let Some(repl) = cached_repl {
                 repl
             } else {
-                let pattern = CompiledSearchPattern::compile(&self.search.search_query()).ok()??;
+                let pattern =
+                    CompiledSearchPattern::compile(&self.search.search_query()).ok()??;
                 pattern
                     .compute_block_replacements(
                         block,
@@ -551,16 +550,6 @@ impl FolioApp {
                 tab.session.clear_selection();
                 tab.scroll_caret_into_view(doc);
             });
-        }
-        let collapsed = self.active_collapsed_headings();
-        if let Some(pill_y) = focused_source_map_y(&self.doc_map_source, &collapsed, idx, 296.0) {
-            return operation::scroll_to(
-                Id::new("search-minimap-scroll"),
-                operation::AbsoluteOffset {
-                    x: None,
-                    y: Some((pill_y - 90.0).max(0.0)),
-                },
-            );
         }
         Task::none()
     }

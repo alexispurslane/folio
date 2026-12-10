@@ -9,9 +9,9 @@ mod virtual_map;
 mod widget;
 
 pub use virtual_map::{
-    DocumentMapBacking, DocumentMapMatches, DocumentMapSource, VIRTUAL_WINDOW_BLOCK_THRESHOLD,
-    WordPillLru, compute_source_layout_window, focused_source_map_y,
-    viewport_bracket_y_range_for_source,
+    DocumentMapBacking, DocumentMapCamera, DocumentMapFrame, DocumentMapMatches, DocumentMapSource,
+    DocumentMapViewport, SCRUB_RAIL_GUTTER_W, SCRUB_RAIL_HIT_W, VIRTUAL_WINDOW_BLOCK_THRESHOLD,
+    WordPillLru, compute_viewport_camera_frame, scrub_rail_thumb_rect, scrub_rail_y_to_fraction,
 };
 pub use widget::{UnifiedDocumentMap, UnifiedDocumentMapHandlers, UnifiedDocumentMapView};
 
@@ -26,7 +26,18 @@ const CHEVRON_W: f32 = 13.0;
 const PILL_H: f32 = 3.5;
 const PILL_LINE_STEP: f32 = 6.5;
 const PILL_WORD_GAP: f32 = 2.5;
-const BLOCK_GAP: f32 = 5.5;
+pub(super) const BLOCK_GAP: f32 = 5.5;
+pub(super) const HEADING_GAP: f32 = 3.5;
+
+pub(super) fn heading_top_margin(level: u8, has_prev_item: bool) -> f32 {
+    if !has_prev_item {
+        0.0
+    } else if level <= 2 {
+        5.0
+    } else {
+        3.0
+    }
+}
 
 /// Typed miniature visual representation of one block inside the unified document map.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -427,10 +438,7 @@ pub(super) struct HeadingItemSpec<'a> {
 }
 
 pub(super) fn build_heading_item(spec: HeadingItemSpec<'_>) -> (DocumentMapItem, f32) {
-    let mut y = spec.y;
-    if spec.has_prev_item {
-        y += if spec.level <= 2 { 5.0 } else { 3.0 };
-    }
+    let y = spec.y + heading_top_margin(spec.level, spec.has_prev_item);
     let has_children = spec.end_idx > spec.block_idx + 1;
     let is_collapsed = has_children && spec.is_collapsed;
     let (collapsed_match_count, collapsed_first_match, collapsed_match_range) = if is_collapsed {
@@ -476,7 +484,7 @@ pub(super) fn build_heading_item(spec: HeadingItemSpec<'_>) -> (DocumentMapItem,
             collapsed_match_range,
         },
     };
-    (item, y_bot + 3.5)
+    (item, y_bot + HEADING_GAP)
 }
 
 pub(super) struct BodyItemSpec<'a> {

@@ -3,13 +3,14 @@ use folio_spell::{PersonalDictionary, SpellDictionary};
 use folio_typo::FontLibrary;
 use folio_ui::BlockMatchRun;
 use folio_ui::FolioApp;
-use folio_ui::app::{FolioBootConfig, Message};
+use folio_ui::app::{FolioBootConfig, LeftDrawer, Message};
 use folio_ui::doc_map::{
-    DocumentMapHit, DocumentMapItemVisual, DocumentMapMatches, DocumentMapSource, WordPillLru,
-    build_document_map, compute_document_map_drop_target, compute_document_map_layout,
-    compute_source_layout_window, ellipsize_heading_for_width, focused_document_map_y,
-    focused_source_map_y, hit_test_document_map, hit_test_document_map_drag_source,
-    viewport_bracket_y_range, viewport_bracket_y_range_for_source,
+    DocumentMapCamera, DocumentMapHit, DocumentMapItemVisual, DocumentMapMatches,
+    DocumentMapSource, DocumentMapViewport, WordPillLru, build_document_map,
+    compute_document_map_drop_target, compute_document_map_layout, compute_viewport_camera_frame,
+    ellipsize_heading_for_width, focused_document_map_y, hit_test_document_map,
+    hit_test_document_map_drag_source, scrub_rail_thumb_rect, scrub_rail_y_to_fraction,
+    viewport_bracket_y_range,
 };
 use folio_ui::match_review::MatchAnchor;
 use std::collections::{BTreeSet, HashMap};
@@ -377,10 +378,7 @@ fn document_map_centers_clicked_block_reorders_sections_and_scrolls_viewport_fro
     );
 
     // 2. Scroll wheel on the document map moves the active pane's viewport scroll_y.
-    let _ = app.update(Message::ScrollActivePaneFromMap {
-        delta_y: 162.0,
-        map_viewport_height: 400.0,
-    });
+    let _ = app.update(Message::ScrollActivePaneFromMap { delta_y: 162.0 });
     let scroll_after_wheel = app
         .tab_models
         .values()
@@ -492,60 +490,157 @@ fn virtualized_document_map_handles_fifty_thousand_blocks_with_bounded_lru_and_l
 
     let mut lru = WordPillLru::new();
     let collapsed = BTreeSet::new();
-    let top_win = compute_source_layout_window(&source, &collapsed, 296.0, 0.0..600.0, &mut lru);
-    let mid_y = top_win.total_height * 0.5;
-    let mid_win =
-        compute_source_layout_window(&source, &collapsed, 296.0, mid_y..(mid_y + 600.0), &mut lru);
-    let bot_y = (top_win.total_height - 600.0).max(0.0);
-    let bot_win = compute_source_layout_window(
+    let ed_vp_h = 700.0_f64;
+    let max_scroll = (doc.total_height() - ed_vp_h + 200.0).max(0.0);
+    let top_frame = compute_viewport_camera_frame(
         &source,
         &collapsed,
-        296.0,
-        bot_y..top_win.total_height,
+        DocumentMapViewport {
+            width: 296.0,
+            height: 600.0,
+            camera: DocumentMapCamera {
+                editor_scroll_y: 0.0,
+                editor_viewport_h: ed_vp_h,
+            },
+        },
+        &mut lru,
+    );
+    let mid_frame = compute_viewport_camera_frame(
+        &source,
+        &collapsed,
+        DocumentMapViewport {
+            width: 296.0,
+            height: 600.0,
+            camera: DocumentMapCamera {
+                editor_scroll_y: max_scroll * 0.5,
+                editor_viewport_h: ed_vp_h,
+            },
+        },
+        &mut lru,
+    );
+    let bot_frame = compute_viewport_camera_frame(
+        &source,
+        &collapsed,
+        DocumentMapViewport {
+            width: 296.0,
+            height: 600.0,
+            camera: DocumentMapCamera {
+                editor_scroll_y: max_scroll,
+                editor_viewport_h: ed_vp_h,
+            },
+        },
         &mut lru,
     );
     let elapsed_ms = t0.elapsed().as_millis();
 
     assert!(
         elapsed_ms < 250,
-        "O(log B) virtualized Document Map open + 3 windows took {elapsed_ms} ms"
+        "O(log B) virtualized Document Map open + 3 frames took {elapsed_ms} ms"
     );
-    assert!(top_win.items.len() <= 256 && !top_win.items.is_empty());
-    assert!(mid_win.items.len() <= 256 && !mid_win.items.is_empty());
-    assert!(bot_win.items.len() <= 256 && !bot_win.items.is_empty());
+    for frame in [&top_frame, &mid_frame, &bot_frame] {
+        assert!(frame.layout.items.len() <= 256 && !frame.layout.items.is_empty());
+        assert!(frame.scrollable);
+        let (b_top, b_bot) = frame.viewport_bracket.expect("viewport bracket");
+        assert!(b_bot > b_top);
+        assert!(b_top >= 0.0 && b_bot <= 600.0);
+        for pair in frame.layout.items.windows(2) {
+            assert!(
+                pair[1].y_top >= pair[0].y_bot,
+                "virtual frame items must never overlap"
+            );
+            assert!(pair[1].block_idx > pair[0].block_idx);
+        }
+    }
     assert!(
         lru.len() <= 256,
         "WordPillLru must stay bounded <= 256 entries, got {}",
         lru.len()
     );
-    for win in [&top_win, &mid_win, &bot_win] {
-        for pair in win.items.windows(2) {
-            assert!(
-                pair[1].y_top >= pair[0].y_bot,
-                "virtual window items must never overlap"
-            );
+    assert_eq!(top_frame.layout.items[0].block_idx, 0);
+    assert!((top_frame.layout.items[0].y_top - 10.0).abs() < 0.5);
+    assert!(
+        mid_frame.layout.items[0].block_idx > 10_000
+            && mid_frame.layout.items[0].block_idx < 40_000
+    );
+    assert_eq!(
+        bot_frame.layout.items.last().expect("bot last").block_idx,
+        49_999,
+        "scrolling to bottom of virtual map must pin the final block"
+    );
+    assert!(
+        (bot_frame.layout.items.last().expect("bot last").y_bot - 590.0).abs() < 0.5,
+        "final block must pin cleanly to viewport_height - PAD_Y"
+    );
+}
+
+#[test]
+fn collapsed_headings_skip_subtrees_in_both_upward_and_downward_camera_walks() {
+    let mut blocks = Vec::with_capacity(2_000);
+    for i in 0..2_000 {
+        if i % 250 == 0 {
+            blocks.push(BlockData::heading(1, format!("Chapter {}", i / 250 + 1)));
+        } else {
+            blocks.push(BlockData::text(format!(
+                "Paragraph {i} examining embodied perception and phenomenology."
+            )));
         }
     }
-    assert!(top_win.items[0].block_idx == 0);
-    assert!(mid_win.items[0].block_idx > 10_000 && mid_win.items[0].block_idx < 40_000);
-    assert!(
-        bot_win.items.last().expect("bot last").block_idx >= 49_950,
-        "scrolling to bottom of virtual map must reach the final chapter, got block {}",
-        bot_win.items.last().expect("bot last").block_idx
-    );
+    let doc = DocumentBuffer::from_blocks(blocks);
+    let spans: Vec<folio_core::SearchMatchSpan> = (0..2_000u32)
+        .step_by(100)
+        .map(|b| folio_core::SearchMatchSpan {
+            block_idx: b,
+            start: 0,
+            end: 5,
+        })
+        .collect();
+    let runs: Vec<BlockMatchRun> = spans
+        .iter()
+        .enumerate()
+        .map(|(i, s)| BlockMatchRun {
+            block_idx: s.block_idx,
+            first_match: i as u32,
+            count: 1,
+        })
+        .collect();
+    let source = DocumentMapSource {
+        snapshot: doc.snapshot(),
+        matches: Arc::new(DocumentMapMatches::from_search(
+            Arc::new(spans),
+            Arc::new(runs),
+            1,
+        )),
+        image_aspects: Arc::new(HashMap::new()),
+        doc_id: 2,
+        doc_version: doc.version(),
+    };
+    let mut lru = WordPillLru::new();
+    let ed_vp_h = 700.0_f64;
 
     // Collapsing Chapter 1 (block 0..250) hides its 249 children and reports its 2 hidden matches.
     let mut col = BTreeSet::new();
     col.insert(doc.block(0).id);
-    let col_win = compute_source_layout_window(&source, &col, 296.0, 0.0..600.0, &mut lru);
-    assert_eq!(col_win.items[0].block_idx, 0);
-    assert_eq!(col_win.items[0].covered_block_end, 250);
-    assert_eq!(col_win.items[1].block_idx, 250);
+    let col_frame = compute_viewport_camera_frame(
+        &source,
+        &col,
+        DocumentMapViewport {
+            width: 296.0,
+            height: 600.0,
+            camera: DocumentMapCamera {
+                editor_scroll_y: 0.0,
+                editor_viewport_h: ed_vp_h,
+            },
+        },
+        &mut lru,
+    );
+    assert_eq!(col_frame.layout.items[0].block_idx, 0);
+    assert_eq!(col_frame.layout.items[0].covered_block_end, 250);
+    assert_eq!(col_frame.layout.items[1].block_idx, 250);
     if let DocumentMapItemVisual::Heading {
         collapsed: true,
         collapsed_match_count,
         ..
-    } = col_win.items[0].visual
+    } = col_frame.layout.items[0].visual
     {
         // Matches inside 1..250 are at blocks 100 and 200 -> 2 hidden matches.
         assert_eq!(collapsed_match_count, 2);
@@ -553,12 +648,927 @@ fn virtualized_document_map_handles_fifty_thousand_blocks_with_bounded_lru_and_l
         panic!("expected collapsed Chapter 1 heading");
     }
 
-    // O(log B) focused match Y and viewport bracket queries are strictly monotonic.
-    let y_early = focused_source_map_y(&source, &collapsed, 5, 296.0).expect("early match y");
-    let y_late = focused_source_map_y(&source, &collapsed, 450, 296.0).expect("late match y");
-    assert!(y_late > y_early);
-    let (vp_min, vp_max, total_h) =
-        viewport_bracket_y_range_for_source(&source, &collapsed, &(25_000..25_020), 296.0)
-            .expect("viewport bracket");
-    assert!(vp_min > 0.0 && vp_max > vp_min && vp_max <= total_h);
+    // Walking upward from immediately after a collapsed section skips all 249 hidden children
+    // and lands cleanly on Chapter 1's collapsed heading row.
+    let ch2_y = doc.block_y_offset(250) + 48.0;
+    let after_col_frame = compute_viewport_camera_frame(
+        &source,
+        &col,
+        DocumentMapViewport {
+            width: 296.0,
+            height: 600.0,
+            camera: DocumentMapCamera {
+                editor_scroll_y: ch2_y,
+                editor_viewport_h: ed_vp_h,
+            },
+        },
+        &mut lru,
+    );
+    assert!(
+        after_col_frame
+            .layout
+            .items
+            .iter()
+            .all(|it| !(1..250).contains(&it.block_idx)),
+        "upward camera walk must never materialize hidden children of a collapsed heading"
+    );
+    assert!(
+        after_col_frame
+            .layout
+            .items
+            .iter()
+            .any(|it| it.block_idx == 0 && it.covered_block_end == 250),
+        "upward walk from Chapter 2 must include collapsed Chapter 1 heading above it"
+    );
+
+    // Scrolling the editor viewport directly into hidden blocks 1..250 anchors smoothly on block 0.
+    let inside_col_y = doc.block_y_offset(120) + 48.0;
+    let inside_col_frame = compute_viewport_camera_frame(
+        &source,
+        &col,
+        DocumentMapViewport {
+            width: 296.0,
+            height: 600.0,
+            camera: DocumentMapCamera {
+                editor_scroll_y: inside_col_y,
+                editor_viewport_h: ed_vp_h,
+            },
+        },
+        &mut lru,
+    );
+    assert_eq!(inside_col_frame.layout.items[0].block_idx, 0);
+    assert!(inside_col_frame.viewport_bracket.is_some());
+}
+
+#[test]
+fn large_manuscript_scrolling_down_never_wraps_viewport_bracket_backward_or_desyncs_rows() {
+    // Reproduces the 14M-word (~50M editor px) regime where the old 2M px virtual canvas
+    // compressed scale to ~0.04 while rows used ~0.27 and wrapped backward once then drifted forever.
+    let mut blocks = Vec::with_capacity(200_000);
+    for i in 0..200_000 {
+        if i % 20 == 0 {
+            blocks.push(BlockData::heading(1, format!("Chapter {}", i / 20 + 1)));
+        } else {
+            blocks.push(BlockData::text(format!(
+                "Paragraph {i} examining perceptual continuity and embodied phenomenology across a long multi-sentence manuscript paragraph with enough words to wrap onto several miniature rows."
+            )));
+        }
+    }
+    let mut doc = DocumentBuffer::from_blocks(blocks);
+    for i in 0..doc.block_count() {
+        let g = doc.block(i).generation;
+        doc.apply_measured_height(i, g, 250.0);
+    }
+    let source = DocumentMapSource {
+        snapshot: doc.snapshot(),
+        matches: Arc::new(DocumentMapMatches::default()),
+        image_aspects: Arc::new(HashMap::new()),
+        doc_id: 42,
+        doc_version: doc.version(),
+    };
+    let collapsed = BTreeSet::new();
+    let mut lru = WordPillLru::new();
+    let map_h = 600.0_f32;
+    let vp_h = 700.0_f64;
+    let max_scroll = (doc.total_height() - vp_h + 200.0).max(0.0);
+
+    // 1. Fine monotonic sweep across the first 60 steps (where the old bug triggered at step 22).
+    let mut prev_bracket_top = 0.0_f32;
+    for step in 0..60 {
+        let scroll_y = f64::from(step) * 350.0;
+        let doc_top = (scroll_y - 48.0).max(0.0);
+        let vis_blocks = doc.visible_blocks(doc_top, vp_h);
+        let frame = compute_viewport_camera_frame(
+            &source,
+            &collapsed,
+            DocumentMapViewport {
+                width: 296.0,
+                height: map_h,
+                camera: DocumentMapCamera {
+                    editor_scroll_y: scroll_y,
+                    editor_viewport_h: vp_h,
+                },
+            },
+            &mut lru,
+        );
+        let (b_top, b_bot) = frame.viewport_bracket.expect("bracket");
+        let from_items = viewport_bracket_y_range(&frame.layout, &vis_blocks);
+        assert!(
+            from_items.is_some(),
+            "step {step} (scroll_y={scroll_y}, vis_blocks={vis_blocks:?}): laid-out rows {:?}..={:?} lost visible blocks",
+            frame.layout.items.first().map(|i| i.block_idx),
+            frame.layout.items.last().map(|i| i.block_idx)
+        );
+        let (item_min, item_max) = from_items.unwrap();
+        assert!(
+            b_top >= 8.0 && b_bot <= map_h - 8.0,
+            "step {step}: bracket [{b_top:.1}, {b_bot:.1}] left visible panel [10, 590]"
+        );
+        assert!(
+            b_bot >= item_min - 2.0 && b_top <= item_max + 2.0,
+            "step {step}: bracket [{b_top:.1}, {b_bot:.1}] diverged from visible rows [{item_min:.1}, {item_max:.1}]"
+        );
+        assert!(
+            b_top + 2.0 >= prev_bracket_top,
+            "step {step}: viewport highlight jumped backward from {prev_bracket_top:.1} to {b_top:.1}"
+        );
+        prev_bracket_top = b_top;
+    }
+
+    // 2. Even early in a 10,000-chapter manuscript (Chapter 10, block 180), the reading-zone
+    // camera shows preceding context chapters above AND upcoming chapters below the highlight.
+    let ch10_scroll = doc.block_y_offset(180) + 48.0;
+    let ch10_frame = compute_viewport_camera_frame(
+        &source,
+        &collapsed,
+        DocumentMapViewport {
+            width: 296.0,
+            height: map_h,
+            camera: DocumentMapCamera {
+                editor_scroll_y: ch10_scroll,
+                editor_viewport_h: vp_h,
+            },
+        },
+        &mut lru,
+    );
+    let (ch10_top, ch10_bot) = ch10_frame.viewport_bracket.expect("ch10 bracket");
+    assert!(
+        ch10_top > 120.0 && ch10_bot < 420.0,
+        "Chapter 10 should sit inside the reading zone with room above and below, got [{ch10_top:.1}, {ch10_bot:.1}]"
+    );
+    assert!(
+        ch10_frame.layout.items.first().expect("first").block_idx < 175,
+        "Chapter 10 frame must show preceding blocks above the viewport highlight"
+    );
+    assert!(
+        ch10_frame.layout.items.last().expect("last").block_idx > 185,
+        "Chapter 10 frame must show upcoming blocks below the viewport highlight"
+    );
+
+    // 3. C0 continuity check: 4 px editor scroll increments across multiple block boundaries
+    // never jump the bracket or any laid-out block coordinate discontinuously.
+    let mut prev_top: Option<f32> = None;
+    for px in (0..1200).step_by(4) {
+        let frame = compute_viewport_camera_frame(
+            &source,
+            &collapsed,
+            DocumentMapViewport {
+                width: 296.0,
+                height: map_h,
+                camera: DocumentMapCamera {
+                    editor_scroll_y: ch10_scroll + f64::from(px),
+                    editor_viewport_h: vp_h,
+                },
+            },
+            &mut lru,
+        );
+        let (b_top, _) = frame.viewport_bracket.expect("bracket");
+        if let Some(pt) = prev_top {
+            assert!(
+                (b_top - pt).abs() < 3.0,
+                "discontinuity at +{px} px: bracket jumped from {pt:.2} to {b_top:.2}"
+            );
+        }
+        prev_top = Some(b_top);
+    }
+
+    // 4. Full-manuscript checkpoints (0%, 25%, 50%, 75%, 100%) stay synchronized and strictly pinned.
+    for frac in [0.0_f64, 0.25, 0.5, 0.75, 1.0] {
+        let scroll_y = frac * max_scroll;
+        let doc_top = (scroll_y - 48.0).max(0.0);
+        let vis_blocks = doc.visible_blocks(doc_top, vp_h);
+        let frame = compute_viewport_camera_frame(
+            &source,
+            &collapsed,
+            DocumentMapViewport {
+                width: 296.0,
+                height: map_h,
+                camera: DocumentMapCamera {
+                    editor_scroll_y: scroll_y,
+                    editor_viewport_h: vp_h,
+                },
+            },
+            &mut lru,
+        );
+        assert!(
+            viewport_bracket_y_range(&frame.layout, &vis_blocks).is_some(),
+            "checkpoint {frac}: visible blocks {vis_blocks:?} missing from frame"
+        );
+        assert!((f64::from(frame.scroll_fraction) - frac).abs() < 1e-4);
+    }
+}
+
+#[test]
+fn short_document_pins_block_zero_while_highlight_glides_across_rows() {
+    let mut doc = sample_rich_document();
+    for i in 0..doc.block_count() {
+        let g = doc.block(i).generation;
+        doc.apply_measured_height(i, g, 140.0);
+    }
+    let source = DocumentMapSource {
+        snapshot: doc.snapshot(),
+        matches: Arc::new(DocumentMapMatches::default()),
+        image_aspects: Arc::new(HashMap::new()),
+        doc_id: 7,
+        doc_version: doc.version(),
+    };
+    let collapsed = BTreeSet::new();
+    let mut lru = WordPillLru::new();
+    let vp_h = 500.0_f64;
+    let max_scroll = (doc.total_height() - vp_h + 200.0).max(0.0);
+    assert!(max_scroll > 500.0);
+
+    // Tall panel (700 px) easily fits all 16 rich blocks (~320 px natural map height).
+    let mut prev_top = 0.0_f32;
+    for frac in [0.0_f64, 0.25, 0.5, 0.75, 1.0] {
+        let frame = compute_viewport_camera_frame(
+            &source,
+            &collapsed,
+            DocumentMapViewport {
+                width: 296.0,
+                height: 700.0,
+                camera: DocumentMapCamera {
+                    editor_scroll_y: frac * max_scroll,
+                    editor_viewport_h: vp_h,
+                },
+            },
+            &mut lru,
+        );
+        assert_eq!(frame.layout.items.len(), doc.block_count());
+        assert!(
+            (frame.layout.items[0].y_top - 10.0).abs() < 0.1,
+            "short doc must stay pinned at PAD_Y=10.0 at frac={frac}, got {}",
+            frame.layout.items[0].y_top
+        );
+        let (b_top, b_bot) = frame.viewport_bracket.expect("bracket");
+        assert!(b_bot > b_top);
+        assert!(
+            b_top >= prev_top - 0.1,
+            "highlight must glide monotonically down short doc: {prev_top} -> {b_top}"
+        );
+        prev_top = b_top;
+    }
+    assert!(
+        prev_top > 50.0,
+        "highlight must travel downward as a short doc scrolls, ended at {prev_top}"
+    );
+}
+
+#[test]
+fn empty_document_and_scrub_rail_geometry_handle_boundaries_cleanly() {
+    let empty_doc = DocumentBuffer::from_blocks(Vec::new());
+    let empty_src = DocumentMapSource {
+        snapshot: empty_doc.snapshot(),
+        matches: Arc::new(DocumentMapMatches::default()),
+        image_aspects: Arc::new(HashMap::new()),
+        doc_id: 99,
+        doc_version: 0,
+    };
+    let mut lru = WordPillLru::new();
+    let frame = compute_viewport_camera_frame(
+        &empty_src,
+        &BTreeSet::new(),
+        DocumentMapViewport {
+            width: 280.0,
+            height: 500.0,
+            camera: DocumentMapCamera::default(),
+        },
+        &mut lru,
+    );
+    // DocumentBuffer always preserves at least 1 empty paragraph block; it is unscrollable and pinned.
+    assert_eq!(frame.layout.items.len(), 1);
+    assert!(frame.viewport_bracket.is_some());
+    assert!(!frame.scrollable);
+
+    // Scrub rail thumb rect & inverse mapping across min-clamped, proportional, and max-clamped thumbs.
+    assert!((scrub_rail_thumb_rect(600.0, 0.0, 0.02).1 - 24.0).abs() < 0.01);
+    assert!((scrub_rail_thumb_rect(600.0, 0.5, 0.25).1 - 145.0).abs() < 0.01);
+    assert!((scrub_rail_thumb_rect(600.0, 1.0, 0.90).1 - 290.0).abs() < 0.01);
+    for frac in [0.0_f32, 0.25, 0.5, 0.75, 1.0] {
+        let (thumb_top, thumb_h) = scrub_rail_thumb_rect(600.0, frac, 0.02);
+        assert!((24.0..=290.0).contains(&thumb_h));
+        assert!(thumb_top >= 10.0 && thumb_top + thumb_h <= 590.5);
+        let round_trip = scrub_rail_y_to_fraction(600.0, thumb_h, thumb_top);
+        assert!(
+            (round_trip - f64::from(frac)).abs() < 1e-4,
+            "scrub rail inverse mismatch for {frac}: got {round_trip}"
+        );
+    }
+    assert_eq!(scrub_rail_y_to_fraction(600.0, 24.0, -50.0), 0.0);
+    assert_eq!(scrub_rail_y_to_fraction(600.0, 24.0, 999.0), 1.0);
+}
+
+#[test]
+fn collapsed_index_handles_nested_leaf_middle_and_final_sections_with_exact_interpolation() {
+    // Layout:
+    // 0: H1 "Part A" (collapsed -> hides 1..5, including nested H2 at 2)
+    // 1: P
+    // 2: H2 "Nested" (also in collapsed set, must be ignored because 2 < covered_until=5)
+    // 3: P
+    // 4: P
+    // 5: H1 "Leaf Heading" (in collapsed set, but end_idx == 6 == h_idx + 1 -> no hidden span)
+    // 6: H1 "Part B" (collapsed -> hides 7..10)
+    // 7..10: 3 paragraphs
+    // 10: H1 "Part C" (uncollapsed -> visible boundary right after Part B)
+    // 11: P
+    // 12: H1 "Part D Final" (collapsed -> hides 13..15 reaching block_count())
+    // 13..15: 2 paragraphs
+    let mut doc = DocumentBuffer::from_blocks(vec![
+        BlockData::heading(1, "Part A"),
+        BlockData::text("Alpha one."),
+        BlockData::heading(2, "Nested"),
+        BlockData::text("Alpha two."),
+        BlockData::text("Alpha three."),
+        BlockData::heading(1, "Leaf Heading"),
+        BlockData::heading(1, "Part B"),
+        BlockData::text("Beta one."),
+        BlockData::text("Beta two."),
+        BlockData::text("Beta three."),
+        BlockData::heading(1, "Part C"),
+        BlockData::text("Gamma one."),
+        BlockData::heading(1, "Part D Final"),
+        BlockData::text("Delta one."),
+        BlockData::text("Delta two."),
+    ]);
+    for i in 0..doc.block_count() {
+        let g = doc.block(i).generation;
+        doc.apply_measured_height(i, g, 100.0);
+    }
+    let source = DocumentMapSource {
+        snapshot: doc.snapshot(),
+        matches: Arc::new(DocumentMapMatches::default()),
+        image_aspects: Arc::new(HashMap::new()),
+        doc_id: 11,
+        doc_version: doc.version(),
+    };
+    let mut collapsed = BTreeSet::new();
+    collapsed.insert(doc.block(0).id); // Part A (0..5, ed_y 0..500)
+    collapsed.insert(doc.block(2).id); // Nested H2 inside Part A
+    collapsed.insert(doc.block(5).id); // Leaf H1 (5..6, no children)
+    collapsed.insert(doc.block(6).id); // Part B (6..10, ed_y 600..1000)
+    collapsed.insert(doc.block(12).id); // Part D Final (12..15, ed_y 1200..1500)
+
+    let mut lru = WordPillLru::new();
+    let vp = |scroll_y: f64, ed_vh: f64| DocumentMapViewport {
+        width: 296.0,
+        height: 600.0,
+        camera: DocumentMapCamera {
+            editor_scroll_y: scroll_y,
+            editor_viewport_h: ed_vh,
+        },
+    };
+
+    // 1. Midpoint inside Part A (doc_top = 250.0 out of 0..500 -> top_frac = 0.5).
+    let f_a = compute_viewport_camera_frame(&source, &collapsed, vp(250.0 + 48.0, 200.0), &mut lru);
+    let visible_ids: Vec<usize> = f_a.layout.items.iter().map(|i| i.block_idx).collect();
+    assert_eq!(visible_ids, vec![0, 5, 6, 10, 11, 12]);
+    let (a_top, _) = f_a.viewport_bracket.expect("bracket A");
+    let expected_a =
+        f_a.layout.items[0].y_top + 0.5 * (f_a.layout.items[1].y_top - f_a.layout.items[0].y_top);
+    assert!(
+        (a_top - expected_a).abs() < 0.05,
+        "Part A midpoint bracket must interpolate across 0..500 (not total_height): got {a_top}, expected {expected_a}"
+    );
+
+    // 2. Midpoint inside Part B (doc_top = 800.0 out of 600..1000 -> top_frac = 0.5)
+    // and doc_bot = 1050.0 (inside uncollapsed Part C at block 10, ed_y 1000..1100 -> bot_frac = 0.5).
+    let f_b = compute_viewport_camera_frame(&source, &collapsed, vp(800.0 + 48.0, 250.0), &mut lru);
+    let (b_top, b_bot) = f_b.viewport_bracket.expect("bracket B");
+    let row_b = &f_b.layout.items[2]; // block 6 (Part B)
+    let row_c = &f_b.layout.items[3]; // block 10 (Part C)
+    let row_11 = &f_b.layout.items[4]; // block 11
+    let exp_b_top = row_b.y_top + 0.5 * (row_c.y_top - row_b.y_top);
+    let exp_b_bot = row_c.y_top + 0.5 * (row_11.y_top - row_c.y_top);
+    assert!(
+        (b_top - exp_b_top).abs() < 0.05 && (b_bot - exp_b_bot).abs() < 0.05,
+        "Part B->C bracket must match exact collapsed + uncollapsed interpolation: got ({b_top}, {b_bot}), expected ({exp_b_top}, {exp_b_bot})"
+    );
+
+    // 3. Midpoint inside final collapsed Part D (doc_top = 1350.0 out of 1200..1500 -> top_frac = 0.5).
+    let f_d =
+        compute_viewport_camera_frame(&source, &collapsed, vp(1350.0 + 48.0, 150.0), &mut lru);
+    let (d_top, d_bot) = f_d.viewport_bracket.expect("bracket D");
+    let row_d = f_d.layout.items.last().expect("Part D row");
+    assert_eq!(row_d.block_idx, 12);
+    let exp_d_top = row_d.y_top + 0.5 * (row_d.y_bot - row_d.y_top);
+    assert!(
+        (d_top - exp_d_top).abs() < 0.05 && d_bot >= row_d.y_bot - 0.05,
+        "final collapsed Part D must interpolate across 1200..1500: got ({d_top}, {d_bot}), expected top {exp_d_top}"
+    );
+}
+
+#[test]
+fn viewport_camera_locks_exact_sub_block_interpolation_margins_overscan_and_anchor() {
+    // 200 blocks cycling H1, P, H2, P, H3, P (200 editor px each -> total 40,000 editor px).
+    let mut blocks = Vec::with_capacity(200);
+    for i in 0..200 {
+        match i % 6 {
+            0 => blocks.push(BlockData::heading(1, format!("Chapter {}", i / 6 + 1))),
+            2 => blocks.push(BlockData::heading(2, format!("Section {i}"))),
+            4 => blocks.push(BlockData::heading(3, format!("Sub {i}"))),
+            _ => blocks.push(BlockData::text(format!(
+                "Paragraph {i} with enough steady prose words to wrap onto two neat miniature lines inside the outline."
+            ))),
+        }
+    }
+    let mut doc = DocumentBuffer::from_blocks(blocks);
+    for i in 0..doc.block_count() {
+        let g = doc.block(i).generation;
+        doc.apply_measured_height(i, g, 200.0);
+    }
+    let source = DocumentMapSource {
+        snapshot: doc.snapshot(),
+        matches: Arc::new(DocumentMapMatches::default()),
+        image_aspects: Arc::new(HashMap::new()),
+        doc_id: 12,
+        doc_version: doc.version(),
+    };
+    let collapsed = BTreeSet::new();
+    let mut lru = WordPillLru::new();
+    let ed_vp_h = 500.0_f64;
+    let map_h = 600.0_f32;
+    let max_scroll = (doc.total_height() - ed_vp_h + 200.0).max(0.0);
+
+    // 1. Mid-document frame: block 97 is P (ed_y 19400..19600), block 98 is H2 (19600..19800),
+    // block 99 is P (19800..20000), block 100 is H3 (20000..20200).
+    // doc_top = 19500 (50% of block 97 P before H2), doc_bot = 20000 (100% of block 99 P before H3).
+    let scroll_mid = 19_500.0 + 48.0;
+    let frame = compute_viewport_camera_frame(
+        &source,
+        &collapsed,
+        DocumentMapViewport {
+            width: 296.0,
+            height: map_h,
+            camera: DocumentMapCamera {
+                editor_scroll_y: scroll_mid,
+                editor_viewport_h: ed_vp_h,
+            },
+        },
+        &mut lru,
+    );
+    // Exact thumb_fraction and scroll_fraction checks.
+    let exp_thumb = (ed_vp_h / (doc.total_height() + 200.0)) as f32;
+    assert!((frame.thumb_fraction - exp_thumb).abs() < 1e-5);
+    assert!((frame.scroll_fraction - (scroll_mid / max_scroll) as f32).abs() < 1e-5);
+
+    // Exact reading-zone anchor (PAD_Y + (600 - 20) * 0.35 = 213.0 px).
+    let (b_top, b_bot) = frame.viewport_bracket.expect("mid bracket");
+    assert!(
+        (b_top - 213.0).abs() < 0.05,
+        "mid-document bracket top must sit on exact 35% reading line (213.0), got {b_top}"
+    );
+    // Overscan checks in BOTH upward and downward directions, staying strictly bounded.
+    assert!(
+        frame.layout.items.len() < 80,
+        "mid-document frame must stop near +/-CAMERA_OVERSCAN_PX instead of scanning all preceding/following blocks, got {}",
+        frame.layout.items.len()
+    );
+    assert!(
+        frame.layout.items.first().expect("first").y_top < -1.0,
+        "upward camera walk must populate overscan rows above y=0"
+    );
+    assert!(
+        frame.layout.items.last().expect("last").y_bot > map_h + 1.0,
+        "downward camera walk must populate overscan rows below y=map_h"
+    );
+
+    // Exact row-to-row gaps (H2 adds +5.0 top margin, H3 adds +3.0, body adds 0.0)
+    // verified identically for rows walked UPWARD, inside the viewport, and DOWNWARD.
+    for pair in frame.layout.items.windows(2) {
+        let prev_gap = if matches!(pair[0].visual, DocumentMapItemVisual::Heading { .. }) {
+            3.5_f32
+        } else {
+            5.5_f32
+        };
+        let next_margin =
+            match pair[1].visual {
+                DocumentMapItemVisual::Heading { level, .. } if pair[1].block_idx > 0 => {
+                    if level <= 2 { 5.0 } else { 3.0 }
+                }
+                _ => 0.0,
+            };
+        let expected_y = pair[0].y_bot + prev_gap + next_margin;
+        assert!(
+            (pair[1].y_top - expected_y).abs() < 0.02,
+            "row {} -> {} spacing mismatch: got {}, expected {}",
+            pair[0].block_idx,
+            pair[1].block_idx,
+            pair[1].y_top,
+            expected_y
+        );
+    }
+
+    // Exact sub-block interpolation across block 97 (50% -> H2 at 98) and block 99 (100% -> H3 at 100).
+    let pos_97 = frame
+        .layout
+        .items
+        .iter()
+        .position(|i| i.block_idx == 97)
+        .expect("block 97");
+    let r97 = &frame.layout.items[pos_97];
+    let r98 = &frame.layout.items[pos_97 + 1];
+    let r100 = &frame.layout.items[pos_97 + 3];
+    let exp_top = r97.y_top + 0.5 * (r98.y_top - r97.y_top);
+    let exp_bot = r100.y_top;
+    assert!((b_top - exp_top).abs() < 0.05);
+    assert!((b_bot - exp_bot).abs() < 0.05);
+}
+
+#[test]
+fn viewport_camera_pins_top_and_bottom_edges_without_premature_pull() {
+    let mut blocks = Vec::with_capacity(200);
+    for i in 0..200 {
+        if i % 6 == 0 {
+            blocks.push(BlockData::heading(1, format!("Chapter {}", i / 6 + 1)));
+        } else {
+            blocks.push(BlockData::text(format!(
+                "Paragraph {i} with enough steady prose words to wrap onto two neat miniature lines inside the outline."
+            )));
+        }
+    }
+    let mut doc = DocumentBuffer::from_blocks(blocks);
+    for i in 0..doc.block_count() {
+        let g = doc.block(i).generation;
+        doc.apply_measured_height(i, g, 200.0);
+    }
+    let source = DocumentMapSource {
+        snapshot: doc.snapshot(),
+        matches: Arc::new(DocumentMapMatches::default()),
+        image_aspects: Arc::new(HashMap::new()),
+        doc_id: 16,
+        doc_version: doc.version(),
+    };
+    let collapsed = BTreeSet::new();
+    let mut lru = WordPillLru::new();
+    let ed_vp_h = 500.0_f64;
+    let map_h = 600.0_f32;
+    let max_scroll = (doc.total_height() - ed_vp_h + 200.0).max(0.0);
+
+    // 1. Top-margin scroll (scroll_y = 20.0 < 48.0): doc_top stays 0.0, doc_bot = 472.0.
+    let f_top = compute_viewport_camera_frame(
+        &source,
+        &collapsed,
+        DocumentMapViewport {
+            width: 296.0,
+            height: map_h,
+            camera: DocumentMapCamera {
+                editor_scroll_y: 20.0,
+                editor_viewport_h: ed_vp_h,
+            },
+        },
+        &mut lru,
+    );
+    let (t_top, t_bot) = f_top.viewport_bracket.expect("top bracket");
+    assert!((t_top - 10.0).abs() < 0.05);
+    let exp_t_bot = f_top.layout.items[2].y_top
+        + (72.0 / 200.0) * (f_top.layout.items[3].y_top - f_top.layout.items[2].y_top);
+    assert!((t_bot - exp_t_bot).abs() < 0.05);
+    assert!(
+        f_top.layout.items.last().expect("last").y_bot > map_h + 1.0,
+        "top-pinned frame must refill downward past map_h into overscan"
+    );
+    assert!(
+        f_top.layout.items.len() < 80,
+        "top-pinned refill must stop near map_h + CAMERA_OVERSCAN_PX, got {}",
+        f_top.layout.items.len()
+    );
+
+    // 2. Near-bottom frame where final block sits in lower overscan (y_bot > 590.0):
+    // pin_frame_edges must NOT prematurely pull it up to 590.0 while it still sits below the edge.
+    let found_lower_overscan = (3_000..=7_000).step_by(200).any(|delta| {
+        let f = compute_viewport_camera_frame(
+            &source,
+            &collapsed,
+            DocumentMapViewport {
+                width: 296.0,
+                height: map_h,
+                camera: DocumentMapCamera {
+                    editor_scroll_y: (max_scroll - f64::from(delta)).max(0.0),
+                    editor_viewport_h: ed_vp_h,
+                },
+            },
+            &mut lru,
+        );
+        let last = f.layout.items.last().expect("near-bot last");
+        last.block_idx == doc.block_count() - 1 && last.y_bot > 595.0
+    });
+    assert!(
+        found_lower_overscan,
+        "near-bottom scroll must allow the final block to remain in lower overscan (y_bot > 595.0) without premature bottom-pinning"
+    );
+
+    // 3. Bottom-pinned frame (scroll_y = max_scroll): last block pins at 590.0 and refills upward past y=0.
+    let f_bot = compute_viewport_camera_frame(
+        &source,
+        &collapsed,
+        DocumentMapViewport {
+            width: 296.0,
+            height: map_h,
+            camera: DocumentMapCamera {
+                editor_scroll_y: max_scroll,
+                editor_viewport_h: ed_vp_h,
+            },
+        },
+        &mut lru,
+    );
+    assert!((f_bot.layout.items.last().expect("last").y_bot - 590.0).abs() < 0.05);
+    assert!(
+        f_bot.layout.items.first().expect("first").y_top < -1.0,
+        "bottom-pinned frame must refill upward past y=0 into overscan"
+    );
+}
+
+#[test]
+fn viewport_camera_clamps_tall_brackets_respects_rail_gutter_and_caps_window_items() {
+    // 1. Right scrub-rail gutter keeps word pills strictly inside [PAD_X, width - PAD_X - SCRUB_RAIL_GUTTER_W].
+    let gutter_doc = DocumentBuffer::from_blocks(vec![BlockData::text(
+        "Supercalifragilistic words flowing across multiple miniature lines inside a narrow map panel to verify exact right-edge scrub rail clearance.",
+    )]);
+    let gutter_src = DocumentMapSource {
+        snapshot: gutter_doc.snapshot(),
+        matches: Arc::new(DocumentMapMatches::default()),
+        image_aspects: Arc::new(HashMap::new()),
+        doc_id: 13,
+        doc_version: 0,
+    };
+    let mut lru = WordPillLru::new();
+    let f_narrow = compute_viewport_camera_frame(
+        &gutter_src,
+        &BTreeSet::new(),
+        DocumentMapViewport {
+            width: 200.0,
+            height: 400.0,
+            camera: DocumentMapCamera::default(),
+        },
+        &mut lru,
+    );
+    let max_pill_right = f_narrow
+        .layout
+        .pills
+        .iter()
+        .map(|p| p.x + p.width)
+        .fold(0.0_f32, f32::max);
+    assert!(
+        max_pill_right <= 200.0 - 10.0 - 14.0 + 0.1 && max_pill_right > 140.0,
+        "word pills must fill available width while clearing the 14 px right scrub rail: max_x={max_pill_right}"
+    );
+
+    // 2. Short panel with tall editor viewport clamps bracket inside [PAD_Y, height - PAD_Y]
+    // and enforces exact 256-item virtualization cap on huge viewports.
+    let mut many = Vec::with_capacity(400);
+    for _ in 0..400 {
+        many.push(BlockData::Divider);
+    }
+    let mut many_doc = DocumentBuffer::from_blocks(many);
+    for i in 0..many_doc.block_count() {
+        let g = many_doc.block(i).generation;
+        many_doc.apply_measured_height(i, g, 40.0);
+    }
+    let many_src = DocumentMapSource {
+        snapshot: many_doc.snapshot(),
+        matches: Arc::new(DocumentMapMatches::default()),
+        image_aspects: Arc::new(HashMap::new()),
+        doc_id: 14,
+        doc_version: many_doc.version(),
+    };
+    // Tall bracket inside 160 px map panel: hl_h ~ 85 px (> 0.65 * 140 = 91? use ed_vp_h = 320 -> 8 dividers = 116 px!).
+    let f_tall_hl = compute_viewport_camera_frame(
+        &many_src,
+        &BTreeSet::new(),
+        DocumentMapViewport {
+            width: 260.0,
+            height: 160.0,
+            camera: DocumentMapCamera {
+                editor_scroll_y: 4_000.0,
+                editor_viewport_h: 320.0,
+            },
+        },
+        &mut lru,
+    );
+    let (tb_top, tb_bot) = f_tall_hl.viewport_bracket.expect("tall bracket");
+    assert!(
+        tb_top >= 10.0 - 0.05 && tb_bot <= 150.0 + 0.05,
+        "tall highlight must shift up from 35% so its bottom stays inside [PAD_Y, H - PAD_Y]: got [{tb_top}, {tb_bot}]"
+    );
+
+    // Huge viewport hits exact 256-item cap (testing viewport loop, downward walk, and upward walk).
+    let f_cap_vp = compute_viewport_camera_frame(
+        &many_src,
+        &BTreeSet::new(),
+        DocumentMapViewport {
+            width: 260.0,
+            height: 6000.0,
+            camera: DocumentMapCamera {
+                editor_scroll_y: 1000.0,
+                editor_viewport_h: 14_000.0,
+            },
+        },
+        &mut lru,
+    );
+    assert_eq!(f_cap_vp.layout.items.len(), 256);
+
+    let f_cap_up = compute_viewport_camera_frame(
+        &many_src,
+        &BTreeSet::new(),
+        DocumentMapViewport {
+            width: 260.0,
+            height: 6000.0,
+            camera: DocumentMapCamera {
+                editor_scroll_y: many_doc.total_height(),
+                editor_viewport_h: 120.0,
+            },
+        },
+        &mut lru,
+    );
+    assert_eq!(f_cap_up.layout.items.len(), 256);
+
+    // 3. Short document scrolled to the bottom (where doc_top == doc_bot at min ed_vp_h=120)
+    // still triggers bottom-pin -> upward walk -> re-pin block 0 at PAD_Y.
+    let mut short_doc = DocumentBuffer::from_blocks(vec![
+        BlockData::heading(1, "One"),
+        BlockData::text("Two"),
+        BlockData::text("Three"),
+        BlockData::text("Four"),
+        BlockData::text("Five"),
+    ]);
+    for i in 0..short_doc.block_count() {
+        let g = short_doc.block(i).generation;
+        short_doc.apply_measured_height(i, g, 100.0);
+    }
+    let short_src = DocumentMapSource {
+        snapshot: short_doc.snapshot(),
+        matches: Arc::new(DocumentMapMatches::default()),
+        image_aspects: Arc::new(HashMap::new()),
+        doc_id: 15,
+        doc_version: short_doc.version(),
+    };
+    let f_short_end = compute_viewport_camera_frame(
+        &short_src,
+        &BTreeSet::new(),
+        DocumentMapViewport {
+            width: 260.0,
+            height: 600.0,
+            camera: DocumentMapCamera {
+                editor_scroll_y: 1000.0,
+                editor_viewport_h: 120.0,
+            },
+        },
+        &mut lru,
+    );
+    assert_eq!(f_short_end.layout.items.len(), 5);
+    assert!(
+        (f_short_end.layout.items[0].y_top - 10.0).abs() < 0.05,
+        "short document scrolled to bottom must re-pin block 0 at PAD_Y=10.0"
+    );
+}
+
+#[test]
+fn left_sidebar_tabs_render_scrollbarless_map_and_support_scrub_rail_and_map_wheel() {
+    let tmp = tempdir().expect("tempdir");
+    let path = tmp.path().join("scrub_test.md");
+    let mut md = String::new();
+    for ch in 1..=30 {
+        md.push_str(&format!(
+            "# Chapter {ch}\n\nParagraph for chapter {ch} with enough prose text to scroll cleanly.\n\n"
+        ));
+    }
+    fs::write(&path, &md).expect("write md");
+
+    let (mut app, _) = FolioApp::boot_with_config(FolioBootConfig {
+        fonts: FontLibrary::load_default(),
+        spell_dict: Arc::new(SpellDictionary::empty()),
+        personal_dict: PersonalDictionary::default(),
+        cli_paths: vec![path],
+        settings_path: Some(tmp.path().join("settings.json")),
+        citations_db_path: None,
+        enable_firefox_watcher: false,
+        load_sync_creds: false,
+    });
+    let _ = app.update(Message::ToggleOutline);
+
+    let max_scroll = {
+        let tab_arc = app.tab_models.values().next().expect("tab").clone();
+        let mut tab = tab_arc.lock().expect("tab lock");
+        tab.last_viewport_height = 600.0;
+        let doc_handle = tab.doc.clone();
+        doc_handle.edit(folio_core::EditOrigin::DerivedLayout, |doc| {
+            for i in 0..doc.block_count() {
+                let g = doc.block(i).generation;
+                doc.apply_measured_height(i, g, 120.0);
+            }
+            (doc.total_height() - 600.0 + 200.0).max(0.0)
+        })
+    };
+    assert!(max_scroll > 5000.0);
+
+    // 1. ScrubActivePaneFromMap maps 0.0 / 0.5 / 1.0 cleanly onto [0, max_scroll].
+    let _ = app.update(Message::ScrubActivePaneFromMap(0.5));
+    let scroll_half = app
+        .tab_models
+        .values()
+        .next()
+        .expect("tab")
+        .lock()
+        .expect("tab lock")
+        .scroll_y;
+    assert!(
+        (scroll_half - max_scroll * 0.5).abs() < 1.0,
+        "scrubbing to 0.5 must land at half of max_scroll: got {scroll_half}, expected {}",
+        max_scroll * 0.5
+    );
+    let _ = app.update(Message::ScrubActivePaneFromMap(0.0));
+
+    // 2. All three left tabs (Outline, Search, Spelling) render with zero outer scrollbars.
+    for (drawer, old_scroll_id) in [
+        (LeftDrawer::Outline, "outline-map-scroll"),
+        (LeftDrawer::Search, "search-minimap-scroll"),
+        (LeftDrawer::Spelling, "spelling-minimap-scroll"),
+    ] {
+        let _ = app.update(Message::SelectLeftDrawer(drawer));
+        let mut sim = iced_test::Simulator::with_size(
+            iced::Settings::default(),
+            iced::Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(
+            sim.find(iced_test::selector::id(old_scroll_id)).is_err(),
+            "{drawer:?} must no longer wrap UnifiedDocumentMap in outer scrollable {old_scroll_id:?}"
+        );
+        assert!(
+            sim.find("Chapter 1").is_ok(),
+            "{drawer:?} must render Chapter 1 inside the scrollbar-less UnifiedDocumentMap"
+        );
+    }
+
+    // 3. Wheel scroll over the Outline moves the main document at map-scale speed (4x = 216 px/notch).
+    let _ = app.update(Message::SelectLeftDrawer(LeftDrawer::Outline));
+    let mut sim = iced_test::Simulator::with_size(
+        iced::Settings::default(),
+        iced::Size::new(1280.0, 800.0),
+        app.view(),
+    );
+    let ch1_bounds = sim
+        .find("Chapter 1")
+        .expect("Chapter 1 visible in Outline")
+        .bounds();
+    sim.point_at(ch1_bounds.center());
+    let _ = sim.simulate([iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
+        delta: iced::mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 },
+    })]);
+    let msgs: Vec<Message> = sim.into_messages().collect();
+    assert!(
+        msgs.iter()
+            .any(|m| matches!(m, Message::ScrollActivePaneFromMap { delta_y } if (*delta_y - 216.0).abs() < 0.5)),
+        "1 downward wheel notch over Outline must emit 4x editor scroll (216 px), got {msgs:?}"
+    );
+    for m in msgs {
+        let _ = app.update(m);
+    }
+    let after_wheel = app
+        .tab_models
+        .values()
+        .next()
+        .expect("tab")
+        .lock()
+        .expect("tab lock")
+        .scroll_y;
+    assert!((after_wheel - 216.0).abs() < 1.0);
+
+    // 4. Clicking on the slim right-edge global scrub rail inside Outline jumps directly via ScrubActivePaneFromMap.
+    let mut sim = iced_test::Simulator::with_size(
+        iced::Settings::default(),
+        iced::Size::new(1280.0, 800.0),
+        app.view(),
+    );
+    let ch1_bounds = sim
+        .find("Chapter 1")
+        .expect("Chapter 1 still visible")
+        .bounds();
+    // Left sidebar is 320 px wide with 14 px padding -> right edge of map is near x = 306 px,
+    // and scrub rail hit zone spans the rightmost 16 px (`x ~ 290..306`).
+    let rail_pt = iced::Point::new(ch1_bounds.x + ch1_bounds.width + 18.0, 450.0);
+    sim.point_at(rail_pt);
+    let _ = sim.simulate(iced_test::simulator::click());
+    let scrub_msgs: Vec<Message> = sim.into_messages().collect();
+    assert!(
+        scrub_msgs
+            .iter()
+            .any(|m| matches!(m, Message::ScrubActivePaneFromMap(f) if *f > 0.3 && *f < 0.85)),
+        "clicking mid-way down the right scrub rail must emit ScrubActivePaneFromMap, got {scrub_msgs:?}"
+    );
+    for m in scrub_msgs {
+        let _ = app.update(m);
+    }
+    let after_scrub = app
+        .tab_models
+        .values()
+        .next()
+        .expect("tab")
+        .lock()
+        .expect("tab lock")
+        .scroll_y;
+    assert!(
+        after_scrub > max_scroll * 0.3 && after_scrub < max_scroll * 0.85,
+        "clicking scrub rail must move scroll_y into mid-document, got {after_scrub} / {max_scroll}"
+    );
 }

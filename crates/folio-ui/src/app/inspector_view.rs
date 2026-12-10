@@ -546,12 +546,10 @@ impl FolioApp {
             on_move_blocks: Some(Box::new(|range, target_gap| {
                 Message::MoveDocumentMapBlocks { range, target_gap }
             })),
-            on_scroll_viewport: Some(Box::new(|delta_y, map_viewport_height| {
-                Message::ScrollActivePaneFromMap {
-                    delta_y,
-                    map_viewport_height,
-                }
+            on_scroll_viewport: Some(Box::new(|delta_y| Message::ScrollActivePaneFromMap {
+                delta_y,
             })),
+            on_scrub_fraction: Some(Box::new(Message::ScrubActivePaneFromMap)),
         }
     }
 
@@ -570,7 +568,7 @@ impl FolioApp {
             UnifiedDocumentMapView {
                 backing: DocumentMapBacking::Virtual(Arc::clone(&self.doc_map_source)),
                 collapsed_headings: self.active_collapsed_headings(),
-                viewport_blocks: self.active_viewport_blocks(),
+                camera: self.active_doc_map_camera(),
                 show_highlights: false,
                 focused_match_idx: None,
                 colors: MatchReviewColors {
@@ -583,16 +581,11 @@ impl FolioApp {
         )
         .into();
 
-        container(
-            scrollable(map_widget)
-                .id(Id::new("outline-map-scroll"))
-                .height(Length::Fill)
-                .width(Length::Fill),
-        )
-        .padding([10, 14])
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
+        container(map_widget)
+            .padding([10, 14])
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
     }
 
     fn view_focused_spelling_section<'a>(
@@ -736,7 +729,7 @@ impl FolioApp {
             map_view: UnifiedDocumentMapView {
                 backing: DocumentMapBacking::Virtual(Arc::clone(&self.doc_map_source)),
                 collapsed_headings: self.active_collapsed_headings(),
-                viewport_blocks: self.active_viewport_blocks(),
+                camera: self.active_doc_map_camera(),
                 show_highlights: self.spellcheck_enabled && dict_loaded,
                 focused_match_idx: effective_focus,
                 colors: MatchReviewColors {
@@ -746,7 +739,6 @@ impl FolioApp {
                 palette: p,
             },
             map_handlers: self.doc_map_handlers(Message::FocusSpellingIssueAt),
-            minimap_scroll_id: "spelling-minimap-scroll",
             palette: p,
         })
     }

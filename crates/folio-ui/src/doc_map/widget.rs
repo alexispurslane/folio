@@ -1,12 +1,13 @@
 use super::virtual_map::{
-    DocumentMapBacking, DocumentMapSource, VirtualMetrics, VirtualWindowSpec, WordPillLru,
-    compute_exact_source_layout, viewport_bracket_y_range_virtual,
+    CollapsedIndex, DocumentMapBacking, DocumentMapCamera, DocumentMapFrame, DocumentMapSource,
+    DocumentMapViewport, SCRUB_RAIL_GUTTER_W, SCRUB_RAIL_HIT_W, WordPillLru,
+    compute_viewport_camera_frame_with_index, scrub_rail_thumb_rect, scrub_rail_y_to_fraction,
 };
 use super::{
     DocumentMapData, DocumentMapDropTarget, DocumentMapHit, DocumentMapItem, DocumentMapItemVisual,
-    DocumentMapLayout, DocumentMapPill, PAD_X, compute_document_map_drop_target,
+    DocumentMapLayout, DocumentMapPill, PAD_X, PAD_Y, compute_document_map_drop_target,
     compute_document_map_layout, ellipsize_heading_for_width, hit_test_document_map,
-    hit_test_document_map_drag_source, hit_test_document_map_item_index, viewport_bracket_y_range,
+    hit_test_document_map_drag_source, hit_test_document_map_item_index,
 };
 use crate::match_review::MatchReviewColors;
 use crate::theme::ThemePalette;
@@ -25,7 +26,8 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
 const DRAG_THRESHOLD_PX: f32 = 5.0;
-const VIRTUAL_WINDOW_OVERSCAN_PX: f32 = 120.0;
+/// Map-scale wheel multiplier (~4x main editor speed, roughly 1 outline row per wheel notch).
+const MAP_WHEEL_SPEED_MULTIPLIER: f64 = 4.0;
 
 struct DocMapPress {
     start_pos: Point,
@@ -35,15 +37,23 @@ struct DocMapPress {
     drop_target: Option<DocumentMapDropTarget>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ScrubDragState {
+    grab_offset_y: f32,
+    thumb_h: f32,
+}
+
 #[derive(Default)]
 struct WidgetLayoutCache {
     cached_virtual: Option<Arc<DocumentMapSource>>,
     cached_materialized: Option<Arc<DocumentMapData>>,
     cached_collapsed: Option<Arc<BTreeSet<u64>>>,
+    collapsed_index: CollapsedIndex,
     cached_width_q: u32,
-    virtual_metrics: Option<VirtualMetrics>,
-    covered_y_range: Option<Range<f32>>,
-    layout: DocumentMapLayout,
+    cached_height_q: u32,
+    cached_scroll_q: i64,
+    cached_ed_vh_q: u32,
+    frame: DocumentMapFrame,
     pill_lru: WordPillLru,
 }
 
@@ -85,97 +95,63 @@ impl WidgetLayoutCache {
         self.cached_collapsed = Some(Arc::clone(collapsed));
     }
 
-    fn ensure_total_height(
+    fn ensure_frame(
         &mut self,
         backing: &DocumentMapBacking,
         collapsed: &Arc<BTreeSet<u64>>,
-        width: f32,
-    ) -> f32 {
-        let w_q = (width.max(120.0) * 2.0).round() as u32;
-        if let DocumentMapBacking::Virtual(src) = backing
-            && src.is_virtual_regime()
-        {
-            if !self.backing_matches(backing)
-                || !self.collapsed_matches(collapsed)
-                || self.virtual_metrics.is_none()
-            {
-                self.virtual_metrics = Some(VirtualMetrics::build(&src.snapshot, collapsed));
-                self.record_backing_and_collapsed(backing, collapsed);
-                self.covered_y_range = None;
-            }
-            if self.cached_width_q != w_q {
-                self.cached_width_q = w_q;
-                self.covered_y_range = None;
-            }
-            return self
-                .virtual_metrics
-                .as_ref()
-                .map_or(96.0, |m| m.total_height);
-        }
-        self.ensure_window(backing, collapsed, width, 0.0..800.0);
-        self.layout.total_height
-    }
-
-    fn ensure_window(
-        &mut self,
-        backing: &DocumentMapBacking,
-        collapsed: &Arc<BTreeSet<u64>>,
-        width: f32,
-        vis_range: Range<f32>,
+        viewport: DocumentMapViewport,
     ) {
-        let w_q = (width.max(120.0) * 2.0).round() as u32;
-        let same_inputs = self.backing_matches(backing)
-            && self.collapsed_matches(collapsed)
-            && self.cached_width_q == w_q;
+        let w_q = (viewport.width.max(120.0) * 2.0).round() as u32;
+        let h_q = (viewport.height.max(96.0) * 2.0).round() as u32;
+        let scroll_q = (viewport.camera.editor_scroll_y * 4.0).round() as i64;
+        let ed_vh_q = (viewport.camera.editor_viewport_h.max(120.0) * 2.0).round() as u32;
+        let same_source = self.backing_matches(backing) && self.collapsed_matches(collapsed);
 
-        if let DocumentMapBacking::Virtual(src) = backing
-            && src.is_virtual_regime()
-        {
-            if !same_inputs || self.virtual_metrics.is_none() {
-                self.virtual_metrics = Some(VirtualMetrics::build(&src.snapshot, collapsed));
-                self.record_backing_and_collapsed(backing, collapsed);
-                self.cached_width_q = w_q;
-                self.covered_y_range = None;
-            }
-            if let Some(ref cov) = self.covered_y_range
-                && vis_range.start >= cov.start
-                && vis_range.end <= cov.end
-            {
-                return;
-            }
-            let Some(ref metrics) = self.virtual_metrics else {
-                return;
-            };
-            let win_top = (vis_range.start - VIRTUAL_WINDOW_OVERSCAN_PX).max(0.0);
-            let win_bot = (vis_range.end + VIRTUAL_WINDOW_OVERSCAN_PX).min(metrics.total_height);
-            self.layout = metrics.build_window(
-                src,
-                collapsed,
-                VirtualWindowSpec {
-                    width,
-                    vis_range: win_top..win_bot,
-                },
-                &mut self.pill_lru,
-            );
-            self.covered_y_range = Some(win_top..win_bot);
-            return;
-        }
-
-        if same_inputs && self.covered_y_range.is_none() && self.virtual_metrics.is_none() {
-            return;
-        }
-        self.virtual_metrics = None;
-        self.covered_y_range = None;
-        self.layout = match backing {
+        match backing {
             DocumentMapBacking::Virtual(src) => {
-                compute_exact_source_layout(src, collapsed, width, &mut self.pill_lru)
+                if same_source
+                    && self.cached_width_q == w_q
+                    && self.cached_height_q == h_q
+                    && self.cached_scroll_q == scroll_q
+                    && self.cached_ed_vh_q == ed_vh_q
+                {
+                    return;
+                }
+                if !same_source {
+                    self.collapsed_index = CollapsedIndex::build(&src.snapshot, collapsed);
+                    self.record_backing_and_collapsed(backing, collapsed);
+                }
+                self.frame = compute_viewport_camera_frame_with_index(
+                    src,
+                    collapsed,
+                    &self.collapsed_index,
+                    viewport,
+                    &mut self.pill_lru,
+                );
+                self.cached_width_q = w_q;
+                self.cached_height_q = h_q;
+                self.cached_scroll_q = scroll_q;
+                self.cached_ed_vh_q = ed_vh_q;
             }
             DocumentMapBacking::Materialized(data) => {
-                compute_document_map_layout(data, collapsed, width)
+                if same_source && self.cached_width_q == w_q {
+                    return;
+                }
+                let layout = compute_document_map_layout(data, collapsed, viewport.width);
+                self.frame = DocumentMapFrame {
+                    layout,
+                    viewport_bracket: None,
+                    scroll_fraction: 0.0,
+                    thumb_fraction: 1.0,
+                    scrollable: false,
+                };
+                self.record_backing_and_collapsed(backing, collapsed);
+                self.cached_width_q = w_q;
+                self.cached_height_q = h_q;
+                self.cached_scroll_q = scroll_q;
+                self.cached_ed_vh_q = ed_vh_q;
             }
-        };
-        self.record_backing_and_collapsed(backing, collapsed);
-        self.cached_width_q = w_q;
+        }
     }
 }
 
@@ -183,7 +159,9 @@ impl WidgetLayoutCache {
 struct DocMapWidgetState {
     cache: Mutex<WidgetLayoutCache>,
     press: Option<DocMapPress>,
+    scrubbing: Option<ScrubDragState>,
     hovered_item: Option<usize>,
+    rail_hovered: bool,
 }
 
 /// Immutable presentation parameters for [`UnifiedDocumentMap`].
@@ -191,7 +169,7 @@ struct DocMapWidgetState {
 pub struct UnifiedDocumentMapView {
     pub backing: DocumentMapBacking,
     pub collapsed_headings: Arc<BTreeSet<u64>>,
-    pub viewport_blocks: Option<Range<usize>>,
+    pub camera: DocumentMapCamera,
     pub show_highlights: bool,
     pub focused_match_idx: Option<usize>,
     pub colors: MatchReviewColors,
@@ -201,16 +179,20 @@ pub struct UnifiedDocumentMapView {
 /// Callback invoked when dragging a block or heading subtree to a target block gap.
 pub type MoveBlocksHandler<Message> = Box<dyn Fn(Range<usize>, usize) -> Message>;
 
-/// Callback invoked when scrolling the wheel over the document map `(delta_y_px, visible_height)`.
-pub type ScrollViewportHandler<Message> = Box<dyn Fn(f64, f32) -> Message>;
+/// Callback invoked when scrolling the wheel over the document map (`delta_y` in editor pixels).
+pub type ScrollViewportHandler<Message> = Box<dyn Fn(f64) -> Message>;
 
-/// Callbacks dispatched when clicking, dragging, or scrolling inside the document map.
+/// Callback invoked when clicking or dragging the global scrub rail (`fraction` in `[0.0, 1.0]`).
+pub type ScrubFractionHandler<Message> = Box<dyn Fn(f64) -> Message>;
+
+/// Callbacks dispatched when clicking, dragging, scrubbing, or scrolling inside the document map.
 pub struct UnifiedDocumentMapHandlers<Message> {
     pub on_toggle_collapse: Option<Box<dyn Fn(u64) -> Message>>,
     pub on_select_match: Box<dyn Fn(usize) -> Message>,
     pub on_select_block: Box<dyn Fn(usize) -> Message>,
     pub on_move_blocks: Option<MoveBlocksHandler<Message>>,
     pub on_scroll_viewport: Option<ScrollViewportHandler<Message>>,
+    pub on_scrub_fraction: Option<ScrubFractionHandler<Message>>,
 }
 
 /// Virtualized unified interactive document map widget shared by Outline, Search, and Spelling.
@@ -335,35 +317,20 @@ fn draw_chevron_quads<Renderer: iced::advanced::graphics::core::Renderer>(
     }
 }
 
-fn resolve_viewport_bracket_range(
-    cache: &WidgetLayoutCache,
-    backing: &DocumentMapBacking,
-    viewport_blocks: &Range<usize>,
-) -> Option<(f32, f32)> {
-    let from_items = viewport_bracket_y_range(&cache.layout, viewport_blocks);
-    if let DocumentMapBacking::Virtual(src) = backing
-        && let Some(ref metrics) = cache.virtual_metrics
-    {
-        return from_items
-            .or_else(|| viewport_bracket_y_range_virtual(src, metrics, viewport_blocks));
-    }
-    from_items
-}
-
 fn draw_viewport_bracket<Renderer: iced::advanced::graphics::core::Renderer>(
     renderer: &mut Renderer,
     y_range: (f32, f32),
-    bounds: Rectangle,
+    content_bounds: Rectangle,
     accent: [f32; 4],
 ) {
     let (min_y, max_y) = y_range;
     let band = Rectangle {
-        x: bounds.x + 4.0,
-        y: bounds.y + (min_y - 3.0).max(2.0),
-        width: (bounds.width - 8.0).max(16.0),
+        x: content_bounds.x + 4.0,
+        y: content_bounds.y + min_y - 3.0,
+        width: (content_bounds.width - 8.0).max(16.0),
         height: (max_y - min_y + 6.0).max(10.0),
     };
-    let tint = Color::from_rgba(accent[0], accent[1], accent[2], 0.08);
+    let tint = Color::from_rgba(accent[0], accent[1], accent[2], 0.09);
     fill_simple_quad(renderer, band, tint, 5.0);
     let rail = Rectangle {
         x: band.x,
@@ -376,6 +343,58 @@ fn draw_viewport_bracket<Renderer: iced::advanced::graphics::core::Renderer>(
         rail,
         Color::from_rgba(accent[0], accent[1], accent[2], 0.85),
         1.5,
+    );
+}
+
+fn draw_scrub_rail<Renderer: iced::advanced::graphics::core::Renderer>(
+    renderer: &mut Renderer,
+    frame: &DocumentMapFrame,
+    bounds: Rectangle,
+    state: &DocMapWidgetState,
+    dp: &DrawPalette,
+) {
+    if !frame.scrollable {
+        return;
+    }
+    let active = state.scrubbing.is_some();
+    let hovered = state.rail_hovered || active;
+    let rail_cx = bounds.x + bounds.width - SCRUB_RAIL_GUTTER_W * 0.5;
+    let track_w = if hovered { 4.0 } else { 3.0 };
+    let track_h = (bounds.height - 2.0 * PAD_Y).max(16.0);
+    let track_color = Color::from_rgba(
+        dp.border.r,
+        dp.border.g,
+        dp.border.b,
+        if hovered { 0.80 } else { 0.45 },
+    );
+    fill_simple_quad(
+        renderer,
+        Rectangle::new(
+            Point::new(rail_cx - track_w * 0.5, bounds.y + PAD_Y),
+            Size::new(track_w, track_h),
+        ),
+        track_color,
+        track_w * 0.5,
+    );
+
+    let (thumb_top, thumb_h) =
+        scrub_rail_thumb_rect(bounds.height, frame.scroll_fraction, frame.thumb_fraction);
+    let thumb_w = if hovered { 6.0 } else { 4.0 };
+    let thumb_color = if active {
+        dp.accent
+    } else if hovered {
+        Color::from_rgba(dp.accent.r, dp.accent.g, dp.accent.b, 0.85)
+    } else {
+        Color::from_rgba(dp.muted_ink.r, dp.muted_ink.g, dp.muted_ink.b, 0.55)
+    };
+    fill_simple_quad(
+        renderer,
+        Rectangle::new(
+            Point::new(rail_cx - thumb_w * 0.5, bounds.y + thumb_top),
+            Size::new(thumb_w, thumb_h),
+        ),
+        thumb_color,
+        thumb_w * 0.5,
     );
 }
 
@@ -978,6 +997,14 @@ impl<Message> UnifiedDocumentMap<Message> {
         }
     }
 
+    fn viewport_spec(&self, bounds: Rectangle) -> DocumentMapViewport {
+        DocumentMapViewport {
+            width: bounds.width,
+            height: bounds.height,
+            camera: self.view.camera,
+        }
+    }
+
     fn handle_wheel_event(
         &self,
         delta: mouse::ScrollDelta,
@@ -995,49 +1022,74 @@ impl<Message> UnifiedDocumentMap<Message> {
             return;
         };
         let dy = match delta {
-            mouse::ScrollDelta::Lines { y, .. } => -f64::from(y) * 54.0,
-            mouse::ScrollDelta::Pixels { y, .. } => -f64::from(y),
-        };
-        shell.publish(on_scroll(dy, vis.height));
-        shell.capture_event();
-    }
-
-    fn visible_y_range(bounds: Rectangle, visible: Option<Rectangle>) -> Range<f32> {
-        match visible {
-            Some(v) => {
-                let top = (v.y - bounds.y - 16.0).max(0.0);
-                let bot = (v.y + v.height - bounds.y + 16.0).max(top + 64.0);
-                top..bot
+            mouse::ScrollDelta::Lines { y, .. } => {
+                -f64::from(y) * 54.0 * MAP_WHEEL_SPEED_MULTIPLIER
             }
-            None => 0.0..800.0,
-        }
+            mouse::ScrollDelta::Pixels { y, .. } => -f64::from(y) * MAP_WHEEL_SPEED_MULTIPLIER,
+        };
+        shell.publish(on_scroll(dy));
+        shell.capture_event();
     }
 
     fn handle_press_event(
         &self,
         state: &mut DocMapWidgetState,
-        area: (Rectangle, Option<Rectangle>),
+        bounds: Rectangle,
         pos: Point,
         shell: &mut Shell<'_, Message>,
     ) {
-        let (bounds, visible) = area;
-        let vis_range = Self::visible_y_range(bounds, visible);
-        let (hit, drag_range) = {
+        let vp = self.viewport_spec(bounds);
+        let (scrub_info, hit, drag_range) = {
             let mut cache = state.cache.lock().expect("doc map cache lock");
-            cache.ensure_window(
-                &self.view.backing,
-                &self.view.collapsed_headings,
-                bounds.width,
-                vis_range,
-            );
-            let hit = hit_test_document_map(&cache.layout, pos.x, pos.y, self.view.show_highlights);
-            let drag = if self.handlers.on_move_blocks.is_some() {
-                hit_test_document_map_drag_source(&cache.layout, pos.y)
+            cache.ensure_frame(&self.view.backing, &self.view.collapsed_headings, vp);
+            let on_rail = cache.frame.scrollable
+                && self.handlers.on_scrub_fraction.is_some()
+                && pos.x >= bounds.width - SCRUB_RAIL_HIT_W;
+            if on_rail {
+                let (thumb_top, thumb_h) = scrub_rail_thumb_rect(
+                    bounds.height,
+                    cache.frame.scroll_fraction,
+                    cache.frame.thumb_fraction,
+                );
+                (Some((thumb_top, thumb_h)), None, None)
             } else {
-                None
-            };
-            (hit, drag)
+                let hit = hit_test_document_map(
+                    &cache.frame.layout,
+                    pos.x,
+                    pos.y,
+                    self.view.show_highlights,
+                );
+                let drag = if self.handlers.on_move_blocks.is_some() {
+                    hit_test_document_map_drag_source(&cache.frame.layout, pos.y)
+                } else {
+                    None
+                };
+                (None, hit, drag)
+            }
         };
+
+        if let Some((thumb_top, thumb_h)) = scrub_info {
+            let inside_thumb = pos.y >= thumb_top && pos.y <= thumb_top + thumb_h;
+            let grab_offset_y = if inside_thumb {
+                pos.y - thumb_top
+            } else {
+                if let Some(ref on_scrub) = self.handlers.on_scrub_fraction {
+                    let frac =
+                        scrub_rail_y_to_fraction(bounds.height, thumb_h, pos.y - thumb_h * 0.5);
+                    shell.publish(on_scrub(frac));
+                }
+                thumb_h * 0.5
+            };
+            state.scrubbing = Some(ScrubDragState {
+                grab_offset_y,
+                thumb_h,
+            });
+            state.hovered_item = None;
+            shell.request_redraw();
+            shell.capture_event();
+            return;
+        }
+
         if hit.is_some() || drag_range.is_some() {
             state.press = Some(DocMapPress {
                 start_pos: pos,
@@ -1053,12 +1105,27 @@ impl<Message> UnifiedDocumentMap<Message> {
     fn handle_cursor_moved_event(
         &self,
         state: &mut DocMapWidgetState,
-        area: (Rectangle, Option<Rectangle>),
+        bounds: Rectangle,
         cursor: mouse::Cursor,
         shell: &mut Shell<'_, Message>,
     ) {
-        let (bounds, visible) = area;
-        let vis_range = Self::visible_y_range(bounds, visible);
+        if let Some(scrub) = state.scrubbing {
+            if let Some(win_pos) = cursor.position()
+                && let Some(ref on_scrub) = self.handlers.on_scrub_fraction
+            {
+                let local_y = win_pos.y - bounds.y;
+                let frac = scrub_rail_y_to_fraction(
+                    bounds.height,
+                    scrub.thumb_h,
+                    local_y - scrub.grab_offset_y,
+                );
+                shell.publish(on_scrub(frac));
+                shell.request_redraw();
+            }
+            return;
+        }
+
+        let vp = self.viewport_spec(bounds);
         if let Some(ref mut press) = state.press {
             let Some(win_pos) = cursor.position() else {
                 return;
@@ -1070,37 +1137,46 @@ impl<Message> UnifiedDocumentMap<Message> {
                 }
                 if press.dragging {
                     let mut cache = state.cache.lock().expect("doc map cache lock");
-                    cache.ensure_window(
-                        &self.view.backing,
-                        &self.view.collapsed_headings,
-                        bounds.width,
-                        vis_range,
-                    );
+                    cache.ensure_frame(&self.view.backing, &self.view.collapsed_headings, vp);
                     press.drop_target =
-                        compute_document_map_drop_target(&cache.layout, range, local_pos.y);
+                        compute_document_map_drop_target(&cache.frame.layout, range, local_pos.y);
                     shell.request_redraw();
                 }
             }
             return;
         }
 
-        let next_hover = cursor.position_in(bounds).and_then(|pos| {
-            let mut cache = state.cache.lock().expect("doc map cache lock");
-            cache.ensure_window(
-                &self.view.backing,
-                &self.view.collapsed_headings,
-                bounds.width,
-                vis_range,
-            );
-            hit_test_document_map_item_index(&cache.layout, pos.y)
-        });
-        if next_hover != state.hovered_item {
+        let (next_rail_hover, next_hover) = match cursor.position_in(bounds) {
+            Some(pos) => {
+                let mut cache = state.cache.lock().expect("doc map cache lock");
+                cache.ensure_frame(&self.view.backing, &self.view.collapsed_headings, vp);
+                if cache.frame.scrollable
+                    && self.handlers.on_scrub_fraction.is_some()
+                    && pos.x >= bounds.width - SCRUB_RAIL_HIT_W
+                {
+                    (true, None)
+                } else {
+                    (
+                        false,
+                        hit_test_document_map_item_index(&cache.frame.layout, pos.y),
+                    )
+                }
+            }
+            None => (false, None),
+        };
+        if next_rail_hover != state.rail_hovered || next_hover != state.hovered_item {
+            state.rail_hovered = next_rail_hover;
             state.hovered_item = next_hover;
             shell.request_redraw();
         }
     }
 
     fn handle_release_event(&self, state: &mut DocMapWidgetState, shell: &mut Shell<'_, Message>) {
+        if state.scrubbing.take().is_some() {
+            shell.request_redraw();
+            shell.capture_event();
+            return;
+        }
         let Some(press) = state.press.take() else {
             return;
         };
@@ -1135,7 +1211,7 @@ where
     fn size(&self) -> Size<Length> {
         Size {
             width: Length::Fill,
-            height: Length::Shrink,
+            height: Length::Fill,
         }
     }
 
@@ -1145,13 +1221,23 @@ where
         _renderer: &Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
-        let state = tree.state.downcast_mut::<DocMapWidgetState>();
         let w = limits.max().width.clamp(120.0, 600.0);
-        let h = state
-            .cache
-            .lock()
-            .expect("doc map cache lock")
-            .ensure_total_height(&self.view.backing, &self.view.collapsed_headings, w);
+        if limits.max().height.is_finite() {
+            let h = limits.max().height.max(96.0);
+            return layout::Node::new(limits.resolve(Length::Fill, Length::Fill, Size::new(w, h)));
+        }
+        let state = tree.state.downcast_mut::<DocMapWidgetState>();
+        let mut cache = state.cache.lock().expect("doc map cache lock");
+        cache.ensure_frame(
+            &self.view.backing,
+            &self.view.collapsed_headings,
+            DocumentMapViewport {
+                width: w,
+                height: 600.0,
+                camera: self.view.camera,
+            },
+        );
+        let h = cache.frame.layout.total_height.max(96.0);
         layout::Node::new(limits.resolve(Length::Fill, Length::Fixed(h), Size::new(w, h)))
     }
 
@@ -1163,16 +1249,11 @@ where
         operation: &mut dyn Operation,
     ) {
         let bounds = layout.bounds();
+        let vp = self.viewport_spec(bounds);
         let state = tree.state.downcast_mut::<DocMapWidgetState>();
         let mut cache = state.cache.lock().expect("doc map cache lock");
-        let vis_range = cache.covered_y_range.clone().unwrap_or(0.0..800.0);
-        cache.ensure_window(
-            &self.view.backing,
-            &self.view.collapsed_headings,
-            bounds.width,
-            vis_range,
-        );
-        for item in &cache.layout.items {
+        cache.ensure_frame(&self.view.backing, &self.view.collapsed_headings, vp);
+        for item in &cache.frame.layout.items {
             if let DocumentMapItemVisual::Heading {
                 ref title, text_x, ..
             } = item.visual
@@ -1180,7 +1261,7 @@ where
                 let rect = Rectangle {
                     x: bounds.x + text_x,
                     y: bounds.y + item.y_top,
-                    width: (bounds.width - text_x - PAD_X).max(20.0),
+                    width: (bounds.width - text_x - PAD_X - SCRUB_RAIL_GUTTER_W).max(20.0),
                     height: (item.y_bot - item.y_top).max(1.0),
                 };
                 operation.text(None, rect, title);
@@ -1211,17 +1292,18 @@ where
                 if visible.is_some_and(|v| cursor.is_over(v))
                     && let Some(pos) = cursor.position_in(bounds)
                 {
-                    self.handle_press_event(state, (bounds, visible), pos, shell);
+                    self.handle_press_event(state, bounds, pos, shell);
                 }
             }
             Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                let active_capture = state.press.is_some() || state.scrubbing.is_some();
                 let effective_cursor =
-                    if state.press.is_some() || visible.is_some_and(|v| cursor.is_over(v)) {
+                    if active_capture || visible.is_some_and(|v| cursor.is_over(v)) {
                         cursor
                     } else {
                         mouse::Cursor::Unavailable
                     };
-                self.handle_cursor_moved_event(state, (bounds, visible), effective_cursor, shell);
+                self.handle_cursor_moved_event(state, bounds, effective_cursor, shell);
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
                 self.handle_release_event(state, shell);
@@ -1229,7 +1311,8 @@ where
             Event::Keyboard(keyboard::Event::KeyPressed {
                 key: keyboard::Key::Named(keyboard::key::Named::Escape),
                 ..
-            }) if state.press.as_ref().is_some_and(|p| p.dragging) => {
+            }) if state.scrubbing.is_some() || state.press.as_ref().is_some_and(|p| p.dragging) => {
+                state.scrubbing = None;
                 state.press = None;
                 shell.request_redraw();
                 shell.capture_event();
@@ -1247,7 +1330,7 @@ where
         _renderer: &Renderer,
     ) -> mouse::Interaction {
         let state = tree.state.downcast_ref::<DocMapWidgetState>();
-        if state.press.as_ref().is_some_and(|p| p.dragging) {
+        if state.scrubbing.is_some() || state.press.as_ref().is_some_and(|p| p.dragging) {
             return mouse::Interaction::Grabbing;
         }
         let bounds = layout.bounds();
@@ -1255,15 +1338,16 @@ where
         if visible.is_some_and(|v| cursor.is_over(v))
             && let Some(pos) = cursor.position_in(bounds)
         {
-            let vis_range = Self::visible_y_range(bounds, visible);
+            let vp = self.viewport_spec(bounds);
             let mut cache = state.cache.lock().expect("doc map cache lock");
-            cache.ensure_window(
-                &self.view.backing,
-                &self.view.collapsed_headings,
-                bounds.width,
-                vis_range,
-            );
-            if hit_test_document_map_item_index(&cache.layout, pos.y).is_some() {
+            cache.ensure_frame(&self.view.backing, &self.view.collapsed_headings, vp);
+            if cache.frame.scrollable
+                && self.handlers.on_scrub_fraction.is_some()
+                && pos.x >= bounds.width - SCRUB_RAIL_HIT_W
+            {
+                return mouse::Interaction::Pointer;
+            }
+            if hit_test_document_map_item_index(&cache.frame.layout, pos.y).is_some() {
                 return mouse::Interaction::Pointer;
             }
         }
@@ -1295,28 +1379,18 @@ where
             6.0,
         );
 
-        let vis_top = (visible.y - bounds.y - 16.0).max(0.0);
-        let vis_bot = (visible.y + visible.height - bounds.y + 16.0).max(vis_top);
-
+        let vp = self.viewport_spec(bounds);
         let state = tree.state.downcast_ref::<DocMapWidgetState>();
         let mut cache = state.cache.lock().expect("doc map cache lock");
-        cache.ensure_window(
-            &self.view.backing,
-            &self.view.collapsed_headings,
-            bounds.width,
-            vis_top..vis_bot,
-        );
-        if cache.layout.items.is_empty() {
+        cache.ensure_frame(&self.view.backing, &self.view.collapsed_headings, vp);
+        if cache.frame.layout.items.is_empty() {
             return;
         }
 
-        let start_idx = cache.layout.items.partition_point(|it| it.y_bot < vis_top);
-        let bracket_range = self
-            .view
-            .viewport_blocks
-            .as_ref()
-            .and_then(|vp| resolve_viewport_bracket_range(&cache, &self.view.backing, vp));
-
+        let content_bounds = Rectangle {
+            width: (bounds.width - SCRUB_RAIL_GUTTER_W).max(40.0),
+            ..bounds
+        };
         let dp = DrawPalette {
             ink: to_color(p.ink, 1.0),
             muted_ink: to_color(p.muted_ink, 1.0),
@@ -1332,19 +1406,34 @@ where
             focused_match_idx: self.view.focused_match_idx,
         };
 
+        let vis_top = -16.0_f32;
+        let vis_bot = bounds.height + 16.0;
+        let start_idx = cache
+            .frame
+            .layout
+            .items
+            .partition_point(|it| it.y_bot < vis_top);
+
         renderer.with_layer(visible, |renderer| {
-            if let Some(y_range) = bracket_range {
-                draw_viewport_bracket(renderer, y_range, bounds, p.accent);
+            if let Some(y_range) = cache.frame.viewport_bracket {
+                draw_viewport_bracket(renderer, y_range, content_bounds, p.accent);
             }
-            draw_hover_or_drag_highlights(renderer, state, &cache.layout, bounds, &dp);
-            for item in &cache.layout.items[start_idx..] {
+            draw_hover_or_drag_highlights(
+                renderer,
+                state,
+                &cache.frame.layout,
+                content_bounds,
+                &dp,
+            );
+            for item in &cache.frame.layout.items[start_idx..] {
                 if item.y_top > vis_bot {
                     break;
                 }
-                let pills = &cache.layout.pills[item.pill_start..item.pill_end];
-                draw_item(renderer, item, pills, bounds, &dp);
+                let pills = &cache.frame.layout.pills[item.pill_start..item.pill_end];
+                draw_item(renderer, item, pills, content_bounds, &dp);
             }
-            draw_drop_indicator(renderer, state, bounds, dp.accent);
+            draw_drop_indicator(renderer, state, content_bounds, dp.accent);
+            draw_scrub_rail(renderer, &cache.frame, bounds, state, &dp);
         });
     }
 }

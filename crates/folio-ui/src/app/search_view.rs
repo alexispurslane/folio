@@ -82,7 +82,7 @@ impl FolioApp {
             map_view: UnifiedDocumentMapView {
                 backing: DocumentMapBacking::Virtual(Arc::clone(&self.doc_map_source)),
                 collapsed_headings: self.active_collapsed_headings(),
-                viewport_blocks: self.active_viewport_blocks(),
+                camera: self.active_doc_map_camera(),
                 show_highlights: true,
                 focused_match_idx: self.search.focused_idx,
                 colors: MatchReviewColors {
@@ -92,7 +92,6 @@ impl FolioApp {
                 palette: p,
             },
             map_handlers: self.doc_map_handlers(Message::FocusSearchMatchAt),
-            minimap_scroll_id: "search-minimap-scroll",
             palette: p,
         })
     }

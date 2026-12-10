@@ -237,7 +237,11 @@ impl<Message> DocumentWidget<Message> {
             if let Some(abs_pos) = cursor.position() {
                 let local_x = abs_pos.x - bounds.x;
                 let local_y = abs_pos.y - bounds.y;
-                self.handle_drag_move(local_x, local_y, bounds.width, bounds.height);
+                if self.handle_drag_move(local_x, local_y, bounds.width, bounds.height) {
+                    shell.publish((self.on_signal)(DocumentSignal::ViewportChanged {
+                        pane_id: self.pane_id,
+                    }));
+                }
                 shell.request_redraw();
                 shell.capture_event();
             }
@@ -582,13 +586,14 @@ impl<Message> DocumentWidget<Message> {
         local_y: f32,
         viewport_width: f32,
         viewport_height: f32,
-    ) {
+    ) -> bool {
         let Ok(mut tab) = self.tab.lock() else {
-            return;
+            return false;
         };
         let Some(mode) = tab.drag_selection.clone() else {
-            return;
+            return false;
         };
+        let prev_scroll = tab.scroll_y;
         let doc_handle = tab.doc.clone();
         doc_handle.read(|doc| {
             // Gentle edge auto-scroll when dragging past top/bottom of viewport.
@@ -611,6 +616,7 @@ impl<Message> DocumentWidget<Message> {
 
             apply_selection_drag_mode(&mut tab, doc, mode, pos);
         });
+        (tab.scroll_y - prev_scroll).abs() > 0.01
     }
 
     fn handle_right_press(

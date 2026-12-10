@@ -2,10 +2,9 @@
 //! background SQLite store writer, Firefox Sync cloud helpers, favicons, and spellcheck jobs.
 
 use super::{
-    AutocompleteState, BOOKMARKS_PAGE_SIZE, ContextSpellHit, FolioApp, LeftDrawer,
-    ManualAutocompleteEntry, Message, RightDrawer,
+    AutocompleteState, BOOKMARKS_PAGE_SIZE, ContextSpellHit, FolioApp, ManualAutocompleteEntry,
+    Message, RightDrawer,
 };
-use crate::doc_map::focused_source_map_y;
 use crate::kit::rgba;
 use crate::workspace::{DocId, PaneId};
 use arc_swap::ArcSwap;
@@ -18,7 +17,7 @@ use folio_cite::{
 use folio_core::{CitationTrigger, DocPos, EditOrigin};
 use folio_spell::CheckContext;
 use folio_typo::Rect;
-use iced::widget::{Id, container, image, operation, scrollable, text};
+use iced::widget::{container, image, text};
 use iced::{Background, Border, Element, Length, Task};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -704,19 +703,6 @@ impl FolioApp {
             });
         }
 
-        if self.is_left_drawer_open(LeftDrawer::Spelling) {
-            let collapsed = self.active_collapsed_headings();
-            if let Some(pill_y) = focused_source_map_y(&self.doc_map_source, &collapsed, idx, 296.0)
-            {
-                return operation::scroll_to(
-                    Id::new("spelling-minimap-scroll"),
-                    scrollable::AbsoluteOffset {
-                        x: Some(0.0),
-                        y: Some((pill_y - 120.0).max(0.0)),
-                    },
-                );
-            }
-        }
         Task::none()
     }
 }
