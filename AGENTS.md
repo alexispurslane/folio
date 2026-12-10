@@ -74,7 +74,7 @@ Run mutation testing at every verification layer except Tier 3 (qualitative visu
 - Use `cargo-mutants` as the default automated mutation engine for Tier 1 unit logic, Tier 2 Layer 1 state/layout/buffer logic, and Tier 2 Layer 2 UI/view helpers.
 - Supplement `cargo-mutants` with targeted semantic fault injections whenever syntactic mutants cannot represent a real failure mode (for example: skipping cache invalidation in Layer 1, dropping dirty dots or Outline headings in Layer 2, miswiring a modal close handler, or leaking stale active-tab state).
 - Every viable mutant must be killed by its layer's tests, or explicitly recorded as equivalent. If a viable mutant survives, strengthen the model, check, or unit test until it dies.
-- Keep mutation runs polite on shared hardware: run a single `nice -n 15` `cargo mutants --in-place` process on a clean committed tree with `CARGO_BUILD_JOBS=$(( $(nproc) / 2 ))` and a narrow test target (`--cargo-arg=--test --cargo-arg=ui_stateful_pbt`). Do not pass `--copy-target=true` (it strips execute permissions from `aws-lc-rs`'s `build-script-build`), and never spawn unbounded parallel Cargo processes.
+- Keep mutation runs polite and OOM-safe on shared hardware: wrap the single `nice -n 15` `cargo mutants --in-place` process in `systemd-run --user --scope -p MemoryMax=6G -p MemorySwapMax=0` with `--timeout 15`, `CARGO_BUILD_JOBS=$(( $(nproc) / 2 ))`, and a narrow test target (`-- --test ui_stateful_pbt`). That isolates any infinite-allocation mutant to its own cgroup so it cannot exhaust host RAM. Do not pass `--copy-target=true` (it strips execute permissions from `aws-lc-rs`'s `build-script-build`), and never spawn unbounded parallel Cargo processes.
 
 ### Mandatory reporting after test or model changes
 
@@ -122,7 +122,8 @@ nix develop --command bash -c 'FOLIO_DICT_DIR=/tmp/folio-dict-test FOLIO_PBT_L1_
 Run bounded mutation testing on Layer 1 or Layer 2 targets (on a clean committed tree):
 
 ```bash
-nix develop --command bash -c 'FOLIO_DICT_DIR=/tmp/folio-dict-test CARGO_BUILD_JOBS=$(( $(nproc) / 2 )) nice -n 15 cargo mutants --in-place -f crates/folio-ui/src/workspace.rs -- --test ui_stateful_pbt'
+systemd-run --user --scope -p MemoryMax=6G -p MemorySwapMax=0 -- \
+  nix develop --command bash -c 'FOLIO_DICT_DIR=/tmp/folio-dict-test CARGO_BUILD_JOBS=$(( $(nproc) / 2 )) nice -n 15 cargo mutants --in-place --timeout 15 -f crates/folio-ui/src/workspace.rs -- --test ui_stateful_pbt'
 ```
 
 Build the Nix package and platform release artifacts (on `aleph`, Nix dispatches `aarch64-linux` to `nix-rosetta` and `aarch64-darwin` to `Alexiss-Mac-Studio` automatically):

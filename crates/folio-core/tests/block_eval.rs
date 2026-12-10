@@ -237,13 +237,31 @@ fn eval_all_sparse_cancels_when_sequence_advances() {
     let cache: Arc<BlockEvalCache<u64, Option<u8>>> = Arc::new(BlockEvalCache::new(64));
     let seq = Arc::new(AtomicU64::new(7));
     let cancel = EvalCancelToken::when_neq(Arc::clone(&seq), 7);
+    assert!(!cancel.is_cancelled());
+    assert!(!EvalCancelToken::never().is_cancelled());
 
+    // Matching sequence must complete without cancelling.
+    let ok = pool.eval_sparse(
+        &cache,
+        BlockEvalJob {
+            snapshot: doc.snapshot(),
+            epoch: 1,
+            cancel: cancel.clone(),
+        },
+        |_| Some(1),
+    );
+    assert_eq!(
+        ok.expect("matching sequence completes").len(),
+        doc.block_count()
+    );
+
+    // Advancing sequence mid-sweep must cancel and return None.
     let seq_trigger = Arc::clone(&seq);
     let out = pool.eval_sparse(
         &cache,
         BlockEvalJob {
             snapshot: doc.snapshot(),
-            epoch: 1,
+            epoch: 2,
             cancel,
         },
         move |_| {

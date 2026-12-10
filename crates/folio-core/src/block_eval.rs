@@ -168,14 +168,10 @@ impl BlockEvalPool {
         }
         let workers = worker_count.max(1).min(total_blocks);
         let chunk_size = total_blocks.div_ceil(workers);
-        let mut out = Vec::with_capacity(workers);
-        let mut start = 0usize;
-        while start < total_blocks {
-            let end = (start + chunk_size).min(total_blocks);
-            out.push(start..end);
-            start = end;
-        }
-        out
+        (0..total_blocks)
+            .step_by(chunk_size)
+            .map(|start| start..(start + chunk_size).min(total_blocks))
+            .collect()
     }
 
     /// Maps `f` over `items` in parallel across the pool, returning outputs in exact input order.
@@ -569,8 +565,7 @@ where
     F: Fn(&Block) -> Option<T>,
 {
     let mut matched = Vec::new();
-    let mut chunk_start = range.start;
-    while chunk_start < range.end {
+    for chunk_start in (range.start..range.end).step_by(CANCEL_CHECK_INTERVAL) {
         if cancel.is_cancelled() {
             return None;
         }
@@ -589,7 +584,6 @@ where
                 matched.push((block_idx, item));
             }
         }
-        chunk_start = chunk_end;
     }
     Some(matched)
 }
