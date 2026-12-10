@@ -290,3 +290,85 @@ fn rapid_query_superseding_cancels_stale_scans_and_publishes_latest_only() {
     assert!(!cache.meta().scanning);
     assert_eq!(cache.matches().len(), expected.len());
 }
+
+#[test]
+fn incremental_single_block_edit_split_and_merge_patch_search_without_full_rescan() {
+    let mut doc = build_large_doc(2_500);
+    let query = SearchQuery {
+        pattern: r"\bcat\b".into(),
+        replacement: "hound".into(),
+        regex_mode: true,
+        exact_case: false,
+    };
+    let ignores = Arc::new(SearchIgnoreSet::default());
+    let cache = Arc::new(SharedSearchCache::new());
+    let worker = SearchWorker::spawn(Arc::clone(&cache));
+
+    let submit_and_verify = |doc: &DocumentBuffer, query_epoch: u64| {
+        worker.submit_search(SearchRequest {
+            doc_id: 9,
+            doc_version: doc.version(),
+            query_epoch,
+            replacement_epoch: 1,
+            snapshot: doc.snapshot(),
+            viewport_blocks: 90..120,
+            query: query.clone(),
+            ignores: Arc::clone(&ignores),
+            replace_mode: false,
+        });
+        worker.wait_idle();
+        let expected = find_document_matches(doc, &query, &ignores).expect("oracle");
+        let spans = cache.matches();
+        let runs = cache.block_runs();
+        assert!(!cache.meta().scanning);
+        assert_eq!(spans.len(), expected.len());
+        for (sp, exp) in spans.iter().zip(expected.iter()) {
+            assert_eq!(sp.block_idx as usize, exp.block_idx);
+            assert_eq!(sp.raw_range(), exp.raw_range);
+        }
+        let (sum_count, _) = BlockMatchRun::range_summary(&runs, 0..doc.block_count());
+        assert_eq!(sum_count, expected.len());
+    };
+
+    // 1. Cold full scan: 1 full scan, 0 incremental patches.
+    submit_and_verify(&doc, 1);
+    assert_eq!(cache.full_scan_count(), 1);
+    assert_eq!(cache.incremental_patch_count(), 0);
+    let matches_before = cache.matches();
+
+    // 2. Edit an unmatched block (block 101 has no 'cat'): zero-copy fast path preserves Arc!
+    let end101 = doc.block_text_len(101);
+    doc.insert_text(DocPos::new(101, end101), " plain text");
+    submit_and_verify(&doc, 1);
+    assert_eq!(cache.full_scan_count(), 1);
+    assert_eq!(cache.incremental_patch_count(), 1);
+    assert!(
+        Arc::ptr_eq(&matches_before, &cache.matches()),
+        "editing an unmatched block must reuse existing matches Arc with zero allocation"
+    );
+
+    // 3. Edit block 101 to introduce 'cat': patches only block 101 without a full scan.
+    let end101 = doc.block_text_len(101);
+    doc.insert_text(DocPos::new(101, end101), " cat");
+    submit_and_verify(&doc, 1);
+    assert_eq!(cache.full_scan_count(), 1);
+    assert_eq!(cache.incremental_patch_count(), 2);
+
+    // 4. Split block 101 with smart_enter: shifts all downstream BlockMatchRuns by +1.
+    let split_off = doc.block_text_len(101) - 4;
+    doc.smart_enter(DocPos::new(101, split_off), None);
+    submit_and_verify(&doc, 1);
+    assert_eq!(cache.full_scan_count(), 1);
+    assert_eq!(cache.incremental_patch_count(), 3);
+
+    // 5. Merge block 102 back with smart_backspace: shifts downstream runs back by -1.
+    doc.smart_backspace(DocPos::new(102, 0), None);
+    submit_and_verify(&doc, 1);
+    assert_eq!(cache.full_scan_count(), 1);
+    assert_eq!(cache.incremental_patch_count(), 4);
+
+    // 6. Bumping query_epoch triggers a full parallel scan on BlockEvalPool.
+    submit_and_verify(&doc, 2);
+    assert_eq!(cache.full_scan_count(), 2);
+    assert_eq!(cache.incremental_patch_count(), 4);
+}

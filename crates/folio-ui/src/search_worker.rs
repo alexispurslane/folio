@@ -1,5 +1,6 @@
 //! Dedicated parallel off-UI-thread `SearchWorker` and lock-free `SharedSearchCache`
-//! backed by `folio_core::BlockEvalCache` and `folio_core::BlockEvalPool`.
+//! backed by `folio_core::BlockEvalCache` and `folio_core::BlockEvalPool`, with block-local
+//! incremental patching via `DocumentSnapshot::composed_delta_since`.
 //!
 //! Architecture:
 //! - Compact 12-byte `SearchMatchSpan` entries (no per-match heap `String`s in `Find` mode)
@@ -10,16 +11,19 @@
 //! - Separate lock-free `repl_cache` (`BlockEvalCache<(u64, u64), Arc<[String]>>`) populated
 //!   only in `Replace` mode and only for matched blocks, so typing in the replacement box never
 //!   invalidates or re-runs regex matching.
-//! - Viewport-first Phase 1 inline warm (`< 1 ms`), followed by one parallel `N = ceil(B / M)`
-//!   pass across `BlockEvalPool::global()` with atomic monotonic-sequence cancellation.
+//! - Block-local edits (`<= INCREMENTAL_PATCH_MAX_BLOCKS` dirty blocks) splice directly into
+//!   `(matches, block_runs)` without rescanning all `B` blocks (and reuse existing `Arc`s with
+//!   zero allocation when an unmatched block stays unmatched).
+//! - Cold or query-change scans run Phase 1 viewport inline warm (`< 1 ms`), followed by one
+//!   parallel `N = ceil(B / M)` pass across `BlockEvalPool::global()`.
 //! - Cancellable parallel `Replace All` producing a precomputed batch verified against
 //!   `doc_version` before committing one atomic undoable edit on the UI thread.
 
 use arc_swap::ArcSwap;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use folio_core::{
-    BlockEvalCache, BlockEvalPool, CompiledSearchPattern, DocumentSnapshot, EvalCancelToken,
-    SearchIgnoreSet, SearchMatchSpan, SearchQuery,
+    BlockEvalCache, BlockEvalPool, CompiledSearchPattern, ComposedBlockDelta, DocumentSnapshot,
+    EvalCancelToken, SearchIgnoreSet, SearchMatchSpan, SearchQuery,
 };
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,6 +35,10 @@ pub const SYNC_SEARCH_BLOCK_THRESHOLD: usize = 512;
 
 /// Maximum viewport blocks warmed inline on the UI thread before handing off Phase 2.
 const PHASE1_VIEWPORT_MAX_BLOCKS: usize = 128;
+
+/// Upper bound on composed dirty blocks handled via block-local incremental splice before
+/// falling back to a full `N = ceil(B / M)` parallel sweep on `BlockEvalPool`.
+const INCREMENTAL_PATCH_MAX_BLOCKS: usize = 256;
 
 /// Minimum floor capacity for the lock-free span cache (grows automatically on larger manuscripts).
 const MIN_SPAN_CACHE_CAPACITY: usize = 65_536;
@@ -79,6 +87,7 @@ impl BlockMatchRun {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SearchSnapshotMeta {
     pub doc_id: u64,
+    pub buffer_id: u64,
     pub doc_version: u64,
     pub query_epoch: u64,
     pub replacement_epoch: u64,
@@ -143,6 +152,8 @@ pub struct SharedSearchCache {
     meta: ArcSwap<SearchSnapshotMeta>,
     ready_replace_all: ArcSwap<Option<ReadyReplaceAllBatch>>,
     revision: AtomicU64,
+    full_scan_count: AtomicU64,
+    incremental_patch_count: AtomicU64,
 }
 
 impl Default for SharedSearchCache {
@@ -165,6 +176,8 @@ impl SharedSearchCache {
             meta: ArcSwap::from_pointee(SearchSnapshotMeta::default()),
             ready_replace_all: ArcSwap::from_pointee(None),
             revision: AtomicU64::new(0),
+            full_scan_count: AtomicU64::new(0),
+            incremental_patch_count: AtomicU64::new(0),
         }
     }
 
@@ -186,6 +199,16 @@ impl SharedSearchCache {
 
     pub fn revision(&self) -> u64 {
         self.revision.load(Ordering::Acquire)
+    }
+
+    /// Number of full-document scans completed by `SearchWorker`.
+    pub fn full_scan_count(&self) -> u64 {
+        self.full_scan_count.load(Ordering::Acquire)
+    }
+
+    /// Number of block-local incremental patches applied without rescanning all `B` blocks.
+    pub fn incremental_patch_count(&self) -> u64 {
+        self.incremental_patch_count.load(Ordering::Acquire)
     }
 
     /// Takes any completed async `Replace All` batch waiting for commit on the UI thread.
@@ -255,6 +278,12 @@ impl SharedSearchCache {
     }
 }
 
+struct IncrementalPatchCtx {
+    seq: u64,
+    prev_meta: SearchSnapshotMeta,
+    delta: ComposedBlockDelta,
+}
+
 enum WorkerCommand {
     Scan(Box<ScanJob>),
     WarmReplacements(Box<WarmReplacementsJob>),
@@ -270,6 +299,7 @@ struct ScanJob {
 struct WarmReplacementsJob {
     seq: u64,
     doc_id: u64,
+    buffer_id: u64,
     doc_version: u64,
     query_epoch: u64,
     replacement_epoch: u64,
@@ -288,7 +318,7 @@ struct ReplaceAllWorkerJob {
 }
 
 /// Dedicated background search coordinator (`folio-search`) dispatching `N = ceil(B / M)` block
-/// sweeps across `folio_core::BlockEvalPool::global()`.
+/// sweeps across `folio_core::BlockEvalPool::global()` and patching single-block edits inline.
 pub struct SearchWorker {
     cmd_tx: Sender<WorkerCommand>,
     cache: Arc<SharedSearchCache>,
@@ -349,15 +379,14 @@ impl SearchWorker {
             self.cache.repl_cache.clear();
         }
 
-        // If match spans for `(doc_id, doc_version, query_epoch)` are already complete,
-        // typing in the replacement box never invalidates or re-runs regex matching.
         let prev_meta = self.cache.meta();
-        if !prev_meta.scanning
+        let same_query_doc = !prev_meta.scanning
             && prev_meta.doc_id == req.doc_id
-            && prev_meta.doc_version == req.doc_version
+            && prev_meta.buffer_id == req.snapshot.buffer_id()
             && prev_meta.query_epoch == req.query_epoch
-            && self.cache.error().is_none()
-        {
+            && self.cache.error().is_none();
+
+        if same_query_doc && prev_meta.doc_version == req.doc_version {
             self.handle_replacement_epoch_only_change(seq, req, Arc::new(compiled), prev_meta);
             return;
         }
@@ -366,6 +395,23 @@ impl SearchWorker {
         self.cache
             .span_cache
             .prepare_epoch(req.query_epoch, total_blocks);
+
+        // Block-local incremental fast path: splice only the dirty blocks without rescanning all B.
+        if same_query_doc
+            && let Some(Some(delta)) = req.snapshot.composed_delta_since(prev_meta.doc_version)
+            && delta.new_len <= INCREMENTAL_PATCH_MAX_BLOCKS
+        {
+            self.apply_incremental_patch(
+                IncrementalPatchCtx {
+                    seq,
+                    prev_meta,
+                    delta,
+                },
+                req,
+                compiled,
+            );
+            return;
+        }
 
         if total_blocks <= sync_threshold {
             self.run_complete_inline_scan(seq, &req, &compiled);
@@ -385,6 +431,7 @@ impl SearchWorker {
             vp_runs,
             SearchSnapshotMeta {
                 doc_id: req.doc_id,
+                buffer_id: req.snapshot.buffer_id(),
                 doc_version: req.doc_version,
                 query_epoch: req.query_epoch,
                 replacement_epoch: req.replacement_epoch,
@@ -399,6 +446,110 @@ impl SearchWorker {
             req,
             pattern: Arc::new(compiled),
         })));
+    }
+
+    fn apply_incremental_patch(
+        &self,
+        patch_ctx: IncrementalPatchCtx,
+        req: SearchRequest,
+        pattern: CompiledSearchPattern,
+    ) {
+        let IncrementalPatchCtx {
+            seq,
+            prev_meta,
+            delta,
+        } = patch_ctx;
+        let total = req.snapshot.block_count();
+        let dirty_range = delta.start_block..delta.new_end().min(total);
+        let dirty_matched = self.cache.span_cache.eval_range_sparse_inline(
+            &req.snapshot,
+            dirty_range,
+            &req.query_epoch,
+            |block| {
+                let found = pattern.find_block_spans(block, &req.ignores);
+                (!found.is_empty()).then(|| Arc::<[(u32, u32)]>::from(found))
+            },
+        );
+
+        let prev_matches = self.cache.matches();
+        let prev_runs = self.cache.block_runs();
+        let patched = splice_search_matches(&prev_matches, &prev_runs, delta, &dirty_matched);
+        let (active_matches, active_runs) = match patched {
+            Some((next_m, next_r)) => (Arc::new(next_m), Arc::new(next_r)),
+            None => (prev_matches, prev_runs),
+        };
+
+        let same_repl_ready =
+            prev_meta.replacement_epoch == req.replacement_epoch && prev_meta.replacements_ready;
+        let mut replacements_ready = false;
+        let mut need_bg_repls = false;
+        if req.replace_mode {
+            if same_repl_ready || active_runs.is_empty() {
+                if !dirty_matched.is_empty() {
+                    let epoch = (req.query_epoch, req.replacement_epoch);
+                    self.cache
+                        .repl_cache
+                        .prepare_epoch(epoch, active_runs.len());
+                    let dirty_runs =
+                        dirty_runs_in_slice(&active_runs, delta.start_block..delta.new_end());
+                    let ctx = ReplInlineCtx {
+                        cache: &self.cache.repl_cache,
+                        snapshot: &req.snapshot,
+                        pattern: &pattern,
+                        template: &req.query.replacement,
+                        epoch,
+                        matches: &active_matches,
+                    };
+                    warm_replacements_slice(&ctx, dirty_runs, &EvalCancelToken::never());
+                }
+                replacements_ready = true;
+            } else {
+                need_bg_repls = true;
+            }
+        }
+
+        let next_meta = SearchSnapshotMeta {
+            doc_id: req.doc_id,
+            buffer_id: req.snapshot.buffer_id(),
+            doc_version: req.doc_version,
+            query_epoch: req.query_epoch,
+            replacement_epoch: req.replacement_epoch,
+            scanning: false,
+            replacements_ready,
+        };
+        {
+            let _guard = self.cache.publish_lock.lock().expect("search publish lock");
+            if self.cache.latest_search_seq.load(Ordering::Acquire) != seq {
+                return;
+            }
+            self.cache.matches.store(Arc::clone(&active_matches));
+            self.cache.block_runs.store(Arc::clone(&active_runs));
+            self.cache.error.store(Arc::new(None));
+            self.cache.meta.store(Arc::new(next_meta));
+            self.cache
+                .incremental_patch_count
+                .fetch_add(1, Ordering::Release);
+            self.cache.revision.fetch_add(1, Ordering::Release);
+        }
+
+        if need_bg_repls {
+            self.submitted_scan_seq.store(seq, Ordering::Release);
+            let _ = self.cmd_tx.send(WorkerCommand::WarmReplacements(Box::new(
+                WarmReplacementsJob {
+                    seq,
+                    doc_id: req.doc_id,
+                    buffer_id: req.snapshot.buffer_id(),
+                    doc_version: req.doc_version,
+                    query_epoch: req.query_epoch,
+                    replacement_epoch: req.replacement_epoch,
+                    snapshot: req.snapshot,
+                    pattern: Arc::new(pattern),
+                    replacement_template: Arc::from(req.query.replacement.as_str()),
+                    runs: active_runs,
+                    matches: active_matches,
+                },
+            )));
+        }
     }
 
     fn compile_or_publish_empty(
@@ -416,6 +567,7 @@ impl SearchWorker {
             seq,
             SearchSnapshotMeta {
                 doc_id: req.doc_id,
+                buffer_id: req.snapshot.buffer_id(),
                 doc_version: req.doc_version,
                 query_epoch: req.query_epoch,
                 replacement_epoch: req.replacement_epoch,
@@ -458,6 +610,7 @@ impl SearchWorker {
             || runs.is_empty();
         let next_meta = SearchSnapshotMeta {
             doc_id: req.doc_id,
+            buffer_id: req.snapshot.buffer_id(),
             doc_version: req.doc_version,
             query_epoch: req.query_epoch,
             replacement_epoch: req.replacement_epoch,
@@ -480,6 +633,7 @@ impl SearchWorker {
             WarmReplacementsJob {
                 seq,
                 doc_id: req.doc_id,
+                buffer_id: req.snapshot.buffer_id(),
                 doc_version: req.doc_version,
                 query_epoch: req.query_epoch,
                 replacement_epoch: req.replacement_epoch,
@@ -515,19 +669,22 @@ impl SearchWorker {
             warm_replacements_slice(&ctx, &runs, &EvalCancelToken::never());
             replacements_ready = true;
         }
-        self.cache.publish_results(
+        if self.cache.publish_results(
             seq,
             spans,
             runs,
             SearchSnapshotMeta {
                 doc_id: req.doc_id,
+                buffer_id: req.snapshot.buffer_id(),
                 doc_version: req.doc_version,
                 query_epoch: req.query_epoch,
                 replacement_epoch: req.replacement_epoch,
                 scanning: false,
                 replacements_ready,
             },
-        );
+        ) {
+            self.cache.full_scan_count.fetch_add(1, Ordering::Release);
+        }
     }
 
     /// Cancels any active background scan and clears published outputs.
@@ -679,6 +836,7 @@ impl SearchWorkerLoop {
             all_runs,
             SearchSnapshotMeta {
                 doc_id: job.req.doc_id,
+                buffer_id: job.req.snapshot.buffer_id(),
                 doc_version: job.req.doc_version,
                 query_epoch: job.req.query_epoch,
                 replacement_epoch: job.req.replacement_epoch,
@@ -686,11 +844,15 @@ impl SearchWorkerLoop {
                 replacements_ready: false,
             },
         );
+        if published {
+            self.cache.full_scan_count.fetch_add(1, Ordering::Release);
+        }
 
         if published && job.req.replace_mode && !cancel.is_cancelled() {
             let warm_job = WarmReplacementsJob {
                 seq: job.seq,
                 doc_id: job.req.doc_id,
+                buffer_id: job.req.snapshot.buffer_id(),
                 doc_version: job.req.doc_version,
                 query_epoch: job.req.query_epoch,
                 replacement_epoch: job.req.replacement_epoch,
@@ -735,6 +897,7 @@ impl SearchWorkerLoop {
         }
         self.cache.meta.store(Arc::new(SearchSnapshotMeta {
             doc_id: job.doc_id,
+            buffer_id: job.buffer_id,
             doc_version: job.doc_version,
             query_epoch: job.query_epoch,
             replacement_epoch: job.replacement_epoch,
@@ -815,6 +978,7 @@ impl SearchWorkerLoop {
         let meta = self.cache.meta();
         if !meta.scanning
             && meta.doc_id == job.req.doc_id
+            && meta.buffer_id == job.req.snapshot.buffer_id()
             && meta.doc_version == job.req.doc_version
             && meta.query_epoch == job.req.query_epoch
         {
@@ -850,6 +1014,89 @@ struct ReplParallelJob {
     runs: Arc<Vec<BlockMatchRun>>,
     matches: Arc<Vec<SearchMatchSpan>>,
     cancel: EvalCancelToken,
+}
+
+fn dirty_runs_in_slice(runs: &[BlockMatchRun], range: Range<usize>) -> &[BlockMatchRun] {
+    let start = runs.partition_point(|r| (r.block_idx as usize) < range.start);
+    let end = runs.partition_point(|r| (r.block_idx as usize) < range.end);
+    &runs[start..end]
+}
+
+fn splice_search_matches(
+    prev_matches: &[SearchMatchSpan],
+    prev_runs: &[BlockMatchRun],
+    delta: ComposedBlockDelta,
+    dirty_matched: &[(usize, BlockSpanList)],
+) -> Option<(Vec<SearchMatchSpan>, Vec<BlockMatchRun>)> {
+    let lo = delta.start_block;
+    let old_end = delta.old_end();
+    let shift = delta.block_shift();
+
+    let run_lo = prev_runs.partition_point(|r| (r.block_idx as usize) < lo);
+    let run_hi = prev_runs.partition_point(|r| (r.block_idx as usize) < old_end);
+    let match_lo = prev_runs
+        .get(run_lo)
+        .map_or(prev_matches.len(), |r| r.first_match as usize);
+    let match_hi = prev_runs
+        .get(run_hi)
+        .map_or(prev_matches.len(), |r| r.first_match as usize);
+
+    // Zero-allocation fast path: in-block edit where replaced slice stays completely unmatched.
+    if shift == 0 && run_lo == run_hi && dirty_matched.is_empty() {
+        return None;
+    }
+
+    let dirty_match_count: usize = dirty_matched.iter().map(|(_, list)| list.len()).sum();
+    let total_matches = match_lo + dirty_match_count + (prev_matches.len() - match_hi);
+    let total_runs = run_lo + dirty_matched.len() + (prev_runs.len() - run_hi);
+
+    let mut next_matches = Vec::with_capacity(total_matches);
+    let mut next_runs = Vec::with_capacity(total_runs);
+
+    next_matches.extend_from_slice(&prev_matches[..match_lo]);
+    next_runs.extend_from_slice(&prev_runs[..run_lo]);
+
+    for (block_idx, list) in dirty_matched {
+        if let (Ok(b_u32), Ok(first_u32), Ok(count_u32)) = (
+            u32::try_from(*block_idx),
+            u32::try_from(next_matches.len()),
+            u32::try_from(list.len()),
+        ) {
+            next_runs.push(BlockMatchRun {
+                block_idx: b_u32,
+                first_match: first_u32,
+                count: count_u32,
+            });
+            for &(s, e) in list.iter() {
+                next_matches.push(SearchMatchSpan {
+                    block_idx: b_u32,
+                    start: s,
+                    end: e,
+                });
+            }
+        }
+    }
+
+    let match_delta = next_matches.len() as isize - match_hi as isize;
+    for r in &prev_runs[run_hi..] {
+        next_runs.push(BlockMatchRun {
+            block_idx: (r.block_idx as isize + shift) as u32,
+            first_match: (r.first_match as isize + match_delta) as u32,
+            count: r.count,
+        });
+    }
+    if shift == 0 {
+        next_matches.extend_from_slice(&prev_matches[match_hi..]);
+    } else {
+        for sp in &prev_matches[match_hi..] {
+            next_matches.push(SearchMatchSpan {
+                block_idx: (sp.block_idx as isize + shift) as u32,
+                start: sp.start,
+                end: sp.end,
+            });
+        }
+    }
+    Some((next_matches, next_runs))
 }
 
 fn assemble_matched_spans(

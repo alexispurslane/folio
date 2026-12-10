@@ -1372,3 +1372,120 @@ fn large_document_parallel_spell_worker_keeps_cache_intact_past_16k_blocks() {
     assert!(cache.block_spans(gen10, 1).is_some());
     assert!(cache.block_spans(gen_tail, 1).is_some());
 }
+
+#[test]
+fn spell_worker_patches_edits_splits_and_merges_incrementally_without_full_resweep() {
+    use folio_core::{BlockData, DocPos};
+
+    let dict = Arc::new(SpellDictionary::from_entries([
+        ("the", 1),
+        ("of", 1),
+        ("mind", 1),
+        ("philosophy", 1),
+        ("ontology", 1),
+        ("phenomenology", 1),
+        ("hylomorphism", 1),
+        ("late", 1),
+        ("closing", 1),
+        ("note", 1),
+        ("perception", 1),
+    ]));
+    let cache = Arc::new(SharedSpellCache::new());
+    let worker = SpellWorker::spawn(Arc::clone(&dict), Arc::clone(&cache));
+
+    let mut blocks = Vec::with_capacity(2_500);
+    for i in 0..2_500usize {
+        let text = match i {
+            5 => "The philosohy of mind.",
+            2_000 => "Late hylomoprhism closing note.",
+            _ => "The phenomenology of perception.",
+        };
+        blocks.push(BlockData::text(text));
+    }
+    let mut doc = DocumentBuffer::from_blocks(blocks);
+    let submit = |doc: &DocumentBuffer, epoch: u64| {
+        worker.submit(SpellJob {
+            snapshot: doc.snapshot(),
+            viewport_blocks: 490..515,
+            dict_epoch: epoch,
+            personal: Arc::new(HashSet::new()),
+            session_ignore: Arc::new(HashSet::new()),
+            cited_authors: Arc::new(HashSet::new()),
+            enabled: true,
+        });
+        wait_for_worker_settle(&worker, "spell job must settle");
+    };
+
+    // 1. Initial cold sweep performs 1 full sweep, 0 incremental patches.
+    submit(&doc, 1);
+    assert_eq!(cache.full_sweep_count(), 1);
+    assert_eq!(cache.incremental_patch_count(), 0);
+    let summary = || -> Vec<(usize, String)> {
+        cache
+            .doc_issues()
+            .iter()
+            .map(|it| (it.block, it.word.clone()))
+            .collect()
+    };
+    assert_eq!(
+        summary(),
+        vec![(5, "philosohy".into()), (2_000, "hylomoprhism".into())]
+    );
+
+    // 2. Single-block edit adds a misspelling at block 500 -> incremental patch, NO full sweep.
+    let end500 = doc.block_text_len(500);
+    doc.insert_text(DocPos::new(500, end500), " ontolgy");
+    submit(&doc, 1);
+    assert_eq!(cache.full_sweep_count(), 1);
+    assert_eq!(cache.incremental_patch_count(), 1);
+    assert_eq!(
+        summary(),
+        vec![
+            (5, "philosohy".into()),
+            (500, "ontolgy".into()),
+            (2_000, "hylomoprhism".into()),
+        ]
+    );
+
+    // 3. smart_enter split at block 500 shifts tail issue from 2_000 -> 2_001 incrementally.
+    let split_off = doc.block_text_len(500) - 8;
+    doc.smart_enter(DocPos::new(500, split_off), None);
+    submit(&doc, 1);
+    assert_eq!(cache.full_sweep_count(), 1);
+    assert_eq!(cache.incremental_patch_count(), 2);
+    assert_eq!(
+        summary(),
+        vec![
+            (5, "philosohy".into()),
+            (501, "ontolgy".into()),
+            (2_001, "hylomoprhism".into()),
+        ]
+    );
+
+    // 4. smart_backspace merge at block 501 shifts tail issue back from 2_001 -> 2_000 incrementally.
+    doc.smart_backspace(DocPos::new(501, 0), None);
+    submit(&doc, 1);
+    assert_eq!(cache.full_sweep_count(), 1);
+    assert_eq!(cache.incremental_patch_count(), 3);
+    assert_eq!(
+        summary(),
+        vec![
+            (5, "philosohy".into()),
+            (500, "ontolgy".into()),
+            (2_000, "hylomoprhism".into()),
+        ]
+    );
+
+    // 5. Bumping dict_epoch forces a full parallel sweep on BlockEvalPool.
+    submit(&doc, 2);
+    assert_eq!(cache.full_sweep_count(), 2);
+    assert_eq!(cache.incremental_patch_count(), 3);
+    assert_eq!(
+        summary(),
+        vec![
+            (5, "philosohy".into()),
+            (500, "ontolgy".into()),
+            (2_000, "hylomoprhism".into()),
+        ]
+    );
+}

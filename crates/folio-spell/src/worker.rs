@@ -1,5 +1,6 @@
 //! Dedicated parallel off-UI-thread `SpellWorker` and lock-free `SharedSpellCache` backed by
-//! `folio_core::BlockEvalCache` and `folio_core::BlockEvalPool`.
+//! `folio_core::BlockEvalCache` and `folio_core::BlockEvalPool`, with block-local incremental
+//! patching via `DocumentSnapshot::composed_delta_since`.
 
 use crate::dict::{CheckContext, SpellDictionary};
 use crate::ngram::DocNgramModel;
@@ -8,7 +9,9 @@ use crate::tokenize::{
 };
 use arc_swap::ArcSwap;
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use folio_core::{BlockData, BlockEvalCache, DocumentSnapshot, EvalCancelToken};
+use folio_core::{
+    BlockData, BlockEvalCache, ComposedBlockDelta, DocumentSnapshot, EvalCancelToken,
+};
 use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
@@ -24,6 +27,10 @@ const MAX_NGRAM_SAMPLE_BLOCKS: usize = 1_024;
 
 /// Minimum floor capacity for the lock-free spellcheck span cache (grows automatically on larger files).
 const MIN_SPELL_CACHE_CAPACITY: usize = 65_536;
+
+/// Upper bound on composed dirty blocks handled via block-local incremental splice before
+/// falling back to a full `N = ceil(B / M)` parallel sweep on `BlockEvalPool`.
+const INCREMENTAL_PATCH_MAX_BLOCKS: usize = 256;
 
 /// Frequency (in blocks) at which bounded n-gram and small-doc minimap loops check cancellation.
 const CANCEL_CHECK_INTERVAL: usize = 256;
@@ -59,6 +66,8 @@ pub struct SharedSpellCache {
     minimap: ArcSwap<DocumentMinimap>,
     ngrams: ArcSwap<DocNgramModel>,
     revision: AtomicU64,
+    full_sweep_count: AtomicU64,
+    incremental_patch_count: AtomicU64,
 }
 
 impl Default for SharedSpellCache {
@@ -76,6 +85,8 @@ impl SharedSpellCache {
             minimap: ArcSwap::from_pointee(DocumentMinimap::default()),
             ngrams: ArcSwap::from_pointee(DocNgramModel::default()),
             revision: AtomicU64::new(0),
+            full_sweep_count: AtomicU64::new(0),
+            incremental_patch_count: AtomicU64::new(0),
         }
     }
 
@@ -105,6 +116,16 @@ impl SharedSpellCache {
     /// Monotonic revision counter bumped whenever visible or document-wide results change.
     pub fn revision(&self) -> u64 {
         self.revision.load(Ordering::Acquire)
+    }
+
+    /// Number of full-document parallel sweeps completed by `SpellWorker`.
+    pub fn full_sweep_count(&self) -> u64 {
+        self.full_sweep_count.load(Ordering::Acquire)
+    }
+
+    /// Number of block-local incremental patches completed by `SpellWorker` without rescanning `B` blocks.
+    pub fn incremental_patch_count(&self) -> u64 {
+        self.incremental_patch_count.load(Ordering::Acquire)
     }
 
     /// Verifies underlying lock-free cache invariants on demand.
@@ -152,6 +173,7 @@ impl SpellWorker {
             cache,
             submitted_seq: Arc::clone(&submitted_seq),
             completed_seq: Arc::clone(&completed_seq),
+            last_published: None,
         };
 
         let handle = thread::Builder::new()
@@ -179,16 +201,24 @@ impl SpellWorker {
     }
 }
 
+#[derive(Clone, Copy)]
+struct LastSpellState {
+    buffer_id: u64,
+    version: u64,
+    dict_epoch: u64,
+}
+
 struct SpellWorkerLoop {
     job_rx: Receiver<(u64, SpellJob)>,
     dict: Arc<SpellDictionary>,
     cache: Arc<SharedSpellCache>,
     submitted_seq: Arc<AtomicU64>,
     completed_seq: Arc<AtomicU64>,
+    last_published: Option<LastSpellState>,
 }
 
 impl SpellWorkerLoop {
-    fn run(self) {
+    fn run(mut self) {
         while let Ok((mut seq, mut job)) = self.job_rx.recv() {
             // Coalesce queued jobs so rapid typing only checks the newest snapshot.
             while let Ok((newer_seq, newer_job)) = self.job_rx.try_recv() {
@@ -203,8 +233,9 @@ impl SpellWorkerLoop {
         self.submitted_seq.load(Ordering::Acquire) != seq
     }
 
-    fn process_job(&self, seq: u64, job: SpellJob) {
+    fn process_job(&mut self, seq: u64, job: SpellJob) {
         if !job.enabled || self.dict.is_empty() {
+            self.last_published = None;
             self.cache.clear_outputs();
             self.completed_seq.store(seq, Ordering::Release);
             return;
@@ -219,12 +250,96 @@ impl SpellWorkerLoop {
             cited_authors: &job.cited_authors,
         };
 
+        if self.try_incremental_patch(seq, &job, &ctx) {
+            return;
+        }
+
         self.warm_viewport(seq, &job, &ctx);
         if self.is_superseded(seq) {
             return;
         }
 
         self.sweep_document(seq, &job, &ctx);
+    }
+
+    /// Block-local fast path: when `job.snapshot` evolved from `self.last_published` through
+    /// a small composed splice (`<= INCREMENTAL_PATCH_MAX_BLOCKS`), evaluate only those dirty
+    /// blocks and splice `doc_issues` in `O(log I)` without walking all `B` blocks.
+    fn try_incremental_patch(&mut self, seq: u64, job: &SpellJob, ctx: &CheckContext<'_>) -> bool {
+        let Some(last) = self.last_published else {
+            return false;
+        };
+        if last.buffer_id != job.snapshot.buffer_id() || last.dict_epoch != job.dict_epoch {
+            return false;
+        }
+        let Some(maybe_delta) = job.snapshot.composed_delta_since(last.version) else {
+            return false;
+        };
+        let Some(delta) = maybe_delta else {
+            // Exact same version and epoch: warm any newly scrolled viewport blocks only.
+            self.warm_viewport(seq, job, ctx);
+            if !self.is_superseded(seq) {
+                self.completed_seq.store(seq, Ordering::Release);
+            }
+            return true;
+        };
+        if delta.new_len > INCREMENTAL_PATCH_MAX_BLOCKS {
+            return false;
+        }
+
+        let dirty_range = delta.start_block..delta.new_end().min(job.snapshot.block_count());
+        let dirty_matched = self.cache.spans.eval_range_sparse_inline(
+            &job.snapshot,
+            dirty_range.clone(),
+            &job.dict_epoch,
+            |block| {
+                let spans = check_block_spans_only(&block.data, &self.dict, ctx);
+                (!spans.is_empty()).then(|| Arc::from(spans))
+            },
+        );
+        if self.is_superseded(seq) {
+            return true;
+        }
+
+        let prev_issues = self.cache.doc_issues();
+        if let Some(patched_issues) = splice_spell_issues(&prev_issues, delta, &dirty_matched) {
+            self.cache.doc_issues.store(Arc::new(patched_issues));
+        }
+
+        let total = job.snapshot.block_count();
+        if total <= MAX_LEGACY_MINIMAP_BLOCKS {
+            let prev_map = self.cache.minimap();
+            let patched_map =
+                splice_small_doc_minimap(&prev_map, delta, &job.snapshot, &self.dict, ctx);
+            self.cache.minimap.store(Arc::new(patched_map));
+            let ngrams = self.build_bounded_ngrams(seq, job, ctx, total);
+            if self.is_superseded(seq) {
+                return true;
+            }
+            self.cache.ngrams.store(Arc::new(ngrams));
+        } else if !dirty_range.is_empty() {
+            let mut next_ngrams = (*self.cache.ngrams()).clone();
+            record_range_ngrams(
+                &mut next_ngrams,
+                &job.snapshot,
+                dirty_range,
+                &self.dict,
+                ctx,
+            );
+            self.cache.ngrams.store(Arc::new(next_ngrams));
+        }
+
+        self.last_published = Some(LastSpellState {
+            buffer_id: job.snapshot.buffer_id(),
+            version: job.snapshot.version,
+            dict_epoch: job.dict_epoch,
+        });
+        self.cache
+            .incremental_patch_count
+            .fetch_add(1, Ordering::Release);
+        self.cache.revision.fetch_add(1, Ordering::Release);
+        self.completed_seq.store(seq, Ordering::Release);
+        true
     }
 
     /// Phase 1: Viewport blocks FIRST (< 0.5 ms) so visible red squiggles land immediately.
@@ -250,7 +365,7 @@ impl SpellWorkerLoop {
     /// Phase 2: Single parallel `N = ceil(B / M)` pass on `BlockEvalPool::global()` reusing
     /// lock-free cached generations while assembling `DocSpellIssue`, bounded `DocNgramModel`,
     /// and small-doc `DocumentMinimap`.
-    fn sweep_document(&self, seq: u64, job: &SpellJob, ctx: &CheckContext<'_>) {
+    fn sweep_document(&mut self, seq: u64, job: &SpellJob, ctx: &CheckContext<'_>) {
         let total = job.snapshot.block_count();
         let Some(all_issues) = self.collect_issues_parallel(seq, job) else {
             return;
@@ -279,6 +394,12 @@ impl SpellWorkerLoop {
         self.cache.doc_issues.store(Arc::new(all_issues));
         self.cache.minimap.store(Arc::new(minimap));
         self.cache.ngrams.store(Arc::new(ngrams));
+        self.last_published = Some(LastSpellState {
+            buffer_id: job.snapshot.buffer_id(),
+            version: job.snapshot.version,
+            dict_epoch: job.dict_epoch,
+        });
+        self.cache.full_sweep_count.fetch_add(1, Ordering::Release);
         self.cache.revision.fetch_add(1, Ordering::Release);
         self.completed_seq.store(seq, Ordering::Release);
     }
@@ -371,6 +492,88 @@ impl SpellWorkerLoop {
         Some(DocumentMinimap {
             blocks: mini_blocks,
         })
+    }
+}
+
+fn splice_spell_issues(
+    prev: &[DocSpellIssue],
+    delta: ComposedBlockDelta,
+    dirty_matched: &[(usize, Arc<[SpellSpan]>)],
+) -> Option<Vec<DocSpellIssue>> {
+    let lo = delta.start_block;
+    let old_end = delta.old_end();
+    let shift = delta.block_shift();
+
+    let cut_lo = prev.partition_point(|it| it.block < lo);
+    let cut_hi = prev.partition_point(|it| it.block < old_end);
+
+    let mut dirty_issues = Vec::new();
+    for (block_idx, spans) in dirty_matched {
+        push_block_issues(&mut dirty_issues, *block_idx, spans);
+    }
+
+    if shift == 0 && prev[cut_lo..cut_hi] == dirty_issues[..] {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(cut_lo + dirty_issues.len() + (prev.len() - cut_hi));
+    out.extend_from_slice(&prev[..cut_lo]);
+    out.extend(dirty_issues);
+    for it in &prev[cut_hi..] {
+        let mut shifted = it.clone();
+        shifted.block = (shifted.block as isize + shift) as usize;
+        out.push(shifted);
+    }
+    Some(out)
+}
+
+fn splice_small_doc_minimap(
+    prev: &DocumentMinimap,
+    delta: ComposedBlockDelta,
+    snapshot: &DocumentSnapshot,
+    dict: &SpellDictionary,
+    ctx: &CheckContext<'_>,
+) -> DocumentMinimap {
+    let total = snapshot.block_count();
+    let lo = delta.start_block.min(prev.blocks.len());
+    let old_end = delta.old_end().min(prev.blocks.len());
+    let new_end = delta.new_end().min(total);
+    let shift = delta.block_shift();
+
+    let mut blocks = Vec::with_capacity(total);
+    blocks.extend_from_slice(&prev.blocks[..lo]);
+    for (offset, block) in snapshot.iter_blocks(lo..new_end).enumerate() {
+        let (_, mini_words) = check_block_spelling(&block.data, dict, ctx);
+        blocks.push(MiniBlock {
+            block_idx: lo + offset,
+            is_heading: matches!(block.data, BlockData::Heading { .. }),
+            words: Arc::from(mini_words),
+        });
+    }
+    for mb in &prev.blocks[old_end..] {
+        let mut shifted = mb.clone();
+        shifted.block_idx = (shifted.block_idx as isize + shift) as usize;
+        blocks.push(shifted);
+    }
+    DocumentMinimap { blocks }
+}
+
+fn record_range_ngrams(
+    ngrams: &mut DocNgramModel,
+    snapshot: &DocumentSnapshot,
+    range: Range<usize>,
+    dict: &SpellDictionary,
+    ctx: &CheckContext<'_>,
+) {
+    let mut block_tokens: Vec<String> = Vec::new();
+    for block in snapshot.iter_blocks(range) {
+        block_tokens.clear();
+        visit_valid_words(&block.data, dict, ctx, &mut |word| {
+            block_tokens.push(word.to_owned());
+        });
+        if !block_tokens.is_empty() {
+            ngrams.record_tokens(&block_tokens);
+        }
     }
 }
 
