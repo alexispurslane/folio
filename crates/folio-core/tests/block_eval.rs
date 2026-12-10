@@ -523,6 +523,34 @@ fn snapshot_composed_delta_tracks_single_edits_splits_merges_and_coalesced_seque
         }))
     );
 
+    // Coalesced edits expanding LEFT (edit block 3 then split block 1) and RIGHT (edit block 0 then edit block 3).
+    let v_lr = doc.version();
+    doc.insert_text(DocPos::new(3, 0), "L");
+    doc.smart_enter(DocPos::new(1, 1), None);
+    assert_eq!(
+        doc.snapshot().composed_delta_since(v_lr),
+        Some(Some(ComposedBlockDelta {
+            start_block: 1,
+            old_len: 3,
+            new_len: 4,
+        }))
+    );
+
+    let v_right = doc.version();
+    doc.insert_text(DocPos::new(0, 0), "R");
+    doc.insert_text(DocPos::new(4, 0), "Z");
+    assert_eq!(
+        doc.snapshot().composed_delta_since(v_right),
+        Some(Some(ComposedBlockDelta {
+            start_block: 0,
+            old_len: 5,
+            new_len: 5,
+        }))
+    );
+
+    // Future version ahead of snapshot returns None.
+    assert_eq!(doc.snapshot().composed_delta_since(doc.version() + 5), None);
+
     // More than 64 versions elapsing exceeds retained history and returns None (full sweep fallback).
     let v_before_burst = doc.version();
     for _ in 0..70 {

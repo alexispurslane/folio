@@ -1381,6 +1381,7 @@ fn spell_worker_patches_edits_splits_and_merges_incrementally_without_full_reswe
         ("the", 1),
         ("of", 1),
         ("mind", 1),
+        ("haecceity", 1),
         ("philosophy", 1),
         ("ontology", 1),
         ("phenomenology", 1),
@@ -1397,6 +1398,7 @@ fn spell_worker_patches_edits_splits_and_merges_incrementally_without_full_reswe
     for i in 0..2_500usize {
         let text = match i {
             5 => "The philosohy of mind.",
+            501 => "The ontolgy of mind.",
             2_000 => "Late hylomoprhism closing note.",
             _ => "The phenomenology of perception.",
         };
@@ -1429,27 +1431,39 @@ fn spell_worker_patches_edits_splits_and_merges_incrementally_without_full_reswe
     };
     assert_eq!(
         summary(),
-        vec![(5, "philosohy".into()), (2_000, "hylomoprhism".into())]
-    );
-
-    // 2. Single-block edit adds a misspelling at block 500 -> incremental patch, NO full sweep.
-    let end500 = doc.block_text_len(500);
-    doc.insert_text(DocPos::new(500, end500), " ontolgy");
-    submit(&doc, 1);
-    assert_eq!(cache.full_sweep_count(), 1);
-    assert_eq!(cache.incremental_patch_count(), 1);
-    assert_eq!(
-        summary(),
         vec![
             (5, "philosohy".into()),
-            (500, "ontolgy".into()),
+            (501, "ontolgy".into()),
             (2_000, "hylomoprhism".into()),
         ]
     );
+    assert!(cache.minimap().blocks.is_empty());
 
-    // 3. smart_enter split at block 500 shifts tail issue from 2_000 -> 2_001 incrementally.
-    let split_off = doc.block_text_len(500) - 8;
-    doc.smart_enter(DocPos::new(500, split_off), None);
+    // 1b. Redundant same-version submit completes without resweeping or incrementing patch count.
+    submit(&doc, 1);
+    assert_eq!(cache.full_sweep_count(), 1);
+    assert_eq!(cache.incremental_patch_count(), 0);
+
+    // 1c. Editing an already-clean block with a valid word reuses doc_issues Arc and updates ngrams.
+    let issues_before_clean = cache.doc_issues();
+    let end500_clean = doc.block_text_len(500);
+    doc.insert_text(DocPos::new(500, end500_clean), " haecceity");
+    submit(&doc, 1);
+    assert_eq!(cache.full_sweep_count(), 1);
+    assert_eq!(cache.incremental_patch_count(), 1);
+    assert!(
+        Arc::ptr_eq(&issues_before_clean, &cache.doc_issues()),
+        "clean in-block edit must keep doc_issues Arc unchanged"
+    );
+    assert!(cache.minimap().blocks.is_empty());
+    assert_eq!(
+        cache.ngrams().best_unigram_completion("haecc"),
+        Some("haecceity")
+    );
+
+    // 2. Single-block edit adds a misspelling at block 500 without losing adjacent block 501's issue.
+    let end500 = doc.block_text_len(500);
+    doc.insert_text(DocPos::new(500, end500), " ontolgy");
     submit(&doc, 1);
     assert_eq!(cache.full_sweep_count(), 1);
     assert_eq!(cache.incremental_patch_count(), 2);
@@ -1457,13 +1471,15 @@ fn spell_worker_patches_edits_splits_and_merges_incrementally_without_full_reswe
         summary(),
         vec![
             (5, "philosohy".into()),
+            (500, "ontolgy".into()),
             (501, "ontolgy".into()),
-            (2_001, "hylomoprhism".into()),
+            (2_000, "hylomoprhism".into()),
         ]
     );
 
-    // 4. smart_backspace merge at block 501 shifts tail issue back from 2_001 -> 2_000 incrementally.
-    doc.smart_backspace(DocPos::new(501, 0), None);
+    // 3. smart_enter split at block 500 shifts blocks 501 -> 502 and 2_000 -> 2_001 incrementally.
+    let split_off = doc.block_text_len(500) - 8;
+    doc.smart_enter(DocPos::new(500, split_off), None);
     submit(&doc, 1);
     assert_eq!(cache.full_sweep_count(), 1);
     assert_eq!(cache.incremental_patch_count(), 3);
@@ -1471,21 +1487,96 @@ fn spell_worker_patches_edits_splits_and_merges_incrementally_without_full_reswe
         summary(),
         vec![
             (5, "philosohy".into()),
-            (500, "ontolgy".into()),
-            (2_000, "hylomoprhism".into()),
+            (501, "ontolgy".into()),
+            (502, "ontolgy".into()),
+            (2_001, "hylomoprhism".into()),
         ]
     );
 
-    // 5. Bumping dict_epoch forces a full parallel sweep on BlockEvalPool.
-    submit(&doc, 2);
-    assert_eq!(cache.full_sweep_count(), 2);
-    assert_eq!(cache.incremental_patch_count(), 3);
+    // 4. smart_backspace merge at block 501 shifts downstream issues back by -1 incrementally.
+    doc.smart_backspace(DocPos::new(501, 0), None);
+    submit(&doc, 1);
+    assert_eq!(cache.full_sweep_count(), 1);
+    assert_eq!(cache.incremental_patch_count(), 4);
     assert_eq!(
         summary(),
         vec![
             (5, "philosohy".into()),
             (500, "ontolgy".into()),
+            (501, "ontolgy".into()),
             (2_000, "hylomoprhism".into()),
         ]
+    );
+}
+
+#[test]
+fn spell_worker_incremental_patch_respects_256_block_cap_epoch_and_small_minimap() {
+    use folio_core::{BlockData, DocPos};
+
+    let dict = Arc::new(SpellDictionary::from_entries([
+        ("the", 1),
+        ("of", 1),
+        ("mind", 1),
+        ("ontology", 1),
+        ("phenomenology", 1),
+        ("perception", 1),
+    ]));
+    let cache = Arc::new(SharedSpellCache::new());
+    let worker = SpellWorker::spawn(Arc::clone(&dict), Arc::clone(&cache));
+    let submit = |doc: &DocumentBuffer, epoch: u64| {
+        worker.submit(SpellJob {
+            snapshot: doc.snapshot(),
+            viewport_blocks: 0..20,
+            dict_epoch: epoch,
+            personal: Arc::new(HashSet::new()),
+            session_ignore: Arc::new(HashSet::new()),
+            cited_authors: Arc::new(HashSet::new()),
+            enabled: true,
+        });
+        wait_for_worker_settle(&worker, "spell job must settle");
+    };
+
+    let mut doc =
+        DocumentBuffer::from_blocks(vec![
+            BlockData::text("The phenomenology of perception.");
+            2_000
+        ]);
+    submit(&doc, 1);
+    assert_eq!(cache.full_sweep_count(), 1);
+    assert_eq!(cache.incremental_patch_count(), 0);
+
+    // 256-block splice stays incremental; 257-block splice falls back to a full sweep.
+    let insert_256 = vec![BlockData::text("The phenomenology of perception."); 256];
+    doc.replace_blocks_without_undo(100, 0, &insert_256);
+    submit(&doc, 1);
+    assert_eq!(cache.full_sweep_count(), 1);
+    assert_eq!(cache.incremental_patch_count(), 1);
+
+    let insert_257 = vec![BlockData::text("The phenomenology of perception."); 257];
+    doc.replace_blocks_without_undo(100, 0, &insert_257);
+    submit(&doc, 1);
+    assert_eq!(cache.full_sweep_count(), 2);
+    assert_eq!(cache.incremental_patch_count(), 1);
+
+    // Bumping dict_epoch forces a full parallel sweep on BlockEvalPool.
+    submit(&doc, 2);
+    assert_eq!(cache.full_sweep_count(), 3);
+    assert_eq!(cache.incremental_patch_count(), 1);
+
+    // Small document (<= 1,024 blocks) updates legacy DocumentMinimap incrementally on edit.
+    let mut small_doc = DocumentBuffer::from_blocks(vec![
+        BlockData::text("The phenomenology of perception."),
+        BlockData::text("The mind of perception."),
+    ]);
+    submit(&small_doc, 2);
+    assert_eq!(cache.minimap().blocks.len(), 2);
+    let end_s0 = small_doc.block_text_len(0);
+    small_doc.insert_text(DocPos::new(0, end_s0), " ontolgy");
+    submit(&small_doc, 2);
+    assert_eq!(cache.incremental_patch_count(), 2);
+    assert_eq!(cache.minimap().blocks.len(), 2);
+    assert!(
+        cache.minimap().blocks[0].words.iter().any(|w| w.is_error),
+        "small-doc incremental patch must update legacy DocumentMinimap error flags"
     );
 }
