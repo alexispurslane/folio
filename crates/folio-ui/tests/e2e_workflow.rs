@@ -73,6 +73,7 @@ fn e2e_frame_params(
         scroll_y,
         scale_factor: 1.0,
         theme: PaperTheme::PaperLight,
+        surface: folio_ui::PaneSurface::Paper,
         typo: TypographyConfig::default(),
         raster_mode: RasterMode::Grayscale,
         focus_dimming: FocusDimmingMode::Off,

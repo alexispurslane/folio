@@ -198,6 +198,25 @@ impl WorkspaceLayout {
         }
     }
 
+    /// Returns `(pane_id, tabs, active_tab)` for the currently focused leaf pane, whether
+    /// the workspace has one pane or multiple split panes.
+    pub fn focused_leaf(&self) -> Option<(PaneId, &[TabEntry], usize)> {
+        fn find(node: &PaneNode, target: PaneId) -> Option<(PaneId, &[TabEntry], usize)> {
+            match node {
+                PaneNode::Leaf {
+                    pane_id,
+                    tabs,
+                    active_tab,
+                } if *pane_id == target => Some((*pane_id, tabs.as_slice(), *active_tab)),
+                PaneNode::Leaf { .. } => None,
+                PaneNode::Split { first, second, .. } => {
+                    find(first, target).or_else(|| find(second, target))
+                }
+            }
+        }
+        find(&self.root, self.focused_pane)
+    }
+
     pub fn open_tab_in_pane(
         &mut self,
         pane_id: PaneId,

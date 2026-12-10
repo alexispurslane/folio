@@ -10,8 +10,8 @@ use crate::render_list::{
 use crate::workspace::{DropZone, PaneId, PaneNode, SplitAxis, TabEntry};
 use folio_core::BlockType;
 use iced::widget::{
-    Id, button, column, container, image, mouse_area, opaque, pin, row, rule, scrollable, space,
-    stack, text,
+    Id, button, column, container, image, mouse_area, opaque, pin, row, scrollable, space, stack,
+    text,
 };
 use iced::{Alignment, Background, Border, Color, Element, Length, Shadow, Vector, mouse};
 use std::sync::{Arc, Mutex};
@@ -29,12 +29,13 @@ impl FolioApp {
                 let second_portion = 100 - first_portion;
                 let a = self.view_pane_node(first);
                 let b = self.view_pane_node(second);
+                let p = self.theme.palette();
                 match axis {
                     SplitAxis::Vertical => row![
                         container(a)
                             .width(Length::FillPortion(first_portion))
                             .height(Length::Fill),
-                        rule::vertical(1),
+                        kit::faint_seam_v(p),
                         container(b)
                             .width(Length::FillPortion(second_portion))
                             .height(Length::Fill),
@@ -46,7 +47,7 @@ impl FolioApp {
                         container(a)
                             .width(Length::Fill)
                             .height(Length::FillPortion(first_portion)),
-                        rule::horizontal(1),
+                        kit::faint_seam_h(p),
                         container(b)
                             .width(Length::Fill)
                             .height(Length::FillPortion(second_portion)),
@@ -70,14 +71,22 @@ impl FolioApp {
         tabs: &'a [TabEntry],
         active_tab: usize,
     ) -> Element<'a, Message> {
-        let p = self.theme.palette();
         let is_focused = self.workspace.focused_pane == pane_id;
-        let tab_bar = (!self.workspace.is_single_pane())
-            .then(|| self.view_pane_tab_bar(pane_id, tabs, active_tab, is_focused));
+        let single_pane = self.workspace.is_single_pane();
+        let hold_unfocused_header = self
+            .dragging_tab
+            .as_ref()
+            .is_some_and(|d| d.from_pane == pane_id && !d.from_was_focused);
+        let is_recessed = !single_pane && !is_focused;
+        // Tonal Focus Wash: the focused pane's tabs live in the single top titlebar, while
+        // unfocused split panes show a compact quiet header directly on their recessed wash.
+        let tab_bar = (!single_pane && (!is_focused || hold_unfocused_header))
+            .then(|| self.view_pane_tab_bar(pane_id, tabs, active_tab, false));
 
         let active_entry = tabs.get(active_tab);
         let active_tab_arc = active_entry.and_then(|e| self.tab_models.get(&e.tab_id));
-        let canvas = self.view_pane_document_canvas(pane_id, is_focused, active_tab_arc);
+        let canvas =
+            self.view_pane_document_canvas(pane_id, is_focused, is_recessed, active_tab_arc);
         let mut layers = stack![canvas];
 
         let visible_images = active_tab_arc
@@ -114,7 +123,7 @@ impl FolioApp {
             .clip(true);
 
         let pane_body: Element<'_, Message> = if let Some(bar) = tab_bar {
-            column![bar, kit::hairline_h(p.border), clipped_layers]
+            column![bar, clipped_layers]
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .into()
@@ -147,18 +156,6 @@ impl FolioApp {
         } else {
             space::horizontal().into()
         };
-        let focus_bar_color = if is_focused {
-            kit::rgba(p.accent)
-        } else {
-            Color::TRANSPARENT
-        };
-        let focus_strip = container(space::horizontal())
-            .width(Length::Fill)
-            .height(Length::Fixed(2.0))
-            .style(move |_| container::Style {
-                background: Some(Background::Color(focus_bar_color)),
-                ..container::Style::default()
-            });
         let tabs_scroller = scrollable(
             row![
                 self.view_tab_pill_list(pane_id, tabs, active_tab, is_focused),
@@ -174,19 +171,21 @@ impl FolioApp {
         let tab_row = row![tabs_scroller, self.view_new_tab_button(pane_id)]
             .spacing(4)
             .align_y(Alignment::Center);
-        container(column![
-            focus_strip,
-            container(tab_row).padding([4, 10]).width(Length::Fill),
-        ])
-        .width(Length::Fill)
-        .style(move |_| kit::flat_surface(p.chrome_bg))
-        .into()
+        container(tab_row)
+            .id(Id::from(format!("pane-recessed-header-{}", pane_id.0)))
+            .height(Length::Fixed(28.0))
+            .padding([3, 12])
+            .width(Length::Fill)
+            .align_y(Alignment::Center)
+            .style(move |_| kit::flat_surface(p.paper_recessed))
+            .into()
     }
 
     fn view_pane_document_canvas<'a>(
         &'a self,
         pane_id: PaneId,
         is_focused: bool,
+        is_recessed: bool,
         active_tab_arc: Option<&'a Arc<Mutex<LiveTabModel>>>,
     ) -> Element<'a, Message> {
         let drag_for_pane = self.block_drag.as_ref().filter(|d| d.pane_id == pane_id);
@@ -217,7 +216,8 @@ impl FolioApp {
                 .with_block_menu_open(self.block_menu.is_some())
                 .with_block_drag_pending(drag_for_pane.is_some())
                 .with_spellcheck_enabled(self.spellcheck_enabled)
-                .with_typewriter_scroll(self.typewriter_scroll),
+                .with_typewriter_scroll(self.typewriter_scroll)
+                .with_recessed_surface(is_recessed),
             focused_editor_pane: Arc::clone(&self.input.focused_editor_pane),
             block_drag_active: drag_for_pane.filter(|d| d.moved).map(|d| d.from_block),
             drop_indicator_y: drag_for_pane.and_then(|d| d.drop_indicator_y),

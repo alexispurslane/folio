@@ -17,7 +17,7 @@ impl FolioApp {
         let workspace_view = self.view_pane_node(&self.workspace.root);
         let center_col = column![
             self.view_center_titlebar(),
-            kit::hairline_h(palette.border),
+            kit::faint_seam_h(palette),
             container(workspace_view)
                 .id(Id::new("workspace-root"))
                 .width(Length::Fill)
@@ -286,9 +286,13 @@ impl FolioApp {
 
         bar = bar.push(kit::subtle_v_sep(p.border));
 
-        if let Some((pane_id, tabs, active_tab)) = self.workspace.single_pane_leaf() {
-            let is_focused = self.workspace.focused_pane == pane_id;
-            if tabs.len() == 1 && !is_dragging {
+        let single_pane = self.workspace.is_single_pane();
+        let dragging_from_unfocused = self
+            .dragging_tab
+            .as_ref()
+            .is_some_and(|d| !d.from_was_focused);
+        if let Some((pane_id, tabs, active_tab)) = self.workspace.focused_leaf() {
+            if single_pane && tabs.len() == 1 && !is_dragging {
                 let entry = &tabs[0];
                 let label = if entry.dirty {
                     format!("{} ·", entry.title)
@@ -309,8 +313,12 @@ impl FolioApp {
                 .on_double_click(Message::WindowToggleMaximize)
                 .on_right_press(Message::WindowSystemMenu);
                 bar = bar.push(title_el).push(self.view_titlebar_drag_spacer());
+            } else if dragging_from_unfocused {
+                // Keep the newly focused pane's tabs stationary in its recessed header until
+                // pointer release so clicking an unfocused tab never shifts the layout mid-click.
+                bar = bar.push(self.view_titlebar_drag_spacer());
             } else {
-                bar = bar.push(self.view_tab_pills(pane_id, tabs, active_tab, is_focused));
+                bar = bar.push(self.view_tab_pills(pane_id, tabs, active_tab, true));
 
                 let tail_slot = DropZone::TabSlot(tabs.len());
                 let tail_area: Element<'_, Message> = if is_dragging {
@@ -325,13 +333,7 @@ impl FolioApp {
                 bar = bar.push(tail_area);
             }
         } else {
-            let active_title = self
-                .active_document()
-                .map(|d| d.title.as_str())
-                .unwrap_or("Folio");
-            bar = bar
-                .push(text(active_title).size(12.0).color(kit::rgba(p.muted_ink)))
-                .push(self.view_titlebar_drag_spacer());
+            bar = bar.push(self.view_titlebar_drag_spacer());
         }
 
         bar = bar.push(kit::with_id(
@@ -384,7 +386,7 @@ impl FolioApp {
             .align_y(Alignment::Center)
             .style(move |_| {
                 kit::rounded_surface(
-                    p.chrome_bg,
+                    p.paper,
                     iced::border::Radius {
                         top_left,
                         top_right,
@@ -445,32 +447,46 @@ impl FolioApp {
                 entry.title.clone()
             };
 
-            let close_icon = icons::icon_svg(icons::CLOSE_SVG, 11.0, kit::rgba(p.muted_ink));
+            let text_col = if is_focused {
+                if is_active {
+                    kit::rgba(p.ink)
+                } else {
+                    kit::rgba(p.muted_ink)
+                }
+            } else if is_active {
+                kit::rgba(p.muted_ink)
+            } else {
+                kit::rgba_alpha(p.muted_ink, 0.65)
+            };
+            let close_icon = icons::icon_svg(
+                icons::CLOSE_SVG,
+                10.5,
+                kit::rgba_alpha(p.muted_ink, if is_focused { 0.85 } else { 0.55 }),
+            );
             let pill_content = row![
                 text(label)
-                    .size(12.0)
+                    .size(if is_focused { 12.0 } else { 11.5 })
                     .wrapping(text::Wrapping::None)
-                    .color(kit::rgba(if is_active { p.ink } else { p.muted_ink })),
+                    .color(text_col),
                 button(close_icon)
                     .padding([2, 3])
                     .style(move |_, status| kit::menu_row_style(status, p))
                     .on_press(Message::CloseTab(pane_id, idx)),
             ]
-            .spacing(5)
+            .spacing(4)
             .align_y(Alignment::Center);
 
-            let pill = container(pill_content).padding([4, 9]).style(move |_| {
+            let pad = if is_focused { [4, 9] } else { [2, 6] };
+            let pill = container(pill_content).padding(pad).style(move |_| {
                 let bg = if is_drop_hovered {
                     kit::rgba(p.selection)
-                } else if is_active {
-                    kit::rgba(p.paper)
+                } else if is_active && is_focused {
+                    kit::active_tab_pill_bg(p)
                 } else {
                     Color::TRANSPARENT
                 };
                 let (border_col, border_w) = if is_drop_hovered {
                     (kit::rgba(p.accent), 1.5)
-                } else if is_active && is_focused {
-                    (kit::rgba(p.border), 1.0)
                 } else {
                     (Color::TRANSPARENT, 0.0)
                 };
@@ -479,9 +495,9 @@ impl FolioApp {
                     border: Border {
                         color: border_col,
                         width: border_w,
-                        radius: 6.0.into(),
+                        radius: 5.0.into(),
                     },
-                    text_color: Some(kit::rgba(if is_active { p.ink } else { p.muted_ink })),
+                    text_color: Some(text_col),
                     ..container::Style::default()
                 }
             });

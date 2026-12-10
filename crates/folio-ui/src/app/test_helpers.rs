@@ -9,8 +9,8 @@ use crate::doc_widget::{
     is_buffer_mutating_command,
 };
 use crate::render_list::{
-    CitationFrameCtx, DocumentFrameParams, FrameRenderResources, PreparedDocumentFrame,
-    SpellFrameParams, UiBlockCache, build_document_frame_with_citations,
+    CitationFrameCtx, DocumentFrameParams, FrameRenderResources, PaneSurface,
+    PreparedDocumentFrame, SpellFrameParams, UiBlockCache, build_document_frame_with_citations,
 };
 use crate::settings::PanelSettings;
 use crate::workspace::PaneId;
@@ -644,6 +644,7 @@ impl FolioApp {
             scroll_y: tab.scroll_y,
             scale_factor: 1.0,
             theme: self.theme,
+            surface: PaneSurface::Paper,
             typo: self.typo.clone(),
             raster_mode: self.raster_mode,
             focus_dimming: self.focus_dimming,

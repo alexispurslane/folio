@@ -51,7 +51,7 @@ pub use doc_widget::{
 };
 pub use render_list::{
     BlockQuadStyleKey, CachedBlockQuads, DocumentFrameParams, FocusDimmingMode,
-    FrameRenderResources, GpuQuad, LocalCitationRect, PreparedDocumentFrame,
+    FrameRenderResources, GpuQuad, LocalCitationRect, PaneSurface, PreparedDocumentFrame,
     SearchHighlightOverlay, SearchHighlightSpan, SpellFrameParams, UiBlockCache, VisibleBlockRect,
     VisibleCitationRect, VisibleImageRect, build_document_frame, citation_popup_rect,
     compute_image_display_rect, resolve_gripper_target,

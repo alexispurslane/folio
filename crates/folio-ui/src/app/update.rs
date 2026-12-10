@@ -369,6 +369,7 @@ impl FolioApp {
                 self.focus_editor()
             }
             Message::TabDragStart(pane_id, tab_idx, title) => {
+                let from_was_focused = self.workspace.focused_pane == pane_id;
                 self.workspace.select_tab(pane_id, tab_idx);
                 let sole_tab = self.workspace.is_single_pane()
                     && self
@@ -382,6 +383,7 @@ impl FolioApp {
                         from_pane: pane_id,
                         from_tab_idx: tab_idx,
                         title,
+                        from_was_focused,
                     });
                 }
                 self.hovered_drop = None;

@@ -251,6 +251,18 @@ impl std::fmt::Debug for SpellFrameParams {
     }
 }
 
+/// Background surface tone for a rendered document pane.
+///
+/// Active panes (and single-pane workspaces) render on pure `Paper`. Unfocused split panes
+/// render on `Recessed` so subpixel LCD glyph blending matches the quieter matte wash with
+/// zero edge halos.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum PaneSurface {
+    #[default]
+    Paper,
+    Recessed,
+}
+
 /// Parameters controlling how one document viewport frame is rendered.
 #[derive(Debug, Clone)]
 pub struct DocumentFrameParams {
@@ -259,6 +271,7 @@ pub struct DocumentFrameParams {
     pub scroll_y: f64,
     pub scale_factor: f32,
     pub theme: PaperTheme,
+    pub surface: PaneSurface,
     pub typo: TypographyConfig,
     pub raster_mode: RasterMode,
     pub focus_dimming: FocusDimmingMode,
@@ -301,6 +314,7 @@ pub struct PreparedDocumentFrame {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BlockQuadStyleKey {
     pub theme: PaperTheme,
+    pub surface: PaneSurface,
     pub scale_bits: u32,
     pub raster_mode: RasterMode,
     pub atlas_epoch: u64,
@@ -512,7 +526,10 @@ pub fn build_document_frame_with_citations<F>(
 where
     F: Fn(&[CitationToken]) -> Option<String>,
 {
-    let palette = params.theme.palette();
+    let mut palette = params.theme.palette();
+    if params.surface == PaneSurface::Recessed {
+        palette.paper = palette.paper_recessed;
+    }
     let scale = params.scale_factor.max(0.5);
     let frame_typo = clamped_frame_typography(&params.typo, params.viewport_width);
     let margin_x = ((params.viewport_width - frame_typo.measure_px) * 0.5).max(48.0);

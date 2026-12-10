@@ -285,6 +285,10 @@ pub(super) struct DraggedTab {
     pub(super) from_pane: PaneId,
     pub(super) from_tab_idx: usize,
     pub(super) title: String,
+    /// Whether `from_pane` was already the focused pane when the drag started.
+    /// Keeping a previously unfocused pane's header stable until pointer release prevents
+    /// clicking an unfocused tab from shifting the document canvas underneath the pointer.
+    pub(super) from_was_focused: bool,
 }
 
 /// Homologous presentation data for one row in the `[@` autocomplete popup, shared by both

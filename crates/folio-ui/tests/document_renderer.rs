@@ -42,6 +42,7 @@ fn builds_visible_viewport_frame_on_200000_word_document_without_shaping_offscre
         scroll_y: doc.block_y_offset(1250),
         scale_factor: 1.0,
         theme: PaperTheme::PaperLight,
+        surface: folio_ui::PaneSurface::Paper,
         typo: TypographyConfig::default(),
         raster_mode: RasterMode::Grayscale,
         focus_dimming: FocusDimmingMode::Paragraph,
@@ -132,6 +133,7 @@ fn renders_gfm_tables_display_math_rules_citations_and_lcd_subpixel_quads() {
         scroll_y: 0.0,
         scale_factor: 1.0,
         theme: PaperTheme::DarkInk,
+        surface: folio_ui::PaneSurface::Paper,
         typo: TypographyConfig::default(),
         raster_mode: RasterMode::LcdSubpixel,
         focus_dimming: FocusDimmingMode::Off,
@@ -204,6 +206,7 @@ fn selection_highlight_expands_continuously_through_spaces_and_across_blocks() {
         scroll_y: 0.0,
         scale_factor: 1.0,
         theme: PaperTheme::PaperLight,
+        surface: folio_ui::PaneSurface::Paper,
         typo: TypographyConfig::default(),
         raster_mode: RasterMode::Grayscale,
         focus_dimming: FocusDimmingMode::Off,
@@ -299,6 +302,7 @@ fn caret_hidden_when_active_block_scrolls_off_screen() {
         scroll_y: doc.block_y_offset(20),
         scale_factor: 1.0,
         theme: PaperTheme::PaperLight,
+        surface: folio_ui::PaneSurface::Paper,
         typo: TypographyConfig::default(),
         raster_mode: RasterMode::Grayscale,
         focus_dimming: FocusDimmingMode::Off,
@@ -359,6 +363,7 @@ fn editing_paragraph_keeps_lower_blocks_stable_without_vertical_bounce() {
         scroll_y: 0.0,
         scale_factor: 1.5,
         theme: PaperTheme::PaperLight,
+        surface: folio_ui::PaneSurface::Paper,
         typo: TypographyConfig::default(),
         raster_mode: RasterMode::Grayscale,
         focus_dimming: FocusDimmingMode::Off,
@@ -467,6 +472,7 @@ fn selected_blocks_render_whole_block_highlights_and_hide_caret() {
         scroll_y: 0.0,
         scale_factor: 1.0,
         theme: PaperTheme::PaperLight,
+        surface: folio_ui::PaneSurface::Paper,
         typo: TypographyConfig::default(),
         raster_mode: RasterMode::Grayscale,
         focus_dimming: FocusDimmingMode::Off,
@@ -543,6 +549,7 @@ fn image_block_emits_aspect_preserved_rect_even_when_focused() {
         scroll_y: 0.0,
         scale_factor: 1.0,
         theme: PaperTheme::PaperLight,
+        surface: folio_ui::PaneSurface::Paper,
         typo: TypographyConfig::default(),
         raster_mode: RasterMode::Grayscale,
         focus_dimming: FocusDimmingMode::Off,
@@ -623,6 +630,7 @@ fn bibliography_entry_renders_with_hanging_indent_and_no_blinking_caret() {
         scroll_y: 0.0,
         scale_factor: 1.0,
         theme: PaperTheme::PaperLight,
+        surface: folio_ui::PaneSurface::Paper,
         typo,
         raster_mode: RasterMode::Grayscale,
         focus_dimming: FocusDimmingMode::Off,
@@ -712,4 +720,83 @@ fn bibliography_entry_renders_with_hanging_indent_and_no_blinking_caret() {
         accent_bars, 1,
         "focused BibliographyEntry should show its subtle left accent bar"
     );
+}
+
+#[test]
+fn recessed_pane_surface_uses_paper_recessed_fill_and_glyph_bg_without_cache_leakage() {
+    let mut doc = DocumentBuffer::from_markdown("Primary prose.\n\nReference paragraph.");
+    let session = EditorSession::new();
+    let fonts = FontLibrary::load_default();
+    let mut layout = ParagraphLayoutEngine::new(fonts);
+    let mut atlas = GlyphAtlas::new(1024, 1024);
+    let cache = UiBlockCache::new();
+
+    for theme in PaperTheme::all() {
+        let p = theme.palette();
+        assert_ne!(
+            p.paper, p.paper_recessed,
+            "theme {theme:?} must have distinct paper and paper_recessed colors"
+        );
+        let mk_params = |surface| DocumentFrameParams {
+            viewport_width: 640.0,
+            viewport_height: 480.0,
+            scroll_y: 0.0,
+            scale_factor: 1.0,
+            theme,
+            surface,
+            typo: TypographyConfig::default(),
+            raster_mode: RasterMode::LcdSubpixel,
+            focus_dimming: FocusDimmingMode::Off,
+            typewriter_scroll: false,
+            ime_preedit: None,
+            show_caret: false,
+            drop_indicator_y: None,
+            dragging_block: None,
+            selected_blocks: BTreeSet::new(),
+            image_dimensions: HashMap::new(),
+            labels_epoch: 0,
+            spell: folio_ui::SpellFrameParams::default(),
+            search_highlights: None,
+        };
+
+        let paper_frame = build_document_frame(
+            &mut doc,
+            &session,
+            FrameRenderResources {
+                layout_engine: &mut layout,
+                math_engine: None,
+                atlas: &mut atlas,
+                block_cache: &cache,
+            },
+            &mk_params(folio_ui::PaneSurface::Paper),
+            |_| None,
+        );
+        let recessed_frame = build_document_frame(
+            &mut doc,
+            &session,
+            FrameRenderResources {
+                layout_engine: &mut layout,
+                math_engine: None,
+                atlas: &mut atlas,
+                block_cache: &cache,
+            },
+            &mk_params(folio_ui::PaneSurface::Recessed),
+            |_| None,
+        );
+
+        assert_eq!(paper_frame.quads[0].fg_color, p.paper);
+        assert_eq!(recessed_frame.quads[0].fg_color, p.paper_recessed);
+        let recessed_glyphs: Vec<_> = recessed_frame
+            .quads
+            .iter()
+            .filter(|q| q.kind == 1 || q.kind == 2)
+            .collect();
+        assert!(!recessed_glyphs.is_empty());
+        assert!(
+            recessed_glyphs
+                .iter()
+                .all(|q| q.bg_color == p.paper_recessed),
+            "all glyph quads on a recessed pane must blend against paper_recessed (theme={theme:?})"
+        );
+    }
 }

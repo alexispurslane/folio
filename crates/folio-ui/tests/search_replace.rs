@@ -357,6 +357,7 @@ fn document_frame_renders_search_match_and_focused_match_highlight_quads() {
         scroll_y: 0.0,
         scale_factor: 1.0,
         theme: PaperTheme::PaperLight,
+        surface: folio_ui::PaneSurface::Paper,
         typo: TypographyConfig::default(),
         raster_mode: RasterMode::Grayscale,
         focus_dimming: FocusDimmingMode::Off,

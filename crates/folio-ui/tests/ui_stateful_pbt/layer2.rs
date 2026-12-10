@@ -352,6 +352,20 @@ fn assert_iced_view_reflects_app_state(app: &FolioApp, step: usize) {
         assert!(actual_norm.approx_eq(pane.rect, 0.025));
         pixel_rects.push((pane.pane_id, pb));
 
+        let header_id = format!("pane-recessed-header-{}", pane.pane_id.0);
+        if snap.is_single_pane || pane.pane_id == snap.focused_pane {
+            assert!(
+                sim.find(iced_test::selector::id(header_id.clone()))
+                    .is_err(),
+                "step {step}: focused or single pane must not render {header_id}"
+            );
+        } else {
+            assert!(
+                sim.find(iced_test::selector::id(header_id.clone())).is_ok(),
+                "step {step}: unfocused split pane missing recessed header {header_id}"
+            );
+        }
+
         for (title, dirty) in &pane.tabs {
             let expected_label = if *dirty {
                 format!("{title} ·")
@@ -641,20 +655,20 @@ fn run_tab_drag_interaction(
         }
     }
     let snap_ready = app.inspect_ui_state();
-    let target_pane = &snap_ready.panes[target_pane_slot % snap_ready.panes.len()];
-    let target_pane_id = target_pane.pane_id;
-    let target_tab_title = snap_ready
+    let source_pane = snap_ready
         .panes
         .iter()
         .find(|p| p.tabs.len() >= 2)
         .or_else(|| snap_ready.panes.first())
-        .and_then(|p| {
-            p.tabs.last().map(
-                |(t, dirty)| {
-                    if *dirty { format!("{t} ·") } else { t.clone() }
-                },
-            )
-        })
+        .expect("at least one pane");
+    let target_tab_title = source_pane
+        .tabs
+        .last()
+        .map(
+            |(t, dirty)| {
+                if *dirty { format!("{t} ·") } else { t.clone() }
+            },
+        )
         .expect("at least one tab");
 
     let press_msgs: Vec<Message> = {
@@ -673,6 +687,21 @@ fn run_tab_drag_interaction(
     if !app.inspect_ui_state().overlays.is_dragging_tab {
         return;
     }
+
+    // Pick a valid drop target pane: any pane except a 1-tab pane dropping onto itself.
+    let snap_dragging = app.inspect_ui_state();
+    let from_pane = snap_dragging.focused_pane;
+    let valid_targets: Vec<PaneId> = snap_dragging
+        .panes
+        .iter()
+        .filter(|p| p.pane_id != from_pane || p.tabs.len() > 1)
+        .map(|p| p.pane_id)
+        .collect();
+    let Some(&target_pane_id) = valid_targets.get(target_pane_slot % valid_targets.len().max(1))
+    else {
+        let _ = app.update(Message::TabDragCancel);
+        return;
+    };
 
     let zone_slug = match zone {
         SimDropZone::Top => "top",

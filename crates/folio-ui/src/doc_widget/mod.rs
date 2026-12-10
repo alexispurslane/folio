@@ -12,7 +12,7 @@ pub(crate) use geometry::{check_trigger, is_buffer_mutating_command};
 pub(crate) use input::{accept_active_word_ghost_in_tab, insert_text_at_cursor};
 
 use crate::render_list::{
-    CitationFrameCtx, DocumentFrameParams, FocusDimmingMode, FrameRenderResources,
+    CitationFrameCtx, DocumentFrameParams, FocusDimmingMode, FrameRenderResources, PaneSurface,
     SearchHighlightOverlay, SpellFrameParams, UiBlockCache, VisibleBlockRect, VisibleCitationRect,
     VisibleImageRect, build_document_frame_with_citations,
 };
@@ -358,6 +358,7 @@ impl DocumentWidgetFlags {
     pub const BLOCK_DRAG_PENDING: Self = Self(1 << 4);
     pub const SPELLCHECK_ENABLED: Self = Self(1 << 5);
     pub const TYPEWRITER_SCROLL: Self = Self(1 << 6);
+    pub const RECESSED_SURFACE: Self = Self(1 << 7);
 
     pub const fn bits(&self) -> u8 {
         self.0
@@ -389,6 +390,10 @@ impl DocumentWidgetFlags {
 
     pub const fn with_typewriter_scroll(self, enabled: bool) -> Self {
         self.with_flag(Self::TYPEWRITER_SCROLL, enabled)
+    }
+
+    pub const fn with_recessed_surface(self, enabled: bool) -> Self {
+        self.with_flag(Self::RECESSED_SURFACE, enabled)
     }
 
     const fn with_flag(self, flag: Self, enabled: bool) -> Self {
@@ -425,6 +430,10 @@ impl DocumentWidgetFlags {
 
     pub const fn is_typewriter_scroll(&self) -> bool {
         (self.0 & Self::TYPEWRITER_SCROLL.0) != 0
+    }
+
+    pub const fn is_recessed_surface(&self) -> bool {
+        (self.0 & Self::RECESSED_SURFACE.0) != 0
     }
 }
 
@@ -631,6 +640,11 @@ where
             scroll_y: tab.scroll_y,
             scale_factor,
             theme: self.theme,
+            surface: if self.flags.is_recessed_surface() {
+                PaneSurface::Recessed
+            } else {
+                PaneSurface::Paper
+            },
             typo: self.typo.clone(),
             raster_mode: self.raster_mode,
             focus_dimming: self.focus_dimming,

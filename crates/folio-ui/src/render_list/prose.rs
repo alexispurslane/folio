@@ -129,6 +129,7 @@ where
     let oy_round = (spec.origin.1 * ctx.scale).round();
     let mut style_key = BlockQuadStyleKey {
         theme: ctx.params.theme,
+        surface: ctx.params.surface,
         scale_bits: ctx.scale.to_bits(),
         raster_mode: ctx.params.raster_mode,
         atlas_epoch: ctx.atlas.epoch(),

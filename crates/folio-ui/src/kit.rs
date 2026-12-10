@@ -259,6 +259,37 @@ pub fn hairline_v<'a, Message: 'a>(border_col: [f32; 4]) -> Element<'a, Message>
         .into()
 }
 
+/// Whisper-faint 1 px horizontal seam for quiet chrome and split-pane edges.
+pub fn faint_seam_h<'a, Message: 'a>(p: ThemePalette) -> Element<'a, Message> {
+    let col = rgba_alpha(p.ink, 0.06);
+    container(space::horizontal())
+        .width(Length::Fill)
+        .height(Length::Fixed(1.0))
+        .style(move |_| container::Style {
+            background: Some(Background::Color(col)),
+            ..container::Style::default()
+        })
+        .into()
+}
+
+/// Whisper-faint 1 px vertical seam between adjacent split panes.
+pub fn faint_seam_v<'a, Message: 'a>(p: ThemePalette) -> Element<'a, Message> {
+    let col = rgba_alpha(p.ink, 0.06);
+    container(space::vertical())
+        .width(Length::Fixed(1.0))
+        .height(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(col)),
+            ..container::Style::default()
+        })
+        .into()
+}
+
+/// Soft borderless fill for the active tab pill in the unified top bar.
+pub fn active_tab_pill_bg(p: ThemePalette) -> Color {
+    rgba_alpha(p.ink, if is_dark_palette(p) { 0.085 } else { 0.055 })
+}
+
 /// Short 16 px vertical separator for toolbar button groups.
 pub fn subtle_v_sep<'a, Message: 'a>(border_col: [f32; 4]) -> Element<'a, Message> {
     container(space::vertical())

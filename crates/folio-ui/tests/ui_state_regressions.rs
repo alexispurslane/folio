@@ -346,6 +346,7 @@ fn end_of_document_frame_clamps_scroll_and_never_renders_blank_after_height_shri
         typo: TypographyConfig::default(),
         raster_mode: RasterMode::Grayscale,
         theme: PaperTheme::PaperLight,
+        surface: folio_ui::PaneSurface::Paper,
         focus_dimming: FocusDimmingMode::Off,
         typewriter_scroll: false,
         show_caret: false,
@@ -399,13 +400,20 @@ fn narrow_split_pane_keeps_new_tab_button_inside_pane_bounds_and_clickable() {
             command: EditorCommand::SplitPaneRight,
         }));
     }
-    let focused = app.workspace.focused_pane;
+    let narrow_pane = app.workspace.focused_pane;
+    // Focus the wide leftmost pane so the narrow (~121 px) rightmost pane renders its
+    // recessed header and we verify its '+' button stays strictly inside the narrow bounds.
+    let wide_pane = app.inspect_ui_state().panes[0].pane_id;
+    assert_ne!(wide_pane, narrow_pane);
+    let _ = app.update(Message::Document(DocumentSignal::Focused {
+        pane_id: wide_pane.0,
+    }));
     let tabs_before = app
         .workspace
-        .tabs_of(focused)
+        .tabs_of(narrow_pane)
         .map_or(0, <[folio_ui::TabEntry]>::len);
-    let pane_id_str = format!("workspace-pane-{}", focused.0);
-    let btn_id_str = format!("pane-new-tab-{}", focused.0);
+    let pane_id_str = format!("workspace-pane-{}", narrow_pane.0);
+    let btn_id_str = format!("pane-new-tab-{}", narrow_pane.0);
 
     let mut sim = Simulator::with_size(
         iced::Settings::default(),
@@ -431,15 +439,15 @@ fn narrow_split_pane_keeps_new_tab_button_inside_pane_bounds_and_clickable() {
     let msgs: Vec<Message> = sim.into_messages().collect();
     assert!(
         msgs.iter()
-            .any(|m| matches!(m, Message::NewTabInPane(pid) if *pid == focused)),
-        "clicking '+' in narrow pane must emit Message::NewTabInPane({focused:?}), got {msgs:?}"
+            .any(|m| matches!(m, Message::NewTabInPane(pid) if *pid == narrow_pane)),
+        "clicking '+' in narrow pane must emit Message::NewTabInPane({narrow_pane:?}), got {msgs:?}"
     );
     for msg in msgs {
         let _ = app.update(msg);
     }
     let tabs_after = app
         .workspace
-        .tabs_of(focused)
+        .tabs_of(narrow_pane)
         .map_or(0, <[folio_ui::TabEntry]>::len);
     assert_eq!(tabs_after, tabs_before + 1);
 }
@@ -1628,6 +1636,138 @@ fn tab_drag_drop_zones_stay_hidden_on_click_and_tab_bar_until_dragging_over_pane
         assert!(
             sim.find("Split Right").is_err(),
             "leaving pane content must hide split drop zones"
+        );
+    }
+}
+
+#[test]
+fn tonal_focus_wash_moves_active_pane_tabs_to_top_bar_and_gives_unfocused_panes_recessed_headers() {
+    use folio_ui::DropZone;
+    use iced::{Event, Size, mouse};
+    use iced_test::{Simulator, selector};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let doc_a = tmp.path().join("essay.md");
+    let doc_b = tmp.path().join("notes.md");
+    let doc_c = tmp.path().join("outline.md");
+    fs::write(&doc_a, "# Essay\n\nPrimary draft.").expect("write a");
+    fs::write(&doc_b, "# Notes\n\nWorking notes.").expect("write b");
+    fs::write(&doc_c, "# Outline\n\nReference outline.").expect("write c");
+
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![doc_a, doc_b, doc_c]);
+    let pane_a = app.workspace.focused_pane;
+    // Split outline.md (tab index 2) right into a second pane, then focus back on pane_a.
+    let _ = app.update(Message::TabDragStart(pane_a, 2, "outline.md".into()));
+    let _ = app.update(Message::TabHoverDrop(Some((pane_a, DropZone::Right))));
+    let _ = app.update(Message::TabDropOn(pane_a, DropZone::Right));
+    let panes = app.inspect_ui_state().panes;
+    assert_eq!(panes.len(), 2, "must have 2 split panes");
+    let pane_b = panes
+        .iter()
+        .find(|p| p.pane_id != pane_a)
+        .expect("second pane")
+        .pane_id;
+    let _ = app.update(Message::TabDragStart(pane_a, 0, "essay.md".into()));
+    let _ = app.update(Message::TabDragCancel);
+    assert_eq!(app.workspace.focused_pane, pane_a);
+
+    // 1. Focused pane A has NO in-pane header; its tabs and '+' live in the top titlebar
+    //    above workspace-root. Unfocused pane B has a quiet recessed header inside its pane.
+    let pane_b_tab_center = {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        let root_y = sim
+            .find(selector::id("workspace-root"))
+            .expect("workspace-root")
+            .bounds()
+            .y;
+        assert!(
+            sim.find(selector::id(format!("pane-recessed-header-{}", pane_a.0)))
+                .is_err(),
+            "focused split pane must not render a duplicate in-pane header bar"
+        );
+        let new_tab_a_y = sim
+            .find(selector::id(format!("pane-new-tab-{}", pane_a.0)))
+            .expect("focused pane '+' must live in the top bar")
+            .bounds()
+            .y;
+        assert!(
+            new_tab_a_y < root_y,
+            "focused pane tabs must sit in the top titlebar (y={new_tab_a_y} < root_y={root_y})"
+        );
+        let header_b = sim
+            .find(selector::id(format!("pane-recessed-header-{}", pane_b.0)))
+            .expect("unfocused split pane must render its quiet recessed header")
+            .bounds();
+        assert!(
+            header_b.y >= root_y - 0.5,
+            "unfocused pane header must sit inside workspace-root"
+        );
+        sim.find("outline.md")
+            .expect("unfocused pane tab label")
+            .bounds()
+            .center()
+    };
+
+    // 2. Clicking the unfocused pane's tab (press + release at same point, no drag) focuses pane B
+    //    without accidentally splitting, promotes pane B to the top bar, and gives pane A the
+    //    recessed header.
+    let press_msgs: Vec<Message> = {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        sim.point_at(pane_b_tab_center);
+        let _ = sim.simulate([Event::Mouse(mouse::Event::ButtonPressed(
+            mouse::Button::Left,
+        ))]);
+        sim.into_messages().collect()
+    };
+    for m in press_msgs {
+        let _ = app.update(m);
+    }
+    let release_msgs: Vec<Message> = {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        sim.point_at(pane_b_tab_center);
+        let _ = sim.simulate([Event::Mouse(mouse::Event::ButtonReleased(
+            mouse::Button::Left,
+        ))]);
+        sim.into_messages().collect()
+    };
+    for m in release_msgs {
+        let _ = app.update(m);
+    }
+
+    assert_eq!(
+        app.inspect_ui_state().panes.len(),
+        2,
+        "clicking an unfocused pane tab must not accidentally split the pane"
+    );
+    assert_eq!(app.workspace.focused_pane, pane_b);
+    assert!(!app.inspect_ui_state().overlays.is_dragging_tab);
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(
+            sim.find(selector::id(format!("pane-recessed-header-{}", pane_b.0)))
+                .is_err(),
+            "newly focused pane B must promote its tab to the top bar"
+        );
+        assert!(
+            sim.find(selector::id(format!("pane-recessed-header-{}", pane_a.0)))
+                .is_ok(),
+            "newly unfocused pane A must now show a recessed header"
         );
     }
 }

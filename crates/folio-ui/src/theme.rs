@@ -28,6 +28,7 @@ impl PaperTheme {
         match self {
             Self::PaperLight => ThemePalette {
                 paper: [0.984, 0.978, 0.965, 1.0],
+                paper_recessed: [0.957, 0.949, 0.925, 1.0],
                 chrome_bg: [0.949, 0.941, 0.922, 1.0],
                 ink: [0.110, 0.098, 0.090, 1.0],
                 muted_ink: [0.416, 0.392, 0.365, 1.0],
@@ -45,6 +46,7 @@ impl PaperTheme {
             },
             Self::WarmSepia => ThemePalette {
                 paper: [0.965, 0.941, 0.886, 1.0],
+                paper_recessed: [0.937, 0.910, 0.851, 1.0],
                 chrome_bg: [0.929, 0.898, 0.831, 1.0],
                 ink: [0.165, 0.125, 0.090, 1.0],
                 muted_ink: [0.467, 0.408, 0.341, 1.0],
@@ -62,6 +64,7 @@ impl PaperTheme {
             },
             Self::DarkInk => ThemePalette {
                 paper: [0.090, 0.094, 0.106, 1.0],
+                paper_recessed: [0.071, 0.075, 0.086, 1.0],
                 chrome_bg: [0.118, 0.125, 0.141, 1.0],
                 ink: [0.914, 0.906, 0.886, 1.0],
                 muted_ink: [0.604, 0.616, 0.655, 1.0],
@@ -101,6 +104,8 @@ impl PaperTheme {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ThemePalette {
     pub paper: [f32; 4],
+    /// Quietly recessed wash for unfocused split panes in Tonal Focus Wash mode.
+    pub paper_recessed: [f32; 4],
     pub chrome_bg: [f32; 4],
     pub ink: [f32; 4],
     pub muted_ink: [f32; 4],
