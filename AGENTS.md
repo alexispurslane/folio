@@ -11,7 +11,26 @@ Keep business logic strictly separate from Iced view and widget code.
 - `FolioApp` (`crates/folio-ui/src/app.rs`) follows the Elm architecture (`State`, `Message`, `update`, `view`). Keep `FolioBootConfig` and `FolioApp::boot_with_config` working so tests can boot `FolioApp` headlessly on CPU with shared read-only fonts and dictionaries and a temporary `settings.json` file.
 - Put any state transition that keeps multiple stores in step behind one single-owner method (such as `on_active_document_changed` and `mark_document_dirty`) so no caller can forget to refresh the Outline, inline citation labels, or background spellcheck.
 - Core data structures and `FolioApp` expose `check_invariants(&self)` and `check_internal_invariants(&self)` to verify tree structure, bijection between workspace tabs and `tab_models`, and cache invariants on demand.
-- Background workers (`SpellWorker`, `HeightConvergenceWorker`) must track pending work with monotonic sequence counters (`submitted_seq` and `completed_seq`), never an `AtomicBool` flag that can race with channel sends.
+- Background workers (`SpellWorker`, `SearchWorker`, `HeightConvergenceWorker`) must track pending work with monotonic sequence counters (`submitted_seq` and `completed_seq`, plus `EvalCancelToken`), never an `AtomicBool` flag that can race with channel sends.
+
+## Scaling and concurrency architecture
+
+Folio targets manuscripts up to 14,000,000 words and 650,000+ blocks with sub-millisecond typing and zero idle CPU. Every new feature and refactor must follow these rules:
+
+1. Keep the UI thread in `O(viewport)`. Every UI event handler (keystroke, scroll, font change, focus change, or tick) must touch only the active block or a bounded window around the visible screen (the viewport), never all `B` blocks in the document.
+2. Give each derived view one owner. Route every update of a derived view (such as `open.headings` via `refresh_active_outline`) through one owner method that enforces its scaling cap. Never let a second subsystem rebuild the same derived state directly and bypass the cap.
+3. Separate causes from storage through snapshots and bounded handoffs. A UI event causes a localized edit in `DocumentBuffer` and emits narrow dirty flags (such as `citation_touched`) so unrelated prose edits skip domain-specific work. Background workers read from an immutable `DocumentSnapshot` (an `O(1)` `Arc` root clone), cancel stale work with `EvalCancelToken`, and hand results back through wait-free reads or bounded per-tick drains (at most `128` height updates per `ConvergenceTick`).
+4. Use one model for whole-document per-block operations. Every operation that must evaluate all `B` blocks runs on `folio_core::BlockEvalPool::global()` (`M` persistent worker threads sized from `std::thread::available_parallelism()`) into a lock-free `folio_core::BlockEvalCache<Epoch, V>` (`papaya::HashMap` inside an `ArcSwap` epoch container).
+   - Partition `B` blocks evenly into `M` contiguous slices of `N = ceil(B / M)` blocks per thread (after an optional `< 1 ms` Phase 1 viewport warm for immediate visual feedback).
+   - Evaluate each block directly into the lock-free cache keyed by `(block.generation, epoch)` with automatic capacity growth so large files never clear the cache mid-sweep.
+   - Let single-block edits bump only that block's `generation` so unchanged blocks hit cache and only the edited block recalculates.
+   - Never spawn per-wave OS threads with `thread::scope` or introduce a new `RwLock<HashMap>` per-block cache when `BlockEvalPool` and `BlockEvalCache` fit.
+   - When a pure per-block property is also embedded as a `BlockSumTree` summary (such as `Block::citations` with `citation_count`), populate it in parallel across `BlockEvalPool::global()` during both Markdown and `.folio` JSON load and collect it via `O(C log B)` subtree pruning.
+5. Pay per-block cost for actual size and avoid inner-loop allocations. Store small blocks compactly in `BlockText` (`Arc<str>` up to `2,048` bytes, promoting to `ropey::Rope` only for giant blocks), iterate block ranges sequentially with `iter_blocks` instead of repeated `O(log B)` `block(idx)` lookups, and keep per-word and per-line inner loops allocation-free.
+6. Classify every new feature before implementing:
+   - Viewport-visible features (outline rows, lazy images, visible shaping, viewport-outward height convergence) stay capped to a viewport window and re-center on scroll.
+   - Whole-document per-block features (spellcheck, regex search, bulk load, bulk export) run off the UI thread or in parallel on `BlockEvalPool::global()` with `BlockEvalCache`.
+   - Narrow block-kind features (citations) check targeted dirty flags from the edit so ordinary prose edits skip them completely.
 
 ## Three-tier testing protocol
 
