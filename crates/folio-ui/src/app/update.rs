@@ -909,6 +909,7 @@ impl FolioApp {
             }
             Message::JumpToBlock(block_idx) => self.jump_to_block(block_idx),
             Message::BookmarksQueryChanged(q) => {
+                self.input.editor_has_focus = false;
                 self.bookmarks_query = q;
                 self.bookmarks_page = 0;
                 self.refresh_bookmarks_drawer_cache()

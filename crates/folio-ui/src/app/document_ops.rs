@@ -296,12 +296,13 @@ impl FolioApp {
                     self.input.editor_has_focus = true;
                     self.sync_active_inline_labels();
                 }
-                Task::none()
+                operation::focus(Id::new("workspace-root"))
             }
-            DocumentSignal::Unfocused { .. } => {
-                if self.is_right_drawer_open(RightDrawer::AllBookmarks)
-                    || self.is_left_drawer_open(LeftDrawer::Search)
-                    || self.editing_citation.is_some()
+            DocumentSignal::Unfocused { pane_id } => {
+                if self.workspace.focused_pane == PaneId(pane_id)
+                    && (self.is_right_drawer_open(RightDrawer::AllBookmarks)
+                        || self.is_left_drawer_open(LeftDrawer::Search)
+                        || self.editing_citation.is_some())
                 {
                     self.input.editor_has_focus = false;
                 }

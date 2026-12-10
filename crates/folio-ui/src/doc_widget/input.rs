@@ -73,7 +73,9 @@ impl<Message> DocumentWidget<Message> {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) => {
                 self.handle_right_button_pressed(ctx.bounds, ctx.cursor, ctx.shell);
             }
-            Event::InputMethod(ime_ev) if self.flags.is_accepts_keyboard() => {
+            Event::InputMethod(ime_ev)
+                if self.flags.is_accepts_keyboard() && !ctx.shell.is_event_captured() =>
+            {
                 self.handle_ime_event(ime_ev, ctx.shell);
             }
             Event::Keyboard(keyboard::Event::KeyPressed {
@@ -81,7 +83,7 @@ impl<Message> DocumentWidget<Message> {
                 modifiers,
                 text,
                 ..
-            }) if self.flags.is_accepts_keyboard() => {
+            }) if self.flags.is_accepts_keyboard() && !ctx.shell.is_event_captured() => {
                 self.handle_key_pressed(key, *modifiers, text.as_deref(), ctx);
             }
             _ => {}
@@ -269,9 +271,9 @@ impl<Message> DocumentWidget<Message> {
             shell.request_redraw();
             shell.capture_event();
         } else if self.flags.is_accepts_keyboard()
-            && cursor
-                .position()
-                .is_some_and(|pt| pt.x >= bounds.x + bounds.width && pt.y >= bounds.y)
+            && cursor.position().is_some_and(|pt| {
+                pt.y >= bounds.y && (pt.x < bounds.x || pt.x >= bounds.x + bounds.width)
+            })
         {
             shell.publish((self.on_signal)(DocumentSignal::Unfocused {
                 pane_id: self.pane_id,

@@ -850,6 +850,9 @@ proptest! {
 #[derive(Debug, Clone)]
 enum SearchViewOp {
     ClickSearchTab,
+    ClickEditorCanvas,
+    TypeInSearchQuery(usize),
+    TypeInReplaceInput(usize),
     ClickMode(SearchPanelMode),
     ApplyPreset(usize),
     ClickToggleRegex,
@@ -863,9 +866,14 @@ enum SearchViewOp {
     SwitchToSpellingTab,
 }
 
+const TYPED_SNIPPETS: &[&str] = &["a", "cat", "z"];
+
 fn arb_search_view_op() -> impl Strategy<Value = SearchViewOp> {
     prop_oneof![
         1 => Just(SearchViewOp::ClickSearchTab),
+        2 => Just(SearchViewOp::ClickEditorCanvas),
+        2 => (0usize..TYPED_SNIPPETS.len()).prop_map(SearchViewOp::TypeInSearchQuery),
+        2 => (0usize..TYPED_SNIPPETS.len()).prop_map(SearchViewOp::TypeInReplaceInput),
         2 => prop_oneof![Just(SearchPanelMode::Find), Just(SearchPanelMode::Replace)]
             .prop_map(SearchViewOp::ClickMode),
         3 => (0usize..SEARCH_PRESETS.len()).prop_map(SearchViewOp::ApplyPreset),
@@ -879,6 +887,18 @@ fn arb_search_view_op() -> impl Strategy<Value = SearchViewOp> {
         1 => Just(SearchViewOp::ClickReplaceAllIfVisible),
         1 => Just(SearchViewOp::SwitchToSpellingTab),
     ]
+}
+
+fn click_input_and_type(app: &mut FolioApp, id_str: &'static str, text: &str) {
+    let msgs = {
+        let mut sim = build_sim(app);
+        let _ = sim.click(iced_test::selector::id(id_str));
+        sim.typewrite(text);
+        sim.into_messages().collect::<Vec<_>>()
+    };
+    for m in msgs {
+        let _ = app.update(m);
+    }
 }
 
 fn build_sim<'a>(app: &'a FolioApp) -> Simulator<'a, Message> {
@@ -1004,6 +1024,36 @@ proptest! {
             match op {
                 SearchViewOp::ClickSearchTab => {
                     click_id(&mut app, "inspector-tab-search").expect("click Search tab");
+                }
+                SearchViewOp::ClickEditorCanvas => {
+                    let msgs = {
+                        let mut sim = build_sim(&app);
+                        let _ = sim.click(iced::Point::new(720.0, 140.0));
+                        sim.into_messages().collect::<Vec<_>>()
+                    };
+                    for m in msgs {
+                        let _ = app.update(m);
+                    }
+                }
+                SearchViewOp::TypeInSearchQuery(slot) if search_open => {
+                    let before_blocks = app.inspect_ui_state().active_doc_blocks;
+                    click_input_and_type(&mut app, "search-query-input", TYPED_SNIPPETS[*slot]);
+                    assert_eq!(
+                        app.inspect_ui_state().active_doc_blocks,
+                        before_blocks,
+                        "step {step} ({op:?}): typing in search-query-input leaked into DocumentBuffer"
+                    );
+                }
+                SearchViewOp::TypeInReplaceInput(slot)
+                    if search_open && app.search.mode == SearchPanelMode::Replace =>
+                {
+                    let before_blocks = app.inspect_ui_state().active_doc_blocks;
+                    click_input_and_type(&mut app, "search-replace-input", TYPED_SNIPPETS[*slot]);
+                    assert_eq!(
+                        app.inspect_ui_state().active_doc_blocks,
+                        before_blocks,
+                        "step {step} ({op:?}): typing in search-replace-input leaked into DocumentBuffer"
+                    );
                 }
                 SearchViewOp::ClickMode(mode) if search_open => {
                     let id = match mode {

@@ -697,3 +697,100 @@ fn large_document_async_search_and_cancellable_replace_all_through_folio_app() {
         "single undo must revert async Replace All atomically"
     );
 }
+
+fn sim_step(app: &mut FolioApp, drive: impl FnOnce(&mut Simulator<'_, Message>)) {
+    let msgs: Vec<Message> = {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        drive(&mut sim);
+        sim.into_messages().collect()
+    };
+    for msg in msgs {
+        let _ = app.update(msg);
+    }
+}
+
+#[test]
+fn typing_in_search_inputs_after_editor_click_never_types_into_document() {
+    if std::env::var_os("ICED_TEST_BACKEND").is_none() {
+        // SAFETY: test-local initialization before constructing `Simulator`.
+        unsafe {
+            std::env::set_var("ICED_TEST_BACKEND", "tiny-skia");
+        }
+    }
+    let md = "# Essay\n\nOriginal untouched body text.\n";
+    let (mut app, _dir) = boot_test_app(md);
+    let _ = app.update(Message::OpenSearchPanel { replace: true });
+
+    // 1. Focus editor, then click Search query box and type real keyboard events.
+    sim_step(&mut app, |sim| {
+        let _ = sim.click(iced::Point::new(720.0, 140.0));
+    });
+    sim_step(&mut app, |sim| {
+        let _ = sim.click(iced_test::selector::id("search-query-input"));
+    });
+    sim_step(&mut app, |sim| {
+        let _ = sim.click(iced_test::selector::id("search-query-input"));
+        sim.typewrite("untouched");
+    });
+    assert_eq!(app.search.query, "untouched");
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[1].1,
+        "Original untouched body text.",
+        "typing in the Search query box must NEVER insert characters into the document"
+    );
+
+    // 2. Re-focus editor, then click Replace input and type real keyboard events.
+    sim_step(&mut app, |sim| {
+        let _ = sim.click(iced::Point::new(720.0, 140.0));
+    });
+    sim_step(&mut app, |sim| {
+        let _ = sim.click(iced_test::selector::id("search-replace-input"));
+        sim.typewrite("altered");
+    });
+    assert_eq!(app.search.replacement, "altered");
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[1].1,
+        "Original untouched body text.",
+        "typing in the Replace box must NEVER insert characters into the document"
+    );
+
+    // 3. Open right-sidebar Bookmarks, focus editor, then click bookmarks-search and type.
+    let _ = app.update(Message::SelectRightDrawer(
+        folio_ui::RightDrawer::AllBookmarks,
+    ));
+    sim_step(&mut app, |sim| {
+        let _ = sim.click(iced::Point::new(640.0, 140.0));
+    });
+    sim_step(&mut app, |sim| {
+        let _ = sim.click(iced_test::selector::id("bookmarks-search"));
+    });
+    sim_step(&mut app, |sim| {
+        let _ = sim.click(iced_test::selector::id("bookmarks-search"));
+        sim.typewrite("heidegger");
+    });
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[1].1,
+        "Original untouched body text.",
+        "typing in right-sidebar bookmarks-search must NEVER insert characters into the document"
+    );
+
+    // 4. Click back into the editor and type: characters land ONLY in the document.
+    sim_step(&mut app, |sim| {
+        let _ = sim.click(iced::Point::new(640.0, 140.0));
+    });
+    sim_step(&mut app, |sim| {
+        let _ = sim.click(iced::Point::new(640.0, 140.0));
+        sim.typewrite("Z");
+    });
+    assert_eq!(app.search.query, "untouched");
+    assert_eq!(app.search.replacement, "altered");
+    assert!(
+        app.inspect_ui_state().active_doc_blocks[0].1.contains('Z')
+            || app.inspect_ui_state().active_doc_blocks[1].1.contains('Z'),
+        "clicking back into the editor must allow typing into the document again"
+    );
+}
