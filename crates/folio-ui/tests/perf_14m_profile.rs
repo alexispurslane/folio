@@ -477,11 +477,25 @@ fn profile_navigation_and_workers(app: &mut FolioApp, pane: folio_ui::workspace:
 
 fn settle_search(app: &mut FolioApp) {
     let start = Instant::now();
-    while (app.search.scanning || app.services.search_worker.has_pending_work())
+    while app.services.search_worker.has_pending_work()
         && start.elapsed() < Duration::from_secs(10)
     {
-        let _ = app.update(Message::ConvergenceTick);
         std::thread::sleep(Duration::from_micros(50));
+    }
+    let _ = app.update(Message::ConvergenceTick);
+    while app.search.scanning && start.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_micros(200));
+        let _ = app.update(Message::ConvergenceTick);
+    }
+}
+
+fn wait_workers_idle(app: &mut FolioApp) {
+    let start = Instant::now();
+    while (app.services.spell_worker.has_pending_work()
+        || app.services.search_worker.has_pending_work())
+        && start.elapsed() < Duration::from_secs(15)
+    {
+        std::thread::sleep(Duration::from_millis(1));
     }
     let _ = app.update(Message::ConvergenceTick);
 }
@@ -557,4 +571,246 @@ fn profile_incremental_and_replace(app: &mut FolioApp) {
     }
     summarize("1-block Replace Focused (UI step, 10x)", &replace_one_ui);
     summarize("1-block Replace Focused (settled, 10x)", &replace_one_settled);
+}
+
+fn bench_cold_open_spell_save_n10(path: &std::path::Path) -> (FolioApp, tempfile::TempDir) {
+    let spell_dict =
+        Arc::new(SpellDictionary::load_default().unwrap_or_else(SpellDictionary::empty));
+    assert!(
+        spell_dict.len() > 800_000,
+        "expected full 886K bundled dictionary, got {} words (set FOLIO_DICT_DIR)",
+        spell_dict.len()
+    );
+
+    let mut open_ms = Vec::with_capacity(10);
+    let mut spell_full_ms = Vec::with_capacity(10);
+    let mut last_app = None;
+
+    for i in 0..10 {
+        let fonts = FontLibrary::load_default();
+        let dir = tempdir().expect("tempdir");
+        let t_open = Instant::now();
+        let (app, _task) = FolioApp::boot_with_config(FolioBootConfig {
+            fonts,
+            spell_dict: Arc::clone(&spell_dict),
+            personal_dict: PersonalDictionary::default(),
+            cli_paths: vec![path.to_path_buf()],
+            settings_path: Some(dir.path().join("settings.json")),
+            citations_db_path: None,
+            enable_firefox_watcher: false,
+            load_sync_creds: false,
+        });
+        let t_spell = Instant::now();
+        let pane = app.workspace.focused_pane;
+        let _ = app.render_pane_frame(pane, 1280.0, 800.0);
+        open_ms.push(ms(t_open.elapsed()));
+
+        while app.services.spell_worker.has_pending_work()
+            && t_spell.elapsed() < Duration::from_secs(30)
+        {
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        spell_full_ms.push(ms(t_spell.elapsed()));
+
+        if i == 9 {
+            last_app = Some((app, dir));
+        } else {
+            let weak_hub = Arc::downgrade(&app.services.index_hub);
+            drop(app);
+            let wait_drop = Instant::now();
+            while weak_hub.upgrade().is_some() && wait_drop.elapsed() < Duration::from_secs(2) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    let (app, dir) = last_app.expect("last app");
+    let (rss_open, hwm_open) = read_proc_mem_mib();
+    println!("settled single-app memory: RSS={rss_open:.1} MiB HWM={hwm_open:.1} MiB");
+    let doc = app.documents.values().next().expect("open doc").doc.clone();
+    let mut save_ms = Vec::with_capacity(10);
+    for _ in 0..10 {
+        let t = Instant::now();
+        let md = doc.read(DocumentBuffer::to_markdown);
+        save_ms.push(ms(t.elapsed()));
+        std::hint::black_box(md.len());
+    }
+
+    summarize("Cold open to first frame (n=10)", &open_ms);
+    summarize("Full SpellWorker sweep (n=10)", &spell_full_ms);
+    summarize("Full Markdown save (n=10)", &save_ms);
+    (app, dir)
+}
+
+fn bench_typing_n50(app: &mut FolioApp, label: &str) {
+    let phrase = "The quick brown fox jumps over the lazy dog 12345 ";
+    let mut e2e_ms = Vec::with_capacity(phrase.len());
+    for ch in phrase.chars() {
+        let mut s = [0u8; 4];
+        let slice = ch.encode_utf8(&mut s);
+        let (v, _sm, w, u, _msgs) = drive_single_keystroke(app, slice);
+        let tf = Instant::now();
+        let _ = app.render_pane_frame(app.workspace.focused_pane, 1280.0, 800.0);
+        e2e_ms.push(v + w + u + ms(tf.elapsed()));
+    }
+    summarize(label, &e2e_ms);
+}
+
+fn bench_interactive_n50(app: &mut FolioApp) {
+    let pane = app.workspace.focused_pane;
+    if !app.inspect_ui_state().panels.outline_open {
+        let _ = app.update(Message::ToggleOutline);
+    }
+    bench_typing_n50(app, "Keystroke + frame, Outline OPEN (n=50)");
+
+    // Open Document Map (n=50): close then time open 50 times
+    let mut map_open_ms = Vec::with_capacity(50);
+    for _ in 0..50 {
+        if app.inspect_ui_state().panels.outline_open {
+            let _ = app.update(Message::ToggleOutline);
+        }
+        let t = Instant::now();
+        let _ = app.update(Message::ToggleOutline);
+        map_open_ms.push(ms(t.elapsed()));
+    }
+    summarize("Open Document Map (n=50)", &map_open_ms);
+
+    // Typing with Outline + active Search (n=50)
+    let _ = app.update(Message::SelectLeftDrawer(LeftDrawer::Search));
+    let _ = app.update(Message::SearchQueryChanged("foundations".into()));
+    settle_search(app);
+    let _ = app.update(Message::SelectLeftDrawer(LeftDrawer::Outline));
+    bench_typing_n50(app, "Typing w/ Search + Map (n=50)");
+
+    // Continuous uncached scroll (n=240 @ 120px/f, n=120 @ 360px/f)
+    profile_continuous_uncached_scroll(app, pane);
+
+    // Jump to 50 distinct cold blocks across 50%..99% of document (n=50)
+    let block_count = app
+        .documents
+        .values()
+        .next()
+        .map_or(1, |d| d.doc.read(DocumentBuffer::block_count));
+    let _ = app.update(Message::StepFontSize(1.0));
+    let start_blk = block_count / 2;
+    let span = (block_count.saturating_sub(10)).saturating_sub(start_blk).max(50);
+    let mut jump_ms = Vec::with_capacity(50);
+    for i in 0..50 {
+        let target = (start_blk + (span * i) / 50).min(block_count.saturating_sub(1));
+        let t = Instant::now();
+        let _ = app.update(Message::JumpToBlock(target));
+        let _ = app.render_pane_frame(pane, 1280.0, 800.0);
+        jump_ms.push(ms(t.elapsed()));
+    }
+    let _ = app.update(Message::StepFontSize(-1.0));
+    summarize("Jump to cold block + frame (n=50)", &jump_ms);
+}
+
+fn bench_workers_and_replace_n10_n50(app: &mut FolioApp) {
+    let doc = app.documents.values().next().expect("open doc").doc.clone();
+
+    // 1. Full regex search (n=10, cold query_epoch each time)
+    wait_workers_idle(app);
+    let _ = app.update(Message::SelectLeftDrawer(LeftDrawer::Search));
+    let _ = app.update(Message::SetSearchMode(SearchPanelMode::Replace));
+    let mut search_full_ms = Vec::with_capacity(10);
+    let mut expected_hits = 0usize;
+    for _ in 0..10 {
+        let _ = app.update(Message::SearchQueryChanged(String::new()));
+        settle_search(app);
+        let t = Instant::now();
+        let _ = app.update(Message::SearchQueryChanged("foundations".into()));
+        settle_search(app);
+        search_full_ms.push(ms(t.elapsed()));
+        expected_hits = app.search.matches.len();
+    }
+    assert!(expected_hits >= 90, "expected >= 90 matches, got {expected_hits}");
+    summarize("Full regex search (n=10)", &search_full_ms);
+
+    // 2. Full Replace All (n=10, alternating foundations <-> bedrock across all matches)
+    let mut replace_all_ms = Vec::with_capacity(10);
+    for i in 0..10 {
+        let (from, to) = if i % 2 == 0 {
+            ("foundations", "bedrock")
+        } else {
+            ("bedrock", "foundations")
+        };
+        let _ = app.update(Message::SearchQueryChanged(from.into()));
+        let _ = app.update(Message::SearchReplacementChanged(to.into()));
+        settle_search(app);
+        wait_workers_idle(app);
+        assert_eq!(app.search.matches.len(), expected_hits);
+        let t = Instant::now();
+        let _ = app.update(Message::ReplaceAllSearchMatches);
+        while app.search.replace_all_in_flight.is_some() && t.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(1));
+            let _ = app.update(Message::ConvergenceTick);
+        }
+        replace_all_ms.push(ms(t.elapsed()));
+    }
+    wait_workers_idle(app);
+    println!("Replace All hit count verified:              {expected_hits} hits/trial");
+    summarize("Full Replace All (n=10)", &replace_all_ms);
+
+    // 3. 1-block SpellWorker patch (n=50, search cleared)
+    let _ = app.update(Message::SearchQueryChanged(String::new()));
+    settle_search(app);
+    let mut spell_patch_ms = Vec::with_capacity(50);
+    for i in 0..50 {
+        let t = Instant::now();
+        doc.edit(folio_core::EditOrigin::User, |buf| {
+            let ch = if i % 2 == 0 { "a" } else { "b" };
+            let _ = buf.insert_text(folio_core::DocPos::new(0, 0), ch);
+        });
+        while app.services.spell_worker.has_pending_work() && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_micros(25));
+        }
+        spell_patch_ms.push(ms(t.elapsed()));
+    }
+    summarize("1-block SpellWorker patch (n=50)", &spell_patch_ms);
+
+    // 4. 1-block SearchWorker patch (n=50, active 'foundations' query)
+    let _ = app.update(Message::SearchQueryChanged("foundations".into()));
+    settle_search(app);
+    let mut search_patch_ms = Vec::with_capacity(50);
+    for i in 0..50 {
+        let t = Instant::now();
+        doc.edit(folio_core::EditOrigin::User, |buf| {
+            let ch = if i % 2 == 0 { "c" } else { "d" };
+            let _ = buf.insert_text(folio_core::DocPos::new(0, 0), ch);
+        });
+        while app.services.search_worker.has_pending_work() && t.elapsed() < Duration::from_secs(5)
+        {
+            std::thread::sleep(Duration::from_micros(25));
+        }
+        let _ = app.update(Message::ConvergenceTick);
+        search_patch_ms.push(ms(t.elapsed()));
+    }
+    summarize("1-block SearchWorker patch (n=50)", &search_patch_ms);
+
+    // 5. 1-block Replace Focused (n=50, settled)
+    let _ = app.update(Message::SearchReplacementChanged("bedrock".into()));
+    let mut replace_one_ms = Vec::with_capacity(50);
+    for _ in 0..50 {
+        let t = Instant::now();
+        let _ = app.update(Message::ReplaceFocusedSearchMatch);
+        settle_search(app);
+        replace_one_ms.push(ms(t.elapsed()));
+    }
+    summarize("1-block Replace Focused (n=50)", &replace_one_ms);
+}
+
+#[test]
+#[ignore]
+fn profile_scaling_rigorous() {
+    let path = PathBuf::from(
+        std::env::var("FOLIO_PROFILE_PATH").unwrap_or_else(|_| TORTURE_PATH.to_string()),
+    );
+    assert!(path.exists(), "missing profile file at {}", path.display());
+    println!("=== RIGOROUS SCALING PROFILE: {} ===", path.display());
+    let (mut app, _dir) = bench_cold_open_spell_save_n10(&path);
+    bench_interactive_n50(&mut app);
+    bench_workers_and_replace_n10_n50(&mut app);
+    let (rss, hwm) = read_proc_mem_mib();
+    println!("final memory: RSS={rss:.1} MiB HWM={hwm:.1} MiB");
 }
