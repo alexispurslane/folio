@@ -586,6 +586,28 @@ impl FolioApp {
         self.kill_ring_picker.is_some()
     }
 
+    /// Returns `true` when the Spotlight Command Palette overlay is open.
+    pub fn is_command_palette_open(&self) -> bool {
+        self.command_palette.is_some()
+    }
+
+    /// Returns the active filter tab inside the right Library drawer.
+    pub fn active_library_filter(&self) -> folio_cite::LibraryFilter {
+        self.library_filter
+    }
+
+    /// Returns the currently selected Settings tab.
+    pub fn active_settings_tab(&self) -> super::SettingsTab {
+        self.chrome.settings_tab
+    }
+
+    /// Returns how many whole blocks are currently selected in the focused pane.
+    pub fn active_selected_block_count(&self) -> usize {
+        self.active_tab_model()
+            .and_then(|arc| arc.lock().ok().map(|t| t.selected_blocks.len()))
+            .unwrap_or(0)
+    }
+
     /// Returns `true` when keyboard focus currently belongs to an editor pane rather than a chrome input.
     pub fn is_editor_focused(&self) -> bool {
         self.input.focused_editor_pane.load(Ordering::Acquire) != 0

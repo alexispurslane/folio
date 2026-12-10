@@ -40,6 +40,7 @@ enum ViewInteraction {
     TypeInRightBookmarksSearch(usize),
     ClickResetDocumentCitationsIfPresent,
     ToggleOutlineSidebar,
+    OpenCommandPaletteAndRun(usize),
     EditActiveDocAndVerifyView(usize),
     PressEscapeKey,
 }
@@ -91,6 +92,7 @@ fn arb_view_interaction() -> impl Strategy<Value = ViewInteraction> {
         2 => (0usize..BOOKMARKS_QUERIES.len()).prop_map(ViewInteraction::TypeInRightBookmarksSearch),
         1 => Just(ViewInteraction::ClickResetDocumentCitationsIfPresent),
         1 => Just(ViewInteraction::ToggleOutlineSidebar),
+        2 => (0usize..4).prop_map(ViewInteraction::OpenCommandPaletteAndRun),
         1 => (0usize..4).prop_map(ViewInteraction::EditActiveDocAndVerifyView),
         1 => Just(ViewInteraction::PressEscapeKey),
     ]
@@ -230,6 +232,12 @@ fn click_text_through_view(app: &mut FolioApp, label: &str) -> Result<Rectangle,
 }
 
 fn dismiss_overlays_via_ui(app: &mut FolioApp) {
+    if app.is_command_palette_open() {
+        send_key_through_view(
+            app,
+            key_press_named(keyboard::key::Named::Escape, keyboard::Modifiers::empty()),
+        );
+    }
     if app.inspect_ui_state().overlays.file_menu_open {
         send_key_through_view(
             app,
@@ -856,6 +864,9 @@ fn run_sidebar_and_editor_interaction(
             click_id_through_view(app, "titlebar-toggle-outline").expect("toggle left sidebar");
             assert_eq!(app.inspect_ui_state().panels.outline_open, !before);
         }
+        ViewInteraction::OpenCommandPaletteAndRun(choice) => {
+            run_command_palette_interaction(app, step, *choice);
+        }
         ViewInteraction::EditActiveDocAndVerifyView(choice) => {
             dismiss_overlays_via_ui(app);
             click_focused_editor_canvas(app, step);
@@ -904,6 +915,59 @@ fn run_sidebar_and_editor_interaction(
         }
         _ => {}
     }
+}
+
+fn run_command_palette_interaction(app: &mut FolioApp, step: usize, choice: usize) {
+    dismiss_overlays_via_ui(app);
+    let hotkey = match app.keymap_mode {
+        KeymapMode::Cua => Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Character("p".into()),
+            modified_key: keyboard::Key::Character("P".into()),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyP),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT,
+            text: None,
+            repeat: false,
+        }),
+        KeymapMode::Emacs => Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Character("x".into()),
+            modified_key: keyboard::Key::Character("x".into()),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyX),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::ALT,
+            text: None,
+            repeat: false,
+        }),
+    };
+    send_key_through_view(app, hotkey);
+    assert!(
+        app.is_command_palette_open(),
+        "step {step}: mode hotkey must open Spotlight Command Palette"
+    );
+    let queries = ["history", "replace", "spelling", "status"];
+    let q = queries[choice % queries.len()];
+    replace_text_in_input_via_ui(app, "command-palette-input", q);
+    {
+        let mut sim = build_sim(app);
+        assert!(
+            sim.find(iced_test::selector::id("command-palette-modal"))
+                .is_ok()
+        );
+        assert!(sim.find(iced_test::selector::id("palette-row-0")).is_ok());
+        assert!(sim.find(iced_test::selector::id("palette-row-5")).is_err());
+    }
+    if choice.is_multiple_of(2) {
+        click_id_through_view(app, "palette-row-0").expect("click top palette command");
+    } else {
+        send_key_through_view(
+            app,
+            key_press_named(keyboard::key::Named::Escape, keyboard::Modifiers::empty()),
+        );
+    }
+    assert!(
+        !app.is_command_palette_open(),
+        "step {step}: executing or pressing Escape must close Command Palette"
+    );
 }
 
 proptest! {

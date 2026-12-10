@@ -306,14 +306,16 @@ fn assert_chrome_and_overlays_match(
     let open_modals = usize::from(snap.overlays.settings_open)
         + usize::from(snap.overlays.file_menu_open)
         + usize::from(app.is_citation_editor_open())
-        + usize::from(app.is_kill_ring_picker_open());
+        + usize::from(app.is_kill_ring_picker_open())
+        + usize::from(app.is_command_palette_open());
     assert!(
         open_modals <= 1,
-        "step {step_idx} ({action:?}): multiple chrome modals/popovers open simultaneously (settings={}, file_menu={}, citation_editor={}, kill_ring={})",
+        "step {step_idx} ({action:?}): multiple chrome modals/popovers open simultaneously (settings={}, file_menu={}, citation_editor={}, kill_ring={}, command_palette={})",
         snap.overlays.settings_open,
         snap.overlays.file_menu_open,
         app.is_citation_editor_open(),
         app.is_kill_ring_picker_open(),
+        app.is_command_palette_open(),
     );
     if !snap.overlays.file_menu_open {
         assert_eq!(

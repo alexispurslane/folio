@@ -1454,6 +1454,7 @@ dependencies = [
  "iced_test",
  "iced_wgpu",
  "image",
+ "nucleo-matcher",
  "proptest",
  "regex",
  "reqwest",

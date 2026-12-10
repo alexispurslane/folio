@@ -135,6 +135,7 @@ impl FolioApp {
             Message::ToggleChrome
             | Message::ToggleSettings
             | Message::SelectSettingsTab(_)
+            | Message::OpenSettingsTab(_)
             | Message::CloseSettings
             | Message::DismissOverlay
             | Message::ToggleOutline
@@ -242,6 +243,8 @@ impl FolioApp {
             | Message::CancelReplaceAll
             | Message::IgnoreFocusedSearchMatch
             | Message::ClearIgnoredSearchMatches => self.update_search(message),
+
+            Message::Palette(msg) => self.update_command_palette(msg),
 
             _ => Task::none(),
         }
@@ -927,6 +930,15 @@ impl FolioApp {
                 }
                 Task::none()
             }
+            Message::OpenSettingsTab(tab) => {
+                self.dismiss_all_modals_and_popups();
+                self.chrome.settings_tab = tab;
+                self.chrome.open_settings();
+                if tab == SettingsTab::Typography {
+                    self.ensure_font_preview_fresh();
+                }
+                Task::none()
+            }
             Message::CloseSettings => {
                 self.chrome.close_settings();
                 self.focus_editor()
@@ -1038,7 +1050,10 @@ impl FolioApp {
         } else if dismissed_block_menu {
             self.clear_active_block_selection();
             return self.focus_editor();
-        } else if self.context_menu.take().is_some() || self.insert_picker.take().is_some() {
+        } else if self.context_menu.take().is_some()
+            || self.insert_picker.take().is_some()
+            || self.command_palette.take().is_some()
+        {
             return self.focus_editor();
         } else if self.kill_ring_picker.is_some() {
             self.kill_ring_picker = None;

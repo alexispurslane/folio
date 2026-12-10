@@ -78,6 +78,7 @@ fn settings_round_trip_every_field_through_json_file_atomically() {
                 placement: BibliographyPlacement::Footnote,
             },
         )]),
+        command_palette_usage: BTreeMap::new(),
     };
 
     custom.save_to_path(&path).expect("save settings");

@@ -717,6 +717,16 @@ impl DocumentBuffer {
         self.undo_log.len()
     }
 
+    /// Number of remaining undo steps available before `undo()` returns `None`.
+    pub fn undo_depth(&self) -> usize {
+        self.undo_cursor.unwrap_or(self.undo_log.len())
+    }
+
+    /// Number of redo steps currently available in the active undo chain.
+    pub fn redo_depth(&self) -> usize {
+        self.redo_indices.len()
+    }
+
     /// Lossless Emacs undo: applies the inverse of `undo_log[idx]` and appends that inverse
     /// to `undo_log` so branching history is never destroyed.
     pub fn undo(&mut self) -> Option<EditOutcome> {

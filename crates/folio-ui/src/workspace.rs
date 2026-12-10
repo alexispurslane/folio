@@ -187,6 +187,17 @@ impl WorkspaceLayout {
         matches!(self.root, PaneNode::Leaf { .. })
     }
 
+    /// Returns the total number of visible leaf panes in the split tree.
+    pub fn pane_count(&self) -> usize {
+        fn count(node: &PaneNode) -> usize {
+            match node {
+                PaneNode::Leaf { .. } => 1,
+                PaneNode::Split { first, second, .. } => count(first) + count(second),
+            }
+        }
+        count(&self.root)
+    }
+
     pub fn single_pane_leaf(&self) -> Option<(PaneId, &[TabEntry], usize)> {
         match &self.root {
             PaneNode::Leaf {

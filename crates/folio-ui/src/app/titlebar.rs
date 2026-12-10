@@ -92,6 +92,10 @@ impl FolioApp {
             layers = layers.push(self.view_kill_ring_picker(picker));
         }
 
+        if let Some(ref palette) = self.command_palette {
+            layers = layers.push(self.view_command_palette(palette));
+        }
+
         layers.into()
     }
 

@@ -1,6 +1,7 @@
 //! Persistent user settings stored in `$XDG_CONFIG_HOME/folio/settings.json`.
 
 use crate::app::{LeftDrawer, RightDrawer};
+use crate::command_palette::PaletteUsageEntry;
 use crate::render_list::FocusDimmingMode;
 use crate::theme::PaperTheme;
 use folio_cite::{BibliographyPlacement, CitationStyle};
@@ -146,6 +147,9 @@ pub struct AppSettings {
     /// Per-document citation overrides saved for specific file paths.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub document_citations: BTreeMap<PathBuf, DocumentCitationSettings>,
+    /// Persisted Command Palette frecency usage keyed by stable command ID string.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub command_palette_usage: BTreeMap<String, PaletteUsageEntry>,
 }
 
 /// Deserialization helper that also migrates pre-sweep `"active_drawer"` keys cleanly.
@@ -190,6 +194,7 @@ impl Default for AppSettings {
             right_drawer_tab: RightDrawer::DocumentCitations,
             recent_files: Vec::new(),
             document_citations: BTreeMap::new(),
+            command_palette_usage: BTreeMap::new(),
         }
     }
 }

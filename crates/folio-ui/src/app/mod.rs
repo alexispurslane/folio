@@ -7,6 +7,7 @@ mod citations_ops;
 mod document_ops;
 mod inspector_view;
 mod overlays;
+mod palette_view;
 mod search_ops;
 mod search_view;
 mod settings_view;
@@ -20,6 +21,7 @@ mod workspace_view;
 pub use search_ops::{SearchPanelMode, SearchPanelState};
 pub use widgets::map_global_keyboard_event;
 
+use crate::command_palette::{PaletteMessage, PaletteUsageEntry};
 use crate::doc_map::{DocumentMapSource, VIRTUAL_WINDOW_BLOCK_THRESHOLD};
 use crate::doc_widget::{DocumentSignal, LiveTabModel, SharedRenderServices};
 use crate::font_preview::{FontPreviewKey, FontPreviewViewport, render_font_preview_rgba};
@@ -594,6 +596,7 @@ pub enum Message {
     ToggleDrawer(RightDrawer),
     ToggleSettings,
     SelectSettingsTab(SettingsTab),
+    OpenSettingsTab(SettingsTab),
     CloseSettings,
     DismissOverlay,
     JumpToBlock(usize),
@@ -714,6 +717,9 @@ pub enum Message {
     IgnoreFocusedSearchMatch,
     ClearIgnoredSearchMatches,
 
+    // Spotlight Command Palette
+    Palette(PaletteMessage),
+
     // Headless GPU screenshot verification (`FOLIO_SCREENSHOT_OUT`)
     DiagnosticCaptureStage(u8),
     DiagnosticScreenshotReady(window::Screenshot),
@@ -773,6 +779,7 @@ pub struct FolioApp {
     pub(super) chrome: ChromeState,
     pub(super) recent_files: Vec<PathBuf>,
     pub(super) document_citations: BTreeMap<PathBuf, DocumentCitationSettings>,
+    pub(super) palette_usage: BTreeMap<String, PaletteUsageEntry>,
     pub(super) font_preview_cache: Option<(FontPreviewKey, image::Handle, u32)>,
     pub(super) input: InputState,
     pub(super) words_typed_today: u64,
@@ -786,6 +793,7 @@ pub struct FolioApp {
     pub(super) context_menu: Option<ContextMenuState>,
     pub(super) autocomplete: Option<AutocompleteState>,
     pub(super) kill_ring_picker: Option<KillRingPickerState>,
+    pub(super) command_palette: Option<palette_view::CommandPaletteState>,
     pub(super) editing_citation: Option<CitationEditorState>,
 
     pub(super) bookmarks_query: String,
@@ -1145,6 +1153,7 @@ impl FolioApp {
             chrome: ChromeState::from_settings(&settings),
             recent_files: settings.recent_files,
             document_citations: settings.document_citations,
+            palette_usage: settings.command_palette_usage,
             font_preview_cache: None,
             input: InputState {
                 focused_editor_pane: Arc::new(AtomicU64::new(initial_focused_pane)),
@@ -1161,6 +1170,7 @@ impl FolioApp {
             context_menu: None,
             autocomplete: None,
             kill_ring_picker: None,
+            command_palette: None,
             editing_citation: None,
             bookmarks_query: String::new(),
             bookmarks_page: 0,
@@ -1300,6 +1310,7 @@ impl FolioApp {
             right_drawer_tab: self.chrome.right_drawer_tab,
             recent_files: self.recent_files.clone(),
             document_citations: self.document_citations.clone(),
+            command_palette_usage: self.palette_usage.clone(),
         }
     }
 

@@ -1,6 +1,7 @@
 //! Folio Iced shell and direct wgpu document renderer.
 
 pub mod app;
+pub mod command_palette;
 pub mod doc_map;
 pub mod doc_widget;
 pub mod font_preview;
@@ -16,6 +17,11 @@ pub mod wgpu_doc;
 pub mod workspace;
 
 pub use app::{FolioApp, LeftDrawer, RightDrawer, run};
+pub use command_palette::{
+    PALETTE_MAX_RESULTS, PaletteCommandId, PaletteCommandSpec, PaletteContext, PaletteHotkey,
+    PaletteMatch, PaletteMessage, PaletteNavKey, PaletteUsageEntry, PanelTarget,
+    command_to_message, command_unavailable_reason, rank_palette_commands, record_palette_usage,
+};
 pub use doc_map::{
     DocumentMapBacking, DocumentMapBlock, DocumentMapBlockKind, DocumentMapCamera, DocumentMapData,
     DocumentMapFrame, DocumentMapHit, DocumentMapItem, DocumentMapItemVisual, DocumentMapLayout,

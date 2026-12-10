@@ -303,3 +303,42 @@ fn cua_binds_ctrl_shift_s_to_save_as_and_ctrl_t_to_new_tab() {
         KeyOutcome::Command(folio_core::EditorCommand::SaveFileAs)
     );
 }
+
+#[test]
+fn command_palette_binds_ctrl_shift_p_in_cua_and_alt_x_in_emacs() {
+    let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
+
+    let mut cua = KeymapDispatcher::new(KeymapMode::Cua);
+    assert_eq!(
+        cua.dispatch(KeyStroke::new(Key::Char('p'), ctrl_shift)),
+        KeyOutcome::Command(folio_core::EditorCommand::OpenCommandPalette),
+        "Ctrl+Shift+P must open the Command Palette in CUA mode"
+    );
+    assert_eq!(
+        cua.dispatch(KeyStroke::ctrl('k')),
+        KeyOutcome::Command(folio_core::EditorCommand::KillLine),
+        "Ctrl+K must stay KillLine in CUA mode"
+    );
+    assert_eq!(
+        cua.dispatch(KeyStroke::alt('x')),
+        KeyOutcome::Unhandled,
+        "Alt+X must not trigger Emacs M-x in CUA mode"
+    );
+
+    let mut em = KeymapDispatcher::new(KeymapMode::Emacs);
+    assert_eq!(
+        em.dispatch(KeyStroke::alt('x')),
+        KeyOutcome::Command(folio_core::EditorCommand::OpenCommandPalette),
+        "Alt+X (M-x) must open the Command Palette in Emacs mode"
+    );
+    assert_eq!(
+        em.dispatch(KeyStroke::ctrl('k')),
+        KeyOutcome::Command(folio_core::EditorCommand::KillLine),
+        "Ctrl+K must stay KillLine in Emacs mode"
+    );
+    assert_eq!(
+        em.dispatch(KeyStroke::new(Key::Char('p'), ctrl_shift)),
+        KeyOutcome::Command(folio_core::EditorCommand::PreviousLine),
+        "Ctrl+Shift+P must stay PreviousLine in Emacs mode"
+    );
+}

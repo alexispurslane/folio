@@ -1,6 +1,7 @@
 //! Pure keyboard event mapping, document/browser utilities, and default draft copy.
 
 use super::Message;
+use crate::command_palette::{PaletteHotkey, PaletteMessage, PaletteNavKey};
 use folio_core::DocumentBuffer;
 use iced::{Event, event, keyboard, window};
 use std::path::PathBuf;
@@ -44,6 +45,9 @@ pub fn map_global_keyboard_event(
                 || text.as_deref() == Some("\u{1b}");
             if is_escape {
                 return Some(Message::DismissOverlay);
+            }
+            if let Some(msg) = map_palette_navigation_key(&key, modifiers) {
+                return Some(msg);
             }
             if let Some(msg) = map_global_function_key(&key, &modified_key, physical_key, modifiers)
             {
@@ -92,6 +96,40 @@ fn map_global_function_key(
     None
 }
 
+fn map_palette_navigation_key(
+    key: &keyboard::Key,
+    modifiers: keyboard::Modifiers,
+) -> Option<Message> {
+    if !modifiers.control() && !modifiers.alt() && !modifiers.logo() {
+        return match key {
+            keyboard::Key::Named(keyboard::key::Named::ArrowUp) => {
+                Some(Message::Palette(PaletteMessage::Nav(PaletteNavKey::Up)))
+            }
+            keyboard::Key::Named(keyboard::key::Named::ArrowDown) => {
+                Some(Message::Palette(PaletteMessage::Nav(PaletteNavKey::Down)))
+            }
+            _ => None,
+        };
+    }
+    if modifiers.control()
+        && !modifiers.alt()
+        && !modifiers.logo()
+        && !modifiers.shift()
+        && let keyboard::Key::Character(c) = key
+    {
+        if c.eq_ignore_ascii_case("p") {
+            return Some(Message::Palette(PaletteMessage::Nav(PaletteNavKey::Up)));
+        }
+        if c.eq_ignore_ascii_case("n") {
+            return Some(Message::Palette(PaletteMessage::Nav(PaletteNavKey::Down)));
+        }
+        if c.eq_ignore_ascii_case("g") {
+            return Some(Message::Palette(PaletteMessage::Nav(PaletteNavKey::Cancel)));
+        }
+    }
+    None
+}
+
 fn map_unhandled_global_shortcut(
     key: &keyboard::Key,
     modifiers: keyboard::Modifiers,
@@ -100,12 +138,27 @@ fn map_unhandled_global_shortcut(
         && !modifiers.alt()
         && let keyboard::Key::Character(c) = key
     {
+        if c.eq_ignore_ascii_case("p") && modifiers.shift() {
+            return Some(Message::Palette(PaletteMessage::Hotkey(
+                PaletteHotkey::CtrlShiftP,
+            )));
+        }
         if c.eq_ignore_ascii_case("f") && modifiers.shift() {
             return Some(Message::OpenSearchPanel { replace: false });
         }
         if c.eq_ignore_ascii_case("h") {
             return Some(Message::OpenSearchPanel { replace: true });
         }
+    }
+    if modifiers.alt()
+        && !modifiers.control()
+        && !modifiers.logo()
+        && let keyboard::Key::Character(c) = key
+        && c.eq_ignore_ascii_case("x")
+    {
+        return Some(Message::Palette(PaletteMessage::Hotkey(
+            PaletteHotkey::AltX,
+        )));
     }
     None
 }

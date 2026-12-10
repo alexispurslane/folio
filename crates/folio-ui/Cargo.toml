@@ -19,6 +19,7 @@ folio-typo.workspace = true
 iced.workspace = true
 iced_wgpu = "0.14"
 image.workspace = true
+nucleo-matcher.workspace = true
 reqwest.workspace = true
 rfd.workspace = true
 serde.workspace = true

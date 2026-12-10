@@ -193,6 +193,7 @@ impl FolioApp {
             || self.chrome.file_menu_open()
             || self.editing_citation.is_some()
             || self.kill_ring_picker.is_some()
+            || self.command_palette.is_some()
             || self.insert_picker.is_some()
             || self.block_menu.is_some()
             || self.context_menu.is_some();
@@ -247,6 +248,7 @@ impl FolioApp {
             || self.chrome.settings_open()
             || self.chrome.file_menu_open()
             || self.kill_ring_picker.is_some()
+            || self.command_palette.is_some()
             || self.context_menu.is_some()
             || self.block_menu.is_some()
             || self.input.shift_held;
@@ -401,6 +403,7 @@ impl FolioApp {
             && !self.chrome.settings_open()
             && self.editing_citation.is_none()
             && self.kill_ring_picker.is_none()
+            && self.command_palette.is_none()
             && self.autocomplete.is_none()
             && self.insert_picker.is_none()
             && self.block_menu.is_none()
@@ -506,6 +509,7 @@ impl FolioApp {
             || self.chrome.settings_open()
             || self.chrome.file_menu_open()
             || self.kill_ring_picker.is_some()
+            || self.command_palette.is_some()
             || self.insert_picker.is_some()
             || self.context_menu.is_some()
         {

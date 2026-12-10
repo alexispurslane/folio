@@ -1,0 +1,411 @@
+//! Behavioral Tier 1 tests for Folio's Spotlight-style Command Palette:
+//! fuzzy + frecency ranking, max-5 display cap, keymap-aware shortcut pills,
+//! UI destination paths, dimmed unavailable commands with reasons, smart panel
+//! toggle + tab jump, full Iced `Message` dispatch, and `iced_test::Simulator` UX.
+
+use folio_cite::LibraryFilter;
+use folio_core::{BlockType, KeymapMode};
+use folio_spell::{PersonalDictionary, SpellDictionary};
+use folio_typo::FontLibrary;
+use folio_ui::app::{FolioBootConfig, Message, SearchPanelMode, SettingsTab};
+use folio_ui::{
+    AppSettings, FolioApp, LeftDrawer, PALETTE_MAX_RESULTS, PaletteCommandId, PaletteContext,
+    PaletteHotkey, PaletteMessage, PaletteNavKey, PaletteUsageEntry, PaneId, PanelTarget,
+    PaperTheme, RightDrawer, command_unavailable_reason, rank_palette_commands,
+    record_palette_usage,
+};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
+use tempfile::TempDir;
+
+fn shared_fonts() -> FontLibrary {
+    static FONTS: OnceLock<FontLibrary> = OnceLock::new();
+    FONTS.get_or_init(FontLibrary::load_default).clone()
+}
+
+fn shared_spell_dict() -> Arc<SpellDictionary> {
+    static DICT: OnceLock<Arc<SpellDictionary>> = OnceLock::new();
+    Arc::clone(DICT.get_or_init(|| {
+        Arc::new(SpellDictionary::load_default().unwrap_or_else(SpellDictionary::empty))
+    }))
+}
+
+fn boot_palette_app(settings_path: PathBuf, cli_paths: Vec<PathBuf>) -> FolioApp {
+    let (app, _task) = FolioApp::boot_with_config(FolioBootConfig {
+        fonts: shared_fonts(),
+        spell_dict: shared_spell_dict(),
+        personal_dict: PersonalDictionary::default(),
+        cli_paths,
+        settings_path: Some(settings_path),
+        citations_db_path: None,
+        enable_firefox_watcher: false,
+        load_sync_creds: false,
+    });
+    app
+}
+
+fn default_ctx(mode: KeymapMode) -> PaletteContext {
+    PaletteContext {
+        focused_pane: PaneId(0),
+        active_tab_idx: 0,
+        active_block: 0,
+        keymap_mode: mode,
+        pane_count: 1,
+        focused_pane_tab_count: 1,
+        undo_depth: 2,
+        redo_depth: 1,
+        kill_ring_len: 1,
+        recent_files_len: 1,
+        has_selection: true,
+        show_status_bar: true,
+        spellcheck_enabled: true,
+    }
+}
+
+#[test]
+fn command_palette_fuzzy_search_caps_at_five_and_exposes_paths_and_keymap_shortcuts() {
+    let cua_ctx = default_ctx(KeymapMode::Cua);
+    let emacs_ctx = default_ctx(KeymapMode::Emacs);
+    let empty_usage = BTreeMap::new();
+
+    // Empty query returns exactly PALETTE_MAX_RESULTS (5) runnable suggestions.
+    let initial = rank_palette_commands("", &cua_ctx, &empty_usage, 1_000_000);
+    assert_eq!(initial.len(), PALETTE_MAX_RESULTS);
+    assert!(initial.iter().all(|m| m.unavailable_reason.is_none()));
+
+    // Fuzzy query for History finds Sources > Library > History.
+    let hist = rank_palette_commands("hist", &cua_ctx, &empty_usage, 1_000_000);
+    assert!(!hist.is_empty() && hist.len() <= PALETTE_MAX_RESULTS);
+    let hist_top = hist[0];
+    assert_eq!(hist_top.spec.id, PaletteCommandId::ToggleHistory);
+    assert_eq!(hist_top.spec.ui_path, Some("Sources > Library > History"));
+
+    // Replace shows Document > Search > Replace and adapts shortcut pill to active keymap.
+    let repl_cua = rank_palette_commands("replace", &cua_ctx, &empty_usage, 1_000_000);
+    let repl_entry = repl_cua
+        .iter()
+        .find(|m| m.spec.id == PaletteCommandId::ToggleReplace)
+        .expect("replace query must surface ToggleReplace");
+    assert_eq!(repl_entry.spec.ui_path, Some("Document > Search > Replace"));
+    assert_eq!(
+        repl_entry.spec.shortcut_for(KeymapMode::Cua),
+        Some("Ctrl+H")
+    );
+    assert_eq!(repl_entry.spec.shortcut_for(KeymapMode::Emacs), Some("M-%"));
+
+    // Editing and export fuzzy queries find key editing/block/file commands.
+    let del_word = rank_palette_commands("bword", &emacs_ctx, &empty_usage, 1_000_000);
+    assert!(
+        del_word
+            .iter()
+            .any(|m| m.spec.id == PaletteCommandId::DeleteWordBackward),
+        "fuzzy query 'bword' must match Delete Word Backward, got {del_word:?}"
+    );
+    let bib = rank_palette_commands("bibtex", &cua_ctx, &empty_usage, 1_000_000);
+    let bib_entry = bib
+        .iter()
+        .find(|m| m.spec.id == PaletteCommandId::ExportBibtex)
+        .expect("bibtex query must find ExportBibtex");
+    assert_eq!(bib_entry.spec.ui_path, Some("File > Export As > BibTeX"));
+}
+
+#[test]
+fn command_palette_frecency_promotes_frequent_recent_commands_and_persists_in_settings() {
+    let ctx = default_ctx(KeymapMode::Cua);
+    let mut usage = BTreeMap::new();
+    let now = 2_000_000_u64;
+
+    // Older command used 3 times 10 days ago vs newer command used 3 times 5 minutes ago.
+    usage.insert(
+        PaletteCommandId::ExportHtml.stable_key().to_owned(),
+        PaletteUsageEntry {
+            count: 3,
+            last_used_secs: now - 10 * 86_400,
+        },
+    );
+    for _ in 0..3 {
+        record_palette_usage(&mut usage, PaletteCommandId::ToggleHistory, now - 300);
+    }
+
+    let ranked = rank_palette_commands("", &ctx, &usage, now);
+    assert_eq!(
+        ranked[0].spec.id,
+        PaletteCommandId::ToggleHistory,
+        "frequent recent command must rise to slot 0 on empty query"
+    );
+
+    // Persisted settings round-trip command_palette_usage cleanly.
+    let tmp = TempDir::new().expect("tempdir");
+    let settings_path = tmp.path().join("settings.json");
+    let settings = AppSettings {
+        command_palette_usage: usage.clone(),
+        ..AppSettings::default()
+    };
+    settings
+        .save_to_path(&settings_path)
+        .expect("save settings");
+    let reloaded = AppSettings::load_from_path(&settings_path);
+    assert_eq!(reloaded.command_palette_usage, usage);
+}
+
+#[test]
+fn command_palette_shows_unavailable_commands_dimmed_with_reason_and_blocks_execution() {
+    let mut ctx = default_ctx(KeymapMode::Cua);
+    ctx.has_selection = false;
+    ctx.undo_depth = 0;
+    ctx.pane_count = 1;
+    let empty_usage = BTreeMap::new();
+
+    assert!(command_unavailable_reason(PaletteCommandId::Cut, &ctx).is_some());
+    assert!(command_unavailable_reason(PaletteCommandId::Undo, &ctx).is_some());
+    assert!(command_unavailable_reason(PaletteCommandId::ClosePane, &ctx).is_some());
+
+    let cut_matches = rank_palette_commands("cut", &ctx, &empty_usage, 1_000_000);
+    let cut_row = cut_matches
+        .iter()
+        .find(|m| m.spec.id == PaletteCommandId::Cut)
+        .expect("searching 'cut' must still display Cut dimmed with its reason");
+    assert_eq!(
+        cut_row.unavailable_reason,
+        Some("Requires text selection"),
+        "Cut must carry a dimmed unavailability reason without a selection"
+    );
+
+    // Searching "pane" surfaces runnable split commands ahead of dimmed Close/Keep/Next pane.
+    let pane_matches = rank_palette_commands("pane", &ctx, &empty_usage, 1_000_000);
+    assert!(
+        pane_matches[0].unavailable_reason.is_none(),
+        "runnable pane commands must outrank dimmed unavailable pane commands"
+    );
+
+    // Executing an unavailable command via FolioApp is a safe no-op and does not record usage.
+    let tmp = TempDir::new().expect("tempdir");
+    let doc_path = tmp.path().join("draft.md");
+    fs::write(&doc_path, "Untouched paragraph.").expect("write doc");
+    let mut app = boot_palette_app(tmp.path().join("settings.json"), vec![doc_path]);
+    let before_blocks = app.inspect_ui_state().active_doc_blocks;
+    let _ = app.update(Message::Palette(PaletteMessage::Open));
+    let _ = app.update(Message::Palette(PaletteMessage::Execute(
+        PaletteCommandId::Cut,
+    )));
+    assert_eq!(app.inspect_ui_state().active_doc_blocks, before_blocks);
+    assert!(
+        app.inspect_ui_state()
+            .persisted_settings
+            .command_palette_usage
+            .is_empty(),
+        "blocked unavailable command must not record frecency usage"
+    );
+}
+
+#[test]
+fn command_palette_panel_commands_smart_toggle_and_switch_tabs_and_filters() {
+    let tmp = TempDir::new().expect("tempdir");
+    let mut app = boot_palette_app(tmp.path().join("settings.json"), Vec::new());
+
+    // 1. History opens right sidebar to Library filtered to History.
+    let _ = app.update(Message::Palette(PaletteMessage::Execute(
+        PaletteCommandId::ToggleHistory,
+    )));
+    let snap = app.inspect_ui_state();
+    assert!(snap.panels.right_panel_open);
+    assert_eq!(snap.right_drawer_tab, RightDrawer::AllBookmarks);
+    assert_eq!(app.active_library_filter(), LibraryFilter::History);
+
+    // 2. Bookmarks switches filter while keeping the right sidebar open.
+    let _ = app.update(Message::Palette(PaletteMessage::Execute(
+        PaletteCommandId::ToggleBookmarks,
+    )));
+    assert!(app.inspect_ui_state().panels.right_panel_open);
+    assert_eq!(app.active_library_filter(), LibraryFilter::Bookmarks);
+
+    // 3. Running Bookmarks a second time closes the right sidebar cleanly.
+    let _ = app.update(Message::Palette(PaletteMessage::Execute(
+        PaletteCommandId::ToggleBookmarks,
+    )));
+    assert!(!app.inspect_ui_state().panels.right_panel_open);
+
+    // 4. Replace opens left sidebar to Search in Replace mode; Search switches to Find;
+    //    Search a second time closes the left sidebar.
+    let _ = app.update(Message::Palette(PaletteMessage::Execute(
+        PaletteCommandId::ToggleReplace,
+    )));
+    assert!(app.inspect_ui_state().panels.outline_open);
+    assert_eq!(app.inspect_ui_state().left_drawer_tab, LeftDrawer::Search);
+    assert_eq!(app.search.mode, SearchPanelMode::Replace);
+
+    let _ = app.update(Message::Palette(PaletteMessage::Execute(
+        PaletteCommandId::ToggleSearch,
+    )));
+    assert!(app.inspect_ui_state().panels.outline_open);
+    assert_eq!(app.search.mode, SearchPanelMode::Find);
+
+    let _ = app.update(Message::Palette(PaletteMessage::Execute(
+        PaletteCommandId::ToggleSearch,
+    )));
+    assert!(!app.inspect_ui_state().panels.outline_open);
+
+    // 5. Spelling and Outline smart-toggle cleanly.
+    let _ = app.update(Message::Palette(PaletteMessage::Execute(
+        PaletteCommandId::ToggleSpelling,
+    )));
+    assert!(app.inspect_ui_state().panels.outline_open);
+    assert_eq!(app.inspect_ui_state().left_drawer_tab, LeftDrawer::Spelling);
+    let _ = app.update(Message::Palette(PaletteMessage::Execute(
+        PaletteCommandId::ToggleOutline,
+    )));
+    assert!(app.inspect_ui_state().panels.outline_open);
+    assert_eq!(app.inspect_ui_state().left_drawer_tab, LeftDrawer::Outline);
+    let _ = app.update(Message::Palette(PaletteMessage::Execute(
+        PaletteCommandId::ToggleOutline,
+    )));
+    assert!(!app.inspect_ui_state().panels.outline_open);
+    let _ = PanelTarget::Citations;
+}
+
+#[test]
+fn command_palette_drives_editing_block_workspace_and_settings_commands_via_iced_messages() {
+    let tmp = TempDir::new().expect("tempdir");
+    let doc_path = tmp.path().join("chapter.md");
+    fs::write(&doc_path, "Alpha beta gamma\n\nSecond block").expect("write doc");
+    let mut app = boot_palette_app(tmp.path().join("settings.json"), vec![doc_path]);
+
+    // Turn active block into Heading 2.
+    let _ = app.update(Message::Palette(PaletteMessage::Execute(
+        PaletteCommandId::TurnIntoHeading2,
+    )));
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[0].0,
+        BlockType::Heading2
+    );
+
+    // Delete forward word ("Alpha ") from start of block 0.
+    let _ = app.update(Message::Palette(PaletteMessage::Execute(
+        PaletteCommandId::DeleteWordForward,
+    )));
+    assert!(
+        !app.inspect_ui_state().active_doc_blocks[0]
+            .1
+            .starts_with("Alpha"),
+        "DeleteWordForward must remove the first word"
+    );
+
+    // Undo restores the deleted word.
+    let _ = app.update(Message::Palette(PaletteMessage::Execute(
+        PaletteCommandId::Undo,
+    )));
+    assert!(
+        app.inspect_ui_state().active_doc_blocks[0]
+            .1
+            .starts_with("Alpha")
+    );
+
+    // Duplicate block increases block count from 2 to 3; Delete block restores it to 2.
+    let _ = app.update(Message::Palette(PaletteMessage::Execute(
+        PaletteCommandId::DuplicateBlock,
+    )));
+    assert_eq!(app.inspect_ui_state().active_doc_blocks.len(), 3);
+    let _ = app.update(Message::Palette(PaletteMessage::Execute(
+        PaletteCommandId::DeleteBlock,
+    )));
+    assert_eq!(app.inspect_ui_state().active_doc_blocks.len(), 2);
+
+    // Select current block selects the active block cleanly.
+    let _ = app.update(Message::Palette(PaletteMessage::Execute(
+        PaletteCommandId::SelectBlock,
+    )));
+    assert_eq!(app.active_selected_block_count(), 1);
+
+    // Status bar toggle, theme switch, and settings tab jump all work through Message.
+    let _ = app.update(Message::Palette(PaletteMessage::Execute(
+        PaletteCommandId::ToggleStatusBar,
+    )));
+    assert!(!app.show_status_bar);
+
+    let _ = app.update(Message::Palette(PaletteMessage::Execute(
+        PaletteCommandId::ThemeDarkInk,
+    )));
+    assert_eq!(app.theme, PaperTheme::DarkInk);
+
+    let _ = app.update(Message::Palette(PaletteMessage::Execute(
+        PaletteCommandId::SettingsTypography,
+    )));
+    assert!(app.inspect_ui_state().overlays.settings_open);
+    assert_eq!(app.active_settings_tab(), SettingsTab::Typography);
+
+    // Split pane right creates a second pane cleanly (dismissing Settings via palette open).
+    let _ = app.update(Message::Palette(PaletteMessage::Open));
+    assert!(!app.inspect_ui_state().overlays.settings_open);
+    assert!(app.is_command_palette_open());
+    let _ = app.update(Message::Palette(PaletteMessage::Execute(
+        PaletteCommandId::SplitPaneRight,
+    )));
+    assert_eq!(app.inspect_ui_state().panes.len(), 2);
+}
+
+#[test]
+fn command_palette_spotlight_ui_renders_pills_paths_navigation_and_keymap_hotkeys() {
+    use iced::Size;
+    use iced_test::{Simulator, selector};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let mut app = boot_palette_app(tmp.path().join("settings.json"), Vec::new());
+
+    // CUA mode: Ctrl+Shift+P opens the palette; Alt+X does not.
+    assert_eq!(app.keymap_mode, KeymapMode::Cua);
+    let _ = app.update(Message::Palette(PaletteMessage::Hotkey(
+        PaletteHotkey::AltX,
+    )));
+    assert!(!app.is_command_palette_open());
+    let _ = app.update(Message::Palette(PaletteMessage::Hotkey(
+        PaletteHotkey::CtrlShiftP,
+    )));
+    assert!(app.is_command_palette_open());
+
+    // Typing "replace" renders the Spotlight card, keybinding pill, and small UI path.
+    let _ = app.update(Message::Palette(PaletteMessage::QueryChanged(
+        "replace".into(),
+    )));
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(sim.find(selector::id("command-palette-modal")).is_ok());
+        assert!(sim.find(selector::id("command-palette-input")).is_ok());
+        assert!(sim.find("Replace").is_ok());
+        assert!(sim.find("Ctrl+H").is_ok(), "must show CUA shortcut pill");
+        assert!(
+            sim.find("Document > Search > Replace").is_ok(),
+            "must show UI destination path beneath command name"
+        );
+        assert!(
+            sim.find(selector::id("palette-row-5")).is_err(),
+            "Spotlight list must cap rendered rows at 5"
+        );
+    }
+
+    // ArrowDown + ArrowUp move selection cleanly; Submit runs the highlighted command and closes.
+    let _ = app.update(Message::Palette(PaletteMessage::Nav(PaletteNavKey::Down)));
+    let _ = app.update(Message::Palette(PaletteMessage::Nav(PaletteNavKey::Up)));
+    let _ = app.update(Message::Palette(PaletteMessage::Submit));
+    assert!(!app.is_command_palette_open());
+    assert!(app.inspect_ui_state().panels.outline_open);
+    assert_eq!(app.search.mode, SearchPanelMode::Replace);
+
+    // Emacs mode: Alt+X opens the palette and Escape dismisses it cleanly.
+    let _ = app.update(Message::SetKeymap(KeymapMode::Emacs));
+    let _ = app.update(Message::Palette(PaletteMessage::Hotkey(
+        PaletteHotkey::CtrlShiftP,
+    )));
+    assert!(!app.is_command_palette_open());
+    let _ = app.update(Message::Palette(PaletteMessage::Hotkey(
+        PaletteHotkey::AltX,
+    )));
+    assert!(app.is_command_palette_open());
+    let _ = app.update(Message::DismissOverlay);
+    assert!(!app.is_command_palette_open());
+}

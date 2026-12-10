@@ -57,6 +57,7 @@ impl FolioApp {
         self.chrome.file_menu_sub = FileMenuSubmenu::None;
         self.editing_citation = None;
         self.kill_ring_picker = None;
+        self.command_palette = None;
         self.dismiss_pane_popups();
     }
 
@@ -509,6 +510,7 @@ impl FolioApp {
         let can_show_hover = !self.chrome.settings_open()
             && self.editing_citation.is_none()
             && self.kill_ring_picker.is_none()
+            && self.command_palette.is_none()
             && self.block_drag.is_none()
             && self.insert_picker.is_none()
             && self.block_menu.is_none()
@@ -703,6 +705,11 @@ impl FolioApp {
             }
             EditorCommand::OpenReplacePanel => {
                 return self.update(Message::OpenSearchPanel { replace: true });
+            }
+            EditorCommand::OpenCommandPalette => {
+                return self.update(Message::Palette(
+                    crate::command_palette::PaletteMessage::Open,
+                ));
             }
             _ => {}
         }
