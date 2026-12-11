@@ -464,6 +464,29 @@ impl DocumentBuffer {
         start..(start + actual_new_len.max(1)).min(new_total)
     }
 
+    fn apply_inverse_edit_text_batch(&mut self, edits: &[TextEditUndo]) -> (BlockUndoOp, Range<usize>) {
+        let mut inv = Vec::with_capacity(edits.len());
+        let mut min_b = usize::MAX;
+        let mut max_b = 0usize;
+        for edit in edits.iter().rev() {
+            let b = edit.block_idx.min(self.block_count().saturating_sub(1));
+            let cur_len = self.block_text_len(b);
+            let s = edit.byte_start.min(cur_len);
+            let e = (s + edit.inserted.len()).min(cur_len);
+            let actually_removed = self.apply_edit_text(b, s..e, &edit.removed);
+            min_b = min_b.min(b);
+            max_b = max_b.max(b + 1);
+            inv.push(TextEditUndo {
+                block_idx: b,
+                byte_start: s,
+                removed: actually_removed,
+                inserted: edit.removed.clone(),
+            });
+        }
+        let dirty = if min_b < max_b { min_b..max_b } else { 0..0 };
+        (BlockUndoOp::EditTextBatch(inv), dirty)
+    }
+
     fn apply_inverse(&mut self, op: &BlockUndoOp) -> (BlockUndoOp, Range<usize>) {
         match op {
             BlockUndoOp::EditText {
@@ -487,28 +510,7 @@ impl DocumentBuffer {
                     b..(b + 1),
                 )
             }
-            BlockUndoOp::EditTextBatch(edits) => {
-                let mut inv = Vec::with_capacity(edits.len());
-                let mut min_b = usize::MAX;
-                let mut max_b = 0usize;
-                for edit in edits.iter().rev() {
-                    let b = edit.block_idx.min(self.block_count().saturating_sub(1));
-                    let cur_len = self.block_text_len(b);
-                    let s = edit.byte_start.min(cur_len);
-                    let e = (s + edit.inserted.len()).min(cur_len);
-                    let actually_removed = self.apply_edit_text(b, s..e, &edit.removed);
-                    min_b = min_b.min(b);
-                    max_b = max_b.max(b + 1);
-                    inv.push(TextEditUndo {
-                        block_idx: b,
-                        byte_start: s,
-                        removed: actually_removed,
-                        inserted: edit.removed.clone(),
-                    });
-                }
-                let dirty = if min_b < max_b { min_b..max_b } else { 0..0 };
-                (BlockUndoOp::EditTextBatch(inv), dirty)
-            }
+            BlockUndoOp::EditTextBatch(edits) => self.apply_inverse_edit_text_batch(edits),
             BlockUndoOp::ReplaceBlockData {
                 block_idx,
                 old_data,

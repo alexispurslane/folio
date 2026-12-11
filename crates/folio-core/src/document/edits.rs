@@ -37,6 +37,35 @@ impl DocumentBuffer {
         out
     }
 
+    fn enforce_singleton_metadata_in_splice(
+        &self,
+        start_block: usize,
+        end_block: usize,
+        start_id: u64,
+        inserted_entries: &mut Vec<SpliceEntry>,
+    ) {
+        let mut seen_meta = self
+            .metadata_block_index()
+            .is_some_and(|m| m < start_block || m > end_block);
+        inserted_entries.retain(|entry| {
+            if matches!(entry.data, BlockData::DocumentMetadata(_)) {
+                if seen_meta {
+                    return false;
+                }
+                seen_meta = true;
+            }
+            true
+        });
+        if inserted_entries.is_empty() {
+            inserted_entries.push(SpliceEntry::preserve(
+                start_id,
+                BlockData::Text {
+                    text: BlockText::new(),
+                },
+            ));
+        }
+    }
+
     /// Inserts UTF-8 text at `pos`.
     pub fn insert_text(&mut self, pos: DocPos, text: &str) -> EditOutcome {
         self.replace_range(pos..pos, text, pos)
@@ -181,27 +210,12 @@ impl DocumentBuffer {
             DocPos::new(start.block + inserted_entries.len() - 1, last_caret)
         };
 
-        let existing_meta_outside = self
-            .metadata_block_index()
-            .is_some_and(|m| m < start.block || m > end.block);
-        let mut seen_meta = existing_meta_outside;
-        inserted_entries.retain(|entry| {
-            if matches!(entry.data, BlockData::DocumentMetadata(_)) {
-                if seen_meta {
-                    return false;
-                }
-                seen_meta = true;
-            }
-            true
-        });
-        if inserted_entries.is_empty() {
-            inserted_entries.push(SpliceEntry::preserve(
-                start_id,
-                BlockData::Text {
-                    text: BlockText::new(),
-                },
-            ));
-        }
+        self.enforce_singleton_metadata_in_splice(
+            start.block,
+            end.block,
+            start_id,
+            &mut inserted_entries,
+        );
 
         self.splice_blocks_with_undo(SpliceBlocksOp {
             start: start.block,

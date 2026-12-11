@@ -435,6 +435,16 @@ fn assert_chrome_and_overlays_match(
         );
     }
 
+    assert_heading_and_metadata_match(app, model, ctx);
+}
+
+fn assert_heading_and_metadata_match(
+    app: &FolioApp,
+    model: &ReferenceUiModel,
+    ctx: &StepCheckCtx<'_>,
+) {
+    let step_idx = ctx.step_idx;
+    let action = ctx.action;
     // Headings must always use `heading_alignment` (Left or Centered) and never Justified.
     assert_eq!(
         app.typo.heading_alignment, model.settings.heading_alignment,

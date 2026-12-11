@@ -728,8 +728,8 @@ fn move_blocks_preserves_flags_comments_and_durable_ids_for_moved_and_intervenin
 
     // Undo restores original order, IDs, and annotations.
     assert!(doc.undo().is_some());
-    for i in 0..5 {
-        assert_eq!(doc.block(i).id, orig_ids[i]);
+    for (i, &orig_id) in orig_ids.iter().enumerate() {
+        assert_eq!(doc.block(i).id, orig_id);
     }
     assert_eq!(
         doc.block_annotations_at(0).comments()[0].text,

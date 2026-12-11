@@ -586,10 +586,9 @@ impl FolioApp {
             selected_count,
             uniform_type,
             flags,
-            todo_comment_count,
-            critique_comment_count,
             menu_w,
             submenu_on_left,
+            ..
         } = summary;
 
         let mut col = column![].spacing(6);
@@ -700,24 +699,46 @@ impl FolioApp {
         let Some(sub_kind) = menu.open_submenu else {
             return primary_card;
         };
+        let sub_card = self.view_block_menu_submenu(menu, sub_kind, summary);
+        if submenu_on_left {
+            row![sub_card, primary_card]
+                .spacing(BLOCK_MENU_SUBMENU_GAP)
+                .align_y(Alignment::Start)
+                .into()
+        } else {
+            row![primary_card, sub_card]
+                .spacing(BLOCK_MENU_SUBMENU_GAP)
+                .align_y(Alignment::Start)
+                .into()
+        }
+    }
 
+    fn view_block_menu_submenu<'a>(
+        &'a self,
+        menu: &'a BlockMenuState,
+        sub_kind: BlockFlagKind,
+        summary: BlockMenuViewSummary,
+    ) -> Element<'a, Message> {
+        let p = self.theme.palette();
+        let pane_id = menu.pane_id;
+        let block_idx = menu.block_idx;
         let (flag, toggle_id, note_id, note_count, row_offset_y) = match sub_kind {
             BlockFlagKind::Todo => (
                 BlockFlags::TODO,
                 BLOCK_MENU_TOGGLE_TODO_ID,
                 BLOCK_MENU_EDIT_TODO_NOTE_ID,
-                todo_comment_count,
+                summary.todo_comment_count,
                 64.0_f32,
             ),
             BlockFlagKind::Critique => (
                 BlockFlags::CRITIQUE,
                 BLOCK_MENU_TOGGLE_CRITIQUE_ID,
                 BLOCK_MENU_EDIT_CRITIQUE_NOTE_ID,
-                critique_comment_count,
+                summary.critique_comment_count,
                 92.0_f32,
             ),
         };
-        let multi_shift = if selected_count > 1 { 28.0 } else { 0.0 };
+        let multi_shift = if summary.selected_count > 1 { 28.0 } else { 0.0 };
         let count_label = if note_count > 0 {
             note_count.to_string()
         } else {
@@ -729,7 +750,7 @@ impl FolioApp {
                     id: Some(toggle_id),
                     leading: None,
                     label: "Mark",
-                    trailing: if flags.contains(flag) { "✓" } else { "" },
+                    trailing: if summary.flags.contains(flag) { "✓" } else { "" },
                     text_color: None,
                     on_press: Some(Message::BlockFlag(BlockFlagAction::ToggleFlag {
                         pane_id,
@@ -759,7 +780,7 @@ impl FolioApp {
             ),
         ]
         .spacing(2);
-        let sub_card = container(opaque(
+        container(opaque(
             container(sub_col)
                 .width(Length::Fixed(BLOCK_MENU_SUBMENU_W))
                 .padding(6)
@@ -770,19 +791,8 @@ impl FolioApp {
             right: 0.0,
             bottom: 0.0,
             left: 0.0,
-        });
-
-        if submenu_on_left {
-            row![sub_card, primary_card]
-                .spacing(BLOCK_MENU_SUBMENU_GAP)
-                .align_y(Alignment::Start)
-                .into()
-        } else {
-            row![primary_card, sub_card]
-                .spacing(BLOCK_MENU_SUBMENU_GAP)
-                .align_y(Alignment::Start)
-                .into()
-        }
+        })
+        .into()
     }
 
     pub(super) fn view_context_menu_overlay<'a>(

@@ -740,7 +740,7 @@ fn execute_block_structure_action(
                 .filter(|bit| (selection_mask & (1u8 << bit)) != 0)
                 .collect();
             if indices.len() < 2 {
-                indices = vec![0, (b_count - 1).min(2.max(1))];
+                indices = vec![0, (b_count - 1).min(2)];
                 indices.sort_unstable();
                 indices.dedup();
             }
@@ -909,6 +909,21 @@ fn execute_block_flag_action(
             let _ = app.update(Message::BlockFlag(BlockFlagAction::CloseCommentEditor));
             let _ = model.active_doc_mut().remove_block_comment(b_idx, 0);
         }
+        UiAction::InsertDocumentMetadata { .. }
+        | UiAction::EditDocumentMetadataField { .. }
+        | UiAction::RefreshDocumentMetadataInferred => {
+            execute_document_metadata_action(app, model, action);
+        }
+        _ => {}
+    }
+}
+
+fn execute_document_metadata_action(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    action: &UiAction,
+) {
+    match *action {
         UiAction::InsertDocumentMetadata { after_slot } => {
             let pane_id = app.workspace.focused_pane;
             let b_count = model.active_doc().blocks.len().max(1);

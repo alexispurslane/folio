@@ -1276,10 +1276,9 @@ impl LineAssembler {
         self,
         bl: &BrokenLine,
         default_start: usize,
-        x_origin: f32,
-        left_hang_px: f32,
-        width: f32,
+        geom: (f32, f32, f32),
     ) -> PositionedLine {
+        let (x_origin, left_hang_px, width) = geom;
         let byte_start = self.byte_start.unwrap_or(default_start);
         PositionedLine {
             y_top: self.y_top,
@@ -1365,7 +1364,11 @@ fn position_broken_line(
         assembler.x + left_hang
     };
 
-    assembler.finish(bl, ctx.hard_line_start, x_origin, left_hang, line_width)
+    assembler.finish(
+        bl,
+        ctx.hard_line_start,
+        (x_origin, left_hang, line_width),
+    )
 }
 
 fn evict_oldest_quarter<K, V, F>(map: &mut HashMap<K, V>, stamp: F)

@@ -201,58 +201,7 @@ impl FolioApp {
             .width(Length::Fill)
             .height(Length::Fill);
 
-        // Overlay 1 px faint seams along edges where a recessed pane meets another recessed
-        // surface so adding or removing a seam on focus changes never shifts document pixels.
-        let pane_framed: Element<'_, Message> = if edge_seams == PaneEdgeSeams::NONE {
-            pane_body.into()
-        } else {
-            let mut framed = stack![pane_body];
-            if edge_seams.has(PaneEdgeSeams::TOP) {
-                framed = framed.push(
-                    container(
-                        container(kit::faint_seam_h(p))
-                            .id(Id::from(format!("pane-seam-top-{}", pane_id.0))),
-                    )
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .align_top(Length::Fill),
-                );
-            }
-            if edge_seams.has(PaneEdgeSeams::BOTTOM) {
-                framed = framed.push(
-                    container(
-                        container(kit::faint_seam_h(p))
-                            .id(Id::from(format!("pane-seam-bottom-{}", pane_id.0))),
-                    )
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .align_bottom(Length::Fill),
-                );
-            }
-            if edge_seams.has(PaneEdgeSeams::LEFT) {
-                framed = framed.push(
-                    container(
-                        container(kit::faint_seam_v(p))
-                            .id(Id::from(format!("pane-seam-left-{}", pane_id.0))),
-                    )
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .align_left(Length::Fill),
-                );
-            }
-            if edge_seams.has(PaneEdgeSeams::RIGHT) {
-                framed = framed.push(
-                    container(
-                        container(kit::faint_seam_v(p))
-                            .id(Id::from(format!("pane-seam-right-{}", pane_id.0))),
-                    )
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .align_right(Length::Fill),
-                );
-            }
-            framed.into()
-        };
+        let pane_framed = wrap_pane_edge_seams(pane_body.into(), pane_id, edge_seams, p);
 
         container(pane_framed)
             .id(Id::from(format!("workspace-pane-{}", pane_id.0)))
@@ -1063,4 +1012,63 @@ fn block_menu_selection_summary(
         (utype, flags, todo_comments, critique_comments)
     });
     (count, utype, flags, todo_comments, critique_comments)
+}
+
+/// Overlays 1 px faint seams along edges where a recessed pane meets another recessed surface
+/// so adding or removing a seam on focus changes never shifts document pixels.
+fn wrap_pane_edge_seams<'a>(
+    pane_body: Element<'a, Message>,
+    pane_id: PaneId,
+    edge_seams: PaneEdgeSeams,
+    p: crate::theme::ThemePalette,
+) -> Element<'a, Message> {
+    if edge_seams == PaneEdgeSeams::NONE {
+        return pane_body;
+    }
+    let mut framed = stack![pane_body];
+    if edge_seams.has(PaneEdgeSeams::TOP) {
+        framed = framed.push(
+            container(
+                container(kit::faint_seam_h(p))
+                    .id(Id::from(format!("pane-seam-top-{}", pane_id.0))),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_top(Length::Fill),
+        );
+    }
+    if edge_seams.has(PaneEdgeSeams::BOTTOM) {
+        framed = framed.push(
+            container(
+                container(kit::faint_seam_h(p))
+                    .id(Id::from(format!("pane-seam-bottom-{}", pane_id.0))),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_bottom(Length::Fill),
+        );
+    }
+    if edge_seams.has(PaneEdgeSeams::LEFT) {
+        framed = framed.push(
+            container(
+                container(kit::faint_seam_v(p))
+                    .id(Id::from(format!("pane-seam-left-{}", pane_id.0))),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_left(Length::Fill),
+        );
+    }
+    if edge_seams.has(PaneEdgeSeams::RIGHT) {
+        framed = framed.push(
+            container(
+                container(kit::faint_seam_v(p))
+                    .id(Id::from(format!("pane-seam-right-{}", pane_id.0))),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_right(Length::Fill),
+        );
+    }
+    framed.into()
 }

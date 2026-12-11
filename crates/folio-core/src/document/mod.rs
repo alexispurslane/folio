@@ -26,6 +26,8 @@ mod video_md;
 
 use undo::{BlockUndoOp, RecordedBlock, SpliceBlocksOp, SpliceEntry, TextEditUndo, UndoRecord};
 
+type BuiltBlockChunk = (Vec<Arc<Block>>, BTreeMap<u64, BlockAnnotations>);
+
 pub use block::{Block, BlockData, BlockType, CalloutKind, DocPos, HeightState};
 pub use block_text::{BLOCK_TEXT_ROPE_THRESHOLD, BlockText};
 pub use flags::{
@@ -498,10 +500,7 @@ impl DocumentBuffer {
         Self::from_parallel_built_chunks(built, total)
     }
 
-    fn from_parallel_built_chunks(
-        built: Vec<(Vec<Arc<Block>>, BTreeMap<u64, BlockAnnotations>)>,
-        total: usize,
-    ) -> Self {
+    fn from_parallel_built_chunks(built: Vec<BuiltBlockChunk>, total: usize) -> Self {
         let mut block_chunks = Vec::with_capacity(built.len());
         let mut annotations = BTreeMap::new();
         for (nodes, ann_map) in built {
@@ -875,6 +874,23 @@ impl DocumentBuffer {
     ///   `wb.candidate_tree` with a single O(1) root pointer swap.
     /// - Rebase path: if the user edited or another worker committed first, rebases `wb.patch`
     ///   onto the live tree using `composed_delta_since` and block-generation checks.
+    fn prune_annotations_for_range(&mut self, start_block: usize, old_len: usize) {
+        if self.annotations.is_empty() {
+            return;
+        }
+        let old_end = (start_block + old_len).min(self.block_count());
+        let removed_ids: Vec<u64> = self
+            .iter_blocks(start_block..old_end)
+            .map(|b| b.id)
+            .collect();
+        if removed_ids.iter().any(|id| self.annotations.contains_key(id)) {
+            let map = Arc::make_mut(&mut self.annotations);
+            for id in removed_ids {
+                map.remove(&id);
+            }
+        }
+    }
+
     pub fn apply_tree_writeback(&mut self, wb: TreeWriteback) -> WritebackOutcome {
         let origin = wb.origin();
         if wb.base_buffer_id != self.buffer_id {
@@ -889,19 +905,8 @@ impl DocumentBuffer {
         {
             if origin == EditOrigin::DerivedBibliography
                 && let Some(delta) = wb.candidate_delta
-                && !self.annotations.is_empty()
             {
-                let old_end = (delta.start_block + delta.old_len).min(self.block_count());
-                let removed_ids: Vec<u64> = self
-                    .iter_blocks(delta.start_block..old_end)
-                    .map(|b| b.id)
-                    .collect();
-                if removed_ids.iter().any(|id| self.annotations.contains_key(id)) {
-                    let map = Arc::make_mut(&mut self.annotations);
-                    for id in removed_ids {
-                        map.remove(&id);
-                    }
-                }
+                self.prune_annotations_for_range(delta.start_block, delta.old_len);
             }
             self.tree = candidate;
             self.next_id = self.next_id.max(wb.candidate_next_id);

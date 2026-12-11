@@ -749,19 +749,21 @@ where
             let mut h: u64 = 0;
             let total = doc.block_count();
             for br in &prepared.block_rects {
-                if br.block_idx < total {
-                    let b = doc.block(br.block_idx);
-                    let ann = doc.block_annotations_or_empty(b.id);
-                    if !ann.comments().is_empty() {
-                        h = h
-                            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                            .wrapping_add(b.id)
-                            .wrapping_add(doc.version())
-                            .wrapping_add(ann.comments().len() as u64)
-                            .wrapping_add(u64::from(br.y.round().to_bits()))
-                            .wrapping_add(u64::from((br.x + br.width).round().to_bits()));
-                    }
+                if br.block_idx >= total {
+                    continue;
                 }
+                let b = doc.block(br.block_idx);
+                let ann = doc.block_annotations_or_empty(b.id);
+                if ann.comments().is_empty() {
+                    continue;
+                }
+                h = h
+                    .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    .wrapping_add(b.id)
+                    .wrapping_add(doc.version())
+                    .wrapping_add(ann.comments().len() as u64)
+                    .wrapping_add(u64::from(br.y.round().to_bits()))
+                    .wrapping_add(u64::from((br.x + br.width).round().to_bits()));
             }
             h
         });

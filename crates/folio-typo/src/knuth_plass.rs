@@ -235,6 +235,21 @@ struct KpProblem<'a, T> {
     alignment: AlignmentMode,
 }
 
+fn end_penalty_info<T>(items: &[KpItem<T>], end_pos: usize, is_final_end: bool) -> (f32, f32, bool, f32) {
+    if is_final_end {
+        return (0.0, FORCED_BREAK_PENALTY, false, 0.0);
+    }
+    match items[end_pos] {
+        KpItem::Penalty {
+            width,
+            penalty,
+            flagged,
+            right_protrusion,
+        } => (width, penalty, flagged, right_protrusion),
+        _ => (0.0, 0.0, false, 0.0),
+    }
+}
+
 fn solve_kp_dp<T>(
     problem: &KpProblem<'_, T>,
     max_ratio: f32,
@@ -268,19 +283,8 @@ fn solve_kp_dp<T>(
         let end_pos = breakpoints[b_idx];
         let is_final_end = end_pos == n;
 
-        let (pen_w, pen_val, pen_flagged, pen_right_protrusion) = if is_final_end {
-            (0.0_f32, FORCED_BREAK_PENALTY, false, 0.0_f32)
-        } else {
-            match items[end_pos] {
-                KpItem::Penalty {
-                    width,
-                    penalty,
-                    flagged,
-                    right_protrusion,
-                } => (width, penalty, flagged, right_protrusion),
-                _ => (0.0, 0.0, false, 0.0),
-            }
-        };
+        let (pen_w, pen_val, pen_flagged, pen_right_protrusion) =
+            end_penalty_info(items, end_pos, is_final_end);
 
         let mut best_for_end: Option<DpNode> = None;
 

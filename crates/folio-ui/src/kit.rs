@@ -662,7 +662,7 @@ pub fn menu_action_row<'a, 'b, Message: Clone + 'a>(
         btn.into()
     };
     if let Some(id) = spec.id {
-        with_id(id, elem).into()
+        with_id(id, elem)
     } else {
         elem
     }
@@ -714,7 +714,7 @@ pub fn menu_submenu_row<'a, Message: Clone + 'a>(
         .on_press(spec.on_press);
     let elem: Element<'a, Message> = mouse_area(btn).on_enter(spec.on_hover).into();
     if let Some(id) = spec.id {
-        with_id(id, elem).into()
+        with_id(id, elem)
     } else {
         elem
     }

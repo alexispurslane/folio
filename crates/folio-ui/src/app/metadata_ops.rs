@@ -444,7 +444,7 @@ impl FolioApp {
                 ..container::Style::default()
             });
 
-        opaque(card).into()
+        opaque(card)
     }
 }
 
