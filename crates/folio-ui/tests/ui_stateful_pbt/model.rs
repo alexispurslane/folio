@@ -366,7 +366,8 @@ impl ModelDoc {
                 | BlockType::CalloutCaution
         ) && cur.text.is_empty()
         {
-            self.blocks[block_idx] = self.empty_text_block();
+            self.blocks[block_idx] =
+                ModelBlock::with_uid(cur.uid, BlockType::Text, "").with_annotations(cur.annotations);
             self.record_mutation(before);
             return DocPos::new(block_idx, 0);
         }
@@ -402,12 +403,11 @@ impl ModelDoc {
             BlockType::Quote => BlockType::Quote,
             _ => BlockType::Text,
         };
-        let u1 = self.alloc_uid();
         let u2 = self.alloc_uid();
         self.blocks.splice(
             block_idx..=block_idx,
             [
-                ModelBlock::with_uid(u1, cur.kind, left).with_annotations(cur.annotations),
+                ModelBlock::with_uid(cur.uid, cur.kind, left).with_annotations(cur.annotations),
                 ModelBlock::with_uid(u2, next_kind, right),
             ],
         );
@@ -426,12 +426,12 @@ impl ModelDoc {
         }
         let trimmed = cur.text.trim();
         if matches!(trimmed, "---" | "***" | "___") {
-            let u1 = self.alloc_uid();
             let u2 = self.alloc_uid();
             self.blocks.splice(
                 block_idx..=block_idx,
                 [
-                    ModelBlock::with_uid(u1, BlockType::Divider, ""),
+                    ModelBlock::with_uid(cur.uid, BlockType::Divider, "")
+                        .with_annotations(cur.annotations.clone()),
                     ModelBlock::with_uid(u2, BlockType::Text, ""),
                 ],
             );
@@ -439,16 +439,16 @@ impl ModelDoc {
             return Some(DocPos::new(block_idx + 1, 0));
         }
         if trimmed == "$$" {
-            let u = self.alloc_uid();
-            self.blocks[block_idx] = ModelBlock::with_uid(u, BlockType::Latex, "");
+            self.blocks[block_idx] = ModelBlock::with_uid(cur.uid, BlockType::Latex, "")
+                .with_annotations(cur.annotations.clone());
             self.record_mutation(before);
             return Some(DocPos::new(block_idx, 0));
         }
         if let Some(rest) = trimmed.strip_prefix("```")
             && !rest.contains('`')
         {
-            let u = self.alloc_uid();
-            self.blocks[block_idx] = ModelBlock::with_uid(u, BlockType::Code, "");
+            self.blocks[block_idx] = ModelBlock::with_uid(cur.uid, BlockType::Code, "")
+                .with_annotations(cur.annotations.clone());
             self.record_mutation(before);
             return Some(DocPos::new(block_idx, 0));
         }
@@ -493,20 +493,27 @@ impl ModelDoc {
                 | BlockType::CalloutCaution
         ) {
             let before = self.blocks.clone();
-            let uid = self.alloc_uid();
-            self.blocks[block_idx] =
-                ModelBlock::with_uid(uid, BlockType::Text, cur.text).with_annotations(cur.annotations);
+            self.blocks[block_idx] = ModelBlock::with_uid(cur.uid, BlockType::Text, cur.text)
+                .with_annotations(cur.annotations);
             self.record_mutation(before);
             return Some(DocPos::new(block_idx, 0));
         }
         if matches!(cur.kind, BlockType::Code | BlockType::Latex) && !cur.text.is_empty() {
             let before = self.blocks.clone();
+            let orig_uid = cur.uid;
+            let orig_ann = cur.annotations;
             let split_lines: Vec<ModelBlock> = cur
                 .text
                 .split('\n')
-                .map(|line| {
-                    let u = self.alloc_uid();
-                    ModelBlock::with_uid(u, BlockType::Text, line)
+                .enumerate()
+                .map(|(i, line)| {
+                    if i == 0 {
+                        ModelBlock::with_uid(orig_uid, BlockType::Text, line)
+                            .with_annotations(orig_ann.clone())
+                    } else {
+                        let u = self.alloc_uid();
+                        ModelBlock::with_uid(u, BlockType::Text, line)
+                    }
                 })
                 .collect();
             self.blocks.splice(block_idx..=block_idx, split_lines);
@@ -521,7 +528,8 @@ impl ModelDoc {
         {
             let before = self.blocks.clone();
             let target = if self.blocks.len() == 1 {
-                self.blocks[0] = self.empty_text_block();
+                self.blocks[0] = ModelBlock::with_uid(cur.uid, BlockType::Text, "")
+                    .with_annotations(cur.annotations);
                 DocPos::ZERO
             } else {
                 self.blocks.remove(block_idx);
@@ -569,12 +577,11 @@ impl ModelDoc {
         let join_off = prev.text.len();
         let mut merged = prev.text;
         merged.push_str(&cur.text);
-        let uid = self.alloc_uid();
         let mut merged_ann = prev.annotations;
         merged_ann.merge_from(&cur.annotations);
         self.blocks.splice(
             (block_idx - 1)..=block_idx,
-            [ModelBlock::with_uid(uid, prev.kind, merged).with_annotations(merged_ann)],
+            [ModelBlock::with_uid(prev.uid, prev.kind, merged).with_annotations(merged_ann)],
         );
         self.record_mutation(before);
         Some(DocPos::new(block_idx - 1, join_off))
@@ -595,7 +602,7 @@ impl ModelDoc {
             return;
         }
         let before = self.blocks.clone();
-        let uid = self.alloc_uid();
+        let uid = self.blocks[block_idx].uid;
         let next_text = if target == BlockType::Divider {
             String::new()
         } else {
@@ -604,6 +611,38 @@ impl ModelDoc {
         let ann = self.blocks[block_idx].annotations.clone();
         self.blocks[block_idx] = ModelBlock::with_uid(uid, target, next_text).with_annotations(ann);
         self.record_mutation(before);
+    }
+
+    /// Converts all selected `indices` to `target` in ONE atomic step, preserving every block's
+    /// durable `uid` and `annotations`.
+    pub fn convert_blocks(&mut self, indices: &[usize], target: BlockType) -> Vec<u64> {
+        let mut sorted: Vec<usize> = indices
+            .iter()
+            .copied()
+            .filter(|&i| i < self.blocks.len())
+            .collect();
+        sorted.sort_unstable();
+        sorted.dedup();
+        if sorted.is_empty() {
+            return Vec::new();
+        }
+        let before = self.blocks.clone();
+        let mut touched_uids = Vec::with_capacity(sorted.len());
+        let first = sorted[0];
+        let last = sorted[sorted.len() - 1];
+        let selected: HashSet<usize> = sorted.into_iter().collect();
+        for i in first..=last {
+            if selected.contains(&i) {
+                let b = &mut self.blocks[i];
+                touched_uids.push(b.uid);
+                b.kind = target;
+                if target == BlockType::Divider {
+                    b.text.clear();
+                }
+            }
+        }
+        self.record_mutation(before);
+        touched_uids
     }
 
     pub fn duplicate_block(&mut self, block_idx: usize) {
@@ -664,6 +703,58 @@ impl ModelDoc {
         let before = self.blocks.clone();
         let item = self.blocks.remove(from);
         self.blocks.insert(target, item);
+        self.record_mutation(before);
+        true
+    }
+
+    /// Reorders an arbitrary (contiguous or non-contiguous) subset of blocks `indices` to gap
+    /// `target_gap` (`0..=blocks.len()`), preserving every moved and intervening block's durable
+    /// `uid` and `annotations`.
+    pub fn move_blocks(&mut self, indices: &[usize], target_gap: usize) -> bool {
+        let len = self.blocks.len();
+        let mut sorted: Vec<usize> = indices.iter().copied().filter(|&i| i < len).collect();
+        sorted.sort_unstable();
+        sorted.dedup();
+        if sorted.is_empty() || len <= 1 {
+            return false;
+        }
+        let gap = target_gap.min(len);
+        if sorted.len() == 1 {
+            let from = sorted[0];
+            if gap == from || gap == from + 1 {
+                return false;
+            }
+            let target = if gap > from + 1 { gap - 1 } else { gap };
+            return self.move_block(from, target);
+        }
+        let selected: HashSet<usize> = sorted.iter().copied().collect();
+        let min_span = sorted[0].min(gap);
+        let max_span_excl = (sorted[sorted.len() - 1] + 1).max(gap).min(len);
+        if min_span >= max_span_excl {
+            return false;
+        }
+        let mut before_gap = Vec::new();
+        let mut moved = Vec::with_capacity(sorted.len());
+        let mut after_gap = Vec::new();
+        for i in min_span..max_span_excl {
+            if selected.contains(&i) {
+                moved.push(i);
+            } else if i < gap {
+                before_gap.push(i);
+            } else {
+                after_gap.push(i);
+            }
+        }
+        let mut order = Vec::with_capacity(max_span_excl - min_span);
+        order.extend(before_gap);
+        order.extend(moved);
+        order.extend(after_gap);
+        if order.iter().enumerate().all(|(dst, &src)| src == min_span + dst) {
+            return false;
+        }
+        let before = self.blocks.clone();
+        let reordered: Vec<ModelBlock> = order.into_iter().map(|i| before[i].clone()).collect();
+        self.blocks.splice(min_span..max_span_excl, reordered);
         self.record_mutation(before);
         true
     }

@@ -62,6 +62,8 @@ fn should_verify_render_cache(action: &UiAction, is_large_doc: bool) -> bool {
             | UiAction::DuplicateBlock(_)
             | UiAction::DeleteBlock(_)
             | UiAction::MoveBlock { .. }
+            | UiAction::MoveSelectedBlocks { .. }
+            | UiAction::ConvertSelectedBlocks { .. }
             | UiAction::MoveDocumentMapBlocks { .. }
             | UiAction::ReplaceFocusedSearchMatch
             | UiAction::ReplaceAllSearchMatches
@@ -118,21 +120,30 @@ fn run_swarm_trace(
         opened_external: &opened_external,
     };
 
+    let mut block_id_oracle: std::collections::HashMap<
+        folio_ui::workspace::DocId,
+        std::collections::HashMap<u64, u64>,
+    > = std::collections::HashMap::new();
+
     assert_app_matches_model(
         &mut app,
         &model,
-        &StepCheckCtx {
+        &mut StepCheckCtx {
             settings_path: &paths.settings_path,
             step_idx: 0,
             action: &UiAction::OpenFixtureOrSaved(initial_fixture),
             settled: true,
             verify_render_cache: true,
+            block_id_oracle: &mut block_id_oracle,
         },
     );
 
     let async_mode = profile.async_interleave_mode();
     for (i, action) in actions.iter().enumerate() {
         execute_step(&mut app, &mut model, &harness, action);
+        if matches!(action, UiAction::Relaunch { .. }) {
+            block_id_oracle.clear();
+        }
         total_actions.fetch_add(1, Ordering::Relaxed);
         let settled = action_requires_settle(action, async_mode) || i + 1 == actions.len();
         let is_large = model.active_doc().blocks.len() > 512;
@@ -140,12 +151,13 @@ fn run_swarm_trace(
         assert_app_matches_model(
             &mut app,
             &model,
-            &StepCheckCtx {
+            &mut StepCheckCtx {
                 settings_path: &paths.settings_path,
                 step_idx: i + 1,
                 action,
                 settled,
                 verify_render_cache: check_cache,
+                block_id_oracle: &mut block_id_oracle,
             },
         );
     }

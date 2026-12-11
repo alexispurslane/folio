@@ -672,10 +672,15 @@ impl FolioApp {
         let comment_editor_slot = if let Some(ref ed) = self.comment_editor
             && ed.pane_id == pane_id
         {
-            let anchor_xy =
-                comment_editor_anchor_xy(active_tab_arc, ed.block_idx, &self.typo, vp_w);
+            let anchor_xy = comment_editor_anchor_xy(
+                active_tab_arc,
+                ed.block_id,
+                ed.block_idx,
+                &self.typo,
+                vp_w,
+            );
             let chain_entries =
-                collect_chain_entries_for_editor(active_tab_arc, ed.block_idx, ed.flags);
+                collect_chain_entries_for_editor(active_tab_arc, ed.block_id, ed.flags);
             stack![
                 dismiss_backdrop(),
                 self.view_margin_comment_editor(
@@ -926,20 +931,25 @@ fn dismiss_backdrop<'a>() -> Element<'a, Message> {
 
 fn comment_editor_anchor_xy(
     active_tab_arc: Option<&Arc<Mutex<LiveTabModel>>>,
-    block_idx: usize,
+    block_id: u64,
+    hint_idx: usize,
     typo: &folio_typo::TypographyConfig,
     vp_w: f32,
 ) -> (f32, f32) {
     if let Some(tab_arc) = active_tab_arc
         && let Ok(t) = tab_arc.lock()
     {
-        if let Some(br) = t.visible_blocks.iter().find(|r| r.block_idx == block_idx) {
+        let resolved_idx = t
+            .doc
+            .read(|d| d.block_index_by_id(block_id, Some(hint_idx)))
+            .unwrap_or(hint_idx);
+        if let Some(br) = t.visible_blocks.iter().find(|r| r.block_idx == resolved_idx) {
             return (br.x + br.width, br.y);
         }
         let frame_typo = folio_typo::clamped_frame_typography(typo, vp_w.max(240.0));
         let margin_x = ((vp_w - frame_typo.measure_px) * 0.5).max(48.0);
         let y = t.doc.read(|d| {
-            let idx = block_idx.min(d.block_count().saturating_sub(1));
+            let idx = resolved_idx.min(d.block_count().saturating_sub(1));
             (d.block_y_offset(idx) + f64::from(crate::render_list::DOCUMENT_TOP_PADDING_PX)
                 - t.scroll_y) as f32
         });
@@ -950,7 +960,7 @@ fn comment_editor_anchor_xy(
 
 fn collect_chain_entries_for_editor(
     active_tab_arc: Option<&Arc<Mutex<LiveTabModel>>>,
-    block_idx: usize,
+    block_id: u64,
     flags: folio_core::BlockFlags,
 ) -> Vec<(usize, folio_core::BlockComment)> {
     let Some(tab_arc) = active_tab_arc else {
@@ -960,11 +970,7 @@ fn collect_chain_entries_for_editor(
         return Vec::new();
     };
     t.doc.read(|d| {
-        if block_idx >= d.block_count() {
-            return Vec::new();
-        }
-        d.block(block_idx)
-            .annotations
+        d.block_annotations_or_empty(block_id)
             .comments()
             .iter()
             .enumerate()
@@ -1000,7 +1006,7 @@ fn block_menu_selection_summary(
     let count = indices.len().max(1);
     let (utype, flags, comment_flags) = t.doc.read(|d| {
         let fb = fallback_block.min(d.block_count().saturating_sub(1));
-        let ann = &d.block(fb).annotations;
+        let ann = d.block_annotations_at(fb);
         let flags = ann.flags();
         let mut comment_flags = folio_core::BlockFlags::EMPTY;
         for c in ann.comments() {

@@ -231,6 +231,71 @@ impl FolioApp {
         });
     }
 
+    /// Reorders `indices` (single or multi-block, contiguous or non-contiguous) to `target_gap`
+    /// (`0..=block_count`) through the real UI drag state machine:
+    /// `BlockGripperPress` -> `BlockDragMove` -> `BlockDragRelease` -> `commit_block_drag_move`.
+    pub fn drag_blocks_to_gap_in_active_pane(&mut self, indices: &[usize], target_gap: usize) {
+        let pane_id = self.workspace.focused_pane;
+        let Some(tab_entry) = self.workspace.active_tab_of(pane_id).cloned() else {
+            return;
+        };
+        let Some(tab_arc) = self.tab_models.get(&tab_entry.tab_id).cloned() else {
+            return;
+        };
+        let (from_block, total, target_y, start_y) = {
+            let Ok(mut tab) = tab_arc.lock() else {
+                return;
+            };
+            let total = tab.doc.read(DocumentBuffer::block_count);
+            let mut sorted: Vec<usize> = indices.iter().copied().filter(|&i| i < total).collect();
+            sorted.sort_unstable();
+            sorted.dedup();
+            if sorted.is_empty() || total <= 1 {
+                return;
+            }
+            tab.selected_blocks.clear();
+            for &idx in &sorted {
+                tab.selected_blocks.insert(idx);
+            }
+            // Synthesize deterministic non-overlapping block rects covering `0..total` when
+            // running headless so `compute_block_drop_target` maps `target_gap` cleanly.
+            tab.canvas_origin_y = 0.0;
+            let row_h = 40.0_f32;
+            tab.visible_blocks = (0..total)
+                .map(|i| crate::render_list::VisibleBlockRect {
+                    block_idx: i,
+                    block_type: tab.doc.read(|d| d.block(i).data.block_type()),
+                    x: 80.0,
+                    y: 24.0 + (i as f32) * row_h,
+                    width: 600.0,
+                    height: row_h,
+                    content_indent_x: 0.0,
+                    content_top_pad_y: 0.0,
+                    grip_y: 24.0 + (i as f32) * row_h,
+                })
+                .collect();
+            let from = sorted[0];
+            let clamped_gap = target_gap.min(total);
+            let start_y = 24.0 + (from as f32) * row_h + 12.0;
+            tab.last_pointer_window_y = start_y;
+            let target_y = if clamped_gap < total {
+                24.0 + (clamped_gap as f32) * row_h + 4.0
+            } else {
+                24.0 + (total as f32) * row_h + 16.0
+            };
+            (from, total, target_y, start_y)
+        };
+        if total <= 1 {
+            return;
+        }
+        let _ = self.update(Message::BlockGripperPress(pane_id, from_block, 48.0, start_y));
+        // Cross the 6 px drag threshold explicitly before moving to the final gap Y so
+        // every drag gesture commits as a drag rather than opening the Block Menu.
+        let _ = self.update(Message::BlockDragMove(start_y + 24.0));
+        let _ = self.update(Message::BlockDragMove(target_y));
+        let _ = self.update(Message::BlockDragRelease);
+    }
+
     /// Reorders block `from` to index `to` in the active document through the same path as
     /// gripper drag-and-drop (`DocumentBuffer::move_block` + `mark_document_dirty` + citations).
     pub fn move_block_in_active_pane(&mut self, from: usize, to: usize) {
@@ -1038,17 +1103,19 @@ impl FolioApp {
             })
             .collect();
         let active_doc = self.active_document();
-        let (active_doc_blocks, active_doc_block_annotations) = active_doc
+        let (active_doc_blocks, active_doc_block_ids, active_doc_block_annotations) = active_doc
             .map(|d| {
                 d.doc.read(|buf| {
                     let mut blocks = Vec::with_capacity(buf.block_count());
+                    let mut ids = Vec::with_capacity(buf.block_count());
                     let mut annotations = Vec::with_capacity(buf.block_count());
                     for i in 0..buf.block_count() {
                         let b = buf.block(i);
                         blocks.push((b.data.block_type(), b.data.editable_text().into_owned()));
-                        annotations.push(b.annotations.clone());
+                        ids.push(b.id);
+                        annotations.push(buf.block_annotations_or_empty(b.id).clone());
                     }
-                    (blocks, annotations)
+                    (blocks, ids, annotations)
                 })
             })
             .unwrap_or_default();
@@ -1061,6 +1128,7 @@ impl FolioApp {
             active_doc_path: active_doc.and_then(|d| d.path.clone()),
             active_doc_dirty: active_doc.is_some_and(|d| d.dirty),
             active_doc_blocks,
+            active_doc_block_ids,
             active_doc_block_annotations,
             active_doc_word_count: active_doc.map_or(0, |d| d.word_count),
             active_doc_paragraph_count: active_doc.map_or(0, |d| d.paragraph_count),

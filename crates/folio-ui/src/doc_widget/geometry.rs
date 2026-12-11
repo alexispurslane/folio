@@ -260,8 +260,15 @@ pub(super) fn selected_blocks_to_markdown(doc: &DocumentBuffer, indices: &[usize
     let mut parts = Vec::with_capacity(indices.len());
     for &idx in indices {
         if idx < doc.block_count() {
+            let b = doc.block(idx);
             let ord = doc.numbered_ordinal(idx);
-            parts.push(doc.block(idx).data.to_markdown(ord));
+            let mut part = String::new();
+            folio_core::write_block_annotations_markdown(
+                doc.block_annotations_or_empty(b.id),
+                &mut part,
+            );
+            part.push_str(&b.data.to_markdown(ord));
+            parts.push(part);
         }
     }
     parts.join("\n\n")

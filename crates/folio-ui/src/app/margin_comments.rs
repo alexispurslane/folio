@@ -85,6 +85,7 @@ pub enum BlockFlagAction {
 #[derive(Debug)]
 pub struct CommentEditorState {
     pub pane_id: PaneId,
+    pub block_id: u64,
     pub block_idx: usize,
     pub editing_idx: Option<usize>,
     pub flags: BlockFlags,
@@ -192,7 +193,8 @@ pub fn collect_visible_comment_anchors(
                 continue;
             }
             let b = doc.block(br.block_idx);
-            if b.annotations.comments().is_empty() {
+            let ann = doc.block_annotations_or_empty(b.id);
+            if ann.comments().is_empty() {
                 continue;
             }
             anchors.push(VisibleCommentAnchor {
@@ -201,8 +203,8 @@ pub fn collect_visible_comment_anchors(
                 block_y: br.y,
                 block_height: br.height,
                 margin_right_x: br.x + br.width,
-                flags: b.annotations.flags(),
-                comments: b.annotations.comments().to_vec(),
+                flags: ann.flags(),
+                comments: ann.comments().to_vec(),
             });
         }
         return anchors;
@@ -214,7 +216,8 @@ pub fn collect_visible_comment_anchors(
     let range = doc.visible_blocks(vp.scroll_y.max(0.0), f64::from(vp.vp_h.max(120.0)));
     for idx in range {
         let b = doc.block(idx);
-        if b.annotations.comments().is_empty() {
+        let ann = doc.block_annotations_or_empty(b.id);
+        if ann.comments().is_empty() {
             continue;
         }
         let block_y = (doc.block_y_offset(idx) + f64::from(DOCUMENT_TOP_PADDING_PX) - vp.scroll_y)
@@ -225,8 +228,8 @@ pub fn collect_visible_comment_anchors(
             block_y,
             block_height: b.height(),
             margin_right_x,
-            flags: b.annotations.flags(),
-            comments: b.annotations.comments().to_vec(),
+            flags: ann.flags(),
+            comments: ann.comments().to_vec(),
         });
     }
     anchors
@@ -807,10 +810,10 @@ impl FolioApp {
         self.focus_editor()
     }
 
-    fn read_block_comment(
+    fn read_block_comment_by_id(
         &self,
         pane_id: PaneId,
-        block_idx: usize,
+        block_id: u64,
         comment_idx: usize,
     ) -> Option<BlockComment> {
         self.workspace
@@ -819,10 +822,20 @@ impl FolioApp {
             .and_then(|arc| arc.lock().ok())
             .and_then(|tab| {
                 tab.doc.read(|doc| {
-                    (block_idx < doc.block_count())
-                        .then(|| doc.block(block_idx).annotations.comments().get(comment_idx).cloned())
-                        .flatten()
+                    doc.block_annotations(block_id)
+                        .and_then(|ann| ann.comments().get(comment_idx).cloned())
                 })
+            })
+    }
+
+    fn resolve_block_id(&self, pane_id: PaneId, block_idx: usize) -> Option<u64> {
+        self.workspace
+            .active_tab_of(pane_id)
+            .and_then(|t| self.tab_models.get(&t.tab_id))
+            .and_then(|arc| arc.lock().ok())
+            .and_then(|tab| {
+                tab.doc
+                    .read(|doc| (block_idx < doc.block_count()).then(|| doc.block(block_idx).id))
             })
     }
 
@@ -837,8 +850,9 @@ impl FolioApp {
         self.insert_picker = None;
         self.context_menu = None;
         self.workspace.focused_pane = pane_id;
+        let block_id = self.resolve_block_id(pane_id, block_idx).unwrap_or(0);
         let (editing_idx, flags, author, content) = if let Some(idx) = comment_idx
-            && let Some(c) = self.read_block_comment(pane_id, block_idx, idx)
+            && let Some(c) = self.read_block_comment_by_id(pane_id, block_id, idx)
         {
             (
                 Some(idx),
@@ -852,6 +866,7 @@ impl FolioApp {
 
         self.comment_editor = Some(CommentEditorState {
             pane_id,
+            block_id,
             block_idx,
             editing_idx,
             flags,
@@ -862,14 +877,14 @@ impl FolioApp {
     }
 
     fn begin_editing_chain_turn(&mut self, cidx: usize) -> Task<Message> {
-        let Some((pane_id, block_idx, flags)) = self
+        let Some((pane_id, block_id, flags)) = self
             .comment_editor
             .as_ref()
-            .map(|ed| (ed.pane_id, ed.block_idx, ed.flags))
+            .map(|ed| (ed.pane_id, ed.block_id, ed.flags))
         else {
             return Task::none();
         };
-        let Some(c) = self.read_block_comment(pane_id, block_idx, cidx) else {
+        let Some(c) = self.read_block_comment_by_id(pane_id, block_id, cidx) else {
             return Task::none();
         };
         if c.flags != flags {
@@ -884,26 +899,25 @@ impl FolioApp {
     }
 
     fn delete_chain_turn(&mut self, cidx: usize) -> Task<Message> {
-        let Some((pane_id, block_idx, flags)) = self
+        let Some((pane_id, block_id, hint_idx, flags)) = self
             .comment_editor
             .as_ref()
-            .map(|ed| (ed.pane_id, ed.block_idx, ed.flags))
+            .map(|ed| (ed.pane_id, ed.block_id, ed.block_idx, ed.flags))
         else {
             return Task::none();
         };
         let (changed, remaining_in_chain) =
             self.mutate_comment_block(pane_id, |doc, cur| {
-                let removed = doc.remove_block_comment(block_idx, cidx, cur);
-                let left = if block_idx < doc.block_count() {
-                    doc.block(block_idx)
-                        .annotations
-                        .comments()
-                        .iter()
-                        .filter(|c| c.flags == flags)
-                        .count()
-                } else {
-                    0
+                let Some(block_idx) = doc.block_index_by_id(block_id, Some(hint_idx)) else {
+                    return (false, 0);
                 };
+                let removed = doc.remove_block_comment(block_idx, cidx, cur);
+                let left = doc
+                    .block_annotations_or_empty(block_id)
+                    .comments()
+                    .iter()
+                    .filter(|c| c.flags == flags)
+                    .count();
                 (removed, left)
             });
         if !changed {
@@ -968,10 +982,13 @@ impl FolioApp {
         let author_opt = (!author_trimmed.is_empty()).then_some(author_trimmed);
         let comment = BlockComment::with_author(ed.flags, author_opt, body);
         let _ = self.mutate_comment_block(ed.pane_id, |doc, cur| {
+            let Some(block_idx) = doc.block_index_by_id(ed.block_id, Some(ed.block_idx)) else {
+                return (false, ());
+            };
             let changed = if let Some(cidx) = ed.editing_idx {
-                doc.replace_block_comment(ed.block_idx, cidx, comment, cur)
+                doc.replace_block_comment(block_idx, cidx, comment, cur)
             } else {
-                doc.push_block_comment(ed.block_idx, comment, cur)
+                doc.push_block_comment(block_idx, comment, cur)
             };
             (changed, ())
         });
@@ -983,10 +1000,13 @@ impl FolioApp {
             return Task::none();
         };
         let _ = self.mutate_comment_block(ed.pane_id, |doc, cur| {
+            let Some(block_idx) = doc.block_index_by_id(ed.block_id, Some(ed.block_idx)) else {
+                return (false, ());
+            };
             let changed = if let Some(cidx) = ed.editing_idx {
-                doc.remove_block_comment(ed.block_idx, cidx, cur)
+                doc.remove_block_comment(block_idx, cidx, cur)
             } else {
-                doc.clear_block_flag(ed.block_idx, ed.flags, cur)
+                doc.clear_block_flag(block_idx, ed.flags, cur)
             };
             (changed, ())
         });
@@ -1016,7 +1036,7 @@ impl FolioApp {
             let editing_this = self
                 .comment_editor
                 .as_ref()
-                .is_some_and(|e| e.pane_id == pane_id && e.block_idx == anchor.block_idx);
+                .is_some_and(|e| e.pane_id == pane_id && e.block_id == anchor.block_id);
             if editing_this {
                 next_min_y = anchor.block_y.max(next_min_y) + 180.0;
                 continue;

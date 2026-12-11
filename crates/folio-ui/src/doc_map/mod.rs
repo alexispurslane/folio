@@ -392,7 +392,7 @@ pub fn build_document_map_with_secondary(
             words,
             block_matches,
             has_secondary_match,
-            flags: block.annotations.flags(),
+            flags: doc.block_flags(block.id),
         });
     }
 

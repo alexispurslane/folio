@@ -1,9 +1,11 @@
 use super::block::{BlockData, BlockType, CalloutKind, DocPos, make_block_with_text};
 use super::block_text::BlockText;
-use super::flags::AnnotatedBlock;
-use super::markdown_blocks::{parse_gfm_callout_marker, parse_single_line_or_text};
+use super::markdown_blocks::{
+    parse_gfm_callout_marker, parse_markdown_to_annotated_blocks_sequential,
+    parse_single_line_or_text,
+};
 use super::{
-    AnnotatedSpliceOp, BlockUndoOp, DocumentBuffer, EditOutcome, SpliceOp, TextEditUndo, UndoRecord,
+    BlockUndoOp, DocumentBuffer, EditOutcome, SpliceBlocksOp, SpliceEntry, TextEditUndo, UndoRecord,
 };
 use std::collections::HashSet;
 use std::ops::Range;
@@ -83,15 +85,8 @@ impl DocumentBuffer {
         }
 
         // Structural path: single-block divider replacement, multi-line paste, or cross-block replace.
-        let removed_blocks: Vec<AnnotatedBlock> = self
-            .iter_blocks(start.block..(end.block + 1))
-            .map(|b| AnnotatedBlock::annotated(b.data.clone(), b.annotations.clone()))
-            .collect();
-        let start_ann = removed_blocks
-            .first()
-            .map(|b| b.annotations.clone())
-            .unwrap_or_default();
-
+        let remove_count = end.block - start.block + 1;
+        let start_id = self.block(start.block).id;
         let start_data = self.block(start.block).data.clone();
         let head_text = start_data.editable_block_text().byte_slice(0..start.offset);
         let tail_text = {
@@ -104,8 +99,30 @@ impl DocumentBuffer {
             start_data.block_type()
         };
 
-        let mut inserted_blocks: Vec<AnnotatedBlock> = Vec::new();
-        let cursor_after: DocPos = if !replacement.contains('\n') {
+        let mut inserted_entries: Vec<SpliceEntry> = Vec::new();
+        let cursor_after: DocPos = if head_text.len_bytes() == 0
+            && tail_text.len_bytes() == 0
+            && (replacement.contains("<!-- folio:flags ")
+                || replacement.contains("<!-- folio:comment "))
+        {
+            let parsed = parse_markdown_to_annotated_blocks_sequential(replacement);
+            let last_idx = parsed.len().saturating_sub(1);
+            let last_len = parsed
+                .last()
+                .map_or(0, |b| b.data.editable_len());
+            for (i, blk) in parsed.into_iter().enumerate() {
+                if i == 0 {
+                    inserted_entries.push(SpliceEntry::preserve_with_annotations(
+                        start_id,
+                        blk.data,
+                        blk.annotations,
+                    ));
+                } else {
+                    inserted_entries.push(SpliceEntry::fresh_annotated(blk.data, blk.annotations));
+                }
+            }
+            DocPos::new(start.block + last_idx, last_len)
+        } else if !replacement.contains('\n') {
             let mut merged = head_text;
             merged.push_str(replacement);
             let caret_off = merged.len_bytes();
@@ -115,22 +132,22 @@ impl DocumentBuffer {
             } else {
                 make_block_with_text(start_type, &start_data, merged)
             };
-            inserted_blocks.push(AnnotatedBlock::annotated(first, start_ann));
+            inserted_entries.push(SpliceEntry::preserve(start_id, first));
             DocPos::new(start.block, caret_off)
         } else {
             let lines: Vec<&str> = replacement.split('\n').collect();
             let mut first_text = head_text;
             first_text.push_str(lines[0]);
-            inserted_blocks.push(AnnotatedBlock::annotated(
+            inserted_entries.push(SpliceEntry::preserve(
+                start_id,
                 make_block_with_text(start_type, &start_data, first_text),
-                start_ann,
             ));
 
             for &mid in &lines[1..lines.len() - 1] {
                 if mid.trim().is_empty() {
                     continue;
                 }
-                inserted_blocks.push(AnnotatedBlock::plain(parse_single_line_or_text(mid)));
+                inserted_entries.push(SpliceEntry::fresh(parse_single_line_or_text(mid)));
             }
 
             let last_piece = lines[lines.len() - 1];
@@ -144,34 +161,21 @@ impl DocumentBuffer {
             } else {
                 BlockType::Text
             };
-            inserted_blocks.push(AnnotatedBlock::plain(make_block_with_text(
+            inserted_entries.push(SpliceEntry::fresh(make_block_with_text(
                 next_kind,
                 &start_data,
                 last_text,
             )));
-            DocPos::new(start.block + inserted_blocks.len() - 1, last_caret)
+            DocPos::new(start.block + inserted_entries.len() - 1, last_caret)
         };
 
-        let dirty = self.apply_splice_annotated_blocks(
-            start.block,
-            removed_blocks.len(),
-            &inserted_blocks,
-        );
-        self.undo_log.push(UndoRecord {
-            op: BlockUndoOp::SpliceBlocks {
-                start: start.block,
-                removed: removed_blocks,
-                inserted: inserted_blocks,
-            },
+        self.splice_blocks_with_undo(SpliceBlocksOp {
+            start: start.block,
+            remove_count,
+            inserted: inserted_entries,
             cursor_before,
             cursor_after,
-        });
-
-        EditOutcome {
-            version: self.version,
-            dirty_blocks: dirty,
-            new_cursor: cursor_after,
-        }
+        })
     }
 
     /// Notion-style smart `Enter` in O(log B + log N_block).
@@ -201,15 +205,14 @@ impl DocumentBuffer {
                 | BlockData::Callout { ref text, .. }
                 if text.len_bytes() == 0
         ) {
-            return self.splice_with_undo(SpliceOp {
-                start: block_idx,
-                remove_count: 1,
-                inserted: vec![BlockData::Text {
+            return self.replace_block_data_with_undo(
+                block_idx,
+                BlockData::Text {
                     text: BlockText::new(),
-                }],
-                cursor_before: pos,
-                cursor_after: DocPos::new(block_idx, 0),
-            });
+                },
+                pos,
+                DocPos::new(block_idx, 0),
+            );
         }
 
         if matches!(
@@ -219,15 +222,14 @@ impl DocumentBuffer {
                 | BlockData::Video { .. }
                 | BlockData::BibliographyEntry { .. }
         ) {
-            return self.splice_with_undo(SpliceOp {
-                start: block_idx + 1,
-                remove_count: 0,
-                inserted: vec![BlockData::Text {
+            return self.insert_new_blocks_with_undo(
+                block_idx + 1,
+                vec![BlockData::Text {
                     text: BlockText::new(),
                 }],
-                cursor_before: pos,
-                cursor_after: DocPos::new(block_idx + 1, 0),
-            });
+                pos,
+                DocPos::new(block_idx + 1, 0),
+            );
         }
 
         let cur_type = data.block_type();
@@ -246,18 +248,17 @@ impl DocumentBuffer {
                     text: BlockText::new(),
                 },
             };
-            return self.splice_with_undo(SpliceOp {
-                start: block_idx,
-                remove_count: 0,
-                inserted: vec![before_data],
-                cursor_before: pos,
-                cursor_after: DocPos::new(block_idx + 1, 0),
-            });
+            return self.insert_new_blocks_with_undo(
+                block_idx,
+                vec![before_data],
+                pos,
+                DocPos::new(block_idx + 1, 0),
+            );
         }
 
         // Split the inner BlockText and create the guessed next block below, preserving
-        // annotations on the upper block.
-        let ann = self.block(block_idx).annotations.clone();
+        // durable BlockId and stored annotations on the upper block.
+        let id = self.block(block_idx).id;
         let (left_text, right_text) = data.editable_block_text().split_at_byte(pos.offset);
 
         let first_block = make_block_with_text(cur_type, &data, left_text);
@@ -269,12 +270,12 @@ impl DocumentBuffer {
         };
         let second_block = make_block_with_text(next_type, &data, right_text);
 
-        self.splice_annotated_with_undo(AnnotatedSpliceOp {
+        self.splice_blocks_with_undo(SpliceBlocksOp {
             start: block_idx,
             remove_count: 1,
             inserted: vec![
-                AnnotatedBlock::annotated(first_block, ann),
-                AnnotatedBlock::plain(second_block),
+                SpliceEntry::preserve(id, first_block),
+                SpliceEntry::fresh(second_block),
             ],
             cursor_before: pos,
             cursor_after: DocPos::new(block_idx + 1, 0),
@@ -292,58 +293,52 @@ impl DocumentBuffer {
                 let owned = text.to_string();
                 let trimmed = owned.trim();
                 if trimmed == "---" || trimmed == "***" || trimmed == "___" {
-                    return Some(self.splice_with_undo(SpliceOp {
+                    let id = self.block(block_idx).id;
+                    return Some(self.splice_blocks_with_undo(SpliceBlocksOp {
                         start: block_idx,
                         remove_count: 1,
                         inserted: vec![
-                            BlockData::Divider,
-                            BlockData::Text {
+                            SpliceEntry::preserve(id, BlockData::Divider),
+                            SpliceEntry::fresh(BlockData::Text {
                                 text: BlockText::new(),
-                            },
+                            }),
                         ],
                         cursor_before: pos,
                         cursor_after: DocPos::new(block_idx + 1, 0),
                     }));
                 }
                 if trimmed == "$$" {
-                    return Some(self.splice_with_undo(SpliceOp {
-                        start: block_idx,
-                        remove_count: 1,
-                        inserted: vec![BlockData::Latex {
+                    return Some(self.replace_block_data_with_undo(
+                        block_idx,
+                        BlockData::Latex {
                             tex: BlockText::new(),
-                        }],
-                        cursor_before: pos,
-                        cursor_after: DocPos::new(block_idx, 0),
-                    }));
+                        },
+                        pos,
+                        DocPos::new(block_idx, 0),
+                    ));
                 }
                 if let Some(rest) = trimmed.strip_prefix("```")
                     && !rest.contains('`')
                 {
-                    return Some(self.splice_with_undo(SpliceOp {
-                        start: block_idx,
-                        remove_count: 1,
-                        inserted: vec![BlockData::Code {
+                    return Some(self.replace_block_data_with_undo(
+                        block_idx,
+                        BlockData::Code {
                             language: rest.trim().to_owned(),
                             code: BlockText::new(),
-                        }],
-                        cursor_before: pos,
-                        cursor_after: DocPos::new(block_idx, 0),
-                    }));
+                        },
+                        pos,
+                        DocPos::new(block_idx, 0),
+                    ));
                 }
                 if let Some(after_gt) = trimmed.strip_prefix('>')
                     && let Some((kind, rest)) = parse_gfm_callout_marker(after_gt)
                 {
-                    let ann = self.block(block_idx).annotations.clone();
-                    return Some(self.splice_annotated_with_undo(AnnotatedSpliceOp {
-                        start: block_idx,
-                        remove_count: 1,
-                        inserted: vec![AnnotatedBlock::annotated(
-                            BlockData::callout(kind, rest),
-                            ann,
-                        )],
-                        cursor_before: pos,
-                        cursor_after: DocPos::new(block_idx, rest.len()),
-                    }));
+                    return Some(self.replace_block_data_with_undo(
+                        block_idx,
+                        BlockData::callout(kind, rest),
+                        pos,
+                        DocPos::new(block_idx, rest.len()),
+                    ));
                 }
                 None
             }
@@ -353,17 +348,12 @@ impl DocumentBuffer {
                 if let Some((kind, rest)) = parse_gfm_callout_marker(trimmed)
                     && rest.is_empty()
                 {
-                    let ann = self.block(block_idx).annotations.clone();
-                    return Some(self.splice_annotated_with_undo(AnnotatedSpliceOp {
-                        start: block_idx,
-                        remove_count: 1,
-                        inserted: vec![AnnotatedBlock::annotated(
-                            BlockData::callout(kind, ""),
-                            ann,
-                        )],
-                        cursor_before: pos,
-                        cursor_after: DocPos::new(block_idx, 0),
-                    }));
+                    return Some(self.replace_block_data_with_undo(
+                        block_idx,
+                        BlockData::callout(kind, ""),
+                        pos,
+                        DocPos::new(block_idx, 0),
+                    ));
                 }
                 None
             }
@@ -374,15 +364,14 @@ impl DocumentBuffer {
     pub fn exit_block_below(&mut self, pos: DocPos) -> EditOutcome {
         let pos = self.clamp_pos(pos);
         self.commit_transient_edit(pos.block);
-        self.splice_with_undo(SpliceOp {
-            start: pos.block + 1,
-            remove_count: 0,
-            inserted: vec![BlockData::Text {
+        self.insert_new_blocks_with_undo(
+            pos.block + 1,
+            vec![BlockData::Text {
                 text: BlockText::new(),
             }],
-            cursor_before: pos,
-            cursor_after: DocPos::new(pos.block + 1, 0),
-        })
+            pos,
+            DocPos::new(pos.block + 1, 0),
+        )
     }
 
     /// Notion-style smart `Backspace` in O(log B + log N_block).
@@ -411,15 +400,13 @@ impl DocumentBuffer {
                 | BlockData::Quote { .. }
                 | BlockData::Callout { .. }
         ) {
-            let ann = self.block(b_idx).annotations.clone();
             let plain = data.editable_block_text().into_owned();
-            return self.splice_annotated_with_undo(AnnotatedSpliceOp {
-                start: b_idx,
-                remove_count: 1,
-                inserted: vec![AnnotatedBlock::annotated(BlockData::Text { text: plain }, ann)],
-                cursor_before: pos,
-                cursor_after: DocPos::new(b_idx, 0),
-            });
+            return self.replace_block_data_with_undo(
+                b_idx,
+                BlockData::Text { text: plain },
+                pos,
+                DocPos::new(b_idx, 0),
+            );
         }
 
         // Backspace at offset 0 of a non-empty Code or LaTeX block downgrades it to Text
@@ -428,17 +415,26 @@ impl DocumentBuffer {
         if matches!(data, BlockData::Code { ref code, .. } if code.len_bytes() > 0)
             || matches!(data, BlockData::Latex { ref tex } if tex.len_bytes() > 0)
         {
+            let id = self.block(b_idx).id;
             let raw = data.editable_text().into_owned();
-            let text_blocks: Vec<BlockData> = raw
+            let text_entries: Vec<SpliceEntry> = raw
                 .split('\n')
-                .map(|line| BlockData::Text {
-                    text: BlockText::from_str_slice(line),
+                .enumerate()
+                .map(|(i, line)| {
+                    let blk = BlockData::Text {
+                        text: BlockText::from_str_slice(line),
+                    };
+                    if i == 0 {
+                        SpliceEntry::preserve(id, blk)
+                    } else {
+                        SpliceEntry::fresh(blk)
+                    }
                 })
                 .collect();
-            return self.splice_with_undo(SpliceOp {
+            return self.splice_blocks_with_undo(SpliceBlocksOp {
                 start: b_idx,
                 remove_count: 1,
-                inserted: text_blocks,
+                inserted: text_entries,
                 cursor_before: pos,
                 cursor_after: DocPos::new(b_idx, 0),
             });
@@ -452,15 +448,14 @@ impl DocumentBuffer {
             || matches!(data, BlockData::Latex { ref tex } if tex.len_bytes() == 0)
         {
             if self.block_count() == 1 {
-                return self.splice_with_undo(SpliceOp {
-                    start: 0,
-                    remove_count: 1,
-                    inserted: vec![BlockData::Text {
+                return self.replace_block_data_with_undo(
+                    0,
+                    BlockData::Text {
                         text: BlockText::new(),
-                    }],
-                    cursor_before: pos,
-                    cursor_after: DocPos::ZERO,
-                });
+                    },
+                    pos,
+                    DocPos::ZERO,
+                );
             }
             let target_block = b_idx.saturating_sub(1);
             let target_off = if b_idx > 0 {
@@ -468,7 +463,7 @@ impl DocumentBuffer {
             } else {
                 0
             };
-            return self.splice_with_undo(SpliceOp {
+            return self.splice_blocks_with_undo(SpliceBlocksOp {
                 start: b_idx,
                 remove_count: 1,
                 inserted: Vec::new(),
@@ -489,7 +484,7 @@ impl DocumentBuffer {
         if matches!(prev_data, BlockData::Divider)
             || matches!(prev_data, BlockData::Text { ref text } if text.len_bytes() == 0)
         {
-            return self.splice_with_undo(SpliceOp {
+            return self.splice_blocks_with_undo(SpliceBlocksOp {
                 start: b_idx - 1,
                 remove_count: 1,
                 inserted: Vec::new(),
@@ -502,7 +497,7 @@ impl DocumentBuffer {
         if !prev_data.supports_inline_markdown() {
             let prev_end = prev_data.editable_len();
             if cur_text.len_bytes() == 0 {
-                return self.splice_with_undo(SpliceOp {
+                return self.splice_blocks_with_undo(SpliceBlocksOp {
                     start: b_idx,
                     remove_count: 1,
                     inserted: Vec::new(),
@@ -519,16 +514,22 @@ impl DocumentBuffer {
             };
         }
 
+        let prev_id = self.block(b_idx - 1).id;
+        let cur_id = self.block(b_idx).id;
         let prev_text = prev_data.editable_block_text();
         let join_offset = prev_text.len_bytes();
         let merged = BlockText::concat(&prev_text, &cur_text);
         let merged_block = make_block_with_text(prev_data.block_type(), &prev_data, merged);
-        let mut merged_ann = self.block(b_idx - 1).annotations.clone();
-        merged_ann.merge_from(&self.block(b_idx).annotations);
-        self.splice_annotated_with_undo(AnnotatedSpliceOp {
+        let mut merged_ann = self.block_annotations_or_empty(prev_id).clone();
+        merged_ann.merge_from(self.block_annotations_or_empty(cur_id));
+        self.splice_blocks_with_undo(SpliceBlocksOp {
             start: b_idx - 1,
             remove_count: 2,
-            inserted: vec![AnnotatedBlock::annotated(merged_block, merged_ann)],
+            inserted: vec![SpliceEntry::preserve_with_annotations(
+                prev_id,
+                merged_block,
+                merged_ann,
+            )],
             cursor_before: pos,
             cursor_after: DocPos::new(b_idx - 1, join_offset),
         })
@@ -574,7 +575,7 @@ impl DocumentBuffer {
         if matches!(next_data, BlockData::Divider)
             || matches!(next_data, BlockData::Text { ref text } if text.len_bytes() == 0)
         {
-            return self.splice_with_undo(SpliceOp {
+            return self.splice_blocks_with_undo(SpliceBlocksOp {
                 start: b_idx + 1,
                 remove_count: 1,
                 inserted: Vec::new(),
@@ -583,6 +584,8 @@ impl DocumentBuffer {
             });
         }
 
+        let cur_id = self.block(b_idx).id;
+        let next_id = self.block(b_idx + 1).id;
         let cur_data = self.block(b_idx).data.clone();
         if cur_data.supports_inline_markdown() && next_data.supports_inline_markdown() {
             let merged = BlockText::concat(
@@ -590,12 +593,16 @@ impl DocumentBuffer {
                 &next_data.editable_block_text(),
             );
             let merged_block = make_block_with_text(cur_data.block_type(), &cur_data, merged);
-            let mut merged_ann = self.block(b_idx).annotations.clone();
-            merged_ann.merge_from(&self.block(b_idx + 1).annotations);
-            return self.splice_annotated_with_undo(AnnotatedSpliceOp {
+            let mut merged_ann = self.block_annotations_or_empty(cur_id).clone();
+            merged_ann.merge_from(self.block_annotations_or_empty(next_id));
+            return self.splice_blocks_with_undo(SpliceBlocksOp {
                 start: b_idx,
                 remove_count: 2,
-                inserted: vec![AnnotatedBlock::annotated(merged_block, merged_ann)],
+                inserted: vec![SpliceEntry::preserve_with_annotations(
+                    cur_id,
+                    merged_block,
+                    merged_ann,
+                )],
                 cursor_before: pos,
                 cursor_after: pos,
             });
@@ -645,15 +652,13 @@ impl DocumentBuffer {
             _ => return None,
         };
         let _ = strip_len;
-        let ann = self.block(pos.block).annotations.clone();
         let converted = make_block_with_text(target, &target.default_data(), remainder);
-        Some(self.splice_annotated_with_undo(AnnotatedSpliceOp {
-            start: pos.block,
-            remove_count: 1,
-            inserted: vec![AnnotatedBlock::annotated(converted, ann)],
-            cursor_before: pos,
-            cursor_after: DocPos::new(pos.block, 0),
-        }))
+        Some(self.replace_block_data_with_undo(
+            pos.block,
+            converted,
+            pos,
+            DocPos::new(pos.block, 0),
+        ))
     }
 
     pub fn insert_block(
@@ -664,13 +669,7 @@ impl DocumentBuffer {
     ) -> EditOutcome {
         let idx = insert_idx.min(self.block_count());
         let cursor_before = self.clamp_pos(cursor_before);
-        self.splice_with_undo(SpliceOp {
-            start: idx,
-            remove_count: 0,
-            inserted: vec![data],
-            cursor_before,
-            cursor_after: DocPos::new(idx, 0),
-        })
+        self.insert_new_blocks_with_undo(idx, vec![data], cursor_before, DocPos::new(idx, 0))
     }
 
     pub fn delete_block(&mut self, block_idx: usize, cursor_before: DocPos) -> EditOutcome {
@@ -683,18 +682,18 @@ impl DocumentBuffer {
         }
         let cursor_before = self.clamp_pos(cursor_before);
         if self.block_count() == 1 {
-            return self.splice_with_undo(SpliceOp {
+            return self.splice_blocks_with_undo(SpliceBlocksOp {
                 start: 0,
                 remove_count: 1,
-                inserted: vec![BlockData::Text {
+                inserted: vec![SpliceEntry::fresh(BlockData::Text {
                     text: BlockText::new(),
-                }],
+                })],
                 cursor_before,
                 cursor_after: DocPos::ZERO,
             });
         }
         let next_b = block_idx.min(self.block_count() - 2);
-        self.splice_with_undo(SpliceOp {
+        self.splice_blocks_with_undo(SpliceBlocksOp {
             start: block_idx,
             remove_count: 1,
             inserted: Vec::new(),
@@ -728,17 +727,15 @@ impl DocumentBuffer {
                 new_cursor: self.clamp_pos(cursor_before),
             };
         }
-        let ann = self.block(block_idx).annotations.clone();
         let converted = self.block(block_idx).data.converted_to(target);
         let new_len = converted.editable_len();
         let new_off = cursor_before.offset.min(new_len);
-        self.splice_annotated_with_undo(AnnotatedSpliceOp {
-            start: block_idx,
-            remove_count: 1,
-            inserted: vec![AnnotatedBlock::annotated(converted, ann)],
-            cursor_before: self.clamp_pos(cursor_before),
-            cursor_after: DocPos::new(block_idx, new_off),
-        })
+        self.replace_block_data_with_undo(
+            block_idx,
+            converted,
+            self.clamp_pos(cursor_before),
+            DocPos::new(block_idx, new_off),
+        )
     }
 
     /// Reorders block `from` to index `to` in O(log B) time.
@@ -872,25 +869,16 @@ impl DocumentBuffer {
         data: BlockData,
         cursor_before: DocPos,
     ) -> EditOutcome {
-        if block_idx >= self.block_count() {
-            return EditOutcome {
-                version: self.version,
-                dirty_blocks: 0..0,
-                new_cursor: self.clamp_pos(cursor_before),
-            };
-        }
-        let ann = self.block(block_idx).annotations.clone();
-        self.splice_annotated_with_undo(AnnotatedSpliceOp {
-            start: block_idx,
-            remove_count: 1,
-            inserted: vec![AnnotatedBlock::annotated(data, ann)],
-            cursor_before: self.clamp_pos(cursor_before),
-            cursor_after: DocPos::new(block_idx, 0),
-        })
+        self.replace_block_data_with_undo(
+            block_idx,
+            data,
+            cursor_before,
+            DocPos::new(block_idx, 0),
+        )
     }
 
     /// Converts all blocks in `indices` (contiguous or non-contiguous) to `target` in ONE
-    /// atomic undoable operation.
+    /// atomic undoable operation while preserving every block's durable `BlockId` and annotations.
     pub fn convert_blocks_type(
         &mut self,
         indices: &[usize],
@@ -908,7 +896,7 @@ impl DocumentBuffer {
         let first = sorted[0];
         let last = sorted[sorted.len() - 1];
         let selected: HashSet<usize> = sorted.iter().copied().collect();
-        let replacement: Vec<AnnotatedBlock> = (first..=last)
+        let replacement: Vec<SpliceEntry> = (first..=last)
             .map(|i| {
                 let b = self.block(i);
                 let data = if selected.contains(&i) {
@@ -916,10 +904,10 @@ impl DocumentBuffer {
                 } else {
                     b.data.clone()
                 };
-                AnnotatedBlock::annotated(data, b.annotations.clone())
+                SpliceEntry::preserve(b.id, data)
             })
             .collect();
-        self.splice_annotated_with_undo(AnnotatedSpliceOp {
+        self.splice_blocks_with_undo(SpliceBlocksOp {
             start: first,
             remove_count: last - first + 1,
             inserted: replacement,
@@ -940,12 +928,12 @@ impl DocumentBuffer {
         }
         let cursor_before = self.clamp_pos(cursor_before);
         if sorted.len() >= self.block_count() {
-            return self.splice_with_undo(SpliceOp {
+            return self.splice_blocks_with_undo(SpliceBlocksOp {
                 start: 0,
                 remove_count: self.block_count(),
-                inserted: vec![BlockData::Text {
+                inserted: vec![SpliceEntry::fresh(BlockData::Text {
                     text: BlockText::new(),
-                }],
+                })],
                 cursor_before,
                 cursor_after: DocPos::ZERO,
             });
@@ -955,16 +943,16 @@ impl DocumentBuffer {
         let selected: HashSet<usize> = sorted.iter().copied().collect();
         let user_end = self.managed_bibliography_tail_start();
         let leaves_no_user_blocks = user_end > 0 && (0..user_end).all(|i| selected.contains(&i));
-        let mut kept: Vec<AnnotatedBlock> =
+        let mut kept: Vec<SpliceEntry> =
             Vec::with_capacity((last - first + 1) + usize::from(leaves_no_user_blocks));
         if leaves_no_user_blocks {
-            kept.push(AnnotatedBlock::plain(BlockData::Text {
+            kept.push(SpliceEntry::fresh(BlockData::Text {
                 text: BlockText::new(),
             }));
         }
         kept.extend((first..=last).filter(|i| !selected.contains(i)).map(|i| {
             let b = self.block(i);
-            AnnotatedBlock::annotated(b.data.clone(), b.annotations.clone())
+            SpliceEntry::preserve(b.id, b.data.clone())
         }));
         let next_count = self.block_count() - sorted.len() + usize::from(leaves_no_user_blocks);
         let next_b = if leaves_no_user_blocks {
@@ -972,7 +960,7 @@ impl DocumentBuffer {
         } else {
             first.min(next_count.saturating_sub(1))
         };
-        self.splice_annotated_with_undo(AnnotatedSpliceOp {
+        self.splice_blocks_with_undo(SpliceBlocksOp {
             start: first,
             remove_count: last - first + 1,
             inserted: kept,
@@ -1013,17 +1001,17 @@ impl DocumentBuffer {
         }
         let insert_at = sorted[sorted.len() - 1] + 1;
         let copies: Vec<BlockData> = sorted.iter().map(|&i| self.block(i).data.clone()).collect();
-        self.splice_with_undo(SpliceOp {
-            start: insert_at,
-            remove_count: 0,
-            inserted: copies,
-            cursor_before: self.clamp_pos(cursor_before),
-            cursor_after: DocPos::new(insert_at, 0),
-        })
+        self.insert_new_blocks_with_undo(
+            insert_at,
+            copies,
+            self.clamp_pos(cursor_before),
+            DocPos::new(insert_at, 0),
+        )
     }
 
     /// Moves a group of selected blocks `indices` to gap index `target_gap` (`0..=block_count()`)
-    /// preserving their relative order, in ONE atomic undoable step.
+    /// preserving their relative order, durable `BlockId`s, generations, heights, and stored
+    /// annotations in ONE atomic undoable step.
     pub fn move_blocks(
         &mut self,
         indices: &[usize],
@@ -1064,32 +1052,39 @@ impl DocumentBuffer {
             };
         }
 
-        let mut moved_items = Vec::with_capacity(sorted.len());
+        let mut moved_offsets = Vec::with_capacity(sorted.len());
         let mut before_gap = Vec::new();
         let mut after_gap = Vec::new();
         for i in min_span..max_span_excl {
-            let d = self.block(i).data.clone();
+            let rel = i - min_span;
             if selected.contains(&i) {
-                moved_items.push(d);
+                moved_offsets.push(rel);
             } else if i < gap {
-                before_gap.push(d);
+                before_gap.push(rel);
             } else {
-                after_gap.push(d);
+                after_gap.push(rel);
             }
         }
         let new_first = min_span + before_gap.len();
-        let mut rebuilt = Vec::with_capacity(max_span_excl - min_span);
-        rebuilt.extend(before_gap);
-        rebuilt.extend(moved_items);
-        rebuilt.extend(after_gap);
+        let mut from_offsets = Vec::with_capacity(max_span_excl - min_span);
+        from_offsets.extend(before_gap);
+        from_offsets.extend(moved_offsets);
+        from_offsets.extend(after_gap);
 
-        self.splice_with_undo(SpliceOp {
-            start: min_span,
-            remove_count: max_span_excl - min_span,
-            inserted: rebuilt,
-            cursor_before: self.clamp_pos(cursor_before),
-            cursor_after: DocPos::new(new_first, 0),
-        })
+        if from_offsets.iter().enumerate().all(|(dst, &src)| dst == src) {
+            return EditOutcome {
+                version: self.version,
+                dirty_blocks: 0..0,
+                new_cursor: self.clamp_pos(cursor_before),
+            };
+        }
+
+        self.permute_span_with_undo(
+            min_span,
+            from_offsets,
+            self.clamp_pos(cursor_before),
+            DocPos::new(new_first, 0),
+        )
     }
 
     /// Applies a batch of non-overlapping intra-block text replacements in ONE atomic undoable

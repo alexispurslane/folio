@@ -287,6 +287,18 @@ impl ModelSearchState {
         self.ignores.retain(|_, v| !v.is_empty());
     }
 
+    /// Drops ignores anchored to `block_uid` after an in-place structural block replacement
+    /// (mirroring `BlockContentChange::BlockRemoved`).
+    pub fn remove_ignores_for_uid(&mut self, doc_id: usize, block_uid: u64) {
+        for (key, list) in &mut self.ignores {
+            if key.doc_id != doc_id {
+                continue;
+            }
+            list.retain(|entry| entry.block_uid != block_uid);
+        }
+        self.ignores.retain(|_, v| !v.is_empty());
+    }
+
     pub fn ignored_count(&self, doc_id: usize) -> usize {
         if self.pattern.is_empty() {
             return 0;

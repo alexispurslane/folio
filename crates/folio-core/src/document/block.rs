@@ -1,5 +1,4 @@
 use super::block_text::BlockText;
-use super::flags::BlockAnnotations;
 use super::markdown_blocks::{is_gfm_separator_row, split_pipe_row};
 use super::text_utils::{count_words_str, estimate_block_height_px};
 use ropey::Rope;
@@ -970,7 +969,6 @@ impl HeightState {
 pub struct Block {
     pub id: u64,
     pub data: BlockData,
-    pub annotations: BlockAnnotations,
     pub word_count: usize,
     pub height_state: HeightState,
     pub generation: u64,

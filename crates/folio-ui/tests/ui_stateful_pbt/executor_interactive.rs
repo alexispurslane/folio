@@ -670,11 +670,13 @@ pub fn execute_markdown_and_raw_action(
                 model.active_doc_mut().record_mutation(before);
             }
             let before_conv = model.active_doc().blocks.clone();
+            let orig_uid = model.active_doc().blocks[b_idx].uid;
             let orig_ann = model.active_doc().blocks[b_idx].annotations.clone();
-            let uid = model.active_doc_mut().alloc_uid();
             model.active_doc_mut().blocks[b_idx] =
-                ModelBlock::with_uid(uid, target_kind, orig_text).with_annotations(orig_ann);
+                ModelBlock::with_uid(orig_uid, target_kind, orig_text).with_annotations(orig_ann);
             model.active_doc_mut().record_mutation(before_conv);
+            let doc_id = model.active_doc_id();
+            model.search.remove_ignores_for_uid(doc_id, orig_uid);
             model.sync_search_after_context_change(model.search.focused_idx);
         }
         UiAction::TriggerEnterBlockShortcut {

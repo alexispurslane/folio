@@ -131,6 +131,7 @@ pub struct FolioUiSnapshot {
     pub active_doc_path: Option<PathBuf>,
     pub active_doc_dirty: bool,
     pub active_doc_blocks: Vec<(BlockType, String)>,
+    pub active_doc_block_ids: Vec<u64>,
     pub active_doc_block_annotations: Vec<folio_core::BlockAnnotations>,
     pub active_doc_word_count: usize,
     pub active_doc_paragraph_count: usize,

@@ -20,7 +20,10 @@ mod inline_format;
 mod markdown_blocks;
 mod serialization;
 mod text_utils;
+mod undo;
 mod video_md;
+
+use undo::{BlockUndoOp, RecordedBlock, SpliceBlocksOp, SpliceEntry, TextEditUndo, UndoRecord};
 
 pub use block::{Block, BlockData, BlockType, CalloutKind, DocPos, HeightState};
 pub use block_text::{BLOCK_TEXT_ROPE_THRESHOLD, BlockText};
@@ -50,7 +53,7 @@ use crate::sum_tree::{
 };
 use ropey::Rope;
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -252,16 +255,61 @@ macro_rules! delegate_sum_tree_queries {
         pub fn block_at_y(&self, y: f64) -> usize {
             self.tree.block_at_y(y)
         }
+
+        /// Returns the non-empty [`BlockAnnotations`] stored for durable `block_id`, if any.
+        pub fn block_annotations(&self, block_id: u64) -> Option<&BlockAnnotations> {
+            self.annotations.get(&block_id)
+        }
+
+        /// Returns the [`BlockAnnotations`] for durable `block_id`, or [`BlockAnnotations::EMPTY`].
+        pub fn block_annotations_or_empty(&self, block_id: u64) -> &BlockAnnotations {
+            self.annotations
+                .get(&block_id)
+                .unwrap_or(&BlockAnnotations::EMPTY)
+        }
+
+        /// Returns the [`BlockAnnotations`] for the block currently at `block_idx`.
+        pub fn block_annotations_at(&self, block_idx: usize) -> &BlockAnnotations {
+            self.tree
+                .get(block_idx)
+                .map_or(&BlockAnnotations::EMPTY, |b| {
+                    self.block_annotations_or_empty(b.id)
+                })
+        }
+
+        /// Returns the [`BlockFlags`] bitset for durable `block_id`.
+        pub fn block_flags(&self, block_id: u64) -> BlockFlags {
+            self.block_annotations_or_empty(block_id).flags()
+        }
+
+        /// Returns the [`BlockFlags`] bitset for the block currently at `block_idx`.
+        pub fn block_flags_at(&self, block_idx: usize) -> BlockFlags {
+            self.block_annotations_at(block_idx).flags()
+        }
+
+        /// Resolves durable `block_id` to its current block index, checking `hint_idx` in O(1)
+        /// before scanning the tree.
+        pub fn block_index_by_id(&self, block_id: u64, hint_idx: Option<usize>) -> Option<usize> {
+            if let Some(hint) = hint_idx
+                && self.tree.get(hint).is_some_and(|b| b.id == block_id)
+            {
+                return Some(hint);
+            }
+            self.iter_blocks(0..self.block_count())
+                .position(|b| b.id == block_id)
+        }
     };
 }
 
-/// O(1) lock-free immutable document snapshot backed by `BlockSumTree` (single `Arc::clone`).
+/// O(1) lock-free immutable document snapshot backed by `BlockSumTree` and persistent
+/// `BlockId`-keyed annotations (`Arc::clone`).
 #[derive(Debug, Clone)]
 pub struct DocumentSnapshot {
     pub buffer_id: u64,
     pub version: u64,
     next_id: u64,
     tree: BlockSumTree,
+    annotations: Arc<BTreeMap<u64, BlockAnnotations>>,
     recent_deltas: Arc<Vec<BlockDelta>>,
 }
 
@@ -331,73 +379,14 @@ impl DocumentSnapshot {
     }
 }
 
-#[derive(Debug, Clone)]
-pub(super) struct TextEditUndo {
-    pub block_idx: usize,
-    pub byte_start: usize,
-    pub removed: String,
-    pub inserted: String,
-}
-
-/// One reversible operation recorded on the append-only lossless Emacs undo log.
-#[derive(Debug, Clone)]
-enum BlockUndoOp {
-    EditText {
-        block_idx: usize,
-        byte_start: usize,
-        removed: String,
-        inserted: String,
-    },
-    EditTextBatch(Vec<TextEditUndo>),
-    SpliceBlocks {
-        start: usize,
-        removed: Vec<AnnotatedBlock>,
-        inserted: Vec<AnnotatedBlock>,
-    },
-    UpdateBlockAnnotations {
-        block_idx: usize,
-        before: BlockAnnotations,
-    },
-    MoveBlock {
-        from: usize,
-        to: usize,
-    },
-    MoveBlockRange {
-        from_start: usize,
-        to_start: usize,
-        len: usize,
-    },
-}
-
-#[derive(Debug, Clone)]
-struct UndoRecord {
-    op: BlockUndoOp,
-    cursor_before: DocPos,
-    cursor_after: DocPos,
-}
-
-pub(super) struct SpliceOp {
-    pub start: usize,
-    pub remove_count: usize,
-    pub inserted: Vec<BlockData>,
-    pub cursor_before: DocPos,
-    pub cursor_after: DocPos,
-}
-
-pub(super) struct AnnotatedSpliceOp {
-    pub start: usize,
-    pub remove_count: usize,
-    pub inserted: Vec<AnnotatedBlock>,
-    pub cursor_before: DocPos,
-    pub cursor_after: DocPos,
-}
-
 /// Authoritative two-level persistent rope document (`BlockSumTree` of `Block`s with inner
-/// `ropey::Rope` text) plus lossless Emacs append-only undo log.
+/// `ropey::Rope` text), decoupled persistent `BlockId`-keyed annotation store, and lossless
+/// Emacs append-only undo log.
 #[derive(Debug, Clone)]
 pub struct DocumentBuffer {
     buffer_id: u64,
     tree: BlockSumTree,
+    annotations: Arc<BTreeMap<u64, BlockAnnotations>>,
     version: u64,
     next_id: u64,
     undo_log: Vec<UndoRecord>,
@@ -408,10 +397,15 @@ pub struct DocumentBuffer {
 }
 
 impl DocumentBuffer {
-    pub(super) fn from_tree(tree: BlockSumTree, next_id: u64) -> Self {
+    pub(super) fn from_tree(
+        tree: BlockSumTree,
+        annotations: BTreeMap<u64, BlockAnnotations>,
+        next_id: u64,
+    ) -> Self {
         Self {
             buffer_id: alloc_buffer_id(),
             tree,
+            annotations: Arc::new(annotations),
             version: 1,
             next_id,
             undo_log: Vec::new(),
@@ -450,8 +444,12 @@ impl DocumentBuffer {
 
         if total < 4_096 || workers <= 1 {
             let base_gen = alloc_block_generation_batch(total as u64);
-            let nodes = build_block_arcs(list, 1, base_gen);
-            return Self::from_tree(BlockSumTree::from_blocks(nodes), total as u64 + 1);
+            let (nodes, annotations) = build_block_arcs_and_annotations(list, 1, base_gen);
+            return Self::from_tree(
+                BlockSumTree::from_blocks(nodes),
+                annotations,
+                total as u64 + 1,
+            );
         }
 
         let chunk_count = workers.min(total / 2_048).max(1);
@@ -466,12 +464,25 @@ impl DocumentBuffer {
             offset += take;
         }
 
-        let block_chunks = pool.map_parallel(raw_chunks, |(id0, gen0, chunk)| {
-            build_block_arcs(chunk, id0, gen0)
+        let built = pool.map_parallel(raw_chunks, |(id0, gen0, chunk)| {
+            build_block_arcs_and_annotations(chunk, id0, gen0)
         });
+        Self::from_parallel_built_chunks(built, total)
+    }
 
+    fn from_parallel_built_chunks(
+        built: Vec<(Vec<Arc<Block>>, BTreeMap<u64, BlockAnnotations>)>,
+        total: usize,
+    ) -> Self {
+        let mut block_chunks = Vec::with_capacity(built.len());
+        let mut annotations = BTreeMap::new();
+        for (nodes, ann_map) in built {
+            block_chunks.push(nodes);
+            annotations.extend(ann_map);
+        }
         Self::from_tree(
             BlockSumTree::from_block_chunks(block_chunks),
+            annotations,
             total as u64 + 1,
         )
     }
@@ -525,14 +536,10 @@ impl DocumentBuffer {
             offset += len;
         }
 
-        let block_chunks = BlockEvalPool::global().map_parallel(assigned, |(id0, gen0, chunk)| {
+        let built = BlockEvalPool::global().map_parallel(assigned, |(id0, gen0, chunk)| {
             wrap_prepared_blocks(chunk, id0, gen0)
         });
-
-        Self::from_tree(
-            BlockSumTree::from_block_chunks(block_chunks),
-            total as u64 + 1,
-        )
+        Self::from_parallel_built_chunks(built, total)
     }
 
     pub fn buffer_id(&self) -> u64 {
@@ -561,12 +568,19 @@ impl DocumentBuffer {
         remove_count: usize,
         inserted: &[BlockData],
     ) {
-        let annotated: Vec<AnnotatedBlock> = inserted
+        let entries: Vec<RecordedBlock> = inserted
             .iter()
-            .cloned()
-            .map(AnnotatedBlock::plain)
+            .map(|data| {
+                let id = self.next_id;
+                self.next_id += 1;
+                RecordedBlock {
+                    id,
+                    data: data.clone(),
+                    annotations: BlockAnnotations::default(),
+                }
+            })
             .collect();
-        let _ = self.apply_splice_annotated_blocks(start, remove_count, &annotated);
+        let _ = self.apply_recorded_splice(start, remove_count, &entries);
     }
 
     /// Applies an undoable mutation to `block_idx`'s [`BlockAnnotations`], returning `true`
@@ -580,7 +594,24 @@ impl DocumentBuffer {
         if block_idx >= self.block_count() {
             return false;
         }
-        let before = self.block(block_idx).annotations.clone();
+        let block_id = self.block(block_idx).id;
+        self.mutate_block_annotations_by_id(block_id, Some(block_idx), cursor_before, mutate)
+    }
+
+    /// Applies an undoable mutation to durable `block_id`'s [`BlockAnnotations`] without
+    /// rebuilding `BlockSumTree` nodes or bumping layout `generation`. Returns `true` if
+    /// the annotations changed.
+    pub fn mutate_block_annotations_by_id(
+        &mut self,
+        block_id: u64,
+        hint_idx: Option<usize>,
+        cursor_before: DocPos,
+        mutate: impl FnOnce(&mut BlockAnnotations),
+    ) -> bool {
+        let Some(block_idx) = self.block_index_by_id(block_id, hint_idx) else {
+            return false;
+        };
+        let before = self.block_annotations_or_empty(block_id).clone();
         let mut after = before.clone();
         mutate(&mut after);
         if after == before {
@@ -590,9 +621,10 @@ impl DocumentBuffer {
         let cursor_before = self.clamp_pos(cursor_before);
         self.undo_cursor = None;
         self.redo_indices.clear();
-        self.apply_block_annotations(block_idx, after);
+        self.set_stored_annotations(block_id, after);
+        self.record_mutation(block_idx, 1, 1);
         self.undo_log.push(UndoRecord {
-            op: BlockUndoOp::UpdateBlockAnnotations { block_idx, before },
+            op: BlockUndoOp::UpdateBlockAnnotations { block_id, before },
             cursor_before,
             cursor_after: cursor_before,
         });
@@ -714,15 +746,14 @@ impl DocumentBuffer {
         })
     }
 
-    fn apply_block_annotations(&mut self, block_idx: usize, next: BlockAnnotations) {
-        let next_gen = alloc_block_generation();
-        self.tree
-            .update_at(block_idx, |b| {
-                b.annotations = next;
-                b.generation = next_gen;
-            })
-            .expect("block index in bounds");
-        self.record_mutation(block_idx, 1, 1);
+    pub(super) fn set_stored_annotations(&mut self, block_id: u64, next: BlockAnnotations) {
+        if next.is_empty() {
+            if self.annotations.contains_key(&block_id) {
+                Arc::make_mut(&mut self.annotations).remove(&block_id);
+            }
+        } else {
+            Arc::make_mut(&mut self.annotations).insert(block_id, next);
+        }
     }
 
     /// Computes the 1-based ordinal for a `NumberedItem` at `block_idx` from contiguous neighbors.
@@ -794,13 +825,14 @@ impl DocumentBuffer {
         }
     }
 
-    /// Creates an O(1) lock-free immutable snapshot via a single root `Arc::clone`.
+    /// Creates an O(1) lock-free immutable snapshot via `Arc::clone` of tree and annotations.
     pub fn snapshot(&self) -> DocumentSnapshot {
         DocumentSnapshot {
             buffer_id: self.buffer_id,
             version: self.version,
             next_id: self.next_id,
             tree: self.tree.clone(),
+            annotations: Arc::clone(&self.annotations),
             recent_deltas: Arc::clone(&self.recent_deltas),
         }
     }
@@ -823,6 +855,22 @@ impl DocumentBuffer {
         if let Some(candidate) = wb.candidate_tree
             && self.tree.matches_root_pin(&wb.base_root)
         {
+            if origin == EditOrigin::DerivedBibliography
+                && let Some(delta) = wb.candidate_delta
+                && !self.annotations.is_empty()
+            {
+                let old_end = (delta.start_block + delta.old_len).min(self.block_count());
+                let removed_ids: Vec<u64> = self
+                    .iter_blocks(delta.start_block..old_end)
+                    .map(|b| b.id)
+                    .collect();
+                if removed_ids.iter().any(|id| self.annotations.contains_key(id)) {
+                    let map = Arc::make_mut(&mut self.annotations);
+                    for id in removed_ids {
+                        map.remove(&id);
+                    }
+                }
+            }
             self.tree = candidate;
             self.next_id = self.next_id.max(wb.candidate_next_id);
             if origin == EditOrigin::DerivedBibliography
@@ -903,77 +951,6 @@ impl DocumentBuffer {
         true
     }
 
-    pub fn break_undo_chain(&mut self) {
-        self.undo_cursor = None;
-        self.redo_indices.clear();
-    }
-
-    pub fn undo_log_len(&self) -> usize {
-        self.undo_log.len()
-    }
-
-    /// Number of remaining undo steps available before `undo()` returns `None`.
-    pub fn undo_depth(&self) -> usize {
-        self.undo_cursor.unwrap_or(self.undo_log.len())
-    }
-
-    /// Number of redo steps currently available in the active undo chain.
-    pub fn redo_depth(&self) -> usize {
-        self.redo_indices.len()
-    }
-
-    /// Lossless Emacs undo: applies the inverse of `undo_log[idx]` and appends that inverse
-    /// to `undo_log` so branching history is never destroyed.
-    pub fn undo(&mut self) -> Option<EditOutcome> {
-        if self.undo_log.is_empty() {
-            return None;
-        }
-        let idx = match self.undo_cursor {
-            Some(0) => return None,
-            Some(c) => c - 1,
-            None => self.undo_log.len() - 1,
-        };
-        let rec = self.undo_log[idx].clone();
-        self.undo_cursor = Some(idx);
-
-        let (inv_op, dirty) = self.apply_inverse(&rec.op);
-        let new_cursor = self.clamp_pos(rec.cursor_before);
-        self.undo_log.push(UndoRecord {
-            op: inv_op,
-            cursor_before: rec.cursor_after,
-            cursor_after: new_cursor,
-        });
-        let inv_idx = self.undo_log.len() - 1;
-        self.redo_indices.push(inv_idx);
-
-        Some(EditOutcome {
-            version: self.version,
-            dirty_blocks: dirty,
-            new_cursor,
-        })
-    }
-
-    /// Explicit CUA redo reversing the most recent undo in the active undo chain.
-    pub fn redo(&mut self) -> Option<EditOutcome> {
-        let inv_idx = self.redo_indices.pop()?;
-        let rec = self.undo_log.get(inv_idx)?.clone();
-        let (re_op, dirty) = self.apply_inverse(&rec.op);
-        let new_cursor = self.clamp_pos(rec.cursor_before);
-        self.undo_log.push(UndoRecord {
-            op: re_op,
-            cursor_before: rec.cursor_after,
-            cursor_after: new_cursor,
-        });
-        if let Some(ref mut c) = self.undo_cursor {
-            *c = (*c + 1).min(self.undo_log.len());
-        }
-        Some(EditOutcome {
-            version: self.version,
-            dirty_blocks: dirty,
-            new_cursor,
-        })
-    }
-
     /// Verifies all `BlockSumTree`, block ID, height, and exact word-count invariants on demand.
     pub fn check_invariants(&self) {
         assert!(
@@ -986,8 +963,13 @@ impl DocumentBuffer {
         let mut seen_ids = HashSet::with_capacity(self.block_count());
         for (i, b) in self.iter_blocks(0..self.block_count()).enumerate() {
             assert!(b.id != 0, "block {i} has zero id");
+            assert!(
+                b.id < self.next_id,
+                "block {i} id {} >= next_id {}",
+                b.id,
+                self.next_id
+            );
             assert!(seen_ids.insert(b.id), "duplicate block id {} at {i}", b.id);
-            b.annotations.check_invariants();
             let actual_words = b.data.count_words();
             assert_eq!(
                 b.word_count, actual_words,
@@ -996,56 +978,23 @@ impl DocumentBuffer {
             );
             word_sum += actual_words;
         }
+        for (&id, ann) in self.annotations.iter() {
+            assert!(
+                !ann.is_empty(),
+                "annotation store contains empty entry for block id {id}"
+            );
+            assert!(
+                seen_ids.contains(&id),
+                "annotation store contains orphaned block id {id}"
+            );
+            ann.check_invariants();
+        }
         assert_eq!(
             self.total_words(),
             word_sum,
             "root total_words {} != exact sum {word_sum}",
             self.total_words()
         );
-    }
-
-    pub(super) fn splice_with_undo(&mut self, spec: SpliceOp) -> EditOutcome {
-        self.splice_annotated_with_undo(AnnotatedSpliceOp {
-            start: spec.start,
-            remove_count: spec.remove_count,
-            inserted: spec
-                .inserted
-                .into_iter()
-                .map(AnnotatedBlock::plain)
-                .collect(),
-            cursor_before: spec.cursor_before,
-            cursor_after: spec.cursor_after,
-        })
-    }
-
-    pub(super) fn splice_annotated_with_undo(&mut self, spec: AnnotatedSpliceOp) -> EditOutcome {
-        self.undo_cursor = None;
-        self.redo_indices.clear();
-
-        let end = (spec.start + spec.remove_count).min(self.block_count());
-        let removed: Vec<AnnotatedBlock> = self
-            .iter_blocks(spec.start..end)
-            .map(|b| AnnotatedBlock::annotated(b.data.clone(), b.annotations.clone()))
-            .collect();
-
-        let dirty =
-            self.apply_splice_annotated_blocks(spec.start, removed.len(), &spec.inserted);
-        let clamped_after = self.clamp_pos(spec.cursor_after);
-        self.undo_log.push(UndoRecord {
-            op: BlockUndoOp::SpliceBlocks {
-                start: spec.start,
-                removed,
-                inserted: spec.inserted,
-            },
-            cursor_before: spec.cursor_before,
-            cursor_after: clamped_after,
-        });
-
-        EditOutcome {
-            version: self.version,
-            dirty_blocks: dirty,
-            new_cursor: clamped_after,
-        }
     }
 
     pub(super) fn record_mutation(&mut self, start_block: usize, old_len: usize, new_len: usize) {
@@ -1103,186 +1052,6 @@ impl DocumentBuffer {
         self.record_mutation(block_idx, 1, 1);
         removed
     }
-
-    pub(super) fn apply_splice_annotated_blocks(
-        &mut self,
-        start: usize,
-        remove_count: usize,
-        inserted: &[AnnotatedBlock],
-    ) -> Range<usize> {
-        let old_total = self.block_count();
-        let end = (start + remove_count).min(old_total);
-        let actual_old_len = end - start;
-        for idx in start..end {
-            if let Some(removed_block) = self.tree.get(idx) {
-                self.pending_content_changes
-                    .push(BlockContentChange::BlockRemoved {
-                        block_id: removed_block.id,
-                    });
-            }
-        }
-
-        let mut new_nodes = Vec::with_capacity(inserted.len());
-        for entry in inserted {
-            let word_count = entry.data.count_words();
-            let est = entry.data.estimate_height_px();
-            let id = self.next_id;
-            self.next_id += 1;
-            let generation = alloc_block_generation();
-            new_nodes.push(Arc::new(Block {
-                id,
-                data: entry.data.clone(),
-                annotations: entry.annotations.clone(),
-                word_count,
-                height_state: HeightState::Estimated(est),
-                generation,
-            }));
-        }
-
-        self.tree.splice(start..end, new_nodes);
-
-        if self.tree.is_empty() {
-            let data = BlockData::Text {
-                text: BlockText::new(),
-            };
-            let est = data.estimate_height_px();
-            let id = self.next_id;
-            self.next_id += 1;
-            let generation = alloc_block_generation();
-            self.tree.insert(
-                0,
-                Arc::new(Block {
-                    id,
-                    data,
-                    annotations: BlockAnnotations::default(),
-                    word_count: 0,
-                    height_state: HeightState::Estimated(est),
-                    generation,
-                }),
-            );
-        }
-
-        let new_total = self.tree.len();
-        let actual_new_len =
-            (new_total as isize - old_total as isize + actual_old_len as isize).max(0) as usize;
-        self.record_mutation(start, actual_old_len, actual_new_len);
-        start..(start + actual_new_len.max(1)).min(new_total)
-    }
-
-    fn apply_inverse(&mut self, op: &BlockUndoOp) -> (BlockUndoOp, Range<usize>) {
-        match op {
-            BlockUndoOp::EditText {
-                block_idx,
-                byte_start,
-                removed,
-                inserted,
-            } => {
-                let b = (*block_idx).min(self.block_count().saturating_sub(1));
-                let cur_len = self.block_text_len(b);
-                let s = (*byte_start).min(cur_len);
-                let e = (s + inserted.len()).min(cur_len);
-                let actually_removed = self.apply_edit_text(b, s..e, removed);
-                (
-                    BlockUndoOp::EditText {
-                        block_idx: b,
-                        byte_start: s,
-                        removed: actually_removed,
-                        inserted: removed.clone(),
-                    },
-                    b..(b + 1),
-                )
-            }
-            BlockUndoOp::EditTextBatch(edits) => {
-                let mut inv = Vec::with_capacity(edits.len());
-                let mut min_b = usize::MAX;
-                let mut max_b = 0usize;
-                for edit in edits.iter().rev() {
-                    let b = edit.block_idx.min(self.block_count().saturating_sub(1));
-                    let cur_len = self.block_text_len(b);
-                    let s = edit.byte_start.min(cur_len);
-                    let e = (s + edit.inserted.len()).min(cur_len);
-                    let actually_removed = self.apply_edit_text(b, s..e, &edit.removed);
-                    min_b = min_b.min(b);
-                    max_b = max_b.max(b + 1);
-                    inv.push(TextEditUndo {
-                        block_idx: b,
-                        byte_start: s,
-                        removed: actually_removed,
-                        inserted: edit.removed.clone(),
-                    });
-                }
-                let dirty = if min_b < max_b { min_b..max_b } else { 0..0 };
-                (BlockUndoOp::EditTextBatch(inv), dirty)
-            }
-            BlockUndoOp::SpliceBlocks {
-                start,
-                removed,
-                inserted,
-            } => {
-                let s = (*start).min(self.block_count());
-                let dirty = self.apply_splice_annotated_blocks(s, inserted.len(), removed);
-                (
-                    BlockUndoOp::SpliceBlocks {
-                        start: s,
-                        removed: inserted.clone(),
-                        inserted: removed.clone(),
-                    },
-                    dirty,
-                )
-            }
-            BlockUndoOp::UpdateBlockAnnotations { block_idx, before } => {
-                let b = (*block_idx).min(self.block_count().saturating_sub(1));
-                let cur = self.block(b).annotations.clone();
-                self.apply_block_annotations(b, before.clone());
-                (
-                    BlockUndoOp::UpdateBlockAnnotations {
-                        block_idx: b,
-                        before: cur,
-                    },
-                    b..(b + 1),
-                )
-            }
-            BlockUndoOp::MoveBlock { from, to } => {
-                let len = self.block_count();
-                let cur_from = (*to).min(len.saturating_sub(1));
-                let cur_to = (*from).min(len.saturating_sub(1));
-                let lo = cur_from.min(cur_to);
-                let hi = (cur_from.max(cur_to) + 1).min(len);
-                self.tree.move_block(cur_from, cur_to);
-                self.record_mutation(lo, hi - lo, hi - lo);
-                (
-                    BlockUndoOp::MoveBlock {
-                        from: cur_from,
-                        to: cur_to,
-                    },
-                    lo..hi,
-                )
-            }
-            BlockUndoOp::MoveBlockRange {
-                from_start,
-                to_start,
-                len,
-            } => {
-                let count = self.block_count();
-                let span = (*len).min(count);
-                let max_start = count.saturating_sub(span);
-                let cur_from = (*to_start).min(max_start);
-                let cur_to = (*from_start).min(max_start);
-                let lo = cur_from.min(cur_to);
-                let hi = (cur_from.max(cur_to) + span).min(count);
-                self.tree.move_block_range(cur_from, span, cur_to);
-                self.record_mutation(lo, hi - lo, hi - lo);
-                (
-                    BlockUndoOp::MoveBlockRange {
-                        from_start: cur_from,
-                        to_start: cur_to,
-                        len: span,
-                    },
-                    lo..hi,
-                )
-            }
-        }
-    }
 }
 
 fn remap_heights_across_delta(
@@ -1324,37 +1093,55 @@ fn prepare_block(block: AnnotatedBlock) -> PreparedBlock {
     }
 }
 
-fn wrap_prepared_blocks(chunk: Vec<PreparedBlock>, base_id: u64, base_gen: u64) -> Vec<Arc<Block>> {
-    chunk
+fn wrap_prepared_blocks(
+    chunk: Vec<PreparedBlock>,
+    base_id: u64,
+    base_gen: u64,
+) -> (Vec<Arc<Block>>, BTreeMap<u64, BlockAnnotations>) {
+    let mut annotations = BTreeMap::new();
+    let nodes = chunk
         .into_iter()
         .enumerate()
         .map(|(i, p)| {
+            let id = base_id + i as u64;
+            if !p.annotations.is_empty() {
+                annotations.insert(id, p.annotations);
+            }
             Arc::new(Block {
-                id: base_id + i as u64,
+                id,
                 data: p.data,
-                annotations: p.annotations,
                 word_count: p.word_count,
                 height_state: HeightState::Estimated(p.est_height),
                 generation: base_gen + i as u64,
             })
         })
-        .collect()
+        .collect();
+    (nodes, annotations)
 }
 
-fn build_block_arcs(blocks: Vec<AnnotatedBlock>, base_id: u64, base_gen: u64) -> Vec<Arc<Block>> {
-    blocks
+fn build_block_arcs_and_annotations(
+    blocks: Vec<AnnotatedBlock>,
+    base_id: u64,
+    base_gen: u64,
+) -> (Vec<Arc<Block>>, BTreeMap<u64, BlockAnnotations>) {
+    let mut annotations = BTreeMap::new();
+    let nodes = blocks
         .into_iter()
         .enumerate()
         .map(|(i, block)| {
+            let id = base_id + i as u64;
             let p = prepare_block(block);
+            if !p.annotations.is_empty() {
+                annotations.insert(id, p.annotations);
+            }
             Arc::new(Block {
-                id: base_id + i as u64,
+                id,
                 data: p.data,
-                annotations: p.annotations,
                 word_count: p.word_count,
                 height_state: HeightState::Estimated(p.est_height),
                 generation: base_gen + i as u64,
             })
         })
-        .collect()
+        .collect();
+    (nodes, annotations)
 }

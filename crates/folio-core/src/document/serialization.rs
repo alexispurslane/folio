@@ -7,7 +7,7 @@ use super::{DocumentBuffer, DocumentSnapshot, alloc_block_generation_batch};
 use crate::block_eval::BlockEvalPool;
 use crate::sum_tree::BlockSumTree;
 use serde::{Deserialize, Deserializer, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -125,6 +125,12 @@ impl DocumentBuffer {
         };
 
         let (mut assigned, next_id) = assign_unique_record_ids(records);
+        let mut annotations = BTreeMap::new();
+        for rec in &mut assigned {
+            if !rec.annotations.is_empty() {
+                annotations.insert(rec.id, std::mem::take(&mut rec.annotations));
+            }
+        }
         let total = assigned.len();
         let base_gen = alloc_block_generation_batch(total as u64);
         let pool = BlockEvalPool::global();
@@ -149,7 +155,7 @@ impl DocumentBuffer {
             BlockSumTree::from_block_chunks(block_chunks)
         };
 
-        Ok(Self::from_tree(tree, next_id))
+        Ok(Self::from_tree(tree, annotations, next_id))
     }
 
     /// Serializes the document to native `.folio` pretty JSON preserving all typed blocks,
@@ -157,11 +163,14 @@ impl DocumentBuffer {
     pub fn to_folio_json(&self) -> Result<String, serde_json::Error> {
         let blocks: Vec<BorrowedFolioBlockRecord<'_>> = self
             .iter_blocks(0..self.block_count())
-            .map(|b| BorrowedFolioBlockRecord {
-                id: b.id,
-                data: &b.data,
-                flags: b.annotations.flags(),
-                comments: b.annotations.comments(),
+            .map(|b| {
+                let ann = self.block_annotations_or_empty(b.id);
+                BorrowedFolioBlockRecord {
+                    id: b.id,
+                    data: &b.data,
+                    flags: ann.flags(),
+                    comments: ann.comments(),
+                }
             })
             .collect();
         let file = BorrowedFolioDocumentFile {
@@ -263,7 +272,6 @@ fn build_json_block_arcs(records: Vec<AssignedJsonRecord>, base_gen: u64) -> Vec
             Arc::new(Block {
                 id: rec.id,
                 data: rec.data,
-                annotations: rec.annotations,
                 word_count,
                 height_state: HeightState::Estimated(est),
                 generation: base_gen + i as u64,
@@ -289,7 +297,7 @@ fn format_markdown_snapshot_range(
         if idx > 0 {
             out.push_str("\n\n");
         }
-        write_block_annotations_markdown(&b.annotations, &mut out);
+        write_block_annotations_markdown(snapshot.block_annotations_or_empty(b.id), &mut out);
         b.data.write_markdown(numbered_ordinal, &mut out);
     }
     out

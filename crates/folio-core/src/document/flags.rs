@@ -285,7 +285,8 @@ pub fn group_comment_chains(comments: &[BlockComment]) -> Vec<CommentChainRef<'_
     chains
 }
 
-/// Sparse per-block flag bitset and flag-tagged comment collection stored on [`super::Block`].
+/// Sparse per-block flag bitset and flag-tagged comment collection stored in
+/// `DocumentBuffer`'s `BlockId`-keyed annotation store.
 ///
 /// Unannotated blocks pay zero heap allocation (`comments == None`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -295,6 +296,12 @@ pub struct BlockAnnotations {
 }
 
 impl BlockAnnotations {
+    /// Empty canonical annotations reference returned for unannotated blocks.
+    pub const EMPTY: Self = Self {
+        flags: BlockFlags::EMPTY,
+        comments: None,
+    };
+
     /// Constructs normalized annotations from loaded parts, dropping empty-flag comments and
     /// ensuring the block's `flags` bitset includes every comment's `flags`.
     pub fn from_parts(mut flags: BlockFlags, comments: Vec<BlockComment>) -> Self {

@@ -1007,7 +1007,6 @@ pub fn build_bibliography_writeback(
                 new_nodes.push(Arc::new(Block {
                     id,
                     data,
-                    annotations: Default::default(),
                     word_count,
                     height_state: HeightState::Estimated(est),
                     generation: alloc_block_generation(),
@@ -1027,7 +1026,6 @@ pub fn build_bibliography_writeback(
                     Arc::new(Block {
                         id,
                         data,
-                        annotations: Default::default(),
                         word_count: 0,
                         height_state: HeightState::Estimated(est),
                         generation: alloc_block_generation(),

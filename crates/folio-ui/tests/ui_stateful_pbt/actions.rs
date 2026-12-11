@@ -269,6 +269,14 @@ pub enum UiAction {
         from_slot: usize,
         to_slot: usize,
     },
+    MoveSelectedBlocks {
+        selection_mask: u8,
+        gap_slot: usize,
+    },
+    ConvertSelectedBlocks {
+        selection_mask: u8,
+        target: BlockType,
+    },
     ToggleBlockFlag {
         block_slot: usize,
         flag_idx: usize,
@@ -768,6 +776,18 @@ fn arb_core_edit_action() -> impl Strategy<Value = UiAction> {
         2 => (0usize..8).prop_map(UiAction::DeleteBlock),
         3 => (0usize..8, 0usize..8)
             .prop_map(|(from_slot, to_slot)| UiAction::MoveBlock { from_slot, to_slot }),
+        3 => (1u8..=255u8, 0usize..10).prop_map(|(selection_mask, gap_slot)| {
+            UiAction::MoveSelectedBlocks {
+                selection_mask,
+                gap_slot,
+            }
+        }),
+        2 => (1u8..=255u8, arb_block_type()).prop_map(|(selection_mask, target)| {
+            UiAction::ConvertSelectedBlocks {
+                selection_mask,
+                target,
+            }
+        }),
         3 => (0usize..8, 0usize..3).prop_map(|(block_slot, flag_idx)| UiAction::ToggleBlockFlag {
             block_slot,
             flag_idx,

@@ -133,6 +133,8 @@ pub fn execute_step(
         | UiAction::DuplicateBlock(_)
         | UiAction::DeleteBlock(_)
         | UiAction::MoveBlock { .. }
+        | UiAction::MoveSelectedBlocks { .. }
+        | UiAction::ConvertSelectedBlocks { .. }
         | UiAction::ToggleBlockFlag { .. }
         | UiAction::AppendBlockComment { .. }
         | UiAction::EditBlockCommentTurn { .. }
@@ -475,8 +477,13 @@ fn execute_editing_action(app: &mut FolioApp, model: &mut ReferenceUiModel, acti
                 return;
             }
             let offset = pos_kind.byte_offset(&block.text);
+            let old_uid = block.uid;
+            let allows_nl = block.allows_internal_newlines();
             app.press_enter_at(b_idx, offset);
             let _ = model.active_doc_mut().press_enter(b_idx, offset);
+            if !allows_nl {
+                model.search.remove_ignores_for_uid(doc_id, old_uid);
+            }
             model.sync_search_after_context_change(model.search.focused_idx);
         }
         UiAction::PressBackspace {
@@ -512,6 +519,14 @@ fn execute_editing_action(app: &mut FolioApp, model: &mut ReferenceUiModel, acti
                         prev_char..offset,
                         0,
                     );
+                } else {
+                    model.search.remove_ignores_for_uid(doc_id, old_uid);
+                    if b_idx > 0
+                        && let Some(prev) = model.active_doc().blocks.get(b_idx - 1)
+                    {
+                        let prev_uid = prev.uid;
+                        model.search.remove_ignores_for_uid(doc_id, prev_uid);
+                    }
                 }
                 model.sync_search_after_context_change(model.search.focused_idx);
             }
@@ -521,6 +536,8 @@ fn execute_editing_action(app: &mut FolioApp, model: &mut ReferenceUiModel, acti
         | UiAction::DuplicateBlock(_)
         | UiAction::DeleteBlock(_)
         | UiAction::MoveBlock { .. }
+        | UiAction::MoveSelectedBlocks { .. }
+        | UiAction::ConvertSelectedBlocks { .. }
         | UiAction::ToggleBlockFlag { .. }
         | UiAction::AppendBlockComment { .. }
         | UiAction::EditBlockCommentTurn { .. }
@@ -554,17 +571,40 @@ pub fn sync_model_ignores_after_block_snapshot_transition(
 ) {
     let after = &model.active_doc().blocks;
     if before.len() != after.len() {
+        let before_by_uid: std::collections::HashMap<u64, (BlockType, &str)> = before
+            .iter()
+            .map(|b| (b.uid, (b.kind, b.text.as_str())))
+            .collect();
+        let changed_uids: Vec<u64> = after
+            .iter()
+            .filter_map(|b| {
+                before_by_uid
+                    .get(&b.uid)
+                    .filter(|&&(k, t)| k != b.kind || t != b.text.as_str())
+                    .map(|_| b.uid)
+            })
+            .collect();
+        for uid in changed_uids {
+            model.search.remove_ignores_for_uid(doc_id, uid);
+        }
         return;
     }
-    let edits: Vec<(u64, std::ops::Range<usize>, usize)> = before
-        .iter()
-        .zip(after.iter())
-        .filter(|(a, b)| a.uid == b.uid && a.text != b.text)
-        .map(|(a, b)| {
+    let mut edits = Vec::new();
+    let mut structural = Vec::new();
+    for (a, b) in before.iter().zip(after.iter()) {
+        if a.uid != b.uid {
+            continue;
+        }
+        if a.kind != b.kind {
+            structural.push(a.uid);
+        } else if a.text != b.text {
             let (s, old_e, new_len) = minimal_byte_diff(&a.text, &b.text);
-            (a.uid, s..old_e, new_len)
-        })
-        .collect();
+            edits.push((a.uid, s..old_e, new_len));
+        }
+    }
+    for uid in structural {
+        model.search.remove_ignores_for_uid(doc_id, uid);
+    }
     for (uid, range, ins_len) in edits {
         model
             .search
@@ -600,7 +640,7 @@ fn execute_block_structure_action(
     app: &mut FolioApp,
     model: &mut ReferenceUiModel,
     action: &UiAction,
-    _doc_id: usize,
+    doc_id: usize,
 ) {
     match action {
         UiAction::InsertBlock {
@@ -626,9 +666,36 @@ fn execute_block_structure_action(
             let pane_id = app.workspace.focused_pane;
             let b_count = model.active_doc().blocks.len().max(1);
             let b_idx = block_slot % b_count;
+            let uid = model.active_doc().blocks[b_idx].uid;
             let _ = app.update(Message::BlockMenuConvert(pane_id, b_idx, *target));
             model.record_block_type_usage(*target);
             model.active_doc_mut().convert_block(b_idx, *target);
+            model.search.remove_ignores_for_uid(doc_id, uid);
+            model.sync_search_after_context_change(model.search.focused_idx);
+        }
+        UiAction::ConvertSelectedBlocks {
+            selection_mask,
+            target,
+        } => {
+            let pane_id = app.workspace.focused_pane;
+            let b_count = model.active_doc().blocks.len();
+            if b_count == 0 {
+                return;
+            }
+            let max_bits = b_count.min(8);
+            let mut indices: Vec<usize> = (0..max_bits)
+                .filter(|bit| (selection_mask & (1u8 << bit)) != 0)
+                .collect();
+            if indices.is_empty() {
+                indices.push(0);
+            }
+            app.select_blocks_in_active_pane(&indices);
+            let _ = app.update(Message::BlockMenuConvert(pane_id, indices[0], *target));
+            model.record_block_type_usage(*target);
+            let touched = model.active_doc_mut().convert_blocks(&indices, *target);
+            for uid in touched {
+                model.search.remove_ignores_for_uid(doc_id, uid);
+            }
             model.sync_search_after_context_change(model.search.focused_idx);
         }
         UiAction::DuplicateBlock(slot) => {
@@ -651,8 +718,32 @@ fn execute_block_structure_action(
             let b_count = model.active_doc().blocks.len().max(1);
             let from = from_slot % b_count;
             let to = to_slot % b_count;
-            app.move_block_in_active_pane(from, to);
+            let gap = if to > from { to + 1 } else { to };
+            app.drag_blocks_to_gap_in_active_pane(&[from], gap);
             if model.active_doc_mut().move_block(from, to) {
+                model.sync_search_after_context_change(model.search.focused_idx);
+            }
+        }
+        UiAction::MoveSelectedBlocks {
+            selection_mask,
+            gap_slot,
+        } => {
+            let b_count = model.active_doc().blocks.len();
+            if b_count <= 1 {
+                return;
+            }
+            let max_bits = b_count.min(8);
+            let mut indices: Vec<usize> = (0..max_bits)
+                .filter(|bit| (selection_mask & (1u8 << bit)) != 0)
+                .collect();
+            if indices.len() < 2 {
+                indices = vec![0, (b_count - 1).min(2.max(1))];
+                indices.sort_unstable();
+                indices.dedup();
+            }
+            let gap = gap_slot % (b_count + 1);
+            app.drag_blocks_to_gap_in_active_pane(&indices, gap);
+            if model.active_doc_mut().move_blocks(&indices, gap) {
                 model.sync_search_after_context_change(model.search.focused_idx);
             }
         }

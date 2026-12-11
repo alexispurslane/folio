@@ -8,7 +8,6 @@ fn make_test_block(id: u64, text: &str, h: f32, measured: bool) -> Arc<Block> {
     Arc::new(Block {
         id,
         data,
-        annotations: Default::default(),
         word_count,
         height_state: if measured {
             HeightState::Measured(h)

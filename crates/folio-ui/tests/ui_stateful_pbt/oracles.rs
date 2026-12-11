@@ -32,6 +32,7 @@ pub struct StepCheckCtx<'a> {
     pub action: &'a UiAction,
     pub settled: bool,
     pub verify_render_cache: bool,
+    pub block_id_oracle: &'a mut HashMap<folio_ui::workspace::DocId, HashMap<u64, u64>>,
 }
 
 const MANAGED_BIB_HEADINGS: &[&str] = &["Works Cited", "Bibliography", "Notes", "References"];
@@ -161,7 +162,7 @@ fn model_block_to_block_data(b: &ModelBlock) -> folio_core::BlockData {
 pub fn assert_app_matches_model(
     app: &mut FolioApp,
     model: &ReferenceUiModel,
-    ctx: &StepCheckCtx<'_>,
+    ctx: &mut StepCheckCtx<'_>,
 ) {
     app.check_internal_invariants();
     if ctx.settled {
@@ -191,7 +192,7 @@ fn assert_panes_and_doc_match(
     snap: &FolioUiSnapshot,
     model: &ReferenceUiModel,
     expected_full_blocks: &[ModelBlock],
-    ctx: &StepCheckCtx<'_>,
+    ctx: &mut StepCheckCtx<'_>,
 ) {
     let step_idx = ctx.step_idx;
     let action = ctx.action;
@@ -251,6 +252,27 @@ fn assert_panes_and_doc_match(
             snap.active_doc_block_annotations, full_ann,
             "step {step_idx} ({action:?}): settled block annotations (flags/comments) diverged from model"
         );
+        if let Some(doc_id) = snap.active_doc_id {
+            let id_map = ctx.block_id_oracle.entry(doc_id).or_default();
+            for (blk, &actual_id) in active_model
+                .blocks
+                .iter()
+                .zip(snap.active_doc_block_ids.iter())
+            {
+                if blk.uid == 0 {
+                    continue;
+                }
+                if let Some(&expected_id) = id_map.get(&blk.uid) {
+                    assert_eq!(
+                        actual_id, expected_id,
+                        "step {step_idx} ({action:?}): durable BlockId changed for model uid {} (expected {expected_id}, got {actual_id})",
+                        blk.uid
+                    );
+                } else {
+                    id_map.insert(blk.uid, actual_id);
+                }
+            }
+        }
         let expected_words: usize = expected_full_blocks
             .iter()
             .map(ModelBlock::word_count)

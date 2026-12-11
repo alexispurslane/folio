@@ -779,8 +779,9 @@ where
             };
             let measured_height = self.render_block_by_type(doc, &block_arc, &state);
             self.finalize_selected_bg(selected_bg_slot, block_y_f32, measured_height);
-            if !block_arc.annotations.flags().is_empty() {
-                let flag_col = self.palette.primary_flag_accent(block_arc.annotations.flags());
+            let block_flags = doc.block_flags(block_arc.id);
+            if !block_flags.is_empty() {
+                let flag_col = self.palette.primary_flag_accent(block_flags);
                 let bar_h = (measured_height - 10.0).max(14.0);
                 self.sink.push_rect(
                     Rect {
