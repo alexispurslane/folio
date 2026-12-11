@@ -604,14 +604,6 @@ impl FolioApp {
             empty_stack_slot()
         };
 
-        let selection_toolbar_slot = if let Some(tab_arc) = active_tab_arc
-            && let Some(sel_info) = self.active_selection_for_toolbar(pane_id, tab_arc)
-        {
-            self.view_selection_toolbar(&sel_info, iced::Size::new(vp_w, vp_h))
-        } else {
-            empty_stack_slot()
-        };
-
         let can_drop_onto_pane = self.dragging_tab.as_ref().is_some_and(|drag| {
             drag.from_pane != pane_id
                 || self
@@ -668,7 +660,6 @@ impl FolioApp {
             insert_picker_slot,
             block_menu_slot,
             block_export_slot,
-            selection_toolbar_slot,
             comment_editor_slot,
             drop_zone_slot,
         ]

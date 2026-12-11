@@ -591,7 +591,16 @@ where
         _renderer: &Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
-        layout::atomic(limits, Length::Fill, Length::Fill)
+        let node = layout::atomic(limits, Length::Fill, Length::Fill);
+        let sz = node.size();
+        if sz.width > 1.0
+            && sz.height > 1.0
+            && let Ok(mut tab) = self.tab.lock()
+        {
+            tab.last_viewport_width = sz.width;
+            tab.last_viewport_height = sz.height;
+        }
+        node
     }
 
     fn update(

@@ -2,6 +2,7 @@
 //! and inline-expanding Link URL editor) pinned above highlighted prose in the active pane.
 
 use super::{FolioApp, Message};
+use crate::PANE_HEADER_SLOT_HEIGHT_PX;
 use crate::doc_widget::{LiveTabModel, UnclampedPin};
 use crate::icons;
 use crate::kit;
@@ -50,6 +51,8 @@ impl SelectionToolbarState {
 pub(super) struct ActiveSelectionInfo {
     pub(super) formats: ActiveInlineFormats,
     pub(super) anchor_rect: Rect,
+    pub(super) min_window_x: f32,
+    pub(super) min_window_y: f32,
 }
 
 impl FolioApp {
@@ -70,6 +73,8 @@ impl FolioApp {
             || self.command_palette.is_some()
             || self.insert_picker.is_some()
             || self.block_menu.is_some()
+            || self.block_export_menu.is_some()
+            || self.comment_editor.is_some()
             || self.context_menu.is_some()
             || self.autocomplete.is_some();
         if blocked {
@@ -90,11 +95,66 @@ impl FolioApp {
             }
             Some(doc.active_inline_formats(sel.clone()))
         })?;
-        let anchor_rect = tab.last_selection_rect.unwrap_or(tab.last_caret_rect);
+        let local_anchor = tab.last_selection_rect.unwrap_or(tab.last_caret_rect);
+        let left_w = if self.chrome.outline_open {
+            super::inspector_view::LEFT_SIDEBAR_WIDTH
+        } else {
+            0.0
+        };
+        let top_h = 40.0
+            + if self.workspace.pane_count() > 1 {
+                PANE_HEADER_SLOT_HEIGHT_PX
+            } else {
+                0.0
+            };
+        let (origin_x, origin_y) = self.focused_pane_window_origin(pane_id, &tab, left_w, top_h);
+        let anchor_rect = Rect {
+            x: origin_x + local_anchor.x,
+            y: origin_y + local_anchor.y,
+            width: local_anchor.width,
+            height: local_anchor.height,
+        };
         Some(ActiveSelectionInfo {
             formats,
             anchor_rect,
+            min_window_x: left_w + 8.0,
+            min_window_y: top_h + 4.0,
         })
+    }
+
+    pub(super) fn active_window_selection_for_toolbar(&self) -> Option<ActiveSelectionInfo> {
+        let pane_id = self.workspace.focused_pane;
+        let tab_arc = self.active_tab_model()?;
+        self.active_selection_for_toolbar(pane_id, &tab_arc)
+    }
+
+    fn focused_pane_window_origin(
+        &self,
+        pane_id: PaneId,
+        tab: &LiveTabModel,
+        left_w: f32,
+        top_h: f32,
+    ) -> (f32, f32) {
+        if tab.canvas_origin_x > 0.0 || tab.canvas_origin_y > 0.0 {
+            return (tab.canvas_origin_x.max(left_w), tab.canvas_origin_y.max(top_h));
+        }
+        let pane_rect = self
+            .workspace
+            .pane_rects()
+            .into_iter()
+            .find_map(|(id, rect)| (id == pane_id).then_some(rect))
+            .unwrap_or(crate::workspace::PaneRect::FULL);
+        let right_w = if self.chrome.right_panel_open {
+            super::inspector_view::RIGHT_SIDEBAR_WIDTH
+        } else {
+            0.0
+        };
+        let approx_ws_w = (1280.0 - left_w - right_w).max(200.0);
+        let approx_ws_h = (800.0 - top_h).max(200.0);
+        (
+            left_w + pane_rect.x * approx_ws_w,
+            top_h + pane_rect.y * approx_ws_h,
+        )
     }
 
     pub(super) fn sync_selection_toolbar_on_change(&mut self) {
@@ -184,9 +244,7 @@ impl FolioApp {
     pub(super) fn view_selection_toolbar<'a>(
         &'a self,
         info: &ActiveSelectionInfo,
-        vp_size: iced::Size,
     ) -> Element<'a, Message> {
-        let (vp_w, vp_h) = (vp_size.width, vp_size.height);
         let p = self.theme.palette();
         let has_link = info.formats.link_url.is_some();
         let link_open = self.selection_toolbar.link_editor_open;
@@ -209,8 +267,7 @@ impl FolioApp {
             ),
         );
 
-        let compact_buttons = !link_open && vp_w < 180.0;
-        let bar_h = if compact_buttons { 60.0_f32 } else { 34.0_f32 };
+        let bar_h = 34.0_f32;
         let (bar_body, card_w, bar_w_est): (Element<'a, Message>, Length, f32) = if link_open {
             let input = kit::text_field(
                 "https://example.com",
@@ -245,9 +302,9 @@ impl FolioApp {
             (link_row.into(), Length::Fill, est)
         } else {
             (
-                view_format_buttons(&info.formats, link_btn, compact_buttons, p),
+                view_format_buttons(&info.formats, link_btn, p),
                 Length::Shrink,
-                if compact_buttons { 96.0_f32 } else { 156.0_f32 },
+                156.0_f32,
             )
         };
 
@@ -261,14 +318,12 @@ impl FolioApp {
         }
 
         let center_x = info.anchor_rect.x + info.anchor_rect.width * 0.5;
-        let px = center_x - bar_w_est * 0.5;
-        let place_above = info.anchor_rect.y >= bar_h + 14.0
-            || info.anchor_rect.y + info.anchor_rect.height + bar_h + 14.0 > vp_h;
+        let px = (center_x - bar_w_est * 0.5).max(info.min_window_x);
+        let place_above = info.anchor_rect.y >= info.min_window_y + bar_h + 8.0;
         let py = if place_above {
-            (info.anchor_rect.y - bar_h - 8.0).max(8.0)
+            (info.anchor_rect.y - bar_h - 8.0).max(info.min_window_y)
         } else {
-            (info.anchor_rect.y + info.anchor_rect.height + 8.0)
-                .min((vp_h - bar_h - 8.0).max(8.0))
+            (info.anchor_rect.y + info.anchor_rect.height + 8.0).max(info.min_window_y)
         };
 
         UnclampedPin::clamped(opaque(card), px, py, 8.0).into()
@@ -278,7 +333,6 @@ impl FolioApp {
 fn view_format_buttons<'a>(
     formats: &ActiveInlineFormats,
     link_btn: Element<'a, Message>,
-    compact: bool,
     p: crate::theme::ThemePalette,
 ) -> Element<'a, Message> {
     let bold_btn = format_pill_button(
@@ -348,18 +402,6 @@ fn view_format_buttons<'a>(
         )),
         p,
     );
-    if compact {
-        return column![
-            row![bold_btn, italic_btn, underline_btn]
-                .spacing(2)
-                .align_y(Alignment::Center),
-            row![strike_btn, link_btn]
-                .spacing(2)
-                .align_y(Alignment::Center),
-        ]
-        .spacing(2)
-        .into();
-    }
     let divider = container(
         container(iced::widget::space::vertical())
             .width(Length::Fixed(1.0))

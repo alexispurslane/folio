@@ -273,6 +273,35 @@ fn click_text_through_view(app: &mut FolioApp, label: &str) -> Result<Rectangle,
     Ok(bounds)
 }
 
+struct DropdownOptionSelector<'a> {
+    label: &'a str,
+    trigger: Rectangle,
+}
+
+impl iced_test::selector::Selector for DropdownOptionSelector<'_> {
+    type Output = Rectangle;
+
+    fn select(&mut self, candidate: iced_test::selector::Candidate<'_>) -> Option<Self::Output> {
+        let iced_test::selector::Candidate::Text {
+            bounds, content, ..
+        } = candidate
+        else {
+            return None;
+        };
+        if content != self.label {
+            return None;
+        }
+        let aligned_x = bounds.x >= self.trigger.x - 2.0
+            && bounds.x + bounds.width <= self.trigger.x + self.trigger.width + 2.0;
+        let outside_trigger_row = (bounds.center_y() - self.trigger.center_y()).abs() > 4.0;
+        (aligned_x && outside_trigger_row).then_some(bounds)
+    }
+
+    fn description(&self) -> String {
+        format!("dropdown option {:?}", self.label)
+    }
+}
+
 fn select_dropdown_option_through_view(
     app: &mut FolioApp,
     dropdown_id: &str,
@@ -281,17 +310,21 @@ fn select_dropdown_option_through_view(
 ) {
     let msgs: Vec<Message> = {
         let mut sim = build_sim(app);
-        sim.click(iced_test::selector::id(dropdown_id.to_owned()))
-            .unwrap_or_else(|e| panic!("open dropdown {dropdown_id:?} failed: {e:?}"));
-        if already_selected {
-            sim.click("✓").unwrap_or_else(|e| {
-                panic!("click selected option {option_label:?} in {dropdown_id:?} failed: {e:?}")
+        let trigger = sim
+            .click(iced_test::selector::id(dropdown_id.to_owned()))
+            .unwrap_or_else(|e| panic!("open dropdown {dropdown_id:?} failed: {e:?}"))
+            .bounds();
+        let needle = if already_selected { "✓" } else { option_label };
+        let option_bounds = sim
+            .find(DropdownOptionSelector {
+                label: needle,
+                trigger,
+            })
+            .unwrap_or_else(|e| {
+                panic!("find option {option_label:?} in {dropdown_id:?} failed: {e:?}")
             });
-        } else {
-            sim.click(option_label).unwrap_or_else(|e| {
-                panic!("click option {option_label:?} in {dropdown_id:?} failed: {e:?}")
-            });
-        }
+        sim.point_at(option_bounds.center());
+        let _ = sim.simulate(iced_test::simulator::click());
         sim.into_messages().collect()
     };
     let emitted = apply_messages(app, msgs);
@@ -1194,8 +1227,9 @@ fn run_link_view_interaction(
     };
     let lx = (cb.width * 0.15).clamp(6.0, 32.0);
     let lw = (cb.width - lx - 6.0).clamp(20.0, 120.0);
-    let link_local_rect = (lx, 32.0, lw, 22.0);
-    let click_pt = Point::new(cb.x + lx + lw * 0.5, cb.y + 42.0);
+    let ly = (cb.height * 0.45).clamp(120.0, 260.0);
+    let link_local_rect = (lx, ly, lw, 22.0);
+    let click_pt = Point::new(cb.x + lx + lw * 0.5, cb.y + ly + 10.0);
     let before_ext = opened_external.lock().expect("opener lock").len();
     match choice % 3 {
         0 => {
@@ -1674,48 +1708,7 @@ proptest! {
     }
 }
 
-#[test]
-fn clicking_editor_prose_after_margin_comment_and_palette_focuses_document() {
-    let interactions = vec![
-        ViewInteraction::ToggleOutlineSidebar,
-        ViewInteraction::DragSecondTabOntoDropZone {
-            target_pane_slot: 0,
-            zone: SimDropZone::Top,
-        },
-        ViewInteraction::OpenCommandPaletteAndRun {
-            choice: 0,
-            focus_source: PaletteFocusSource::DocumentEditor,
-        },
-        ViewInteraction::PressEscapeKey,
-        ViewInteraction::OpenCommandPaletteAndRun {
-            choice: 0,
-            focus_source: PaletteFocusSource::DocumentEditor,
-        },
-        ViewInteraction::OpenCommandPaletteAndRun {
-            choice: 0,
-            focus_source: PaletteFocusSource::DocumentEditor,
-        },
-        ViewInteraction::OpenCommandPaletteAndRun {
-            choice: 0,
-            focus_source: PaletteFocusSource::DocumentEditor,
-        },
-        ViewInteraction::ClickCitationsDefaultPlacement(
-            BibliographyPlacement::Bibliography,
-        ),
-        ViewInteraction::FlagBlockAndEditMarginComment(0),
-        ViewInteraction::OpenCommandPaletteAndRun {
-            choice: 0,
-            focus_source: PaletteFocusSource::DocumentEditor,
-        },
-        ViewInteraction::OpenFileMenuAndSwitchSubmenus {
-            test_padding_click: false,
-        },
-        ViewInteraction::OpenCommandPaletteAndRun {
-            choice: 1,
-            focus_source: PaletteFocusSource::SettingsModal,
-        },
-        ViewInteraction::EditActiveDocAndVerifyView(3),
-    ];
+fn replay_layer2_interactions(interactions: &[ViewInteraction]) {
     let tmp = TempDir::new().expect("tempdir");
     let (paths, _, _) = setup_fixtures(tmp.path(), false);
     let mut app = boot_headless_app(
@@ -1759,4 +1752,100 @@ fn clicking_editor_prose_after_margin_comment_and_palette_focuses_document() {
         }
         assert_iced_view_reflects_app_state(&app, step + 1);
     }
+}
+
+#[test]
+fn clicking_editor_prose_after_margin_comment_and_palette_focuses_document() {
+    let interactions = vec![
+        ViewInteraction::ToggleOutlineSidebar,
+        ViewInteraction::DragSecondTabOntoDropZone {
+            target_pane_slot: 0,
+            zone: SimDropZone::Top,
+        },
+        ViewInteraction::OpenCommandPaletteAndRun {
+            choice: 0,
+            focus_source: PaletteFocusSource::DocumentEditor,
+        },
+        ViewInteraction::PressEscapeKey,
+        ViewInteraction::OpenCommandPaletteAndRun {
+            choice: 0,
+            focus_source: PaletteFocusSource::DocumentEditor,
+        },
+        ViewInteraction::OpenCommandPaletteAndRun {
+            choice: 0,
+            focus_source: PaletteFocusSource::DocumentEditor,
+        },
+        ViewInteraction::OpenCommandPaletteAndRun {
+            choice: 0,
+            focus_source: PaletteFocusSource::DocumentEditor,
+        },
+        ViewInteraction::ClickCitationsDefaultPlacement(
+            BibliographyPlacement::Bibliography,
+        ),
+        ViewInteraction::FlagBlockAndEditMarginComment(0),
+        ViewInteraction::OpenCommandPaletteAndRun {
+            choice: 0,
+            focus_source: PaletteFocusSource::DocumentEditor,
+        },
+        ViewInteraction::OpenFileMenuAndSwitchSubmenus {
+            test_padding_click: false,
+        },
+        ViewInteraction::OpenCommandPaletteAndRun {
+            choice: 1,
+            focus_source: PaletteFocusSource::SettingsModal,
+        },
+        ViewInteraction::EditActiveDocAndVerifyView(3),
+    ];
+    replay_layer2_interactions(&interactions);
+}
+
+#[test]
+fn selection_toolbar_stays_clickable_in_narrow_split_pane_with_outline_open() {
+    let interactions = vec![
+        ViewInteraction::DragSecondTabOntoDropZone {
+            target_pane_slot: 0,
+            zone: SimDropZone::Left,
+        },
+        ViewInteraction::DragSecondTabOntoDropZone {
+            target_pane_slot: 2,
+            zone: SimDropZone::Right,
+        },
+        ViewInteraction::DragSecondTabOntoDropZone {
+            target_pane_slot: 0,
+            zone: SimDropZone::Right,
+        },
+        ViewInteraction::SwitchLeftDocumentTabs(LeftDrawer::Outline),
+        ViewInteraction::EditSelectionLinkWithShiftAndColon,
+        ViewInteraction::OpenFileMenuAndSwitchSubmenus {
+            test_padding_click: false,
+        },
+    ];
+    replay_layer2_interactions(&interactions);
+}
+
+#[test]
+fn selection_toolbar_never_occludes_titlebar_outline_toggle() {
+    let interactions = vec![
+        ViewInteraction::EditSelectionLinkWithShiftAndColon,
+        ViewInteraction::SwitchLeftDocumentTabs(LeftDrawer::Outline),
+    ];
+    replay_layer2_interactions(&interactions);
+}
+
+#[test]
+fn settings_default_placement_dropdown_switches_back_with_right_citations_open() {
+    let interactions = vec![
+        ViewInteraction::ClickCitationsDefaultPlacement(BibliographyPlacement::Footnote),
+        ViewInteraction::ClickCitationsDefaultPlacement(BibliographyPlacement::Bibliography),
+    ];
+    replay_layer2_interactions(&interactions);
+}
+
+#[test]
+fn hovering_unfocused_link_below_active_selection_toolbar_publishes_preview() {
+    let interactions = vec![
+        ViewInteraction::EditSelectionLinkWithShiftAndColon,
+        ViewInteraction::HoverAndActivateUnfocusedLink(0),
+    ];
+    replay_layer2_interactions(&interactions);
 }

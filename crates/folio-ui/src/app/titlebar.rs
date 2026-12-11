@@ -82,6 +82,11 @@ impl FolioApp {
             } else {
                 empty_slot()
             },
+            if let Some(sel_info) = self.active_window_selection_for_toolbar() {
+                self.view_selection_toolbar(&sel_info)
+            } else {
+                empty_slot()
+            },
             if let Some(ref cm) = self.context_menu {
                 self.view_context_menu_overlay(cm)
             } else {

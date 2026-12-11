@@ -18,6 +18,9 @@ use std::sync::Arc;
 /// Fixed logical width of the left Document sidebar (`Outline`, `Search`, `Spelling`).
 pub(super) const LEFT_SIDEBAR_WIDTH: f32 = 324.0;
 
+/// Fixed logical width of the right Sources sidebar (`Citations`, `Library`).
+pub(super) const RIGHT_SIDEBAR_WIDTH: f32 = 340.0;
+
 struct SidebarTabSpec<'a> {
     id_str: &'static str,
     icon_bytes: &'static [u8],
@@ -248,7 +251,7 @@ impl FolioApp {
                 tabs,
                 body,
                 body_pad: [12, 14],
-                width: 340.0,
+                width: RIGHT_SIDEBAR_WIDTH,
                 radius: iced::border::Radius {
                     top_left: 0.0,
                     top_right: inner_r,
