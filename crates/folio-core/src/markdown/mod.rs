@@ -75,6 +75,7 @@ pub enum InlineKind {
     Emphasis,
     StrongEmphasis,
     Code,
+    Underline,
     Strikethrough,
     Link { url: String },
     Image { alt: String, path: String },
@@ -105,19 +106,20 @@ pub enum InlineObject {
 /// Compact bitflag style attributes for one projected display run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub struct RunStyle {
-    flags: u8,
+    flags: u16,
     pub heading_level: u8,
 }
 
 impl RunStyle {
-    const BOLD: u8 = 1 << 0;
-    const ITALIC: u8 = 1 << 1;
-    const CODE: u8 = 1 << 2;
-    const STRIKETHROUGH: u8 = 1 << 3;
-    const LINK: u8 = 1 << 4;
-    const CITATION: u8 = 1 << 5;
-    const FOOTNOTE_REF: u8 = 1 << 6;
-    const SYNTAX_MARKER: u8 = 1 << 7;
+    const BOLD: u16 = 1 << 0;
+    const ITALIC: u16 = 1 << 1;
+    const CODE: u16 = 1 << 2;
+    const STRIKETHROUGH: u16 = 1 << 3;
+    const LINK: u16 = 1 << 4;
+    const CITATION: u16 = 1 << 5;
+    const FOOTNOTE_REF: u16 = 1 << 6;
+    const SYNTAX_MARKER: u16 = 1 << 7;
+    const UNDERLINE: u16 = 1 << 8;
 
     pub const fn is_bold(&self) -> bool {
         (self.flags & Self::BOLD) != 0
@@ -133,6 +135,10 @@ impl RunStyle {
 
     pub const fn is_strikethrough(&self) -> bool {
         (self.flags & Self::STRIKETHROUGH) != 0
+    }
+
+    pub const fn is_underline(&self) -> bool {
+        (self.flags & Self::UNDERLINE) != 0
     }
 
     pub const fn is_link(&self) -> bool {
@@ -151,7 +157,7 @@ impl RunStyle {
         (self.flags & Self::SYNTAX_MARKER) != 0
     }
 
-    const fn with_flag(self, mask: u8, enabled: bool) -> Self {
+    const fn with_flag(self, mask: u16, enabled: bool) -> Self {
         let flags = if enabled {
             self.flags | mask
         } else {
@@ -177,6 +183,10 @@ impl RunStyle {
 
     pub const fn with_strikethrough(self, enabled: bool) -> Self {
         self.with_flag(Self::STRIKETHROUGH, enabled)
+    }
+
+    pub const fn with_underline(self, enabled: bool) -> Self {
+        self.with_flag(Self::UNDERLINE, enabled)
     }
 
     pub const fn with_link(self, enabled: bool) -> Self {
@@ -216,6 +226,10 @@ impl RunStyle {
 
     pub fn set_strikethrough(&mut self, enabled: bool) {
         *self = self.with_strikethrough(enabled);
+    }
+
+    pub fn set_underline(&mut self, enabled: bool) {
+        *self = self.with_underline(enabled);
     }
 
     pub fn set_link(&mut self, enabled: bool) {
@@ -1197,6 +1211,7 @@ impl<'a> ProjectionBuilder<'a> {
             | InlineKind::Emphasis
             | InlineKind::StrongEmphasis
             | InlineKind::Code
+            | InlineKind::Underline
             | InlineKind::Strikethrough
             | InlineKind::Link { .. } => {
                 let cur_d = self.display_text.len();
@@ -1265,6 +1280,7 @@ fn style_for_inline(kind: &InlineKind, base: RunStyle) -> RunStyle {
         InlineKind::Emphasis => base.with_italic(true),
         InlineKind::StrongEmphasis => base.with_bold(true).with_italic(true),
         InlineKind::Code => base.with_code(true),
+        InlineKind::Underline => base.with_underline(true),
         InlineKind::Strikethrough => base.with_strikethrough(true),
         InlineKind::Link { .. } => base.with_link(true),
         InlineKind::Citation { .. } => base.with_citation(true),

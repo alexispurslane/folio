@@ -316,6 +316,7 @@ pub struct PreparedDocumentFrame {
     pub block_rects: Vec<VisibleBlockRect>,
     pub image_rects: Vec<VisibleImageRect>,
     pub citation_rects: Vec<VisibleCitationRect>,
+    pub selection_viewport_rect: Option<Rect>,
     pub caret_viewport_rect: Rect,
     pub target_scroll_y: f64,
     pub glyph_count: usize,
@@ -419,6 +420,7 @@ struct FrameContext<'a, F> {
     sink: QuadSink,
     image_rects: Vec<VisibleImageRect>,
     citation_rects: Vec<VisibleCitationRect>,
+    selection_viewport_rect: Option<Rect>,
     caret_viewport_rect: Rect,
 }
 
@@ -429,6 +431,24 @@ pub(super) struct BlockDisplayHighlights {
 }
 
 impl<F> FrameContext<'_, F> {
+    pub(super) fn record_selection_rect(&mut self, rect: Rect) {
+        self.selection_viewport_rect = Some(match self.selection_viewport_rect {
+            Some(prev) => {
+                let min_x = prev.x.min(rect.x);
+                let min_y = prev.y.min(rect.y);
+                let max_x = (prev.x + prev.width).max(rect.x + rect.width);
+                let max_y = (prev.y + prev.height).max(rect.y + rect.height);
+                Rect {
+                    x: min_x,
+                    y: min_y,
+                    width: max_x - min_x,
+                    height: max_y - min_y,
+                }
+            }
+            None => rect,
+        });
+    }
+
     pub(super) fn has_panel_search_spans(&self, block_idx: usize) -> bool {
         self.params
             .search_highlights
@@ -585,6 +605,7 @@ where
         sink: QuadSink::with_capacity(2048),
         image_rects: Vec::new(),
         citation_rects: Vec::new(),
+        selection_viewport_rect: None,
         caret_viewport_rect: Rect {
             x: margin_x,
             y: top_pad,
@@ -621,6 +642,7 @@ where
         block_rects,
         image_rects: ctx.image_rects,
         citation_rects: ctx.citation_rects,
+        selection_viewport_rect: ctx.selection_viewport_rect,
         caret_viewport_rect: ctx.caret_viewport_rect,
         target_scroll_y: effective_scroll,
         glyph_count: ctx.sink.glyph_count,

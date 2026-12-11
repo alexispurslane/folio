@@ -73,6 +73,14 @@ pub fn parse_inlines(text: &str, start_offset: usize) -> Vec<InlineSpan> {
                     i += 2;
                 }
             }
+            b'<' => {
+                if let Some(span) = try_parse_underline_span(text, i) {
+                    i = span.raw_range.end;
+                    spans.push(span);
+                } else {
+                    i += 1;
+                }
+            }
             b'*' | b'_' => {
                 let (span, advance) = try_parse_emphasis_span(text, bytes, i);
                 if let Some(span) = span {
@@ -89,6 +97,32 @@ pub fn parse_inlines(text: &str, start_offset: usize) -> Vec<InlineSpan> {
     }
 
     spans
+}
+
+fn try_parse_underline_span(text: &str, i: usize) -> Option<InlineSpan> {
+    let open = text.get(i..i + 3)?;
+    if !open.eq_ignore_ascii_case("<u>") {
+        return None;
+    }
+    let content_start = i + 3;
+    let rest = &text[content_start..];
+    for j in 0..=rest.len().saturating_sub(4) {
+        if rest
+            .get(j..j + 4)
+            .is_some_and(|s| s.eq_ignore_ascii_case("</u>"))
+        {
+            if j == 0 {
+                return None;
+            }
+            let content_end = content_start + j;
+            return Some(InlineSpan {
+                raw_range: i..(content_end + 4),
+                content_range: content_start..content_end,
+                kind: InlineKind::Underline,
+            });
+        }
+    }
+    None
 }
 
 fn try_parse_code_span(bytes: &[u8], i: usize, tick_count: usize) -> Option<InlineSpan> {

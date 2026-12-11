@@ -48,6 +48,7 @@ impl FolioApp {
         self.block_drag = None;
         self.hovered_citation = None;
         self.autocomplete = None;
+        self.selection_toolbar.reset();
     }
 
     /// Single-owner overlay transition enforcing modal mutual exclusion: closes the File menu,
@@ -431,6 +432,10 @@ impl FolioApp {
             } => self.handle_block_selection_menu_requested(PaneId(pane_id), anchor_block),
             DocumentSignal::BlockSelectionCleared { .. } => {
                 self.block_menu = None;
+                Task::none()
+            }
+            DocumentSignal::SelectionChanged { .. } => {
+                self.sync_selection_toolbar_on_change();
                 Task::none()
             }
             DocumentSignal::ViewportChanged { .. } => {

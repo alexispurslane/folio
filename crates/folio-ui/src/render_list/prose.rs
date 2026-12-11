@@ -350,24 +350,24 @@ fn emit_live_prose_line<F>(
         );
     }
     if let Some(sr) = highlights.sel_disp {
-        emit_range_highlight(
+        if let Some(rect) = emit_range_highlight(
             line,
             sr,
             spec.origin,
             (ctx.palette.selection, ctx.scale),
             &mut ctx.sink,
-        );
+        ) {
+            ctx.record_selection_rect(rect);
+        }
     } else if highlights.sel_covers_whole_empty {
-        ctx.sink.push_rect(
-            Rect {
-                x: spec.origin.0,
-                y: spec.origin.1 + line.y_top,
-                width: 10.0,
-                height: line.line_height,
-            },
-            ctx.palette.selection,
-            ctx.scale,
-        );
+        let rect = Rect {
+            x: spec.origin.0,
+            y: spec.origin.1 + line.y_top,
+            width: 10.0,
+            height: line.line_height,
+        };
+        ctx.sink.push_rect(rect, ctx.palette.selection, ctx.scale);
+        ctx.record_selection_rect(rect);
     }
     if let Some(mr) = highlights.search_disp {
         emit_range_highlight(
@@ -602,6 +602,17 @@ fn emit_glyph_decorations(
             accent,
             scale,
         );
+    } else if g.style.is_underline() {
+        sink.push_rect(
+            Rect {
+                x: origin.0 + g.x,
+                y: origin.1 + baseline_y + 2.5,
+                width: g.advance,
+                height: 1.0,
+            },
+            fg,
+            scale,
+        );
     }
 }
 
@@ -786,7 +797,7 @@ pub(super) fn emit_range_highlight(
     origin: (f32, f32),
     color_scale: ([f32; 4], f32),
     sink: &mut QuadSink,
-) {
+) -> Option<Rect> {
     let (color, scale) = color_scale;
     let mut min_x = f32::INFINITY;
     let mut max_x = f32::NEG_INFINITY;
@@ -804,29 +815,27 @@ pub(super) fn emit_range_highlight(
         }
     }
     if min_x < max_x {
-        sink.push_rect(
-            Rect {
-                x: origin.0 + min_x,
-                y: origin.1 + line.y_top,
-                width: max_x - min_x,
-                height: line.line_height,
-            },
-            color,
-            scale,
-        );
+        let rect = Rect {
+            x: origin.0 + min_x,
+            y: origin.1 + line.y_top,
+            width: max_x - min_x,
+            height: line.line_height,
+        };
+        sink.push_rect(rect, color, scale);
+        Some(rect)
     } else if line.caret_spans.is_empty()
         && range.start <= line.display_byte_range.start
         && range.end > line.display_byte_range.start
     {
-        sink.push_rect(
-            Rect {
-                x: origin.0,
-                y: origin.1 + line.y_top,
-                width: 10.0,
-                height: line.line_height,
-            },
-            color,
-            scale,
-        );
+        let rect = Rect {
+            x: origin.0,
+            y: origin.1 + line.y_top,
+            width: 10.0,
+            height: line.line_height,
+        };
+        sink.push_rect(rect, color, scale);
+        Some(rect)
+    } else {
+        None
     }
 }

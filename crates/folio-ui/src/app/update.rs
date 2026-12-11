@@ -192,6 +192,8 @@ impl FolioApp {
             | Message::ContextRedo
             | Message::ContextInsertCitation => self.update_context_menu(message),
 
+            Message::SelectionFormat(action) => self.update_selection_format(action),
+
             other => self.update_editing_and_tools(other),
         }
     }
@@ -1055,6 +1057,7 @@ impl FolioApp {
             || self.kill_ring_picker.is_some()
             || self.chrome.settings_open()
             || self.autocomplete.is_some()
+            || self.selection_toolbar.link_editor_open
     }
 
     fn dismiss_top_overlay(&mut self) -> Task<Message> {
@@ -1080,6 +1083,9 @@ impl FolioApp {
             return self.focus_editor();
         } else if self.autocomplete.is_some() {
             self.autocomplete = None;
+        } else if self.selection_toolbar.link_editor_open {
+            self.selection_toolbar.reset();
+            return self.focus_editor();
         }
         Task::none()
     }

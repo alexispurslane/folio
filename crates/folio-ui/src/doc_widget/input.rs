@@ -100,6 +100,7 @@ struct KeyStrokeMutationSummary {
     isearch_q: Option<String>,
     trigger_update: Option<Option<CitationTrigger>>,
     caret_rect: Rect,
+    selection_changed: bool,
 }
 
 impl<Message> DocumentWidget<Message> {
@@ -365,7 +366,7 @@ impl<Message> DocumentWidget<Message> {
             shell.capture_event();
             return;
         }
-        let open_block_menu_anchor = self.finish_drag_selection(shell);
+        let (open_block_menu_anchor, drag_ended) = self.finish_drag_selection(shell);
         if let Some(anchor_block) = open_block_menu_anchor {
             shell.publish((self.on_signal)(
                 DocumentSignal::BlockSelectionMenuRequested {
@@ -373,26 +374,32 @@ impl<Message> DocumentWidget<Message> {
                     anchor_block,
                 },
             ));
+        } else if drag_ended {
+            shell.publish((self.on_signal)(DocumentSignal::SelectionChanged {
+                pane_id: self.pane_id,
+            }));
         }
     }
 
-    fn finish_drag_selection(&self, shell: &mut Shell<'_, Message>) -> Option<usize> {
+    fn finish_drag_selection(&self, shell: &mut Shell<'_, Message>) -> (Option<usize>, bool) {
         let Ok(mut tab) = self.tab.lock() else {
-            return None;
+            return (None, false);
         };
-        tab.drag_selection.take()?;
+        if tab.drag_selection.take().is_none() {
+            return (None, false);
+        }
         shell.request_redraw();
         if !tab.selected_blocks.is_empty() {
             let anchor = tab.selected_blocks.iter().next_back().copied();
             if let Some(a) = anchor {
                 tab.hovered_block = Some(a);
             }
-            return anchor;
+            return (anchor, true);
         }
         if tab.session.mark == Some(tab.session.cursor) {
             tab.session.clear_selection();
         }
-        None
+        (None, true)
     }
 
     fn handle_right_button_pressed(
@@ -779,6 +786,7 @@ impl<Message> DocumentWidget<Message> {
             let prev_words = doc.total_words();
             let prev_blocks = doc.non_empty_block_count();
             let prev_cursor = tab.session.cursor;
+            let prev_selection = tab.session.selection();
             let had_selection = tab.session.mark.is_some();
             let had_prefix = tab.keymap.pending_prefix();
             let outcome = tab.keymap.dispatch(stroke);
@@ -855,6 +863,7 @@ impl<Message> DocumentWidget<Message> {
                 isearch_q: tab.session.isearch.as_ref().map(|s| s.query.clone()),
                 trigger_update,
                 caret_rect: tab.last_caret_rect,
+                selection_changed: tab.session.selection() != prev_selection,
             })
         });
         drop(tab);
@@ -1031,6 +1040,11 @@ impl<Message> DocumentWidget<Message> {
         }
         if summary.cleared_block_sel {
             shell.publish((self.on_signal)(DocumentSignal::BlockSelectionCleared {
+                pane_id: self.pane_id,
+            }));
+        }
+        if summary.selection_changed {
+            shell.publish((self.on_signal)(DocumentSignal::SelectionChanged {
                 pane_id: self.pane_id,
             }));
         }

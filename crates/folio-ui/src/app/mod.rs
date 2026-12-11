@@ -10,6 +10,7 @@ mod overlays;
 mod palette_view;
 mod search_ops;
 mod search_view;
+mod selection_toolbar;
 mod settings_view;
 mod test_helpers;
 mod titlebar;
@@ -19,6 +20,9 @@ mod widgets;
 mod workspace_view;
 
 pub use search_ops::{SearchPanelMode, SearchPanelState};
+pub use selection_toolbar::{
+    SELECTION_LINK_INPUT_ID, SELECTION_TOOLBAR_ID, SelectionFormatAction,
+};
 pub use widgets::{ShortcutContext, ShortcutDispatch, map_global_shortcut};
 
 use crate::command_palette::{PaletteMessage, PaletteUsageEntry};
@@ -637,6 +641,7 @@ pub enum Message {
     BlockMenuConvert(PaneId, usize, BlockType),
     BlockMenuDuplicate(PaneId, usize),
     BlockMenuDelete(PaneId, usize),
+    SelectionFormat(SelectionFormatAction),
 
     // Floating right-click context menu
     ContextCut,
@@ -803,6 +808,7 @@ pub struct FolioApp {
     pub(super) kill_ring_picker: Option<KillRingPickerState>,
     pub(super) command_palette: Option<palette_view::CommandPaletteState>,
     pub(super) editing_citation: Option<CitationEditorState>,
+    pub(super) selection_toolbar: selection_toolbar::SelectionToolbarState,
 
     pub(super) bookmarks_query: String,
     pub(super) bookmarks_page: usize,
@@ -1182,6 +1188,7 @@ impl FolioApp {
             kill_ring_picker: None,
             command_palette: None,
             editing_citation: None,
+            selection_toolbar: selection_toolbar::SelectionToolbarState::default(),
             bookmarks_query: String::new(),
             bookmarks_page: 0,
             bookmarks_page_hits: Vec::new(),

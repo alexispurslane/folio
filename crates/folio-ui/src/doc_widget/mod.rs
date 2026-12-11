@@ -124,6 +124,9 @@ pub enum DocumentSignal {
         prefix: Option<KeyPrefix>,
         isearch_query: Option<String>,
     },
+    SelectionChanged {
+        pane_id: u64,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -149,6 +152,7 @@ pub struct LiveTabModel {
     pub last_pointer_window_pos: iced::Point,
     pub ime_preedit: Option<String>,
     pub last_caret_rect: Rect,
+    pub last_selection_rect: Option<Rect>,
     pub visible_blocks: Vec<VisibleBlockRect>,
     pub visible_images: Vec<VisibleImageRect>,
     pub visible_citations: Vec<VisibleCitationRect>,
@@ -187,6 +191,7 @@ impl LiveTabModel {
                 width: 2.0,
                 height: 28.0,
             },
+            last_selection_rect: None,
             visible_blocks: Vec::new(),
             visible_images: Vec::new(),
             visible_citations: Vec::new(),
@@ -203,6 +208,10 @@ impl LiveTabModel {
             current_modifiers: keyboard::Modifiers::empty(),
             preferred_visual_x: None,
         }
+    }
+
+    pub fn is_drag_selecting(&self) -> bool {
+        self.drag_selection.is_some()
     }
 
     /// Returns the half-open block index range currently visible in the viewport, or a window
@@ -703,6 +712,10 @@ where
         tab.canvas_origin_x = bounds.x;
         tab.canvas_origin_y = bounds.y;
         tab.last_caret_rect = prepared.caret_viewport_rect;
+        if tab.last_selection_rect != prepared.selection_viewport_rect {
+            tab.last_selection_rect = prepared.selection_viewport_rect;
+            tab.images_layout_epoch = tab.images_layout_epoch.wrapping_add(1);
+        }
         tab.visible_blocks = prepared.block_rects;
         tab.visible_citations = prepared.citation_rects;
         if tab.visible_images != prepared.image_rects {

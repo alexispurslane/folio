@@ -15,12 +15,14 @@
 mod block;
 mod block_text;
 mod edits;
+mod inline_format;
 mod markdown_blocks;
 mod serialization;
 mod text_utils;
 
 pub use block::{Block, BlockData, BlockType, CalloutKind, DocPos, HeightState};
 pub use block_text::{BLOCK_TEXT_ROPE_THRESHOLD, BlockText};
+pub use inline_format::{ActiveInlineFormats, InlineFormatKind};
 pub use markdown_blocks::{parse_markdown_to_blocks, parse_markdown_to_blocks_sequential};
 pub use serialization::{FOLIO_FILE_VERSION, FolioBlockRecord, FolioDocumentFile};
 pub use text_utils::{

@@ -532,6 +532,12 @@ impl FolioApp {
             );
         }
 
+        if let Some(tab_arc) = active_tab_arc
+            && let Some(sel_info) = self.active_selection_for_toolbar(pane_id, tab_arc)
+        {
+            out.push(self.view_selection_toolbar(&sel_info, vp_w, vp_h));
+        }
+
         if let Some(gripper) = self.view_pane_drag_gripper(pane_id, active_tab_arc) {
             out.push(gripper);
         }
