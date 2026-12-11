@@ -356,19 +356,22 @@ impl DocumentBuffer {
         let word_count = new_data.count_words();
         let est = new_data.estimate_height_px();
         let next_gen = alloc_block_generation();
-        let (block_id, old_data) = self
+        let (block_id, changed, old_data) = self
             .tree
             .update_at(block_idx, |b| {
                 let id = b.id;
+                let changed = b.data != new_data;
                 let prev = std::mem::replace(&mut b.data, new_data);
                 b.word_count = word_count;
                 b.height_state = HeightState::Estimated(est);
                 b.generation = next_gen;
-                (id, prev)
+                (id, changed, prev)
             })
             .expect("block index in bounds");
-        self.pending_content_changes
-            .push(BlockContentChange::BlockRemoved { block_id });
+        if changed {
+            self.pending_content_changes
+                .push(BlockContentChange::BlockRemoved { block_id });
+        }
         self.record_mutation(block_idx, 1, 1);
         old_data
     }
@@ -396,16 +399,7 @@ impl DocumentBuffer {
         let old_total = self.block_count();
         let end = (start + remove_count).min(old_total);
         let actual_old_len = end - start;
-        let mut removed_ids = Vec::with_capacity(actual_old_len);
-        for idx in start..end {
-            if let Some(removed_block) = self.tree.get(idx) {
-                removed_ids.push(removed_block.id);
-                self.pending_content_changes
-                    .push(BlockContentChange::BlockRemoved {
-                        block_id: removed_block.id,
-                    });
-            }
-        }
+        let removed_ids = self.record_splice_removals(start..end, inserted);
         if !removed_ids.is_empty()
             && !self.annotations.is_empty()
             && removed_ids.iter().any(|id| self.annotations.contains_key(id))
@@ -462,6 +456,37 @@ impl DocumentBuffer {
             (new_total as isize - old_total as isize + actual_old_len as isize).max(0) as usize;
         self.record_mutation(start, actual_old_len, actual_new_len);
         start..(start + actual_new_len.max(1)).min(new_total)
+    }
+
+    fn record_splice_removals(
+        &mut self,
+        range: Range<usize>,
+        inserted: &[RecordedBlock],
+    ) -> Vec<u64> {
+        let mut removed_ids = Vec::with_capacity(range.len());
+        let inserted_index: Option<std::collections::HashMap<u64, &BlockData>> =
+            (inserted.len() > 8).then(|| inserted.iter().map(|e| (e.id, &e.data)).collect());
+        for idx in range {
+            let Some(removed_block) = self.tree.get(idx) else {
+                continue;
+            };
+            removed_ids.push(removed_block.id);
+            let preserved_unchanged = match &inserted_index {
+                Some(map) => map
+                    .get(&removed_block.id)
+                    .is_some_and(|data| **data == removed_block.data),
+                None => inserted
+                    .iter()
+                    .any(|e| e.id == removed_block.id && e.data == removed_block.data),
+            };
+            if !preserved_unchanged {
+                self.pending_content_changes
+                    .push(BlockContentChange::BlockRemoved {
+                        block_id: removed_block.id,
+                    });
+            }
+        }
+        removed_ids
     }
 
     fn apply_inverse_edit_text_batch(&mut self, edits: &[TextEditUndo]) -> (BlockUndoOp, Range<usize>) {

@@ -445,3 +445,51 @@ fn search_handles_non_prose_blocks_duplicate_ignores_multiline_and_stale_matches
     doc.check_invariants();
     assert!(doc.block_count() >= 4);
 }
+
+#[test]
+fn non_contiguous_delete_and_convert_preserve_untouched_middle_block_ignores() {
+    use folio_core::{BlockData, BlockType};
+
+    let mut doc = DocumentBuffer::from_blocks(vec![
+        BlockData::text("Alpha one"),
+        BlockData::text("Keep target here"),
+        BlockData::text("Omega two"),
+    ]);
+    let _ = doc.take_pending_content_changes();
+    let q = SearchQuery {
+        pattern: "target".into(),
+        replacement: String::new(),
+        regex_mode: false,
+        exact_case: false,
+    };
+    let mut ignores = SearchIgnoreSet::default();
+    let found = find_document_matches(&doc, &q, &ignores).expect("valid query");
+    assert_eq!(found.len(), 1);
+    ignores.ignore(
+        q.key(),
+        found[0].block_id,
+        found[0].raw_range.clone(),
+        found[0].matched_text.clone(),
+    );
+    assert_eq!(ignores.count_for(&q.key()), 1);
+
+    // Non-contiguous convert of blocks 0 and 2 leaves block 1 untouched; its ignore must survive.
+    doc.convert_blocks_type(&[0, 2], BlockType::Quote, DocPos::ZERO);
+    let conv_changes = doc.take_pending_content_changes();
+    ignores.apply_content_changes(&conv_changes);
+    assert_eq!(
+        ignores.count_for(&q.key()),
+        1,
+        "converting non-contiguous blocks [0, 2] must not drop ignores on untouched block 1"
+    );
+
+    // Non-contiguous delete of blocks 0 and 2 leaves block 1 untouched; its ignore must survive.
+    doc.delete_blocks(&[0, 2], DocPos::ZERO);
+    let del_changes = doc.take_pending_content_changes();
+    ignores.apply_content_changes(&del_changes);
+    assert_eq!(
+        ignores.count_for(&q.key()),
+        1,
+        "deleting non-contiguous blocks [0, 2] must not drop ignores on untouched block 1"
+    );
+}

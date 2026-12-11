@@ -226,3 +226,91 @@ swarm_profile_test!(
     SwarmProfile::ChromeAndRelaunch,
     24
 );
+
+#[test]
+fn regression_press_enter_at_start_and_palette_turn_into_keep_search_ignore_oracle_in_sync() {
+    use actions::{BlockOffsetPos, SimDropZone};
+    use folio_cite::BibliographyPlacement;
+    use folio_ui::{PaletteCommandId, PaletteHotkey};
+
+    let done = AtomicUsize::new(0);
+    let acts = AtomicUsize::new(0);
+    let cov = ActionCoverage::default();
+    let start = Instant::now();
+
+    // 1. Exact shrunk trace from pbt_l1_balanced: PressEnter at offset 0 of a non-empty block
+    //    inserts a blank block above without removing the target block or its ignored match.
+    let enter_start_trace = vec![
+        UiAction::ApplySearchPreset(0),
+        UiAction::IgnoreFocusedSearchMatch,
+        UiAction::PressEnter {
+            block_slot: 4,
+            pos_kind: BlockOffsetPos::Start,
+        },
+        UiAction::DeleteBlock(0),
+        UiAction::TriggerEnterBlockShortcut {
+            block_slot: 1,
+            trigger_idx: 1,
+        },
+        UiAction::PressEnter {
+            block_slot: 3,
+            pos_kind: BlockOffsetPos::Start,
+        },
+        UiAction::ApplySpellSuggestion {
+            issue_slot: 0,
+            suggestion_slot: 0,
+        },
+        UiAction::SelectTab {
+            pane_slot: 0,
+            tab_slot: 0,
+        },
+        UiAction::PressEnter {
+            block_slot: 7,
+            pos_kind: BlockOffsetPos::Start,
+        },
+        UiAction::TypeInBlock {
+            block_slot: 0,
+            pos_kind: BlockOffsetPos::Start,
+            snippet_idx: 0,
+        },
+        UiAction::DragTab {
+            from_pane_slot: 0,
+            from_tab_slot: 0,
+            to_pane_slot: 0,
+            zone: SimDropZone::Right,
+        },
+        UiAction::ContextRedo,
+        UiAction::PaletteHotkey(PaletteHotkey::CtrlShiftP),
+        UiAction::SearchPreviewOverrideChanged(2),
+        UiAction::AppendBlockComment {
+            block_slot: 2,
+            flag_idx: 0,
+            author_idx: 1,
+            text_idx: 0,
+        },
+        UiAction::SetDefaultPlacement(BibliographyPlacement::Bibliography),
+    ];
+    run_swarm_trace(
+        SwarmProfile::Balanced,
+        1,
+        &enter_start_trace,
+        (&done, &acts, &cov, start, 2),
+    );
+
+    // 2. Converting or deleting a block with an ignored search match via the Command Palette
+    //    must prune that block's ignored matches identically in app and reference model.
+    let palette_turn_into_trace = vec![
+        UiAction::ApplySearchPreset(0),
+        UiAction::IgnoreFocusedSearchMatch,
+        UiAction::PaletteRunCommand {
+            cmd: PaletteCommandId::TurnIntoCalloutNote,
+            via_search_submit: true,
+        },
+    ];
+    run_swarm_trace(
+        SwarmProfile::Balanced,
+        0,
+        &palette_turn_into_trace,
+        (&done, &acts, &cov, start, 2),
+    );
+}

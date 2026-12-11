@@ -482,10 +482,15 @@ fn execute_editing_action(app: &mut FolioApp, model: &mut ReferenceUiModel, acti
             let offset = pos_kind.byte_offset(&block.text);
             let old_uid = block.uid;
             let allows_nl = block.allows_internal_newlines();
+            let before_blocks = model.active_doc().blocks.clone();
             app.press_enter_at(b_idx, offset);
             let _ = model.active_doc_mut().press_enter(b_idx, offset);
-            if !allows_nl {
-                model.search.remove_ignores_for_uid(doc_id, old_uid);
+            if allows_nl {
+                model
+                    .search
+                    .adjust_ignores_for_block_edit(doc_id, old_uid, offset..offset, 1);
+            } else {
+                sync_model_ignores_after_structural_change(model, doc_id, &before_blocks);
             }
             model.sync_search_after_context_change(model.search.focused_idx);
         }
@@ -509,6 +514,7 @@ fn execute_editing_action(app: &mut FolioApp, model: &mut ReferenceUiModel, acti
             } else {
                 0
             };
+            let before_blocks = model.active_doc().blocks.clone();
             app.press_backspace_at(b_idx, offset);
             if model
                 .active_doc_mut()
@@ -523,13 +529,7 @@ fn execute_editing_action(app: &mut FolioApp, model: &mut ReferenceUiModel, acti
                         0,
                     );
                 } else {
-                    model.search.remove_ignores_for_uid(doc_id, old_uid);
-                    if b_idx > 0
-                        && let Some(prev) = model.active_doc().blocks.get(b_idx - 1)
-                    {
-                        let prev_uid = prev.uid;
-                        model.search.remove_ignores_for_uid(doc_id, prev_uid);
-                    }
+                    sync_model_ignores_after_structural_change(model, doc_id, &before_blocks);
                 }
                 model.sync_search_after_context_change(model.search.focused_idx);
             }
@@ -567,6 +567,32 @@ fn execute_editing_action(app: &mut FolioApp, model: &mut ReferenceUiModel, acti
     }
 }
 
+/// Drops model search ignores for every block in `before` that was removed or whose
+/// `(kind, text)` changed structurally, mirroring `DocumentBuffer`'s `BlockRemoved` contract.
+pub fn sync_model_ignores_after_structural_change(
+    model: &mut ReferenceUiModel,
+    doc_id: usize,
+    before: &[crate::model::ModelBlock],
+) {
+    let after = &model.active_doc().blocks;
+    let after_by_uid: std::collections::HashMap<u64, (BlockType, &str)> = after
+        .iter()
+        .map(|b| (b.uid, (b.kind, b.text.as_str())))
+        .collect();
+    let pruned: Vec<u64> = before
+        .iter()
+        .filter_map(|b| {
+            let unchanged = after_by_uid
+                .get(&b.uid)
+                .is_some_and(|&(k, t)| k == b.kind && t == b.text.as_str());
+            (!unchanged).then_some(b.uid)
+        })
+        .collect();
+    for uid in pruned {
+        model.search.remove_ignores_for_uid(doc_id, uid);
+    }
+}
+
 pub fn sync_model_ignores_after_block_snapshot_transition(
     model: &mut ReferenceUiModel,
     doc_id: usize,
@@ -574,28 +600,17 @@ pub fn sync_model_ignores_after_block_snapshot_transition(
 ) {
     let after = &model.active_doc().blocks;
     if before.len() != after.len() {
-        let before_by_uid: std::collections::HashMap<u64, (BlockType, &str)> = before
-            .iter()
-            .map(|b| (b.uid, (b.kind, b.text.as_str())))
-            .collect();
-        let changed_uids: Vec<u64> = after
-            .iter()
-            .filter_map(|b| {
-                before_by_uid
-                    .get(&b.uid)
-                    .filter(|&&(k, t)| k != b.kind || t != b.text.as_str())
-                    .map(|_| b.uid)
-            })
-            .collect();
-        for uid in changed_uids {
-            model.search.remove_ignores_for_uid(doc_id, uid);
-        }
+        sync_model_ignores_after_structural_change(model, doc_id, before);
         return;
     }
+    let after_uids: std::collections::HashSet<u64> = after.iter().map(|b| b.uid).collect();
     let mut edits = Vec::new();
     let mut structural = Vec::new();
     for (a, b) in before.iter().zip(after.iter()) {
         if a.uid != b.uid {
+            if !after_uids.contains(&a.uid) {
+                structural.push(a.uid);
+            }
             continue;
         }
         if a.kind != b.kind {
@@ -669,11 +684,11 @@ fn execute_block_structure_action(
             let pane_id = app.workspace.focused_pane;
             let b_count = model.active_doc().blocks.len().max(1);
             let b_idx = block_slot % b_count;
-            let uid = model.active_doc().blocks[b_idx].uid;
+            let before_blocks = model.active_doc().blocks.clone();
             let _ = app.update(Message::BlockMenuConvert(pane_id, b_idx, *target));
             model.record_block_type_usage(*target);
             model.active_doc_mut().convert_block(b_idx, *target);
-            model.search.remove_ignores_for_uid(doc_id, uid);
+            sync_model_ignores_after_structural_change(model, doc_id, &before_blocks);
             model.sync_search_after_context_change(model.search.focused_idx);
         }
         UiAction::ConvertSelectedBlocks {
@@ -692,13 +707,12 @@ fn execute_block_structure_action(
             if indices.is_empty() {
                 indices.push(0);
             }
+            let before_blocks = model.active_doc().blocks.clone();
             app.select_blocks_in_active_pane(&indices);
             let _ = app.update(Message::BlockMenuConvert(pane_id, indices[0], *target));
             model.record_block_type_usage(*target);
-            let touched = model.active_doc_mut().convert_blocks(&indices, *target);
-            for uid in touched {
-                model.search.remove_ignores_for_uid(doc_id, uid);
-            }
+            let _ = model.active_doc_mut().convert_blocks(&indices, *target);
+            sync_model_ignores_after_structural_change(model, doc_id, &before_blocks);
             model.sync_search_after_context_change(model.search.focused_idx);
         }
         UiAction::DuplicateBlock(slot) => {

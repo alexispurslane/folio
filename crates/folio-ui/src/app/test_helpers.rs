@@ -336,15 +336,22 @@ impl FolioApp {
     /// Deterministically waits for active spellcheck, search, citation, and queued writeback
     /// passes to finish and pumps `ConvergenceTick`.
     pub fn flush_background_workers_sync(&mut self) {
-        for _ in 0..6 {
-            for _ in 0..100_000 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while std::time::Instant::now() < deadline {
+            let mut spins = 0u32;
+            while std::time::Instant::now() < deadline {
                 let busy = self.services.spell_worker.has_pending_work()
                     || self.services.search_worker.has_pending_work()
                     || self.services.citation_worker.has_pending_work();
                 if !busy {
                     break;
                 }
-                thread::yield_now();
+                if spins < 64 {
+                    spins += 1;
+                    thread::yield_now();
+                } else {
+                    thread::sleep(std::time::Duration::from_millis(1));
+                }
             }
             let _ = self.update(Message::ConvergenceTick);
             if !self.services.spell_worker.has_pending_work()
@@ -352,9 +359,16 @@ impl FolioApp {
                 && !self.services.citation_worker.has_pending_work()
                 && !self.services.index_hub.has_pending_writebacks()
             {
-                break;
+                return;
             }
         }
+        panic!(
+            "flush_background_workers_sync timed out (spell={}, search={}, cite={}, writebacks={})",
+            self.services.spell_worker.has_pending_work(),
+            self.services.search_worker.has_pending_work(),
+            self.services.citation_worker.has_pending_work(),
+            self.services.index_hub.has_pending_writebacks(),
+        );
     }
 
     /// Deterministically drains all queued SQLite `store_writer` writes without sleeping.

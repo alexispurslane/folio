@@ -546,7 +546,10 @@ fn apply_edit_or_block_to_model(
 }
 
 fn convert_and_sync(model: &mut ReferenceUiModel, b_idx: usize, target: BlockType) {
+    let doc_id = model.active_doc_id();
+    let before_blocks = model.active_doc().blocks.clone();
     model.record_block_type_usage(target);
     model.active_doc_mut().convert_block(b_idx, target);
+    crate::executor::sync_model_ignores_after_structural_change(model, doc_id, &before_blocks);
     model.sync_search_after_context_change(model.search.focused_idx);
 }
