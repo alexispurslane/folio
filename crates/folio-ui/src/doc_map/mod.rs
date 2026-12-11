@@ -69,6 +69,8 @@ pub struct DocumentMapBlock {
     /// Ordered match indices occurring inside this block (including matches in headings,
     /// code, math, or tables that do not render as prose word pills).
     pub block_matches: Vec<usize>,
+    /// True when a secondary highlight channel (e.g. spellcheck) marks this block.
+    pub has_secondary_match: bool,
 }
 
 /// Feature-agnostic document map snapshot covering every block in a `DocumentBuffer`.
@@ -85,6 +87,7 @@ pub struct DocumentMapPill {
     pub width: f32,
     pub height: f32,
     pub match_idx: Option<usize>,
+    pub secondary_hit: bool,
 }
 
 /// Visual kind and geometry for one laid-out item inside `DocumentMapLayout`.
@@ -100,6 +103,7 @@ pub enum DocumentMapItemVisual {
         collapsed_match_count: usize,
         collapsed_first_match: Option<usize>,
         collapsed_match_range: Range<usize>,
+        collapsed_secondary_hit: bool,
     },
     Paragraph,
     Quote {
@@ -166,6 +170,7 @@ pub struct DocumentMapItem {
     pub pill_end: usize,
     pub first_match: Option<usize>,
     pub has_match_indices: Vec<usize>,
+    pub has_secondary_match: bool,
     pub visual: DocumentMapItemVisual,
 }
 
@@ -194,10 +199,19 @@ pub struct DocumentMapDropTarget {
     pub line_y: f32,
 }
 
-pub(crate) fn tokenize_words_for_block(
+fn anchor_overlaps_range(anchor: &MatchAnchor, range: &Range<usize>) -> bool {
+    if anchor.raw_range.is_empty() {
+        anchor.raw_range.start >= range.start && anchor.raw_range.start <= range.end
+    } else {
+        anchor.raw_range.start < range.end && anchor.raw_range.end > range.start
+    }
+}
+
+pub(crate) fn tokenize_words_for_block_with_secondary(
     text: &str,
     block_matches: &[MatchAnchor],
     base_match_idx: usize,
+    secondary_matches: &[MatchAnchor],
 ) -> Vec<MatchMinimapWord> {
     let mut matched = vec![false; block_matches.len()];
     let mut words = Vec::new();
@@ -206,22 +220,21 @@ pub(crate) fn tokenize_words_for_block(
     let mut push_word = |range: Range<usize>| {
         let mut hit = None;
         for (rel_idx, anchor) in block_matches.iter().enumerate() {
-            let overlaps = if anchor.raw_range.is_empty() {
-                anchor.raw_range.start >= range.start && anchor.raw_range.start <= range.end
-            } else {
-                anchor.raw_range.start < range.end && anchor.raw_range.end > range.start
-            };
-            if overlaps {
+            if anchor_overlaps_range(anchor, &range) {
                 matched[rel_idx] = true;
                 if hit.is_none() {
                     hit = Some(base_match_idx + rel_idx);
                 }
             }
         }
+        let secondary_hit = secondary_matches
+            .iter()
+            .any(|anchor| anchor_overlaps_range(anchor, &range));
         let char_len = text[range].chars().count().clamp(1, 255) as u8;
         words.push(MatchMinimapWord {
             len: char_len,
             match_idx: hit,
+            secondary_hit,
         });
     };
 
@@ -242,10 +255,19 @@ pub(crate) fn tokenize_words_for_block(
             words.push(MatchMinimapWord {
                 len: 3,
                 match_idx: Some(base_match_idx + rel_idx),
+                secondary_hit: false,
             });
         }
     }
     words
+}
+
+pub(crate) fn tokenize_words_for_block(
+    text: &str,
+    block_matches: &[MatchAnchor],
+    base_match_idx: usize,
+) -> Vec<MatchMinimapWord> {
+    tokenize_words_for_block_with_secondary(text, block_matches, base_match_idx, &[])
 }
 
 pub(super) fn classify_block_kind(
@@ -303,26 +325,36 @@ pub(super) fn classify_block_kind(
     }
 }
 
-/// Builds a `DocumentMapData` snapshot from a `DocumentBuffer`, sorted `MatchAnchor`s,
-/// and optional cached image aspect ratios (`width * 100 / height`, keyed by image path).
-pub fn build_document_map(
+fn next_block_anchors<'a>(
+    anchors: &'a [MatchAnchor],
+    cursor: &mut usize,
+    block_idx: usize,
+) -> (usize, &'a [MatchAnchor]) {
+    let start = *cursor;
+    while *cursor < anchors.len() && anchors[*cursor].block_idx == block_idx {
+        *cursor += 1;
+    }
+    (start, &anchors[start..*cursor])
+}
+
+/// Builds a `DocumentMapData` snapshot carrying both primary (`matches`) and secondary
+/// (`secondary_matches`, e.g. spellcheck word rectangles in the main Outline) highlight anchors.
+pub fn build_document_map_with_secondary(
     doc: &DocumentBuffer,
     matches: &[MatchAnchor],
+    secondary_matches: &[MatchAnchor],
     image_aspects: &HashMap<String, u16>,
 ) -> DocumentMapData {
     let mut blocks = Vec::with_capacity(doc.block_count());
     let mut match_cursor = 0usize;
+    let mut sec_cursor = 0usize;
 
     for (block_idx, block) in doc.iter_blocks(0..doc.block_count()).enumerate() {
-        while match_cursor < matches.len() && matches[match_cursor].block_idx < block_idx {
-            match_cursor += 1;
-        }
-        let block_match_start = match_cursor;
-        while match_cursor < matches.len() && matches[match_cursor].block_idx == block_idx {
-            match_cursor += 1;
-        }
-        let block_matches_slice = &matches[block_match_start..match_cursor];
+        let (block_match_start, block_matches_slice) =
+            next_block_anchors(matches, &mut match_cursor, block_idx);
+        let (_, sec_slice) = next_block_anchors(secondary_matches, &mut sec_cursor, block_idx);
         let block_matches: Vec<usize> = (block_match_start..match_cursor).collect();
+        let has_secondary_match = !sec_slice.is_empty();
         let kind = classify_block_kind(&block.data, image_aspects);
         let words = match kind {
             DocumentMapBlockKind::Paragraph
@@ -332,7 +364,12 @@ pub fn build_document_map(
             | DocumentMapBlockKind::NumberedItem
             | DocumentMapBlockKind::BibliographyEntry => {
                 let text = block.data.editable_text();
-                tokenize_words_for_block(&text, block_matches_slice, block_match_start)
+                tokenize_words_for_block_with_secondary(
+                    &text,
+                    block_matches_slice,
+                    block_match_start,
+                    sec_slice,
+                )
             }
             _ => Vec::new(),
         };
@@ -342,10 +379,21 @@ pub fn build_document_map(
             kind,
             words,
             block_matches,
+            has_secondary_match,
         });
     }
 
     DocumentMapData { blocks }
+}
+
+/// Builds a `DocumentMapData` snapshot from a `DocumentBuffer`, sorted `MatchAnchor`s,
+/// and optional cached image aspect ratios (`width * 100 / height`, keyed by image path).
+pub fn build_document_map(
+    doc: &DocumentBuffer,
+    matches: &[MatchAnchor],
+    image_aspects: &HashMap<String, u16>,
+) -> DocumentMapData {
+    build_document_map_with_secondary(doc, matches, &[], image_aspects)
 }
 
 fn section_end_index(blocks: &[DocumentMapBlock], heading_idx: usize, level: u8) -> usize {
@@ -373,15 +421,27 @@ pub(super) fn section_child_x(current_section_level: u8) -> f32 {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub(super) struct CollapsedMatchSummary {
+    pub count: usize,
+    pub first: Option<usize>,
+    pub range: Range<usize>,
+    pub has_secondary: bool,
+}
+
 fn summarize_collapsed_matches(
     blocks: &[DocumentMapBlock],
     start: usize,
     end: usize,
-) -> (usize, Option<usize>, Range<usize>) {
+) -> CollapsedMatchSummary {
     let mut count = 0usize;
     let mut first = None;
     let mut last_end = 0usize;
+    let mut has_secondary = false;
     for b in &blocks[start..end] {
+        if b.has_secondary_match {
+            has_secondary = true;
+        }
         if let Some(&m_first) = b.block_matches.first() {
             if first.is_none() {
                 first = Some(m_first);
@@ -393,7 +453,12 @@ fn summarize_collapsed_matches(
         }
     }
     let range = first.map_or(0..0, |s| s..last_end.max(s));
-    (count, first, range)
+    CollapsedMatchSummary {
+        count,
+        first,
+        range,
+        has_secondary,
+    }
 }
 
 struct PillWrapSpec {
@@ -433,6 +498,7 @@ fn layout_word_pills(
             width: pw,
             height: PILL_H,
             match_idx: w.match_idx,
+            secondary_hit: w.secondary_hit,
         });
         x += pw + PILL_WORD_GAP;
     }
@@ -447,8 +513,9 @@ pub(super) struct HeadingItemSpec<'a> {
     pub title: &'a str,
     pub end_idx: usize,
     pub is_collapsed: bool,
-    pub collapsed_matches: (usize, Option<usize>, Range<usize>),
+    pub collapsed_matches: CollapsedMatchSummary,
     pub block_matches: Vec<usize>,
+    pub has_secondary_match: bool,
     pub has_prev_item: bool,
     pub y: f32,
     pub pill_pos: usize,
@@ -458,10 +525,10 @@ pub(super) fn build_heading_item(spec: HeadingItemSpec<'_>) -> (DocumentMapItem,
     let y = spec.y + heading_top_margin(spec.level, spec.has_prev_item);
     let has_children = spec.end_idx > spec.block_idx + 1;
     let is_collapsed = has_children && spec.is_collapsed;
-    let (collapsed_match_count, collapsed_first_match, collapsed_match_range) = if is_collapsed {
+    let collapsed_summary = if is_collapsed {
         spec.collapsed_matches
     } else {
-        (0, None, 0..0)
+        CollapsedMatchSummary::default()
     };
 
     let chevron_x = PAD_X + heading_indent_px(spec.level);
@@ -489,6 +556,7 @@ pub(super) fn build_heading_item(spec: HeadingItemSpec<'_>) -> (DocumentMapItem,
         pill_end: spec.pill_pos,
         first_match: spec.block_matches.first().copied(),
         has_match_indices: spec.block_matches,
+        has_secondary_match: spec.has_secondary_match,
         visual: DocumentMapItemVisual::Heading {
             level: spec.level,
             title: spec.title.to_owned(),
@@ -496,9 +564,10 @@ pub(super) fn build_heading_item(spec: HeadingItemSpec<'_>) -> (DocumentMapItem,
             collapsed: is_collapsed,
             chevron_x,
             text_x,
-            collapsed_match_count,
-            collapsed_first_match,
-            collapsed_match_range,
+            collapsed_match_count: collapsed_summary.count,
+            collapsed_first_match: collapsed_summary.first,
+            collapsed_match_range: collapsed_summary.range,
+            collapsed_secondary_hit: collapsed_summary.has_secondary,
         },
     };
     (item, y_bot + HEADING_GAP)
@@ -510,6 +579,7 @@ pub(super) struct BodyItemSpec<'a> {
     pub kind: &'a DocumentMapBlockKind,
     pub words: &'a [MatchMinimapWord],
     pub block_matches: Vec<usize>,
+    pub has_secondary_match: bool,
     pub block_x: f32,
     pub max_x: f32,
     pub y_top: f32,
@@ -633,6 +703,7 @@ pub(super) fn build_body_item(
         pill_end: pills.len(),
         first_match: spec.block_matches.first().copied(),
         has_match_indices: spec.block_matches,
+        has_secondary_match: spec.has_secondary_match,
         visual,
     };
     Some((item, y_bot + BLOCK_GAP))
@@ -726,7 +797,7 @@ impl<'a> LayoutCursor<'a> {
         let collapsed_matches = if is_collapsed {
             summarize_collapsed_matches(self.blocks, idx + 1, end_idx)
         } else {
-            (0, None, 0..0)
+            CollapsedMatchSummary::default()
         };
         let (item, next_y) = build_heading_item(HeadingItemSpec {
             block_idx: blk.block_idx,
@@ -737,6 +808,7 @@ impl<'a> LayoutCursor<'a> {
             is_collapsed,
             collapsed_matches,
             block_matches: blk.block_matches.clone(),
+            has_secondary_match: blk.has_secondary_match,
             has_prev_item: !self.items.is_empty(),
             y: self.y,
             pill_pos: self.pills.len(),
@@ -754,6 +826,7 @@ impl<'a> LayoutCursor<'a> {
                 kind: &blk.kind,
                 words: &blk.words,
                 block_matches: blk.block_matches.clone(),
+                has_secondary_match: blk.has_secondary_match,
                 block_x,
                 max_x: self.max_x,
                 y_top: self.y,

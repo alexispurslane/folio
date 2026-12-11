@@ -560,20 +560,22 @@ impl FolioApp {
             .padding([12, 14])
             .into();
         }
+        let show_spell = self.spellcheck_enabled && !self.services.spell_dict.is_empty();
         let map_widget: Element<'_, Message> = UnifiedDocumentMap::new(
             UnifiedDocumentMapView {
                 backing: DocumentMapBacking::Virtual(Arc::clone(&self.doc_map_source)),
                 collapsed_headings: self.active_collapsed_headings(),
                 camera: self.active_doc_map_camera(),
-                show_highlights: false,
-                focused_match_idx: None,
+                show_highlights: true,
+                focused_match_idx: self.search.focused_idx,
                 colors: MatchReviewColors {
-                    highlight: p.accent,
-                    focus_bg: p.selection,
+                    highlight: p.search_minimap_pill,
+                    focus_bg: p.search_match,
                 },
+                secondary_highlight: show_spell.then_some(p.spell_error),
                 palette: p,
             },
-            self.doc_map_handlers(Message::JumpToBlock),
+            self.doc_map_handlers(Message::FocusSearchMatchAt),
         )
         .into();
 
@@ -732,6 +734,7 @@ impl FolioApp {
                     highlight: p.spell_error,
                     focus_bg: p.spell_focus_bg,
                 },
+                secondary_highlight: None,
                 palette: p,
             },
             map_handlers: self.doc_map_handlers(Message::FocusSpellingIssueAt),

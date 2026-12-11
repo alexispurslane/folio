@@ -10,10 +10,10 @@
 //!   are materialized per frame, with a bounded 256-block word-pill LRU.
 
 use super::{
-    BLOCK_GAP, BodyItemSpec, DocumentMapBlockKind, DocumentMapData, DocumentMapItem,
-    DocumentMapLayout, DocumentMapPill, HEADING_GAP, HeadingItemSpec, PAD_X, PAD_Y, RIGHT_PAD_X,
-    build_body_item, build_heading_item, classify_block_kind, heading_top_margin, section_child_x,
-    tokenize_words_for_block,
+    BLOCK_GAP, BodyItemSpec, CollapsedMatchSummary, DocumentMapBlockKind, DocumentMapData,
+    DocumentMapItem, DocumentMapLayout, DocumentMapPill, HEADING_GAP, HeadingItemSpec, PAD_X,
+    PAD_Y, RIGHT_PAD_X, build_body_item, build_heading_item, classify_block_kind,
+    heading_top_margin, section_child_x, tokenize_words_for_block_with_secondary,
 };
 use crate::match_review::{MatchAnchor, MatchMinimapWord};
 use crate::search_worker::BlockMatchRun;
@@ -155,10 +155,39 @@ impl DocumentMapMatches {
         (first..first + run.count as usize).collect()
     }
 
-    fn collapsed_summary(&self, range: Range<usize>) -> (usize, Option<usize>, Range<usize>) {
+    pub fn has_block_match(&self, block_idx: usize) -> bool {
+        BlockMatchRun::find(&self.runs, block_idx).is_some()
+    }
+
+    pub fn has_range_match(&self, range: Range<usize>) -> bool {
+        BlockMatchRun::range_summary(&self.runs, range).0 > 0
+    }
+
+    fn anchors_for_block(&self, block_idx: usize) -> (Vec<MatchAnchor>, usize) {
+        let Some(run) = BlockMatchRun::find(&self.runs, block_idx) else {
+            return (Vec::new(), 0);
+        };
+        let first = run.first_match as usize;
+        let end = (first + run.count as usize).min(self.spans.len());
+        let list: Vec<MatchAnchor> = self.spans[first..end]
+            .iter()
+            .map(|sp| MatchAnchor {
+                block_idx,
+                raw_range: sp.raw_range(),
+            })
+            .collect();
+        (list, first)
+    }
+
+    fn collapsed_summary(&self, range: Range<usize>, has_secondary: bool) -> CollapsedMatchSummary {
         let (count, first) = BlockMatchRun::range_summary(&self.runs, range);
         let match_range = first.map_or(0..0, |s| s..(s + count));
-        (count, first, match_range)
+        CollapsedMatchSummary {
+            count,
+            first,
+            range: match_range,
+            has_secondary,
+        }
     }
 }
 
@@ -167,6 +196,7 @@ impl DocumentMapMatches {
 pub struct DocumentMapSource {
     pub snapshot: DocumentSnapshot,
     pub matches: Arc<DocumentMapMatches>,
+    pub secondary_matches: Arc<DocumentMapMatches>,
     pub image_aspects: Arc<HashMap<String, u16>>,
     pub doc_id: u64,
     pub doc_version: u64,
@@ -179,6 +209,7 @@ impl std::fmt::Debug for DocumentMapSource {
             .field("doc_version", &self.doc_version)
             .field("block_count", &self.snapshot.block_count())
             .field("match_count", &self.matches.spans.len())
+            .field("secondary_match_count", &self.secondary_matches.spans.len())
             .finish()
     }
 }
@@ -195,6 +226,7 @@ impl DocumentMapSource {
         Self {
             snapshot: buf.snapshot(),
             matches: Arc::new(DocumentMapMatches::default()),
+            secondary_matches: Arc::new(DocumentMapMatches::default()),
             image_aspects: Arc::new(HashMap::new()),
             doc_id: 0,
             doc_version: 0,
@@ -219,10 +251,11 @@ pub enum DocumentMapBacking {
     Materialized(Arc<DocumentMapData>),
 }
 
-type PillLruKey = (u64, u64);
+type PillLruKey = (u64, u64, u64);
 type PillLruEntry = (u64, Arc<[MatchMinimapWord]>);
 
-/// Bounded 256-block LRU cache of tokenized word pills keyed by `(block_generation, match_rev)`.
+/// Bounded 256-block LRU cache of tokenized word pills keyed by
+/// `(block_generation, primary_match_rev, secondary_match_rev)`.
 #[derive(Default)]
 pub struct WordPillLru {
     clock: u64,
@@ -242,39 +275,42 @@ impl WordPillLru {
         self.entries.is_empty()
     }
 
-    /// Returns cached word pills for `(block.generation, matches.revision)` or tokenizes `block`
-    /// lazily on miss, evicting oldest entries once `MAX_PILL_LRU_ENTRIES` is reached.
+    /// Returns cached word pills for `(block.generation, matches.revision, 0)` or tokenizes lazily.
     pub fn get_or_tokenize(
         &mut self,
         block: &Block,
         block_idx: usize,
         matches: &DocumentMapMatches,
     ) -> Arc<[MatchMinimapWord]> {
+        let empty = DocumentMapMatches::default();
+        self.get_or_tokenize_dual(block, block_idx, matches, &empty)
+    }
+
+    /// Returns cached dual-channel word pills for
+    /// `(block.generation, matches.revision, secondary_matches.revision)` or tokenizes lazily.
+    pub fn get_or_tokenize_dual(
+        &mut self,
+        block: &Block,
+        block_idx: usize,
+        matches: &DocumentMapMatches,
+        secondary_matches: &DocumentMapMatches,
+    ) -> Arc<[MatchMinimapWord]> {
         self.clock = self.clock.saturating_add(1);
-        let key = (block.generation, matches.revision);
+        let key = (block.generation, matches.revision, secondary_matches.revision);
         if let Some((last_used, words)) = self.entries.get_mut(&key) {
             *last_used = self.clock;
             return Arc::clone(words);
         }
 
-        let (anchors, base_idx) = match BlockMatchRun::find(&matches.runs, block_idx) {
-            Some(run) => {
-                let first = run.first_match as usize;
-                let end = (first + run.count as usize).min(matches.spans.len());
-                let list: Vec<MatchAnchor> = matches.spans[first..end]
-                    .iter()
-                    .map(|sp| MatchAnchor {
-                        block_idx,
-                        raw_range: sp.raw_range(),
-                    })
-                    .collect();
-                (list, first)
-            }
-            None => (Vec::new(), 0),
-        };
+        let (anchors, base_idx) = matches.anchors_for_block(block_idx);
+        let (sec_anchors, _) = secondary_matches.anchors_for_block(block_idx);
         let text = block.data.editable_text();
-        let words: Arc<[MatchMinimapWord]> =
-            Arc::from(tokenize_words_for_block(&text, &anchors, base_idx));
+        let words: Arc<[MatchMinimapWord]> = Arc::from(tokenize_words_for_block_with_secondary(
+            &text,
+            &anchors,
+            base_idx,
+            &sec_anchors,
+        ));
 
         if self.entries.len() >= MAX_PILL_LRU_ENTRIES {
             self.evict_oldest_quarter();
@@ -284,7 +320,7 @@ impl WordPillLru {
     }
 
     fn evict_oldest_quarter(&mut self) {
-        let mut ages: Vec<((u64, u64), u64)> =
+        let mut ages: Vec<(PillLruKey, u64)> =
             self.entries.iter().map(|(&k, &(ts, _))| (k, ts)).collect();
         ages.sort_unstable_by_key(|&(_, ts)| ts);
         let drop_count = (ages.len() / 4).max(1);
@@ -456,16 +492,17 @@ fn build_row_at_zero(ctx: &mut RowBuildCtx<'_>, block_idx: usize) -> LaidRow {
     let block = ctx.source.snapshot.block(block_idx);
     let kind = classify_block_kind(&block.data, &ctx.source.image_aspects);
     let block_matches = ctx.source.matches.block_match_indices(block_idx);
+    let has_secondary_match = ctx.source.secondary_matches.has_block_match(block_idx);
 
     if let DocumentMapBlockKind::Heading { level, ref title } = kind {
         let end_idx = ctx.source.snapshot.section_end_index(block_idx, level);
         let is_collapsed = end_idx > block_idx + 1 && ctx.collapsed_headings.contains(&block.id);
         let collapsed_matches = if is_collapsed {
-            ctx.source
-                .matches
-                .collapsed_summary((block_idx + 1)..end_idx)
+            let sub_range = (block_idx + 1)..end_idx;
+            let has_sec = ctx.source.secondary_matches.has_range_match(sub_range.clone());
+            ctx.source.matches.collapsed_summary(sub_range, has_sec)
         } else {
-            (0, None, 0..0)
+            CollapsedMatchSummary::default()
         };
         let (item, _) = build_heading_item(HeadingItemSpec {
             block_idx,
@@ -476,6 +513,7 @@ fn build_row_at_zero(ctx: &mut RowBuildCtx<'_>, block_idx: usize) -> LaidRow {
             is_collapsed,
             collapsed_matches,
             block_matches,
+            has_secondary_match,
             has_prev_item: false,
             y: 0.0,
             pill_pos: 0,
@@ -495,10 +533,11 @@ fn build_row_at_zero(ctx: &mut RowBuildCtx<'_>, block_idx: usize) -> LaidRow {
         | DocumentMapBlockKind::Callout { .. }
         | DocumentMapBlockKind::BulletItem
         | DocumentMapBlockKind::NumberedItem
-        | DocumentMapBlockKind::BibliographyEntry => Some(ctx.pill_lru.get_or_tokenize(
+        | DocumentMapBlockKind::BibliographyEntry => Some(ctx.pill_lru.get_or_tokenize_dual(
             block,
             block_idx,
             &ctx.source.matches,
+            &ctx.source.secondary_matches,
         )),
         _ => None,
     };
@@ -517,6 +556,7 @@ fn build_row_at_zero(ctx: &mut RowBuildCtx<'_>, block_idx: usize) -> LaidRow {
             kind: &kind,
             words,
             block_matches,
+            has_secondary_match,
             block_x,
             max_x: ctx.max_x,
             y_top: 0.0,

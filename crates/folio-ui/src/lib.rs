@@ -28,7 +28,8 @@ pub use doc_map::{
     DocumentMapFrame, DocumentMapHit, DocumentMapItem, DocumentMapItemVisual, DocumentMapLayout,
     DocumentMapMatches, DocumentMapPill, DocumentMapSource, DocumentMapViewport,
     UnifiedDocumentMap, UnifiedDocumentMapHandlers, UnifiedDocumentMapView, VIEWPORT_HANDLE_HIT_W,
-    VIRTUAL_WINDOW_BLOCK_THRESHOLD, WordPillLru, build_document_map, compute_document_map_layout,
+    VIRTUAL_WINDOW_BLOCK_THRESHOLD, WordPillLru, build_document_map,
+    build_document_map_with_secondary, compute_document_map_layout,
     compute_viewport_camera_frame, focused_document_map_y, hit_test_document_map,
     viewport_handle_drag_to_fraction, viewport_handle_hit_rect,
 };

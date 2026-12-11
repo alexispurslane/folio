@@ -89,6 +89,7 @@ impl FolioApp {
                     highlight: p.search_minimap_pill,
                     focus_bg: p.search_match,
                 },
+                secondary_highlight: None,
                 palette: p,
             },
             map_handlers: self.doc_map_handlers(Message::FocusSearchMatchAt),

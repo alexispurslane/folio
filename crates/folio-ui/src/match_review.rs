@@ -31,8 +31,11 @@ pub struct MatchAnchor {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MatchMinimapWord {
     pub len: u8,
-    /// Global index into the feature's match list when this word belongs to a highlighted match.
+    /// Global index into the feature's primary match list when this word belongs to a highlighted match.
     pub match_idx: Option<usize>,
+    /// True when this word also belongs to a secondary highlight channel (such as spellcheck
+    /// errors layered inside the main Outline map alongside active search highlights).
+    pub secondary_hit: bool,
 }
 
 /// One document block represented in the zoomed-out match minimap.
@@ -118,6 +121,7 @@ pub fn build_match_minimap_from_spell(
                     MatchMinimapWord {
                         len: w.len,
                         match_idx,
+                        secondary_hit: false,
                     }
                 })
                 .collect();
@@ -302,12 +306,14 @@ fn convert_minimap_to_doc_map(data: &MatchMinimapData) -> DocumentMapData {
         .iter()
         .map(|mb| {
             let block_matches: Vec<usize> = mb.words.iter().filter_map(|w| w.match_idx).collect();
+            let has_secondary_match = mb.words.iter().any(|w| w.secondary_hit);
             DocumentMapBlock {
                 block_idx: mb.block_idx,
                 block_id: mb.block_idx as u64,
                 kind: DocumentMapBlockKind::Paragraph,
                 words: mb.words.clone(),
                 block_matches,
+                has_secondary_match,
             }
         })
         .collect();
@@ -333,6 +339,7 @@ impl<Message> DocumentMatchMinimap<Message> {
                 show_highlights: true,
                 focused_match_idx: view.focused_match_idx,
                 colors: view.colors,
+                secondary_highlight: None,
                 palette: view.palette,
             },
             UnifiedDocumentMapHandlers {

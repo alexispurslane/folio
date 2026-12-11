@@ -353,7 +353,12 @@ impl FolioApp {
         }
 
         self.sync_search_highlights();
-        if self.chrome.outline_open && self.chrome.left_drawer_tab == LeftDrawer::Search {
+        if self.chrome.outline_open
+            && matches!(
+                self.chrome.left_drawer_tab,
+                LeftDrawer::Search | LeftDrawer::Outline
+            )
+        {
             self.refresh_active_doc_map();
         }
     }

@@ -484,6 +484,7 @@ fn virtualized_document_map_handles_fifty_thousand_blocks_with_bounded_lru_and_l
             Arc::new(runs),
             1,
         )),
+        secondary_matches: Arc::new(DocumentMapMatches::default()),
         image_aspects: Arc::new(HashMap::new()),
         doc_id: 1,
         doc_version: doc.version(),
@@ -612,6 +613,7 @@ fn collapsed_headings_skip_subtrees_in_both_upward_and_downward_camera_walks() {
             Arc::new(runs),
             1,
         )),
+        secondary_matches: Arc::new(DocumentMapMatches::default()),
         image_aspects: Arc::new(HashMap::new()),
         doc_id: 2,
         doc_version: doc.version(),
@@ -724,6 +726,7 @@ fn large_manuscript_scrolling_down_never_wraps_viewport_bracket_backward_or_desy
     let source = DocumentMapSource {
         snapshot: doc.snapshot(),
         matches: Arc::new(DocumentMapMatches::default()),
+        secondary_matches: Arc::new(DocumentMapMatches::default()),
         image_aspects: Arc::new(HashMap::new()),
         doc_id: 42,
         doc_version: doc.version(),
@@ -870,6 +873,7 @@ fn short_document_pins_block_zero_while_highlight_glides_across_rows() {
     let source = DocumentMapSource {
         snapshot: doc.snapshot(),
         matches: Arc::new(DocumentMapMatches::default()),
+        secondary_matches: Arc::new(DocumentMapMatches::default()),
         image_aspects: Arc::new(HashMap::new()),
         doc_id: 7,
         doc_version: doc.version(),
@@ -922,6 +926,7 @@ fn empty_document_and_viewport_handle_geometry_handle_boundaries_cleanly() {
     let empty_src = DocumentMapSource {
         snapshot: empty_doc.snapshot(),
         matches: Arc::new(DocumentMapMatches::default()),
+        secondary_matches: Arc::new(DocumentMapMatches::default()),
         image_aspects: Arc::new(HashMap::new()),
         doc_id: 99,
         doc_version: 0,
@@ -1016,6 +1021,7 @@ fn collapsed_index_handles_nested_leaf_middle_and_final_sections_with_exact_inte
     let source = DocumentMapSource {
         snapshot: doc.snapshot(),
         matches: Arc::new(DocumentMapMatches::default()),
+        secondary_matches: Arc::new(DocumentMapMatches::default()),
         image_aspects: Arc::new(HashMap::new()),
         doc_id: 11,
         doc_version: doc.version(),
@@ -1101,6 +1107,7 @@ fn viewport_camera_locks_exact_sub_block_interpolation_margins_overscan_and_anch
     let source = DocumentMapSource {
         snapshot: doc.snapshot(),
         matches: Arc::new(DocumentMapMatches::default()),
+        secondary_matches: Arc::new(DocumentMapMatches::default()),
         image_aspects: Arc::new(HashMap::new()),
         doc_id: 12,
         doc_version: doc.version(),
@@ -1216,6 +1223,7 @@ fn viewport_camera_pins_top_and_bottom_edges_without_premature_pull() {
     let source = DocumentMapSource {
         snapshot: doc.snapshot(),
         matches: Arc::new(DocumentMapMatches::default()),
+        secondary_matches: Arc::new(DocumentMapMatches::default()),
         image_aspects: Arc::new(HashMap::new()),
         doc_id: 16,
         doc_version: doc.version(),
@@ -1309,6 +1317,7 @@ fn viewport_camera_clamps_tall_brackets_respects_rail_gutter_and_caps_window_ite
     let gutter_src = DocumentMapSource {
         snapshot: gutter_doc.snapshot(),
         matches: Arc::new(DocumentMapMatches::default()),
+        secondary_matches: Arc::new(DocumentMapMatches::default()),
         image_aspects: Arc::new(HashMap::new()),
         doc_id: 13,
         doc_version: 0,
@@ -1349,6 +1358,7 @@ fn viewport_camera_clamps_tall_brackets_respects_rail_gutter_and_caps_window_ite
     let many_src = DocumentMapSource {
         snapshot: many_doc.snapshot(),
         matches: Arc::new(DocumentMapMatches::default()),
+        secondary_matches: Arc::new(DocumentMapMatches::default()),
         image_aspects: Arc::new(HashMap::new()),
         doc_id: 14,
         doc_version: many_doc.version(),
@@ -1420,6 +1430,7 @@ fn viewport_camera_clamps_tall_brackets_respects_rail_gutter_and_caps_window_ite
     let short_src = DocumentMapSource {
         snapshot: short_doc.snapshot(),
         matches: Arc::new(DocumentMapMatches::default()),
+        secondary_matches: Arc::new(DocumentMapMatches::default()),
         image_aspects: Arc::new(HashMap::new()),
         doc_id: 15,
         doc_version: short_doc.version(),
@@ -1613,4 +1624,295 @@ fn left_sidebar_tabs_render_scrollbarless_map_and_support_scrub_rail_and_map_whe
             .any(|m| matches!(m, Message::ScrubActivePaneFromMap(_))),
         "old right-hand rail edge must no longer emit ScrubActivePaneFromMap, got {right_msgs:?}"
     );
+}
+
+#[test]
+fn main_outline_shows_search_highlights_and_spellcheck_word_rects_together() {
+    use folio_core::{BlockData, DocumentBuffer};
+    use folio_spell::{PersonalDictionary, SpellDictionary};
+    use folio_typo::FontLibrary;
+    use folio_ui::app::{FolioBootConfig, Message};
+    use folio_ui::{
+        DocumentMapCamera, DocumentMapViewport, FolioApp, LeftDrawer, MatchAnchor, WordPillLru,
+        build_document_map_with_secondary, compute_document_map_layout,
+        compute_viewport_camera_frame,
+    };
+    use std::sync::Arc;
+    use tempfile::TempDir;
+
+    // 1. Pure dual-channel outline layout marks primary (search) AND secondary (spellcheck) pills.
+    let doc = DocumentBuffer::from_blocks(vec![
+        BlockData::heading(1, "Opening Chapter"),
+        BlockData::text("Alpha quixoticx target beta"),
+    ]);
+    let search_anchors = vec![MatchAnchor {
+        block_idx: 1,
+        raw_range: 16..22, // "target"
+    }];
+    let spell_anchors = vec![MatchAnchor {
+        block_idx: 1,
+        raw_range: 6..15, // "quixoticx"
+    }];
+    let map = build_document_map_with_secondary(
+        &doc,
+        &search_anchors,
+        &spell_anchors,
+        &Default::default(),
+    );
+    let laid = compute_document_map_layout(&map, &Default::default(), 240.0);
+    assert_eq!(laid.pills.len(), 4);
+    assert_eq!(laid.pills[0].match_idx, None);
+    assert!(!laid.pills[0].secondary_hit);
+    assert_eq!(laid.pills[1].match_idx, None);
+    assert!(laid.pills[1].secondary_hit, "misspelled word must carry secondary_hit");
+    assert_eq!(laid.pills[2].match_idx, Some(0), "search match word must carry match_idx");
+    assert!(!laid.pills[2].secondary_hit);
+    assert_eq!(laid.pills[3].match_idx, None);
+    assert!(!laid.pills[3].secondary_hit);
+
+    // Collapsed heading reports BOTH collapsed search hits and collapsed secondary spell hits.
+    let collapsed = std::collections::BTreeSet::from([doc.block(0).id]);
+    let laid_collapsed = compute_document_map_layout(&map, &collapsed, 240.0);
+    assert!(matches!(
+        laid_collapsed.items[0].visual,
+        folio_ui::DocumentMapItemVisual::Heading {
+            collapsed: true,
+            collapsed_match_count: 1,
+            collapsed_secondary_hit: true,
+            ..
+        }
+    ));
+
+    // 2. Live FolioApp in LeftDrawer::Outline exposes BOTH search highlights AND spellcheck rects.
+    let dir = TempDir::new().expect("tempdir");
+    let path = dir.path().join("outline_hits.md");
+    std::fs::write(&path, "# Chapter One\n\nThe lantern zzzbogusword glowed brightly.").unwrap();
+    let dict = Arc::new(SpellDictionary::from_entries(
+        ["chapter", "one", "the", "lantern", "glowed", "brightly"]
+            .into_iter()
+            .map(|w| (w, 100)),
+    ));
+    let (mut app, _) = FolioApp::boot_with_config(FolioBootConfig {
+        fonts: FontLibrary::load_default(),
+        spell_dict: dict,
+        personal_dict: PersonalDictionary::default(),
+        cli_paths: vec![path],
+        settings_path: Some(dir.path().join("settings.json")),
+        citations_db_path: None,
+        enable_firefox_watcher: false,
+        load_sync_creds: false,
+    });
+    let _ = app.update(Message::ToggleOutline);
+    let _ = app.update(Message::OpenSearchPanel { replace: false });
+    let _ = app.update(Message::SearchQueryChanged("lantern".into()));
+    app.flush_background_workers_sync();
+    // Switch back to the main Outline tab while keeping the search query active!
+    let _ = app.update(Message::SelectLeftDrawer(LeftDrawer::Outline));
+    app.flush_background_workers_sync();
+
+    let source = app.active_doc_map_source();
+    assert_eq!(
+        source.matches.spans.len(),
+        1,
+        "main Outline must carry active search match spans"
+    );
+    assert_eq!(
+        source.secondary_matches.spans.len(),
+        1,
+        "main Outline must carry active spellcheck issue spans"
+    );
+
+    let mut lru = WordPillLru::new();
+    let frame = compute_viewport_camera_frame(
+        &source,
+        &Default::default(),
+        DocumentMapViewport {
+            width: 248.0,
+            height: 500.0,
+            camera: DocumentMapCamera::default(),
+        },
+        &mut lru,
+    );
+    assert!(frame.layout.pills.iter().any(|p| p.match_idx.is_some()));
+    assert!(frame.layout.pills.iter().any(|p| p.secondary_hit));
+
+    // Disabling spellcheck clears secondary_matches in the main Outline immediately.
+    let _ = app.update(Message::ToggleSpellcheck);
+    assert!(app.active_doc_map_source().secondary_matches.spans.is_empty());
+}
+
+#[test]
+fn dual_channel_doc_map_boundary_anchors_and_uncovered_match_indices() {
+    use folio_core::{BlockData, DocumentBuffer};
+    use folio_ui::{
+        MatchAnchor, build_document_map_with_secondary, compute_document_map_layout,
+    };
+    use std::collections::{BTreeSet, HashMap};
+
+    // 1. Boundary & empty-range anchor overlap, multi-match index arithmetic (`base + rel`),
+    //    and uncovered whitespace-only match synthetic pills.
+    // Block 0: "aa bb" (2 matches -> indices 0, 1)
+    // Block 1: "alpha beta gamma" (0..5="alpha", 5..6=" ", 6..10="beta", 10..11=" ", 11..16="gamma")
+    //   - match 2 (rel 0): empty anchor at 6..6 (start of "beta" -> hits "beta" only, NOT "alpha" or "gamma")
+    //   - match 3 (rel 1): range 11..16 ("gamma" -> match_idx must be 2 + 1 = 3, NOT 2-1=1 or 2*1=2)
+    //   - match 4 (rel 2): uncovered whitespace range 5..6 (touches end of "alpha" and start of "beta"
+    //     without overlapping either! Must NOT hit "alpha" or "beta" and MUST emit synthetic pill index 4!)
+    //   - match 5 (rel 3): second uncovered empty anchor in space gap? No, range 10..11 (second space -> index 5!)
+    let doc = DocumentBuffer::from_blocks(vec![
+        BlockData::text("aa bb"),
+        BlockData::text("alpha beta gamma"),
+    ]);
+    let primary = vec![
+        MatchAnchor {
+            block_idx: 0,
+            raw_range: 0..2,
+        },
+        MatchAnchor {
+            block_idx: 0,
+            raw_range: 3..5,
+        },
+        MatchAnchor {
+            block_idx: 1,
+            raw_range: 6..6, // empty anchor at exact start of "beta"
+        },
+        MatchAnchor {
+            block_idx: 1,
+            raw_range: 11..16, // "gamma" -> global index 3 (base=2, rel=1)
+        },
+        MatchAnchor {
+            block_idx: 1,
+            raw_range: 5..6, // exact space gap between "alpha"(0..5) and "beta"(6..10) -> uncovered -> idx 4
+        },
+        MatchAnchor {
+            block_idx: 1,
+            raw_range: 10..11, // exact space gap between "beta"(6..10) and "gamma"(11..16) -> uncovered -> idx 5
+        },
+    ];
+    // Secondary anchors: empty anchor at 5..5 (end of "alpha", must NOT bleed into "beta" or "gamma"),
+    // and empty anchor strictly outside at 20..20 (hits nothing).
+    let secondary = vec![
+        MatchAnchor {
+            block_idx: 1,
+            raw_range: 5..5,
+        },
+        MatchAnchor {
+            block_idx: 1,
+            raw_range: 20..20,
+        },
+    ];
+    let map = build_document_map_with_secondary(&doc, &primary, &secondary, &HashMap::new());
+    let laid = compute_document_map_layout(&map, &BTreeSet::new(), 240.0);
+    let b1 = &laid.items[1];
+    let b1_pills = &laid.pills[b1.pill_start..b1.pill_end];
+    assert_eq!(b1_pills.len(), 5, "3 words + 2 uncovered whitespace matches");
+    // "alpha" (0..5): no primary hit (5..6 does not overlap 0..5), yes secondary hit (5..5 <= 5).
+    assert_eq!(b1_pills[0].match_idx, None);
+    assert!(b1_pills[0].secondary_hit);
+    // "beta" (6..10): primary hit 2 (empty 6..6 >= 6 && <= 10), no secondary hit (5..5 < 6).
+    assert_eq!(b1_pills[1].match_idx, Some(2));
+    assert!(!b1_pills[1].secondary_hit);
+    // "gamma" (11..16): primary hit 3 (2 + 1), no secondary hit (20..20 > 16).
+    assert_eq!(b1_pills[2].match_idx, Some(3));
+    assert!(!b1_pills[2].secondary_hit);
+    // Uncovered matches at exact global indices 4 and 5 (kills base + rel -> base - rel / base * rel).
+    assert_eq!(b1_pills[3].match_idx, Some(4));
+    assert!(!b1_pills[3].secondary_hit);
+    assert_eq!(b1_pills[4].match_idx, Some(5));
+    assert!(!b1_pills[4].secondary_hit);
+}
+
+#[test]
+fn virtualized_doc_map_tracks_secondary_block_range_collapsed_hits_and_lru_retention() {
+    use folio_core::{BlockData, DocumentBuffer};
+    use folio_spell::DocSpellIssue;
+    use folio_ui::{
+        DocumentMapCamera, DocumentMapItemVisual, DocumentMapMatches, DocumentMapSource,
+        DocumentMapViewport, WordPillLru, compute_viewport_camera_frame,
+    };
+    use std::collections::{BTreeSet, HashMap};
+    use std::sync::Arc;
+
+    let vdoc = DocumentBuffer::from_blocks(vec![
+        BlockData::heading(1, "Clean Section"),
+        BlockData::text("clean paragraph one"),
+        BlockData::heading(1, "Misspelled Section"),
+        BlockData::text("first badwrd"),
+        BlockData::text("second badwrd"),
+        BlockData::text("clean trailing paragraph"),
+    ]);
+    let spell_issues = vec![
+        DocSpellIssue {
+            block: 3,
+            raw_range: 6..12,
+            word: "badwrd".into(),
+        },
+        DocSpellIssue {
+            block: 4,
+            raw_range: 7..13,
+            word: "badwrd".into(),
+        },
+    ];
+    let sec_matches = DocumentMapMatches::from_spell_issues(&spell_issues, 1);
+    assert!(!sec_matches.has_block_match(1));
+    assert!(sec_matches.has_block_match(3));
+    assert!(!sec_matches.has_range_match(1..2));
+    assert!(sec_matches.has_range_match(3..4)); // count == 1
+    assert!(sec_matches.has_range_match(3..5)); // count == 2
+
+    let vsource = DocumentMapSource {
+        snapshot: vdoc.snapshot(),
+        matches: Arc::new(DocumentMapMatches::default()),
+        secondary_matches: Arc::new(sec_matches),
+        image_aspects: Arc::new(HashMap::new()),
+        doc_id: 77,
+        doc_version: vdoc.version(),
+    };
+
+    // Uncollapsed: check per-block `has_secondary_match` AND LRU retains all 4 prose blocks without evicting early.
+    let mut lru = WordPillLru::new();
+    let open_frame = compute_viewport_camera_frame(
+        &vsource,
+        &BTreeSet::new(),
+        DocumentMapViewport {
+            width: 248.0,
+            height: 500.0,
+            camera: DocumentMapCamera::default(),
+        },
+        &mut lru,
+    );
+    assert_eq!(lru.len(), 4, "WordPillLru must retain all 4 prose blocks below cap");
+    assert!(!open_frame.layout.items[1].has_secondary_match);
+    assert!(open_frame.layout.items[3].has_secondary_match);
+    assert!(open_frame.layout.items[4].has_secondary_match);
+    assert!(!open_frame.layout.items[5].has_secondary_match);
+
+    // Collapsed both headings: Heading 0 reports `collapsed_secondary_hit: false`,
+    // Heading 2 reports `collapsed_secondary_hit: true`.
+    let collapsed = BTreeSet::from([vdoc.block(0).id, vdoc.block(2).id]);
+    let col_frame = compute_viewport_camera_frame(
+        &vsource,
+        &collapsed,
+        DocumentMapViewport {
+            width: 248.0,
+            height: 500.0,
+            camera: DocumentMapCamera::default(),
+        },
+        &mut lru,
+    );
+    assert!(matches!(
+        col_frame.layout.items[0].visual,
+        DocumentMapItemVisual::Heading {
+            collapsed: true,
+            collapsed_secondary_hit: false,
+            ..
+        }
+    ));
+    assert!(matches!(
+        col_frame.layout.items[1].visual,
+        DocumentMapItemVisual::Heading {
+            collapsed: true,
+            collapsed_secondary_hit: true,
+            ..
+        }
+    ));
 }

@@ -179,6 +179,9 @@ pub struct UnifiedDocumentMapView {
     pub show_highlights: bool,
     pub focused_match_idx: Option<usize>,
     pub colors: MatchReviewColors,
+    /// Optional color for secondary word highlights layered beneath primary matches
+    /// (for example, red spellcheck word rects shown in the main Outline alongside amber search hits).
+    pub secondary_highlight: Option<[f32; 4]>,
     pub palette: ThemePalette,
 }
 
@@ -216,6 +219,12 @@ impl<Message> UnifiedDocumentMap<Message> {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ItemHighlight {
+    pub(super) color: Option<Color>,
+    pub(super) is_focus: bool,
+}
+
 pub(super) struct DrawPalette {
     pub(super) palette: ThemePalette,
     pub(super) ink: Color,
@@ -227,6 +236,7 @@ pub(super) struct DrawPalette {
     pub(super) chrome_bg: Color,
     pub(super) accent: Color,
     pub(super) highlight: Color,
+    pub(super) secondary_highlight: Option<Color>,
     pub(super) focus_bg: Color,
     pub(super) show_highlights: bool,
     pub(super) focused_match_idx: Option<usize>,
@@ -422,9 +432,12 @@ fn draw_pill<Renderer: iced::advanced::graphics::core::Renderer>(
         width: pill.width,
         height: pill.height,
     };
-    let is_hit = dp.show_highlights && pill.match_idx.is_some();
+    let is_primary = dp.show_highlights && pill.match_idx.is_some();
+    let sec_col = (dp.show_highlights && pill.secondary_hit)
+        .then_some(dp.secondary_highlight)
+        .flatten();
     let is_focused =
-        is_hit && dp.focused_match_idx.is_some() && pill.match_idx == dp.focused_match_idx;
+        is_primary && dp.focused_match_idx.is_some() && pill.match_idx == dp.focused_match_idx;
 
     if is_focused {
         renderer.fill_quad(
@@ -447,8 +460,14 @@ fn draw_pill<Renderer: iced::advanced::graphics::core::Renderer>(
         );
     }
 
-    let fill = if is_hit { dp.highlight } else { dp.pill_normal };
-    let draw_rect = if is_hit {
+    let (fill, emphasized) = if is_primary {
+        (dp.highlight, true)
+    } else if let Some(col) = sec_col {
+        (col, true)
+    } else {
+        (dp.pill_normal, false)
+    };
+    let draw_rect = if emphasized {
         Rectangle {
             y: rect.y - 0.5,
             height: rect.height + 1.0,
@@ -458,17 +477,86 @@ fn draw_pill<Renderer: iced::advanced::graphics::core::Renderer>(
         rect
     };
     fill_simple_quad(renderer, draw_rect, fill, draw_rect.height * 0.5);
+    // When a misspelled word also matches an active search query, paint a crisp secondary
+    // underline directly beneath the primary amber pill so both channels stay legible.
+    if is_primary && let Some(col) = sec_col {
+        fill_simple_quad(
+            renderer,
+            Rectangle::new(
+                Point::new(draw_rect.x, draw_rect.y + draw_rect.height + 0.5),
+                Size::new(draw_rect.width, 1.5),
+            ),
+            col,
+            0.75,
+        );
+    }
 }
 
-fn item_highlight_state(item: &DocumentMapItem, dp: &DrawPalette) -> (bool, bool) {
+fn item_highlight_state(item: &DocumentMapItem, dp: &DrawPalette) -> ItemHighlight {
     if !dp.show_highlights {
-        return (false, false);
+        return ItemHighlight {
+            color: None,
+            is_focus: false,
+        };
     }
-    let direct_hit = item.first_match.is_some();
-    let direct_focus = dp
-        .focused_match_idx
-        .is_some_and(|f| item.has_match_indices.contains(&f));
-    (direct_hit, direct_focus)
+    if item.first_match.is_some() {
+        let direct_focus = dp
+            .focused_match_idx
+            .is_some_and(|f| item.has_match_indices.contains(&f));
+        return ItemHighlight {
+            color: Some(dp.highlight),
+            is_focus: direct_focus,
+        };
+    }
+    if item.has_secondary_match && let Some(sec) = dp.secondary_highlight {
+        return ItemHighlight {
+            color: Some(sec),
+            is_focus: false,
+        };
+    }
+    ItemHighlight {
+        color: None,
+        is_focus: false,
+    }
+}
+
+fn draw_collapsed_heading_dots<Renderer: iced::advanced::graphics::core::Renderer>(
+    renderer: &mut Renderer,
+    right_mid: Point,
+    primary: Option<bool>,
+    secondary: Option<Color>,
+    dp: &DrawPalette,
+) {
+    let mut right_edge = right_mid.x;
+    let dot_y = right_mid.y - 3.5;
+    if let Some(sec_col) = secondary {
+        let dot_x = right_edge - 7.0;
+        fill_simple_quad(
+            renderer,
+            Rectangle::new(Point::new(dot_x, dot_y), Size::new(7.0, 7.0)),
+            sec_col,
+            3.5,
+        );
+        right_edge -= 10.0;
+    }
+    if let Some(is_focus) = primary {
+        let dot_x = right_edge - 7.0;
+        if is_focus {
+            fill_bordered_quad(
+                renderer,
+                Rectangle::new(Point::new(dot_x - 2.0, dot_y - 2.0), Size::new(11.0, 11.0)),
+                dp.focus_bg,
+                dp.accent,
+                5.5,
+            );
+        }
+        fill_simple_quad(
+            renderer,
+            Rectangle::new(Point::new(dot_x, dot_y), Size::new(7.0, 7.0)),
+            dp.highlight,
+            3.5,
+        );
+    }
 }
 
 fn draw_heading_item<Renderer>(
@@ -488,6 +576,7 @@ fn draw_heading_item<Renderer>(
         text_x,
         collapsed_match_count,
         ref collapsed_match_range,
+        collapsed_secondary_hit,
         ..
     } = item.visual
     else {
@@ -496,14 +585,17 @@ fn draw_heading_item<Renderer>(
 
     let row_y = bounds.y + item.y_top;
     let row_h = item.y_bot - item.y_top;
-    let (direct_hit, direct_focus) = item_highlight_state(item, dp);
+    let hit = item_highlight_state(item, dp);
     let collapsed_has_hit = dp.show_highlights && collapsed && collapsed_match_count > 0;
     let collapsed_focus = collapsed_has_hit
         && dp
             .focused_match_idx
             .is_some_and(|f| collapsed_match_range.contains(&f));
+    let collapsed_sec = (dp.show_highlights && collapsed && collapsed_secondary_hit)
+        .then_some(dp.secondary_highlight)
+        .flatten();
 
-    if direct_hit {
+    if let Some(hi_col) = hit.color {
         let hi_rect = Rectangle::new(
             Point::new(bounds.x + text_x - 3.0, row_y + 1.0),
             Size::new(
@@ -511,15 +603,15 @@ fn draw_heading_item<Renderer>(
                 row_h - 2.0,
             ),
         );
-        let bg = if direct_focus {
+        let bg = if hit.is_focus {
             dp.focus_bg
         } else {
-            Color::from_rgba(dp.highlight.r, dp.highlight.g, dp.highlight.b, 0.16)
+            Color::from_rgba(hi_col.r, hi_col.g, hi_col.b, 0.16)
         };
-        let border = if direct_focus {
+        let border = if hit.is_focus {
             dp.accent
         } else {
-            Color::from_rgba(dp.highlight.r, dp.highlight.g, dp.highlight.b, 0.55)
+            Color::from_rgba(hi_col.r, hi_col.g, hi_col.b, 0.55)
         };
         fill_bordered_quad(renderer, hi_rect, bg, border, 4.0);
     }
@@ -534,7 +626,12 @@ fn draw_heading_item<Renderer>(
         );
     }
 
-    let dot_reserve = if collapsed_has_hit { 14.0 } else { 0.0 };
+    let dot_count = usize::from(collapsed_has_hit) + usize::from(collapsed_sec.is_some());
+    let dot_reserve = if dot_count > 0 {
+        (dot_count as f32) * 10.0 + 4.0
+    } else {
+        0.0
+    };
     let text_w = (bounds.width - text_x - RIGHT_PAD_X - dot_reserve).max(24.0);
     let (size_px, weight, color) = match level {
         1 => (11.5, iced::font::Weight::Semibold, dp.ink),
@@ -566,23 +663,13 @@ fn draw_heading_item<Renderer>(
         clip,
     );
 
-    if collapsed_has_hit {
-        let dot_x = bounds.x + bounds.width - RIGHT_PAD_X - 7.0;
-        let dot_y = row_y + row_h * 0.5 - 3.5;
-        if collapsed_focus {
-            fill_bordered_quad(
-                renderer,
-                Rectangle::new(Point::new(dot_x - 2.0, dot_y - 2.0), Size::new(11.0, 11.0)),
-                dp.focus_bg,
-                dp.accent,
-                5.5,
-            );
-        }
-        fill_simple_quad(
+    if dot_count > 0 {
+        draw_collapsed_heading_dots(
             renderer,
-            Rectangle::new(Point::new(dot_x, dot_y), Size::new(7.0, 7.0)),
-            dp.highlight,
-            3.5,
+            Point::new(bounds.x + bounds.width - RIGHT_PAD_X, row_y + row_h * 0.5),
+            collapsed_has_hit.then_some(collapsed_focus),
+            collapsed_sec,
+            dp,
         );
     }
 }
@@ -1151,6 +1238,10 @@ where
             chrome_bg: to_color(p.chrome_bg, 1.0),
             accent: to_color(p.accent, 1.0),
             highlight: to_color(self.view.colors.highlight, 0.96),
+            secondary_highlight: self
+                .view
+                .secondary_highlight
+                .map(|c| to_color(c, 0.92)),
             focus_bg: to_color(self.view.colors.focus_bg, 1.0),
             show_highlights: self.view.show_highlights,
             focused_match_idx: self.view.focused_match_idx,

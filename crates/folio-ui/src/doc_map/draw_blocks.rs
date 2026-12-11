@@ -4,7 +4,7 @@
 use iced::advanced::renderer::Quad;
 use iced::{Background, Border, Color, Point, Rectangle, Shadow, Size};
 
-use super::widget::DrawPalette;
+use super::widget::{DrawPalette, ItemHighlight};
 
 pub(super) fn fill_simple_quad<Renderer: iced::advanced::graphics::core::Renderer>(
     renderer: &mut Renderer,
@@ -52,21 +52,20 @@ pub(super) fn draw_code_item<Renderer: iced::advanced::graphics::core::Renderer>
     renderer: &mut Renderer,
     rect: Rectangle,
     line_count: u8,
-    hit: (bool, bool),
+    hit: ItemHighlight,
     dp: &DrawPalette,
 ) {
-    let (is_hit, is_focus) = hit;
-    let fill = if is_focus {
+    let fill = if hit.is_focus {
         dp.focus_bg
-    } else if is_hit {
-        Color::from_rgba(dp.highlight.r, dp.highlight.g, dp.highlight.b, 0.16)
+    } else if let Some(col) = hit.color {
+        Color::from_rgba(col.r, col.g, col.b, 0.16)
     } else {
         dp.code_bg
     };
-    let border = if is_focus {
+    let border = if hit.is_focus {
         dp.accent
-    } else if is_hit {
-        dp.highlight
+    } else if let Some(col) = hit.color {
+        col
     } else {
         dp.border
     };
@@ -76,7 +75,7 @@ pub(super) fn draw_code_item<Renderer: iced::advanced::graphics::core::Renderer>
     let inner_w = (rect.width - 12.0).max(12.0);
     let widths = [0.58_f32, 0.78, 0.44, 0.68, 0.36];
     let indents = [0.0_f32, 8.0, 8.0, 4.0, 0.0];
-    let bar_col = if is_hit { dp.highlight } else { dp.pill_normal };
+    let bar_col = hit.color.unwrap_or(dp.pill_normal);
     for i in 0..usize::from(vis_lines) {
         let bw = (inner_w * widths[i % widths.len()]).max(10.0);
         let bx = rect.x + 6.0 + indents[i % indents.len()].min(inner_w * 0.25);
@@ -93,31 +92,28 @@ pub(super) fn draw_code_item<Renderer: iced::advanced::graphics::core::Renderer>
 pub(super) fn draw_latex_item<Renderer: iced::advanced::graphics::core::Renderer>(
     renderer: &mut Renderer,
     rect: Rectangle,
-    hit: (bool, bool),
+    hit: ItemHighlight,
     dp: &DrawPalette,
 ) {
-    let (is_hit, is_focus) = hit;
-    let fill = if is_focus {
+    let fill = if hit.is_focus {
         dp.focus_bg
-    } else if is_hit {
-        Color::from_rgba(dp.highlight.r, dp.highlight.g, dp.highlight.b, 0.16)
+    } else if let Some(col) = hit.color {
+        Color::from_rgba(col.r, col.g, col.b, 0.16)
     } else {
         dp.chrome_bg
     };
-    let border = if is_focus {
+    let border = if hit.is_focus {
         dp.accent
-    } else if is_hit {
-        dp.highlight
+    } else if let Some(col) = hit.color {
+        col
     } else {
         dp.border
     };
     fill_bordered_quad(renderer, rect, fill, border, 4.0);
 
-    let seg_col = if is_hit {
-        dp.highlight
-    } else {
+    let seg_col = hit.color.unwrap_or_else(|| {
         Color::from_rgba(dp.muted_ink.r, dp.muted_ink.g, dp.muted_ink.b, 0.55)
-    };
+    });
     let cy = rect.y + rect.height * 0.5 - 1.5;
     let total_w = (rect.width * 0.46).clamp(32.0, 74.0);
     let start_x = rect.x + (rect.width - total_w) * 0.5;
@@ -148,22 +144,21 @@ pub(super) fn draw_table_item<Renderer: iced::advanced::graphics::core::Renderer
     renderer: &mut Renderer,
     rect: Rectangle,
     dims: (u8, u8),
-    hit: (bool, bool),
+    hit: ItemHighlight,
     dp: &DrawPalette,
 ) {
     let (rows, cols) = dims;
-    let (is_hit, is_focus) = hit;
-    let border = if is_focus {
+    let border = if hit.is_focus {
         dp.accent
-    } else if is_hit {
-        dp.highlight
+    } else if let Some(col) = hit.color {
+        col
     } else {
         dp.border
     };
-    let header_fill = if is_focus {
+    let header_fill = if hit.is_focus {
         dp.focus_bg
-    } else if is_hit {
-        Color::from_rgba(dp.highlight.r, dp.highlight.g, dp.highlight.b, 0.20)
+    } else if let Some(col) = hit.color {
+        Color::from_rgba(col.r, col.g, col.b, 0.20)
     } else {
         dp.chrome_bg
     };
@@ -211,14 +206,13 @@ pub(super) fn draw_table_item<Renderer: iced::advanced::graphics::core::Renderer
 pub(super) fn draw_image_item<Renderer: iced::advanced::graphics::core::Renderer>(
     renderer: &mut Renderer,
     rect: Rectangle,
-    hit: (bool, bool),
+    hit: ItemHighlight,
     dp: &DrawPalette,
 ) {
-    let (is_hit, is_focus) = hit;
-    let border = if is_focus {
+    let border = if hit.is_focus {
         dp.accent
-    } else if is_hit {
-        dp.highlight
+    } else if let Some(col) = hit.color {
+        col
     } else {
         dp.border
     };
@@ -267,21 +261,20 @@ pub(super) fn draw_image_item<Renderer: iced::advanced::graphics::core::Renderer
 pub(super) fn draw_todo_item<Renderer: iced::advanced::graphics::core::Renderer>(
     renderer: &mut Renderer,
     rect: Rectangle,
-    hit: (bool, bool),
+    hit: ItemHighlight,
     dp: &DrawPalette,
 ) {
     let tc = dp.palette.todo_colors();
-    let (is_hit, is_focus) = hit;
     let to_col = |c: [f32; 4]| Color::from_rgba(c[0], c[1], c[2], c[3]);
-    let fill = if is_focus {
+    let fill = if hit.is_focus {
         dp.focus_bg
     } else {
         to_col(tc.surface_tint)
     };
-    let border = if is_focus {
+    let border = if hit.is_focus {
         dp.accent
-    } else if is_hit {
-        dp.highlight
+    } else if let Some(col) = hit.color {
+        col
     } else {
         to_col(tc.outline)
     };

@@ -885,28 +885,48 @@ impl FolioApp {
         }
         self.doc_map_match_revision = self.doc_map_match_revision.saturating_add(1);
         let rev = self.doc_map_match_revision;
-        let matches = match self.chrome.left_drawer_tab {
-            LeftDrawer::Outline => DocumentMapMatches {
-                revision: 0,
-                ..DocumentMapMatches::default()
-            },
-            LeftDrawer::Search => DocumentMapMatches::from_search(
-                Arc::clone(&self.search.matches),
-                Arc::clone(&self.search.block_runs),
-                rev,
-            ),
-            LeftDrawer::Spelling => {
-                if self.spellcheck_enabled {
+        let spell_active = self.spellcheck_enabled && !self.services.spell_dict.is_empty();
+        let (matches, secondary_matches) = match self.chrome.left_drawer_tab {
+            LeftDrawer::Outline => {
+                let primary = if self.search.matches.is_empty() {
+                    DocumentMapMatches::default()
+                } else {
+                    DocumentMapMatches::from_search(
+                        Arc::clone(&self.search.matches),
+                        Arc::clone(&self.search.block_runs),
+                        rev,
+                    )
+                };
+                let secondary = if spell_active {
                     let issues = self.services.spell_cache.doc_issues();
                     DocumentMapMatches::from_spell_issues(&issues, self.last_spell_revision.max(1))
                 } else {
                     DocumentMapMatches::default()
-                }
+                };
+                (primary, secondary)
+            }
+            LeftDrawer::Search => (
+                DocumentMapMatches::from_search(
+                    Arc::clone(&self.search.matches),
+                    Arc::clone(&self.search.block_runs),
+                    rev,
+                ),
+                DocumentMapMatches::default(),
+            ),
+            LeftDrawer::Spelling => {
+                let primary = if self.spellcheck_enabled {
+                    let issues = self.services.spell_cache.doc_issues();
+                    DocumentMapMatches::from_spell_issues(&issues, self.last_spell_revision.max(1))
+                } else {
+                    DocumentMapMatches::default()
+                };
+                (primary, DocumentMapMatches::default())
             }
         };
         self.doc_map_source = Arc::new(DocumentMapSource {
             snapshot,
             matches: Arc::new(matches),
+            secondary_matches: Arc::new(secondary_matches),
             image_aspects: Arc::new(aspects),
             doc_id: doc_id.0,
             doc_version: ver,
