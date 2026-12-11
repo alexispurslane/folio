@@ -1364,7 +1364,7 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "folio-cite"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arc-swap",
  "aws-lc-rs",
@@ -1391,7 +1391,7 @@ dependencies = [
 
 [[package]]
 name = "folio-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arc-swap",
  "crossbeam-channel",
@@ -1408,7 +1408,7 @@ dependencies = [
 
 [[package]]
 name = "folio-spell"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arc-swap",
  "crossbeam-channel",
@@ -1423,7 +1423,7 @@ dependencies = [
 
 [[package]]
 name = "folio-typo"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arc-swap",
  "crossbeam-channel",
@@ -1441,7 +1441,7 @@ dependencies = [
 
 [[package]]
 name = "folio-ui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arc-swap",
  "bytemuck",
