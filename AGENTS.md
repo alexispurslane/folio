@@ -34,72 +34,57 @@ Folio targets manuscripts up to 14,000,000 words and 650,000+ blocks with sub-mi
 
 ## Three-tier testing protocol
 
-Every feature and bug fix uses three complementary verification tiers, with Tier 2 split into two headless model-checking sub-layers. This protocol matches the high-assurance section of `README.md`.
+Folio follows the `test-driven-development` skill (including `model-first-tdd.md` for stateful and cached systems) for the RED and GREEN cycle, `test-hardening` for post-green coverage and mutation testing, and `proptest-praxis` for broad bug-discovery campaigns. Because Folio is a durable stateful application with persistent trees, caches, and background workers, Model-First Red-Green TDD applies to every behavior change: classify new state, audit real entry points and identity contracts, and update the naive model and oracles during RED before writing production code.
 
-| Tier | Sub-layer | Goal | Mutation testing | Primary tools and files |
+The sections below are Folio-specific supplements to those skills and match the high-assurance section of `README.md`.
+
+### Folio verification map
+
+| Tier | Sub-layer | Role in Folio | Mutation testing | Primary tools and files |
 |---|---|---|---|---|
-| Tier 1 | Core unit tests and contracts | Prove features implement their intended happy-path behavior, edge cases, and data-structure invariants | Required (`cargo-mutants` + targeted mutants when needed) | `cargo test` in domain crates, `folio-ui` pure modules, `check_invariants()`, and focused `iced_test::Simulator` tests |
-| Tier 2 | Layer 1: Application state model checker and differential cache oracle | Prove Folio's complex, heavily cached application state matches a simple, uncached reference model across randomized internal state events | Required (`cargo-mutants` + targeted state/cache mutants) | `crates/folio-ui/tests/ui_stateful_pbt/` (`proptest` + `ReferenceUiModel` + `oracles.rs`) and `ui_state_regressions.rs` |
-| Tier 2 | Layer 2: Live UI widget-tree and layout simulator | Prove the real rendered UI matches application state across clicks, drags, typing, and dismissal, establishing `UI = App State = Ideal Model` transitively | Required (`cargo-mutants` + targeted UI/view mutants) | `crates/folio-ui/tests/ui_stateful_pbt/layer2.rs` (`iced_test::Simulator` on `tiny-skia`) |
-| Tier 3 | Qualitative visual and UX QA | Catch aesthetic, typographic, layout, contrast, and usability issues that state and functional checks cannot judge | Not applicable | 1 or 2 `gemini-4-hydrogen` (`medium`) subagents under headless Sway using only mouse, keyboard, and screenshots |
+| Tier 1 | Core unit tests, contracts, and widget unit tests | Domain contracts, edge cases, `check_invariants()`, and focused Iced control checks | Required (`cargo-mutants` + targeted mutants) | `cargo test` in `folio-core`, `folio-typo`, `folio-cite`, `folio-spell`, `folio-ui` pure modules, and focused `iced_test::Simulator` tests |
+| Tier 2 | Layer 1: State model checker and differential oracles | Proves `FolioApp` matches one unified naive `ReferenceUiModel` (`App State = Ideal Model`) and recomputation oracles | Required (`cargo-mutants` + targeted state/cache/identity mutants) | `crates/folio-ui/tests/ui_stateful_pbt/` (`actions.rs`, `model.rs`, `search_model.rs`, `executor.rs`, `executor_interactive.rs`, `oracles.rs`) and `ui_state_regressions.rs` |
+| Tier 2 | Layer 2: Live UI widget-tree simulator | Drives unmodified `FolioApp::view()` with real clicks, drags, typing, and dismissal (`Rendered UI = App State`) | Required (`cargo-mutants` + targeted UI/view mutants) | `crates/folio-ui/tests/ui_stateful_pbt/layer2.rs` (`iced_test::Simulator` on `tiny-skia` at `1280x800`) |
+| Tier 3 | Qualitative visual and UX QA | Catches typography, layout, border, contrast, and usability issues that state checks cannot judge | Not applicable | 1 or 2 `gemini-4-hydrogen` (`medium`) subagents under headless Sway using only mouse, keyboard, and screenshots |
 
-### Tier 1: Red-green TDD, contracts, and mutation testing
+### Folio RED-stage supplements (Tier 1 and Tier 2)
 
-1. Before implementing a feature or bug fix, write failing unit tests that define the core desired happy-path behavior and important edge cases in domain language.
-2. Run the tests and confirm they fail for the right reason (missing behavior, not a typo or missing import).
-3. Implement the smallest clean change that makes the tests pass, then refactor while green.
-4. Keep `check_invariants()` and `check_internal_invariants()` updated for core data structures, business logic, and multi-store internal orchestration.
-5. For new Iced controls or popovers, add focused `iced_test::Simulator` tests (`ICED_TEST_BACKEND=tiny-skia`) confirming widgets render, expected labels appear, and clicks emit the right `Message`.
-6. Run `cargo-mutants` (and targeted semantic mutants when automated syntactic mutations do not cover a logic choice) to prove Tier 1 tests detect changes to the feature's logic instead of passing vacuously.
+Apply the state classification and RIPR audit from `model-first-tdd.md` to Folio's concrete modules during RED, before writing production code:
 
-### Tier 2: Transitive two-layer headless model checking
+| State category | Folio examples | Folio files to update in RED |
+|---|---|---|
+| Durable state | Open documents (`Vec<ModelBlock>`), `BlockAnnotations` (flags and comment chains), singleton `DocumentMetadata`, undo/redo, disk files, pane tree, tabs, focused pane, `settings.json`, search query/mode/`SearchIgnoreSet`, citation library, spelling dictionaries | Add minimal state to `ReferenceUiModel` (`model.rs`, `search_model.rs`), add real entry points (including multi-block selections and drags, not just single-block helpers) to `UiAction` (`actions.rs`, `executor.rs`, `executor_interactive.rs`), and add `ViewInteraction` coverage in `layer2.rs` for new UI controls. |
+| Ephemeral UI state | Modals and popovers (Settings, File menu and submenus, Block Menu, Command Palette, citation editor, kill-ring picker, citation autocomplete), focus, cursor, selection, Emacs pending prefix, kill-ring chain, drag flags, search `preview_override` | Keep out of `ReferenceUiModel`. Add stateless safety invariants in `oracles.rs` (modal exclusivity, submenu hygiene, focus-vs-popup rules, valid `[@` autocomplete triggers), single-step checks in `executor.rs`, and focused tests in `ui_state_regressions.rs` and `layer2.rs`. |
+| Derived caches and workers | `SharedBlockCache`, glyph and image caches, Outline headings, search match spans, spelling issues, formatted citations | Keep out of `ReferenceUiModel`. Add differential recomputation checks in `oracles.rs` comparing cached or worker output against a fresh uncached recomputation on identical input. |
 
-`crates/folio-ui/tests/ui_stateful_pbt/` runs headlessly on CPU without Wayland, Sway, or Vulkan (`ICED_TEST_BACKEND=tiny-skia`) and proves end-to-end equivalence transitively: Layer 1 checks `App State = Ideal Model`, and Layer 2 checks `UI = App State`.
+Additional Folio-specific Tier 1 and Tier 2 rules:
 
-- Layer 1 (`actions.rs`, `model.rs`, `search_model.rs`, `executor.rs`, `executor_interactive.rs`, `oracles.rs`) builds on Folio's Elm architecture (`State`, `Message`, `update`, `view`). It maps `FolioApp`'s explicit `Message` transitions onto `UiAction` variants and replays the same randomized swarm traces against `FolioApp` and one unified `ReferenceUiModel`. Keep one unified model instead of siloed per-feature models so traces reach cross-subsystem bridges (such as `SearchIgnoreSet` spans shifting across block edits). Inside `ReferenceUiModel`, store only the minimal internal state needed to make those transitions meaningful.
-- Layer 2 (`layer2.rs`) drives the unmodified `FolioApp::view()` through `iced_test::Simulator` at `1280x800` using real clicks, drags, text entry, backdrop clicks, submenu switches, and `Escape` presses. After interactions, Layer 2 asserts that rendered UI state matches `FolioApp` state: laid-out pixel bounds of `"workspace-root"` and every `"workspace-pane-{id}"` against normalized `PaneRect` ratios, active tab titles, dirty indicators, bottom status HUD metrics, Outline headings, modal/panel presence, and `opaque(...)` backdrop isolation.
+1. **Identity continuity oracle:** Maintain `ModelBlock::uid` in `ReferenceUiModel` and verify the per-document `uid -> BlockId` bijection in `oracles.rs` (`block_id_oracle`) across single-block and multi-block moves, in-place transforms, shortcuts, and undo/redo.
+2. **Contracts:** Keep `check_invariants()` on core structures and `check_internal_invariants()` on `FolioApp` updated for tree structure, workspace-tab to `tab_models` bijection, and cache invariants.
+3. **Headless Iced widget testing:** Add focused `iced_test::Simulator` tests (`ICED_TEST_BACKEND=tiny-skia`) for new controls and popovers confirming widgets render, expected labels appear, and clicks emit the right `Message`. Give interactive dropdown triggers, Settings navigation buttons, pane containers (`"workspace-root"`, `"workspace-pane-{id}"`), and Right Inspector tabs stable semantic `Id` values so Layer 2 locates them reliably via `iced_test::selector::id(...)` without colliding on duplicate labels across stacked overlays.
+4. **Regression extraction:** Reduce any Tier 2 shrunk counterexample to a minimal deterministic test in `crates/folio-ui/tests/ui_state_regressions.rs` and commit the fix with that test.
+5. **Fast defaults vs stress runs:** Keep default PBT case counts fast for `cargo test --workspace` and the Nix sandbox (`64` Layer 1 traces, `24` Layer 2 traces). Use `FOLIO_PBT_L1_CASES` and `FOLIO_PBT_L2_CASES` (for example `512` and `128`) for deep stress runs.
 
-Classify every piece of state into one of three categories and follow its testing method and change rule:
+### Folio mutation testing and mandatory reporting
 
-| State category | Definition and examples | How to test it | Rule when adding or changing it |
-|---|---|---|---|
-| Durable state | State that lives across the session and changes incrementally as the user works, so later transitions depend on its accumulated history. Examples: open documents (`Vec<ModelBlock>`), undo/redo, disk files, pane tree, tabs, focused pane, settings (`settings.json`), search query, replacement template, search mode, `SearchIgnoreSet`, citation library, and spelling dictionaries. | Unified `ReferenceUiModel` (`model.rs`, `search_model.rs`), `check_internal_invariants()`, and cold-relaunch persistence checks. | Add `UiAction` variants to Layer 1, update `ReferenceUiModel` with only the minimal state those transitions need, and add `ViewInteraction` coverage in Layer 2 if it has UI controls. |
-| Ephemeral UI state | Short-lived interaction microstate that clears or resets on navigation, focus change, or dismissal and tracks the current widget or gesture. Examples: modals and popovers (settings dialog, file menu, file submenu, citation editor, kill-ring picker, citation autocomplete), focus, cursor, selection, Emacs pending prefix, kill-ring chain, drag flags, and search `preview_override`. | Stateless invariants in `oracles.rs` (such as modal exclusivity, submenu hygiene, focus-vs-popup rules, and valid `[@` autocomplete triggers), single-step transition checks in `executor.rs` and `executor_interactive.rs`, focused unit tests in `ui_state_regressions.rs`, and Layer 2 simulator tests. | Do not mirror it in `ReferenceUiModel`. Mirrors break on refactors and hide real bugs when they copy missing dismissals. Keep its actions in `UiAction` and `ViewInteraction`, enforce safety rules in `oracles.rs` or `executor.rs`, and lock exact behavior in `ui_state_regressions.rs`. |
-| Derived caches and workers | Recomputable secondary views and background worker snapshots built from durable state for speed. Examples: shaped blocks, glyph and image caches, outline headings, search match spans, spelling issues, and formatted citations. | Stateless differential recomputation oracles in `oracles.rs`. | Keep out of `ReferenceUiModel`. Add an oracle in `oracles.rs` comparing cached or worker output against a fresh uncached recomputation on identical input. |
+Follow `test-hardening` for mutation testing across Tier 1, Tier 2 Layer 1, and Tier 2 Layer 2 (never Tier 3):
 
-Additional Tier 2 rules:
-
-1. When Tier 2 catches a bug, reduce the shrunk counterexample to a minimal deterministic regression test in `crates/folio-ui/tests/ui_state_regressions.rs` and commit the fix with that regression test.
-2. In Iced 0.14, `Radio` widgets do not publish text through `Widget::operate()`, and duplicate labels across stacked overlays match in widget-tree order. Give interactive radio wrappers, Settings navigation buttons, pane containers, and Right Inspector tabs stable semantic `Id` values so Layer 2 can locate and click them reliably via `iced_test::selector::id(...)`.
-3. Keep default PBT case counts fast for `cargo test --workspace` and the Nix sandbox (`64` Layer 1 traces, `24` Layer 2 traces). Use `FOLIO_PBT_L1_CASES` and `FOLIO_PBT_L2_CASES` (for example `512` and `128`) for deep stress runs.
-
-### Mutation testing across Tiers 1 and 2
-
-Run mutation testing at every verification layer except Tier 3 (qualitative visual QA):
-
-- Use `cargo-mutants` as the default automated mutation engine for Tier 1 unit logic, Tier 2 Layer 1 state/layout/buffer logic, and Tier 2 Layer 2 UI/view helpers.
-- Supplement `cargo-mutants` with targeted semantic fault injections whenever syntactic mutants cannot represent a real failure mode (for example: skipping cache invalidation in Layer 1, dropping dirty dots or Outline headings in Layer 2, miswiring a modal close handler, or leaking stale active-tab state).
-- Every viable mutant must be killed by its layer's tests, or explicitly recorded as equivalent. If a viable mutant survives, strengthen the model, check, or unit test until it dies.
-- Keep mutation runs fast, core-scaled, and OOM-safe: `.cargo/mutants.toml` enables `profile = "mutants"` (`debug = 0`, optimized deps), `test_tool = "nextest"` (fail-fast), `copy_target = false` (so `aws-lc-rs` keeps execute bits on `build-script-build`), and `cap_lints = true`, while `flake.nix` uses `pkgs.stdenvAdapters.useMoldLinker` on Linux so `mold` is baked into the dev shell's `cc` without setting `RUSTFLAGS` (and stays active under `CARGO_ENCODED_RUSTFLAGS`). Pass `FOLIO_PBT_SHRINK_ITERS=0` during mutation runs so caught PBT mutants fail immediately instead of shrinking 300 iterations, derive `-j` (`max(1, nproc / 8)`) and `--jobserver-tasks` (`max(1, nproc / 2)`) from `$(nproc)` at runtime, and wrap the run in `systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0` with a narrow `-C --test -C ui_stateful_pbt` target. For small targeted checks (under ~25 mutants), `--in-place` skips per-worker dependency warm-up and runs in ~2.5 s per mutant.
-
-### Mandatory reporting after test or model changes
-
-After every change to the testing setup, Tier 1 contracts, or Tier 2 Layer 1 and Layer 2 models or checks, your reply to the user MUST include both of these items:
-
-1. Mutation verification results proving the updated tests actually detect broken logic. List each `cargo-mutants` summary and each targeted semantic mutant tested, its outcome (killed or equivalent), and confirm zero unexplained survivors.
-2. Shortened, concise code examples showing the exact changes made to the Layer 1 and Layer 2 models and checks (real code snippets with `...` elisions only, each followed by a `where` list defining every variable and function).
+- **Fast, OOM-safe runner setup:** `.cargo/mutants.toml` enables `profile = "mutants"` (`debug = 0`, optimized deps), `test_tool = "nextest"` (fail-fast), `copy_target = false` (so `aws-lc-rs` keeps execute bits on `build-script-build`), and `cap_lints = true`. `flake.nix` uses `pkgs.stdenvAdapters.useMoldLinker` on Linux so `mold` stays active under `CARGO_ENCODED_RUSTFLAGS`. Pass `FOLIO_PBT_SHRINK_ITERS=0` during mutation runs so caught PBT mutants fail without shrinking 300 iterations, derive `-j` (`max(1, nproc / 8)`) and `--jobserver-tasks` (`max(1, nproc / 2)`) from `$(nproc)`, and wrap runs in `systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0` with a narrow `-C --test -C ui_stateful_pbt` target. For small targeted checks (under ~25 mutants), `--in-place` skips per-worker warm-up (~2.5 s per mutant).
+- **Targeted semantic fault calibration:** Supplement `cargo-mutants` with targeted semantic faults whenever syntactic mutants cannot represent a real failure mode (skipping cache invalidation, minting a fresh `BlockId` during a reorder, dropping dirty dots or Outline headings in Layer 2, miswiring a modal close handler, or leaking stale active-tab state).
+- **Mandatory reporting after test or model changes:** After every change to the testing setup, Tier 1 contracts, or Tier 2 Layer 1 and Layer 2 models or checks, include both of these items in your reply to the user:
+  1. Exact mutation results proving the updated tests detect broken logic: each `cargo-mutants` summary and each targeted semantic mutant tested, its outcome (killed or equivalent), and confirmation of zero unexplained survivors.
+  2. Concise verbatim code snippets showing the exact changes made to Layer 1 and Layer 2 models and checks (elisions marked with `...` only), each followed by a `where` list defining every variable and function.
 
 ### Tier 3: Qualitative visual and UX QA subagents
 
-Use headless Sway QA strictly as the final qualitative check after Tier 1 and Tier 2 (including mutation verification) are green. Mutation testing does not apply to Tier 3.
+Run headless Sway QA strictly after Tier 1 and Tier 2 (including mutation verification) are green.
 
 - Launch 1 or at most 2 `gemini-4-hydrogen` (`medium`) subagents when a change affects layout, typography, icons, borders, colors, popovers, shaders, or Wayland CSD behavior. Skip Sway QA for pure logic, worker, or backend changes that do not alter pixels.
-- Have each subagent operate Folio only through real mouse and keyboard input under headless Sway and inspect screenshots like a demanding human user.
-- Do not spend Sway QA runs re-verifying state-machine logic, keyboard command sequences, persistence, or cache coherency that Tier 1 and Tier 2 already prove.
-- Instruct each Sway QA subagent to act as a strict visual and UX critic and fail the run on defects such as:
+- Operate Folio only through real mouse and keyboard input under headless Sway and inspect screenshots like a demanding human user. Do not spend Sway QA re-verifying state-machine logic, persistence, or cache coherency that Tiers 1 and 2 already prove.
+- Fail the QA run on visual or UX defects:
   - Text clipping, missing or uneven borders, misaligned hairlines, cramped padding, overlapping widgets, or broken focus rings.
   - Poor contrast or illegible states across Paper Light, Warm Sepia, and Dark Ink themes.
-  - Visual inconsistency, such as mismatched icon weights, duplicate icons for the same action, button spam where a native dropdown, radio button, or checkbox belongs, or inconsistent row shapes across related popups.
+  - Visual inconsistency, such as mismatched icon weights, duplicate icons for the same action, button spam where a native dropdown or checkbox belongs, or inconsistent row shapes across related popups.
   - Visual noise and lack of restraint, such as extra badges, borders, or helper text where quiet whitespace and clear hierarchy belong.
 
 ## Compile-time code quality gates
