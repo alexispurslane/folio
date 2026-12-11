@@ -2292,3 +2292,60 @@ fn context_menu_open_link_stays_clickable_in_short_vertically_split_pane() {
     );
 }
 
+#[test]
+fn narrow_triple_split_pane_keeps_selection_link_input_visible_and_clickable() {
+    use folio_core::DocPos;
+    use folio_ui::DropZone;
+    use folio_ui::app::{SELECTION_LINK_BUTTON_ID, SELECTION_LINK_INPUT_ID};
+    use iced::Size;
+    use iced_test::{Simulator, selector};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let mut app = boot_test_app(tmp.path().join("settings.json"), Vec::new());
+
+    // Open two additional tabs and split left + right to mirror the shrunk Layer 2 counterexample
+    // where the focused pane is narrow (~260..320 px).
+    let root = app.workspace.focused_pane;
+    let _ = app.update(Message::NewTabInPane(root));
+    let _ = app.update(Message::NewTabInPane(root));
+    let _ = app.update(Message::TabDragStart(root, 1, "b.md".into()));
+    let _ = app.update(Message::TabDropOn(root, DropZone::Left));
+    let p0 = app.inspect_ui_state().panes[0].pane_id;
+    let _ = app.update(Message::NewTabInPane(p0));
+    let _ = app.update(Message::TabDragStart(p0, 1, "c.md".into()));
+    let _ = app.update(Message::TabDropOn(p0, DropZone::Right));
+
+    app.insert_text_in_active_pane("alpha beta");
+    app.set_active_cursor_and_mark(DocPos::new(0, 5), Some(DocPos::new(0, 0)));
+
+    let open_msgs: Vec<Message> = {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        sim.click(selector::id(SELECTION_LINK_BUTTON_ID))
+            .expect("click link icon in narrow split pane");
+        sim.into_messages().collect()
+    };
+    for m in open_msgs {
+        let _ = app.update(m);
+    }
+
+    let mut sim = Simulator::with_size(
+        iced::Settings::default(),
+        Size::new(1280.0, 800.0),
+        app.view(),
+    );
+    let input = sim
+        .find(selector::id(SELECTION_LINK_INPUT_ID))
+        .expect("selection link input must exist in narrow split pane");
+    assert!(
+        input.bounds().width >= 60.0,
+        "selection link input must stay visible instead of collapsing to 0 px: {:?}",
+        input.bounds()
+    );
+    sim.click(selector::id(SELECTION_LINK_INPUT_ID))
+        .expect("selection link input must be clickable in narrow split pane");
+}
+

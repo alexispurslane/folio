@@ -189,76 +189,6 @@ impl FolioApp {
         let p = self.theme.palette();
         let has_link = info.formats.link_url.is_some();
         let link_open = self.selection_toolbar.link_editor_open;
-
-        let bold_btn = format_pill_button(
-            text("B")
-                .size(12.5)
-                .font(Font {
-                    weight: iced::font::Weight::Bold,
-                    ..Font::DEFAULT
-                })
-                .color(kit::rgba(if info.formats.is_bold() {
-                    p.accent
-                } else {
-                    p.ink
-                })),
-            info.formats.is_bold(),
-            Message::SelectionFormat(SelectionFormatAction::Toggle(InlineFormatKind::Bold)),
-            p,
-        );
-        let italic_btn = format_pill_button(
-            text("I")
-                .size(12.5)
-                .font(Font {
-                    style: iced::font::Style::Italic,
-                    ..Font::DEFAULT
-                })
-                .color(kit::rgba(if info.formats.is_italic() {
-                    p.accent
-                } else {
-                    p.ink
-                })),
-            info.formats.is_italic(),
-            Message::SelectionFormat(SelectionFormatAction::Toggle(InlineFormatKind::Italic)),
-            p,
-        );
-        let is_underlined = info.formats.is_underline();
-        let underline_btn = format_pill_button(
-            column![
-                text("U").size(12.0).color(kit::rgba(if is_underlined {
-                    p.accent
-                } else {
-                    p.ink
-                })),
-                container(iced::widget::space::horizontal())
-                    .width(Length::Fixed(9.0))
-                    .height(Length::Fixed(1.0))
-                    .style(move |_| kit::flat_surface(if is_underlined {
-                        p.accent
-                    } else {
-                        p.ink
-                    })),
-            ]
-            .align_x(Alignment::Center)
-            .spacing(0),
-            is_underlined,
-            Message::SelectionFormat(SelectionFormatAction::Toggle(InlineFormatKind::Underline)),
-            p,
-        );
-        let strike_btn = format_pill_button(
-            text("S").size(12.5).color(kit::rgba(
-                if info.formats.is_strikethrough() {
-                    p.accent
-                } else {
-                    p.ink
-                },
-            )),
-            info.formats.is_strikethrough(),
-            Message::SelectionFormat(SelectionFormatAction::Toggle(
-                InlineFormatKind::Strikethrough,
-            )),
-            p,
-        );
         let link_active = has_link || link_open;
         let link_btn = kit::with_id(
             SELECTION_LINK_BUTTON_ID,
@@ -278,20 +208,8 @@ impl FolioApp {
             ),
         );
 
-        let divider = container(
-            container(iced::widget::space::vertical())
-                .width(Length::Fixed(1.0))
-                .height(Length::Fixed(14.0))
-                .style(move |_| kit::flat_surface(p.border)),
-        )
-        .padding([0, 3]);
-
-        let mut bar_row = row![bold_btn, italic_btn, underline_btn, strike_btn, divider, link_btn]
-            .spacing(2)
-            .align_y(Alignment::Center);
-
         let bar_h = 34.0_f32;
-        let (card_w, bar_w_est) = if link_open {
+        let (bar_row, card_w, bar_w_est) = if link_open {
             let input = kit::text_field(
                 "https://example.com",
                 &self.selection_toolbar.link_url,
@@ -301,25 +219,34 @@ impl FolioApp {
             .id(Id::new(SELECTION_LINK_INPUT_ID))
             .width(Length::Fill)
             .on_submit(Message::SelectionFormat(SelectionFormatAction::ApplyLink));
-            bar_row = bar_row
-                .push(container(input).width(Length::Fill).padding([0, 4]))
-                .push(kit::primary_button(
+            let mut link_row = row![
+                link_btn,
+                container(input).width(Length::Fill).padding([0, 4]),
+                kit::primary_button(
                     "Apply",
                     Message::SelectionFormat(SelectionFormatAction::ApplyLink),
                     p,
-                ));
-            if has_link {
-                bar_row = bar_row.push(kit::subtle_button(
+                ),
+            ]
+            .spacing(3)
+            .align_y(Alignment::Center);
+            let est = if has_link {
+                link_row = link_row.push(kit::subtle_button(
                     "Unlink",
                     Message::SelectionFormat(SelectionFormatAction::RemoveLink),
                     p,
                 ));
-                (Length::Fill, 496.0_f32)
+                380.0_f32
             } else {
-                (Length::Fill, 432.0_f32)
-            }
+                326.0_f32
+            };
+            (link_row, Length::Fill, est)
         } else {
-            (Length::Shrink, 156.0_f32)
+            (
+                view_format_buttons_row(&info.formats, link_btn, p),
+                Length::Shrink,
+                156.0_f32,
+            )
         };
 
         let mut card = container(bar_row)
@@ -344,6 +271,90 @@ impl FolioApp {
 
         UnclampedPin::clamped(opaque(card), px, py, 8.0).into()
     }
+}
+
+fn view_format_buttons_row<'a>(
+    formats: &ActiveInlineFormats,
+    link_btn: Element<'a, Message>,
+    p: crate::theme::ThemePalette,
+) -> iced::widget::Row<'a, Message> {
+    let bold_btn = format_pill_button(
+        text("B")
+            .size(12.5)
+            .font(Font {
+                weight: iced::font::Weight::Bold,
+                ..Font::DEFAULT
+            })
+            .color(kit::rgba(if formats.is_bold() { p.accent } else { p.ink })),
+        formats.is_bold(),
+        Message::SelectionFormat(SelectionFormatAction::Toggle(InlineFormatKind::Bold)),
+        p,
+    );
+    let italic_btn = format_pill_button(
+        text("I")
+            .size(12.5)
+            .font(Font {
+                style: iced::font::Style::Italic,
+                ..Font::DEFAULT
+            })
+            .color(kit::rgba(if formats.is_italic() {
+                p.accent
+            } else {
+                p.ink
+            })),
+        formats.is_italic(),
+        Message::SelectionFormat(SelectionFormatAction::Toggle(InlineFormatKind::Italic)),
+        p,
+    );
+    let is_underlined = formats.is_underline();
+    let underline_btn = format_pill_button(
+        column![
+            text("U").size(12.0).color(kit::rgba(if is_underlined {
+                p.accent
+            } else {
+                p.ink
+            })),
+            container(iced::widget::space::horizontal())
+                .width(Length::Fixed(9.0))
+                .height(Length::Fixed(1.0))
+                .style(move |_| kit::flat_surface(if is_underlined {
+                    p.accent
+                } else {
+                    p.ink
+                })),
+        ]
+        .align_x(Alignment::Center)
+        .spacing(0),
+        is_underlined,
+        Message::SelectionFormat(SelectionFormatAction::Toggle(
+            InlineFormatKind::Underline,
+        )),
+        p,
+    );
+    let strike_btn = format_pill_button(
+        text("S").size(12.5).color(kit::rgba(
+            if formats.is_strikethrough() {
+                p.accent
+            } else {
+                p.ink
+            },
+        )),
+        formats.is_strikethrough(),
+        Message::SelectionFormat(SelectionFormatAction::Toggle(
+            InlineFormatKind::Strikethrough,
+        )),
+        p,
+    );
+    let divider = container(
+        container(iced::widget::space::vertical())
+            .width(Length::Fixed(1.0))
+            .height(Length::Fixed(14.0))
+            .style(move |_| kit::flat_surface(p.border)),
+    )
+    .padding([0, 3]);
+    row![bold_btn, italic_btn, underline_btn, strike_btn, divider, link_btn]
+        .spacing(2)
+        .align_y(Alignment::Center)
 }
 
 fn format_pill_button<'a>(
