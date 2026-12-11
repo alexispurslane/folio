@@ -167,15 +167,13 @@ fn write_yaml_abstract(value: &str, out: &mut String) {
 
 fn write_yaml_keywords(value: &str, out: &mut String) {
     let parts: Vec<&str> = value.split(", ").collect();
-    let clean_flow = !parts.is_empty()
-        && parts.iter().all(|p| {
-            !p.is_empty()
-                && p.trim() == *p
-                && !p.contains(',')
-                && !p.contains('\n')
-                && !p.contains('\r')
-        })
-        && parts.join(", ") == value;
+    let clean_flow = parts.iter().all(|p| {
+        !p.is_empty()
+            && p.trim() == *p
+            && !p.contains(',')
+            && !p.contains('\n')
+            && !p.contains('\r')
+    });
     if clean_flow {
         out.push_str("keywords: [");
         for (idx, item) in parts.iter().enumerate() {

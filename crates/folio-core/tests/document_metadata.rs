@@ -245,3 +245,220 @@ fn parallel_and_sequential_markdown_parsers_agree_on_large_document_with_frontma
     assert_eq!(seq.block(0).data, par.block(0).data);
     assert_eq!(par.to_markdown(), par.to_markdown_sequential());
 }
+
+#[test]
+fn metadata_is_empty_get_set_and_fill_blank_from_cover_all_ten_fields() {
+    let all_fields = [
+        DocumentMetadataField::Title,
+        DocumentMetadataField::Subtitle,
+        DocumentMetadataField::Author,
+        DocumentMetadataField::Affiliation,
+        DocumentMetadataField::Email,
+        DocumentMetadataField::Orcid,
+        DocumentMetadataField::Website,
+        DocumentMetadataField::Date,
+        DocumentMetadataField::Abstract,
+        DocumentMetadataField::Keywords,
+    ];
+    assert!(DocumentMetadata::default().is_empty());
+
+    // Setting any single field makes is_empty() false and round-trips through get_field().
+    for field in all_fields {
+        let mut m = DocumentMetadata::default();
+        m.set_field(field, "val".into());
+        assert!(!m.is_empty(), "setting {field:?} must make metadata non-empty");
+        assert_eq!(m.get_field(field), "val");
+    }
+
+    // fill_blank_from fills blank/whitespace-only fields, preserves existing values,
+    // ignores blank inferred values, and reports exact changed status.
+    let mut target = DocumentMetadata {
+        title: "Keep Me".into(),
+        author: "   ".into(),
+        ..DocumentMetadata::default()
+    };
+    let blank_inferred = DocumentMetadata::default();
+    assert!(!target.fill_blank_from(&blank_inferred));
+
+    let inferred = DocumentMetadata {
+        title: "Ignored".into(),
+        author: "Alexis".into(),
+        date: "2026-12-11".into(),
+        email: "   ".into(),
+        ..DocumentMetadata::default()
+    };
+    assert!(target.fill_blank_from(&inferred));
+    assert_eq!(target.title, "Keep Me");
+    assert_eq!(target.author, "Alexis");
+    assert_eq!(target.date, "2026-12-11");
+    assert!(target.email.is_empty());
+    assert!(!target.fill_blank_from(&inferred));
+}
+
+#[test]
+fn yaml_frontmatter_quotes_edge_case_scalars_keywords_and_abstracts_losslessly() {
+    let tricky_cases = [
+        // Abstract edge cases that must fall back to double-quoted scalar instead of `|-`
+        DocumentMetadata {
+            title: " leading space".into(),
+            subtitle: "ends-with-colon:".into(),
+            author: "has # inline comment".into(),
+            affiliation: "true".into(),
+            email: "a: b".into(),
+            abstract_text: "  leading space\nsecond line".into(),
+            keywords: "alpha,  extra-space".into(),
+            ..DocumentMetadata::default()
+        },
+        DocumentMetadata {
+            abstract_text: "line1\r\nline2".into(),
+            keywords: "a,,b".into(),
+            ..DocumentMetadata::default()
+        },
+        DocumentMetadata {
+            abstract_text: "tab\there\nline2".into(),
+            keywords: "first\nsecond".into(),
+            ..DocumentMetadata::default()
+        },
+        DocumentMetadata {
+            abstract_text: "trailing newline\n".into(),
+            keywords: "plain, [brackets], {braces}, a]b, c}d".into(),
+            ..DocumentMetadata::default()
+        },
+        DocumentMetadata {
+            keywords: "has\rcarriage".into(),
+            ..DocumentMetadata::default()
+        },
+        DocumentMetadata {
+            keywords: ", leading-empty".into(),
+            ..DocumentMetadata::default()
+        },
+    ];
+
+    for (idx, meta) in tricky_cases.iter().enumerate() {
+        let mut yaml = String::new();
+        write_yaml_frontmatter(meta, &mut yaml);
+        if idx == 0 {
+            // External YAML parsers require quotes around `: `, ` #`, trailing `:`, leading space, and `true`.
+            assert!(yaml.contains("title: \" leading space\"\n"), "yaml:\n{yaml}");
+            assert!(yaml.contains("subtitle: \"ends-with-colon:\"\n"), "yaml:\n{yaml}");
+            assert!(yaml.contains("author: \"has # inline comment\"\n"), "yaml:\n{yaml}");
+            assert!(yaml.contains("affiliation: \"true\"\n"), "yaml:\n{yaml}");
+            assert!(yaml.contains("email: \"a: b\"\n"), "yaml:\n{yaml}");
+        }
+        if idx == 3 {
+            // Flow list must quote bracketed/braced items while leaving `plain` unquoted.
+            assert!(
+                yaml.contains("keywords: [plain, \"[brackets]\", \"{braces}\", \"a]b\", \"c}d\"]\n"),
+                "unexpected flow keywords yaml:\n{yaml}"
+            );
+        }
+        let doc = DocumentBuffer::from_markdown(&format!("{yaml}\n\nBody."));
+        assert_eq!(
+            doc.block(0).data,
+            BlockData::document_metadata(meta.clone()),
+            "case {idx} failed lossless YAML round-trip:\n{yaml}"
+        );
+    }
+}
+
+#[test]
+fn yaml_frontmatter_parser_handles_comments_block_scalars_lists_annotations_and_malformed_lines() {
+    // Comments, blank lines, hyphen/underscore keys, stray non-mapping after valid mapping,
+    // block scalar `|+` preserving trailing newline, folded `>` with blank line, block list with
+    // blank lines and empty `-` item, and unclosed quotes treated as raw scalars.
+    let raw = "\
+---
+# leading comment
+
+my_custom-key: ignored
+title: \"unclosed quote
+subtitle: 'unclosed single
+author: Valid Author
+  indented orphan line
+no_space:colon
+keywords:
+
+  - alpha
+  -
+  - beta
+abstract: |+
+  First line.
+
+  Second line.
+---
+<!-- folio:flags todo -->";
+    let doc = DocumentBuffer::from_markdown(raw);
+    doc.check_invariants();
+    assert_eq!(doc.block_count(), 1, "metadata-only file with EOF annotation");
+    let BlockData::DocumentMetadata(meta) = &doc.block(0).data else {
+        panic!("expected DocumentMetadata");
+    };
+    assert_eq!(meta.title, "\"unclosed quote");
+    assert_eq!(meta.subtitle, "'unclosed single");
+    assert_eq!(meta.author, "Valid Author");
+    assert_eq!(meta.keywords, "alpha, , beta");
+    assert_eq!(meta.abstract_text, "First line.\n\nSecond line.\n");
+    assert!(doc.block_flags(doc.block(0).id).contains(BlockFlags::TODO));
+
+    // Folded scalar with blank paragraph break inside it + trailing comment followed by body.
+    let folded_md = "\
+---
+abstract: >
+  Part one
+  part two
+
+  Next para
+---
+<!-- folio:flags critique -->
+<!-- folio:comment critique: Check abstract -->
+
+Body after annotated frontmatter.";
+    let folded_doc = DocumentBuffer::from_markdown(folded_md);
+    assert_eq!(folded_doc.block_count(), 2);
+    let BlockData::DocumentMetadata(fmeta) = &folded_doc.block(0).data else {
+        panic!("expected DocumentMetadata");
+    };
+    assert_eq!(fmeta.abstract_text, "Part one part two\n\nNext para");
+    assert_eq!(
+        folded_doc
+            .block_annotations_or_empty(folded_doc.block(0).id)
+            .comments()
+            .len(),
+        1
+    );
+    assert_eq!(
+        folded_doc.block(1).data,
+        BlockData::text("Body after annotated frontmatter.")
+    );
+
+    // Non-mapping lines with leading space, bad key chars, or missing space after `:` are rejected
+    // when no valid mapping exists.
+    assert!(parse_yaml_frontmatter("  indented: value").is_none());
+    assert!(parse_yaml_frontmatter("bad key: value").is_none());
+    assert!(parse_yaml_frontmatter(": missing key").is_none());
+    assert!(parse_yaml_frontmatter("key:no_space").is_none());
+
+    // Empty-key value followed by prose (no block list) parses as empty string cleanly.
+    let empty_val = parse_yaml_frontmatter("title:\nauthor: Ada").expect("valid yaml");
+    assert_eq!(empty_val.title, "");
+    assert_eq!(empty_val.author, "Ada");
+
+    // Closing `---` at EOF with no trailing newline, block list at end of frontmatter,
+    // `|+` preserving a trailing blank line, and trailing annotation followed directly by prose.
+    let eof_doc = DocumentBuffer::from_markdown("---\ntitle: EOF\nkeywords:\n  - one\n  - two\n---");
+    assert_eq!(eof_doc.block_count(), 1);
+    let BlockData::DocumentMetadata(eof_meta) = &eof_doc.block(0).data else {
+        panic!("expected metadata");
+    };
+    assert_eq!(eof_meta.keywords, "one, two");
+
+    let keep_blank = parse_yaml_frontmatter("abstract: |+\n  Line.\n\n").expect("valid yaml");
+    assert_eq!(keep_blank.abstract_text, "Line.\n\n");
+
+    let tight_ann = DocumentBuffer::from_markdown(
+        "---\ntitle: Tight\n---\n<!-- folio:flags todo -->\nImmediate prose.",
+    );
+    assert_eq!(tight_ann.block_count(), 2);
+    assert!(tight_ann.block_flags(tight_ann.block(0).id).contains(BlockFlags::TODO));
+    assert_eq!(tight_ann.block(1).data, BlockData::text("Immediate prose."));
+}
