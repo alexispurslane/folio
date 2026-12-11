@@ -317,6 +317,7 @@ fn convert_minimap_to_doc_map(data: &MatchMinimapData) -> DocumentMapData {
                 words: mb.words.clone(),
                 block_matches,
                 has_secondary_match,
+                flags: folio_core::BlockFlags::EMPTY,
             }
         })
         .collect();

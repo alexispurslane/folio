@@ -55,27 +55,6 @@ pub fn callout_total_height(laid: &PositionedParagraph, font_size_px: f32) -> f3
     CALLOUT_HEADER_H_PX + body_h + CALLOUT_BOTTOM_PAD_PX + CALLOUT_BLOCK_GAP_PX
 }
 
-/// Inner horizontal padding (each side) of a rendered Todo placeholder block in logical pixels.
-pub const TODO_PAD_X_PX: f32 = 24.0;
-
-/// Vertical offset from a Todo block's top edge to its single-line note origin in logical pixels.
-pub const TODO_NOTE_Y_PX: f32 = 68.0;
-
-/// Minimum height of the Todo placeholder frame in logical pixels (medium-paragraph size).
-pub const TODO_BOX_MIN_H_PX: f32 = 108.0;
-
-/// Inner bottom padding inside a rendered Todo placeholder box in logical pixels.
-pub const TODO_BOTTOM_PAD_PX: f32 = 14.0;
-
-/// Vertical gap below a rendered Todo placeholder box before the next block in logical pixels.
-pub const TODO_BLOCK_GAP_PX: f32 = 12.0;
-
-/// Computes the total block height (box + bottom gap) for a Todo placeholder block.
-pub fn todo_total_height(laid: &PositionedParagraph, font_size_px: f32) -> f32 {
-    let body_h = (laid.total_height - laid.paragraph_gap_px).max(font_size_px * 1.45);
-    (TODO_NOTE_Y_PX + body_h + TODO_BOTTOM_PAD_PX).max(TODO_BOX_MIN_H_PX) + TODO_BLOCK_GAP_PX
-}
-
 /// Single source of truth for converting a shaped `PositionedParagraph` into total block height.
 pub fn measured_prose_block_height(
     data: &BlockData,
@@ -84,7 +63,6 @@ pub fn measured_prose_block_height(
 ) -> f32 {
     match data {
         BlockData::Callout { .. } => callout_total_height(laid, font_size_px),
-        BlockData::Todo { .. } => todo_total_height(laid, font_size_px),
         _ => laid.total_height,
     }
 }
@@ -120,13 +98,6 @@ pub fn effective_block_typography(
         }
         BlockData::Callout { .. } => {
             cfg.measure_px = (cfg.measure_px - CALLOUT_PAD_X_PX * 2.0).max(160.0);
-            Some(cfg)
-        }
-        BlockData::Todo { .. } => {
-            cfg.measure_px = (cfg.measure_px - TODO_PAD_X_PX * 2.0).max(160.0);
-            cfg.font_size_px = (cfg.font_size_px * 0.92).max(13.0);
-            cfg.alignment = AlignmentMode::RaggedRight;
-            cfg.enable_hyphenation = false;
             Some(cfg)
         }
         BlockData::BulletItem { .. } => {

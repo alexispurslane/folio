@@ -1,9 +1,12 @@
 use super::block::{Block, BlockData, HeightState};
 use super::block_text::BlockText;
+use super::flags::{
+    BlockAnnotations, BlockComment, BlockFlags, write_block_annotations_markdown,
+};
 use super::{DocumentBuffer, DocumentSnapshot, alloc_block_generation_batch};
 use crate::block_eval::BlockEvalPool;
 use crate::sum_tree::BlockSumTree;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
@@ -22,11 +25,66 @@ pub struct FolioDocumentFile {
     pub blocks: Vec<FolioBlockRecord>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FolioBlockRecord {
     pub id: u64,
     #[serde(flatten)]
     pub data: BlockData,
+    #[serde(default, skip_serializing_if = "BlockFlags::is_empty")]
+    pub flags: BlockFlags,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub comments: Vec<BlockComment>,
+}
+
+impl<'de> Deserialize<'de> for FolioBlockRecord {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut raw = serde_json::Map::deserialize(deserializer)?;
+        let id = raw
+            .remove("id")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let mut flags = raw
+            .remove("flags")
+            .map(serde_json::from_value::<BlockFlags>)
+            .transpose()
+            .map_err(serde::de::Error::custom)?
+            .unwrap_or_default();
+        let mut comments = raw
+            .remove("comments")
+            .map(serde_json::from_value::<Vec<BlockComment>>)
+            .transpose()
+            .map_err(serde::de::Error::custom)?
+            .unwrap_or_default();
+
+        // Migrate legacy v1 `"type": "todo"` / `"Todo"` records cleanly into a Todo-flagged Text block.
+        let is_legacy_todo = raw
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|t| t.eq_ignore_ascii_case("todo"));
+        let data = if is_legacy_todo {
+            let legacy_note = raw
+                .get("text")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            flags.insert(BlockFlags::TODO);
+            if !legacy_note.trim().is_empty() {
+                comments.push(BlockComment::new(BlockFlags::TODO, legacy_note));
+            }
+            BlockData::Text {
+                text: BlockText::new(),
+            }
+        } else {
+            serde_json::from_value(serde_json::Value::Object(raw))
+                .map_err(serde::de::Error::custom)?
+        };
+
+        Ok(Self {
+            id,
+            data,
+            flags,
+            comments,
+        })
+    }
 }
 
 #[derive(Serialize)]
@@ -41,12 +99,16 @@ struct BorrowedFolioBlockRecord<'a> {
     id: u64,
     #[serde(flatten)]
     data: &'a BlockData,
+    #[serde(skip_serializing_if = "BlockFlags::is_empty")]
+    flags: BlockFlags,
+    #[serde(skip_serializing_if = "<[BlockComment]>::is_empty")]
+    comments: &'a [BlockComment],
 }
 
 impl DocumentBuffer {
-    /// Loads a native `.folio` JSON document preserving every typed block and ID 1:1,
-    /// fanning out per-block word counting and SumTree building across
-    /// `BlockEvalPool::global()` on large documents.
+    /// Loads a native `.folio` JSON document preserving every typed block, ID, flag bitset,
+    /// and flag-tagged comment 1:1, fanning out per-block word counting and SumTree building
+    /// across `BlockEvalPool::global()` on large documents.
     pub fn from_folio_json(json_str: &str) -> Result<Self, serde_json::Error> {
         let parsed: FolioDocumentFile = serde_json::from_str(json_str)?;
         let records = if parsed.blocks.is_empty() {
@@ -55,6 +117,8 @@ impl DocumentBuffer {
                 data: BlockData::Text {
                     text: BlockText::new(),
                 },
+                flags: BlockFlags::EMPTY,
+                comments: Vec::new(),
             }]
         } else {
             parsed.blocks
@@ -72,11 +136,11 @@ impl DocumentBuffer {
         } else {
             let chunk_count = workers.min(total / 2_048).max(1);
             let chunk_size = total.div_ceil(chunk_count);
-            let mut chunks: Vec<(u64, Vec<(u64, BlockData)>)> = Vec::with_capacity(chunk_count);
+            let mut chunks: Vec<(u64, Vec<AssignedJsonRecord>)> = Vec::with_capacity(chunk_count);
             let mut offset = 0usize;
             while !assigned.is_empty() {
                 let take = chunk_size.min(assigned.len());
-                let slice: Vec<(u64, BlockData)> = assigned.drain(..take).collect();
+                let slice: Vec<AssignedJsonRecord> = assigned.drain(..take).collect();
                 chunks.push((base_gen + offset as u64, slice));
                 offset += take;
             }
@@ -88,14 +152,16 @@ impl DocumentBuffer {
         Ok(Self::from_tree(tree, next_id))
     }
 
-    /// Serializes the document to native `.folio` pretty JSON preserving all typed blocks 1:1
-    /// without cloning block payloads.
+    /// Serializes the document to native `.folio` pretty JSON preserving all typed blocks,
+    /// flags, and flag-tagged comments 1:1 without cloning block payloads.
     pub fn to_folio_json(&self) -> Result<String, serde_json::Error> {
         let blocks: Vec<BorrowedFolioBlockRecord<'_>> = self
             .iter_blocks(0..self.block_count())
             .map(|b| BorrowedFolioBlockRecord {
                 id: b.id,
                 data: &b.data,
+                flags: b.annotations.flags(),
+                comments: b.annotations.comments(),
             })
             .collect();
         let file = BorrowedFolioDocumentFile {
@@ -158,7 +224,13 @@ impl DocumentBuffer {
     }
 }
 
-fn assign_unique_record_ids(records: Vec<FolioBlockRecord>) -> (Vec<(u64, BlockData)>, u64) {
+struct AssignedJsonRecord {
+    id: u64,
+    data: BlockData,
+    annotations: BlockAnnotations,
+}
+
+fn assign_unique_record_ids(records: Vec<FolioBlockRecord>) -> (Vec<AssignedJsonRecord>, u64) {
     let mut next_id = 1u64;
     let mut used_ids = HashSet::with_capacity(records.len());
     let mut out = Vec::with_capacity(records.len());
@@ -172,21 +244,26 @@ fn assign_unique_record_ids(records: Vec<FolioBlockRecord>) -> (Vec<(u64, BlockD
             next_id
         };
         next_id = next_id.max(id + 1);
-        out.push((id, rec.data));
+        out.push(AssignedJsonRecord {
+            id,
+            data: rec.data,
+            annotations: BlockAnnotations::from_parts(rec.flags, rec.comments),
+        });
     }
     (out, next_id)
 }
 
-fn build_json_block_arcs(records: Vec<(u64, BlockData)>, base_gen: u64) -> Vec<Arc<Block>> {
+fn build_json_block_arcs(records: Vec<AssignedJsonRecord>, base_gen: u64) -> Vec<Arc<Block>> {
     records
         .into_iter()
         .enumerate()
-        .map(|(i, (id, data))| {
-            let word_count = data.count_words();
-            let est = data.estimate_height_px();
+        .map(|(i, rec)| {
+            let word_count = rec.data.count_words();
+            let est = rec.data.estimate_height_px();
             Arc::new(Block {
-                id,
-                data,
+                id: rec.id,
+                data: rec.data,
+                annotations: rec.annotations,
                 word_count,
                 height_state: HeightState::Estimated(est),
                 generation: base_gen + i as u64,
@@ -212,6 +289,7 @@ fn format_markdown_snapshot_range(
         if idx > 0 {
             out.push_str("\n\n");
         }
+        write_block_annotations_markdown(&b.annotations, &mut out);
         b.data.write_markdown(numbered_ordinal, &mut out);
     }
     out

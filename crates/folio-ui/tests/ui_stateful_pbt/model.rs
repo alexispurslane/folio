@@ -11,7 +11,7 @@ use folio_cite::{
     BibliographyPlacement, BookmarkCitation, CitationStyle, LibraryFilter, MetadataUpdate,
     normalize_domain,
 };
-use folio_core::{BlockType, DocPos, KeymapMode};
+use folio_core::{BlockAnnotations, BlockFlags, BlockType, DocPos, KeymapMode};
 use folio_spell::normalize_word_entry;
 use folio_ui::app::{LeftDrawer, RightDrawer, SearchPanelMode};
 use folio_ui::settings::{AppSettings, DocumentCitationSettings};
@@ -29,6 +29,7 @@ pub struct ModelBlock {
     pub uid: u64,
     pub kind: BlockType,
     pub text: String,
+    pub annotations: BlockAnnotations,
 }
 
 impl ModelBlock {
@@ -37,7 +38,13 @@ impl ModelBlock {
             uid,
             kind,
             text: text.into(),
+            annotations: BlockAnnotations::default(),
         }
+    }
+
+    pub fn with_annotations(mut self, annotations: BlockAnnotations) -> Self {
+        self.annotations = annotations;
+        self
     }
 
     pub fn from_pairs(pairs: &[(BlockType, &str)]) -> Vec<Self> {
@@ -73,7 +80,6 @@ impl ModelBlock {
                 | BlockType::CalloutImportant
                 | BlockType::CalloutWarning
                 | BlockType::CalloutCaution
-                | BlockType::Todo
                 | BlockType::BibliographyEntry
         )
     }
@@ -116,7 +122,7 @@ impl ModelBlock {
 
     pub fn is_non_empty(&self) -> bool {
         match self.kind {
-            BlockType::Divider | BlockType::Table | BlockType::Todo => true,
+            BlockType::Divider | BlockType::Table => true,
             BlockType::Image => {
                 // Image editable text is `![alt](path)`.
                 self.text != "![]()"
@@ -193,6 +199,54 @@ impl ModelDoc {
             .iter()
             .map(|b| (b.kind, b.text.clone()))
             .collect()
+    }
+
+    pub fn blocks_annotations(&self) -> Vec<BlockAnnotations> {
+        self.blocks.iter().map(|b| b.annotations.clone()).collect()
+    }
+
+    pub fn toggle_block_flag(&mut self, block_idx: usize, flag: BlockFlags) -> bool {
+        if block_idx >= self.blocks.len() || flag.is_empty() {
+            return false;
+        }
+        let before = self.blocks.clone();
+        let now_set = self.blocks[block_idx].annotations.toggle_flag(flag);
+        self.record_mutation(before);
+        now_set
+    }
+
+    pub fn upsert_block_comment(
+        &mut self,
+        block_idx: usize,
+        flags: BlockFlags,
+        text: &str,
+    ) -> bool {
+        if block_idx >= self.blocks.len() || flags.is_empty() {
+            return false;
+        }
+        let before = self.blocks.clone();
+        self.blocks[block_idx].annotations.upsert_comment(flags, text);
+        if self.blocks[block_idx].annotations == before[block_idx].annotations {
+            return false;
+        }
+        self.record_mutation(before);
+        true
+    }
+
+    pub fn remove_block_comment(&mut self, block_idx: usize, comment_idx: usize) -> bool {
+        if block_idx >= self.blocks.len() {
+            return false;
+        }
+        let before = self.blocks.clone();
+        if self.blocks[block_idx]
+            .annotations
+            .remove_comment(comment_idx)
+            .is_none()
+        {
+            return false;
+        }
+        self.record_mutation(before);
+        true
     }
 
     pub fn clamp_pos(&self, pos: DocPos) -> DocPos {
@@ -292,7 +346,6 @@ impl ModelDoc {
         if matches!(
             cur.kind,
             BlockType::Divider
-                | BlockType::Todo
                 | BlockType::Image
                 | BlockType::Video
                 | BlockType::BibliographyEntry
@@ -327,7 +380,7 @@ impl ModelDoc {
         self.blocks.splice(
             block_idx..=block_idx,
             [
-                ModelBlock::with_uid(u1, cur.kind, left),
+                ModelBlock::with_uid(u1, cur.kind, left).with_annotations(cur.annotations),
                 ModelBlock::with_uid(u2, next_kind, right),
             ],
         );
@@ -411,11 +464,11 @@ impl ModelDoc {
                 | BlockType::CalloutImportant
                 | BlockType::CalloutWarning
                 | BlockType::CalloutCaution
-                | BlockType::Todo
         ) {
             let before = self.blocks.clone();
             let uid = self.alloc_uid();
-            self.blocks[block_idx] = ModelBlock::with_uid(uid, BlockType::Text, cur.text);
+            self.blocks[block_idx] =
+                ModelBlock::with_uid(uid, BlockType::Text, cur.text).with_annotations(cur.annotations);
             self.record_mutation(before);
             return Some(DocPos::new(block_idx, 0));
         }
@@ -490,9 +543,11 @@ impl ModelDoc {
         let mut merged = prev.text;
         merged.push_str(&cur.text);
         let uid = self.alloc_uid();
+        let mut merged_ann = prev.annotations;
+        merged_ann.merge_from(&cur.annotations);
         self.blocks.splice(
             (block_idx - 1)..=block_idx,
-            [ModelBlock::with_uid(uid, prev.kind, merged)],
+            [ModelBlock::with_uid(uid, prev.kind, merged).with_annotations(merged_ann)],
         );
         self.record_mutation(before);
         Some(DocPos::new(block_idx - 1, join_off))
@@ -516,14 +571,11 @@ impl ModelDoc {
         let uid = self.alloc_uid();
         let next_text = if target == BlockType::Divider {
             String::new()
-        } else if target == BlockType::Todo {
-            folio_core::BlockData::todo(&self.blocks[block_idx].text)
-                .editable_text()
-                .into_owned()
         } else {
             self.blocks[block_idx].text.clone()
         };
-        self.blocks[block_idx] = ModelBlock::with_uid(uid, target, next_text);
+        let ann = self.blocks[block_idx].annotations.clone();
+        self.blocks[block_idx] = ModelBlock::with_uid(uid, target, next_text).with_annotations(ann);
         self.record_mutation(before);
     }
 

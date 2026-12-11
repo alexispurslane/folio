@@ -196,6 +196,7 @@ impl FolioApp {
             Message::SelectionFormat(action) => self.update_selection_format(action),
             Message::BlockExport(action) => self.update_block_export(action),
             Message::VideoPlayer(action) => self.update_video_player(action),
+            Message::BlockFlag(action) => self.handle_block_flag_action(action),
 
             other => self.update_editing_and_tools(other),
         }
@@ -1061,6 +1062,7 @@ impl FolioApp {
             || self.chrome.settings_open()
             || self.autocomplete.is_some()
             || self.block_export_menu.is_some()
+            || self.comment_editor.is_some()
             || self.selection_toolbar.link_editor_open
     }
 
@@ -1069,7 +1071,7 @@ impl FolioApp {
         if self.chrome.file_menu_open() {
             self.chrome.close_file_menu();
             return self.focus_editor();
-        } else if self.editing_citation.take().is_some() {
+        } else if self.editing_citation.take().is_some() || self.comment_editor.take().is_some() {
             return self.focus_editor();
         } else if dismissed_block_menu {
             self.clear_active_block_selection();

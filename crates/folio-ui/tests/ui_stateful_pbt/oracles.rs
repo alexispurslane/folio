@@ -136,7 +136,6 @@ fn model_block_to_block_data(b: &ModelBlock) -> folio_core::BlockData {
         }
         BlockType::CalloutWarning => BlockData::callout(folio_core::CalloutKind::Warning, &b.text),
         BlockType::CalloutCaution => BlockData::callout(folio_core::CalloutKind::Caution, &b.text),
-        BlockType::Todo => BlockData::todo(&b.text),
         BlockType::Code => BlockData::code("", &b.text),
         BlockType::Latex => BlockData::latex(&b.text),
         BlockType::Divider => BlockData::Divider,
@@ -244,6 +243,14 @@ fn assert_panes_and_doc_match(
             snap.active_doc_blocks, full_view,
             "step {step_idx} ({action:?}): settled DocumentBuffer blocks diverged from unified model + bibliography oracle"
         );
+        let full_ann: Vec<folio_core::BlockAnnotations> = expected_full_blocks
+            .iter()
+            .map(|b| b.annotations.clone())
+            .collect();
+        assert_eq!(
+            snap.active_doc_block_annotations, full_ann,
+            "step {step_idx} ({action:?}): settled block annotations (flags/comments) diverged from model"
+        );
         let expected_words: usize = expected_full_blocks
             .iter()
             .map(ModelBlock::word_count)
@@ -267,6 +274,13 @@ fn assert_panes_and_doc_match(
             user_actual,
             user_expected.as_slice(),
             "step {step_idx} ({action:?}): mid-flight user blocks diverged (dropped keystroke or writeback corruption)"
+        );
+        let user_ann_actual = &snap.active_doc_block_annotations[..user_actual.len()];
+        let user_ann_expected = active_model.blocks_annotations();
+        assert_eq!(
+            user_ann_actual,
+            user_ann_expected.as_slice(),
+            "step {step_idx} ({action:?}): mid-flight user block annotations diverged"
         );
     }
 
@@ -854,6 +868,12 @@ fn assert_doc_map_oracle_matches(
         assert!(
             !hidden_blocks.contains(&item.block_idx),
             "step {step_idx} ({action:?}): collapsed block {} leaked into DocumentMapFrame",
+            item.block_idx
+        );
+        assert_eq!(
+            item.flags,
+            expected_full_blocks[item.block_idx].annotations.flags(),
+            "step {step_idx} ({action:?}): DocumentMap item {} flags diverged from model",
             item.block_idx
         );
         assert!(

@@ -18,11 +18,14 @@ pub use doc_hub::{
 };
 
 pub use document::{
-    ActiveInlineFormats, BLOCK_TEXT_ROPE_THRESHOLD, Block, BlockContentChange, BlockData,
-    BlockDelta, BlockText, BlockType, CalloutKind, ComposedBlockDelta, DocPos, DocumentBuffer,
-    DocumentSnapshot, EditOutcome, FOLIO_FILE_VERSION, FolioBlockRecord, FolioDocumentFile,
-    HeightState, InlineFormatKind, compose_block_deltas, format_video_markdown, is_video_path,
-    parse_markdown_to_blocks, parse_video_markdown,
+    ActiveInlineFormats, AnnotatedBlock, BLOCK_TEXT_ROPE_THRESHOLD, Block, BlockAnnotations,
+    BlockComment, BlockContentChange, BlockData, BlockDelta, BlockFlagKind, BlockFlags, BlockText,
+    BlockType, CalloutKind, ComposedBlockDelta, DocPos, DocumentBuffer, DocumentSnapshot,
+    EditOutcome, FOLIO_FILE_VERSION, FolioBlockRecord, FolioDocumentFile, HeightState,
+    InlineFormatKind, compose_block_deltas, escape_folio_comment_body, format_video_markdown,
+    is_video_path, parse_markdown_to_annotated_blocks,
+    parse_markdown_to_annotated_blocks_sequential, parse_markdown_to_blocks, parse_video_markdown,
+    unescape_folio_comment_body, write_block_annotations_markdown,
 };
 pub use emacs::{
     CommandEffect, EditorCommand, EditorSession, ISearchState, Key, KeyOutcome, KeyPrefix,

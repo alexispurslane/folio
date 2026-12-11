@@ -1,4 +1,5 @@
 use super::block_text::BlockText;
+use super::flags::BlockAnnotations;
 use super::markdown_blocks::{is_gfm_separator_row, split_pipe_row};
 use super::text_utils::{count_words_str, estimate_block_height_px};
 use ropey::Rope;
@@ -19,7 +20,6 @@ macro_rules! match_primary_block_text {
             | Self::NumberedItem { text }
             | Self::Quote { text }
             | Self::Callout { text, .. }
-            | Self::Todo { text }
             | Self::BibliographyEntry { text, .. } => Some(text),
             Self::Code { code, .. } => Some(code),
             Self::Latex { tex } => Some(tex),
@@ -114,7 +114,6 @@ pub enum BlockType {
     CalloutImportant,
     CalloutWarning,
     CalloutCaution,
-    Todo,
     Code,
     Latex,
     Image,
@@ -161,13 +160,12 @@ impl BlockType {
             Self::CalloutImportant,
             Self::CalloutWarning,
             Self::CalloutCaution,
-            Self::Todo,
         ]
     }
 
     /// Block types presented in the gripper "Turn into" menu.
     pub fn convertible_all() -> &'static [Self] {
-        const ALL: [BlockType; 19] = [
+        const ALL: [BlockType; 18] = [
             BlockType::Text,
             BlockType::Heading1,
             BlockType::Heading2,
@@ -178,7 +176,6 @@ impl BlockType {
             BlockType::BulletItem,
             BlockType::NumberedItem,
             BlockType::Quote,
-            BlockType::Todo,
             BlockType::Code,
             BlockType::Latex,
             BlockType::Divider,
@@ -208,7 +205,6 @@ impl BlockType {
             Self::CalloutImportant => "Important Callout",
             Self::CalloutWarning => "Warning Callout",
             Self::CalloutCaution => "Caution Callout",
-            Self::Todo => "To Do",
             Self::Code => "Code Block",
             Self::Latex => "LaTeX Math",
             Self::Image => "Image",
@@ -236,7 +232,6 @@ impl BlockType {
             Self::CalloutImportant => "IMP",
             Self::CalloutWarning => "WARN",
             Self::CalloutCaution => "CAUT",
-            Self::Todo => "TODO",
             Self::Code => "</>",
             Self::Latex => "∑",
             Self::Image => "IMG",
@@ -306,9 +301,6 @@ impl BlockType {
                 kind: CalloutKind::Caution,
                 text: BlockText::new(),
             },
-            Self::Todo => BlockData::Todo {
-                text: BlockText::new(),
-            },
             Self::Code => BlockData::Code {
                 language: String::new(),
                 code: BlockText::new(),
@@ -366,10 +358,6 @@ pub enum BlockData {
     },
     Callout {
         kind: CalloutKind,
-        text: BlockText,
-    },
-    Todo {
-        #[serde(default)]
         text: BlockText,
     },
     Code {
@@ -450,12 +438,6 @@ impl BlockData {
         }
     }
 
-    pub fn todo(s: impl AsRef<str>) -> Self {
-        Self::Todo {
-            text: BlockText::from(sanitize_single_line(s.as_ref())),
-        }
-    }
-
     pub fn code(language: impl Into<String>, s: impl AsRef<str>) -> Self {
         Self::Code {
             language: language.into(),
@@ -491,7 +473,6 @@ impl BlockData {
             Self::NumberedItem { .. } => BlockType::NumberedItem,
             Self::Quote { .. } => BlockType::Quote,
             Self::Callout { kind, .. } => kind.block_type(),
-            Self::Todo { .. } => BlockType::Todo,
             Self::Code { .. } => BlockType::Code,
             Self::Latex { .. } => BlockType::Latex,
             Self::Image { .. } => BlockType::Image,
@@ -511,7 +492,6 @@ impl BlockData {
                 | Self::NumberedItem { .. }
                 | Self::Quote { .. }
                 | Self::Callout { .. }
-                | Self::Todo { .. }
         )
     }
 
@@ -533,7 +513,7 @@ impl BlockData {
     /// Returns whether this block counts as a non-empty content block for status-bar stats.
     pub fn is_non_empty(&self) -> bool {
         match self {
-            Self::Divider | Self::Todo { .. } => true,
+            Self::Divider => true,
             Self::Table { headers, rows, .. } => !headers.is_empty() || !rows.is_empty(),
             Self::Image { path, alt, .. } => !path.is_empty() || !alt.is_empty(),
             Self::Video { path, caption, .. } => !path.is_empty() || !caption.is_empty(),
@@ -825,8 +805,7 @@ impl BlockData {
             | Self::BulletItem { text }
             | Self::NumberedItem { text }
             | Self::Quote { text }
-            | Self::Callout { text, .. }
-            | Self::Todo { text } => text.count_words(),
+            | Self::Callout { text, .. } => text.count_words(),
             Self::Code { code, .. } => code.count_words(),
             Self::Latex { tex } => tex.count_words(),
             Self::BibliographyEntry { text, .. } => text.count_words(),
@@ -874,18 +853,6 @@ impl BlockData {
                         out.push_str("\n> ");
                         out.push_str(line);
                     }
-                }
-            }
-            Self::Todo { text } => {
-                let cow = text.as_cow();
-                let trimmed = cow.trim();
-                if trimmed.is_empty() {
-                    out.push_str("<!-- TODO -->");
-                } else {
-                    let safe = sanitize_single_line(trimmed).replace("-->", "-- >");
-                    out.push_str("<!-- TODO: ");
-                    out.push_str(&safe);
-                    out.push_str(" -->");
                 }
             }
             Self::Code { language, code } => {
@@ -956,7 +923,6 @@ impl BlockData {
                 lines * ESTIMATED_HEADING_LINE_HEIGHT_PX * scale + 28.0
             }
             Self::Callout { text, .. } => estimate_block_height_px(text.len_bytes()) + 48.0,
-            Self::Todo { .. } => 120.0,
             _ => estimate_block_height_px(self.editable_len()),
         }
     }
@@ -1004,6 +970,7 @@ impl HeightState {
 pub struct Block {
     pub id: u64,
     pub data: BlockData,
+    pub annotations: BlockAnnotations,
     pub word_count: usize,
     pub height_state: HeightState,
     pub generation: u64,
@@ -1051,7 +1018,6 @@ pub(super) fn make_block_with_text(
             kind: CalloutKind::Caution,
             text,
         },
-        BlockType::Todo => BlockData::todo(text.as_cow()),
         BlockType::Code => BlockData::Code {
             language: match existing {
                 BlockData::Code { language, .. } => language.clone(),
@@ -1190,26 +1156,4 @@ pub(super) fn parse_image_markdown(raw: &str) -> Option<(String, String)> {
     let after = &rest[close_bracket + 2..];
     let path = after.strip_suffix(')')?.to_owned();
     Some((alt, path))
-}
-
-/// Replaces `\r\n`, `\r`, and `\n` with single ASCII spaces so single-line blocks (such as
-/// `BlockData::Todo`) never store embedded line breaks.
-pub(super) fn sanitize_single_line(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut prev_cr = false;
-    for ch in s.chars() {
-        if ch == '\r' {
-            out.push(' ');
-            prev_cr = true;
-        } else if ch == '\n' {
-            if !prev_cr {
-                out.push(' ');
-            }
-            prev_cr = false;
-        } else {
-            out.push(ch);
-            prev_cr = false;
-        }
-    }
-    out
 }

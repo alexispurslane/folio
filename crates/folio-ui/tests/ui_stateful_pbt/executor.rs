@@ -11,11 +11,11 @@ use crate::fixtures::{FixturePaths, TEXT_SNIPPETS, boot_headless_app};
 use crate::model::ReferenceUiModel;
 use crate::oracles::expected_reconciled_blocks_and_authors;
 use crate::search_model::{PREVIEW_OVERRIDES, SEARCH_PRESETS};
-use folio_core::{BlockType, DocPos, EditorCommand};
+use folio_core::{BlockFlags, BlockType, DocPos, EditorCommand};
 use folio_ui::app::{
-    FileMenuSubmenu, FocusDimmingChoice, FolioApp, FontChoice, LeftDrawer, Message,
-    PlacementChoice, RasterChoice, SearchPanelMode, ShortcutDispatch, StyleChoice, ThemeChoice,
-    map_global_shortcut,
+    BlockFlagAction, FileMenuSubmenu, FocusDimmingChoice, FolioApp, FontChoice, LeftDrawer,
+    Message, PlacementChoice, RasterChoice, SearchPanelMode, ShortcutDispatch, StyleChoice,
+    ThemeChoice, map_global_shortcut,
 };
 use folio_ui::settings::{AppSettings, DocumentCitationSettings};
 use folio_ui::{DocumentSignal, PaneId};
@@ -133,6 +133,9 @@ pub fn execute_step(
         | UiAction::DuplicateBlock(_)
         | UiAction::DeleteBlock(_)
         | UiAction::MoveBlock { .. }
+        | UiAction::ToggleBlockFlag { .. }
+        | UiAction::UpsertBlockComment { .. }
+        | UiAction::RemoveBlockComment { .. }
         | UiAction::ContextUndo
         | UiAction::ContextRedo => {
             harness.coverage.edit.fetch_add(1, Ordering::Relaxed);
@@ -516,7 +519,12 @@ fn execute_editing_action(app: &mut FolioApp, model: &mut ReferenceUiModel, acti
         | UiAction::ConvertBlock { .. }
         | UiAction::DuplicateBlock(_)
         | UiAction::DeleteBlock(_)
-        | UiAction::MoveBlock { .. } => execute_block_structure_action(app, model, action, doc_id),
+        | UiAction::MoveBlock { .. }
+        | UiAction::ToggleBlockFlag { .. }
+        | UiAction::UpsertBlockComment { .. }
+        | UiAction::RemoveBlockComment { .. } => {
+            execute_block_structure_action(app, model, action, doc_id)
+        }
         UiAction::ContextUndo => {
             let before_blocks = model.active_doc().blocks.clone();
             let _ = app.update(Message::ContextUndo);
@@ -645,6 +653,73 @@ fn execute_block_structure_action(
             if model.active_doc_mut().move_block(from, to) {
                 model.sync_search_after_context_change(model.search.focused_idx);
             }
+        }
+        UiAction::ToggleBlockFlag {
+            block_slot,
+            flag_idx,
+        } => {
+            let pane_id = app.workspace.focused_pane;
+            let b_count = model.active_doc().blocks.len().max(1);
+            let b_idx = block_slot % b_count;
+            let flag = match flag_idx % 3 {
+                0 => BlockFlags::TODO,
+                1 => BlockFlags::CRITIQUE,
+                _ => BlockFlags::TODO.with(BlockFlags::CRITIQUE),
+            };
+            let _ = app.update(Message::BlockFlag(BlockFlagAction::ToggleFlag {
+                pane_id,
+                block_idx: b_idx,
+                flag,
+            }));
+            let _ = model.active_doc_mut().toggle_block_flag(b_idx, flag);
+        }
+        UiAction::UpsertBlockComment {
+            block_slot,
+            flag_idx,
+            text_idx,
+        } => {
+            let pane_id = app.workspace.focused_pane;
+            let b_count = model.active_doc().blocks.len().max(1);
+            let b_idx = block_slot % b_count;
+            let flag = match flag_idx % 3 {
+                0 => BlockFlags::TODO,
+                1 => BlockFlags::CRITIQUE,
+                _ => BlockFlags::TODO.with(BlockFlags::CRITIQUE),
+            };
+            let long_rope_note: String = "Tighten the argument across this section. ".repeat(60);
+            let note: &str = match text_idx % 4 {
+                0 => "Check primary source",
+                1 => "Line one\nLine two --> keep",
+                2 => "Clarify transition",
+                _ => long_rope_note.as_str(),
+            };
+            let _ = app.update(Message::BlockFlag(BlockFlagAction::OpenCommentEditor {
+                pane_id,
+                block_idx: b_idx,
+                comment_idx: None,
+                default_flags: flag,
+            }));
+            let _ = app.update(Message::BlockFlag(BlockFlagAction::CommentDraftChanged(
+                note.to_owned(),
+            )));
+            let _ = app.update(Message::BlockFlag(BlockFlagAction::SaveComment));
+            let _ = model.active_doc_mut().upsert_block_comment(b_idx, flag, note);
+        }
+        UiAction::RemoveBlockComment { block_slot } => {
+            let pane_id = app.workspace.focused_pane;
+            let b_count = model.active_doc().blocks.len().max(1);
+            let b_idx = block_slot % b_count;
+            if model.active_doc().blocks[b_idx].annotations.comments().is_empty() {
+                return;
+            }
+            let _ = app.update(Message::BlockFlag(BlockFlagAction::OpenCommentEditor {
+                pane_id,
+                block_idx: b_idx,
+                comment_idx: Some(0),
+                default_flags: BlockFlags::TODO,
+            }));
+            let _ = app.update(Message::BlockFlag(BlockFlagAction::DeleteComment));
+            let _ = model.active_doc_mut().remove_block_comment(b_idx, 0);
         }
         _ => {}
     }

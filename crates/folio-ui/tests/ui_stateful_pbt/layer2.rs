@@ -12,8 +12,9 @@ use folio_cite::{BibliographyPlacement, CitationStyle};
 use folio_core::{DocPos, KeymapMode};
 use folio_typo::AlignmentMode;
 use folio_ui::app::{
-    FileMenuSubmenu, FolioApp, LeftDrawer, Message, RightDrawer, SELECTION_LINK_BUTTON_ID,
-    SELECTION_LINK_INPUT_ID, SELECTION_TOOLBAR_ID, SettingsTab,
+    BLOCK_MENU_EDIT_TODO_NOTE_ID, BLOCK_MENU_TOGGLE_TODO_ID, BlockFlagAction, FileMenuSubmenu,
+    FolioApp, LeftDrawer, MARGIN_COMMENT_EDITOR_ID, MARGIN_COMMENT_INPUT_ID, Message, RightDrawer,
+    SELECTION_LINK_BUTTON_ID, SELECTION_LINK_INPUT_ID, SELECTION_TOOLBAR_ID, SettingsTab,
 };
 use folio_ui::{DocumentSignal, PaneId, PaneRect, PaperTheme, VisibleBlockRect, VisibleLinkRect};
 use iced::{Event, Point, Rectangle, Settings as IcedSettings, Size, keyboard, mouse};
@@ -57,6 +58,7 @@ enum ViewInteraction {
     },
     HoverAndActivateUnfocusedLink(usize),
     EditSelectionLinkWithShiftAndColon,
+    FlagBlockAndEditMarginComment(usize),
     EditActiveDocAndVerifyView(usize),
     PressEscapeKey,
 }
@@ -124,6 +126,7 @@ fn arb_view_interaction() -> impl Strategy<Value = ViewInteraction> {
         1 => (0usize..4).prop_map(ViewInteraction::EditActiveDocAndVerifyView),
         2 => (0usize..3).prop_map(ViewInteraction::HoverAndActivateUnfocusedLink),
         2 => Just(ViewInteraction::EditSelectionLinkWithShiftAndColon),
+        2 => (0usize..3).prop_map(ViewInteraction::FlagBlockAndEditMarginComment),
         1 => Just(ViewInteraction::PressEscapeKey),
     ]
 }
@@ -1340,6 +1343,110 @@ fn run_selection_link_shift_interaction(app: &mut FolioApp, step: usize) {
     );
 }
 
+fn run_flag_block_margin_comment_interaction(app: &mut FolioApp, step: usize, choice: usize) {
+    dismiss_overlays_via_ui(app);
+    let pid = app.workspace.focused_pane;
+    let canvas_id = format!("workspace-pane-canvas-{}", pid.0);
+    let cb = {
+        let mut sim = build_sim(app);
+        sim.find(iced_test::selector::id(canvas_id))
+            .expect("focused pane canvas bounds")
+            .bounds()
+    };
+    let prose_w = (cb.width - 280.0).clamp(180.0, 620.0);
+    app.set_visible_blocks_for_tests(
+        vec![VisibleBlockRect {
+            block_idx: 0,
+            block_type: folio_core::BlockType::Text,
+            x: 48.0,
+            y: 56.0,
+            width: prose_w,
+            height: 36.0,
+            grip_y: 60.0,
+            content_indent_x: 0.0,
+            content_top_pad_y: 0.0,
+        }],
+        cb.width,
+        cb.height,
+    );
+
+    let had_todo = app
+        .inspect_ui_state()
+        .active_doc_block_annotations
+        .first()
+        .is_some_and(|a| a.has_flag(folio_core::BlockFlags::TODO));
+
+    // Open Block Menu on block 0 and click Flag Todo / Clear Todo via real Simulator click.
+    let _ = app.update(Message::BlockGripperPress(pid, 0, 64.0, 80.0));
+    let _ = app.update(Message::BlockDragRelease);
+    click_id_through_view(app, BLOCK_MENU_TOGGLE_TODO_ID).expect("click Block Menu Flag Todo");
+    let now_todo = app
+        .inspect_ui_state()
+        .active_doc_block_annotations
+        .first()
+        .is_some_and(|a| a.has_flag(folio_core::BlockFlags::TODO));
+    assert_eq!(
+        now_todo, !had_todo,
+        "step {step}: Block Menu Flag Todo must toggle BlockFlags::TODO"
+    );
+    if !now_todo {
+        return;
+    }
+
+    // Re-open Block Menu and click Add/Edit Todo note -> opens inline margin comment editor.
+    let _ = app.update(Message::BlockGripperPress(pid, 0, 64.0, 80.0));
+    let _ = app.update(Message::BlockDragRelease);
+    click_id_through_view(app, BLOCK_MENU_EDIT_TODO_NOTE_ID)
+        .expect("click Block Menu Edit Todo note");
+    assert!(!app.is_editor_focused());
+    {
+        let mut sim = build_sim(app);
+        assert!(sim.find(iced_test::selector::id(MARGIN_COMMENT_EDITOR_ID)).is_ok());
+    }
+
+    // Tree::diff stability across hover / Shift while the inline comment input is open.
+    let mut tree = {
+        let v = app.view();
+        iced::advanced::widget::Tree::new(&v)
+    };
+    let mut before_ptrs = Vec::new();
+    collect_tree_stateful_ptrs(&tree, &mut Vec::new(), &mut before_ptrs);
+    let _ = app.update(Message::BlockFlag(BlockFlagAction::HoverDeck(Some((pid, 0)))));
+    let _ = app.update(Message::ShiftHeldChanged(true));
+    {
+        let v = app.view();
+        tree.diff(&v);
+    }
+    let mut after_ptrs = Vec::new();
+    collect_tree_stateful_ptrs(&tree, &mut Vec::new(), &mut after_ptrs);
+    assert!(
+        before_ptrs.iter().all(|e| after_ptrs.contains(e)),
+        "step {step}: hover/Shift wiped stateful widget Tree slots while margin comment input was open"
+    );
+    let _ = app.update(Message::ShiftHeldChanged(false));
+    let _ = app.update(Message::BlockFlag(BlockFlagAction::HoverDeck(None)));
+
+    let notes = ["Verify quote page", "Tighten closing claim", "Check figure units"];
+    let note = notes[choice % notes.len()];
+    replace_text_in_input_via_ui(app, MARGIN_COMMENT_INPUT_ID, note);
+    click_text_through_view(app, "Save").expect("click Save margin note");
+    assert!(app.is_editor_focused());
+    assert!(
+        app.inspect_ui_state().active_doc_block_annotations[0]
+            .comments()
+            .iter()
+            .any(|c| c.text == note),
+        "step {step}: saving margin note must persist on block 0"
+    );
+    let mut sim = build_sim(app);
+    let wide_gutter = cb.width - (48.0 + prose_w + 18.0) - 14.0 >= 160.0;
+    if wide_gutter {
+        assert!(sim.find(iced_test::selector::id("margin-comment-card-0-0")).is_ok());
+    } else {
+        assert!(sim.find(iced_test::selector::id("margin-comment-pill-0")).is_ok());
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig {
         cases: env_cases("FOLIO_PBT_L2_CASES", 24),
@@ -1395,6 +1502,9 @@ proptest! {
                 }
                 ViewInteraction::EditSelectionLinkWithShiftAndColon => {
                     run_selection_link_shift_interaction(&mut app, step);
+                }
+                ViewInteraction::FlagBlockAndEditMarginComment(choice) => {
+                    run_flag_block_margin_comment_interaction(&mut app, step, *choice);
                 }
                 _ => run_sidebar_and_editor_interaction(&mut app, step, interaction),
             }

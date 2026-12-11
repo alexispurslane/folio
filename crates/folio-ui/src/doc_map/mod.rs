@@ -17,7 +17,7 @@ pub use virtual_map::{
 pub use widget::{UnifiedDocumentMap, UnifiedDocumentMapHandlers, UnifiedDocumentMapView};
 
 use crate::match_review::{MatchAnchor, MatchMinimapWord};
-use folio_core::{BlockData, CalloutKind, DocumentBuffer};
+use folio_core::{BlockData, BlockFlags, CalloutKind, DocumentBuffer};
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 
@@ -48,7 +48,6 @@ pub enum DocumentMapBlockKind {
     Paragraph,
     Quote,
     Callout { kind: CalloutKind },
-    Todo,
     BulletItem,
     NumberedItem,
     Code { line_count: u8 },
@@ -72,6 +71,8 @@ pub struct DocumentMapBlock {
     pub block_matches: Vec<usize>,
     /// True when a secondary highlight channel (e.g. spellcheck) marks this block.
     pub has_secondary_match: bool,
+    /// Per-block flags (such as `Todo` or `Critique`) rendered as left-edge margin accents.
+    pub flags: BlockFlags,
 }
 
 /// Feature-agnostic document map snapshot covering every block in a `DocumentBuffer`.
@@ -114,11 +115,6 @@ pub enum DocumentMapItemVisual {
         kind: CalloutKind,
         x: f32,
         width: f32,
-    },
-    Todo {
-        x: f32,
-        width: f32,
-        height: f32,
     },
     BulletItem {
         marker_x: f32,
@@ -177,6 +173,7 @@ pub struct DocumentMapItem {
     pub first_match: Option<usize>,
     pub has_match_indices: Vec<usize>,
     pub has_secondary_match: bool,
+    pub flags: BlockFlags,
     pub visual: DocumentMapItemVisual,
 }
 
@@ -297,7 +294,6 @@ pub(super) fn classify_block_kind(
         BlockData::Text { .. } => DocumentMapBlockKind::Paragraph,
         BlockData::Quote { .. } => DocumentMapBlockKind::Quote,
         BlockData::Callout { kind, .. } => DocumentMapBlockKind::Callout { kind: *kind },
-        BlockData::Todo { .. } => DocumentMapBlockKind::Todo,
         BlockData::BulletItem { .. } => DocumentMapBlockKind::BulletItem,
         BlockData::NumberedItem { .. } => DocumentMapBlockKind::NumberedItem,
         BlockData::Code { code, .. } => {
@@ -396,6 +392,7 @@ pub fn build_document_map_with_secondary(
             words,
             block_matches,
             has_secondary_match,
+            flags: block.annotations.flags(),
         });
     }
 
@@ -532,6 +529,7 @@ pub(super) struct HeadingItemSpec<'a> {
     pub collapsed_matches: CollapsedMatchSummary,
     pub block_matches: Vec<usize>,
     pub has_secondary_match: bool,
+    pub flags: BlockFlags,
     pub has_prev_item: bool,
     pub y: f32,
     pub pill_pos: usize,
@@ -573,6 +571,7 @@ pub(super) fn build_heading_item(spec: HeadingItemSpec<'_>) -> (DocumentMapItem,
         first_match: spec.block_matches.first().copied(),
         has_match_indices: spec.block_matches,
         has_secondary_match: spec.has_secondary_match,
+        flags: spec.flags,
         visual: DocumentMapItemVisual::Heading {
             level: spec.level,
             title: spec.title.to_owned(),
@@ -596,6 +595,7 @@ pub(super) struct BodyItemSpec<'a> {
     pub words: &'a [MatchMinimapWord],
     pub block_matches: Vec<usize>,
     pub has_secondary_match: bool,
+    pub flags: BlockFlags,
     pub block_x: f32,
     pub max_x: f32,
     pub y_top: f32,
@@ -720,6 +720,7 @@ pub(super) fn build_body_item(
         first_match: spec.block_matches.first().copied(),
         has_match_indices: spec.block_matches,
         has_secondary_match: spec.has_secondary_match,
+        flags: spec.flags,
         visual,
     };
     Some((item, y_bot + BLOCK_GAP))
@@ -793,17 +794,6 @@ fn layout_non_prose_map_item(
             let x = block_x + (avail_w - w) * 0.5;
             Some((y_top + 9.0, DocumentMapItemVisual::Divider { x, width: w }))
         }
-        DocumentMapBlockKind::Todo => {
-            let h = 28.0;
-            Some((
-                y_top + h,
-                DocumentMapItemVisual::Todo {
-                    x: block_x,
-                    width: avail_w,
-                    height: h,
-                },
-            ))
-        }
         _ => None,
     }
 }
@@ -837,6 +827,7 @@ impl<'a> LayoutCursor<'a> {
             collapsed_matches,
             block_matches: blk.block_matches.clone(),
             has_secondary_match: blk.has_secondary_match,
+            flags: blk.flags,
             has_prev_item: !self.items.is_empty(),
             y: self.y,
             pill_pos: self.pills.len(),
@@ -855,6 +846,7 @@ impl<'a> LayoutCursor<'a> {
                 words: &blk.words,
                 block_matches: blk.block_matches.clone(),
                 has_secondary_match: blk.has_secondary_match,
+                flags: blk.flags,
                 block_x,
                 max_x: self.max_x,
                 y_top: self.y,

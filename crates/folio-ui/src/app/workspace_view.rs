@@ -2,6 +2,9 @@
 
 use super::block_export::BlockExportKind;
 use super::video_ops::VideoPlayerAction;
+use super::margin_comments::{
+    MarginViewportSlice, VisibleCommentAnchor, collect_visible_comment_anchors,
+};
 use super::{FolioApp, Message};
 use crate::doc_widget::{DocumentWidget, DocumentWidgetFlags, LiveTabModel, UnclampedPin};
 use crate::icons;
@@ -160,10 +163,12 @@ impl FolioApp {
             hover_stack = hover_stack.push(gripper);
         }
 
+        let margin_comments_layer = self.view_pane_margin_comments(pane_id, active_tab_arc);
         let popups_stack = self.view_pane_popups(pane_id, active_entry, active_tab_arc);
         let layers = stack![
             media_stack.width(Length::Fill).height(Length::Fill),
             hover_stack.width(Length::Fill).height(Length::Fill),
+            margin_comments_layer,
             popups_stack,
         ];
 
@@ -281,6 +286,43 @@ impl FolioApp {
             .into()
     }
 
+    fn view_pane_margin_comments<'a>(
+        &'a self,
+        pane_id: PaneId,
+        active_tab_arc: Option<&'a Arc<Mutex<LiveTabModel>>>,
+    ) -> Element<'a, Message> {
+        let (vp_w_pane, vp_h_pane, comment_anchors): (f32, f32, Vec<VisibleCommentAnchor>) =
+            active_tab_arc
+                .and_then(|arc| arc.lock().ok())
+                .map(|t| {
+                    let vw = t.last_viewport_width;
+                    let vh = t.last_viewport_height;
+                    let anchors = t.doc.read(|doc| {
+                        collect_visible_comment_anchors(
+                            doc,
+                            &t.visible_blocks,
+                            MarginViewportSlice {
+                                scroll_y: t.scroll_y,
+                                vp_w: vw,
+                                vp_h: vh,
+                                typo: &self.typo,
+                            },
+                        )
+                    });
+                    (vw, vh, anchors)
+                })
+                .unwrap_or((1200.0, 800.0, Vec::new()));
+        let hovered_block_idx = self
+            .hovered_block
+            .and_then(|(hp, br)| (hp == pane_id).then_some(br.block_idx));
+        self.view_margin_comments_layer(
+            pane_id,
+            &comment_anchors,
+            hovered_block_idx,
+            iced::Size::new(vp_w_pane, vp_h_pane),
+        )
+    }
+
     fn view_pane_document_canvas<'a>(
         &'a self,
         pane_id: PaneId,
@@ -298,6 +340,7 @@ impl FolioApp {
             || self.block_menu.is_some()
             || self.context_menu.is_some()
             || self.block_export_menu.is_some()
+            || self.comment_editor.is_some()
             || self.selection_toolbar.link_editor_open;
 
         let Some(tab_arc) = active_tab_arc else {
@@ -355,6 +398,7 @@ impl FolioApp {
             || self.context_menu.is_some()
             || self.block_menu.is_some()
             || self.block_export_menu.is_some()
+            || self.comment_editor.is_some()
             || self.selection_toolbar.link_editor_open
             || self.input.shift_held;
         if chrome_blocked {
@@ -582,7 +626,7 @@ impl FolioApp {
         let block_menu_slot = if let Some(ref menu) = self.block_menu
             && menu.pane_id == pane_id
         {
-            let (selected_count, uniform_type) =
+            let (selected_count, uniform_type, block_flags) =
                 block_menu_selection_summary(active_tab_arc, menu.block_idx);
             let min_menu_x = 44.0_f32;
             let px = menu.x.clamp(min_menu_x, (vp_w - 332.0).max(min_menu_x));
@@ -591,6 +635,7 @@ impl FolioApp {
                 menu,
                 selected_count,
                 uniform_type,
+                block_flags,
             )))
             .x(px)
             .y(py)
@@ -643,6 +688,19 @@ impl FolioApp {
             empty_stack_slot()
         };
 
+        let comment_editor_slot = if let Some(ref ed) = self.comment_editor
+            && ed.pane_id == pane_id
+        {
+            let anchor_xy = comment_editor_anchor_xy(active_tab_arc, ed.block_idx, &self.typo, vp_w);
+            stack![
+                dismiss_backdrop(),
+                self.view_margin_comment_editor(ed, anchor_xy, vp_w),
+            ]
+            .into()
+        } else {
+            empty_stack_slot()
+        };
+
         stack![
             citation_slot,
             autocomplete_slot,
@@ -650,6 +708,7 @@ impl FolioApp {
             block_menu_slot,
             block_export_slot,
             selection_toolbar_slot,
+            comment_editor_slot,
             drop_zone_slot,
         ]
         .width(Length::Fill)
@@ -836,15 +895,39 @@ fn dismiss_backdrop<'a>() -> Element<'a, Message> {
     .into()
 }
 
+fn comment_editor_anchor_xy(
+    active_tab_arc: Option<&Arc<Mutex<LiveTabModel>>>,
+    block_idx: usize,
+    typo: &folio_typo::TypographyConfig,
+    vp_w: f32,
+) -> (f32, f32) {
+    if let Some(tab_arc) = active_tab_arc
+        && let Ok(t) = tab_arc.lock()
+    {
+        if let Some(br) = t.visible_blocks.iter().find(|r| r.block_idx == block_idx) {
+            return (br.x + br.width, br.y);
+        }
+        let frame_typo = folio_typo::clamped_frame_typography(typo, vp_w.max(240.0));
+        let margin_x = ((vp_w - frame_typo.measure_px) * 0.5).max(48.0);
+        let y = t.doc.read(|d| {
+            let idx = block_idx.min(d.block_count().saturating_sub(1));
+            (d.block_y_offset(idx) + f64::from(crate::render_list::DOCUMENT_TOP_PADDING_PX)
+                - t.scroll_y) as f32
+        });
+        return (margin_x + frame_typo.measure_px, y);
+    }
+    (vp_w * 0.7, 96.0)
+}
+
 fn block_menu_selection_summary(
     active_tab_arc: Option<&Arc<Mutex<LiveTabModel>>>,
     fallback_block: usize,
-) -> (usize, Option<BlockType>) {
+) -> (usize, Option<BlockType>, (folio_core::BlockFlags, bool)) {
     let Some(tab_arc) = active_tab_arc else {
-        return (1, Some(BlockType::Text));
+        return (1, Some(BlockType::Text), (folio_core::BlockFlags::EMPTY, false));
     };
     let Ok(t) = tab_arc.lock() else {
-        return (1, Some(BlockType::Text));
+        return (1, Some(BlockType::Text), (folio_core::BlockFlags::EMPTY, false));
     };
     let indices: Vec<usize> = if t.selected_blocks.is_empty() {
         vec![fallback_block]
@@ -852,16 +935,26 @@ fn block_menu_selection_summary(
         t.selected_blocks.iter().copied().collect()
     };
     let count = indices.len().max(1);
-    let utype = t.doc.read(|d| {
+    let (utype, flags, has_todo_comment) = t.doc.read(|d| {
+        let fb = fallback_block.min(d.block_count().saturating_sub(1));
+        let ann = &d.block(fb).annotations;
+        let flags = ann.flags();
+        let has_todo_comment = ann
+            .comments()
+            .iter()
+            .any(|c| c.flags.contains(folio_core::BlockFlags::TODO));
         let first = indices
             .first()
             .copied()
             .filter(|&i| i < d.block_count())
-            .map(|i| d.block(i).data.block_type())?;
-        let all_same = indices
-            .iter()
-            .all(|&i| i < d.block_count() && d.block(i).data.block_type() == first);
-        all_same.then_some(first)
+            .map(|i| d.block(i).data.block_type());
+        let utype = first.and_then(|ft| {
+            let all_same = indices
+                .iter()
+                .all(|&i| i < d.block_count() && d.block(i).data.block_type() == ft);
+            all_same.then_some(ft)
+        });
+        (utype, flags, has_todo_comment)
     });
-    (count, utype)
+    (count, utype, (flags, has_todo_comment))
 }

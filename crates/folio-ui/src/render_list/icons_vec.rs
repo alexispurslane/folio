@@ -1,5 +1,5 @@
 //! Crisp geometric `zeno` vector icons rasterized directly into `GlyphAtlas` at physical DPI
-//! for in-canvas semantic block headers (GFM Callouts) and placeholders (Todo warning cone).
+//! for in-canvas semantic block headers (GFM Callouts).
 
 use folio_core::CalloutKind;
 use zeno::{Command, Vector};
@@ -10,9 +10,6 @@ pub(super) const ICON_CALLOUT_TIP: u32 = 2;
 pub(super) const ICON_CALLOUT_IMPORTANT: u32 = 3;
 pub(super) const ICON_CALLOUT_WARNING: u32 = 4;
 pub(super) const ICON_CALLOUT_CAUTION: u32 = 5;
-pub(super) const ICON_TODO_CONE_BASE: u32 = 6;
-pub(super) const ICON_TODO_CONE_BODY: u32 = 7;
-pub(super) const ICON_TODO_CONE_STRIPE: u32 = 8;
 
 fn push_circle(cmds: &mut Vec<Command>, cx: f32, cy: f32, r: f32) {
     // 4-segment cubic Bezier circle approximation (`k = 0.55228475`).
@@ -132,42 +129,4 @@ pub(super) fn callout_icon_spec(kind: CalloutKind) -> (u32, f32, Vec<Command>) {
             (ICON_CALLOUT_CAUTION, 2.0, cmds)
         }
     }
-}
-
-/// Returns three layered filled `zeno` paths `(base, cone_body, reflective_stripes)` in `24x24`
-/// icon coordinates for the centered warning traffic cone on Todo placeholder blocks.
-pub(super) fn todo_cone_layers() -> [(u32, Vec<Command>); 3] {
-    let base = vec![
-        Command::MoveTo(Vector::new(3.0, 19.2)),
-        Command::LineTo(Vector::new(21.0, 19.2)),
-        Command::LineTo(Vector::new(21.6, 21.8)),
-        Command::LineTo(Vector::new(2.4, 21.8)),
-        Command::Close,
-    ];
-    let body = vec![
-        Command::MoveTo(Vector::new(10.6, 2.5)),
-        Command::LineTo(Vector::new(13.4, 2.5)),
-        Command::LineTo(Vector::new(18.4, 19.2)),
-        Command::LineTo(Vector::new(5.6, 19.2)),
-        Command::Close,
-    ];
-    let stripes = vec![
-        // Upper reflective band clipped to the exact cone slope.
-        Command::MoveTo(Vector::new(9.0, 7.8)),
-        Command::LineTo(Vector::new(15.0, 7.8)),
-        Command::LineTo(Vector::new(15.75, 10.3)),
-        Command::LineTo(Vector::new(8.25, 10.3)),
-        Command::Close,
-        // Lower reflective band clipped to the exact cone slope.
-        Command::MoveTo(Vector::new(7.45, 13.0)),
-        Command::LineTo(Vector::new(16.55, 13.0)),
-        Command::LineTo(Vector::new(17.3, 15.5)),
-        Command::LineTo(Vector::new(6.7, 15.5)),
-        Command::Close,
-    ];
-    [
-        (ICON_TODO_CONE_BASE, base),
-        (ICON_TODO_CONE_BODY, body),
-        (ICON_TODO_CONE_STRIPE, stripes),
-    ]
 }

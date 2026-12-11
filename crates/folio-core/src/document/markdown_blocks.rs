@@ -1,5 +1,9 @@
 use super::block::{BlockData, CalloutKind, parse_image_markdown};
 use super::block_text::BlockText;
+use super::flags::{
+    AnnotatedBlock, consume_leading_annotations, is_folio_annotation_line,
+    is_multiline_folio_comment_open,
+};
 use super::video_md::parse_video_markdown;
 use std::thread;
 
@@ -57,13 +61,7 @@ pub(super) fn parse_single_line_or_text(line: &str) -> BlockData {
         if let Some((kind, rest)) = parse_gfm_callout_marker(body) {
             return BlockData::callout(kind, rest);
         }
-        if let Some(note) = parse_gfm_todo_marker(body) {
-            return BlockData::todo(note);
-        }
         return BlockData::quote(body);
-    }
-    if let Some(note) = parse_todo_comment(trimmed) {
-        return BlockData::todo(note);
     }
     if let Some((caption, path)) = parse_video_markdown(trimmed) {
         return BlockData::Video {
@@ -88,19 +86,37 @@ pub(super) fn parse_single_line_or_text(line: &str) -> BlockData {
 /// Parses a full Markdown document into clean typed Notion-style `BlockData` blocks,
 /// automatically fanning out across `available_parallelism()` threads on large documents.
 pub fn parse_markdown_to_blocks(md: &str) -> Vec<BlockData> {
+    parse_markdown_to_annotated_blocks(md)
+        .into_iter()
+        .map(|b| b.data)
+        .collect()
+}
+
+/// Parses a full Markdown document sequentially into `BlockData` blocks.
+pub fn parse_markdown_to_blocks_sequential(md: &str) -> Vec<BlockData> {
+    parse_markdown_to_annotated_blocks_sequential(md)
+        .into_iter()
+        .map(|b| b.data)
+        .collect()
+}
+
+/// Parses a full Markdown document into [`AnnotatedBlock`]s (typed blocks plus structured
+/// `<!-- folio:flags ... -->` and `<!-- folio:comment ... -->` annotations), fanning out
+/// across `available_parallelism()` threads on large documents.
+pub fn parse_markdown_to_annotated_blocks(md: &str) -> Vec<AnnotatedBlock> {
     let worker_count = parallel_worker_count(md.len());
     if worker_count <= 1 {
-        return parse_markdown_to_blocks_sequential(md);
+        return parse_markdown_to_annotated_blocks_sequential(md);
     }
     let chunks = split_markdown_safe_chunks(md, worker_count);
     if chunks.len() <= 1 {
-        return parse_markdown_to_blocks_sequential(md);
+        return parse_markdown_to_annotated_blocks_sequential(md);
     }
 
-    let per_chunk: Vec<Vec<BlockData>> = thread::scope(|scope| {
+    let per_chunk: Vec<Vec<AnnotatedBlock>> = thread::scope(|scope| {
         let handles: Vec<_> = chunks
             .into_iter()
-            .map(|slice| scope.spawn(move || parse_markdown_slice(slice)))
+            .map(|slice| scope.spawn(move || parse_markdown_slice_annotated(slice)))
             .collect();
         handles
             .into_iter()
@@ -110,9 +126,9 @@ pub fn parse_markdown_to_blocks(md: &str) -> Vec<BlockData> {
 
     let total: usize = per_chunk.iter().map(Vec::len).sum();
     if total == 0 {
-        return vec![BlockData::Text {
+        return vec![AnnotatedBlock::plain(BlockData::Text {
             text: BlockText::new(),
-        }];
+        })];
     }
     let mut out = Vec::with_capacity(total);
     for chunk in per_chunk {
@@ -121,13 +137,13 @@ pub fn parse_markdown_to_blocks(md: &str) -> Vec<BlockData> {
     out
 }
 
-/// Parses a full Markdown document sequentially (used for small files and differential tests).
-pub fn parse_markdown_to_blocks_sequential(md: &str) -> Vec<BlockData> {
-    let mut out = parse_markdown_slice(md);
+/// Parses a full Markdown document sequentially into [`AnnotatedBlock`]s.
+pub fn parse_markdown_to_annotated_blocks_sequential(md: &str) -> Vec<AnnotatedBlock> {
+    let mut out = parse_markdown_slice_annotated(md);
     if out.is_empty() {
-        out.push(BlockData::Text {
+        out.push(AnnotatedBlock::plain(BlockData::Text {
             text: BlockText::new(),
-        });
+        }));
     }
     out
 }
@@ -149,6 +165,7 @@ enum DelimScanState {
     Fence { ch: u8, len: usize },
     Latex,
     LegacyBib,
+    FolioComment,
 }
 
 /// Splits `md` into up to `target_chunks` byte slices strictly at top-level blank lines outside
@@ -235,6 +252,13 @@ fn advance_delim_state(state: DelimScanState, trimmed: &str) -> DelimScanState {
                 state
             }
         }
+        DelimScanState::FolioComment => {
+            if trimmed == "-->" {
+                DelimScanState::Normal
+            } else {
+                state
+            }
+        }
     }
 }
 
@@ -252,11 +276,12 @@ fn enter_delim_state(trimmed: &str) -> DelimScanState {
         b'<' if trimmed.starts_with(crate::markdown::BIBLIOGRAPHY_START) => {
             DelimScanState::LegacyBib
         }
+        b'<' if is_multiline_folio_comment_open(trimmed) => DelimScanState::FolioComment,
         _ => DelimScanState::Normal,
     }
 }
 
-pub(super) fn parse_markdown_slice(md: &str) -> Vec<BlockData> {
+pub(super) fn parse_markdown_slice_annotated(md: &str) -> Vec<AnnotatedBlock> {
     if md.is_empty() {
         return Vec::new();
     }
@@ -265,7 +290,7 @@ pub(super) fn parse_markdown_slice(md: &str) -> Vec<BlockData> {
         return Vec::new();
     }
 
-    let mut out: Vec<BlockData> = Vec::with_capacity(lines.len() / 2);
+    let mut out: Vec<AnnotatedBlock> = Vec::with_capacity(lines.len() / 2);
     let mut i = 0usize;
 
     while i < lines.len() {
@@ -278,8 +303,24 @@ pub(super) fn parse_markdown_slice(md: &str) -> Vec<BlockData> {
             skip_legacy_bibliography(&lines, &mut i);
             continue;
         }
-        if let Some(block) = parse_next_block(&lines, &mut i) {
-            out.push(block);
+        let annotations = if is_folio_annotation_line(trimmed) {
+            consume_leading_annotations(&lines, &mut i)
+        } else {
+            Default::default()
+        };
+        if !annotations.is_empty() && (i >= lines.len() || lines[i].trim().is_empty()) {
+            out.push(AnnotatedBlock::annotated(
+                BlockData::Text {
+                    text: BlockText::new(),
+                },
+                annotations,
+            ));
+            continue;
+        }
+        if i < lines.len()
+            && let Some(block) = parse_next_block(&lines, &mut i)
+        {
+            out.push(AnnotatedBlock::annotated(block, annotations));
         }
     }
 
@@ -329,10 +370,6 @@ fn parse_next_block(lines: &[&str], i: &mut usize) -> Option<BlockData> {
     if is_thematic_break(trimmed) {
         *i += 1;
         return Some(BlockData::Divider);
-    }
-    if let Some(note) = parse_todo_comment(trimmed) {
-        *i += 1;
-        return Some(BlockData::todo(note));
     }
     if let Some((level, text)) = strip_heading_prefix(trimmed) {
         *i += 1;
@@ -432,10 +469,6 @@ fn parse_blockquote_block(lines: &[&str], i: &mut usize) -> BlockData {
         let body = join_quote_rest(first_rest, &slice[1..]);
         return BlockData::callout(kind, body);
     }
-    if let Some(first_rest) = parse_gfm_todo_marker(first_body) {
-        let body = join_quote_rest(first_rest, &slice[1..]);
-        return BlockData::todo(body);
-    }
     if slice.len() == 1 {
         return BlockData::quote(first_body);
     }
@@ -461,42 +494,6 @@ pub(super) fn parse_gfm_callout_marker(s: &str) -> Option<(CalloutKind, &str)> {
         Some((kind, ""))
     } else if after.as_bytes()[0].is_ascii_whitespace() {
         Some((kind, after.trim_start()))
-    } else {
-        None
-    }
-}
-
-/// Parses `<!-- TODO -->` or `<!-- TODO: single-line note -->` HTML comment blocks.
-pub(super) fn parse_todo_comment(trimmed: &str) -> Option<&str> {
-    let inner = trimmed.strip_prefix("<!--")?.strip_suffix("-->")?.trim();
-    if !inner.get(..4)?.eq_ignore_ascii_case("todo") {
-        return None;
-    }
-    let after = &inner[4..];
-    if after.is_empty() {
-        Some("")
-    } else if let Some(rest) = after.strip_prefix(':') {
-        Some(rest.trim())
-    } else if after.as_bytes()[0].is_ascii_whitespace() {
-        Some(after.trim_start())
-    } else {
-        None
-    }
-}
-
-/// Parses a `[!TODO]` marker at the start of a blockquote line, returning its trailing note.
-pub(super) fn parse_gfm_todo_marker(s: &str) -> Option<&str> {
-    let trimmed = s.trim_start();
-    let rest = trimmed.strip_prefix("[!")?;
-    let close = rest.find(']')?;
-    if !rest[..close].eq_ignore_ascii_case("todo") {
-        return None;
-    }
-    let after = &rest[close + 1..];
-    if after.is_empty() {
-        Some("")
-    } else if after.as_bytes()[0].is_ascii_whitespace() {
-        Some(after.trim_start())
     } else {
         None
     }
@@ -560,6 +557,7 @@ fn is_paragraph_boundary(lines: &[&str], idx: usize) -> bool {
         || strip_bullet_prefix(t).is_some()
         || strip_numbered_prefix(t).is_some()
         || t.starts_with('>')
+        || is_folio_annotation_line(t)
         || (idx + 1 < lines.len() && l.contains('|') && is_gfm_separator_row(lines[idx + 1]))
 }
 

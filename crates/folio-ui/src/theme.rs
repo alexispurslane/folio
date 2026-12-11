@@ -143,40 +143,27 @@ impl ThemePalette {
         }
     }
 
-    /// Returns accessible warning-outline and centered traffic-cone colors for a Todo block.
-    pub fn todo_colors(self) -> TodoVisualColors {
+    /// Returns accessible accent color for one per-block [`folio_core::BlockFlagKind`].
+    pub fn flag_accent_color(self, kind: folio_core::BlockFlagKind) -> [f32; 4] {
         let dark = (0.2126 * self.paper[0] + 0.7152 * self.paper[1] + 0.0722 * self.paper[2]) < 0.4;
-        if dark {
-            TodoVisualColors {
-                outline: [0.890, 0.600, 0.195, 1.0],
-                active_outline: [0.975, 0.675, 0.245, 1.0],
-                surface_tint: mix_rgb(self.paper, [0.93, 0.62, 0.18, 1.0], 0.095),
-                cone_orange: [0.955, 0.545, 0.185, 1.0],
-                cone_stripe: [0.965, 0.955, 0.935, 1.0],
-                cone_base: [0.745, 0.375, 0.125, 1.0],
-            }
-        } else {
-            TodoVisualColors {
-                outline: [0.820, 0.475, 0.095, 1.0],
-                active_outline: [0.895, 0.425, 0.065, 1.0],
-                surface_tint: mix_rgb(self.paper, [0.89, 0.56, 0.12, 1.0], 0.065),
-                cone_orange: [0.875, 0.415, 0.085, 1.0],
-                cone_stripe: [0.992, 0.988, 0.980, 1.0],
-                cone_base: [0.545, 0.255, 0.060, 1.0],
-            }
+        match (kind, dark) {
+            (folio_core::BlockFlagKind::Todo, false) => self.search_minimap_pill,
+            (folio_core::BlockFlagKind::Todo, true) => self.search_minimap_pill,
+            (folio_core::BlockFlagKind::Critique, false) => [0.145, 0.388, 0.855, 1.0],
+            (folio_core::BlockFlagKind::Critique, true) => [0.455, 0.706, 0.988, 1.0],
         }
     }
-}
 
-/// Theme-derived colors for a Todo placeholder block (warning outline + centered traffic cone).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct TodoVisualColors {
-    pub outline: [f32; 4],
-    pub active_outline: [f32; 4],
-    pub surface_tint: [f32; 4],
-    pub cone_orange: [f32; 4],
-    pub cone_stripe: [f32; 4],
-    pub cone_base: [f32; 4],
+    /// Returns the primary accent color for a block's or comment's [`folio_core::BlockFlags`].
+    pub fn primary_flag_accent(self, flags: folio_core::BlockFlags) -> [f32; 4] {
+        if flags.contains(folio_core::BlockFlags::TODO) {
+            self.flag_accent_color(folio_core::BlockFlagKind::Todo)
+        } else if flags.contains(folio_core::BlockFlags::CRITIQUE) {
+            self.flag_accent_color(folio_core::BlockFlagKind::Critique)
+        } else {
+            self.accent
+        }
+    }
 }
 
 /// sRGB floating-point `[r, g, b, a]` colors shared by the wgpu renderer and Iced chrome.

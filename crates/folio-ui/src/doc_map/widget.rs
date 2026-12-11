@@ -1,6 +1,6 @@
 use super::draw_blocks::{
     draw_callout_frame, draw_code_item, draw_image_item, draw_latex_item, draw_table_item,
-    draw_todo_item, draw_video_item, fill_bordered_quad, fill_simple_quad,
+    draw_video_item, fill_bordered_quad, fill_simple_quad,
 };
 use super::virtual_map::{
     CollapsedIndex, DocumentMapBacking, DocumentMapCamera, DocumentMapFrame, DocumentMapSource,
@@ -718,13 +718,6 @@ fn draw_item<Renderer>(
                 draw_pill(renderer, pill, origin, dp);
             }
         }
-        DocumentMapItemVisual::Todo { x, width, height } => {
-            let rect = Rectangle::new(
-                Point::new(bounds.x + x, bounds.y + item.y_top),
-                Size::new(width, height),
-            );
-            draw_todo_item(renderer, rect, hit, dp);
-        }
         DocumentMapItemVisual::BulletItem { marker_x } => {
             fill_simple_quad(
                 renderer,
@@ -806,6 +799,18 @@ fn draw_item<Renderer>(
                 0.5,
             );
         }
+    }
+    if !item.flags.is_empty() {
+        let col = dp.palette.primary_flag_accent(item.flags);
+        fill_simple_quad(
+            renderer,
+            Rectangle::new(
+                Point::new(bounds.x + 4.0, bounds.y + item.y_top),
+                Size::new(2.5, (item.y_bot - item.y_top).max(4.0)),
+            ),
+            Color::from_rgba(col[0], col[1], col[2], col[3]),
+            1.25,
+        );
     }
 }
 

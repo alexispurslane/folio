@@ -17,8 +17,8 @@ use folio_spell::{ActiveWordGhost, SharedSpellCache};
 use folio_typo::{
     AlignmentMode, ArticleFont, BULLET_INDENT_PX, CALLOUT_BLOCK_GAP_PX, CALLOUT_BOTTOM_PAD_PX,
     CALLOUT_HEADER_H_PX, CALLOUT_PAD_X_PX, GlyphAtlas, MathLayoutEngine, NUMBERED_INDENT_PX,
-    ParagraphLayoutEngine, QUOTE_INDENT_PX, RasterMode, Rect, SharedBlockCache, TODO_NOTE_Y_PX,
-    TODO_PAD_X_PX, TypographyConfig, clamped_frame_typography, effective_block_typography,
+    ParagraphLayoutEngine, QUOTE_INDENT_PX, RasterMode, Rect, SharedBlockCache, TypographyConfig,
+    clamped_frame_typography, effective_block_typography,
 };
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
@@ -26,7 +26,7 @@ use std::sync::Arc;
 
 use self::blocks::{
     FramedBlockSpec, MediaBlockKind, MediaBlockSpec, render_framed_editable_block,
-    render_gfm_table, render_latex_display, render_media_block, render_todo_block,
+    render_gfm_table, render_latex_display, render_media_block,
 };
 use self::decorations::{GlyphDrawStyle, QuadSink, VectorIconDraw};
 use self::prose::{ProseBlockSpec, render_prose_block};
@@ -410,7 +410,6 @@ pub fn block_content_insets(data: &BlockData, focused: bool) -> (f32, f32) {
         BlockData::NumberedItem { .. } => (NUMBERED_INDENT_PX, 0.0),
         BlockData::Quote { .. } => (QUOTE_INDENT_PX, 0.0),
         BlockData::Callout { .. } => (CALLOUT_PAD_X_PX, CALLOUT_HEADER_H_PX),
-        BlockData::Todo { .. } => (TODO_PAD_X_PX, TODO_NOTE_Y_PX),
         BlockData::Code { .. } => (14.0, 14.0),
         BlockData::Latex { .. } if focused => (14.0, 14.0),
         BlockData::Table { .. } if focused => (14.0, 14.0),
@@ -780,6 +779,20 @@ where
             };
             let measured_height = self.render_block_by_type(doc, &block_arc, &state);
             self.finalize_selected_bg(selected_bg_slot, block_y_f32, measured_height);
+            if !block_arc.annotations.flags().is_empty() {
+                let flag_col = self.palette.primary_flag_accent(block_arc.annotations.flags());
+                let bar_h = (measured_height - 10.0).max(14.0);
+                self.sink.push_rect(
+                    Rect {
+                        x: (self.margin_x - 10.0).max(4.0),
+                        y: block_y_f32 + 2.0,
+                        width: 3.0,
+                        height: bar_h,
+                    },
+                    flag_col,
+                    self.scale,
+                );
+            }
 
             block_rects.push(VisibleBlockRect {
                 block_idx,
@@ -865,7 +878,6 @@ where
             }
             BlockData::Quote { .. } => self.render_quote_block(block, state),
             BlockData::Callout { kind, .. } => self.render_callout_block(block, *kind, state),
-            BlockData::Todo { .. } => render_todo_block(self, block, state),
             BlockData::BulletItem { .. } => self.render_bullet_block(block, state),
             BlockData::NumberedItem { .. } => self.render_numbered_block(doc, block, state),
             BlockData::BibliographyEntry { .. } => self.render_bibliography_block(block, state),
@@ -1418,7 +1430,6 @@ fn block_grip_y(data: &BlockData, frame_typo: &TypographyConfig, block_y: f32) -
         BlockData::Code { .. }
         | BlockData::Latex { .. }
         | BlockData::Table { .. }
-        | BlockData::Todo { .. }
         | BlockData::Image { .. }
         | BlockData::Video { .. } => block_y + 6.0,
         BlockData::Divider => block_y + 2.0,

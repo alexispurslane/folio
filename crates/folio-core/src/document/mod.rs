@@ -15,16 +15,24 @@
 mod block;
 mod block_text;
 mod edits;
+mod flags;
 mod inline_format;
 mod markdown_blocks;
 mod serialization;
-mod video_md;
 mod text_utils;
+mod video_md;
 
 pub use block::{Block, BlockData, BlockType, CalloutKind, DocPos, HeightState};
 pub use block_text::{BLOCK_TEXT_ROPE_THRESHOLD, BlockText};
+pub use flags::{
+    AnnotatedBlock, BlockAnnotations, BlockComment, BlockFlagKind, BlockFlags,
+    escape_folio_comment_body, unescape_folio_comment_body, write_block_annotations_markdown,
+};
 pub use inline_format::{ActiveInlineFormats, InlineFormatKind};
-pub use markdown_blocks::{parse_markdown_to_blocks, parse_markdown_to_blocks_sequential};
+pub use markdown_blocks::{
+    parse_markdown_to_annotated_blocks, parse_markdown_to_annotated_blocks_sequential,
+    parse_markdown_to_blocks, parse_markdown_to_blocks_sequential,
+};
 pub use serialization::{FOLIO_FILE_VERSION, FolioBlockRecord, FolioDocumentFile};
 pub use video_md::{format_video_markdown, is_video_path, parse_video_markdown};
 pub use text_utils::{
@@ -342,8 +350,12 @@ enum BlockUndoOp {
     EditTextBatch(Vec<TextEditUndo>),
     SpliceBlocks {
         start: usize,
-        removed: Vec<BlockData>,
-        inserted: Vec<BlockData>,
+        removed: Vec<AnnotatedBlock>,
+        inserted: Vec<AnnotatedBlock>,
+    },
+    UpdateBlockAnnotations {
+        block_idx: usize,
+        before: BlockAnnotations,
     },
     MoveBlock {
         from: usize,
@@ -367,6 +379,14 @@ pub(super) struct SpliceOp {
     pub start: usize,
     pub remove_count: usize,
     pub inserted: Vec<BlockData>,
+    pub cursor_before: DocPos,
+    pub cursor_after: DocPos,
+}
+
+pub(super) struct AnnotatedSpliceOp {
+    pub start: usize,
+    pub remove_count: usize,
+    pub inserted: Vec<AnnotatedBlock>,
     pub cursor_before: DocPos,
     pub cursor_after: DocPos,
 }
@@ -409,10 +429,16 @@ impl DocumentBuffer {
     /// Bulk-builds a `DocumentBuffer` from typed `BlockData` items in O(B) time,
     /// fanning out metadata extraction and `BlockSumTree` leaf building across cores on large inputs.
     pub fn from_blocks(raw_blocks: Vec<BlockData>) -> Self {
+        Self::from_annotated_blocks(raw_blocks.into_iter().map(AnnotatedBlock::plain).collect())
+    }
+
+    /// Bulk-builds a `DocumentBuffer` from [`AnnotatedBlock`]s (block payloads plus flags and
+    /// flag-tagged comments) in O(B) time.
+    pub fn from_annotated_blocks(raw_blocks: Vec<AnnotatedBlock>) -> Self {
         let mut list = if raw_blocks.is_empty() {
-            vec![BlockData::Text {
+            vec![AnnotatedBlock::plain(BlockData::Text {
                 text: BlockText::new(),
-            }]
+            })]
         } else {
             raw_blocks
         };
@@ -429,12 +455,12 @@ impl DocumentBuffer {
 
         let chunk_count = workers.min(total / 2_048).max(1);
         let chunk_size = total.div_ceil(chunk_count);
-        let mut raw_chunks: Vec<(u64, u64, Vec<BlockData>)> = Vec::with_capacity(chunk_count);
+        let mut raw_chunks: Vec<(u64, u64, Vec<AnnotatedBlock>)> = Vec::with_capacity(chunk_count);
         let base_gen = alloc_block_generation_batch(total as u64);
         let mut offset = 0usize;
         while !list.is_empty() {
             let take = chunk_size.min(list.len());
-            let chunk: Vec<BlockData> = list.drain(..take).collect();
+            let chunk: Vec<AnnotatedBlock> = list.drain(..take).collect();
             raw_chunks.push((offset as u64 + 1, base_gen + offset as u64, chunk));
             offset += take;
         }
@@ -454,11 +480,11 @@ impl DocumentBuffer {
     pub fn from_markdown(md: &str) -> Self {
         let workers = markdown_blocks::parallel_worker_count(md.len());
         if workers <= 1 {
-            return Self::from_blocks(parse_markdown_to_blocks_sequential(md));
+            return Self::from_annotated_blocks(parse_markdown_to_annotated_blocks_sequential(md));
         }
         let slices = markdown_blocks::split_markdown_safe_chunks(md, workers);
         if slices.len() <= 1 {
-            return Self::from_blocks(parse_markdown_to_blocks_sequential(md));
+            return Self::from_annotated_blocks(parse_markdown_to_annotated_blocks_sequential(md));
         }
 
         // Phase 1: Parse slices and compute block word counts, citations, and heights in parallel.
@@ -467,7 +493,7 @@ impl DocumentBuffer {
                 .into_iter()
                 .map(|slice| {
                     scope.spawn(move || {
-                        markdown_blocks::parse_markdown_slice(slice)
+                        markdown_blocks::parse_markdown_slice_annotated(slice)
                             .into_iter()
                             .map(prepare_block)
                             .collect::<Vec<_>>()
@@ -534,7 +560,141 @@ impl DocumentBuffer {
         remove_count: usize,
         inserted: &[BlockData],
     ) {
-        let _ = self.apply_splice_blocks(start, remove_count, inserted);
+        let annotated: Vec<AnnotatedBlock> = inserted
+            .iter()
+            .cloned()
+            .map(AnnotatedBlock::plain)
+            .collect();
+        let _ = self.apply_splice_annotated_blocks(start, remove_count, &annotated);
+    }
+
+    /// Applies an undoable mutation to `block_idx`'s [`BlockAnnotations`], returning `true`
+    /// if the annotations changed.
+    pub fn mutate_block_annotations(
+        &mut self,
+        block_idx: usize,
+        cursor_before: DocPos,
+        mutate: impl FnOnce(&mut BlockAnnotations),
+    ) -> bool {
+        if block_idx >= self.block_count() {
+            return false;
+        }
+        let before = self.block(block_idx).annotations.clone();
+        let mut after = before.clone();
+        mutate(&mut after);
+        if after == before {
+            return false;
+        }
+        after.check_invariants();
+        let cursor_before = self.clamp_pos(cursor_before);
+        self.undo_cursor = None;
+        self.redo_indices.clear();
+        self.apply_block_annotations(block_idx, after);
+        self.undo_log.push(UndoRecord {
+            op: BlockUndoOp::UpdateBlockAnnotations { block_idx, before },
+            cursor_before,
+            cursor_after: cursor_before,
+        });
+        true
+    }
+
+    /// Sets `flag` bit(s) on `block_idx` as one undoable step. Returns `true` if state changed.
+    pub fn set_block_flag(
+        &mut self,
+        block_idx: usize,
+        flag: BlockFlags,
+        cursor_before: DocPos,
+    ) -> bool {
+        self.mutate_block_annotations(block_idx, cursor_before, |ann| ann.set_flag(flag))
+    }
+
+    /// Clears `flag` bit(s) on `block_idx` (and strips/prunes matching comments) as one undoable step.
+    pub fn clear_block_flag(
+        &mut self,
+        block_idx: usize,
+        flag: BlockFlags,
+        cursor_before: DocPos,
+    ) -> bool {
+        self.mutate_block_annotations(block_idx, cursor_before, |ann| ann.clear_flag(flag))
+    }
+
+    /// Toggles `flag` on `block_idx` as one undoable step, returning `true` if `flag` is now set.
+    pub fn toggle_block_flag(
+        &mut self,
+        block_idx: usize,
+        flag: BlockFlags,
+        cursor_before: DocPos,
+    ) -> bool {
+        let mut now_set = false;
+        let _ = self.mutate_block_annotations(block_idx, cursor_before, |ann| {
+            now_set = ann.toggle_flag(flag);
+        });
+        now_set
+    }
+
+    /// Inserts or updates the comment tagged with `flags` on `block_idx` as one undoable step.
+    pub fn upsert_block_comment(
+        &mut self,
+        block_idx: usize,
+        flags: BlockFlags,
+        text: impl Into<BlockText>,
+        cursor_before: DocPos,
+    ) -> bool {
+        let body = text.into();
+        self.mutate_block_annotations(block_idx, cursor_before, |ann| {
+            ann.upsert_comment(flags, body);
+        })
+    }
+
+    /// Appends a flag-tagged comment on `block_idx` as one undoable step.
+    pub fn add_block_comment(
+        &mut self,
+        block_idx: usize,
+        flags: BlockFlags,
+        text: impl Into<BlockText>,
+        cursor_before: DocPos,
+    ) -> bool {
+        let comment = BlockComment::new(flags, text);
+        self.mutate_block_annotations(block_idx, cursor_before, |ann| {
+            ann.push_comment(comment);
+        })
+    }
+
+    /// Updates comment `comment_idx`'s text on `block_idx` as one undoable step.
+    pub fn update_block_comment(
+        &mut self,
+        block_idx: usize,
+        comment_idx: usize,
+        text: impl Into<BlockText>,
+        cursor_before: DocPos,
+    ) -> bool {
+        let body = text.into();
+        self.mutate_block_annotations(block_idx, cursor_before, |ann| {
+            let _ = ann.update_comment_text(comment_idx, body);
+        })
+    }
+
+    /// Removes comment `comment_idx` from `block_idx` as one undoable step.
+    pub fn remove_block_comment(
+        &mut self,
+        block_idx: usize,
+        comment_idx: usize,
+        cursor_before: DocPos,
+    ) -> bool {
+        self.mutate_block_annotations(block_idx, cursor_before, |ann| {
+            let _ = ann.remove_comment(comment_idx);
+        })
+    }
+
+    fn apply_block_annotations(&mut self, block_idx: usize, next: BlockAnnotations) {
+        let next_gen = alloc_block_generation();
+        self.tree
+            .update_at(block_idx, |b| {
+                b.annotations = next;
+                b.generation = next_gen;
+            })
+            .expect("block index in bounds");
+        self.record_mutation(block_idx, 1, 1);
     }
 
     /// Computes the 1-based ordinal for a `NumberedItem` at `block_idx` from contiguous neighbors.
@@ -799,6 +959,7 @@ impl DocumentBuffer {
         for (i, b) in self.iter_blocks(0..self.block_count()).enumerate() {
             assert!(b.id != 0, "block {i} has zero id");
             assert!(seen_ids.insert(b.id), "duplicate block id {} at {i}", b.id);
+            b.annotations.check_invariants();
             let actual_words = b.data.count_words();
             assert_eq!(
                 b.word_count, actual_words,
@@ -816,16 +977,31 @@ impl DocumentBuffer {
     }
 
     pub(super) fn splice_with_undo(&mut self, spec: SpliceOp) -> EditOutcome {
+        self.splice_annotated_with_undo(AnnotatedSpliceOp {
+            start: spec.start,
+            remove_count: spec.remove_count,
+            inserted: spec
+                .inserted
+                .into_iter()
+                .map(AnnotatedBlock::plain)
+                .collect(),
+            cursor_before: spec.cursor_before,
+            cursor_after: spec.cursor_after,
+        })
+    }
+
+    pub(super) fn splice_annotated_with_undo(&mut self, spec: AnnotatedSpliceOp) -> EditOutcome {
         self.undo_cursor = None;
         self.redo_indices.clear();
 
         let end = (spec.start + spec.remove_count).min(self.block_count());
-        let removed: Vec<BlockData> = self
+        let removed: Vec<AnnotatedBlock> = self
             .iter_blocks(spec.start..end)
-            .map(|b| b.data.clone())
+            .map(|b| AnnotatedBlock::annotated(b.data.clone(), b.annotations.clone()))
             .collect();
 
-        let dirty = self.apply_splice_blocks(spec.start, removed.len(), &spec.inserted);
+        let dirty =
+            self.apply_splice_annotated_blocks(spec.start, removed.len(), &spec.inserted);
         let clamped_after = self.clamp_pos(spec.cursor_after);
         self.undo_log.push(UndoRecord {
             op: BlockUndoOp::SpliceBlocks {
@@ -900,11 +1076,11 @@ impl DocumentBuffer {
         removed
     }
 
-    pub(super) fn apply_splice_blocks(
+    pub(super) fn apply_splice_annotated_blocks(
         &mut self,
         start: usize,
         remove_count: usize,
-        inserted: &[BlockData],
+        inserted: &[AnnotatedBlock],
     ) -> Range<usize> {
         let old_total = self.block_count();
         let end = (start + remove_count).min(old_total);
@@ -919,15 +1095,16 @@ impl DocumentBuffer {
         }
 
         let mut new_nodes = Vec::with_capacity(inserted.len());
-        for data in inserted {
-            let word_count = data.count_words();
-            let est = data.estimate_height_px();
+        for entry in inserted {
+            let word_count = entry.data.count_words();
+            let est = entry.data.estimate_height_px();
             let id = self.next_id;
             self.next_id += 1;
             let generation = alloc_block_generation();
             new_nodes.push(Arc::new(Block {
                 id,
-                data: data.clone(),
+                data: entry.data.clone(),
+                annotations: entry.annotations.clone(),
                 word_count,
                 height_state: HeightState::Estimated(est),
                 generation,
@@ -949,6 +1126,7 @@ impl DocumentBuffer {
                 Arc::new(Block {
                     id,
                     data,
+                    annotations: BlockAnnotations::default(),
                     word_count: 0,
                     height_state: HeightState::Estimated(est),
                     generation,
@@ -1014,7 +1192,7 @@ impl DocumentBuffer {
                 inserted,
             } => {
                 let s = (*start).min(self.block_count());
-                let dirty = self.apply_splice_blocks(s, inserted.len(), removed);
+                let dirty = self.apply_splice_annotated_blocks(s, inserted.len(), removed);
                 (
                     BlockUndoOp::SpliceBlocks {
                         start: s,
@@ -1022,6 +1200,18 @@ impl DocumentBuffer {
                         inserted: removed.clone(),
                     },
                     dirty,
+                )
+            }
+            BlockUndoOp::UpdateBlockAnnotations { block_idx, before } => {
+                let b = (*block_idx).min(self.block_count().saturating_sub(1));
+                let cur = self.block(b).annotations.clone();
+                self.apply_block_annotations(b, before.clone());
+                (
+                    BlockUndoOp::UpdateBlockAnnotations {
+                        block_idx: b,
+                        before: cur,
+                    },
+                    b..(b + 1),
                 )
             }
             BlockUndoOp::MoveBlock { from, to } => {
@@ -1090,15 +1280,17 @@ fn remap_heights_across_delta(
 
 struct PreparedBlock {
     data: BlockData,
+    annotations: BlockAnnotations,
     word_count: usize,
     est_height: f32,
 }
 
-fn prepare_block(data: BlockData) -> PreparedBlock {
-    let word_count = data.count_words();
-    let est_height = data.estimate_height_px();
+fn prepare_block(block: AnnotatedBlock) -> PreparedBlock {
+    let word_count = block.data.count_words();
+    let est_height = block.data.estimate_height_px();
     PreparedBlock {
-        data,
+        data: block.data,
+        annotations: block.annotations,
         word_count,
         est_height,
     }
@@ -1112,6 +1304,7 @@ fn wrap_prepared_blocks(chunk: Vec<PreparedBlock>, base_id: u64, base_gen: u64) 
             Arc::new(Block {
                 id: base_id + i as u64,
                 data: p.data,
+                annotations: p.annotations,
                 word_count: p.word_count,
                 height_state: HeightState::Estimated(p.est_height),
                 generation: base_gen + i as u64,
@@ -1120,15 +1313,16 @@ fn wrap_prepared_blocks(chunk: Vec<PreparedBlock>, base_id: u64, base_gen: u64) 
         .collect()
 }
 
-fn build_block_arcs(blocks: Vec<BlockData>, base_id: u64, base_gen: u64) -> Vec<Arc<Block>> {
+fn build_block_arcs(blocks: Vec<AnnotatedBlock>, base_id: u64, base_gen: u64) -> Vec<Arc<Block>> {
     blocks
         .into_iter()
         .enumerate()
-        .map(|(i, data)| {
-            let p = prepare_block(data);
+        .map(|(i, block)| {
+            let p = prepare_block(block);
             Arc::new(Block {
                 id: base_id + i as u64,
                 data: p.data,
+                annotations: p.annotations,
                 word_count: p.word_count,
                 height_state: HeightState::Estimated(p.est_height),
                 generation: base_gen + i as u64,

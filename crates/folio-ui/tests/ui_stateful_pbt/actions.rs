@@ -143,8 +143,7 @@ pub const PALETTE_GENERAL_COMMANDS: &[PaletteCommandId] = &[
     PaletteCommandId::TurnIntoQuote,
     PaletteCommandId::TurnIntoCalloutNote,
     PaletteCommandId::TurnIntoCalloutWarning,
-    PaletteCommandId::TurnIntoTodo,
-    PaletteCommandId::InsertTodo,
+    PaletteCommandId::ToggleTodoFlag,
     PaletteCommandId::TurnIntoBullet,
     PaletteCommandId::InsertHorizontalRule,
 ];
@@ -269,6 +268,18 @@ pub enum UiAction {
     MoveBlock {
         from_slot: usize,
         to_slot: usize,
+    },
+    ToggleBlockFlag {
+        block_slot: usize,
+        flag_idx: usize,
+    },
+    UpsertBlockComment {
+        block_slot: usize,
+        flag_idx: usize,
+        text_idx: usize,
+    },
+    RemoveBlockComment {
+        block_slot: usize,
     },
     ContextUndo,
     ContextRedo,
@@ -750,6 +761,18 @@ fn arb_core_edit_action() -> impl Strategy<Value = UiAction> {
         2 => (0usize..8).prop_map(UiAction::DeleteBlock),
         3 => (0usize..8, 0usize..8)
             .prop_map(|(from_slot, to_slot)| UiAction::MoveBlock { from_slot, to_slot }),
+        3 => (0usize..8, 0usize..3).prop_map(|(block_slot, flag_idx)| UiAction::ToggleBlockFlag {
+            block_slot,
+            flag_idx,
+        }),
+        3 => (0usize..8, 0usize..3, 0usize..4).prop_map(|(block_slot, flag_idx, text_idx)| {
+            UiAction::UpsertBlockComment {
+                block_slot,
+                flag_idx,
+                text_idx,
+            }
+        }),
+        2 => (0usize..8).prop_map(|block_slot| UiAction::RemoveBlockComment { block_slot }),
         2 => Just(UiAction::ContextUndo),
         2 => Just(UiAction::ContextRedo),
     ]

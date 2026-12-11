@@ -114,12 +114,12 @@ pub enum PaletteCommandId {
     TurnIntoCalloutImportant,
     TurnIntoCalloutWarning,
     TurnIntoCalloutCaution,
-    TurnIntoTodo,
+    ToggleTodoFlag,
+    EditTodoNote,
     TurnIntoBullet,
     TurnIntoNumbered,
     TurnIntoCode,
     TurnIntoLatex,
-    InsertTodo,
     InsertHorizontalRule,
     InsertImage,
     InsertVideo,
@@ -601,11 +601,21 @@ pub const PALETTE_COMMANDS: &[PaletteCommandSpec] = &[
         default_rank: 50,
     },
     PaletteCommandSpec {
-        id: PaletteCommandId::TurnIntoTodo,
-        key: "block.turn_todo",
-        label: "Turn Block Into To Do",
-        keywords: "convert todo placeholder cone warning missing section",
-        ui_path: Some("Block Menu > Turn into"),
+        id: PaletteCommandId::ToggleTodoFlag,
+        key: "block.toggle_todo_flag",
+        label: "Toggle Todo Flag on Block",
+        keywords: "todo flag mark review draft amber missing",
+        ui_path: Some("Block Menu > Flag Todo"),
+        cua_shortcut: None,
+        emacs_shortcut: None,
+        default_rank: 50,
+    },
+    PaletteCommandSpec {
+        id: PaletteCommandId::EditTodoNote,
+        key: "block.edit_todo_note",
+        label: "Add / Edit Todo Margin Note",
+        keywords: "todo comment note margin annotation flag",
+        ui_path: Some("Block Menu > Add Todo note"),
         cua_shortcut: None,
         emacs_shortcut: None,
         default_rank: 50,
@@ -649,16 +659,6 @@ pub const PALETTE_COMMANDS: &[PaletteCommandSpec] = &[
         cua_shortcut: None,
         emacs_shortcut: None,
         default_rank: 54,
-    },
-    PaletteCommandSpec {
-        id: PaletteCommandId::InsertTodo,
-        key: "block.insert_todo",
-        label: "Insert To Do Block",
-        keywords: "todo placeholder cone warning missing draft section",
-        ui_path: Some("Insert Block"),
-        cua_shortcut: None,
-        emacs_shortcut: None,
-        default_rank: 55,
     },
     PaletteCommandSpec {
         id: PaletteCommandId::InsertHorizontalRule,
@@ -1327,14 +1327,27 @@ fn block_or_file_message(id: PaletteCommandId, ctx: &PaletteContext) -> Option<M
         PaletteCommandId::TurnIntoCalloutCaution => {
             Message::BlockMenuConvert(p, b, BlockType::CalloutCaution)
         }
-        PaletteCommandId::TurnIntoTodo => Message::BlockMenuConvert(p, b, BlockType::Todo),
+        PaletteCommandId::ToggleTodoFlag => {
+            Message::BlockFlag(crate::app::BlockFlagAction::ToggleFlag {
+                pane_id: p,
+                block_idx: b,
+                flag: folio_core::BlockFlags::TODO,
+            })
+        }
+        PaletteCommandId::EditTodoNote => {
+            Message::BlockFlag(crate::app::BlockFlagAction::OpenCommentEditor {
+                pane_id: p,
+                block_idx: b,
+                comment_idx: None,
+                default_flags: folio_core::BlockFlags::TODO,
+            })
+        }
         PaletteCommandId::TurnIntoBullet => Message::BlockMenuConvert(p, b, BlockType::BulletItem),
         PaletteCommandId::TurnIntoNumbered => {
             Message::BlockMenuConvert(p, b, BlockType::NumberedItem)
         }
         PaletteCommandId::TurnIntoCode => Message::BlockMenuConvert(p, b, BlockType::Code),
         PaletteCommandId::TurnIntoLatex => Message::BlockMenuConvert(p, b, BlockType::Latex),
-        PaletteCommandId::InsertTodo => Message::InsertBlockType(p, b, BlockType::Todo),
         PaletteCommandId::InsertHorizontalRule => {
             Message::InsertBlockType(p, b, BlockType::Divider)
         }

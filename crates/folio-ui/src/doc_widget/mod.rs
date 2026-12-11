@@ -169,6 +169,7 @@ pub struct LiveTabModel {
     pub visible_links: Vec<VisibleLinkRect>,
     pub images_layout_epoch: u64,
     pub last_synced_images_epoch: u64,
+    pub last_comment_anchors_sig: u64,
     pub last_drawn_scroll_y: f64,
     pub selected_blocks: BTreeSet<usize>,
     pub hovered_block: Option<usize>,
@@ -213,6 +214,7 @@ impl LiveTabModel {
             visible_links: Vec::new(),
             images_layout_epoch: 0,
             last_synced_images_epoch: 0,
+            last_comment_anchors_sig: 0,
             last_drawn_scroll_y: 0.0,
             selected_blocks: BTreeSet::new(),
             hovered_block: None,
@@ -741,13 +743,33 @@ where
             tab.last_selection_rect = prepared.selection_viewport_rect;
             tab.images_layout_epoch = tab.images_layout_epoch.wrapping_add(1);
         }
+        let comment_sig = doc_handle.read(|doc| {
+            let mut h: u64 = 0;
+            let total = doc.block_count();
+            for br in &prepared.block_rects {
+                if br.block_idx < total && !doc.block(br.block_idx).annotations.comments().is_empty()
+                {
+                    let b = doc.block(br.block_idx);
+                    h = h
+                        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                        .wrapping_add(b.id)
+                        .wrapping_add(b.generation)
+                        .wrapping_add(u64::from(br.y.round().to_bits()))
+                        .wrapping_add(u64::from((br.x + br.width).round().to_bits()));
+                }
+            }
+            h
+        });
         tab.visible_blocks = prepared.block_rects;
         tab.visible_citations = prepared.citation_rects;
         tab.visible_links = prepared.link_rects;
-        if tab.visible_images != prepared.image_rects || tab.visible_videos != prepared.video_rects
+        if tab.visible_images != prepared.image_rects
+            || tab.visible_videos != prepared.video_rects
+            || tab.last_comment_anchors_sig != comment_sig
         {
             tab.visible_images = prepared.image_rects;
             tab.visible_videos = prepared.video_rects;
+            tab.last_comment_anchors_sig = comment_sig;
             tab.images_layout_epoch = tab.images_layout_epoch.wrapping_add(1);
         }
         tab.last_drawn_scroll_y = tab.scroll_y;

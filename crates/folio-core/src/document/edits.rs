@@ -1,11 +1,10 @@
-use super::block::{
-    BlockData, BlockType, CalloutKind, DocPos, make_block_with_text, sanitize_single_line,
-};
+use super::block::{BlockData, BlockType, CalloutKind, DocPos, make_block_with_text};
 use super::block_text::BlockText;
-use super::markdown_blocks::{
-    parse_gfm_callout_marker, parse_gfm_todo_marker, parse_single_line_or_text, parse_todo_comment,
+use super::flags::AnnotatedBlock;
+use super::markdown_blocks::{parse_gfm_callout_marker, parse_single_line_or_text};
+use super::{
+    AnnotatedSpliceOp, BlockUndoOp, DocumentBuffer, EditOutcome, SpliceOp, TextEditUndo, UndoRecord,
 };
-use super::{BlockUndoOp, DocumentBuffer, EditOutcome, SpliceOp, TextEditUndo, UndoRecord};
 use std::collections::HashSet;
 use std::ops::Range;
 
@@ -63,25 +62,15 @@ impl DocumentBuffer {
         // Fast path: single-block O(log B + log N_block) edit on inner Rope with incremental word delta.
         let allows_nl = self.block(start.block).data.allows_internal_newlines();
         let is_divider = matches!(self.block(start.block).data, BlockData::Divider);
-        let is_todo = matches!(self.block(start.block).data, BlockData::Todo { .. });
-        if start.block == end.block
-            && !is_divider
-            && (is_todo || !replacement.contains('\n') || allows_nl)
-        {
-            let clean_rep: std::borrow::Cow<'_, str> =
-                if is_todo && (replacement.contains('\n') || replacement.contains('\r')) {
-                    std::borrow::Cow::Owned(sanitize_single_line(replacement))
-                } else {
-                    std::borrow::Cow::Borrowed(replacement)
-                };
-            let removed = self.apply_edit_text(start.block, start.offset..end.offset, &clean_rep);
-            let cursor_after = DocPos::new(start.block, start.offset + clean_rep.len());
+        if start.block == end.block && !is_divider && (!replacement.contains('\n') || allows_nl) {
+            let removed = self.apply_edit_text(start.block, start.offset..end.offset, replacement);
+            let cursor_after = DocPos::new(start.block, start.offset + replacement.len());
             self.undo_log.push(UndoRecord {
                 op: BlockUndoOp::EditText {
                     block_idx: start.block,
                     byte_start: start.offset,
                     removed,
-                    inserted: clean_rep.into_owned(),
+                    inserted: replacement.to_owned(),
                 },
                 cursor_before,
                 cursor_after,
@@ -94,10 +83,14 @@ impl DocumentBuffer {
         }
 
         // Structural path: single-block divider replacement, multi-line paste, or cross-block replace.
-        let removed_blocks: Vec<BlockData> = self
+        let removed_blocks: Vec<AnnotatedBlock> = self
             .iter_blocks(start.block..(end.block + 1))
-            .map(|b| b.data.clone())
+            .map(|b| AnnotatedBlock::annotated(b.data.clone(), b.annotations.clone()))
             .collect();
+        let start_ann = removed_blocks
+            .first()
+            .map(|b| b.annotations.clone())
+            .unwrap_or_default();
 
         let start_data = self.block(start.block).data.clone();
         let head_text = start_data.editable_block_text().byte_slice(0..start.offset);
@@ -111,7 +104,7 @@ impl DocumentBuffer {
             start_data.block_type()
         };
 
-        let mut inserted_blocks: Vec<BlockData> = Vec::new();
+        let mut inserted_blocks: Vec<AnnotatedBlock> = Vec::new();
         let cursor_after: DocPos = if !replacement.contains('\n') {
             let mut merged = head_text;
             merged.push_str(replacement);
@@ -122,19 +115,22 @@ impl DocumentBuffer {
             } else {
                 make_block_with_text(start_type, &start_data, merged)
             };
-            inserted_blocks.push(first);
+            inserted_blocks.push(AnnotatedBlock::annotated(first, start_ann));
             DocPos::new(start.block, caret_off)
         } else {
             let lines: Vec<&str> = replacement.split('\n').collect();
             let mut first_text = head_text;
             first_text.push_str(lines[0]);
-            inserted_blocks.push(make_block_with_text(start_type, &start_data, first_text));
+            inserted_blocks.push(AnnotatedBlock::annotated(
+                make_block_with_text(start_type, &start_data, first_text),
+                start_ann,
+            ));
 
             for &mid in &lines[1..lines.len() - 1] {
                 if mid.trim().is_empty() {
                     continue;
                 }
-                inserted_blocks.push(parse_single_line_or_text(mid));
+                inserted_blocks.push(AnnotatedBlock::plain(parse_single_line_or_text(mid)));
             }
 
             let last_piece = lines[lines.len() - 1];
@@ -148,11 +144,19 @@ impl DocumentBuffer {
             } else {
                 BlockType::Text
             };
-            inserted_blocks.push(make_block_with_text(next_kind, &start_data, last_text));
+            inserted_blocks.push(AnnotatedBlock::plain(make_block_with_text(
+                next_kind,
+                &start_data,
+                last_text,
+            )));
             DocPos::new(start.block + inserted_blocks.len() - 1, last_caret)
         };
 
-        let dirty = self.apply_splice_blocks(start.block, removed_blocks.len(), &inserted_blocks);
+        let dirty = self.apply_splice_annotated_blocks(
+            start.block,
+            removed_blocks.len(),
+            &inserted_blocks,
+        );
         self.undo_log.push(UndoRecord {
             op: BlockUndoOp::SpliceBlocks {
                 start: start.block,
@@ -211,7 +215,6 @@ impl DocumentBuffer {
         if matches!(
             data,
             BlockData::Divider
-                | BlockData::Todo { .. }
                 | BlockData::Image { .. }
                 | BlockData::Video { .. }
                 | BlockData::BibliographyEntry { .. }
@@ -252,7 +255,9 @@ impl DocumentBuffer {
             });
         }
 
-        // Split the inner BlockText and create the guessed next block below.
+        // Split the inner BlockText and create the guessed next block below, preserving
+        // annotations on the upper block.
+        let ann = self.block(block_idx).annotations.clone();
         let (left_text, right_text) = data.editable_block_text().split_at_byte(pos.offset);
 
         let first_block = make_block_with_text(cur_type, &data, left_text);
@@ -264,10 +269,13 @@ impl DocumentBuffer {
         };
         let second_block = make_block_with_text(next_type, &data, right_text);
 
-        self.splice_with_undo(SpliceOp {
+        self.splice_annotated_with_undo(AnnotatedSpliceOp {
             start: block_idx,
             remove_count: 1,
-            inserted: vec![first_block, second_block],
+            inserted: vec![
+                AnnotatedBlock::annotated(first_block, ann),
+                AnnotatedBlock::plain(second_block),
+            ],
             cursor_before: pos,
             cursor_after: DocPos::new(block_idx + 1, 0),
         })
@@ -322,33 +330,19 @@ impl DocumentBuffer {
                         cursor_after: DocPos::new(block_idx, 0),
                     }));
                 }
-                if let Some(after_gt) = trimmed.strip_prefix('>') {
-                    if let Some((kind, rest)) = parse_gfm_callout_marker(after_gt) {
-                        return Some(self.splice_with_undo(SpliceOp {
-                            start: block_idx,
-                            remove_count: 1,
-                            inserted: vec![BlockData::callout(kind, rest)],
-                            cursor_before: pos,
-                            cursor_after: DocPos::new(block_idx, rest.len()),
-                        }));
-                    }
-                    if let Some(note) = parse_gfm_todo_marker(after_gt) {
-                        return Some(self.splice_with_undo(SpliceOp {
-                            start: block_idx,
-                            remove_count: 1,
-                            inserted: vec![BlockData::todo(note)],
-                            cursor_before: pos,
-                            cursor_after: DocPos::new(block_idx, note.len()),
-                        }));
-                    }
-                }
-                if let Some(note) = parse_todo_enter_shortcut(trimmed) {
-                    return Some(self.splice_with_undo(SpliceOp {
+                if let Some(after_gt) = trimmed.strip_prefix('>')
+                    && let Some((kind, rest)) = parse_gfm_callout_marker(after_gt)
+                {
+                    let ann = self.block(block_idx).annotations.clone();
+                    return Some(self.splice_annotated_with_undo(AnnotatedSpliceOp {
                         start: block_idx,
                         remove_count: 1,
-                        inserted: vec![BlockData::todo(note)],
+                        inserted: vec![AnnotatedBlock::annotated(
+                            BlockData::callout(kind, rest),
+                            ann,
+                        )],
                         cursor_before: pos,
-                        cursor_after: DocPos::new(block_idx, note.len()),
+                        cursor_after: DocPos::new(block_idx, rest.len()),
                     }));
                 }
                 None
@@ -359,21 +353,14 @@ impl DocumentBuffer {
                 if let Some((kind, rest)) = parse_gfm_callout_marker(trimmed)
                     && rest.is_empty()
                 {
-                    return Some(self.splice_with_undo(SpliceOp {
+                    let ann = self.block(block_idx).annotations.clone();
+                    return Some(self.splice_annotated_with_undo(AnnotatedSpliceOp {
                         start: block_idx,
                         remove_count: 1,
-                        inserted: vec![BlockData::callout(kind, "")],
-                        cursor_before: pos,
-                        cursor_after: DocPos::new(block_idx, 0),
-                    }));
-                }
-                if let Some(rest) = parse_gfm_todo_marker(trimmed)
-                    && rest.is_empty()
-                {
-                    return Some(self.splice_with_undo(SpliceOp {
-                        start: block_idx,
-                        remove_count: 1,
-                        inserted: vec![BlockData::todo("")],
+                        inserted: vec![AnnotatedBlock::annotated(
+                            BlockData::callout(kind, ""),
+                            ann,
+                        )],
                         cursor_before: pos,
                         cursor_after: DocPos::new(block_idx, 0),
                     }));
@@ -423,13 +410,13 @@ impl DocumentBuffer {
                 | BlockData::NumberedItem { .. }
                 | BlockData::Quote { .. }
                 | BlockData::Callout { .. }
-                | BlockData::Todo { .. }
         ) {
+            let ann = self.block(b_idx).annotations.clone();
             let plain = data.editable_block_text().into_owned();
-            return self.splice_with_undo(SpliceOp {
+            return self.splice_annotated_with_undo(AnnotatedSpliceOp {
                 start: b_idx,
                 remove_count: 1,
-                inserted: vec![BlockData::Text { text: plain }],
+                inserted: vec![AnnotatedBlock::annotated(BlockData::Text { text: plain }, ann)],
                 cursor_before: pos,
                 cursor_after: DocPos::new(b_idx, 0),
             });
@@ -536,10 +523,12 @@ impl DocumentBuffer {
         let join_offset = prev_text.len_bytes();
         let merged = BlockText::concat(&prev_text, &cur_text);
         let merged_block = make_block_with_text(prev_data.block_type(), &prev_data, merged);
-        self.splice_with_undo(SpliceOp {
+        let mut merged_ann = self.block(b_idx - 1).annotations.clone();
+        merged_ann.merge_from(&self.block(b_idx).annotations);
+        self.splice_annotated_with_undo(AnnotatedSpliceOp {
             start: b_idx - 1,
             remove_count: 2,
-            inserted: vec![merged_block],
+            inserted: vec![AnnotatedBlock::annotated(merged_block, merged_ann)],
             cursor_before: pos,
             cursor_after: DocPos::new(b_idx - 1, join_offset),
         })
@@ -601,10 +590,12 @@ impl DocumentBuffer {
                 &next_data.editable_block_text(),
             );
             let merged_block = make_block_with_text(cur_data.block_type(), &cur_data, merged);
-            return self.splice_with_undo(SpliceOp {
+            let mut merged_ann = self.block(b_idx).annotations.clone();
+            merged_ann.merge_from(&self.block(b_idx + 1).annotations);
+            return self.splice_annotated_with_undo(AnnotatedSpliceOp {
                 start: b_idx,
                 remove_count: 2,
-                inserted: vec![merged_block],
+                inserted: vec![AnnotatedBlock::annotated(merged_block, merged_ann)],
                 cursor_before: pos,
                 cursor_after: pos,
             });
@@ -633,10 +624,6 @@ impl DocumentBuffer {
                     && rest.is_empty()
                 {
                     kind.block_type()
-                } else if let Some(rest) = parse_gfm_todo_marker(marker)
-                    && rest.is_empty()
-                {
-                    BlockType::Todo
                 } else {
                     return None;
                 };
@@ -658,11 +645,12 @@ impl DocumentBuffer {
             _ => return None,
         };
         let _ = strip_len;
+        let ann = self.block(pos.block).annotations.clone();
         let converted = make_block_with_text(target, &target.default_data(), remainder);
-        Some(self.splice_with_undo(SpliceOp {
+        Some(self.splice_annotated_with_undo(AnnotatedSpliceOp {
             start: pos.block,
             remove_count: 1,
-            inserted: vec![converted],
+            inserted: vec![AnnotatedBlock::annotated(converted, ann)],
             cursor_before: pos,
             cursor_after: DocPos::new(pos.block, 0),
         }))
@@ -740,13 +728,14 @@ impl DocumentBuffer {
                 new_cursor: self.clamp_pos(cursor_before),
             };
         }
+        let ann = self.block(block_idx).annotations.clone();
         let converted = self.block(block_idx).data.converted_to(target);
         let new_len = converted.editable_len();
         let new_off = cursor_before.offset.min(new_len);
-        self.splice_with_undo(SpliceOp {
+        self.splice_annotated_with_undo(AnnotatedSpliceOp {
             start: block_idx,
             remove_count: 1,
-            inserted: vec![converted],
+            inserted: vec![AnnotatedBlock::annotated(converted, ann)],
             cursor_before: self.clamp_pos(cursor_before),
             cursor_after: DocPos::new(block_idx, new_off),
         })
@@ -890,10 +879,11 @@ impl DocumentBuffer {
                 new_cursor: self.clamp_pos(cursor_before),
             };
         }
-        self.splice_with_undo(SpliceOp {
+        let ann = self.block(block_idx).annotations.clone();
+        self.splice_annotated_with_undo(AnnotatedSpliceOp {
             start: block_idx,
             remove_count: 1,
-            inserted: vec![data],
+            inserted: vec![AnnotatedBlock::annotated(data, ann)],
             cursor_before: self.clamp_pos(cursor_before),
             cursor_after: DocPos::new(block_idx, 0),
         })
@@ -918,17 +908,18 @@ impl DocumentBuffer {
         let first = sorted[0];
         let last = sorted[sorted.len() - 1];
         let selected: HashSet<usize> = sorted.iter().copied().collect();
-        let replacement: Vec<BlockData> = (first..=last)
+        let replacement: Vec<AnnotatedBlock> = (first..=last)
             .map(|i| {
-                let d = &self.block(i).data;
-                if selected.contains(&i) {
-                    d.converted_to(target)
+                let b = self.block(i);
+                let data = if selected.contains(&i) {
+                    b.data.converted_to(target)
                 } else {
-                    d.clone()
-                }
+                    b.data.clone()
+                };
+                AnnotatedBlock::annotated(data, b.annotations.clone())
             })
             .collect();
-        self.splice_with_undo(SpliceOp {
+        self.splice_annotated_with_undo(AnnotatedSpliceOp {
             start: first,
             remove_count: last - first + 1,
             inserted: replacement,
@@ -964,25 +955,24 @@ impl DocumentBuffer {
         let selected: HashSet<usize> = sorted.iter().copied().collect();
         let user_end = self.managed_bibliography_tail_start();
         let leaves_no_user_blocks = user_end > 0 && (0..user_end).all(|i| selected.contains(&i));
-        let mut kept: Vec<BlockData> =
+        let mut kept: Vec<AnnotatedBlock> =
             Vec::with_capacity((last - first + 1) + usize::from(leaves_no_user_blocks));
         if leaves_no_user_blocks {
-            kept.push(BlockData::Text {
+            kept.push(AnnotatedBlock::plain(BlockData::Text {
                 text: BlockText::new(),
-            });
+            }));
         }
-        kept.extend(
-            (first..=last)
-                .filter(|i| !selected.contains(i))
-                .map(|i| self.block(i).data.clone()),
-        );
+        kept.extend((first..=last).filter(|i| !selected.contains(i)).map(|i| {
+            let b = self.block(i);
+            AnnotatedBlock::annotated(b.data.clone(), b.annotations.clone())
+        }));
         let next_count = self.block_count() - sorted.len() + usize::from(leaves_no_user_blocks);
         let next_b = if leaves_no_user_blocks {
             0
         } else {
             first.min(next_count.saturating_sub(1))
         };
-        self.splice_with_undo(SpliceOp {
+        self.splice_annotated_with_undo(AnnotatedSpliceOp {
             start: first,
             remove_count: last - first + 1,
             inserted: kept,
@@ -1195,51 +1185,19 @@ fn match_text_prefix_shortcut(prefix: &str) -> Option<(BlockType, usize)> {
                 return Some((BlockType::NumberedItem, prefix.len()));
             }
             if let Some(body) = prefix.strip_suffix(' ') {
-                if let Some(after_gt) = body.strip_prefix('>') {
-                    if let Some((kind, rest)) = parse_gfm_callout_marker(after_gt)
-                        && rest.is_empty()
-                    {
-                        return Some((kind.block_type(), prefix.len()));
-                    }
-                    if let Some(rest) = parse_gfm_todo_marker(after_gt)
-                        && rest.is_empty()
-                    {
-                        return Some((BlockType::Todo, prefix.len()));
-                    }
+                if let Some(after_gt) = body.strip_prefix('>')
+                    && let Some((kind, rest)) = parse_gfm_callout_marker(after_gt)
+                    && rest.is_empty()
+                {
+                    return Some((kind.block_type(), prefix.len()));
                 }
-                if let Some(tag) = body.strip_prefix('!') {
-                    if let Some(kind) = CalloutKind::from_gfm_tag(tag) {
-                        return Some((kind.block_type(), prefix.len()));
-                    }
-                    if tag.eq_ignore_ascii_case("todo") {
-                        return Some((BlockType::Todo, prefix.len()));
-                    }
-                }
-                if body.eq_ignore_ascii_case("/todo") {
-                    return Some((BlockType::Todo, prefix.len()));
+                if let Some(tag) = body.strip_prefix('!')
+                    && let Some(kind) = CalloutKind::from_gfm_tag(tag)
+                {
+                    return Some((kind.block_type(), prefix.len()));
                 }
             }
             None
         }
-    }
-}
-
-fn parse_todo_enter_shortcut(trimmed: &str) -> Option<&str> {
-    if let Some(note) = parse_todo_comment(trimmed) {
-        return Some(note);
-    }
-    let rest = trimmed
-        .strip_prefix('/')
-        .or_else(|| trimmed.strip_prefix('!'))?;
-    if !rest.get(..4)?.eq_ignore_ascii_case("todo") {
-        return None;
-    }
-    let after = &rest[4..];
-    if after.is_empty() {
-        Some("")
-    } else if after.as_bytes()[0].is_ascii_whitespace() {
-        Some(after.trim_start())
-    } else {
-        None
     }
 }

@@ -56,6 +56,8 @@ impl FolioApp {
         }
         self.autocomplete = None;
         self.block_export_menu = None;
+        self.margin_comment_hover = None;
+        self.comment_editor = None;
         self.selection_toolbar.reset();
     }
 

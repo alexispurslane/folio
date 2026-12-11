@@ -1,0 +1,578 @@
+//! Extensible per-block flags (`BlockFlags`), flag-tagged margin comments (`BlockComment`
+//! backed by `BlockText`), invariant-enforcing `BlockAnnotations`, and lossless structured
+//! Markdown comment serialization (`<!-- folio:flags ... -->`, `<!-- folio:comment ... -->`).
+//!
+//! # Invariants (`BlockAnnotations::check_invariants`)
+//!
+//! - When `comments` is `Some(vec)`, `vec` is non-empty (no heap allocation when empty).
+//! - Every `BlockComment` carries a non-empty `flags` bitset.
+//! - Every `BlockComment`'s `flags` bitset is a subset of its owning block's `flags` bitset.
+
+use super::block::BlockData;
+use super::block_text::BlockText;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::fmt;
+
+/// Named flag kinds mapped onto stable bit positions inside [`BlockFlags`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockFlagKind {
+    Todo,
+    Critique,
+}
+
+impl BlockFlagKind {
+    /// All known flag kinds in canonical display and serialization order.
+    pub const ALL: [Self; 2] = [Self::Todo, Self::Critique];
+
+    /// Single-bit mask corresponding to this flag kind.
+    pub const fn bit(self) -> u32 {
+        match self {
+            Self::Todo => 1 << 0,
+            Self::Critique => 1 << 1,
+        }
+    }
+
+    /// Lowercase wire token used in `.folio` JSON and `<!-- folio:flags ... -->` comments.
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::Todo => "todo",
+            Self::Critique => "critique",
+        }
+    }
+
+    /// Human-readable label displayed in margin card eyebrows and menus.
+    pub const fn display_label(self) -> &'static str {
+        match self {
+            Self::Todo => "Todo",
+            Self::Critique => "Critique",
+        }
+    }
+
+    /// Parses a case-insensitive flag token back into a known [`BlockFlagKind`].
+    pub fn from_token(token: &str) -> Option<Self> {
+        if token.eq_ignore_ascii_case("todo") {
+            Some(Self::Todo)
+        } else if token.eq_ignore_ascii_case("critique") {
+            Some(Self::Critique)
+        } else {
+            None
+        }
+    }
+}
+
+/// Compact 32-bit bitset stored on both a [`super::Block`] and each [`BlockComment`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct BlockFlags(u32);
+
+impl BlockFlags {
+    pub const EMPTY: Self = Self(0);
+    pub const TODO: Self = Self(BlockFlagKind::Todo.bit());
+    pub const CRITIQUE: Self = Self(BlockFlagKind::Critique.bit());
+
+    pub const fn from_bits(bits: u32) -> Self {
+        Self(bits)
+    }
+
+    pub const fn from_kind(kind: BlockFlagKind) -> Self {
+        Self(kind.bit())
+    }
+
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.0 == 0
+    }
+
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    pub const fn intersects(self, other: Self) -> bool {
+        (self.0 & other.0) != 0
+    }
+
+    pub const fn with(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub const fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
+    pub fn insert(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+
+    pub fn remove(&mut self, other: Self) {
+        self.0 &= !other.0;
+    }
+
+    pub fn toggle(&mut self, other: Self) {
+        self.0 ^= other.0;
+    }
+
+    /// Iterates known [`BlockFlagKind`] values set in this bitset in canonical order.
+    pub fn iter_kinds(self) -> impl Iterator<Item = BlockFlagKind> {
+        BlockFlagKind::ALL
+            .into_iter()
+            .filter(move |k| self.contains(Self::from_kind(*k)))
+    }
+
+    fn collect_bit_names(
+        self,
+        format_bit: impl Fn(Option<BlockFlagKind>, u32) -> String,
+    ) -> Vec<String> {
+        let mut parts: Vec<String> = Vec::new();
+        for bit in 0..32u32 {
+            let mask = 1u32 << bit;
+            if (self.0 & mask) == 0 {
+                continue;
+            }
+            let kind = BlockFlagKind::ALL.into_iter().find(|k| k.bit() == mask);
+            parts.push(format_bit(kind, bit));
+        }
+        parts
+    }
+
+    /// Formats all set bits as a deterministic comma-separated token list (such as `"todo,critique"`).
+    pub fn format_tokens(self) -> String {
+        self.collect_bit_names(|kind, bit| {
+            kind.map_or_else(|| format!("bit{bit}"), |k| k.token().to_owned())
+        })
+        .join(",")
+    }
+
+    /// Parses a comma-separated list of flag tokens (`"todo"`, `"critique"`, `"bit5"`, ...).
+    ///
+    /// Returns `None` if empty or if any token is unrecognized.
+    pub fn parse_tokens(raw: &str) -> Option<Self> {
+        let mut bits = 0u32;
+        for part in raw.split(',') {
+            let tok = part.trim();
+            if tok.is_empty() {
+                return None;
+            }
+            if let Some(kind) = BlockFlagKind::from_token(tok) {
+                bits |= kind.bit();
+            } else if let Some(rest) = tok.strip_prefix("bit")
+                && let Ok(bit_idx) = rest.parse::<u32>()
+                && bit_idx < 32
+            {
+                bits |= 1u32 << bit_idx;
+            } else {
+                return None;
+            }
+        }
+        (bits != 0).then_some(Self(bits))
+    }
+
+    /// Formats human-readable labels separated by `" · "` for margin card headers.
+    pub fn display_labels(self) -> String {
+        self.collect_bit_names(|kind, bit| {
+            kind.map_or_else(|| format!("Flag {bit}"), |k| k.display_label().to_owned())
+        })
+        .join(" · ")
+    }
+}
+
+impl Serialize for BlockFlags {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let tokens = self.collect_bit_names(|kind, bit| {
+            kind.map_or_else(|| format!("bit{bit}"), |k| k.token().to_owned())
+        });
+        tokens.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for BlockFlags {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum WireFlags {
+            Tokens(Vec<String>),
+            Bits(u32),
+        }
+        match WireFlags::deserialize(deserializer)? {
+            WireFlags::Bits(bits) => Ok(Self(bits)),
+            WireFlags::Tokens(list) => {
+                if list.is_empty() {
+                    return Ok(Self::EMPTY);
+                }
+                let joined = list.join(",");
+                Self::parse_tokens(&joined)
+                    .ok_or_else(|| serde::de::Error::custom(format!("unknown block flags: {joined}")))
+            }
+        }
+    }
+}
+
+impl fmt::Display for BlockFlags {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.format_tokens())
+    }
+}
+
+/// One flag-tagged comment associated with a block.
+///
+/// `flags` specifies which flag bit(s) on the block this comment corresponds to, and `text`
+/// uses [`BlockText`] (`Arc<str>` up to 2,048 bytes, promoted to `ropey::Rope` above that).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockComment {
+    pub flags: BlockFlags,
+    pub text: BlockText,
+}
+
+impl BlockComment {
+    pub fn new(flags: BlockFlags, text: impl Into<BlockText>) -> Self {
+        Self {
+            flags,
+            text: text.into(),
+        }
+    }
+}
+
+/// Sparse per-block flag bitset and flag-tagged comment collection stored on [`super::Block`].
+///
+/// Unannotated blocks pay zero heap allocation (`comments == None`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BlockAnnotations {
+    flags: BlockFlags,
+    comments: Option<Box<[BlockComment]>>,
+}
+
+impl BlockAnnotations {
+    /// Constructs normalized annotations from loaded parts, dropping empty-flag comments and
+    /// ensuring the block's `flags` bitset includes every comment's `flags`.
+    pub fn from_parts(mut flags: BlockFlags, comments: Vec<BlockComment>) -> Self {
+        let mut kept: Vec<BlockComment> = Vec::new();
+        for c in comments {
+            if c.flags.is_empty() {
+                continue;
+            }
+            flags.insert(c.flags);
+            kept.push(c);
+        }
+        Self {
+            flags,
+            comments: (!kept.is_empty()).then(|| kept.into_boxed_slice()),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.flags.is_empty() && self.comments.is_none()
+    }
+
+    pub fn flags(&self) -> BlockFlags {
+        self.flags
+    }
+
+    pub fn has_flag(&self, flag: BlockFlags) -> bool {
+        !flag.is_empty() && self.flags.contains(flag)
+    }
+
+    pub fn comments(&self) -> &[BlockComment] {
+        self.comments.as_deref().unwrap_or(&[])
+    }
+
+    fn edit_comments(&mut self, f: impl FnOnce(&mut Vec<BlockComment>)) {
+        let mut vec = self
+            .comments
+            .take()
+            .map(Vec::from)
+            .unwrap_or_default();
+        f(&mut vec);
+        self.comments = (!vec.is_empty()).then(|| vec.into_boxed_slice());
+    }
+
+    /// Sets `flag` bit(s) on the block (allowing a bare flag with zero comments).
+    pub fn set_flag(&mut self, flag: BlockFlags) {
+        self.flags.insert(flag);
+    }
+
+    /// Clears `flag` bit(s) from the block, removes those bit(s) from every attached comment,
+    /// and drops any comment whose remaining bitset is empty.
+    pub fn clear_flag(&mut self, flag: BlockFlags) {
+        self.flags.remove(flag);
+        if self.comments.is_some() {
+            self.edit_comments(|vec| {
+                vec.retain_mut(|c| {
+                    c.flags.remove(flag);
+                    !c.flags.is_empty()
+                });
+            });
+        }
+    }
+
+    /// Toggles `flag` on the block, returning `true` if `flag` is now set.
+    pub fn toggle_flag(&mut self, flag: BlockFlags) -> bool {
+        if self.has_flag(flag) {
+            self.clear_flag(flag);
+            false
+        } else {
+            self.set_flag(flag);
+            true
+        }
+    }
+
+    /// Appends a flag-tagged comment, automatically setting its `flags` on the block.
+    ///
+    /// Ignores comments with an empty flag bitset so invariants always hold.
+    pub fn push_comment(&mut self, comment: BlockComment) {
+        if comment.flags.is_empty() {
+            return;
+        }
+        self.flags.insert(comment.flags);
+        self.edit_comments(|vec| vec.push(comment));
+    }
+
+    /// Updates the first comment matching `flags` (or inserts one if absent).
+    ///
+    /// If `text` has only whitespace, removes any existing comment with exact `flags` while
+    /// keeping `flags` set on the block.
+    pub fn upsert_comment(&mut self, flags: BlockFlags, text: impl Into<BlockText>) {
+        if flags.is_empty() {
+            return;
+        }
+        let body: BlockText = text.into();
+        self.flags.insert(flags);
+        if !body.has_non_whitespace() {
+            if self.comments.is_some() {
+                self.edit_comments(|vec| vec.retain(|c| c.flags != flags));
+            }
+            return;
+        }
+        self.edit_comments(|vec| {
+            if let Some(existing) = vec.iter_mut().find(|c| c.flags == flags) {
+                existing.text = body;
+            } else {
+                vec.push(BlockComment::new(flags, body));
+            }
+        });
+    }
+
+    /// Replaces the text of comment `idx`, returning `true` if `idx` existed.
+    ///
+    /// Removes the comment if the new text contains no non-whitespace characters.
+    pub fn update_comment_text(&mut self, idx: usize, text: impl Into<BlockText>) -> bool {
+        if idx >= self.comments().len() {
+            return false;
+        }
+        let body: BlockText = text.into();
+        self.edit_comments(|vec| {
+            if !body.has_non_whitespace() {
+                vec.remove(idx);
+            } else {
+                vec[idx].text = body;
+            }
+        });
+        true
+    }
+
+    /// Removes comment `idx`, keeping the block's flags intact.
+    pub fn remove_comment(&mut self, idx: usize) -> Option<BlockComment> {
+        if idx >= self.comments().len() {
+            return None;
+        }
+        let mut removed = None;
+        self.edit_comments(|vec| {
+            removed = Some(vec.remove(idx));
+        });
+        removed
+    }
+
+    /// Merges flags and comments from `other` into `self` (used when merging adjacent blocks).
+    pub fn merge_from(&mut self, other: &Self) {
+        if other.is_empty() {
+            return;
+        }
+        self.flags.insert(other.flags);
+        for c in other.comments() {
+            self.push_comment(c.clone());
+        }
+    }
+
+    /// Asserts all internal invariants on demand (called by `DocumentBuffer::check_invariants`).
+    pub fn check_invariants(&self) {
+        if let Some(slice) = self.comments.as_ref() {
+            assert!(
+                !slice.is_empty(),
+                "BlockAnnotations must not hold an empty boxed comment slice"
+            );
+            for (i, c) in slice.iter().enumerate() {
+                assert!(
+                    !c.flags.is_empty(),
+                    "BlockComment {i} must carry at least one flag bit"
+                );
+                assert!(
+                    self.flags.contains(c.flags),
+                    "BlockComment {i} flags ({}) must be a subset of block flags ({})",
+                    c.flags,
+                    self.flags
+                );
+            }
+        }
+    }
+}
+
+/// Paired block payload and annotations produced by Markdown parsing and splice operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnnotatedBlock {
+    pub data: BlockData,
+    pub annotations: BlockAnnotations,
+}
+
+impl AnnotatedBlock {
+    pub fn plain(data: BlockData) -> Self {
+        Self {
+            data,
+            annotations: BlockAnnotations::default(),
+        }
+    }
+
+    pub fn annotated(data: BlockData, annotations: BlockAnnotations) -> Self {
+        Self { data, annotations }
+    }
+}
+
+fn transform_comment_closers(input: &str, escape: bool) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            let mut k = i + 2;
+            while k < bytes.len() && bytes[k] == b'\\' {
+                k += 1;
+            }
+            if k < bytes.len() && bytes[k] == b'>' && (escape || k > i + 2) {
+                if escape {
+                    out.push_str(&input[i..k]);
+                    out.push('\\');
+                } else {
+                    out.push_str(&input[i..k - 1]);
+                }
+                out.push('>');
+                i = k + 1;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().expect("valid utf8");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Reversibly escapes every HTML comment closer (`-->`) in a comment body by inserting one
+/// backslash before `>` in any `--\*>` run. Plain strings without `-->` are returned unchanged.
+pub fn escape_folio_comment_body(input: &str) -> String {
+    transform_comment_closers(input, true)
+}
+
+/// Inverse of [`escape_folio_comment_body`]: removes one backslash before `>` in any `--\\+>` run.
+pub fn unescape_folio_comment_body(input: &str) -> String {
+    transform_comment_closers(input, false)
+}
+
+/// Emits structured `<!-- folio:flags ... -->` and `<!-- folio:comment ... -->` lines directly
+/// ahead of a block in Markdown output (emitting nothing when `annotations` is empty).
+pub fn write_block_annotations_markdown(annotations: &BlockAnnotations, out: &mut String) {
+    if annotations.is_empty() {
+        return;
+    }
+    if !annotations.flags().is_empty() {
+        out.push_str("<!-- folio:flags ");
+        out.push_str(&annotations.flags().format_tokens());
+        out.push_str(" -->\n");
+    }
+    for comment in annotations.comments() {
+        let tokens = comment.flags.format_tokens();
+        let raw = comment.text.as_cow();
+        let escaped = escape_folio_comment_body(&raw);
+        if !escaped.contains('\n') && !escaped.is_empty() && escaped.trim() == escaped {
+            out.push_str("<!-- folio:comment ");
+            out.push_str(&tokens);
+            out.push_str(": ");
+            out.push_str(&escaped);
+            out.push_str(" -->\n");
+        } else {
+            out.push_str("<!-- folio:comment ");
+            out.push_str(&tokens);
+            out.push('\n');
+            out.push_str(&escaped);
+            out.push_str("\n-->\n");
+        }
+    }
+}
+
+/// Returns `true` when `trimmed` begins a structured Folio annotation comment line.
+pub(super) fn is_folio_annotation_line(trimmed: &str) -> bool {
+    trimmed.starts_with("<!-- folio:flags ") || trimmed.starts_with("<!-- folio:comment ")
+}
+
+/// Returns `true` when `trimmed` opens a multi-line `<!-- folio:comment ...` block without closing
+/// on the same line.
+pub(super) fn is_multiline_folio_comment_open(trimmed: &str) -> bool {
+    trimmed.starts_with("<!-- folio:comment ") && !trimmed.ends_with("-->")
+}
+
+/// Parses and consumes all contiguous leading `<!-- folio:flags ... -->` and
+/// `<!-- folio:comment ... -->` directives starting at `lines[*i]`.
+pub(super) fn consume_leading_annotations(lines: &[&str], i: &mut usize) -> BlockAnnotations {
+    let mut ann = BlockAnnotations::default();
+    while *i < lines.len() {
+        let trimmed = lines[*i].trim();
+        if let Some(flags) = parse_folio_flags_line(trimmed) {
+            ann.set_flag(flags);
+            *i += 1;
+            continue;
+        }
+        if let Some(comment) = try_consume_folio_comment(lines, i) {
+            ann.push_comment(comment);
+            continue;
+        }
+        break;
+    }
+    ann
+}
+
+fn parse_folio_flags_line(trimmed: &str) -> Option<BlockFlags> {
+    let inner = trimmed
+        .strip_prefix("<!-- folio:flags ")?
+        .strip_suffix("-->")?
+        .trim();
+    BlockFlags::parse_tokens(inner)
+}
+
+fn try_consume_folio_comment(lines: &[&str], i: &mut usize) -> Option<BlockComment> {
+    let trimmed = lines[*i].trim();
+    let after_prefix = trimmed.strip_prefix("<!-- folio:comment ")?;
+
+    // Single-line form: `<!-- folio:comment <tokens>: <body> -->`
+    if let Some(inner) = after_prefix.strip_suffix("-->") {
+        let colon = inner.find(':')?;
+        let flags = BlockFlags::parse_tokens(inner[..colon].trim())?;
+        let raw_body = &inner[colon + 1..];
+        let after_lead = raw_body.strip_prefix(' ').unwrap_or(raw_body);
+        let body = after_lead.strip_suffix(' ').unwrap_or(after_lead);
+        *i += 1;
+        return Some(BlockComment::new(flags, unescape_folio_comment_body(body)));
+    }
+
+    // Multi-line form: `<!-- folio:comment <tokens>\n<body>\n-->`
+    let flags = BlockFlags::parse_tokens(after_prefix.trim())?;
+    let body_start = *i + 1;
+    let mut close_idx = body_start;
+    while close_idx < lines.len() && lines[close_idx].trim() != "-->" {
+        close_idx += 1;
+    }
+    if close_idx >= lines.len() {
+        return None;
+    }
+    let joined = lines[body_start..close_idx].join("\n");
+    *i = close_idx + 1;
+    Some(BlockComment::new(flags, unescape_folio_comment_body(&joined)))
+}

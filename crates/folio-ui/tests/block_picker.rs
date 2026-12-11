@@ -56,9 +56,6 @@ fn block_picker_empty_query_preserves_grid_order_and_fuzzy_query_ranks_with_frec
     let warn_res = rank_block_types(all, "warn", &usage, now);
     assert_eq!(warn_res.first(), Some(&BlockType::CalloutWarning));
 
-    let todo_res = rank_block_types(all, "cone", &usage, now);
-    assert_eq!(todo_res.first(), Some(&BlockType::Todo));
-
     let math_res = rank_block_types(all, "math", &usage, now);
     assert_eq!(math_res.first(), Some(&BlockType::Latex));
 
@@ -105,7 +102,6 @@ fn block_picker_empty_query_preserves_grid_order_and_fuzzy_query_ranks_with_frec
         BlockType::CalloutImportant,
         BlockType::CalloutWarning,
         BlockType::CalloutCaution,
-        BlockType::Todo,
         BlockType::Code,
         BlockType::Latex,
         BlockType::Image,
@@ -125,16 +121,21 @@ fn block_picker_empty_query_preserves_grid_order_and_fuzzy_query_ranks_with_frec
     assert!(rank_block_types(all, "zzzzqqqq", &usage, now).is_empty());
 
     // Scoring hierarchy boundaries:
-    // 1. Exact badge match ("warn" == "WARN") carries the +500 bonus and beats a frecency-boosted
-    //    keyword match (Todo has keyword "warning" + 3 recent uses = +360).
-    let mut warn_usage = BTreeMap::new();
+    // 1. Exact badge match ("t" == "T") carries the +500 bonus and beats a frecency-boosted
+    //    keyword match (Latex has keyword "tex" + 3 recent uses = +360).
+    let mut t_usage = BTreeMap::new();
     for _ in 0..3 {
-        record_block_type_usage(&mut warn_usage, BlockType::Todo, now);
+        record_block_type_usage(&mut t_usage, BlockType::Latex, now);
     }
     assert_eq!(
-        rank_block_types(&[BlockType::Todo, BlockType::CalloutWarning], "warn", &warn_usage, now)
-            .first(),
-        Some(&BlockType::CalloutWarning)
+        rank_block_types(
+            &[BlockType::Latex, BlockType::Text],
+            "t",
+            &t_usage,
+            now
+        )
+        .first(),
+        Some(&BlockType::Text)
     );
 
     // 2. Prefix display-name match ("te" -> "Text", badge "T") carries the +220 prefix bonus and
@@ -177,7 +178,7 @@ fn insert_picker_and_block_menu_auto_focus_search_switch_grid_to_ranked_list_and
         );
         assert!(sim.find("Insert block").is_ok());
         assert!(sim.find("Divider").is_ok());
-        assert!(sim.find("To Do").is_ok());
+        assert!(sim.find("To Do").is_err(), "Todo is now a block flag, not a block type");
     }
 
     // 2. Typing "callout" switches from grid to fuzzy-ranked list; Down selects second result (Tip).
@@ -228,7 +229,7 @@ fn insert_picker_and_block_menu_auto_focus_search_switch_grid_to_ranked_list_and
     ));
 
     // Once user types into BlockMenu search, Backspace edits the query instead of deleting blocks!
-    let _ = app.update(Message::BlockPickerQueryChanged("todo".into()));
+    let _ = app.update(Message::BlockPickerQueryChanged("quote".into()));
     assert!(matches!(
         map_global_shortcut(&bs, app.shortcut_context()),
         ShortcutDispatch::PassThrough
@@ -239,17 +240,17 @@ fn insert_picker_and_block_menu_auto_focus_search_switch_grid_to_ranked_list_and
             Size::new(1100.0, 760.0),
             app.view(),
         );
-        assert!(sim.find("To Do").is_ok());
+        assert!(sim.find("Quote").is_ok());
         assert!(sim.find("Heading 3").is_err());
     }
 
-    // Submitting converts block 0 into Todo and records Todo usage.
+    // Submitting converts block 0 into Quote and records Quote usage.
     let _ = app.update(Message::BlockPickerSubmit);
     let snap2 = app.inspect_ui_state();
-    assert_eq!(snap2.active_doc_blocks[0].0, BlockType::Todo);
+    assert_eq!(snap2.active_doc_blocks[0].0, BlockType::Quote);
     assert!(
         app.block_type_usage_snapshot()
-            .contains_key(block_type_stable_key(BlockType::Todo))
+            .contains_key(block_type_stable_key(BlockType::Quote))
     );
 
     // Settings JSON round-trip preserves block_type_usage.

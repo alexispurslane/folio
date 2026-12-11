@@ -1,5 +1,5 @@
 //! Geometric miniature silhouettes rendered inside `UnifiedDocumentMap` for structured
-//! blocks (Code, LaTeX, Table, Image, and Todo warning-cone placeholders).
+//! blocks (Code, LaTeX, Table, Image, and Video).
 
 use iced::advanced::renderer::Quad;
 use iced::{Background, Border, Color, Point, Rectangle, Shadow, Size};
@@ -309,64 +309,4 @@ pub(super) fn draw_callout_frame<Renderer: iced::advanced::graphics::core::Rende
         to_col(colors.accent),
         1.0,
     );
-}
-
-/// Renders a miniature warning-outlined Todo placeholder block with a centered traffic cone.
-pub(super) fn draw_todo_item<Renderer: iced::advanced::graphics::core::Renderer>(
-    renderer: &mut Renderer,
-    rect: Rectangle,
-    hit: ItemHighlight,
-    dp: &DrawPalette,
-) {
-    let tc = dp.palette.todo_colors();
-    let to_col = |c: [f32; 4]| Color::from_rgba(c[0], c[1], c[2], c[3]);
-    let fill = if hit.is_focus {
-        dp.focus_bg
-    } else {
-        to_col(tc.surface_tint)
-    };
-    let border = if hit.is_focus {
-        dp.accent
-    } else if let Some(col) = hit.color {
-        col
-    } else {
-        to_col(tc.outline)
-    };
-    renderer.fill_quad(
-        Quad {
-            bounds: rect,
-            border: Border {
-                color: border,
-                width: 1.5,
-                radius: 4.0.into(),
-            },
-            shadow: Shadow::default(),
-            snap: true,
-        },
-        Background::Color(fill),
-    );
-
-    // Centered miniature traffic cone built from crisp horizontal bands.
-    let cx = rect.x + rect.width * 0.5;
-    let top_y = rect.y + (rect.height - 13.5) * 0.5;
-    let orange = to_col(tc.cone_orange);
-    let stripe = to_col(tc.cone_stripe);
-    let base = to_col(tc.cone_base);
-
-    let bands: [(f32, f32, f32, Color, f32); 6] = [
-        (0.0, 2.5, 2.2, orange, 0.8),
-        (2.2, 4.4, 1.8, stripe, 0.3),
-        (4.0, 6.2, 2.5, orange, 0.3),
-        (6.5, 7.8, 1.8, stripe, 0.3),
-        (8.3, 9.4, 2.7, orange, 0.4),
-        (11.0, 12.6, 2.2, base, 0.8),
-    ];
-    for (dy, w, h, col, r) in bands {
-        fill_simple_quad(
-            renderer,
-            Rectangle::new(Point::new(cx - w * 0.5, top_y + dy), Size::new(w, h)),
-            col,
-            r,
-        );
-    }
 }

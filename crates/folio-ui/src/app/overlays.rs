@@ -1,6 +1,9 @@
 //! Modal dialogs, floating popovers, citation hover cards, autocomplete, block menus,
 //! right-click context menu, and Emacs kill-ring picker.
 
+use super::margin_comments::{
+    BLOCK_MENU_EDIT_TODO_NOTE_ID, BLOCK_MENU_TOGGLE_TODO_ID, BlockFlagAction,
+};
 use super::widgets::truncate;
 use super::{
     AutocompleteRowSpec, AutocompleteState, BlockMenuState, CitationEditorState, ContextMenuState,
@@ -17,7 +20,7 @@ use crate::popover_dropdown::{PopoverDropdown, PopoverOption, PopoverTriggerConf
 use crate::render_list::VisibleCitationRect;
 use crate::workspace::DocId;
 use folio_cite::{BookmarkCitation, CitationKind};
-use folio_core::{BlockType, CalloutKind, KeymapMode};
+use folio_core::{BlockFlags, BlockType, CalloutKind, KeymapMode};
 use iced::widget::{
     Id, button, column, container, mouse_area, opaque, row, scrollable, space, stack, text,
 };
@@ -525,8 +528,11 @@ impl FolioApp {
         menu: &'a BlockMenuState,
         selected_count: usize,
         uniform_type: Option<BlockType>,
+        block_flags: (BlockFlags, bool),
     ) -> Element<'a, Message> {
         let p = self.theme.palette();
+        let (flags, has_todo_comment) = block_flags;
+        let has_todo = flags.contains(BlockFlags::TODO);
         let mut col = column![].spacing(6);
         if selected_count > 1 {
             col = col.push(
@@ -553,6 +559,36 @@ impl FolioApp {
         .id(Id::new(BLOCK_MENU_SEARCH_ID))
         .on_submit(Message::BlockPickerSubmit);
 
+        let flag_todo_btn = kit::with_id(
+            BLOCK_MENU_TOGGLE_TODO_ID,
+            kit::secondary_button(
+                if has_todo { "Clear Todo" } else { "Flag Todo" },
+                Message::BlockFlag(BlockFlagAction::ToggleFlag {
+                    pane_id: menu.pane_id,
+                    block_idx: menu.block_idx,
+                    flag: BlockFlags::TODO,
+                }),
+                p,
+            ),
+        );
+        let edit_note_btn = kit::with_id(
+            BLOCK_MENU_EDIT_TODO_NOTE_ID,
+            kit::secondary_button(
+                if has_todo_comment {
+                    "Edit Todo note"
+                } else {
+                    "Add Todo note"
+                },
+                Message::BlockFlag(BlockFlagAction::OpenCommentEditor {
+                    pane_id: menu.pane_id,
+                    block_idx: menu.block_idx,
+                    comment_idx: None,
+                    default_flags: BlockFlags::TODO,
+                }),
+                p,
+            ),
+        );
+
         col = col
             .push(
                 row![
@@ -569,6 +605,7 @@ impl FolioApp {
                 ]
                 .spacing(6),
             )
+            .push(row![flag_todo_btn, edit_note_btn].spacing(6))
             .push(kit::hairline_h(p.border))
             .push(text("Turn into").size(11.0).color(kit::rgba(p.muted_ink)))
             .push(search);

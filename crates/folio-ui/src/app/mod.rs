@@ -8,6 +8,7 @@ mod citations_ops;
 mod document_ops;
 mod inspector_view;
 mod link_ops;
+mod margin_comments;
 mod overlays;
 mod palette_view;
 mod search_ops;
@@ -25,6 +26,13 @@ mod workspace_view;
 pub use block_export::{
     BLOCK_EXPORT_DROPDOWN_ID, BLOCK_EXPORT_TRIGGER_ID, BibExportFormat, BlockExportAction,
     BlockExportKind, TableExportFormat,
+};
+pub use margin_comments::{
+    BLOCK_MENU_EDIT_TODO_NOTE_ID, BLOCK_MENU_TOGGLE_TODO_ID, BlockFlagAction, CommentEditorState,
+    MARGIN_COMMENT_EDITOR_ID, MARGIN_COMMENT_INPUT_ID, MARGIN_GUTTER_MIN_WIDE_PX,
+    MarginCommentPlacement, MarginViewportSlice, VisibleCommentAnchor,
+    collect_visible_comment_anchors, compute_margin_comment_placement,
+    elevated_comment_card_style, resting_comment_card_style,
 };
 pub use search_ops::{SearchPanelMode, SearchPanelState};
 pub use selection_toolbar::{
@@ -122,6 +130,7 @@ pub struct FolioUiSnapshot {
     pub active_doc_path: Option<PathBuf>,
     pub active_doc_dirty: bool,
     pub active_doc_blocks: Vec<(BlockType, String)>,
+    pub active_doc_block_annotations: Vec<folio_core::BlockAnnotations>,
     pub active_doc_word_count: usize,
     pub active_doc_paragraph_count: usize,
     pub active_scroll_percent: u8,
@@ -743,6 +752,9 @@ pub enum Message {
     // Spotlight Command Palette
     Palette(PaletteMessage),
 
+    // Per-block flags and right-margin flag-tagged comments
+    BlockFlag(BlockFlagAction),
+
     // Headless GPU screenshot verification (`FOLIO_SCREENSHOT_OUT`)
     DiagnosticCaptureStage(u8),
     DiagnosticScreenshotReady(window::Screenshot),
@@ -824,6 +836,8 @@ pub struct FolioApp {
     pub(super) editing_citation: Option<CitationEditorState>,
     pub(super) selection_toolbar: selection_toolbar::SelectionToolbarState,
     pub(super) block_export_menu: Option<block_export::BlockExportMenuState>,
+    pub(super) margin_comment_hover: Option<(PaneId, usize)>,
+    pub(super) comment_editor: Option<margin_comments::CommentEditorState>,
     pub(super) video_cache: HashMap<String, crate::video_player::LoadedVideo>,
     pub(super) video_players: HashMap<(PaneId, usize), crate::video_player::VideoPlaybackSession>,
 
@@ -1207,6 +1221,8 @@ impl FolioApp {
             editing_citation: None,
             selection_toolbar: selection_toolbar::SelectionToolbarState::default(),
             block_export_menu: None,
+            margin_comment_hover: None,
+            comment_editor: None,
             video_cache: HashMap::new(),
             video_players: HashMap::new(),
             bookmarks_query: String::new(),
@@ -1217,26 +1233,35 @@ impl FolioApp {
             status_toast: String::new(),
         };
 
-        if let Some(p) = init.first_recent_path {
-            app.record_recent_file(p);
+        let boot_task = app.finish_boot(init.first_recent_path, init.first_doc_id, cli_paths);
+        (app, boot_task)
+    }
+
+    fn finish_boot(
+        &mut self,
+        first_recent_path: Option<PathBuf>,
+        first_doc_id: DocId,
+        cli_paths: Vec<PathBuf>,
+    ) -> Task<Message> {
+        if let Some(p) = first_recent_path {
+            self.record_recent_file(p);
         }
         let mut boot_tasks = Vec::new();
-        let root_pane = app.workspace.focused_pane;
+        let root_pane = self.workspace.focused_pane;
         for extra in cli_paths.into_iter().skip(1) {
-            boot_tasks.push(app.open_path_in_pane(root_pane, extra));
+            boot_tasks.push(self.open_path_in_pane(root_pane, extra));
         }
-
-        app.register_doc_citation_meta(init.first_doc_id);
-        app.ensure_document_images_loaded(init.first_doc_id);
-        app.activate_active_document_on_hub();
-        if app.is_right_drawer_open(RightDrawer::AllBookmarks) {
-            boot_tasks.push(app.refresh_bookmarks_drawer_cache());
+        self.register_doc_citation_meta(first_doc_id);
+        self.ensure_document_images_loaded(first_doc_id);
+        self.activate_active_document_on_hub();
+        if self.is_right_drawer_open(RightDrawer::AllBookmarks) {
+            boot_tasks.push(self.refresh_bookmarks_drawer_cache());
         }
-        app.refresh_active_doc_map();
-        if app.cloud_sync.creds.is_some() {
-            boot_tasks.push(app.spawn_cloud_sync());
+        self.refresh_active_doc_map();
+        if self.cloud_sync.creds.is_some() {
+            boot_tasks.push(self.spawn_cloud_sync());
         }
-        (app, Task::batch(boot_tasks))
+        Task::batch(boot_tasks)
     }
 
     pub(super) fn is_left_drawer_open(&self, drawer: LeftDrawer) -> bool {

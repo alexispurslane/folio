@@ -43,6 +43,47 @@ impl FolioApp {
         }
     }
 
+    /// Seeds visible block rectangles and viewport size on the active tab model for headless tests.
+    pub fn set_visible_blocks_for_tests(
+        &mut self,
+        blocks: Vec<crate::render_list::VisibleBlockRect>,
+        vp_w: f32,
+        vp_h: f32,
+    ) {
+        if let Some(tab_arc) = self.active_tab_model()
+            && let Ok(mut tab) = tab_arc.lock()
+        {
+            tab.visible_blocks = blocks;
+            tab.last_viewport_width = vp_w;
+            tab.last_viewport_height = vp_h;
+        }
+    }
+
+    /// Adds a flag-tagged comment directly on `block_idx` of the active document (for tests).
+    pub fn add_block_comment_in_active_pane(
+        &mut self,
+        block_idx: usize,
+        flags: folio_core::BlockFlags,
+        text: &str,
+    ) {
+        if let Some(tab_arc) = self.active_tab_model()
+            && let Ok(mut tab) = tab_arc.lock()
+        {
+            let cur = tab.session.cursor;
+            let doc_handle = tab.doc.clone();
+            let doc_id = tab.doc_id;
+            let changed = doc_handle.edit(EditOrigin::User, |doc| {
+                doc.add_block_comment(block_idx, flags, text, cur)
+            });
+            tab.images_layout_epoch = tab.images_layout_epoch.wrapping_add(1);
+            drop(tab);
+            if changed {
+                self.mark_document_dirty(crate::workspace::DocId(doc_id));
+                self.refresh_active_doc_map();
+            }
+        }
+    }
+
     /// Writes the active document directly to `path` without opening an OS file dialog.
     pub fn save_active_document_to_path(&mut self, path: PathBuf) -> Result<(), String> {
         let Some(doc_id) = self.active_doc_id() else {
@@ -984,15 +1025,17 @@ impl FolioApp {
             })
             .collect();
         let active_doc = self.active_document();
-        let active_doc_blocks = active_doc
+        let (active_doc_blocks, active_doc_block_annotations) = active_doc
             .map(|d| {
                 d.doc.read(|buf| {
-                    (0..buf.block_count())
-                        .map(|i| {
-                            let data = &buf.block(i).data;
-                            (data.block_type(), data.editable_text().into_owned())
-                        })
-                        .collect()
+                    let mut blocks = Vec::with_capacity(buf.block_count());
+                    let mut annotations = Vec::with_capacity(buf.block_count());
+                    for i in 0..buf.block_count() {
+                        let b = buf.block(i);
+                        blocks.push((b.data.block_type(), b.data.editable_text().into_owned()));
+                        annotations.push(b.annotations.clone());
+                    }
+                    (blocks, annotations)
                 })
             })
             .unwrap_or_default();
@@ -1005,6 +1048,7 @@ impl FolioApp {
             active_doc_path: active_doc.and_then(|d| d.path.clone()),
             active_doc_dirty: active_doc.is_some_and(|d| d.dirty),
             active_doc_blocks,
+            active_doc_block_annotations,
             active_doc_word_count: active_doc.map_or(0, |d| d.word_count),
             active_doc_paragraph_count: active_doc.map_or(0, |d| d.paragraph_count),
             active_scroll_percent: self
