@@ -198,3 +198,87 @@ fn hovering_bibliography_shows_export_dropdown_with_all_supported_formats_and_wr
         assert!(out.exists(), "expected {out:?} to be written");
     }
 }
+
+#[test]
+fn table_export_trigger_clears_raw_edit_badge_and_blocks_click_fallthrough() {
+    use folio_core::DocPos;
+
+    let (_dir, mut app) = boot_with_markdown(
+        "Intro paragraph.\n\n| City | Pop |\n| --- | --- |\n| Kyoto | 1465000 |\n",
+    );
+    let pane_id = app.inspect_ui_state().focused_pane;
+    let table_rect = VisibleBlockRect {
+        block_idx: 1,
+        block_type: BlockType::Table,
+        x: 200.0,
+        y: 120.0,
+        width: 640.0,
+        height: 120.0,
+        content_indent_x: 0.0,
+        content_top_pad_y: 0.0,
+        grip_y: 120.0,
+    };
+
+    // 1. Rendered table (cursor on block 0): measure trigger X and confirm clicking it
+    //    opens the export dropdown without leaking Focus/edit into DocumentWidget.
+    app.set_active_cursor_and_mark(DocPos::new(0, 0), None);
+    let _ = app.update(Message::Document(DocumentSignal::HoverChanged {
+        pane_id: pane_id.0,
+        hovered: Some(table_rect),
+    }));
+    let rendered_x;
+    let mut click_msgs = Vec::new();
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1100.0, 760.0),
+            app.view(),
+        );
+        let bounds = sim
+            .find(selector::id(BLOCK_EXPORT_TRIGGER_ID))
+            .expect("rendered trigger")
+            .visible_bounds()
+            .expect("rendered trigger bounds");
+        rendered_x = bounds.x;
+        let _ = sim.click(selector::id(BLOCK_EXPORT_TRIGGER_ID));
+        click_msgs.extend(sim.into_messages());
+    }
+    assert!(
+        click_msgs.iter().any(|m| matches!(
+            m,
+            Message::BlockExport(BlockExportAction::Open {
+                kind: BlockExportKind::Table,
+                ..
+            })
+        )),
+        "clicking Export trigger must open dropdown, got {click_msgs:?}"
+    );
+    assert!(
+        !click_msgs
+            .iter()
+            .any(|m| matches!(m, Message::Document(DocumentSignal::Focused { .. }))),
+        "clicking Export trigger must not leak through to DocumentWidget, got {click_msgs:?}"
+    );
+
+    // 2. Active raw-edit table (cursor on block 1): Export trigger shifts left to clear
+    //    the upper-right "Table" badge cleanly.
+    app.set_active_cursor_and_mark(DocPos::new(1, 0), None);
+    let raw_edit_x;
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1100.0, 760.0),
+            app.view(),
+        );
+        raw_edit_x = sim
+            .find(selector::id(BLOCK_EXPORT_TRIGGER_ID))
+            .expect("raw-edit trigger")
+            .visible_bounds()
+            .expect("raw-edit trigger bounds")
+            .x;
+    }
+    assert!(
+        rendered_x - raw_edit_x >= 48.0,
+        "when Table is in raw-edit mode, Export trigger must shift left to clear the Table badge (rendered_x={rendered_x}, raw_edit_x={raw_edit_x})"
+    );
+}

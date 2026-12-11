@@ -1020,7 +1020,7 @@ impl ReferenceUiModel {
             && self.settings.left_drawer_tab == LeftDrawer::Search)
             || !self.search.pattern.is_empty()
         {
-            let blocks = self.active_doc().blocks.clone();
+            let (blocks, _) = crate::oracles::expected_reconciled_blocks_and_authors(self);
             self.search
                 .sync_focus_on_blocks(doc_id, &blocks, keep_index);
         }

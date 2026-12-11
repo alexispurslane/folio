@@ -122,6 +122,13 @@ impl<Message> DocumentWidget<Message> {
                     tab.current_modifiers = keyboard::Modifiers::default();
                 }
             }
+            Event::Window(
+                iced::window::Event::Opened { .. }
+                | iced::window::Event::Resized(_)
+                | iced::window::Event::RedrawRequested(_),
+            ) => {
+                self.sync_viewport_if_needed(ctx.bounds, ctx.shell);
+            }
             Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
                 self.handle_wheel_scrolled(*delta, ctx.bounds, ctx.cursor, ctx.shell);
             }
@@ -151,6 +158,36 @@ impl<Message> DocumentWidget<Message> {
                 self.handle_key_pressed(key, *modifiers, text.as_deref(), ctx);
             }
             _ => {}
+        }
+    }
+
+    fn sync_viewport_if_needed(&self, bounds: Rectangle, shell: &mut Shell<'_, Message>) {
+        if bounds.width < 1.0 || bounds.height < 1.0 {
+            return;
+        }
+        let needs_sync = if let Ok(mut tab) = self.tab.lock() {
+            let size_changed = (tab.last_viewport_width - bounds.width).abs() > 0.5
+                || (tab.last_viewport_height - bounds.height).abs() > 0.5;
+            let epoch_changed = tab.last_synced_images_epoch != tab.images_layout_epoch;
+            if size_changed {
+                tab.last_viewport_width = bounds.width;
+                tab.last_viewport_height = bounds.height;
+                tab.visible_images.clear();
+                tab.visible_videos.clear();
+            }
+            if size_changed || epoch_changed {
+                tab.last_synced_images_epoch = tab.images_layout_epoch;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if needs_sync {
+            shell.publish((self.on_signal)(DocumentSignal::ViewportChanged {
+                pane_id: self.pane_id,
+            }));
         }
     }
 

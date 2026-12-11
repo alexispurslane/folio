@@ -9,7 +9,9 @@ use crate::video_player::{
 };
 use crate::workspace::PaneId;
 use folio_core::BlockData;
-use iced::widget::{Id, button, column, container, image, row, slider, space, stack, text};
+use iced::widget::{
+    Id, button, column, container, image, mouse_area, opaque, row, slider, space, stack, text,
+};
 use iced::{Alignment, Background, Border, Color, Element, Length, Shadow, Task, Vector};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -202,7 +204,20 @@ impl FolioApp {
             .content_fit(iced::ContentFit::Fill);
 
         let block_idx = rect.block_idx;
-        let mut video_stack = stack![frame_img];
+        let surface_h = (rect.height - 34.0).max(1.0);
+        // Leave `mouse_interaction` as `None` (no `opaque` / custom cursor) so `CursorMoved`
+        // still reaches `DocumentWidget` for hover chrome ("Replace video…", drag gripper),
+        // while `on_press` captures left clicks to toggle playback cleanly.
+        let surface_click = mouse_area(
+            container(space::horizontal())
+                .width(Length::Fixed(rect.width))
+                .height(Length::Fixed(surface_h)),
+        )
+        .on_press(Message::VideoPlayer(VideoPlayerAction::TogglePlay {
+            pane_id,
+            block_idx,
+        }));
+        let mut video_stack = stack![frame_img, surface_click];
 
         if !is_playing {
             video_stack = video_stack.push(view_video_center_play_button(
@@ -302,7 +317,7 @@ impl FolioApp {
         });
 
         video_stack = video_stack.push(
-            column![space::vertical(), controls]
+            column![space::vertical(), opaque(controls)]
                 .width(Length::Fixed(rect.width))
                 .height(Length::Fixed(rect.height)),
         );

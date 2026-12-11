@@ -92,7 +92,9 @@ impl FolioApp {
             layers = layers.push(self.view_command_palette(palette));
         }
 
-        GlobalShortcutLayer::new(self.shortcut_context(), layers).into()
+        GlobalShortcutLayer::new(self.shortcut_context(), layers)
+            .with_selection_link_open(self.selection_toolbar.link_editor_open)
+            .into()
     }
 
     fn view_window_resize_handles(&self) -> Element<'_, Message> {

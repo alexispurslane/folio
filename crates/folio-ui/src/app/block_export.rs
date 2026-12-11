@@ -364,6 +364,14 @@ impl FolioApp {
         }
     }
 
+    fn is_block_cursor_active(&self, pane_id: PaneId, block_idx: usize) -> bool {
+        self.workspace
+            .active_tab_of(pane_id)
+            .and_then(|e| self.tab_models.get(&e.tab_id))
+            .and_then(|arc| arc.lock().ok())
+            .is_some_and(|t| t.session.cursor.block == block_idx)
+    }
+
     pub(super) fn view_block_export_trigger<'a>(
         &'a self,
         pane_id: PaneId,
@@ -372,7 +380,16 @@ impl FolioApp {
         kind: BlockExportKind,
     ) -> Element<'a, Message> {
         let p = self.theme.palette();
-        let right_x = br.x + br.width - 6.0;
+        // When a Table block is in active raw-edit mode, shift the trigger left of the
+        // upper-right "Table" badge so both labels remain legible with no overlap.
+        let right_inset =
+            if kind == BlockExportKind::Table && self.is_block_cursor_active(pane_id, br.block_idx)
+            {
+                58.0
+            } else {
+                6.0
+            };
+        let right_x = br.x + br.width - right_inset;
         let btn_x = (right_x - TRIGGER_W_EST).max(br.x + 6.0);
         let top_y = (br.y + 6.0).clamp(8.0, (vp_h - 36.0).max(8.0));
 
@@ -410,7 +427,10 @@ impl FolioApp {
                 })),
         );
 
-        pin(trigger).x(btn_x).y(top_y).into()
+        pin(iced::widget::opaque(trigger))
+            .x(btn_x)
+            .y(top_y)
+            .into()
     }
 
     pub(super) fn view_block_export_dropdown<'a>(

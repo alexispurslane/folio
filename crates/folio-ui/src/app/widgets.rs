@@ -1,5 +1,6 @@
 //! Synchronous root global shortcut interception, document/browser utilities, and default draft copy.
 
+use super::selection_toolbar::SelectionFormatAction;
 use super::Message;
 use crate::command_palette::{PaletteHotkey, PaletteMessage, PaletteNavKey};
 use folio_core::{DocumentBuffer, KeymapMode};
@@ -37,6 +38,7 @@ pub enum ShortcutDispatch {
 /// child widget (including `text_input`, `DocumentWidget`, and open `pick_list` overlays) sees them.
 pub(super) struct GlobalShortcutLayer<'a, Theme, Renderer> {
     ctx: ShortcutContext,
+    selection_link_open: bool,
     content: Element<'a, Message, Theme, Renderer>,
 }
 
@@ -47,8 +49,14 @@ impl<'a, Theme, Renderer> GlobalShortcutLayer<'a, Theme, Renderer> {
     ) -> Self {
         Self {
             ctx,
+            selection_link_open: false,
             content: content.into(),
         }
+    }
+
+    pub(super) fn with_selection_link_open(mut self, open: bool) -> Self {
+        self.selection_link_open = open;
+        self
     }
 }
 
@@ -128,6 +136,11 @@ where
             }
             ShortcutDispatch::PassThrough => {}
         }
+        if self.selection_link_open && is_plain_enter_event(event) {
+            shell.publish(Message::SelectionFormat(SelectionFormatAction::ApplyLink));
+            shell.capture_event();
+            return;
+        }
         self.content.as_widget_mut().update(
             tree, event, layout, cursor, renderer, clipboard, shell, viewport,
         );
@@ -175,6 +188,7 @@ where
             .map(|content| {
                 overlay::Element::new(Box::new(GlobalShortcutOverlay {
                     ctx: self.ctx,
+                    selection_link_open: self.selection_link_open,
                     content,
                 }))
             })
@@ -194,6 +208,7 @@ where
 
 struct GlobalShortcutOverlay<'a, Theme, Renderer> {
     ctx: ShortcutContext,
+    selection_link_open: bool,
     content: overlay::Element<'a, Message, Theme, Renderer>,
 }
 
@@ -241,6 +256,11 @@ where
             // Let `Observe` fall through so `GlobalShortcutLayer::update` emits it once.
             ShortcutDispatch::Observe(_) | ShortcutDispatch::PassThrough => {}
         }
+        if self.selection_link_open && is_plain_enter_event(event) {
+            shell.publish(Message::SelectionFormat(SelectionFormatAction::ApplyLink));
+            shell.capture_event();
+            return;
+        }
         self.content
             .as_overlay_mut()
             .update(event, layout, cursor, renderer, clipboard, shell);
@@ -279,6 +299,7 @@ where
             .map(|content| {
                 overlay::Element::new(Box::new(GlobalShortcutOverlay {
                     ctx: self.ctx,
+                    selection_link_open: self.selection_link_open,
                     content,
                 }))
             })
@@ -360,6 +381,38 @@ fn classify_key_press(press: &KeyPressView<'_>, ctx: ShortcutContext) -> Shortcu
         return ShortcutDispatch::Intercept(msg);
     }
     map_global_search_shortcut(press).unwrap_or(ShortcutDispatch::PassThrough)
+}
+
+fn is_plain_enter_event(ev: &Event) -> bool {
+    let Event::Keyboard(keyboard::Event::KeyPressed {
+        key,
+        modified_key,
+        physical_key,
+        modifiers,
+        text,
+        ..
+    }) = ev
+    else {
+        return false;
+    };
+    if modifiers.control() || modifiers.alt() || modifiers.logo() || modifiers.shift() {
+        return false;
+    }
+    let unidentified_key = matches!(key, keyboard::Key::Unidentified)
+        && matches!(modified_key, keyboard::Key::Unidentified);
+    matches!(key, keyboard::Key::Named(keyboard::key::Named::Enter))
+        || matches!(
+            modified_key,
+            keyboard::Key::Named(keyboard::key::Named::Enter)
+        )
+        || (unidentified_key
+            && matches!(
+                physical_key,
+                keyboard::key::Physical::Code(
+                    keyboard::key::Code::Enter | keyboard::key::Code::NumpadEnter
+                )
+            ))
+        || matches!(text.as_deref(), Some("\r" | "\n"))
 }
 
 fn is_escape_press(press: &KeyPressView<'_>) -> bool {

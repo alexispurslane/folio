@@ -286,7 +286,9 @@ impl FolioApp {
             || self.command_palette.is_some()
             || self.insert_picker.is_some()
             || self.block_menu.is_some()
-            || self.context_menu.is_some();
+            || self.context_menu.is_some()
+            || self.block_export_menu.is_some()
+            || self.selection_toolbar.link_editor_open;
 
         let Some(tab_arc) = active_tab_arc else {
             return container(text("No open document"))
@@ -452,7 +454,7 @@ impl FolioApp {
             ..kit::secondary_button_style(status, p)
         })
         .on_press(on_press);
-        pin(replace_btn).x(btn_x).y(btn_y).into()
+        pin(opaque(replace_btn)).x(btn_x).y(btn_y).into()
     }
 
     fn view_block_insert_bar<'a>(

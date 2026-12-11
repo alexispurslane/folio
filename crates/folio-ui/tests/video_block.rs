@@ -266,3 +266,124 @@ fn video_block_renders_in_doc_map_and_simulator_with_inline_play_mute_and_replac
         raw_edit: None,
     };
 }
+
+#[test]
+fn video_overlay_syncs_position_on_window_resize_and_captures_surface_clicks() {
+    let dir = TempDir::new().expect("tempdir");
+    let mp4 = dir.path().join("demo.mp4");
+    synthesize_test_mp4(&mp4);
+    let md_path = dir.path().join("doc.md");
+    std::fs::write(
+        &md_path,
+        "# Video Demo\n\n<video src=\"demo.mp4\" title=\"Synthetic Clip\" controls></video>\n",
+    )
+    .expect("write md");
+
+    let (mut app, _) = FolioApp::boot_with_config(FolioBootConfig {
+        fonts: shared_fonts(),
+        spell_dict: shared_spell_dict(),
+        personal_dict: PersonalDictionary::default(),
+        cli_paths: vec![md_path],
+        settings_path: Some(dir.path().join("settings.json")),
+        citations_db_path: None,
+        enable_firefox_watcher: false,
+        load_sync_creds: false,
+    });
+
+    // 1. Delivering Window::Resized(1440x900) must immediately sync the pane width
+    //    and publish ViewportChanged so the video overlay aligns without needing hover.
+    let mut resize_msgs = Vec::new();
+    let initial_play_x;
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1440.0, 900.0),
+            app.view(),
+        );
+        initial_play_x = sim
+            .find(selector::id("video-toggle-play-1"))
+            .expect("initial play button")
+            .visible_bounds()
+            .expect("initial bounds")
+            .x;
+        sim.simulate([iced::Event::Window(iced::window::Event::Resized(
+            Size::new(1440.0, 900.0),
+        ))]);
+        resize_msgs.extend(sim.into_messages());
+    }
+    assert!(
+        resize_msgs
+            .iter()
+            .any(|m| matches!(m, Message::Document(DocumentSignal::ViewportChanged { .. }))),
+        "Window::Resized must emit DocumentSignal::ViewportChanged to align media overlays, got {resize_msgs:?}"
+    );
+    for m in resize_msgs {
+        let _ = app.update(m);
+    }
+
+    let synced_play_x;
+    let center_bounds;
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1440.0, 900.0),
+            app.view(),
+        );
+        synced_play_x = sim
+            .find(selector::id("video-toggle-play-1"))
+            .expect("synced play button")
+            .visible_bounds()
+            .expect("synced bounds")
+            .x;
+        center_bounds = sim
+            .find(selector::id("video-play-center-1"))
+            .expect("center play button")
+            .visible_bounds()
+            .expect("center bounds");
+    }
+    assert!(
+        (synced_play_x - initial_play_x).abs() > 10.0,
+        "after Resized(1440x900) with sidebar open, video overlay must shift from default 1200px viewport estimate to real pane width (initial={initial_play_x}, synced={synced_play_x})"
+    );
+
+    // 2. Clicking the video surface off-center (above the bottom control bar) must toggle
+    //    playback without leaking the click through to DocumentWidget.
+    let off_center_surface = iced::Point::new(
+        center_bounds.x + center_bounds.width + 45.0,
+        center_bounds.y + center_bounds.height * 0.5,
+    );
+    let mut surface_msgs = Vec::new();
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1440.0, 900.0),
+            app.view(),
+        );
+        sim.point_at(off_center_surface);
+        sim.simulate([
+            iced::Event::Mouse(iced::mouse::Event::CursorMoved {
+                position: off_center_surface,
+            }),
+            iced::Event::Mouse(iced::mouse::Event::ButtonPressed(
+                iced::mouse::Button::Left,
+            )),
+            iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
+                iced::mouse::Button::Left,
+            )),
+        ]);
+        surface_msgs.extend(sim.into_messages());
+    }
+    assert!(
+        surface_msgs.iter().any(|m| matches!(
+            m,
+            Message::VideoPlayer(VideoPlayerAction::TogglePlay { block_idx: 1, .. })
+        )),
+        "clicking video surface must emit TogglePlay, got {surface_msgs:?}"
+    );
+    assert!(
+        !surface_msgs
+            .iter()
+            .any(|m| matches!(m, Message::Document(DocumentSignal::Focused { .. }))),
+        "clicking video surface must not leak through to DocumentWidget, got {surface_msgs:?}"
+    );
+}

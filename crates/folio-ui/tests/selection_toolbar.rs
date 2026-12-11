@@ -241,3 +241,52 @@ fn underline_emits_underline_rule_and_frame_records_selection_viewport_rect() {
         "underlined word must emit crisp 1 px ink underline rects per glyph (got {underline_quads})"
     );
 }
+
+#[test]
+fn selection_toolbar_link_input_submits_on_enter_without_leaking_to_editor() {
+    use iced::keyboard::{self, Key, Modifiers, key::Named};
+
+    let (_dir, mut app) = boot_app_with_text("Hello luminous world.");
+    app.set_active_cursor_and_mark(DocPos::new(0, 14), Some(DocPos::new(0, 6)));
+    let _ = app.update(Message::SelectionFormat(
+        SelectionFormatAction::OpenLinkEditor,
+    ));
+    let _ = app.update(Message::SelectionFormat(
+        SelectionFormatAction::LinkUrlChanged("https://example.org".into()),
+    ));
+
+    // Pressing Enter while the link URL input is open (even with raw Enter / "\r" text
+    // as emitted by Wayland virtual keyboards) must submit ApplyLink and close the editor.
+    let mut enter_msgs = Vec::new();
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1100.0, 760.0),
+            app.view(),
+        );
+        sim.simulate([iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            key: Key::Named(Named::Enter),
+            modified_key: Key::Named(Named::Enter),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Enter),
+            location: keyboard::Location::Standard,
+            modifiers: Modifiers::empty(),
+            text: Some("\r".into()),
+            repeat: false,
+        })]);
+        enter_msgs.extend(sim.into_messages());
+    }
+    assert!(
+        enter_msgs.iter().any(|m| matches!(
+            m,
+            Message::SelectionFormat(SelectionFormatAction::ApplyLink)
+        )),
+        "Enter while link editor is open must submit ApplyLink, got {enter_msgs:?}"
+    );
+    for m in enter_msgs {
+        let _ = app.update(m);
+    }
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[0].1,
+        "Hello [luminous](https://example.org) world."
+    );
+}
