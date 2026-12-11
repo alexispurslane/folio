@@ -316,9 +316,12 @@ fn click_focused_editor_canvas(app: &mut FolioApp, step: usize) {
             .find(iced_test::selector::id(canvas_id.clone()))
             .unwrap_or_else(|e| panic!("find editor canvas {canvas_id:?} failed: {e:?}"))
             .bounds();
-        let max_dx = (bounds.width - 32.0).max(1.0) as usize;
+        // Stay inside the prose column: clear of the left drag gripper (< 48 px) and clear
+        // of right-margin comment decks / narrow-gutter pills.
+        let left_pad = 56.0_f32.min(bounds.width * 0.25);
+        let max_x_span = ((bounds.width * 0.45).min(220.0) - left_pad).max(1.0) as usize;
         let max_dy = (bounds.height - 32.0).max(1.0) as usize;
-        let x = bounds.x + 16.0 + ((step * 37) % max_dx) as f32;
+        let x = bounds.x + left_pad + ((step * 37) % max_x_span) as f32;
         let y = bounds.y + 16.0 + ((step * 29) % max_dy) as f32;
         sim.point_at(Point::new(x, y));
         let _ = sim.simulate(iced_test::simulator::click());
@@ -1523,5 +1526,92 @@ proptest! {
                 (steps as f64) * 1000.0 / (ms as f64)
             );
         }
+    }
+}
+
+#[test]
+fn clicking_editor_prose_after_margin_comment_and_palette_focuses_document() {
+    let interactions = vec![
+        ViewInteraction::ToggleOutlineSidebar,
+        ViewInteraction::DragSecondTabOntoDropZone {
+            target_pane_slot: 0,
+            zone: SimDropZone::Top,
+        },
+        ViewInteraction::OpenCommandPaletteAndRun {
+            choice: 0,
+            focus_source: PaletteFocusSource::DocumentEditor,
+        },
+        ViewInteraction::PressEscapeKey,
+        ViewInteraction::OpenCommandPaletteAndRun {
+            choice: 0,
+            focus_source: PaletteFocusSource::DocumentEditor,
+        },
+        ViewInteraction::OpenCommandPaletteAndRun {
+            choice: 0,
+            focus_source: PaletteFocusSource::DocumentEditor,
+        },
+        ViewInteraction::OpenCommandPaletteAndRun {
+            choice: 0,
+            focus_source: PaletteFocusSource::DocumentEditor,
+        },
+        ViewInteraction::ClickCitationsDefaultPlacement(
+            BibliographyPlacement::Bibliography,
+        ),
+        ViewInteraction::FlagBlockAndEditMarginComment(0),
+        ViewInteraction::OpenCommandPaletteAndRun {
+            choice: 0,
+            focus_source: PaletteFocusSource::DocumentEditor,
+        },
+        ViewInteraction::OpenFileMenuAndSwitchSubmenus {
+            test_padding_click: false,
+        },
+        ViewInteraction::OpenCommandPaletteAndRun {
+            choice: 1,
+            focus_source: PaletteFocusSource::SettingsModal,
+        },
+        ViewInteraction::EditActiveDocAndVerifyView(3),
+    ];
+    let tmp = TempDir::new().expect("tempdir");
+    let (paths, _, _) = setup_fixtures(tmp.path(), false);
+    let mut app = boot_headless_app(
+        paths.settings_path.clone(),
+        paths.personal_dict_path.clone(),
+        paths.citations_db_path.clone(),
+        vec![paths.fixtures[0].clone(), paths.fixtures[1].clone()],
+    );
+    let opened_external = install_opener_recorder(&mut app);
+    click_id_through_view(&mut app, "titlebar-toggle-right-panel")
+        .expect("click right panel toggle");
+    for (step, interaction) in interactions.iter().enumerate() {
+        match interaction {
+            ViewInteraction::OpenFileMenuAndSwitchSubmenus { test_padding_click } => {
+                run_file_menu_interaction(&mut app, step, *test_padding_click);
+            }
+            ViewInteraction::OpenSettingsAndClickNav(tab) => {
+                run_settings_nav_interaction(&mut app, *tab);
+            }
+            ViewInteraction::ClickTypographyRadioOrCheck(_)
+            | ViewInteraction::ClickWritingControl(_)
+            | ViewInteraction::ClickCitationsDefaultPlacement(_) => {
+                run_settings_control_interaction(&mut app, step, interaction);
+            }
+            ViewInteraction::DragSecondTabOntoDropZone {
+                target_pane_slot,
+                zone,
+            } => {
+                run_tab_drag_interaction(&mut app, step, *target_pane_slot, *zone);
+            }
+            ViewInteraction::HoverAndActivateUnfocusedLink(choice) => {
+                run_link_view_interaction(&mut app, &paths, &opened_external, step, *choice);
+            }
+            ViewInteraction::EditSelectionLinkWithShiftAndColon => {
+                run_selection_link_shift_interaction(&mut app, step);
+            }
+            ViewInteraction::FlagBlockAndEditMarginComment(choice) => {
+                run_flag_block_margin_comment_interaction(&mut app, step, *choice);
+            }
+            _ => run_sidebar_and_editor_interaction(&mut app, step, interaction),
+        }
+        assert_iced_view_reflects_app_state(&app, step + 1);
     }
 }
