@@ -1,5 +1,6 @@
 use folio_typo::{
-    AlignmentMode, ArticleFont, FontLibrary, ParagraphLayoutEngine, TypographyConfig,
+    AlignmentMode, ArticleFont, FontLibrary, HeadingAlignment, ParagraphLayoutEngine,
+    TypographyConfig,
 };
 use folio_ui::{FontPreviewKey, FontPreviewViewport, PaperTheme, render_font_preview_rgba};
 
@@ -74,11 +75,32 @@ fn font_preview_renders_distinct_non_blank_specimens_across_fonts_themes_and_ali
     // Switching alignment must change the cache key and line layout.
     let ragged_typo = TypographyConfig {
         alignment: AlignmentMode::RaggedRight,
-        ..base_typo
+        ..base_typo.clone()
     };
     let key_ragged =
         FontPreviewKey::from_state(&ragged_typo, PaperTheme::PaperLight, 500, 128, 2.0);
     assert_ne!(key_quattro, key_ragged);
+
+    // Switching heading alignment to Centered must change both cache key and rendered pixels.
+    let centered_heading_typo = TypographyConfig {
+        heading_alignment: HeadingAlignment::Centered,
+        ..base_typo
+    };
+    let key_centered_h = FontPreviewKey::from_state(
+        &centered_heading_typo,
+        PaperTheme::PaperLight,
+        500,
+        128,
+        2.0,
+    );
+    assert_ne!(key_quattro, key_centered_h);
+    let img_centered_h = render_font_preview_rgba(
+        &mut layout,
+        &centered_heading_typo,
+        PaperTheme::PaperLight,
+        viewport,
+    );
+    assert_ne!(img_quattro.rgba, img_centered_h.rgba);
 }
 
 #[test]

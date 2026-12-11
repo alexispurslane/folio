@@ -431,6 +431,20 @@ fn assert_chrome_and_overlays_match(
             "step {step_idx} ({action:?}): settings.json on disk diverged from model"
         );
     }
+
+    // Headings must always use `heading_alignment` (Left or Centered) and never Justified.
+    assert_eq!(
+        app.typo.heading_alignment, model.settings.heading_alignment,
+        "step {step_idx} ({action:?}): heading_alignment diverged"
+    );
+    let sample_h = folio_core::BlockData::heading(1, "Sample");
+    let eff = folio_typo::effective_block_typography(&sample_h, &app.typo)
+        .expect("heading must have prose typography");
+    assert_eq!(
+        eff.alignment,
+        model.settings.heading_alignment.alignment_mode(),
+        "step {step_idx} ({action:?}): effective heading alignment must never be Justified"
+    );
 }
 
 fn independent_frecency_bonus(

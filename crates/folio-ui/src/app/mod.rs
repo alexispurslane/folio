@@ -39,6 +39,10 @@ pub use search_ops::{SearchPanelMode, SearchPanelState};
 pub use selection_toolbar::{
     SELECTION_LINK_BUTTON_ID, SELECTION_LINK_INPUT_ID, SELECTION_TOOLBAR_ID, SelectionFormatAction,
 };
+pub use settings_view::{
+    FocusDimmingChoice, FontChoice, HeadingAlignmentChoice, PlacementChoice, RasterChoice,
+    StyleChoice, ThemeChoice,
+};
 pub use video_ops::VideoPlayerAction;
 pub use widgets::{ShortcutContext, ShortcutDispatch, map_global_shortcut};
 
@@ -72,14 +76,13 @@ use folio_core::{
 };
 use folio_spell::{PersonalDictionary, SharedSpellCache, SpellDictionary, SpellWorker};
 use folio_typo::{
-    AlignmentMode, ArticleFont, FontLibrary, HeightConvergenceWorker, MathLayoutEngine,
+    AlignmentMode, FontLibrary, HeightConvergenceWorker, MathLayoutEngine,
     ParagraphLayoutEngine, RasterMode, Rect, TypographyConfig, clamped_frame_typography,
 };
 use iced::widget::image;
 use iced::{Color, Event, Font, Subscription, Task, Theme, event, mouse, time, window};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fmt;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
@@ -478,62 +481,6 @@ impl OpenDocument {
     }
 }
 
-/// Wrapper types implementing `Display` cleanly for Folio dropdown controls.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FontChoice(pub ArticleFont);
-impl fmt::Display for FontChoice {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.0.display_name())
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ThemeChoice(pub PaperTheme);
-impl fmt::Display for ThemeChoice {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.0.display_name())
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct StyleChoice(pub CitationStyle);
-impl fmt::Display for StyleChoice {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.0.display_name())
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PlacementChoice(pub BibliographyPlacement);
-impl fmt::Display for PlacementChoice {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.0.display_name())
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RasterChoice(pub RasterMode);
-impl fmt::Display for RasterChoice {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.0 {
-            RasterMode::Grayscale => f.write_str("Grayscale"),
-            RasterMode::LcdSubpixel => f.write_str("LCD RGB subpixel"),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FocusDimmingChoice(pub FocusDimmingMode);
-impl fmt::Display for FocusDimmingChoice {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.0 {
-            FocusDimmingMode::Off => f.write_str("Off"),
-            FocusDimmingMode::Paragraph => f.write_str("Paragraph"),
-            FocusDimmingMode::Sentence => f.write_str("Sentence"),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExportFormat {
     pub label: &'static str,
@@ -592,6 +539,7 @@ pub enum Message {
     SelectDocumentPlacement(PlacementChoice),
     ResetDocumentCitationsToDefault,
     SetAlignment(AlignmentMode),
+    SetHeadingAlignment(HeadingAlignmentChoice),
     SetRasterMode(RasterChoice),
     SetLigatures(bool),
     SetHyphenation(bool),
@@ -1355,6 +1303,7 @@ impl FolioApp {
             line_height_mult: self.typo.line_height_mult,
             measure_px: self.typo.measure_px,
             alignment: self.typo.alignment,
+            heading_alignment: self.typo.heading_alignment,
             opentype: OpenTypeSettings {
                 enable_ligatures: self.typo.enable_ligatures,
                 enable_hyphenation: self.typo.enable_hyphenation,

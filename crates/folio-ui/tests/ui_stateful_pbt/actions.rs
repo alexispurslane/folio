@@ -8,7 +8,7 @@ use crate::fixtures::{
 use crate::search_model::{PREVIEW_OVERRIDES, SEARCH_PRESETS};
 use folio_cite::{BibliographyPlacement, CitationStyle, LibraryFilter};
 use folio_core::{BlockType, KeymapMode};
-use folio_typo::{AlignmentMode, ArticleFont, RasterMode};
+use folio_typo::{AlignmentMode, ArticleFont, HeadingAlignment, RasterMode};
 use folio_ui::app::{FileMenuSubmenu, LeftDrawer, RightDrawer, SearchPanelMode, SettingsTab};
 use folio_ui::{DropZone, FocusDimmingMode, PaletteCommandId, PaletteHotkey, PaperTheme};
 use proptest::prelude::*;
@@ -67,6 +67,7 @@ pub enum TypoMutation {
     Theme(PaperTheme),
     Font(ArticleFont),
     Alignment(AlignmentMode),
+    HeadingAlignment(HeadingAlignment),
     Raster(RasterMode),
     Ligatures(bool),
     Hyphenation(bool),
@@ -539,6 +540,11 @@ fn arb_typo_mutation() -> impl Strategy<Value = TypoMutation> {
             Just(AlignmentMode::RaggedRight),
         ]
         .prop_map(TypoMutation::Alignment),
+        prop_oneof![
+            Just(HeadingAlignment::Left),
+            Just(HeadingAlignment::Centered),
+        ]
+        .prop_map(TypoMutation::HeadingAlignment),
         prop_oneof![Just(RasterMode::Grayscale), Just(RasterMode::LcdSubpixel)]
             .prop_map(TypoMutation::Raster),
         any::<bool>().prop_map(TypoMutation::Ligatures),

@@ -5,7 +5,7 @@ use folio_typo::{
     AlignmentMode, BlockCacheKey, BlockCacheLookup, BlockCacheStage, ConvergenceJob,
     ConvergenceScope, FontLibrary, FullBlockPayload, GlyphAtlas, HeightConvergenceWorker,
     ParagraphLayoutEngine, SharedBlockCache, TypographyConfig, clamped_frame_typography,
-    effective_block_typography,
+    effective_block_typography, hash_typography_config,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -286,7 +286,21 @@ fn effective_block_typography_matches_every_prose_block_kind_and_skips_non_prose
     assert_eq!(text_t, base);
 
     let heading_t = effective_block_typography(&BlockData::heading(2, "Title"), &base).unwrap();
-    assert_eq!(heading_t, base);
+    assert_eq!(
+        heading_t.alignment,
+        AlignmentMode::RaggedRight,
+        "headings must default to left-aligned and never inherit justified body alignment"
+    );
+    let mut centered_base = base.clone();
+    centered_base.heading_alignment = folio_typo::HeadingAlignment::Centered;
+    let centered_heading_t =
+        effective_block_typography(&BlockData::heading(2, "Title"), &centered_base).unwrap();
+    assert_eq!(centered_heading_t.alignment, AlignmentMode::Centered);
+    assert_ne!(
+        hash_typography_config(&base),
+        hash_typography_config(&centered_base),
+        "changing heading_alignment must invalidate typography cache keys"
+    );
 
     let quote_t = effective_block_typography(&BlockData::quote("Quoted"), &base).unwrap();
     assert_eq!(quote_t.measure_px, 680.0 - 18.0);
@@ -306,6 +320,95 @@ fn effective_block_typography_matches_every_prose_block_kind_and_skips_non_prose
     assert!(effective_block_typography(&BlockData::Divider, &base).is_none());
     assert!(effective_block_typography(&BlockData::code("rs", "fn main() {}"), &base).is_none());
     assert!(effective_block_typography(&BlockData::latex("x^2"), &base).is_none());
+}
+
+#[test]
+fn centered_and_left_headings_never_justify_and_center_glyphs_caret_and_hit_testing() {
+    let mut engine = folio_typo::ParagraphLayoutEngine::new(folio_typo::FontLibrary::load_default());
+    let mut base = TypographyConfig {
+        measure_px: 640.0,
+        alignment: AlignmentMode::Justified,
+        heading_alignment: folio_typo::HeadingAlignment::Left,
+        ..TypographyConfig::default()
+    };
+
+    // Short heading in Left vs Centered mode.
+    let short_h = BlockData::heading(1, "Chapters");
+    let proj = project_block_data(&short_h, None, |_| None);
+    let left_cfg = effective_block_typography(&short_h, &base).unwrap();
+    let left_laid = engine.layout_projection(&proj, &left_cfg);
+    let left_first_x = left_laid.lines[0].glyphs[0].x;
+    assert!(
+        left_first_x < 4.0,
+        "left-aligned heading must start near x=0, got {left_first_x}"
+    );
+
+    base.heading_alignment = folio_typo::HeadingAlignment::Centered;
+    let center_cfg = effective_block_typography(&short_h, &base).unwrap();
+    let center_laid = engine.layout_projection(&proj, &center_cfg);
+    let line = &center_laid.lines[0];
+    let expected_origin = (640.0 - line.width) * 0.5;
+    assert!(
+        (line.x_origin - expected_origin).abs() < 1.5,
+        "centered heading x_origin {} must equal midpoint margin {expected_origin}",
+        line.x_origin
+    );
+    assert!(
+        (line.glyphs[0].x - expected_origin).abs() < 4.0,
+        "centered heading first glyph x {} must sit near {expected_origin}",
+        line.glyphs[0].x
+    );
+    // Clicking left of centered text lands at byte 0; clicking past right lands at end.
+    assert_eq!(center_laid.display_byte_at_point(4.0, line.y_top + 4.0), 0);
+    assert_eq!(
+        center_laid.display_byte_at_point(636.0, line.y_top + 4.0),
+        "Chapters".len()
+    );
+
+    // Empty centered heading places caret right at measure_px * 0.5.
+    let empty_h = BlockData::heading(2, "");
+    let empty_proj = project_block_data(&empty_h, None, |_| None);
+    let empty_laid = engine.layout_projection(&empty_proj, &center_cfg);
+    let caret = empty_laid.caret_rect_for_display_byte(0);
+    assert!(
+        (caret.x - 320.0).abs() < 1.0,
+        "empty centered heading caret x {} must equal 320.0",
+        caret.x
+    );
+
+    // Multi-line wrapping heading under Justified body never stretches inter-word spaces.
+    let long_h = BlockData::heading(
+        2,
+        "Short words before Supercalifragilisticexpialidocious continuation",
+    );
+    let long_proj = project_block_data(&long_h, None, |_| None);
+    let mut left_long_cfg = effective_block_typography(&long_h, &TypographyConfig::default()).unwrap();
+    left_long_cfg.measure_px = 360.0;
+    let left_long_laid = engine.layout_projection(&long_proj, &left_long_cfg);
+    assert!(left_long_laid.lines.len() >= 2);
+    let mut forced_justified_cfg = left_long_cfg.clone();
+    forced_justified_cfg.alignment = AlignmentMode::Justified;
+    let justified_laid = engine.layout_projection(&long_proj, &forced_justified_cfg);
+    assert!(
+        left_long_laid.lines[0].width + 20.0 < justified_laid.lines[0].width,
+        "wrapped left heading line width {} must stay natural, never stretched to justified width {}",
+        left_long_laid.lines[0].width,
+        justified_laid.lines[0].width
+    );
+    // Centered multi-line heading keeps the same natural line widths and centers each line.
+    let mut centered_long_cfg = left_long_cfg;
+    centered_long_cfg.alignment = AlignmentMode::Centered;
+    let centered_long_laid = engine.layout_projection(&long_proj, &centered_long_cfg);
+    assert_eq!(centered_long_laid.lines.len(), left_long_laid.lines.len());
+    for (cl, ll) in centered_long_laid.lines.iter().zip(&left_long_laid.lines) {
+        assert!((cl.width - ll.width).abs() < 1.0);
+        let expected_x = (360.0 - cl.width) * 0.5;
+        assert!(
+            (cl.x_origin - expected_x).abs() < 1.5,
+            "centered wrapped line x_origin {} must equal {expected_x}",
+            cl.x_origin
+        );
+    }
 }
 
 #[test]

@@ -16,6 +16,7 @@ fn justified_config(font: ArticleFont, measure_px: f32, hanging: bool) -> Typogr
         enable_hanging_punctuation: hanging,
         hanging_indent_px: 0.0,
         display_scale: 1.0,
+        ..TypographyConfig::default()
     }
 }
 

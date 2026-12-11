@@ -91,7 +91,11 @@ pub fn effective_block_typography(
     let mut cfg = frame_typo.clone();
     cfg.display_scale = 1.0;
     match data {
-        BlockData::Text { .. } | BlockData::Heading { .. } => Some(cfg),
+        BlockData::Text { .. } => Some(cfg),
+        BlockData::Heading { .. } => {
+            cfg.alignment = frame_typo.heading_alignment.alignment_mode();
+            Some(cfg)
+        }
         BlockData::Quote { .. } => {
             cfg.measure_px = (cfg.measure_px - QUOTE_INDENT_PX).max(160.0);
             Some(cfg)
@@ -131,6 +135,7 @@ pub fn hash_typography_config(config: &TypographyConfig) -> u64 {
     config.line_height_mult.to_bits().hash(&mut h);
     config.measure_px.to_bits().hash(&mut h);
     config.alignment.hash(&mut h);
+    config.heading_alignment.hash(&mut h);
     config.enable_ligatures.hash(&mut h);
     config.enable_hyphenation.hash(&mut h);
     config.enable_hanging_punctuation.hash(&mut h);

@@ -883,7 +883,8 @@ where
             BlockData::NumberedItem { .. } => self.render_numbered_block(doc, block, state),
             BlockData::BibliographyEntry { .. } => self.render_bibliography_block(block, state),
             BlockData::Text { .. } | BlockData::Heading { .. } => {
-                let typo = self.frame_typo.clone();
+                let typo = folio_typo::effective_block_typography(&block.data, &self.frame_typo)
+                    .unwrap_or_else(|| self.frame_typo.clone());
                 self.render_standard_prose(
                     block,
                     state,

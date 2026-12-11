@@ -3,8 +3,8 @@
 
 use super::{
     ActiveChromeOverlay, DraggedTab, ExportFormat, FileMenuSubmenu, FocusDimmingChoice, FolioApp,
-    FontChoice, LeftDrawer, Message, PlacementChoice, RasterChoice, SettingsTab, StyleChoice,
-    ThemeChoice,
+    FontChoice, HeadingAlignmentChoice, LeftDrawer, Message, PlacementChoice, RasterChoice,
+    SettingsTab, StyleChoice, ThemeChoice,
 };
 use crate::doc_widget::LiveTabModel;
 use crate::render_list::FocusDimmingMode;
@@ -120,6 +120,7 @@ impl FolioApp {
             | Message::SelectDocumentPlacement(_)
             | Message::ResetDocumentCitationsToDefault
             | Message::SetAlignment(_)
+            | Message::SetHeadingAlignment(_)
             | Message::SetRasterMode(_)
             | Message::SetLigatures(_)
             | Message::SetHyphenation(_)
@@ -703,6 +704,13 @@ impl FolioApp {
             Message::SetAlignment(mode) => {
                 if self.typo.alignment != mode {
                     self.typo.alignment = mode;
+                    self.apply_typography_change();
+                }
+                Task::none()
+            }
+            Message::SetHeadingAlignment(HeadingAlignmentChoice(mode)) => {
+                if self.typo.heading_alignment != mode {
+                    self.typo.heading_alignment = mode;
                     self.apply_typography_change();
                 }
                 Task::none()

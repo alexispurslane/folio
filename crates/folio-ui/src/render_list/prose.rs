@@ -375,7 +375,7 @@ fn emit_live_prose_line<F>(
         }
     } else if highlights.sel_covers_whole_empty {
         let rect = Rect {
-            x: spec.origin.0,
+            x: spec.origin.0 + line.x_origin,
             y: spec.origin.1 + line.y_top,
             width: 10.0,
             height: line.line_height,

@@ -13,9 +13,9 @@ use crate::oracles::expected_reconciled_blocks_and_authors;
 use crate::search_model::{PREVIEW_OVERRIDES, SEARCH_PRESETS};
 use folio_core::{BlockFlags, BlockType, DocPos, EditorCommand};
 use folio_ui::app::{
-    BlockFlagAction, FileMenuSubmenu, FocusDimmingChoice, FolioApp, FontChoice, LeftDrawer,
-    Message, PlacementChoice, RasterChoice, SearchPanelMode, ShortcutDispatch, StyleChoice,
-    ThemeChoice, map_global_shortcut,
+    BlockFlagAction, FileMenuSubmenu, FocusDimmingChoice, FolioApp, FontChoice,
+    HeadingAlignmentChoice, LeftDrawer, Message, PlacementChoice, RasterChoice, SearchPanelMode,
+    ShortcutDispatch, StyleChoice, ThemeChoice, map_global_shortcut,
 };
 use folio_ui::settings::{AppSettings, DocumentCitationSettings};
 use folio_ui::{DocumentSignal, PaneId};
@@ -1338,6 +1338,10 @@ fn execute_typo_mutation(app: &mut FolioApp, model: &mut ReferenceUiModel, m: Ty
         TypoMutation::Alignment(a) => {
             let _ = app.update(Message::SetAlignment(a));
             model.settings.alignment = a;
+        }
+        TypoMutation::HeadingAlignment(ha) => {
+            let _ = app.update(Message::SetHeadingAlignment(HeadingAlignmentChoice(ha)));
+            model.settings.heading_alignment = ha;
         }
         TypoMutation::Raster(r) => {
             let _ = app.update(Message::SetRasterMode(RasterChoice(r)));

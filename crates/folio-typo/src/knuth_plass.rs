@@ -28,6 +28,35 @@ pub enum AlignmentMode {
     #[default]
     Justified,
     RaggedRight,
+    Centered,
+}
+
+/// Horizontal alignment mode for Markdown heading blocks (never justified).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
+pub enum HeadingAlignment {
+    #[default]
+    Left,
+    Centered,
+}
+
+impl HeadingAlignment {
+    pub const ALL: [Self; 2] = [Self::Left, Self::Centered];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Left => "Left aligned",
+            Self::Centered => "Centered",
+        }
+    }
+
+    pub const fn alignment_mode(self) -> AlignmentMode {
+        match self {
+            Self::Left => AlignmentMode::RaggedRight,
+            Self::Centered => AlignmentMode::Centered,
+        }
+    }
 }
 
 /// One element in a Knuth-Plass paragraph item stream.
@@ -307,8 +336,11 @@ fn solve_kp_dp<T>(
             let clamped_r = ratio.clamp(-1.0, max_ratio);
             let badness = if is_forced_last && raw_w <= line_target_w {
                 0.0_f32
-            } else if alignment == AlignmentMode::RaggedRight {
-                // Minimize squared slack variance for balanced ragged edges.
+            } else if matches!(
+                alignment,
+                AlignmentMode::RaggedRight | AlignmentMode::Centered
+            ) {
+                // Minimize squared slack variance for balanced ragged or centered lines.
                 let slack = (line_target_w - raw_w).max(0.0) / line_target_w;
                 100.0 * slack * slack * 4.0
             } else {
@@ -548,7 +580,12 @@ struct LineMeasure {
 
 fn compute_ratio(measure: LineMeasure, alignment: AlignmentMode, is_forced_last: bool) -> f32 {
     if measure.raw_w < measure.target_w {
-        if is_forced_last || alignment == AlignmentMode::RaggedRight {
+        if is_forced_last
+            || matches!(
+                alignment,
+                AlignmentMode::RaggedRight | AlignmentMode::Centered
+            )
+        {
             0.0
         } else if measure.stretch > 1e-4 {
             (measure.target_w - measure.raw_w) / measure.stretch

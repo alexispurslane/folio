@@ -1,8 +1,10 @@
 use folio_cite::{BibliographyPlacement, CitationStyle};
 use folio_core::KeymapMode;
 use folio_spell::{PersonalDictionary, SpellDictionary};
-use folio_typo::{AlignmentMode, ArticleFont, FontLibrary, RasterMode};
-use folio_ui::app::{FolioBootConfig, LeftDrawer, Message, RightDrawer};
+use folio_typo::{AlignmentMode, ArticleFont, FontLibrary, HeadingAlignment, RasterMode};
+use folio_ui::app::{
+    FolioBootConfig, HeadingAlignmentChoice, LeftDrawer, Message, RightDrawer,
+};
 use folio_ui::settings::{
     AppSettings, DocumentCitationSettings, MAX_RECENT_FILES, OpenTypeSettings, PanelSettings,
     SETTINGS_SCHEMA_VERSION, default_settings_path,
@@ -24,6 +26,7 @@ fn settings_default_to_cua_keymap_and_spellcheck_enabled() {
     assert_eq!(s.theme, PaperTheme::PaperLight);
     assert_eq!(s.article_font, ArticleFont::IaWriterQuattro);
     assert_eq!(s.alignment, AlignmentMode::Justified);
+    assert_eq!(s.heading_alignment, HeadingAlignment::Left);
     assert_eq!(s.raster_mode, RasterMode::Grayscale);
     assert_eq!(s.focus_dimming, FocusDimmingMode::Off);
     assert!(!s.typewriter_scroll);
@@ -50,6 +53,7 @@ fn settings_round_trip_every_field_through_json_file_atomically() {
         line_height_mult: 1.8,
         measure_px: 760.0,
         alignment: AlignmentMode::RaggedRight,
+        heading_alignment: HeadingAlignment::Centered,
         opentype: OpenTypeSettings {
             enable_ligatures: false,
             enable_hyphenation: false,
@@ -102,6 +106,7 @@ fn settings_round_trip_every_field_through_json_file_atomically() {
     assert_eq!(typo.line_height_mult, 1.8);
     assert_eq!(typo.measure_px, 760.0);
     assert_eq!(typo.alignment, AlignmentMode::RaggedRight);
+    assert_eq!(typo.heading_alignment, HeadingAlignment::Centered);
     assert!(!typo.enable_ligatures);
     assert!(!typo.enable_hyphenation);
     assert!(!typo.enable_hanging_punctuation);
@@ -182,6 +187,7 @@ fn settings_load_recovers_missing_partial_and_corrupt_files_with_defaults() {
     let loaded_partial = AppSettings::load_from_path(&partial);
     assert_eq!(loaded_partial.theme, PaperTheme::WarmSepia);
     assert_eq!(loaded_partial.font_size_px, 22.0);
+    assert_eq!(loaded_partial.heading_alignment, HeadingAlignment::Left);
     assert_eq!(loaded_partial.keymap_mode, KeymapMode::Cua);
     assert!(loaded_partial.spellcheck_enabled);
 
@@ -376,4 +382,69 @@ fn app_persists_font_size_and_ghost_min_chars_across_relaunch() {
             .load(std::sync::atomic::Ordering::Acquire),
         5
     );
+}
+
+#[test]
+fn settings_heading_alignment_dropdown_toggles_between_left_and_centered_and_persists() {
+    use iced_test::Simulator;
+
+    let dir = tempdir().expect("tempdir");
+    let settings_path = dir.path().join("settings.json");
+    let doc_path = dir.path().join("essay.md");
+    fs::write(&doc_path, "# Centered Chapter\n\nBody paragraph.\n").expect("write essay");
+    let fonts = FontLibrary::load_default();
+
+    let (mut app, _) = FolioApp::boot_with_config(FolioBootConfig {
+        fonts: fonts.clone(),
+        spell_dict: Arc::new(SpellDictionary::empty()),
+        personal_dict: PersonalDictionary::default(),
+        cli_paths: vec![doc_path.clone()],
+        settings_path: Some(settings_path.clone()),
+        citations_db_path: None,
+        enable_firefox_watcher: false,
+        load_sync_creds: false,
+    });
+    assert_eq!(app.typo.heading_alignment, HeadingAlignment::Left);
+
+    let _ = app.update(Message::ToggleSettings);
+
+    // Open the Heading alignment dropdown through the real Settings UI and pick "Centered".
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            iced::Size::new(1380.0, 900.0),
+            app.view(),
+        );
+        sim.click(iced_test::selector::id("settings-heading-alignment"))
+            .expect("heading alignment dropdown trigger must exist");
+        assert!(sim.find("Left aligned").is_ok());
+        assert!(sim.find("Centered").is_ok());
+        sim.click("Centered").expect("Centered option must exist");
+        let msgs: Vec<Message> = sim.into_messages().collect();
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                Message::SetHeadingAlignment(HeadingAlignmentChoice(HeadingAlignment::Centered))
+            )),
+            "clicking Centered must emit SetHeadingAlignment(Centered), got {msgs:?}"
+        );
+        for m in msgs {
+            let _ = app.update(m);
+        }
+    }
+
+    assert_eq!(app.typo.heading_alignment, HeadingAlignment::Centered);
+
+    // Relaunch with the same settings file and confirm Centered heading alignment persists.
+    let (relaunched, _) = FolioApp::boot_with_config(FolioBootConfig {
+        fonts,
+        spell_dict: Arc::new(SpellDictionary::empty()),
+        personal_dict: PersonalDictionary::default(),
+        cli_paths: vec![doc_path],
+        settings_path: Some(settings_path),
+        citations_db_path: None,
+        enable_firefox_watcher: false,
+        load_sync_creds: false,
+    });
+    assert_eq!(relaunched.typo.heading_alignment, HeadingAlignment::Centered);
 }

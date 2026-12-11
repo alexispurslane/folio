@@ -4,7 +4,8 @@
 use crate::block_cache::hash_typography_config;
 use crate::fonts::{ArticleFont, FontLibrary};
 use crate::knuth_plass::{
-    AlignmentMode, BrokenLine, KpItem, break_lines_knuth_plass_with_indent, hyphenate_word_en_us,
+    AlignmentMode, BrokenLine, HeadingAlignment, KpItem, break_lines_knuth_plass_with_indent,
+    hyphenate_word_en_us,
 };
 use crate::math::MathLayoutEngine;
 use crate::optical_margin::{OpticalFaceRef, OpticalMarginCache};
@@ -32,6 +33,7 @@ pub struct TypographyConfig {
     pub line_height_mult: f32,
     pub measure_px: f32,
     pub alignment: AlignmentMode,
+    pub heading_alignment: HeadingAlignment,
     pub enable_ligatures: bool,
     pub enable_hyphenation: bool,
     pub enable_hanging_punctuation: bool,
@@ -47,6 +49,7 @@ impl Default for TypographyConfig {
             line_height_mult: 1.65,
             measure_px: 680.0,
             alignment: AlignmentMode::Justified,
+            heading_alignment: HeadingAlignment::Left,
             enable_ligatures: true,
             enable_hyphenation: true,
             enable_hanging_punctuation: true,
@@ -127,6 +130,7 @@ pub struct PositionedLine {
     pub y_top: f32,
     pub baseline_y: f32,
     pub line_height: f32,
+    pub x_origin: f32,
     pub width: f32,
     pub left_hang_px: f32,
     pub right_hang_px: f32,
@@ -180,7 +184,7 @@ impl PositionedParagraph {
         let line_idx = self.line_index_for_display_byte(display_byte);
         let chosen_line = &self.lines[line_idx];
 
-        let mut caret_x = -chosen_line.left_hang_px;
+        let mut caret_x = chosen_line.x_origin - chosen_line.left_hang_px;
         for span in &chosen_line.caret_spans {
             if display_byte <= span.display_byte_range.start {
                 caret_x = span.x_start;
@@ -424,11 +428,18 @@ impl ParagraphLayoutEngine {
         let base_line_height = (config.font_size_px * config.line_height_mult).max(12.0);
         let (heading_top_pad, paragraph_gap_px) = paragraph_vertical_padding(projection, config);
 
+        let empty_x_origin = if config.alignment == AlignmentMode::Centered {
+            (config.measure_px * 0.5).max(0.0)
+        } else {
+            0.0
+        };
+
         if full_text.is_empty() {
             return PositionedParagraph {
                 lines: vec![empty_positioned_line(
                     heading_top_pad,
                     base_line_height,
+                    empty_x_origin,
                     0..0,
                 )],
                 total_height: heading_top_pad + base_line_height + paragraph_gap_px,
@@ -448,6 +459,7 @@ impl ParagraphLayoutEngine {
                 lines.push(empty_positioned_line(
                     y_cursor,
                     base_line_height,
+                    empty_x_origin,
                     hard_line_start..hard_line_start,
                 ));
                 y_cursor += base_line_height;
@@ -467,6 +479,7 @@ impl ParagraphLayoutEngine {
                 lines.push(empty_positioned_line(
                     y_cursor,
                     base_line_height,
+                    empty_x_origin,
                     hard_line_start..hard_line_end,
                 ));
                 y_cursor += base_line_height;
@@ -1033,12 +1046,14 @@ fn paragraph_vertical_padding(
 fn empty_positioned_line(
     y_top: f32,
     line_height: f32,
+    x_origin: f32,
     display_byte_range: Range<usize>,
 ) -> PositionedLine {
     PositionedLine {
         y_top,
         baseline_y: y_top + line_height * 0.74,
         line_height,
+        x_origin,
         width: 0.0,
         left_hang_px: 0.0,
         right_hang_px: 0.0,
@@ -1240,14 +1255,39 @@ impl LineAssembler {
         self.x += adv;
     }
 
-    fn finish(self, bl: &BrokenLine, default_start: usize) -> PositionedLine {
+    fn shift_x(&mut self, dx: f32) {
+        if dx.abs() <= 1e-4 {
+            return;
+        }
+        for g in &mut self.glyphs {
+            g.x += dx;
+        }
+        for ib in &mut self.inline_boxes {
+            ib.rect.x += dx;
+        }
+        for cs in &mut self.caret_spans {
+            cs.x_start += dx;
+            cs.x_end += dx;
+        }
+        self.x += dx;
+    }
+
+    fn finish(
+        self,
+        bl: &BrokenLine,
+        default_start: usize,
+        x_origin: f32,
+        left_hang_px: f32,
+        width: f32,
+    ) -> PositionedLine {
         let byte_start = self.byte_start.unwrap_or(default_start);
         PositionedLine {
             y_top: self.y_top,
             baseline_y: self.baseline_y,
             line_height: self.line_height,
-            width: self.x + bl.left_hang_px,
-            left_hang_px: bl.left_hang_px,
+            x_origin,
+            width,
+            left_hang_px,
             right_hang_px: bl.right_hang_px,
             ends_with_hyphen: bl.ends_with_hyphen,
             display_byte_range: byte_start..self.byte_end,
@@ -1271,12 +1311,10 @@ fn position_broken_line(
     } else {
         0.0
     };
-    let mut assembler = LineAssembler::new(
-        y_cursor,
-        line_height,
-        line_indent - bl.left_hang_px,
-        ctx.hard_line_start,
-    );
+    let is_centered = ctx.config.alignment == AlignmentMode::Centered;
+    let left_hang = if is_centered { 0.0 } else { bl.left_hang_px };
+    let start_x = line_indent - left_hang;
+    let mut assembler = LineAssembler::new(y_cursor, line_height, start_x, ctx.hard_line_start);
 
     let justified_ratio = (ctx.config.alignment == AlignmentMode::Justified
         && line_idx < last_line_idx
@@ -1313,7 +1351,21 @@ fn position_broken_line(
         assembler.append_discretionary_hyphen();
     }
 
-    assembler.finish(bl, ctx.hard_line_start)
+    let content_w = (assembler.x - start_x).max(0.0);
+    let x_origin = if is_centered {
+        let shift = ((ctx.config.measure_px - line_indent - content_w) * 0.5).max(0.0);
+        assembler.shift_x(shift);
+        line_indent + shift
+    } else {
+        line_indent
+    };
+    let line_width = if is_centered {
+        content_w
+    } else {
+        assembler.x + left_hang
+    };
+
+    assembler.finish(bl, ctx.hard_line_start, x_origin, left_hang, line_width)
 }
 
 fn evict_oldest_quarter<K, V, F>(map: &mut HashMap<K, V>, stamp: F)

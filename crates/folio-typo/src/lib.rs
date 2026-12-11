@@ -26,8 +26,8 @@ pub use convergence::{
 };
 pub use fonts::{ArticleFont, FontLibrary, LoadedFontFace};
 pub use knuth_plass::{
-    AlignmentMode, BrokenLine, KpItem, break_lines_greedy, break_lines_knuth_plass,
-    hyphenate_word_en_us, optical_protrusion_factors,
+    AlignmentMode, BrokenLine, HeadingAlignment, KpItem, break_lines_greedy,
+    break_lines_knuth_plass, hyphenate_word_en_us, optical_protrusion_factors,
 };
 pub use layout::{
     CaretSpan, ParagraphLayoutEngine, PositionedGlyph, PositionedInlineObject, PositionedLine,

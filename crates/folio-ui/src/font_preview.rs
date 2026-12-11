@@ -8,8 +8,8 @@
 use crate::theme::PaperTheme;
 use folio_core::{BlockData, project_block_data};
 use folio_typo::{
-    AlignmentMode, ArticleFont, GlyphAtlas, GlyphKey, GlyphRequest, ParagraphLayoutEngine,
-    RasterMode, TypographyConfig, effective_block_typography,
+    AlignmentMode, ArticleFont, GlyphAtlas, GlyphKey, GlyphRequest, HeadingAlignment,
+    ParagraphLayoutEngine, RasterMode, TypographyConfig, effective_block_typography,
 };
 use iced::widget::image;
 
@@ -23,6 +23,7 @@ pub struct FontPreviewKey {
     pub font_size_q: u32,
     pub line_height_q: u32,
     pub alignment: AlignmentMode,
+    pub heading_alignment: HeadingAlignment,
     pub enable_ligatures: bool,
     pub enable_hyphenation: bool,
     pub enable_hanging_punctuation: bool,
@@ -45,6 +46,7 @@ impl FontPreviewKey {
             font_size_q: (typo.font_size_px * 10.0).round() as u32,
             line_height_q: (typo.line_height_mult * 100.0).round() as u32,
             alignment: typo.alignment,
+            heading_alignment: typo.heading_alignment,
             enable_ligatures: typo.enable_ligatures,
             enable_hyphenation: typo.enable_hyphenation,
             enable_hanging_punctuation: typo.enable_hanging_punctuation,
@@ -217,6 +219,7 @@ pub fn render_font_preview_rgba(
         line_height_mult: typo.line_height_mult,
         measure_px: inner_w,
         alignment: typo.alignment,
+        heading_alignment: typo.heading_alignment,
         enable_ligatures: typo.enable_ligatures,
         enable_hyphenation: typo.enable_hyphenation,
         enable_hanging_punctuation: typo.enable_hanging_punctuation,

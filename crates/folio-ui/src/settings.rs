@@ -7,7 +7,7 @@ use crate::theme::PaperTheme;
 use folio_cite::{BibliographyPlacement, CitationStyle};
 use folio_core::KeymapMode;
 use folio_spell::{DEFAULT_GHOST_MIN_CHARS, MAX_GHOST_MIN_CHARS, MIN_GHOST_MIN_CHARS};
-use folio_typo::{AlignmentMode, ArticleFont, RasterMode, TypographyConfig};
+use folio_typo::{AlignmentMode, ArticleFont, HeadingAlignment, RasterMode, TypographyConfig};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -116,6 +116,8 @@ pub struct AppSettings {
     #[serde(default = "default_measure_px")]
     pub measure_px: f32,
     pub alignment: AlignmentMode,
+    #[serde(default)]
+    pub heading_alignment: HeadingAlignment,
     #[serde(flatten)]
     pub opentype: OpenTypeSettings,
     pub raster_mode: RasterMode,
@@ -175,6 +177,7 @@ impl Default for AppSettings {
             line_height_mult: typo.line_height_mult,
             measure_px: typo.measure_px,
             alignment: typo.alignment,
+            heading_alignment: typo.heading_alignment,
             opentype: OpenTypeSettings {
                 enable_ligatures: typo.enable_ligatures,
                 enable_hyphenation: typo.enable_hyphenation,
@@ -299,6 +302,7 @@ impl AppSettings {
             line_height_mult: self.line_height_mult,
             measure_px: self.measure_px,
             alignment: self.alignment,
+            heading_alignment: self.heading_alignment,
             enable_ligatures: self.opentype.enable_ligatures,
             enable_hyphenation: self.opentype.enable_hyphenation,
             enable_hanging_punctuation: self.opentype.enable_hanging_punctuation,

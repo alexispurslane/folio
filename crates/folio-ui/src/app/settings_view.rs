@@ -1,19 +1,81 @@
 //! Tabbed Settings modal (Typography, Writing, Citations, Firefox Sync) built on
 //! `crate::kit` topic sections and grouped preference cards.
 
-use super::{
-    FocusDimmingChoice, FolioApp, FontChoice, Message, RasterChoice, SettingsTab, StyleChoice,
-    ThemeChoice,
-};
+use super::{FolioApp, Message, SettingsTab};
 use crate::icons;
 use crate::kit;
 use crate::render_list::FocusDimmingMode;
 use crate::theme::PaperTheme;
 use folio_cite::{BibliographyPlacement, CitationStyle};
 use folio_core::KeymapMode;
-use folio_typo::{AlignmentMode, ArticleFont, RasterMode};
+use folio_typo::{AlignmentMode, ArticleFont, HeadingAlignment, RasterMode};
 use iced::widget::{Id, button, column, container, image, row, scrollable, space, text};
 use iced::{Alignment, Element, Font, Length, Padding};
+use std::fmt;
+
+/// Wrapper types implementing `Display` cleanly for Folio dropdown controls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FontChoice(pub ArticleFont);
+impl fmt::Display for FontChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0.display_name())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThemeChoice(pub PaperTheme);
+impl fmt::Display for ThemeChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0.display_name())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StyleChoice(pub CitationStyle);
+impl fmt::Display for StyleChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0.display_name())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlacementChoice(pub BibliographyPlacement);
+impl fmt::Display for PlacementChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0.display_name())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RasterChoice(pub RasterMode);
+impl fmt::Display for RasterChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            RasterMode::Grayscale => f.write_str("Grayscale"),
+            RasterMode::LcdSubpixel => f.write_str("LCD RGB subpixel"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FocusDimmingChoice(pub FocusDimmingMode);
+impl fmt::Display for FocusDimmingChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            FocusDimmingMode::Off => f.write_str("Off"),
+            FocusDimmingMode::Paragraph => f.write_str("Paragraph"),
+            FocusDimmingMode::Sentence => f.write_str("Sentence"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeadingAlignmentChoice(pub HeadingAlignment);
+impl fmt::Display for HeadingAlignmentChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0.label())
+    }
+}
 
 impl FolioApp {
     pub(super) fn view_settings_popover(&self) -> Element<'_, Message> {
@@ -403,6 +465,18 @@ impl FolioApp {
         .spacing(16)
         .align_y(Alignment::Center);
 
+        let heading_alignments = HeadingAlignment::ALL.map(HeadingAlignmentChoice);
+        let heading_alignment_control = kit::with_id(
+            "settings-heading-alignment",
+            kit::dropdown(
+                heading_alignments,
+                Some(HeadingAlignmentChoice(self.typo.heading_alignment)),
+                Message::SetHeadingAlignment,
+                p,
+            )
+            .width(Length::Fixed(184.0)),
+        );
+
         let measure_control = container(kit::value_stepper(
             format!("{:.0} px", self.typo.measure_px),
             Message::StepMeasure(-40.0),
@@ -415,6 +489,7 @@ impl FolioApp {
             vec![
                 kit::labeled_row("Theme", theme_radios, p),
                 kit::labeled_row("Alignment", alignment_radios, p),
+                kit::labeled_row("Heading alignment", heading_alignment_control, p),
                 kit::labeled_row("Column width", measure_control, p),
             ],
             p,
