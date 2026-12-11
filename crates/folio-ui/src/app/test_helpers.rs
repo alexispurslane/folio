@@ -591,6 +591,39 @@ impl FolioApp {
         self.command_palette.is_some()
     }
 
+    /// Overrides the Unix timestamp (seconds) used by Command Palette frecency recording and
+    /// ranking so headless stateful property tests run deterministically without wall-clock drift.
+    pub fn set_palette_clock_secs(&mut self, now_secs: Option<u64>) {
+        self.palette_clock_override = now_secs;
+    }
+
+    /// Returns a snapshot of the live `PaletteContext` used for availability and dispatch.
+    pub fn command_palette_context_snapshot(&self) -> crate::command_palette::PaletteContext {
+        self.palette_context()
+    }
+
+    /// Returns a clone of the live persisted Command Palette frecency table.
+    pub fn command_palette_usage_snapshot(
+        &self,
+    ) -> std::collections::BTreeMap<String, crate::command_palette::PaletteUsageEntry> {
+        self.palette_usage.clone()
+    }
+
+    /// Returns `(query, selected_index, ranked_matches)` when the Command Palette is open.
+    pub fn active_command_palette_snapshot(
+        &self,
+    ) -> Option<(String, usize, Vec<crate::command_palette::PaletteMatch>)> {
+        let palette = self.command_palette.as_ref()?;
+        let ctx = self.palette_context();
+        let matches = crate::command_palette::rank_palette_commands(
+            &palette.query,
+            &ctx,
+            &self.palette_usage,
+            self.palette_now_secs(),
+        );
+        Some((palette.query.clone(), palette.selected, matches))
+    }
+
     /// Returns the active filter tab inside the right Library drawer.
     pub fn active_library_filter(&self) -> folio_cite::LibraryFilter {
         self.library_filter

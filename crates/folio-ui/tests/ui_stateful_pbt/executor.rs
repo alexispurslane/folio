@@ -6,6 +6,7 @@ use crate::executor_interactive::{
     execute_citation_action, execute_keymap_and_kill_action, execute_markdown_and_raw_action,
     execute_spell_action,
 };
+use crate::executor_palette::execute_palette_action;
 use crate::fixtures::{FixturePaths, TEXT_SNIPPETS, boot_headless_app};
 use crate::model::ReferenceUiModel;
 use crate::oracles::expected_reconciled_blocks_and_authors;
@@ -33,13 +34,14 @@ pub struct ActionCoverage {
     pub cite: AtomicUsize,
     pub doc_map: AtomicUsize,
     pub tick: AtomicUsize,
+    pub palette: AtomicUsize,
     pub chrome_relaunch: AtomicUsize,
 }
 
 impl ActionCoverage {
     pub fn summary(&self) -> String {
         format!(
-            "ws={} edit={} search={} kill={} md_raw={} spell={} cite={} map={} tick={} chrome={}",
+            "ws={} edit={} search={} kill={} md_raw={} spell={} cite={} map={} tick={} palette={} chrome={}",
             self.workspace.load(Ordering::Relaxed),
             self.edit.load(Ordering::Relaxed),
             self.search.load(Ordering::Relaxed),
@@ -49,6 +51,7 @@ impl ActionCoverage {
             self.cite.load(Ordering::Relaxed),
             self.doc_map.load(Ordering::Relaxed),
             self.tick.load(Ordering::Relaxed),
+            self.palette.load(Ordering::Relaxed),
             self.chrome_relaunch.load(Ordering::Relaxed),
         )
     }
@@ -88,6 +91,7 @@ pub fn action_requires_settle(action: &UiAction, async_interleave: bool) -> bool
             | UiAction::EditCitationModal { .. }
             | UiAction::ForgetCitationUrl(_)
             | UiAction::ForgetCitationDomain(_)
+            | UiAction::PaletteRunCommand { .. }
     )
 }
 
@@ -204,6 +208,14 @@ pub fn execute_step(
         UiAction::ConvergenceTick => {
             harness.coverage.tick.fetch_add(1, Ordering::Relaxed);
             let _ = app.update(Message::ConvergenceTick);
+        }
+
+        UiAction::PaletteHotkey(_)
+        | UiAction::PaletteQueryAndNav { .. }
+        | UiAction::PaletteRunCommand { .. }
+        | UiAction::AdvancePaletteClockHours(_) => {
+            harness.coverage.palette.fetch_add(1, Ordering::Relaxed);
+            execute_palette_action(app, model, action);
         }
 
         UiAction::MutateSetting(m) => {
@@ -634,7 +646,7 @@ pub fn live_single_block_selection(
     if m < cur { Some(m..cur) } else { Some(cur..m) }
 }
 
-fn live_selection_search_seed(app: &FolioApp, model: &ReferenceUiModel) -> Option<String> {
+pub fn live_selection_search_seed(app: &FolioApp, model: &ReferenceUiModel) -> Option<String> {
     let sel = live_single_block_selection(app, model.active_doc().blocks.len())?;
     let block = model.active_doc().blocks.get(sel.start.block)?;
     let slice = block.text.get(sel.start.offset..sel.end.offset)?;
@@ -1091,6 +1103,10 @@ fn execute_typo_mutation(app: &mut FolioApp, model: &mut ReferenceUiModel, m: Ty
             let _ = app.update(Message::SetTypewriter(v));
             model.settings.typewriter_scroll = v;
         }
+        TypoMutation::ShowStatusBar(v) => {
+            let _ = app.update(Message::SetShowStatusBar(v));
+            model.set_show_status_bar(v);
+        }
         TypoMutation::Keymap(km) => {
             let _ = app.update(Message::SetKeymap(km));
             model.set_keymap_mode(km);
@@ -1130,6 +1146,10 @@ fn execute_chrome_and_relaunch_action(
         UiAction::SelectRightDrawer(drawer) => {
             let _ = app.update(Message::SelectRightDrawer(*drawer));
             model.set_right_drawer(*drawer);
+        }
+        UiAction::SetLibraryFilter(filter) => {
+            let _ = app.update(Message::SetLibraryFilter(*filter));
+            model.set_library_filter(*filter);
         }
         UiAction::ToggleFileMenu => {
             let was_open = app.inspect_ui_state().overlays.file_menu_open;
@@ -1175,6 +1195,7 @@ fn execute_chrome_and_relaunch_action(
         UiAction::PressEscape => execute_press_escape(app),
         UiAction::Relaunch { cli_slot } => {
             app.flush_store_writer_sync();
+            let prev_clock = model.palette_clock_secs;
             let cli_path = cli_slot.map(|i| resolve_open_path(paths, i));
             let cli_vec = cli_path.clone().into_iter().collect();
             *app = boot_headless_app(
@@ -1183,6 +1204,7 @@ fn execute_chrome_and_relaunch_action(
                 paths.citations_db_path.clone(),
                 cli_vec,
             );
+            app.set_palette_clock_secs(Some(prev_clock));
             let persisted = if paths.settings_path.exists() {
                 AppSettings::load_from_path(&paths.settings_path)
             } else {
@@ -1192,6 +1214,7 @@ fn execute_chrome_and_relaunch_action(
             let personal = model.personal_words.clone();
             let library = model.citation_library.clone();
             *model = ReferenceUiModel::boot(persisted, disk, personal, library, cli_path);
+            model.palette_clock_secs = prev_clock;
         }
         _ => {}
     }
@@ -1201,6 +1224,7 @@ fn execute_press_escape(app: &mut FolioApp) {
     let before = app.inspect_ui_state();
     let had_file = before.overlays.file_menu_open;
     let had_cite = app.is_citation_editor_open();
+    let had_palette = app.is_command_palette_open();
     let had_kill = app.is_kill_ring_picker_open();
     let had_settings = before.overlays.settings_open;
     let had_auto = app.active_autocomplete_snapshot().is_some();
@@ -1224,6 +1248,8 @@ fn execute_press_escape(app: &mut FolioApp) {
         assert_eq!(after.file_menu_sub, FileMenuSubmenu::None);
     } else if had_cite {
         assert!(!app.is_citation_editor_open());
+    } else if had_palette {
+        assert!(!app.is_command_palette_open());
     } else if had_kill {
         assert!(!app.is_kill_ring_picker_open());
     } else if had_settings {

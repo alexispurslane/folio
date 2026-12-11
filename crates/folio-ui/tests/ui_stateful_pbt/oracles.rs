@@ -5,20 +5,24 @@
 //! 4. Independent CitationCache + library + BibliographyEntry + cited_authors oracle
 //! 5. Independent Virtualized Document Map camera + collapsed-section oracle
 //! 6. Multi-pane `UiBlockCache` cached vs fresh uncached render oracle
+//! 7. Independent Command Palette durability, availability, and frecency ranking oracle
 
 use crate::actions::UiAction;
+use crate::executor_palette::expected_unavailable;
 use crate::fixtures::shared_spell_dict;
 use crate::model::{ModelBlock, ReferenceUiModel};
 use crate::search_model::NaiveMatch;
 use folio_cite::BookmarkCitation;
 use folio_core::{BlockType, DocumentBuffer, extract_document_citations};
 use folio_ui::app::{FileMenuSubmenu, FolioApp, FolioUiSnapshot, LeftDrawer};
+use folio_ui::command_palette::PALETTE_COMMANDS;
 use folio_ui::settings::{AppSettings, MAX_RECENT_FILES};
 use folio_ui::{
-    BlockMatchRun, DocumentMapViewport, SearchHighlightOverlay, VIRTUAL_WINDOW_BLOCK_THRESHOLD,
-    WordPillLru, compute_viewport_camera_frame,
+    BlockMatchRun, DocumentMapViewport, PALETTE_MAX_RESULTS, PaletteUsageEntry,
+    SearchHighlightOverlay, VIRTUAL_WINDOW_BLOCK_THRESHOLD, WordPillLru,
+    command_unavailable_reason, compute_viewport_camera_frame, rank_palette_commands,
 };
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -157,6 +161,7 @@ pub fn assert_app_matches_model(
 
     assert_panes_and_doc_match(&snap, model, &expected_full_blocks, ctx);
     assert_chrome_and_overlays_match(app, &snap, model, ctx);
+    assert_command_palette_oracle_matches(app, model, ctx);
 
     if ctx.settled {
         assert_search_oracle_matches(app, &snap, model, &expected_full_blocks, ctx);
@@ -369,6 +374,187 @@ fn assert_chrome_and_overlays_match(
             on_disk,
             model.settings.clone().sanitized(),
             "step {step_idx} ({action:?}): settings.json on disk diverged from model"
+        );
+    }
+}
+
+fn independent_frecency_bonus(
+    usage: &BTreeMap<String, PaletteUsageEntry>,
+    key: &str,
+    now_secs: u64,
+) -> i64 {
+    let Some(entry) = usage.get(key).filter(|e| e.count > 0) else {
+        return 0;
+    };
+    let age_hours = now_secs.saturating_sub(entry.last_used_secs) as f64 / 3600.0;
+    let decay = 1.0 / (1.0 + age_hours / 48.0);
+    (f64::from(entry.count) * decay * 120.0).min(2400.0) as i64
+}
+
+fn assert_command_palette_oracle_matches(
+    app: &FolioApp,
+    model: &ReferenceUiModel,
+    ctx: &StepCheckCtx<'_>,
+) {
+    let step_idx = ctx.step_idx;
+    let action = ctx.action;
+
+    assert_eq!(
+        app.active_library_filter(),
+        model.library_filter,
+        "step {step_idx} ({action:?}): library_filter diverged from model"
+    );
+    assert_eq!(
+        app.show_status_bar, model.settings.show_status_bar,
+        "step {step_idx} ({action:?}): show_status_bar diverged from model"
+    );
+    assert_eq!(
+        app.command_palette_usage_snapshot(),
+        model.settings.command_palette_usage,
+        "step {step_idx} ({action:?}): persisted command_palette_usage diverged from model"
+    );
+
+    let pctx = app.command_palette_context_snapshot();
+    assert_eq!(
+        pctx.keymap_mode, model.settings.keymap_mode,
+        "step {step_idx} ({action:?}): PaletteContext keymap_mode diverged"
+    );
+    assert_eq!(
+        pctx.pane_count,
+        model.layout.leaf_count(),
+        "step {step_idx} ({action:?}): PaletteContext pane_count diverged"
+    );
+    assert_eq!(
+        pctx.focused_pane_tab_count,
+        model.focused_pane_tab_count(),
+        "step {step_idx} ({action:?}): PaletteContext focused_pane_tab_count diverged"
+    );
+    assert_eq!(
+        pctx.recent_files_len,
+        model.settings.recent_files.len(),
+        "step {step_idx} ({action:?}): PaletteContext recent_files_len diverged"
+    );
+    assert_eq!(
+        pctx.show_status_bar, model.settings.show_status_bar,
+        "step {step_idx} ({action:?}): PaletteContext show_status_bar diverged"
+    );
+    assert_eq!(
+        pctx.spellcheck_enabled, model.settings.spellcheck_enabled,
+        "step {step_idx} ({action:?}): PaletteContext spellcheck_enabled diverged"
+    );
+
+    // Exhaustive availability check across every catalog entry against model + live context.
+    for spec in PALETTE_COMMANDS {
+        let actual_unavail = command_unavailable_reason(spec.id, &pctx).is_some();
+        let model_unavail = expected_unavailable(spec.id, model, &pctx);
+        assert_eq!(
+            actual_unavail, model_unavail,
+            "step {step_idx} ({action:?}): availability mismatch for {:?}",
+            spec.id
+        );
+    }
+
+    // Independent empty-query frecency + default-rank top-5 oracle.
+    let mut expected_empty: Vec<_> = PALETTE_COMMANDS
+        .iter()
+        .filter(|spec| !expected_unavailable(spec.id, model, &pctx))
+        .map(|spec| {
+            let score = independent_frecency_bonus(
+                &model.settings.command_palette_usage,
+                spec.key,
+                model.palette_clock_secs,
+            );
+            (spec.id, score, spec.default_rank)
+        })
+        .collect();
+    expected_empty.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
+    expected_empty.truncate(PALETTE_MAX_RESULTS);
+
+    let actual_empty = rank_palette_commands(
+        "",
+        &pctx,
+        &model.settings.command_palette_usage,
+        model.palette_clock_secs,
+    );
+    let actual_summary: Vec<_> = actual_empty
+        .iter()
+        .map(|m| {
+            assert!(
+                m.unavailable_reason.is_none(),
+                "step {step_idx} ({action:?}): empty palette query surfaced unavailable {:?}",
+                m.spec.id
+            );
+            (m.spec.id, m.score, m.spec.default_rank)
+        })
+        .collect();
+    assert_eq!(
+        actual_summary, expected_empty,
+        "step {step_idx} ({action:?}): empty-query frecency top-5 ranking diverged"
+    );
+
+    // Metamorphic non-empty query frecency oracle: for a runnable used command, querying its exact
+    // label must shift its score by exactly `+independent_frecency_bonus` over a zero-usage map.
+    if let Some((spec, expected_bonus)) = PALETTE_COMMANDS.iter().find_map(|spec| {
+        if expected_unavailable(spec.id, model, &pctx) {
+            return None;
+        }
+        let bonus = independent_frecency_bonus(
+            &model.settings.command_palette_usage,
+            spec.key,
+            model.palette_clock_secs,
+        );
+        (bonus > 0).then_some((spec, bonus))
+    }) {
+        let empty_usage = BTreeMap::new();
+        let with_usage = rank_palette_commands(
+            spec.label,
+            &pctx,
+            &model.settings.command_palette_usage,
+            model.palette_clock_secs,
+        );
+        let without_usage =
+            rank_palette_commands(spec.label, &pctx, &empty_usage, model.palette_clock_secs);
+        let score_with = with_usage
+            .iter()
+            .find(|m| m.spec.id == spec.id)
+            .expect("used command present in non-empty query")
+            .score;
+        let score_without = without_usage
+            .iter()
+            .find(|m| m.spec.id == spec.id)
+            .expect("baseline command present in non-empty query")
+            .score;
+        assert_eq!(
+            score_with - score_without,
+            expected_bonus,
+            "step {step_idx} ({action:?}): non-empty query frecency delta diverged for {:?}",
+            spec.id
+        );
+    }
+
+    // Live open-palette snapshot check.
+    if let Some((query, selected, live_matches)) = app.active_command_palette_snapshot() {
+        assert!(live_matches.len() <= PALETTE_MAX_RESULTS);
+        if live_matches.is_empty() {
+            assert_eq!(selected, 0);
+        } else {
+            assert!(selected < live_matches.len());
+        }
+        let unique_ids: HashSet<_> = live_matches.iter().map(|m| m.spec.id).collect();
+        assert_eq!(
+            unique_ids.len(),
+            live_matches.len(),
+            "step {step_idx} ({action:?}): duplicate Command Palette rows rendered"
+        );
+        let recomputed = rank_palette_commands(
+            &query,
+            &pctx,
+            &model.settings.command_palette_usage,
+            model.palette_clock_secs,
+        );
+        assert_eq!(
+            live_matches, recomputed,
+            "step {step_idx} ({action:?}): live open palette matches diverged from fresh ranking"
         );
     }
 }

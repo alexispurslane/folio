@@ -1915,3 +1915,134 @@ fn split_pane_canvas_geometry_stays_pixel_identical_across_focus_changes_and_spl
         "pane B canvas shifted on focus loss (focused={b_focused:?}, unfocused={b_unfocused:?})"
     );
 }
+
+#[test]
+fn citation_autocomplete_stays_closed_while_command_palette_is_open() {
+    use folio_core::{DocPos, KeyStroke};
+    use folio_ui::{PaletteHotkey, PaletteMessage};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let doc_path = tmp.path().join("cite.md");
+    fs::write(&doc_path, "# Essay\n\nBody text [@kant").expect("write doc");
+
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![doc_path]);
+    let pane_id = app.workspace.focused_pane;
+
+    // Open Command Palette via CUA hotkey, then simulate focus returning via SelectTab while
+    // Command Palette remains open, and send a cursor move inside the `[@kant` trigger.
+    let _ = app.update(Message::Palette(PaletteMessage::Hotkey(
+        PaletteHotkey::CtrlShiftP,
+    )));
+    assert!(app.is_command_palette_open());
+    let _ = app.update(Message::SelectTab(pane_id, 0));
+    assert!(app.is_command_palette_open());
+
+    app.set_active_cursor_and_mark(DocPos::new(1, "Body text [@kan".len()), None);
+    app.dispatch_editor_key_stroke(KeyStroke::plain('t'));
+
+    assert!(
+        app.active_autocomplete_snapshot().is_none(),
+        "citation autocomplete must stay closed while Command Palette is open"
+    );
+}
+
+#[test]
+fn command_palette_smart_closing_search_clears_wgpu_search_highlights() {
+    use folio_ui::{PaletteCommandId, PaletteMessage};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let doc_path = tmp.path().join("search.md");
+    fs::write(&doc_path, "# Study\n\nAlpha target and second target here.").expect("write doc");
+
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![doc_path]);
+
+    // Open Search and match "target" so wgpu search_highlights is actively populated.
+    let _ = app.update(Message::OpenSearchPanel { replace: false });
+    let _ = app.update(Message::SearchQueryChanged("target".into()));
+    app.flush_background_workers_sync();
+    assert!(
+        !app.services.search_highlights.load_full().is_empty(),
+        "precondition: active Search query must populate wgpu search_highlights"
+    );
+
+    // Smart-close Search via Command Palette ToggleSearch.
+    let _ = app.update(Message::Palette(PaletteMessage::Open));
+    let _ = app.update(Message::Palette(PaletteMessage::Execute(
+        PaletteCommandId::ToggleSearch,
+    )));
+    assert!(!app.inspect_ui_state().panels.outline_open);
+    assert!(
+        app.services.search_highlights.load_full().is_empty(),
+        "smart-closing Search via Command Palette must clear wgpu search_highlights immediately"
+    );
+}
+
+#[test]
+fn command_palette_smart_closing_replace_clears_highlights_without_reseeding_query() {
+    use folio_core::DocPos;
+    use folio_ui::{PaletteCommandId, PaletteMessage};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let doc_path = tmp.path().join("replace.md");
+    fs::write(&doc_path, "# Study\n\nAlpha target and Beta here.").expect("write doc");
+
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![doc_path]);
+
+    // Open Replace, match "target", then select "Beta" in the document.
+    let _ = app.update(Message::OpenSearchPanel { replace: true });
+    let _ = app.update(Message::SearchQueryChanged("target".into()));
+    app.flush_background_workers_sync();
+    assert!(!app.services.search_highlights.load_full().is_empty());
+
+    let beta_start = "Alpha target and ".len();
+    app.set_active_cursor_and_mark(
+        DocPos::new(1, beta_start + "Beta".len()),
+        Some(DocPos::new(1, beta_start)),
+    );
+
+    // Smart-closing Replace via Command Palette must close the panel, clear wgpu highlights,
+    // and preserve the existing "target" query rather than reseeding from the "Beta" selection.
+    let _ = app.update(Message::Palette(PaletteMessage::Open));
+    let _ = app.update(Message::Palette(PaletteMessage::Execute(
+        PaletteCommandId::ToggleReplace,
+    )));
+    assert!(!app.inspect_ui_state().panels.outline_open);
+    assert_eq!(app.search.query, "target");
+    assert!(
+        app.services.search_highlights.load_full().is_empty(),
+        "smart-closing Replace via Command Palette must clear wgpu search_highlights"
+    );
+}
+
+#[test]
+fn command_palette_library_filter_switches_between_filters_and_smart_closes_on_repeat() {
+    use folio_cite::LibraryFilter;
+    use folio_ui::{PaletteCommandId, PaletteMessage, RightDrawer};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let mut app = boot_test_app(tmp.path().join("settings.json"), Vec::new());
+
+    // Open Library directly on History.
+    let _ = app.update(Message::Palette(PaletteMessage::Execute(
+        PaletteCommandId::ToggleHistory,
+    )));
+    assert!(app.inspect_ui_state().panels.right_panel_open);
+    assert_eq!(
+        app.inspect_ui_state().right_drawer_tab,
+        RightDrawer::AllBookmarks
+    );
+    assert_eq!(app.active_library_filter(), LibraryFilter::History);
+
+    // Running Bookmarks while History is open must stay open and switch the filter.
+    let _ = app.update(Message::Palette(PaletteMessage::Execute(
+        PaletteCommandId::ToggleBookmarks,
+    )));
+    assert!(app.inspect_ui_state().panels.right_panel_open);
+    assert_eq!(app.active_library_filter(), LibraryFilter::Bookmarks);
+
+    // Running Bookmarks a second time when already active must smart-close the right panel.
+    let _ = app.update(Message::Palette(PaletteMessage::Execute(
+        PaletteCommandId::ToggleBookmarks,
+    )));
+    assert!(!app.inspect_ui_state().panels.right_panel_open);
+}

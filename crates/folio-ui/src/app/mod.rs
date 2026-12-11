@@ -780,6 +780,7 @@ pub struct FolioApp {
     pub(super) recent_files: Vec<PathBuf>,
     pub(super) document_citations: BTreeMap<PathBuf, DocumentCitationSettings>,
     pub(super) palette_usage: BTreeMap<String, PaletteUsageEntry>,
+    pub(super) palette_clock_override: Option<u64>,
     pub(super) font_preview_cache: Option<(FontPreviewKey, image::Handle, u32)>,
     pub(super) input: InputState,
     pub(super) words_typed_today: u64,
@@ -1154,6 +1155,7 @@ impl FolioApp {
             recent_files: settings.recent_files,
             document_citations: settings.document_citations,
             palette_usage: settings.command_palette_usage,
+            palette_clock_override: None,
             font_preview_cache: None,
             input: InputState {
                 focused_editor_pane: Arc::new(AtomicU64::new(initial_focused_pane)),
@@ -1365,6 +1367,20 @@ impl FolioApp {
         }
         for open in self.documents.values() {
             open.doc.read(DocumentBuffer::check_invariants);
+        }
+        if let Some(ref palette) = self.command_palette {
+            let count = crate::command_palette::rank_palette_commands(
+                &palette.query,
+                &self.palette_context(),
+                &self.palette_usage,
+                self.palette_now_secs(),
+            )
+            .len();
+            assert!(
+                (count == 0 && palette.selected == 0) || palette.selected < count,
+                "CommandPaletteState::selected ({}) out of bounds for {count} matches",
+                palette.selected
+            );
         }
         self.services.check_invariants();
     }

@@ -1,0 +1,496 @@
+//! Layer 1 executor for Spotlight Command Palette hotkeys, fuzzy query/navigation,
+//! command execution (including disabled-command guards), and deterministic clock stepping.
+
+use crate::actions::{PALETTE_QUERIES, UiAction};
+use crate::executor::{
+    live_selection_search_seed, live_single_block_selection,
+    sync_model_ignores_after_block_snapshot_transition,
+};
+use crate::model::{ModelBlock, ReferenceUiModel};
+use folio_core::{BlockType, KeymapMode};
+use folio_ui::app::{
+    FolioApp, LeftDrawer, Message, SearchPanelMode, SettingsTab, map_global_keyboard_event,
+};
+use folio_ui::{
+    PALETTE_MAX_RESULTS, PaletteCommandId, PaletteContext, PaletteHotkey, PaletteMessage,
+    PaletteNavKey, PanelTarget, PaperTheme,
+};
+use iced::{Event, keyboard};
+
+pub fn execute_palette_action(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    action: &UiAction,
+) {
+    match action {
+        UiAction::PaletteHotkey(hotkey) => execute_palette_hotkey(app, model, *hotkey),
+        UiAction::PaletteQueryAndNav {
+            query_idx,
+            nav_delta,
+        } => execute_palette_query_and_nav(app, *query_idx, *nav_delta),
+        UiAction::PaletteRunCommand {
+            cmd,
+            via_search_submit,
+        } => execute_palette_run_command(app, model, *cmd, *via_search_submit),
+        UiAction::AdvancePaletteClockHours(hours) => {
+            model.advance_palette_clock_hours(u64::from(*hours));
+            app.set_palette_clock_secs(Some(model.palette_clock_secs));
+        }
+        _ => {}
+    }
+}
+
+fn palette_hotkey_event(hotkey: PaletteHotkey) -> Event {
+    match hotkey {
+        PaletteHotkey::CtrlShiftP => Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Character("p".into()),
+            modified_key: keyboard::Key::Character("P".into()),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyP),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT,
+            text: None,
+            repeat: false,
+        }),
+        PaletteHotkey::AltX => Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Character("x".into()),
+            modified_key: keyboard::Key::Character("x".into()),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyX),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::ALT,
+            text: None,
+            repeat: false,
+        }),
+    }
+}
+
+fn execute_palette_hotkey(
+    app: &mut FolioApp,
+    model: &ReferenceUiModel,
+    hotkey: PaletteHotkey,
+) {
+    let was_open = app.is_command_palette_open();
+    let ev = palette_hotkey_event(hotkey);
+    let mapped =
+        map_global_keyboard_event(ev, iced::event::Status::Ignored, iced::window::Id::unique());
+    assert!(
+        matches!(mapped, Some(Message::Palette(PaletteMessage::Hotkey(h))) if h == hotkey),
+        "global shortcut mapper must route {hotkey:?} to PaletteMessage::Hotkey"
+    );
+    let _ = app.update(mapped.expect("mapped hotkey message"));
+
+    let active_for_mode = matches!(
+        (hotkey, model.settings.keymap_mode),
+        (PaletteHotkey::CtrlShiftP, KeymapMode::Cua) | (PaletteHotkey::AltX, KeymapMode::Emacs)
+    );
+    if active_for_mode {
+        assert_eq!(
+            app.is_command_palette_open(),
+            !was_open,
+            "{hotkey:?} in {:?} mode must toggle Command Palette",
+            model.settings.keymap_mode
+        );
+        if !was_open {
+            let snap = app.inspect_ui_state();
+            assert!(!snap.overlays.settings_open);
+            assert!(!snap.overlays.file_menu_open);
+            assert!(!app.is_kill_ring_picker_open());
+            assert!(!app.is_citation_editor_open());
+            assert!(app.active_autocomplete_snapshot().is_none());
+            assert!(!app.is_editor_focused());
+            let (query, selected, matches) = app
+                .active_command_palette_snapshot()
+                .expect("freshly opened palette snapshot");
+            assert!(query.is_empty());
+            assert_eq!(selected, 0);
+            assert!(matches.len() <= PALETTE_MAX_RESULTS);
+        }
+    } else {
+        assert_eq!(
+            app.is_command_palette_open(),
+            was_open,
+            "{hotkey:?} must be ignored in {:?} mode",
+            model.settings.keymap_mode
+        );
+    }
+}
+
+fn execute_palette_query_and_nav(app: &mut FolioApp, query_idx: usize, nav_delta: i8) {
+    if !app.is_command_palette_open() {
+        let _ = app.update(Message::Palette(PaletteMessage::Open));
+    }
+    let query = PALETTE_QUERIES[query_idx % PALETTE_QUERIES.len()];
+    let _ = app.update(Message::Palette(PaletteMessage::QueryChanged(
+        query.to_owned(),
+    )));
+    let (live_query, mut expected_sel, matches) = app
+        .active_command_palette_snapshot()
+        .expect("palette open after query");
+    assert_eq!(live_query, query);
+    assert_eq!(expected_sel, 0, "typing a new query must reset selection to 0");
+    assert!(matches.len() <= PALETTE_MAX_RESULTS);
+
+    let count = matches.len();
+    let nav_key = if nav_delta < 0 {
+        PaletteNavKey::Up
+    } else {
+        PaletteNavKey::Down
+    };
+    for _ in 0..nav_delta.unsigned_abs() {
+        let _ = app.update(Message::Palette(PaletteMessage::Nav(nav_key)));
+        if count > 0 {
+            expected_sel = match nav_key {
+                PaletteNavKey::Up => {
+                    if expected_sel == 0 {
+                        count - 1
+                    } else {
+                        expected_sel - 1
+                    }
+                }
+                PaletteNavKey::Down => (expected_sel + 1) % count,
+                PaletteNavKey::Cancel => 0,
+            };
+        }
+        let (_, actual_sel, _) = app
+            .active_command_palette_snapshot()
+            .expect("palette remains open during arrow navigation");
+        assert_eq!(actual_sel, expected_sel);
+    }
+}
+
+/// Independently determines whether `cmd` should be unavailable based on `model` and live cursor/selection state.
+pub fn expected_unavailable(
+    cmd: PaletteCommandId,
+    model: &ReferenceUiModel,
+    ctx: &PaletteContext,
+) -> bool {
+    match cmd {
+        PaletteCommandId::Cut | PaletteCommandId::Copy => !ctx.has_selection,
+        PaletteCommandId::BrowseKillRing => ctx.kill_ring_len == 0,
+        PaletteCommandId::Undo => !model.active_doc().can_undo(),
+        PaletteCommandId::Redo => !model.active_doc().can_redo(),
+        PaletteCommandId::ClearRecentFiles => model.settings.recent_files.is_empty(),
+        PaletteCommandId::ClosePane
+        | PaletteCommandId::KeepOnlyPane
+        | PaletteCommandId::FocusNextPane => model.layout.leaf_count() <= 1,
+        PaletteCommandId::NextTab => model.focused_pane_tab_count() <= 1,
+        _ => false,
+    }
+}
+
+struct PreRunGuard {
+    active_block: usize,
+    before_blocks: Vec<ModelBlock>,
+    cut_sel: Option<std::ops::Range<folio_core::DocPos>>,
+    search_seed: Option<String>,
+}
+
+fn prepare_pre_run_guard(
+    app: &FolioApp,
+    model: &ReferenceUiModel,
+    cmd: PaletteCommandId,
+    ctx: &PaletteContext,
+    is_unavailable: bool,
+) -> Option<PreRunGuard> {
+    let user_len = model.active_doc().blocks.len();
+    if is_block_structure_cmd(cmd) && ctx.active_block >= user_len {
+        return None;
+    }
+    let cut_sel = if cmd == PaletteCommandId::Cut && !is_unavailable {
+        let sel = live_single_block_selection(app, user_len)?;
+        if !model.active_doc().blocks[sel.start.block].is_text_editable() {
+            return None;
+        }
+        Some(sel)
+    } else {
+        None
+    };
+    let search_seed = if matches!(
+        cmd,
+        PaletteCommandId::ToggleSearch | PaletteCommandId::ToggleReplace
+    ) {
+        live_selection_search_seed(app, model)
+    } else {
+        None
+    };
+    Some(PreRunGuard {
+        active_block: ctx.active_block,
+        before_blocks: model.active_doc().blocks.clone(),
+        cut_sel,
+        search_seed,
+    })
+}
+
+fn is_block_structure_cmd(cmd: PaletteCommandId) -> bool {
+    matches!(
+        cmd,
+        PaletteCommandId::DuplicateBlock
+            | PaletteCommandId::DeleteBlock
+            | PaletteCommandId::TurnIntoText
+            | PaletteCommandId::TurnIntoHeading1
+            | PaletteCommandId::TurnIntoHeading2
+            | PaletteCommandId::TurnIntoQuote
+            | PaletteCommandId::TurnIntoBullet
+            | PaletteCommandId::InsertHorizontalRule
+    )
+}
+
+fn execute_palette_run_command(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    cmd: PaletteCommandId,
+    via_search_submit: bool,
+) {
+    if !app.is_command_palette_open() {
+        let _ = app.update(Message::Palette(PaletteMessage::Open));
+    }
+    let ctx_before = app.command_palette_context_snapshot();
+    let is_unavailable = expected_unavailable(cmd, model, &ctx_before);
+    let Some(guard) = prepare_pre_run_guard(app, model, cmd, &ctx_before, is_unavailable) else {
+        return;
+    };
+
+    let usage_before = app.command_palette_usage_snapshot();
+    if via_search_submit {
+        dispatch_command_via_search_submit(app, cmd);
+    } else {
+        let _ = app.update(Message::Palette(PaletteMessage::Execute(cmd)));
+    }
+
+    if is_unavailable {
+        assert!(
+            app.is_command_palette_open(),
+            "attempting unavailable palette command {cmd:?} must leave Command Palette open"
+        );
+        assert_eq!(
+            app.command_palette_usage_snapshot(),
+            usage_before,
+            "attempting unavailable palette command {cmd:?} must not record frecency usage"
+        );
+        return;
+    }
+
+    assert!(
+        !app.is_command_palette_open(),
+        "executing runnable palette command {cmd:?} must close Command Palette"
+    );
+    model.record_palette_usage(cmd);
+    apply_palette_command_to_model(app, model, cmd, &guard);
+}
+
+fn dispatch_command_via_search_submit(app: &mut FolioApp, cmd: PaletteCommandId) {
+    let label = cmd.spec().label.to_owned();
+    let _ = app.update(Message::Palette(PaletteMessage::QueryChanged(label)));
+    let (_, _, matches) = app
+        .active_command_palette_snapshot()
+        .expect("palette open before submit");
+    let pos = matches.iter().position(|m| m.spec.id == cmd);
+    assert!(
+        pos.is_some(),
+        "searching exact label {:?} must surface {cmd:?} in top {PALETTE_MAX_RESULTS} rows (got {:?})",
+        cmd.spec().label,
+        matches.iter().map(|m| m.spec.id).collect::<Vec<_>>()
+    );
+    for _ in 0..pos.unwrap_or(0) {
+        let _ = app.update(Message::Palette(PaletteMessage::Nav(PaletteNavKey::Down)));
+    }
+    let _ = app.update(Message::Palette(PaletteMessage::Submit));
+}
+
+fn apply_palette_command_to_model(
+    app: &FolioApp,
+    model: &mut ReferenceUiModel,
+    cmd: PaletteCommandId,
+    guard: &PreRunGuard,
+) {
+    if apply_panel_or_workspace_to_model(model, cmd, guard)
+        || apply_settings_or_view_to_model(app, model, cmd)
+    {
+        return;
+    }
+    apply_edit_or_block_to_model(model, cmd, guard);
+}
+
+fn apply_panel_or_workspace_to_model(
+    model: &mut ReferenceUiModel,
+    cmd: PaletteCommandId,
+    guard: &PreRunGuard,
+) -> bool {
+    match cmd {
+        PaletteCommandId::ToggleOutline => model.toggle_palette_panel(PanelTarget::Outline),
+        PaletteCommandId::ToggleSearch => {
+            apply_palette_search_toggle(model, SearchPanelMode::Find, guard.search_seed.as_deref());
+        }
+        PaletteCommandId::ToggleReplace => {
+            apply_palette_search_toggle(
+                model,
+                SearchPanelMode::Replace,
+                guard.search_seed.as_deref(),
+            );
+        }
+        PaletteCommandId::ToggleSpelling => model.toggle_palette_panel(PanelTarget::Spelling),
+        PaletteCommandId::ToggleCitations => model.toggle_palette_panel(PanelTarget::Citations),
+        PaletteCommandId::ToggleLibrary => model.toggle_palette_panel(PanelTarget::Library),
+        PaletteCommandId::ToggleBookmarks => model.toggle_palette_panel(PanelTarget::Bookmarks),
+        PaletteCommandId::ToggleHistory => model.toggle_palette_panel(PanelTarget::History),
+        PaletteCommandId::NewTab => model.new_tab(),
+        PaletteCommandId::SplitPaneRight => model.split_focused_keyboard(true),
+        PaletteCommandId::SplitPaneBelow => model.split_focused_keyboard(false),
+        PaletteCommandId::ClosePane => model.close_current_pane(),
+        PaletteCommandId::KeepOnlyPane => model.keep_only_current_pane(),
+        PaletteCommandId::FocusNextPane => model.focus_next_pane(),
+        PaletteCommandId::NextTab => model.next_tab_in_focused_pane(),
+        PaletteCommandId::CloseTab => model.close_active_tab_in_focused_pane(),
+        _ => return false,
+    }
+    true
+}
+
+fn apply_palette_search_toggle(
+    model: &mut ReferenceUiModel,
+    mode: SearchPanelMode,
+    seed: Option<&str>,
+) {
+    let will_close = model.settings.panels.outline_open
+        && model.settings.left_drawer_tab == LeftDrawer::Search
+        && model.search.mode == mode;
+    if !will_close && let Some(s) = seed {
+        let next_q = if model.search.regex_mode {
+            folio_core::escape_regex_literal(s)
+        } else {
+            s.to_owned()
+        };
+        if next_q != model.search.pattern {
+            model.search.pattern = next_q;
+            model.search.preset_idx = None;
+            model.search.focused_idx = Some(0);
+        }
+    }
+    let target = match mode {
+        SearchPanelMode::Find => PanelTarget::Search,
+        SearchPanelMode::Replace => PanelTarget::Replace,
+    };
+    model.toggle_palette_panel(target);
+}
+
+fn apply_settings_or_view_to_model(
+    app: &FolioApp,
+    model: &mut ReferenceUiModel,
+    cmd: PaletteCommandId,
+) -> bool {
+    match cmd {
+        PaletteCommandId::OpenSettings => {
+            assert!(app.inspect_ui_state().overlays.settings_open);
+        }
+        PaletteCommandId::SettingsTypography => {
+            assert!(app.inspect_ui_state().overlays.settings_open);
+            assert_eq!(app.active_settings_tab(), SettingsTab::Typography);
+        }
+        PaletteCommandId::SettingsWriting => {
+            assert!(app.inspect_ui_state().overlays.settings_open);
+            assert_eq!(app.active_settings_tab(), SettingsTab::Writing);
+        }
+        PaletteCommandId::SettingsCitations => {
+            assert!(app.inspect_ui_state().overlays.settings_open);
+            assert_eq!(app.active_settings_tab(), SettingsTab::Citations);
+        }
+        PaletteCommandId::SettingsFirefoxSync => {
+            assert!(app.inspect_ui_state().overlays.settings_open);
+            assert_eq!(app.active_settings_tab(), SettingsTab::FirefoxSync);
+        }
+        PaletteCommandId::ThemePaperLight => model.settings.theme = PaperTheme::PaperLight,
+        PaletteCommandId::ThemeWarmSepia => model.settings.theme = PaperTheme::WarmSepia,
+        PaletteCommandId::ThemeDarkInk => model.settings.theme = PaperTheme::DarkInk,
+        PaletteCommandId::CycleFocusDimming => model.cycle_focus_dimming(),
+        PaletteCommandId::ToggleTypewriterScroll => {
+            model.settings.typewriter_scroll = !model.settings.typewriter_scroll;
+        }
+        PaletteCommandId::ToggleStatusBar => {
+            model.set_show_status_bar(!model.settings.show_status_bar);
+        }
+        PaletteCommandId::ToggleSpellcheck => {
+            model.settings.spellcheck_enabled = !model.settings.spellcheck_enabled;
+        }
+        PaletteCommandId::IncreaseFontSize => model.step_font_size(1.0),
+        PaletteCommandId::DecreaseFontSize => model.step_font_size(-1.0),
+        PaletteCommandId::ClearRecentFiles => model.settings.clear_recent_files(),
+        _ => return false,
+    }
+    true
+}
+
+fn apply_edit_or_block_to_model(
+    model: &mut ReferenceUiModel,
+    cmd: PaletteCommandId,
+    guard: &PreRunGuard,
+) {
+    let doc_id = model.active_doc_id();
+    match cmd {
+        PaletteCommandId::Undo => {
+            if model.active_doc_mut().undo() {
+                sync_model_ignores_after_block_snapshot_transition(
+                    model,
+                    doc_id,
+                    &guard.before_blocks,
+                );
+                model.sync_search_after_context_change(model.search.focused_idx);
+            }
+        }
+        PaletteCommandId::Redo => {
+            if model.active_doc_mut().redo() {
+                sync_model_ignores_after_block_snapshot_transition(
+                    model,
+                    doc_id,
+                    &guard.before_blocks,
+                );
+                model.sync_search_after_context_change(model.search.focused_idx);
+            }
+        }
+        PaletteCommandId::Cut => {
+            if let Some(ref sel) = guard.cut_sel {
+                let b = sel.start.block;
+                let range = sel.start.offset..sel.end.offset;
+                if let Some(uid) = model
+                    .active_doc_mut()
+                    .replace_single_block_range(b, range.clone(), "")
+                {
+                    model.search.adjust_ignores_for_block_edit(doc_id, uid, range, 0);
+                    model.sync_search_after_context_change(model.search.focused_idx);
+                }
+            }
+        }
+        PaletteCommandId::Copy => {}
+        PaletteCommandId::DuplicateBlock => {
+            model.active_doc_mut().duplicate_block(guard.active_block);
+            model.sync_search_after_context_change(model.search.focused_idx);
+        }
+        PaletteCommandId::DeleteBlock => {
+            let _ = model.active_doc_mut().delete_blocks(&[guard.active_block]);
+            model.sync_search_after_context_change(model.search.focused_idx);
+        }
+        PaletteCommandId::TurnIntoText => convert_and_sync(model, guard.active_block, BlockType::Text),
+        PaletteCommandId::TurnIntoHeading1 => {
+            convert_and_sync(model, guard.active_block, BlockType::Heading1);
+        }
+        PaletteCommandId::TurnIntoHeading2 => {
+            convert_and_sync(model, guard.active_block, BlockType::Heading2);
+        }
+        PaletteCommandId::TurnIntoQuote => {
+            convert_and_sync(model, guard.active_block, BlockType::Quote);
+        }
+        PaletteCommandId::TurnIntoBullet => {
+            convert_and_sync(model, guard.active_block, BlockType::BulletItem);
+        }
+        PaletteCommandId::InsertHorizontalRule => {
+            let _ = model
+                .active_doc_mut()
+                .insert_block(guard.active_block, BlockType::Divider, "");
+            model.sync_search_after_context_change(model.search.focused_idx);
+        }
+        _ => {}
+    }
+}
+
+fn convert_and_sync(model: &mut ReferenceUiModel, b_idx: usize, target: BlockType) {
+    model.active_doc_mut().convert_block(b_idx, target);
+    model.sync_search_after_context_change(model.search.focused_idx);
+}

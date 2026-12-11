@@ -8,13 +8,16 @@ use crate::actions::SimDropZone;
 use crate::fixtures::WELCOME_BLOCKS;
 use crate::search_model::ModelSearchState;
 use folio_cite::{
-    BibliographyPlacement, BookmarkCitation, CitationStyle, MetadataUpdate, normalize_domain,
+    BibliographyPlacement, BookmarkCitation, CitationStyle, LibraryFilter, MetadataUpdate,
+    normalize_domain,
 };
 use folio_core::{BlockType, DocPos, KeymapMode};
 use folio_spell::normalize_word_entry;
 use folio_ui::app::{LeftDrawer, RightDrawer, SearchPanelMode};
 use folio_ui::settings::{AppSettings, DocumentCitationSettings};
-use folio_ui::{PaneRect, SplitAxis};
+use folio_ui::{
+    FocusDimmingMode, PaletteCommandId, PaletteUsageEntry, PaneRect, PanelTarget, SplitAxis,
+};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
@@ -570,6 +573,14 @@ impl ModelDoc {
         Some(to_start)
     }
 
+    pub fn can_undo(&self) -> bool {
+        self.undo_cursor.unwrap_or(self.undo_log.len()) > 0
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_indices.is_empty()
+    }
+
     pub fn undo(&mut self) -> bool {
         if self.undo_log.is_empty() {
             return false;
@@ -816,6 +827,8 @@ pub struct ExpectedPaneView {
     pub active_tab: usize,
 }
 
+pub const INITIAL_PALETTE_CLOCK_SECS: u64 = 1_700_000_000;
+
 /// One authoritative naive specification of Folio's durable domain, workspace, and persisted state.
 #[derive(Debug, Clone)]
 pub struct ReferenceUiModel {
@@ -831,6 +844,8 @@ pub struct ReferenceUiModel {
     pub disk_files: DiskFileMap,
 
     pub search: ModelSearchState,
+    pub library_filter: LibraryFilter,
+    pub palette_clock_secs: u64,
     pub personal_words: HashSet<String>,
     pub session_ignored: HashSet<String>,
     pub citation_library: BTreeMap<String, BookmarkCitation>,
@@ -892,6 +907,8 @@ impl ReferenceUiModel {
             settings,
             disk_files,
             search: ModelSearchState::default(),
+            library_filter: LibraryFilter::All,
+            palette_clock_secs: INITIAL_PALETTE_CLOCK_SECS,
             personal_words,
             session_ignored: HashSet::new(),
             citation_library,
@@ -1388,5 +1405,105 @@ impl ReferenceUiModel {
     pub fn set_right_drawer(&mut self, drawer: RightDrawer) {
         self.settings.panels.right_panel_open = true;
         self.settings.right_drawer_tab = drawer;
+    }
+
+    pub fn focused_pane_tab_count(&self) -> usize {
+        self.layout
+            .find_leaf(self.focused_pane_id)
+            .map_or(0, |(tabs, _)| tabs.len())
+    }
+
+    pub fn set_library_filter(&mut self, filter: LibraryFilter) {
+        self.library_filter = filter;
+    }
+
+    pub fn set_show_status_bar(&mut self, enabled: bool) {
+        self.settings.show_status_bar = enabled;
+    }
+
+    pub fn cycle_focus_dimming(&mut self) {
+        self.settings.focus_dimming = match self.settings.focus_dimming {
+            FocusDimmingMode::Off => FocusDimmingMode::Paragraph,
+            FocusDimmingMode::Paragraph => FocusDimmingMode::Sentence,
+            FocusDimmingMode::Sentence => FocusDimmingMode::Off,
+        };
+    }
+
+    pub fn step_font_size(&mut self, delta: f32) {
+        self.settings.font_size_px = (self.settings.font_size_px + delta).clamp(12.0, 28.0);
+    }
+
+    pub fn advance_palette_clock_hours(&mut self, hours: u64) {
+        self.palette_clock_secs = self
+            .palette_clock_secs
+            .saturating_add(hours.saturating_mul(3600));
+    }
+
+    pub fn record_palette_usage(&mut self, id: PaletteCommandId) {
+        let key = id.spec().key.to_owned();
+        let entry = self
+            .settings
+            .command_palette_usage
+            .entry(key)
+            .or_insert(PaletteUsageEntry {
+                count: 0,
+                last_used_secs: 0,
+            });
+        entry.count = entry.count.saturating_add(1);
+        entry.last_used_secs = self.palette_clock_secs;
+    }
+
+    pub fn toggle_palette_panel(&mut self, target: PanelTarget) {
+        match target {
+            PanelTarget::Outline => self.toggle_left_drawer_target(LeftDrawer::Outline),
+            PanelTarget::Spelling => self.toggle_left_drawer_target(LeftDrawer::Spelling),
+            PanelTarget::Search => self.toggle_search_drawer_mode(SearchPanelMode::Find),
+            PanelTarget::Replace => self.toggle_search_drawer_mode(SearchPanelMode::Replace),
+            PanelTarget::Citations => {
+                self.toggle_right_drawer_target(RightDrawer::DocumentCitations);
+            }
+            PanelTarget::Library => self.toggle_library_filter_target(LibraryFilter::All),
+            PanelTarget::Bookmarks => self.toggle_library_filter_target(LibraryFilter::Bookmarks),
+            PanelTarget::History => self.toggle_library_filter_target(LibraryFilter::History),
+        }
+    }
+
+    fn toggle_left_drawer_target(&mut self, drawer: LeftDrawer) {
+        if self.settings.panels.outline_open && self.settings.left_drawer_tab == drawer {
+            self.settings.panels.outline_open = false;
+        } else {
+            self.set_left_drawer(drawer);
+        }
+    }
+
+    fn toggle_search_drawer_mode(&mut self, mode: SearchPanelMode) {
+        if self.settings.panels.outline_open
+            && self.settings.left_drawer_tab == LeftDrawer::Search
+            && self.search.mode == mode
+        {
+            self.settings.panels.outline_open = false;
+        } else {
+            self.open_search_panel(mode == SearchPanelMode::Replace);
+        }
+    }
+
+    fn toggle_right_drawer_target(&mut self, drawer: RightDrawer) {
+        if self.settings.panels.right_panel_open && self.settings.right_drawer_tab == drawer {
+            self.settings.panels.right_panel_open = false;
+        } else {
+            self.set_right_drawer(drawer);
+        }
+    }
+
+    fn toggle_library_filter_target(&mut self, filter: LibraryFilter) {
+        if self.settings.panels.right_panel_open
+            && self.settings.right_drawer_tab == RightDrawer::AllBookmarks
+            && self.library_filter == filter
+        {
+            self.settings.panels.right_panel_open = false;
+        } else {
+            self.set_right_drawer(RightDrawer::AllBookmarks);
+            self.library_filter = filter;
+        }
     }
 }

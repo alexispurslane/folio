@@ -5,6 +5,7 @@
 mod actions;
 mod executor;
 mod executor_interactive;
+mod executor_palette;
 mod fixtures;
 mod layer2;
 mod model;
@@ -34,6 +35,7 @@ fn should_verify_render_cache(action: &UiAction, is_large_doc: bool) -> bool {
                 | UiAction::ScrubActivePaneFromMap(_)
                 | UiAction::JumpToBlock(_)
                 | UiAction::MutateSetting(_)
+                | UiAction::PaletteRunCommand { .. }
         );
     }
     matches!(
@@ -67,6 +69,7 @@ fn should_verify_render_cache(action: &UiAction, is_large_doc: bool) -> bool {
             | UiAction::ContextUndo
             | UiAction::ContextRedo
             | UiAction::MutateSetting(_)
+            | UiAction::PaletteRunCommand { .. }
             | UiAction::Relaunch { .. }
     )
 }
@@ -104,6 +107,7 @@ fn run_swarm_trace(
         citation_library,
         Some(start_file),
     );
+    app.set_palette_clock_secs(Some(model.palette_clock_secs));
     let harness = StepHarness {
         paths: &paths,
         coverage,
@@ -159,7 +163,7 @@ macro_rules! swarm_profile_test {
         proptest! {
             #![proptest_config(ProptestConfig {
                 cases: env_cases("FOLIO_PBT_L1_CASES", $default_cases),
-                max_shrink_iters: 300,
+                max_shrink_iters: env_cases("FOLIO_PBT_SHRINK_ITERS", 300),
                 failure_persistence: None,
                 ..ProptestConfig::default()
             })]

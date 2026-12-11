@@ -984,7 +984,7 @@ fn run_command_palette_interaction(app: &mut FolioApp, step: usize, choice: usiz
 proptest! {
     #![proptest_config(ProptestConfig {
         cases: env_cases("FOLIO_PBT_L2_CASES", 24),
-        max_shrink_iters: 100,
+        max_shrink_iters: env_cases("FOLIO_PBT_SHRINK_ITERS", 100),
         failure_persistence: None,
         ..ProptestConfig::default()
     })]

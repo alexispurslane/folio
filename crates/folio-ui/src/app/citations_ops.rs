@@ -296,6 +296,7 @@ impl FolioApp {
             || self.chrome.settings_open()
             || self.editing_citation.is_some()
             || self.kill_ring_picker.is_some()
+            || self.command_palette.is_some()
             || self.input.focused_editor_pane.load(Ordering::Acquire) == 0
         {
             self.autocomplete = None;

@@ -6,11 +6,11 @@ use crate::fixtures::{
     TEXT_SNIPPETS,
 };
 use crate::search_model::{PREVIEW_OVERRIDES, SEARCH_PRESETS};
-use folio_cite::{BibliographyPlacement, CitationStyle};
+use folio_cite::{BibliographyPlacement, CitationStyle, LibraryFilter};
 use folio_core::{BlockType, KeymapMode};
 use folio_typo::{AlignmentMode, ArticleFont, RasterMode};
 use folio_ui::app::{FileMenuSubmenu, LeftDrawer, RightDrawer, SearchPanelMode, SettingsTab};
-use folio_ui::{DropZone, FocusDimmingMode, PaperTheme};
+use folio_ui::{DropZone, FocusDimmingMode, PaletteCommandId, PaletteHotkey, PaperTheme};
 use proptest::prelude::*;
 
 #[derive(Debug, Clone, Copy)]
@@ -73,9 +73,77 @@ pub enum TypoMutation {
     HangingPunct(bool),
     FocusDimming(FocusDimmingMode),
     Typewriter(bool),
+    ShowStatusBar(bool),
     Keymap(KeymapMode),
     Spellcheck(bool),
 }
+
+pub const PALETTE_QUERIES: &[&str] = &[
+    "",
+    "replace",
+    "history",
+    "bookmarks",
+    "spell",
+    "status",
+    "split",
+    "cut",
+    "undo",
+    "dark ink",
+    "font",
+    "zzzz_no_match",
+];
+
+pub const PALETTE_SMART_TOGGLE_COMMANDS: &[PaletteCommandId] = &[
+    PaletteCommandId::ToggleOutline,
+    PaletteCommandId::ToggleSearch,
+    PaletteCommandId::ToggleReplace,
+    PaletteCommandId::ToggleSpelling,
+    PaletteCommandId::ToggleCitations,
+    PaletteCommandId::ToggleLibrary,
+    PaletteCommandId::ToggleBookmarks,
+    PaletteCommandId::ToggleHistory,
+];
+
+pub const PALETTE_GUARDED_COMMANDS: &[PaletteCommandId] = &[
+    PaletteCommandId::ClosePane,
+    PaletteCommandId::KeepOnlyPane,
+    PaletteCommandId::FocusNextPane,
+    PaletteCommandId::NextTab,
+    PaletteCommandId::ClearRecentFiles,
+    PaletteCommandId::Undo,
+    PaletteCommandId::Redo,
+    PaletteCommandId::Cut,
+    PaletteCommandId::Copy,
+];
+
+pub const PALETTE_GENERAL_COMMANDS: &[PaletteCommandId] = &[
+    PaletteCommandId::NewTab,
+    PaletteCommandId::SplitPaneRight,
+    PaletteCommandId::SplitPaneBelow,
+    PaletteCommandId::CloseTab,
+    PaletteCommandId::OpenSettings,
+    PaletteCommandId::SettingsTypography,
+    PaletteCommandId::SettingsWriting,
+    PaletteCommandId::SettingsCitations,
+    PaletteCommandId::SettingsFirefoxSync,
+    PaletteCommandId::ThemePaperLight,
+    PaletteCommandId::ThemeWarmSepia,
+    PaletteCommandId::ThemeDarkInk,
+    PaletteCommandId::CycleFocusDimming,
+    PaletteCommandId::ToggleTypewriterScroll,
+    PaletteCommandId::ToggleStatusBar,
+    PaletteCommandId::ToggleSpellcheck,
+    PaletteCommandId::IncreaseFontSize,
+    PaletteCommandId::DecreaseFontSize,
+    PaletteCommandId::DuplicateBlock,
+    PaletteCommandId::DeleteBlock,
+    PaletteCommandId::TurnIntoText,
+    PaletteCommandId::TurnIntoHeading1,
+    PaletteCommandId::TurnIntoHeading2,
+    PaletteCommandId::TurnIntoQuote,
+    PaletteCommandId::TurnIntoBullet,
+    PaletteCommandId::InsertHorizontalRule,
+];
 
 #[derive(Debug, Clone, Copy)]
 pub enum EmacsChord {
@@ -305,6 +373,7 @@ pub enum UiAction {
     SelectLeftDrawer(LeftDrawer),
     ToggleRightPanel,
     SelectRightDrawer(RightDrawer),
+    SetLibraryFilter(LibraryFilter),
     SetDocCitationStyle(CitationStyle),
     SetDocPlacement(BibliographyPlacement),
     ResetDocCitations,
@@ -316,6 +385,16 @@ pub enum UiAction {
     OpenOrToggleSettings,
     SelectSettingsTab(SettingsTab),
     MutateSetting(TypoMutation),
+    PaletteHotkey(PaletteHotkey),
+    PaletteQueryAndNav {
+        query_idx: usize,
+        nav_delta: i8,
+    },
+    PaletteRunCommand {
+        cmd: PaletteCommandId,
+        via_search_submit: bool,
+    },
+    AdvancePaletteClockHours(u16),
     PressEscape,
     Relaunch {
         cli_slot: Option<usize>,
@@ -430,6 +509,7 @@ fn arb_typo_mutation() -> impl Strategy<Value = TypoMutation> {
         ]
         .prop_map(TypoMutation::FocusDimming),
         any::<bool>().prop_map(TypoMutation::Typewriter),
+        any::<bool>().prop_map(TypoMutation::ShowStatusBar),
         prop_oneof![Just(KeymapMode::Cua), Just(KeymapMode::Emacs)].prop_map(TypoMutation::Keymap),
         any::<bool>().prop_map(TypoMutation::Spellcheck),
     ]
@@ -702,6 +782,12 @@ fn arb_chrome_action() -> impl Strategy<Value = UiAction> {
             Just(RightDrawer::AllBookmarks),
         ]
         .prop_map(UiAction::SelectRightDrawer),
+        2 => prop_oneof![
+            Just(LibraryFilter::All),
+            Just(LibraryFilter::Bookmarks),
+            Just(LibraryFilter::History),
+        ]
+        .prop_map(UiAction::SetLibraryFilter),
         2 => Just(UiAction::ToggleFileMenu),
         2 => prop_oneof![
             Just(FileMenuSubmenu::None),
@@ -723,6 +809,37 @@ fn arb_chrome_action() -> impl Strategy<Value = UiAction> {
     ]
 }
 
+fn arb_palette_command() -> impl Strategy<Value = PaletteCommandId> {
+    prop_oneof![
+        5 => (0usize..PALETTE_SMART_TOGGLE_COMMANDS.len())
+            .prop_map(|i| PALETTE_SMART_TOGGLE_COMMANDS[i]),
+        3 => (0usize..PALETTE_GUARDED_COMMANDS.len())
+            .prop_map(|i| PALETTE_GUARDED_COMMANDS[i]),
+        3 => (0usize..PALETTE_GENERAL_COMMANDS.len())
+            .prop_map(|i| PALETTE_GENERAL_COMMANDS[i]),
+    ]
+}
+
+fn arb_palette_action() -> impl Strategy<Value = UiAction> {
+    prop_oneof![
+        3 => prop_oneof![Just(PaletteHotkey::CtrlShiftP), Just(PaletteHotkey::AltX)]
+            .prop_map(UiAction::PaletteHotkey),
+        2 => (0usize..PALETTE_QUERIES.len(), -5i8..=5i8).prop_map(|(query_idx, nav_delta)| {
+            UiAction::PaletteQueryAndNav {
+                query_idx,
+                nav_delta,
+            }
+        }),
+        10 => (arb_palette_command(), any::<bool>()).prop_map(|(cmd, via_search_submit)| {
+            UiAction::PaletteRunCommand {
+                cmd,
+                via_search_submit,
+            }
+        }),
+        2 => prop_oneof![1u16..=6, 24u16..=168].prop_map(UiAction::AdvancePaletteClockHours),
+    ]
+}
+
 struct ProfileWeights {
     workspace: u32,
     edit: u32,
@@ -734,48 +851,52 @@ struct ProfileWeights {
     doc_map: u32,
     tick: u32,
     chrome: u32,
+    palette: u32,
     relaunch: u32,
 }
 
 fn profile_weights(profile: SwarmProfile) -> ProfileWeights {
     match profile {
         SwarmProfile::Balanced => ProfileWeights {
-            workspace: 12,
-            edit: 14,
-            search: 12,
-            keymap_kill: 10,
-            md_raw: 8,
-            spell: 10,
-            cite: 10,
-            doc_map: 8,
-            tick: 6,
-            chrome: 8,
+            workspace: 11,
+            edit: 13,
+            search: 11,
+            keymap_kill: 9,
+            md_raw: 7,
+            spell: 9,
+            cite: 9,
+            doc_map: 7,
+            tick: 5,
+            chrome: 7,
+            palette: 10,
             relaunch: 2,
         },
         SwarmProfile::SearchHeavy => ProfileWeights {
-            workspace: 10,
-            edit: 16,
-            search: 42,
+            workspace: 9,
+            edit: 15,
+            search: 39,
             keymap_kill: 4,
             md_raw: 4,
             spell: 4,
-            cite: 6,
-            doc_map: 6,
+            cite: 5,
+            doc_map: 5,
             tick: 2,
             chrome: 4,
+            palette: 7,
             relaunch: 2,
         },
         SwarmProfile::EditAndKillRingHeavy => ProfileWeights {
             workspace: 8,
-            edit: 24,
+            edit: 22,
             search: 4,
-            keymap_kill: 32,
-            md_raw: 20,
+            keymap_kill: 30,
+            md_raw: 18,
             spell: 4,
             cite: 2,
             doc_map: 2,
             tick: 1,
             chrome: 2,
+            palette: 6,
             relaunch: 1,
         },
         SwarmProfile::CiteAndSpellHeavy => ProfileWeights {
@@ -784,51 +905,55 @@ fn profile_weights(profile: SwarmProfile) -> ProfileWeights {
             search: 6,
             keymap_kill: 4,
             md_raw: 4,
-            spell: 28,
-            cite: 28,
+            spell: 26,
+            cite: 26,
             doc_map: 2,
             tick: 4,
-            chrome: 4,
+            chrome: 3,
+            palette: 5,
             relaunch: 2,
         },
         SwarmProfile::DocMapAndConcurrencyHeavy => ProfileWeights {
             workspace: 8,
-            edit: 16,
-            search: 16,
+            edit: 15,
+            search: 15,
             keymap_kill: 4,
             md_raw: 4,
             spell: 6,
             cite: 6,
-            doc_map: 24,
-            tick: 12,
+            doc_map: 23,
+            tick: 11,
             chrome: 3,
+            palette: 4,
             relaunch: 1,
         },
         SwarmProfile::TilingHeavy => ProfileWeights {
-            workspace: 44,
-            edit: 14,
-            search: 10,
-            keymap_kill: 8,
+            workspace: 40,
+            edit: 13,
+            search: 9,
+            keymap_kill: 7,
             md_raw: 4,
             spell: 4,
             cite: 4,
             doc_map: 4,
             tick: 2,
             chrome: 4,
+            palette: 7,
             relaunch: 2,
         },
         SwarmProfile::ChromeAndRelaunch => ProfileWeights {
-            workspace: 14,
+            workspace: 12,
             edit: 8,
-            search: 10,
-            keymap_kill: 8,
+            search: 8,
+            keymap_kill: 6,
             md_raw: 4,
-            spell: 8,
-            cite: 8,
+            spell: 6,
+            cite: 6,
             doc_map: 4,
-            tick: 4,
-            chrome: 22,
-            relaunch: 10,
+            tick: 3,
+            chrome: 15,
+            palette: 19,
+            relaunch: 9,
         },
     }
 }
@@ -847,6 +972,7 @@ pub fn arb_ui_action(profile: SwarmProfile) -> impl Strategy<Value = UiAction> {
         w.doc_map => arb_doc_map_action(profile.uses_large_fixture()),
         w.tick => Just(UiAction::ConvergenceTick),
         w.chrome => arb_chrome_action(),
+        w.palette => arb_palette_action(),
         w.relaunch => prop::option::of(0usize..open_choices)
             .prop_map(|cli_slot| UiAction::Relaunch { cli_slot }),
     ]
