@@ -437,17 +437,29 @@ fn open_comment_editor_resolves_matching_flag_and_handles_oob_block_safely() {
 
 #[test]
 fn multi_comment_deck_fans_out_on_hover_and_collapses_to_pill_in_narrow_pane() {
-    let (_dir, mut app) = boot_with_markdown("A paragraph carrying both Todo and Critique notes.\n");
+    let (_dir, mut app) = boot_with_markdown(
+        "A paragraph carrying both Todo and Critique notes.\n\nSecond block with its own note.\n",
+    );
     let pane = app.inspect_ui_state().focused_pane;
     app.add_block_comment_in_active_pane(0, BlockFlags::TODO, "Verify archival date");
     app.add_block_comment_in_active_pane(0, BlockFlags::CRITIQUE, "Trim opening clause");
+    app.add_block_comment_in_active_pane(1, BlockFlags::TODO, "Check second block");
 
     // 1. Wide pane: margin_right_x = 240 + 680 = 920 -> avail_w = 1280 - 938 - 14 = 328 >= 160.
-    app.set_visible_blocks_for_tests(vec![visible_rect(0, 240.0, 64.0, 680.0, 48.0)], 1280.0, 800.0);
+    app.set_visible_blocks_for_tests(
+        vec![
+            visible_rect(0, 240.0, 64.0, 680.0, 48.0),
+            visible_rect(1, 240.0, 160.0, 680.0, 48.0),
+        ],
+        1280.0,
+        800.0,
+    );
 
     // Resting deck: shows front card + "+1" count pill; second card stays tucked away.
-    // Moving real pointer onto the resting card emits HoverDeck(Some) through opaque(mouse_area).
-    let hover_msgs: Vec<Message> = {
+    // Moving real pointer onto the resting card emits HoverDeck(Some) through opaque(mouse_area),
+    // and a follow-up pointer move inside the same card must keep it fanned (no Tree slot swap
+    // with the second block's resting card below it).
+    let (card_center, hover_msgs): (iced::Point, Vec<Message>) = {
         let mut sim = Simulator::with_size(
             iced::Settings::default(),
             Size::new(1280.0, 800.0),
@@ -465,13 +477,31 @@ fn multi_comment_deck_fans_out_on_hover_and_collapses_to_pill_in_narrow_pane() {
         let _ = sim.simulate([iced::Event::Mouse(iced::mouse::Event::CursorMoved {
             position: pt,
         })]);
-        sim.into_messages().collect()
+        (pt, sim.into_messages().collect())
     };
     assert!(
         !hover_msgs.is_empty(),
         "pointing at resting margin card must emit HoverDeck through opaque(mouse_area)"
     );
     for m in hover_msgs {
+        let _ = app.update(m);
+    }
+
+    // Second pointer movement inside block 0's fanned deck must NOT trigger a phantom on_exit.
+    let second_move_msgs: Vec<Message> = {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        let pt2 = iced::Point::new(card_center.x + 2.0, card_center.y + 2.0);
+        sim.point_at(pt2);
+        let _ = sim.simulate([iced::Event::Mouse(iced::mouse::Event::CursorMoved {
+            position: pt2,
+        })]);
+        sim.into_messages().collect()
+    };
+    for m in second_move_msgs {
         let _ = app.update(m);
     }
 
@@ -581,6 +611,25 @@ fn command_palette_toggles_todo_flag_and_opens_margin_note_editor() {
         BlockFlags::TODO
     );
 
+    let pane = app.inspect_ui_state().focused_pane;
+    let br = visible_rect(0, 120.0, 96.0, 620.0, 36.0);
+    app.set_visible_blocks_for_tests(vec![br], 1280.0, 800.0);
+    let _ = app.update(Message::Document(folio_ui::DocumentSignal::HoverChanged {
+        pane_id: pane.0,
+        hovered: Some(br),
+    }));
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(
+            sim.find(iced_test::selector::id("block-drag-gripper")).is_ok(),
+            "hovered block must show drag gripper before comment editor opens"
+        );
+    }
+
     let _ = app.update(Message::Palette(PaletteMessage::Execute(
         PaletteCommandId::EditTodoNote,
     )));
@@ -591,5 +640,40 @@ fn command_palette_toggles_todo_flag_and_opens_margin_note_editor() {
             app.view(),
         );
         assert!(sim.find(iced_test::selector::id(MARGIN_COMMENT_EDITOR_ID)).is_ok());
+        assert!(
+            sim.find(iced_test::selector::id("block-drag-gripper")).is_err(),
+            "left drag gripper must stay hidden while inline comment editor backdrop is open"
+        );
+        sim.tap_key(iced::keyboard::Key::Named(
+            iced::keyboard::key::Named::Escape,
+        ));
+        let msgs: Vec<Message> = sim.into_messages().collect();
+        assert!(
+            msgs.iter().any(|m| matches!(m, Message::DismissOverlay)),
+            "pressing Escape while comment editor is open must publish DismissOverlay"
+        );
+        for m in msgs {
+            let _ = app.update(m);
+        }
+    }
+    assert!(
+        app.is_editor_focused(),
+        "dismissing comment editor with Escape must return focus to editor"
+    );
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(
+            sim.find(iced_test::selector::id(MARGIN_COMMENT_EDITOR_ID))
+                .is_err(),
+            "comment editor must close after Escape"
+        );
+        assert!(
+            sim.find(iced_test::selector::id("block-drag-gripper")).is_ok(),
+            "drag gripper must return once comment editor is dismissed"
+        );
     }
 }

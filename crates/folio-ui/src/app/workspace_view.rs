@@ -729,6 +729,7 @@ impl FolioApp {
             || self.command_palette.is_some()
             || self.insert_picker.is_some()
             || self.block_export_menu.is_some()
+            || self.comment_editor.is_some()
             || self.context_menu.is_some()
             || self.selection_toolbar.link_editor_open
         {

@@ -649,7 +649,6 @@ impl FolioApp {
         }
         let p = self.theme.palette();
         let mut stack = iced::widget::Stack::new();
-        let mut hovered_overlays: Vec<Element<'a, Message>> = Vec::new();
         let mut next_min_y = 8.0_f32;
 
         for anchor in anchors {
@@ -719,13 +718,6 @@ impl FolioApp {
                     UnclampedPin::clamped(interactive, px, y, 8.0).into()
                 }
             };
-            if hovered_this {
-                hovered_overlays.push(pinned);
-            } else {
-                stack = stack.push(pinned);
-            }
-        }
-        for pinned in hovered_overlays {
             stack = stack.push(pinned);
         }
 

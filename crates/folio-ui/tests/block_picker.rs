@@ -512,17 +512,70 @@ fn clicking_rendered_left_drag_gripper_over_document_canvas_opens_block_menu() {
         let _ = app.update(m);
     }
 
-    let mut sim = Simulator::with_size(
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(
+            sim.find("Flag Todo").is_ok(),
+            "clicking rendered left drag gripper must open Block Menu without DocumentWidget stealing focus"
+        );
+        assert!(
+            sim.find(iced_test::selector::id("block-picker-group-alert"))
+                .is_ok()
+        );
+    }
+
+    // Also test real two-frame press -> re-render -> release (as on Wayland/Sway)!
+    let _ = app.update(Message::DismissOverlay);
+    let _ = app.update(Message::Document(DocumentSignal::HoverChanged {
+        pane_id: pane.0,
+        hovered: Some(br),
+    }));
+    let (grip_center, press_msgs): (iced::Point, Vec<Message>) = {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        let center = sim
+            .find(iced_test::selector::id("block-drag-gripper"))
+            .expect("gripper visible before press")
+            .bounds()
+            .center();
+        sim.point_at(center);
+        let _ = sim.simulate([iced::Event::Mouse(iced::mouse::Event::ButtonPressed(
+            iced::mouse::Button::Left,
+        ))]);
+        (center, sim.into_messages().collect())
+    };
+    for m in press_msgs {
+        let _ = app.update(m);
+    }
+    let release_msgs: Vec<Message> = {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        sim.point_at(grip_center);
+        let _ = sim.simulate([iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
+            iced::mouse::Button::Left,
+        ))]);
+        sim.into_messages().collect()
+    };
+    for m in release_msgs {
+        let _ = app.update(m);
+    }
+    let mut sim2 = Simulator::with_size(
         iced::Settings::default(),
         Size::new(1280.0, 800.0),
         app.view(),
     );
     assert!(
-        sim.find("Flag Todo").is_ok(),
-        "clicking rendered left drag gripper must open Block Menu without DocumentWidget stealing focus"
-    );
-    assert!(
-        sim.find(iced_test::selector::id("block-picker-group-alert"))
-            .is_ok()
+        sim2.find("Flag Todo").is_ok(),
+        "two-frame press -> view -> release on left drag gripper must open Block Menu"
     );
 }
