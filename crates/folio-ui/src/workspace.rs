@@ -7,10 +7,10 @@
 //! - `focused_pane` exists in `root`.
 //! - Every `PaneId` and `TabId` in `root` is unique.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 /// Unique identifier for a split leaf pane.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PaneId(pub u64);
 
 /// Unique identifier for a single tab instance (each tab holds one document and its own view state).
@@ -122,6 +122,37 @@ impl PaneRect {
                 )
             }
         }
+    }
+}
+
+/// Bitmask of faint 1 px seams a recessed (unfocused) leaf pane draws where it borders another
+/// same-colored recessed surface (an open side panel or a sibling unfocused split pane).
+///
+/// Focused panes (`paper`) never draw seams against recessed surfaces (`paper_recessed`) because
+/// the tonal surface step separates them without lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PaneEdgeSeams(u8);
+
+impl PaneEdgeSeams {
+    pub const NONE: Self = Self(0);
+    pub const LEFT: Self = Self(1 << 0);
+    pub const RIGHT: Self = Self(1 << 1);
+    pub const TOP: Self = Self(1 << 2);
+    pub const BOTTOM: Self = Self(1 << 3);
+
+    /// Returns `true` when `edge` is set in this bitmask.
+    pub const fn has(self, edge: Self) -> bool {
+        (self.0 & edge.0) != 0
+    }
+
+    /// Returns a new bitmask with `edge` enabled.
+    pub const fn with(self, edge: Self) -> Self {
+        Self(self.0 | edge.0)
+    }
+
+    /// Returns a new bitmask with `edge` cleared.
+    pub const fn without(self, edge: Self) -> Self {
+        Self(self.0 & !edge.0)
     }
 }
 
@@ -476,6 +507,27 @@ impl WorkspaceLayout {
         out
     }
 
+    /// Computes which edges of every leaf pane need a whisper-faint 1 px seam because an
+    /// unfocused (`paper_recessed`) leaf meets an adjacent `paper_recessed` side panel or
+    /// sibling unfocused pane. Every internal recessed-vs-recessed boundary is assigned to
+    /// exactly one side so seams never double up, and focused panes always get `PaneEdgeSeams::NONE`.
+    pub fn leaf_recessed_seams(
+        &self,
+        left_panel_open: bool,
+        right_panel_open: bool,
+    ) -> BTreeMap<PaneId, PaneEdgeSeams> {
+        let mut out = BTreeMap::new();
+        let mut root_neighbors = PaneEdgeSeams::NONE;
+        if left_panel_open {
+            root_neighbors = root_neighbors.with(PaneEdgeSeams::LEFT);
+        }
+        if right_panel_open {
+            root_neighbors = root_neighbors.with(PaneEdgeSeams::RIGHT);
+        }
+        collect_recessed_seams(&self.root, self.focused_pane, root_neighbors, &mut out);
+        out
+    }
+
     pub fn active_tab_of(&self, pane_id: PaneId) -> Option<&TabEntry> {
         let (tabs, active) = find_leaf(&self.root, pane_id)?;
         tabs.get(active)
@@ -686,6 +738,56 @@ fn collect_pane_rects(node: &PaneNode, area: PaneRect, out: &mut Vec<(PaneId, Pa
             let (a, b) = area.split(*axis, first_frac);
             collect_pane_rects(first, a, out);
             collect_pane_rects(second, b, out);
+        }
+    }
+}
+
+fn collect_recessed_seams(
+    node: &PaneNode,
+    focused: PaneId,
+    recessed_neighbors: PaneEdgeSeams,
+    out: &mut BTreeMap<PaneId, PaneEdgeSeams>,
+) {
+    match node {
+        PaneNode::Leaf { pane_id, .. } => {
+            let seams = if *pane_id == focused {
+                PaneEdgeSeams::NONE
+            } else {
+                recessed_neighbors
+            };
+            out.insert(*pane_id, seams);
+        }
+        PaneNode::Split {
+            axis,
+            first,
+            second,
+            ..
+        } => {
+            let first_has_focused = contains_pane(first, focused);
+            let (first_neighbors, second_neighbors) = match axis {
+                SplitAxis::Vertical => {
+                    let mut a = recessed_neighbors.without(PaneEdgeSeams::RIGHT);
+                    let mut b = recessed_neighbors.without(PaneEdgeSeams::LEFT);
+                    if first_has_focused {
+                        a = a.with(PaneEdgeSeams::RIGHT);
+                    } else {
+                        b = b.with(PaneEdgeSeams::LEFT);
+                    }
+                    (a, b)
+                }
+                SplitAxis::Horizontal => {
+                    let mut a = recessed_neighbors.without(PaneEdgeSeams::BOTTOM);
+                    let mut b = recessed_neighbors.without(PaneEdgeSeams::TOP);
+                    if first_has_focused {
+                        a = a.with(PaneEdgeSeams::BOTTOM);
+                    } else {
+                        b = b.with(PaneEdgeSeams::TOP);
+                    }
+                    (a, b)
+                }
+            };
+            collect_recessed_seams(first, focused, first_neighbors, out);
+            collect_recessed_seams(second, focused, second_neighbors, out);
         }
     }
 }

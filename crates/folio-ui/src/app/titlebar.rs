@@ -14,10 +14,12 @@ impl FolioApp {
     pub fn view(&self) -> Element<'_, Message> {
         let palette = self.theme.palette();
 
-        let workspace_view = self.view_pane_node(&self.workspace.root);
+        let seams = self
+            .workspace
+            .leaf_recessed_seams(self.chrome.outline_open, self.chrome.right_panel_open);
+        let workspace_view = self.view_pane_node(&self.workspace.root, &seams);
         let center_col = column![
             self.view_center_titlebar(),
-            kit::faint_seam_h(palette),
             container(workspace_view)
                 .id(Id::new("workspace-root"))
                 .width(Length::Fill)
@@ -29,24 +31,18 @@ impl FolioApp {
         let mut main_row = row![].height(Length::Fill).width(Length::Fill);
 
         if self.chrome.outline_open {
-            main_row = main_row
-                .push(self.view_outline_sidebar())
-                .push(kit::hairline_v(palette.border));
+            main_row = main_row.push(self.view_outline_sidebar());
         }
 
         main_row = main_row.push(center_col);
 
         if self.chrome.right_panel_open {
-            main_row = main_row
-                .push(kit::hairline_v(palette.border))
-                .push(self.view_right_inspector(self.chrome.right_drawer_tab));
+            main_row = main_row.push(self.view_right_inspector(self.chrome.right_drawer_tab));
         }
 
         let mut root_col = column![main_row];
         if self.show_status_bar {
-            root_col = root_col
-                .push(kit::hairline_h(palette.border))
-                .push(self.view_status_hud());
+            root_col = root_col.push(self.view_status_hud());
         }
         let outer_radius = self.window_outer_radius();
         let outer_border_width = if self.chrome.window_maximized {
@@ -287,8 +283,7 @@ impl FolioApp {
         .style(move |_, status| kit::chrome_toggle_style(file_menu_open, status, p))
         .on_press(Message::ToggleFileMenu);
         bar = bar.push(file_btn);
-
-        bar = bar.push(kit::subtle_v_sep(p.border));
+        bar = bar.push(space::horizontal().width(Length::Fixed(4.0)));
 
         let single_pane = self.workspace.is_single_pane();
         let dragging_from_unfocused = self
@@ -363,7 +358,7 @@ impl FolioApp {
                         p,
                     ),
                 ))
-                .push(kit::subtle_v_sep(p.border))
+                .push(space::horizontal().width(Length::Fixed(4.0)))
                 .push(self.view_window_controls());
         }
 
@@ -839,7 +834,7 @@ impl FolioApp {
             .width(Length::Fill)
             .style(move |_| {
                 kit::rounded_surface(
-                    p.chrome_bg,
+                    p.paper_recessed,
                     iced::border::Radius {
                         top_left: 0.0,
                         top_right: 0.0,

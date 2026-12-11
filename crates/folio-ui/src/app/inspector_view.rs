@@ -84,9 +84,7 @@ fn view_sidebar_shell<'a>(
     container(
         column![
             header_box,
-            kit::hairline_h(p.border),
-            container(spec.tabs).padding([8, 10]),
-            kit::hairline_h(p.border),
+            container(spec.tabs).padding([4, 10]),
             container(spec.body)
                 .padding(spec.body_pad)
                 .width(Length::Fill)
@@ -97,7 +95,7 @@ fn view_sidebar_shell<'a>(
     )
     .width(Length::Fixed(spec.width))
     .height(Length::Fill)
-    .style(move |_| kit::rounded_surface(p.chrome_bg, spec.radius))
+    .style(move |_| kit::rounded_surface(p.paper_recessed, spec.radius))
     .into()
 }
 
@@ -317,7 +315,6 @@ impl FolioApp {
                     p,
                 ),
             ),
-            kit::hairline_h(p.border),
         ]
         .spacing(8);
 
@@ -379,7 +376,7 @@ impl FolioApp {
                 });
                 entries_col = entries_col.push(item);
                 if idx + 1 < cite_out.formatted.entries.len() {
-                    entries_col = entries_col.push(kit::hairline_h(p.border));
+                    entries_col = entries_col.push(kit::faint_seam_h(p));
                 }
             }
             col = col.push(scrollable(entries_col).height(Length::Fill));
@@ -473,7 +470,7 @@ impl FolioApp {
                     .width(Length::Fill),
             );
             if idx + 1 < count {
-                list = list.push(kit::hairline_h(p.border));
+                list = list.push(kit::faint_seam_h(p));
             }
         }
 
@@ -527,7 +524,6 @@ impl FolioApp {
             .id(Id::new("bookmarks-search")),
             filter_row,
             pager,
-            kit::hairline_h(p.border),
             scrollable(list).height(Length::Fill),
         ]
         .spacing(8)

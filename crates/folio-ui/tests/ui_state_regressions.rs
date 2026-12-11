@@ -2046,3 +2046,98 @@ fn command_palette_library_filter_switches_between_filters_and_smart_closes_on_r
     )));
     assert!(!app.inspect_ui_state().panels.right_panel_open);
 }
+
+#[test]
+fn tonal_focus_side_panels_omit_titlebar_and_active_pane_seams_but_mark_recessed_neighbors() {
+    use folio_ui::DropZone;
+    use iced::Size;
+    use iced_test::{Simulator, selector};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let doc_a = tmp.path().join("a.md");
+    let doc_b = tmp.path().join("b.md");
+    fs::write(&doc_a, "# Alpha\n\nPrimary.").expect("write a");
+    fs::write(&doc_b, "# Beta\n\nSecondary.").expect("write b");
+
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![doc_a, doc_b]);
+    if !app.inspect_ui_state().panels.outline_open {
+        let _ = app.update(Message::ToggleOutline);
+    }
+    if !app.inspect_ui_state().panels.right_panel_open {
+        let _ = app.update(Message::ToggleRightPanel);
+    }
+    let pane_a = app.workspace.focused_pane;
+
+    // 1. Single active pane with both sidebars open: workspace-root sits flush at y = 41.0
+    //    (1 px outer border + 40 px titlebar, zero seam line below titlebar) and renders no
+    //    panel seams on the active pane.
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        let root_bounds = sim
+            .find(selector::id("workspace-root"))
+            .expect("workspace-root")
+            .bounds();
+        assert!(
+            (root_bounds.y - 41.0).abs() < 0.5,
+            "workspace-root must sit flush against the 40 px titlebar with no seam line (got y={})",
+            root_bounds.y
+        );
+        assert!(
+            sim.find(selector::id(format!("pane-seam-left-{}", pane_a.0)))
+                .is_err()
+        );
+        assert!(
+            sim.find(selector::id(format!("pane-seam-right-{}", pane_a.0)))
+                .is_err()
+        );
+    }
+
+    // 2. Vertical split: pane_a (left, focused) | pane_b (right, unfocused).
+    //    Only pane_b touches a same-colored recessed panel (right sidebar), so only
+    //    pane-seam-right-{pane_b} appears.
+    let _ = app.update(Message::TabDragStart(pane_a, 1, "b.md".into()));
+    let _ = app.update(Message::TabHoverDrop(Some((pane_a, DropZone::Right))));
+    let _ = app.update(Message::TabDropOn(pane_a, DropZone::Right));
+    let pane_b = app
+        .inspect_ui_state()
+        .panes
+        .iter()
+        .find(|p| p.pane_id != pane_a)
+        .expect("pane_b")
+        .pane_id;
+    let _ = app.update(Message::TabDragStart(pane_a, 0, "a.md".into()));
+    let _ = app.update(Message::TabDragCancel);
+    assert_eq!(app.workspace.focused_pane, pane_a);
+
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(
+            sim.find(selector::id(format!("pane-seam-left-{}", pane_a.0)))
+                .is_err(),
+            "focused left pane must not draw a seam against the left sidebar"
+        );
+        assert!(
+            sim.find(selector::id(format!("pane-seam-right-{}", pane_a.0)))
+                .is_err(),
+            "focused left pane must not draw a seam against recessed right pane"
+        );
+        assert!(
+            sim.find(selector::id(format!("pane-seam-left-{}", pane_b.0)))
+                .is_err(),
+            "unfocused right pane must not draw a seam against focused left pane"
+        );
+        let right_seam = sim
+            .find(selector::id(format!("pane-seam-right-{}", pane_b.0)))
+            .expect("unfocused right pane must draw a faint seam against the right sidebar")
+            .bounds();
+        assert!((right_seam.width - 1.0).abs() < 0.2);
+    }
+}

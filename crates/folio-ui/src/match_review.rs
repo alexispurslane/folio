@@ -392,10 +392,7 @@ pub fn view_match_review_panel<'a, Message: Clone + 'a>(
     spec: MatchReviewPanelSpec<'a, Message>,
 ) -> Element<'a, Message> {
     let p = spec.palette;
-    let mut col = column![
-        container(spec.header).padding([10, 14]).width(Length::Fill),
-        kit::hairline_h(p.border),
-    ];
+    let mut col = column![container(spec.header).padding([8, 14]).width(Length::Fill)];
 
     let leading: Element<'a, Message> = if spec.total_matches > 0 {
         let display_idx = spec
@@ -432,7 +429,6 @@ pub fn view_match_review_panel<'a, Message: Clone + 'a>(
     );
 
     if let Some(section) = spec.focused_section {
-        col = col.push(kit::hairline_h(p.border));
         col = col.push(
             container(section)
                 .padding([10, 14])
@@ -440,8 +436,6 @@ pub fn view_match_review_panel<'a, Message: Clone + 'a>(
                 .style(move |_| kit::tinted_band_surface(p)),
         );
     }
-
-    col = col.push(kit::hairline_h(p.border));
 
     let map_header = row![
         text("Document map")

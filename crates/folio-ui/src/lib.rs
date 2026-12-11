@@ -69,5 +69,6 @@ pub use search_worker::{
 pub use theme::{PaperTheme, ThemePalette};
 pub use wgpu_doc::{DOCUMENT_SHADER_WGSL, DocumentPipeline, DocumentPrimitive, SharedGlyphAtlas};
 pub use workspace::{
-    DocId, DropZone, PaneId, PaneNode, PaneRect, SplitAxis, TabEntry, TabId, WorkspaceLayout,
+    DocId, DropZone, PaneEdgeSeams, PaneId, PaneNode, PaneRect, SplitAxis, TabEntry, TabId,
+    WorkspaceLayout,
 };

@@ -8,17 +8,22 @@ use crate::render_list::{
     PANE_HEADER_SLOT_HEIGHT_PX, VisibleBlockRect, VisibleImageRect, citation_popup_rect,
     resolve_gripper_target,
 };
-use crate::workspace::{DropZone, PaneId, PaneNode, SplitAxis, TabEntry};
+use crate::workspace::{DropZone, PaneEdgeSeams, PaneId, PaneNode, SplitAxis, TabEntry};
 use folio_core::BlockType;
 use iced::widget::{
     Id, button, column, container, image, mouse_area, opaque, pin, row, scrollable, space, stack,
     text,
 };
 use iced::{Alignment, Background, Border, Color, Element, Length, Shadow, Vector, mouse};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 impl FolioApp {
-    pub(super) fn view_pane_node<'a>(&'a self, node: &'a PaneNode) -> Element<'a, Message> {
+    pub(super) fn view_pane_node<'a>(
+        &'a self,
+        node: &'a PaneNode,
+        seams: &BTreeMap<PaneId, PaneEdgeSeams>,
+    ) -> Element<'a, Message> {
         match node {
             PaneNode::Split {
                 axis,
@@ -28,15 +33,13 @@ impl FolioApp {
             } => {
                 let first_portion = ((*ratio * 100.0).round() as u16).clamp(10, 90);
                 let second_portion = 100 - first_portion;
-                let a = self.view_pane_node(first);
-                let b = self.view_pane_node(second);
-                let p = self.theme.palette();
+                let a = self.view_pane_node(first, seams);
+                let b = self.view_pane_node(second, seams);
                 match axis {
                     SplitAxis::Vertical => row![
                         container(a)
                             .width(Length::FillPortion(first_portion))
                             .height(Length::Fill),
-                        kit::faint_seam_v(p),
                         container(b)
                             .width(Length::FillPortion(second_portion))
                             .height(Length::Fill),
@@ -48,7 +51,6 @@ impl FolioApp {
                         container(a)
                             .width(Length::Fill)
                             .height(Length::FillPortion(first_portion)),
-                        kit::faint_seam_h(p),
                         container(b)
                             .width(Length::Fill)
                             .height(Length::FillPortion(second_portion)),
@@ -62,7 +64,10 @@ impl FolioApp {
                 pane_id,
                 tabs,
                 active_tab,
-            } => self.view_leaf_pane(*pane_id, tabs, *active_tab),
+            } => {
+                let edge_seams = seams.get(pane_id).copied().unwrap_or(PaneEdgeSeams::NONE);
+                self.view_leaf_pane(*pane_id, tabs, *active_tab, edge_seams)
+            }
         }
     }
 
@@ -71,6 +76,7 @@ impl FolioApp {
         pane_id: PaneId,
         tabs: &'a [TabEntry],
         active_tab: usize,
+        edge_seams: PaneEdgeSeams,
     ) -> Element<'a, Message> {
         let is_focused = self.workspace.focused_pane == pane_id;
         let single_pane = self.workspace.is_single_pane();
@@ -138,11 +144,65 @@ impl FolioApp {
             .height(Length::Fill)
             .clip(true);
 
+        let p = self.theme.palette();
         let pane_body = column![header_slot, clipped_layers]
             .width(Length::Fill)
             .height(Length::Fill);
 
-        container(pane_body)
+        // Overlay 1 px faint seams along edges where a recessed pane meets another recessed
+        // surface so adding or removing a seam on focus changes never shifts document pixels.
+        let pane_framed: Element<'_, Message> = if edge_seams == PaneEdgeSeams::NONE {
+            pane_body.into()
+        } else {
+            let mut framed = stack![pane_body];
+            if edge_seams.has(PaneEdgeSeams::TOP) {
+                framed = framed.push(
+                    container(
+                        container(kit::faint_seam_h(p))
+                            .id(Id::from(format!("pane-seam-top-{}", pane_id.0))),
+                    )
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_top(Length::Fill),
+                );
+            }
+            if edge_seams.has(PaneEdgeSeams::BOTTOM) {
+                framed = framed.push(
+                    container(
+                        container(kit::faint_seam_h(p))
+                            .id(Id::from(format!("pane-seam-bottom-{}", pane_id.0))),
+                    )
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_bottom(Length::Fill),
+                );
+            }
+            if edge_seams.has(PaneEdgeSeams::LEFT) {
+                framed = framed.push(
+                    container(
+                        container(kit::faint_seam_v(p))
+                            .id(Id::from(format!("pane-seam-left-{}", pane_id.0))),
+                    )
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_left(Length::Fill),
+                );
+            }
+            if edge_seams.has(PaneEdgeSeams::RIGHT) {
+                framed = framed.push(
+                    container(
+                        container(kit::faint_seam_v(p))
+                            .id(Id::from(format!("pane-seam-right-{}", pane_id.0))),
+                    )
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_right(Length::Fill),
+                );
+            }
+            framed.into()
+        };
+
+        container(pane_framed)
             .id(Id::from(format!("workspace-pane-{}", pane_id.0)))
             .width(Length::Fill)
             .height(Length::Fill)
