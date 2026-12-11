@@ -1445,6 +1445,7 @@ version = "0.3.0"
 dependencies = [
  "arc-swap",
  "bytemuck",
+ "chrono",
  "crossbeam-channel",
  "dirs",
  "folio-cite",

@@ -86,6 +86,7 @@ impl<Message> DocumentWidget<Message> {
         if matches!(
             data,
             BlockData::Divider
+                | BlockData::DocumentMetadata(_)
                 | BlockData::Image { .. }
                 | BlockData::Video { .. }
                 | BlockData::BibliographyEntry { .. }

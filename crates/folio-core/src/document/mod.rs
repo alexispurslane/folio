@@ -18,6 +18,7 @@ mod edits;
 mod flags;
 mod inline_format;
 mod markdown_blocks;
+mod metadata;
 mod serialization;
 mod text_utils;
 mod undo;
@@ -36,6 +37,10 @@ pub use inline_format::{ActiveInlineFormats, InlineFormatKind};
 pub use markdown_blocks::{
     parse_markdown_to_annotated_blocks, parse_markdown_to_annotated_blocks_sequential,
     parse_markdown_to_blocks, parse_markdown_to_blocks_sequential,
+};
+pub use metadata::{
+    DOCUMENT_METADATA_HEIGHT_PX, DocumentMetadata, DocumentMetadataField, parse_yaml_frontmatter,
+    split_leading_frontmatter, write_yaml_frontmatter,
 };
 pub use serialization::{FOLIO_FILE_VERSION, FolioBlockRecord, FolioDocumentFile};
 pub use video_md::{format_video_markdown, is_video_path, parse_video_markdown};
@@ -218,6 +223,16 @@ macro_rules! delegate_sum_tree_queries {
         /// O(E log B) ascending block indices of all `BibliographyEntry` blocks via SumTree pruning.
         pub fn bibliography_entry_indices(&self) -> Vec<usize> {
             self.tree.bibliography_entry_indices()
+        }
+
+        /// O(1) check whether this document contains a singleton `DocumentMetadata` block.
+        pub fn has_metadata_block(&self) -> bool {
+            self.tree.metadata_block_count() > 0
+        }
+
+        /// O(log B) block index of the singleton `DocumentMetadata` block, if present.
+        pub fn metadata_block_index(&self) -> Option<usize> {
+            self.tree.metadata_block_index()
         }
 
         /// O(1) count of heading blocks across the entire document.
@@ -430,12 +445,25 @@ impl DocumentBuffer {
     /// Bulk-builds a `DocumentBuffer` from [`AnnotatedBlock`]s (block payloads plus flags and
     /// flag-tagged comments) in O(B) time.
     pub fn from_annotated_blocks(raw_blocks: Vec<AnnotatedBlock>) -> Self {
-        let mut list = if raw_blocks.is_empty() {
+        let mut seen_meta = false;
+        let mut deduped: Vec<AnnotatedBlock> = raw_blocks
+            .into_iter()
+            .filter(|b| {
+                if matches!(b.data, BlockData::DocumentMetadata(_)) {
+                    if seen_meta {
+                        return false;
+                    }
+                    seen_meta = true;
+                }
+                true
+            })
+            .collect();
+        let mut list = if deduped.is_empty() {
             vec![AnnotatedBlock::plain(BlockData::Text {
                 text: BlockText::new(),
             })]
         } else {
-            raw_blocks
+            std::mem::take(&mut deduped)
         };
 
         let total = list.len();
@@ -490,17 +518,18 @@ impl DocumentBuffer {
     /// Parses standard Markdown text into a typed two-level persistent block document,
     /// fusing parallel parsing, block metadata extraction, and SumTree leaf building on large files.
     pub fn from_markdown(md: &str) -> Self {
-        let workers = markdown_blocks::parallel_worker_count(md.len());
+        let (leading_meta, body_md) = metadata::split_leading_frontmatter(md);
+        let workers = markdown_blocks::parallel_worker_count(body_md.len());
         if workers <= 1 {
             return Self::from_annotated_blocks(parse_markdown_to_annotated_blocks_sequential(md));
         }
-        let slices = markdown_blocks::split_markdown_safe_chunks(md, workers);
+        let slices = markdown_blocks::split_markdown_safe_chunks(body_md, workers);
         if slices.len() <= 1 {
             return Self::from_annotated_blocks(parse_markdown_to_annotated_blocks_sequential(md));
         }
 
         // Phase 1: Parse slices and compute block word counts, citations, and heights in parallel.
-        let prepared: Vec<Vec<PreparedBlock>> = std::thread::scope(|scope| {
+        let mut prepared: Vec<Vec<PreparedBlock>> = std::thread::scope(|scope| {
             let handles: Vec<_> = slices
                 .into_iter()
                 .map(|slice| {
@@ -517,6 +546,9 @@ impl DocumentBuffer {
                 .map(|h| h.join().expect("markdown parse worker"))
                 .collect()
         });
+        if let Some(meta_block) = leading_meta {
+            prepared.insert(0, vec![prepare_block(meta_block)]);
+        }
 
         let total: usize = prepared.iter().map(Vec::len).sum();
         if total == 0 {
@@ -956,6 +988,11 @@ impl DocumentBuffer {
         assert!(
             self.block_count() >= 1,
             "document must hold at least one block"
+        );
+        assert!(
+            self.tree.metadata_block_count() <= 1,
+            "document must hold at most one DocumentMetadata block (found {})",
+            self.tree.metadata_block_count()
         );
         self.tree.check_invariants();
 

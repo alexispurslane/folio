@@ -62,6 +62,18 @@ impl DocumentBuffer {
         self.redo_indices.clear();
 
         // Fast path: single-block O(log B + log N_block) edit on inner Rope with incremental word delta.
+        if start.block == end.block
+            && matches!(
+                self.block(start.block).data,
+                BlockData::DocumentMetadata(_)
+            )
+        {
+            return EditOutcome {
+                version: self.version,
+                dirty_blocks: 0..0,
+                new_cursor: start,
+            };
+        }
         let allows_nl = self.block(start.block).data.allows_internal_newlines();
         let is_divider = matches!(self.block(start.block).data, BlockData::Divider);
         if start.block == end.block && !is_divider && (!replacement.contains('\n') || allows_nl) {
@@ -169,6 +181,28 @@ impl DocumentBuffer {
             DocPos::new(start.block + inserted_entries.len() - 1, last_caret)
         };
 
+        let existing_meta_outside = self
+            .metadata_block_index()
+            .is_some_and(|m| m < start.block || m > end.block);
+        let mut seen_meta = existing_meta_outside;
+        inserted_entries.retain(|entry| {
+            if matches!(entry.data, BlockData::DocumentMetadata(_)) {
+                if seen_meta {
+                    return false;
+                }
+                seen_meta = true;
+            }
+            true
+        });
+        if inserted_entries.is_empty() {
+            inserted_entries.push(SpliceEntry::preserve(
+                start_id,
+                BlockData::Text {
+                    text: BlockText::new(),
+                },
+            ));
+        }
+
         self.splice_blocks_with_undo(SpliceBlocksOp {
             start: start.block,
             remove_count,
@@ -218,6 +252,7 @@ impl DocumentBuffer {
         if matches!(
             data,
             BlockData::Divider
+                | BlockData::DocumentMetadata(_)
                 | BlockData::Image { .. }
                 | BlockData::Video { .. }
                 | BlockData::BibliographyEntry { .. }
@@ -442,7 +477,10 @@ impl DocumentBuffer {
 
         if matches!(
             data,
-            BlockData::Divider | BlockData::Image { .. } | BlockData::Video { .. }
+            BlockData::Divider
+                | BlockData::DocumentMetadata(_)
+                | BlockData::Image { .. }
+                | BlockData::Video { .. }
         )
             || matches!(data, BlockData::Code { ref code, .. } if code.len_bytes() == 0)
             || matches!(data, BlockData::Latex { ref tex } if tex.len_bytes() == 0)
@@ -548,7 +586,10 @@ impl DocumentBuffer {
         let b_idx = pos.block;
         if matches!(
             self.block(b_idx).data,
-            BlockData::Divider | BlockData::Image { .. } | BlockData::Video { .. }
+            BlockData::Divider
+                | BlockData::DocumentMetadata(_)
+                | BlockData::Image { .. }
+                | BlockData::Video { .. }
         ) {
             return self.delete_block(b_idx, pos);
         }
@@ -667,9 +708,44 @@ impl DocumentBuffer {
         data: BlockData,
         cursor_before: DocPos,
     ) -> EditOutcome {
+        if matches!(data, BlockData::DocumentMetadata(_))
+            && let Some(existing_idx) = self.metadata_block_index()
+        {
+            return EditOutcome {
+                version: self.version,
+                dirty_blocks: 0..0,
+                new_cursor: DocPos::new(existing_idx, 0),
+            };
+        }
         let idx = insert_idx.min(self.block_count());
         let cursor_before = self.clamp_pos(cursor_before);
         self.insert_new_blocks_with_undo(idx, vec![data], cursor_before, DocPos::new(idx, 0))
+    }
+
+    /// Replaces the payload of an existing `BlockData::DocumentMetadata` block in place,
+    /// preserving its durable `BlockId` and annotations with full undo/redo support.
+    pub fn update_document_metadata(
+        &mut self,
+        block_idx: usize,
+        next: super::metadata::DocumentMetadata,
+        cursor_before: DocPos,
+    ) -> bool {
+        if block_idx >= self.block_count() {
+            return false;
+        }
+        match &self.block(block_idx).data {
+            BlockData::DocumentMetadata(cur) if **cur == next => return false,
+            BlockData::DocumentMetadata(_) => {}
+            _ => return false,
+        }
+        let cur = self.clamp_pos(cursor_before);
+        let _ = self.replace_block_data_with_undo(
+            block_idx,
+            BlockData::DocumentMetadata(Box::new(next)),
+            cur,
+            cur,
+        );
+        true
     }
 
     pub fn delete_block(&mut self, block_idx: usize, cursor_before: DocPos) -> EditOutcome {
@@ -703,7 +779,9 @@ impl DocumentBuffer {
     }
 
     pub fn duplicate_block(&mut self, block_idx: usize, cursor_before: DocPos) -> EditOutcome {
-        if block_idx >= self.block_count() {
+        if block_idx >= self.block_count()
+            || matches!(self.block(block_idx).data, BlockData::DocumentMetadata(_))
+        {
             return EditOutcome {
                 version: self.version,
                 dirty_blocks: 0..0,
@@ -720,7 +798,10 @@ impl DocumentBuffer {
         target: BlockType,
         cursor_before: DocPos,
     ) -> EditOutcome {
-        if block_idx >= self.block_count() {
+        if block_idx >= self.block_count()
+            || target == BlockType::DocumentMetadata
+            || matches!(self.block(block_idx).data, BlockData::DocumentMetadata(_))
+        {
             return EditOutcome {
                 version: self.version,
                 dirty_blocks: 0..0,
@@ -886,7 +967,7 @@ impl DocumentBuffer {
         cursor_before: DocPos,
     ) -> EditOutcome {
         let sorted = self.normalize_block_indices(indices);
-        if sorted.is_empty() {
+        if sorted.is_empty() || target == BlockType::DocumentMetadata {
             return EditOutcome {
                 version: self.version,
                 dirty_blocks: 0..0,
@@ -899,7 +980,9 @@ impl DocumentBuffer {
         let replacement: Vec<SpliceEntry> = (first..=last)
             .map(|i| {
                 let b = self.block(i);
-                let data = if selected.contains(&i) {
+                let data = if selected.contains(&i)
+                    && !matches!(b.data, BlockData::DocumentMetadata(_))
+                {
                     b.data.converted_to(target)
                 } else {
                     b.data.clone()
@@ -1000,7 +1083,20 @@ impl DocumentBuffer {
             };
         }
         let insert_at = sorted[sorted.len() - 1] + 1;
-        let copies: Vec<BlockData> = sorted.iter().map(|&i| self.block(i).data.clone()).collect();
+        let copies: Vec<BlockData> = sorted
+            .iter()
+            .filter_map(|&i| {
+                let data = &self.block(i).data;
+                (!matches!(data, BlockData::DocumentMetadata(_))).then(|| data.clone())
+            })
+            .collect();
+        if copies.is_empty() {
+            return EditOutcome {
+                version: self.version,
+                dirty_blocks: 0..0,
+                new_cursor: self.clamp_pos(cursor_before),
+            };
+        }
         self.insert_new_blocks_with_undo(
             insert_at,
             copies,

@@ -58,6 +58,7 @@ fn default_ctx(mode: KeymapMode) -> PaletteContext {
         redo_depth: 1,
         kill_ring_len: 1,
         recent_files_len: 1,
+        metadata_block_count: 0,
         has_selection: true,
         show_status_bar: true,
         spellcheck_enabled: true,
@@ -159,6 +160,7 @@ fn command_palette_availability_tracks_every_contextual_precondition_boundary() 
         redo_depth: 1,
         kill_ring_len: 1,
         recent_files_len: 1,
+        metadata_block_count: 0,
         has_selection: true,
         ..default_ctx(KeymapMode::Cua)
     };
@@ -173,6 +175,7 @@ fn command_palette_availability_tracks_every_contextual_precondition_boundary() 
         PaletteCommandId::KeepOnlyPane,
         PaletteCommandId::FocusNextPane,
         PaletteCommandId::NextTab,
+        PaletteCommandId::InsertDocumentMetadata,
     ] {
         assert_eq!(
             command_unavailable_reason(id, &all_ready),
@@ -188,6 +191,7 @@ fn command_palette_availability_tracks_every_contextual_precondition_boundary() 
         redo_depth: 0,
         kill_ring_len: 0,
         recent_files_len: 0,
+        metadata_block_count: 1,
         has_selection: false,
         ..default_ctx(KeymapMode::Cua)
     };
@@ -202,6 +206,10 @@ fn command_palette_availability_tracks_every_contextual_precondition_boundary() 
         (PaletteCommandId::KeepOnlyPane, "Single pane open"),
         (PaletteCommandId::FocusNextPane, "Single pane open"),
         (PaletteCommandId::NextTab, "Single tab in pane"),
+        (
+            PaletteCommandId::InsertDocumentMetadata,
+            "Document already has a metadata block",
+        ),
     ];
     for (id, reason) in expected {
         assert_eq!(

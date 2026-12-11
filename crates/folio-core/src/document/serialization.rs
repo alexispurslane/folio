@@ -111,7 +111,21 @@ impl DocumentBuffer {
     /// across `BlockEvalPool::global()` on large documents.
     pub fn from_folio_json(json_str: &str) -> Result<Self, serde_json::Error> {
         let parsed: FolioDocumentFile = serde_json::from_str(json_str)?;
-        let records = if parsed.blocks.is_empty() {
+        let mut seen_meta = false;
+        let deduped: Vec<FolioBlockRecord> = parsed
+            .blocks
+            .into_iter()
+            .filter(|rec| {
+                if matches!(rec.data, BlockData::DocumentMetadata(_)) {
+                    if seen_meta {
+                        return false;
+                    }
+                    seen_meta = true;
+                }
+                true
+            })
+            .collect();
+        let records = if deduped.is_empty() {
             vec![FolioBlockRecord {
                 id: 1,
                 data: BlockData::Text {
@@ -121,7 +135,7 @@ impl DocumentBuffer {
                 comments: Vec::new(),
             }]
         } else {
-            parsed.blocks
+            deduped
         };
 
         let (mut assigned, next_id) = assign_unique_record_ids(records);
@@ -207,14 +221,24 @@ impl DocumentBuffer {
         }
 
         let snapshot = self.snapshot();
+        let frontmatter = format_leading_metadata_markdown(&snapshot);
         let parts = pool.map_parallel(ranges, move |(range, prior_ord)| {
-            format_markdown_snapshot_range(&snapshot, range, prior_ord)
+            format_markdown_snapshot_range(&snapshot, range, prior_ord, true)
         });
 
-        let sep_bytes = parts.len().saturating_sub(1) * 2;
-        let total_bytes: usize = parts.iter().map(String::len).sum::<usize>() + sep_bytes;
+        let non_empty_parts: Vec<String> = parts.into_iter().filter(|p| !p.is_empty()).collect();
+        let extra = frontmatter.as_ref().map_or(0, |f| f.len() + 2);
+        let sep_bytes = non_empty_parts.len().saturating_sub(1) * 2;
+        let total_bytes: usize =
+            extra + non_empty_parts.iter().map(String::len).sum::<usize>() + sep_bytes;
         let mut out = String::with_capacity(total_bytes);
-        for (i, part) in parts.into_iter().enumerate() {
+        if let Some(fm) = frontmatter {
+            out.push_str(&fm);
+            if !non_empty_parts.is_empty() {
+                out.push_str("\n\n");
+            }
+        }
+        for (i, part) in non_empty_parts.into_iter().enumerate() {
             if i > 0 {
                 out.push_str("\n\n");
             }
@@ -225,7 +249,17 @@ impl DocumentBuffer {
 
     /// Sequential Markdown exporter (used for small files and differential tests).
     pub fn to_markdown_sequential(&self) -> String {
-        format_markdown_snapshot_range(&self.snapshot(), 0..self.block_count(), 0)
+        let snapshot = self.snapshot();
+        let body = format_markdown_snapshot_range(&snapshot, 0..self.block_count(), 0, true);
+        if let Some(fm) = format_leading_metadata_markdown(&snapshot) {
+            if body.is_empty() {
+                fm
+            } else {
+                format!("{fm}\n\n{body}")
+            }
+        } else {
+            body
+        }
     }
 
     pub fn text(&self) -> String {
@@ -280,23 +314,46 @@ fn build_json_block_arcs(records: Vec<AssignedJsonRecord>, base_gen: u64) -> Vec
         .collect()
 }
 
+fn format_leading_metadata_markdown(snapshot: &DocumentSnapshot) -> Option<String> {
+    let meta_idx = snapshot.metadata_block_index()?;
+    let b = snapshot.block(meta_idx);
+    let mut out = String::new();
+    b.data.write_markdown(0, &mut out);
+    let ann = snapshot.block_annotations_or_empty(b.id);
+    if !ann.is_empty() {
+        out.push('\n');
+        write_block_annotations_markdown(ann, &mut out);
+        if out.ends_with('\n') {
+            out.pop();
+        }
+    }
+    Some(out)
+}
+
 fn format_markdown_snapshot_range(
     snapshot: &DocumentSnapshot,
     range: Range<usize>,
     initial_ordinal: usize,
+    skip_metadata: bool,
 ) -> String {
     let est_bytes = range.len().saturating_mul(160);
     let mut out = String::with_capacity(est_bytes);
     let mut numbered_ordinal = initial_ordinal;
-    for (idx, b) in snapshot.iter_blocks(range).enumerate() {
+    let mut emitted = 0usize;
+    for b in snapshot.iter_blocks(range) {
+        if skip_metadata && matches!(b.data, BlockData::DocumentMetadata(_)) {
+            numbered_ordinal = 0;
+            continue;
+        }
         if matches!(b.data, BlockData::NumberedItem { .. }) {
             numbered_ordinal += 1;
         } else {
             numbered_ordinal = 0;
         }
-        if idx > 0 {
+        if emitted > 0 {
             out.push_str("\n\n");
         }
+        emitted += 1;
         write_block_annotations_markdown(snapshot.block_annotations_or_empty(b.id), &mut out);
         b.data.write_markdown(numbered_ordinal, &mut out);
     }

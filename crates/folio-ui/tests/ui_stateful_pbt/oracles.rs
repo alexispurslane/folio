@@ -140,6 +140,9 @@ fn model_block_to_block_data(b: &ModelBlock) -> folio_core::BlockData {
         BlockType::Code => BlockData::code("", &b.text),
         BlockType::Latex => BlockData::latex(&b.text),
         BlockType::Divider => BlockData::Divider,
+        BlockType::DocumentMetadata => {
+            BlockData::document_metadata(b.metadata.clone().unwrap_or_default())
+        }
         BlockType::Image => BlockData::Image {
             alt: String::new(),
             path: String::new(),
@@ -444,6 +447,21 @@ fn assert_chrome_and_overlays_match(
         eff.alignment,
         model.settings.heading_alignment.alignment_mode(),
         "step {step_idx} ({action:?}): effective heading alignment must never be Justified"
+    );
+
+    // Singleton DocumentMetadata payload & Command Palette availability must match model exactly.
+    let actual_meta = app
+        .active_doc_metadata_snapshot()
+        .map(|(idx, _id, meta)| (idx, meta));
+    let expected_meta = model.active_doc().metadata_snapshot();
+    assert_eq!(
+        actual_meta, expected_meta,
+        "step {step_idx} ({action:?}): active DocumentMetadata diverged from model"
+    );
+    assert_eq!(
+        app.command_palette_context_snapshot().metadata_block_count,
+        usize::from(expected_meta.is_some()),
+        "step {step_idx} ({action:?}): PaletteContext.metadata_block_count diverged"
     );
 }
 

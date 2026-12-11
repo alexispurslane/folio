@@ -471,9 +471,9 @@ impl FolioApp {
     }
 
     /// Unified block-type selector section shared by both `Insert block` and `Turn into`.
-    pub(super) fn view_block_selector<'a, F>(
+    pub(super) fn view_block_selector<'a, 'b, F>(
         &'a self,
-        spec: BlockSelectorSpec<'a, F>,
+        spec: BlockSelectorSpec<'a, 'b, F>,
     ) -> Element<'a, Message>
     where
         F: Fn(BlockType) -> Message + Copy + 'a,
@@ -523,13 +523,14 @@ impl FolioApp {
         let p = self.theme.palette();
         let pane_id = picker.pane_id;
         let after_block = picker.after_block;
+        let candidates = self.insertable_block_types_for_pane(pane_id);
         let selector = self.view_block_selector(BlockSelectorSpec {
             header_label: "Insert block",
             placeholder: "Filter block types…",
             search_id: INSERT_PICKER_SEARCH_ID,
             query: &picker.query,
             selected: picker.selected,
-            candidates: BlockType::insertable_all(),
+            candidates: &candidates,
             uniform_type: None,
             on_pick: move |bt| Message::InsertBlockType(pane_id, after_block, bt),
         });
@@ -542,13 +543,13 @@ impl FolioApp {
     }
 }
 
-pub(super) struct BlockSelectorSpec<'a, F> {
+pub(super) struct BlockSelectorSpec<'a, 'b, F> {
     pub header_label: &'a str,
     pub placeholder: &'a str,
     pub search_id: &'static str,
     pub query: &'a str,
     pub selected: usize,
-    pub candidates: &'a [BlockType],
+    pub candidates: &'b [BlockType],
     pub uniform_type: Option<BlockType>,
     pub on_pick: F,
 }
@@ -626,8 +627,11 @@ impl FolioApp {
             )
         };
 
-        let actions_col = column![
-            kit::menu_action_row(
+        let is_sole_metadata =
+            selected_count == 1 && uniform_type == Some(BlockType::DocumentMetadata);
+        let mut actions_col = column![].spacing(2);
+        if !is_sole_metadata {
+            actions_col = actions_col.push(kit::menu_action_row(
                 kit::MenuActionRowSpec {
                     id: None,
                     leading: None,
@@ -638,8 +642,10 @@ impl FolioApp {
                     on_hover: Some(Message::HoverBlockMenuSubmenu(None)),
                 },
                 p,
-            ),
-            kit::menu_action_row(
+            ));
+        }
+        actions_col = actions_col
+            .push(kit::menu_action_row(
                 kit::MenuActionRowSpec {
                     id: None,
                     leading: None,
@@ -650,31 +656,31 @@ impl FolioApp {
                     on_hover: Some(Message::HoverBlockMenuSubmenu(None)),
                 },
                 p,
-            ),
-            kit::hairline_h(p.border),
-            flag_submenu_row(BlockFlagKind::Todo, BLOCK_MENU_FLAG_TODO_ID),
-            flag_submenu_row(BlockFlagKind::Critique, BLOCK_MENU_FLAG_CRITIQUE_ID),
-        ]
-        .spacing(2);
+            ))
+            .push(kit::hairline_h(p.border))
+            .push(flag_submenu_row(BlockFlagKind::Todo, BLOCK_MENU_FLAG_TODO_ID))
+            .push(flag_submenu_row(
+                BlockFlagKind::Critique,
+                BLOCK_MENU_FLAG_CRITIQUE_ID,
+            ));
 
         let pane_id = menu.pane_id;
         let block_idx = menu.block_idx;
-        let selector = mouse_area(self.view_block_selector(BlockSelectorSpec {
-            header_label: "Turn into",
-            placeholder: "Filter block types…",
-            search_id: BLOCK_MENU_SEARCH_ID,
-            query: &menu.query,
-            selected: menu.selected,
-            candidates: BlockType::convertible_all(),
-            uniform_type,
-            on_pick: move |bt| Message::BlockMenuConvert(pane_id, block_idx, bt),
-        }))
-        .on_enter(Message::HoverBlockMenuSubmenu(None));
-
-        col = col
-            .push(actions_col)
-            .push(kit::hairline_h(p.border))
-            .push(selector);
+        col = col.push(actions_col);
+        if !is_sole_metadata {
+            let selector = mouse_area(self.view_block_selector(BlockSelectorSpec {
+                header_label: "Turn into",
+                placeholder: "Filter block types…",
+                search_id: BLOCK_MENU_SEARCH_ID,
+                query: &menu.query,
+                selected: menu.selected,
+                candidates: BlockType::convertible_all(),
+                uniform_type,
+                on_pick: move |bt| Message::BlockMenuConvert(pane_id, block_idx, bt),
+            }))
+            .on_enter(Message::HoverBlockMenuSubmenu(None));
+            col = col.push(kit::hairline_h(p.border)).push(selector);
+        }
 
         if selected_count == 1 && menu.query.trim().is_empty() {
             col = col.push(kit::hairline_h(p.border)).push(

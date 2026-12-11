@@ -299,6 +299,14 @@ pub enum UiAction {
     RemoveBlockComment {
         block_slot: usize,
     },
+    InsertDocumentMetadata {
+        after_slot: usize,
+    },
+    EditDocumentMetadataField {
+        field_idx: usize,
+        value_idx: usize,
+    },
+    RefreshDocumentMetadataInferred,
     ContextUndo,
     ContextRedo,
 
@@ -818,6 +826,14 @@ fn arb_core_edit_action() -> impl Strategy<Value = UiAction> {
             },
         ),
         2 => (0usize..8).prop_map(|block_slot| UiAction::RemoveBlockComment { block_slot }),
+        2 => (0usize..8).prop_map(|after_slot| UiAction::InsertDocumentMetadata { after_slot }),
+        2 => (0usize..10, 0usize..4).prop_map(|(field_idx, value_idx)| {
+            UiAction::EditDocumentMetadataField {
+                field_idx,
+                value_idx,
+            }
+        }),
+        1 => Just(UiAction::RefreshDocumentMetadataInferred),
         2 => Just(UiAction::ContextUndo),
         2 => Just(UiAction::ContextRedo),
     ]

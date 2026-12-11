@@ -53,20 +53,27 @@ impl FolioApp {
             .workspace
             .focused_leaf()
             .map_or((0, 0), |(_, tabs, active)| (active, tabs.len()));
-        let (active_block, has_selection, undo_depth, redo_depth, kill_ring_len) = self
+        let (active_block, has_selection, undo_depth, redo_depth, kill_ring_len, meta_count) = self
             .active_tab_model()
             .and_then(|arc| {
                 let tab = arc.lock().ok()?;
-                let (undo_d, redo_d) = tab.doc.read(|doc| (doc.undo_depth(), doc.redo_depth()));
+                let (undo_d, redo_d, meta_c) = tab.doc.read(|doc| {
+                    (
+                        doc.undo_depth(),
+                        doc.redo_depth(),
+                        usize::from(doc.has_metadata_block()),
+                    )
+                });
                 Some((
                     tab.session.cursor.block,
                     tab.session.selection().is_some(),
                     undo_d,
                     redo_d,
                     tab.session.kill_ring.len(),
+                    meta_c,
                 ))
             })
-            .unwrap_or((0, false, 0, 0, 0));
+            .unwrap_or((0, false, 0, 0, 0, 0));
 
         PaletteContext {
             focused_pane,
@@ -79,6 +86,7 @@ impl FolioApp {
             redo_depth,
             kill_ring_len,
             recent_files_len: self.recent_files.len(),
+            metadata_block_count: meta_count,
             has_selection,
             show_status_bar: self.show_status_bar,
             spellcheck_enabled: self.spellcheck_enabled,

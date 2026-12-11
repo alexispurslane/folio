@@ -56,6 +56,7 @@ pub enum DocumentMapBlockKind {
     Image { aspect_x100: u16 },
     Video { aspect_x100: u16 },
     Divider,
+    DocumentMetadata,
     BibliographyEntry,
 }
 
@@ -150,6 +151,11 @@ pub enum DocumentMapItemVisual {
     Divider {
         x: f32,
         width: f32,
+    },
+    DocumentMetadata {
+        x: f32,
+        width: f32,
+        height: f32,
     },
     BibliographyEntry,
 }
@@ -333,6 +339,7 @@ pub(super) fn classify_block_kind(
             }
         }
         BlockData::Divider => DocumentMapBlockKind::Divider,
+        BlockData::DocumentMetadata(_) => DocumentMapBlockKind::DocumentMetadata,
         BlockData::BibliographyEntry { .. } => DocumentMapBlockKind::BibliographyEntry,
     }
 }
@@ -793,6 +800,18 @@ fn layout_non_prose_map_item(
             let w = (avail_w * 0.45).max(32.0);
             let x = block_x + (avail_w - w) * 0.5;
             Some((y_top + 9.0, DocumentMapItemVisual::Divider { x, width: w }))
+        }
+        DocumentMapBlockKind::DocumentMetadata => {
+            let w = (avail_w * 0.86).clamp(56.0, 168.0);
+            let h = 24.0;
+            Some((
+                y_top + h,
+                DocumentMapItemVisual::DocumentMetadata {
+                    x: block_x,
+                    width: w,
+                    height: h,
+                },
+            ))
         }
         _ => None,
     }

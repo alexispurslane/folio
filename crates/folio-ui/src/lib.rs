@@ -68,7 +68,8 @@ pub use render_list::{
     FocusDimmingMode, FrameRenderResources, GpuQuad, LocalCitationRect, LocalLinkRect,
     PANE_HEADER_SLOT_HEIGHT_PX, PaneSurface, PreparedDocumentFrame, SearchHighlightOverlay,
     SearchHighlightSpan, SpellFrameParams, UiBlockCache, VisibleBlockRect, VisibleCitationRect,
-    VisibleImageRect, VisibleLinkRect, VisibleVideoRect, build_document_frame, citation_popup_rect,
+    VisibleImageRect, VisibleLinkRect, VisibleMetadataRect, VisibleVideoRect, build_document_frame,
+    citation_popup_rect,
     compute_image_display_rect, resolve_gripper_target,
 };
 pub use search_worker::{

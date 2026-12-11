@@ -69,6 +69,7 @@ pub fn build_match_minimap_from_doc(
         let words = if matches!(
             block.data,
             BlockData::Divider
+                | BlockData::DocumentMetadata(_)
                 | BlockData::Image { .. }
                 | BlockData::Video { .. }
                 | BlockData::BibliographyEntry { .. }

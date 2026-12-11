@@ -4,6 +4,7 @@ use super::flags::{
     AnnotatedBlock, consume_leading_annotations, is_folio_annotation_line,
     is_multiline_folio_comment_open,
 };
+use super::metadata::split_leading_frontmatter;
 use super::video_md::parse_video_markdown;
 use std::thread;
 
@@ -104,11 +105,12 @@ pub fn parse_markdown_to_blocks_sequential(md: &str) -> Vec<BlockData> {
 /// `<!-- folio:flags ... -->` and `<!-- folio:comment ... -->` annotations), fanning out
 /// across `available_parallelism()` threads on large documents.
 pub fn parse_markdown_to_annotated_blocks(md: &str) -> Vec<AnnotatedBlock> {
-    let worker_count = parallel_worker_count(md.len());
+    let (leading_meta, body_md) = split_leading_frontmatter(md);
+    let worker_count = parallel_worker_count(body_md.len());
     if worker_count <= 1 {
         return parse_markdown_to_annotated_blocks_sequential(md);
     }
-    let chunks = split_markdown_safe_chunks(md, worker_count);
+    let chunks = split_markdown_safe_chunks(body_md, worker_count);
     if chunks.len() <= 1 {
         return parse_markdown_to_annotated_blocks_sequential(md);
     }
@@ -124,13 +126,16 @@ pub fn parse_markdown_to_annotated_blocks(md: &str) -> Vec<AnnotatedBlock> {
             .collect()
     });
 
-    let total: usize = per_chunk.iter().map(Vec::len).sum();
+    let total: usize = per_chunk.iter().map(Vec::len).sum::<usize>() + usize::from(leading_meta.is_some());
     if total == 0 {
         return vec![AnnotatedBlock::plain(BlockData::Text {
             text: BlockText::new(),
         })];
     }
     let mut out = Vec::with_capacity(total);
+    if let Some(meta_block) = leading_meta {
+        out.push(meta_block);
+    }
     for chunk in per_chunk {
         out.extend(chunk);
     }
@@ -139,7 +144,12 @@ pub fn parse_markdown_to_annotated_blocks(md: &str) -> Vec<AnnotatedBlock> {
 
 /// Parses a full Markdown document sequentially into [`AnnotatedBlock`]s.
 pub fn parse_markdown_to_annotated_blocks_sequential(md: &str) -> Vec<AnnotatedBlock> {
-    let mut out = parse_markdown_slice_annotated(md);
+    let (leading_meta, body_md) = split_leading_frontmatter(md);
+    let mut out = Vec::new();
+    if let Some(meta_block) = leading_meta {
+        out.push(meta_block);
+    }
+    out.extend(parse_markdown_slice_annotated(body_md));
     if out.is_empty() {
         out.push(AnnotatedBlock::plain(BlockData::Text {
             text: BlockText::new(),

@@ -448,6 +448,7 @@ pub fn export_html(
         };
         match data {
             BlockData::BibliographyEntry { .. } => continue,
+            BlockData::DocumentMetadata(meta) => append_metadata_html(meta, &mut body),
             BlockData::Divider => body.push_str("<hr />\n"),
             BlockData::Code { language, code } => {
                 body.push_str(&format!(
@@ -565,6 +566,37 @@ fn escape_bibtex(s: &str) -> String {
 
 fn escape_yaml(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn append_metadata_html(meta: &folio_core::DocumentMetadata, body: &mut String) {
+    if meta.is_empty() {
+        return;
+    }
+    body.push_str("<header class=\"doc-metadata\">\n");
+    if !meta.title.trim().is_empty() {
+        body.push_str(&format!("<h1>{}</h1>\n", escape_html(&meta.title)));
+    }
+    if !meta.subtitle.trim().is_empty() {
+        body.push_str(&format!(
+            "<p class=\"subtitle\">{}</p>\n",
+            escape_html(&meta.subtitle)
+        ));
+    }
+    let byline: Vec<String> = [&meta.author, &meta.affiliation, &meta.date]
+        .into_iter()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| escape_html(s.trim()))
+        .collect();
+    if !byline.is_empty() {
+        body.push_str(&format!("<p class=\"byline\">{}</p>\n", byline.join(" · ")));
+    }
+    if !meta.abstract_text.trim().is_empty() {
+        body.push_str(&format!(
+            "<section class=\"abstract\"><p>{}</p></section>\n",
+            escape_html(&meta.abstract_text)
+        ));
+    }
+    body.push_str("</header>\n");
 }
 
 fn escape_html(s: &str) -> String {

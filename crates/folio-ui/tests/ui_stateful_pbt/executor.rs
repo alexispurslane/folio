@@ -7,15 +7,15 @@ use crate::executor_interactive::{
     execute_spell_action,
 };
 use crate::executor_palette::execute_palette_action;
-use crate::fixtures::{FixturePaths, TEXT_SNIPPETS, boot_headless_app};
+use crate::fixtures::{FixturePaths, PBT_TODAY_YMD, TEXT_SNIPPETS, boot_headless_app};
 use crate::model::ReferenceUiModel;
 use crate::oracles::expected_reconciled_blocks_and_authors;
 use crate::search_model::{PREVIEW_OVERRIDES, SEARCH_PRESETS};
-use folio_core::{BlockFlags, BlockType, DocPos, EditorCommand};
+use folio_core::{BlockFlags, BlockType, DocPos, DocumentMetadataField, EditorCommand};
 use folio_ui::app::{
     BlockFlagAction, FileMenuSubmenu, FocusDimmingChoice, FolioApp, FontChoice,
-    HeadingAlignmentChoice, LeftDrawer, Message, PlacementChoice, RasterChoice, SearchPanelMode,
-    ShortcutDispatch, StyleChoice, ThemeChoice, map_global_shortcut,
+    HeadingAlignmentChoice, LeftDrawer, Message, MetadataAction, PlacementChoice, RasterChoice,
+    SearchPanelMode, ShortcutDispatch, StyleChoice, ThemeChoice, map_global_shortcut,
 };
 use folio_ui::settings::{AppSettings, AuthorField, DocumentCitationSettings};
 use folio_ui::{DocumentSignal, PaneId};
@@ -139,6 +139,9 @@ pub fn execute_step(
         | UiAction::AppendBlockComment { .. }
         | UiAction::EditBlockCommentTurn { .. }
         | UiAction::RemoveBlockComment { .. }
+        | UiAction::InsertDocumentMetadata { .. }
+        | UiAction::EditDocumentMetadataField { .. }
+        | UiAction::RefreshDocumentMetadataInferred
         | UiAction::ContextUndo
         | UiAction::ContextRedo => {
             harness.coverage.edit.fetch_add(1, Ordering::Relaxed);
@@ -905,6 +908,83 @@ fn execute_block_flag_action(
             let _ = app.update(Message::BlockFlag(BlockFlagAction::DeleteChainTurn(0)));
             let _ = app.update(Message::BlockFlag(BlockFlagAction::CloseCommentEditor));
             let _ = model.active_doc_mut().remove_block_comment(b_idx, 0);
+        }
+        UiAction::InsertDocumentMetadata { after_slot } => {
+            let pane_id = app.workspace.focused_pane;
+            let b_count = model.active_doc().blocks.len().max(1);
+            let after_idx = after_slot % b_count;
+            let seeded = model
+                .active_doc()
+                .infer_metadata(&model.settings.author, PBT_TODAY_YMD);
+            let _ = app.update(Message::InsertBlockType(
+                pane_id,
+                after_idx,
+                BlockType::DocumentMetadata,
+            ));
+            if model
+                .active_doc_mut()
+                .insert_metadata_block(after_idx, seeded)
+                .is_some()
+            {
+                model.record_block_type_usage(BlockType::DocumentMetadata);
+                model.sync_search_after_context_change(model.search.focused_idx);
+            }
+        }
+        UiAction::EditDocumentMetadataField {
+            field_idx,
+            value_idx,
+        } => {
+            let Some((meta_idx, block_id, mut next)) = app.active_doc_metadata_snapshot() else {
+                return;
+            };
+            let pane_id = app.workspace.focused_pane;
+            let fields = [
+                DocumentMetadataField::Title,
+                DocumentMetadataField::Subtitle,
+                DocumentMetadataField::Author,
+                DocumentMetadataField::Affiliation,
+                DocumentMetadataField::Email,
+                DocumentMetadataField::Orcid,
+                DocumentMetadataField::Website,
+                DocumentMetadataField::Date,
+                DocumentMetadataField::Keywords,
+                DocumentMetadataField::Abstract,
+            ];
+            let field = fields[field_idx % fields.len()];
+            let val = match value_idx % 4 {
+                0 => "",
+                1 => "Typography: \"Living\" Craft",
+                2 => "rust, knuth-plass",
+                _ => "Line one\nLine two",
+            };
+            let _ = app.update(Message::Metadata(MetadataAction::FieldChanged {
+                pane_id,
+                block_id,
+                block_idx: meta_idx,
+                field,
+                value: val.to_owned(),
+            }));
+            next.set_field(field, val.to_owned());
+            let _ = model.active_doc_mut().update_metadata_block(next);
+        }
+        UiAction::RefreshDocumentMetadataInferred => {
+            let Some((meta_idx, block_id, _)) = app.active_doc_metadata_snapshot() else {
+                return;
+            };
+            let pane_id = app.workspace.focused_pane;
+            let _ = app.update(Message::Metadata(MetadataAction::RefreshInferred {
+                pane_id,
+                block_id,
+                block_idx: meta_idx,
+            }));
+            let inferred = model
+                .active_doc()
+                .infer_metadata(&model.settings.author, PBT_TODAY_YMD);
+            if let Some((_, mut cur)) = model.active_doc().metadata_snapshot()
+                && cur.fill_blank_from(&inferred)
+            {
+                let _ = model.active_doc_mut().update_metadata_block(cur);
+            }
         }
         _ => {}
     }

@@ -155,6 +155,7 @@ impl ModelSearchState {
         !matches!(
             kind,
             BlockType::Divider
+                | BlockType::DocumentMetadata
                 | BlockType::Image
                 | BlockType::Video
                 | BlockType::BibliographyEntry

@@ -147,6 +147,23 @@ impl FolioApp {
             }
         }
 
+        let metadata_layer: Element<'_, Message> = if let (Some(entry), Some(tab_arc)) =
+            (active_entry, active_tab_arc)
+            && let Some((meta_rect, _)) = self.visible_metadata_for_tab(tab_arc)
+        {
+            let meta_widget = self.view_metadata_form_overlay(pane_id, entry.doc_id, &meta_rect);
+            UnclampedPin::new(
+                meta_widget,
+                meta_rect.x,
+                meta_rect.y,
+                meta_rect.width,
+                meta_rect.height,
+            )
+            .into()
+        } else {
+            empty_stack_slot()
+        };
+
         // Isolate dynamic media and hover chrome in their own sub-stacks before fixed-slot
         // popups so media loads, hover changes, or Shift toggles never shift positional
         // Iced `Tree` indices and wipe focused popup inputs.
@@ -167,6 +184,7 @@ impl FolioApp {
         let popups_stack = self.view_pane_popups(pane_id, active_entry, active_tab_arc);
         let layers = stack![
             media_stack.width(Length::Fill).height(Length::Fill),
+            metadata_layer,
             hover_stack.width(Length::Fill).height(Length::Fill),
             margin_comments_layer,
             popups_stack,

@@ -120,6 +120,7 @@ pub const FIXTURES: &[FixtureSpec] = &[
 /// `SYNC_SEARCH_BLOCK_THRESHOLD` (512) and `VIRTUAL_WINDOW_BLOCK_THRESHOLD` (1,500).
 pub const LARGE_FIXTURE_BLOCKS: usize = 1_600;
 pub const SAVE_SLOT_COUNT: usize = 4;
+pub const PBT_TODAY_YMD: &str = "2026-12-11";
 
 /// Exact block sequence of Folio's built-in `Welcome.folio` draft for cold-boot without CLI files.
 pub const WELCOME_BLOCKS: &[(BlockType, &str)] = &[
@@ -500,5 +501,6 @@ pub fn boot_headless_app(
         load_sync_creds: false,
     });
     app.set_external_opener(Arc::new(|_| {}));
+    app.set_today_ymd_for_tests(Some(PBT_TODAY_YMD.to_owned()));
     app
 }

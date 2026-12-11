@@ -150,6 +150,7 @@ pub const fn block_type_stable_key(bt: BlockType) -> &'static str {
         BlockType::Video => "video",
         BlockType::Table => "table",
         BlockType::Divider => "divider",
+        BlockType::DocumentMetadata => "document_metadata",
         BlockType::BibliographyEntry => "bibliography_entry",
     }
 }
@@ -178,6 +179,9 @@ pub const fn block_type_keywords(bt: BlockType) -> &'static str {
         BlockType::Video => "video movie clip mp4 webm player media film",
         BlockType::Table => "grid columns rows spreadsheet matrix markdown",
         BlockType::Divider => "horizontal rule hr separator line break ---",
+        BlockType::DocumentMetadata => {
+            "frontmatter yaml metadata title subtitle author affiliation email orcid website date abstract keywords header"
+        }
         BlockType::BibliographyEntry => "reference works cited bibliography",
     }
 }

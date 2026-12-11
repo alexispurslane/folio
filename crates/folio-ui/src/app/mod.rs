@@ -9,6 +9,7 @@ mod document_ops;
 mod inspector_view;
 mod link_ops;
 mod margin_comments;
+mod metadata_ops;
 mod overlays;
 mod palette_view;
 mod search_ops;
@@ -34,6 +35,13 @@ pub use margin_comments::{
     MARGIN_COMMENT_INPUT_ID, MARGIN_GUTTER_MIN_WIDE_PX, MarginCommentPlacement, MarginViewportSlice,
     VisibleCommentAnchor, collect_visible_comment_anchors, compute_margin_comment_placement,
     elevated_comment_card_style, margin_comment_key_binding, resting_comment_card_style,
+};
+pub use metadata_ops::{
+    METADATA_CARD_ID, METADATA_FIELD_ABSTRACT_ID, METADATA_FIELD_AFFILIATION_ID,
+    METADATA_FIELD_AUTHOR_ID, METADATA_FIELD_DATE_ID, METADATA_FIELD_EMAIL_ID,
+    METADATA_FIELD_KEYWORDS_ID, METADATA_FIELD_ORCID_ID, METADATA_FIELD_SUBTITLE_ID,
+    METADATA_FIELD_TITLE_ID, METADATA_FIELD_WEBSITE_ID, METADATA_REFRESH_BUTTON_ID, MetadataAction,
+    infer_document_metadata, local_today_ymd,
 };
 pub use search_ops::{SearchPanelMode, SearchPanelState};
 pub use selection_toolbar::{
@@ -709,6 +717,7 @@ pub enum Message {
 
     // Per-block flags and right-margin flag-tagged comments
     BlockFlag(BlockFlagAction),
+    Metadata(MetadataAction),
 
     // Headless GPU screenshot verification (`FOLIO_SCREENSHOT_OUT`)
     DiagnosticCaptureStage(u8),
@@ -796,6 +805,8 @@ pub struct FolioApp {
     pub(super) comment_editor: Option<margin_comments::CommentEditorState>,
     pub(super) video_cache: HashMap<String, crate::video_player::LoadedVideo>,
     pub(super) video_players: HashMap<(PaneId, usize), crate::video_player::VideoPlaybackSession>,
+    metadata_abstracts: HashMap<DocId, metadata_ops::MetadataAbstractCache>,
+    pub(super) today_ymd_override: Option<String>,
 
     pub(super) bookmarks_query: String,
     pub(super) bookmarks_page: usize,
@@ -1182,6 +1193,8 @@ impl FolioApp {
             comment_editor: None,
             video_cache: HashMap::new(),
             video_players: HashMap::new(),
+            metadata_abstracts: HashMap::new(),
+            today_ymd_override: None,
             bookmarks_query: String::new(),
             bookmarks_page: 0,
             bookmarks_page_hits: Vec::new(),
@@ -1215,6 +1228,7 @@ impl FolioApp {
             boot_tasks.push(self.refresh_bookmarks_drawer_cache());
         }
         self.refresh_active_doc_map();
+        self.sync_metadata_abstract_editors();
         if self.cloud_sync.creds.is_some() {
             boot_tasks.push(self.spawn_cloud_sync());
         }

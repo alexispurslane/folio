@@ -763,6 +763,25 @@ impl FolioApp {
         self.palette_context()
     }
 
+    /// Overrides the local calendar date (`YYYY-MM-DD`) used when inferring new Document Metadata.
+    pub fn set_today_ymd_for_tests(&mut self, ymd: Option<String>) {
+        self.today_ymd_override = ymd;
+    }
+
+    /// Returns the active document's singleton `DocumentMetadata` payload if present.
+    pub fn active_doc_metadata_snapshot(&self) -> Option<(usize, u64, folio_core::DocumentMetadata)> {
+        let doc_id = self.active_doc_id()?;
+        let open = self.documents.get(&doc_id)?;
+        open.doc.read(|doc| {
+            let idx = doc.metadata_block_index()?;
+            let blk = doc.block(idx);
+            match &blk.data {
+                BlockData::DocumentMetadata(meta) => Some((idx, blk.id, (**meta).clone())),
+                _ => None,
+            }
+        })
+    }
+
     /// Returns a clone of the live persisted Command Palette frecency table.
     pub fn command_palette_usage_snapshot(
         &self,

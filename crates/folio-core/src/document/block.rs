@@ -1,5 +1,6 @@
 use super::block_text::BlockText;
 use super::markdown_blocks::{is_gfm_separator_row, split_pipe_row};
+use super::metadata::{DOCUMENT_METADATA_HEIGHT_PX, DocumentMetadata, write_yaml_frontmatter};
 use super::text_utils::{count_words_str, estimate_block_height_px};
 use ropey::Rope;
 use serde::{Deserialize, Serialize};
@@ -22,7 +23,11 @@ macro_rules! match_primary_block_text {
             | Self::BibliographyEntry { text, .. } => Some(text),
             Self::Code { code, .. } => Some(code),
             Self::Latex { tex } => Some(tex),
-            Self::Image { .. } | Self::Video { .. } | Self::Table { .. } | Self::Divider => None,
+            Self::Image { .. }
+            | Self::Video { .. }
+            | Self::Table { .. }
+            | Self::Divider
+            | Self::DocumentMetadata(_) => None,
         }
     };
 }
@@ -119,6 +124,7 @@ pub enum BlockType {
     Video,
     Table,
     Divider,
+    DocumentMetadata,
     BibliographyEntry,
 }
 
@@ -154,6 +160,7 @@ impl BlockType {
             Self::Image,
             Self::Video,
             Self::Divider,
+            Self::DocumentMetadata,
             Self::CalloutNote,
             Self::CalloutTip,
             Self::CalloutImportant,
@@ -210,6 +217,7 @@ impl BlockType {
             Self::Video => "Video",
             Self::Table => "Table",
             Self::Divider => "Divider",
+            Self::DocumentMetadata => "Metadata",
             Self::BibliographyEntry => "Bibliography Entry",
         }
     }
@@ -237,6 +245,7 @@ impl BlockType {
             Self::Video => "VID",
             Self::Table => "TBL",
             Self::Divider => "—",
+            Self::DocumentMetadata => "META",
             Self::BibliographyEntry => "BIB",
         }
     }
@@ -323,6 +332,7 @@ impl BlockType {
                 raw_edit: None,
             },
             Self::Divider => BlockData::Divider,
+            Self::DocumentMetadata => BlockData::DocumentMetadata(Box::default()),
             Self::BibliographyEntry => BlockData::BibliographyEntry {
                 cite_key: String::new(),
                 text: BlockText::new(),
@@ -390,6 +400,7 @@ pub enum BlockData {
         raw_edit: Option<BlockText>,
     },
     Divider,
+    DocumentMetadata(Box<DocumentMetadata>),
     BibliographyEntry {
         #[serde(default)]
         cite_key: String,
@@ -450,6 +461,10 @@ impl BlockData {
         }
     }
 
+    pub fn document_metadata(meta: DocumentMetadata) -> Self {
+        Self::DocumentMetadata(Box::new(meta))
+    }
+
     pub fn bibliography_entry(cite_key: impl Into<String>, text: impl AsRef<str>) -> Self {
         Self::BibliographyEntry {
             cite_key: cite_key.into(),
@@ -478,6 +493,7 @@ impl BlockData {
             Self::Video { .. } => BlockType::Video,
             Self::Table { .. } => BlockType::Table,
             Self::Divider => BlockType::Divider,
+            Self::DocumentMetadata(_) => BlockType::DocumentMetadata,
             Self::BibliographyEntry { .. } => BlockType::BibliographyEntry,
         }
     }
@@ -512,7 +528,7 @@ impl BlockData {
     /// Returns whether this block counts as a non-empty content block for status-bar stats.
     pub fn is_non_empty(&self) -> bool {
         match self {
-            Self::Divider => true,
+            Self::Divider | Self::DocumentMetadata(_) => true,
             Self::Table { headers, rows, .. } => !headers.is_empty() || !rows.is_empty(),
             Self::Image { path, alt, .. } => !path.is_empty() || !alt.is_empty(),
             Self::Video { path, caption, .. } => !path.is_empty() || !caption.is_empty(),
@@ -789,7 +805,7 @@ impl BlockData {
 
     pub fn count_words(&self) -> usize {
         match self {
-            Self::Divider => 0,
+            Self::Divider | Self::DocumentMetadata(_) => 0,
             Self::Table { headers, rows, .. } => {
                 let h: usize = headers.iter().map(|c| count_words_str(c)).sum();
                 let r: usize = rows
@@ -888,6 +904,7 @@ impl BlockData {
             }
             Self::Table { headers, rows, .. } => write_table_markdown(headers, rows, out),
             Self::Divider => out.push_str("---"),
+            Self::DocumentMetadata(meta) => write_yaml_frontmatter(meta, out),
         }
     }
 
@@ -900,6 +917,7 @@ impl BlockData {
     pub fn estimate_height_px(&self) -> f32 {
         match self {
             Self::Divider => 28.0,
+            Self::DocumentMetadata(_) => DOCUMENT_METADATA_HEIGHT_PX,
             Self::Latex { tex } => {
                 let lines = tex.len_lines().max(1) as f32;
                 (lines * 28.0 + 36.0).max(56.0)
@@ -1077,6 +1095,10 @@ pub(super) fn make_block_with_text(
             }
         }
         BlockType::Divider => BlockData::Divider,
+        BlockType::DocumentMetadata => match existing {
+            BlockData::DocumentMetadata(meta) => BlockData::DocumentMetadata(meta.clone()),
+            _ => BlockData::DocumentMetadata(Box::default()),
+        },
         BlockType::BibliographyEntry => BlockData::BibliographyEntry {
             cite_key: match existing {
                 BlockData::BibliographyEntry { cite_key, .. } => cite_key.clone(),

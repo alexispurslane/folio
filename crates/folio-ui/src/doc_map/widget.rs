@@ -799,6 +799,34 @@ fn draw_item<Renderer>(
                 0.5,
             );
         }
+        DocumentMapItemVisual::DocumentMetadata { x, width, height } => {
+            let rect = Rectangle::new(
+                Point::new(bounds.x + x, bounds.y + item.y_top),
+                Size::new(width, height),
+            );
+            let bg = dp.palette.chrome_bg;
+            fill_bordered_quad(
+                renderer,
+                rect,
+                Color::from_rgba(bg[0], bg[1], bg[2], bg[3]),
+                dp.border,
+                3.0,
+            );
+            for row_idx in 0..3 {
+                let ry = rect.y + 5.0 + (row_idx as f32) * 5.5;
+                let rw = if row_idx == 0 {
+                    (rect.width - 12.0).max(10.0)
+                } else {
+                    ((rect.width - 16.0) * 0.46).max(8.0)
+                };
+                fill_simple_quad(
+                    renderer,
+                    Rectangle::new(Point::new(rect.x + 6.0, ry), Size::new(rw, 2.5)),
+                    dp.pill_normal,
+                    1.0,
+                );
+            }
+        }
     }
     if !item.flags.is_empty() {
         let col = dp.palette.primary_flag_accent(item.flags);

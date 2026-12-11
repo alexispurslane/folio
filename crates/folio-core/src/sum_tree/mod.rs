@@ -17,7 +17,15 @@
 //!    and every `child_summaries[i]` equals `children[i].summary()`.
 //! 4. Every block height is finite and non-negative.
 
+mod queries;
+
 use crate::document::{Block, BlockData, HeightState};
+use queries::{
+    collect_bib_indices_node, collect_heading_locs_node, collect_node_ptrs,
+    count_matching_node_ptrs, find_first_metadata_index, find_next_heading_le,
+    find_prev_heading_before, select_child_by_block, select_child_by_y, select_leaf_by_y,
+    verify_node,
+};
 use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
@@ -35,8 +43,8 @@ pub struct MeasuredHeightEntry {
     pub height_px: f32,
 }
 
-const MIN_ITEMS: usize = 8;
-const MAX_ITEMS: usize = 32;
+pub(super) const MIN_ITEMS: usize = 8;
+pub(super) const MAX_ITEMS: usize = 32;
 
 /// Monoid summary cached on every internal and leaf node of `BlockSumTree`.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -47,6 +55,7 @@ pub struct BlockSummary {
     pub non_empty_blocks: usize,
     pub unmeasured_count: usize,
     pub bibliography_entry_count: usize,
+    pub metadata_block_count: usize,
     pub heading_count: usize,
     /// Shallowest heading level (`1..=6`) inside this subtree, or `0` when `heading_count == 0`.
     pub min_heading_level: u8,
@@ -70,6 +79,10 @@ impl BlockSummary {
                 block.data,
                 BlockData::BibliographyEntry { .. }
             )),
+            metadata_block_count: usize::from(matches!(
+                block.data,
+                BlockData::DocumentMetadata(_)
+            )),
             heading_count,
             min_heading_level,
         }
@@ -82,6 +95,7 @@ impl BlockSummary {
         self.non_empty_blocks += other.non_empty_blocks;
         self.unmeasured_count += other.unmeasured_count;
         self.bibliography_entry_count += other.bibliography_entry_count;
+        self.metadata_block_count += other.metadata_block_count;
         self.heading_count += other.heading_count;
         if other.min_heading_level != 0 {
             self.min_heading_level = if self.min_heading_level == 0 {
@@ -92,7 +106,7 @@ impl BlockSummary {
         }
     }
 
-    fn sum_blocks(blocks: &[Arc<Block>]) -> Self {
+    pub(super) fn sum_blocks(blocks: &[Arc<Block>]) -> Self {
         let mut acc = Self::default();
         for b in blocks {
             acc.add_assign(Self::from_block(b));
@@ -110,7 +124,7 @@ impl BlockSummary {
 }
 
 #[derive(Debug, Clone)]
-enum Node {
+pub(super) enum Node {
     Leaf {
         summary: BlockSummary,
         items: Vec<Arc<Block>>,
@@ -131,7 +145,7 @@ impl Node {
         }
     }
 
-    fn summary(&self) -> BlockSummary {
+    pub(super) fn summary(&self) -> BlockSummary {
         match self {
             Self::Leaf { summary, .. } | Self::Internal { summary, .. } => *summary,
         }
@@ -613,6 +627,21 @@ impl BlockSumTree {
         let mut out = Vec::with_capacity(total);
         collect_bib_indices_node(root, 0, &mut out);
         out
+    }
+
+    /// O(1) count of `DocumentMetadata` blocks across the document (invariant: `0` or `1`).
+    pub fn metadata_block_count(&self) -> usize {
+        self.summary().metadata_block_count
+    }
+
+    /// Finds the block index of the singleton `DocumentMetadata` block in O(log B) time
+    /// by pruning subtrees whose `metadata_block_count == 0`.
+    pub fn metadata_block_index(&self) -> Option<usize> {
+        let root = self.root.as_deref()?;
+        if root.summary().metadata_block_count == 0 {
+            return None;
+        }
+        find_first_metadata_index(root, 0)
     }
 
     /// O(1) total heading count across the entire document.
@@ -1201,275 +1230,3 @@ fn apply_heights_batch_node(
     }
 }
 
-fn collect_node_ptrs(node: &Arc<Node>, out: &mut HashSet<usize>) {
-    out.insert(Arc::as_ptr(node) as usize);
-    if let Node::Internal { children, .. } = node.as_ref() {
-        for child in children {
-            collect_node_ptrs(child, out);
-        }
-    }
-}
-
-fn count_matching_node_ptrs(node: &Arc<Node>, ptrs: &HashSet<usize>) -> usize {
-    let mut count = usize::from(ptrs.contains(&(Arc::as_ptr(node) as usize)));
-    if let Node::Internal { children, .. } = node.as_ref() {
-        for child in children {
-            count += count_matching_node_ptrs(child, ptrs);
-        }
-    }
-    count
-}
-
-fn collect_bib_indices_node(node: &Node, base_idx: usize, out: &mut Vec<usize>) {
-    match node {
-        Node::Leaf { items, .. } => {
-            for (offset, b) in items.iter().enumerate() {
-                if matches!(b.data, BlockData::BibliographyEntry { .. }) {
-                    out.push(base_idx + offset);
-                }
-            }
-        }
-        Node::Internal {
-            child_summaries,
-            children,
-            ..
-        } => {
-            let mut cur_base = base_idx;
-            for (cs, child) in child_summaries.iter().zip(children.iter()) {
-                if cs.bibliography_entry_count > 0 {
-                    collect_bib_indices_node(child, cur_base, out);
-                }
-                cur_base += cs.block_count;
-            }
-        }
-    }
-}
-
-fn select_child_by_block(child_summaries: &[BlockSummary], rem: &mut usize) -> (usize, f64) {
-    let mut skipped_y = 0.0_f64;
-    for (i, cs) in child_summaries.iter().enumerate() {
-        if *rem < cs.block_count {
-            return (i, skipped_y);
-        }
-        *rem -= cs.block_count;
-        skipped_y += cs.total_height_px;
-    }
-    (child_summaries.len() - 1, skipped_y)
-}
-
-fn select_leaf_by_y(
-    items: &[Arc<Block>],
-    mut rem_y: f64,
-    base_idx: usize,
-    total_len: usize,
-) -> usize {
-    for (i, b) in items.iter().enumerate() {
-        let h = f64::from(b.height());
-        if rem_y < h || i + 1 == items.len() {
-            return (base_idx + i).min(total_len - 1);
-        }
-        rem_y -= h;
-    }
-    total_len - 1
-}
-
-fn select_child_by_y(child_summaries: &[BlockSummary], rem_y: &mut f64, idx: &mut usize) -> usize {
-    for (i, cs) in child_summaries.iter().enumerate() {
-        if *rem_y < cs.total_height_px || i + 1 == child_summaries.len() {
-            return i;
-        }
-        *rem_y -= cs.total_height_px;
-        *idx += cs.block_count;
-    }
-    child_summaries.len() - 1
-}
-
-fn assert_summary_eq(actual: BlockSummary, expected: BlockSummary, height_tol: f64, label: &str) {
-    assert_eq!(actual.block_count, expected.block_count);
-    assert_eq!(actual.total_words, expected.total_words);
-    assert_eq!(actual.non_empty_blocks, expected.non_empty_blocks);
-    assert_eq!(actual.unmeasured_count, expected.unmeasured_count);
-    assert_eq!(
-        actual.bibliography_entry_count,
-        expected.bibliography_entry_count
-    );
-    assert_eq!(actual.heading_count, expected.heading_count);
-    assert_eq!(actual.min_heading_level, expected.min_heading_level);
-    assert!(
-        (actual.total_height_px - expected.total_height_px).abs() < height_tol,
-        "{label} height summary drift: {} vs {}",
-        actual.total_height_px,
-        expected.total_height_px
-    );
-}
-
-fn verify_leaf(items: &[Arc<Block>], summary: BlockSummary, is_root: bool) -> (u8, BlockSummary) {
-    assert!(items.len() <= MAX_ITEMS, "leaf overflow: {}", items.len());
-    if !is_root {
-        assert!(
-            items.len() >= MIN_ITEMS,
-            "non-root leaf underflow: {}",
-            items.len()
-        );
-    }
-    let exact = BlockSummary::sum_blocks(items);
-    assert_summary_eq(summary, exact, 1e-4, "leaf");
-    (0, summary)
-}
-
-fn verify_internal(
-    height: u8,
-    summary: BlockSummary,
-    child_summaries: &[BlockSummary],
-    children: &[Arc<Node>],
-    is_root: bool,
-) -> (u8, BlockSummary) {
-    assert!(height >= 1, "internal node must have height >= 1");
-    assert_eq!(children.len(), child_summaries.len());
-    assert!(
-        children.len() <= MAX_ITEMS,
-        "internal overflow: {}",
-        children.len()
-    );
-    let min_children = if is_root { 2 } else { MIN_ITEMS };
-    assert!(
-        children.len() >= min_children,
-        "internal node underflow: {} < {min_children} (is_root={is_root})",
-        children.len()
-    );
-    let mut exact = BlockSummary::default();
-    for (c, cs) in children.iter().zip(child_summaries.iter()) {
-        let (ch, c_sum) = verify_node(c, false);
-        assert_eq!(
-            ch + 1,
-            height,
-            "unbalanced child height {ch} under parent height {height}"
-        );
-        assert_summary_eq(*cs, c_sum, 1e-4, "child");
-        exact.add_assign(c_sum);
-    }
-    assert_summary_eq(summary, exact, 1e-3, "internal");
-    (height, summary)
-}
-
-fn verify_node(node: &Node, is_root: bool) -> (u8, BlockSummary) {
-    match node {
-        Node::Leaf { summary, items } => verify_leaf(items, *summary, is_root),
-        Node::Internal {
-            height,
-            summary,
-            child_summaries,
-            children,
-        } => verify_internal(*height, *summary, child_summaries, children, is_root),
-    }
-}
-
-fn find_next_heading_le(
-    node: &Node,
-    base_idx: usize,
-    start_idx: usize,
-    max_level: u8,
-) -> Option<usize> {
-    let sum = node.summary();
-    if sum.min_heading_level == 0
-        || sum.min_heading_level > max_level
-        || base_idx + sum.block_count <= start_idx
-    {
-        return None;
-    }
-    match node {
-        Node::Leaf { items, .. } => {
-            let local_start = start_idx.saturating_sub(base_idx);
-            for (i, b) in items.iter().enumerate().skip(local_start) {
-                if let BlockData::Heading { level, .. } = b.data
-                    && level.clamp(1, 6) <= max_level
-                {
-                    return Some(base_idx + i);
-                }
-            }
-            None
-        }
-        Node::Internal {
-            child_summaries,
-            children,
-            ..
-        } => {
-            let mut cur = base_idx;
-            for (c, cs) in children.iter().zip(child_summaries.iter()) {
-                if cur + cs.block_count > start_idx
-                    && cs.min_heading_level != 0
-                    && cs.min_heading_level <= max_level
-                    && let Some(found) = find_next_heading_le(c, cur, start_idx, max_level)
-                {
-                    return Some(found);
-                }
-                cur += cs.block_count;
-            }
-            None
-        }
-    }
-}
-
-fn find_prev_heading_before(node: &Node, base_idx: usize, limit_idx: usize) -> Option<(usize, u8)> {
-    let sum = node.summary();
-    if sum.heading_count == 0 || base_idx >= limit_idx {
-        return None;
-    }
-    match node {
-        Node::Leaf { items, .. } => {
-            let local_end = (limit_idx - base_idx).min(items.len());
-            for i in (0..local_end).rev() {
-                if let BlockData::Heading { level, .. } = items[i].data {
-                    return Some((base_idx + i, level.clamp(1, 6)));
-                }
-            }
-            None
-        }
-        Node::Internal {
-            child_summaries,
-            children,
-            ..
-        } => {
-            let mut end_idx = base_idx + sum.block_count;
-            for (c, cs) in children.iter().zip(child_summaries.iter()).rev() {
-                let start_idx = end_idx - cs.block_count;
-                if start_idx < limit_idx
-                    && cs.heading_count > 0
-                    && let Some(found) = find_prev_heading_before(c, start_idx, limit_idx)
-                {
-                    return Some(found);
-                }
-                end_idx = start_idx;
-            }
-            None
-        }
-    }
-}
-
-fn collect_heading_locs_node(node: &Node, base_idx: usize, out: &mut Vec<(usize, u64, u8)>) {
-    if node.summary().heading_count == 0 {
-        return;
-    }
-    match node {
-        Node::Leaf { items, .. } => {
-            for (i, b) in items.iter().enumerate() {
-                if let BlockData::Heading { level, .. } = b.data {
-                    out.push((base_idx + i, b.id, level.clamp(1, 6)));
-                }
-            }
-        }
-        Node::Internal {
-            child_summaries,
-            children,
-            ..
-        } => {
-            let mut cur = base_idx;
-            for (c, cs) in children.iter().zip(child_summaries.iter()) {
-                if cs.heading_count > 0 {
-                    collect_heading_locs_node(c, cur, out);
-                }
-                cur += cs.block_count;
-            }
-        }
-    }
-}

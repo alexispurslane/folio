@@ -1,0 +1,269 @@
+use folio_core::{
+    BlockData, BlockFlags, BlockType, DocumentBuffer, DocumentMetadata, DocumentMetadataField,
+};
+use folio_spell::{PersonalDictionary, SpellDictionary};
+use folio_typo::FontLibrary;
+use folio_ui::app::{
+    BlockFlagAction, FolioBootConfig, METADATA_CARD_ID, METADATA_FIELD_ABSTRACT_ID,
+    METADATA_FIELD_AFFILIATION_ID, METADATA_FIELD_AUTHOR_ID, METADATA_FIELD_DATE_ID,
+    METADATA_FIELD_EMAIL_ID, METADATA_FIELD_KEYWORDS_ID, METADATA_FIELD_ORCID_ID,
+    METADATA_FIELD_SUBTITLE_ID, METADATA_FIELD_TITLE_ID, METADATA_FIELD_WEBSITE_ID,
+    METADATA_REFRESH_BUTTON_ID, Message, MetadataAction, infer_document_metadata,
+};
+use folio_ui::settings::{AuthorField, AuthorProfile};
+use folio_ui::{FolioApp, PaletteCommandId, command_unavailable_reason};
+use iced::Size;
+use iced::widget::text_editor;
+use iced_test::Simulator;
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+use tempfile::tempdir;
+
+fn boot_doc(md: &str, filename: &str) -> (tempfile::TempDir, std::path::PathBuf, FolioApp) {
+    let dir = tempdir().expect("tempdir");
+    let doc_path = dir.path().join(filename);
+    let settings_path = dir.path().join("settings.json");
+    fs::write(&doc_path, md).expect("write doc");
+    let (mut app, _) = FolioApp::boot_with_config(FolioBootConfig {
+        fonts: FontLibrary::load_default(),
+        spell_dict: Arc::new(SpellDictionary::empty()),
+        personal_dict: PersonalDictionary::default(),
+        cli_paths: vec![doc_path.clone()],
+        settings_path: Some(settings_path),
+        citations_db_path: None,
+        enable_firefox_watcher: false,
+        load_sync_creds: false,
+    });
+    app.set_today_ymd_for_tests(Some("2026-12-11".into()));
+    (dir, doc_path, app)
+}
+
+#[test]
+fn infer_document_metadata_prefers_h1_then_first_heading_then_filename_and_author_profile() {
+    let profile = AuthorProfile {
+        name: "  Alexis Purslane  ".into(),
+        email: "alexis@example.org".into(),
+        affiliation: "Folio Lab".into(),
+        orcid: "0000-0002-1825-0097".into(),
+        website: "https://folio.example".into(),
+    };
+
+    // Prefers H1 even when an H2 appears before it.
+    let doc_h1 = DocumentBuffer::from_markdown("## Prelude\n\n# True Manuscript Title\n\nBody.\n");
+    let inferred = infer_document_metadata(
+        &doc_h1,
+        Some(Path::new("/tmp/ignored-slug.md")),
+        &profile,
+        "2026-12-11",
+    );
+    assert_eq!(inferred.title, "True Manuscript Title");
+    assert_eq!(inferred.author, "Alexis Purslane");
+    assert_eq!(inferred.affiliation, "Folio Lab");
+    assert_eq!(inferred.email, "alexis@example.org");
+    assert_eq!(inferred.orcid, "0000-0002-1825-0097");
+    assert_eq!(inferred.website, "https://folio.example");
+    assert_eq!(inferred.date, "2026-12-11");
+
+    // Falls back to cleaned filename stem when no headings exist.
+    let doc_no_h = DocumentBuffer::from_markdown("Just body prose without any heading.\n");
+    let from_file = infer_document_metadata(
+        &doc_no_h,
+        Some(Path::new("/tmp/notes_on-knuth_plass.md")),
+        &profile,
+        "2026-12-11",
+    );
+    assert_eq!(from_file.title, "notes on knuth plass");
+}
+
+#[test]
+fn insert_metadata_seeds_from_settings_hides_in_picker_and_disables_palette_command() {
+    let (_dir, _path, mut app) = boot_doc("# On Marginalia\n\nOpening paragraph.\n", "essay.md");
+    let pane = app.inspect_ui_state().focused_pane;
+
+    let _ = app.update(Message::SetAuthorField(
+        AuthorField::Name,
+        "Alexis Purslane".into(),
+    ));
+    let _ = app.update(Message::SetAuthorField(
+        AuthorField::Affiliation,
+        "Folio Press".into(),
+    ));
+    let _ = app.update(Message::SetAuthorField(
+        AuthorField::Orcid,
+        "0000-0002-1825-0097".into(),
+    ));
+
+    // Before inserting: Metadata appears in Insert Picker and Command Palette command is enabled.
+    assert!(command_unavailable_reason(
+        PaletteCommandId::InsertDocumentMetadata,
+        &app.command_palette_context_snapshot()
+    )
+    .is_none());
+    let _ = app.update(Message::OpenInsertPicker(pane, 0, 260.0, 180.0));
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1380.0, 900.0),
+            app.view(),
+        );
+        assert!(
+            sim.find("Metadata").is_ok(),
+            "Insert Picker must list Metadata when document has none"
+        );
+    }
+
+    // Insert DocumentMetadata block after block 0.
+    let _ = app.update(Message::InsertBlockType(pane, 0, BlockType::DocumentMetadata));
+    let (idx, block_id, meta) = app
+        .active_doc_metadata_snapshot()
+        .expect("DocumentMetadata must be inserted");
+    assert_eq!(idx, 1);
+    assert_eq!(meta.title, "On Marginalia");
+    assert_eq!(meta.author, "Alexis Purslane");
+    assert_eq!(meta.affiliation, "Folio Press");
+    assert_eq!(meta.orcid, "0000-0002-1825-0097");
+    assert_eq!(meta.date, "2026-12-11");
+
+    // Attempting a second insert is blocked (singleton invariant).
+    let count_before = app.inspect_ui_state().active_doc_blocks.len();
+    let _ = app.update(Message::InsertBlockType(pane, 1, BlockType::DocumentMetadata));
+    assert_eq!(app.inspect_ui_state().active_doc_blocks.len(), count_before);
+    assert_eq!(app.active_doc_metadata_snapshot().map(|(_, id, _)| id), Some(block_id));
+
+    // Insert Picker hides Metadata and Command Palette marks it unavailable.
+    assert!(command_unavailable_reason(
+        PaletteCommandId::InsertDocumentMetadata,
+        &app.command_palette_context_snapshot()
+    )
+    .is_some());
+    let _ = app.update(Message::OpenInsertPicker(pane, 0, 260.0, 180.0));
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1380.0, 900.0),
+            app.view(),
+        );
+        assert!(
+            sim.find("Metadata").is_err(),
+            "Insert Picker must hide Metadata once the document already has one"
+        );
+    }
+}
+
+#[test]
+fn inline_metadata_form_renders_all_fields_edits_refreshes_only_blank_and_round_trips_markdown() {
+    let (dir, doc_path, mut app) = boot_doc(
+        "---\ntitle: Custom Title\n---\n\n# Heading Title\n\nBody paragraph.\n",
+        "paper.md",
+    );
+    let pane = app.inspect_ui_state().focused_pane;
+    let _ = app.update(Message::SetAuthorField(
+        AuthorField::Name,
+        "Alexis Purslane".into(),
+    ));
+    let _ = app.update(Message::SetAuthorField(
+        AuthorField::Email,
+        "alexis@example.org".into(),
+    ));
+
+    let (idx, block_id, initial) = app
+        .active_doc_metadata_snapshot()
+        .expect("leading YAML frontmatter must load as DocumentMetadata");
+    assert_eq!(idx, 0);
+    assert_eq!(initial.title, "Custom Title");
+    assert!(initial.author.is_empty());
+
+    // Inline interactive form card renders all 10 fields and the Refresh inferred button.
+    let refresh_msgs: Vec<Message> = {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1380.0, 900.0),
+            app.view(),
+        );
+        for id in [
+            METADATA_CARD_ID,
+            METADATA_FIELD_TITLE_ID,
+            METADATA_FIELD_SUBTITLE_ID,
+            METADATA_FIELD_AUTHOR_ID,
+            METADATA_FIELD_AFFILIATION_ID,
+            METADATA_FIELD_EMAIL_ID,
+            METADATA_FIELD_ORCID_ID,
+            METADATA_FIELD_WEBSITE_ID,
+            METADATA_FIELD_DATE_ID,
+            METADATA_FIELD_KEYWORDS_ID,
+            METADATA_FIELD_ABSTRACT_ID,
+            METADATA_REFRESH_BUTTON_ID,
+        ] {
+            assert!(
+                sim.find(iced_test::selector::id(id)).is_ok(),
+                "expected metadata widget {id} in document canvas overlay"
+            );
+        }
+        sim.click(iced_test::selector::id(METADATA_REFRESH_BUTTON_ID))
+            .expect("click Refresh inferred button");
+        sim.into_messages().collect()
+    };
+    for m in refresh_msgs {
+        let _ = app.update(m);
+    }
+
+    // Refresh inferred must keep user's Custom Title while filling blank Author, Email, Date!
+    let (_, id_after_refresh, refreshed) = app.active_doc_metadata_snapshot().expect("metadata");
+    assert_eq!(id_after_refresh, block_id, "durable BlockId must stay intact");
+    assert_eq!(refreshed.title, "Custom Title");
+    assert_eq!(refreshed.author, "Alexis Purslane");
+    assert_eq!(refreshed.email, "alexis@example.org");
+    assert_eq!(refreshed.date, "2026-12-11");
+
+    // Edit Keywords via FieldChanged and Abstract via multi-line text_editor actions.
+    let _ = app.update(Message::Metadata(MetadataAction::FieldChanged {
+        pane_id: pane,
+        block_id,
+        block_idx: 0,
+        field: DocumentMetadataField::Keywords,
+        value: "typography, rust".into(),
+    }));
+    let _ = app.update(Message::Metadata(MetadataAction::AbstractAction {
+        pane_id: pane,
+        block_id,
+        block_idx: 0,
+        action: text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new(
+            "Line one.\nLine two.".into(),
+        ))),
+    }));
+    // Attach a Todo flag to the metadata block too and verify saving to .md round-trips both!
+    let _ = app.update(Message::BlockFlag(BlockFlagAction::ToggleFlag {
+        pane_id: pane,
+        block_idx: 0,
+        flag: BlockFlags::TODO,
+    }));
+
+    app.save_active_document_to_path(doc_path.clone())
+        .expect("save markdown with frontmatter");
+    let raw_md = fs::read_to_string(&doc_path).expect("read saved md");
+    assert!(raw_md.starts_with("---\ntitle: Custom Title\n"));
+    assert!(raw_md.contains("author: Alexis Purslane\n"));
+    assert!(raw_md.contains("keywords: [typography, rust]\n"));
+    assert!(raw_md.contains("abstract: |-\n  Line one.\n  Line two.\n"));
+
+    let reloaded = DocumentBuffer::from_markdown(&raw_md);
+    reloaded.check_invariants();
+    assert_eq!(
+        reloaded.block(0).data,
+        BlockData::document_metadata(DocumentMetadata {
+            title: "Custom Title".into(),
+            subtitle: String::new(),
+            author: "Alexis Purslane".into(),
+            affiliation: String::new(),
+            email: "alexis@example.org".into(),
+            orcid: String::new(),
+            website: String::new(),
+            date: "2026-12-11".into(),
+            abstract_text: "Line one.\nLine two.".into(),
+            keywords: "typography, rust".into(),
+        })
+    );
+    assert!(reloaded.block_flags(reloaded.block(0).id).contains(BlockFlags::TODO));
+    drop(dir);
+}

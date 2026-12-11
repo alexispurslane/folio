@@ -547,7 +547,7 @@ where
     F: Fn(&[CitationToken]) -> Option<String>,
 {
     match data {
-        BlockData::Divider => DisplayProjection {
+        BlockData::Divider | BlockData::DocumentMetadata(_) => DisplayProjection {
             display_text: String::new(),
             runs: Vec::new(),
             citations: Vec::new(),

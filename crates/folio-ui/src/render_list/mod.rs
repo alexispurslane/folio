@@ -152,6 +152,17 @@ pub struct VisibleVideoRect {
     pub height: f32,
 }
 
+/// Viewport geometry for the singleton visible Document Metadata interactive form block.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VisibleMetadataRect {
+    pub block_idx: usize,
+    pub block_id: u64,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
 /// Viewport geometry for one rendered inline citation span, used by Wikipedia-style hover cards.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VisibleCitationRect {
@@ -340,6 +351,7 @@ pub struct PreparedDocumentFrame {
     pub block_rects: Vec<VisibleBlockRect>,
     pub image_rects: Vec<VisibleImageRect>,
     pub video_rects: Vec<VisibleVideoRect>,
+    pub metadata_rect: Option<VisibleMetadataRect>,
     pub citation_rects: Vec<VisibleCitationRect>,
     pub link_rects: Vec<VisibleLinkRect>,
     pub selection_viewport_rect: Option<Rect>,
@@ -457,6 +469,7 @@ struct FrameContext<'a, F> {
     sink: QuadSink,
     image_rects: Vec<VisibleImageRect>,
     video_rects: Vec<VisibleVideoRect>,
+    metadata_rect: Option<VisibleMetadataRect>,
     citation_rects: Vec<VisibleCitationRect>,
     link_rects: Vec<VisibleLinkRect>,
     selection_viewport_rect: Option<Rect>,
@@ -644,6 +657,7 @@ where
         sink: QuadSink::with_capacity(2048),
         image_rects: Vec::new(),
         video_rects: Vec::new(),
+        metadata_rect: None,
         citation_rects: Vec::new(),
         link_rects: Vec::new(),
         selection_viewport_rect: None,
@@ -683,6 +697,7 @@ where
         block_rects,
         image_rects: ctx.image_rects,
         video_rects: ctx.video_rects,
+        metadata_rect: ctx.metadata_rect,
         citation_rects: ctx.citation_rects,
         link_rects: ctx.link_rects,
         selection_viewport_rect: ctx.selection_viewport_rect,
@@ -762,6 +777,7 @@ where
                     data,
                     BlockData::Image { .. }
                         | BlockData::Video { .. }
+                        | BlockData::DocumentMetadata(_)
                         | BlockData::BibliographyEntry { .. }
                 )
             {
@@ -861,6 +877,18 @@ where
     ) -> f32 {
         match &block.data {
             BlockData::Divider => self.render_divider_block(state),
+            BlockData::DocumentMetadata(_) => {
+                let card_h = folio_core::DOCUMENT_METADATA_HEIGHT_PX;
+                self.metadata_rect = Some(VisibleMetadataRect {
+                    block_idx: state.block_idx,
+                    block_id: block.id,
+                    x: self.margin_x,
+                    y: state.block_y,
+                    width: self.frame_typo.measure_px,
+                    height: card_h,
+                });
+                card_h + 10.0
+            }
             BlockData::Latex { tex } => {
                 let tex_str = tex.to_string();
                 self.render_latex_block(&block.data, &tex_str, state)
@@ -1433,7 +1461,8 @@ fn block_grip_y(data: &BlockData, frame_typo: &TypographyConfig, block_y: f32) -
         | BlockData::Latex { .. }
         | BlockData::Table { .. }
         | BlockData::Image { .. }
-        | BlockData::Video { .. } => block_y + 6.0,
+        | BlockData::Video { .. }
+        | BlockData::DocumentMetadata(_) => block_y + 6.0,
         BlockData::Divider => block_y + 2.0,
         _ => block_y + 2.0,
     }

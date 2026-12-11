@@ -448,14 +448,31 @@ impl FolioApp {
         self.persist_settings();
     }
 
+    pub(super) fn insertable_block_types_for_pane(&self, pane_id: PaneId) -> Vec<BlockType> {
+        let has_meta = self.pane_has_metadata_block(pane_id);
+        BlockType::insertable_all()
+            .iter()
+            .copied()
+            .filter(|&bt| !(has_meta && bt == BlockType::DocumentMetadata))
+            .collect()
+    }
+
+    pub(super) fn pane_has_metadata_block(&self, pane_id: PaneId) -> bool {
+        self.workspace
+            .active_tab_of(pane_id)
+            .and_then(|e| self.documents.get(&e.doc_id))
+            .is_some_and(|open| open.doc.read(|doc| doc.has_metadata_block()))
+    }
+
     fn submit_block_picker(&mut self) -> Task<Message> {
         let now = self.palette_now_secs();
         if let Some(picker) = self.insert_picker.as_ref() {
             if picker.query.trim().is_empty() {
                 return Task::none();
             }
+            let candidates = self.insertable_block_types_for_pane(picker.pane_id);
             let ranked = rank_block_types(
-                BlockType::insertable_all(),
+                &candidates,
                 &picker.query,
                 &self.block_type_usage,
                 now,
@@ -492,9 +509,26 @@ impl FolioApp {
         block_type: BlockType,
     ) -> Task<Message> {
         self.insert_picker = None;
+        if block_type == BlockType::DocumentMetadata && self.pane_has_metadata_block(pane_id) {
+            self.status_toast = "This document already has a Metadata block".into();
+            return self.focus_editor();
+        }
         self.record_block_type_choice(block_type);
         let focus_task = self.focus_editor();
-        let block_data = if block_type == BlockType::Image {
+        let block_data = if block_type == BlockType::DocumentMetadata {
+            let seeded = self
+                .workspace
+                .active_tab_of(pane_id)
+                .and_then(|entry| {
+                    let open = self.documents.get(&entry.doc_id)?;
+                    Some(
+                        open.doc
+                            .read(|doc| self.infer_metadata_for_doc(doc, entry.doc_id)),
+                    )
+                })
+                .unwrap_or_default();
+            BlockData::document_metadata(seeded)
+        } else if block_type == BlockType::Image {
             let Some((path, alt)) = self.pick_and_load_image("Insert Image") else {
                 return focus_task;
             };

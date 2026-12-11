@@ -125,6 +125,7 @@ pub enum PaletteCommandId {
     InsertHorizontalRule,
     InsertImage,
     InsertVideo,
+    InsertDocumentMetadata,
 
     // File & export
     NewTab,
@@ -713,6 +714,16 @@ pub const PALETTE_COMMANDS: &[PaletteCommandSpec] = &[
         emacs_shortcut: None,
         default_rank: 57,
     },
+    PaletteCommandSpec {
+        id: PaletteCommandId::InsertDocumentMetadata,
+        key: "block.insert_metadata",
+        label: "Insert Document Metadata",
+        keywords: "frontmatter yaml metadata title author abstract keywords orcid date header",
+        ui_path: Some("Insert Block"),
+        cua_shortcut: None,
+        emacs_shortcut: None,
+        default_rank: 58,
+    },
     // --- File & export ---
     PaletteCommandSpec {
         id: PaletteCommandId::NewTab,
@@ -1077,6 +1088,7 @@ pub struct PaletteContext {
     pub redo_depth: usize,
     pub kill_ring_len: usize,
     pub recent_files_len: usize,
+    pub metadata_block_count: usize,
     pub has_selection: bool,
     pub show_status_bar: bool,
     pub spellcheck_enabled: bool,
@@ -1112,6 +1124,9 @@ pub fn command_unavailable_reason(
             Some("Single pane open")
         }
         PaletteCommandId::NextTab if ctx.focused_pane_tab_count <= 1 => Some("Single tab in pane"),
+        PaletteCommandId::InsertDocumentMetadata if ctx.metadata_block_count > 0 => {
+            Some("Document already has a metadata block")
+        }
         _ => None,
     }
 }
@@ -1401,6 +1416,9 @@ fn block_or_file_message(id: PaletteCommandId, ctx: &PaletteContext) -> Option<M
         }
         PaletteCommandId::InsertImage => Message::InsertBlockType(p, b, BlockType::Image),
         PaletteCommandId::InsertVideo => Message::InsertBlockType(p, b, BlockType::Video),
+        PaletteCommandId::InsertDocumentMetadata => {
+            Message::InsertBlockType(p, b, BlockType::DocumentMetadata)
+        }
         PaletteCommandId::NewTab => Message::NewTabInPane(p),
         PaletteCommandId::OpenFile => Message::OpenFileDialog,
         PaletteCommandId::SaveFile => Message::SaveActiveDocument,

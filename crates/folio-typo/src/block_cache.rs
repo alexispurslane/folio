@@ -119,6 +119,7 @@ pub fn effective_block_typography(
             Some(cfg)
         }
         BlockData::Divider
+        | BlockData::DocumentMetadata(_)
         | BlockData::Code { .. }
         | BlockData::Latex { .. }
         | BlockData::Table { .. }

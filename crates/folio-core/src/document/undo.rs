@@ -76,7 +76,7 @@ pub(super) struct UndoRecord {
 /// `BlockId` (and its annotations) or allocates a brand-new `BlockId`.
 pub(super) struct SpliceEntry {
     reuse_id: Option<u64>,
-    data: BlockData,
+    pub(super) data: BlockData,
     annotations_override: Option<BlockAnnotations>,
 }
 

@@ -173,6 +173,7 @@ impl<Message> DocumentWidget<Message> {
                 tab.last_viewport_height = bounds.height;
                 tab.visible_images.clear();
                 tab.visible_videos.clear();
+                tab.visible_metadata = None;
             }
             if size_changed || epoch_changed {
                 tab.last_synced_images_epoch = tab.images_layout_epoch;
@@ -1233,6 +1234,9 @@ impl LiveTabModel {
         for vid in &mut self.visible_videos {
             vid.y -= applied_dy;
         }
+        if let Some(ref mut meta) = self.visible_metadata {
+            meta.y -= applied_dy;
+        }
         for br in &mut self.visible_blocks {
             br.y -= applied_dy;
             br.grip_y -= applied_dy;
@@ -1315,7 +1319,7 @@ pub(crate) fn insert_text_at_cursor(doc: &mut DocumentBuffer, tab: &mut LiveTabM
         // Derived bibliography entries are read-only; edits happen in prose citations.
     } else if matches!(
         doc.block(cur.block).data,
-        BlockData::Image { .. } | BlockData::Video { .. }
+        BlockData::Image { .. } | BlockData::Video { .. } | BlockData::DocumentMetadata(_)
     ) {
         // Typing while an Image block is focused creates a Text block right below
         // instead of corrupting the image path.

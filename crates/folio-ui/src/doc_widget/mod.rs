@@ -14,8 +14,8 @@ pub(crate) use input::{accept_active_word_ghost_in_tab, insert_text_at_cursor};
 use crate::render_list::{
     CitationFrameCtx, DOCUMENT_TOP_PADDING_PX, DocumentFrameParams, FocusDimmingMode,
     FrameRenderResources, PaneSurface, SearchHighlightOverlay, SpellFrameParams, UiBlockCache,
-    VisibleBlockRect, VisibleCitationRect, VisibleImageRect, VisibleLinkRect, VisibleVideoRect,
-    build_document_frame_with_citations,
+    VisibleBlockRect, VisibleCitationRect, VisibleImageRect, VisibleLinkRect, VisibleMetadataRect,
+    VisibleVideoRect, build_document_frame_with_citations,
 };
 use crate::search_worker::{SearchWorker, SharedSearchCache};
 use crate::theme::PaperTheme;
@@ -165,6 +165,7 @@ pub struct LiveTabModel {
     pub visible_blocks: Vec<VisibleBlockRect>,
     pub visible_images: Vec<VisibleImageRect>,
     pub visible_videos: Vec<VisibleVideoRect>,
+    pub visible_metadata: Option<VisibleMetadataRect>,
     pub visible_citations: Vec<VisibleCitationRect>,
     pub visible_links: Vec<VisibleLinkRect>,
     pub images_layout_epoch: u64,
@@ -210,6 +211,7 @@ impl LiveTabModel {
             visible_blocks: Vec::new(),
             visible_images: Vec::new(),
             visible_videos: Vec::new(),
+            visible_metadata: None,
             visible_citations: Vec::new(),
             visible_links: Vec::new(),
             images_layout_epoch: 0,
@@ -768,10 +770,12 @@ where
         tab.visible_links = prepared.link_rects;
         if tab.visible_images != prepared.image_rects
             || tab.visible_videos != prepared.video_rects
+            || tab.visible_metadata != prepared.metadata_rect
             || tab.last_comment_anchors_sig != comment_sig
         {
             tab.visible_images = prepared.image_rects;
             tab.visible_videos = prepared.video_rects;
+            tab.visible_metadata = prepared.metadata_rect;
             tab.last_comment_anchors_sig = comment_sig;
             tab.images_layout_epoch = tab.images_layout_epoch.wrapping_add(1);
         }

@@ -699,6 +699,7 @@ fn is_searchable_block(data: &BlockData) -> bool {
     !matches!(
         data,
         BlockData::Divider
+        | BlockData::DocumentMetadata(_)
         | BlockData::Image { .. }
         | BlockData::Video { .. }
         | BlockData::BibliographyEntry { .. }

@@ -10,7 +10,9 @@ use crate::doc_map::{
     DocumentMapCamera, DocumentMapMatches, DocumentMapSource, VIRTUAL_WINDOW_BLOCK_THRESHOLD,
 };
 use crate::doc_widget::{DocumentSignal, DocumentWidget, LiveTabModel};
-use crate::render_list::{VisibleImageRect, VisibleVideoRect, compute_image_display_rect};
+use crate::render_list::{
+    VisibleImageRect, VisibleMetadataRect, VisibleVideoRect, compute_image_display_rect,
+};
 use crate::settings::DocumentCitationSettings;
 use crate::workspace::{DocId, PaneId, SplitAxis, TabId};
 use folio_cite::{
@@ -378,6 +380,56 @@ impl FolioApp {
                 }
             }
             (images, videos)
+        })
+    }
+
+    /// Resolves the visible `DocumentMetadata` block rect and current payload for `tab_arc`,
+    /// falling back to `BlockSumTree` geometry on headless frames before GPU draw runs.
+    pub(super) fn visible_metadata_for_tab(
+        &self,
+        tab_arc: &Arc<Mutex<LiveTabModel>>,
+    ) -> Option<(VisibleMetadataRect, folio_core::DocumentMetadata)> {
+        let Ok(tab) = tab_arc.lock() else {
+            return None;
+        };
+        let vp_w = tab.last_viewport_width.max(320.0);
+        let vp_h = tab.last_viewport_height.max(240.0);
+        let measure = self.typo.measure_px.min((vp_w - 96.0).max(240.0));
+        let margin_x = ((vp_w - measure) * 0.5).max(48.0);
+        let top_pad = f64::from(crate::render_list::DOCUMENT_TOP_PADDING_PX);
+        let cached_rect = ((tab.last_drawn_scroll_y - tab.scroll_y).abs() < 0.5)
+            .then_some(tab.visible_metadata)
+            .flatten();
+
+        tab.doc.read(|doc| {
+            let meta_idx = doc.metadata_block_index()?;
+            let blk = doc.block(meta_idx);
+            let BlockData::DocumentMetadata(meta) = &blk.data else {
+                return None;
+            };
+            if let Some(rect) = cached_rect
+                && rect.block_id == blk.id
+            {
+                return Some((rect, (**meta).clone()));
+            }
+            let max_scroll = (doc.total_height() - f64::from(vp_h) + 200.0).max(0.0);
+            let scroll_y = tab.scroll_y.clamp(0.0, max_scroll);
+            let y = (doc.block_y_offset(meta_idx) + top_pad - scroll_y) as f32;
+            let height = folio_core::DOCUMENT_METADATA_HEIGHT_PX;
+            if y > vp_h + 60.0 || y + height < -60.0 {
+                return None;
+            }
+            Some((
+                VisibleMetadataRect {
+                    block_idx: meta_idx,
+                    block_id: blk.id,
+                    x: margin_x,
+                    y,
+                    width: measure,
+                    height,
+                },
+                (**meta).clone(),
+            ))
         })
     }
 

@@ -71,6 +71,12 @@ fn restore_doc_scroll_anchors(buf: &DocumentBuffer, anchors: ScrollAnchorList) {
 
 impl FolioApp {
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        let task = self.dispatch_update(message);
+        self.sync_metadata_abstract_editors();
+        task
+    }
+
+    fn dispatch_update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::ConvergenceTick => self.update_convergence_tick(),
             Message::Document(sig) => self.handle_document_signal(sig),
@@ -201,6 +207,7 @@ impl FolioApp {
             Message::BlockExport(action) => self.update_block_export(action),
             Message::VideoPlayer(action) => self.update_video_player(action),
             Message::BlockFlag(action) => self.handle_block_flag_action(action),
+            Message::Metadata(action) => self.update_metadata_action(action),
 
             other => self.update_editing_and_tools(other),
         }

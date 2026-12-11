@@ -11,7 +11,9 @@ use folio_cite::{
     BibliographyPlacement, BookmarkCitation, CitationStyle, LibraryFilter, MetadataUpdate,
     normalize_domain,
 };
-use folio_core::{BlockAnnotations, BlockFlags, BlockType, DocPos, KeymapMode};
+use folio_core::{
+    BlockAnnotations, BlockFlags, BlockType, DocPos, DocumentMetadata, KeymapMode,
+};
 use folio_spell::normalize_word_entry;
 use folio_ui::app::{LeftDrawer, RightDrawer, SearchPanelMode};
 use folio_ui::settings::{AppSettings, DocumentCitationSettings};
@@ -30,6 +32,7 @@ pub struct ModelBlock {
     pub kind: BlockType,
     pub text: String,
     pub annotations: BlockAnnotations,
+    pub metadata: Option<DocumentMetadata>,
 }
 
 impl ModelBlock {
@@ -39,6 +42,17 @@ impl ModelBlock {
             kind,
             text: text.into(),
             annotations: BlockAnnotations::default(),
+            metadata: (kind == BlockType::DocumentMetadata).then(DocumentMetadata::default),
+        }
+    }
+
+    pub fn with_metadata(uid: u64, meta: DocumentMetadata) -> Self {
+        Self {
+            uid,
+            kind: BlockType::DocumentMetadata,
+            text: String::new(),
+            annotations: BlockAnnotations::default(),
+            metadata: Some(meta),
         }
     }
 
@@ -88,6 +102,7 @@ impl ModelBlock {
         !matches!(
             self.kind,
             BlockType::Divider
+                | BlockType::DocumentMetadata
                 | BlockType::Table
                 | BlockType::Image
                 | BlockType::Video
@@ -109,7 +124,7 @@ impl ModelBlock {
 
     pub fn word_count(&self) -> usize {
         match self.kind {
-            BlockType::Divider => 0,
+            BlockType::Divider | BlockType::DocumentMetadata => 0,
             BlockType::Table => self
                 .text
                 .lines()
@@ -122,7 +137,7 @@ impl ModelBlock {
 
     pub fn is_non_empty(&self) -> bool {
         match self.kind {
-            BlockType::Divider | BlockType::Table => true,
+            BlockType::Divider | BlockType::DocumentMetadata | BlockType::Table => true,
             BlockType::Image => {
                 // Image editable text is `![alt](path)`.
                 self.text != "![]()"
@@ -374,6 +389,7 @@ impl ModelDoc {
         if matches!(
             cur.kind,
             BlockType::Divider
+                | BlockType::DocumentMetadata
                 | BlockType::Image
                 | BlockType::Video
                 | BlockType::BibliographyEntry
@@ -522,7 +538,10 @@ impl ModelDoc {
         }
         if matches!(
             cur.kind,
-            BlockType::Divider | BlockType::Image | BlockType::Video
+            BlockType::Divider
+                | BlockType::DocumentMetadata
+                | BlockType::Image
+                | BlockType::Video
         )
             || (matches!(cur.kind, BlockType::Code | BlockType::Latex) && cur.text.is_empty())
         {
@@ -587,6 +606,101 @@ impl ModelDoc {
         Some(DocPos::new(block_idx - 1, join_off))
     }
 
+    pub fn metadata_block_index(&self) -> Option<usize> {
+        self.blocks
+            .iter()
+            .position(|b| b.kind == BlockType::DocumentMetadata)
+    }
+
+    pub fn has_metadata_block(&self) -> bool {
+        self.metadata_block_index().is_some()
+    }
+
+    pub fn metadata_snapshot(&self) -> Option<(usize, DocumentMetadata)> {
+        let idx = self.metadata_block_index()?;
+        let meta = self.blocks[idx].metadata.clone().unwrap_or_default();
+        Some((idx, meta))
+    }
+
+    pub fn infer_metadata(
+        &self,
+        author: &folio_ui::settings::AuthorProfile,
+        today_ymd: &str,
+    ) -> DocumentMetadata {
+        let mut first_h1: Option<String> = None;
+        let mut first_any: Option<String> = None;
+        for b in &self.blocks {
+            if let Some(lvl) = b.heading_level() {
+                let t = b.text.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                if lvl == 1 && first_h1.is_none() {
+                    first_h1 = Some(t.to_owned());
+                }
+                if first_any.is_none() {
+                    first_any = Some(t.to_owned());
+                }
+            }
+        }
+        let title = first_h1
+            .or(first_any)
+            .or_else(|| {
+                self.path
+                    .as_deref()
+                    .and_then(|p| p.file_stem())
+                    .and_then(|s| s.to_str())
+                    .map(|stem| {
+                        stem.replace(['-', '_'], " ")
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+            })
+            .unwrap_or_default();
+        DocumentMetadata {
+            title,
+            subtitle: String::new(),
+            author: author.name.trim().to_owned(),
+            affiliation: author.affiliation.trim().to_owned(),
+            email: author.email.trim().to_owned(),
+            orcid: author.orcid.trim().to_owned(),
+            website: author.website.trim().to_owned(),
+            date: today_ymd.trim().to_owned(),
+            abstract_text: String::new(),
+            keywords: String::new(),
+        }
+    }
+
+    pub fn insert_metadata_block(
+        &mut self,
+        after_block: usize,
+        meta: DocumentMetadata,
+    ) -> Option<DocPos> {
+        if self.has_metadata_block() {
+            return None;
+        }
+        let before = self.blocks.clone();
+        let idx = (after_block + 1).min(self.blocks.len());
+        let uid = self.alloc_uid();
+        self.blocks.insert(idx, ModelBlock::with_metadata(uid, meta));
+        self.record_mutation(before);
+        Some(DocPos::new(idx, 0))
+    }
+
+    pub fn update_metadata_block(&mut self, next: DocumentMetadata) -> bool {
+        let Some(idx) = self.metadata_block_index() else {
+            return false;
+        };
+        if self.blocks[idx].metadata.as_ref() == Some(&next) {
+            return false;
+        }
+        let before = self.blocks.clone();
+        self.blocks[idx].metadata = Some(next);
+        self.record_mutation(before);
+        true
+    }
+
     pub fn insert_block(&mut self, after_block: usize, kind: BlockType, text: &str) -> DocPos {
         let before = self.blocks.clone();
         let idx = (after_block + 1).min(self.blocks.len());
@@ -598,7 +712,10 @@ impl ModelDoc {
     }
 
     pub fn convert_block(&mut self, block_idx: usize, target: BlockType) {
-        if block_idx >= self.blocks.len() {
+        if block_idx >= self.blocks.len()
+            || target == BlockType::DocumentMetadata
+            || self.blocks[block_idx].kind == BlockType::DocumentMetadata
+        {
             return;
         }
         let before = self.blocks.clone();
@@ -623,7 +740,7 @@ impl ModelDoc {
             .collect();
         sorted.sort_unstable();
         sorted.dedup();
-        if sorted.is_empty() {
+        if sorted.is_empty() || target == BlockType::DocumentMetadata {
             return Vec::new();
         }
         let before = self.blocks.clone();
@@ -632,7 +749,7 @@ impl ModelDoc {
         let last = sorted[sorted.len() - 1];
         let selected: HashSet<usize> = sorted.into_iter().collect();
         for i in first..=last {
-            if selected.contains(&i) {
+            if selected.contains(&i) && self.blocks[i].kind != BlockType::DocumentMetadata {
                 let b = &mut self.blocks[i];
                 touched_uids.push(b.uid);
                 b.kind = target;
@@ -646,7 +763,9 @@ impl ModelDoc {
     }
 
     pub fn duplicate_block(&mut self, block_idx: usize) {
-        if block_idx >= self.blocks.len() {
+        if block_idx >= self.blocks.len()
+            || self.blocks[block_idx].kind == BlockType::DocumentMetadata
+        {
             return;
         }
         let before = self.blocks.clone();
