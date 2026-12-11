@@ -494,6 +494,11 @@ fn gfm_callouts_parse_serialize_roundtrip_and_convert_via_typing_shortcuts() {
     for i in 0..doc.block_count() {
         assert_eq!(from_json.block(i).data, doc.block(i).data);
     }
+}
+
+#[test]
+fn gfm_callouts_convert_via_live_typing_shortcuts() {
+    use folio_core::CalloutKind;
 
     // Live typing flow 1: `> ` turns Text into Quote, then `[!warning] ` turns Quote into Warning Callout.
     let mut live = DocumentBuffer::from_markdown("");
@@ -538,6 +543,11 @@ fn gfm_callouts_parse_serialize_roundtrip_and_convert_via_typing_shortcuts() {
     let mut back = DocumentBuffer::from_blocks(vec![BlockData::callout(CalloutKind::Note, "Keep")]);
     let _ = back.smart_backspace(DocPos::ZERO, None);
     assert_eq!(back.block(0).data, BlockData::text("Keep"));
+}
+
+#[test]
+fn block_typing_shortcuts_respect_marker_and_length_boundaries() {
+    use folio_core::CalloutKind;
 
     // Lock in CalloutKind labels, Enter shortcuts, and prefix shortcut boundaries.
     assert_eq!(
@@ -597,4 +607,112 @@ fn gfm_callouts_parse_serialize_roundtrip_and_convert_via_typing_shortcuts() {
     let mut d_long_q = DocumentBuffer::from_blocks(vec![BlockData::quote(&long_quote)]);
     let _ = d_long_q.smart_enter(DocPos::new(0, long_quote.len()), None);
     assert_eq!(d_long_q.block(0).data.block_type(), BlockType::Quote);
+}
+
+#[test]
+fn todo_block_round_trips_markdown_enforces_single_line_and_supports_shortcuts() {
+    let md = "<!-- TODO -->\n\n<!-- TODO: Expand the transition between scenes two and three -->\n\n> [!TODO] Verify archive citation dates\n\n<!-- todolist -->";
+    let doc = DocumentBuffer::from_markdown(md);
+    assert_eq!(doc.block_count(), 4);
+    assert_eq!(doc.block(0).data, BlockData::todo(""));
+    assert_eq!(
+        doc.block(1).data,
+        BlockData::todo("Expand the transition between scenes two and three")
+    );
+    assert_eq!(
+        doc.block(2).data,
+        BlockData::todo("Verify archive citation dates")
+    );
+    // Non-todo HTML comment must not be misparsed as a Todo block.
+    assert_eq!(doc.block(3).data.block_type(), BlockType::Text);
+
+    // Markdown round-trip preserves empty and single-line Todo blocks cleanly.
+    let saved = doc.to_markdown();
+    let reparsed = DocumentBuffer::from_markdown(&saved);
+    assert_eq!(reparsed.block(0).data, BlockData::todo(""));
+    assert_eq!(
+        reparsed.block(1).data,
+        BlockData::todo("Expand the transition between scenes two and three")
+    );
+    assert_eq!(
+        reparsed.block(2).data,
+        BlockData::todo("Verify archive citation dates")
+    );
+
+    // Native .folio JSON round-trip preserves BlockData::Todo.
+    let json = doc.to_folio_json().expect("serialize todo json");
+    let from_json = DocumentBuffer::from_folio_json(&json).expect("deserialize todo json");
+    assert_eq!(from_json.block(0).data, doc.block(0).data);
+    assert_eq!(from_json.block(1).data, doc.block(1).data);
+}
+
+#[test]
+fn todo_block_enforces_single_line_and_supports_live_shortcuts() {
+    // Single-line invariant: newlines inside Todo construction or paste flatten to spaces
+    // and never split the Todo block into multiple blocks.
+    let mut single = DocumentBuffer::from_blocks(vec![BlockData::todo("Line one\nLine two\r\nThree")]);
+    assert_eq!(single.block(0).data, BlockData::todo("Line one Line two Three"));
+    let _ = single.insert_text(DocPos::new(0, 8), "\nExtra\r\nLine");
+    assert_eq!(single.block_count(), 1);
+    assert_eq!(single.block(0).data.block_type(), BlockType::Todo);
+    assert!(!single.block(0).data.editable_text().contains('\n'));
+    assert!(!single.block(0).data.editable_text().contains('\r'));
+
+    // Live typing shortcuts: `/todo `, `!todo `, `> [!todo] `, Quote `[!todo] `, and Enter shortcuts.
+    for prefix in ["/todo ", "!todo ", "> [!todo] "] {
+        let mut live = DocumentBuffer::from_markdown("");
+        live.insert_text(DocPos::ZERO, prefix);
+        let out = live
+            .try_markdown_prefix_shortcut(DocPos::new(0, prefix.len()))
+            .expect("todo prefix shortcut");
+        assert_eq!(out.new_cursor, DocPos::ZERO);
+        assert_eq!(live.block(0).data, BlockData::todo(""));
+    }
+    let mut from_quote = DocumentBuffer::from_blocks(vec![BlockData::quote("[!todo] ")]);
+    assert!(from_quote.try_markdown_prefix_shortcut(DocPos::new(0, 8)).is_some());
+    assert_eq!(from_quote.block(0).data, BlockData::todo(""));
+
+    let mut from_enter = DocumentBuffer::from_blocks(vec![BlockData::text("/todo Fill in climax")]);
+    let enter_out = from_enter.smart_enter(DocPos::new(0, 20), None);
+    assert_eq!(from_enter.block(0).data, BlockData::todo("Fill in climax"));
+    assert_eq!(enter_out.new_cursor, DocPos::new(0, "Fill in climax".len()));
+
+    // Pressing Enter inside an existing Todo keeps the Todo intact and starts a Text block below.
+    let mut stay = DocumentBuffer::from_blocks(vec![BlockData::todo("Draft epilogue")]);
+    let after = stay.smart_enter(DocPos::new(0, 5), None);
+    assert_eq!(stay.block_count(), 2);
+    assert_eq!(stay.block(0).data, BlockData::todo("Draft epilogue"));
+    assert_eq!(stay.block(1).data, BlockData::text(""));
+    assert_eq!(after.new_cursor, DocPos::new(1, 0));
+
+    // Pressing Backspace at offset 0 of a Todo downgrades it to Text preserving its note.
+    let mut back = DocumentBuffer::from_blocks(vec![BlockData::todo("Keep this note")]);
+    let _ = back.smart_backspace(DocPos::ZERO, None);
+    assert_eq!(back.block(0).data, BlockData::text("Keep this note"));
+
+    // Available in both insertable and convertible block-type registries.
+    assert!(BlockType::insertable_all().contains(&BlockType::Todo));
+    assert!(BlockType::convertible_all().contains(&BlockType::Todo));
+
+    // Boundary checks: exact `/todo`, `!todo`, `<!-- TODO -->`, multi-byte UTF-8 comments, and
+    // non-matching prefixes must behave cleanly without panics or false conversions.
+    for (input, expected) in [
+        ("/todo", Some("")),
+        ("!todo", Some("")),
+        ("<!-- TODO -->", Some("")),
+        ("<!-- TODO space note -->", Some("space note")),
+        ("/tod", None),
+        ("/nope", None),
+        ("/todonote", None),
+        ("/éé", None),
+        ("<!-- éé -->", None),
+        ("<!-- hi -->", None),
+    ] {
+        let mut d = DocumentBuffer::from_blocks(vec![BlockData::text(input)]);
+        let _ = d.smart_enter(DocPos::new(0, input.len()), None);
+        match expected {
+            Some(note) => assert_eq!(d.block(0).data, BlockData::todo(note), "input={input}"),
+            None => assert_eq!(d.block(0).data.block_type(), BlockType::Text, "input={input}"),
+        }
+    }
 }

@@ -448,6 +448,18 @@ pub fn export_html(
                     escape_html(proj.display_text.trim())
                 ));
             }
+            BlockData::Todo { .. } => {
+                let proj = folio_core::project_block_data(data, None, resolve);
+                let txt = proj.display_text.trim();
+                body.push_str(&format!(
+                    "<div class=\"todo-block\"><strong>To Do</strong>{}</div>\n",
+                    if txt.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {}", escape_html(txt))
+                    }
+                ));
+            }
             BlockData::Text { .. } => {
                 let proj = folio_core::project_block_data(data, None, resolve);
                 let txt = proj.display_text.trim();

@@ -17,8 +17,10 @@ pub use block_cache::{
     BULLET_INDENT_PX, BlockCacheKey, BlockCacheLookup, BlockCacheStage, BlockCacheStats,
     CALLOUT_BLOCK_GAP_PX, CALLOUT_BOTTOM_PAD_PX, CALLOUT_HEADER_H_PX, CALLOUT_PAD_X_PX,
     DEFAULT_FULL_LIMIT, DEFAULT_SHAPED_LIMIT, FullBlockPayload, NUMBERED_INDENT_PX,
-    QUOTE_INDENT_PX, SharedBlockCache, callout_total_height, clamped_frame_typography,
-    effective_block_typography, hash_typography_config,
+    QUOTE_INDENT_PX, SharedBlockCache, TODO_BLOCK_GAP_PX, TODO_BOTTOM_PAD_PX, TODO_BOX_MIN_H_PX,
+    TODO_NOTE_Y_PX, TODO_PAD_X_PX, callout_total_height, clamped_frame_typography,
+    effective_block_typography, hash_typography_config, measured_prose_block_height,
+    todo_total_height,
 };
 pub use convergence::{
     CONVERGENCE_LARGE_DOC_RADIUS, CitationLabelsProvider, ConvergenceJob, ConvergenceScope,

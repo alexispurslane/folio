@@ -886,3 +886,90 @@ fn gfm_callouts_render_tinted_surfaces_vector_icons_and_doc_map_silhouettes() {
         assert!(!map.blocks[i].words.is_empty());
     }
 }
+
+#[test]
+fn todo_block_renders_warning_outline_centered_cone_single_line_note_and_doc_map_box() {
+    use folio_core::{BlockData, BlockType, DocumentBuffer, EditorSession};
+    use folio_ui::{DocumentMapBlockKind, DocumentMapItemVisual, build_document_map, compute_document_map_layout};
+
+    let fonts = FontLibrary::load_default();
+    let mut layout = ParagraphLayoutEngine::new(fonts);
+    let mut atlas = GlyphAtlas::new(512, 512);
+    let cache = UiBlockCache::default();
+
+    let mut doc = DocumentBuffer::from_blocks(vec![
+        BlockData::todo(""),
+        BlockData::todo("Draft the harbor arrival scene before chapter four"),
+    ]);
+    let session = EditorSession::new();
+
+    for theme in PaperTheme::all() {
+        let params = DocumentFrameParams {
+            viewport_width: 900.0,
+            viewport_height: 800.0,
+            scroll_y: 0.0,
+            scale_factor: 1.0,
+            theme,
+            surface: folio_ui::PaneSurface::Paper,
+            typo: TypographyConfig::default(),
+            raster_mode: RasterMode::Grayscale,
+            focus_dimming: FocusDimmingMode::Off,
+            show_caret: false,
+            typewriter_scroll: false,
+            selected_blocks: Default::default(),
+            dragging_block: None,
+            drop_indicator_y: None,
+            ime_preedit: None,
+            image_dimensions: Default::default(),
+            labels_epoch: 0,
+            spell: Default::default(),
+            search_highlights: None,
+        };
+        let frame = build_document_frame(
+            &mut doc,
+            &session,
+            FrameRenderResources {
+                layout_engine: &mut layout,
+                math_engine: None,
+                atlas: &mut atlas,
+                block_cache: &cache,
+            },
+            &params,
+            |_| None,
+        );
+        assert_eq!(frame.block_rects.len(), 2);
+        assert_eq!(frame.block_rects[0].block_type, BlockType::Todo);
+        assert_eq!(frame.block_rects[1].block_type, BlockType::Todo);
+        // Medium-paragraph-sized height (>= 108 px box + 12 px gap = 120 px).
+        assert!(frame.block_rects[0].height >= 120.0);
+        assert!(frame.block_rects[1].height >= 120.0);
+
+        let tc = theme.palette().todo_colors();
+        assert!(
+            frame.quads.iter().any(|q| q.kind == 0 && q.fg_color == tc.surface_tint),
+            "{theme:?} Todo must emit warning-tinted surface"
+        );
+        assert!(
+            frame.quads.iter().any(|q| q.kind == 0 && (q.fg_color == tc.outline || q.fg_color == tc.active_outline)),
+            "{theme:?} Todo must emit warning outline border"
+        );
+        assert!(
+            frame.quads.iter().any(|q| q.kind == 1 && q.fg_color == tc.cone_orange),
+            "{theme:?} Todo must emit centered orange traffic cone vector layer"
+        );
+        assert!(
+            frame.quads.iter().any(|q| q.kind == 1 && q.fg_color == tc.cone_stripe),
+            "{theme:?} Todo must emit reflective stripe vector layer"
+        );
+    }
+
+    let map = build_document_map(&doc, &[], &Default::default());
+    assert_eq!(map.blocks.len(), 2);
+    assert_eq!(map.blocks[0].kind, DocumentMapBlockKind::Todo);
+    assert_eq!(map.blocks[1].kind, DocumentMapBlockKind::Todo);
+    let laid = compute_document_map_layout(&map, &Default::default(), 220.0);
+    assert!(matches!(
+        laid.items[0].visual,
+        DocumentMapItemVisual::Todo { height, .. } if height >= 24.0
+    ));
+}

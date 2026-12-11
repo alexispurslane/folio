@@ -5,6 +5,7 @@
 //! tables, images, dividers, and bibliography entries), collapsible heading subtrees,
 //! a live viewport reading bracket, and optional Search/Spelling match highlights.
 
+mod draw_blocks;
 mod virtual_map;
 mod widget;
 
@@ -47,6 +48,7 @@ pub enum DocumentMapBlockKind {
     Paragraph,
     Quote,
     Callout { kind: CalloutKind },
+    Todo,
     BulletItem,
     NumberedItem,
     Code { line_count: u8 },
@@ -107,6 +109,11 @@ pub enum DocumentMapItemVisual {
         kind: CalloutKind,
         x: f32,
         width: f32,
+    },
+    Todo {
+        x: f32,
+        width: f32,
+        height: f32,
     },
     BulletItem {
         marker_x: f32,
@@ -262,6 +269,7 @@ pub(super) fn classify_block_kind(
         BlockData::Text { .. } => DocumentMapBlockKind::Paragraph,
         BlockData::Quote { .. } => DocumentMapBlockKind::Quote,
         BlockData::Callout { kind, .. } => DocumentMapBlockKind::Callout { kind: *kind },
+        BlockData::Todo { .. } => DocumentMapBlockKind::Todo,
         BlockData::BulletItem { .. } => DocumentMapBlockKind::BulletItem,
         BlockData::NumberedItem { .. } => DocumentMapBlockKind::NumberedItem,
         BlockData::Code { code, .. } => {
@@ -685,6 +693,17 @@ fn layout_non_prose_map_item(
             let w = (avail_w * 0.45).max(32.0);
             let x = block_x + (avail_w - w) * 0.5;
             Some((y_top + 9.0, DocumentMapItemVisual::Divider { x, width: w }))
+        }
+        DocumentMapBlockKind::Todo => {
+            let h = 28.0;
+            Some((
+                y_top + h,
+                DocumentMapItemVisual::Todo {
+                    x: block_x,
+                    width: avail_w,
+                    height: h,
+                },
+            ))
         }
         _ => None,
     }

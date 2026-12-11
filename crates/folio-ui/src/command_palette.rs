@@ -114,10 +114,12 @@ pub enum PaletteCommandId {
     TurnIntoCalloutImportant,
     TurnIntoCalloutWarning,
     TurnIntoCalloutCaution,
+    TurnIntoTodo,
     TurnIntoBullet,
     TurnIntoNumbered,
     TurnIntoCode,
     TurnIntoLatex,
+    InsertTodo,
     InsertHorizontalRule,
     InsertImage,
 
@@ -598,6 +600,16 @@ pub const PALETTE_COMMANDS: &[PaletteCommandSpec] = &[
         default_rank: 50,
     },
     PaletteCommandSpec {
+        id: PaletteCommandId::TurnIntoTodo,
+        key: "block.turn_todo",
+        label: "Turn Block Into To Do",
+        keywords: "convert todo placeholder cone warning missing section",
+        ui_path: Some("Block Menu > Turn into"),
+        cua_shortcut: None,
+        emacs_shortcut: None,
+        default_rank: 50,
+    },
+    PaletteCommandSpec {
         id: PaletteCommandId::TurnIntoBullet,
         key: "block.turn_bullet",
         label: "Turn Block Into Bullet List",
@@ -636,6 +648,16 @@ pub const PALETTE_COMMANDS: &[PaletteCommandSpec] = &[
         cua_shortcut: None,
         emacs_shortcut: None,
         default_rank: 54,
+    },
+    PaletteCommandSpec {
+        id: PaletteCommandId::InsertTodo,
+        key: "block.insert_todo",
+        label: "Insert To Do Block",
+        keywords: "todo placeholder cone warning missing draft section",
+        ui_path: Some("Insert Block"),
+        cua_shortcut: None,
+        emacs_shortcut: None,
+        default_rank: 55,
     },
     PaletteCommandSpec {
         id: PaletteCommandId::InsertHorizontalRule,
@@ -1290,12 +1312,14 @@ fn block_or_file_message(id: PaletteCommandId, ctx: &PaletteContext) -> Option<M
         PaletteCommandId::TurnIntoCalloutCaution => {
             Message::BlockMenuConvert(p, b, BlockType::CalloutCaution)
         }
+        PaletteCommandId::TurnIntoTodo => Message::BlockMenuConvert(p, b, BlockType::Todo),
         PaletteCommandId::TurnIntoBullet => Message::BlockMenuConvert(p, b, BlockType::BulletItem),
         PaletteCommandId::TurnIntoNumbered => {
             Message::BlockMenuConvert(p, b, BlockType::NumberedItem)
         }
         PaletteCommandId::TurnIntoCode => Message::BlockMenuConvert(p, b, BlockType::Code),
         PaletteCommandId::TurnIntoLatex => Message::BlockMenuConvert(p, b, BlockType::Latex),
+        PaletteCommandId::InsertTodo => Message::InsertBlockType(p, b, BlockType::Todo),
         PaletteCommandId::InsertHorizontalRule => {
             Message::InsertBlockType(p, b, BlockType::Divider)
         }

@@ -46,12 +46,22 @@ impl QuadSink {
     }
 
     pub(super) fn push_frame_border(&mut self, rect: Rect, border_col: [f32; 4], scale: f32) {
+        self.push_frame_border_width(rect, 1.0, border_col, scale);
+    }
+
+    pub(super) fn push_frame_border_width(
+        &mut self,
+        rect: Rect,
+        thickness: f32,
+        border_col: [f32; 4],
+        scale: f32,
+    ) {
         self.push_rect(
             Rect {
                 x: rect.x,
                 y: rect.y,
                 width: rect.width,
-                height: 1.0,
+                height: thickness,
             },
             border_col,
             scale,
@@ -59,9 +69,9 @@ impl QuadSink {
         self.push_rect(
             Rect {
                 x: rect.x,
-                y: rect.y + rect.height - 1.0,
+                y: rect.y + rect.height - thickness,
                 width: rect.width,
-                height: 1.0,
+                height: thickness,
             },
             border_col,
             scale,
@@ -70,7 +80,7 @@ impl QuadSink {
             Rect {
                 x: rect.x,
                 y: rect.y,
-                width: 1.0,
+                width: thickness,
                 height: rect.height,
             },
             border_col,
@@ -78,9 +88,9 @@ impl QuadSink {
         );
         self.push_rect(
             Rect {
-                x: rect.x + rect.width - 1.0,
+                x: rect.x + rect.width - thickness,
                 y: rect.y,
-                width: 1.0,
+                width: thickness,
                 height: rect.height,
             },
             border_col,

@@ -136,6 +136,7 @@ fn model_block_to_block_data(b: &ModelBlock) -> folio_core::BlockData {
         }
         BlockType::CalloutWarning => BlockData::callout(folio_core::CalloutKind::Warning, &b.text),
         BlockType::CalloutCaution => BlockData::callout(folio_core::CalloutKind::Caution, &b.text),
+        BlockType::Todo => BlockData::todo(&b.text),
         BlockType::Code => BlockData::code("", &b.text),
         BlockType::Latex => BlockData::latex(&b.text),
         BlockType::Divider => BlockData::Divider,

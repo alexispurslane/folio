@@ -10,6 +10,24 @@ use std::ops::Range;
 /// Default logical line height (pixels) used to estimate heading heights.
 const ESTIMATED_HEADING_LINE_HEIGHT_PX: f32 = 29.0;
 
+macro_rules! match_primary_block_text {
+    ($this:expr) => {
+        match $this {
+            Self::Text { text }
+            | Self::Heading { text, .. }
+            | Self::BulletItem { text }
+            | Self::NumberedItem { text }
+            | Self::Quote { text }
+            | Self::Callout { text, .. }
+            | Self::Todo { text }
+            | Self::BibliographyEntry { text, .. } => Some(text),
+            Self::Code { code, .. } => Some(code),
+            Self::Latex { tex } => Some(tex),
+            Self::Image { .. } | Self::Table { .. } | Self::Divider => None,
+        }
+    };
+}
+
 /// GitHub Flavored Markdown (GFM) alert/callout variant (`> [!NOTE]` .. `> [!CAUTION]`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -96,6 +114,7 @@ pub enum BlockType {
     CalloutImportant,
     CalloutWarning,
     CalloutCaution,
+    Todo,
     Code,
     Latex,
     Image,
@@ -137,12 +156,13 @@ impl BlockType {
             Self::CalloutImportant,
             Self::CalloutWarning,
             Self::CalloutCaution,
+            Self::Todo,
         ]
     }
 
     /// Block types presented in the gripper "Turn into" menu.
     pub fn convertible_all() -> &'static [Self] {
-        const ALL: [BlockType; 15] = [
+        const ALL: [BlockType; 16] = [
             BlockType::Text,
             BlockType::Heading1,
             BlockType::Heading2,
@@ -150,6 +170,7 @@ impl BlockType {
             BlockType::BulletItem,
             BlockType::NumberedItem,
             BlockType::Quote,
+            BlockType::Todo,
             BlockType::Code,
             BlockType::Latex,
             BlockType::Divider,
@@ -179,6 +200,7 @@ impl BlockType {
             Self::CalloutImportant => "Important Callout",
             Self::CalloutWarning => "Warning Callout",
             Self::CalloutCaution => "Caution Callout",
+            Self::Todo => "To Do",
             Self::Code => "Code Block",
             Self::Latex => "LaTeX Math",
             Self::Image => "Image",
@@ -205,6 +227,7 @@ impl BlockType {
             Self::CalloutImportant => "IMP",
             Self::CalloutWarning => "WARN",
             Self::CalloutCaution => "CAUT",
+            Self::Todo => "TODO",
             Self::Code => "</>",
             Self::Latex => "∑",
             Self::Image => "IMG",
@@ -273,6 +296,9 @@ impl BlockType {
                 kind: CalloutKind::Caution,
                 text: BlockText::new(),
             },
+            Self::Todo => BlockData::Todo {
+                text: BlockText::new(),
+            },
             Self::Code => BlockData::Code {
                 language: String::new(),
                 code: BlockText::new(),
@@ -325,6 +351,10 @@ pub enum BlockData {
     },
     Callout {
         kind: CalloutKind,
+        text: BlockText,
+    },
+    Todo {
+        #[serde(default)]
         text: BlockText,
     },
     Code {
@@ -397,6 +427,12 @@ impl BlockData {
         }
     }
 
+    pub fn todo(s: impl AsRef<str>) -> Self {
+        Self::Todo {
+            text: BlockText::from(sanitize_single_line(s.as_ref())),
+        }
+    }
+
     pub fn code(language: impl Into<String>, s: impl AsRef<str>) -> Self {
         Self::Code {
             language: language.into(),
@@ -432,6 +468,7 @@ impl BlockData {
             Self::NumberedItem { .. } => BlockType::NumberedItem,
             Self::Quote { .. } => BlockType::Quote,
             Self::Callout { kind, .. } => kind.block_type(),
+            Self::Todo { .. } => BlockType::Todo,
             Self::Code { .. } => BlockType::Code,
             Self::Latex { .. } => BlockType::Latex,
             Self::Image { .. } => BlockType::Image,
@@ -450,6 +487,7 @@ impl BlockData {
                 | Self::NumberedItem { .. }
                 | Self::Quote { .. }
                 | Self::Callout { .. }
+                | Self::Todo { .. }
         )
     }
 
@@ -460,135 +498,99 @@ impl BlockData {
         )
     }
 
+    fn primary_block_text(&self) -> Option<&BlockText> {
+        match_primary_block_text!(self)
+    }
+
+    fn primary_block_text_mut(&mut self) -> Option<&mut BlockText> {
+        match_primary_block_text!(self)
+    }
+
     /// Returns whether this block counts as a non-empty content block for status-bar stats.
     pub fn is_non_empty(&self) -> bool {
         match self {
-            Self::Divider => true,
+            Self::Divider | Self::Todo { .. } => true,
             Self::Table { headers, rows, .. } => !headers.is_empty() || !rows.is_empty(),
             Self::Image { path, alt, .. } => !path.is_empty() || !alt.is_empty(),
-            Self::Text { text }
-            | Self::Heading { text, .. }
-            | Self::BulletItem { text }
-            | Self::NumberedItem { text }
-            | Self::Quote { text }
-            | Self::Callout { text, .. }
-            | Self::BibliographyEntry { text, .. } => text.has_non_whitespace(),
-            Self::Code { code, .. } => code.has_non_whitespace(),
-            Self::Latex { tex } => tex.has_non_whitespace(),
+            _ => self
+                .primary_block_text()
+                .is_some_and(BlockText::has_non_whitespace),
         }
     }
 
     /// Borrows the persistent `BlockText` directly in O(1) for text-bearing blocks.
     pub fn editable_block_text(&self) -> Cow<'_, BlockText> {
+        if let Some(bt) = self.primary_block_text() {
+            return Cow::Borrowed(bt);
+        }
         match self {
-            Self::Text { text }
-            | Self::Heading { text, .. }
-            | Self::BulletItem { text }
-            | Self::NumberedItem { text }
-            | Self::Quote { text }
-            | Self::Callout { text, .. }
-            | Self::BibliographyEntry { text, .. } => Cow::Borrowed(text),
-            Self::Code { code, .. } => Cow::Borrowed(code),
-            Self::Latex { tex } => Cow::Borrowed(tex),
             Self::Image {
                 alt,
                 path,
                 raw_edit,
-            } => {
-                if let Some(raw) = raw_edit {
-                    Cow::Borrowed(raw)
-                } else {
-                    Cow::Owned(BlockText::from(format!("![{alt}]({path})")))
-                }
-            }
+            } => raw_edit
+                .as_ref()
+                .map_or_else(|| Cow::Owned(BlockText::from(format!("![{alt}]({path})"))), Cow::Borrowed),
             Self::Table {
                 headers,
                 rows,
                 raw_edit,
-            } => {
-                if let Some(raw) = raw_edit {
-                    Cow::Borrowed(raw)
-                } else {
-                    Cow::Owned(BlockText::from(format_table_editable(headers, rows)))
-                }
-            }
-            Self::Divider => Cow::Owned(BlockText::new()),
+            } => raw_edit.as_ref().map_or_else(
+                || Cow::Owned(BlockText::from(format_table_editable(headers, rows))),
+                Cow::Borrowed,
+            ),
+            _ => Cow::Owned(BlockText::new()),
         }
     }
 
     /// Borrows or constructs a `Rope` view of the editable text (O(1) for promoted blocks).
     pub fn editable_rope(&self) -> Cow<'_, Rope> {
+        if let Some(bt) = self.primary_block_text() {
+            return bt.to_rope_cow();
+        }
         match self {
-            Self::Text { text }
-            | Self::Heading { text, .. }
-            | Self::BulletItem { text }
-            | Self::NumberedItem { text }
-            | Self::Quote { text }
-            | Self::Callout { text, .. }
-            | Self::BibliographyEntry { text, .. } => text.to_rope_cow(),
-            Self::Code { code, .. } => code.to_rope_cow(),
-            Self::Latex { tex } => tex.to_rope_cow(),
             Self::Image {
                 alt,
                 path,
                 raw_edit,
-            } => {
-                if let Some(raw) = raw_edit {
-                    raw.to_rope_cow()
-                } else {
-                    Cow::Owned(Rope::from_str(&format!("![{alt}]({path})")))
-                }
-            }
+            } => raw_edit.as_ref().map_or_else(
+                || Cow::Owned(Rope::from_str(&format!("![{alt}]({path})"))),
+                BlockText::to_rope_cow,
+            ),
             Self::Table {
                 headers,
                 rows,
                 raw_edit,
-            } => {
-                if let Some(raw) = raw_edit {
-                    raw.to_rope_cow()
-                } else {
-                    Cow::Owned(Rope::from_str(&format_table_editable(headers, rows)))
-                }
-            }
-            Self::Divider => Cow::Owned(Rope::new()),
+            } => raw_edit.as_ref().map_or_else(
+                || Cow::Owned(Rope::from_str(&format_table_editable(headers, rows))),
+                BlockText::to_rope_cow,
+            ),
+            _ => Cow::Owned(Rope::new()),
         }
     }
 
     /// Returns a `&str` borrow in O(1) when stored contiguously, or allocates if split across rope chunks.
     pub fn editable_text(&self) -> Cow<'_, str> {
+        if let Some(bt) = self.primary_block_text() {
+            return bt.as_cow();
+        }
         match self {
-            Self::Text { text }
-            | Self::Heading { text, .. }
-            | Self::BulletItem { text }
-            | Self::NumberedItem { text }
-            | Self::Quote { text }
-            | Self::Callout { text, .. }
-            | Self::BibliographyEntry { text, .. } => text.as_cow(),
-            Self::Code { code, .. } => code.as_cow(),
-            Self::Latex { tex } => tex.as_cow(),
             Self::Image {
                 alt,
                 path,
                 raw_edit,
-            } => {
-                if let Some(raw) = raw_edit {
-                    raw.as_cow()
-                } else {
-                    Cow::Owned(format!("![{alt}]({path})"))
-                }
-            }
+            } => raw_edit
+                .as_ref()
+                .map_or_else(|| Cow::Owned(format!("![{alt}]({path})")), BlockText::as_cow),
             Self::Table {
                 headers,
                 rows,
                 raw_edit,
-            } => {
-                if let Some(raw) = raw_edit {
-                    raw.as_cow()
-                } else {
-                    Cow::Owned(format_table_editable(headers, rows))
-                }
-            }
-            Self::Divider => Cow::Borrowed(""),
+            } => raw_edit.as_ref().map_or_else(
+                || Cow::Owned(format_table_editable(headers, rows)),
+                BlockText::as_cow,
+            ),
+            _ => Cow::Borrowed(""),
         }
     }
 
@@ -599,55 +601,34 @@ impl BlockData {
 
     /// Zero-allocation check for whether this block's editable text contains `"[@"`.
     pub fn contains_citation_start(&self) -> bool {
-        match self {
-            Self::Text { text }
-            | Self::Heading { text, .. }
-            | Self::BulletItem { text }
-            | Self::NumberedItem { text }
-            | Self::Quote { text }
-            | Self::Callout { text, .. }
-            | Self::BibliographyEntry { text, .. } => text.contains_citation_start(),
-            Self::Code { code, .. } => code.contains_citation_start(),
-            Self::Latex { tex } => tex.contains_citation_start(),
-            _ => self.editable_text().contains("[@"),
+        if let Some(bt) = self.primary_block_text() {
+            return bt.contains_citation_start();
         }
+        self.editable_text().contains("[@")
     }
 
     /// O(1) UTF-8 byte length of the editable text.
     pub fn editable_len(&self) -> usize {
+        if let Some(bt) = self.primary_block_text() {
+            return bt.len_bytes();
+        }
         match self {
-            Self::Text { text }
-            | Self::Heading { text, .. }
-            | Self::BulletItem { text }
-            | Self::NumberedItem { text }
-            | Self::Quote { text }
-            | Self::Callout { text, .. }
-            | Self::BibliographyEntry { text, .. } => text.len_bytes(),
-            Self::Code { code, .. } => code.len_bytes(),
-            Self::Latex { tex } => tex.len_bytes(),
             Self::Image {
                 alt,
                 path,
                 raw_edit,
-            } => {
-                if let Some(raw) = raw_edit {
-                    raw.len_bytes()
-                } else {
-                    alt.len() + path.len() + 5
-                }
-            }
+            } => raw_edit
+                .as_ref()
+                .map_or_else(|| alt.len() + path.len() + 5, BlockText::len_bytes),
             Self::Table {
                 headers,
                 rows,
                 raw_edit,
-            } => {
-                if let Some(raw) = raw_edit {
-                    raw.len_bytes()
-                } else {
-                    format_table_editable(headers, rows).len()
-                }
-            }
-            Self::Divider => 0,
+            } => raw_edit.as_ref().map_or_else(
+                || format_table_editable(headers, rows).len(),
+                BlockText::len_bytes,
+            ),
+            _ => 0,
         }
     }
 
@@ -658,25 +639,11 @@ impl BlockData {
         byte_range: Range<usize>,
         replacement: &str,
     ) -> (String, Option<isize>) {
+        if let Some(bt) = self.primary_block_text_mut() {
+            let (rem, delta) = bt.replace_range_incremental(byte_range, replacement);
+            return (rem, Some(delta));
+        }
         match self {
-            Self::Text { text }
-            | Self::Heading { text, .. }
-            | Self::BulletItem { text }
-            | Self::NumberedItem { text }
-            | Self::Quote { text }
-            | Self::Callout { text, .. }
-            | Self::BibliographyEntry { text, .. } => {
-                let (rem, delta) = text.replace_range_incremental(byte_range, replacement);
-                (rem, Some(delta))
-            }
-            Self::Code { code, .. } => {
-                let (rem, delta) = code.replace_range_incremental(byte_range, replacement);
-                (rem, Some(delta))
-            }
-            Self::Latex { tex } => {
-                let (rem, delta) = tex.replace_range_incremental(byte_range, replacement);
-                (rem, Some(delta))
-            }
             Self::Image {
                 alt,
                 path,
@@ -707,7 +674,7 @@ impl BlockData {
                 }
                 (rem, None)
             }
-            Self::Divider => (String::new(), Some(0)),
+            _ => (String::new(), Some(0)),
         }
     }
 
@@ -766,7 +733,8 @@ impl BlockData {
             | Self::BulletItem { text }
             | Self::NumberedItem { text }
             | Self::Quote { text }
-            | Self::Callout { text, .. } => text.count_words(),
+            | Self::Callout { text, .. }
+            | Self::Todo { text } => text.count_words(),
             Self::Code { code, .. } => code.count_words(),
             Self::Latex { tex } => tex.count_words(),
             Self::BibliographyEntry { text, .. } => text.count_words(),
@@ -814,6 +782,18 @@ impl BlockData {
                         out.push_str("\n> ");
                         out.push_str(line);
                     }
+                }
+            }
+            Self::Todo { text } => {
+                let cow = text.as_cow();
+                let trimmed = cow.trim();
+                if trimmed.is_empty() {
+                    out.push_str("<!-- TODO -->");
+                } else {
+                    let safe = sanitize_single_line(trimmed).replace("-->", "-- >");
+                    out.push_str("<!-- TODO: ");
+                    out.push_str(&safe);
+                    out.push_str(" -->");
                 }
             }
             Self::Code { language, code } => {
@@ -880,6 +860,7 @@ impl BlockData {
                 lines * ESTIMATED_HEADING_LINE_HEIGHT_PX * scale + 28.0
             }
             Self::Callout { text, .. } => estimate_block_height_px(text.len_bytes()) + 48.0,
+            Self::Todo { .. } => 120.0,
             _ => estimate_block_height_px(self.editable_len()),
         }
     }
@@ -974,6 +955,7 @@ pub(super) fn make_block_with_text(
             kind: CalloutKind::Caution,
             text,
         },
+        BlockType::Todo => BlockData::todo(text.as_cow()),
         BlockType::Code => BlockData::Code {
             language: match existing {
                 BlockData::Code { language, .. } => language.clone(),
@@ -1092,4 +1074,26 @@ pub(super) fn parse_image_markdown(raw: &str) -> Option<(String, String)> {
     let after = &rest[close_bracket + 2..];
     let path = after.strip_suffix(')')?.to_owned();
     Some((alt, path))
+}
+
+/// Replaces `\r\n`, `\r`, and `\n` with single ASCII spaces so single-line blocks (such as
+/// `BlockData::Todo`) never store embedded line breaks.
+pub(super) fn sanitize_single_line(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_cr = false;
+    for ch in s.chars() {
+        if ch == '\r' {
+            out.push(' ');
+            prev_cr = true;
+        } else if ch == '\n' {
+            if !prev_cr {
+                out.push(' ');
+            }
+            prev_cr = false;
+        } else {
+            out.push(ch);
+            prev_cr = false;
+        }
+    }
+    out
 }

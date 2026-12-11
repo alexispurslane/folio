@@ -1,3 +1,7 @@
+use super::draw_blocks::{
+    draw_code_item, draw_image_item, draw_latex_item, draw_table_item, draw_todo_item,
+    fill_bordered_quad, fill_simple_quad,
+};
 use super::virtual_map::{
     CollapsedIndex, DocumentMapBacking, DocumentMapCamera, DocumentMapFrame, DocumentMapSource,
     DocumentMapViewport, VIEWPORT_HANDLE_HIT_W, WordPillLru,
@@ -212,62 +216,20 @@ impl<Message> UnifiedDocumentMap<Message> {
     }
 }
 
-struct DrawPalette {
-    palette: ThemePalette,
-    ink: Color,
-    muted_ink: Color,
-    pill_normal: Color,
-    border: Color,
-    paper: Color,
-    code_bg: Color,
-    chrome_bg: Color,
-    accent: Color,
-    highlight: Color,
-    focus_bg: Color,
-    show_highlights: bool,
-    focused_match_idx: Option<usize>,
-}
-
-fn fill_simple_quad<Renderer: iced::advanced::graphics::core::Renderer>(
-    renderer: &mut Renderer,
-    bounds: Rectangle,
-    color: Color,
-    radius: f32,
-) {
-    renderer.fill_quad(
-        Quad {
-            bounds,
-            border: Border {
-                radius: radius.into(),
-                ..Border::default()
-            },
-            shadow: Shadow::default(),
-            snap: true,
-        },
-        Background::Color(color),
-    );
-}
-
-fn fill_bordered_quad<Renderer: iced::advanced::graphics::core::Renderer>(
-    renderer: &mut Renderer,
-    bounds: Rectangle,
-    fill: Color,
-    border_col: Color,
-    radius: f32,
-) {
-    renderer.fill_quad(
-        Quad {
-            bounds,
-            border: Border {
-                color: border_col,
-                width: 1.0,
-                radius: radius.into(),
-            },
-            shadow: Shadow::default(),
-            snap: true,
-        },
-        Background::Color(fill),
-    );
+pub(super) struct DrawPalette {
+    pub(super) palette: ThemePalette,
+    pub(super) ink: Color,
+    pub(super) muted_ink: Color,
+    pub(super) pill_normal: Color,
+    pub(super) border: Color,
+    pub(super) paper: Color,
+    pub(super) code_bg: Color,
+    pub(super) chrome_bg: Color,
+    pub(super) accent: Color,
+    pub(super) highlight: Color,
+    pub(super) focus_bg: Color,
+    pub(super) show_highlights: bool,
+    pub(super) focused_match_idx: Option<usize>,
 }
 
 fn draw_chevron_quads<Renderer: iced::advanced::graphics::core::Renderer>(
@@ -625,222 +587,6 @@ fn draw_heading_item<Renderer>(
     }
 }
 
-fn draw_code_item<Renderer: iced::advanced::graphics::core::Renderer>(
-    renderer: &mut Renderer,
-    rect: Rectangle,
-    line_count: u8,
-    hit: (bool, bool),
-    dp: &DrawPalette,
-) {
-    let (is_hit, is_focus) = hit;
-    let fill = if is_focus {
-        dp.focus_bg
-    } else if is_hit {
-        Color::from_rgba(dp.highlight.r, dp.highlight.g, dp.highlight.b, 0.16)
-    } else {
-        dp.code_bg
-    };
-    let border = if is_focus {
-        dp.accent
-    } else if is_hit {
-        dp.highlight
-    } else {
-        dp.border
-    };
-    fill_bordered_quad(renderer, rect, fill, border, 4.0);
-
-    let vis_lines = line_count.clamp(2, 5);
-    let inner_w = (rect.width - 12.0).max(12.0);
-    let widths = [0.58_f32, 0.78, 0.44, 0.68, 0.36];
-    let indents = [0.0_f32, 8.0, 8.0, 4.0, 0.0];
-    let bar_col = if is_hit { dp.highlight } else { dp.pill_normal };
-    for i in 0..usize::from(vis_lines) {
-        let bw = (inner_w * widths[i % widths.len()]).max(10.0);
-        let bx = rect.x + 6.0 + indents[i % indents.len()].min(inner_w * 0.25);
-        let by = rect.y + 4.5 + (i as f32) * 4.5;
-        fill_simple_quad(
-            renderer,
-            Rectangle::new(Point::new(bx, by), Size::new(bw, 2.5)),
-            bar_col,
-            1.25,
-        );
-    }
-}
-
-fn draw_latex_item<Renderer: iced::advanced::graphics::core::Renderer>(
-    renderer: &mut Renderer,
-    rect: Rectangle,
-    hit: (bool, bool),
-    dp: &DrawPalette,
-) {
-    let (is_hit, is_focus) = hit;
-    let fill = if is_focus {
-        dp.focus_bg
-    } else if is_hit {
-        Color::from_rgba(dp.highlight.r, dp.highlight.g, dp.highlight.b, 0.16)
-    } else {
-        dp.chrome_bg
-    };
-    let border = if is_focus {
-        dp.accent
-    } else if is_hit {
-        dp.highlight
-    } else {
-        dp.border
-    };
-    fill_bordered_quad(renderer, rect, fill, border, 4.0);
-
-    let seg_col = if is_hit {
-        dp.highlight
-    } else {
-        Color::from_rgba(dp.muted_ink.r, dp.muted_ink.g, dp.muted_ink.b, 0.55)
-    };
-    let cy = rect.y + rect.height * 0.5 - 1.5;
-    let total_w = (rect.width * 0.46).clamp(32.0, 74.0);
-    let start_x = rect.x + (rect.width - total_w) * 0.5;
-    let w1 = total_w * 0.28;
-    let w2 = total_w * 0.36;
-    let w3 = total_w * 0.22;
-    fill_simple_quad(
-        renderer,
-        Rectangle::new(Point::new(start_x, cy), Size::new(w1, 3.0)),
-        seg_col,
-        1.5,
-    );
-    fill_simple_quad(
-        renderer,
-        Rectangle::new(Point::new(start_x + w1 + 4.0, cy), Size::new(w2, 3.0)),
-        seg_col,
-        1.5,
-    );
-    fill_simple_quad(
-        renderer,
-        Rectangle::new(Point::new(start_x + w1 + w2 + 8.0, cy), Size::new(w3, 3.0)),
-        seg_col,
-        1.5,
-    );
-}
-
-fn draw_table_item<Renderer: iced::advanced::graphics::core::Renderer>(
-    renderer: &mut Renderer,
-    rect: Rectangle,
-    dims: (u8, u8),
-    hit: (bool, bool),
-    dp: &DrawPalette,
-) {
-    let (rows, cols) = dims;
-    let (is_hit, is_focus) = hit;
-    let border = if is_focus {
-        dp.accent
-    } else if is_hit {
-        dp.highlight
-    } else {
-        dp.border
-    };
-    let header_fill = if is_focus {
-        dp.focus_bg
-    } else if is_hit {
-        Color::from_rgba(dp.highlight.r, dp.highlight.g, dp.highlight.b, 0.20)
-    } else {
-        dp.chrome_bg
-    };
-    fill_bordered_quad(renderer, rect, dp.paper, border, 3.0);
-
-    let vis_rows = usize::from(rows.clamp(1, 4)) + 1;
-    let vis_cols = usize::from(cols.clamp(2, 5));
-    let row_h = (rect.height - 2.0) / (vis_rows as f32);
-    fill_simple_quad(
-        renderer,
-        Rectangle::new(
-            Point::new(rect.x + 1.0, rect.y + 1.0),
-            Size::new((rect.width - 2.0).max(1.0), row_h),
-        ),
-        header_fill,
-        1.5,
-    );
-    for r in 1..vis_rows {
-        let ly = rect.y + 1.0 + (r as f32) * row_h;
-        fill_simple_quad(
-            renderer,
-            Rectangle::new(
-                Point::new(rect.x + 1.0, ly),
-                Size::new((rect.width - 2.0).max(1.0), 1.0),
-            ),
-            dp.border,
-            0.0,
-        );
-    }
-    let col_w = (rect.width - 2.0) / (vis_cols as f32);
-    for c in 1..vis_cols {
-        let lx = rect.x + 1.0 + (c as f32) * col_w;
-        fill_simple_quad(
-            renderer,
-            Rectangle::new(
-                Point::new(lx, rect.y + 1.0),
-                Size::new(1.0, (rect.height - 2.0).max(1.0)),
-            ),
-            dp.border,
-            0.0,
-        );
-    }
-}
-
-fn draw_image_item<Renderer: iced::advanced::graphics::core::Renderer>(
-    renderer: &mut Renderer,
-    rect: Rectangle,
-    hit: (bool, bool),
-    dp: &DrawPalette,
-) {
-    let (is_hit, is_focus) = hit;
-    let border = if is_focus {
-        dp.accent
-    } else if is_hit {
-        dp.highlight
-    } else {
-        dp.border
-    };
-    fill_bordered_quad(renderer, rect, dp.chrome_bg, border, 4.0);
-
-    // Subtle geometric horizon + sun dot silhouette inside the frame.
-    let sil = Color::from_rgba(dp.muted_ink.r, dp.muted_ink.g, dp.muted_ink.b, 0.28);
-    let inner_x = rect.x + 6.0;
-    let inner_w = (rect.width - 12.0).max(8.0);
-    let base_y = rect.y + rect.height - 5.0;
-    fill_simple_quad(
-        renderer,
-        Rectangle::new(Point::new(inner_x, base_y), Size::new(inner_w, 2.0)),
-        sil,
-        1.0,
-    );
-    fill_simple_quad(
-        renderer,
-        Rectangle::new(
-            Point::new(inner_x + inner_w * 0.14, base_y - 4.0),
-            Size::new(inner_w * 0.34, 4.0),
-        ),
-        sil,
-        1.5,
-    );
-    fill_simple_quad(
-        renderer,
-        Rectangle::new(
-            Point::new(inner_x + inner_w * 0.48, base_y - 6.0),
-            Size::new(inner_w * 0.30, 6.0),
-        ),
-        sil,
-        1.5,
-    );
-    fill_simple_quad(
-        renderer,
-        Rectangle::new(
-            Point::new(rect.x + rect.width - 13.0, rect.y + 5.0),
-            Size::new(4.0, 4.0),
-        ),
-        sil,
-        2.0,
-    );
-}
-
 fn draw_item<Renderer>(
     renderer: &mut Renderer,
     item: &DocumentMapItem,
@@ -912,6 +658,13 @@ fn draw_item<Renderer>(
             for pill in pills {
                 draw_pill(renderer, pill, origin, dp);
             }
+        }
+        DocumentMapItemVisual::Todo { x, width, height } => {
+            let rect = Rectangle::new(
+                Point::new(bounds.x + x, bounds.y + item.y_top),
+                Size::new(width, height),
+            );
+            draw_todo_item(renderer, rect, hit, dp);
         }
         DocumentMapItemVisual::BulletItem { marker_x } => {
             fill_simple_quad(

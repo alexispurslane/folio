@@ -1,6 +1,10 @@
-use super::block::{BlockData, BlockType, CalloutKind, DocPos, make_block_with_text};
+use super::block::{
+    BlockData, BlockType, CalloutKind, DocPos, make_block_with_text, sanitize_single_line,
+};
 use super::block_text::BlockText;
-use super::markdown_blocks::{parse_gfm_callout_marker, parse_single_line_or_text};
+use super::markdown_blocks::{
+    parse_gfm_callout_marker, parse_gfm_todo_marker, parse_single_line_or_text, parse_todo_comment,
+};
 use super::{BlockUndoOp, DocumentBuffer, EditOutcome, SpliceOp, TextEditUndo, UndoRecord};
 use std::collections::HashSet;
 use std::ops::Range;
@@ -59,15 +63,25 @@ impl DocumentBuffer {
         // Fast path: single-block O(log B + log N_block) edit on inner Rope with incremental word delta.
         let allows_nl = self.block(start.block).data.allows_internal_newlines();
         let is_divider = matches!(self.block(start.block).data, BlockData::Divider);
-        if start.block == end.block && !is_divider && (!replacement.contains('\n') || allows_nl) {
-            let removed = self.apply_edit_text(start.block, start.offset..end.offset, replacement);
-            let cursor_after = DocPos::new(start.block, start.offset + replacement.len());
+        let is_todo = matches!(self.block(start.block).data, BlockData::Todo { .. });
+        if start.block == end.block
+            && !is_divider
+            && (is_todo || !replacement.contains('\n') || allows_nl)
+        {
+            let clean_rep: std::borrow::Cow<'_, str> =
+                if is_todo && (replacement.contains('\n') || replacement.contains('\r')) {
+                    std::borrow::Cow::Owned(sanitize_single_line(replacement))
+                } else {
+                    std::borrow::Cow::Borrowed(replacement)
+                };
+            let removed = self.apply_edit_text(start.block, start.offset..end.offset, &clean_rep);
+            let cursor_after = DocPos::new(start.block, start.offset + clean_rep.len());
             self.undo_log.push(UndoRecord {
                 op: BlockUndoOp::EditText {
                     block_idx: start.block,
                     byte_start: start.offset,
                     removed,
-                    inserted: replacement.to_owned(),
+                    inserted: clean_rep.into_owned(),
                 },
                 cursor_before,
                 cursor_after,
@@ -196,7 +210,10 @@ impl DocumentBuffer {
 
         if matches!(
             data,
-            BlockData::Divider | BlockData::Image { .. } | BlockData::BibliographyEntry { .. }
+            BlockData::Divider
+                | BlockData::Todo { .. }
+                | BlockData::Image { .. }
+                | BlockData::BibliographyEntry { .. }
         ) {
             return self.splice_with_undo(SpliceOp {
                 start: block_idx + 1,
@@ -304,32 +321,63 @@ impl DocumentBuffer {
                         cursor_after: DocPos::new(block_idx, 0),
                     }));
                 }
-                if let Some(after_gt) = trimmed.strip_prefix('>')
-                    && let Some((kind, rest)) = parse_gfm_callout_marker(after_gt)
-                {
+                if let Some(after_gt) = trimmed.strip_prefix('>') {
+                    if let Some((kind, rest)) = parse_gfm_callout_marker(after_gt) {
+                        return Some(self.splice_with_undo(SpliceOp {
+                            start: block_idx,
+                            remove_count: 1,
+                            inserted: vec![BlockData::callout(kind, rest)],
+                            cursor_before: pos,
+                            cursor_after: DocPos::new(block_idx, rest.len()),
+                        }));
+                    }
+                    if let Some(note) = parse_gfm_todo_marker(after_gt) {
+                        return Some(self.splice_with_undo(SpliceOp {
+                            start: block_idx,
+                            remove_count: 1,
+                            inserted: vec![BlockData::todo(note)],
+                            cursor_before: pos,
+                            cursor_after: DocPos::new(block_idx, note.len()),
+                        }));
+                    }
+                }
+                if let Some(note) = parse_todo_enter_shortcut(trimmed) {
                     return Some(self.splice_with_undo(SpliceOp {
                         start: block_idx,
                         remove_count: 1,
-                        inserted: vec![BlockData::callout(kind, rest)],
+                        inserted: vec![BlockData::todo(note)],
                         cursor_before: pos,
-                        cursor_after: DocPos::new(block_idx, rest.len()),
+                        cursor_after: DocPos::new(block_idx, note.len()),
                     }));
                 }
                 None
             }
             BlockData::Quote { text } if text.len_bytes() <= 32 => {
                 let owned = text.to_string();
-                let (kind, rest) = parse_gfm_callout_marker(owned.trim())?;
-                if !rest.is_empty() {
-                    return None;
+                let trimmed = owned.trim();
+                if let Some((kind, rest)) = parse_gfm_callout_marker(trimmed)
+                    && rest.is_empty()
+                {
+                    return Some(self.splice_with_undo(SpliceOp {
+                        start: block_idx,
+                        remove_count: 1,
+                        inserted: vec![BlockData::callout(kind, "")],
+                        cursor_before: pos,
+                        cursor_after: DocPos::new(block_idx, 0),
+                    }));
                 }
-                Some(self.splice_with_undo(SpliceOp {
-                    start: block_idx,
-                    remove_count: 1,
-                    inserted: vec![BlockData::callout(kind, "")],
-                    cursor_before: pos,
-                    cursor_after: DocPos::new(block_idx, 0),
-                }))
+                if let Some(rest) = parse_gfm_todo_marker(trimmed)
+                    && rest.is_empty()
+                {
+                    return Some(self.splice_with_undo(SpliceOp {
+                        start: block_idx,
+                        remove_count: 1,
+                        inserted: vec![BlockData::todo("")],
+                        cursor_before: pos,
+                        cursor_after: DocPos::new(block_idx, 0),
+                    }));
+                }
+                None
             }
             _ => None,
         }
@@ -374,6 +422,7 @@ impl DocumentBuffer {
                 | BlockData::NumberedItem { .. }
                 | BlockData::Quote { .. }
                 | BlockData::Callout { .. }
+                | BlockData::Todo { .. }
         ) {
             let plain = data.editable_block_text().into_owned();
             return self.splice_with_undo(SpliceOp {
@@ -576,12 +625,19 @@ impl DocumentBuffer {
             BlockData::Quote { text } => {
                 let prefix = text.slice_string(0..pos.offset);
                 let marker = prefix.strip_suffix(' ')?;
-                let (kind, rest) = parse_gfm_callout_marker(marker)?;
-                if !rest.is_empty() {
+                let target = if let Some((kind, rest)) = parse_gfm_callout_marker(marker)
+                    && rest.is_empty()
+                {
+                    kind.block_type()
+                } else if let Some(rest) = parse_gfm_todo_marker(marker)
+                    && rest.is_empty()
+                {
+                    BlockType::Todo
+                } else {
                     return None;
-                }
+                };
                 (
-                    kind.block_type(),
+                    target,
                     pos.offset,
                     text.byte_slice(pos.offset..text.len_bytes()),
                 )
@@ -1104,19 +1160,51 @@ fn match_text_prefix_shortcut(prefix: &str) -> Option<(BlockType, usize)> {
                 return Some((BlockType::NumberedItem, prefix.len()));
             }
             if let Some(body) = prefix.strip_suffix(' ') {
-                if let Some(after_gt) = body.strip_prefix('>')
-                    && let Some((kind, rest)) = parse_gfm_callout_marker(after_gt)
-                    && rest.is_empty()
-                {
-                    return Some((kind.block_type(), prefix.len()));
+                if let Some(after_gt) = body.strip_prefix('>') {
+                    if let Some((kind, rest)) = parse_gfm_callout_marker(after_gt)
+                        && rest.is_empty()
+                    {
+                        return Some((kind.block_type(), prefix.len()));
+                    }
+                    if let Some(rest) = parse_gfm_todo_marker(after_gt)
+                        && rest.is_empty()
+                    {
+                        return Some((BlockType::Todo, prefix.len()));
+                    }
                 }
-                if let Some(tag) = body.strip_prefix('!')
-                    && let Some(kind) = CalloutKind::from_gfm_tag(tag)
-                {
-                    return Some((kind.block_type(), prefix.len()));
+                if let Some(tag) = body.strip_prefix('!') {
+                    if let Some(kind) = CalloutKind::from_gfm_tag(tag) {
+                        return Some((kind.block_type(), prefix.len()));
+                    }
+                    if tag.eq_ignore_ascii_case("todo") {
+                        return Some((BlockType::Todo, prefix.len()));
+                    }
+                }
+                if body.eq_ignore_ascii_case("/todo") {
+                    return Some((BlockType::Todo, prefix.len()));
                 }
             }
             None
         }
+    }
+}
+
+fn parse_todo_enter_shortcut(trimmed: &str) -> Option<&str> {
+    if let Some(note) = parse_todo_comment(trimmed) {
+        return Some(note);
+    }
+    let rest = trimmed
+        .strip_prefix('/')
+        .or_else(|| trimmed.strip_prefix('!'))?;
+    if !rest.get(..4)?.eq_ignore_ascii_case("todo") {
+        return None;
+    }
+    let after = &rest[4..];
+    if after.is_empty() {
+        Some("")
+    } else if after.as_bytes()[0].is_ascii_whitespace() {
+        Some(after.trim_start())
+    } else {
+        None
     }
 }

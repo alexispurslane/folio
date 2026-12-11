@@ -68,6 +68,12 @@ impl ModelBlock {
                 | BlockType::BulletItem
                 | BlockType::NumberedItem
                 | BlockType::Quote
+                | BlockType::CalloutNote
+                | BlockType::CalloutTip
+                | BlockType::CalloutImportant
+                | BlockType::CalloutWarning
+                | BlockType::CalloutCaution
+                | BlockType::Todo
                 | BlockType::BibliographyEntry
         )
     }
@@ -106,7 +112,7 @@ impl ModelBlock {
 
     pub fn is_non_empty(&self) -> bool {
         match self.kind {
-            BlockType::Divider | BlockType::Table => true,
+            BlockType::Divider | BlockType::Table | BlockType::Todo => true,
             BlockType::Image => {
                 // Image editable text is `![alt](path)`.
                 self.text != "![]()"
@@ -264,7 +270,14 @@ impl ModelDoc {
         }
         if matches!(
             cur.kind,
-            BlockType::BulletItem | BlockType::NumberedItem | BlockType::Quote
+            BlockType::BulletItem
+                | BlockType::NumberedItem
+                | BlockType::Quote
+                | BlockType::CalloutNote
+                | BlockType::CalloutTip
+                | BlockType::CalloutImportant
+                | BlockType::CalloutWarning
+                | BlockType::CalloutCaution
         ) && cur.text.is_empty()
         {
             self.blocks[block_idx] = self.empty_text_block();
@@ -273,7 +286,10 @@ impl ModelDoc {
         }
         if matches!(
             cur.kind,
-            BlockType::Divider | BlockType::Image | BlockType::BibliographyEntry
+            BlockType::Divider
+                | BlockType::Todo
+                | BlockType::Image
+                | BlockType::BibliographyEntry
         ) {
             let empty = self.empty_text_block();
             self.blocks.insert(block_idx + 1, empty);
@@ -384,6 +400,12 @@ impl ModelDoc {
                 | BlockType::BulletItem
                 | BlockType::NumberedItem
                 | BlockType::Quote
+                | BlockType::CalloutNote
+                | BlockType::CalloutTip
+                | BlockType::CalloutImportant
+                | BlockType::CalloutWarning
+                | BlockType::CalloutCaution
+                | BlockType::Todo
         ) {
             let before = self.blocks.clone();
             let uid = self.alloc_uid();

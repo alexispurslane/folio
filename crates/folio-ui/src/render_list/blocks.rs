@@ -2,11 +2,17 @@
 //! table), display LaTeX equations, image blocks (loaded and placeholder), and GFM tables.
 
 use folio_core::{BlockData, CitationToken, project_block_data};
-use folio_typo::{AlignmentMode, Rect, TypographyConfig};
+use folio_typo::{
+    AlignmentMode, Rect, TODO_BLOCK_GAP_PX, TODO_BOTTOM_PAD_PX, TODO_BOX_MIN_H_PX, TODO_NOTE_Y_PX,
+    TODO_PAD_X_PX, TypographyConfig, effective_block_typography,
+};
 
-use super::decorations::GlyphDrawStyle;
+use super::decorations::{GlyphDrawStyle, VectorIconDraw};
+use super::icons_vec;
 use super::prose::{emit_inline_code_pills, emit_range_highlight};
-use super::{FrameContext, VisibleImageRect, compute_image_display_rect};
+use super::{
+    BlockPassState, FrameContext, ProsePlacement, VisibleImageRect, compute_image_display_rect,
+};
 
 /// Spec for rendering a framed editable source block (code, active LaTeX, active table).
 pub(super) struct FramedBlockSpec<'a> {
@@ -583,4 +589,125 @@ fn emit_table_cell_glyphs<F>(
         ctx.sink
             .emit_positioned_glyph(g, origin, draw_style, ctx.atlas);
     }
+}
+
+/// Renders a medium-paragraph-sized Todo placeholder block with a warning outline, centered
+/// layered traffic cone, and one editable single-line note below the cone.
+pub(super) fn render_todo_block<F>(
+    ctx: &mut FrameContext<'_, F>,
+    block: &folio_core::Block,
+    state: &BlockPassState,
+) -> f32
+where
+    F: Fn(&[CitationToken]) -> Option<String>,
+{
+    let t_typo = effective_block_typography(&block.data, &ctx.frame_typo)
+        .expect("Todo must have prose typography");
+    let colors = ctx.palette.todo_colors();
+    let measure = ctx.frame_typo.measure_px;
+
+    let bg_slot = ctx.sink.quads.len();
+    ctx.sink.push_rect(
+        Rect {
+            x: ctx.margin_x,
+            y: state.block_y,
+            width: measure,
+            height: 0.0,
+        },
+        colors.surface_tint,
+        ctx.scale,
+    );
+
+    // Centered three-layer warning traffic cone in the upper-middle of the block.
+    let cone_size = 36.0_f32;
+    let cone_origin = (
+        ctx.margin_x + (measure - cone_size) * 0.5,
+        state.block_y + 18.0,
+    );
+    let layers = icons_vec::todo_cone_layers();
+    let layer_colors = [colors.cone_base, colors.cone_orange, colors.cone_stripe];
+    for ((icon_id, cmds), fg) in layers.iter().zip(layer_colors) {
+        let style = GlyphDrawStyle {
+            fg: if state.is_dimmed {
+                ctx.palette.dimmed_ink
+            } else {
+                fg
+            },
+            bg: colors.surface_tint,
+            scale: ctx.scale,
+            raster_mode: ctx.params.raster_mode,
+        };
+        ctx.sink.emit_vector_icon(
+            VectorIconDraw {
+                icon_id: *icon_id,
+                size_logical: cone_size,
+                stroke_width_24: 0.0,
+                commands: cmds,
+            },
+            cone_origin,
+            style,
+            ctx.atlas,
+        );
+    }
+
+    let note_origin = (ctx.margin_x + TODO_PAD_X_PX, state.block_y + TODO_NOTE_Y_PX);
+    let prose_total_h = ctx.render_standard_prose(
+        block,
+        state,
+        ProsePlacement {
+            origin: note_origin,
+            cursor_in_block: state.cursor_in_block,
+            bg_override: Some(colors.surface_tint),
+        },
+        &t_typo,
+    );
+
+    let has_preedit =
+        state.is_active && ctx.params.ime_preedit.as_deref().is_some_and(|p| !p.is_empty());
+    if block.data.editable_len() == 0 && !has_preedit {
+        let ph = ctx
+            .layout_engine
+            .layout_plain("To do: describe what belongs here", &t_typo);
+        let ph_style = GlyphDrawStyle {
+            fg: ctx.palette.muted_ink,
+            bg: colors.surface_tint,
+            scale: ctx.scale,
+            raster_mode: ctx.params.raster_mode,
+        };
+        if let Some(first_line) = ph.lines.first() {
+            for g in &first_line.glyphs {
+                ctx.sink
+                    .emit_positioned_glyph(g, note_origin, ph_style, ctx.atlas);
+            }
+        }
+    }
+
+    let para_gap = t_typo.font_size_px * 0.78;
+    let body_h = (prose_total_h - para_gap).max(t_typo.font_size_px * 1.45);
+    let box_h = (TODO_NOTE_Y_PX + body_h + TODO_BOTTOM_PAD_PX).max(TODO_BOX_MIN_H_PX);
+
+    ctx.sink.quads[bg_slot].pos_size = [
+        ctx.margin_x * ctx.scale,
+        state.block_y * ctx.scale,
+        (measure * ctx.scale).max(1.0),
+        (box_h * ctx.scale).max(1.0),
+    ];
+
+    let border_col = if state.is_active {
+        colors.active_outline
+    } else {
+        colors.outline
+    };
+    ctx.sink.push_frame_border_width(
+        Rect {
+            x: ctx.margin_x,
+            y: state.block_y,
+            width: measure,
+            height: box_h,
+        },
+        1.5,
+        border_col,
+        ctx.scale,
+    );
+    box_h + TODO_BLOCK_GAP_PX
 }

@@ -17,8 +17,8 @@ use folio_spell::{ActiveWordGhost, SharedSpellCache};
 use folio_typo::{
     AlignmentMode, ArticleFont, BULLET_INDENT_PX, CALLOUT_BLOCK_GAP_PX, CALLOUT_BOTTOM_PAD_PX,
     CALLOUT_HEADER_H_PX, CALLOUT_PAD_X_PX, GlyphAtlas, MathLayoutEngine, NUMBERED_INDENT_PX,
-    ParagraphLayoutEngine, QUOTE_INDENT_PX, RasterMode, Rect, SharedBlockCache, TypographyConfig,
-    clamped_frame_typography, effective_block_typography,
+    ParagraphLayoutEngine, QUOTE_INDENT_PX, RasterMode, Rect, SharedBlockCache, TODO_NOTE_Y_PX,
+    TODO_PAD_X_PX, TypographyConfig, clamped_frame_typography, effective_block_typography,
 };
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
@@ -26,7 +26,7 @@ use std::sync::Arc;
 
 use self::blocks::{
     FramedBlockSpec, ImageBlockSpec, render_framed_editable_block, render_gfm_table,
-    render_image_block, render_latex_display,
+    render_image_block, render_latex_display, render_todo_block,
 };
 use self::decorations::{GlyphDrawStyle, QuadSink, VectorIconDraw};
 use self::prose::{ProseBlockSpec, render_prose_block};
@@ -371,6 +371,7 @@ pub fn block_content_insets(data: &BlockData, focused: bool) -> (f32, f32) {
         BlockData::NumberedItem { .. } => (NUMBERED_INDENT_PX, 0.0),
         BlockData::Quote { .. } => (QUOTE_INDENT_PX, 0.0),
         BlockData::Callout { .. } => (CALLOUT_PAD_X_PX, CALLOUT_HEADER_H_PX),
+        BlockData::Todo { .. } => (TODO_PAD_X_PX, TODO_NOTE_Y_PX),
         BlockData::Code { .. } => (14.0, 14.0),
         BlockData::Latex { .. } if focused => (14.0, 14.0),
         BlockData::Table { .. } if focused => (14.0, 14.0),
@@ -474,20 +475,20 @@ impl<F> FrameContext<'_, F> {
     }
 }
 
-struct ProsePlacement {
-    origin: (f32, f32),
-    cursor_in_block: Option<usize>,
-    bg_override: Option<[f32; 4]>,
+pub(super) struct ProsePlacement {
+    pub(super) origin: (f32, f32),
+    pub(super) cursor_in_block: Option<usize>,
+    pub(super) bg_override: Option<[f32; 4]>,
 }
 
-struct BlockPassState {
-    block_idx: usize,
-    block_y: f32,
-    indent_x: f32,
-    cursor_in_block: Option<usize>,
-    is_active: bool,
-    is_dimmed: bool,
-    is_selected: bool,
+pub(super) struct BlockPassState {
+    pub(super) block_idx: usize,
+    pub(super) block_y: f32,
+    pub(super) indent_x: f32,
+    pub(super) cursor_in_block: Option<usize>,
+    pub(super) is_active: bool,
+    pub(super) is_dimmed: bool,
+    pub(super) is_selected: bool,
 }
 
 /// Rendering services and caches shared while building a visible document frame.
@@ -791,6 +792,7 @@ where
             BlockData::Image { alt, path, .. } => self.render_image_variant(alt, path, state),
             BlockData::Quote { .. } => self.render_quote_block(block, state),
             BlockData::Callout { kind, .. } => self.render_callout_block(block, *kind, state),
+            BlockData::Todo { .. } => render_todo_block(self, block, state),
             BlockData::BulletItem { .. } => self.render_bullet_block(block, state),
             BlockData::NumberedItem { .. } => self.render_numbered_block(doc, block, state),
             BlockData::BibliographyEntry { .. } => self.render_bibliography_block(block, state),
@@ -1208,7 +1210,7 @@ where
         h
     }
 
-    fn render_standard_prose(
+    pub(super) fn render_standard_prose(
         &mut self,
         block: &folio_core::Block,
         state: &BlockPassState,
@@ -1336,6 +1338,7 @@ fn block_grip_y(data: &BlockData, frame_typo: &TypographyConfig, block_y: f32) -
         BlockData::Code { .. }
         | BlockData::Latex { .. }
         | BlockData::Table { .. }
+        | BlockData::Todo { .. }
         | BlockData::Image { .. } => block_y + 6.0,
         BlockData::Divider => block_y + 2.0,
         _ => block_y + 2.0,

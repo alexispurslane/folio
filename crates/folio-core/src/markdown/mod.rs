@@ -566,7 +566,8 @@ where
         BlockData::BulletItem { .. }
         | BlockData::NumberedItem { .. }
         | BlockData::Quote { .. }
-        | BlockData::Callout { .. } => {
+        | BlockData::Callout { .. }
+        | BlockData::Todo { .. } => {
             let text = data.editable_text();
             let parsed = ParsedBlock {
                 kind: BlockKind::Paragraph,

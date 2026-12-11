@@ -143,6 +143,8 @@ pub const PALETTE_GENERAL_COMMANDS: &[PaletteCommandId] = &[
     PaletteCommandId::TurnIntoQuote,
     PaletteCommandId::TurnIntoCalloutNote,
     PaletteCommandId::TurnIntoCalloutWarning,
+    PaletteCommandId::TurnIntoTodo,
+    PaletteCommandId::InsertTodo,
     PaletteCommandId::TurnIntoBullet,
     PaletteCommandId::InsertHorizontalRule,
 ];

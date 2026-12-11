@@ -56,7 +56,13 @@ pub(super) fn parse_single_line_or_text(line: &str) -> BlockData {
         if let Some((kind, rest)) = parse_gfm_callout_marker(body) {
             return BlockData::callout(kind, rest);
         }
+        if let Some(note) = parse_gfm_todo_marker(body) {
+            return BlockData::todo(note);
+        }
         return BlockData::quote(body);
+    }
+    if let Some(note) = parse_todo_comment(trimmed) {
+        return BlockData::todo(note);
     }
     if let Some((alt, path)) = parse_image_markdown(trimmed) {
         return BlockData::Image {
@@ -316,6 +322,10 @@ fn parse_next_block(lines: &[&str], i: &mut usize) -> Option<BlockData> {
         *i += 1;
         return Some(BlockData::Divider);
     }
+    if let Some(note) = parse_todo_comment(trimmed) {
+        *i += 1;
+        return Some(BlockData::todo(note));
+    }
     if let Some((level, text)) = strip_heading_prefix(trimmed) {
         *i += 1;
         return Some(BlockData::heading(level, text));
@@ -403,21 +413,12 @@ fn parse_blockquote_block(lines: &[&str], i: &mut usize) -> BlockData {
     let slice = &lines[start..*i];
     let first_body = strip_quote_prefix(slice[0].trim());
     if let Some((kind, first_rest)) = parse_gfm_callout_marker(first_body) {
-        let mut body = String::new();
-        if !first_rest.is_empty() {
-            body.push_str(first_rest);
-        }
-        for raw in &slice[1..] {
-            let piece = strip_quote_prefix(raw.trim());
-            if piece.is_empty() {
-                continue;
-            }
-            if !body.is_empty() {
-                body.push(' ');
-            }
-            body.push_str(piece);
-        }
+        let body = join_quote_rest(first_rest, &slice[1..]);
         return BlockData::callout(kind, body);
+    }
+    if let Some(first_rest) = parse_gfm_todo_marker(first_body) {
+        let body = join_quote_rest(first_rest, &slice[1..]);
+        return BlockData::todo(body);
     }
     if slice.len() == 1 {
         return BlockData::quote(first_body);
@@ -447,6 +448,60 @@ pub(super) fn parse_gfm_callout_marker(s: &str) -> Option<(CalloutKind, &str)> {
     } else {
         None
     }
+}
+
+/// Parses `<!-- TODO -->` or `<!-- TODO: single-line note -->` HTML comment blocks.
+pub(super) fn parse_todo_comment(trimmed: &str) -> Option<&str> {
+    let inner = trimmed.strip_prefix("<!--")?.strip_suffix("-->")?.trim();
+    if !inner.get(..4)?.eq_ignore_ascii_case("todo") {
+        return None;
+    }
+    let after = &inner[4..];
+    if after.is_empty() {
+        Some("")
+    } else if let Some(rest) = after.strip_prefix(':') {
+        Some(rest.trim())
+    } else if after.as_bytes()[0].is_ascii_whitespace() {
+        Some(after.trim_start())
+    } else {
+        None
+    }
+}
+
+/// Parses a `[!TODO]` marker at the start of a blockquote line, returning its trailing note.
+pub(super) fn parse_gfm_todo_marker(s: &str) -> Option<&str> {
+    let trimmed = s.trim_start();
+    let rest = trimmed.strip_prefix("[!")?;
+    let close = rest.find(']')?;
+    if !rest[..close].eq_ignore_ascii_case("todo") {
+        return None;
+    }
+    let after = &rest[close + 1..];
+    if after.is_empty() {
+        Some("")
+    } else if after.as_bytes()[0].is_ascii_whitespace() {
+        Some(after.trim_start())
+    } else {
+        None
+    }
+}
+
+fn join_quote_rest(first_rest: &str, tail_lines: &[&str]) -> String {
+    let mut body = String::new();
+    if !first_rest.is_empty() {
+        body.push_str(first_rest);
+    }
+    for raw in tail_lines {
+        let piece = strip_quote_prefix(raw.trim());
+        if piece.is_empty() {
+            continue;
+        }
+        if !body.is_empty() {
+            body.push(' ');
+        }
+        body.push_str(piece);
+    }
+    body
 }
 
 fn strip_quote_prefix(trimmed: &str) -> &str {

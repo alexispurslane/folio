@@ -258,7 +258,9 @@ fn is_block_structure_cmd(cmd: PaletteCommandId) -> bool {
             | PaletteCommandId::TurnIntoCalloutImportant
             | PaletteCommandId::TurnIntoCalloutWarning
             | PaletteCommandId::TurnIntoCalloutCaution
+            | PaletteCommandId::TurnIntoTodo
             | PaletteCommandId::TurnIntoBullet
+            | PaletteCommandId::InsertTodo
             | PaletteCommandId::InsertHorizontalRule
     )
 }
@@ -521,8 +523,17 @@ fn apply_edit_or_block_to_model(
         PaletteCommandId::TurnIntoCalloutCaution => {
             convert_and_sync(model, guard.active_block, BlockType::CalloutCaution);
         }
+        PaletteCommandId::TurnIntoTodo => {
+            convert_and_sync(model, guard.active_block, BlockType::Todo);
+        }
         PaletteCommandId::TurnIntoBullet => {
             convert_and_sync(model, guard.active_block, BlockType::BulletItem);
+        }
+        PaletteCommandId::InsertTodo => {
+            let _ = model
+                .active_doc_mut()
+                .insert_block(guard.active_block, BlockType::Todo, "");
+            model.sync_search_after_context_change(model.search.focused_idx);
         }
         PaletteCommandId::InsertHorizontalRule => {
             let _ = model
