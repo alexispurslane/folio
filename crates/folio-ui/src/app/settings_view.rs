@@ -78,6 +78,29 @@ impl fmt::Display for HeadingAlignmentChoice {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AlignmentChoice(pub AlignmentMode);
+impl fmt::Display for AlignmentChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            AlignmentMode::Justified => f.write_str("Justified"),
+            AlignmentMode::RaggedRight => f.write_str("Ragged right"),
+            AlignmentMode::Centered => f.write_str("Centered"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeymapChoice(pub KeymapMode);
+impl fmt::Display for KeymapChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            KeymapMode::Cua => f.write_str("Hybrid CUA"),
+            KeymapMode::Emacs => f.write_str("Emacs"),
+        }
+    }
+}
+
 impl FolioApp {
     pub(super) fn view_settings_popover(&self) -> Element<'_, Message> {
         let p = self.theme.palette();
@@ -414,65 +437,32 @@ impl FolioApp {
     fn view_typography_page_group(&self) -> Element<'_, Message> {
         let p = self.theme.palette();
 
-        let theme_radios = row![
-            kit::with_id(
-                "settings-theme-paper",
-                kit::radio_option(
-                    "Paper Light",
-                    PaperTheme::PaperLight,
-                    Some(self.theme),
-                    |t| Message::SelectTheme(ThemeChoice(t)),
-                    p,
-                ),
-            ),
-            kit::with_id(
-                "settings-theme-sepia",
-                kit::radio_option(
-                    "Warm Sepia",
-                    PaperTheme::WarmSepia,
-                    Some(self.theme),
-                    |t| Message::SelectTheme(ThemeChoice(t)),
-                    p,
-                ),
-            ),
-            kit::with_id(
-                "settings-theme-dark",
-                kit::radio_option(
-                    "Dark Ink",
-                    PaperTheme::DarkInk,
-                    Some(self.theme),
-                    |t| Message::SelectTheme(ThemeChoice(t)),
-                    p,
-                ),
-            ),
-        ]
-        .spacing(16)
-        .align_y(Alignment::Center);
+        let themes = PaperTheme::all().map(ThemeChoice);
+        let theme_control = kit::with_id(
+            "settings-theme",
+            kit::dropdown(
+                themes,
+                Some(ThemeChoice(self.theme)),
+                Message::SelectTheme,
+                p,
+            )
+            .width(Length::Fixed(184.0)),
+        );
 
-        let alignment_radios = row![
-            kit::with_id(
-                "settings-align-justified",
-                kit::radio_option(
-                    "Justified",
-                    AlignmentMode::Justified,
-                    Some(self.typo.alignment),
-                    Message::SetAlignment,
-                    p,
-                ),
-            ),
-            kit::with_id(
-                "settings-align-ragged",
-                kit::radio_option(
-                    "Ragged right",
-                    AlignmentMode::RaggedRight,
-                    Some(self.typo.alignment),
-                    Message::SetAlignment,
-                    p,
-                ),
-            ),
-        ]
-        .spacing(16)
-        .align_y(Alignment::Center);
+        let alignments = [
+            AlignmentChoice(AlignmentMode::Justified),
+            AlignmentChoice(AlignmentMode::RaggedRight),
+        ];
+        let alignment_control = kit::with_id(
+            "settings-alignment",
+            kit::dropdown(
+                alignments,
+                Some(AlignmentChoice(self.typo.alignment)),
+                |AlignmentChoice(mode)| Message::SetAlignment(mode),
+                p,
+            )
+            .width(Length::Fixed(184.0)),
+        );
 
         let heading_alignments = HeadingAlignment::ALL.map(HeadingAlignmentChoice);
         let heading_alignment_control = kit::with_id(
@@ -496,8 +486,8 @@ impl FolioApp {
 
         kit::grouped_card(
             vec![
-                kit::labeled_row("Theme", theme_radios, p),
-                kit::labeled_row("Alignment", alignment_radios, p),
+                kit::labeled_row("Theme", theme_control, p),
+                kit::labeled_row("Alignment", alignment_control, p),
                 kit::labeled_row("Heading alignment", heading_alignment_control, p),
                 kit::labeled_row("Column width", measure_control, p),
             ],
@@ -546,59 +536,40 @@ impl FolioApp {
             p,
         );
 
+        let keymaps = [
+            KeymapChoice(KeymapMode::Cua),
+            KeymapChoice(KeymapMode::Emacs),
+        ];
+        let keymap_description = match self.keymap_mode {
+            KeymapMode::Cua => {
+                "Ctrl+C/X/V/Z/Y clipboard and undo, Ctrl+Shift+A select all, Ctrl+Shift+F find, Ctrl+H replace, plus Emacs Ctrl+A/E/F/B/P/N/K/D."
+            }
+            KeymapMode::Emacs => {
+                "Full Emacs bindings: C-x/C-c chords, kill ring C-k/C-w/M-w/C-y/M-y, Alt+% replace, and lossless C-/ undo."
+            }
+        };
         let keymap_group = kit::grouped_card(
             vec![
                 column![
-                    kit::with_id(
-                        "settings-keymap-cua",
-                        kit::radio_option(
-                            "Hybrid CUA",
-                            KeymapMode::Cua,
-                            Some(self.keymap_mode),
-                            Message::SetKeymap,
-                            p,
-                        )
-                        .text_size(12.5),
+                    kit::labeled_row(
+                        "Keymap",
+                        kit::with_id(
+                            "settings-keymap",
+                            kit::dropdown(
+                                keymaps,
+                                Some(KeymapChoice(self.keymap_mode)),
+                                |KeymapChoice(mode)| Message::SetKeymap(mode),
+                                p,
+                            )
+                            .width(Length::Fixed(184.0)),
+                        ),
+                        p,
                     ),
-                    container(
-                        text("Ctrl+C/X/V/Z/Y clipboard and undo, Ctrl+Shift+A select all, Ctrl+Shift+F find, Ctrl+H replace, plus Emacs Ctrl+A/E/F/B/P/N/K/D.")
-                            .size(11.0)
-                            .color(kit::rgba(p.muted_ink)),
-                    )
-                    .padding(Padding {
-                        top: 0.0,
-                        right: 0.0,
-                        bottom: 0.0,
-                        left: 22.0,
-                    }),
+                    text(keymap_description)
+                        .size(11.0)
+                        .color(kit::rgba(p.muted_ink)),
                 ]
-                .spacing(3)
-                .into(),
-                column![
-                    kit::with_id(
-                        "settings-keymap-emacs",
-                        kit::radio_option(
-                            "Emacs",
-                            KeymapMode::Emacs,
-                            Some(self.keymap_mode),
-                            Message::SetKeymap,
-                            p,
-                        )
-                        .text_size(12.5),
-                    ),
-                    container(
-                        text("Full Emacs bindings: C-x/C-c chords, kill ring C-k/C-w/M-w/C-y/M-y, Alt+% replace, and lossless C-/ undo.")
-                            .size(11.0)
-                            .color(kit::rgba(p.muted_ink)),
-                    )
-                    .padding(Padding {
-                        top: 0.0,
-                        right: 0.0,
-                        bottom: 0.0,
-                        left: 22.0,
-                    }),
-                ]
-                .spacing(3)
+                .spacing(6)
                 .into(),
             ],
             p,
@@ -753,33 +724,24 @@ impl FolioApp {
             p,
         );
 
-        let placement_row: Element<'_, Message> = column![
-            text("Default placement")
-                .size(11.0)
-                .color(kit::rgba(p.muted_ink)),
+        let placements = [
+            PlacementChoice(BibliographyPlacement::Bibliography),
+            PlacementChoice(BibliographyPlacement::Footnote),
+        ];
+        let placement_row = kit::labeled_row(
+            "Default placement",
             kit::with_id(
-                "settings-default-placement-bib",
-                kit::radio_option(
-                    BibliographyPlacement::Bibliography.display_name(),
-                    BibliographyPlacement::Bibliography,
-                    Some(self.placement),
-                    Message::SelectDefaultPlacement,
+                "settings-default-placement",
+                kit::dropdown(
+                    placements,
+                    Some(PlacementChoice(self.placement)),
+                    |PlacementChoice(pl)| Message::SelectDefaultPlacement(pl),
                     p,
-                ),
+                )
+                .width(Length::Fixed(290.0)),
             ),
-            kit::with_id(
-                "settings-default-placement-footnote",
-                kit::radio_option(
-                    BibliographyPlacement::Footnote.display_name(),
-                    BibliographyPlacement::Footnote,
-                    Some(self.placement),
-                    Message::SelectDefaultPlacement,
-                    p,
-                ),
-            ),
-        ]
-        .spacing(8)
-        .into();
+            p,
+        );
 
         let body = column![
             text("New documents and files without a per-document override inherit these defaults. Override the current document in the right Citations panel.")

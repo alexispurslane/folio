@@ -25,7 +25,7 @@ use crate::icons;
 use crate::popover_dropdown::{PopoverDropdown, PopoverOption, PopoverTriggerConfig};
 use crate::theme::ThemePalette;
 use iced::widget::{
-    Id, button, checkbox, column, container, mouse_area, opaque, radio, row, space, stack, text,
+    Id, button, checkbox, column, container, mouse_area, opaque, row, space, stack, text,
     text_editor, text_input,
 };
 use iced::{Alignment, Background, Border, Color, Element, Font, Length, Shadow, Vector};
@@ -1066,24 +1066,6 @@ pub fn checkbox_option<'a, Message: 'a>(
         .style(move |_, status| checkbox_style(status, p))
 }
 
-/// Pre-styled Folio radio option with consistent 15 px indicator and 12 px label.
-pub fn radio_option<'a, V, Message: Clone + 'a>(
-    label: impl Into<String>,
-    value: V,
-    selected: Option<V>,
-    on_select: impl Fn(V) -> Message + 'a,
-    p: ThemePalette,
-) -> radio::Radio<'a, Message>
-where
-    V: Copy + Eq,
-{
-    radio(label.into(), value, selected, on_select)
-        .size(15.0)
-        .spacing(7)
-        .text_size(12.0)
-        .style(move |_, status| radio_style(status, p))
-}
-
 /// Standard Folio checkbox style.
 pub fn checkbox_style(status: checkbox::Status, p: ThemePalette) -> checkbox::Style {
     let (is_checked, hovered) = match status {
@@ -1108,33 +1090,6 @@ pub fn checkbox_style(status: checkbox::Status, p: ThemePalette) -> checkbox::St
             },
             width: 1.25,
             radius: 4.0.into(),
-        },
-        text_color: Some(rgba(p.ink)),
-    }
-}
-
-/// Standard Folio radio button style.
-pub fn radio_style(status: radio::Status, p: ThemePalette) -> radio::Style {
-    let (is_selected, hovered) = match status {
-        radio::Status::Active { is_selected } => (is_selected, false),
-        radio::Status::Hovered { is_selected } => (is_selected, true),
-    };
-    radio::Style {
-        background: Background::Color(if hovered {
-            rgba(if is_selected {
-                p.selection
-            } else {
-                p.chrome_bg
-            })
-        } else {
-            rgba(p.paper)
-        }),
-        dot_color: rgba(p.accent),
-        border_width: if is_selected { 1.5 } else { 1.25 },
-        border_color: if is_selected || hovered {
-            rgba(p.accent)
-        } else {
-            rgba(p.muted_ink)
         },
         text_color: Some(rgba(p.ink)),
     }

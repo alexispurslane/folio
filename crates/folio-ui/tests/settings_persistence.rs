@@ -3,7 +3,7 @@ use folio_core::KeymapMode;
 use folio_spell::{PersonalDictionary, SpellDictionary};
 use folio_typo::{AlignmentMode, ArticleFont, FontLibrary, HeadingAlignment, RasterMode};
 use folio_ui::app::{
-    FolioBootConfig, HeadingAlignmentChoice, LeftDrawer, Message, RightDrawer,
+    FolioBootConfig, HeadingAlignmentChoice, LeftDrawer, Message, RightDrawer, ThemeChoice,
 };
 use folio_ui::settings::{
     AppSettings, AuthorField, AuthorProfile, DocumentCitationSettings, MAX_RECENT_FILES,
@@ -555,5 +555,329 @@ fn settings_author_tab_edits_and_persists_author_profile_across_relaunch() {
             orcid: "0000-0002-1825-0097".into(),
             website: "https://folio.example".into(),
         }
+    );
+}
+
+#[test]
+fn settings_theme_dropdown_lists_themes_emits_message_and_persists() {
+    use iced_test::Simulator;
+
+    let dir = tempdir().expect("tempdir");
+    let settings_path = dir.path().join("settings.json");
+    let doc_path = dir.path().join("essay.md");
+    fs::write(&doc_path, "Opening paragraph.\n").expect("write essay");
+    let fonts = FontLibrary::load_default();
+
+    let (mut app, _) = FolioApp::boot_with_config(FolioBootConfig {
+        fonts: fonts.clone(),
+        spell_dict: Arc::new(SpellDictionary::empty()),
+        personal_dict: PersonalDictionary::default(),
+        cli_paths: vec![doc_path.clone()],
+        settings_path: Some(settings_path.clone()),
+        citations_db_path: None,
+        enable_firefox_watcher: false,
+        load_sync_creds: false,
+    });
+    assert_eq!(app.theme, PaperTheme::PaperLight);
+
+    let _ = app.update(Message::ToggleSettings);
+
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            iced::Size::new(1380.0, 900.0),
+            app.view(),
+        );
+        sim.click(iced_test::selector::id("settings-theme"))
+            .expect("theme dropdown trigger must exist");
+        assert!(sim.find("Paper Light").is_ok());
+        assert!(sim.find("Warm Sepia").is_ok());
+        assert!(sim.find("Dark Ink").is_ok());
+        sim.click("Warm Sepia")
+            .expect("Warm Sepia option must exist");
+        let msgs: Vec<Message> = sim.into_messages().collect();
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m, Message::SelectTheme(ThemeChoice(PaperTheme::WarmSepia)))),
+            "clicking Warm Sepia must emit SelectTheme(WarmSepia), got {msgs:?}"
+        );
+        for m in msgs {
+            let _ = app.update(m);
+        }
+    }
+    assert_eq!(app.theme, PaperTheme::WarmSepia);
+
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            iced::Size::new(1380.0, 900.0),
+            app.view(),
+        );
+        sim.click(iced_test::selector::id("settings-theme"))
+            .expect("theme dropdown trigger must exist");
+        sim.click("Dark Ink").expect("Dark Ink option must exist");
+        let msgs: Vec<Message> = sim.into_messages().collect();
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m, Message::SelectTheme(ThemeChoice(PaperTheme::DarkInk)))),
+            "clicking Dark Ink must emit SelectTheme(DarkInk), got {msgs:?}"
+        );
+        for m in msgs {
+            let _ = app.update(m);
+        }
+    }
+    assert_eq!(app.theme, PaperTheme::DarkInk);
+
+    let (relaunched, _) = FolioApp::boot_with_config(FolioBootConfig {
+        fonts,
+        spell_dict: Arc::new(SpellDictionary::empty()),
+        personal_dict: PersonalDictionary::default(),
+        cli_paths: vec![doc_path],
+        settings_path: Some(settings_path),
+        citations_db_path: None,
+        enable_firefox_watcher: false,
+        load_sync_creds: false,
+    });
+    assert_eq!(relaunched.theme, PaperTheme::DarkInk);
+}
+
+#[test]
+fn settings_alignment_dropdown_lists_body_modes_emits_message_and_persists() {
+    use iced_test::Simulator;
+
+    let dir = tempdir().expect("tempdir");
+    let settings_path = dir.path().join("settings.json");
+    let doc_path = dir.path().join("essay.md");
+    fs::write(&doc_path, "Opening paragraph.\n").expect("write essay");
+    let fonts = FontLibrary::load_default();
+
+    let (mut app, _) = FolioApp::boot_with_config(FolioBootConfig {
+        fonts: fonts.clone(),
+        spell_dict: Arc::new(SpellDictionary::empty()),
+        personal_dict: PersonalDictionary::default(),
+        cli_paths: vec![doc_path.clone()],
+        settings_path: Some(settings_path.clone()),
+        citations_db_path: None,
+        enable_firefox_watcher: false,
+        load_sync_creds: false,
+    });
+    assert_eq!(app.typo.alignment, AlignmentMode::Justified);
+
+    let _ = app.update(Message::ToggleSettings);
+
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            iced::Size::new(1380.0, 900.0),
+            app.view(),
+        );
+        sim.click(iced_test::selector::id("settings-alignment"))
+            .expect("alignment dropdown trigger must exist");
+        assert!(sim.find("Justified").is_ok());
+        assert!(sim.find("Ragged right").is_ok());
+        assert!(
+            sim.find("Centered").is_err(),
+            "body alignment dropdown must expose only Justified and Ragged right"
+        );
+        sim.click("Ragged right")
+            .expect("Ragged right option must exist");
+        let msgs: Vec<Message> = sim.into_messages().collect();
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m, Message::SetAlignment(AlignmentMode::RaggedRight))),
+            "clicking Ragged right must emit SetAlignment(RaggedRight), got {msgs:?}"
+        );
+        for m in msgs {
+            let _ = app.update(m);
+        }
+    }
+    assert_eq!(app.typo.alignment, AlignmentMode::RaggedRight);
+
+    let (relaunched, _) = FolioApp::boot_with_config(FolioBootConfig {
+        fonts,
+        spell_dict: Arc::new(SpellDictionary::empty()),
+        personal_dict: PersonalDictionary::default(),
+        cli_paths: vec![doc_path],
+        settings_path: Some(settings_path),
+        citations_db_path: None,
+        enable_firefox_watcher: false,
+        load_sync_creds: false,
+    });
+    assert_eq!(relaunched.typo.alignment, AlignmentMode::RaggedRight);
+}
+
+#[test]
+fn settings_keymap_dropdown_switches_mode_updates_description_and_persists() {
+    use iced_test::Simulator;
+
+    let dir = tempdir().expect("tempdir");
+    let settings_path = dir.path().join("settings.json");
+    let doc_path = dir.path().join("essay.md");
+    fs::write(&doc_path, "Opening paragraph.\n").expect("write essay");
+    let fonts = FontLibrary::load_default();
+
+    let (mut app, _) = FolioApp::boot_with_config(FolioBootConfig {
+        fonts: fonts.clone(),
+        spell_dict: Arc::new(SpellDictionary::empty()),
+        personal_dict: PersonalDictionary::default(),
+        cli_paths: vec![doc_path.clone()],
+        settings_path: Some(settings_path.clone()),
+        citations_db_path: None,
+        enable_firefox_watcher: false,
+        load_sync_creds: false,
+    });
+    assert_eq!(app.keymap_mode, KeymapMode::Cua);
+
+    let _ = app.update(Message::ToggleSettings);
+
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            iced::Size::new(1380.0, 900.0),
+            app.view(),
+        );
+        sim.click(iced_test::selector::id("settings-nav-writing"))
+            .expect("Writing nav button must exist");
+        for m in sim.into_messages() {
+            let _ = app.update(m);
+        }
+    }
+
+    let cua_desc = "Ctrl+C/X/V/Z/Y clipboard and undo, Ctrl+Shift+A select all, Ctrl+Shift+F find, Ctrl+H replace, plus Emacs Ctrl+A/E/F/B/P/N/K/D.";
+    let emacs_desc = "Full Emacs bindings: C-x/C-c chords, kill ring C-k/C-w/M-w/C-y/M-y, Alt+% replace, and lossless C-/ undo.";
+
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            iced::Size::new(1380.0, 900.0),
+            app.view(),
+        );
+        assert!(sim.find("Keymap").is_ok());
+        assert!(sim.find(cua_desc).is_ok());
+        assert!(sim.find(emacs_desc).is_err());
+
+        sim.click(iced_test::selector::id("settings-keymap"))
+            .expect("keymap dropdown trigger must exist");
+        assert!(sim.find("Hybrid CUA").is_ok());
+        assert!(sim.find("Emacs").is_ok());
+        sim.click("Emacs").expect("Emacs option must exist");
+        let msgs: Vec<Message> = sim.into_messages().collect();
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m, Message::SetKeymap(KeymapMode::Emacs))),
+            "clicking Emacs must emit SetKeymap(Emacs), got {msgs:?}"
+        );
+        for m in msgs {
+            let _ = app.update(m);
+        }
+    }
+    assert_eq!(app.keymap_mode, KeymapMode::Emacs);
+
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            iced::Size::new(1380.0, 900.0),
+            app.view(),
+        );
+        assert!(sim.find(emacs_desc).is_ok());
+        assert!(sim.find(cua_desc).is_err());
+    }
+
+    let (relaunched, _) = FolioApp::boot_with_config(FolioBootConfig {
+        fonts,
+        spell_dict: Arc::new(SpellDictionary::empty()),
+        personal_dict: PersonalDictionary::default(),
+        cli_paths: vec![doc_path],
+        settings_path: Some(settings_path),
+        citations_db_path: None,
+        enable_firefox_watcher: false,
+        load_sync_creds: false,
+    });
+    assert_eq!(relaunched.keymap_mode, KeymapMode::Emacs);
+}
+
+#[test]
+fn settings_default_placement_dropdown_switches_placement_and_persists() {
+    use iced_test::Simulator;
+
+    let dir = tempdir().expect("tempdir");
+    let settings_path = dir.path().join("settings.json");
+    let doc_path = dir.path().join("essay.md");
+    fs::write(&doc_path, "Opening paragraph.\n").expect("write essay");
+    let fonts = FontLibrary::load_default();
+
+    let (mut app, _) = FolioApp::boot_with_config(FolioBootConfig {
+        fonts: fonts.clone(),
+        spell_dict: Arc::new(SpellDictionary::empty()),
+        personal_dict: PersonalDictionary::default(),
+        cli_paths: vec![doc_path.clone()],
+        settings_path: Some(settings_path.clone()),
+        citations_db_path: None,
+        enable_firefox_watcher: false,
+        load_sync_creds: false,
+    });
+    assert_eq!(
+        app.inspect_ui_state().default_placement,
+        BibliographyPlacement::Bibliography
+    );
+
+    let _ = app.update(Message::ToggleSettings);
+
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            iced::Size::new(1380.0, 900.0),
+            app.view(),
+        );
+        sim.click(iced_test::selector::id("settings-nav-citations"))
+            .expect("Citations nav button must exist");
+        for m in sim.into_messages() {
+            let _ = app.update(m);
+        }
+    }
+
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            iced::Size::new(1380.0, 900.0),
+            app.view(),
+        );
+        assert!(sim.find("Default placement").is_ok());
+        sim.click(iced_test::selector::id("settings-default-placement"))
+            .expect("default placement dropdown trigger must exist");
+        assert!(sim.find(BibliographyPlacement::Bibliography.display_name()).is_ok());
+        assert!(sim.find(BibliographyPlacement::Footnote.display_name()).is_ok());
+        sim.click(BibliographyPlacement::Footnote.display_name())
+            .expect("Footnote placement option must exist");
+        let msgs: Vec<Message> = sim.into_messages().collect();
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                Message::SelectDefaultPlacement(BibliographyPlacement::Footnote)
+            )),
+            "clicking Superscript Footnotes must emit SelectDefaultPlacement(Footnote), got {msgs:?}"
+        );
+        for m in msgs {
+            let _ = app.update(m);
+        }
+    }
+    assert_eq!(
+        app.inspect_ui_state().default_placement,
+        BibliographyPlacement::Footnote
+    );
+
+    let (relaunched, _) = FolioApp::boot_with_config(FolioBootConfig {
+        fonts,
+        spell_dict: Arc::new(SpellDictionary::empty()),
+        personal_dict: PersonalDictionary::default(),
+        cli_paths: vec![doc_path],
+        settings_path: Some(settings_path),
+        citations_db_path: None,
+        enable_firefox_watcher: false,
+        load_sync_creds: false,
+    });
+    assert_eq!(
+        relaunched.inspect_ui_state().default_placement,
+        BibliographyPlacement::Footnote
     );
 }

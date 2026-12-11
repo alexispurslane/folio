@@ -48,8 +48,8 @@ pub use selection_toolbar::{
     SELECTION_LINK_BUTTON_ID, SELECTION_LINK_INPUT_ID, SELECTION_TOOLBAR_ID, SelectionFormatAction,
 };
 pub use settings_view::{
-    FocusDimmingChoice, FontChoice, HeadingAlignmentChoice, PlacementChoice, RasterChoice,
-    StyleChoice, ThemeChoice,
+    AlignmentChoice, FocusDimmingChoice, FontChoice, HeadingAlignmentChoice, KeymapChoice,
+    PlacementChoice, RasterChoice, StyleChoice, ThemeChoice,
 };
 pub use video_ops::VideoPlayerAction;
 pub use widgets::{ShortcutContext, ShortcutDispatch, map_global_shortcut};

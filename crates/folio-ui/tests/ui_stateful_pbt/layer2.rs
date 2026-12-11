@@ -42,7 +42,7 @@ enum ViewInteraction {
         test_padding_click: bool,
     },
     OpenSettingsAndClickNav(SettingsTab),
-    ClickTypographyRadioOrCheck(usize),
+    ClickTypographyControl(usize),
     ClickWritingControl(usize),
     ClickCitationsDefaultPlacement(BibliographyPlacement),
     DragSecondTabOntoDropZone {
@@ -80,7 +80,7 @@ fn arb_view_interaction() -> impl Strategy<Value = ViewInteraction> {
             Just(SettingsTab::FirefoxSync),
         ]
         .prop_map(ViewInteraction::OpenSettingsAndClickNav),
-        1 => (0usize..6).prop_map(ViewInteraction::ClickTypographyRadioOrCheck),
+        1 => (0usize..6).prop_map(ViewInteraction::ClickTypographyControl),
         2 => (0usize..4).prop_map(ViewInteraction::ClickWritingControl),
         1 => arb_placement().prop_map(ViewInteraction::ClickCitationsDefaultPlacement),
         3 => (
@@ -271,6 +271,34 @@ fn click_text_through_view(app: &mut FolioApp, label: &str) -> Result<Rectangle,
         bounds.center()
     );
     Ok(bounds)
+}
+
+fn select_dropdown_option_through_view(
+    app: &mut FolioApp,
+    dropdown_id: &str,
+    option_label: &str,
+    already_selected: bool,
+) {
+    let msgs: Vec<Message> = {
+        let mut sim = build_sim(app);
+        sim.click(iced_test::selector::id(dropdown_id.to_owned()))
+            .unwrap_or_else(|e| panic!("open dropdown {dropdown_id:?} failed: {e:?}"));
+        if already_selected {
+            sim.click("✓").unwrap_or_else(|e| {
+                panic!("click selected option {option_label:?} in {dropdown_id:?} failed: {e:?}")
+            });
+        } else {
+            sim.click(option_label).unwrap_or_else(|e| {
+                panic!("click option {option_label:?} in {dropdown_id:?} failed: {e:?}")
+            });
+        }
+        sim.into_messages().collect()
+    };
+    let emitted = apply_messages(app, msgs);
+    assert!(
+        emitted > 0,
+        "selecting {option_label:?} from dropdown {dropdown_id:?} emitted zero Messages!"
+    );
 }
 
 fn dismiss_overlays_via_ui(app: &mut FolioApp) {
@@ -590,26 +618,21 @@ fn run_settings_nav_interaction(app: &mut FolioApp, tab: SettingsTab) {
     match tab {
         SettingsTab::Typography => {
             assert!(sim.find("Font family").is_ok());
+            assert!(sim.find(iced_test::selector::id("settings-theme")).is_ok());
             assert!(
-                sim.find(iced_test::selector::id("settings-theme-paper"))
+                sim.find(iced_test::selector::id("settings-alignment"))
                     .is_ok()
             );
             assert!(
-                sim.find(iced_test::selector::id("settings-theme-dark"))
+                sim.find(iced_test::selector::id("settings-heading-alignment"))
                     .is_ok()
             );
             assert!(sim.find("Ligatures").is_ok());
         }
         SettingsTab::Writing => {
             assert!(sim.find("Focus dimming").is_ok());
-            assert!(
-                sim.find(iced_test::selector::id("settings-keymap-cua"))
-                    .is_ok()
-            );
-            assert!(
-                sim.find(iced_test::selector::id("settings-keymap-emacs"))
-                    .is_ok()
-            );
+            assert!(sim.find("Keymap").is_ok());
+            assert!(sim.find(iced_test::selector::id("settings-keymap")).is_ok());
         }
         SettingsTab::Author => {
             assert!(sim.find("Author profile").is_ok());
@@ -625,11 +648,10 @@ fn run_settings_nav_interaction(app: &mut FolioApp, tab: SettingsTab) {
         SettingsTab::Citations => {
             assert!(sim.find("Defaults for new documents").is_ok());
             assert!(sim.find("Default style").is_ok());
+            assert!(sim.find("Default placement").is_ok());
             assert!(
-                sim.find(iced_test::selector::id(
-                    "settings-default-placement-footnote"
-                ))
-                .is_ok()
+                sim.find(iced_test::selector::id("settings-default-placement"))
+                    .is_ok()
             );
         }
         SettingsTab::FirefoxSync => {
@@ -645,24 +667,44 @@ fn run_settings_control_interaction(
     interaction: &ViewInteraction,
 ) {
     match interaction {
-        ViewInteraction::ClickTypographyRadioOrCheck(choice) => {
+        ViewInteraction::ClickTypographyControl(choice) => {
             open_settings_tab_via_ui(app, SettingsTab::Typography);
             let before = app.inspect_ui_state().persisted_settings;
             match choice % 6 {
                 0 => {
-                    click_id_through_view(app, "settings-theme-paper").unwrap();
+                    select_dropdown_option_through_view(
+                        app,
+                        "settings-theme",
+                        "Paper Light",
+                        app.theme == PaperTheme::PaperLight,
+                    );
                     assert_eq!(app.theme, PaperTheme::PaperLight);
                 }
                 1 => {
-                    click_id_through_view(app, "settings-theme-dark").unwrap();
+                    select_dropdown_option_through_view(
+                        app,
+                        "settings-theme",
+                        "Dark Ink",
+                        app.theme == PaperTheme::DarkInk,
+                    );
                     assert_eq!(app.theme, PaperTheme::DarkInk);
                 }
                 2 => {
-                    click_id_through_view(app, "settings-align-justified").unwrap();
+                    select_dropdown_option_through_view(
+                        app,
+                        "settings-alignment",
+                        "Justified",
+                        app.typo.alignment == AlignmentMode::Justified,
+                    );
                     assert_eq!(app.typo.alignment, AlignmentMode::Justified);
                 }
                 3 => {
-                    click_id_through_view(app, "settings-align-ragged").unwrap();
+                    select_dropdown_option_through_view(
+                        app,
+                        "settings-alignment",
+                        "Ragged right",
+                        app.typo.alignment == AlignmentMode::RaggedRight,
+                    );
                     assert_eq!(app.typo.alignment, AlignmentMode::RaggedRight);
                 }
                 4 => {
@@ -683,11 +725,21 @@ fn run_settings_control_interaction(
             let before = app.inspect_ui_state().persisted_settings;
             match choice % 4 {
                 0 => {
-                    click_id_through_view(app, "settings-keymap-emacs").unwrap();
+                    select_dropdown_option_through_view(
+                        app,
+                        "settings-keymap",
+                        "Emacs",
+                        app.keymap_mode == KeymapMode::Emacs,
+                    );
                     assert_eq!(app.keymap_mode, KeymapMode::Emacs);
                 }
                 1 => {
-                    click_id_through_view(app, "settings-keymap-cua").unwrap();
+                    select_dropdown_option_through_view(
+                        app,
+                        "settings-keymap",
+                        "Hybrid CUA",
+                        app.keymap_mode == KeymapMode::Cua,
+                    );
                     assert_eq!(app.keymap_mode, KeymapMode::Cua);
                 }
                 2 => {
@@ -703,12 +755,14 @@ fn run_settings_control_interaction(
         }
         ViewInteraction::ClickCitationsDefaultPlacement(placement) => {
             open_settings_tab_via_ui(app, SettingsTab::Citations);
-            let doc_before = app.inspect_ui_state().active_doc_placement;
-            let radio_id = match placement {
-                BibliographyPlacement::Bibliography => "settings-default-placement-bib",
-                BibliographyPlacement::Footnote => "settings-default-placement-footnote",
-            };
-            click_id_through_view(app, radio_id).unwrap();
+            let snap_before = app.inspect_ui_state();
+            let doc_before = snap_before.active_doc_placement;
+            select_dropdown_option_through_view(
+                app,
+                "settings-default-placement",
+                placement.display_name(),
+                snap_before.default_placement == *placement,
+            );
             let snap = app.inspect_ui_state();
             assert_eq!(snap.default_placement, *placement);
             assert_eq!(
@@ -1580,7 +1634,7 @@ proptest! {
                 ViewInteraction::OpenSettingsAndClickNav(tab) => {
                     run_settings_nav_interaction(&mut app, *tab);
                 }
-                ViewInteraction::ClickTypographyRadioOrCheck(_)
+                ViewInteraction::ClickTypographyControl(_)
                 | ViewInteraction::ClickWritingControl(_)
                 | ViewInteraction::ClickCitationsDefaultPlacement(_) => {
                     run_settings_control_interaction(&mut app, step, interaction);
@@ -1681,7 +1735,7 @@ fn clicking_editor_prose_after_margin_comment_and_palette_focuses_document() {
             ViewInteraction::OpenSettingsAndClickNav(tab) => {
                 run_settings_nav_interaction(&mut app, *tab);
             }
-            ViewInteraction::ClickTypographyRadioOrCheck(_)
+            ViewInteraction::ClickTypographyControl(_)
             | ViewInteraction::ClickWritingControl(_)
             | ViewInteraction::ClickCitationsDefaultPlacement(_) => {
                 run_settings_control_interaction(&mut app, step, interaction);
