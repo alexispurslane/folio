@@ -28,6 +28,20 @@ fn unix_now_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+fn step_selection(current: usize, count: usize, nav: PaletteNavKey) -> usize {
+    match nav {
+        PaletteNavKey::Up => {
+            if current == 0 {
+                count - 1
+            } else {
+                current - 1
+            }
+        }
+        PaletteNavKey::Down => (current + 1) % count,
+        PaletteNavKey::Cancel => 0,
+    }
+}
+
 impl FolioApp {
     pub(super) fn palette_now_secs(&self) -> u64 {
         self.palette_clock_override.unwrap_or_else(unix_now_secs)
@@ -120,7 +134,7 @@ impl FolioApp {
 
     fn handle_palette_nav(&mut self, nav: PaletteNavKey) -> Task<Message> {
         let Some(ref palette) = self.command_palette else {
-            return Task::none();
+            return self.handle_block_picker_nav(nav);
         };
         if nav == PaletteNavKey::Cancel {
             return self.close_command_palette();
@@ -138,17 +152,46 @@ impl FolioApp {
         }
         if let Some(ref mut palette) = self.command_palette {
             debug_assert!(palette.selected < count);
-            palette.selected = match nav {
-                PaletteNavKey::Up => {
-                    if palette.selected == 0 {
-                        count - 1
-                    } else {
-                        palette.selected - 1
-                    }
-                }
-                PaletteNavKey::Down => (palette.selected + 1) % count,
-                PaletteNavKey::Cancel => 0,
-            };
+            palette.selected = step_selection(palette.selected, count, nav);
+        }
+        Task::none()
+    }
+
+    fn handle_block_picker_nav(&mut self, nav: PaletteNavKey) -> Task<Message> {
+        if nav == PaletteNavKey::Cancel {
+            self.insert_picker = None;
+            self.block_menu = None;
+            return self.focus_editor();
+        }
+        let now = self.palette_now_secs();
+        if let Some(ref mut picker) = self.insert_picker {
+            if picker.query.trim().is_empty() {
+                return Task::none();
+            }
+            let count = crate::block_picker::rank_block_types(
+                folio_core::BlockType::insertable_all(),
+                &picker.query,
+                &self.block_type_usage,
+                now,
+            )
+            .len();
+            if count > 0 {
+                picker.selected = step_selection(picker.selected.min(count - 1), count, nav);
+            }
+        } else if let Some(ref mut menu) = self.block_menu {
+            if menu.query.trim().is_empty() {
+                return Task::none();
+            }
+            let count = crate::block_picker::rank_block_types(
+                folio_core::BlockType::convertible_all(),
+                &menu.query,
+                &self.block_type_usage,
+                now,
+            )
+            .len();
+            if count > 0 {
+                menu.selected = step_selection(menu.selected.min(count - 1), count, nav);
+            }
         }
         Task::none()
     }

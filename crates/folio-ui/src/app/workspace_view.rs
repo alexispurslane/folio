@@ -503,7 +503,7 @@ impl FolioApp {
         {
             out.push(dismiss_backdrop());
             let px = picker.x.clamp(16.0, (vp_w - 332.0).max(16.0));
-            let py = picker.y.clamp(16.0, (vp_h - 260.0).max(16.0));
+            let py = picker.y.clamp(16.0, (vp_h - 380.0).max(16.0));
             out.push(
                 pin(opaque(self.view_insert_picker(picker)))
                     .x(px)
@@ -518,8 +518,8 @@ impl FolioApp {
             let (selected_count, uniform_type) =
                 block_menu_selection_summary(active_tab_arc, menu.block_idx);
             let min_menu_x = 44.0_f32;
-            let px = menu.x.clamp(min_menu_x, (vp_w - 316.0).max(min_menu_x));
-            let py = menu.y.clamp(16.0, (vp_h - 350.0).max(16.0));
+            let px = menu.x.clamp(min_menu_x, (vp_w - 332.0).max(min_menu_x));
+            let py = menu.y.clamp(16.0, (vp_h - 440.0).max(16.0));
             out.push(
                 pin(opaque(self.view_block_menu(
                     menu,

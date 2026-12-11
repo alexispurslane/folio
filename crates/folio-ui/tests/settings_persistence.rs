@@ -79,6 +79,7 @@ fn settings_round_trip_every_field_through_json_file_atomically() {
             },
         )]),
         command_palette_usage: BTreeMap::new(),
+        block_type_usage: BTreeMap::new(),
     };
 
     custom.save_to_path(&path).expect("save settings");

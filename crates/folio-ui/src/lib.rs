@@ -1,6 +1,7 @@
 //! Folio Iced shell and direct wgpu document renderer.
 
 pub mod app;
+pub mod block_picker;
 pub mod command_palette;
 pub mod doc_map;
 pub mod doc_widget;

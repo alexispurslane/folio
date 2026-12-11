@@ -530,12 +530,14 @@ fn apply_edit_or_block_to_model(
             convert_and_sync(model, guard.active_block, BlockType::BulletItem);
         }
         PaletteCommandId::InsertTodo => {
+            model.record_block_type_usage(BlockType::Todo);
             let _ = model
                 .active_doc_mut()
                 .insert_block(guard.active_block, BlockType::Todo, "");
             model.sync_search_after_context_change(model.search.focused_idx);
         }
         PaletteCommandId::InsertHorizontalRule => {
+            model.record_block_type_usage(BlockType::Divider);
             let _ = model
                 .active_doc_mut()
                 .insert_block(guard.active_block, BlockType::Divider, "");
@@ -546,6 +548,7 @@ fn apply_edit_or_block_to_model(
 }
 
 fn convert_and_sync(model: &mut ReferenceUiModel, b_idx: usize, target: BlockType) {
+    model.record_block_type_usage(target);
     model.active_doc_mut().convert_block(b_idx, target);
     model.sync_search_after_context_change(model.search.focused_idx);
 }

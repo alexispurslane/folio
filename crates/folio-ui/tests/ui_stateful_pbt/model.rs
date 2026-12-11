@@ -1475,6 +1475,14 @@ impl ReferenceUiModel {
         entry.last_used_secs = self.palette_clock_secs;
     }
 
+    pub fn record_block_type_usage(&mut self, bt: BlockType) {
+        folio_ui::block_picker::record_block_type_usage(
+            &mut self.settings.block_type_usage,
+            bt,
+            self.palette_clock_secs,
+        );
+    }
+
     pub fn toggle_palette_panel(&mut self, target: PanelTarget) {
         match target {
             PanelTarget::Outline => self.toggle_left_drawer_target(LeftDrawer::Outline),

@@ -1072,7 +1072,11 @@ pub fn command_unavailable_reason(
     }
 }
 
-fn frecency_bonus(usage: &BTreeMap<String, PaletteUsageEntry>, key: &str, now_secs: u64) -> i64 {
+pub(crate) fn frecency_bonus(
+    usage: &BTreeMap<String, PaletteUsageEntry>,
+    key: &str,
+    now_secs: u64,
+) -> i64 {
     let Some(entry) = usage.get(key) else {
         return 0;
     };

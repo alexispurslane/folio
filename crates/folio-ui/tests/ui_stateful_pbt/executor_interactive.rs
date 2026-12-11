@@ -693,6 +693,7 @@ pub fn execute_markdown_and_raw_action(
                 after_idx,
                 BlockType::Text,
             ));
+            model.record_block_type_usage(BlockType::Text);
             let new_idx = model
                 .active_doc_mut()
                 .insert_block(after_idx, BlockType::Text, "")
@@ -790,6 +791,7 @@ fn execute_raw_edit_lifecycle(
             after_idx,
             BlockType::Table,
         ));
+        model.record_block_type_usage(BlockType::Table);
         let default_table = "| Column 1 | Column 2 |\n|  |  |";
         let tbl_idx = model
             .active_doc_mut()

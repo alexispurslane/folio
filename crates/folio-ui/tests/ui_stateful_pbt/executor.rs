@@ -591,6 +591,7 @@ fn execute_block_structure_action(
                 after_slot % b_count
             };
             let _ = app.update(Message::InsertBlockType(pane_id, after_idx, *block_type));
+            model.record_block_type_usage(*block_type);
             let _ = model
                 .active_doc_mut()
                 .insert_block(after_idx, *block_type, "");
@@ -601,6 +602,7 @@ fn execute_block_structure_action(
             let b_count = model.active_doc().blocks.len().max(1);
             let b_idx = block_slot % b_count;
             let _ = app.update(Message::BlockMenuConvert(pane_id, b_idx, *target));
+            model.record_block_type_usage(*target);
             model.active_doc_mut().convert_block(b_idx, *target);
             model.sync_search_after_context_change(model.search.focused_idx);
         }

@@ -6,6 +6,7 @@ use super::{
     AutocompleteRowSpec, AutocompleteState, BlockMenuState, CitationEditorState, ContextMenuState,
     FolioApp, InsertPickerState, KillRingPickerState, Message,
 };
+use crate::block_picker::{BLOCK_MENU_SEARCH_ID, INSERT_PICKER_SEARCH_ID, rank_block_types};
 use crate::kit;
 use crate::render_list::VisibleCitationRect;
 use crate::workspace::DocId;
@@ -30,20 +31,20 @@ fn format_fallback_citation_text(r: &BookmarkCitation) -> String {
     parts.join(". ")
 }
 
-fn view_block_convert_item<'a>(
-    menu: &'a BlockMenuState,
+fn view_block_picker_button<'a>(
     bt: BlockType,
-    active: bool,
+    highlighted: bool,
+    on_press: Message,
     p: crate::theme::ThemePalette,
 ) -> Element<'a, Message> {
-    let badge_bg = if active { p.selection } else { p.chrome_bg };
+    let badge_bg = if highlighted { p.selection } else { p.chrome_bg };
     let badge = container(
         text(bt.short_badge())
-            .size(10.5)
-            .color(kit::rgba(if active { p.accent } else { p.muted_ink })),
+            .size(10.0)
+            .color(kit::rgba(if highlighted { p.accent } else { p.muted_ink })),
     )
-    .width(Length::Fixed(28.0))
-    .center_x(Length::Fixed(28.0))
+    .width(Length::Fixed(36.0))
+    .center_x(Length::Fixed(36.0))
     .padding([2, 3])
     .style(move |_| kit::rounded_surface(badge_bg, 4.0.into()));
     button(
@@ -51,7 +52,7 @@ fn view_block_convert_item<'a>(
             badge,
             text(bt.display_name())
                 .size(12.0)
-                .color(kit::rgba(if active { p.accent } else { p.ink })),
+                .color(kit::rgba(if highlighted { p.accent } else { p.ink })),
         ]
         .spacing(7)
         .align_y(Alignment::Center),
@@ -59,14 +60,38 @@ fn view_block_convert_item<'a>(
     .width(Length::Fill)
     .padding([5, 7])
     .style(move |_, status| {
-        if active {
+        if highlighted {
             kit::tab_toggle_style(true, status, p)
         } else {
             kit::menu_row_style(status, p)
         }
     })
-    .on_press(Message::BlockMenuConvert(menu.pane_id, menu.block_idx, bt))
+    .on_press(on_press)
     .into()
+}
+
+fn push_ranked_block_rows<'a>(
+    mut col: iced::widget::Column<'a, Message>,
+    ranked: &[BlockType],
+    selected: usize,
+    make_msg: impl Fn(BlockType) -> Message,
+    p: crate::theme::ThemePalette,
+) -> iced::widget::Column<'a, Message> {
+    if ranked.is_empty() {
+        return col.push(
+            container(
+                text("No matching block types")
+                    .size(11.5)
+                    .color(kit::rgba(p.muted_ink)),
+            )
+            .padding([8, 4]),
+        );
+    }
+    let clamped = selected.min(ranked.len().saturating_sub(1));
+    for (idx, &bt) in ranked.iter().enumerate() {
+        col = col.push(view_block_picker_button(bt, idx == clamped, make_msg(bt), p));
+    }
+    col
 }
 
 impl FolioApp {
@@ -365,45 +390,53 @@ impl FolioApp {
         picker: &'a InsertPickerState,
     ) -> Element<'a, Message> {
         let p = self.theme.palette();
-        let all = BlockType::insertable_all();
-        let mut grid = column![
+        let search = kit::text_field(
+            "Filter block types…",
+            &picker.query,
+            Message::BlockPickerQueryChanged,
+            p,
+        )
+        .id(Id::new(INSERT_PICKER_SEARCH_ID))
+        .on_submit(Message::BlockPickerSubmit);
+
+        let mut content = column![
             text("Insert block")
                 .size(11.0)
                 .color(kit::rgba(p.muted_ink)),
-            kit::hairline_h(p.border),
+            search,
         ]
-        .spacing(5);
+        .spacing(6);
 
-        for pair in all.chunks(2) {
-            let mut r = row![].spacing(4);
-            for &bt in pair {
-                let badge = container(text(bt.short_badge()).size(10.5).color(kit::rgba(p.accent)))
-                    .width(Length::Fixed(28.0))
-                    .center_x(Length::Fixed(28.0))
-                    .padding([2, 3])
-                    .style(move |_| kit::rounded_surface(p.chrome_bg, 4.0.into()));
-                let item = button(
-                    row![
-                        badge,
-                        text(bt.display_name()).size(12.0).color(kit::rgba(p.ink))
-                    ]
-                    .spacing(7)
-                    .align_y(Alignment::Center),
-                )
-                .width(Length::Fill)
-                .padding([5, 7])
-                .style(move |_, status| kit::menu_row_style(status, p))
-                .on_press(Message::InsertBlockType(
-                    picker.pane_id,
-                    picker.after_block,
-                    bt,
-                ));
-                r = r.push(item);
+        if picker.query.trim().is_empty() {
+            for pair in BlockType::insertable_all().chunks(2) {
+                let mut r = row![].spacing(4);
+                for &bt in pair {
+                    r = r.push(view_block_picker_button(
+                        bt,
+                        false,
+                        Message::InsertBlockType(picker.pane_id, picker.after_block, bt),
+                        p,
+                    ));
+                }
+                content = content.push(r);
             }
-            grid = grid.push(r);
+        } else {
+            let ranked = rank_block_types(
+                BlockType::insertable_all(),
+                &picker.query,
+                &self.block_type_usage,
+                self.palette_now_secs(),
+            );
+            content = push_ranked_block_rows(
+                content,
+                &ranked,
+                picker.selected,
+                |bt| Message::InsertBlockType(picker.pane_id, picker.after_block, bt),
+                p,
+            );
         }
 
-        container(grid)
+        container(content)
             .width(Length::Fixed(316.0))
             .padding(10)
             .style(move |_| kit::elevated_popover_surface(p))
@@ -434,6 +467,15 @@ impl FolioApp {
             col = col.push(kit::hairline_h(p.border));
         }
 
+        let search = kit::text_field(
+            "Turn into…",
+            &menu.query,
+            Message::BlockPickerQueryChanged,
+            p,
+        )
+        .id(Id::new(BLOCK_MENU_SEARCH_ID))
+        .on_submit(Message::BlockPickerSubmit);
+
         col = col
             .push(
                 row![
@@ -451,18 +493,40 @@ impl FolioApp {
                 .spacing(6),
             )
             .push(kit::hairline_h(p.border))
-            .push(text("Turn into").size(11.0).color(kit::rgba(p.muted_ink)));
+            .push(text("Turn into").size(11.0).color(kit::rgba(p.muted_ink)))
+            .push(search);
 
-        for pair in BlockType::convertible_all().chunks(2) {
-            let mut r = row![].spacing(4);
-            for &bt in pair {
-                let active = uniform_type == Some(bt);
-                r = r.push(view_block_convert_item(menu, bt, active, p));
+        if menu.query.trim().is_empty() {
+            for pair in BlockType::convertible_all().chunks(2) {
+                let mut r = row![].spacing(4);
+                for &bt in pair {
+                    let active = uniform_type == Some(bt);
+                    r = r.push(view_block_picker_button(
+                        bt,
+                        active,
+                        Message::BlockMenuConvert(menu.pane_id, menu.block_idx, bt),
+                        p,
+                    ));
+                }
+                col = col.push(r);
             }
-            col = col.push(r);
+        } else {
+            let ranked = rank_block_types(
+                BlockType::convertible_all(),
+                &menu.query,
+                &self.block_type_usage,
+                self.palette_now_secs(),
+            );
+            col = push_ranked_block_rows(
+                col,
+                &ranked,
+                menu.selected,
+                |bt| Message::BlockMenuConvert(menu.pane_id, menu.block_idx, bt),
+                p,
+            );
         }
 
-        if selected_count == 1 {
+        if selected_count == 1 && menu.query.trim().is_empty() {
             col = col.push(kit::hairline_h(p.border)).push(
                 text("Hold Shift + click handles to select more")
                     .size(10.0)
@@ -471,7 +535,7 @@ impl FolioApp {
         }
 
         container(col)
-            .width(Length::Fixed(300.0))
+            .width(Length::Fixed(316.0))
             .padding(10)
             .style(move |_| kit::elevated_popover_surface(p))
             .into()

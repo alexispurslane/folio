@@ -362,6 +362,8 @@ pub(super) struct InsertPickerState {
     pub(super) after_block: usize,
     pub(super) x: f32,
     pub(super) y: f32,
+    pub(super) query: String,
+    pub(super) selected: usize,
 }
 
 /// Floating block action menu opened by clicking (without dragging) a block's left gripper.
@@ -371,6 +373,8 @@ pub(super) struct BlockMenuState {
     pub(super) block_idx: usize,
     pub(super) x: f32,
     pub(super) y: f32,
+    pub(super) query: String,
+    pub(super) selected: usize,
 }
 
 /// Decoded handle and natural dimensions cached for a document Image block path.
@@ -622,6 +626,8 @@ pub enum Message {
     // Notion-style hover block inserter, left drag gripper, block selection, and image blocks
     OpenInsertPicker(PaneId, usize, f32, f32),
     InsertBlockType(PaneId, usize, BlockType),
+    BlockPickerQueryChanged(String),
+    BlockPickerSubmit,
     ReplaceImageBlock(PaneId, usize),
     BlockGripperPress(PaneId, usize, f32, f32),
     BlockDragMove(f32),
@@ -780,6 +786,7 @@ pub struct FolioApp {
     pub(super) recent_files: Vec<PathBuf>,
     pub(super) document_citations: BTreeMap<PathBuf, DocumentCitationSettings>,
     pub(super) palette_usage: BTreeMap<String, PaletteUsageEntry>,
+    pub(super) block_type_usage: BTreeMap<String, PaletteUsageEntry>,
     pub(super) palette_clock_override: Option<u64>,
     pub(super) font_preview_cache: Option<(FontPreviewKey, image::Handle, u32)>,
     pub(super) input: InputState,
@@ -1155,6 +1162,7 @@ impl FolioApp {
             recent_files: settings.recent_files,
             document_citations: settings.document_citations,
             palette_usage: settings.command_palette_usage,
+            block_type_usage: settings.block_type_usage,
             palette_clock_override: None,
             font_preview_cache: None,
             input: InputState {
@@ -1313,6 +1321,7 @@ impl FolioApp {
             recent_files: self.recent_files.clone(),
             document_citations: self.document_citations.clone(),
             command_palette_usage: self.palette_usage.clone(),
+            block_type_usage: self.block_type_usage.clone(),
         }
     }
 
@@ -1402,9 +1411,11 @@ impl FolioApp {
     pub fn shortcut_context(&self) -> ShortcutContext {
         ShortcutContext {
             keymap_mode: self.keymap_mode,
-            command_palette_open: self.command_palette.is_some(),
+            command_palette_open: self.command_palette.is_some()
+                || self.insert_picker.is_some()
+                || self.block_menu.is_some(),
             has_dismissable_overlay: self.has_dismissable_overlay(),
-            block_menu_open: self.block_menu.is_some(),
+            block_menu_open: self.block_menu.as_ref().is_some_and(|m| m.query.is_empty()),
         }
     }
 

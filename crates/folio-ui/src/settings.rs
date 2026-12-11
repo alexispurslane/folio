@@ -150,6 +150,9 @@ pub struct AppSettings {
     /// Persisted Command Palette frecency usage keyed by stable command ID string.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub command_palette_usage: BTreeMap<String, PaletteUsageEntry>,
+    /// Persisted block-type picker frecency usage keyed by stable block-type key.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub block_type_usage: BTreeMap<String, PaletteUsageEntry>,
 }
 
 /// Deserialization helper that also migrates pre-sweep `"active_drawer"` keys cleanly.
@@ -195,6 +198,7 @@ impl Default for AppSettings {
             recent_files: Vec::new(),
             document_citations: BTreeMap::new(),
             command_palette_usage: BTreeMap::new(),
+            block_type_usage: BTreeMap::new(),
         }
     }
 }

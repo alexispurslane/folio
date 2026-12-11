@@ -7,6 +7,9 @@ use super::{
     BlockDragState, BlockMenuState, CitationEditorState, FolioApp, InsertPickerState, Message,
     RightDrawer,
 };
+use crate::block_picker::{
+    BLOCK_MENU_SEARCH_ID, INSERT_PICKER_SEARCH_ID, rank_block_types, record_block_type_usage,
+};
 use crate::workspace::{DocId, PaneId};
 use arc_swap::ArcSwap;
 use folio_cite::{
@@ -349,9 +352,22 @@ impl FolioApp {
                     after_block,
                     x,
                     y,
+                    query: String::new(),
+                    selected: 0,
                 });
+                self.focus_popup_input(INSERT_PICKER_SEARCH_ID)
+            }
+            Message::BlockPickerQueryChanged(query) => {
+                if let Some(ref mut picker) = self.insert_picker {
+                    picker.query = query;
+                    picker.selected = 0;
+                } else if let Some(ref mut menu) = self.block_menu {
+                    menu.query = query;
+                    menu.selected = 0;
+                }
                 Task::none()
             }
+            Message::BlockPickerSubmit => self.submit_block_picker(),
             Message::InsertBlockType(pane_id, after_block, block_type) => {
                 self.insert_block_type(pane_id, after_block, block_type)
             }
@@ -381,6 +397,7 @@ impl FolioApp {
             }
             Message::BlockMenuConvert(pane_id, block_idx, target_type) => {
                 self.block_menu = None;
+                self.record_block_type_choice(target_type);
                 let focus_task = self.focus_editor();
                 let op_task = self.apply_block_menu_op(pane_id, block_idx, |doc, targets, cur| {
                     doc.convert_blocks_type(targets, target_type, cur)
@@ -424,6 +441,49 @@ impl FolioApp {
         Some((path_str, alt))
     }
 
+    fn record_block_type_choice(&mut self, block_type: BlockType) {
+        let now = self.palette_now_secs();
+        record_block_type_usage(&mut self.block_type_usage, block_type, now);
+        self.persist_settings();
+    }
+
+    fn submit_block_picker(&mut self) -> Task<Message> {
+        let now = self.palette_now_secs();
+        if let Some(picker) = self.insert_picker.as_ref() {
+            if picker.query.trim().is_empty() {
+                return Task::none();
+            }
+            let ranked = rank_block_types(
+                BlockType::insertable_all(),
+                &picker.query,
+                &self.block_type_usage,
+                now,
+            );
+            let Some(&bt) = ranked.get(picker.selected).or_else(|| ranked.first()) else {
+                return Task::none();
+            };
+            let (pane_id, after_block) = (picker.pane_id, picker.after_block);
+            return self.insert_block_type(pane_id, after_block, bt);
+        }
+        if let Some(menu) = self.block_menu.as_ref() {
+            if menu.query.trim().is_empty() {
+                return Task::none();
+            }
+            let ranked = rank_block_types(
+                BlockType::convertible_all(),
+                &menu.query,
+                &self.block_type_usage,
+                now,
+            );
+            let Some(&bt) = ranked.get(menu.selected).or_else(|| ranked.first()) else {
+                return Task::none();
+            };
+            let (pane_id, block_idx) = (menu.pane_id, menu.block_idx);
+            return self.update(Message::BlockMenuConvert(pane_id, block_idx, bt));
+        }
+        Task::none()
+    }
+
     fn insert_block_type(
         &mut self,
         pane_id: PaneId,
@@ -431,6 +491,7 @@ impl FolioApp {
         block_type: BlockType,
     ) -> Task<Message> {
         self.insert_picker = None;
+        self.record_block_type_choice(block_type);
         let focus_task = self.focus_editor();
         let block_data = if block_type == BlockType::Image {
             let Some((path, alt)) = self.pick_and_load_image("Insert Image") else {
@@ -493,7 +554,11 @@ impl FolioApp {
         }
         if self.input.shift_held {
             self.toggle_shift_block_selection(pane_id, block_idx, anchor_x, anchor_y);
-            return Task::none();
+            return if self.block_menu.is_some() {
+                self.focus_popup_input(BLOCK_MENU_SEARCH_ID)
+            } else {
+                Task::none()
+            };
         }
         self.block_menu = None;
         let start_wy = self
@@ -562,6 +627,8 @@ impl FolioApp {
                 block_idx: blk,
                 x: mx,
                 y: my,
+                query: String::new(),
+                selected: 0,
             }
         });
     }
@@ -606,8 +673,10 @@ impl FolioApp {
                 block_idx: drag.from_block,
                 x: drag.anchor_x,
                 y: drag.anchor_y,
+                query: String::new(),
+                selected: 0,
             });
-            return Task::none();
+            return self.focus_popup_input(BLOCK_MENU_SEARCH_ID);
         }
         let Some(tab_entry) = self.workspace.active_tab_of(drag.pane_id).cloned() else {
             return Task::none();

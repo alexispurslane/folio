@@ -614,6 +614,16 @@ impl FolioApp {
         self.palette_usage.clone()
     }
 
+    pub fn block_type_usage_snapshot(
+        &self,
+    ) -> std::collections::BTreeMap<String, crate::command_palette::PaletteUsageEntry> {
+        self.block_type_usage.clone()
+    }
+
+    pub fn settings_snapshot(&self) -> crate::settings::AppSettings {
+        self.snapshot_settings()
+    }
+
     /// Returns `(query, selected_index, ranked_matches)` when the Command Palette is open.
     pub fn active_command_palette_snapshot(
         &self,

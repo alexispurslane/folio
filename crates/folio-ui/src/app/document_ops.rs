@@ -115,6 +115,11 @@ impl FolioApp {
     /// Transfers keyboard focus from the editor to the chrome text input identified by `id`.
     pub(super) fn focus_chrome_input(&mut self, id: &'static str) -> Task<Message> {
         self.dismiss_pane_popups();
+        self.focus_popup_input(id)
+    }
+
+    /// Transfers keyboard focus from the editor to an active in-pane popup input without closing it.
+    pub(super) fn focus_popup_input(&mut self, id: &'static str) -> Task<Message> {
         self.input.focused_editor_pane.store(0, Ordering::Release);
         operation::focus(Id::new(id))
     }
@@ -573,8 +578,10 @@ impl FolioApp {
             block_idx: anchor_block,
             x,
             y,
+            query: String::new(),
+            selected: 0,
         });
-        Task::none()
+        self.focus_popup_input(crate::block_picker::BLOCK_MENU_SEARCH_ID)
     }
 
     fn handle_context_menu_requested(
