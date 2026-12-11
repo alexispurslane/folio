@@ -6,7 +6,7 @@ use parley::FontContext;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// Built-in prose font families available in Folio.
 #[derive(
@@ -160,12 +160,22 @@ impl FontLibrary {
         }
     }
 
-    /// Loads fonts using `FOLIO_FONT_DIR` if present, then bundled directories adjacent to the
-    /// executable (`../share/folio/fonts`, `../Resources/fonts`, `./fonts`), falling back to
-    /// system fonts.
-    pub fn load_default() -> Self {
+    /// Loads fonts from disk without process-wide caching, using `FOLIO_FONT_DIR` if present,
+    /// then bundled directories adjacent to the executable (`../share/folio/fonts`,
+    /// `../Resources/fonts`, `./fonts`), falling back to system fonts.
+    pub fn load_default_uncached() -> Self {
         let dir = resolve_default_font_dir();
         Self::load_from_dir(dir.as_deref())
+    }
+
+    /// Returns the process-wide cached default `FontLibrary` loaded via
+    /// [`Self::load_default_uncached`], avoiding redundant multi-megabyte `.ttc` reads across
+    /// workers and parallel test threads.
+    pub fn load_default() -> Self {
+        static DEFAULT_FONTS: OnceLock<FontLibrary> = OnceLock::new();
+        DEFAULT_FONTS
+            .get_or_init(Self::load_default_uncached)
+            .clone()
     }
 
     pub fn family_name(&self, preset: ArticleFont) -> &str {

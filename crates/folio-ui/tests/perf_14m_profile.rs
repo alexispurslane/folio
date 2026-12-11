@@ -156,7 +156,7 @@ fn profile_isolated_components(path: &PathBuf) -> (FontLibrary, Arc<SpellDiction
     println!("initial memory: RSS={rss0:.1} MiB HWM={hwm0:.1} MiB");
 
     let t = Instant::now();
-    let fonts = FontLibrary::load_default();
+    let fonts = FontLibrary::load_default_uncached();
     let (rss, hwm) = read_proc_mem_mib();
     println!(
         "FontLibrary::load_default:                   {:8.2} ms | RSS={rss:.1} MiB HWM={hwm:.1} MiB",
