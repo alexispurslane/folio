@@ -2,7 +2,8 @@ use folio_core::{DocumentBuffer, EditorSession};
 use folio_spell::{PersonalDictionary, SpellDictionary};
 use folio_typo::{FontLibrary, GlyphAtlas, ParagraphLayoutEngine, RasterMode, TypographyConfig};
 use folio_ui::app::{
-    FolioBootConfig, LeftDrawer, Message, SearchPanelMode, map_global_keyboard_event,
+    FolioBootConfig, LeftDrawer, Message, SearchPanelMode, ShortcutContext, ShortcutDispatch,
+    map_global_shortcut,
 };
 use folio_ui::{
     DocumentFrameParams, FocusDimmingMode, FolioApp, FrameRenderResources, MatchAnchor,
@@ -11,7 +12,6 @@ use folio_ui::{
     hit_test_match_minimap,
 };
 use iced::Size;
-use iced::event;
 use iced::keyboard::{self, key::Named};
 use iced_test::Simulator;
 use std::collections::{BTreeSet, HashMap};
@@ -446,8 +446,13 @@ fn match_minimap_builds_and_hit_tests_multi_word_and_zero_length_matches_without
 }
 
 #[test]
-fn global_keyboard_mapper_routes_f3_always_and_ctrl_search_shortcuts_when_unhandled() {
-    let id = iced::window::Id::unique();
+fn global_keyboard_mapper_routes_f3_f7_and_ctrl_search_shortcuts_synchronously() {
+    let ctx = ShortcutContext {
+        keymap_mode: folio_core::KeymapMode::Cua,
+        command_palette_open: false,
+        has_dismissable_overlay: false,
+        block_menu_open: false,
+    };
     let f3 = iced::Event::Keyboard(keyboard::Event::KeyPressed {
         key: keyboard::Key::Named(Named::F3),
         modified_key: keyboard::Key::Named(Named::F3),
@@ -458,16 +463,9 @@ fn global_keyboard_mapper_routes_f3_always_and_ctrl_search_shortcuts_when_unhand
         repeat: false,
     });
     assert!(matches!(
-        map_global_keyboard_event(f3.clone(), event::Status::Ignored, id),
-        Some(Message::StepSearchMatch { forward: true })
+        map_global_shortcut(&f3, ctx),
+        ShortcutDispatch::Intercept(Message::StepSearchMatch { forward: true })
     ));
-    assert!(
-        matches!(
-            map_global_keyboard_event(f3, event::Status::Captured, id),
-            Some(Message::StepSearchMatch { forward: true })
-        ),
-        "F3 must step search matches even while a Find/Replace text_input holds focus"
-    );
 
     let shift_f3 = iced::Event::Keyboard(keyboard::Event::KeyPressed {
         key: keyboard::Key::Named(Named::F3),
@@ -479,8 +477,8 @@ fn global_keyboard_mapper_routes_f3_always_and_ctrl_search_shortcuts_when_unhand
         repeat: false,
     });
     assert!(matches!(
-        map_global_keyboard_event(shift_f3, event::Status::Ignored, id),
-        Some(Message::StepSearchMatch { forward: false })
+        map_global_shortcut(&shift_f3, ctx),
+        ShortcutDispatch::Intercept(Message::StepSearchMatch { forward: false })
     ));
 
     let ctrl_h = iced::Event::Keyboard(keyboard::Event::KeyPressed {
@@ -493,13 +491,22 @@ fn global_keyboard_mapper_routes_f3_always_and_ctrl_search_shortcuts_when_unhand
         repeat: false,
     });
     assert!(matches!(
-        map_global_keyboard_event(ctrl_h.clone(), event::Status::Ignored, id),
-        Some(Message::OpenSearchPanel { replace: true })
+        map_global_shortcut(&ctrl_h, ctx),
+        ShortcutDispatch::Intercept(Message::OpenSearchPanel { replace: true })
     ));
-    assert!(
-        map_global_keyboard_event(ctrl_h, event::Status::Captured, id).is_none(),
-        "already-captured Ctrl+H from DocumentWidget must not double-fire"
-    );
+    let ctrl_h_repeat = iced::Event::Keyboard(keyboard::Event::KeyPressed {
+        key: keyboard::Key::Character("h".into()),
+        modified_key: keyboard::Key::Character("h".into()),
+        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyH),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::CTRL,
+        text: None,
+        repeat: true,
+    });
+    assert!(matches!(
+        map_global_shortcut(&ctrl_h_repeat, ctx),
+        ShortcutDispatch::Suppress
+    ));
 
     let f7 = iced::Event::Keyboard(keyboard::Event::KeyPressed {
         key: keyboard::Key::Named(Named::F7),
@@ -511,16 +518,9 @@ fn global_keyboard_mapper_routes_f3_always_and_ctrl_search_shortcuts_when_unhand
         repeat: false,
     });
     assert!(matches!(
-        map_global_keyboard_event(f7.clone(), event::Status::Ignored, id),
-        Some(Message::StepSpellingIssue { forward: true })
+        map_global_shortcut(&f7, ctx),
+        ShortcutDispatch::Intercept(Message::StepSpellingIssue { forward: true })
     ));
-    assert!(
-        matches!(
-            map_global_keyboard_event(f7, event::Status::Captured, id),
-            Some(Message::StepSpellingIssue { forward: true })
-        ),
-        "F7 must step spelling issues globally even when a sidebar or input holds focus"
-    );
 
     let shift_f7 = iced::Event::Keyboard(keyboard::Event::KeyPressed {
         key: keyboard::Key::Named(Named::F7),
@@ -532,8 +532,8 @@ fn global_keyboard_mapper_routes_f3_always_and_ctrl_search_shortcuts_when_unhand
         repeat: false,
     });
     assert!(matches!(
-        map_global_keyboard_event(shift_f7, event::Status::Ignored, id),
-        Some(Message::StepSpellingIssue { forward: false })
+        map_global_shortcut(&shift_f7, ctx),
+        ShortcutDispatch::Intercept(Message::StepSpellingIssue { forward: false })
     ));
 
     // Wayland virtual keyboards may report Key::Unidentified while setting Physical::Code(F7).
@@ -547,8 +547,8 @@ fn global_keyboard_mapper_routes_f3_always_and_ctrl_search_shortcuts_when_unhand
         repeat: false,
     });
     assert!(matches!(
-        map_global_keyboard_event(physical_only_f7, event::Status::Ignored, id),
-        Some(Message::StepSpellingIssue { forward: true })
+        map_global_shortcut(&physical_only_f7, ctx),
+        ShortcutDispatch::Intercept(Message::StepSpellingIssue { forward: true })
     ));
 
     assert_eq!(folio_ui::kit::format_compact_badge_count(9_999), "9999");

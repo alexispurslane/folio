@@ -1042,6 +1042,19 @@ impl FolioApp {
         }
     }
 
+    /// Returns `true` when any overlay or popup dismissed by `dismiss_top_overlay` is currently open.
+    pub(super) fn has_dismissable_overlay(&self) -> bool {
+        self.chrome.file_menu_open()
+            || self.editing_citation.is_some()
+            || self.block_menu.is_some()
+            || self.context_menu.is_some()
+            || self.insert_picker.is_some()
+            || self.command_palette.is_some()
+            || self.kill_ring_picker.is_some()
+            || self.chrome.settings_open()
+            || self.autocomplete.is_some()
+    }
+
     fn dismiss_top_overlay(&mut self) -> Task<Message> {
         let dismissed_block_menu = self.block_menu.take().is_some();
         if self.chrome.file_menu_open() {

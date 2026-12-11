@@ -14,8 +14,8 @@ use crate::search_model::{PREVIEW_OVERRIDES, SEARCH_PRESETS};
 use folio_core::{BlockType, DocPos, EditorCommand};
 use folio_ui::app::{
     FileMenuSubmenu, FocusDimmingChoice, FolioApp, FontChoice, LeftDrawer, Message,
-    PlacementChoice, RasterChoice, SearchPanelMode, StyleChoice, ThemeChoice,
-    map_global_keyboard_event,
+    PlacementChoice, RasterChoice, SearchPanelMode, ShortcutDispatch, StyleChoice, ThemeChoice,
+    map_global_shortcut,
 };
 use folio_ui::settings::{AppSettings, DocumentCitationSettings};
 use folio_ui::{DocumentSignal, PaneId};
@@ -1237,10 +1237,23 @@ fn execute_press_escape(app: &mut FolioApp) {
         text: None,
         repeat: false,
     });
-    if let Some(msg) =
-        map_global_keyboard_event(ev, iced::event::Status::Ignored, iced::window::Id::unique())
-    {
-        let _ = app.update(msg);
+    let had_any_overlay =
+        had_file || had_cite || had_palette || had_kill || had_settings || had_auto;
+    match map_global_shortcut(&ev, app.shortcut_context()) {
+        ShortcutDispatch::Intercept(msg) => {
+            assert!(
+                had_any_overlay || app.shortcut_context().has_dismissable_overlay,
+                "Escape should only intercept when an overlay or popup is open"
+            );
+            let _ = app.update(msg);
+        }
+        ShortcutDispatch::PassThrough => {
+            assert!(
+                !had_any_overlay,
+                "Escape must intercept when an overlay or popup is open"
+            );
+        }
+        other => panic!("unexpected Escape dispatch: {other:?}"),
     }
     let after = app.inspect_ui_state();
     if had_file {

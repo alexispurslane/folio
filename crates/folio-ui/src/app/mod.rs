@@ -19,7 +19,7 @@ mod widgets;
 mod workspace_view;
 
 pub use search_ops::{SearchPanelMode, SearchPanelState};
-pub use widgets::map_global_keyboard_event;
+pub use widgets::{ShortcutContext, ShortcutDispatch, map_global_shortcut};
 
 use crate::command_palette::{PaletteMessage, PaletteUsageEntry};
 use crate::doc_map::{DocumentMapSource, VIRTUAL_WINDOW_BLOCK_THRESHOLD};
@@ -55,7 +55,7 @@ use folio_typo::{
     ParagraphLayoutEngine, RasterMode, Rect, TypographyConfig, clamped_frame_typography,
 };
 use iced::widget::image;
-use iced::{Color, Event, Font, Subscription, Task, Theme, event, keyboard, mouse, time, window};
+use iced::{Color, Event, Font, Subscription, Task, Theme, event, mouse, time, window};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
@@ -1398,6 +1398,16 @@ impl FolioApp {
         self.theme.to_iced_theme()
     }
 
+    /// Read-only shortcut context passed to `GlobalShortcutLayer` in `FolioApp::view()`.
+    pub fn shortcut_context(&self) -> ShortcutContext {
+        ShortcutContext {
+            keymap_mode: self.keymap_mode,
+            command_palette_open: self.command_palette.is_some(),
+            has_dismissable_overlay: self.has_dismissable_overlay(),
+            block_menu_open: self.block_menu.is_some(),
+        }
+    }
+
     fn style(&self, theme: &Theme) -> iced::theme::Style {
         iced::theme::Style {
             background_color: Color::TRANSPARENT,
@@ -1444,23 +1454,6 @@ impl FolioApp {
                 Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
                     Some(Message::TabDragCancel)
                 }
-                _ => None,
-            }));
-        }
-
-        // Track Shift and Escape via one always-on subscription to avoid modal activation races.
-        subs.push(event::listen_with(map_global_keyboard_event));
-
-        // Allow immediate Backspace/Delete on selected blocks while the Block Action Menu is open.
-        if self.block_menu.is_some() {
-            subs.push(event::listen_with(|ev, _status, _id| match ev {
-                Event::Keyboard(keyboard::Event::KeyPressed {
-                    key:
-                        keyboard::Key::Named(
-                            keyboard::key::Named::Backspace | keyboard::key::Named::Delete,
-                        ),
-                    ..
-                }) => Some(Message::DeleteSelectedBlocks),
                 _ => None,
             }));
         }

@@ -573,13 +573,26 @@ fn command_palette_spotlight_ui_renders_pills_paths_navigation_and_keymap_hotkey
 
 #[test]
 fn command_palette_global_hotkeys_ignore_remapped_physical_escape_and_work_from_captured_inputs() {
-    use folio_ui::app::map_global_keyboard_event;
-    use iced::{Event, Size, event, keyboard, window};
+    use folio_ui::app::{ShortcutContext, ShortcutDispatch, map_global_shortcut};
+    use iced::{Event, Size, keyboard};
     use iced_test::Simulator;
+
+    let cua_overlay_ctx = ShortcutContext {
+        keymap_mode: KeymapMode::Cua,
+        command_palette_open: false,
+        has_dismissable_overlay: true,
+        block_menu_open: false,
+    };
+    let emacs_overlay_ctx = ShortcutContext {
+        keymap_mode: KeymapMode::Emacs,
+        command_palette_open: false,
+        has_dismissable_overlay: true,
+        block_menu_open: false,
+    };
 
     // 1. A synthesized/remapped key whose logical key is 'p' or 'x' must never trigger
     //    DismissOverlay merely because its physical scancode is Code::Escape (as with wtype
-    //    or XKB Escape remaps), and must open the palette even when a widget captured the event.
+    //    or XKB Escape remaps), and must intercept before child widgets see the event.
     let ctrl_shift_p = Event::Keyboard(keyboard::Event::KeyPressed {
         key: keyboard::Key::Character("p".into()),
         modified_key: keyboard::Key::Character("p".into()),
@@ -590,14 +603,14 @@ fn command_palette_global_hotkeys_ignore_remapped_physical_escape_and_work_from_
         repeat: false,
     });
     assert!(matches!(
-        map_global_keyboard_event(
-            ctrl_shift_p.clone(),
-            event::Status::Captured,
-            window::Id::unique()
-        ),
-        Some(Message::Palette(PaletteMessage::Hotkey(
+        map_global_shortcut(&ctrl_shift_p, cua_overlay_ctx),
+        ShortcutDispatch::Intercept(Message::Palette(PaletteMessage::Hotkey(
             PaletteHotkey::CtrlShiftP
         )))
+    ));
+    assert!(matches!(
+        map_global_shortcut(&ctrl_shift_p, emacs_overlay_ctx),
+        ShortcutDispatch::PassThrough
     ));
 
     let alt_x = Event::Keyboard(keyboard::Event::KeyPressed {
@@ -610,13 +623,18 @@ fn command_palette_global_hotkeys_ignore_remapped_physical_escape_and_work_from_
         repeat: false,
     });
     assert!(matches!(
-        map_global_keyboard_event(alt_x.clone(), event::Status::Captured, window::Id::unique()),
-        Some(Message::Palette(PaletteMessage::Hotkey(
+        map_global_shortcut(&alt_x, emacs_overlay_ctx),
+        ShortcutDispatch::Intercept(Message::Palette(PaletteMessage::Hotkey(
             PaletteHotkey::AltX
         )))
     ));
+    assert!(matches!(
+        map_global_shortcut(&alt_x, cua_overlay_ctx),
+        ShortcutDispatch::PassThrough
+    ));
 
-    // Real Escape (Named::Escape or Unidentified + Code::Escape) still fires DismissOverlay.
+    // Real Escape (Named::Escape or Unidentified + Code::Escape) fires DismissOverlay when an
+    // overlay is open, and passes through when no overlay is open.
     let named_esc = Event::Keyboard(keyboard::Event::KeyPressed {
         key: keyboard::Key::Named(keyboard::key::Named::Escape),
         modified_key: keyboard::Key::Named(keyboard::key::Named::Escape),
@@ -627,8 +645,18 @@ fn command_palette_global_hotkeys_ignore_remapped_physical_escape_and_work_from_
         repeat: false,
     });
     assert!(matches!(
-        map_global_keyboard_event(named_esc, event::Status::Ignored, window::Id::unique()),
-        Some(Message::DismissOverlay)
+        map_global_shortcut(&named_esc, cua_overlay_ctx),
+        ShortcutDispatch::Intercept(Message::DismissOverlay)
+    ));
+    let no_overlay_ctx = ShortcutContext {
+        keymap_mode: KeymapMode::Cua,
+        command_palette_open: false,
+        has_dismissable_overlay: false,
+        block_menu_open: false,
+    };
+    assert!(matches!(
+        map_global_shortcut(&named_esc, no_overlay_ctx),
+        ShortcutDispatch::PassThrough
     ));
     let unid_esc = Event::Keyboard(keyboard::Event::KeyPressed {
         key: keyboard::Key::Unidentified,
@@ -640,32 +668,26 @@ fn command_palette_global_hotkeys_ignore_remapped_physical_escape_and_work_from_
         repeat: false,
     });
     assert!(matches!(
-        map_global_keyboard_event(unid_esc, event::Status::Ignored, window::Id::unique()),
-        Some(Message::DismissOverlay)
+        map_global_shortcut(&unid_esc, cua_overlay_ctx),
+        ShortcutDispatch::Intercept(Message::DismissOverlay)
     ));
 
-    // 2. End-to-end through Simulator + map_global_keyboard_event: pressing Ctrl+Shift+P in CUA
-    //    (with editor focused) opens the palette once (no open+close double-fire) and pressing it
-    //    again toggles it closed; same for Alt+X in Emacs mode.
+    // 2. End-to-end directly through Simulator (FolioApp::view()'s GlobalShortcutLayer, with ZERO
+    //    manual subscription shim): pressing Ctrl+Shift+P in CUA opens the palette once and
+    //    pressing it again toggles it closed; same for Alt+X in Emacs mode.
     let tmp = TempDir::new().expect("tempdir");
     let mut app = boot_palette_app(tmp.path().join("settings.json"), Vec::new());
 
     let dispatch_key = |app: &mut FolioApp, ev: Event| {
-        let (status, mut msgs) = {
+        let msgs: Vec<Message> = {
             let mut sim = Simulator::with_size(
                 iced::Settings::default(),
                 Size::new(1280.0, 800.0),
                 app.view(),
             );
-            let statuses = sim.simulate([ev.clone()]);
-            let status = statuses
-                .into_iter()
-                .fold(event::Status::Ignored, event::Status::merge);
-            (status, sim.into_messages().collect::<Vec<_>>())
+            let _ = sim.simulate([ev]);
+            sim.into_messages().collect()
         };
-        if let Some(g) = map_global_keyboard_event(ev, status, window::Id::unique()) {
-            msgs.push(g);
-        }
         for m in msgs {
             let _ = app.update(m);
         }
@@ -693,4 +715,666 @@ fn command_palette_global_hotkeys_ignore_remapped_physical_escape_and_work_from_
         !app.is_command_palette_open(),
         "second Alt+X must toggle the Command Palette closed"
     );
+}
+
+fn simulate_key_through_view(
+    app: &mut FolioApp,
+    focus_id: Option<&str>,
+    ev: iced::Event,
+) -> Vec<Message> {
+    use iced::{Event, Size, keyboard};
+    use iced_test::Simulator;
+
+    let mods = match &ev {
+        Event::Keyboard(keyboard::Event::KeyPressed { modifiers, .. }) => *modifiers,
+        _ => keyboard::Modifiers::empty(),
+    };
+    let mut sim = Simulator::with_size(
+        iced::Settings::default(),
+        Size::new(1280.0, 800.0),
+        app.view(),
+    );
+    if let Some(id_str) = focus_id {
+        sim.click(iced_test::selector::id(id_str.to_owned()))
+            .unwrap_or_else(|e| panic!("click {id_str:?} failed: {e:?}"));
+    }
+    if !mods.is_empty() {
+        let _ = sim.simulate([Event::Keyboard(keyboard::Event::ModifiersChanged(mods))]);
+    }
+    let _ = sim.simulate([ev]);
+    sim.into_messages().collect()
+}
+
+fn dispatch_key_through_view(app: &mut FolioApp, focus_id: Option<&str>, ev: iced::Event) {
+    for msg in simulate_key_through_view(app, focus_id, ev) {
+        let _ = app.update(msg);
+    }
+}
+
+fn cua_palette_key(repeat: bool) -> iced::Event {
+    use iced::{Event, keyboard};
+    Event::Keyboard(keyboard::Event::KeyPressed {
+        key: keyboard::Key::Character("p".into()),
+        modified_key: keyboard::Key::Character("P".into()),
+        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyP),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT,
+        text: Some("\u{10}".into()),
+        repeat,
+    })
+}
+
+fn emacs_palette_key(repeat: bool) -> iced::Event {
+    use iced::{Event, keyboard};
+    Event::Keyboard(keyboard::Event::KeyPressed {
+        key: keyboard::Key::Character("x".into()),
+        modified_key: keyboard::Key::Character("x".into()),
+        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyX),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::ALT,
+        text: Some("x".into()),
+        repeat,
+    })
+}
+
+#[test]
+fn view_root_intercepts_cua_palette_hotkey_from_search_bookmarks_and_settings_without_repeat_flicker()
+{
+    use iced::{Event, keyboard};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let mut app = boot_palette_app(tmp.path().join("settings.json"), Vec::new());
+
+    // 1. Focused search-query-input in CUA mode: opens palette and keeps search.query untouched.
+    let _ = app.update(Message::OpenSearchPanel { replace: false });
+    let _ = app.update(Message::SearchQueryChanged("folio".into()));
+    dispatch_key_through_view(&mut app, Some("search-query-input"), cua_palette_key(false));
+    assert!(
+        app.is_command_palette_open(),
+        "Ctrl+Shift+P from focused search-query-input must open Command Palette via FolioApp::view()"
+    );
+    assert_eq!(app.search.query, "folio");
+
+    // 2. Held-key repeat on Ctrl+Shift+P while palette is open must be suppressed (no flicker).
+    dispatch_key_through_view(
+        &mut app,
+        Some("command-palette-input"),
+        cua_palette_key(true),
+    );
+    assert!(app.is_command_palette_open());
+
+    // 3. Non-repeat Ctrl+Shift+P while command-palette-input is focused toggles palette closed.
+    dispatch_key_through_view(
+        &mut app,
+        Some("command-palette-input"),
+        cua_palette_key(false),
+    );
+    assert!(!app.is_command_palette_open());
+
+    // 4. Focused bookmarks-search + non-Latin layout fallback (physical Code::KeyP) opens palette.
+    let _ = app.update(Message::SelectRightDrawer(
+        folio_ui::app::RightDrawer::AllBookmarks,
+    ));
+    let non_latin_csp = Event::Keyboard(keyboard::Event::KeyPressed {
+        key: keyboard::Key::Character("з".into()),
+        modified_key: keyboard::Key::Character("З".into()),
+        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyP),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT,
+        text: None,
+        repeat: false,
+    });
+    dispatch_key_through_view(&mut app, Some("bookmarks-search"), non_latin_csp);
+    assert!(app.is_command_palette_open());
+    let _ = app.update(Message::Palette(PaletteMessage::Close));
+
+    // 5. Settings modal open (non-editor focus): Ctrl+Shift+P dismisses Settings and opens palette.
+    let _ = app.update(Message::OpenSettingsTab(
+        folio_ui::app::SettingsTab::Typography,
+    ));
+    dispatch_key_through_view(&mut app, None, cua_palette_key(false));
+    assert!(app.is_command_palette_open());
+    assert!(!app.inspect_ui_state().overlays.settings_open);
+}
+
+#[test]
+fn view_root_intercepts_emacs_alt_x_before_text_input_without_leaking_x() {
+    use iced::{Event, keyboard};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let mut app = boot_palette_app(tmp.path().join("settings.json"), Vec::new());
+    let _ = app.update(Message::SetKeymap(KeymapMode::Emacs));
+
+    // 1. Focused search-query-input: Alt+X with text: Some("x") opens palette and does NOT append 'x'.
+    let _ = app.update(Message::OpenSearchPanel { replace: false });
+    let _ = app.update(Message::SearchQueryChanged("hi".into()));
+    dispatch_key_through_view(
+        &mut app,
+        Some("search-query-input"),
+        emacs_palette_key(false),
+    );
+    assert!(app.is_command_palette_open());
+    assert_eq!(
+        app.search.query, "hi",
+        "Alt+X must be intercepted before text_input so 'x' never leaks into search-query-input"
+    );
+
+    // 2. Held Alt+X repeat while command-palette-input is focused neither closes nor leaks 'x'.
+    dispatch_key_through_view(
+        &mut app,
+        Some("command-palette-input"),
+        emacs_palette_key(true),
+    );
+    assert!(app.is_command_palette_open());
+    assert_eq!(app.active_command_palette_snapshot().expect("open").0, "");
+
+    // 3. Unidentified key with physical Code::KeyX + Alt toggles closed cleanly.
+    let unid_alt_x = Event::Keyboard(keyboard::Event::KeyPressed {
+        key: keyboard::Key::Unidentified,
+        modified_key: keyboard::Key::Unidentified,
+        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyX),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::ALT,
+        text: None,
+        repeat: false,
+    });
+    dispatch_key_through_view(&mut app, None, unid_alt_x);
+    assert!(!app.is_command_palette_open());
+}
+
+#[test]
+fn view_root_intercepts_shortcuts_with_open_pick_list_overlay_and_routes_escape_and_nav_cleanly() {
+    use iced::{Event, Size, keyboard};
+    use iced_test::Simulator;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let mut app = boot_palette_app(tmp.path().join("settings.json"), Vec::new());
+
+    // 1. Settings -> Typography with Font family pick_list overlay open inside Simulator.
+    let _ = app.update(Message::OpenSettingsTab(
+        folio_ui::app::SettingsTab::Typography,
+    ));
+    let overlay_msgs: Vec<Message> = {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        let label_bounds = sim.find("Font family").expect("find Font family").bounds();
+        sim.point_at(iced::Point::new(
+            label_bounds.x + 40.0,
+            label_bounds.y + label_bounds.height + 18.0,
+        ));
+        let _ = sim.simulate(iced_test::simulator::click());
+        let _ = sim.simulate([
+            Event::Keyboard(keyboard::Event::ModifiersChanged(
+                keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT,
+            )),
+            cua_palette_key(false),
+        ]);
+        sim.into_messages().collect()
+    };
+    for msg in overlay_msgs {
+        let _ = app.update(msg);
+    }
+    assert!(app.is_command_palette_open());
+    assert!(!app.inspect_ui_state().overlays.settings_open);
+
+    // 2. ArrowDown advances Command Palette selection and Escape dismisses it synchronously.
+    let arrow_down = Event::Keyboard(keyboard::Event::KeyPressed {
+        key: keyboard::Key::Named(keyboard::key::Named::ArrowDown),
+        modified_key: keyboard::Key::Named(keyboard::key::Named::ArrowDown),
+        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::ArrowDown),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::empty(),
+        text: None,
+        repeat: false,
+    });
+    dispatch_key_through_view(&mut app, None, arrow_down);
+    assert_eq!(app.active_command_palette_snapshot().expect("open").1, 1);
+
+    let esc = Event::Keyboard(keyboard::Event::KeyPressed {
+        key: keyboard::Key::Named(keyboard::key::Named::Escape),
+        modified_key: keyboard::Key::Named(keyboard::key::Named::Escape),
+        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::empty(),
+        text: None,
+        repeat: false,
+    });
+    dispatch_key_through_view(&mut app, None, esc.clone());
+    assert!(!app.is_command_palette_open());
+
+    // 3. With no overlay open, Escape passes through to blur focused search-query-input.
+    let _ = app.update(Message::OpenSearchPanel { replace: false });
+    let _ = app.update(Message::SearchQueryChanged("keep".into()));
+    let passthrough_msgs: Vec<Message> = {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        sim.click(iced_test::selector::id("search-query-input"))
+            .expect("click search-query-input");
+        let _ = sim.simulate([esc]);
+        sim.typewrite("zzz");
+        sim.into_messages().collect()
+    };
+    for msg in passthrough_msgs {
+        let _ = app.update(msg);
+    }
+    assert_eq!(app.search.query, "keep");
+
+    // 4. Ctrl+H publishes OpenSearchPanel(replace=true) exactly once through FolioApp::view().
+    let _ = app.update(Message::ToggleOutline);
+    let ctrl_h = Event::Keyboard(keyboard::Event::KeyPressed {
+        key: keyboard::Key::Character("h".into()),
+        modified_key: keyboard::Key::Character("h".into()),
+        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyH),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::CTRL,
+        text: Some("\u{08}".into()),
+        repeat: false,
+    });
+    let ctrl_h_msgs = simulate_key_through_view(&mut app, None, ctrl_h);
+    let open_replace_count = ctrl_h_msgs
+        .iter()
+        .filter(|m| matches!(m, Message::OpenSearchPanel { replace: true }))
+        .count();
+    assert_eq!(open_replace_count, 1);
+    for msg in ctrl_h_msgs {
+        let _ = app.update(msg);
+    }
+    assert!(app.inspect_ui_state().panels.outline_open);
+    assert_eq!(app.search.mode, SearchPanelMode::Replace);
+}
+
+#[test]
+fn global_shortcut_overlay_forwards_pick_list_option_clicks() {
+    use folio_typo::ArticleFont;
+    use iced::Size;
+    use iced_test::Simulator;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let mut app = boot_palette_app(tmp.path().join("settings.json"), Vec::new());
+    let _ = app.update(Message::OpenSettingsTab(SettingsTab::Typography));
+
+    let msgs: Vec<Message> = {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        let label_bounds = sim.find("Font family").expect("find Font family").bounds();
+        // Open the Font family pick_list overlay, then click the 4th option ("Iosevka Etoile")
+        // inside the open dropdown menu rendered by GlobalShortcutOverlay.
+        sim.point_at(iced::Point::new(
+            label_bounds.x + 40.0,
+            label_bounds.y + label_bounds.height + 18.0,
+        ));
+        let _ = sim.simulate(iced_test::simulator::click());
+        let option_pos = iced::Point::new(
+            label_bounds.x + 40.0,
+            label_bounds.y + label_bounds.height + 34.0 + 3.5 * 26.0,
+        );
+        sim.point_at(option_pos);
+        let _ = sim.simulate([iced::Event::Mouse(iced::mouse::Event::CursorMoved {
+            position: option_pos,
+        })]);
+        let _ = sim.simulate(iced_test::simulator::click());
+        sim.into_messages().collect()
+    };
+    for msg in msgs {
+        let _ = app.update(msg);
+    }
+    assert_ne!(
+        app.inspect_ui_state().persisted_settings.article_font,
+        ArticleFont::IaWriterQuattro,
+        "GlobalShortcutLayer::overlay and GlobalShortcutOverlay::update must forward pick_list clicks"
+    );
+}
+
+#[test]
+fn has_dismissable_overlay_tracks_every_dismissable_modal_and_popup() {
+    use folio_cite::{BookmarkCitation, CitationKind, CitationStore, SourceKind};
+    use folio_core::{DocPos, EditorCommand, Key, KeyStroke, Modifiers};
+    use folio_ui::DocumentSignal;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let db_path = tmp.path().join("citations.db");
+    {
+        let mut store = CitationStore::open(&db_path).expect("open citation store");
+        store
+            .upsert_manual_citation(&BookmarkCitation {
+                id: 1,
+                cite_key: "kant1781".into(),
+                title: "Critique of Pure Reason".into(),
+                url: "https://example.org/kant".into(),
+                folder: "Philosophy".into(),
+                firefox_tags: Vec::new(),
+                authors: vec!["Immanuel Kant".into()],
+                date: Some("1781".into()),
+                publisher: None,
+                doi: None,
+                entry_type: CitationKind::Book,
+                container_title: None,
+                volume: None,
+                issue: None,
+                pages: None,
+                accessed_at: "2026-12-01".into(),
+                enriched: true,
+                is_bookmark: true,
+                visit_count: 1,
+                last_visit_secs: 1_700_000_000,
+                frecency: 100,
+                source: SourceKind::Bookmark,
+                used_in_docs: Vec::new(),
+            })
+            .expect("seed citation");
+    }
+    let (mut app, _) = FolioApp::boot_with_config(FolioBootConfig {
+        fonts: shared_fonts(),
+        spell_dict: shared_spell_dict(),
+        personal_dict: PersonalDictionary::default(),
+        cli_paths: Vec::new(),
+        settings_path: Some(tmp.path().join("settings.json")),
+        citations_db_path: Some(db_path),
+        enable_firefox_watcher: false,
+        load_sync_creds: false,
+    });
+    let pane = app.inspect_ui_state().focused_pane;
+    assert!(!app.shortcut_context().has_dismissable_overlay);
+
+    let esc = iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+        key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+        modified_key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+        physical_key: iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::Escape),
+        location: iced::keyboard::Location::Standard,
+        modifiers: iced::keyboard::Modifiers::empty(),
+        text: None,
+        repeat: false,
+    });
+
+    type OverlayOp = (&'static str, Box<dyn Fn(&mut FolioApp)>);
+    let open_ops: Vec<OverlayOp> = vec![
+        ("file_menu", Box::new(|a| { let _ = a.update(Message::ToggleFileMenu); })),
+        ("editing_citation", Box::new(|a| { let _ = a.update(Message::OpenCitationEditor("kant1781".into())); })),
+        ("block_menu", Box::new(move |a| {
+            let _ = a.update(Message::BlockGripperPress(pane, 0, 20.0, 20.0));
+            let _ = a.update(Message::BlockDragRelease);
+        })),
+        ("context_menu", Box::new(move |a| {
+            let _ = a.update(Message::Document(DocumentSignal::ContextMenuRequested {
+                pane_id: pane.0,
+                pane_local_x: 40.0,
+                pane_local_y: 40.0,
+                has_selection: false,
+                click_pos: DocPos::new(0, 0),
+            }));
+        })),
+        ("insert_picker", Box::new(move |a| {
+            let _ = a.update(Message::OpenInsertPicker(pane, 0, 20.0, 20.0));
+        })),
+        ("command_palette", Box::new(|a| { let _ = a.update(Message::Palette(PaletteMessage::Open)); })),
+        ("kill_ring_picker", Box::new(move |a| {
+            let _ = a.update(Message::Document(DocumentSignal::AppCommand {
+                pane_id: pane.0,
+                command: EditorCommand::BrowseKillRing,
+            }));
+        })),
+        ("settings", Box::new(|a| { let _ = a.update(Message::ToggleSettings); })),
+        ("autocomplete", Box::new(|a| {
+            a.set_active_cursor_and_mark(DocPos::new(0, 0), None);
+            for ch in "[@ka".chars() {
+                a.dispatch_editor_key_stroke(KeyStroke::new(Key::Char(ch), Modifiers::NONE));
+            }
+        })),
+    ];
+
+    for (name, open) in open_ops {
+        open(&mut app);
+        assert!(
+            app.shortcut_context().has_dismissable_overlay,
+            "overlay {name} must set has_dismissable_overlay=true"
+        );
+        dispatch_key_through_view(&mut app, None, esc.clone());
+        assert!(
+            !app.shortcut_context().has_dismissable_overlay,
+            "Escape via FolioApp::view() must dismiss overlay {name}"
+        );
+    }
+}
+
+fn kp(
+    key: iced::keyboard::Key,
+    modified_key: iced::keyboard::Key,
+    physical_key: iced::keyboard::key::Physical,
+    modifiers: iced::keyboard::Modifiers,
+    text: Option<&str>,
+) -> iced::Event {
+    iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+        key,
+        modified_key,
+        physical_key,
+        location: iced::keyboard::Location::Standard,
+        modifiers,
+        text: text.map(Into::into),
+        repeat: false,
+    })
+}
+
+#[test]
+fn global_shortcut_classifier_locks_shift_block_menu_and_escape_boundaries() {
+    use folio_ui::app::{ShortcutContext, ShortcutDispatch, map_global_shortcut};
+    use iced::{Event, keyboard, keyboard::key::{Code, Named, Physical}};
+
+    let base_ctx = ShortcutContext {
+        keymap_mode: KeymapMode::Cua,
+        command_palette_open: false,
+        has_dismissable_overlay: false,
+        block_menu_open: false,
+    };
+    let overlay_ctx = ShortcutContext {
+        has_dismissable_overlay: true,
+        ..base_ctx
+    };
+    let block_menu_ctx = ShortcutContext {
+        block_menu_open: true,
+        ..overlay_ctx
+    };
+
+    assert!(matches!(
+        map_global_shortcut(
+            &Event::Keyboard(keyboard::Event::ModifiersChanged(keyboard::Modifiers::SHIFT)),
+            base_ctx
+        ),
+        ShortcutDispatch::Observe(Message::ShiftHeldChanged(true))
+    ));
+    assert!(matches!(
+        map_global_shortcut(
+            &kp(keyboard::Key::Named(Named::Shift), keyboard::Key::Named(Named::Shift), Physical::Code(Code::ShiftLeft), keyboard::Modifiers::SHIFT, None),
+            base_ctx
+        ),
+        ShortcutDispatch::Observe(Message::ShiftHeldChanged(true))
+    ));
+    assert!(matches!(
+        map_global_shortcut(
+            &Event::Keyboard(keyboard::Event::KeyReleased {
+                key: keyboard::Key::Named(Named::Shift),
+                modified_key: keyboard::Key::Named(Named::Shift),
+                physical_key: Physical::Code(Code::ShiftLeft),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::empty(),
+            }),
+            base_ctx
+        ),
+        ShortcutDispatch::Observe(Message::ShiftHeldChanged(false))
+    ));
+
+    let bs = kp(keyboard::Key::Named(Named::Backspace), keyboard::Key::Named(Named::Backspace), Physical::Code(Code::Backspace), keyboard::Modifiers::empty(), None);
+    let del = kp(keyboard::Key::Named(Named::Delete), keyboard::Key::Named(Named::Delete), Physical::Code(Code::Delete), keyboard::Modifiers::empty(), None);
+    assert!(matches!(map_global_shortcut(&bs, block_menu_ctx), ShortcutDispatch::Intercept(Message::DeleteSelectedBlocks)));
+    assert!(matches!(map_global_shortcut(&del, block_menu_ctx), ShortcutDispatch::Intercept(Message::DeleteSelectedBlocks)));
+    assert!(matches!(map_global_shortcut(&bs, base_ctx), ShortcutDispatch::PassThrough));
+    assert!(matches!(map_global_shortcut(&del, base_ctx), ShortcutDispatch::PassThrough));
+
+    assert!(matches!(
+        map_global_shortcut(&kp(keyboard::Key::Character("a".into()), keyboard::Key::Named(Named::Escape), Physical::Code(Code::KeyA), keyboard::Modifiers::empty(), None), overlay_ctx),
+        ShortcutDispatch::Intercept(Message::DismissOverlay)
+    ));
+    assert!(matches!(
+        map_global_shortcut(&kp(keyboard::Key::Character("a".into()), keyboard::Key::Character("a".into()), Physical::Code(Code::KeyA), keyboard::Modifiers::empty(), Some("\u{1b}")), overlay_ctx),
+        ShortcutDispatch::Intercept(Message::DismissOverlay)
+    ));
+    assert!(matches!(
+        map_global_shortcut(&kp(keyboard::Key::Unidentified, keyboard::Key::Character("a".into()), Physical::Code(Code::Escape), keyboard::Modifiers::empty(), None), overlay_ctx),
+        ShortcutDispatch::PassThrough
+    ));
+    assert!(matches!(
+        map_global_shortcut(&kp(keyboard::Key::Character("a".into()), keyboard::Key::Unidentified, Physical::Code(Code::Escape), keyboard::Modifiers::empty(), None), overlay_ctx),
+        ShortcutDispatch::PassThrough
+    ));
+}
+
+#[test]
+fn global_shortcut_classifier_locks_function_key_boundaries() {
+    use folio_ui::app::{ShortcutContext, ShortcutDispatch, map_global_shortcut};
+    use iced::{keyboard, keyboard::key::{Code, Named, Physical}};
+
+    let base_ctx = ShortcutContext {
+        keymap_mode: KeymapMode::Cua,
+        command_palette_open: false,
+        has_dismissable_overlay: false,
+        block_menu_open: false,
+    };
+
+    for mods in [keyboard::Modifiers::CTRL, keyboard::Modifiers::ALT, keyboard::Modifiers::LOGO] {
+        assert!(matches!(
+            map_global_shortcut(&kp(keyboard::Key::Named(Named::F3), keyboard::Key::Named(Named::F3), Physical::Code(Code::F3), mods, None), base_ctx),
+            ShortcutDispatch::PassThrough
+        ));
+    }
+    assert!(matches!(
+        map_global_shortcut(&kp(keyboard::Key::Character("a".into()), keyboard::Key::Named(Named::F3), Physical::Code(Code::KeyA), keyboard::Modifiers::empty(), None), base_ctx),
+        ShortcutDispatch::Intercept(Message::StepSearchMatch { forward: true })
+    ));
+    assert!(matches!(
+        map_global_shortcut(&kp(keyboard::Key::Unidentified, keyboard::Key::Unidentified, Physical::Code(Code::F3), keyboard::Modifiers::empty(), None), base_ctx),
+        ShortcutDispatch::Intercept(Message::StepSearchMatch { forward: true })
+    ));
+    assert!(matches!(
+        map_global_shortcut(&kp(keyboard::Key::Character("a".into()), keyboard::Key::Unidentified, Physical::Code(Code::F3), keyboard::Modifiers::empty(), None), base_ctx),
+        ShortcutDispatch::PassThrough
+    ));
+    assert!(matches!(
+        map_global_shortcut(&kp(keyboard::Key::Character("a".into()), keyboard::Key::Named(Named::F7), Physical::Code(Code::KeyA), keyboard::Modifiers::empty(), None), base_ctx),
+        ShortcutDispatch::Intercept(Message::StepSpellingIssue { forward: true })
+    ));
+    assert!(matches!(
+        map_global_shortcut(&kp(keyboard::Key::Character("a".into()), keyboard::Key::Character("a".into()), Physical::Code(Code::F7), keyboard::Modifiers::empty(), None), base_ctx),
+        ShortcutDispatch::PassThrough
+    ));
+}
+
+#[test]
+fn global_shortcut_classifier_locks_palette_hotkey_and_letter_boundaries() {
+    use folio_ui::app::{ShortcutContext, ShortcutDispatch, map_global_shortcut};
+    use iced::{keyboard, keyboard::key::{Code, Physical}};
+
+    let cua = ShortcutContext {
+        keymap_mode: KeymapMode::Cua,
+        command_palette_open: false,
+        has_dismissable_overlay: false,
+        block_menu_open: false,
+    };
+    let emacs = ShortcutContext {
+        keymap_mode: KeymapMode::Emacs,
+        ..cua
+    };
+
+    let csp_mods = keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT;
+    assert!(matches!(
+        map_global_shortcut(&kp(keyboard::Key::Character("pp".into()), keyboard::Key::Character("PP".into()), Physical::Code(Code::KeyA), csp_mods, None), cua),
+        ShortcutDispatch::PassThrough
+    ));
+    assert!(matches!(
+        map_global_shortcut(&kp(keyboard::Key::Unidentified, keyboard::Key::Character("P".into()), Physical::Code(Code::KeyA), csp_mods, None), cua),
+        ShortcutDispatch::Intercept(Message::Palette(PaletteMessage::Hotkey(PaletteHotkey::CtrlShiftP)))
+    ));
+    assert!(matches!(
+        map_global_shortcut(&kp(keyboard::Key::Unidentified, keyboard::Key::Character("a".into()), Physical::Code(Code::KeyP), csp_mods, None), cua),
+        ShortcutDispatch::PassThrough
+    ));
+    assert!(matches!(
+        map_global_shortcut(&kp(keyboard::Key::Character("a".into()), keyboard::Key::Unidentified, Physical::Code(Code::KeyP), csp_mods, None), cua),
+        ShortcutDispatch::PassThrough
+    ));
+
+    let key_p = |m| kp(keyboard::Key::Character("p".into()), keyboard::Key::Character("P".into()), Physical::Code(Code::KeyP), m, None);
+    assert!(matches!(
+        map_global_shortcut(&key_p(keyboard::Modifiers::LOGO | keyboard::Modifiers::SHIFT), cua),
+        ShortcutDispatch::Intercept(Message::Palette(PaletteMessage::Hotkey(PaletteHotkey::CtrlShiftP)))
+    ));
+    for bad in [
+        keyboard::Modifiers::CTRL,
+        keyboard::Modifiers::SHIFT,
+        keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT | keyboard::Modifiers::ALT,
+    ] {
+        assert!(matches!(map_global_shortcut(&key_p(bad), cua), ShortcutDispatch::PassThrough));
+    }
+
+    let key_x = |m| kp(keyboard::Key::Character("x".into()), keyboard::Key::Character("x".into()), Physical::Code(Code::KeyX), m, None);
+    for bad in [
+        keyboard::Modifiers::empty(),
+        keyboard::Modifiers::ALT | keyboard::Modifiers::CTRL,
+        keyboard::Modifiers::ALT | keyboard::Modifiers::LOGO,
+        keyboard::Modifiers::ALT | keyboard::Modifiers::SHIFT,
+    ] {
+        assert!(matches!(map_global_shortcut(&key_x(bad), emacs), ShortcutDispatch::PassThrough));
+    }
+}
+
+#[test]
+fn global_shortcut_classifier_locks_palette_navigation_boundaries() {
+    use folio_ui::app::{ShortcutContext, ShortcutDispatch, map_global_shortcut};
+    use iced::{keyboard, keyboard::key::{Code, Named, Physical}};
+
+    let cua = ShortcutContext {
+        keymap_mode: KeymapMode::Cua,
+        command_palette_open: false,
+        has_dismissable_overlay: false,
+        block_menu_open: false,
+    };
+    let palette_cua = ShortcutContext {
+        command_palette_open: true,
+        has_dismissable_overlay: true,
+        ..cua
+    };
+    let palette_emacs = ShortcutContext {
+        keymap_mode: KeymapMode::Emacs,
+        ..palette_cua
+    };
+
+    let arrow_up = |m| kp(keyboard::Key::Named(Named::ArrowUp), keyboard::Key::Named(Named::ArrowUp), Physical::Code(Code::ArrowUp), m, None);
+    assert!(matches!(map_global_shortcut(&arrow_up(keyboard::Modifiers::empty()), palette_cua), ShortcutDispatch::Intercept(Message::Palette(PaletteMessage::Nav(PaletteNavKey::Up)))));
+    assert!(matches!(map_global_shortcut(&arrow_up(keyboard::Modifiers::empty()), cua), ShortcutDispatch::PassThrough));
+    for bad in [keyboard::Modifiers::CTRL, keyboard::Modifiers::ALT, keyboard::Modifiers::LOGO] {
+        assert!(matches!(map_global_shortcut(&arrow_up(bad), palette_cua), ShortcutDispatch::PassThrough));
+    }
+
+    let key_p = |m| kp(keyboard::Key::Character("p".into()), keyboard::Key::Character("P".into()), Physical::Code(Code::KeyP), m, None);
+    assert!(matches!(map_global_shortcut(&key_p(keyboard::Modifiers::CTRL), palette_cua), ShortcutDispatch::Intercept(Message::Palette(PaletteMessage::Nav(PaletteNavKey::Up)))));
+    let key_n = kp(keyboard::Key::Character("n".into()), keyboard::Key::Character("n".into()), Physical::Code(Code::KeyN), keyboard::Modifiers::CTRL, None);
+    let key_g = kp(keyboard::Key::Character("g".into()), keyboard::Key::Character("g".into()), Physical::Code(Code::KeyG), keyboard::Modifiers::CTRL, None);
+    assert!(matches!(map_global_shortcut(&key_n, palette_cua), ShortcutDispatch::Intercept(Message::Palette(PaletteMessage::Nav(PaletteNavKey::Down)))));
+    assert!(matches!(map_global_shortcut(&key_g, palette_cua), ShortcutDispatch::Intercept(Message::Palette(PaletteMessage::Nav(PaletteNavKey::Cancel)))));
+
+    for bad in [
+        keyboard::Modifiers::empty(),
+        keyboard::Modifiers::CTRL | keyboard::Modifiers::ALT,
+        keyboard::Modifiers::CTRL | keyboard::Modifiers::LOGO,
+        keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT,
+    ] {
+        assert!(matches!(map_global_shortcut(&key_p(bad), palette_emacs), ShortcutDispatch::PassThrough));
+    }
 }

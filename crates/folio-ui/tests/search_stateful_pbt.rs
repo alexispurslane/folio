@@ -9,9 +9,7 @@
 use folio_spell::{PersonalDictionary, SpellDictionary};
 use folio_typo::FontLibrary;
 use folio_ui::FolioApp;
-use folio_ui::app::{
-    FolioBootConfig, LeftDrawer, Message, SearchPanelMode, map_global_keyboard_event,
-};
+use folio_ui::app::{FolioBootConfig, LeftDrawer, Message, SearchPanelMode};
 use iced::{Event, Rectangle, Settings as IcedSettings, Size, keyboard};
 use iced_test::Simulator;
 use proptest::prelude::*;
@@ -190,9 +188,8 @@ fn key_press_named(named: keyboard::key::Named, modifiers: keyboard::Modifiers) 
     })
 }
 
-/// Dispatches a real keyboard press + release (with matching modifier transitions) through
-/// the Iced widget tree first, then forwards `(press, real_status)` to
-/// `map_global_keyboard_event` just like Iced's runtime event loop.
+/// Dispatches a real keyboard press + release (with matching modifier transitions) directly
+/// through `FolioApp::view()` (`GlobalShortcutLayer` + child widgets).
 fn send_key_event(app: &mut FolioApp, ev: Event) {
     let (mods, release) = match &ev {
         Event::Keyboard(keyboard::Event::KeyPressed {
@@ -214,15 +211,12 @@ fn send_key_event(app: &mut FolioApp, ev: Event) {
         ),
         _ => (keyboard::Modifiers::empty(), None),
     };
-    let (status, mut msgs) = {
+    let msgs = {
         let mut sim = build_sim(app);
         if !mods.is_empty() {
             let _ = sim.simulate([Event::Keyboard(keyboard::Event::ModifiersChanged(mods))]);
         }
-        let statuses = sim.simulate([ev.clone()]);
-        let status = statuses
-            .into_iter()
-            .fold(iced::event::Status::Ignored, iced::event::Status::merge);
+        let _ = sim.simulate([ev]);
         if let Some(rel) = release {
             let _ = sim.simulate([rel]);
         }
@@ -231,11 +225,8 @@ fn send_key_event(app: &mut FolioApp, ev: Event) {
                 keyboard::Modifiers::empty(),
             ))]);
         }
-        (status, sim.into_messages().collect::<Vec<_>>())
+        sim.into_messages().collect::<Vec<_>>()
     };
-    if let Some(global_msg) = map_global_keyboard_event(ev, status, iced::window::Id::unique()) {
-        msgs.push(global_msg);
-    }
     drain_sim_messages(app, msgs);
 }
 

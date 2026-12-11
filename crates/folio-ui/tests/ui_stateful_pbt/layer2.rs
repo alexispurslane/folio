@@ -8,10 +8,7 @@ use crate::fixtures::{boot_headless_app, ensure_cpu_simulator_backend, env_cases
 use folio_cite::{BibliographyPlacement, CitationStyle};
 use folio_core::KeymapMode;
 use folio_typo::AlignmentMode;
-use folio_ui::app::{
-    FileMenuSubmenu, FolioApp, LeftDrawer, Message, RightDrawer, SettingsTab,
-    map_global_keyboard_event,
-};
+use folio_ui::app::{FileMenuSubmenu, FolioApp, LeftDrawer, Message, RightDrawer, SettingsTab};
 use folio_ui::{PaneId, PaneRect, PaperTheme};
 use iced::{Event, Point, Rectangle, Settings as IcedSettings, Size, keyboard, mouse};
 use iced_test::Simulator;
@@ -21,6 +18,14 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 use tempfile::TempDir;
+
+#[derive(Debug, Clone, Copy)]
+enum PaletteFocusSource {
+    DocumentEditor,
+    SearchInput,
+    BookmarksSearchInput,
+    SettingsModal,
+}
 
 #[derive(Debug, Clone)]
 enum ViewInteraction {
@@ -40,7 +45,10 @@ enum ViewInteraction {
     TypeInRightBookmarksSearch(usize),
     ClickResetDocumentCitationsIfPresent,
     ToggleOutlineSidebar,
-    OpenCommandPaletteAndRun(usize),
+    OpenCommandPaletteAndRun {
+        choice: usize,
+        focus_source: PaletteFocusSource,
+    },
     EditActiveDocAndVerifyView(usize),
     PressEscapeKey,
 }
@@ -60,7 +68,7 @@ fn arb_view_interaction() -> impl Strategy<Value = ViewInteraction> {
         ]
         .prop_map(ViewInteraction::OpenSettingsAndClickNav),
         1 => (0usize..6).prop_map(ViewInteraction::ClickTypographyRadioOrCheck),
-        1 => (0usize..4).prop_map(ViewInteraction::ClickWritingControl),
+        2 => (0usize..4).prop_map(ViewInteraction::ClickWritingControl),
         1 => arb_placement().prop_map(ViewInteraction::ClickCitationsDefaultPlacement),
         3 => (
             0usize..4,
@@ -92,7 +100,19 @@ fn arb_view_interaction() -> impl Strategy<Value = ViewInteraction> {
         2 => (0usize..BOOKMARKS_QUERIES.len()).prop_map(ViewInteraction::TypeInRightBookmarksSearch),
         1 => Just(ViewInteraction::ClickResetDocumentCitationsIfPresent),
         1 => Just(ViewInteraction::ToggleOutlineSidebar),
-        2 => (0usize..4).prop_map(ViewInteraction::OpenCommandPaletteAndRun),
+        2 => (
+            0usize..4,
+            prop_oneof![
+                Just(PaletteFocusSource::DocumentEditor),
+                Just(PaletteFocusSource::SearchInput),
+                Just(PaletteFocusSource::BookmarksSearchInput),
+                Just(PaletteFocusSource::SettingsModal),
+            ],
+        )
+            .prop_map(|(choice, focus_source)| ViewInteraction::OpenCommandPaletteAndRun {
+                choice,
+                focus_source,
+            }),
         1 => (0usize..4).prop_map(ViewInteraction::EditActiveDocAndVerifyView),
         1 => Just(ViewInteraction::PressEscapeKey),
     ]
@@ -146,6 +166,14 @@ fn key_press_named(named: keyboard::key::Named, modifiers: keyboard::Modifiers) 
 }
 
 fn send_key_through_view(app: &mut FolioApp, ev: Event) {
+    send_key_in_sim(app, None, ev);
+}
+
+fn send_key_after_focusing_widget(app: &mut FolioApp, focus_id: &str, ev: Event) {
+    send_key_in_sim(app, Some(focus_id), ev);
+}
+
+fn send_key_in_sim(app: &mut FolioApp, focus_id: Option<&str>, ev: Event) {
     let (mods, release) = match &ev {
         Event::Keyboard(keyboard::Event::KeyPressed {
             key,
@@ -166,15 +194,16 @@ fn send_key_through_view(app: &mut FolioApp, ev: Event) {
         ),
         _ => (keyboard::Modifiers::empty(), None),
     };
-    let (status, mut msgs) = {
+    let msgs = {
         let mut sim = build_sim(app);
+        if let Some(id_str) = focus_id {
+            sim.click(iced_test::selector::id(id_str.to_owned()))
+                .unwrap_or_else(|e| panic!("click focus target {id_str:?} failed: {e:?}"));
+        }
         if !mods.is_empty() {
             let _ = sim.simulate([Event::Keyboard(keyboard::Event::ModifiersChanged(mods))]);
         }
-        let statuses = sim.simulate([ev.clone()]);
-        let status = statuses
-            .into_iter()
-            .fold(iced::event::Status::Ignored, iced::event::Status::merge);
+        let _ = sim.simulate([ev]);
         if let Some(rel) = release {
             let _ = sim.simulate([rel]);
         }
@@ -183,11 +212,8 @@ fn send_key_through_view(app: &mut FolioApp, ev: Event) {
                 keyboard::Modifiers::empty(),
             ))]);
         }
-        (status, sim.into_messages().collect::<Vec<_>>())
+        sim.into_messages().collect::<Vec<_>>()
     };
-    if let Some(global_msg) = map_global_keyboard_event(ev, status, iced::window::Id::unique()) {
-        msgs.push(global_msg);
-    }
     apply_messages(app, msgs);
 }
 
@@ -875,8 +901,11 @@ fn run_sidebar_and_editor_interaction(
             click_id_through_view(app, "titlebar-toggle-outline").expect("toggle left sidebar");
             assert_eq!(app.inspect_ui_state().panels.outline_open, !before);
         }
-        ViewInteraction::OpenCommandPaletteAndRun(choice) => {
-            run_command_palette_interaction(app, step, *choice);
+        ViewInteraction::OpenCommandPaletteAndRun {
+            choice,
+            focus_source,
+        } => {
+            run_command_palette_interaction(app, step, *choice, *focus_source);
         }
         ViewInteraction::EditActiveDocAndVerifyView(choice) => {
             dismiss_overlays_via_ui(app);
@@ -928,17 +957,16 @@ fn run_sidebar_and_editor_interaction(
     }
 }
 
-fn run_command_palette_interaction(app: &mut FolioApp, step: usize, choice: usize) {
-    dismiss_overlays_via_ui(app);
-    let hotkey = match app.keymap_mode {
+fn palette_hotkey_press(mode: KeymapMode, repeat: bool) -> Event {
+    match mode {
         KeymapMode::Cua => Event::Keyboard(keyboard::Event::KeyPressed {
             key: keyboard::Key::Character("p".into()),
             modified_key: keyboard::Key::Character("P".into()),
             physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyP),
             location: keyboard::Location::Standard,
             modifiers: keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT,
-            text: None,
-            repeat: false,
+            text: Some("\u{10}".into()),
+            repeat,
         }),
         KeymapMode::Emacs => Event::Keyboard(keyboard::Event::KeyPressed {
             key: keyboard::Key::Character("x".into()),
@@ -946,15 +974,80 @@ fn run_command_palette_interaction(app: &mut FolioApp, step: usize, choice: usiz
             physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyX),
             location: keyboard::Location::Standard,
             modifiers: keyboard::Modifiers::ALT,
-            text: None,
-            repeat: false,
+            text: Some("x".into()),
+            repeat,
         }),
-    };
-    send_key_through_view(app, hotkey);
+    }
+}
+
+fn run_command_palette_interaction(
+    app: &mut FolioApp,
+    step: usize,
+    choice: usize,
+    focus_source: PaletteFocusSource,
+) {
+    dismiss_overlays_via_ui(app);
+    let hotkey = palette_hotkey_press(app.keymap_mode, false);
+    match focus_source {
+        PaletteFocusSource::DocumentEditor => {
+            send_key_through_view(app, hotkey);
+        }
+        PaletteFocusSource::SearchInput => {
+            if !app.inspect_ui_state().panels.outline_open {
+                click_id_through_view(app, "titlebar-toggle-outline").expect("open left sidebar");
+            }
+            click_id_through_view(app, "inspector-tab-search").expect("select Search tab");
+            let search_before = app.search.query.clone();
+            send_key_after_focusing_widget(app, "search-query-input", hotkey);
+            assert_eq!(
+                app.search.query, search_before,
+                "step {step}: global palette hotkey must not leak characters into search-query-input"
+            );
+        }
+        PaletteFocusSource::BookmarksSearchInput => {
+            if !app.inspect_ui_state().panels.right_panel_open {
+                click_id_through_view(app, "titlebar-toggle-right-panel")
+                    .expect("open right sidebar");
+            }
+            click_id_through_view(app, "inspector-tab-library").expect("select Library tab");
+            let bm_before = app.bookmarks_query_text().to_owned();
+            send_key_after_focusing_widget(app, "bookmarks-search", hotkey);
+            assert_eq!(
+                app.bookmarks_query_text(),
+                bm_before,
+                "step {step}: global palette hotkey must not leak characters into bookmarks-search"
+            );
+        }
+        PaletteFocusSource::SettingsModal => {
+            open_settings_tab_via_ui(app, SettingsTab::Typography);
+            send_key_through_view(app, hotkey);
+            assert!(
+                !app.inspect_ui_state().overlays.settings_open,
+                "step {step}: opening Command Palette from Settings must dismiss Settings"
+            );
+        }
+    }
     assert!(
         app.is_command_palette_open(),
-        "step {step}: mode hotkey must open Spotlight Command Palette"
+        "step {step}: mode hotkey from {focus_source:?} must open Spotlight Command Palette"
     );
+    // Held-key repeat on the active hotkey while command-palette-input is focused must be
+    // suppressed without closing the palette or leaking characters into the palette query.
+    send_key_after_focusing_widget(
+        app,
+        "command-palette-input",
+        palette_hotkey_press(app.keymap_mode, true),
+    );
+    assert!(
+        app.is_command_palette_open(),
+        "step {step}: held hotkey repeat must not flicker Command Palette closed"
+    );
+    assert_eq!(
+        app.active_command_palette_snapshot().expect("open").0,
+        "",
+        "step {step}: suppressed hotkey repeat must not leak characters into command-palette-input"
+    );
+
     let queries = ["history", "replace", "spelling", "status"];
     let q = queries[choice % queries.len()];
     replace_text_in_input_via_ui(app, "command-palette-input", q);
@@ -967,17 +1060,27 @@ fn run_command_palette_interaction(app: &mut FolioApp, step: usize, choice: usiz
         assert!(sim.find(iced_test::selector::id("palette-row-0")).is_ok());
         assert!(sim.find(iced_test::selector::id("palette-row-5")).is_err());
     }
-    if choice.is_multiple_of(2) {
-        click_id_through_view(app, "palette-row-0").expect("click top palette command");
-    } else {
-        send_key_through_view(
-            app,
-            key_press_named(keyboard::key::Named::Escape, keyboard::Modifiers::empty()),
-        );
+    match choice % 3 {
+        0 => {
+            click_id_through_view(app, "palette-row-0").expect("click top palette command");
+        }
+        1 => {
+            send_key_through_view(
+                app,
+                key_press_named(keyboard::key::Named::Escape, keyboard::Modifiers::empty()),
+            );
+        }
+        _ => {
+            send_key_after_focusing_widget(
+                app,
+                "command-palette-input",
+                palette_hotkey_press(app.keymap_mode, false),
+            );
+        }
     }
     assert!(
         !app.is_command_palette_open(),
-        "step {step}: executing or pressing Escape must close Command Palette"
+        "step {step}: executing, pressing Escape, or toggling hotkey must close Command Palette"
     );
 }
 

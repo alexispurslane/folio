@@ -1,146 +1,485 @@
-//! Pure keyboard event mapping, document/browser utilities, and default draft copy.
+//! Synchronous root global shortcut interception, document/browser utilities, and default draft copy.
 
 use super::Message;
 use crate::command_palette::{PaletteHotkey, PaletteMessage, PaletteNavKey};
-use folio_core::DocumentBuffer;
-use iced::{Event, event, keyboard, window};
+use folio_core::{DocumentBuffer, KeymapMode};
+use iced::advanced::layout::{self, Layout};
+use iced::advanced::overlay;
+use iced::advanced::renderer;
+use iced::advanced::widget::{Operation, Tree, Widget, tree};
+use iced::advanced::{Clipboard, Shell};
+use iced::{Element, Event, Length, Rectangle, Size, Vector, keyboard, mouse};
 use std::path::PathBuf;
 
-/// Pure keyboard event mapper shared by `FolioApp::subscription()` and headless UI simulators.
-pub fn map_global_keyboard_event(
-    ev: Event,
-    status: event::Status,
-    _id: window::Id,
-) -> Option<Message> {
+/// Read-only application context inspected by `GlobalShortcutLayer` before child widgets run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShortcutContext {
+    pub keymap_mode: KeymapMode,
+    pub command_palette_open: bool,
+    pub has_dismissable_overlay: bool,
+    pub block_menu_open: bool,
+}
+
+/// Disposition returned by [`map_global_shortcut`] for one incoming Iced event.
+#[derive(Debug)]
+pub enum ShortcutDispatch {
+    /// Publish `Message`, capture the event, and stop propagation before any child widget sees it.
+    Intercept(Message),
+    /// Capture and drop the event without publishing (used for held-key repeat on toggle hotkeys).
+    Suppress,
+    /// Publish `Message` without capturing, allowing child widgets to also process the event.
+    Observe(Message),
+    /// Do not act on the event; forward it normally to child widgets.
+    PassThrough,
+}
+
+/// Root Iced widget that synchronously intercepts global keyboard shortcuts before any focused
+/// child widget (including `text_input`, `DocumentWidget`, and open `pick_list` overlays) sees them.
+pub(super) struct GlobalShortcutLayer<'a, Theme, Renderer> {
+    ctx: ShortcutContext,
+    content: Element<'a, Message, Theme, Renderer>,
+}
+
+impl<'a, Theme, Renderer> GlobalShortcutLayer<'a, Theme, Renderer> {
+    pub(super) fn new(
+        ctx: ShortcutContext,
+        content: impl Into<Element<'a, Message, Theme, Renderer>>,
+    ) -> Self {
+        Self {
+            ctx,
+            content: content.into(),
+        }
+    }
+}
+
+impl<Theme, Renderer> Widget<Message, Theme, Renderer>
+    for GlobalShortcutLayer<'_, Theme, Renderer>
+where
+    Renderer: iced::advanced::Renderer,
+{
+    fn tag(&self) -> tree::Tag {
+        self.content.as_widget().tag()
+    }
+
+    fn state(&self) -> tree::State {
+        self.content.as_widget().state()
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        self.content.as_widget().children()
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        self.content.as_widget().diff(tree);
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.content.as_widget().size_hint()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        self.content.as_widget_mut().layout(tree, renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        self.content
+            .as_widget_mut()
+            .operate(tree, layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        match map_global_shortcut(event, self.ctx) {
+            ShortcutDispatch::Intercept(msg) => {
+                shell.publish(msg);
+                shell.capture_event();
+                return;
+            }
+            ShortcutDispatch::Suppress => {
+                shell.capture_event();
+                return;
+            }
+            ShortcutDispatch::Observe(msg) => {
+                shell.publish(msg);
+            }
+            ShortcutDispatch::PassThrough => {}
+        }
+        self.content.as_widget_mut().update(
+            tree, event, layout, cursor, renderer, clipboard, shell, viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        self.content
+            .as_widget()
+            .mouse_interaction(tree, layout, cursor, viewport, renderer)
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.content
+            .as_widget()
+            .draw(tree, renderer, theme, style, layout, cursor, viewport);
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
+        self.content
+            .as_widget_mut()
+            .overlay(tree, layout, renderer, viewport, translation)
+            .map(|content| {
+                overlay::Element::new(Box::new(GlobalShortcutOverlay {
+                    ctx: self.ctx,
+                    content,
+                }))
+            })
+    }
+}
+
+impl<'a, Theme, Renderer> From<GlobalShortcutLayer<'a, Theme, Renderer>>
+    for Element<'a, Message, Theme, Renderer>
+where
+    Theme: 'a,
+    Renderer: iced::advanced::Renderer + 'a,
+{
+    fn from(layer: GlobalShortcutLayer<'a, Theme, Renderer>) -> Self {
+        Self::new(layer)
+    }
+}
+
+struct GlobalShortcutOverlay<'a, Theme, Renderer> {
+    ctx: ShortcutContext,
+    content: overlay::Element<'a, Message, Theme, Renderer>,
+}
+
+impl<Theme, Renderer> overlay::Overlay<Message, Theme, Renderer>
+    for GlobalShortcutOverlay<'_, Theme, Renderer>
+where
+    Renderer: iced::advanced::Renderer,
+{
+    fn layout(&mut self, renderer: &Renderer, bounds: Size) -> layout::Node {
+        self.content.as_overlay_mut().layout(renderer, bounds)
+    }
+
+    fn draw(
+        &self,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+    ) {
+        self.content
+            .as_overlay()
+            .draw(renderer, theme, style, layout, cursor);
+    }
+
+    fn update(
+        &mut self,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        match map_global_shortcut(event, self.ctx) {
+            ShortcutDispatch::Intercept(msg) => {
+                shell.publish(msg);
+                shell.capture_event();
+                return;
+            }
+            ShortcutDispatch::Suppress => {
+                shell.capture_event();
+                return;
+            }
+            // Let `Observe` fall through so `GlobalShortcutLayer::update` emits it once.
+            ShortcutDispatch::Observe(_) | ShortcutDispatch::PassThrough => {}
+        }
+        self.content
+            .as_overlay_mut()
+            .update(event, layout, cursor, renderer, clipboard, shell);
+    }
+
+    fn operate(
+        &mut self,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        self.content
+            .as_overlay_mut()
+            .operate(layout, renderer, operation);
+    }
+
+    fn mouse_interaction(
+        &self,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        self.content
+            .as_overlay()
+            .mouse_interaction(layout, cursor, renderer)
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        layout: Layout<'b>,
+        renderer: &Renderer,
+    ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
+        self.content
+            .as_overlay_mut()
+            .overlay(layout, renderer)
+            .map(|content| {
+                overlay::Element::new(Box::new(GlobalShortcutOverlay {
+                    ctx: self.ctx,
+                    content,
+                }))
+            })
+    }
+}
+
+/// Pure global keyboard shortcut classifier executed synchronously by `GlobalShortcutLayer`
+/// before any child widget or overlay processes `ev`.
+pub fn map_global_shortcut(ev: &Event, ctx: ShortcutContext) -> ShortcutDispatch {
     match ev {
         Event::Keyboard(keyboard::Event::ModifiersChanged(mods)) => {
-            Some(Message::ShiftHeldChanged(mods.shift()))
+            ShortcutDispatch::Observe(Message::ShiftHeldChanged(mods.shift()))
         }
         Event::Keyboard(keyboard::Event::KeyPressed {
             key: keyboard::Key::Named(keyboard::key::Named::Shift),
             ..
-        }) => Some(Message::ShiftHeldChanged(true)),
+        }) => ShortcutDispatch::Observe(Message::ShiftHeldChanged(true)),
         Event::Keyboard(keyboard::Event::KeyReleased {
             key: keyboard::Key::Named(keyboard::key::Named::Shift),
             ..
-        }) => Some(Message::ShiftHeldChanged(false)),
+        }) => ShortcutDispatch::Observe(Message::ShiftHeldChanged(false)),
         Event::Keyboard(keyboard::Event::KeyPressed {
             key,
             modified_key,
             physical_key,
             modifiers,
             text,
+            repeat,
             ..
-        }) => {
-            let unidentified_key = matches!(key, keyboard::Key::Unidentified)
-                && matches!(modified_key, keyboard::Key::Unidentified);
-            let is_escape = matches!(key, keyboard::Key::Named(keyboard::key::Named::Escape))
-                || matches!(
-                    modified_key,
-                    keyboard::Key::Named(keyboard::key::Named::Escape)
-                )
-                || (unidentified_key
-                    && matches!(
-                        physical_key,
-                        keyboard::key::Physical::Code(keyboard::key::Code::Escape)
-                    ))
-                || matches!(key, keyboard::Key::Character(ref c) if c.as_str() == "\u{1b}")
-                || text.as_deref() == Some("\u{1b}");
-            if is_escape {
-                return Some(Message::DismissOverlay);
-            }
-            if let Some(msg) = map_global_palette_hotkey(&key, modifiers) {
-                return Some(msg);
-            }
-            if let Some(msg) = map_palette_navigation_key(&key, modifiers) {
-                return Some(msg);
-            }
-            if let Some(msg) = map_global_function_key(&key, &modified_key, physical_key, modifiers)
-            {
-                return Some(msg);
-            }
-            if status == event::Status::Captured {
-                return None;
-            }
-            map_unhandled_global_shortcut(&key, modifiers)
-        }
-        _ => None,
+        }) => classify_key_press(
+            &KeyPressView {
+                key,
+                modified_key,
+                physical_key: *physical_key,
+                modifiers: *modifiers,
+                text: text.as_deref(),
+                repeat: *repeat,
+            },
+            ctx,
+        ),
+        _ => ShortcutDispatch::PassThrough,
     }
 }
 
-fn map_global_function_key(
-    key: &keyboard::Key,
-    modified_key: &keyboard::Key,
+struct KeyPressView<'a> {
+    key: &'a keyboard::Key,
+    modified_key: &'a keyboard::Key,
     physical_key: keyboard::key::Physical,
     modifiers: keyboard::Modifiers,
-) -> Option<Message> {
-    if modifiers.control() || modifiers.alt() || modifiers.logo() {
+    text: Option<&'a str>,
+    repeat: bool,
+}
+
+fn classify_key_press(press: &KeyPressView<'_>, ctx: ShortcutContext) -> ShortcutDispatch {
+    if is_escape_press(press) {
+        return if ctx.has_dismissable_overlay {
+            ShortcutDispatch::Intercept(Message::DismissOverlay)
+        } else {
+            ShortcutDispatch::PassThrough
+        };
+    }
+    if let Some(dispatch) = map_global_palette_hotkey(press, ctx.keymap_mode) {
+        return dispatch;
+    }
+    if ctx.command_palette_open
+        && let Some(msg) = map_palette_navigation_key(press)
+    {
+        return ShortcutDispatch::Intercept(msg);
+    }
+    if ctx.block_menu_open
+        && matches!(
+            press.key,
+            keyboard::Key::Named(keyboard::key::Named::Backspace | keyboard::key::Named::Delete)
+        )
+    {
+        return ShortcutDispatch::Intercept(Message::DeleteSelectedBlocks);
+    }
+    if let Some(msg) = map_global_function_key(press) {
+        return ShortcutDispatch::Intercept(msg);
+    }
+    map_global_search_shortcut(press).unwrap_or(ShortcutDispatch::PassThrough)
+}
+
+fn is_escape_press(press: &KeyPressView<'_>) -> bool {
+    let unidentified_key = matches!(press.key, keyboard::Key::Unidentified)
+        && matches!(press.modified_key, keyboard::Key::Unidentified);
+    matches!(
+        press.key,
+        keyboard::Key::Named(keyboard::key::Named::Escape)
+    ) || matches!(
+        press.modified_key,
+        keyboard::Key::Named(keyboard::key::Named::Escape)
+    ) || (unidentified_key
+        && matches!(
+            press.physical_key,
+            keyboard::key::Physical::Code(keyboard::key::Code::Escape)
+        ))
+        || matches!(press.key, keyboard::Key::Character(c) if c.as_str() == "\u{1b}")
+        || press.text == Some("\u{1b}")
+}
+
+fn matches_ascii_letter(press: &KeyPressView<'_>, target: char, code: keyboard::key::Code) -> bool {
+    let byte = target as u8;
+    if let keyboard::Key::Character(c) = press.key
+        && c.len() == 1
+        && c.as_bytes()[0].eq_ignore_ascii_case(&byte)
+    {
+        return true;
+    }
+    if let keyboard::Key::Character(c) = press.modified_key
+        && c.len() == 1
+        && c.as_bytes()[0].eq_ignore_ascii_case(&byte)
+    {
+        return true;
+    }
+    if press
+        .key
+        .to_latin(press.physical_key)
+        .is_some_and(|ch| ch.eq_ignore_ascii_case(&target))
+    {
+        return true;
+    }
+    matches!(press.key, keyboard::Key::Unidentified)
+        && matches!(press.modified_key, keyboard::Key::Unidentified)
+        && matches!(press.physical_key, keyboard::key::Physical::Code(c) if c == code)
+}
+
+fn map_global_function_key(press: &KeyPressView<'_>) -> Option<Message> {
+    if press.modifiers.control() || press.modifiers.alt() || press.modifiers.logo() {
         return None;
     }
-    let unidentified_key = matches!(key, keyboard::Key::Unidentified)
-        && matches!(modified_key, keyboard::Key::Unidentified);
-    let is_f3 = matches!(key, keyboard::Key::Named(keyboard::key::Named::F3))
-        || matches!(modified_key, keyboard::Key::Named(keyboard::key::Named::F3))
+    let unidentified_key = matches!(press.key, keyboard::Key::Unidentified)
+        && matches!(press.modified_key, keyboard::Key::Unidentified);
+    let is_f3 = matches!(press.key, keyboard::Key::Named(keyboard::key::Named::F3))
+        || matches!(
+            press.modified_key,
+            keyboard::Key::Named(keyboard::key::Named::F3)
+        )
         || (unidentified_key
             && matches!(
-                physical_key,
+                press.physical_key,
                 keyboard::key::Physical::Code(keyboard::key::Code::F3)
             ));
     if is_f3 {
         return Some(Message::StepSearchMatch {
-            forward: !modifiers.shift(),
+            forward: !press.modifiers.shift(),
         });
     }
-    let is_f7 = matches!(key, keyboard::Key::Named(keyboard::key::Named::F7))
-        || matches!(modified_key, keyboard::Key::Named(keyboard::key::Named::F7))
+    let is_f7 = matches!(press.key, keyboard::Key::Named(keyboard::key::Named::F7))
+        || matches!(
+            press.modified_key,
+            keyboard::Key::Named(keyboard::key::Named::F7)
+        )
         || (unidentified_key
             && matches!(
-                physical_key,
+                press.physical_key,
                 keyboard::key::Physical::Code(keyboard::key::Code::F7)
             ));
     if is_f7 {
         return Some(Message::StepSpellingIssue {
-            forward: !modifiers.shift(),
+            forward: !press.modifiers.shift(),
         });
     }
     None
 }
 
 fn map_global_palette_hotkey(
-    key: &keyboard::Key,
-    modifiers: keyboard::Modifiers,
-) -> Option<Message> {
-    let keyboard::Key::Character(c) = key else {
-        return None;
+    press: &KeyPressView<'_>,
+    keymap_mode: KeymapMode,
+) -> Option<ShortcutDispatch> {
+    let hotkey = match keymap_mode {
+        KeymapMode::Cua
+            if (press.modifiers.control() || press.modifiers.logo())
+                && press.modifiers.shift()
+                && !press.modifiers.alt()
+                && matches_ascii_letter(press, 'p', keyboard::key::Code::KeyP) =>
+        {
+            PaletteHotkey::CtrlShiftP
+        }
+        KeymapMode::Emacs
+            if press.modifiers.alt()
+                && !press.modifiers.control()
+                && !press.modifiers.logo()
+                && !press.modifiers.shift()
+                && matches_ascii_letter(press, 'x', keyboard::key::Code::KeyX) =>
+        {
+            PaletteHotkey::AltX
+        }
+        _ => return None,
     };
-    if (modifiers.control() || modifiers.logo())
-        && modifiers.shift()
-        && !modifiers.alt()
-        && c.eq_ignore_ascii_case("p")
-    {
-        return Some(Message::Palette(PaletteMessage::Hotkey(
-            PaletteHotkey::CtrlShiftP,
-        )));
+    if press.repeat {
+        return Some(ShortcutDispatch::Suppress);
     }
-    if modifiers.alt()
-        && !modifiers.control()
-        && !modifiers.logo()
-        && !modifiers.shift()
-        && c.eq_ignore_ascii_case("x")
-    {
-        return Some(Message::Palette(PaletteMessage::Hotkey(
-            PaletteHotkey::AltX,
-        )));
-    }
-    None
+    Some(ShortcutDispatch::Intercept(Message::Palette(
+        PaletteMessage::Hotkey(hotkey),
+    )))
 }
 
-fn map_palette_navigation_key(
-    key: &keyboard::Key,
-    modifiers: keyboard::Modifiers,
-) -> Option<Message> {
-    if !modifiers.control() && !modifiers.alt() && !modifiers.logo() {
-        return match key {
+fn map_palette_navigation_key(press: &KeyPressView<'_>) -> Option<Message> {
+    if !press.modifiers.control() && !press.modifiers.alt() && !press.modifiers.logo() {
+        return match press.key {
             keyboard::Key::Named(keyboard::key::Named::ArrowUp) => {
                 Some(Message::Palette(PaletteMessage::Nav(PaletteNavKey::Up)))
             }
@@ -150,41 +489,45 @@ fn map_palette_navigation_key(
             _ => None,
         };
     }
-    if modifiers.control()
-        && !modifiers.alt()
-        && !modifiers.logo()
-        && !modifiers.shift()
-        && let keyboard::Key::Character(c) = key
+    if press.modifiers.control()
+        && !press.modifiers.alt()
+        && !press.modifiers.logo()
+        && !press.modifiers.shift()
     {
-        if c.eq_ignore_ascii_case("p") {
+        if matches_ascii_letter(press, 'p', keyboard::key::Code::KeyP) {
             return Some(Message::Palette(PaletteMessage::Nav(PaletteNavKey::Up)));
         }
-        if c.eq_ignore_ascii_case("n") {
+        if matches_ascii_letter(press, 'n', keyboard::key::Code::KeyN) {
             return Some(Message::Palette(PaletteMessage::Nav(PaletteNavKey::Down)));
         }
-        if c.eq_ignore_ascii_case("g") {
-            return Some(Message::Palette(PaletteMessage::Nav(PaletteNavKey::Cancel)));
+        if matches_ascii_letter(press, 'g', keyboard::key::Code::KeyG) {
+            return Some(Message::Palette(PaletteMessage::Nav(
+                PaletteNavKey::Cancel,
+            )));
         }
     }
     None
 }
 
-fn map_unhandled_global_shortcut(
-    key: &keyboard::Key,
-    modifiers: keyboard::Modifiers,
-) -> Option<Message> {
-    if (modifiers.control() || modifiers.logo())
-        && !modifiers.alt()
-        && let keyboard::Key::Character(c) = key
-    {
-        if c.eq_ignore_ascii_case("f") && modifiers.shift() {
-            return Some(Message::OpenSearchPanel { replace: false });
-        }
-        if c.eq_ignore_ascii_case("h") {
-            return Some(Message::OpenSearchPanel { replace: true });
-        }
+fn map_global_search_shortcut(press: &KeyPressView<'_>) -> Option<ShortcutDispatch> {
+    if !(press.modifiers.control() || press.modifiers.logo()) || press.modifiers.alt() {
+        return None;
     }
-    None
+    let replace = if press.modifiers.shift()
+        && matches_ascii_letter(press, 'f', keyboard::key::Code::KeyF)
+    {
+        false
+    } else if matches_ascii_letter(press, 'h', keyboard::key::Code::KeyH) {
+        true
+    } else {
+        return None;
+    };
+    if press.repeat {
+        return Some(ShortcutDispatch::Suppress);
+    }
+    Some(ShortcutDispatch::Intercept(Message::OpenSearchPanel {
+        replace,
+    }))
 }
 
 pub(super) fn open_url_in_browser(url: &str) {

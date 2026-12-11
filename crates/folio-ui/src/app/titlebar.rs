@@ -1,6 +1,6 @@
 //! Root `FolioApp::view`, custom window chrome, titlebar, tab pills, File menu, and status HUD.
 
-use super::widgets::truncate;
+use super::widgets::{GlobalShortcutLayer, truncate};
 use super::{FileMenuSubmenu, FolioApp, Message};
 use crate::workspace::{DropZone, PaneId};
 use crate::{icons, kit};
@@ -96,7 +96,7 @@ impl FolioApp {
             layers = layers.push(self.view_command_palette(palette));
         }
 
-        layers.into()
+        GlobalShortcutLayer::new(self.shortcut_context(), layers).into()
     }
 
     fn view_window_resize_handles(&self) -> Element<'_, Message> {

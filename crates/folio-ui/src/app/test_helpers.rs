@@ -591,6 +591,11 @@ impl FolioApp {
         self.command_palette.is_some()
     }
 
+    /// Returns the live right-sidebar Library search query string.
+    pub fn bookmarks_query_text(&self) -> &str {
+        &self.bookmarks_query
+    }
+
     /// Overrides the Unix timestamp (seconds) used by Command Palette frecency recording and
     /// ranking so headless stateful property tests run deterministically without wall-clock drift.
     pub fn set_palette_clock_secs(&mut self, now_secs: Option<u64>) {

@@ -9,7 +9,8 @@ use crate::executor::{
 use crate::model::{ModelBlock, ReferenceUiModel};
 use folio_core::{BlockType, KeymapMode};
 use folio_ui::app::{
-    FolioApp, LeftDrawer, Message, SearchPanelMode, SettingsTab, map_global_keyboard_event,
+    FolioApp, LeftDrawer, Message, SearchPanelMode, SettingsTab, ShortcutDispatch,
+    map_global_shortcut,
 };
 use folio_ui::{
     PALETTE_MAX_RESULTS, PaletteCommandId, PaletteContext, PaletteHotkey, PaletteMessage,
@@ -40,7 +41,7 @@ pub fn execute_palette_action(
     }
 }
 
-fn palette_hotkey_event(hotkey: PaletteHotkey) -> Event {
+fn palette_hotkey_event(hotkey: PaletteHotkey, repeat: bool) -> Event {
     match hotkey {
         PaletteHotkey::CtrlShiftP => Event::Keyboard(keyboard::Event::KeyPressed {
             key: keyboard::Key::Character("p".into()),
@@ -48,8 +49,8 @@ fn palette_hotkey_event(hotkey: PaletteHotkey) -> Event {
             physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyP),
             location: keyboard::Location::Standard,
             modifiers: keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT,
-            text: None,
-            repeat: false,
+            text: Some("\u{10}".into()),
+            repeat,
         }),
         PaletteHotkey::AltX => Event::Keyboard(keyboard::Event::KeyPressed {
             key: keyboard::Key::Character("x".into()),
@@ -57,8 +58,8 @@ fn palette_hotkey_event(hotkey: PaletteHotkey) -> Event {
             physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyX),
             location: keyboard::Location::Standard,
             modifiers: keyboard::Modifiers::ALT,
-            text: None,
-            repeat: false,
+            text: Some("x".into()),
+            repeat,
         }),
     }
 }
@@ -69,20 +70,33 @@ fn execute_palette_hotkey(
     hotkey: PaletteHotkey,
 ) {
     let was_open = app.is_command_palette_open();
-    let ev = palette_hotkey_event(hotkey);
-    let mapped =
-        map_global_keyboard_event(ev, iced::event::Status::Ignored, iced::window::Id::unique());
-    assert!(
-        matches!(mapped, Some(Message::Palette(PaletteMessage::Hotkey(h))) if h == hotkey),
-        "global shortcut mapper must route {hotkey:?} to PaletteMessage::Hotkey"
-    );
-    let _ = app.update(mapped.expect("mapped hotkey message"));
-
     let active_for_mode = matches!(
         (hotkey, model.settings.keymap_mode),
         (PaletteHotkey::CtrlShiftP, KeymapMode::Cua) | (PaletteHotkey::AltX, KeymapMode::Emacs)
     );
+    let ctx = app.shortcut_context();
+    let repeat_ev = palette_hotkey_event(hotkey, true);
+    let repeat_dispatch = map_global_shortcut(&repeat_ev, ctx);
+    let ev = palette_hotkey_event(hotkey, false);
+    let dispatch = map_global_shortcut(&ev, ctx);
+
     if active_for_mode {
+        assert!(
+            matches!(repeat_dispatch, ShortcutDispatch::Suppress),
+            "held repeat of active {hotkey:?} in {:?} mode must be suppressed",
+            model.settings.keymap_mode
+        );
+        let ShortcutDispatch::Intercept(msg) = dispatch else {
+            panic!(
+                "active {hotkey:?} in {:?} mode must intercept synchronously via map_global_shortcut",
+                model.settings.keymap_mode
+            );
+        };
+        assert!(
+            matches!(msg, Message::Palette(PaletteMessage::Hotkey(h)) if h == hotkey),
+            "global shortcut mapper must route {hotkey:?} to PaletteMessage::Hotkey"
+        );
+        let _ = app.update(msg);
         assert_eq!(
             app.is_command_palette_open(),
             !was_open,
@@ -105,6 +119,16 @@ fn execute_palette_hotkey(
             assert!(matches.len() <= PALETTE_MAX_RESULTS);
         }
     } else {
+        assert!(
+            matches!(dispatch, ShortcutDispatch::PassThrough),
+            "inactive {hotkey:?} in {:?} mode must pass through without intercepting",
+            model.settings.keymap_mode
+        );
+        assert!(
+            matches!(repeat_dispatch, ShortcutDispatch::PassThrough),
+            "repeat of inactive {hotkey:?} in {:?} mode must pass through",
+            model.settings.keymap_mode
+        );
         assert_eq!(
             app.is_command_palette_open(),
             was_open,
