@@ -85,6 +85,12 @@ impl FolioApp {
         raw_target: &str,
     ) -> Task<Message> {
         self.hovered_link = None;
+        if let Some(tab_id) = self.workspace.active_tab_of(pane_id).map(|t| t.tab_id)
+            && let Some(tab_arc) = self.tab_models.get(&tab_id)
+            && let Ok(mut tab) = tab_arc.lock()
+        {
+            tab.hovered_link = None;
+        }
         let active_doc_dir = self
             .workspace
             .active_tab_of(pane_id)

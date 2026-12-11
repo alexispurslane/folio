@@ -4,7 +4,8 @@ use folio_typo::{
     FontLibrary, GlyphAtlas, ParagraphLayoutEngine, RasterMode, TypographyConfig,
 };
 use folio_ui::app::{
-    FolioBootConfig, Message, SELECTION_LINK_INPUT_ID, SELECTION_TOOLBAR_ID, SelectionFormatAction,
+    FolioBootConfig, Message, SELECTION_LINK_BUTTON_ID, SELECTION_LINK_INPUT_ID,
+    SELECTION_TOOLBAR_ID, SelectionFormatAction,
 };
 use folio_ui::{
     DocumentFrameParams, FocusDimmingMode, FolioApp, FrameRenderResources, PaneSurface,
@@ -66,12 +67,24 @@ fn selection_toolbar_appears_on_highlight_formats_text_and_expands_link_url_inpu
             Size::new(1100.0, 760.0),
             app.view(),
         );
-        assert!(sim.find(selector::id(SELECTION_TOOLBAR_ID)).is_ok());
+        let toolbar_bounds = sim
+            .find(selector::id(SELECTION_TOOLBAR_ID))
+            .expect("selection toolbar")
+            .bounds();
         assert!(sim.find("B").is_ok());
         assert!(sim.find("I").is_ok());
         assert!(sim.find("U").is_ok());
         assert!(sim.find("S").is_ok());
-        assert!(sim.find("Link").is_ok());
+        let link_btn_bounds = sim
+            .find(selector::id(SELECTION_LINK_BUTTON_ID))
+            .expect("link icon button")
+            .bounds();
+        assert!(sim.find("Link").is_err());
+        assert!(
+            (toolbar_bounds.x + toolbar_bounds.width) - (link_btn_bounds.x + link_btn_bounds.width)
+                <= 10.0,
+            "selection toolbar must hug its icon buttons tightly with no trailing empty space (toolbar={toolbar_bounds:?}, link_btn={link_btn_bounds:?})"
+        );
         assert!(sim.find(selector::id(SELECTION_LINK_INPUT_ID)).is_err());
     }
 
@@ -120,8 +133,24 @@ fn selection_toolbar_link_button_expands_url_input_applies_unlinks_and_dismisses
             Size::new(1100.0, 760.0),
             app.view(),
         );
-        assert!(sim.find(selector::id(SELECTION_LINK_INPUT_ID)).is_ok());
-        assert!(sim.find("Apply").is_ok());
+        let link_btn = sim
+            .find(selector::id(SELECTION_LINK_BUTTON_ID))
+            .expect("link icon button")
+            .bounds();
+        let url_input = sim
+            .find(selector::id(SELECTION_LINK_INPUT_ID))
+            .expect("inline url input")
+            .bounds();
+        let apply_btn = sim.find("Apply").expect("Apply button").bounds();
+        assert!(
+            url_input.x >= link_btn.x + link_btn.width,
+            "URL input must appear to the right of the link icon button (link_btn={link_btn:?}, url_input={url_input:?})"
+        );
+        assert!(
+            (url_input.center_y() - link_btn.center_y()).abs() <= 4.0
+                && (apply_btn.center_y() - link_btn.center_y()).abs() <= 4.0,
+            "URL input and Apply button must sit inline on the same row as the link icon (link_btn={link_btn:?}, url_input={url_input:?}, apply={apply_btn:?})"
+        );
     }
 
     // 5. Enter URL and submit -> wraps selection into `[luminous](https://folio.dev)` and returns focus.
@@ -135,14 +164,14 @@ fn selection_toolbar_link_button_expands_url_input_applies_unlinks_and_dismisses
         "Hello [luminous](https://folio.dev) world."
     );
 
-    // 6. Toolbar now shows "Edit link"; expanding it shows "Unlink" and removes the link cleanly.
+    // 6. Toolbar link icon stays active; expanding it shows "Unlink" inline and removes the link.
     {
         let mut sim = Simulator::with_size(
             iced::Settings::default(),
             Size::new(1100.0, 760.0),
             app.view(),
         );
-        assert!(sim.find("Edit link").is_ok());
+        assert!(sim.find(selector::id(SELECTION_LINK_BUTTON_ID)).is_ok());
     }
     let _ = app.update(Message::SelectionFormat(SelectionFormatAction::OpenLinkEditor));
     {
@@ -288,5 +317,81 @@ fn selection_toolbar_link_input_submits_on_enter_without_leaking_to_editor() {
     assert_eq!(
         app.inspect_ui_state().active_doc_blocks[0].1,
         "Hello [luminous](https://example.org) world."
+    );
+}
+
+fn collect_stateful_node_ptrs(
+    tree: &iced::advanced::widget::Tree,
+    path: &mut Vec<usize>,
+    out: &mut Vec<(Vec<usize>, usize)>,
+) {
+    if let iced::advanced::widget::tree::State::Some(ref b) = tree.state {
+        let ptr = std::ptr::from_ref(b.as_ref()).cast::<()>() as usize;
+        out.push((path.clone(), ptr));
+    }
+    for (idx, child) in tree.children.iter().enumerate() {
+        path.push(idx);
+        collect_stateful_node_ptrs(child, path, out);
+        path.pop();
+    }
+}
+
+#[test]
+fn selection_toolbar_link_input_preserves_widget_tree_state_across_shift_and_hover_changes() {
+    use folio_core::BlockType;
+    use folio_ui::{DocumentSignal, VisibleBlockRect};
+    use iced::advanced::widget::Tree;
+
+    let (_dir, mut app) = boot_app_with_text("Hello luminous world.");
+    let pane = app.workspace.focused_pane;
+    app.set_active_cursor_and_mark(DocPos::new(0, 14), Some(DocPos::new(0, 6)));
+
+    // Hover a block so hover chrome (+ insert bar and drag gripper) is active before opening Link.
+    let _ = app.update(Message::Document(DocumentSignal::HoverChanged {
+        pane_id: pane.0,
+        hovered: Some(VisibleBlockRect {
+            block_idx: 0,
+            block_type: BlockType::Text,
+            x: 120.0,
+            y: 80.0,
+            width: 560.0,
+            height: 28.0,
+            grip_y: 84.0,
+            content_indent_x: 0.0,
+            content_top_pad_y: 0.0,
+        }),
+    }));
+    let _ = app.update(Message::SelectionFormat(
+        SelectionFormatAction::OpenLinkEditor,
+    ));
+
+    let mut tree = {
+        let view1 = app.view();
+        Tree::new(&view1)
+    };
+    let mut before_ptrs = Vec::new();
+    collect_stateful_node_ptrs(&tree, &mut Vec::new(), &mut before_ptrs);
+
+    // Pressing Shift to type ':' in "https://" emits ShiftHeldChanged(true).
+    // That must NOT shift the selection toolbar's position in Iced's widget tree and wipe focus!
+    let _ = app.update(Message::ShiftHeldChanged(true));
+    {
+        let view2 = app.view();
+        tree.diff(&view2);
+    }
+    let mut after_shift_ptrs = Vec::new();
+    collect_stateful_node_ptrs(&tree, &mut Vec::new(), &mut after_shift_ptrs);
+
+    // Every stateful widget present in the toolbar before pressing Shift must retain its exact
+    // Tree path and State allocation across ShiftHeldChanged(true).
+    let preserved = before_ptrs
+        .iter()
+        .filter(|entry| after_shift_ptrs.contains(entry))
+        .count();
+    assert_eq!(
+        preserved,
+        before_ptrs.len(),
+        "pressing Shift while typing in the selection link input shifted widget tree slots and wiped stateful widgets ({preserved}/{} preserved)",
+        before_ptrs.len()
     );
 }

@@ -111,7 +111,7 @@ impl FolioApp {
         let active_tab_arc = active_entry.and_then(|e| self.tab_models.get(&e.tab_id));
         let canvas =
             self.view_pane_document_canvas(pane_id, is_focused, is_recessed, active_tab_arc);
-        let mut layers = stack![canvas];
+        let mut media_stack = stack![canvas];
 
         let (visible_images, visible_videos) = active_tab_arc
             .map(|arc| self.visible_media_for_tab(arc))
@@ -122,7 +122,7 @@ impl FolioApp {
                     .width(Length::Fixed(img_rect.width))
                     .height(Length::Fixed(img_rect.height))
                     .content_fit(iced::ContentFit::Fill);
-                layers = layers.push(UnclampedPin::new(
+                media_stack = media_stack.push(UnclampedPin::new(
                     img_widget,
                     img_rect.x,
                     img_rect.y,
@@ -134,7 +134,7 @@ impl FolioApp {
         for vid_rect in &visible_videos {
             if let Some(loaded) = self.video_cache.get(&vid_rect.path) {
                 let vid_widget = self.view_video_overlay(pane_id, vid_rect, loaded);
-                layers = layers.push(UnclampedPin::new(
+                media_stack = media_stack.push(UnclampedPin::new(
                     vid_widget,
                     vid_rect.x,
                     vid_rect.y,
@@ -144,18 +144,28 @@ impl FolioApp {
             }
         }
 
+        // Isolate dynamic media and hover chrome in their own sub-stacks before fixed-slot
+        // popups so media loads, hover changes, or Shift toggles never shift positional
+        // Iced `Tree` indices and wipe focused popup inputs.
+        let mut hover_stack = stack![empty_stack_slot()];
         for overlay in self.view_pane_hover_chrome(
             pane_id,
             active_tab_arc,
             &visible_images,
             &visible_videos,
         ) {
-            layers = layers.push(overlay);
+            hover_stack = hover_stack.push(overlay);
+        }
+        if let Some(gripper) = self.view_pane_drag_gripper(pane_id, active_tab_arc) {
+            hover_stack = hover_stack.push(gripper);
         }
 
-        for popup in self.view_pane_popups(pane_id, active_entry, active_tab_arc) {
-            layers = layers.push(popup);
-        }
+        let popups_stack = self.view_pane_popups(pane_id, active_entry, active_tab_arc);
+        let layers = stack![
+            media_stack.width(Length::Fill).height(Length::Fill),
+            hover_stack.width(Length::Fill).height(Length::Fill),
+            popups_stack,
+        ];
 
         let clipped_layers = container(layers)
             .id(Id::from(format!("workspace-pane-canvas-{}", pane_id.0)))
@@ -345,6 +355,7 @@ impl FolioApp {
             || self.context_menu.is_some()
             || self.block_menu.is_some()
             || self.block_export_menu.is_some()
+            || self.selection_toolbar.link_editor_open
             || self.input.shift_held;
         if chrome_blocked {
             return out;
@@ -514,15 +525,14 @@ impl FolioApp {
         pane_id: PaneId,
         active_entry: Option<&'a TabEntry>,
         active_tab_arc: Option<&'a Arc<Mutex<LiveTabModel>>>,
-    ) -> Vec<Element<'a, Message>> {
-        let mut out = Vec::new();
+    ) -> Element<'a, Message> {
         let (vp_w, vp_h) = active_tab_arc
             .and_then(|arc| arc.lock().ok())
             .map_or((1200.0, 800.0), |t| {
                 (t.last_viewport_width, t.last_viewport_height)
             });
 
-        if self.dragging_tab.is_none()
+        let citation_slot = if self.dragging_tab.is_none()
             && !self.chrome.settings_open()
             && self.editing_citation.is_none()
             && self.kill_ring_picker.is_none()
@@ -538,34 +548,38 @@ impl FolioApp {
         {
             let (cx, cy, card_w, _card_h) = citation_popup_rect(cit, vp_w, vp_h);
             let card = self.view_citation_hover_card(entry.doc_id, cit, card_w);
-            out.push(pin(card).x(cx).y(cy).into());
-        }
+            pin(card).x(cx).y(cy).into()
+        } else {
+            empty_stack_slot()
+        };
 
-        if let Some(ref ac) = self.autocomplete
+        let autocomplete_slot = if let Some(ref ac) = self.autocomplete
             && ac.pane_id == pane_id
         {
             let popup = self.view_citation_autocomplete(ac);
             let px = ac.caret_rect.x.clamp(16.0, (vp_w - 476.0).max(16.0));
             let py = (ac.caret_rect.y + ac.caret_rect.height + 6.0)
                 .clamp(16.0, (vp_h - 340.0).max(16.0));
-            out.push(pin(opaque(popup)).x(px).y(py).into());
-        }
+            pin(opaque(popup)).x(px).y(py).into()
+        } else {
+            empty_stack_slot()
+        };
 
-        if let Some(ref picker) = self.insert_picker
+        let insert_picker_slot = if let Some(ref picker) = self.insert_picker
             && picker.pane_id == pane_id
         {
-            out.push(dismiss_backdrop());
             let px = picker.x.clamp(16.0, (vp_w - 332.0).max(16.0));
             let py = picker.y.clamp(16.0, (vp_h - 380.0).max(16.0));
-            out.push(
-                pin(opaque(self.view_insert_picker(picker)))
-                    .x(px)
-                    .y(py)
-                    .into(),
-            );
-        }
+            stack![
+                dismiss_backdrop(),
+                pin(opaque(self.view_insert_picker(picker))).x(px).y(py),
+            ]
+            .into()
+        } else {
+            empty_stack_slot()
+        };
 
-        if let Some(ref menu) = self.block_menu
+        let block_menu_slot = if let Some(ref menu) = self.block_menu
             && menu.pane_id == pane_id
         {
             let (selected_count, uniform_type) =
@@ -573,34 +587,37 @@ impl FolioApp {
             let min_menu_x = 44.0_f32;
             let px = menu.x.clamp(min_menu_x, (vp_w - 332.0).max(min_menu_x));
             let py = menu.y.clamp(16.0, (vp_h - 440.0).max(16.0));
-            out.push(
-                pin(opaque(self.view_block_menu(
-                    menu,
-                    selected_count,
-                    uniform_type,
-                )))
-                .x(px)
-                .y(py)
-                .into(),
-            );
-        }
+            pin(opaque(self.view_block_menu(
+                menu,
+                selected_count,
+                uniform_type,
+            )))
+            .x(px)
+            .y(py)
+            .into()
+        } else {
+            empty_stack_slot()
+        };
 
-        if let Some(menu) = self.block_export_menu
+        let block_export_slot = if let Some(menu) = self.block_export_menu
             && menu.pane_id == pane_id
         {
-            out.push(dismiss_backdrop());
-            out.push(self.view_block_export_dropdown(menu, vp_w, vp_h));
-        }
+            stack![
+                dismiss_backdrop(),
+                self.view_block_export_dropdown(menu, vp_w, vp_h),
+            ]
+            .into()
+        } else {
+            empty_stack_slot()
+        };
 
-        if let Some(tab_arc) = active_tab_arc
+        let selection_toolbar_slot = if let Some(tab_arc) = active_tab_arc
             && let Some(sel_info) = self.active_selection_for_toolbar(pane_id, tab_arc)
         {
-            out.push(self.view_selection_toolbar(&sel_info, vp_w, vp_h));
-        }
-
-        if let Some(gripper) = self.view_pane_drag_gripper(pane_id, active_tab_arc) {
-            out.push(gripper);
-        }
+            self.view_selection_toolbar(&sel_info, vp_h)
+        } else {
+            empty_stack_slot()
+        };
 
         let can_drop_onto_pane = self.dragging_tab.as_ref().is_some_and(|drag| {
             drag.from_pane != pane_id
@@ -609,7 +626,7 @@ impl FolioApp {
                     .tabs_of(drag.from_pane)
                     .is_some_and(|t| t.len() > 1)
         });
-        if can_drop_onto_pane {
+        let drop_zone_slot = if can_drop_onto_pane {
             let show_visual_zones = matches!(
                 self.hovered_drop,
                 Some((
@@ -621,10 +638,23 @@ impl FolioApp {
                         | DropZone::Center
                 )) if hp == pane_id
             );
-            out.push(self.view_split_drop_overlay(pane_id, show_visual_zones));
-        }
+            self.view_split_drop_overlay(pane_id, show_visual_zones)
+        } else {
+            empty_stack_slot()
+        };
 
-        out
+        stack![
+            citation_slot,
+            autocomplete_slot,
+            insert_picker_slot,
+            block_menu_slot,
+            block_export_slot,
+            selection_toolbar_slot,
+            drop_zone_slot,
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
     }
 
     fn view_pane_drag_gripper<'a>(
@@ -641,6 +671,7 @@ impl FolioApp {
             || self.insert_picker.is_some()
             || self.block_export_menu.is_some()
             || self.context_menu.is_some()
+            || self.selection_toolbar.link_editor_open
         {
             return None;
         }
@@ -786,6 +817,13 @@ impl FolioApp {
         .height(Length::Fill)
         .into()
     }
+}
+
+fn empty_stack_slot<'a>() -> Element<'a, Message> {
+    space::horizontal()
+        .width(Length::Shrink)
+        .height(Length::Shrink)
+        .into()
 }
 
 fn dismiss_backdrop<'a>() -> Element<'a, Message> {

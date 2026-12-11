@@ -465,6 +465,7 @@ impl FolioApp {
                     && self.insert_picker.is_none()
                     && self.context_menu.is_none()
                     && self.block_export_menu.is_none()
+                    && !self.selection_toolbar.link_editor_open
                 {
                     self.hovered_block = hovered.map(|rect| (PaneId(pane_id), rect));
                 }

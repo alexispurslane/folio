@@ -2,17 +2,21 @@
 //! and inline-expanding Link URL editor) pinned above highlighted prose in the active pane.
 
 use super::{FolioApp, Message};
-use crate::doc_widget::LiveTabModel;
+use crate::doc_widget::{LiveTabModel, UnclampedPin};
+use crate::icons;
 use crate::kit;
 use crate::workspace::PaneId;
 use folio_core::{ActiveInlineFormats, InlineFormatKind};
 use folio_typo::Rect;
-use iced::widget::{Id, button, column, container, opaque, pin, row, text};
+use iced::widget::{Id, button, column, container, opaque, row, text};
 use iced::{Alignment, Element, Font, Length, Task};
 use std::sync::{Arc, Mutex};
 
 /// Iced widget ID for the floating selection formatting toolbar.
 pub const SELECTION_TOOLBAR_ID: &str = "selection-format-toolbar";
+
+/// Iced widget ID for the Link icon toggle button inside the floating selection toolbar.
+pub const SELECTION_LINK_BUTTON_ID: &str = "selection-link-button";
 
 /// Iced widget ID for the inline Link URL text input when Link is expanded.
 pub const SELECTION_LINK_INPUT_ID: &str = "selection-link-url-input";
@@ -180,7 +184,6 @@ impl FolioApp {
     pub(super) fn view_selection_toolbar<'a>(
         &'a self,
         info: &ActiveSelectionInfo,
-        vp_w: f32,
         vp_h: f32,
     ) -> Element<'a, Message> {
         let p = self.theme.palette();
@@ -256,40 +259,39 @@ impl FolioApp {
             )),
             p,
         );
-        let link_label = if has_link { "Edit link" } else { "Link" };
-        let link_btn = format_pill_button(
-            text(link_label)
-                .size(11.5)
-                .color(kit::rgba(if has_link || link_open {
-                    p.accent
+        let link_active = has_link || link_open;
+        let link_btn = kit::with_id(
+            SELECTION_LINK_BUTTON_ID,
+            format_pill_button(
+                icons::icon_svg(
+                    icons::LINK_SVG,
+                    13.5,
+                    kit::rgba(if link_active { p.accent } else { p.ink }),
+                ),
+                link_active,
+                if link_open {
+                    Message::SelectionFormat(SelectionFormatAction::CloseLinkEditor)
                 } else {
-                    p.ink
-                })),
-            has_link || link_open,
-            if link_open {
-                Message::SelectionFormat(SelectionFormatAction::CloseLinkEditor)
-            } else {
-                Message::SelectionFormat(SelectionFormatAction::OpenLinkEditor)
-            },
-            p,
+                    Message::SelectionFormat(SelectionFormatAction::OpenLinkEditor)
+                },
+                p,
+            ),
         );
 
-        let bar_row = row![
-            bold_btn,
-            italic_btn,
-            underline_btn,
-            strike_btn,
+        let divider = container(
             container(iced::widget::space::vertical())
                 .width(Length::Fixed(1.0))
-                .height(Length::Fixed(16.0))
+                .height(Length::Fixed(14.0))
                 .style(move |_| kit::flat_surface(p.border)),
-            link_btn,
-        ]
-        .spacing(4)
-        .align_y(Alignment::Center);
+        )
+        .padding([0, 3]);
 
-        let mut content = column![bar_row].spacing(6);
-        let (bar_w, bar_h) = if link_open {
+        let mut bar_row = row![bold_btn, italic_btn, underline_btn, strike_btn, divider, link_btn]
+            .spacing(2)
+            .align_y(Alignment::Center);
+
+        let bar_h = 34.0_f32;
+        let (card_w, bar_w_est) = if link_open {
             let input = kit::text_field(
                 "https://example.com",
                 &self.selection_toolbar.link_url,
@@ -297,38 +299,40 @@ impl FolioApp {
                 p,
             )
             .id(Id::new(SELECTION_LINK_INPUT_ID))
+            .width(Length::Fill)
             .on_submit(Message::SelectionFormat(SelectionFormatAction::ApplyLink));
-            let mut actions = row![
-                input,
-                kit::primary_button(
+            bar_row = bar_row
+                .push(container(input).width(Length::Fill).padding([0, 4]))
+                .push(kit::primary_button(
                     "Apply",
                     Message::SelectionFormat(SelectionFormatAction::ApplyLink),
                     p,
-                ),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center);
+                ));
             if has_link {
-                actions = actions.push(kit::subtle_button(
+                bar_row = bar_row.push(kit::subtle_button(
                     "Unlink",
                     Message::SelectionFormat(SelectionFormatAction::RemoveLink),
                     p,
                 ));
+                (Length::Fill, 496.0_f32)
+            } else {
+                (Length::Fill, 432.0_f32)
             }
-            content = content.push(kit::hairline_h(p.border)).push(actions);
-            (324.0_f32, 82.0_f32)
         } else {
-            (226.0_f32, 36.0_f32)
+            (Length::Shrink, 156.0_f32)
         };
 
-        let card = container(content)
+        let mut card = container(bar_row)
             .id(Id::new(SELECTION_TOOLBAR_ID))
-            .width(Length::Fixed(bar_w))
-            .padding([5, 7])
+            .width(card_w)
+            .padding([4, 5])
             .style(move |_| kit::elevated_popover_surface(p));
+        if link_open {
+            card = card.max_width(bar_w_est);
+        }
 
         let center_x = info.anchor_rect.x + info.anchor_rect.width * 0.5;
-        let px = (center_x - bar_w * 0.5).clamp(12.0, (vp_w - bar_w - 12.0).max(12.0));
+        let px = center_x - bar_w_est * 0.5;
         let place_above = info.anchor_rect.y >= bar_h + 14.0
             || info.anchor_rect.y + info.anchor_rect.height + bar_h + 14.0 > vp_h;
         let py = if place_above {
@@ -338,7 +342,7 @@ impl FolioApp {
                 .min((vp_h - bar_h - 8.0).max(8.0))
         };
 
-        pin(opaque(card)).x(px).y(py).into()
+        UnclampedPin::clamped(opaque(card), px, py, 8.0).into()
     }
 }
 
@@ -348,15 +352,21 @@ fn format_pill_button<'a>(
     on_press: Message,
     p: crate::theme::ThemePalette,
 ) -> Element<'a, Message> {
-    button(container(label).center_x(Length::Shrink).padding([0, 4]))
-        .padding([4, 6])
-        .style(move |_, status| {
-            if active {
-                kit::tab_toggle_style(true, status, p)
-            } else {
-                kit::menu_row_style(status, p)
-            }
-        })
-        .on_press(on_press)
-        .into()
+    button(
+        container(label)
+            .width(Length::Fixed(26.0))
+            .height(Length::Fixed(24.0))
+            .center_x(Length::Fixed(26.0))
+            .center_y(Length::Fixed(24.0)),
+    )
+    .padding(0)
+    .style(move |_, status| {
+        if active {
+            kit::tab_toggle_style(true, status, p)
+        } else {
+            kit::menu_row_style(status, p)
+        }
+    })
+    .on_press(on_press)
+    .into()
 }

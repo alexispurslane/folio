@@ -11,8 +11,11 @@ use crate::fixtures::{
 use folio_cite::{BibliographyPlacement, CitationStyle};
 use folio_core::{DocPos, KeymapMode};
 use folio_typo::AlignmentMode;
-use folio_ui::app::{FileMenuSubmenu, FolioApp, LeftDrawer, Message, RightDrawer, SettingsTab};
-use folio_ui::{DocumentSignal, PaneId, PaneRect, PaperTheme, VisibleLinkRect};
+use folio_ui::app::{
+    FileMenuSubmenu, FolioApp, LeftDrawer, Message, RightDrawer, SELECTION_LINK_BUTTON_ID,
+    SELECTION_LINK_INPUT_ID, SELECTION_TOOLBAR_ID, SettingsTab,
+};
+use folio_ui::{DocumentSignal, PaneId, PaneRect, PaperTheme, VisibleBlockRect, VisibleLinkRect};
 use iced::{Event, Point, Rectangle, Settings as IcedSettings, Size, keyboard, mouse};
 use iced_test::Simulator;
 use proptest::prelude::*;
@@ -53,6 +56,7 @@ enum ViewInteraction {
         focus_source: PaletteFocusSource,
     },
     HoverAndActivateUnfocusedLink(usize),
+    EditSelectionLinkWithShiftAndColon,
     EditActiveDocAndVerifyView(usize),
     PressEscapeKey,
 }
@@ -119,6 +123,7 @@ fn arb_view_interaction() -> impl Strategy<Value = ViewInteraction> {
             }),
         1 => (0usize..4).prop_map(ViewInteraction::EditActiveDocAndVerifyView),
         2 => (0usize..3).prop_map(ViewInteraction::HoverAndActivateUnfocusedLink),
+        2 => Just(ViewInteraction::EditSelectionLinkWithShiftAndColon),
         1 => Just(ViewInteraction::PressEscapeKey),
     ]
 }
@@ -1181,10 +1186,15 @@ fn run_link_view_interaction(
                 opened_external.lock().expect("opener lock").len(),
                 before_ext
             );
+            assert_eq!(
+                app.inspect_ui_state().active_doc_title.as_deref(),
+                Some("gamma.md"),
+                "step {step}: clicking a local file: link must open or focus gamma.md"
+            );
             let mut sim = build_sim(app);
             assert!(
-                sim.find("gamma.md").is_ok(),
-                "step {step}: clicking a local file: link must open or focus gamma.md tab"
+                sim.find("gamma.md").is_ok() || sim.find("gamma.md ·").is_ok(),
+                "step {step}: titlebar must display gamma.md tab"
             );
         }
         _ => {
@@ -1218,6 +1228,116 @@ fn run_link_view_interaction(
             assert_eq!(opened.last().map(String::as_str), Some(url));
         }
     }
+}
+
+fn collect_tree_stateful_ptrs(
+    tree: &iced::advanced::widget::Tree,
+    path: &mut Vec<usize>,
+    out: &mut Vec<(Vec<usize>, usize)>,
+) {
+    if let iced::advanced::widget::tree::State::Some(ref b) = tree.state {
+        let ptr = std::ptr::from_ref(b.as_ref()).cast::<()>() as usize;
+        out.push((path.clone(), ptr));
+    }
+    for (idx, child) in tree.children.iter().enumerate() {
+        path.push(idx);
+        collect_tree_stateful_ptrs(child, path, out);
+        path.pop();
+    }
+}
+
+fn run_selection_link_shift_interaction(app: &mut FolioApp, step: usize) {
+    dismiss_overlays_via_ui(app);
+    let pid = app.workspace.focused_pane;
+    // Ensure a prose block exists with selectable text, then select its first word.
+    app.insert_text_in_active_pane(" luminous");
+    let Some((b_idx, word_start)) = app
+        .inspect_ui_state()
+        .active_doc_blocks
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(i, (bt, txt))| {
+            matches!(bt, folio_core::BlockType::Text)
+                .then(|| txt.rfind("luminous").map(|pos| (i, pos)))
+                .flatten()
+        })
+    else {
+        return;
+    };
+    app.set_active_cursor_and_mark(
+        DocPos::new(b_idx, word_start + "luminous".len()),
+        Some(DocPos::new(b_idx, word_start)),
+    );
+    let _ = app.update(Message::Document(DocumentSignal::HoverChanged {
+        pane_id: pid.0,
+        hovered: Some(VisibleBlockRect {
+            block_idx: b_idx,
+            block_type: folio_core::BlockType::Text,
+            x: 120.0,
+            y: 80.0,
+            width: 560.0,
+            height: 28.0,
+            grip_y: 84.0,
+            content_indent_x: 0.0,
+            content_top_pad_y: 0.0,
+        }),
+    }));
+
+    click_id_through_view(app, SELECTION_LINK_BUTTON_ID).expect("click selection link icon button");
+    assert!(
+        !app.is_editor_focused(),
+        "step {step}: opening link input must blur editor"
+    );
+
+    // Verify Iced's persistent widget Tree keeps every toolbar/input State intact across Shift
+    // (as pressed when typing ':' in "https://").
+    let mut tree = {
+        let v = app.view();
+        iced::advanced::widget::Tree::new(&v)
+    };
+    let mut before_ptrs = Vec::new();
+    collect_tree_stateful_ptrs(&tree, &mut Vec::new(), &mut before_ptrs);
+    let _ = app.update(Message::ShiftHeldChanged(true));
+    {
+        let v = app.view();
+        tree.diff(&v);
+    }
+    let mut after_ptrs = Vec::new();
+    collect_tree_stateful_ptrs(&tree, &mut Vec::new(), &mut after_ptrs);
+    assert!(
+        before_ptrs.iter().all(|e| after_ptrs.contains(e)),
+        "step {step}: pressing Shift wiped stateful widget Tree slots while selection link input was open"
+    );
+    let _ = app.update(Message::ShiftHeldChanged(false));
+
+    {
+        let mut sim = build_sim(app);
+        let tb = sim
+            .find(iced_test::selector::id(SELECTION_TOOLBAR_ID))
+            .expect("selection toolbar")
+            .bounds();
+        let lb = sim
+            .find(iced_test::selector::id(SELECTION_LINK_BUTTON_ID))
+            .expect("link icon")
+            .bounds();
+        let inp = sim
+            .find(iced_test::selector::id(SELECTION_LINK_INPUT_ID))
+            .expect("url input")
+            .bounds();
+        assert!(inp.x >= lb.x + lb.width && (inp.center_y() - lb.center_y()).abs() <= 4.0);
+        assert!(tb.height <= 42.0);
+    }
+
+    replace_text_in_input_via_ui(app, SELECTION_LINK_INPUT_ID, "https://folio.dev:8443/docs");
+    click_text_through_view(app, "Apply").expect("click Apply link button");
+    assert!(
+        app.inspect_ui_state()
+            .active_doc_blocks
+            .get(b_idx)
+            .is_some_and(|(_, txt)| txt.contains("[luminous](https://folio.dev:8443/docs)")),
+        "step {step}: applying URL with colon must wrap selection into Markdown link"
+    );
 }
 
 proptest! {
@@ -1272,6 +1392,9 @@ proptest! {
                 }
                 ViewInteraction::HoverAndActivateUnfocusedLink(choice) => {
                     run_link_view_interaction(&mut app, &paths, &opened_external, step, *choice);
+                }
+                ViewInteraction::EditSelectionLinkWithShiftAndColon => {
+                    run_selection_link_shift_interaction(&mut app, step);
                 }
                 _ => run_sidebar_and_editor_interaction(&mut app, step, interaction),
             }

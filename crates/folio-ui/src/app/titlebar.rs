@@ -66,35 +66,53 @@ impl FolioApp {
             })
             .into();
 
-        let mut layers = stack![base];
+        let empty_slot = || -> Element<'_, Message> {
+            space::horizontal()
+                .width(Length::Shrink)
+                .height(Length::Shrink)
+                .into()
+        };
 
-        if !self.chrome.window_maximized {
-            layers = layers.push(self.view_window_resize_handles());
-        }
-
-        if let Some(ref cm) = self.context_menu {
-            layers = layers.push(self.view_context_menu_overlay(cm));
-        }
-
-        if self.chrome.file_menu_open() {
-            layers = layers.push(self.view_file_menu());
-        }
-
-        if self.chrome.settings_open() {
-            layers = layers.push(self.view_settings_popover());
-        }
-
-        if let Some(ref ed) = self.editing_citation {
-            layers = layers.push(self.view_citation_editor_modal(ed));
-        }
-
-        if let Some(ref picker) = self.kill_ring_picker {
-            layers = layers.push(self.view_kill_ring_picker(picker));
-        }
-
-        if let Some(ref palette) = self.command_palette {
-            layers = layers.push(self.view_command_palette(palette));
-        }
+        // Keep every window-level overlay in a fixed positional slot so toggling window state
+        // or sibling overlays never shifts Iced `Tree` indices and resets focused modal inputs.
+        let layers = stack![
+            base,
+            if !self.chrome.window_maximized {
+                self.view_window_resize_handles()
+            } else {
+                empty_slot()
+            },
+            if let Some(ref cm) = self.context_menu {
+                self.view_context_menu_overlay(cm)
+            } else {
+                empty_slot()
+            },
+            if self.chrome.file_menu_open() {
+                self.view_file_menu()
+            } else {
+                empty_slot()
+            },
+            if self.chrome.settings_open() {
+                self.view_settings_popover()
+            } else {
+                empty_slot()
+            },
+            if let Some(ref ed) = self.editing_citation {
+                self.view_citation_editor_modal(ed)
+            } else {
+                empty_slot()
+            },
+            if let Some(ref picker) = self.kill_ring_picker {
+                self.view_kill_ring_picker(picker)
+            } else {
+                empty_slot()
+            },
+            if let Some(ref palette) = self.command_palette {
+                self.view_command_palette(palette)
+            } else {
+                empty_slot()
+            },
+        ];
 
         GlobalShortcutLayer::new(self.shortcut_context(), layers)
             .with_selection_link_open(self.selection_toolbar.link_editor_open)
