@@ -133,6 +133,7 @@ impl FolioApp {
             | Message::SetKeymap(_)
             | Message::SetSpellcheck(_)
             | Message::StepGhostMinChars(_)
+            | Message::SetAuthorField(_, _)
             | Message::StepFontSize(_)
             | Message::StepLineHeight(_)
             | Message::StepMeasure(_) => self.update_preferences(message),
@@ -757,6 +758,11 @@ impl FolioApp {
             Message::SetShowStatusBar(enabled) => self.set_show_status_bar(enabled),
             Message::SetKeymap(mode) => self.apply_keymap_mode(mode),
             Message::SetSpellcheck(enabled) => self.apply_spellcheck_enabled(enabled),
+            Message::SetAuthorField(field, value) => {
+                self.author_profile.set_field(field, value);
+                self.persist_settings();
+                Task::none()
+            }
             Message::StepGhostMinChars(delta) => {
                 let next = (i16::from(self.ghost_min_chars) + i16::from(delta)).clamp(
                     folio_spell::MIN_GHOST_MIN_CHARS as i16,

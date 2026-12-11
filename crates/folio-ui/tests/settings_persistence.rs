@@ -6,8 +6,8 @@ use folio_ui::app::{
     FolioBootConfig, HeadingAlignmentChoice, LeftDrawer, Message, RightDrawer,
 };
 use folio_ui::settings::{
-    AppSettings, DocumentCitationSettings, MAX_RECENT_FILES, OpenTypeSettings, PanelSettings,
-    SETTINGS_SCHEMA_VERSION, default_settings_path,
+    AppSettings, AuthorField, AuthorProfile, DocumentCitationSettings, MAX_RECENT_FILES,
+    OpenTypeSettings, PanelSettings, SETTINGS_SCHEMA_VERSION, default_settings_path,
 };
 use folio_ui::{FocusDimmingMode, FolioApp, PaperTheme};
 use std::collections::BTreeMap;
@@ -75,6 +75,13 @@ fn settings_round_trip_every_field_through_json_file_atomically() {
         left_drawer_tab: LeftDrawer::Spelling,
         right_drawer_tab: RightDrawer::AllBookmarks,
         recent_files: vec![PathBuf::from("/tmp/a.md"), PathBuf::from("/tmp/b.folio")],
+        author: AuthorProfile {
+            name: "Alexis Purslane".into(),
+            email: "alexis@example.org".into(),
+            affiliation: "Independent Researcher".into(),
+            orcid: "0000-0002-1825-0097".into(),
+            website: "https://example.org".into(),
+        },
         document_citations: BTreeMap::from([(
             PathBuf::from("/tmp/a.md"),
             DocumentCitationSettings {
@@ -447,4 +454,106 @@ fn settings_heading_alignment_dropdown_toggles_between_left_and_centered_and_per
         load_sync_creds: false,
     });
     assert_eq!(relaunched.typo.heading_alignment, HeadingAlignment::Centered);
+}
+
+#[test]
+fn settings_author_tab_edits_and_persists_author_profile_across_relaunch() {
+    use iced_test::Simulator;
+
+    let dir = tempdir().expect("tempdir");
+    let settings_path = dir.path().join("settings.json");
+    let doc_path = dir.path().join("note.md");
+    fs::write(&doc_path, "Opening paragraph.\n").expect("write note");
+    let fonts = FontLibrary::load_default();
+
+    let (mut app, _) = FolioApp::boot_with_config(FolioBootConfig {
+        fonts: fonts.clone(),
+        spell_dict: Arc::new(SpellDictionary::empty()),
+        personal_dict: PersonalDictionary::default(),
+        cli_paths: vec![doc_path.clone()],
+        settings_path: Some(settings_path.clone()),
+        citations_db_path: None,
+        enable_firefox_watcher: false,
+        load_sync_creds: false,
+    });
+    assert!(app.author_profile.is_empty());
+
+    let _ = app.update(Message::ToggleSettings);
+
+    // Click the Author sidebar nav item through the real Settings UI.
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            iced::Size::new(1380.0, 900.0),
+            app.view(),
+        );
+        sim.click(iced_test::selector::id("settings-nav-author"))
+            .expect("Settings Author nav button must exist");
+        for m in sim.into_messages() {
+            let _ = app.update(m);
+        }
+    }
+
+    // All 5 author inputs must render inside the Author settings tab.
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            iced::Size::new(1380.0, 900.0),
+            app.view(),
+        );
+        for id in [
+            "settings-author-name",
+            "settings-author-email",
+            "settings-author-affiliation",
+            "settings-author-orcid",
+            "settings-author-website",
+        ] {
+            assert!(
+                sim.find(iced_test::selector::id(id)).is_ok(),
+                "expected author field {id} on Author settings tab"
+            );
+        }
+    }
+
+    let _ = app.update(Message::SetAuthorField(
+        AuthorField::Name,
+        "  Alexis Purslane  ".into(),
+    ));
+    let _ = app.update(Message::SetAuthorField(
+        AuthorField::Email,
+        "alexis@example.org".into(),
+    ));
+    let _ = app.update(Message::SetAuthorField(
+        AuthorField::Affiliation,
+        "Folio Press".into(),
+    ));
+    let _ = app.update(Message::SetAuthorField(
+        AuthorField::Orcid,
+        "0000-0002-1825-0097".into(),
+    ));
+    let _ = app.update(Message::SetAuthorField(
+        AuthorField::Website,
+        "https://folio.example".into(),
+    ));
+
+    let (relaunched, _) = FolioApp::boot_with_config(FolioBootConfig {
+        fonts,
+        spell_dict: Arc::new(SpellDictionary::empty()),
+        personal_dict: PersonalDictionary::default(),
+        cli_paths: vec![doc_path],
+        settings_path: Some(settings_path),
+        citations_db_path: None,
+        enable_firefox_watcher: false,
+        load_sync_creds: false,
+    });
+    assert_eq!(
+        relaunched.author_profile,
+        AuthorProfile {
+            name: "Alexis Purslane".into(),
+            email: "alexis@example.org".into(),
+            affiliation: "Folio Press".into(),
+            orcid: "0000-0002-1825-0097".into(),
+            website: "https://folio.example".into(),
+        }
+    );
 }

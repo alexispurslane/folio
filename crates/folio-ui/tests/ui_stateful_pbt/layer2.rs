@@ -75,6 +75,7 @@ fn arb_view_interaction() -> impl Strategy<Value = ViewInteraction> {
         1 => prop_oneof![
             Just(SettingsTab::Typography),
             Just(SettingsTab::Writing),
+            Just(SettingsTab::Author),
             Just(SettingsTab::Citations),
             Just(SettingsTab::FirefoxSync),
         ]
@@ -303,6 +304,7 @@ fn open_settings_tab_via_ui(app: &mut FolioApp, tab: SettingsTab) {
     let nav_id = match tab {
         SettingsTab::Typography => "settings-nav-typography",
         SettingsTab::Writing => "settings-nav-writing",
+        SettingsTab::Author => "settings-nav-author",
         SettingsTab::Citations => "settings-nav-citations",
         SettingsTab::FirefoxSync => "settings-nav-firefox-sync",
     };
@@ -606,6 +608,17 @@ fn run_settings_nav_interaction(app: &mut FolioApp, tab: SettingsTab) {
             );
             assert!(
                 sim.find(iced_test::selector::id("settings-keymap-emacs"))
+                    .is_ok()
+            );
+        }
+        SettingsTab::Author => {
+            assert!(sim.find("Author profile").is_ok());
+            assert!(
+                sim.find(iced_test::selector::id("settings-author-name"))
+                    .is_ok()
+            );
+            assert!(
+                sim.find(iced_test::selector::id("settings-author-orcid"))
                     .is_ok()
             );
         }

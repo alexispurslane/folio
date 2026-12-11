@@ -77,6 +77,7 @@ pub enum TypoMutation {
     ShowStatusBar(bool),
     Keymap(KeymapMode),
     Spellcheck(bool),
+    AuthorProfileSlot(u8),
 }
 
 pub const PALETTE_QUERIES: &[&str] = &[
@@ -125,6 +126,7 @@ pub const PALETTE_GENERAL_COMMANDS: &[PaletteCommandId] = &[
     PaletteCommandId::OpenSettings,
     PaletteCommandId::SettingsTypography,
     PaletteCommandId::SettingsWriting,
+    PaletteCommandId::SettingsAuthor,
     PaletteCommandId::SettingsCitations,
     PaletteCommandId::SettingsFirefoxSync,
     PaletteCommandId::ThemePaperLight,
@@ -560,6 +562,7 @@ fn arb_typo_mutation() -> impl Strategy<Value = TypoMutation> {
         any::<bool>().prop_map(TypoMutation::ShowStatusBar),
         prop_oneof![Just(KeymapMode::Cua), Just(KeymapMode::Emacs)].prop_map(TypoMutation::Keymap),
         any::<bool>().prop_map(TypoMutation::Spellcheck),
+        (0u8..3).prop_map(TypoMutation::AuthorProfileSlot),
     ]
 }
 
@@ -893,6 +896,7 @@ fn arb_chrome_action() -> impl Strategy<Value = UiAction> {
         2 => prop_oneof![
             Just(SettingsTab::Typography),
             Just(SettingsTab::Writing),
+            Just(SettingsTab::Author),
             Just(SettingsTab::Citations),
             Just(SettingsTab::FirefoxSync),
         ]

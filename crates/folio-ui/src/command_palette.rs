@@ -151,6 +151,7 @@ pub enum PaletteCommandId {
     OpenSettings,
     SettingsTypography,
     SettingsWriting,
+    SettingsAuthor,
     SettingsCitations,
     SettingsFirefoxSync,
     ThemePaperLight,
@@ -916,6 +917,16 @@ pub const PALETTE_COMMANDS: &[PaletteCommandSpec] = &[
         default_rank: 82,
     },
     PaletteCommandSpec {
+        id: PaletteCommandId::SettingsAuthor,
+        key: "settings.author",
+        label: "Author Settings",
+        keywords: "author profile name email affiliation orcid website comment anonymous",
+        ui_path: Some("Settings > Author"),
+        cua_shortcut: None,
+        emacs_shortcut: None,
+        default_rank: 82,
+    },
+    PaletteCommandSpec {
         id: PaletteCommandId::SettingsCitations,
         key: "settings.citations",
         label: "Citations Settings",
@@ -1423,6 +1434,7 @@ fn workspace_or_settings_message(id: PaletteCommandId, ctx: &PaletteContext) -> 
         PaletteCommandId::OpenSettings => Message::ToggleSettings,
         PaletteCommandId::SettingsTypography => Message::OpenSettingsTab(SettingsTab::Typography),
         PaletteCommandId::SettingsWriting => Message::OpenSettingsTab(SettingsTab::Writing),
+        PaletteCommandId::SettingsAuthor => Message::OpenSettingsTab(SettingsTab::Author),
         PaletteCommandId::SettingsCitations => Message::OpenSettingsTab(SettingsTab::Citations),
         PaletteCommandId::SettingsFirefoxSync => Message::OpenSettingsTab(SettingsTab::FirefoxSync),
         PaletteCommandId::ThemePaperLight => {

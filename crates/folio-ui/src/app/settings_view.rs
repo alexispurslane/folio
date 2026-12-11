@@ -5,6 +5,7 @@ use super::{FolioApp, Message, SettingsTab};
 use crate::icons;
 use crate::kit;
 use crate::render_list::FocusDimmingMode;
+use crate::settings::AuthorField;
 use crate::theme::PaperTheme;
 use folio_cite::{BibliographyPlacement, CitationStyle};
 use folio_core::KeymapMode;
@@ -85,6 +86,7 @@ impl FolioApp {
         let page_title = match self.chrome.settings_tab {
             SettingsTab::Typography => "Typography",
             SettingsTab::Writing => "Writing",
+            SettingsTab::Author => "Author",
             SettingsTab::Citations => "Citations",
             SettingsTab::FirefoxSync => "Firefox Sync",
         };
@@ -119,6 +121,7 @@ impl FolioApp {
         let page_body = match self.chrome.settings_tab {
             SettingsTab::Typography => self.view_settings_typography(),
             SettingsTab::Writing => self.view_settings_writing(),
+            SettingsTab::Author => self.view_settings_author(),
             SettingsTab::Citations => self.view_settings_citations(),
             SettingsTab::FirefoxSync => self.view_settings_sync(),
         };
@@ -209,6 +212,12 @@ impl FolioApp {
                 "settings-nav-writing",
                 icons::PEN_LINE_SVG,
                 "Writing",
+            ),
+            nav_item(
+                SettingsTab::Author,
+                "settings-nav-author",
+                icons::USER_SVG,
+                "Author",
             ),
             nav_item(
                 SettingsTab::Citations,
@@ -662,6 +671,70 @@ impl FolioApp {
             ],
             p,
         )
+    }
+
+    fn view_settings_author<'a>(&'a self) -> Element<'a, Message> {
+        let p = self.theme.palette();
+        let profile = &self.author_profile;
+        let field_row = |label: &'static str,
+                         id_str: &'static str,
+                         ph: &'static str,
+                         val: &'a str,
+                         f: AuthorField| {
+            let input = kit::text_field(ph, val, move |s| Message::SetAuthorField(f, s), p)
+                .id(Id::new(id_str))
+                .width(Length::Fixed(310.0));
+            kit::labeled_row(label, input, p)
+        };
+
+        let body = column![
+            text("Your name pre-fills new margin comments (blank comments display as Anonymous). These fields also seed new Document Metadata blocks.")
+                .size(11.5)
+                .color(kit::rgba(p.muted_ink)),
+            kit::grouped_card(
+                vec![
+                    field_row(
+                        "Name",
+                        "settings-author-name",
+                        "Your full name",
+                        &profile.name,
+                        AuthorField::Name,
+                    ),
+                    field_row(
+                        "Email",
+                        "settings-author-email",
+                        "name@example.org",
+                        &profile.email,
+                        AuthorField::Email,
+                    ),
+                    field_row(
+                        "Affiliation",
+                        "settings-author-affiliation",
+                        "University, lab, or publication",
+                        &profile.affiliation,
+                        AuthorField::Affiliation,
+                    ),
+                    field_row(
+                        "ORCID",
+                        "settings-author-orcid",
+                        "0000-0000-0000-0000",
+                        &profile.orcid,
+                        AuthorField::Orcid,
+                    ),
+                    field_row(
+                        "Website",
+                        "settings-author-website",
+                        "https://example.org",
+                        &profile.website,
+                        AuthorField::Website,
+                    ),
+                ],
+                p,
+            ),
+        ]
+        .spacing(10);
+
+        kit::topic_section("Author profile", body, p)
     }
 
     fn view_settings_citations(&self) -> Element<'_, Message> {

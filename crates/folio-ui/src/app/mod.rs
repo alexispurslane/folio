@@ -55,8 +55,8 @@ use crate::render_list::{
 };
 use crate::search_worker::{SearchWorker, SharedSearchCache};
 use crate::settings::{
-    AppSettings, DocumentCitationSettings, MAX_RECENT_FILES, OpenTypeSettings, PanelSettings,
-    SETTINGS_SCHEMA_VERSION, default_settings_path,
+    AppSettings, AuthorField, AuthorProfile, DocumentCitationSettings, MAX_RECENT_FILES,
+    OpenTypeSettings, PanelSettings, SETTINGS_SCHEMA_VERSION, default_settings_path,
 };
 use crate::theme::PaperTheme;
 use crate::wgpu_doc::SharedGlyphAtlas;
@@ -221,6 +221,7 @@ pub enum SettingsTab {
     #[default]
     Typography,
     Writing,
+    Author,
     Citations,
     FirefoxSync,
 }
@@ -552,6 +553,7 @@ pub enum Message {
     SetKeymap(KeymapMode),
     SetSpellcheck(bool),
     StepGhostMinChars(i8),
+    SetAuthorField(AuthorField, String),
     ToggleChrome,
     StepFontSize(f32),
     StepLineHeight(f32),
@@ -769,6 +771,7 @@ pub struct FolioApp {
     pub(super) document_citations: BTreeMap<PathBuf, DocumentCitationSettings>,
     pub(super) palette_usage: BTreeMap<String, PaletteUsageEntry>,
     pub(super) block_type_usage: BTreeMap<String, PaletteUsageEntry>,
+    pub author_profile: AuthorProfile,
     pub(super) palette_clock_override: Option<u64>,
     pub(super) font_preview_cache: Option<(FontPreviewKey, image::Handle, u32)>,
     pub(super) input: InputState,
@@ -1151,6 +1154,7 @@ impl FolioApp {
             document_citations: settings.document_citations,
             palette_usage: settings.command_palette_usage,
             block_type_usage: settings.block_type_usage,
+            author_profile: settings.author,
             palette_clock_override: None,
             font_preview_cache: None,
             input: InputState {
@@ -1325,6 +1329,7 @@ impl FolioApp {
             left_drawer_tab: self.chrome.left_drawer_tab,
             right_drawer_tab: self.chrome.right_drawer_tab,
             recent_files: self.recent_files.clone(),
+            author: self.author_profile.clone(),
             document_citations: self.document_citations.clone(),
             command_palette_usage: self.palette_usage.clone(),
             block_type_usage: self.block_type_usage.clone(),

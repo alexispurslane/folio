@@ -419,6 +419,10 @@ fn apply_settings_or_view_to_model(
             assert!(app.inspect_ui_state().overlays.settings_open);
             assert_eq!(app.active_settings_tab(), SettingsTab::Writing);
         }
+        PaletteCommandId::SettingsAuthor => {
+            assert!(app.inspect_ui_state().overlays.settings_open);
+            assert_eq!(app.active_settings_tab(), SettingsTab::Author);
+        }
         PaletteCommandId::SettingsCitations => {
             assert!(app.inspect_ui_state().overlays.settings_open);
             assert_eq!(app.active_settings_tab(), SettingsTab::Citations);

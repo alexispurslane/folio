@@ -1214,3 +1214,95 @@ fn expanded_chain_card_stays_strictly_inside_198px_gutter_without_overlapping_pr
         cancel_bounds.width
     );
 }
+
+#[test]
+fn margin_comment_composer_inherits_settings_author_and_renders_anonymous_when_blank() {
+    use folio_ui::settings::AuthorField;
+
+    let (_dir, mut app) = boot_with_markdown("Paragraph awaiting editorial comments.\n");
+    let pane = app.inspect_ui_state().focused_pane;
+    app.set_visible_blocks_for_tests(
+        vec![visible_rect(0, 200.0, 64.0, 640.0, 48.0)],
+        1280.0,
+        800.0,
+    );
+
+    // 1. With blank Author settings, a new comment stores author: None (clean Markdown)
+    //    and displays "Anonymous" in the expanded turn header.
+    let _ = app.update(Message::BlockFlag(BlockFlagAction::OpenCommentEditor {
+        pane_id: pane,
+        block_idx: 0,
+        comment_idx: None,
+        default_flags: BlockFlags::CRITIQUE,
+    }));
+    let _ = app.update(Message::BlockFlag(BlockFlagAction::CommentDraftChanged(
+        "Unattributed critique note.".into(),
+    )));
+    let _ = app.update(Message::BlockFlag(BlockFlagAction::SaveComment));
+    assert_eq!(
+        app.inspect_ui_state().active_doc_block_annotations[0].comments()[0].author,
+        None
+    );
+
+    // Re-open the Critique chain and verify the blank-author turn displays "Anonymous".
+    let _ = app.update(Message::BlockFlag(BlockFlagAction::OpenCommentEditor {
+        pane_id: pane,
+        block_idx: 0,
+        comment_idx: None,
+        default_flags: BlockFlags::CRITIQUE,
+    }));
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(
+            sim.find("Anonymous").is_ok(),
+            "expanded chain must render Anonymous for comments with author: None"
+        );
+    }
+    let _ = app.update(Message::BlockFlag(BlockFlagAction::CloseCommentEditor));
+
+    // 2. Configure Author name in Settings; new comments automatically pre-fill and save it.
+    let _ = app.update(Message::SetAuthorField(
+        AuthorField::Name,
+        "Alexis Purslane".into(),
+    ));
+    let _ = app.update(Message::BlockFlag(BlockFlagAction::OpenCommentEditor {
+        pane_id: pane,
+        block_idx: 0,
+        comment_idx: None,
+        default_flags: BlockFlags::CRITIQUE,
+    }));
+    let _ = app.update(Message::BlockFlag(BlockFlagAction::CommentDraftChanged(
+        "Attributed reply from Settings author.".into(),
+    )));
+    let _ = app.update(Message::BlockFlag(BlockFlagAction::SaveComment));
+    let comments = &app.inspect_ui_state().active_doc_block_annotations[0];
+    assert_eq!(comments.comments().len(), 2);
+    assert_eq!(
+        comments.comments()[1].author.as_deref(),
+        Some("Alexis Purslane"),
+        "new margin comment must inherit AuthorProfile::name when user does not override it"
+    );
+
+    // 3. Clearing the author field explicitly on one comment still saves author: None.
+    let _ = app.update(Message::BlockFlag(BlockFlagAction::OpenCommentEditor {
+        pane_id: pane,
+        block_idx: 0,
+        comment_idx: None,
+        default_flags: BlockFlags::TODO,
+    }));
+    let _ = app.update(Message::BlockFlag(BlockFlagAction::CommentAuthorChanged(
+        String::new(),
+    )));
+    let _ = app.update(Message::BlockFlag(BlockFlagAction::CommentDraftChanged(
+        "Explicitly anonymous todo.".into(),
+    )));
+    let _ = app.update(Message::BlockFlag(BlockFlagAction::SaveComment));
+    assert_eq!(
+        app.inspect_ui_state().active_doc_block_annotations[0].comments()[2].author,
+        None
+    );
+}

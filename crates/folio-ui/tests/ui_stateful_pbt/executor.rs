@@ -17,7 +17,7 @@ use folio_ui::app::{
     HeadingAlignmentChoice, LeftDrawer, Message, PlacementChoice, RasterChoice, SearchPanelMode,
     ShortcutDispatch, StyleChoice, ThemeChoice, map_global_shortcut,
 };
-use folio_ui::settings::{AppSettings, DocumentCitationSettings};
+use folio_ui::settings::{AppSettings, AuthorField, DocumentCitationSettings};
 use folio_ui::{DocumentSignal, PaneId};
 use iced::{Event, keyboard};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -796,10 +796,13 @@ fn execute_block_flag_action(
                 1 => BlockFlags::CRITIQUE,
                 _ => BlockFlags::TODO.with(BlockFlags::CRITIQUE),
             };
-            let author: Option<&str> = match author_idx % 3 {
+            // 0 = leave pre-filled Settings author untouched, 1 = explicit override,
+            // 2 = explicit override, 3 = explicitly clear to anonymous.
+            let author_action: Option<&str> = match author_idx % 4 {
                 0 => None,
                 1 => Some("Editor"),
-                _ => Some("Alexis Purslane"),
+                2 => Some("Alexis Purslane"),
+                _ => Some(""),
             };
             let long_rope_note: String = "Tighten the argument across this section. ".repeat(60);
             let note: &str = match text_idx % 4 {
@@ -814,7 +817,7 @@ fn execute_block_flag_action(
                 comment_idx: None,
                 default_flags: flag,
             }));
-            if let Some(a) = author {
+            if let Some(a) = author_action {
                 let _ = app.update(Message::BlockFlag(BlockFlagAction::CommentAuthorChanged(
                     a.to_owned(),
                 )));
@@ -823,9 +826,23 @@ fn execute_block_flag_action(
                 note.to_owned(),
             )));
             let _ = app.update(Message::BlockFlag(BlockFlagAction::SaveComment));
-            let _ = model
-                .active_doc_mut()
-                .push_block_comment(b_idx, flag, author, note);
+            let expected_author: Option<String> = match author_action {
+                None => model
+                    .settings
+                    .author
+                    .default_comment_author_opt()
+                    .map(str::to_owned),
+                Some(raw) => {
+                    let t = raw.trim();
+                    (!t.is_empty()).then(|| t.to_owned())
+                }
+            };
+            let _ = model.active_doc_mut().push_block_comment(
+                b_idx,
+                flag,
+                expected_author.as_deref(),
+                note,
+            );
         }
         UiAction::EditBlockCommentTurn {
             block_slot,
@@ -1378,6 +1395,29 @@ fn execute_typo_mutation(app: &mut FolioApp, model: &mut ReferenceUiModel, m: Ty
         TypoMutation::Spellcheck(v) => {
             let _ = app.update(Message::SetSpellcheck(v));
             model.settings.spellcheck_enabled = v;
+        }
+        TypoMutation::AuthorProfileSlot(slot) => {
+            let (name, email, affiliation, orcid, website) = match slot % 3 {
+                0 => ("", "", "", "", ""),
+                1 => (
+                    "Alexis Purslane",
+                    "alexis@example.org",
+                    "Folio Lab",
+                    "0000-0002-1825-0097",
+                    "https://folio.example",
+                ),
+                _ => ("Dr. Ada", "ada@example.edu", "Analytical Press", "", ""),
+            };
+            for (field, val) in [
+                (AuthorField::Name, name),
+                (AuthorField::Email, email),
+                (AuthorField::Affiliation, affiliation),
+                (AuthorField::Orcid, orcid),
+                (AuthorField::Website, website),
+            ] {
+                let _ = app.update(Message::SetAuthorField(field, val.to_owned()));
+                model.settings.author.set_field(field, val.to_owned());
+            }
         }
     }
 }

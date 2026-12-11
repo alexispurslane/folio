@@ -59,6 +59,68 @@ fn default_right_drawer() -> RightDrawer {
     RightDrawer::DocumentCitations
 }
 
+/// Cross-document author metadata persisted in `settings.json`, used as the default
+/// author on new margin comments and to seed new Document Metadata blocks.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AuthorProfile {
+    pub name: String,
+    pub email: String,
+    pub affiliation: String,
+    pub orcid: String,
+    pub website: String,
+}
+
+impl AuthorProfile {
+    pub fn is_empty(&self) -> bool {
+        self.name.is_empty()
+            && self.email.is_empty()
+            && self.affiliation.is_empty()
+            && self.orcid.is_empty()
+            && self.website.is_empty()
+    }
+
+    pub fn sanitized(mut self) -> Self {
+        self.name = self.name.trim().to_owned();
+        self.email = self.email.trim().to_owned();
+        self.affiliation = self.affiliation.trim().to_owned();
+        self.orcid = self.orcid.trim().to_owned();
+        self.website = self.website.trim().to_owned();
+        self
+    }
+
+    /// Trimmed author name for pre-filling new margin comments (empty when unset).
+    pub fn default_comment_author(&self) -> String {
+        self.name.trim().to_owned()
+    }
+
+    /// Trimmed author name as `Option<&str>` (`None` when blank).
+    pub fn default_comment_author_opt(&self) -> Option<&str> {
+        let trimmed = self.name.trim();
+        (!trimmed.is_empty()).then_some(trimmed)
+    }
+
+    pub fn set_field(&mut self, field: AuthorField, value: String) {
+        match field {
+            AuthorField::Name => self.name = value,
+            AuthorField::Email => self.email = value,
+            AuthorField::Affiliation => self.affiliation = value,
+            AuthorField::Orcid => self.orcid = value,
+            AuthorField::Website => self.website = value,
+        }
+    }
+}
+
+/// Identifies one editable field inside [`AuthorProfile`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthorField {
+    Name,
+    Email,
+    Affiliation,
+    Orcid,
+    Website,
+}
+
 /// Per-document citation style and bibliography placement override keyed by file path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DocumentCitationSettings {
@@ -146,6 +208,9 @@ pub struct AppSettings {
     pub right_drawer_tab: RightDrawer,
     /// Newest-first list of recently opened or saved document paths (capped at `MAX_RECENT_FILES`).
     pub recent_files: Vec<PathBuf>,
+    /// Cross-document author metadata for margin comments and new Document Metadata blocks.
+    #[serde(default, skip_serializing_if = "AuthorProfile::is_empty")]
+    pub author: AuthorProfile,
     /// Per-document citation overrides saved for specific file paths.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub document_citations: BTreeMap<PathBuf, DocumentCitationSettings>,
@@ -199,6 +264,7 @@ impl Default for AppSettings {
             left_drawer_tab: LeftDrawer::Outline,
             right_drawer_tab: RightDrawer::DocumentCitations,
             recent_files: Vec::new(),
+            author: AuthorProfile::default(),
             document_citations: BTreeMap::new(),
             command_palette_usage: BTreeMap::new(),
             block_type_usage: BTreeMap::new(),
@@ -243,6 +309,7 @@ impl AppSettings {
             }
         }
         self.recent_files = cleaned;
+        self.author = self.author.sanitized();
         self.document_citations
             .retain(|path, _| !path.as_os_str().is_empty());
         self

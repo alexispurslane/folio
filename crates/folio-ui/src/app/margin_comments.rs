@@ -576,18 +576,18 @@ fn render_chain_turn_row<'a>(
     is_editing: bool,
     p: ThemePalette,
 ) -> Element<'a, Message> {
-    let mut header = row![].spacing(6).align_y(Alignment::Center);
-    if let Some(ref author) = comment.author {
-        header = header.push(
-            text(author.clone())
-                .size(10.5)
-                .font(Font {
-                    weight: iced::font::Weight::Semibold,
-                    ..Font::DEFAULT
-                })
-                .color(kit::rgba(p.muted_ink)),
-        );
-    }
+    let author_label = comment.author.as_deref().unwrap_or("Anonymous");
+    let mut header = row![
+        text(author_label.to_owned())
+            .size(10.5)
+            .font(Font {
+                weight: iced::font::Weight::Semibold,
+                ..Font::DEFAULT
+            })
+            .color(kit::rgba(p.muted_ink)),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center);
     header = header.push(space::horizontal());
     if is_editing {
         header = header.push(
@@ -634,7 +634,7 @@ fn render_chain_composer<'a>(
     p: ThemePalette,
 ) -> Element<'a, Message> {
     let author_input = kit::text_field(
-        "Author (optional)",
+        "Anonymous",
         &ed.author,
         |s| Message::BlockFlag(BlockFlagAction::CommentAuthorChanged(s)),
         p,
@@ -737,9 +737,10 @@ impl FolioApp {
             BlockFlagAction::EditChainTurn(cidx) => self.begin_editing_chain_turn(cidx),
             BlockFlagAction::DeleteChainTurn(cidx) => self.delete_chain_turn(cidx),
             BlockFlagAction::CancelTurnEdit => {
+                let default_author = self.author_profile.default_comment_author();
                 if let Some(ref mut ed) = self.comment_editor {
                     ed.editing_idx = None;
-                    ed.author.clear();
+                    ed.author = default_author;
                     ed.content = text_editor::Content::new();
                 }
                 self.focus_popup_input(MARGIN_COMMENT_INPUT_ID)
@@ -867,7 +868,12 @@ impl FolioApp {
                 text_editor::Content::with_text(&c.text.to_string()),
             )
         } else {
-            (None, default_flags, String::new(), text_editor::Content::new())
+            (
+                None,
+                default_flags,
+                self.author_profile.default_comment_author(),
+                text_editor::Content::new(),
+            )
         };
 
         self.comment_editor = Some(CommentEditorState {
@@ -933,11 +939,12 @@ impl FolioApp {
             self.comment_editor = None;
             return self.focus_editor();
         }
+        let default_author = self.author_profile.default_comment_author();
         if let Some(ref mut ed) = self.comment_editor {
             match ed.editing_idx {
                 Some(e) if e == cidx => {
                     ed.editing_idx = None;
-                    ed.author.clear();
+                    ed.author = default_author;
                     ed.content = text_editor::Content::new();
                 }
                 Some(e) if e > cidx => {
