@@ -1,0 +1,8 @@
+# Default cargo-mutants configuration for Folio.
+# Scales cleanly across machines when paired with `-j` / `--jobserver-tasks` derived from `nproc`.
+profile = "mutants"
+test_tool = "nextest"
+copy_target = false
+cap_lints = true
+timeout_multiplier = 4.0
+minimum_test_timeout = 15.0

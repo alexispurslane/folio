@@ -621,9 +621,14 @@
         pkgs:
         let
           inherit (mkCommon pkgs) linuxRuntimeLibs bundledFonts;
+          devStdenv =
+            if pkgs.stdenv.hostPlatform.isLinux then
+              pkgs.stdenvAdapters.useMoldLinker pkgs.stdenv
+            else
+              pkgs.stdenv;
         in
         {
-          default = pkgs.mkShell (
+          default = (pkgs.mkShell.override { stdenv = devStdenv; }) (
             {
               packages = [
                 pkgs.rustc

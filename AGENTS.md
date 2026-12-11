@@ -80,7 +80,7 @@ Run mutation testing at every verification layer except Tier 3 (qualitative visu
 - Use `cargo-mutants` as the default automated mutation engine for Tier 1 unit logic, Tier 2 Layer 1 state/layout/buffer logic, and Tier 2 Layer 2 UI/view helpers.
 - Supplement `cargo-mutants` with targeted semantic fault injections whenever syntactic mutants cannot represent a real failure mode (for example: skipping cache invalidation in Layer 1, dropping dirty dots or Outline headings in Layer 2, miswiring a modal close handler, or leaking stale active-tab state).
 - Every viable mutant must be killed by its layer's tests, or explicitly recorded as equivalent. If a viable mutant survives, strengthen the model, check, or unit test until it dies.
-- Keep mutation runs polite and OOM-safe on shared hardware: wrap the single `nice -n 15` `cargo mutants --in-place` process in `systemd-run --user --scope -p MemoryMax=6G -p MemorySwapMax=0` with `--timeout 15`, `CARGO_BUILD_JOBS=$(( $(nproc) / 2 ))`, and a narrow test target (`-- --test ui_stateful_pbt`). That isolates any infinite-allocation mutant to its own cgroup so it cannot exhaust host RAM. Do not pass `--copy-target=true` (it strips execute permissions from `aws-lc-rs`'s `build-script-build`), and never spawn unbounded parallel Cargo processes.
+- Keep mutation runs fast, core-scaled, and OOM-safe: `.cargo/mutants.toml` enables `profile = "mutants"` (`debug = 0`, optimized deps), `test_tool = "nextest"` (fail-fast), `copy_target = false` (so `aws-lc-rs` keeps execute bits on `build-script-build`), and `cap_lints = true`, while `flake.nix` uses `pkgs.stdenvAdapters.useMoldLinker` on Linux so `mold` is baked into the dev shell's `cc` without setting `RUSTFLAGS` (and stays active under `CARGO_ENCODED_RUSTFLAGS`). Pass `FOLIO_PBT_SHRINK_ITERS=0` during mutation runs so caught PBT mutants fail immediately instead of shrinking 300 iterations, derive `-j` (`max(1, nproc / 8)`) and `--jobserver-tasks` (`max(1, nproc / 2)`) from `$(nproc)` at runtime, and wrap the run in `systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0` with a narrow `-C --test -C ui_stateful_pbt` target. For small targeted checks (under ~25 mutants), `--in-place` skips per-worker dependency warm-up and runs in ~2.5 s per mutant.
 
 ### Mandatory reporting after test or model changes
 
@@ -125,11 +125,11 @@ Run a deep UI PBT stress pass in release mode:
 nix develop --command bash -c 'FOLIO_DICT_DIR=/tmp/folio-dict-test FOLIO_PBT_L1_CASES=512 FOLIO_PBT_L2_CASES=128 cargo test --release -p folio-ui --test ui_stateful_pbt -- --nocapture'
 ```
 
-Run bounded mutation testing on Layer 1 or Layer 2 targets (on a clean committed tree):
+Run bounded mutation testing on Layer 1 or Layer 2 targets (on a clean committed tree; uses `.cargo/mutants.toml` + `mold` + `nextest` + `FOLIO_PBT_SHRINK_ITERS=0`):
 
 ```bash
-systemd-run --user --scope -p MemoryMax=6G -p MemorySwapMax=0 -- \
-  nix develop --command bash -c 'FOLIO_DICT_DIR=/tmp/folio-dict-test CARGO_BUILD_JOBS=$(( $(nproc) / 2 )) nice -n 15 cargo mutants --in-place --timeout 15 -f crates/folio-ui/src/workspace.rs -- --test ui_stateful_pbt'
+systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- \
+  nix develop --command bash -c 'JOBS=$(( $(nproc) / 8 )); [ "$JOBS" -lt 1 ] && JOBS=1; TASKS=$(( $(nproc) / 2 )); [ "$TASKS" -lt 1 ] && TASKS=1; FOLIO_DICT_DIR=/tmp/folio-dict-test FOLIO_PBT_SHRINK_ITERS=0 nice -n 15 cargo mutants -j "$JOBS" --jobserver-tasks "$TASKS" --timeout 15 -p folio-ui -C --test -C ui_stateful_pbt -f crates/folio-ui/src/workspace.rs'
 ```
 
 Build the Nix package and platform release artifacts (on `aleph`, Nix dispatches `aarch64-linux` to `nix-rosetta` and `aarch64-darwin` to `Alexiss-Mac-Studio` automatically):
