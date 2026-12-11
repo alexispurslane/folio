@@ -328,6 +328,26 @@ fn button_style_for_status(
 
 /// Solid high-contrast primary action button (one per decision surface, such as
 /// `Replace`, `Fix`, `Save changes`, or `Connect`).
+pub fn primary_button_style(status: button::Status, p: ThemePalette) -> button::Style {
+    let fg = on_accent_color(p);
+    let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    let fill = if hovered {
+        accent_hover_color(p)
+    } else {
+        rgba(p.accent)
+    };
+    button::Style {
+        background: Some(Background::Color(fill)),
+        text_color: fg,
+        border: Border {
+            color: fill,
+            width: 1.0,
+            radius: 6.0.into(),
+        },
+        ..button::Style::default()
+    }
+}
+
 pub fn primary_button<'a, Message: Clone + 'a>(
     label: impl Into<String>,
     on_press: Message,
@@ -341,24 +361,7 @@ pub fn primary_button<'a, Message: Clone + 'a>(
             .color(fg),
     )
     .padding([5, 11])
-    .style(move |_, status| {
-        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
-        let fill = if hovered {
-            accent_hover_color(p)
-        } else {
-            rgba(p.accent)
-        };
-        button::Style {
-            background: Some(Background::Color(fill)),
-            text_color: fg,
-            border: Border {
-                color: fill,
-                width: 1.0,
-                radius: 6.0.into(),
-            },
-            ..button::Style::default()
-        }
-    })
+    .style(move |_, status| primary_button_style(status, p))
     .on_press(on_press)
     .into()
 }

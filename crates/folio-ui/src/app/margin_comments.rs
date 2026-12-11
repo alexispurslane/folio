@@ -105,10 +105,10 @@ pub fn compute_margin_comment_placement(
             width: avail_w.clamp(MARGIN_GUTTER_MIN_WIDE_PX, 224.0),
         }
     } else {
-        let pill_w = 68.0_f32;
+        let pill_w = 34.0_f32;
         let card_w = 216.0_f32;
         MarginCommentPlacement::NarrowPill {
-            x: (vp_w - pill_w - 8.0).max(8.0),
+            x: (vp_w - pill_w - 6.0).max(8.0),
             y: y + 2.0,
             popover_x: (vp_w - card_w - 8.0).max(8.0),
         }
@@ -425,41 +425,37 @@ fn render_narrow_pill<'a>(
     p: ThemePalette,
 ) -> Element<'a, Message> {
     let first = &anchor.comments[0];
-    let extra = anchor.comments.len().saturating_sub(1);
-    let label = if extra > 0 {
-        format!("{} +{extra}", first.flags.display_labels())
-    } else {
-        first.flags.display_labels()
-    };
+    let total = anchor.comments.len();
     let pill_id = format!("margin-comment-pill-{}", anchor.block_idx);
-    let btn = button(
-        row![
-            flag_dot(kit::rgba_alpha(p.muted_ink, 0.7)),
-            text(label)
-                .size(9.5)
+    let mut inner = row![flag_dot(kit::rgba_alpha(p.muted_ink, 0.75))]
+        .spacing(4)
+        .align_y(Alignment::Center);
+    if total > 1 {
+        inner = inner.push(
+            text(total.to_string())
+                .size(10.0)
                 .wrapping(text::Wrapping::None)
                 .color(kit::rgba(p.muted_ink)),
-        ]
-        .spacing(4)
-        .align_y(Alignment::Center),
-    )
-    .padding([3, 7])
-    .style(move |_, _| button::Style {
-        background: None,
-        text_color: kit::rgba(p.muted_ink),
-        border: Border {
-            color: kit::rgba(p.border),
-            width: 1.0,
-            radius: 10.0.into(),
-        },
-        ..button::Style::default()
-    })
-    .on_press(Message::BlockFlag(BlockFlagAction::OpenCommentEditor {
-        pane_id,
-        block_idx: anchor.block_idx,
-        comment_idx: Some(0),
-        default_flags: first.flags,
-    }));
+        );
+    }
+    let btn = button(inner)
+        .padding(if total > 1 { [3, 6] } else { [5, 7] })
+        .style(move |_, _| button::Style {
+            background: None,
+            text_color: kit::rgba(p.muted_ink),
+            border: Border {
+                color: kit::rgba(p.border),
+                width: 1.0,
+                radius: 10.0.into(),
+            },
+            ..button::Style::default()
+        })
+        .on_press(Message::BlockFlag(BlockFlagAction::OpenCommentEditor {
+            pane_id,
+            block_idx: anchor.block_idx,
+            comment_idx: Some(0),
+            default_flags: first.flags,
+        }));
     container(btn).id(Id::from(pill_id)).into()
 }
 
@@ -665,6 +661,7 @@ impl FolioApp {
                 .as_ref()
                 .is_some_and(|e| e.pane_id == pane_id && e.block_idx == anchor.block_idx);
             if editing_this {
+                next_min_y = anchor.block_y.max(next_min_y) + 124.0;
                 continue;
             }
             let hovered_this = hovered_block_idx == Some(anchor.block_idx)
@@ -685,11 +682,13 @@ impl FolioApp {
                     } else {
                         render_resting_deck(pane_id, anchor, width, p)
                     };
-                    let interactive = mouse_area(opaque(body))
-                        .on_enter(Message::BlockFlag(BlockFlagAction::HoverDeck(Some((
-                            pane_id, b_idx,
-                        )))))
-                        .on_exit(Message::BlockFlag(BlockFlagAction::HoverDeck(None)));
+                    let interactive = opaque(
+                        mouse_area(body)
+                            .on_enter(Message::BlockFlag(BlockFlagAction::HoverDeck(Some((
+                                pane_id, b_idx,
+                            )))))
+                            .on_exit(Message::BlockFlag(BlockFlagAction::HoverDeck(None))),
+                    );
                     next_min_y = y
                         + if hovered_this {
                             (count as f32) * 76.0 + 12.0
@@ -704,11 +703,13 @@ impl FolioApp {
                     } else {
                         (x, render_narrow_pill(pane_id, anchor, p))
                     };
-                    let interactive = mouse_area(opaque(widget_body))
-                        .on_enter(Message::BlockFlag(BlockFlagAction::HoverDeck(Some((
-                            pane_id, b_idx,
-                        )))))
-                        .on_exit(Message::BlockFlag(BlockFlagAction::HoverDeck(None)));
+                    let interactive = opaque(
+                        mouse_area(widget_body)
+                            .on_enter(Message::BlockFlag(BlockFlagAction::HoverDeck(Some((
+                                pane_id, b_idx,
+                            )))))
+                            .on_exit(Message::BlockFlag(BlockFlagAction::HoverDeck(None))),
+                    );
                     next_min_y = y
                         + if hovered_this {
                             (count as f32) * 76.0 + 12.0
@@ -749,30 +750,56 @@ impl FolioApp {
             p,
         )
         .id(Id::new(MARGIN_COMMENT_INPUT_ID))
+        .size(12.0)
+        .padding([6, 8])
         .on_submit(Message::BlockFlag(BlockFlagAction::SaveComment));
 
-        let mut actions = row![].spacing(6).align_y(Alignment::Center);
+        let compact_subtle = |label: &'static str, msg: Message| -> Element<'a, Message> {
+            button(
+                text(label)
+                    .size(11.0)
+                    .wrapping(text::Wrapping::None)
+                    .color(kit::rgba(p.ink)),
+            )
+            .padding([4, 6])
+            .style(move |_, status| kit::secondary_button_style(status, p))
+            .on_press(msg)
+            .into()
+        };
+        let compact_save: Element<'a, Message> = button(
+            text("Save")
+                .size(11.0)
+                .wrapping(text::Wrapping::None)
+                .color(kit::on_accent_color(p)),
+        )
+        .padding([4, 8])
+        .style(move |_, status| kit::primary_button_style(status, p))
+        .on_press(Message::BlockFlag(BlockFlagAction::SaveComment))
+        .into();
+
+        let mut actions = row![].spacing(4).align_y(Alignment::Center);
         if ed.comment_idx.is_some() {
-            actions = actions.push(kit::subtle_button(
+            actions = actions.push(compact_subtle(
                 "Remove",
                 Message::BlockFlag(BlockFlagAction::DeleteComment),
-                p,
             ));
         }
         actions = actions
             .push(space::horizontal())
-            .push(kit::subtle_button(
+            .push(compact_subtle(
                 "Cancel",
                 Message::BlockFlag(BlockFlagAction::CloseCommentEditor),
-                p,
             ))
-            .push(kit::primary_button(
-                "Save",
-                Message::BlockFlag(BlockFlagAction::SaveComment),
-                p,
-            ));
+            .push(compact_save);
 
-        let card_w = (vp_w - 24.0).clamp(210.0, 268.0);
+        let gutter_x = anchor_xy.0 + 18.0;
+        let avail_w = vp_w - gutter_x - 14.0;
+        let (px, card_w) = if avail_w >= MARGIN_GUTTER_MIN_WIDE_PX {
+            (gutter_x, avail_w.clamp(MARGIN_GUTTER_MIN_WIDE_PX, 268.0))
+        } else {
+            let w = (vp_w - 24.0).clamp(200.0, 248.0);
+            ((vp_w - w - 8.0).max(8.0), w)
+        };
         let card = container(
             column![
                 row![
@@ -794,10 +821,9 @@ impl FolioApp {
         )
         .id(Id::new(MARGIN_COMMENT_EDITOR_ID))
         .width(Length::Fixed(card_w))
-        .padding(10)
+        .padding(9)
         .style(move |_| elevated_comment_card_style(p));
 
-        let px = (anchor_xy.0 + 18.0).min((vp_w - card_w - 10.0).max(8.0));
         UnclampedPin::clamped(opaque(card), px, anchor_xy.1, 8.0).into()
     }
 }

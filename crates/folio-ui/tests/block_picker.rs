@@ -474,3 +474,55 @@ fn grouped_picker_grid_collapses_headings_and_alerts_once_in_canonical_order() {
     // Collapsing 6 headings -> 1 and 5 alerts -> 1 saves exactly 9 tiles.
     assert_eq!(grid.len(), BlockType::insertable_all().len() - 9);
 }
+
+#[test]
+fn clicking_rendered_left_drag_gripper_over_document_canvas_opens_block_menu() {
+    use folio_ui::{DocumentSignal, VisibleBlockRect};
+
+    let (_dir, mut app) = boot_test_app();
+    let pane = app.inspect_ui_state().focused_pane;
+    let br = VisibleBlockRect {
+        block_idx: 0,
+        block_type: BlockType::Text,
+        x: 160.0,
+        y: 80.0,
+        width: 680.0,
+        height: 36.0,
+        grip_y: 84.0,
+        content_indent_x: 0.0,
+        content_top_pad_y: 0.0,
+    };
+    app.set_visible_blocks_for_tests(vec![br], 1280.0, 800.0);
+    let _ = app.update(Message::Document(DocumentSignal::HoverChanged {
+        pane_id: pane.0,
+        hovered: Some(br),
+    }));
+
+    let click_msgs: Vec<Message> = {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        sim.click(iced_test::selector::id("block-drag-gripper"))
+            .expect("rendered drag gripper must be clickable above DocumentWidget");
+        sim.into_messages().collect()
+    };
+    for m in click_msgs {
+        let _ = app.update(m);
+    }
+
+    let mut sim = Simulator::with_size(
+        iced::Settings::default(),
+        Size::new(1280.0, 800.0),
+        app.view(),
+    );
+    assert!(
+        sim.find("Flag Todo").is_ok(),
+        "clicking rendered left drag gripper must open Block Menu without DocumentWidget stealing focus"
+    );
+    assert!(
+        sim.find(iced_test::selector::id("block-picker-group-alert"))
+            .is_ok()
+    );
+}

@@ -557,7 +557,7 @@ impl FolioApp {
                     ..container::Style::default()
                 })
         };
-        let insert_bar = row![line_seg(), plus_pill, line_seg()]
+        let insert_bar = row![line_seg(), opaque(plus_pill), line_seg()]
             .spacing(6)
             .width(Length::Fixed(br.width))
             .align_y(Alignment::Center);
@@ -757,6 +757,7 @@ impl FolioApp {
             kit::rgba(if is_selected { p.accent } else { p.muted_ink }),
         );
         let grip_visual = container(grip_icon)
+            .id(Id::new("block-drag-gripper"))
             .width(Length::Fixed(22.0))
             .height(Length::Fixed(24.0))
             .center_x(Length::Fixed(22.0))
@@ -785,8 +786,9 @@ impl FolioApp {
                 br.block_idx,
                 (grip_x + 28.0).max(44.0),
                 grip_y,
-            ));
-        Some(pin(grip_btn).x(grip_x).y(grip_y).into())
+            ))
+            .on_release(Message::BlockDragRelease);
+        Some(pin(opaque(grip_btn)).x(grip_x).y(grip_y).into())
     }
 
     fn view_split_drop_overlay(&self, pane_id: PaneId, visible: bool) -> Element<'_, Message> {

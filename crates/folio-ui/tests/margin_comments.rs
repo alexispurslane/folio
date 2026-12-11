@@ -119,11 +119,20 @@ fn margin_comment_placement_switches_at_160px_boundary_and_stacks_monotonically(
     assert_eq!(
         compute_margin_comment_placement(800.0, 120.0, 831.5 + MARGIN_GUTTER_MIN_WIDE_PX, 8.0),
         MarginCommentPlacement::NarrowPill {
-            x: 915.5,
+            x: 951.5,
             y: 122.0,
             popover_x: 767.5,
         }
     );
+
+    // Narrow 540 px pane with 48 px margins (margin_right_x = 492): compact pill stays strictly
+    // in the right margin without overlapping prose or table headers.
+    match compute_margin_comment_placement(492.0, 120.0, 540.0, 8.0) {
+        MarginCommentPlacement::NarrowPill { x, .. } => {
+            assert!(x > 492.0, "narrow margin pill x ({x}) must stay clear of prose edge 492");
+        }
+        other => panic!("expected NarrowPill at 540 px pane, got {other:?}"),
+    }
 
     // Very wide viewport caps card width at 224 px.
     assert_eq!(
@@ -149,7 +158,7 @@ fn margin_comment_placement_switches_at_160px_boundary_and_stacks_monotonically(
     assert_eq!(
         compute_margin_comment_placement(200.0, 40.0, 120.0, 50.0),
         MarginCommentPlacement::NarrowPill {
-            x: 44.0,
+            x: 80.0,
             y: 52.0,
             popover_x: 8.0,
         }
@@ -437,20 +446,36 @@ fn multi_comment_deck_fans_out_on_hover_and_collapses_to_pill_in_narrow_pane() {
     app.set_visible_blocks_for_tests(vec![visible_rect(0, 240.0, 64.0, 680.0, 48.0)], 1280.0, 800.0);
 
     // Resting deck: shows front card + "+1" count pill; second card stays tucked away.
-    {
+    // Moving real pointer onto the resting card emits HoverDeck(Some) through opaque(mouse_area).
+    let hover_msgs: Vec<Message> = {
         let mut sim = Simulator::with_size(
             iced::Settings::default(),
             Size::new(1280.0, 800.0),
             app.view(),
         );
-        assert!(sim.find(iced_test::selector::id("margin-comment-card-0-0")).is_ok());
+        let card_bounds = sim
+            .find(iced_test::selector::id("margin-comment-card-0-0"))
+            .expect("resting margin card")
+            .bounds();
         assert!(sim.find("+1").is_ok());
         assert!(sim.find("Verify archival date").is_ok());
         assert!(sim.find(iced_test::selector::id("margin-comment-card-0-1")).is_err());
+        let pt = card_bounds.center();
+        sim.point_at(pt);
+        let _ = sim.simulate([iced::Event::Mouse(iced::mouse::Event::CursorMoved {
+            position: pt,
+        })]);
+        sim.into_messages().collect()
+    };
+    assert!(
+        !hover_msgs.is_empty(),
+        "pointing at resting margin card must emit HoverDeck through opaque(mouse_area)"
+    );
+    for m in hover_msgs {
+        let _ = app.update(m);
     }
 
     // Hovering the deck fans out BOTH cards and removes the "+1" stack badge.
-    let _ = app.update(Message::BlockFlag(BlockFlagAction::HoverDeck(Some((pane, 0)))));
     let click_second_msgs: Vec<Message> = {
         let mut sim = Simulator::with_size(
             iced::Settings::default(),
@@ -469,7 +494,7 @@ fn multi_comment_deck_fans_out_on_hover_and_collapses_to_pill_in_narrow_pane() {
     for m in click_second_msgs {
         let _ = app.update(m);
     }
-    // Clicking the second card opens the inline editor for Critique.
+    // Clicking the second card opens the inline editor for Critique inside the right margin gutter.
     {
         let mut sim = Simulator::with_size(
             iced::Settings::default(),
@@ -477,22 +502,39 @@ fn multi_comment_deck_fans_out_on_hover_and_collapses_to_pill_in_narrow_pane() {
             app.view(),
         );
         assert!(sim.find("CRITIQUE NOTE").is_ok());
+        let ed_bounds = sim
+            .find(iced_test::selector::id(MARGIN_COMMENT_EDITOR_ID))
+            .expect("inline comment editor")
+            .bounds();
+        assert!(
+            ed_bounds.x >= 920.0,
+            "wide-gutter inline comment editor (x={}) must not overlap prose column (right=920)",
+            ed_bounds.x
+        );
     }
     let _ = app.update(Message::BlockFlag(BlockFlagAction::CloseCommentEditor));
     let _ = app.update(Message::BlockFlag(BlockFlagAction::HoverDeck(None)));
 
-    // 2. Narrow pane: margin_right_x = 48 + 680 = 728 -> avail_w = 780 - 746 - 14 = 20 < 160.
-    app.set_visible_blocks_for_tests(vec![visible_rect(0, 48.0, 64.0, 680.0, 48.0)], 780.0, 800.0);
+    // 2. Narrow pane: 540 px wide with 48 px margins -> margin_right_x = 492, avail_w < 160.
+    app.set_visible_blocks_for_tests(vec![visible_rect(0, 48.0, 64.0, 444.0, 48.0)], 540.0, 800.0);
 
-    // At rest in narrow gutter -> compact pill instead of wide card.
+    // At rest in narrow gutter -> compact count pill ("2") strictly clear of prose edge 492.
     {
         let mut sim = Simulator::with_size(
             iced::Settings::default(),
-            Size::new(780.0, 800.0),
+            Size::new(540.0, 800.0),
             app.view(),
         );
-        assert!(sim.find(iced_test::selector::id("margin-comment-pill-0")).is_ok());
-        assert!(sim.find("Todo +1").is_ok());
+        let pill_bounds = sim
+            .find(iced_test::selector::id("margin-comment-pill-0"))
+            .expect("narrow margin pill")
+            .bounds();
+        assert!(
+            pill_bounds.x > 492.0,
+            "narrow margin pill (x={}) must stay clear of prose right edge 492",
+            pill_bounds.x
+        );
+        assert!(sim.find("2").is_ok());
         assert!(sim.find(iced_test::selector::id("margin-comment-card-0-0")).is_err());
     }
 
@@ -501,7 +543,7 @@ fn multi_comment_deck_fans_out_on_hover_and_collapses_to_pill_in_narrow_pane() {
     {
         let mut sim = Simulator::with_size(
             iced::Settings::default(),
-            Size::new(780.0, 800.0),
+            Size::new(540.0, 800.0),
             app.view(),
         );
         assert!(sim.find(iced_test::selector::id("margin-comment-card-0-0")).is_ok());
