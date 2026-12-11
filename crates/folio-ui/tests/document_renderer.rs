@@ -812,3 +812,77 @@ fn recessed_pane_surface_uses_paper_recessed_fill_and_glyph_bg_without_cache_lea
         );
     }
 }
+
+#[test]
+fn gfm_callouts_render_tinted_surfaces_vector_icons_and_doc_map_silhouettes() {
+    use folio_core::{BlockData, CalloutKind, DocumentBuffer, EditorSession};
+    use folio_ui::{DocumentMapBlockKind, build_document_map};
+
+    let fonts = FontLibrary::load_default();
+    let mut layout = ParagraphLayoutEngine::new(fonts);
+    let mut atlas = GlyphAtlas::new(512, 512);
+    let cache = UiBlockCache::default();
+
+    let blocks: Vec<BlockData> = CalloutKind::ALL
+        .into_iter()
+        .map(|k| BlockData::callout(k, format!("Body text for {}.", k.label())))
+        .collect();
+    let mut doc = DocumentBuffer::from_blocks(blocks);
+    let session = EditorSession::new();
+
+    for theme in PaperTheme::all() {
+        let params = DocumentFrameParams {
+            viewport_width: 900.0,
+            viewport_height: 800.0,
+            scroll_y: 0.0,
+            scale_factor: 1.0,
+            theme,
+            surface: folio_ui::PaneSurface::Paper,
+            typo: TypographyConfig::default(),
+            raster_mode: RasterMode::Grayscale,
+            focus_dimming: FocusDimmingMode::Off,
+            show_caret: false,
+            typewriter_scroll: false,
+            selected_blocks: Default::default(),
+            dragging_block: None,
+            drop_indicator_y: None,
+            ime_preedit: None,
+            image_dimensions: Default::default(),
+            labels_epoch: 0,
+            spell: Default::default(),
+            search_highlights: None,
+        };
+        let frame = build_document_frame(
+            &mut doc,
+            &session,
+            FrameRenderResources {
+                layout_engine: &mut layout,
+                math_engine: None,
+                atlas: &mut atlas,
+                block_cache: &cache,
+            },
+            &params,
+            |_| None,
+        );
+        assert_eq!(frame.block_rects.len(), 5);
+        for (i, kind) in CalloutKind::ALL.into_iter().enumerate() {
+            assert_eq!(frame.block_rects[i].block_type, kind.block_type());
+            let colors = theme.palette().callout_colors(kind);
+            assert!(
+                frame.quads.iter().any(|q| q.kind == 0 && q.fg_color == colors.surface_tint),
+                "{theme:?} {kind:?} must emit its tinted surface quad"
+            );
+            assert!(
+                frame.quads.iter().any(|q| q.kind == 1 && q.fg_color == colors.accent),
+                "{theme:?} {kind:?} must emit its vector icon and header label in accent color"
+            );
+        }
+    }
+
+    let map = build_document_map(&doc, &[], &Default::default());
+    assert_eq!(map.blocks.len(), 5);
+    for (i, kind) in CalloutKind::ALL.into_iter().enumerate() {
+        assert_eq!(map.blocks[i].kind, DocumentMapBlockKind::Callout { kind });
+        assert!(!map.blocks[i].words.is_empty());
+    }
+}

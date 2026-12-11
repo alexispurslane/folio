@@ -109,6 +109,11 @@ pub enum PaletteCommandId {
     TurnIntoHeading5,
     TurnIntoHeading6,
     TurnIntoQuote,
+    TurnIntoCalloutNote,
+    TurnIntoCalloutTip,
+    TurnIntoCalloutImportant,
+    TurnIntoCalloutWarning,
+    TurnIntoCalloutCaution,
     TurnIntoBullet,
     TurnIntoNumbered,
     TurnIntoCode,
@@ -536,7 +541,57 @@ pub const PALETTE_COMMANDS: &[PaletteCommandSpec] = &[
         id: PaletteCommandId::TurnIntoQuote,
         key: "block.turn_quote",
         label: "Turn Block Into Blockquote",
-        keywords: "convert quote callout",
+        keywords: "convert quote blockquote",
+        ui_path: Some("Block Menu > Turn into"),
+        cua_shortcut: None,
+        emacs_shortcut: None,
+        default_rank: 50,
+    },
+    PaletteCommandSpec {
+        id: PaletteCommandId::TurnIntoCalloutNote,
+        key: "block.turn_callout_note",
+        label: "Turn Block Into Note Callout",
+        keywords: "convert gfm callout admonition alert note info [!note]",
+        ui_path: Some("Block Menu > Turn into"),
+        cua_shortcut: None,
+        emacs_shortcut: None,
+        default_rank: 50,
+    },
+    PaletteCommandSpec {
+        id: PaletteCommandId::TurnIntoCalloutTip,
+        key: "block.turn_callout_tip",
+        label: "Turn Block Into Tip Callout",
+        keywords: "convert gfm callout admonition alert tip hint [!tip]",
+        ui_path: Some("Block Menu > Turn into"),
+        cua_shortcut: None,
+        emacs_shortcut: None,
+        default_rank: 50,
+    },
+    PaletteCommandSpec {
+        id: PaletteCommandId::TurnIntoCalloutImportant,
+        key: "block.turn_callout_important",
+        label: "Turn Block Into Important Callout",
+        keywords: "convert gfm callout admonition alert important [!important]",
+        ui_path: Some("Block Menu > Turn into"),
+        cua_shortcut: None,
+        emacs_shortcut: None,
+        default_rank: 50,
+    },
+    PaletteCommandSpec {
+        id: PaletteCommandId::TurnIntoCalloutWarning,
+        key: "block.turn_callout_warning",
+        label: "Turn Block Into Warning Callout",
+        keywords: "convert gfm callout admonition alert warning [!warning]",
+        ui_path: Some("Block Menu > Turn into"),
+        cua_shortcut: None,
+        emacs_shortcut: None,
+        default_rank: 50,
+    },
+    PaletteCommandSpec {
+        id: PaletteCommandId::TurnIntoCalloutCaution,
+        key: "block.turn_callout_caution",
+        label: "Turn Block Into Caution Callout",
+        keywords: "convert gfm callout admonition alert caution danger [!caution]",
         ui_path: Some("Block Menu > Turn into"),
         cua_shortcut: None,
         emacs_shortcut: None,
@@ -1220,6 +1275,21 @@ fn block_or_file_message(id: PaletteCommandId, ctx: &PaletteContext) -> Option<M
         PaletteCommandId::TurnIntoHeading5 => Message::BlockMenuConvert(p, b, BlockType::Heading5),
         PaletteCommandId::TurnIntoHeading6 => Message::BlockMenuConvert(p, b, BlockType::Heading6),
         PaletteCommandId::TurnIntoQuote => Message::BlockMenuConvert(p, b, BlockType::Quote),
+        PaletteCommandId::TurnIntoCalloutNote => {
+            Message::BlockMenuConvert(p, b, BlockType::CalloutNote)
+        }
+        PaletteCommandId::TurnIntoCalloutTip => {
+            Message::BlockMenuConvert(p, b, BlockType::CalloutTip)
+        }
+        PaletteCommandId::TurnIntoCalloutImportant => {
+            Message::BlockMenuConvert(p, b, BlockType::CalloutImportant)
+        }
+        PaletteCommandId::TurnIntoCalloutWarning => {
+            Message::BlockMenuConvert(p, b, BlockType::CalloutWarning)
+        }
+        PaletteCommandId::TurnIntoCalloutCaution => {
+            Message::BlockMenuConvert(p, b, BlockType::CalloutCaution)
+        }
         PaletteCommandId::TurnIntoBullet => Message::BlockMenuConvert(p, b, BlockType::BulletItem),
         PaletteCommandId::TurnIntoNumbered => {
             Message::BlockMenuConvert(p, b, BlockType::NumberedItem)

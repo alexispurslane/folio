@@ -137,6 +137,28 @@ impl QuadSink {
         }
     }
 
+    pub(super) fn emit_vector_icon(
+        &mut self,
+        icon: VectorIconDraw<'_>,
+        origin_logical: (f32, f32),
+        style: GlyphDrawStyle,
+        atlas: &mut GlyphAtlas,
+    ) {
+        let size_phys = (icon.size_logical * style.scale).max(4.0);
+        if let Some(ag) = atlas.get_or_rasterize_vector_icon(
+            icon.icon_id,
+            size_phys,
+            icon.stroke_width_24,
+            icon.commands,
+        ) {
+            let pos_phys = (
+                (origin_logical.0 * style.scale).round(),
+                (origin_logical.1 * style.scale).round(),
+            );
+            self.push_atlas_glyph(ag, atlas.dimensions(), pos_phys, style);
+        }
+    }
+
     pub(super) fn emit_math_layout(
         &mut self,
         ml: &MathLayout,
@@ -203,6 +225,14 @@ impl QuadSink {
         });
         self.glyph_count += 1;
     }
+}
+
+/// Parameters describing one geometric `zeno` icon to rasterize and emit into the frame.
+pub(super) struct VectorIconDraw<'a> {
+    pub(super) icon_id: u32,
+    pub(super) size_logical: f32,
+    pub(super) stroke_width_24: f32,
+    pub(super) commands: &'a [zeno::Command],
 }
 
 /// Color, scale, and rasterization mode for emitting one glyph or math run.

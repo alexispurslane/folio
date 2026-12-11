@@ -10,6 +10,74 @@ use std::ops::Range;
 /// Default logical line height (pixels) used to estimate heading heights.
 const ESTIMATED_HEADING_LINE_HEIGHT_PX: f32 = 29.0;
 
+/// GitHub Flavored Markdown (GFM) alert/callout variant (`> [!NOTE]` .. `> [!CAUTION]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CalloutKind {
+    Note,
+    Tip,
+    Important,
+    Warning,
+    Caution,
+}
+
+impl CalloutKind {
+    pub const ALL: [Self; 5] = [
+        Self::Note,
+        Self::Tip,
+        Self::Important,
+        Self::Warning,
+        Self::Caution,
+    ];
+
+    /// Parses a GFM callout keyword (case-insensitive `NOTE`, `TIP`, `IMPORTANT`, `WARNING`, `CAUTION`).
+    pub fn from_gfm_tag(tag: &str) -> Option<Self> {
+        if tag.eq_ignore_ascii_case("note") {
+            Some(Self::Note)
+        } else if tag.eq_ignore_ascii_case("tip") {
+            Some(Self::Tip)
+        } else if tag.eq_ignore_ascii_case("important") {
+            Some(Self::Important)
+        } else if tag.eq_ignore_ascii_case("warning") {
+            Some(Self::Warning)
+        } else if tag.eq_ignore_ascii_case("caution") {
+            Some(Self::Caution)
+        } else {
+            None
+        }
+    }
+
+    pub const fn gfm_tag(self) -> &'static str {
+        match self {
+            Self::Note => "NOTE",
+            Self::Tip => "TIP",
+            Self::Important => "IMPORTANT",
+            Self::Warning => "WARNING",
+            Self::Caution => "CAUTION",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Note => "Note",
+            Self::Tip => "Tip",
+            Self::Important => "Important",
+            Self::Warning => "Warning",
+            Self::Caution => "Caution",
+        }
+    }
+
+    pub const fn block_type(self) -> BlockType {
+        match self {
+            Self::Note => BlockType::CalloutNote,
+            Self::Tip => BlockType::CalloutTip,
+            Self::Important => BlockType::CalloutImportant,
+            Self::Warning => BlockType::CalloutWarning,
+            Self::Caution => BlockType::CalloutCaution,
+        }
+    }
+}
+
 /// Selectable block type used by the hover `+` inserter, left gripper menu, and Markdown shortcuts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BlockType {
@@ -23,6 +91,11 @@ pub enum BlockType {
     BulletItem,
     NumberedItem,
     Quote,
+    CalloutNote,
+    CalloutTip,
+    CalloutImportant,
+    CalloutWarning,
+    CalloutCaution,
     Code,
     Latex,
     Image,
@@ -32,6 +105,18 @@ pub enum BlockType {
 }
 
 impl BlockType {
+    /// Returns the `CalloutKind` when this block type is one of the 5 GFM callouts.
+    pub const fn callout_kind(self) -> Option<CalloutKind> {
+        match self {
+            Self::CalloutNote => Some(CalloutKind::Note),
+            Self::CalloutTip => Some(CalloutKind::Tip),
+            Self::CalloutImportant => Some(CalloutKind::Important),
+            Self::CalloutWarning => Some(CalloutKind::Warning),
+            Self::CalloutCaution => Some(CalloutKind::Caution),
+            _ => None,
+        }
+    }
+
     /// Block types presented in the hover `+` inserter menu.
     pub fn insertable_all() -> &'static [Self] {
         &[
@@ -47,23 +132,34 @@ impl BlockType {
             Self::Table,
             Self::Image,
             Self::Divider,
+            Self::CalloutNote,
+            Self::CalloutTip,
+            Self::CalloutImportant,
+            Self::CalloutWarning,
+            Self::CalloutCaution,
         ]
     }
 
     /// Block types presented in the gripper "Turn into" menu.
     pub fn convertible_all() -> &'static [Self] {
-        &[
-            Self::Text,
-            Self::Heading1,
-            Self::Heading2,
-            Self::Heading3,
-            Self::BulletItem,
-            Self::NumberedItem,
-            Self::Quote,
-            Self::Code,
-            Self::Latex,
-            Self::Divider,
-        ]
+        const ALL: [BlockType; 15] = [
+            BlockType::Text,
+            BlockType::Heading1,
+            BlockType::Heading2,
+            BlockType::Heading3,
+            BlockType::BulletItem,
+            BlockType::NumberedItem,
+            BlockType::Quote,
+            BlockType::Code,
+            BlockType::Latex,
+            BlockType::Divider,
+            BlockType::CalloutNote,
+            BlockType::CalloutTip,
+            BlockType::CalloutImportant,
+            BlockType::CalloutWarning,
+            BlockType::CalloutCaution,
+        ];
+        &ALL
     }
 
     pub fn display_name(self) -> &'static str {
@@ -78,6 +174,11 @@ impl BlockType {
             Self::BulletItem => "Bullet List",
             Self::NumberedItem => "Numbered List",
             Self::Quote => "Quote",
+            Self::CalloutNote => "Note Callout",
+            Self::CalloutTip => "Tip Callout",
+            Self::CalloutImportant => "Important Callout",
+            Self::CalloutWarning => "Warning Callout",
+            Self::CalloutCaution => "Caution Callout",
             Self::Code => "Code Block",
             Self::Latex => "LaTeX Math",
             Self::Image => "Image",
@@ -99,6 +200,11 @@ impl BlockType {
             Self::BulletItem => "•",
             Self::NumberedItem => "1.",
             Self::Quote => "❝",
+            Self::CalloutNote => "NOTE",
+            Self::CalloutTip => "TIP",
+            Self::CalloutImportant => "IMP",
+            Self::CalloutWarning => "WARN",
+            Self::CalloutCaution => "CAUT",
             Self::Code => "</>",
             Self::Latex => "∑",
             Self::Image => "IMG",
@@ -145,6 +251,26 @@ impl BlockType {
                 text: BlockText::new(),
             },
             Self::Quote => BlockData::Quote {
+                text: BlockText::new(),
+            },
+            Self::CalloutNote => BlockData::Callout {
+                kind: CalloutKind::Note,
+                text: BlockText::new(),
+            },
+            Self::CalloutTip => BlockData::Callout {
+                kind: CalloutKind::Tip,
+                text: BlockText::new(),
+            },
+            Self::CalloutImportant => BlockData::Callout {
+                kind: CalloutKind::Important,
+                text: BlockText::new(),
+            },
+            Self::CalloutWarning => BlockData::Callout {
+                kind: CalloutKind::Warning,
+                text: BlockText::new(),
+            },
+            Self::CalloutCaution => BlockData::Callout {
+                kind: CalloutKind::Caution,
                 text: BlockText::new(),
             },
             Self::Code => BlockData::Code {
@@ -195,6 +321,10 @@ pub enum BlockData {
         text: BlockText,
     },
     Quote {
+        text: BlockText,
+    },
+    Callout {
+        kind: CalloutKind,
         text: BlockText,
     },
     Code {
@@ -260,6 +390,13 @@ impl BlockData {
         }
     }
 
+    pub fn callout(kind: CalloutKind, s: impl AsRef<str>) -> Self {
+        Self::Callout {
+            kind,
+            text: BlockText::from_str_slice(s.as_ref()),
+        }
+    }
+
     pub fn code(language: impl Into<String>, s: impl AsRef<str>) -> Self {
         Self::Code {
             language: language.into(),
@@ -294,6 +431,7 @@ impl BlockData {
             Self::BulletItem { .. } => BlockType::BulletItem,
             Self::NumberedItem { .. } => BlockType::NumberedItem,
             Self::Quote { .. } => BlockType::Quote,
+            Self::Callout { kind, .. } => kind.block_type(),
             Self::Code { .. } => BlockType::Code,
             Self::Latex { .. } => BlockType::Latex,
             Self::Image { .. } => BlockType::Image,
@@ -311,6 +449,7 @@ impl BlockData {
                 | Self::BulletItem { .. }
                 | Self::NumberedItem { .. }
                 | Self::Quote { .. }
+                | Self::Callout { .. }
         )
     }
 
@@ -332,6 +471,7 @@ impl BlockData {
             | Self::BulletItem { text }
             | Self::NumberedItem { text }
             | Self::Quote { text }
+            | Self::Callout { text, .. }
             | Self::BibliographyEntry { text, .. } => text.has_non_whitespace(),
             Self::Code { code, .. } => code.has_non_whitespace(),
             Self::Latex { tex } => tex.has_non_whitespace(),
@@ -346,6 +486,7 @@ impl BlockData {
             | Self::BulletItem { text }
             | Self::NumberedItem { text }
             | Self::Quote { text }
+            | Self::Callout { text, .. }
             | Self::BibliographyEntry { text, .. } => Cow::Borrowed(text),
             Self::Code { code, .. } => Cow::Borrowed(code),
             Self::Latex { tex } => Cow::Borrowed(tex),
@@ -383,6 +524,7 @@ impl BlockData {
             | Self::BulletItem { text }
             | Self::NumberedItem { text }
             | Self::Quote { text }
+            | Self::Callout { text, .. }
             | Self::BibliographyEntry { text, .. } => text.to_rope_cow(),
             Self::Code { code, .. } => code.to_rope_cow(),
             Self::Latex { tex } => tex.to_rope_cow(),
@@ -420,6 +562,7 @@ impl BlockData {
             | Self::BulletItem { text }
             | Self::NumberedItem { text }
             | Self::Quote { text }
+            | Self::Callout { text, .. }
             | Self::BibliographyEntry { text, .. } => text.as_cow(),
             Self::Code { code, .. } => code.as_cow(),
             Self::Latex { tex } => tex.as_cow(),
@@ -462,6 +605,7 @@ impl BlockData {
             | Self::BulletItem { text }
             | Self::NumberedItem { text }
             | Self::Quote { text }
+            | Self::Callout { text, .. }
             | Self::BibliographyEntry { text, .. } => text.contains_citation_start(),
             Self::Code { code, .. } => code.contains_citation_start(),
             Self::Latex { tex } => tex.contains_citation_start(),
@@ -477,6 +621,7 @@ impl BlockData {
             | Self::BulletItem { text }
             | Self::NumberedItem { text }
             | Self::Quote { text }
+            | Self::Callout { text, .. }
             | Self::BibliographyEntry { text, .. } => text.len_bytes(),
             Self::Code { code, .. } => code.len_bytes(),
             Self::Latex { tex } => tex.len_bytes(),
@@ -519,6 +664,7 @@ impl BlockData {
             | Self::BulletItem { text }
             | Self::NumberedItem { text }
             | Self::Quote { text }
+            | Self::Callout { text, .. }
             | Self::BibliographyEntry { text, .. } => {
                 let (rem, delta) = text.replace_range_incremental(byte_range, replacement);
                 (rem, Some(delta))
@@ -619,7 +765,8 @@ impl BlockData {
             | Self::Heading { text, .. }
             | Self::BulletItem { text }
             | Self::NumberedItem { text }
-            | Self::Quote { text } => text.count_words(),
+            | Self::Quote { text }
+            | Self::Callout { text, .. } => text.count_words(),
             Self::Code { code, .. } => code.count_words(),
             Self::Latex { tex } => tex.count_words(),
             Self::BibliographyEntry { text, .. } => text.count_words(),
@@ -655,6 +802,18 @@ impl BlockData {
                     }
                     out.push_str("> ");
                     out.push_str(line);
+                }
+            }
+            Self::Callout { kind, text } => {
+                out.push_str("> [!");
+                out.push_str(kind.gfm_tag());
+                out.push(']');
+                let cow = text.as_cow();
+                if !cow.is_empty() {
+                    for line in cow.lines() {
+                        out.push_str("\n> ");
+                        out.push_str(line);
+                    }
                 }
             }
             Self::Code { language, code } => {
@@ -720,6 +879,7 @@ impl BlockData {
                 let lines = (text.len_bytes() / 48).max(1) as f32;
                 lines * ESTIMATED_HEADING_LINE_HEIGHT_PX * scale + 28.0
             }
+            Self::Callout { text, .. } => estimate_block_height_px(text.len_bytes()) + 48.0,
             _ => estimate_block_height_px(self.editable_len()),
         }
     }
@@ -794,6 +954,26 @@ pub(super) fn make_block_with_text(
         BlockType::BulletItem => BlockData::BulletItem { text },
         BlockType::NumberedItem => BlockData::NumberedItem { text },
         BlockType::Quote => BlockData::Quote { text },
+        BlockType::CalloutNote => BlockData::Callout {
+            kind: CalloutKind::Note,
+            text,
+        },
+        BlockType::CalloutTip => BlockData::Callout {
+            kind: CalloutKind::Tip,
+            text,
+        },
+        BlockType::CalloutImportant => BlockData::Callout {
+            kind: CalloutKind::Important,
+            text,
+        },
+        BlockType::CalloutWarning => BlockData::Callout {
+            kind: CalloutKind::Warning,
+            text,
+        },
+        BlockType::CalloutCaution => BlockData::Callout {
+            kind: CalloutKind::Caution,
+            text,
+        },
         BlockType::Code => BlockData::Code {
             language: match existing {
                 BlockData::Code { language, .. } => language.clone(),

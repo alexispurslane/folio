@@ -12,7 +12,7 @@ use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::{FontRef, GlyphId, MetadataProvider};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use zeno::{Command, Format, Mask, Origin, Transform, Vector};
+use zeno::{Command, Fill, Format, Mask, Origin, Style, Transform, Vector};
 
 /// Padding pixels around each packed glyph to prevent bilinear texture bleed.
 const ATLAS_PAD: i32 = 1;
@@ -96,6 +96,16 @@ pub struct AtlasGlyph {
     /// Vertical offset from glyph baseline to bitmap top edge (positive upward, pixels).
     pub placement_top: i32,
     pub is_lcd: bool,
+}
+
+/// Buffer and placement metrics handed to `GlyphAtlas::pack_rendered_mask`.
+struct RenderedMaskSpec<'a> {
+    raw_mask: &'a [u8],
+    width: u32,
+    height: u32,
+    placement_left: i32,
+    placement_top: i32,
+    darken_stems: bool,
 }
 
 /// Rectangular region of the CPU atlas pixel buffer that needs uploading to the GPU texture.
@@ -242,29 +252,111 @@ impl GlyphAtlas {
             return Some(empty);
         }
 
-        let alloc_w = placement.width as i32 + ATLAS_PAD * 2;
-        let alloc_h = placement.height as i32 + ATLAS_PAD * 2;
+        let entry = self.pack_rendered_mask(
+            key,
+            RenderedMaskSpec {
+                raw_mask: &raw_mask,
+                width: placement.width,
+                height: placement.height,
+                placement_left: placement.left,
+                // zeno 0.3.3 has an upstream bug in `Mask::origin(Origin::BottomLeft)` when auto-sizing:
+                // it adds `self.height` (0) instead of `placement.height`, so `placement.top` equals
+                // `bounds.min.y` (the glyph bottom). Adding `placement.height` restores the true
+                // baseline-to-top distance `bounds.max.y`.
+                placement_top: placement.top + placement.height as i32,
+                darken_stems: true,
+            },
+        )?;
+        Some(entry)
+    }
+
+    /// Looks up or rasterizes an arbitrary vector icon (authored in a `24x24` top-left coordinate
+    /// box) directly into the shared GPU glyph atlas at physical pixel size `size_px`.
+    ///
+    /// Pass `stroke_width_24 > 0.0` for rounded stroke rendering (e.g., `2.0` in 24 px units) or
+    /// `0.0` for filled paths. The returned `AtlasGlyph::placement_top` is negated so callers
+    /// drawing with top-left `(x, y)` can place the quad at `(x + placement_left, y - placement_top)`.
+    pub fn get_or_rasterize_vector_icon(
+        &mut self,
+        icon_id: u32,
+        size_px: f32,
+        stroke_width_24: f32,
+        commands: &[Command],
+    ) -> Option<AtlasGlyph> {
+        let size_q = (size_px * 4.0).round().max(4.0) as u32;
+        let stroke_q = (stroke_width_24 * 16.0).round().max(0.0) as u64;
+        let key = GlyphKey {
+            font_ptr: 0,
+            font_index: 0,
+            glyph_id: icon_id,
+            size_quarter_px: size_q,
+            subpixel_x_bin: 0,
+            mode: RasterMode::Grayscale,
+            coords_hash: stroke_q,
+        };
+        if let Some(&cached) = self.cache.get(&key) {
+            return Some(cached);
+        }
+        if commands.is_empty() {
+            return None;
+        }
+        let scale = (size_q as f32 * 0.25) / 24.0;
+        let style = if stroke_width_24 > 0.0 {
+            let mut s = zeno::Stroke::new(stroke_width_24 * scale);
+            s.cap(zeno::Cap::Round).join(zeno::Join::Round);
+            Style::Stroke(s)
+        } else {
+            Style::Fill(Fill::NonZero)
+        };
+        let (raw_mask, placement) = Mask::new(commands)
+            .format(Format::Alpha)
+            .origin(Origin::TopLeft)
+            .style(style)
+            .transform(Some(Transform::scale(scale, scale)))
+            .render();
+        if placement.width == 0 || placement.height == 0 {
+            return None;
+        }
+        self.pack_rendered_mask(
+            key,
+            RenderedMaskSpec {
+                raw_mask: &raw_mask,
+                width: placement.width,
+                height: placement.height,
+                placement_left: placement.left,
+                placement_top: -placement.top,
+                darken_stems: false,
+            },
+        )
+    }
+
+    fn pack_rendered_mask(&mut self, key: GlyphKey, mask: RenderedMaskSpec<'_>) -> Option<AtlasGlyph> {
+        let gw = mask.width;
+        let gh = mask.height;
+        let alloc_w = gw as i32 + ATLAS_PAD * 2;
+        let alloc_h = gh as i32 + ATLAS_PAD * 2;
         let alloc = self
             .allocator
             .allocate(size2(alloc_w, alloc_h))
             .or_else(|| {
-                // Atlas full: evict and re-allocate cleanly.
                 self.clear();
                 self.allocator.allocate(size2(alloc_w, alloc_h))
             })?;
 
         let dst_x = (alloc.rectangle.min.x + ATLAS_PAD) as u32;
         let dst_y = (alloc.rectangle.min.y + ATLAS_PAD) as u32;
-        let gw = placement.width;
-        let gh = placement.height;
-        let darken = self.stem_darkening;
+        let darken = if mask.darken_stems {
+            self.stem_darkening
+        } else {
+            0.0
+        };
 
         for row in 0..gh {
             for col in 0..gw {
                 let dst_idx = (((dst_y + row) * self.width + (dst_x + col)) * 4) as usize;
                 match key.mode {
                     RasterMode::Grayscale => {
-                        let cov = raw_mask[(row * gw + col) as usize];
+                        let cov = mask.raw_mask[(row * gw + col) as usize];
                         let boosted = apply_stem_darkening(cov, darken);
                         self.pixels[dst_idx] = boosted;
                         self.pixels[dst_idx + 1] = boosted;
@@ -273,9 +365,9 @@ impl GlyphAtlas {
                     }
                     RasterMode::LcdSubpixel => {
                         let src_idx = ((row * gw + col) * 4) as usize;
-                        let r = apply_stem_darkening(raw_mask[src_idx], darken);
-                        let g = apply_stem_darkening(raw_mask[src_idx + 1], darken);
-                        let b = apply_stem_darkening(raw_mask[src_idx + 2], darken);
+                        let r = apply_stem_darkening(mask.raw_mask[src_idx], darken);
+                        let g = apply_stem_darkening(mask.raw_mask[src_idx + 1], darken);
+                        let b = apply_stem_darkening(mask.raw_mask[src_idx + 2], darken);
                         self.pixels[dst_idx] = r;
                         self.pixels[dst_idx + 1] = g;
                         self.pixels[dst_idx + 2] = b;
@@ -285,19 +377,13 @@ impl GlyphAtlas {
             }
         }
 
-        // zeno 0.3.3 has an upstream bug in `Mask::origin(Origin::BottomLeft)` when auto-sizing:
-        // it adds `self.height` (0) instead of `placement.height`, so `placement.top` equals
-        // `bounds.min.y` (the glyph bottom). Adding `placement.height` restores the true
-        // baseline-to-top distance `bounds.max.y`.
-        let true_placement_top = placement.top + placement.height as i32;
-
         let entry = AtlasGlyph {
             atlas_x: dst_x,
             atlas_y: dst_y,
             width: gw,
             height: gh,
-            placement_left: placement.left,
-            placement_top: true_placement_top,
+            placement_left: mask.placement_left,
+            placement_top: mask.placement_top,
             is_lcd: key.mode == RasterMode::LcdSubpixel,
         };
         self.cache.insert(key, entry);

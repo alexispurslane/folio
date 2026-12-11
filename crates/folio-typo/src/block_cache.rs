@@ -37,6 +37,24 @@ pub const BULLET_INDENT_PX: f32 = 22.0;
 /// Horizontal text indent in logical pixels for `BlockData::NumberedItem`.
 pub const NUMBERED_INDENT_PX: f32 = 26.0;
 
+/// Inner horizontal padding (each side) of a rendered GFM callout box in logical pixels.
+pub const CALLOUT_PAD_X_PX: f32 = 14.0;
+
+/// Vertical offset from a GFM callout block's top edge to its body prose origin in logical pixels.
+pub const CALLOUT_HEADER_H_PX: f32 = 34.0;
+
+/// Inner bottom padding inside a rendered GFM callout box in logical pixels.
+pub const CALLOUT_BOTTOM_PAD_PX: f32 = 12.0;
+
+/// Vertical gap below a rendered GFM callout box before the next block in logical pixels.
+pub const CALLOUT_BLOCK_GAP_PX: f32 = 12.0;
+
+/// Computes the total block height (box + bottom gap) for a GFM callout given its shaped body.
+pub fn callout_total_height(laid: &PositionedParagraph, font_size_px: f32) -> f32 {
+    let body_h = (laid.total_height - laid.paragraph_gap_px).max(font_size_px * 1.45);
+    CALLOUT_HEADER_H_PX + body_h + CALLOUT_BOTTOM_PAD_PX + CALLOUT_BLOCK_GAP_PX
+}
+
 /// Clamps the base document typography config to the active pane width and normalizes
 /// `display_scale = 1.0` so both the UI renderer and the offscreen worker derive identical
 /// line measures.
@@ -64,6 +82,10 @@ pub fn effective_block_typography(
         BlockData::Text { .. } | BlockData::Heading { .. } => Some(cfg),
         BlockData::Quote { .. } => {
             cfg.measure_px = (cfg.measure_px - QUOTE_INDENT_PX).max(160.0);
+            Some(cfg)
+        }
+        BlockData::Callout { .. } => {
+            cfg.measure_px = (cfg.measure_px - CALLOUT_PAD_X_PX * 2.0).max(160.0);
             Some(cfg)
         }
         BlockData::BulletItem { .. } => {

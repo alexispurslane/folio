@@ -213,6 +213,7 @@ impl<Message> UnifiedDocumentMap<Message> {
 }
 
 struct DrawPalette {
+    palette: ThemePalette,
     ink: Color,
     muted_ink: Color,
     pill_normal: Color,
@@ -874,6 +875,44 @@ fn draw_item<Renderer>(
                 draw_pill(renderer, pill, origin, dp);
             }
         }
+        DocumentMapItemVisual::Callout { kind, x, width } => {
+            let colors = dp.palette.callout_colors(kind);
+            let rect = Rectangle::new(
+                Point::new(bounds.x + x, bounds.y + item.y_top),
+                Size::new(width, (item.y_bot - item.y_top).max(14.0)),
+            );
+            fill_bordered_quad(
+                renderer,
+                rect,
+                Color::from_rgba(
+                    colors.surface_tint[0],
+                    colors.surface_tint[1],
+                    colors.surface_tint[2],
+                    colors.surface_tint[3],
+                ),
+                Color::from_rgba(
+                    colors.border[0],
+                    colors.border[1],
+                    colors.border[2],
+                    colors.border[3],
+                ),
+                3.5,
+            );
+            fill_simple_quad(
+                renderer,
+                Rectangle::new(Point::new(rect.x + 5.0, rect.y + 3.0), Size::new(14.0, 2.0)),
+                Color::from_rgba(
+                    colors.accent[0],
+                    colors.accent[1],
+                    colors.accent[2],
+                    colors.accent[3],
+                ),
+                1.0,
+            );
+            for pill in pills {
+                draw_pill(renderer, pill, origin, dp);
+            }
+        }
         DocumentMapItemVisual::BulletItem { marker_x } => {
             fill_simple_quad(
                 renderer,
@@ -1349,6 +1388,7 @@ where
         }
 
         let dp = DrawPalette {
+            palette: p,
             ink: to_color(p.ink, 1.0),
             muted_ink: to_color(p.muted_ink, 1.0),
             pill_normal: to_color(p.muted_ink, 0.30),

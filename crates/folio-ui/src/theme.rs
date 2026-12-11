@@ -100,6 +100,50 @@ impl PaperTheme {
     }
 }
 
+/// Theme-derived colors for a GFM callout block (`[!NOTE]` .. `[!CAUTION]`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CalloutVisualColors {
+    pub accent: [f32; 4],
+    pub surface_tint: [f32; 4],
+    pub border: [f32; 4],
+}
+
+fn mix_rgb(base: [f32; 4], tint: [f32; 4], weight: f32) -> [f32; 4] {
+    let inv = 1.0 - weight;
+    [
+        base[0] * inv + tint[0] * weight,
+        base[1] * inv + tint[1] * weight,
+        base[2] * inv + tint[2] * weight,
+        1.0,
+    ]
+}
+
+impl ThemePalette {
+    /// Returns accessible accent, soft background tint, and 1 px border colors for a GFM callout.
+    pub fn callout_colors(self, kind: folio_core::CalloutKind) -> CalloutVisualColors {
+        let dark = (0.2126 * self.paper[0] + 0.7152 * self.paper[1] + 0.0722 * self.paper[2]) < 0.4;
+        let accent = match (kind, dark) {
+            (folio_core::CalloutKind::Note, false) => [0.145, 0.388, 0.855, 1.0],
+            (folio_core::CalloutKind::Note, true) => [0.455, 0.706, 0.988, 1.0],
+            (folio_core::CalloutKind::Tip, false) => [0.118, 0.510, 0.306, 1.0],
+            (folio_core::CalloutKind::Tip, true) => [0.353, 0.784, 0.545, 1.0],
+            (folio_core::CalloutKind::Important, false) => [0.478, 0.255, 0.745, 1.0],
+            (folio_core::CalloutKind::Important, true) => [0.729, 0.545, 0.973, 1.0],
+            (folio_core::CalloutKind::Warning, false) => [0.690, 0.435, 0.055, 1.0],
+            (folio_core::CalloutKind::Warning, true) => [0.933, 0.690, 0.255, 1.0],
+            (folio_core::CalloutKind::Caution, false) => [0.773, 0.188, 0.188, 1.0],
+            (folio_core::CalloutKind::Caution, true) => [0.957, 0.435, 0.435, 1.0],
+        };
+        let tint_w = if dark { 0.11 } else { 0.075 };
+        let border_w = if dark { 0.34 } else { 0.28 };
+        CalloutVisualColors {
+            accent,
+            surface_tint: mix_rgb(self.paper, accent, tint_w),
+            border: mix_rgb(self.paper, accent, border_w),
+        }
+    }
+}
+
 /// sRGB floating-point `[r, g, b, a]` colors shared by the wgpu renderer and Iced chrome.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ThemePalette {

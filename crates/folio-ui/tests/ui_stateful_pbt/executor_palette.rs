@@ -253,6 +253,11 @@ fn is_block_structure_cmd(cmd: PaletteCommandId) -> bool {
             | PaletteCommandId::TurnIntoHeading1
             | PaletteCommandId::TurnIntoHeading2
             | PaletteCommandId::TurnIntoQuote
+            | PaletteCommandId::TurnIntoCalloutNote
+            | PaletteCommandId::TurnIntoCalloutTip
+            | PaletteCommandId::TurnIntoCalloutImportant
+            | PaletteCommandId::TurnIntoCalloutWarning
+            | PaletteCommandId::TurnIntoCalloutCaution
             | PaletteCommandId::TurnIntoBullet
             | PaletteCommandId::InsertHorizontalRule
     )
@@ -500,6 +505,21 @@ fn apply_edit_or_block_to_model(
         }
         PaletteCommandId::TurnIntoQuote => {
             convert_and_sync(model, guard.active_block, BlockType::Quote);
+        }
+        PaletteCommandId::TurnIntoCalloutNote => {
+            convert_and_sync(model, guard.active_block, BlockType::CalloutNote);
+        }
+        PaletteCommandId::TurnIntoCalloutTip => {
+            convert_and_sync(model, guard.active_block, BlockType::CalloutTip);
+        }
+        PaletteCommandId::TurnIntoCalloutImportant => {
+            convert_and_sync(model, guard.active_block, BlockType::CalloutImportant);
+        }
+        PaletteCommandId::TurnIntoCalloutWarning => {
+            convert_and_sync(model, guard.active_block, BlockType::CalloutWarning);
+        }
+        PaletteCommandId::TurnIntoCalloutCaution => {
+            convert_and_sync(model, guard.active_block, BlockType::CalloutCaution);
         }
         PaletteCommandId::TurnIntoBullet => {
             convert_and_sync(model, guard.active_block, BlockType::BulletItem);

@@ -1,6 +1,6 @@
-use super::block::{BlockData, BlockType, DocPos, make_block_with_text};
+use super::block::{BlockData, BlockType, CalloutKind, DocPos, make_block_with_text};
 use super::block_text::BlockText;
-use super::markdown_blocks::parse_single_line_or_text;
+use super::markdown_blocks::{parse_gfm_callout_marker, parse_single_line_or_text};
 use super::{BlockUndoOp, DocumentBuffer, EditOutcome, SpliceOp, TextEditUndo, UndoRecord};
 use std::collections::HashSet;
 use std::ops::Range;
@@ -171,51 +171,8 @@ impl DocumentBuffer {
             return self.replace_range(pos..pos, "\n", pos);
         }
 
-        // Check Markdown block-trigger shortcuts on Enter (`---`, `$$`, ```lang) in Text blocks.
-        if let BlockData::Text { ref text } = data
-            && text.len_bytes() <= 64
-        {
-            let owned = text.to_string();
-            let trimmed = owned.trim();
-            if trimmed == "---" || trimmed == "***" || trimmed == "___" {
-                return self.splice_with_undo(SpliceOp {
-                    start: block_idx,
-                    remove_count: 1,
-                    inserted: vec![
-                        BlockData::Divider,
-                        BlockData::Text {
-                            text: BlockText::new(),
-                        },
-                    ],
-                    cursor_before: pos,
-                    cursor_after: DocPos::new(block_idx + 1, 0),
-                });
-            }
-            if trimmed == "$$" {
-                return self.splice_with_undo(SpliceOp {
-                    start: block_idx,
-                    remove_count: 1,
-                    inserted: vec![BlockData::Latex {
-                        tex: BlockText::new(),
-                    }],
-                    cursor_before: pos,
-                    cursor_after: DocPos::new(block_idx, 0),
-                });
-            }
-            if let Some(rest) = trimmed.strip_prefix("```")
-                && !rest.contains('`')
-            {
-                return self.splice_with_undo(SpliceOp {
-                    start: block_idx,
-                    remove_count: 1,
-                    inserted: vec![BlockData::Code {
-                        language: rest.trim().to_owned(),
-                        code: BlockText::new(),
-                    }],
-                    cursor_before: pos,
-                    cursor_after: DocPos::new(block_idx, 0),
-                });
-            }
+        if let Some(outcome) = self.try_enter_block_shortcut(block_idx, &data, pos) {
+            return outcome;
         }
 
         if matches!(
@@ -223,6 +180,7 @@ impl DocumentBuffer {
             BlockData::BulletItem { ref text }
                 | BlockData::NumberedItem { ref text }
                 | BlockData::Quote { ref text }
+                | BlockData::Callout { ref text, .. }
                 if text.len_bytes() == 0
         ) {
             return self.splice_with_undo(SpliceOp {
@@ -297,6 +255,86 @@ impl DocumentBuffer {
         })
     }
 
+    fn try_enter_block_shortcut(
+        &mut self,
+        block_idx: usize,
+        data: &BlockData,
+        pos: DocPos,
+    ) -> Option<EditOutcome> {
+        match data {
+            BlockData::Text { text } if text.len_bytes() <= 64 => {
+                let owned = text.to_string();
+                let trimmed = owned.trim();
+                if trimmed == "---" || trimmed == "***" || trimmed == "___" {
+                    return Some(self.splice_with_undo(SpliceOp {
+                        start: block_idx,
+                        remove_count: 1,
+                        inserted: vec![
+                            BlockData::Divider,
+                            BlockData::Text {
+                                text: BlockText::new(),
+                            },
+                        ],
+                        cursor_before: pos,
+                        cursor_after: DocPos::new(block_idx + 1, 0),
+                    }));
+                }
+                if trimmed == "$$" {
+                    return Some(self.splice_with_undo(SpliceOp {
+                        start: block_idx,
+                        remove_count: 1,
+                        inserted: vec![BlockData::Latex {
+                            tex: BlockText::new(),
+                        }],
+                        cursor_before: pos,
+                        cursor_after: DocPos::new(block_idx, 0),
+                    }));
+                }
+                if let Some(rest) = trimmed.strip_prefix("```")
+                    && !rest.contains('`')
+                {
+                    return Some(self.splice_with_undo(SpliceOp {
+                        start: block_idx,
+                        remove_count: 1,
+                        inserted: vec![BlockData::Code {
+                            language: rest.trim().to_owned(),
+                            code: BlockText::new(),
+                        }],
+                        cursor_before: pos,
+                        cursor_after: DocPos::new(block_idx, 0),
+                    }));
+                }
+                if let Some(after_gt) = trimmed.strip_prefix('>')
+                    && let Some((kind, rest)) = parse_gfm_callout_marker(after_gt)
+                {
+                    return Some(self.splice_with_undo(SpliceOp {
+                        start: block_idx,
+                        remove_count: 1,
+                        inserted: vec![BlockData::callout(kind, rest)],
+                        cursor_before: pos,
+                        cursor_after: DocPos::new(block_idx, rest.len()),
+                    }));
+                }
+                None
+            }
+            BlockData::Quote { text } if text.len_bytes() <= 32 => {
+                let owned = text.to_string();
+                let (kind, rest) = parse_gfm_callout_marker(owned.trim())?;
+                if !rest.is_empty() {
+                    return None;
+                }
+                Some(self.splice_with_undo(SpliceOp {
+                    start: block_idx,
+                    remove_count: 1,
+                    inserted: vec![BlockData::callout(kind, "")],
+                    cursor_before: pos,
+                    cursor_after: DocPos::new(block_idx, 0),
+                }))
+            }
+            _ => None,
+        }
+    }
+
     pub fn exit_block_below(&mut self, pos: DocPos) -> EditOutcome {
         let pos = self.clamp_pos(pos);
         self.commit_transient_edit(pos.block);
@@ -335,6 +373,7 @@ impl DocumentBuffer {
                 | BlockData::BulletItem { .. }
                 | BlockData::NumberedItem { .. }
                 | BlockData::Quote { .. }
+                | BlockData::Callout { .. }
         ) {
             let plain = data.editable_block_text().into_owned();
             return self.splice_with_undo(SpliceOp {
@@ -525,39 +564,40 @@ impl DocumentBuffer {
         }
     }
 
-    /// Auto-converts Markdown block prefixes (`# `..`###### `, `- `, `* `, `+ `, `1. `, `> `)
-    /// at the start of a `Text` block immediately after typing a space.
+    /// Auto-converts Markdown block prefixes (`# `..`###### `, `- `, `* `, `+ `, `1. `, `> `,
+    /// GFM callout markers `[!NOTE] `..`[!CAUTION] ` inside `Quote`, and `> [!NOTE] ` / `!note `
+    /// in `Text`) immediately after typing a space.
     pub fn try_markdown_prefix_shortcut(&mut self, pos: DocPos) -> Option<EditOutcome> {
         let pos = self.clamp_pos(pos);
-        if pos.offset > 10 {
+        if pos.offset > 16 {
             return None;
         }
-        let BlockData::Text { ref text } = self.block(pos.block).data else {
-            return None;
-        };
-        let prefix = text.slice_string(0..pos.offset);
-        let (target, strip_len) = match prefix.as_str() {
-            "# " => (BlockType::Heading1, 2),
-            "## " => (BlockType::Heading2, 3),
-            "### " => (BlockType::Heading3, 4),
-            "#### " => (BlockType::Heading4, 5),
-            "##### " => (BlockType::Heading5, 6),
-            "###### " => (BlockType::Heading6, 7),
-            "- " | "* " | "+ " => (BlockType::BulletItem, 2),
-            "> " => (BlockType::Quote, 2),
-            _ => {
-                if let Some(num) = prefix.strip_suffix(". ")
-                    && !num.is_empty()
-                    && num.bytes().all(|b| b.is_ascii_digit())
-                {
-                    (BlockType::NumberedItem, prefix.len())
-                } else {
+        let (target, strip_len, remainder) = match &self.block(pos.block).data {
+            BlockData::Quote { text } => {
+                let prefix = text.slice_string(0..pos.offset);
+                let marker = prefix.strip_suffix(' ')?;
+                let (kind, rest) = parse_gfm_callout_marker(marker)?;
+                if !rest.is_empty() {
                     return None;
                 }
+                (
+                    kind.block_type(),
+                    pos.offset,
+                    text.byte_slice(pos.offset..text.len_bytes()),
+                )
             }
+            BlockData::Text { text } => {
+                let prefix = text.slice_string(0..pos.offset);
+                let (target, strip_len) = match_text_prefix_shortcut(&prefix)?;
+                (
+                    target,
+                    strip_len,
+                    text.byte_slice(strip_len..text.len_bytes()),
+                )
+            }
+            _ => return None,
         };
-
-        let remainder = text.byte_slice(strip_len..text.len_bytes());
+        let _ = strip_len;
         let converted = make_block_with_text(target, &target.default_data(), remainder);
         Some(self.splice_with_undo(SpliceOp {
             start: pos.block,
@@ -1043,5 +1083,40 @@ impl DocumentBuffer {
         sorted.sort_unstable();
         sorted.dedup();
         sorted
+    }
+}
+
+fn match_text_prefix_shortcut(prefix: &str) -> Option<(BlockType, usize)> {
+    match prefix {
+        "# " => Some((BlockType::Heading1, 2)),
+        "## " => Some((BlockType::Heading2, 3)),
+        "### " => Some((BlockType::Heading3, 4)),
+        "#### " => Some((BlockType::Heading4, 5)),
+        "##### " => Some((BlockType::Heading5, 6)),
+        "###### " => Some((BlockType::Heading6, 7)),
+        "- " | "* " | "+ " => Some((BlockType::BulletItem, 2)),
+        "> " => Some((BlockType::Quote, 2)),
+        _ => {
+            if let Some(num) = prefix.strip_suffix(". ")
+                && !num.is_empty()
+                && num.bytes().all(|b| b.is_ascii_digit())
+            {
+                return Some((BlockType::NumberedItem, prefix.len()));
+            }
+            if let Some(body) = prefix.strip_suffix(' ') {
+                if let Some(after_gt) = body.strip_prefix('>')
+                    && let Some((kind, rest)) = parse_gfm_callout_marker(after_gt)
+                    && rest.is_empty()
+                {
+                    return Some((kind.block_type(), prefix.len()));
+                }
+                if let Some(tag) = body.strip_prefix('!')
+                    && let Some(kind) = CalloutKind::from_gfm_tag(tag)
+                {
+                    return Some((kind.block_type(), prefix.len()));
+                }
+            }
+            None
+        }
     }
 }

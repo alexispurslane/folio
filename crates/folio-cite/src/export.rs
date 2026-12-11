@@ -297,6 +297,20 @@ pub fn export_markdown(doc: &DocumentBuffer, formatted: &FormattedDocumentCitati
                     .collect::<Vec<_>>()
                     .join("\n")
             }
+            BlockData::Callout { kind, .. } => {
+                let raw = data.editable_text();
+                let body = folio_core::replace_inline_citations(&raw, &mut format_occ);
+                if body.is_empty() {
+                    format!("> [!{}]", kind.gfm_tag())
+                } else {
+                    let quoted = body
+                        .lines()
+                        .map(|l| format!("> {l}"))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    format!("> [!{}]\n{quoted}", kind.gfm_tag())
+                }
+            }
             _ => data.to_markdown(numbered_ordinal),
         };
         blocks_out.push(rendered_block);
@@ -422,6 +436,15 @@ pub fn export_html(
                 let proj = folio_core::project_block_data(data, None, resolve);
                 body.push_str(&format!(
                     "<blockquote>{}</blockquote>\n",
+                    escape_html(proj.display_text.trim())
+                ));
+            }
+            BlockData::Callout { kind, .. } => {
+                let proj = folio_core::project_block_data(data, None, resolve);
+                let tag_lower = kind.gfm_tag().to_ascii_lowercase();
+                body.push_str(&format!(
+                    "<div class=\"callout callout-{tag_lower}\"><strong>{}</strong><p>{}</p></div>\n",
+                    kind.label(),
                     escape_html(proj.display_text.trim())
                 ));
             }

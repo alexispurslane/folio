@@ -16,7 +16,7 @@ pub use virtual_map::{
 pub use widget::{UnifiedDocumentMap, UnifiedDocumentMapHandlers, UnifiedDocumentMapView};
 
 use crate::match_review::{MatchAnchor, MatchMinimapWord};
-use folio_core::{BlockData, DocumentBuffer};
+use folio_core::{BlockData, CalloutKind, DocumentBuffer};
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 
@@ -46,6 +46,7 @@ pub enum DocumentMapBlockKind {
     Heading { level: u8, title: String },
     Paragraph,
     Quote,
+    Callout { kind: CalloutKind },
     BulletItem,
     NumberedItem,
     Code { line_count: u8 },
@@ -101,6 +102,11 @@ pub enum DocumentMapItemVisual {
     Paragraph,
     Quote {
         bar_x: f32,
+    },
+    Callout {
+        kind: CalloutKind,
+        x: f32,
+        width: f32,
     },
     BulletItem {
         marker_x: f32,
@@ -255,6 +261,7 @@ pub(super) fn classify_block_kind(
         }
         BlockData::Text { .. } => DocumentMapBlockKind::Paragraph,
         BlockData::Quote { .. } => DocumentMapBlockKind::Quote,
+        BlockData::Callout { kind, .. } => DocumentMapBlockKind::Callout { kind: *kind },
         BlockData::BulletItem { .. } => DocumentMapBlockKind::BulletItem,
         BlockData::NumberedItem { .. } => DocumentMapBlockKind::NumberedItem,
         BlockData::Code { code, .. } => {
@@ -312,6 +319,7 @@ pub fn build_document_map(
         let words = match kind {
             DocumentMapBlockKind::Paragraph
             | DocumentMapBlockKind::Quote
+            | DocumentMapBlockKind::Callout { .. }
             | DocumentMapBlockKind::BulletItem
             | DocumentMapBlockKind::NumberedItem
             | DocumentMapBlockKind::BibliographyEntry => {
@@ -536,6 +544,30 @@ pub(super) fn build_body_item(
             );
             (bot, DocumentMapItemVisual::Quote { bar_x })
         }
+        DocumentMapBlockKind::Callout { kind } => {
+            let inner_x = spec.block_x + 6.0;
+            let inner_max = (spec.max_x - 6.0).max(inner_x + 20.0);
+            let pills_top = y_top + 6.0;
+            let pills_bot = layout_word_pills(
+                spec.words,
+                PillWrapSpec {
+                    start_x: inner_x,
+                    wrap_x: inner_x,
+                    max_x: inner_max,
+                },
+                pills_top,
+                pills,
+            );
+            let bot = (pills_bot + 5.0).max(y_top + 16.0);
+            (
+                bot,
+                DocumentMapItemVisual::Callout {
+                    kind: *kind,
+                    x: spec.block_x,
+                    width: avail_w,
+                },
+            )
+        }
         DocumentMapBlockKind::BulletItem => {
             let marker_x = spec.block_x + 1.0;
             let pills_x = spec.block_x + 8.0;
@@ -579,56 +611,7 @@ pub(super) fn build_body_item(
             );
             (bot, DocumentMapItemVisual::BibliographyEntry)
         }
-        DocumentMapBlockKind::Code { line_count } => {
-            let vis_lines = (*line_count).clamp(2, 5);
-            let h = 8.0 + f32::from(vis_lines) * 4.5;
-            (
-                y_top + h,
-                DocumentMapItemVisual::Code {
-                    x: spec.block_x,
-                    width: avail_w,
-                    line_count: *line_count,
-                },
-            )
-        }
-        DocumentMapBlockKind::Latex => (
-            y_top + 16.0,
-            DocumentMapItemVisual::Latex {
-                x: spec.block_x,
-                width: avail_w,
-            },
-        ),
-        DocumentMapBlockKind::Table { rows, cols } => {
-            let vis_rows = (*rows).clamp(1, 4);
-            let h = 2.0 + f32::from(vis_rows + 1) * 5.5;
-            (
-                y_top + h,
-                DocumentMapItemVisual::Table {
-                    x: spec.block_x,
-                    width: avail_w,
-                    rows: *rows,
-                    cols: *cols,
-                },
-            )
-        }
-        DocumentMapBlockKind::Image { aspect_x100 } => {
-            let w = (avail_w * 0.68).clamp(48.0, 140.0);
-            let h = (w * 100.0 / f32::from(*aspect_x100)).clamp(18.0, 38.0);
-            (
-                y_top + h,
-                DocumentMapItemVisual::Image {
-                    x: spec.block_x,
-                    width: w,
-                    height: h,
-                },
-            )
-        }
-        DocumentMapBlockKind::Divider => {
-            let w = (avail_w * 0.45).max(32.0);
-            let x = spec.block_x + (avail_w - w) * 0.5;
-            (y_top + 9.0, DocumentMapItemVisual::Divider { x, width: w })
-        }
-        DocumentMapBlockKind::Heading { .. } => return None,
+        other => layout_non_prose_map_item(other, spec.block_x, avail_w, y_top)?,
     };
 
     let item = DocumentMapItem {
@@ -645,6 +628,66 @@ pub(super) fn build_body_item(
         visual,
     };
     Some((item, y_bot + BLOCK_GAP))
+}
+
+fn layout_non_prose_map_item(
+    kind: &DocumentMapBlockKind,
+    block_x: f32,
+    avail_w: f32,
+    y_top: f32,
+) -> Option<(f32, DocumentMapItemVisual)> {
+    match kind {
+        DocumentMapBlockKind::Code { line_count } => {
+            let vis_lines = (*line_count).clamp(2, 5);
+            let h = 8.0 + f32::from(vis_lines) * 4.5;
+            Some((
+                y_top + h,
+                DocumentMapItemVisual::Code {
+                    x: block_x,
+                    width: avail_w,
+                    line_count: *line_count,
+                },
+            ))
+        }
+        DocumentMapBlockKind::Latex => Some((
+            y_top + 16.0,
+            DocumentMapItemVisual::Latex {
+                x: block_x,
+                width: avail_w,
+            },
+        )),
+        DocumentMapBlockKind::Table { rows, cols } => {
+            let vis_rows = (*rows).clamp(1, 4);
+            let h = 2.0 + f32::from(vis_rows + 1) * 5.5;
+            Some((
+                y_top + h,
+                DocumentMapItemVisual::Table {
+                    x: block_x,
+                    width: avail_w,
+                    rows: *rows,
+                    cols: *cols,
+                },
+            ))
+        }
+        DocumentMapBlockKind::Image { aspect_x100 } => {
+            let w = (avail_w * 0.68).clamp(48.0, 140.0);
+            let h = (w * 100.0 / f32::from(*aspect_x100)).clamp(18.0, 38.0);
+            Some((
+                y_top + h,
+                DocumentMapItemVisual::Image {
+                    x: block_x,
+                    width: w,
+                    height: h,
+                },
+            ))
+        }
+        DocumentMapBlockKind::Divider => {
+            let w = (avail_w * 0.45).max(32.0);
+            let x = block_x + (avail_w - w) * 0.5;
+            Some((y_top + 9.0, DocumentMapItemVisual::Divider { x, width: w }))
+        }
+        _ => None,
+    }
 }
 
 struct LayoutCursor<'a> {

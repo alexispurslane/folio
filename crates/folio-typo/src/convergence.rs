@@ -4,7 +4,8 @@
 //! for O(1) root pointer swaps on the UI thread).
 
 use crate::block_cache::{
-    BlockCacheKey, DEFAULT_SHAPED_LIMIT, SharedBlockCache, effective_block_typography,
+    BlockCacheKey, DEFAULT_SHAPED_LIMIT, SharedBlockCache, callout_total_height,
+    effective_block_typography,
 };
 use crate::fonts::FontLibrary;
 use crate::layout::{ParagraphLayoutEngine, TypographyConfig};
@@ -558,13 +559,21 @@ where
             };
         let key = BlockCacheKey::new(block.generation, effective_labels_epoch, &block_typo);
         if let Some((_, existing_laid)) = cache.peek_shaped(key) {
-            return existing_laid.total_height;
+            return if matches!(block.data, BlockData::Callout { .. }) {
+                callout_total_height(&existing_laid, block_typo.font_size_px)
+            } else {
+                existing_laid.total_height
+            };
         }
         let proj = Arc::new(project_block_data(&block.data, None, |items| {
             resolve_citation_label(items, &job.citation_labels)
         }));
         let laid = engine.layout_projection_cached(&proj, &block_typo);
-        let height_px = laid.total_height;
+        let height_px = if matches!(block.data, BlockData::Callout { .. }) {
+            callout_total_height(&laid, block_typo.font_size_px)
+        } else {
+            laid.total_height
+        };
         cache.insert_worker_shaped(key, proj, laid);
         return height_px;
     }

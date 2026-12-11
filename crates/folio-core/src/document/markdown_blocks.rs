@@ -1,4 +1,4 @@
-use super::block::{BlockData, parse_image_markdown};
+use super::block::{BlockData, CalloutKind, parse_image_markdown};
 use super::block_text::BlockText;
 use std::thread;
 
@@ -53,6 +53,9 @@ pub(super) fn parse_single_line_or_text(line: &str) -> BlockData {
         return BlockData::numbered_item(body);
     }
     if let Some(body) = trimmed.strip_prefix("> ") {
+        if let Some((kind, rest)) = parse_gfm_callout_marker(body) {
+            return BlockData::callout(kind, rest);
+        }
         return BlockData::quote(body);
     }
     if let Some((alt, path)) = parse_image_markdown(trimmed) {
@@ -398,8 +401,26 @@ fn parse_blockquote_block(lines: &[&str], i: &mut usize) -> BlockData {
         *i += 1;
     }
     let slice = &lines[start..*i];
+    let first_body = strip_quote_prefix(slice[0].trim());
+    if let Some((kind, first_rest)) = parse_gfm_callout_marker(first_body) {
+        let mut body = String::new();
+        if !first_rest.is_empty() {
+            body.push_str(first_rest);
+        }
+        for raw in &slice[1..] {
+            let piece = strip_quote_prefix(raw.trim());
+            if piece.is_empty() {
+                continue;
+            }
+            if !body.is_empty() {
+                body.push(' ');
+            }
+            body.push_str(piece);
+        }
+        return BlockData::callout(kind, body);
+    }
     if slice.len() == 1 {
-        return BlockData::quote(strip_quote_prefix(slice[0].trim()));
+        return BlockData::quote(first_body);
     }
     let mut joined = String::new();
     for (idx, raw) in slice.iter().enumerate() {
@@ -409,6 +430,23 @@ fn parse_blockquote_block(lines: &[&str], i: &mut usize) -> BlockData {
         joined.push_str(strip_quote_prefix(raw.trim()));
     }
     BlockData::quote(joined)
+}
+
+/// Parses a GFM alert header (`[!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`, `[!CAUTION]`)
+/// at the start of a blockquote line, returning `(kind, trailing_body_text)`.
+pub(super) fn parse_gfm_callout_marker(s: &str) -> Option<(CalloutKind, &str)> {
+    let trimmed = s.trim_start();
+    let rest = trimmed.strip_prefix("[!")?;
+    let close = rest.find(']')?;
+    let kind = CalloutKind::from_gfm_tag(&rest[..close])?;
+    let after = &rest[close + 1..];
+    if after.is_empty() {
+        Some((kind, ""))
+    } else if after.as_bytes()[0].is_ascii_whitespace() {
+        Some((kind, after.trim_start()))
+    } else {
+        None
+    }
 }
 
 fn strip_quote_prefix(trimmed: &str) -> &str {

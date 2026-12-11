@@ -31,6 +31,7 @@ pub(super) struct ProseBlockSpec<'a> {
     pub(super) origin: (f32, f32),
     pub(super) is_dimmed: bool,
     pub(super) is_selected: bool,
+    pub(super) bg_override: Option<[f32; 4]>,
     pub(super) typo: &'a TypographyConfig,
 }
 
@@ -97,7 +98,8 @@ where
     };
     let spell_slice: &[SpellSpan] = spell_spans.as_deref().unwrap_or(&[]);
 
-    if spec.cursor_in_block.is_none()
+    if spec.bg_override.is_none()
+        && spec.cursor_in_block.is_none()
         && !has_selection_overlap
         && !has_search_overlap
         && focused_spell_range.is_none()
@@ -406,7 +408,7 @@ fn emit_live_prose_line<F>(
         } else if g.style.is_code() {
             ctx.palette.code_bg
         } else {
-            ctx.palette.paper
+            spec.bg_override.unwrap_or(ctx.palette.paper)
         };
         let fg = choose_glyph_color(g.style, spec.is_dimmed || dimmed_sentence, &ctx.palette);
         let draw_style = GlyphDrawStyle {

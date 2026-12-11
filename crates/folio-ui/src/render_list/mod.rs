@@ -4,16 +4,19 @@
 
 mod blocks;
 mod decorations;
+mod icons_vec;
 mod prose;
 
 use crate::theme::{PaperTheme, ThemePalette};
 use bytemuck::{Pod, Zeroable};
 use folio_core::{
-    BlockData, BlockType, CitationToken, DocPos, DocumentBuffer, EditorSession, SearchMatchSpan,
+    BlockData, BlockType, CalloutKind, CitationToken, DocPos, DocumentBuffer, EditorSession,
+    SearchMatchSpan,
 };
 use folio_spell::{ActiveWordGhost, SharedSpellCache};
 use folio_typo::{
-    AlignmentMode, ArticleFont, BULLET_INDENT_PX, GlyphAtlas, MathLayoutEngine, NUMBERED_INDENT_PX,
+    AlignmentMode, ArticleFont, BULLET_INDENT_PX, CALLOUT_BLOCK_GAP_PX, CALLOUT_BOTTOM_PAD_PX,
+    CALLOUT_HEADER_H_PX, CALLOUT_PAD_X_PX, GlyphAtlas, MathLayoutEngine, NUMBERED_INDENT_PX,
     ParagraphLayoutEngine, QUOTE_INDENT_PX, RasterMode, Rect, SharedBlockCache, TypographyConfig,
     clamped_frame_typography, effective_block_typography,
 };
@@ -25,7 +28,7 @@ use self::blocks::{
     FramedBlockSpec, ImageBlockSpec, render_framed_editable_block, render_gfm_table,
     render_image_block, render_latex_display,
 };
-use self::decorations::{GlyphDrawStyle, QuadSink};
+use self::decorations::{GlyphDrawStyle, QuadSink, VectorIconDraw};
 use self::prose::{ProseBlockSpec, render_prose_block};
 
 /// GPU instance vertex payload shared by solid rectangles (`kind = 0`), grayscale glyphs
@@ -367,6 +370,7 @@ pub fn block_content_insets(data: &BlockData, focused: bool) -> (f32, f32) {
         BlockData::BulletItem { .. } => (BULLET_INDENT_PX, 0.0),
         BlockData::NumberedItem { .. } => (NUMBERED_INDENT_PX, 0.0),
         BlockData::Quote { .. } => (QUOTE_INDENT_PX, 0.0),
+        BlockData::Callout { .. } => (CALLOUT_PAD_X_PX, CALLOUT_HEADER_H_PX),
         BlockData::Code { .. } => (14.0, 14.0),
         BlockData::Latex { .. } if focused => (14.0, 14.0),
         BlockData::Table { .. } if focused => (14.0, 14.0),
@@ -468,6 +472,12 @@ impl<F> FrameContext<'_, F> {
             panel_search,
         }
     }
+}
+
+struct ProsePlacement {
+    origin: (f32, f32),
+    cursor_in_block: Option<usize>,
+    bg_override: Option<[f32; 4]>,
 }
 
 struct BlockPassState {
@@ -780,6 +790,7 @@ where
             }
             BlockData::Image { alt, path, .. } => self.render_image_variant(alt, path, state),
             BlockData::Quote { .. } => self.render_quote_block(block, state),
+            BlockData::Callout { kind, .. } => self.render_callout_block(block, *kind, state),
             BlockData::BulletItem { .. } => self.render_bullet_block(block, state),
             BlockData::NumberedItem { .. } => self.render_numbered_block(doc, block, state),
             BlockData::BibliographyEntry { .. } => self.render_bibliography_block(block, state),
@@ -788,7 +799,11 @@ where
                 self.render_standard_prose(
                     block,
                     state,
-                    (self.margin_x, state.cursor_in_block),
+                    ProsePlacement {
+                        origin: (self.margin_x, state.block_y),
+                        cursor_in_block: state.cursor_in_block,
+                        bg_override: None,
+                    },
                     &typo,
                 )
             }
@@ -934,7 +949,11 @@ where
         let h = self.render_standard_prose(
             block,
             state,
-            (self.margin_x + state.indent_x, state.cursor_in_block),
+            ProsePlacement {
+                origin: (self.margin_x + state.indent_x, state.block_y),
+                cursor_in_block: state.cursor_in_block,
+                bg_override: None,
+            },
             &q_typo,
         );
         let bar_h = (h - q_typo.font_size_px * 0.8).max(20.0);
@@ -949,6 +968,121 @@ where
             self.scale,
         );
         h
+    }
+
+    fn render_callout_block(
+        &mut self,
+        block: &folio_core::Block,
+        kind: CalloutKind,
+        state: &BlockPassState,
+    ) -> f32 {
+        let c_typo = effective_block_typography(&block.data, &self.frame_typo)
+            .expect("Callout must have prose typography");
+        let colors = self.palette.callout_colors(kind);
+        let measure = self.frame_typo.measure_px;
+
+        // Reserve the background fill quad first so glyphs and highlights paint on top of it,
+        // then patch its exact measured height after laying out the body prose.
+        let bg_slot = self.sink.quads.len();
+        self.sink.push_rect(
+            Rect {
+                x: self.margin_x,
+                y: state.block_y,
+                width: measure,
+                height: 0.0,
+            },
+            colors.surface_tint,
+            self.scale,
+        );
+
+        // Header row: crisp zeno vector icon + bold semantic label (`Note`, `Tip`, ...).
+        let (icon_id, stroke_w, cmds) = icons_vec::callout_icon_spec(kind);
+        let header_fg = if state.is_dimmed {
+            self.palette.dimmed_ink
+        } else {
+            colors.accent
+        };
+        let header_style = GlyphDrawStyle {
+            fg: header_fg,
+            bg: colors.surface_tint,
+            scale: self.scale,
+            raster_mode: self.params.raster_mode,
+        };
+        self.sink.emit_vector_icon(
+            VectorIconDraw {
+                icon_id,
+                size_logical: 14.0,
+                stroke_width_24: stroke_w,
+                commands: &cmds,
+            },
+            (self.margin_x + CALLOUT_PAD_X_PX, state.block_y + 11.0),
+            header_style,
+            self.atlas,
+        );
+
+        let mut hdr_typo = c_typo.clone();
+        hdr_typo.font_size_px = 12.5;
+        hdr_typo.alignment = AlignmentMode::RaggedRight;
+        hdr_typo.enable_hyphenation = false;
+        let label_data = BlockData::text(format!("**{}**", kind.label()));
+        let label_proj = folio_core::project_block_data(&label_data, None, |_| None);
+        let label_laid = self
+            .layout_engine
+            .layout_projection_cached(&label_proj, &hdr_typo);
+        if let Some(first_line) = label_laid.lines.first() {
+            for g in &first_line.glyphs {
+                self.sink.emit_positioned_glyph(
+                    g,
+                    (
+                        self.margin_x + CALLOUT_PAD_X_PX + 20.0,
+                        state.block_y + 9.0,
+                    ),
+                    header_style,
+                    self.atlas,
+                );
+            }
+        }
+
+        let prose_total_h = self.render_standard_prose(
+            block,
+            state,
+            ProsePlacement {
+                origin: (
+                    self.margin_x + CALLOUT_PAD_X_PX,
+                    state.block_y + CALLOUT_HEADER_H_PX,
+                ),
+                cursor_in_block: state.cursor_in_block,
+                bg_override: Some(colors.surface_tint),
+            },
+            &c_typo,
+        );
+        let para_gap = c_typo.font_size_px * 0.78;
+        let body_h = (prose_total_h - para_gap).max(c_typo.font_size_px * 1.45);
+        let box_h = CALLOUT_HEADER_H_PX + body_h + CALLOUT_BOTTOM_PAD_PX;
+
+        self.sink.quads[bg_slot].pos_size = [
+            self.margin_x * self.scale,
+            state.block_y * self.scale,
+            (measure * self.scale).max(1.0),
+            (box_h * self.scale).max(1.0),
+        ];
+
+        let border_col = if state.is_active {
+            colors.accent
+        } else {
+            colors.border
+        };
+        self.sink.push_frame_border(
+            Rect {
+                x: self.margin_x,
+                y: state.block_y,
+                width: measure,
+                height: box_h,
+            },
+            border_col,
+            self.scale,
+        );
+        box_h + CALLOUT_BLOCK_GAP_PX
     }
 
     fn render_bullet_block(&mut self, block: &folio_core::Block, state: &BlockPassState) -> f32 {
@@ -973,7 +1107,11 @@ where
         self.render_standard_prose(
             block,
             state,
-            (self.margin_x + state.indent_x, state.cursor_in_block),
+            ProsePlacement {
+                origin: (self.margin_x + state.indent_x, state.block_y),
+                cursor_in_block: state.cursor_in_block,
+                bg_override: None,
+            },
             &list_typo,
         )
     }
@@ -1023,7 +1161,11 @@ where
         self.render_standard_prose(
             block,
             state,
-            (self.margin_x + state.indent_x, state.cursor_in_block),
+            ProsePlacement {
+                origin: (self.margin_x + state.indent_x, state.block_y),
+                cursor_in_block: state.cursor_in_block,
+                bg_override: None,
+            },
             &list_typo,
         )
     }
@@ -1035,7 +1177,16 @@ where
     ) -> f32 {
         let bib_typo = effective_block_typography(&block.data, &self.frame_typo)
             .expect("BibliographyEntry must have prose typography");
-        let h = self.render_standard_prose(block, state, (self.margin_x, None), &bib_typo);
+        let h = self.render_standard_prose(
+            block,
+            state,
+            ProsePlacement {
+                origin: (self.margin_x, state.block_y),
+                cursor_in_block: None,
+                bg_override: None,
+            },
+            &bib_typo,
+        );
         if state.is_active {
             self.caret_viewport_rect = Rect {
                 x: self.margin_x,
@@ -1061,10 +1212,9 @@ where
         &mut self,
         block: &folio_core::Block,
         state: &BlockPassState,
-        origin_and_cursor: (f32, Option<usize>),
+        placement: ProsePlacement,
         typo: &TypographyConfig,
     ) -> f32 {
-        let (origin_x, cursor_in_block) = origin_and_cursor;
         let has_citations = if self.params.labels_epoch == 0 {
             false
         } else if let Some((doc_id, cache)) = self.citation_cache {
@@ -1086,10 +1236,11 @@ where
                 generation: block.generation,
                 effective_labels_epoch,
                 block_idx: state.block_idx,
-                cursor_in_block,
-                origin: (origin_x, state.block_y),
+                cursor_in_block: placement.cursor_in_block,
+                origin: placement.origin,
                 is_dimmed: state.is_dimmed,
                 is_selected: state.is_selected,
+                bg_override: placement.bg_override,
                 typo,
             },
         )

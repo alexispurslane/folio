@@ -425,3 +425,176 @@ fn parallel_markdown_parser_matches_sequential_across_fences_math_tables_and_leg
         );
     }
 }
+
+#[test]
+fn gfm_callouts_parse_serialize_roundtrip_and_convert_via_typing_shortcuts() {
+    use folio_core::CalloutKind;
+
+    let md = "\
+> [!NOTE]
+> Useful context for skimmers.
+
+> [!tip]
+> Prefer **explicit** invariants.
+> Second line joins cleanly.
+
+> [!IMPORTANT] Crucial information on one line.
+
+> [!WARNING]
+
+> [!CAUTION]
+> Irreversible operation.
+
+> [!UNKNOWN]
+> Stays a normal blockquote.
+";
+
+    let doc = DocumentBuffer::from_markdown(md);
+    doc.check_invariants();
+    assert_eq!(doc.block_count(), 6);
+    assert_eq!(
+        doc.block(0).data,
+        BlockData::callout(CalloutKind::Note, "Useful context for skimmers.")
+    );
+    assert_eq!(
+        doc.block(1).data,
+        BlockData::callout(
+            CalloutKind::Tip,
+            "Prefer **explicit** invariants. Second line joins cleanly."
+        )
+    );
+    assert_eq!(
+        doc.block(2).data,
+        BlockData::callout(CalloutKind::Important, "Crucial information on one line.")
+    );
+    assert_eq!(doc.block(3).data, BlockData::callout(CalloutKind::Warning, ""));
+    assert_eq!(
+        doc.block(4).data,
+        BlockData::callout(CalloutKind::Caution, "Irreversible operation.")
+    );
+    assert_eq!(
+        doc.block(5).data.block_type(),
+        BlockType::Quote,
+        "unrecognized [!UNKNOWN] tag must remain a regular Quote"
+    );
+
+    // Markdown export produces canonical GFM alert syntax and round-trips losslessly.
+    let exported = doc.to_markdown();
+    assert!(exported.contains("> [!NOTE]\n> Useful context for skimmers."));
+    assert!(exported.contains("> [!WARNING]"));
+    let reparsed = DocumentBuffer::from_markdown(&exported);
+    assert_eq!(reparsed.block_count(), doc.block_count());
+    for i in 0..doc.block_count() {
+        assert_eq!(reparsed.block(i).data, doc.block(i).data);
+    }
+
+    // Native .folio JSON round-trip preserves every CalloutKind.
+    let json = doc.to_folio_json().expect("serialize .folio");
+    let from_json = DocumentBuffer::from_folio_json(&json).expect("deserialize .folio");
+    for i in 0..doc.block_count() {
+        assert_eq!(from_json.block(i).data, doc.block(i).data);
+    }
+
+    // Live typing flow 1: `> ` turns Text into Quote, then `[!warning] ` turns Quote into Warning Callout.
+    let mut live = DocumentBuffer::from_markdown("");
+    live.insert_text(DocPos::ZERO, "> ");
+    let out1 = live
+        .try_markdown_prefix_shortcut(DocPos::new(0, 2))
+        .expect("> shortcut");
+    assert_eq!(live.block(0).data.block_type(), BlockType::Quote);
+    live.insert_text(out1.new_cursor, "[!warning] ");
+    let out2 = live
+        .try_markdown_prefix_shortcut(DocPos::new(0, 11))
+        .expect("[!warning] shortcut in Quote");
+    assert_eq!(out2.new_cursor, DocPos::ZERO);
+    assert_eq!(live.block(0).data, BlockData::callout(CalloutKind::Warning, ""));
+
+    // Live typing flow 2: `> ` then `[!tip]` and Enter inside Quote converts to empty Tip Callout.
+    let mut live_enter = DocumentBuffer::from_blocks(vec![BlockData::quote("[!tip]")]);
+    let enter_out = live_enter.smart_enter(DocPos::new(0, 6), None);
+    assert_eq!(enter_out.new_cursor, DocPos::ZERO);
+    assert_eq!(
+        live_enter.block(0).data,
+        BlockData::callout(CalloutKind::Tip, "")
+    );
+
+    // Live typing flow 3: direct shorthand `!caution ` in a Text paragraph.
+    let mut live_short = DocumentBuffer::from_markdown("");
+    live_short.insert_text(DocPos::ZERO, "!caution ");
+    let out3 = live_short
+        .try_markdown_prefix_shortcut(DocPos::new(0, 9))
+        .expect("!caution shorthand");
+    assert_eq!(out3.new_cursor, DocPos::ZERO);
+    assert_eq!(
+        live_short.block(0).data,
+        BlockData::callout(CalloutKind::Caution, "")
+    );
+
+    // Pressing Enter inside an empty Callout downgrades it to Text; Backspace at offset 0 of a
+    // non-empty Callout downgrades it to Text preserving body copy.
+    let _ = live_short.smart_enter(DocPos::ZERO, None);
+    assert_eq!(live_short.block(0).data.block_type(), BlockType::Text);
+
+    let mut back = DocumentBuffer::from_blocks(vec![BlockData::callout(CalloutKind::Note, "Keep")]);
+    let _ = back.smart_backspace(DocPos::ZERO, None);
+    assert_eq!(back.block(0).data, BlockData::text("Keep"));
+
+    // Lock in CalloutKind labels, Enter shortcuts, and prefix shortcut boundaries.
+    assert_eq!(
+        CalloutKind::ALL.map(CalloutKind::label),
+        ["Note", "Tip", "Important", "Warning", "Caution"]
+    );
+    for rule in ["---", "***", "___"] {
+        let mut d = DocumentBuffer::from_blocks(vec![BlockData::text("lead"), BlockData::text(rule)]);
+        let o = d.smart_enter(DocPos::new(1, 3), None);
+        assert_eq!(d.block(1).data, BlockData::Divider);
+        assert_eq!(o.new_cursor, DocPos::new(2, 0));
+    }
+    let mut d_math = DocumentBuffer::from_blocks(vec![BlockData::text("$$")]);
+    let _ = d_math.smart_enter(DocPos::new(0, 2), None);
+    assert_eq!(d_math.block(0).data.block_type(), BlockType::Latex);
+
+    let mut d_code = DocumentBuffer::from_blocks(vec![BlockData::text("```rust")]);
+    let _ = d_code.smart_enter(DocPos::new(0, 7), None);
+    assert_eq!(d_code.block(0).data.block_type(), BlockType::Code);
+    let mut d_inline_ticks = DocumentBuffer::from_blocks(vec![BlockData::text("```a`b")]);
+    let _ = d_inline_ticks.smart_enter(DocPos::new(0, 6), None);
+    assert_eq!(d_inline_ticks.block(0).data.block_type(), BlockType::Text);
+
+    let mut d_gt_enter = DocumentBuffer::from_blocks(vec![BlockData::text("> [!NOTE] body")]);
+    let _ = d_gt_enter.smart_enter(DocPos::new(0, 14), None);
+    assert_eq!(d_gt_enter.block(0).data, BlockData::callout(CalloutKind::Note, "body"));
+
+    let mut d_gt_space = DocumentBuffer::from_markdown("");
+    d_gt_space.insert_text(DocPos::ZERO, "> [!important] ");
+    assert!(d_gt_space.try_markdown_prefix_shortcut(DocPos::new(0, 15)).is_some());
+    assert_eq!(d_gt_space.block(0).data, BlockData::callout(CalloutKind::Important, ""));
+
+    for (pfx, expected) in [
+        ("# ", BlockType::Heading1),
+        ("## ", BlockType::Heading2),
+        ("### ", BlockType::Heading3),
+        ("#### ", BlockType::Heading4),
+        ("##### ", BlockType::Heading5),
+        ("###### ", BlockType::Heading6),
+        ("1. ", BlockType::NumberedItem),
+    ] {
+        let mut d = DocumentBuffer::from_markdown("");
+        d.insert_text(DocPos::ZERO, pfx);
+        assert!(d.try_markdown_prefix_shortcut(DocPos::new(0, pfx.len())).is_some());
+        assert_eq!(d.block(0).data.block_type(), expected);
+    }
+    let mut d_dot = DocumentBuffer::from_markdown("");
+    d_dot.insert_text(DocPos::ZERO, ". ");
+    assert!(d_dot.try_markdown_prefix_shortcut(DocPos::new(0, 2)).is_none());
+
+    // Long text/quote blocks above the shortcut cap split normally on Enter.
+    let long_callout = format!("> [!NOTE] {}", "x".repeat(70));
+    let mut d_long = DocumentBuffer::from_blocks(vec![BlockData::text(&long_callout)]);
+    let _ = d_long.smart_enter(DocPos::new(0, long_callout.len()), None);
+    assert_eq!(d_long.block(0).data.block_type(), BlockType::Text);
+    let long_quote = format!("[!NOTE]{}", " ".repeat(30));
+    let mut d_long_q = DocumentBuffer::from_blocks(vec![BlockData::quote(&long_quote)]);
+    let _ = d_long_q.smart_enter(DocPos::new(0, long_quote.len()), None);
+    assert_eq!(d_long_q.block(0).data.block_type(), BlockType::Quote);
+}

@@ -19,7 +19,7 @@ mod markdown_blocks;
 mod serialization;
 mod text_utils;
 
-pub use block::{Block, BlockData, BlockType, DocPos, HeightState};
+pub use block::{Block, BlockData, BlockType, CalloutKind, DocPos, HeightState};
 pub use block_text::{BLOCK_TEXT_ROPE_THRESHOLD, BlockText};
 pub use markdown_blocks::{parse_markdown_to_blocks, parse_markdown_to_blocks_sequential};
 pub use serialization::{FOLIO_FILE_VERSION, FolioBlockRecord, FolioDocumentFile};

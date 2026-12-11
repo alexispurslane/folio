@@ -129,6 +129,13 @@ fn model_block_to_block_data(b: &ModelBlock) -> folio_core::BlockData {
         BlockType::BulletItem => BlockData::bullet_item(&b.text),
         BlockType::NumberedItem => BlockData::numbered_item(&b.text),
         BlockType::Quote => BlockData::quote(&b.text),
+        BlockType::CalloutNote => BlockData::callout(folio_core::CalloutKind::Note, &b.text),
+        BlockType::CalloutTip => BlockData::callout(folio_core::CalloutKind::Tip, &b.text),
+        BlockType::CalloutImportant => {
+            BlockData::callout(folio_core::CalloutKind::Important, &b.text)
+        }
+        BlockType::CalloutWarning => BlockData::callout(folio_core::CalloutKind::Warning, &b.text),
+        BlockType::CalloutCaution => BlockData::callout(folio_core::CalloutKind::Caution, &b.text),
         BlockType::Code => BlockData::code("", &b.text),
         BlockType::Latex => BlockData::latex(&b.text),
         BlockType::Divider => BlockData::Divider,

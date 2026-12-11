@@ -563,7 +563,10 @@ where
             };
             project_block(&text, &parsed, cursor_in_block, resolve_citation)
         }
-        BlockData::BulletItem { .. } | BlockData::NumberedItem { .. } | BlockData::Quote { .. } => {
+        BlockData::BulletItem { .. }
+        | BlockData::NumberedItem { .. }
+        | BlockData::Quote { .. }
+        | BlockData::Callout { .. } => {
             let text = data.editable_text();
             let parsed = ParsedBlock {
                 kind: BlockKind::Paragraph,

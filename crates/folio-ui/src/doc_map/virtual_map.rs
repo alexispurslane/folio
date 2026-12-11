@@ -492,6 +492,7 @@ fn build_row_at_zero(ctx: &mut RowBuildCtx<'_>, block_idx: usize) -> LaidRow {
     let words_arc = match kind {
         DocumentMapBlockKind::Paragraph
         | DocumentMapBlockKind::Quote
+        | DocumentMapBlockKind::Callout { .. }
         | DocumentMapBlockKind::BulletItem
         | DocumentMapBlockKind::NumberedItem
         | DocumentMapBlockKind::BibliographyEntry => Some(ctx.pill_lru.get_or_tokenize(

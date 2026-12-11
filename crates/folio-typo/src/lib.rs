@@ -15,9 +15,10 @@ pub mod optical_margin;
 pub use atlas::{AtlasDirtyRegion, AtlasGlyph, GlyphAtlas, GlyphKey, GlyphRequest, RasterMode};
 pub use block_cache::{
     BULLET_INDENT_PX, BlockCacheKey, BlockCacheLookup, BlockCacheStage, BlockCacheStats,
+    CALLOUT_BLOCK_GAP_PX, CALLOUT_BOTTOM_PAD_PX, CALLOUT_HEADER_H_PX, CALLOUT_PAD_X_PX,
     DEFAULT_FULL_LIMIT, DEFAULT_SHAPED_LIMIT, FullBlockPayload, NUMBERED_INDENT_PX,
-    QUOTE_INDENT_PX, SharedBlockCache, clamped_frame_typography, effective_block_typography,
-    hash_typography_config,
+    QUOTE_INDENT_PX, SharedBlockCache, callout_total_height, clamped_frame_typography,
+    effective_block_typography, hash_typography_config,
 };
 pub use convergence::{
     CONVERGENCE_LARGE_DOC_RADIUS, CitationLabelsProvider, ConvergenceJob, ConvergenceScope,
