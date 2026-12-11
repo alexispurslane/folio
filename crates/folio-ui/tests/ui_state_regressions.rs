@@ -1833,3 +1833,85 @@ fn opening_search_or_spelling_drawer_after_heading_edit_refreshes_outline_and_ma
         "opening Search drawer after heading edit must refresh active_doc_headings"
     );
 }
+
+#[test]
+fn split_pane_canvas_geometry_stays_pixel_identical_across_focus_changes_and_splits() {
+    use folio_ui::DropZone;
+    use iced::Size;
+    use iced_test::{Simulator, selector};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let doc_a = tmp.path().join("left.md");
+    let doc_b = tmp.path().join("right.md");
+    fs::write(&doc_a, "# Left\n\nBody A.").expect("write left");
+    fs::write(&doc_b, "# Right\n\nBody B.").expect("write right");
+
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![doc_a, doc_b]);
+    let pane_a = app.workspace.focused_pane;
+
+    let canvas_bounds = |app: &FolioApp, pid: folio_ui::PaneId| {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        sim.find(selector::id(format!("workspace-pane-canvas-{}", pid.0)))
+            .expect("canvas bounds")
+            .bounds()
+    };
+
+    let single_canvas = canvas_bounds(&app, pane_a);
+
+    // Split right so pane_b becomes focused and pane_a becomes unfocused.
+    let _ = app.update(Message::TabDragStart(pane_a, 1, "right.md".into()));
+    let _ = app.update(Message::TabHoverDrop(Some((pane_a, DropZone::Right))));
+    let _ = app.update(Message::TabDropOn(pane_a, DropZone::Right));
+    let pane_b = app.workspace.focused_pane;
+    assert_ne!(pane_a, pane_b);
+
+    let a_unfocused = canvas_bounds(&app, pane_a);
+    let b_focused = canvas_bounds(&app, pane_b);
+    assert!(
+        (a_unfocused.y - single_canvas.y).abs() < 0.5
+            && (a_unfocused.height - single_canvas.height).abs() < 0.5,
+        "pane A canvas must not shift vertically when losing focus after split (before={single_canvas:?}, after={a_unfocused:?})"
+    );
+    assert!(
+        (a_unfocused.y - b_focused.y).abs() < 0.5
+            && (a_unfocused.height - b_focused.height).abs() < 0.5,
+        "focused and unfocused side-by-side panes must share identical canvas Y and height (a={a_unfocused:?}, b={b_focused:?})"
+    );
+
+    // Unfocused mini tab bar sits strictly above pane A's document canvas (zero overlay).
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        let hdr = sim
+            .find(selector::id(format!("pane-recessed-header-{}", pane_a.0)))
+            .expect("unfocused recessed header")
+            .bounds();
+        assert!(
+            hdr.y + hdr.height <= a_unfocused.y + 0.5,
+            "mini tab bar must sit strictly above the document canvas without overlapping it (hdr={hdr:?}, canvas={a_unfocused:?})"
+        );
+    }
+
+    // Transfer focus back to pane A: neither pane's canvas may move by even half a pixel.
+    let _ = app.update(Message::SelectTab(pane_a, 0));
+    assert_eq!(app.workspace.focused_pane, pane_a);
+    let a_focused = canvas_bounds(&app, pane_a);
+    let b_unfocused = canvas_bounds(&app, pane_b);
+    assert!(
+        (a_focused.y - a_unfocused.y).abs() < 0.5
+            && (a_focused.height - a_unfocused.height).abs() < 0.5,
+        "pane A canvas shifted on focus gain (unfocused={a_unfocused:?}, focused={a_focused:?})"
+    );
+    assert!(
+        (b_unfocused.y - b_focused.y).abs() < 0.5
+            && (b_unfocused.height - b_focused.height).abs() < 0.5,
+        "pane B canvas shifted on focus loss (focused={b_focused:?}, unfocused={b_unfocused:?})"
+    );
+}

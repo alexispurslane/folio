@@ -372,7 +372,8 @@ fn document_map_centers_clicked_block_reorders_sections_and_scrolls_viewport_fro
         .lock()
         .expect("tab lock")
         .scroll_y;
-    let expected_centered = block_10_y + 48.0 + block_10_h * 0.5 - 300.0;
+    let expected_centered =
+        block_10_y + f64::from(folio_ui::DOCUMENT_TOP_PADDING_PX) + block_10_h * 0.5 - 300.0;
     assert!(
         (scroll_after_jump - expected_centered).abs() < 1.0,
         "clicking a block must center it: got {scroll_after_jump}, expected {expected_centered}"
@@ -651,7 +652,7 @@ fn collapsed_headings_skip_subtrees_in_both_upward_and_downward_camera_walks() {
 
     // Walking upward from immediately after a collapsed section skips all 249 hidden children
     // and lands cleanly on Chapter 1's collapsed heading row.
-    let ch2_y = doc.block_y_offset(250) + 48.0;
+    let ch2_y = doc.block_y_offset(250) + f64::from(folio_ui::DOCUMENT_TOP_PADDING_PX);
     let after_col_frame = compute_viewport_camera_frame(
         &source,
         &col,
@@ -683,7 +684,7 @@ fn collapsed_headings_skip_subtrees_in_both_upward_and_downward_camera_walks() {
     );
 
     // Scrolling the editor viewport directly into hidden blocks 1..250 anchors smoothly on block 0.
-    let inside_col_y = doc.block_y_offset(120) + 48.0;
+    let inside_col_y = doc.block_y_offset(120) + f64::from(folio_ui::DOCUMENT_TOP_PADDING_PX);
     let inside_col_frame = compute_viewport_camera_frame(
         &source,
         &col,
@@ -737,7 +738,7 @@ fn large_manuscript_scrolling_down_never_wraps_viewport_bracket_backward_or_desy
     let mut prev_bracket_top = 0.0_f32;
     for step in 0..60 {
         let scroll_y = f64::from(step) * 350.0;
-        let doc_top = (scroll_y - 48.0).max(0.0);
+        let doc_top = (scroll_y - f64::from(folio_ui::DOCUMENT_TOP_PADDING_PX)).max(0.0);
         let vis_blocks = doc.visible_blocks(doc_top, vp_h);
         let frame = compute_viewport_camera_frame(
             &source,
@@ -778,7 +779,7 @@ fn large_manuscript_scrolling_down_never_wraps_viewport_bracket_backward_or_desy
 
     // 2. Even early in a 10,000-chapter manuscript (Chapter 10, block 180), the reading-zone
     // camera shows preceding context chapters above AND upcoming chapters below the highlight.
-    let ch10_scroll = doc.block_y_offset(180) + 48.0;
+    let ch10_scroll = doc.block_y_offset(180) + f64::from(folio_ui::DOCUMENT_TOP_PADDING_PX);
     let ch10_frame = compute_viewport_camera_frame(
         &source,
         &collapsed,
@@ -836,7 +837,7 @@ fn large_manuscript_scrolling_down_never_wraps_viewport_bracket_backward_or_desy
     // 4. Full-manuscript checkpoints (0%, 25%, 50%, 75%, 100%) stay synchronized and strictly pinned.
     for frac in [0.0_f64, 0.25, 0.5, 0.75, 1.0] {
         let scroll_y = frac * max_scroll;
-        let doc_top = (scroll_y - 48.0).max(0.0);
+        let doc_top = (scroll_y - f64::from(folio_ui::DOCUMENT_TOP_PADDING_PX)).max(0.0);
         let vis_blocks = doc.visible_blocks(doc_top, vp_h);
         let frame = compute_viewport_camera_frame(
             &source,
@@ -1036,8 +1037,10 @@ fn collapsed_index_handles_nested_leaf_middle_and_final_sections_with_exact_inte
         },
     };
 
+    let top_pad = f64::from(folio_ui::DOCUMENT_TOP_PADDING_PX);
     // 1. Midpoint inside Part A (doc_top = 250.0 out of 0..500 -> top_frac = 0.5).
-    let f_a = compute_viewport_camera_frame(&source, &collapsed, vp(250.0 + 48.0, 200.0), &mut lru);
+    let f_a =
+        compute_viewport_camera_frame(&source, &collapsed, vp(250.0 + top_pad, 200.0), &mut lru);
     let visible_ids: Vec<usize> = f_a.layout.items.iter().map(|i| i.block_idx).collect();
     assert_eq!(visible_ids, vec![0, 5, 6, 10, 11, 12]);
     let (a_top, _) = f_a.viewport_bracket.expect("bracket A");
@@ -1050,7 +1053,8 @@ fn collapsed_index_handles_nested_leaf_middle_and_final_sections_with_exact_inte
 
     // 2. Midpoint inside Part B (doc_top = 800.0 out of 600..1000 -> top_frac = 0.5)
     // and doc_bot = 1050.0 (inside uncollapsed Part C at block 10, ed_y 1000..1100 -> bot_frac = 0.5).
-    let f_b = compute_viewport_camera_frame(&source, &collapsed, vp(800.0 + 48.0, 250.0), &mut lru);
+    let f_b =
+        compute_viewport_camera_frame(&source, &collapsed, vp(800.0 + top_pad, 250.0), &mut lru);
     let (b_top, b_bot) = f_b.viewport_bracket.expect("bracket B");
     let row_b = &f_b.layout.items[2]; // block 6 (Part B)
     let row_c = &f_b.layout.items[3]; // block 10 (Part C)
@@ -1064,7 +1068,7 @@ fn collapsed_index_handles_nested_leaf_middle_and_final_sections_with_exact_inte
 
     // 3. Midpoint inside final collapsed Part D (doc_top = 1350.0 out of 1200..1500 -> top_frac = 0.5).
     let f_d =
-        compute_viewport_camera_frame(&source, &collapsed, vp(1350.0 + 48.0, 150.0), &mut lru);
+        compute_viewport_camera_frame(&source, &collapsed, vp(1350.0 + top_pad, 150.0), &mut lru);
     let (d_top, d_bot) = f_d.viewport_bracket.expect("bracket D");
     let row_d = f_d.layout.items.last().expect("Part D row");
     assert_eq!(row_d.block_idx, 12);
@@ -1110,7 +1114,7 @@ fn viewport_camera_locks_exact_sub_block_interpolation_margins_overscan_and_anch
     // 1. Mid-document frame: block 97 is P (ed_y 19400..19600), block 98 is H2 (19600..19800),
     // block 99 is P (19800..20000), block 100 is H3 (20000..20200).
     // doc_top = 19500 (50% of block 97 P before H2), doc_bot = 20000 (100% of block 99 P before H3).
-    let scroll_mid = 19_500.0 + 48.0;
+    let scroll_mid = 19_500.0 + f64::from(folio_ui::DOCUMENT_TOP_PADDING_PX);
     let frame = compute_viewport_camera_frame(
         &source,
         &collapsed,
@@ -1222,7 +1226,7 @@ fn viewport_camera_pins_top_and_bottom_edges_without_premature_pull() {
     let map_h = 600.0_f32;
     let max_scroll = (doc.total_height() - ed_vp_h + 200.0).max(0.0);
 
-    // 1. Top-margin scroll (scroll_y = 20.0 < 48.0): doc_top stays 0.0, doc_bot = 472.0.
+    // 1. Top-margin scroll (scroll_y = 10.0 < DOCUMENT_TOP_PADDING_PX = 20.0): doc_top stays 0.0, doc_bot = 490.0.
     let f_top = compute_viewport_camera_frame(
         &source,
         &collapsed,
@@ -1230,7 +1234,7 @@ fn viewport_camera_pins_top_and_bottom_edges_without_premature_pull() {
             width: 296.0,
             height: map_h,
             camera: DocumentMapCamera {
-                editor_scroll_y: 20.0,
+                editor_scroll_y: 10.0,
                 editor_viewport_h: ed_vp_h,
             },
         },
@@ -1239,7 +1243,7 @@ fn viewport_camera_pins_top_and_bottom_edges_without_premature_pull() {
     let (t_top, t_bot) = f_top.viewport_bracket.expect("top bracket");
     assert!((t_top - 10.0).abs() < 0.05);
     let exp_t_bot = f_top.layout.items[2].y_top
-        + (72.0 / 200.0) * (f_top.layout.items[3].y_top - f_top.layout.items[2].y_top);
+        + (90.0 / 200.0) * (f_top.layout.items[3].y_top - f_top.layout.items[2].y_top);
     assert!((t_bot - exp_t_bot).abs() < 0.05);
     assert!(
         f_top.layout.items.last().expect("last").y_bot > map_h + 1.0,

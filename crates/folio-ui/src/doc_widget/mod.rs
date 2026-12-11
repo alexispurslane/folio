@@ -12,9 +12,9 @@ pub(crate) use geometry::{check_trigger, is_buffer_mutating_command};
 pub(crate) use input::{accept_active_word_ghost_in_tab, insert_text_at_cursor};
 
 use crate::render_list::{
-    CitationFrameCtx, DocumentFrameParams, FocusDimmingMode, FrameRenderResources, PaneSurface,
-    SearchHighlightOverlay, SpellFrameParams, UiBlockCache, VisibleBlockRect, VisibleCitationRect,
-    VisibleImageRect, build_document_frame_with_citations,
+    CitationFrameCtx, DOCUMENT_TOP_PADDING_PX, DocumentFrameParams, FocusDimmingMode,
+    FrameRenderResources, PaneSurface, SearchHighlightOverlay, SpellFrameParams, UiBlockCache,
+    VisibleBlockRect, VisibleCitationRect, VisibleImageRect, build_document_frame_with_citations,
 };
 use crate::search_worker::{SearchWorker, SharedSearchCache};
 use crate::theme::PaperTheme;
@@ -183,7 +183,7 @@ impl LiveTabModel {
             ime_preedit: None,
             last_caret_rect: Rect {
                 x: 48.0,
-                y: 48.0,
+                y: DOCUMENT_TOP_PADDING_PX,
                 width: 2.0,
                 height: 28.0,
             },
@@ -243,7 +243,7 @@ impl LiveTabModel {
     /// Computes the drop insertion index and horizontal indicator Y coordinate for gripper drag.
     pub fn compute_block_drop_target(&self, local_y: f32, total_blocks: usize) -> (usize, f32) {
         if self.visible_blocks.is_empty() {
-            return (0, 48.0);
+            return (0, DOCUMENT_TOP_PADDING_PX);
         }
         for br in &self.visible_blocks {
             let mid_y = br.y + br.height * 0.5;
@@ -256,12 +256,13 @@ impl LiveTabModel {
         (idx, last.y + last.height - 6.0)
     }
 
-    /// Ensures the caret remains comfortably inside `[36.0, viewport_height - 52.0]`.
+    /// Ensures the caret remains comfortably inside `[DOCUMENT_TOP_PADDING_PX, viewport_height - 56.0]`.
     pub fn scroll_caret_into_view(&mut self, doc: &DocumentBuffer) {
-        let block_y = doc.block_y_offset(self.session.cursor.block) + 48.0;
+        let top_pad = f64::from(DOCUMENT_TOP_PADDING_PX);
+        let block_y = doc.block_y_offset(self.session.cursor.block) + top_pad;
         let block_h = f64::from(doc.block(self.session.cursor.block).height());
         let vh = f64::from(self.last_viewport_height.max(120.0));
-        let top_margin = 36.0;
+        let top_margin = top_pad;
         let bot_margin = 56.0;
 
         if block_y - self.scroll_y < top_margin {

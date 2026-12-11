@@ -195,6 +195,12 @@ fn renders_gfm_tables_display_math_rules_citations_and_lcd_subpixel_quads() {
     assert!(
         DOCUMENT_SHADER_WGSL.contains("srgb_to_linear") && DOCUMENT_SHADER_WGSL.contains("fs_main")
     );
+    assert!(
+        (frame.block_rects[0].y - folio_ui::DOCUMENT_TOP_PADDING_PX).abs() < 0.5,
+        "block 0 at scroll_y=0 must sit at DOCUMENT_TOP_PADDING_PX ({}), got {}",
+        folio_ui::DOCUMENT_TOP_PADDING_PX,
+        frame.block_rects[0].y
+    );
     atlas.check_invariants();
 }
 

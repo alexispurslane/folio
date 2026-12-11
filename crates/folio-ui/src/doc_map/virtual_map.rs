@@ -42,7 +42,7 @@ const MIN_BRACKET_HEIGHT_PX: f32 = 12.0;
 const MIN_VIEWPORT_HANDLE_HIT_H: f32 = 16.0;
 
 /// Editor vertical top margin before block 0 (matches `DocumentWidget`).
-const EDITOR_TOP_PAD_PX: f64 = 48.0;
+const EDITOR_TOP_PAD_PX: f64 = crate::render_list::DOCUMENT_TOP_PADDING_PX as f64;
 
 /// Editor bottom scroll slack below the final block (matches `LiveTabModel::apply_scroll_delta`).
 const EDITOR_BOTTOM_SLACK_PX: f64 = 200.0;

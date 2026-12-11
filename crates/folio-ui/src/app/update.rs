@@ -39,7 +39,9 @@ fn capture_doc_scroll_anchors(
             continue;
         }
         let anchor_blk = buf
-            .block_at_y((tab.scroll_y - 48.0).max(0.0))
+            .block_at_y(
+                (tab.scroll_y - f64::from(crate::render_list::DOCUMENT_TOP_PADDING_PX)).max(0.0),
+            )
             .min(count - 1);
         anchors.push((
             Arc::clone(tab_arc),
@@ -1079,12 +1081,12 @@ impl FolioApp {
                 tab.session.cursor = DocPos::new(clamped_block, 0);
                 tab.session.clear_selection();
                 tab.session.reset_kill_yank_chain();
-                let top_pad = 48.0_f64;
+                let top_pad = f64::from(crate::render_list::DOCUMENT_TOP_PADDING_PX);
                 let vh = f64::from(tab.last_viewport_height.max(160.0));
                 let block_y = doc.block_y_offset(clamped_block);
                 let block_h = f64::from(doc.block(clamped_block).height()).max(24.0);
                 let target_y = if block_h >= vh * 0.85 {
-                    block_y + top_pad - 48.0
+                    block_y
                 } else {
                     block_y + top_pad + block_h * 0.5 - vh * 0.5
                 };

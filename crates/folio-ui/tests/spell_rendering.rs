@@ -98,10 +98,16 @@ fn emits_wgsl_wavy_quads_for_misspelled_words_and_suppresses_word_under_caret() 
         |_| None,
     );
     let wavy_while_typing: Vec<_> = frame_typing.quads.iter().filter(|q| q.kind == 3).collect();
+    let block1_y = frame_typing
+        .block_rects
+        .iter()
+        .find(|b| b.block_idx == 1)
+        .expect("block 1 visible")
+        .y;
     // Block 1 has "Second", "block", "with", "hylomoprhism", "error" (all unknown in tiny dict -> >= 1 wavy quad).
     let block0_wavy_count = wavy_while_typing
         .iter()
-        .filter(|q| q.pos_size[1] < 90.0)
+        .filter(|q| q.pos_size[1] < block1_y)
         .count();
     assert_eq!(
         block0_wavy_count, 0,
@@ -129,7 +135,7 @@ fn emits_wgsl_wavy_quads_for_misspelled_words_and_suppresses_word_under_caret() 
     let block0_wavy_after = frame_after
         .quads
         .iter()
-        .filter(|q| q.kind == 3 && q.pos_size[1] < 90.0)
+        .filter(|q| q.kind == 3 && q.pos_size[1] < block1_y)
         .count();
     assert_eq!(
         block0_wavy_after, 1,

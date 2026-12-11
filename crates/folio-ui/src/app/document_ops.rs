@@ -287,7 +287,7 @@ impl FolioApp {
         let vp_h = tab.last_viewport_height.max(240.0);
         let measure = self.typo.measure_px.min((vp_w - 96.0).max(240.0));
         let margin_x = ((vp_w - measure) * 0.5).max(48.0);
-        let top_pad = 48.0_f64;
+        let top_pad = f64::from(crate::render_list::DOCUMENT_TOP_PADDING_PX);
         tab.doc.read(|doc| {
             let max_scroll = (doc.total_height() - f64::from(vp_h) + 200.0).max(0.0);
             let scroll_y = tab.scroll_y.clamp(0.0, max_scroll);
@@ -934,7 +934,7 @@ impl FolioApp {
             if count == 0 {
                 return None;
             }
-            let top_pad = 48.0_f64;
+            let top_pad = f64::from(crate::render_list::DOCUMENT_TOP_PADDING_PX);
             let vp_h = f64::from(tab.last_viewport_height.max(180.0));
             let doc_top = (tab.scroll_y - top_pad).max(0.0);
             let vis = doc.visible_blocks(doc_top, vp_h);

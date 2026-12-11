@@ -251,6 +251,15 @@ impl std::fmt::Debug for SpellFrameParams {
     }
 }
 
+/// Fixed height in logical pixels pre-allocated at the top of every leaf pane for the
+/// unfocused split-pane mini tab bar so focus transitions never shift document content.
+pub const PANE_HEADER_SLOT_HEIGHT_PX: f32 = 28.0;
+
+/// Internal top padding inside the document canvas above block 0, in logical pixels.
+/// Together with `PANE_HEADER_SLOT_HEIGHT_PX` (28 px), the first line of prose sits at
+/// 48 px below the window titlebar seam in both focused and unfocused panes.
+pub const DOCUMENT_TOP_PADDING_PX: f32 = 20.0;
+
 /// Background surface tone for a rendered document pane.
 ///
 /// Active panes (and single-pane workspaces) render on pure `Paper`. Unfocused split panes
@@ -533,7 +542,7 @@ where
     let scale = params.scale_factor.max(0.5);
     let frame_typo = clamped_frame_typography(&params.typo, params.viewport_width);
     let margin_x = ((params.viewport_width - frame_typo.measure_px) * 0.5).max(48.0);
-    let top_pad = 48.0_f32;
+    let top_pad = DOCUMENT_TOP_PADDING_PX;
 
     let active_pos = doc.clamp_pos(session.cursor);
     let effective_scroll = resolve_effective_scroll(doc, active_pos.block, params, top_pad);

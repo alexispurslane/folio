@@ -56,11 +56,11 @@ pub use doc_widget::{
     UnclampedPin,
 };
 pub use render_list::{
-    BlockQuadStyleKey, CachedBlockQuads, DocumentFrameParams, FocusDimmingMode,
-    FrameRenderResources, GpuQuad, LocalCitationRect, PaneSurface, PreparedDocumentFrame,
-    SearchHighlightOverlay, SearchHighlightSpan, SpellFrameParams, UiBlockCache, VisibleBlockRect,
-    VisibleCitationRect, VisibleImageRect, build_document_frame, citation_popup_rect,
-    compute_image_display_rect, resolve_gripper_target,
+    BlockQuadStyleKey, CachedBlockQuads, DOCUMENT_TOP_PADDING_PX, DocumentFrameParams,
+    FocusDimmingMode, FrameRenderResources, GpuQuad, LocalCitationRect, PANE_HEADER_SLOT_HEIGHT_PX,
+    PaneSurface, PreparedDocumentFrame, SearchHighlightOverlay, SearchHighlightSpan,
+    SpellFrameParams, UiBlockCache, VisibleBlockRect, VisibleCitationRect, VisibleImageRect,
+    build_document_frame, citation_popup_rect, compute_image_display_rect, resolve_gripper_target,
 };
 pub use search_worker::{
     BlockMatchRun, ReadyReplaceAllBatch, ReplaceAllRequest, SYNC_SEARCH_BLOCK_THRESHOLD,

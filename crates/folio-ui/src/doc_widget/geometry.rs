@@ -65,7 +65,7 @@ impl<Message> DocumentWidget<Message> {
             }) {
             (br.block_idx, br.x, br.y, br.width)
         } else {
-            let top_pad = 48.0_f64;
+            let top_pad = f64::from(crate::render_list::DOCUMENT_TOP_PADDING_PX);
             let doc_y = (tab.scroll_y + f64::from(point.local_y) - top_pad).max(0.0);
             let idx = doc.block_at_y(doc_y).min(total_blocks.saturating_sub(1));
             let top = (doc.block_y_offset(idx) + top_pad - tab.scroll_y) as f32;

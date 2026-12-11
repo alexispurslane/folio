@@ -374,6 +374,17 @@ fn assert_iced_view_reflects_app_state(app: &FolioApp, step: usize) {
             );
         }
 
+        let canvas_id = format!("workspace-pane-canvas-{}", pane.pane_id.0);
+        let cb = sim
+            .find(iced_test::selector::id(canvas_id.clone()))
+            .expect("leaf pane canvas bounds")
+            .bounds();
+        assert!(
+            ((cb.y - pb.y) - folio_ui::PANE_HEADER_SLOT_HEIGHT_PX).abs() < 1.0,
+            "step {step}: {canvas_id} must reserve the fixed {} px top header slot regardless of focus (pane={pb:?}, canvas={cb:?})",
+            folio_ui::PANE_HEADER_SLOT_HEIGHT_PX
+        );
+
         for (title, dirty) in &pane.tabs {
             let expected_label = if *dirty {
                 format!("{title} ·")

@@ -5,7 +5,8 @@ use crate::doc_widget::{DocumentWidget, DocumentWidgetFlags, LiveTabModel, Uncla
 use crate::icons;
 use crate::kit;
 use crate::render_list::{
-    VisibleBlockRect, VisibleImageRect, citation_popup_rect, resolve_gripper_target,
+    PANE_HEADER_SLOT_HEIGHT_PX, VisibleBlockRect, VisibleImageRect, citation_popup_rect,
+    resolve_gripper_target,
 };
 use crate::workspace::{DropZone, PaneId, PaneNode, SplitAxis, TabEntry};
 use folio_core::BlockType;
@@ -78,10 +79,25 @@ impl FolioApp {
             .as_ref()
             .is_some_and(|d| d.from_pane == pane_id && !d.from_was_focused);
         let is_recessed = !single_pane && !is_focused;
-        // Tonal Focus Wash: the focused pane's tabs live in the single top titlebar, while
-        // unfocused split panes show a compact quiet header directly on their recessed wash.
-        let tab_bar = (!single_pane && (!is_focused || hold_unfocused_header))
-            .then(|| self.view_pane_tab_bar(pane_id, tabs, active_tab, false));
+        // Tonal Focus Wash: pre-allocate the 28 px mini-tab-bar slot at the top of every leaf
+        // pane at all times so focus changes and splits never shift document content vertically,
+        // and the mini tab bar never overlays the document canvas.
+        let header_slot: Element<'_, Message> =
+            if !single_pane && (!is_focused || hold_unfocused_header) {
+                self.view_pane_tab_bar(pane_id, tabs, active_tab, false)
+            } else {
+                let p = self.theme.palette();
+                let bg = if is_recessed {
+                    p.paper_recessed
+                } else {
+                    p.paper
+                };
+                container(space::horizontal())
+                    .height(Length::Fixed(PANE_HEADER_SLOT_HEIGHT_PX))
+                    .width(Length::Fill)
+                    .style(move |_| kit::flat_surface(bg))
+                    .into()
+            };
 
         let active_entry = tabs.get(active_tab);
         let active_tab_arc = active_entry.and_then(|e| self.tab_models.get(&e.tab_id));
@@ -122,14 +138,9 @@ impl FolioApp {
             .height(Length::Fill)
             .clip(true);
 
-        let pane_body: Element<'_, Message> = if let Some(bar) = tab_bar {
-            column![bar, clipped_layers]
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into()
-        } else {
-            clipped_layers.into()
-        };
+        let pane_body = column![header_slot, clipped_layers]
+            .width(Length::Fill)
+            .height(Length::Fill);
 
         container(pane_body)
             .id(Id::from(format!("workspace-pane-{}", pane_id.0)))
@@ -173,7 +184,7 @@ impl FolioApp {
             .align_y(Alignment::Center);
         container(tab_row)
             .id(Id::from(format!("pane-recessed-header-{}", pane_id.0)))
-            .height(Length::Fixed(28.0))
+            .height(Length::Fixed(PANE_HEADER_SLOT_HEIGHT_PX))
             .padding([3, 12])
             .width(Length::Fill)
             .align_y(Alignment::Center)
