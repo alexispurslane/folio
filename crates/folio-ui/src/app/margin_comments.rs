@@ -43,16 +43,22 @@ pub const MARGIN_COMMENT_INPUT_ID: &str = "margin-comment-editor-input";
 /// Widget ID for the optional author label input inside the comment chain card.
 pub const MARGIN_COMMENT_AUTHOR_ID: &str = "margin-comment-editor-author";
 
-/// Widget ID for the Block Menu's "Flag Todo" / "Clear Todo" toggle button.
+/// Widget ID for the Block Menu's `Todo ▸` hover submenu trigger row.
+pub const BLOCK_MENU_FLAG_TODO_ID: &str = "block-menu-flag-todo";
+
+/// Widget ID for the Block Menu's `Critique ▸` hover submenu trigger row.
+pub const BLOCK_MENU_FLAG_CRITIQUE_ID: &str = "block-menu-flag-critique";
+
+/// Widget ID for the Block Menu Todo submenu's `Mark` toggle row.
 pub const BLOCK_MENU_TOGGLE_TODO_ID: &str = "block-menu-toggle-todo";
 
-/// Widget ID for the Block Menu's "Add Todo note" / "Todo notes" action button.
+/// Widget ID for the Block Menu Todo submenu's `Comment` action row.
 pub const BLOCK_MENU_EDIT_TODO_NOTE_ID: &str = "block-menu-edit-todo-note";
 
-/// Widget ID for the Block Menu's "Flag Critique" / "Clear Critique" toggle button.
+/// Widget ID for the Block Menu Critique submenu's `Mark` toggle row.
 pub const BLOCK_MENU_TOGGLE_CRITIQUE_ID: &str = "block-menu-toggle-critique";
 
-/// Widget ID for the Block Menu's "Add Critique note" / "Critique notes" action button.
+/// Widget ID for the Block Menu Critique submenu's `Comment` action row.
 pub const BLOCK_MENU_EDIT_CRITIQUE_NOTE_ID: &str = "block-menu-edit-critique-note";
 
 /// User actions for per-block flags, right-margin comment chains, and the inline chain editor.

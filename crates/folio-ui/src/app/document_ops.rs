@@ -646,6 +646,7 @@ impl FolioApp {
             y,
             query: String::new(),
             selected: 0,
+            open_submenu: None,
         });
         self.focus_popup_input(crate::block_picker::BLOCK_MENU_SEARCH_ID)
     }

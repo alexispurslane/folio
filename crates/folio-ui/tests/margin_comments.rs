@@ -5,11 +5,11 @@ use folio_core::{BlockData, BlockFlags, BlockType, DocPos, DocumentBuffer};
 use folio_spell::{PersonalDictionary, SpellDictionary};
 use folio_typo::{FontLibrary, TypographyConfig};
 use folio_ui::app::{
-    BLOCK_MENU_EDIT_CRITIQUE_NOTE_ID, BLOCK_MENU_EDIT_TODO_NOTE_ID,
-    BLOCK_MENU_TOGGLE_CRITIQUE_ID, BLOCK_MENU_TOGGLE_TODO_ID, BlockFlagAction, FolioBootConfig,
-    MARGIN_COMMENT_AUTHOR_ID, MARGIN_COMMENT_EDITOR_ID, MARGIN_COMMENT_INPUT_ID,
-    MARGIN_GUTTER_MIN_WIDE_PX, MarginCommentPlacement, MarginViewportSlice, Message,
-    collect_visible_comment_anchors, compute_margin_comment_placement,
+    BLOCK_MENU_EDIT_CRITIQUE_NOTE_ID, BLOCK_MENU_EDIT_TODO_NOTE_ID, BLOCK_MENU_FLAG_CRITIQUE_ID,
+    BLOCK_MENU_FLAG_TODO_ID, BLOCK_MENU_TOGGLE_CRITIQUE_ID, BLOCK_MENU_TOGGLE_TODO_ID,
+    BlockFlagAction, FolioBootConfig, MARGIN_COMMENT_AUTHOR_ID, MARGIN_COMMENT_EDITOR_ID,
+    MARGIN_COMMENT_INPUT_ID, MARGIN_GUTTER_MIN_WIDE_PX, MarginCommentPlacement, MarginViewportSlice,
+    Message, collect_visible_comment_anchors, compute_margin_comment_placement,
     elevated_comment_card_style, margin_comment_key_binding, resting_comment_card_style,
 };
 use folio_ui::{
@@ -266,11 +266,12 @@ fn block_menu_flags_table_edits_and_removes_margin_note_and_undoes_cleanly() {
     let pane = app.inspect_ui_state().focused_pane;
     assert_eq!(app.inspect_ui_state().active_doc_blocks[1].0, BlockType::Table);
 
-    // 1. Open Block Menu on the Table block and click "Flag Todo".
+    // 1. Open Block Menu on the Table block, open Todo submenu, and click "Mark".
     let _ = app.update(Message::BlockGripperPress(pane, 1, 80.0, 180.0));
     let _ = app.update(Message::BlockDragRelease);
-    assert_view_contains(&app, "Flag Todo");
-    assert_view_contains(&app, "Add Todo note");
+    click_widget_id(&mut app, BLOCK_MENU_FLAG_TODO_ID);
+    assert_view_contains(&app, "Mark");
+    assert_view_contains(&app, "Comment");
     click_widget_id(&mut app, BLOCK_MENU_TOGGLE_TODO_ID);
     let snap = app.inspect_ui_state();
     assert_eq!(snap.active_doc_blocks[1].0, BlockType::Table);
@@ -290,10 +291,11 @@ fn block_menu_flags_table_edits_and_removes_margin_note_and_undoes_cleanly() {
     );
     assert_eq!(map_frame.layout.items[1].flags, BlockFlags::TODO);
 
-    // 2. Re-open Block Menu -> label flips to "Clear Todo", click "Add Todo note" to open editor.
+    // 2. Re-open Block Menu -> Todo submenu shows ✓ on Mark, click "Comment" to open editor.
     let _ = app.update(Message::BlockGripperPress(pane, 1, 80.0, 180.0));
     let _ = app.update(Message::BlockDragRelease);
-    assert_view_contains(&app, "Clear Todo");
+    click_widget_id(&mut app, BLOCK_MENU_FLAG_TODO_ID);
+    assert_view_contains(&app, "✓");
     click_widget_id(&mut app, BLOCK_MENU_EDIT_TODO_NOTE_ID);
     assert!(!app.is_editor_focused(), "margin comment editor must claim focus");
 
@@ -310,10 +312,11 @@ fn block_menu_flags_table_edits_and_removes_margin_note_and_undoes_cleanly() {
         "Cross-check units in column B"
     );
 
-    // 4. Re-open via Block Menu -> shows "Todo notes", opens chain with turn 0 + Reply, Edit updates in place.
+    // 4. Re-open via Block Menu -> open Todo submenu -> Comment opens chain with turn 0 + Reply.
     let _ = app.update(Message::BlockGripperPress(pane, 1, 80.0, 180.0));
     let _ = app.update(Message::BlockDragRelease);
-    assert_view_contains(&app, "Todo notes");
+    click_widget_id(&mut app, BLOCK_MENU_FLAG_TODO_ID);
+    assert_view_contains(&app, "Comment");
     click_widget_id(&mut app, BLOCK_MENU_EDIT_TODO_NOTE_ID);
     assert_view_contains(&app, "Cross-check units in column B");
     assert_view_contains(&app, "Reply");
@@ -960,16 +963,17 @@ fn block_menu_and_command_palette_support_critique_flag_and_comment_chain() {
 
     let _ = app.update(Message::BlockGripperPress(pane, 0, 80.0, 120.0));
     let _ = app.update(Message::BlockDragRelease);
+    click_widget_id(&mut app, BLOCK_MENU_FLAG_CRITIQUE_ID);
     let flag_msgs: Vec<Message> = {
         let mut sim = Simulator::with_size(
             iced::Settings::default(),
             Size::new(1280.0, 800.0),
             app.view(),
         );
-        assert!(sim.find("Flag Critique").is_ok());
-        assert!(sim.find("Add Critique note").is_ok());
+        assert!(sim.find("Mark").is_ok());
+        assert!(sim.find("Comment").is_ok());
         sim.click(iced_test::selector::id(BLOCK_MENU_TOGGLE_CRITIQUE_ID))
-            .expect("click Flag Critique");
+            .expect("click Mark in Critique submenu");
         sim.into_messages().collect()
     };
     for m in flag_msgs {
@@ -982,15 +986,16 @@ fn block_menu_and_command_palette_support_critique_flag_and_comment_chain() {
 
     let _ = app.update(Message::BlockGripperPress(pane, 0, 80.0, 120.0));
     let _ = app.update(Message::BlockDragRelease);
+    click_widget_id(&mut app, BLOCK_MENU_FLAG_CRITIQUE_ID);
     let open_msgs: Vec<Message> = {
         let mut sim = Simulator::with_size(
             iced::Settings::default(),
             Size::new(1280.0, 800.0),
             app.view(),
         );
-        assert!(sim.find("Clear Critique").is_ok());
+        assert!(sim.find("✓").is_ok());
         sim.click(iced_test::selector::id(BLOCK_MENU_EDIT_CRITIQUE_NOTE_ID))
-            .expect("click Add Critique note");
+            .expect("click Comment in Critique submenu");
         sim.into_messages().collect()
     };
     for m in open_msgs {

@@ -364,6 +364,7 @@ impl FolioApp {
                 } else if let Some(ref mut menu) = self.block_menu {
                     menu.query = query;
                     menu.selected = 0;
+                    menu.open_submenu = None;
                 }
                 Task::none()
             }
@@ -645,6 +646,7 @@ impl FolioApp {
                 y: my,
                 query: String::new(),
                 selected: 0,
+                open_submenu: None,
             }
         });
     }
@@ -691,6 +693,7 @@ impl FolioApp {
                 y: drag.anchor_y,
                 query: String::new(),
                 selected: 0,
+                open_submenu: None,
             });
             return self.focus_popup_input(BLOCK_MENU_SEARCH_ID);
         }

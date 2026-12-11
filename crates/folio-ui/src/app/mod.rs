@@ -28,11 +28,11 @@ pub use block_export::{
     BlockExportKind, TableExportFormat,
 };
 pub use margin_comments::{
-    BLOCK_MENU_EDIT_CRITIQUE_NOTE_ID, BLOCK_MENU_EDIT_TODO_NOTE_ID, BLOCK_MENU_TOGGLE_CRITIQUE_ID,
-    BLOCK_MENU_TOGGLE_TODO_ID, BlockFlagAction, CommentEditorState, MARGIN_COMMENT_AUTHOR_ID,
-    MARGIN_COMMENT_EDITOR_ID, MARGIN_COMMENT_INPUT_ID, MARGIN_GUTTER_MIN_WIDE_PX,
-    MarginCommentPlacement, MarginViewportSlice, VisibleCommentAnchor,
-    collect_visible_comment_anchors, compute_margin_comment_placement,
+    BLOCK_MENU_EDIT_CRITIQUE_NOTE_ID, BLOCK_MENU_EDIT_TODO_NOTE_ID, BLOCK_MENU_FLAG_CRITIQUE_ID,
+    BLOCK_MENU_FLAG_TODO_ID, BLOCK_MENU_TOGGLE_CRITIQUE_ID, BLOCK_MENU_TOGGLE_TODO_ID,
+    BlockFlagAction, CommentEditorState, MARGIN_COMMENT_AUTHOR_ID, MARGIN_COMMENT_EDITOR_ID,
+    MARGIN_COMMENT_INPUT_ID, MARGIN_GUTTER_MIN_WIDE_PX, MarginCommentPlacement, MarginViewportSlice,
+    VisibleCommentAnchor, collect_visible_comment_anchors, compute_margin_comment_placement,
     elevated_comment_card_style, margin_comment_key_binding, resting_comment_card_style,
 };
 pub use search_ops::{SearchPanelMode, SearchPanelState};
@@ -398,6 +398,7 @@ pub(super) struct BlockMenuState {
     pub(super) y: f32,
     pub(super) query: String,
     pub(super) selected: usize,
+    pub(super) open_submenu: Option<folio_core::BlockFlagKind>,
 }
 
 /// Decoded handle and natural dimensions cached for a document Image block path.
@@ -569,6 +570,8 @@ pub enum Message {
     ToggleFileMenu,
     CloseFileMenu,
     SetFileMenuSubmenu(FileMenuSubmenu),
+    HoverFileMenuSubmenu(FileMenuSubmenu),
+    HoverBlockMenuSubmenu(Option<folio_core::BlockFlagKind>),
     OpenFileDialog,
     OpenRecentFile(PathBuf),
     ClearRecentFiles,

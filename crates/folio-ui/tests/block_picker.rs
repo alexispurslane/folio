@@ -519,7 +519,8 @@ fn clicking_rendered_left_drag_gripper_over_document_canvas_opens_block_menu() {
             app.view(),
         );
         assert!(
-            sim.find("Flag Todo").is_ok(),
+            sim.find(iced_test::selector::id("block-menu-flag-todo"))
+                .is_ok(),
             "clicking rendered left drag gripper must open Block Menu without DocumentWidget stealing focus"
         );
         assert!(
@@ -575,7 +576,197 @@ fn clicking_rendered_left_drag_gripper_over_document_canvas_opens_block_menu() {
         app.view(),
     );
     assert!(
-        sim2.find("Flag Todo").is_ok(),
+        sim2.find(iced_test::selector::id("block-menu-flag-todo"))
+            .is_ok(),
         "two-frame press -> view -> release on left drag gripper must open Block Menu"
+    );
+}
+
+#[test]
+fn block_menu_flag_submenus_open_on_hover_with_mark_and_comment() {
+    use folio_core::BlockFlags;
+
+    let (_dir, mut app) = boot_test_app();
+    let pane = app.inspect_ui_state().focused_pane;
+
+    let _ = app.update(Message::BlockGripperPress(pane, 0, 80.0, 140.0));
+    let _ = app.update(Message::BlockDragRelease);
+
+    // Block Menu renders Duplicate, Delete, Todo, Critique in menu-row style (no flat Flag Todo buttons).
+    let hover_todo_msgs: Vec<Message> = {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1100.0, 760.0),
+            app.view(),
+        );
+        assert!(sim.find("Duplicate").is_ok());
+        assert!(sim.find("Delete").is_ok());
+        assert!(sim.find("Flag Todo").is_err(), "old flat Flag Todo button must be replaced by submenu");
+        assert!(sim.find("Mark").is_err(), "submenu must stay closed until hovered or clicked");
+        let todo_center = sim
+            .find(iced_test::selector::id("block-menu-flag-todo"))
+            .expect("Todo submenu row must exist")
+            .bounds()
+            .center();
+        sim.point_at(todo_center);
+        let _ = sim.simulate([iced::Event::Mouse(iced::mouse::Event::CursorMoved {
+            position: todo_center,
+        })]);
+        sim.into_messages().collect()
+    };
+    for m in hover_todo_msgs {
+        let _ = app.update(m);
+    }
+
+    // Hovering Todo opens Mark + Comment submenu; clicking Mark toggles Todo flag.
+    let mark_msgs: Vec<Message> = {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1100.0, 760.0),
+            app.view(),
+        );
+        assert!(sim.find("Mark").is_ok(), "hovering Todo must reveal Mark submenu item");
+        assert!(sim.find("Comment").is_ok(), "hovering Todo must reveal Comment submenu item");
+        sim.click("Mark").expect("click Mark in Todo submenu");
+        sim.into_messages().collect()
+    };
+    for m in mark_msgs {
+        let _ = app.update(m);
+    }
+    assert!(
+        app.inspect_ui_state().active_doc_block_annotations[0].has_flag(BlockFlags::TODO),
+        "clicking Mark in Todo submenu must set Todo flag"
+    );
+
+    // Reopen Block Menu, hover Critique -> open Comment -> opens margin comment editor.
+    let _ = app.update(Message::BlockGripperPress(pane, 0, 80.0, 140.0));
+    let _ = app.update(Message::BlockDragRelease);
+    let hover_crit_msgs: Vec<Message> = {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1100.0, 760.0),
+            app.view(),
+        );
+        let crit_center = sim
+            .find(iced_test::selector::id("block-menu-flag-critique"))
+            .expect("Critique submenu row must exist")
+            .bounds()
+            .center();
+        sim.point_at(crit_center);
+        let _ = sim.simulate([iced::Event::Mouse(iced::mouse::Event::CursorMoved {
+            position: crit_center,
+        })]);
+        sim.into_messages().collect()
+    };
+    for m in hover_crit_msgs {
+        let _ = app.update(m);
+    }
+
+    // Hovering a non-submenu row (Duplicate) closes the flag submenu cleanly.
+    let hover_dup_msgs: Vec<Message> = {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1100.0, 760.0),
+            app.view(),
+        );
+        assert!(sim.find("Comment").is_ok(), "Critique submenu must be open");
+        let dup_center = sim.find("Duplicate").expect("Duplicate row").bounds().center();
+        sim.point_at(dup_center);
+        let _ = sim.simulate([iced::Event::Mouse(iced::mouse::Event::CursorMoved {
+            position: dup_center,
+        })]);
+        sim.into_messages().collect()
+    };
+    for m in hover_dup_msgs {
+        let _ = app.update(m);
+    }
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1100.0, 760.0),
+            app.view(),
+        );
+        assert!(
+            sim.find("Comment").is_err(),
+            "hovering Duplicate must close the open flag submenu"
+        );
+    }
+}
+
+#[test]
+fn file_menu_submenus_open_on_hover_and_close_when_hovering_other_rows() {
+    use folio_ui::app::FileMenuSubmenu;
+
+    let (_dir, mut app) = boot_test_app();
+    let _ = app.update(Message::ToggleFileMenu);
+    assert_eq!(app.inspect_ui_state().file_menu_sub, FileMenuSubmenu::None);
+
+    // Hover "Open Recent" -> opens Recent submenu without clicking.
+    let recent_msgs: Vec<Message> = {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1100.0, 760.0),
+            app.view(),
+        );
+        let center = sim.find("Open Recent").expect("Open Recent row").bounds().center();
+        sim.point_at(center);
+        let _ = sim.simulate([iced::Event::Mouse(iced::mouse::Event::CursorMoved {
+            position: center,
+        })]);
+        sim.into_messages().collect()
+    };
+    for m in recent_msgs {
+        let _ = app.update(m);
+    }
+    assert_eq!(
+        app.inspect_ui_state().file_menu_sub,
+        FileMenuSubmenu::Recent,
+        "hovering Open Recent must open the Recent submenu"
+    );
+
+    // Hover "Export As" -> switches directly to Export submenu.
+    let export_msgs: Vec<Message> = {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1100.0, 760.0),
+            app.view(),
+        );
+        let center = sim.find("Export As").expect("Export As row").bounds().center();
+        sim.point_at(center);
+        let _ = sim.simulate([iced::Event::Mouse(iced::mouse::Event::CursorMoved {
+            position: center,
+        })]);
+        sim.into_messages().collect()
+    };
+    for m in export_msgs {
+        let _ = app.update(m);
+    }
+    assert_eq!(
+        app.inspect_ui_state().file_menu_sub,
+        FileMenuSubmenu::Export,
+        "hovering Export As must open the Export submenu"
+    );
+
+    // Hover "Save" -> closes submenu cleanly.
+    let save_msgs: Vec<Message> = {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1100.0, 760.0),
+            app.view(),
+        );
+        let center = sim.find("Save").expect("Save row").bounds().center();
+        sim.point_at(center);
+        let _ = sim.simulate([iced::Event::Mouse(iced::mouse::Event::CursorMoved {
+            position: center,
+        })]);
+        sim.into_messages().collect()
+    };
+    for m in save_msgs {
+        let _ = app.update(m);
+    }
+    assert_eq!(
+        app.inspect_ui_state().file_menu_sub,
+        FileMenuSubmenu::None,
+        "hovering Save must close the open File submenu"
     );
 }

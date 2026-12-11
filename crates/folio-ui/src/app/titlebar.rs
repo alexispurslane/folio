@@ -554,92 +554,73 @@ impl FolioApp {
         let menu_y = 44.0;
         let menu_w = 236.0;
 
-        let file_row = |icon_bytes: &'static [u8],
-                        label: &'static str,
-                        shortcut: &'static str,
-                        active: bool,
-                        has_sub: bool,
-                        msg: Message|
+        let file_action = |icon_bytes: &'static [u8],
+                           label: &'static str,
+                           shortcut: &'static str,
+                           msg: Message|
          -> Element<'_, Message> {
-            let fg = kit::rgba(if active { p.accent } else { p.ink });
+            kit::menu_action_row(
+                kit::MenuActionRowSpec {
+                    id: None,
+                    leading: Some(icons::icon_svg(icon_bytes, 14.0, kit::rgba(p.muted_ink)).into()),
+                    label,
+                    trailing: shortcut,
+                    text_color: None,
+                    on_press: Some(msg),
+                    on_hover: Some(Message::HoverFileMenuSubmenu(FileMenuSubmenu::None)),
+                },
+                p,
+            )
+        };
+        let file_submenu = |icon_bytes: &'static [u8],
+                            label: &'static str,
+                            sub: FileMenuSubmenu|
+         -> Element<'_, Message> {
+            let active = self.chrome.file_menu_sub == sub;
             let ic_col = kit::rgba(if active { p.accent } else { p.muted_ink });
-            let mut inner = row![
-                icons::icon_svg(icon_bytes, 14.0, ic_col),
-                text(label).size(12.0).color(fg),
-                space::horizontal(),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center);
-            if has_sub {
-                inner = inner.push(icons::icon_svg(icons::CHEVRON_RIGHT_SVG, 13.0, ic_col));
-            } else if !shortcut.is_empty() {
-                inner = inner.push(text(shortcut).size(10.5).color(kit::rgba(p.muted_ink)));
-            }
-            button(inner)
-                .width(Length::Fill)
-                .padding([6, 10])
-                .style(move |_, status| {
-                    if active {
-                        kit::tab_toggle_style(true, status, p)
-                    } else {
-                        kit::menu_row_style(status, p)
-                    }
-                })
-                .on_press(msg)
-                .into()
+            kit::menu_submenu_row(
+                kit::MenuSubmenuRowSpec {
+                    id: None,
+                    leading: Some(icons::icon_svg(icon_bytes, 14.0, ic_col).into()),
+                    label,
+                    trailing: "",
+                    active,
+                    on_hover: Message::HoverFileMenuSubmenu(sub),
+                    on_press: Message::SetFileMenuSubmenu(sub),
+                },
+                p,
+            )
         };
 
         let primary_col = column![
-            file_row(
+            file_action(
                 icons::FILE_PLUS_SVG,
                 "New Tab",
                 if is_emacs { "" } else { "Ctrl+T" },
-                false,
-                false,
                 Message::NewTabInPane(focused_pane),
             ),
-            file_row(
+            file_action(
                 icons::FOLDER_OPEN_SVG,
                 "Open…",
                 if is_emacs { "C-x C-f" } else { "Ctrl+O" },
-                false,
-                false,
                 Message::OpenFileDialog,
             ),
-            file_row(
-                icons::CLOCK_SVG,
-                "Open Recent",
-                "",
-                self.chrome.file_menu_sub == FileMenuSubmenu::Recent,
-                true,
-                Message::SetFileMenuSubmenu(FileMenuSubmenu::Recent),
-            ),
+            file_submenu(icons::CLOCK_SVG, "Open Recent", FileMenuSubmenu::Recent),
             kit::hairline_h(p.border),
-            file_row(
+            file_action(
                 icons::SAVE_SVG,
                 "Save",
                 if is_emacs { "C-x C-s" } else { "Ctrl+S" },
-                false,
-                false,
                 Message::SaveActiveDocument,
             ),
-            file_row(
+            file_action(
                 icons::SAVE_ALL_SVG,
                 "Save As…",
                 if is_emacs { "C-x C-w" } else { "Ctrl+Shift+S" },
-                false,
-                false,
                 Message::SaveAsActiveDocument,
             ),
             kit::hairline_h(p.border),
-            file_row(
-                icons::EXPORT_SVG,
-                "Export As",
-                "",
-                self.chrome.file_menu_sub == FileMenuSubmenu::Export,
-                true,
-                Message::SetFileMenuSubmenu(FileMenuSubmenu::Export),
-            ),
+            file_submenu(icons::EXPORT_SVG, "Export As", FileMenuSubmenu::Export),
         ]
         .spacing(2);
 

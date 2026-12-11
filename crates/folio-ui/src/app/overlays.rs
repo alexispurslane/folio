@@ -2,8 +2,9 @@
 //! right-click context menu, and Emacs kill-ring picker.
 
 use super::margin_comments::{
-    BLOCK_MENU_EDIT_CRITIQUE_NOTE_ID, BLOCK_MENU_EDIT_TODO_NOTE_ID, BLOCK_MENU_TOGGLE_CRITIQUE_ID,
-    BLOCK_MENU_TOGGLE_TODO_ID, BlockFlagAction,
+    BLOCK_MENU_EDIT_CRITIQUE_NOTE_ID, BLOCK_MENU_EDIT_TODO_NOTE_ID, BLOCK_MENU_FLAG_CRITIQUE_ID,
+    BLOCK_MENU_FLAG_TODO_ID, BLOCK_MENU_TOGGLE_CRITIQUE_ID, BLOCK_MENU_TOGGLE_TODO_ID,
+    BlockFlagAction,
 };
 use super::widgets::truncate;
 use super::{
@@ -21,11 +22,11 @@ use crate::popover_dropdown::{PopoverDropdown, PopoverOption, PopoverTriggerConf
 use crate::render_list::VisibleCitationRect;
 use crate::workspace::DocId;
 use folio_cite::{BookmarkCitation, CitationKind};
-use folio_core::{BlockFlags, BlockType, CalloutKind, KeymapMode};
+use folio_core::{BlockFlagKind, BlockFlags, BlockType, CalloutKind, KeymapMode};
 use iced::widget::{
     Id, button, column, container, mouse_area, opaque, row, scrollable, space, stack, text,
 };
-use iced::{Alignment, Element, Length};
+use iced::{Alignment, Element, Length, Padding};
 
 fn format_fallback_citation_text(r: &BookmarkCitation) -> String {
     let mut parts = Vec::new();
@@ -469,55 +470,71 @@ impl FolioApp {
             .into()
     }
 
-    pub(super) fn view_insert_picker<'a>(
+    /// Unified block-type selector section shared by both `Insert block` and `Turn into`.
+    pub(super) fn view_block_selector<'a, F>(
         &'a self,
-        picker: &'a InsertPickerState,
-    ) -> Element<'a, Message> {
+        spec: BlockSelectorSpec<'a, F>,
+    ) -> Element<'a, Message>
+    where
+        F: Fn(BlockType) -> Message + Copy + 'a,
+    {
         let p = self.theme.palette();
         let search = kit::text_field(
-            "Filter block types…",
-            &picker.query,
+            spec.placeholder,
+            spec.query,
             Message::BlockPickerQueryChanged,
             p,
         )
-        .id(Id::new(INSERT_PICKER_SEARCH_ID))
+        .id(Id::new(spec.search_id))
         .on_submit(Message::BlockPickerSubmit);
 
         let mut content = column![
-            text("Insert block")
+            text(spec.header_label)
                 .size(11.0)
                 .color(kit::rgba(p.muted_ink)),
             search,
         ]
         .spacing(6);
 
-        if picker.query.trim().is_empty() {
-            let pane_id = picker.pane_id;
-            let after_block = picker.after_block;
+        if spec.query.trim().is_empty() {
             content = push_grouped_block_grid(
                 content,
-                BlockType::insertable_all(),
-                None,
-                move |bt| Message::InsertBlockType(pane_id, after_block, bt),
+                spec.candidates,
+                spec.uniform_type,
+                spec.on_pick,
                 p,
             );
         } else {
             let ranked = rank_block_types(
-                BlockType::insertable_all(),
-                &picker.query,
+                spec.candidates,
+                spec.query,
                 &self.block_type_usage,
                 self.palette_now_secs(),
             );
-            content = push_ranked_block_rows(
-                content,
-                &ranked,
-                picker.selected,
-                |bt| Message::InsertBlockType(picker.pane_id, picker.after_block, bt),
-                p,
-            );
+            content = push_ranked_block_rows(content, &ranked, spec.selected, spec.on_pick, p);
         }
+        content.into()
+    }
 
-        container(content)
+    pub(super) fn view_insert_picker<'a>(
+        &'a self,
+        picker: &'a InsertPickerState,
+    ) -> Element<'a, Message> {
+        let p = self.theme.palette();
+        let pane_id = picker.pane_id;
+        let after_block = picker.after_block;
+        let selector = self.view_block_selector(BlockSelectorSpec {
+            header_label: "Insert block",
+            placeholder: "Filter block types…",
+            search_id: INSERT_PICKER_SEARCH_ID,
+            query: &picker.query,
+            selected: picker.selected,
+            candidates: BlockType::insertable_all(),
+            uniform_type: None,
+            on_pick: move |bt| Message::InsertBlockType(pane_id, after_block, bt),
+        });
+
+        container(selector)
             .width(Length::Fixed(316.0))
             .padding(10)
             .style(move |_| kit::elevated_popover_surface(p))
@@ -525,12 +542,36 @@ impl FolioApp {
     }
 }
 
+pub(super) struct BlockSelectorSpec<'a, F> {
+    pub header_label: &'a str,
+    pub placeholder: &'a str,
+    pub search_id: &'static str,
+    pub query: &'a str,
+    pub selected: usize,
+    pub candidates: &'a [BlockType],
+    pub uniform_type: Option<BlockType>,
+    pub on_pick: F,
+}
+
+pub(super) const BLOCK_MENU_SUBMENU_W: f32 = 148.0;
+pub(super) const BLOCK_MENU_SUBMENU_GAP: f32 = 4.0;
+
 pub(super) struct BlockMenuViewSummary {
     pub selected_count: usize,
     pub uniform_type: Option<BlockType>,
     pub flags: BlockFlags,
-    pub comment_flags: BlockFlags,
+    pub todo_comment_count: usize,
+    pub critique_comment_count: usize,
     pub menu_w: f32,
+    pub submenu_on_left: bool,
+}
+
+fn flag_dot<'a>(color: [f32; 4]) -> Element<'a, Message> {
+    container(space::horizontal())
+        .width(Length::Fixed(7.0))
+        .height(Length::Fixed(7.0))
+        .style(move |_| kit::rounded_surface(color, 99.0.into()))
+        .into()
 }
 
 impl FolioApp {
@@ -544,9 +585,12 @@ impl FolioApp {
             selected_count,
             uniform_type,
             flags,
-            comment_flags,
+            todo_comment_count,
+            critique_comment_count,
             menu_w,
+            submenu_on_left,
         } = summary;
+
         let mut col = column![].spacing(6);
         if selected_count > 1 {
             col = col.push(
@@ -564,116 +608,73 @@ impl FolioApp {
             col = col.push(kit::hairline_h(p.border));
         }
 
-        let search = kit::text_field(
-            "Turn into…",
-            &menu.query,
-            Message::BlockPickerQueryChanged,
-            p,
-        )
-        .id(Id::new(BLOCK_MENU_SEARCH_ID))
-        .on_submit(Message::BlockPickerSubmit);
-
-        let make_flag_row = |toggle_id: &'static str,
-                             note_id: &'static str,
-                             flag: BlockFlags,
-                             name: &'static str| {
-            let toggle_label = if flags.contains(flag) {
-                format!("Clear {name}")
-            } else {
-                format!("Flag {name}")
-            };
-            let note_label = if comment_flags.contains(flag) {
-                format!("{name} notes")
-            } else {
-                format!("Add {name} note")
-            };
-            row![
-                kit::with_id(
-                    toggle_id,
-                    kit::secondary_button(
-                        toggle_label,
-                        Message::BlockFlag(BlockFlagAction::ToggleFlag {
-                            pane_id: menu.pane_id,
-                            block_idx: menu.block_idx,
-                            flag,
-                        }),
-                        p,
-                    ),
-                ),
-                kit::with_id(
-                    note_id,
-                    kit::secondary_button(
-                        note_label,
-                        Message::BlockFlag(BlockFlagAction::OpenCommentEditor {
-                            pane_id: menu.pane_id,
-                            block_idx: menu.block_idx,
-                            comment_idx: None,
-                            default_flags: flag,
-                        }),
-                        p,
-                    ),
-                ),
-            ]
-            .spacing(6)
+        let flag_submenu_row = |kind: BlockFlagKind, trigger_id: &'static str| {
+            let flag = BlockFlags::from_kind(kind);
+            let is_marked = flags.contains(flag);
+            let dot_col = p.primary_flag_accent(flag);
+            kit::menu_submenu_row(
+                kit::MenuSubmenuRowSpec {
+                    id: Some(trigger_id),
+                    leading: Some(flag_dot(dot_col)),
+                    label: kind.display_label(),
+                    trailing: if is_marked { "✓" } else { "" },
+                    active: menu.open_submenu == Some(kind),
+                    on_hover: Message::HoverBlockMenuSubmenu(Some(kind)),
+                    on_press: Message::HoverBlockMenuSubmenu(Some(kind)),
+                },
+                p,
+            )
         };
 
-        col = col
-            .push(
-                row![
-                    kit::secondary_button(
-                        "Duplicate",
-                        Message::BlockMenuDuplicate(menu.pane_id, menu.block_idx),
-                        p,
-                    ),
-                    kit::secondary_button(
-                        "Delete",
-                        Message::BlockMenuDelete(menu.pane_id, menu.block_idx),
-                        p,
-                    ),
-                ]
-                .spacing(6),
-            )
-            .push(make_flag_row(
-                BLOCK_MENU_TOGGLE_TODO_ID,
-                BLOCK_MENU_EDIT_TODO_NOTE_ID,
-                BlockFlags::TODO,
-                "Todo",
-            ))
-            .push(make_flag_row(
-                BLOCK_MENU_TOGGLE_CRITIQUE_ID,
-                BLOCK_MENU_EDIT_CRITIQUE_NOTE_ID,
-                BlockFlags::CRITIQUE,
-                "Critique",
-            ))
-            .push(kit::hairline_h(p.border))
-            .push(text("Turn into").size(11.0).color(kit::rgba(p.muted_ink)))
-            .push(search);
+        let actions_col = column![
+            kit::menu_action_row(
+                kit::MenuActionRowSpec {
+                    id: None,
+                    leading: None,
+                    label: "Duplicate",
+                    trailing: "",
+                    text_color: None,
+                    on_press: Some(Message::BlockMenuDuplicate(menu.pane_id, menu.block_idx)),
+                    on_hover: Some(Message::HoverBlockMenuSubmenu(None)),
+                },
+                p,
+            ),
+            kit::menu_action_row(
+                kit::MenuActionRowSpec {
+                    id: None,
+                    leading: None,
+                    label: "Delete",
+                    trailing: "",
+                    text_color: Some(p.spell_error),
+                    on_press: Some(Message::BlockMenuDelete(menu.pane_id, menu.block_idx)),
+                    on_hover: Some(Message::HoverBlockMenuSubmenu(None)),
+                },
+                p,
+            ),
+            kit::hairline_h(p.border),
+            flag_submenu_row(BlockFlagKind::Todo, BLOCK_MENU_FLAG_TODO_ID),
+            flag_submenu_row(BlockFlagKind::Critique, BLOCK_MENU_FLAG_CRITIQUE_ID),
+        ]
+        .spacing(2);
 
-        if menu.query.trim().is_empty() {
-            let pane_id = menu.pane_id;
-            let block_idx = menu.block_idx;
-            col = push_grouped_block_grid(
-                col,
-                BlockType::convertible_all(),
-                uniform_type,
-                move |bt| Message::BlockMenuConvert(pane_id, block_idx, bt),
-                p,
-            );
-        } else {
-            let ranked = rank_block_types(
-                BlockType::convertible_all(),
-                &menu.query,
-                &self.block_type_usage,
-                self.palette_now_secs(),
-            );
-            col = push_ranked_block_rows(
-                col,
-                &ranked,
-                menu.selected,
-                |bt| Message::BlockMenuConvert(menu.pane_id, menu.block_idx, bt),
-                p,
-            );
-        }
+        let pane_id = menu.pane_id;
+        let block_idx = menu.block_idx;
+        let selector = mouse_area(self.view_block_selector(BlockSelectorSpec {
+            header_label: "Turn into",
+            placeholder: "Filter block types…",
+            search_id: BLOCK_MENU_SEARCH_ID,
+            query: &menu.query,
+            selected: menu.selected,
+            candidates: BlockType::convertible_all(),
+            uniform_type,
+            on_pick: move |bt| Message::BlockMenuConvert(pane_id, block_idx, bt),
+        }))
+        .on_enter(Message::HoverBlockMenuSubmenu(None));
+
+        col = col
+            .push(actions_col)
+            .push(kit::hairline_h(p.border))
+            .push(selector);
 
         if selected_count == 1 && menu.query.trim().is_empty() {
             col = col.push(kit::hairline_h(p.border)).push(
@@ -683,11 +684,99 @@ impl FolioApp {
             );
         }
 
-        container(col)
-            .width(Length::Fixed(menu_w))
-            .padding(10)
-            .style(move |_| kit::elevated_popover_surface(p))
-            .into()
+        let primary_card: Element<'a, Message> = opaque(
+            container(col)
+                .width(Length::Fixed(menu_w))
+                .padding(8)
+                .style(move |_| kit::elevated_popover_surface(p)),
+        );
+
+        let Some(sub_kind) = menu.open_submenu else {
+            return primary_card;
+        };
+
+        let (flag, toggle_id, note_id, note_count, row_offset_y) = match sub_kind {
+            BlockFlagKind::Todo => (
+                BlockFlags::TODO,
+                BLOCK_MENU_TOGGLE_TODO_ID,
+                BLOCK_MENU_EDIT_TODO_NOTE_ID,
+                todo_comment_count,
+                64.0_f32,
+            ),
+            BlockFlagKind::Critique => (
+                BlockFlags::CRITIQUE,
+                BLOCK_MENU_TOGGLE_CRITIQUE_ID,
+                BLOCK_MENU_EDIT_CRITIQUE_NOTE_ID,
+                critique_comment_count,
+                92.0_f32,
+            ),
+        };
+        let multi_shift = if selected_count > 1 { 28.0 } else { 0.0 };
+        let count_label = if note_count > 0 {
+            note_count.to_string()
+        } else {
+            String::new()
+        };
+        let sub_col = column![
+            kit::menu_action_row(
+                kit::MenuActionRowSpec {
+                    id: Some(toggle_id),
+                    leading: None,
+                    label: "Mark",
+                    trailing: if flags.contains(flag) { "✓" } else { "" },
+                    text_color: None,
+                    on_press: Some(Message::BlockFlag(BlockFlagAction::ToggleFlag {
+                        pane_id,
+                        block_idx,
+                        flag,
+                    })),
+                    on_hover: None,
+                },
+                p,
+            ),
+            kit::menu_action_row(
+                kit::MenuActionRowSpec {
+                    id: Some(note_id),
+                    leading: None,
+                    label: "Comment",
+                    trailing: &count_label,
+                    text_color: None,
+                    on_press: Some(Message::BlockFlag(BlockFlagAction::OpenCommentEditor {
+                        pane_id,
+                        block_idx,
+                        comment_idx: None,
+                        default_flags: flag,
+                    })),
+                    on_hover: None,
+                },
+                p,
+            ),
+        ]
+        .spacing(2);
+        let sub_card = container(opaque(
+            container(sub_col)
+                .width(Length::Fixed(BLOCK_MENU_SUBMENU_W))
+                .padding(6)
+                .style(move |_| kit::elevated_popover_surface(p)),
+        ))
+        .padding(Padding {
+            top: row_offset_y + multi_shift,
+            right: 0.0,
+            bottom: 0.0,
+            left: 0.0,
+        });
+
+        if submenu_on_left {
+            row![sub_card, primary_card]
+                .spacing(BLOCK_MENU_SUBMENU_GAP)
+                .align_y(Alignment::Start)
+                .into()
+        } else {
+            row![primary_card, sub_card]
+                .spacing(BLOCK_MENU_SUBMENU_GAP)
+                .align_y(Alignment::Start)
+                .into()
+        }
     }
 
     pub(super) fn view_context_menu_overlay<'a>(
@@ -713,29 +802,18 @@ impl FolioApp {
     ) -> Element<'a, Message> {
         let p = self.theme.palette();
         let menu_item = |label: &'static str, shortcut: &'static str, msg: Option<Message>| {
-            let enabled = msg.is_some();
-            let fg = if enabled { p.ink } else { p.dimmed_ink };
-            let mut btn = button(
-                row![
-                    text(label).size(12.0).color(kit::rgba(fg)),
-                    space::horizontal(),
-                    text(shortcut).size(10.5).color(kit::rgba(p.muted_ink)),
-                ]
-                .align_y(Alignment::Center),
+            kit::menu_action_row(
+                kit::MenuActionRowSpec {
+                    id: None,
+                    leading: None,
+                    label,
+                    trailing: shortcut,
+                    text_color: None,
+                    on_press: msg,
+                    on_hover: None,
+                },
+                p,
             )
-            .width(Length::Fill)
-            .padding([5, 10])
-            .style(move |_, status| {
-                if enabled {
-                    kit::menu_row_style(status, p)
-                } else {
-                    kit::ghost_button_style(p.dimmed_ink)
-                }
-            });
-            if let Some(m) = msg {
-                btn = btn.on_press(m);
-            }
-            btn
         };
 
         let is_emacs = self.keymap_mode == KeymapMode::Emacs;

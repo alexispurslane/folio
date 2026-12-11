@@ -99,6 +99,8 @@ impl FolioApp {
             Message::ToggleFileMenu
             | Message::CloseFileMenu
             | Message::SetFileMenuSubmenu(_)
+            | Message::HoverFileMenuSubmenu(_)
+            | Message::HoverBlockMenuSubmenu(_)
             | Message::OpenFileDialog
             | Message::OpenRecentFile(_)
             | Message::ClearRecentFiles
@@ -575,6 +577,18 @@ impl FolioApp {
                 } else {
                     sub
                 };
+                Task::none()
+            }
+            Message::HoverFileMenuSubmenu(sub) => {
+                if self.chrome.file_menu_open() {
+                    self.chrome.file_menu_sub = sub;
+                }
+                Task::none()
+            }
+            Message::HoverBlockMenuSubmenu(sub) => {
+                if let Some(ref mut menu) = self.block_menu {
+                    menu.open_submenu = sub;
+                }
                 Task::none()
             }
             Message::OpenFileDialog => {

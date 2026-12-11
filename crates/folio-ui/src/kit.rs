@@ -605,6 +605,121 @@ pub fn menu_row_style(status: button::Status, p: ThemePalette) -> button::Style 
     }
 }
 
+/// Configuration for one standard right-click or dropdown menu action row.
+pub struct MenuActionRowSpec<'a, 'b, Message> {
+    pub id: Option<&'static str>,
+    pub leading: Option<Element<'a, Message>>,
+    pub label: &'b str,
+    pub trailing: &'b str,
+    pub text_color: Option<[f32; 4]>,
+    pub on_press: Option<Message>,
+    pub on_hover: Option<Message>,
+}
+
+/// Standard full-width menu action row shared by File menu, Block Menu, and Context Menu.
+///
+/// When `on_hover` is set, pointer entry emits it (for example to close a sibling submenu).
+pub fn menu_action_row<'a, 'b, Message: Clone + 'a>(
+    spec: MenuActionRowSpec<'a, 'b, Message>,
+    p: ThemePalette,
+) -> Element<'a, Message> {
+    let enabled = spec.on_press.is_some();
+    let fg = if enabled {
+        spec.text_color.unwrap_or(p.ink)
+    } else {
+        p.dimmed_ink
+    };
+    let mut inner = row![].spacing(8).align_y(Alignment::Center);
+    if let Some(leading) = spec.leading {
+        inner = inner.push(leading);
+    }
+    inner = inner
+        .push(text(spec.label.to_owned()).size(12.0).color(rgba(fg)))
+        .push(space::horizontal());
+    if !spec.trailing.is_empty() {
+        inner = inner.push(
+            text(spec.trailing.to_owned())
+                .size(10.5)
+                .color(rgba(p.muted_ink)),
+        );
+    }
+    let mut btn = button(inner)
+        .width(Length::Fill)
+        .padding([5, 10])
+        .style(move |_, status| {
+            if enabled {
+                menu_row_style(status, p)
+            } else {
+                ghost_button_style(p.dimmed_ink)
+            }
+        });
+    if let Some(msg) = spec.on_press {
+        btn = btn.on_press(msg);
+    }
+    let elem: Element<'a, Message> = if let Some(hover_msg) = spec.on_hover {
+        mouse_area(btn).on_enter(hover_msg).into()
+    } else {
+        btn.into()
+    };
+    if let Some(id) = spec.id {
+        with_id(id, elem).into()
+    } else {
+        elem
+    }
+}
+
+/// Configuration for one hover-open submenu trigger row inside a dropdown menu.
+pub struct MenuSubmenuRowSpec<'a, Message> {
+    pub id: Option<&'static str>,
+    pub leading: Option<Element<'a, Message>>,
+    pub label: &'a str,
+    pub trailing: &'a str,
+    pub active: bool,
+    pub on_hover: Message,
+    pub on_press: Message,
+}
+
+/// Full-width dropdown submenu row shared by File menu, Block Menu, and Context Menu.
+///
+/// Opens its submenu immediately on pointer hover (`mouse_area::on_enter`) while also
+/// supporting direct click activation.
+pub fn menu_submenu_row<'a, Message: Clone + 'a>(
+    spec: MenuSubmenuRowSpec<'a, Message>,
+    p: ThemePalette,
+) -> Element<'a, Message> {
+    let active = spec.active;
+    let fg = rgba(if active { p.accent } else { p.ink });
+    let chev_col = rgba(if active { p.accent } else { p.muted_ink });
+    let mut inner = row![].spacing(8).align_y(Alignment::Center);
+    if let Some(leading) = spec.leading {
+        inner = inner.push(leading);
+    }
+    inner = inner
+        .push(text(spec.label).size(12.0).color(fg))
+        .push(space::horizontal());
+    if !spec.trailing.is_empty() {
+        inner = inner.push(text(spec.trailing).size(10.5).color(rgba(p.muted_ink)));
+    }
+    inner = inner.push(icons::icon_svg(icons::CHEVRON_RIGHT_SVG, 13.0, chev_col));
+    let btn = button(inner)
+        .width(Length::Fill)
+        .padding([5, 10])
+        .style(move |_, status| {
+            if active {
+                tab_toggle_style(true, status, p)
+            } else {
+                menu_row_style(status, p)
+            }
+        })
+        .on_press(spec.on_press);
+    let elem: Element<'a, Message> = mouse_area(btn).on_enter(spec.on_hover).into();
+    if let Some(id) = spec.id {
+        with_id(id, elem).into()
+    } else {
+        elem
+    }
+}
+
 /// Settings sidebar navigation item style (borderless rounded pill with selection tint).
 pub fn nav_item_style(active: bool, status: button::Status, p: ThemePalette) -> button::Style {
     button_style_for_status(

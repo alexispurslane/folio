@@ -12,11 +12,11 @@ use folio_cite::{BibliographyPlacement, CitationStyle};
 use folio_core::{DocPos, KeymapMode};
 use folio_typo::AlignmentMode;
 use folio_ui::app::{
-    BLOCK_MENU_EDIT_CRITIQUE_NOTE_ID, BLOCK_MENU_EDIT_TODO_NOTE_ID,
-    BLOCK_MENU_TOGGLE_CRITIQUE_ID, BLOCK_MENU_TOGGLE_TODO_ID, BlockFlagAction, FileMenuSubmenu,
-    FolioApp, LeftDrawer, MARGIN_COMMENT_AUTHOR_ID, MARGIN_COMMENT_EDITOR_ID,
-    MARGIN_COMMENT_INPUT_ID, Message, RightDrawer, SELECTION_LINK_BUTTON_ID,
-    SELECTION_LINK_INPUT_ID, SELECTION_TOOLBAR_ID, SettingsTab,
+    BLOCK_MENU_EDIT_CRITIQUE_NOTE_ID, BLOCK_MENU_EDIT_TODO_NOTE_ID, BLOCK_MENU_FLAG_CRITIQUE_ID,
+    BLOCK_MENU_FLAG_TODO_ID, BLOCK_MENU_TOGGLE_CRITIQUE_ID, BLOCK_MENU_TOGGLE_TODO_ID,
+    BlockFlagAction, FileMenuSubmenu, FolioApp, LeftDrawer, MARGIN_COMMENT_AUTHOR_ID,
+    MARGIN_COMMENT_EDITOR_ID, MARGIN_COMMENT_INPUT_ID, Message, RightDrawer,
+    SELECTION_LINK_BUTTON_ID, SELECTION_LINK_INPUT_ID, SELECTION_TOOLBAR_ID, SettingsTab,
 };
 use folio_ui::{DocumentSignal, PaneId, PaneRect, PaperTheme, VisibleBlockRect, VisibleLinkRect};
 use iced::{Event, Point, Rectangle, Settings as IcedSettings, Size, keyboard, mouse};
@@ -1414,15 +1414,17 @@ fn run_flag_block_margin_comment_interaction(app: &mut FolioApp, step: usize, ch
         cb.height,
     );
 
-    let (target_flag, toggle_id, note_id) = if choice.is_multiple_of(2) {
+    let (target_flag, flag_row_id, toggle_id, note_id) = if choice.is_multiple_of(2) {
         (
             folio_core::BlockFlags::TODO,
+            BLOCK_MENU_FLAG_TODO_ID,
             BLOCK_MENU_TOGGLE_TODO_ID,
             BLOCK_MENU_EDIT_TODO_NOTE_ID,
         )
     } else {
         (
             folio_core::BlockFlags::CRITIQUE,
+            BLOCK_MENU_FLAG_CRITIQUE_ID,
             BLOCK_MENU_TOGGLE_CRITIQUE_ID,
             BLOCK_MENU_EDIT_CRITIQUE_NOTE_ID,
         )
@@ -1433,9 +1435,10 @@ fn run_flag_block_margin_comment_interaction(app: &mut FolioApp, step: usize, ch
         .first()
         .is_some_and(|a| a.has_flag(target_flag));
 
-    // Open Block Menu on block 0 and click Flag/Clear via real Simulator click.
+    // Open Block Menu on block 0, open the flag submenu, and click Mark via real Simulator click.
     let _ = app.update(Message::BlockGripperPress(pid, 0, 64.0, 80.0));
     let _ = app.update(Message::BlockDragRelease);
+    click_id_through_view(app, flag_row_id).expect("open Block Menu flag submenu");
     click_id_through_view(app, toggle_id).expect("click Block Menu flag toggle");
     let now_flag = app
         .inspect_ui_state()
@@ -1450,9 +1453,10 @@ fn run_flag_block_margin_comment_interaction(app: &mut FolioApp, step: usize, ch
         return;
     }
 
-    // Re-open Block Menu and open the chain editor card.
+    // Re-open Block Menu, open the flag submenu, and click Comment to open the chain editor card.
     let _ = app.update(Message::BlockGripperPress(pid, 0, 64.0, 80.0));
     let _ = app.update(Message::BlockDragRelease);
+    click_id_through_view(app, flag_row_id).expect("open Block Menu flag submenu");
     click_id_through_view(app, note_id).expect("click Block Menu note chain action");
     assert!(!app.is_editor_focused());
     {
