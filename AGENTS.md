@@ -34,7 +34,7 @@ Folio targets manuscripts up to 14,000,000 words and 650,000+ blocks with sub-mi
 
 ## Three-tier testing protocol
 
-Folio follows the `test-driven-development` skill (including `model-first-tdd.md` for stateful and cached systems) for the RED and GREEN cycle, `test-hardening` for post-green coverage and mutation testing, and `proptest-praxis` for broad bug-discovery campaigns. Because Folio is a durable stateful application with persistent trees, caches, and background workers, Model-First Red-Green TDD applies to every behavior change: classify new state, audit real entry points and identity contracts, and update the naive model and oracles during RED before writing production code.
+Folio follows the `test-driven-development` skill (including `model-first-tdd.md`) for the RED and GREEN cycle, `test-hardening` for post-green coverage and mutation testing, and `proptest-praxis` for broad bug-discovery campaigns. Because Folio is a durable stateful application with persistent trees, caches, and background workers, it operates at Level 3 of the cumulative testing ladder (BDD unit tests and shrunk regressions, plus PBT and differential recalculation oracles, plus state classification, RIPR audits, and naive reference model updates in RED before writing production code).
 
 The sections below are Folio-specific supplements to those skills and match the high-assurance section of `README.md`.
 
