@@ -122,6 +122,7 @@ pub enum PaletteCommandId {
     InsertTodo,
     InsertHorizontalRule,
     InsertImage,
+    InsertVideo,
 
     // File & export
     NewTab,
@@ -678,6 +679,16 @@ pub const PALETTE_COMMANDS: &[PaletteCommandSpec] = &[
         cua_shortcut: None,
         emacs_shortcut: None,
         default_rank: 56,
+    },
+    PaletteCommandSpec {
+        id: PaletteCommandId::InsertVideo,
+        key: "block.insert_video",
+        label: "Insert Video…",
+        keywords: "video movie clip mp4 webm player media film",
+        ui_path: Some("Insert Block"),
+        cua_shortcut: None,
+        emacs_shortcut: None,
+        default_rank: 57,
     },
     // --- File & export ---
     PaletteCommandSpec {
@@ -1328,6 +1339,7 @@ fn block_or_file_message(id: PaletteCommandId, ctx: &PaletteContext) -> Option<M
             Message::InsertBlockType(p, b, BlockType::Divider)
         }
         PaletteCommandId::InsertImage => Message::InsertBlockType(p, b, BlockType::Image),
+        PaletteCommandId::InsertVideo => Message::InsertBlockType(p, b, BlockType::Video),
         PaletteCommandId::NewTab => Message::NewTabInPane(p),
         PaletteCommandId::OpenFile => Message::OpenFileDialog,
         PaletteCommandId::SaveFile => Message::SaveActiveDocument,

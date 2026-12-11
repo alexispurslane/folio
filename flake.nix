@@ -118,6 +118,10 @@
               pkgs.copyDesktopItems
             ];
 
+            nativeCheckInputs = [
+              pkgs.ffmpeg
+            ];
+
             buildInputs = [
               pkgs.aws-lc
               pkgs.sqlite
@@ -172,6 +176,7 @@
 
             postFixup = ''
               wrapArgs=(
+                --prefix PATH : "${pkgs.lib.makeBinPath [ pkgs.ffmpeg ]}"
                 --set-default FOLIO_FONT_DIR "${bundledFonts}/share/fonts"
                 --set-default FOLIO_DICT_DIR "$out/share/folio"
                 --set-default SSL_CERT_FILE "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
@@ -642,6 +647,7 @@
                 pkgs.pkg-config
                 pkgs.sqlite
                 pkgs.openssl
+                pkgs.ffmpeg
                 bundledFonts
               ]
               ++ linuxRuntimeLibs;

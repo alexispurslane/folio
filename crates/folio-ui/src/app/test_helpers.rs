@@ -348,7 +348,9 @@ impl FolioApp {
             if block_idx >= buf.block_count()
                 || !matches!(
                     buf.block(block_idx).data,
-                    BlockData::Image { .. } | BlockData::Table { .. }
+                    BlockData::Image { .. }
+                        | BlockData::Video { .. }
+                        | BlockData::Table { .. }
                 )
             {
                 return None;
@@ -704,6 +706,53 @@ impl FolioApp {
     }
 
     /// Verifies `EditorSession::check_invariants` on every live `LiveTabModel` across all panes.
+    /// Runs `WorkspaceLayout::check_invariants()`, verifies `tab_models` matches live workspace
+    /// tabs 1-to-1, and checks every open `DocumentBuffer`'s and `UiBlockCache`'s invariants.
+    pub fn check_internal_invariants(&self) {
+        self.workspace.check_invariants();
+        let live_tabs: std::collections::HashSet<crate::workspace::TabId> = self
+            .workspace
+            .pane_ids()
+            .into_iter()
+            .flat_map(|pid| {
+                self.workspace
+                    .tabs_of(pid)
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|t| t.tab_id)
+            })
+            .collect();
+        assert_eq!(
+            self.tab_models.len(),
+            live_tabs.len(),
+            "tab_models map leaked or missed tabs relative to workspace"
+        );
+        for tid in &live_tabs {
+            assert!(
+                self.tab_models.contains_key(tid),
+                "workspace tab {tid:?} missing LiveTabModel"
+            );
+        }
+        for open in self.documents.values() {
+            open.doc.read(DocumentBuffer::check_invariants);
+        }
+        if let Some(ref palette) = self.command_palette {
+            let count = crate::command_palette::rank_palette_commands(
+                &palette.query,
+                &self.palette_context(),
+                &self.palette_usage,
+                self.palette_now_secs(),
+            )
+            .len();
+            assert!(
+                (count == 0 && palette.selected == 0) || palette.selected < count,
+                "CommandPaletteState::selected ({}) out of bounds for {count} matches",
+                palette.selected
+            );
+        }
+        self.services.check_invariants();
+    }
+
     pub fn check_all_tab_session_invariants(&self) {
         for tab_arc in self.tab_models.values() {
             if let Ok(tab) = tab_arc.lock() {

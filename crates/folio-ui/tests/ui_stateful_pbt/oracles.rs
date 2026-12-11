@@ -145,6 +145,11 @@ fn model_block_to_block_data(b: &ModelBlock) -> folio_core::BlockData {
             path: String::new(),
             raw_edit: Some(folio_core::BlockText::from(b.text.as_str())),
         },
+        BlockType::Video => BlockData::Video {
+            caption: String::new(),
+            path: String::new(),
+            raw_edit: Some(folio_core::BlockText::from(b.text.as_str())),
+        },
         BlockType::Table => BlockData::Table {
             headers: Vec::new(),
             rows: Vec::new(),

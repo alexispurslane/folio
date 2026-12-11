@@ -502,6 +502,22 @@ impl FolioApp {
                 path,
                 raw_edit: None,
             }
+        } else if block_type == BlockType::Video {
+            let Some(picked) = super::video_ops::pick_video_file_dialog() else {
+                return focus_task;
+            };
+            let path = picked.to_string_lossy().to_string();
+            let caption = picked
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Video")
+                .to_owned();
+            self.ensure_video_loaded(&path, None);
+            BlockData::Video {
+                caption,
+                path,
+                raw_edit: None,
+            }
         } else {
             block_type.default_data()
         };

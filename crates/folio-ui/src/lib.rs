@@ -14,6 +14,7 @@ pub mod search_worker;
 pub mod settings;
 pub mod spell_minimap;
 pub mod theme;
+pub mod video_player;
 pub mod wgpu_doc;
 pub mod workspace;
 
@@ -62,7 +63,8 @@ pub use render_list::{
     FocusDimmingMode, FrameRenderResources, GpuQuad, LocalCitationRect, PANE_HEADER_SLOT_HEIGHT_PX,
     PaneSurface, PreparedDocumentFrame, SearchHighlightOverlay, SearchHighlightSpan,
     SpellFrameParams, UiBlockCache, VisibleBlockRect, VisibleCitationRect, VisibleImageRect,
-    build_document_frame, citation_popup_rect, compute_image_display_rect, resolve_gripper_target,
+    VisibleVideoRect, build_document_frame, citation_popup_rect, compute_image_display_rect,
+    resolve_gripper_target,
 };
 pub use search_worker::{
     BlockMatchRun, ReadyReplaceAllBatch, ReplaceAllRequest, SYNC_SEARCH_BLOCK_THRESHOLD,

@@ -21,7 +21,8 @@ pub use document::{
     ActiveInlineFormats, BLOCK_TEXT_ROPE_THRESHOLD, Block, BlockContentChange, BlockData,
     BlockDelta, BlockText, BlockType, CalloutKind, ComposedBlockDelta, DocPos, DocumentBuffer,
     DocumentSnapshot, EditOutcome, FOLIO_FILE_VERSION, FolioBlockRecord, FolioDocumentFile,
-    HeightState, InlineFormatKind, compose_block_deltas, parse_markdown_to_blocks,
+    HeightState, InlineFormatKind, compose_block_deltas, format_video_markdown, is_video_path,
+    parse_markdown_to_blocks, parse_video_markdown,
 };
 pub use emacs::{
     CommandEffect, EditorCommand, EditorSession, ISearchState, Key, KeyOutcome, KeyPrefix,

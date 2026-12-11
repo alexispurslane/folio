@@ -257,6 +257,60 @@ pub(super) fn draw_image_item<Renderer: iced::advanced::graphics::core::Renderer
     );
 }
 
+/// Renders a miniature dark video player frame with a centered right-pointing play triangle.
+pub(super) fn draw_video_item<Renderer: iced::advanced::graphics::core::Renderer>(
+    renderer: &mut Renderer,
+    rect: Rectangle,
+    hit: ItemHighlight,
+    dp: &DrawPalette,
+) {
+    let border = if hit.is_focus {
+        dp.accent
+    } else if let Some(col) = hit.color {
+        col
+    } else {
+        dp.border
+    };
+    let fill = Color::from_rgba(dp.ink.r, dp.ink.g, dp.ink.b, 0.14);
+    fill_bordered_quad(renderer, rect, fill, border, 4.0);
+
+    // Centered miniature play badge + right-pointing triangle steps.
+    let cx = rect.x + rect.width * 0.5;
+    let cy = rect.y + rect.height * 0.5;
+    let play_col = hit.color.unwrap_or(dp.accent);
+    for (dx, half_h) in [(-2.5_f32, 4.0_f32), (-0.5, 3.0), (1.5, 2.0), (3.0, 1.0)] {
+        fill_simple_quad(
+            renderer,
+            Rectangle::new(Point::new(cx + dx, cy - half_h), Size::new(1.8, half_h * 2.0)),
+            play_col,
+            0.5,
+        );
+    }
+}
+
+pub(super) fn draw_callout_frame<Renderer: iced::advanced::graphics::core::Renderer>(
+    renderer: &mut Renderer,
+    rect: Rectangle,
+    kind: folio_core::CalloutKind,
+    dp: &DrawPalette,
+) {
+    let colors = dp.palette.callout_colors(kind);
+    let to_col = |c: [f32; 4]| Color::from_rgba(c[0], c[1], c[2], c[3]);
+    fill_bordered_quad(
+        renderer,
+        rect,
+        to_col(colors.surface_tint),
+        to_col(colors.border),
+        3.5,
+    );
+    fill_simple_quad(
+        renderer,
+        Rectangle::new(Point::new(rect.x + 5.0, rect.y + 3.0), Size::new(14.0, 2.0)),
+        to_col(colors.accent),
+        1.0,
+    );
+}
+
 /// Renders a miniature warning-outlined Todo placeholder block with a centered traffic cone.
 pub(super) fn draw_todo_item<Renderer: iced::advanced::graphics::core::Renderer>(
     renderer: &mut Renderer,

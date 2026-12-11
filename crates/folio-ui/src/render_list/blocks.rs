@@ -11,7 +11,8 @@ use super::decorations::{GlyphDrawStyle, VectorIconDraw};
 use super::icons_vec;
 use super::prose::{emit_inline_code_pills, emit_range_highlight};
 use super::{
-    BlockPassState, FrameContext, ProsePlacement, VisibleImageRect, compute_image_display_rect,
+    BlockPassState, FrameContext, ProsePlacement, VisibleImageRect, VisibleVideoRect,
+    compute_image_display_rect,
 };
 
 /// Spec for rendering a framed editable source block (code, active LaTeX, active table).
@@ -25,8 +26,15 @@ pub(super) struct FramedBlockSpec<'a> {
     pub(super) code_typo: &'a TypographyConfig,
 }
 
-/// Spec for rendering an image block (loaded image frame + optional caption, or placeholder card).
-pub(super) struct ImageBlockSpec<'a> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MediaBlockKind {
+    Image,
+    Video,
+}
+
+/// Spec for rendering an image or video block (loaded media frame + optional caption, or placeholder card).
+pub(super) struct MediaBlockSpec<'a> {
+    pub(super) kind: MediaBlockKind,
     pub(super) block_idx: usize,
     pub(super) alt: &'a str,
     pub(super) path: &'a str,
@@ -244,7 +252,7 @@ where
     h
 }
 
-pub(super) fn render_image_block<F>(ctx: &mut FrameContext<'_, F>, spec: &ImageBlockSpec<'_>) -> f32
+pub(super) fn render_media_block<F>(ctx: &mut FrameContext<'_, F>, spec: &MediaBlockSpec<'_>) -> f32
 where
     F: Fn(&[CitationToken]) -> Option<String>,
 {
@@ -254,14 +262,14 @@ where
         && nat_w > 0
         && nat_h > 0
     {
-        return render_loaded_image(ctx, spec, trimmed_path, (nat_w, nat_h));
+        return render_loaded_media(ctx, spec, trimmed_path, (nat_w, nat_h));
     }
-    render_image_placeholder(ctx, spec, trimmed_path)
+    render_media_placeholder(ctx, spec, trimmed_path)
 }
 
-fn render_loaded_image<F>(
+fn render_loaded_media<F>(
     ctx: &mut FrameContext<'_, F>,
-    spec: &ImageBlockSpec<'_>,
+    spec: &MediaBlockSpec<'_>,
     trimmed_path: &str,
     natural_size: (u32, u32),
 ) -> f32
@@ -306,14 +314,24 @@ where
         ctx.scale,
     );
 
-    ctx.image_rects.push(VisibleImageRect {
-        block_idx: spec.block_idx,
-        path: trimmed_path.to_owned(),
-        x: img_x,
-        y: img_y,
-        width: img_w,
-        height: img_h,
-    });
+    match spec.kind {
+        MediaBlockKind::Image => ctx.image_rects.push(VisibleImageRect {
+            block_idx: spec.block_idx,
+            path: trimmed_path.to_owned(),
+            x: img_x,
+            y: img_y,
+            width: img_w,
+            height: img_h,
+        }),
+        MediaBlockKind::Video => ctx.video_rects.push(VisibleVideoRect {
+            block_idx: spec.block_idx,
+            path: trimmed_path.to_owned(),
+            x: img_x,
+            y: img_y,
+            width: img_w,
+            height: img_h,
+        }),
+    }
 
     let caption = spec.alt.trim();
     if caption.is_empty() {
@@ -346,9 +364,9 @@ where
     img_h + 40.0
 }
 
-fn render_image_placeholder<F>(
+fn render_media_placeholder<F>(
     ctx: &mut FrameContext<'_, F>,
-    spec: &ImageBlockSpec<'_>,
+    spec: &MediaBlockSpec<'_>,
     trimmed_path: &str,
 ) -> f32
 where
@@ -372,13 +390,23 @@ where
     ctx.sink
         .push_frame_border(frame_rect, border_col, ctx.scale);
 
+    let (default_title, empty_prompt) = match spec.kind {
+        MediaBlockKind::Image => (
+            "Image block",
+            "Hover and click Replace image… to pick an image file",
+        ),
+        MediaBlockKind::Video => (
+            "Video block",
+            "Hover and click Replace video… to pick a video file",
+        ),
+    };
     let title = if spec.alt.trim().is_empty() {
-        "Image block"
+        default_title
     } else {
         spec.alt.trim()
     };
     let subtitle = if trimmed_path.is_empty() {
-        "Hover and click Replace image… to pick an image file"
+        empty_prompt
     } else {
         trimmed_path
     };

@@ -1,5 +1,6 @@
 use super::block::{BlockData, CalloutKind, parse_image_markdown};
 use super::block_text::BlockText;
+use super::video_md::parse_video_markdown;
 use std::thread;
 
 /// Minimum UTF-8 byte length before `parse_markdown_to_blocks` fans out across worker threads.
@@ -63,6 +64,13 @@ pub(super) fn parse_single_line_or_text(line: &str) -> BlockData {
     }
     if let Some(note) = parse_todo_comment(trimmed) {
         return BlockData::todo(note);
+    }
+    if let Some((caption, path)) = parse_video_markdown(trimmed) {
+        return BlockData::Video {
+            caption,
+            path,
+            raw_edit: None,
+        };
     }
     if let Some((alt, path)) = parse_image_markdown(trimmed) {
         return BlockData::Image {
@@ -332,6 +340,14 @@ fn parse_next_block(lines: &[&str], i: &mut usize) -> Option<BlockData> {
     }
     if *i + 1 < lines.len() && raw.contains('|') && is_gfm_separator_row(lines[*i + 1]) {
         return Some(parse_table_block(lines, i));
+    }
+    if let Some((caption, path)) = parse_video_markdown(trimmed) {
+        *i += 1;
+        return Some(BlockData::Video {
+            caption,
+            path,
+            raw_edit: None,
+        });
     }
     if let Some((alt, path)) = parse_image_markdown(trimmed) {
         *i += 1;

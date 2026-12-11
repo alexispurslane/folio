@@ -81,7 +81,10 @@ impl<Message> DocumentWidget<Message> {
         let data = &block.data;
         if matches!(
             data,
-            BlockData::Divider | BlockData::Image { .. } | BlockData::BibliographyEntry { .. }
+            BlockData::Divider
+                | BlockData::Image { .. }
+                | BlockData::Video { .. }
+                | BlockData::BibliographyEntry { .. }
         ) {
             return DocPos::new(block_idx, 0);
         }

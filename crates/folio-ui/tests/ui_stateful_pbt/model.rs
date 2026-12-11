@@ -81,7 +81,11 @@ impl ModelBlock {
     pub fn is_text_editable(&self) -> bool {
         !matches!(
             self.kind,
-            BlockType::Divider | BlockType::Table | BlockType::Image | BlockType::BibliographyEntry
+            BlockType::Divider
+                | BlockType::Table
+                | BlockType::Image
+                | BlockType::Video
+                | BlockType::BibliographyEntry
         )
     }
 
@@ -117,6 +121,7 @@ impl ModelBlock {
                 // Image editable text is `![alt](path)`.
                 self.text != "![]()"
             }
+            BlockType::Video => self.text != "<video src=\"\" controls></video>",
             _ => !self.text.trim().is_empty(),
         }
     }
@@ -289,6 +294,7 @@ impl ModelDoc {
             BlockType::Divider
                 | BlockType::Todo
                 | BlockType::Image
+                | BlockType::Video
                 | BlockType::BibliographyEntry
         ) {
             let empty = self.empty_text_block();
@@ -427,7 +433,10 @@ impl ModelDoc {
             self.record_mutation(before);
             return Some(DocPos::new(block_idx, 0));
         }
-        if matches!(cur.kind, BlockType::Divider | BlockType::Image)
+        if matches!(
+            cur.kind,
+            BlockType::Divider | BlockType::Image | BlockType::Video
+        )
             || (matches!(cur.kind, BlockType::Code | BlockType::Latex) && cur.text.is_empty())
         {
             let before = self.blocks.clone();

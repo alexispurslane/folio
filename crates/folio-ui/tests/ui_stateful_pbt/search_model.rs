@@ -154,7 +154,10 @@ impl ModelSearchState {
     pub fn is_searchable_kind(kind: BlockType) -> bool {
         !matches!(
             kind,
-            BlockType::Divider | BlockType::Image | BlockType::BibliographyEntry
+            BlockType::Divider
+                | BlockType::Image
+                | BlockType::Video
+                | BlockType::BibliographyEntry
         )
     }
 

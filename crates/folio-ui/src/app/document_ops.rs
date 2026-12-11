@@ -10,7 +10,7 @@ use crate::doc_map::{
     DocumentMapCamera, DocumentMapMatches, DocumentMapSource, VIRTUAL_WINDOW_BLOCK_THRESHOLD,
 };
 use crate::doc_widget::{DocumentSignal, DocumentWidget, LiveTabModel};
-use crate::render_list::{VisibleImageRect, compute_image_display_rect};
+use crate::render_list::{VisibleImageRect, VisibleVideoRect, compute_image_display_rect};
 use crate::settings::DocumentCitationSettings;
 use crate::workspace::{DocId, PaneId, SplitAxis, TabId};
 use folio_cite::{
@@ -129,6 +129,9 @@ impl FolioApp {
     /// Single-owner transition called whenever user navigation switches the active document.
     pub(super) fn on_active_document_changed(&mut self) {
         self.dismiss_pane_popups();
+        for session in self.video_players.values_mut() {
+            session.pause();
+        }
         self.hovered_block = None;
         self.mark_editor_focused();
         self.sync_active_document_views();
@@ -253,8 +256,10 @@ impl FolioApp {
             .as_deref()
             .and_then(Path::parent)
             .map(Path::to_path_buf);
-        let mut paths = Vec::new();
-        let mut seen = HashSet::new();
+        let mut image_paths = Vec::new();
+        let mut seen_images = HashSet::new();
+        let mut video_paths = Vec::new();
+        let mut seen_videos = HashSet::new();
         open.doc.read(|buf| {
             let total = buf.block_count();
             let range = match explicit_range {
@@ -263,32 +268,64 @@ impl FolioApp {
                 None => 0..160.min(total),
             };
             for block in buf.iter_blocks(range) {
-                let BlockData::Image { ref path, .. } = block.data else {
-                    continue;
+                let (trimmed, is_video) = match &block.data {
+                    BlockData::Image { path, .. } => (path.trim(), false),
+                    BlockData::Video { path, .. } => (path.trim(), true),
+                    _ => continue,
                 };
-                let trimmed = path.trim();
-                if !trimmed.is_empty()
-                    && !self.image_cache.contains_key(trimmed)
-                    && seen.insert(trimmed.to_owned())
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if is_video
+                    && !self.video_cache.contains_key(trimmed)
+                    && seen_videos.insert(trimmed.to_owned())
                 {
-                    paths.push(trimmed.to_owned());
+                    video_paths.push(trimmed.to_owned());
+                } else if !is_video
+                    && !self.image_cache.contains_key(trimmed)
+                    && seen_images.insert(trimmed.to_owned())
+                {
+                    image_paths.push(trimmed.to_owned());
                 }
             }
         });
-        for p in paths {
+        for p in image_paths {
             self.ensure_image_loaded(&p, base_dir.as_deref());
+        }
+        for p in video_paths {
+            self.ensure_video_loaded(&p, base_dir.as_deref());
         }
     }
 
-    pub(super) fn visible_images_for_tab(
+    fn media_dims_for_block<'a>(&self, data: &'a BlockData) -> Option<(&'a str, (u32, u32), bool)> {
+        match data {
+            BlockData::Image { path, .. } => {
+                let k = path.trim();
+                self.image_cache
+                    .get(k)
+                    .map(|c| (k, (c.width, c.height), false))
+            }
+            BlockData::Video { path, .. } => {
+                let k = path.trim();
+                self.video_cache
+                    .get(k)
+                    .map(|v| (k, (v.meta.width, v.meta.height), true))
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn visible_media_for_tab(
         &self,
         tab_arc: &Arc<Mutex<LiveTabModel>>,
-    ) -> Vec<VisibleImageRect> {
+    ) -> (Vec<VisibleImageRect>, Vec<VisibleVideoRect>) {
         let Ok(tab) = tab_arc.lock() else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
-        if (tab.last_drawn_scroll_y - tab.scroll_y).abs() < 0.5 && !tab.visible_images.is_empty() {
-            return tab.visible_images.clone();
+        if (tab.last_drawn_scroll_y - tab.scroll_y).abs() < 0.5
+            && (!tab.visible_images.is_empty() || !tab.visible_videos.is_empty())
+        {
+            return (tab.visible_images.clone(), tab.visible_videos.clone());
         }
         let vp_w = tab.last_viewport_width.max(320.0);
         let vp_h = tab.last_viewport_height.max(240.0);
@@ -300,33 +337,37 @@ impl FolioApp {
             let scroll_y = tab.scroll_y.clamp(0.0, max_scroll);
             let doc_top = (scroll_y - top_pad).max(0.0);
             let vis = doc.visible_blocks(doc_top, f64::from(vp_h) + 180.0);
-            let mut out = Vec::new();
+            let mut images = Vec::new();
+            let mut videos = Vec::new();
             for idx in vis {
-                let BlockData::Image { ref path, .. } = doc.block(idx).data else {
-                    continue;
-                };
-                let key = path.trim();
-                let Some(cached) = self.image_cache.get(key) else {
+                let Some((key, dims, is_video)) = self.media_dims_for_block(&doc.block(idx).data)
+                else {
                     continue;
                 };
                 let block_y = (doc.block_y_offset(idx) + top_pad - scroll_y) as f32;
-                let (x, y, width, height) = compute_image_display_rect(
-                    margin_x,
-                    measure,
-                    block_y,
-                    cached.width,
-                    cached.height,
-                );
-                out.push(VisibleImageRect {
-                    block_idx: idx,
-                    path: key.to_owned(),
-                    x,
-                    y,
-                    width,
-                    height,
-                });
+                let (x, y, width, height) =
+                    compute_image_display_rect(margin_x, measure, block_y, dims.0, dims.1);
+                if is_video {
+                    videos.push(VisibleVideoRect {
+                        block_idx: idx,
+                        path: key.to_owned(),
+                        x,
+                        y,
+                        width,
+                        height,
+                    });
+                } else {
+                    images.push(VisibleImageRect {
+                        block_idx: idx,
+                        path: key.to_owned(),
+                        x,
+                        y,
+                        width,
+                        height,
+                    });
+                }
             }
-            out
+            (images, videos)
         })
     }
 
@@ -877,10 +918,18 @@ impl FolioApp {
         let snapshot = doc_handle.snapshot();
         let ver = snapshot.version;
 
-        let mut aspects = std::collections::HashMap::with_capacity(self.image_cache.len());
+        let mut aspects =
+            std::collections::HashMap::with_capacity(self.image_cache.len() + self.video_cache.len());
         for (path, cached) in &self.image_cache {
             if cached.height > 0 {
                 let ratio = ((u64::from(cached.width) * 100) / u64::from(cached.height))
+                    .clamp(50, 300) as u16;
+                aspects.insert(path.clone(), ratio);
+            }
+        }
+        for (path, loaded) in &self.video_cache {
+            if loaded.meta.height > 0 {
+                let ratio = ((u64::from(loaded.meta.width) * 100) / u64::from(loaded.meta.height))
                     .clamp(50, 300) as u16;
                 aspects.insert(path.clone(), ratio);
             }

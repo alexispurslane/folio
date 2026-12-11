@@ -17,6 +17,7 @@ mod test_helpers;
 mod titlebar;
 mod update;
 mod update_actions;
+mod video_ops;
 mod widgets;
 mod workspace_view;
 
@@ -28,6 +29,7 @@ pub use search_ops::{SearchPanelMode, SearchPanelState};
 pub use selection_toolbar::{
     SELECTION_LINK_INPUT_ID, SELECTION_TOOLBAR_ID, SelectionFormatAction,
 };
+pub use video_ops::VideoPlayerAction;
 pub use widgets::{ShortcutContext, ShortcutDispatch, map_global_shortcut};
 
 use crate::command_palette::{PaletteMessage, PaletteUsageEntry};
@@ -648,6 +650,7 @@ pub enum Message {
     BlockMenuDelete(PaneId, usize),
     SelectionFormat(SelectionFormatAction),
     BlockExport(BlockExportAction),
+    VideoPlayer(VideoPlayerAction),
 
     // Floating right-click context menu
     ContextCut,
@@ -816,6 +819,8 @@ pub struct FolioApp {
     pub(super) editing_citation: Option<CitationEditorState>,
     pub(super) selection_toolbar: selection_toolbar::SelectionToolbarState,
     pub(super) block_export_menu: Option<block_export::BlockExportMenuState>,
+    pub(super) video_cache: HashMap<String, crate::video_player::LoadedVideo>,
+    pub(super) video_players: HashMap<(PaneId, usize), crate::video_player::VideoPlaybackSession>,
 
     pub(super) bookmarks_query: String,
     pub(super) bookmarks_page: usize,
@@ -1197,6 +1202,8 @@ impl FolioApp {
             editing_citation: None,
             selection_toolbar: selection_toolbar::SelectionToolbarState::default(),
             block_export_menu: None,
+            video_cache: HashMap::new(),
+            video_players: HashMap::new(),
             bookmarks_query: String::new(),
             bookmarks_page: 0,
             bookmarks_page_hits: Vec::new(),
@@ -1362,53 +1369,6 @@ impl FolioApp {
         }
     }
 
-    /// Runs `WorkspaceLayout::check_invariants()`, verifies `tab_models` matches live workspace
-    /// tabs 1-to-1, and checks every open `DocumentBuffer`'s and `UiBlockCache`'s invariants.
-    pub fn check_internal_invariants(&self) {
-        self.workspace.check_invariants();
-        let live_tabs: HashSet<TabId> = self
-            .workspace
-            .pane_ids()
-            .into_iter()
-            .flat_map(|pid| {
-                self.workspace
-                    .tabs_of(pid)
-                    .unwrap_or(&[])
-                    .iter()
-                    .map(|t| t.tab_id)
-            })
-            .collect();
-        assert_eq!(
-            self.tab_models.len(),
-            live_tabs.len(),
-            "tab_models map leaked or missed tabs relative to workspace"
-        );
-        for tid in &live_tabs {
-            assert!(
-                self.tab_models.contains_key(tid),
-                "workspace tab {tid:?} missing LiveTabModel"
-            );
-        }
-        for open in self.documents.values() {
-            open.doc.read(DocumentBuffer::check_invariants);
-        }
-        if let Some(ref palette) = self.command_palette {
-            let count = crate::command_palette::rank_palette_commands(
-                &palette.query,
-                &self.palette_context(),
-                &self.palette_usage,
-                self.palette_now_secs(),
-            )
-            .len();
-            assert!(
-                (count == 0 && palette.selected == 0) || palette.selected < count,
-                "CommandPaletteState::selected ({}) out of bounds for {count} matches",
-                palette.selected
-            );
-        }
-        self.services.check_invariants();
-    }
-
     fn title(&self) -> String {
         if let Some(doc) = self.active_document() {
             let mark = if doc.dirty { " *" } else { "" };
@@ -1467,6 +1427,14 @@ impl FolioApp {
             || self.has_pending_bg_favicons.load(Ordering::Acquire)
         {
             subs.push(time::every(Duration::from_millis(75)).map(|_| Message::ConvergenceTick));
+        }
+
+        // Poll embedded video decoders at ~30 fps only while at least one video is playing.
+        if self.has_playing_video() {
+            subs.push(
+                time::every(Duration::from_millis(33))
+                    .map(|_| Message::VideoPlayer(VideoPlayerAction::Tick)),
+            );
         }
 
         // Periodically refresh Firefox Sync Cloud every 10 minutes when connected.

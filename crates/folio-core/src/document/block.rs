@@ -23,7 +23,7 @@ macro_rules! match_primary_block_text {
             | Self::BibliographyEntry { text, .. } => Some(text),
             Self::Code { code, .. } => Some(code),
             Self::Latex { tex } => Some(tex),
-            Self::Image { .. } | Self::Table { .. } | Self::Divider => None,
+            Self::Image { .. } | Self::Video { .. } | Self::Table { .. } | Self::Divider => None,
         }
     };
 }
@@ -118,6 +118,7 @@ pub enum BlockType {
     Code,
     Latex,
     Image,
+    Video,
     Table,
     Divider,
     BibliographyEntry,
@@ -150,6 +151,7 @@ impl BlockType {
             Self::Latex,
             Self::Table,
             Self::Image,
+            Self::Video,
             Self::Divider,
             Self::CalloutNote,
             Self::CalloutTip,
@@ -204,6 +206,7 @@ impl BlockType {
             Self::Code => "Code Block",
             Self::Latex => "LaTeX Math",
             Self::Image => "Image",
+            Self::Video => "Video",
             Self::Table => "Table",
             Self::Divider => "Divider",
             Self::BibliographyEntry => "Bibliography Entry",
@@ -231,6 +234,7 @@ impl BlockType {
             Self::Code => "</>",
             Self::Latex => "∑",
             Self::Image => "IMG",
+            Self::Video => "VID",
             Self::Table => "TBL",
             Self::Divider => "—",
             Self::BibliographyEntry => "BIB",
@@ -311,6 +315,11 @@ impl BlockType {
                 path: String::new(),
                 raw_edit: None,
             },
+            Self::Video => BlockData::Video {
+                caption: "Video".to_owned(),
+                path: String::new(),
+                raw_edit: None,
+            },
             Self::Table => BlockData::Table {
                 headers: vec!["Column 1".to_owned(), "Column 2".to_owned()],
                 rows: vec![vec![String::new(), String::new()]],
@@ -368,6 +377,14 @@ pub enum BlockData {
     Image {
         #[serde(default)]
         alt: String,
+        #[serde(default)]
+        path: String,
+        #[serde(skip)]
+        raw_edit: Option<BlockText>,
+    },
+    Video {
+        #[serde(default)]
+        caption: String,
         #[serde(default)]
         path: String,
         #[serde(skip)]
@@ -472,6 +489,7 @@ impl BlockData {
             Self::Code { .. } => BlockType::Code,
             Self::Latex { .. } => BlockType::Latex,
             Self::Image { .. } => BlockType::Image,
+            Self::Video { .. } => BlockType::Video,
             Self::Table { .. } => BlockType::Table,
             Self::Divider => BlockType::Divider,
             Self::BibliographyEntry { .. } => BlockType::BibliographyEntry,
@@ -512,6 +530,7 @@ impl BlockData {
             Self::Divider | Self::Todo { .. } => true,
             Self::Table { headers, rows, .. } => !headers.is_empty() || !rows.is_empty(),
             Self::Image { path, alt, .. } => !path.is_empty() || !alt.is_empty(),
+            Self::Video { path, caption, .. } => !path.is_empty() || !caption.is_empty(),
             _ => self
                 .primary_block_text()
                 .is_some_and(BlockText::has_non_whitespace),
@@ -531,6 +550,16 @@ impl BlockData {
             } => raw_edit
                 .as_ref()
                 .map_or_else(|| Cow::Owned(BlockText::from(format!("![{alt}]({path})"))), Cow::Borrowed),
+            Self::Video {
+                caption,
+                path,
+                raw_edit,
+            } => raw_edit.as_ref().map_or_else(
+                || Cow::Owned(BlockText::from(super::video_md::format_video_markdown(
+                    caption, path,
+                ))),
+                Cow::Borrowed,
+            ),
             Self::Table {
                 headers,
                 rows,
@@ -555,6 +584,18 @@ impl BlockData {
                 raw_edit,
             } => raw_edit.as_ref().map_or_else(
                 || Cow::Owned(Rope::from_str(&format!("![{alt}]({path})"))),
+                BlockText::to_rope_cow,
+            ),
+            Self::Video {
+                caption,
+                path,
+                raw_edit,
+            } => raw_edit.as_ref().map_or_else(
+                || {
+                    Cow::Owned(Rope::from_str(&super::video_md::format_video_markdown(
+                        caption, path,
+                    )))
+                },
                 BlockText::to_rope_cow,
             ),
             Self::Table {
@@ -582,6 +623,14 @@ impl BlockData {
             } => raw_edit
                 .as_ref()
                 .map_or_else(|| Cow::Owned(format!("![{alt}]({path})")), BlockText::as_cow),
+            Self::Video {
+                caption,
+                path,
+                raw_edit,
+            } => raw_edit.as_ref().map_or_else(
+                || Cow::Owned(super::video_md::format_video_markdown(caption, path)),
+                BlockText::as_cow,
+            ),
             Self::Table {
                 headers,
                 rows,
@@ -620,6 +669,14 @@ impl BlockData {
             } => raw_edit
                 .as_ref()
                 .map_or_else(|| alt.len() + path.len() + 5, BlockText::len_bytes),
+            Self::Video {
+                caption,
+                path,
+                raw_edit,
+            } => raw_edit.as_ref().map_or_else(
+                || super::video_md::format_video_markdown(caption, path).len(),
+                BlockText::len_bytes,
+            ),
             Self::Table {
                 headers,
                 rows,
@@ -659,6 +716,22 @@ impl BlockData {
                 }
                 (rem, None)
             }
+            Self::Video {
+                caption,
+                path,
+                raw_edit,
+            } => {
+                let buf = raw_edit.get_or_insert_with(|| {
+                    BlockText::from(super::video_md::format_video_markdown(caption, path))
+                });
+                let (rem, _) = buf.replace_range_incremental(byte_range, replacement);
+                let s = buf.as_cow();
+                if let Some((new_cap, new_path)) = super::video_md::parse_video_markdown(&s) {
+                    *caption = new_cap;
+                    *path = new_path;
+                }
+                (rem, None)
+            }
             Self::Table {
                 headers,
                 rows,
@@ -689,6 +762,19 @@ impl BlockData {
                     let s = raw.to_string();
                     if let Some((new_alt, new_path)) = parse_image_markdown(&s) {
                         *alt = new_alt;
+                        *path = new_path;
+                    }
+                }
+            }
+            Self::Video {
+                caption,
+                path,
+                raw_edit,
+            } => {
+                if let Some(raw) = raw_edit.take() {
+                    let s = raw.to_string();
+                    if let Some((new_cap, new_path)) = super::video_md::parse_video_markdown(&s) {
+                        *caption = new_cap;
                         *path = new_path;
                     }
                 }
@@ -738,7 +824,7 @@ impl BlockData {
             Self::Code { code, .. } => code.count_words(),
             Self::Latex { tex } => tex.count_words(),
             Self::BibliographyEntry { text, .. } => text.count_words(),
-            Self::Image { .. } => count_words_str(&self.editable_text()),
+            Self::Image { .. } | Self::Video { .. } => count_words_str(&self.editable_text()),
         }
     }
 
@@ -825,6 +911,9 @@ impl BlockData {
                 out.push_str(path);
                 out.push(')');
             }
+            Self::Video { caption, path, .. } => {
+                out.push_str(&super::video_md::format_video_markdown(caption, path));
+            }
             Self::Table { headers, rows, .. } => write_table_markdown(headers, rows, out),
             Self::Divider => out.push_str("---"),
         }
@@ -844,6 +933,7 @@ impl BlockData {
                 (lines * 28.0 + 36.0).max(56.0)
             }
             Self::Image { .. } => 140.0,
+            Self::Video { .. } => 220.0,
             Self::Table { rows, .. } => ((rows.len() + 1) as f32) * 34.0 + 24.0,
             Self::Code { code, .. } => {
                 let lines = code.len_lines().max(1) as f32;
@@ -976,6 +1066,26 @@ pub(super) fn make_block_with_text(
                 BlockData::Image {
                     alt: if s.is_empty() {
                         "Caption".to_owned()
+                    } else {
+                        s
+                    },
+                    path: String::new(),
+                    raw_edit: None,
+                }
+            }
+        }
+        BlockType::Video => {
+            let s = text.to_string();
+            if let Some((caption, path)) = super::video_md::parse_video_markdown(&s) {
+                BlockData::Video {
+                    caption,
+                    path,
+                    raw_edit: None,
+                }
+            } else {
+                BlockData::Video {
+                    caption: if s.is_empty() {
+                        "Video".to_owned()
                     } else {
                         s
                     },

@@ -1096,6 +1096,9 @@ impl LiveTabModel {
         for img in &mut self.visible_images {
             img.y -= applied_dy;
         }
+        for vid in &mut self.visible_videos {
+            vid.y -= applied_dy;
+        }
         for br in &mut self.visible_blocks {
             br.y -= applied_dy;
             br.grip_y -= applied_dy;
@@ -1272,7 +1275,10 @@ pub(crate) fn insert_text_at_cursor(doc: &mut DocumentBuffer, tab: &mut LiveTabM
         BlockData::BibliographyEntry { .. }
     ) {
         // Derived bibliography entries are read-only; edits happen in prose citations.
-    } else if matches!(doc.block(cur.block).data, BlockData::Image { .. }) {
+    } else if matches!(
+        doc.block(cur.block).data,
+        BlockData::Image { .. } | BlockData::Video { .. }
+    ) {
         // Typing while an Image block is focused creates a Text block right below
         // instead of corrupting the image path.
         let out = doc.insert_block(cur.block + 1, BlockData::text(s), cur);

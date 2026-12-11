@@ -213,6 +213,7 @@ impl DocumentBuffer {
             BlockData::Divider
                 | BlockData::Todo { .. }
                 | BlockData::Image { .. }
+                | BlockData::Video { .. }
                 | BlockData::BibliographyEntry { .. }
         ) {
             return self.splice_with_undo(SpliceOp {
@@ -456,7 +457,10 @@ impl DocumentBuffer {
             });
         }
 
-        if matches!(data, BlockData::Divider | BlockData::Image { .. })
+        if matches!(
+            data,
+            BlockData::Divider | BlockData::Image { .. } | BlockData::Video { .. }
+        )
             || matches!(data, BlockData::Code { ref code, .. } if code.len_bytes() == 0)
             || matches!(data, BlockData::Latex { ref tex } if tex.len_bytes() == 0)
         {
@@ -554,7 +558,7 @@ impl DocumentBuffer {
         let b_idx = pos.block;
         if matches!(
             self.block(b_idx).data,
-            BlockData::Divider | BlockData::Image { .. }
+            BlockData::Divider | BlockData::Image { .. } | BlockData::Video { .. }
         ) {
             return self.delete_block(b_idx, pos);
         }
@@ -844,6 +848,41 @@ impl DocumentBuffer {
         alt: String,
         cursor_before: DocPos,
     ) -> EditOutcome {
+        self.replace_single_block(
+            block_idx,
+            BlockData::Image {
+                alt,
+                path,
+                raw_edit: None,
+            },
+            cursor_before,
+        )
+    }
+
+    pub fn set_video_block(
+        &mut self,
+        block_idx: usize,
+        path: String,
+        caption: String,
+        cursor_before: DocPos,
+    ) -> EditOutcome {
+        self.replace_single_block(
+            block_idx,
+            BlockData::Video {
+                caption,
+                path,
+                raw_edit: None,
+            },
+            cursor_before,
+        )
+    }
+
+    fn replace_single_block(
+        &mut self,
+        block_idx: usize,
+        data: BlockData,
+        cursor_before: DocPos,
+    ) -> EditOutcome {
         if block_idx >= self.block_count() {
             return EditOutcome {
                 version: self.version,
@@ -854,11 +893,7 @@ impl DocumentBuffer {
         self.splice_with_undo(SpliceOp {
             start: block_idx,
             remove_count: 1,
-            inserted: vec![BlockData::Image {
-                alt,
-                path,
-                raw_edit: None,
-            }],
+            inserted: vec![data],
             cursor_before: self.clamp_pos(cursor_before),
             cursor_after: DocPos::new(block_idx, 0),
         })

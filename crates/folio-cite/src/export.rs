@@ -470,6 +470,13 @@ pub fn export_html(
                     escape_html(alt)
                 ));
             }
+            BlockData::Video { caption, path, .. } => {
+                body.push_str(&format!(
+                    "<figure><video controls src=\"{}\"></video><figcaption>{}</figcaption></figure>\n",
+                    escape_html(path),
+                    escape_html(caption)
+                ));
+            }
             BlockData::Table { headers, rows, .. } => {
                 body.push_str("<table><thead><tr>");
                 for h in headers {

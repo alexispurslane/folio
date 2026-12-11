@@ -452,7 +452,7 @@ fn execute_editing_action(app: &mut FolioApp, model: &mut ReferenceUiModel, acti
             let b_count = model.active_doc().blocks.len().max(1);
             let b_idx = block_slot % b_count;
             let block = &model.active_doc().blocks[b_idx];
-            if matches!(block.kind, BlockType::Table | BlockType::Image) {
+            if matches!(block.kind, BlockType::Table | BlockType::Image | BlockType::Video) {
                 return;
             }
             let offset = pos_kind.byte_offset(&block.text);
@@ -467,7 +467,7 @@ fn execute_editing_action(app: &mut FolioApp, model: &mut ReferenceUiModel, acti
             let b_count = model.active_doc().blocks.len().max(1);
             let b_idx = block_slot % b_count;
             let block = &model.active_doc().blocks[b_idx];
-            if matches!(block.kind, BlockType::Table | BlockType::Image) {
+            if matches!(block.kind, BlockType::Table | BlockType::Image | BlockType::Video) {
                 return;
             }
             let offset = pos_kind.byte_offset(&block.text);

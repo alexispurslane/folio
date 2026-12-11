@@ -543,6 +543,7 @@ where
         BlockData::Code { .. }
         | BlockData::Latex { .. }
         | BlockData::Image { .. }
+        | BlockData::Video { .. }
         | BlockData::Table { .. } => {
             let raw = data.editable_text();
             verbatim_projection(&raw, RunStyle::default().with_code(true))

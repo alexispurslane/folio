@@ -25,8 +25,8 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use self::blocks::{
-    FramedBlockSpec, ImageBlockSpec, render_framed_editable_block, render_gfm_table,
-    render_image_block, render_latex_display, render_todo_block,
+    FramedBlockSpec, MediaBlockKind, MediaBlockSpec, render_framed_editable_block,
+    render_gfm_table, render_latex_display, render_media_block, render_todo_block,
 };
 use self::decorations::{GlyphDrawStyle, QuadSink, VectorIconDraw};
 use self::prose::{ProseBlockSpec, render_prose_block};
@@ -133,6 +133,17 @@ pub fn resolve_gripper_target(
 /// Viewport geometry for one visible image block rendered by Iced's native image widget layer.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VisibleImageRect {
+    pub block_idx: usize,
+    pub path: String,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// Viewport geometry for one visible playable video block rendered by Iced's video overlay layer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VisibleVideoRect {
     pub block_idx: usize,
     pub path: String,
     pub x: f32,
@@ -315,6 +326,7 @@ pub struct PreparedDocumentFrame {
     pub visible_blocks: Range<usize>,
     pub block_rects: Vec<VisibleBlockRect>,
     pub image_rects: Vec<VisibleImageRect>,
+    pub video_rects: Vec<VisibleVideoRect>,
     pub citation_rects: Vec<VisibleCitationRect>,
     pub selection_viewport_rect: Option<Rect>,
     pub caret_viewport_rect: Rect,
@@ -419,6 +431,7 @@ struct FrameContext<'a, F> {
     resolve_citation: F,
     sink: QuadSink,
     image_rects: Vec<VisibleImageRect>,
+    video_rects: Vec<VisibleVideoRect>,
     citation_rects: Vec<VisibleCitationRect>,
     selection_viewport_rect: Option<Rect>,
     caret_viewport_rect: Rect,
@@ -604,6 +617,7 @@ where
         resolve_citation: citations.resolve,
         sink: QuadSink::with_capacity(2048),
         image_rects: Vec::new(),
+        video_rects: Vec::new(),
         citation_rects: Vec::new(),
         selection_viewport_rect: None,
         caret_viewport_rect: Rect {
@@ -641,6 +655,7 @@ where
         visible_blocks: visible,
         block_rects,
         image_rects: ctx.image_rects,
+        video_rects: ctx.video_rects,
         citation_rects: ctx.citation_rects,
         selection_viewport_rect: ctx.selection_viewport_rect,
         caret_viewport_rect: ctx.caret_viewport_rect,
@@ -717,7 +732,9 @@ where
             if is_active
                 && !matches!(
                     data,
-                    BlockData::Image { .. } | BlockData::BibliographyEntry { .. }
+                    BlockData::Image { .. }
+                        | BlockData::Video { .. }
+                        | BlockData::BibliographyEntry { .. }
                 )
             {
                 caret_visible = true;
@@ -811,7 +828,12 @@ where
             BlockData::Table { headers, rows, .. } => {
                 self.render_table_block(&block.data, headers, rows, state)
             }
-            BlockData::Image { alt, path, .. } => self.render_image_variant(alt, path, state),
+            BlockData::Image { alt, path, .. } => {
+                self.render_media_variant(MediaBlockKind::Image, alt, path, state)
+            }
+            BlockData::Video { caption, path, .. } => {
+                self.render_media_variant(MediaBlockKind::Video, caption, path, state)
+            }
             BlockData::Quote { .. } => self.render_quote_block(block, state),
             BlockData::Callout { kind, .. } => self.render_callout_block(block, *kind, state),
             BlockData::Todo { .. } => render_todo_block(self, block, state),
@@ -944,7 +966,13 @@ where
         )
     }
 
-    fn render_image_variant(&mut self, alt: &str, path: &str, state: &BlockPassState) -> f32 {
+    fn render_media_variant(
+        &mut self,
+        kind: MediaBlockKind,
+        alt: &str,
+        path: &str,
+        state: &BlockPassState,
+    ) -> f32 {
         if state.is_active {
             self.caret_viewport_rect = Rect {
                 x: self.margin_x,
@@ -953,9 +981,10 @@ where
                 height: 24.0,
             };
         }
-        render_image_block(
+        render_media_block(
             self,
-            &ImageBlockSpec {
+            &MediaBlockSpec {
+                kind,
                 block_idx: state.block_idx,
                 alt,
                 path,
@@ -1361,7 +1390,8 @@ fn block_grip_y(data: &BlockData, frame_typo: &TypographyConfig, block_y: f32) -
         | BlockData::Latex { .. }
         | BlockData::Table { .. }
         | BlockData::Todo { .. }
-        | BlockData::Image { .. } => block_y + 6.0,
+        | BlockData::Image { .. }
+        | BlockData::Video { .. } => block_y + 6.0,
         BlockData::Divider => block_y + 2.0,
         _ => block_y + 2.0,
     }

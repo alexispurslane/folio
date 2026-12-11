@@ -1,13 +1,14 @@
 //! Recursive split-pane tree rendering, leaf document surfaces, block hover chrome, and drag overlays.
 
 use super::block_export::BlockExportKind;
+use super::video_ops::VideoPlayerAction;
 use super::{FolioApp, Message};
 use crate::doc_widget::{DocumentWidget, DocumentWidgetFlags, LiveTabModel, UnclampedPin};
 use crate::icons;
 use crate::kit;
 use crate::render_list::{
-    PANE_HEADER_SLOT_HEIGHT_PX, VisibleBlockRect, VisibleImageRect, citation_popup_rect,
-    resolve_gripper_target,
+    PANE_HEADER_SLOT_HEIGHT_PX, VisibleBlockRect, VisibleImageRect, VisibleVideoRect,
+    citation_popup_rect, resolve_gripper_target,
 };
 use crate::workspace::{DropZone, PaneEdgeSeams, PaneId, PaneNode, SplitAxis, TabEntry};
 use folio_core::BlockType;
@@ -112,8 +113,8 @@ impl FolioApp {
             self.view_pane_document_canvas(pane_id, is_focused, is_recessed, active_tab_arc);
         let mut layers = stack![canvas];
 
-        let visible_images = active_tab_arc
-            .map(|arc| self.visible_images_for_tab(arc))
+        let (visible_images, visible_videos) = active_tab_arc
+            .map(|arc| self.visible_media_for_tab(arc))
             .unwrap_or_default();
         for img_rect in &visible_images {
             if let Some(cached) = self.image_cache.get(&img_rect.path) {
@@ -130,8 +131,25 @@ impl FolioApp {
                 ));
             }
         }
+        for vid_rect in &visible_videos {
+            if let Some(loaded) = self.video_cache.get(&vid_rect.path) {
+                let vid_widget = self.view_video_overlay(pane_id, vid_rect, loaded);
+                layers = layers.push(UnclampedPin::new(
+                    vid_widget,
+                    vid_rect.x,
+                    vid_rect.y,
+                    vid_rect.width,
+                    vid_rect.height,
+                ));
+            }
+        }
 
-        for overlay in self.view_pane_hover_chrome(pane_id, active_tab_arc, &visible_images) {
+        for overlay in self.view_pane_hover_chrome(
+            pane_id,
+            active_tab_arc,
+            &visible_images,
+            &visible_videos,
+        ) {
             layers = layers.push(overlay);
         }
 
@@ -313,6 +331,7 @@ impl FolioApp {
         pane_id: PaneId,
         active_tab_arc: Option<&'a Arc<Mutex<LiveTabModel>>>,
         visible_images: &[VisibleImageRect],
+        visible_videos: &[VisibleVideoRect],
     ) -> Vec<Element<'a, Message>> {
         let mut out = Vec::new();
         let chrome_blocked = self.dragging_tab.is_some()
@@ -368,7 +387,30 @@ impl FolioApp {
         }
 
         if br.block_type == BlockType::Image {
-            out.push(self.view_replace_image_button(pane_id, br, vp_h, visible_images));
+            let anchor = visible_images
+                .iter()
+                .find(|im| im.block_idx == br.block_idx)
+                .map_or((br.x, br.y, br.width), |im| (im.x, im.y, im.width));
+            out.push(self.view_replace_media_button(
+                "Replace image…",
+                anchor,
+                vp_h,
+                Message::ReplaceImageBlock(pane_id, br.block_idx),
+            ));
+        } else if br.block_type == BlockType::Video {
+            let anchor = visible_videos
+                .iter()
+                .find(|v| v.block_idx == br.block_idx)
+                .map_or((br.x, br.y, br.width), |v| (v.x, v.y, v.width));
+            out.push(self.view_replace_media_button(
+                "Replace video…",
+                anchor,
+                vp_h,
+                Message::VideoPlayer(VideoPlayerAction::ReplaceVideo {
+                    pane_id,
+                    block_idx: br.block_idx,
+                }),
+            ));
         } else if br.block_type == BlockType::Table {
             out.push(self.view_block_export_trigger(
                 pane_id,
@@ -383,33 +425,19 @@ impl FolioApp {
         out
     }
 
-    fn view_replace_image_button<'a>(
+    fn view_replace_media_button<'a>(
         &'a self,
-        pane_id: PaneId,
-        br: VisibleBlockRect,
+        label: &'static str,
+        anchor: (f32, f32, f32),
         vp_h: f32,
-        visible_images: &[VisibleImageRect],
+        on_press: Message,
     ) -> Element<'a, Message> {
         let p = self.theme.palette();
-        let (btn_x, btn_y) = visible_images
-            .iter()
-            .find(|im| im.block_idx == br.block_idx)
-            .map_or_else(
-                || {
-                    (
-                        (br.x + br.width - 118.0).max(br.x + 6.0),
-                        (br.y + 8.0).clamp(8.0, (vp_h - 36.0).max(8.0)),
-                    )
-                },
-                |img| {
-                    (
-                        (img.x + img.width - 118.0).max(img.x + 6.0),
-                        (img.y + 8.0).clamp(8.0, (vp_h - 36.0).max(8.0)),
-                    )
-                },
-            );
+        let (rx, ry, rw) = anchor;
+        let btn_x = (rx + rw - 118.0).max(rx + 6.0);
+        let btn_y = (ry + 8.0).clamp(8.0, (vp_h - 36.0).max(8.0));
         let replace_btn = button(
-            text("Replace image…")
+            text(label)
                 .size(11.5)
                 .wrapping(text::Wrapping::None)
                 .color(kit::rgba(p.ink)),
@@ -423,7 +451,7 @@ impl FolioApp {
             },
             ..kit::secondary_button_style(status, p)
         })
-        .on_press(Message::ReplaceImageBlock(pane_id, br.block_idx));
+        .on_press(on_press);
         pin(replace_btn).x(btn_x).y(btn_y).into()
     }
 

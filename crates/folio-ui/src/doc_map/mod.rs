@@ -55,6 +55,7 @@ pub enum DocumentMapBlockKind {
     Latex,
     Table { rows: u8, cols: u8 },
     Image { aspect_x100: u16 },
+    Video { aspect_x100: u16 },
     Divider,
     BibliographyEntry,
 }
@@ -141,6 +142,11 @@ pub enum DocumentMapItemVisual {
         cols: u8,
     },
     Image {
+        x: f32,
+        width: f32,
+        height: f32,
+    },
+    Video {
         x: f32,
         width: f32,
         height: f32,
@@ -317,6 +323,16 @@ pub(super) fn classify_block_kind(
                 .unwrap_or(160)
                 .clamp(50, 300);
             DocumentMapBlockKind::Image {
+                aspect_x100: aspect,
+            }
+        }
+        BlockData::Video { path, .. } => {
+            let aspect = image_aspects
+                .get(path)
+                .copied()
+                .unwrap_or(178)
+                .clamp(50, 300);
+            DocumentMapBlockKind::Video {
                 aspect_x100: aspect,
             }
         }
@@ -754,6 +770,18 @@ fn layout_non_prose_map_item(
             Some((
                 y_top + h,
                 DocumentMapItemVisual::Image {
+                    x: block_x,
+                    width: w,
+                    height: h,
+                },
+            ))
+        }
+        DocumentMapBlockKind::Video { aspect_x100 } => {
+            let w = (avail_w * 0.72).clamp(52.0, 148.0);
+            let h = (w * 100.0 / f32::from(*aspect_x100)).clamp(20.0, 40.0);
+            Some((
+                y_top + h,
+                DocumentMapItemVisual::Video {
                     x: block_x,
                     width: w,
                     height: h,

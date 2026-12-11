@@ -194,6 +194,7 @@ impl FolioApp {
 
             Message::SelectionFormat(action) => self.update_selection_format(action),
             Message::BlockExport(action) => self.update_block_export(action),
+            Message::VideoPlayer(action) => self.update_video_player(action),
 
             other => self.update_editing_and_tools(other),
         }

@@ -698,7 +698,10 @@ pub fn adapt_replacement_case(
 fn is_searchable_block(data: &BlockData) -> bool {
     !matches!(
         data,
-        BlockData::Divider | BlockData::Image { .. } | BlockData::BibliographyEntry { .. }
+        BlockData::Divider
+        | BlockData::Image { .. }
+        | BlockData::Video { .. }
+        | BlockData::BibliographyEntry { .. }
     )
 }
 

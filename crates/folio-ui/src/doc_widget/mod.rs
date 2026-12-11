@@ -14,7 +14,8 @@ pub(crate) use input::{accept_active_word_ghost_in_tab, insert_text_at_cursor};
 use crate::render_list::{
     CitationFrameCtx, DOCUMENT_TOP_PADDING_PX, DocumentFrameParams, FocusDimmingMode,
     FrameRenderResources, PaneSurface, SearchHighlightOverlay, SpellFrameParams, UiBlockCache,
-    VisibleBlockRect, VisibleCitationRect, VisibleImageRect, build_document_frame_with_citations,
+    VisibleBlockRect, VisibleCitationRect, VisibleImageRect, VisibleVideoRect,
+    build_document_frame_with_citations,
 };
 use crate::search_worker::{SearchWorker, SharedSearchCache};
 use crate::theme::PaperTheme;
@@ -155,6 +156,7 @@ pub struct LiveTabModel {
     pub last_selection_rect: Option<Rect>,
     pub visible_blocks: Vec<VisibleBlockRect>,
     pub visible_images: Vec<VisibleImageRect>,
+    pub visible_videos: Vec<VisibleVideoRect>,
     pub visible_citations: Vec<VisibleCitationRect>,
     pub images_layout_epoch: u64,
     pub last_drawn_scroll_y: f64,
@@ -194,6 +196,7 @@ impl LiveTabModel {
             last_selection_rect: None,
             visible_blocks: Vec::new(),
             visible_images: Vec::new(),
+            visible_videos: Vec::new(),
             visible_citations: Vec::new(),
             images_layout_epoch: 0,
             last_drawn_scroll_y: 0.0,
@@ -718,8 +721,10 @@ where
         }
         tab.visible_blocks = prepared.block_rects;
         tab.visible_citations = prepared.citation_rects;
-        if tab.visible_images != prepared.image_rects {
+        if tab.visible_images != prepared.image_rects || tab.visible_videos != prepared.video_rects
+        {
             tab.visible_images = prepared.image_rects;
+            tab.visible_videos = prepared.video_rects;
             tab.images_layout_epoch = tab.images_layout_epoch.wrapping_add(1);
         }
         tab.last_drawn_scroll_y = tab.scroll_y;
@@ -818,6 +823,74 @@ where
             .layout(&mut tree.children[0], renderer, &child_limits)
             .move_to(iced::Point::new(self.x, self.y));
         layout::Node::with_children(limits.max(), vec![child])
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        if let Some(child_layout) = layout.children().next() {
+            self.content.as_widget_mut().operate(
+                &mut tree.children[0],
+                child_layout,
+                renderer,
+                operation,
+            );
+        }
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        if let Some(clip) = bounds.intersection(viewport)
+            && let Some(child_layout) = layout.children().next()
+        {
+            self.content.as_widget_mut().update(
+                &mut tree.children[0],
+                event,
+                child_layout,
+                cursor,
+                renderer,
+                clipboard,
+                shell,
+                &clip,
+            );
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        let bounds = layout.bounds();
+        if let Some(clip) = bounds.intersection(viewport)
+            && let Some(child_layout) = layout.children().next()
+        {
+            return self.content.as_widget().mouse_interaction(
+                &tree.children[0],
+                child_layout,
+                cursor,
+                &clip,
+                renderer,
+            );
+        }
+        mouse::Interaction::default()
     }
 
     fn draw(

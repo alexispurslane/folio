@@ -68,7 +68,10 @@ pub fn build_match_minimap_from_doc(
         let is_heading = matches!(block.data, BlockData::Heading { .. });
         let words = if matches!(
             block.data,
-            BlockData::Divider | BlockData::Image { .. } | BlockData::BibliographyEntry { .. }
+            BlockData::Divider
+                | BlockData::Image { .. }
+                | BlockData::Video { .. }
+                | BlockData::BibliographyEntry { .. }
         ) {
             Vec::new()
         } else {

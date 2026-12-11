@@ -18,6 +18,7 @@ mod edits;
 mod inline_format;
 mod markdown_blocks;
 mod serialization;
+mod video_md;
 mod text_utils;
 
 pub use block::{Block, BlockData, BlockType, CalloutKind, DocPos, HeightState};
@@ -25,6 +26,7 @@ pub use block_text::{BLOCK_TEXT_ROPE_THRESHOLD, BlockText};
 pub use inline_format::{ActiveInlineFormats, InlineFormatKind};
 pub use markdown_blocks::{parse_markdown_to_blocks, parse_markdown_to_blocks_sequential};
 pub use serialization::{FOLIO_FILE_VERSION, FolioBlockRecord, FolioDocumentFile};
+pub use video_md::{format_video_markdown, is_video_path, parse_video_markdown};
 pub use text_utils::{
     count_words_rope, count_words_str, estimate_block_height_px, floor_char_boundary,
     next_char_boundary, prev_char_boundary, rope_floor_char_boundary, rope_next_char_boundary,
@@ -585,6 +587,9 @@ impl DocumentBuffer {
                 raw_edit: Some(_),
                 ..
             } | BlockData::Image {
+                raw_edit: Some(_),
+                ..
+            } | BlockData::Video {
                 raw_edit: Some(_),
                 ..
             }

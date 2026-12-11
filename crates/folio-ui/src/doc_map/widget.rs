@@ -1,6 +1,6 @@
 use super::draw_blocks::{
-    draw_code_item, draw_image_item, draw_latex_item, draw_table_item, draw_todo_item,
-    fill_bordered_quad, fill_simple_quad,
+    draw_callout_frame, draw_code_item, draw_image_item, draw_latex_item, draw_table_item,
+    draw_todo_item, draw_video_item, fill_bordered_quad, fill_simple_quad,
 };
 use super::virtual_map::{
     CollapsedIndex, DocumentMapBacking, DocumentMapCamera, DocumentMapFrame, DocumentMapSource,
@@ -709,39 +709,11 @@ fn draw_item<Renderer>(
             }
         }
         DocumentMapItemVisual::Callout { kind, x, width } => {
-            let colors = dp.palette.callout_colors(kind);
             let rect = Rectangle::new(
                 Point::new(bounds.x + x, bounds.y + item.y_top),
                 Size::new(width, (item.y_bot - item.y_top).max(14.0)),
             );
-            fill_bordered_quad(
-                renderer,
-                rect,
-                Color::from_rgba(
-                    colors.surface_tint[0],
-                    colors.surface_tint[1],
-                    colors.surface_tint[2],
-                    colors.surface_tint[3],
-                ),
-                Color::from_rgba(
-                    colors.border[0],
-                    colors.border[1],
-                    colors.border[2],
-                    colors.border[3],
-                ),
-                3.5,
-            );
-            fill_simple_quad(
-                renderer,
-                Rectangle::new(Point::new(rect.x + 5.0, rect.y + 3.0), Size::new(14.0, 2.0)),
-                Color::from_rgba(
-                    colors.accent[0],
-                    colors.accent[1],
-                    colors.accent[2],
-                    colors.accent[3],
-                ),
-                1.0,
-            );
+            draw_callout_frame(renderer, rect, kind, dp);
             for pill in pills {
                 draw_pill(renderer, pill, origin, dp);
             }
@@ -817,6 +789,13 @@ fn draw_item<Renderer>(
                 Size::new(width, height),
             );
             draw_image_item(renderer, rect, hit, dp);
+        }
+        DocumentMapItemVisual::Video { x, width, height } => {
+            let rect = Rectangle::new(
+                Point::new(bounds.x + x, bounds.y + item.y_top),
+                Size::new(width, height),
+            );
+            draw_video_item(renderer, rect, hit, dp);
         }
         DocumentMapItemVisual::Divider { x, width } => {
             let cy = bounds.y + (item.y_top + item.y_bot) * 0.5;
