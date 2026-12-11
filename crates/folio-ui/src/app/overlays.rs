@@ -6,13 +6,18 @@ use super::{
     AutocompleteRowSpec, AutocompleteState, BlockMenuState, CitationEditorState, ContextMenuState,
     FolioApp, InsertPickerState, KillRingPickerState, Message,
 };
-use crate::block_picker::{BLOCK_MENU_SEARCH_ID, INSERT_PICKER_SEARCH_ID, rank_block_types};
+use crate::block_picker::{
+    BLOCK_MENU_SEARCH_ID, BlockPickerGridEntry, BlockPickerGroup, INSERT_PICKER_SEARCH_ID,
+    build_default_picker_grid, group_badge, group_contains, group_label, group_member_label,
+    group_members, group_trigger_id, rank_block_types,
+};
 use crate::doc_widget::UnclampedPin;
 use crate::kit;
+use crate::popover_dropdown::{PopoverDropdown, PopoverOption, PopoverTriggerConfig};
 use crate::render_list::VisibleCitationRect;
 use crate::workspace::DocId;
 use folio_cite::{BookmarkCitation, CitationKind};
-use folio_core::{BlockType, KeymapMode};
+use folio_core::{BlockType, CalloutKind, KeymapMode};
 use iced::widget::{
     Id, button, column, container, mouse_area, opaque, row, scrollable, space, stack, text,
 };
@@ -71,6 +76,78 @@ fn view_block_picker_button<'a>(
     })
     .on_press(on_press)
     .into()
+}
+
+fn callout_badge_color(bt: BlockType, p: crate::theme::ThemePalette) -> Option<[f32; 4]> {
+    let kind = match bt {
+        BlockType::CalloutNote => CalloutKind::Note,
+        BlockType::CalloutTip => CalloutKind::Tip,
+        BlockType::CalloutImportant => CalloutKind::Important,
+        BlockType::CalloutWarning => CalloutKind::Warning,
+        BlockType::CalloutCaution => CalloutKind::Caution,
+        _ => return None,
+    };
+    Some(p.callout_colors(kind).accent)
+}
+
+fn view_block_picker_group<'a>(
+    group: BlockPickerGroup,
+    uniform_type: Option<BlockType>,
+    make_msg: impl Fn(BlockType) -> Message + 'a,
+    p: crate::theme::ThemePalette,
+) -> Element<'a, Message> {
+    let active = uniform_type.is_some_and(|bt| group_contains(group, bt));
+    let badge_color = match group {
+        BlockPickerGroup::Heading => None,
+        BlockPickerGroup::Alert => uniform_type
+            .and_then(|bt| callout_badge_color(bt, p))
+            .or_else(|| Some(p.callout_colors(CalloutKind::Note).accent)),
+    };
+    let options: Vec<PopoverOption<BlockType>> = group_members(group)
+        .iter()
+        .map(|&bt| {
+            PopoverOption::plain(bt, group_member_label(bt), uniform_type == Some(bt))
+                .with_badge(bt.short_badge(), callout_badge_color(bt, p))
+        })
+        .collect();
+    let cfg = PopoverTriggerConfig::picker_tile(
+        group_label(group),
+        group_badge(group),
+        badge_color,
+        active,
+    );
+    PopoverDropdown::new(cfg, options, make_msg, p)
+        .id(Id::new(group_trigger_id(group)))
+        .into()
+}
+
+fn push_grouped_block_grid<'a>(
+    mut col: iced::widget::Column<'a, Message>,
+    candidates: &[BlockType],
+    uniform_type: Option<BlockType>,
+    make_msg: impl Fn(BlockType) -> Message + Copy + 'a,
+    p: crate::theme::ThemePalette,
+) -> iced::widget::Column<'a, Message> {
+    let entries = build_default_picker_grid(candidates);
+    for pair in entries.chunks(2) {
+        let mut r = row![].spacing(4);
+        for &entry in pair {
+            let cell = match entry {
+                BlockPickerGridEntry::Single(bt) => {
+                    view_block_picker_button(bt, uniform_type == Some(bt), make_msg(bt), p)
+                }
+                BlockPickerGridEntry::Group(group) => {
+                    view_block_picker_group(group, uniform_type, make_msg, p)
+                }
+            };
+            r = r.push(cell);
+        }
+        if pair.len() == 1 {
+            r = r.push(space::horizontal().width(Length::Fill));
+        }
+        col = col.push(r);
+    }
+    col
 }
 
 fn push_ranked_block_rows<'a>(
@@ -411,18 +488,15 @@ impl FolioApp {
         .spacing(6);
 
         if picker.query.trim().is_empty() {
-            for pair in BlockType::insertable_all().chunks(2) {
-                let mut r = row![].spacing(4);
-                for &bt in pair {
-                    r = r.push(view_block_picker_button(
-                        bt,
-                        false,
-                        Message::InsertBlockType(picker.pane_id, picker.after_block, bt),
-                        p,
-                    ));
-                }
-                content = content.push(r);
-            }
+            let pane_id = picker.pane_id;
+            let after_block = picker.after_block;
+            content = push_grouped_block_grid(
+                content,
+                BlockType::insertable_all(),
+                None,
+                move |bt| Message::InsertBlockType(pane_id, after_block, bt),
+                p,
+            );
         } else {
             let ranked = rank_block_types(
                 BlockType::insertable_all(),
@@ -500,19 +574,15 @@ impl FolioApp {
             .push(search);
 
         if menu.query.trim().is_empty() {
-            for pair in BlockType::convertible_all().chunks(2) {
-                let mut r = row![].spacing(4);
-                for &bt in pair {
-                    let active = uniform_type == Some(bt);
-                    r = r.push(view_block_picker_button(
-                        bt,
-                        active,
-                        Message::BlockMenuConvert(menu.pane_id, menu.block_idx, bt),
-                        p,
-                    ));
-                }
-                col = col.push(r);
-            }
+            let pane_id = menu.pane_id;
+            let block_idx = menu.block_idx;
+            col = push_grouped_block_grid(
+                col,
+                BlockType::convertible_all(),
+                uniform_type,
+                move |bt| Message::BlockMenuConvert(pane_id, block_idx, bt),
+                p,
+            );
         } else {
             let ranked = rank_block_types(
                 BlockType::convertible_all(),

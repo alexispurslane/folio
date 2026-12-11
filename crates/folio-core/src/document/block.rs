@@ -144,6 +144,9 @@ impl BlockType {
             Self::Heading1,
             Self::Heading2,
             Self::Heading3,
+            Self::Heading4,
+            Self::Heading5,
+            Self::Heading6,
             Self::BulletItem,
             Self::NumberedItem,
             Self::Quote,
@@ -164,11 +167,14 @@ impl BlockType {
 
     /// Block types presented in the gripper "Turn into" menu.
     pub fn convertible_all() -> &'static [Self] {
-        const ALL: [BlockType; 16] = [
+        const ALL: [BlockType; 19] = [
             BlockType::Text,
             BlockType::Heading1,
             BlockType::Heading2,
             BlockType::Heading3,
+            BlockType::Heading4,
+            BlockType::Heading5,
+            BlockType::Heading6,
             BlockType::BulletItem,
             BlockType::NumberedItem,
             BlockType::Quote,

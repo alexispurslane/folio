@@ -16,6 +16,116 @@ pub const BLOCK_MENU_SEARCH_ID: &str = "block-menu-search";
 /// Maximum rows rendered in the fuzzy-filtered vertical list inside block popovers.
 pub const BLOCK_PICKER_MAX_RESULTS: usize = 8;
 
+/// Widget ID for the grouped `Heading ▾` dropdown tile inside Block Picker / Turn Into.
+pub const BLOCK_PICKER_GROUP_HEADING_ID: &str = "block-picker-group-heading";
+
+/// Widget ID for the grouped `Alert ▾` dropdown tile inside Block Picker / Turn Into.
+pub const BLOCK_PICKER_GROUP_ALERT_ID: &str = "block-picker-group-alert";
+
+/// Multi-variant block family collapsed into an in-place dropdown tile when the picker query is empty.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockPickerGroup {
+    Heading,
+    Alert,
+}
+
+/// One cell in the default empty-query Block Picker / Turn Into 2-column grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockPickerGridEntry {
+    Single(BlockType),
+    Group(BlockPickerGroup),
+}
+
+const HEADING_GROUP_MEMBERS: [BlockType; 6] = [
+    BlockType::Heading1,
+    BlockType::Heading2,
+    BlockType::Heading3,
+    BlockType::Heading4,
+    BlockType::Heading5,
+    BlockType::Heading6,
+];
+
+const ALERT_GROUP_MEMBERS: [BlockType; 5] = [
+    BlockType::CalloutNote,
+    BlockType::CalloutTip,
+    BlockType::CalloutImportant,
+    BlockType::CalloutWarning,
+    BlockType::CalloutCaution,
+];
+
+/// Returns the ordered variants inside `group`.
+pub const fn group_members(group: BlockPickerGroup) -> &'static [BlockType] {
+    match group {
+        BlockPickerGroup::Heading => &HEADING_GROUP_MEMBERS,
+        BlockPickerGroup::Alert => &ALERT_GROUP_MEMBERS,
+    }
+}
+
+/// Returns the closed tile and opened header label for `group`.
+pub const fn group_label(group: BlockPickerGroup) -> &'static str {
+    match group {
+        BlockPickerGroup::Heading => "Heading",
+        BlockPickerGroup::Alert => "Alert",
+    }
+}
+
+/// Returns the short badge printed inside the grouped tile trigger.
+pub const fn group_badge(group: BlockPickerGroup) -> &'static str {
+    match group {
+        BlockPickerGroup::Heading => "H",
+        BlockPickerGroup::Alert => "!",
+    }
+}
+
+/// Returns the stable widget ID for `group`'s trigger tile.
+pub const fn group_trigger_id(group: BlockPickerGroup) -> &'static str {
+    match group {
+        BlockPickerGroup::Heading => BLOCK_PICKER_GROUP_HEADING_ID,
+        BlockPickerGroup::Alert => BLOCK_PICKER_GROUP_ALERT_ID,
+    }
+}
+
+/// Returns the compact menu-row label for a variant shown inside its group's dropdown.
+pub fn group_member_label(bt: BlockType) -> &'static str {
+    match bt {
+        BlockType::CalloutNote => "Note",
+        BlockType::CalloutTip => "Tip",
+        BlockType::CalloutImportant => "Important",
+        BlockType::CalloutWarning => "Warning",
+        BlockType::CalloutCaution => "Caution",
+        other => other.display_name(),
+    }
+}
+
+/// Returns `true` when `bt` belongs to `group`.
+pub fn group_contains(group: BlockPickerGroup, bt: BlockType) -> bool {
+    group_members(group).contains(&bt)
+}
+
+/// Collapses Heading and Alert variants inside `candidates` into one grouped dropdown entry each
+/// while preserving canonical order for the empty-query 2-column grid.
+pub fn build_default_picker_grid(candidates: &[BlockType]) -> Vec<BlockPickerGridEntry> {
+    let mut out = Vec::with_capacity(candidates.len());
+    let mut emitted_heading = false;
+    let mut emitted_alert = false;
+    for &bt in candidates {
+        if group_contains(BlockPickerGroup::Heading, bt) {
+            if !emitted_heading {
+                out.push(BlockPickerGridEntry::Group(BlockPickerGroup::Heading));
+                emitted_heading = true;
+            }
+        } else if group_contains(BlockPickerGroup::Alert, bt) {
+            if !emitted_alert {
+                out.push(BlockPickerGridEntry::Group(BlockPickerGroup::Alert));
+                emitted_alert = true;
+            }
+        } else {
+            out.push(BlockPickerGridEntry::Single(bt));
+        }
+    }
+    out
+}
+
 /// Stable key used to persist block-type selection frecency in `AppSettings::block_type_usage`.
 pub const fn block_type_stable_key(bt: BlockType) -> &'static str {
     match bt {

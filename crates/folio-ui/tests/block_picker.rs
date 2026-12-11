@@ -258,3 +258,218 @@ fn insert_picker_and_block_menu_auto_focus_search_switch_grid_to_ranked_list_and
     let parsed: AppSettings = serde_json::from_str(&json).expect("deserialize settings");
     assert_eq!(parsed.block_type_usage, snap.block_type_usage);
 }
+
+#[test]
+fn insert_picker_groups_headings_and_alerts_into_in_place_dropdowns_while_search_stays_flat() {
+    let (_dir, mut app) = boot_test_app();
+    let pane = app.inspect_ui_state().focused_pane;
+    let initial_blocks = app.inspect_ui_state().active_doc_blocks.len();
+
+    // 1. Open Insert Picker: empty query shows grouped Heading and Alert dropdown triggers,
+    //    not 6 individual Heading tiles or 5 individual Callout tiles.
+    let _ = app.update(Message::OpenInsertPicker(pane, 0, 120.0, 160.0));
+    let alert_msgs: Vec<Message> = {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1100.0, 760.0),
+            app.view(),
+        );
+        assert!(
+            sim.find(iced_test::selector::id("block-picker-group-heading"))
+                .is_ok(),
+            "empty Insert Picker grid must show grouped Heading trigger"
+        );
+        assert!(
+            sim.find(iced_test::selector::id("block-picker-group-alert"))
+                .is_ok(),
+            "empty Insert Picker grid must show grouped Alert trigger"
+        );
+        assert!(
+            sim.find("Heading 2").is_err(),
+            "Heading 2 must stay tucked inside Heading dropdown when query is empty"
+        );
+        assert!(
+            sim.find("Warning Callout").is_err(),
+            "Warning Callout must stay tucked inside Alert dropdown when query is empty"
+        );
+
+        // Open Alert dropdown, press Escape -> closes only Alert dropdown, Insert Picker stays open.
+        sim.click(iced_test::selector::id("block-picker-group-alert"))
+            .expect("open Alert dropdown");
+        assert!(sim.find("▴").is_ok(), "Alert dropdown must morph in place");
+        assert!(sim.find("Warning").is_ok());
+        let esc = iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            key: Key::Named(keyboard::key::Named::Escape),
+            modified_key: Key::Named(keyboard::key::Named::Escape),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+            location: keyboard::Location::Standard,
+            modifiers: Modifiers::empty(),
+            text: None,
+            repeat: false,
+        });
+        let _ = sim.simulate([esc]);
+        assert!(sim.find("▴").is_err(), "first Escape must close Alert sub-dropdown");
+        assert!(sim.find("Insert block").is_ok(), "Insert Picker must stay open");
+
+        // Re-open Alert dropdown and pick Warning.
+        sim.click(iced_test::selector::id("block-picker-group-alert"))
+            .expect("reopen Alert dropdown");
+        sim.click("Warning").expect("select Warning alert variant");
+        sim.into_messages().collect()
+    };
+    for msg in alert_msgs {
+        let _ = app.update(msg);
+    }
+    let snap1 = app.inspect_ui_state();
+    assert_eq!(snap1.active_doc_blocks.len(), initial_blocks + 1);
+    assert_eq!(snap1.active_doc_blocks[1].0, BlockType::CalloutWarning);
+
+    // 2. Open Insert Picker again and insert Heading 3 from the grouped Heading dropdown.
+    let _ = app.update(Message::OpenInsertPicker(pane, 1, 120.0, 160.0));
+    let heading_msgs: Vec<Message> = {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1100.0, 760.0),
+            app.view(),
+        );
+        sim.click(iced_test::selector::id("block-picker-group-heading"))
+            .expect("open Heading dropdown");
+        sim.click("Heading 3").expect("select Heading 3");
+        sim.into_messages().collect()
+    };
+    for msg in heading_msgs {
+        let _ = app.update(msg);
+    }
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[2].0,
+        BlockType::Heading3
+    );
+
+    // 3. Fuzzy search still exposes individual variants directly ("h2", "warn").
+    let _ = app.update(Message::OpenInsertPicker(pane, 0, 120.0, 160.0));
+    let _ = app.update(Message::BlockPickerQueryChanged("h2".into()));
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1100.0, 760.0),
+            app.view(),
+        );
+        assert!(sim.find("Heading 2").is_ok());
+    }
+}
+
+#[test]
+fn turn_into_block_menu_groups_headings_and_alerts_and_marks_active_variant() {
+    let (_dir, mut app) = boot_test_app();
+    let pane = app.inspect_ui_state().focused_pane;
+
+    // Convert block 0 to Heading 2, then open Turn Into menu on block 0.
+    let _ = app.update(Message::BlockMenuConvert(pane, 0, BlockType::Heading2));
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[0].0,
+        BlockType::Heading2
+    );
+
+    let _ = app.update(Message::BlockGripperPress(pane, 0, 80.0, 140.0));
+    let _ = app.update(Message::BlockDragRelease);
+
+    let convert_msgs: Vec<Message> = {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1100.0, 760.0),
+            app.view(),
+        );
+        assert!(
+            sim.find(iced_test::selector::id("block-picker-group-heading"))
+                .is_ok()
+        );
+        assert!(
+            sim.find(iced_test::selector::id("block-picker-group-alert"))
+                .is_ok()
+        );
+        assert!(sim.find("Heading 2").is_err());
+
+        sim.click(iced_test::selector::id("block-picker-group-heading"))
+            .expect("open Turn Into Heading dropdown");
+        assert!(
+            sim.find("✓").is_ok(),
+            "active Heading 2 variant must show a checkmark inside Heading dropdown"
+        );
+        sim.click("Heading 4").expect("convert block 0 to Heading 4");
+        sim.into_messages().collect()
+    };
+    for msg in convert_msgs {
+        let _ = app.update(msg);
+    }
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[0].0,
+        BlockType::Heading4
+    );
+}
+
+#[test]
+fn grouped_picker_metadata_and_membership_cover_headings_and_alerts() {
+    use folio_ui::block_picker::{
+        BLOCK_PICKER_GROUP_ALERT_ID, BLOCK_PICKER_GROUP_HEADING_ID, BlockPickerGroup, group_badge,
+        group_contains, group_label, group_member_label, group_members, group_trigger_id,
+    };
+
+    assert_eq!(group_label(BlockPickerGroup::Heading), "Heading");
+    assert_eq!(group_label(BlockPickerGroup::Alert), "Alert");
+    assert_eq!(group_badge(BlockPickerGroup::Heading), "H");
+    assert_eq!(group_badge(BlockPickerGroup::Alert), "!");
+    assert_eq!(
+        group_trigger_id(BlockPickerGroup::Heading),
+        BLOCK_PICKER_GROUP_HEADING_ID
+    );
+    assert_eq!(
+        group_trigger_id(BlockPickerGroup::Alert),
+        BLOCK_PICKER_GROUP_ALERT_ID
+    );
+    assert_eq!(group_members(BlockPickerGroup::Heading).len(), 6);
+    assert_eq!(group_members(BlockPickerGroup::Alert).len(), 5);
+    assert!(group_contains(BlockPickerGroup::Heading, BlockType::Heading1));
+    assert!(group_contains(BlockPickerGroup::Heading, BlockType::Heading6));
+    assert!(!group_contains(BlockPickerGroup::Heading, BlockType::Text));
+    assert!(group_contains(BlockPickerGroup::Alert, BlockType::CalloutNote));
+    assert!(group_contains(BlockPickerGroup::Alert, BlockType::CalloutCaution));
+    assert!(!group_contains(BlockPickerGroup::Alert, BlockType::Quote));
+    assert_eq!(group_member_label(BlockType::CalloutNote), "Note");
+    assert_eq!(group_member_label(BlockType::CalloutTip), "Tip");
+    assert_eq!(group_member_label(BlockType::CalloutImportant), "Important");
+    assert_eq!(group_member_label(BlockType::CalloutWarning), "Warning");
+    assert_eq!(group_member_label(BlockType::CalloutCaution), "Caution");
+    assert_eq!(group_member_label(BlockType::Heading2), "Heading 2");
+}
+
+#[test]
+fn grouped_picker_grid_collapses_headings_and_alerts_once_in_canonical_order() {
+    use folio_ui::block_picker::{
+        BlockPickerGridEntry, BlockPickerGroup, build_default_picker_grid, group_contains,
+    };
+
+    let grid = build_default_picker_grid(BlockType::insertable_all());
+    let heading_groups = grid
+        .iter()
+        .filter(|e| **e == BlockPickerGridEntry::Group(BlockPickerGroup::Heading))
+        .count();
+    let alert_groups = grid
+        .iter()
+        .filter(|e| **e == BlockPickerGridEntry::Group(BlockPickerGroup::Alert))
+        .count();
+    assert_eq!(heading_groups, 1);
+    assert_eq!(alert_groups, 1);
+    assert_eq!(grid[0], BlockPickerGridEntry::Single(BlockType::Text));
+    assert_eq!(
+        grid[1],
+        BlockPickerGridEntry::Group(BlockPickerGroup::Heading)
+    );
+    for entry in &grid {
+        if let BlockPickerGridEntry::Single(bt) = entry {
+            assert!(!group_contains(BlockPickerGroup::Heading, *bt));
+            assert!(!group_contains(BlockPickerGroup::Alert, *bt));
+        }
+    }
+    // Collapsing 6 headings -> 1 and 5 alerts -> 1 saves exactly 9 tiles.
+    assert_eq!(grid.len(), BlockType::insertable_all().len() - 9);
+}
