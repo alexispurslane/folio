@@ -22,10 +22,11 @@
 //! See `docs/ui-kit.md` for the full component catalog and decision rules.
 
 use crate::icons;
+use crate::popover_dropdown::{PopoverDropdown, PopoverOption, PopoverTriggerConfig};
 use crate::theme::ThemePalette;
 use iced::widget::{
-    Id, button, checkbox, column, container, mouse_area, opaque, pick_list, radio, row, space,
-    stack, text, text_input,
+    Id, button, checkbox, column, container, mouse_area, opaque, radio, row, space, stack, text,
+    text_input,
 };
 use iced::{Alignment, Background, Border, Color, Element, Font, Length, Shadow, Vector};
 use std::borrow::Borrow;
@@ -119,7 +120,7 @@ fn control_button_border(p: ThemePalette) -> Color {
 }
 
 /// Readable chevron affordance color for dropdown triggers.
-fn dropdown_handle_color(p: ThemePalette, active: bool) -> Color {
+pub fn dropdown_handle_color_for(p: ThemePalette, active: bool) -> Color {
     if active {
         return rgba(p.accent);
     }
@@ -841,69 +842,74 @@ pub fn text_input_style(status: text_input::Status, p: ThemePalette) -> text_inp
     }
 }
 
-/// Pre-styled full-width Folio dropdown pick list.
+/// Pre-styled full-width Folio button-turns-into-dropdown control.
+///
+/// The closed trigger reads as an interactive secondary button with a trailing `▾` chevron;
+/// clicking it morphs in place into an elevated popover card (`p.paper`, `p.border`, drop
+/// shadow) headed by the active label and `▴` in `p.accent`.
 pub fn dropdown<'a, T, L, V, Message>(
     options: L,
     selected: Option<V>,
     on_selected: impl Fn(T) -> Message + 'a,
     p: ThemePalette,
-) -> pick_list::PickList<'a, T, L, V, Message>
+) -> PopoverDropdown<'a, T, Message>
 where
     T: ToString + PartialEq + Clone + 'a,
     L: Borrow<[T]> + 'a,
     V: Borrow<T> + 'a,
     Message: Clone + 'a,
 {
-    pick_list(options, selected, on_selected)
-        .width(Length::Fill)
-        .text_size(12.0)
-        .padding([6, 10])
-        .style(move |_, status| pick_list_style(status, p))
-        .menu_style(move |_| pick_list_menu_style(p))
+    let sel_ref = selected.as_ref().map(Borrow::borrow);
+    let label = sel_ref
+        .map(ToString::to_string)
+        .unwrap_or_else(|| "Select…".to_owned());
+    let items: Vec<PopoverOption<T>> = options
+        .borrow()
+        .iter()
+        .map(|opt| {
+            let is_sel = sel_ref.is_some_and(|s| s == opt);
+            PopoverOption::plain(opt.clone(), opt.to_string(), is_sel)
+        })
+        .collect();
+    PopoverDropdown::new(PopoverTriggerConfig::control(label), items, on_selected, p)
 }
 
-/// Standard Folio pick list trigger style matching [`secondary_button_style`] so
+/// Standard Folio dropdown trigger style matching [`secondary_button_style`] so
 /// dropdowns read as interactive button controls rather than flat chrome boxes.
-pub fn pick_list_style(status: pick_list::Status, p: ThemePalette) -> pick_list::Style {
-    let active = matches!(
-        status,
-        pick_list::Status::Hovered | pick_list::Status::Opened { .. }
-    );
+pub fn dropdown_trigger_style(status: button::Status, p: ThemePalette) -> button::Style {
+    let active = matches!(status, button::Status::Hovered | button::Status::Pressed);
     let border_col = if active {
         rgba(p.accent)
     } else {
         control_button_border(p)
     };
-    pick_list::Style {
+    button::Style {
+        background: Some(Background::Color(control_button_bg(p, active))),
         text_color: rgba(p.ink),
-        placeholder_color: rgba(p.muted_ink),
-        handle_color: dropdown_handle_color(p, active),
-        background: Background::Color(control_button_bg(p, active)),
         border: Border {
             color: border_col,
             width: 1.0,
             radius: 6.0.into(),
         },
+        ..button::Style::default()
     }
 }
 
-/// Standard Folio pick list dropdown menu style.
-pub fn pick_list_menu_style(p: ThemePalette) -> iced::overlay::menu::Style {
-    iced::overlay::menu::Style {
-        background: Background::Color(rgba(p.paper)),
+/// Elevated floating card surface shared by [`PopoverDropdown`] and block export menus.
+pub fn popover_card_style(p: ThemePalette) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(rgba(p.paper))),
         border: Border {
             color: rgba(p.border),
             width: 1.0,
-            radius: 6.0.into(),
+            radius: 8.0.into(),
         },
-        text_color: rgba(p.ink),
-        selected_text_color: rgba(p.accent),
-        selected_background: Background::Color(rgba(p.selection)),
         shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, 0.14),
-            offset: Vector::new(0.0, 4.0),
-            blur_radius: 14.0,
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.22),
+            offset: Vector::new(0.0, 6.0),
+            blur_radius: 18.0,
         },
+        ..container::Style::default()
     }
 }
 

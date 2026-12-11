@@ -1,6 +1,6 @@
 use folio_ui::{PaperTheme, kit};
 use iced::Background;
-use iced::widget::{button, pick_list};
+use iced::widget::button;
 
 fn color_luminance(c: iced::Color) -> f32 {
     0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
@@ -18,12 +18,20 @@ fn dropdown_trigger_lifts_off_chrome_surface_and_matches_secondary_button_across
     for theme in PaperTheme::all() {
         let p = theme.palette();
         let chrome_lum = color_luminance(kit::rgba(p.chrome_bg));
-        let pick_rest = kit::pick_list_style(pick_list::Status::Active, p);
-        let pick_hover = kit::pick_list_style(pick_list::Status::Hovered, p);
+        let pick_rest = kit::dropdown_trigger_style(button::Status::Active, p);
+        let pick_hover = kit::dropdown_trigger_style(button::Status::Hovered, p);
         let btn_rest = kit::secondary_button_style(button::Status::Active, p);
 
-        let pick_bg = bg_color(pick_rest.background);
-        let pick_hover_bg = bg_color(pick_hover.background);
+        let pick_bg = bg_color(
+            pick_rest
+                .background
+                .expect("dropdown trigger must have fill"),
+        );
+        let pick_hover_bg = bg_color(
+            pick_hover
+                .background
+                .expect("hovered dropdown trigger must have fill"),
+        );
         let btn_bg = bg_color(
             btn_rest
                 .background

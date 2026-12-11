@@ -35,7 +35,7 @@ pub enum ShortcutDispatch {
 }
 
 /// Root Iced widget that synchronously intercepts global keyboard shortcuts before any focused
-/// child widget (including `text_input`, `DocumentWidget`, and open `pick_list` overlays) sees them.
+/// child widget (including `text_input`, `DocumentWidget`, and open dropdown overlays) sees them.
 pub(super) struct GlobalShortcutLayer<'a, Theme, Renderer> {
     ctx: ShortcutContext,
     selection_link_open: bool,
@@ -243,8 +243,30 @@ where
         clipboard: &mut dyn Clipboard,
         shell: &mut Shell<'_, Message>,
     ) {
+        // Give an active dropdown/menu overlay first crack at Escape so pressing Escape
+        // closes only the open dropdown without dismissing a parent modal (Settings, etc.).
+        if is_escape_event(event) {
+            self.content
+                .as_overlay_mut()
+                .update(event, layout, cursor, renderer, clipboard, shell);
+            if shell.is_event_captured() {
+                return;
+            }
+        }
         match map_global_shortcut(event, self.ctx) {
             ShortcutDispatch::Intercept(msg) => {
+                // Dismiss any open widget overlay before opening another global surface.
+                let esc = synthetic_escape_event();
+                let mut discarded = Vec::new();
+                let mut scratch = Shell::new(&mut discarded);
+                self.content.as_overlay_mut().update(
+                    &esc,
+                    layout,
+                    mouse::Cursor::Unavailable,
+                    renderer,
+                    clipboard,
+                    &mut scratch,
+                );
                 shell.publish(msg);
                 shell.capture_event();
                 return;
@@ -413,6 +435,41 @@ fn is_plain_enter_event(ev: &Event) -> bool {
                 )
             ))
         || matches!(text.as_deref(), Some("\r" | "\n"))
+}
+
+fn is_escape_event(ev: &Event) -> bool {
+    let Event::Keyboard(keyboard::Event::KeyPressed {
+        key,
+        modified_key,
+        physical_key,
+        modifiers,
+        text,
+        repeat,
+        ..
+    }) = ev
+    else {
+        return false;
+    };
+    is_escape_press(&KeyPressView {
+        key,
+        modified_key,
+        physical_key: *physical_key,
+        modifiers: *modifiers,
+        text: text.as_deref(),
+        repeat: *repeat,
+    })
+}
+
+fn synthetic_escape_event() -> Event {
+    Event::Keyboard(keyboard::Event::KeyPressed {
+        key: keyboard::Key::Named(keyboard::key::Named::Escape),
+        modified_key: keyboard::Key::Named(keyboard::key::Named::Escape),
+        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::empty(),
+        text: None,
+        repeat: false,
+    })
 }
 
 fn is_escape_press(press: &KeyPressView<'_>) -> bool {

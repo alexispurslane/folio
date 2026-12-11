@@ -9,6 +9,7 @@ pub mod font_preview;
 pub mod icons;
 pub mod kit;
 pub mod match_review;
+pub mod popover_dropdown;
 pub mod render_list;
 pub mod search_worker;
 pub mod settings;
@@ -44,6 +45,10 @@ pub use match_review::{
     MatchReviewColors, MatchReviewPanelSpec, build_match_minimap_from_doc,
     build_match_minimap_from_spell, compute_match_minimap_layout, focused_match_minimap_y,
     hit_test_match_minimap, view_match_review_panel,
+};
+pub use popover_dropdown::{
+    PopoverDropdown, PopoverOption, PopoverTriggerConfig, PopoverTriggerStyle, clamp_popover_rect,
+    step_dropdown_index,
 };
 pub use settings::{
     AppSettings, MAX_RECENT_FILES, OpenTypeSettings, PanelSettings, SETTINGS_SCHEMA_VERSION,

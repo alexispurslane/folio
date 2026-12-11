@@ -12,7 +12,7 @@ use folio_cite::{
 };
 use folio_core::{BlockData, table_to_csv, table_to_xlsx};
 use iced::widget::{Id, button, column, container, pin, row, space, text};
-use iced::{Alignment, Background, Border, Color, Element, Length, Shadow, Task, Vector};
+use iced::{Alignment, Color, Element, Length, Shadow, Task, Vector};
 use std::fs;
 use std::path::Path;
 
@@ -511,20 +511,7 @@ impl FolioApp {
             .id(Id::new(BLOCK_EXPORT_DROPDOWN_ID))
             .width(Length::Fixed(menu_w))
             .padding([4, 4])
-            .style(move |_| container::Style {
-                background: Some(Background::Color(kit::rgba(p.paper))),
-                border: Border {
-                    color: kit::rgba(p.border),
-                    width: 1.0,
-                    radius: 8.0.into(),
-                },
-                shadow: Shadow {
-                    color: Color::from_rgba(0.0, 0.0, 0.0, 0.22),
-                    offset: Vector::new(0.0, 6.0),
-                    blur_radius: 18.0,
-                },
-                ..container::Style::default()
-            });
+            .style(move |_| kit::popover_card_style(p));
 
         let px = (menu.right_x - menu_w).clamp(16.0, (vp_w - menu_w - 16.0).max(16.0));
         let py = menu.top_y.clamp(8.0, (vp_h - est_h - 12.0).max(8.0));

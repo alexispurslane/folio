@@ -466,7 +466,7 @@ impl OpenDocument {
     }
 }
 
-/// Wrapper types implementing `Display` cleanly for Iced `pick_list` controls.
+/// Wrapper types implementing `Display` cleanly for Folio dropdown controls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FontChoice(pub ArticleFont);
 impl fmt::Display for FontChoice {
