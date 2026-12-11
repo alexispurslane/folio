@@ -1,14 +1,19 @@
-//! Per-block flag actions, right-margin stacked comment deck UI, and inline comment editor.
+//! Per-block flag actions, right-margin stacked comment chain decks, and inline multi-line
+//! chain editor (`iced::widget::text_editor`).
 //!
-//! Each block's flag-tagged comments live in the right margin gutter next to the block:
+//! Each block's flag-tagged comment chains live in the right margin gutter next to the block:
 //! - Resting state (pointer away from both the block and its margin card): muted ink,
-//!   transparent background, no drop shadow, and a 1 px hairline outline. Multiple comments
-//!   tuck into a quiet stacked deck with bottom edge peeks and a `+N` badge.
+//!   transparent background, no drop shadow, and a 1 px hairline outline. Multiple notes or
+//!   chains tuck into a quiet stacked deck with bottom edge peeks and a `+N` badge.
 //! - Active/hovered state (pointer over the block or margin card): lifts into Folio's paper
-//!   card with a drop shadow, zero 1 px outline, full-contrast typography, and fans stacked
-//!   comments into a readable vertical column.
+//!   card with a drop shadow, zero 1 px outline, and fans ONE compact two-line summary card
+//!   per distinct flag chain (showing a turn count pill when a chain has multiple notes).
+//! - Expanded chain state (on click or Block Menu / Command Palette action): displays every
+//!   turn in the chain chronologically inside a scrollable list with per-turn Edit and Delete
+//!   actions, an optional Author input, and a wrapping `text_editor` box that grows from ~56 px
+//!   to 220 px (`Enter` inserts a newline; `Ctrl+Enter` or `Cmd+Enter` saves; `Escape` cancels).
 //! - Narrow right margin gutter (`< 160 px`): renders a compact right-edge pill that expands
-//!   into the elevated floating card on hover or click without reflowing the manuscript.
+//!   into the elevated floating chain summary cards on hover or the full chain on click.
 
 use super::widgets::truncate;
 use super::{FolioApp, Message};
@@ -17,29 +22,41 @@ use crate::kit;
 use crate::render_list::{DOCUMENT_TOP_PADDING_PX, VisibleBlockRect};
 use crate::theme::ThemePalette;
 use crate::workspace::PaneId;
-use folio_core::{BlockComment, BlockFlags, DocumentBuffer, EditOrigin};
+use folio_core::{BlockComment, BlockFlags, DocumentBuffer, EditOrigin, group_comment_chains};
 use folio_typo::{TypographyConfig, clamped_frame_typography};
 use iced::border::Radius;
-use iced::widget::{Id, button, column, container, mouse_area, opaque, row, space, text};
+use iced::keyboard;
+use iced::widget::{
+    Id, button, column, container, mouse_area, opaque, row, scrollable, space, text, text_editor,
+};
 use iced::{Alignment, Background, Border, Color, Element, Font, Length, Shadow, Size, Task, Vector};
 
 /// Minimum right-margin gutter width (logical pixels) before collapsing to a compact pill.
 pub const MARGIN_GUTTER_MIN_WIDE_PX: f32 = 160.0;
 
-/// Widget ID for the active inline margin comment editor card.
+/// Widget ID for the active inline margin comment chain editor card.
 pub const MARGIN_COMMENT_EDITOR_ID: &str = "margin-comment-editor-card";
 
-/// Widget ID for the auto-focused text input inside the inline margin comment editor.
+/// Widget ID for the auto-focused growing multi-line text box inside the comment chain card.
 pub const MARGIN_COMMENT_INPUT_ID: &str = "margin-comment-editor-input";
+
+/// Widget ID for the optional author label input inside the comment chain card.
+pub const MARGIN_COMMENT_AUTHOR_ID: &str = "margin-comment-editor-author";
 
 /// Widget ID for the Block Menu's "Flag Todo" / "Clear Todo" toggle button.
 pub const BLOCK_MENU_TOGGLE_TODO_ID: &str = "block-menu-toggle-todo";
 
-/// Widget ID for the Block Menu's "Add Todo note" / "Edit Todo note" action button.
+/// Widget ID for the Block Menu's "Add Todo note" / "Todo notes" action button.
 pub const BLOCK_MENU_EDIT_TODO_NOTE_ID: &str = "block-menu-edit-todo-note";
 
-/// User actions for per-block flags and right-margin flag-tagged comments.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Widget ID for the Block Menu's "Flag Critique" / "Clear Critique" toggle button.
+pub const BLOCK_MENU_TOGGLE_CRITIQUE_ID: &str = "block-menu-toggle-critique";
+
+/// Widget ID for the Block Menu's "Add Critique note" / "Critique notes" action button.
+pub const BLOCK_MENU_EDIT_CRITIQUE_NOTE_ID: &str = "block-menu-edit-critique-note";
+
+/// User actions for per-block flags, right-margin comment chains, and the inline chain editor.
+#[derive(Debug, Clone, PartialEq)]
 pub enum BlockFlagAction {
     ToggleFlag {
         pane_id: PaneId,
@@ -52,21 +69,27 @@ pub enum BlockFlagAction {
         comment_idx: Option<usize>,
         default_flags: BlockFlags,
     },
+    EditChainTurn(usize),
+    DeleteChainTurn(usize),
+    CancelTurnEdit,
+    CommentEditorAction(text_editor::Action),
     CommentDraftChanged(String),
+    CommentAuthorChanged(String),
     SaveComment,
     DeleteComment,
     CloseCommentEditor,
     HoverDeck(Option<(PaneId, usize)>),
 }
 
-/// Ephemeral UI state while editing one right-margin flag comment inline.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Ephemeral UI state while inspecting, replying to, or editing one right-margin comment chain.
+#[derive(Debug)]
 pub struct CommentEditorState {
     pub pane_id: PaneId,
     pub block_idx: usize,
-    pub comment_idx: Option<usize>,
+    pub editing_idx: Option<usize>,
     pub flags: BlockFlags,
-    pub draft: String,
+    pub author: String,
+    pub content: text_editor::Content,
 }
 
 /// One visible block carrying at least one flag-tagged comment to render in the right margin.
@@ -113,6 +136,34 @@ pub fn compute_margin_comment_placement(
             popover_x: (vp_w - card_w - 8.0).max(8.0),
         }
     }
+}
+
+/// Key binding mapper for the multi-line margin comment `text_editor`:
+/// plain `Enter` inserts a newline; `Ctrl+Enter` or `Cmd+Enter` submits and saves.
+pub fn margin_comment_key_binding(
+    key_press: text_editor::KeyPress,
+) -> Option<text_editor::Binding<Message>> {
+    if !matches!(key_press.status, text_editor::Status::Focused { .. }) {
+        return None;
+    }
+    let is_enter = matches!(
+        key_press.key,
+        keyboard::Key::Named(keyboard::key::Named::Enter)
+    ) || matches!(
+        key_press.physical_key,
+        keyboard::key::Physical::Code(
+            keyboard::key::Code::Enter | keyboard::key::Code::NumpadEnter
+        )
+    );
+    if is_enter
+        && (key_press.modifiers.control() || key_press.modifiers.logo())
+        && !key_press.modifiers.alt()
+    {
+        return Some(text_editor::Binding::Custom(Message::BlockFlag(
+            BlockFlagAction::SaveComment,
+        )));
+    }
+    text_editor::Binding::from_key_press(key_press)
 }
 
 /// Viewport slice parameters passed to [`collect_visible_comment_anchors`].
@@ -231,7 +282,7 @@ fn flag_dot<'a>(color: Color) -> Element<'a, Message> {
 
 fn comment_eyebrow<'a>(
     flags: BlockFlags,
-    extra_count: usize,
+    badge_label: Option<String>,
     elevated: bool,
     p: ThemePalette,
 ) -> Element<'a, Message> {
@@ -260,19 +311,23 @@ fn comment_eyebrow<'a>(
     .spacing(5)
     .align_y(Alignment::Center);
 
-    if extra_count > 0 {
+    if let Some(badge_text) = badge_label {
         let badge = container(
-            text(format!("+{extra_count}"))
+            text(badge_text)
                 .size(9.0)
                 .wrapping(text::Wrapping::None)
                 .color(kit::rgba(p.muted_ink)),
         )
-        .padding([0, 5])
+        .padding([1, 5])
         .style(move |_| container::Style {
-            background: None,
+            background: if elevated {
+                Some(Background::Color(kit::rgba(p.chrome_bg)))
+            } else {
+                None
+            },
             border: Border {
                 color: kit::rgba(p.border),
-                width: 1.0,
+                width: if elevated { 0.0 } else { 1.0 },
                 radius: 8.0.into(),
             },
             ..container::Style::default()
@@ -282,54 +337,54 @@ fn comment_eyebrow<'a>(
     r.width(Length::Fill).into()
 }
 
-#[derive(Clone, Copy)]
-struct MarginCardCtx {
-    pane_id: PaneId,
-    block_idx: usize,
-    comment_idx: usize,
-    extra_count: usize,
-    elevated: bool,
+fn format_turn_preview(comment: &BlockComment, max_chars: usize) -> String {
+    let flat = comment.text.to_string().replace('\n', " ");
+    let collapsed = flat.split_whitespace().collect::<Vec<_>>().join(" ");
+    let combined = match comment.author.as_deref() {
+        Some(author) => format!("{author}: {collapsed}"),
+        None => collapsed,
+    };
+    truncate(&combined, max_chars)
 }
 
-fn render_single_margin_card<'a>(
-    ctx: MarginCardCtx,
-    comment: &BlockComment,
-    p: ThemePalette,
-) -> Element<'a, Message> {
-    let raw = comment.text.to_string();
-    let display = if ctx.elevated {
-        truncate(&raw, 280)
-    } else {
-        truncate(&raw.replace('\n', " "), 110)
-    };
-    let body_col = if ctx.elevated { p.ink } else { p.muted_ink };
+struct SummaryCardSpec<'a> {
+    card_id: String,
+    flags: BlockFlags,
+    badge_label: Option<String>,
+    preview: String,
+    elevated: bool,
+    on_press: Message,
+    palette: ThemePalette,
+    _marker: std::marker::PhantomData<&'a ()>,
+}
+
+fn render_summary_card<'a>(spec: SummaryCardSpec<'a>) -> Element<'a, Message> {
+    let p = spec.palette;
+    let body_col = if spec.elevated { p.ink } else { p.muted_ink };
     let body = column![
-        comment_eyebrow(comment.flags, ctx.extra_count, ctx.elevated, p),
-        text(display).size(11.5).color(kit::rgba(body_col)),
+        comment_eyebrow(spec.flags, spec.badge_label, spec.elevated, p),
+        text(spec.preview)
+            .size(11.5)
+            .wrapping(text::Wrapping::Word)
+            .color(kit::rgba(body_col)),
     ]
     .spacing(3)
     .width(Length::Fill);
 
-    let card_id = format!("margin-comment-card-{}-{}", ctx.block_idx, ctx.comment_idx);
     let clickable = button(body)
         .width(Length::Fill)
-        .padding(if ctx.elevated { [8, 10] } else { [7, 9] })
+        .padding(if spec.elevated { [8, 10] } else { [7, 9] })
         .style(move |_, _| button::Style {
             background: None,
             text_color: kit::rgba(body_col),
             border: Border::default(),
             ..button::Style::default()
         })
-        .on_press(Message::BlockFlag(BlockFlagAction::OpenCommentEditor {
-            pane_id: ctx.pane_id,
-            block_idx: ctx.block_idx,
-            comment_idx: Some(ctx.comment_idx),
-            default_flags: comment.flags,
-        }));
+        .on_press(spec.on_press);
 
-    let elevated = ctx.elevated;
+    let elevated = spec.elevated;
     container(clickable)
-        .id(Id::from(card_id))
+        .id(Id::from(spec.card_id))
         .width(Length::Fill)
         .style(move |_| {
             if elevated {
@@ -341,7 +396,12 @@ fn render_single_margin_card<'a>(
         .into()
 }
 
-fn tucked_deck_edge<'a>(inset_x: u16, height_px: f32, radius_px: f32, p: ThemePalette) -> Element<'a, Message> {
+fn tucked_deck_edge<'a>(
+    inset_x: u16,
+    height_px: f32,
+    radius_px: f32,
+    p: ThemePalette,
+) -> Element<'a, Message> {
     let border_col = kit::rgba(p.border);
     let bottom_radii = Radius {
         top_left: 0.0,
@@ -374,18 +434,23 @@ fn render_resting_deck<'a>(
     width: f32,
     p: ThemePalette,
 ) -> Element<'a, Message> {
+    let first = &anchor.comments[0];
     let extra = anchor.comments.len().saturating_sub(1);
-    let front = render_single_margin_card(
-        MarginCardCtx {
+    let front = render_summary_card(SummaryCardSpec {
+        card_id: format!("margin-comment-card-{}-0", anchor.block_idx),
+        flags: first.flags,
+        badge_label: (extra > 0).then(|| format!("+{extra}")),
+        preview: format_turn_preview(first, 96),
+        elevated: false,
+        on_press: Message::BlockFlag(BlockFlagAction::OpenCommentEditor {
             pane_id,
             block_idx: anchor.block_idx,
-            comment_idx: 0,
-            extra_count: extra,
-            elevated: false,
-        },
-        &anchor.comments[0],
-        p,
-    );
+            comment_idx: None,
+            default_flags: first.flags,
+        }),
+        palette: p,
+        _marker: std::marker::PhantomData,
+    });
     let mut stack_col = column![front].spacing(0).width(Length::Fixed(width));
     if extra >= 1 {
         stack_col = stack_col.push(tucked_deck_edge(7, 5.0, 6.0, p));
@@ -402,19 +467,27 @@ fn render_fanned_cards<'a>(
     width: f32,
     p: ThemePalette,
 ) -> Element<'a, Message> {
+    let chains = group_comment_chains(&anchor.comments);
     let mut col = column![].spacing(6).width(Length::Fixed(width));
-    for (idx, comment) in anchor.comments.iter().enumerate() {
-        col = col.push(render_single_margin_card(
-            MarginCardCtx {
+    for (chain_idx, chain) in chains.iter().enumerate() {
+        let count = chain.entries.len();
+        let latest = chain.entries[count - 1].1;
+        let badge_label = (count > 1).then(|| format!("{count} notes"));
+        col = col.push(render_summary_card(SummaryCardSpec {
+            card_id: format!("margin-comment-card-{}-{chain_idx}", anchor.block_idx),
+            flags: chain.flags,
+            badge_label,
+            preview: format_turn_preview(latest, 92),
+            elevated: true,
+            on_press: Message::BlockFlag(BlockFlagAction::OpenCommentEditor {
                 pane_id,
                 block_idx: anchor.block_idx,
-                comment_idx: idx,
-                extra_count: 0,
-                elevated: true,
-            },
-            comment,
-            p,
-        ));
+                comment_idx: None,
+                default_flags: chain.flags,
+            }),
+            palette: p,
+            _marker: std::marker::PhantomData,
+        }));
     }
     col.into()
 }
@@ -453,10 +526,189 @@ fn render_narrow_pill<'a>(
         .on_press(Message::BlockFlag(BlockFlagAction::OpenCommentEditor {
             pane_id,
             block_idx: anchor.block_idx,
-            comment_idx: Some(0),
+            comment_idx: None,
             default_flags: first.flags,
         }));
     container(btn).id(Id::from(pill_id)).into()
+}
+
+fn subtle_link_btn<'a>(
+    id_str: String,
+    label: &'static str,
+    on_press: Message,
+    p: ThemePalette,
+) -> Element<'a, Message> {
+    let btn = button(
+        text(label)
+            .size(10.0)
+            .wrapping(text::Wrapping::None)
+            .color(kit::rgba(p.muted_ink)),
+    )
+    .padding([1, 4])
+    .style(move |_, status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: hovered.then(|| Background::Color(kit::rgba(p.chrome_bg))),
+            text_color: kit::rgba(if hovered { p.ink } else { p.muted_ink }),
+            border: Border {
+                radius: 4.0.into(),
+                ..Border::default()
+            },
+            ..button::Style::default()
+        }
+    })
+    .on_press(on_press);
+    container(btn).id(Id::from(id_str)).into()
+}
+
+fn render_chain_turn_row<'a>(
+    cidx: usize,
+    comment: &BlockComment,
+    is_editing: bool,
+    p: ThemePalette,
+) -> Element<'a, Message> {
+    let mut header = row![].spacing(6).align_y(Alignment::Center);
+    if let Some(ref author) = comment.author {
+        header = header.push(
+            text(author.clone())
+                .size(10.5)
+                .font(Font {
+                    weight: iced::font::Weight::Semibold,
+                    ..Font::DEFAULT
+                })
+                .color(kit::rgba(p.muted_ink)),
+        );
+    }
+    header = header.push(space::horizontal());
+    if is_editing {
+        header = header.push(
+            text("Editing")
+                .size(10.0)
+                .font(Font {
+                    weight: iced::font::Weight::Semibold,
+                    ..Font::DEFAULT
+                })
+                .color(kit::rgba(p.accent)),
+        );
+    } else {
+        header = header
+            .push(subtle_link_btn(
+                format!("margin-chain-edit-{cidx}"),
+                "Edit",
+                Message::BlockFlag(BlockFlagAction::EditChainTurn(cidx)),
+                p,
+            ))
+            .push(subtle_link_btn(
+                format!("margin-chain-delete-{cidx}"),
+                "Delete",
+                Message::BlockFlag(BlockFlagAction::DeleteChainTurn(cidx)),
+                p,
+            ));
+    }
+
+    column![
+        header.width(Length::Fill),
+        text(comment.text.to_string())
+            .size(11.5)
+            .wrapping(text::Wrapping::Word)
+            .color(kit::rgba(p.ink)),
+    ]
+    .spacing(3)
+    .width(Length::Fill)
+    .into()
+}
+
+fn render_chain_composer<'a>(
+    ed: &'a CommentEditorState,
+    has_prior_turns: bool,
+    show_shortcut_hint: bool,
+    p: ThemePalette,
+) -> Element<'a, Message> {
+    let author_input = kit::text_field(
+        "Author (optional)",
+        &ed.author,
+        |s| Message::BlockFlag(BlockFlagAction::CommentAuthorChanged(s)),
+        p,
+    )
+    .id(Id::new(MARGIN_COMMENT_AUTHOR_ID))
+    .size(10.5)
+    .padding([4, 7]);
+
+    let placeholder = if ed.editing_idx.is_some() {
+        "Edit note…"
+    } else if has_prior_turns {
+        "Write a reply…"
+    } else {
+        "Write a margin note…"
+    };
+
+    let editor = text_editor(&ed.content)
+        .id(Id::new(MARGIN_COMMENT_INPUT_ID))
+        .placeholder(placeholder)
+        .wrapping(text::Wrapping::Word)
+        .height(Length::Shrink)
+        .min_height(56.0)
+        .max_height(220.0)
+        .size(12.0)
+        .padding([6, 8])
+        .key_binding(margin_comment_key_binding)
+        .style(move |_, status| kit::text_editor_style(status, p))
+        .on_action(|action| Message::BlockFlag(BlockFlagAction::CommentEditorAction(action)));
+
+    let hint_text = if cfg!(target_os = "macos") {
+        "⌘↵"
+    } else {
+        "Ctrl+↵"
+    };
+    let cancel_msg = if ed.editing_idx.is_some() && has_prior_turns {
+        Message::BlockFlag(BlockFlagAction::CancelTurnEdit)
+    } else {
+        Message::BlockFlag(BlockFlagAction::CloseCommentEditor)
+    };
+    let primary_label = if ed.editing_idx.is_some() || !has_prior_turns {
+        "Save"
+    } else {
+        "Reply"
+    };
+
+    let cancel_btn = button(
+        text("Cancel")
+            .size(11.0)
+            .wrapping(text::Wrapping::None)
+            .color(kit::rgba(p.ink)),
+    )
+    .padding([4, 7])
+    .style(move |_, status| kit::secondary_button_style(status, p))
+    .on_press(cancel_msg);
+
+    let save_btn = button(
+        text(primary_label)
+            .size(11.0)
+            .wrapping(text::Wrapping::None)
+            .color(kit::on_accent_color(p)),
+    )
+    .padding([4, 9])
+    .style(move |_, status| kit::primary_button_style(status, p))
+    .on_press(Message::BlockFlag(BlockFlagAction::SaveComment));
+
+    let mut actions = row![].spacing(5).align_y(Alignment::Center);
+    if show_shortcut_hint {
+        actions = actions.push(
+            text(hint_text)
+                .size(9.5)
+                .wrapping(text::Wrapping::None)
+                .color(kit::rgba(p.muted_ink)),
+        );
+    }
+    actions = actions
+        .push(space::horizontal())
+        .push(cancel_btn)
+        .push(save_btn);
+
+    column![author_input, editor, actions]
+        .spacing(6)
+        .width(Length::Fill)
+        .into()
 }
 
 impl FolioApp {
@@ -473,9 +725,31 @@ impl FolioApp {
                 comment_idx,
                 default_flags,
             } => self.open_margin_comment_editor(pane_id, block_idx, comment_idx, default_flags),
+            BlockFlagAction::EditChainTurn(cidx) => self.begin_editing_chain_turn(cidx),
+            BlockFlagAction::DeleteChainTurn(cidx) => self.delete_chain_turn(cidx),
+            BlockFlagAction::CancelTurnEdit => {
+                if let Some(ref mut ed) = self.comment_editor {
+                    ed.editing_idx = None;
+                    ed.author.clear();
+                    ed.content = text_editor::Content::new();
+                }
+                self.focus_popup_input(MARGIN_COMMENT_INPUT_ID)
+            }
+            BlockFlagAction::CommentEditorAction(ed_action) => {
+                if let Some(ref mut ed) = self.comment_editor {
+                    ed.content.perform(ed_action);
+                }
+                Task::none()
+            }
             BlockFlagAction::CommentDraftChanged(draft) => {
                 if let Some(ref mut ed) = self.comment_editor {
-                    ed.draft = draft;
+                    ed.content = text_editor::Content::with_text(&draft);
+                }
+                Task::none()
+            }
+            BlockFlagAction::CommentAuthorChanged(author) => {
+                if let Some(ref mut ed) = self.comment_editor {
+                    ed.author = author;
                 }
                 Task::none()
             }
@@ -533,6 +807,25 @@ impl FolioApp {
         self.focus_editor()
     }
 
+    fn read_block_comment(
+        &self,
+        pane_id: PaneId,
+        block_idx: usize,
+        comment_idx: usize,
+    ) -> Option<BlockComment> {
+        self.workspace
+            .active_tab_of(pane_id)
+            .and_then(|t| self.tab_models.get(&t.tab_id))
+            .and_then(|arc| arc.lock().ok())
+            .and_then(|tab| {
+                tab.doc.read(|doc| {
+                    (block_idx < doc.block_count())
+                        .then(|| doc.block(block_idx).annotations.comments().get(comment_idx).cloned())
+                        .flatten()
+                })
+            })
+    }
+
     fn open_margin_comment_editor(
         &mut self,
         pane_id: PaneId,
@@ -544,95 +837,160 @@ impl FolioApp {
         self.insert_picker = None;
         self.context_menu = None;
         self.workspace.focused_pane = pane_id;
-        let (resolved_idx, flags, draft) = self
-            .workspace
-            .active_tab_of(pane_id)
-            .and_then(|t| self.tab_models.get(&t.tab_id))
-            .and_then(|arc| arc.lock().ok())
-            .map(|tab| {
-                tab.doc.read(|doc| {
-                    if block_idx >= doc.block_count() {
-                        return (None, default_flags, String::new());
-                    }
-                    let comments = doc.block(block_idx).annotations.comments();
-                    if let Some(idx) = comment_idx
-                        && let Some(c) = comments.get(idx)
-                    {
-                        return (Some(idx), c.flags, c.text.to_string());
-                    }
-                    if let Some((idx, c)) = comments
-                        .iter()
-                        .enumerate()
-                        .find(|(_, c)| c.flags == default_flags)
-                    {
-                        return (Some(idx), c.flags, c.text.to_string());
-                    }
-                    (None, default_flags, String::new())
-                })
-            })
-            .unwrap_or((None, default_flags, String::new()));
+        let (editing_idx, flags, author, content) = if let Some(idx) = comment_idx
+            && let Some(c) = self.read_block_comment(pane_id, block_idx, idx)
+        {
+            (
+                Some(idx),
+                c.flags,
+                c.author.unwrap_or_default(),
+                text_editor::Content::with_text(&c.text.to_string()),
+            )
+        } else {
+            (None, default_flags, String::new(), text_editor::Content::new())
+        };
 
         self.comment_editor = Some(CommentEditorState {
             pane_id,
             block_idx,
-            comment_idx: resolved_idx,
+            editing_idx,
             flags,
-            draft,
+            author,
+            content,
         });
         self.focus_popup_input(MARGIN_COMMENT_INPUT_ID)
     }
 
-    fn apply_comment_editor_mutation(
+    fn begin_editing_chain_turn(&mut self, cidx: usize) -> Task<Message> {
+        let Some((pane_id, block_idx, flags)) = self
+            .comment_editor
+            .as_ref()
+            .map(|ed| (ed.pane_id, ed.block_idx, ed.flags))
+        else {
+            return Task::none();
+        };
+        let Some(c) = self.read_block_comment(pane_id, block_idx, cidx) else {
+            return Task::none();
+        };
+        if c.flags != flags {
+            return Task::none();
+        }
+        if let Some(ref mut ed) = self.comment_editor {
+            ed.editing_idx = Some(cidx);
+            ed.author = c.author.unwrap_or_default();
+            ed.content = text_editor::Content::with_text(&c.text.to_string());
+        }
+        self.focus_popup_input(MARGIN_COMMENT_INPUT_ID)
+    }
+
+    fn delete_chain_turn(&mut self, cidx: usize) -> Task<Message> {
+        let Some((pane_id, block_idx, flags)) = self
+            .comment_editor
+            .as_ref()
+            .map(|ed| (ed.pane_id, ed.block_idx, ed.flags))
+        else {
+            return Task::none();
+        };
+        let (changed, remaining_in_chain) =
+            self.mutate_comment_block(pane_id, |doc, cur| {
+                let removed = doc.remove_block_comment(block_idx, cidx, cur);
+                let left = if block_idx < doc.block_count() {
+                    doc.block(block_idx)
+                        .annotations
+                        .comments()
+                        .iter()
+                        .filter(|c| c.flags == flags)
+                        .count()
+                } else {
+                    0
+                };
+                (removed, left)
+            });
+        if !changed {
+            return Task::none();
+        }
+        if remaining_in_chain == 0 {
+            self.comment_editor = None;
+            return self.focus_editor();
+        }
+        if let Some(ref mut ed) = self.comment_editor {
+            match ed.editing_idx {
+                Some(e) if e == cidx => {
+                    ed.editing_idx = None;
+                    ed.author.clear();
+                    ed.content = text_editor::Content::new();
+                }
+                Some(e) if e > cidx => {
+                    ed.editing_idx = Some(e - 1);
+                }
+                _ => {}
+            }
+        }
+        self.focus_popup_input(MARGIN_COMMENT_INPUT_ID)
+    }
+
+    fn mutate_comment_block<R>(
         &mut self,
         pane_id: PaneId,
-        mutate: impl FnOnce(&mut folio_core::DocumentBuffer, folio_core::DocPos) -> bool,
-    ) -> Task<Message> {
+        mutate: impl FnOnce(&mut folio_core::DocumentBuffer, folio_core::DocPos) -> (bool, R),
+    ) -> (bool, R)
+    where
+        R: Default,
+    {
         let Some(tab_entry) = self.workspace.active_tab_of(pane_id).cloned() else {
-            return self.focus_editor();
+            return (false, R::default());
         };
         let Some(tab_arc) = self.tab_models.get(&tab_entry.tab_id).cloned() else {
-            return self.focus_editor();
+            return (false, R::default());
         };
-        let changed = if let Ok(mut tab) = tab_arc.lock() {
+        let (changed, extra) = if let Ok(mut tab) = tab_arc.lock() {
             let cur = tab.session.cursor;
             let doc_handle = tab.doc.clone();
-            let ch = doc_handle.edit(EditOrigin::User, |doc| mutate(doc, cur));
+            let res = doc_handle.edit(EditOrigin::User, |doc| mutate(doc, cur));
             tab.images_layout_epoch = tab.images_layout_epoch.wrapping_add(1);
-            ch
+            res
         } else {
-            false
+            return (false, R::default());
         };
         if changed {
             self.mark_document_dirty(tab_entry.doc_id);
             self.refresh_active_doc_map();
         }
-        self.focus_editor()
+        (changed, extra)
     }
 
     fn save_margin_comment_editor(&mut self) -> Task<Message> {
         let Some(ed) = self.comment_editor.take() else {
             return Task::none();
         };
-        self.apply_comment_editor_mutation(ed.pane_id, |doc, cur| {
-            if let Some(cidx) = ed.comment_idx {
-                doc.update_block_comment(ed.block_idx, cidx, ed.draft.as_str(), cur)
+        let body = ed.content.text().replace("\r\n", "\n");
+        let author_trimmed = ed.author.trim();
+        let author_opt = (!author_trimmed.is_empty()).then_some(author_trimmed);
+        let comment = BlockComment::with_author(ed.flags, author_opt, body);
+        let _ = self.mutate_comment_block(ed.pane_id, |doc, cur| {
+            let changed = if let Some(cidx) = ed.editing_idx {
+                doc.replace_block_comment(ed.block_idx, cidx, comment, cur)
             } else {
-                doc.upsert_block_comment(ed.block_idx, ed.flags, ed.draft.as_str(), cur)
-            }
-        })
+                doc.push_block_comment(ed.block_idx, comment, cur)
+            };
+            (changed, ())
+        });
+        self.focus_editor()
     }
 
     fn delete_margin_comment_editor(&mut self) -> Task<Message> {
         let Some(ed) = self.comment_editor.take() else {
             return Task::none();
         };
-        self.apply_comment_editor_mutation(ed.pane_id, |doc, cur| {
-            if let Some(cidx) = ed.comment_idx {
+        let _ = self.mutate_comment_block(ed.pane_id, |doc, cur| {
+            let changed = if let Some(cidx) = ed.editing_idx {
                 doc.remove_block_comment(ed.block_idx, cidx, cur)
             } else {
                 doc.clear_block_flag(ed.block_idx, ed.flags, cur)
-            }
-        })
+            };
+            (changed, ())
+        });
+        self.focus_editor()
     }
 
     /// Renders all visible right-margin comment cards / stacked decks for `pane_id`.
@@ -660,7 +1018,7 @@ impl FolioApp {
                 .as_ref()
                 .is_some_and(|e| e.pane_id == pane_id && e.block_idx == anchor.block_idx);
             if editing_this {
-                next_min_y = anchor.block_y.max(next_min_y) + 124.0;
+                next_min_y = anchor.block_y.max(next_min_y) + 180.0;
                 continue;
             }
             let hovered_this = hovered_block_idx == Some(anchor.block_idx)
@@ -673,7 +1031,8 @@ impl FolioApp {
                 next_min_y,
             );
             let b_idx = anchor.block_idx;
-            let count = anchor.comments.len();
+            let chain_count = group_comment_chains(&anchor.comments).len().max(1);
+            let total_count = anchor.comments.len();
             let pinned: Element<'a, Message> = match placement {
                 MarginCommentPlacement::WideCard { x, y, width } => {
                     let body = if hovered_this {
@@ -690,9 +1049,9 @@ impl FolioApp {
                     );
                     next_min_y = y
                         + if hovered_this {
-                            (count as f32) * 76.0 + 12.0
+                            (chain_count as f32) * 76.0 + 12.0
                         } else {
-                            76.0 + (count.saturating_sub(1).min(2) as f32) * 5.0
+                            76.0 + (total_count.saturating_sub(1).min(2) as f32) * 5.0
                         };
                     UnclampedPin::clamped(interactive, x, y, 8.0).into()
                 }
@@ -711,7 +1070,7 @@ impl FolioApp {
                     );
                     next_min_y = y
                         + if hovered_this {
-                            (count as f32) * 76.0 + 12.0
+                            (chain_count as f32) * 76.0 + 12.0
                         } else {
                             32.0
                         };
@@ -724,98 +1083,82 @@ impl FolioApp {
         stack.width(Length::Fill).height(Length::Fill).into()
     }
 
-    /// Renders the elevated inline editor card for `self.comment_editor` beside its block.
+    /// Renders the elevated expanded chain card and growing multi-line composer beside its block.
     pub(super) fn view_margin_comment_editor<'a>(
         &'a self,
         ed: &'a CommentEditorState,
+        chain_entries: &[(usize, BlockComment)],
         anchor_xy: (f32, f32),
-        vp_w: f32,
+        vp_size: Size,
     ) -> Element<'a, Message> {
         let p = self.theme.palette();
-        let accent = kit::rgba(p.primary_flag_accent(ed.flags));
-        let heading = format!("{} note", ed.flags.display_labels());
+        let (vp_w, vp_h) = (vp_size.width, vp_size.height);
+        let badge = (!chain_entries.is_empty()).then(|| {
+            if chain_entries.len() == 1 {
+                "1 note".to_owned()
+            } else {
+                format!("{} notes", chain_entries.len())
+            }
+        });
 
-        let input = kit::text_field(
-            "Write a margin note…",
-            &ed.draft,
-            |s| Message::BlockFlag(BlockFlagAction::CommentDraftChanged(s)),
-            p,
-        )
-        .id(Id::new(MARGIN_COMMENT_INPUT_ID))
-        .size(12.0)
-        .padding([6, 8])
-        .on_submit(Message::BlockFlag(BlockFlagAction::SaveComment));
+        let mut card_col = column![comment_eyebrow(ed.flags, badge, true, p)]
+            .spacing(8)
+            .width(Length::Fill);
 
-        let compact_subtle = |label: &'static str, msg: Message| -> Element<'a, Message> {
-            button(
-                text(label)
-                    .size(11.0)
-                    .wrapping(text::Wrapping::None)
-                    .color(kit::rgba(p.ink)),
+        if !chain_entries.is_empty() {
+            let mut turns_col = column![].spacing(7).width(Length::Fill);
+            for (pos, (cidx, comment)) in chain_entries.iter().enumerate() {
+                if pos > 0 {
+                    turns_col = turns_col.push(kit::hairline_h(p.border));
+                }
+                turns_col = turns_col.push(render_chain_turn_row(
+                    *cidx,
+                    comment,
+                    ed.editing_idx == Some(*cidx),
+                    p,
+                ));
+            }
+            let turns_scroll = container(
+                scrollable(turns_col.padding(iced::Padding {
+                    right: 8.0,
+                    ..iced::Padding::ZERO
+                }))
+                .direction(scrollable::Direction::Vertical(
+                    scrollable::Scrollbar::new().width(4).scroller_width(4),
+                ))
+                .height(Length::Shrink),
             )
-            .padding([4, 6])
-            .style(move |_, status| kit::secondary_button_style(status, p))
-            .on_press(msg)
-            .into()
-        };
-        let compact_save: Element<'a, Message> = button(
-            text("Save")
-                .size(11.0)
-                .wrapping(text::Wrapping::None)
-                .color(kit::on_accent_color(p)),
-        )
-        .padding([4, 8])
-        .style(move |_, status| kit::primary_button_style(status, p))
-        .on_press(Message::BlockFlag(BlockFlagAction::SaveComment))
-        .into();
-
-        let mut actions = row![].spacing(4).align_y(Alignment::Center);
-        if ed.comment_idx.is_some() {
-            actions = actions.push(compact_subtle(
-                "Remove",
-                Message::BlockFlag(BlockFlagAction::DeleteComment),
-            ));
+            .max_height(220.0)
+            .width(Length::Fill);
+            card_col = card_col
+                .push(kit::hairline_h(p.border))
+                .push(turns_scroll)
+                .push(kit::hairline_h(p.border));
         }
-        actions = actions
-            .push(space::horizontal())
-            .push(compact_subtle(
-                "Cancel",
-                Message::BlockFlag(BlockFlagAction::CloseCommentEditor),
-            ))
-            .push(compact_save);
 
         let gutter_x = anchor_xy.0 + 18.0;
         let avail_w = vp_w - gutter_x - 14.0;
         let (px, card_w) = if avail_w >= MARGIN_GUTTER_MIN_WIDE_PX {
-            (gutter_x, avail_w.clamp(MARGIN_GUTTER_MIN_WIDE_PX, 268.0))
+            (gutter_x, avail_w.clamp(MARGIN_GUTTER_MIN_WIDE_PX, 288.0))
         } else {
-            let w = (vp_w - 24.0).clamp(200.0, 248.0);
+            let w = (vp_w - 16.0).clamp(160.0, 232.0);
             ((vp_w - w - 8.0).max(8.0), w)
         };
-        let card = container(
-            column![
-                row![
-                    flag_dot(accent),
-                    text(heading.to_ascii_uppercase())
-                        .size(10.0)
-                        .font(Font {
-                            weight: iced::font::Weight::Semibold,
-                            ..Font::DEFAULT
-                        })
-                        .color(accent),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center),
-                input,
-                actions,
-            ]
-            .spacing(8),
-        )
-        .id(Id::new(MARGIN_COMMENT_EDITOR_ID))
-        .width(Length::Fixed(card_w))
-        .padding(9)
-        .style(move |_| elevated_comment_card_style(p));
+        card_col = card_col.push(render_chain_composer(
+            ed,
+            !chain_entries.is_empty(),
+            card_w >= 190.0,
+            p,
+        ));
+        let est_h = (170.0 + (chain_entries.len().min(3) as f32) * 58.0).min(420.0);
+        let py = anchor_xy.1.clamp(8.0, (vp_h - est_h).max(8.0));
 
-        UnclampedPin::clamped(opaque(card), px, anchor_xy.1, 8.0).into()
+        let card = container(card_col)
+            .id(Id::new(MARGIN_COMMENT_EDITOR_ID))
+            .width(Length::Fixed(card_w))
+            .padding([10, 10])
+            .style(move |_| elevated_comment_card_style(p));
+
+        UnclampedPin::clamped(opaque(card), px, py, 8.0).into()
     }
 }

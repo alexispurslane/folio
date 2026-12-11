@@ -2,7 +2,8 @@
 //! right-click context menu, and Emacs kill-ring picker.
 
 use super::margin_comments::{
-    BLOCK_MENU_EDIT_TODO_NOTE_ID, BLOCK_MENU_TOGGLE_TODO_ID, BlockFlagAction,
+    BLOCK_MENU_EDIT_CRITIQUE_NOTE_ID, BLOCK_MENU_EDIT_TODO_NOTE_ID, BLOCK_MENU_TOGGLE_CRITIQUE_ID,
+    BLOCK_MENU_TOGGLE_TODO_ID, BlockFlagAction,
 };
 use super::widgets::truncate;
 use super::{
@@ -522,17 +523,30 @@ impl FolioApp {
             .style(move |_| kit::elevated_popover_surface(p))
             .into()
     }
+}
 
+pub(super) struct BlockMenuViewSummary {
+    pub selected_count: usize,
+    pub uniform_type: Option<BlockType>,
+    pub flags: BlockFlags,
+    pub comment_flags: BlockFlags,
+    pub menu_w: f32,
+}
+
+impl FolioApp {
     pub(super) fn view_block_menu<'a>(
         &'a self,
         menu: &'a BlockMenuState,
-        selected_count: usize,
-        uniform_type: Option<BlockType>,
-        block_flags: (BlockFlags, bool),
+        summary: BlockMenuViewSummary,
     ) -> Element<'a, Message> {
         let p = self.theme.palette();
-        let (flags, has_todo_comment) = block_flags;
-        let has_todo = flags.contains(BlockFlags::TODO);
+        let BlockMenuViewSummary {
+            selected_count,
+            uniform_type,
+            flags,
+            comment_flags,
+            menu_w,
+        } = summary;
         let mut col = column![].spacing(6);
         if selected_count > 1 {
             col = col.push(
@@ -559,35 +573,49 @@ impl FolioApp {
         .id(Id::new(BLOCK_MENU_SEARCH_ID))
         .on_submit(Message::BlockPickerSubmit);
 
-        let flag_todo_btn = kit::with_id(
-            BLOCK_MENU_TOGGLE_TODO_ID,
-            kit::secondary_button(
-                if has_todo { "Clear Todo" } else { "Flag Todo" },
-                Message::BlockFlag(BlockFlagAction::ToggleFlag {
-                    pane_id: menu.pane_id,
-                    block_idx: menu.block_idx,
-                    flag: BlockFlags::TODO,
-                }),
-                p,
-            ),
-        );
-        let edit_note_btn = kit::with_id(
-            BLOCK_MENU_EDIT_TODO_NOTE_ID,
-            kit::secondary_button(
-                if has_todo_comment {
-                    "Edit Todo note"
-                } else {
-                    "Add Todo note"
-                },
-                Message::BlockFlag(BlockFlagAction::OpenCommentEditor {
-                    pane_id: menu.pane_id,
-                    block_idx: menu.block_idx,
-                    comment_idx: None,
-                    default_flags: BlockFlags::TODO,
-                }),
-                p,
-            ),
-        );
+        let make_flag_row = |toggle_id: &'static str,
+                             note_id: &'static str,
+                             flag: BlockFlags,
+                             name: &'static str| {
+            let toggle_label = if flags.contains(flag) {
+                format!("Clear {name}")
+            } else {
+                format!("Flag {name}")
+            };
+            let note_label = if comment_flags.contains(flag) {
+                format!("{name} notes")
+            } else {
+                format!("Add {name} note")
+            };
+            row![
+                kit::with_id(
+                    toggle_id,
+                    kit::secondary_button(
+                        toggle_label,
+                        Message::BlockFlag(BlockFlagAction::ToggleFlag {
+                            pane_id: menu.pane_id,
+                            block_idx: menu.block_idx,
+                            flag,
+                        }),
+                        p,
+                    ),
+                ),
+                kit::with_id(
+                    note_id,
+                    kit::secondary_button(
+                        note_label,
+                        Message::BlockFlag(BlockFlagAction::OpenCommentEditor {
+                            pane_id: menu.pane_id,
+                            block_idx: menu.block_idx,
+                            comment_idx: None,
+                            default_flags: flag,
+                        }),
+                        p,
+                    ),
+                ),
+            ]
+            .spacing(6)
+        };
 
         col = col
             .push(
@@ -605,7 +633,18 @@ impl FolioApp {
                 ]
                 .spacing(6),
             )
-            .push(row![flag_todo_btn, edit_note_btn].spacing(6))
+            .push(make_flag_row(
+                BLOCK_MENU_TOGGLE_TODO_ID,
+                BLOCK_MENU_EDIT_TODO_NOTE_ID,
+                BlockFlags::TODO,
+                "Todo",
+            ))
+            .push(make_flag_row(
+                BLOCK_MENU_TOGGLE_CRITIQUE_ID,
+                BLOCK_MENU_EDIT_CRITIQUE_NOTE_ID,
+                BlockFlags::CRITIQUE,
+                "Critique",
+            ))
             .push(kit::hairline_h(p.border))
             .push(text("Turn into").size(11.0).color(kit::rgba(p.muted_ink)))
             .push(search);
@@ -645,7 +684,7 @@ impl FolioApp {
         }
 
         container(col)
-            .width(Length::Fixed(316.0))
+            .width(Length::Fixed(menu_w))
             .padding(10)
             .style(move |_| kit::elevated_popover_surface(p))
             .into()

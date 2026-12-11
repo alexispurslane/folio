@@ -215,17 +215,44 @@ impl ModelDoc {
         now_set
     }
 
-    pub fn upsert_block_comment(
+    pub fn push_block_comment(
         &mut self,
         block_idx: usize,
         flags: BlockFlags,
+        author: Option<&str>,
         text: &str,
     ) -> bool {
-        if block_idx >= self.blocks.len() || flags.is_empty() {
+        if block_idx >= self.blocks.len() || flags.is_empty() || !text.chars().any(|c| !c.is_whitespace()) {
             return false;
         }
         let before = self.blocks.clone();
-        self.blocks[block_idx].annotations.upsert_comment(flags, text);
+        self.blocks[block_idx]
+            .annotations
+            .push_comment(folio_core::BlockComment::with_author(flags, author, text));
+        if self.blocks[block_idx].annotations == before[block_idx].annotations {
+            return false;
+        }
+        self.record_mutation(before);
+        true
+    }
+
+    pub fn replace_block_comment(
+        &mut self,
+        block_idx: usize,
+        comment_idx: usize,
+        author: Option<&str>,
+        text: &str,
+    ) -> bool {
+        if block_idx >= self.blocks.len() {
+            return false;
+        }
+        let before = self.blocks.clone();
+        if !self.blocks[block_idx]
+            .annotations
+            .update_comment(comment_idx, author, text)
+        {
+            return false;
+        }
         if self.blocks[block_idx].annotations == before[block_idx].annotations {
             return false;
         }

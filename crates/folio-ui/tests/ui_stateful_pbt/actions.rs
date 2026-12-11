@@ -273,9 +273,16 @@ pub enum UiAction {
         block_slot: usize,
         flag_idx: usize,
     },
-    UpsertBlockComment {
+    AppendBlockComment {
         block_slot: usize,
         flag_idx: usize,
+        author_idx: usize,
+        text_idx: usize,
+    },
+    EditBlockCommentTurn {
+        block_slot: usize,
+        turn_slot: usize,
+        author_idx: usize,
         text_idx: usize,
     },
     RemoveBlockComment {
@@ -765,13 +772,22 @@ fn arb_core_edit_action() -> impl Strategy<Value = UiAction> {
             block_slot,
             flag_idx,
         }),
-        3 => (0usize..8, 0usize..3, 0usize..4).prop_map(|(block_slot, flag_idx, text_idx)| {
-            UiAction::UpsertBlockComment {
+        3 => (0usize..8, 0usize..3, 0usize..3, 0usize..4).prop_map(
+            |(block_slot, flag_idx, author_idx, text_idx)| UiAction::AppendBlockComment {
                 block_slot,
                 flag_idx,
+                author_idx,
                 text_idx,
-            }
-        }),
+            },
+        ),
+        2 => (0usize..8, 0usize..4, 0usize..3, 0usize..4).prop_map(
+            |(block_slot, turn_slot, author_idx, text_idx)| UiAction::EditBlockCommentTurn {
+                block_slot,
+                turn_slot,
+                author_idx,
+                text_idx,
+            },
+        ),
         2 => (0usize..8).prop_map(|block_slot| UiAction::RemoveBlockComment { block_slot }),
         2 => Just(UiAction::ContextUndo),
         2 => Just(UiAction::ContextRedo),

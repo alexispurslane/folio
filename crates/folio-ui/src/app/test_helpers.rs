@@ -66,14 +66,27 @@ impl FolioApp {
         flags: folio_core::BlockFlags,
         text: &str,
     ) {
+        self.add_block_comment_with_author_in_active_pane(block_idx, flags, None, text);
+    }
+
+    /// Adds a flag-tagged comment with an optional author label on `block_idx` of the active
+    /// document (for tests).
+    pub fn add_block_comment_with_author_in_active_pane(
+        &mut self,
+        block_idx: usize,
+        flags: folio_core::BlockFlags,
+        author: Option<&str>,
+        text: &str,
+    ) {
         if let Some(tab_arc) = self.active_tab_model()
             && let Ok(mut tab) = tab_arc.lock()
         {
             let cur = tab.session.cursor;
             let doc_handle = tab.doc.clone();
             let doc_id = tab.doc_id;
+            let comment = folio_core::BlockComment::with_author(flags, author, text);
             let changed = doc_handle.edit(EditOrigin::User, |doc| {
-                doc.add_block_comment(block_idx, flags, text, cur)
+                doc.push_block_comment(block_idx, comment, cur)
             });
             tab.images_layout_epoch = tab.images_layout_epoch.wrapping_add(1);
             drop(tab);

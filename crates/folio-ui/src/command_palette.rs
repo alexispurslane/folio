@@ -116,6 +116,8 @@ pub enum PaletteCommandId {
     TurnIntoCalloutCaution,
     ToggleTodoFlag,
     EditTodoNote,
+    ToggleCritiqueFlag,
+    EditCritiqueNote,
     TurnIntoBullet,
     TurnIntoNumbered,
     TurnIntoCode,
@@ -616,6 +618,26 @@ pub const PALETTE_COMMANDS: &[PaletteCommandSpec] = &[
         label: "Add / Edit Todo Margin Note",
         keywords: "todo comment note margin annotation flag",
         ui_path: Some("Block Menu > Add Todo note"),
+        cua_shortcut: None,
+        emacs_shortcut: None,
+        default_rank: 50,
+    },
+    PaletteCommandSpec {
+        id: PaletteCommandId::ToggleCritiqueFlag,
+        key: "block.toggle_critique_flag",
+        label: "Toggle Critique Flag on Block",
+        keywords: "critique flag mark review feedback comment editorial",
+        ui_path: Some("Block Menu > Flag Critique"),
+        cua_shortcut: None,
+        emacs_shortcut: None,
+        default_rank: 50,
+    },
+    PaletteCommandSpec {
+        id: PaletteCommandId::EditCritiqueNote,
+        key: "block.edit_critique_note",
+        label: "Add / View Critique Comment Chain",
+        keywords: "critique comment chain thread reply note margin review",
+        ui_path: Some("Block Menu > Add Critique note"),
         cua_shortcut: None,
         emacs_shortcut: None,
         default_rank: 50,
@@ -1340,6 +1362,21 @@ fn block_or_file_message(id: PaletteCommandId, ctx: &PaletteContext) -> Option<M
                 block_idx: b,
                 comment_idx: None,
                 default_flags: folio_core::BlockFlags::TODO,
+            })
+        }
+        PaletteCommandId::ToggleCritiqueFlag => {
+            Message::BlockFlag(crate::app::BlockFlagAction::ToggleFlag {
+                pane_id: p,
+                block_idx: b,
+                flag: folio_core::BlockFlags::CRITIQUE,
+            })
+        }
+        PaletteCommandId::EditCritiqueNote => {
+            Message::BlockFlag(crate::app::BlockFlagAction::OpenCommentEditor {
+                pane_id: p,
+                block_idx: b,
+                comment_idx: None,
+                default_flags: folio_core::BlockFlags::CRITIQUE,
             })
         }
         PaletteCommandId::TurnIntoBullet => Message::BlockMenuConvert(p, b, BlockType::BulletItem),

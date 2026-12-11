@@ -134,7 +134,8 @@ pub fn execute_step(
         | UiAction::DeleteBlock(_)
         | UiAction::MoveBlock { .. }
         | UiAction::ToggleBlockFlag { .. }
-        | UiAction::UpsertBlockComment { .. }
+        | UiAction::AppendBlockComment { .. }
+        | UiAction::EditBlockCommentTurn { .. }
         | UiAction::RemoveBlockComment { .. }
         | UiAction::ContextUndo
         | UiAction::ContextRedo => {
@@ -521,7 +522,8 @@ fn execute_editing_action(app: &mut FolioApp, model: &mut ReferenceUiModel, acti
         | UiAction::DeleteBlock(_)
         | UiAction::MoveBlock { .. }
         | UiAction::ToggleBlockFlag { .. }
-        | UiAction::UpsertBlockComment { .. }
+        | UiAction::AppendBlockComment { .. }
+        | UiAction::EditBlockCommentTurn { .. }
         | UiAction::RemoveBlockComment { .. } => {
             execute_block_structure_action(app, model, action, doc_id)
         }
@@ -654,6 +656,22 @@ fn execute_block_structure_action(
                 model.sync_search_after_context_change(model.search.focused_idx);
             }
         }
+        UiAction::ToggleBlockFlag { .. }
+        | UiAction::AppendBlockComment { .. }
+        | UiAction::EditBlockCommentTurn { .. }
+        | UiAction::RemoveBlockComment { .. } => {
+            execute_block_flag_action(app, model, action);
+        }
+        _ => {}
+    }
+}
+
+fn execute_block_flag_action(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    action: &UiAction,
+) {
+    match *action {
         UiAction::ToggleBlockFlag {
             block_slot,
             flag_idx,
@@ -673,9 +691,10 @@ fn execute_block_structure_action(
             }));
             let _ = model.active_doc_mut().toggle_block_flag(b_idx, flag);
         }
-        UiAction::UpsertBlockComment {
+        UiAction::AppendBlockComment {
             block_slot,
             flag_idx,
+            author_idx,
             text_idx,
         } => {
             let pane_id = app.workspace.focused_pane;
@@ -685,6 +704,11 @@ fn execute_block_structure_action(
                 0 => BlockFlags::TODO,
                 1 => BlockFlags::CRITIQUE,
                 _ => BlockFlags::TODO.with(BlockFlags::CRITIQUE),
+            };
+            let author: Option<&str> = match author_idx % 3 {
+                0 => None,
+                1 => Some("Editor"),
+                _ => Some("Alexis Purslane"),
             };
             let long_rope_note: String = "Tighten the argument across this section. ".repeat(60);
             let note: &str = match text_idx % 4 {
@@ -699,11 +723,62 @@ fn execute_block_structure_action(
                 comment_idx: None,
                 default_flags: flag,
             }));
+            if let Some(a) = author {
+                let _ = app.update(Message::BlockFlag(BlockFlagAction::CommentAuthorChanged(
+                    a.to_owned(),
+                )));
+            }
             let _ = app.update(Message::BlockFlag(BlockFlagAction::CommentDraftChanged(
                 note.to_owned(),
             )));
             let _ = app.update(Message::BlockFlag(BlockFlagAction::SaveComment));
-            let _ = model.active_doc_mut().upsert_block_comment(b_idx, flag, note);
+            let _ = model
+                .active_doc_mut()
+                .push_block_comment(b_idx, flag, author, note);
+        }
+        UiAction::EditBlockCommentTurn {
+            block_slot,
+            turn_slot,
+            author_idx,
+            text_idx,
+        } => {
+            let pane_id = app.workspace.focused_pane;
+            let b_count = model.active_doc().blocks.len().max(1);
+            let b_idx = block_slot % b_count;
+            let c_len = model.active_doc().blocks[b_idx].annotations.comments().len();
+            if c_len == 0 {
+                return;
+            }
+            let c_idx = turn_slot % c_len;
+            let flags = model.active_doc().blocks[b_idx].annotations.comments()[c_idx].flags;
+            let author: Option<&str> = match author_idx % 3 {
+                0 => None,
+                1 => Some("Reviewer"),
+                _ => Some("Dr: K"),
+            };
+            let note: &str = match text_idx % 4 {
+                0 => "Revised turn one.",
+                1 => "Updated line one\nUpdated line two.",
+                2 => "Confirmed fix.",
+                _ => "   ",
+            };
+            let _ = app.update(Message::BlockFlag(BlockFlagAction::OpenCommentEditor {
+                pane_id,
+                block_idx: b_idx,
+                comment_idx: None,
+                default_flags: flags,
+            }));
+            let _ = app.update(Message::BlockFlag(BlockFlagAction::EditChainTurn(c_idx)));
+            let _ = app.update(Message::BlockFlag(BlockFlagAction::CommentAuthorChanged(
+                author.unwrap_or("").to_owned(),
+            )));
+            let _ = app.update(Message::BlockFlag(BlockFlagAction::CommentDraftChanged(
+                note.to_owned(),
+            )));
+            let _ = app.update(Message::BlockFlag(BlockFlagAction::SaveComment));
+            let _ = model
+                .active_doc_mut()
+                .replace_block_comment(b_idx, c_idx, author, note);
         }
         UiAction::RemoveBlockComment { block_slot } => {
             let pane_id = app.workspace.focused_pane;
@@ -712,13 +787,15 @@ fn execute_block_structure_action(
             if model.active_doc().blocks[b_idx].annotations.comments().is_empty() {
                 return;
             }
+            let flags = model.active_doc().blocks[b_idx].annotations.comments()[0].flags;
             let _ = app.update(Message::BlockFlag(BlockFlagAction::OpenCommentEditor {
                 pane_id,
                 block_idx: b_idx,
-                comment_idx: Some(0),
-                default_flags: BlockFlags::TODO,
+                comment_idx: None,
+                default_flags: flags,
             }));
-            let _ = app.update(Message::BlockFlag(BlockFlagAction::DeleteComment));
+            let _ = app.update(Message::BlockFlag(BlockFlagAction::DeleteChainTurn(0)));
+            let _ = app.update(Message::BlockFlag(BlockFlagAction::CloseCommentEditor));
             let _ = model.active_doc_mut().remove_block_comment(b_idx, 0);
         }
         _ => {}

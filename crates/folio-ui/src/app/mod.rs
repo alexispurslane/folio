@@ -28,11 +28,12 @@ pub use block_export::{
     BlockExportKind, TableExportFormat,
 };
 pub use margin_comments::{
-    BLOCK_MENU_EDIT_TODO_NOTE_ID, BLOCK_MENU_TOGGLE_TODO_ID, BlockFlagAction, CommentEditorState,
+    BLOCK_MENU_EDIT_CRITIQUE_NOTE_ID, BLOCK_MENU_EDIT_TODO_NOTE_ID, BLOCK_MENU_TOGGLE_CRITIQUE_ID,
+    BLOCK_MENU_TOGGLE_TODO_ID, BlockFlagAction, CommentEditorState, MARGIN_COMMENT_AUTHOR_ID,
     MARGIN_COMMENT_EDITOR_ID, MARGIN_COMMENT_INPUT_ID, MARGIN_GUTTER_MIN_WIDE_PX,
     MarginCommentPlacement, MarginViewportSlice, VisibleCommentAnchor,
     collect_visible_comment_anchors, compute_margin_comment_placement,
-    elevated_comment_card_style, resting_comment_card_style,
+    elevated_comment_card_style, margin_comment_key_binding, resting_comment_card_style,
 };
 pub use search_ops::{SearchPanelMode, SearchPanelState};
 pub use selection_toolbar::{

@@ -184,8 +184,9 @@ impl FolioApp {
     pub(super) fn view_selection_toolbar<'a>(
         &'a self,
         info: &ActiveSelectionInfo,
-        vp_h: f32,
+        vp_size: iced::Size,
     ) -> Element<'a, Message> {
+        let (vp_w, vp_h) = (vp_size.width, vp_size.height);
         let p = self.theme.palette();
         let has_link = info.formats.link_url.is_some();
         let link_open = self.selection_toolbar.link_editor_open;
@@ -208,8 +209,9 @@ impl FolioApp {
             ),
         );
 
-        let bar_h = 34.0_f32;
-        let (bar_row, card_w, bar_w_est) = if link_open {
+        let compact_buttons = !link_open && vp_w < 180.0;
+        let bar_h = if compact_buttons { 60.0_f32 } else { 34.0_f32 };
+        let (bar_body, card_w, bar_w_est): (Element<'a, Message>, Length, f32) = if link_open {
             let input = kit::text_field(
                 "https://example.com",
                 &self.selection_toolbar.link_url,
@@ -240,16 +242,16 @@ impl FolioApp {
             } else {
                 326.0_f32
             };
-            (link_row, Length::Fill, est)
+            (link_row.into(), Length::Fill, est)
         } else {
             (
-                view_format_buttons_row(&info.formats, link_btn, p),
+                view_format_buttons(&info.formats, link_btn, compact_buttons, p),
                 Length::Shrink,
-                156.0_f32,
+                if compact_buttons { 96.0_f32 } else { 156.0_f32 },
             )
         };
 
-        let mut card = container(bar_row)
+        let mut card = container(bar_body)
             .id(Id::new(SELECTION_TOOLBAR_ID))
             .width(card_w)
             .padding([4, 5])
@@ -273,11 +275,12 @@ impl FolioApp {
     }
 }
 
-fn view_format_buttons_row<'a>(
+fn view_format_buttons<'a>(
     formats: &ActiveInlineFormats,
     link_btn: Element<'a, Message>,
+    compact: bool,
     p: crate::theme::ThemePalette,
-) -> iced::widget::Row<'a, Message> {
+) -> Element<'a, Message> {
     let bold_btn = format_pill_button(
         text("B")
             .size(12.5)
@@ -345,6 +348,18 @@ fn view_format_buttons_row<'a>(
         )),
         p,
     );
+    if compact {
+        return column![
+            row![bold_btn, italic_btn, underline_btn]
+                .spacing(2)
+                .align_y(Alignment::Center),
+            row![strike_btn, link_btn]
+                .spacing(2)
+                .align_y(Alignment::Center),
+        ]
+        .spacing(2)
+        .into();
+    }
     let divider = container(
         container(iced::widget::space::vertical())
             .width(Length::Fixed(1.0))
@@ -355,6 +370,7 @@ fn view_format_buttons_row<'a>(
     row![bold_btn, italic_btn, underline_btn, strike_btn, divider, link_btn]
         .spacing(2)
         .align_y(Alignment::Center)
+        .into()
 }
 
 fn format_pill_button<'a>(

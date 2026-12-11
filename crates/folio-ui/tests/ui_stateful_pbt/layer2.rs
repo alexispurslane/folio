@@ -12,9 +12,11 @@ use folio_cite::{BibliographyPlacement, CitationStyle};
 use folio_core::{DocPos, KeymapMode};
 use folio_typo::AlignmentMode;
 use folio_ui::app::{
-    BLOCK_MENU_EDIT_TODO_NOTE_ID, BLOCK_MENU_TOGGLE_TODO_ID, BlockFlagAction, FileMenuSubmenu,
-    FolioApp, LeftDrawer, MARGIN_COMMENT_EDITOR_ID, MARGIN_COMMENT_INPUT_ID, Message, RightDrawer,
-    SELECTION_LINK_BUTTON_ID, SELECTION_LINK_INPUT_ID, SELECTION_TOOLBAR_ID, SettingsTab,
+    BLOCK_MENU_EDIT_CRITIQUE_NOTE_ID, BLOCK_MENU_EDIT_TODO_NOTE_ID,
+    BLOCK_MENU_TOGGLE_CRITIQUE_ID, BLOCK_MENU_TOGGLE_TODO_ID, BlockFlagAction, FileMenuSubmenu,
+    FolioApp, LeftDrawer, MARGIN_COMMENT_AUTHOR_ID, MARGIN_COMMENT_EDITOR_ID,
+    MARGIN_COMMENT_INPUT_ID, Message, RightDrawer, SELECTION_LINK_BUTTON_ID,
+    SELECTION_LINK_INPUT_ID, SELECTION_TOOLBAR_ID, SettingsTab,
 };
 use folio_ui::{DocumentSignal, PaneId, PaneRect, PaperTheme, VisibleBlockRect, VisibleLinkRect};
 use iced::{Event, Point, Rectangle, Settings as IcedSettings, Size, keyboard, mouse};
@@ -1123,8 +1125,10 @@ fn run_link_view_interaction(
             .expect("focused pane canvas bounds")
             .bounds()
     };
-    let link_local_rect = (32.0, 32.0, 120.0, 22.0);
-    let click_pt = Point::new(cb.x + 80.0, cb.y + 42.0);
+    let lx = (cb.width * 0.15).clamp(6.0, 32.0);
+    let lw = (cb.width - lx - 6.0).clamp(20.0, 120.0);
+    let link_local_rect = (lx, 32.0, lw, 22.0);
+    let click_pt = Point::new(cb.x + lx + lw * 0.5, cb.y + 42.0);
     let before_ext = opened_external.lock().expect("opener lock").len();
     match choice % 3 {
         0 => {
@@ -1346,68 +1350,7 @@ fn run_selection_link_shift_interaction(app: &mut FolioApp, step: usize) {
     );
 }
 
-fn run_flag_block_margin_comment_interaction(app: &mut FolioApp, step: usize, choice: usize) {
-    dismiss_overlays_via_ui(app);
-    let pid = app.workspace.focused_pane;
-    let canvas_id = format!("workspace-pane-canvas-{}", pid.0);
-    let cb = {
-        let mut sim = build_sim(app);
-        sim.find(iced_test::selector::id(canvas_id))
-            .expect("focused pane canvas bounds")
-            .bounds()
-    };
-    let prose_w = (cb.width - 280.0).clamp(180.0, 620.0);
-    app.set_visible_blocks_for_tests(
-        vec![VisibleBlockRect {
-            block_idx: 0,
-            block_type: folio_core::BlockType::Text,
-            x: 48.0,
-            y: 56.0,
-            width: prose_w,
-            height: 36.0,
-            grip_y: 60.0,
-            content_indent_x: 0.0,
-            content_top_pad_y: 0.0,
-        }],
-        cb.width,
-        cb.height,
-    );
-
-    let had_todo = app
-        .inspect_ui_state()
-        .active_doc_block_annotations
-        .first()
-        .is_some_and(|a| a.has_flag(folio_core::BlockFlags::TODO));
-
-    // Open Block Menu on block 0 and click Flag Todo / Clear Todo via real Simulator click.
-    let _ = app.update(Message::BlockGripperPress(pid, 0, 64.0, 80.0));
-    let _ = app.update(Message::BlockDragRelease);
-    click_id_through_view(app, BLOCK_MENU_TOGGLE_TODO_ID).expect("click Block Menu Flag Todo");
-    let now_todo = app
-        .inspect_ui_state()
-        .active_doc_block_annotations
-        .first()
-        .is_some_and(|a| a.has_flag(folio_core::BlockFlags::TODO));
-    assert_eq!(
-        now_todo, !had_todo,
-        "step {step}: Block Menu Flag Todo must toggle BlockFlags::TODO"
-    );
-    if !now_todo {
-        return;
-    }
-
-    // Re-open Block Menu and click Add/Edit Todo note -> opens inline margin comment editor.
-    let _ = app.update(Message::BlockGripperPress(pid, 0, 64.0, 80.0));
-    let _ = app.update(Message::BlockDragRelease);
-    click_id_through_view(app, BLOCK_MENU_EDIT_TODO_NOTE_ID)
-        .expect("click Block Menu Edit Todo note");
-    assert!(!app.is_editor_focused());
-    {
-        let mut sim = build_sim(app);
-        assert!(sim.find(iced_test::selector::id(MARGIN_COMMENT_EDITOR_ID)).is_ok());
-    }
-
-    // Tree::diff stability across hover / Shift while the inline comment input is open.
+fn verify_comment_editor_tree_stability(app: &mut FolioApp, pid: PaneId, step: usize) {
     let mut tree = {
         let v = app.view();
         iced::advanced::widget::Tree::new(&v)
@@ -1424,22 +1367,153 @@ fn run_flag_block_margin_comment_interaction(app: &mut FolioApp, step: usize, ch
     collect_tree_stateful_ptrs(&tree, &mut Vec::new(), &mut after_ptrs);
     assert!(
         before_ptrs.iter().all(|e| after_ptrs.contains(e)),
-        "step {step}: hover/Shift wiped stateful widget Tree slots while margin comment input was open"
+        "step {step}: hover/Shift wiped stateful widget Tree slots while margin comment box was open"
     );
     let _ = app.update(Message::ShiftHeldChanged(false));
     let _ = app.update(Message::BlockFlag(BlockFlagAction::HoverDeck(None)));
+}
 
-    let notes = ["Verify quote page", "Tighten closing claim", "Check figure units"];
-    let note = notes[choice % notes.len()];
-    replace_text_in_input_via_ui(app, MARGIN_COMMENT_INPUT_ID, note);
-    click_text_through_view(app, "Save").expect("click Save margin note");
+fn run_flag_block_margin_comment_interaction(app: &mut FolioApp, step: usize, choice: usize) {
+    dismiss_overlays_via_ui(app);
+    let pid = app.workspace.focused_pane;
+    let canvas_id = format!("workspace-pane-canvas-{}", pid.0);
+    let mut cb = {
+        let mut sim = build_sim(app);
+        sim.find(iced_test::selector::id(canvas_id.clone()))
+            .expect("focused pane canvas bounds")
+            .bounds()
+    };
+    if cb.width < 220.0 && app.inspect_ui_state().panels.right_panel_open {
+        click_id_through_view(app, "titlebar-toggle-right-panel").expect("collapse right panel");
+        cb = build_sim(app)
+            .find(iced_test::selector::id(canvas_id.clone()))
+            .expect("focused pane canvas bounds after right collapse")
+            .bounds();
+    }
+    if cb.width < 220.0 && app.inspect_ui_state().panels.outline_open {
+        click_id_through_view(app, "titlebar-toggle-outline").expect("collapse left panel");
+        cb = build_sim(app)
+            .find(iced_test::selector::id(canvas_id))
+            .expect("focused pane canvas bounds after left collapse")
+            .bounds();
+    }
+    let prose_w = (cb.width - 280.0).clamp(120.0, 620.0);
+    app.set_visible_blocks_for_tests(
+        vec![VisibleBlockRect {
+            block_idx: 0,
+            block_type: folio_core::BlockType::Text,
+            x: 48.0,
+            y: 56.0,
+            width: prose_w,
+            height: 36.0,
+            grip_y: 60.0,
+            content_indent_x: 0.0,
+            content_top_pad_y: 0.0,
+        }],
+        cb.width,
+        cb.height,
+    );
+
+    let (target_flag, toggle_id, note_id) = if choice.is_multiple_of(2) {
+        (
+            folio_core::BlockFlags::TODO,
+            BLOCK_MENU_TOGGLE_TODO_ID,
+            BLOCK_MENU_EDIT_TODO_NOTE_ID,
+        )
+    } else {
+        (
+            folio_core::BlockFlags::CRITIQUE,
+            BLOCK_MENU_TOGGLE_CRITIQUE_ID,
+            BLOCK_MENU_EDIT_CRITIQUE_NOTE_ID,
+        )
+    };
+    let had_flag = app
+        .inspect_ui_state()
+        .active_doc_block_annotations
+        .first()
+        .is_some_and(|a| a.has_flag(target_flag));
+
+    // Open Block Menu on block 0 and click Flag/Clear via real Simulator click.
+    let _ = app.update(Message::BlockGripperPress(pid, 0, 64.0, 80.0));
+    let _ = app.update(Message::BlockDragRelease);
+    click_id_through_view(app, toggle_id).expect("click Block Menu flag toggle");
+    let now_flag = app
+        .inspect_ui_state()
+        .active_doc_block_annotations
+        .first()
+        .is_some_and(|a| a.has_flag(target_flag));
+    assert_eq!(
+        now_flag, !had_flag,
+        "step {step}: Block Menu flag toggle must flip {target_flag}"
+    );
+    if !now_flag {
+        return;
+    }
+
+    // Re-open Block Menu and open the chain editor card.
+    let _ = app.update(Message::BlockGripperPress(pid, 0, 64.0, 80.0));
+    let _ = app.update(Message::BlockDragRelease);
+    click_id_through_view(app, note_id).expect("click Block Menu note chain action");
+    assert!(!app.is_editor_focused());
+    {
+        let mut sim = build_sim(app);
+        assert!(sim.find(iced_test::selector::id(MARGIN_COMMENT_EDITOR_ID)).is_ok());
+    }
+
+    // Tree::diff stability across hover / Shift while the inline comment editor is open.
+    verify_comment_editor_tree_stability(app, pid, step);
+
+    let authors = ["", "Editor", "Alexis"];
+    let author = authors[choice % authors.len()];
+    if !author.is_empty() {
+        replace_text_in_input_via_ui(app, MARGIN_COMMENT_AUTHOR_ID, author);
+    }
+    let notes = [
+        ("Verify quote page", "Check archival box 4"),
+        ("Tighten closing claim", "Move verb earlier"),
+        ("Check figure units", "Match appendix table"),
+    ];
+    let (line1, line2) = notes[choice % notes.len()];
+    let expected_note = format!("{line1}\n{line2}");
+    let type_msgs: Vec<Message> = {
+        let mut sim = build_sim(app);
+        sim.click(iced_test::selector::id(MARGIN_COMMENT_INPUT_ID))
+            .expect("focus multi-line text_editor");
+        sim.typewrite(line1);
+        let _ = sim.simulate([key_press_named(
+            keyboard::key::Named::Enter,
+            keyboard::Modifiers::empty(),
+        )]);
+        sim.typewrite(line2);
+        sim.into_messages().collect()
+    };
+    apply_messages(app, type_msgs);
+    // Plain Enter must insert a newline without closing the chain editor.
+    assert!(
+        build_sim(app)
+            .find(iced_test::selector::id(MARGIN_COMMENT_EDITOR_ID))
+            .is_ok(),
+        "step {step}: plain Enter must keep multi-line comment editor open"
+    );
+    let ctrl_enter_msgs: Vec<Message> = {
+        let mut sim = build_sim(app);
+        sim.click(iced_test::selector::id(MARGIN_COMMENT_INPUT_ID))
+            .expect("focus multi-line text_editor before Ctrl+Enter");
+        let _ = sim.simulate([key_press_named(
+            keyboard::key::Named::Enter,
+            keyboard::Modifiers::CTRL,
+        )]);
+        sim.into_messages().collect()
+    };
+    apply_messages(app, ctrl_enter_msgs);
     assert!(app.is_editor_focused());
     assert!(
         app.inspect_ui_state().active_doc_block_annotations[0]
             .comments()
             .iter()
-            .any(|c| c.text == note),
-        "step {step}: saving margin note must persist on block 0"
+            .any(|c| c.text == expected_note
+                && c.author.as_deref() == (!author.is_empty()).then_some(author)),
+        "step {step}: Ctrl+Enter save must persist multi-line note and optional author on block 0"
     );
     let mut sim = build_sim(app);
     let wide_gutter = cb.width - (48.0 + prose_w + 18.0) - 14.0 >= 160.0;

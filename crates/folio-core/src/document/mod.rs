@@ -25,8 +25,9 @@ mod video_md;
 pub use block::{Block, BlockData, BlockType, CalloutKind, DocPos, HeightState};
 pub use block_text::{BLOCK_TEXT_ROPE_THRESHOLD, BlockText};
 pub use flags::{
-    AnnotatedBlock, BlockAnnotations, BlockComment, BlockFlagKind, BlockFlags,
-    escape_folio_comment_body, unescape_folio_comment_body, write_block_annotations_markdown,
+    AnnotatedBlock, BlockAnnotations, BlockComment, BlockFlagKind, BlockFlags, CommentChainRef,
+    escape_folio_comment_body, group_comment_chains, normalize_comment_author,
+    unescape_folio_comment_body, write_block_annotations_markdown,
 };
 pub use inline_format::{ActiveInlineFormats, InlineFormatKind};
 pub use markdown_blocks::{
@@ -654,7 +655,20 @@ impl DocumentBuffer {
         text: impl Into<BlockText>,
         cursor_before: DocPos,
     ) -> bool {
-        let comment = BlockComment::new(flags, text);
+        self.push_block_comment(block_idx, BlockComment::new(flags, text), cursor_before)
+    }
+
+    /// Appends a full [`BlockComment`] turn (including optional author) on `block_idx` as
+    /// one undoable step. Ignores empty/whitespace-only text without mutating the document.
+    pub fn push_block_comment(
+        &mut self,
+        block_idx: usize,
+        comment: BlockComment,
+        cursor_before: DocPos,
+    ) -> bool {
+        if comment.flags.is_empty() || !comment.text.has_non_whitespace() {
+            return false;
+        }
         self.mutate_block_annotations(block_idx, cursor_before, |ann| {
             ann.push_comment(comment);
         })
@@ -671,6 +685,20 @@ impl DocumentBuffer {
         let body = text.into();
         self.mutate_block_annotations(block_idx, cursor_before, |ann| {
             let _ = ann.update_comment_text(comment_idx, body);
+        })
+    }
+
+    /// Updates both author and text of comment `comment_idx` on `block_idx` from `updated`
+    /// as one undoable step (removing the turn when `updated.text` has only whitespace).
+    pub fn replace_block_comment(
+        &mut self,
+        block_idx: usize,
+        comment_idx: usize,
+        updated: BlockComment,
+        cursor_before: DocPos,
+    ) -> bool {
+        self.mutate_block_annotations(block_idx, cursor_before, |ann| {
+            let _ = ann.update_comment(comment_idx, updated.author.as_deref(), updated.text);
         })
     }
 

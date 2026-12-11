@@ -4,8 +4,8 @@
 
 use folio_core::{
     AnnotatedBlock, BLOCK_TEXT_ROPE_THRESHOLD, BlockAnnotations, BlockComment, BlockData,
-    BlockFlagKind, BlockFlags, BlockText, BlockType, DocPos, DocumentBuffer,
-    escape_folio_comment_body, parse_markdown_to_annotated_blocks,
+    BlockFlagKind, BlockFlags, BlockText, BlockType, CommentChainRef, DocPos, DocumentBuffer,
+    escape_folio_comment_body, normalize_comment_author, parse_markdown_to_annotated_blocks,
     parse_markdown_to_annotated_blocks_sequential, unescape_folio_comment_body,
 };
 
@@ -416,5 +416,256 @@ fn document_buffer_preserves_annotations_across_conversion_delete_undo_and_merge
     assert!(doc.undo().is_some());
     assert_eq!(doc.block_count(), 2);
     assert_eq!(doc.block(0).annotations.comments()[0].text, "Check alpha");
+    doc.check_invariants();
+}
+
+#[test]
+fn comment_chains_group_chronologically_by_distinct_flag_bitset() {
+    let mut ann = BlockAnnotations::default();
+    ann.push_comment(BlockComment::with_author(
+        BlockFlags::CRITIQUE,
+        Some("Editor"),
+        "Opening metaphor mixes imagery.",
+    ));
+    ann.push_comment(BlockComment::new(BlockFlags::TODO, "Verify citation date."));
+    ann.push_comment(BlockComment::with_author(
+        BlockFlags::CRITIQUE,
+        Some("Alexis"),
+        "Swapped machinery for scaffolding.",
+    ));
+    ann.push_comment(BlockComment::new(
+        BlockFlags::TODO.with(BlockFlags::CRITIQUE),
+        "Shared concern across both flags.",
+    ));
+
+    let chains: Vec<CommentChainRef<'_>> = ann.chains();
+    assert_eq!(chains.len(), 3);
+
+    assert_eq!(chains[0].flags, BlockFlags::CRITIQUE);
+    assert_eq!(chains[0].entries.len(), 2);
+    assert_eq!(chains[0].entries[0].0, 0);
+    assert_eq!(chains[0].entries[0].1.author.as_deref(), Some("Editor"));
+    assert_eq!(chains[0].entries[0].1.text, "Opening metaphor mixes imagery.");
+    assert_eq!(chains[0].entries[1].0, 2);
+    assert_eq!(chains[0].entries[1].1.author.as_deref(), Some("Alexis"));
+    assert_eq!(chains[0].entries[1].1.text, "Swapped machinery for scaffolding.");
+
+    assert_eq!(chains[1].flags, BlockFlags::TODO);
+    assert_eq!(chains[1].entries.len(), 1);
+    assert_eq!(chains[1].entries[0].0, 1);
+
+    assert_eq!(chains[2].flags, BlockFlags::TODO.with(BlockFlags::CRITIQUE));
+    assert_eq!(chains[2].entries.len(), 1);
+    assert_eq!(chains[2].entries[0].0, 3);
+
+    // Clearing Critique drops pure Critique turns and folds the combined turn into Todo's chain.
+    ann.clear_flag(BlockFlags::CRITIQUE);
+    ann.check_invariants();
+    let remaining = ann.chains();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].flags, BlockFlags::TODO);
+    assert_eq!(remaining[0].entries.len(), 2);
+    assert_eq!(remaining[0].entries[0].1.text, "Verify citation date.");
+    assert_eq!(remaining[0].entries[1].1.text, "Shared concern across both flags.");
+}
+
+#[test]
+fn comment_author_normalizes_whitespace_and_omits_blank_in_json_and_markdown() {
+    assert_eq!(
+        normalize_comment_author("  @Editor  "),
+        Some("Editor".to_owned())
+    );
+    assert_eq!(
+        normalize_comment_author("  Dr.\n  Jane\tDoe "),
+        Some("Dr. Jane Doe".to_owned())
+    );
+    assert_eq!(normalize_comment_author("   @@@   "), None);
+    assert_eq!(normalize_comment_author(""), None);
+
+    let mut ann = BlockAnnotations::default();
+    ann.push_comment(BlockComment::with_author(
+        BlockFlags::TODO,
+        Some("  @  "),
+        "Solo note without author",
+    ));
+    ann.push_comment(BlockComment::with_author(
+        BlockFlags::CRITIQUE,
+        Some(" @Reviewer One\n"),
+        "Tighten verb choice",
+    ));
+    ann.check_invariants();
+
+    assert_eq!(ann.comments()[0].author, None);
+    assert_eq!(ann.comments()[1].author.as_deref(), Some("Reviewer One"));
+
+    let doc = DocumentBuffer::from_annotated_blocks(vec![AnnotatedBlock::annotated(
+        BlockData::text("Annotated paragraph."),
+        ann.clone(),
+    )]);
+    let json = doc.to_folio_json().expect("serialize folio json");
+    let val: serde_json::Value = serde_json::from_str(&json).expect("parse json");
+    assert!(
+        val["blocks"][0]["comments"][0].get("author").is_none(),
+        "blank author must be omitted from JSON"
+    );
+    assert_eq!(
+        val["blocks"][0]["comments"][1]["author"].as_str(),
+        Some("Reviewer One")
+    );
+
+    let reloaded = DocumentBuffer::from_folio_json(&json).expect("reload json");
+    reloaded.check_invariants();
+    assert_eq!(reloaded.block(0).annotations, ann);
+
+    // Legacy v0.3.0 JSON without an `author` property loads cleanly with `author: None`.
+    let legacy_v03 = r#"{
+        "format": "folio",
+        "version": 1,
+        "blocks": [
+            {
+                "id": 1,
+                "type": "text",
+                "text": "Existing paragraph.",
+                "flags": ["todo"],
+                "comments": [{ "flags": ["todo"], "text": "Legacy comment" }]
+            }
+        ]
+    }"#;
+    let legacy_doc = DocumentBuffer::from_folio_json(legacy_v03).expect("load v0.3.0 json");
+    assert_eq!(legacy_doc.block(0).annotations.comments()[0].author, None);
+    assert_eq!(
+        legacy_doc.block(0).annotations.comments()[0].text,
+        "Legacy comment"
+    );
+}
+
+#[test]
+fn markdown_round_trips_multi_turn_chains_optional_authors_and_multiline_notes() {
+    let mut ann = BlockAnnotations::default();
+    ann.push_comment(BlockComment::new(
+        BlockFlags::TODO,
+        "Verify archival citation.",
+    ));
+    ann.push_comment(BlockComment::with_author(
+        BlockFlags::CRITIQUE,
+        Some("Editor"),
+        "Opening metaphor mixes imagery.",
+    ));
+    ann.push_comment(BlockComment::with_author(
+        BlockFlags::CRITIQUE,
+        Some("Alexis Purslane"),
+        "Swapped machinery for scaffolding.\n\nDoes clause two land earlier now?",
+    ));
+    ann.push_comment(BlockComment::with_author(
+        BlockFlags::CRITIQUE,
+        Some("Dr: A --> B"),
+        "Keep a --> b escaped across lines.\nSecond line.",
+    ));
+
+    let doc = DocumentBuffer::from_annotated_blocks(vec![AnnotatedBlock::annotated(
+        BlockData::text("Typography shapes reading rhythm."),
+        ann.clone(),
+    )]);
+    let md = doc.to_markdown();
+    assert!(md.contains("<!-- folio:comment todo: Verify archival citation. -->"));
+    assert!(md.contains("<!-- folio:comment critique @Editor: Opening metaphor mixes imagery. -->"));
+    assert!(md.contains("<!-- folio:comment critique @Alexis Purslane\n"));
+    assert!(
+        !md.contains("<!-- folio:comment todo @"),
+        "anonymous comments must not emit an @ author marker"
+    );
+
+    let seq = parse_markdown_to_annotated_blocks_sequential(&md);
+    let par = parse_markdown_to_annotated_blocks(&md);
+    assert_eq!(seq.len(), 1);
+    assert_eq!(seq[0].annotations, ann);
+    assert_eq!(par, seq);
+}
+
+#[test]
+fn document_buffer_appends_updates_and_removes_chain_turns_with_author_and_undo() {
+    let mut doc = DocumentBuffer::from_blocks(vec![BlockData::text("Opening thesis.")]);
+
+    // Blank turn is ignored without creating a comment or bumping version.
+    let v0 = doc.version();
+    assert!(!doc.push_block_comment(
+        0,
+        BlockComment::with_author(BlockFlags::CRITIQUE, Some("Editor"), "   \n\t "),
+        DocPos::ZERO,
+    ));
+    assert_eq!(doc.version(), v0);
+    assert!(doc.block(0).annotations.is_empty());
+
+    // Append two turns into the same Critique chain.
+    assert!(doc.push_block_comment(
+        0,
+        BlockComment::with_author(BlockFlags::CRITIQUE, Some("Editor"), "First critique turn."),
+        DocPos::ZERO,
+    ));
+    assert!(doc.push_block_comment(
+        0,
+        BlockComment::with_author(
+            BlockFlags::CRITIQUE,
+            Some("Alexis"),
+            "Reply line one.\nReply line two.",
+        ),
+        DocPos::ZERO,
+    ));
+    assert_eq!(doc.block(0).annotations.comments().len(), 2);
+    assert_eq!(doc.block(0).annotations.chains().len(), 1);
+    assert_eq!(doc.block(0).annotations.chains()[0].entries.len(), 2);
+
+    // Update turn 0's text and author without disturbing turn 1.
+    assert!(doc.replace_block_comment(
+        0,
+        0,
+        BlockComment::with_author(
+            BlockFlags::CRITIQUE,
+            Some("Senior Editor"),
+            "Revised critique turn.",
+        ),
+        DocPos::ZERO,
+    ));
+    assert_eq!(
+        doc.block(0).annotations.comments()[0].author.as_deref(),
+        Some("Senior Editor")
+    );
+    assert_eq!(
+        doc.block(0).annotations.comments()[0].text,
+        "Revised critique turn."
+    );
+    assert_eq!(
+        doc.block(0).annotations.comments()[1].text,
+        "Reply line one.\nReply line two."
+    );
+
+    // Clearing turn 0 to whitespace removes turn 0 while keeping turn 1 and the Critique flag.
+    assert!(doc.replace_block_comment(
+        0,
+        0,
+        BlockComment::with_author(BlockFlags::CRITIQUE, None, "   "),
+        DocPos::ZERO,
+    ));
+    assert_eq!(doc.block(0).annotations.comments().len(), 1);
+    assert_eq!(
+        doc.block(0).annotations.comments()[0].author.as_deref(),
+        Some("Alexis")
+    );
+    assert!(doc.block(0).annotations.has_flag(BlockFlags::CRITIQUE));
+
+    // Undo restores turn 0 -> undo restores original turn 0 -> undo removes turn 1.
+    assert!(doc.undo().is_some());
+    assert_eq!(doc.block(0).annotations.comments().len(), 2);
+    assert_eq!(
+        doc.block(0).annotations.comments()[0].text,
+        "Revised critique turn."
+    );
+    assert!(doc.undo().is_some());
+    assert_eq!(
+        doc.block(0).annotations.comments()[0].text,
+        "First critique turn."
+    );
+    assert!(doc.undo().is_some());
+    assert_eq!(doc.block(0).annotations.comments().len(), 1);
     doc.check_invariants();
 }

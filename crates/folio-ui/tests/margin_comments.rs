@@ -5,10 +5,12 @@ use folio_core::{BlockData, BlockFlags, BlockType, DocPos, DocumentBuffer};
 use folio_spell::{PersonalDictionary, SpellDictionary};
 use folio_typo::{FontLibrary, TypographyConfig};
 use folio_ui::app::{
-    BLOCK_MENU_EDIT_TODO_NOTE_ID, BLOCK_MENU_TOGGLE_TODO_ID, BlockFlagAction, FolioBootConfig,
-    MARGIN_COMMENT_EDITOR_ID, MARGIN_COMMENT_INPUT_ID, MARGIN_GUTTER_MIN_WIDE_PX,
-    MarginCommentPlacement, MarginViewportSlice, Message, collect_visible_comment_anchors,
-    compute_margin_comment_placement, elevated_comment_card_style, resting_comment_card_style,
+    BLOCK_MENU_EDIT_CRITIQUE_NOTE_ID, BLOCK_MENU_EDIT_TODO_NOTE_ID,
+    BLOCK_MENU_TOGGLE_CRITIQUE_ID, BLOCK_MENU_TOGGLE_TODO_ID, BlockFlagAction, FolioBootConfig,
+    MARGIN_COMMENT_AUTHOR_ID, MARGIN_COMMENT_EDITOR_ID, MARGIN_COMMENT_INPUT_ID,
+    MARGIN_GUTTER_MIN_WIDE_PX, MarginCommentPlacement, MarginViewportSlice, Message,
+    collect_visible_comment_anchors, compute_margin_comment_placement,
+    elevated_comment_card_style, margin_comment_key_binding, resting_comment_card_style,
 };
 use folio_ui::{
     FolioApp, PaletteCommandId, PaletteMessage, PaperTheme, VisibleBlockRect,
@@ -232,6 +234,31 @@ fn collect_visible_comment_anchors_handles_visible_rects_and_sum_tree_fallback()
     );
 }
 
+fn click_widget_id(app: &mut FolioApp, id_str: &str) {
+    let msgs: Vec<Message> = {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        sim.click(iced_test::selector::id(id_str.to_owned()))
+            .unwrap_or_else(|e| panic!("click widget {id_str:?} failed: {e:?}"));
+        sim.into_messages().collect()
+    };
+    for m in msgs {
+        let _ = app.update(m);
+    }
+}
+
+fn assert_view_contains(app: &FolioApp, needle: &str) {
+    let mut sim = Simulator::with_size(
+        iced::Settings::default(),
+        Size::new(1280.0, 800.0),
+        app.view(),
+    );
+    assert!(sim.find(needle).is_ok(), "expected {needle:?} in rendered view");
+}
+
 #[test]
 fn block_menu_flags_table_edits_and_removes_margin_note_and_undoes_cleanly() {
     let (_dir, mut app) =
@@ -242,21 +269,9 @@ fn block_menu_flags_table_edits_and_removes_margin_note_and_undoes_cleanly() {
     // 1. Open Block Menu on the Table block and click "Flag Todo".
     let _ = app.update(Message::BlockGripperPress(pane, 1, 80.0, 180.0));
     let _ = app.update(Message::BlockDragRelease);
-    let flag_msgs: Vec<Message> = {
-        let mut sim = Simulator::with_size(
-            iced::Settings::default(),
-            Size::new(1280.0, 800.0),
-            app.view(),
-        );
-        assert!(sim.find("Flag Todo").is_ok());
-        assert!(sim.find("Add Todo note").is_ok());
-        sim.click(iced_test::selector::id(BLOCK_MENU_TOGGLE_TODO_ID))
-            .expect("click Flag Todo");
-        sim.into_messages().collect()
-    };
-    for m in flag_msgs {
-        let _ = app.update(m);
-    }
+    assert_view_contains(&app, "Flag Todo");
+    assert_view_contains(&app, "Add Todo note");
+    click_widget_id(&mut app, BLOCK_MENU_TOGGLE_TODO_ID);
     let snap = app.inspect_ui_state();
     assert_eq!(snap.active_doc_blocks[1].0, BlockType::Table);
     assert_eq!(snap.active_doc_block_annotations[1].flags(), BlockFlags::TODO);
@@ -278,30 +293,9 @@ fn block_menu_flags_table_edits_and_removes_margin_note_and_undoes_cleanly() {
     // 2. Re-open Block Menu -> label flips to "Clear Todo", click "Add Todo note" to open editor.
     let _ = app.update(Message::BlockGripperPress(pane, 1, 80.0, 180.0));
     let _ = app.update(Message::BlockDragRelease);
-    let open_editor_msgs: Vec<Message> = {
-        let mut sim = Simulator::with_size(
-            iced::Settings::default(),
-            Size::new(1280.0, 800.0),
-            app.view(),
-        );
-        assert!(sim.find("Clear Todo").is_ok());
-        sim.click(iced_test::selector::id(BLOCK_MENU_EDIT_TODO_NOTE_ID))
-            .expect("click Add Todo note");
-        sim.into_messages().collect()
-    };
-    for m in open_editor_msgs {
-        let _ = app.update(m);
-    }
+    assert_view_contains(&app, "Clear Todo");
+    click_widget_id(&mut app, BLOCK_MENU_EDIT_TODO_NOTE_ID);
     assert!(!app.is_editor_focused(), "margin comment editor must claim focus");
-    {
-        let mut sim = Simulator::with_size(
-            iced::Settings::default(),
-            Size::new(1280.0, 800.0),
-            app.view(),
-        );
-        assert!(sim.find(iced_test::selector::id(MARGIN_COMMENT_EDITOR_ID)).is_ok());
-        assert!(sim.find(iced_test::selector::id(MARGIN_COMMENT_INPUT_ID)).is_ok());
-    }
 
     // 3. Type note and save -> persists on Table block and restores editor focus.
     let _ = app.update(Message::BlockFlag(BlockFlagAction::CommentDraftChanged(
@@ -309,42 +303,22 @@ fn block_menu_flags_table_edits_and_removes_margin_note_and_undoes_cleanly() {
     )));
     let _ = app.update(Message::BlockFlag(BlockFlagAction::SaveComment));
     assert!(app.is_editor_focused());
-    let snap2 = app.inspect_ui_state();
-    assert_eq!(snap2.active_doc_block_annotations[1].comments().len(), 1);
     assert_eq!(
-        snap2.active_doc_block_annotations[1].comments()[0].text.to_string(),
+        app.inspect_ui_state().active_doc_block_annotations[1].comments()[0]
+            .text
+            .to_string(),
         "Cross-check units in column B"
     );
 
-    // 4. Re-open via Block Menu -> says "Edit Todo note", resolves existing comment (shows "Remove"
-    //    button and pre-fills draft), and updates in place without duplicating.
+    // 4. Re-open via Block Menu -> shows "Todo notes", opens chain with turn 0 + Reply, Edit updates in place.
     let _ = app.update(Message::BlockGripperPress(pane, 1, 80.0, 180.0));
     let _ = app.update(Message::BlockDragRelease);
-    let edit_msgs: Vec<Message> = {
-        let mut sim = Simulator::with_size(
-            iced::Settings::default(),
-            Size::new(1280.0, 800.0),
-            app.view(),
-        );
-        assert!(sim.find("Edit Todo note").is_ok());
-        sim.click(iced_test::selector::id(BLOCK_MENU_EDIT_TODO_NOTE_ID))
-            .expect("click Edit Todo note");
-        sim.into_messages().collect()
-    };
-    for m in edit_msgs {
-        let _ = app.update(m);
-    }
-    {
-        let mut sim = Simulator::with_size(
-            iced::Settings::default(),
-            Size::new(1280.0, 800.0),
-            app.view(),
-        );
-        assert!(
-            sim.find("Remove").is_ok(),
-            "editing an existing comment must resolve its comment_idx and show the Remove button"
-        );
-    }
+    assert_view_contains(&app, "Todo notes");
+    click_widget_id(&mut app, BLOCK_MENU_EDIT_TODO_NOTE_ID);
+    assert_view_contains(&app, "Cross-check units in column B");
+    assert_view_contains(&app, "Reply");
+    click_widget_id(&mut app, "margin-chain-edit-0");
+    assert_view_contains(&app, "Save");
     let _ = app.update(Message::BlockFlag(BlockFlagAction::CommentDraftChanged(
         "Updated units check".into(),
     )));
@@ -400,7 +374,7 @@ fn open_comment_editor_resolves_matching_flag_and_handles_oob_block_safely() {
     app.add_block_comment_in_active_pane(0, BlockFlags::CRITIQUE, "First critique");
     app.add_block_comment_in_active_pane(0, BlockFlags::TODO, "Second todo");
 
-    // Opening with `comment_idx: None` and `default_flags: TODO` resolves the Todo comment (not Critique).
+    // Opening with `comment_idx: None` and `default_flags: TODO` opens only the Todo chain.
     let _ = app.update(Message::BlockFlag(BlockFlagAction::OpenCommentEditor {
         pane_id: pane,
         block_idx: 0,
@@ -413,11 +387,12 @@ fn open_comment_editor_resolves_matching_flag_and_handles_oob_block_safely() {
             Size::new(1280.0, 800.0),
             app.view(),
         );
-        assert!(sim.find("TODO NOTE").is_ok());
-        assert!(sim.find("Remove").is_ok());
+        assert!(sim.find("Second todo").is_ok());
+        assert!(sim.find("First critique").is_err());
+        assert!(sim.find("Reply").is_ok());
     }
 
-    // Out-of-bounds block_idx safely opens a blank editor without panicking or showing Remove.
+    // Out-of-bounds block_idx safely opens a blank chain composer without panicking or showing turns.
     let _ = app.update(Message::BlockFlag(BlockFlagAction::OpenCommentEditor {
         pane_id: pane,
         block_idx: 99,
@@ -430,7 +405,8 @@ fn open_comment_editor_resolves_matching_flag_and_handles_oob_block_safely() {
             Size::new(1280.0, 800.0),
             app.view(),
         );
-        assert!(sim.find("Remove").is_err());
+        assert!(sim.find("Save").is_ok());
+        assert!(sim.find("Reply").is_err());
     }
     let _ = app.update(Message::BlockFlag(BlockFlagAction::CloseCommentEditor));
 }
@@ -531,7 +507,8 @@ fn multi_comment_deck_fans_out_on_hover_and_collapses_to_pill_in_narrow_pane() {
             Size::new(1280.0, 800.0),
             app.view(),
         );
-        assert!(sim.find("CRITIQUE NOTE").is_ok());
+        assert!(sim.find("CRITIQUE").is_ok());
+        assert!(sim.find("1 note").is_ok());
         let ed_bounds = sim
             .find(iced_test::selector::id(MARGIN_COMMENT_EDITOR_ID))
             .expect("inline comment editor")
@@ -676,4 +653,559 @@ fn command_palette_toggles_todo_flag_and_opens_margin_note_editor() {
             "drag gripper must return once comment editor is dismissed"
         );
     }
+}
+
+#[test]
+fn margin_comment_box_grows_in_height_and_wraps_multiline_text_with_enter_and_ctrl_enter_save() {
+    let (_dir, mut app) = boot_with_markdown("Paragraph ready for a multi-line critique note.\n");
+    let pane = app.inspect_ui_state().focused_pane;
+    let br = visible_rect(0, 120.0, 96.0, 620.0, 36.0);
+    app.set_visible_blocks_for_tests(vec![br], 1280.0, 800.0);
+
+    let _ = app.update(Message::BlockFlag(BlockFlagAction::OpenCommentEditor {
+        pane_id: pane,
+        block_idx: 0,
+        comment_idx: None,
+        default_flags: BlockFlags::CRITIQUE,
+    }));
+
+    let empty_h = {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        sim.find(iced_test::selector::id(MARGIN_COMMENT_INPUT_ID))
+            .expect("multi-line text_editor visible")
+            .bounds()
+            .height
+    };
+    assert!(
+        empty_h >= 50.0,
+        "empty multi-line text box should start at ~2-line minimum height, got {empty_h}"
+    );
+
+    // Click inside text_editor, type wrapped prose + plain Enter + second paragraph.
+    let type_msgs: Vec<Message> = {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        sim.click(iced_test::selector::id(MARGIN_COMMENT_INPUT_ID))
+            .expect("focus multi-line text box");
+        sim.typewrite(
+            "Opening metaphor mixes mechanical imagery with print typography across several clauses.",
+        );
+        let _ = sim.simulate([iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+            key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter),
+            modified_key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter),
+            physical_key: iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::Enter),
+            location: iced::keyboard::Location::Standard,
+            modifiers: iced::keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        })]);
+        sim.typewrite(
+            "Second paragraph explains how to tighten clause two so the claim lands sooner.",
+        );
+        let _ = sim.simulate([iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+            key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter),
+            modified_key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter),
+            physical_key: iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::Enter),
+            location: iced::keyboard::Location::Standard,
+            modifiers: iced::keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        })]);
+        sim.typewrite("Third paragraph confirms the box grows across multiple wrapped lines.");
+        sim.into_messages().collect()
+    };
+    for m in type_msgs {
+        let _ = app.update(m);
+    }
+
+    // Plain Enter must keep the editor open and grow the text box height vertically!
+    let grown_h = {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(
+            sim.find(iced_test::selector::id(MARGIN_COMMENT_EDITOR_ID)).is_ok(),
+            "plain Enter must insert a newline instead of submitting"
+        );
+        sim.find(iced_test::selector::id(MARGIN_COMMENT_INPUT_ID))
+            .expect("grown multi-line text_editor visible")
+            .bounds()
+            .height
+    };
+    assert!(
+        grown_h > empty_h + 16.0,
+        "multi-line wrapped prose must grow the text box height (empty={empty_h}, grown={grown_h})"
+    );
+
+    // Ctrl+Enter submits and saves the multi-line note verbatim, closing the editor.
+    let save_msgs: Vec<Message> = {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        sim.click(iced_test::selector::id(MARGIN_COMMENT_INPUT_ID))
+            .expect("focus text box before Ctrl+Enter");
+        let _ = sim.simulate([iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+            key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter),
+            modified_key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter),
+            physical_key: iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::Enter),
+            location: iced::keyboard::Location::Standard,
+            modifiers: iced::keyboard::Modifiers::CTRL,
+            text: None,
+            repeat: false,
+        })]);
+        sim.into_messages().collect()
+    };
+    for m in save_msgs {
+        let _ = app.update(m);
+    }
+
+    assert!(app.is_editor_focused(), "Ctrl+Enter save must restore editor focus");
+    let comments = &app.inspect_ui_state().active_doc_block_annotations[0];
+    assert_eq!(comments.comments().len(), 1);
+    let saved = comments.comments()[0].text.to_string();
+    assert!(
+        saved.contains('\n'),
+        "saved multi-line note must preserve newline: {saved:?}"
+    );
+    assert!(saved.starts_with("Opening metaphor mixes mechanical imagery"));
+    assert!(saved.ends_with("grows across multiple wrapped lines."));
+}
+
+#[test]
+fn per_flag_comment_chains_hover_as_compact_summaries_and_expand_with_replies_authors_and_turn_edits()
+{
+    let (_dir, mut app) = boot_with_markdown("Paragraph under active editorial critique.\n");
+    let pane = app.inspect_ui_state().focused_pane;
+    app.add_block_comment_with_author_in_active_pane(
+        0,
+        BlockFlags::CRITIQUE,
+        Some("Editor"),
+        "Opening metaphor mixes imagery.",
+    );
+    app.add_block_comment_with_author_in_active_pane(
+        0,
+        BlockFlags::CRITIQUE,
+        Some("Alexis"),
+        "Swapped machinery for scaffolding.",
+    );
+    app.add_block_comment_in_active_pane(0, BlockFlags::TODO, "Verify citation date.");
+    app.set_visible_blocks_for_tests(
+        vec![visible_rect(0, 200.0, 64.0, 640.0, 48.0)],
+        1280.0,
+        800.0,
+    );
+
+    // 1. Resting state: stacked deck shows "+2" (3 total turns across chains).
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(sim.find("+2").is_ok());
+    }
+
+    // 2. Hover state: fans ONE compact summary card per flag chain (2 cards total, not 3),
+    //    with a "2 notes" pill on Critique and clicking Critique expands the full chain.
+    let _ = app.update(Message::BlockFlag(BlockFlagAction::HoverDeck(Some((pane, 0)))));
+    let open_chain_msgs: Vec<Message> = {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(sim.find(iced_test::selector::id("margin-comment-card-0-0")).is_ok());
+        assert!(sim.find(iced_test::selector::id("margin-comment-card-0-1")).is_ok());
+        assert!(
+            sim.find(iced_test::selector::id("margin-comment-card-0-2")).is_err(),
+            "hover must group multi-turn Critique chain into one compact summary card"
+        );
+        assert!(sim.find("2 notes").is_ok());
+        sim.click(iced_test::selector::id("margin-comment-card-0-0"))
+            .expect("click Critique summary card");
+        sim.into_messages().collect()
+    };
+    for m in open_chain_msgs {
+        let _ = app.update(m);
+    }
+
+    // 3. Expanded chain shows BOTH prior turns with authors, optional Author field, and Reply button.
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(sim.find("Editor").is_ok());
+        assert!(sim.find("Opening metaphor mixes imagery.").is_ok());
+        assert!(sim.find("Alexis").is_ok());
+        assert!(sim.find("Swapped machinery for scaffolding.").is_ok());
+        assert!(sim.find(iced_test::selector::id(MARGIN_COMMENT_AUTHOR_ID)).is_ok());
+        assert!(sim.find("Reply").is_ok());
+    }
+
+    // 4. Append a 3rd Critique turn with author "Reviewer" and newline via Reply.
+    let _ = app.update(Message::BlockFlag(BlockFlagAction::CommentAuthorChanged(
+        "Reviewer".into(),
+    )));
+    let _ = app.update(Message::BlockFlag(BlockFlagAction::CommentDraftChanged(
+        "Much clearer.\nShip this phrasing.".into(),
+    )));
+    let _ = app.update(Message::BlockFlag(BlockFlagAction::SaveComment));
+    assert!(app.is_editor_focused());
+    let ann = &app.inspect_ui_state().active_doc_block_annotations[0];
+    assert_eq!(ann.comments().len(), 4);
+    assert_eq!(ann.chains()[0].entries.len(), 3);
+    assert_eq!(ann.chains()[0].entries[2].1.author.as_deref(), Some("Reviewer"));
+    assert_eq!(
+        ann.chains()[0].entries[2].1.text,
+        "Much clearer.\nShip this phrasing."
+    );
+
+    // 5. Re-open Critique chain, edit turn 0 in place, then delete turn 1 while keeping chain open.
+    let _ = app.update(Message::BlockFlag(BlockFlagAction::OpenCommentEditor {
+        pane_id: pane,
+        block_idx: 0,
+        comment_idx: None,
+        default_flags: BlockFlags::CRITIQUE,
+    }));
+    let _ = app.update(Message::BlockFlag(BlockFlagAction::EditChainTurn(0)));
+    let _ = app.update(Message::BlockFlag(BlockFlagAction::CommentAuthorChanged(
+        "Lead Editor".into(),
+    )));
+    let _ = app.update(Message::BlockFlag(BlockFlagAction::CommentDraftChanged(
+        "Edited opening critique.".into(),
+    )));
+    let _ = app.update(Message::BlockFlag(BlockFlagAction::SaveComment));
+    assert_eq!(
+        app.inspect_ui_state().active_doc_block_annotations[0].comments()[0]
+            .author
+            .as_deref(),
+        Some("Lead Editor")
+    );
+    assert_eq!(
+        app.inspect_ui_state().active_doc_block_annotations[0].comments()[0].text,
+        "Edited opening critique."
+    );
+
+    let _ = app.update(Message::BlockFlag(BlockFlagAction::OpenCommentEditor {
+        pane_id: pane,
+        block_idx: 0,
+        comment_idx: None,
+        default_flags: BlockFlags::CRITIQUE,
+    }));
+    let del_msgs: Vec<Message> = {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        sim.click(iced_test::selector::id("margin-chain-delete-1"))
+            .expect("delete second turn in Critique chain");
+        sim.into_messages().collect()
+    };
+    for m in del_msgs {
+        let _ = app.update(m);
+    }
+    assert_eq!(
+        app.inspect_ui_state().active_doc_block_annotations[0].chains()[0]
+            .entries
+            .len(),
+        2
+    );
+    // Chain card stays open when turns remain so the user can inspect or reply.
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(sim.find(iced_test::selector::id(MARGIN_COMMENT_EDITOR_ID)).is_ok());
+    }
+}
+
+#[test]
+fn block_menu_and_command_palette_support_critique_flag_and_comment_chain() {
+    let (_dir, mut app) = boot_with_markdown("Target sentence for critique workflow.\n");
+    let pane = app.inspect_ui_state().focused_pane;
+    let ctx = folio_ui::PaletteContext {
+        focused_pane: pane,
+        active_tab_idx: 0,
+        active_block: 0,
+        keymap_mode: folio_core::KeymapMode::Cua,
+        pane_count: 1,
+        focused_pane_tab_count: 1,
+        undo_depth: 0,
+        redo_depth: 0,
+        kill_ring_len: 0,
+        recent_files_len: 0,
+        has_selection: false,
+        show_status_bar: true,
+        spellcheck_enabled: true,
+    };
+    let matches = rank_palette_commands("critique", &ctx, &BTreeMap::new(), 1_700_000_000);
+    assert!(matches.iter().any(|m| m.spec.id == PaletteCommandId::ToggleCritiqueFlag));
+    assert!(matches.iter().any(|m| m.spec.id == PaletteCommandId::EditCritiqueNote));
+
+    let _ = app.update(Message::BlockGripperPress(pane, 0, 80.0, 120.0));
+    let _ = app.update(Message::BlockDragRelease);
+    let flag_msgs: Vec<Message> = {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(sim.find("Flag Critique").is_ok());
+        assert!(sim.find("Add Critique note").is_ok());
+        sim.click(iced_test::selector::id(BLOCK_MENU_TOGGLE_CRITIQUE_ID))
+            .expect("click Flag Critique");
+        sim.into_messages().collect()
+    };
+    for m in flag_msgs {
+        let _ = app.update(m);
+    }
+    assert_eq!(
+        app.inspect_ui_state().active_doc_block_annotations[0].flags(),
+        BlockFlags::CRITIQUE
+    );
+
+    let _ = app.update(Message::BlockGripperPress(pane, 0, 80.0, 120.0));
+    let _ = app.update(Message::BlockDragRelease);
+    let open_msgs: Vec<Message> = {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(sim.find("Clear Critique").is_ok());
+        sim.click(iced_test::selector::id(BLOCK_MENU_EDIT_CRITIQUE_NOTE_ID))
+            .expect("click Add Critique note");
+        sim.into_messages().collect()
+    };
+    for m in open_msgs {
+        let _ = app.update(m);
+    }
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(sim.find(iced_test::selector::id(MARGIN_COMMENT_EDITOR_ID)).is_ok());
+        assert!(sim.find("CRITIQUE").is_ok());
+    }
+}
+
+#[test]
+fn margin_comment_key_binding_handles_enter_ctrl_cmd_numpad_and_unfocused() {
+    use iced::keyboard::{Key, Modifiers, key};
+    use iced::widget::text_editor::{Binding, KeyPress, Status};
+
+    let focused = Status::Focused { is_hovered: false };
+
+    // Unfocused editor never intercepts Ctrl+Enter.
+    let unfocused_ctrl_enter = KeyPress {
+        key: Key::Named(key::Named::Enter),
+        modified_key: Key::Named(key::Named::Enter),
+        physical_key: key::Physical::Code(key::Code::Enter),
+        modifiers: Modifiers::CTRL,
+        text: None,
+        status: Status::Active,
+    };
+    assert!(margin_comment_key_binding(unfocused_ctrl_enter).is_none());
+
+    // Physical NumpadEnter with Unidentified logical key + Cmd submits via Custom(SaveComment).
+    let numpad_cmd_enter = KeyPress {
+        key: Key::Unidentified,
+        modified_key: Key::Unidentified,
+        physical_key: key::Physical::Code(key::Code::NumpadEnter),
+        modifiers: Modifiers::LOGO,
+        text: None,
+        status: focused,
+    };
+    assert!(matches!(
+        margin_comment_key_binding(numpad_cmd_enter),
+        Some(Binding::Custom(Message::BlockFlag(BlockFlagAction::SaveComment)))
+    ));
+
+    // Logical Enter with unidentified physical key + Ctrl also submits.
+    let logical_ctrl_enter = KeyPress {
+        key: Key::Named(key::Named::Enter),
+        modified_key: Key::Named(key::Named::Enter),
+        physical_key: key::Physical::Unidentified(key::NativeCode::Unidentified),
+        modifiers: Modifiers::CTRL,
+        text: None,
+        status: focused,
+    };
+    assert!(matches!(
+        margin_comment_key_binding(logical_ctrl_enter),
+        Some(Binding::Custom(Message::BlockFlag(BlockFlagAction::SaveComment)))
+    ));
+
+    // Ctrl+Alt+Enter must not trigger SaveComment.
+    let ctrl_alt_enter = KeyPress {
+        key: Key::Named(key::Named::Enter),
+        modified_key: Key::Named(key::Named::Enter),
+        physical_key: key::Physical::Code(key::Code::Enter),
+        modifiers: Modifiers::CTRL | Modifiers::ALT,
+        text: None,
+        status: focused,
+    };
+    assert!(!matches!(
+        margin_comment_key_binding(ctrl_alt_enter),
+        Some(Binding::Custom(Message::BlockFlag(BlockFlagAction::SaveComment)))
+    ));
+}
+
+#[test]
+fn delete_chain_turn_reindexes_active_edit_handles_oob_and_closes_when_chain_empties() {
+    let (_dir, mut app) = boot_with_markdown("Paragraph with multi-turn critique chain.\n");
+    let pane = app.inspect_ui_state().focused_pane;
+    app.add_block_comment_in_active_pane(0, BlockFlags::CRITIQUE, "Turn zero");
+    app.add_block_comment_in_active_pane(0, BlockFlags::CRITIQUE, "Turn one");
+    app.add_block_comment_in_active_pane(0, BlockFlags::CRITIQUE, "Turn two");
+    app.add_block_comment_in_active_pane(0, BlockFlags::TODO, "Separate todo note");
+
+    // Open Critique chain and begin editing turn 2 ("Turn two").
+    let _ = app.update(Message::BlockFlag(BlockFlagAction::OpenCommentEditor {
+        pane_id: pane,
+        block_idx: 0,
+        comment_idx: None,
+        default_flags: BlockFlags::CRITIQUE,
+    }));
+    let _ = app.update(Message::BlockFlag(BlockFlagAction::EditChainTurn(2)));
+
+    // Out-of-bounds delete is a safe no-op that leaves editor open and turns intact.
+    let _ = app.update(Message::BlockFlag(BlockFlagAction::DeleteChainTurn(99)));
+    assert_eq!(app.inspect_ui_state().active_doc_block_annotations[0].comments().len(), 4);
+    assert!(
+        Simulator::with_size(iced::Settings::default(), Size::new(1280.0, 800.0), app.view())
+            .find(iced_test::selector::id(MARGIN_COMMENT_EDITOR_ID))
+            .is_ok()
+    );
+
+    // Deleting earlier turn 0 shifts active edit index from 2 -> 1 so saving updates "Turn two".
+    let _ = app.update(Message::BlockFlag(BlockFlagAction::DeleteChainTurn(0)));
+    let _ = app.update(Message::BlockFlag(BlockFlagAction::CommentDraftChanged(
+        "Turn two revised".into(),
+    )));
+    let _ = app.update(Message::BlockFlag(BlockFlagAction::SaveComment));
+    let after_shift = &app.inspect_ui_state().active_doc_block_annotations[0];
+    assert_eq!(after_shift.comments()[0].text, "Turn one");
+    assert_eq!(after_shift.comments()[1].text, "Turn two revised");
+    assert_eq!(after_shift.comments()[2].text, "Separate todo note");
+
+    // Re-open Critique chain, edit turn 0 ("Turn one"), delete later turn 1 -> editing_idx stays 0!
+    let _ = app.update(Message::BlockFlag(BlockFlagAction::OpenCommentEditor {
+        pane_id: pane,
+        block_idx: 0,
+        comment_idx: None,
+        default_flags: BlockFlags::CRITIQUE,
+    }));
+    let _ = app.update(Message::BlockFlag(BlockFlagAction::EditChainTurn(0)));
+    let _ = app.update(Message::BlockFlag(BlockFlagAction::DeleteChainTurn(1)));
+    let _ = app.update(Message::BlockFlag(BlockFlagAction::CommentDraftChanged(
+        "Turn one revised".into(),
+    )));
+    let _ = app.update(Message::BlockFlag(BlockFlagAction::SaveComment));
+    let after_later_del = &app.inspect_ui_state().active_doc_block_annotations[0];
+    assert_eq!(after_later_del.comments().len(), 2);
+    assert_eq!(after_later_del.comments()[0].text, "Turn one revised");
+    assert_eq!(after_later_del.comments()[1].text, "Separate todo note");
+
+    // Add a second Critique turn so we can test deleting the turn currently being edited,
+    // which must clear editing_idx and flip the composer back to Reply mode.
+    app.add_block_comment_in_active_pane(0, BlockFlags::CRITIQUE, "Second critique turn");
+    let _ = app.update(Message::BlockFlag(BlockFlagAction::OpenCommentEditor {
+        pane_id: pane,
+        block_idx: 0,
+        comment_idx: None,
+        default_flags: BlockFlags::CRITIQUE,
+    }));
+    let _ = app.update(Message::BlockFlag(BlockFlagAction::EditChainTurn(0)));
+    let _ = app.update(Message::BlockFlag(BlockFlagAction::DeleteChainTurn(0)));
+    assert_view_contains(&app, "Reply");
+
+    // Deleting the last remaining Critique turn (now at index 1, after Todo at index 0)
+    // must close the Critique chain editor even though a Todo comment still exists on the block!
+    let _ = app.update(Message::BlockFlag(BlockFlagAction::DeleteChainTurn(1)));
+    assert!(app.is_editor_focused());
+    assert!(
+        Simulator::with_size(iced::Settings::default(), Size::new(1280.0, 800.0), app.view())
+            .find(iced_test::selector::id(MARGIN_COMMENT_EDITOR_ID))
+            .is_err(),
+        "deleting the final turn of a chain must close the chain card even if another flag has notes"
+    );
+    assert_eq!(
+        app.inspect_ui_state().active_doc_block_annotations[0].comments().len(),
+        1
+    );
+}
+
+#[test]
+fn expanded_chain_card_stays_strictly_inside_198px_gutter_without_overlapping_prose_or_clipping_buttons()
+{
+    let (_dir, mut app) = boot_with_markdown("Typography shapes reading rhythm.\n");
+    let pane = app.inspect_ui_state().focused_pane;
+    app.add_block_comment_with_author_in_active_pane(
+        0,
+        BlockFlags::CRITIQUE,
+        Some("Editor"),
+        "Opening metaphor mixes imagery.",
+    );
+    // Simulate 1440x900 with Outline sidebar open: pane canvas width 1140 px, prose right = 910 px
+    // -> gutter_x = 928 px, avail_w = 198 px (>= 160 px wide gutter, < 216 px).
+    app.set_visible_blocks_for_tests(
+        vec![visible_rect(0, 230.0, 96.0, 680.0, 44.0)],
+        1140.0,
+        840.0,
+    );
+    let _ = app.update(Message::BlockFlag(BlockFlagAction::OpenCommentEditor {
+        pane_id: pane,
+        block_idx: 0,
+        comment_idx: None,
+        default_flags: BlockFlags::CRITIQUE,
+    }));
+    let mut sim = Simulator::with_size(
+        iced::Settings::default(),
+        Size::new(1140.0, 840.0),
+        app.view(),
+    );
+    let card_bounds = sim
+        .find(iced_test::selector::id(MARGIN_COMMENT_EDITOR_ID))
+        .expect("expanded chain card")
+        .bounds();
+    assert!(
+        card_bounds.x >= 910.0,
+        "expanded chain card (x={}) must not overlap prose column right edge (910.0)",
+        card_bounds.x
+    );
+    assert!(
+        card_bounds.x + card_bounds.width <= 1140.0,
+        "expanded chain card right edge ({}) must stay inside 1140 px pane",
+        card_bounds.x + card_bounds.width
+    );
+    let reply_bounds = sim.find("Reply").expect("Reply button visible").bounds();
+    assert!(
+        reply_bounds.width >= 20.0,
+        "Reply button must not be squeezed to zero width (got {})",
+        reply_bounds.width
+    );
+    let cancel_bounds = sim.find("Cancel").expect("Cancel button visible").bounds();
+    assert!(
+        cancel_bounds.width >= 20.0,
+        "Cancel button must not be squeezed to zero width (got {})",
+        cancel_bounds.width
+    );
 }

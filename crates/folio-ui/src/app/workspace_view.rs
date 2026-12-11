@@ -623,26 +623,7 @@ impl FolioApp {
             empty_stack_slot()
         };
 
-        let block_menu_slot = if let Some(ref menu) = self.block_menu
-            && menu.pane_id == pane_id
-        {
-            let (selected_count, uniform_type, block_flags) =
-                block_menu_selection_summary(active_tab_arc, menu.block_idx);
-            let min_menu_x = 44.0_f32;
-            let px = menu.x.clamp(min_menu_x, (vp_w - 332.0).max(min_menu_x));
-            let py = menu.y.clamp(16.0, (vp_h - 440.0).max(16.0));
-            pin(opaque(self.view_block_menu(
-                menu,
-                selected_count,
-                uniform_type,
-                block_flags,
-            )))
-            .x(px)
-            .y(py)
-            .into()
-        } else {
-            empty_stack_slot()
-        };
+        let block_menu_slot = self.view_block_menu_slot(pane_id, active_tab_arc, vp_w, vp_h);
 
         let block_export_slot = if let Some(menu) = self.block_export_menu
             && menu.pane_id == pane_id
@@ -659,7 +640,7 @@ impl FolioApp {
         let selection_toolbar_slot = if let Some(tab_arc) = active_tab_arc
             && let Some(sel_info) = self.active_selection_for_toolbar(pane_id, tab_arc)
         {
-            self.view_selection_toolbar(&sel_info, vp_h)
+            self.view_selection_toolbar(&sel_info, iced::Size::new(vp_w, vp_h))
         } else {
             empty_stack_slot()
         };
@@ -691,10 +672,18 @@ impl FolioApp {
         let comment_editor_slot = if let Some(ref ed) = self.comment_editor
             && ed.pane_id == pane_id
         {
-            let anchor_xy = comment_editor_anchor_xy(active_tab_arc, ed.block_idx, &self.typo, vp_w);
+            let anchor_xy =
+                comment_editor_anchor_xy(active_tab_arc, ed.block_idx, &self.typo, vp_w);
+            let chain_entries =
+                collect_chain_entries_for_editor(active_tab_arc, ed.block_idx, ed.flags);
             stack![
                 dismiss_backdrop(),
-                self.view_margin_comment_editor(ed, anchor_xy, vp_w),
+                self.view_margin_comment_editor(
+                    ed,
+                    &chain_entries,
+                    anchor_xy,
+                    iced::Size::new(vp_w, vp_h),
+                ),
             ]
             .into()
         } else {
@@ -713,6 +702,43 @@ impl FolioApp {
         ]
         .width(Length::Fill)
         .height(Length::Fill)
+        .into()
+    }
+
+    fn view_block_menu_slot<'a>(
+        &'a self,
+        pane_id: PaneId,
+        active_tab_arc: Option<&'a Arc<Mutex<LiveTabModel>>>,
+        vp_w: f32,
+        vp_h: f32,
+    ) -> Element<'a, Message> {
+        let Some(ref menu) = self.block_menu else {
+            return empty_stack_slot();
+        };
+        if menu.pane_id != pane_id {
+            return empty_stack_slot();
+        }
+        let (selected_count, uniform_type, (flags, comment_flags)) =
+            block_menu_selection_summary(active_tab_arc, menu.block_idx);
+        let menu_w = (vp_w - 16.0).clamp(180.0, 316.0);
+        let min_menu_x = if vp_w >= 376.0 { 44.0 } else { 8.0 };
+        let px = menu.x.clamp(min_menu_x, (vp_w - menu_w - 8.0).max(min_menu_x));
+        let py = menu.y.clamp(16.0, (vp_h - 460.0).max(16.0));
+        UnclampedPin::clamped(
+            opaque(self.view_block_menu(
+                menu,
+                super::overlays::BlockMenuViewSummary {
+                    selected_count,
+                    uniform_type,
+                    flags,
+                    comment_flags,
+                    menu_w,
+                },
+            )),
+            px,
+            py,
+            8.0,
+        )
         .into()
     }
 
@@ -922,15 +948,49 @@ fn comment_editor_anchor_xy(
     (vp_w * 0.7, 96.0)
 }
 
+fn collect_chain_entries_for_editor(
+    active_tab_arc: Option<&Arc<Mutex<LiveTabModel>>>,
+    block_idx: usize,
+    flags: folio_core::BlockFlags,
+) -> Vec<(usize, folio_core::BlockComment)> {
+    let Some(tab_arc) = active_tab_arc else {
+        return Vec::new();
+    };
+    let Ok(t) = tab_arc.lock() else {
+        return Vec::new();
+    };
+    t.doc.read(|d| {
+        if block_idx >= d.block_count() {
+            return Vec::new();
+        }
+        d.block(block_idx)
+            .annotations
+            .comments()
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.flags == flags)
+            .map(|(i, c)| (i, c.clone()))
+            .collect()
+    })
+}
+
 fn block_menu_selection_summary(
     active_tab_arc: Option<&Arc<Mutex<LiveTabModel>>>,
     fallback_block: usize,
-) -> (usize, Option<BlockType>, (folio_core::BlockFlags, bool)) {
+) -> (usize, Option<BlockType>, (folio_core::BlockFlags, folio_core::BlockFlags)) {
     let Some(tab_arc) = active_tab_arc else {
-        return (1, Some(BlockType::Text), (folio_core::BlockFlags::EMPTY, false));
+        return (
+            1,
+            Some(BlockType::Text),
+            (folio_core::BlockFlags::EMPTY, folio_core::BlockFlags::EMPTY),
+        );
     };
     let Ok(t) = tab_arc.lock() else {
-        return (1, Some(BlockType::Text), (folio_core::BlockFlags::EMPTY, false));
+        return (
+            1,
+            Some(BlockType::Text),
+            (folio_core::BlockFlags::EMPTY, folio_core::BlockFlags::EMPTY),
+        );
     };
     let indices: Vec<usize> = if t.selected_blocks.is_empty() {
         vec![fallback_block]
@@ -938,14 +998,14 @@ fn block_menu_selection_summary(
         t.selected_blocks.iter().copied().collect()
     };
     let count = indices.len().max(1);
-    let (utype, flags, has_todo_comment) = t.doc.read(|d| {
+    let (utype, flags, comment_flags) = t.doc.read(|d| {
         let fb = fallback_block.min(d.block_count().saturating_sub(1));
         let ann = &d.block(fb).annotations;
         let flags = ann.flags();
-        let has_todo_comment = ann
-            .comments()
-            .iter()
-            .any(|c| c.flags.contains(folio_core::BlockFlags::TODO));
+        let mut comment_flags = folio_core::BlockFlags::EMPTY;
+        for c in ann.comments() {
+            comment_flags.insert(c.flags);
+        }
         let first = indices
             .first()
             .copied()
@@ -957,7 +1017,7 @@ fn block_menu_selection_summary(
                 .all(|&i| i < d.block_count() && d.block(i).data.block_type() == ft);
             all_same.then_some(ft)
         });
-        (utype, flags, has_todo_comment)
+        (utype, flags, comment_flags)
     });
-    (count, utype, (flags, has_todo_comment))
+    (count, utype, (flags, comment_flags))
 }

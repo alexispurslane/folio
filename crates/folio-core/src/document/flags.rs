@@ -215,13 +215,26 @@ impl fmt::Display for BlockFlags {
     }
 }
 
-/// One flag-tagged comment associated with a block.
+/// Normalizes an optional comment author label into a clean single-line string,
+/// collapsing internal whitespace, stripping leading `@` sigils, and returning `None`
+/// when empty.
+pub fn normalize_comment_author(raw: &str) -> Option<String> {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = collapsed.trim_start_matches('@').trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// One flag-tagged comment turn associated with a block.
 ///
-/// `flags` specifies which flag bit(s) on the block this comment corresponds to, and `text`
-/// uses [`BlockText`] (`Arc<str>` up to 2,048 bytes, promoted to `ropey::Rope` above that).
+/// `flags` specifies which flag bit(s) on the block this comment corresponds to, `author`
+/// holds an optional normalized speaker label (omitted from JSON and Markdown when `None`),
+/// and `text` uses [`BlockText`] (`Arc<str>` up to 2,048 bytes, promoted to `ropey::Rope`
+/// above that).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockComment {
     pub flags: BlockFlags,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
     pub text: BlockText,
 }
 
@@ -229,9 +242,47 @@ impl BlockComment {
     pub fn new(flags: BlockFlags, text: impl Into<BlockText>) -> Self {
         Self {
             flags,
+            author: None,
             text: text.into(),
         }
     }
+
+    pub fn with_author(
+        flags: BlockFlags,
+        author: Option<&str>,
+        text: impl Into<BlockText>,
+    ) -> Self {
+        Self {
+            flags,
+            author: author.and_then(normalize_comment_author),
+            text: text.into(),
+        }
+    }
+}
+
+/// One chronological comment chain grouped by distinct [`BlockFlags`] bitset on a block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommentChainRef<'a> {
+    pub flags: BlockFlags,
+    /// `(comment_idx, &BlockComment)` entries in chronological order inside the block.
+    pub entries: Vec<(usize, &'a BlockComment)>,
+}
+
+/// Groups a slice of block comments into chronological chains keyed by distinct [`BlockFlags`]
+/// bitset, preserving first-seen order of each flag bitset.
+pub fn group_comment_chains(comments: &[BlockComment]) -> Vec<CommentChainRef<'_>> {
+    let mut chains: Vec<CommentChainRef<'_>> = Vec::new();
+    for (idx, comment) in comments.iter().enumerate() {
+        if let Some(existing) = chains.iter_mut().find(|c| c.flags == comment.flags) {
+            existing.entries.push((idx, comment));
+        } else {
+            chains.push(CommentChainRef {
+                flags: comment.flags,
+                entries: vec![(idx, comment)],
+            });
+        }
+    }
+    chains
 }
 
 /// Sparse per-block flag bitset and flag-tagged comment collection stored on [`super::Block`].
@@ -248,10 +299,11 @@ impl BlockAnnotations {
     /// ensuring the block's `flags` bitset includes every comment's `flags`.
     pub fn from_parts(mut flags: BlockFlags, comments: Vec<BlockComment>) -> Self {
         let mut kept: Vec<BlockComment> = Vec::new();
-        for c in comments {
+        for mut c in comments {
             if c.flags.is_empty() {
                 continue;
             }
+            c.author = c.author.as_deref().and_then(normalize_comment_author);
             flags.insert(c.flags);
             kept.push(c);
         }
@@ -275,6 +327,11 @@ impl BlockAnnotations {
 
     pub fn comments(&self) -> &[BlockComment] {
         self.comments.as_deref().unwrap_or(&[])
+    }
+
+    /// Groups attached comments into one chronological chain per distinct flag bitset.
+    pub fn chains(&self) -> Vec<CommentChainRef<'_>> {
+        group_comment_chains(self.comments())
     }
 
     fn edit_comments(&mut self, f: impl FnOnce(&mut Vec<BlockComment>)) {
@@ -320,10 +377,11 @@ impl BlockAnnotations {
     /// Appends a flag-tagged comment, automatically setting its `flags` on the block.
     ///
     /// Ignores comments with an empty flag bitset so invariants always hold.
-    pub fn push_comment(&mut self, comment: BlockComment) {
+    pub fn push_comment(&mut self, mut comment: BlockComment) {
         if comment.flags.is_empty() {
             return;
         }
+        comment.author = comment.author.as_deref().and_then(normalize_comment_author);
         self.flags.insert(comment.flags);
         self.edit_comments(|vec| vec.push(comment));
     }
@@ -357,14 +415,31 @@ impl BlockAnnotations {
     ///
     /// Removes the comment if the new text contains no non-whitespace characters.
     pub fn update_comment_text(&mut self, idx: usize, text: impl Into<BlockText>) -> bool {
+        let Some(existing_author) = self.comments().get(idx).and_then(|c| c.author.clone()) else {
+            return self.update_comment(idx, None, text);
+        };
+        self.update_comment(idx, Some(existing_author.as_str()), text)
+    }
+
+    /// Replaces both author and text of comment `idx`, returning `true` if `idx` existed.
+    ///
+    /// Removes the comment if the new text contains no non-whitespace characters.
+    pub fn update_comment(
+        &mut self,
+        idx: usize,
+        author: Option<&str>,
+        text: impl Into<BlockText>,
+    ) -> bool {
         if idx >= self.comments().len() {
             return false;
         }
         let body: BlockText = text.into();
+        let norm_author = author.and_then(normalize_comment_author);
         self.edit_comments(|vec| {
             if !body.has_non_whitespace() {
                 vec.remove(idx);
             } else {
+                vec[idx].author = norm_author;
                 vec[idx].text = body;
             }
         });
@@ -412,6 +487,15 @@ impl BlockAnnotations {
                     c.flags,
                     self.flags
                 );
+                if let Some(ref author) = c.author {
+                    assert!(
+                        !author.is_empty()
+                            && author.trim() == author
+                            && !author.contains('\n')
+                            && !author.starts_with('@'),
+                        "BlockComment {i} author ({author:?}) must be normalized"
+                    );
+                }
             }
         }
     }
@@ -490,17 +574,31 @@ pub fn write_block_annotations_markdown(annotations: &BlockAnnotations, out: &mu
     }
     for comment in annotations.comments() {
         let tokens = comment.flags.format_tokens();
+        let escaped_author = comment.author.as_deref().map(escape_folio_comment_body);
         let raw = comment.text.as_cow();
         let escaped = escape_folio_comment_body(&raw);
-        if !escaped.contains('\n') && !escaped.is_empty() && escaped.trim() == escaped {
+        let author_safe_single = escaped_author.as_deref().is_none_or(|a| !a.contains(':'));
+        if !escaped.contains('\n')
+            && !escaped.is_empty()
+            && escaped.trim() == escaped
+            && author_safe_single
+        {
             out.push_str("<!-- folio:comment ");
             out.push_str(&tokens);
+            if let Some(ref author) = escaped_author {
+                out.push_str(" @");
+                out.push_str(author);
+            }
             out.push_str(": ");
             out.push_str(&escaped);
             out.push_str(" -->\n");
         } else {
             out.push_str("<!-- folio:comment ");
             out.push_str(&tokens);
+            if let Some(ref author) = escaped_author {
+                out.push_str(" @");
+                out.push_str(author);
+            }
             out.push('\n');
             out.push_str(&escaped);
             out.push_str("\n-->\n");
@@ -547,23 +645,37 @@ fn parse_folio_flags_line(trimmed: &str) -> Option<BlockFlags> {
     BlockFlags::parse_tokens(inner)
 }
 
+fn parse_folio_comment_header(header: &str) -> Option<(BlockFlags, Option<String>)> {
+    if let Some((flag_part, author_part)) = header.split_once(" @") {
+        let flags = BlockFlags::parse_tokens(flag_part.trim())?;
+        let author = normalize_comment_author(&unescape_folio_comment_body(author_part));
+        Some((flags, author))
+    } else {
+        Some((BlockFlags::parse_tokens(header.trim())?, None))
+    }
+}
+
 fn try_consume_folio_comment(lines: &[&str], i: &mut usize) -> Option<BlockComment> {
     let trimmed = lines[*i].trim();
     let after_prefix = trimmed.strip_prefix("<!-- folio:comment ")?;
 
-    // Single-line form: `<!-- folio:comment <tokens>: <body> -->`
+    // Single-line form: `<!-- folio:comment <tokens>[ @<author>]: <body> -->`
     if let Some(inner) = after_prefix.strip_suffix("-->") {
         let colon = inner.find(':')?;
-        let flags = BlockFlags::parse_tokens(inner[..colon].trim())?;
+        let (flags, author) = parse_folio_comment_header(inner[..colon].trim())?;
         let raw_body = &inner[colon + 1..];
         let after_lead = raw_body.strip_prefix(' ').unwrap_or(raw_body);
         let body = after_lead.strip_suffix(' ').unwrap_or(after_lead);
         *i += 1;
-        return Some(BlockComment::new(flags, unescape_folio_comment_body(body)));
+        return Some(BlockComment::with_author(
+            flags,
+            author.as_deref(),
+            unescape_folio_comment_body(body),
+        ));
     }
 
-    // Multi-line form: `<!-- folio:comment <tokens>\n<body>\n-->`
-    let flags = BlockFlags::parse_tokens(after_prefix.trim())?;
+    // Multi-line form: `<!-- folio:comment <tokens>[ @<author>]\n<body>\n-->`
+    let (flags, author) = parse_folio_comment_header(after_prefix.trim())?;
     let body_start = *i + 1;
     let mut close_idx = body_start;
     while close_idx < lines.len() && lines[close_idx].trim() != "-->" {
@@ -574,5 +686,9 @@ fn try_consume_folio_comment(lines: &[&str], i: &mut usize) -> Option<BlockComme
     }
     let joined = lines[body_start..close_idx].join("\n");
     *i = close_idx + 1;
-    Some(BlockComment::new(flags, unescape_folio_comment_body(&joined)))
+    Some(BlockComment::with_author(
+        flags,
+        author.as_deref(),
+        unescape_folio_comment_body(&joined),
+    ))
 }

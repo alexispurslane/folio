@@ -26,7 +26,7 @@ use crate::popover_dropdown::{PopoverDropdown, PopoverOption, PopoverTriggerConf
 use crate::theme::ThemePalette;
 use iced::widget::{
     Id, button, checkbox, column, container, mouse_area, opaque, radio, row, space, stack, text,
-    text_input,
+    text_editor, text_input,
 };
 use iced::{Alignment, Background, Border, Color, Element, Font, Length, Shadow, Vector};
 use std::borrow::Borrow;
@@ -839,6 +839,25 @@ pub fn text_input_style(status: text_input::Status, p: ThemePalette) -> text_inp
             radius: 6.0.into(),
         },
         icon: rgba(p.muted_ink),
+        placeholder: rgba(p.muted_ink),
+        value: rgba(p.ink),
+        selection: rgba(p.selection),
+    }
+}
+
+/// Standard Folio multi-line text editor style matching [`text_input_style`].
+pub fn text_editor_style(status: text_editor::Status, p: ThemePalette) -> text_editor::Style {
+    let border_col = match status {
+        text_editor::Status::Focused { .. } => rgba(p.accent),
+        _ => rgba(p.border),
+    };
+    text_editor::Style {
+        background: Background::Color(rgba(p.paper)),
+        border: Border {
+            color: border_col,
+            width: 1.0,
+            radius: 6.0.into(),
+        },
         placeholder: rgba(p.muted_ink),
         value: rgba(p.ink),
         selection: rgba(p.selection),
