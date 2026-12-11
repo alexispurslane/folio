@@ -1395,6 +1395,7 @@ version = "0.2.0"
 dependencies = [
  "arc-swap",
  "crossbeam-channel",
+ "flate2",
  "nucleo-matcher",
  "papaya",
  "pulldown-cmark",

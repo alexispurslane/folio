@@ -21,6 +21,7 @@ pub use enrich::{
     parse_manual_citation_url,
 };
 pub use export::{
+    export_bibliography_html, export_bibliography_markdown, export_bibliography_plain_text,
     export_bibtex, export_csl_json, export_hayagriva_yaml, export_html, export_markdown,
 };
 pub use favicon::{

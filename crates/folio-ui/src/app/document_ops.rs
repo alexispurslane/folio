@@ -48,6 +48,7 @@ impl FolioApp {
         self.block_drag = None;
         self.hovered_citation = None;
         self.autocomplete = None;
+        self.block_export_menu = None;
         self.selection_toolbar.reset();
     }
 
@@ -414,6 +415,7 @@ impl FolioApp {
                 if self.block_drag.is_none()
                     && self.insert_picker.is_none()
                     && self.context_menu.is_none()
+                    && self.block_export_menu.is_none()
                 {
                     self.hovered_block = hovered.map(|rect| (PaneId(pane_id), rect));
                 }
@@ -1314,10 +1316,7 @@ impl FolioApp {
         self.tab_models.get(&tab.tab_id).cloned()
     }
 
-    pub(super) fn active_document_citation_records(&self) -> Vec<BookmarkCitation> {
-        let Some(doc_id) = self.active_doc_id() else {
-            return Vec::new();
-        };
+    pub(super) fn citation_records_for_doc(&self, doc_id: DocId) -> Vec<BookmarkCitation> {
         let cite_out = self.services.citation_cache.doc_output(doc_id.0);
         let snap = self.search_index.load();
         let mut seen = HashSet::new();
@@ -1332,5 +1331,12 @@ impl FolioApp {
             }
         }
         out
+    }
+
+    pub(super) fn active_document_citation_records(&self) -> Vec<BookmarkCitation> {
+        let Some(doc_id) = self.active_doc_id() else {
+            return Vec::new();
+        };
+        self.citation_records_for_doc(doc_id)
     }
 }

@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 arc-swap.workspace = true
 crossbeam-channel.workspace = true
+flate2.workspace = true
 nucleo-matcher.workspace = true
 papaya.workspace = true
 pulldown-cmark.workspace = true

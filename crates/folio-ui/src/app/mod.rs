@@ -3,6 +3,7 @@
 //! `[@` fuzzy citation autocomplete, Hayagriva MLA/Chicago live formatting,
 //! Document Citations & windowed All Bookmarks drawers, and Emacs kill-ring search.
 
+mod block_export;
 mod citations_ops;
 mod document_ops;
 mod inspector_view;
@@ -19,6 +20,10 @@ mod update_actions;
 mod widgets;
 mod workspace_view;
 
+pub use block_export::{
+    BLOCK_EXPORT_DROPDOWN_ID, BLOCK_EXPORT_TRIGGER_ID, BibExportFormat, BlockExportAction,
+    BlockExportKind, TableExportFormat,
+};
 pub use search_ops::{SearchPanelMode, SearchPanelState};
 pub use selection_toolbar::{
     SELECTION_LINK_INPUT_ID, SELECTION_TOOLBAR_ID, SelectionFormatAction,
@@ -642,6 +647,7 @@ pub enum Message {
     BlockMenuDuplicate(PaneId, usize),
     BlockMenuDelete(PaneId, usize),
     SelectionFormat(SelectionFormatAction),
+    BlockExport(BlockExportAction),
 
     // Floating right-click context menu
     ContextCut,
@@ -809,6 +815,7 @@ pub struct FolioApp {
     pub(super) command_palette: Option<palette_view::CommandPaletteState>,
     pub(super) editing_citation: Option<CitationEditorState>,
     pub(super) selection_toolbar: selection_toolbar::SelectionToolbarState,
+    pub(super) block_export_menu: Option<block_export::BlockExportMenuState>,
 
     pub(super) bookmarks_query: String,
     pub(super) bookmarks_page: usize,
@@ -1189,6 +1196,7 @@ impl FolioApp {
             command_palette: None,
             editing_citation: None,
             selection_toolbar: selection_toolbar::SelectionToolbarState::default(),
+            block_export_menu: None,
             bookmarks_query: String::new(),
             bookmarks_page: 0,
             bookmarks_page_hits: Vec::new(),

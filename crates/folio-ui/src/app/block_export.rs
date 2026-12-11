@@ -1,0 +1,534 @@
+//! Upper-right hover export trigger and dropdown menu for Table (CSV / Excel `.xlsx`)
+//! and Bibliography (all supported citation formats) blocks.
+
+use super::{FolioApp, Message};
+use crate::kit;
+use crate::render_list::VisibleBlockRect;
+use crate::workspace::{DocId, PaneId};
+use folio_cite::{
+    BibliographyPlacement, BookmarkCitation, CitationKind, FormattedBibEntry,
+    FormattedDocumentCitations, SourceKind, export_bibliography_html, export_bibliography_markdown,
+    export_bibliography_plain_text, export_bibtex, export_csl_json, export_hayagriva_yaml,
+};
+use folio_core::{BlockData, table_to_csv, table_to_xlsx};
+use iced::widget::{Id, button, column, container, pin, row, space, text};
+use iced::{Alignment, Background, Border, Color, Element, Length, Shadow, Task, Vector};
+use std::fs;
+use std::path::Path;
+
+/// Iced widget ID for the upper-right hover "Export" trigger button.
+pub const BLOCK_EXPORT_TRIGGER_ID: &str = "block-export-trigger";
+/// Iced widget ID for the open upper-right export format dropdown card.
+pub const BLOCK_EXPORT_DROPDOWN_ID: &str = "block-export-dropdown";
+
+const TRIGGER_W_EST: f32 = 84.0;
+const TABLE_DROPDOWN_W: f32 = 196.0;
+const BIB_DROPDOWN_W: f32 = 212.0;
+
+/// Block class whose upper-right hover button opens an export format dropdown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockExportKind {
+    Table,
+    Bibliography,
+}
+
+/// Export formats offered by the Table block hover dropdown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableExportFormat {
+    Csv,
+    Xlsx,
+}
+
+impl TableExportFormat {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Csv => "Save as CSV (.csv)",
+            Self::Xlsx => "Save as Excel (.xlsx)",
+        }
+    }
+
+    pub fn ext(self) -> &'static str {
+        match self {
+            Self::Csv => "csv",
+            Self::Xlsx => "xlsx",
+        }
+    }
+
+    pub fn filter_name(self) -> &'static str {
+        match self {
+            Self::Csv => "CSV Spreadsheet",
+            Self::Xlsx => "Excel Workbook",
+        }
+    }
+}
+
+/// Export formats offered by the Bibliography block hover dropdown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BibExportFormat {
+    Bibtex,
+    CslJson,
+    HayagrivaYaml,
+    Markdown,
+    Html,
+    PlainText,
+}
+
+impl BibExportFormat {
+    pub const ALL: [Self; 6] = [
+        Self::Bibtex,
+        Self::CslJson,
+        Self::HayagrivaYaml,
+        Self::Markdown,
+        Self::Html,
+        Self::PlainText,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bibtex => "BibTeX (.bib)",
+            Self::CslJson => "CSL-JSON (.json)",
+            Self::HayagrivaYaml => "Hayagriva YAML (.yaml)",
+            Self::Markdown => "Markdown (.md)",
+            Self::Html => "HTML (.html)",
+            Self::PlainText => "Plain Text (.txt)",
+        }
+    }
+
+    pub fn ext(self) -> &'static str {
+        match self {
+            Self::Bibtex => "bib",
+            Self::CslJson => "json",
+            Self::HayagrivaYaml => "yaml",
+            Self::Markdown => "md",
+            Self::Html => "html",
+            Self::PlainText => "txt",
+        }
+    }
+
+    pub fn filter_name(self) -> &'static str {
+        match self {
+            Self::Bibtex => "BibTeX",
+            Self::CslJson => "CSL-JSON",
+            Self::HayagrivaYaml => "Hayagriva YAML",
+            Self::Markdown => "Markdown",
+            Self::Html => "HTML",
+            Self::PlainText => "Plain Text",
+        }
+    }
+}
+
+/// Messages emitted by the Table and Bibliography upper-right export trigger and dropdown.
+#[derive(Debug, Clone)]
+pub enum BlockExportAction {
+    Open {
+        pane_id: PaneId,
+        block_idx: usize,
+        kind: BlockExportKind,
+        right_x: f32,
+        top_y: f32,
+    },
+    Close,
+    ExportTable {
+        pane_id: PaneId,
+        block_idx: usize,
+        format: TableExportFormat,
+    },
+    ExportBibliography {
+        pane_id: PaneId,
+        format: BibExportFormat,
+    },
+}
+
+/// State of an open upper-right Table or Bibliography export dropdown.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BlockExportMenuState {
+    pub(super) pane_id: PaneId,
+    pub(super) block_idx: usize,
+    pub(super) kind: BlockExportKind,
+    pub(super) right_x: f32,
+    pub(super) top_y: f32,
+}
+
+impl FolioApp {
+    fn doc_id_for_pane(&self, pane_id: PaneId) -> Option<DocId> {
+        self.workspace.active_tab_of(pane_id).map(|t| t.doc_id)
+    }
+
+    /// Exports one `BlockData::Table` block in `pane_id` to `path` as CSV or `.xlsx`.
+    pub fn export_table_block_to_path(
+        &self,
+        pane_id: PaneId,
+        block_idx: usize,
+        format: TableExportFormat,
+        path: &Path,
+    ) -> Result<(), String> {
+        let doc_id = self
+            .doc_id_for_pane(pane_id)
+            .ok_or_else(|| "No active document in pane".to_owned())?;
+        let open = self
+            .documents
+            .get(&doc_id)
+            .ok_or_else(|| "Document not found".to_owned())?;
+        let (headers, rows) = open.doc.read(|doc| {
+            if block_idx >= doc.block_count() {
+                return Err("Table block index out of range".to_owned());
+            }
+            match &doc.block(block_idx).data {
+                BlockData::Table { headers, rows, .. } => Ok((headers.clone(), rows.clone())),
+                _ => Err("Target block is not a table".to_owned()),
+            }
+        })?;
+        match format {
+            TableExportFormat::Csv => {
+                let csv = table_to_csv(&headers, &rows);
+                fs::write(path, csv).map_err(|e| e.to_string())
+            }
+            TableExportFormat::Xlsx => {
+                let xlsx = table_to_xlsx(&headers, &rows);
+                fs::write(path, xlsx).map_err(|e| e.to_string())
+            }
+        }
+    }
+
+    fn resolve_bibliography_export_inputs(
+        &self,
+        doc_id: DocId,
+    ) -> Result<(Vec<BookmarkCitation>, FormattedDocumentCitations, String), String> {
+        let open = self
+            .documents
+            .get(&doc_id)
+            .ok_or_else(|| "Document not found".to_owned())?;
+        let mut records = self.citation_records_for_doc(doc_id);
+        let cite_out = self.services.citation_cache.doc_output(doc_id.0);
+        let mut formatted = cite_out.formatted.clone();
+
+        let fallback_entries: Vec<(String, String)> = open.doc.read(|doc| {
+            doc.iter_blocks(0..doc.block_count())
+                .filter_map(|b| match &b.data {
+                    BlockData::BibliographyEntry { cite_key, text } => {
+                        Some((cite_key.clone(), text.to_string()))
+                    }
+                    _ => None,
+                })
+                .collect()
+        });
+
+        if formatted.entries.is_empty() && !fallback_entries.is_empty() {
+            formatted = FormattedDocumentCitations {
+                placement: BibliographyPlacement::Bibliography,
+                heading_title: "Works Cited".to_owned(),
+                managed_markdown: String::new(),
+                inline_labels: Vec::new(),
+                inline_markdown_labels: Vec::new(),
+                entries: fallback_entries
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, (cite_key, line))| FormattedBibEntry {
+                        cite_key: cite_key.clone(),
+                        number: idx + 1,
+                        formatted_text: line.clone(),
+                        formatted_markdown: line.clone(),
+                    })
+                    .collect(),
+            };
+        }
+
+        if records.is_empty() && !fallback_entries.is_empty() {
+            records = fallback_entries
+                .into_iter()
+                .enumerate()
+                .map(|(idx, (cite_key, line))| BookmarkCitation {
+                    id: (idx + 1) as i64,
+                    cite_key,
+                    title: line,
+                    url: String::new(),
+                    folder: String::new(),
+                    firefox_tags: Vec::new(),
+                    authors: Vec::new(),
+                    date: None,
+                    publisher: None,
+                    doi: None,
+                    entry_type: CitationKind::Webpage,
+                    container_title: None,
+                    volume: None,
+                    issue: None,
+                    pages: None,
+                    accessed_at: String::new(),
+                    enriched: false,
+                    used_in_docs: Vec::new(),
+                    is_bookmark: false,
+                    visit_count: 0,
+                    last_visit_secs: 0,
+                    frecency: 0,
+                    source: SourceKind::Bookmark,
+                })
+                .collect();
+        }
+
+        let heading = if formatted.heading_title.is_empty() {
+            format!("{} — Bibliography", open.title)
+        } else {
+            formatted.heading_title.clone()
+        };
+        Ok((records, formatted, heading))
+    }
+
+    /// Exports the bibliography of the document in `pane_id` to `path` in `format`.
+    pub fn export_bibliography_to_path(
+        &self,
+        pane_id: PaneId,
+        format: BibExportFormat,
+        path: &Path,
+    ) -> Result<(), String> {
+        let doc_id = self
+            .doc_id_for_pane(pane_id)
+            .ok_or_else(|| "No active document in pane".to_owned())?;
+        let (records, formatted, title) = self.resolve_bibliography_export_inputs(doc_id)?;
+        let content = match format {
+            BibExportFormat::Bibtex => export_bibtex(&records),
+            BibExportFormat::CslJson => export_csl_json(&records),
+            BibExportFormat::HayagrivaYaml => export_hayagriva_yaml(&records),
+            BibExportFormat::Markdown => export_bibliography_markdown(&formatted),
+            BibExportFormat::Html => export_bibliography_html(&formatted, &title),
+            BibExportFormat::PlainText => export_bibliography_plain_text(&formatted),
+        };
+        fs::write(path, content).map_err(|e| e.to_string())
+    }
+
+    pub(super) fn update_block_export(&mut self, action: BlockExportAction) -> Task<Message> {
+        match action {
+            BlockExportAction::Open {
+                pane_id,
+                block_idx,
+                kind,
+                right_x,
+                top_y,
+            } => {
+                self.dismiss_pane_popups();
+                self.block_export_menu = Some(BlockExportMenuState {
+                    pane_id,
+                    block_idx,
+                    kind,
+                    right_x,
+                    top_y,
+                });
+                Task::none()
+            }
+            BlockExportAction::Close => {
+                self.block_export_menu = None;
+                self.focus_editor()
+            }
+            BlockExportAction::ExportTable {
+                pane_id,
+                block_idx,
+                format,
+            } => {
+                self.block_export_menu = None;
+                let default_name = format!("table.{}", format.ext());
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter(format.filter_name(), &[format.ext()])
+                    .set_file_name(&default_name)
+                    .save_file()
+                {
+                    match self.export_table_block_to_path(pane_id, block_idx, format, &path) {
+                        Ok(()) => {
+                            self.status_toast =
+                                format!("Exported table to {}", path.display());
+                        }
+                        Err(e) => self.status_toast = format!("Table export failed: {e}"),
+                    }
+                }
+                self.focus_editor()
+            }
+            BlockExportAction::ExportBibliography { pane_id, format } => {
+                self.block_export_menu = None;
+                let default_name = format!("bibliography.{}", format.ext());
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter(format.filter_name(), &[format.ext()])
+                    .set_file_name(&default_name)
+                    .save_file()
+                {
+                    match self.export_bibliography_to_path(pane_id, format, &path) {
+                        Ok(()) => {
+                            self.status_toast = format!(
+                                "Exported {} bibliography to {}",
+                                format.filter_name(),
+                                path.display()
+                            );
+                        }
+                        Err(e) => self.status_toast = format!("Bibliography export failed: {e}"),
+                    }
+                }
+                self.focus_editor()
+            }
+        }
+    }
+
+    pub(super) fn view_block_export_trigger<'a>(
+        &'a self,
+        pane_id: PaneId,
+        br: VisibleBlockRect,
+        vp_h: f32,
+        kind: BlockExportKind,
+    ) -> Element<'a, Message> {
+        let p = self.theme.palette();
+        let right_x = br.x + br.width - 6.0;
+        let btn_x = (right_x - TRIGGER_W_EST).max(br.x + 6.0);
+        let top_y = (br.y + 6.0).clamp(8.0, (vp_h - 36.0).max(8.0));
+
+        let label_row = row![
+            text("Export")
+                .size(11.5)
+                .wrapping(text::Wrapping::None)
+                .color(kit::rgba(p.ink)),
+            text("▾")
+                .size(10.5)
+                .wrapping(text::Wrapping::None)
+                .color(kit::rgba(p.muted_ink)),
+        ]
+        .spacing(5)
+        .align_y(Alignment::Center);
+
+        let trigger = kit::with_id(
+            BLOCK_EXPORT_TRIGGER_ID,
+            button(label_row)
+                .padding([4, 9])
+                .style(move |_, status| button::Style {
+                    shadow: Shadow {
+                        color: Color::from_rgba(0.0, 0.0, 0.0, 0.16),
+                        offset: Vector::new(0.0, 2.0),
+                        blur_radius: 6.0,
+                    },
+                    ..kit::secondary_button_style(status, p)
+                })
+                .on_press(Message::BlockExport(BlockExportAction::Open {
+                    pane_id,
+                    block_idx: br.block_idx,
+                    kind,
+                    right_x,
+                    top_y,
+                })),
+        );
+
+        pin(trigger).x(btn_x).y(top_y).into()
+    }
+
+    pub(super) fn view_block_export_dropdown<'a>(
+        &'a self,
+        menu: BlockExportMenuState,
+        vp_w: f32,
+        vp_h: f32,
+    ) -> Element<'a, Message> {
+        let p = self.theme.palette();
+        let (menu_w, est_h) = match menu.kind {
+            BlockExportKind::Table => (TABLE_DROPDOWN_W, 106.0),
+            BlockExportKind::Bibliography => (BIB_DROPDOWN_W, 224.0),
+        };
+
+        let header = button(
+            row![
+                text("Export")
+                    .size(11.5)
+                    .wrapping(text::Wrapping::None)
+                    .color(kit::rgba(p.accent)),
+                space::horizontal(),
+                text("▴")
+                    .size(10.5)
+                    .wrapping(text::Wrapping::None)
+                    .color(kit::rgba(p.accent)),
+            ]
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
+        )
+        .width(Length::Fill)
+        .padding([5, 10])
+        .style(move |_, status| kit::menu_row_style(status, p))
+        .on_press(Message::BlockExport(BlockExportAction::Close));
+
+        let mut items = column![header, kit::hairline_h(p.border)].spacing(2);
+        match menu.kind {
+            BlockExportKind::Table => {
+                for (id, format) in [
+                    ("block-export-csv", TableExportFormat::Csv),
+                    ("block-export-xlsx", TableExportFormat::Xlsx),
+                ] {
+                    items = items.push(export_format_row(
+                        id,
+                        format.label(),
+                        Message::BlockExport(BlockExportAction::ExportTable {
+                            pane_id: menu.pane_id,
+                            block_idx: menu.block_idx,
+                            format,
+                        }),
+                        p,
+                    ));
+                }
+            }
+            BlockExportKind::Bibliography => {
+                for format in BibExportFormat::ALL {
+                    let id = match format {
+                        BibExportFormat::Bibtex => "block-export-bib",
+                        BibExportFormat::CslJson => "block-export-json",
+                        BibExportFormat::HayagrivaYaml => "block-export-yaml",
+                        BibExportFormat::Markdown => "block-export-md",
+                        BibExportFormat::Html => "block-export-html",
+                        BibExportFormat::PlainText => "block-export-txt",
+                    };
+                    items = items.push(export_format_row(
+                        id,
+                        format.label(),
+                        Message::BlockExport(BlockExportAction::ExportBibliography {
+                            pane_id: menu.pane_id,
+                            format,
+                        }),
+                        p,
+                    ));
+                }
+            }
+        }
+
+        let card = container(items)
+            .id(Id::new(BLOCK_EXPORT_DROPDOWN_ID))
+            .width(Length::Fixed(menu_w))
+            .padding([4, 4])
+            .style(move |_| container::Style {
+                background: Some(Background::Color(kit::rgba(p.paper))),
+                border: Border {
+                    color: kit::rgba(p.border),
+                    width: 1.0,
+                    radius: 8.0.into(),
+                },
+                shadow: Shadow {
+                    color: Color::from_rgba(0.0, 0.0, 0.0, 0.22),
+                    offset: Vector::new(0.0, 6.0),
+                    blur_radius: 18.0,
+                },
+                ..container::Style::default()
+            });
+
+        let px = (menu.right_x - menu_w).clamp(16.0, (vp_w - menu_w - 16.0).max(16.0));
+        let py = menu.top_y.clamp(8.0, (vp_h - est_h - 12.0).max(8.0));
+        pin(iced::widget::opaque(card)).x(px).y(py).into()
+    }
+}
+
+fn export_format_row<'a>(
+    id: &'static str,
+    label: &'static str,
+    on_press: Message,
+    p: crate::theme::ThemePalette,
+) -> Element<'a, Message> {
+    kit::with_id(
+        id,
+        button(
+            text(label)
+                .size(12.0)
+                .wrapping(text::Wrapping::None)
+                .color(kit::rgba(p.ink)),
+        )
+        .width(Length::Fill)
+        .padding([6, 10])
+        .style(move |_, status| kit::menu_row_style(status, p))
+        .on_press(on_press),
+    )
+}

@@ -317,37 +317,112 @@ pub fn export_markdown(doc: &DocumentBuffer, formatted: &FormattedDocumentCitati
     }
 
     if !formatted.entries.is_empty() {
-        match formatted.placement {
-            BibliographyPlacement::Bibliography => {
-                let heading = if formatted.heading_title.is_empty() {
-                    "Works Cited"
-                } else {
-                    formatted.heading_title.as_str()
-                };
-                blocks_out.push(format!("## {heading}"));
-                for entry in &formatted.entries {
-                    let line = if entry.formatted_markdown.is_empty() {
-                        entry.formatted_text.clone()
-                    } else {
-                        entry.formatted_markdown.clone()
-                    };
-                    blocks_out.push(line);
-                }
-            }
-            BibliographyPlacement::Footnote => {
-                for entry in &formatted.entries {
-                    let body = if entry.formatted_markdown.is_empty() {
-                        entry.formatted_text.as_str()
-                    } else {
-                        entry.formatted_markdown.as_str()
-                    };
-                    blocks_out.push(format!("[^{}]: {body}", entry.number));
-                }
-            }
-        }
+        append_bibliography_markdown_blocks(formatted, &mut blocks_out);
     }
 
     blocks_out.join("\n\n")
+}
+
+fn append_bibliography_markdown_blocks(
+    formatted: &FormattedDocumentCitations,
+    blocks_out: &mut Vec<String>,
+) {
+    match formatted.placement {
+        BibliographyPlacement::Bibliography => {
+            let heading = if formatted.heading_title.is_empty() {
+                "Works Cited"
+            } else {
+                formatted.heading_title.as_str()
+            };
+            blocks_out.push(format!("## {heading}"));
+            for entry in &formatted.entries {
+                let line = if entry.formatted_markdown.is_empty() {
+                    entry.formatted_text.clone()
+                } else {
+                    entry.formatted_markdown.clone()
+                };
+                blocks_out.push(line);
+            }
+        }
+        BibliographyPlacement::Footnote => {
+            for entry in &formatted.entries {
+                let body = if entry.formatted_markdown.is_empty() {
+                    entry.formatted_text.as_str()
+                } else {
+                    entry.formatted_markdown.as_str()
+                };
+                blocks_out.push(format!("[^{}]: {body}", entry.number));
+            }
+        }
+    }
+}
+
+/// Exports only the formatted bibliography entries as standalone Markdown.
+pub fn export_bibliography_markdown(formatted: &FormattedDocumentCitations) -> String {
+    if formatted.entries.is_empty() {
+        return String::new();
+    }
+    let mut blocks_out = Vec::with_capacity(formatted.entries.len() + 1);
+    append_bibliography_markdown_blocks(formatted, &mut blocks_out);
+    blocks_out.join("\n\n")
+}
+
+/// Exports only the formatted bibliography entries as standalone plain text.
+pub fn export_bibliography_plain_text(formatted: &FormattedDocumentCitations) -> String {
+    if formatted.entries.is_empty() {
+        return String::new();
+    }
+    let mut lines = Vec::with_capacity(formatted.entries.len() + 1);
+    match formatted.placement {
+        BibliographyPlacement::Bibliography => {
+            let heading = if formatted.heading_title.is_empty() {
+                "Works Cited"
+            } else {
+                formatted.heading_title.as_str()
+            };
+            lines.push(heading.to_owned());
+            for entry in &formatted.entries {
+                lines.push(entry.formatted_text.clone());
+            }
+        }
+        BibliographyPlacement::Footnote => {
+            for entry in &formatted.entries {
+                lines.push(format!("{}. {}", entry.number, entry.formatted_text));
+            }
+        }
+    }
+    lines.join("\n\n")
+}
+
+fn append_bibliography_html_section(formatted: &FormattedDocumentCitations, body: &mut String) {
+    let heading = if formatted.heading_title.is_empty() {
+        "References"
+    } else {
+        formatted.heading_title.as_str()
+    };
+    body.push_str(&format!(
+        "<section class=\"bibliography\"><h2>{}</h2><ol>\n",
+        escape_html(heading)
+    ));
+    for entry in &formatted.entries {
+        body.push_str(&format!(
+            "<li>{}</li>\n",
+            escape_html(&entry.formatted_text)
+        ));
+    }
+    body.push_str("</ol></section>\n");
+}
+
+/// Exports only the formatted bibliography entries as a self-contained HTML5 page.
+pub fn export_bibliography_html(formatted: &FormattedDocumentCitations, title: &str) -> String {
+    let mut body = String::new();
+    if !formatted.entries.is_empty() {
+        append_bibliography_html_section(formatted, &mut body);
+    }
+    format!(
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\" />\n<title>{}</title>\n<style>body {{ max-width: 68ch; margin: 4rem auto; padding: 0 1.5rem; font-family: 'iA Writer Quattro S', Georgia, serif; font-size: 18px; line-height: 1.65; color: #1c1917; background: #faf8f5; }}</style>\n</head>\n<body>\n{body}</body>\n</html>\n",
+        escape_html(title)
+    )
 }
 
 /// Exports the full document as a clean, self-contained HTML5 essay with formatted citations
@@ -471,22 +546,7 @@ pub fn export_html(
     }
 
     if !formatted.entries.is_empty() {
-        let heading = if formatted.heading_title.is_empty() {
-            "References"
-        } else {
-            formatted.heading_title.as_str()
-        };
-        body.push_str(&format!(
-            "<section class=\"bibliography\"><h2>{}</h2><ol>\n",
-            escape_html(heading)
-        ));
-        for entry in &formatted.entries {
-            body.push_str(&format!(
-                "<li>{}</li>\n",
-                escape_html(&entry.formatted_text)
-            ));
-        }
-        body.push_str("</ol></section>\n");
+        append_bibliography_html_section(formatted, &mut body);
     }
 
     format!(

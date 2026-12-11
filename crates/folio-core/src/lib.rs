@@ -9,6 +9,7 @@ pub mod emacs;
 pub mod markdown;
 pub mod search;
 pub mod sum_tree;
+pub mod table_export;
 
 pub use block_eval::{BlockEvalCache, BlockEvalJob, BlockEvalPool, EvalCancelToken};
 pub use doc_hub::{
@@ -44,3 +45,4 @@ pub use search::{
     regex_pattern_has_uppercase_literal, replace_all_search_matches, replace_search_match,
 };
 pub use sum_tree::{BlockRangeIter, BlockSumTree, BlockSummary, MeasuredHeightEntry, TreeRootPin};
+pub use table_export::{excel_col_name, table_to_csv, table_to_xlsx};

@@ -193,6 +193,7 @@ impl FolioApp {
             | Message::ContextInsertCitation => self.update_context_menu(message),
 
             Message::SelectionFormat(action) => self.update_selection_format(action),
+            Message::BlockExport(action) => self.update_block_export(action),
 
             other => self.update_editing_and_tools(other),
         }
@@ -1057,6 +1058,7 @@ impl FolioApp {
             || self.kill_ring_picker.is_some()
             || self.chrome.settings_open()
             || self.autocomplete.is_some()
+            || self.block_export_menu.is_some()
             || self.selection_toolbar.link_editor_open
     }
 
@@ -1071,6 +1073,7 @@ impl FolioApp {
             self.clear_active_block_selection();
             return self.focus_editor();
         } else if self.context_menu.take().is_some()
+            || self.block_export_menu.take().is_some()
             || self.insert_picker.take().is_some()
             || self.command_palette.take().is_some()
         {

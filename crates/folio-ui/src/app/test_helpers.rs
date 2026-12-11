@@ -322,6 +322,20 @@ impl FolioApp {
         });
     }
 
+    /// Appends a `BibliographyEntry` block to the active document for deterministic UI tests.
+    pub fn append_bibliography_entry_in_active_pane(&mut self, cite_key: &str, text: &str) {
+        let pane_id = self.workspace.focused_pane;
+        let data = BlockData::BibliographyEntry {
+            cite_key: cite_key.to_owned(),
+            text: folio_core::BlockText::from(text),
+        };
+        let _ = self.edit_pane_doc_and_refresh(pane_id, |tab, doc| {
+            let idx = doc.block_count();
+            let cur = tab.session.cursor;
+            let _ = doc.insert_block(idx, data, cur);
+        });
+    }
+
     /// Edits an `Image` or `Table` block's transient `raw_edit` buffer directly and routes
     /// `DocumentSignal::DocumentMutated`.
     pub fn edit_block_raw_transient(

@@ -507,6 +507,10 @@ impl ModelDoc {
         let uid = self.alloc_uid();
         let next_text = if target == BlockType::Divider {
             String::new()
+        } else if target == BlockType::Todo {
+            folio_core::BlockData::todo(&self.blocks[block_idx].text)
+                .editable_text()
+                .into_owned()
         } else {
             self.blocks[block_idx].text.clone()
         };

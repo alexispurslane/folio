@@ -1,5 +1,6 @@
 //! Recursive split-pane tree rendering, leaf document surfaces, block hover chrome, and drag overlays.
 
+use super::block_export::BlockExportKind;
 use super::{FolioApp, Message};
 use crate::doc_widget::{DocumentWidget, DocumentWidgetFlags, LiveTabModel, UnclampedPin};
 use crate::icons;
@@ -322,6 +323,7 @@ impl FolioApp {
             || self.command_palette.is_some()
             || self.context_menu.is_some()
             || self.block_menu.is_some()
+            || self.block_export_menu.is_some()
             || self.input.shift_held;
         if chrome_blocked {
             return out;
@@ -332,7 +334,7 @@ impl FolioApp {
         if hp != pane_id {
             return out;
         }
-        let (br, vp_h) = active_tab_arc
+        let (br, first_bib_rect, vp_h) = active_tab_arc
             .and_then(|arc| arc.lock().ok())
             .map(|t| {
                 let found = t
@@ -341,19 +343,39 @@ impl FolioApp {
                     .copied()
                     .find(|r| r.block_idx == cached_br.block_idx)
                     .unwrap_or(cached_br);
-                (found, t.last_viewport_height)
+                let first_bib = t
+                    .visible_blocks
+                    .iter()
+                    .copied()
+                    .find(|r| r.block_type == BlockType::BibliographyEntry);
+                (found, first_bib, t.last_viewport_height)
             })
-            .unwrap_or((cached_br, 800.0));
+            .unwrap_or((cached_br, None, 800.0));
 
-        if br.block_type == BlockType::BibliographyEntry
-            || br.y + br.height <= 12.0
-            || br.height <= 4.0
-        {
+        if br.y + br.height <= 12.0 || br.height <= 4.0 {
+            return out;
+        }
+
+        if br.block_type == BlockType::BibliographyEntry {
+            let anchor = first_bib_rect.unwrap_or(br);
+            out.push(self.view_block_export_trigger(
+                pane_id,
+                anchor,
+                vp_h,
+                BlockExportKind::Bibliography,
+            ));
             return out;
         }
 
         if br.block_type == BlockType::Image {
             out.push(self.view_replace_image_button(pane_id, br, vp_h, visible_images));
+        } else if br.block_type == BlockType::Table {
+            out.push(self.view_block_export_trigger(
+                pane_id,
+                br,
+                vp_h,
+                BlockExportKind::Table,
+            ));
         }
         if br.y + br.height >= 24.0 {
             out.push(self.view_block_insert_bar(pane_id, br));
@@ -478,6 +500,7 @@ impl FolioApp {
             && self.autocomplete.is_none()
             && self.insert_picker.is_none()
             && self.block_menu.is_none()
+            && self.block_export_menu.is_none()
             && self.context_menu.is_none()
             && let Some((cp, ref cit)) = self.hovered_citation
             && cp == pane_id
@@ -530,6 +553,13 @@ impl FolioApp {
                 .y(py)
                 .into(),
             );
+        }
+
+        if let Some(menu) = self.block_export_menu
+            && menu.pane_id == pane_id
+        {
+            out.push(dismiss_backdrop());
+            out.push(self.view_block_export_dropdown(menu, vp_w, vp_h));
         }
 
         if let Some(tab_arc) = active_tab_arc
@@ -588,6 +618,7 @@ impl FolioApp {
             || self.kill_ring_picker.is_some()
             || self.command_palette.is_some()
             || self.insert_picker.is_some()
+            || self.block_export_menu.is_some()
             || self.context_menu.is_some()
         {
             return None;
