@@ -602,15 +602,6 @@ impl FolioApp {
             out.push(gripper);
         }
 
-        if let Some(ref cm) = self.context_menu
-            && cm.pane_id == pane_id
-        {
-            out.push(dismiss_backdrop());
-            let px = cm.x.clamp(12.0, (vp_w - 220.0).max(12.0));
-            let py = cm.y.clamp(12.0, (vp_h - 270.0).max(12.0));
-            out.push(pin(opaque(self.view_context_menu(cm))).x(px).y(py).into());
-        }
-
         let can_drop_onto_pane = self.dragging_tab.as_ref().is_some_and(|drag| {
             drag.from_pane != pane_id
                 || self

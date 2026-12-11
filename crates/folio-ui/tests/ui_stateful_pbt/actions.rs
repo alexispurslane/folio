@@ -197,6 +197,16 @@ pub enum ContextOpKind {
     SelectAll,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum LinkActionChoice {
+    ExternalUrl(usize),
+    RelativeFixture(usize),
+    AbsoluteFixture(usize),
+    FileUriFixture(usize),
+    BinaryPdf,
+    MissingRelative,
+}
+
 /// Unified operation AST covering all coupled headless inputs across Folio.
 #[derive(Debug, Clone)]
 pub enum UiAction {
@@ -228,6 +238,8 @@ pub enum UiAction {
     CloseTabKeyboard,
     CloseCurrentPane,
     KeepOnlyCurrentPane,
+    HoverLink(Option<usize>),
+    ActivateLink(LinkActionChoice),
 
     // --- Core block & text editing ---
     TypeInBlock {
@@ -768,6 +780,18 @@ fn arb_workspace_and_tiling_action() -> impl Strategy<Value = UiAction> {
         2 => Just(UiAction::CloseTabKeyboard),
         1 => Just(UiAction::CloseCurrentPane),
         1 => Just(UiAction::KeepOnlyCurrentPane),
+        3 => arb_link_action_choice().prop_map(UiAction::ActivateLink),
+    ]
+}
+
+fn arb_link_action_choice() -> impl Strategy<Value = LinkActionChoice> {
+    prop_oneof![
+        2 => (0usize..2).prop_map(LinkActionChoice::ExternalUrl),
+        3 => (0usize..FIXTURES.len()).prop_map(LinkActionChoice::RelativeFixture),
+        2 => (0usize..FIXTURES.len()).prop_map(LinkActionChoice::AbsoluteFixture),
+        2 => (0usize..FIXTURES.len()).prop_map(LinkActionChoice::FileUriFixture),
+        2 => Just(LinkActionChoice::BinaryPdf),
+        2 => Just(LinkActionChoice::MissingRelative),
     ]
 }
 
@@ -809,6 +833,11 @@ fn arb_chrome_action() -> impl Strategy<Value = UiAction> {
         ]
         .prop_map(UiAction::SelectSettingsTab),
         3 => arb_typo_mutation().prop_map(UiAction::MutateSetting),
+        2 => prop_oneof![
+            Just(None),
+            (0usize..3).prop_map(Some),
+        ]
+        .prop_map(UiAction::HoverLink),
         3 => Just(UiAction::PressEscape),
     ]
 }

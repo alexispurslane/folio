@@ -1106,8 +1106,8 @@ fn has_dismissable_overlay_tracks_every_dismissable_modal_and_popup() {
         ("context_menu", Box::new(move |a| {
             let _ = a.update(Message::Document(DocumentSignal::ContextMenuRequested {
                 pane_id: pane.0,
-                pane_local_x: 40.0,
-                pane_local_y: 40.0,
+                window_x: 40.0,
+                window_y: 80.0,
                 has_selection: false,
                 click_pos: DocPos::new(0, 0),
             }));

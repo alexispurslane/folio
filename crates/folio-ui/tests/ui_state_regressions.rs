@@ -2141,3 +2141,154 @@ fn tonal_focus_side_panels_omit_titlebar_and_active_pane_seams_but_mark_recessed
         assert!((right_seam.width - 1.0).abs() < 0.2);
     }
 }
+
+#[test]
+fn hovering_same_link_after_modal_dismissal_restores_status_hud_preview() {
+    use folio_ui::VisibleLinkRect;
+    use iced::{Event, Point, Size, mouse};
+    use iced_test::{Simulator, selector};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let doc = tmp.path().join("links.md");
+    fs::write(&doc, "# Links\n\nVisit [Folio](https://folio.dev/docs).\n").expect("write");
+
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![doc]);
+    let pane_id = app.workspace.focused_pane;
+    app.set_visible_links_for_tests(vec![VisibleLinkRect {
+        block_idx: 1,
+        raw_range: 6..36,
+        target: "https://folio.dev/docs".into(),
+        x: 32.0,
+        y: 32.0,
+        width: 120.0,
+        height: 22.0,
+    }]);
+
+    let canvas = {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        sim.find(selector::id(format!("workspace-pane-canvas-{}", pane_id.0)))
+            .expect("canvas")
+            .bounds()
+    };
+    let hover_pt = Point::new(canvas.x + 80.0, canvas.y + 42.0);
+
+    let hover_once = |app: &mut FolioApp| {
+        let msgs: Vec<Message> = {
+            let mut sim = Simulator::with_size(
+                iced::Settings::default(),
+                Size::new(1280.0, 800.0),
+                app.view(),
+            );
+            sim.point_at(hover_pt);
+            let _ = sim.simulate([Event::Mouse(mouse::Event::CursorMoved {
+                position: hover_pt,
+            })]);
+            sim.into_messages().collect()
+        };
+        for m in msgs {
+            let _ = app.update(m);
+        }
+    };
+
+    hover_once(&mut app);
+    assert_eq!(app.hovered_link(), Some((pane_id, "https://folio.dev/docs")));
+
+    let _ = app.update(Message::Palette(folio_ui::PaletteMessage::Open));
+    assert_eq!(app.hovered_link(), None);
+    let _ = app.update(Message::DismissOverlay);
+
+    hover_once(&mut app);
+    assert_eq!(
+        app.hovered_link(),
+        Some((pane_id, "https://folio.dev/docs")),
+        "hovering the same link after closing a modal must re-publish status HUD preview"
+    );
+}
+
+#[test]
+fn context_menu_open_link_stays_clickable_in_short_vertically_split_pane() {
+    use folio_core::DocPos;
+    use folio_ui::DropZone;
+    use iced::Size;
+    use iced_test::{Simulator, selector};
+    use std::sync::Mutex;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let a = tmp.path().join("a.md");
+    let b = tmp.path().join("b.md");
+    let c = tmp.path().join("c.md");
+    fs::write(&a, "# A\n\nAlpha [LinkA](https://folio.dev/a).\n").expect("write a");
+    fs::write(&b, "# B\n\nBeta [LinkB](https://folio.dev/b).\n").expect("write b");
+    fs::write(&c, "# C\n\nGamma [CtxLink](https://folio.dev/ctx-split).\n").expect("write c");
+
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![a, b, c]);
+    let opened: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&opened);
+    app.set_external_opener(Arc::new(move |url: &str| {
+        sink.lock().expect("lock").push(url.to_owned());
+    }));
+
+    // Split vertically twice via Top so the top leaf pane is only ~155 px tall.
+    let p1 = app.workspace.focused_pane;
+    let _ = app.update(Message::TabDragStart(p1, 2, "c.md".into()));
+    let _ = app.update(Message::TabDropOn(p1, DropZone::Top));
+    let p2 = app.workspace.focused_pane;
+    let _ = app.update(Message::TabDragStart(p1, 1, "b.md".into()));
+    let _ = app.update(Message::TabDropOn(p2, DropZone::Top));
+    let top_pane = app.workspace.focused_pane;
+    let _ = app.update(Message::SelectTab(p2, 0));
+    let _ = app.update(Message::SelectTab(top_pane, 0));
+
+    app.insert_text_in_active_pane(" [CtxLink](https://folio.dev/ctx-split)");
+    let (block_idx, offset) = app
+        .inspect_ui_state()
+        .active_doc_blocks
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(bi, (_, txt))| txt.find("[CtxLink]").map(|off| (bi, off + 2)))
+        .expect("link in top pane");
+
+    let _ = app.update(Message::Document(DocumentSignal::ContextMenuRequested {
+        pane_id: top_pane.0,
+        window_x: 121.0,
+        window_y: 189.0,
+        has_selection: false,
+        click_pos: DocPos::new(block_idx, offset),
+    }));
+
+    let msgs: Vec<Message> = {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        let canvas = sim
+            .find(selector::id(format!("workspace-pane-canvas-{}", top_pane.0)))
+            .expect("top pane canvas")
+            .bounds();
+        let item = sim.find("Open link").expect("Open link row visible");
+        let b = item.bounds();
+        let vb = item.visible_bounds();
+        sim.point_at(b.center());
+        let _ = sim.simulate(iced_test::simulator::click());
+        let collected: Vec<_> = sim.into_messages().collect();
+        assert!(
+            !collected.is_empty(),
+            "Open link click emitted zero messages (canvas={canvas:?}, item_bounds={b:?}, item_visible={vb:?})"
+        );
+        collected
+    };
+    for m in msgs {
+        let _ = app.update(m);
+    }
+    assert_eq!(
+        opened.lock().expect("lock").as_slice(),
+        &["https://folio.dev/ctx-split"]
+    );
+}
+

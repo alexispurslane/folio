@@ -74,7 +74,17 @@ pub fn parse_inlines(text: &str, start_offset: usize) -> Vec<InlineSpan> {
                 }
             }
             b'<' => {
-                if let Some(span) = try_parse_underline_span(text, i) {
+                if let Some(span) =
+                    try_parse_underline_span(text, i).or_else(|| try_parse_angle_autolink(text, i))
+                {
+                    i = span.raw_range.end;
+                    spans.push(span);
+                } else {
+                    i += 1;
+                }
+            }
+            b'h' | b'H' | b'f' | b'F' => {
+                if let Some(span) = try_parse_bare_autolink(text, bytes, i) {
                     i = span.raw_range.end;
                     spans.push(span);
                 } else {
@@ -123,6 +133,96 @@ fn try_parse_underline_span(text: &str, i: usize) -> Option<InlineSpan> {
         }
     }
     None
+}
+
+fn try_parse_angle_autolink(text: &str, i: usize) -> Option<InlineSpan> {
+    let rest = text.get(i + 1..)?;
+    let close_rel = rest.find('>')?;
+    let inner = &rest[..close_rel];
+    if inner.is_empty()
+        || inner.contains('<')
+        || inner.bytes().any(|b| b.is_ascii_whitespace())
+    {
+        return None;
+    }
+    let valid_scheme = ["https://", "http://", "file:", "mailto:"].iter().any(|p| {
+        inner
+            .get(..p.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(p))
+            && inner.len() > p.len()
+    });
+    if !valid_scheme {
+        return None;
+    }
+    let content_start = i + 1;
+    let content_end = content_start + close_rel;
+    Some(InlineSpan {
+        raw_range: i..(content_end + 1),
+        content_range: content_start..content_end,
+        kind: InlineKind::Link {
+            url: inner.to_owned(),
+        },
+    })
+}
+
+fn try_parse_bare_autolink(text: &str, bytes: &[u8], i: usize) -> Option<InlineSpan> {
+    if text[..i]
+        .chars()
+        .next_back()
+        .is_some_and(char::is_alphanumeric)
+    {
+        return None;
+    }
+    let rest = &text[i..];
+    let prefix_len = ["https://", "http://", "file://"].iter().find_map(|p| {
+        rest.get(..p.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(p))
+            .then_some(p.len())
+    })?;
+    let mut end = i + prefix_len;
+    while end < bytes.len()
+        && !bytes[end].is_ascii_whitespace()
+        && !matches!(bytes[end], b'<' | b'>' | b'"' | b'\'')
+    {
+        end += 1;
+    }
+    let trimmed_end = trim_bare_url_end(text, i, end);
+    if trimmed_end <= i + prefix_len {
+        return None;
+    }
+    Some(InlineSpan {
+        raw_range: i..trimmed_end,
+        content_range: i..trimmed_end,
+        kind: InlineKind::Link {
+            url: text[i..trimmed_end].to_owned(),
+        },
+    })
+}
+
+fn trim_bare_url_end(text: &str, start: usize, mut end: usize) -> usize {
+    let bytes = text.as_bytes();
+    while let Some(&last) = bytes[start..end].last() {
+        if matches!(last, b'.' | b',' | b'!' | b'?' | b':' | b';' | b'\'' | b'"') {
+            end -= 1;
+            continue;
+        }
+        let unmatched_closer = match last {
+            b')' => count_byte(&bytes[start..end], b')') > count_byte(&bytes[start..end], b'('),
+            b']' => count_byte(&bytes[start..end], b']') > count_byte(&bytes[start..end], b'['),
+            b'}' => count_byte(&bytes[start..end], b'}') > count_byte(&bytes[start..end], b'{'),
+            _ => false,
+        };
+        if unmatched_closer {
+            end -= 1;
+            continue;
+        }
+        break;
+    }
+    end
+}
+
+fn count_byte(slice: &[u8], target: u8) -> usize {
+    slice.iter().filter(|&&b| b == target).count()
 }
 
 fn try_parse_code_span(bytes: &[u8], i: usize, tick_count: usize) -> Option<InlineSpan> {

@@ -47,6 +47,13 @@ impl FolioApp {
         self.context_menu = None;
         self.block_drag = None;
         self.hovered_citation = None;
+        self.hovered_link = None;
+        for tab_arc in self.tab_models.values() {
+            if let Ok(mut tab) = tab_arc.lock() {
+                tab.hovered_citation = None;
+                tab.hovered_link = None;
+            }
+        }
         self.autocomplete = None;
         self.block_export_menu = None;
         self.selection_toolbar.reset();
@@ -133,6 +140,7 @@ impl FolioApp {
             session.pause();
         }
         self.hovered_block = None;
+        self.hovered_link = None;
         self.mark_editor_focused();
         self.sync_active_document_views();
     }
@@ -465,6 +473,13 @@ impl FolioApp {
             DocumentSignal::CitationHoverChanged { pane_id, hovered } => {
                 self.handle_citation_hover_changed(PaneId(pane_id), hovered)
             }
+            DocumentSignal::LinkHoverChanged { pane_id, target } => {
+                self.handle_link_hover_changed(PaneId(pane_id), target);
+                Task::none()
+            }
+            DocumentSignal::LinkActivated { pane_id, target } => {
+                self.handle_link_activated(PaneId(pane_id), &target)
+            }
             DocumentSignal::BlockDragMoved { window_y, .. } => {
                 self.update(Message::BlockDragMove(window_y))
             }
@@ -488,13 +503,13 @@ impl FolioApp {
             }
             DocumentSignal::ContextMenuRequested {
                 pane_id,
-                pane_local_x,
-                pane_local_y,
+                window_x,
+                window_y,
                 has_selection,
                 click_pos,
             } => self.handle_context_menu_requested(
                 PaneId(pane_id),
-                (pane_local_x, pane_local_y),
+                (window_x, window_y),
                 has_selection,
                 click_pos,
             ),
@@ -641,19 +656,19 @@ impl FolioApp {
     ) -> Task<Message> {
         let pane_changed = self.workspace.focused_pane != pid;
         self.workspace.focused_pane = pid;
-        self.insert_picker = None;
-        self.block_menu = None;
-        self.autocomplete = None;
+        self.dismiss_pane_popups();
         if pane_changed {
             self.sync_active_document_views();
         }
         let spell_hit = self.lookup_context_spell_hit(pid, click_pos);
+        let link_target = self.lookup_context_link_target(pid, click_pos);
         self.context_menu = Some(ContextMenuState {
             pane_id: pid,
             x: local_pos.0,
             y: local_pos.1,
             has_selection,
             spell_hit,
+            link_target,
         });
         Task::none()
     }

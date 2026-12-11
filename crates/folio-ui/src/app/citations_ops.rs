@@ -105,6 +105,37 @@ fn spawn_firefox_watcher(
     ))
 }
 
+pub(super) struct BackgroundBootServices {
+    pub(super) cite: CitationBackendBundle,
+    pub(super) sync_creds: Option<folio_cite::FirefoxSyncCredentials>,
+    pub(super) http_client: reqwest::Client,
+    pub(super) favicon_client: reqwest::Client,
+}
+
+pub(super) fn boot_background_services(
+    citations_db_path: Option<&std::path::Path>,
+    enable_firefox_watcher: bool,
+    load_sync_creds: bool,
+) -> BackgroundBootServices {
+    let cite = open_citation_backend(citations_db_path, enable_firefox_watcher);
+    let sync_creds = load_sync_creds
+        .then(folio_cite::FirefoxSyncCredentials::default_path)
+        .flatten()
+        .and_then(|p| folio_cite::FirefoxSyncCredentials::load(&p).ok().flatten());
+    let mk_client = |secs| {
+        reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(secs))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    };
+    BackgroundBootServices {
+        cite,
+        sync_creds,
+        http_client: mk_client(15),
+        favicon_client: mk_client(4),
+    }
+}
+
 pub(super) fn open_citation_backend(
     citations_db_path: Option<&std::path::Path>,
     enable_firefox_watcher: bool,

@@ -1079,6 +1079,50 @@ impl ReferenceUiModel {
         self.sync_search_after_context_change(self.search.focused_idx);
     }
 
+    /// Mirrors `FolioApp::open_local_link_path`: focuses an existing open tab matching the
+    /// canonical target path (preferring the currently focused pane, then other panes in DFS
+    /// order), or opens a new tab in the focused pane if no tab currently holds that file.
+    pub fn open_or_focus_local_link(&mut self, path: PathBuf) {
+        if let Some((pid, idx)) = self.find_open_tab_for_path(&path) {
+            if let Some((tabs, active)) = self.layout.find_leaf_mut(pid)
+                && idx < tabs.len()
+            {
+                *active = idx;
+                self.focused_pane_id = pid;
+                self.sync_search_after_context_change(self.search.focused_idx);
+            }
+            return;
+        }
+        self.open_file(path);
+    }
+
+    fn find_open_tab_for_path(&self, path: &std::path::Path) -> Option<(usize, usize)> {
+        let target_canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let panes = self.layout.panes();
+        let ordered = panes
+            .iter()
+            .filter(|p| p.id == self.focused_pane_id)
+            .chain(panes.iter().filter(|p| p.id != self.focused_pane_id));
+        for pane in ordered {
+            for (idx, tid) in pane.tabs.iter().enumerate() {
+                let open_path = self
+                    .tab_docs
+                    .get(tid)
+                    .and_then(|id| self.docs.get(id))
+                    .and_then(|doc| doc.path.as_deref());
+                let Some(open_path) = open_path else {
+                    continue;
+                };
+                let open_canon =
+                    std::fs::canonicalize(open_path).unwrap_or_else(|_| open_path.to_path_buf());
+                if open_canon == target_canon {
+                    return Some((pane.id, idx));
+                }
+            }
+        }
+        None
+    }
+
     pub fn select_tab(&mut self, pane_dfs_idx: usize, tab_idx: usize) {
         let Some(pid) = self.pane_id_at_dfs(pane_dfs_idx) else {
             return;

@@ -348,6 +348,12 @@ fn assert_chrome_and_overlays_match(
             "step {step_idx} ({action:?}): citation autocomplete must stay closed when a modal or chrome input is active"
         );
     }
+    if open_modals > 0 || app.is_context_menu_open() {
+        assert!(
+            app.hovered_link().is_none(),
+            "step {step_idx} ({action:?}): hovered link preview must stay cleared when a modal or context menu is open"
+        );
+    }
     if app.active_autocomplete_snapshot().is_some() {
         assert!(
             app.active_cursor_has_valid_citation_trigger(),
@@ -979,6 +985,11 @@ fn assert_render_cache_matches(app: &FolioApp, snap: &FolioUiSnapshot, ctx: &Ste
             cached.block_rects.len(),
             uncached.block_rects.len(),
             "step {step_idx} ({action:?}): pane {:?} block_rects count diverged",
+            pane.pane_id
+        );
+        assert_eq!(
+            cached.link_rects, uncached.link_rects,
+            "step {step_idx} ({action:?}): pane {:?} cached link_rects diverged from fresh uncached render",
             pane.pane_id
         );
     }

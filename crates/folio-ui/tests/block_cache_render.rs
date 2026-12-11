@@ -142,6 +142,7 @@ fn renderer_promotes_worker_shaped_blocks_to_full_and_matches_uncached_scroll_qu
     assert_eq!(cached_scroll.rect_count, uncached_scroll.rect_count);
     assert_eq!(cached_scroll.quads.len(), uncached_scroll.quads.len());
     assert_eq!(cached_scroll.citation_rects, uncached_scroll.citation_rects);
+    assert_eq!(cached_scroll.link_rects, uncached_scroll.link_rects);
     for (a, b) in cached_scroll.quads.iter().zip(uncached_scroll.quads.iter()) {
         assert_eq!(a.kind, b.kind);
         assert_eq!(a.fg_color, b.fg_color);

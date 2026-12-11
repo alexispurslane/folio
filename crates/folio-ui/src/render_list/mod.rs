@@ -163,6 +163,19 @@ pub struct VisibleCitationRect {
     pub height: f32,
 }
 
+/// Viewport geometry for one unfocused inline link span (Markdown link or autolink), used for
+/// pointer hover previews and direct single-click navigation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VisibleLinkRect {
+    pub block_idx: usize,
+    pub raw_range: Range<usize>,
+    pub target: String,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
 /// Deterministic pane-local `(x, y, width, height)` geometry for the Wikipedia-style inline
 /// citation hover card so both pointer sticky-apron hit-testing and UI card pinning agree exactly.
 pub fn citation_popup_rect(
@@ -328,6 +341,7 @@ pub struct PreparedDocumentFrame {
     pub image_rects: Vec<VisibleImageRect>,
     pub video_rects: Vec<VisibleVideoRect>,
     pub citation_rects: Vec<VisibleCitationRect>,
+    pub link_rects: Vec<VisibleLinkRect>,
     pub selection_viewport_rect: Option<Rect>,
     pub caret_viewport_rect: Rect,
     pub target_scroll_y: f64,
@@ -363,14 +377,26 @@ pub struct LocalCitationRect {
     pub height: f32,
 }
 
+/// Block-local inline link bounding box in logical pixels relative to `(origin_x, origin_y)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocalLinkRect {
+    pub raw_range: Range<usize>,
+    pub target: String,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
 /// Cached `Full` stage payload for one inactive prose block: block-local GPU quads (emitted at
-/// `(origin_x_frac / scale, 0.0)`) and local inline citation rects.
+/// `(origin_x_frac / scale, 0.0)`), local inline citation rects, and local inline link rects.
 #[derive(Debug, Clone)]
 pub struct CachedBlockQuads {
     pub quads: Vec<GpuQuad>,
     pub glyph_count: usize,
     pub rect_count: usize,
     pub citation_rects: Vec<LocalCitationRect>,
+    pub link_rects: Vec<LocalLinkRect>,
 }
 
 /// Application-wide three-state progressive block cache shared between `HeightConvergenceWorker`
@@ -433,6 +459,7 @@ struct FrameContext<'a, F> {
     image_rects: Vec<VisibleImageRect>,
     video_rects: Vec<VisibleVideoRect>,
     citation_rects: Vec<VisibleCitationRect>,
+    link_rects: Vec<VisibleLinkRect>,
     selection_viewport_rect: Option<Rect>,
     caret_viewport_rect: Rect,
 }
@@ -619,6 +646,7 @@ where
         image_rects: Vec::new(),
         video_rects: Vec::new(),
         citation_rects: Vec::new(),
+        link_rects: Vec::new(),
         selection_viewport_rect: None,
         caret_viewport_rect: Rect {
             x: margin_x,
@@ -657,6 +685,7 @@ where
         image_rects: ctx.image_rects,
         video_rects: ctx.video_rects,
         citation_rects: ctx.citation_rects,
+        link_rects: ctx.link_rects,
         selection_viewport_rect: ctx.selection_viewport_rect,
         caret_viewport_rect: ctx.caret_viewport_rect,
         target_scroll_y: effective_scroll,

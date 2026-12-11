@@ -190,7 +190,8 @@ impl FolioApp {
             | Message::ContextSelectAll
             | Message::ContextUndo
             | Message::ContextRedo
-            | Message::ContextInsertCitation => self.update_context_menu(message),
+            | Message::ContextInsertCitation
+            | Message::ContextOpenLink(_, _) => self.update_context_menu(message),
 
             Message::SelectionFormat(action) => self.update_selection_format(action),
             Message::BlockExport(action) => self.update_block_export(action),

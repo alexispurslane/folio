@@ -708,15 +708,29 @@ fn bibliography_entry_renders_with_hanging_indent_and_no_blinking_caret() {
 
     // Focused BibliographyEntry must draw its left accent bar outside the text column
     // (x < bib_rect.x), NOT an inline text caret inside the text column (x >= bib_rect.x).
+    // Bare URLs inside bibliography entries render with 1 px accent underlines (height < 4 px)
+    // and emit clickable `link_rects`.
     let palette = PaperTheme::PaperLight.palette();
     let inline_caret_quads = frame
         .quads
         .iter()
-        .filter(|q| q.kind == 0 && q.fg_color == palette.caret && q.pos_size[0] >= bib_rect.x - 1.0)
+        .filter(|q| {
+            q.kind == 0
+                && q.fg_color == palette.caret
+                && q.pos_size[0] >= bib_rect.x - 1.0
+                && q.pos_size[3] >= 10.0
+        })
         .count();
     assert_eq!(
         inline_caret_quads, 0,
         "BibliographyEntry must not draw an inline blinking caret"
+    );
+    assert!(
+        frame
+            .link_rects
+            .iter()
+            .any(|l| l.target == "https://example.org/elements-of-typographic-style"),
+        "bare URL in BibliographyEntry must emit a clickable link rect"
     );
     let accent_bars = frame
         .quads

@@ -782,6 +782,10 @@ impl FolioApp {
             Message::ContextUndo => self.run_context_command(EditorCommand::Undo, true),
             Message::ContextRedo => self.run_context_command(EditorCommand::Redo, true),
             Message::ContextInsertCitation => self.insert_citation_trigger_in_focused_pane(),
+            Message::ContextOpenLink(pane_id, target) => {
+                self.context_menu = None;
+                self.handle_link_activated(pane_id, &target)
+            }
             _ => Task::none(),
         }
     }

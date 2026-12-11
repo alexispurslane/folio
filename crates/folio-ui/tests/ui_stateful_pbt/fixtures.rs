@@ -9,7 +9,7 @@ use folio_ui::app::{FolioApp, FolioBootConfig};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Once, OnceLock};
+use std::sync::{Arc, Mutex, Once, OnceLock};
 
 use crate::model::{DiskFileMap, ModelBlock};
 
@@ -417,6 +417,7 @@ pub fn build_large_fixture_content() -> (String, Vec<ModelBlock>) {
 pub struct FixturePaths {
     pub fixtures: Vec<PathBuf>,
     pub large_fixture: Option<PathBuf>,
+    pub pdf_fixture: PathBuf,
     pub save_paths: Vec<PathBuf>,
     pub settings_path: PathBuf,
     pub personal_dict_path: PathBuf,
@@ -448,6 +449,8 @@ pub fn setup_fixtures(
     } else {
         None
     };
+    let pdf_fixture = dir.join("spec.pdf");
+    fs::write(&pdf_fixture, b"%PDF-1.7\n\x00binary-fixture").expect("write binary pdf fixture");
     let save_paths = (0..SAVE_SLOT_COUNT)
         .map(|slot| dir.join(format!("saved-{slot}.folio")))
         .collect();
@@ -459,6 +462,7 @@ pub fn setup_fixtures(
         FixturePaths {
             fixtures: fixture_paths,
             large_fixture,
+            pdf_fixture,
             save_paths,
             settings_path,
             personal_dict_path,
@@ -469,6 +473,15 @@ pub fn setup_fixtures(
     )
 }
 
+pub fn install_opener_recorder(app: &mut FolioApp) -> Arc<Mutex<Vec<String>>> {
+    let opened = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&opened);
+    app.set_external_opener(Arc::new(move |target: &str| {
+        sink.lock().expect("opener lock").push(target.to_owned());
+    }));
+    opened
+}
+
 pub fn boot_headless_app(
     settings_path: PathBuf,
     personal_dict_path: PathBuf,
@@ -476,7 +489,7 @@ pub fn boot_headless_app(
     cli_paths: Vec<PathBuf>,
 ) -> FolioApp {
     let personal_dict = PersonalDictionary::load_from_path(&personal_dict_path);
-    let (app, _task) = FolioApp::boot_with_config(FolioBootConfig {
+    let (mut app, _task) = FolioApp::boot_with_config(FolioBootConfig {
         fonts: shared_fonts(),
         spell_dict: shared_spell_dict(),
         personal_dict,
@@ -486,5 +499,6 @@ pub fn boot_headless_app(
         enable_firefox_watcher: false,
         load_sync_creds: false,
     });
+    app.set_external_opener(Arc::new(|_| {}));
     app
 }

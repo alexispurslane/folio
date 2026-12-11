@@ -7,12 +7,15 @@ use super::{
     FolioApp, InsertPickerState, KillRingPickerState, Message,
 };
 use crate::block_picker::{BLOCK_MENU_SEARCH_ID, INSERT_PICKER_SEARCH_ID, rank_block_types};
+use crate::doc_widget::UnclampedPin;
 use crate::kit;
 use crate::render_list::VisibleCitationRect;
 use crate::workspace::DocId;
 use folio_cite::{BookmarkCitation, CitationKind};
 use folio_core::{BlockType, KeymapMode};
-use iced::widget::{Id, button, column, container, opaque, row, scrollable, space, text};
+use iced::widget::{
+    Id, button, column, container, mouse_area, opaque, row, scrollable, space, stack, text,
+};
 use iced::{Alignment, Element, Length};
 
 fn format_fallback_citation_text(r: &BookmarkCitation) -> String {
@@ -541,6 +544,23 @@ impl FolioApp {
             .into()
     }
 
+    pub(super) fn view_context_menu_overlay<'a>(
+        &'a self,
+        cm: &'a ContextMenuState,
+    ) -> Element<'a, Message> {
+        let backdrop = mouse_area(
+            container(space::horizontal())
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .on_press(Message::DismissOverlay);
+        let menu = UnclampedPin::clamped(opaque(self.view_context_menu(cm)), cm.x, cm.y, 12.0);
+        stack![backdrop, menu]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
     pub(super) fn view_context_menu<'a>(
         &'a self,
         cm: &'a ContextMenuState,
@@ -574,6 +594,16 @@ impl FolioApp {
 
         let is_emacs = self.keymap_mode == KeymapMode::Emacs;
         let mut items = column![].spacing(2);
+
+        if let Some(ref target) = cm.link_target {
+            items = items
+                .push(menu_item(
+                    "Open link",
+                    "",
+                    Some(Message::ContextOpenLink(cm.pane_id, target.clone())),
+                ))
+                .push(kit::hairline_h(p.border));
+        }
 
         if let Some(ref hit) = cm.spell_hit {
             if hit.suggestions.is_empty() {

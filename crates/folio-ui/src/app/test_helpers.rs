@@ -34,6 +34,15 @@ impl FolioApp {
         self.open_path_in_pane(pane, path)
     }
 
+    /// Seeds visible link rectangles on the active tab model for headless simulator click/hover tests.
+    pub fn set_visible_links_for_tests(&mut self, links: Vec<crate::render_list::VisibleLinkRect>) {
+        if let Some(tab_arc) = self.active_tab_model()
+            && let Ok(mut tab) = tab_arc.lock()
+        {
+            tab.visible_links = links;
+        }
+    }
+
     /// Writes the active document directly to `path` without opening an OS file dialog.
     pub fn save_active_document_to_path(&mut self, path: PathBuf) -> Result<(), String> {
         let Some(doc_id) = self.active_doc_id() else {
@@ -605,6 +614,18 @@ impl FolioApp {
     /// Returns `true` when the Spotlight Command Palette overlay is open.
     pub fn is_command_palette_open(&self) -> bool {
         self.command_palette.is_some()
+    }
+
+    /// Returns `true` when the editor right-click context menu is open.
+    pub fn is_context_menu_open(&self) -> bool {
+        self.context_menu.is_some()
+    }
+
+    /// Returns the pane and target URL of the currently hovered unfocused link, if any.
+    pub fn hovered_link(&self) -> Option<(PaneId, &str)> {
+        self.hovered_link
+            .as_ref()
+            .map(|(pid, target)| (*pid, target.as_str()))
     }
 
     /// Returns the live right-sidebar Library search query string.

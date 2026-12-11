@@ -7,6 +7,7 @@ mod block_export;
 mod citations_ops;
 mod document_ops;
 mod inspector_view;
+mod link_ops;
 mod overlays;
 mod palette_view;
 mod search_ops;
@@ -48,7 +49,7 @@ use crate::theme::PaperTheme;
 use crate::wgpu_doc::SharedGlyphAtlas;
 use crate::workspace::{DocId, DropZone, PaneId, PaneRect, TabId, WorkspaceLayout};
 use arc_swap::ArcSwap;
-use citations_ops::{FaviconQueue, StoreWriteOp, open_citation_backend};
+use citations_ops::{FaviconQueue, StoreWriteOp};
 use crossbeam_channel::Sender;
 use folio_cite::{
     BibliographyPlacement, CitationDocConfig, CitationKind, CitationSearchIndex, CitationStore,
@@ -412,6 +413,7 @@ pub(super) struct ContextMenuState {
     pub(super) y: f32,
     pub(super) has_selection: bool,
     pub(super) spell_hit: Option<ContextSpellHit>,
+    pub(super) link_target: Option<String>,
 }
 
 /// Centered modal editor state for editing a stored citation's full scholarly metadata.
@@ -661,6 +663,7 @@ pub enum Message {
     ContextUndo,
     ContextRedo,
     ContextInsertCitation,
+    ContextOpenLink(PaneId, String),
 
     // Autocomplete & enrichment
     AcceptAutocompleteIndex(usize),
@@ -809,6 +812,8 @@ pub struct FolioApp {
     pub(super) hovered_drop: Option<(PaneId, DropZone)>,
     pub(super) hovered_block: Option<(PaneId, VisibleBlockRect)>,
     pub(super) hovered_citation: Option<(PaneId, VisibleCitationRect)>,
+    pub(super) hovered_link: Option<(PaneId, String)>,
+    pub(super) external_opener: Option<link_ops::ExternalOpener>,
     pub(super) block_drag: Option<BlockDragState>,
     pub(super) insert_picker: Option<InsertPickerState>,
     pub(super) block_menu: Option<BlockMenuState>,
@@ -1094,25 +1099,23 @@ impl FolioApp {
             .unwrap_or_default();
         let initial_typo = settings.to_typography_config();
         let index_hub = DocumentIndexHub::new();
-        let (init, (cite, sync_creds, http_client, favicon_client)) = std::thread::scope(|s| {
+        let (init, bg) = std::thread::scope(|s| {
             let bg = s.spawn(|| {
-                let cite =
-                    open_citation_backend(citations_db_path.as_deref(), enable_firefox_watcher);
-                let sync_creds = load_sync_creds
-                    .then(FirefoxSyncCredentials::default_path)
-                    .flatten()
-                    .and_then(|p| FirefoxSyncCredentials::load(&p).ok().flatten());
-                let mk_client = |secs| {
-                    reqwest::Client::builder()
-                        .timeout(Duration::from_secs(secs))
-                        .build()
-                        .unwrap_or_else(|_| reqwest::Client::new())
-                };
-                (cite, sync_creds, mk_client(15), mk_client(4))
+                citations_ops::boot_background_services(
+                    citations_db_path.as_deref(),
+                    enable_firefox_watcher,
+                    load_sync_creds,
+                )
             });
             let init = build_initial_document(&cli_paths, &settings, &index_hub);
             (init, bg.join().expect("boot background services"))
         });
+        let citations_ops::BackgroundBootServices {
+            cite,
+            sync_creds,
+            http_client,
+            favicon_client,
+        } = bg;
 
         let services = build_render_services(RenderServicesInit {
             index_hub,
@@ -1192,6 +1195,8 @@ impl FolioApp {
             hovered_drop: None,
             hovered_block: None,
             hovered_citation: None,
+            hovered_link: None,
+            external_opener: None,
             block_drag: None,
             insert_picker: None,
             block_menu: None,

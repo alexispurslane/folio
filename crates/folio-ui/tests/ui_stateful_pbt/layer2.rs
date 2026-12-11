@@ -4,18 +4,21 @@
 //! shortcuts, and `typewrite` events (zero direct `app.update` or buffer shortcuts).
 
 use crate::actions::{SimDropZone, arb_placement};
-use crate::fixtures::{boot_headless_app, ensure_cpu_simulator_backend, env_cases, setup_fixtures};
+use crate::fixtures::{
+    FixturePaths, boot_headless_app, ensure_cpu_simulator_backend, env_cases,
+    install_opener_recorder, setup_fixtures,
+};
 use folio_cite::{BibliographyPlacement, CitationStyle};
-use folio_core::KeymapMode;
+use folio_core::{DocPos, KeymapMode};
 use folio_typo::AlignmentMode;
 use folio_ui::app::{FileMenuSubmenu, FolioApp, LeftDrawer, Message, RightDrawer, SettingsTab};
-use folio_ui::{PaneId, PaneRect, PaperTheme};
+use folio_ui::{DocumentSignal, PaneId, PaneRect, PaperTheme, VisibleLinkRect};
 use iced::{Event, Point, Rectangle, Settings as IcedSettings, Size, keyboard, mouse};
 use iced_test::Simulator;
 use proptest::prelude::*;
 use std::collections::HashSet;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 use tempfile::TempDir;
 
@@ -49,6 +52,7 @@ enum ViewInteraction {
         choice: usize,
         focus_source: PaletteFocusSource,
     },
+    HoverAndActivateUnfocusedLink(usize),
     EditActiveDocAndVerifyView(usize),
     PressEscapeKey,
 }
@@ -114,6 +118,7 @@ fn arb_view_interaction() -> impl Strategy<Value = ViewInteraction> {
                 focus_source,
             }),
         1 => (0usize..4).prop_map(ViewInteraction::EditActiveDocAndVerifyView),
+        2 => (0usize..3).prop_map(ViewInteraction::HoverAndActivateUnfocusedLink),
         1 => Just(ViewInteraction::PressEscapeKey),
     ]
 }
@@ -251,7 +256,7 @@ fn click_text_through_view(app: &mut FolioApp, label: &str) -> Result<Rectangle,
     let emitted = apply_messages(app, msgs);
     assert!(
         emitted > 0,
-        "clicking visible widget {label:?} at {:?} emitted zero Messages!",
+        "clicking visible widget {label:?} at {:?} (bounds={bounds:?}) emitted zero Messages!",
         bounds.center()
     );
     Ok(bounds)
@@ -435,11 +440,12 @@ fn assert_iced_view_reflects_app_state(app: &FolioApp, step: usize) {
         }
     }
 
-    assert_iced_hud_and_sidebars(&mut sim, &snap, step);
+    assert_iced_hud_and_sidebars(&mut sim, app, &snap, step);
 }
 
 fn assert_iced_hud_and_sidebars(
     sim: &mut iced_test::Simulator<'_, Message>,
+    app: &FolioApp,
     snap: &folio_ui::app::FolioUiSnapshot,
     step: usize,
 ) {
@@ -463,6 +469,12 @@ fn assert_iced_hud_and_sidebars(
             sim.find(expected_stats.as_str()).is_ok(),
             "step {step}: status HUD missing exact live stats {expected_stats:?}"
         );
+        if let Some((_, url)) = app.hovered_link() {
+            assert!(
+                sim.find(url).is_ok(),
+                "step {step}: status HUD missing hovered link preview {url:?}"
+            );
+        }
     } else {
         assert!(
             sim.find(iced_test::selector::id("status-hud")).is_err(),
@@ -1084,6 +1096,130 @@ fn run_command_palette_interaction(
     );
 }
 
+fn run_link_view_interaction(
+    app: &mut FolioApp,
+    paths: &FixturePaths,
+    opened_external: &Arc<Mutex<Vec<String>>>,
+    step: usize,
+    choice: usize,
+) {
+    dismiss_overlays_via_ui(app);
+    let pid = app.workspace.focused_pane;
+    let canvas_id = format!("workspace-pane-canvas-{}", pid.0);
+    let cb = {
+        let mut sim = build_sim(app);
+        sim.find(iced_test::selector::id(canvas_id))
+            .expect("focused pane canvas bounds")
+            .bounds()
+    };
+    let link_local_rect = (32.0, 32.0, 120.0, 22.0);
+    let click_pt = Point::new(cb.x + 80.0, cb.y + 42.0);
+    let before_ext = opened_external.lock().expect("opener lock").len();
+    match choice % 3 {
+        0 => {
+            let url = "https://folio.dev/layer2";
+            app.set_visible_links_for_tests(vec![VisibleLinkRect {
+                block_idx: 0,
+                raw_range: 0..url.len(),
+                target: url.to_owned(),
+                x: link_local_rect.0,
+                y: link_local_rect.1,
+                width: link_local_rect.2,
+                height: link_local_rect.3,
+            }]);
+            let hover_msgs: Vec<Message> = {
+                let mut sim = build_sim(app);
+                sim.point_at(click_pt);
+                let _ = sim.simulate([Event::Mouse(mouse::Event::CursorMoved {
+                    position: click_pt,
+                })]);
+                sim.into_messages().collect()
+            };
+            apply_messages(app, hover_msgs);
+            assert_eq!(
+                app.hovered_link(),
+                Some((pid, url)),
+                "step {step}: hovering an unfocused link must publish status HUD preview"
+            );
+            if app.inspect_ui_state().persisted_settings.show_status_bar {
+                let mut sim = build_sim(app);
+                assert!(
+                    sim.find(url).is_ok(),
+                    "step {step}: rendered status HUD must display hovered link target {url:?}"
+                );
+            }
+            let click_msgs: Vec<Message> = {
+                let mut sim = build_sim(app);
+                sim.point_at(click_pt);
+                let _ = sim.simulate(iced_test::simulator::click());
+                sim.into_messages().collect()
+            };
+            apply_messages(app, click_msgs);
+            let opened = opened_external.lock().expect("opener lock");
+            assert_eq!(opened.len(), before_ext + 1);
+            assert_eq!(opened.last().map(String::as_str), Some(url));
+        }
+        1 => {
+            let target_path = &paths.fixtures[2];
+            app.set_visible_links_for_tests(vec![VisibleLinkRect {
+                block_idx: 0,
+                raw_range: 0..10,
+                target: format!("file://{}", target_path.display()),
+                x: link_local_rect.0,
+                y: link_local_rect.1,
+                width: link_local_rect.2,
+                height: link_local_rect.3,
+            }]);
+            let click_msgs: Vec<Message> = {
+                let mut sim = build_sim(app);
+                sim.point_at(click_pt);
+                let _ = sim.simulate(iced_test::simulator::click());
+                sim.into_messages().collect()
+            };
+            apply_messages(app, click_msgs);
+            assert_eq!(
+                opened_external.lock().expect("opener lock").len(),
+                before_ext
+            );
+            let mut sim = build_sim(app);
+            assert!(
+                sim.find("gamma.md").is_ok(),
+                "step {step}: clicking a local file: link must open or focus gamma.md tab"
+            );
+        }
+        _ => {
+            let url = "https://folio.dev/ctx-menu";
+            let snippet = format!(" [CtxLink]({url})");
+            app.insert_text_in_active_pane(&snippet);
+            let (block_idx, offset) = app
+                .inspect_ui_state()
+                .active_doc_blocks
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(bi, (_, txt))| txt.find("[CtxLink]").map(|off| (bi, off + 2)))
+                .expect("inserted context link exists");
+            let _ = app.update(Message::Document(DocumentSignal::ContextMenuRequested {
+                pane_id: pid.0,
+                window_x: cb.x + 120.0,
+                window_y: cb.y + 120.0,
+                has_selection: false,
+                click_pos: DocPos::new(block_idx, offset),
+            }));
+            assert!(
+                app.hovered_link().is_none(),
+                "step {step}: opening right-click context menu must clear hovered link preview"
+            );
+            click_text_through_view(app, "Open link")
+                .expect("context menu must render clickable Open link item");
+            assert!(!app.is_context_menu_open());
+            let opened = opened_external.lock().expect("opener lock");
+            assert_eq!(opened.len(), before_ext + 1);
+            assert_eq!(opened.last().map(String::as_str), Some(url));
+        }
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig {
         cases: env_cases("FOLIO_PBT_L2_CASES", 24),
@@ -1110,6 +1246,7 @@ proptest! {
             paths.citations_db_path.clone(),
             vec![paths.fixtures[0].clone(), paths.fixtures[1].clone()],
         );
+        let opened_external = install_opener_recorder(&mut app);
         click_id_through_view(&mut app, "titlebar-toggle-right-panel")
             .expect("click right panel toggle");
         assert_iced_view_reflects_app_state(&app, 0);
@@ -1132,6 +1269,9 @@ proptest! {
                     zone,
                 } => {
                     run_tab_drag_interaction(&mut app, step, *target_pane_slot, *zone);
+                }
+                ViewInteraction::HoverAndActivateUnfocusedLink(choice) => {
+                    run_link_view_interaction(&mut app, &paths, &opened_external, step, *choice);
                 }
                 _ => run_sidebar_and_editor_interaction(&mut app, step, interaction),
             }

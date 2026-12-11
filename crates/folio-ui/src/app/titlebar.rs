@@ -72,6 +72,10 @@ impl FolioApp {
             layers = layers.push(self.view_window_resize_handles());
         }
 
+        if let Some(ref cm) = self.context_menu {
+            layers = layers.push(self.view_context_menu_overlay(cm));
+        }
+
         if self.chrome.file_menu_open() {
             layers = layers.push(self.view_file_menu());
         }
@@ -810,8 +814,10 @@ impl FolioApp {
                 format!("Drop '{}' on a tab bar or pane edge", drag.title),
                 true,
             )
+        } else if let Some((_, ref target)) = self.hovered_link {
+            (truncate(target, 72), true)
         } else {
-            (self.status_toast.clone(), false)
+            (truncate(&self.status_toast, 84), false)
         };
 
         let mut hud = row![
@@ -822,11 +828,12 @@ impl FolioApp {
         .align_y(Alignment::Center);
 
         if !transient.is_empty() {
-            hud = hud.push(text(transient).size(11.5).color(kit::rgba(if is_accent {
-                p.accent
-            } else {
-                p.muted_ink
-            })));
+            hud = hud.push(
+                text(transient)
+                    .size(11.5)
+                    .wrapping(text::Wrapping::None)
+                    .color(kit::rgba(if is_accent { p.accent } else { p.muted_ink })),
+            );
         }
 
         let inner_r = self.window_inner_radius();

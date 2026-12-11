@@ -14,7 +14,9 @@ mod search_model;
 
 use actions::{SwarmProfile, UiAction, arb_trace_for};
 use executor::{ActionCoverage, StepHarness, action_requires_settle, execute_step};
-use fixtures::{FIXTURES, boot_headless_app, env_cases, setup_fixtures};
+use fixtures::{
+    FIXTURES, boot_headless_app, env_cases, install_opener_recorder, setup_fixtures,
+};
 use folio_ui::settings::AppSettings;
 use model::ReferenceUiModel;
 use oracles::{StepCheckCtx, assert_app_matches_model};
@@ -70,6 +72,7 @@ fn should_verify_render_cache(action: &UiAction, is_large_doc: bool) -> bool {
             | UiAction::ContextRedo
             | UiAction::MutateSetting(_)
             | UiAction::PaletteRunCommand { .. }
+            | UiAction::ActivateLink(_)
             | UiAction::Relaunch { .. }
     )
 }
@@ -108,9 +111,11 @@ fn run_swarm_trace(
         Some(start_file),
     );
     app.set_palette_clock_secs(Some(model.palette_clock_secs));
+    let opened_external = install_opener_recorder(&mut app);
     let harness = StepHarness {
         paths: &paths,
         coverage,
+        opened_external: &opened_external,
     };
 
     assert_app_matches_model(

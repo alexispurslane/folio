@@ -18,7 +18,7 @@ use super::decorations::{
 };
 use super::{
     BlockQuadStyleKey, CachedBlockQuads, FocusDimmingMode, FrameContext, LocalCitationRect,
-    VisibleCitationRect,
+    LocalLinkRect, VisibleCitationRect, VisibleLinkRect,
 };
 
 /// Per-block metadata passed into prose rendering.
@@ -195,6 +195,7 @@ where
         },
         &mut ctx.sink,
         &mut ctx.citation_rects,
+        &mut ctx.link_rects,
     );
     laid.total_height
 }
@@ -280,6 +281,19 @@ where
         spec.block_idx,
         spec.origin,
         &mut ctx.citation_rects,
+    );
+    collect_visible_links(&proj, &laid, spec.block_idx, spec.origin, &mut ctx.link_rects);
+    let link_underline_col = if spec.is_dimmed {
+        ctx.palette.dimmed_ink
+    } else {
+        ctx.palette.accent
+    };
+    emit_continuous_link_underlines(
+        &proj,
+        &laid,
+        spec.origin,
+        (link_underline_col, ctx.scale),
+        &mut ctx.sink,
     );
 
     if !spell_slice.is_empty() || active_autocorrect_range.is_some() {
@@ -500,6 +514,7 @@ fn emit_static_block_quads_once(
     let est_glyphs: usize = params.laid.lines.iter().map(|l| l.glyphs.len()).sum();
     let mut sink = QuadSink::with_capacity(est_glyphs + 8);
     let mut citation_rects = Vec::new();
+    let mut link_rects = Vec::new();
     let origin = (params.local_origin_x, 0.0);
 
     for line in &params.laid.lines {
@@ -547,6 +562,19 @@ fn emit_static_block_quads_once(
     }
 
     collect_local_citations(params.proj, params.laid, &mut citation_rects);
+    collect_local_links(params.proj, params.laid, &mut link_rects);
+    let link_underline_col = if params.is_dimmed_block {
+        params.palette.dimmed_ink
+    } else {
+        params.palette.accent
+    };
+    emit_continuous_link_underlines(
+        params.proj,
+        params.laid,
+        origin,
+        (link_underline_col, params.scale),
+        &mut sink,
+    );
 
     if !params.spell_spans.is_empty() {
         let spell_params = SpellUnderlineParams {
@@ -568,6 +596,7 @@ fn emit_static_block_quads_once(
         glyph_count: sink.glyph_count,
         rect_count: sink.rect_count,
         citation_rects,
+        link_rects,
     }
 }
 
@@ -578,7 +607,7 @@ fn emit_glyph_decorations(
     colors_scale: ([f32; 4], [f32; 4], f32),
     sink: &mut QuadSink,
 ) {
-    let (fg, accent, scale) = colors_scale;
+    let (fg, _accent, scale) = colors_scale;
     if g.style.is_strikethrough() {
         sink.push_rect(
             Rect {
@@ -591,18 +620,7 @@ fn emit_glyph_decorations(
             scale,
         );
     }
-    if g.style.is_link() {
-        sink.push_rect(
-            Rect {
-                x: origin.0 + g.x,
-                y: origin.1 + baseline_y + 2.5,
-                width: g.advance,
-                height: 1.0,
-            },
-            accent,
-            scale,
-        );
-    } else if g.style.is_underline() {
+    if g.style.is_underline() && !g.style.is_link() {
         sink.push_rect(
             Rect {
                 x: origin.0 + g.x,
@@ -613,6 +631,56 @@ fn emit_glyph_decorations(
             fg,
             scale,
         );
+    }
+}
+
+/// Emits one continuous 1 px underline per visual line across each contiguous link run,
+/// bridging word spaces inside multi-word link labels (`[Chapter Two](./ch2.md)`).
+fn emit_continuous_link_underlines(
+    proj: &DisplayProjection,
+    laid: &PositionedParagraph,
+    origin: (f32, f32),
+    color_scale: ([f32; 4], f32),
+    sink: &mut QuadSink,
+) {
+    let (color, scale) = color_scale;
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    for run in &proj.runs {
+        if !run.style.is_link() || run.display_range.is_empty() {
+            continue;
+        }
+        if let Some(prev) = ranges.last_mut()
+            && prev.end == run.display_range.start
+        {
+            prev.end = run.display_range.end;
+        } else {
+            ranges.push(run.display_range.clone());
+        }
+    }
+    for range in ranges {
+        for line in &laid.lines {
+            let mut min_x = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            for g in &line.glyphs {
+                if g.display_byte_range.start < range.end && g.display_byte_range.end > range.start
+                {
+                    min_x = min_x.min(g.x);
+                    max_x = max_x.max(g.x + g.advance);
+                }
+            }
+            if min_x.is_finite() && max_x > min_x {
+                sink.push_rect(
+                    Rect {
+                        x: origin.0 + min_x,
+                        y: origin.1 + line.baseline_y + 2.5,
+                        width: max_x - min_x,
+                        height: 1.0,
+                    },
+                    color,
+                    scale,
+                );
+            }
+        }
     }
 }
 
@@ -715,6 +783,53 @@ fn collect_local_citations(
             };
             out.push(LocalCitationRect {
                 keys: cspan.keys.clone(),
+                x: min_x,
+                y: line.y_top,
+                width: (max_x - min_x).max(8.0),
+                height: line.line_height.max(16.0),
+            });
+        }
+    }
+}
+
+fn collect_visible_links(
+    proj: &DisplayProjection,
+    laid: &PositionedParagraph,
+    block_idx: usize,
+    origin: (f32, f32),
+    out: &mut Vec<VisibleLinkRect>,
+) {
+    for lspan in &proj.links {
+        for line in &laid.lines {
+            let Some((min_x, max_x)) = line_range_x_bounds(line, &lspan.display_range) else {
+                continue;
+            };
+            out.push(VisibleLinkRect {
+                block_idx,
+                raw_range: lspan.raw_range.clone(),
+                target: lspan.target.clone(),
+                x: origin.0 + min_x,
+                y: origin.1 + line.y_top,
+                width: (max_x - min_x).max(8.0),
+                height: line.line_height.max(16.0),
+            });
+        }
+    }
+}
+
+fn collect_local_links(
+    proj: &DisplayProjection,
+    laid: &PositionedParagraph,
+    out: &mut Vec<LocalLinkRect>,
+) {
+    for lspan in &proj.links {
+        for line in &laid.lines {
+            let Some((min_x, max_x)) = line_range_x_bounds(line, &lspan.display_range) else {
+                continue;
+            };
+            out.push(LocalLinkRect {
+                raw_range: lspan.raw_range.clone(),
+                target: lspan.target.clone(),
                 x: min_x,
                 y: line.y_top,
                 width: (max_x - min_x).max(8.0),

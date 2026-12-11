@@ -1,11 +1,10 @@
 //! Pointer, wheel, keyboard, clipboard, and IME event handling for `DocumentWidget`.
 
 use super::geometry::{
-    HitTestPoint, VerticalMove, check_trigger, is_buffer_mutating_command,
-    selected_blocks_to_markdown,
+    HitTestPoint, HoverUpdate, VerticalMove, check_trigger, find_hovered_link,
+    is_buffer_mutating_command, selected_blocks_to_markdown, update_hover_state,
 };
 use super::{DocumentSignal, DocumentWidget, LiveTabModel, SelectionDragMode};
-use crate::render_list::{VisibleBlockRect, VisibleCitationRect, citation_popup_rect};
 use folio_core::{
     BlockData, CitationTrigger, CommandEffect, DocPos, DocumentBuffer, EditOrigin, EditorCommand,
     Key, KeyOutcome, KeyPrefix, KeyStroke, word_range_at,
@@ -238,7 +237,7 @@ impl<Message> DocumentWidget<Message> {
             mouse::ScrollDelta::Lines { y, .. } => -f64::from(y) * 54.0,
             mouse::ScrollDelta::Pixels { y, .. } => -f64::from(y),
         };
-        let (hovered_after, cit_hovered_after, needs_viewport_sync) =
+        let (hovered_after, cit_hovered_after, link_hovered_after, needs_viewport_sync) =
             if let Ok(mut tab) = self.tab.lock() {
                 let doc_handle = tab.doc.clone();
                 let sync_images = doc_handle.read(|doc| {
@@ -255,13 +254,15 @@ impl<Message> DocumentWidget<Message> {
                     shell.capture_event();
                     sync
                 });
+                tab.pending_link_click = None;
                 (
                     tab.hovered_block.take(),
                     tab.hovered_citation.take(),
+                    tab.hovered_link.take(),
                     sync_images,
                 )
             } else {
-                (None, None, false)
+                (None, None, None, false)
             };
 
         if hovered_after.is_some() {
@@ -274,6 +275,12 @@ impl<Message> DocumentWidget<Message> {
             shell.publish((self.on_signal)(DocumentSignal::CitationHoverChanged {
                 pane_id: self.pane_id,
                 hovered: None,
+            }));
+        }
+        if link_hovered_after.is_some() {
+            shell.publish((self.on_signal)(DocumentSignal::LinkHoverChanged {
+                pane_id: self.pane_id,
+                target: None,
             }));
         }
         if needs_viewport_sync {
@@ -303,6 +310,15 @@ impl<Message> DocumentWidget<Message> {
             shell.capture_event();
             return;
         }
+        let pending_link_origin = self
+            .tab
+            .lock()
+            .ok()
+            .and_then(|t| t.pending_link_click.as_ref().map(|(_, p)| *p));
+        if let Some(press_pos) = pending_link_origin {
+            self.handle_pending_link_drag(press_pos, bounds, cursor, shell);
+            return;
+        }
         let is_dragging = self
             .tab
             .lock()
@@ -324,25 +340,74 @@ impl<Message> DocumentWidget<Message> {
         }
 
         let Some(pos) = cursor.position_in(bounds) else {
+            let cleared_link = self
+                .tab
+                .lock()
+                .ok()
+                .is_some_and(|mut t| t.hovered_link.take().is_some());
+            if cleared_link {
+                shell.publish((self.on_signal)(DocumentSignal::LinkHoverChanged {
+                    pane_id: self.pane_id,
+                    target: None,
+                }));
+            }
             return;
         };
-        let (emit_change, emit_cit_change) = if let Ok(mut tab) = self.tab.lock() {
+        let hover = if let Ok(mut tab) = self.tab.lock() {
             update_hover_state(&mut tab, pos, bounds)
         } else {
-            (None, None)
+            HoverUpdate {
+                block: None,
+                citation: None,
+                link: None,
+            }
         };
-        if let Some(hovered) = emit_change {
+        if let Some(hovered) = hover.block {
             shell.publish((self.on_signal)(DocumentSignal::HoverChanged {
                 pane_id: self.pane_id,
                 hovered,
             }));
         }
-        if let Some(hovered) = emit_cit_change {
+        if let Some(hovered) = hover.citation {
             shell.publish((self.on_signal)(DocumentSignal::CitationHoverChanged {
                 pane_id: self.pane_id,
                 hovered,
             }));
         }
+        if let Some(target) = hover.link {
+            shell.publish((self.on_signal)(DocumentSignal::LinkHoverChanged {
+                pane_id: self.pane_id,
+                target,
+            }));
+        }
+    }
+
+    fn handle_pending_link_drag(
+        &self,
+        press_pos: iced::Point,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        let Some(abs_pos) = cursor.position() else {
+            return;
+        };
+        let local_x = abs_pos.x - bounds.x;
+        let local_y = abs_pos.y - bounds.y;
+        if (local_x - press_pos.x).hypot(local_y - press_pos.y) <= 4.0 {
+            return;
+        }
+        if let Ok(mut tab) = self.tab.lock() {
+            tab.pending_link_click = None;
+        }
+        let _ = self.handle_left_press(press_pos.x, press_pos.y, bounds.width);
+        if self.handle_drag_move(local_x, local_y, bounds.width, bounds.height) {
+            shell.publish((self.on_signal)(DocumentSignal::ViewportChanged {
+                pane_id: self.pane_id,
+            }));
+        }
+        shell.request_redraw();
+        shell.capture_event();
     }
 
     fn handle_left_button_pressed(
@@ -361,18 +426,37 @@ impl<Message> DocumentWidget<Message> {
                     pane_id: self.pane_id,
                 }));
             }
-            let cleared_cit = self
-                .tab
-                .lock()
-                .ok()
-                .is_some_and(|mut t| t.hovered_citation.take().is_some());
+            let (cleared_cit, defer_link_click) = if let Ok(mut t) = self.tab.lock() {
+                let cleared_cit = t.hovered_citation.take().is_some();
+                let link_hit = (!t.current_modifiers.shift())
+                    .then(|| find_hovered_link(&t, pos))
+                    .flatten();
+                if let Some(rect) = link_hit {
+                    t.pending_link_click = Some((rect, pos));
+                    t.drag_selection = None;
+                    (cleared_cit, true)
+                } else {
+                    t.pending_link_click = None;
+                    (cleared_cit, false)
+                }
+            } else {
+                (false, false)
+            };
             if cleared_cit {
                 shell.publish((self.on_signal)(DocumentSignal::CitationHoverChanged {
                     pane_id: self.pane_id,
                     hovered: None,
                 }));
             }
-            let cleared_blocks = self.handle_left_press(pos.x, pos.y, bounds.width);
+            let cleared_blocks = if defer_link_click {
+                self.tab.lock().ok().is_some_and(|mut t| {
+                    let had = !t.selected_blocks.is_empty();
+                    t.selected_blocks.clear();
+                    had
+                })
+            } else {
+                self.handle_left_press(pos.x, pos.y, bounds.width)
+            };
             if cleared_blocks || self.flags.is_block_menu_open() {
                 shell.publish((self.on_signal)(DocumentSignal::BlockSelectionCleared {
                     pane_id: self.pane_id,
@@ -400,6 +484,19 @@ impl<Message> DocumentWidget<Message> {
                 pane_id: self.pane_id,
             }));
             shell.request_redraw();
+            shell.capture_event();
+            return;
+        }
+        let activated_link = self
+            .tab
+            .lock()
+            .ok()
+            .and_then(|mut t| t.pending_link_click.take());
+        if let Some((link_rect, _)) = activated_link {
+            shell.publish((self.on_signal)(DocumentSignal::LinkActivated {
+                pane_id: self.pane_id,
+                target: link_rect.target,
+            }));
             shell.capture_event();
             return;
         }
@@ -461,8 +558,8 @@ impl<Message> DocumentWidget<Message> {
         shell.request_redraw();
         shell.publish((self.on_signal)(DocumentSignal::ContextMenuRequested {
             pane_id: self.pane_id,
-            pane_local_x: pos.x,
-            pane_local_y: pos.y,
+            window_x: bounds.x + pos.x,
+            window_y: bounds.y + pos.y,
             has_selection,
             click_pos,
         }));
@@ -1143,107 +1240,11 @@ impl LiveTabModel {
         for cit in &mut self.visible_citations {
             cit.y -= applied_dy;
         }
+        for link in &mut self.visible_links {
+            link.y -= applied_dy;
+        }
         true
     }
-}
-
-fn update_hover_state(
-    tab: &mut LiveTabModel,
-    pos: iced::Point,
-    bounds: Rectangle,
-) -> (
-    Option<Option<VisibleBlockRect>>,
-    Option<Option<VisibleCitationRect>>,
-) {
-    let mut emit_change = None;
-    let found = find_hovered_block(tab, pos);
-    let new_idx = found.map(|b| b.block_idx);
-    if new_idx != tab.hovered_block {
-        tab.hovered_block = new_idx;
-        emit_change = Some(found);
-    }
-
-    let mut emit_cit_change = None;
-    let next_cit = find_hovered_citation(tab, pos, bounds);
-    let cit_changed = match (&next_cit, &tab.hovered_citation) {
-        (None, None) => false,
-        (Some(a), Some(b)) => a.block_idx != b.block_idx || a.keys != b.keys,
-        _ => true,
-    };
-    if cit_changed {
-        tab.hovered_citation = next_cit.clone();
-        emit_cit_change = Some(next_cit);
-    }
-    (emit_change, emit_cit_change)
-}
-
-fn find_hovered_block(tab: &LiveTabModel, pos: iced::Point) -> Option<VisibleBlockRect> {
-    // Sticky control apron: keep the currently hovered block active while
-    // the pointer is moving onto its left drag gripper OR its bottom `+` bar
-    // so moving down to click `+` never flips hover to the next block early.
-    let sticky_current = tab.hovered_block.and_then(|cur_idx| {
-        tab.visible_blocks
-            .iter()
-            .copied()
-            .find(|br| br.block_idx == cur_idx)
-            .filter(|br| {
-                let on_left_grip = pos.x >= (br.x - 52.0).max(0.0)
-                    && pos.x <= br.x + 8.0
-                    && pos.y >= br.y - 4.0
-                    && pos.y <= br.y + br.height + 4.0;
-                let on_bottom_plus = pos.x >= br.x
-                    && pos.x <= br.x + br.width
-                    && pos.y >= br.y + br.height - 16.0
-                    && pos.y <= br.y + br.height + 12.0;
-                on_left_grip || on_bottom_plus
-            })
-    });
-    if sticky_current.is_some() {
-        return sticky_current;
-    }
-    let last_idx = tab.visible_blocks.len().saturating_sub(1);
-    tab.visible_blocks.iter().enumerate().find_map(|(i, &br)| {
-        let extra_bot = if i == last_idx { 16.0 } else { 0.0 };
-        let in_x = pos.x >= (br.x - 52.0).max(0.0) && pos.x <= br.x + br.width + 20.0;
-        let in_y = pos.y >= br.y && pos.y < br.y + br.height + extra_bot;
-        (in_x && in_y).then_some(br)
-    })
-}
-
-fn find_hovered_citation(
-    tab: &LiveTabModel,
-    pos: iced::Point,
-    bounds: Rectangle,
-) -> Option<VisibleCitationRect> {
-    // Wikipedia-style inline citation hover card hit-testing with sticky
-    // bridge apron so moving the pointer onto the card keeps it open.
-    let direct_cit = tab
-        .visible_citations
-        .iter()
-        .find(|c| {
-            pos.x >= c.x - 2.0
-                && pos.x <= c.x + c.width + 2.0
-                && pos.y >= c.y - 2.0
-                && pos.y <= c.y + c.height + 2.0
-        })
-        .cloned();
-    if direct_cit.is_some() {
-        return direct_cit;
-    }
-    tab.hovered_citation.as_ref().and_then(|cur| {
-        let (cx, cy, cw, ch) = citation_popup_rect(cur, bounds.width, bounds.height);
-        let in_card = pos.x >= cx - 6.0
-            && pos.x <= cx + cw + 6.0
-            && pos.y >= cy - 10.0
-            && pos.y <= cy + ch + 10.0;
-        let min_y = cy.min(cur.y);
-        let max_y = (cy + ch).max(cur.y + cur.height);
-        let in_bridge = pos.x >= cur.x.min(cx) - 4.0
-            && pos.x <= (cur.x + cur.width).max(cx + cw) + 4.0
-            && pos.y >= min_y - 4.0
-            && pos.y <= max_y + 4.0;
-        (in_card || in_bridge).then(|| cur.clone())
-    })
 }
 
 fn is_isearch_preserving_outcome(outcome: &KeyOutcome) -> bool {

@@ -10,7 +10,7 @@ use folio_typo::{
 };
 use std::ops::Range;
 
-use super::{CachedBlockQuads, GpuQuad, VisibleCitationRect};
+use super::{CachedBlockQuads, GpuQuad, VisibleCitationRect, VisibleLinkRect};
 
 /// Accumulator for GPU quads and primitive counters emitted during a single frame or cached block.
 pub(super) struct QuadSink {
@@ -467,6 +467,7 @@ pub(super) fn append_shifted_cached_quads(
     shift: CachedQuadShift,
     sink: &mut QuadSink,
     citation_rects: &mut Vec<VisibleCitationRect>,
+    link_rects: &mut Vec<VisibleLinkRect>,
 ) {
     sink.quads.reserve(cached.quads.len());
     for q in &cached.quads {
@@ -485,6 +486,17 @@ pub(super) fn append_shifted_cached_quads(
             y: shift.origin_y_logical + cr.y,
             width: cr.width,
             height: cr.height,
+        });
+    }
+    for lr in &cached.link_rects {
+        link_rects.push(VisibleLinkRect {
+            block_idx: shift.block_idx,
+            raw_range: lr.raw_range.clone(),
+            target: lr.target.clone(),
+            x: shift.origin_x_logical + lr.x,
+            y: shift.origin_y_logical + lr.y,
+            width: lr.width,
+            height: lr.height,
         });
     }
 }

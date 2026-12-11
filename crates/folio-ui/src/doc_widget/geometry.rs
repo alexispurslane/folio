@@ -1,7 +1,10 @@
 //! Geometry, hit-testing, visual vertical navigation, and document query helpers for `DocumentWidget`.
 
 use super::{DocumentWidget, LiveTabModel};
-use crate::render_list::block_content_insets;
+use crate::render_list::{
+    VisibleBlockRect, VisibleCitationRect, VisibleLinkRect, block_content_insets,
+    citation_popup_rect,
+};
 use folio_core::{
     BlockData, CitationTrigger, DocPos, DocumentBuffer, EditorCommand,
     detect_active_citation_trigger, project_block_data, resolve_citation_label,
@@ -9,6 +12,7 @@ use folio_core::{
 use folio_typo::{
     AlignmentMode, ArticleFont, BlockCacheKey, TypographyConfig, effective_block_typography,
 };
+use iced::Rectangle;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy)]
@@ -272,6 +276,140 @@ pub(crate) fn check_trigger(doc: &DocumentBuffer, cursor: DocPos) -> Option<Cita
     let mut trig = detect_active_citation_trigger(&slice, pos.offset)?;
     trig.block_idx = pos.block;
     Some(trig)
+}
+
+pub(super) struct HoverUpdate {
+    pub(super) block: Option<Option<VisibleBlockRect>>,
+    pub(super) citation: Option<Option<VisibleCitationRect>>,
+    pub(super) link: Option<Option<String>>,
+}
+
+pub(super) fn update_hover_state(
+    tab: &mut LiveTabModel,
+    pos: iced::Point,
+    bounds: Rectangle,
+) -> HoverUpdate {
+    let mut block = None;
+    let found = find_hovered_block(tab, pos);
+    let new_idx = found.map(|b| b.block_idx);
+    if new_idx != tab.hovered_block {
+        tab.hovered_block = new_idx;
+        block = Some(found);
+    }
+
+    let mut citation = None;
+    let next_cit = find_hovered_citation(tab, pos, bounds);
+    let cit_changed = match (&next_cit, &tab.hovered_citation) {
+        (None, None) => false,
+        (Some(a), Some(b)) => a.block_idx != b.block_idx || a.keys != b.keys,
+        _ => true,
+    };
+    if cit_changed {
+        tab.hovered_citation = next_cit.clone();
+        citation = Some(next_cit);
+    }
+
+    let mut link = None;
+    let next_link = find_hovered_link(tab, pos);
+    let link_changed = match (&next_link, &tab.hovered_link) {
+        (None, None) => false,
+        (Some(a), Some(b)) => {
+            a.block_idx != b.block_idx || a.raw_range != b.raw_range || a.target != b.target
+        }
+        _ => true,
+    };
+    if link_changed {
+        let next_target = next_link.as_ref().map(|l| l.target.clone());
+        tab.hovered_link = next_link;
+        link = Some(next_target);
+    }
+
+    HoverUpdate {
+        block,
+        citation,
+        link,
+    }
+}
+
+pub(super) fn find_hovered_link(tab: &LiveTabModel, pos: iced::Point) -> Option<VisibleLinkRect> {
+    tab.visible_links
+        .iter()
+        .find(|l| {
+            pos.x >= l.x - 1.0
+                && pos.x <= l.x + l.width + 1.0
+                && pos.y >= l.y - 1.0
+                && pos.y <= l.y + l.height + 1.0
+        })
+        .cloned()
+}
+
+fn find_hovered_block(tab: &LiveTabModel, pos: iced::Point) -> Option<VisibleBlockRect> {
+    // Sticky control apron: keep the currently hovered block active while
+    // the pointer is moving onto its left drag gripper OR its bottom `+` bar
+    // so moving down to click `+` never flips hover to the next block early.
+    let sticky_current = tab.hovered_block.and_then(|cur_idx| {
+        tab.visible_blocks
+            .iter()
+            .copied()
+            .find(|br| br.block_idx == cur_idx)
+            .filter(|br| {
+                let on_left_grip = pos.x >= (br.x - 52.0).max(0.0)
+                    && pos.x <= br.x + 8.0
+                    && pos.y >= br.y - 4.0
+                    && pos.y <= br.y + br.height + 4.0;
+                let on_bottom_plus = pos.x >= br.x
+                    && pos.x <= br.x + br.width
+                    && pos.y >= br.y + br.height - 16.0
+                    && pos.y <= br.y + br.height + 12.0;
+                on_left_grip || on_bottom_plus
+            })
+    });
+    if sticky_current.is_some() {
+        return sticky_current;
+    }
+    let last_idx = tab.visible_blocks.len().saturating_sub(1);
+    tab.visible_blocks.iter().enumerate().find_map(|(i, &br)| {
+        let extra_bot = if i == last_idx { 16.0 } else { 0.0 };
+        let in_x = pos.x >= (br.x - 52.0).max(0.0) && pos.x <= br.x + br.width + 20.0;
+        let in_y = pos.y >= br.y && pos.y < br.y + br.height + extra_bot;
+        (in_x && in_y).then_some(br)
+    })
+}
+
+fn find_hovered_citation(
+    tab: &LiveTabModel,
+    pos: iced::Point,
+    bounds: Rectangle,
+) -> Option<VisibleCitationRect> {
+    // Wikipedia-style inline citation hover card hit-testing with sticky
+    // bridge apron so moving the pointer onto the card keeps it open.
+    let direct_cit = tab
+        .visible_citations
+        .iter()
+        .find(|c| {
+            pos.x >= c.x - 2.0
+                && pos.x <= c.x + c.width + 2.0
+                && pos.y >= c.y - 2.0
+                && pos.y <= c.y + c.height + 2.0
+        })
+        .cloned();
+    if direct_cit.is_some() {
+        return direct_cit;
+    }
+    tab.hovered_citation.as_ref().and_then(|cur| {
+        let (cx, cy, cw, ch) = citation_popup_rect(cur, bounds.width, bounds.height);
+        let in_card = pos.x >= cx - 6.0
+            && pos.x <= cx + cw + 6.0
+            && pos.y >= cy - 10.0
+            && pos.y <= cy + ch + 10.0;
+        let min_y = cy.min(cur.y);
+        let max_y = (cy + ch).max(cur.y + cur.height);
+        let in_bridge = pos.x >= cur.x.min(cx) - 4.0
+            && pos.x <= (cur.x + cur.width).max(cx + cw) + 4.0
+            && pos.y >= min_y - 4.0
+            && pos.y <= max_y + 4.0;
+        (in_card || in_bridge).then(|| cur.clone())
+    })
 }
 
 pub(crate) fn is_buffer_mutating_command(cmd: EditorCommand) -> bool {

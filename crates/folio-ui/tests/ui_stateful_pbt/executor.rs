@@ -1,7 +1,7 @@
 //! Executes `UiAction`s identically on `FolioApp` and `ReferenceUiModel` for workspace,
 //! editing, Search & Replace, Document Map, `ConvergenceTick`, chrome, settings, and relaunch.
 
-use crate::actions::{SimDropZone, TypoMutation, UiAction};
+use crate::actions::{LinkActionChoice, SimDropZone, TypoMutation, UiAction};
 use crate::executor_interactive::{
     execute_citation_action, execute_keymap_and_kill_action, execute_markdown_and_raw_action,
     execute_spell_action,
@@ -21,6 +21,7 @@ use folio_ui::settings::{AppSettings, DocumentCitationSettings};
 use folio_ui::{DocumentSignal, PaneId};
 use iced::{Event, keyboard};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Lightweight behavioral coverage counters verifying every action group is actively hit.
 #[derive(Default)]
@@ -35,13 +36,14 @@ pub struct ActionCoverage {
     pub doc_map: AtomicUsize,
     pub tick: AtomicUsize,
     pub palette: AtomicUsize,
+    pub links: AtomicUsize,
     pub chrome_relaunch: AtomicUsize,
 }
 
 impl ActionCoverage {
     pub fn summary(&self) -> String {
         format!(
-            "ws={} edit={} search={} kill={} md_raw={} spell={} cite={} map={} tick={} palette={} chrome={}",
+            "ws={} edit={} search={} kill={} md_raw={} spell={} cite={} map={} tick={} palette={} links={} chrome={}",
             self.workspace.load(Ordering::Relaxed),
             self.edit.load(Ordering::Relaxed),
             self.search.load(Ordering::Relaxed),
@@ -52,6 +54,7 @@ impl ActionCoverage {
             self.doc_map.load(Ordering::Relaxed),
             self.tick.load(Ordering::Relaxed),
             self.palette.load(Ordering::Relaxed),
+            self.links.load(Ordering::Relaxed),
             self.chrome_relaunch.load(Ordering::Relaxed),
         )
     }
@@ -60,6 +63,7 @@ impl ActionCoverage {
 pub struct StepHarness<'a> {
     pub paths: &'a FixturePaths,
     pub coverage: &'a ActionCoverage,
+    pub opened_external: &'a Arc<Mutex<Vec<String>>>,
 }
 
 /// Returns `true` when this step requires settled worker state before running full oracles.
@@ -92,6 +96,7 @@ pub fn action_requires_settle(action: &UiAction, async_interleave: bool) -> bool
             | UiAction::ForgetCitationUrl(_)
             | UiAction::ForgetCitationDomain(_)
             | UiAction::PaletteRunCommand { .. }
+            | UiAction::ActivateLink(_)
     )
 }
 
@@ -218,6 +223,16 @@ pub fn execute_step(
             execute_palette_action(app, model, action);
         }
 
+        UiAction::HoverLink(choice) => {
+            harness.coverage.links.fetch_add(1, Ordering::Relaxed);
+            execute_hover_link_action(app, *choice);
+        }
+
+        UiAction::ActivateLink(choice) => {
+            harness.coverage.links.fetch_add(1, Ordering::Relaxed);
+            execute_activate_link_action(app, model, harness, *choice);
+        }
+
         UiAction::MutateSetting(m) => {
             harness
                 .coverage
@@ -231,7 +246,7 @@ pub fn execute_step(
                 .coverage
                 .chrome_relaunch
                 .fetch_add(1, Ordering::Relaxed);
-            execute_chrome_and_relaunch_action(app, model, harness.paths, action);
+            execute_chrome_and_relaunch_action(app, model, harness, action);
         }
     }
 }
@@ -1123,9 +1138,10 @@ fn execute_typo_mutation(app: &mut FolioApp, model: &mut ReferenceUiModel, m: Ty
 fn execute_chrome_and_relaunch_action(
     app: &mut FolioApp,
     model: &mut ReferenceUiModel,
-    paths: &FixturePaths,
+    harness: &StepHarness<'_>,
     action: &UiAction,
 ) {
+    let paths = harness.paths;
     match action {
         UiAction::ToggleOutline => {
             let _ = app.update(Message::ToggleOutline);
@@ -1207,6 +1223,10 @@ fn execute_chrome_and_relaunch_action(
                 cli_vec,
             );
             app.set_palette_clock_secs(Some(prev_clock));
+            let sink = Arc::clone(harness.opened_external);
+            app.set_external_opener(Arc::new(move |target: &str| {
+                sink.lock().expect("opener lock").push(target.to_owned());
+            }));
             let persisted = if paths.settings_path.exists() {
                 AppSettings::load_from_path(&paths.settings_path)
             } else {
@@ -1307,5 +1327,138 @@ pub fn apply_doc_citation_settings(
     };
     if let Some((p, cfg)) = path_and_cfg {
         model.settings.set_document_citation_settings(p, cfg);
+    }
+}
+
+const LINK_HOVER_TARGETS: &[&str] = &[
+    "https://folio.dev/docs",
+    "./beta.md",
+    "mailto:desk@folio.dev",
+];
+
+const EXTERNAL_LINK_TARGETS: &[&str] = &["https://folio.dev/docs", "mailto:desk@folio.dev"];
+
+fn execute_hover_link_action(app: &mut FolioApp, choice: Option<usize>) {
+    let focused = app.workspace.focused_pane;
+    let target = choice.map(|i| LINK_HOVER_TARGETS[i % LINK_HOVER_TARGETS.len()].to_owned());
+    let _ = app.update(Message::Document(DocumentSignal::LinkHoverChanged {
+        pane_id: focused.0,
+        target: target.clone(),
+    }));
+    let snap = app.inspect_ui_state();
+    let blocked = snap.overlays.settings_open
+        || snap.overlays.file_menu_open
+        || app.is_citation_editor_open()
+        || app.is_kill_ring_picker_open()
+        || app.is_command_palette_open()
+        || app.is_context_menu_open();
+    if blocked {
+        assert_eq!(app.hovered_link(), None);
+    } else {
+        assert_eq!(
+            app.hovered_link(),
+            target.as_deref().map(|t| (focused, t))
+        );
+    }
+}
+
+fn execute_activate_link_action(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    harness: &StepHarness<'_>,
+    choice: LinkActionChoice,
+) {
+    let focused = app.workspace.focused_pane;
+    let before_ext = harness.opened_external.lock().expect("opener lock").len();
+    let has_path = model.active_doc().path.is_some();
+    match choice {
+        LinkActionChoice::ExternalUrl(slot) => {
+            let url = EXTERNAL_LINK_TARGETS[slot % EXTERNAL_LINK_TARGETS.len()];
+            let _ = app.update(Message::Document(DocumentSignal::LinkActivated {
+                pane_id: focused.0,
+                target: url.to_owned(),
+            }));
+            let opened = harness.opened_external.lock().expect("opener lock");
+            assert_eq!(opened.len(), before_ext + 1);
+            assert_eq!(opened.last().map(String::as_str), Some(url));
+        }
+        LinkActionChoice::RelativeFixture(slot) => {
+            let fx = &harness.paths.fixtures[slot % harness.paths.fixtures.len()];
+            let name = fx.file_name().and_then(|n| n.to_str()).unwrap_or("alpha.md");
+            let _ = app.update(Message::Document(DocumentSignal::LinkActivated {
+                pane_id: focused.0,
+                target: format!("./{name}"),
+            }));
+            assert_eq!(
+                harness.opened_external.lock().expect("opener lock").len(),
+                before_ext
+            );
+            if has_path {
+                model.open_or_focus_local_link(fx.clone());
+            } else {
+                assert!(
+                    app.inspect_ui_state()
+                        .status_toast
+                        .starts_with("Save this document first")
+                );
+            }
+        }
+        LinkActionChoice::AbsoluteFixture(slot) => {
+            let fx = &harness.paths.fixtures[slot % harness.paths.fixtures.len()];
+            let _ = app.update(Message::Document(DocumentSignal::LinkActivated {
+                pane_id: focused.0,
+                target: fx.to_string_lossy().into_owned(),
+            }));
+            assert_eq!(
+                harness.opened_external.lock().expect("opener lock").len(),
+                before_ext
+            );
+            model.open_or_focus_local_link(fx.clone());
+        }
+        LinkActionChoice::FileUriFixture(slot) => {
+            let fx = &harness.paths.fixtures[slot % harness.paths.fixtures.len()];
+            let _ = app.update(Message::Document(DocumentSignal::LinkActivated {
+                pane_id: focused.0,
+                target: format!("file://{}", fx.display()),
+            }));
+            assert_eq!(
+                harness.opened_external.lock().expect("opener lock").len(),
+                before_ext
+            );
+            model.open_or_focus_local_link(fx.clone());
+        }
+        LinkActionChoice::BinaryPdf => {
+            let target = if has_path {
+                "./spec.pdf".to_owned()
+            } else {
+                harness.paths.pdf_fixture.to_string_lossy().into_owned()
+            };
+            let _ = app.update(Message::Document(DocumentSignal::LinkActivated {
+                pane_id: focused.0,
+                target,
+            }));
+            let opened = harness.opened_external.lock().expect("opener lock");
+            assert_eq!(opened.len(), before_ext + 1);
+            assert_eq!(
+                opened.last().map(String::as_str),
+                Some(harness.paths.pdf_fixture.to_string_lossy().as_ref())
+            );
+        }
+        LinkActionChoice::MissingRelative => {
+            let _ = app.update(Message::Document(DocumentSignal::LinkActivated {
+                pane_id: focused.0,
+                target: "./no-such-link-target.md".to_owned(),
+            }));
+            assert_eq!(
+                harness.opened_external.lock().expect("opener lock").len(),
+                before_ext
+            );
+            let toast = app.inspect_ui_state().status_toast;
+            if has_path {
+                assert!(toast.starts_with("File not found:"));
+            } else {
+                assert!(toast.starts_with("Save this document first"));
+            }
+        }
     }
 }

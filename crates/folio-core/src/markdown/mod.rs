@@ -7,8 +7,12 @@
 //! - `raw_to_display` and `display_to_raw` are monotonically non-decreasing and map within bounds.
 
 mod inlines;
+mod link_target;
 
 pub use inlines::parse_inlines;
+pub use link_target::{
+    ResolvedLinkTarget, resolve_link_target, should_open_local_path_in_folio,
+};
 
 use crate::block_eval::BlockEvalPool;
 use crate::doc_hub::{TreePatch, TreeWriteback};
@@ -264,12 +268,22 @@ pub struct ProjectedCitationSpan {
     pub keys: Vec<String>,
 }
 
+/// One rendered unfocused inline link span inside `DisplayProjection::display_text`,
+/// enabling pointer hover previews and direct click navigation without re-parsing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectedLinkSpan {
+    pub display_range: Range<usize>,
+    pub raw_range: Range<usize>,
+    pub target: String,
+}
+
 /// Cursor-contextual live-preview output for one Markdown block.
 #[derive(Debug, Clone)]
 pub struct DisplayProjection {
     pub display_text: String,
     pub runs: Vec<StyledRun>,
     pub citations: Vec<ProjectedCitationSpan>,
+    pub links: Vec<ProjectedLinkSpan>,
     raw_len: usize,
     /// Monotonic mapping segments `(raw_range, display_range)`.
     segments: Vec<(Range<usize>, Range<usize>)>,
@@ -537,6 +551,7 @@ where
             display_text: String::new(),
             runs: Vec::new(),
             citations: Vec::new(),
+            links: Vec::new(),
             raw_len: 0,
             segments: Vec::new(),
         },
@@ -613,6 +628,7 @@ fn verbatim_projection(text: &str, style: RunStyle) -> DisplayProjection {
         display_text: text.to_owned(),
         runs,
         citations: Vec::new(),
+        links: Vec::new(),
         raw_len: len,
         segments,
     }
@@ -1106,6 +1122,7 @@ struct ProjectionBuilder<'a> {
     display_text: String,
     runs: Vec<StyledRun>,
     citations: Vec<ProjectedCitationSpan>,
+    links: Vec<ProjectedLinkSpan>,
     segments: Vec<(Range<usize>, Range<usize>)>,
 }
 
@@ -1116,6 +1133,7 @@ impl<'a> ProjectionBuilder<'a> {
             display_text: String::with_capacity(block_text.len()),
             runs: Vec::new(),
             citations: Vec::new(),
+            links: Vec::new(),
             segments: Vec::new(),
         }
     }
@@ -1226,6 +1244,16 @@ impl<'a> ProjectionBuilder<'a> {
                     self.segments
                         .push((span.content_range.end..span.raw_range.end, after_d..after_d));
                 }
+                if let InlineKind::Link { url } = &span.kind
+                    && cur_d < after_d
+                    && !url.trim().is_empty()
+                {
+                    self.links.push(ProjectedLinkSpan {
+                        display_range: cur_d..after_d,
+                        raw_range: span.raw_range.clone(),
+                        target: url.clone(),
+                    });
+                }
             }
             InlineKind::Citation { items } => {
                 let resolved = resolve_citation(items).unwrap_or_else(|| {
@@ -1269,6 +1297,7 @@ impl<'a> ProjectionBuilder<'a> {
             display_text: self.display_text,
             runs: self.runs,
             citations: self.citations,
+            links: self.links,
             raw_len: self.block_text.len(),
             segments: self.segments,
         }

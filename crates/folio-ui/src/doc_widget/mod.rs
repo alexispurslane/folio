@@ -14,7 +14,7 @@ pub(crate) use input::{accept_active_word_ghost_in_tab, insert_text_at_cursor};
 use crate::render_list::{
     CitationFrameCtx, DOCUMENT_TOP_PADDING_PX, DocumentFrameParams, FocusDimmingMode,
     FrameRenderResources, PaneSurface, SearchHighlightOverlay, SpellFrameParams, UiBlockCache,
-    VisibleBlockRect, VisibleCitationRect, VisibleImageRect, VisibleVideoRect,
+    VisibleBlockRect, VisibleCitationRect, VisibleImageRect, VisibleLinkRect, VisibleVideoRect,
     build_document_frame_with_citations,
 };
 use crate::search_worker::{SearchWorker, SharedSearchCache};
@@ -67,6 +67,14 @@ pub enum DocumentSignal {
         pane_id: u64,
         hovered: Option<VisibleCitationRect>,
     },
+    LinkHoverChanged {
+        pane_id: u64,
+        target: Option<String>,
+    },
+    LinkActivated {
+        pane_id: u64,
+        target: String,
+    },
     BlockDragMoved {
         pane_id: u64,
         window_y: f32,
@@ -86,8 +94,8 @@ pub enum DocumentSignal {
     },
     ContextMenuRequested {
         pane_id: u64,
-        pane_local_x: f32,
-        pane_local_y: f32,
+        window_x: f32,
+        window_y: f32,
         has_selection: bool,
         click_pos: DocPos,
     },
@@ -158,14 +166,17 @@ pub struct LiveTabModel {
     pub visible_images: Vec<VisibleImageRect>,
     pub visible_videos: Vec<VisibleVideoRect>,
     pub visible_citations: Vec<VisibleCitationRect>,
+    pub visible_links: Vec<VisibleLinkRect>,
     pub images_layout_epoch: u64,
     pub last_synced_images_epoch: u64,
     pub last_drawn_scroll_y: f64,
     pub selected_blocks: BTreeSet<usize>,
     pub hovered_block: Option<usize>,
     pub hovered_citation: Option<VisibleCitationRect>,
+    pub hovered_link: Option<VisibleLinkRect>,
     pub active_word_ghost: Option<ActiveWordGhost>,
     pub(super) drag_selection: Option<SelectionDragMode>,
+    pub(super) pending_link_click: Option<(VisibleLinkRect, iced::Point)>,
     pub(super) last_click_time: Option<Instant>,
     pub(super) last_click_pos: (f32, f32),
     pub(super) click_streak: u8,
@@ -199,14 +210,17 @@ impl LiveTabModel {
             visible_images: Vec::new(),
             visible_videos: Vec::new(),
             visible_citations: Vec::new(),
+            visible_links: Vec::new(),
             images_layout_epoch: 0,
             last_synced_images_epoch: 0,
             last_drawn_scroll_y: 0.0,
             selected_blocks: BTreeSet::new(),
             hovered_block: None,
             hovered_citation: None,
+            hovered_link: None,
             active_word_ghost: None,
             drag_selection: None,
+            pending_link_click: None,
             last_click_time: None,
             last_click_pos: (0.0, 0.0),
             click_streak: 0,
@@ -607,7 +621,13 @@ where
         if self.block_drag_active.is_some() {
             return mouse::Interaction::Grabbing;
         }
-        if cursor.is_over(layout.bounds()) {
+        if let Some(pos) = cursor.position_in(layout.bounds()) {
+            let over_link = self.tab.lock().ok().is_some_and(|t| {
+                !t.is_drag_selecting() && geometry::find_hovered_link(&t, pos).is_some()
+            });
+            if over_link {
+                return mouse::Interaction::Pointer;
+            }
             mouse::Interaction::Text
         } else {
             mouse::Interaction::default()
@@ -723,6 +743,7 @@ where
         }
         tab.visible_blocks = prepared.block_rects;
         tab.visible_citations = prepared.citation_rects;
+        tab.visible_links = prepared.link_rects;
         if tab.visible_images != prepared.image_rects || tab.visible_videos != prepared.video_rects
         {
             tab.visible_images = prepared.image_rects;
@@ -761,16 +782,19 @@ where
     }
 }
 
-/// Positions a passive visual overlay (such as a rendered document image) at exact `(x, y)`
-/// with fixed `(width, height)` WITHOUT shrinking layout limits when it extends past the top
-/// (`y < 0`) or bottom (`y + height > pane_height`) of the pane, while hardware-clipping
-/// drawing strictly inside the parent pane bounds.
+enum PinMode {
+    Fixed(f32, f32),
+    ClampedToLimits { margin: f32 },
+}
+
+/// Positions an overlay at `(x, y)` either with fixed `(width, height)` WITHOUT shrinking layout
+/// limits past pane edges (`new`), or clamped by its measured size inside the parent limits
+/// (`clamped`) for window-level floating popovers like the right-click context menu.
 pub struct UnclampedPin<'a, Message, Theme = iced::Theme, Renderer = iced::Renderer> {
     content: Element<'a, Message, Theme, Renderer>,
     x: f32,
     y: f32,
-    width: f32,
-    height: f32,
+    mode: PinMode,
 }
 
 impl<'a, Message, Theme, Renderer> UnclampedPin<'a, Message, Theme, Renderer> {
@@ -785,8 +809,21 @@ impl<'a, Message, Theme, Renderer> UnclampedPin<'a, Message, Theme, Renderer> {
             content: content.into(),
             x,
             y,
-            width,
-            height,
+            mode: PinMode::Fixed(width, height),
+        }
+    }
+
+    pub fn clamped(
+        content: impl Into<Element<'a, Message, Theme, Renderer>>,
+        x: f32,
+        y: f32,
+        margin: f32,
+    ) -> Self {
+        Self {
+            content: content.into(),
+            x,
+            y,
+            mode: PinMode::ClampedToLimits { margin },
         }
     }
 }
@@ -817,14 +854,38 @@ where
         renderer: &Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
-        let exact = Size::new(self.width.max(1.0), self.height.max(1.0));
-        let child_limits = layout::Limits::new(exact, exact);
-        let child = self
-            .content
-            .as_widget_mut()
-            .layout(&mut tree.children[0], renderer, &child_limits)
-            .move_to(iced::Point::new(self.x, self.y));
-        layout::Node::with_children(limits.max(), vec![child])
+        let max = limits.max();
+        let child = match self.mode {
+            PinMode::Fixed(width, height) => {
+                let exact = Size::new(width.max(1.0), height.max(1.0));
+                let child_limits = layout::Limits::new(exact, exact);
+                self.content
+                    .as_widget_mut()
+                    .layout(&mut tree.children[0], renderer, &child_limits)
+                    .move_to(iced::Point::new(self.x, self.y))
+            }
+            PinMode::ClampedToLimits { margin } => {
+                let avail = Size::new(
+                    (max.width - margin * 2.0).max(1.0),
+                    (max.height - margin * 2.0).max(1.0),
+                );
+                let child_limits = layout::Limits::new(Size::ZERO, avail);
+                let node = self.content.as_widget_mut().layout(
+                    &mut tree.children[0],
+                    renderer,
+                    &child_limits,
+                );
+                let sz = node.size();
+                let cx = self
+                    .x
+                    .clamp(margin, (max.width - sz.width - margin).max(margin));
+                let cy = self
+                    .y
+                    .clamp(margin, (max.height - sz.height - margin).max(margin));
+                node.move_to(iced::Point::new(cx, cy))
+            }
+        };
+        layout::Node::with_children(max, vec![child])
     }
 
     fn operate(
