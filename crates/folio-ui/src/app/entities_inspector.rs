@@ -436,12 +436,34 @@ impl FolioApp {
         }
         let doc_snap = open.doc.snapshot();
         let idx_snap = self.services.entity_cache.snapshot();
-        let found = idx_snap.find_entity(trimmed);
+        let found = idx_snap.find_entity(trimmed).or_else(|| {
+            idx_snap
+                .entities
+                .iter()
+                .find(|e| e.canonical_name.eq_ignore_ascii_case(trimmed))
+        });
+        let meta_entry = doc_snap.document_metadata().and_then(|m| {
+            let key = found.map_or(trimmed, |e| e.canonical_name.as_str());
+            m.entities
+                .iter()
+                .find(|e| e.canonical_name.eq_ignore_ascii_case(key))
+        });
 
-        let canonical = found.map_or_else(|| trimmed.to_owned(), |e| e.canonical_name.clone());
-        let category = found.map_or(EntityCategory::Character, |e| e.category);
-        let aliases_input = found.map_or_else(String::new, |e| e.aliases.join(", "));
-        let case_sensitive = found.is_some_and(|e| e.case_sensitive);
+        let canonical = found
+            .map(|e| e.canonical_name.clone())
+            .or_else(|| meta_entry.map(|e| e.canonical_name.clone()))
+            .unwrap_or_else(|| trimmed.to_owned());
+        let category = meta_entry
+            .map(|e| e.category)
+            .or_else(|| found.map(|e| e.category))
+            .unwrap_or(EntityCategory::Character);
+        let aliases_input = meta_entry
+            .map(|e| e.aliases.join(", "))
+            .or_else(|| found.map(|e| e.aliases.join(", ")))
+            .unwrap_or_default();
+        let case_sensitive = meta_entry
+            .map(|e| e.case_sensitive)
+            .unwrap_or_else(|| found.is_some_and(|e| e.case_sensitive));
         let declared_count = found.map_or(0, |e| e.declared_occurrences.len());
 
         let mentions = find_entity_prose_mentions(&doc_snap, &canonical);

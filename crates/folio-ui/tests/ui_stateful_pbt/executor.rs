@@ -104,6 +104,9 @@ pub fn action_requires_settle(action: &UiAction, async_interleave: bool) -> bool
             | UiAction::SetSearchBlockScope { .. }
             | UiAction::TogglePageBreaks
             | UiAction::EditTitlePage { .. }
+            | UiAction::InsertEntityTag { .. }
+            | UiAction::CreateEntityViaAutocomplete { .. }
+            | UiAction::EditOrAddEntity { .. }
     )
 }
 
@@ -243,6 +246,9 @@ pub fn execute_step(
         | UiAction::TogglePageBreaks
         | UiAction::ToggleSpeakerFocus { .. }
         | UiAction::EditTitlePage { .. }
+        | UiAction::InsertEntityTag { .. }
+        | UiAction::CreateEntityViaAutocomplete { .. }
+        | UiAction::EditOrAddEntity { .. }
         | UiAction::MutateSetting(_) => execute_aux_step(app, model, harness, action),
 
         _ => {
@@ -290,7 +296,10 @@ fn execute_aux_step(
         | UiAction::SetSearchBlockScope { .. }
         | UiAction::TogglePageBreaks
         | UiAction::ToggleSpeakerFocus { .. }
-        | UiAction::EditTitlePage { .. } => {
+        | UiAction::EditTitlePage { .. }
+        | UiAction::InsertEntityTag { .. }
+        | UiAction::CreateEntityViaAutocomplete { .. }
+        | UiAction::EditOrAddEntity { .. } => {
             harness.coverage.screenplay.fetch_add(1, Ordering::Relaxed);
             execute_screenwriting_action(app, model, action);
         }

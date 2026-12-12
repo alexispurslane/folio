@@ -3260,3 +3260,176 @@ fn reset_script_only_search_scope_keeps_focused_idx_none_on_empty_query() {
     );
 }
 
+#[test]
+fn ef1_entity_tag_block_count_stays_exact_across_edits_conversions_deletes_undo_and_redo() {
+    use folio_core::{BlockData, DocPos, DocumentBuffer};
+
+    let mut doc = DocumentBuffer::from_blocks(vec![
+        BlockData::text("Plain paragraph."),
+        BlockData::text("Meet [[Valen|The Captain]] at dawn."),
+        BlockData::code("rust", "let x = [[not_an_entity]];"),
+    ]);
+    doc.check_invariants();
+    assert_eq!(doc.entity_tag_block_count(), 1, "code blocks must not count toward entity_tag_block_count");
+
+    // Convert block 1 into Code -> entity_tag_block_count drops to 0.
+    doc.convert_block_type(1, BlockType::Code, DocPos::new(1, 0));
+    doc.check_invariants();
+    assert_eq!(doc.entity_tag_block_count(), 0);
+
+    // Undo restores block 1 to Text -> count returns to 1.
+    let _ = doc.undo();
+    doc.check_invariants();
+    assert_eq!(doc.entity_tag_block_count(), 1);
+
+    // Insert `[[` in block 0 -> count becomes 2; delete block 1 -> count becomes 1; undo -> 2; redo -> 1.
+    let _ = doc.insert_text(DocPos::new(0, 0), "[[Harbor]] ");
+    doc.check_invariants();
+    assert_eq!(doc.entity_tag_block_count(), 2);
+
+    doc.delete_block(1, DocPos::new(1, 0));
+    doc.check_invariants();
+    assert_eq!(doc.entity_tag_block_count(), 1);
+
+    let _ = doc.undo();
+    doc.check_invariants();
+    assert_eq!(doc.entity_tag_block_count(), 2);
+
+    let _ = doc.redo();
+    doc.check_invariants();
+    assert_eq!(doc.entity_tag_block_count(), 1);
+}
+
+#[test]
+fn ef2_entity_index_never_double_counts_entity_tags_or_screenplay_cues_as_prose_hits() {
+    use folio_core::{BlockData, DocumentBuffer, ScriptElementKind, compute_entity_index_uncached};
+
+    let doc = DocumentBuffer::from_blocks(vec![
+        BlockData::script(ScriptElementKind::SceneHeading, "INT. HARBOR DINER - DAY"),
+        BlockData::script(ScriptElementKind::Character, "MARA (V.O.)"),
+        BlockData::script(ScriptElementKind::Dialogue, "Meet [[Mara]] at [[Harbor Diner|the diner]]."),
+        BlockData::text("Mara waits outside Harbor Diner."),
+    ]);
+    let snap = doc.snapshot();
+    let idx = compute_entity_index_uncached(1, &snap);
+
+    let mara = idx.find_entity("MARA").expect("MARA indexed");
+    assert_eq!(mara.declared_occurrences.len(), 2, "1 Character cue + 1 [[Mara]] tag");
+    assert_eq!(mara.prose_hits.len(), 1, "only plain-prose 'Mara' in block 3");
+    assert_eq!(mara.prose_hits[0].block_idx, 3);
+
+    let harbor = idx.find_entity("HARBOR DINER").expect("HARBOR DINER indexed");
+    assert_eq!(harbor.declared_occurrences.len(), 2, "1 SceneHeading + 1 [[Harbor Diner|the diner]] tag");
+    assert_eq!(harbor.prose_hits.len(), 1, "only plain-prose 'Harbor Diner' in block 3");
+    assert_eq!(harbor.prose_hits[0].block_idx, 3);
+}
+
+#[test]
+fn ef3_typing_bare_entity_tag_and_default_character_autocomplete_never_mutate_metadata_or_undo() {
+    use folio_core::DocPos;
+    use folio_ui::app::AutocompleteTrigger;
+    use folio_ui::doc_widget::{DocumentImeEvent, DocumentSignal};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let doc_path = tmp.path().join("ef3.md");
+    fs::write(&doc_path, "Start.").expect("write doc");
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![doc_path]);
+    let pane_id = app.workspace.focused_pane.0;
+    let doc_id = app.inspect_ui_state().active_doc_id.expect("active doc");
+    let doc_handle = app.documents[&doc_id].doc.clone();
+
+    let _ = app.update(Message::Document(DocumentSignal::Focused { pane_id }));
+    app.set_active_cursor_and_mark(DocPos::new(0, 6), None);
+    let _ = app.update(Message::Document(DocumentSignal::Ime {
+        pane_id,
+        event: DocumentImeEvent::Commit(" [[Valen]]".into()),
+    }));
+    app.flush_background_workers_sync();
+    doc_handle.read(|doc| {
+        assert!(!doc.has_metadata_block(), "EF3: bare [[Valen]] must not create DocumentMetadata");
+        assert_eq!(doc.block_text(0), "Start. [[Valen]]");
+    });
+
+    // Single Undo reverts the entire bare tag commit with zero surprise metadata entries.
+    let _ = app.update(Message::ContextUndo);
+    doc_handle.read(|doc| {
+        assert!(!doc.has_metadata_block());
+        assert_eq!(doc.block_text(0), "Start.");
+    });
+
+    // Typing `[[Rook` + accepting row 0 ("Create as Character") also leaves DocumentMetadata absent.
+    app.set_active_cursor_and_mark(DocPos::new(0, 6), None);
+    let _ = app.update(Message::Document(DocumentSignal::Ime {
+        pane_id,
+        event: DocumentImeEvent::Commit(" [[Rook".into()),
+    }));
+    let _ = app.update(Message::Document(DocumentSignal::CitationTriggerChanged {
+        pane_id,
+        trigger: Some(AutocompleteTrigger::Entity {
+            block_idx: 0,
+            raw_range: 7..13,
+            query: "Rook".into(),
+        }),
+        caret_rect: folio_typo::Rect {
+            x: 80.0,
+            y: 40.0,
+            width: 2.0,
+            height: 18.0,
+        },
+    }));
+    let _ = app.update(Message::AcceptAutocompleteIndex(0));
+    app.flush_background_workers_sync();
+    doc_handle.read(|doc| {
+        assert!(!doc.has_metadata_block(), "EF3: default Character creation must not create DocumentMetadata");
+        assert_eq!(doc.block_text(0), "Start. [[Rook]]");
+    });
+}
+
+#[test]
+fn ef4_semantic_rename_updates_target_while_preserving_custom_display_text_and_atomic_undo() {
+    use folio_ui::app::EntitiesInspectorAction;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let doc_path = tmp.path().join("ef4.md");
+    fs::write(
+        &doc_path,
+        "Meet [[OldName|Custom]] and [[OldName]] here.\n\nOldName waits quietly.",
+    )
+    .expect("write doc");
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![doc_path]);
+    app.flush_background_workers_sync();
+    let doc_id = app.inspect_ui_state().active_doc_id.expect("active doc");
+    let doc_handle = app.documents[&doc_id].doc.clone();
+
+    let _ = app.update(Message::EntitiesInspector(EntitiesInspectorAction::OpenEdit(
+        "OldName".into(),
+    )));
+    let _ = app.update(Message::EntitiesInspector(
+        EntitiesInspectorAction::NameChanged("NewName".into()),
+    ));
+    let _ = app.update(Message::EntitiesInspector(
+        EntitiesInspectorAction::SaveEntity,
+    ));
+    app.flush_background_workers_sync();
+
+    doc_handle.read(|doc| {
+        assert!(!doc.has_metadata_block(), "pure default rename must not inject DocumentMetadata");
+        assert_eq!(
+            doc.block_text(0),
+            "Meet [[NewName|Custom]] and [[NewName]] here.",
+            "EF4: Semantic Rename must update target while preserving Custom display text"
+        );
+        assert_eq!(
+            doc.block_text(1),
+            "OldName waits quietly.",
+            "unchecked plain-prose mention stays untouched"
+        );
+    });
+
+    // Single Undo reverts both tag rewrites cleanly.
+    let _ = app.update(Message::ContextUndo);
+    doc_handle.read(|doc| {
+        assert_eq!(doc.block_text(0), "Meet [[OldName|Custom]] and [[OldName]] here.");
+    });
+}
+

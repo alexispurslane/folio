@@ -425,14 +425,19 @@ impl FolioApp {
         let Some((doc_id, tab_id)) = self.active_tab_ids(pane_id) else {
             return Task::none();
         };
+        let mut changed = false;
         if let Some(tab) = self.tab_models.get_mut(&tab_id) {
             let doc_handle = tab.doc.clone();
             doc_handle.edit(EditOrigin::User, |doc| {
+                let before_version = doc.version();
                 edit(tab, doc);
+                changed = doc.version() != before_version;
                 tab.session.reset_kill_yank_chain();
             });
         }
-        self.mark_document_dirty(doc_id);
+        if changed {
+            self.mark_document_dirty(doc_id);
+        }
         Task::none()
     }
 

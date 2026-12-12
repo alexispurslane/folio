@@ -105,6 +105,12 @@ impl ModelBlock {
         )
     }
 
+    pub fn contains_entity_tag_start(&self) -> bool {
+        self.supports_inline_markdown()
+            && self.kind != BlockType::BibliographyEntry
+            && self.text.contains("[[")
+    }
+
     pub fn supports_inline_markdown(&self) -> bool {
         matches!(
             self.kind,
@@ -241,6 +247,13 @@ impl ModelDoc {
 
     pub fn script_block_count(&self) -> usize {
         self.blocks.iter().filter(|b| b.is_script_block()).count()
+    }
+
+    pub fn entity_tag_block_count(&self) -> usize {
+        self.blocks
+            .iter()
+            .filter(|b| b.contains_entity_tag_start())
+            .count()
     }
 
     pub fn scene_heading_count(&self) -> usize {
@@ -1089,7 +1102,18 @@ impl ModelDoc {
         &mut self,
         replacements: &[(usize, Range<usize>, String)],
     ) -> Vec<(u64, Range<usize>, usize)> {
-        if replacements.is_empty() {
+        self.apply_text_replacements_and_upsert_metadata(replacements, None)
+    }
+
+    /// Mirrors `DocumentBuffer::apply_text_replacements_and_upsert_metadata` in ONE atomic
+    /// undoable step: applies reverse-ordered text replacements and optionally updates or
+    /// auto-inserts the singleton `DocumentMetadata` block at index `0`.
+    pub fn apply_text_replacements_and_upsert_metadata(
+        &mut self,
+        replacements: &[(usize, Range<usize>, String)],
+        next_meta: Option<DocumentMetadata>,
+    ) -> Vec<(u64, Range<usize>, usize)> {
+        if replacements.is_empty() && next_meta.is_none() {
             return Vec::new();
         }
         let before = self.blocks.clone();
@@ -1106,7 +1130,20 @@ impl ModelDoc {
             self.blocks[b].text.replace_range(range.clone(), replacement);
             applied.push((uid, range.clone(), replacement.len()));
         }
-        if !applied.is_empty() {
+        let mut mutated = !applied.is_empty();
+        if let Some(meta) = next_meta {
+            if let Some(idx) = self.metadata_block_index() {
+                if self.blocks[idx].metadata.as_ref() != Some(&meta) {
+                    self.blocks[idx].metadata = Some(meta);
+                    mutated = true;
+                }
+            } else {
+                let uid = self.alloc_uid();
+                self.blocks.insert(0, ModelBlock::with_metadata(uid, meta));
+                mutated = true;
+            }
+        }
+        if mutated {
             self.record_mutation(before);
         }
         applied

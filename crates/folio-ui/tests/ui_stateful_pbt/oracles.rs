@@ -897,6 +897,21 @@ fn assert_screenplay_invariants_and_zero_prose_chrome(
                 active_model.scene_heading_count(),
                 "step {step_idx} ({action:?}): BlockSummary::scene_heading_count diverged from model"
             );
+            // EF1 oracle: BlockSummary::entity_tag_block_count must equal both the naive model
+            // count and a fresh linear scan of live blocks across edits, conversions, undo, redo.
+            let fresh_entity_tag_blocks = (0..buf.block_count())
+                .filter(|&i| buf.block(i).data.contains_entity_tag_start())
+                .count();
+            assert_eq!(
+                buf.entity_tag_block_count() as usize,
+                fresh_entity_tag_blocks,
+                "step {step_idx} ({action:?}): EF1 BlockSummary::entity_tag_block_count diverged from linear scan"
+            );
+            assert_eq!(
+                buf.entity_tag_block_count() as usize,
+                active_model.entity_tag_block_count(),
+                "step {step_idx} ({action:?}): EF1 BlockSummary::entity_tag_block_count diverged from model"
+            );
             let fresh_omitted: f64 = (0..buf.block_count())
                 .filter(|&i| buf.block(i).omitted)
                 .map(|i| f64::from(buf.block(i).height()))
@@ -989,6 +1004,36 @@ fn assert_script_index_and_timing_oracles(
             cached_idx.locations, expected_idx.locations,
             "step {step_idx} ({action:?}): EntityIndex cached locations diverged from uncached oracle"
         );
+    }
+
+    // EF2 oracle: zero double-counting of `[[...]]` tags or screenplay `Character`/`SceneHeading`
+    // cues as plain-prose Aho-Corasick hits.
+    for entity in &cached_idx.entities {
+        for hit in &entity.prose_hits {
+            assert!(
+                hit.block_idx < doc_snap.block_count(),
+                "step {step_idx} ({action:?}): prose hit block_idx out of bounds"
+            );
+            let kind = doc_snap.block(hit.block_idx).data.script_kind();
+            assert!(
+                !matches!(
+                    kind,
+                    Some(ScriptElementKind::Character | ScriptElementKind::SceneHeading)
+                ),
+                "step {step_idx} ({action:?}): EF2 prose hit landed on screenplay {kind:?} block {}",
+                hit.block_idx
+            );
+            let raw = doc_snap.block(hit.block_idx).data.editable_text();
+            for tag in folio_core::parse_entity_tags(&raw) {
+                let overlaps = hit.range.start < tag.raw_range.end
+                    && tag.raw_range.start < hit.range.end;
+                assert!(
+                    !overlaps,
+                    "step {step_idx} ({action:?}): EF2 prose hit {:?} overlapped entity tag {:?} on block {}",
+                    hit.range, tag.raw_range, hit.block_idx
+                );
+            }
+        }
     }
 
     // 2. Outline SceneHeading timing differential oracle.
