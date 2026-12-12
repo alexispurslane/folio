@@ -1429,6 +1429,7 @@ dependencies = [
  "arc-swap",
  "crossbeam-channel",
  "etagere 0.3.1",
+ "flate2",
  "folio-core",
  "fontique",
  "harfrust 0.16.2",

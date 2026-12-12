@@ -1,16 +1,22 @@
+use flate2::read::ZlibDecoder;
 use folio_core::{
     AnnotatedBlock, BlockAnnotations, BlockComment, BlockData, BlockFlags, DocumentBuffer,
     DocumentMetadata, ScriptElementKind,
 };
-use folio_typo::{PaperSize, ScreenplayPdfOptions, export_screenplay_pdf};
+use folio_typo::{
+    FontLibrary, PaperSize, ScreenplayPdfOptions, export_screenplay_pdf,
+    export_screenplay_pdf_with_fonts,
+};
+use std::io::Read as _;
 use std::time::Instant;
 
 /// Minimal structural PDF 1.4 verifier that validates header, `xref` byte offsets,
 /// `/Catalog`, `/Pages`, `/Font` resources, `trailer`, `startxref`, `%%EOF`, and extracts
-/// every page's content stream text.
+/// every page's content stream text plus any embedded `/FontFile2` streams.
 struct ParsedPdf {
     page_streams: Vec<String>,
     media_boxes: Vec<String>,
+    font_file2_streams: Vec<(usize, Vec<u8>)>,
     raw: String,
 }
 
@@ -48,7 +54,7 @@ fn verify_and_parse_pdf(bytes: &[u8]) -> ParsedPdf {
     let first_obj: usize = parts.next().unwrap().parse().unwrap();
     let obj_count: usize = parts.next().unwrap().parse().unwrap();
     assert_eq!(first_obj, 0);
-    assert!(obj_count >= 7, "expected catalog, pages, 4 fonts, and >= 1 page");
+    assert!(obj_count >= 5, "expected catalog, pages, >=1 font, and >=1 page");
 
     let mut offsets = Vec::with_capacity(obj_count);
     for idx in 0..obj_count {
@@ -70,38 +76,87 @@ fn verify_and_parse_pdf(bytes: &[u8]) -> ParsedPdf {
 
     assert!(raw.contains("/Type /Catalog"));
     assert!(raw.contains("/Type /Pages"));
-    assert!(raw.contains("/BaseFont /Courier\n") || raw.contains("/BaseFont /Courier "));
-    assert!(raw.contains("/BaseFont /Courier-Bold"));
-    assert!(raw.contains("/BaseFont /Courier-Oblique"));
-    assert!(raw.contains("/BaseFont /Courier-BoldOblique"));
+    assert!(raw.contains("/Type /Font"));
     assert!(raw.contains("trailer"));
 
-    // Extract page streams and MediaBoxes in object order.
-    let mut page_streams = Vec::new();
+    // Extract page content streams (via /Contents N 0 R), MediaBoxes, and FontFile2 streams.
+    let mut content_ids = Vec::new();
     let mut media_boxes = Vec::new();
+    let mut font_file2_streams = Vec::new();
     for (idx, &off) in offsets.iter().enumerate().skip(1) {
         let end = offsets
             .get(idx + 1)
             .copied()
             .unwrap_or(xref_offset)
             .min(bytes.len());
-        let obj_str = String::from_utf8_lossy(&bytes[off..end]);
+        let obj_bytes = &bytes[off..end];
+        let obj_str = String::from_utf8_lossy(obj_bytes);
         if obj_str.contains("/Type /Page\n") || obj_str.contains("/Type /Page ") {
             if let Some(mb_start) = obj_str.find("/MediaBox [")
                 && let Some(mb_end) = obj_str[mb_start..].find(']')
             {
                 media_boxes.push(obj_str[mb_start..mb_start + mb_end + 1].to_owned());
             }
-        } else if let Some(s_pos) = obj_str.find("stream\n")
-            && let Some(e_pos) = obj_str[s_pos + 7..].find("\nendstream")
-        {
-            page_streams.push(obj_str[s_pos + 7..s_pos + 7 + e_pos].to_owned());
+            if let Some(c_pos) = obj_str.find("/Contents ") {
+                let id: usize = obj_str[c_pos + "/Contents ".len()..]
+                    .split_whitespace()
+                    .next()
+                    .expect("missing /Contents object id")
+                    .parse()
+                    .expect("invalid /Contents object id");
+                content_ids.push(id);
+            }
+        } else if obj_str.contains("/Length1 ") {
+            let l1_pos = obj_str.find("/Length1 ").unwrap();
+            let length1: usize = obj_str[l1_pos + "/Length1 ".len()..]
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap();
+            let l_pos = obj_str.find("/Length ").unwrap();
+            let comp_len: usize = obj_str[l_pos + "/Length ".len()..]
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap();
+            let marker = b"stream\n";
+            let s_pos = obj_bytes
+                .windows(marker.len())
+                .position(|w| w == marker)
+                .expect("missing stream in FontFile2")
+                + marker.len();
+            let stream_slice = &obj_bytes[s_pos..s_pos + comp_len];
+            assert_eq!(
+                &obj_bytes[s_pos + comp_len..s_pos + comp_len + b"\nendstream".len()],
+                b"\nendstream",
+                "/Length in FontFile2 must match exact compressed byte count"
+            );
+            font_file2_streams.push((length1, stream_slice.to_vec()));
         }
+    }
+
+    let mut page_streams = Vec::with_capacity(content_ids.len());
+    for cid in content_ids {
+        let off = offsets[cid];
+        let end = offsets
+            .get(cid + 1)
+            .copied()
+            .unwrap_or(xref_offset)
+            .min(bytes.len());
+        let obj_str = String::from_utf8_lossy(&bytes[off..end]);
+        let s_pos = obj_str.find("stream\n").expect("missing page stream");
+        let e_pos = obj_str[s_pos + 7..]
+            .find("\nendstream")
+            .expect("missing endstream");
+        page_streams.push(obj_str[s_pos + 7..s_pos + 7 + e_pos].to_owned());
     }
 
     ParsedPdf {
         page_streams,
         media_boxes,
+        font_file2_streams,
         raw,
     }
 }
@@ -1041,4 +1096,225 @@ fn pdf_pagination_dialogue_split_exact_boundaries_parenthetical_and_unbreakable_
     }
     let out_u = export_screenplay_pdf(&DocumentBuffer::from_blocks(unbreakable), &opts);
     assert_eq!(out_u.page_count, 2);
+}
+
+#[test]
+fn font_library_exposes_all_four_bundled_courier_prime_ttf_faces() {
+    let lib = FontLibrary::load_default();
+    let courier = lib.courier_prime_pdf_fonts();
+    assert!(
+        courier.regular.is_some(),
+        "bundled Courier Prime Regular TTF must be loaded"
+    );
+    assert!(
+        courier.bold.is_some(),
+        "bundled Courier Prime Bold TTF must be loaded"
+    );
+    assert!(
+        courier.italic.is_some(),
+        "bundled Courier Prime Italic TTF must be loaded"
+    );
+    assert!(
+        courier.bold_italic.is_some(),
+        "bundled Courier Prime BoldItalic TTF must be loaded"
+    );
+
+    // Every loaded face must parse cleanly as a distinct TrueType face via skrifa.
+    let reg = courier.regular.as_ref().unwrap();
+    let bold = courier.bold.as_ref().unwrap();
+    let ital = courier.italic.as_ref().unwrap();
+    let bold_ital = courier.bold_italic.as_ref().unwrap();
+    assert_ne!(reg.as_slice(), bold.as_slice());
+    assert_ne!(reg.as_slice(), ital.as_slice());
+    assert_ne!(bold.as_slice(), bold_ital.as_slice());
+    assert!(skrifa::FontRef::new(reg).is_ok());
+    assert!(skrifa::FontRef::new(bold).is_ok());
+    assert!(skrifa::FontRef::new(ital).is_ok());
+    assert!(skrifa::FontRef::new(bold_ital).is_ok());
+}
+
+#[test]
+fn embedded_courier_prime_pdf_embeds_only_used_truetype_styles_with_valid_flate_streams() {
+    let lib = FontLibrary::load_default();
+    let courier = lib.courier_prime_pdf_fonts();
+    assert!(
+        !courier.is_empty(),
+        "test requires bundled Courier Prime fonts"
+    );
+
+    // 1. Regular + Bold only (SceneHeading is Bold, Action is Regular).
+    let reg_bold_doc = DocumentBuffer::from_blocks(vec![
+        BlockData::script(ScriptElementKind::SceneHeading, "INT. ARCHIVE - NIGHT"),
+        BlockData::script(
+            ScriptElementKind::Action,
+            "\u{201C}Wait\u{201D} \u{2014} Mara\u{2019}s lantern flickers.",
+        ),
+    ]);
+    let out = export_screenplay_pdf_with_fonts(
+        &reg_bold_doc,
+        &ScreenplayPdfOptions::default(),
+        Some(&courier),
+    );
+    let parsed = verify_and_parse_pdf(&out.bytes);
+    assert!(parsed.raw.contains("/Subtype /TrueType"));
+    assert!(parsed.raw.contains("/BaseFont /CourierPrime "));
+    assert!(parsed.raw.contains("/BaseFont /CourierPrime-Bold "));
+    assert!(!parsed.raw.contains("/BaseFont /CourierPrime-Italic"));
+    assert!(!parsed.raw.contains("/BaseFont /CourierPrime-BoldItalic"));
+    assert!(!parsed.raw.contains("/BaseFont /Courier "));
+    assert!(parsed.raw.contains("/FirstChar 32"));
+    assert!(parsed.raw.contains("/LastChar 255"));
+    assert!(parsed.raw.contains("/Widths [600 600 "));
+    assert!(parsed.raw.contains("/Encoding /WinAnsiEncoding"));
+    assert!(parsed.raw.contains("/FontDescriptor "));
+    assert!(parsed.raw.contains("/FontFile2 "));
+    assert!(parsed.raw.contains("/Filter /FlateDecode"));
+    assert_eq!(
+        parsed.font_file2_streams.len(),
+        2,
+        "only Regular and Bold TTF streams should be embedded"
+    );
+
+    // Decompress each /FontFile2 stream and verify exact TTF byte round-trip.
+    let expected_faces = [
+        courier.regular.as_ref().unwrap().as_slice(),
+        courier.bold.as_ref().unwrap().as_slice(),
+    ];
+    for ((length1, compressed), expected_ttf) in parsed
+        .font_file2_streams
+        .iter()
+        .zip(expected_faces.iter())
+    {
+        assert_eq!(*length1, expected_ttf.len());
+        let mut decoder = ZlibDecoder::new(compressed.as_slice());
+        let mut inflated = Vec::new();
+        decoder
+            .read_to_end(&mut inflated)
+            .expect("FlateDecode stream must inflate cleanly");
+        assert_eq!(inflated.as_slice(), *expected_ttf);
+    }
+
+    // Verify WinAnsi smart quotes & em-dash escapes are present in the page stream.
+    let stream0 = &parsed.page_streams[0];
+    assert!(stream0.contains("\\223Wait\\224"));
+    assert!(stream0.contains("\\227"));
+    assert!(stream0.contains("Mara\\222s"));
+}
+
+#[test]
+fn embedded_courier_prime_pdf_embeds_all_four_styles_when_used() {
+    let lib = FontLibrary::load_default();
+    let courier = lib.courier_prime_pdf_fonts();
+    assert!(!courier.is_empty());
+
+    let all_styles_doc = DocumentBuffer::from_blocks(vec![
+        BlockData::script(ScriptElementKind::SceneHeading, "INT. LAB - DAY"),
+        BlockData::script(
+            ScriptElementKind::Action,
+            "Plain, **bold**, *italic*, and ***bold italic*** text.",
+        ),
+    ]);
+    let out_all = export_screenplay_pdf_with_fonts(
+        &all_styles_doc,
+        &ScreenplayPdfOptions::default(),
+        Some(&courier),
+    );
+    let parsed_all = verify_and_parse_pdf(&out_all.bytes);
+    assert!(parsed_all.raw.contains("/BaseFont /CourierPrime "));
+    assert!(parsed_all.raw.contains("/BaseFont /CourierPrime-Bold "));
+    assert!(parsed_all.raw.contains("/BaseFont /CourierPrime-Italic "));
+    assert!(parsed_all.raw.contains("/BaseFont /CourierPrime-BoldItalic "));
+    assert_eq!(parsed_all.font_file2_streams.len(), 4);
+}
+
+#[test]
+fn screenplay_pdf_fallback_uses_standard14_only_for_used_styles_when_fonts_absent() {
+    let doc = DocumentBuffer::from_blocks(vec![BlockData::script(
+        ScriptElementKind::Action,
+        "Only regular text appears here.",
+    )]);
+    let out = export_screenplay_pdf_with_fonts(&doc, &ScreenplayPdfOptions::default(), None);
+    let parsed = verify_and_parse_pdf(&out.bytes);
+    assert!(parsed.font_file2_streams.is_empty());
+    assert!(parsed.raw.contains("/Subtype /Type1 /BaseFont /Courier "));
+    assert!(!parsed.raw.contains("/BaseFont /Courier-Bold"));
+    assert!(!parsed.raw.contains("/BaseFont /Courier-Oblique"));
+    assert!(!parsed.raw.contains("/BaseFont /Courier-BoldOblique"));
+}
+
+#[test]
+fn embedded_courier_prime_pdf_passes_poppler_pdffonts_and_pdftotext_when_installed() {
+    let lib = FontLibrary::load_default();
+    let courier = lib.courier_prime_pdf_fonts();
+    assert!(!courier.is_empty());
+
+    let doc = DocumentBuffer::from_blocks(vec![
+        BlockData::script(ScriptElementKind::SceneHeading, "INT. HARBOR OFFICE - NIGHT"),
+        BlockData::script(
+            ScriptElementKind::Action,
+            "A **bold** sign, an *italic* whisper, ***both***, and \u{201C}quoted\u{201D} \u{2014} Mara\u{2019}s note.",
+        ),
+        BlockData::script(ScriptElementKind::Character, "MARA"),
+        BlockData::script(ScriptElementKind::Dialogue, "Check the manifest."),
+    ]);
+    let out = export_screenplay_pdf_with_fonts(&doc, &ScreenplayPdfOptions::default(), Some(&courier));
+    let _ = verify_and_parse_pdf(&out.bytes);
+
+    let tmp_path = std::env::temp_dir().join(format!(
+        "folio-courier-prime-test-{}.pdf",
+        std::process::id()
+    ));
+    std::fs::write(&tmp_path, &out.bytes).expect("write temp pdf");
+
+    if let Ok(fonts_out) = std::process::Command::new("pdffonts").arg(&tmp_path).output() {
+        assert!(
+            fonts_out.status.success(),
+            "pdffonts failed: {}",
+            String::from_utf8_lossy(&fonts_out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&fonts_out.stdout);
+        let stderr = String::from_utf8_lossy(&fonts_out.stderr);
+        assert!(
+            stderr.trim().is_empty(),
+            "pdffonts reported warnings/errors:\n{stderr}"
+        );
+        for name in [
+            "CourierPrime",
+            "CourierPrime-Bold",
+            "CourierPrime-Italic",
+            "CourierPrime-BoldItalic",
+        ] {
+            let line = stdout
+                .lines()
+                .find(|l| l.split_whitespace().next() == Some(name))
+                .unwrap_or_else(|| panic!("missing {name} in pdffonts output:\n{stdout}"));
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            // Columns: name type encoding emb sub uni object ID
+            assert_eq!(cols.get(1).copied(), Some("TrueType"), "line: {line}");
+            assert_eq!(cols.get(2).copied(), Some("WinAnsi"), "line: {line}");
+            assert_eq!(cols.get(3).copied(), Some("yes"), "emb must be yes: {line}");
+        }
+        eprintln!("pdffonts output:\n{stdout}");
+    }
+
+    if let Ok(text_out) = std::process::Command::new("pdftotext")
+        .arg(&tmp_path)
+        .arg("-")
+        .output()
+    {
+        assert!(
+            text_out.status.success(),
+            "pdftotext failed: {}",
+            String::from_utf8_lossy(&text_out.stderr)
+        );
+        let extracted = String::from_utf8_lossy(&text_out.stdout);
+        assert!(extracted.contains("INT. HARBOR OFFICE - NIGHT"), "{extracted}");
+        assert!(extracted.contains("\u{201C}quoted\u{201D}"), "{extracted}");
+        assert!(extracted.contains("\u{2014}"), "{extracted}");
+        assert!(extracted.contains("Mara\u{2019}s"), "{extracted}");
+        assert!(extracted.contains("note."), "{extracted}");
+        assert!(extracted.contains("Check the manifest."), "{extracted}");
+    }
+
+    let _ = std::fs::remove_file(&tmp_path);
 }

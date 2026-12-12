@@ -57,6 +57,37 @@ pub struct LoadedFontFace {
     pub data: Arc<Vec<u8>>,
 }
 
+/// Raw TrueType font bytes for the four static Courier Prime faces used when
+/// embedding fonts in exported screenplay PDFs.
+#[derive(Debug, Clone, Default)]
+pub struct CourierPrimePdfFonts {
+    pub regular: Option<Arc<Vec<u8>>>,
+    pub bold: Option<Arc<Vec<u8>>>,
+    pub italic: Option<Arc<Vec<u8>>>,
+    pub bold_italic: Option<Arc<Vec<u8>>>,
+}
+
+impl CourierPrimePdfFonts {
+    /// Returns `true` when none of the four Courier Prime faces are populated.
+    pub fn is_empty(&self) -> bool {
+        self.regular.is_none()
+            && self.bold.is_none()
+            && self.italic.is_none()
+            && self.bold_italic.is_none()
+    }
+
+    /// Returns the raw TTF bytes matching `(bold, italic)`, if loaded.
+    pub fn face_for_style(&self, bold: bool, italic: bool) -> Option<&[u8]> {
+        let face = match (bold, italic) {
+            (false, false) => self.regular.as_ref(),
+            (true, false) => self.bold.as_ref(),
+            (false, true) => self.italic.as_ref(),
+            (true, true) => self.bold_italic.as_ref(),
+        };
+        face.map(|bytes| bytes.as_slice())
+    }
+}
+
 /// Manages bundled iA Writer, Inter, and STIX Two fonts registered into Parley's `FontContext`.
 #[derive(Clone)]
 pub struct FontLibrary {
@@ -191,6 +222,44 @@ impl FontLibrary {
             .iter()
             .find(|f| f.family_name.eq_ignore_ascii_case(&self.ui_family))
             .map(|f| Arc::clone(&f.data))
+    }
+
+    /// Returns the loaded static Courier Prime Regular, Bold, Italic, and Bold Italic
+    /// TrueType font bytes for screenplay PDF embedding.
+    pub fn courier_prime_pdf_fonts(&self) -> CourierPrimePdfFonts {
+        use skrifa::MetadataProvider as _;
+
+        let mut out = CourierPrimePdfFonts::default();
+        for face in &self.faces {
+            if !face.family_name.to_ascii_lowercase().contains("courier prime") {
+                continue;
+            }
+            let (is_bold, is_italic) = if let Ok(font_ref) = skrifa::FontRef::new(&face.data) {
+                let attrs = font_ref.attributes();
+                (
+                    attrs.weight.value() >= 600.0,
+                    !matches!(attrs.style, skrifa::attribute::Style::Normal),
+                )
+            } else {
+                let name = face
+                    .path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                (name.contains("bold"), name.contains("italic"))
+            };
+            let target = match (is_bold, is_italic) {
+                (false, false) => &mut out.regular,
+                (true, false) => &mut out.bold,
+                (false, true) => &mut out.italic,
+                (true, true) => &mut out.bold_italic,
+            };
+            if target.is_none() {
+                *target = Some(Arc::clone(&face.data));
+            }
+        }
+        out
     }
 }
 

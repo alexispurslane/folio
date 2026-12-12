@@ -26,7 +26,7 @@ pub use convergence::{
     CONVERGENCE_LARGE_DOC_RADIUS, CitationLabelsProvider, ConvergenceJob, ConvergenceScope,
     HEIGHT_WRITEBACK_BATCH_SIZE, HeightConvergenceWorker, MeasuredBlockHeight,
 };
-pub use fonts::{ArticleFont, FontLibrary, LoadedFontFace};
+pub use fonts::{ArticleFont, CourierPrimePdfFonts, FontLibrary, LoadedFontFace};
 pub use knuth_plass::{
     AlignmentMode, BrokenLine, HeadingAlignment, KpItem, break_lines_greedy,
     break_lines_knuth_plass, hyphenate_word_en_us, optical_protrusion_factors,
@@ -49,4 +49,5 @@ pub use screenplay::{
 };
 pub use screenplay_pdf::{
     PaperSize, ScreenplayPdfOptions, ScreenplayPdfOutput, export_screenplay_pdf,
+    export_screenplay_pdf_with_fonts,
 };

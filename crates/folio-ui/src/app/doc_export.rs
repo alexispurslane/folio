@@ -6,7 +6,7 @@ use folio_cite::{
     export_bibtex, export_csl_json, export_hayagriva_yaml, export_html, export_markdown,
 };
 use folio_core::{export_fdx, export_fountain};
-use folio_typo::{ScreenplayPdfOptions, export_screenplay_pdf};
+use folio_typo::{ScreenplayPdfOptions, export_screenplay_pdf_with_fonts};
 use std::fs;
 use std::path::Path;
 
@@ -68,9 +68,24 @@ impl FolioApp {
                 .into_bytes(),
             "fountain" => open.doc.read(export_fountain).into_bytes(),
             "fdx" => open.doc.read(|buf| export_fdx(buf, false)).into_bytes(),
-            "pdf" => open
-                .doc
-                .read(|buf| export_screenplay_pdf(buf, &ScreenplayPdfOptions::default()).bytes),
+            "pdf" => {
+                let courier_fonts = self
+                    .services
+                    .layout
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .fonts()
+                    .courier_prime_pdf_fonts();
+                let fonts_opt = (!courier_fonts.is_empty()).then_some(&courier_fonts);
+                open.doc.read(|buf| {
+                    export_screenplay_pdf_with_fonts(
+                        buf,
+                        &ScreenplayPdfOptions::default(),
+                        fonts_opt,
+                    )
+                    .bytes
+                })
+            }
             other => return Err(format!("Unsupported export format: .{other}")),
         };
 
