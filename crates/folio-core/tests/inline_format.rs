@@ -203,7 +203,7 @@ fn inline_format_handles_verbatim_markers_empty_delimiters_and_invalid_ranges() 
         "****",
         "**",
         "[](https://folio.dev)",
-        "[x](bad\nurl)",
+        "[x](bad)url)",
         "<u>open",
         "~~open",
     ] {

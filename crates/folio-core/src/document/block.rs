@@ -1,5 +1,11 @@
 use super::block_text::BlockText;
 use super::markdown_blocks::{is_gfm_separator_row, split_pipe_row};
+use super::md_escape::{
+    bullet_looks_like_thematic_break, canonicalize_block_data, check_block_data_invariants,
+    collapse_line_breaks_to_space, escape_image_alt, min_backtick_fence_len,
+    parse_escaped_image_markdown, write_escaped_quote_markdown, write_escaped_table_cell,
+    write_escaped_text_markdown,
+};
 use super::metadata::{DOCUMENT_METADATA_HEIGHT_PX, DocumentMetadata, write_yaml_frontmatter};
 use super::script::ScriptElementKind;
 use super::text_utils::{count_words_str, estimate_block_height_px};
@@ -582,6 +588,14 @@ impl BlockData {
         self.primary_block_text().is_some()
     }
 
+    pub fn canonicalize(&mut self) {
+        canonicalize_block_data(self);
+    }
+
+    pub fn check_invariants(&self) {
+        check_block_data_invariants(self);
+    }
+
     pub fn sanitize_script_dual(&mut self) {
         if let Self::Script { kind, dual, .. } = self
             && *kind != ScriptElementKind::Character
@@ -668,9 +682,10 @@ impl BlockData {
                 alt,
                 path,
                 raw_edit,
-            } => raw_edit
-                .as_ref()
-                .map_or_else(|| Cow::Owned(BlockText::from(format!("![{alt}]({path})"))), Cow::Borrowed),
+            } => raw_edit.as_ref().map_or_else(
+                || Cow::Owned(BlockText::from(format_image_markdown(alt, path))),
+                Cow::Borrowed,
+            ),
             Self::Video {
                 caption,
                 path,
@@ -704,7 +719,7 @@ impl BlockData {
                 path,
                 raw_edit,
             } => raw_edit.as_ref().map_or_else(
-                || Cow::Owned(Rope::from_str(&format!("![{alt}]({path})"))),
+                || Cow::Owned(Rope::from_str(&format_image_markdown(alt, path))),
                 BlockText::to_rope_cow,
             ),
             Self::Video {
@@ -741,9 +756,10 @@ impl BlockData {
                 alt,
                 path,
                 raw_edit,
-            } => raw_edit
-                .as_ref()
-                .map_or_else(|| Cow::Owned(format!("![{alt}]({path})")), BlockText::as_cow),
+            } => raw_edit.as_ref().map_or_else(
+                || Cow::Owned(format_image_markdown(alt, path)),
+                BlockText::as_cow,
+            ),
             Self::Video {
                 caption,
                 path,
@@ -796,9 +812,10 @@ impl BlockData {
                 alt,
                 path,
                 raw_edit,
-            } => raw_edit
-                .as_ref()
-                .map_or_else(|| alt.len() + path.len() + 5, BlockText::len_bytes),
+            } => raw_edit.as_ref().map_or_else(
+                || escape_image_alt(alt).len() + path.len() + 5,
+                BlockText::len_bytes,
+            ),
             Self::Video {
                 caption,
                 path,
@@ -836,13 +853,17 @@ impl BlockData {
                 path,
                 raw_edit,
             } => {
-                let buf =
-                    raw_edit.get_or_insert_with(|| BlockText::from(format!("![{alt}]({path})")));
+                let buf = raw_edit
+                    .get_or_insert_with(|| BlockText::from(format_image_markdown(alt, path)));
                 let (rem, _) = buf.replace_range_incremental(byte_range, replacement);
                 let s = buf.as_cow();
                 if let Some((new_alt, new_path)) = parse_image_markdown(&s) {
-                    *alt = new_alt;
-                    *path = new_path;
+                    let clean_alt = collapse_line_breaks_to_space(&new_alt);
+                    let clean_path = collapse_line_breaks_to_space(&new_path);
+                    if !super::video_md::is_video_path(&clean_path) {
+                        *alt = clean_alt.into_owned();
+                        *path = clean_path.into_owned();
+                    }
                 }
                 (rem, None)
             }
@@ -857,8 +878,8 @@ impl BlockData {
                 let (rem, _) = buf.replace_range_incremental(byte_range, replacement);
                 let s = buf.as_cow();
                 if let Some((new_cap, new_path)) = super::video_md::parse_video_markdown(&s) {
-                    *caption = new_cap;
-                    *path = new_path;
+                    *caption = collapse_line_breaks_to_space(&new_cap).into_owned();
+                    *path = collapse_line_breaks_to_space(&new_path).into_owned();
                 }
                 (rem, None)
             }
@@ -924,6 +945,7 @@ impl BlockData {
             }
             _ => {}
         }
+        self.canonicalize();
     }
 
     /// Converts this block to `target` in O(1) by sharing the persistent inner `BlockText`.
@@ -961,7 +983,11 @@ impl BlockData {
     /// temporary `String` per block.
     pub fn write_markdown(&self, numbered_ordinal: usize, out: &mut String) {
         match self {
-            Self::Text { text } | Self::BibliographyEntry { text, .. } => text.write_to(out),
+            Self::Text { text } => {
+                let cow = text.as_cow();
+                write_escaped_text_markdown(&cow, out);
+            }
+            Self::BibliographyEntry { text, .. } => text.write_to(out),
             Self::Heading { level, text } => {
                 for _ in 0..(*level).clamp(1, 6) {
                     out.push('#');
@@ -970,8 +996,13 @@ impl BlockData {
                 text.write_to(out);
             }
             Self::BulletItem { text } => {
-                out.push_str("- ");
-                text.write_to(out);
+                let cow = text.as_cow();
+                if bullet_looks_like_thematic_break(&cow) {
+                    out.push_str("+ ");
+                } else {
+                    out.push_str("- ");
+                }
+                out.push_str(&cow);
             }
             Self::NumberedItem { text } => {
                 let _ = write!(out, "{numbered_ordinal}. ");
@@ -979,7 +1010,7 @@ impl BlockData {
             }
             Self::Quote { text } => {
                 let cow = text.as_cow();
-                write_quote_markdown(&cow, out);
+                write_escaped_quote_markdown(&cow, out);
             }
             Self::Callout { kind, text } => {
                 out.push_str("> [!");
@@ -987,38 +1018,43 @@ impl BlockData {
                 out.push(']');
                 let cow = text.as_cow();
                 if !cow.is_empty() {
-                    for line in cow.lines() {
-                        out.push_str("\n> ");
-                        out.push_str(line);
-                    }
+                    out.push_str("\n> ");
+                    out.push_str(&cow);
                 }
             }
             Self::Code { language, code } => {
-                out.push_str("```");
+                let cow = code.as_cow();
+                let fence_len = min_backtick_fence_len(&cow);
+                for _ in 0..fence_len {
+                    out.push('`');
+                }
                 out.push_str(language);
                 out.push('\n');
-                if code.len_bytes() > 0 {
-                    code.write_to(out);
+                if !cow.is_empty() {
+                    out.push_str(&cow);
                     out.push('\n');
                 }
-                out.push_str("```");
+                for _ in 0..fence_len {
+                    out.push('`');
+                }
             }
             Self::Latex { tex } => {
                 let cow = tex.as_cow();
-                let trimmed = cow.trim();
-                if trimmed.contains('\n') || trimmed.is_empty() {
+                if cow.is_empty() {
+                    out.push_str("$$\n$$");
+                } else if cow.contains('\n') || cow.trim() != cow.as_ref() || cow.contains("$$") {
                     out.push_str("$$\n");
-                    out.push_str(trimmed);
+                    out.push_str(&cow);
                     out.push_str("\n$$");
                 } else {
                     out.push_str("$$");
-                    out.push_str(trimmed);
+                    out.push_str(&cow);
                     out.push_str("$$");
                 }
             }
             Self::Image { alt, path, .. } => {
                 out.push_str("![");
-                out.push_str(alt);
+                out.push_str(&escape_image_alt(alt));
                 out.push_str("](");
                 out.push_str(path);
                 out.push(')');
@@ -1131,7 +1167,7 @@ pub(super) fn make_block_with_text(
     existing: &BlockData,
     text: BlockText,
 ) -> BlockData {
-    match target {
+    let mut data = match target {
         BlockType::Text => BlockData::Text { text },
         BlockType::Heading1 => BlockData::Heading { level: 1, text },
         BlockType::Heading2 => BlockData::Heading { level: 2, text },
@@ -1255,16 +1291,23 @@ pub(super) fn make_block_with_text(
                 )
             ),
         },
-    }
+    };
+    data.canonicalize();
+    data
+}
+
+fn format_image_markdown(alt: &str, path: &str) -> String {
+    format!("![{}]({path})", escape_image_alt(alt))
 }
 
 fn format_table_editable(headers: &[String], rows: &[Vec<String>]) -> String {
-    let mut lines = Vec::with_capacity(rows.len() + 1);
-    lines.push(format!("| {} |", headers.join(" | ")));
+    let mut out = String::new();
+    write_pipe_row(headers, &mut out);
     for row in rows {
-        lines.push(format!("| {} |", row.join(" | ")));
+        out.push('\n');
+        write_pipe_row(row, &mut out);
     }
-    lines.join("\n")
+    out
 }
 
 fn write_table_markdown(headers: &[String], rows: &[Vec<String>], out: &mut String) {
@@ -1290,7 +1333,7 @@ fn write_pipe_row(cells: &[String], out: &mut String) {
         if idx > 0 {
             out.push_str(" | ");
         }
-        out.push_str(cell.trim());
+        write_escaped_table_cell(cell, out);
     }
     out.push_str(" |");
 }
@@ -1317,26 +1360,6 @@ fn parse_table_editable(raw: &str) -> Option<(Vec<String>, Vec<Vec<String>>)> {
     Some((headers, rows))
 }
 
-fn write_quote_markdown(text: &str, out: &mut String) {
-    if text.is_empty() {
-        out.push_str("> ");
-        return;
-    }
-    for (idx, line) in text.lines().enumerate() {
-        if idx > 0 {
-            out.push('\n');
-        }
-        out.push_str("> ");
-        out.push_str(line);
-    }
-}
-
 pub(super) fn parse_image_markdown(raw: &str) -> Option<(String, String)> {
-    let trimmed = raw.trim();
-    let rest = trimmed.strip_prefix("![")?;
-    let close_bracket = rest.find("](")?;
-    let alt = rest[..close_bracket].to_owned();
-    let after = &rest[close_bracket + 2..];
-    let path = after.strip_suffix(')')?.to_owned();
-    Some((alt, path))
+    parse_escaped_image_markdown(raw)
 }

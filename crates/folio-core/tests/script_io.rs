@@ -2004,21 +2004,18 @@ fn fountain_and_markdown_edge_cases_cover_orphans_underlines_and_multiline_block
         "<u>good</u> foo_bar_baz __dbl__ _ lead_ _trail _ _a<b_ _a>b_ _ok_x"
     );
 
-    // Multi-line Quote (block-level Markdown and lossless doc round-trip) and multi-line/empty Latex.
-    assert_eq!(
-        BlockData::quote("Line one\nLine two").to_markdown(0),
-        "> Line one\n> Line two"
-    );
+    // Single-line Quote canonicalization and multi-line/empty Latex Markdown round-trip.
     let md_doc = DocumentBuffer::from_blocks(vec![
         BlockData::quote("Line one\nLine two"),
         BlockData::latex("x = 1\ny = 2"),
         BlockData::latex(""),
     ]);
     let md = md_doc.to_markdown();
+    assert!(md.contains("> Line one Line two"));
     assert!(md.contains("$$\nx = 1\ny = 2\n$$"));
-    assert!(md.contains("$$\n\n$$"));
+    assert!(md.contains("$$\n$$"));
     let md_re = DocumentBuffer::from_markdown(&md);
-    assert_eq!(md_re.block(0).data, BlockData::quote("Line one\nLine two"));
+    assert_eq!(md_re.block(0).data, BlockData::quote("Line one Line two"));
     assert_eq!(md_re.block(1).data, BlockData::latex("x = 1\ny = 2"));
     assert_eq!(md_re.block(2).data, BlockData::latex(""));
 }

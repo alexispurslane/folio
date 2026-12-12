@@ -4,13 +4,22 @@
 use super::block::BlockData;
 use super::block_text::BlockText;
 use super::flags::is_folio_annotation_line;
-use super::raw_md::is_folio_raw_line;
+use super::md_escape::{unescape_directive_body, write_escaped_directive_body};
 use super::script::ScriptElementKind;
 use crate::markdown::{DisplayProjection, InlineKind, InlineSpan};
 use std::ops::Range;
 
+/// Parsed `<!-- folio:block ... -->` directive identifying either a screenplay element or an
+/// empty/whitespace-only text spacer block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BlockDirective {
+    Script { kind: ScriptElementKind, dual: bool },
+    Text,
+}
+
 /// Emits a `<!-- folio:block <kind>[ dual] -->` directive followed by the block's text when
-/// non-empty.
+/// non-empty, escaping any leading Folio directive line with `\` so it stays visibly outside
+/// HTML comments.
 pub(super) fn write_script_block_markdown(
     kind: ScriptElementKind,
     text: &BlockText,
@@ -25,7 +34,19 @@ pub(super) fn write_script_block_markdown(
     out.push_str(" -->");
     if text.len_bytes() > 0 {
         out.push('\n');
-        text.write_to(out);
+        let cow = text.as_cow();
+        write_escaped_directive_body(&cow, out);
+    }
+}
+
+/// Emits a `<!-- folio:block text -->` directive for an empty spacer or whitespace-only `Text`
+/// block (which holds zero visible characters).
+pub(super) fn write_text_directive_markdown(text: &BlockText, out: &mut String) {
+    out.push_str("<!-- folio:block text -->");
+    if text.len_bytes() > 0 {
+        out.push('\n');
+        let cow = text.as_cow();
+        write_escaped_directive_body(&cow, out);
     }
 }
 
@@ -34,14 +55,19 @@ pub(super) fn is_folio_block_line(trimmed: &str) -> bool {
     trimmed.starts_with("<!-- folio:block ") && trimmed.ends_with("-->")
 }
 
-/// Parses `<!-- folio:block <kind>[ dual] -->`, sanitizing `dual = false` for non-`Character`.
-pub(super) fn parse_folio_block_line(trimmed: &str) -> Option<(ScriptElementKind, bool)> {
+/// Parses `<!-- folio:block <kind>[ dual] -->` or `<!-- folio:block text -->`, sanitizing
+/// `dual = false` for non-`Character`.
+pub(super) fn parse_folio_block_line(trimmed: &str) -> Option<BlockDirective> {
     let inner = trimmed
         .strip_prefix("<!-- folio:block ")?
         .strip_suffix("-->")?
         .trim();
     let mut parts = inner.split_whitespace();
-    let kind = ScriptElementKind::from_str_name(parts.next()?)?;
+    let first = parts.next()?;
+    if first.eq_ignore_ascii_case("text") {
+        return parts.next().is_none().then_some(BlockDirective::Text);
+    }
+    let kind = ScriptElementKind::from_str_name(first)?;
     let dual = match parts.next() {
         None => false,
         Some(flag) if flag.eq_ignore_ascii_case("dual") => {
@@ -52,7 +78,38 @@ pub(super) fn parse_folio_block_line(trimmed: &str) -> Option<(ScriptElementKind
     if parts.next().is_some() {
         return None;
     }
-    Some((kind, dual))
+    Some(BlockDirective::Script { kind, dual })
+}
+
+fn parse_directive_body_text(lines: &[&str], i: &mut usize) -> BlockText {
+    if *i >= lines.len()
+        || lines[*i].is_empty()
+        || is_folio_annotation_line(lines[*i].trim())
+        || is_folio_block_line(lines[*i].trim())
+    {
+        return BlockText::new();
+    }
+    let start = *i;
+    *i += 1;
+    while *i < lines.len() {
+        let line = lines[*i];
+        let trimmed = line.trim();
+        if line.is_empty() || is_folio_annotation_line(trimmed) || is_folio_block_line(trimmed) {
+            break;
+        }
+        *i += 1;
+    }
+    let slice = &lines[start..*i];
+    if slice.len() == 1 {
+        BlockText::from_str_slice(&unescape_directive_body(slice[0]))
+    } else {
+        let mut joined = unescape_directive_body(slice[0]).into_owned();
+        for &line in &slice[1..] {
+            joined.push(' ');
+            joined.push_str(line);
+        }
+        BlockText::from(joined)
+    }
 }
 
 /// Parses the body lines immediately following a `<!-- folio:block ... -->` directive into a
@@ -64,42 +121,19 @@ pub(super) fn parse_script_block_body(
     dual: bool,
 ) -> BlockData {
     let sanitized_dual = dual && kind == ScriptElementKind::Character;
-    if *i >= lines.len()
-        || lines[*i].is_empty()
-        || is_folio_annotation_line(lines[*i].trim())
-        || is_folio_block_line(lines[*i].trim())
-        || is_folio_raw_line(lines[*i].trim())
-    {
-        return BlockData::Script {
-            kind,
-            text: BlockText::new(),
-            dual: sanitized_dual,
-        };
-    }
-    let start = *i;
-    *i += 1;
-    while *i < lines.len() {
-        let line = lines[*i];
-        let trimmed = line.trim();
-        if line.is_empty()
-            || is_folio_annotation_line(trimmed)
-            || is_folio_block_line(trimmed)
-            || is_folio_raw_line(trimmed)
-        {
-            break;
-        }
-        *i += 1;
-    }
-    let slice = &lines[start..*i];
-    let text = if slice.len() == 1 {
-        BlockText::from_str_slice(slice[0])
-    } else {
-        BlockText::from(slice.join(" "))
-    };
+    let text = parse_directive_body_text(lines, i);
     BlockData::Script {
         kind,
         text,
         dual: sanitized_dual,
+    }
+}
+
+/// Parses the body lines immediately following a `<!-- folio:block text -->` directive into a
+/// `BlockData::Text` (preserving empty spacers and whitespace-only blocks losslessly).
+pub(super) fn parse_text_block_body(lines: &[&str], i: &mut usize) -> BlockData {
+    BlockData::Text {
+        text: parse_directive_body_text(lines, i),
     }
 }
 

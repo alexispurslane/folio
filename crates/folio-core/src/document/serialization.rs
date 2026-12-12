@@ -4,7 +4,7 @@ use super::flags::{
     BlockAnnotations, BlockComment, BlockFlags, write_block_annotations_markdown,
 };
 use super::metadata::DocumentMetadata;
-use super::raw_md::{block_needs_raw_markdown, write_raw_block_markdown};
+use super::script_md::write_text_directive_markdown;
 use super::{DocumentBuffer, DocumentSnapshot, alloc_block_generation_batch};
 use crate::block_eval::BlockEvalPool;
 use crate::sum_tree::BlockSumTree;
@@ -121,7 +121,7 @@ impl<'de> Deserialize<'de> for FolioBlockRecord {
             serde_json::from_value(serde_json::Value::Object(raw))
                 .map_err(serde::de::Error::custom)?
         };
-        data.sanitize_script_dual();
+        data.canonicalize();
 
         Ok(Self {
             id,
@@ -345,7 +345,7 @@ fn assign_unique_record_ids(records: Vec<FolioBlockRecord>) -> (Vec<AssignedJson
     let mut used_ids = HashSet::with_capacity(records.len());
     let mut out = Vec::with_capacity(records.len());
     for mut rec in records {
-        rec.data.sanitize_script_dual();
+        rec.data.canonicalize();
         let id = if rec.id != 0 && used_ids.insert(rec.id) {
             rec.id
         } else {
@@ -432,10 +432,19 @@ fn format_markdown_snapshot_range(
         }
         emitted += 1;
         write_block_annotations_markdown(ann, &mut out);
-        if block_needs_raw_markdown(&b.data, is_sole_unannotated_empty_text) {
-            write_raw_block_markdown(&b.data, &mut out);
-        } else {
-            b.data.write_markdown(numbered_ordinal, &mut out);
+        match &b.data {
+            BlockData::Text { text } if !text.has_non_whitespace() => {
+                if is_sole_unannotated_empty_text {
+                    // Sole unannotated empty document emits "".
+                } else if text.len_bytes() == 0 && !ann.is_empty() {
+                    if out.ends_with('\n') {
+                        out.pop();
+                    }
+                } else {
+                    write_text_directive_markdown(text, &mut out);
+                }
+            }
+            _ => b.data.write_markdown(numbered_ordinal, &mut out),
         }
     }
     out

@@ -563,7 +563,11 @@ fn convert_html_underline_to_fountain(input: &str) -> std::borrow::Cow<'_, str> 
             && let Some(end) = find_closing_u_tag(&rest[3..])
         {
             let inner = &rest[3..3 + end];
-            if !inner.is_empty() && !inner.contains('_') {
+            if !inner.is_empty()
+                && !inner.contains('_')
+                && !inner.contains('<')
+                && !inner.contains('>')
+            {
                 out.push('_');
                 out.push_str(inner);
                 out.push('_');

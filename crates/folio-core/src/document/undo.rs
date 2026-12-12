@@ -251,15 +251,20 @@ impl DocumentBuffer {
                 if range.start > range.end || range.end > len {
                     continue;
                 }
-                let removed = self.apply_edit_text(b, range.clone(), replacement);
+                let clean = if self.block(b).data.allows_internal_newlines() {
+                    super::md_escape::normalize_crlf_to_lf(replacement)
+                } else {
+                    super::md_escape::collapse_line_breaks_to_space(replacement)
+                };
+                let removed = self.apply_edit_text(b, range.clone(), &clean);
                 min_b = min_b.min(b);
                 max_b = max_b.max(b + 1);
-                cursor_after = DocPos::new(b, range.start + replacement.len());
+                cursor_after = DocPos::new(b, range.start + clean.len());
                 undo_edits.push(TextEditUndo {
                     block_idx: b,
                     byte_start: range.start,
                     removed,
-                    inserted: replacement.clone(),
+                    inserted: clean.into_owned(),
                 });
             }
             if !undo_edits.is_empty() {
@@ -489,9 +494,11 @@ impl DocumentBuffer {
                         (id, entry.annotations_override.unwrap_or_default())
                     }
                 };
+                let mut data = entry.data;
+                data.canonicalize();
                 RecordedBlock {
                     id,
-                    data: entry.data,
+                    data,
                     annotations,
                 }
             })
@@ -517,7 +524,7 @@ impl DocumentBuffer {
     }
 
     fn apply_replace_block_data(&mut self, block_idx: usize, mut new_data: BlockData) -> BlockData {
-        new_data.sanitize_script_dual();
+        new_data.canonicalize();
         let word_count = new_data.count_words();
         let est = new_data.estimate_height_px();
         let next_gen = alloc_block_generation();
@@ -547,7 +554,7 @@ impl DocumentBuffer {
         mut new_data: BlockData,
         new_annotations: BlockAnnotations,
     ) -> (u64, BlockData, BlockAnnotations) {
-        new_data.sanitize_script_dual();
+        new_data.canonicalize();
         let block_id = self.block(block_idx).id;
         let old_annotations = self.block_annotations_or_empty(block_id).clone();
         let now_omitted = new_annotations.flags().contains(BlockFlags::OMITTED);
@@ -612,7 +619,7 @@ impl DocumentBuffer {
         let mut new_nodes = Vec::with_capacity(inserted.len());
         for entry in inserted {
             let mut data = entry.data.clone();
-            data.sanitize_script_dual();
+            data.canonicalize();
             let word_count = data.count_words();
             let est = data.estimate_height_px();
             self.next_id = self.next_id.max(entry.id + 1);

@@ -328,7 +328,8 @@ fn write_fdx_paragraph(
     out.push_str("\">\n");
 
     let raw_text = block.data.editable_text();
-    let text = strip_entity_tags_to_display(&raw_text);
+    let single_line = crate::document::collapse_line_breaks_to_space(&raw_text);
+    let text = strip_entity_tags_to_display(&single_line);
     let runs = parse_inline_style_runs(&text);
     if runs.is_empty() {
         out.push_str(indent);

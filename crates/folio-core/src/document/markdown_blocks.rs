@@ -4,10 +4,14 @@ use super::flags::{
     AnnotatedBlock, BlockAnnotations, consume_leading_annotations, is_folio_annotation_line,
     is_multiline_folio_comment_open,
 };
+use super::md_escape::{
+    split_escaped_pipe_row, unescape_quote_markdown, unescape_text_markdown,
+};
 use super::metadata::split_leading_frontmatter;
-use super::raw_md::{is_folio_raw_line, parse_folio_raw_line};
-use super::script::ScriptElementKind;
-use super::script_md::{is_folio_block_line, parse_folio_block_line, parse_script_block_body};
+use super::script_md::{
+    BlockDirective, is_folio_block_line, parse_folio_block_line, parse_script_block_body,
+    parse_text_block_body,
+};
 use super::video_md::parse_video_markdown;
 use std::thread;
 
@@ -15,14 +19,7 @@ use std::thread;
 const PARALLEL_MD_MIN_BYTES: usize = 128 * 1024;
 
 pub(super) fn split_pipe_row(line: &str) -> Vec<String> {
-    let mut trimmed = line.trim();
-    if let Some(stripped) = trimmed.strip_prefix('|') {
-        trimmed = stripped;
-    }
-    if let Some(stripped) = trimmed.strip_suffix('|') {
-        trimmed = stripped;
-    }
-    trimmed.split('|').map(|c| c.trim().to_owned()).collect()
+    split_escaped_pipe_row(line)
 }
 
 pub(super) fn is_gfm_separator_row(line: &str) -> bool {
@@ -317,17 +314,15 @@ pub(super) fn parse_markdown_slice_annotated(md: &str) -> Vec<AnnotatedBlock> {
             skip_legacy_bibliography(&lines, &mut i);
             continue;
         }
-        let (annotations, script_directive) = consume_leading_directives(&lines, &mut i);
-        if let Some((kind, dual)) = script_directive {
-            let block = parse_script_block_body(&lines, &mut i, kind, dual);
+        let (annotations, block_directive) = consume_leading_directives(&lines, &mut i);
+        if let Some(directive) = block_directive {
+            let block = match directive {
+                BlockDirective::Script { kind, dual } => {
+                    parse_script_block_body(&lines, &mut i, kind, dual)
+                }
+                BlockDirective::Text => parse_text_block_body(&lines, &mut i),
+            };
             out.push(AnnotatedBlock::annotated(block, annotations));
-            continue;
-        }
-        if i < lines.len()
-            && let Some(raw_block) = parse_folio_raw_line(lines[i].trim())
-        {
-            i += 1;
-            out.push(AnnotatedBlock::annotated(raw_block, annotations));
             continue;
         }
         if !annotations.is_empty() && (i >= lines.len() || lines[i].trim().is_empty()) {
@@ -352,9 +347,9 @@ pub(super) fn parse_markdown_slice_annotated(md: &str) -> Vec<AnnotatedBlock> {
 fn consume_leading_directives(
     lines: &[&str],
     i: &mut usize,
-) -> (BlockAnnotations, Option<(ScriptElementKind, bool)>) {
+) -> (BlockAnnotations, Option<BlockDirective>) {
     let mut ann = BlockAnnotations::default();
-    let mut script_directive = None;
+    let mut block_directive = None;
     while *i < lines.len() {
         let trimmed = lines[*i].trim();
         if is_folio_annotation_line(trimmed) {
@@ -366,16 +361,16 @@ fn consume_leading_directives(
             }
             continue;
         }
-        if script_directive.is_none()
+        if block_directive.is_none()
             && let Some(parsed) = parse_folio_block_line(trimmed)
         {
-            script_directive = Some(parsed);
+            block_directive = Some(parsed);
             *i += 1;
             continue;
         }
         break;
     }
-    (ann, script_directive)
+    (ann, block_directive)
 }
 
 fn skip_legacy_bibliography(lines: &[&str], i: &mut usize) {
@@ -485,7 +480,7 @@ fn parse_multiline_latex_block(lines: &[&str], i: &mut usize) -> BlockData {
     while *i < lines.len() && lines[*i].trim() != "$$" {
         *i += 1;
     }
-    let tex = lines[tex_start..*i].join("\n").trim().to_owned();
+    let tex = lines[tex_start..*i].join("\n");
     if *i < lines.len() {
         *i += 1;
     }
@@ -522,13 +517,11 @@ fn parse_blockquote_block(lines: &[&str], i: &mut usize) -> BlockData {
         return BlockData::callout(kind, body);
     }
     if slice.len() == 1 {
-        return BlockData::quote(first_body);
+        return BlockData::quote(unescape_quote_markdown(first_body).as_ref());
     }
-    let mut joined = String::new();
-    for (idx, raw) in slice.iter().enumerate() {
-        if idx > 0 {
-            joined.push(' ');
-        }
+    let mut joined = unescape_quote_markdown(first_body).into_owned();
+    for raw in &slice[1..] {
+        joined.push(' ');
         joined.push_str(strip_quote_prefix(raw.trim_start()));
     }
     BlockData::quote(joined)
@@ -584,14 +577,15 @@ fn parse_paragraph_block(lines: &[&str], i: &mut usize) -> BlockData {
     }
     let slice = &lines[start..*i];
     if slice.len() == 1 {
-        return BlockData::text(slice[0]);
+        return BlockData::text(unescape_text_markdown(slice[0]).as_ref());
     }
-    let total_len: usize = slice.iter().map(|s| s.len()).sum::<usize>() + slice.len() - 1;
+    let first = unescape_text_markdown(slice[0]);
+    let total_len: usize =
+        first.len() + slice[1..].iter().map(|s| s.len()).sum::<usize>() + slice.len() - 1;
     let mut joined = String::with_capacity(total_len);
-    for (idx, line) in slice.iter().enumerate() {
-        if idx > 0 {
-            joined.push(' ');
-        }
+    joined.push_str(&first);
+    for line in &slice[1..] {
+        joined.push(' ');
         joined.push_str(line);
     }
     BlockData::text(joined)
@@ -611,7 +605,6 @@ fn is_paragraph_boundary(lines: &[&str], idx: usize) -> bool {
         || t.starts_with('>')
         || is_folio_annotation_line(t)
         || is_folio_block_line(t)
-        || is_folio_raw_line(t)
         || (idx + 1 < lines.len() && l.contains('|') && is_gfm_separator_row(lines[idx + 1]))
 }
 

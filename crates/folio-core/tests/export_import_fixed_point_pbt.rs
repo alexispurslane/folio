@@ -13,8 +13,8 @@
 
 use folio_core::{
     AnnotatedBlock, BlockAnnotations, BlockComment, BlockData, BlockFlags, BlockText, CalloutKind,
-    DocumentBuffer, DocumentMetadata, EntityCategory, EntityEntry, ScriptElementKind, export_fdx,
-    export_fountain, import_fdx, import_fountain,
+    DocPos, DocumentBuffer, DocumentMetadata, EntityCategory, EntityEntry, ScriptElementKind,
+    export_fdx, export_fountain, import_fdx, import_fountain,
 };
 use proptest::prelude::*;
 
@@ -70,6 +70,16 @@ fn arb_inline_text() -> impl Strategy<Value = String> {
             Just("```rust".to_owned()),
             Just("<!-- folio:block action -->".to_owned()),
             Just("   leading and trailing spaces   ".to_owned()),
+            Just("   ".to_owned()),
+            Just(r"\>A".to_owned()),
+            Just(r"\\>A".to_owned()),
+            Just(r"1\. Not numbered".to_owned()),
+            Just(r"1\\. Not numbered".to_owned()),
+            Just(r"\[!NOTE] spoof".to_owned()),
+            Just(r"\---".to_owned()),
+            Just(r"\<!-- folio:block action -->".to_owned()),
+            Just("![alt](pic.png)".to_owned()),
+            Just("<video src=\"clip.mp4\" controls></video>".to_owned()),
             Just("".to_owned()),
         ],
     ]
@@ -235,9 +245,16 @@ fn arb_script_block_data() -> impl Strategy<Value = BlockData> {
 
 fn arb_table_block() -> impl Strategy<Value = BlockData> {
     (1usize..4, 0usize..3).prop_flat_map(|(cols, row_count)| {
-        let headers = prop::collection::vec("[A-Za-z0-9 _\\-]{1,12}", cols..=cols);
+        let cell_strat = prop_oneof![
+            "[A-Za-z0-9 _\\-]{0,12}",
+            Just("A|B".to_owned()),
+            Just(r"A\|B".to_owned()),
+            Just(r"path\dir".to_owned()),
+            Just("  padded  ".to_owned()),
+        ];
+        let headers = prop::collection::vec(cell_strat.clone(), cols..=cols);
         let rows = prop::collection::vec(
-            prop::collection::vec("[A-Za-z0-9 _\\-]{0,12}", cols..=cols),
+            prop::collection::vec(cell_strat, cols..=cols),
             row_count..=row_count,
         );
         (headers, rows).prop_map(|(headers, rows)| BlockData::Table {
@@ -251,23 +268,60 @@ fn arb_table_block() -> impl Strategy<Value = BlockData> {
 fn arb_any_block_data(include_bib: bool) -> impl Strategy<Value = BlockData> {
     let core = prop_oneof![
         3 => arb_inline_text().prop_map(BlockData::text),
-        2 => (1u8..=6u8, "[A-Za-z0-9 ,.:;\\-_]{1,24}").prop_map(|(l, t)| BlockData::heading(l, t)),
+        2 => (0u8..=8u8, arb_inline_text()).prop_map(|(l, t)| BlockData::Heading {
+            level: l,
+            text: BlockText::from_str_slice(&t),
+        }),
         2 => arb_inline_text().prop_map(BlockData::bullet_item),
         2 => arb_inline_text().prop_map(BlockData::numbered_item),
         2 => arb_inline_text().prop_map(BlockData::quote),
         2 => (arb_callout_kind(), arb_inline_text()).prop_map(|(k, t)| BlockData::callout(k, t)),
         1 => (
-            prop_oneof![Just(String::new()), Just("rust".to_owned()), Just("python".to_owned())],
-            "[A-Za-z0-9 _=();\\n]{0,36}",
+            prop_oneof![
+                Just(String::new()),
+                Just("rust".to_owned()),
+                Just("python".to_owned()),
+                Just(" rust ".to_owned()),
+                Just("r`s".to_owned()),
+            ],
+            prop_oneof![
+                "[A-Za-z0-9 _=();\\n]{0,36}",
+                Just("let x = 1;\n".to_owned()),
+                Just("\n".to_owned()),
+                Just("```rust\nlet x = 1;\n```".to_owned()),
+                Just("````\nnested\n````".to_owned()),
+                Just("a\r\nb".to_owned()),
+            ],
         ).prop_map(|(lang, code)| BlockData::code(lang, code)),
-        1 => "[a-z0-9 +\\-^_{}=\\\\]{1,28}".prop_map(BlockData::latex),
+        1 => prop_oneof![
+            "[a-z0-9 +\\-^_{}=\\\\]{0,28}",
+            Just(" x + y ".to_owned()),
+            Just("a\n".to_owned()),
+            Just("a$$b".to_owned()),
+            Just("a\n$$\nb".to_owned()),
+            Just("a\r\nb".to_owned()),
+        ].prop_map(BlockData::latex),
         1 => Just(BlockData::Divider),
-        1 => ("[A-Za-z0-9 _\\-]{0,14}", "[a-z0-9_\\-/]{1,18}\\.png").prop_map(|(alt, path)| BlockData::Image {
+        1 => (
+            prop_oneof![
+                "[A-Za-z0-9 _\\-]{0,14}",
+                Just("bad]alt".to_owned()),
+                Just("a](b".to_owned()),
+                Just(r"end\".to_owned()),
+            ],
+            "[a-z0-9_\\-/]{1,18}\\.png",
+        ).prop_map(|(alt, path)| BlockData::Image {
             alt,
             path,
             raw_edit: None,
         }),
-        1 => ("[A-Za-z0-9 _\\-]{0,14}", "[a-z0-9_\\-/]{1,18}\\.mp4").prop_map(|(caption, path)| BlockData::Video {
+        1 => (
+            prop_oneof![
+                "[A-Za-z0-9 _\\-]{0,14}",
+                Just("Demo & \"Reel\" <1>".to_owned()),
+            ],
+            "[a-z0-9_\\-/]{1,18}\\.mp4",
+        ).prop_map(|(caption, path)| BlockData::Video {
             caption,
             path,
             raw_edit: None,
@@ -339,6 +393,166 @@ fn arb_screenplay_or_hybrid_doc() -> impl Strategy<Value = DocumentBuffer> {
         .prop_map(|(meta, body)| build_doc_from_parts(meta, body))
 }
 
+/// Removes unescaped HTML comments (`<!-- ... -->`) outside fenced code blocks, leaving only
+/// the text that external Markdown viewers (GitHub, Obsidian, Pandoc, VS Code) render visibly.
+fn strip_visible_markdown_comments(md: &str) -> String {
+    let mut out = String::with_capacity(md.len());
+    let mut in_fence: Option<(u8, usize)> = None;
+    let mut in_comment = false;
+
+    for (line_idx, line) in md.lines().enumerate() {
+        if line_idx > 0 {
+            out.push('\n');
+        }
+        let trimmed = line.trim();
+        if let Some((ch, len)) = in_fence {
+            out.push_str(line);
+            let run = trimmed.bytes().take_while(|&b| b == ch).count();
+            if run >= len && trimmed[run..].trim().is_empty() {
+                in_fence = None;
+            }
+            continue;
+        }
+        if !in_comment {
+            if let Some(&first @ (b'`' | b'~')) = trimmed.as_bytes().first() {
+                let run = trimmed.bytes().take_while(|&b| b == first).count();
+                if run >= 3 && (first == b'~' || !trimmed[run..].contains('`')) {
+                    in_fence = Some((first, run));
+                    out.push_str(line);
+                    continue;
+                }
+            }
+            if trimmed.starts_with("<!--") {
+                if !trimmed.ends_with("-->") {
+                    in_comment = true;
+                }
+                continue;
+            }
+            out.push_str(line);
+        } else if trimmed == "-->" || trimmed.ends_with("-->") {
+            in_comment = false;
+        }
+    }
+    out
+}
+
+/// Checks that every non-empty visible block in `doc` still has its visible content present in
+/// `export_md` outside unescaped HTML comments, and that zero `folio:raw` or `folio:meta`
+/// directives were emitted.
+fn assert_markdown_fully_visible(doc: &DocumentBuffer, export_md: &str) {
+    assert!(
+        !export_md.contains("<!-- folio:raw"),
+        "exported Markdown must never emit <!-- folio:raw ... -->:\n{export_md}"
+    );
+    assert!(
+        !export_md.contains("<!-- folio:meta"),
+        "exported Markdown must never emit <!-- folio:meta ... -->:\n{export_md}"
+    );
+    let visible = strip_visible_markdown_comments(export_md);
+    for i in 0..doc.block_count() {
+        let data = &doc.block(i).data;
+        match data {
+            BlockData::Text { text } => {
+                let cow = text.as_cow();
+                let trimmed = cow.trim();
+                if !trimmed.is_empty() {
+                    let needle = if trimmed.len() > 2 {
+                        &trimmed[1..]
+                    } else {
+                        trimmed
+                    };
+                    let dot_escaped = trimmed.replacen(". ", r"\. ", 1);
+                    assert!(
+                        visible.contains(trimmed)
+                            || visible.contains(needle)
+                            || visible.contains(&dot_escaped),
+                        "visible Text block {i} ({trimmed:?}) was hidden in Markdown:\n{export_md}"
+                    );
+                }
+            }
+            BlockData::Heading { text, .. }
+            | BlockData::BulletItem { text }
+            | BlockData::NumberedItem { text }
+            | BlockData::Callout { text, .. } => {
+                let cow = text.as_cow();
+                if !cow.trim().is_empty() {
+                    assert!(
+                        visible.contains(cow.as_ref()),
+                        "block {i} ({cow:?}) was hidden in Markdown:\n{export_md}"
+                    );
+                }
+            }
+            BlockData::Quote { text } => {
+                let cow = text.as_cow();
+                let trimmed = cow.trim();
+                if !trimmed.is_empty() {
+                    let escaped = trimmed.replacen("[!", r"\[!", 1);
+                    assert!(
+                        visible.contains(trimmed) || visible.contains(&escaped),
+                        "Quote block {i} ({trimmed:?}) was hidden in Markdown:\n{export_md}"
+                    );
+                }
+            }
+            BlockData::Script { text, .. } => {
+                let cow = text.as_cow();
+                let trimmed = cow.trim();
+                if !trimmed.is_empty() {
+                    let escaped = format!("\\{trimmed}");
+                    assert!(
+                        visible.contains(trimmed) || visible.contains(&escaped),
+                        "Script block {i} ({trimmed:?}) was hidden in Markdown:\n{export_md}"
+                    );
+                }
+            }
+            BlockData::Code { code, .. } => {
+                let cow = code.as_cow();
+                if !cow.trim().is_empty() {
+                    assert!(
+                        visible.contains(cow.as_ref()),
+                        "Code block {i} was hidden in Markdown:\n{export_md}"
+                    );
+                }
+            }
+            BlockData::Latex { tex } => {
+                let cow = tex.as_cow();
+                if !cow.trim().is_empty() {
+                    assert!(
+                        visible.contains(cow.as_ref()),
+                        "Latex block {i} was hidden in Markdown:\n{export_md}"
+                    );
+                }
+            }
+            BlockData::Table { headers, rows, .. } => {
+                for cell in headers.iter().chain(rows.iter().flat_map(|r| r.iter())) {
+                    if !cell.is_empty() {
+                        let escaped = cell.replace('\\', r"\\").replace('|', r"\|");
+                        assert!(
+                            visible.contains(&escaped),
+                            "Table cell ({cell:?}) in block {i} was hidden in Markdown:\n{export_md}"
+                        );
+                    }
+                }
+            }
+            BlockData::Image { alt, path, .. } => {
+                let esc_alt = alt.replace('\\', r"\\").replace(']', r"\]");
+                assert!(
+                    visible.contains(&format!("![{esc_alt}]({path})")),
+                    "Image block {i} was hidden in Markdown:\n{export_md}"
+                );
+            }
+            BlockData::Video { path, .. } => {
+                assert!(
+                    visible.contains("<video ") && visible.contains(path),
+                    "Video block {i} was hidden in Markdown:\n{export_md}"
+                );
+            }
+            BlockData::Divider
+            | BlockData::DocumentMetadata(_)
+            | BlockData::BibliographyEntry { .. } => {}
+        }
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig {
         cases: env_pbt_u32("FOLIO_PBT_CASES", 64),
@@ -370,10 +584,12 @@ proptest! {
     #[test]
     fn prop_markdown_export_import_lossless(doc in arb_markdown_doc()) {
         let export_1 = doc.to_markdown();
+        assert_markdown_fully_visible(&doc, &export_1);
         let import_1 = DocumentBuffer::from_markdown(&export_1);
         import_1.check_invariants();
 
         let export_2 = import_1.to_markdown();
+        assert_markdown_fully_visible(&import_1, &export_2);
         let import_2 = DocumentBuffer::from_markdown(&export_2);
         import_2.check_invariants();
 
@@ -453,8 +669,8 @@ proptest! {
 }
 
 #[test]
-fn markdown_keeps_clean_syntax_for_normal_blocks_and_uses_raw_directive_for_edge_cases() {
-    // 1. Normal portable blocks must NOT emit `<!-- folio:raw ... -->`.
+fn markdown_uses_visible_commonmark_escaping_for_sigils() {
+    // 1. Normal portable blocks emit standard Markdown with zero escaping and zero raw comments.
     let clean_doc = DocumentBuffer::from_blocks(vec![
         BlockData::text("Normal paragraph."),
         BlockData::text("$$open only"),
@@ -486,52 +702,43 @@ fn markdown_keeps_clean_syntax_for_normal_blocks_and_uses_raw_directive_for_edge
         BlockData::script(ScriptElementKind::Action, "Normal action."),
     ]);
     let clean_md = clean_doc.to_markdown();
+    assert_markdown_fully_visible(&clean_doc, &clean_md);
     assert!(
-        !clean_md.contains("<!-- folio:raw"),
-        "normal portable blocks must not emit folio:raw directives:\n{clean_md}"
+        !clean_md.contains("<!-- folio:block text -->"),
+        "normal non-empty document must not emit text block directives:\n{clean_md}"
     );
     assert_eq!(
         canonicalize(&DocumentBuffer::from_markdown(&clean_md)),
         canonicalize(&clean_doc)
     );
 
-    // Sole unannotated empty Text emits "", while annotated empty Text or multi-block empty Text preserves losslessly.
-    assert_eq!(DocumentBuffer::from_blocks(vec![BlockData::text("")]).to_markdown(), "");
-    let mut ann_empty = AnnotatedBlock::plain(BlockData::text(""));
-    ann_empty.annotations.set_flag(BlockFlags::TODO);
-    let ann_empty_doc = DocumentBuffer::from_annotated_blocks(vec![ann_empty]);
-    assert_eq!(
-        canonicalize(&DocumentBuffer::from_markdown(&ann_empty_doc.to_markdown())),
-        canonicalize(&ann_empty_doc)
-    );
-    let non_empty_single = DocumentBuffer::from_blocks(vec![BlockData::text("solo")]);
-    assert_eq!(non_empty_single.to_markdown(), "solo");
-    let single_sigil = DocumentBuffer::from_blocks(vec![BlockData::text(">A")]);
-    assert_eq!(
-        canonicalize(&DocumentBuffer::from_markdown(&single_sigil.to_markdown())),
-        canonicalize(&single_sigil)
-    );
-
-    // 2. Edge-case blocks that would drift or re-type in plain Markdown must round-trip losslessly via `folio:raw`.
-    let edge_doc = DocumentBuffer::from_blocks(vec![
+    // 2. Adversarial visible syntax uses standard CommonMark backslash escaping, `+ ` bullets,
+    //    variable-length code fences, GFM `\|` table escapes, and `\[!` quote escapes — never
+    //    hiding visible content in `<!-- folio:raw ... -->` or `<!-- folio:meta ... -->`.
+    let sigil_doc = DocumentBuffer::from_blocks(vec![
+        BlockData::text(">A"),
+        BlockData::text(r"\>A"),
+        BlockData::text("# Not a heading"),
+        BlockData::text("- Not a bullet"),
+        BlockData::text("1. Not numbered"),
+        BlockData::text(r"1\. Already escaped"),
+        BlockData::text("---"),
         BlockData::text("$$"),
         BlockData::text("$$x$$"),
+        BlockData::text("```rust"),
         BlockData::text("![alt](a.png)"),
         BlockData::text("<video src=\"clip.mp4\" controls></video>"),
         BlockData::text("<!-- folio:flags todo -->"),
         BlockData::text("<!-- folio:block action -->"),
-        BlockData::text("<!-- folio:raw {\"type\":\"divider\"} -->"),
-        BlockData::text("<!-- folio-bibliography-start -->"),
+        BlockData::text("<!-- folio:bibliography:start -->"),
         BlockData::bullet_item("--"),
         BlockData::bullet_item("- -"),
-        BlockData::code(" rust ", "a"),
-        BlockData::code("r\ns", "a"),
-        BlockData::code("r`s", "a"),
-        BlockData::code("rust", "a\r\nb"),
+        BlockData::quote("[!NOTE] spoof"),
+        BlockData::quote(r"\[!NOTE] literal"),
         BlockData::code("rust", "trailing\n"),
-        BlockData::code("rust", "```\ncode"),
+        BlockData::code("md", "```rust\nlet x = 1;\n```"),
+        BlockData::latex(" x + y "),
         BlockData::latex("a$$b"),
-        BlockData::latex("a\r\nb"),
         BlockData::Image {
             alt: "bad]alt".into(),
             path: "pic.png".into(),
@@ -543,54 +750,148 @@ fn markdown_keeps_clean_syntax_for_normal_blocks_and_uses_raw_directive_for_edge
             raw_edit: None,
         },
         BlockData::Table {
-            headers: vec![" A ".into(), "B".into()],
-            rows: vec![vec!["1".into(), "2".into()]],
-            raw_edit: None,
-        },
-        BlockData::Table {
-            headers: vec!["A|B".into()],
-            rows: vec![],
-            raw_edit: None,
-        },
-        BlockData::Table {
-            headers: vec!["A".into(), "B".into()],
-            rows: vec![vec!["only_one".into()]],
+            headers: vec!["A|B".into(), r"path\dir".into()],
+            rows: vec![vec![r"x\|y".into(), r"end\".into()]],
             raw_edit: None,
         },
         BlockData::script(ScriptElementKind::Action, "<!-- folio:flags todo -->"),
-        BlockData::script(ScriptElementKind::Action, "<!-- folio:raw {\"type\":\"divider\"} -->"),
+        BlockData::script(ScriptElementKind::Action, r"\<!-- folio:block action -->"),
+    ]);
+    let sigil_md = sigil_doc.to_markdown();
+    assert_markdown_fully_visible(&sigil_doc, &sigil_md);
+    for expected in [
+        r"\>A",
+        r"\\>A",
+        r"\# Not a heading",
+        r"\- Not a bullet",
+        r"1\. Not numbered",
+        r"1\\. Already escaped",
+        r"\---",
+        r"\$$x$$",
+        r"\```rust",
+        r"\![alt](a.png)",
+        r"\<!-- folio:flags todo -->",
+        r"\<!-- folio:bibliography:start -->",
+        "+ --",
+        "+ - -",
+        r"> \[!NOTE] spoof",
+        r"> \\[!NOTE] literal",
+        "````md\n```rust\nlet x = 1;\n```\n````",
+        "![bad\\]alt](pic.png)",
+        r"| A\|B | path\\dir |",
+        "<!-- folio:block action -->\n\\<!-- folio:flags todo -->",
+    ] {
+        assert!(
+            sigil_md.contains(expected),
+            "expected {expected:?} in exported Markdown:\n{sigil_md}"
+        );
+    }
+
+    let sigil_re = DocumentBuffer::from_markdown(&sigil_md);
+    sigil_re.check_invariants();
+    assert_eq!(canonicalize(&sigil_re), canonicalize(&sigil_doc));
+    assert_eq!(sigil_re.to_markdown(), sigil_md);
+}
+
+#[test]
+fn markdown_canonicalizes_block_invariants_and_preserves_empty_spacers() {
+    // 1. Empty and whitespace-only Text blocks round-trip cleanly without hiding any visible text.
+    assert_eq!(DocumentBuffer::from_blocks(vec![BlockData::text("")]).to_markdown(), "");
+    let mut ann_empty = AnnotatedBlock::plain(BlockData::text(""));
+    ann_empty.annotations.set_flag(BlockFlags::TODO);
+    let ann_empty_doc = DocumentBuffer::from_annotated_blocks(vec![ann_empty]);
+    let ann_empty_md = ann_empty_doc.to_markdown();
+    assert_markdown_fully_visible(&ann_empty_doc, &ann_empty_md);
+    assert_eq!(
+        canonicalize(&DocumentBuffer::from_markdown(&ann_empty_md)),
+        canonicalize(&ann_empty_doc)
+    );
+    let spacer_doc = DocumentBuffer::from_blocks(vec![
+        BlockData::text("Before"),
+        BlockData::text(""),
+        BlockData::text("   "),
+        BlockData::text("After"),
+    ]);
+    let spacer_md = spacer_doc.to_markdown();
+    assert_markdown_fully_visible(&spacer_doc, &spacer_md);
+    assert_eq!(
+        canonicalize(&DocumentBuffer::from_markdown(&spacer_md)),
+        canonicalize(&spacer_doc)
+    );
+
+    // 2. Non-canonical block inputs are normalized on entry to `DocumentBuffer` so every valid
+    //    `DocumentBuffer` satisfies `check_invariants()` and round-trips losslessly in clean Markdown.
+    let norm_doc = DocumentBuffer::from_blocks(vec![
         BlockData::Heading {
             level: 0,
-            text: BlockText::from_str_slice("Zero"),
+            text: BlockText::from_str_slice("Zero\nLine"),
+        },
+        BlockData::Heading {
+            level: 9,
+            text: BlockText::from_str_slice("Nine\r\nLine"),
+        },
+        BlockData::text("Single\r\nLine"),
+        BlockData::quote("Quote 1\nQuote 2"),
+        BlockData::code(" rust` ", "a\r\nb"),
+        BlockData::latex("a\r\n$$\r\nb"),
+        BlockData::Table {
+            headers: vec![" A ".into(), "B\n2".into()],
+            rows: vec![vec!["only_one".into()]],
+            raw_edit: None,
+        },
+        BlockData::Table {
+            headers: vec![],
+            rows: vec![vec!["extra".into(), "drop".into()]],
+            raw_edit: None,
+        },
+        BlockData::Image {
+            alt: "Clip".into(),
+            path: "movie.mp4".into(),
+            raw_edit: None,
+        },
+        BlockData::Video {
+            caption: "Orphan video".into(),
+            path: "   ".into(),
+            raw_edit: None,
         },
     ]);
-    let edge_md = edge_doc.to_markdown();
-    let edge_re = DocumentBuffer::from_markdown(&edge_md);
-    assert_eq!(canonicalize(&edge_re), canonicalize(&edge_doc));
-    assert_eq!(edge_re.to_markdown(), edge_md);
+    norm_doc.check_invariants();
+    let expected_blocks = [
+        BlockData::heading(1, "Zero Line"),
+        BlockData::heading(6, "Nine Line"),
+        BlockData::text("Single Line"),
+        BlockData::quote("Quote 1 Quote 2"),
+        BlockData::code("rust", "a\nb"),
+        BlockData::latex("a\n\\$\\$\nb"),
+        BlockData::Table {
+            headers: vec!["A".into(), "B 2".into()],
+            rows: vec![vec!["only_one".into(), String::new()]],
+            raw_edit: None,
+        },
+        BlockData::Table {
+            headers: vec![String::new()],
+            rows: vec![vec!["extra".into()]],
+            raw_edit: None,
+        },
+        BlockData::Video {
+            caption: "Clip".into(),
+            path: "movie.mp4".into(),
+            raw_edit: None,
+        },
+        BlockData::text("Orphan video"),
+    ];
+    for (idx, exp) in expected_blocks.iter().enumerate() {
+        assert_eq!(&norm_doc.block(idx).data, exp, "canonical block {idx}");
+    }
 
-    // 3. Adjacent `<!-- folio:raw ... -->` and `<!-- folio:block ... -->` without blank lines cleanly terminate paragraphs and script blocks.
-    let tight = "Para line\n<!-- folio:raw {\"type\":\"divider\"} -->\n<!-- folio:block action -->\n<!-- folio:raw {\"type\":\"divider\"} -->\n<!-- folio:block action -->\nScript line\n<!-- folio:block dialogue -->\nNext line\n<!-- folio:raw {\"type\":\"divider\"} -->\n";
-    let tight_doc = DocumentBuffer::from_markdown(tight);
-    assert_eq!(tight_doc.block_count(), 7);
-    assert_eq!(tight_doc.block(0).data, BlockData::text("Para line"));
-    assert_eq!(tight_doc.block(1).data, BlockData::Divider);
-    assert_eq!(
-        tight_doc.block(2).data,
-        BlockData::script(ScriptElementKind::Action, "")
-    );
-    assert_eq!(tight_doc.block(3).data, BlockData::Divider);
-    assert_eq!(
-        tight_doc.block(4).data,
-        BlockData::script(ScriptElementKind::Action, "Script line")
-    );
-    assert_eq!(
-        tight_doc.block(5).data,
-        BlockData::script(ScriptElementKind::Dialogue, "Next line")
-    );
-    assert_eq!(tight_doc.block(6).data, BlockData::Divider);
+    let norm_md = norm_doc.to_markdown();
+    assert_markdown_fully_visible(&norm_doc, &norm_md);
+    let norm_re = DocumentBuffer::from_markdown(&norm_md);
+    norm_re.check_invariants();
+    assert_eq!(canonicalize(&norm_re), canonicalize(&norm_doc));
+    assert_eq!(norm_re.to_markdown(), norm_md);
 
-    // 4. CRLF blank line between two `---` dividers must not be misread as YAML frontmatter.
+    // 3. CRLF blank line between two `---` dividers must not be misread as YAML frontmatter.
     let crlf_dividers = DocumentBuffer::from_markdown("---\r\n\r\n---");
     assert_eq!(crlf_dividers.block_count(), 2);
     assert_eq!(crlf_dividers.block(0).data, BlockData::Divider);
@@ -640,4 +941,227 @@ fn fountain_strict_single_step_regressions_cover_directive_dialogue_and_crlf() {
         BlockData::script(ScriptElementKind::Transition, "<u>CUT</u> TO:")
     );
     assert_eq!(export_fountain(&u_imp), u1);
+
+    // Unclosed `<U>` before `_A_` must not capture the imported `<u>A</u>` on export_2.
+    let nested_u = DocumentBuffer::from_blocks(vec![BlockData::script(
+        ScriptElementKind::SceneHeading,
+        "<U>_A_,",
+    )]);
+    let n1 = export_fountain(&nested_u);
+    assert_eq!(n1, ".<U>_A_,\n");
+    let n_imp = import_fountain(&n1);
+    assert_eq!(export_fountain(&n_imp), n1);
+}
+
+#[test]
+fn markdown_escape_parser_boundaries_and_directives_stay_exact() {
+    // Normal Markdown emits plain syntax (no unnecessary `+ `, extra backticks, or backslashes).
+    let plain_doc = DocumentBuffer::from_blocks(vec![
+        BlockData::text(". dot"),
+        BlockData::text(r"\. Foo"),
+        BlockData::text(r"1\foo"),
+        BlockData::text("$$open only"),
+        BlockData::text("close only$$"),
+        BlockData::text("1.5 meters"),
+        BlockData::bullet_item("Normal bullet"),
+        BlockData::code("rust", "let x = 1;"),
+        BlockData::script(ScriptElementKind::Action, "Normal action."),
+        BlockData::script(ScriptElementKind::Action, "<!-- folio:bibliography:start -->"),
+    ]);
+    let plain_md = plain_doc.to_markdown();
+    assert_eq!(
+        plain_md,
+        ". dot\n\n\\. Foo\n\n1\\foo\n\n$$open only\n\nclose only$$\n\n1.5 meters\n\n- Normal bullet\n\n```rust\nlet x = 1;\n```\n\n<!-- folio:block action -->\nNormal action.\n\n<!-- folio:block action -->\n\\<!-- folio:bibliography:start -->"
+    );
+    assert_eq!(
+        canonicalize(&DocumentBuffer::from_markdown(&plain_md)),
+        canonicalize(&plain_doc)
+    );
+
+    // Empty spacer vs annotated empty vs annotated whitespace-only Text.
+    let spacer = DocumentBuffer::from_blocks(vec![
+        BlockData::text("Before"),
+        BlockData::text(""),
+        BlockData::text("After"),
+    ]);
+    assert_eq!(
+        spacer.to_markdown(),
+        "Before\n\n<!-- folio:block text -->\n\nAfter"
+    );
+    let mut ann_empty = AnnotatedBlock::plain(BlockData::text(""));
+    ann_empty.annotations.set_flag(BlockFlags::TODO);
+    let mut ann_ws = AnnotatedBlock::plain(BlockData::text("   "));
+    ann_ws.annotations.set_flag(BlockFlags::CRITIQUE);
+    let ann_doc = DocumentBuffer::from_annotated_blocks(vec![ann_empty, ann_ws]);
+    let ann_md = ann_doc.to_markdown();
+    assert_eq!(
+        ann_md,
+        "<!-- folio:flags todo -->\n\n<!-- folio:flags critique -->\n<!-- folio:block text -->\n   "
+    );
+    assert_eq!(
+        canonicalize(&DocumentBuffer::from_markdown(&ann_md)),
+        canonicalize(&ann_doc)
+    );
+
+    // Multi-line blockquote unescaping, paragraph boundaries before directives and tables, and
+    // adjacent/multi-line script directives.
+    let raw_md = "> \\[!NOTE] line 1\n> line 2\n\nPara before script\n<!-- folio:block action -->\n<!-- folio:block dialogue -->\nFirst line\nSecond line\n<!-- folio:block shot -->\nClose\n\nPara before table\n| a\\|| b\\\\ | c\\é |\n| --- | --- | --- |\n| x\\| | y\\ | z\\|\n\nPara no pipe\nno pipe line\n| --- |\n\nPara eof\nlast | line";
+    let parsed = DocumentBuffer::from_markdown(raw_md);
+    assert_eq!(parsed.block(0).data, BlockData::quote("[!NOTE] line 1 line 2"));
+    assert_eq!(parsed.block(1).data, BlockData::text("Para before script"));
+    assert_eq!(
+        parsed.block(2).data,
+        BlockData::script(ScriptElementKind::Action, "")
+    );
+    assert_eq!(
+        parsed.block(3).data,
+        BlockData::script(ScriptElementKind::Dialogue, "First line Second line")
+    );
+    assert_eq!(
+        parsed.block(4).data,
+        BlockData::script(ScriptElementKind::Shot, "Close")
+    );
+    assert_eq!(parsed.block(5).data, BlockData::text("Para before table"));
+    assert_eq!(
+        parsed.block(6).data,
+        BlockData::Table {
+            headers: vec!["a|".into(), r"b\".into(), r"c\é".into()],
+            rows: vec![vec!["x|".into(), r"y\".into(), "z|".into()]],
+            raw_edit: None,
+        }
+    );
+    assert_eq!(
+        parsed.block(7).data,
+        BlockData::text("Para no pipe no pipe line | --- |")
+    );
+    assert_eq!(parsed.block(8).data, BlockData::text("Para eof last | line"));
+
+    // Image escape boundaries: unescaped `]` without `(`, escaped `](`, UTF-8 after `\`, trailing `\`.
+    let img_cases = DocumentBuffer::from_markdown(
+        "![a\\](b](pic.png)\n\n![a\\é](pic.png)\n\n![has]bracket](pic.png)\n\n![unclosed\\",
+    );
+    assert_eq!(
+        img_cases.block(0).data,
+        BlockData::Image {
+            alt: "a](b".into(),
+            path: "pic.png".into(),
+            raw_edit: None,
+        }
+    );
+    assert_eq!(
+        img_cases.block(1).data,
+        BlockData::Image {
+            alt: r"a\é".into(),
+            path: "pic.png".into(),
+            raw_edit: None,
+        }
+    );
+    assert_eq!(
+        img_cases.block(2).data,
+        BlockData::Image {
+            alt: "has]bracket".into(),
+            path: "pic.png".into(),
+            raw_edit: None,
+        }
+    );
+    assert_eq!(img_cases.block(3).data, BlockData::text("![unclosed\\"));
+}
+
+#[test]
+fn image_video_latex_live_edits_and_block_invariants_hold() {
+    // Image editable projections escape `]` and preserve exact byte length.
+    let img = BlockData::Image {
+        alt: "bad]alt".into(),
+        path: "pic.png".into(),
+        raw_edit: None,
+    };
+    let expected_raw = r"![bad\]alt](pic.png)";
+    assert_eq!(img.editable_text(), expected_raw);
+    assert_eq!(img.editable_block_text().to_string(), expected_raw);
+    assert_eq!(img.editable_rope().to_string(), expected_raw);
+    assert_eq!(img.editable_len(), expected_raw.len());
+
+    // Live edits on Image and Video reject invalid video-path / empty-src mid-edit and commit cleanly.
+    let mut doc = DocumentBuffer::from_blocks(vec![
+        img,
+        BlockData::Video {
+            caption: "Intro".into(),
+            path: "clip.mp4".into(),
+            raw_edit: None,
+        },
+        BlockData::latex("ab\n"),
+    ]);
+    let img_len = doc.block_text_len(0);
+    doc.replace_range(DocPos::ZERO..DocPos::new(0, img_len), "![ok](next.png)", DocPos::ZERO);
+    assert_eq!(
+        doc.block(0).data.editable_text(),
+        "![ok](next.png)"
+    );
+    doc.commit_transient_edit(0);
+    assert_eq!(
+        doc.block(0).data,
+        BlockData::Image {
+            alt: "ok".into(),
+            path: "next.png".into(),
+            raw_edit: None,
+        }
+    );
+    let ok_len = doc.block_text_len(0);
+    doc.replace_range(DocPos::ZERO..DocPos::new(0, ok_len), "![clip](bad.mp4)", DocPos::ZERO);
+    doc.check_invariants();
+    // Mid-edit, Image keeps its last non-video path until commit promotes it.
+    assert!(matches!(doc.block(0).data, BlockData::Image { ref path, .. } if path == "next.png"));
+    doc.commit_transient_edit(0);
+    assert_eq!(
+        doc.block(0).data,
+        BlockData::Video {
+            caption: "clip".into(),
+            path: "bad.mp4".into(),
+            raw_edit: None,
+        }
+    );
+
+    let vid_len = doc.block_text_len(1);
+    doc.replace_range(
+        DocPos::new(1, 0)..DocPos::new(1, vid_len),
+        "<video src=\"updated.mp4\" title=\"Next\" controls></video>",
+        DocPos::new(1, 0),
+    );
+    doc.commit_transient_edit(1);
+    assert_eq!(
+        doc.block(1).data,
+        BlockData::Video {
+            caption: "Next".into(),
+            path: "updated.mp4".into(),
+            raw_edit: None,
+        }
+    );
+    let vid_len2 = doc.block_text_len(1);
+    doc.replace_range(
+        DocPos::new(1, 0)..DocPos::new(1, vid_len2),
+        "<video src=\"\" controls></video>",
+        DocPos::new(1, 0),
+    );
+    doc.check_invariants();
+    assert!(matches!(doc.block(1).data, BlockData::Video { ref path, .. } if path == "updated.mp4"));
+
+    // Inserting bare `$$` line into Latex canonicalizes immediately and keeps cursor on that line.
+    let out = doc.replace_range(DocPos::new(2, 3)..DocPos::new(2, 3), "$$", DocPos::new(2, 3));
+    doc.check_invariants();
+    assert_eq!(doc.block(2).data, BlockData::latex("ab\n\\$\\$"));
+    assert_eq!(out.new_cursor, DocPos::new(2, 5));
+
+    // BlockData::check_invariants panics on non-canonical payloads.
+    assert!(std::panic::catch_unwind(|| {
+        BlockData::Heading {
+            level: 0,
+            text: BlockText::from_str_slice("Bad"),
+        }
+        .check_invariants();
+    })
+    .is_err());
+    assert!(std::panic::catch_unwind(|| {
+        BlockData::text("line1\nline2").check_invariants();
+    })
+    .is_err());
 }

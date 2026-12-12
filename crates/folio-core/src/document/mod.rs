@@ -18,8 +18,8 @@ mod edits;
 mod flags;
 mod inline_format;
 mod markdown_blocks;
+mod md_escape;
 mod metadata;
-mod raw_md;
 mod script;
 mod script_edits;
 pub(crate) mod script_md;
@@ -40,6 +40,7 @@ pub use flags::{
     unescape_folio_comment_body, write_block_annotations_markdown,
 };
 pub use inline_format::{ActiveInlineFormats, InlineFormatKind};
+pub(crate) use md_escape::collapse_line_breaks_to_space;
 pub use markdown_blocks::{
     parse_markdown_to_annotated_blocks, parse_markdown_to_annotated_blocks_sequential,
     parse_markdown_to_blocks, parse_markdown_to_blocks_sequential,
@@ -1113,12 +1114,7 @@ impl DocumentBuffer {
                 "omitted mirror mismatch at block {i} (id {}): stored {}, expected {expected_omitted}",
                 b.id, b.omitted
             );
-            if let BlockData::Script { kind, dual, .. } = b.data {
-                assert!(
-                    !dual || kind == ScriptElementKind::Character,
-                    "invalid dual=true on non-Character screenplay block {i} ({kind:?})"
-                );
-            }
+            b.data.check_invariants();
             let actual_words = b.data.count_words();
             assert_eq!(
                 b.word_count, actual_words,
@@ -1232,7 +1228,7 @@ struct PreparedBlock {
 }
 
 fn prepare_block(mut block: AnnotatedBlock) -> PreparedBlock {
-    block.data.sanitize_script_dual();
+    block.data.canonicalize();
     let word_count = block.data.count_words();
     let est_height = block.data.estimate_height_px();
     PreparedBlock {

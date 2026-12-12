@@ -76,6 +76,8 @@ impl DocumentBuffer {
         replacement: &str,
         cursor_before: DocPos,
     ) -> EditOutcome {
+        let replacement = super::md_escape::normalize_crlf_to_lf(replacement);
+        let replacement = replacement.as_ref();
         let start = self.clamp_pos(range.start);
         let end = self.clamp_pos(range.end);
         let (start, end) = if start <= end {
@@ -104,23 +106,7 @@ impl DocumentBuffer {
         let allows_nl = self.block(start.block).data.allows_internal_newlines();
         let is_divider = matches!(self.block(start.block).data, BlockData::Divider);
         if start.block == end.block && !is_divider && (!replacement.contains('\n') || allows_nl) {
-            let removed = self.apply_edit_text(start.block, start.offset..end.offset, replacement);
-            let cursor_after = DocPos::new(start.block, start.offset + replacement.len());
-            self.undo_log.push(UndoRecord {
-                op: BlockUndoOp::EditText {
-                    block_idx: start.block,
-                    byte_start: start.offset,
-                    removed,
-                    inserted: replacement.to_owned(),
-                },
-                cursor_before,
-                cursor_after,
-            });
-            return EditOutcome {
-                version: self.version,
-                dirty_blocks: start.block..(start.block + 1),
-                new_cursor: cursor_after,
-            };
+            return self.replace_single_block_range(start, end.offset, replacement, cursor_before);
         }
 
         // Structural path: single-block divider replacement, multi-line paste, or cross-block replace.
@@ -223,6 +209,48 @@ impl DocumentBuffer {
             cursor_before,
             cursor_after,
         })
+    }
+
+    fn replace_single_block_range(
+        &mut self,
+        start: DocPos,
+        end_offset: usize,
+        replacement: &str,
+        cursor_before: DocPos,
+    ) -> EditOutcome {
+        if replacement.contains('$')
+            && let BlockData::Latex { tex } = &self.block(start.block).data
+        {
+            let mut candidate = tex.as_cow().into_owned();
+            candidate.replace_range(start.offset..end_offset, replacement);
+            if super::md_escape::latex_has_bare_fence_line(&candidate) {
+                let clean = super::md_escape::canonicalize_latex_tex(&candidate);
+                let next_off = (start.offset + replacement.len()).min(clean.len());
+                return self.replace_block_data_with_undo(
+                    start.block,
+                    BlockData::latex(clean.as_ref()),
+                    cursor_before,
+                    DocPos::new(start.block, next_off),
+                );
+            }
+        }
+        let removed = self.apply_edit_text(start.block, start.offset..end_offset, replacement);
+        let cursor_after = DocPos::new(start.block, start.offset + replacement.len());
+        self.undo_log.push(UndoRecord {
+            op: BlockUndoOp::EditText {
+                block_idx: start.block,
+                byte_start: start.offset,
+                removed,
+                inserted: replacement.to_owned(),
+            },
+            cursor_before,
+            cursor_after,
+        });
+        EditOutcome {
+            version: self.version,
+            dirty_blocks: start.block..(start.block + 1),
+            new_cursor: cursor_after,
+        }
     }
 
     /// Notion-style smart `Enter` in O(log B + log N_block).

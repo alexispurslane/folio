@@ -959,6 +959,11 @@ impl ModelDoc {
         let uid = self.blocks[block_idx].uid;
         let next_text = if target == BlockType::Divider {
             String::new()
+        } else if !matches!(target, BlockType::Code | BlockType::Latex | BlockType::Table) {
+            self.blocks[block_idx]
+                .text
+                .replace("\r\n", " ")
+                .replace(['\n', '\r'], " ")
         } else {
             self.blocks[block_idx].text.clone()
         };
@@ -997,6 +1002,8 @@ impl ModelDoc {
                 b.dual = keep_dual;
                 if target == BlockType::Divider {
                     b.text.clear();
+                } else if !matches!(target, BlockType::Code | BlockType::Latex | BlockType::Table) {
+                    b.text = b.text.replace("\r\n", " ").replace(['\n', '\r'], " ");
                 }
             }
         }
