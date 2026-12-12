@@ -625,8 +625,13 @@ impl FolioApp {
             &[]
         };
 
+        let entity_word = if all_entities.len() == 1 {
+            "entity"
+        } else {
+            "entities"
+        };
         let header_row = row![
-            text(format!("{} entities", all_entities.len()))
+            text(format!("{} {entity_word}", all_entities.len()))
                 .size(11.0)
                 .color(kit::rgba(p.muted_ink)),
             space::horizontal(),
@@ -1076,11 +1081,13 @@ impl FolioApp {
             let checked = ed.selected_prose_blocks.contains(&row_m.block_idx);
             let blk_num = row_m.block_idx + 1;
             let meta = if row_m.match_count > 1 {
-                format!("Block {blk_num} · {}×", row_m.match_count)
+                format!("Block\u{00a0}{blk_num} · {}×", row_m.match_count)
             } else {
-                format!("Block {blk_num}")
+                format!("Block\u{00a0}{blk_num}")
             };
-            let label = format!("{}  ({meta})", truncate(&row_m.snippet, 54));
+            let clean_snippet = row_m.snippet.trim_end_matches(['.', '…']);
+            let trimmed_snippet = truncate(clean_snippet, 46);
+            let label = format!("{trimmed_snippet}  ({meta})");
             let blk_idx = row_m.block_idx;
             let cb = kit::checkbox_option(
                 checked,

@@ -438,8 +438,10 @@ impl FolioApp {
         Some(
             container(opaque(pill))
                 .width(Length::Fill)
-                .padding([8, 12])
+                .height(Length::Fill)
+                .padding([12, 12])
                 .align_x(Alignment::Center)
+                .align_y(Alignment::End)
                 .into(),
         )
     }
