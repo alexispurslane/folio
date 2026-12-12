@@ -14,6 +14,7 @@
 
 use crate::knuth_plass::AlignmentMode;
 use crate::layout::{PositionedParagraph, TypographyConfig};
+use crate::screenplay::{script_block_height, script_block_typography};
 use folio_core::{BlockData, DisplayProjection};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -63,6 +64,7 @@ pub fn measured_prose_block_height(
 ) -> f32 {
     match data {
         BlockData::Callout { .. } => callout_total_height(laid, font_size_px),
+        BlockData::Script { kind, .. } => script_block_height(*kind, laid, font_size_px),
         _ => laid.total_height,
     }
 }
@@ -91,7 +93,8 @@ pub fn effective_block_typography(
     let mut cfg = frame_typo.clone();
     cfg.display_scale = 1.0;
     match data {
-        BlockData::Text { .. } | BlockData::Script { .. } => Some(cfg),
+        BlockData::Text { .. } => Some(cfg),
+        BlockData::Script { kind, .. } => Some(script_block_typography(frame_typo, *kind).0),
         BlockData::Heading { .. } => {
             cfg.alignment = frame_typo.heading_alignment.alignment_mode();
             Some(cfg)

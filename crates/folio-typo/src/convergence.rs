@@ -9,6 +9,10 @@ use crate::block_cache::{
 };
 use crate::fonts::FontLibrary;
 use crate::layout::{ParagraphLayoutEngine, TypographyConfig};
+use crate::screenplay::{
+    DualDialoguePair, dual_dialogue_block_tree_height, dual_dialogue_column_typography,
+    dual_dialogue_pair_at,
+};
 use arc_swap::ArcSwap;
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use folio_core::{
@@ -381,6 +385,27 @@ where
                 generation: block.generation,
                 height_px,
             });
+            // Keep Dual Dialogue right-tail overflow height in sync when editing a left-column
+            // or non-tail right-column block during incremental OnlyUnmeasured passes.
+            if let Some(pair) = dual_dialogue_pair_at(&job.snapshot, block_idx) {
+                let tail_idx = pair.right_range.end - 1;
+                if tail_idx != block_idx && job.snapshot.block(tail_idx).height_state.is_measured()
+                {
+                    let tail_block = job.snapshot.block(tail_idx);
+                    let tail_h = measure_dual_dialogue_block_height(
+                        &mut self.engine,
+                        &self.cache,
+                        job,
+                        &pair,
+                        tail_idx,
+                    );
+                    batch.push(MeasuredHeightEntry {
+                        block_idx: tail_idx,
+                        generation: tail_block.generation,
+                        height_px: tail_h,
+                    });
+                }
+            }
             if batch.len() >= HEIGHT_WRITEBACK_BATCH_SIZE {
                 flush_height_batch(job, &mut working_tree, &mut batch, writeback_tx)?;
             }
@@ -550,29 +575,12 @@ where
     S: Eq + Copy + Send + Sync + 'static,
     F: Send + Sync + 'static,
 {
+    if let Some(pair) = dual_dialogue_pair_at(&job.snapshot, block_idx) {
+        return measure_dual_dialogue_block_height(engine, cache, job, &pair, block_idx);
+    }
     let block = job.snapshot.block(block_idx);
     if let Some(block_typo) = effective_block_typography(&block.data, &job.config) {
-        let effective_labels_epoch =
-            if job.citation_labels.is_empty() || !block.data.contains_citation_start() {
-                0
-            } else {
-                job.labels_epoch
-            };
-        let key = BlockCacheKey::new(block.generation, effective_labels_epoch, &block_typo);
-        if let Some((_, existing_laid)) = cache.peek_shaped(key) {
-            return measured_prose_block_height(
-                &block.data,
-                &existing_laid,
-                block_typo.font_size_px,
-            );
-        }
-        let proj = Arc::new(project_block_data(&block.data, None, |items| {
-            resolve_citation_label(items, &job.citation_labels)
-        }));
-        let laid = engine.layout_projection_cached(&proj, &block_typo);
-        let height_px = measured_prose_block_height(&block.data, &laid, block_typo.font_size_px);
-        cache.insert_worker_shaped(key, proj, laid);
-        return height_px;
+        return measure_shaped_prose_height(engine, cache, job, block_idx, &block_typo);
     }
     if matches!(block.data, BlockData::Divider) {
         return 28.0;
@@ -583,4 +591,59 @@ where
     }
     let proj = project_block_data(&block.data, None, |_| None);
     engine.layout_projection(&proj, &job.config).total_height
+}
+
+fn measure_shaped_prose_height<S, F>(
+    engine: &mut ParagraphLayoutEngine,
+    cache: &SharedBlockCache<S, F>,
+    job: &ConvergenceJob,
+    block_idx: usize,
+    block_typo: &TypographyConfig,
+) -> f32
+where
+    S: Eq + Copy + Send + Sync + 'static,
+    F: Send + Sync + 'static,
+{
+    let block = job.snapshot.block(block_idx);
+    let effective_labels_epoch =
+        if job.citation_labels.is_empty() || !block.data.contains_citation_start() {
+            0
+        } else {
+            job.labels_epoch
+        };
+    let key = BlockCacheKey::new(block.generation, effective_labels_epoch, block_typo);
+    if let Some((_, existing_laid)) = cache.peek_shaped(key) {
+        return measured_prose_block_height(&block.data, &existing_laid, block_typo.font_size_px);
+    }
+    let proj = Arc::new(project_block_data(&block.data, None, |items| {
+        resolve_citation_label(items, &job.citation_labels)
+    }));
+    let laid = engine.layout_projection_cached(&proj, block_typo);
+    let height_px = measured_prose_block_height(&block.data, &laid, block_typo.font_size_px);
+    cache.insert_worker_shaped(key, proj, laid);
+    height_px
+}
+
+fn measure_dual_dialogue_block_height<S, F>(
+    engine: &mut ParagraphLayoutEngine,
+    cache: &SharedBlockCache<S, F>,
+    job: &ConvergenceJob,
+    pair: &DualDialoguePair,
+    block_idx: usize,
+) -> f32
+where
+    S: Eq + Copy + Send + Sync + 'static,
+    F: Send + Sync + 'static,
+{
+    let mut measure_col = |idx: usize| -> f32 {
+        let Some(kind) = job.snapshot.block(idx).data.script_kind() else {
+            return 0.0;
+        };
+        let (col_typo, _) = dual_dialogue_column_typography(&job.config, kind);
+        measure_shaped_prose_height(engine, cache, job, idx, &col_typo)
+    };
+
+    let left_heights: Vec<f32> = pair.left_range.clone().map(&mut measure_col).collect();
+    let right_heights: Vec<f32> = pair.right_range.clone().map(&mut measure_col).collect();
+    dual_dialogue_block_tree_height(pair, block_idx, &left_heights, &right_heights)
 }

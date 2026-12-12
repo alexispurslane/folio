@@ -11,6 +11,8 @@ pub mod knuth_plass;
 pub mod layout;
 pub mod math;
 pub mod optical_margin;
+pub mod screenplay;
+pub mod screenplay_pdf;
 
 pub use atlas::{AtlasDirtyRegion, AtlasGlyph, GlyphAtlas, GlyphKey, GlyphRequest, RasterMode};
 pub use block_cache::{
@@ -37,4 +39,14 @@ pub use math::{MathGlyph, MathLayout, MathLayoutEngine, MathRule};
 pub use optical_margin::{
     FontOpticalProfile, GRID_NARROW_LETTER_RATIO, GlyphMarginMetrics, INNER_GAP_TAPER_LIMIT_EM,
     MarginReference, OpticalFaceRef, OpticalMarginCache, compute_margin_protrusion_em,
+};
+pub use screenplay::{
+    DualColumnMetrics, DualDialoguePair, DualDialogueRun, SCREENPLAY_LINE_HEIGHT_MULT,
+    SCREENPLAY_LINES_PER_PAGE, ScreenplayBlockMetrics, detect_dual_dialogue_pair,
+    dual_dialogue_block_tree_height, dual_dialogue_column_typography, dual_dialogue_pair_at,
+    format_eighths_of_page, screenplay_page_body_height_px, script_block_height,
+    script_block_typography, script_display_text, script_vertical_spacing_lines,
+};
+pub use screenplay_pdf::{
+    PaperSize, ScreenplayPdfOptions, ScreenplayPdfOutput, export_screenplay_pdf,
 };
