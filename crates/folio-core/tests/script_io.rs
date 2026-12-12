@@ -1250,3 +1250,155 @@ fn fadein_rejects_corrupt_zip_missing_document_xml_malformed_xml_and_zip_bombs()
         "expected streaming size limit error, got: {forged_err}"
     );
 }
+
+#[test]
+fn fadein_osf_covers_dual_markers_inline_attrs_notes_synopses_and_title_variants() {
+    use folio_core::{BlockFlags, import_osf_xml};
+
+    let osf = r#"<?xml version="1.0" encoding="UTF-8"?>
+<document type="Open Screenplay Format document" version="40">
+  <titlepage>
+    <content>
+      <para><style basestylename="Title"/>HARBOR</para>
+      <para><style basestylename="Subtitle"/>Act One</para>
+      <para><style basestylename="Draft"/>Second Draft</para>
+      <para>Trailing unlabeled subtitle ignored when labeled fields exist</para>
+      <para><style basestylename="Action"/>   </para>
+      <author>   </author>
+      <author>A. Writer</author>
+    </content>
+  </titlepage>
+  <paragraphs>
+    <synopsis>   </synopsis>
+    <synopsis>Opening synopsis attaches forward</synopsis>
+    <para synopsis=""><style basestylename="Character"/>MARA</para>
+    <para><style basestylename="Dialogue"/>Single turn zero.</para>
+    <para><style basestylename="Character" dual="0"/>ZERO</para>
+    <para><style basestylename="Dialogue"/>Not dual after prior non-dual turn.</para>
+    <para><style basestylename="Character" dual="false"/>ELIAS</para>
+    <para><style basestylename="Dialogue"/>Single turn false.</para>
+    <para><style basestylename="Character" dual="no"/>SORA</para>
+    <para><style basestylename="Dialogue"/>Single turn no.</para>
+    <para><style basestylename="Character" dual="1"/>LEFTY</para>
+    <para><style basestylename="Dialogue"/>Left paired with explicit two.</para>
+    <para><style basestylename="Synopsis"/>Mid-pair synopsis</para>
+    <para><style basestylename="Character" dual="2"/>RIGHTY</para>
+    <para><style basestylename="Dialogue"/>Right explicit two.</para>
+    <para><style basestylename="Note"/>Check prop continuity</para>
+    <scriptnote author="Jade">Trim beat</scriptnote>
+    <para><style basestylename="Character"/>SOLO</para>
+    <para><style basestylename="Dialogue"/>Paired with right keyword.</para>
+    <para><style basestylename="Character" dual="right"/>ECHO</para>
+    <para><style basestylename="Dialogue"/>Right keyword.</para>
+    <para><style basestylename="Action">ignored style body</style><text bold="1">B</text> <text i="1">I</text> <text u="1">U</text><scriptnote author="Sam">Inline note</scriptnote></para>
+    <para><style basestylename="Action"/>  Unwrapped plain action  </para>
+  </paragraphs>
+</document>"#;
+
+    let doc = import_osf_xml(osf).expect("import rich OSF");
+    doc.check_invariants();
+    let meta = doc.document_metadata().expect("metadata from titlepage");
+    assert_eq!(meta.title, "HARBOR");
+    assert_eq!(meta.subtitle, "Act One");
+    assert_eq!(meta.draft, "Second Draft");
+    assert_eq!(meta.author, "A. Writer");
+    assert!(meta.contact.is_empty(), "unlabeled title para must not overwrite labeled titlepage");
+
+    // Block 1 (MARA) received only the non-empty opening synopsis (empty synopsis="" ignored) and is NOT dual.
+    assert!(!doc.block(1).data.is_dual_character());
+    assert_eq!(doc.block_annotations_or_empty(doc.block(1).id).comments().len(), 1);
+    assert!(doc
+        .block_annotations_or_empty(doc.block(1).id)
+        .comments()
+        .iter()
+        .any(|c| c.flags == BlockFlags::SYNOPSIS && c.text == "Opening synopsis attaches forward"));
+    // ZERO (dual="0" right after non-dual MARA), ELIAS (dual="false"), and SORA (dual="no") are NOT dual.
+    for name in ["ZERO", "ELIAS", "SORA"] {
+        let idx = (0..doc.block_count())
+            .find(|&i| doc.block_text(i) == name)
+            .unwrap_or_else(|| panic!("missing {name}"));
+        assert!(!doc.block(idx).data.is_dual_character(), "{name} must not be dual");
+    }
+    // LEFTY (dual="1" followed by RIGHTY dual="2") is left (dual=false); RIGHTY is right (dual=true).
+    let lefty_idx = (0..doc.block_count())
+        .find(|&i| doc.block_text(i) == "LEFTY")
+        .expect("LEFTY");
+    let righty_idx = (0..doc.block_count())
+        .find(|&i| doc.block_text(i) == "RIGHTY")
+        .expect("RIGHTY");
+    assert!(!doc.block(lefty_idx).data.is_dual_character());
+    assert!(doc.block(righty_idx).data.is_dual_character());
+    // ECHO (dual="right") is right (dual=true).
+    let echo_idx = (0..doc.block_count())
+        .find(|&i| doc.block_text(i) == "ECHO")
+        .expect("ECHO");
+    assert!(doc.block(echo_idx).data.is_dual_character());
+
+    // Inline bold/italic/underline + preserved space between <text> nodes + inline scriptnote.
+    let styled_idx = (0..doc.block_count())
+        .find(|&i| doc.block_text(i).contains("**B**"))
+        .expect("styled action");
+    assert_eq!(doc.block_text(styled_idx), "**B** *I* <u>U</u>");
+    assert_eq!(
+        doc.block_annotations_or_empty(doc.block(styled_idx).id).comments().len(),
+        1,
+        "<style> text body must not be collected as a critique comment"
+    );
+    assert!(doc
+        .block_annotations_or_empty(doc.block(styled_idx).id)
+        .comments()
+        .iter()
+        .any(|c| c.text == "Inline note" && c.author.as_deref() == Some("Sam")));
+    // Unwrapped plain action is trimmed.
+    assert_eq!(doc.block_text(doc.block_count() - 1), "Unwrapped plain action");
+
+    // Mid-pair synopsis, Note para, and top-level scriptnote attached cleanly.
+    let all_comments: Vec<String> = (0..doc.block_count())
+        .flat_map(|i| {
+            doc.block_annotations_or_empty(doc.block(i).id)
+                .comments()
+                .iter()
+                .map(|c| c.text.to_string())
+        })
+        .collect();
+    assert!(all_comments.iter().any(|s| s == "Mid-pair synopsis"));
+    assert!(all_comments.iter().any(|s| s == "Check prop continuity"));
+    assert!(all_comments.iter().any(|s| s == "Trim beat"));
+}
+
+#[test]
+fn fadein_osf_unlabeled_titlepage_orphan_note_and_commented_zip() {
+    use folio_core::import_osf_xml;
+
+    // Unlabeled titlepage paragraphs populate title/credit/author/contact and note-only doc emits fallback block.
+    let unlabeled_and_orphan_note = r#"<document>
+  <titlepage>
+    <para>NIGHT HARBOR</para>
+    <para>written by</para>
+    <para>Jade</para>
+    <para>555-0100</para>
+  </titlepage>
+  <paragraphs>
+    <note author="Ed">Orphan note only</note>
+  </paragraphs>
+</document>"#;
+    let doc2 = import_osf_xml(unlabeled_and_orphan_note).expect("unlabeled titlepage + orphan note");
+    let meta2 = doc2.document_metadata().expect("unlabeled metadata");
+    assert_eq!(meta2.title, "NIGHT HARBOR");
+    assert_eq!(meta2.credit, "written by");
+    assert_eq!(meta2.author, "Jade");
+    assert_eq!(meta2.contact, "555-0100");
+    assert_eq!(doc2.block_count(), 2);
+    assert_eq!(
+        doc2.block_annotations_or_empty(doc2.block(1).id).comments()[0].text,
+        "Orphan note only"
+    );
+
+    // Valid ZIP with a 24-byte trailing archive comment exercises backward EOCD scanning.
+    let mut commented_zip = build_test_zip(&[("document.xml", SAMPLE_OSF_XML.as_bytes())], 8, false);
+    let eocd_comment_len_pos = commented_zip.len() - 2;
+    commented_zip[eocd_comment_len_pos..].copy_from_slice(&24u16.to_le_bytes());
+    commented_zip.extend_from_slice(b"trailing zip comment txt");
+    let from_commented = import_fadein(&commented_zip).expect("ZIP with trailing comment");
+    assert!(from_commented.block_count() >= 5);
+}
