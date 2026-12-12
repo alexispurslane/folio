@@ -533,6 +533,44 @@ fn execute_set_search_block_scope(
     }
 }
 
+fn entity_entry_matches_speaker(entry: &folio_core::EntityEntry, speaker: &str) -> bool {
+    let matches_str = |cand: &str| {
+        if entry.case_sensitive {
+            cand.trim() == speaker
+        } else {
+            cand.trim().eq_ignore_ascii_case(speaker)
+        }
+    };
+    matches_str(&entry.canonical_name) || entry.aliases.iter().any(|a| matches_str(a))
+}
+
+fn naive_resolve_speaker_canonical_name(blocks: &[ModelBlock], speaker: &str) -> String {
+    if let Some(entry) = blocks
+        .iter()
+        .filter_map(|blk| blk.metadata.as_ref())
+        .flat_map(|meta| meta.entities.iter())
+        .find(|entry| entity_entry_matches_speaker(entry, speaker))
+    {
+        return entry.canonical_name.clone();
+    }
+    for blk in blocks {
+        if blk.kind == BlockType::Character {
+            let (cue, _) = canonical_character_name(&blk.text);
+            if cue.eq_ignore_ascii_case(speaker) {
+                return cue;
+            }
+        }
+        for tag in folio_core::parse_entity_tags(&blk.text) {
+            if let Some(target) = blk.text.get(tag.target_range).map(str::trim)
+                && target.eq_ignore_ascii_case(speaker)
+            {
+                return target.to_owned();
+            }
+        }
+    }
+    speaker.to_owned()
+}
+
 fn expected_speaker_at_model_block(blocks: &[ModelBlock], block_idx: usize) -> Option<String> {
     let char_idx = match blocks.get(block_idx)?.kind {
         BlockType::Character => Some(block_idx),
@@ -606,14 +644,26 @@ fn execute_toggle_speaker_focus(
 
     app.set_active_cursor_and_mark(DocPos::new(b_idx, 0), None);
     let expected = expected_speaker_at_model_block(blocks, b_idx);
+    app.flush_background_workers_sync();
     let _ = app.update(Message::FocusEntityAtCaret);
     if let Some(canon) = expected {
+        let active_doc_id = app.inspect_ui_state().active_doc_id.expect("active doc");
+        let doc_snap = app.documents[&active_doc_id].doc.snapshot();
+        let resolved = naive_resolve_speaker_canonical_name(blocks, &canon);
         assert_eq!(
             app.active_focus_filter(),
             FocusFilter::Entity {
-                canonical_name: canon
+                canonical_name: resolved
             },
             "FocusEntityAtCaret on dialogue turn must activate EntityFocus for owning character"
+        );
+        assert!(
+            folio_ui::render_list::block_matches_focus_filter(
+                &doc_snap,
+                b_idx,
+                &app.active_focus_filter()
+            ),
+            "FocusEntityAtCaret on dialogue turn must match the caret block"
         );
     } else if app.active_focus_filter() != active_filter {
         let active_doc_id = app.inspect_ui_state().active_doc_id.expect("active doc");

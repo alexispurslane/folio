@@ -618,3 +618,46 @@ fn block_kind_mask_bit_helpers_and_query_key_identity() {
     };
     assert_ne!(q_all.key(), q_dlg.key());
 }
+
+#[test]
+fn search_replace_and_replace_all_never_mutate_managed_bibliography_heading() {
+    use folio_core::{BibliographyEntrySpec, reconcile_bibliography};
+
+    let mut doc = DocumentBuffer::from_markdown("See [@key1] for the report.");
+    let specs = vec![BibliographyEntrySpec {
+        cite_key: "key1".into(),
+        formatted_markdown: "Author. *Report*. 2026.".into(),
+    }];
+    let _ = reconcile_bibliography(&mut doc, "Works Cited", &specs);
+    assert_eq!(doc.block_text(1), "Works Cited");
+
+    let q = SearchQuery {
+        pattern: "r".into(),
+        replacement: String::new(),
+        regex_mode: false,
+        exact_case: false,
+        block_kind_mask: BlockKindMask::ALL,
+    };
+    let mut ignores = SearchIgnoreSet::default();
+    let matches = find_document_matches(&doc, &q, &ignores).expect("find matches");
+    let heading_match = matches
+        .iter()
+        .find(|m| m.block_idx == 1)
+        .expect("read-only search still locates Works Cited heading");
+
+    // Single replace must refuse to mutate the derived managed bibliography heading.
+    assert!(
+        replace_search_match(&mut doc, heading_match, "", &mut ignores, DocPos::ZERO).is_none(),
+        "replace_search_match must never mutate managed bibliography heading"
+    );
+    assert_eq!(doc.block_text(1), "Works Cited");
+
+    // Replace All must mutate user prose while leaving the managed Works Cited heading intact.
+    let (_count, _) = replace_all_search_matches(&mut doc, &matches, &mut ignores, DocPos::ZERO);
+    assert_eq!(doc.block_text(0), "See [@key1] fo the epot.");
+    assert_eq!(
+        doc.block_text(1),
+        "Works Cited",
+        "replace_all_search_matches must preserve managed bibliography heading"
+    );
+}

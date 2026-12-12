@@ -264,6 +264,7 @@ impl FolioApp {
     ) -> Task<Message> {
         if self.pane_has_metadata_block(pane_id) {
             self.overlay.close_block_menu();
+            self.clear_active_block_selection();
             self.status_toast = "This document already has a Metadata block".into();
             return self.focus_editor();
         }

@@ -905,7 +905,9 @@ pub fn replace_search_match(
     ignores: &mut SearchIgnoreSet,
     cursor_before: DocPos,
 ) -> Option<EditOutcome> {
-    if m.block_idx >= doc.block_count() {
+    if m.block_idx >= doc.block_count()
+        || crate::markdown::is_managed_bibliography_heading(doc, m.block_idx)
+    {
         return None;
     }
     let block = doc.block(m.block_idx);
@@ -930,10 +932,18 @@ pub fn apply_precomputed_replacements(
     if items.is_empty() {
         return (0, None);
     }
+    let managed_bib_heading = doc
+        .bibliography_entry_indices()
+        .first()
+        .and_then(|&first| first.checked_sub(1))
+        .filter(|&idx| crate::markdown::is_managed_bibliography_heading(doc, idx));
     let mut ordered: Vec<&(usize, u64, Range<usize>, String)> = items
         .iter()
         .filter(|(b, id, range, _)| {
-            *b < doc.block_count() && doc.block(*b).id == *id && range.end <= doc.block_text_len(*b)
+            Some(*b) != managed_bib_heading
+                && *b < doc.block_count()
+                && doc.block(*b).id == *id
+                && range.end <= doc.block_text_len(*b)
         })
         .collect();
     if ordered.is_empty() {

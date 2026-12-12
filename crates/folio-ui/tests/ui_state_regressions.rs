@@ -3897,3 +3897,40 @@ fn cross_epic_imported_fountain_dual_dialogue_and_cut_to_sync_entity_and_paginat
     app.check_internal_invariants();
 }
 
+#[test]
+fn block_menu_convert_to_metadata_when_singleton_exists_clears_block_selection() {
+    use folio_core::{BlockData, BlockType};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let doc_path = tmp.path().join("singleton_sel.md");
+    fs::write(&doc_path, "---\ntitle: Existing\n---\n\nFirst\n\n---\n\nThird")
+        .expect("write doc");
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![doc_path]);
+    app.flush_background_workers_sync();
+    let pane = app.workspace.focused_pane;
+
+    // Select blocks 2 (Divider) and 3 (Text), then attempt BlockMenuConvert -> DocumentMetadata
+    // when a singleton DocumentMetadata block already exists at index 0.
+    app.select_blocks_in_active_pane(&[2, 3]);
+    let _ = app.update(Message::BlockMenuConvert(
+        pane,
+        2,
+        BlockType::DocumentMetadata,
+    ));
+    assert!(!app.is_confirm_convert_to_metadata_open());
+
+    let tab_id = app
+        .workspace
+        .focused_leaf()
+        .map(|(_, tabs, idx)| tabs[idx].tab_id)
+        .expect("active tab");
+    assert!(
+        app.tab_models[&tab_id].selected_blocks.is_empty(),
+        "rejected ConvertToMetadata must clear stale multi-block selection so later palette actions do not convert unselected blocks"
+    );
+    let doc_id = app.inspect_ui_state().active_doc_id.expect("active doc");
+    app.documents[&doc_id].doc.read(|doc| {
+        assert!(matches!(doc.block(2).data, BlockData::Divider));
+    });
+}
+

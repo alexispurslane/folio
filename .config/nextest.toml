@@ -2,3 +2,8 @@
 test-threads = "num-cpus"
 slow-timeout = { period = "10s", terminate-after = 3 }
 fail-fast = false
+
+[profile.pbt-stress]
+test-threads = "num-cpus"
+slow-timeout = { period = "30s", terminate-after = 6 }
+fail-fast = false

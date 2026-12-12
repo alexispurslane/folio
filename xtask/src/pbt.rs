@@ -556,6 +556,10 @@ fn build_single_package_command(
         .arg("--status-level")
         .arg("pass");
 
+    if matches!(ctx.args.preset, PbtPreset::Stress | PbtPreset::Soak) {
+        spec.arg("--profile").arg("pbt-stress");
+    }
+
     if ctx.intensity.profile == "release" {
         spec.arg("--release");
     } else if ctx.intensity.profile != "dev" {
