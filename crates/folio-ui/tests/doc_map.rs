@@ -1819,16 +1819,8 @@ fn virtualized_doc_map_tracks_secondary_block_range_collapsed_hits_and_lru_reten
         BlockData::text("clean trailing paragraph"),
     ]);
     let spell_issues = vec![
-        DocSpellIssue {
-            block: 3,
-            raw_range: 6..12,
-            word: "badwrd".into(),
-        },
-        DocSpellIssue {
-            block: 4,
-            raw_range: 7..13,
-            word: "badwrd".into(),
-        },
+        DocSpellIssue::spelling(3, 6..12, "badwrd".into()),
+        DocSpellIssue::spelling(4, 7..13, "badwrd".into()),
     ];
     let sec_matches = DocumentMapMatches::from_spell_issues(&spell_issues, 1);
     assert!(!sec_matches.has_block_match(1));

@@ -1,6 +1,7 @@
 //! Markdown-aware prose tokenizer producing exact raw-byte `SpellSpan`s and compact `MiniWord`s.
 
 use crate::dict::{CheckContext, SpellDictionary};
+use crate::script_lints::{ScriptLintKind, SpellIssueKind};
 use folio_core::{BlockData, InlineKind, parse_inlines};
 use std::ops::Range;
 
@@ -11,11 +12,40 @@ pub struct TokenizedWord {
     pub text: String,
 }
 
-/// One misspelled word inside a prose block, stored in canonical raw byte coordinates.
+/// One misspelled word or screenplay hygiene lint inside a block, stored in canonical raw byte coordinates.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpellSpan {
     pub raw_range: Range<usize>,
     pub word: String,
+    pub kind: SpellIssueKind,
+    pub quick_fix: Option<String>,
+}
+
+impl SpellSpan {
+    /// Creates a standard dictionary misspelling span with no screenplay quick-fix.
+    pub fn spelling(raw_range: Range<usize>, word: String) -> Self {
+        Self {
+            raw_range,
+            word,
+            kind: SpellIssueKind::Spelling,
+            quick_fix: None,
+        }
+    }
+
+    /// Creates a screenplay hygiene lint span with an optional one-click quick-fix replacement.
+    pub fn script_lint(
+        raw_range: Range<usize>,
+        word: String,
+        lint: ScriptLintKind,
+        quick_fix: Option<String>,
+    ) -> Self {
+        Self {
+            raw_range,
+            word,
+            kind: SpellIssueKind::ScriptLint(lint),
+            quick_fix,
+        }
+    }
 }
 
 /// Compact 4-byte minimap representation of a single prose word for the zoomed-out document map.
@@ -203,10 +233,7 @@ pub fn check_block_spelling(
             });
         } else {
             let err_idx = spans.len().min(u16::MAX as usize) as u16;
-            spans.push(SpellSpan {
-                raw_range,
-                word: word.to_owned(),
-            });
+            spans.push(SpellSpan::spelling(raw_range, word.to_owned()));
             mini.push(MiniWord {
                 len,
                 is_error: true,
@@ -234,10 +261,7 @@ pub(crate) fn check_block_spans_only(
     let mut spans = Vec::new();
     visit_prose_tokens(&raw, &mut |raw_range, word| {
         if !dict.check_word(word, ctx) {
-            spans.push(SpellSpan {
-                raw_range,
-                word: word.to_owned(),
-            });
+            spans.push(SpellSpan::spelling(raw_range, word.to_owned()));
         }
     });
     spans
