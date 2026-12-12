@@ -21,8 +21,10 @@ pub mod script_inspector;
 mod search_ops;
 mod search_view;
 mod selection_toolbar;
+pub mod session_timer;
 mod settings_view;
 mod test_helpers;
+pub mod title_page_modal;
 mod titlebar;
 mod update;
 mod update_actions;
@@ -69,12 +71,25 @@ pub use script_inspector::{
     SCRIPT_SUBTAB_LOCATIONS_ID, ScriptInspectorAction, ScriptInspectorTab,
 };
 pub use search_ops::{SearchPanelMode, SearchPanelState};
+pub use search_view::{SEARCH_BLOCK_SCOPE_TRIGGER_ID, SearchScopeChoice};
 pub use selection_toolbar::{
     SELECTION_LINK_BUTTON_ID, SELECTION_LINK_INPUT_ID, SELECTION_TOOLBAR_ID, SelectionFormatAction,
+};
+pub use session_timer::{
+    SESSION_TIMER_CUSTOM_APPLY_ID, SESSION_TIMER_CUSTOM_INPUT_ID, SESSION_TIMER_POPOVER_ID,
+    SESSION_TIMER_PRESET_25_ID, SESSION_TIMER_PRESET_45_ID, SESSION_TIMER_RESET_ID,
+    SESSION_TIMER_START_PAUSE_ID, SESSION_TIMER_TARGET_CLEAR_ID, SESSION_TIMER_TARGET_INPUT_ID,
+    SESSION_TIMER_TARGET_PAGES_ID, SESSION_TIMER_TARGET_WORDS_ID, STATUS_SESSION_TIMER_TRIGGER_ID,
+    SessionTarget, SessionTargetKind, SessionTimerAction, SessionTimerSnapshot, TimerMode,
+    TimerRunState,
 };
 pub use settings_view::{
     AlignmentChoice, FocusDimmingChoice, FontChoice, HeadingAlignmentChoice, KeymapChoice,
     PlacementChoice, RasterChoice, StyleChoice, ThemeChoice,
+};
+pub use title_page_modal::{
+    TITLE_PAGE_CLEAR_ID, TITLE_PAGE_MODAL_ID, TITLE_PAGE_SAVE_ID, TitlePageEditorState,
+    TitlePageField,
 };
 pub use video_ops::VideoPlayerAction;
 pub use widgets::{ShortcutContext, ShortcutDispatch, map_global_shortcut};
@@ -480,6 +495,14 @@ pub enum Message {
     ExportCslJson,
     ExportHayagrivaYaml,
     ExportHtml,
+    ExportFountain,
+    ExportFdx,
+    ExportScreenplayPdf,
+    OpenTitlePageEditor,
+    CloseTitlePageEditor,
+    TitlePageFieldChanged(TitlePageField, String),
+    SaveTitlePage,
+    ClearTitlePage,
 
     // Typography, focus, and citation preferences
     SelectArticleFont(FontChoice),
@@ -657,6 +680,7 @@ pub enum Message {
     ResetSearchPreviewOverride,
     ToggleSearchRegex,
     ToggleSearchExactCase,
+    SetSearchBlockScope(folio_core::BlockKindMask),
     StepSearchMatch {
         forward: bool,
     },
@@ -674,6 +698,8 @@ pub enum Message {
     BlockFlag(BlockFlagAction),
     Metadata(MetadataAction),
     ScriptInspector(ScriptInspectorAction),
+    SessionTimer(SessionTimerAction),
+    SessionTimerTick,
 
     // Headless GPU screenshot verification (`FOLIO_SCREENSHOT_OUT`)
     DiagnosticCaptureStage(u8),
@@ -702,6 +728,7 @@ pub struct FolioApp {
     pub(super) media: MediaState,
     pub citations_ui: CitationsUiState,
     pub(super) script_inspector: script_inspector::ScriptInspectorState,
+    pub(super) session_timer: session_timer::SessionTimerState,
     pub(super) input: InputState,
     pub(super) test_hooks: TestHooks,
 
@@ -1112,6 +1139,7 @@ impl FolioApp {
                 bookmarks_page_hits: Vec::new(),
             },
             script_inspector: script_inspector::ScriptInspectorState::default(),
+            session_timer: session_timer::SessionTimerState::default(),
             input: InputState {
                 focused_editor_pane: Arc::new(AtomicU64::new(initial_focused_pane)),
                 shift_held: false,
@@ -1145,6 +1173,7 @@ impl FolioApp {
             boot_tasks.push(self.open_path_in_pane(root_pane, extra));
         }
         self.register_doc_citation_meta(first_doc_id);
+        self.record_doc_script_baseline(first_doc_id);
         self.ensure_document_images_loaded(first_doc_id);
         self.activate_active_document_on_hub();
         if self.is_right_drawer_open(RightDrawer::AllBookmarks) {
@@ -1317,6 +1346,11 @@ impl FolioApp {
             self.worker_events_stream.clone(),
             worker_events::worker_event_stream,
         )];
+
+        // Tick the quiet Session Timer once per second strictly while running (0% idle CPU).
+        if self.session_timer.is_ticking() {
+            subs.push(time::every(Duration::from_secs(1)).map(|_| Message::SessionTimerTick));
+        }
 
         // Poll embedded video decoders at ~30 fps only while at least one video is playing.
         if self.has_playing_video() {

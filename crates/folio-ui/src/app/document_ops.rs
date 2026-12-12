@@ -1,7 +1,8 @@
 //! Document lifecycle operations, image caching, and context commands.
 
 use super::citations_ops::StoreWriteOp;
-use super::widgets::load_document_from_text;
+use super::title_page_modal::strip_document_extension;
+use super::widgets::load_document_from_text_checked;
 use super::{
     ActiveOverlay, CachedImage, ExportFormat, FolioApp, KillRingPickerState, LeftDrawer, Message,
     OpenDocument, RightDrawer,
@@ -15,10 +16,7 @@ use crate::render_list::{
 };
 use crate::settings::DocumentCitationSettings;
 use crate::workspace::{DocId, PaneId, SplitAxis, TabId};
-use folio_cite::{
-    BookmarkCitation, export_bibtex, export_csl_json, export_hayagriva_yaml, export_html,
-    export_markdown,
-};
+use folio_cite::BookmarkCitation;
 use folio_core::{
     BlockData, CommandEffect, DocumentBuffer, EditOrigin, EditorCommand, SharedDocument,
     extract_headings,
@@ -32,6 +30,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+
+pub(super) fn pick_open_document_path() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .add_filter(
+            "Folio, Markdown & Scripts",
+            &["folio", "md", "markdown", "txt", "fountain", "fdx"],
+        )
+        .add_filter("Fountain Screenplay", &["fountain"])
+        .add_filter("Final Draft", &["fdx"])
+        .pick_file()
+}
 
 struct OpenDocumentSpec {
     id: DocId,
@@ -50,6 +59,7 @@ impl FolioApp {
             self.pull_search_cache_after_context_change();
             return;
         };
+        self.reset_script_only_search_scope_if_prose();
         let Some(open) = self.documents.get(&doc_id) else {
             return;
         };
@@ -147,6 +157,7 @@ impl FolioApp {
             if !still_open {
                 self.services.citation_worker.close_doc(doc_id);
                 self.services.search_worker.remove_doc_ignores(doc_id);
+                self.session_timer.remove_doc_baseline(DocId(doc_id));
             }
         }
     }
@@ -459,10 +470,8 @@ impl FolioApp {
         word_count: usize,
         block_count: usize,
     ) -> Task<Message> {
-        let delta_words = self
-            .documents
-            .get(&id)
-            .map_or(0, |open| word_count.saturating_sub(open.word_count));
+        let old_words = self.documents.get(&id).map_or(word_count, |open| open.word_count);
+        let delta_words = word_count.saturating_sub(old_words);
         let mut total_blocks = 0usize;
         if let Some(open) = self.documents.get_mut(&id) {
             open.word_count = word_count;
@@ -471,10 +480,15 @@ impl FolioApp {
             total_blocks = open.doc.read(DocumentBuffer::block_count);
         }
         self.clamp_tab_models_for_doc(id, total_blocks);
+        self.record_session_word_delta(old_words, word_count);
         self.record_typed_words(delta_words as u64);
         self.workspace.update_doc_meta(id, None, true);
         if self.active_doc_id() == Some(id) {
-            self.pull_search_cache_after_context_change();
+            if self.reset_script_only_search_scope_if_prose() {
+                self.recompute_active_search();
+            } else {
+                self.pull_search_cache_after_context_change();
+            }
             if self.settings.panels.outline_open {
                 self.refresh_active_outline();
             }
@@ -487,10 +501,7 @@ impl FolioApp {
             EditorCommand::SaveFile => self.save_active_document(false),
             EditorCommand::SaveFileAs => self.save_active_document(true),
             EditorCommand::OpenFile => {
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Folio & Markdown", &["folio", "md", "markdown", "txt"])
-                    .pick_file()
-                {
+                if let Some(path) = pick_open_document_path() {
                     return self.open_path_in_pane(pid, path);
                 }
             }
@@ -594,6 +605,7 @@ impl FolioApp {
             },
         );
         self.register_doc_citation_meta(spec.id);
+        self.record_doc_script_baseline(spec.id);
         shared_doc
     }
 
@@ -627,10 +639,15 @@ impl FolioApp {
             .and_then(|n| n.to_str())
             .unwrap_or("Document.folio")
             .to_owned();
+        let buf = match load_document_from_text_checked(Some(&path), &contents) {
+            Ok(buf) => buf,
+            Err(err) => {
+                self.status_toast = format!("Could not import {}: {err}", path.display());
+                return Task::none();
+            }
+        };
         let id = DocId(self.next_doc_id);
         self.next_doc_id += 1;
-
-        let buf = load_document_from_text(Some(&path), &contents);
         let has_custom_citation_settings = self.settings.document_citations.contains_key(&path);
         let cite_cfg =
             self.settings.document_citations
@@ -1032,15 +1049,10 @@ impl FolioApp {
         let Some(doc_id) = self.active_doc_id() else {
             return;
         };
-        self.ensure_citations_formatted_sync(doc_id);
         let Some(doc) = self.documents.get(&doc_id) else {
             return;
         };
-        let stem = doc
-            .title
-            .trim_end_matches(".folio")
-            .trim_end_matches(".markdown")
-            .trim_end_matches(".md");
+        let stem = strip_document_extension(&doc.title);
         let default_name = format!("{stem}.{}", fmt.ext);
         let Some(path) = rfd::FileDialog::new()
             .set_file_name(&default_name)
@@ -1049,46 +1061,35 @@ impl FolioApp {
         else {
             return;
         };
-
-        let doc_citations = self.active_document_citation_records();
-        let cite_out = self.services.citation_cache.doc_output(doc_id.0);
-        let output = match fmt.ext {
-            "md" => doc
-                .doc
-                .read(|buf| export_markdown(buf, &cite_out.formatted)),
-            "bib" => export_bibtex(&doc_citations),
-            "json" => export_csl_json(&doc_citations),
-            "yaml" => export_hayagriva_yaml(&doc_citations),
-            "html" => doc
-                .doc
-                .read(|buf| export_html(buf, &cite_out.formatted, &doc.title)),
-            _ => return,
-        };
-
-        match fs::write(&path, output) {
-            Ok(()) => self.status_toast = format!("Exported {} to {}", fmt.label, path.display()),
-            Err(e) => self.status_toast = format!("Export failed: {e}"),
-        }
+        let _ = self.export_active_document_to_path(fmt.ext, &path);
     }
 
     pub(super) fn mark_document_dirty(&mut self, doc_id: DocId) {
+        let mut old_words = 0usize;
+        let mut new_words = 0usize;
         let mut delta = 0usize;
         let mut total_blocks = 0usize;
         if let Some(open) = self.documents.get_mut(&doc_id) {
             open.dirty = true;
             open.doc.read(|buf| {
-                let new_words = buf.total_words();
-                delta = new_words.saturating_sub(open.word_count);
+                old_words = open.word_count;
+                new_words = buf.total_words();
+                delta = new_words.saturating_sub(old_words);
                 open.word_count = new_words;
                 open.paragraph_count = buf.non_empty_block_count();
                 total_blocks = buf.block_count();
             });
         }
         self.clamp_tab_models_for_doc(doc_id, total_blocks);
+        self.record_session_word_delta(old_words, new_words);
         self.record_typed_words(delta as u64);
         self.workspace.update_doc_meta(doc_id, None, true);
         if self.active_doc_id() == Some(doc_id) {
-            self.pull_search_cache_after_context_change();
+            if self.reset_script_only_search_scope_if_prose() {
+                self.recompute_active_search();
+            } else {
+                self.pull_search_cache_after_context_change();
+            }
             if self.settings.panels.outline_open {
                 self.refresh_active_outline();
             }

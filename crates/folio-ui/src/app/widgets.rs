@@ -10,7 +10,7 @@ use iced::advanced::renderer;
 use iced::advanced::widget::{Operation, Tree, Widget, tree};
 use iced::advanced::{Clipboard, Shell};
 use iced::{Element, Event, Length, Rectangle, Size, Vector, keyboard, mouse};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Read-only application context inspected by `GlobalShortcutLayer` before child widgets run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -647,20 +647,35 @@ pub(super) fn open_url_in_browser(url: &str) {
     let _ = std::process::Command::new("xdg-open").arg(url).spawn();
 }
 
-pub(super) fn load_document_from_text(path: Option<&PathBuf>, contents: &str) -> DocumentBuffer {
-    let is_folio = path
-        .and_then(|p| p.extension())
+pub(super) fn load_document_from_text_checked(
+    path: Option<&Path>,
+    contents: &str,
+) -> Result<DocumentBuffer, String> {
+    let ext = path
+        .and_then(Path::extension)
         .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("folio"));
-    if is_folio && let Ok(doc) = DocumentBuffer::from_folio_json(contents) {
-        return doc;
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("fountain") => return Ok(folio_core::import_fountain(contents)),
+        Some("fdx") => return folio_core::import_fdx(contents),
+        Some("folio") => {
+            if let Ok(doc) = DocumentBuffer::from_folio_json(contents) {
+                return Ok(doc);
+            }
+        }
+        _ => {}
     }
     if contents.trim_start().starts_with('{')
         && let Ok(doc) = DocumentBuffer::from_folio_json(contents)
     {
-        return doc;
+        return Ok(doc);
     }
-    DocumentBuffer::from_markdown(contents)
+    Ok(DocumentBuffer::from_markdown(contents))
+}
+
+pub(super) fn load_document_from_text(path: Option<&PathBuf>, contents: &str) -> DocumentBuffer {
+    load_document_from_text_checked(path.map(PathBuf::as_path), contents)
+        .unwrap_or_else(|_| DocumentBuffer::from_markdown(contents))
 }
 
 pub(super) fn truncate(s: &str, max_chars: usize) -> String {

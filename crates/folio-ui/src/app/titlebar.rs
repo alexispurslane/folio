@@ -117,6 +117,16 @@ impl FolioApp {
             } else {
                 empty_slot()
             },
+            if self.overlay.is_session_timer_popover() {
+                self.view_session_timer_popover()
+            } else {
+                empty_slot()
+            },
+            if let Some(tp) = self.overlay.as_title_page_editor() {
+                self.view_title_page_modal(tp)
+            } else {
+                empty_slot()
+            },
         ];
 
         GlobalShortcutLayer::new(self.shortcut_context(), layers)
@@ -627,6 +637,13 @@ impl FolioApp {
             ),
             kit::hairline_h(p.border),
             file_submenu(icons::EXPORT_SVG, "Export As", FileMenuSubmenu::Export),
+            kit::hairline_h(p.border),
+            file_action(
+                icons::FILE_TEXT_SVG,
+                "Title Page…",
+                "",
+                Message::OpenTitlePageEditor,
+            ),
         ]
         .spacing(2);
 
@@ -757,6 +774,10 @@ impl FolioApp {
             export_row("CSL-JSON", ".json", Message::ExportCslJson),
             export_row("Hayagriva YAML", ".yaml", Message::ExportHayagrivaYaml),
             export_row("HTML Essay", ".html", Message::ExportHtml),
+            kit::hairline_h(p.border),
+            export_row("Fountain", ".fountain", Message::ExportFountain),
+            export_row("Final Draft", ".fdx", Message::ExportFdx),
+            export_row("Screenplay PDF", ".pdf", Message::ExportScreenplayPdf),
         ]
         .spacing(2);
         let sub_card = opaque(
@@ -826,7 +847,7 @@ impl FolioApp {
         };
 
         let mut hud = row![
-            text(metrics).size(11.5).color(kit::rgba(p.muted_ink)),
+            super::session_timer::view_status_timer_trigger(self, metrics),
             space::horizontal(),
         ]
         .spacing(8)

@@ -7,10 +7,128 @@ use super::{FolioApp, Message};
 use crate::doc_map::{DocumentMapBacking, UnifiedDocumentMapView};
 use crate::kit::{self, SegmentOption};
 use crate::match_review::{MatchReviewColors, MatchReviewPanelSpec, view_match_review_panel};
-use folio_core::SearchMatch;
+use folio_core::{BlockKindMask, SearchMatch};
 use iced::widget::{Id, column, row, space, text};
 use iced::{Alignment, Element};
+use std::fmt;
 use std::sync::Arc;
+
+/// Stable semantic widget ID for the unified Search block-kind scope `PopoverDropdown`.
+pub const SEARCH_BLOCK_SCOPE_TRIGGER_ID: &str = "search-block-scope-trigger";
+
+/// Selectable block-kind scope offered in the Search panel `PopoverDropdown`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchScopeChoice {
+    AllBlocks,
+    BodyText,
+    Headings,
+    Quotes,
+    Code,
+    Lists,
+    Tables,
+    SceneHeadings,
+    Action,
+    Characters,
+    Dialogue,
+    Parentheticals,
+    Transitions,
+    Shots,
+}
+
+impl SearchScopeChoice {
+    pub const PROSE_OPTIONS: [Self; 7] = [
+        Self::AllBlocks,
+        Self::BodyText,
+        Self::Headings,
+        Self::Quotes,
+        Self::Code,
+        Self::Lists,
+        Self::Tables,
+    ];
+
+    pub const ALL_OPTIONS: [Self; 14] = [
+        Self::AllBlocks,
+        Self::BodyText,
+        Self::Headings,
+        Self::Quotes,
+        Self::Code,
+        Self::Lists,
+        Self::Tables,
+        Self::SceneHeadings,
+        Self::Action,
+        Self::Characters,
+        Self::Dialogue,
+        Self::Parentheticals,
+        Self::Transitions,
+        Self::Shots,
+    ];
+
+    pub const fn mask(self) -> BlockKindMask {
+        match self {
+            Self::AllBlocks => BlockKindMask::ALL,
+            Self::BodyText => BlockKindMask::TEXT,
+            Self::Headings => BlockKindMask::HEADINGS,
+            Self::Quotes => BlockKindMask::QUOTES,
+            Self::Code => BlockKindMask::CODE,
+            Self::Lists => BlockKindMask::LISTS,
+            Self::Tables => BlockKindMask::TABLES,
+            Self::SceneHeadings => BlockKindMask::SCENE_HEADINGS,
+            Self::Action => BlockKindMask::ACTION,
+            Self::Characters => BlockKindMask::CHARACTERS,
+            Self::Dialogue => BlockKindMask::DIALOGUE,
+            Self::Parentheticals => BlockKindMask::PARENTHETICALS,
+            Self::Transitions => BlockKindMask::TRANSITIONS,
+            Self::Shots => BlockKindMask::SHOTS,
+        }
+    }
+
+    pub const fn is_script_only_mask(mask: BlockKindMask) -> bool {
+        (mask.bits() & BlockKindMask::ALL_PROSE.bits()) == 0
+            && (mask.bits() & BlockKindMask::ALL_SCRIPT.bits()) != 0
+    }
+
+    pub const fn from_mask(mask: BlockKindMask) -> Option<Self> {
+        match mask.bits() {
+            b if b == BlockKindMask::ALL.bits() => Some(Self::AllBlocks),
+            b if b == BlockKindMask::TEXT.bits() => Some(Self::BodyText),
+            b if b == BlockKindMask::HEADINGS.bits() => Some(Self::Headings),
+            b if b == BlockKindMask::QUOTES.bits() => Some(Self::Quotes),
+            b if b == BlockKindMask::CODE.bits() => Some(Self::Code),
+            b if b == BlockKindMask::LISTS.bits() => Some(Self::Lists),
+            b if b == BlockKindMask::TABLES.bits() => Some(Self::Tables),
+            b if b == BlockKindMask::SCENE_HEADINGS.bits() => Some(Self::SceneHeadings),
+            b if b == BlockKindMask::ACTION.bits() => Some(Self::Action),
+            b if b == BlockKindMask::CHARACTERS.bits() => Some(Self::Characters),
+            b if b == BlockKindMask::DIALOGUE.bits() => Some(Self::Dialogue),
+            b if b == BlockKindMask::PARENTHETICALS.bits() => Some(Self::Parentheticals),
+            b if b == BlockKindMask::TRANSITIONS.bits() => Some(Self::Transitions),
+            b if b == BlockKindMask::SHOTS.bits() => Some(Self::Shots),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for SearchScopeChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let label = match self {
+            Self::AllBlocks => "All blocks",
+            Self::BodyText => "Body text",
+            Self::Headings => "Headings",
+            Self::Quotes => "Quotes",
+            Self::Code => "Code",
+            Self::Lists => "Lists",
+            Self::Tables => "Tables",
+            Self::SceneHeadings => "Scene Headings",
+            Self::Action => "Action",
+            Self::Characters => "Characters",
+            Self::Dialogue => "Dialogue",
+            Self::Parentheticals => "Parentheticals",
+            Self::Transitions => "Transitions",
+            Self::Shots => "Shots",
+        };
+        f.write_str(label)
+    }
+}
 
 impl FolioApp {
     pub(super) fn view_search_drawer(&self) -> Element<'_, Message> {
@@ -168,7 +286,29 @@ impl FolioApp {
             .spacing(6)
             .align_y(Alignment::Center);
 
-        let mut header_col = column![top_row, find_row].spacing(7);
+        let scope_options: &[SearchScopeChoice] = if self.active_doc_has_script_blocks() {
+            &SearchScopeChoice::ALL_OPTIONS
+        } else {
+            &SearchScopeChoice::PROSE_OPTIONS
+        };
+        let scope_dropdown = kit::with_id(
+            SEARCH_BLOCK_SCOPE_TRIGGER_ID,
+            kit::dropdown(
+                scope_options,
+                SearchScopeChoice::from_mask(self.search.block_kind_mask),
+                |choice| Message::SetSearchBlockScope(choice.mask()),
+                p,
+            )
+            .max_menu_height(480.0),
+        );
+        let scope_row = row![
+            text("Scope").size(11.0).color(kit::rgba(p.muted_ink)),
+            scope_dropdown,
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+        let mut header_col = column![top_row, find_row, scope_row].spacing(7);
 
         if let Some(ref err) = self.search.error {
             header_col = header_col.push(

@@ -398,6 +398,12 @@ where
         self
     }
 
+    /// Sets a maximum height in logical pixels for the opened popover menu card.
+    pub fn max_menu_height(mut self, height: f32) -> Self {
+        self.max_menu_height = height;
+        self
+    }
+
     /// Attaches a stable widget [`Id`] to the trigger button.
     pub fn id(mut self, id: Id) -> Self {
         self.id = Some(id);

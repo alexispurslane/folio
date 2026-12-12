@@ -158,6 +158,16 @@ impl FolioApp {
                 self.recompute_active_search();
                 self.scroll_to_focused_search_match()
             }
+            Message::SetSearchBlockScope(mask) => {
+                if self.search.block_kind_mask == mask {
+                    return Task::none();
+                }
+                self.search.block_kind_mask = mask;
+                self.search.query_epoch = self.search.query_epoch.saturating_add(1);
+                self.search.focused_idx = Some(0);
+                self.recompute_active_search();
+                self.scroll_to_focused_search_match()
+            }
             Message::StepSearchMatch { forward } => self.step_search_match(forward),
             Message::FocusSearchMatchAt(idx) => self.focus_search_match(idx),
             Message::ReplaceFocusedSearchMatch => self.replace_focused_search_match(),
@@ -239,6 +249,21 @@ impl FolioApp {
     /// preview if the focused match itself has not changed.
     pub(super) fn refresh_search_on_drawer_activate(&mut self) {
         self.recompute_active_search_inner(true);
+    }
+
+    /// Resets a script-only block-kind filter back to `BlockKindMask::ALL` when the active
+    /// document contains zero screenplay blocks so prose searches are never silently hidden.
+    pub(super) fn reset_script_only_search_scope_if_prose(&mut self) -> bool {
+        if !self.active_doc_has_script_blocks()
+            && super::SearchScopeChoice::is_script_only_mask(self.search.block_kind_mask)
+        {
+            self.search.block_kind_mask = BlockKindMask::ALL;
+            self.search.query_epoch = self.search.query_epoch.saturating_add(1);
+            self.search.focused_idx = Some(0);
+            self.sync_search_worker_config();
+            return true;
+        }
+        false
     }
 
     fn sync_search_worker_config(&self) {
@@ -608,11 +633,14 @@ impl FolioApp {
         let Some((words, paragraphs)) = outcome_stats else {
             return false;
         };
+        let mut old_words = words;
         if let Some(open) = self.documents.get_mut(&doc_id) {
+            old_words = open.word_count;
             open.word_count = words;
             open.paragraph_count = paragraphs;
             open.dirty = true;
         }
+        self.record_session_word_delta(old_words, words);
         true
     }
 
@@ -736,12 +764,15 @@ impl FolioApp {
             Some((count, doc.total_words(), doc.non_empty_block_count()))
         });
         let (count, words, paragraphs) = batch_result?;
-        if count > 0
-            && let Some(open) = self.documents.get_mut(&doc_id)
-        {
-            open.word_count = words;
-            open.paragraph_count = paragraphs;
-            open.dirty = true;
+        if count > 0 {
+            let mut old_words = words;
+            if let Some(open) = self.documents.get_mut(&doc_id) {
+                old_words = open.word_count;
+                open.word_count = words;
+                open.paragraph_count = paragraphs;
+                open.dirty = true;
+            }
+            self.record_session_word_delta(old_words, words);
         }
         Some(count)
     }

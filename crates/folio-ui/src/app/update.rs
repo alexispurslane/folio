@@ -109,7 +109,15 @@ impl FolioApp {
             | Message::ExportBibtex
             | Message::ExportCslJson
             | Message::ExportHayagrivaYaml
-            | Message::ExportHtml => self.update_file_menu(message),
+            | Message::ExportHtml
+            | Message::ExportFountain
+            | Message::ExportFdx
+            | Message::ExportScreenplayPdf
+            | Message::OpenTitlePageEditor
+            | Message::CloseTitlePageEditor
+            | Message::TitlePageFieldChanged(_, _)
+            | Message::SaveTitlePage
+            | Message::ClearTitlePage => self.update_file_menu(message),
 
             Message::SelectArticleFont(_)
             | Message::SelectTheme(_)
@@ -214,6 +222,8 @@ impl FolioApp {
             Message::BlockFlag(action) => self.handle_block_flag_action(action),
             Message::Metadata(action) => self.update_metadata_action(action),
             Message::ScriptInspector(action) => self.update_script_inspector(action),
+            Message::SessionTimer(action) => self.update_session_timer(action),
+            Message::SessionTimerTick => self.handle_session_timer_tick(),
 
             other => self.update_editing_and_tools(other),
         }
@@ -263,6 +273,7 @@ impl FolioApp {
             | Message::ResetSearchPreviewOverride
             | Message::ToggleSearchRegex
             | Message::ToggleSearchExactCase
+            | Message::SetSearchBlockScope(_)
             | Message::StepSearchMatch { .. }
             | Message::FocusSearchMatchAt(_)
             | Message::ReplaceFocusedSearchMatch
@@ -300,6 +311,16 @@ impl FolioApp {
                 |buf| capture_doc_scroll_anchors(&doc_tabs, buf),
                 |buf, anchors| restore_doc_scroll_anchors(tab_models, buf, anchors),
             );
+
+            if outcome.changed && outcome.origin == folio_core::EditOrigin::DerivedLayout {
+                let (h, ver) = doc_handle.read(|buf| {
+                    (
+                        buf.non_omitted_height_between(0, buf.block_count()),
+                        buf.version(),
+                    )
+                });
+                self.session_timer.sync_unmodified_baseline(doc_id, h, ver);
+            }
 
             if outcome.changed && outcome.origin == folio_core::EditOrigin::DerivedBibliography {
                 let (words, paragraphs, block_count) = doc_handle.read(|buf| {
@@ -671,10 +692,7 @@ impl FolioApp {
             }
             Message::OpenFileDialog => {
                 self.overlay.close_chrome_overlay();
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Folio & Markdown", &["folio", "md", "markdown", "txt"])
-                    .pick_file()
-                {
+                if let Some(path) = super::document_ops::pick_open_document_path() {
                     let pane = self.workspace.focused_pane;
                     return self.open_path_in_pane(pane, path);
                 }
@@ -709,6 +727,19 @@ impl FolioApp {
             Message::ExportCslJson => self.run_export_menu_action("CSL-JSON", "json"),
             Message::ExportHayagrivaYaml => self.run_export_menu_action("Hayagriva YAML", "yaml"),
             Message::ExportHtml => self.run_export_menu_action("HTML Essay", "html"),
+            Message::ExportFountain => self.run_export_menu_action("Fountain", "fountain"),
+            Message::ExportFdx => self.run_export_menu_action("Final Draft", "fdx"),
+            Message::ExportScreenplayPdf => self.run_export_menu_action("Screenplay PDF", "pdf"),
+            Message::OpenTitlePageEditor => self.open_title_page_editor(),
+            Message::CloseTitlePageEditor => {
+                self.overlay.close_title_page_editor();
+                self.focus_editor()
+            }
+            Message::TitlePageFieldChanged(field, value) => {
+                self.update_title_page_field(field, value)
+            }
+            Message::SaveTitlePage => self.save_title_page_editor(),
+            Message::ClearTitlePage => self.clear_title_page_metadata(),
             _ => Task::none(),
         }
     }

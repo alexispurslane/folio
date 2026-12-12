@@ -155,6 +155,10 @@ pub enum PaletteCommandId {
     ExportCslJson,
     ExportHayagrivaYaml,
     ExportHtml,
+    ExportFountain,
+    ExportFdx,
+    ExportScreenplayPdf,
+    EditTitlePage,
     ClearRecentFiles,
 
     // Workspace & split panes
@@ -182,6 +186,7 @@ pub enum PaletteCommandId {
     FocusSpeakerAtCaret,
     ClearFocusFilter,
     ToggleStatusBar,
+    ToggleSessionTimer,
     ToggleSpellcheck,
     IncreaseFontSize,
     DecreaseFontSize,
@@ -607,6 +612,10 @@ fn block_or_file_message(id: PaletteCommandId, ctx: &PaletteContext) -> Option<M
         PaletteCommandId::ExportCslJson => Message::ExportCslJson,
         PaletteCommandId::ExportHayagrivaYaml => Message::ExportHayagrivaYaml,
         PaletteCommandId::ExportHtml => Message::ExportHtml,
+        PaletteCommandId::ExportFountain => Message::ExportFountain,
+        PaletteCommandId::ExportFdx => Message::ExportFdx,
+        PaletteCommandId::ExportScreenplayPdf => Message::ExportScreenplayPdf,
+        PaletteCommandId::EditTitlePage => Message::OpenTitlePageEditor,
         PaletteCommandId::ClearRecentFiles => Message::ClearRecentFiles,
         _ => return None,
     };
@@ -647,6 +656,9 @@ fn workspace_or_settings_message(id: PaletteCommandId, ctx: &PaletteContext) -> 
         PaletteCommandId::FocusSpeakerAtCaret => Message::FocusSpeakerAtCaret,
         PaletteCommandId::ClearFocusFilter => Message::ClearFocusFilter,
         PaletteCommandId::ToggleStatusBar => Message::SetShowStatusBar(!ctx.show_status_bar),
+        PaletteCommandId::ToggleSessionTimer => Message::SessionTimer(
+            crate::app::SessionTimerAction::TogglePopover,
+        ),
         PaletteCommandId::ToggleSpellcheck => Message::SetSpellcheck(!ctx.spellcheck_enabled),
         PaletteCommandId::IncreaseFontSize => Message::StepFontSize(1.0),
         PaletteCommandId::DecreaseFontSize => Message::StepFontSize(-1.0),

@@ -7,7 +7,7 @@
 use super::{
     AutocompleteState, BlockDragState, BlockMenuState, CitationEditorState, ContextMenuState,
     DraggedTab, FileMenuSubmenu, FolioApp, InsertPickerState, KillRingPickerState, Message,
-    block_export, margin_comments, palette_view,
+    TitlePageEditorState, block_export, margin_comments, palette_view,
 };
 use iced::Task;
 
@@ -21,6 +21,8 @@ pub(crate) enum ActiveOverlay {
     FileMenu(FileMenuSubmenu),
     CommandPalette(palette_view::CommandPaletteState),
     CitationEditor(Box<CitationEditorState>),
+    TitlePageEditor(Box<TitlePageEditorState>),
+    SessionTimerPopover,
     KillRingPicker(KillRingPickerState),
     ContextMenu(Box<ContextMenuState>),
     InsertPicker(InsertPickerState),
@@ -59,6 +61,14 @@ impl ActiveOverlay {
 
     pub(super) fn is_citation_editor(&self) -> bool {
         matches!(self, Self::CitationEditor(_))
+    }
+
+    pub(super) fn is_title_page_editor(&self) -> bool {
+        matches!(self, Self::TitlePageEditor(_))
+    }
+
+    pub(super) fn is_session_timer_popover(&self) -> bool {
+        matches!(self, Self::SessionTimerPopover)
     }
 
     pub(super) fn is_kill_ring_picker(&self) -> bool {
@@ -115,6 +125,8 @@ impl ActiveOverlay {
                 | Self::FileMenu(_)
                 | Self::CommandPalette(_)
                 | Self::CitationEditor(_)
+                | Self::TitlePageEditor(_)
+                | Self::SessionTimerPopover
                 | Self::KillRingPicker(_)
         )
     }
@@ -183,6 +195,32 @@ impl ActiveOverlay {
         match self {
             Self::CitationEditor(s) => Some(s),
             _ => None,
+        }
+    }
+
+    pub(super) fn as_title_page_editor(&self) -> Option<&TitlePageEditorState> {
+        match self {
+            Self::TitlePageEditor(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub(super) fn as_title_page_editor_mut(&mut self) -> Option<&mut TitlePageEditorState> {
+        match self {
+            Self::TitlePageEditor(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub(super) fn close_title_page_editor(&mut self) {
+        if self.is_title_page_editor() {
+            *self = Self::None;
+        }
+    }
+
+    pub(super) fn close_session_timer_popover(&mut self) {
+        if self.is_session_timer_popover() {
+            *self = Self::None;
         }
     }
 
@@ -533,6 +571,8 @@ impl FolioApp {
             | ActiveOverlay::FileMenu(_)
             | ActiveOverlay::CommandPalette(_)
             | ActiveOverlay::CitationEditor(_)
+            | ActiveOverlay::TitlePageEditor(_)
+            | ActiveOverlay::SessionTimerPopover
             | ActiveOverlay::KillRingPicker(_)
             | ActiveOverlay::ContextMenu(_)
             | ActiveOverlay::InsertPicker(_)

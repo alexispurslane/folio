@@ -1,6 +1,6 @@
 ---
 id: fol-0sh5
-status: open
+status: closed
 deps: [fol-9yoi]
 links: []
 created: 2026-12-12T03:45:38Z
