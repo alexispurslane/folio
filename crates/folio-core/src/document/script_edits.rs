@@ -5,7 +5,7 @@
 use super::block::{BlockData, DocPos};
 use super::block_text::BlockText;
 use super::flags::{AnnotatedBlock, BlockAnnotations, BlockComment, BlockFlags};
-use super::script::{ScriptElementKind, is_uppercase_transition, match_scene_heading_prefix};
+use super::script::{ScriptElementKind, is_auto_transition, match_scene_heading_prefix};
 use super::undo::{SpliceBlocksOp, SpliceEntry};
 use super::{DocumentBuffer, EditOutcome};
 
@@ -70,7 +70,8 @@ impl DocumentBuffer {
         pos: DocPos,
     ) -> EditOutcome {
         let cow = text.as_cow();
-        if is_uppercase_transition(&cow) {
+        if is_auto_transition(&cow) {
+            let promoted_text = BlockText::from(cow.trim().to_uppercase());
             return self.splice_blocks_with_undo(SpliceBlocksOp {
                 start: block_idx,
                 remove_count: 1,
@@ -79,7 +80,7 @@ impl DocumentBuffer {
                         id,
                         BlockData::Script {
                             kind: ScriptElementKind::Transition,
-                            text: text.clone(),
+                            text: promoted_text,
                             dual: false,
                         },
                     ),

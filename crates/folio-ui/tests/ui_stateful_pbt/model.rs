@@ -509,12 +509,13 @@ impl ModelDoc {
                 self.split_script_block((block_idx, off), cur, BlockType::SceneHeading, before)
             }
             BlockType::Action => {
-                if naive_is_uppercase_transition(&cur.text) {
+                if naive_is_auto_transition(&cur.text) {
                     let u2 = self.alloc_uid();
+                    let upper = cur.text.trim().to_uppercase();
                     self.blocks.splice(
                         block_idx..=block_idx,
                         [
-                            ModelBlock::with_uid(cur.uid, BlockType::Transition, cur.text)
+                            ModelBlock::with_uid(cur.uid, BlockType::Transition, upper)
                                 .with_annotations(cur.annotations),
                             ModelBlock::with_uid(u2, BlockType::SceneHeading, ""),
                         ],
@@ -2353,4 +2354,32 @@ fn naive_is_uppercase_transition(line: &str) -> bool {
         && trimmed.ends_with("TO:")
         && trimmed.chars().any(char::is_alphabetic)
         && !trimmed.chars().any(char::is_lowercase)
+}
+
+fn naive_is_auto_transition(line: &str) -> bool {
+    if naive_is_uppercase_transition(line) {
+        return true;
+    }
+    let trimmed = line.trim();
+    if trimmed.len() < 3 {
+        return false;
+    }
+    let tail_start = trimmed.len() - 3;
+    if !trimmed.is_char_boundary(tail_start) || !trimmed[tail_start..].eq_ignore_ascii_case("to:") {
+        return false;
+    }
+    let prefix = &trimmed[..tail_start];
+    if prefix.chars().last().is_none_or(char::is_alphanumeric) {
+        return false;
+    }
+    if prefix.chars().any(|c| matches!(c, '.' | '!' | '?')) {
+        return false;
+    }
+    let word_count = prefix.split_whitespace().count();
+    if word_count == 0 || word_count > 4 {
+        return false;
+    }
+    prefix
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| w.eq_ignore_ascii_case("cut"))
 }

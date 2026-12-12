@@ -526,7 +526,7 @@ fn smart_enter_transitions_scene_heading_action_transition_and_shot() {
         assert_eq!(tr.block(1).data, BlockData::script(ScriptElementKind::SceneHeading, ""));
         assert_eq!(out.new_cursor, DocPos::new(1, 0));
     }
-    for non_cue in ["Cut to:", "He walks TO:", "   "] {
+    for non_cue in ["He took a shortcut to:", "He walks TO:", "   "] {
         let mut nc = DocumentBuffer::from_blocks(vec![BlockData::script(
             ScriptElementKind::Action,
             non_cue,
@@ -555,6 +555,83 @@ fn smart_enter_transitions_scene_heading_action_transition_and_shot() {
     shot.check_invariants();
     assert_eq!(shot.block(1).data, BlockData::script(ScriptElementKind::Action, ""));
     assert_eq!(out.new_cursor, DocPos::new(1, 0));
+}
+
+#[test]
+fn smart_enter_promotes_case_insensitive_cut_to_transitions_and_rejects_prose() {
+    let positives = [
+        ("cut to:", "CUT TO:"),
+        ("Cut to:", "CUT TO:"),
+        ("smash cut to:", "SMASH CUT TO:"),
+        ("match cut to:", "MATCH CUT TO:"),
+        ("jump cut to:", "JUMP CUT TO:"),
+        ("hard cut to:", "HARD CUT TO:"),
+        ("cut back to:", "CUT BACK TO:"),
+        ("  Match Cut To:  ", "MATCH CUT TO:"),
+        ("DISSOLVE TO:", "DISSOLVE TO:"),
+    ];
+    for (raw, expected_upper) in positives {
+        let mut doc = DocumentBuffer::from_blocks(vec![BlockData::script(
+            ScriptElementKind::Action,
+            raw,
+        )]);
+        let orig_id = doc.block(0).id;
+        let out = doc.smart_enter(DocPos::new(0, raw.len()), None);
+        doc.check_invariants();
+        assert_eq!(doc.block(0).id, orig_id, "BlockId must be preserved for {raw:?}");
+        assert_eq!(
+            doc.block(0).data,
+            BlockData::script(ScriptElementKind::Transition, expected_upper),
+            "expected uppercased Transition for {raw:?}"
+        );
+        assert_eq!(
+            doc.block(1).data,
+            BlockData::script(ScriptElementKind::SceneHeading, ""),
+            "expected SceneHeading below promoted Transition for {raw:?}"
+        );
+        assert_eq!(out.new_cursor, DocPos::new(1, 0));
+
+        // Single undo restores the exact original lowercase Action text and BlockId.
+        let _ = doc.undo();
+        doc.check_invariants();
+        assert_eq!(doc.block_count(), 1);
+        assert_eq!(doc.block(0).id, orig_id);
+        assert_eq!(
+            doc.block(0).data,
+            BlockData::script(ScriptElementKind::Action, raw)
+        );
+    }
+
+    let negatives = [
+        "He took a shortcut to:",
+        "They executed to:",
+        "He cut the wire and walked over to:",
+        "Wait. Cut to:",
+        "Really? Cut to:",
+        "Stop! Cut to:",
+        "She pointed to:",
+        "cutto:",
+        "cutinto:",
+        "He walks TO:",
+    ];
+    for raw in negatives {
+        let mut doc = DocumentBuffer::from_blocks(vec![BlockData::script(
+            ScriptElementKind::Action,
+            raw,
+        )]);
+        let _ = doc.smart_enter(DocPos::new(0, raw.len()), None);
+        doc.check_invariants();
+        assert_eq!(
+            doc.block(0).data.script_kind(),
+            Some(ScriptElementKind::Action),
+            "prose must NOT promote to Transition: {raw:?}"
+        );
+        assert_eq!(
+            doc.block(1).data.script_kind(),
+            Some(ScriptElementKind::Action),
+            "prose must split into Action, not SceneHeading: {raw:?}"
+        );
+    }
 }
 
 #[test]
@@ -1516,6 +1593,59 @@ proptest! {
                 let _ = doc.redo();
                 doc.check_invariants();
             }
+        }
+    }
+
+    #[test]
+    fn proptest_auto_transition_case_insensitive_cut_rules_and_undo(
+        before_words in prop::collection::vec("[a-zA-Z]{2,7}", 0..2),
+        after_words in prop::collection::vec("[a-zA-Z]{2,7}", 0..2),
+        cut_case in prop_oneof![Just("cut"), Just("Cut"), Just("CUT"), Just("cUt")],
+        to_case in prop_oneof![Just("to:"), Just("To:"), Just("TO:"), Just("tO:")],
+        punct in prop_oneof![Just("."), Just("!"), Just("?")],
+        extra_long in prop::collection::vec("[a-z]{2,6}", 4..7),
+        false_word in prop_oneof![Just("shortcut"), Just("executed"), Just("haircut"), Just("acutely")],
+    ) {
+        // 1. Short phrase with whole-word `cut` (<= 4 words before `to:`, no sentence punct) promotes.
+        let mut parts: Vec<String> = before_words;
+        parts.push(cut_case.to_owned());
+        parts.extend(after_words);
+        let phrase = format!("{} {to_case}", parts.join(" "));
+        let mut doc = DocumentBuffer::from_blocks(vec![BlockData::script(
+            ScriptElementKind::Action,
+            phrase.as_str(),
+        )]);
+        let id = doc.block(0).id;
+        let out = doc.smart_enter(DocPos::new(0, phrase.len()), None);
+        doc.check_invariants();
+        prop_assert_eq!(doc.block(0).id, id);
+        prop_assert_eq!(
+            doc.block(0).data.clone(),
+            BlockData::script(ScriptElementKind::Transition, phrase.trim().to_uppercase())
+        );
+        prop_assert_eq!(
+            doc.block(1).data.clone(),
+            BlockData::script(ScriptElementKind::SceneHeading, "")
+        );
+        prop_assert_eq!(out.new_cursor, DocPos::new(1, 0));
+        let _ = doc.undo();
+        doc.check_invariants();
+        prop_assert_eq!(doc.block_count(), 1);
+        prop_assert_eq!(doc.block(0).data.clone(), BlockData::script(ScriptElementKind::Action, phrase.as_str()));
+
+        // 2. False positives (sentence punct, > 4 words, or substring like `shortcut`) stay Action.
+        let with_punct = format!("Wait{punct} {cut_case} {to_case}");
+        let too_long = format!("{} {cut_case} {to_case}", extra_long.join(" "));
+        let substring_only = format!("a {false_word} {to_case}");
+        for bad in [with_punct, too_long, substring_only] {
+            let mut neg = DocumentBuffer::from_blocks(vec![BlockData::script(
+                ScriptElementKind::Action,
+                bad.as_str(),
+            )]);
+            let _ = neg.smart_enter(DocPos::new(0, bad.len()), None);
+            neg.check_invariants();
+            prop_assert_eq!(neg.block(0).data.script_kind(), Some(ScriptElementKind::Action));
+            prop_assert_eq!(neg.block(1).data.script_kind(), Some(ScriptElementKind::Action));
         }
     }
 }

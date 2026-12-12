@@ -265,3 +265,35 @@ pub(super) fn is_uppercase_transition(line: &str) -> bool {
         && trimmed.chars().any(char::is_alphabetic)
         && !trimmed.chars().any(char::is_lowercase)
 }
+
+/// Returns `true` when an `Action` block line should promote to a `Transition` on `Enter`:
+/// either [`is_uppercase_transition`] holds, or the trimmed line ends with ASCII case-insensitive
+/// `"to:"` preceded by a short phrase (at most 4 words, no sentence-ending `.`/`!`/`?`,
+/// non-alphanumeric boundary before `"to:"`) containing whole-word `"cut"` (ASCII case-insensitive).
+pub fn is_auto_transition(line: &str) -> bool {
+    if is_uppercase_transition(line) {
+        return true;
+    }
+    let trimmed = line.trim();
+    if trimmed.len() < 3 {
+        return false;
+    }
+    let tail_start = trimmed.len() - 3;
+    if !trimmed.is_char_boundary(tail_start) || !trimmed[tail_start..].eq_ignore_ascii_case("to:") {
+        return false;
+    }
+    let prefix = &trimmed[..tail_start];
+    if prefix.chars().last().is_none_or(char::is_alphanumeric) {
+        return false;
+    }
+    if prefix.chars().any(|c| matches!(c, '.' | '!' | '?')) {
+        return false;
+    }
+    let word_count = prefix.split_whitespace().count();
+    if word_count == 0 || word_count > 4 {
+        return false;
+    }
+    prefix
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| w.eq_ignore_ascii_case("cut"))
+}
