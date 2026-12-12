@@ -734,7 +734,14 @@ mod tests {
         assert_eq!(
             choose_strategy(WorkerMode::Auto, 233, 32, None),
             ResolvedStrategy::Parallel {
-                jobs: 4,
+                jobs: 10,
+                jobserver_tasks: 16
+            }
+        );
+        assert_eq!(
+            choose_strategy(WorkerMode::Auto, 400, 32, None),
+            ResolvedStrategy::Parallel {
+                jobs: 16,
                 jobserver_tasks: 16
             }
         );

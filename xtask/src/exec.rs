@@ -266,7 +266,7 @@ fn is_workspace_root(dir: &Path) -> bool {
 
 /// Computes bounded parallel `cargo-mutants` worker count from host cores and mutant count.
 pub fn compute_mutate_jobs(mutant_count: usize, cores: usize) -> usize {
-    let hardware_cap = (cores / 8).max(1);
+    let hardware_cap = (cores / 2).max(1);
     let work_cap = mutant_count.div_ceil(25).max(1);
     hardware_cap.min(work_cap)
 }
@@ -433,10 +433,11 @@ mod tests {
 
     #[test]
     fn worker_sizing_scales_with_cores_and_caps_by_mutant_count() {
-        assert_eq!(compute_mutate_jobs(233, 32), 4);
+        assert_eq!(compute_mutate_jobs(400, 32), 16);
+        assert_eq!(compute_mutate_jobs(233, 32), 10);
         assert_eq!(compute_mutate_jobs(40, 32), 2);
         assert_eq!(compute_mutate_jobs(10, 32), 1);
-        assert_eq!(compute_mutate_jobs(200, 4), 1);
+        assert_eq!(compute_mutate_jobs(200, 4), 2);
         assert_eq!(compute_jobserver_tasks(32), 16);
         assert_eq!(compute_jobserver_tasks(1), 1);
     }
