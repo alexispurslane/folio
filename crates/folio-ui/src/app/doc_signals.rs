@@ -1,0 +1,697 @@
+//! Sole-mutator handlers for all `DocumentSignal` messages emitted by `DocumentWidget::update`.
+
+use super::{
+    ActiveOverlay, BlockMenuState, ContextMenuState, FolioApp, Message,
+};
+use crate::doc_widget::{
+    DocumentImeEvent, DocumentSignal, KeyStrokeEnv, KeyStrokeResult, LeftReleaseOutcome,
+    PointerDragEvent, PointerEnv, accept_active_word_ghost_in_tab, apply_drag_move,
+    apply_ime_event, apply_left_press, apply_right_press, apply_wheel_scroll, execute_key_stroke,
+    finish_drag_selection,
+};
+use crate::workspace::{DocId, PaneId};
+use folio_cite::BookmarkCitation;
+use folio_core::{DocPos, KeyStroke};
+use iced::Task;
+use iced::keyboard;
+use iced::mouse;
+use std::sync::atomic::Ordering;
+
+impl FolioApp {
+    pub(super) fn handle_document_signal(&mut self, sig: DocumentSignal) -> Task<Message> {
+        match sig {
+            DocumentSignal::Focused { pane_id } => self.handle_focused_signal(PaneId(pane_id)),
+            DocumentSignal::Blurred { pane_id } => self.handle_blurred_signal(pane_id),
+            DocumentSignal::HoverChanged {
+                pane_id,
+                hovered,
+                pointer_window_y,
+            } => self.handle_hover_changed_signal(PaneId(pane_id), hovered, pointer_window_y),
+            DocumentSignal::CitationHoverChanged { pane_id, hovered } => {
+                self.handle_citation_hover_signal(PaneId(pane_id), hovered)
+            }
+            DocumentSignal::LinkHoverChanged { pane_id, target } => {
+                self.handle_link_hover_signal(PaneId(pane_id), target)
+            }
+            DocumentSignal::LinkActivated { pane_id, target } => {
+                self.handle_link_activated(PaneId(pane_id), &target)
+            }
+            DocumentSignal::BlockDragMoved { window_y, .. } => {
+                self.update(Message::BlockDragMove(window_y))
+            }
+            DocumentSignal::BlockSelectionMenuRequested {
+                pane_id,
+                anchor_block,
+            } => self.handle_block_selection_menu_requested(PaneId(pane_id), anchor_block),
+            DocumentSignal::ViewportChanged {
+                pane_id,
+                width,
+                height,
+            } => self.handle_viewport_changed_signal(PaneId(pane_id), width, height),
+            DocumentSignal::ContextMenuRequested {
+                pane_id,
+                window_x,
+                window_y,
+                has_selection,
+                click_pos,
+            } => self.handle_context_menu_requested(
+                PaneId(pane_id),
+                (window_x, window_y),
+                has_selection,
+                click_pos,
+            ),
+            DocumentSignal::CloseAutocomplete { .. } => {
+                self.overlay.close_autocomplete();
+                Task::none()
+            }
+            DocumentSignal::StatusChanged {
+                prefix,
+                isearch_query,
+                ..
+            } => self.handle_status_changed_signal(prefix, isearch_query),
+            DocumentSignal::CitationTriggerChanged {
+                pane_id,
+                trigger,
+                caret_rect,
+            } => self.handle_citation_trigger_signal(PaneId(pane_id), trigger, caret_rect),
+            DocumentSignal::AutocompleteMove { delta, .. } => {
+                self.handle_autocomplete_move_signal(delta)
+            }
+            DocumentSignal::AcceptCitationAutocomplete { .. } => {
+                let idx = self.overlay.as_autocomplete().map_or(0, |a| a.selected);
+                self.accept_autocomplete(idx)
+            }
+            DocumentSignal::DocumentMutated {
+                doc_id,
+                word_count,
+                block_count,
+                ..
+            } => self.handle_document_mutated(DocId(doc_id), word_count, block_count),
+            DocumentSignal::AppCommand { pane_id, command } => {
+                self.handle_app_command(PaneId(pane_id), command)
+            }
+            DocumentSignal::KeyStroke {
+                pane_id,
+                stroke,
+                external_clipboard,
+            } => self.handle_key_stroke_signal(PaneId(pane_id), stroke, external_clipboard),
+            DocumentSignal::AcceptWordGhost { pane_id } => {
+                self.handle_accept_word_ghost_signal(PaneId(pane_id))
+            }
+            DocumentSignal::Ime { pane_id, event } => {
+                self.handle_ime_signal(PaneId(pane_id), event)
+            }
+            DocumentSignal::ModifiersChanged { pane_id, modifiers } => {
+                self.set_tab_modifiers(PaneId(pane_id), modifiers)
+            }
+            DocumentSignal::WindowUnfocused { pane_id } => {
+                self.set_tab_modifiers(PaneId(pane_id), keyboard::Modifiers::default())
+            }
+            DocumentSignal::WheelScrolled {
+                pane_id,
+                delta,
+                viewport_height,
+            } => self.handle_wheel_scrolled_signal(PaneId(pane_id), delta, viewport_height),
+            DocumentSignal::LeftPressed {
+                pane_id,
+                local_x,
+                local_y,
+                viewport_width,
+            } => self.handle_left_pressed_signal(PaneId(pane_id), local_x, local_y, viewport_width),
+            DocumentSignal::PointerDragged {
+                pane_id,
+                local_x,
+                local_y,
+                viewport_width,
+                viewport_height,
+                window_pos,
+            } => self.handle_pointer_dragged_signal(
+                PaneId(pane_id),
+                PointerDragEvent {
+                    local: iced::Point::new(local_x, local_y),
+                    viewport: iced::Size::new(viewport_width, viewport_height),
+                    window_pos,
+                },
+            ),
+            DocumentSignal::LeftReleased { pane_id } => {
+                self.handle_left_released_signal(PaneId(pane_id))
+            }
+            DocumentSignal::RightPressed {
+                pane_id,
+                local_x,
+                local_y,
+                window_x,
+                window_y,
+                viewport_width,
+            } => self.handle_right_pressed_signal(
+                PaneId(pane_id),
+                iced::Point::new(local_x, local_y),
+                (window_x, window_y),
+                viewport_width,
+            ),
+        }
+    }
+
+    fn handle_blurred_signal(&self, pane_id: u64) -> Task<Message> {
+        let _ = self.input.focused_editor_pane.compare_exchange(
+            pane_id,
+            0,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        Task::none()
+    }
+
+    fn handle_hover_changed_signal(
+        &mut self,
+        pid: PaneId,
+        hovered: Option<crate::render_list::VisibleBlockRect>,
+        pointer_window_y: f32,
+    ) -> Task<Message> {
+        if let Some((_, tab_arc)) = self.active_tab_entry_and_model(pid)
+            && let Ok(mut tab) = tab_arc.lock()
+        {
+            tab.hovered_block = hovered.map(|r| r.block_idx);
+            if pointer_window_y > 0.0 {
+                tab.last_pointer_window_y = pointer_window_y;
+            }
+        }
+        if !self.drag.is_active() && !self.overlay.blocks_drag_gripper() {
+            self.hover.block = hovered.map(|rect| (pid, rect));
+        }
+        Task::none()
+    }
+
+    fn handle_citation_hover_signal(
+        &mut self,
+        pid: PaneId,
+        hovered: Option<crate::render_list::VisibleCitationRect>,
+    ) -> Task<Message> {
+        if let Some((_, tab_arc)) = self.active_tab_entry_and_model(pid)
+            && let Ok(mut tab) = tab_arc.lock()
+        {
+            tab.hovered_citation = hovered.clone();
+        }
+        self.handle_citation_hover_changed(pid, hovered)
+    }
+
+    fn handle_link_hover_signal(
+        &mut self,
+        pid: PaneId,
+        target: Option<String>,
+    ) -> Task<Message> {
+        if let Some((_, tab_arc)) = self.active_tab_entry_and_model(pid)
+            && let Ok(mut tab) = tab_arc.lock()
+        {
+            tab.hovered_link = target.clone();
+        }
+        self.handle_link_hover_changed(pid, target);
+        Task::none()
+    }
+
+    fn handle_status_changed_signal(
+        &mut self,
+        prefix: Option<folio_core::KeyPrefix>,
+        isearch_query: Option<String>,
+    ) -> Task<Message> {
+        if prefix.is_some() {
+            self.overlay.close_autocomplete();
+        }
+        self.input.active_prefix = prefix;
+        self.input.active_isearch = isearch_query;
+        Task::none()
+    }
+
+    fn handle_citation_trigger_signal(
+        &mut self,
+        pane_id: PaneId,
+        trigger: Option<folio_core::CitationTrigger>,
+        caret_rect: folio_typo::Rect,
+    ) -> Task<Message> {
+        if let Some(trig) = trigger {
+            return self.open_or_update_autocomplete(pane_id, trig, caret_rect);
+        }
+        self.overlay.close_autocomplete();
+        Task::none()
+    }
+
+    fn handle_autocomplete_move_signal(&mut self, delta: isize) -> Task<Message> {
+        if let Some(ac) = self.overlay.as_autocomplete_mut() {
+            let total = ac.total_items();
+            if total > 0 {
+                let len = total as isize;
+                ac.selected = (ac.selected as isize + delta).rem_euclid(len) as usize;
+            }
+        }
+        Task::none()
+    }
+
+    fn set_tab_modifiers(
+        &self,
+        pane_id: PaneId,
+        modifiers: keyboard::Modifiers,
+    ) -> Task<Message> {
+        if let Some((_, tab_arc)) = self.active_tab_entry_and_model(pane_id)
+            && let Ok(mut tab) = tab_arc.lock()
+        {
+            tab.current_modifiers = modifiers;
+        }
+        Task::none()
+    }
+
+    fn handle_focused_signal(&mut self, target: PaneId) -> Task<Message> {
+        let pane_changed = self.workspace.focused_pane != target;
+        self.workspace.focused_pane = target;
+        self.overlay.close_settings();
+        if pane_changed {
+            self.on_active_document_changed();
+        } else {
+            self.dismiss_pane_popups();
+        }
+        self.focus_editor()
+    }
+
+    fn handle_viewport_changed_signal(
+        &mut self,
+        pane_id: PaneId,
+        width: f32,
+        height: f32,
+    ) -> Task<Message> {
+        if width >= 1.0
+            && height >= 1.0
+            && let Some((_, tab_arc)) = self.active_tab_entry_and_model(pane_id)
+            && let Ok(mut tab) = tab_arc.lock()
+        {
+            let size_changed = (tab.last_viewport_width - width).abs() > 0.5
+                || (tab.last_viewport_height - height).abs() > 0.5;
+            if size_changed {
+                tab.last_viewport_width = width;
+                tab.last_viewport_height = height;
+                tab.visible_images.clear();
+                tab.visible_videos.clear();
+                tab.visible_metadata = None;
+            }
+            tab.last_synced_images_epoch = tab.images_layout_epoch;
+        }
+        self.ensure_visible_images_loaded();
+        self.recenter_convergence_for_viewport();
+        Task::none()
+    }
+
+    fn handle_wheel_scrolled_signal(
+        &mut self,
+        pane_id: PaneId,
+        delta: mouse::ScrollDelta,
+        viewport_height: f32,
+    ) -> Task<Message> {
+        let Some((_, tab_arc)) = self.active_tab_entry_and_model(pane_id) else {
+            return Task::none();
+        };
+        let outcome = {
+            let Ok(mut tab) = tab_arc.lock() else {
+                return Task::none();
+            };
+            apply_wheel_scroll(&mut tab, delta, viewport_height, &self.services)
+        };
+        if outcome.cleared.block && !self.drag.is_active() && !self.overlay.blocks_drag_gripper() {
+            self.hover.block = None;
+        }
+        if outcome.cleared.citation {
+            self.hover.citation = None;
+        }
+        if outcome.cleared.link {
+            self.handle_link_hover_changed(pane_id, None);
+        }
+        if outcome.scrolled {
+            self.ensure_visible_images_loaded();
+            self.recenter_convergence_for_viewport();
+        }
+        Task::none()
+    }
+
+    fn pointer_env(&self, pane_id: PaneId) -> PointerEnv<'_> {
+        let autocomplete_open = self
+            .overlay
+            .as_autocomplete()
+            .is_some_and(|a| a.pane_id == pane_id);
+        PointerEnv {
+            services: &self.services,
+            typo: &self.typo,
+            spellcheck_enabled: self.settings.spellcheck_enabled,
+            autocomplete_open,
+            typewriter_scroll: self.settings.typewriter_scroll,
+        }
+    }
+
+    fn focus_pane_on_press(&mut self, pane_id: PaneId, dismiss_popups: bool) -> Task<Message> {
+        let was_editor_focused = self
+            .input
+            .focused_editor_pane
+            .swap(pane_id.0, Ordering::AcqRel)
+            == pane_id.0;
+        let pane_changed = self.workspace.focused_pane != pane_id;
+        self.workspace.focused_pane = pane_id;
+        self.overlay.close_settings();
+        if pane_changed {
+            self.on_active_document_changed();
+            return self.focus_editor();
+        }
+        if dismiss_popups {
+            self.dismiss_pane_popups();
+        }
+        if !was_editor_focused {
+            self.focus_editor()
+        } else {
+            Task::none()
+        }
+    }
+
+    fn handle_left_pressed_signal(
+        &mut self,
+        pane_id: PaneId,
+        local_x: f32,
+        local_y: f32,
+        viewport_width: f32,
+    ) -> Task<Message> {
+        let focus_task = self.focus_pane_on_press(pane_id, true);
+
+        let Some((_, tab_arc)) = self.active_tab_entry_and_model(pane_id) else {
+            return focus_task;
+        };
+        let env = self.pointer_env(pane_id);
+        let outcome = {
+            let Ok(mut tab) = tab_arc.lock() else {
+                return focus_task;
+            };
+            apply_left_press(&mut tab, local_x, local_y, viewport_width, &env)
+        };
+        if outcome.cleared_citation_hover {
+            self.hover.citation = None;
+        }
+        if outcome.cleared_blocks {
+            self.overlay.close_block_menu();
+        }
+        if self.spelling.focused_issue.is_some() {
+            self.spelling.focused_issue = None;
+        }
+        focus_task
+    }
+
+    fn handle_pointer_dragged_signal(
+        &mut self,
+        pane_id: PaneId,
+        drag: PointerDragEvent,
+    ) -> Task<Message> {
+        let Some((_, tab_arc)) = self.active_tab_entry_and_model(pane_id) else {
+            return Task::none();
+        };
+        let env = self.pointer_env(pane_id);
+        let scrolled = {
+            let Ok(mut tab) = tab_arc.lock() else {
+                return Task::none();
+            };
+            apply_drag_move(&mut tab, drag, &env)
+        };
+        if scrolled {
+            self.ensure_visible_images_loaded();
+            self.recenter_convergence_for_viewport();
+        }
+        Task::none()
+    }
+
+    fn handle_left_released_signal(&mut self, pane_id: PaneId) -> Task<Message> {
+        if self.drag.as_block().is_some() {
+            return self.update(Message::BlockDragRelease);
+        }
+        let Some((_, tab_arc)) = self.active_tab_entry_and_model(pane_id) else {
+            return Task::none();
+        };
+        let outcome = {
+            let Ok(mut tab) = tab_arc.lock() else {
+                return Task::none();
+            };
+            finish_drag_selection(&mut tab)
+        };
+        match outcome {
+            LeftReleaseOutcome::LinkActivated(target) => {
+                self.handle_link_activated(pane_id, &target)
+            }
+            LeftReleaseOutcome::BlockSelectionMenu(anchor_block) => {
+                self.handle_block_selection_menu_requested(pane_id, anchor_block)
+            }
+            LeftReleaseOutcome::SelectionChanged => {
+                self.sync_selection_toolbar_on_change();
+                Task::none()
+            }
+            LeftReleaseOutcome::None => Task::none(),
+        }
+    }
+
+    fn handle_right_pressed_signal(
+        &mut self,
+        pane_id: PaneId,
+        local: iced::Point,
+        window_pos: (f32, f32),
+        viewport_width: f32,
+    ) -> Task<Message> {
+        let focus_task = self.focus_pane_on_press(pane_id, false);
+
+        let Some((_, tab_arc)) = self.active_tab_entry_and_model(pane_id) else {
+            return focus_task;
+        };
+        let env = self.pointer_env(pane_id);
+        let (has_selection, click_pos) = {
+            let Ok(mut tab) = tab_arc.lock() else {
+                return focus_task;
+            };
+            apply_right_press(&mut tab, local.x, local.y, viewport_width, &env)
+        };
+        let menu_task =
+            self.handle_context_menu_requested(pane_id, window_pos, has_selection, click_pos);
+        Task::batch([focus_task, menu_task])
+    }
+
+    fn handle_accept_word_ghost_signal(&mut self, pane_id: PaneId) -> Task<Message> {
+        let Some((_, tab_arc)) = self.active_tab_entry_and_model(pane_id) else {
+            return Task::none();
+        };
+        let mutation = {
+            let Ok(mut tab) = tab_arc.lock() else {
+                return Task::none();
+            };
+            accept_active_word_ghost_in_tab(&mut tab, &self.services, self.settings.typewriter_scroll)
+        };
+        if let Some(m) = mutation {
+            return self.handle_document_mutated(DocId(m.doc_id), m.word_count, m.block_count);
+        }
+        Task::none()
+    }
+
+    fn handle_ime_signal(&mut self, pane_id: PaneId, event: DocumentImeEvent) -> Task<Message> {
+        let Some((_, tab_arc)) = self.active_tab_entry_and_model(pane_id) else {
+            return Task::none();
+        };
+        let env = self.pointer_env(pane_id);
+        let ac_open = env.autocomplete_open;
+        let outcome = {
+            let Ok(mut tab) = tab_arc.lock() else {
+                return Task::none();
+            };
+            apply_ime_event(&mut tab, event, &env)
+        };
+        let Some(commit) = outcome else {
+            return Task::none();
+        };
+        let mut tasks = Vec::new();
+        if commit.trigger.is_some() || ac_open {
+            if let Some(trig) = commit.trigger {
+                tasks.push(self.open_or_update_autocomplete(pane_id, trig, commit.caret_rect));
+            } else {
+                self.overlay.close_autocomplete();
+            }
+        }
+        tasks.push(self.handle_document_mutated(
+            DocId(commit.mutation.doc_id),
+            commit.mutation.word_count,
+            commit.mutation.block_count,
+        ));
+        Task::batch(tasks)
+    }
+
+    fn handle_key_stroke_signal(
+        &mut self,
+        pane_id: PaneId,
+        stroke: KeyStroke,
+        external_clipboard: Option<String>,
+    ) -> Task<Message> {
+        let Some((_, tab_arc)) = self.active_tab_entry_and_model(pane_id) else {
+            return Task::none();
+        };
+        let ac_open = self
+            .overlay
+            .as_autocomplete()
+            .is_some_and(|a| a.pane_id == pane_id);
+        let result = {
+            let Ok(mut tab) = tab_arc.lock() else {
+                return Task::none();
+            };
+            let mut env = KeyStrokeEnv {
+                services: &self.services,
+                typo: &self.typo,
+                viewport_width: tab.last_viewport_width,
+                autocomplete_open: ac_open,
+                spellcheck_enabled: self.settings.spellcheck_enabled,
+                typewriter_scroll: self.settings.typewriter_scroll,
+                external_clipboard,
+                clipboard_write: None,
+            };
+            execute_key_stroke(&mut tab, stroke, &mut env)
+        };
+        match result {
+            KeyStrokeResult::IsearchHandled { isearch_query } => {
+                self.input.active_prefix = None;
+                self.input.active_isearch = isearch_query;
+                Task::none()
+            }
+            KeyStrokeResult::Applied(summary) => {
+                let mut tasks = Vec::new();
+                if self.spelling.focused_issue.is_some() {
+                    self.spelling.focused_issue = None;
+                }
+                if summary.cleared_block_sel {
+                    self.overlay.close_block_menu();
+                }
+                if summary.selection_changed {
+                    self.sync_selection_toolbar_on_change();
+                }
+                if let Some(command) = summary.app_cmd {
+                    tasks.push(self.handle_app_command(pane_id, command));
+                }
+                if summary.had_prefix != summary.now_prefix
+                    || summary.had_isearch != summary.isearch_q.is_some()
+                    || summary.isearch_q.is_some()
+                {
+                    if summary.now_prefix.is_some() {
+                        self.overlay.close_autocomplete();
+                    }
+                    self.input.active_prefix = summary.now_prefix;
+                    self.input.active_isearch = summary.isearch_q;
+                }
+                if let Some(trigger) = summary.trigger_update {
+                    if let Some(trig) = trigger {
+                        tasks.push(self.open_or_update_autocomplete(
+                            pane_id,
+                            trig,
+                            summary.caret_rect,
+                        ));
+                    } else {
+                        self.overlay.close_autocomplete();
+                    }
+                }
+                if let Some(m) = summary.mutation {
+                    tasks.push(self.handle_document_mutated(
+                        DocId(m.doc_id),
+                        m.word_count,
+                        m.block_count,
+                    ));
+                }
+                if let Some(clip_text) = summary.clipboard_write {
+                    tasks.push(iced::clipboard::write(clip_text));
+                }
+                Task::batch(tasks)
+            }
+        }
+    }
+
+    fn handle_citation_hover_changed(
+        &mut self,
+        pane_id: PaneId,
+        hovered: Option<crate::render_list::VisibleCitationRect>,
+    ) -> Task<Message> {
+        if self.drag.is_active() || self.overlay.blocks_hover_chrome() {
+            self.hover.citation = None;
+            return Task::none();
+        }
+        self.hover.citation = hovered.map(|rect| (pane_id, rect));
+        if let Some((_, ref cit)) = self.hover.citation {
+            let snap = self.citations_ui.search_index.load();
+            let domains: Vec<String> = cit
+                .keys
+                .iter()
+                .filter_map(|k| snap.get_by_key(k).map(BookmarkCitation::domain))
+                .collect();
+            return self.queue_missing_favicons(domains);
+        }
+        Task::none()
+    }
+
+    fn handle_block_selection_menu_requested(
+        &mut self,
+        pid: PaneId,
+        anchor_block: usize,
+    ) -> Task<Message> {
+        let pane_changed = self.workspace.focused_pane != pid;
+        self.workspace.focused_pane = pid;
+        if pane_changed {
+            self.sync_active_document_views();
+        }
+        let anchor_rect = self
+            .workspace
+            .active_tab_of(pid)
+            .and_then(|e| self.tab_models.get(&e.tab_id))
+            .and_then(|arc| arc.lock().ok())
+            .and_then(|t| {
+                t.visible_blocks
+                    .iter()
+                    .copied()
+                    .find(|br| br.block_idx == anchor_block)
+                    .or_else(|| {
+                        t.visible_blocks
+                            .iter()
+                            .copied()
+                            .find(|br| t.selected_blocks.contains(&br.block_idx))
+                    })
+            });
+        if let Some(br) = anchor_rect {
+            self.hover.block = Some((pid, br));
+        }
+        let (x, y) = anchor_rect
+            .map(|br| ((br.x - 4.0).max(44.0), br.grip_y.max(16.0)))
+            .unwrap_or((120.0, 120.0));
+        self.open_overlay(ActiveOverlay::BlockMenu(BlockMenuState {
+            pane_id: pid,
+            block_idx: anchor_block,
+            x,
+            y,
+            query: String::new(),
+            selected: 0,
+            open_submenu: None,
+        }));
+        self.focus_popup_input(crate::block_picker::BLOCK_MENU_SEARCH_ID)
+    }
+
+    fn handle_context_menu_requested(
+        &mut self,
+        pid: PaneId,
+        local_pos: (f32, f32),
+        has_selection: bool,
+        click_pos: DocPos,
+    ) -> Task<Message> {
+        let pane_changed = self.workspace.focused_pane != pid;
+        self.workspace.focused_pane = pid;
+        if pane_changed {
+            self.sync_active_document_views();
+        }
+        let spell_hit = self.lookup_context_spell_hit(pid, click_pos);
+        let link_target = self.lookup_context_link_target(pid, click_pos);
+        self.open_overlay(ActiveOverlay::ContextMenu(Box::new(ContextMenuState {
+            pane_id: pid,
+            x: local_pos.0,
+            y: local_pos.1,
+            has_selection,
+            spell_hit,
+            link_target,
+        })));
+        Task::none()
+    }
+}

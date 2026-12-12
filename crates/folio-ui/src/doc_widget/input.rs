@@ -1,25 +1,20 @@
-//! Pointer, wheel, keyboard, clipboard, and IME event handling for `DocumentWidget`.
+//! Pure read-only Iced event-to-`DocumentSignal` translator for `DocumentWidget`.
+//!
+//! `DocumentWidget::update` never mutates `DocumentBuffer`, `LiveTabModel`, or
+//! `focused_editor_pane`. Every input event is translated into typed `DocumentSignal`
+//! messages that `FolioApp::update` applies as the sole state mutator.
 
-use super::geometry::{
-    HitTestPoint, HoverUpdate, check_trigger, find_hovered_link, update_hover_state,
-};
-use super::keystroke::{
-    DocumentMutationInfo, KeyStrokeEnv, KeyStrokeMutationSummary, KeyStrokeResult,
-    accept_active_word_ghost_in_tab, execute_key_stroke, trace_keystroke_applied,
-    trace_keystroke_event,
-};
-use super::{DocumentSignal, DocumentWidget, LiveTabModel, SelectionDragMode};
-use folio_core::{
-    BlockData, DocPos, DocumentBuffer, EditOrigin, Key, KeyStroke, word_range_at,
-};
+use super::geometry::compute_hover_update;
+use super::{DocWidgetState, DocumentImeEvent, DocumentSignal, DocumentWidget, PendingFocus};
+use folio_core::{DocPos, Key, KeyStroke};
 use iced::advanced::{Clipboard, Shell, input_method};
 use iced::keyboard::{self, key::Named};
 use iced::mouse;
 use iced::{Event, Rectangle};
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
 
 pub(super) struct UpdateContext<'a, 'b, Message> {
+    pub(super) state: &'a mut DocWidgetState,
     pub(super) bounds: Rectangle,
     pub(super) cursor: mouse::Cursor,
     pub(super) clipboard: &'a mut dyn Clipboard,
@@ -27,22 +22,50 @@ pub(super) struct UpdateContext<'a, 'b, Message> {
 }
 
 impl<Message> DocumentWidget<Message> {
+    fn is_effectively_focused(&self, state: &DocWidgetState) -> bool {
+        self.flags.is_accepts_keyboard()
+            && match state.pending_focus {
+                PendingFocus::Focused => true,
+                PendingFocus::Blurred => false,
+                PendingFocus::None => {
+                    self.focused_editor_pane.load(Ordering::Acquire) == self.pane_id
+                }
+            }
+    }
+
     pub(super) fn handle_update_event(
         &self,
         event: &Event,
         ctx: &mut UpdateContext<'_, '_, Message>,
     ) {
-        self.request_ime_if_needed(ctx.bounds, ctx.shell);
+        self.request_ime_if_needed(ctx.state, ctx.bounds, ctx.shell);
 
         match event {
             Event::Keyboard(keyboard::Event::ModifiersChanged(mods)) => {
-                if let Ok(mut tab) = self.tab.lock() {
-                    tab.current_modifiers = *mods;
+                let effective = ctx.state.pending_modifiers.or_else(|| {
+                    self.tab.lock().ok().map(|tab| tab.current_modifiers)
+                });
+                if effective.is_some_and(|cur| *mods != cur) {
+                    ctx.state.pending_modifiers = Some(*mods);
+                    ctx.shell
+                        .publish((self.on_signal)(DocumentSignal::ModifiersChanged {
+                            pane_id: self.pane_id,
+                            modifiers: *mods,
+                        }));
                 }
             }
             Event::Window(iced::window::Event::Unfocused) => {
-                if let Ok(mut tab) = self.tab.lock() {
-                    tab.current_modifiers = keyboard::Modifiers::default();
+                ctx.state.left_button_down = false;
+                ctx.state.left_press_local = None;
+                let effective = ctx.state.pending_modifiers.or_else(|| {
+                    self.tab.lock().ok().map(|tab| tab.current_modifiers)
+                });
+                if effective.is_some_and(|cur| cur != keyboard::Modifiers::default()) {
+                    ctx.state.pending_modifiers = Some(keyboard::Modifiers::default());
+                    ctx.shell
+                        .publish((self.on_signal)(DocumentSignal::WindowUnfocused {
+                            pane_id: self.pane_id,
+                        }));
                 }
             }
             Event::Window(
@@ -53,22 +76,22 @@ impl<Message> DocumentWidget<Message> {
                 self.sync_viewport_if_needed(ctx.bounds, ctx.shell);
             }
             Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
-                self.handle_wheel_scrolled(*delta, ctx.bounds, ctx.cursor, ctx.shell);
+                self.handle_wheel_scrolled(*delta, ctx);
             }
             Event::Mouse(mouse::Event::CursorMoved { position }) => {
-                self.handle_cursor_moved(*position, ctx.bounds, ctx.cursor, ctx.shell);
+                self.handle_cursor_moved(*position, ctx);
             }
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
-                self.handle_left_button_pressed(ctx.bounds, ctx.cursor, ctx.shell);
+                self.handle_left_button_pressed(ctx);
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
-                self.handle_left_button_released(ctx.shell);
+                self.handle_left_button_released(ctx);
             }
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) => {
-                self.handle_right_button_pressed(ctx.bounds, ctx.cursor, ctx.shell);
+                self.handle_right_button_pressed(ctx);
             }
             Event::InputMethod(ime_ev)
-                if self.is_keyboard_focused() && !ctx.shell.is_event_captured() =>
+                if self.is_effectively_focused(ctx.state) && !ctx.shell.is_event_captured() =>
             {
                 self.handle_ime_event(ime_ev, ctx.shell);
             }
@@ -77,7 +100,7 @@ impl<Message> DocumentWidget<Message> {
                 modifiers,
                 text,
                 ..
-            }) if self.is_keyboard_focused() && !ctx.shell.is_event_captured() => {
+            }) if self.is_effectively_focused(ctx.state) && !ctx.shell.is_event_captured() => {
                 self.handle_key_pressed(key, *modifiers, text.as_deref(), ctx);
             }
             _ => {}
@@ -88,35 +111,28 @@ impl<Message> DocumentWidget<Message> {
         if bounds.width < 1.0 || bounds.height < 1.0 {
             return;
         }
-        let needs_sync = if let Ok(mut tab) = self.tab.lock() {
+        let needs_sync = self.tab.lock().ok().is_some_and(|tab| {
             let size_changed = (tab.last_viewport_width - bounds.width).abs() > 0.5
                 || (tab.last_viewport_height - bounds.height).abs() > 0.5;
             let epoch_changed = tab.last_synced_images_epoch != tab.images_layout_epoch;
-            if size_changed {
-                tab.last_viewport_width = bounds.width;
-                tab.last_viewport_height = bounds.height;
-                tab.visible_images.clear();
-                tab.visible_videos.clear();
-                tab.visible_metadata = None;
-            }
-            if size_changed || epoch_changed {
-                tab.last_synced_images_epoch = tab.images_layout_epoch;
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        };
+            size_changed || epoch_changed
+        });
         if needs_sync {
             shell.publish((self.on_signal)(DocumentSignal::ViewportChanged {
                 pane_id: self.pane_id,
+                width: bounds.width,
+                height: bounds.height,
             }));
         }
     }
 
-    fn request_ime_if_needed(&self, bounds: Rectangle, shell: &mut Shell<'_, Message>) {
-        if !self.is_keyboard_focused() {
+    fn request_ime_if_needed(
+        &self,
+        state: &DocWidgetState,
+        bounds: Rectangle,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        if !self.is_effectively_focused(state) {
             return;
         }
         let Ok(tab) = self.tab.lock() else {
@@ -145,373 +161,224 @@ impl<Message> DocumentWidget<Message> {
     fn handle_wheel_scrolled(
         &self,
         delta: mouse::ScrollDelta,
-        bounds: Rectangle,
-        cursor: mouse::Cursor,
-        shell: &mut Shell<'_, Message>,
+        ctx: &mut UpdateContext<'_, '_, Message>,
     ) {
-        let pointer_in_pane = cursor.is_over(bounds)
-            || self
-                .tab
-                .lock()
-                .ok()
-                .is_some_and(|t| bounds.contains(t.last_pointer_window_pos));
+        let pointer_in_pane = ctx.cursor.is_over(ctx.bounds)
+            || ctx.bounds.contains(ctx.state.last_pointer_window_pos);
         if !pointer_in_pane {
             return;
         }
-        let dy = match delta {
-            mouse::ScrollDelta::Lines { y, .. } => -f64::from(y) * 54.0,
-            mouse::ScrollDelta::Pixels { y, .. } => -f64::from(y),
-        };
-        let (hovered_after, cit_hovered_after, link_hovered_after, needs_viewport_sync) =
-            if let Ok(mut tab) = self.tab.lock() {
-                let doc_handle = tab.doc.clone();
-                let sync_images = doc_handle.read(|doc| {
-                    let sync = tab.apply_scroll_delta(doc, dy, bounds.height);
-                    let vis = tab.visible_block_range(doc);
-                    if self.services.index_hub.active_doc_id() == tab.doc_id {
-                        self.services.index_hub.set_active_viewport(vis.clone());
-                        let center = vis.start + vis.len() / 2;
-                        self.services
-                            .height_worker
-                            .recenter_viewport(tab.doc_id, center);
-                    }
-                    shell.request_redraw();
-                    shell.capture_event();
-                    sync
-                });
-                tab.pending_link_click = None;
-                (
-                    tab.hovered_block.take(),
-                    tab.hovered_citation.take(),
-                    tab.hovered_link.take(),
-                    sync_images,
-                )
-            } else {
-                (None, None, None, false)
-            };
-
-        if hovered_after.is_some() {
-            shell.publish((self.on_signal)(DocumentSignal::HoverChanged {
+        ctx.shell
+            .publish((self.on_signal)(DocumentSignal::WheelScrolled {
                 pane_id: self.pane_id,
-                hovered: None,
+                delta,
+                viewport_height: ctx.bounds.height,
             }));
-        }
-        if cit_hovered_after.is_some() {
-            shell.publish((self.on_signal)(DocumentSignal::CitationHoverChanged {
-                pane_id: self.pane_id,
-                hovered: None,
-            }));
-        }
-        if link_hovered_after.is_some() {
-            shell.publish((self.on_signal)(DocumentSignal::LinkHoverChanged {
-                pane_id: self.pane_id,
-                target: None,
-            }));
-        }
-        if needs_viewport_sync {
-            shell.publish((self.on_signal)(DocumentSignal::ViewportChanged {
-                pane_id: self.pane_id,
-            }));
-        }
+        ctx.shell.request_redraw();
+        ctx.shell.capture_event();
     }
 
     fn handle_cursor_moved(
         &self,
         position: iced::Point,
-        bounds: Rectangle,
-        cursor: mouse::Cursor,
-        shell: &mut Shell<'_, Message>,
+        ctx: &mut UpdateContext<'_, '_, Message>,
     ) {
-        if let Ok(mut tab) = self.tab.lock() {
-            tab.last_pointer_window_y = position.y;
-            tab.last_pointer_window_pos = position;
-        }
+        ctx.state.last_pointer_window_pos = position;
+
         if self.flags.is_block_drag_pending() {
-            shell.publish((self.on_signal)(DocumentSignal::BlockDragMoved {
-                pane_id: self.pane_id,
-                window_y: position.y,
-            }));
-            shell.request_redraw();
-            shell.capture_event();
+            ctx.shell
+                .publish((self.on_signal)(DocumentSignal::BlockDragMoved {
+                    pane_id: self.pane_id,
+                    window_y: position.y,
+                }));
+            ctx.shell.request_redraw();
+            ctx.shell.capture_event();
             return;
         }
-        let pending_link_origin = self
-            .tab
-            .lock()
-            .ok()
-            .and_then(|t| t.pending_link_click.as_ref().map(|(_, p)| *p));
-        if let Some(press_pos) = pending_link_origin {
-            self.handle_pending_link_drag(press_pos, bounds, cursor, shell);
+
+        let Ok(tab) = self.tab.lock() else {
             return;
-        }
-        let is_dragging = self
-            .tab
-            .lock()
-            .ok()
-            .is_some_and(|t| t.drag_selection.is_some());
-        if is_dragging {
-            if let Some(abs_pos) = cursor.position() {
-                let local_x = abs_pos.x - bounds.x;
-                let local_y = abs_pos.y - bounds.y;
-                if self.handle_drag_move(local_x, local_y, bounds.width, bounds.height) {
-                    shell.publish((self.on_signal)(DocumentSignal::ViewportChanged {
-                        pane_id: self.pane_id,
-                    }));
+        };
+        if let Some((_, press_pos)) = tab.pending_link_click {
+            drop(tab);
+            if let Some(abs_pos) = ctx.cursor.position() {
+                let local_x = abs_pos.x - ctx.bounds.x;
+                let local_y = abs_pos.y - ctx.bounds.y;
+                if (local_x - press_pos.x).hypot(local_y - press_pos.y) > 4.0 {
+                    ctx.shell
+                        .publish((self.on_signal)(DocumentSignal::PointerDragged {
+                            pane_id: self.pane_id,
+                            local_x,
+                            local_y,
+                            viewport_width: ctx.bounds.width,
+                            viewport_height: ctx.bounds.height,
+                            window_pos: position,
+                        }));
+                    ctx.shell.request_redraw();
+                    ctx.shell.capture_event();
                 }
-                shell.request_redraw();
-                shell.capture_event();
             }
             return;
         }
 
-        let Some(pos) = cursor.position_in(bounds) else {
-            let cleared_link = self
-                .tab
-                .lock()
-                .ok()
-                .is_some_and(|mut t| t.hovered_link.take().is_some());
-            if cleared_link {
-                shell.publish((self.on_signal)(DocumentSignal::LinkHoverChanged {
-                    pane_id: self.pane_id,
-                    target: None,
-                }));
+        if tab.drag_selection.is_some() || ctx.state.left_button_down {
+            drop(tab);
+            if let Some(abs_pos) = ctx.cursor.position() {
+                let local_x = abs_pos.x - ctx.bounds.x;
+                let local_y = abs_pos.y - ctx.bounds.y;
+                ctx.shell
+                    .publish((self.on_signal)(DocumentSignal::PointerDragged {
+                        pane_id: self.pane_id,
+                        local_x,
+                        local_y,
+                        viewport_width: ctx.bounds.width,
+                        viewport_height: ctx.bounds.height,
+                        window_pos: position,
+                    }));
+                ctx.shell.request_redraw();
+                ctx.shell.capture_event();
+            }
+            return;
+        }
+
+        let Some(pos) = ctx.cursor.position_in(ctx.bounds) else {
+            let had_link = tab.hovered_link.is_some();
+            drop(tab);
+            if had_link {
+                ctx.shell
+                    .publish((self.on_signal)(DocumentSignal::LinkHoverChanged {
+                        pane_id: self.pane_id,
+                        target: None,
+                    }));
             }
             return;
         };
-        let hover = if let Ok(mut tab) = self.tab.lock() {
-            update_hover_state(&mut tab, pos, bounds)
-        } else {
-            HoverUpdate {
-                block: None,
-                citation: None,
-                link: None,
-            }
-        };
+
+        let hover = compute_hover_update(&tab, pos, ctx.bounds);
+        drop(tab);
+
         if let Some(hovered) = hover.block {
-            shell.publish((self.on_signal)(DocumentSignal::HoverChanged {
-                pane_id: self.pane_id,
-                hovered,
-            }));
+            ctx.shell
+                .publish((self.on_signal)(DocumentSignal::HoverChanged {
+                    pane_id: self.pane_id,
+                    hovered,
+                    pointer_window_y: position.y,
+                }));
         }
         if let Some(hovered) = hover.citation {
-            shell.publish((self.on_signal)(DocumentSignal::CitationHoverChanged {
-                pane_id: self.pane_id,
-                hovered,
-            }));
+            ctx.shell
+                .publish((self.on_signal)(DocumentSignal::CitationHoverChanged {
+                    pane_id: self.pane_id,
+                    hovered,
+                }));
         }
         if let Some(target) = hover.link {
-            shell.publish((self.on_signal)(DocumentSignal::LinkHoverChanged {
-                pane_id: self.pane_id,
-                target,
-            }));
+            ctx.shell
+                .publish((self.on_signal)(DocumentSignal::LinkHoverChanged {
+                    pane_id: self.pane_id,
+                    target,
+                }));
         }
     }
 
-    fn handle_pending_link_drag(
-        &self,
-        press_pos: iced::Point,
-        bounds: Rectangle,
-        cursor: mouse::Cursor,
-        shell: &mut Shell<'_, Message>,
-    ) {
-        let Some(abs_pos) = cursor.position() else {
-            return;
-        };
-        let local_x = abs_pos.x - bounds.x;
-        let local_y = abs_pos.y - bounds.y;
-        if (local_x - press_pos.x).hypot(local_y - press_pos.y) <= 4.0 {
-            return;
-        }
-        if let Ok(mut tab) = self.tab.lock() {
-            tab.pending_link_click = None;
-        }
-        let _ = self.handle_left_press(press_pos.x, press_pos.y, bounds.width);
-        if self.handle_drag_move(local_x, local_y, bounds.width, bounds.height) {
-            shell.publish((self.on_signal)(DocumentSignal::ViewportChanged {
-                pane_id: self.pane_id,
-            }));
-        }
-        shell.request_redraw();
-        shell.capture_event();
-    }
-
-    fn handle_left_button_pressed(
-        &self,
-        bounds: Rectangle,
-        cursor: mouse::Cursor,
-        shell: &mut Shell<'_, Message>,
-    ) {
-        if let Some(pos) = cursor.position_in(bounds) {
-            let was_focused = self
-                .focused_editor_pane
-                .swap(self.pane_id, Ordering::AcqRel)
-                == self.pane_id;
-            if !self.flags.is_focused() || !was_focused {
-                shell.publish((self.on_signal)(DocumentSignal::Focused {
+    fn handle_left_button_pressed(&self, ctx: &mut UpdateContext<'_, '_, Message>) {
+        if let Some(pos) = ctx.cursor.position_in(ctx.bounds) {
+            ctx.state.left_button_down = true;
+            ctx.state.left_press_local = Some(pos);
+            ctx.state.pending_focus = PendingFocus::Focused;
+            ctx.shell
+                .publish((self.on_signal)(DocumentSignal::LeftPressed {
                     pane_id: self.pane_id,
+                    local_x: pos.x,
+                    local_y: pos.y,
+                    viewport_width: ctx.bounds.width,
                 }));
+            ctx.shell.request_redraw();
+            ctx.shell.capture_event();
+        } else {
+            ctx.state.left_button_down = false;
+            ctx.state.left_press_local = None;
+            ctx.state.pending_focus = PendingFocus::Blurred;
+            if self.focused_editor_pane.load(Ordering::Acquire) == self.pane_id {
+                ctx.shell
+                    .publish((self.on_signal)(DocumentSignal::Blurred {
+                        pane_id: self.pane_id,
+                    }));
+                ctx.shell.request_redraw();
             }
-            let (cleared_cit, defer_link_click) = if let Ok(mut t) = self.tab.lock() {
-                let cleared_cit = t.hovered_citation.take().is_some();
-                let link_hit = (!t.current_modifiers.shift())
-                    .then(|| find_hovered_link(&t, pos))
-                    .flatten();
-                if let Some(rect) = link_hit {
-                    t.pending_link_click = Some((rect, pos));
-                    t.drag_selection = None;
-                    (cleared_cit, true)
-                } else {
-                    t.pending_link_click = None;
-                    (cleared_cit, false)
-                }
-            } else {
-                (false, false)
-            };
-            if cleared_cit {
-                shell.publish((self.on_signal)(DocumentSignal::CitationHoverChanged {
-                    pane_id: self.pane_id,
-                    hovered: None,
-                }));
-            }
-            let cleared_blocks = if defer_link_click {
-                self.tab.lock().ok().is_some_and(|mut t| {
-                    let had = !t.selected_blocks.is_empty();
-                    t.selected_blocks.clear();
-                    had
-                })
-            } else {
-                self.handle_left_press(pos.x, pos.y, bounds.width)
-            };
-            if cleared_blocks || self.flags.is_block_menu_open() {
-                shell.publish((self.on_signal)(DocumentSignal::BlockSelectionCleared {
-                    pane_id: self.pane_id,
-                }));
-            }
-            if self.focused_spell_issue.is_some() {
-                shell.publish((self.on_signal)(DocumentSignal::ClearSpellFocus {
-                    pane_id: self.pane_id,
-                }));
-            }
-            shell.request_redraw();
-            shell.capture_event();
-        } else if self
-            .focused_editor_pane
-            .compare_exchange(self.pane_id, 0, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            shell.request_redraw();
         }
     }
 
-    fn handle_left_button_released(&self, shell: &mut Shell<'_, Message>) {
-        if self.flags.is_block_drag_pending() {
-            shell.publish((self.on_signal)(DocumentSignal::BlockDragReleased {
-                pane_id: self.pane_id,
-            }));
-            shell.request_redraw();
-            shell.capture_event();
-            return;
-        }
-        let activated_link = self
+    fn handle_left_button_released(&self, ctx: &mut UpdateContext<'_, '_, Message>) {
+        let was_down = std::mem::take(&mut ctx.state.left_button_down);
+        ctx.state.left_press_local = None;
+        let (has_pending_link, has_drag_sel) = self
             .tab
             .lock()
             .ok()
-            .and_then(|mut t| t.pending_link_click.take());
-        if let Some((link_rect, _)) = activated_link {
-            shell.publish((self.on_signal)(DocumentSignal::LinkActivated {
-                pane_id: self.pane_id,
-                target: link_rect.target,
-            }));
-            shell.capture_event();
-            return;
-        }
-        let (open_block_menu_anchor, drag_ended) = self.finish_drag_selection(shell);
-        if let Some(anchor_block) = open_block_menu_anchor {
-            shell.publish((self.on_signal)(
-                DocumentSignal::BlockSelectionMenuRequested {
+            .map_or((false, false), |tab| {
+                (
+                    tab.pending_link_click.is_some(),
+                    tab.drag_selection.is_some(),
+                )
+            });
+        let block_drag_pending = self.flags.is_block_drag_pending();
+        if block_drag_pending || was_down || has_pending_link || has_drag_sel {
+            ctx.shell
+                .publish((self.on_signal)(DocumentSignal::LeftReleased {
                     pane_id: self.pane_id,
-                    anchor_block,
-                },
-            ));
-        } else if drag_ended {
-            shell.publish((self.on_signal)(DocumentSignal::SelectionChanged {
-                pane_id: self.pane_id,
-            }));
-        }
-    }
-
-    fn finish_drag_selection(&self, shell: &mut Shell<'_, Message>) -> (Option<usize>, bool) {
-        let Ok(mut tab) = self.tab.lock() else {
-            return (None, false);
-        };
-        if tab.drag_selection.take().is_none() {
-            return (None, false);
-        }
-        shell.request_redraw();
-        if !tab.selected_blocks.is_empty() {
-            let anchor = tab.selected_blocks.iter().next_back().copied();
-            if let Some(a) = anchor {
-                tab.hovered_block = Some(a);
+                }));
+            ctx.shell.request_redraw();
+            if block_drag_pending || has_pending_link {
+                ctx.shell.capture_event();
             }
-            return (anchor, true);
         }
-        if tab.session.mark == Some(tab.session.cursor) {
-            tab.session.clear_selection();
-        }
-        (None, true)
     }
 
-    fn handle_right_button_pressed(
-        &self,
-        bounds: Rectangle,
-        cursor: mouse::Cursor,
-        shell: &mut Shell<'_, Message>,
-    ) {
-        let Some(pos) = cursor.position_in(bounds) else {
+    fn handle_right_button_pressed(&self, ctx: &mut UpdateContext<'_, '_, Message>) {
+        let Some(pos) = ctx.cursor.position_in(ctx.bounds) else {
             return;
         };
-        let was_focused = self
-            .focused_editor_pane
-            .swap(self.pane_id, Ordering::AcqRel)
-            == self.pane_id;
-        if !self.flags.is_focused() || !was_focused {
-            shell.publish((self.on_signal)(DocumentSignal::Focused {
+        ctx.state.pending_focus = PendingFocus::Focused;
+        ctx.shell
+            .publish((self.on_signal)(DocumentSignal::RightPressed {
                 pane_id: self.pane_id,
+                local_x: pos.x,
+                local_y: pos.y,
+                window_x: ctx.bounds.x + pos.x,
+                window_y: ctx.bounds.y + pos.y,
+                viewport_width: ctx.bounds.width,
             }));
-        }
-        let (has_selection, click_pos) = self.handle_right_press(pos.x, pos.y, bounds.width);
-        shell.request_redraw();
-        shell.publish((self.on_signal)(DocumentSignal::ContextMenuRequested {
-            pane_id: self.pane_id,
-            window_x: bounds.x + pos.x,
-            window_y: bounds.y + pos.y,
-            has_selection,
-            click_pos,
-        }));
-        shell.capture_event();
+        ctx.shell.request_redraw();
+        ctx.shell.capture_event();
     }
 
     fn handle_ime_event(&self, ime_ev: &input_method::Event, shell: &mut Shell<'_, Message>) {
         match ime_ev {
             input_method::Event::Preedit(text, _) => {
-                if let Ok(mut tab) = self.tab.lock() {
-                    tab.ime_preedit = (!text.is_empty()).then(|| text.clone());
-                    shell.request_redraw();
-                    shell.capture_event();
-                }
+                shell.publish((self.on_signal)(DocumentSignal::Ime {
+                    pane_id: self.pane_id,
+                    event: DocumentImeEvent::Preedit((!text.is_empty()).then(|| text.clone())),
+                }));
+                shell.request_redraw();
+                shell.capture_event();
             }
             input_method::Event::Commit(text) => {
                 if !text.is_empty() {
-                    self.apply_text_insert(text, shell);
+                    shell.publish((self.on_signal)(DocumentSignal::Ime {
+                        pane_id: self.pane_id,
+                        event: DocumentImeEvent::Commit(text.clone()),
+                    }));
                     shell.request_redraw();
                     shell.capture_event();
                 }
             }
             input_method::Event::Closed => {
-                if let Ok(mut tab) = self.tab.lock() {
-                    tab.ime_preedit = None;
-                    shell.request_redraw();
-                }
+                shell.publish((self.on_signal)(DocumentSignal::Ime {
+                    pane_id: self.pane_id,
+                    event: DocumentImeEvent::Closed,
+                }));
+                shell.request_redraw();
             }
             input_method::Event::Opened => {}
         }
@@ -524,16 +391,29 @@ impl<Message> DocumentWidget<Message> {
         text: Option<&str>,
         ctx: &mut UpdateContext<'_, '_, Message>,
     ) {
-        let (cleared_cit, has_pending_prefix) = if let Ok(mut tab) = self.tab.lock() {
-            tab.current_modifiers = modifiers;
-            (
-                tab.hovered_citation.take().is_some(),
-                tab.keymap.pending_prefix().is_some(),
-            )
-        } else {
-            (false, false)
-        };
-        if cleared_cit {
+        let (mods_changed, had_hovered_cit, has_pending_prefix, can_accept_ghost) =
+            self.tab.lock().ok().map_or((false, false, false, false), |tab| {
+                let ghost_ready = tab.active_word_ghost.as_ref().is_some_and(|g| {
+                    tab.session.selection().is_none()
+                        && tab.session.cursor == DocPos::new(g.block, g.word_raw_range.end)
+                });
+                (
+                    modifiers != tab.current_modifiers,
+                    tab.hovered_citation.is_some(),
+                    tab.keymap.pending_prefix().is_some(),
+                    ghost_ready,
+                )
+            });
+
+        if mods_changed {
+            ctx.state.pending_modifiers = Some(modifiers);
+            ctx.shell
+                .publish((self.on_signal)(DocumentSignal::ModifiersChanged {
+                    pane_id: self.pane_id,
+                    modifiers,
+                }));
+        }
+        if had_hovered_cit {
             ctx.shell
                 .publish((self.on_signal)(DocumentSignal::CitationHoverChanged {
                     pane_id: self.pane_id,
@@ -548,8 +428,19 @@ impl<Message> DocumentWidget<Message> {
         }
         if !has_pending_prefix
             && !self.flags.is_autocomplete_open()
-            && self.handle_shortcut_key(key, modifiers, ctx.shell)
+            && matches!(key, keyboard::Key::Named(Named::Tab))
+            && !modifiers.shift()
+            && !modifiers.control()
+            && !modifiers.alt()
+            && !modifiers.logo()
+            && can_accept_ghost
         {
+            ctx.shell
+                .publish((self.on_signal)(DocumentSignal::AcceptWordGhost {
+                    pane_id: self.pane_id,
+                }));
+            ctx.shell.request_redraw();
+            ctx.shell.capture_event();
             return;
         }
 
@@ -557,18 +448,16 @@ impl<Message> DocumentWidget<Message> {
             return;
         };
 
-        let message_typing = self.flags.is_message_typing();
-        trace_keystroke_event(message_typing, stroke);
-        if message_typing {
-            ctx.shell.request_redraw();
-            ctx.shell
-                .publish((self.on_signal)(DocumentSignal::KeyStroke {
-                    pane_id: self.pane_id,
-                    stroke,
-                }));
-        } else {
-            self.handle_key_stroke(stroke, ctx);
-        }
+        let external_clipboard = needs_clipboard_read(stroke)
+            .then(|| ctx.clipboard.read(iced::advanced::clipboard::Kind::Standard))
+            .flatten();
+        ctx.shell.request_redraw();
+        ctx.shell
+            .publish((self.on_signal)(DocumentSignal::KeyStroke {
+                pane_id: self.pane_id,
+                stroke,
+                external_clipboard,
+            }));
         ctx.shell.capture_event();
     }
 
@@ -596,372 +485,11 @@ impl<Message> DocumentWidget<Message> {
         shell.capture_event();
         true
     }
-
-    fn handle_shortcut_key(
-        &self,
-        key: &keyboard::Key,
-        modifiers: keyboard::Modifiers,
-        shell: &mut Shell<'_, Message>,
-    ) -> bool {
-        if matches!(key, keyboard::Key::Named(Named::Tab))
-            && !modifiers.shift()
-            && !modifiers.control()
-            && !modifiers.alt()
-            && !modifiers.logo()
-            && self.try_accept_active_word_ghost(shell)
-        {
-            shell.capture_event();
-            return true;
-        }
-        false
-    }
-
-    fn handle_left_press(&self, local_x: f32, local_y: f32, viewport_width: f32) -> bool {
-        let Ok(mut tab) = self.tab.lock() else {
-            return false;
-        };
-        let doc_handle = tab.doc.clone();
-        doc_handle.edit(EditOrigin::User, |doc| {
-            let had_block_sel = !tab.selected_blocks.is_empty();
-            tab.selected_blocks.clear();
-
-            let prev_block = tab.session.cursor.block;
-            tab.session.reset_kill_yank_chain();
-            let pos = self.hit_test_pos(
-                doc,
-                &tab,
-                HitTestPoint {
-                    local_x,
-                    local_y,
-                    viewport_width,
-                },
-            );
-            tab.preferred_visual_x = None;
-
-            // Detect double-click (word) and triple-click (whole block).
-            let now = Instant::now();
-            let is_multi = tab.last_click_time.is_some_and(|t| {
-                now.duration_since(t) <= Duration::from_millis(500)
-                    && (local_x - tab.last_click_pos.0).hypot(local_y - tab.last_click_pos.1) <= 6.0
-            });
-            tab.click_streak = if is_multi {
-                (tab.click_streak % 3) + 1
-            } else {
-                1
-            };
-            tab.last_click_time = Some(now);
-            tab.last_click_pos = (local_x, local_y);
-
-            if tab.current_modifiers.shift() {
-                tab.session.ensure_shift_mark();
-                let anchor = tab.session.mark.unwrap_or(tab.session.cursor);
-                if pos.block != anchor.block {
-                    select_block_range(&mut tab, anchor.block, pos.block);
-                } else {
-                    tab.session.cursor = pos;
-                }
-                tab.drag_selection = Some(SelectionDragMode::Char(anchor));
-            } else {
-                match tab.click_streak {
-                    2 => {
-                        let text = doc.block_text(pos.block).into_owned();
-                        let wr = word_range_at(&text, pos.offset);
-                        tab.session.mark = Some(DocPos::new(pos.block, wr.start));
-                        tab.session.mark_from_shift = true;
-                        tab.session.cursor = DocPos::new(pos.block, wr.end);
-                        tab.drag_selection = Some(SelectionDragMode::Word {
-                            block: pos.block,
-                            anchor: wr,
-                        });
-                    }
-                    3 => {
-                        let len = doc.block_text_len(pos.block);
-                        tab.session.mark = Some(DocPos::new(pos.block, 0));
-                        tab.session.mark_from_shift = true;
-                        tab.session.cursor = DocPos::new(pos.block, len);
-                        tab.drag_selection = Some(SelectionDragMode::Block {
-                            anchor_block: pos.block,
-                        });
-                    }
-                    _ => {
-                        tab.session.cursor = pos;
-                        tab.session.clear_selection();
-                        tab.drag_selection = Some(SelectionDragMode::Char(pos));
-                    }
-                }
-            }
-
-            if tab.session.cursor.block != prev_block && prev_block < doc.block_count() {
-                doc.commit_transient_edit(prev_block);
-            }
-            tab.active_word_ghost = self.services.predict_active_ghost(
-                doc,
-                &tab.session,
-                self.flags.is_spellcheck_enabled() && !self.flags.is_autocomplete_open(),
-            );
-            had_block_sel && tab.selected_blocks.is_empty()
-        })
-    }
-
-    fn handle_drag_move(
-        &self,
-        local_x: f32,
-        local_y: f32,
-        viewport_width: f32,
-        viewport_height: f32,
-    ) -> bool {
-        let Ok(mut tab) = self.tab.lock() else {
-            return false;
-        };
-        let Some(mode) = tab.drag_selection.clone() else {
-            return false;
-        };
-        let prev_scroll = tab.scroll_y;
-        let doc_handle = tab.doc.clone();
-        doc_handle.read(|doc| {
-            // Gentle edge auto-scroll when dragging past top/bottom of viewport.
-            if local_y < 16.0 {
-                tab.scroll_y = (tab.scroll_y - 24.0).max(0.0);
-            } else if local_y > viewport_height - 16.0 {
-                let max_s = (doc.total_height() - f64::from(viewport_height) + 200.0).max(0.0);
-                tab.scroll_y = (tab.scroll_y + 24.0).min(max_s);
-            }
-
-            let pos = self.hit_test_pos(
-                doc,
-                &tab,
-                HitTestPoint {
-                    local_x,
-                    local_y: local_y.clamp(0.0, viewport_height),
-                    viewport_width,
-                },
-            );
-
-            apply_selection_drag_mode(&mut tab, doc, mode, pos);
-        });
-        (tab.scroll_y - prev_scroll).abs() > 0.01
-    }
-
-    fn handle_right_press(
-        &self,
-        local_x: f32,
-        local_y: f32,
-        viewport_width: f32,
-    ) -> (bool, DocPos) {
-        let Ok(mut tab) = self.tab.lock() else {
-            return (false, DocPos::new(0, 0));
-        };
-        let doc_handle = tab.doc.clone();
-        doc_handle.read(|doc| {
-            let pos = self.hit_test_pos(
-                doc,
-                &tab,
-                HitTestPoint {
-                    local_x,
-                    local_y,
-                    viewport_width,
-                },
-            );
-            let inside_existing = tab
-                .session
-                .selection()
-                .is_some_and(|sel| pos >= sel.start && pos <= sel.end);
-            if !inside_existing {
-                tab.session.cursor = pos;
-                tab.session.clear_selection();
-            }
-            (tab.session.selection().is_some(), pos)
-        })
-    }
-
-    fn try_accept_active_word_ghost(&self, shell: &mut Shell<'_, Message>) -> bool {
-        let Ok(mut tab) = self.tab.lock() else {
-            return false;
-        };
-        let Some(mutation) = accept_active_word_ghost_in_tab(
-            &mut tab,
-            &self.services,
-            self.flags.is_typewriter_scroll(),
-        ) else {
-            return false;
-        };
-        drop(tab);
-
-        shell.request_redraw();
-        shell.publish((self.on_signal)(mutation.into_signal(self.pane_id)));
-        true
-    }
-
-    fn apply_text_insert(&self, text: &str, shell: &mut Shell<'_, Message>) {
-        let Ok(mut tab) = self.tab.lock() else {
-            return;
-        };
-        tab.ime_preedit = None;
-        tab.preferred_visual_x = None;
-        let doc_handle = tab.doc.clone();
-        let result = doc_handle.edit(EditOrigin::User, |doc| {
-            let cur = doc.clamp_pos(tab.session.cursor);
-            if matches!(
-                doc.block(cur.block).data,
-                BlockData::BibliographyEntry { .. }
-            ) {
-                return None;
-            }
-            tab.session.insert_text(doc, text);
-            if !self.flags.is_typewriter_scroll() {
-                tab.scroll_caret_into_view(doc);
-            }
-            let trigger = check_trigger(doc, tab.session.cursor);
-            tab.active_word_ghost = self.services.predict_active_ghost(
-                doc,
-                &tab.session,
-                self.flags.is_spellcheck_enabled() && trigger.is_none(),
-            );
-            let vis = tab.visible_block_range(doc);
-            self.services.index_hub.set_active_viewport(vis);
-            Some((
-                trigger,
-                DocumentMutationInfo::from_edit(&tab, doc),
-                tab.last_caret_rect,
-            ))
-        });
-        drop(tab);
-
-        let Some((trigger, mutation, caret_rect)) = result else {
-            return;
-        };
-        if trigger.is_some() || self.flags.is_autocomplete_open() {
-            shell.publish((self.on_signal)(DocumentSignal::CitationTriggerChanged {
-                pane_id: self.pane_id,
-                trigger,
-                caret_rect,
-            }));
-        }
-        shell.publish((self.on_signal)(mutation.into_signal(self.pane_id)));
-    }
-
-    fn handle_key_stroke(&self, stroke: KeyStroke, ctx: &mut UpdateContext<'_, '_, Message>) {
-        let Ok(mut tab) = self.tab.lock() else {
-            return;
-        };
-        let mut env = KeyStrokeEnv {
-            services: &self.services,
-            typo: &self.typo,
-            viewport_width: ctx.bounds.width,
-            autocomplete_open: self.flags.is_autocomplete_open(),
-            spellcheck_enabled: self.flags.is_spellcheck_enabled(),
-            typewriter_scroll: self.flags.is_typewriter_scroll(),
-            clipboard: Some(ctx.clipboard),
-            clipboard_write: None,
-        };
-        let result = execute_key_stroke(&mut tab, stroke, &mut env);
-        drop(tab);
-        trace_keystroke_applied();
-
-        match result {
-            KeyStrokeResult::IsearchHandled { isearch_query } => {
-                ctx.shell.request_redraw();
-                ctx.shell
-                    .publish((self.on_signal)(DocumentSignal::StatusChanged {
-                        pane_id: self.pane_id,
-                        prefix: None,
-                        isearch_query,
-                    }));
-            }
-            KeyStrokeResult::Applied(summary) => {
-                self.publish_key_stroke_signals(summary, ctx.shell);
-            }
-        }
-    }
-
-    fn publish_key_stroke_signals(
-        &self,
-        summary: KeyStrokeMutationSummary,
-        shell: &mut Shell<'_, Message>,
-    ) {
-        shell.request_redraw();
-
-        if self.focused_spell_issue.is_some() {
-            shell.publish((self.on_signal)(DocumentSignal::ClearSpellFocus {
-                pane_id: self.pane_id,
-            }));
-        }
-        if summary.cleared_block_sel {
-            shell.publish((self.on_signal)(DocumentSignal::BlockSelectionCleared {
-                pane_id: self.pane_id,
-            }));
-        }
-        if summary.selection_changed {
-            shell.publish((self.on_signal)(DocumentSignal::SelectionChanged {
-                pane_id: self.pane_id,
-            }));
-        }
-        if let Some(command) = summary.app_cmd {
-            shell.publish((self.on_signal)(DocumentSignal::AppCommand {
-                pane_id: self.pane_id,
-                command,
-            }));
-        }
-        if summary.had_prefix != summary.now_prefix
-            || summary.had_isearch != summary.isearch_q.is_some()
-            || summary.isearch_q.is_some()
-        {
-            shell.publish((self.on_signal)(DocumentSignal::StatusChanged {
-                pane_id: self.pane_id,
-                prefix: summary.now_prefix,
-                isearch_query: summary.isearch_q,
-            }));
-        }
-        if let Some(trigger) = summary.trigger_update {
-            shell.publish((self.on_signal)(DocumentSignal::CitationTriggerChanged {
-                pane_id: self.pane_id,
-                trigger,
-                caret_rect: summary.caret_rect,
-            }));
-        }
-        if let Some(m) = summary.mutation {
-            shell.publish((self.on_signal)(m.into_signal(self.pane_id)));
-        }
-    }
 }
 
-impl LiveTabModel {
-    /// Applies vertical scroll `dy` clamped to document bounds and shifts cached visible rects.
-    /// Returns `true` when `scroll_y` actually moved.
-    pub(crate) fn apply_scroll_delta(
-        &mut self,
-        doc: &DocumentBuffer,
-        dy: f64,
-        viewport_height: f32,
-    ) -> bool {
-        let old_scroll = self.scroll_y;
-        let max_scroll = (doc.total_height() - f64::from(viewport_height) + 200.0).max(0.0);
-        self.scroll_y = (self.scroll_y + dy).clamp(0.0, max_scroll);
-        let applied_dy = (self.scroll_y - old_scroll) as f32;
-        if applied_dy.abs() <= 0.01 {
-            return false;
-        }
-        for img in &mut self.visible_images {
-            img.y -= applied_dy;
-        }
-        for vid in &mut self.visible_videos {
-            vid.y -= applied_dy;
-        }
-        if let Some(ref mut meta) = self.visible_metadata {
-            meta.y -= applied_dy;
-        }
-        for br in &mut self.visible_blocks {
-            br.y -= applied_dy;
-            br.grip_y -= applied_dy;
-        }
-        for cit in &mut self.visible_citations {
-            cit.y -= applied_dy;
-        }
-        for link in &mut self.visible_links {
-            link.y -= applied_dy;
-        }
-        true
-    }
+fn needs_clipboard_read(stroke: KeyStroke) -> bool {
+    (stroke.mods.ctrl() || stroke.mods.meta())
+        && matches!(stroke.key, Key::Char('v' | 'V' | 'y' | 'Y'))
 }
 
 fn translate_iced_key(
@@ -1011,71 +539,4 @@ fn translate_iced_key(
     };
 
     Some(KeyStroke::new(k, m))
-}
-
-fn select_block_range(tab: &mut LiveTabModel, anchor_block: usize, target_block: usize) {
-    let lo = anchor_block.min(target_block);
-    let hi = anchor_block.max(target_block);
-    tab.selected_blocks = (lo..=hi).collect();
-    tab.session.clear_selection();
-    tab.session.cursor = DocPos::new(target_block, 0);
-}
-
-fn apply_selection_drag_mode(
-    tab: &mut LiveTabModel,
-    doc: &DocumentBuffer,
-    mode: SelectionDragMode,
-    pos: DocPos,
-) {
-    match mode {
-        SelectionDragMode::Char(anchor) => {
-            if pos.block != anchor.block {
-                // Dragging across block boundaries promotes cleanly to whole-block selection
-                // so releasing opens the Block Action Menu just like Shift-clicking handles.
-                select_block_range(tab, anchor.block, pos.block);
-                return;
-            }
-            tab.selected_blocks.clear();
-            if pos != anchor {
-                tab.session.mark = Some(anchor);
-                tab.session.mark_from_shift = true;
-                tab.session.cursor = pos;
-            } else {
-                tab.session.cursor = pos;
-                tab.session.clear_selection();
-            }
-        }
-        SelectionDragMode::Word { block, anchor } => {
-            if pos.block != block {
-                select_block_range(tab, block, pos.block);
-                return;
-            }
-            tab.selected_blocks.clear();
-            let text = doc.block_text(pos.block).into_owned();
-            let cur_wr = word_range_at(&text, pos.offset);
-            let anchor_start = DocPos::new(block, anchor.start);
-            let anchor_end = DocPos::new(block, anchor.end);
-            let cur_start = DocPos::new(pos.block, cur_wr.start);
-            let cur_end = DocPos::new(pos.block, cur_wr.end);
-            if cur_end >= anchor_end {
-                tab.session.mark = Some(anchor_start);
-                tab.session.cursor = cur_end;
-            } else {
-                tab.session.mark = Some(anchor_end);
-                tab.session.cursor = cur_start;
-            }
-            tab.session.mark_from_shift = true;
-        }
-        SelectionDragMode::Block { anchor_block } => {
-            if pos.block != anchor_block {
-                select_block_range(tab, anchor_block, pos.block);
-                return;
-            }
-            tab.selected_blocks.clear();
-            let hi_len = doc.block_text_len(anchor_block);
-            tab.session.mark = Some(DocPos::new(anchor_block, 0));
-            tab.session.cursor = DocPos::new(anchor_block, hi_len);
-            tab.session.mark_from_shift = true;
-        }
-    }
 }

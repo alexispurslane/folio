@@ -34,11 +34,6 @@ impl FolioApp {
         self.open_path_in_pane(pane, path)
     }
 
-    /// Enables or disables message-routed typing (`DocumentSignal::KeyStroke`) for A/B benchmarks and parity tests.
-    pub fn set_message_typing_for_test(&mut self, enabled: bool) {
-        self.input.message_typing = enabled;
-    }
-
     /// Seeds visible link rectangles on the active tab model for headless simulator click/hover tests.
     pub fn set_visible_links_for_tests(&mut self, links: Vec<crate::render_list::VisibleLinkRect>) {
         if let Some(tab_arc) = self.active_tab_model()
@@ -684,7 +679,13 @@ impl FolioApp {
             accept_active_word_ghost_in_tab(&mut tab, &self.services, self.settings.typewriter_scroll)
         };
         if let Some(m) = mutation {
-            let _ = self.update(Message::Document(m.into_signal(pane_id.0)));
+            let _ = self.update(Message::Document(DocumentSignal::DocumentMutated {
+                pane_id: pane_id.0,
+                doc_id: m.doc_id,
+                version: m.version,
+                word_count: m.word_count,
+                block_count: m.block_count,
+            }));
             return true;
         }
         false

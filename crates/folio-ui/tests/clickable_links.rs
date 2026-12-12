@@ -435,7 +435,7 @@ fn simulator_hover_click_and_drag_on_visible_link_rect_distinguish_navigation_fr
         assert!(sim.find("https://folio.dev/docs").is_ok());
     }
 
-    // 2. Plain single click (press + release without drag) emits LinkActivated.
+    // 2. Plain single click (press + release without drag) routes LeftPressed + LeftReleased and activates the link.
     let mut click_msgs = Vec::new();
     {
         let mut sim = Simulator::with_size(
@@ -451,12 +451,13 @@ fn simulator_hover_click_and_drag_on_visible_link_rect_distinguish_navigation_fr
         click_msgs.extend(sim.into_messages());
     }
     assert!(
-        click_msgs.iter().any(|m| matches!(
-            m,
-            Message::Document(DocumentSignal::LinkActivated { target, .. })
-                if target == "https://folio.dev/docs"
-        )),
-        "plain click on unfocused link must emit LinkActivated, got {click_msgs:?}"
+        click_msgs
+            .iter()
+            .any(|m| matches!(m, Message::Document(DocumentSignal::LeftPressed { .. })))
+            && click_msgs
+                .iter()
+                .any(|m| matches!(m, Message::Document(DocumentSignal::LeftReleased { .. }))),
+        "plain click on unfocused link must emit LeftPressed + LeftReleased, got {click_msgs:?}"
     );
     for m in click_msgs {
         let _ = app.update(m);
@@ -466,7 +467,7 @@ fn simulator_hover_click_and_drag_on_visible_link_rect_distinguish_navigation_fr
         &["https://folio.dev/docs"]
     );
 
-    // 3. Click-and-drag across the link (> 4 px) must select text and NOT emit LinkActivated.
+    // 3. Click-and-drag across the link (> 4 px) must select text and NOT activate the link.
     let drag_end = Point::new(link_center.x + 48.0, link_center.y);
     let mut drag_msgs = Vec::new();
     {
@@ -486,11 +487,13 @@ fn simulator_hover_click_and_drag_on_visible_link_rect_distinguish_navigation_fr
         ]);
         drag_msgs.extend(sim.into_messages());
     }
-    assert!(
-        !drag_msgs
-            .iter()
-            .any(|m| matches!(m, Message::Document(DocumentSignal::LinkActivated { .. }))),
-        "dragging across a link must cancel link activation and select instead, got {drag_msgs:?}"
+    for m in drag_msgs {
+        let _ = app.update(m);
+    }
+    assert_eq!(
+        opened_external.lock().unwrap().as_slice(),
+        &["https://folio.dev/docs"],
+        "dragging across a link must cancel link activation and select instead"
     );
 }
 

@@ -60,8 +60,8 @@ pub use spell_minimap::{
 };
 
 pub use doc_widget::{
-    DocumentSignal, DocumentWidget, DocumentWidgetFlags, LiveTabModel, SharedRenderServices,
-    UnclampedPin,
+    DocumentImeEvent, DocumentSignal, DocumentWidget, DocumentWidgetFlags, LiveTabModel,
+    SharedRenderServices, UnclampedPin,
 };
 pub use render_list::{
     BlockQuadStyleKey, CachedBlockQuads, DOCUMENT_TOP_PADDING_PX, DocumentFrameParams,

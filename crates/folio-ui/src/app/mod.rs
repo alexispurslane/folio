@@ -6,6 +6,7 @@
 mod app_state;
 mod block_export;
 mod citations_ops;
+mod doc_signals;
 mod document_ops;
 mod inspector_view;
 mod link_ops;
@@ -1060,7 +1061,6 @@ impl FolioApp {
                 shift_held: false,
                 active_prefix: None,
                 active_isearch: None,
-                message_typing: env_flag_enabled("FOLIO_MESSAGE_TYPING"),
             },
             test_hooks: TestHooks::default(),
             words_typed_today: cite.words_typed_today,
@@ -1287,11 +1287,4 @@ impl FolioApp {
 
         Subscription::batch(subs)
     }
-}
-
-fn env_flag_enabled(name: &str) -> bool {
-    std::env::var(name).ok().is_some_and(|v| {
-        let trimmed = v.trim();
-        trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
-    })
 }

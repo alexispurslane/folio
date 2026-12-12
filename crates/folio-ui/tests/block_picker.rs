@@ -496,6 +496,7 @@ fn clicking_rendered_left_drag_gripper_over_document_canvas_opens_block_menu() {
     let _ = app.update(Message::Document(DocumentSignal::HoverChanged {
         pane_id: pane.0,
         hovered: Some(br),
+        pointer_window_y: 0.0,
     }));
 
     let click_msgs: Vec<Message> = {
@@ -534,6 +535,7 @@ fn clicking_rendered_left_drag_gripper_over_document_canvas_opens_block_menu() {
     let _ = app.update(Message::Document(DocumentSignal::HoverChanged {
         pane_id: pane.0,
         hovered: Some(br),
+        pointer_window_y: 0.0,
     }));
     let (grip_center, press_msgs): (iced::Point, Vec<Message>) = {
         let mut sim = Simulator::with_size(

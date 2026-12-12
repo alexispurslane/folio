@@ -1,23 +1,15 @@
-//! Shared keystroke execution and opt-in nanosecond keystroke-to-draw tracing.
-//!
-//! Both `DocumentWidget::update` (direct mode) and `FolioApp::update` (`FOLIO_MESSAGE_TYPING=1`
-//! message-routed mode) execute `execute_key_stroke` so both paths share identical semantics.
+//! Keystroke execution helpers invoked from `FolioApp::update`.
 
 use super::geometry::{
     VerticalMove, check_trigger, is_buffer_mutating_command, move_visual_vertical_in_tab,
     selected_blocks_to_markdown,
 };
-use super::{DocumentSignal, LiveTabModel, SharedRenderServices};
+use super::{LiveTabModel, SharedRenderServices};
 use folio_core::{
     BlockData, CitationTrigger, CommandEffect, DocPos, DocumentBuffer, EditOrigin, EditorCommand,
     Key, KeyOutcome, KeyPrefix, KeyStroke,
 };
 use folio_typo::{Rect, TypographyConfig};
-use iced::advanced::Clipboard;
-use std::fs::File;
-use std::io::{BufWriter, Write};
-use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
 
 pub(crate) struct DocumentMutationInfo {
     pub(crate) doc_id: u64,
@@ -35,16 +27,6 @@ impl DocumentMutationInfo {
             block_count: doc.non_empty_block_count(),
         }
     }
-
-    pub(crate) fn into_signal(self, pane_id: u64) -> DocumentSignal {
-        DocumentSignal::DocumentMutated {
-            pane_id,
-            doc_id: self.doc_id,
-            version: self.version,
-            word_count: self.word_count,
-            block_count: self.block_count,
-        }
-    }
 }
 
 pub(crate) struct KeyStrokeEnv<'a> {
@@ -54,17 +36,13 @@ pub(crate) struct KeyStrokeEnv<'a> {
     pub(crate) autocomplete_open: bool,
     pub(crate) spellcheck_enabled: bool,
     pub(crate) typewriter_scroll: bool,
-    pub(crate) clipboard: Option<&'a mut dyn Clipboard>,
+    pub(crate) external_clipboard: Option<String>,
     pub(crate) clipboard_write: Option<String>,
 }
 
 impl KeyStrokeEnv<'_> {
     fn write_clipboard(&mut self, text: String) {
-        if let Some(cb) = self.clipboard.as_deref_mut() {
-            cb.write(iced::advanced::clipboard::Kind::Standard, text);
-        } else {
-            self.clipboard_write = Some(text);
-        }
+        self.clipboard_write = Some(text);
     }
 }
 
@@ -372,8 +350,7 @@ fn handle_yank(doc: &mut DocumentBuffer, tab: &mut LiveTabModel, env: &mut KeySt
     // `interprogram-paste-function` semantics) before yanking. When pasting a
     // single-line link into active `[@` citation autocomplete, strip trailing
     // newlines/spaces so the trigger does not split across blocks.
-    if let Some(cb) = env.clipboard.as_deref_mut()
-        && let Some(raw_clip) = cb.read(iced::advanced::clipboard::Kind::Standard)
+    if let Some(raw_clip) = env.external_clipboard.take()
         && !raw_clip.is_empty()
     {
         let clip = if env.autocomplete_open && !raw_clip.trim().contains('\n') {
@@ -470,123 +447,5 @@ fn execute_editor_command(
             None
         }
         CommandEffect::AppAction(action) => Some(action),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Opt-in keystroke-to-draw nanosecond tracer (`FOLIO_KEYSTROKE_TRACE=<csv>`)
-// ---------------------------------------------------------------------------
-
-struct PendingKeystrokeTrace {
-    seq: u64,
-    mode: &'static str,
-    key_desc: String,
-    t_event_ns: u64,
-    t_applied_ns: Option<u64>,
-}
-
-struct TracerInner {
-    next_seq: u64,
-    pending: Option<PendingKeystrokeTrace>,
-    writer: BufWriter<File>,
-}
-
-struct KeystrokeTracer {
-    origin: Instant,
-    inner: Mutex<TracerInner>,
-}
-
-static KEYSTROKE_TRACER: OnceLock<Option<KeystrokeTracer>> = OnceLock::new();
-
-fn tracer() -> Option<&'static KeystrokeTracer> {
-    KEYSTROKE_TRACER
-        .get_or_init(|| {
-            let path = std::env::var_os("FOLIO_KEYSTROKE_TRACE")?;
-            if path.is_empty() {
-                return None;
-            }
-            let file = File::create(path).ok()?;
-            let mut writer = BufWriter::new(file);
-            let _ = writeln!(writer, "seq,mode,key,event_to_apply_us,event_to_draw_us");
-            let _ = writer.flush();
-            Some(KeystrokeTracer {
-                origin: Instant::now(),
-                inner: Mutex::new(TracerInner {
-                    next_seq: 0,
-                    pending: None,
-                    writer,
-                }),
-            })
-        })
-        .as_ref()
-}
-
-fn format_key_desc(stroke: KeyStroke) -> String {
-    let mut prefix = String::new();
-    if stroke.mods.ctrl() {
-        prefix.push_str("C-");
-    }
-    if stroke.mods.alt() {
-        prefix.push_str("M-");
-    }
-    if stroke.mods.meta() {
-        prefix.push_str("S-");
-    }
-    match stroke.key {
-        Key::Char(',') => format!("{prefix}comma"),
-        Key::Char('\n') => format!("{prefix}newline"),
-        Key::Char(c) => format!("{prefix}{c}"),
-        other => format!("{prefix}{other:?}"),
-    }
-}
-
-pub(crate) fn trace_keystroke_event(message_typing: bool, stroke: KeyStroke) {
-    let Some(t) = tracer() else {
-        return;
-    };
-    let t_event_ns = t.origin.elapsed().as_nanos() as u64;
-    if let Ok(mut inner) = t.inner.lock() {
-        let seq = inner.next_seq;
-        inner.next_seq += 1;
-        inner.pending = Some(PendingKeystrokeTrace {
-            seq,
-            mode: if message_typing { "message" } else { "direct" },
-            key_desc: format_key_desc(stroke),
-            t_event_ns,
-            t_applied_ns: None,
-        });
-    }
-}
-
-pub(crate) fn trace_keystroke_applied() {
-    let Some(t) = tracer() else {
-        return;
-    };
-    let t_applied_ns = t.origin.elapsed().as_nanos() as u64;
-    if let Ok(mut inner) = t.inner.lock()
-        && let Some(ref mut pending) = inner.pending
-    {
-        pending.t_applied_ns = Some(t_applied_ns);
-    }
-}
-
-pub(crate) fn trace_keystroke_draw_done() {
-    let Some(t) = tracer() else {
-        return;
-    };
-    let t_draw_done_ns = t.origin.elapsed().as_nanos() as u64;
-    if let Ok(mut inner) = t.inner.lock()
-        && inner.pending.as_ref().is_some_and(|p| p.t_applied_ns.is_some())
-        && let Some(pending) = inner.pending.take()
-        && let Some(t_applied_ns) = pending.t_applied_ns
-    {
-        let event_to_apply_us = t_applied_ns.saturating_sub(pending.t_event_ns) as f64 / 1_000.0;
-        let event_to_draw_us = t_draw_done_ns.saturating_sub(pending.t_event_ns) as f64 / 1_000.0;
-        let _ = writeln!(
-            inner.writer,
-            "{},{},{},{:.3},{:.3}",
-            pending.seq, pending.mode, pending.key_desc, event_to_apply_us, event_to_draw_us
-        );
-        let _ = inner.writer.flush();
     }
 }

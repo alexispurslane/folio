@@ -1,15 +1,15 @@
-//! Document lifecycle operations, image caching, context commands, and `DocumentSignal` routing.
+//! Document lifecycle operations, image caching, and context commands.
 
 use super::citations_ops::StoreWriteOp;
 use super::widgets::load_document_from_text;
 use super::{
-    ActiveOverlay, BlockMenuState, CachedImage, ContextMenuState, ExportFormat, FolioApp,
-    KillRingPickerState, LeftDrawer, Message, OpenDocument, RightDrawer,
+    ActiveOverlay, CachedImage, ExportFormat, FolioApp, KillRingPickerState, LeftDrawer, Message,
+    OpenDocument, RightDrawer,
 };
 use crate::doc_map::{
     DocumentMapCamera, DocumentMapMatches, DocumentMapSource, VIRTUAL_WINDOW_BLOCK_THRESHOLD,
 };
-use crate::doc_widget::{DocumentSignal, DocumentWidget, LiveTabModel};
+use crate::doc_widget::{DocumentWidget, LiveTabModel};
 use crate::render_list::{
     VisibleImageRect, VisibleMetadataRect, VisibleVideoRect, compute_image_display_rect,
 };
@@ -20,7 +20,7 @@ use folio_cite::{
     export_markdown,
 };
 use folio_core::{
-    BlockData, CommandEffect, DocPos, DocumentBuffer, EditOrigin, EditorCommand, SharedDocument,
+    BlockData, CommandEffect, DocumentBuffer, EditOrigin, EditorCommand, SharedDocument,
     extract_headings,
 };
 use folio_typo::clamped_frame_typography;
@@ -466,221 +466,6 @@ impl FolioApp {
         if let Some(s) = copied_text {
             return clipboard::write(s);
         }
-        Task::none()
-    }
-
-    pub(super) fn handle_document_signal(&mut self, sig: DocumentSignal) -> Task<Message> {
-        match sig {
-            DocumentSignal::Focused { pane_id } => {
-                let target = PaneId(pane_id);
-                let pane_changed = self.workspace.focused_pane != target;
-                self.workspace.focused_pane = target;
-                self.overlay.close_settings();
-                if pane_changed {
-                    self.on_active_document_changed();
-                } else {
-                    self.dismiss_pane_popups();
-                }
-                self.focus_editor()
-            }
-            DocumentSignal::HoverChanged { pane_id, hovered } => {
-                if !self.drag.is_active() && !self.overlay.blocks_drag_gripper() {
-                    self.hover.block = hovered.map(|rect| (PaneId(pane_id), rect));
-                }
-                Task::none()
-            }
-            DocumentSignal::CitationHoverChanged { pane_id, hovered } => {
-                self.handle_citation_hover_changed(PaneId(pane_id), hovered)
-            }
-            DocumentSignal::LinkHoverChanged { pane_id, target } => {
-                self.handle_link_hover_changed(PaneId(pane_id), target);
-                Task::none()
-            }
-            DocumentSignal::LinkActivated { pane_id, target } => {
-                self.handle_link_activated(PaneId(pane_id), &target)
-            }
-            DocumentSignal::BlockDragMoved { window_y, .. } => {
-                self.update(Message::BlockDragMove(window_y))
-            }
-            DocumentSignal::BlockDragReleased { .. } => self.update(Message::BlockDragRelease),
-            DocumentSignal::BlockSelectionMenuRequested {
-                pane_id,
-                anchor_block,
-            } => self.handle_block_selection_menu_requested(PaneId(pane_id), anchor_block),
-            DocumentSignal::BlockSelectionCleared { .. } => {
-                self.overlay.close_block_menu();
-                Task::none()
-            }
-            DocumentSignal::SelectionChanged { .. } => {
-                self.sync_selection_toolbar_on_change();
-                Task::none()
-            }
-            DocumentSignal::ViewportChanged { .. } => {
-                self.ensure_visible_images_loaded();
-                self.recenter_convergence_for_viewport();
-                Task::none()
-            }
-            DocumentSignal::ContextMenuRequested {
-                pane_id,
-                window_x,
-                window_y,
-                has_selection,
-                click_pos,
-            } => self.handle_context_menu_requested(
-                PaneId(pane_id),
-                (window_x, window_y),
-                has_selection,
-                click_pos,
-            ),
-            DocumentSignal::ClearSpellFocus { .. } => {
-                self.spelling.focused_issue = None;
-                Task::none()
-            }
-            DocumentSignal::CloseAutocomplete { .. } => {
-                self.overlay.close_autocomplete();
-                Task::none()
-            }
-            DocumentSignal::StatusChanged {
-                prefix,
-                isearch_query,
-                ..
-            } => {
-                if prefix.is_some() {
-                    self.overlay.close_autocomplete();
-                }
-                self.input.active_prefix = prefix;
-                self.input.active_isearch = isearch_query;
-                Task::none()
-            }
-            DocumentSignal::CitationTriggerChanged {
-                pane_id,
-                trigger,
-                caret_rect,
-            } => {
-                if let Some(trig) = trigger {
-                    return self.open_or_update_autocomplete(PaneId(pane_id), trig, caret_rect);
-                }
-                self.overlay.close_autocomplete();
-                Task::none()
-            }
-            DocumentSignal::AutocompleteMove { delta, .. } => {
-                if let Some(ac) = self.overlay.as_autocomplete_mut() {
-                    let total = ac.total_items();
-                    if total > 0 {
-                        let len = total as isize;
-                        ac.selected = (ac.selected as isize + delta).rem_euclid(len) as usize;
-                    }
-                }
-                Task::none()
-            }
-            DocumentSignal::AcceptCitationAutocomplete { .. } => {
-                let idx = self.overlay.as_autocomplete().map_or(0, |a| a.selected);
-                self.accept_autocomplete(idx)
-            }
-            DocumentSignal::DocumentMutated {
-                doc_id,
-                word_count,
-                block_count,
-                ..
-            } => self.handle_document_mutated(DocId(doc_id), word_count, block_count),
-            DocumentSignal::AppCommand { pane_id, command } => {
-                self.handle_app_command(PaneId(pane_id), command)
-            }
-            DocumentSignal::KeyStroke { pane_id, stroke } => {
-                self.handle_key_stroke_signal(PaneId(pane_id), stroke)
-            }
-        }
-    }
-
-    fn handle_citation_hover_changed(
-        &mut self,
-        pane_id: PaneId,
-        hovered: Option<crate::render_list::VisibleCitationRect>,
-    ) -> Task<Message> {
-        if self.drag.is_active() || self.overlay.blocks_hover_chrome() {
-            self.hover.citation = None;
-            return Task::none();
-        }
-        self.hover.citation = hovered.map(|rect| (pane_id, rect));
-        if let Some((_, ref cit)) = self.hover.citation {
-            let snap = self.citations_ui.search_index.load();
-            let domains: Vec<String> = cit
-                .keys
-                .iter()
-                .filter_map(|k| snap.get_by_key(k).map(BookmarkCitation::domain))
-                .collect();
-            return self.queue_missing_favicons(domains);
-        }
-        Task::none()
-    }
-
-    fn handle_block_selection_menu_requested(
-        &mut self,
-        pid: PaneId,
-        anchor_block: usize,
-    ) -> Task<Message> {
-        let pane_changed = self.workspace.focused_pane != pid;
-        self.workspace.focused_pane = pid;
-        if pane_changed {
-            self.sync_active_document_views();
-        }
-        let anchor_rect = self
-            .workspace
-            .active_tab_of(pid)
-            .and_then(|e| self.tab_models.get(&e.tab_id))
-            .and_then(|arc| arc.lock().ok())
-            .and_then(|t| {
-                t.visible_blocks
-                    .iter()
-                    .copied()
-                    .find(|br| br.block_idx == anchor_block)
-                    .or_else(|| {
-                        t.visible_blocks
-                            .iter()
-                            .copied()
-                            .find(|br| t.selected_blocks.contains(&br.block_idx))
-                    })
-            });
-        if let Some(br) = anchor_rect {
-            self.hover.block = Some((pid, br));
-        }
-        let (x, y) = anchor_rect
-            .map(|br| ((br.x - 4.0).max(44.0), br.grip_y.max(16.0)))
-            .unwrap_or((120.0, 120.0));
-        self.open_overlay(ActiveOverlay::BlockMenu(BlockMenuState {
-            pane_id: pid,
-            block_idx: anchor_block,
-            x,
-            y,
-            query: String::new(),
-            selected: 0,
-            open_submenu: None,
-        }));
-        self.focus_popup_input(crate::block_picker::BLOCK_MENU_SEARCH_ID)
-    }
-
-    fn handle_context_menu_requested(
-        &mut self,
-        pid: PaneId,
-        local_pos: (f32, f32),
-        has_selection: bool,
-        click_pos: DocPos,
-    ) -> Task<Message> {
-        let pane_changed = self.workspace.focused_pane != pid;
-        self.workspace.focused_pane = pid;
-        if pane_changed {
-            self.sync_active_document_views();
-        }
-        let spell_hit = self.lookup_context_spell_hit(pid, click_pos);
-        let link_target = self.lookup_context_link_target(pid, click_pos);
-        self.open_overlay(ActiveOverlay::ContextMenu(Box::new(ContextMenuState {
-            pane_id: pid,
-            x: local_pos.0,
-            y: local_pos.1,
-            has_selection,
-            spell_hit,
-            link_target,
-        })));
         Task::none()
     }
 

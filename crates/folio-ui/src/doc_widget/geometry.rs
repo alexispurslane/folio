@@ -1,6 +1,6 @@
 //! Geometry, hit-testing, visual vertical navigation, and document query helpers for `DocumentWidget`.
 
-use super::{DocumentWidget, LiveTabModel};
+use super::{LiveTabModel, SharedRenderServices};
 use crate::render_list::{
     VisibleBlockRect, VisibleCitationRect, VisibleLinkRect, block_content_insets,
     citation_popup_rect,
@@ -29,116 +29,112 @@ pub(super) struct VerticalMove {
     pub(super) viewport_width: f32,
 }
 
-impl<Message> DocumentWidget<Message> {
-    pub(super) fn hit_test_pos(
-        &self,
-        doc: &DocumentBuffer,
-        tab: &LiveTabModel,
-        point: HitTestPoint,
-    ) -> DocPos {
-        let Ok(mut layout_engine) = self.services.layout.lock() else {
-            return tab.session.cursor;
-        };
-        let labels = self.services.citation_labels_for_doc(tab.doc_id);
+pub(super) fn hit_test_pos_in_tab(
+    services: &SharedRenderServices,
+    base_typo: &TypographyConfig,
+    doc: &DocumentBuffer,
+    tab: &LiveTabModel,
+    point: HitTestPoint,
+) -> DocPos {
+    let Ok(mut layout_engine) = services.layout.lock() else {
+        return tab.session.cursor;
+    };
+    let labels = services.citation_labels_for_doc(tab.doc_id);
 
-        // Prefer the exact rendered geometry from `tab.visible_blocks` so hit-testing on wrapped
-        // lines 2, 3, 4+ always matches the pixels drawn on screen regardless of HiDPI scale.
-        let total_blocks = doc.block_count();
-        let (block_idx, block_origin_x, block_origin_y, measure) = if let Some(br) = tab
-            .visible_blocks
-            .iter()
-            .find(|br| {
-                br.block_idx < total_blocks
-                    && point.local_y >= br.y
-                    && point.local_y < br.y + br.height
-            })
-            .or_else(|| {
-                if let Some(first) = tab.visible_blocks.first()
-                    && first.block_idx == 0
-                    && point.local_y < first.y
-                {
-                    Some(first)
-                } else if let Some(last) = tab.visible_blocks.last()
-                    && last.block_idx + 1 == total_blocks
-                    && point.local_y >= last.y + last.height
-                {
-                    Some(last)
-                } else {
-                    None
-                }
-            }) {
-            (br.block_idx, br.x, br.y, br.width)
-        } else {
-            let top_pad = f64::from(crate::render_list::DOCUMENT_TOP_PADDING_PX);
-            let doc_y = (tab.scroll_y + f64::from(point.local_y) - top_pad).max(0.0);
-            let idx = doc.block_at_y(doc_y).min(total_blocks.saturating_sub(1));
-            let top = (doc.block_y_offset(idx) + top_pad - tab.scroll_y) as f32;
-            let m = self
-                .typo
-                .measure_px
-                .min((point.viewport_width - 96.0).max(240.0));
-            let mx = ((point.viewport_width - m) * 0.5).max(48.0);
-            (idx, mx, top, m)
-        };
-
-        let block = doc.block(block_idx);
-        let data = &block.data;
-        if matches!(
-            data,
-            BlockData::Divider
-                | BlockData::DocumentMetadata(_)
-                | BlockData::Image { .. }
-                | BlockData::Video { .. }
-                | BlockData::BibliographyEntry { .. }
-        ) {
-            return DocPos::new(block_idx, 0);
-        }
-
-        let is_active = block_idx == tab.session.cursor.block;
-        if !is_active && matches!(data, BlockData::Latex { .. } | BlockData::Table { .. }) {
-            return DocPos::new(block_idx, 0);
-        }
-
-        let (indent_x, top_inner_y) = block_content_insets(data, is_active);
-        let rel_x = (point.local_x - (block_origin_x + indent_x)).max(0.0);
-        let rel_y = (point.local_y - (block_origin_y + top_inner_y)).max(0.0);
-
-        let cursor_in_block = is_active.then_some(tab.session.cursor.offset);
-        let typo = block_typography_for_hit_test(data, &self.typo, measure, indent_x, is_active);
-        let (proj, laid) = if cursor_in_block.is_none() {
-            let block_ref = doc.block(block_idx);
-            let has_cites = self.services.citation_cache.block_has_citations(
-                block_ref.generation,
-                tab.doc_id,
-                doc.version(),
-                || block_ref.data.contains_citation_start(),
-            );
-            let eff_epoch = if has_cites {
-                self.services.citation_cache.labels_epoch()
+    // Prefer the exact rendered geometry from `tab.visible_blocks` so hit-testing on wrapped
+    // lines 2, 3, 4+ always matches the pixels drawn on screen regardless of HiDPI scale.
+    let total_blocks = doc.block_count();
+    let (block_idx, block_origin_x, block_origin_y, measure) = if let Some(br) = tab
+        .visible_blocks
+        .iter()
+        .find(|br| {
+            br.block_idx < total_blocks && point.local_y >= br.y && point.local_y < br.y + br.height
+        })
+        .or_else(|| {
+            if let Some(first) = tab.visible_blocks.first()
+                && first.block_idx == 0
+                && point.local_y < first.y
+            {
+                Some(first)
+            } else if let Some(last) = tab.visible_blocks.last()
+                && last.block_idx + 1 == total_blocks
+                && point.local_y >= last.y + last.height
+            {
+                Some(last)
             } else {
-                0
-            };
-            let key = BlockCacheKey::new(block_ref.generation, eff_epoch, &typo);
-            if let Some(hit) = self.services.block_cache.lookup_shaped(key) {
-                hit
-            } else {
-                let p = Arc::new(project_block_data(data, None, |items| {
-                    resolve_citation_label(items, &labels)
-                }));
-                let l = layout_engine.layout_projection_cached(&p, &typo);
-                (p, l)
+                None
             }
+        }) {
+        (br.block_idx, br.x, br.y, br.width)
+    } else {
+        let top_pad = f64::from(crate::render_list::DOCUMENT_TOP_PADDING_PX);
+        let doc_y = (tab.scroll_y + f64::from(point.local_y) - top_pad).max(0.0);
+        let idx = doc.block_at_y(doc_y).min(total_blocks.saturating_sub(1));
+        let top = (doc.block_y_offset(idx) + top_pad - tab.scroll_y) as f32;
+        let m = base_typo
+            .measure_px
+            .min((point.viewport_width - 96.0).max(240.0));
+        let mx = ((point.viewport_width - m) * 0.5).max(48.0);
+        (idx, mx, top, m)
+    };
+
+    let block = doc.block(block_idx);
+    let data = &block.data;
+    if matches!(
+        data,
+        BlockData::Divider
+            | BlockData::DocumentMetadata(_)
+            | BlockData::Image { .. }
+            | BlockData::Video { .. }
+            | BlockData::BibliographyEntry { .. }
+    ) {
+        return DocPos::new(block_idx, 0);
+    }
+
+    let is_active = block_idx == tab.session.cursor.block;
+    if !is_active && matches!(data, BlockData::Latex { .. } | BlockData::Table { .. }) {
+        return DocPos::new(block_idx, 0);
+    }
+
+    let (indent_x, top_inner_y) = block_content_insets(data, is_active);
+    let rel_x = (point.local_x - (block_origin_x + indent_x)).max(0.0);
+    let rel_y = (point.local_y - (block_origin_y + top_inner_y)).max(0.0);
+
+    let cursor_in_block = is_active.then_some(tab.session.cursor.offset);
+    let typo = block_typography_for_hit_test(data, base_typo, measure, indent_x, is_active);
+    let (proj, laid) = if cursor_in_block.is_none() {
+        let block_ref = doc.block(block_idx);
+        let has_cites = services.citation_cache.block_has_citations(
+            block_ref.generation,
+            tab.doc_id,
+            doc.version(),
+            || block_ref.data.contains_citation_start(),
+        );
+        let eff_epoch = if has_cites {
+            services.citation_cache.labels_epoch()
         } else {
-            let p = Arc::new(project_block_data(data, cursor_in_block, |items| {
+            0
+        };
+        let key = BlockCacheKey::new(block_ref.generation, eff_epoch, &typo);
+        if let Some(hit) = services.block_cache.lookup_shaped(key) {
+            hit
+        } else {
+            let p = Arc::new(project_block_data(data, None, |items| {
                 resolve_citation_label(items, &labels)
             }));
             let l = layout_engine.layout_projection_cached(&p, &typo);
             (p, l)
-        };
-        let disp_byte = laid.display_byte_at_point(rel_x, rel_y);
-        let raw_in_block = proj.display_to_raw(disp_byte);
-        doc.clamp_pos(DocPos::new(block_idx, raw_in_block))
-    }
+        }
+    } else {
+        let p = Arc::new(project_block_data(data, cursor_in_block, |items| {
+            resolve_citation_label(items, &labels)
+        }));
+        let l = layout_engine.layout_projection_cached(&p, &typo);
+        (p, l)
+    };
+    let disp_byte = laid.display_byte_at_point(rel_x, rel_y);
+    let raw_in_block = proj.display_to_raw(disp_byte);
+    doc.clamp_pos(DocPos::new(block_idx, raw_in_block))
 }
 
 pub(super) fn move_visual_vertical_in_tab(
@@ -291,45 +287,25 @@ pub(super) struct HoverUpdate {
     pub(super) link: Option<Option<String>>,
 }
 
-pub(super) fn update_hover_state(
-    tab: &mut LiveTabModel,
+pub(super) fn compute_hover_update(
+    tab: &LiveTabModel,
     pos: iced::Point,
     bounds: Rectangle,
 ) -> HoverUpdate {
-    let mut block = None;
     let found = find_hovered_block(tab, pos);
     let new_idx = found.map(|b| b.block_idx);
-    if new_idx != tab.hovered_block {
-        tab.hovered_block = new_idx;
-        block = Some(found);
-    }
+    let block = (new_idx != tab.hovered_block).then_some(found);
 
-    let mut citation = None;
     let next_cit = find_hovered_citation(tab, pos, bounds);
     let cit_changed = match (&next_cit, &tab.hovered_citation) {
         (None, None) => false,
         (Some(a), Some(b)) => a.block_idx != b.block_idx || a.keys != b.keys,
         _ => true,
     };
-    if cit_changed {
-        tab.hovered_citation = next_cit.clone();
-        citation = Some(next_cit);
-    }
+    let citation = cit_changed.then_some(next_cit);
 
-    let mut link = None;
-    let next_link = find_hovered_link(tab, pos);
-    let link_changed = match (&next_link, &tab.hovered_link) {
-        (None, None) => false,
-        (Some(a), Some(b)) => {
-            a.block_idx != b.block_idx || a.raw_range != b.raw_range || a.target != b.target
-        }
-        _ => true,
-    };
-    if link_changed {
-        let next_target = next_link.as_ref().map(|l| l.target.clone());
-        tab.hovered_link = next_link;
-        link = Some(next_target);
-    }
+    let next_target = find_hovered_link(tab, pos).map(|l| l.target);
+    let link = (next_target != tab.hovered_link).then_some(next_target);
 
     HoverUpdate {
         block,

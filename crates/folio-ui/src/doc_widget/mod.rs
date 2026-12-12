@@ -8,11 +8,16 @@
 mod geometry;
 mod input;
 mod keystroke;
+mod pointer;
 
 pub(crate) use geometry::{check_trigger, is_buffer_mutating_command};
 pub(crate) use keystroke::{
     KeyStrokeEnv, KeyStrokeResult, accept_active_word_ghost_in_tab, execute_key_stroke,
-    insert_text_at_cursor, trace_keystroke_applied,
+    insert_text_at_cursor,
+};
+pub(crate) use pointer::{
+    LeftReleaseOutcome, PointerDragEvent, PointerEnv, apply_drag_move, apply_ime_event,
+    apply_left_press, apply_right_press, apply_wheel_scroll, finish_drag_selection,
 };
 
 use crate::render_list::{
@@ -55,17 +60,28 @@ use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
-/// Cross-boundary events emitted from `DocumentWidget` up to the Iced shell ONLY when
-/// app chrome (hover block change, right-click menu, autocomplete, drawers, splits, stats)
-/// needs updating.
+/// Typed IME event forwarded from `DocumentWidget::update` into `FolioApp::update`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DocumentImeEvent {
+    Preedit(Option<String>),
+    Commit(String),
+    Closed,
+}
+
+/// Cross-boundary events emitted from `DocumentWidget::update` up to `FolioApp::update`,
+/// which is the sole mutator of document and editor state.
 #[derive(Debug, Clone)]
 pub enum DocumentSignal {
     Focused {
         pane_id: u64,
     },
+    Blurred {
+        pane_id: u64,
+    },
     HoverChanged {
         pane_id: u64,
         hovered: Option<VisibleBlockRect>,
+        pointer_window_y: f32,
     },
     CitationHoverChanged {
         pane_id: u64,
@@ -83,18 +99,14 @@ pub enum DocumentSignal {
         pane_id: u64,
         window_y: f32,
     },
-    BlockDragReleased {
-        pane_id: u64,
-    },
     BlockSelectionMenuRequested {
         pane_id: u64,
         anchor_block: usize,
     },
-    BlockSelectionCleared {
-        pane_id: u64,
-    },
     ViewportChanged {
         pane_id: u64,
+        width: f32,
+        height: f32,
     },
     ContextMenuRequested {
         pane_id: u64,
@@ -102,9 +114,6 @@ pub enum DocumentSignal {
         window_y: f32,
         has_selection: bool,
         click_pos: DocPos,
-    },
-    ClearSpellFocus {
-        pane_id: u64,
     },
     AppCommand {
         pane_id: u64,
@@ -137,12 +146,54 @@ pub enum DocumentSignal {
         prefix: Option<KeyPrefix>,
         isearch_query: Option<String>,
     },
-    SelectionChanged {
-        pane_id: u64,
-    },
     KeyStroke {
         pane_id: u64,
         stroke: folio_core::KeyStroke,
+        external_clipboard: Option<String>,
+    },
+    AcceptWordGhost {
+        pane_id: u64,
+    },
+    Ime {
+        pane_id: u64,
+        event: DocumentImeEvent,
+    },
+    ModifiersChanged {
+        pane_id: u64,
+        modifiers: keyboard::Modifiers,
+    },
+    WindowUnfocused {
+        pane_id: u64,
+    },
+    WheelScrolled {
+        pane_id: u64,
+        delta: mouse::ScrollDelta,
+        viewport_height: f32,
+    },
+    LeftPressed {
+        pane_id: u64,
+        local_x: f32,
+        local_y: f32,
+        viewport_width: f32,
+    },
+    PointerDragged {
+        pane_id: u64,
+        local_x: f32,
+        local_y: f32,
+        viewport_width: f32,
+        viewport_height: f32,
+        window_pos: iced::Point,
+    },
+    LeftReleased {
+        pane_id: u64,
+    },
+    RightPressed {
+        pane_id: u64,
+        local_x: f32,
+        local_y: f32,
+        window_x: f32,
+        window_y: f32,
+        viewport_width: f32,
     },
 }
 
@@ -166,7 +217,6 @@ pub struct LiveTabModel {
     pub canvas_origin_x: f32,
     pub canvas_origin_y: f32,
     pub last_pointer_window_y: f32,
-    pub last_pointer_window_pos: iced::Point,
     pub ime_preedit: Option<String>,
     pub last_caret_rect: Rect,
     pub last_selection_rect: Option<Rect>,
@@ -183,14 +233,14 @@ pub struct LiveTabModel {
     pub selected_blocks: BTreeSet<usize>,
     pub hovered_block: Option<usize>,
     pub hovered_citation: Option<VisibleCitationRect>,
-    pub hovered_link: Option<VisibleLinkRect>,
+    pub hovered_link: Option<String>,
     pub active_word_ghost: Option<ActiveWordGhost>,
     pub(super) drag_selection: Option<SelectionDragMode>,
     pub(super) pending_link_click: Option<(VisibleLinkRect, iced::Point)>,
     pub(super) last_click_time: Option<Instant>,
     pub(super) last_click_pos: (f32, f32),
     pub(super) click_streak: u8,
-    pub(super) current_modifiers: keyboard::Modifiers,
+    pub(crate) current_modifiers: keyboard::Modifiers,
     pub(super) preferred_visual_x: Option<f32>,
 }
 
@@ -207,7 +257,6 @@ impl LiveTabModel {
             canvas_origin_x: 0.0,
             canvas_origin_y: 0.0,
             last_pointer_window_y: 0.0,
-            last_pointer_window_pos: iced::Point::ORIGIN,
             ime_preedit: None,
             last_caret_rect: Rect {
                 x: 48.0,
@@ -419,7 +468,6 @@ impl DocumentWidgetFlags {
     pub const SPELLCHECK_ENABLED: Self = Self(1 << 5);
     pub const TYPEWRITER_SCROLL: Self = Self(1 << 6);
     pub const RECESSED_SURFACE: Self = Self(1 << 7);
-    pub const MESSAGE_TYPING: Self = Self(1 << 8);
 
     pub const fn bits(&self) -> u16 {
         self.0
@@ -455,10 +503,6 @@ impl DocumentWidgetFlags {
 
     pub const fn with_recessed_surface(self, enabled: bool) -> Self {
         self.with_flag(Self::RECESSED_SURFACE, enabled)
-    }
-
-    pub const fn with_message_typing(self, enabled: bool) -> Self {
-        self.with_flag(Self::MESSAGE_TYPING, enabled)
     }
 
     const fn with_flag(self, flag: Self, enabled: bool) -> Self {
@@ -499,10 +543,6 @@ impl DocumentWidgetFlags {
 
     pub const fn is_recessed_surface(&self) -> bool {
         (self.0 & Self::RECESSED_SURFACE.0) != 0
-    }
-
-    pub const fn is_message_typing(&self) -> bool {
-        (self.0 & Self::MESSAGE_TYPING.0) != 0
     }
 }
 
@@ -554,12 +594,25 @@ impl<Message> DocumentWidget<Message> {
     }
 }
 
-struct DocumentFocusState {
-    pane_id: u64,
-    focused_editor_pane: Arc<AtomicU64>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum PendingFocus {
+    #[default]
+    None,
+    Focused,
+    Blurred,
 }
 
-impl Focusable for DocumentFocusState {
+pub(super) struct DocWidgetState {
+    pub(super) pane_id: u64,
+    pub(super) focused_editor_pane: Arc<AtomicU64>,
+    pub(super) last_pointer_window_pos: iced::Point,
+    pub(super) left_button_down: bool,
+    pub(super) left_press_local: Option<iced::Point>,
+    pub(super) pending_focus: PendingFocus,
+    pub(super) pending_modifiers: Option<keyboard::Modifiers>,
+}
+
+impl Focusable for DocWidgetState {
     fn is_focused(&self) -> bool {
         self.focused_editor_pane.load(Ordering::Acquire) == self.pane_id
     }
@@ -584,19 +637,26 @@ where
     Renderer: iced::advanced::graphics::core::Renderer + PrimitiveRenderer,
 {
     fn tag(&self) -> tree::Tag {
-        tree::Tag::of::<DocumentFocusState>()
+        tree::Tag::of::<DocWidgetState>()
     }
 
     fn state(&self) -> tree::State {
-        tree::State::new(DocumentFocusState {
+        tree::State::new(DocWidgetState {
             pane_id: self.pane_id,
             focused_editor_pane: Arc::clone(&self.focused_editor_pane),
+            last_pointer_window_pos: iced::Point::ORIGIN,
+            left_button_down: false,
+            left_press_local: None,
+            pending_focus: PendingFocus::None,
+            pending_modifiers: None,
         })
     }
 
     fn diff(&self, tree: &mut Tree) {
-        let state = tree.state.downcast_mut::<DocumentFocusState>();
+        let state = tree.state.downcast_mut::<DocWidgetState>();
         state.pane_id = self.pane_id;
+        state.pending_focus = PendingFocus::None;
+        state.pending_modifiers = None;
         if !Arc::ptr_eq(&state.focused_editor_pane, &self.focused_editor_pane) {
             state.focused_editor_pane = Arc::clone(&self.focused_editor_pane);
         }
@@ -609,7 +669,7 @@ where
         _renderer: &Renderer,
         operation: &mut dyn Operation,
     ) {
-        let state = tree.state.downcast_mut::<DocumentFocusState>();
+        let state = tree.state.downcast_mut::<DocWidgetState>();
         let id = Self::focus_id(self.pane_id);
         operation.focusable(Some(&id), layout.bounds(), state);
     }
@@ -641,7 +701,7 @@ where
 
     fn update(
         &mut self,
-        _tree: &mut Tree,
+        tree: &mut Tree,
         event: &Event,
         layout: Layout<'_>,
         cursor: mouse::Cursor,
@@ -650,7 +710,9 @@ where
         shell: &mut Shell<'_, Message>,
         _viewport: &Rectangle,
     ) {
+        let state = tree.state.downcast_mut::<DocWidgetState>();
         let mut ctx = UpdateContext {
+            state,
             bounds: layout.bounds(),
             cursor,
             clipboard,
@@ -830,7 +892,6 @@ where
                 atlas_generation: 0,
             },
         );
-        keystroke::trace_keystroke_draw_done();
     }
 }
 

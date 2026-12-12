@@ -230,6 +230,7 @@ fn video_block_renders_in_doc_map_and_simulator_with_inline_play_mute_and_replac
             content_top_pad_y: 0.0,
             grip_y: 120.0,
         }),
+        pointer_window_y: 0.0,
     }));
 
     let mut toggle_msgs = Vec::new();
@@ -381,9 +382,10 @@ fn video_overlay_syncs_position_on_window_resize_and_captures_surface_clicks() {
         "clicking video surface must emit TogglePlay, got {surface_msgs:?}"
     );
     assert!(
-        !surface_msgs
-            .iter()
-            .any(|m| matches!(m, Message::Document(DocumentSignal::Focused { .. }))),
+        !surface_msgs.iter().any(|m| matches!(
+            m,
+            Message::Document(DocumentSignal::Focused { .. } | DocumentSignal::LeftPressed { .. })
+        )),
         "clicking video surface must not leak through to DocumentWidget, got {surface_msgs:?}"
     );
 }

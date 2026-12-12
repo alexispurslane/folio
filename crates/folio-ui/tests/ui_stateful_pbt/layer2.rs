@@ -1393,6 +1393,7 @@ fn run_selection_link_shift_interaction(app: &mut FolioApp, step: usize) {
             content_indent_x: 0.0,
             content_top_pad_y: 0.0,
         }),
+        pointer_window_y: 0.0,
     }));
 
     click_id_through_view(app, SELECTION_LINK_BUTTON_ID).expect("click selection link icon button");
