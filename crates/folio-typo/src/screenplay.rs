@@ -407,6 +407,7 @@ fn append_uppercased_span(raw: &str, span: &folio_core::InlineSpan, out: &mut St
             }
         }
         InlineKind::Image { .. }
+        | InlineKind::EntityTag { .. }
         | InlineKind::Underline
         | InlineKind::Strong
         | InlineKind::Emphasis

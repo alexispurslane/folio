@@ -62,6 +62,8 @@ pub struct BlockSummary {
     pub min_heading_level: u8,
     pub script_block_count: usize,
     pub scene_heading_count: usize,
+    /// Number of inline-markdown-capable blocks in this subtree whose text contains `"[["`.
+    pub entity_tag_block_count: u32,
     pub omitted_height_px: f64,
 }
 
@@ -81,6 +83,7 @@ impl BlockSummary {
             BlockData::Script { .. } => (1, 0),
             _ => (0, 0),
         };
+        let entity_tag_block_count = u32::from(block.data.contains_entity_tag_start());
         Self {
             block_count: 1,
             total_height_px: h,
@@ -99,6 +102,7 @@ impl BlockSummary {
             min_heading_level,
             script_block_count,
             scene_heading_count,
+            entity_tag_block_count,
             omitted_height_px: if block.omitted { h } else { 0.0 },
         }
     }
@@ -114,6 +118,9 @@ impl BlockSummary {
         self.heading_count += other.heading_count;
         self.script_block_count += other.script_block_count;
         self.scene_heading_count += other.scene_heading_count;
+        self.entity_tag_block_count = self
+            .entity_tag_block_count
+            .saturating_add(other.entity_tag_block_count);
         self.omitted_height_px += other.omitted_height_px;
         if other.min_heading_level != 0 {
             self.min_heading_level = if self.min_heading_level == 0 {
@@ -718,6 +725,11 @@ impl BlockSumTree {
     /// O(1) total `SceneHeading` block count across the entire document.
     pub fn scene_heading_count(&self) -> usize {
         self.summary().scene_heading_count
+    }
+
+    /// O(1) count of inline-markdown-capable blocks containing `"[["`.
+    pub fn entity_tag_block_count(&self) -> u32 {
+        self.summary().entity_tag_block_count
     }
 
     /// O(1) total logical pixel height of all blocks flagged `Omitted`.

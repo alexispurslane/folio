@@ -268,6 +268,7 @@ fn inline_metadata_form_renders_all_fields_edits_refreshes_only_blank_and_round_
             credit: String::new(),
             draft: String::new(),
             contact: String::new(),
+            ..DocumentMetadata::default()
         })
     );
     assert!(reloaded.block_flags(reloaded.block(0).id).contains(BlockFlags::TODO));

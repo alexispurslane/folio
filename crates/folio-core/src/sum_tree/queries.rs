@@ -130,6 +130,10 @@ fn assert_summary_eq(actual: BlockSummary, expected: BlockSummary, height_tol: f
     assert_eq!(actual.min_heading_level, expected.min_heading_level);
     assert_eq!(actual.script_block_count, expected.script_block_count);
     assert_eq!(actual.scene_heading_count, expected.scene_heading_count);
+    assert_eq!(
+        actual.entity_tag_block_count,
+        expected.entity_tag_block_count
+    );
     assert!(
         (actual.total_height_px - expected.total_height_px).abs() < height_tol,
         "{label} height summary drift: {} vs {}",

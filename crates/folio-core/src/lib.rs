@@ -24,7 +24,8 @@ pub use document::{
     BlockComment, BlockContentChange, BlockData, BlockDelta, BlockFlagKind, BlockFlags, BlockText,
     BlockType, CalloutKind, CommentChainRef, ComposedBlockDelta, DOCUMENT_METADATA_HEIGHT_PX,
     DocPos, DocumentBuffer, DocumentMetadata, DocumentMetadataField, DocumentSnapshot, EditOutcome,
-    FOLIO_FILE_VERSION, FolioBlockRecord, FolioDocumentFile, HeightState, InlineFormatKind,
+    EntityCategory, EntityEntry, FOLIO_FILE_VERSION, FolioBlockRecord, FolioDocumentFile,
+    HeightState, InlineFormatKind,
     ScriptElementKind, compose_block_deltas, escape_folio_comment_body, format_video_markdown, group_comment_chains,
     is_video_path, normalize_comment_author, parse_markdown_to_annotated_blocks,
     parse_markdown_to_annotated_blocks_sequential, parse_markdown_to_blocks, parse_video_markdown,
@@ -38,14 +39,14 @@ pub use emacs::{
 };
 pub use markdown::{
     BIBLIOGRAPHY_END, BIBLIOGRAPHY_START, BibliographyEntrySpec, BlockKind, CitationOccurrence,
-    CitationToken, CitationTrigger, DisplayProjection, HeadingEntry, InlineKind, InlineObject,
-    InlineSpan, ParsedBlock, ProjectedCitationSpan, ProjectedLinkSpan, ResolvedLinkTarget,
-    RunStyle, StyledRun, TableAlign, bibliography_matches_snapshot, build_bibliography_writeback,
-    detect_active_citation_trigger, extract_block_citations, extract_document_citations,
-    extract_headings, extract_snapshot_citations, is_managed_bibliography_heading, parse_block,
-    parse_inlines, project_block, project_block_data, reconcile_bibliography,
-    replace_inline_citations, resolve_citation_label, resolve_link_target,
-    should_open_local_path_in_folio,
+    CitationToken, CitationTrigger, DisplayProjection, EntityTagRange, EntityTagSpan, HeadingEntry,
+    InlineKind, InlineObject, InlineSpan, ParsedBlock, ProjectedCitationSpan, ProjectedLinkSpan,
+    ResolvedLinkTarget, RunStyle, StyledRun, TableAlign, bibliography_matches_snapshot,
+    build_bibliography_writeback, detect_active_citation_trigger, extract_block_citations,
+    extract_document_citations, extract_headings, extract_snapshot_citations,
+    is_managed_bibliography_heading, parse_block, parse_entity_tags, parse_inlines, project_block,
+    project_block_data, reconcile_bibliography, replace_inline_citations, resolve_citation_label,
+    resolve_link_target, should_open_local_path_in_folio, try_parse_entity_tag_at,
 };
 pub use script_index::{
     ActionRenameMatch, CharacterStats, LocationStats, ScriptBlockFact, ScriptIndexSnapshot,

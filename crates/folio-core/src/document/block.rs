@@ -777,6 +777,15 @@ impl BlockData {
         self.editable_text().contains("[@")
     }
 
+    /// Zero-allocation check for whether this block's editable text contains `"[["`.
+    pub fn contains_entity_tag_start(&self) -> bool {
+        if !self.supports_inline_markdown() {
+            return false;
+        }
+        self.primary_block_text()
+            .is_some_and(BlockText::contains_entity_tag_start)
+    }
+
     /// O(1) UTF-8 byte length of the editable text.
     pub fn editable_len(&self) -> usize {
         if let Some(bt) = self.primary_block_text() {

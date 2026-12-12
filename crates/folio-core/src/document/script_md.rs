@@ -141,6 +141,10 @@ pub(crate) fn apply_script_projection(
         link.display_range =
             old_to_new[link.display_range.start]..old_to_new[link.display_range.end];
     }
+    for tag in &mut proj.entity_tags {
+        tag.display_range =
+            old_to_new[tag.display_range.start]..old_to_new[tag.display_range.end];
+    }
 
     let old_segments = std::mem::take(&mut proj.segments);
     proj.segments = rebuild_uppercased_segments(raw, &old_display, &old_segments, &old_to_new);

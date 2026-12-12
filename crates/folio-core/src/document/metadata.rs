@@ -8,6 +8,82 @@ use serde::{Deserialize, Serialize};
 /// Default reserved logical height (pixels) for the inline interactive Document Metadata form card.
 pub const DOCUMENT_METADATA_HEIGHT_PX: f32 = 408.0;
 
+/// Closed four-variant category for indexed document entities across prose and screenplays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EntityCategory {
+    Character,
+    Location,
+    Concept,
+    Term,
+}
+
+impl EntityCategory {
+    pub const ALL: [Self; 4] = [
+        Self::Character,
+        Self::Location,
+        Self::Concept,
+        Self::Term,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Character => "Character",
+            Self::Location => "Location",
+            Self::Concept => "Concept",
+            Self::Term => "Term",
+        }
+    }
+
+    pub const fn plural_label(self) -> &'static str {
+        match self {
+            Self::Character => "Characters",
+            Self::Location => "Locations",
+            Self::Concept => "Concepts",
+            Self::Term => "Terms",
+        }
+    }
+
+    pub const fn as_yaml_str(self) -> &'static str {
+        match self {
+            Self::Character => "character",
+            Self::Location => "location",
+            Self::Concept => "concept",
+            Self::Term => "term",
+        }
+    }
+
+    pub fn from_yaml_str(s: &str) -> Option<Self> {
+        let trimmed = s.trim();
+        if trimmed.eq_ignore_ascii_case("character") {
+            Some(Self::Character)
+        } else if trimmed.eq_ignore_ascii_case("location") {
+            Some(Self::Location)
+        } else if trimmed.eq_ignore_ascii_case("concept") {
+            Some(Self::Concept)
+        } else if trimmed.eq_ignore_ascii_case("term") {
+            Some(Self::Term)
+        } else {
+            None
+        }
+    }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Explicit entity definition persisted inside [`DocumentMetadata::entities`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntityEntry {
+    pub canonical_name: String,
+    pub category: EntityCategory,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub case_sensitive: bool,
+}
+
 /// Fixed-schema document metadata stored in a singleton `BlockData::DocumentMetadata` block.
 ///
 /// Covers both scholarly frontmatter and screenplay title-page fields in one authoritative store.
@@ -33,6 +109,8 @@ pub struct DocumentMetadata {
     pub draft: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub contact: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entities: Vec<EntityEntry>,
 }
 
 /// Identifies one editable core field inside [`DocumentMetadata`].
@@ -68,6 +146,7 @@ impl DocumentMetadata {
             && self.credit.is_empty()
             && self.draft.is_empty()
             && self.contact.is_empty()
+            && self.entities.is_empty()
     }
 
     /// Returns `true` when any screenplay title-page field (`credit`, `draft`, or `contact`) is set.
@@ -188,7 +267,39 @@ pub fn write_yaml_frontmatter(meta: &DocumentMetadata, out: &mut String) {
     if !meta.abstract_text.is_empty() {
         write_yaml_multiline_field("abstract", &meta.abstract_text, out);
     }
+    if !meta.entities.is_empty() {
+        write_yaml_entities(&meta.entities, out);
+    }
     out.push_str("---");
+}
+
+fn write_yaml_entities(entities: &[EntityEntry], out: &mut String) {
+    out.push_str("entities:\n");
+    for entry in entities {
+        out.push_str("  - name: ");
+        write_yaml_scalar(&entry.canonical_name, out);
+        out.push('\n');
+        out.push_str("    category: ");
+        out.push_str(entry.category.as_yaml_str());
+        out.push('\n');
+        if !entry.aliases.is_empty() {
+            out.push_str("    aliases: [");
+            for (idx, alias) in entry.aliases.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(", ");
+                }
+                if is_safe_flow_yaml_scalar(alias) {
+                    out.push_str(alias);
+                } else {
+                    write_yaml_double_quoted(alias, out);
+                }
+            }
+            out.push_str("]\n");
+        }
+        if entry.case_sensitive {
+            out.push_str("    case_sensitive: true\n");
+        }
+    }
 }
 
 fn write_opt_scalar_field(key: &str, value: &str, out: &mut String) {
@@ -296,6 +407,8 @@ fn is_safe_flow_yaml_scalar(value: &str) -> bool {
         && !value.contains(']')
         && !value.contains('{')
         && !value.contains('}')
+        && !value.contains('\'')
+        && !value.contains('"')
 }
 
 fn write_yaml_scalar(value: &str, out: &mut String) {
@@ -455,8 +568,12 @@ pub fn parse_yaml_frontmatter(raw_yaml: &str) -> Option<DocumentMetadata> {
         };
         saw_mapping = true;
         i += 1;
-        let parsed_val = parse_yaml_field_value(key, val_rest, &lines, &mut i);
-        apply_parsed_yaml_field(&mut meta, key, parsed_val);
+        if key.eq_ignore_ascii_case("entities") {
+            meta.entities = consume_yaml_entities(val_rest, &lines, &mut i);
+        } else {
+            let parsed_val = parse_yaml_field_value(key, val_rest, &lines, &mut i);
+            apply_parsed_yaml_field(&mut meta, key, parsed_val);
+        }
     }
 
     if saw_non_empty && !saw_mapping {
@@ -632,7 +749,7 @@ fn parse_yaml_flow_list(s: &str) -> Option<Vec<String>> {
             continue;
         }
         match ch {
-            '"' | '\'' => {
+            '"' | '\'' if cur.trim().is_empty() => {
                 quote = Some(ch);
                 cur.push(ch);
             }
@@ -648,6 +765,130 @@ fn parse_yaml_flow_list(s: &str) -> Option<Vec<String>> {
     }
     items.push(parse_yaml_scalar(cur.trim()));
     Some(items)
+}
+
+fn next_indented_yaml_line<'a>(
+    lines: &[&'a str],
+    i: &mut usize,
+    min_indent: usize,
+) -> Option<(usize, &'a str)> {
+    while *i < lines.len() {
+        let line = lines[*i];
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            *i += 1;
+            continue;
+        }
+        let indent = line.bytes().take_while(|&b| b == b' ').count();
+        if indent < min_indent {
+            return None;
+        }
+        return Some((indent, trimmed));
+    }
+    None
+}
+
+fn consume_yaml_entities(val_rest: &str, lines: &[&str], i: &mut usize) -> Vec<EntityEntry> {
+    if !val_rest.is_empty() {
+        return Vec::new();
+    }
+    let mut entries = Vec::new();
+    let mut current: Option<EntityEntry> = None;
+
+    while let Some((indent, trimmed)) = next_indented_yaml_line(lines, i, 1) {
+        if let Some(after_dash) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| (trimmed == "-").then_some(""))
+        {
+            if let Some(entry) = current.take()
+                && !entry.canonical_name.is_empty()
+            {
+                entries.push(entry);
+            }
+            let mut next = EntityEntry {
+                canonical_name: String::new(),
+                category: EntityCategory::Character,
+                aliases: Vec::new(),
+                case_sensitive: false,
+            };
+            *i += 1;
+            let item_rest = after_dash.trim();
+            if !item_rest.is_empty() {
+                apply_yaml_entity_kv(&mut next, item_rest, lines, i, indent);
+            }
+            current = Some(next);
+            continue;
+        }
+        *i += 1;
+        if let Some(entry) = current.as_mut() {
+            apply_yaml_entity_kv(entry, trimmed, lines, i, indent);
+        }
+    }
+
+    if let Some(entry) = current
+        && !entry.canonical_name.is_empty()
+    {
+        entries.push(entry);
+    }
+    entries
+}
+
+fn apply_yaml_entity_kv(
+    entry: &mut EntityEntry,
+    kv_line: &str,
+    lines: &[&str],
+    i: &mut usize,
+    kv_indent: usize,
+) {
+    let Some(colon) = kv_line.find(':') else {
+        return;
+    };
+    let key = kv_line[..colon].trim();
+    let after = &kv_line[colon + 1..];
+    if !after.is_empty() && !after.starts_with(' ') && !after.starts_with('\t') {
+        return;
+    }
+    let val = after.trim();
+    if key.eq_ignore_ascii_case("name") || key.eq_ignore_ascii_case("canonical_name") {
+        entry.canonical_name = parse_yaml_scalar(val);
+    } else if key.eq_ignore_ascii_case("category") {
+        if let Some(cat) = EntityCategory::from_yaml_str(&parse_yaml_scalar(val)) {
+            entry.category = cat;
+        }
+    } else if key.eq_ignore_ascii_case("aliases") {
+        if !val.is_empty() {
+            if let Some(items) = parse_yaml_flow_list(val) {
+                entry.aliases = items.into_iter().filter(|a| !a.is_empty()).collect();
+            }
+        } else if let Some(items) = consume_indented_yaml_list(lines, i, kv_indent) {
+            entry.aliases = items.into_iter().filter(|a| !a.is_empty()).collect();
+        }
+    } else if key.eq_ignore_ascii_case("case_sensitive") {
+        entry.case_sensitive = parse_yaml_scalar(val).eq_ignore_ascii_case("true");
+    }
+}
+
+fn consume_indented_yaml_list(
+    lines: &[&str],
+    i: &mut usize,
+    parent_indent: usize,
+) -> Option<Vec<String>> {
+    let start = *i;
+    let mut items = Vec::new();
+    while let Some((_, trimmed)) = next_indented_yaml_line(lines, i, parent_indent + 1) {
+        if let Some(rest) = trimmed.strip_prefix("- ") {
+            items.push(parse_yaml_scalar(rest.trim()));
+            *i += 1;
+        } else {
+            break;
+        }
+    }
+    if items.is_empty() {
+        *i = start;
+        None
+    } else {
+        Some(items)
+    }
 }
 
 fn parse_yaml_scalar(raw: &str) -> String {

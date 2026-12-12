@@ -127,6 +127,7 @@ pub fn infer_document_metadata(
         credit,
         draft: String::new(),
         contact: String::new(),
+        ..DocumentMetadata::default()
     }
 }
 

@@ -837,6 +837,7 @@ impl ModelDoc {
             },
             draft: String::new(),
             contact: String::new(),
+            ..DocumentMetadata::default()
         }
     }
 

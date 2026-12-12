@@ -44,8 +44,8 @@ pub use markdown_blocks::{
     parse_markdown_to_blocks, parse_markdown_to_blocks_sequential,
 };
 pub use metadata::{
-    DOCUMENT_METADATA_HEIGHT_PX, DocumentMetadata, DocumentMetadataField, parse_yaml_frontmatter,
-    split_leading_frontmatter, write_yaml_frontmatter,
+    DOCUMENT_METADATA_HEIGHT_PX, DocumentMetadata, DocumentMetadataField, EntityCategory,
+    EntityEntry, parse_yaml_frontmatter, split_leading_frontmatter, write_yaml_frontmatter,
 };
 pub use script::ScriptElementKind;
 pub use serialization::{FOLIO_FILE_VERSION, FolioBlockRecord, FolioDocumentFile};
@@ -276,6 +276,10 @@ macro_rules! delegate_sum_tree_queries {
 
         pub fn scene_heading_count(&self) -> usize {
             self.tree.scene_heading_count()
+        }
+
+        pub fn entity_tag_block_count(&self) -> u32 {
+            self.tree.entity_tag_block_count()
         }
 
         pub fn omitted_height_px(&self) -> f64 {
