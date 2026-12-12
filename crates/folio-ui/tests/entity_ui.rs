@@ -636,3 +636,288 @@ fn entity_focus_pass_dims_non_matching_blocks_across_prose_aliases_and_screenpla
     let _ = app.update(Message::StepFocusFilter(1));
     assert_eq!(app.active_tab_cursor_and_mark().expect("cursor").0.block, 1);
 }
+
+#[test]
+fn focus_filter_set_clear_caret_detection_parenthetical_turns_and_cached_bar_counts() {
+    let (mut app, _dir) = boot_test_app();
+    replace_active_doc_blocks(
+        &mut app,
+        vec![
+            BlockData::DocumentMetadata(Box::new(DocumentMetadata {
+                entities: vec![EntityEntry {
+                    canonical_name: "Valen".into(),
+                    category: EntityCategory::Character,
+                    aliases: vec!["Captain V".into()],
+                    case_sensitive: false,
+                }],
+                ..DocumentMetadata::default()
+            })),
+            BlockData::text("Meet [[Valen|The Boss]] at dawn."),
+            BlockData::text("Captain V watches the tide quietly."),
+            BlockData::script(ScriptElementKind::SceneHeading, "INT."),
+            BlockData::script(ScriptElementKind::SceneHeading, "INT. HARBOR DINER - NIGHT"),
+            BlockData::script(ScriptElementKind::Character, "MARA"),
+            BlockData::script(ScriptElementKind::Parenthetical, "(quietly)"),
+            BlockData::script(ScriptElementKind::Dialogue, "First line."),
+            BlockData::script(ScriptElementKind::Character, "MARA"),
+            BlockData::script(ScriptElementKind::Dialogue, "Second line."),
+            BlockData::script(ScriptElementKind::Character, "SILENT"),
+        ],
+    );
+
+    // 1. SetFocusFilter resolves alias -> canonical and displays cached mention counts + 1-based index.
+    app.set_active_cursor_and_mark(DocPos::new(2, 0), None);
+    let _ = app.update(Message::SetFocusFilter(FocusFilter::Entity {
+        canonical_name: "Captain V".into(),
+    }));
+    assert_eq!(
+        app.active_focus_filter(),
+        FocusFilter::Entity {
+            canonical_name: "Valen".into(),
+        }
+    );
+    {
+        let mut sim = Simulator::with_size(
+            IcedSettings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(sim.find("Valen (2 mentions)").is_ok());
+        assert!(sim.find("2 / 2").is_ok());
+    }
+
+    // 2. ClearFocusFilter clears the filter and removes the floating stepper bar.
+    let _ = app.update(Message::ClearFocusFilter);
+    assert_eq!(app.active_focus_filter(), FocusFilter::None);
+    {
+        let mut sim = Simulator::with_size(
+            IcedSettings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(sim.find(iced_test::selector::id(FOCUS_FILTER_BAR_ID)).is_err());
+    }
+
+    // 3. FocusEntityAtCaret detects prose hit only when caret is within hit range, and skips empty scenes.
+    app.set_active_cursor_and_mark(DocPos::new(2, 25), None);
+    let _ = app.update(Message::FocusEntityAtCaret);
+    assert_eq!(app.active_focus_filter(), FocusFilter::None);
+
+    app.set_active_cursor_and_mark(DocPos::new(2, 4), None);
+    let _ = app.update(Message::FocusEntityAtCaret);
+    assert_eq!(
+        app.active_focus_filter(),
+        FocusFilter::Entity {
+            canonical_name: "Valen".into(),
+        }
+    );
+    let _ = app.update(Message::ClearFocusFilter);
+
+    // Caret outside [[Valen|The Boss]] tag in block 1 does not trigger focus.
+    app.set_active_cursor_and_mark(DocPos::new(1, 0), None);
+    let _ = app.update(Message::FocusEntityAtCaret);
+    assert_eq!(app.active_focus_filter(), FocusFilter::None);
+
+    // Empty-location SceneHeading does not trigger focus; named SceneHeading does.
+    app.set_active_cursor_and_mark(DocPos::new(3, 0), None);
+    let _ = app.update(Message::FocusEntityAtCaret);
+    assert_eq!(app.active_focus_filter(), FocusFilter::None);
+
+    app.set_active_cursor_and_mark(DocPos::new(4, 0), None);
+    let _ = app.update(Message::FocusEntityAtCaret);
+    assert_eq!(
+        app.active_focus_filter(),
+        FocusFilter::Entity {
+            canonical_name: "HARBOR DINER".into(),
+        }
+    );
+
+    // 4. Pure screenplay speaker with Parenthetical reports `(2 lines)` and steps over parenthetical cleanly.
+    app.set_active_cursor_and_mark(DocPos::new(9, 0), None);
+    let _ = app.update(Message::SetFocusFilter(FocusFilter::Entity {
+        canonical_name: "MARA".into(),
+    }));
+    {
+        let mut sim = Simulator::with_size(
+            IcedSettings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(sim.find("MARA (2 lines)").is_ok());
+        assert!(sim.find("2 / 2").is_ok());
+    }
+    let _ = app.update(Message::StepFocusFilter(1));
+    assert_eq!(app.active_tab_cursor_and_mark().expect("cursor").0.block, 7);
+    let _ = app.update(Message::StepFocusFilter(1));
+    assert_eq!(app.active_tab_cursor_and_mark().expect("cursor").0.block, 9);
+
+    // 5. Pure speaker with 0 dialogue lines falls back to cue turn count (`1 line`).
+    let _ = app.update(Message::SetFocusFilter(FocusFilter::Entity {
+        canonical_name: "SILENT".into(),
+    }));
+    {
+        let mut sim = Simulator::with_size(
+            IcedSettings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(sim.find("SILENT (1 line)").is_ok());
+    }
+}
+
+#[test]
+fn entity_autocomplete_ranking_exact_match_zero_mentions_block_idx_and_live_refresh() {
+    use folio_ui::app::WorkerEvent;
+
+    let (mut app, _dir) = boot_test_app();
+    let pane_id = app.inspect_ui_state().focused_pane;
+    let doc_id = app.inspect_ui_state().active_doc_id.expect("active doc");
+    let doc_handle = app.documents[&doc_id].doc.clone();
+    replace_active_doc_blocks(
+        &mut app,
+        vec![
+            BlockData::DocumentMetadata(Box::new(DocumentMetadata {
+                entities: vec![
+                    EntityEntry {
+                        canonical_name: "Captain Mara".into(),
+                        category: EntityCategory::Character,
+                        aliases: vec!["The Boss".into()],
+                        case_sensitive: false,
+                    },
+                    EntityEntry {
+                        canonical_name: "Unused Ghost".into(),
+                        category: EntityCategory::Character,
+                        aliases: Vec::new(),
+                        case_sensitive: false,
+                    },
+                    EntityEntry {
+                        canonical_name: "Harbor Diner".into(),
+                        category: EntityCategory::Location,
+                        aliases: vec!["Pier Cafe".into()],
+                        case_sensitive: false,
+                    },
+                ],
+                ..DocumentMetadata::default()
+            })),
+            BlockData::text("Captain Mara visits [[Captain Mara]] once."),
+            BlockData::text("Insert here: [[the"),
+        ],
+    );
+
+    let caret = folio_typo::Rect {
+        x: 160.0,
+        y: 60.0,
+        width: 2.0,
+        height: 20.0,
+    };
+
+    // 1. Empty query shows `Entity` header, lists existing entities (with `Character · 2` vs `Character`),
+    //    and hides `Create as ...` creation rows.
+    let _ = app.update(Message::Document(DocumentSignal::CitationTriggerChanged {
+        pane_id: pane_id.0,
+        trigger: Some(AutocompleteTrigger::Entity {
+            block_idx: 2,
+            raw_range: 13..15,
+            query: String::new(),
+        }),
+        caret_rect: caret,
+    }));
+    {
+        let mut sim = Simulator::with_size(
+            IcedSettings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(sim.find("Entity").is_ok(), "header label must render");
+        assert!(sim.find("Character · 2").is_ok());
+        assert!(sim.find("Character").is_ok());
+        assert!(sim.find("Character · 0").is_err(), "0-mention entity must omit count dot");
+        assert!(sim.find("Create as Character").is_err(), "empty query must not show creation rows");
+    }
+
+    // 2. Alias substring query (`cafe`) matches Harbor Diner via alias_sub.
+    let _ = app.update(Message::Document(DocumentSignal::CitationTriggerChanged {
+        pane_id: pane_id.0,
+        trigger: Some(AutocompleteTrigger::Entity {
+            block_idx: 2,
+            raw_range: 13..18,
+            query: "cafe".into(),
+        }),
+        caret_rect: caret,
+    }));
+    {
+        let mut sim = Simulator::with_size(
+            IcedSettings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(sim.find("Harbor Diner").is_ok());
+    }
+
+    // 3. Exact canonical match suppresses `Create as ...` rows.
+    let _ = app.update(Message::Document(DocumentSignal::CitationTriggerChanged {
+        pane_id: pane_id.0,
+        trigger: Some(AutocompleteTrigger::Entity {
+            block_idx: 2,
+            raw_range: 13..18,
+            query: "Captain Mara".into(),
+        }),
+        caret_rect: caret,
+    }));
+    {
+        let mut sim = Simulator::with_size(
+            IcedSettings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(sim.find("Captain Mara").is_ok());
+        assert!(sim.find("Create as Character").is_err());
+    }
+
+    // 4. Alias prefix query (`the`) on block 2 accepts Captain Mara into block 2 (not 0 or 1).
+    let _ = app.update(Message::Document(DocumentSignal::CitationTriggerChanged {
+        pane_id: pane_id.0,
+        trigger: Some(AutocompleteTrigger::Entity {
+            block_idx: 2,
+            raw_range: 13..18,
+            query: "the".into(),
+        }),
+        caret_rect: caret,
+    }));
+    let _ = app.update(Message::AcceptAutocompleteIndex(0));
+    doc_handle.read(|doc| {
+        assert_eq!(doc.block_text(2), "Insert here: [[Captain Mara]]");
+    });
+
+    // 5. Open autocomplete refreshes live when EntityIndexPublished arrives for active doc.
+    let _ = app.update(Message::Document(DocumentSignal::CitationTriggerChanged {
+        pane_id: pane_id.0,
+        trigger: Some(AutocompleteTrigger::Entity {
+            block_idx: 2,
+            raw_range: 13..15,
+            query: "Solstice".into(),
+        }),
+        caret_rect: caret,
+    }));
+    doc_handle.edit(EditOrigin::User, |doc| {
+        doc.insert_block(3, BlockData::text("Meet [[Solstice]] now."), DocPos::ZERO);
+    });
+    app.flush_background_workers_sync();
+    let rev = app.services.entity_cache.revision();
+    let _ = app.update(Message::Worker(WorkerEvent::EntityIndexUpdated {
+        doc_id: doc_id.0,
+        revision: rev,
+    }));
+    {
+        let mut sim = Simulator::with_size(
+            IcedSettings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(sim.find("Solstice").is_ok());
+        assert!(
+            sim.find("Create as Character").is_err(),
+            "live refresh must drop Create rows once Solstice enters the index"
+        );
+    }
+}
