@@ -359,6 +359,37 @@ fn execute_rename_character(
         app.is_rename_character_modal_open(),
         "OpenRename must open the centered RenameCharacter modal"
     );
+    // Modal exclusivity: even if editor focus and an autocomplete trigger arrive while the
+    // centered RenameCharacter modal is open, `is_window_modal()` must block autocomplete and
+    // preserve the active RenameCharacter modal.
+    let focused_pane = app.inspect_ui_state().focused_pane.0;
+    let _ = app.update(Message::Document(folio_ui::DocumentSignal::Focused {
+        pane_id: focused_pane,
+    }));
+    let _ = app.update(Message::Document(
+        folio_ui::DocumentSignal::CitationTriggerChanged {
+            pane_id: focused_pane,
+            trigger: Some(folio_ui::app::AutocompleteTrigger::CharacterName {
+                block_idx: 0,
+                raw_range: 0..0,
+                prefix: String::new(),
+            }),
+            caret_rect: folio_typo::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 2.0,
+                height: 16.0,
+            },
+        },
+    ));
+    assert!(
+        app.active_autocomplete_snapshot().is_none(),
+        "RenameCharacter modal must block autocomplete from opening"
+    );
+    assert!(
+        app.is_rename_character_modal_open(),
+        "autocomplete signal must not clobber centered RenameCharacter modal"
+    );
     let _ = app.update(Message::ScriptInspector(
         ScriptInspectorAction::RenameInputChanged(new_name.to_owned()),
     ));

@@ -1244,3 +1244,64 @@ fn script_autocomplete_modal_guard_selection_preservation_and_live_refresh() {
         0
     );
 }
+
+#[test]
+fn rename_character_modal_blocks_script_and_citation_autocomplete() {
+    let (mut app, _dir) = boot_test_app_with_blocks(vec![
+        BlockData::script(ScriptElementKind::SceneHeading, "INT. STUDIO - DAY"),
+        BlockData::script(ScriptElementKind::Character, "ELIAS"),
+        BlockData::script(ScriptElementKind::Dialogue, "First."),
+        BlockData::script(ScriptElementKind::Character, "MARA"),
+        BlockData::script(ScriptElementKind::Dialogue, "Second."),
+        BlockData::script(ScriptElementKind::Character, ""),
+    ]);
+
+    let focused_pane = app.inspect_ui_state().focused_pane.0;
+    let _ = app.update(Message::ScriptInspector(ScriptInspectorAction::OpenRename(
+        "ELIAS".into(),
+    )));
+    assert!(app.is_rename_character_modal_open());
+
+    // Even when editor focus and typing or citation triggers arrive while RenameCharacter is open,
+    // `ActiveOverlay::is_window_modal()` must block autocomplete and preserve the modal.
+    app.set_active_cursor_and_mark(DocPos::new(5, 0), None);
+    type_str(&mut app, "M");
+    assert!(
+        app.active_autocomplete_snapshot().is_none(),
+        "RenameCharacter modal must block script autocomplete from opening"
+    );
+    assert!(
+        app.is_rename_character_modal_open(),
+        "script autocomplete trigger must not clobber RenameCharacter modal"
+    );
+
+    let _ = app.update(Message::Document(
+        folio_ui::DocumentSignal::CitationTriggerChanged {
+            pane_id: focused_pane,
+            trigger: Some(AutocompleteTrigger::Citation {
+                block_idx: 2,
+                raw_range: 0..2,
+                query: String::new(),
+            }),
+            caret_rect: folio_typo::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 2.0,
+                height: 16.0,
+            },
+        },
+    ));
+    assert!(
+        app.active_autocomplete_snapshot().is_none(),
+        "RenameCharacter modal must block citation autocomplete from opening"
+    );
+    assert!(
+        app.is_rename_character_modal_open(),
+        "citation autocomplete trigger must not clobber RenameCharacter modal"
+    );
+
+    let _ = app.update(Message::ScriptInspector(
+        ScriptInspectorAction::CancelRename,
+    ));
+    assert!(!app.is_rename_character_modal_open());
+}

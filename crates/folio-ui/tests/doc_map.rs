@@ -2410,3 +2410,565 @@ fn dual_dialogue_outline_renders_side_by_side_columns_and_hit_tests_right_column
     assert_dual_dialogue_layout("virtual-top", &vframe_top.layout);
     assert_dual_dialogue_layout("virtual-mid", &vframe_mid.layout);
 }
+
+#[test]
+fn scene_heading_indent_spacing_and_body_child_x_match_exact_geometry_in_eager_and_virtual_modes() {
+    use folio_core::ScriptElementKind;
+
+    let doc = DocumentBuffer::from_blocks(vec![
+        BlockData::script(ScriptElementKind::SceneHeading, "INT. EMPTY - DAY"),
+        BlockData::script(ScriptElementKind::SceneHeading, "INT. ROOM - DAY"),
+        BlockData::script(ScriptElementKind::Action, "Top scene action."),
+        BlockData::heading(1, "Act One"),
+        BlockData::script(ScriptElementKind::SceneHeading, "INT. LAB - DAY"),
+        BlockData::script(ScriptElementKind::Action, "Act one action."),
+        BlockData::heading(2, "Sequence Two"),
+        BlockData::script(ScriptElementKind::SceneHeading, "INT. VAULT - NIGHT"),
+        BlockData::script(ScriptElementKind::Action, "Vault action."),
+        BlockData::heading(2, "Interlude"),
+        BlockData::text("Prose after interlude."),
+        BlockData::heading(4, "Deep Subact"),
+        BlockData::script(ScriptElementKind::SceneHeading, "EXT. ROOF - DAWN"),
+    ]);
+
+    let data = build_document_map(&doc, &[], &HashMap::new());
+    let eager = compute_document_map_layout(&data, &BTreeSet::new(), 280.0);
+
+    let source = DocumentMapSource {
+        snapshot: doc.snapshot(),
+        matches: Arc::new(DocumentMapMatches::default()),
+        secondary_matches: Arc::new(DocumentMapMatches::default()),
+        image_aspects: Arc::new(HashMap::new()),
+        doc_id: 80,
+        doc_version: doc.version(),
+        ..DocumentMapSource::empty()
+    };
+    let mut lru = WordPillLru::new();
+    let vframe = compute_viewport_camera_frame(
+        &source,
+        &BTreeSet::new(),
+        DocumentMapViewport {
+            width: 280.0,
+            height: 800.0,
+            camera: DocumentMapCamera::default(),
+        },
+        &mut lru,
+    );
+
+    for (mode, layout) in [("eager", &eager), ("virtual", &vframe.layout)] {
+        let item_of = |blk: usize| {
+            layout
+                .items
+                .iter()
+                .find(|it| it.block_idx == blk)
+                .unwrap_or_else(|| panic!("{mode}: missing block {blk}"))
+        };
+        let first_pill_x = |blk: usize| {
+            let it = item_of(blk);
+            layout.pills[it.pill_start].x
+        };
+
+        let assert_scene = |blk: usize, want_chev: f32, want_text: f32, want_children: bool| {
+            match item_of(blk).visual {
+                DocumentMapItemVisual::SceneHeading {
+                    chevron_x,
+                    text_x,
+                    has_children,
+                    ..
+                } => {
+                    assert!((chevron_x - want_chev).abs() < 0.05, "{mode} blk {blk}: chevron_x {chevron_x} != {want_chev}");
+                    assert!((text_x - want_text).abs() < 0.05, "{mode} blk {blk}: text_x {text_x} != {want_text}");
+                    assert_eq!(has_children, want_children, "{mode} blk {blk}: has_children");
+                }
+                ref other => panic!("{mode} blk {blk}: expected SceneHeading, got {other:?}"),
+            }
+        };
+
+        assert_scene(0, 13.0, 26.0, false);
+        assert_scene(1, 13.0, 26.0, true);
+        assert_scene(4, 21.0, 34.0, true);
+        assert_scene(7, 29.0, 42.0, true);
+        assert_scene(12, 37.0, 50.0, false);
+
+        // Exact vertical spacing: PAD_Y=10.0, row_h=17.5, HEADING_GAP=3.5, top_margin=4.0.
+        let s0 = item_of(0);
+        let s1 = item_of(1);
+        let a2 = item_of(2);
+        assert!((s0.y_top - 10.0).abs() < 0.05, "{mode}: s0.y_top={}", s0.y_top);
+        assert!((s0.y_bot - 27.5).abs() < 0.05, "{mode}: s0.y_bot={}", s0.y_bot);
+        assert!((s1.y_top - 35.0).abs() < 0.05, "{mode}: s1.y_top={}", s1.y_top);
+        assert!((s1.y_bot - 52.5).abs() < 0.05, "{mode}: s1.y_bot={}", s1.y_bot);
+        assert!((a2.y_top - 56.0).abs() < 0.05, "{mode}: a2.y_top={}", a2.y_top);
+
+        // Exact child X under top-level scene, H1+scene, H2+scene (sc > md), and H2-after-scene (md > sc).
+        assert!((first_pill_x(2) - 26.0).abs() < 0.05, "{mode}: blk 2 x={}", first_pill_x(2));
+        assert!((first_pill_x(5) - 34.0).abs() < 0.05, "{mode}: blk 5 x={}", first_pill_x(5));
+        assert!((first_pill_x(8) - 42.0).abs() < 0.05, "{mode}: blk 8 x={}", first_pill_x(8));
+        assert!((first_pill_x(10) - 34.0).abs() < 0.05, "{mode}: blk 10 x={}", first_pill_x(10));
+    }
+
+    // Headingless, sceneless screenplay body block starts at PAD_X = 13.0 in virtual mode too.
+    let headless = DocumentBuffer::from_blocks(vec![BlockData::script(
+        ScriptElementKind::Action,
+        "Lone action line.",
+    )]);
+    let hsource = DocumentMapSource {
+        snapshot: headless.snapshot(),
+        matches: Arc::new(DocumentMapMatches::default()),
+        secondary_matches: Arc::new(DocumentMapMatches::default()),
+        image_aspects: Arc::new(HashMap::new()),
+        doc_id: 81,
+        doc_version: headless.version(),
+        ..DocumentMapSource::empty()
+    };
+    let hframe = compute_viewport_camera_frame(
+        &hsource,
+        &BTreeSet::new(),
+        DocumentMapViewport {
+            width: 280.0,
+            height: 200.0,
+            camera: DocumentMapCamera::default(),
+        },
+        &mut lru,
+    );
+    assert!((hframe.layout.pills[0].x - 13.0).abs() < 0.05);
+}
+
+fn block_pill_row_count(layout: &folio_ui::doc_map::DocumentMapLayout, blk: usize) -> usize {
+    let it = layout.items.iter().find(|it| it.block_idx == blk).unwrap();
+    layout.pills[it.pill_start..it.pill_end]
+        .iter()
+        .map(|p| (p.y * 10.0) as i32)
+        .collect::<BTreeSet<_>>()
+        .len()
+}
+
+fn block_pill_max_right(layout: &folio_ui::doc_map::DocumentMapLayout, blk: usize) -> f32 {
+    let it = layout.items.iter().find(|it| it.block_idx == blk).unwrap();
+    layout.pills[it.pill_start..it.pill_end]
+        .iter()
+        .map(|p| p.x + p.width)
+        .fold(f32::NEG_INFINITY, f32::max)
+}
+
+#[test]
+fn screenplay_body_columns_enforce_exact_wrapping_proportions() {
+    use folio_core::ScriptElementKind;
+
+    let doc = DocumentBuffer::from_blocks(vec![
+        BlockData::script(ScriptElementKind::SceneHeading, "INT. ARCHIVE - DAY"),
+        BlockData::script(
+            ScriptElementKind::Character,
+            "LIEUTENANT COMMANDER ALEXANDER HENDERSON JUNIOR FOURTH OF THE ARCHIVE GUARD",
+        ),
+        BlockData::script(
+            ScriptElementKind::Parenthetical,
+            "(quietly adjusting his heavy brass spectacles while scanning the darkened ledger shelves slowly)",
+        ),
+        BlockData::script(
+            ScriptElementKind::Dialogue,
+            "Every single entry in this entire catalog was altered before midnight and nobody at the desk noticed the missing page numbers.",
+        ),
+        BlockData::script(
+            ScriptElementKind::Transition,
+            "SMASH CUT BACK TO THE FLOODED BASEMENT ARCHIVE CORRIDOR OUTSIDE THE VAULT DOOR IMMEDIATELY:",
+        ),
+    ]);
+
+    let data = build_document_map(&doc, &[], &HashMap::new());
+    let layout = compute_document_map_layout(&data, &BTreeSet::new(), 280.0);
+    let pills_of = |blk: usize| {
+        let it = layout.items.iter().find(|it| it.block_idx == blk).unwrap();
+        &layout.pills[it.pill_start..it.pill_end]
+    };
+
+    // Scene child rect: x = 26.0, max_x = 267.0, width = 241.0.
+    let bx = 26.0_f32;
+    let w = 241.0_f32;
+    let row_right = bx + w;
+
+    assert!((pills_of(1)[0].x - (bx + w * 0.367)).abs() < 0.1);
+    assert!(block_pill_row_count(&layout, 1) >= 2 && block_pill_max_right(&layout, 1) <= row_right + 0.1);
+
+    let paren_max = bx + w * (1.0 - 0.317);
+    assert!((pills_of(2)[0].x - (bx + w * 0.267)).abs() < 0.1);
+    assert!(block_pill_row_count(&layout, 2) >= 2);
+    assert!(
+        block_pill_max_right(&layout, 2) <= paren_max + 0.1
+            && block_pill_max_right(&layout, 2) > paren_max - 30.0
+    );
+
+    let dlg_max = bx + w * 0.75;
+    assert!((pills_of(3)[0].x - (bx + w * 0.167)).abs() < 0.1);
+    assert!(block_pill_row_count(&layout, 3) >= 2);
+    assert!(
+        block_pill_max_right(&layout, 3) <= dlg_max + 0.1
+            && block_pill_max_right(&layout, 3) > dlg_max - 30.0
+    );
+
+    let trans_start = bx + w * 0.45;
+    assert!(block_pill_row_count(&layout, 4) >= 2);
+    assert!(pills_of(4).iter().all(|p| p.x >= trans_start - 0.1));
+    assert!((block_pill_max_right(&layout, 4) - row_right).abs() < 0.75);
+}
+
+#[test]
+fn screenplay_dual_columns_enforce_exact_geometry() {
+    use folio_core::ScriptElementKind;
+    use folio_ui::doc_map::DualDialogueSide;
+
+    // Dual dialogue pair terminating at the very end of the document (`right_end == blocks.len()`).
+    let doc = DocumentBuffer::from_blocks(vec![
+        BlockData::script(ScriptElementKind::SceneHeading, "INT. ARCHIVE - DAY"),
+        BlockData::script(ScriptElementKind::Character, "ELIAS"),
+        BlockData::script(
+            ScriptElementKind::Parenthetical,
+            "(leaning forward slowly while tapping the wooden desk firmly)",
+        ),
+        BlockData::script(
+            ScriptElementKind::Dialogue,
+            "We must leave before midnight arrives.",
+        ),
+        BlockData::Script {
+            kind: ScriptElementKind::Character,
+            text: "MARA".into(),
+            dual: true,
+        },
+        BlockData::script(
+            ScriptElementKind::Dialogue,
+            "Stay calm and wait right here until morning comes.",
+        ),
+    ]);
+
+    let data = build_document_map(&doc, &[], &HashMap::new());
+    let layout = compute_document_map_layout(&data, &BTreeSet::new(), 280.0);
+    let item_of = |blk: usize| layout.items.iter().find(|it| it.block_idx == blk).unwrap();
+    let pills_of = |blk: usize| {
+        let it = item_of(blk);
+        &layout.pills[it.pill_start..it.pill_end]
+    };
+
+    let bx = 26.0_f32;
+    let col_w = (241.0_f32 - 6.0) * 0.5;
+    let right_x = bx + col_w + 6.0;
+
+    assert!(matches!(
+        item_of(1).visual,
+        DocumentMapItemVisual::ScriptCharacter { x, width, dual: Some(DualDialogueSide::Left) }
+            if (x - bx).abs() < 0.05 && (width - col_w).abs() < 0.05
+    ));
+    assert!((pills_of(1)[0].x - (bx + col_w * 0.22)).abs() < 0.1);
+
+    assert!(matches!(
+        item_of(2).visual,
+        DocumentMapItemVisual::ScriptParenthetical { x, width, dual: Some(DualDialogueSide::Left) }
+            if (x - bx).abs() < 0.05 && (width - col_w).abs() < 0.05
+    ));
+    assert!((pills_of(2)[0].x - (bx + col_w * 0.12)).abs() < 0.1);
+    let dual_paren_max = bx + col_w * 0.88;
+    assert!(block_pill_row_count(&layout, 2) >= 2);
+    assert!(
+        block_pill_max_right(&layout, 2) <= dual_paren_max + 0.1
+            && block_pill_max_right(&layout, 2) > dual_paren_max - 25.0
+    );
+
+    assert!(matches!(
+        item_of(5).visual,
+        DocumentMapItemVisual::ScriptDialogue { x, width, dual: Some(DualDialogueSide::Right) }
+            if (x - right_x).abs() < 0.05 && (width - col_w).abs() < 0.05
+    ));
+    assert!(block_pill_row_count(&layout, 5) < pills_of(5).len());
+    assert!(block_pill_max_right(&layout, 5) <= right_x + col_w + 0.1);
+
+    for blk in 1..=5 {
+        let it = item_of(blk);
+        assert_eq!(it.covered_block_end, blk + 1);
+        assert_eq!(it.subtree_block_end, blk + 1);
+    }
+    assert!((item_of(2).y_top - (item_of(1).y_bot + 5.5)).abs() < 0.05);
+    assert!((item_of(3).y_top - (item_of(2).y_bot + 5.5)).abs() < 0.05);
+    assert!((item_of(5).y_top - (item_of(4).y_bot + 5.5)).abs() < 0.05);
+}
+
+#[test]
+fn screenplay_orphan_left_dual_block_falls_back_to_single_column() {
+    use folio_ui::doc_map::{DocumentMapBlock, DocumentMapBlockKind, DocumentMapData, DualDialogueSide};
+
+    // Orphan Left dual block without a following Right block falls back to single-column layout.
+    let make_blk = |block_idx: usize, block_id: u64, kind: DocumentMapBlockKind, dual_side| {
+        DocumentMapBlock {
+            block_idx,
+            block_id,
+            kind,
+            dual_side,
+            words: vec![folio_ui::match_review::MatchMinimapWord {
+                len: 4,
+                match_idx: None,
+                secondary_hit: false,
+            }],
+            block_matches: Vec::new(),
+            has_secondary_match: false,
+            flags: folio_core::BlockFlags::default(),
+        }
+    };
+    let orphan_data = DocumentMapData {
+        blocks: vec![
+            make_blk(0, 101, DocumentMapBlockKind::ScriptCharacter, Some(DualDialogueSide::Left)),
+            make_blk(1, 102, DocumentMapBlockKind::ScriptAction, None),
+            make_blk(2, 103, DocumentMapBlockKind::ScriptCharacter, Some(DualDialogueSide::Left)),
+        ],
+    };
+    let orphan_layout = compute_document_map_layout(&orphan_data, &BTreeSet::new(), 280.0);
+    assert_eq!(orphan_layout.items.len(), 3);
+    assert!(matches!(
+        orphan_layout.items[0].visual,
+        DocumentMapItemVisual::ScriptCharacter { dual: None, .. }
+    ));
+    assert!(matches!(
+        orphan_layout.items[2].visual,
+        DocumentMapItemVisual::ScriptCharacter { dual: None, .. }
+    ));
+}
+
+fn count_matching_pixels(
+    rgba: &[u8],
+    img_w: u32,
+    rect: (u32, u32, u32, u32),
+    pred: impl Fn(u8, u8, u8) -> bool,
+) -> (usize, Option<(u32, u32, u32, u32)>) {
+    let (x0, y0, x1, y1) = rect;
+    let mut count = 0usize;
+    let mut min_x = u32::MAX;
+    let mut max_x = 0u32;
+    let mut min_y = u32::MAX;
+    let mut max_y = 0u32;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let idx = ((y * img_w + x) * 4) as usize;
+            let r = rgba[idx];
+            let g = rgba[idx + 1];
+            let b = rgba[idx + 2];
+            if pred(r, g, b) {
+                count += 1;
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    let bbox = (count > 0).then_some((min_x, min_y, max_x, max_y));
+    (count, bbox)
+}
+
+fn build_scene_card_render_fixture() -> iced::Element<'static, ()> {
+    use folio_ui::doc_map::{
+        DocumentMapBacking, DocumentMapBlock, DocumentMapBlockKind, DocumentMapData,
+        UnifiedDocumentMap, UnifiedDocumentMapHandlers, UnifiedDocumentMapView,
+    };
+    use folio_ui::{MatchReviewColors, PaperTheme};
+
+    let data = DocumentMapData {
+        blocks: vec![
+            DocumentMapBlock {
+                block_idx: 0,
+                block_id: 10,
+                kind: DocumentMapBlockKind::SceneHeading {
+                    title: "INT. ARCHIVE CORRIDOR VAULT BASEMENT CHAMBER - NIGHT".into(),
+                    timing_label: "1/8 pg".into(),
+                    synopsis: Some(
+                        "Mara unlocks the hidden archive ledger cabinet in the pouring midnight rain."
+                            .into(),
+                    ),
+                },
+                dual_side: None,
+                words: Vec::new(),
+                block_matches: Vec::new(),
+                has_secondary_match: false,
+                flags: folio_core::BlockFlags::default(),
+            },
+            DocumentMapBlock {
+                block_idx: 1,
+                block_id: 11,
+                kind: DocumentMapBlockKind::ScriptAction,
+                dual_side: None,
+                words: vec![folio_ui::match_review::MatchMinimapWord {
+                    len: 5,
+                    match_idx: Some(0),
+                    secondary_hit: false,
+                }],
+                block_matches: vec![0],
+                has_secondary_match: false,
+                flags: folio_core::BlockFlags::default(),
+            },
+            DocumentMapBlock {
+                block_idx: 2,
+                block_id: 12,
+                kind: DocumentMapBlockKind::SceneHeading {
+                    title: "EXT. ROOFTOP OBSERVATORY TOWER OVERLOOKING HARBOR - DAWN".into(),
+                    timing_label: String::new(),
+                    synopsis: None,
+                },
+                dual_side: None,
+                words: Vec::new(),
+                block_matches: Vec::new(),
+                has_secondary_match: false,
+                flags: folio_core::BlockFlags::default(),
+            },
+        ],
+    };
+
+    let collapsed = Arc::new(BTreeSet::from([10u64]));
+    let map: iced::Element<'static, ()> = UnifiedDocumentMap::new(
+        UnifiedDocumentMapView {
+            backing: DocumentMapBacking::Materialized(Arc::new(data)),
+            collapsed_headings: collapsed,
+            camera: DocumentMapCamera::default(),
+            show_highlights: true,
+            focused_match_idx: Some(0),
+            colors: MatchReviewColors {
+                highlight: [0.88, 0.56, 0.14, 1.0],
+                focus_bg: [0.95, 0.85, 0.55, 0.4],
+            },
+            secondary_highlight: None,
+            palette: PaperTheme::PaperLight.palette(),
+        },
+        UnifiedDocumentMapHandlers {
+            on_toggle_collapse: Some(Box::new(|_| ())),
+            on_select_match: Box::new(|_| ()),
+            on_select_block: Box::new(|_| ()),
+            on_move_blocks: None,
+            on_scroll_viewport: None,
+            on_scrub_fraction: None,
+        },
+    )
+    .into();
+
+    iced::widget::container(map)
+        .padding(iced::Padding {
+            top: 20.0,
+            left: 16.0,
+            right: 0.0,
+            bottom: 0.0,
+        })
+        .width(iced::Length::Fill)
+        .height(iced::Length::Fill)
+        .into()
+}
+
+#[test]
+fn unified_document_map_draws_scene_heading_cards_timing_synopsis_and_collapsed_dots() {
+    let mut sim = iced_test::Simulator::with_size(
+        iced::Settings::default(),
+        iced::Size::new(260.0, 120.0),
+        build_scene_card_render_fixture(),
+    );
+    let snap = sim.snapshot(&iced::Theme::Light).expect("snapshot");
+    let dir = tempdir().expect("tempdir");
+    assert!(snap.matches_image(dir.path().join("scene")).expect("write png"));
+    let png_path = fs::read_dir(dir.path())
+        .expect("read_dir")
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|e| e == "png"))
+        .expect("snapshot png written");
+    let img = image::open(png_path).expect("decode snapshot png").to_rgba8();
+    let rgba = img.as_raw();
+    let w = img.width();
+    let scale = w / 260;
+    assert!(scale >= 1 && w == 260 * scale, "unexpected width {w}");
+    let is_ink = |r: u8, g: u8, b: u8| r < 200 && g < 200 && b < 200;
+    let is_dot = |r: u8, _g: u8, b: u8| r > 170 && b < 110;
+    let band = |lx0: u32, ly0: u32, lx1: u32, ly1: u32| {
+        let (cnt, bbox) = count_matching_pixels(
+            rgba,
+            w,
+            (lx0 * scale, ly0 * scale, lx1 * scale, ly1 * scale),
+            is_ink,
+        );
+        let lbbox = bbox.map(|(x0, y0, x1, y1)| (x0 / scale, y0 / scale, x1 / scale, y1 / scale));
+        (cnt, lbbox)
+    };
+
+    // bounds = (16, 20, 244, 100).
+    // Scene 0: y_top=10, y_bot=39 -> row_y=30, row_h=29, title_h=16, chevron=(34, 38), text_x=42.
+    // dots.reserve_px=14, timing_w=6*5.6+8=41.6 -> text_w=152.4 (x=42..194.4), timing_x=194.4..236, dot=(250, 38).
+    let (chev0, chev0_box) = band(29, 32, 40, 44);
+    assert!(chev0 >= 4, "Scene 0 chevron must render ink, got {chev0}");
+    let chev0_box = chev0_box.unwrap();
+    assert!(chev0_box.1 >= 33 && chev0_box.3 <= 43, "chevron Y out of band: {chev0_box:?}");
+
+    // Measure full title+timing+dot+synopsis+Scene1 bands in physical pixels (scale = 2x in tiny-skia).
+    let (title0_px, title0_pbox) =
+        count_matching_pixels(rgba, w, (41 * scale, 30 * scale, 195 * scale, 46 * scale), is_ink);
+    let title0_pbox = title0_pbox.expect("Scene 0 title ink");
+    assert!(
+        title0_px >= 1900,
+        "Scene 0 Semibold title ink count must stay heavy, got {title0_px}"
+    );
+    assert!(
+        title0_pbox.0 <= 45 * scale
+            && title0_pbox.2 >= 182 * scale
+            && title0_pbox.2 <= 189 * scale,
+        "Scene 0 ellipsized title X must match text_w=152.4: {title0_pbox:?}"
+    );
+    assert!(
+        title0_pbox.1 >= 32 * scale && title0_pbox.3 <= 43 * scale,
+        "Scene 0 title Y must vertically center inside title_h=16: {title0_pbox:?}"
+    );
+
+    let (timing0_px, timing0_pbox) =
+        count_matching_pixels(rgba, w, (195 * scale, 30 * scale, 260 * scale, 46 * scale), is_ink);
+    let timing0_pbox = timing0_pbox.expect("Scene 0 timing badge ink");
+    assert!(timing0_px >= 150, "Scene 0 timing badge ink too sparse: {timing0_px}");
+    assert!(
+        timing0_pbox.0 >= 205 * scale
+            && timing0_pbox.0 <= 214 * scale
+            && timing0_pbox.2 >= 232 * scale
+            && timing0_pbox.2 <= 238 * scale,
+        "Scene 0 timing badge must right-align flush to x=236 before dot slot: {timing0_pbox:?}"
+    );
+
+    let (dot0_px, dot0_pbox) =
+        count_matching_pixels(rgba, w, (238 * scale, 30 * scale, 255 * scale, 60 * scale), is_dot);
+    let dot0_pbox = dot0_pbox.expect("Scene 0 collapsed match dot");
+    assert!(dot0_px >= 60, "Scene 0 collapsed match dot too small: {dot0_px}");
+    assert!(
+        dot0_pbox.0 >= 240 * scale
+            && dot0_pbox.2 <= 252 * scale
+            && dot0_pbox.1 >= 33 * scale
+            && dot0_pbox.3 <= 43 * scale,
+        "Scene 0 collapsed dot must center on title midline (row_y + title_h * 0.5): {dot0_pbox:?}"
+    );
+
+    let (syn0_px, syn0_pbox) =
+        count_matching_pixels(rgba, w, (41 * scale, 46 * scale, 260 * scale, 60 * scale), is_ink);
+    let syn0_pbox = syn0_pbox.expect("Scene 0 synopsis ink");
+    assert!(syn0_px >= 1000, "Scene 0 synopsis ink too sparse: {syn0_px}");
+    assert!(
+        syn0_pbox.0 <= 45 * scale
+            && syn0_pbox.2 >= 230 * scale
+            && syn0_pbox.2 <= 241 * scale,
+        "Scene 0 ellipsized synopsis X must match syn_w=208 without overflowing right margin: {syn0_pbox:?}"
+    );
+    assert!(
+        syn0_pbox.1 >= 96 && syn0_pbox.3 >= 115,
+        "Scene 0 synopsis Y must center inside syn_h=13 (not clamped 10): {syn0_pbox:?}"
+    );
+
+    // Scene 1: y_top=46.5, y_bot=64.0 -> row_y=66.5, row_h=17.5, has_children=false, timing="", synopsis=None.
+    let (chev1, _) = band(29, 67, 40, 84);
+    assert_eq!(chev1, 0, "Scene 1 without children must render no chevron");
+
+    let (title1_px, title1_pbox) =
+        count_matching_pixels(rgba, w, (41 * scale, 66 * scale, 260 * scale, 85 * scale), is_ink);
+    let title1_pbox = title1_pbox.expect("Scene 1 title ink");
+    assert!(
+        title1_px >= 2600 && (title1_pbox.3 - title1_pbox.1) >= 5 * scale,
+        "Scene 1 Semibold title must render full unclipped height across empty-timing width: px={title1_px} box={title1_pbox:?}"
+    );
+    assert!(
+        title1_pbox.2 >= 230 * scale,
+        "Scene 1 with empty timing_label must use full width past x=230: {title1_pbox:?}"
+    );
+}

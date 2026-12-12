@@ -1126,6 +1126,10 @@ impl<'a> LayoutCursor<'a> {
             &mut self.items,
             &mut self.pills,
         )?;
+        debug_assert!(
+            right_end > start_idx,
+            "dual dialogue run must advance past start_idx"
+        );
         self.y = pair_bot + BLOCK_GAP;
         Some(right_end)
     }
