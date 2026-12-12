@@ -1,6 +1,6 @@
 ---
 id: fol-a18s
-status: open
+status: closed
 deps: [fol-rsao]
 links: []
 created: 2026-12-12T16:36:30Z
