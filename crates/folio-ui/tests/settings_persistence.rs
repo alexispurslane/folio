@@ -355,13 +355,13 @@ fn app_persists_font_size_and_ghost_min_chars_across_relaunch() {
         enable_firefox_watcher: false,
         load_sync_creds: false,
     });
-    assert_eq!(app.ghost_min_chars, 3);
+    assert_eq!(app.settings.ghost_min_chars, 3);
     let initial_size = app.typo.font_size_px;
 
     let _ = app.update(Message::StepFontSize(3.0));
     let _ = app.update(Message::StepGhostMinChars(2));
     assert_eq!(app.typo.font_size_px, initial_size + 3.0);
-    assert_eq!(app.ghost_min_chars, 5);
+    assert_eq!(app.settings.ghost_min_chars, 5);
     assert_eq!(
         app.services
             .ghost_min_chars
@@ -381,7 +381,7 @@ fn app_persists_font_size_and_ghost_min_chars_across_relaunch() {
         load_sync_creds: false,
     });
     assert_eq!(relaunched.typo.font_size_px, initial_size + 3.0);
-    assert_eq!(relaunched.ghost_min_chars, 5);
+    assert_eq!(relaunched.settings.ghost_min_chars, 5);
     assert_eq!(
         relaunched
             .services
@@ -476,7 +476,7 @@ fn settings_author_tab_edits_and_persists_author_profile_across_relaunch() {
         enable_firefox_watcher: false,
         load_sync_creds: false,
     });
-    assert!(app.author_profile.is_empty());
+    assert!(app.settings.author.is_empty());
 
     let _ = app.update(Message::ToggleSettings);
 
@@ -547,7 +547,7 @@ fn settings_author_tab_edits_and_persists_author_profile_across_relaunch() {
         load_sync_creds: false,
     });
     assert_eq!(
-        relaunched.author_profile,
+        relaunched.settings.author,
         AuthorProfile {
             name: "Alexis Purslane".into(),
             email: "alexis@example.org".into(),
@@ -578,7 +578,7 @@ fn settings_theme_dropdown_lists_themes_emits_message_and_persists() {
         enable_firefox_watcher: false,
         load_sync_creds: false,
     });
-    assert_eq!(app.theme, PaperTheme::PaperLight);
+    assert_eq!(app.settings.theme, PaperTheme::PaperLight);
 
     let _ = app.update(Message::ToggleSettings);
 
@@ -605,7 +605,7 @@ fn settings_theme_dropdown_lists_themes_emits_message_and_persists() {
             let _ = app.update(m);
         }
     }
-    assert_eq!(app.theme, PaperTheme::WarmSepia);
+    assert_eq!(app.settings.theme, PaperTheme::WarmSepia);
 
     {
         let mut sim = Simulator::with_size(
@@ -626,7 +626,7 @@ fn settings_theme_dropdown_lists_themes_emits_message_and_persists() {
             let _ = app.update(m);
         }
     }
-    assert_eq!(app.theme, PaperTheme::DarkInk);
+    assert_eq!(app.settings.theme, PaperTheme::DarkInk);
 
     let (relaunched, _) = FolioApp::boot_with_config(FolioBootConfig {
         fonts,
@@ -638,7 +638,7 @@ fn settings_theme_dropdown_lists_themes_emits_message_and_persists() {
         enable_firefox_watcher: false,
         load_sync_creds: false,
     });
-    assert_eq!(relaunched.theme, PaperTheme::DarkInk);
+    assert_eq!(relaunched.settings.theme, PaperTheme::DarkInk);
 }
 
 #[test]
@@ -726,7 +726,7 @@ fn settings_keymap_dropdown_switches_mode_updates_description_and_persists() {
         enable_firefox_watcher: false,
         load_sync_creds: false,
     });
-    assert_eq!(app.keymap_mode, KeymapMode::Cua);
+    assert_eq!(app.settings.keymap_mode, KeymapMode::Cua);
 
     let _ = app.update(Message::ToggleSettings);
 
@@ -771,7 +771,7 @@ fn settings_keymap_dropdown_switches_mode_updates_description_and_persists() {
             let _ = app.update(m);
         }
     }
-    assert_eq!(app.keymap_mode, KeymapMode::Emacs);
+    assert_eq!(app.settings.keymap_mode, KeymapMode::Emacs);
 
     {
         let mut sim = Simulator::with_size(
@@ -793,7 +793,7 @@ fn settings_keymap_dropdown_switches_mode_updates_description_and_persists() {
         enable_firefox_watcher: false,
         load_sync_creds: false,
     });
-    assert_eq!(relaunched.keymap_mode, KeymapMode::Emacs);
+    assert_eq!(relaunched.settings.keymap_mode, KeymapMode::Emacs);
 }
 
 #[test]

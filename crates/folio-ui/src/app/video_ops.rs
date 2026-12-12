@@ -42,7 +42,7 @@ pub enum VideoPlayerAction {
 impl FolioApp {
     /// Returns `true` when at least one embedded Video block is actively playing.
     pub fn has_playing_video(&self) -> bool {
-        self.video_players.values().any(VideoPlaybackSession::is_playing)
+        self.media.video_players.values().any(VideoPlaybackSession::is_playing)
     }
 
     pub(super) fn resolve_video_path(&self, raw_path: &str, base_dir: Option<&Path>) -> PathBuf {
@@ -58,7 +58,7 @@ impl FolioApp {
 
     pub(super) fn ensure_video_loaded(&mut self, raw_path: &str, base_dir: Option<&Path>) {
         let key = raw_path.trim();
-        if key.is_empty() || self.video_cache.contains_key(key) {
+        if key.is_empty() || self.media.video_cache.contains_key(key) {
             return;
         }
         let resolved = self.resolve_video_path(key, base_dir);
@@ -68,7 +68,7 @@ impl FolioApp {
         let mut next_dims = (**self.services.image_dimensions.load()).clone();
         next_dims.insert(key.to_owned(), (loaded.meta.width, loaded.meta.height));
         self.services.image_dimensions.store(Arc::new(next_dims));
-        self.video_cache.insert(key.to_owned(), loaded);
+        self.media.video_cache.insert(key.to_owned(), loaded);
         for tab_arc in self.tab_models.values() {
             if let Ok(mut tab) = tab_arc.lock() {
                 tab.images_layout_epoch = tab.images_layout_epoch.saturating_add(1);
@@ -98,17 +98,18 @@ impl FolioApp {
             .and_then(Path::parent)
             .map(Path::to_path_buf);
         self.ensure_video_loaded(&raw_path, base_dir.as_deref());
-        let loaded = self.video_cache.get(&raw_path)?.clone();
+        let loaded = self.media.video_cache.get(&raw_path)?.clone();
         let key = (pane_id, block_idx);
         let needs_replace = self
+            .media
             .video_players
             .get(&key)
             .is_none_or(|sess| sess.path() != loaded.path);
         if needs_replace {
-            self.video_players
+            self.media.video_players
                 .insert(key, VideoPlaybackSession::from_loaded(&loaded));
         }
-        self.video_players.get_mut(&key)
+        self.media.video_players.get_mut(&key)
     }
 
     pub(super) fn update_video_player(&mut self, action: VideoPlayerAction) -> Task<Message> {
@@ -139,7 +140,7 @@ impl FolioApp {
                 self.replace_video_block_via_dialog(pane_id, block_idx)
             }
             VideoPlayerAction::Tick => {
-                for session in self.video_players.values_mut() {
+                for session in self.media.video_players.values_mut() {
                     let _ = session.poll_latest_frame();
                 }
                 Task::none()
@@ -164,7 +165,7 @@ impl FolioApp {
             .and_then(|s| s.to_str())
             .unwrap_or("Video")
             .to_owned();
-        self.video_players.remove(&(pane_id, block_idx));
+        self.media.video_players.remove(&(pane_id, block_idx));
         let base_dir = self
             .documents
             .get(&doc_id)
@@ -190,8 +191,8 @@ impl FolioApp {
         rect: &VisibleVideoRect,
         loaded: &'a LoadedVideo,
     ) -> Element<'a, Message> {
-        let p = self.theme.palette();
-        let session = self.video_players.get(&(pane_id, rect.block_idx));
+        let p = self.settings.theme.palette();
+        let session = self.media.video_players.get(&(pane_id, rect.block_idx));
         let is_playing = session.is_some_and(VideoPlaybackSession::is_playing);
         let is_muted = session.is_some_and(VideoPlaybackSession::is_muted);
         let pos_secs = session.map_or(0.0, VideoPlaybackSession::position_secs);

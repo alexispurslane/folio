@@ -122,7 +122,7 @@ fn infer_document_title(doc: &DocumentBuffer, path: Option<&Path>) -> String {
 
 impl FolioApp {
     pub(super) fn today_ymd(&self) -> String {
-        self.today_ymd_override
+        self.test_hooks.today_ymd_override
             .clone()
             .unwrap_or_else(local_today_ymd)
     }
@@ -136,13 +136,13 @@ impl FolioApp {
             .documents
             .get(&doc_id)
             .and_then(|open| open.path.as_deref());
-        infer_document_metadata(doc, path, &self.author_profile, &self.today_ymd())
+        infer_document_metadata(doc, path, &self.settings.author, &self.today_ymd())
     }
 
     /// Ensures every open document with a `DocumentMetadata` block has a version-matched
     /// `text_editor::Content` for its multi-line Abstract box.
     pub(super) fn sync_metadata_abstract_editors(&mut self) {
-        self.metadata_abstracts
+        self.media.metadata_abstracts
             .retain(|doc_id, _| self.documents.contains_key(doc_id));
         let doc_ids: Vec<DocId> = self.documents.keys().copied().collect();
         for doc_id in doc_ids {
@@ -158,16 +158,17 @@ impl FolioApp {
                 Some((blk.id, doc.version(), (**meta).clone()))
             });
             let Some((block_id, version, meta)) = state else {
-                self.metadata_abstracts.remove(&doc_id);
+                self.media.metadata_abstracts.remove(&doc_id);
                 continue;
             };
             let up_to_date = self
+                .media
                 .metadata_abstracts
                 .get(&doc_id)
                 .is_some_and(|c| c.block_id == block_id && c.doc_version == version);
             if !up_to_date {
                 let abstract_text = meta.abstract_text.clone();
-                self.metadata_abstracts.insert(
+                self.media.metadata_abstracts.insert(
                     doc_id,
                     MetadataAbstractCache {
                         block_id,
@@ -209,7 +210,7 @@ impl FolioApp {
                 block_id,
                 block_idx,
             } => {
-                let author = self.author_profile.clone();
+                let author = self.settings.author.clone();
                 let today = self.today_ymd();
                 let path = self
                     .workspace
@@ -297,7 +298,7 @@ impl FolioApp {
             return;
         };
         self.sync_metadata_abstract_editors();
-        let Some(cache) = self.metadata_abstracts.get_mut(&doc_id) else {
+        let Some(cache) = self.media.metadata_abstracts.get_mut(&doc_id) else {
             return;
         };
         let is_edit = ed_action.is_edit();
@@ -331,7 +332,7 @@ impl FolioApp {
         } else {
             return;
         };
-        if let Some(cache) = self.metadata_abstracts.get_mut(&doc_id) {
+        if let Some(cache) = self.media.metadata_abstracts.get_mut(&doc_id) {
             cache.doc_version = new_version;
             cache.meta.abstract_text = cache.content.text().replace("\r\n", "\n");
         }
@@ -348,10 +349,11 @@ impl FolioApp {
         doc_id: DocId,
         rect: &VisibleMetadataRect,
     ) -> Element<'a, Message> {
-        let p = self.theme.palette();
+        let p = self.settings.theme.palette();
         let block_id = rect.block_id;
         let block_idx = rect.block_idx;
         let Some(cache) = self
+            .media
             .metadata_abstracts
             .get(&doc_id)
             .filter(|c| c.block_id == block_id)

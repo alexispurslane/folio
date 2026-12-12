@@ -328,7 +328,7 @@ impl FolioApp {
             });
         }
         if moved {
-            self.hovered_block = None;
+            self.hover.block = None;
             self.mark_document_dirty(tab_entry.doc_id);
         }
     }
@@ -374,7 +374,7 @@ impl FolioApp {
     /// Deterministically drains all queued SQLite `store_writer` writes without sleeping.
     pub fn flush_store_writer_sync(&self) {
         let (tx, rx) = crossbeam_channel::bounded(1);
-        if self.store_writer.send(StoreWriteOp::Flush(tx)).is_ok() {
+        if self.citations_ui.store_writer.send(StoreWriteOp::Flush(tx)).is_ok() {
             let _ = rx.recv();
         }
     }
@@ -382,7 +382,7 @@ impl FolioApp {
     /// Synchronously executes `ForgetUrl`'s exact production SQLite/index update and routes
     /// `Message::LibraryReloaded` for headless PBT without spawning a Tokio task.
     pub fn forget_url_sync(&mut self, url: &str) {
-        forget_url_blocking(&self.citation_store, &self.search_index, url);
+        forget_url_blocking(&self.citations_ui.store, &self.citations_ui.search_index, url);
         let _ = self.update(Message::LibraryReloaded {
             toast: format!("Forgot {url}"),
             domains_to_warm: Vec::new(),
@@ -393,8 +393,8 @@ impl FolioApp {
     /// `Message::LibraryReloaded` for headless PBT without spawning a Tokio task.
     pub fn forget_domain_sync(&mut self, url_or_domain: &str) {
         let dom = normalize_domain(url_or_domain);
-        self.favicon_handles.remove(&dom);
-        let (n, clean_dom) = forget_domain_blocking(&self.citation_store, &self.search_index, dom);
+        self.citations_ui.favicon_handles.remove(&dom);
+        let (n, clean_dom) = forget_domain_blocking(&self.citations_ui.store, &self.citations_ui.search_index, dom);
         let _ = self.update(Message::LibraryReloaded {
             toast: format!("Forgot {n} entries from {clean_dom}"),
             domains_to_warm: Vec::new(),
@@ -424,7 +424,7 @@ impl FolioApp {
                 tab.active_word_ghost = self.services.predict_active_ghost(
                     doc,
                     &tab.session,
-                    self.spellcheck_enabled && !self.overlay.is_autocomplete(),
+                    self.settings.spellcheck_enabled && !self.overlay.is_autocomplete(),
                 );
             });
         }
@@ -544,7 +544,7 @@ impl FolioApp {
                 return;
             };
             let doc_handle = tab.doc.clone();
-            let spell_on = self.spellcheck_enabled;
+            let spell_on = self.settings.spellcheck_enabled;
             let services = Arc::clone(&self.services);
             doc_handle.edit(EditOrigin::User, |doc| {
                 let prev_ver = doc.version();
@@ -648,7 +648,7 @@ impl FolioApp {
             let Ok(mut tab) = tab_arc.lock() else {
                 return false;
             };
-            accept_active_word_ghost_in_tab(&mut tab, &self.services, self.typewriter_scroll)
+            accept_active_word_ghost_in_tab(&mut tab, &self.services, self.settings.typewriter_scroll)
         };
         if let Some(m) = mutation {
             let _ = self.update(Message::Document(m.into_signal(pane_id.0)));
@@ -714,7 +714,7 @@ impl FolioApp {
 
     /// Returns the latest `DocumentMapSource` published for the active document.
     pub fn active_doc_map_source(&self) -> Arc<DocumentMapSource> {
-        Arc::clone(&self.doc_map_source)
+        Arc::clone(&self.doc_map.source)
     }
 
     /// Returns the active pane's authoritative `DocumentMapCamera`.
@@ -756,20 +756,20 @@ impl FolioApp {
 
     /// Returns the pane and target URL of the currently hovered unfocused link, if any.
     pub fn hovered_link(&self) -> Option<(PaneId, &str)> {
-        self.hovered_link
+        self.hover.link
             .as_ref()
             .map(|(pid, target)| (*pid, target.as_str()))
     }
 
     /// Returns the live right-sidebar Library search query string.
     pub fn bookmarks_query_text(&self) -> &str {
-        &self.bookmarks_query
+        &self.citations_ui.bookmarks_query
     }
 
     /// Overrides the Unix timestamp (seconds) used by Command Palette frecency recording and
     /// ranking so headless stateful property tests run deterministically without wall-clock drift.
     pub fn set_palette_clock_secs(&mut self, now_secs: Option<u64>) {
-        self.palette_clock_override = now_secs;
+        self.test_hooks.palette_clock_override = now_secs;
     }
 
     /// Returns a snapshot of the live `PaletteContext` used for availability and dispatch.
@@ -779,7 +779,7 @@ impl FolioApp {
 
     /// Overrides the local calendar date (`YYYY-MM-DD`) used when inferring new Document Metadata.
     pub fn set_today_ymd_for_tests(&mut self, ymd: Option<String>) {
-        self.today_ymd_override = ymd;
+        self.test_hooks.today_ymd_override = ymd;
     }
 
     /// Returns the active document's singleton `DocumentMetadata` payload if present.
@@ -800,13 +800,13 @@ impl FolioApp {
     pub fn command_palette_usage_snapshot(
         &self,
     ) -> std::collections::BTreeMap<String, crate::command_palette::PaletteUsageEntry> {
-        self.palette_usage.clone()
+        self.settings.command_palette_usage.clone()
     }
 
     pub fn block_type_usage_snapshot(
         &self,
     ) -> std::collections::BTreeMap<String, crate::command_palette::PaletteUsageEntry> {
-        self.block_type_usage.clone()
+        self.settings.block_type_usage.clone()
     }
 
     pub fn settings_snapshot(&self) -> crate::settings::AppSettings {
@@ -822,7 +822,7 @@ impl FolioApp {
         let matches = crate::command_palette::rank_palette_commands(
             &palette.query,
             &ctx,
-            &self.palette_usage,
+            &self.settings.command_palette_usage,
             self.palette_now_secs(),
         );
         Some((palette.query.clone(), palette.selected, matches))
@@ -830,7 +830,7 @@ impl FolioApp {
 
     /// Returns the active filter tab inside the right Library drawer.
     pub fn active_library_filter(&self) -> folio_cite::LibraryFilter {
-        self.library_filter
+        self.citations_ui.library_filter
     }
 
     /// Returns the currently selected Settings tab.
@@ -913,7 +913,7 @@ impl FolioApp {
             let count = crate::command_palette::rank_palette_commands(
                 &palette.query,
                 &self.palette_context(),
-                &self.palette_usage,
+                &self.settings.command_palette_usage,
                 self.palette_now_secs(),
             )
             .len();
@@ -949,12 +949,12 @@ impl FolioApp {
             viewport_height: viewport_h.max(1.0),
             scroll_y: tab.scroll_y,
             scale_factor: 1.0,
-            theme: self.theme,
+            theme: self.settings.theme,
             surface: PaneSurface::Paper,
             typo: self.typo.clone(),
-            raster_mode: self.raster_mode,
-            focus_dimming: self.focus_dimming,
-            typewriter_scroll: self.typewriter_scroll,
+            raster_mode: self.settings.raster_mode,
+            focus_dimming: self.settings.focus_dimming,
+            typewriter_scroll: self.settings.typewriter_scroll,
             ime_preedit: None,
             show_caret: is_focused
                 && self.input.focused_editor_pane.load(Ordering::Acquire) == pane_id.0,
@@ -966,9 +966,9 @@ impl FolioApp {
             spell: SpellFrameParams {
                 cache: Some(Arc::clone(&self.services.spell_cache)),
                 dict_epoch: self.services.spell_worker.dict_epoch(),
-                enabled: self.spellcheck_enabled,
+                enabled: self.settings.spellcheck_enabled,
                 focused_issue: is_focused
-                    .then(|| self.focused_spell_issue.clone())
+                    .then(|| self.spelling.focused_issue.clone())
                     .flatten(),
                 active_ghost: None,
             },
@@ -1182,14 +1182,14 @@ impl FolioApp {
                         .collect()
                 })
                 .unwrap_or_default(),
-            default_citation_style: self.citation_style,
-            default_placement: self.placement,
+            default_citation_style: self.settings.citation_style,
+            default_placement: self.settings.placement,
             panels: PanelSettings {
-                outline_open: self.chrome.outline_open,
-                right_panel_open: self.chrome.right_panel_open,
+                outline_open: self.settings.panels.outline_open,
+                right_panel_open: self.settings.panels.right_panel_open,
             },
-            left_drawer_tab: self.chrome.left_drawer_tab,
-            right_drawer_tab: self.chrome.right_drawer_tab,
+            left_drawer_tab: self.settings.left_drawer_tab,
+            right_drawer_tab: self.settings.right_drawer_tab,
             overlays: OverlaySnapshot {
                 settings_open: self.overlay.is_settings(),
                 file_menu_open: self.overlay.is_file_menu(),
@@ -1197,13 +1197,13 @@ impl FolioApp {
             },
             settings_tab: self.chrome.settings_tab,
             file_menu_sub: self.overlay.file_menu_submenu(),
-            recent_files: self.recent_files.clone(),
-            spell_issue_count: if self.spellcheck_enabled {
+            recent_files: self.settings.recent_files.clone(),
+            spell_issue_count: if self.settings.spellcheck_enabled {
                 self.services.spell_cache.doc_issues().len()
             } else {
                 0
             },
-            spell_issues: if self.spellcheck_enabled {
+            spell_issues: if self.settings.spellcheck_enabled {
                 self.services
                     .spell_cache
                     .doc_issues()
@@ -1235,7 +1235,7 @@ impl FolioApp {
     /// Recomputes every `(block_idx, raw_range, word)` spelling issue directly from the active
     /// `DocumentBuffer`, bypassing `SharedSpellCache`, as an independent differential oracle.
     pub fn recompute_active_spell_issues(&self) -> Vec<(usize, std::ops::Range<usize>, String)> {
-        if !self.spellcheck_enabled || self.services.spell_dict.is_empty() {
+        if !self.settings.spellcheck_enabled || self.services.spell_dict.is_empty() {
             return Vec::new();
         }
         let Some(open) = self.active_document() else {

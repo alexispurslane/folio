@@ -69,7 +69,7 @@ impl FolioApp {
             Some(doc.active_inline_formats(sel.clone()))
         })?;
         let local_anchor = tab.last_selection_rect.unwrap_or(tab.last_caret_rect);
-        let left_w = if self.chrome.outline_open {
+        let left_w = if self.settings.panels.outline_open {
             super::inspector_view::LEFT_SIDEBAR_WIDTH
         } else {
             0.0
@@ -117,7 +117,7 @@ impl FolioApp {
             .into_iter()
             .find_map(|(id, rect)| (id == pane_id).then_some(rect))
             .unwrap_or(crate::workspace::PaneRect::FULL);
-        let right_w = if self.chrome.right_panel_open {
+        let right_w = if self.settings.panels.right_panel_open {
             super::inspector_view::RIGHT_SIDEBAR_WIDTH
         } else {
             0.0
@@ -218,7 +218,7 @@ impl FolioApp {
         &'a self,
         info: &ActiveSelectionInfo,
     ) -> Element<'a, Message> {
-        let p = self.theme.palette();
+        let p = self.settings.theme.palette();
         let has_link = info.formats.link_url.is_some();
         let link_url = self.overlay.selection_link_url();
         let link_open = link_url.is_some();

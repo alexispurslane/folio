@@ -44,7 +44,7 @@ fn step_selection(current: usize, count: usize, nav: PaletteNavKey) -> usize {
 
 impl FolioApp {
     pub(super) fn palette_now_secs(&self) -> u64 {
-        self.palette_clock_override.unwrap_or_else(unix_now_secs)
+        self.test_hooks.palette_clock_override.unwrap_or_else(unix_now_secs)
     }
 
     pub(super) fn palette_context(&self) -> PaletteContext {
@@ -79,17 +79,17 @@ impl FolioApp {
             focused_pane,
             active_tab_idx,
             active_block,
-            keymap_mode: self.keymap_mode,
+            keymap_mode: self.settings.keymap_mode,
             pane_count: self.workspace.pane_count(),
             focused_pane_tab_count,
             undo_depth,
             redo_depth,
             kill_ring_len,
-            recent_files_len: self.recent_files.len(),
+            recent_files_len: self.settings.recent_files.len(),
             metadata_block_count: meta_count,
             has_selection,
-            show_status_bar: self.show_status_bar,
-            spellcheck_enabled: self.spellcheck_enabled,
+            show_status_bar: self.settings.show_status_bar,
+            spellcheck_enabled: self.settings.spellcheck_enabled,
         }
     }
 
@@ -126,7 +126,7 @@ impl FolioApp {
 
     fn handle_palette_hotkey(&mut self, hotkey: PaletteHotkey) -> Task<Message> {
         let matches_mode = matches!(
-            (hotkey, self.keymap_mode),
+            (hotkey, self.settings.keymap_mode),
             (PaletteHotkey::CtrlShiftP, KeymapMode::Cua) | (PaletteHotkey::AltX, KeymapMode::Emacs)
         );
         if !matches_mode {
@@ -150,7 +150,7 @@ impl FolioApp {
         let count = rank_palette_commands(
             &palette.query,
             &ctx,
-            &self.palette_usage,
+            &self.settings.command_palette_usage,
             self.palette_now_secs(),
         )
         .len();
@@ -179,7 +179,7 @@ impl FolioApp {
                 let count = crate::block_picker::rank_block_types(
                     folio_core::BlockType::insertable_all(),
                     &picker.query,
-                    &self.block_type_usage,
+                    &self.settings.block_type_usage,
                     now,
                 )
                 .len();
@@ -194,7 +194,7 @@ impl FolioApp {
                 let count = crate::block_picker::rank_block_types(
                     folio_core::BlockType::convertible_all(),
                     &menu.query,
-                    &self.block_type_usage,
+                    &self.settings.block_type_usage,
                     now,
                 )
                 .len();
@@ -215,7 +215,7 @@ impl FolioApp {
         let matches = rank_palette_commands(
             &palette.query,
             &ctx,
-            &self.palette_usage,
+            &self.settings.command_palette_usage,
             self.palette_now_secs(),
         );
         let selected_idx = palette.selected.min(matches.len().saturating_sub(1));
@@ -235,7 +235,7 @@ impl FolioApp {
         }
         self.overlay.close_command_palette();
         let now = self.palette_now_secs();
-        record_palette_usage(&mut self.palette_usage, id, now);
+        record_palette_usage(&mut self.settings.command_palette_usage, id, now);
         self.persist_settings();
         let msg = command_to_message(id, &ctx);
         self.update(msg)
@@ -257,15 +257,15 @@ impl FolioApp {
     }
 
     fn toggle_left_drawer_target(&mut self, drawer: LeftDrawer) -> Task<Message> {
-        if self.chrome.outline_open && self.chrome.left_drawer_tab == drawer {
+        if self.settings.panels.outline_open && self.settings.left_drawer_tab == drawer {
             return self.update(Message::ToggleOutline);
         }
         self.update(Message::SelectLeftDrawer(drawer))
     }
 
     fn toggle_search_drawer_mode(&mut self, mode: SearchPanelMode) -> Task<Message> {
-        if self.chrome.outline_open
-            && self.chrome.left_drawer_tab == LeftDrawer::Search
+        if self.settings.panels.outline_open
+            && self.settings.left_drawer_tab == LeftDrawer::Search
             && self.search.mode == mode
         {
             return self.update(Message::ToggleOutline);
@@ -276,16 +276,16 @@ impl FolioApp {
     }
 
     fn toggle_right_drawer_target(&mut self, drawer: RightDrawer) -> Task<Message> {
-        if self.chrome.right_panel_open && self.chrome.right_drawer_tab == drawer {
+        if self.settings.panels.right_panel_open && self.settings.right_drawer_tab == drawer {
             return self.update(Message::ToggleRightPanel);
         }
         self.update(Message::SelectRightDrawer(drawer))
     }
 
     fn toggle_library_filter_target(&mut self, filter: LibraryFilter) -> Task<Message> {
-        if self.chrome.right_panel_open
-            && self.chrome.right_drawer_tab == RightDrawer::AllBookmarks
-            && self.library_filter == filter
+        if self.settings.panels.right_panel_open
+            && self.settings.right_drawer_tab == RightDrawer::AllBookmarks
+            && self.citations_ui.library_filter == filter
         {
             return self.update(Message::ToggleRightPanel);
         }
@@ -301,7 +301,7 @@ impl FolioApp {
             cmd,
             EditorCommand::ISearchForward | EditorCommand::ISearchBackward
         ) {
-            self.active_isearch = self.active_tab_model().and_then(|arc| {
+            self.input.active_isearch = self.active_tab_model().and_then(|arc| {
                 arc.lock()
                     .ok()
                     .and_then(|tab| tab.session.isearch.as_ref().map(|s| s.query.clone()))
@@ -326,17 +326,17 @@ impl FolioApp {
         &'a self,
         palette: &'a CommandPaletteState,
     ) -> Element<'a, Message> {
-        let p = self.theme.palette();
+        let p = self.settings.theme.palette();
         let ctx = self.palette_context();
         let matches = rank_palette_commands(
             &palette.query,
             &ctx,
-            &self.palette_usage,
+            &self.settings.command_palette_usage,
             self.palette_now_secs(),
         );
         let selected_idx = palette.selected.min(matches.len().saturating_sub(1));
 
-        let shortcut_badge = match self.keymap_mode {
+        let shortcut_badge = match self.settings.keymap_mode {
             KeymapMode::Cua => "Ctrl+Shift+P",
             KeymapMode::Emacs => "M-x",
         };
@@ -435,7 +435,7 @@ impl FolioApp {
         is_selected: bool,
         hit: PaletteMatch,
     ) -> Element<'a, Message> {
-        let p = self.theme.palette();
+        let p = self.settings.theme.palette();
         let dimmed = hit.unavailable_reason.is_some();
         let title_color = if dimmed { p.dimmed_ink } else { p.ink };
 
@@ -449,7 +449,7 @@ impl FolioApp {
         .spacing(10)
         .align_y(Alignment::Center);
 
-        if let Some(shortcut) = hit.spec.shortcut_for(self.keymap_mode) {
+        if let Some(shortcut) = hit.spec.shortcut_for(self.settings.keymap_mode) {
             top = top.push(view_shortcut_pill(shortcut, p, dimmed));
         }
 

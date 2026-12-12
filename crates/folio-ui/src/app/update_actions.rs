@@ -136,8 +136,8 @@ fn apply_patch_to_citation_editor(ed: &mut CitationEditorState, patch: &Metadata
 
 impl FolioApp {
     pub(super) fn forget_url_async(&self, url: String) -> Task<Message> {
-        let store = Arc::clone(&self.citation_store);
-        let index = Arc::clone(&self.search_index);
+        let store = Arc::clone(&self.citations_ui.store);
+        let index = Arc::clone(&self.citations_ui.search_index);
         let label = truncate(&url, 48);
         Task::perform(
             async move {
@@ -155,9 +155,9 @@ impl FolioApp {
 
     pub(super) fn forget_domain_async(&mut self, url_or_domain: String) -> Task<Message> {
         let dom = normalize_domain(&url_or_domain);
-        self.favicon_handles.remove(&dom);
-        let store = Arc::clone(&self.citation_store);
-        let index = Arc::clone(&self.search_index);
+        self.citations_ui.favicon_handles.remove(&dom);
+        let store = Arc::clone(&self.citations_ui.store);
+        let index = Arc::clone(&self.citations_ui.search_index);
         Task::perform(
             async move {
                 let removed = tokio::task::spawn_blocking(move || {
@@ -181,8 +181,8 @@ impl FolioApp {
                     Ok(pending) => {
                         let url = pending.auth_url.clone();
                         open_url_in_browser(&url);
-                        self.cloud_sync.pending_fxa = Some(pending);
-                        self.cloud_sync.fxa_redirect_input.clear();
+                        self.citations_ui.cloud_sync.pending_fxa = Some(pending);
+                        self.citations_ui.cloud_sync.fxa_redirect_input.clear();
                         self.status_toast =
                             "Browser opened for Mozilla Accounts. Paste redirect URL in Settings."
                                 .into();
@@ -195,19 +195,19 @@ impl FolioApp {
                 Task::none()
             }
             Message::FxaRedirectInputChanged(v) => {
-                self.cloud_sync.fxa_redirect_input = v;
+                self.citations_ui.cloud_sync.fxa_redirect_input = v;
                 Task::none()
             }
             Message::CopyFirefoxAuthUrl => {
-                if let Some(ref pending) = self.cloud_sync.pending_fxa {
+                if let Some(ref pending) = self.citations_ui.cloud_sync.pending_fxa {
                     self.status_toast = "Copied Mozilla Accounts sign-in URL".into();
                     return clipboard::write(pending.auth_url.clone());
                 }
                 Task::none()
             }
             Message::CancelFirefoxSyncSignIn => {
-                self.cloud_sync.pending_fxa = None;
-                self.cloud_sync.fxa_redirect_input.clear();
+                self.citations_ui.cloud_sync.pending_fxa = None;
+                self.citations_ui.cloud_sync.fxa_redirect_input.clear();
                 Task::none()
             }
             Message::CompleteFirefoxSyncSignIn => self.complete_firefox_sync_signin(),
@@ -216,17 +216,17 @@ impl FolioApp {
             Message::CloudSyncFinished(res) => self.handle_cloud_sync_finished(res),
             Message::DisconnectFirefoxSync => self.disconnect_firefox_sync(),
             Message::FaviconFetched(domain, png_opt) => {
-                self.favicon_fetching.remove(&domain);
+                self.citations_ui.favicon_fetching.remove(&domain);
                 if let Some(png) = png_opt {
-                    let _ = self.store_writer.send(StoreWriteOp::UpsertFavicon {
+                    let _ = self.citations_ui.store_writer.send(StoreWriteOp::UpsertFavicon {
                         domain: domain.clone(),
                         png_bytes: png.clone(),
                     });
-                    self.favicon_missing.remove(&domain);
-                    self.favicon_handles
+                    self.citations_ui.favicon_missing.remove(&domain);
+                    self.citations_ui.favicon_handles
                         .insert(domain, image::Handle::from_bytes(png));
                 } else {
-                    self.favicon_missing.insert(domain);
+                    self.citations_ui.favicon_missing.insert(domain);
                 }
                 Task::none()
             }
@@ -235,17 +235,17 @@ impl FolioApp {
     }
 
     fn complete_firefox_sync_signin(&mut self) -> Task<Message> {
-        let Some(pending) = self.cloud_sync.pending_fxa.clone() else {
+        let Some(pending) = self.citations_ui.cloud_sync.pending_fxa.clone() else {
             return Task::none();
         };
-        let input = self.cloud_sync.fxa_redirect_input.trim().to_owned();
+        let input = self.citations_ui.cloud_sync.fxa_redirect_input.trim().to_owned();
         if input.is_empty() {
             self.status_toast = "Paste the redirect URL or code from your browser".into();
             return Task::none();
         }
-        self.cloud_sync.in_flight = true;
+        self.citations_ui.cloud_sync.in_flight = true;
         self.status_toast = "Connecting Mozilla Accounts…".into();
-        let client = self.http_client.clone();
+        let client = self.citations_ui.http_client.clone();
         Task::perform(
             async move {
                 exchange_code_for_credentials(&client, &pending, &input)
@@ -260,7 +260,7 @@ impl FolioApp {
         &mut self,
         res: Result<FirefoxSyncCredentials, String>,
     ) -> Task<Message> {
-        self.cloud_sync.in_flight = false;
+        self.citations_ui.cloud_sync.in_flight = false;
         match res {
             Ok(creds) => {
                 if let Some(path) = FirefoxSyncCredentials::default_path() {
@@ -270,9 +270,9 @@ impl FolioApp {
                     .email
                     .clone()
                     .unwrap_or_else(|| "Mozilla Account".to_owned());
-                self.cloud_sync.creds = Some(creds);
-                self.cloud_sync.pending_fxa = None;
-                self.cloud_sync.fxa_redirect_input.clear();
+                self.citations_ui.cloud_sync.creds = Some(creds);
+                self.citations_ui.cloud_sync.pending_fxa = None;
+                self.citations_ui.cloud_sync.fxa_redirect_input.clear();
                 self.status_toast = format!("Connected {label}; syncing history…");
                 self.spawn_cloud_sync()
             }
@@ -287,15 +287,15 @@ impl FolioApp {
         &mut self,
         res: Result<(FirefoxSyncCredentials, CloudSyncBatch), String>,
     ) -> Task<Message> {
-        self.cloud_sync.in_flight = false;
+        self.citations_ui.cloud_sync.in_flight = false;
         match res {
             Ok((updated_creds, batch)) => {
                 if let Some(path) = FirefoxSyncCredentials::default_path() {
                     let _ = updated_creds.save(&path);
                 }
-                self.cloud_sync.creds = Some(updated_creds);
-                let store = Arc::clone(&self.citation_store);
-                let index = Arc::clone(&self.search_index);
+                self.citations_ui.cloud_sync.creds = Some(updated_creds);
+                let store = Arc::clone(&self.citations_ui.store);
+                let index = Arc::clone(&self.citations_ui.search_index);
                 Task::perform(
                     async move {
                         tokio::task::spawn_blocking(move || {
@@ -318,15 +318,15 @@ impl FolioApp {
     }
 
     fn disconnect_firefox_sync(&mut self) -> Task<Message> {
-        self.cloud_sync.pending_fxa = None;
-        self.cloud_sync.fxa_redirect_input.clear();
-        let Some(creds) = self.cloud_sync.creds.take() else {
+        self.citations_ui.cloud_sync.pending_fxa = None;
+        self.citations_ui.cloud_sync.fxa_redirect_input.clear();
+        let Some(creds) = self.citations_ui.cloud_sync.creds.take() else {
             return Task::none();
         };
         if let Some(path) = FirefoxSyncCredentials::default_path() {
             let _ = FirefoxSyncCredentials::delete(&path);
         }
-        let client = self.http_client.clone();
+        let client = self.citations_ui.http_client.clone();
         self.status_toast = "Disconnected Firefox Sync (local history archive kept)".into();
         Task::perform(
             async move {
@@ -413,7 +413,7 @@ impl FolioApp {
             }
             Message::BlockMenuDelete(pane_id, block_idx) => {
                 self.overlay.close_block_menu();
-                self.hovered_block = None;
+                self.hover.block = None;
                 let focus_task = self.focus_editor();
                 let op_task = self.apply_block_menu_op(pane_id, block_idx, |doc, targets, cur| {
                     doc.delete_blocks(targets, cur).new_cursor
@@ -441,7 +441,7 @@ impl FolioApp {
 
     fn record_block_type_choice(&mut self, block_type: BlockType) {
         let now = self.palette_now_secs();
-        record_block_type_usage(&mut self.block_type_usage, block_type, now);
+        record_block_type_usage(&mut self.settings.block_type_usage, block_type, now);
         self.persist_settings();
     }
 
@@ -471,7 +471,7 @@ impl FolioApp {
             let ranked = rank_block_types(
                 &candidates,
                 &picker.query,
-                &self.block_type_usage,
+                &self.settings.block_type_usage,
                 now,
             );
             let Some(&bt) = ranked.get(picker.selected).or_else(|| ranked.first()) else {
@@ -487,7 +487,7 @@ impl FolioApp {
             let ranked = rank_block_types(
                 BlockType::convertible_all(),
                 &menu.query,
-                &self.block_type_usage,
+                &self.settings.block_type_usage,
                 now,
             );
             let Some(&bt) = ranked.get(menu.selected).or_else(|| ranked.first()) else {
@@ -629,7 +629,7 @@ impl FolioApp {
             drop_idx: block_idx,
             drop_indicator_y: None,
         });
-        self.hovered_drop = None;
+        self.hover.drop = None;
         Task::none()
     }
 
@@ -740,7 +740,7 @@ impl FolioApp {
             return Task::none();
         };
         let moved_any = self.commit_block_drag_move(&tab_arc, &drag);
-        self.hovered_block = None;
+        self.hover.block = None;
         let focus_task = self.focus_editor();
         if moved_any {
             self.mark_document_dirty(tab_entry.doc_id);
@@ -966,12 +966,12 @@ impl FolioApp {
                 {
                     apply_patch_to_citation_editor(ed, &patch);
                 }
-                self.search_index.rcu(|current| {
+                self.citations_ui.search_index.rcu(|current| {
                     current
                         .with_patched_key(&cite_key, &patch)
                         .map_or_else(|| Arc::clone(current), Arc::new)
                 });
-                let _ = self.store_writer.send(StoreWriteOp::UpdateMetadata {
+                let _ = self.citations_ui.store_writer.send(StoreWriteOp::UpdateMetadata {
                     cite_key: cite_key.clone(),
                     patch: Box::new(patch),
                 });
@@ -990,7 +990,7 @@ impl FolioApp {
     }
 
     fn open_citation_editor(&mut self, cite_key: String) -> Task<Message> {
-        if let Some(cite) = self.search_index.load().get_by_key(&cite_key).cloned() {
+        if let Some(cite) = self.citations_ui.search_index.load().get_by_key(&cite_key).cloned() {
             self.open_overlay(ActiveOverlay::CitationEditor(Box::new(
                 CitationEditorState {
                     cite_key: cite.cite_key,
@@ -1039,12 +1039,12 @@ impl FolioApp {
             accessed_at: (!ed.accessed_at.trim().is_empty()).then_some(ed.accessed_at),
             enriched: Some(true),
         };
-        self.search_index.rcu(|current| {
+        self.citations_ui.search_index.rcu(|current| {
             current
                 .with_patched_key(&ed.cite_key, &patch)
                 .map_or_else(|| Arc::clone(current), Arc::new)
         });
-        let _ = self.store_writer.send(StoreWriteOp::UpdateMetadata {
+        let _ = self.citations_ui.store_writer.send(StoreWriteOp::UpdateMetadata {
             cite_key: ed.cite_key.clone(),
             patch: Box::new(patch),
         });
@@ -1098,7 +1098,7 @@ impl FolioApp {
 
     pub(super) fn update_spellcheck(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::ToggleSpellcheck => self.apply_spellcheck_enabled(!self.spellcheck_enabled),
+            Message::ToggleSpellcheck => self.apply_spellcheck_enabled(!self.settings.spellcheck_enabled),
             Message::ApplySpellSuggestion {
                 block,
                 raw_range,
@@ -1107,12 +1107,12 @@ impl FolioApp {
             } => self.apply_spell_suggestion(block, raw_range, &word, &replacement),
             Message::AddWordToDictionary(word) => {
                 self.overlay.close_context_menu();
-                if self.personal_dict.add_word(&word) {
-                    let _ = self.personal_dict.save();
+                if self.spelling.personal_dict.add_word(&word) {
+                    let _ = self.spelling.personal_dict.save();
                     self.services
                         .spell_worker
-                        .set_personal(Arc::new(self.personal_dict.words().clone()));
-                    self.focused_spell_issue = None;
+                        .set_personal(Arc::new(self.spelling.personal_dict.words().clone()));
+                    self.spelling.focused_issue = None;
                     self.status_toast = format!("Added \"{word}\" to personal dictionary");
                 }
                 self.focus_editor()
@@ -1121,13 +1121,13 @@ impl FolioApp {
                 self.overlay.close_context_menu();
                 let normalized = folio_spell::normalize_word_entry(&word);
                 let inserted = !normalized.is_empty()
-                    && (self.session_ignore_words.insert(normalized.clone())
-                        | self.session_ignore_words.insert(normalized.to_lowercase()));
+                    && (self.spelling.session_ignore_words.insert(normalized.clone())
+                        | self.spelling.session_ignore_words.insert(normalized.to_lowercase()));
                 if inserted {
                     self.services
                         .spell_worker
-                        .set_session_ignore(Arc::new(self.session_ignore_words.clone()));
-                    self.focused_spell_issue = None;
+                        .set_session_ignore(Arc::new(self.spelling.session_ignore_words.clone()));
+                    self.spelling.focused_issue = None;
                     self.status_toast = format!("Ignoring \"{word}\" for this session");
                 }
                 self.focus_editor()
@@ -1172,7 +1172,7 @@ impl FolioApp {
                 }
             });
         }
-        self.focused_spell_issue = None;
+        self.spelling.focused_issue = None;
         if let Some(id) = mutated_doc {
             self.mark_document_dirty(id);
         }
@@ -1184,12 +1184,12 @@ impl FolioApp {
         let focus_task = self.focus_editor();
         let issues = self.services.spell_cache.doc_issues();
         if issues.is_empty() {
-            self.focused_spell_issue_idx = None;
-            self.focused_spell_issue = None;
+            self.spelling.focused_issue_idx = None;
+            self.spelling.focused_issue = None;
             self.status_toast = "No spelling issues in this document".into();
             return focus_task;
         }
-        let next_idx = match self.focused_spell_issue_idx {
+        let next_idx = match self.spelling.focused_issue_idx {
             Some(cur) if cur < issues.len() => {
                 if forward {
                     (cur + 1) % issues.len()
@@ -1200,8 +1200,8 @@ impl FolioApp {
                 }
             }
             _ => {
-                let drawer_showing_first = self.chrome.outline_open
-                    && self.chrome.left_drawer_tab == super::LeftDrawer::Spelling
+                let drawer_showing_first = self.settings.panels.outline_open
+                    && self.settings.left_drawer_tab == super::LeftDrawer::Spelling
                     && issues.len() > 1;
                 if forward && drawer_showing_first {
                     1
@@ -1222,7 +1222,8 @@ impl FolioApp {
             return Task::none();
         }
         let idx = self
-            .focused_spell_issue_idx
+            .spelling
+            .focused_issue_idx
             .filter(|&i| i < issues.len())
             .unwrap_or(0);
         let issue = issues[idx].clone();
@@ -1245,8 +1246,8 @@ impl FolioApp {
             return Task::none();
         }
         let (fixed, mutated_doc) = self.apply_autocorrect_batch(&issues);
-        self.focused_spell_issue_idx = None;
-        self.focused_spell_issue = None;
+        self.spelling.focused_issue_idx = None;
+        self.spelling.focused_issue = None;
         if let Some(id) = mutated_doc {
             self.mark_document_dirty(id);
             self.status_toast = format!("Auto-corrected {fixed} spelling issue(s)");

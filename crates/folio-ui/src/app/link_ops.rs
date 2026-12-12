@@ -23,11 +23,11 @@ impl FolioApp {
     /// Installs a custom external opener callback for URLs and non-document local files.
     /// When unset, Folio launches the platform system opener (`xdg-open` / `open`).
     pub fn set_external_opener(&mut self, opener: ExternalOpener) {
-        self.external_opener = Some(opener);
+        self.test_hooks.external_opener = Some(opener);
     }
 
     pub(super) fn open_external_target(&self, target: &str) {
-        if let Some(ref opener) = self.external_opener {
+        if let Some(ref opener) = self.test_hooks.external_opener {
             opener(target);
         } else {
             open_url_in_browser(target);
@@ -36,10 +36,10 @@ impl FolioApp {
 
     pub(super) fn handle_link_hover_changed(&mut self, pane_id: PaneId, target: Option<String>) {
         if self.drag.is_active() || self.overlay.blocks_hover_chrome() {
-            self.hovered_link = None;
+            self.hover.link = None;
             return;
         }
-        self.hovered_link = target.map(|t| (pane_id, t));
+        self.hover.link = target.map(|t| (pane_id, t));
     }
 
     pub(super) fn lookup_context_link_target(
@@ -74,7 +74,7 @@ impl FolioApp {
         pane_id: PaneId,
         raw_target: &str,
     ) -> Task<Message> {
-        self.hovered_link = None;
+        self.hover.link = None;
         if let Some(tab_id) = self.workspace.active_tab_of(pane_id).map(|t| t.tab_id)
             && let Some(tab_arc) = self.tab_models.get(&tab_id)
             && let Ok(mut tab) = tab_arc.lock()

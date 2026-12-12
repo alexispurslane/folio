@@ -329,7 +329,7 @@ impl FolioApp {
             self.overlay.close_autocomplete();
             return Task::none();
         }
-        let snap = self.search_index.load();
+        let snap = self.citations_ui.search_index.load();
         let (manual_link, hits, exact_url_match, domains) =
             collect_autocomplete_hits(&snap, &trigger.query);
         self.open_overlay(ActiveOverlay::Autocomplete(Box::new(AutocompleteState {
@@ -356,7 +356,7 @@ impl FolioApp {
         let cite_key = if let Some(ref manual) = ac.manual_link
             && item_idx == 0
         {
-            let snap = self.search_index.load();
+            let snap = self.citations_ui.search_index.load();
             if let Some(existing) = snap.get_by_url(&manual.link.url) {
                 existing.cite_key.clone()
             } else {
@@ -366,9 +366,10 @@ impl FolioApp {
                 added_domain = Some(manual.link.domain.clone());
                 force_enrich = true;
 
-                self.search_index
+                self.citations_ui.search_index
                     .rcu(|current| current.with_added_entry(record.clone()));
                 let _ = self
+                    .citations_ui
                     .store_writer
                     .send(StoreWriteOp::InsertManualCitation(Box::new(record)));
                 self.status_toast = format!("Added & cited @{key} (fetching metadata...)");
@@ -445,6 +446,7 @@ impl FolioApp {
 
     fn maybe_enrich_on_first_cite(&mut self, cite_key: &str) -> Task<Message> {
         let needs_enrich = self
+            .citations_ui
             .search_index
             .load()
             .get_by_key(cite_key)
@@ -457,14 +459,14 @@ impl FolioApp {
     }
 
     pub(super) fn spawn_cloud_sync(&mut self) -> Task<Message> {
-        if self.cloud_sync.in_flight {
+        if self.citations_ui.cloud_sync.in_flight {
             return Task::none();
         }
-        let Some(mut creds) = self.cloud_sync.creds.clone() else {
+        let Some(mut creds) = self.citations_ui.cloud_sync.creds.clone() else {
             return Task::none();
         };
-        self.cloud_sync.in_flight = true;
-        let client = self.http_client.clone();
+        self.citations_ui.cloud_sync.in_flight = true;
+        let client = self.citations_ui.http_client.clone();
         Task::perform(
             async move {
                 match sync_cloud_collections(&client, &mut creds).await {
@@ -484,14 +486,14 @@ impl FolioApp {
             }
             let dom = normalize_domain(&raw_dom);
             if dom.is_empty()
-                || self.favicon_handles.contains_key(&dom)
-                || self.favicon_fetching.contains(&dom)
-                || self.favicon_missing.contains(&dom)
+                || self.citations_ui.favicon_handles.contains_key(&dom)
+                || self.citations_ui.favicon_fetching.contains(&dom)
+                || self.citations_ui.favicon_missing.contains(&dom)
             {
                 continue;
             }
-            self.favicon_fetching.insert(dom.clone());
-            let client = self.favicon_client.clone();
+            self.citations_ui.favicon_fetching.insert(dom.clone());
+            let client = self.citations_ui.favicon_client.clone();
             tasks.push(Task::perform(
                 async move {
                     let png = fetch_domain_favicon(&client, &dom).await.ok().flatten();
@@ -508,26 +510,26 @@ impl FolioApp {
     }
 
     pub(super) fn refresh_bookmarks_drawer_cache(&mut self) -> Task<Message> {
-        let snap = self.search_index.load();
+        let snap = self.citations_ui.search_index.load();
         let hits = snap.search_filtered(
-            &self.bookmarks_query,
-            self.library_filter,
-            (self.bookmarks_page + 1) * BOOKMARKS_PAGE_SIZE,
+            &self.citations_ui.bookmarks_query,
+            self.citations_ui.library_filter,
+            (self.citations_ui.bookmarks_page + 1) * BOOKMARKS_PAGE_SIZE,
         );
-        let start = self.bookmarks_page * BOOKMARKS_PAGE_SIZE;
+        let start = self.citations_ui.bookmarks_page * BOOKMARKS_PAGE_SIZE;
         let page_hits: Vec<SearchHit> = hits
             .into_iter()
             .skip(start)
             .take(BOOKMARKS_PAGE_SIZE)
             .collect();
         let domains: Vec<String> = page_hits.iter().map(|h| h.domain.clone()).collect();
-        self.bookmarks_page_hits = page_hits;
+        self.citations_ui.bookmarks_page_hits = page_hits;
         self.queue_missing_favicons(domains)
     }
 
     pub(super) fn view_domain_icon(&self, domain: &str) -> Element<'_, Message> {
-        let p = self.theme.palette();
-        if let Some(handle) = self.favicon_handles.get(domain) {
+        let p = self.settings.theme.palette();
+        if let Some(handle) = self.citations_ui.favicon_handles.get(domain) {
             return container(
                 image(handle.clone())
                     .width(Length::Fixed(16.0))
@@ -578,6 +580,7 @@ impl FolioApp {
         doi_override: Option<String>,
     ) -> Task<Message> {
         let info = self
+            .citations_ui
             .search_index
             .load()
             .get_by_key(cite_key)
@@ -586,7 +589,7 @@ impl FolioApp {
             return Task::none();
         };
         let effective_doi = doi_override.or(stored_doi);
-        let client = self.http_client.clone();
+        let client = self.citations_ui.http_client.clone();
         let key_owned = cite_key.to_owned();
         self.status_toast = format!("Enriching metadata for @{cite_key}...");
         Task::perform(
@@ -672,10 +675,10 @@ impl FolioApp {
                 }
             });
         }
-        if let Some((_, hb)) = self.hovered_block
+        if let Some((_, hb)) = self.hover.block
             && hb.block_idx >= block_count_after
         {
-            self.hovered_block = None;
+            self.hover.block = None;
         }
         if self.overlay.is_autocomplete()
             && self.active_doc_id() == Some(doc_id)
@@ -707,7 +710,7 @@ impl FolioApp {
         pane_id: PaneId,
         click_pos: DocPos,
     ) -> Option<ContextSpellHit> {
-        if !self.spellcheck_enabled || self.services.spell_dict.is_empty() {
+        if !self.settings.spellcheck_enabled || self.services.spell_dict.is_empty() {
             return None;
         }
         let tab_entry = self.workspace.active_tab_of(pane_id)?;
@@ -733,16 +736,16 @@ impl FolioApp {
     pub(super) fn reconcile_focused_spell_issue(&mut self) {
         let issues = self.services.spell_cache.doc_issues();
         if issues.is_empty() {
-            self.focused_spell_issue_idx = None;
-            self.focused_spell_issue = None;
+            self.spelling.focused_issue_idx = None;
+            self.spelling.focused_issue = None;
             return;
         }
-        if let Some(idx) = self.focused_spell_issue_idx {
+        if let Some(idx) = self.spelling.focused_issue_idx {
             let clamped = idx.min(issues.len() - 1);
-            self.focused_spell_issue_idx = Some(clamped);
-            if self.focused_spell_issue.is_some() {
+            self.spelling.focused_issue_idx = Some(clamped);
+            if self.spelling.focused_issue.is_some() {
                 let it = &issues[clamped];
-                self.focused_spell_issue = Some((it.block, it.raw_range.clone()));
+                self.spelling.focused_issue = Some((it.block, it.raw_range.clone()));
             }
         }
     }
@@ -754,8 +757,8 @@ impl FolioApp {
         }
         let issue = issues[idx].clone();
         self.dismiss_pane_popups();
-        self.focused_spell_issue_idx = Some(idx);
-        self.focused_spell_issue = Some((issue.block, issue.raw_range.clone()));
+        self.spelling.focused_issue_idx = Some(idx);
+        self.spelling.focused_issue = Some((issue.block, issue.raw_range.clone()));
 
         if let Some(tab_arc) = self.active_tab_model()
             && let Ok(mut tab) = tab_arc.lock()

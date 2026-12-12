@@ -302,7 +302,7 @@ impl FolioApp {
                     open.paragraph_count = paragraphs;
                 }
                 self.clamp_tab_models_for_doc(doc_id, block_count);
-                if self.chrome.outline_open && self.active_doc_id() == Some(doc_id) {
+                if self.settings.panels.outline_open && self.active_doc_id() == Some(doc_id) {
                     self.refresh_active_outline();
                 }
             }
@@ -316,17 +316,17 @@ impl FolioApp {
             && !pending.is_empty()
         {
             for (dom, bytes) in pending.drain(..) {
-                self.favicon_missing.remove(&dom);
-                self.favicon_handles
+                self.citations_ui.favicon_missing.remove(&dom);
+                self.citations_ui.favicon_handles
                     .insert(dom, image::Handle::from_bytes(bytes));
             }
         }
         if let Some(tab_arc) = self.active_tab_model()
             && let Ok(tab) = tab_arc.try_lock()
-            && tab.images_layout_epoch != self.last_images_epoch
+            && tab.images_layout_epoch != self.media.last_images_epoch
         {
-            self.last_images_epoch = tab.images_layout_epoch;
-            if self.chrome.outline_open {
+            self.media.last_images_epoch = tab.images_layout_epoch;
+            if self.settings.panels.outline_open {
                 self.refresh_active_doc_map();
             }
         }
@@ -341,7 +341,7 @@ impl FolioApp {
             self.reconcile_focused_spell_issue();
         }
         let search_task = self.poll_search_worker_updates();
-        if self.chrome.outline_open {
+        if self.settings.panels.outline_open {
             self.refresh_active_outline();
         }
         search_task
@@ -360,7 +360,7 @@ impl FolioApp {
                         Arc::new(Mutex::new(LiveTabModel::new(
                             doc_id.0,
                             doc_handle,
-                            self.keymap_mode,
+                            self.settings.keymap_mode,
                         ))),
                     );
                 }
@@ -410,19 +410,19 @@ impl FolioApp {
                         from_was_focused,
                     });
                 }
-                self.hovered_drop = None;
+                self.hover.drop = None;
                 self.sync_active_document_views();
                 Task::none()
             }
             Message::TabHoverDrop(target) => {
                 if self.drag.is_tab() {
-                    self.hovered_drop = target;
+                    self.hover.drop = target;
                 }
                 Task::none()
             }
             Message::TabExitDrop(pane_id, zone) => {
-                if self.hovered_drop == Some((pane_id, zone)) {
-                    self.hovered_drop = None;
+                if self.hover.drop == Some((pane_id, zone)) {
+                    self.hover.drop = None;
                 }
                 Task::none()
             }
@@ -434,12 +434,12 @@ impl FolioApp {
                 {
                     self.on_active_document_changed();
                 }
-                self.hovered_drop = None;
+                self.hover.drop = None;
                 self.focus_editor()
             }
             Message::TabDragCancel => {
                 self.drag.clear_tab();
-                self.hovered_drop = None;
+                self.hover.drop = None;
                 self.focus_editor()
             }
             _ => Task::none(),
@@ -618,7 +618,7 @@ impl FolioApp {
                 self.open_path_in_pane(pane, path)
             }
             Message::ClearRecentFiles => {
-                self.recent_files.clear();
+                self.settings.recent_files.clear();
                 if let ActiveOverlay::FileMenu(ref mut sub) = self.overlay {
                     *sub = FileMenuSubmenu::None;
                 }
@@ -652,6 +652,7 @@ impl FolioApp {
     }
 
     fn apply_typography_change(&mut self) {
+        self.sync_typography_from_settings();
         self.persist_settings();
         self.notify_typography_changed();
         if self.overlay.is_settings() {
@@ -662,12 +663,12 @@ impl FolioApp {
     fn update_preferences(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::SelectArticleFont(FontChoice(font)) => {
-                self.typo.article_font = font;
+                self.settings.article_font = font;
                 self.apply_typography_change();
                 Task::none()
             }
             Message::SelectTheme(ThemeChoice(theme)) => {
-                self.theme = theme;
+                self.settings.theme = theme;
                 self.persist_settings();
                 if self.overlay.is_settings() {
                     self.ensure_font_preview_fresh();
@@ -675,12 +676,12 @@ impl FolioApp {
                 Task::none()
             }
             Message::SelectDefaultCitationStyle(StyleChoice(style)) => {
-                self.citation_style = style;
+                self.settings.citation_style = style;
                 self.services
                     .citation_worker
                     .set_default_config(folio_cite::CitationDocConfig {
-                        style: self.citation_style,
-                        placement: self.placement,
+                        style: self.settings.citation_style,
+                        placement: self.settings.placement,
                     });
                 self.persist_settings();
                 self.status_toast =
@@ -688,12 +689,12 @@ impl FolioApp {
                 Task::none()
             }
             Message::SelectDefaultPlacement(placement) => {
-                self.placement = placement;
+                self.settings.placement = placement;
                 self.services
                     .citation_worker
                     .set_default_config(folio_cite::CitationDocConfig {
-                        style: self.citation_style,
-                        placement: self.placement,
+                        style: self.settings.citation_style,
+                        placement: self.settings.placement,
                     });
                 self.persist_settings();
                 self.status_toast =
@@ -708,50 +709,50 @@ impl FolioApp {
             }
             Message::ResetDocumentCitationsToDefault => self.reset_active_doc_citation_settings(),
             Message::SetAlignment(mode) => {
-                if self.typo.alignment != mode {
-                    self.typo.alignment = mode;
+                if self.settings.alignment != mode {
+                    self.settings.alignment = mode;
                     self.apply_typography_change();
                 }
                 Task::none()
             }
             Message::SetHeadingAlignment(HeadingAlignmentChoice(mode)) => {
-                if self.typo.heading_alignment != mode {
-                    self.typo.heading_alignment = mode;
+                if self.settings.heading_alignment != mode {
+                    self.settings.heading_alignment = mode;
                     self.apply_typography_change();
                 }
                 Task::none()
             }
             Message::SetRasterMode(RasterChoice(mode)) => {
-                if self.raster_mode != mode {
-                    self.raster_mode = mode;
+                if self.settings.raster_mode != mode {
+                    self.settings.raster_mode = mode;
                     self.persist_settings();
                 }
                 Task::none()
             }
             Message::SetLigatures(enabled) => {
-                if self.typo.enable_ligatures != enabled {
-                    self.typo.enable_ligatures = enabled;
+                if self.settings.opentype.enable_ligatures != enabled {
+                    self.settings.opentype.enable_ligatures = enabled;
                     self.apply_typography_change();
                 }
                 Task::none()
             }
             Message::SetHyphenation(enabled) => {
-                if self.typo.enable_hyphenation != enabled {
-                    self.typo.enable_hyphenation = enabled;
+                if self.settings.opentype.enable_hyphenation != enabled {
+                    self.settings.opentype.enable_hyphenation = enabled;
                     self.apply_typography_change();
                 }
                 Task::none()
             }
             Message::SetHangingPunctuation(enabled) => {
-                if self.typo.enable_hanging_punctuation != enabled {
-                    self.typo.enable_hanging_punctuation = enabled;
+                if self.settings.opentype.enable_hanging_punctuation != enabled {
+                    self.settings.opentype.enable_hanging_punctuation = enabled;
                     self.apply_typography_change();
                 }
                 Task::none()
             }
             Message::SetFocusDimming(FocusDimmingChoice(mode)) => self.set_focus_dimming(mode),
             Message::CycleFocusDimming => {
-                let next = match self.focus_dimming {
+                let next = match self.settings.focus_dimming {
                     FocusDimmingMode::Off => FocusDimmingMode::Paragraph,
                     FocusDimmingMode::Paragraph => FocusDimmingMode::Sentence,
                     FocusDimmingMode::Sentence => FocusDimmingMode::Off,
@@ -759,22 +760,22 @@ impl FolioApp {
                 self.set_focus_dimming(next)
             }
             Message::SetTypewriter(enabled) => self.set_typewriter_scroll(enabled),
-            Message::ToggleTypewriter => self.set_typewriter_scroll(!self.typewriter_scroll),
+            Message::ToggleTypewriter => self.set_typewriter_scroll(!self.settings.typewriter_scroll),
             Message::SetShowStatusBar(enabled) => self.set_show_status_bar(enabled),
             Message::SetKeymap(mode) => self.apply_keymap_mode(mode),
             Message::SetSpellcheck(enabled) => self.apply_spellcheck_enabled(enabled),
             Message::SetAuthorField(field, value) => {
-                self.author_profile.set_field(field, value);
+                self.settings.author.set_field(field, value);
                 self.persist_settings();
                 Task::none()
             }
             Message::StepGhostMinChars(delta) => {
-                let next = (i16::from(self.ghost_min_chars) + i16::from(delta)).clamp(
+                let next = (i16::from(self.settings.ghost_min_chars) + i16::from(delta)).clamp(
                     folio_spell::MIN_GHOST_MIN_CHARS as i16,
                     folio_spell::MAX_GHOST_MIN_CHARS as i16,
                 ) as u8;
-                if self.ghost_min_chars != next {
-                    self.ghost_min_chars = next;
+                if self.settings.ghost_min_chars != next {
+                    self.settings.ghost_min_chars = next;
                     self.services.ghost_min_chars.store(next, Ordering::Release);
                     self.refresh_active_word_ghost();
                     self.persist_settings();
@@ -782,18 +783,19 @@ impl FolioApp {
                 Task::none()
             }
             Message::StepFontSize(delta) => {
-                self.typo.font_size_px = (self.typo.font_size_px + delta).clamp(12.0, 28.0);
+                self.settings.font_size_px = (self.settings.font_size_px + delta).clamp(12.0, 28.0);
                 self.apply_typography_change();
                 Task::none()
             }
             Message::StepLineHeight(delta) => {
-                let next = ((self.typo.line_height_mult + delta) * 20.0).round() / 20.0;
-                self.typo.line_height_mult = next.clamp(1.1, 2.4);
+                let next = ((self.settings.line_height_mult + delta) * 20.0).round() / 20.0;
+                self.settings.line_height_mult = next.clamp(1.1, 2.4);
                 self.apply_typography_change();
                 Task::none()
             }
             Message::StepMeasure(delta) => {
-                self.typo.measure_px = (self.typo.measure_px + delta).clamp(440.0, 960.0);
+                self.settings.measure_px = (self.settings.measure_px + delta).clamp(440.0, 960.0);
+                self.sync_typography_from_settings();
                 self.persist_settings();
                 self.notify_typography_changed();
                 Task::none()
@@ -837,7 +839,7 @@ impl FolioApp {
             (saved, cfg)
         };
         if let Some((path, cfg)) = saved_path {
-            self.document_citations.insert(path, cfg);
+            self.settings.document_citations.insert(path, cfg);
             self.persist_settings();
         }
         self.services
@@ -850,8 +852,8 @@ impl FolioApp {
         let Some(doc_id) = self.active_doc_id() else {
             return Task::none();
         };
-        let default_style = self.citation_style;
-        let default_placement = self.placement;
+        let default_style = self.settings.citation_style;
+        let default_placement = self.settings.placement;
         let saved_path = self.documents.get_mut(&doc_id).and_then(|open| {
             open.citation_style = default_style;
             open.placement = default_placement;
@@ -859,7 +861,7 @@ impl FolioApp {
             open.path.clone()
         });
         if let Some(path) = saved_path {
-            self.document_citations.remove(&path);
+            self.settings.document_citations.remove(&path);
             self.persist_settings();
         }
         self.services.citation_worker.set_doc_config(
@@ -873,39 +875,39 @@ impl FolioApp {
     }
 
     fn set_focus_dimming(&mut self, mode: FocusDimmingMode) -> Task<Message> {
-        if self.focus_dimming != mode {
-            self.focus_dimming = mode;
+        if self.settings.focus_dimming != mode {
+            self.settings.focus_dimming = mode;
             self.persist_settings();
         }
         Task::none()
     }
 
     fn set_typewriter_scroll(&mut self, enabled: bool) -> Task<Message> {
-        if self.typewriter_scroll != enabled {
-            self.typewriter_scroll = enabled;
+        if self.settings.typewriter_scroll != enabled {
+            self.settings.typewriter_scroll = enabled;
             self.persist_settings();
         }
         Task::none()
     }
 
     fn set_show_status_bar(&mut self, enabled: bool) -> Task<Message> {
-        if self.show_status_bar != enabled {
-            self.show_status_bar = enabled;
+        if self.settings.show_status_bar != enabled {
+            self.settings.show_status_bar = enabled;
             self.persist_settings();
         }
         Task::none()
     }
 
     fn apply_keymap_mode(&mut self, mode: KeymapMode) -> Task<Message> {
-        if self.keymap_mode != mode {
-            self.keymap_mode = mode;
+        if self.settings.keymap_mode != mode {
+            self.settings.keymap_mode = mode;
             for tab_arc in self.tab_models.values() {
                 if let Ok(mut tab) = tab_arc.lock() {
-                    tab.keymap.set_mode(self.keymap_mode);
+                    tab.keymap.set_mode(self.settings.keymap_mode);
                 }
             }
             self.persist_settings();
-            self.status_toast = match self.keymap_mode {
+            self.status_toast = match self.settings.keymap_mode {
                 KeymapMode::Emacs => "Switched to Emacs keybindings".into(),
                 KeymapMode::Cua => "Switched to CUA keybindings".into(),
             };
@@ -922,20 +924,20 @@ impl FolioApp {
             doc_handle.read(|doc| {
                 tab.active_word_ghost =
                     self.services
-                        .predict_active_ghost(doc, &tab.session, self.spellcheck_enabled);
+                        .predict_active_ghost(doc, &tab.session, self.settings.spellcheck_enabled);
             });
         }
     }
 
     pub(super) fn apply_spellcheck_enabled(&mut self, enabled: bool) -> Task<Message> {
-        if self.spellcheck_enabled == enabled {
+        if self.settings.spellcheck_enabled == enabled {
             return Task::none();
         }
-        self.spellcheck_enabled = enabled;
+        self.settings.spellcheck_enabled = enabled;
         self.persist_settings();
-        if !self.spellcheck_enabled {
-            self.focused_spell_issue_idx = None;
-            self.focused_spell_issue = None;
+        if !self.settings.spellcheck_enabled {
+            self.spelling.focused_issue_idx = None;
+            self.spelling.focused_issue = None;
             for tab_arc in self.tab_models.values() {
                 if let Ok(mut tab) = tab_arc.lock() {
                     tab.active_word_ghost = None;
@@ -944,9 +946,9 @@ impl FolioApp {
         }
         self.services
             .spell_worker
-            .set_enabled(self.spellcheck_enabled);
+            .set_enabled(self.settings.spellcheck_enabled);
         self.refresh_active_doc_map();
-        self.status_toast = if self.spellcheck_enabled {
+        self.status_toast = if self.settings.spellcheck_enabled {
             "Spellcheck enabled".into()
         } else {
             "Spellcheck paused".into()
@@ -987,32 +989,32 @@ impl FolioApp {
             Message::DismissOverlay => self.dismiss_top_overlay(),
             Message::ToggleOutline => {
                 self.overlay.close_file_menu();
-                self.chrome.outline_open = !self.chrome.outline_open;
+                self.settings.panels.outline_open = !self.settings.panels.outline_open;
                 self.persist_settings();
                 self.sync_search_highlights();
-                if self.chrome.outline_open {
-                    return self.on_left_drawer_activated(self.chrome.left_drawer_tab);
+                if self.settings.panels.outline_open {
+                    return self.on_left_drawer_activated(self.settings.left_drawer_tab);
                 }
                 self.focus_editor()
             }
             Message::SelectLeftDrawer(drawer) => {
                 self.overlay.close_file_menu();
-                self.chrome.outline_open = true;
-                self.chrome.left_drawer_tab = drawer;
+                self.settings.panels.outline_open = true;
+                self.settings.left_drawer_tab = drawer;
                 self.persist_settings();
                 self.sync_search_highlights();
                 self.on_left_drawer_activated(drawer)
             }
             Message::ToggleLeftDrawer(drawer) => {
                 self.overlay.close_chrome_overlay();
-                if self.chrome.outline_open && self.chrome.left_drawer_tab == drawer {
-                    self.chrome.outline_open = false;
+                if self.settings.panels.outline_open && self.settings.left_drawer_tab == drawer {
+                    self.settings.panels.outline_open = false;
                     self.persist_settings();
                     self.sync_search_highlights();
                     return self.focus_editor();
                 }
-                self.chrome.outline_open = true;
-                self.chrome.left_drawer_tab = drawer;
+                self.settings.panels.outline_open = true;
+                self.settings.left_drawer_tab = drawer;
                 self.persist_settings();
                 self.sync_search_highlights();
                 self.on_left_drawer_activated(drawer)
@@ -1030,46 +1032,46 @@ impl FolioApp {
             Message::ScrubActivePaneFromMap(fraction) => self.scrub_active_pane_from_map(fraction),
             Message::ToggleRightPanel => {
                 self.overlay.close_file_menu();
-                self.chrome.right_panel_open = !self.chrome.right_panel_open;
+                self.settings.panels.right_panel_open = !self.settings.panels.right_panel_open;
                 self.persist_settings();
-                if self.chrome.right_panel_open {
-                    return self.on_right_drawer_activated(self.chrome.right_drawer_tab);
+                if self.settings.panels.right_panel_open {
+                    return self.on_right_drawer_activated(self.settings.right_drawer_tab);
                 }
                 self.focus_editor()
             }
             Message::SelectRightDrawer(drawer) => {
                 self.overlay.close_file_menu();
-                self.chrome.right_panel_open = true;
-                self.chrome.right_drawer_tab = drawer;
+                self.settings.panels.right_panel_open = true;
+                self.settings.right_drawer_tab = drawer;
                 self.persist_settings();
                 self.on_right_drawer_activated(drawer)
             }
             Message::ToggleDrawer(drawer) => {
                 self.overlay.close_chrome_overlay();
-                if self.chrome.right_panel_open && self.chrome.right_drawer_tab == drawer {
-                    self.chrome.right_panel_open = false;
+                if self.settings.panels.right_panel_open && self.settings.right_drawer_tab == drawer {
+                    self.settings.panels.right_panel_open = false;
                     self.persist_settings();
                     return self.focus_editor();
                 }
-                self.chrome.right_panel_open = true;
-                self.chrome.right_drawer_tab = drawer;
+                self.settings.panels.right_panel_open = true;
+                self.settings.right_drawer_tab = drawer;
                 self.persist_settings();
                 self.on_right_drawer_activated(drawer)
             }
             Message::JumpToBlock(block_idx) => self.jump_to_block(block_idx),
             Message::BookmarksQueryChanged(q) => {
-                self.bookmarks_query = q;
-                self.bookmarks_page = 0;
+                self.citations_ui.bookmarks_query = q;
+                self.citations_ui.bookmarks_page = 0;
                 self.refresh_bookmarks_drawer_cache()
             }
             Message::BookmarksPageStep(delta) => {
-                let next = (self.bookmarks_page as isize + delta).max(0) as usize;
-                self.bookmarks_page = next;
+                let next = (self.citations_ui.bookmarks_page as isize + delta).max(0) as usize;
+                self.citations_ui.bookmarks_page = next;
                 self.refresh_bookmarks_drawer_cache()
             }
             Message::SetLibraryFilter(filter) => {
-                self.library_filter = filter;
-                self.bookmarks_page = 0;
+                self.citations_ui.library_filter = filter;
+                self.citations_ui.bookmarks_page = 0;
                 self.refresh_bookmarks_drawer_cache()
             }
             Message::CiteBookmarkKey(cite_key) => self.insert_citation_at_active_cursor(&cite_key),

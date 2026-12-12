@@ -104,9 +104,9 @@ fn view_sidebar_shell<'a>(
 
 impl FolioApp {
     pub(super) fn view_outline_sidebar(&self) -> Element<'_, Message> {
-        let p = self.theme.palette();
-        let drawer = self.chrome.left_drawer_tab;
-        let spell_issue_count = if self.spellcheck_enabled {
+        let p = self.settings.theme.palette();
+        let drawer = self.settings.left_drawer_tab;
+        let spell_issue_count = if self.settings.spellcheck_enabled {
             self.services.spell_cache.doc_issues().len()
         } else {
             0
@@ -182,7 +182,7 @@ impl FolioApp {
                     top_left: inner_r,
                     top_right: 0.0,
                     bottom_right: 0.0,
-                    bottom_left: if self.show_status_bar { 0.0 } else { inner_r },
+                    bottom_left: if self.settings.show_status_bar { 0.0 } else { inner_r },
                 },
             },
             p,
@@ -190,7 +190,7 @@ impl FolioApp {
     }
 
     pub(super) fn view_right_inspector(&self, drawer: RightDrawer) -> Element<'_, Message> {
-        let p = self.theme.palette();
+        let p = self.settings.theme.palette();
 
         let header = row![
             kit::with_id(
@@ -255,7 +255,7 @@ impl FolioApp {
                 radius: iced::border::Radius {
                     top_left: 0.0,
                     top_right: inner_r,
-                    bottom_right: if self.show_status_bar { 0.0 } else { inner_r },
+                    bottom_right: if self.settings.show_status_bar { 0.0 } else { inner_r },
                     bottom_left: 0.0,
                 },
             },
@@ -264,7 +264,7 @@ impl FolioApp {
     }
 
     fn view_document_citations_drawer(&self) -> Element<'_, Message> {
-        let p = self.theme.palette();
+        let p = self.settings.theme.palette();
         let Some(doc) = self.active_document() else {
             return text("No active document").size(12.0).into();
         };
@@ -275,8 +275,8 @@ impl FolioApp {
         ];
 
         let is_custom = doc.has_custom_citation_settings
-            || doc.citation_style != self.citation_style
-            || doc.placement != self.placement;
+            || doc.citation_style != self.settings.citation_style
+            || doc.placement != self.settings.placement;
         let scope_header: Element<'_, Message> = row![
             text("This document")
                 .size(11.0)
@@ -389,10 +389,10 @@ impl FolioApp {
     }
 
     fn view_all_bookmarks_drawer(&self) -> Element<'_, Message> {
-        let p = self.theme.palette();
-        let snap = self.search_index.load();
+        let p = self.settings.theme.palette();
+        let snap = self.citations_ui.search_index.load();
         let total_synced = snap.len();
-        let page_hits = self.bookmarks_page_hits.clone();
+        let page_hits = self.citations_ui.bookmarks_page_hits.clone();
 
         let count = page_hits.len();
         let mut list = column![].spacing(2);
@@ -481,19 +481,19 @@ impl FolioApp {
             [
                 SegmentOption {
                     label: "All",
-                    active: self.library_filter == LibraryFilter::All,
+                    active: self.citations_ui.library_filter == LibraryFilter::All,
                     on_press: Message::SetLibraryFilter(LibraryFilter::All),
                     id: None,
                 },
                 SegmentOption {
                     label: "History",
-                    active: self.library_filter == LibraryFilter::History,
+                    active: self.citations_ui.library_filter == LibraryFilter::History,
                     on_press: Message::SetLibraryFilter(LibraryFilter::History),
                     id: None,
                 },
                 SegmentOption {
                     label: "Bookmarks",
-                    active: self.library_filter == LibraryFilter::Bookmarks,
+                    active: self.citations_ui.library_filter == LibraryFilter::Bookmarks,
                     on_press: Message::SetLibraryFilter(LibraryFilter::Bookmarks),
                     id: None,
                 },
@@ -506,7 +506,7 @@ impl FolioApp {
             text(format!(
                 "{} archived · page {}",
                 total_synced,
-                self.bookmarks_page + 1
+                self.citations_ui.bookmarks_page + 1
             ))
             .size(11.0)
             .color(kit::rgba(p.muted_ink)),
@@ -520,7 +520,7 @@ impl FolioApp {
         column![
             kit::text_field(
                 "Search history and bookmarks by title or URL...",
-                &self.bookmarks_query,
+                &self.citations_ui.bookmarks_query,
                 Message::BookmarksQueryChanged,
                 p,
             )
@@ -553,7 +553,7 @@ impl FolioApp {
     }
 
     fn view_outline_drawer(&self) -> Element<'_, Message> {
-        let p = self.theme.palette();
+        let p = self.settings.theme.palette();
         if self.active_document().is_none() {
             return container(
                 text("No active document")
@@ -563,10 +563,10 @@ impl FolioApp {
             .padding([12, 14])
             .into();
         }
-        let show_spell = self.spellcheck_enabled && !self.services.spell_dict.is_empty();
+        let show_spell = self.settings.spellcheck_enabled && !self.services.spell_dict.is_empty();
         let map_widget: Element<'_, Message> = UnifiedDocumentMap::new(
             UnifiedDocumentMapView {
-                backing: DocumentMapBacking::Virtual(Arc::clone(&self.doc_map_source)),
+                backing: DocumentMapBacking::Virtual(Arc::clone(&self.doc_map.source)),
                 collapsed_headings: self.active_collapsed_headings(),
                 camera: self.active_doc_map_camera(),
                 show_highlights: true,
@@ -593,7 +593,7 @@ impl FolioApp {
         &'a self,
         focused: &DocSpellIssue,
     ) -> Element<'a, Message> {
-        let p = self.theme.palette();
+        let p = self.settings.theme.palette();
         let suggestions = self.suggest_for_word(&focused.word, 3);
         let has_suggestions = !suggestions.is_empty();
 
@@ -653,16 +653,16 @@ impl FolioApp {
     }
 
     fn view_spelling_drawer(&self) -> Element<'_, Message> {
-        let p = self.theme.palette();
+        let p = self.settings.theme.palette();
         let issues = self.services.spell_cache.doc_issues();
         let dict_loaded = !self.services.spell_dict.is_empty();
-        let active_total = if self.spellcheck_enabled && dict_loaded {
+        let active_total = if self.settings.spellcheck_enabled && dict_loaded {
             issues.len()
         } else {
             0
         };
 
-        let (header_title, dot_color) = if !self.spellcheck_enabled {
+        let (header_title, dot_color) = if !self.settings.spellcheck_enabled {
             ("Spellcheck paused", kit::rgba(p.muted_ink))
         } else if !dict_loaded {
             ("Dictionary not loaded", kit::rgba(p.muted_ink))
@@ -677,7 +677,7 @@ impl FolioApp {
             kit::with_id(
                 "spelling-toggle-pause",
                 kit::secondary_button(
-                    if self.spellcheck_enabled {
+                    if self.settings.spellcheck_enabled {
                         "Pause"
                     } else {
                         "Enable"
@@ -691,7 +691,7 @@ impl FolioApp {
         .align_y(Alignment::Center)
         .into();
 
-        let empty_status_label = if !self.spellcheck_enabled {
+        let empty_status_label = if !self.settings.spellcheck_enabled {
             "Click Enable to resume checking".to_owned()
         } else if !dict_loaded {
             "Add en.fst dictionary to enable checking".to_owned()
@@ -700,7 +700,7 @@ impl FolioApp {
         };
 
         let effective_focus = (active_total > 0).then(|| {
-            self.focused_spell_issue_idx
+            self.spelling.focused_issue_idx
                 .filter(|&i| i < active_total)
                 .unwrap_or(0)
         });
@@ -728,10 +728,10 @@ impl FolioApp {
             focused_section,
             map_hint: "F7 / Shift+F7 · Tab fixes",
             map_view: UnifiedDocumentMapView {
-                backing: DocumentMapBacking::Virtual(Arc::clone(&self.doc_map_source)),
+                backing: DocumentMapBacking::Virtual(Arc::clone(&self.doc_map.source)),
                 collapsed_headings: self.active_collapsed_headings(),
                 camera: self.active_doc_map_camera(),
-                show_highlights: self.spellcheck_enabled && dict_loaded,
+                show_highlights: self.settings.spellcheck_enabled && dict_loaded,
                 focused_match_idx: effective_focus,
                 colors: MatchReviewColors {
                     highlight: p.spell_error,

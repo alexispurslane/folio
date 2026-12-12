@@ -66,11 +66,11 @@ impl FolioApp {
     /// Synchronizes every document-scoped sidebar and broadcasts `ActiveSwitch` on `DocumentIndexHub`
     /// whenever the focused pane or its active tab changes.
     pub(super) fn sync_active_document_views(&mut self) {
-        self.focused_spell_issue_idx = None;
-        self.focused_spell_issue = None;
+        self.spelling.focused_issue_idx = None;
+        self.spelling.focused_issue = None;
         self.ensure_visible_images_loaded();
         self.activate_active_document_on_hub();
-        if self.chrome.outline_open {
+        if self.settings.panels.outline_open {
             self.refresh_active_outline();
             self.refresh_active_doc_map();
         } else {
@@ -109,11 +109,11 @@ impl FolioApp {
     /// Single-owner transition called whenever user navigation switches the active document.
     pub(super) fn on_active_document_changed(&mut self) {
         self.dismiss_pane_popups();
-        for session in self.video_players.values_mut() {
+        for session in self.media.video_players.values_mut() {
             session.pause();
         }
-        self.hovered_block = None;
-        self.hovered_link = None;
+        self.hover.block = None;
+        self.hover.link = None;
         self.mark_editor_focused();
         self.sync_active_document_views();
     }
@@ -172,7 +172,7 @@ impl FolioApp {
         if key.is_empty() {
             return None;
         }
-        if let Some(cached) = self.image_cache.get(key) {
+        if let Some(cached) = self.media.image_cache.get(key) {
             return Some((cached.width, cached.height));
         }
         let direct = PathBuf::from(key);
@@ -192,7 +192,7 @@ impl FolioApp {
             return None;
         }
         let handle = image::Handle::from_path(resolved);
-        self.image_cache.insert(
+        self.media.image_cache.insert(
             key.to_owned(),
             CachedImage {
                 handle,
@@ -258,12 +258,12 @@ impl FolioApp {
                     continue;
                 }
                 if is_video
-                    && !self.video_cache.contains_key(trimmed)
+                    && !self.media.video_cache.contains_key(trimmed)
                     && seen_videos.insert(trimmed.to_owned())
                 {
                     video_paths.push(trimmed.to_owned());
                 } else if !is_video
-                    && !self.image_cache.contains_key(trimmed)
+                    && !self.media.image_cache.contains_key(trimmed)
                     && seen_images.insert(trimmed.to_owned())
                 {
                     image_paths.push(trimmed.to_owned());
@@ -282,13 +282,13 @@ impl FolioApp {
         match data {
             BlockData::Image { path, .. } => {
                 let k = path.trim();
-                self.image_cache
+                self.media.image_cache
                     .get(k)
                     .map(|c| (k, (c.width, c.height), false))
             }
             BlockData::Video { path, .. } => {
                 let k = path.trim();
-                self.video_cache
+                self.media.video_cache
                     .get(k)
                     .map(|v| (k, (v.meta.width, v.meta.height), true))
             }
@@ -485,7 +485,7 @@ impl FolioApp {
             }
             DocumentSignal::HoverChanged { pane_id, hovered } => {
                 if !self.drag.is_active() && !self.overlay.blocks_drag_gripper() {
-                    self.hovered_block = hovered.map(|rect| (PaneId(pane_id), rect));
+                    self.hover.block = hovered.map(|rect| (PaneId(pane_id), rect));
                 }
                 Task::none()
             }
@@ -533,7 +533,7 @@ impl FolioApp {
                 click_pos,
             ),
             DocumentSignal::ClearSpellFocus { .. } => {
-                self.focused_spell_issue = None;
+                self.spelling.focused_issue = None;
                 Task::none()
             }
             DocumentSignal::CloseAutocomplete { .. } => {
@@ -548,8 +548,8 @@ impl FolioApp {
                 if prefix.is_some() {
                     self.overlay.close_autocomplete();
                 }
-                self.active_prefix = prefix;
-                self.active_isearch = isearch_query;
+                self.input.active_prefix = prefix;
+                self.input.active_isearch = isearch_query;
                 Task::none()
             }
             DocumentSignal::CitationTriggerChanged {
@@ -595,12 +595,12 @@ impl FolioApp {
         hovered: Option<crate::render_list::VisibleCitationRect>,
     ) -> Task<Message> {
         if self.drag.is_active() || self.overlay.blocks_hover_chrome() {
-            self.hovered_citation = None;
+            self.hover.citation = None;
             return Task::none();
         }
-        self.hovered_citation = hovered.map(|rect| (pane_id, rect));
-        if let Some((_, ref cit)) = self.hovered_citation {
-            let snap = self.search_index.load();
+        self.hover.citation = hovered.map(|rect| (pane_id, rect));
+        if let Some((_, ref cit)) = self.hover.citation {
+            let snap = self.citations_ui.search_index.load();
             let domains: Vec<String> = cit
                 .keys
                 .iter()
@@ -639,7 +639,7 @@ impl FolioApp {
                     })
             });
         if let Some(br) = anchor_rect {
-            self.hovered_block = Some((pid, br));
+            self.hover.block = Some((pid, br));
         }
         let (x, y) = anchor_rect
             .map(|br| ((br.x - 4.0).max(44.0), br.grip_y.max(16.0)))
@@ -703,7 +703,7 @@ impl FolioApp {
         self.workspace.update_doc_meta(id, None, true);
         if self.active_doc_id() == Some(id) {
             self.pull_search_cache_after_context_change();
-            if self.chrome.outline_open {
+            if self.settings.panels.outline_open {
                 self.refresh_active_outline();
             }
         }
@@ -831,8 +831,8 @@ impl FolioApp {
         let title = format!("Untitled-{}.folio", id.0);
         let buf = DocumentBuffer::from_markdown("# Untitled\n\n");
         let cite_cfg = DocumentCitationSettings {
-            citation_style: self.citation_style,
-            placement: self.placement,
+            citation_style: self.settings.citation_style,
+            placement: self.settings.placement,
         };
         let _ = self.insert_open_document(OpenDocumentSpec {
             id,
@@ -859,14 +859,14 @@ impl FolioApp {
         self.next_doc_id += 1;
 
         let buf = load_document_from_text(Some(&path), &contents);
-        let has_custom_citation_settings = self.document_citations.contains_key(&path);
+        let has_custom_citation_settings = self.settings.document_citations.contains_key(&path);
         let cite_cfg =
-            self.document_citations
+            self.settings.document_citations
                 .get(&path)
                 .copied()
                 .unwrap_or(DocumentCitationSettings {
-                    citation_style: self.citation_style,
-                    placement: self.placement,
+                    citation_style: self.settings.citation_style,
+                    placement: self.settings.placement,
                 });
         let shared_doc = self.insert_open_document(OpenDocumentSpec {
             id,
@@ -883,7 +883,7 @@ impl FolioApp {
                 Arc::new(Mutex::new(LiveTabModel::new(
                     id.0,
                     shared_doc,
-                    self.keymap_mode,
+                    self.settings.keymap_mode,
                 ))),
             );
         }
@@ -933,33 +933,33 @@ impl FolioApp {
             .active_doc_id()
             .and_then(|id| self.documents.get(&id).map(|open| (id, open.doc.clone())))
         else {
-            self.doc_map_source = Arc::new(DocumentMapSource::empty());
-            self.doc_map_key = None;
+            self.doc_map.source = Arc::new(DocumentMapSource::empty());
+            self.doc_map.key = None;
             return;
         };
         let snapshot = doc_handle.snapshot();
         let ver = snapshot.version;
 
         let mut aspects =
-            std::collections::HashMap::with_capacity(self.image_cache.len() + self.video_cache.len());
-        for (path, cached) in &self.image_cache {
+            std::collections::HashMap::with_capacity(self.media.image_cache.len() + self.media.video_cache.len());
+        for (path, cached) in &self.media.image_cache {
             if cached.height > 0 {
                 let ratio = ((u64::from(cached.width) * 100) / u64::from(cached.height))
                     .clamp(50, 300) as u16;
                 aspects.insert(path.clone(), ratio);
             }
         }
-        for (path, loaded) in &self.video_cache {
+        for (path, loaded) in &self.media.video_cache {
             if loaded.meta.height > 0 {
                 let ratio = ((u64::from(loaded.meta.width) * 100) / u64::from(loaded.meta.height))
                     .clamp(50, 300) as u16;
                 aspects.insert(path.clone(), ratio);
             }
         }
-        self.doc_map_match_revision = self.doc_map_match_revision.saturating_add(1);
-        let rev = self.doc_map_match_revision;
-        let spell_active = self.spellcheck_enabled && !self.services.spell_dict.is_empty();
-        let (matches, secondary_matches) = match self.chrome.left_drawer_tab {
+        self.doc_map.match_revision = self.doc_map.match_revision.saturating_add(1);
+        let rev = self.doc_map.match_revision;
+        let spell_active = self.settings.spellcheck_enabled && !self.services.spell_dict.is_empty();
+        let (matches, secondary_matches) = match self.settings.left_drawer_tab {
             LeftDrawer::Outline => {
                 let primary = if self.search.matches.is_empty() {
                     DocumentMapMatches::default()
@@ -987,7 +987,7 @@ impl FolioApp {
                 DocumentMapMatches::default(),
             ),
             LeftDrawer::Spelling => {
-                let primary = if self.spellcheck_enabled {
+                let primary = if self.settings.spellcheck_enabled {
                     let issues = self.services.spell_cache.doc_issues();
                     DocumentMapMatches::from_spell_issues(&issues, self.last_spell_revision.max(1))
                 } else {
@@ -996,7 +996,7 @@ impl FolioApp {
                 (primary, DocumentMapMatches::default())
             }
         };
-        self.doc_map_source = Arc::new(DocumentMapSource {
+        self.doc_map.source = Arc::new(DocumentMapSource {
             snapshot,
             matches: Arc::new(matches),
             secondary_matches: Arc::new(secondary_matches),
@@ -1004,7 +1004,7 @@ impl FolioApp {
             doc_id: doc_id.0,
             doc_version: ver,
         });
-        self.doc_map_key = Some((doc_id, ver, self.chrome.left_drawer_tab));
+        self.doc_map.key = Some((doc_id, ver, self.settings.left_drawer_tab));
     }
 
     /// Returns the active document's collapsed heading block IDs for [`UnifiedDocumentMap`].
@@ -1169,7 +1169,7 @@ impl FolioApp {
                 Arc::new(Mutex::new(LiveTabModel::new(
                     active.doc_id.0,
                     doc_handle,
-                    self.keymap_mode,
+                    self.settings.keymap_mode,
                 ))),
             );
             self.dismiss_pane_popups();
@@ -1246,7 +1246,7 @@ impl FolioApp {
                 });
                 self.register_doc_citation_meta(doc_id);
                 if let Some(cfg) = custom_cite_cfg {
-                    self.document_citations.insert(path.clone(), cfg);
+                    self.settings.document_citations.insert(path.clone(), cfg);
                 }
                 self.workspace
                     .update_doc_meta(doc_id, Some(&new_title), false);
@@ -1322,7 +1322,7 @@ impl FolioApp {
         self.workspace.update_doc_meta(doc_id, None, true);
         if self.active_doc_id() == Some(doc_id) {
             self.pull_search_cache_after_context_change();
-            if self.chrome.outline_open {
+            if self.settings.panels.outline_open {
                 self.refresh_active_outline();
             }
         }
@@ -1333,7 +1333,7 @@ impl FolioApp {
             return;
         }
         self.words_typed_today = self.words_typed_today.saturating_add(delta);
-        let _ = self.store_writer.send(StoreWriteOp::AddWords(delta));
+        let _ = self.citations_ui.store_writer.send(StoreWriteOp::AddWords(delta));
     }
 
     /// Re-centers bounded height convergence when the user scrolls or jumps into an unmeasured
@@ -1389,7 +1389,7 @@ impl FolioApp {
 
     pub(super) fn citation_records_for_doc(&self, doc_id: DocId) -> Vec<BookmarkCitation> {
         let cite_out = self.services.citation_cache.doc_output(doc_id.0);
-        let snap = self.search_index.load();
+        let snap = self.citations_ui.search_index.load();
         let mut seen = HashSet::new();
         let mut out = Vec::new();
         for occ in &cite_out.occurrences {

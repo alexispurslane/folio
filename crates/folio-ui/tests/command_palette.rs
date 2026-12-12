@@ -491,12 +491,12 @@ fn command_palette_drives_editing_block_workspace_and_settings_commands_via_iced
     let _ = app.update(Message::Palette(PaletteMessage::Execute(
         PaletteCommandId::ToggleStatusBar,
     )));
-    assert!(!app.show_status_bar);
+    assert!(!app.settings.show_status_bar);
 
     let _ = app.update(Message::Palette(PaletteMessage::Execute(
         PaletteCommandId::ThemeDarkInk,
     )));
-    assert_eq!(app.theme, PaperTheme::DarkInk);
+    assert_eq!(app.settings.theme, PaperTheme::DarkInk);
 
     let _ = app.update(Message::Palette(PaletteMessage::Execute(
         PaletteCommandId::SettingsTypography,
@@ -523,7 +523,7 @@ fn command_palette_spotlight_ui_renders_pills_paths_navigation_and_keymap_hotkey
     let mut app = boot_palette_app(tmp.path().join("settings.json"), Vec::new());
 
     // CUA mode: Ctrl+Shift+P opens the palette; Alt+X does not.
-    assert_eq!(app.keymap_mode, KeymapMode::Cua);
+    assert_eq!(app.settings.keymap_mode, KeymapMode::Cua);
     let _ = app.update(Message::Palette(PaletteMessage::Hotkey(
         PaletteHotkey::AltX,
     )));

@@ -12,11 +12,11 @@ use iced::{Alignment, Background, Border, Color, Element, Length, Padding, mouse
 
 impl FolioApp {
     pub fn view(&self) -> Element<'_, Message> {
-        let palette = self.theme.palette();
+        let palette = self.settings.theme.palette();
 
         let seams = self
             .workspace
-            .leaf_recessed_seams(self.chrome.outline_open, self.chrome.right_panel_open);
+            .leaf_recessed_seams(self.settings.panels.outline_open, self.settings.panels.right_panel_open);
         let workspace_view = self.view_pane_node(&self.workspace.root, &seams);
         let center_col = column![
             self.view_center_titlebar(),
@@ -30,18 +30,18 @@ impl FolioApp {
 
         let mut main_row = row![].height(Length::Fill).width(Length::Fill);
 
-        if self.chrome.outline_open {
+        if self.settings.panels.outline_open {
             main_row = main_row.push(self.view_outline_sidebar());
         }
 
         main_row = main_row.push(center_col);
 
-        if self.chrome.right_panel_open {
-            main_row = main_row.push(self.view_right_inspector(self.chrome.right_drawer_tab));
+        if self.settings.panels.right_panel_open {
+            main_row = main_row.push(self.view_right_inspector(self.settings.right_drawer_tab));
         }
 
         let mut root_col = column![main_row];
-        if self.show_status_bar {
+        if self.settings.show_status_bar {
             root_col = root_col.push(self.view_status_hud());
         }
         let outer_radius = self.window_outer_radius();
@@ -235,7 +235,7 @@ impl FolioApp {
     }
 
     pub(super) fn view_window_controls(&self) -> Element<'_, Message> {
-        let p = self.theme.palette();
+        let p = self.settings.theme.palette();
         let max_icon = if self.chrome.window_maximized {
             icons::WIN_RESTORE_SVG
         } else {
@@ -280,13 +280,13 @@ impl FolioApp {
     }
 
     fn view_center_titlebar(&self) -> Element<'_, Message> {
-        let p = self.theme.palette();
+        let p = self.settings.theme.palette();
         let is_dragging = self.drag.is_tab();
         let file_menu_open = self.overlay.is_file_menu();
 
         let mut bar = row![].spacing(6).align_y(Alignment::Center);
 
-        if !self.chrome.outline_open {
+        if !self.settings.panels.outline_open {
             bar = bar.push(kit::with_id(
                 "titlebar-toggle-outline",
                 kit::icon_button(
@@ -375,7 +375,7 @@ impl FolioApp {
             ),
         ));
 
-        if !self.chrome.right_panel_open {
+        if !self.settings.panels.right_panel_open {
             bar = bar
                 .push(kit::with_id(
                     "titlebar-toggle-right-panel",
@@ -392,12 +392,12 @@ impl FolioApp {
         }
 
         let inner_r = self.window_inner_radius();
-        let top_left = if self.chrome.outline_open {
+        let top_left = if self.settings.panels.outline_open {
             0.0
         } else {
             inner_r
         };
-        let top_right = if self.chrome.right_panel_open {
+        let top_right = if self.settings.panels.right_panel_open {
             0.0
         } else {
             inner_r
@@ -443,7 +443,7 @@ impl FolioApp {
     }
 
     pub(super) fn view_new_tab_button(&self, pane_id: PaneId) -> Element<'_, Message> {
-        let p = self.theme.palette();
+        let p = self.settings.theme.palette();
         container(kit::icon_button(
             icons::PLUS_SVG,
             14.0,
@@ -462,13 +462,13 @@ impl FolioApp {
         active_tab: usize,
         is_focused: bool,
     ) -> Element<'a, Message> {
-        let p = self.theme.palette();
+        let p = self.settings.theme.palette();
         let is_dragging = self.drag.is_tab();
         let mut tab_row = row![].spacing(4).align_y(Alignment::Center);
 
         for (idx, entry) in tabs.iter().enumerate() {
             let is_active = idx == active_tab;
-            let is_drop_hovered = self.hovered_drop == Some((pane_id, DropZone::TabSlot(idx)));
+            let is_drop_hovered = self.hover.drop == Some((pane_id, DropZone::TabSlot(idx)));
             let label = if entry.dirty {
                 format!("{} ·", entry.title)
             } else {
@@ -548,10 +548,10 @@ impl FolioApp {
     }
 
     fn view_file_menu(&self) -> Element<'_, Message> {
-        let p = self.theme.palette();
-        let is_emacs = self.keymap_mode == KeymapMode::Emacs;
+        let p = self.settings.theme.palette();
+        let is_emacs = self.settings.keymap_mode == KeymapMode::Emacs;
         let focused_pane = self.workspace.focused_pane;
-        let menu_x = if self.chrome.outline_open {
+        let menu_x = if self.settings.panels.outline_open {
             super::inspector_view::LEFT_SIDEBAR_WIDTH + 11.0
         } else {
             44.0
@@ -657,9 +657,9 @@ impl FolioApp {
         &'a self,
         primary_card: Element<'a, Message>,
     ) -> Element<'a, Message> {
-        let p = self.theme.palette();
+        let p = self.settings.theme.palette();
         let mut sub_col = column![].spacing(2);
-        if self.recent_files.is_empty() {
+        if self.settings.recent_files.is_empty() {
             sub_col = sub_col.push(
                 container(
                     text("No recent files yet")
@@ -669,7 +669,7 @@ impl FolioApp {
                 .padding([8, 10]),
             );
         } else {
-            for path in &self.recent_files {
+            for path in &self.settings.recent_files {
                 let name = path
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -734,7 +734,7 @@ impl FolioApp {
         &'a self,
         primary_card: Element<'a, Message>,
     ) -> Element<'a, Message> {
-        let p = self.theme.palette();
+        let p = self.settings.theme.palette();
         let export_row = |label: &'static str, ext: &'static str, msg: Message| {
             button(
                 row![
@@ -780,7 +780,7 @@ impl FolioApp {
     }
 
     fn view_status_hud(&self) -> Element<'_, Message> {
-        let p = self.theme.palette();
+        let p = self.settings.theme.palette();
         let (words, paragraphs) = self
             .active_document()
             .map_or((0, 0), |d| (d.word_count, d.paragraph_count));
@@ -804,9 +804,9 @@ impl FolioApp {
             "{percent}%  ·  {words} {word_label}  ·  {paragraphs} {para_label}  ·  {pages} {page_label}  ·  {read_mins} min read  ·  {today} typed today"
         );
 
-        let (transient, is_accent) = if let Some(ref q) = self.active_isearch {
+        let (transient, is_accent) = if let Some(ref q) = self.input.active_isearch {
             (format!("I-search: {q}"), true)
-        } else if let Some(prefix) = self.active_prefix {
+        } else if let Some(prefix) = self.input.active_prefix {
             (
                 match prefix {
                     KeyPrefix::CtrlX => "C-x-".into(),
@@ -819,7 +819,7 @@ impl FolioApp {
                 format!("Drop '{}' on a tab bar or pane edge", drag.title),
                 true,
             )
-        } else if let Some((_, ref target)) = self.hovered_link {
+        } else if let Some((_, ref target)) = self.hover.link {
             (truncate(target, 72), true)
         } else {
             (truncate(&self.status_toast, 84), false)

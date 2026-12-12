@@ -103,7 +103,7 @@ impl fmt::Display for KeymapChoice {
 
 impl FolioApp {
     pub(super) fn view_settings_popover(&self) -> Element<'_, Message> {
-        let p = self.theme.palette();
+        let p = self.settings.theme.palette();
         let sidebar = self.view_settings_sidebar();
 
         let page_title = match self.chrome.settings_tab {
@@ -178,7 +178,7 @@ impl FolioApp {
     }
 
     fn view_settings_sidebar(&self) -> Element<'_, Message> {
-        let p = self.theme.palette();
+        let p = self.settings.theme.palette();
         let nav_item = |tab: SettingsTab,
                         id_str: &'static str,
                         icon_bytes: &'static [u8],
@@ -280,7 +280,7 @@ impl FolioApp {
     }
 
     fn view_settings_typography(&self) -> Element<'_, Message> {
-        let p = self.theme.palette();
+        let p = self.settings.theme.palette();
 
         let font_section = kit::topic_section("Font", self.view_typography_font_compound(), p);
         let rendering_section = kit::topic_section(
@@ -301,11 +301,11 @@ impl FolioApp {
     /// Placing the control strip at the top keeps the `-` / `+` buttons stationary under
     /// the pointer while the true-size specimen expands downward for larger point sizes.
     fn view_typography_font_compound(&self) -> Element<'_, Message> {
-        let p = self.theme.palette();
+        let p = self.settings.theme.palette();
         let fonts = ArticleFont::all().map(FontChoice);
 
         let preview_content: Element<'_, Message> =
-            if let Some((_, ref handle, logical_h)) = self.font_preview_cache {
+            if let Some((_, ref handle, logical_h)) = self.media.font_preview_cache {
                 image(handle.clone())
                     .width(Length::Fixed(505.0))
                     .height(Length::Fixed(logical_h as f32))
@@ -383,7 +383,7 @@ impl FolioApp {
     }
 
     fn view_typography_rendering_group(&self) -> Element<'_, Message> {
-        let p = self.theme.palette();
+        let p = self.settings.theme.palette();
         let raster_modes = [
             RasterChoice(RasterMode::Grayscale),
             RasterChoice(RasterMode::LcdSubpixel),
@@ -393,7 +393,7 @@ impl FolioApp {
             "Glyph rasterization",
             kit::dropdown(
                 raster_modes,
-                Some(RasterChoice(self.raster_mode)),
+                Some(RasterChoice(self.settings.raster_mode)),
                 Message::SetRasterMode,
                 p,
             )
@@ -435,14 +435,14 @@ impl FolioApp {
     }
 
     fn view_typography_page_group(&self) -> Element<'_, Message> {
-        let p = self.theme.palette();
+        let p = self.settings.theme.palette();
 
         let themes = PaperTheme::all().map(ThemeChoice);
         let theme_control = kit::with_id(
             "settings-theme",
             kit::dropdown(
                 themes,
-                Some(ThemeChoice(self.theme)),
+                Some(ThemeChoice(self.settings.theme)),
                 Message::SelectTheme,
                 p,
             )
@@ -496,7 +496,7 @@ impl FolioApp {
     }
 
     fn view_settings_writing(&self) -> Element<'_, Message> {
-        let p = self.theme.palette();
+        let p = self.settings.theme.palette();
         let focus_modes = [
             FocusDimmingChoice(FocusDimmingMode::Off),
             FocusDimmingChoice(FocusDimmingMode::Paragraph),
@@ -509,7 +509,7 @@ impl FolioApp {
                     "Focus dimming",
                     kit::dropdown(
                         focus_modes,
-                        Some(FocusDimmingChoice(self.focus_dimming)),
+                        Some(FocusDimmingChoice(self.settings.focus_dimming)),
                         Message::SetFocusDimming,
                         p,
                     )
@@ -517,7 +517,7 @@ impl FolioApp {
                     p,
                 ),
                 kit::checkbox_option(
-                    self.typewriter_scroll,
+                    self.settings.typewriter_scroll,
                     "Typewriter scroll (keep active line centered)",
                     Message::SetTypewriter,
                     p,
@@ -526,7 +526,7 @@ impl FolioApp {
                 kit::with_id(
                     "settings-show-status-bar",
                     kit::checkbox_option(
-                        self.show_status_bar,
+                        self.settings.show_status_bar,
                         "Show bottom status bar (writing metrics)",
                         Message::SetShowStatusBar,
                         p,
@@ -540,7 +540,7 @@ impl FolioApp {
             KeymapChoice(KeymapMode::Cua),
             KeymapChoice(KeymapMode::Emacs),
         ];
-        let keymap_description = match self.keymap_mode {
+        let keymap_description = match self.settings.keymap_mode {
             KeymapMode::Cua => {
                 "Ctrl+C/X/V/Z/Y clipboard and undo, Ctrl+Shift+A select all, Ctrl+Shift+F find, Ctrl+H replace, plus Emacs Ctrl+A/E/F/B/P/N/K/D."
             }
@@ -557,7 +557,7 @@ impl FolioApp {
                             "settings-keymap",
                             kit::dropdown(
                                 keymaps,
-                                Some(KeymapChoice(self.keymap_mode)),
+                                Some(KeymapChoice(self.settings.keymap_mode)),
                                 |KeymapChoice(mode)| Message::SetKeymap(mode),
                                 p,
                             )
@@ -585,8 +585,8 @@ impl FolioApp {
     }
 
     fn view_settings_spellcheck_group(&self) -> Element<'_, Message> {
-        let p = self.theme.palette();
-        let custom_words = self.personal_dict.words().len();
+        let p = self.settings.theme.palette();
+        let custom_words = self.spelling.personal_dict.words().len();
         let dict_note = if custom_words == 1 {
             "1 custom word saved in dictionary.txt · F7 / Shift+F7 steps issues · Tab accepts inline suggestions".to_owned()
         } else {
@@ -594,10 +594,10 @@ impl FolioApp {
                 "{custom_words} custom words saved in dictionary.txt · F7 / Shift+F7 steps issues · Tab accepts inline suggestions"
             )
         };
-        let threshold_label = if self.ghost_min_chars == 1 {
+        let threshold_label = if self.settings.ghost_min_chars == 1 {
             "1 char".to_owned()
         } else {
-            format!("{} chars", self.ghost_min_chars)
+            format!("{} chars", self.settings.ghost_min_chars)
         };
 
         let threshold_stepper = row![
@@ -622,7 +622,7 @@ impl FolioApp {
             vec![
                 column![
                     kit::checkbox_option(
-                        self.spellcheck_enabled,
+                        self.settings.spellcheck_enabled,
                         "Enable live spellcheck and inline suggestions",
                         Message::SetSpellcheck,
                         p,
@@ -645,8 +645,8 @@ impl FolioApp {
     }
 
     fn view_settings_author<'a>(&'a self) -> Element<'a, Message> {
-        let p = self.theme.palette();
-        let profile = &self.author_profile;
+        let p = self.settings.theme.palette();
+        let profile = &self.settings.author;
         let field_row = |label: &'static str,
                          id_str: &'static str,
                          ph: &'static str,
@@ -709,14 +709,14 @@ impl FolioApp {
     }
 
     fn view_settings_citations(&self) -> Element<'_, Message> {
-        let p = self.theme.palette();
+        let p = self.settings.theme.palette();
         let styles = CitationStyle::all().map(StyleChoice);
 
         let style_row = kit::labeled_row(
             "Default style",
             kit::dropdown(
                 styles,
-                Some(StyleChoice(self.citation_style)),
+                Some(StyleChoice(self.settings.citation_style)),
                 Message::SelectDefaultCitationStyle,
                 p,
             )
@@ -734,7 +734,7 @@ impl FolioApp {
                 "settings-default-placement",
                 kit::dropdown(
                     placements,
-                    Some(PlacementChoice(self.placement)),
+                    Some(PlacementChoice(self.settings.placement)),
                     |PlacementChoice(pl)| Message::SelectDefaultPlacement(pl),
                     p,
                 )
@@ -755,8 +755,8 @@ impl FolioApp {
     }
 
     fn view_settings_sync(&self) -> Element<'_, Message> {
-        let p = self.theme.palette();
-        let snap = self.search_index.load();
+        let p = self.settings.theme.palette();
+        let snap = self.citations_ui.search_index.load();
         let bm_count = snap.bookmarks_count();
         let hist_count = snap.history_count();
 
@@ -774,12 +774,12 @@ impl FolioApp {
         .align_y(Alignment::Center)
         .into();
 
-        let sync_row: Element<'_, Message> = if let Some(ref creds) = self.cloud_sync.creds {
+        let sync_row: Element<'_, Message> = if let Some(ref creds) = self.citations_ui.cloud_sync.creds {
             let acct = creds
                 .email
                 .as_deref()
                 .unwrap_or("Mozilla Account connected");
-            let sync_btn_label = if self.cloud_sync.in_flight {
+            let sync_btn_label = if self.citations_ui.cloud_sync.in_flight {
                 "Syncing…"
             } else {
                 "Sync Now"
@@ -799,7 +799,7 @@ impl FolioApp {
             ]
             .spacing(8)
             .into()
-        } else if self.cloud_sync.pending_fxa.is_some() {
+        } else if self.citations_ui.cloud_sync.pending_fxa.is_some() {
             column![
                 text("Sign in via your browser, then paste the redirect URL or code:")
                     .size(11.5)
@@ -807,7 +807,7 @@ impl FolioApp {
                 row![
                     kit::text_field(
                         "https://accounts.firefox.com/oauth/success/...?code=...",
-                        &self.cloud_sync.fxa_redirect_input,
+                        &self.citations_ui.cloud_sync.fxa_redirect_input,
                         Message::FxaRedirectInputChanged,
                         p,
                     )

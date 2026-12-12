@@ -97,7 +97,7 @@ impl FolioApp {
             if !single_pane && (!is_focused || hold_unfocused_header) {
                 self.view_pane_tab_bar(pane_id, tabs, active_tab, false)
             } else {
-                let p = self.theme.palette();
+                let p = self.settings.theme.palette();
                 let bg = if is_recessed {
                     p.paper_recessed
                 } else {
@@ -120,7 +120,7 @@ impl FolioApp {
             .map(|arc| self.visible_media_for_tab(arc))
             .unwrap_or_default();
         for img_rect in &visible_images {
-            if let Some(cached) = self.image_cache.get(&img_rect.path) {
+            if let Some(cached) = self.media.image_cache.get(&img_rect.path) {
                 let img_widget = image(cached.handle.clone())
                     .width(Length::Fixed(img_rect.width))
                     .height(Length::Fixed(img_rect.height))
@@ -135,7 +135,7 @@ impl FolioApp {
             }
         }
         for vid_rect in &visible_videos {
-            if let Some(loaded) = self.video_cache.get(&vid_rect.path) {
+            if let Some(loaded) = self.media.video_cache.get(&vid_rect.path) {
                 let vid_widget = self.view_video_overlay(pane_id, vid_rect, loaded);
                 media_stack = media_stack.push(UnclampedPin::new(
                     vid_widget,
@@ -196,7 +196,7 @@ impl FolioApp {
             .height(Length::Fill)
             .clip(true);
 
-        let p = self.theme.palette();
+        let p = self.settings.theme.palette();
         let pane_body = column![header_slot, clipped_layers]
             .width(Length::Fill)
             .height(Length::Fill);
@@ -217,7 +217,7 @@ impl FolioApp {
         active_tab: usize,
         is_focused: bool,
     ) -> Element<'a, Message> {
-        let p = self.theme.palette();
+        let p = self.settings.theme.palette();
         let tail_slot = DropZone::TabSlot(tabs.len());
         let tail_area: Element<'_, Message> = if self.drag.is_tab() {
             mouse_area(space::horizontal())
@@ -280,7 +280,8 @@ impl FolioApp {
                 })
                 .unwrap_or((1200.0, 800.0, Vec::new()));
         let hovered_block_idx = self
-            .hovered_block
+            .hover
+            .block
             .and_then(|(hp, br)| (hp == pane_id).then_some(br.block_idx));
         self.view_margin_comments_layer(
             pane_id,
@@ -318,21 +319,21 @@ impl FolioApp {
                 .with_autocomplete_open(ac_open)
                 .with_block_menu_open(self.overlay.is_block_menu())
                 .with_block_drag_pending(drag_for_pane.is_some())
-                .with_spellcheck_enabled(self.spellcheck_enabled)
-                .with_typewriter_scroll(self.typewriter_scroll)
+                .with_spellcheck_enabled(self.settings.spellcheck_enabled)
+                .with_typewriter_scroll(self.settings.typewriter_scroll)
                 .with_recessed_surface(is_recessed),
             focused_editor_pane: Arc::clone(&self.input.focused_editor_pane),
             block_drag_active: drag_for_pane.filter(|d| d.moved).map(|d| d.from_block),
             drop_indicator_y: drag_for_pane.and_then(|d| d.drop_indicator_y),
             focused_spell_issue: is_focused
-                .then(|| self.focused_spell_issue.clone())
+                .then(|| self.spelling.focused_issue.clone())
                 .flatten(),
             tab: Arc::clone(tab_arc),
             services: Arc::clone(&self.services),
-            theme: self.theme,
+            theme: self.settings.theme,
             typo: self.typo.clone(),
-            raster_mode: self.raster_mode,
-            focus_dimming: self.focus_dimming,
+            raster_mode: self.settings.raster_mode,
+            focus_dimming: self.settings.focus_dimming,
             on_signal: Box::new(Message::Document),
         }
         .into()
@@ -351,7 +352,7 @@ impl FolioApp {
         if chrome_blocked {
             return out;
         }
-        let Some((hp, cached_br)) = self.hovered_block else {
+        let Some((hp, cached_br)) = self.hover.block else {
             return out;
         };
         if hp != pane_id {
@@ -436,7 +437,7 @@ impl FolioApp {
         vp_h: f32,
         on_press: Message,
     ) -> Element<'a, Message> {
-        let p = self.theme.palette();
+        let p = self.settings.theme.palette();
         let (rx, ry, rw) = anchor;
         let btn_x = (rx + rw - 118.0).max(rx + 6.0);
         let btn_y = (ry + 8.0).clamp(8.0, (vp_h - 36.0).max(8.0));
@@ -464,7 +465,7 @@ impl FolioApp {
         pane_id: PaneId,
         br: VisibleBlockRect,
     ) -> Element<'a, Message> {
-        let p = self.theme.palette();
+        let p = self.settings.theme.palette();
         let bar_y = (br.y + br.height - 11.0).max(8.0);
         let picker_x = (br.x + (br.width * 0.5 - 155.0).max(0.0)).max(16.0);
         let picker_y = bar_y + 20.0;
@@ -525,7 +526,7 @@ impl FolioApp {
 
         let citation_slot = if !self.drag.is_active()
             && !self.overlay.blocks_hover_chrome()
-            && let Some((cp, ref cit)) = self.hovered_citation
+            && let Some((cp, ref cit)) = self.hover.citation
             && cp == pane_id
             && let Some(entry) = active_entry
         {
@@ -585,7 +586,7 @@ impl FolioApp {
         });
         let drop_zone_slot = if can_drop_onto_pane {
             let show_visual_zones = matches!(
-                self.hovered_drop,
+                self.hover.drop,
                 Some((
                     hp,
                     DropZone::Top
@@ -694,7 +695,7 @@ impl FolioApp {
         if self.drag.is_active() || self.overlay.blocks_drag_gripper() {
             return None;
         }
-        let (hp, cached_br) = self.hovered_block?;
+        let (hp, cached_br) = self.hover.block?;
         if hp != pane_id {
             return None;
         }
@@ -708,7 +709,7 @@ impl FolioApp {
                     self.input.shift_held,
                 )
             })?;
-        let p = self.theme.palette();
+        let p = self.settings.theme.palette();
         let grip_x = (br.x - 32.0).max(4.0);
         let grip_y = br.grip_y.max(4.0);
         let grip_icon = icons::icon_svg(
@@ -752,9 +753,9 @@ impl FolioApp {
     }
 
     fn view_split_drop_overlay(&self, pane_id: PaneId, visible: bool) -> Element<'_, Message> {
-        let p = self.theme.palette();
+        let p = self.settings.theme.palette();
         let make_zone = |zone: DropZone, label: &'static str, w: Length, h: Length| {
-            let hovered = self.hovered_drop == Some((pane_id, zone));
+            let hovered = self.hover.drop == Some((pane_id, zone));
             let slug = match zone {
                 DropZone::Top => "top",
                 DropZone::Bottom => "bottom",

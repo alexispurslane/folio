@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 impl FolioApp {
     pub(super) fn view_search_drawer(&self) -> Element<'_, Message> {
-        let p = self.theme.palette();
+        let p = self.settings.theme.palette();
         let total = self.search.matches.len();
         let is_replace = self.search.mode == SearchPanelMode::Replace;
         let ignored_count = self.search.ignored_count_for(self.active_doc_id());
@@ -80,7 +80,7 @@ impl FolioApp {
             focused_section,
             map_hint,
             map_view: UnifiedDocumentMapView {
-                backing: DocumentMapBacking::Virtual(Arc::clone(&self.doc_map_source)),
+                backing: DocumentMapBacking::Virtual(Arc::clone(&self.doc_map.source)),
                 collapsed_headings: self.active_collapsed_headings(),
                 camera: self.active_doc_map_camera(),
                 show_highlights: true,
@@ -98,7 +98,7 @@ impl FolioApp {
     }
 
     fn view_search_header(&self, is_replace: bool, ignored_count: usize) -> Element<'_, Message> {
-        let p = self.theme.palette();
+        let p = self.settings.theme.palette();
         let mode_switch = kit::segmented_control(
             [
                 SegmentOption {
@@ -202,7 +202,7 @@ impl FolioApp {
         &'a self,
         focused: &SearchMatch,
     ) -> Element<'a, Message> {
-        let p = self.theme.palette();
+        let p = self.settings.theme.palette();
         let is_edited = self.search.preview_override != focused.expanded_replacement;
         let case_note = if is_edited {
             "Edited"

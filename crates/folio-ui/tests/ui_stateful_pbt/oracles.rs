@@ -502,7 +502,7 @@ fn assert_command_palette_oracle_matches(
         "step {step_idx} ({action:?}): library_filter diverged from model"
     );
     assert_eq!(
-        app.show_status_bar, model.settings.show_status_bar,
+        app.settings.show_status_bar, model.settings.show_status_bar,
         "step {step_idx} ({action:?}): show_status_bar diverged from model"
     );
     assert_eq!(
@@ -814,7 +814,7 @@ fn assert_citation_cache_oracle_matches(
     };
 
     // Verify CitationSearchIndex keys match model's library (after SaveCitationEditor / Forget*).
-    let index_snap = app.search_index.load();
+    let index_snap = app.citations_ui.search_index.load();
     let actual_lib_keys: BTreeSet<String> = index_snap
         .entries()
         .iter()

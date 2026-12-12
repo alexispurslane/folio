@@ -713,7 +713,7 @@ fn citation_editor_save_is_not_clobbered_by_store_writer_or_forget_url() {
     app.flush_store_writer_sync();
     app.flush_background_workers_sync();
 
-    let snap = app.search_index.load();
+    let snap = app.citations_ui.search_index.load();
     let rec = snap
         .get_by_key("kant-critique")
         .expect("kant-critique must remain in library");
@@ -1395,7 +1395,7 @@ fn status_bar_checkbox_hides_and_restores_bottom_metrics_hud_and_persists() {
     fs::write(&doc_path, "Alpha beta gamma delta.").expect("write doc");
 
     let mut app = boot_test_app(settings_path.clone(), vec![doc_path.clone()]);
-    assert!(app.show_status_bar, "status bar must be enabled by default");
+    assert!(app.settings.show_status_bar, "status bar must be enabled by default");
     {
         let mut sim = Simulator::with_size(
             iced::Settings::default(),
@@ -1428,7 +1428,7 @@ fn status_bar_checkbox_hides_and_restores_bottom_metrics_hud_and_persists() {
         let _ = app.update(m);
     }
     assert!(
-        !app.show_status_bar,
+        !app.settings.show_status_bar,
         "clicking checkbox must turn off show_status_bar"
     );
     {
@@ -1450,7 +1450,7 @@ fn status_bar_checkbox_hides_and_restores_bottom_metrics_hud_and_persists() {
     // Relaunching from settings.json preserves show_status_bar = false.
     let mut app2 = boot_test_app(settings_path, vec![doc_path]);
     assert!(
-        !app2.show_status_bar,
+        !app2.settings.show_status_bar,
         "show_status_bar = false must persist across relaunch"
     );
     {
@@ -1464,7 +1464,7 @@ fn status_bar_checkbox_hides_and_restores_bottom_metrics_hud_and_persists() {
 
     // Turning it back on restores the bottom metrics HUD.
     let _ = app2.update(Message::SetShowStatusBar(true));
-    assert!(app2.show_status_bar);
+    assert!(app2.settings.show_status_bar);
     {
         let mut sim = Simulator::with_size(
             iced::Settings::default(),
@@ -2729,4 +2729,153 @@ fn dismiss_overlay_closes_each_overlay_restores_focus_and_clears_block_selection
     assert!(app.active_autocomplete_snapshot().is_none());
     assert!(!app.shortcut_context().has_dismissable_overlay);
 }
+
+fn assert_single_authority_settings_values(
+    app: &FolioApp,
+    expected_recent: &[std::path::PathBuf],
+) {
+    use folio_cite::{BibliographyPlacement, CitationStyle};
+    use folio_core::KeymapMode;
+    use folio_typo::{ArticleFont, RasterMode};
+    use folio_ui::{FocusDimmingMode, LeftDrawer, PaperTheme, RightDrawer};
+
+    assert_eq!(app.settings.article_font, ArticleFont::StixTwoText);
+    assert_eq!(app.settings.theme, PaperTheme::WarmSepia);
+    assert_eq!(app.settings.raster_mode, RasterMode::Grayscale);
+    assert_eq!(app.settings.focus_dimming, FocusDimmingMode::Sentence);
+    assert!(app.settings.typewriter_scroll);
+    assert!(!app.settings.show_status_bar);
+    assert_eq!(app.settings.keymap_mode, KeymapMode::Cua);
+    assert_eq!(app.settings.citation_style, CitationStyle::ChicagoNotes);
+    assert_eq!(app.settings.placement, BibliographyPlacement::Footnote);
+    assert!(!app.settings.spellcheck_enabled);
+    assert_eq!(app.settings.author.name, "Ada Lovelace");
+    assert_eq!(app.settings.author.affiliation, "Analytical Engine Lab");
+    assert!(app.settings.panels.outline_open);
+    assert!(app.settings.panels.right_panel_open);
+    assert_eq!(app.settings.left_drawer_tab, LeftDrawer::Spelling);
+    assert_eq!(app.settings.right_drawer_tab, RightDrawer::AllBookmarks);
+    assert_eq!(app.settings.recent_files, expected_recent);
+}
+
+#[test]
+fn single_authority_settings_and_typo_sync_round_trip_without_drift() {
+    use folio_cite::{BibliographyPlacement, CitationStyle};
+    use folio_core::KeymapMode;
+    use folio_typo::{AlignmentMode, ArticleFont, HeadingAlignment, RasterMode};
+    use folio_ui::app::{
+        FocusDimmingChoice, FontChoice, HeadingAlignmentChoice, RasterChoice, StyleChoice,
+        ThemeChoice,
+    };
+    use folio_ui::settings::{AppSettings, AuthorField};
+    use folio_ui::{FocusDimmingMode, LeftDrawer, PaperTheme, RightDrawer};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let settings_path = tmp.path().join("settings.json");
+    let doc_a = tmp.path().join("alpha.md");
+    let doc_b = tmp.path().join("beta.md");
+    fs::write(&doc_a, "# Alpha\n\nBody paragraph.").expect("write alpha");
+    fs::write(&doc_b, "# Beta\n\nSecond document.").expect("write beta");
+
+    let mut app = boot_test_app(settings_path.clone(), vec![doc_a.clone()]);
+    app.check_state_invariants();
+    assert_eq!(app.typo, app.settings.to_typography_config());
+
+    let mutations = vec![
+        Message::SelectArticleFont(FontChoice(ArticleFont::StixTwoText)),
+        Message::StepFontSize(2.0),
+        Message::StepLineHeight(0.15),
+        Message::StepMeasure(40.0),
+        Message::SetAlignment(AlignmentMode::RaggedRight),
+        Message::SetHeadingAlignment(HeadingAlignmentChoice(HeadingAlignment::Centered)),
+        Message::SetLigatures(false),
+        Message::SetHyphenation(false),
+        Message::SetHangingPunctuation(false),
+        Message::SelectTheme(ThemeChoice(PaperTheme::WarmSepia)),
+        Message::SetRasterMode(RasterChoice(RasterMode::Grayscale)),
+        Message::SetFocusDimming(FocusDimmingChoice(FocusDimmingMode::Sentence)),
+        Message::SetTypewriter(true),
+        Message::SetShowStatusBar(false),
+        Message::SetKeymap(KeymapMode::Cua),
+        Message::SelectDefaultCitationStyle(StyleChoice(CitationStyle::ChicagoNotes)),
+        Message::SelectDefaultPlacement(BibliographyPlacement::Footnote),
+        Message::SetSpellcheck(false),
+        Message::StepGhostMinChars(2),
+        Message::SetAuthorField(AuthorField::Name, "Ada Lovelace".into()),
+        Message::SetAuthorField(AuthorField::Affiliation, "Analytical Engine Lab".into()),
+        Message::SelectLeftDrawer(LeftDrawer::Spelling),
+        Message::SelectRightDrawer(RightDrawer::AllBookmarks),
+        Message::OpenRecentFile(doc_b.clone()),
+    ];
+
+    for msg in mutations {
+        let _ = app.update(msg);
+        app.check_state_invariants();
+        assert_eq!(app.typo, app.settings.to_typography_config());
+    }
+
+    assert_single_authority_settings_values(&app, &[doc_b, doc_a]);
+
+    let snap = app.inspect_ui_state();
+    assert_eq!(snap.persisted_settings, app.settings);
+    assert_eq!(snap.panels, app.settings.panels);
+    assert_eq!(snap.left_drawer_tab, app.settings.left_drawer_tab);
+    assert_eq!(snap.right_drawer_tab, app.settings.right_drawer_tab);
+    assert_eq!(snap.recent_files, app.settings.recent_files);
+
+    let on_disk = AppSettings::load_from_path(&settings_path);
+    assert_eq!(on_disk, app.settings.clone().sanitized());
+
+    let rebooted = boot_test_app(settings_path, Vec::new());
+    rebooted.check_state_invariants();
+    assert_eq!(rebooted.settings, on_disk);
+    assert_eq!(rebooted.typo, rebooted.settings.to_typography_config());
+}
+
+#[test]
+fn hover_state_clear_transient_resets_transient_targets_cleanly() {
+    use folio_core::BlockType;
+    use folio_ui::app::HoverState;
+    use folio_ui::{DropZone, PaneId, VisibleBlockRect, VisibleCitationRect};
+
+    let pane = PaneId(1);
+    let mut hover = HoverState {
+        drop: Some((pane, DropZone::Center)),
+        block: Some((
+            pane,
+            VisibleBlockRect {
+                block_idx: 2,
+                block_type: BlockType::Table,
+                x: 60.0,
+                y: 40.0,
+                width: 460.0,
+                height: 24.0,
+                content_indent_x: 0.0,
+                content_top_pad_y: 0.0,
+                grip_y: 40.0,
+            },
+        )),
+        citation: Some((
+            pane,
+            VisibleCitationRect {
+                block_idx: 2,
+                keys: vec!["kant1781".into()],
+                x: 80.0,
+                y: 44.0,
+                width: 90.0,
+                height: 18.0,
+            },
+        )),
+        link: Some((pane, "https://example.org".into())),
+        margin_comment: Some((pane, 2)),
+    };
+
+    hover.clear_transient();
+    assert!(hover.citation.is_none());
+    assert!(hover.link.is_none());
+    assert!(hover.margin_comment.is_none());
+    assert!(hover.block.is_some());
+    assert!(hover.drop.is_some());
+}
+
 

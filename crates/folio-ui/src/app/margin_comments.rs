@@ -737,7 +737,7 @@ impl FolioApp {
             BlockFlagAction::EditChainTurn(cidx) => self.begin_editing_chain_turn(cidx),
             BlockFlagAction::DeleteChainTurn(cidx) => self.delete_chain_turn(cidx),
             BlockFlagAction::CancelTurnEdit => {
-                let default_author = self.author_profile.default_comment_author();
+                let default_author = self.settings.author.default_comment_author();
                 if let Some(ed) = self.overlay.as_comment_editor_mut() {
                     ed.editing_idx = None;
                     ed.author = default_author;
@@ -770,7 +770,7 @@ impl FolioApp {
                 self.focus_editor()
             }
             BlockFlagAction::HoverDeck(hovered) => {
-                self.margin_comment_hover = hovered;
+                self.hover.margin_comment = hovered;
                 Task::none()
             }
         }
@@ -868,7 +868,7 @@ impl FolioApp {
             (
                 None,
                 default_flags,
-                self.author_profile.default_comment_author(),
+                self.settings.author.default_comment_author(),
                 text_editor::Content::new(),
             )
         };
@@ -936,7 +936,7 @@ impl FolioApp {
             self.overlay.close_comment_editor();
             return self.focus_editor();
         }
-        let default_author = self.author_profile.default_comment_author();
+        let default_author = self.settings.author.default_comment_author();
         if let Some(ed) = self.overlay.as_comment_editor_mut() {
             match ed.editing_idx {
                 Some(e) if e == cidx => {
@@ -1035,7 +1035,7 @@ impl FolioApp {
         if anchors.is_empty() {
             return space::horizontal().width(0).height(0).into();
         }
-        let p = self.theme.palette();
+        let p = self.settings.theme.palette();
         let mut stack = iced::widget::Stack::new();
         let mut next_min_y = 8.0_f32;
 
@@ -1052,7 +1052,7 @@ impl FolioApp {
                 continue;
             }
             let hovered_this = hovered_block_idx == Some(anchor.block_idx)
-                || self.margin_comment_hover == Some((pane_id, anchor.block_idx));
+                || self.hover.margin_comment == Some((pane_id, anchor.block_idx));
 
             let placement = compute_margin_comment_placement(
                 anchor.margin_right_x,
@@ -1121,7 +1121,7 @@ impl FolioApp {
         anchor_xy: (f32, f32),
         vp_size: Size,
     ) -> Element<'a, Message> {
-        let p = self.theme.palette();
+        let p = self.settings.theme.palette();
         let (vp_w, vp_h) = (vp_size.width, vp_size.height);
         let badge = (!chain_entries.is_empty()).then(|| {
             if chain_entries.len() == 1 {

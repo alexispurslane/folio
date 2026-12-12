@@ -184,7 +184,7 @@ impl FolioApp {
         &'a self,
         ed: &'a CitationEditorState,
     ) -> Element<'a, Message> {
-        let p = self.theme.palette();
+        let p = self.settings.theme.palette();
         let enrich_label = if ed.enriching {
             "Fetching DOI / URL…"
         } else {
@@ -237,7 +237,7 @@ impl FolioApp {
         &'a self,
         ed: &'a CitationEditorState,
     ) -> Element<'a, Message> {
-        let p = self.theme.palette();
+        let p = self.settings.theme.palette();
         let kinds = CitationKind::all();
 
         let title_field = kit::labeled_field(
@@ -382,8 +382,8 @@ impl FolioApp {
         cit: &'a VisibleCitationRect,
         card_w: f32,
     ) -> Element<'a, Message> {
-        let p = self.theme.palette();
-        let snap = self.search_index.load();
+        let p = self.settings.theme.palette();
+        let snap = self.citations_ui.search_index.load();
         let cite_out = self.services.citation_cache.doc_output(doc_id.0);
 
         let mut card_col = column![].spacing(8);
@@ -478,7 +478,7 @@ impl FolioApp {
     where
         F: Fn(BlockType) -> Message + Copy + 'a,
     {
-        let p = self.theme.palette();
+        let p = self.settings.theme.palette();
         let search = kit::text_field(
             spec.placeholder,
             spec.query,
@@ -508,7 +508,7 @@ impl FolioApp {
             let ranked = rank_block_types(
                 spec.candidates,
                 spec.query,
-                &self.block_type_usage,
+                &self.settings.block_type_usage,
                 self.palette_now_secs(),
             );
             content = push_ranked_block_rows(content, &ranked, spec.selected, spec.on_pick, p);
@@ -520,7 +520,7 @@ impl FolioApp {
         &'a self,
         picker: &'a InsertPickerState,
     ) -> Element<'a, Message> {
-        let p = self.theme.palette();
+        let p = self.settings.theme.palette();
         let pane_id = picker.pane_id;
         let after_block = picker.after_block;
         let candidates = self.insertable_block_types_for_pane(pane_id);
@@ -581,7 +581,7 @@ impl FolioApp {
         menu: &'a BlockMenuState,
         summary: BlockMenuViewSummary,
     ) -> Element<'a, Message> {
-        let p = self.theme.palette();
+        let p = self.settings.theme.palette();
         let BlockMenuViewSummary {
             selected_count,
             uniform_type,
@@ -719,7 +719,7 @@ impl FolioApp {
         sub_kind: BlockFlagKind,
         summary: BlockMenuViewSummary,
     ) -> Element<'a, Message> {
-        let p = self.theme.palette();
+        let p = self.settings.theme.palette();
         let pane_id = menu.pane_id;
         let block_idx = menu.block_idx;
         let (flag, toggle_id, note_id, note_count, row_offset_y) = match sub_kind {
@@ -816,7 +816,7 @@ impl FolioApp {
         &'a self,
         cm: &'a ContextMenuState,
     ) -> Element<'a, Message> {
-        let p = self.theme.palette();
+        let p = self.settings.theme.palette();
         let menu_item = |label: &'static str, shortcut: &'static str, msg: Option<Message>| {
             kit::menu_action_row(
                 kit::MenuActionRowSpec {
@@ -832,7 +832,7 @@ impl FolioApp {
             )
         };
 
-        let is_emacs = self.keymap_mode == KeymapMode::Emacs;
+        let is_emacs = self.settings.keymap_mode == KeymapMode::Emacs;
         let mut items = column![].spacing(2);
 
         if let Some(ref target) = cm.link_target {
@@ -954,7 +954,7 @@ impl FolioApp {
         &'a self,
         ac: &'a AutocompleteState,
     ) -> Element<'a, Message> {
-        let p = self.theme.palette();
+        let p = self.settings.theme.palette();
         let query_preview = truncate(&ac.trigger.query, 34);
 
         let mut list = column![
@@ -1047,7 +1047,7 @@ impl FolioApp {
         selected: bool,
         spec: AutocompleteRowSpec<'a>,
     ) -> Element<'a, Message> {
-        let p = self.theme.palette();
+        let p = self.settings.theme.palette();
         let mut item_col = column![
             text(truncate(spec.title, 48))
                 .size(12.5)
@@ -1095,7 +1095,7 @@ impl FolioApp {
         &'a self,
         picker: &'a KillRingPickerState,
     ) -> Element<'a, Message> {
-        let p = self.theme.palette();
+        let p = self.settings.theme.palette();
         let matches = self
             .workspace
             .active_tab_of(picker.pane_id)

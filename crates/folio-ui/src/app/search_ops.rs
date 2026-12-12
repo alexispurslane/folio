@@ -205,8 +205,8 @@ impl FolioApp {
             self.services.search_worker.cancel_replace_all();
             self.search.replace_all_in_flight = None;
         }
-        self.chrome.outline_open = true;
-        self.chrome.left_drawer_tab = LeftDrawer::Search;
+        self.settings.panels.outline_open = true;
+        self.settings.left_drawer_tab = LeftDrawer::Search;
         let focus_task = self.focus_chrome_input("search-query-input");
         self.persist_settings();
         self.recompute_active_search();
@@ -353,9 +353,9 @@ impl FolioApp {
         }
 
         self.sync_search_highlights();
-        if self.chrome.outline_open
+        if self.settings.panels.outline_open
             && matches!(
-                self.chrome.left_drawer_tab,
+                self.settings.left_drawer_tab,
                 LeftDrawer::Search | LeftDrawer::Outline
             )
         {
@@ -480,8 +480,8 @@ impl FolioApp {
             if self.search.query.is_empty() {
                 return self.open_search_panel(false);
             }
-            self.chrome.outline_open = true;
-            self.chrome.left_drawer_tab = LeftDrawer::Search;
+            self.settings.panels.outline_open = true;
+            self.settings.left_drawer_tab = LeftDrawer::Search;
             self.persist_settings();
             self.recompute_active_search();
         }
@@ -782,7 +782,7 @@ impl FolioApp {
         }
         self.clamp_tab_models_for_doc(doc_id, total_blocks);
         self.workspace.update_doc_meta(doc_id, None, true);
-        if self.chrome.outline_open {
+        if self.settings.panels.outline_open {
             self.refresh_active_outline();
         }
         self.status_toast = toast;

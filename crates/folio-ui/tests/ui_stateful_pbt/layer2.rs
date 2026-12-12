@@ -709,18 +709,18 @@ fn run_settings_control_interaction(
                         app,
                         "settings-theme",
                         "Paper Light",
-                        app.theme == PaperTheme::PaperLight,
+                        app.settings.theme == PaperTheme::PaperLight,
                     );
-                    assert_eq!(app.theme, PaperTheme::PaperLight);
+                    assert_eq!(app.settings.theme, PaperTheme::PaperLight);
                 }
                 1 => {
                     select_dropdown_option_through_view(
                         app,
                         "settings-theme",
                         "Dark Ink",
-                        app.theme == PaperTheme::DarkInk,
+                        app.settings.theme == PaperTheme::DarkInk,
                     );
-                    assert_eq!(app.theme, PaperTheme::DarkInk);
+                    assert_eq!(app.settings.theme, PaperTheme::DarkInk);
                 }
                 2 => {
                     select_dropdown_option_through_view(
@@ -762,27 +762,27 @@ fn run_settings_control_interaction(
                         app,
                         "settings-keymap",
                         "Emacs",
-                        app.keymap_mode == KeymapMode::Emacs,
+                        app.settings.keymap_mode == KeymapMode::Emacs,
                     );
-                    assert_eq!(app.keymap_mode, KeymapMode::Emacs);
+                    assert_eq!(app.settings.keymap_mode, KeymapMode::Emacs);
                 }
                 1 => {
                     select_dropdown_option_through_view(
                         app,
                         "settings-keymap",
                         "Hybrid CUA",
-                        app.keymap_mode == KeymapMode::Cua,
+                        app.settings.keymap_mode == KeymapMode::Cua,
                     );
-                    assert_eq!(app.keymap_mode, KeymapMode::Cua);
+                    assert_eq!(app.settings.keymap_mode, KeymapMode::Cua);
                 }
                 2 => {
                     click_text_through_view(app, "Typewriter scroll (keep active line centered)")
                         .unwrap();
-                    assert_eq!(app.typewriter_scroll, !before.typewriter_scroll);
+                    assert_eq!(app.settings.typewriter_scroll, !before.typewriter_scroll);
                 }
                 _ => {
                     click_id_through_view(app, "settings-show-status-bar").unwrap();
-                    assert_eq!(app.show_status_bar, !before.show_status_bar);
+                    assert_eq!(app.settings.show_status_bar, !before.show_status_bar);
                 }
             }
         }
@@ -1112,7 +1112,7 @@ fn run_command_palette_interaction(
     focus_source: PaletteFocusSource,
 ) {
     dismiss_overlays_via_ui(app);
-    let hotkey = palette_hotkey_press(app.keymap_mode, false);
+    let hotkey = palette_hotkey_press(app.settings.keymap_mode, false);
     match focus_source {
         PaletteFocusSource::DocumentEditor => {
             send_key_through_view(app, hotkey);
@@ -1161,7 +1161,7 @@ fn run_command_palette_interaction(
     send_key_after_focusing_widget(
         app,
         "command-palette-input",
-        palette_hotkey_press(app.keymap_mode, true),
+        palette_hotkey_press(app.settings.keymap_mode, true),
     );
     assert!(
         app.is_command_palette_open(),
@@ -1199,7 +1199,7 @@ fn run_command_palette_interaction(
             send_key_after_focusing_widget(
                 app,
                 "command-palette-input",
-                palette_hotkey_press(app.keymap_mode, false),
+                palette_hotkey_press(app.settings.keymap_mode, false),
             );
         }
     }

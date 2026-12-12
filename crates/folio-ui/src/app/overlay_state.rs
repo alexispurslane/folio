@@ -483,9 +483,7 @@ impl ActiveDrag {
 impl FolioApp {
     /// Clears transient hover targets across app state and live tab models.
     pub(super) fn clear_hover_targets(&mut self) {
-        self.hovered_citation = None;
-        self.hovered_link = None;
-        self.margin_comment_hover = None;
+        self.hover.clear_transient();
         for tab_arc in self.tab_models.values() {
             if let Ok(mut tab) = tab_arc.lock() {
                 tab.hovered_citation = None;
@@ -499,7 +497,7 @@ impl FolioApp {
     pub(super) fn open_overlay(&mut self, next: ActiveOverlay) {
         self.overlay = next;
         self.drag = ActiveDrag::None;
-        self.hovered_drop = None;
+        self.hover.drop = None;
         self.clear_hover_targets();
     }
 
