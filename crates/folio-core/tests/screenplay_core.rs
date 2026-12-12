@@ -526,7 +526,7 @@ fn smart_enter_transitions_scene_heading_action_transition_and_shot() {
         assert_eq!(tr.block(1).data, BlockData::script(ScriptElementKind::SceneHeading, ""));
         assert_eq!(out.new_cursor, DocPos::new(1, 0));
     }
-    for non_cue in ["Cut to:", "He walks TO:", "   "] {
+    for non_cue in ["He took a shortcut to:", "He walks TO:", "   "] {
         let mut nc = DocumentBuffer::from_blocks(vec![BlockData::script(
             ScriptElementKind::Action,
             non_cue,
@@ -555,6 +555,83 @@ fn smart_enter_transitions_scene_heading_action_transition_and_shot() {
     shot.check_invariants();
     assert_eq!(shot.block(1).data, BlockData::script(ScriptElementKind::Action, ""));
     assert_eq!(out.new_cursor, DocPos::new(1, 0));
+}
+
+#[test]
+fn smart_enter_promotes_case_insensitive_cut_to_transitions_and_rejects_prose() {
+    let positives = [
+        ("cut to:", "CUT TO:"),
+        ("Cut to:", "CUT TO:"),
+        ("smash cut to:", "SMASH CUT TO:"),
+        ("match cut to:", "MATCH CUT TO:"),
+        ("jump cut to:", "JUMP CUT TO:"),
+        ("hard cut to:", "HARD CUT TO:"),
+        ("cut back to:", "CUT BACK TO:"),
+        ("  Match Cut To:  ", "MATCH CUT TO:"),
+        ("DISSOLVE TO:", "DISSOLVE TO:"),
+    ];
+    for (raw, expected_upper) in positives {
+        let mut doc = DocumentBuffer::from_blocks(vec![BlockData::script(
+            ScriptElementKind::Action,
+            raw,
+        )]);
+        let orig_id = doc.block(0).id;
+        let out = doc.smart_enter(DocPos::new(0, raw.len()), None);
+        doc.check_invariants();
+        assert_eq!(doc.block(0).id, orig_id, "BlockId must be preserved for {raw:?}");
+        assert_eq!(
+            doc.block(0).data,
+            BlockData::script(ScriptElementKind::Transition, expected_upper),
+            "expected uppercased Transition for {raw:?}"
+        );
+        assert_eq!(
+            doc.block(1).data,
+            BlockData::script(ScriptElementKind::SceneHeading, ""),
+            "expected SceneHeading below promoted Transition for {raw:?}"
+        );
+        assert_eq!(out.new_cursor, DocPos::new(1, 0));
+
+        // Single undo restores the exact original lowercase Action text and BlockId.
+        let _ = doc.undo();
+        doc.check_invariants();
+        assert_eq!(doc.block_count(), 1);
+        assert_eq!(doc.block(0).id, orig_id);
+        assert_eq!(
+            doc.block(0).data,
+            BlockData::script(ScriptElementKind::Action, raw)
+        );
+    }
+
+    let negatives = [
+        "He took a shortcut to:",
+        "They executed to:",
+        "He cut the wire and walked over to:",
+        "Wait. Cut to:",
+        "Really? Cut to:",
+        "Stop! Cut to:",
+        "She pointed to:",
+        "cutto:",
+        "cutinto:",
+        "He walks TO:",
+    ];
+    for raw in negatives {
+        let mut doc = DocumentBuffer::from_blocks(vec![BlockData::script(
+            ScriptElementKind::Action,
+            raw,
+        )]);
+        let _ = doc.smart_enter(DocPos::new(0, raw.len()), None);
+        doc.check_invariants();
+        assert_eq!(
+            doc.block(0).data.script_kind(),
+            Some(ScriptElementKind::Action),
+            "prose must NOT promote to Transition: {raw:?}"
+        );
+        assert_eq!(
+            doc.block(1).data.script_kind(),
+            Some(ScriptElementKind::Action),
+            "prose must split into Action, not SceneHeading: {raw:?}"
+        );
+    }
 }
 
 #[test]
@@ -626,6 +703,143 @@ fn smart_enter_transitions_character_dialogue_and_parenthetical() {
     );
     assert_eq!(par.block(1).data, BlockData::script(ScriptElementKind::Dialogue, ""));
     assert_eq!(out.new_cursor, DocPos::new(1, 0));
+}
+
+#[test]
+fn smart_enter_inside_dual_dialogue_continues_column_and_double_enter_exits() {
+    let mut doc = DocumentBuffer::from_blocks(vec![
+        BlockData::script(ScriptElementKind::SceneHeading, "INT. BRIDGE - NIGHT"),
+        BlockData::script(ScriptElementKind::Character, "MARA"),
+        BlockData::script(ScriptElementKind::Dialogue, "Hold course."),
+        BlockData::script_dual_character("ELIAS"),
+        BlockData::script(ScriptElementKind::Dialogue, "Turning now."),
+    ]);
+
+    // 1. End of non-empty left Dialogue inserts a fresh Dialogue inside the left column.
+    let left_id = doc.block(2).id;
+    let out_left = doc.smart_enter(DocPos::new(2, "Hold course.".len()), None);
+    doc.check_invariants();
+    assert_eq!(doc.block(2).id, left_id);
+    assert_eq!(
+        doc.block(3).data,
+        BlockData::script(ScriptElementKind::Dialogue, "")
+    );
+    assert_eq!(out_left.new_cursor, DocPos::new(3, 0));
+    assert!(doc.block(4).data.is_dual_character());
+
+    // Tab on the new empty Dialogue cycles to Parenthetical("()") inside the left column.
+    let tab_out = doc
+        .smart_tab(DocPos::new(3, 0))
+        .expect("Tab on empty Dialogue must cycle to Parenthetical");
+    assert_eq!(
+        doc.block(3).data,
+        BlockData::script(ScriptElementKind::Parenthetical, "()")
+    );
+    assert_eq!(tab_out.new_cursor, DocPos::new(3, 1));
+
+    // 2. End of non-empty right Dialogue inserts a fresh Dialogue inside the right column.
+    let right_idx = 5;
+    let out_right = doc.smart_enter(DocPos::new(right_idx, "Turning now.".len()), None);
+    doc.check_invariants();
+    assert_eq!(
+        doc.block(6).data,
+        BlockData::script(ScriptElementKind::Dialogue, "")
+    );
+    assert_eq!(out_right.new_cursor, DocPos::new(6, 0));
+
+    // 3. Second Enter on the trailing empty right Dialogue replaces it in place with Action.
+    let exit_id = doc.block(6).id;
+    let out_exit = doc.smart_enter(DocPos::new(6, 0), None);
+    doc.check_invariants();
+    assert_eq!(doc.block(6).id, exit_id);
+    assert_eq!(
+        doc.block(6).data,
+        BlockData::script(ScriptElementKind::Action, "")
+    );
+    assert_eq!(out_exit.new_cursor, DocPos::new(6, 0));
+
+    // 4. Undo restores the empty Dialogue inside the right turn cleanly.
+    let _ = doc.undo();
+    doc.check_invariants();
+    assert_eq!(doc.block(6).id, exit_id);
+    assert_eq!(
+        doc.block(6).data,
+        BlockData::script(ScriptElementKind::Dialogue, "")
+    );
+
+    // 5. Mid-line cursor inside Dual Dialogue still splits into two Dialogue blocks.
+    let out_mid = doc.smart_enter(DocPos::new(2, 4), None);
+    doc.check_invariants();
+    assert_eq!(
+        doc.block(2).data,
+        BlockData::script(ScriptElementKind::Dialogue, "Hold")
+    );
+    assert_eq!(
+        doc.block(3).data,
+        BlockData::script(ScriptElementKind::Dialogue, " course.")
+    );
+    assert_eq!(out_mid.new_cursor, DocPos::new(3, 0));
+}
+
+#[test]
+fn smart_enter_on_empty_dual_dialogue_preserves_pair_and_never_injects_action_divider() {
+    // A. Left turn with 2 body blocks: Enter on empty second Dialogue removes it and moves to right turn.
+    let mut doc = DocumentBuffer::from_blocks(vec![
+        BlockData::script(ScriptElementKind::Character, "MARA"),
+        BlockData::script(ScriptElementKind::Dialogue, "First line."),
+        BlockData::script(ScriptElementKind::Dialogue, ""),
+        BlockData::script_dual_character("ELIAS"),
+        BlockData::script(ScriptElementKind::Dialogue, "Right line."),
+    ]);
+    let out = doc.smart_enter(DocPos::new(2, 0), None);
+    doc.check_invariants();
+    assert_eq!(doc.block_count(), 4);
+    assert!(doc.block(2).data.is_dual_character());
+    assert_eq!(out.new_cursor, DocPos::new(3, 0));
+    let _ = doc.undo();
+    doc.check_invariants();
+    assert_eq!(doc.block_count(), 5);
+    assert_eq!(
+        doc.block(2).data,
+        BlockData::script(ScriptElementKind::Dialogue, "")
+    );
+
+    // B. Left turn with only 1 body block (empty Dialogue): leave as Dialogue and jump to right turn.
+    let mut single_left = DocumentBuffer::from_blocks(vec![
+        BlockData::script(ScriptElementKind::Character, "MARA"),
+        BlockData::script(ScriptElementKind::Dialogue, ""),
+        BlockData::script_dual_character("ELIAS"),
+        BlockData::script(ScriptElementKind::Dialogue, "Right line."),
+    ]);
+    let left_id = single_left.block(1).id;
+    let out_single = single_left.smart_enter(DocPos::new(1, 0), None);
+    single_left.check_invariants();
+    assert_eq!(single_left.block_count(), 4);
+    assert_eq!(single_left.block(1).id, left_id);
+    assert_eq!(
+        single_left.block(1).data,
+        BlockData::script(ScriptElementKind::Dialogue, "")
+    );
+    assert!(single_left.block(2).data.is_dual_character());
+    assert_eq!(out_single.new_cursor, DocPos::new(3, 0));
+
+    // C. Right turn with an empty Dialogue BEFORE another body block: remove empty Dialogue, no Action divider.
+    let mut mid_right = DocumentBuffer::from_blocks(vec![
+        BlockData::script(ScriptElementKind::Character, "MARA"),
+        BlockData::script(ScriptElementKind::Dialogue, "Left."),
+        BlockData::script_dual_character("ELIAS"),
+        BlockData::script(ScriptElementKind::Dialogue, ""),
+        BlockData::script(ScriptElementKind::Dialogue, "Second right."),
+    ]);
+    let out_mr = mid_right.smart_enter(DocPos::new(3, 0), None);
+    mid_right.check_invariants();
+    assert_eq!(mid_right.block_count(), 4);
+    assert!(mid_right.block(2).data.is_dual_character());
+    assert_eq!(
+        mid_right.block(3).data,
+        BlockData::script(ScriptElementKind::Dialogue, "Second right.")
+    );
+    assert_eq!(out_mr.new_cursor, DocPos::new(3, 0));
 }
 
 #[test]
@@ -1302,6 +1516,136 @@ proptest! {
             prop_assert!(
                 (doc.non_omitted_height_between(probe, range_end) - lin_non_omitted).abs() < 1e-4
             );
+        }
+    }
+
+    #[test]
+    fn proptest_dual_dialogue_enter_preserves_pair_invariants_and_undo(
+        left_lines in prop::collection::vec(prop_oneof![Just(String::new()), "[a-zA-Z ]{1,16}"], 1..4),
+        right_lines in prop::collection::vec(prop_oneof![Just(String::new()), "[a-zA-Z ]{1,16}"], 1..4),
+        steps in prop::collection::vec((0usize..12, 0usize..24, 0u8..5), 1..24),
+    ) {
+        let mut initial = vec![BlockData::script(ScriptElementKind::Character, "MARA")];
+        for l in left_lines {
+            initial.push(BlockData::script(ScriptElementKind::Dialogue, l));
+        }
+        initial.push(BlockData::script_dual_character("ELIAS"));
+        for r in right_lines {
+            initial.push(BlockData::script(ScriptElementKind::Dialogue, r));
+        }
+        let mut doc = DocumentBuffer::from_blocks(initial);
+        doc.check_invariants();
+
+        for (raw_idx, raw_off, op) in steps {
+            if op == 3 {
+                let _ = doc.undo();
+                doc.check_invariants();
+                continue;
+            }
+            if op == 4 {
+                let _ = doc.redo();
+                doc.check_invariants();
+                continue;
+            }
+            let idx = raw_idx % doc.block_count();
+            let pair_before = doc.dual_dialogue_pair_at(idx);
+            let is_dlg = doc.block(idx).data.script_kind() == Some(ScriptElementKind::Dialogue);
+            let len = doc.block_text_len(idx);
+            let off = if raw_off % 3 == 0 { len } else { raw_off % (len + 1) };
+            let snapshot_before: Vec<(u64, BlockData)> = (0..doc.block_count())
+                .map(|i| (doc.block(i).id, doc.block(i).data.clone()))
+                .collect();
+            let ver_before = doc.version();
+
+            let out = doc.smart_enter(DocPos::new(idx, off), None);
+            doc.check_invariants();
+            prop_assert!(out.new_cursor.block < doc.block_count());
+
+            if let Some(ref pair) = pair_before && is_dlg {
+                // Entering inside left turn must never inject an Action divider between left and right turns.
+                if pair.is_left(idx) {
+                    let right_char = (0..doc.block_count())
+                        .find(|&i| doc.block(i).data.is_dual_character());
+                    prop_assert!(right_char.is_some());
+                    let after_pair = doc.dual_dialogue_pair_at(0);
+                    prop_assert!(
+                        after_pair.is_some(),
+                        "Enter in left Dual Dialogue column must keep the pair intact"
+                    );
+                }
+                // Entering at end of non-empty Dialogue inside either column must append Dialogue, not Action.
+                if len > 0 && off >= len {
+                    prop_assert_eq!(
+                        doc.block(idx + 1).data.script_kind(),
+                        Some(ScriptElementKind::Dialogue)
+                    );
+                }
+            }
+
+            // If the document mutated, one undo must restore exact prior blocks and BlockIds.
+            if doc.version() != ver_before {
+                let _ = doc.undo();
+                doc.check_invariants();
+                let restored: Vec<(u64, BlockData)> = (0..doc.block_count())
+                    .map(|i| (doc.block(i).id, doc.block(i).data.clone()))
+                    .collect();
+                prop_assert_eq!(restored, snapshot_before);
+                let _ = doc.redo();
+                doc.check_invariants();
+            }
+        }
+    }
+
+    #[test]
+    fn proptest_auto_transition_case_insensitive_cut_rules_and_undo(
+        before_words in prop::collection::vec("[a-zA-Z]{2,7}", 0..2),
+        after_words in prop::collection::vec("[a-zA-Z]{2,7}", 0..2),
+        cut_case in prop_oneof![Just("cut"), Just("Cut"), Just("CUT"), Just("cUt")],
+        to_case in prop_oneof![Just("to:"), Just("To:"), Just("TO:"), Just("tO:")],
+        punct in prop_oneof![Just("."), Just("!"), Just("?")],
+        extra_long in prop::collection::vec("[a-z]{2,6}", 4..7),
+        false_word in prop_oneof![Just("shortcut"), Just("executed"), Just("haircut"), Just("acutely")],
+    ) {
+        // 1. Short phrase with whole-word `cut` (<= 4 words before `to:`, no sentence punct) promotes.
+        let mut parts: Vec<String> = before_words;
+        parts.push(cut_case.to_owned());
+        parts.extend(after_words);
+        let phrase = format!("{} {to_case}", parts.join(" "));
+        let mut doc = DocumentBuffer::from_blocks(vec![BlockData::script(
+            ScriptElementKind::Action,
+            phrase.as_str(),
+        )]);
+        let id = doc.block(0).id;
+        let out = doc.smart_enter(DocPos::new(0, phrase.len()), None);
+        doc.check_invariants();
+        prop_assert_eq!(doc.block(0).id, id);
+        prop_assert_eq!(
+            doc.block(0).data.clone(),
+            BlockData::script(ScriptElementKind::Transition, phrase.trim().to_uppercase())
+        );
+        prop_assert_eq!(
+            doc.block(1).data.clone(),
+            BlockData::script(ScriptElementKind::SceneHeading, "")
+        );
+        prop_assert_eq!(out.new_cursor, DocPos::new(1, 0));
+        let _ = doc.undo();
+        doc.check_invariants();
+        prop_assert_eq!(doc.block_count(), 1);
+        prop_assert_eq!(doc.block(0).data.clone(), BlockData::script(ScriptElementKind::Action, phrase.as_str()));
+
+        // 2. False positives (sentence punct, > 4 words, or substring like `shortcut`) stay Action.
+        let with_punct = format!("Wait{punct} {cut_case} {to_case}");
+        let too_long = format!("{} {cut_case} {to_case}", extra_long.join(" "));
+        let substring_only = format!("a {false_word} {to_case}");
+        for bad in [with_punct, too_long, substring_only] {
+            let mut neg = DocumentBuffer::from_blocks(vec![BlockData::script(
+                ScriptElementKind::Action,
+                bad.as_str(),
+            )]);
+            let _ = neg.smart_enter(DocPos::new(0, bad.len()), None);
+            neg.check_invariants();
+            prop_assert_eq!(neg.block(0).data.script_kind(), Some(ScriptElementKind::Action));
+            prop_assert_eq!(neg.block(1).data.script_kind(), Some(ScriptElementKind::Action));
         }
     }
 }

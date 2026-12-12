@@ -12,7 +12,15 @@ use std::path::Path;
 
 /// Strips a recognized Folio, Markdown, or screenplay extension from `filename` cleanly.
 pub(super) fn strip_document_extension(filename: &str) -> &str {
-    for suffix in [".folio", ".markdown", ".md", ".fountain", ".fdx"] {
+    for suffix in [
+        ".folio",
+        ".markdown",
+        ".md",
+        ".fountain",
+        ".fadein",
+        ".osf",
+        ".fdx",
+    ] {
         if filename.len() > suffix.len() {
             let tail_start = filename.len() - suffix.len();
             if filename.is_char_boundary(tail_start)

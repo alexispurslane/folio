@@ -1,11 +1,15 @@
 //! Tier 1 (unit) + Level 2 (proptest round-trip and fuzz) tests for stateless
 //! `.fountain` and Final Draft `.fdx` screenplay interchange.
 
+use flate2::write::DeflateEncoder;
+use flate2::{Compression, Crc};
 use folio_core::{
     AnnotatedBlock, BlockComment, BlockData, BlockFlags, DocumentBuffer, DocumentMetadata,
-    ScriptElementKind, export_fdx, export_fountain, import_fdx, import_fountain,
+    ScriptElementKind, export_fdx, export_fountain, import_fadein, import_fdx, import_fountain,
+    import_osf_xml,
 };
 use proptest::prelude::*;
+use std::io::Write as _;
 
 const SAMPLE_FOUNTAIN: &str = "\
 Title: THE LAST SIGNAL
@@ -837,5 +841,412 @@ proptest! {
         if let Ok(fdx_doc) = import_fdx(&input) {
             fdx_doc.check_invariants();
         }
+        if let Ok(osf_doc) = import_osf_xml(&input) {
+            osf_doc.check_invariants();
+        }
     }
+
+    #[test]
+    fn proptest_fadein_never_panics_on_arbitrary_bytes(bytes in prop::collection::vec(any::<u8>(), 0..512)) {
+        if let Ok(doc) = import_fadein(&bytes) {
+            doc.check_invariants();
+        }
+    }
+
+    #[test]
+    fn proptest_fadein_store_and_deflate_decode_structured_osf_identically(
+        scene in arb_clean_sentence(),
+        action in arb_clean_sentence(),
+        char1 in arb_clean_word(),
+        line1 in arb_clean_sentence(),
+        char2 in arb_clean_word(),
+        line2 in arb_clean_sentence(),
+        note in arb_clean_sentence(),
+        use_deflate in any::<bool>(),
+    ) {
+        let xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+             <document type=\"Open Screenplay Format document\" version=\"30\">\
+             <titlepage>\
+               <para><style basestylename=\"Title\"/><text>{scene}</text></para>\
+               <para><style basestylename=\"Author\"/><text>{char1}</text></para>\
+             </titlepage>\
+             <paragraphs>\
+               <para><style basestylename=\"Scene Heading\"/><text>INT. {scene} - DAY</text></para>\
+               <para><style basestylename=\"Action\"/><text>{action}</text><note>{note}</note></para>\
+               <para><style basestylename=\"Character\" dual=\"1\"/><text>{char1}</text></para>\
+               <para><style basestylename=\"Dialogue\" dual=\"1\"/><text>{line1}</text></para>\
+               <para><style basestylename=\"Character\" dual=\"2\"/><text>{char2}</text></para>\
+               <para><style basestylename=\"Dialogue\" dual=\"2\"/><text>{line2}</text></para>\
+             </paragraphs>\
+             </document>"
+        );
+        let zip_bytes = build_test_zip(
+            &[("document.xml", xml.as_bytes())],
+            if use_deflate { 8 } else { 0 },
+            false,
+        );
+        let from_zip = import_fadein(&zip_bytes).expect("valid .fadein zip must decode");
+        let from_xml = import_osf_xml(&xml).expect("valid OSF xml must decode");
+        from_zip.check_invariants();
+        from_xml.check_invariants();
+        prop_assert_eq!(from_zip.block_count(), from_xml.block_count());
+        for i in 0..from_xml.block_count() {
+            prop_assert_eq!(&from_zip.block(i).data, &from_xml.block(i).data);
+            prop_assert_eq!(from_zip.block_annotations_at(i), from_xml.block_annotations_at(i));
+        }
+        prop_assert!(from_zip.block(5).data.is_dual_character());
+        prop_assert!(!from_zip.block(3).data.is_dual_character());
+    }
+}
+
+fn build_test_zip(entries: &[(&str, &[u8])], method: u16, use_data_descriptor: bool) -> Vec<u8> {
+    struct EntryMeta<'a> {
+        name: &'a [u8],
+        crc: u32,
+        comp_size: u32,
+        uncomp_size: u32,
+        local_offset: u32,
+    }
+    let mut out = Vec::new();
+    let mut metas = Vec::with_capacity(entries.len());
+    let flags: u16 = if use_data_descriptor { 0x0808 } else { 0x0800 };
+
+    for &(name_str, plain) in entries {
+        let name = name_str.as_bytes();
+        let mut crc_hasher = Crc::new();
+        crc_hasher.update(plain);
+        let crc = crc_hasher.sum();
+
+        let payload = if method == 8 {
+            let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(plain).expect("deflate write");
+            enc.finish().expect("deflate finish")
+        } else {
+            plain.to_vec()
+        };
+
+        let local_offset = out.len() as u32;
+        let comp_size = payload.len() as u32;
+        let uncomp_size = plain.len() as u32;
+
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&flags.to_le_bytes());
+        out.extend_from_slice(&method.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0x5421u16.to_le_bytes());
+        if use_data_descriptor {
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+        } else {
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&comp_size.to_le_bytes());
+            out.extend_from_slice(&uncomp_size.to_le_bytes());
+        }
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name);
+        out.extend_from_slice(&payload);
+        if use_data_descriptor {
+            out.extend_from_slice(&0x0807_4b50u32.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&comp_size.to_le_bytes());
+            out.extend_from_slice(&uncomp_size.to_le_bytes());
+        }
+
+        metas.push(EntryMeta {
+            name,
+            crc,
+            comp_size,
+            uncomp_size,
+            local_offset,
+        });
+    }
+
+    let cd_offset = out.len() as u32;
+    for meta in &metas {
+        out.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&flags.to_le_bytes());
+        out.extend_from_slice(&method.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0x5421u16.to_le_bytes());
+        out.extend_from_slice(&meta.crc.to_le_bytes());
+        out.extend_from_slice(&meta.comp_size.to_le_bytes());
+        out.extend_from_slice(&meta.uncomp_size.to_le_bytes());
+        out.extend_from_slice(&(meta.name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&meta.local_offset.to_le_bytes());
+        out.extend_from_slice(meta.name);
+    }
+
+    let cd_size = (out.len() as u32) - cd_offset;
+    let count = metas.len() as u16;
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+const SAMPLE_OSF_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<document type="Open Screenplay Format document" version="30">
+  <titlepage>
+    <para><style basestylename="Title"/><text>THE GLASS HARBOR</text></para>
+    <para><style basestylename="Credit"/><text>Written by</text></para>
+    <para><style basestylename="Author"/><text>Jade Mercer</text></para>
+    <para><style basestylename="Draft date"/><text>2026-12-12</text></para>
+    <para><style basestylename="Contact"/><text>jade@example.com</text></para>
+    <para><style basestylename="Notes"/><text>Festival draft</text></para>
+  </titlepage>
+  <paragraphs>
+    <para>
+      <style basestylename="Scene Heading"/>
+      <text>INT. HARBOR TOWER - NIGHT</text>
+      <synopsis>Mara tracks the freighter through fog.</synopsis>
+    </para>
+    <para>
+      <style basestylename="Action"/>
+      <text>Rain beats the </text>
+      <text style="b">iron</text>
+      <text> railing. A </text>
+      <text style="i">distant</text>
+      <text> horn </text>
+      <text style="u">echoes</text>
+      <text> with </text>
+      <text style="bi">sharp</text>
+      <text>, </text>
+      <text style="bu">clear</text>
+      <text>, </text>
+      <text style="iu">cold</text>
+      <text>, and </text>
+      <text style="biu">urgent</text>
+      <text> force.</text>
+      <note author="Jade">Tighten the pacing.</note>
+    </para>
+    <para>
+      <style basestylename="Character" dual="1"/>
+      <text>MARA</text>
+    </para>
+    <para>
+      <style basestylename="Parenthetical" dual="1"/>
+      <text>(whispering)</text>
+    </para>
+    <para>
+      <style basestylename="Dialogue" dual="1"/>
+      <text>Cut the floodlights.</text>
+    </para>
+    <para>
+      <style basestylename="Character" dual="2"/>
+      <text>ELIAS</text>
+    </para>
+    <para>
+      <style basestylename="Dialogue" dual="2"/>
+      <text>Already killed them.</text>
+    </para>
+    <para>
+      <style basestylename="Shot"/>
+      <text>CLOSE ON THE RADAR</text>
+    </para>
+    <para>
+      <style basestylename="Transition"/>
+      <text>SMASH CUT TO:</text>
+    </para>
+    <para>
+      <style basestylename="Action" omit="1"/>
+      <text>An omitted beat.</text>
+    </para>
+    <para>
+      <style basestylename="General"/>
+      <text>Plain prose note.</text>
+    </para>
+  </paragraphs>
+</document>
+"#;
+
+#[test]
+fn osf_xml_imports_titlepage_elements_and_inline_styles() {
+    let doc = import_osf_xml(SAMPLE_OSF_XML).expect("OSF XML must parse cleanly");
+    doc.check_invariants();
+
+    assert_eq!(doc.metadata_block_index(), Some(0));
+    let meta = doc.document_metadata().expect("metadata block at index 0");
+    assert_eq!(meta.title, "THE GLASS HARBOR");
+    assert_eq!(meta.credit, "Written by");
+    assert_eq!(meta.author, "Jade Mercer");
+    assert_eq!(meta.date, "2026-12-12");
+    assert_eq!(meta.contact, "jade@example.com");
+    assert_eq!(meta.abstract_text, "Festival draft");
+
+    assert_eq!(
+        doc.block(1).data,
+        BlockData::script(ScriptElementKind::SceneHeading, "INT. HARBOR TOWER - NIGHT")
+    );
+    assert_eq!(
+        doc.block(2).data,
+        BlockData::script(
+            ScriptElementKind::Action,
+            "Rain beats the **iron** railing. A *distant* horn <u>echoes</u> with ***sharp***, <u>**clear**</u>, <u>*cold*</u>, and <u>***urgent***</u> force."
+        )
+    );
+    assert_eq!(
+        doc.block(8).data,
+        BlockData::script(ScriptElementKind::Shot, "CLOSE ON THE RADAR")
+    );
+    assert_eq!(
+        doc.block(9).data,
+        BlockData::script(ScriptElementKind::Transition, "SMASH CUT TO:")
+    );
+    assert_eq!(doc.block(11).data, BlockData::text("Plain prose note."));
+}
+
+#[test]
+fn osf_xml_imports_dual_dialogue_omitted_and_annotations() {
+    let doc = import_osf_xml(SAMPLE_OSF_XML).expect("OSF XML must parse cleanly");
+    doc.check_invariants();
+
+    let scene_ann = doc.block_annotations_at(1);
+    assert!(scene_ann.flags().contains(BlockFlags::SYNOPSIS));
+    assert_eq!(
+        scene_ann.comments()[0].text.to_string(),
+        "Mara tracks the freighter through fog."
+    );
+
+    let action_ann = doc.block_annotations_at(2);
+    assert!(action_ann.flags().contains(BlockFlags::CRITIQUE));
+    assert_eq!(action_ann.comments()[0].author.as_deref(), Some("Jade"));
+    assert_eq!(action_ann.comments()[0].text.to_string(), "Tighten the pacing.");
+
+    assert_eq!(
+        doc.block(3).data,
+        BlockData::script(ScriptElementKind::Character, "MARA")
+    );
+    assert!(!doc.block(3).data.is_dual_character());
+    assert_eq!(
+        doc.block(4).data,
+        BlockData::script(ScriptElementKind::Parenthetical, "(whispering)")
+    );
+    assert_eq!(
+        doc.block(5).data,
+        BlockData::script(ScriptElementKind::Dialogue, "Cut the floodlights.")
+    );
+    assert_eq!(
+        doc.block(6).data,
+        BlockData::script_dual_character("ELIAS")
+    );
+    assert_eq!(
+        doc.block(7).data,
+        BlockData::script(ScriptElementKind::Dialogue, "Already killed them.")
+    );
+    assert_eq!(
+        doc.block(10).data,
+        BlockData::script(ScriptElementKind::Action, "An omitted beat.")
+    );
+    assert!(doc.block_flags_at(10).contains(BlockFlags::OMITTED));
+}
+
+#[test]
+fn osf_xml_supports_direct_para_attributes_single_dual_marker_and_long_style_names() {
+    let xml = r#"<document>
+      <paragraphs>
+        <para basestylename="Character"><text>ALICE</text></para>
+        <para basestylename="Dialogue"><text style="bold">Hello</text> <text style="italic">world</text></para>
+        <para basestylename="Character" dual="true"><text>BOB</text></para>
+        <para basestylename="Dialogue"><text style="underline">Hey</text></para>
+        <para basestylename="Action" omit="true"><text>Cut line</text></para>
+      </paragraphs>
+    </document>"#;
+    let doc = import_osf_xml(xml).expect("OSF XML with para attributes must parse");
+    doc.check_invariants();
+    assert_eq!(doc.metadata_block_index(), None);
+    assert!(!doc.block(0).data.is_dual_character());
+    assert_eq!(
+        doc.block(1).data,
+        BlockData::script(ScriptElementKind::Dialogue, "**Hello** *world*")
+    );
+    assert!(doc.block(2).data.is_dual_character());
+    assert_eq!(
+        doc.block(3).data,
+        BlockData::script(ScriptElementKind::Dialogue, "<u>Hey</u>")
+    );
+    assert!(doc.block_flags_at(4).contains(BlockFlags::OMITTED));
+}
+
+#[test]
+fn fadein_zip_imports_store_deflate_and_data_descriptor_archives() {
+    for (method, dd) in [(0u16, false), (8u16, false), (8u16, true)] {
+        let zip_bytes = build_test_zip(
+            &[
+                ("styles.xml", b"<styles/>"),
+                ("document.xml", SAMPLE_OSF_XML.as_bytes()),
+            ],
+            method,
+            dd,
+        );
+        let doc = import_fadein(&zip_bytes)
+            .unwrap_or_else(|e| panic!("method={method} dd={dd} failed: {e}"));
+        doc.check_invariants();
+        assert_eq!(
+            doc.document_metadata().map(|m| m.title.as_str()),
+            Some("THE GLASS HARBOR")
+        );
+        assert!(doc.block(6).data.is_dual_character());
+    }
+}
+
+#[test]
+fn fadein_rejects_corrupt_zip_missing_document_xml_malformed_xml_and_zip_bombs() {
+    assert!(import_fadein(b"").is_err());
+    assert!(import_fadein(b"not a zip file at all").is_err());
+
+    let no_doc = build_test_zip(&[("other.xml", b"<document><paragraphs/></document>")], 8, false);
+    let err_missing = import_fadein(&no_doc).expect_err("missing document.xml must error");
+    assert!(err_missing.to_lowercase().contains("document.xml"));
+
+    let bad_xml_zip = build_test_zip(&[("document.xml", b"<document><unclosed")], 8, false);
+    assert!(import_fadein(&bad_xml_zip).is_err());
+
+    let wrong_root = build_test_zip(&[("document.xml", b"<FinalDraft/>")], 8, false);
+    assert!(import_fadein(&wrong_root).is_err());
+
+    // Corrupt CRC-32 inside valid zip must fail cleanly.
+    let mut bad_crc = build_test_zip(&[("document.xml", SAMPLE_OSF_XML.as_bytes())], 0, false);
+    let last_byte = bad_crc.len() - 1;
+    // Flip a byte inside the stored payload (after local header 30 + 12 = 42).
+    bad_crc[44] ^= 0xFF;
+    assert_ne!(last_byte, 44);
+    assert!(import_fadein(&bad_crc).is_err());
+
+    // Zip bomb: highly compressible 65 MiB zero payload that deflates to ~65 KiB.
+    let bomb_plain = vec![b' '; 65 * 1024 * 1024];
+    let mut bomb_zip = build_test_zip(&[("document.xml", &bomb_plain)], 8, false);
+    let bomb_err = import_fadein(&bomb_zip).expect_err("65 MiB zip bomb must be rejected");
+    assert!(
+        bomb_err.to_lowercase().contains("limit") || bomb_err.to_lowercase().contains("size"),
+        "expected size limit error, got: {bomb_err}"
+    );
+
+    // Forged-header zip bomb: overwrite declared uncompressed size in central directory to 64 bytes
+    // while keeping the 65 MiB deflate stream intact -> streaming cap must still reject cleanly.
+    let cd_pos = bomb_zip
+        .windows(4)
+        .position(|w| w == 0x0201_4b50u32.to_le_bytes())
+        .expect("central directory header");
+    bomb_zip[cd_pos + 24..cd_pos + 28].copy_from_slice(&64u32.to_le_bytes());
+    let forged_err = import_fadein(&bomb_zip).expect_err("forged-header zip bomb must be rejected");
+    assert!(
+        forged_err.to_lowercase().contains("limit") || forged_err.to_lowercase().contains("size"),
+        "expected streaming size limit error, got: {forged_err}"
+    );
 }

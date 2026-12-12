@@ -2,7 +2,9 @@
 
 use super::citations_ops::StoreWriteOp;
 use super::doc_export::strip_document_extension;
-use super::widgets::load_document_from_text_checked;
+use super::widgets::{
+    imported_screenplay_title, is_imported_screenplay_path, load_document_from_bytes_checked,
+};
 use super::{
     ActiveOverlay, CachedImage, ExportFormat, FolioApp, KillRingPickerState, LeftDrawer, Message,
     OpenDocument, RightDrawer,
@@ -35,10 +37,19 @@ pub(super) fn pick_open_document_path() -> Option<PathBuf> {
     rfd::FileDialog::new()
         .add_filter(
             "Folio, Markdown & Scripts",
-            &["folio", "md", "markdown", "txt", "fountain", "fdx"],
+            &[
+                "folio", "md", "markdown", "txt", "fountain", "fadein", "osf", "fdx",
+            ],
         )
         .add_filter("Fountain Screenplay", &["fountain"])
+        .add_filter("Fade In Screenplay", &["fadein", "osf"])
         .add_filter("Final Draft", &["fdx"])
+        .pick_file()
+}
+
+pub(super) fn pick_import_script_path(label: &str, extensions: &[&str]) -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .add_filter(label, extensions)
         .pick_file()
 }
 
@@ -632,36 +643,42 @@ impl FolioApp {
     }
 
     pub(super) fn open_path_in_pane(&mut self, pane_id: PaneId, path: PathBuf) -> Task<Message> {
-        let Ok(contents) = fs::read_to_string(&path) else {
+        let Ok(bytes) = fs::read(&path) else {
             self.status_toast = format!("Could not read {}", path.display());
             return Task::none();
         };
-        let title = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("Document.folio")
-            .to_owned();
-        let buf = match load_document_from_text_checked(Some(&path), &contents) {
+        let buf = match load_document_from_bytes_checked(Some(&path), &bytes) {
             Ok(buf) => buf,
             Err(err) => {
                 self.status_toast = format!("Could not import {}: {err}", path.display());
                 return Task::none();
             }
         };
+        let imported = is_imported_screenplay_path(&path);
+        let title = if imported {
+            imported_screenplay_title(&path, &buf)
+        } else {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("Document.folio")
+                .to_owned()
+        };
+        let open_path = (!imported).then(|| path.clone());
         let id = DocId(self.next_doc_id);
         self.next_doc_id += 1;
-        let has_custom_citation_settings = self.settings.document_citations.contains_key(&path);
-        let cite_cfg =
-            self.settings.document_citations
-                .get(&path)
-                .copied()
-                .unwrap_or(DocumentCitationSettings {
-                    citation_style: self.settings.citation_style,
-                    placement: self.settings.placement,
-                });
+        let has_custom_citation_settings = open_path
+            .as_ref()
+            .is_some_and(|p| self.settings.document_citations.contains_key(p));
+        let cite_cfg = open_path
+            .as_ref()
+            .and_then(|p| self.settings.document_citations.get(p).copied())
+            .unwrap_or(DocumentCitationSettings {
+                citation_style: self.settings.citation_style,
+                placement: self.settings.placement,
+            });
         let shared_doc = self.insert_open_document(OpenDocumentSpec {
             id,
-            path: Some(path.clone()),
+            path: open_path,
             title: title.clone(),
             buf,
             cite_cfg,
@@ -679,7 +696,8 @@ impl FolioApp {
         self.on_active_document_changed();
         self.record_recent_file(path.clone());
         let words = self.documents.get(&id).map_or(0, |d| d.word_count);
-        self.status_toast = format!("Opened {} ({words} words)", path.display());
+        let verb = if imported { "Imported" } else { "Opened" };
+        self.status_toast = format!("{verb} {} ({words} words)", path.display());
         Task::none()
     }
 

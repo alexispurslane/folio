@@ -509,12 +509,13 @@ impl ModelDoc {
                 self.split_script_block((block_idx, off), cur, BlockType::SceneHeading, before)
             }
             BlockType::Action => {
-                if naive_is_uppercase_transition(&cur.text) {
+                if naive_is_auto_transition(&cur.text) {
                     let u2 = self.alloc_uid();
+                    let upper = cur.text.trim().to_uppercase();
                     self.blocks.splice(
                         block_idx..=block_idx,
                         [
-                            ModelBlock::with_uid(cur.uid, BlockType::Transition, cur.text)
+                            ModelBlock::with_uid(cur.uid, BlockType::Transition, upper)
                                 .with_annotations(cur.annotations),
                             ModelBlock::with_uid(u2, BlockType::SceneHeading, ""),
                         ],
@@ -534,6 +535,9 @@ impl ModelDoc {
                 self.split_script_block((block_idx, off), cur, BlockType::Dialogue, before)
             }
             BlockType::Dialogue => {
+                if let Some(pair) = self.dual_dialogue_pair_at(block_idx) {
+                    return self.press_enter_dual_dialogue((block_idx, off), cur, pair, before);
+                }
                 if cur.text.is_empty() || off >= cur.text.len() {
                     let u2 = self.alloc_uid();
                     self.blocks
@@ -552,6 +556,47 @@ impl ModelDoc {
             }
             _ => DocPos::new(block_idx, off),
         }
+    }
+
+    fn press_enter_dual_dialogue(
+        &mut self,
+        (block_idx, off): (usize, usize),
+        cur: ModelBlock,
+        pair: (std::ops::Range<usize>, std::ops::Range<usize>),
+        before: Vec<ModelBlock>,
+    ) -> DocPos {
+        let (left_range, right_range) = pair;
+        if cur.text.is_empty() {
+            if right_range.contains(&block_idx) && block_idx + 1 == right_range.end {
+                self.blocks[block_idx] = ModelBlock::with_uid(cur.uid, BlockType::Action, "")
+                    .with_annotations(cur.annotations);
+                self.record_mutation(before);
+                return DocPos::new(block_idx, 0);
+            }
+            if left_range.contains(&block_idx) {
+                let left_body_count = left_range.len().saturating_sub(1);
+                let right_off = usize::from(right_range.len() >= 2);
+                if left_body_count >= 2 {
+                    self.blocks.remove(block_idx);
+                    self.record_mutation(before);
+                    return DocPos::new((right_range.start - 1) + right_off, 0);
+                }
+                return DocPos::new(right_range.start + right_off, 0);
+            }
+            self.blocks.remove(block_idx);
+            self.record_mutation(before);
+            return DocPos::new(block_idx, 0);
+        }
+        if off >= cur.text.len() {
+            let u2 = self.alloc_uid();
+            self.blocks.insert(
+                block_idx + 1,
+                ModelBlock::with_uid(u2, BlockType::Dialogue, ""),
+            );
+            self.record_mutation(before);
+            return DocPos::new(block_idx + 1, 0);
+        }
+        self.split_script_block((block_idx, off), cur, BlockType::Dialogue, before)
     }
 
     fn split_script_block(
@@ -997,6 +1042,43 @@ impl ModelDoc {
         self.blocks[char_idx].dual = !self.blocks[char_idx].dual;
         self.record_mutation(before);
         Some(char_idx)
+    }
+
+    fn dual_dialogue_pair_at(
+        &self,
+        block_idx: usize,
+    ) -> Option<(std::ops::Range<usize>, std::ops::Range<usize>)> {
+        let turn_start = self.find_owning_character_block(block_idx)?;
+        let is_dual = self.blocks[turn_start].dual;
+        let scan_end = |char_idx: usize| -> usize {
+            let mut end = char_idx + 1;
+            while end < self.blocks.len()
+                && matches!(
+                    self.blocks[end].kind,
+                    BlockType::Parenthetical | BlockType::Dialogue
+                )
+            {
+                end += 1;
+            }
+            end
+        };
+        let turn_end = scan_end(turn_start);
+        if is_dual {
+            let left_start = (turn_start > 0)
+                .then(|| self.find_owning_character_block(turn_start - 1))
+                .flatten()?;
+            if self.blocks[left_start].dual {
+                return None;
+            }
+            Some((left_start..turn_start, turn_start..turn_end))
+        } else {
+            let right = self.blocks.get(turn_end)?;
+            if right.kind != BlockType::Character || !right.dual {
+                return None;
+            }
+            let right_end = scan_end(turn_end);
+            Some((turn_start..turn_end, turn_end..right_end))
+        }
     }
 
     fn find_owning_character_block(&self, block_idx: usize) -> Option<usize> {
@@ -2272,4 +2354,32 @@ fn naive_is_uppercase_transition(line: &str) -> bool {
         && trimmed.ends_with("TO:")
         && trimmed.chars().any(char::is_alphabetic)
         && !trimmed.chars().any(char::is_lowercase)
+}
+
+fn naive_is_auto_transition(line: &str) -> bool {
+    if naive_is_uppercase_transition(line) {
+        return true;
+    }
+    let trimmed = line.trim();
+    if trimmed.len() < 3 {
+        return false;
+    }
+    let tail_start = trimmed.len() - 3;
+    if !trimmed.is_char_boundary(tail_start) || !trimmed[tail_start..].eq_ignore_ascii_case("to:") {
+        return false;
+    }
+    let prefix = &trimmed[..tail_start];
+    if prefix.chars().last().is_none_or(char::is_alphanumeric) {
+        return false;
+    }
+    if prefix.chars().any(|c| matches!(c, '.' | '!' | '?')) {
+        return false;
+    }
+    let word_count = prefix.split_whitespace().count();
+    if word_count == 0 || word_count > 4 {
+        return false;
+    }
+    prefix
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| w.eq_ignore_ascii_case("cut"))
 }

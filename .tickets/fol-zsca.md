@@ -1,6 +1,6 @@
 ---
 id: fol-zsca
-status: open
+status: closed
 deps: []
 links: []
 created: 2026-12-12T16:15:28Z

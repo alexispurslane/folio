@@ -724,6 +724,19 @@ fn run_file_menu_interaction(app: &mut FolioApp, step: usize, test_padding_click
         );
     }
 
+    click_text_through_view(app, "Import").expect("click Import");
+    assert!(app.inspect_ui_state().overlays.file_menu_open);
+    assert_eq!(
+        app.inspect_ui_state().file_menu_sub,
+        FileMenuSubmenu::Import
+    );
+    {
+        let mut sim = build_sim(app);
+        assert!(sim.find("Fountain").is_ok());
+        assert!(sim.find("Fade In").is_ok());
+        assert!(sim.find("Final Draft").is_ok());
+    }
+
     click_text_through_view(app, "Export As").expect("click Export As");
     assert!(app.inspect_ui_state().overlays.file_menu_open);
     assert_eq!(

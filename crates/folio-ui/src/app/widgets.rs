@@ -10,7 +10,7 @@ use iced::advanced::renderer;
 use iced::advanced::widget::{Operation, Tree, Widget, tree};
 use iced::advanced::{Clipboard, Shell};
 use iced::{Element, Event, Length, Rectangle, Size, Vector, keyboard, mouse};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Read-only application context inspected by `GlobalShortcutLayer` before child widgets run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -647,6 +647,69 @@ pub(super) fn open_url_in_browser(url: &str) {
     let _ = std::process::Command::new("xdg-open").arg(url).spawn();
 }
 
+pub(super) fn is_imported_screenplay_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("fountain")
+                || ext.eq_ignore_ascii_case("fadein")
+                || ext.eq_ignore_ascii_case("osf")
+                || ext.eq_ignore_ascii_case("fdx")
+        })
+}
+
+pub(super) fn imported_screenplay_title(path: &Path, buf: &DocumentBuffer) -> String {
+    let meta_title = buf.document_metadata().and_then(|m| {
+        let first_line = m
+            .title
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())?;
+        let cleaned: String = first_line
+            .chars()
+            .map(|ch| {
+                if ch == '/' || ch == '\\' || ch.is_control() {
+                    ' '
+                } else {
+                    ch
+                }
+            })
+            .collect();
+        let trimmed = cleaned.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    });
+    let base = meta_title
+        .or_else(|| {
+            path.file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "Untitled".to_owned());
+    if base.len() > 6 && base[base.len() - 6..].eq_ignore_ascii_case(".folio") {
+        base
+    } else {
+        format!("{base}.folio")
+    }
+}
+
+pub(super) fn load_document_from_bytes_checked(
+    path: Option<&Path>,
+    bytes: &[u8],
+) -> Result<DocumentBuffer, String> {
+    let ext = path
+        .and_then(Path::extension)
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    if matches!(ext.as_deref(), Some("fadein")) {
+        return folio_core::import_fadein(bytes);
+    }
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| "File is not valid UTF-8 text".to_owned())?;
+    load_document_from_text_checked(path, text)
+}
+
 pub(super) fn load_document_from_text_checked(
     path: Option<&Path>,
     contents: &str,
@@ -658,6 +721,7 @@ pub(super) fn load_document_from_text_checked(
     match ext.as_deref() {
         Some("fountain") => return Ok(folio_core::import_fountain(contents)),
         Some("fdx") => return folio_core::import_fdx(contents),
+        Some("osf") => return folio_core::import_osf_xml(contents),
         Some("folio") => {
             if let Ok(doc) = DocumentBuffer::from_folio_json(contents) {
                 return Ok(doc);
@@ -671,11 +735,6 @@ pub(super) fn load_document_from_text_checked(
         return Ok(doc);
     }
     Ok(DocumentBuffer::from_markdown(contents))
-}
-
-pub(super) fn load_document_from_text(path: Option<&PathBuf>, contents: &str) -> DocumentBuffer {
-    load_document_from_text_checked(path.map(PathBuf::as_path), contents)
-        .unwrap_or_else(|_| DocumentBuffer::from_markdown(contents))
 }
 
 pub(super) fn truncate(s: &str, max_chars: usize) -> String {
