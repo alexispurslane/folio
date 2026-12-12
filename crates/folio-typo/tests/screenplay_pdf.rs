@@ -191,6 +191,13 @@ fn extract_positioned_text(stream: &str) -> Vec<(f32, f32, String)> {
     out
 }
 
+fn extract_body_positioned_text(stream: &str) -> Vec<(f32, f32, String)> {
+    extract_positioned_text(stream)
+        .into_iter()
+        .filter(|(_, y, _)| *y <= 730.0)
+        .collect()
+}
+
 fn page_joined_text(stream: &str) -> String {
     extract_positioned_text(stream)
         .into_iter()
@@ -227,7 +234,7 @@ fn pdf_1_4_structure_xref_offsets_and_paper_sizes() {
 }
 
 #[test]
-fn title_page_and_page_numbering_start_at_page_2() {
+fn title_page_has_no_number_and_all_body_pages_render_n_dot() {
     let mut blocks = vec![
         BlockData::document_metadata(DocumentMetadata {
             title: "The Glass Meridian".into(),
@@ -267,39 +274,43 @@ fn title_page_and_page_numbering_start_at_page_2() {
     assert!(tp_text.contains("First Draft"));
     assert!(!tp_text.lines().any(|l| l.trim() == "1." || l.trim() == "2."));
 
-    // Body Page 1 (index 1): never numbered and never leaks DocumentMetadata as Action body text.
-    let body1_items = extract_positioned_text(&parsed.page_streams[1]);
+    // Body Page 1 (index 1) never leaks DocumentMetadata as Action body text.
     let body1_text = page_joined_text(&parsed.page_streams[1]);
     assert!(
         !body1_text.contains("THE GLASS MERIDIAN") && !body1_text.contains("agency@example.com"),
         "DocumentMetadata must never leak into body page 1"
     );
-    assert!(
-        !body1_items
-            .iter()
-            .any(|(_, y, t)| *y > 730.0 && (t.trim() == "1." || t.trim() == "2.")),
-        "body page 1 must not carry a page number"
-    );
 
-    // Body Page 2 (index 2): numbered "2." in top-right header.
-    let body2_items = extract_positioned_text(&parsed.page_streams[2]);
-    assert!(
-        body2_items
+    // Every body page 1..=N renders its top-right "N." header cleanly above body row 0 (y=720).
+    let body_page_count = with_tp.page_count - 1;
+    for body_num in 1..=body_page_count {
+        let items = extract_positioned_text(&parsed.page_streams[body_num]);
+        let expected_label = format!("{body_num}.");
+        let header = items
             .iter()
-            .any(|(x, y, t)| *y > 730.0 && *x > 480.0 && t.trim() == "2."),
-        "body page 2 must display '2.' in top-right"
-    );
+            .find(|(x, y, t)| *y > 730.0 && *x > 480.0 && t.trim() == expected_label);
+        let &(hx, hy, _) = header.unwrap_or_else(|| {
+            panic!("body page {body_num} must display '{expected_label}' in top-right header")
+        });
+        assert!(
+            (hy - 756.0).abs() < 0.2,
+            "US Letter header y={hy}, expected 756.0 (0.5 in from top, 36 pt above row 0)"
+        );
+        let expected_x = 540.0 - (expected_label.len() as f32) * 7.2;
+        assert!(
+            (hx - expected_x).abs() < 0.2,
+            "header x={hx}, expected {expected_x}"
+        );
+        // Header must sit strictly above every body text baseline (no overlap).
+        for (_, by, _) in extract_body_positioned_text(&parsed.page_streams[body_num]) {
+            assert!(
+                hy - by >= 35.0,
+                "header y={hy} overlaps or crowds body baseline y={by}"
+            );
+        }
+    }
 
-    // Body Page 3 (index 3): numbered "3." in top-right header.
-    let body3_items = extract_positioned_text(&parsed.page_streams[3]);
-    assert!(
-        body3_items
-            .iter()
-            .any(|(x, y, t)| *y > 730.0 && *x > 480.0 && t.trim() == "3."),
-        "body page 3 must display '3.' in top-right"
-    );
-
-    // Disabling title page drops exactly 1 page and keeps body numbering identical.
+    // Disabling title page drops exactly 1 page and numbers body page 1 at stream index 0 as "1.".
     let no_tp = export_screenplay_pdf(
         &doc,
         &ScreenplayPdfOptions {
@@ -309,6 +320,35 @@ fn title_page_and_page_numbering_start_at_page_2() {
     );
     assert!(!no_tp.has_title_page);
     assert_eq!(no_tp.page_count, with_tp.page_count - 1);
+    let parsed_no_tp = verify_and_parse_pdf(&no_tp.bytes);
+    let first_body_items = extract_positioned_text(&parsed_no_tp.page_streams[0]);
+    assert!(
+        first_body_items
+            .iter()
+            .any(|(x, y, t)| *y > 730.0 && *x > 480.0 && t.trim() == "1."),
+        "body page 1 without title page must still display '1.' in top-right"
+    );
+
+    // Single-page A4 screenplay renders "1." cleanly at A4 top-right header coordinates.
+    let single_doc = DocumentBuffer::from_blocks(vec![BlockData::script(
+        ScriptElementKind::Action,
+        "A single short scene.",
+    )]);
+    let a4_out = export_screenplay_pdf(
+        &single_doc,
+        &ScreenplayPdfOptions {
+            paper: PaperSize::A4,
+            ..ScreenplayPdfOptions::default()
+        },
+    );
+    let parsed_a4 = verify_and_parse_pdf(&a4_out.bytes);
+    let a4_items = extract_positioned_text(&parsed_a4.page_streams[0]);
+    assert!(
+        a4_items
+            .iter()
+            .any(|(x, y, t)| (*y - (841.89 - 36.0)).abs() < 0.2 && *x > 480.0 && t.trim() == "1."),
+        "single-page A4 screenplay must display '1.' at A4 top-right header"
+    );
 }
 
 #[test]
@@ -705,8 +745,7 @@ fn pdf_pagination_transition_heading_shot_and_prose_visibility_boundaries() {
     let out = export_screenplay_pdf(&doc, &ScreenplayPdfOptions::default());
     assert_eq!(out.page_count, 1);
     let parsed = verify_and_parse_pdf(&out.bytes);
-    let items = extract_positioned_text(&parsed.page_streams[0]);
-    // Row 0: FADE IN: (8 chars -> x = 540.0 - 8*7.2 = 482.4, y = 720.0)
+    let items = extract_body_positioned_text(&parsed.page_streams[0]);
     assert_eq!(items[0].2, "FADE IN:");
     assert!((items[0].0 - (540.0 - 8.0 * 7.2)).abs() < 0.2);
     assert!((items[0].1 - 720.0).abs() < 0.2);
@@ -878,7 +917,7 @@ fn pdf_pagination_action_split_widow_orphan_giant_action_and_dual_alignment() {
         "First line on page.",
     )]);
     let p_single = verify_and_parse_pdf(&export_screenplay_pdf(&single_act, &opts).bytes);
-    let first_item = &extract_positioned_text(&p_single.page_streams[0])[0];
+    let first_item = &extract_body_positioned_text(&p_single.page_streams[0])[0];
     assert!((first_item.1 - 720.0).abs() < 0.2);
 
     // 2. 5-line Action with avail == 4 (row 50 + 1 lead -> avail = 4):
@@ -1014,7 +1053,7 @@ fn pdf_pagination_dialogue_split_exact_boundaries_parenthetical_and_unbreakable_
         BlockData::script(ScriptElementKind::Dialogue, "Top."),
     ]);
     let p_top = verify_and_parse_pdf(&export_screenplay_pdf(&d_top, &opts).bytes);
-    assert!((extract_positioned_text(&p_top.page_streams[0])[0].1 - 720.0).abs() < 0.2);
+    assert!((extract_body_positioned_text(&p_top.page_streams[0])[0].1 - 720.0).abs() < 0.2);
 
     let d_after = DocumentBuffer::from_blocks(vec![
         BlockData::script(ScriptElementKind::Action, "Beat."),
@@ -1022,7 +1061,7 @@ fn pdf_pagination_dialogue_split_exact_boundaries_parenthetical_and_unbreakable_
         BlockData::script(ScriptElementKind::Dialogue, "Second."),
     ]);
     let p_after = verify_and_parse_pdf(&export_screenplay_pdf(&d_after, &opts).bytes);
-    let after_items = extract_positioned_text(&p_after.page_streams[0]);
+    let after_items = extract_body_positioned_text(&p_after.page_streams[0]);
     assert!((after_items[1].1 - 696.0).abs() < 0.2);
 
     // 2. Exact split threshold: 1 char + 6 dialogue lines (= 7 lines) at row 50 (lead 1 -> avail = 4):

@@ -366,16 +366,11 @@ pub(super) fn encode_pdf_1_4(
     if let Some(tp_cmds) = title_page {
         rendered_streams.push(render_page_stream(spec, tp_cmds, None));
     }
-    let mut has_any_header = false;
     for (body_idx, cmds) in body_pages.iter().enumerate() {
-        let header_num = (body_idx >= 1).then_some(body_idx + 1);
-        if header_num.is_some() {
-            has_any_header = true;
-        }
-        rendered_streams.push(render_page_stream(spec, cmds, header_num));
+        rendered_streams.push(render_page_stream(spec, cmds, Some(body_idx + 1)));
     }
 
-    let used_styles = collect_used_styles(title_page, body_pages, has_any_header);
+    let used_styles = collect_used_styles(title_page, body_pages, !body_pages.is_empty());
     let (font_plans, first_page_stream_id) = plan_font_slots(used_styles, fonts);
 
     let total_pages = rendered_streams.len();
