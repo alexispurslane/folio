@@ -2,6 +2,7 @@ use folio_core::{
     CommandEffect, DocPos, DocumentBuffer, EditorSession, Key, KeyOutcome, KeyStroke,
     KeymapDispatcher, KeymapMode, Modifiers, word_range_at,
 };
+use proptest::prelude::*;
 
 fn run_key(
     keymap: &mut KeymapDispatcher,
@@ -341,4 +342,316 @@ fn command_palette_binds_ctrl_shift_p_in_cua_and_alt_x_in_emacs() {
         KeyOutcome::Command(folio_core::EditorCommand::PreviousLine),
         "Ctrl+Shift+P must stay PreviousLine in Emacs mode"
     );
+}
+
+#[test]
+fn ctrl_shift_down_selects_rest_of_block_then_extends_across_subsequent_blocks() {
+    let mut doc = DocumentBuffer::from_markdown(
+        "Alpha beta gamma.\n\nSecond paragraph here.\n\nThird block!",
+    );
+    let mut session = EditorSession::new();
+    let mut km = KeymapDispatcher::new(KeymapMode::Cua);
+    let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
+
+    session.cursor = DocPos::new(0, 6);
+    run_key(
+        &mut km,
+        &mut session,
+        &mut doc,
+        KeyStroke::new(Key::ArrowDown, ctrl_shift),
+    );
+    let sel = session
+        .selection()
+        .expect("Ctrl+Shift+Down selects rest of current block");
+    assert_eq!(sel, DocPos::new(0, 6)..DocPos::new(0, 17));
+    assert_eq!(doc.extract_range_text(sel), "beta gamma.");
+    assert!(session.mark_from_shift);
+
+    // Repeating Ctrl+Shift+Down from end of block 0 extends through all of block 1.
+    run_key(
+        &mut km,
+        &mut session,
+        &mut doc,
+        KeyStroke::new(Key::ArrowDown, ctrl_shift),
+    );
+    let sel2 = session
+        .selection()
+        .expect("second Ctrl+Shift+Down extends through next block");
+    assert_eq!(sel2, DocPos::new(0, 6)..DocPos::new(1, 22));
+    assert_eq!(
+        doc.extract_range_text(sel2),
+        "beta gamma.\n\nSecond paragraph here."
+    );
+
+    // Repeating through the last block stops cleanly at doc.end_pos().
+    run_key(
+        &mut km,
+        &mut session,
+        &mut doc,
+        KeyStroke::new(Key::ArrowDown, ctrl_shift),
+    );
+    assert_eq!(session.cursor, doc.end_pos());
+    run_key(
+        &mut km,
+        &mut session,
+        &mut doc,
+        KeyStroke::new(Key::ArrowDown, ctrl_shift),
+    );
+    assert_eq!(session.cursor, doc.end_pos());
+
+    // Cutting the selection removes it and Ctrl+Z restores everything cleanly.
+    let eff = run_key(&mut km, &mut session, &mut doc, KeyStroke::ctrl('x'));
+    assert_eq!(
+        eff,
+        Some(CommandEffect::CopiedToClipboard(
+            "beta gamma.\n\nSecond paragraph here.\n\nThird block!".into()
+        ))
+    );
+    assert_eq!(doc.block_count(), 1);
+    assert_eq!(doc.block_text(0), "Alpha ");
+
+    run_key(&mut km, &mut session, &mut doc, KeyStroke::ctrl('z'));
+    assert_eq!(doc.block_count(), 3);
+    assert_eq!(doc.block_text(0), "Alpha beta gamma.");
+    session.check_invariants(&doc);
+}
+
+#[test]
+fn ctrl_shift_down_selects_full_multiline_block_and_ctrl_shift_up_selects_to_block_start() {
+    let mut doc = DocumentBuffer::from_markdown("```rust\nlet a = 1;\nlet b = 2;\nlet c = 3;\n```");
+    let mut session = EditorSession::new();
+    let mut km = KeymapDispatcher::new(KeymapMode::Cua);
+    let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
+
+    session.cursor = DocPos::new(0, 4);
+    run_key(
+        &mut km,
+        &mut session,
+        &mut doc,
+        KeyStroke::new(Key::ArrowDown, ctrl_shift),
+    );
+    let sel = session
+        .selection()
+        .expect("Ctrl+Shift+Down spans newlines to end of block");
+    assert_eq!(sel.start, DocPos::new(0, 4));
+    assert_eq!(sel.end, DocPos::new(0, doc.block_text_len(0)));
+
+    // Unshifted ArrowLeft collapses shift selection to its start.
+    run_key(
+        &mut km,
+        &mut session,
+        &mut doc,
+        KeyStroke::new(Key::ArrowLeft, Modifiers::NONE),
+    );
+    assert!(session.selection().is_none());
+    assert_eq!(session.cursor, DocPos::new(0, 4));
+
+    // Ctrl+Shift+Up selects back to the beginning of the block.
+    run_key(
+        &mut km,
+        &mut session,
+        &mut doc,
+        KeyStroke::new(Key::ArrowUp, ctrl_shift),
+    );
+    let up_sel = session
+        .selection()
+        .expect("Ctrl+Shift+Up selects to start of block");
+    assert_eq!(up_sel, DocPos::new(0, 0)..DocPos::new(0, 4));
+    assert_eq!(doc.extract_range_text(up_sel), "let ");
+    session.check_invariants(&doc);
+}
+
+#[test]
+fn ctrl_down_and_ctrl_up_navigate_blocks_in_both_cua_and_emacs_modes() {
+    let mut doc = DocumentBuffer::from_markdown("One\n\nTwo\n\nThree");
+    let mut session = EditorSession::new();
+
+    for mode in [KeymapMode::Cua, KeymapMode::Emacs] {
+        let mut km = KeymapDispatcher::new(mode);
+        session.cursor = DocPos::new(0, 1);
+        session.clear_selection();
+
+        run_key(
+            &mut km,
+            &mut session,
+            &mut doc,
+            KeyStroke::new(Key::ArrowDown, Modifiers::CTRL),
+        );
+        assert_eq!(session.cursor, DocPos::new(0, 3));
+        assert!(session.selection().is_none());
+
+        run_key(
+            &mut km,
+            &mut session,
+            &mut doc,
+            KeyStroke::new(Key::ArrowDown, Modifiers::CTRL),
+        );
+        assert_eq!(session.cursor, DocPos::new(1, 3));
+
+        // Shift+Ctrl+Up reverses to start of block 1, then start of block 0.
+        let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
+        run_key(
+            &mut km,
+            &mut session,
+            &mut doc,
+            KeyStroke::new(Key::ArrowUp, ctrl_shift),
+        );
+        assert_eq!(session.selection(), Some(DocPos::new(1, 0)..DocPos::new(1, 3)));
+        run_key(
+            &mut km,
+            &mut session,
+            &mut doc,
+            KeyStroke::new(Key::ArrowUp, ctrl_shift),
+        );
+        assert_eq!(session.selection(), Some(DocPos::new(0, 0)..DocPos::new(1, 3)));
+
+        // Unshifted Ctrl+Up clears shift selection and stays at DocPos::ZERO.
+        run_key(
+            &mut km,
+            &mut session,
+            &mut doc,
+            KeyStroke::new(Key::ArrowUp, Modifiers::CTRL),
+        );
+        assert_eq!(session.cursor, DocPos::ZERO);
+        assert!(session.selection().is_none());
+        session.check_invariants(&doc);
+    }
+
+    // CUA also accepts Meta+Shift+Down for macOS consistency.
+    let mut cua = KeymapDispatcher::new(KeymapMode::Cua);
+    session.cursor = DocPos::new(0, 1);
+    run_key(
+        &mut cua,
+        &mut session,
+        &mut doc,
+        KeyStroke::new(Key::ArrowDown, Modifiers::META | Modifiers::SHIFT),
+    );
+    assert_eq!(session.selection(), Some(DocPos::new(0, 1)..DocPos::new(0, 3)));
+}
+
+#[test]
+fn ctrl_shift_down_advances_cleanly_past_empty_blocks() {
+    let mut doc = DocumentBuffer::from_markdown("First");
+    let _ = doc.insert_block(
+        1,
+        folio_core::BlockData::Text {
+            text: folio_core::BlockText::from(""),
+        },
+        DocPos::ZERO,
+    );
+    let _ = doc.insert_block(
+        2,
+        folio_core::BlockData::Text {
+            text: folio_core::BlockText::from("Last"),
+        },
+        DocPos::ZERO,
+    );
+    let mut session = EditorSession::new();
+    let mut km = KeymapDispatcher::new(KeymapMode::Cua);
+    let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
+
+    session.cursor = DocPos::new(1, 0);
+    run_key(
+        &mut km,
+        &mut session,
+        &mut doc,
+        KeyStroke::new(Key::ArrowDown, ctrl_shift),
+    );
+    assert_eq!(session.cursor, DocPos::new(2, 4));
+    assert_eq!(session.selection(), Some(DocPos::new(1, 0)..DocPos::new(2, 4)));
+
+    session.clear_selection();
+    session.cursor = DocPos::new(1, 0);
+    run_key(
+        &mut km,
+        &mut session,
+        &mut doc,
+        KeyStroke::new(Key::ArrowUp, ctrl_shift),
+    );
+    assert_eq!(session.cursor, DocPos::new(0, 0));
+    assert_eq!(session.selection(), Some(DocPos::new(0, 0)..DocPos::new(1, 0)));
+    session.check_invariants(&doc);
+}
+
+fn env_pbt_u32(name: &str, default: u32) -> u32 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: env_pbt_u32("FOLIO_PBT_CASES", 64),
+        max_shrink_iters: env_pbt_u32("FOLIO_PBT_SHRINK_ITERS", 1024),
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+    #[test]
+    fn prop_ctrl_shift_block_motion_preserves_utf8_invariants_and_exact_endpoints(
+        blocks in proptest::collection::vec("[a-zA-Z0-9 é—日本語\n]{0,30}", 1..8),
+        start_block_raw in 0usize..8,
+        start_char_raw in 0usize..40,
+        down in any::<bool>(),
+    ) {
+        let mut doc = DocumentBuffer::from_markdown("");
+        for (idx, text) in blocks.iter().enumerate() {
+            if idx == 0 {
+                let _ = doc.replace_range(DocPos::ZERO..doc.end_pos(), text, DocPos::ZERO);
+            } else {
+                let _ = doc.insert_block(
+                    idx,
+                    folio_core::BlockData::Text {
+                        text: folio_core::BlockText::from(text.as_str()),
+                    },
+                    DocPos::ZERO,
+                );
+            }
+        }
+        let b = start_block_raw % doc.block_count();
+        let txt = doc.block_text(b);
+        let char_count = txt.chars().count();
+        let char_idx = start_char_raw % (char_count + 1);
+        let offset = txt
+            .char_indices()
+            .nth(char_idx)
+            .map_or(txt.len(), |(byte_idx, _)| byte_idx);
+        let start = DocPos::new(b, offset);
+
+        let mut session = EditorSession::new();
+        session.cursor = start;
+        let mut km = KeymapDispatcher::new(KeymapMode::Cua);
+        let stroke = KeyStroke::new(
+            if down { Key::ArrowDown } else { Key::ArrowUp },
+            Modifiers::CTRL | Modifiers::SHIFT,
+        );
+        run_key(&mut km, &mut session, &mut doc, stroke);
+        session.check_invariants(&doc);
+
+        let expected = if down {
+            if start.offset < doc.block_text_len(start.block) {
+                DocPos::new(start.block, doc.block_text_len(start.block))
+            } else if start.block + 1 < doc.block_count() {
+                let next = start.block + 1;
+                DocPos::new(next, doc.block_text_len(next))
+            } else {
+                start
+            }
+        } else if start.offset > 0 {
+            DocPos::new(start.block, 0)
+        } else if start.block > 0 {
+            DocPos::new(start.block - 1, 0)
+        } else {
+            DocPos::ZERO
+        };
+
+        prop_assert_eq!(session.cursor, expected);
+        if expected == start {
+            prop_assert_eq!(session.selection(), None);
+        } else if down {
+            prop_assert_eq!(session.selection(), Some(start..expected));
+        } else {
+            prop_assert_eq!(session.selection(), Some(expected..start));
+        }
+    }
 }

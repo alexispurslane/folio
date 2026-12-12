@@ -34,7 +34,8 @@ pub use document::{
 pub use emacs::{
     CommandEffect, EditorCommand, EditorSession, ISearchState, Key, KeyOutcome, KeyPrefix,
     KeyStroke, KeymapDispatcher, KeymapMode, KillRing, KillRingMatch, Modifiers,
-    step_char_backward, step_char_forward, step_word_backward, step_word_forward, word_range_at,
+    step_block_backward, step_block_forward, step_char_backward, step_char_forward,
+    step_word_backward, step_word_forward, word_range_at,
 };
 pub use markdown::{
     BIBLIOGRAPHY_END, BIBLIOGRAPHY_START, BibliographyEntrySpec, BlockKind, CitationOccurrence,

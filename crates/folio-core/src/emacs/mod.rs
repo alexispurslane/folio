@@ -384,6 +384,14 @@ impl EditorSession {
                 self.clear_shift_selection();
                 self.cursor = step_word_backward(doc, self.cursor);
             }
+            EditorCommand::ForwardBlock => {
+                self.clear_shift_selection();
+                self.cursor = step_block_forward(doc, self.cursor);
+            }
+            EditorCommand::BackwardBlock => {
+                self.clear_shift_selection();
+                self.cursor = step_block_backward(doc, self.cursor);
+            }
             EditorCommand::LineStart => {
                 self.clear_shift_selection();
                 self.cursor = hard_line_start(doc, self.cursor);
@@ -431,6 +439,14 @@ impl EditorSession {
             EditorCommand::SelectBackwardWord => {
                 self.ensure_shift_mark();
                 self.cursor = step_word_backward(doc, self.cursor);
+            }
+            EditorCommand::SelectForwardBlock => {
+                self.ensure_shift_mark();
+                self.cursor = step_block_forward(doc, self.cursor);
+            }
+            EditorCommand::SelectBackwardBlock => {
+                self.ensure_shift_mark();
+                self.cursor = step_block_backward(doc, self.cursor);
             }
             EditorCommand::SelectLineStart => {
                 self.ensure_shift_mark();
@@ -959,6 +975,32 @@ pub fn step_word_backward(doc: &DocumentBuffer, pos: DocPos) -> DocPos {
         }
         let prev = cur.block - 1;
         cur = DocPos::new(prev, doc.block_text_len(prev));
+    }
+}
+
+/// Moves to the end of the current block, or to the end of the next block when already at the end.
+pub fn step_block_forward(doc: &DocumentBuffer, pos: DocPos) -> DocPos {
+    let pos = doc.clamp_pos(pos);
+    let len = doc.block_text_len(pos.block);
+    if pos.offset < len {
+        DocPos::new(pos.block, len)
+    } else if pos.block + 1 < doc.block_count() {
+        let next = pos.block + 1;
+        DocPos::new(next, doc.block_text_len(next))
+    } else {
+        pos
+    }
+}
+
+/// Moves to the start of the current block, or to the start of the previous block when already at offset 0.
+pub fn step_block_backward(doc: &DocumentBuffer, pos: DocPos) -> DocPos {
+    let pos = doc.clamp_pos(pos);
+    if pos.offset > 0 {
+        DocPos::new(pos.block, 0)
+    } else if pos.block > 0 {
+        DocPos::new(pos.block - 1, 0)
+    } else {
+        DocPos::ZERO
     }
 }
 
