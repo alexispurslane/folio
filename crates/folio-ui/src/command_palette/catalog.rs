@@ -546,6 +546,15 @@ pub const PALETTE_COMMANDS: &[PaletteCommandSpec] = &[
         55,
     ),
     cmd!(
+        PaletteCommandId::TurnIntoDocumentMetadata,
+        "block.turn_metadata",
+        "Turn Block Into Document Metadata",
+        "convert frontmatter yaml metadata title author abstract keywords orcid date header",
+        Some("Block Menu > Turn into"),
+        (None, None),
+        55,
+    ),
+    cmd!(
         PaletteCommandId::ToggleDualDialogue,
         "script.toggle_dual_dialogue",
         "Toggle Dual Dialogue",

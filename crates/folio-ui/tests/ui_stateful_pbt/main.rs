@@ -65,6 +65,7 @@ fn should_verify_render_cache(action: &UiAction, is_large_doc: bool) -> bool {
             | UiAction::MoveBlock { .. }
             | UiAction::MoveSelectedBlocks { .. }
             | UiAction::ConvertSelectedBlocks { .. }
+            | UiAction::ConvertBlocksToMetadata { .. }
             | UiAction::MoveDocumentMapBlocks { .. }
             | UiAction::ReplaceFocusedSearchMatch
             | UiAction::ReplaceAllSearchMatches

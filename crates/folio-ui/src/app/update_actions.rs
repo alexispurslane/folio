@@ -384,6 +384,9 @@ impl FolioApp {
                 self.update(Message::BlockMenuDelete(pane_id, fallback_idx))
             }
             Message::BlockMenuConvert(pane_id, block_idx, target_type) => {
+                if target_type == BlockType::DocumentMetadata {
+                    return self.open_convert_to_metadata_confirm(pane_id, block_idx);
+                }
                 self.overlay.close_block_menu();
                 self.record_block_type_choice(target_type);
                 let focus_task = self.focus_editor();
@@ -398,6 +401,10 @@ impl FolioApp {
                 });
                 Task::batch([focus_task, op_task])
             }
+            Message::ConfirmConvertToMetadata => self.confirm_convert_to_metadata(),
+            Message::CancelConvertToMetadata => self.cancel_convert_to_metadata(),
+            Message::ToggleConvertToMetadataChoice => self.toggle_convert_to_metadata_choice(),
+            Message::SubmitConvertToMetadataChoice => self.submit_convert_to_metadata_choice(),
             Message::ToggleDualDialogue(block_idx) => self.handle_toggle_dual_dialogue(block_idx),
             Message::BlockMenuDuplicate(pane_id, block_idx) => {
                 self.overlay.close_block_menu();
@@ -436,7 +443,7 @@ impl FolioApp {
         Some((path_str, alt))
     }
 
-    fn record_block_type_choice(&mut self, block_type: BlockType) {
+    pub(super) fn record_block_type_choice(&mut self, block_type: BlockType) {
         let now = self.palette_now_secs();
         record_block_type_usage(&mut self.settings.block_type_usage, block_type, now);
         self.persist_settings();
@@ -449,6 +456,14 @@ impl FolioApp {
             .copied()
             .filter(|&bt| !(has_meta && bt == BlockType::DocumentMetadata))
             .collect()
+    }
+
+    pub(super) fn convertible_block_types_for_pane(&self, pane_id: PaneId) -> Vec<BlockType> {
+        let mut out = BlockType::convertible_all().to_vec();
+        if !self.pane_has_metadata_block(pane_id) {
+            out.push(BlockType::DocumentMetadata);
+        }
+        out
     }
 
     pub(super) fn pane_has_metadata_block(&self, pane_id: PaneId) -> bool {
@@ -481,8 +496,9 @@ impl FolioApp {
             if menu.query.trim().is_empty() {
                 return Task::none();
             }
+            let candidates = self.convertible_block_types_for_pane(menu.pane_id);
             let ranked = rank_block_types(
-                BlockType::convertible_all(),
+                &candidates,
                 &menu.query,
                 &self.settings.block_type_usage,
                 now,

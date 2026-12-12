@@ -54,7 +54,10 @@ pub use margin_comments::{
     collect_visible_comment_anchors, compute_margin_comment_placement,
     elevated_comment_card_style, margin_comment_key_binding, resting_comment_card_style,
 };
-pub use overlays::BLOCK_MENU_DUAL_DIALOGUE_TOGGLE_ID;
+pub use overlays::{
+    BLOCK_MENU_DUAL_DIALOGUE_TOGGLE_ID, CONVERT_METADATA_CONFIRM_NO_ID,
+    CONVERT_METADATA_CONFIRM_POPUP_ID, CONVERT_METADATA_CONFIRM_YES_ID,
+};
 pub use crate::render_list::{
     MetadataCardSections, document_metadata_card_height_px, resolve_metadata_card_sections,
 };
@@ -363,6 +366,17 @@ pub(super) struct BlockMenuState {
     pub(super) open_submenu: Option<folio_core::BlockFlagKind>,
 }
 
+/// Cursor-anchored destructive confirmation popup before erasing targeted block(s) into a
+/// singleton `DocumentMetadata` block.
+#[derive(Debug, Clone)]
+pub(super) struct ConvertToMetadataConfirmState {
+    pub(super) pane_id: PaneId,
+    pub(super) targets: Vec<usize>,
+    pub(super) anchor_x: f32,
+    pub(super) anchor_y: f32,
+    pub(super) selected_yes: bool,
+}
+
 /// Decoded handle and natural dimensions cached for a document Image block path.
 pub(super) struct CachedImage {
     pub(super) handle: image::Handle,
@@ -589,6 +603,10 @@ pub enum Message {
     ShiftHeldChanged(bool),
     DeleteSelectedBlocks,
     BlockMenuConvert(PaneId, usize, BlockType),
+    ConfirmConvertToMetadata,
+    CancelConvertToMetadata,
+    ToggleConvertToMetadataChoice,
+    SubmitConvertToMetadataChoice,
     BlockMenuDuplicate(PaneId, usize),
     BlockMenuDelete(PaneId, usize),
     ToggleDualDialogue(usize),
@@ -1242,6 +1260,19 @@ impl FolioApp {
     /// Returns the active background spell `Fix All` progress state, if any.
     pub fn spell_fix_all_in_flight(&self) -> Option<FixAllProgressState> {
         self.spelling.fix_all_in_flight
+    }
+
+    /// Returns `true` while the cursor-anchored `ConfirmConvertToMetadata` popup is open.
+    pub fn is_confirm_convert_to_metadata_open(&self) -> bool {
+        self.overlay.is_confirm_convert_to_metadata()
+    }
+
+    /// Returns whether `Yes` (`true`) or `No` (`false`) is highlighted in the open
+    /// `ConfirmConvertToMetadata` popup, or `None` when the popup is closed.
+    pub fn confirm_convert_to_metadata_selected_yes(&self) -> Option<bool> {
+        self.overlay
+            .as_confirm_convert_to_metadata()
+            .map(|s| s.selected_yes)
     }
 
     pub(super) fn is_left_drawer_open(&self, drawer: LeftDrawer) -> bool {

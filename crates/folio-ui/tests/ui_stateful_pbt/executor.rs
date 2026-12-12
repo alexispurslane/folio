@@ -142,6 +142,7 @@ pub fn execute_step(
         | UiAction::MoveBlock { .. }
         | UiAction::MoveSelectedBlocks { .. }
         | UiAction::ConvertSelectedBlocks { .. }
+        | UiAction::ConvertBlocksToMetadata { .. }
         | UiAction::ToggleBlockFlag { .. }
         | UiAction::AppendBlockComment { .. }
         | UiAction::EditBlockCommentTurn { .. }
@@ -586,6 +587,7 @@ fn execute_editing_action(app: &mut FolioApp, model: &mut ReferenceUiModel, acti
         | UiAction::MoveBlock { .. }
         | UiAction::MoveSelectedBlocks { .. }
         | UiAction::ConvertSelectedBlocks { .. }
+        | UiAction::ConvertBlocksToMetadata { .. }
         | UiAction::ToggleBlockFlag { .. }
         | UiAction::AppendBlockComment { .. }
         | UiAction::EditBlockCommentTurn { .. }
@@ -762,6 +764,18 @@ fn execute_block_structure_action(
             let _ = model.active_doc_mut().convert_blocks(&indices, *target);
             sync_model_ignores_after_structural_change(model, doc_id, &before_blocks);
             model.sync_search_after_context_change(model.search.focused_idx);
+        }
+        UiAction::ConvertBlocksToMetadata {
+            selection_mask,
+            confirm,
+            toggle_count,
+        } => {
+            execute_convert_blocks_to_metadata(
+                app,
+                model,
+                doc_id,
+                (*selection_mask, *confirm, *toggle_count),
+            );
         }
         UiAction::DuplicateBlock(slot) => {
             let pane_id = app.workspace.focused_pane;
@@ -990,6 +1004,87 @@ fn execute_block_flag_action(
             execute_document_metadata_action(app, model, action);
         }
         _ => {}
+    }
+}
+
+fn execute_convert_blocks_to_metadata(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    doc_id: usize,
+    (selection_mask, confirm, toggle_count): (u8, bool, u8),
+) {
+    let pane_id = app.workspace.focused_pane;
+    let b_count = model.active_doc().blocks.len();
+    if b_count == 0 {
+        return;
+    }
+    let max_bits = b_count.min(4);
+    let mut indices: Vec<usize> = (0..max_bits)
+        .filter(|bit| (selection_mask & (1u8 << bit)) != 0)
+        .collect();
+    if indices.is_empty() {
+        indices.push(0);
+    }
+    let had_meta = model.active_doc().has_metadata_block();
+    let before_blocks = model.active_doc().blocks.clone();
+    if indices.len() > 1 {
+        app.select_blocks_in_active_pane(&indices);
+    }
+    let _ = app.update(Message::BlockMenuConvert(
+        pane_id,
+        indices[0],
+        BlockType::DocumentMetadata,
+    ));
+    if had_meta {
+        assert!(
+            !app.is_confirm_convert_to_metadata_open(),
+            "ConvertBlocksToMetadata must not open popup when singleton DocumentMetadata exists"
+        );
+        return;
+    }
+    assert!(
+        app.is_confirm_convert_to_metadata_open(),
+        "BlockMenuConvert(..., DocumentMetadata) must open confirmation popup first"
+    );
+    assert_eq!(
+        app.confirm_convert_to_metadata_selected_yes(),
+        Some(true),
+        "confirmation popup must pre-select Yes"
+    );
+    let mut selected_yes = true;
+    for _ in 0..(toggle_count % 3) {
+        let _ = app.update(Message::ToggleConvertToMetadataChoice);
+        selected_yes = !selected_yes;
+        assert_eq!(
+            app.confirm_convert_to_metadata_selected_yes(),
+            Some(selected_yes)
+        );
+    }
+    if confirm {
+        if toggle_count.is_multiple_of(2) {
+            if !selected_yes {
+                let _ = app.update(Message::ToggleConvertToMetadataChoice);
+            }
+            let _ = app.update(Message::SubmitConvertToMetadataChoice);
+        } else {
+            let _ = app.update(Message::ConfirmConvertToMetadata);
+        }
+        assert!(!app.is_confirm_convert_to_metadata_open());
+        if model.active_doc_mut().replace_blocks_with_metadata(&indices) {
+            model.record_block_type_usage(BlockType::DocumentMetadata);
+            sync_model_ignores_after_structural_change(model, doc_id, &before_blocks);
+            model.sync_search_after_context_change(model.search.focused_idx);
+        }
+    } else {
+        if !toggle_count.is_multiple_of(2) {
+            if selected_yes {
+                let _ = app.update(Message::ToggleConvertToMetadataChoice);
+            }
+            let _ = app.update(Message::SubmitConvertToMetadataChoice);
+        } else {
+            let _ = app.update(Message::CancelConvertToMetadata);
+        }
+        assert!(!app.is_confirm_convert_to_metadata_open());
     }
 }
 

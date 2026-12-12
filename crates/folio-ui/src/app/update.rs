@@ -189,6 +189,10 @@ impl FolioApp {
             | Message::ShiftHeldChanged(_)
             | Message::DeleteSelectedBlocks
             | Message::BlockMenuConvert(_, _, _)
+            | Message::ConfirmConvertToMetadata
+            | Message::CancelConvertToMetadata
+            | Message::ToggleConvertToMetadataChoice
+            | Message::SubmitConvertToMetadataChoice
             | Message::BlockMenuDuplicate(_, _)
             | Message::BlockMenuDelete(_, _)
             | Message::ToggleDualDialogue(_) => self.update_block_actions(message),

@@ -39,6 +39,7 @@ pub enum ShortcutDispatch {
 pub(super) struct GlobalShortcutLayer<'a, Theme, Renderer> {
     ctx: ShortcutContext,
     selection_link_open: bool,
+    confirm_convert_metadata_open: bool,
     content: Element<'a, Message, Theme, Renderer>,
 }
 
@@ -50,12 +51,18 @@ impl<'a, Theme, Renderer> GlobalShortcutLayer<'a, Theme, Renderer> {
         Self {
             ctx,
             selection_link_open: false,
+            confirm_convert_metadata_open: false,
             content: content.into(),
         }
     }
 
     pub(super) fn with_selection_link_open(mut self, open: bool) -> Self {
         self.selection_link_open = open;
+        self
+    }
+
+    pub(super) fn with_confirm_convert_metadata_open(mut self, open: bool) -> Self {
+        self.confirm_convert_metadata_open = open;
         self
     }
 }
@@ -136,9 +143,12 @@ where
             }
             ShortcutDispatch::PassThrough => {}
         }
-        if self.selection_link_open && is_plain_enter_event(event) {
-            shell.publish(Message::SelectionFormat(SelectionFormatAction::ApplyLink));
-            shell.capture_event();
+        if intercept_inline_overlay_key(
+            self.confirm_convert_metadata_open,
+            self.selection_link_open,
+            event,
+            shell,
+        ) {
             return;
         }
         self.content.as_widget_mut().update(
@@ -189,6 +199,7 @@ where
                 overlay::Element::new(Box::new(GlobalShortcutOverlay {
                     ctx: self.ctx,
                     selection_link_open: self.selection_link_open,
+                    confirm_convert_metadata_open: self.confirm_convert_metadata_open,
                     content,
                 }))
             })
@@ -209,6 +220,7 @@ where
 struct GlobalShortcutOverlay<'a, Theme, Renderer> {
     ctx: ShortcutContext,
     selection_link_open: bool,
+    confirm_convert_metadata_open: bool,
     content: overlay::Element<'a, Message, Theme, Renderer>,
 }
 
@@ -278,9 +290,12 @@ where
             // Let `Observe` fall through so `GlobalShortcutLayer::update` emits it once.
             ShortcutDispatch::Observe(_) | ShortcutDispatch::PassThrough => {}
         }
-        if self.selection_link_open && is_plain_enter_event(event) {
-            shell.publish(Message::SelectionFormat(SelectionFormatAction::ApplyLink));
-            shell.capture_event();
+        if intercept_inline_overlay_key(
+            self.confirm_convert_metadata_open,
+            self.selection_link_open,
+            event,
+            shell,
+        ) {
             return;
         }
         self.content
@@ -322,6 +337,7 @@ where
                 overlay::Element::new(Box::new(GlobalShortcutOverlay {
                     ctx: self.ctx,
                     selection_link_open: self.selection_link_open,
+                    confirm_convert_metadata_open: self.confirm_convert_metadata_open,
                     content,
                 }))
             })
@@ -403,6 +419,51 @@ fn classify_key_press(press: &KeyPressView<'_>, ctx: ShortcutContext) -> Shortcu
         return ShortcutDispatch::Intercept(msg);
     }
     map_global_search_shortcut(press).unwrap_or(ShortcutDispatch::PassThrough)
+}
+
+fn intercept_inline_overlay_key(
+    confirm_convert_metadata_open: bool,
+    selection_link_open: bool,
+    event: &Event,
+    shell: &mut Shell<'_, Message>,
+) -> bool {
+    if confirm_convert_metadata_open
+        && let Some(msg) = map_confirm_convert_metadata_key(event)
+    {
+        shell.publish(msg);
+        shell.capture_event();
+        return true;
+    }
+    if selection_link_open && is_plain_enter_event(event) {
+        shell.publish(Message::SelectionFormat(SelectionFormatAction::ApplyLink));
+        shell.capture_event();
+        return true;
+    }
+    false
+}
+
+fn map_confirm_convert_metadata_key(ev: &Event) -> Option<Message> {
+    if is_plain_enter_event(ev) {
+        return Some(Message::SubmitConvertToMetadataChoice);
+    }
+    let Event::Keyboard(keyboard::Event::KeyPressed {
+        key, modifiers, ..
+    }) = ev
+    else {
+        return None;
+    };
+    if modifiers.control() || modifiers.alt() || modifiers.logo() {
+        return None;
+    }
+    matches!(
+        key,
+        keyboard::Key::Named(
+            keyboard::key::Named::ArrowLeft
+                | keyboard::key::Named::ArrowRight
+                | keyboard::key::Named::Tab
+        )
+    )
+    .then_some(Message::ToggleConvertToMetadataChoice)
 }
 
 fn is_plain_enter_event(ev: &Event) -> bool {

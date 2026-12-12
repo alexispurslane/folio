@@ -197,7 +197,8 @@ pub fn expected_unavailable(
         | PaletteCommandId::KeepOnlyPane
         | PaletteCommandId::FocusNextPane => model.layout.leaf_count() <= 1,
         PaletteCommandId::NextTab => model.focused_pane_tab_count() <= 1,
-        PaletteCommandId::InsertDocumentMetadata => model.active_doc().has_metadata_block(),
+        PaletteCommandId::InsertDocumentMetadata
+        | PaletteCommandId::TurnIntoDocumentMetadata => model.active_doc().has_metadata_block(),
         _ => false,
     }
 }

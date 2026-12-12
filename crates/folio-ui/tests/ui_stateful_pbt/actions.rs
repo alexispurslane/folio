@@ -283,6 +283,11 @@ pub enum UiAction {
         selection_mask: u8,
         target: BlockType,
     },
+    ConvertBlocksToMetadata {
+        selection_mask: u8,
+        confirm: bool,
+        toggle_count: u8,
+    },
     ToggleBlockFlag {
         block_slot: usize,
         flag_idx: usize,
@@ -849,6 +854,13 @@ fn arb_core_edit_action() -> impl Strategy<Value = UiAction> {
                 target,
             }
         }),
+        2 => (1u8..=15u8, any::<bool>(), 0u8..4u8).prop_map(
+            |(selection_mask, confirm, toggle_count)| UiAction::ConvertBlocksToMetadata {
+                selection_mask,
+                confirm,
+                toggle_count,
+            },
+        ),
         3 => (0usize..8, 0usize..6).prop_map(|(block_slot, flag_idx)| UiAction::ToggleBlockFlag {
             block_slot,
             flag_idx,

@@ -127,10 +127,16 @@ impl FolioApp {
             } else {
                 empty_slot()
             },
+            if let Some(confirm) = self.overlay.as_confirm_convert_to_metadata() {
+                self.view_convert_to_metadata_confirm(confirm)
+            } else {
+                empty_slot()
+            },
         ];
 
         GlobalShortcutLayer::new(self.shortcut_context(), layers)
             .with_selection_link_open(self.overlay.is_selection_link_editor())
+            .with_confirm_convert_metadata_open(self.overlay.is_confirm_convert_to_metadata())
             .into()
     }
 

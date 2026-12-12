@@ -1027,6 +1027,48 @@ impl DocumentBuffer {
         })
     }
 
+    /// Destructively replaces all targeted `block_indices` (single or multi-block, contiguous or
+    /// non-contiguous) with a single empty `BlockData::DocumentMetadata` block at the lowest
+    /// targeted index in ONE undoable `SpliceBlocksOp`, preserving any untouched blocks and their
+    /// durable `BlockId`s and annotations.
+    ///
+    /// Enforces the singleton invariant: returns a no-op outcome when `self.has_metadata_block()`
+    /// is already `true` or `block_indices` contains no valid block index.
+    pub fn replace_blocks_with_metadata(
+        &mut self,
+        block_indices: &[usize],
+        cursor_before: DocPos,
+    ) -> EditOutcome {
+        let sorted = self.normalize_block_indices(block_indices);
+        if sorted.is_empty() || self.has_metadata_block() {
+            return EditOutcome {
+                version: self.version,
+                dirty_blocks: 0..0,
+                new_cursor: self.clamp_pos(cursor_before),
+            };
+        }
+        let first = sorted[0];
+        let last = sorted[sorted.len() - 1];
+        let selected: HashSet<usize> = sorted.into_iter().collect();
+        let mut inserted = Vec::with_capacity(last - first + 1);
+        inserted.push(SpliceEntry::fresh(BlockData::DocumentMetadata(
+            Box::default(),
+        )));
+        for i in first..=last {
+            if !selected.contains(&i) {
+                let b = self.block(i);
+                inserted.push(SpliceEntry::preserve(b.id, b.data.clone()));
+            }
+        }
+        self.splice_blocks_with_undo(SpliceBlocksOp {
+            start: first,
+            remove_count: last - first + 1,
+            inserted,
+            cursor_before: self.clamp_pos(cursor_before),
+            cursor_after: DocPos::new(first, 0),
+        })
+    }
+
     /// Deletes all blocks in `indices` (contiguous or non-contiguous) in ONE atomic undoable step.
     pub fn delete_blocks(&mut self, indices: &[usize], cursor_before: DocPos) -> EditOutcome {
         let sorted = self.normalize_block_indices(indices);

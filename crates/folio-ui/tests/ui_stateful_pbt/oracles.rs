@@ -387,10 +387,11 @@ fn assert_chrome_and_overlays_match(
         + usize::from(app.is_rename_character_modal_open())
         + usize::from(app.is_session_timer_popover_open())
         + usize::from(app.is_kill_ring_picker_open())
-        + usize::from(app.is_command_palette_open());
+        + usize::from(app.is_command_palette_open())
+        + usize::from(app.is_confirm_convert_to_metadata_open());
     assert!(
         open_modals <= 1,
-        "step {step_idx} ({action:?}): multiple chrome modals/popovers open simultaneously (settings={}, file_menu={}, citation_editor={}, rename_character={}, session_timer={}, kill_ring={}, command_palette={})",
+        "step {step_idx} ({action:?}): multiple chrome modals/popovers open simultaneously (settings={}, file_menu={}, citation_editor={}, rename_character={}, session_timer={}, kill_ring={}, command_palette={}, confirm_convert_metadata={})",
         snap.overlays.settings_open,
         snap.overlays.file_menu_open,
         app.is_citation_editor_open(),
@@ -398,6 +399,7 @@ fn assert_chrome_and_overlays_match(
         app.is_session_timer_popover_open(),
         app.is_kill_ring_picker_open(),
         app.is_command_palette_open(),
+        app.is_confirm_convert_to_metadata_open(),
     );
     if !snap.overlays.file_menu_open {
         assert_eq!(
@@ -436,6 +438,10 @@ fn assert_chrome_and_overlays_match(
     assert!(
         !app.is_rename_character_modal_open(),
         "step {step_idx} ({action:?}): RenameCharacter modal leaked open across actions"
+    );
+    assert!(
+        !app.is_confirm_convert_to_metadata_open(),
+        "step {step_idx} ({action:?}): ConfirmConvertToMetadata popup leaked open across actions"
     );
     assert_eq!(
         snap.recent_files, model.settings.recent_files,

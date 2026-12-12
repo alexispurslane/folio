@@ -945,6 +945,40 @@ impl ModelDoc {
         touched_uids
     }
 
+    /// Destructively replaces all targeted `indices` (single or multi-block, contiguous or
+    /// non-contiguous) with one singleton empty `DocumentMetadata` block at the lowest targeted
+    /// index in ONE atomic undoable step, preserving untouched blocks and their `uid`s/annotations.
+    pub fn replace_blocks_with_metadata(&mut self, indices: &[usize]) -> bool {
+        if self.has_metadata_block() {
+            return false;
+        }
+        let mut sorted: Vec<usize> = indices
+            .iter()
+            .copied()
+            .filter(|&i| i < self.blocks.len())
+            .collect();
+        sorted.sort_unstable();
+        sorted.dedup();
+        if sorted.is_empty() {
+            return false;
+        }
+        let before = self.blocks.clone();
+        let first = sorted[0];
+        let last = sorted[sorted.len() - 1];
+        let selected: HashSet<usize> = sorted.into_iter().collect();
+        let uid = self.alloc_uid();
+        let mut replacement = Vec::with_capacity(last - first + 1);
+        replacement.push(ModelBlock::with_metadata(uid, DocumentMetadata::default()));
+        for i in first..=last {
+            if !selected.contains(&i) {
+                replacement.push(self.blocks[i].clone());
+            }
+        }
+        self.blocks.splice(first..=last, replacement);
+        self.record_mutation(before);
+        true
+    }
+
     pub fn duplicate_block(&mut self, block_idx: usize) {
         if block_idx >= self.blocks.len()
             || self.blocks[block_idx].kind == BlockType::DocumentMetadata

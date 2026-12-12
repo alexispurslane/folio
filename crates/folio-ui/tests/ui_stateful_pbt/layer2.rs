@@ -84,6 +84,10 @@ enum ViewInteraction {
     InsertBlockViaEdgeBar {
         top_edge: bool,
     },
+    ConvertBlockToMetadataPopup {
+        confirm: bool,
+        use_keyboard: bool,
+    },
     PressEscapeKey,
 }
 
@@ -156,6 +160,12 @@ fn arb_view_interaction() -> impl Strategy<Value = ViewInteraction> {
         2 => Just(ViewInteraction::VerifySearchBlockScopeDropdown),
         2 => Just(ViewInteraction::VerifyAdaptiveMetadataCard),
         2 => any::<bool>().prop_map(|top_edge| ViewInteraction::InsertBlockViaEdgeBar { top_edge }),
+        2 => (any::<bool>(), any::<bool>()).prop_map(|(confirm, use_keyboard)| {
+            ViewInteraction::ConvertBlockToMetadataPopup {
+                confirm,
+                use_keyboard,
+            }
+        }),
         2 => Just(ViewInteraction::DriveSpeakerFocusPass),
         2 => Just(ViewInteraction::ToggleSessionTimerPopover),
         2 => (any::<bool>(), 0usize..7).prop_map(|(use_modify_menu, pick_slot)| {
@@ -1850,6 +1860,12 @@ fn run_screenwriting_view_interaction(
         ViewInteraction::InsertBlockViaEdgeBar { top_edge } => {
             run_insert_block_via_edge_bar(app, step, *top_edge);
         }
+        ViewInteraction::ConvertBlockToMetadataPopup {
+            confirm,
+            use_keyboard,
+        } => {
+            run_convert_block_to_metadata_popup(app, step, *confirm, *use_keyboard);
+        }
         _ => {}
     }
 }
@@ -2404,6 +2420,126 @@ fn run_insert_block_via_edge_bar(app: &mut FolioApp, step: usize, top_edge: bool
     );
 }
 
+fn run_convert_block_to_metadata_popup(
+    app: &mut FolioApp,
+    step: usize,
+    confirm: bool,
+    use_keyboard: bool,
+) {
+    use folio_ui::app::{
+        CONVERT_METADATA_CONFIRM_NO_ID, CONVERT_METADATA_CONFIRM_POPUP_ID,
+        CONVERT_METADATA_CONFIRM_YES_ID,
+    };
+
+    dismiss_overlays_via_ui(app);
+    let (pid, _cb) = ensure_wide_focused_canvas_for_popup(app);
+    let before = app.inspect_ui_state();
+    let Some(target_idx) = before
+        .active_doc_blocks
+        .iter()
+        .position(|(bt, _)| *bt != BlockType::DocumentMetadata && *bt != BlockType::BibliographyEntry)
+    else {
+        return;
+    };
+    let had_meta = app.active_doc_metadata_snapshot().is_some();
+
+    let _ = app.update(Message::BlockGripperPress(pid, target_idx, 120.0, 140.0));
+    let _ = app.update(Message::BlockDragRelease);
+    if had_meta {
+        {
+            let mut sim = build_sim(app);
+            assert!(
+                sim.find("Metadata").is_err(),
+                "step {step}: Block Menu Turn into must hide Metadata when one already exists"
+            );
+        }
+        dismiss_overlays_via_ui(app);
+        return;
+    }
+
+    let pick_msgs: Vec<Message> = {
+        let mut sim = build_sim(app);
+        sim.click("Metadata")
+            .unwrap_or_else(|e| panic!("step {step}: Block Menu Turn into missing Metadata: {e:?}"));
+        sim.into_messages().collect()
+    };
+    apply_messages(app, pick_msgs);
+
+    assert!(
+        app.is_confirm_convert_to_metadata_open(),
+        "step {step}: picking Metadata in Block Menu must open confirmation popup"
+    );
+    assert_eq!(app.confirm_convert_to_metadata_selected_yes(), Some(true));
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks,
+        before.active_doc_blocks,
+        "step {step}: confirmation popup must not mutate document before confirmation"
+    );
+    {
+        let mut sim = build_sim(app);
+        assert!(
+            sim.find(iced_test::selector::id(CONVERT_METADATA_CONFIRM_POPUP_ID))
+                .is_ok(),
+            "step {step}: {CONVERT_METADATA_CONFIRM_POPUP_ID} must render"
+        );
+        assert!(
+            sim.find(iced_test::selector::id(CONVERT_METADATA_CONFIRM_YES_ID))
+                .is_ok()
+        );
+        assert!(
+            sim.find(iced_test::selector::id(CONVERT_METADATA_CONFIRM_NO_ID))
+                .is_ok()
+        );
+    }
+
+    if use_keyboard {
+        if confirm {
+            send_key_through_view(
+                app,
+                key_press_named(keyboard::key::Named::Enter, keyboard::Modifiers::empty()),
+            );
+        } else {
+            send_key_through_view(
+                app,
+                key_press_named(keyboard::key::Named::Tab, keyboard::Modifiers::empty()),
+            );
+            assert_eq!(app.confirm_convert_to_metadata_selected_yes(), Some(false));
+            send_key_through_view(
+                app,
+                key_press_named(keyboard::key::Named::Enter, keyboard::Modifiers::empty()),
+            );
+        }
+    } else {
+        let btn_id = if confirm {
+            CONVERT_METADATA_CONFIRM_YES_ID
+        } else {
+            CONVERT_METADATA_CONFIRM_NO_ID
+        };
+        click_id_through_view(app, btn_id)
+            .unwrap_or_else(|e| panic!("step {step}: clicking {btn_id} failed: {e:?}"));
+    }
+
+    assert!(
+        !app.is_confirm_convert_to_metadata_open(),
+        "step {step}: confirmation popup must close after choice"
+    );
+    if confirm {
+        let after = app.inspect_ui_state();
+        assert_eq!(
+            after.active_doc_blocks[target_idx].0,
+            BlockType::DocumentMetadata,
+            "step {step}: confirming must replace target block with DocumentMetadata"
+        );
+        assert!(app.active_doc_metadata_snapshot().is_some());
+    } else {
+        assert_eq!(
+            app.inspect_ui_state().active_doc_blocks,
+            before.active_doc_blocks,
+            "step {step}: cancelling must leave blocks untouched"
+        );
+    }
+}
+
 fn replay_layer2_interactions(interactions: &[ViewInteraction]) {
     let tmp = TempDir::new().expect("tempdir");
     let (paths, _, _) = setup_fixtures(tmp.path(), false);
@@ -2451,7 +2587,8 @@ fn replay_layer2_interactions(interactions: &[ViewInteraction]) {
             | ViewInteraction::OpenScriptBlockPicker { .. }
             | ViewInteraction::TriggerScriptAutocomplete { .. }
             | ViewInteraction::VerifyAdaptiveMetadataCard
-            | ViewInteraction::InsertBlockViaEdgeBar { .. } => {
+            | ViewInteraction::InsertBlockViaEdgeBar { .. }
+            | ViewInteraction::ConvertBlockToMetadataPopup { .. } => {
                 run_screenwriting_view_interaction(&mut app, step, interaction);
             }
             _ => run_sidebar_and_editor_interaction(&mut app, step, interaction),

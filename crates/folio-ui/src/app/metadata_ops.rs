@@ -254,6 +254,143 @@ impl FolioApp {
         self.focus_popup_input(METADATA_FIELD_TITLE_ID)
     }
 
+    /// Opens the cursor-anchored confirmation popup before erasing targeted block(s) into a
+    /// singleton `DocumentMetadata` block (no-op if the document already has one).
+    pub(super) fn open_convert_to_metadata_confirm(
+        &mut self,
+        pane_id: PaneId,
+        block_idx: usize,
+    ) -> Task<Message> {
+        if self.pane_has_metadata_block(pane_id) {
+            self.overlay.close_block_menu();
+            self.status_toast = "This document already has a Metadata block".into();
+            return self.focus_editor();
+        }
+        let block_menu_anchor = self
+            .overlay
+            .as_block_menu()
+            .filter(|m| m.pane_id == pane_id)
+            .map(|m| (m.x, m.y));
+        let (targets, anchor_x, anchor_y) = self
+            .workspace
+            .active_tab_of(pane_id)
+            .and_then(|e| self.tab_models.get(&e.tab_id))
+            .map(|tab| {
+                let targets = if tab.selected_blocks.len() > 1
+                    && tab.selected_blocks.contains(&block_idx)
+                {
+                    tab.selected_blocks.iter().copied().collect()
+                } else {
+                    vec![block_idx]
+                };
+                let (ax, ay) = if let Some((mx, my)) = block_menu_anchor {
+                    (
+                        tab.canvas_origin_x + mx,
+                        if tab.last_pointer_window_y > 0.0 {
+                            tab.last_pointer_window_y
+                        } else {
+                            tab.canvas_origin_y + my
+                        },
+                    )
+                } else {
+                    (
+                        tab.canvas_origin_x + tab.last_caret_rect.x,
+                        tab.canvas_origin_y + tab.last_caret_rect.y + tab.last_caret_rect.height,
+                    )
+                };
+                (targets, ax.max(24.0), ay.max(48.0))
+            })
+            .unwrap_or_else(|| (vec![block_idx], 240.0, 140.0));
+
+        self.open_overlay(super::ActiveOverlay::ConfirmConvertToMetadata(
+            super::ConvertToMetadataConfirmState {
+                pane_id,
+                targets,
+                anchor_x,
+                anchor_y,
+                selected_yes: true,
+            },
+        ));
+        self.input
+            .focused_editor_pane
+            .store(0, std::sync::atomic::Ordering::Release);
+        Task::none()
+    }
+
+    pub(super) fn toggle_convert_to_metadata_choice(&mut self) -> Task<Message> {
+        if let Some(state) = self.overlay.as_confirm_convert_to_metadata_mut() {
+            state.selected_yes = !state.selected_yes;
+        }
+        Task::none()
+    }
+
+    pub(super) fn submit_convert_to_metadata_choice(&mut self) -> Task<Message> {
+        match self
+            .overlay
+            .as_confirm_convert_to_metadata()
+            .map(|s| s.selected_yes)
+        {
+            Some(true) => self.confirm_convert_to_metadata(),
+            Some(false) => self.cancel_convert_to_metadata(),
+            None => Task::none(),
+        }
+    }
+
+    pub(super) fn cancel_convert_to_metadata(&mut self) -> Task<Message> {
+        if self.overlay.take_confirm_convert_to_metadata().is_some() {
+            self.clear_active_block_selection();
+            return self.focus_editor();
+        }
+        Task::none()
+    }
+
+    pub(super) fn confirm_convert_to_metadata(&mut self) -> Task<Message> {
+        let Some(state) = self.overlay.take_confirm_convert_to_metadata() else {
+            return Task::none();
+        };
+        if self.pane_has_metadata_block(state.pane_id) {
+            self.status_toast = "This document already has a Metadata block".into();
+            return self.focus_editor();
+        }
+        let Some((doc_id, tab_id)) = self.active_tab_ids(state.pane_id) else {
+            return self.focus_editor();
+        };
+        let Some(open) = self.documents.get(&doc_id) else {
+            return self.focus_editor();
+        };
+        let doc_handle = open.doc.clone();
+        let mut changed = false;
+        if let Some(tab) = self.tab_models.get_mut(&tab_id) {
+            doc_handle.edit(EditOrigin::User, |doc| {
+                let prev_block = tab.session.cursor.block;
+                if prev_block < doc.block_count() {
+                    doc.commit_transient_edit(prev_block);
+                }
+                let prev_ver = doc.version();
+                let out = doc.replace_blocks_with_metadata(&state.targets, tab.session.cursor);
+                if doc.version() != prev_ver {
+                    changed = true;
+                    tab.session.cursor = out.new_cursor;
+                    tab.session.clear_selection();
+                    tab.session.reset_kill_yank_chain();
+                    tab.selected_blocks.clear();
+                    tab.active_word_ghost = None;
+                    tab.visible_metadata = None;
+                    tab.images_layout_epoch = tab.images_layout_epoch.wrapping_add(1);
+                    tab.scroll_caret_into_view(doc);
+                }
+            });
+        }
+        if !changed {
+            return self.focus_editor();
+        }
+        self.record_block_type_choice(folio_core::BlockType::DocumentMetadata);
+        self.mark_document_dirty(doc_id);
+        self.refresh_active_doc_map();
+        self.sync_metadata_abstract_editors();
+        self.focus_popup_input(METADATA_FIELD_TITLE_ID)
+    }
+
     /// Ensures every open document with a `DocumentMetadata` block has version-matched
     /// `text_editor::Content` caches for its multi-line `Abstract` and `Contact` boxes.
     pub(super) fn sync_metadata_abstract_editors(&mut self) {

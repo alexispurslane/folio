@@ -3410,3 +3410,148 @@ fn reset_script_only_search_scope_keeps_focused_idx_none_on_empty_query() {
     );
 }
 
+fn simulate_named_key(app: &mut FolioApp, named: iced::keyboard::key::Named) {
+    use iced::keyboard::{self, Key, Modifiers};
+    use iced::{Event, Size};
+    use iced_test::Simulator;
+
+    let ev = Event::Keyboard(keyboard::Event::KeyPressed {
+        key: Key::Named(named),
+        modified_key: Key::Named(named),
+        physical_key: keyboard::key::Physical::Unidentified(
+            keyboard::key::NativeCode::Unidentified,
+        ),
+        location: keyboard::Location::Standard,
+        modifiers: Modifiers::empty(),
+        text: None,
+        repeat: false,
+    });
+    let msgs: Vec<Message> = {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        let _ = sim.simulate([ev]);
+        sim.into_messages().collect()
+    };
+    for m in msgs {
+        let _ = app.update(m);
+    }
+}
+
+#[test]
+fn convert_block_to_metadata_popup_confirms_cancels_toggles_keys_and_undoes() {
+    use folio_core::BlockType;
+    use folio_ui::app::{
+        CONVERT_METADATA_CONFIRM_NO_ID, CONVERT_METADATA_CONFIRM_POPUP_ID,
+        CONVERT_METADATA_CONFIRM_YES_ID, METADATA_FIELD_TITLE_ID,
+    };
+    use iced::keyboard;
+    use iced::Size;
+    use iced_test::{Simulator, selector};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let doc_path = tmp.path().join("convert_meta.md");
+    fs::write(&doc_path, "# Draft\n\nBody paragraph.\n\nTrailing note.").expect("write doc");
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![doc_path]);
+    let pane = app.workspace.focused_pane;
+    let before = app.inspect_ui_state();
+    let orig_id0 = before.active_doc_block_ids[0];
+    let orig_id2 = before.active_doc_block_ids[2];
+
+    // 1. Block Menu shows Metadata under Turn into when no DocumentMetadata exists.
+    let _ = app.update(Message::BlockGripperPress(pane, 1, 160.0, 140.0));
+    let _ = app.update(Message::BlockDragRelease);
+    let pick_meta_msgs: Vec<Message> = {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        sim.click("Metadata")
+            .expect("Block Menu Turn into must list Metadata when document has none");
+        sim.into_messages().collect()
+    };
+    for m in pick_meta_msgs {
+        let _ = app.update(m);
+    }
+
+    // 2. Popup opens directly with Yes pre-selected and document NOT mutated yet.
+    assert!(app.is_confirm_convert_to_metadata_open());
+    assert_eq!(app.confirm_convert_to_metadata_selected_yes(), Some(true));
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks,
+        before.active_doc_blocks,
+        "opening confirmation popup must not mutate the document yet"
+    );
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(sim.find(selector::id(CONVERT_METADATA_CONFIRM_POPUP_ID)).is_ok());
+        assert!(sim.find("Erase block and turn into Metadata?").is_ok());
+        assert!(sim.find(selector::id(CONVERT_METADATA_CONFIRM_YES_ID)).is_ok());
+        assert!(sim.find(selector::id(CONVERT_METADATA_CONFIRM_NO_ID)).is_ok());
+    }
+
+    // 3. Pressing Right toggles to No; pressing Enter on No cancels without mutating.
+    simulate_named_key(&mut app, keyboard::key::Named::ArrowRight);
+    simulate_named_key(&mut app, keyboard::key::Named::Enter);
+    assert!(!app.is_confirm_convert_to_metadata_open());
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks,
+        before.active_doc_blocks,
+        "pressing Right then Enter (No) must leave the document untouched"
+    );
+
+    // 4. Re-open on multi-block selection [0, 1], verify plural prompt, and confirm with Enter (Yes default).
+    app.select_blocks_in_active_pane(&[0, 1]);
+    let _ = app.update(Message::BlockMenuConvert(pane, 0, BlockType::DocumentMetadata));
+    assert!(app.is_confirm_convert_to_metadata_open());
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(sim.find("Erase 2 blocks and turn into Metadata?").is_ok());
+    }
+    simulate_named_key(&mut app, keyboard::key::Named::Enter);
+    assert!(!app.is_confirm_convert_to_metadata_open());
+    let after = app.inspect_ui_state();
+    assert_eq!(after.active_doc_blocks.len(), 2);
+    assert_eq!(after.active_doc_blocks[0].0, BlockType::DocumentMetadata);
+    assert_eq!(after.active_doc_block_ids[1], orig_id2);
+    assert!(app.active_doc_metadata_snapshot().is_some());
+
+    // 5. Block Menu now hides Metadata because a singleton DocumentMetadata exists.
+    let _ = app.update(Message::BlockGripperPress(pane, 1, 160.0, 220.0));
+    let _ = app.update(Message::BlockDragRelease);
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(
+            sim.find("Metadata").is_err(),
+            "Block Menu Turn into must hide Metadata once one exists"
+        );
+    }
+    let _ = app.update(Message::DismissOverlay);
+
+    // 6. Ctrl+Z restores both erased blocks and their durable BlockIds completely.
+    let _ = app.update(Message::ContextUndo);
+    let undone = app.inspect_ui_state();
+    assert_eq!(undone.active_doc_blocks, before.active_doc_blocks);
+    assert_eq!(undone.active_doc_block_ids[0], orig_id0);
+    assert_eq!(undone.active_doc_block_ids[2], orig_id2);
+    assert!(app.active_doc_metadata_snapshot().is_none());
+
+    // Ensure METADATA_FIELD_TITLE_ID is imported and stable.
+    assert!(!METADATA_FIELD_TITLE_ID.is_empty());
+}
+
