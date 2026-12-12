@@ -4,10 +4,20 @@
 //! O(1) root pointer swaps (with concurrent rebase fallback), and reaches a zero-loop fixed point.
 
 use folio_cite::{BookmarkCitation, CitationKind, CitationStore, SourceKind};
-use folio_core::{DocPos, EditOrigin, TreeWriteback};
+use folio_core::{
+    DocPos, DocumentBuffer, EditOrigin, EditorSession, HeightState, MeasuredHeightEntry,
+    TreeWriteback,
+};
 use folio_spell::{PersonalDictionary, SpellDictionary};
-use folio_typo::FontLibrary;
+use folio_typo::{
+    FontLibrary, GlyphAtlas, ParagraphLayoutEngine, RasterMode, TypographyConfig,
+};
 use folio_ui::app::{FolioApp, FolioBootConfig, Message};
+use folio_ui::{
+    CitationFrameCtx, DocumentFrameParams, FocusDimmingMode, FrameRenderResources, PaneSurface,
+    PaperTheme, SpellFrameParams, UiBlockCache, build_document_frame_from_snapshot,
+};
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::sync::Arc;
 use std::thread;
@@ -273,5 +283,193 @@ fn concurrent_edit_while_height_writeback_is_in_flight_rebases_without_losing_ke
             buf.block(3).height_state,
             folio_core::HeightState::Measured(222.0)
         );
+    });
+}
+
+fn test_frame_params(measure_px: f32) -> DocumentFrameParams {
+    let typo = TypographyConfig {
+        measure_px,
+        ..Default::default()
+    };
+    DocumentFrameParams {
+        viewport_width: 1000.0,
+        viewport_height: 800.0,
+        scroll_y: 0.0,
+        scale_factor: 1.0,
+        theme: PaperTheme::PaperLight,
+        surface: PaneSurface::Paper,
+        typo,
+        raster_mode: RasterMode::Grayscale,
+        focus_dimming: FocusDimmingMode::Off,
+        typewriter_scroll: false,
+        ime_preedit: None,
+        show_caret: false,
+        drop_indicator_y: None,
+        dragging_block: None,
+        selected_blocks: BTreeSet::new(),
+        image_dimensions: HashMap::new(),
+        labels_epoch: 0,
+        spell: SpellFrameParams::default(),
+        search_highlights: None,
+    }
+}
+
+#[test]
+fn snapshot_frame_build_is_read_only_and_writeback_applies_measured_heights_via_hub() {
+    // 1. Standalone buffer: build_document_frame_from_snapshot measures newly laid-out Estimated
+    //    blocks without mutating DocumentBuffer.
+    let doc = DocumentBuffer::from_markdown(
+        "# Heading\n\nFirst paragraph with enough words to wrap cleanly in the viewport.\n\nSecond paragraph below it.\n",
+    );
+    let version_before = doc.version();
+    for i in 0..doc.block_count() {
+        assert!(!doc.block(i).height_state.is_measured());
+    }
+
+    let fonts = FontLibrary::load_default();
+    let mut layout = ParagraphLayoutEngine::new(fonts);
+    let mut atlas = GlyphAtlas::new(1024, 1024);
+    let cache = UiBlockCache::new();
+    let session = EditorSession::new();
+    let params = test_frame_params(340.0);
+
+    let snap = doc.snapshot();
+    let frame = build_document_frame_from_snapshot(
+        &snap,
+        &session,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &cache,
+        },
+        &params,
+        CitationFrameCtx {
+            doc_id: 0,
+            cache: None,
+            resolve: |_: &[folio_core::CitationToken]| None,
+        },
+    );
+
+    assert_eq!(frame.measured_heights.len(), doc.block_count());
+    for (entry, rect) in frame.measured_heights.iter().zip(&frame.block_rects) {
+        assert_eq!(entry.block_idx, rect.block_idx);
+        assert_eq!(entry.generation, doc.block(rect.block_idx).generation);
+        assert!((entry.height_px - rect.height).abs() < 0.001);
+    }
+    assert_eq!(doc.version(), version_before);
+    for i in 0..doc.block_count() {
+        assert!(
+            !doc.block(i).height_state.is_measured(),
+            "build_document_frame_from_snapshot must not mutate DocumentBuffer"
+        );
+    }
+
+    // 2. Live FolioApp: submitting snapshot-measured heights via TreeWriteback::heights through
+    //    DocumentIndexHub::writeback_sender() wakes FolioApp::update(), applies Measured heights,
+    //    reaches a zero-delta fixed point, and rejects stale generations.
+    let (mut app, _dir) = boot_app_with_seeded_library(
+        "# Heading\n\nLonger paragraph about typography and layout measurement so narrowing the measure changes its wrapped height cleanly.\n\nThird block.\n",
+    );
+    pump_all_four_workers(&mut app);
+
+    let doc_id = app.inspect_ui_state().active_doc_id.expect("active doc");
+    let shared_doc = app.documents[&doc_id].doc.clone();
+    let app_snap = shared_doc.snapshot();
+    let pre_heights: Vec<HeightState> = (0..app_snap.block_count())
+        .map(|i| app_snap.block(i).height_state)
+        .collect();
+
+    let narrow_params = test_frame_params(240.0);
+    let narrow_frame = build_document_frame_from_snapshot(
+        &app_snap,
+        &session,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &cache,
+        },
+        &narrow_params,
+        CitationFrameCtx {
+            doc_id: doc_id.0,
+            cache: None,
+            resolve: |_: &[folio_core::CitationToken]| None,
+        },
+    );
+    assert!(
+        !narrow_frame.measured_heights.is_empty(),
+        "narrower measure must produce at least one changed block height"
+    );
+    // Still read-only on SharedDocument before writeback submission.
+    shared_doc.read(|buf| {
+        for (i, prev) in pre_heights.iter().enumerate() {
+            assert_eq!(buf.block(i).height_state, *prev);
+        }
+    });
+
+    let expected_entries = narrow_frame.measured_heights.clone();
+    let wb = TreeWriteback::heights(doc_id.0, &app_snap, None, narrow_frame.measured_heights);
+    assert!(app.services.index_hub.writeback_sender().send(wb).is_ok());
+    assert!(
+        app.drain_worker_events_sync() > 0,
+        "WritebackSender::send must wake FolioApp via WorkerEvent::WritebackReady"
+    );
+
+    shared_doc.read(|buf| {
+        for entry in &expected_entries {
+            assert_eq!(
+                buf.block(entry.block_idx).height_state,
+                HeightState::Measured(entry.height_px)
+            );
+        }
+    });
+
+    // Fixed point: re-rendering the updated snapshot with identical params emits no height writes.
+    let settled_snap = shared_doc.snapshot();
+    let settled_frame = build_document_frame_from_snapshot(
+        &settled_snap,
+        &session,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &cache,
+        },
+        &narrow_params,
+        CitationFrameCtx {
+            doc_id: doc_id.0,
+            cache: None,
+            resolve: |_: &[folio_core::CitationToken]| None,
+        },
+    );
+    assert!(
+        settled_frame.measured_heights.is_empty(),
+        "already-measured blocks at matching heights must emit zero writebacks"
+    );
+
+    // Stale generation guard: a writeback carrying a mismatched generation must be ignored.
+    let target_idx = expected_entries[0].block_idx;
+    let current_height = settled_snap.block(target_idx).height_state;
+    let stale_wb = TreeWriteback::heights(
+        doc_id.0,
+        &settled_snap,
+        None,
+        vec![MeasuredHeightEntry {
+            block_idx: target_idx,
+            generation: settled_snap.block(target_idx).generation.wrapping_add(1),
+            height_px: 777.0,
+        }],
+    );
+    assert!(
+        app.services
+            .index_hub
+            .writeback_sender()
+            .send(stale_wb)
+            .is_ok()
+    );
+    let _ = app.drain_worker_events_sync();
+    shared_doc.read(|buf| {
+        assert_eq!(buf.block(target_idx).height_state, current_height);
     });
 }

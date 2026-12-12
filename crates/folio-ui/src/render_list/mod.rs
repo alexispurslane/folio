@@ -10,8 +10,8 @@ mod prose;
 use crate::theme::{PaperTheme, ThemePalette};
 use bytemuck::{Pod, Zeroable};
 use folio_core::{
-    BlockData, BlockType, CalloutKind, CitationToken, DocPos, DocumentBuffer, EditorSession,
-    SearchMatchSpan,
+    BlockData, BlockType, CalloutKind, CitationToken, DocPos, DocumentBuffer, DocumentSnapshot,
+    EditorSession, MeasuredHeightEntry, SearchMatchSpan,
 };
 use folio_spell::{ActiveWordGhost, SharedSpellCache};
 use folio_typo::{
@@ -359,6 +359,7 @@ pub struct PreparedDocumentFrame {
     pub target_scroll_y: f64,
     pub glyph_count: usize,
     pub rect_count: usize,
+    pub measured_heights: Vec<MeasuredHeightEntry>,
 }
 
 /// Style identity determining whether a `Full` entry's block-local GPU quads stay valid.
@@ -579,10 +580,7 @@ pub struct CitationFrameCtx<'a, F> {
     pub resolve: F,
 }
 
-/// Builds the complete GPU quad list for the currently visible viewport of `doc`.
-///
-/// Only visible blocks intersecting `[scroll_y, scroll_y + viewport_height]` are projected,
-/// shaped, or quad-emitted, filling only stages missing from `resources.block_cache`.
+/// Builds the GPU quad list for the visible viewport of `doc` and applies measured heights.
 pub fn build_document_frame<F>(
     doc: &mut DocumentBuffer,
     session: &EditorSession,
@@ -593,23 +591,36 @@ pub fn build_document_frame<F>(
 where
     F: Fn(&[CitationToken]) -> Option<String>,
 {
-    build_document_frame_with_citations(
-        doc,
-        session,
-        resources,
-        params,
-        CitationFrameCtx {
-            doc_id: 0,
-            cache: None,
-            resolve: resolve_citation,
-        },
-    )
+    let citations = CitationFrameCtx {
+        doc_id: 0,
+        cache: None,
+        resolve: resolve_citation,
+    };
+    build_document_frame_with_citations(doc, session, resources, params, citations)
 }
 
-/// Builds a visible document frame using a sparse lock-free `SharedCitationCache` to avoid
-/// scanning uncited blocks for citation markers on every frame.
+/// Builds a visible document frame with a sparse `SharedCitationCache` and applies measured heights.
 pub fn build_document_frame_with_citations<F>(
     doc: &mut DocumentBuffer,
+    session: &EditorSession,
+    resources: FrameRenderResources<'_>,
+    params: &DocumentFrameParams,
+    citations: CitationFrameCtx<'_, F>,
+) -> PreparedDocumentFrame
+where
+    F: Fn(&[CitationToken]) -> Option<String>,
+{
+    let snap = doc.snapshot();
+    let frame = build_document_frame_from_snapshot(&snap, session, resources, params, citations);
+    if !frame.measured_heights.is_empty() {
+        doc.apply_measured_heights(&frame.measured_heights);
+    }
+    frame
+}
+
+/// Builds a visible document frame from an immutable `DocumentSnapshot` without mutating `DocumentBuffer`.
+pub fn build_document_frame_from_snapshot<F>(
+    doc: &DocumentSnapshot,
     session: &EditorSession,
     resources: FrameRenderResources<'_>,
     params: &DocumentFrameParams,
@@ -682,7 +693,7 @@ where
     );
 
     // 2. Render only the visible typed blocks (`O(visible)` even on 200,000-word files).
-    let (visible, block_rects, caret_visible) =
+    let (visible, block_rects, measured_heights, caret_visible) =
         ctx.render_visible_blocks(doc, active_pos, effective_scroll, top_pad);
 
     // 3. Draw horizontal drop-target indicator line when reordering blocks via the left gripper.
@@ -705,11 +716,12 @@ where
         target_scroll_y: effective_scroll,
         glyph_count: ctx.sink.glyph_count,
         rect_count: ctx.sink.rect_count,
+        measured_heights,
     }
 }
 
 fn resolve_effective_scroll(
-    doc: &DocumentBuffer,
+    doc: &DocumentSnapshot,
     active_block: usize,
     params: &DocumentFrameParams,
     top_pad: f32,
@@ -729,11 +741,16 @@ where
 {
     fn render_visible_blocks(
         &mut self,
-        doc: &mut DocumentBuffer,
+        doc: &DocumentSnapshot,
         active_pos: DocPos,
         effective_scroll: f64,
         top_pad: f32,
-    ) -> (Range<usize>, Vec<VisibleBlockRect>, bool) {
+    ) -> (
+        Range<usize>,
+        Vec<VisibleBlockRect>,
+        Vec<MeasuredHeightEntry>,
+        bool,
+    ) {
         let doc_top = (effective_scroll - f64::from(top_pad)).max(0.0);
         let visible_seed =
             doc.visible_blocks(doc_top, f64::from(self.params.viewport_height) + 180.0);
@@ -750,7 +767,7 @@ where
             .params
             .dragging_block
             .is_some_and(|d| self.params.selected_blocks.contains(&d));
-        let mut measured_updates: Vec<(usize, u64, f32)> = Vec::new();
+        let mut measured_heights: Vec<MeasuredHeightEntry> = Vec::new();
         let mut block_rects: Vec<VisibleBlockRect> = Vec::with_capacity(visible_seed.len() + 4);
         let mut caret_visible = false;
         let mut block_idx = visible_start;
@@ -823,17 +840,27 @@ where
                 grip_y: block_grip_y(data, &self.frame_typo, block_y_f32),
             });
 
-            measured_updates.push((block_idx, block_arc.generation, measured_height));
+            if measured_height.is_finite()
+                && measured_height >= 0.0
+                && (!block_arc.height_state.is_measured()
+                    || (block_arc.height() - measured_height).abs() >= 0.01)
+            {
+                measured_heights.push(MeasuredHeightEntry {
+                    block_idx,
+                    generation: block_arc.generation,
+                    height_px: measured_height,
+                });
+            }
             running_y += f64::from(measured_height);
             block_idx += 1;
         }
 
-        // Apply synchronous measured heights back to the BlockSumTree for exact scrollbar stability.
-        for (idx, generation, height) in measured_updates {
-            let _ = doc.apply_measured_height(idx, generation, height);
-        }
-
-        (visible_start..block_idx, block_rects, caret_visible)
+        (
+            visible_start..block_idx,
+            block_rects,
+            measured_heights,
+            caret_visible,
+        )
     }
 
     fn push_selected_bg_placeholder(&mut self, is_selected: bool, block_y: f32) -> Option<usize> {
@@ -871,7 +898,7 @@ where
 
     fn render_block_by_type(
         &mut self,
-        doc: &DocumentBuffer,
+        doc: &DocumentSnapshot,
         block: &folio_core::Block,
         state: &BlockPassState,
     ) -> f32 {
@@ -1242,7 +1269,7 @@ where
 
     fn render_numbered_block(
         &mut self,
-        doc: &DocumentBuffer,
+        doc: &DocumentSnapshot,
         block: &folio_core::Block,
         state: &BlockPassState,
     ) -> f32 {

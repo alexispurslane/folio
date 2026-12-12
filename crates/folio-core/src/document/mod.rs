@@ -315,6 +315,28 @@ macro_rules! delegate_sum_tree_queries {
             self.iter_blocks(0..self.block_count())
                 .position(|b| b.id == block_id)
         }
+
+        /// Computes the 1-based ordinal for a `NumberedItem` at `block_idx` from contiguous neighbors.
+        pub fn numbered_ordinal(&self, block_idx: usize) -> usize {
+            if block_idx >= self.block_count()
+                || !matches!(self.block(block_idx).data, BlockData::NumberedItem { .. })
+            {
+                return 0;
+            }
+            let mut ord = 1usize;
+            let mut i = block_idx;
+            while i > 0 && matches!(self.block(i - 1).data, BlockData::NumberedItem { .. }) {
+                ord += 1;
+                i -= 1;
+            }
+            ord
+        }
+
+        pub fn clamp_pos(&self, pos: DocPos) -> DocPos {
+            let b = pos.block.min(self.block_count().saturating_sub(1));
+            let off = self.block(b).data.floor_char_boundary(pos.offset);
+            DocPos::new(b, off)
+        }
     };
 }
 
@@ -337,6 +359,12 @@ impl DocumentSnapshot {
     #[inline]
     pub fn buffer_id(&self) -> u64 {
         self.buffer_id
+    }
+
+    /// Document content version at the time this snapshot was captured.
+    #[inline]
+    pub fn version(&self) -> u64 {
+        self.version
     }
 
     /// Borrowed view of the underlying persistent `BlockSumTree` for off-thread structural sharing.
@@ -787,22 +815,6 @@ impl DocumentBuffer {
         }
     }
 
-    /// Computes the 1-based ordinal for a `NumberedItem` at `block_idx` from contiguous neighbors.
-    pub fn numbered_ordinal(&self, block_idx: usize) -> usize {
-        if block_idx >= self.block_count()
-            || !matches!(self.block(block_idx).data, BlockData::NumberedItem { .. })
-        {
-            return 0;
-        }
-        let mut ord = 1usize;
-        let mut i = block_idx;
-        while i > 0 && matches!(self.block(i - 1).data, BlockData::NumberedItem { .. }) {
-            ord += 1;
-            i -= 1;
-        }
-        ord
-    }
-
     pub fn block_rope(&self, block_idx: usize) -> Cow<'_, Rope> {
         self.block(block_idx).data.editable_rope()
     }
@@ -818,12 +830,6 @@ impl DocumentBuffer {
     pub fn end_pos(&self) -> DocPos {
         let last = self.block_count().saturating_sub(1);
         DocPos::new(last, self.block_text_len(last))
-    }
-
-    pub fn clamp_pos(&self, pos: DocPos) -> DocPos {
-        let b = pos.block.min(self.block_count().saturating_sub(1));
-        let off = self.block(b).data.floor_char_boundary(pos.offset);
-        DocPos::new(b, off)
     }
 
     /// Commits transient raw-edit text on `block_idx` when focus leaves a `Table` or `Image`.
@@ -962,6 +968,18 @@ impl DocumentBuffer {
         }
         self.tree = next_tree;
         true
+    }
+
+    /// Applies a batch of generation-guarded measured pixel heights in one O(k log B) pass,
+    /// returning how many blocks changed height state.
+    pub fn apply_measured_heights(&mut self, entries: &[MeasuredHeightEntry]) -> usize {
+        if let Some((next_tree, applied)) = self.tree.with_batch_heights(entries)
+            && applied > 0
+        {
+            self.tree = next_tree;
+            return applied;
+        }
+        0
     }
 
     /// Applies a measured pixel height in O(log B) without copying block text bytes,

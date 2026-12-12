@@ -24,7 +24,7 @@ use crate::render_list::{
     CitationFrameCtx, DOCUMENT_TOP_PADDING_PX, DocumentFrameParams, FocusDimmingMode,
     FrameRenderResources, PaneSurface, SearchHighlightOverlay, SpellFrameParams, UiBlockCache,
     VisibleBlockRect, VisibleCitationRect, VisibleImageRect, VisibleLinkRect, VisibleMetadataRect,
-    VisibleVideoRect, build_document_frame_with_citations,
+    VisibleVideoRect, build_document_frame_from_snapshot,
 };
 use crate::search_worker::{SearchWorker, SharedSearchCache};
 use crate::theme::PaperTheme;
@@ -32,8 +32,9 @@ use crate::wgpu_doc::{DocumentPrimitive, SharedGlyphAtlas};
 use arc_swap::ArcSwap;
 use folio_cite::{CitationWorker, SharedCitationCache};
 use folio_core::{
-    CitationTrigger, DocPos, DocumentBuffer, DocumentIndexHub, EditOrigin, EditorCommand,
-    EditorSession, KeyPrefix, KeymapDispatcher, KeymapMode, SharedDocument, resolve_citation_label,
+    CitationTrigger, DocPos, DocumentBuffer, DocumentIndexHub, DocumentSnapshot, EditorCommand,
+    EditorSession, KeyPrefix, KeymapDispatcher, KeymapMode, SharedDocument, TreeWriteback,
+    resolve_citation_label,
 };
 use folio_spell::{
     ActiveWordGhost, CheckContext, SharedSpellCache, SpellDictionary, SpellWorker, WordGhostInput,
@@ -817,26 +818,25 @@ where
         };
 
         let doc_id = tab.doc_id;
-        let prepared = doc_handle.edit(EditOrigin::DerivedLayout, |doc| {
-            build_document_frame_with_citations(
-                doc,
-                &tab.session,
-                FrameRenderResources {
-                    layout_engine: &mut layout_engine,
-                    math_engine: self.services.math.as_ref(),
-                    atlas: &mut atlas,
-                    block_cache: &self.services.block_cache,
+        let snap = doc_handle.snapshot();
+        let prepared = build_document_frame_from_snapshot(
+            &snap,
+            &tab.session,
+            FrameRenderResources {
+                layout_engine: &mut layout_engine,
+                math_engine: self.services.math.as_ref(),
+                atlas: &mut atlas,
+                block_cache: &self.services.block_cache,
+            },
+            &params,
+            CitationFrameCtx {
+                doc_id,
+                cache: Some(&self.services.citation_cache),
+                resolve: |items: &[folio_core::CitationToken]| {
+                    resolve_citation_label(items, &labels)
                 },
-                &params,
-                CitationFrameCtx {
-                    doc_id,
-                    cache: Some(&self.services.citation_cache),
-                    resolve: |items: &[folio_core::CitationToken]| {
-                        resolve_citation_label(items, &labels)
-                    },
-                },
-            )
-        });
+            },
+        );
         if self.services.index_hub.active_doc_id() == doc_id {
             self.services
                 .index_hub
@@ -853,7 +853,7 @@ where
             tab.last_selection_rect = prepared.selection_viewport_rect;
             tab.images_layout_epoch = tab.images_layout_epoch.wrapping_add(1);
         }
-        let comment_sig = compute_comment_anchors_sig(&doc_handle, &prepared.block_rects);
+        let comment_sig = compute_comment_anchors_sig(&snap, &prepared.block_rects);
         tab.visible_blocks = prepared.block_rects;
         tab.visible_citations = prepared.citation_rects;
         tab.visible_links = prepared.link_rects;
@@ -877,6 +877,10 @@ where
         drop(atlas);
         drop(layout_engine);
         drop(tab);
+        if !prepared.measured_heights.is_empty() {
+            let wb = TreeWriteback::heights(doc_id, &snap, None, prepared.measured_heights);
+            let _ = self.services.index_hub.writeback_sender().send(wb);
+        }
         if let Some(epoch) = new_layout_epoch {
             self.services.notify_layout_epoch(epoch);
         }
@@ -896,31 +900,29 @@ where
 }
 
 fn compute_comment_anchors_sig(
-    doc_handle: &SharedDocument,
+    doc: &DocumentSnapshot,
     block_rects: &[VisibleBlockRect],
 ) -> u64 {
-    doc_handle.read(|doc| {
-        let mut h: u64 = 0;
-        let total = doc.block_count();
-        for br in block_rects {
-            if br.block_idx >= total {
-                continue;
-            }
-            let b = doc.block(br.block_idx);
-            let ann = doc.block_annotations_or_empty(b.id);
-            if ann.comments().is_empty() {
-                continue;
-            }
-            h = h
-                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                .wrapping_add(b.id)
-                .wrapping_add(doc.version())
-                .wrapping_add(ann.comments().len() as u64)
-                .wrapping_add(u64::from(br.y.round().to_bits()))
-                .wrapping_add(u64::from((br.x + br.width).round().to_bits()));
+    let mut h: u64 = 0;
+    let total = doc.block_count();
+    for br in block_rects {
+        if br.block_idx >= total {
+            continue;
         }
-        h
-    })
+        let b = doc.block(br.block_idx);
+        let ann = doc.block_annotations_or_empty(b.id);
+        if ann.comments().is_empty() {
+            continue;
+        }
+        h = h
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .wrapping_add(b.id)
+            .wrapping_add(doc.version())
+            .wrapping_add(ann.comments().len() as u64)
+            .wrapping_add(u64::from(br.y.round().to_bits()))
+            .wrapping_add(u64::from((br.x + br.width).round().to_bits()));
+    }
+    h
 }
 
 impl<'a, Message: 'a, Theme: 'a, Renderer> From<DocumentWidget<Message>>
