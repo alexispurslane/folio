@@ -3,6 +3,8 @@ use super::block_text::BlockText;
 use super::flags::{
     BlockAnnotations, BlockComment, BlockFlags, write_block_annotations_markdown,
 };
+use super::script::TitlePageMeta;
+use super::script_md::write_title_page_frontmatter;
 use super::{DocumentBuffer, DocumentSnapshot, alloc_block_generation_batch};
 use crate::block_eval::BlockEvalPool;
 use crate::sum_tree::BlockSumTree;
@@ -22,6 +24,8 @@ const PARALLEL_EXPORT_MIN_BLOCKS: usize = 4_096;
 pub struct FolioDocumentFile {
     pub format: String,
     pub version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_page: Option<TitlePageMeta>,
     pub blocks: Vec<FolioBlockRecord>,
 }
 
@@ -61,7 +65,7 @@ impl<'de> Deserialize<'de> for FolioBlockRecord {
             .get("type")
             .and_then(serde_json::Value::as_str)
             .is_some_and(|t| t.eq_ignore_ascii_case("todo"));
-        let data = if is_legacy_todo {
+        let mut data = if is_legacy_todo {
             let legacy_note = raw
                 .get("text")
                 .and_then(serde_json::Value::as_str)
@@ -77,6 +81,7 @@ impl<'de> Deserialize<'de> for FolioBlockRecord {
             serde_json::from_value(serde_json::Value::Object(raw))
                 .map_err(serde::de::Error::custom)?
         };
+        data.sanitize_script_dual();
 
         Ok(Self {
             id,
@@ -91,6 +96,8 @@ impl<'de> Deserialize<'de> for FolioBlockRecord {
 struct BorrowedFolioDocumentFile<'a> {
     format: &'static str,
     version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title_page: Option<&'a TitlePageMeta>,
     blocks: Vec<BorrowedFolioBlockRecord<'a>>,
 }
 
@@ -169,7 +176,9 @@ impl DocumentBuffer {
             BlockSumTree::from_block_chunks(block_chunks)
         };
 
-        Ok(Self::from_tree(tree, annotations, next_id))
+        let mut doc = Self::from_tree(tree, annotations, next_id);
+        doc.set_title_page_initial(parsed.title_page);
+        Ok(doc)
     }
 
     /// Serializes the document to native `.folio` pretty JSON preserving all typed blocks,
@@ -190,6 +199,7 @@ impl DocumentBuffer {
         let file = BorrowedFolioDocumentFile {
             format: "folio",
             version: FOLIO_FILE_VERSION,
+            title_page: self.title_page(),
             blocks,
         };
         serde_json::to_string_pretty(&file)
@@ -271,13 +281,15 @@ struct AssignedJsonRecord {
     id: u64,
     data: BlockData,
     annotations: BlockAnnotations,
+    omitted: bool,
 }
 
 fn assign_unique_record_ids(records: Vec<FolioBlockRecord>) -> (Vec<AssignedJsonRecord>, u64) {
     let mut next_id = 1u64;
     let mut used_ids = HashSet::with_capacity(records.len());
     let mut out = Vec::with_capacity(records.len());
-    for rec in records {
+    for mut rec in records {
+        rec.data.sanitize_script_dual();
         let id = if rec.id != 0 && used_ids.insert(rec.id) {
             rec.id
         } else {
@@ -287,10 +299,13 @@ fn assign_unique_record_ids(records: Vec<FolioBlockRecord>) -> (Vec<AssignedJson
             next_id
         };
         next_id = next_id.max(id + 1);
+        let annotations = BlockAnnotations::from_parts(rec.flags, rec.comments);
+        let omitted = annotations.flags().contains(BlockFlags::OMITTED);
         out.push(AssignedJsonRecord {
             id,
             data: rec.data,
-            annotations: BlockAnnotations::from_parts(rec.flags, rec.comments),
+            annotations,
+            omitted,
         });
     }
     (out, next_id)
@@ -309,24 +324,33 @@ fn build_json_block_arcs(records: Vec<AssignedJsonRecord>, base_gen: u64) -> Vec
                 word_count,
                 height_state: HeightState::Estimated(est),
                 generation: base_gen + i as u64,
+                omitted: rec.omitted,
             })
         })
         .collect()
 }
 
 fn format_leading_metadata_markdown(snapshot: &DocumentSnapshot) -> Option<String> {
-    let meta_idx = snapshot.metadata_block_index()?;
-    let b = snapshot.block(meta_idx);
-    let mut out = String::new();
-    b.data.write_markdown(0, &mut out);
-    let ann = snapshot.block_annotations_or_empty(b.id);
-    if !ann.is_empty() {
-        out.push('\n');
-        write_block_annotations_markdown(ann, &mut out);
-        if out.ends_with('\n') {
-            out.pop();
+    if let Some(meta_idx) = snapshot.metadata_block_index() {
+        let b = snapshot.block(meta_idx);
+        let mut out = String::new();
+        b.data.write_markdown(0, &mut out);
+        let ann = snapshot.block_annotations_or_empty(b.id);
+        if !ann.is_empty() {
+            out.push('\n');
+            write_block_annotations_markdown(ann, &mut out);
+            if out.ends_with('\n') {
+                out.pop();
+            }
         }
+        return Some(out);
     }
+    let tp = snapshot.title_page()?;
+    if tp.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    write_title_page_frontmatter(tp, &mut out);
     Some(out)
 }
 

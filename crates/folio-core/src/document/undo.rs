@@ -3,7 +3,7 @@
 
 use super::block::{Block, BlockData, DocPos, HeightState};
 use super::block_text::BlockText;
-use super::flags::BlockAnnotations;
+use super::flags::{AnnotatedBlock, BlockAnnotations, BlockFlags};
 use super::{BlockContentChange, DocumentBuffer, EditOutcome, alloc_block_generation};
 use std::ops::Range;
 use std::sync::Arc;
@@ -38,6 +38,12 @@ pub(super) enum BlockUndoOp {
     ReplaceBlockData {
         block_idx: usize,
         old_data: BlockData,
+    },
+    ReplaceBlockAndAnnotations {
+        block_idx: usize,
+        block_id: u64,
+        old_data: BlockData,
+        old_annotations: BlockAnnotations,
     },
     SpliceBlocks {
         start: usize,
@@ -256,6 +262,46 @@ impl DocumentBuffer {
         }
     }
 
+    /// Replaces both `block_idx`'s payload and its [`BlockAnnotations`] in ONE atomic undoable
+    /// step while preserving its durable `BlockId`.
+    pub(super) fn replace_block_and_annotations_with_undo(
+        &mut self,
+        block_idx: usize,
+        next: AnnotatedBlock,
+        cursors: (DocPos, DocPos),
+    ) -> EditOutcome {
+        let (cursor_before, cursor_after) = cursors;
+        if block_idx >= self.block_count() {
+            return EditOutcome {
+                version: self.version,
+                dirty_blocks: 0..0,
+                new_cursor: self.clamp_pos(cursor_before),
+            };
+        }
+        next.annotations.check_invariants();
+        let cursor_before = self.clamp_pos(cursor_before);
+        self.undo_cursor = None;
+        self.redo_indices.clear();
+        let (block_id, old_data, old_annotations) =
+            self.apply_replace_block_and_annotations(block_idx, next.data, next.annotations);
+        let clamped_after = self.clamp_pos(cursor_after);
+        self.undo_log.push(UndoRecord {
+            op: BlockUndoOp::ReplaceBlockAndAnnotations {
+                block_idx,
+                block_id,
+                old_data,
+                old_annotations,
+            },
+            cursor_before,
+            cursor_after: clamped_after,
+        });
+        EditOutcome {
+            version: self.version,
+            dirty_blocks: block_idx..(block_idx + 1),
+            new_cursor: clamped_after,
+        }
+    }
+
     /// Reorders existing `Arc<Block>` nodes inside `start..(start + from_offsets.len())` by
     /// permutation without cloning payloads, minting IDs, bumping generations, or touching
     /// stored annotations.
@@ -352,7 +398,8 @@ impl DocumentBuffer {
         }
     }
 
-    fn apply_replace_block_data(&mut self, block_idx: usize, new_data: BlockData) -> BlockData {
+    fn apply_replace_block_data(&mut self, block_idx: usize, mut new_data: BlockData) -> BlockData {
+        new_data.sanitize_script_dual();
         let word_count = new_data.count_words();
         let est = new_data.estimate_height_px();
         let next_gen = alloc_block_generation();
@@ -374,6 +421,40 @@ impl DocumentBuffer {
         }
         self.record_mutation(block_idx, 1, 1);
         old_data
+    }
+
+    fn apply_replace_block_and_annotations(
+        &mut self,
+        block_idx: usize,
+        mut new_data: BlockData,
+        new_annotations: BlockAnnotations,
+    ) -> (u64, BlockData, BlockAnnotations) {
+        new_data.sanitize_script_dual();
+        let block_id = self.block(block_idx).id;
+        let old_annotations = self.block_annotations_or_empty(block_id).clone();
+        let now_omitted = new_annotations.flags().contains(BlockFlags::OMITTED);
+        self.set_stored_annotations(block_id, new_annotations);
+        let word_count = new_data.count_words();
+        let est = new_data.estimate_height_px();
+        let next_gen = alloc_block_generation();
+        let (changed, old_data) = self
+            .tree
+            .update_at(block_idx, |b| {
+                let changed = b.data != new_data;
+                let prev = std::mem::replace(&mut b.data, new_data);
+                b.word_count = word_count;
+                b.height_state = HeightState::Estimated(est);
+                b.generation = next_gen;
+                b.omitted = now_omitted;
+                (changed, prev)
+            })
+            .expect("block index in bounds");
+        if changed {
+            self.pending_content_changes
+                .push(BlockContentChange::BlockRemoved { block_id });
+        }
+        self.record_mutation(block_idx, 1, 1);
+        (block_id, old_data, old_annotations)
     }
 
     fn apply_permute_span(&mut self, start: usize, from_offsets: &[usize]) {
@@ -412,20 +493,24 @@ impl DocumentBuffer {
 
         let mut new_nodes = Vec::with_capacity(inserted.len());
         for entry in inserted {
-            let word_count = entry.data.count_words();
-            let est = entry.data.estimate_height_px();
+            let mut data = entry.data.clone();
+            data.sanitize_script_dual();
+            let word_count = data.count_words();
+            let est = data.estimate_height_px();
             self.next_id = self.next_id.max(entry.id + 1);
             let generation = alloc_block_generation();
+            let omitted = entry.annotations.flags().contains(BlockFlags::OMITTED);
             if !entry.annotations.is_empty() {
                 Arc::make_mut(&mut self.annotations)
                     .insert(entry.id, entry.annotations.clone());
             }
             new_nodes.push(Arc::new(Block {
                 id: entry.id,
-                data: entry.data.clone(),
+                data,
                 word_count,
                 height_state: HeightState::Estimated(est),
                 generation,
+                omitted,
             }));
         }
 
@@ -447,6 +532,7 @@ impl DocumentBuffer {
                     word_count: 0,
                     height_state: HeightState::Estimated(est),
                     generation,
+                    omitted: false,
                 }),
             );
         }
@@ -550,6 +636,31 @@ impl DocumentBuffer {
                     b..(b + 1),
                 )
             }
+            BlockUndoOp::ReplaceBlockAndAnnotations {
+                block_idx,
+                block_id,
+                old_data,
+                old_annotations,
+            } => {
+                let b = self
+                    .block_index_by_id(*block_id, Some(*block_idx))
+                    .unwrap_or_else(|| (*block_idx).min(self.block_count().saturating_sub(1)));
+                let (actual_id, cur_data, cur_annotations) = self
+                    .apply_replace_block_and_annotations(
+                        b,
+                        old_data.clone(),
+                        old_annotations.clone(),
+                    );
+                (
+                    BlockUndoOp::ReplaceBlockAndAnnotations {
+                        block_idx: b,
+                        block_id: actual_id,
+                        old_data: cur_data,
+                        old_annotations: cur_annotations,
+                    },
+                    b..(b + 1),
+                )
+            }
             BlockUndoOp::SpliceBlocks {
                 start,
                 removed,
@@ -569,7 +680,12 @@ impl DocumentBuffer {
             BlockUndoOp::UpdateBlockAnnotations { block_id, before } => {
                 let cur = self.block_annotations_or_empty(*block_id).clone();
                 let dirty = if let Some(b_idx) = self.block_index_by_id(*block_id, None) {
+                    let prev_omitted = cur.flags().contains(BlockFlags::OMITTED);
+                    let next_omitted = before.flags().contains(BlockFlags::OMITTED);
                     self.set_stored_annotations(*block_id, before.clone());
+                    if prev_omitted != next_omitted {
+                        self.sync_block_omitted_mirror(b_idx, next_omitted);
+                    }
                     self.record_mutation(b_idx, 1, 1);
                     b_idx..(b_idx + 1)
                 } else {
@@ -583,6 +699,14 @@ impl DocumentBuffer {
                     dirty,
                 )
             }
+            BlockUndoOp::MoveBlock { .. }
+            | BlockUndoOp::MoveBlockRange { .. }
+            | BlockUndoOp::PermuteSpan { .. } => self.apply_inverse_reorder(op),
+        }
+    }
+
+    fn apply_inverse_reorder(&mut self, op: &BlockUndoOp) -> (BlockUndoOp, Range<usize>) {
+        match op {
             BlockUndoOp::MoveBlock { from, to } => {
                 let len = self.block_count();
                 let cur_from = (*to).min(len.saturating_sub(1));
@@ -645,6 +769,7 @@ impl DocumentBuffer {
                     s..(s + len).min(self.block_count()),
                 )
             }
+            _ => unreachable!("apply_inverse_reorder called on non-reorder op"),
         }
     }
 }

@@ -241,7 +241,7 @@ fn is_safe_flow_yaml_scalar(value: &str) -> bool {
         && !value.contains('}')
 }
 
-fn write_yaml_scalar(value: &str, out: &mut String) {
+pub(super) fn write_yaml_scalar(value: &str, out: &mut String) {
     if is_safe_plain_yaml_scalar(value) {
         out.push_str(value);
     } else {
@@ -271,14 +271,38 @@ fn write_yaml_double_quoted(value: &str, out: &mut String) {
 /// the metadata block so flags and margin comments on it round-trip losslessly while keeping
 /// line 1 strictly `---` for standard Markdown tools.
 pub fn split_leading_frontmatter(md: &str) -> (Option<AnnotatedBlock>, &str) {
-    let source = md.strip_prefix('\u{feff}').unwrap_or(md);
-    let Some(after_open) = strip_frontmatter_fence_line(source, "---") else {
+    let Some((raw_yaml, rest)) = split_frontmatter_fence_body(md) else {
+        return (None, md);
+    };
+    let Some(meta) = parse_yaml_frontmatter(raw_yaml) else {
         return (None, md);
     };
 
-    let mut pos = 0usize;
-    let mut close_span: Option<(usize, usize)> = None;
+    let (annotations, remaining) = consume_trailing_frontmatter_annotations(rest);
+    let block = AnnotatedBlock::annotated(BlockData::DocumentMetadata(Box::new(meta)), annotations);
+    (Some(block), remaining)
+}
+
+pub(super) fn split_frontmatter_fence_body(md: &str) -> Option<(&str, &str)> {
+    let source = md.strip_prefix('\u{feff}').unwrap_or(md);
+    let after_open = strip_frontmatter_fence_line(source, "---")?;
+    let (body_end, after_close) = find_frontmatter_close_span(after_open)?;
+    Some((&after_open[..body_end], &after_open[after_close..]))
+}
+
+pub(super) fn strip_frontmatter_fence_line<'a>(s: &'a str, fence: &str) -> Option<&'a str> {
+    let line_end = s.find('\n')?;
+    let first_line = s[..line_end].strip_suffix('\r').unwrap_or(&s[..line_end]);
+    if first_line.trim() == fence {
+        Some(&s[line_end + 1..])
+    } else {
+        None
+    }
+}
+
+pub(super) fn find_frontmatter_close_span(after_open: &str) -> Option<(usize, usize)> {
     let bytes = after_open.as_bytes();
+    let mut pos = 0usize;
     while pos <= bytes.len() {
         let line_end = bytes[pos..]
             .iter()
@@ -293,37 +317,14 @@ pub fn split_leading_frontmatter(md: &str) -> (Option<AnnotatedBlock>, &str) {
         };
         let trimmed = line.trim();
         if trimmed == "---" || trimmed == "..." {
-            close_span = Some((pos, next_pos));
-            break;
+            return Some((pos, next_pos));
         }
         if line_end == bytes.len() {
             break;
         }
         pos = next_pos;
     }
-
-    let Some((body_end, after_close)) = close_span else {
-        return (None, md);
-    };
-    let raw_yaml = &after_open[..body_end];
-    let Some(meta) = parse_yaml_frontmatter(raw_yaml) else {
-        return (None, md);
-    };
-
-    let rest = &after_open[after_close..];
-    let (annotations, remaining) = consume_trailing_frontmatter_annotations(rest);
-    let block = AnnotatedBlock::annotated(BlockData::DocumentMetadata(Box::new(meta)), annotations);
-    (Some(block), remaining)
-}
-
-fn strip_frontmatter_fence_line<'a>(s: &'a str, fence: &str) -> Option<&'a str> {
-    let line_end = s.find('\n')?;
-    let first_line = s[..line_end].strip_suffix('\r').unwrap_or(&s[..line_end]);
-    if first_line.trim() == fence {
-        Some(&s[line_end + 1..])
-    } else {
-        None
-    }
+    None
 }
 
 fn consume_trailing_frontmatter_annotations(rest: &str) -> (super::flags::BlockAnnotations, &str) {
@@ -407,7 +408,7 @@ pub fn parse_yaml_frontmatter(raw_yaml: &str) -> Option<DocumentMetadata> {
     Some(meta)
 }
 
-fn split_yaml_mapping_line(line: &str) -> Option<(&str, &str)> {
+pub(super) fn split_yaml_mapping_line(line: &str) -> Option<(&str, &str)> {
     if line.starts_with(' ') || line.starts_with('\t') {
         return None;
     }
@@ -588,7 +589,7 @@ fn parse_yaml_flow_list(s: &str) -> Option<Vec<String>> {
     Some(items)
 }
 
-fn parse_yaml_scalar(raw: &str) -> String {
+pub(super) fn parse_yaml_scalar(raw: &str) -> String {
     if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
         return unescape_yaml_double_quoted(&raw[1..raw.len() - 1]);
     }

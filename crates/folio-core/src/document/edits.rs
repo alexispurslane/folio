@@ -144,7 +144,8 @@ impl DocumentBuffer {
         let cursor_after: DocPos = if head_text.len_bytes() == 0
             && tail_text.len_bytes() == 0
             && (replacement.contains("<!-- folio:flags ")
-                || replacement.contains("<!-- folio:comment "))
+                || replacement.contains("<!-- folio:comment ")
+                || replacement.contains("<!-- folio:block "))
         {
             let parsed = parse_markdown_to_annotated_blocks_sequential(replacement);
             let last_idx = parsed.len().saturating_sub(1);
@@ -239,6 +240,10 @@ impl DocumentBuffer {
 
         if data.allows_internal_newlines() {
             return self.replace_range(pos..pos, "\n", pos);
+        }
+
+        if data.is_script() {
+            return self.smart_enter_script(block_idx, pos);
         }
 
         if let Some(outcome) = self.try_enter_block_shortcut(block_idx, &data, pos) {
@@ -439,6 +444,12 @@ impl DocumentBuffer {
         if pos.offset > 0 {
             let prev = data.editable_block_text().prev_char_boundary(pos.offset);
             return self.replace_range(DocPos::new(b_idx, prev)..pos, "", pos);
+        }
+
+        if let BlockData::Script { kind, ref text, .. } = data
+            && text.len_bytes() == 0
+        {
+            return self.smart_backspace_empty_script(b_idx, kind, pos);
         }
 
         if matches!(
@@ -677,6 +688,9 @@ impl DocumentBuffer {
         let pos = self.clamp_pos(pos);
         if pos.offset > 16 {
             return None;
+        }
+        if let Some(outcome) = self.try_scene_heading_prefix_shortcut(pos) {
+            return Some(outcome);
         }
         let (target, strip_len, remainder) = match &self.block(pos.block).data {
             BlockData::Quote { text } => {

@@ -1398,6 +1398,7 @@ dependencies = [
  "flate2",
  "nucleo-matcher",
  "papaya",
+ "proptest",
  "pulldown-cmark",
  "regex",
  "ropey",

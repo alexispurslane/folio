@@ -19,6 +19,9 @@ mod flags;
 mod inline_format;
 mod markdown_blocks;
 mod metadata;
+mod script;
+mod script_edits;
+mod script_md;
 mod serialization;
 mod text_utils;
 mod undo;
@@ -44,6 +47,7 @@ pub use metadata::{
     DOCUMENT_METADATA_HEIGHT_PX, DocumentMetadata, DocumentMetadataField, parse_yaml_frontmatter,
     split_leading_frontmatter, write_yaml_frontmatter,
 };
+pub use script::{ScriptElementKind, TitlePageMeta};
 pub use serialization::{FOLIO_FILE_VERSION, FolioBlockRecord, FolioDocumentFile};
 pub use video_md::{format_video_markdown, is_video_path, parse_video_markdown};
 pub use text_utils::{
@@ -257,6 +261,34 @@ macro_rules! delegate_sum_tree_queries {
             self.tree.collect_heading_locs()
         }
 
+        pub fn script_block_count(&self) -> usize {
+            self.tree.script_block_count()
+        }
+
+        pub fn scene_heading_count(&self) -> usize {
+            self.tree.scene_heading_count()
+        }
+
+        pub fn omitted_height_px(&self) -> f64 {
+            self.tree.omitted_height_px()
+        }
+
+        pub fn omitted_height_before(&self, block_idx: usize) -> f64 {
+            self.tree.omitted_height_before(block_idx)
+        }
+
+        pub fn non_omitted_height_between(&self, start_idx: usize, end_idx: usize) -> f64 {
+            self.tree.non_omitted_height_between(start_idx, end_idx)
+        }
+
+        pub fn nth_scene_heading_index(&self, n: usize) -> Option<usize> {
+            self.tree.nth_scene_heading_index(n)
+        }
+
+        pub fn next_scene_heading_after(&self, block_idx: usize) -> Option<usize> {
+            self.tree.next_scene_heading_after(block_idx)
+        }
+
         pub fn total_height(&self) -> f64 {
             self.tree.total_height()
         }
@@ -349,6 +381,7 @@ pub struct DocumentSnapshot {
     next_id: u64,
     tree: BlockSumTree,
     annotations: Arc<BTreeMap<u64, BlockAnnotations>>,
+    title_page: Arc<Option<TitlePageMeta>>,
     recent_deltas: Arc<Vec<BlockDelta>>,
 }
 
@@ -383,6 +416,10 @@ impl DocumentSnapshot {
     #[inline]
     pub const fn next_id(&self) -> u64 {
         self.next_id
+    }
+
+    pub fn title_page(&self) -> Option<&TitlePageMeta> {
+        self.title_page.as_ref().as_ref()
     }
 
     /// Returns the exact contiguous `BlockDelta` slice from `from_version` to `self.version`,
@@ -432,6 +469,7 @@ pub struct DocumentBuffer {
     buffer_id: u64,
     tree: BlockSumTree,
     annotations: Arc<BTreeMap<u64, BlockAnnotations>>,
+    title_page: Arc<Option<TitlePageMeta>>,
     version: u64,
     next_id: u64,
     undo_log: Vec<UndoRecord>,
@@ -451,6 +489,7 @@ impl DocumentBuffer {
             buffer_id: alloc_buffer_id(),
             tree,
             annotations: Arc::new(annotations),
+            title_page: Arc::new(None),
             version: 1,
             next_id,
             undo_log: Vec::new(),
@@ -545,14 +584,23 @@ impl DocumentBuffer {
     /// Parses standard Markdown text into a typed two-level persistent block document,
     /// fusing parallel parsing, block metadata extraction, and SumTree leaf building on large files.
     pub fn from_markdown(md: &str) -> Self {
-        let (leading_meta, body_md) = metadata::split_leading_frontmatter(md);
+        let (title_page, md_after_tp) = script_md::split_leading_title_page_frontmatter(md);
+        let (leading_meta, body_md) = metadata::split_leading_frontmatter(md_after_tp);
         let workers = markdown_blocks::parallel_worker_count(body_md.len());
         if workers <= 1 {
-            return Self::from_annotated_blocks(parse_markdown_to_annotated_blocks_sequential(md));
+            let mut doc = Self::from_annotated_blocks(
+                parse_markdown_to_annotated_blocks_sequential(md_after_tp),
+            );
+            doc.set_title_page_initial(title_page);
+            return doc;
         }
         let slices = markdown_blocks::split_markdown_safe_chunks(body_md, workers);
         if slices.len() <= 1 {
-            return Self::from_annotated_blocks(parse_markdown_to_annotated_blocks_sequential(md));
+            let mut doc = Self::from_annotated_blocks(
+                parse_markdown_to_annotated_blocks_sequential(md_after_tp),
+            );
+            doc.set_title_page_initial(title_page);
+            return doc;
         }
 
         // Phase 1: Parse slices and compute block word counts, citations, and heights in parallel.
@@ -579,7 +627,9 @@ impl DocumentBuffer {
 
         let total: usize = prepared.iter().map(Vec::len).sum();
         if total == 0 {
-            return Self::from_blocks(Vec::new());
+            let mut doc = Self::from_blocks(Vec::new());
+            doc.set_title_page_initial(title_page);
+            return doc;
         }
         let base_gen = alloc_block_generation_batch(total as u64);
 
@@ -598,7 +648,9 @@ impl DocumentBuffer {
         let built = BlockEvalPool::global().map_parallel(assigned, |(id0, gen0, chunk)| {
             wrap_prepared_blocks(chunk, id0, gen0)
         });
-        Self::from_parallel_built_chunks(built, total)
+        let mut doc = Self::from_parallel_built_chunks(built, total);
+        doc.set_title_page_initial(title_page);
+        doc
     }
 
     pub fn buffer_id(&self) -> u64 {
@@ -607,6 +659,30 @@ impl DocumentBuffer {
 
     pub fn version(&self) -> u64 {
         self.version
+    }
+
+    pub fn title_page(&self) -> Option<&TitlePageMeta> {
+        self.title_page.as_ref().as_ref()
+    }
+
+    /// Sets or clears the optional document-level [`TitlePageMeta`], normalizing empty `Some`
+    /// metadata to `None`.
+    pub fn set_title_page(&mut self, meta: Option<TitlePageMeta>) {
+        let normalized = meta.filter(|m| !m.is_empty());
+        if *self.title_page != normalized {
+            self.title_page = Arc::new(normalized);
+            self.record_mutation(0, 0, 0);
+        }
+    }
+
+    pub(super) fn set_title_page_initial(&mut self, meta: Option<TitlePageMeta>) {
+        self.title_page = Arc::new(meta.filter(|m| !m.is_empty()));
+    }
+
+    pub(super) fn sync_block_omitted_mirror(&mut self, block_idx: usize, omitted: bool) {
+        self.tree.update_at(block_idx, |b| {
+            b.omitted = omitted;
+        });
     }
 
     delegate_sum_tree_queries!();
@@ -680,7 +756,12 @@ impl DocumentBuffer {
         let cursor_before = self.clamp_pos(cursor_before);
         self.undo_cursor = None;
         self.redo_indices.clear();
+        let prev_omitted = before.flags().contains(BlockFlags::OMITTED);
+        let next_omitted = after.flags().contains(BlockFlags::OMITTED);
         self.set_stored_annotations(block_id, after);
+        if prev_omitted != next_omitted {
+            self.sync_block_omitted_mirror(block_idx, next_omitted);
+        }
         self.record_mutation(block_idx, 1, 1);
         self.undo_log.push(UndoRecord {
             op: BlockUndoOp::UpdateBlockAnnotations { block_id, before },
@@ -870,6 +951,7 @@ impl DocumentBuffer {
             next_id: self.next_id,
             tree: self.tree.clone(),
             annotations: Arc::clone(&self.annotations),
+            title_page: Arc::clone(&self.title_page),
             recent_deltas: Arc::clone(&self.recent_deltas),
         }
     }
@@ -1030,6 +1112,21 @@ impl DocumentBuffer {
                 self.next_id
             );
             assert!(seen_ids.insert(b.id), "duplicate block id {} at {i}", b.id);
+            let expected_omitted = self
+                .block_annotations_or_empty(b.id)
+                .flags()
+                .contains(BlockFlags::OMITTED);
+            assert_eq!(
+                b.omitted, expected_omitted,
+                "omitted mirror mismatch at block {i} (id {}): stored {}, expected {expected_omitted}",
+                b.id, b.omitted
+            );
+            if let BlockData::Script { kind, dual, .. } = b.data {
+                assert!(
+                    !dual || kind == ScriptElementKind::Character,
+                    "invalid dual=true on non-Character screenplay block {i} ({kind:?})"
+                );
+            }
             let actual_words = b.data.count_words();
             assert_eq!(
                 b.word_count, actual_words,
@@ -1142,7 +1239,8 @@ struct PreparedBlock {
     est_height: f32,
 }
 
-fn prepare_block(block: AnnotatedBlock) -> PreparedBlock {
+fn prepare_block(mut block: AnnotatedBlock) -> PreparedBlock {
+    block.data.sanitize_script_dual();
     let word_count = block.data.count_words();
     let est_height = block.data.estimate_height_px();
     PreparedBlock {
@@ -1164,6 +1262,7 @@ fn wrap_prepared_blocks(
         .enumerate()
         .map(|(i, p)| {
             let id = base_id + i as u64;
+            let omitted = p.annotations.flags().contains(BlockFlags::OMITTED);
             if !p.annotations.is_empty() {
                 annotations.insert(id, p.annotations);
             }
@@ -1173,6 +1272,7 @@ fn wrap_prepared_blocks(
                 word_count: p.word_count,
                 height_state: HeightState::Estimated(p.est_height),
                 generation: base_gen + i as u64,
+                omitted,
             })
         })
         .collect();
@@ -1184,24 +1284,6 @@ fn build_block_arcs_and_annotations(
     base_id: u64,
     base_gen: u64,
 ) -> (Vec<Arc<Block>>, BTreeMap<u64, BlockAnnotations>) {
-    let mut annotations = BTreeMap::new();
-    let nodes = blocks
-        .into_iter()
-        .enumerate()
-        .map(|(i, block)| {
-            let id = base_id + i as u64;
-            let p = prepare_block(block);
-            if !p.annotations.is_empty() {
-                annotations.insert(id, p.annotations);
-            }
-            Arc::new(Block {
-                id,
-                data: p.data,
-                word_count: p.word_count,
-                height_state: HeightState::Estimated(p.est_height),
-                generation: base_gen + i as u64,
-            })
-        })
-        .collect();
-    (nodes, annotations)
+    let prepared: Vec<PreparedBlock> = blocks.into_iter().map(prepare_block).collect();
+    wrap_prepared_blocks(prepared, base_id, base_gen)
 }

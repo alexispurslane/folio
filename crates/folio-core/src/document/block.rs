@@ -1,6 +1,7 @@
 use super::block_text::BlockText;
 use super::markdown_blocks::{is_gfm_separator_row, split_pipe_row};
 use super::metadata::{DOCUMENT_METADATA_HEIGHT_PX, DocumentMetadata, write_yaml_frontmatter};
+use super::script::ScriptElementKind;
 use super::text_utils::{count_words_str, estimate_block_height_px};
 use ropey::Rope;
 use serde::{Deserialize, Serialize};
@@ -20,7 +21,8 @@ macro_rules! match_primary_block_text {
             | Self::NumberedItem { text }
             | Self::Quote { text }
             | Self::Callout { text, .. }
-            | Self::BibliographyEntry { text, .. } => Some(text),
+            | Self::BibliographyEntry { text, .. }
+            | Self::Script { text, .. } => Some(text),
             Self::Code { code, .. } => Some(code),
             Self::Latex { tex } => Some(tex),
             Self::Image { .. }
@@ -126,6 +128,13 @@ pub enum BlockType {
     Divider,
     DocumentMetadata,
     BibliographyEntry,
+    SceneHeading,
+    Action,
+    Character,
+    Parenthetical,
+    Dialogue,
+    Transition,
+    Shot,
 }
 
 impl BlockType {
@@ -137,6 +146,20 @@ impl BlockType {
             Self::CalloutImportant => Some(CalloutKind::Important),
             Self::CalloutWarning => Some(CalloutKind::Warning),
             Self::CalloutCaution => Some(CalloutKind::Caution),
+            _ => None,
+        }
+    }
+
+    /// Returns the `ScriptElementKind` when this block type is one of the 7 screenplay kinds.
+    pub const fn script_kind(self) -> Option<ScriptElementKind> {
+        match self {
+            Self::SceneHeading => Some(ScriptElementKind::SceneHeading),
+            Self::Action => Some(ScriptElementKind::Action),
+            Self::Character => Some(ScriptElementKind::Character),
+            Self::Parenthetical => Some(ScriptElementKind::Parenthetical),
+            Self::Dialogue => Some(ScriptElementKind::Dialogue),
+            Self::Transition => Some(ScriptElementKind::Transition),
+            Self::Shot => Some(ScriptElementKind::Shot),
             _ => None,
         }
     }
@@ -219,6 +242,13 @@ impl BlockType {
             Self::Divider => "Divider",
             Self::DocumentMetadata => "Metadata",
             Self::BibliographyEntry => "Bibliography Entry",
+            Self::SceneHeading => "Scene Heading",
+            Self::Action => "Action",
+            Self::Character => "Character",
+            Self::Parenthetical => "Parenthetical",
+            Self::Dialogue => "Dialogue",
+            Self::Transition => "Transition",
+            Self::Shot => "Shot",
         }
     }
 
@@ -247,6 +277,13 @@ impl BlockType {
             Self::Divider => "—",
             Self::DocumentMetadata => "META",
             Self::BibliographyEntry => "BIB",
+            Self::SceneHeading => "SH",
+            Self::Action => "ACT",
+            Self::Character => "CHR",
+            Self::Parenthetical => "PAR",
+            Self::Dialogue => "DLG",
+            Self::Transition => "TRN",
+            Self::Shot => "SHT",
         }
     }
 
@@ -337,6 +374,17 @@ impl BlockType {
                 cite_key: String::new(),
                 text: BlockText::new(),
             },
+            Self::SceneHeading
+            | Self::Action
+            | Self::Character
+            | Self::Parenthetical
+            | Self::Dialogue
+            | Self::Transition
+            | Self::Shot => BlockData::Script {
+                kind: self.script_kind().expect("script kind"),
+                text: BlockText::new(),
+                dual: false,
+            },
         }
     }
 }
@@ -407,6 +455,12 @@ pub enum BlockData {
         #[serde(default)]
         text: BlockText,
     },
+    Script {
+        kind: ScriptElementKind,
+        text: BlockText,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        dual: bool,
+    },
 }
 
 impl BlockData {
@@ -472,6 +526,56 @@ impl BlockData {
         }
     }
 
+    pub fn script(kind: ScriptElementKind, s: impl AsRef<str>) -> Self {
+        Self::Script {
+            kind,
+            text: BlockText::from_str_slice(s.as_ref()),
+            dual: false,
+        }
+    }
+
+    pub fn script_dual_character(s: impl AsRef<str>) -> Self {
+        Self::Script {
+            kind: ScriptElementKind::Character,
+            text: BlockText::from_str_slice(s.as_ref()),
+            dual: true,
+        }
+    }
+
+    pub const fn is_script(&self) -> bool {
+        matches!(self, Self::Script { .. })
+    }
+
+    pub const fn script_kind(&self) -> Option<ScriptElementKind> {
+        match self {
+            Self::Script { kind, .. } => Some(*kind),
+            _ => None,
+        }
+    }
+
+    pub const fn is_dual_character(&self) -> bool {
+        matches!(
+            self,
+            Self::Script {
+                kind: ScriptElementKind::Character,
+                dual: true,
+                ..
+            }
+        )
+    }
+
+    pub fn is_text_bearing(&self) -> bool {
+        self.primary_block_text().is_some()
+    }
+
+    pub fn sanitize_script_dual(&mut self) {
+        if let Self::Script { kind, dual, .. } = self
+            && *kind != ScriptElementKind::Character
+        {
+            *dual = false;
+        }
+    }
+
     pub fn block_type(&self) -> BlockType {
         match self {
             Self::Text { .. } => BlockType::Text,
@@ -495,6 +599,7 @@ impl BlockData {
             Self::Divider => BlockType::Divider,
             Self::DocumentMetadata(_) => BlockType::DocumentMetadata,
             Self::BibliographyEntry { .. } => BlockType::BibliographyEntry,
+            Self::Script { kind, .. } => kind.block_type(),
         }
     }
 
@@ -507,6 +612,7 @@ impl BlockData {
                 | Self::NumberedItem { .. }
                 | Self::Quote { .. }
                 | Self::Callout { .. }
+                | Self::Script { .. }
         )
     }
 
@@ -521,7 +627,7 @@ impl BlockData {
         match_primary_block_text!(self)
     }
 
-    fn primary_block_text_mut(&mut self) -> Option<&mut BlockText> {
+    pub(super) fn primary_block_text_mut(&mut self) -> Option<&mut BlockText> {
         match_primary_block_text!(self)
     }
 
@@ -823,7 +929,7 @@ impl BlockData {
             | Self::Callout { text, .. } => text.count_words(),
             Self::Code { code, .. } => code.count_words(),
             Self::Latex { tex } => tex.count_words(),
-            Self::BibliographyEntry { text, .. } => text.count_words(),
+            Self::BibliographyEntry { text, .. } | Self::Script { text, .. } => text.count_words(),
             Self::Image { .. } | Self::Video { .. } => count_words_str(&self.editable_text()),
         }
     }
@@ -905,6 +1011,9 @@ impl BlockData {
             Self::Table { headers, rows, .. } => write_table_markdown(headers, rows, out),
             Self::Divider => out.push_str("---"),
             Self::DocumentMetadata(meta) => write_yaml_frontmatter(meta, out),
+            Self::Script { kind, text, dual } => {
+                super::script_md::write_script_block_markdown(*kind, text, *dual, out);
+            }
         }
     }
 
@@ -990,6 +1099,7 @@ pub struct Block {
     pub word_count: usize,
     pub height_state: HeightState,
     pub generation: u64,
+    pub omitted: bool,
 }
 
 impl Block {
@@ -1105,6 +1215,17 @@ pub(super) fn make_block_with_text(
                 _ => String::new(),
             },
             text,
+        },
+        BlockType::SceneHeading
+        | BlockType::Action
+        | BlockType::Character
+        | BlockType::Parenthetical
+        | BlockType::Dialogue
+        | BlockType::Transition
+        | BlockType::Shot => BlockData::Script {
+            kind: target.script_kind().expect("script kind"),
+            text,
+            dual: false,
         },
     }
 }

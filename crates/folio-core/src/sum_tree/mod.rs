@@ -19,12 +19,13 @@
 
 mod queries;
 
-use crate::document::{Block, BlockData, HeightState};
+use crate::document::{Block, BlockData, HeightState, ScriptElementKind};
 use queries::{
     collect_bib_indices_node, collect_heading_locs_node, collect_node_ptrs,
     count_matching_node_ptrs, find_first_metadata_index, find_next_heading_le,
-    find_prev_heading_before, select_child_by_block, select_child_by_y, select_leaf_by_y,
-    verify_node,
+    find_next_scene_heading_from, find_nth_scene_heading, find_prev_heading_before,
+    non_omitted_height_before_node, omitted_height_before_node, select_child_by_block,
+    select_child_by_y, select_leaf_by_y, verify_node,
 };
 use std::collections::HashSet;
 use std::ops::Range;
@@ -59,6 +60,9 @@ pub struct BlockSummary {
     pub heading_count: usize,
     /// Shallowest heading level (`1..=6`) inside this subtree, or `0` when `heading_count == 0`.
     pub min_heading_level: u8,
+    pub script_block_count: usize,
+    pub scene_heading_count: usize,
+    pub omitted_height_px: f64,
 }
 
 impl BlockSummary {
@@ -67,6 +71,14 @@ impl BlockSummary {
         debug_assert!(h.is_finite() && h >= 0.0, "invalid block height {h}");
         let (heading_count, min_heading_level) = match block.data {
             BlockData::Heading { level, .. } => (1, level.clamp(1, 6)),
+            _ => (0, 0),
+        };
+        let (script_block_count, scene_heading_count) = match block.data {
+            BlockData::Script {
+                kind: ScriptElementKind::SceneHeading,
+                ..
+            } => (1, 1),
+            BlockData::Script { .. } => (1, 0),
             _ => (0, 0),
         };
         Self {
@@ -85,6 +97,9 @@ impl BlockSummary {
             )),
             heading_count,
             min_heading_level,
+            script_block_count,
+            scene_heading_count,
+            omitted_height_px: if block.omitted { h } else { 0.0 },
         }
     }
 
@@ -97,6 +112,9 @@ impl BlockSummary {
         self.bibliography_entry_count += other.bibliography_entry_count;
         self.metadata_block_count += other.metadata_block_count;
         self.heading_count += other.heading_count;
+        self.script_block_count += other.script_block_count;
+        self.scene_heading_count += other.scene_heading_count;
+        self.omitted_height_px += other.omitted_height_px;
         if other.min_heading_level != 0 {
             self.min_heading_level = if self.min_heading_level == 0 {
                 other.min_heading_level
@@ -690,6 +708,75 @@ impl BlockSumTree {
         let mut out = Vec::with_capacity(total);
         collect_heading_locs_node(root, 0, &mut out);
         out
+    }
+
+    /// O(1) total screenplay block count across the entire document.
+    pub fn script_block_count(&self) -> usize {
+        self.summary().script_block_count
+    }
+
+    /// O(1) total `SceneHeading` block count across the entire document.
+    pub fn scene_heading_count(&self) -> usize {
+        self.summary().scene_heading_count
+    }
+
+    /// O(1) total logical pixel height of all blocks flagged `Omitted`.
+    pub fn omitted_height_px(&self) -> f64 {
+        self.summary().omitted_height_px
+    }
+
+    /// O(log B) total logical pixel height of `Omitted` blocks strictly before `block_idx`.
+    pub fn omitted_height_before(&self, block_idx: usize) -> f64 {
+        let Some(root) = self.root.as_deref() else {
+            return 0.0;
+        };
+        if block_idx == 0 || root.summary().omitted_height_px == 0.0 {
+            return 0.0;
+        }
+        if block_idx >= root.summary().block_count {
+            return root.summary().omitted_height_px;
+        }
+        omitted_height_before_node(root, block_idx)
+    }
+
+    /// O(log B) total logical pixel height of non-`Omitted` blocks in `start_idx..end_idx`.
+    pub fn non_omitted_height_between(&self, start_idx: usize, end_idx: usize) -> f64 {
+        let Some(root) = self.root.as_deref() else {
+            return 0.0;
+        };
+        let n = root.summary().block_count;
+        let s = start_idx.min(n);
+        let e = end_idx.min(n);
+        if s >= e {
+            return 0.0;
+        }
+        let end_h = non_omitted_height_before_node(root, e);
+        let start_h = if s == 0 {
+            0.0
+        } else {
+            non_omitted_height_before_node(root, s)
+        };
+        (end_h - start_h).max(0.0)
+    }
+
+    /// O(log B) block index of the 0-based `n`-th `SceneHeading`, pruning subtrees where
+    /// `scene_heading_count == 0`.
+    pub fn nth_scene_heading_index(&self, n: usize) -> Option<usize> {
+        let root = self.root.as_deref()?;
+        if n >= root.summary().scene_heading_count {
+            return None;
+        }
+        find_nth_scene_heading(root, 0, n)
+    }
+
+    /// O(log B) block index of the first `SceneHeading` strictly after `block_idx`.
+    pub fn next_scene_heading_after(&self, block_idx: usize) -> Option<usize> {
+        let root = self.root.as_deref()?;
+        let start_idx = block_idx.saturating_add(1);
+        if root.summary().scene_heading_count == 0 || start_idx >= root.summary().block_count {
+            return None;
+        }
+        find_next_scene_heading_from(root, 0, start_idx)
     }
 
     /// Verifies all B+ SumTree structural, balance, height, and summary invariants on demand.

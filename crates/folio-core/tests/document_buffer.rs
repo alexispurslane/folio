@@ -15,6 +15,7 @@ fn make_test_block(id: u64, text: &str, h: f32, measured: bool) -> Arc<Block> {
             HeightState::Estimated(h)
         },
         generation: id,
+        omitted: false,
     })
 }
 

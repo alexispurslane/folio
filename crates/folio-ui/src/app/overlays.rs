@@ -737,6 +737,9 @@ impl FolioApp {
                 summary.critique_comment_count,
                 92.0_f32,
             ),
+            BlockFlagKind::Synopsis | BlockFlagKind::Omitted | BlockFlagKind::Alt => {
+                return iced::widget::Space::new().into();
+            }
         };
         let multi_shift = if summary.selected_count > 1 { 28.0 } else { 0.0 };
         let count_label = if note_count > 0 {

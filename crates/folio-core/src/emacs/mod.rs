@@ -267,6 +267,10 @@ impl EditorSession {
             && let Some(conv) = doc.try_markdown_prefix_shortcut(self.cursor)
         {
             self.cursor = conv.new_cursor;
+        } else if text == "("
+            && let Some(conv) = doc.try_dialogue_paren_shortcut(self.cursor)
+        {
+            self.cursor = conv.new_cursor;
         }
     }
 

@@ -39,6 +39,7 @@ pub fn is_prose_block(data: &BlockData) -> bool {
             | BlockData::Callout { .. }
             | BlockData::BulletItem { .. }
             | BlockData::NumberedItem { .. }
+            | BlockData::Script { .. }
     )
 }
 

@@ -159,6 +159,13 @@ fn model_block_to_block_data(b: &ModelBlock) -> folio_core::BlockData {
             raw_edit: Some(folio_core::BlockText::from(b.text.as_str())),
         },
         BlockType::BibliographyEntry => BlockData::bibliography_entry("", &b.text),
+        BlockType::SceneHeading
+        | BlockType::Action
+        | BlockType::Character
+        | BlockType::Parenthetical
+        | BlockType::Dialogue
+        | BlockType::Transition
+        | BlockType::Shot => BlockData::script(b.kind.script_kind().expect("script kind"), &b.text),
     }
 }
 

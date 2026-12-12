@@ -297,7 +297,7 @@ pub(super) fn classify_block_kind(
                 title,
             }
         }
-        BlockData::Text { .. } => DocumentMapBlockKind::Paragraph,
+        BlockData::Text { .. } | BlockData::Script { .. } => DocumentMapBlockKind::Paragraph,
         BlockData::Quote { .. } => DocumentMapBlockKind::Quote,
         BlockData::Callout { kind, .. } => DocumentMapBlockKind::Callout { kind: *kind },
         BlockData::BulletItem { .. } => DocumentMapBlockKind::BulletItem,

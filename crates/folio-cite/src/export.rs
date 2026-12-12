@@ -269,7 +269,7 @@ pub fn export_markdown(doc: &DocumentBuffer, formatted: &FormattedDocumentCitati
         }
 
         let rendered_block = match data {
-            BlockData::Text { .. } => {
+            BlockData::Text { .. } | BlockData::Script { .. } => {
                 let raw = data.editable_text();
                 folio_core::replace_inline_citations(&raw, &mut format_occ)
             }
@@ -531,7 +531,7 @@ pub fn export_html(
                     escape_html(proj.display_text.trim())
                 ));
             }
-            BlockData::Text { .. } => {
+            BlockData::Text { .. } | BlockData::Script { .. } => {
                 let proj = folio_core::project_block_data(data, None, resolve);
                 let txt = proj.display_text.trim();
                 if !txt.is_empty() {

@@ -623,7 +623,7 @@ where
             BlockData::BulletItem { .. } => self.render_bullet_block(block, state),
             BlockData::NumberedItem { .. } => self.render_numbered_block(doc, block, state),
             BlockData::BibliographyEntry { .. } => self.render_bibliography_block(block, state),
-            BlockData::Text { .. } | BlockData::Heading { .. } => {
+            BlockData::Text { .. } | BlockData::Heading { .. } | BlockData::Script { .. } => {
                 let typo = folio_typo::effective_block_typography(&block.data, &self.frame_typo)
                     .unwrap_or_else(|| self.frame_typo.clone());
                 self.render_standard_prose(

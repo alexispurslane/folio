@@ -91,7 +91,7 @@ pub fn effective_block_typography(
     let mut cfg = frame_typo.clone();
     cfg.display_scale = 1.0;
     match data {
-        BlockData::Text { .. } => Some(cfg),
+        BlockData::Text { .. } | BlockData::Script { .. } => Some(cfg),
         BlockData::Heading { .. } => {
             cfg.alignment = frame_typo.heading_alignment.alignment_mode();
             Some(cfg)

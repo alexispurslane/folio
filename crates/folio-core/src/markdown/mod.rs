@@ -574,14 +574,6 @@ where
             // scholarly titles display in print italics even if clicked.
             project_block(&text, &parsed, None, resolve_citation)
         }
-        BlockData::Text { .. } => {
-            let text = data.editable_text();
-            let parsed = ParsedBlock {
-                kind: BlockKind::Paragraph,
-                inlines: parse_inlines(&text, 0),
-            };
-            project_block(&text, &parsed, cursor_in_block, resolve_citation)
-        }
         BlockData::Heading { level, .. } => {
             let text = data.editable_text();
             let parsed = ParsedBlock {
@@ -593,10 +585,12 @@ where
             };
             project_block(&text, &parsed, cursor_in_block, resolve_citation)
         }
-        BlockData::BulletItem { .. }
+        BlockData::Text { .. }
+        | BlockData::BulletItem { .. }
         | BlockData::NumberedItem { .. }
         | BlockData::Quote { .. }
-        | BlockData::Callout { .. } => {
+        | BlockData::Callout { .. }
+        | BlockData::Script { .. } => {
             let text = data.editable_text();
             let parsed = ParsedBlock {
                 kind: BlockKind::Paragraph,
@@ -1010,6 +1004,7 @@ pub fn build_bibliography_writeback(
                     word_count,
                     height_state: HeightState::Estimated(est),
                     generation: alloc_block_generation(),
+                    omitted: false,
                 }));
             }
             let mut candidate = snap.tree().clone();
@@ -1029,6 +1024,7 @@ pub fn build_bibliography_writeback(
                         word_count: 0,
                         height_state: HeightState::Estimated(est),
                         generation: alloc_block_generation(),
+                        omitted: false,
                     }),
                 );
             }

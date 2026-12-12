@@ -151,6 +151,12 @@ impl ThemePalette {
             (folio_core::BlockFlagKind::Todo, true) => self.search_minimap_pill,
             (folio_core::BlockFlagKind::Critique, false) => [0.145, 0.388, 0.855, 1.0],
             (folio_core::BlockFlagKind::Critique, true) => [0.455, 0.706, 0.988, 1.0],
+            (folio_core::BlockFlagKind::Synopsis, false) => [0.106, 0.514, 0.431, 1.0],
+            (folio_core::BlockFlagKind::Synopsis, true) => [0.325, 0.788, 0.678, 1.0],
+            (folio_core::BlockFlagKind::Omitted, false) => self.muted_ink,
+            (folio_core::BlockFlagKind::Omitted, true) => self.muted_ink,
+            (folio_core::BlockFlagKind::Alt, false) => [0.494, 0.278, 0.749, 1.0],
+            (folio_core::BlockFlagKind::Alt, true) => [0.714, 0.541, 0.941, 1.0],
         }
     }
 
@@ -160,6 +166,12 @@ impl ThemePalette {
             self.flag_accent_color(folio_core::BlockFlagKind::Todo)
         } else if flags.contains(folio_core::BlockFlags::CRITIQUE) {
             self.flag_accent_color(folio_core::BlockFlagKind::Critique)
+        } else if flags.contains(folio_core::BlockFlags::SYNOPSIS) {
+            self.flag_accent_color(folio_core::BlockFlagKind::Synopsis)
+        } else if flags.contains(folio_core::BlockFlags::ALT) {
+            self.flag_accent_color(folio_core::BlockFlagKind::Alt)
+        } else if flags.contains(folio_core::BlockFlags::OMITTED) {
+            self.flag_accent_color(folio_core::BlockFlagKind::Omitted)
         } else {
             self.accent
         }

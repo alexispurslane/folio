@@ -1,10 +1,12 @@
 use super::block::{BlockData, CalloutKind, parse_image_markdown};
 use super::block_text::BlockText;
 use super::flags::{
-    AnnotatedBlock, consume_leading_annotations, is_folio_annotation_line,
+    AnnotatedBlock, BlockAnnotations, consume_leading_annotations, is_folio_annotation_line,
     is_multiline_folio_comment_open,
 };
 use super::metadata::split_leading_frontmatter;
+use super::script::ScriptElementKind;
+use super::script_md::{is_folio_block_line, parse_folio_block_line, parse_script_block_body};
 use super::video_md::parse_video_markdown;
 use std::thread;
 
@@ -313,11 +315,12 @@ pub(super) fn parse_markdown_slice_annotated(md: &str) -> Vec<AnnotatedBlock> {
             skip_legacy_bibliography(&lines, &mut i);
             continue;
         }
-        let annotations = if is_folio_annotation_line(trimmed) {
-            consume_leading_annotations(&lines, &mut i)
-        } else {
-            Default::default()
-        };
+        let (annotations, script_directive) = consume_leading_directives(&lines, &mut i);
+        if let Some((kind, dual)) = script_directive {
+            let block = parse_script_block_body(&lines, &mut i, kind, dual);
+            out.push(AnnotatedBlock::annotated(block, annotations));
+            continue;
+        }
         if !annotations.is_empty() && (i >= lines.len() || lines[i].trim().is_empty()) {
             out.push(AnnotatedBlock::annotated(
                 BlockData::Text {
@@ -335,6 +338,35 @@ pub(super) fn parse_markdown_slice_annotated(md: &str) -> Vec<AnnotatedBlock> {
     }
 
     out
+}
+
+fn consume_leading_directives(
+    lines: &[&str],
+    i: &mut usize,
+) -> (BlockAnnotations, Option<(ScriptElementKind, bool)>) {
+    let mut ann = BlockAnnotations::default();
+    let mut script_directive = None;
+    while *i < lines.len() {
+        let trimmed = lines[*i].trim();
+        if is_folio_annotation_line(trimmed) {
+            let prev = *i;
+            let parsed = consume_leading_annotations(lines, i);
+            ann.merge_from(&parsed);
+            if *i == prev {
+                break;
+            }
+            continue;
+        }
+        if script_directive.is_none()
+            && let Some(parsed) = parse_folio_block_line(trimmed)
+        {
+            script_directive = Some(parsed);
+            *i += 1;
+            continue;
+        }
+        break;
+    }
+    (ann, script_directive)
 }
 
 fn skip_legacy_bibliography(lines: &[&str], i: &mut usize) {
@@ -568,6 +600,7 @@ fn is_paragraph_boundary(lines: &[&str], idx: usize) -> bool {
         || strip_numbered_prefix(t).is_some()
         || t.starts_with('>')
         || is_folio_annotation_line(t)
+        || is_folio_block_line(t)
         || (idx + 1 < lines.len() && l.contains('|') && is_gfm_separator_row(lines[idx + 1]))
 }
 

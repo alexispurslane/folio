@@ -152,6 +152,13 @@ pub const fn block_type_stable_key(bt: BlockType) -> &'static str {
         BlockType::Divider => "divider",
         BlockType::DocumentMetadata => "document_metadata",
         BlockType::BibliographyEntry => "bibliography_entry",
+        BlockType::SceneHeading => "scene_heading",
+        BlockType::Action => "action",
+        BlockType::Character => "character",
+        BlockType::Parenthetical => "parenthetical",
+        BlockType::Dialogue => "dialogue",
+        BlockType::Transition => "transition",
+        BlockType::Shot => "shot",
     }
 }
 
@@ -183,6 +190,13 @@ pub const fn block_type_keywords(bt: BlockType) -> &'static str {
             "frontmatter yaml metadata title subtitle author affiliation email orcid website date abstract keywords header"
         }
         BlockType::BibliographyEntry => "reference works cited bibliography",
+        BlockType::SceneHeading => "scene heading slugline int ext screenplay script",
+        BlockType::Action => "action description stage direction screenplay script",
+        BlockType::Character => "character speaker cue screenplay script",
+        BlockType::Parenthetical => "parenthetical wryly delivery screenplay script",
+        BlockType::Dialogue => "dialogue speech lines screenplay script",
+        BlockType::Transition => "transition cut fade dissolve screenplay script",
+        BlockType::Shot => "shot camera angle screenplay script",
     }
 }
 

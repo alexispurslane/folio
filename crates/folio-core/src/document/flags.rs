@@ -19,17 +19,29 @@ use std::fmt;
 pub enum BlockFlagKind {
     Todo,
     Critique,
+    Synopsis,
+    Omitted,
+    Alt,
 }
 
 impl BlockFlagKind {
     /// All known flag kinds in canonical display and serialization order.
-    pub const ALL: [Self; 2] = [Self::Todo, Self::Critique];
+    pub const ALL: [Self; 5] = [
+        Self::Todo,
+        Self::Critique,
+        Self::Synopsis,
+        Self::Omitted,
+        Self::Alt,
+    ];
 
     /// Single-bit mask corresponding to this flag kind.
     pub const fn bit(self) -> u32 {
         match self {
             Self::Todo => 1 << 0,
             Self::Critique => 1 << 1,
+            Self::Synopsis => 1 << 2,
+            Self::Omitted => 1 << 3,
+            Self::Alt => 1 << 4,
         }
     }
 
@@ -38,7 +50,15 @@ impl BlockFlagKind {
         match self {
             Self::Todo => "todo",
             Self::Critique => "critique",
+            Self::Synopsis => "synopsis",
+            Self::Omitted => "omitted",
+            Self::Alt => "alt",
         }
+    }
+
+    /// Alias for [`Self::token`].
+    pub const fn as_str(self) -> &'static str {
+        self.token()
     }
 
     /// Human-readable label displayed in margin card eyebrows and menus.
@@ -46,7 +66,15 @@ impl BlockFlagKind {
         match self {
             Self::Todo => "Todo",
             Self::Critique => "Critique",
+            Self::Synopsis => "Synopsis",
+            Self::Omitted => "Omitted",
+            Self::Alt => "Alt",
         }
+    }
+
+    /// Alias for [`Self::display_label`].
+    pub const fn label(self) -> &'static str {
+        self.display_label()
     }
 
     /// Parses a case-insensitive flag token back into a known [`BlockFlagKind`].
@@ -55,9 +83,20 @@ impl BlockFlagKind {
             Some(Self::Todo)
         } else if token.eq_ignore_ascii_case("critique") {
             Some(Self::Critique)
+        } else if token.eq_ignore_ascii_case("synopsis") {
+            Some(Self::Synopsis)
+        } else if token.eq_ignore_ascii_case("omitted") {
+            Some(Self::Omitted)
+        } else if token.eq_ignore_ascii_case("alt") {
+            Some(Self::Alt)
         } else {
             None
         }
+    }
+
+    /// Alias for [`Self::from_token`].
+    pub fn from_str_name(name: &str) -> Option<Self> {
+        Self::from_token(name)
     }
 }
 
@@ -69,6 +108,9 @@ impl BlockFlags {
     pub const EMPTY: Self = Self(0);
     pub const TODO: Self = Self(BlockFlagKind::Todo.bit());
     pub const CRITIQUE: Self = Self(BlockFlagKind::Critique.bit());
+    pub const SYNOPSIS: Self = Self(BlockFlagKind::Synopsis.bit());
+    pub const OMITTED: Self = Self(BlockFlagKind::Omitted.bit());
+    pub const ALT: Self = Self(BlockFlagKind::Alt.bit());
 
     pub const fn from_bits(bits: u32) -> Self {
         Self(bits)

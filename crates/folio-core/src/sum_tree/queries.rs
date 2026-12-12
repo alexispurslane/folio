@@ -2,7 +2,7 @@
 //! [`super::BlockSumTree`].
 
 use super::{BlockSummary, MAX_ITEMS, MIN_ITEMS, Node};
-use crate::document::{Block, BlockData};
+use crate::document::{Block, BlockData, ScriptElementKind};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -128,11 +128,19 @@ fn assert_summary_eq(actual: BlockSummary, expected: BlockSummary, height_tol: f
     );
     assert_eq!(actual.heading_count, expected.heading_count);
     assert_eq!(actual.min_heading_level, expected.min_heading_level);
+    assert_eq!(actual.script_block_count, expected.script_block_count);
+    assert_eq!(actual.scene_heading_count, expected.scene_heading_count);
     assert!(
         (actual.total_height_px - expected.total_height_px).abs() < height_tol,
         "{label} height summary drift: {} vs {}",
         actual.total_height_px,
         expected.total_height_px
+    );
+    assert!(
+        (actual.omitted_height_px - expected.omitted_height_px).abs() < height_tol,
+        "{label} omitted height summary drift: {} vs {}",
+        actual.omitted_height_px,
+        expected.omitted_height_px
     );
 }
 
@@ -311,6 +319,134 @@ pub(super) fn collect_heading_locs_node(
                 }
                 cur += cs.block_count;
             }
+        }
+    }
+}
+
+fn height_before_node(mut cur: &Node, mut rem: usize, count_omitted: bool) -> f64 {
+    let mut sum = 0.0_f64;
+    loop {
+        match cur {
+            Node::Leaf { items, .. } => {
+                for b in items.iter().take(rem) {
+                    if b.omitted == count_omitted {
+                        sum += f64::from(b.height());
+                    }
+                }
+                return sum;
+            }
+            Node::Internal {
+                child_summaries,
+                children,
+                ..
+            } => {
+                let mut chosen = child_summaries.len() - 1;
+                for (i, cs) in child_summaries.iter().enumerate() {
+                    if rem < cs.block_count {
+                        chosen = i;
+                        break;
+                    }
+                    rem -= cs.block_count;
+                    sum += if count_omitted {
+                        cs.omitted_height_px
+                    } else {
+                        (cs.total_height_px - cs.omitted_height_px).max(0.0)
+                    };
+                }
+                cur = &children[chosen];
+            }
+        }
+    }
+}
+
+pub(super) fn omitted_height_before_node(cur: &Node, rem: usize) -> f64 {
+    height_before_node(cur, rem, true)
+}
+
+pub(super) fn non_omitted_height_before_node(cur: &Node, rem: usize) -> f64 {
+    let sum_root = cur.summary();
+    if rem >= sum_root.block_count {
+        return (sum_root.total_height_px - sum_root.omitted_height_px).max(0.0);
+    }
+    height_before_node(cur, rem, false)
+}
+
+fn find_nth_scene_heading_in_leaf(
+    items: &[Arc<Block>],
+    base_idx: usize,
+    mut n: usize,
+) -> Option<usize> {
+    for (i, b) in items.iter().enumerate() {
+        if b.data.script_kind() != Some(ScriptElementKind::SceneHeading) {
+            continue;
+        }
+        if n == 0 {
+            return Some(base_idx + i);
+        }
+        n -= 1;
+    }
+    None
+}
+
+pub(super) fn find_nth_scene_heading(mut cur: &Node, mut base_idx: usize, mut n: usize) -> Option<usize> {
+    loop {
+        match cur {
+            Node::Leaf { items, .. } => return find_nth_scene_heading_in_leaf(items, base_idx, n),
+            Node::Internal {
+                child_summaries,
+                children,
+                ..
+            } => {
+                let mut found = None;
+                for (i, cs) in child_summaries.iter().enumerate() {
+                    if n < cs.scene_heading_count {
+                        found = Some(i);
+                        break;
+                    }
+                    n -= cs.scene_heading_count;
+                    base_idx += cs.block_count;
+                }
+                cur = &children[found?];
+            }
+        }
+    }
+}
+
+pub(super) fn find_next_scene_heading_from(
+    node: &Node,
+    base_idx: usize,
+    start_idx: usize,
+) -> Option<usize> {
+    let sum = node.summary();
+    if sum.scene_heading_count == 0 || base_idx + sum.block_count <= start_idx {
+        return None;
+    }
+    match node {
+        Node::Leaf { items, .. } => {
+            let local_start = start_idx.saturating_sub(base_idx);
+            for (i, b) in items.iter().enumerate().skip(local_start) {
+                if b.data.script_kind() == Some(ScriptElementKind::SceneHeading) {
+                    return Some(base_idx + i);
+                }
+            }
+            None
+        }
+        Node::Internal {
+            child_summaries,
+            children,
+            ..
+        } => {
+            let mut cur = base_idx;
+            for (c, cs) in children.iter().zip(child_summaries.iter()) {
+                if cur + cs.block_count > start_idx
+                    && cs.scene_heading_count > 0
+                    && let Some(found) = find_next_scene_heading_from(c, cur, start_idx)
+                {
+                    return Some(found);
+                }
+                cur += cs.block_count;
+            }
+            None
         }
     }
 }
