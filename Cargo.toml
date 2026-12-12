@@ -6,6 +6,14 @@ members = [
     "crates/folio-cite",
     "crates/folio-spell",
     "crates/folio-ui",
+    "xtask",
+]
+default-members = [
+    "crates/folio-core",
+    "crates/folio-typo",
+    "crates/folio-cite",
+    "crates/folio-spell",
+    "crates/folio-ui",
 ]
 
 [workspace.package]

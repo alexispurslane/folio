@@ -69,7 +69,7 @@ Additional Folio-specific Tier 1 and Tier 2 rules:
 
 Follow `test-hardening` for mutation testing across Tier 1, Tier 2 Layer 1, and Tier 2 Layer 2 (never Tier 3):
 
-- **Fast, OOM-safe runner setup:** `.cargo/mutants.toml` enables `profile = "mutants"` (`debug = 0`, optimized deps), `test_tool = "nextest"` (fail-fast), `copy_target = false` (so `aws-lc-rs` keeps execute bits on `build-script-build`), and `cap_lints = true`. `flake.nix` uses `pkgs.stdenvAdapters.useMoldLinker` on Linux so `mold` stays active under `CARGO_ENCODED_RUSTFLAGS`. Pass `FOLIO_PBT_SHRINK_ITERS=0` during mutation runs so caught PBT mutants fail without shrinking 300 iterations, derive `-j` (`max(1, nproc / 8)`) and `--jobserver-tasks` (`max(1, nproc / 2)`) from `$(nproc)`, and wrap runs in `systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0` with a narrow `-C --test -C ui_stateful_pbt` target. For small targeted checks (under ~25 mutants), `--in-place` skips per-worker warm-up (~2.5 s per mutant).
+- **Fast, OOM-safe runner setup:** Use `cargo mutate` (zero-dep workspace runner in `xtask/`, wired through `.cargo/config.toml`) instead of hand-rolling `cargo mutants` flags. `.cargo/mutants.toml` sets `profile = "mutants"` (`debug = 0`, optimized deps), `test_tool = "nextest"` (fail-fast), `copy_target = false`, and `cap_lints = true`. `cargo mutate` runs a fast `--list --json` pre-flight, infers `-p` and sets `--test-workspace=false`, automatically picks `--in-place` when `<= 25` mutants match or bounded `-j max(1, min(nproc/8, ceil(M/25)))` plus `--jobserver-tasks max(1, nproc/2)` plus `CARGO_INCREMENTAL=0` (with host `build.rustc-wrapper` / `sccache`) when `> 25` mutants match, excludes 50k/200k-block and soak torture tests by default (`--include-slow` restores them), sets `FOLIO_PBT_SHRINK_ITERS=0`, wraps runs in `systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0` plus `nice -n 15` on Linux, and writes outputs to `target/mutants-out/<key>` (`--iterate` skips previously caught mutants). Use `cargo pbt` for zero-maintenance PBT discovery and execution (`--stateless`, `--stateful`, `--layer1`, `--layer2`, `--quick`, `--stress`, `--soak`, `--minutes N`).
 - **Targeted semantic fault calibration:** Supplement `cargo-mutants` with targeted semantic faults whenever syntactic mutants cannot represent a real failure mode (skipping cache invalidation, minting a fresh `BlockId` during a reorder, dropping dirty dots or Outline headings in Layer 2, miswiring a modal close handler, or leaking stale active-tab state).
 - **Mandatory reporting after test or model changes:** After every change to the testing setup, Tier 1 contracts, or Tier 2 Layer 1 and Layer 2 models or checks, include both of these items in your reply to the user:
   1. Exact mutation results proving the updated tests detect broken logic: each `cargo-mutants` summary and each targeted semantic mutant tested, its outcome (killed or equivalent), and confirmation of zero unexplained survivors.
@@ -104,17 +104,22 @@ nix develop --command bash -c 'FOLIO_DICT_DIR=/tmp/folio-dict-test cargo test --
 nix develop --command bash -c 'cargo clippy --workspace --all-targets'
 ```
 
-Run a deep UI PBT stress pass in release mode:
+Run property-based test suites across the workspace (auto-discovers all `proptest!` targets, compiles only matching PBT binaries, and wraps in `systemd-run` 16G cap plus `nice -n 15` plus `sccache`):
 
 ```bash
-nix develop --command bash -c 'FOLIO_DICT_DIR=/tmp/folio-dict-test FOLIO_PBT_L1_CASES=512 FOLIO_PBT_L2_CASES=128 cargo test --release -p folio-ui --test ui_stateful_pbt -- --nocapture'
+nix develop --command bash -c 'cargo pbt'                                   # quick pass across all stateless and stateful PBTs
+nix develop --command bash -c 'cargo pbt --stateless'                       # core/domain PBTs only (does not build folio-ui)
+nix develop --command bash -c 'cargo pbt --stress'                          # release stress pass (cases=256, L1=512, L2=128)
+nix develop --command bash -c 'cargo pbt --layer1 --filter screenplay --l1-cases 512 --profile release'
+nix develop --command bash -c 'cargo pbt --soak --minutes 15'               # continuous release soak
 ```
 
-Run bounded mutation testing on Layer 1 or Layer 2 targets (on a clean committed tree; uses `.cargo/mutants.toml` + `mold` + `nextest` + `FOLIO_PBT_SHRINK_ITERS=0`):
+Run bounded, hardware-scaled mutation testing (auto-selects `--in-place` for `<= 25` mutants or bounded `-j` plus `sccache` for `> 25`, enforces `--test-workspace=false`, skips 50k/200k-block torture tests, and saves outputs under `target/mutants-out/<key>`):
 
 ```bash
-systemd-run --user --scope -p MemoryMax=16G -p MemorySwapMax=0 -- \
-  nix develop --command bash -c 'JOBS=$(( $(nproc) / 8 )); [ "$JOBS" -lt 1 ] && JOBS=1; TASKS=$(( $(nproc) / 2 )); [ "$TASKS" -lt 1 ] && TASKS=1; FOLIO_DICT_DIR=/tmp/folio-dict-test FOLIO_PBT_SHRINK_ITERS=0 nice -n 15 cargo mutants -j "$JOBS" --jobserver-tasks "$TASKS" --timeout 15 -p folio-ui -C --test -C ui_stateful_pbt -f crates/folio-ui/src/workspace.rs'
+nix develop --command bash -c 'cargo mutate -f crates/folio-ui/src/workspace.rs --test ui_stateful_pbt'
+nix develop --command bash -c 'cargo mutate --diff HEAD~1 --iterate'
+nix develop --command bash -c 'cargo mutate -f crates/folio-core/src/script_index.rs --test script_index --dry-run'
 ```
 
 Build the Nix package and platform release artifacts (on `aleph`, Nix dispatches `aarch64-linux` to `nix-rosetta` and `aarch64-darwin` to `Alexiss-Mac-Studio` automatically):

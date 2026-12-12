@@ -93,6 +93,7 @@
               ./Cargo.lock
               ./clippy.toml
               ./crates
+              ./xtask
             ];
           };
           bundledFontconfig = pkgs.makeFontsConf { fontDirectories = [ bundledFonts ]; };
@@ -104,7 +105,7 @@
 
             # Single fixed-output vendor derivation (runs locally once instead of
             # dispatching 600+ per-crate unpack derivations over SSH to nix-rosetta).
-            cargoHash = "sha256-u2lmrKKsiuSBT6wbIyJ5mwpmcTEryzYhgi73+s2D074=";
+            cargoHash = "sha256-qsftynibyrME6rZayafppG/2Qzt5vQBNU72KzH5touM=";
 
             # Heavy Rust workspace build: require big-parallel so low-power laptops
             # delegate compilation to remote builders instead of compiling locally.
@@ -154,6 +155,18 @@
               })
             ];
 
+            preCheck = ''
+              # Integration test binaries inherit [profile.release] ThinLTO (lto = "thin",
+              # codegen-units = 1), where each link uses ~1 GB RAM and multiple LLVM threads.
+              # Scale checkPhase jobs to NIX_BUILD_CORES / 4 so 25+ test binaries never run
+              # ThinLTO simultaneously and saturate the host.
+              checkJobs=$(( NIX_BUILD_CORES / 4 ))
+              if [ "$checkJobs" -lt 1 ]; then
+                checkJobs=1
+              fi
+              export NIX_BUILD_CORES="$checkJobs"
+            '';
+
             postBuild = ''
               dictBuilder=$(find target -maxdepth 3 -path '*/release/folio-dict-build' -type f | head -n 1)
               if [ -z "$dictBuilder" ]; then
@@ -171,7 +184,7 @@
             postInstall = ''
               install -Dm644 "$TMPDIR/folio-dict/en.fst" "$out/share/folio/en.fst"
               install -Dm644 "${./assets/folio.svg}" "$out/share/icons/hicolor/scalable/apps/folio.svg"
-              rm -f "$out/bin/folio-dict-build"
+              rm -f "$out/bin/folio-dict-build" "$out/bin/xtask"
             '';
 
             postFixup = ''

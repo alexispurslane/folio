@@ -1117,10 +1117,19 @@ fn arb_mixed_annotated_block() -> impl Strategy<Value = AnnotatedBlock> {
         .prop_map(|(data, ann)| AnnotatedBlock::annotated(data, ann))
 }
 
+fn env_pbt_u32(name: &str, default: u32) -> u32 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
 proptest! {
     #![proptest_config(ProptestConfig {
+        cases: env_pbt_u32("FOLIO_PBT_CASES", 64),
+        max_shrink_iters: env_pbt_u32("FOLIO_PBT_SHRINK_ITERS", 1024),
         failure_persistence: None,
-        ..ProptestConfig::with_cases(64)
+        ..ProptestConfig::default()
     })]
 
     #[test]
@@ -1369,6 +1378,13 @@ fn script_projection_bolds_scene_heading_and_uppercases_preserving_inlines() {
 }
 
 proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: env_pbt_u32("FOLIO_PBT_CASES", 256),
+        max_shrink_iters: env_pbt_u32("FOLIO_PBT_SHRINK_ITERS", 1024),
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
     #[test]
     fn script_projection_invariants_hold_for_arbitrary_unicode_and_cursors(
         kind_idx in 0usize..7,

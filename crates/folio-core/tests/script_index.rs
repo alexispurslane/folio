@@ -459,8 +459,20 @@ fn arb_edit_op() -> impl Strategy<Value = ScriptEditOp> {
     ]
 }
 
+fn env_pbt_u32(name: &str, default: u32) -> u32 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(32))]
+    #![proptest_config(ProptestConfig {
+        cases: env_pbt_u32("FOLIO_PBT_CASES", 32),
+        max_shrink_iters: env_pbt_u32("FOLIO_PBT_SHRINK_ITERS", 1024),
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
 
     #[test]
     fn proptest_incremental_script_index_matches_uncached_oracle(

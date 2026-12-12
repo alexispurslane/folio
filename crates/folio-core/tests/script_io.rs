@@ -791,8 +791,20 @@ fn arb_fountain_doc() -> impl Strategy<Value = DocumentBuffer> {
     })
 }
 
+fn env_pbt_u32(name: &str, default: u32) -> u32 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(48))]
+    #![proptest_config(ProptestConfig {
+        cases: env_pbt_u32("FOLIO_PBT_CASES", 48),
+        max_shrink_iters: env_pbt_u32("FOLIO_PBT_SHRINK_ITERS", 1024),
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
 
     #[test]
     fn proptest_fountain_round_trip_preserves_screenplay_structure(doc in arb_fountain_doc()) {

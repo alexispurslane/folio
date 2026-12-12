@@ -575,10 +575,17 @@ fn assert_search_view_matches_state(app: &FolioApp, step: usize, op: &SearchView
     );
 }
 
+fn env_pbt_u32(name: &str, default: u32) -> u32 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
 proptest! {
     #![proptest_config(ProptestConfig {
-        cases: 20,
-        max_shrink_iters: 100,
+        cases: env_pbt_u32("FOLIO_PBT_L2_CASES", 20),
+        max_shrink_iters: env_pbt_u32("FOLIO_PBT_SHRINK_ITERS", 100),
         failure_persistence: None,
         ..ProptestConfig::default()
     })]
