@@ -407,6 +407,8 @@ pub(crate) fn is_buffer_mutating_command(cmd: EditorCommand) -> bool {
         EditorCommand::InsertNewline
             | EditorCommand::ExitBlockNewline
             | EditorCommand::InsertTab
+            | EditorCommand::ConvertScriptKind(_)
+            | EditorCommand::ToggleDualDialogue
             | EditorCommand::DeleteBackwardChar
             | EditorCommand::DeleteForwardChar
             | EditorCommand::KillLine

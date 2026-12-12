@@ -446,8 +446,13 @@ fn grouped_picker_metadata_and_membership_cover_headings_and_alerts() {
 #[test]
 fn grouped_picker_grid_collapses_headings_and_alerts_once_in_canonical_order() {
     use folio_ui::block_picker::{
-        BlockPickerGridEntry, BlockPickerGroup, build_default_picker_grid, group_contains,
+        BLOCK_PICKER_GROUP_SCRIPT_ID, BlockPickerGridEntry, BlockPickerGroup, SCRIPT_GROUP_MEMBERS,
+        build_default_picker_grid, group_contains, group_label, group_members, group_trigger_id,
     };
+
+    assert_eq!(group_trigger_id(BlockPickerGroup::Script), BLOCK_PICKER_GROUP_SCRIPT_ID);
+    assert_eq!(group_label(BlockPickerGroup::Script), "Script");
+    assert_eq!(group_members(BlockPickerGroup::Script), &SCRIPT_GROUP_MEMBERS);
 
     let grid = build_default_picker_grid(BlockType::insertable_all());
     let heading_groups = grid
@@ -458,8 +463,13 @@ fn grouped_picker_grid_collapses_headings_and_alerts_once_in_canonical_order() {
         .iter()
         .filter(|e| **e == BlockPickerGridEntry::Group(BlockPickerGroup::Alert))
         .count();
+    let script_groups = grid
+        .iter()
+        .filter(|e| **e == BlockPickerGridEntry::Group(BlockPickerGroup::Script))
+        .count();
     assert_eq!(heading_groups, 1);
     assert_eq!(alert_groups, 1);
+    assert_eq!(script_groups, 1);
     assert_eq!(grid[0], BlockPickerGridEntry::Single(BlockType::Text));
     assert_eq!(
         grid[1],
@@ -469,10 +479,12 @@ fn grouped_picker_grid_collapses_headings_and_alerts_once_in_canonical_order() {
         if let BlockPickerGridEntry::Single(bt) = entry {
             assert!(!group_contains(BlockPickerGroup::Heading, *bt));
             assert!(!group_contains(BlockPickerGroup::Alert, *bt));
+            assert!(!group_contains(BlockPickerGroup::Script, *bt));
         }
     }
-    // Collapsing 6 headings -> 1 and 5 alerts -> 1 saves exactly 9 tiles.
-    assert_eq!(grid.len(), BlockType::insertable_all().len() - 9);
+    // Collapsing 6 headings -> 1 (saves 5), 5 alerts -> 1 (saves 4), and 7 script -> 1 (saves 6)
+    // saves exactly 15 tiles.
+    assert_eq!(grid.len(), BlockType::insertable_all().len() - 15);
 }
 
 #[test]
@@ -770,5 +782,204 @@ fn file_menu_submenus_open_on_hover_and_close_when_hovering_other_rows() {
         app.inspect_ui_state().file_menu_sub,
         FileMenuSubmenu::None,
         "hovering Save must close the open File submenu"
+    );
+}
+
+#[test]
+fn script_group_tile_opens_all_seven_script_types_and_fuzzy_ranks_slugline_and_dialogue() {
+    let usage: BTreeMap<String, PaletteUsageEntry> = BTreeMap::new();
+    let now = 1_700_000_000;
+
+    // Fuzzy search ranks individual script types by keywords in both insertable and convertible lists.
+    let slug_insert = rank_block_types(BlockType::insertable_all(), "slugline", &usage, now);
+    assert_eq!(
+        slug_insert.first(),
+        Some(&BlockType::SceneHeading),
+        "fuzzy search 'slugline' in insertable_all must rank SceneHeading first"
+    );
+    let dlg_convert = rank_block_types(BlockType::convertible_all(), "dialogue", &usage, now);
+    assert_eq!(
+        dlg_convert.first(),
+        Some(&BlockType::Dialogue),
+        "fuzzy search 'dialogue' in convertible_all must rank Dialogue first"
+    );
+
+    // Insert Picker opens with a single Script PopoverDropdown tile listing all 7 script types.
+    let (_dir, mut app) = boot_test_app();
+    let pane = app.inspect_ui_state().focused_pane;
+    let _ = app.update(Message::OpenInsertPicker(pane, 0, 120.0, 140.0));
+
+    let insert_msgs: Vec<Message> = {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        sim.click(iced_test::selector::id("block-picker-group-script"))
+            .expect("Insert Picker must render a grouped Script PopoverDropdown tile");
+        for label in [
+            "Scene Heading",
+            "Action",
+            "Character",
+            "Parenthetical",
+            "Dialogue",
+            "Transition",
+            "Shot",
+        ] {
+            assert!(
+                sim.find(label).is_ok(),
+                "opened Script dropdown must list {label:?}"
+            );
+        }
+        sim.click("Scene Heading")
+            .expect("clicking Scene Heading in Script dropdown must insert it");
+        sim.into_messages().collect()
+    };
+    for m in insert_msgs {
+        let _ = app.update(m);
+    }
+    let snap = app.inspect_ui_state();
+    assert_eq!(
+        snap.active_doc_blocks[1].0,
+        BlockType::SceneHeading,
+        "picking Scene Heading from Script PopoverDropdown must insert a SceneHeading block"
+    );
+
+    // Modify Block menu ("Turn into") also groups Script into one tile and converts preserving BlockId.
+    let id_before = snap.active_doc_block_ids[1];
+    let _ = app.update(Message::BlockGripperPress(pane, 1, 120.0, 160.0));
+    let _ = app.update(Message::BlockDragRelease);
+
+    let convert_msgs: Vec<Message> = {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        sim.click(iced_test::selector::id("block-picker-group-script"))
+            .expect("Modify Block menu must render the grouped Script PopoverDropdown tile");
+        sim.click("Character")
+            .expect("clicking Character in Script dropdown must convert block");
+        sim.into_messages().collect()
+    };
+    for m in convert_msgs {
+        let _ = app.update(m);
+    }
+    let after = app.inspect_ui_state();
+    assert_eq!(after.active_doc_blocks[1].0, BlockType::Character);
+    assert_eq!(
+        after.active_doc_block_ids[1], id_before,
+        "converting via Script PopoverDropdown must preserve durable BlockId"
+    );
+}
+
+#[test]
+fn modify_block_menu_shows_dual_dialogue_toggle_and_all_five_flag_rows() {
+    use folio_core::{BlockFlags, DocumentBuffer};
+
+    let (_dir, mut app) = boot_test_app();
+    let pane = app.inspect_ui_state().focused_pane;
+
+    // Seed a Character + Dialogue pair inside the active document.
+    let _ = app.update(Message::InsertBlockType(pane, 0, BlockType::Character));
+    let _ = app.update(Message::InsertBlockType(pane, 1, BlockType::Dialogue));
+
+    // On a prose Text block (block 0), Dual dialogue row must NOT appear, while all 5 flag rows appear.
+    let _ = app.update(Message::BlockGripperPress(pane, 0, 80.0, 140.0));
+    let _ = app.update(Message::BlockDragRelease);
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1100.0, 820.0),
+            app.view(),
+        );
+        assert!(
+            sim.find(iced_test::selector::id("block-menu-dual-dialogue-toggle"))
+                .is_err(),
+            "Dual dialogue toggle must not show on prose Text blocks"
+        );
+        for flag_id in [
+            "block-menu-flag-todo",
+            "block-menu-flag-critique",
+            "block-menu-flag-synopsis",
+            "block-menu-flag-omitted",
+            "block-menu-flag-alt",
+        ] {
+            assert!(
+                sim.find(iced_test::selector::id(flag_id)).is_ok(),
+                "Modify Block menu must show {flag_id}"
+            );
+        }
+    }
+
+    // On the Dialogue block (block 2), Dual dialogue toggle MUST appear and flip `dual` on Character (block 1).
+    let _ = app.update(Message::DismissOverlay);
+    let _ = app.update(Message::BlockGripperPress(pane, 2, 80.0, 180.0));
+    let _ = app.update(Message::BlockDragRelease);
+    let toggle_msgs: Vec<Message> = {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1100.0, 820.0),
+            app.view(),
+        );
+        sim.click(iced_test::selector::id("block-menu-dual-dialogue-toggle"))
+            .expect("Modify Block menu on Dialogue must show Dual dialogue toggle");
+        sim.into_messages().collect()
+    };
+    for m in toggle_msgs {
+        let _ = app.update(m);
+    }
+
+    let doc_id = app.inspect_ui_state().active_doc_id.expect("active doc");
+    let is_dual = app.documents[&doc_id]
+        .doc
+        .read(|doc: &DocumentBuffer| doc.block(1).data.is_dual_character());
+    assert!(
+        is_dual,
+        "clicking Dual dialogue toggle on Dialogue must set dual = true on owning Character"
+    );
+
+    // Converting dual Character away to Action must clear dual = false.
+    let _ = app.update(Message::BlockMenuConvert(pane, 1, BlockType::Action));
+    let still_dual = app.documents[&doc_id]
+        .doc
+        .read(|doc: &DocumentBuffer| doc.block(1).data.is_dual_character());
+    assert!(
+        !still_dual,
+        "converting dual Character to Action must clear dual = false"
+    );
+
+    // Toggling Synopsis flag via submenu marks BlockFlags::SYNOPSIS.
+    let _ = app.update(Message::BlockGripperPress(pane, 0, 80.0, 140.0));
+    let _ = app.update(Message::BlockDragRelease);
+    let hover_syn: Vec<Message> = {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1100.0, 820.0),
+            app.view(),
+        );
+        sim.click(iced_test::selector::id("block-menu-flag-synopsis"))
+            .expect("Synopsis row must open submenu");
+        sim.into_messages().collect()
+    };
+    for m in hover_syn {
+        let _ = app.update(m);
+    }
+    let mark_syn: Vec<Message> = {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1100.0, 820.0),
+            app.view(),
+        );
+        sim.click(iced_test::selector::id("block-menu-toggle-synopsis"))
+            .expect("Synopsis submenu must expose Mark toggle");
+        sim.into_messages().collect()
+    };
+    for m in mark_syn {
+        let _ = app.update(m);
+    }
+    assert!(
+        app.inspect_ui_state().active_doc_block_annotations[0].has_flag(BlockFlags::SYNOPSIS),
+        "clicking Synopsis Mark must set BlockFlags::SYNOPSIS"
     );
 }

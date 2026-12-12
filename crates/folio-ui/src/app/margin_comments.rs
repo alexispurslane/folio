@@ -61,6 +61,38 @@ pub const BLOCK_MENU_TOGGLE_CRITIQUE_ID: &str = "block-menu-toggle-critique";
 /// Widget ID for the Block Menu Critique submenu's `Comment` action row.
 pub const BLOCK_MENU_EDIT_CRITIQUE_NOTE_ID: &str = "block-menu-edit-critique-note";
 
+/// Widget ID for the Block Menu's `Synopsis ▸` hover submenu trigger row.
+pub const BLOCK_MENU_FLAG_SYNOPSIS_ID: &str = "block-menu-flag-synopsis";
+
+/// Widget ID for the Block Menu Synopsis submenu's `Mark` toggle row.
+pub const BLOCK_MENU_TOGGLE_SYNOPSIS_ID: &str = "block-menu-toggle-synopsis";
+
+/// Widget ID for the Block Menu Synopsis submenu's `Comment` action row.
+pub const BLOCK_MENU_EDIT_SYNOPSIS_NOTE_ID: &str = "block-menu-edit-synopsis-note";
+
+/// Widget ID for the Block Menu's `Omitted ▸` hover submenu trigger row.
+pub const BLOCK_MENU_FLAG_OMITTED_ID: &str = "block-menu-flag-omitted";
+
+/// Widget ID for the Block Menu Omitted submenu's `Mark` toggle row.
+pub const BLOCK_MENU_TOGGLE_OMITTED_ID: &str = "block-menu-toggle-omitted";
+
+/// Widget ID for the Block Menu Omitted submenu's `Comment` action row.
+pub const BLOCK_MENU_EDIT_OMITTED_NOTE_ID: &str = "block-menu-edit-omitted-note";
+
+/// Widget ID for the Block Menu's `Alt ▸` hover submenu trigger row.
+pub const BLOCK_MENU_FLAG_ALT_ID: &str = "block-menu-flag-alt";
+
+/// Widget ID for the Block Menu Alt submenu's `Mark` toggle row.
+pub const BLOCK_MENU_TOGGLE_ALT_ID: &str = "block-menu-toggle-alt";
+
+/// Widget ID for the Block Menu Alt submenu's `Comment` action row.
+pub const BLOCK_MENU_EDIT_ALT_NOTE_ID: &str = "block-menu-edit-alt-note";
+
+/// Widget IDs for quiet Alt line cycling controls inside the expanded Alt margin card.
+pub const MARGIN_ALT_PREV_ID: &str = "margin-alt-editor-prev";
+pub const MARGIN_ALT_NEXT_ID: &str = "margin-alt-editor-next";
+pub const MARGIN_ALT_SAVE_ID: &str = "margin-alt-editor-save";
+
 /// User actions for per-block flags, right-margin comment chains, and the inline chain editor.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BlockFlagAction {
@@ -470,6 +502,41 @@ fn render_resting_deck<'a>(
     stack_col.into()
 }
 
+fn render_alt_controls_row<'a>(
+    block_idx: usize,
+    prev_id: String,
+    next_id: String,
+    save_id: String,
+    p: ThemePalette,
+) -> Element<'a, Message> {
+    row![
+        subtle_link_btn(
+            prev_id,
+            "Prev",
+            Message::CycleAltLine {
+                block_idx,
+                forward: false,
+            },
+            p,
+        ),
+        subtle_link_btn(
+            next_id,
+            "Next",
+            Message::CycleAltLine {
+                block_idx,
+                forward: true,
+            },
+            p,
+        ),
+        space::horizontal(),
+        subtle_link_btn(save_id, "Save as Alt", Message::AddAltLine(block_idx), p),
+    ]
+    .spacing(4)
+    .align_y(Alignment::Center)
+    .width(Length::Fill)
+    .into()
+}
+
 fn render_fanned_cards<'a>(
     pane_id: PaneId,
     anchor: &VisibleCommentAnchor,
@@ -482,21 +549,62 @@ fn render_fanned_cards<'a>(
         let count = chain.entries.len();
         let latest = chain.entries[count - 1].1;
         let badge_label = (count > 1).then(|| format!("{count} notes"));
-        col = col.push(render_summary_card(SummaryCardSpec {
-            card_id: format!("margin-comment-card-{}-{chain_idx}", anchor.block_idx),
-            flags: chain.flags,
-            badge_label,
-            preview: format_turn_preview(latest, 92),
-            elevated: true,
-            on_press: Message::BlockFlag(BlockFlagAction::OpenCommentEditor {
-                pane_id,
-                block_idx: anchor.block_idx,
-                comment_idx: None,
-                default_flags: chain.flags,
-            }),
-            palette: p,
-            _marker: std::marker::PhantomData,
-        }));
+        let card_id = format!("margin-comment-card-{}-{chain_idx}", anchor.block_idx);
+        let on_press = Message::BlockFlag(BlockFlagAction::OpenCommentEditor {
+            pane_id,
+            block_idx: anchor.block_idx,
+            comment_idx: None,
+            default_flags: chain.flags,
+        });
+        if chain.flags.contains(folio_core::BlockFlags::ALT) {
+            let body_col = p.ink;
+            let top_btn = button(
+                column![
+                    comment_eyebrow(chain.flags, badge_label, true, p),
+                    text(format_turn_preview(latest, 92))
+                        .size(11.5)
+                        .wrapping(text::Wrapping::Word)
+                        .color(kit::rgba(body_col)),
+                ]
+                .spacing(3)
+                .width(Length::Fill),
+            )
+            .width(Length::Fill)
+            .padding([8, 10])
+            .style(move |_, _| button::Style {
+                background: None,
+                text_color: kit::rgba(body_col),
+                border: Border::default(),
+                ..button::Style::default()
+            })
+            .on_press(on_press);
+            let footer = container(render_alt_controls_row(
+                anchor.block_idx,
+                format!("margin-alt-prev-{}", anchor.block_idx),
+                format!("margin-alt-next-{}", anchor.block_idx),
+                format!("margin-alt-save-{}", anchor.block_idx),
+                p,
+            ))
+            .padding([4, 8])
+            .width(Length::Fill);
+            col = col.push(
+                container(column![top_btn, kit::hairline_h(p.border), footer].width(Length::Fill))
+                    .id(Id::from(card_id))
+                    .width(Length::Fill)
+                    .style(move |_| elevated_comment_card_style(p)),
+            );
+        } else {
+            col = col.push(render_summary_card(SummaryCardSpec {
+                card_id,
+                flags: chain.flags,
+                badge_label,
+                preview: format_turn_preview(latest, 92),
+                elevated: true,
+                on_press,
+                palette: p,
+                _marker: std::marker::PhantomData,
+            }));
+        }
     }
     col.into()
 }
@@ -913,7 +1021,11 @@ impl FolioApp {
                 let Some(block_idx) = doc.block_index_by_id(block_id, Some(hint_idx)) else {
                     return (false, 0);
                 };
-                let removed = doc.remove_block_comment(block_idx, cidx, cur);
+                let removed = if flags.contains(BlockFlags::ALT) {
+                    doc.delete_alt(block_idx, cidx, cur).is_some()
+                } else {
+                    doc.remove_block_comment(block_idx, cidx, cur)
+                };
                 let left = doc
                     .block_annotations_or_empty(block_id)
                     .comments()
@@ -946,7 +1058,7 @@ impl FolioApp {
         self.focus_popup_input(MARGIN_COMMENT_INPUT_ID)
     }
 
-    fn mutate_comment_block<R>(
+    pub(super) fn mutate_comment_block<R>(
         &mut self,
         pane_id: PaneId,
         mutate: impl FnOnce(&mut folio_core::DocumentBuffer, folio_core::DocPos) -> (bool, R),
@@ -1002,13 +1114,85 @@ impl FolioApp {
                 return (false, ());
             };
             let changed = if let Some(cidx) = ed.editing_idx {
-                doc.remove_block_comment(block_idx, cidx, cur)
+                if ed.flags.contains(BlockFlags::ALT) {
+                    doc.delete_alt(block_idx, cidx, cur).is_some()
+                } else {
+                    doc.remove_block_comment(block_idx, cidx, cur)
+                }
             } else {
                 doc.clear_block_flag(block_idx, ed.flags, cur)
             };
             (changed, ())
         });
         self.focus_editor()
+    }
+
+    pub(super) fn handle_add_alt_line(&mut self, block_idx: usize) -> Task<Message> {
+        let pane_id = self.workspace.focused_pane;
+        let editor_open = self.overlay.as_comment_editor().is_some();
+        let (changed, block_len) = self.mutate_comment_block(pane_id, |doc, cur| {
+            let Some(_) = doc.add_alt(block_idx, cur) else {
+                return (false, 0);
+            };
+            let len = doc.block(block_idx).data.editable_len();
+            (true, len)
+        });
+        if !changed {
+            self.status_toast = "Current block does not support Alt lines".into();
+            return Task::none();
+        }
+        if !editor_open
+            && let Some(tab_id) = self.workspace.active_tab_of(pane_id).map(|t| t.tab_id)
+            && let Some(tab) = self.tab_models.get_mut(&tab_id)
+        {
+            tab.session.mark = Some(folio_core::DocPos::new(block_idx, 0));
+            tab.session.cursor = folio_core::DocPos::new(block_idx, block_len);
+            tab.session.mark_from_shift = true;
+            tab.session.reset_kill_yank_chain();
+        }
+        self.status_toast = "Saved current line as Alt".into();
+        if editor_open {
+            Task::none()
+        } else {
+            self.focus_editor()
+        }
+    }
+
+    pub(super) fn handle_cycle_alt_line(
+        &mut self,
+        block_idx: usize,
+        forward: bool,
+    ) -> Task<Message> {
+        let pane_id = self.workspace.focused_pane;
+        let editor_open = self.overlay.as_comment_editor().is_some();
+        let (changed, next_cursor) = self.mutate_comment_block(pane_id, |doc, cur| {
+            let Some(out) = doc.cycle_alt(block_idx, forward, cur) else {
+                return (false, None);
+            };
+            (true, Some(out.new_cursor))
+        });
+        if !changed {
+            self.status_toast = "No Alt lines on this block".into();
+            return Task::none();
+        }
+        if let Some(next_cur) = next_cursor
+            && let Some(tab_id) = self.workspace.active_tab_of(pane_id).map(|t| t.tab_id)
+            && let Some(tab) = self.tab_models.get_mut(&tab_id)
+        {
+            tab.session.cursor = next_cur;
+            tab.session.clear_selection();
+            tab.session.reset_kill_yank_chain();
+        }
+        self.status_toast = if forward {
+            "Cycled to next Alt line".into()
+        } else {
+            "Cycled to previous Alt line".into()
+        };
+        if editor_open {
+            Task::none()
+        } else {
+            self.focus_editor()
+        }
     }
 
     /// Renders all visible right-margin comment cards / stacked decks for `pane_id`.
@@ -1122,6 +1306,16 @@ impl FolioApp {
         let mut card_col = column![comment_eyebrow(ed.flags, badge, true, p)]
             .spacing(8)
             .width(Length::Fill);
+
+        if ed.flags.contains(BlockFlags::ALT) {
+            card_col = card_col.push(render_alt_controls_row(
+                ed.block_idx,
+                MARGIN_ALT_PREV_ID.to_owned(),
+                MARGIN_ALT_NEXT_ID.to_owned(),
+                MARGIN_ALT_SAVE_ID.to_owned(),
+                p,
+            ));
+        }
 
         if !chain_entries.is_empty() {
             let mut turns_col = column![].spacing(7).width(Length::Fill);

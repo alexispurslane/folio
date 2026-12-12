@@ -2878,4 +2878,250 @@ fn hover_state_clear_transient_resets_transient_targets_cleanly() {
     assert!(hover.drop.is_some());
 }
 
+fn type_chars_in_editor(app: &mut FolioApp, s: &str) {
+    use folio_core::{Key, KeyStroke, Modifiers};
+    for ch in s.chars() {
+        let stroke = if ch == ' ' {
+            KeyStroke::new(Key::Space, Modifiers::NONE)
+        } else {
+            KeyStroke::plain(ch)
+        };
+        app.dispatch_editor_key_stroke(stroke);
+    }
+}
+
+#[test]
+fn screenplay_live_typing_flow_auto_uppercase_tab_paren_and_backspace_to_prose() {
+    use folio_core::{DocPos, Key, KeyStroke, Modifiers};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let draft = tmp.path().join("script.md");
+    fs::write(&draft, "").expect("write empty draft");
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![draft]);
+    app.set_active_cursor_and_mark(DocPos::ZERO, None);
+
+    // 1. Live typing `int. coffee shop - day` promotes Text -> SceneHeading and auto-uppercases!
+    type_chars_in_editor(&mut app, "int. coffee shop - day");
+    let snap = app.inspect_ui_state();
+    assert_eq!(snap.active_doc_blocks[0].0, BlockType::SceneHeading);
+    assert_eq!(
+        snap.active_doc_blocks[0].1, "INT. COFFEE SHOP - DAY",
+        "typing lowercase inside SceneHeading must auto-uppercase"
+    );
+
+    // Inline `[@cite]` keys and `[label](url)` URLs inside an uppercase script block must NOT uppercase!
+    type_chars_in_editor(&mut app, " [@knuth1984] [ref](https://folio.dev/CaseUrl)");
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[0].1,
+        "INT. COFFEE SHOP - DAY [@knuth1984] [REF](https://folio.dev/CaseUrl)",
+        "auto-uppercase must preserve lowercase inside [@citation] keys and [label](url) URLs"
+    );
+
+    // 2. Enter -> Action; Tab on empty Action -> Character; type lowercase name -> uppercases.
+    app.dispatch_editor_key_stroke(KeyStroke::new(Key::Enter, Modifiers::NONE));
+    assert_eq!(app.inspect_ui_state().active_doc_blocks[1].0, BlockType::Action);
+
+    app.dispatch_editor_key_stroke(KeyStroke::new(Key::Tab, Modifiers::NONE));
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[1].0,
+        BlockType::Character,
+        "plain Tab on empty Action must convert to Character via smart_tab"
+    );
+    type_chars_in_editor(&mut app, "mara");
+    assert_eq!(app.inspect_ui_state().active_doc_blocks[1].1, "MARA");
+
+    // 3. Enter on Character -> Dialogue; `(` at col 0 -> Parenthetical("()") with caret at 1.
+    app.dispatch_editor_key_stroke(KeyStroke::new(Key::Enter, Modifiers::NONE));
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[2].0,
+        BlockType::Dialogue
+    );
+    app.dispatch_editor_key_stroke(KeyStroke::plain('('));
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[2],
+        (BlockType::Parenthetical, "()".to_owned())
+    );
+    assert_eq!(
+        app.active_tab_cursor_and_mark().map(|(c, _)| c),
+        Some(DocPos::new(2, 1))
+    );
+    type_chars_in_editor(&mut app, "quietly");
+    assert_eq!(app.inspect_ui_state().active_doc_blocks[2].1, "(quietly)");
+
+    // Enter from Parenthetical -> Dialogue; Enter on empty Dialogue -> Action; Backspace -> Text.
+    app.dispatch_editor_key_stroke(KeyStroke::new(Key::Enter, Modifiers::NONE));
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[3].0,
+        BlockType::Dialogue
+    );
+    app.dispatch_editor_key_stroke(KeyStroke::new(Key::Enter, Modifiers::NONE));
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[4].0,
+        BlockType::Action
+    );
+    app.dispatch_editor_key_stroke(KeyStroke::new(Key::Backspace, Modifiers::NONE));
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[4].0,
+        BlockType::Text,
+        "Backspace on empty Action must return cleanly to prose Text"
+    );
+
+    // 4. Plain Tab in prose Text must remain 4 spaces (unchanged).
+    app.dispatch_editor_key_stroke(KeyStroke::new(Key::Tab, Modifiers::NONE));
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[4],
+        (BlockType::Text, "    ".to_owned()),
+        "prose Text Tab must keep inserting 4 spaces"
+    );
+}
+
+#[test]
+fn screenplay_alt_digits_and_ctrl_shift_d_shortcuts_stay_scoped_and_conflict_free() {
+    use folio_core::{DocPos, DocumentBuffer, Key, KeyStroke, KeymapMode, Modifiers};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let draft = tmp.path().join("shortcuts.md");
+    fs::write(
+        &draft,
+        "Prose opening line.\n\n\
+         <!-- folio:block character -->\nMARA\n\n\
+         <!-- folio:block dialogue -->\nHello\n",
+    )
+    .expect("write draft");
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![draft]);
+
+    // 1. Alt+1..7 must NOT hijack or convert prose Text blocks.
+    app.set_active_cursor_and_mark(DocPos::new(0, 0), None);
+    app.dispatch_editor_key_stroke(KeyStroke::alt('1'));
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[0].0,
+        BlockType::Text,
+        "Alt+1 must NOT hijack or convert prose Text blocks"
+    );
+
+    // 2. Alt+1..7 inside a screenplay block converts directly to all 7 script kinds.
+    app.set_active_cursor_and_mark(DocPos::new(2, 0), None);
+    for (digit, expected) in [
+        ('1', BlockType::SceneHeading),
+        ('2', BlockType::Action),
+        ('3', BlockType::Character),
+        ('4', BlockType::Parenthetical),
+        ('5', BlockType::Dialogue),
+        ('6', BlockType::Transition),
+        ('7', BlockType::Shot),
+        ('5', BlockType::Dialogue),
+    ] {
+        app.dispatch_editor_key_stroke(KeyStroke::alt(digit));
+        assert_eq!(
+            app.inspect_ui_state().active_doc_blocks[2].0,
+            expected,
+            "Alt+{digit} inside a screenplay block must convert directly to {expected:?}"
+        );
+    }
+
+    // 3. Ctrl+Shift+D toggles Dual Dialogue without colliding with Emacs C-d.
+    let _ = app.update(Message::SetKeymap(KeymapMode::Emacs));
+    app.set_active_cursor_and_mark(DocPos::new(2, 0), None);
+    app.dispatch_editor_key_stroke(KeyStroke::ctrl('d'));
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[2].1,
+        "ello",
+        "Emacs C-d must keep DeleteForwardChar"
+    );
+    let doc_id = app.inspect_ui_state().active_doc_id.expect("doc");
+    assert!(
+        !app.documents[&doc_id]
+            .doc
+            .read(|d: &DocumentBuffer| d.block(1).data.is_dual_character()),
+        "Emacs C-d must not toggle dual dialogue"
+    );
+
+    app.dispatch_editor_key_stroke(KeyStroke::new(
+        Key::Char('D'),
+        Modifiers::CTRL | Modifiers::SHIFT,
+    ));
+    assert!(
+        app.documents[&doc_id]
+            .doc
+            .read(|d: &DocumentBuffer| d.block(1).data.is_dual_character()),
+        "Ctrl+Shift+D in Emacs mode must toggle dual dialogue on owning Character"
+    );
+    let _ = app.update(Message::SetKeymap(KeymapMode::Cua));
+    app.dispatch_editor_key_stroke(KeyStroke::new(
+        Key::Char('d'),
+        Modifiers::CTRL | Modifiers::SHIFT,
+    ));
+    assert!(
+        !app.documents[&doc_id]
+            .doc
+            .read(|d: &DocumentBuffer| d.block(1).data.is_dual_character()),
+        "Ctrl+Shift+D in CUA mode must toggle dual dialogue back off"
+    );
+}
+
+#[test]
+fn tab_precedence_prefers_word_ghost_before_script_smart_tab() {
+    use folio_core::{DocPos, Key, KeyStroke, Modifiers};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let draft = tmp.path().join("ghost_script.md");
+    fs::write(&draft, "<!-- folio:block action -->\n").expect("write draft");
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![draft]);
+    app.set_active_cursor_and_mark(DocPos::ZERO, None);
+
+    // 1. On an empty screenplay block (no autocomplete, no word ghost), Tab runs smart_tab.
+    assert!(app.active_tab_word_ghost().is_none());
+    app.dispatch_editor_key_stroke(KeyStroke::new(Key::Tab, Modifiers::NONE));
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[0].0,
+        BlockType::Character,
+        "with no autocomplete and no word ghost, Tab on empty Action must run smart_tab"
+    );
+
+    // 2. When a word ghost is active inside a screenplay block, Tab accepts the word ghost
+    //    rather than running smart_tab or inserting spaces.
+    app.dispatch_editor_key_stroke(KeyStroke::new(Key::Tab, Modifiers::NONE));
+    assert_eq!(app.inspect_ui_state().active_doc_blocks[0].0, BlockType::Action);
+    if !shared_spell_dict().is_empty() {
+        for ch in "philoso".chars() {
+            app.dispatch_editor_key_stroke(KeyStroke::plain(ch));
+        }
+        if let Some(ghost) = app.active_tab_word_ghost() {
+            let expected = ghost.replacement.clone();
+            app.dispatch_editor_key_stroke(KeyStroke::new(Key::Tab, Modifiers::NONE));
+            assert_eq!(
+                app.inspect_ui_state().active_doc_blocks[0],
+                (BlockType::Action, expected),
+                "active word ghost in a screenplay block must accept on Tab before smart_tab"
+            );
+        }
+    }
+
+    // 3. When citation autocomplete is open inside a screenplay block, Tab accepts autocomplete first.
+    let end = app.inspect_ui_state().active_doc_blocks[0].1.len();
+    app.set_active_cursor_and_mark(DocPos::new(0, end), None);
+    for ch in " [@https://example.org/script-ref".chars() {
+        let stroke = if ch == ' ' {
+            KeyStroke::new(Key::Space, Modifiers::NONE)
+        } else {
+            KeyStroke::plain(ch)
+        };
+        app.dispatch_editor_key_stroke(stroke);
+    }
+    assert!(
+        app.active_autocomplete_snapshot().is_some(),
+        "typing [@url in an Action block must open citation autocomplete"
+    );
+    app.dispatch_editor_key_stroke(KeyStroke::new(Key::Tab, Modifiers::NONE));
+    assert!(
+        app.active_autocomplete_snapshot().is_none(),
+        "Tab must accept and close open autocomplete before word ghost or smart_tab"
+    );
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[0].0,
+        BlockType::Action,
+        "accepting autocomplete on Tab must not convert the Action block"
+    );
+}
+
 

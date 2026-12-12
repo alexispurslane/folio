@@ -345,7 +345,7 @@ pub(crate) fn apply_ime_event(
                 ) {
                     return None;
                 }
-                tab.session.insert_text(doc, &text);
+                super::keystroke::insert_text_at_cursor(doc, tab, &text);
                 if !env.typewriter_scroll {
                     tab.scroll_caret_into_view(doc);
                 }

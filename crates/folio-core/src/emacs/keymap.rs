@@ -1,5 +1,7 @@
 //! Keystroke types, Emacs/CUA keymap modes, prefix chords, and command dispatch.
 
+use crate::document::ScriptElementKind;
+
 /// Compact bitmask of keyboard modifier keys held during a `KeyStroke`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub struct Modifiers(u8);
@@ -165,6 +167,8 @@ pub enum EditorCommand {
     InsertNewline,
     ExitBlockNewline,
     InsertTab,
+    ConvertScriptKind(ScriptElementKind),
+    ToggleDualDialogue,
     Undo,
     Redo,
 
@@ -268,6 +272,7 @@ impl KeymapDispatcher {
                     'a' => return KeyOutcome::Command(EditorCommand::LineStart),
                     'e' => return KeyOutcome::Command(EditorCommand::LineEnd),
                     'v' => return KeyOutcome::Command(EditorCommand::PageDown),
+                    'd' if m.shift() => return KeyOutcome::Command(EditorCommand::ToggleDualDialogue),
                     'd' => return KeyOutcome::Command(EditorCommand::DeleteForwardChar),
                     'k' => return KeyOutcome::Command(EditorCommand::KillLine),
                     'w' => return KeyOutcome::Command(EditorCommand::KillRegion),
@@ -380,6 +385,27 @@ fn dispatch_common_alt(stroke: KeyStroke) -> Option<EditorCommand> {
             'd' => Some(EditorCommand::KillForwardWord),
             '<' => Some(EditorCommand::BufferStart),
             '>' => Some(EditorCommand::BufferEnd),
+            '1' if !stroke.mods.shift() => {
+                Some(EditorCommand::ConvertScriptKind(ScriptElementKind::SceneHeading))
+            }
+            '2' if !stroke.mods.shift() => {
+                Some(EditorCommand::ConvertScriptKind(ScriptElementKind::Action))
+            }
+            '3' if !stroke.mods.shift() => {
+                Some(EditorCommand::ConvertScriptKind(ScriptElementKind::Character))
+            }
+            '4' if !stroke.mods.shift() => Some(EditorCommand::ConvertScriptKind(
+                ScriptElementKind::Parenthetical,
+            )),
+            '5' if !stroke.mods.shift() => {
+                Some(EditorCommand::ConvertScriptKind(ScriptElementKind::Dialogue))
+            }
+            '6' if !stroke.mods.shift() => {
+                Some(EditorCommand::ConvertScriptKind(ScriptElementKind::Transition))
+            }
+            '7' if !stroke.mods.shift() => {
+                Some(EditorCommand::ConvertScriptKind(ScriptElementKind::Shot))
+            }
             _ => None,
         },
         _ => None,
@@ -417,6 +443,7 @@ fn dispatch_cua(stroke: KeyStroke) -> KeyOutcome {
                 }
                 'p' => KeyOutcome::Command(EditorCommand::PreviousLine),
                 'k' => KeyOutcome::Command(EditorCommand::KillLine),
+                'd' if stroke.mods.shift() => KeyOutcome::Command(EditorCommand::ToggleDualDialogue),
                 'd' => KeyOutcome::Command(EditorCommand::DeleteForwardChar),
                 'g' => KeyOutcome::Command(EditorCommand::KeyboardQuit),
                 'w' => KeyOutcome::Command(EditorCommand::CloseTab),

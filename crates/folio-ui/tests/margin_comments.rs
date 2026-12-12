@@ -1309,3 +1309,140 @@ fn margin_comment_composer_inherits_settings_author_and_renders_anonymous_when_b
         None
     );
 }
+
+#[test]
+fn synopsis_omitted_and_alt_margin_cards_render_and_cycle_alt_lines_preserving_content() {
+    let (_dir, mut app) = boot_with_markdown(
+        "<!-- folio:block dialogue -->\nFirst spoken line.\n\n\
+         <!-- folio:block action -->\nRain lashes the café window.\n\n\
+         <!-- folio:block action -->\nCut beat kept for reference.\n",
+    );
+    let pane = app.inspect_ui_state().focused_pane;
+    app.add_block_comment_in_active_pane(0, BlockFlags::ALT, "Second alternate phrasing.");
+    app.add_block_comment_in_active_pane(1, BlockFlags::SYNOPSIS, "Mara confronts Jonah.");
+    app.add_block_comment_in_active_pane(2, BlockFlags::OMITTED, "Trimmed for pacing.");
+
+    app.set_visible_blocks_for_tests(
+        vec![
+            visible_rect(0, 260.0, 60.0, 620.0, 36.0),
+            visible_rect(1, 260.0, 140.0, 620.0, 36.0),
+            visible_rect(2, 260.0, 220.0, 620.0, 36.0),
+        ],
+        1280.0,
+        800.0,
+    );
+
+    // All three new flag kinds render their uppercase labels in the right-margin deck.
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(sim.find("ALT").is_ok(), "Alt margin card must render ALT label");
+        assert!(
+            sim.find("SYNOPSIS").is_ok(),
+            "Synopsis margin card must render SYNOPSIS label"
+        );
+        assert!(
+            sim.find("OMITTED").is_ok(),
+            "Omitted margin card must render OMITTED label"
+        );
+    }
+
+    // Hovering the Alt deck reveals quiet Prev / Next / Save as Alt controls.
+    let _ = app.update(Message::BlockFlag(BlockFlagAction::HoverDeck(Some((
+        pane, 0,
+    )))));
+    let next_msgs: Vec<Message> = {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(sim.find("Prev").is_ok(), "hovered Alt card must show Prev button");
+        assert!(sim.find("Next").is_ok(), "hovered Alt card must show Next button");
+        assert!(
+            sim.find("Save as Alt").is_ok(),
+            "hovered Alt card must show Save as Alt button"
+        );
+        sim.click("Next").expect("click Next on hovered Alt card");
+        sim.into_messages().collect()
+    };
+    for m in next_msgs {
+        let _ = app.update(m);
+    }
+    let after_next = app.inspect_ui_state();
+    assert_eq!(
+        after_next.active_doc_blocks[0].1, "Second alternate phrasing.",
+        "clicking Next must swap the stored Alt line into the active block"
+    );
+    assert_eq!(
+        after_next.active_doc_block_annotations[0].comments()[0]
+            .text
+            .to_string(),
+        "First spoken line.",
+        "cycling Alt must conserve the prior active line inside the Alt comment list"
+    );
+
+    // Clicking Prev swaps back cleanly.
+    let prev_msgs: Vec<Message> = {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        sim.click("Prev").expect("click Prev on hovered Alt card");
+        sim.into_messages().collect()
+    };
+    for m in prev_msgs {
+        let _ = app.update(m);
+    }
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[0].1,
+        "First spoken line."
+    );
+
+    // Clicking Save as Alt snapshots the active block text as an additional Alt comment.
+    let save_msgs: Vec<Message> = {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        sim.click("Save as Alt")
+            .expect("click Save as Alt on hovered Alt card");
+        sim.into_messages().collect()
+    };
+    for m in save_msgs {
+        let _ = app.update(m);
+    }
+    assert_eq!(
+        app.inspect_ui_state().active_doc_block_annotations[0]
+            .comments()
+            .len(),
+        2,
+        "Save as Alt must append a new Alt comment preserving existing variants"
+    );
+
+    // Expanding the Alt margin editor also exposes Prev / Next / Save as Alt controls.
+    let _ = app.update(Message::BlockFlag(BlockFlagAction::OpenCommentEditor {
+        pane_id: pane,
+        block_idx: 0,
+        comment_idx: None,
+        default_flags: BlockFlags::ALT,
+    }));
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(sim.find("Prev").is_ok(), "expanded Alt editor must show Prev");
+        assert!(sim.find("Next").is_ok(), "expanded Alt editor must show Next");
+        assert!(
+            sim.find("Save as Alt").is_ok(),
+            "expanded Alt editor must show Save as Alt"
+        );
+    }
+}

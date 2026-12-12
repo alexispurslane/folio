@@ -388,11 +388,17 @@ impl FolioApp {
                 self.record_block_type_choice(target_type);
                 let focus_task = self.focus_editor();
                 let op_task = self.apply_block_menu_op(pane_id, block_idx, |doc, targets, cur| {
-                    doc.convert_blocks_type(targets, target_type, cur)
-                        .new_cursor
+                    match (targets, target_type.script_kind()) {
+                        (&[idx], Some(kind)) => doc
+                            .convert_script_kind(idx, kind, cur)
+                            .map_or(cur, |out| out.new_cursor),
+                        (&[idx], None) => doc.convert_block_type(idx, target_type, cur).new_cursor,
+                        (many, _) => doc.convert_blocks_type(many, target_type, cur).new_cursor,
+                    }
                 });
                 Task::batch([focus_task, op_task])
             }
+            Message::ToggleDualDialogue(block_idx) => self.handle_toggle_dual_dialogue(block_idx),
             Message::BlockMenuDuplicate(pane_id, block_idx) => {
                 self.overlay.close_block_menu();
                 let focus_task = self.focus_editor();
@@ -748,6 +754,36 @@ impl FolioApp {
             tab.session.clear_selection();
             tab.selected_blocks.clear();
         })
+    }
+
+    fn handle_toggle_dual_dialogue(&mut self, block_idx: usize) -> Task<Message> {
+        self.overlay.close_block_menu();
+        let pane_id = self.workspace.focused_pane;
+        let (changed, outcome) = self.mutate_comment_block(pane_id, |doc, cur| {
+            let Some(out) = doc.toggle_dual_dialogue(block_idx, cur) else {
+                return (false, None);
+            };
+            let now_dual = doc.block(out.dirty_blocks.start).data.is_dual_character();
+            (true, Some((out.new_cursor, now_dual)))
+        });
+        if changed && let Some((next_cursor, now_dual)) = outcome {
+            if let Some(tab_id) = self.workspace.active_tab_of(pane_id).map(|t| t.tab_id)
+                && let Some(tab) = self.tab_models.get_mut(&tab_id)
+            {
+                tab.session.cursor = next_cursor;
+                tab.session.reset_kill_yank_chain();
+                tab.selected_blocks.clear();
+            }
+            self.status_toast = if now_dual {
+                "Enabled dual dialogue".into()
+            } else {
+                "Disabled dual dialogue".into()
+            };
+        } else {
+            self.status_toast =
+                "Dual dialogue applies to Character, Parenthetical, or Dialogue blocks".into();
+        }
+        self.focus_editor()
     }
 
     pub(super) fn update_context_menu(&mut self, message: Message) -> Task<Message> {

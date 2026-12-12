@@ -1,6 +1,6 @@
 ---
 id: fol-kwes
-status: open
+status: closed
 deps: [fol-tppa]
 links: []
 created: 2026-12-12T03:45:38Z

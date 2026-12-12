@@ -320,7 +320,9 @@ impl EditorSession {
                 | EditorCommand::ISearchBackward
                 | EditorCommand::KeyboardQuit
         );
-        if !matches!(cmd, EditorCommand::Undo | EditorCommand::Redo) {
+        let is_noop_script_shortcut = matches!(cmd, EditorCommand::ConvertScriptKind(_))
+            && !doc.block(self.cursor.block).data.is_script();
+        if !matches!(cmd, EditorCommand::Undo | EditorCommand::Redo) && !is_noop_script_shortcut {
             doc.break_undo_chain();
         }
         if !is_vertical_cmd {
@@ -531,7 +533,31 @@ impl EditorSession {
                 CommandEffect::Handled
             }
             EditorCommand::InsertTab => {
-                self.insert_text(doc, "    ");
+                if doc.block(self.cursor.block).data.is_script() {
+                    if self.selection().is_none()
+                        && let Some(out) = doc.smart_tab(self.cursor)
+                    {
+                        self.cursor = out.new_cursor;
+                        self.clear_selection();
+                    }
+                } else {
+                    self.insert_text(doc, "    ");
+                }
+                CommandEffect::Handled
+            }
+            EditorCommand::ConvertScriptKind(kind) => {
+                if doc.block(self.cursor.block).data.is_script()
+                    && let Some(out) = doc.convert_script_kind(self.cursor.block, kind, self.cursor)
+                {
+                    self.cursor = out.new_cursor;
+                    self.clear_selection();
+                }
+                CommandEffect::Handled
+            }
+            EditorCommand::ToggleDualDialogue => {
+                if let Some(out) = doc.toggle_dual_dialogue(self.cursor.block, self.cursor) {
+                    self.cursor = out.new_cursor;
+                }
                 CommandEffect::Handled
             }
             EditorCommand::Undo => {

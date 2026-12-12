@@ -654,8 +654,7 @@ impl FolioApp {
         if menu.pane_id != pane_id {
             return empty_stack_slot();
         }
-        let (selected_count, uniform_type, flags, todo_comment_count, critique_comment_count) =
-            block_menu_selection_summary(active_tab, menu.block_idx);
+        let sel = block_menu_selection_summary(active_tab, menu.block_idx);
         let menu_w = (vp_w - 16.0).clamp(180.0, 316.0);
         let min_menu_x = if vp_w >= 376.0 { 44.0 } else { 8.0 };
         let px = menu.x.clamp(min_menu_x, (vp_w - menu_w - 8.0).max(min_menu_x));
@@ -671,11 +670,12 @@ impl FolioApp {
             self.view_block_menu(
                 menu,
                 super::overlays::BlockMenuViewSummary {
-                    selected_count,
-                    uniform_type,
-                    flags,
-                    todo_comment_count,
-                    critique_comment_count,
+                    selected_count: sel.selected_count,
+                    uniform_type: sel.uniform_type,
+                    flags: sel.flags,
+                    comment_counts: sel.comment_counts,
+                    show_dual_dialogue: sel.show_dual_dialogue,
+                    dual_dialogue_active: sel.dual_dialogue_active,
                     menu_w,
                     submenu_on_left,
                 },
@@ -902,53 +902,98 @@ fn collect_chain_entries_for_editor(
     })
 }
 
+struct BlockMenuSelectionInfo {
+    selected_count: usize,
+    uniform_type: Option<BlockType>,
+    flags: folio_core::BlockFlags,
+    comment_counts: [usize; 5],
+    show_dual_dialogue: bool,
+    dual_dialogue_active: bool,
+}
+
+fn owning_character_dual_state(doc: &folio_core::DocumentBuffer, block_idx: usize) -> (bool, bool) {
+    use folio_core::ScriptElementKind;
+    if block_idx >= doc.block_count() {
+        return (false, false);
+    }
+    match doc.block(block_idx).data.script_kind() {
+        Some(ScriptElementKind::Character) => (true, doc.block(block_idx).data.is_dual_character()),
+        Some(ScriptElementKind::Parenthetical | ScriptElementKind::Dialogue) => {
+            let mut i = block_idx;
+            while i > 0 {
+                i -= 1;
+                match doc.block(i).data.script_kind() {
+                    Some(ScriptElementKind::Character) => {
+                        return (true, doc.block(i).data.is_dual_character());
+                    }
+                    Some(ScriptElementKind::Parenthetical | ScriptElementKind::Dialogue) => {}
+                    _ => break,
+                }
+            }
+            (true, false)
+        }
+        _ => (false, false),
+    }
+}
+
 fn block_menu_selection_summary(
     active_tab: Option<&LiveTabModel>,
     fallback_block: usize,
-) -> (usize, Option<BlockType>, folio_core::BlockFlags, usize, usize) {
+) -> BlockMenuSelectionInfo {
     let Some(t) = active_tab else {
-        return (
-            1,
-            Some(BlockType::Text),
-            folio_core::BlockFlags::EMPTY,
-            0,
-            0,
-        );
+        return BlockMenuSelectionInfo {
+            selected_count: 1,
+            uniform_type: Some(BlockType::Text),
+            flags: folio_core::BlockFlags::EMPTY,
+            comment_counts: [0; 5],
+            show_dual_dialogue: false,
+            dual_dialogue_active: false,
+        };
     };
     let indices: Vec<usize> = if t.selected_blocks.is_empty() {
         vec![fallback_block]
     } else {
         t.selected_blocks.iter().copied().collect()
     };
-    let count = indices.len().max(1);
-    let (utype, flags, todo_comments, critique_comments) = t.doc.read(|d| {
+    let selected_count = indices.len().max(1);
+    t.doc.read(|d| {
         let fb = fallback_block.min(d.block_count().saturating_sub(1));
         let ann = d.block_annotations_at(fb);
         let flags = ann.flags();
-        let todo_comments = ann
-            .comments()
-            .iter()
-            .filter(|c| c.flags.contains(folio_core::BlockFlags::TODO))
-            .count();
-        let critique_comments = ann
-            .comments()
-            .iter()
-            .filter(|c| c.flags.contains(folio_core::BlockFlags::CRITIQUE))
-            .count();
+        let mut comment_counts = [0usize; 5];
+        for (slot, kind) in folio_core::BlockFlagKind::ALL.into_iter().enumerate() {
+            let bit = folio_core::BlockFlags::from_kind(kind);
+            comment_counts[slot] = ann
+                .comments()
+                .iter()
+                .filter(|c| c.flags.contains(bit))
+                .count();
+        }
         let first = indices
             .first()
             .copied()
             .filter(|&i| i < d.block_count())
             .map(|i| d.block(i).data.block_type());
-        let utype = first.and_then(|ft| {
+        let uniform_type = first.and_then(|ft| {
             let all_same = indices
                 .iter()
                 .all(|&i| i < d.block_count() && d.block(i).data.block_type() == ft);
             all_same.then_some(ft)
         });
-        (utype, flags, todo_comments, critique_comments)
-    });
-    (count, utype, flags, todo_comments, critique_comments)
+        let (show_dual_dialogue, dual_dialogue_active) = if selected_count == 1 {
+            owning_character_dual_state(d, fb)
+        } else {
+            (false, false)
+        };
+        BlockMenuSelectionInfo {
+            selected_count,
+            uniform_type,
+            flags,
+            comment_counts,
+            show_dual_dialogue,
+            dual_dialogue_active,
+        }
+    })
 }
 
 /// Overlays 1 px faint seams along edges where a recessed pane meets another recessed surface

@@ -1386,3 +1386,73 @@ fn global_shortcut_classifier_locks_palette_navigation_boundaries() {
         assert!(matches!(map_global_shortcut(&key_p(bad), palette_emacs), ShortcutDispatch::PassThrough));
     }
 }
+
+#[test]
+fn command_palette_surfaces_and_executes_screenplay_turn_into_dual_and_alt_commands() {
+    let ctx = default_ctx(KeymapMode::Cua);
+    let empty_usage = BTreeMap::new();
+
+    for (id, expected_label) in [
+        (PaletteCommandId::TurnIntoSceneHeading, "Turn Block Into Scene Heading"),
+        (PaletteCommandId::TurnIntoAction, "Turn Block Into Action"),
+        (PaletteCommandId::TurnIntoCharacter, "Turn Block Into Character"),
+        (PaletteCommandId::TurnIntoParenthetical, "Turn Block Into Parenthetical"),
+        (PaletteCommandId::TurnIntoDialogue, "Turn Block Into Dialogue"),
+        (PaletteCommandId::TurnIntoTransition, "Turn Block Into Transition"),
+        (PaletteCommandId::TurnIntoShot, "Turn Block Into Shot"),
+        (PaletteCommandId::ToggleDualDialogue, "Toggle Dual Dialogue"),
+        (PaletteCommandId::AddAltLine, "Save Current Line as Alt"),
+        (PaletteCommandId::CycleNextAltLine, "Cycle Next Alt Line"),
+        (PaletteCommandId::CyclePrevAltLine, "Cycle Previous Alt Line"),
+    ] {
+        assert_eq!(id.spec().label, expected_label);
+        let hits = rank_palette_commands(expected_label, &ctx, &empty_usage, 1_000_000);
+        assert!(
+            hits.iter().any(|h| h.spec.id == id),
+            "palette query {expected_label:?} must surface {id:?}, got {:?}",
+            hits.iter().map(|h| h.spec.id).collect::<Vec<_>>()
+        );
+    }
+
+    // Execute TurnIntoSceneHeading from a plain prose block via the Command Palette.
+    let tmp = TempDir::new().expect("tempdir");
+    let draft = tmp.path().join("prose.md");
+    fs::write(&draft, "Opening prose paragraph.").expect("write draft");
+    let mut app = boot_palette_app(tmp.path().join("settings.json"), vec![draft]);
+
+    let _ = app.update(Message::Palette(PaletteMessage::Open));
+    let _ = app.update(Message::Palette(PaletteMessage::QueryChanged(
+        "Turn Block Into Scene Heading".into(),
+    )));
+    let _ = app.update(Message::Palette(PaletteMessage::Submit));
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[0].0,
+        BlockType::SceneHeading,
+        "TurnIntoSceneHeading must convert a prose block into SceneHeading via Command Palette"
+    );
+
+    // Save Current Line as Alt via Command Palette, edit block, and cycle back with Cycle Next Alt Line.
+    let _ = app.update(Message::Palette(PaletteMessage::Open));
+    let _ = app.update(Message::Palette(PaletteMessage::QueryChanged(
+        "Save Current Line as Alt".into(),
+    )));
+    let _ = app.update(Message::Palette(PaletteMessage::Submit));
+    assert_eq!(
+        app.inspect_ui_state().active_doc_block_annotations[0]
+            .comments()
+            .len(),
+        1,
+        "Save Current Line as Alt must store an Alt comment"
+    );
+    app.type_in_block_at(0, 0, "REVISED ");
+    let _ = app.update(Message::Palette(PaletteMessage::Open));
+    let _ = app.update(Message::Palette(PaletteMessage::QueryChanged(
+        "Cycle Next Alt Line".into(),
+    )));
+    let _ = app.update(Message::Palette(PaletteMessage::Submit));
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[0].1,
+        "Opening prose paragraph.",
+        "Cycle Next Alt Line must swap back to the saved Alt phrasing"
+    );
+}

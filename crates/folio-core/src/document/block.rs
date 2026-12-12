@@ -189,12 +189,19 @@ impl BlockType {
             Self::CalloutImportant,
             Self::CalloutWarning,
             Self::CalloutCaution,
+            Self::SceneHeading,
+            Self::Action,
+            Self::Character,
+            Self::Parenthetical,
+            Self::Dialogue,
+            Self::Transition,
+            Self::Shot,
         ]
     }
 
     /// Block types presented in the gripper "Turn into" menu.
     pub fn convertible_all() -> &'static [Self] {
-        const ALL: [BlockType; 18] = [
+        const ALL: [BlockType; 25] = [
             BlockType::Text,
             BlockType::Heading1,
             BlockType::Heading2,
@@ -213,6 +220,13 @@ impl BlockType {
             BlockType::CalloutImportant,
             BlockType::CalloutWarning,
             BlockType::CalloutCaution,
+            BlockType::SceneHeading,
+            BlockType::Action,
+            BlockType::Character,
+            BlockType::Parenthetical,
+            BlockType::Dialogue,
+            BlockType::Transition,
+            BlockType::Shot,
         ];
         &ALL
     }
@@ -1225,7 +1239,17 @@ pub(super) fn make_block_with_text(
         | BlockType::Shot => BlockData::Script {
             kind: target.script_kind().expect("script kind"),
             text,
-            dual: false,
+            dual: matches!(
+                (existing, target),
+                (
+                    BlockData::Script {
+                        kind: ScriptElementKind::Character,
+                        dual: true,
+                        ..
+                    },
+                    BlockType::Character
+                )
+            ),
         },
     }
 }

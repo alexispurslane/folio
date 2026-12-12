@@ -34,13 +34,19 @@ pub use block_export::{
     BlockExportKind, TableExportFormat,
 };
 pub use margin_comments::{
-    BLOCK_MENU_EDIT_CRITIQUE_NOTE_ID, BLOCK_MENU_EDIT_TODO_NOTE_ID, BLOCK_MENU_FLAG_CRITIQUE_ID,
-    BLOCK_MENU_FLAG_TODO_ID, BLOCK_MENU_TOGGLE_CRITIQUE_ID, BLOCK_MENU_TOGGLE_TODO_ID,
-    BlockFlagAction, CommentEditorState, MARGIN_COMMENT_AUTHOR_ID, MARGIN_COMMENT_EDITOR_ID,
-    MARGIN_COMMENT_INPUT_ID, MARGIN_GUTTER_MIN_WIDE_PX, MarginCommentPlacement, MarginViewportSlice,
-    VisibleCommentAnchor, collect_visible_comment_anchors, compute_margin_comment_placement,
+    BLOCK_MENU_EDIT_ALT_NOTE_ID, BLOCK_MENU_EDIT_CRITIQUE_NOTE_ID,
+    BLOCK_MENU_EDIT_OMITTED_NOTE_ID, BLOCK_MENU_EDIT_SYNOPSIS_NOTE_ID,
+    BLOCK_MENU_EDIT_TODO_NOTE_ID, BLOCK_MENU_FLAG_ALT_ID, BLOCK_MENU_FLAG_CRITIQUE_ID,
+    BLOCK_MENU_FLAG_OMITTED_ID, BLOCK_MENU_FLAG_SYNOPSIS_ID, BLOCK_MENU_FLAG_TODO_ID,
+    BLOCK_MENU_TOGGLE_ALT_ID, BLOCK_MENU_TOGGLE_CRITIQUE_ID, BLOCK_MENU_TOGGLE_OMITTED_ID,
+    BLOCK_MENU_TOGGLE_SYNOPSIS_ID, BLOCK_MENU_TOGGLE_TODO_ID, BlockFlagAction, CommentEditorState,
+    MARGIN_ALT_NEXT_ID, MARGIN_ALT_PREV_ID, MARGIN_ALT_SAVE_ID, MARGIN_COMMENT_AUTHOR_ID,
+    MARGIN_COMMENT_EDITOR_ID, MARGIN_COMMENT_INPUT_ID, MARGIN_GUTTER_MIN_WIDE_PX,
+    MarginCommentPlacement, MarginViewportSlice, VisibleCommentAnchor,
+    collect_visible_comment_anchors, compute_margin_comment_placement,
     elevated_comment_card_style, margin_comment_key_binding, resting_comment_card_style,
 };
+pub use overlays::BLOCK_MENU_DUAL_DIALOGUE_TOGGLE_ID;
 pub use metadata_ops::{
     METADATA_CARD_ID, METADATA_FIELD_ABSTRACT_ID, METADATA_FIELD_AFFILIATION_ID,
     METADATA_FIELD_AUTHOR_ID, METADATA_FIELD_DATE_ID, METADATA_FIELD_EMAIL_ID,
@@ -563,6 +569,12 @@ pub enum Message {
     BlockMenuConvert(PaneId, usize, BlockType),
     BlockMenuDuplicate(PaneId, usize),
     BlockMenuDelete(PaneId, usize),
+    ToggleDualDialogue(usize),
+    AddAltLine(usize),
+    CycleAltLine {
+        block_idx: usize,
+        forward: bool,
+    },
     SelectionFormat(SelectionFormatAction),
     BlockExport(BlockExportAction),
     VideoPlayer(VideoPlayerAction),

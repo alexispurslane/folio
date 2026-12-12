@@ -2,9 +2,12 @@
 //! right-click context menu, and Emacs kill-ring picker.
 
 use super::margin_comments::{
-    BLOCK_MENU_EDIT_CRITIQUE_NOTE_ID, BLOCK_MENU_EDIT_TODO_NOTE_ID, BLOCK_MENU_FLAG_CRITIQUE_ID,
-    BLOCK_MENU_FLAG_TODO_ID, BLOCK_MENU_TOGGLE_CRITIQUE_ID, BLOCK_MENU_TOGGLE_TODO_ID,
-    BlockFlagAction,
+    BLOCK_MENU_EDIT_ALT_NOTE_ID, BLOCK_MENU_EDIT_CRITIQUE_NOTE_ID,
+    BLOCK_MENU_EDIT_OMITTED_NOTE_ID, BLOCK_MENU_EDIT_SYNOPSIS_NOTE_ID,
+    BLOCK_MENU_EDIT_TODO_NOTE_ID, BLOCK_MENU_FLAG_ALT_ID, BLOCK_MENU_FLAG_CRITIQUE_ID,
+    BLOCK_MENU_FLAG_OMITTED_ID, BLOCK_MENU_FLAG_SYNOPSIS_ID, BLOCK_MENU_FLAG_TODO_ID,
+    BLOCK_MENU_TOGGLE_ALT_ID, BLOCK_MENU_TOGGLE_CRITIQUE_ID, BLOCK_MENU_TOGGLE_OMITTED_ID,
+    BLOCK_MENU_TOGGLE_SYNOPSIS_ID, BLOCK_MENU_TOGGLE_TODO_ID, BlockFlagAction,
 };
 use super::widgets::truncate;
 use super::{
@@ -103,7 +106,7 @@ fn view_block_picker_group<'a>(
 ) -> Element<'a, Message> {
     let active = uniform_type.is_some_and(|bt| group_contains(group, bt));
     let badge_color = match group {
-        BlockPickerGroup::Heading => None,
+        BlockPickerGroup::Heading | BlockPickerGroup::Script => None,
         BlockPickerGroup::Alert => uniform_type
             .and_then(|bt| callout_badge_color(bt, p))
             .or_else(|| Some(p.callout_colors(CalloutKind::Note).accent)),
@@ -554,6 +557,9 @@ pub(super) struct BlockSelectorSpec<'a, 'b, F> {
     pub on_pick: F,
 }
 
+/// Widget ID for the Modify Block menu's quiet `Dual dialogue` toggle row.
+pub const BLOCK_MENU_DUAL_DIALOGUE_TOGGLE_ID: &str = "block-menu-dual-dialogue-toggle";
+
 pub(super) const BLOCK_MENU_SUBMENU_W: f32 = 148.0;
 pub(super) const BLOCK_MENU_SUBMENU_GAP: f32 = 4.0;
 
@@ -561,10 +567,51 @@ pub(super) struct BlockMenuViewSummary {
     pub selected_count: usize,
     pub uniform_type: Option<BlockType>,
     pub flags: BlockFlags,
-    pub todo_comment_count: usize,
-    pub critique_comment_count: usize,
+    pub comment_counts: [usize; 5],
+    pub show_dual_dialogue: bool,
+    pub dual_dialogue_active: bool,
     pub menu_w: f32,
     pub submenu_on_left: bool,
+}
+
+fn flag_menu_meta(kind: BlockFlagKind) -> (usize, &'static str, &'static str, &'static str, f32) {
+    match kind {
+        BlockFlagKind::Todo => (
+            0,
+            BLOCK_MENU_FLAG_TODO_ID,
+            BLOCK_MENU_TOGGLE_TODO_ID,
+            BLOCK_MENU_EDIT_TODO_NOTE_ID,
+            64.0,
+        ),
+        BlockFlagKind::Critique => (
+            1,
+            BLOCK_MENU_FLAG_CRITIQUE_ID,
+            BLOCK_MENU_TOGGLE_CRITIQUE_ID,
+            BLOCK_MENU_EDIT_CRITIQUE_NOTE_ID,
+            92.0,
+        ),
+        BlockFlagKind::Synopsis => (
+            2,
+            BLOCK_MENU_FLAG_SYNOPSIS_ID,
+            BLOCK_MENU_TOGGLE_SYNOPSIS_ID,
+            BLOCK_MENU_EDIT_SYNOPSIS_NOTE_ID,
+            120.0,
+        ),
+        BlockFlagKind::Omitted => (
+            3,
+            BLOCK_MENU_FLAG_OMITTED_ID,
+            BLOCK_MENU_TOGGLE_OMITTED_ID,
+            BLOCK_MENU_EDIT_OMITTED_NOTE_ID,
+            148.0,
+        ),
+        BlockFlagKind::Alt => (
+            4,
+            BLOCK_MENU_FLAG_ALT_ID,
+            BLOCK_MENU_TOGGLE_ALT_ID,
+            BLOCK_MENU_EDIT_ALT_NOTE_ID,
+            176.0,
+        ),
+    }
 }
 
 fn flag_dot<'a>(color: [f32; 4]) -> Element<'a, Message> {
@@ -656,12 +703,25 @@ impl FolioApp {
                 },
                 p,
             ))
-            .push(kit::hairline_h(p.border))
-            .push(flag_submenu_row(BlockFlagKind::Todo, BLOCK_MENU_FLAG_TODO_ID))
-            .push(flag_submenu_row(
-                BlockFlagKind::Critique,
-                BLOCK_MENU_FLAG_CRITIQUE_ID,
+            .push(kit::hairline_h(p.border));
+        if summary.show_dual_dialogue {
+            actions_col = actions_col.push(kit::menu_action_row(
+                kit::MenuActionRowSpec {
+                    id: Some(BLOCK_MENU_DUAL_DIALOGUE_TOGGLE_ID),
+                    leading: None,
+                    label: "Dual dialogue",
+                    trailing: if summary.dual_dialogue_active { "✓" } else { "" },
+                    text_color: None,
+                    on_press: Some(Message::ToggleDualDialogue(menu.block_idx)),
+                    on_hover: Some(Message::HoverBlockMenuSubmenu(None)),
+                },
+                p,
             ));
+        }
+        for kind in BlockFlagKind::ALL {
+            let (_, trigger_id, _, _, _) = flag_menu_meta(kind);
+            actions_col = actions_col.push(flag_submenu_row(kind, trigger_id));
+        }
 
         let pane_id = menu.pane_id;
         let block_idx = menu.block_idx;
@@ -722,25 +782,10 @@ impl FolioApp {
         let p = self.settings.theme.palette();
         let pane_id = menu.pane_id;
         let block_idx = menu.block_idx;
-        let (flag, toggle_id, note_id, note_count, row_offset_y) = match sub_kind {
-            BlockFlagKind::Todo => (
-                BlockFlags::TODO,
-                BLOCK_MENU_TOGGLE_TODO_ID,
-                BLOCK_MENU_EDIT_TODO_NOTE_ID,
-                summary.todo_comment_count,
-                64.0_f32,
-            ),
-            BlockFlagKind::Critique => (
-                BlockFlags::CRITIQUE,
-                BLOCK_MENU_TOGGLE_CRITIQUE_ID,
-                BLOCK_MENU_EDIT_CRITIQUE_NOTE_ID,
-                summary.critique_comment_count,
-                92.0_f32,
-            ),
-            BlockFlagKind::Synopsis | BlockFlagKind::Omitted | BlockFlagKind::Alt => {
-                return iced::widget::Space::new().into();
-            }
-        };
+        let flag = BlockFlags::from_kind(sub_kind);
+        let (slot, _, toggle_id, note_id, row_offset_y) = flag_menu_meta(sub_kind);
+        let note_count = summary.comment_counts[slot];
+        let dual_shift = if summary.show_dual_dialogue { 28.0 } else { 0.0 };
         let multi_shift = if summary.selected_count > 1 { 28.0 } else { 0.0 };
         let count_label = if note_count > 0 {
             note_count.to_string()
@@ -790,7 +835,7 @@ impl FolioApp {
                 .style(move |_| kit::elevated_popover_surface(p)),
         ))
         .padding(Padding {
-            top: row_offset_y + multi_shift,
+            top: row_offset_y + dual_shift + multi_shift,
             right: 0.0,
             bottom: 0.0,
             left: 0.0,

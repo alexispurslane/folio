@@ -22,11 +22,15 @@ pub const BLOCK_PICKER_GROUP_HEADING_ID: &str = "block-picker-group-heading";
 /// Widget ID for the grouped `Alert ▾` dropdown tile inside Block Picker / Turn Into.
 pub const BLOCK_PICKER_GROUP_ALERT_ID: &str = "block-picker-group-alert";
 
+/// Widget ID for the grouped `Script ▾` dropdown tile inside Block Picker / Turn Into.
+pub const BLOCK_PICKER_GROUP_SCRIPT_ID: &str = "block-picker-group-script";
+
 /// Multi-variant block family collapsed into an in-place dropdown tile when the picker query is empty.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockPickerGroup {
     Heading,
     Alert,
+    Script,
 }
 
 /// One cell in the default empty-query Block Picker / Turn Into 2-column grid.
@@ -53,11 +57,23 @@ const ALERT_GROUP_MEMBERS: [BlockType; 5] = [
     BlockType::CalloutCaution,
 ];
 
+/// All seven composable screenplay block types collapsed under `BlockPickerGroup::Script`.
+pub const SCRIPT_GROUP_MEMBERS: [BlockType; 7] = [
+    BlockType::SceneHeading,
+    BlockType::Action,
+    BlockType::Character,
+    BlockType::Parenthetical,
+    BlockType::Dialogue,
+    BlockType::Transition,
+    BlockType::Shot,
+];
+
 /// Returns the ordered variants inside `group`.
 pub const fn group_members(group: BlockPickerGroup) -> &'static [BlockType] {
     match group {
         BlockPickerGroup::Heading => &HEADING_GROUP_MEMBERS,
         BlockPickerGroup::Alert => &ALERT_GROUP_MEMBERS,
+        BlockPickerGroup::Script => &SCRIPT_GROUP_MEMBERS,
     }
 }
 
@@ -66,6 +82,7 @@ pub const fn group_label(group: BlockPickerGroup) -> &'static str {
     match group {
         BlockPickerGroup::Heading => "Heading",
         BlockPickerGroup::Alert => "Alert",
+        BlockPickerGroup::Script => "Script",
     }
 }
 
@@ -74,6 +91,7 @@ pub const fn group_badge(group: BlockPickerGroup) -> &'static str {
     match group {
         BlockPickerGroup::Heading => "H",
         BlockPickerGroup::Alert => "!",
+        BlockPickerGroup::Script => "SCR",
     }
 }
 
@@ -82,6 +100,7 @@ pub const fn group_trigger_id(group: BlockPickerGroup) -> &'static str {
     match group {
         BlockPickerGroup::Heading => BLOCK_PICKER_GROUP_HEADING_ID,
         BlockPickerGroup::Alert => BLOCK_PICKER_GROUP_ALERT_ID,
+        BlockPickerGroup::Script => BLOCK_PICKER_GROUP_SCRIPT_ID,
     }
 }
 
@@ -102,12 +121,13 @@ pub fn group_contains(group: BlockPickerGroup, bt: BlockType) -> bool {
     group_members(group).contains(&bt)
 }
 
-/// Collapses Heading and Alert variants inside `candidates` into one grouped dropdown entry each
-/// while preserving canonical order for the empty-query 2-column grid.
+/// Collapses Heading, Alert, and Script variants inside `candidates` into one grouped dropdown
+/// entry each while preserving canonical order for the empty-query 2-column grid.
 pub fn build_default_picker_grid(candidates: &[BlockType]) -> Vec<BlockPickerGridEntry> {
     let mut out = Vec::with_capacity(candidates.len());
     let mut emitted_heading = false;
     let mut emitted_alert = false;
+    let mut emitted_script = false;
     for &bt in candidates {
         if group_contains(BlockPickerGroup::Heading, bt) {
             if !emitted_heading {
@@ -118,6 +138,11 @@ pub fn build_default_picker_grid(candidates: &[BlockType]) -> Vec<BlockPickerGri
             if !emitted_alert {
                 out.push(BlockPickerGridEntry::Group(BlockPickerGroup::Alert));
                 emitted_alert = true;
+            }
+        } else if group_contains(BlockPickerGroup::Script, bt) {
+            if !emitted_script {
+                out.push(BlockPickerGridEntry::Group(BlockPickerGroup::Script));
+                emitted_script = true;
             }
         } else {
             out.push(BlockPickerGridEntry::Single(bt));

@@ -424,6 +424,17 @@ impl<Message> DocumentWidget<Message> {
             return;
         };
 
+        if !has_pending_prefix && is_alt_script_digit(stroke) {
+            let caret_block = self.view.cursor_state.cursor.block;
+            let in_script = self
+                .view
+                .doc
+                .read(|doc| caret_block < doc.block_count() && doc.block(caret_block).data.is_script());
+            if !in_script {
+                return;
+            }
+        }
+
         let external_clipboard = needs_clipboard_read(stroke)
             .then(|| ctx.clipboard.read(iced::advanced::clipboard::Kind::Standard))
             .flatten();
@@ -461,6 +472,14 @@ impl<Message> DocumentWidget<Message> {
         shell.capture_event();
         true
     }
+}
+
+fn is_alt_script_digit(stroke: KeyStroke) -> bool {
+    stroke.mods.alt()
+        && !stroke.mods.ctrl()
+        && !stroke.mods.meta()
+        && !stroke.mods.shift()
+        && matches!(stroke.key, Key::Char('1'..='7'))
 }
 
 fn needs_clipboard_read(stroke: KeyStroke) -> bool {

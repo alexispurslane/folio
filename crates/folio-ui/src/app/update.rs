@@ -184,7 +184,12 @@ impl FolioApp {
             | Message::DeleteSelectedBlocks
             | Message::BlockMenuConvert(_, _, _)
             | Message::BlockMenuDuplicate(_, _)
-            | Message::BlockMenuDelete(_, _) => self.update_block_actions(message),
+            | Message::BlockMenuDelete(_, _)
+            | Message::ToggleDualDialogue(_) => self.update_block_actions(message),
+            Message::AddAltLine(block_idx) => self.handle_add_alt_line(block_idx),
+            Message::CycleAltLine { block_idx, forward } => {
+                self.handle_cycle_alt_line(block_idx, forward)
+            }
 
             Message::ContextCut
             | Message::ContextCopy
