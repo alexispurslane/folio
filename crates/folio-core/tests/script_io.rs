@@ -157,11 +157,23 @@ fn fountain_export_round_trips_annotations_dual_dialogue_and_title_page() {
     }));
 
     let exported = export_fountain(&doc);
+    assert!(exported.ends_with('\n'));
+    assert!(!exported.ends_with("\n\n"));
     assert!(exported.contains("Title: HARBOR WATCH"));
+    assert!(exported.contains("\nEXT. HARBOR - DAWN\n"));
+    assert!(!exported.contains(".EXT. HARBOR - DAWN"));
+    assert!(exported.contains("\nMARA\n(softly)\nHold steady.\n"));
+    assert!(!exported.contains("@MARA"));
+    assert!(exported.contains("\nDISSOLVE TO:\n"));
+    assert!(!exported.contains("> DISSOLVE TO:"));
     assert!(exported.contains("= Opening beat."));
     assert!(exported.contains("[[Tighten verb.]]"));
     assert!(exported.contains("JONAH ^"));
     assert!(exported.contains("/*"));
+
+    // Empty document exports to empty string without spurious newline.
+    let empty_doc = DocumentBuffer::from_blocks(vec![BlockData::text("")]);
+    assert_eq!(export_fountain(&empty_doc), "");
 
     let reimported = import_fountain(&exported);
     reimported.check_invariants();
@@ -252,6 +264,7 @@ fn fdx_imports_and_exports_all_elements_dual_dialogue_inline_styles_entities_and
     assert!(xml_clean.contains("Style=\"Underline\""));
     assert!(xml_clean.contains("&amp;"));
     assert!(xml_clean.contains("&lt;now&gt;"));
+    assert!(xml_clean.contains("&quot;text&quot;"));
     assert!(!xml_clean.contains("OMITTED SECRET LINE"));
     assert!(!xml_clean.contains("Verify prop"));
     assert!(!xml_clean.contains("Alternate action line"));
@@ -296,12 +309,364 @@ fn fdx_rejects_malformed_xml_without_panicking() {
         "<FinalDraft><Content><Paragraph Type=\"Action\"><Text>Hi</Text></Paragraph></Content>",
         "<FinalDraft><Content><Paragraph Type=\"unterminated><Text>Hi</Text></Paragraph></Content></FinalDraft>",
         "<FinalDraft><!-- unclosed comment</FinalDraft>",
+        "<FinalDraft><Content/></FinalDraft>trailing",
+        "<FinalDraft><Content><Paragraph Type=ActionA><Text>Hi</Text></Paragraph></Content></FinalDraft>",
     ] {
         assert!(
             import_fdx(bad).is_err(),
             "malformed FDX must return Err: {bad:?}"
         );
     }
+
+    // Excessive XML nesting (> 128 levels) must be rejected cleanly.
+    let deep = format!(
+        "<FinalDraft><Content>{}{}</Content></FinalDraft>",
+        "<A>".repeat(130),
+        "</A>".repeat(130)
+    );
+    assert!(import_fdx(&deep).is_err());
+}
+
+#[test]
+fn fountain_edge_cases_cover_multiline_title_notes_directives_boneyard_and_forced_exports() {
+    // 1. Multi-line title page (3-space and tab continuations) across all 7 fields + whitespace separator.
+    let ml_fountain = "\
+Title: LINE ONE
+   LINE TWO
+Subtitle: SUB ONE
+\tSUB TWO
+Credit: Written by
+   and produced by
+Author: Alice
+   Bob
+Draft: First
+\tRevised
+Date: 2026-12-11
+   Evening
+Contact: office@example.com
+\t555-0100
+   
+INT. ROOM - DAY
+
+Action with [[inline one]] and [[   ]] and [[inline two]] text.
+
+[[multi
+line
+note]]
+
+[[
+  
+]]
+
+[[broken
+note]] trailing
+
+===
+
+==
+
+###### Level Six
+
+######## Not A Heading
+
+> THE END <
+
+CUT TO:
+
+ALL CAPS LINE
+
+cut to:
+
+.FORCED SLUG
+Next line.
+
+> FADE OUT.
+After trans.
+
+INT. LAB - DAY
+After slug.
+
+@mcclane
+(Wait) is that true?
+= Stop dialogue here.
+
+MARA
+Line one.
+# Act Two
+
+JONAH
+Line two.
+[[Stand alone ends turn]]
+
+/*
+INT. OMITTED - DAY
+*/
+
+After boneyard action.
+";
+    let doc = import_fountain(ml_fountain);
+    doc.check_invariants();
+    let tp = doc.title_page().expect("multiline title page");
+    assert_eq!(tp.title.as_deref(), Some("LINE ONE\nLINE TWO"));
+    assert_eq!(tp.subtitle.as_deref(), Some("SUB ONE\nSUB TWO"));
+    assert_eq!(tp.credit.as_deref(), Some("Written by\nand produced by"));
+    assert_eq!(tp.author.as_deref(), Some("Alice\nBob"));
+    assert_eq!(tp.draft.as_deref(), Some("First\nRevised"));
+    assert_eq!(tp.date.as_deref(), Some("2026-12-11\nEvening"));
+    assert_eq!(tp.contact.as_deref(), Some("office@example.com\n555-0100"));
+
+    // Inline notes + multi-line standalone note attached to block 1 (action).
+    assert_eq!(
+        doc.block(1).data,
+        BlockData::script(ScriptElementKind::Action, "Action with  and  and  text.")
+    );
+    let b1_comments: Vec<String> = doc
+        .block_annotations_at(1)
+        .comments()
+        .iter()
+        .map(|c| c.text.to_string())
+        .collect();
+    assert_eq!(
+        b1_comments,
+        vec![
+            "inline one".to_owned(),
+            "inline two".to_owned(),
+            "multi\nline\nnote".to_owned(),
+        ]
+    );
+    // Unterminated multi-line standalone note at EOF must not panic.
+    let unterminated_note = import_fountain("INT. ROOM - DAY\n\n[[unterminated\nline 2");
+    unterminated_note.check_invariants();
+
+    // `===` must be treated as a page break, never falling through as a `==` synopsis.
+    let has_double_eq_synopsis = (0..doc.block_count()).any(|i| {
+        doc.block_annotations_at(i)
+            .comments()
+            .iter()
+            .any(|c| c.flags.contains(BlockFlags::SYNOPSIS) && c.text == "==")
+    });
+    assert!(!has_double_eq_synopsis, "`===` must be skipped as a page break");
+
+    // Multi-line standalone note must consume its closing line completely (not re-parse `note]]` or `line`).
+    let datas: Vec<&BlockData> = (0..doc.block_count()).map(|i| &doc.block(i).data).collect();
+    assert!(!datas.contains(&&BlockData::script(ScriptElementKind::Action, "===")));
+    assert!(!datas.contains(&&BlockData::script(ScriptElementKind::Action, "note]]")));
+    assert!(!datas.contains(&&BlockData::script(ScriptElementKind::Action, "line")));
+
+    // Dialogue lines starting with `[[note]]` or ending with `[[note]]` (inline notes, not standalone
+    // directives) must remain Dialogue inside the turn.
+    let inline_note_turn = import_fountain(
+        "MARA\nHello [[inline end]]\n[[inline start]] world\n",
+    );
+    assert_eq!(inline_note_turn.block_count(), 3);
+    assert_eq!(
+        inline_note_turn.block(1).data,
+        BlockData::script(ScriptElementKind::Dialogue, "Hello")
+    );
+    assert_eq!(
+        inline_note_turn.block(2).data,
+        BlockData::script(ScriptElementKind::Dialogue, "world")
+    );
+    let has_eq_synopsis = (0..doc.block_count()).any(|i| {
+        doc.block_annotations_at(i)
+            .comments()
+            .iter()
+            .any(|c| c.flags.contains(BlockFlags::SYNOPSIS) && c.text == "=")
+    });
+    assert!(has_eq_synopsis, "`==` must parse as synopsis `=`, not a page break");
+    let expected_blocks = [
+        BlockData::heading(6, "Level Six"),
+        BlockData::script(ScriptElementKind::Action, "######## Not A Heading"),
+        BlockData::script(ScriptElementKind::Action, "THE END"),
+        BlockData::script(ScriptElementKind::Transition, "CUT TO:"),
+        BlockData::script(ScriptElementKind::Action, "ALL CAPS LINE"),
+        BlockData::script(ScriptElementKind::Action, "cut to:"),
+        BlockData::script(ScriptElementKind::SceneHeading, "FORCED SLUG"),
+        BlockData::script(ScriptElementKind::Transition, "FADE OUT."),
+        BlockData::script(ScriptElementKind::SceneHeading, "INT. LAB - DAY"),
+        BlockData::script(ScriptElementKind::Character, "mcclane"),
+        BlockData::script(ScriptElementKind::Dialogue, "(Wait) is that true?"),
+        BlockData::heading(1, "Act Two"),
+        BlockData::script(ScriptElementKind::Action, "After boneyard action."),
+    ];
+    for expected in &expected_blocks {
+        assert!(datas.contains(&expected), "missing expected block {expected:?}");
+    }
+    assert!(
+        !doc.block_flags_at(doc.block_count() - 1)
+            .contains(BlockFlags::OMITTED)
+    );
+}
+
+#[test]
+fn fountain_export_formats_forced_prefixes_annotations_parentheticals_and_omitted_boundaries() {
+    let mut om0 = AnnotatedBlock::plain(BlockData::script(ScriptElementKind::Action, "Cut first."));
+    om0.annotations.set_flag(BlockFlags::OMITTED);
+
+    let mut ch_syn = AnnotatedBlock::plain(BlockData::script(ScriptElementKind::Character, "MARA"));
+    ch_syn
+        .annotations
+        .push_comment(BlockComment::new(BlockFlags::SYNOPSIS, "Mara arrives."));
+
+    let mut ch_crit =
+        AnnotatedBlock::plain(BlockData::script(ScriptElementKind::Character, "JONAH"));
+    ch_crit
+        .annotations
+        .push_comment(BlockComment::new(BlockFlags::CRITIQUE, "Check tone"));
+
+    let mut par_crit =
+        AnnotatedBlock::plain(BlockData::script(ScriptElementKind::Parenthetical, "(softly"));
+    par_crit
+        .annotations
+        .push_comment(BlockComment::new(BlockFlags::CRITIQUE, "Keep short"));
+
+    let doc = DocumentBuffer::from_annotated_blocks(vec![
+        om0,
+        AnnotatedBlock::plain(BlockData::script(
+            ScriptElementKind::SceneHeading,
+            "FLASHBACK",
+        )),
+        ch_syn,
+        AnnotatedBlock::plain(BlockData::script(ScriptElementKind::Dialogue, "Hi.")),
+        ch_crit,
+        par_crit,
+        AnnotatedBlock::plain(BlockData::script(ScriptElementKind::Dialogue, "Bye.")),
+        AnnotatedBlock::plain(BlockData::script(ScriptElementKind::Character, "ORPHAN")),
+        AnnotatedBlock::plain(BlockData::script(ScriptElementKind::Action, "Plain action.")),
+        AnnotatedBlock::plain(BlockData::script(ScriptElementKind::Action, "#hash")),
+        AnnotatedBlock::plain(BlockData::script(ScriptElementKind::Action, ".dot")),
+        AnnotatedBlock::plain(BlockData::script(ScriptElementKind::Action, ">gt")),
+        AnnotatedBlock::plain(BlockData::script(ScriptElementKind::Action, "=eq")),
+        AnnotatedBlock::plain(BlockData::script(ScriptElementKind::Action, "@at")),
+        AnnotatedBlock::plain(BlockData::script(ScriptElementKind::Action, "!bang")),
+        AnnotatedBlock::plain(BlockData::script(ScriptElementKind::Action, "ALLCAPS")),
+        AnnotatedBlock::plain(BlockData::script(ScriptElementKind::Transition, "FADE OUT.")),
+    ]);
+
+    let out = export_fountain(&doc);
+    assert!(out.starts_with("/*\nCut first.\n*/\n\n.FLASHBACK\n"));
+    assert!(out.contains("MARA\n= Mara arrives.\n\nHi.\n"));
+    assert!(out.contains("JONAH [[Check tone]]\n((softly)\n\n[[Keep short]]\n\nBye.\n"));
+    assert!(out.contains("\n@ORPHAN\n\nPlain action.\n"));
+    assert!(out.contains("\n!#hash\n"));
+    assert!(out.contains("\n!.dot\n"));
+    assert!(out.contains("\n!>gt\n"));
+    assert!(out.contains("\n!=eq\n"));
+    assert!(out.contains("\n!@at\n"));
+    assert!(out.contains("\n!!bang\n"));
+    assert!(out.contains("\n!ALLCAPS\n"));
+    assert!(out.contains("\n> FADE OUT.\n"));
+
+    // Characters whose names start with Fountain prefixes or have no letters must be forced with `@`.
+    for weird in [".BOB", "!BOB", "#BOB", ">BOB", "=BOB", "@BOB", "INT. BOB", "123", "bob"] {
+        let d = DocumentBuffer::from_blocks(vec![
+            BlockData::script(ScriptElementKind::Character, weird),
+            BlockData::script(ScriptElementKind::Dialogue, "Line."),
+        ]);
+        let f = export_fountain(&d);
+        assert!(
+            f.starts_with(&format!("@{weird}\n")),
+            "expected forced @ for character {weird:?}, got {f:?}"
+        );
+    }
+}
+
+#[test]
+fn fdx_edge_cases_cover_inline_styles_entities_misc_xml_unlabeled_title_and_dual_variants() {
+    // 1. Export: ***bold italic***, <u>underline</u>, empty **** / ****** / <u></u>, apostrophes,
+    // orphan dual character (must NOT wrap with preceding Action or as dual pair).
+    let doc = DocumentBuffer::from_blocks(vec![
+        BlockData::script(
+            ScriptElementKind::Action,
+            "It's ***loud*** and <u>café</u> end.",
+        ),
+        BlockData::script(ScriptElementKind::Action, "<u>café</u>"),
+        BlockData::script(ScriptElementKind::Action, "<u></u> and <u>ab"),
+        BlockData::script(ScriptElementKind::Action, "<u>abcdef"),
+        BlockData::script(ScriptElementKind::Action, "****"),
+        BlockData::script(ScriptElementKind::Action, "******"),
+        BlockData::script_dual_character("SOLO"),
+        BlockData::script(ScriptElementKind::Dialogue, "Only one."),
+    ]);
+    let xml = export_fdx(&doc, false);
+    assert!(xml.contains(
+        "<Text>It&apos;s </Text>\n      <Text Style=\"Bold+Italic\">loud</Text>\n      <Text> and </Text>\n      <Text Style=\"Underline\">café</Text>\n      <Text> end.</Text>"
+    ));
+    assert!(xml.contains("<Paragraph Type=\"Action\">\n      <Text Style=\"Underline\">café</Text>\n    </Paragraph>"));
+    assert!(xml.contains("&lt;u&gt;&lt;/u&gt; and &lt;u&gt;ab"));
+    assert!(xml.contains("&lt;u&gt;abcdef"));
+    assert!(xml.contains("<Text>****</Text>"));
+    assert!(xml.contains("<Text>******</Text>"));
+    assert!(!xml.contains("<DualDialogue>"));
+
+    // 2. Import: header comment + DOCTYPE, interior comment + CDATA + PI + 1-char self-closing tag,
+    // &apos; entity, multi-paragraph ScriptNote with multiple Text runs, unlabeled TitlePage,
+    // single-char DualDialogue with 2 Dialogue paragraphs and a non-Paragraph child.
+    let rich_fdx = "\
+<?xml version=\"1.0\" encoding=\"UTF-8\"?><!--ab--><!DOCTYPE FinalDraft><FinalDraft DocumentType=\"Script\" Version=\"5\">
+  <Content>
+    <X/>
+    <Paragraph Type=\"Action\">
+      <Text><!--ab-->Don&apos;t <?cde?><![CDATA[panic <now>]]></Text>
+      <Text/>
+      <ScriptNote><Paragraph><Text>Note </Text><Text>line 1</Text></Paragraph><Paragraph><Text>Note line 2</Text></Paragraph></ScriptNote>
+    </Paragraph>
+    <Paragraph Type=\"Character\"><Text>MARA</Text></Paragraph>
+    <Paragraph Type=\"Dialogue\"><Text>Left.</Text></Paragraph>
+    <Paragraph>
+      <DualDialogue>
+        <Metadata/>
+        <Paragraph Type=\"Character\"><Text>JONAH</Text></Paragraph>
+        <Paragraph Type=\"Dialogue\"><Text>Right 1.</Text></Paragraph>
+        <Paragraph Type=\"Dialogue\"><Text>Right 2.</Text></Paragraph>
+      </DualDialogue>
+    </Paragraph>
+  </Content>
+  <TitlePage>
+    <Content>
+      <Paragraph><Text>UNLABELED TITLE</Text></Paragraph>
+      <Paragraph><Text>Written by</Text></Paragraph>
+      <Paragraph><Text>Jane Doe</Text></Paragraph>
+    </Content>
+  </TitlePage>
+</FinalDraft>
+";
+    let parsed = import_fdx(rich_fdx).expect("rich FDX must parse");
+    parsed.check_invariants();
+    assert_eq!(
+        parsed.block(0).data,
+        BlockData::script(ScriptElementKind::Action, "Don't panic <now>")
+    );
+    assert_eq!(
+        parsed.block_annotations_at(0).comments()[0].text.to_string(),
+        "Note line 1\nNote line 2"
+    );
+    assert_eq!(parsed.block_count(), 6);
+    assert!(!parsed.block(1).data.is_dual_character());
+    assert!(parsed.block(3).data.is_dual_character());
+    let tp = parsed.title_page().expect("unlabeled title page");
+    assert_eq!(tp.title.as_deref(), Some("UNLABELED TITLE"));
+    assert_eq!(tp.credit.as_deref(), Some("Written by"));
+    assert_eq!(tp.author.as_deref(), Some("Jane Doe"));
+
+    // Labeled TitlePage with an extra unlabeled paragraph must NOT overwrite labeled fields.
+    let labeled_plus_extra = "\
+<FinalDraft>
+  <Content><Paragraph Type=\"Action\"><Text>Hi</Text></Paragraph></Content>
+  <TitlePage>
+    <Content>
+      <Paragraph Label=\"Title\"><Text>REAL TITLE</Text></Paragraph>
+      <Paragraph><Text>STRAY LINE</Text></Paragraph>
+    </Content>
+  </TitlePage>
+</FinalDraft>
+";
+    let parsed2 = import_fdx(labeled_plus_extra).expect("labeled title page");
+    assert_eq!(
+        parsed2.title_page().and_then(|t| t.title.as_deref()),
+        Some("REAL TITLE")
+    );
+    assert_eq!(parsed2.title_page().and_then(|t| t.author.as_deref()), None);
 }
 
 fn arb_clean_word() -> impl Strategy<Value = String> {

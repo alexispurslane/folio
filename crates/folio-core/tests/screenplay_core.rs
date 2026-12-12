@@ -510,6 +510,19 @@ fn smart_enter_transitions_character_dialogue_and_parenthetical() {
     assert_eq!(ch.block(1).data, BlockData::script(ScriptElementKind::Dialogue, ""));
     assert_eq!(out.new_cursor, DocPos::new(1, 0));
 
+    // Non-dual Character keeps dual == false after smart_enter.
+    let mut plain_ch = DocumentBuffer::from_blocks(vec![BlockData::script(
+        ScriptElementKind::Character,
+        "JONAH",
+    )]);
+    let _ = plain_ch.smart_enter(DocPos::new(0, 5), None);
+    plain_ch.check_invariants();
+    assert!(!plain_ch.block(0).data.is_dual_character());
+    assert_eq!(
+        plain_ch.block(1).data,
+        BlockData::script(ScriptElementKind::Dialogue, "")
+    );
+
     let mut empty_ch = DocumentBuffer::from_blocks(vec![BlockData::script_dual_character("")]);
     let ech_id = empty_ch.block(0).id;
     let out = empty_ch.smart_enter(DocPos::new(0, 0), None);
@@ -670,16 +683,21 @@ fn smart_tab_and_dialogue_paren_shortcut_transitions() {
     assert_eq!(empty_par.block(0).data, BlockData::script(ScriptElementKind::Dialogue, ""));
     assert_eq!(out.new_cursor, DocPos::ZERO);
 
-    // Non-empty Action/Dialogue/Parenthetical return None.
+    // Non-empty Action/Character/Dialogue/Parenthetical return None.
     let mut non_empty = DocumentBuffer::from_blocks(vec![
         BlockData::script(ScriptElementKind::Action, "Walks."),
+        BlockData::script(ScriptElementKind::Character, "MARA"),
         BlockData::script(ScriptElementKind::Dialogue, "Hi."),
         BlockData::script(ScriptElementKind::Parenthetical, "(beat)"),
     ]);
     assert!(non_empty.smart_tab(DocPos::new(0, 6)).is_none());
-    assert!(non_empty.smart_tab(DocPos::new(1, 3)).is_none());
-    assert!(non_empty.smart_tab(DocPos::new(2, 6)).is_none());
+    assert!(non_empty.smart_tab(DocPos::new(1, 4)).is_none());
+    assert!(non_empty.smart_tab(DocPos::new(2, 3)).is_none());
+    assert!(non_empty.smart_tab(DocPos::new(3, 6)).is_none());
+}
 
+#[test]
+fn dialogue_paren_shortcut_transitions() {
     // `(` shortcut at col 0 of empty Dialogue (both direct and through EditorSession::insert_text).
     let mut paren_doc = DocumentBuffer::from_blocks(vec![BlockData::script(
         ScriptElementKind::Dialogue,
@@ -746,6 +764,16 @@ fn convert_script_kind_clears_dual_and_toggle_dual_walks_back_to_owning_characte
         .expect("toggle on Character");
     assert!(doc.block(1).data.is_dual_character());
 
+    // Converting a dual Character to Character is a no-op that preserves dual == true,
+    // and converting Action to Action is also a no-op.
+    assert!(doc
+        .convert_script_kind(1, ScriptElementKind::Character, DocPos::new(1, 0))
+        .is_none());
+    assert!(doc.block(1).data.is_dual_character());
+    assert!(doc
+        .convert_script_kind(0, ScriptElementKind::Action, DocPos::ZERO)
+        .is_none());
+
     // Toggle on Action or orphan Dialogue (preceded by Action) returns None.
     assert!(doc.toggle_dual_dialogue(0, DocPos::ZERO).is_none());
     assert!(doc.toggle_dual_dialogue(6, DocPos::new(6, 0)).is_none());
@@ -783,8 +811,10 @@ fn alt_line_add_and_cycle_work_on_prose_and_reject_non_text_blocks() {
 
     assert!(doc.add_alt(1, DocPos::new(1, 0)).is_none());
     assert!(doc.cycle_alt(1, true, DocPos::new(1, 0)).is_none());
+    assert!(doc.cycle_alt(99, true, DocPos::ZERO).is_none());
 
-    assert!(doc.add_alt(0, DocPos::new(0, 0)).is_some());
+    let add_out = doc.add_alt(0, DocPos::new(0, 0)).expect("add_alt on prose");
+    assert_eq!(add_out.dirty_blocks, 0..1);
     assert_eq!(doc.block(0).id, prose_id);
     assert!(doc.block_flags_at(0).contains(BlockFlags::ALT));
     let _ = doc.replace_range(
@@ -843,11 +873,17 @@ fn delete_alt_clears_alt_flag_only_when_last_alt_comment_is_removed() {
     doc.check_invariants();
 
     assert!(doc.delete_alt(0, 0, DocPos::ZERO).is_none());
-    assert!(doc.delete_alt(0, 1, DocPos::ZERO).is_some());
+    let del1 = doc
+        .delete_alt(0, 1, DocPos::ZERO)
+        .expect("delete first alt");
+    assert_eq!(del1.dirty_blocks, 0..1);
     doc.check_invariants();
     assert!(doc.block_flags_at(0).contains(BlockFlags::ALT));
 
-    assert!(doc.delete_alt(0, 1, DocPos::ZERO).is_some());
+    let del2 = doc
+        .delete_alt(0, 1, DocPos::ZERO)
+        .expect("delete last alt");
+    assert_eq!(del2.dirty_blocks, 0..1);
     doc.check_invariants();
     assert!(!doc.block_flags_at(0).contains(BlockFlags::ALT));
     assert!(doc.block_flags_at(0).contains(BlockFlags::TODO));

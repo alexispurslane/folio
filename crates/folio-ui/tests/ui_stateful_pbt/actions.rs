@@ -1036,6 +1036,10 @@ fn arb_screenwriting_action() -> impl Strategy<Value = UiAction> {
         2 => Just(UiAction::TogglePageBreaks),
         3 => (0usize..8).prop_map(|block_seed| UiAction::ToggleSpeakerFocus { block_seed }),
         3 => (0usize..8).prop_map(|title_seed| UiAction::EditTitlePage { title_seed }),
+        4 => (0usize..12).prop_map(|block_slot| UiAction::ToggleBlockFlag {
+            block_slot,
+            flag_idx: 3, // BlockFlags::OMITTED
+        }),
     ]
 }
 

@@ -785,3 +785,124 @@ fn script_lints_run_even_with_empty_dictionary_and_handle_unicode_speaker_names(
         )]
     );
 }
+
+#[test]
+fn script_lints_merge_overlap_sort_rank_incremental_bounds_and_leading_punct_key() {
+    // 1. Leading punctuation + space in speaker key must not insert leading space into key.
+    let punct_doc = DocumentBuffer::from_blocks(vec![
+        BlockData::script(ScriptElementKind::Character, "MARA"),
+        BlockData::script(ScriptElementKind::Dialogue, "Hello."),
+        BlockData::script(ScriptElementKind::Character, ". MARA"),
+        BlockData::script(ScriptElementKind::Dialogue, "Wait."),
+    ]);
+    let punct_lints = compute_script_lints_uncached(&punct_doc.snapshot());
+    assert_eq!(
+        punct_lints,
+        vec![DocSpellIssue::script_lint(
+            2,
+            0..6,
+            ". MARA".into(),
+            ScriptLintKind::SpeakerCasingDrift,
+            Some("MARA".into()),
+        )]
+    );
+
+    // 2. Merge & overlap rules + sort_rank tie-breaking + dedup_by + incremental Character/Parenthetical bounds.
+    let doc_buf = DocumentBuffer::from_blocks(vec![
+        // 0: Parenthetical at index 0 -> OrphanParenthetical
+        BlockData::script(ScriptElementKind::Parenthetical, "(start)"),
+        // 1: SpeakerCasingDrift (0..10) strictly overlaps Spelling("Zzzbad", 4..10) -> Spelling shadowed
+        BlockData::script(ScriptElementKind::Character, "Dr. Zzzbad"),
+        BlockData::script(ScriptElementKind::Dialogue, "Hello."),
+        // 3: SpeakerCasingDrift (0..4) does NOT overlap Spelling("zzzbad", 6..12) -> Spelling kept
+        BlockData::script(ScriptElementKind::Character, "Mara (zzzbad)"),
+        // 4: Two adjacent Spelling spans (0..6, 7..12) before ConsecutiveSpaces (12..14) + second ConsecutiveSpaces
+        BlockData::script(ScriptElementKind::Dialogue, "zzzbad walkd  hello  world."),
+        // 5: EmptyCharacterCue (0..15, NOT SpeakerCasingDrift) with Spelling("zzzbad", 8..14) -> Spelling kept!
+        BlockData::script(ScriptElementKind::Character, "ZZZBAD (zzzbad)"),
+        BlockData::script(ScriptElementKind::Action, "She walks."),
+        // 7: Character with "  " at EOF -> EmptyCharacterCue (rank 1) MUST sort before ConsecutiveSpaces (rank 4)
+        BlockData::script(ScriptElementKind::Character, "  "),
+    ]);
+
+    let dict = script_dict();
+    let cache = Arc::new(SharedSpellCache::new());
+    let worker = Arc::new(SpellWorker::spawn(dict, Arc::clone(&cache)));
+    let hub = DocumentIndexHub::new();
+    hub.register(Arc::clone(&worker) as Arc<dyn DocIndexSubscriber>);
+
+    let shared = SharedDocument::new(7, doc_buf, Arc::clone(&hub));
+    hub.activate_document(7, shared.snapshot(), 0..8);
+    wait_idle(&worker);
+    assert_worker_matches_oracle(&cache, &worker, &shared);
+
+    let issues = cache.doc_issues();
+    // Block 1: only SpeakerCasingDrift (Zzzbad spelling shadowed by partial overlap).
+    let b1: Vec<_> = issues.iter().filter(|it| it.block == 1).collect();
+    assert_eq!(b1.len(), 1);
+    assert_eq!(
+        b1[0].kind,
+        SpellIssueKind::ScriptLint(ScriptLintKind::SpeakerCasingDrift)
+    );
+    // Block 3: both SpeakerCasingDrift(0..4) and Spelling("zzzbad", 6..12).
+    let b3: Vec<_> = issues.iter().filter(|it| it.block == 3).collect();
+    assert_eq!(b3.len(), 2);
+    assert_eq!(
+        b3[0].kind,
+        SpellIssueKind::ScriptLint(ScriptLintKind::SpeakerCasingDrift)
+    );
+    assert_eq!(b3[1].kind, SpellIssueKind::Spelling);
+    assert_eq!(b3[1].word, "zzzbad");
+    // Block 4: sorted strictly ascending (Spelling 0..6, Spelling 7..12, Spaces 12..14, Spaces 19..21).
+    let b4: Vec<_> = issues.iter().filter(|it| it.block == 4).collect();
+    assert_eq!(b4.len(), 4);
+    assert_eq!(b4[0].raw_range, 0..6);
+    assert_eq!(b4[1].raw_range, 7..12);
+    assert_eq!(b4[2].raw_range, 12..14);
+    assert_eq!(b4[3].raw_range, 19..21);
+    // Block 5: EmptyCharacterCue (0..15) does NOT shadow Spelling("zzzbad", 8..14).
+    let b5: Vec<_> = issues.iter().filter(|it| it.block == 5).collect();
+    assert!(b5.iter().any(|it| it.kind == SpellIssueKind::Spelling && it.word == "zzzbad"));
+    assert!(
+        b5.iter()
+            .any(|it| it.kind == SpellIssueKind::ScriptLint(ScriptLintKind::EmptyCharacterCue))
+    );
+    // Block 7 ("  " at EOF): EmptyCharacterCue (rank 1) strictly before ConsecutiveSpaces (rank 4), both kept!
+    let b7: Vec<_> = issues.iter().filter(|it| it.block == 7).collect();
+    assert_eq!(b7.len(), 2);
+    assert_eq!(
+        b7[0].kind,
+        SpellIssueKind::ScriptLint(ScriptLintKind::EmptyCharacterCue)
+    );
+    assert_eq!(
+        b7[1].kind,
+        SpellIssueKind::ScriptLint(ScriptLintKind::ConsecutiveSpaces)
+    );
+
+    // Incremental edits:
+    // A. Edit Parenthetical at block 0 -> hits eval_script_lints_range with block_idx == 0.
+    shared.edit(EditOrigin::User, |doc| {
+        doc.insert_text(DocPos::new(0, 1), "soft ");
+    });
+    wait_idle(&worker);
+    assert_worker_matches_oracle(&cache, &worker, &shared);
+
+    // B. Delete Dialogue at block 2 (leaving Character "Dr. Zzzbad" at block 1 unfollowed) ->
+    // incremental patch MUST run the Character arm in eval_script_lints_range and raise EmptyCharacterCue.
+    shared.edit(EditOrigin::User, |doc| {
+        doc.delete_block(2, DocPos::new(2, 0));
+    });
+    wait_idle(&worker);
+    assert_worker_matches_oracle(&cache, &worker, &shared);
+    assert!(cache.doc_issues().iter().any(|it| {
+        it.block == 1
+            && it.kind == SpellIssueKind::ScriptLint(ScriptLintKind::EmptyCharacterCue)
+    }));
+
+    // C. Edit trailing Action block 5 -> neighbor Character at EOF (block 6) evaluated at block_idx + 1 == total.
+    shared.edit(EditOrigin::User, |doc| {
+        doc.insert_text(DocPos::new(5, 0), "Now ");
+    });
+    wait_idle(&worker);
+    assert_worker_matches_oracle(&cache, &worker, &shared);
+}

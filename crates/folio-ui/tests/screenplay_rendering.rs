@@ -945,3 +945,302 @@ fn spelling_drawer_shows_script_lint_badge_and_quick_fix_without_dictionary_butt
         "AutoCorrectFocusedIssue must apply ScriptLint quick_fix"
     );
 }
+
+#[test]
+fn focus_filter_three_turns_labels_wrapping_scroll_empty_mask_and_cache_fallback() {
+    let mut blocks = vec![
+        BlockData::script(ScriptElementKind::SceneHeading, "INT. HALL - DAY"), // 0
+        BlockData::script(ScriptElementKind::Character, "MARA"),               // 1 (turn 0: 1..5, 2 dialogue lines)
+        BlockData::script(ScriptElementKind::Parenthetical, "(softly)"),       // 2
+        BlockData::script(ScriptElementKind::Dialogue, "First line."),         // 3
+        BlockData::script(ScriptElementKind::Dialogue, "First line cont."),    // 4
+        BlockData::script(ScriptElementKind::Action, "Mid beat one."),         // 5
+        BlockData::script(ScriptElementKind::Character, "MARA"),               // 6 (turn 1: 6..8)
+        BlockData::script(ScriptElementKind::Dialogue, "Second line."),        // 7
+        BlockData::script(ScriptElementKind::Action, "Mid beat two."),         // 8
+        BlockData::script(ScriptElementKind::Character, "MARA"),               // 9 (turn 2: 9..11)
+        BlockData::script(ScriptElementKind::Dialogue, "Third line."),         // 10
+        BlockData::script(ScriptElementKind::Action, "Tail beat."),            // 11
+        BlockData::script(ScriptElementKind::Character, "SILENT"),             // 12 (0 dialogue lines)
+        BlockData::script(ScriptElementKind::Action, "Quiet."),                // 13
+        BlockData::script(ScriptElementKind::Character, "SOLO"),               // 14 (1 dialogue line)
+        BlockData::script(ScriptElementKind::Dialogue, "Only one."),           // 15
+    ];
+    for i in 0..40 {
+        blocks.push(BlockData::script(
+            ScriptElementKind::Action,
+            format!("Padding beat {i} before mid target."),
+        ));
+    }
+    blocks.push(BlockData::script(ScriptElementKind::Character, "DEEP")); // 56 (middle of doc, unclamped scroll!)
+    blocks.push(BlockData::script(ScriptElementKind::Dialogue, "Mid down.")); // 57
+    for i in 0..40 {
+        blocks.push(BlockData::script(
+            ScriptElementKind::Action,
+            format!("Padding beat {i} after mid target."),
+        ));
+    }
+    blocks.push(BlockData::script(ScriptElementKind::Character, "BOTTOM")); // 98 (clamps to max_scroll!)
+    blocks.push(BlockData::script(ScriptElementKind::Dialogue, "Very bottom.")); // 99
+
+    let dir = TempDir::new().expect("tempdir");
+    let mut app = boot_app_with_blocks(&dir, blocks);
+    app.flush_background_workers_sync();
+    let pane_id = app.workspace.focused_pane;
+    let tab_id = app.workspace.active_tab_of(pane_id).unwrap().tab_id;
+    app.tab_models.get_mut(&tab_id).unwrap().last_viewport_height = 600.0;
+
+    // 1. Empty Flags mask normalizes to FocusFilter::None.
+    let _ = app.update(Message::SetFocusFilter(FocusFilter::Flags(BlockFlags::EMPTY)));
+    assert_eq!(app.tab_models[&tab_id].focus_filter, FocusFilter::None);
+
+    // 2. Three MARA turns (4 dialogue lines total, so line_count != turns!):
+    // stepper bar shows "MARA (4 lines)" + "1 / 3", Prev goes 0->2->1 (distinguishing -1 from +1!).
+    app.tab_models.get_mut(&tab_id).unwrap().session.cursor = DocPos::new(1, 0);
+    let _ = app.update(Message::SetFocusFilter(FocusFilter::Speaker {
+        canonical_name: "MARA".into(),
+    }));
+    {
+        let mut ui = Simulator::with_size(iced::Settings::default(), Size::new(1280.0, 800.0), app.view());
+        assert!(ui.find("MARA (4 lines)").is_ok());
+        assert!(ui.find("1 / 3").is_ok());
+    }
+    click_simulator_id(&mut app, "focus-filter-prev");
+    assert_eq!(app.tab_models[&tab_id].session.cursor.block, 10, "prev from turn 0 must wrap to turn 2");
+    {
+        let mut ui = Simulator::with_size(iced::Settings::default(), Size::new(1280.0, 800.0), app.view());
+        assert!(ui.find("3 / 3").is_ok());
+    }
+    click_simulator_id(&mut app, "focus-filter-prev");
+    assert_eq!(app.tab_models[&tab_id].session.cursor.block, 7, "prev from turn 2 must go to turn 1");
+    click_simulator_id(&mut app, "focus-filter-next");
+    assert_eq!(app.tab_models[&tab_id].session.cursor.block, 10, "next from turn 1 goes to turn 2");
+
+    // 3. Stepping when cursor is OUTSIDE any MARA turn (at block 0, block 5, block 11).
+    app.tab_models.get_mut(&tab_id).unwrap().session.cursor = DocPos::new(0, 0);
+    let _ = app.update(Message::StepFocusFilter(1));
+    assert_eq!(app.tab_models[&tab_id].session.cursor.block, 3);
+    app.tab_models.get_mut(&tab_id).unwrap().session.cursor = DocPos::new(0, 0);
+    let _ = app.update(Message::StepFocusFilter(-1));
+    assert_eq!(app.tab_models[&tab_id].session.cursor.block, 10);
+    app.tab_models.get_mut(&tab_id).unwrap().session.cursor = DocPos::new(5, 0);
+    let _ = app.update(Message::StepFocusFilter(1));
+    assert_eq!(app.tab_models[&tab_id].session.cursor.block, 7);
+    app.tab_models.get_mut(&tab_id).unwrap().session.cursor = DocPos::new(5, 0);
+    let _ = app.update(Message::StepFocusFilter(-1));
+    assert_eq!(app.tab_models[&tab_id].session.cursor.block, 3);
+    app.tab_models.get_mut(&tab_id).unwrap().session.cursor = DocPos::new(11, 0);
+    let _ = app.update(Message::StepFocusFilter(1));
+    assert_eq!(app.tab_models[&tab_id].session.cursor.block, 3);
+
+    // 4. Singular "1 line" (SOLO) and 0-dialogue speaker (SILENT -> count falls back to 1 turn).
+    let _ = app.update(Message::SetFocusFilter(FocusFilter::Speaker {
+        canonical_name: "SOLO".into(),
+    }));
+    {
+        let mut ui = Simulator::with_size(iced::Settings::default(), Size::new(1280.0, 800.0), app.view());
+        assert!(ui.find("SOLO (1 line)").is_ok());
+    }
+    let _ = app.update(Message::SetFocusFilter(FocusFilter::Speaker {
+        canonical_name: "SILENT".into(),
+    }));
+    {
+        let mut ui = Simulator::with_size(iced::Settings::default(), Size::new(1280.0, 800.0), app.view());
+        assert!(ui.find("SILENT (1 line)").is_ok());
+    }
+
+    // 5. Stepping to mid-document DEEP scrolls viewport strictly inside (0, max_scroll),
+    // verifying exact (block_y_offset - vh * 0.28) without saturating at max_scroll.
+    let _ = app.update(Message::SetFocusFilter(FocusFilter::Speaker {
+        canonical_name: "DEEP".into(),
+    }));
+    app.tab_models.get_mut(&tab_id).unwrap().session.cursor = DocPos::new(0, 0);
+    let _ = app.update(Message::StepFocusFilter(1));
+    assert_eq!(app.tab_models[&tab_id].session.cursor.block, 57);
+    let (expected_scroll, max_scroll, actual_scroll) = {
+        let tab = &app.tab_models[&tab_id];
+        let vh = 600.0_f64;
+        let (exp, max_s) = tab.doc.read(|d| {
+            let max_s = (d.total_height() - vh + 200.0).max(0.0);
+            ((d.block_y_offset(57) - vh * 0.28).clamp(0.0, max_s), max_s)
+        });
+        (exp, max_s, tab.scroll_y)
+    };
+    assert!(expected_scroll > 100.0 && expected_scroll < max_scroll - 100.0);
+    assert!(
+        (actual_scroll - expected_scroll).abs() < 1.0,
+        "actual_scroll={actual_scroll} expected={expected_scroll}"
+    );
+
+    // 6. Stepping to very bottom clamps scroll_y to exact max_scroll = total_height - vh + 200.
+    let _ = app.update(Message::SetFocusFilter(FocusFilter::Speaker {
+        canonical_name: "BOTTOM".into(),
+    }));
+    app.tab_models.get_mut(&tab_id).unwrap().session.cursor = DocPos::new(0, 0);
+    let _ = app.update(Message::StepFocusFilter(1));
+    assert_eq!(app.tab_models[&tab_id].session.cursor.block, 99);
+    assert!(
+        (app.tab_models[&tab_id].scroll_y - max_scroll).abs() < 1.0,
+        "bottom scroll={} expected max_scroll={max_scroll}",
+        app.tab_models[&tab_id].scroll_y
+    );
+}
+
+#[test]
+fn focus_filter_flag_labels_pluralization_stepping_and_uncached_speaker_scan() {
+    let blocks = vec![
+        BlockData::script(ScriptElementKind::Character, "MARA"),
+        BlockData::script(ScriptElementKind::Parenthetical, "(softly)"),
+        BlockData::script(ScriptElementKind::Dialogue, "Line one."),
+        BlockData::script(ScriptElementKind::Dialogue, "Line two."),
+        BlockData::script(ScriptElementKind::Action, "Action A."),
+        BlockData::script(ScriptElementKind::Action, "Action B."),
+        BlockData::script(ScriptElementKind::Character, "SILENT"),
+        BlockData::script(ScriptElementKind::Action, "End."),
+    ];
+    let dir = TempDir::new().expect("tempdir");
+    let mut app = boot_app_with_blocks(&dir, blocks);
+    let pane_id = app.workspace.focused_pane;
+    let tab_id = app.workspace.active_tab_of(pane_id).unwrap().tab_id;
+    app.tab_models[&tab_id]
+        .doc
+        .edit(folio_core::EditOrigin::User, |d| {
+            d.set_block_flag(0, BlockFlags::TODO, DocPos::ZERO);
+            d.set_block_flag(4, BlockFlags::TODO, DocPos::ZERO);
+            d.set_block_flag(5, BlockFlags::CRITIQUE, DocPos::ZERO);
+            d.set_block_flag(6, BlockFlags::SYNOPSIS, DocPos::ZERO);
+            d.set_block_flag(7, BlockFlags::OMITTED, DocPos::ZERO);
+            d.set_block_flag(2, BlockFlags::ALT, DocPos::ZERO);
+        });
+
+    // Check every flag filter label + singular/plural + stepper counts ("1/2", "2/2", "0/0").
+    let flag_cases = [
+        (BlockFlags::TODO, "Todo (2 blocks)", "2 / 2"),
+        (BlockFlags::CRITIQUE, "Critique (1 block)", "1 / 1"),
+        (BlockFlags::SYNOPSIS, "Synopsis (1 block)", "1 / 1"),
+        (BlockFlags::OMITTED, "Omitted (1 block)", "1 / 1"),
+        (BlockFlags::ALT, "Alt (1 block)", "1 / 1"),
+        (BlockFlags::TODO.with(BlockFlags::CRITIQUE), "Flagged (3 blocks)", "2 / 3"),
+    ];
+    app.tab_models.get_mut(&tab_id).unwrap().session.cursor = DocPos::new(4, 0);
+    for (mask, expected_label, expected_pos) in flag_cases {
+        let _ = app.update(Message::SetFocusFilter(FocusFilter::Flags(mask)));
+        let mut ui = Simulator::with_size(iced::Settings::default(), Size::new(1280.0, 800.0), app.view());
+        assert!(ui.find(expected_label).is_ok(), "missing label {expected_label}");
+        assert!(ui.find(expected_pos).is_ok(), "missing pos {expected_pos} for {expected_label}");
+    }
+
+    // Zero matching blocks shows "0 / 0".
+    let _ = app.update(Message::SetFocusFilter(FocusFilter::Speaker {
+        canonical_name: "NOBODY".into(),
+    }));
+    {
+        let mut ui = Simulator::with_size(iced::Settings::default(), Size::new(1280.0, 800.0), app.view());
+        assert!(ui.find("NOBODY (0 lines)").is_ok());
+        assert!(ui.find("0 / 0").is_ok());
+    }
+
+    // Exercise uncached fallback path when script_cache doc_id mismatches: replace tab.doc with an
+    // unsubscribed SharedDocument holding 1 line for MARA while script_cache still holds 2 lines.
+    let hub_isolated = folio_core::DocumentIndexHub::new();
+    let one_line_mara = DocumentBuffer::from_blocks(vec![
+        BlockData::script(ScriptElementKind::Character, "MARA"),
+        BlockData::script(ScriptElementKind::Dialogue, "Only one."),
+        BlockData::script(ScriptElementKind::Character, "SILENT"),
+        BlockData::script(ScriptElementKind::Action, "End."),
+    ]);
+    app.tab_models.get_mut(&tab_id).unwrap().doc_id = 999_999;
+    app.tab_models.get_mut(&tab_id).unwrap().doc =
+        folio_core::SharedDocument::new(999_999, one_line_mara.clone(), Arc::clone(&hub_isolated));
+    app.tab_models.get_mut(&tab_id).unwrap().session.cursor = DocPos::new(1, 0);
+    let _ = app.update(Message::SetFocusFilter(FocusFilter::Speaker {
+        canonical_name: "MARA".into(),
+    }));
+    {
+        let mut ui = Simulator::with_size(iced::Settings::default(), Size::new(1280.0, 800.0), app.view());
+        assert!(ui.find("MARA (1 line)").is_ok());
+        assert!(ui.find("1 / 1").is_ok());
+    }
+    let _ = app.update(Message::SetFocusFilter(FocusFilter::Speaker {
+        canonical_name: "SILENT".into(),
+    }));
+    {
+        let mut ui = Simulator::with_size(iced::Settings::default(), Size::new(1280.0, 800.0), app.view());
+        assert!(ui.find("SILENT (1 line)").is_ok());
+    }
+
+    // Exercise revision == 0 guard in cached_speaker_bar_counts (matching doc_id, no pending work, revision == 0).
+    let dir_prose = TempDir::new().expect("tempdir");
+    let mut prose_app = boot_app_with_blocks(&dir_prose, vec![BlockData::text("Pure prose.")]);
+    prose_app.flush_background_workers_sync();
+    assert_eq!(prose_app.services.script_cache.revision(), 0);
+    let p_pane = prose_app.workspace.focused_pane;
+    let p_tab = prose_app.workspace.active_tab_of(p_pane).unwrap().tab_id;
+    let p_doc_id = prose_app.tab_models[&p_tab].doc_id;
+    prose_app.tab_models.get_mut(&p_tab).unwrap().doc =
+        folio_core::SharedDocument::new(p_doc_id, one_line_mara, hub_isolated);
+    let _ = prose_app.update(Message::SetFocusFilter(FocusFilter::Speaker {
+        canonical_name: "MARA".into(),
+    }));
+    {
+        let mut ui = Simulator::with_size(iced::Settings::default(), Size::new(1280.0, 800.0), prose_app.view());
+        assert!(
+            ui.find("MARA (1 line)").is_ok(),
+            "revision == 0 must bypass empty script_cache and fall back to scanning tab.doc"
+        );
+    }
+}
+
+#[test]
+fn focus_filter_large_document_uses_cached_script_index_and_caps_flag_scan_window() {
+    // 10,000 blocks (> VIEW_SCAN_WINDOW_BLOCKS = 8,192):
+    // MARA appears at block 0..2 AND block 9,950..9,952 (beyond the 8,192 window from block 0).
+    let mut blocks = Vec::with_capacity(10_000);
+    blocks.push(BlockData::script(ScriptElementKind::Character, "MARA"));
+    blocks.push(BlockData::script(ScriptElementKind::Dialogue, "Early line."));
+    for _ in 2..9_950 {
+        blocks.push(BlockData::script(ScriptElementKind::Action, "x"));
+    }
+    blocks.push(BlockData::script(ScriptElementKind::Character, "MARA"));
+    blocks.push(BlockData::script(ScriptElementKind::Dialogue, "Late line."));
+    while blocks.len() < 10_000 {
+        blocks.push(BlockData::script(ScriptElementKind::Action, "y"));
+    }
+
+    let dir = TempDir::new().expect("tempdir");
+    let mut app = boot_app_with_blocks(&dir, blocks);
+    app.flush_background_workers_sync();
+    let pane_id = app.workspace.focused_pane;
+    let tab_id = app.workspace.active_tab_of(pane_id).unwrap().tab_id;
+
+    // 1. Cached Speaker bar counts MUST see BOTH turns across all 10,000 blocks ("MARA (2 lines)", "1 / 2")!
+    app.tab_models.get_mut(&tab_id).unwrap().session.cursor = DocPos::new(1, 0);
+    let _ = app.update(Message::SetFocusFilter(FocusFilter::Speaker {
+        canonical_name: "MARA".into(),
+    }));
+    {
+        let mut ui = Simulator::with_size(iced::Settings::default(), Size::new(1280.0, 800.0), app.view());
+        assert!(ui.find("MARA (2 lines)").is_ok());
+        assert!(ui.find("1 / 2").is_ok());
+    }
+
+    // 2. Flag filter on 10,000 blocks scans strictly [5000 - 4096, 5000 - 4096 + 8192) = [904, 9096):
+    // Place TODO at blocks 100 (below lo), 1000 (inside), and 9500 + 9600 (above hi) -> MUST see exactly 1 block!
+    app.tab_models[&tab_id]
+        .doc
+        .edit(folio_core::EditOrigin::User, |d| {
+            d.set_block_flag(100, BlockFlags::TODO, DocPos::ZERO);
+            d.set_block_flag(1_000, BlockFlags::TODO, DocPos::ZERO);
+            d.set_block_flag(9_500, BlockFlags::TODO, DocPos::ZERO);
+            d.set_block_flag(9_600, BlockFlags::TODO, DocPos::ZERO);
+        });
+    app.tab_models.get_mut(&tab_id).unwrap().session.cursor = DocPos::new(5_000, 0);
+    let _ = app.update(Message::SetFocusFilter(FocusFilter::Flags(BlockFlags::TODO)));
+    {
+        let mut ui = Simulator::with_size(iced::Settings::default(), Size::new(1280.0, 800.0), app.view());
+        assert!(
+            ui.find("Todo (1 block)").is_ok(),
+            "flag scan window around block 5000 must see only block 1000, excluding blocks 100 and 9500"
+        );
+    }
+}

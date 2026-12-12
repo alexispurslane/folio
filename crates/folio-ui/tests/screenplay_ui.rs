@@ -76,6 +76,33 @@ fn boot_test_app_with_blocks(blocks: Vec<BlockData>) -> (FolioApp, TempDir) {
             frecency: 0,
         })
         .expect("seed citation");
+    store
+        .upsert_manual_citation(&BookmarkCitation {
+            id: 0,
+            cite_key: "knuth97".into(),
+            url: "https://tug.org/taocp".into(),
+            title: "The Art of Computer Programming".into(),
+            folder: String::new(),
+            firefox_tags: vec![],
+            authors: vec!["Donald Knuth".into()],
+            date: Some("1997".into()),
+            accessed_at: "2026-12-10".into(),
+            entry_type: CitationKind::Book,
+            container_title: None,
+            publisher: Some("Addison-Wesley".into()),
+            volume: None,
+            issue: None,
+            pages: None,
+            doi: None,
+            enriched: true,
+            used_in_docs: vec![],
+            is_bookmark: true,
+            source: SourceKind::Bookmark,
+            visit_count: 1,
+            last_visit_secs: 0,
+            frecency: 0,
+        })
+        .expect("seed second citation");
     drop(store);
 
     let (mut app, _task) = FolioApp::boot_with_config(FolioBootConfig {
@@ -270,6 +297,40 @@ fn unified_autocomplete_triggers_detect_all_six_modes_and_citation_wins_in_dialo
         detect_active_autocomplete_trigger(&doc, DocPos::new(5, 11)),
         Some(AutocompleteTrigger::Citation { ref query, .. }) if query == "knu"
     ));
+
+    // Edge cases for completed_intro_end & detect_character_trigger:
+    let edge_doc = DocumentBuffer::from_blocks(vec![
+        BlockData::script(ScriptElementKind::SceneHeading, "ABCD EFGH"),
+        BlockData::script(ScriptElementKind::SceneHeading, "INT.COF"),
+        BlockData::script(ScriptElementKind::Character, "MARA (V.)"),
+        BlockData::script(ScriptElementKind::Character, "MARA (V.O.)(CONT"),
+    ]);
+    assert!(matches!(
+        detect_active_autocomplete_trigger(&edge_doc, DocPos::new(0, 9)),
+        Some(AutocompleteTrigger::SceneIntro { .. })
+    ));
+    assert!(matches!(
+        detect_active_autocomplete_trigger(&edge_doc, DocPos::new(1, 7)),
+        Some(AutocompleteTrigger::SceneIntro { .. })
+    ));
+    // Cursor right before `)` absorbs the closing `)` in raw_range (5..9).
+    assert_eq!(
+        detect_active_autocomplete_trigger(&edge_doc, DocPos::new(2, 8)),
+        Some(AutocompleteTrigger::CharacterExtension {
+            block_idx: 2,
+            raw_range: 5..9,
+            prefix: "V.".into(),
+        })
+    );
+    // Second open paren immediately after `)` still detects CharacterExtension.
+    assert_eq!(
+        detect_active_autocomplete_trigger(&edge_doc, DocPos::new(3, 16)),
+        Some(AutocompleteTrigger::CharacterExtension {
+            block_idx: 3,
+            raw_range: 11..16,
+            prefix: "CONT".into(),
+        })
+    );
 }
 
 #[test]
@@ -300,7 +361,7 @@ fn tab_on_empty_action_opens_zero_keystroke_next_speaker_autocomplete_and_keyboa
     );
     assert!(items.iter().any(|s| s == "MARA"));
 
-    // Verify popup renders with stable semantic ID `"autocomplete-popup"` in Layer 2 view.
+    // Verify popup renders with stable semantic ID `"autocomplete-popup"` and header label `"Character"` + detail `"Next speaker"`.
     {
         let mut sim = Simulator::with_size(
             IcedSettings::default(),
@@ -311,6 +372,9 @@ fn tab_on_empty_action_opens_zero_keystroke_next_speaker_autocomplete_and_keyboa
             sim.find(iced_test::selector::id(AUTOCOMPLETE_POPUP_ID)).is_ok(),
             "unified autocomplete popup must carry id `{AUTOCOMPLETE_POPUP_ID}`"
         );
+        assert!(sim.find("Character").is_ok());
+        assert!(sim.find("Next speaker").is_ok());
+        assert!(sim.find("1 line").is_ok());
     }
 
     // ArrowDown moves selection to MARA, ArrowUp moves back to ELIAS, Tab accepts ELIAS.
@@ -408,11 +472,26 @@ fn citation_autocomplete_still_works_inside_screenplay_dialogue_block() {
         .expect("[@ inside Dialogue must open citation autocomplete");
     assert!(hits.iter().any(|k| k == "knuth84"));
 
+    // Navigating Citation autocomplete with 2 hits exercises AutocompleteState::total_items.
+    assert_eq!(hits.len(), 2);
+    send_key(&mut app, Key::ArrowDown);
+    assert_eq!(app.active_autocomplete_snapshot().expect("open").0, 1);
+    send_key(&mut app, Key::ArrowUp);
+    assert_eq!(app.active_autocomplete_snapshot().expect("open").0, 0);
+
+    // WorkerEvent::ScriptIndexUpdated must NOT disturb an open Citation autocomplete.
+    let doc_id = app.inspect_ui_state().active_doc_id.expect("active doc");
+    let _ = app.update(Message::Worker(WorkerEvent::ScriptIndexUpdated {
+        doc_id: doc_id.0,
+        revision: 99,
+    }));
+    assert!(app.active_autocomplete_snapshot().is_some());
+
     send_key(&mut app, Key::Tab);
     assert!(app.active_autocomplete_snapshot().is_none());
     assert_eq!(
         app.inspect_ui_state().active_doc_blocks[1].1,
-        "Read [@knuth84]"
+        format!("Read [@{}]", hits[0])
     );
 }
 
@@ -834,5 +913,204 @@ fn worker_event_script_index_updated_coalesces_per_doc_id() {
                 revision: 5,
             },
         ]
+    );
+}
+
+#[test]
+fn script_autocomplete_details_filtering_selection_clamp_modal_guard_and_live_refresh() {
+    use folio_ui::app::build_script_candidates;
+
+    // 1. Direct candidate details: "Next speaker" only on empty prefix + rank 0 + >= 2 speakers;
+    // "1 line" vs "2 lines"; CharacterExtension prefix filtering.
+    let two_speakers = DocumentBuffer::from_blocks(vec![
+        BlockData::script(ScriptElementKind::SceneHeading, "INT. LAB - DAY"),
+        BlockData::script(ScriptElementKind::Character, "ELIAS"),
+        BlockData::script(ScriptElementKind::Dialogue, "One."),
+        BlockData::script(ScriptElementKind::Dialogue, "Two."),
+        BlockData::script(ScriptElementKind::Character, "MARA"),
+        BlockData::script(ScriptElementKind::Dialogue, "Solo."),
+    ]);
+    let snap2 = compute_script_index_uncached(1, &two_speakers.snapshot());
+    let empty_cands = build_script_candidates(
+        &AutocompleteTrigger::CharacterName {
+            block_idx: 6,
+            raw_range: 0..0,
+            prefix: String::new(),
+        },
+        &snap2,
+    );
+    assert_eq!(empty_cands[0].label, "ELIAS");
+    assert_eq!(empty_cands[0].detail.as_deref(), Some("Next speaker"));
+    assert_eq!(empty_cands[1].label, "MARA");
+    assert_eq!(empty_cands[1].detail.as_deref(), Some("1 line"));
+
+    let prefixed_cands = build_script_candidates(
+        &AutocompleteTrigger::CharacterName {
+            block_idx: 6,
+            raw_range: 0..1,
+            prefix: "E".into(),
+        },
+        &snap2,
+    );
+    assert_eq!(prefixed_cands.len(), 1);
+    assert_eq!(prefixed_cands[0].detail.as_deref(), Some("2 lines"));
+
+    let one_speaker = DocumentBuffer::from_blocks(vec![
+        BlockData::script(ScriptElementKind::Character, "MARA"),
+        BlockData::script(ScriptElementKind::Dialogue, "Only."),
+    ]);
+    let snap1 = compute_script_index_uncached(1, &one_speaker.snapshot());
+    let solo_cands = build_script_candidates(
+        &AutocompleteTrigger::CharacterName {
+            block_idx: 2,
+            raw_range: 0..0,
+            prefix: String::new(),
+        },
+        &snap1,
+    );
+    assert_eq!(solo_cands[0].detail.as_deref(), Some("1 line"));
+
+    let ext_o = build_script_candidates(
+        &AutocompleteTrigger::CharacterExtension {
+            block_idx: 0,
+            raw_range: 5..7,
+            prefix: "O".into(),
+        },
+        &snap2,
+    );
+    let ext_labels: Vec<&str> = ext_o.iter().map(|c| c.label.as_str()).collect();
+    assert_eq!(ext_labels, vec!["(O.S.)", "(O.C.)"]);
+}
+
+#[test]
+fn script_autocomplete_modal_guard_selection_preservation_and_live_refresh() {
+    // FolioApp lifecycle: modal blocks autocomplete, selection preserves/clamps on narrowing/refresh,
+    // switching trigger or block resets selection, wrong doc_id ignored on refresh.
+    let (mut app, _dir) = boot_test_app_with_blocks(vec![
+        BlockData::script(ScriptElementKind::SceneHeading, "INT. STUDIO - DAY"),
+        BlockData::script(ScriptElementKind::Character, "ELIAS"),
+        BlockData::script(ScriptElementKind::Dialogue, "First."),
+        BlockData::script(ScriptElementKind::Character, "MARA"),
+        BlockData::script(ScriptElementKind::Dialogue, "Second."),
+        BlockData::script(ScriptElementKind::Character, ""),
+        BlockData::script(ScriptElementKind::Character, ""),
+    ]);
+    let doc_id = app.inspect_ui_state().active_doc_id.expect("doc id");
+
+    // Open Settings modal while editor pane is focused -> typing must NOT open autocomplete.
+    let _ = app.update(Message::ToggleSettings);
+    app.set_active_cursor_and_mark(DocPos::new(5, 0), None);
+    type_str(&mut app, "M");
+    assert!(app.active_autocomplete_snapshot().is_none());
+    let _ = app.update(Message::CloseSettings);
+
+    // Clear block 5, flush worker, then type "A" and flush so candidate list is 100% deterministic.
+    app.set_active_cursor_and_mark(DocPos::new(5, 0), None);
+    let shared_doc = app.documents[&doc_id].doc.clone();
+    shared_doc.edit(EditOrigin::User, |d| {
+        let len = d.block_text_len(5);
+        d.replace_range(DocPos::new(5, 0)..DocPos::new(5, len), "", DocPos::new(5, 0));
+    });
+    app.flush_background_workers_sync();
+    app.set_active_cursor_and_mark(DocPos::new(5, 0), None);
+    type_str(&mut app, "A");
+    app.flush_background_workers_sync();
+    let _ = app.update(Message::Worker(WorkerEvent::ScriptIndexUpdated {
+        doc_id: doc_id.0,
+        revision: app.services.script_cache.revision(),
+    }));
+    let (sel0, items0) = app.active_autocomplete_snapshot().expect("items containing A");
+    assert_eq!(items0.len(), 3, "expected A, ELIAS, MARA, got {items0:?}");
+    assert_eq!(sel0, 0);
+    // Move selection to index 2.
+    send_key(&mut app, Key::ArrowDown);
+    send_key(&mut app, Key::ArrowDown);
+    assert_eq!(app.active_autocomplete_snapshot().expect("open").0, 2);
+
+    // Refresh with WRONG doc_id must leave selection and items untouched.
+    let _ = app.update(Message::Worker(WorkerEvent::ScriptIndexUpdated {
+        doc_id: doc_id.0 + 999,
+        revision: 99,
+    }));
+    assert_eq!(app.active_autocomplete_snapshot().expect("open").0, 2);
+
+    // Delete ELIAS and MARA and settle ScriptIndexWorker -> ScriptIndexUpdated refreshes open popup
+    // from 3 candidates down to 1 ("A") and clamps selected from 2 -> 0!
+    shared_doc.edit(EditOrigin::User, |d| {
+        d.delete_blocks(&[1, 2, 3, 4], DocPos::new(1, 0));
+    });
+    app.flush_background_workers_sync();
+    let _ = app.update(Message::Worker(WorkerEvent::ScriptIndexUpdated {
+        doc_id: doc_id.0,
+        revision: app.services.script_cache.revision(),
+    }));
+    let (sel_after, items_after) = app
+        .active_autocomplete_snapshot()
+        .expect("refreshed popup still open with current cue");
+    assert_eq!(items_after, vec!["A".to_owned()]);
+    assert_eq!(sel_after, 0, "refresh must clamp selected to candidates.len() - 1");
+
+    // Re-add ELIAS and MARA so 3 candidates match "A", select index 2, then narrow to "AS" (1 item: ELIAS)
+    // to exercise open_or_update_unified_autocomplete clamping prev.selected.min(len - 1),
+    // and move to different block (block 6) to verify selection resets to 0.
+    shared_doc.edit(EditOrigin::User, |d| {
+        d.insert_block(1, BlockData::script(ScriptElementKind::Character, "ELIAS"), DocPos::ZERO);
+        d.insert_block(2, BlockData::script(ScriptElementKind::Dialogue, "First."), DocPos::ZERO);
+        d.insert_block(3, BlockData::script(ScriptElementKind::Character, "MARA"), DocPos::ZERO);
+        d.insert_block(4, BlockData::script(ScriptElementKind::Dialogue, "Hi."), DocPos::ZERO);
+    });
+    app.flush_background_workers_sync();
+    app.set_active_cursor_and_mark(DocPos::new(5, 1), None);
+    send_key(&mut app, Key::Backspace);
+    type_str(&mut app, "A");
+    app.flush_background_workers_sync();
+    let _ = app.update(Message::Worker(WorkerEvent::ScriptIndexUpdated {
+        doc_id: doc_id.0,
+        revision: app.services.script_cache.revision(),
+    }));
+    send_key(&mut app, Key::ArrowDown);
+    send_key(&mut app, Key::ArrowDown);
+    assert_eq!(app.active_autocomplete_snapshot().expect("3 items").0, 2);
+    type_str(&mut app, "S");
+    let (sel_narrow, items_narrow) = app.active_autocomplete_snapshot().expect("narrowed to ELIAS");
+    assert!(items_narrow.contains(&"ELIAS".to_owned()));
+    assert_eq!(sel_narrow, 0);
+
+    // Backspace to "A", move selection to 1, verify SAME-trigger update preserves non-zero selected,
+    // trigger-discriminant switch (" (") resets selected to 0, and block switch resets selected to 0!
+    shared_doc.edit(EditOrigin::User, |d| {
+        d.insert_block(1, BlockData::script(ScriptElementKind::Character, "ELENA"), DocPos::ZERO);
+        d.insert_block(2, BlockData::script(ScriptElementKind::Dialogue, "Zero."), DocPos::ZERO);
+    });
+    app.flush_background_workers_sync();
+    app.set_active_cursor_and_mark(DocPos::new(7, 0), None);
+    let len7 = shared_doc.read(|d| d.block_text_len(7));
+    shared_doc.edit(EditOrigin::User, |d| {
+        d.replace_range(DocPos::new(7, 0)..DocPos::new(7, len7), "", DocPos::new(7, 0));
+    });
+    app.flush_background_workers_sync();
+    app.set_active_cursor_and_mark(DocPos::new(7, 0), None);
+    type_str(&mut app, "E");
+    send_key(&mut app, Key::ArrowDown);
+    assert_eq!(app.active_autocomplete_snapshot().expect("E matches ELENA & ELIAS").0, 1);
+    type_str(&mut app, "L");
+    assert_eq!(
+        app.active_autocomplete_snapshot().expect("same trigger preserves sel 1").0,
+        1
+    );
+    // Switching discriminant on the SAME block (CharacterName -> CharacterExtension via " (") resets selected to 0.
+    type_str(&mut app, " (");
+    assert_eq!(
+        app.active_autocomplete_snapshot().expect("extension resets sel to 0").0,
+        0
+    );
+    // Switching to another block resets selected to 0.
+    send_key(&mut app, Key::ArrowDown);
+    assert_eq!(app.active_autocomplete_snapshot().expect("ext sel 1").0, 1);
+    app.set_active_cursor_and_mark(DocPos::new(8, 0), None);
+    type_str(&mut app, "E");
+    assert_eq!(
+        app.active_autocomplete_snapshot().expect("block 8 resets sel").0,
+        0
     );
 }

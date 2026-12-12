@@ -599,3 +599,438 @@ fn feature_script_120_pages_exports_under_500ms() {
     );
     let _ = verify_and_parse_pdf(&out.bytes);
 }
+
+fn fill_rows_with_beats(target_rows: usize) -> Vec<BlockData> {
+    // Each 1-line Action adds 1 row if first, or 2 rows (1 blank + 1 line) thereafter:
+    // n beats occupy 2*n - 1 rows (odd). To reach an even row count, make beat 0 a 2-line action.
+    assert!(target_rows >= 1);
+    let mut blocks = Vec::new();
+    let (mut rows, start_i) = if target_rows.is_multiple_of(2) {
+        blocks.push(BlockData::script(
+            ScriptElementKind::Action,
+            "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW",
+        ));
+        (2usize, 1usize)
+    } else {
+        blocks.push(BlockData::script(ScriptElementKind::Action, "Row zero."));
+        (1usize, 1usize)
+    };
+    let mut i = start_i;
+    while rows + 2 <= target_rows {
+        blocks.push(BlockData::script(ScriptElementKind::Action, format!("Beat {i}.")));
+        rows += 2;
+        i += 1;
+    }
+    assert_eq!(rows, target_rows);
+    blocks
+}
+
+#[test]
+fn pdf_pagination_transition_heading_shot_and_prose_visibility_boundaries() {
+    // 1. Prose blocks: non-empty text renders, whitespace-only text skipped.
+    // Transition: exact right-aligned X, Y spacing (1 blank line after Action, no lead at row 0),
+    // and row increment before following Action.
+    let doc = DocumentBuffer::from_blocks(vec![
+        BlockData::script(ScriptElementKind::Transition, "FADE IN:"),
+        BlockData::text("   "),
+        BlockData::text("Visible prose line."),
+        BlockData::script(ScriptElementKind::Shot, "ANGLE ON KEY"),
+        BlockData::script(ScriptElementKind::SceneHeading, "INT. ROOM - DAY"),
+        BlockData::script(ScriptElementKind::Transition, "CUT TO:"),
+        BlockData::script(ScriptElementKind::Action, "After cut."),
+    ]);
+    let out = export_screenplay_pdf(&doc, &ScreenplayPdfOptions::default());
+    assert_eq!(out.page_count, 1);
+    let parsed = verify_and_parse_pdf(&out.bytes);
+    let items = extract_positioned_text(&parsed.page_streams[0]);
+    // Row 0: FADE IN: (8 chars -> x = 540.0 - 8*7.2 = 482.4, y = 720.0)
+    assert_eq!(items[0].2, "FADE IN:");
+    assert!((items[0].0 - (540.0 - 8.0 * 7.2)).abs() < 0.2);
+    assert!((items[0].1 - 720.0).abs() < 0.2);
+    // Row 2: Visible prose line (whitespace-only skipped; 1 blank line after row 0 -> row 2 -> y = 696.0)
+    assert_eq!(items[1].2, "Visible prose line.");
+    assert!((items[1].1 - 696.0).abs() < 0.2);
+    // Row 4: Shot (lead = 1 -> row 4 -> y = 672.0)
+    assert_eq!(items[2].2, "ANGLE ON KEY");
+    assert!((items[2].1 - 672.0).abs() < 0.2);
+    // Row 7: SceneHeading (lead = 2 -> row 7 -> y = 636.0)
+    assert_eq!(items[3].2, "INT. ROOM - DAY");
+    assert!((items[3].1 - 636.0).abs() < 0.2);
+    // Row 9: CUT TO: (lead = 1 -> row 9 -> y = 612.0, x = 540.0 - 7*7.2 = 489.6)
+    assert_eq!(items[4].2, "CUT TO:");
+    assert!((items[4].0 - (540.0 - 7.0 * 7.2)).abs() < 0.2);
+    assert!((items[4].1 - 612.0).abs() < 0.2);
+    // Row 11: After cut (row 9 -> 10 after CUT TO:, +1 lead = row 11 -> y = 588.0)
+    assert_eq!(items[5].2, "After cut.");
+    assert!((items[5].1 - 588.0).abs() < 0.2);
+
+    // 2. Exact Transition page-break boundary: row 53 + 1 lead + 1 line = 55 (fits p1); row 54 pushes to p2.
+    let mut fit_tr = fill_rows_with_beats(53);
+    fit_tr.push(BlockData::script(ScriptElementKind::Transition, "CUT TO:"));
+    let fit_out = export_screenplay_pdf(&DocumentBuffer::from_blocks(fit_tr), &ScreenplayPdfOptions::default());
+    assert_eq!(fit_out.page_count, 1);
+
+    let mut push_tr = fill_rows_with_beats(54);
+    push_tr.push(BlockData::script(ScriptElementKind::Transition, "CUT TO:"));
+    let push_out = export_screenplay_pdf(&DocumentBuffer::from_blocks(push_tr), &ScreenplayPdfOptions::default());
+    assert_eq!(push_out.page_count, 2);
+
+    // 3. Two-line Transition at row 53 (53 + 1 lead + 2 lines = 56 > 55) must move WHOLE to page 2 (not split).
+    let mut two_line_tr = fill_rows_with_beats(53);
+    two_line_tr.push(BlockData::script(
+        ScriptElementKind::Transition,
+        "VERY LONG TRANSITION LINE ONE THAT WRAPS CLEANLY ONTO A SECOND TRANSITION LINE TO:",
+    ));
+    let out_2tr = export_screenplay_pdf(
+        &DocumentBuffer::from_blocks(two_line_tr),
+        &ScreenplayPdfOptions::default(),
+    );
+    assert_eq!(out_2tr.page_count, 2);
+    let p_2tr = verify_and_parse_pdf(&out_2tr.bytes);
+    assert!(!page_joined_text(&p_2tr.page_streams[0]).contains("VERY LONG TRANSITION"));
+    assert!(page_joined_text(&p_2tr.page_streams[1]).contains("VERY LONG TRANSITION"));
+
+    // 4. Oversized >55-line SceneHeading and Transition starting at row 0 must NOT emit an empty page 1.
+    let long_56 = (0..58)
+        .map(|i| format!("WORD{i:02}XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let huge_sh = export_screenplay_pdf(
+        &DocumentBuffer::from_blocks(vec![BlockData::script(
+            ScriptElementKind::SceneHeading,
+            long_56.clone(),
+        )]),
+        &ScreenplayPdfOptions::default(),
+    );
+    let p_huge_sh = verify_and_parse_pdf(&huge_sh.bytes);
+    assert!(page_joined_text(&p_huge_sh.page_streams[0]).contains("WORD00"));
+
+    let huge_tr = export_screenplay_pdf(
+        &DocumentBuffer::from_blocks(vec![BlockData::script(
+            ScriptElementKind::Transition,
+            long_56,
+        )]),
+        &ScreenplayPdfOptions::default(),
+    );
+    let p_huge_tr = verify_and_parse_pdf(&huge_tr.bytes);
+    assert!(page_joined_text(&p_huge_tr.page_streams[0]).contains("WORD00"));
+}
+
+#[test]
+fn pdf_pagination_keep_with_next_exact_boundaries_for_all_follower_kinds() {
+    let opts = ScreenplayPdfOptions::default();
+
+    // A. SceneHeading + SceneHeading: keep_after = 2 + 1 = 3 -> required = 2 + 1 + 3 = 6.
+    // At row 49: 49 + 6 = 55 fits p1; at row 50: 50 + 6 = 56 pushes to p2.
+    for (rows, exp_on_p1) in [(49, true), (50, false)] {
+        let mut b = fill_rows_with_beats(rows);
+        b.push(BlockData::script(ScriptElementKind::SceneHeading, "INT. FIRST - DAY"));
+        b.push(BlockData::script(ScriptElementKind::SceneHeading, "INT. SECOND - DAY"));
+        let out = export_screenplay_pdf(&DocumentBuffer::from_blocks(b), &opts);
+        let p = verify_and_parse_pdf(&out.bytes);
+        assert_eq!(
+            page_joined_text(&p.page_streams[0]).contains("INT. FIRST - DAY"),
+            exp_on_p1,
+            "SceneHeading+SceneHeading at row {rows}"
+        );
+    }
+
+    // B. SceneHeading + Shot: keep_after = 1 + 1 = 2 -> required = 2 + 1 + 2 = 5.
+    // At row 50: 50 + 5 = 55 fits p1; at row 51: 51 + 5 = 56 pushes to p2.
+    for (rows, exp_on_p1) in [(50, true), (51, false)] {
+        let mut b = fill_rows_with_beats(rows);
+        b.push(BlockData::script(ScriptElementKind::SceneHeading, "INT. SHOTTEST - DAY"));
+        b.push(BlockData::script(ScriptElementKind::Shot, "CLOSE ON CLOCK"));
+        let out = export_screenplay_pdf(&DocumentBuffer::from_blocks(b), &opts);
+        let p = verify_and_parse_pdf(&out.bytes);
+        assert_eq!(
+            page_joined_text(&p.page_streams[0]).contains("INT. SHOTTEST - DAY"),
+            exp_on_p1,
+            "SceneHeading+Shot at row {rows}"
+        );
+    }
+
+    // C. SceneHeading + 2-line Action: keep_after = 1 + 2 = 3 -> required = 6 (row 49 fits, row 50 pushes).
+    for (rows, exp_on_p1) in [(49, true), (50, false)] {
+        let mut b = fill_rows_with_beats(rows);
+        b.push(BlockData::script(ScriptElementKind::SceneHeading, "INT. ACTTEST - DAY"));
+        b.push(BlockData::script(
+            ScriptElementKind::Action,
+            "This action paragraph is definitely long enough to wrap neatly onto two separate lines.",
+        ));
+        let out = export_screenplay_pdf(&DocumentBuffer::from_blocks(b), &opts);
+        let p = verify_and_parse_pdf(&out.bytes);
+        assert_eq!(
+            page_joined_text(&p.page_streams[0]).contains("INT. ACTTEST - DAY"),
+            exp_on_p1,
+            "SceneHeading+Action at row {rows}"
+        );
+    }
+
+    // D. SceneHeading + DialogueTurn (1 char + 2 dial): keep_after = 1 + 1 + 2 = 4 -> required = 7.
+    // At row 48: 48 + 7 = 55 fits p1; at row 49: 49 + 7 = 56 pushes to p2.
+    for (rows, exp_on_p1) in [(48, true), (49, false)] {
+        let mut b = fill_rows_with_beats(rows);
+        b.push(BlockData::script(ScriptElementKind::SceneHeading, "INT. DIALTEST - DAY"));
+        b.push(BlockData::script(ScriptElementKind::Character, "MARA"));
+        b.push(BlockData::script(
+            ScriptElementKind::Dialogue,
+            "Spoken line long enough to wrap neatly onto two full dialogue lines.",
+        ));
+        let out = export_screenplay_pdf(&DocumentBuffer::from_blocks(b), &opts);
+        let p = verify_and_parse_pdf(&out.bytes);
+        assert_eq!(
+            page_joined_text(&p.page_streams[0]).contains("INT. DIALTEST - DAY"),
+            exp_on_p1,
+            "SceneHeading+Dialogue at row {rows}"
+        );
+    }
+
+    // E. SceneHeading + 3-line DualDialogue: keep_after = 1 + 3 = 4 -> required = 7 (row 48 fits, row 49 pushes).
+    for (rows, exp_on_p1) in [(48, true), (49, false)] {
+        let mut b = fill_rows_with_beats(rows);
+        b.push(BlockData::script(ScriptElementKind::SceneHeading, "INT. DUALTEST - DAY"));
+        b.push(BlockData::script(ScriptElementKind::Character, "MARA"));
+        b.push(BlockData::script(ScriptElementKind::Parenthetical, "(softly)"));
+        b.push(BlockData::script(ScriptElementKind::Dialogue, "Left line."));
+        b.push(BlockData::script_dual_character("ELIAS"));
+        b.push(BlockData::script(ScriptElementKind::Dialogue, "Right line."));
+        let out = export_screenplay_pdf(&DocumentBuffer::from_blocks(b), &opts);
+        let p = verify_and_parse_pdf(&out.bytes);
+        assert_eq!(
+            page_joined_text(&p.page_streams[0]).contains("INT. DUALTEST - DAY"),
+            exp_on_p1,
+            "SceneHeading+DualDialogue at row {rows}"
+        );
+    }
+}
+
+#[test]
+fn pdf_pagination_action_split_widow_orphan_giant_action_and_dual_alignment() {
+    let opts = ScreenplayPdfOptions::default();
+
+    // 1. Action at row 0 starts at y = 720.0 (zero lead).
+    let single_act = DocumentBuffer::from_blocks(vec![BlockData::script(
+        ScriptElementKind::Action,
+        "First line on page.",
+    )]);
+    let p_single = verify_and_parse_pdf(&export_screenplay_pdf(&single_act, &opts).bytes);
+    let first_item = &extract_positioned_text(&p_single.page_streams[0])[0];
+    assert!((first_item.1 - 720.0).abs() < 0.2);
+
+    // 2. 5-line Action with avail == 4 (row 50 + 1 lead -> avail = 4):
+    // take = min(4, 5 - 2) = 3 lines on p1 (at exact rows 51, 52, 53) and 2 widow lines on p2!
+    let five_line_text = "\
+Alpha line one takes fifty-five characters to fill line one. \
+Bravo line two takes fifty-five characters to fill line two. \
+Charlie three takes fifty-five characters to fill line now. \
+Delta line four takes fifty-five characters to fill line ok. \
+Echo line five finishes the five-line action block cleanly.";
+    let mut b_split = fill_rows_with_beats(50);
+    b_split.push(BlockData::script(ScriptElementKind::Action, five_line_text));
+    let out_split = export_screenplay_pdf(&DocumentBuffer::from_blocks(b_split), &opts);
+    assert_eq!(out_split.page_count, 2);
+    let p_split = verify_and_parse_pdf(&out_split.bytes);
+    let split_p1 = extract_positioned_text(&p_split.page_streams[0]);
+    let alpha = split_p1.iter().find(|(_, _, t)| t.contains("Alpha line one")).unwrap();
+    let bravo = split_p1.iter().find(|(_, _, t)| t.contains("Bravo line two")).unwrap();
+    assert!((alpha.1 - 108.0).abs() < 0.2, "Alpha y={}, expected 108.0 (row 51)", alpha.1);
+    assert!((bravo.1 - 96.0).abs() < 0.2, "Bravo y={}, expected 96.0 (row 52)", bravo.1);
+    assert!(page_joined_text(&p_split.page_streams[0]).contains("Charlie three"));
+    assert!(!page_joined_text(&p_split.page_streams[0]).contains("Delta line four"));
+    assert!(page_joined_text(&p_split.page_streams[1]).contains("Delta line four"));
+    assert!(page_joined_text(&p_split.page_streams[1]).contains("Echo line five"));
+
+    let four_line_text = "\
+Alpha line one takes fifty-five characters to fill line one. \
+Bravo line two takes fifty-five characters to fill line two. \
+Charlie three takes fifty-five characters to fill line now. \
+Delta line four finishes the four-line action block cleanly.";
+
+    // 3. Same 4-line Action with avail == 1 (row 53 + 1 lead -> avail = 1): cannot split, moves whole to p2.
+    let mut b_nosplit_avail = fill_rows_with_beats(53);
+    b_nosplit_avail.push(BlockData::script(ScriptElementKind::Action, four_line_text));
+    let out_no1 = export_screenplay_pdf(&DocumentBuffer::from_blocks(b_nosplit_avail), &opts);
+    assert_eq!(out_no1.page_count, 2);
+    let p_no1 = verify_and_parse_pdf(&out_no1.bytes);
+    assert!(!page_joined_text(&p_no1.page_streams[0]).contains("Alpha line one"));
+    assert!(page_joined_text(&p_no1.page_streams[1]).contains("Alpha line one"));
+
+    // 4. 3-line Action with avail == 2 (row 52): remaining.len() == 3 < 4 -> moves whole to p2.
+    let three_line_text = "\
+Echo line one takes fifty-five characters to fill line one. \
+Foxtrot two takes fifty-five characters to fill line two now. \
+Golf line three finishes the three-line action block.";
+    let mut b_nosplit_len = fill_rows_with_beats(52);
+    b_nosplit_len.push(BlockData::script(ScriptElementKind::Action, three_line_text));
+    let out_no2 = export_screenplay_pdf(&DocumentBuffer::from_blocks(b_nosplit_len), &opts);
+    assert_eq!(out_no2.page_count, 2);
+    let p_no2 = verify_and_parse_pdf(&out_no2.bytes);
+    assert!(!page_joined_text(&p_no2.page_streams[0]).contains("Echo line one"));
+    assert!(page_joined_text(&p_no2.page_streams[1]).contains("Echo line one"));
+
+    // 5. Giant >55-line Action starting at row 0 splits cleanly across 2 pages (no orphan empty page).
+    let giant = (0..70)
+        .map(|i| format!("Sentence {i:02} fills a full sixty-character line easily now."))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let giant_doc = DocumentBuffer::from_blocks(vec![
+        BlockData::script(ScriptElementKind::Action, giant),
+        BlockData::script(ScriptElementKind::Action, "Trailing line."),
+    ]);
+    let giant_out = export_screenplay_pdf(&giant_doc, &opts);
+    assert_eq!(giant_out.page_count, 2);
+    let p_giant = verify_and_parse_pdf(&giant_out.bytes);
+    assert!(page_joined_text(&p_giant.page_streams[0]).contains("Sentence 00"));
+    assert!(page_joined_text(&p_giant.page_streams[1]).contains("Trailing line."));
+}
+
+#[test]
+fn pdf_pagination_dual_dialogue_alignment_oversized_and_boundaries() {
+    let opts = ScreenplayPdfOptions::default();
+
+    // Dual Dialogue exact column X offsets (Character indent +6 chars) and exact page-fit boundary.
+    let dual_top = DocumentBuffer::from_blocks(vec![
+        BlockData::script(ScriptElementKind::Character, "MARA"),
+        BlockData::script(ScriptElementKind::Dialogue, "Left line."),
+        BlockData::script_dual_character("ELIAS"),
+        BlockData::script(ScriptElementKind::Dialogue, "Right line."),
+    ]);
+    let p_dual = verify_and_parse_pdf(&export_screenplay_pdf(&dual_top, &opts).bytes);
+    let d_items = extract_positioned_text(&p_dual.page_streams[0]);
+    let mara = d_items.iter().find(|(_, _, t)| t == "MARA").unwrap();
+    let elias = d_items.iter().find(|(_, _, t)| t == "ELIAS").unwrap();
+    let left_d = d_items.iter().find(|(_, _, t)| t == "Left line.").unwrap();
+    assert!((mara.0 - (108.0 + 6.0 * 7.2)).abs() < 0.2);
+    assert!((elias.0 - (331.2 + 6.0 * 7.2)).abs() < 0.2);
+    assert!((mara.1 - 720.0).abs() < 0.2);
+    assert!((left_d.1 - 708.0).abs() < 0.2);
+
+    // Dual Dialogue after SceneHeading has 1 blank line lead (row 0 SH -> row 2 Character -> y = 696.0).
+    let dual_after_sh = DocumentBuffer::from_blocks(vec![
+        BlockData::script(ScriptElementKind::SceneHeading, "INT. BRIDGE - DAY"),
+        BlockData::script(ScriptElementKind::Character, "MARA"),
+        BlockData::script(ScriptElementKind::Dialogue, "Left."),
+        BlockData::script_dual_character("ELIAS"),
+        BlockData::script(ScriptElementKind::Dialogue, "Right."),
+    ]);
+    let p_dsh = verify_and_parse_pdf(&export_screenplay_pdf(&dual_after_sh, &opts).bytes);
+    let dsh_items = extract_positioned_text(&p_dsh.page_streams[0]);
+    let mara_after = dsh_items.iter().find(|(_, _, t)| t == "MARA").unwrap();
+    assert!((mara_after.1 - 696.0).abs() < 0.2, "MARA after SH y={}", mara_after.1);
+
+    // Oversized >55-line DualDialogue starting at row 0 must NOT emit an empty page 1.
+    let mut huge_dual = vec![BlockData::script(ScriptElementKind::Character, "MARA")];
+    for k in 0..56 {
+        huge_dual.push(BlockData::script(ScriptElementKind::Dialogue, format!("L{k}.")));
+    }
+    huge_dual.push(BlockData::script_dual_character("ELIAS"));
+    huge_dual.push(BlockData::script(ScriptElementKind::Dialogue, "R0."));
+    let p_hd = verify_and_parse_pdf(&export_screenplay_pdf(&DocumentBuffer::from_blocks(huge_dual), &opts).bytes);
+    assert!(page_joined_text(&p_hd.page_streams[0]).contains("MARA"));
+
+    // Dual Dialogue exact boundary: 2-line dual turn at row 52 (+1 lead +2 = 55 -> fits p1); row 53 pushes.
+    for (rows, exp_pages) in [(52, 1), (53, 2)] {
+        let mut b = fill_rows_with_beats(rows);
+        b.push(BlockData::script(ScriptElementKind::Character, "MARA"));
+        b.push(BlockData::script(ScriptElementKind::Dialogue, "L."));
+        b.push(BlockData::script_dual_character("ELIAS"));
+        b.push(BlockData::script(ScriptElementKind::Dialogue, "R."));
+        let out = export_screenplay_pdf(&DocumentBuffer::from_blocks(b), &opts);
+        assert_eq!(out.page_count, exp_pages, "DualDialogue boundary at row {rows}");
+    }
+}
+
+#[test]
+fn pdf_pagination_dialogue_split_exact_boundaries_parenthetical_and_unbreakable_turn() {
+    let opts = ScreenplayPdfOptions::default();
+
+    // 1. DialogueTurn at row 0 starts at y = 720.0 (zero lead); after Action has 1 blank line (y = 696.0).
+    let d_top = DocumentBuffer::from_blocks(vec![
+        BlockData::script(ScriptElementKind::Character, "MARA"),
+        BlockData::script(ScriptElementKind::Dialogue, "Top."),
+    ]);
+    let p_top = verify_and_parse_pdf(&export_screenplay_pdf(&d_top, &opts).bytes);
+    assert!((extract_positioned_text(&p_top.page_streams[0])[0].1 - 720.0).abs() < 0.2);
+
+    let d_after = DocumentBuffer::from_blocks(vec![
+        BlockData::script(ScriptElementKind::Action, "Beat."),
+        BlockData::script(ScriptElementKind::Character, "MARA"),
+        BlockData::script(ScriptElementKind::Dialogue, "Second."),
+    ]);
+    let p_after = verify_and_parse_pdf(&export_screenplay_pdf(&d_after, &opts).bytes);
+    let after_items = extract_positioned_text(&p_after.page_streams[0]);
+    assert!((after_items[1].1 - 696.0).abs() < 0.2);
+
+    // 2. Exact split threshold: 1 char + 6 dialogue lines (= 7 lines) at row 50 (lead 1 -> avail = 4):
+    // max_split = min(4-1, 7-2) = 3 -> 1 char + 2 dial on p1 + (MORE) at row 54 (y = 72.0), never below margin!
+    let mut b_split4 = fill_rows_with_beats(50);
+    b_split4.push(BlockData::script(ScriptElementKind::Character, "MARA"));
+    for k in 1..=6 {
+        b_split4.push(BlockData::script(
+            ScriptElementKind::Dialogue,
+            format!("Line {k}."),
+        ));
+    }
+    let out4 = export_screenplay_pdf(&DocumentBuffer::from_blocks(b_split4), &opts);
+    assert_eq!(out4.page_count, 2);
+    let p4 = verify_and_parse_pdf(&out4.bytes);
+    let p4_items = extract_positioned_text(&p4.page_streams[0]);
+    let p4_1 = page_joined_text(&p4.page_streams[0]);
+    let p4_2 = page_joined_text(&p4.page_streams[1]);
+    assert!(p4_1.contains("Line 2."));
+    assert!(!p4_1.contains("Line 3."));
+    assert!(p4_1.contains("(MORE)"));
+    assert!(p4_2.contains("MARA (CONT'D)"));
+    assert!(p4_2.contains("Line 3."));
+    assert!(p4_2.contains("Line 6."));
+    let mara_y = p4_items.iter().find(|(_, _, t)| t == "MARA").unwrap().1;
+    let more_y = p4_items.iter().find(|(_, _, t)| t == "(MORE)").unwrap().1;
+    assert!((mara_y - 108.0).abs() < 0.2, "MARA y={mara_y}, expected 108.0");
+    assert!((more_y - 72.0).abs() < 0.2, "(MORE) y={more_y}, expected 72.0 (row 54)");
+
+    // 3. Same 5-line turn at row 51 (lead 1 -> avail = 3 < 4): cannot split, entire turn moves to p2!
+    let mut b_nosplit3 = fill_rows_with_beats(51);
+    b_nosplit3.push(BlockData::script(ScriptElementKind::Character, "MARA"));
+    for k in 1..=4 {
+        b_nosplit3.push(BlockData::script(
+            ScriptElementKind::Dialogue,
+            format!("Line {k}."),
+        ));
+    }
+    let out3 = export_screenplay_pdf(&DocumentBuffer::from_blocks(b_nosplit3), &opts);
+    assert_eq!(out3.page_count, 2);
+    let p3 = verify_and_parse_pdf(&out3.bytes);
+    assert!(!page_joined_text(&p3.page_streams[0]).contains("MARA"));
+
+    // 4. Mid-turn Parenthetical must NEVER be stranded at bottom of page 1 (or right before split):
+    // Turn = [Char, D1, D2, (beat), D3, D4] (6 lines) at row 49 (avail = 5 -> max_split = 4):
+    // split_at = 4 has prev = (beat) (Parenthetical!) -> must skip 4 and try 3 (next = (beat) -> skip 3!) ->
+    // no valid split with >=2 dial before & after, so whole turn moves cleanly to p2!
+    let mut b_paren = fill_rows_with_beats(49);
+    b_paren.push(BlockData::script(ScriptElementKind::Character, "MARA"));
+    b_paren.push(BlockData::script(ScriptElementKind::Dialogue, "One."));
+    b_paren.push(BlockData::script(ScriptElementKind::Dialogue, "Two."));
+    b_paren.push(BlockData::script(ScriptElementKind::Parenthetical, "(beat)"));
+    b_paren.push(BlockData::script(ScriptElementKind::Dialogue, "Three."));
+    b_paren.push(BlockData::script(ScriptElementKind::Dialogue, "Four."));
+    let out_p = export_screenplay_pdf(&DocumentBuffer::from_blocks(b_paren), &opts);
+    assert_eq!(out_p.page_count, 2);
+    let p_p = verify_and_parse_pdf(&out_p.bytes);
+    assert!(
+        !page_joined_text(&p_p.page_streams[0]).contains("MARA"),
+        "turn with Parenthetical at split boundary must move whole to p2 (never orphan 1 line)"
+    );
+
+    // 5. Unbreakable >55-line turn starting at row 0 (60 Parenthetical lines -> find_clean_dialogue_split
+    // returns None, must fall back to hard split at row 0 without looping forever).
+    let mut unbreakable = vec![BlockData::script(ScriptElementKind::Character, "MARA")];
+    for k in 0..58 {
+        unbreakable.push(BlockData::script(
+            ScriptElementKind::Parenthetical,
+            format!("(beat {k})"),
+        ));
+    }
+    let out_u = export_screenplay_pdf(&DocumentBuffer::from_blocks(unbreakable), &opts);
+    assert_eq!(out_u.page_count, 2);
+}

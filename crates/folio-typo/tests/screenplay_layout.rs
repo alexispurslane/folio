@@ -202,6 +202,14 @@ fn script_display_text_preserves_markdown_urls_and_citation_keys() {
         script_display_text(ScriptElementKind::Shot, "close on <u>the envelope</u>"),
         "CLOSE ON <u>THE ENVELOPE</u>"
     );
+    // Trailing plain text after last inline span + adjacent inline spans with zero gap.
+    assert_eq!(
+        script_display_text(
+            ScriptElementKind::SceneHeading,
+            "int. **cafe**[@k] - day"
+        ),
+        "INT. **CAFE**[@k] - DAY"
+    );
 }
 
 #[test]
@@ -264,6 +272,41 @@ fn dual_dialogue_detection_pairs_valid_turns_and_rejects_unpaired_dual() {
 }
 
 #[test]
+fn dual_dialogue_run_bounds_orphan_start_and_solo_eof() {
+    let doc = DocumentBuffer::from_blocks(vec![
+        BlockData::script(ScriptElementKind::SceneHeading, "INT. ROOM - DAY"),
+        BlockData::script(ScriptElementKind::Character, "MARA"),
+        BlockData::script(ScriptElementKind::Dialogue, "Left."),
+        BlockData::script_dual_character("ELIAS"),
+        BlockData::script(ScriptElementKind::Dialogue, "Right."),
+        BlockData::script(ScriptElementKind::Action, "After."),
+    ]);
+    let pair = dual_dialogue_pair_at(&doc.snapshot(), 1).expect("expected pair");
+    assert_eq!(pair.full_range(), 1..5);
+    for idx in 1..5 {
+        assert!(pair.contains(idx));
+        assert_eq!(pair.is_left(idx), idx < 3);
+        assert_eq!(pair.is_right(idx), idx >= 3);
+    }
+    assert!(!pair.contains(0));
+    assert!(!pair.contains(5));
+    assert!(!pair.is_right(0));
+    assert!(!pair.is_right(5));
+
+    let orphan_start = DocumentBuffer::from_blocks(vec![BlockData::script(
+        ScriptElementKind::Dialogue,
+        "Orphan line.",
+    )]);
+    assert_eq!(dual_dialogue_pair_at(&orphan_start.snapshot(), 0), None);
+
+    let solo_end = DocumentBuffer::from_blocks(vec![
+        BlockData::script(ScriptElementKind::Character, "SOLO"),
+        BlockData::script(ScriptElementKind::Dialogue, "Last line."),
+    ]);
+    assert_eq!(dual_dialogue_pair_at(&solo_end.snapshot(), 0), None);
+}
+
+#[test]
 fn dual_dialogue_column_typography_computes_clamped_gap_and_scaled_insets() {
     let frame = TypographyConfig {
         measure_px: 600.0,
@@ -275,12 +318,20 @@ fn dual_dialogue_column_typography_computes_clamped_gap_and_scaled_insets() {
 
     let (char_typo, char_m) =
         dual_dialogue_column_typography(&frame, ScriptElementKind::Character);
+    let expected_line_h = frame.font_size_px * SCREENPLAY_LINE_HEIGHT_MULT;
     assert_eq!(char_typo.article_font, ArticleFont::CourierPrime);
     assert!((char_m.column_gap_px - expected_gap).abs() < 1e-3);
     assert!((char_m.column_width_px - expected_col).abs() < 1e-3);
+    assert!((char_m.right_column_offset_px - (expected_col + expected_gap)).abs() < 1e-3);
     assert!((char_m.inner_left_px - expected_col * 0.22).abs() < 1e-3);
     assert!((char_typo.measure_px - expected_col * 0.78).abs() < 1e-3);
+    assert!((char_m.top_spacing_px - expected_line_h).abs() < 1e-3);
+    assert!((char_m.bottom_spacing_px - 0.0).abs() < 1e-3);
     assert!(char_m.uppercase_display);
+
+    let (_, scene_m) = dual_dialogue_column_typography(&frame, ScriptElementKind::SceneHeading);
+    assert!((scene_m.top_spacing_px - 2.0 * expected_line_h).abs() < 1e-3);
+    assert!((scene_m.bottom_spacing_px - expected_line_h).abs() < 1e-3);
 
     let (paren_typo, paren_m) =
         dual_dialogue_column_typography(&frame, ScriptElementKind::Parenthetical);
@@ -324,11 +375,49 @@ fn screenplay_page_body_height_and_eighths_formatting() {
     assert!((page_h - 16.0 * 1.2 * 55.0).abs() < 1e-3);
 
     assert_eq!(format_eighths_of_page(0.0, 1000.0), "0/8 pg");
+    assert_eq!(format_eighths_of_page(-10.0, 1000.0), "0/8 pg");
+    assert_eq!(format_eighths_of_page(100.0, 0.0), "0/8 pg");
+    assert_eq!(format_eighths_of_page(f64::NAN, 1000.0), "0/8 pg");
+    assert_eq!(format_eighths_of_page(100.0, f64::NAN), "0/8 pg");
+    assert_eq!(format_eighths_of_page(100.0, f64::INFINITY), "0/8 pg");
     assert_eq!(format_eighths_of_page(5.0, 1000.0), "1/8 pg");
     assert_eq!(format_eighths_of_page(375.0, 1000.0), "3/8 pg");
     assert_eq!(format_eighths_of_page(1000.0, 1000.0), "1 pg");
     assert_eq!(format_eighths_of_page(1250.0, 1000.0), "1 2/8 pg");
     assert_eq!(format_eighths_of_page(2000.0, 1000.0), "2 pg");
+
+    // Direct independent oracle for script_block_height across element kinds and paragraph gap subtraction.
+    let fonts = FontLibrary::load_default();
+    let mut engine = ParagraphLayoutEngine::new(fonts);
+    let (sh_typo, _) = script_block_typography(&cfg, ScriptElementKind::SceneHeading);
+    let proj = folio_core::project_block_data(
+        &BlockData::script(ScriptElementKind::SceneHeading, "INT. CAFE - DAY\nEXTRA"),
+        None,
+        |_| None,
+    );
+    let mut laid = engine.layout_projection(&proj, &sh_typo);
+    laid.total_height = 50.0;
+    laid.paragraph_gap_px = 10.0;
+    let line_h = 16.0_f32 * 1.2; // 19.2
+    // SceneHeading: top=2*line_h + content=(50-10)=40 + bottom=1*line_h = 40 + 57.6 = 97.6
+    assert!(
+        (script_block_height(ScriptElementKind::SceneHeading, &laid, 16.0) - (40.0 + 3.0 * line_h))
+            .abs()
+            < 1e-3
+    );
+    // Action: top=1*line_h + content=40 + bottom=0 = 59.2
+    assert!(
+        (script_block_height(ScriptElementKind::Action, &laid, 16.0) - (40.0 + line_h)).abs()
+            < 1e-3
+    );
+    // Dialogue: top=0 + content=40 + bottom=0 = 40.0
+    assert!((script_block_height(ScriptElementKind::Dialogue, &laid, 16.0) - 40.0).abs() < 1e-3);
+    // Empty/tiny laid content clamps content height to line_h.
+    laid.total_height = 5.0;
+    laid.paragraph_gap_px = 0.0;
+    assert!(
+        (script_block_height(ScriptElementKind::Dialogue, &laid, 16.0) - line_h).abs() < 1e-3
+    );
 }
 
 fn measure_dual_col(

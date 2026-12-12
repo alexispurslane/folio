@@ -896,7 +896,7 @@ impl ScriptIndexWorker {
         }
         let (lock, cvar) = &*self.idle_sync;
         let mut guard = lock.lock().expect("script index idle lock");
-        while *guard < target && self.completed_seq.load(Ordering::Acquire) < target {
+        while *guard < target {
             guard = cvar.wait(guard).expect("script index idle wait");
         }
     }

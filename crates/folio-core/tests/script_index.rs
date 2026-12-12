@@ -73,6 +73,10 @@ fn parse_scene_heading_extracts_intro_location_and_time_of_day() {
         parse_scene_heading("FLASHBACK - ROOFTOP"),
         (String::new(), "FLASHBACK".into(), Some("ROOFTOP".into()))
     );
+    assert_eq!(
+        parse_scene_heading("INT."),
+        ("INT.".into(), String::new(), None)
+    );
 }
 
 fn build_multi_scene_script() -> DocumentBuffer {
@@ -108,8 +112,11 @@ fn script_index_worker_aggregates_cast_and_locations() {
     worker.wait_idle();
 
     let snap = cache.snapshot();
+    assert!(!snap.is_empty());
+    assert!(Arc::ptr_eq(worker.cache(), &cache));
     assert_eq!(snap.doc_id, 42);
     assert!(snap.revision >= 1);
+    assert_eq!(cache.revision(), snap.revision);
     assert_eq!(cache.full_sweep_count(), 1);
 
     let names: Vec<&str> = snap
@@ -187,7 +194,7 @@ fn semantic_character_rename_updates_cues_preserving_extensions_and_opt_in_actio
         BlockData::script(ScriptElementKind::SceneHeading, "INT. OFFICE - DAY"),
         BlockData::script(
             ScriptElementKind::Action,
-            "Elias opens the door. ELIAS nods. Eliasian art hangs nearby.",
+            "Elias opens the door. ELIAS nods. Eliasian art hangs nearby. Preelias waits.",
         ),
         BlockData::script(ScriptElementKind::Character, "ELIAS (V.O.)"),
         BlockData::script(ScriptElementKind::Dialogue, "Elias was never here."),
@@ -198,16 +205,21 @@ fn semantic_character_rename_updates_cues_preserving_extensions_and_opt_in_actio
 
     let snap = doc.snapshot();
     let mentions = find_action_character_mentions(&snap, "ELIAS");
-    // Block 1 has "Elias" and "ELIAS" (NOT "Eliasian"); Block 4 has "Elias".
+    // Block 1 has "Elias" and "ELIAS" (NOT "Eliasian" or "Preelias"); Block 4 has "Elias".
     assert_eq!(mentions.len(), 3);
     assert_eq!(mentions[0].block_idx, 1);
     assert_eq!(mentions[1].block_idx, 1);
     assert_eq!(mentions[2].block_idx, 4);
-    assert!(!mentions[0].snippet.is_empty());
+    assert_eq!(
+        mentions[0].snippet,
+        "Elias opens the door. ELIAS nods. Eliasia..."
+    );
+    assert_eq!(mentions[2].snippet, "Later, Elias leaves.");
 
-    // Opt in ONLY block 1, excluding block 4 (protects homonyms like MAY/BILL in excluded action blocks).
+    // Empty old_canonical must produce an empty plan even when action blocks are included.
     let mut included = HashSet::new();
     included.insert(1usize);
+    assert!(plan_character_rename(&snap, "   ", "JONAH", &included).is_empty());
 
     let plan = plan_character_rename(&snap, "ELIAS", "JONAH", &included);
     assert!(!plan.is_empty());
@@ -218,7 +230,7 @@ fn semantic_character_rename_updates_cues_preserving_extensions_and_opt_in_actio
 
     assert_eq!(
         doc.block(1).data.editable_text(),
-        "Jonah opens the door. JONAH nods. Eliasian art hangs nearby."
+        "Jonah opens the door. JONAH nods. Eliasian art hangs nearby. Preelias waits."
     );
     assert_eq!(doc.block(2).data.editable_text(), "JONAH (V.O.)");
     // Dialogue must NEVER be touched by semantic character rename.
@@ -232,7 +244,7 @@ fn semantic_character_rename_updates_cues_preserving_extensions_and_opt_in_actio
     assert_eq!(doc.block(2).data.editable_text(), "ELIAS (V.O.)");
     assert_eq!(
         doc.block(1).data.editable_text(),
-        "Elias opens the door. ELIAS nods. Eliasian art hangs nearby."
+        "Elias opens the door. ELIAS nods. Eliasian art hangs nearby. Preelias waits."
     );
 }
 
@@ -264,7 +276,13 @@ fn prose_documents_skip_worker_with_zero_sweeps_and_script_to_prose_clears_snaps
         "prose-only documents must never run a full ScriptIndexWorker sweep"
     );
     assert_eq!(cache.incremental_patch_count(), 0);
+    assert_eq!(cache.revision(), 0, "pure prose fast path must not wake worker");
     assert!(cache.snapshot().is_empty());
+    assert_eq!(cache.snapshot().doc_id, 1);
+
+    let prose_oracle = compute_script_index_uncached(77, &shared.snapshot());
+    assert!(prose_oracle.is_empty());
+    assert_eq!(prose_oracle.doc_id, 77);
 
     // Now promote into a screenplay and confirm it indexes, then remove all script blocks.
     shared.edit(EditOrigin::User, |doc| {
@@ -285,8 +303,16 @@ fn prose_documents_skip_worker_with_zero_sweeps_and_script_to_prose_clears_snaps
         );
     });
     worker.wait_idle();
+    assert!(!cache.snapshot().is_empty());
     assert_eq!(cache.snapshot().characters.len(), 1);
     assert_eq!(cache.snapshot().locations.len(), 1);
+    let rev_after_script = cache.revision();
+    assert!(rev_after_script >= 1);
+
+    // Re-activating the same unchanged document must not republish or bump revision.
+    hub.activate_document(1, shared.snapshot(), 0..5);
+    worker.wait_idle();
+    assert_eq!(cache.revision(), rev_after_script);
 
     // Delete all script blocks -> snapshot transitions cleanly back to empty.
     shared.edit(EditOrigin::User, |doc| {
@@ -298,6 +324,17 @@ fn prose_documents_skip_worker_with_zero_sweeps_and_script_to_prose_clears_snaps
         "transitioning from script to 0 script blocks must publish an empty snapshot"
     );
     assert_eq!(cache.snapshot().doc_id, 1);
+    let rev_when_empty = cache.revision();
+    assert!(rev_when_empty > rev_after_script);
+
+    // Switching to another pure prose doc updates doc_id via fast path while preserving revision.
+    let prose2 = DocumentBuffer::from_markdown("Another prose essay.");
+    hub.activate_document(2, prose2.snapshot(), 0..1);
+    worker.wait_idle();
+    assert!(cache.snapshot().is_empty());
+    assert_eq!(cache.snapshot().doc_id, 2);
+    assert_eq!(cache.snapshot().revision, rev_when_empty);
+    assert_eq!(cache.revision(), rev_when_empty);
 }
 
 #[test]
@@ -563,4 +600,178 @@ fn script_index_large_script_cold_sweep_and_incremental_patch_stay_within_budget
         inc_elapsed < Duration::from_millis(250),
         "incremental patch took too long: {inc_elapsed:?}"
     );
+}
+
+#[test]
+fn script_index_edge_cases_cover_empty_checks_intros_walk_bound_snippets_mixed_case_bulk_and_drop() {
+    // 1. is_empty returns false when only facts (Dialogue), only characters, or only locations exist.
+    let dialogue_only = DocumentBuffer::from_blocks(vec![BlockData::script(
+        ScriptElementKind::Dialogue,
+        "Orphan line.",
+    )]);
+    assert!(!compute_script_index_uncached(1, &dialogue_only.snapshot()).is_empty());
+
+    let char_only = DocumentBuffer::from_blocks(vec![BlockData::script(
+        ScriptElementKind::Character,
+        "MARA",
+    )]);
+    assert!(!compute_script_index_uncached(1, &char_only.snapshot()).is_empty());
+
+    // 2. All INT/EXT hybrid intros increment both int_count and ext_count.
+    let hybrid_intros = DocumentBuffer::from_blocks(vec![
+        BlockData::script(ScriptElementKind::SceneHeading, "EXT./INT. HALLWAY - DAY"),
+        BlockData::script(ScriptElementKind::SceneHeading, "INT/EXT. PORCH - DAY"),
+        BlockData::script(ScriptElementKind::SceneHeading, "EXT/INT. ALLEY - NIGHT"),
+        BlockData::script(ScriptElementKind::SceneHeading, "I/E. DOORWAY - DUSK"),
+    ]);
+    let hybrid_snap = compute_script_index_uncached(1, &hybrid_intros.snapshot());
+    assert_eq!(hybrid_snap.locations.len(), 4);
+    for loc in &hybrid_snap.locations {
+        assert_eq!(
+            (loc.int_count, loc.ext_count),
+            (1, 1),
+            "hybrid intro for {} must count as both INT and EXT",
+            loc.name
+        );
+    }
+
+    // 3. predict_next_character walk bound is strictly 64 facts back inside one scene.
+    let mut blocks_64 = vec![
+        BlockData::script(ScriptElementKind::SceneHeading, "INT. ONE - DAY"),
+        BlockData::script(ScriptElementKind::Character, "BETA"),
+    ];
+    for _ in 0..70 {
+        blocks_64.push(BlockData::script(ScriptElementKind::Dialogue, "Beta line."));
+    }
+    blocks_64.push(BlockData::script(
+        ScriptElementKind::SceneHeading,
+        "INT. TWO - DAY",
+    ));
+    blocks_64.push(BlockData::script(ScriptElementKind::Character, "ALPHA"));
+    for _ in 0..63 {
+        blocks_64.push(BlockData::script(ScriptElementKind::Dialogue, "Beat."));
+    }
+    let doc_64 = DocumentBuffer::from_blocks(blocks_64.clone());
+    let snap_64 = compute_script_index_uncached(1, &doc_64.snapshot());
+    assert_eq!(
+        snap_64.predict_next_character(doc_64.block_count())[0],
+        "ALPHA",
+        "64th fact back must still be found inside scene"
+    );
+
+    blocks_64.push(BlockData::script(ScriptElementKind::Dialogue, "One more."));
+    let doc_65 = DocumentBuffer::from_blocks(blocks_64);
+    let snap_65 = compute_script_index_uncached(1, &doc_65.snapshot());
+    assert_eq!(
+        snap_65.predict_next_character(doc_65.block_count())[0],
+        "BETA",
+        "65th fact back must exceed MAX_SCENE_SPEAKER_WALK_FACTS and fall back to frequency"
+    );
+
+    // 4. build_action_snippet exact boundary at WINDOW_CHARS (36) for prefix & suffix.
+    let p36 = "a".repeat(36);
+    let s36 = "b".repeat(36);
+    let p40 = format!("1234{}", "a".repeat(36));
+    let s40 = format!("{}6789", "b".repeat(36));
+    let snippet_doc = DocumentBuffer::from_blocks(vec![
+        BlockData::script(ScriptElementKind::Action, format!("{p36} MARA {s36}")),
+        BlockData::script(ScriptElementKind::Action, format!("{p40} MARA {s40}")),
+    ]);
+    let sn_mentions = find_action_character_mentions(&snippet_doc.snapshot(), "MARA");
+    assert_eq!(sn_mentions.len(), 2);
+    // Prefix length is 37 ("aaa...a "), suffix is 37 (" bbb...b") -> both trim to 36 chars + ellipses.
+    assert!(sn_mentions[0].snippet.starts_with("..."));
+    assert!(sn_mentions[0].snippet.ends_with("..."));
+    // Exact 36-char boundary with punctuation (no trailing space): no ellipses on exact fit.
+    let exact_36_doc = DocumentBuffer::from_blocks(vec![BlockData::script(
+        ScriptElementKind::Action,
+        format!("{},MARA,{}", "a".repeat(35), "b".repeat(35)),
+    )]);
+    let exact_mentions = find_action_character_mentions(&exact_36_doc.snapshot(), "MARA");
+    assert_eq!(exact_mentions.len(), 1);
+    assert_eq!(
+        exact_mentions[0].snippet,
+        format!("{},MARA,{}", "a".repeat(35), "b".repeat(35))
+    );
+    // 40-char prefix and suffix must slice at len - 36 and +36.
+    assert_eq!(
+        sn_mentions[1].snippet,
+        format!("...{} MARA {}...", "a".repeat(35), "b".repeat(35))
+    );
+
+    // 5. Mixed-case replacement name ("McCoy") adapts uppercase multi-letter matches to uppercase,
+    // keeps mixed-case matches and single-letter uppercase matches in mixed case.
+    let mixed_doc = DocumentBuffer::from_blocks(vec![
+        BlockData::script(ScriptElementKind::Action, "Elias waves. ELIAS runs. Q sits."),
+    ]);
+    let mut inc = HashSet::new();
+    inc.insert(0usize);
+    let mut mixed_buf = mixed_doc.clone();
+    let plan_elias = plan_character_rename(&mixed_buf.snapshot(), "ELIAS", "McCoy", &inc);
+    let _ = mixed_buf.apply_text_replacements(&plan_elias, DocPos::ZERO);
+    assert_eq!(
+        mixed_buf.block(0).data.editable_text(),
+        "McCoy waves. MCCOY runs. Q sits."
+    );
+    let plan_q = plan_character_rename(&mixed_buf.snapshot(), "Q", "McCoy", &inc);
+    let _ = mixed_buf.apply_text_replacements(&plan_q, DocPos::ZERO);
+    assert_eq!(
+        mixed_buf.block(0).data.editable_text(),
+        "McCoy waves. MCCOY runs. McCoy sits."
+    );
+}
+
+#[test]
+fn script_index_bulk_edit_triggers_full_sweep_and_drop_joins_worker_thread() {
+    // 1. Bulk edit (> 256 dirty blocks in a single composed delta) falls back to full sweep.
+    let hub = DocumentIndexHub::new();
+    let cache = Arc::new(SharedScriptIndexCache::new());
+    let worker = Arc::new(ScriptIndexWorker::spawn(Arc::clone(&cache)));
+    hub.register(Arc::clone(&worker) as Arc<dyn folio_core::DocIndexSubscriber>);
+    let mut initial_bulk = vec![BlockData::script(ScriptElementKind::Character, "MARA")];
+    for _ in 0..260 {
+        initial_bulk.push(BlockData::script(ScriptElementKind::Dialogue, "Bulk line."));
+    }
+    let shared = SharedDocument::new(
+        50,
+        DocumentBuffer::from_blocks(initial_bulk),
+        Arc::clone(&hub),
+    );
+    hub.activate_document(50, shared.snapshot(), 0..20);
+    worker.wait_idle();
+    assert_eq!(cache.full_sweep_count(), 1);
+    assert_eq!(cache.incremental_patch_count(), 0);
+
+    let all_dialogue: Vec<usize> = (1..=260).collect();
+    shared.edit(EditOrigin::User, |doc| {
+        doc.convert_blocks_type(&all_dialogue, folio_core::BlockType::Action, DocPos::ZERO);
+    });
+    worker.wait_idle();
+    assert_eq!(
+        cache.full_sweep_count(),
+        2,
+        "edits touching >256 blocks must trigger a full sweep rather than incremental patch"
+    );
+    assert_eq!(cache.incremental_patch_count(), 0);
+
+    // 2. Dropping ScriptIndexWorker joins the background thread synchronously.
+    for _ in 0..12 {
+        let drop_hub = DocumentIndexHub::new();
+        let drop_cache = Arc::new(SharedScriptIndexCache::new());
+        let drop_worker = Arc::new(ScriptIndexWorker::spawn(Arc::clone(&drop_cache)));
+        drop_hub.register(Arc::clone(&drop_worker) as Arc<dyn folio_core::DocIndexSubscriber>);
+        let large_doc = DocumentBuffer::from_blocks(
+            (0..200)
+                .map(|_| BlockData::script(ScriptElementKind::Dialogue, "Drop sync."))
+                .collect(),
+        );
+        drop_hub.activate_document(7, large_doc.snapshot(), 0..20);
+        drop(drop_hub);
+        drop(drop_worker);
+        assert_eq!(
+            Arc::strong_count(&drop_cache),
+            1,
+            "ScriptIndexWorker::drop must join worker thread before returning"
+        );
+    }
 }
