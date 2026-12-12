@@ -126,10 +126,73 @@ impl DocumentBuffer {
         text: &BlockText,
         pos: DocPos,
     ) -> EditOutcome {
+        if let Some(pair) = self.dual_dialogue_pair_at(block_idx) {
+            return self.smart_enter_dual_dialogue(block_idx, text, pos, &pair);
+        }
         if text.len_bytes() == 0 || pos.offset >= text.len_bytes() {
             return self.insert_new_blocks_with_undo(
                 block_idx + 1,
                 vec![BlockData::script(ScriptElementKind::Action, "")],
+                pos,
+                DocPos::new(block_idx + 1, 0),
+            );
+        }
+        self.split_script_block(
+            block_idx,
+            (ScriptElementKind::Dialogue, false),
+            ScriptElementKind::Dialogue,
+            pos,
+        )
+    }
+
+    fn smart_enter_dual_dialogue(
+        &mut self,
+        block_idx: usize,
+        text: &BlockText,
+        pos: DocPos,
+        pair: &super::script::DualDialogueSpan,
+    ) -> EditOutcome {
+        if text.len_bytes() == 0 {
+            if pair.is_right(block_idx) && block_idx + 1 == pair.right_range.end {
+                return self.replace_block_data_with_undo(
+                    block_idx,
+                    BlockData::script(ScriptElementKind::Action, ""),
+                    pos,
+                    DocPos::new(block_idx, 0),
+                );
+            }
+            if pair.is_left(block_idx) {
+                let left_body_count = pair.left_range.len().saturating_sub(1);
+                let right_offset = usize::from(pair.right_range.len() >= 2);
+                if left_body_count >= 2 {
+                    let target_block = (pair.right_range.start - 1) + right_offset;
+                    return self.splice_blocks_with_undo(SpliceBlocksOp {
+                        start: block_idx,
+                        remove_count: 1,
+                        inserted: Vec::new(),
+                        cursor_before: pos,
+                        cursor_after: DocPos::new(target_block, 0),
+                    });
+                }
+                let target_block = pair.right_range.start + right_offset;
+                return EditOutcome {
+                    version: self.version,
+                    dirty_blocks: block_idx..block_idx,
+                    new_cursor: DocPos::new(target_block, 0),
+                };
+            }
+            return self.splice_blocks_with_undo(SpliceBlocksOp {
+                start: block_idx,
+                remove_count: 1,
+                inserted: Vec::new(),
+                cursor_before: pos,
+                cursor_after: DocPos::new(block_idx, 0),
+            });
+        }
+        if pos.offset >= text.len_bytes() {
+            return self.insert_new_blocks_with_undo(
+                block_idx + 1,
+                vec![BlockData::script(ScriptElementKind::Dialogue, "")],
                 pos,
                 DocPos::new(block_idx + 1, 0),
             );

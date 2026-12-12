@@ -21,9 +21,10 @@
 use crate::fonts::ArticleFont;
 use crate::knuth_plass::AlignmentMode;
 use crate::layout::{PositionedParagraph, TypographyConfig};
-use folio_core::{Block, BlockData, DocumentSnapshot, InlineKind, ScriptElementKind, parse_inlines};
+use folio_core::{
+    Block, DocumentSnapshot, DualDialogueSpan, InlineKind, ScriptElementKind, parse_inlines,
+};
 use std::borrow::Cow;
-use std::ops::Range;
 use std::sync::Arc;
 
 /// Standard US Letter screenplay page body line count (55 lines of 12 pt Courier).
@@ -84,43 +85,10 @@ pub struct DualColumnMetrics {
 }
 
 /// Contiguous left and right speaker turn ranges forming one paired Dual Dialogue unit.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DualDialogueRun {
-    /// Left speaker turn (`Character { dual: false }` + 0 or more `Parenthetical`/`Dialogue`).
-    pub left_range: Range<usize>,
-    /// Right speaker turn (`Character { dual: true }` + 0 or more `Parenthetical`/`Dialogue`).
-    /// Always satisfies `left_range.end == right_range.start`.
-    pub right_range: Range<usize>,
-}
+pub type DualDialogueRun = DualDialogueSpan;
 
 /// Alias for [`DualDialogueRun`] returned by [`dual_dialogue_pair_at`].
-pub type DualDialoguePair = DualDialogueRun;
-
-impl DualDialogueRun {
-    /// Combined contiguous block range `left_range.start..right_range.end`.
-    #[inline]
-    pub fn full_range(&self) -> Range<usize> {
-        self.left_range.start..self.right_range.end
-    }
-
-    /// Returns `true` when `idx` belongs to the left speaker turn.
-    #[inline]
-    pub fn is_left(&self, idx: usize) -> bool {
-        self.left_range.contains(&idx)
-    }
-
-    /// Returns `true` when `idx` belongs to the right speaker turn.
-    #[inline]
-    pub fn is_right(&self, idx: usize) -> bool {
-        self.right_range.contains(&idx)
-    }
-
-    /// Returns `true` when `idx` belongs to either turn of this Dual Dialogue pair.
-    #[inline]
-    pub fn contains(&self, idx: usize) -> bool {
-        self.left_range.start <= idx && idx < self.right_range.end
-    }
-}
+pub type DualDialoguePair = DualDialogueSpan;
 
 /// Returns `(top_lines, bottom_lines)` vertical spacing multiples for one screenplay element.
 #[inline]
@@ -254,103 +222,17 @@ pub fn dual_dialogue_block_tree_height(
     0.0
 }
 
-fn is_dialogue_body(data: &BlockData) -> bool {
-    matches!(
-        data,
-        BlockData::Script {
-            kind: ScriptElementKind::Parenthetical | ScriptElementKind::Dialogue,
-            ..
-        }
-    )
-}
-
-fn character_dual_flag(data: &BlockData) -> Option<bool> {
-    match data {
-        BlockData::Script {
-            kind: ScriptElementKind::Character,
-            dual,
-            ..
-        } => Some(*dual),
-        _ => None,
-    }
-}
-
-fn find_turn_start<'a>(len: usize, get: &impl Fn(usize) -> &'a Block, idx: usize) -> Option<(usize, bool)> {
-    if idx >= len {
-        return None;
-    }
-    let data = &get(idx).data;
-    if let Some(dual) = character_dual_flag(data) {
-        return Some((idx, dual));
-    }
-    if !is_dialogue_body(data) {
-        return None;
-    }
-    let mut cur = idx;
-    while cur > 0 {
-        cur -= 1;
-        let prev = &get(cur).data;
-        if let Some(dual) = character_dual_flag(prev) {
-            return Some((cur, dual));
-        }
-        if !is_dialogue_body(prev) {
-            return None;
-        }
-    }
-    None
-}
-
-fn scan_turn_end<'a>(len: usize, get: &impl Fn(usize) -> &'a Block, char_idx: usize) -> usize {
-    let mut end = char_idx + 1;
-    while end < len && is_dialogue_body(&get(end).data) {
-        end += 1;
-    }
-    end
-}
-
-fn detect_dual_dialogue_with<'a>(
-    len: usize,
-    get: impl Fn(usize) -> &'a Block,
-    idx: usize,
-) -> Option<DualDialogueRun> {
-    let (turn_start, is_dual) = find_turn_start(len, &get, idx)?;
-    let turn_end = scan_turn_end(len, &get, turn_start);
-
-    if is_dual {
-        if turn_start == 0 {
-            return None;
-        }
-        let (left_start, left_is_dual) = find_turn_start(len, &get, turn_start - 1)?;
-        if left_is_dual {
-            return None;
-        }
-        Some(DualDialogueRun {
-            left_range: left_start..turn_start,
-            right_range: turn_start..turn_end,
-        })
-    } else {
-        if turn_end >= len || character_dual_flag(&get(turn_end).data) != Some(true) {
-            return None;
-        }
-        let right_end = scan_turn_end(len, &get, turn_end);
-        Some(DualDialogueRun {
-            left_range: turn_start..turn_end,
-            right_range: turn_end..right_end,
-        })
-    }
-}
-
 /// Detects whether `blocks[idx]` belongs to a valid Dual Dialogue pair, returning both the
 /// left (`Character { dual: false }` + body) and right (`Character { dual: true }` + body)
 /// ranges. Returns `None` for unpaired `Character { dual: true }` blocks.
 pub fn detect_dual_dialogue_pair(blocks: &[Arc<Block>], idx: usize) -> Option<DualDialogueRun> {
-    detect_dual_dialogue_with(blocks.len(), |i| blocks[i].as_ref(), idx)
+    folio_core::detect_dual_dialogue_pair(blocks, idx)
 }
 
 /// Local neighbor Dual Dialogue pair lookup over a [`DocumentSnapshot`].
 /// Returns `None` for unpaired `Character { dual: true }` blocks.
 pub fn dual_dialogue_pair_at(doc: &DocumentSnapshot, block_idx: usize) -> Option<DualDialoguePair> {
-    detect_dual_dialogue_with(doc.block_count(), |i| doc.block(i), block_idx)
+    doc.dual_dialogue_pair_at(block_idx)
 }
 
 /// Uppercases display text for screenplay elements where `kind.is_uppercase()` while

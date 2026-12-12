@@ -47,7 +47,7 @@ pub use metadata::{
     DOCUMENT_METADATA_HEIGHT_PX, DocumentMetadata, DocumentMetadataField, parse_yaml_frontmatter,
     split_leading_frontmatter, write_yaml_frontmatter,
 };
-pub use script::ScriptElementKind;
+pub use script::{DualDialogueSpan, ScriptElementKind, detect_dual_dialogue_pair};
 pub use serialization::{FOLIO_FILE_VERSION, FolioBlockRecord, FolioDocumentFile};
 pub use video_md::{format_video_markdown, is_video_path, parse_video_markdown};
 pub use text_utils::{
@@ -385,6 +385,13 @@ macro_rules! delegate_sum_tree_queries {
             let b = pos.block.min(self.block_count().saturating_sub(1));
             let off = self.block(b).data.floor_char_boundary(pos.offset);
             DocPos::new(b, off)
+        }
+
+        /// Detects whether `block_idx` belongs to a valid Dual Dialogue pair, returning both the
+        /// left (`Character { dual: false }` + body) and right (`Character { dual: true }` + body)
+        /// ranges. Returns `None` for unpaired `Character { dual: true }` blocks.
+        pub fn dual_dialogue_pair_at(&self, block_idx: usize) -> Option<DualDialogueSpan> {
+            script::detect_dual_dialogue_with(self.block_count(), |i| self.block(i), block_idx)
         }
     };
 }

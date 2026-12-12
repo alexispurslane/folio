@@ -564,3 +564,88 @@ fn height_convergence_worker_measures_screenplay_and_dual_dialogue_parity() {
         (snap_after.block_y_offset(6) - snap_after.block_y_offset(2)) as f32;
     assert!((actual_span1_after - expected_span1_after).abs() < 0.1);
 }
+
+#[test]
+fn dual_dialogue_enter_continuation_preserves_height_attribution_parity() {
+    let hub = DocumentIndexHub::new();
+    let cache: Arc<SharedBlockCache<u64, ()>> = Arc::new(SharedBlockCache::new());
+    let fonts = FontLibrary::load_default();
+    let frame_typo = TypographyConfig {
+        measure_px: 640.0,
+        font_size_px: 16.0,
+        ..TypographyConfig::default()
+    };
+    let labels_provider = Arc::new(|_doc_id: u64| (Arc::new(HashMap::new()), 0u64));
+    let worker = Arc::new(HeightConvergenceWorker::spawn_subscribed(
+        Arc::clone(&cache),
+        fonts.clone(),
+        hub.writeback_sender(),
+        frame_typo.clone(),
+        labels_provider,
+    ));
+    hub.register(Arc::clone(&worker) as Arc<dyn DocIndexSubscriber>);
+
+    let doc = DocumentBuffer::from_blocks(vec![
+        BlockData::script(ScriptElementKind::Character, "MARA"),
+        BlockData::script(ScriptElementKind::Dialogue, "First left line."),
+        BlockData::script_dual_character("ELIAS"),
+        BlockData::script(ScriptElementKind::Dialogue, "First right line."),
+        BlockData::script(ScriptElementKind::Action, "After the pair."),
+    ]);
+    let shared = SharedDocument::new(1, doc, Arc::clone(&hub));
+    hub.activate_document(1, shared.snapshot(), 0..5);
+    wait_idle(&worker);
+    for wb in hub.drain_writebacks(16) {
+        let _ = shared.apply_writeback(wb);
+    }
+
+    // Grow left column by pressing Enter at end of left Dialogue and typing a second paragraph.
+    shared.edit(folio_core::EditOrigin::User, |d| {
+        let out = d.smart_enter(folio_core::DocPos::new(1, "First left line.".len()), None);
+        d.insert_text(
+            out.new_cursor,
+            "Second left paragraph that wraps onto multiple lines inside the left column of the dual dialogue pair.",
+        );
+    });
+    // Grow right column by pressing Enter at end of right Dialogue and typing a second paragraph.
+    shared.edit(folio_core::EditOrigin::User, |d| {
+        let out = d.smart_enter(folio_core::DocPos::new(4, "First right line.".len()), None);
+        d.insert_text(out.new_cursor, "Second right line.");
+    });
+    wait_idle(&worker);
+    for wb in hub.drain_writebacks(16) {
+        let _ = shared.apply_writeback(wb);
+    }
+
+    let snap = shared.snapshot();
+    assert_eq!(snap.summary().unmeasured_count, 0);
+    let pair = dual_dialogue_pair_at(&snap, 0).expect("pair must stay intact");
+    assert_eq!(pair.left_range, 0..3);
+    assert_eq!(pair.right_range, 3..6);
+
+    let mut engine = ParagraphLayoutEngine::new(fonts);
+    let left_h: Vec<f32> = pair
+        .left_range
+        .clone()
+        .map(|i| measure_dual_col(&mut engine, &snap, &frame_typo, i))
+        .collect();
+    let right_h: Vec<f32> = pair
+        .right_range
+        .clone()
+        .map(|i| measure_dual_col(&mut engine, &snap, &frame_typo, i))
+        .collect();
+    let expected_span = left_h.iter().sum::<f32>().max(right_h.iter().sum::<f32>());
+    let actual_span = (snap.block_y_offset(6) - snap.block_y_offset(0)) as f32;
+    assert!(
+        (actual_span - expected_span).abs() < 0.1,
+        "actual_span={actual_span} expected_span={expected_span}"
+    );
+    for i in pair.full_range() {
+        let expected_h = dual_dialogue_block_tree_height(&pair, i, &left_h, &right_h);
+        assert!(
+            (snap.block(i).height() - expected_h).abs() < 0.05,
+            "block {i}: tree_h={} expected={expected_h}",
+            snap.block(i).height()
+        );
+    }
+}
