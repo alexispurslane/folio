@@ -1,6 +1,6 @@
 ---
 id: fol-ryqn
-status: in_progress
+status: closed
 deps: []
 links: []
 created: 2026-12-12T03:45:38Z

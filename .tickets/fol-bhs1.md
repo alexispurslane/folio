@@ -1,6 +1,6 @@
 ---
 id: fol-bhs1
-status: in_progress
+status: closed
 deps: [fol-6y29, fol-gu7l, fol-0sh5]
 links: []
 created: 2026-12-12T03:45:38Z
