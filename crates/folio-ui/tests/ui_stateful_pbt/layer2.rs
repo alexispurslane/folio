@@ -577,7 +577,32 @@ fn assert_iced_hud_and_sidebars(
 ) {
     let words = snap.active_doc_word_count;
     let paragraphs = snap.active_doc_paragraph_count;
-    let pages = if words == 0 { 0 } else { words.div_ceil(250) };
+    let pages = if app.active_doc_script_block_count() > 0 {
+        let pane_w = app
+            .workspace
+            .active_tab_of(app.workspace.focused_pane)
+            .and_then(|t| app.tab_models.get(&t.tab_id))
+            .map_or(1280.0, |m| m.last_viewport_width.max(240.0));
+        let frame_typo = folio_typo::clamped_frame_typography(&app.typo, pane_w);
+        let page_h = f64::from(folio_typo::screenplay_page_body_height_px(&frame_typo)).max(64.0);
+        let non_omitted_h = app
+            .workspace
+            .active_tab_of(app.workspace.focused_pane)
+            .and_then(|t| app.tab_models.get(&t.tab_id))
+            .map_or(0.0, |m| {
+                m.doc
+                    .read(|d| d.non_omitted_height_between(0, d.block_count()))
+            });
+        if non_omitted_h <= 0.0 {
+            0
+        } else {
+            (non_omitted_h / page_h).ceil() as usize
+        }
+    } else if words == 0 {
+        0
+    } else {
+        words.div_ceil(250)
+    };
     let read_mins = if words == 0 { 0 } else { words.div_ceil(230) };
     let word_label = if words == 1 { "word" } else { "words" };
     let para_label = if paragraphs == 1 {

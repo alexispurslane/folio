@@ -809,7 +809,27 @@ impl FolioApp {
             .active_tab_model()
             .map(crate::doc_widget::LiveTabModel::progress_percent)
             .unwrap_or(0);
-        let pages = if words == 0 { 0 } else { words.div_ceil(250) };
+        let pages = if self.active_doc_has_script_blocks() {
+            let pane_w = self
+                .active_tab_model()
+                .map_or(1280.0, |m| m.last_viewport_width.max(240.0));
+            let frame_typo = folio_typo::clamped_frame_typography(&self.typo, pane_w);
+            let page_h =
+                f64::from(folio_typo::screenplay_page_body_height_px(&frame_typo)).max(64.0);
+            let non_omitted_h = self.active_document().map_or(0.0, |d| {
+                d.doc
+                    .read(|buf| buf.non_omitted_height_between(0, buf.block_count()))
+            });
+            if non_omitted_h <= 0.0 {
+                0
+            } else {
+                (non_omitted_h / page_h).ceil() as usize
+            }
+        } else if words == 0 {
+            0
+        } else {
+            words.div_ceil(250)
+        };
         let read_mins = if words == 0 { 0 } else { words.div_ceil(230) };
         let today = self.words_typed_today;
 

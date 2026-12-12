@@ -501,9 +501,12 @@ where
                 if let Some(ref mut tracker) = page_tracker {
                     tracker.advance_and_emit(
                         self,
-                        block_y_f32,
-                        f64::from(out.pair_height),
-                        out.non_omitted_height,
+                        screenplay::PageBreakStep {
+                            block_y: block_y_f32,
+                            top_gap_px: out.top_gap_px,
+                            rendered_height: f64::from(out.pair_height),
+                            non_omitted_height: out.non_omitted_height,
+                        },
                     );
                 }
                 running_y += f64::from(out.pair_height);
@@ -511,12 +514,13 @@ where
                 continue;
             }
 
-            let (measured_height, is_omitted, block_caret_visible) = self.render_single_visible_block(
-                doc,
-                (block_idx, block_y_f32, active_pos, dragging_multi),
-                &mut block_rects,
-                &mut measured_heights,
-            );
+            let (measured_height, top_gap_px, is_omitted, block_caret_visible) = self
+                .render_single_visible_block(
+                    doc,
+                    (block_idx, block_y_f32, active_pos, dragging_multi),
+                    &mut block_rects,
+                    &mut measured_heights,
+                );
             if block_caret_visible {
                 caret_visible = true;
             }
@@ -528,9 +532,12 @@ where
                 };
                 tracker.advance_and_emit(
                     self,
-                    block_y_f32,
-                    f64::from(measured_height),
-                    non_omitted,
+                    screenplay::PageBreakStep {
+                        block_y: block_y_f32,
+                        top_gap_px,
+                        rendered_height: f64::from(measured_height),
+                        non_omitted_height: non_omitted,
+                    },
                 );
             }
             running_y += f64::from(measured_height);
@@ -551,7 +558,7 @@ where
         pos_state: (usize, f32, DocPos, bool),
         block_rects: &mut Vec<VisibleBlockRect>,
         measured_heights: &mut Vec<MeasuredHeightEntry>,
-    ) -> (f32, bool, bool) {
+    ) -> (f32, f32, bool, bool) {
         let (block_idx, block_y_f32, active_pos, dragging_multi) = pos_state;
         let block_arc = doc.block(block_idx).clone();
         let data = &block_arc.data;
@@ -597,11 +604,19 @@ where
         self.finalize_selected_bg(selected_bg_slot, block_y_f32, measured_height);
         if !block_flags.is_empty() {
             let flag_col = self.palette.primary_flag_accent(block_flags);
-            let bar_h = (measured_height - 10.0).max(14.0);
+            let (bar_y, bar_h) = if let BlockData::Script { kind, .. } = data {
+                let (_, metrics) = folio_typo::script_block_typography(&self.frame_typo, *kind);
+                let y = block_y_f32 + metrics.top_spacing_px + 1.0;
+                let h = (measured_height - metrics.top_spacing_px - metrics.bottom_spacing_px - 2.0)
+                    .max(14.0);
+                (y, h)
+            } else {
+                (block_y_f32 + 2.0, (measured_height - 10.0).max(14.0))
+            };
             self.sink.push_rect(
                 Rect {
                     x: (self.margin_x - 10.0).max(4.0),
-                    y: block_y_f32 + 2.0,
+                    y: bar_y,
                     width: 3.0,
                     height: bar_h,
                 },
@@ -633,7 +648,12 @@ where
                 height_px: measured_height,
             });
         }
-        (measured_height, is_omitted, caret_visible)
+        let top_gap_px = if matches!(data, BlockData::Script { .. }) {
+            top_inner_y
+        } else {
+            0.0
+        };
+        (measured_height, top_gap_px, is_omitted, caret_visible)
     }
 
     pub(super) fn compute_block_dimmed(

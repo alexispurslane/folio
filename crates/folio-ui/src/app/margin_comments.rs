@@ -226,6 +226,11 @@ pub fn collect_visible_comment_anchors(
     let mut anchors = Vec::new();
     let total = doc.block_count();
     if !visible_blocks.is_empty() {
+        let visible_right_x = visible_blocks
+            .iter()
+            .filter(|r| r.block_idx < total)
+            .map(|r| r.x + r.width)
+            .fold(0.0_f32, f32::max);
         for br in visible_blocks {
             if br.block_idx >= total {
                 continue;
@@ -240,7 +245,7 @@ pub fn collect_visible_comment_anchors(
                 block_id: b.id,
                 block_y: br.y,
                 block_height: br.height,
-                margin_right_x: br.x + br.width,
+                margin_right_x: (br.x + br.width).max(visible_right_x),
                 flags: ann.flags(),
                 comments: ann.comments().to_vec(),
             });

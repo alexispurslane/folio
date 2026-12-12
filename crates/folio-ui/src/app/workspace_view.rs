@@ -875,7 +875,12 @@ fn comment_editor_anchor_xy(
             .read(|d| d.block_index_by_id(block_id, Some(hint_idx)))
             .unwrap_or(hint_idx);
         if let Some(br) = t.visible_blocks.iter().find(|r| r.block_idx == resolved_idx) {
-            return (br.x + br.width, br.y);
+            let visible_right_x = t
+                .visible_blocks
+                .iter()
+                .map(|r| r.x + r.width)
+                .fold(br.x + br.width, f32::max);
+            return (visible_right_x, br.y);
         }
         let frame_typo = folio_typo::clamped_frame_typography(typo, vp_w.max(240.0));
         let margin_x = ((vp_w - frame_typo.measure_px) * 0.5).max(48.0);

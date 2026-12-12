@@ -171,6 +171,7 @@ pub(super) struct DualDialoguePassArgs<'a> {
 /// Outcome returned after rendering one paired Dual Dialogue turn group.
 pub(super) struct DualDialoguePassOutput {
     pub(super) pair_height: f32,
+    pub(super) top_gap_px: f32,
     pub(super) non_omitted_height: f64,
     pub(super) caret_visible: bool,
     pub(super) next_block_idx: usize,
@@ -225,8 +226,11 @@ where
 
     let left_total: f32 = left_heights.iter().copied().sum();
     let right_total: f32 = right_heights.iter().copied().sum();
+    let (_, char_metrics) =
+        dual_dialogue_column_typography(&ctx.frame_typo, ScriptElementKind::Character);
     DualDialoguePassOutput {
         pair_height: left_total.max(right_total),
+        top_gap_px: char_metrics.top_spacing_px,
         non_omitted_height,
         caret_visible: left_caret || right_caret,
         next_block_idx: args.pair.right_range.end,
@@ -316,11 +320,13 @@ where
             } else {
                 (col_x - 10.0).max(4.0)
             };
-            let bar_h = (col_h - 10.0).max(14.0);
+            let bar_y = col_y + col_metrics.top_spacing_px + 1.0;
+            let bar_h = (col_h - col_metrics.top_spacing_px - col_metrics.bottom_spacing_px - 2.0)
+                .max(14.0);
             ctx.sink.push_rect(
                 Rect {
                     x: bar_x,
-                    y: col_y + 2.0,
+                    y: bar_y,
                     width: 3.0,
                     height: bar_h,
                 },
@@ -357,6 +363,14 @@ pub(super) struct SoftPageBreakTracker {
     cum_non_omitted: f64,
 }
 
+/// One visible block or Dual Dialogue pair step fed into [`SoftPageBreakTracker`].
+pub(super) struct PageBreakStep {
+    pub(super) block_y: f32,
+    pub(super) top_gap_px: f32,
+    pub(super) rendered_height: f64,
+    pub(super) non_omitted_height: f64,
+}
+
 impl SoftPageBreakTracker {
     pub(super) fn new(
         doc: &DocumentSnapshot,
@@ -376,28 +390,33 @@ impl SoftPageBreakTracker {
         }
     }
 
-    pub(super) fn advance_and_emit<F>(
-        &mut self,
-        ctx: &mut FrameContext<'_, F>,
-        block_y: f32,
-        rendered_height: f64,
-        non_omitted_height: f64,
-    ) where
+    pub(super) fn advance_and_emit<F>(&mut self, ctx: &mut FrameContext<'_, F>, step: PageBreakStep)
+    where
         F: Fn(&[CitationToken]) -> Option<String>,
     {
-        if non_omitted_height <= 0.0 || !non_omitted_height.is_finite() {
+        if step.non_omitted_height <= 0.0 || !step.non_omitted_height.is_finite() {
             return;
         }
         let prev = self.cum_non_omitted;
-        let next = prev + non_omitted_height;
+        let next = prev + step.non_omitted_height;
         let mut k = ((prev / self.page_body_h).ceil() as usize).max(1);
+        let mut first_in_block = true;
 
         while (k as f64) * self.page_body_h < next {
-            let target = (k as f64) * self.page_body_h;
-            let frac = ((target - prev) / non_omitted_height).clamp(0.0, 1.0);
-            let line_y = block_y + (frac * rendered_height) as f32;
+            let line_y = if first_in_block {
+                if step.top_gap_px > 4.0 {
+                    step.block_y + step.top_gap_px * 0.5
+                } else {
+                    step.block_y - 3.0
+                }
+            } else {
+                let target = (k as f64) * self.page_body_h;
+                let frac = ((target - prev) / step.non_omitted_height).clamp(0.0, 1.0);
+                step.block_y + (frac * step.rendered_height) as f32
+            };
             let page_num = k + 1;
             emit_page_break_hairline(ctx, page_num, line_y);
+            first_in_block = false;
             k += 1;
         }
 

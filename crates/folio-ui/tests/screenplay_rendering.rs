@@ -1244,3 +1244,118 @@ fn focus_filter_large_document_uses_cached_script_index_and_caps_flag_scan_windo
         );
     }
 }
+
+#[test]
+fn qa_fixes_dual_dialogue_margin_anchor_page_break_snap_and_status_pages() {
+    let mut blocks = vec![
+        BlockData::script(ScriptElementKind::SceneHeading, "INT. HARBOR DINER - NIGHT"),
+        BlockData::script(ScriptElementKind::Character, "MARA"),
+        BlockData::script(ScriptElementKind::Dialogue, "We leave before dawn."),
+        BlockData::script_dual_character("ELIAS"),
+        BlockData::script(
+            ScriptElementKind::Dialogue,
+            "The harbor patrol already locked the gate.",
+        ),
+    ];
+    for i in 0..45 {
+        blocks.push(BlockData::script(
+            ScriptElementKind::Dialogue,
+            format!(
+                "Line {i}: Ship oars right now and let the dark current carry us past the pilings."
+            ),
+        ));
+    }
+
+    let dir = TempDir::new().expect("tempdir");
+    let mut app = boot_app_with_blocks(&dir, blocks);
+    let pane_id = app.workspace.focused_pane;
+    let tab_id = app.workspace.active_tab_of(pane_id).unwrap().tab_id;
+    app.tab_models[&tab_id]
+        .doc
+        .edit(folio_core::EditOrigin::User, |d| {
+            d.add_block_comment(2, BlockFlags::ALT, "Alt line on left column.", DocPos::ZERO);
+        });
+    app.flush_background_workers_sync();
+    let _ = app.update(Message::SetShowPageBreaks(true));
+
+    // 1. Left-column Dual Dialogue Alt comment must anchor at the full document right edge,
+    // strictly to the right of the right-column Dual Dialogue block.
+    let rendered = app
+        .render_pane_frame(pane_id, 1440.0, 900.0)
+        .expect("rendered top frame");
+    let right_dual = rendered
+        .block_rects
+        .iter()
+        .find(|r| r.block_idx == 4)
+        .copied()
+        .expect("right dual dialogue rect");
+    let anchors = app.tab_models[&tab_id].doc.read(|d| {
+        folio_ui::app::collect_visible_comment_anchors(
+            d,
+            &rendered.block_rects,
+            folio_ui::app::MarginViewportSlice {
+                scroll_y: 0.0,
+                vp_w: 1440.0,
+                vp_h: 900.0,
+                typo: &app.typo,
+            },
+        )
+    });
+    assert_eq!(anchors.len(), 1);
+    assert!(
+        anchors[0].margin_right_x >= right_dual.x + right_dual.width - 1.0,
+        "left-column Dual Dialogue comment anchor ({}) must sit at or past right-column edge ({})",
+        anchors[0].margin_right_x,
+        right_dual.x + right_dual.width
+    );
+
+    // 2. Soft page breaks must snap cleanly above wrapped text lines, never slicing mid-block.
+    let mut found_break = false;
+    for scroll_step in 0..8 {
+        app.tab_models.get_mut(&tab_id).unwrap().scroll_y = f64::from(scroll_step * 500);
+        let frame = app
+            .render_pane_frame(pane_id, 1440.0, 900.0)
+            .expect("rendered scrolled frame");
+        for &(page_num, line_y) in &frame.page_breaks {
+            assert!(page_num >= 2);
+            found_break = true;
+            for br in &frame.block_rects {
+                let text_top = br.y + br.content_top_pad_y;
+                let text_bot = br.y + br.height - 2.0;
+                assert!(
+                    !(line_y > text_top + 1.0 && line_y < text_bot - 1.0),
+                    "Page {page_num} hairline at y={line_y} sliced mid-block {} (text_top={text_top}, text_bot={text_bot})",
+                    br.block_idx
+                );
+            }
+        }
+    }
+    assert!(found_break, "expected at least one soft page break");
+
+    // 3. Status bar page count matches screenplay 55-line pages (strictly >= 2 pages here).
+    app.tab_models.get_mut(&tab_id).unwrap().scroll_y = 0.0;
+    app.set_visible_blocks_for_tests(rendered.block_rects, 1440.0, 900.0);
+    let expected_pages = app.tab_models[&tab_id].doc.read(|d| {
+        let ft = folio_typo::clamped_frame_typography(&app.typo, 1440.0);
+        let page_h = f64::from(folio_typo::screenplay_page_body_height_px(&ft)).max(64.0);
+        (d.non_omitted_height_between(0, d.block_count()) / page_h).ceil() as usize
+    });
+    assert!(expected_pages >= 2);
+    let snap = app.inspect_ui_state();
+    let words = snap.active_doc_word_count;
+    let paragraphs = snap.active_doc_paragraph_count;
+    let read_mins = words.div_ceil(230);
+    let expected_stats = format!(
+        "{}%  ·  {words} words  ·  {paragraphs} paragraphs  ·  {expected_pages} pages  ·  {read_mins} min read  ·  {} typed today",
+        snap.active_scroll_percent, snap.words_typed_today
+    );
+    let mut ui = Simulator::with_size(
+        iced::Settings::default(),
+        Size::new(1440.0, 900.0),
+        app.view(),
+    );
+    assert!(
+        ui.find(expected_stats.as_str()).is_ok(),
+        "status bar must report screenplay page count in '{expected_stats}'"
+    );
+}
