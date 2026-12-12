@@ -1361,13 +1361,25 @@ fn embedded_courier_prime_pdf_passes_poppler_pdffonts_and_pdftotext_when_install
     let _ = std::fs::remove_file(&tmp_path);
 }
 
-fn first_real_body_line_text(page_stream: &str, max_body_y: f32) -> String {
-    extract_positioned_text(page_stream)
+fn first_real_body_line_text(
+    prev_page_stream: &str,
+    page_stream: &str,
+    max_body_y: f32,
+) -> String {
+    let prev_ended_with_more = extract_positioned_text(prev_page_stream)
+        .into_iter()
+        .rfind(|(_, y, _)| *y <= max_body_y)
+        .is_some_and(|(_, _, t)| t.trim() == "(MORE)");
+    let mut body_lines = extract_positioned_text(page_stream)
         .into_iter()
         .filter(|(_, y, _)| *y <= max_body_y)
-        .find(|(_, _, t)| !t.trim().ends_with("(CONT'D)"))
-        .map(|(_, _, t)| t)
-        .unwrap_or_default()
+        .map(|(_, _, t)| t);
+    let first = body_lines.next().unwrap_or_default();
+    if prev_ended_with_more && first.trim().ends_with("(CONT'D)") {
+        body_lines.next().unwrap_or_default()
+    } else {
+        first
+    }
 }
 
 fn assert_break_map_matches_exported_pdf(doc: &DocumentBuffer, opts: &ScreenplayPdfOptions) {
@@ -1392,10 +1404,18 @@ fn assert_break_map_matches_exported_pdf(doc: &DocumentBuffer, opts: &Screenplay
         let expected_page = idx + 2;
         assert_eq!(anchor.page_num, expected_page);
         assert!(anchor.line_fraction >= 0.0 && anchor.line_fraction < 1.0);
+        let prev_stream = &parsed.page_streams[body_offset + expected_page - 2];
         let stream = &parsed.page_streams[body_offset + expected_page - 1];
-        let first_line = first_real_body_line_text(stream, max_body_y);
+        let first_line = first_real_body_line_text(prev_stream, stream, max_body_y);
         let blk_text = doc.block(anchor.block_idx).data.editable_text();
-        let needle = first_line.trim();
+        let needle_raw = first_line.trim();
+        let needle = if doc.block(anchor.block_idx).data.script_kind()
+            == Some(ScriptElementKind::Character)
+        {
+            needle_raw.strip_suffix(" (CONT'D)").unwrap_or(needle_raw)
+        } else {
+            needle_raw
+        };
         assert!(
             !needle.is_empty()
                 && (blk_text.to_uppercase().contains(&needle.to_uppercase())
@@ -1622,4 +1642,149 @@ fn screenplay_pagination_worker_subscribes_to_hub_and_publishes_uncached_parity(
     assert_eq!(published.1, expected_snap.version);
     assert_eq!(published.2, PaperSize::UsLetter);
     assert_eq!(*published.3, expected_map);
+}
+
+fn env_pbt_u32(name: &str, default: u32) -> u32 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+use proptest::strategy::Strategy as _;
+
+#[derive(Debug, Clone)]
+enum GenScriptUnit {
+    Scene(u8),
+    Action(u8),
+    DialogueTurn { speaker: u8, paren: bool, lines: u8 },
+    DualTurn { left_lines: u8, right_lines: u8 },
+    Transition,
+    OmittedAction,
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config {
+        cases: env_pbt_u32("FOLIO_PBT_CASES", 32),
+        max_shrink_iters: env_pbt_u32("FOLIO_PBT_SHRINK_ITERS", 1024),
+        failure_persistence: None,
+        ..proptest::test_runner::Config::default()
+    })]
+
+    #[test]
+    fn proptest_screenplay_page_breaks_match_exported_pdf(
+        units in proptest::collection::vec(
+            proptest::prop_oneof![
+                (0u8..4).prop_map(GenScriptUnit::Scene),
+                (1u8..6).prop_map(GenScriptUnit::Action),
+                (0u8..3, proptest::prelude::any::<bool>(), 1u8..12).prop_map(|(speaker, paren, lines)| {
+                    GenScriptUnit::DialogueTurn { speaker, paren, lines }
+                }),
+                (1u8..5, 1u8..5).prop_map(|(left_lines, right_lines)| {
+                    GenScriptUnit::DualTurn { left_lines, right_lines }
+                }),
+                proptest::strategy::Just(GenScriptUnit::Transition),
+                proptest::strategy::Just(GenScriptUnit::OmittedAction),
+            ],
+            12..32
+        ),
+        use_a4 in proptest::prelude::any::<bool>(),
+    ) {
+        const SPEAKERS: [&str; 3] = ["MARA", "ELIAS", "CAPTAIN"];
+        const SCENES: [&str; 4] = [
+            "INT. BRIDGE - NIGHT",
+            "EXT. HARBOR - DAWN",
+            "INT. ENGINE ROOM - DAY",
+            "EXT. ROOFTOP - DUSK",
+        ];
+
+        let mut blocks = Vec::new();
+        for (i, unit) in units.into_iter().enumerate() {
+            match unit {
+                GenScriptUnit::Scene(s) => {
+                    blocks.push(AnnotatedBlock::plain(BlockData::script(
+                        ScriptElementKind::SceneHeading,
+                        SCENES[usize::from(s) % SCENES.len()],
+                    )));
+                }
+                GenScriptUnit::Action(n) => {
+                    let body = (0..n)
+                        .map(|k| format!("Beat {i}-{k} crosses the wet steel deck swiftly."))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    blocks.push(AnnotatedBlock::plain(BlockData::script(
+                        ScriptElementKind::Action,
+                        body,
+                    )));
+                }
+                GenScriptUnit::DialogueTurn { speaker, paren, lines } => {
+                    blocks.push(AnnotatedBlock::plain(BlockData::script(
+                        ScriptElementKind::Character,
+                        SPEAKERS[usize::from(speaker) % SPEAKERS.len()],
+                    )));
+                    if paren {
+                        blocks.push(AnnotatedBlock::plain(BlockData::script(
+                            ScriptElementKind::Parenthetical,
+                            "(low voice)",
+                        )));
+                    }
+                    let speech = (0..lines)
+                        .map(|k| format!("Line {i}-{k} explains the harbor radar signal clearly."))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    blocks.push(AnnotatedBlock::plain(BlockData::script(
+                        ScriptElementKind::Dialogue,
+                        speech,
+                    )));
+                }
+                GenScriptUnit::DualTurn { left_lines, right_lines } => {
+                    blocks.push(AnnotatedBlock::plain(BlockData::script(
+                        ScriptElementKind::Character,
+                        "MARA",
+                    )));
+                    let left = (0..left_lines)
+                        .map(|k| format!("Left {i}-{k} hold steady now."))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    blocks.push(AnnotatedBlock::plain(BlockData::script(
+                        ScriptElementKind::Dialogue,
+                        left,
+                    )));
+                    blocks.push(AnnotatedBlock::plain(BlockData::script_dual_character("ELIAS")));
+                    let right = (0..right_lines)
+                        .map(|k| format!("Right {i}-{k} engines full astern."))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    blocks.push(AnnotatedBlock::plain(BlockData::script(
+                        ScriptElementKind::Dialogue,
+                        right,
+                    )));
+                }
+                GenScriptUnit::Transition => {
+                    blocks.push(AnnotatedBlock::plain(BlockData::script(
+                        ScriptElementKind::Transition,
+                        "CUT TO:",
+                    )));
+                }
+                GenScriptUnit::OmittedAction => {
+                    let mut ann = BlockAnnotations::default();
+                    ann.set_flag(BlockFlags::OMITTED);
+                    blocks.push(AnnotatedBlock {
+                        data: BlockData::script(
+                            ScriptElementKind::Action,
+                            format!("Omitted beat {i} never prints."),
+                        ),
+                        annotations: ann,
+                    });
+                }
+            }
+        }
+
+        let doc = DocumentBuffer::from_annotated_blocks(blocks);
+        let opts = ScreenplayPdfOptions {
+            paper: if use_a4 { PaperSize::A4 } else { PaperSize::UsLetter },
+            ..ScreenplayPdfOptions::default()
+        };
+        assert_break_map_matches_exported_pdf(&doc, &opts);
+    }
 }

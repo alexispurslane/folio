@@ -3722,3 +3722,178 @@ fn ef4_semantic_rename_updates_target_while_preserving_custom_display_text_and_a
     });
 }
 
+#[test]
+fn cross_epic_convert_to_metadata_and_entity_save_preserve_singleton() {
+    use folio_core::{BlockData, BlockType, EntityCategory};
+    use folio_ui::app::EntitiesInspectorAction;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let prose_path = tmp.path().join("singleton_cross.md");
+    fs::write(&prose_path, "Replace me\n\nMeet [[Harbor]] at dawn.").expect("write prose");
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![prose_path]);
+    app.flush_background_workers_sync();
+    let pane = app.workspace.focused_pane;
+
+    // Convert block 0 to DocumentMetadata (fol-shwo), then edit entity category (fol-rsao):
+    // must reuse the exact singleton metadata block without creating a second one.
+    let _ = app.update(Message::BlockMenuConvert(
+        pane,
+        0,
+        BlockType::DocumentMetadata,
+    ));
+    assert!(app.is_confirm_convert_to_metadata_open());
+    let _ = app.update(Message::ConfirmConvertToMetadata);
+    app.flush_background_workers_sync();
+
+    let _ = app.update(Message::EntitiesInspector(EntitiesInspectorAction::OpenEdit(
+        "Harbor".into(),
+    )));
+    let _ = app.update(Message::EntitiesInspector(
+        EntitiesInspectorAction::CategoryChanged(EntityCategory::Location),
+    ));
+    let _ = app.update(Message::EntitiesInspector(
+        EntitiesInspectorAction::SaveEntity,
+    ));
+    app.flush_background_workers_sync();
+
+    let doc_id = app.inspect_ui_state().active_doc_id.expect("active doc");
+    app.documents[&doc_id].doc.read(|doc| {
+        let meta_count = (0..doc.block_count())
+            .filter(|&i| matches!(doc.block(i).data, BlockData::DocumentMetadata(_)))
+            .count();
+        assert_eq!(
+            meta_count, 1,
+            "converting to DocumentMetadata + saving EntityEntry must keep singleton metadata"
+        );
+    });
+    let (_, _, meta) = app
+        .active_doc_metadata_snapshot()
+        .expect("singleton metadata");
+    assert!(
+        meta.entities
+            .iter()
+            .any(|e| e.canonical_name == "Harbor" && e.category == EntityCategory::Location)
+    );
+    app.check_internal_invariants();
+}
+
+#[test]
+fn cross_epic_imported_fountain_dual_dialogue_and_cut_to_sync_entity_and_pagination_workers() {
+    use folio_core::{
+        DocPos, Key, KeyStroke, Modifiers, ScriptElementKind, compute_entity_index_uncached,
+    };
+    use folio_typo::{ScreenplayPdfOptions, compute_screenplay_page_breaks};
+    use folio_ui::DocumentSignal;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let prose_path = tmp.path().join("seed.md");
+    fs::write(&prose_path, "Seed.").expect("write seed");
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![prose_path]);
+    app.flush_background_workers_sync();
+    let pane = app.workspace.focused_pane;
+
+    // Import a Fountain screenplay via drop (fol-vgxs): opens as an unsaved tab and populates
+    // both EntityIndexWorker (fol-fkro) and ScreenplayPageBreakMap (fol-3w1v).
+    let fountain_path = tmp.path().join("harbor.fountain");
+    let mut script = String::from("INT. HARBOR - NIGHT\n\n");
+    for i in 0..36 {
+        script.push_str(&format!(
+            "Action beat {i} crosses the rain-slick pier toward the lighthouse.\n\n"
+        ));
+    }
+    script.push_str("MARA\nHold the line.\n\nELIAS ^\nI have it.\n\ncut to:\n");
+    fs::write(&fountain_path, script).expect("write fountain");
+    let _ = app.update(Message::FileDropped(fountain_path));
+    app.flush_background_workers_sync();
+
+    let imported_id = app.inspect_ui_state().active_doc_id.expect("imported doc");
+    assert!(
+        app.documents[&imported_id].path.is_none(),
+        "imported .fountain must open as an unsaved tab"
+    );
+    let imported_snap = app.documents[&imported_id].doc.snapshot();
+    let entity_snap = app.services.entity_cache.snapshot();
+    assert_eq!(entity_snap.doc_id, imported_id.0);
+    assert!(entity_snap.entities.iter().any(|e| e.canonical_name == "MARA"));
+    assert!(entity_snap.entities.iter().any(|e| e.canonical_name == "ELIAS"));
+    let (_, break_map) = app.documents[&imported_id]
+        .screenplay_page_breaks
+        .as_ref()
+        .expect("ScreenplayPaginationWorker must populate imported Fountain page breaks");
+    assert!(break_map.total_body_pages >= 2 && !break_map.anchors.is_empty());
+    assert_eq!(
+        **break_map,
+        compute_screenplay_page_breaks(&imported_snap, &ScreenplayPdfOptions::default())
+    );
+
+    // Exercise Dual Dialogue Enter continuation (fol-zsca) + lowercase `cut to:` promotion
+    // (fol-eq33) on the imported tab and confirm both workers match uncached oracles.
+    let (mara_dialogue_idx, cut_action_idx) = app.documents[&imported_id].doc.read(|doc| {
+        let mara = (0..doc.block_count())
+            .find(|&i| {
+                doc.block(i).data.script_kind() == Some(ScriptElementKind::Dialogue)
+                    && doc.block_text(i).contains("Hold the line.")
+            })
+            .expect("left dual dialogue block");
+        let cut = (0..doc.block_count())
+            .find(|&i| doc.block_text(i).trim().eq_ignore_ascii_case("cut to:"))
+            .expect("cut to action block");
+        (mara, cut)
+    });
+    let tab_id = app
+        .workspace
+        .focused_leaf()
+        .map(|(_, tabs, idx)| tabs[idx].tab_id)
+        .expect("active tab");
+    let mara_len = app.documents[&imported_id]
+        .doc
+        .read(|doc| doc.block_text_len(mara_dialogue_idx));
+    app.tab_models.get_mut(&tab_id).unwrap().session.cursor =
+        DocPos::new(mara_dialogue_idx, mara_len);
+    let _ = app.update(Message::Document(DocumentSignal::KeyStroke {
+        pane_id: pane.0,
+        stroke: KeyStroke::new(Key::Enter, Modifiers::NONE),
+        external_clipboard: None,
+    }));
+    let shifted_cut = cut_action_idx + 1;
+    let cut_len = app.documents[&imported_id]
+        .doc
+        .read(|doc| doc.block_text_len(shifted_cut));
+    app.tab_models.get_mut(&tab_id).unwrap().session.cursor = DocPos::new(shifted_cut, cut_len);
+    let _ = app.update(Message::Document(DocumentSignal::KeyStroke {
+        pane_id: pane.0,
+        stroke: KeyStroke::new(Key::Enter, Modifiers::NONE),
+        external_clipboard: None,
+    }));
+    app.flush_background_workers_sync();
+
+    let final_snap = app.documents[&imported_id].doc.snapshot();
+    assert_eq!(
+        final_snap.block(mara_dialogue_idx + 1).data.script_kind(),
+        Some(ScriptElementKind::Dialogue)
+    );
+    assert_eq!(
+        final_snap.block(shifted_cut).data.script_kind(),
+        Some(ScriptElementKind::Transition)
+    );
+    assert_eq!(final_snap.block(shifted_cut).data.editable_text().as_ref(), "CUT TO:");
+    assert_eq!(
+        final_snap.block(shifted_cut + 1).data.script_kind(),
+        Some(ScriptElementKind::SceneHeading)
+    );
+    let final_entities = app.services.entity_cache.snapshot();
+    assert_eq!(
+        final_entities.entities,
+        compute_entity_index_uncached(imported_id.0, &final_snap).entities
+    );
+    let (_, final_breaks) = app.documents[&imported_id]
+        .screenplay_page_breaks
+        .as_ref()
+        .expect("updated page breaks");
+    assert_eq!(
+        **final_breaks,
+        compute_screenplay_page_breaks(&final_snap, &ScreenplayPdfOptions::default())
+    );
+    app.check_internal_invariants();
+}
+

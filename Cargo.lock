@@ -1437,6 +1437,7 @@ dependencies = [
  "hyphenation",
  "image",
  "parley",
+ "proptest",
  "serde",
  "skrifa 0.50.0",
  "zeno",
