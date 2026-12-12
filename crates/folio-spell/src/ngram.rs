@@ -30,12 +30,21 @@ impl ActiveWordGhost {
     /// Returns the muted preview text to draw immediately after the caret.
     pub fn display_ghost_text(&self) -> String {
         match self.kind {
+            GhostKind::Completion => self.replacement_text(),
+            GhostKind::Autocorrect => format!(" \u{2192} {}", self.replacement),
+        }
+    }
+
+    /// Returns the completion suffix or autocorrect replacement word without any arrow prefix,
+    /// so renderers can draw a font-independent arrow before shaping the word in the prose font.
+    pub fn replacement_text(&self) -> String {
+        match self.kind {
             GhostKind::Completion => {
                 // Preserve exact typed prefix length when displaying the completion suffix.
                 let typed_chars = self.typed.chars().count();
                 self.replacement.chars().skip(typed_chars).collect()
             }
-            GhostKind::Autocorrect => format!(" \u{2192} {}", self.replacement),
+            GhostKind::Autocorrect => self.replacement.clone(),
         }
     }
 }
