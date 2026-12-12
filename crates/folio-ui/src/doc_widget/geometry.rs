@@ -532,3 +532,168 @@ pub(crate) fn is_buffer_mutating_command(cmd: EditorCommand) -> bool {
             | EditorCommand::YankPop
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::doc_widget::snapshot::{
+        HoverViewSnapshot, ViewportViewSnapshot, VisibleMediaSnapshot,
+    };
+    use crate::render_list::{
+        BlockInsertEdge, FocusFilter, FrameCursorState, VisibleBlockRect, VisibleLinkKind,
+    };
+    use folio_core::{BlockType, DocPos, DocumentBuffer, DocumentIndexHub, SharedDocument};
+    use iced::{Point, Rectangle, keyboard};
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    fn make_view(
+        blocks: Vec<VisibleBlockRect>,
+        hover_block: Option<(usize, BlockInsertEdge)>,
+    ) -> DocumentViewSnapshot {
+        let doc = SharedDocument::new(
+            1,
+            DocumentBuffer::from_markdown("One\n\nTwo"),
+            DocumentIndexHub::new(),
+        );
+        DocumentViewSnapshot {
+            tab_id: 1,
+            doc_id: 1,
+            doc,
+            cursor_state: FrameCursorState {
+                cursor: DocPos::ZERO,
+                selection: None,
+                isearch_match: None,
+            },
+            viewport: ViewportViewSnapshot {
+                scroll_y: 0.0,
+                last_drawn_scroll_y: 0.0,
+                width: 900.0,
+                height: 700.0,
+                origin_x: 0.0,
+                origin_y: 0.0,
+                images_layout_epoch: 0,
+                last_synced_images_epoch: 0,
+                comment_anchors_sig: 0,
+            },
+            hover: HoverViewSnapshot {
+                block: hover_block,
+                citation: None,
+                link: None,
+            },
+            media: VisibleMediaSnapshot {
+                images: Arc::from([]),
+                videos: Arc::from([]),
+                metadata: None,
+            },
+            ime_preedit: None,
+            last_caret_rect: folio_typo::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 2.0,
+                height: 18.0,
+            },
+            last_selection_rect: None,
+            visible_blocks: Arc::from(blocks),
+            visible_citations: Arc::from([]),
+            visible_links: Arc::from([VisibleLinkRect {
+                block_idx: 0,
+                raw_range: 0..16,
+                x: 100.0,
+                y: 50.0,
+                width: 60.0,
+                height: 16.0,
+                target: "Captain Mara".into(),
+                kind: VisibleLinkKind::Entity,
+            }]),
+            selected_blocks: BTreeSet::new(),
+            active_word_ghost: None,
+            focus_filter: FocusFilter::default(),
+            is_drag_selecting: false,
+            pending_link_press_pos: None,
+            current_modifiers: keyboard::Modifiers::empty(),
+            has_pending_prefix: false,
+        }
+    }
+
+    fn rect(block_idx: usize, y: f32) -> VisibleBlockRect {
+        VisibleBlockRect {
+            block_idx,
+            block_type: BlockType::Text,
+            x: 120.0,
+            y,
+            width: 500.0,
+            height: 40.0,
+            content_indent_x: 0.0,
+            content_top_pad_y: 0.0,
+            grip_y: y,
+        }
+    }
+
+    #[test]
+    fn resolve_block_insert_edge_and_hover_update_enforce_top_edge_rules() {
+        let b0 = rect(0, 40.0);
+        let b0_scrolled = rect(0, -10.0);
+        let b1 = rect(1, 100.0);
+
+        // Top half of visible block 0 -> Top; midpoint and below -> Bottom.
+        assert_eq!(resolve_block_insert_edge(b0, Point::new(200.0, 40.0)), BlockInsertEdge::Top);
+        assert_eq!(resolve_block_insert_edge(b0, Point::new(200.0, 59.9)), BlockInsertEdge::Top);
+        assert_eq!(resolve_block_insert_edge(b0, Point::new(200.0, 60.0)), BlockInsertEdge::Bottom);
+        assert_eq!(resolve_block_insert_edge(b0, Point::new(200.0, 75.0)), BlockInsertEdge::Bottom);
+        // Scrolled-off block 0 and non-zero blocks always resolve to Bottom.
+        assert_eq!(
+            resolve_block_insert_edge(b0_scrolled, Point::new(200.0, 5.0)),
+            BlockInsertEdge::Bottom
+        );
+        assert_eq!(
+            resolve_block_insert_edge(b1, Point::new(200.0, 105.0)),
+            BlockInsertEdge::Bottom
+        );
+
+        let bounds = Rectangle::new(Point::ORIGIN, iced::Size::new(900.0, 700.0));
+        let view_same = make_view(vec![b0, b1], Some((0, BlockInsertEdge::Top)));
+        let upd_same = compute_hover_update(&view_same, Point::new(150.0, 50.0), bounds);
+        assert!(upd_same.block.is_none(), "unchanged hover key emits None");
+        assert_eq!(upd_same.link, Some(Some("Entity: Captain Mara".into())));
+
+        let upd_flip = compute_hover_update(&view_same, Point::new(200.0, 75.0), bounds);
+        assert_eq!(
+            upd_flip.block.flatten().map(|h| (h.rect.block_idx, h.insert_edge)),
+            Some((0, BlockInsertEdge::Bottom))
+        );
+    }
+
+    #[test]
+    fn find_hovered_block_handles_margins_sticky_aprons_and_edge_exclusivity() {
+        let b0 = rect(0, 40.0);
+        let b1 = rect(1, 110.0);
+        let view_none = make_view(vec![b0, b1], None);
+
+        // Top 24px margin above block 0 hits block 0; above that misses.
+        assert_eq!(find_hovered_block(&view_none, Point::new(200.0, 16.0)), Some(b0));
+        assert_eq!(find_hovered_block(&view_none, Point::new(200.0, 15.0)), None);
+        // Gap between block 0 (ends 80) and block 1 (starts 110): no extra top margin for block 1.
+        assert_eq!(find_hovered_block(&view_none, Point::new(200.0, 95.0)), None);
+        // Last block gets 16px bottom apron (110 + 40 = 150 -> up to < 166).
+        assert_eq!(find_hovered_block(&view_none, Point::new(200.0, 165.0)), Some(b1));
+        assert_eq!(find_hovered_block(&view_none, Point::new(200.0, 166.0)), None);
+        // Fallback left/right grip margin (`x - 52`..`x + width + 20`).
+        assert_eq!(find_hovered_block(&view_none, Point::new(70.0, 120.0)), Some(b1));
+        assert_eq!(find_hovered_block(&view_none, Point::new(635.0, 120.0)), Some(b1));
+        assert_eq!(find_hovered_block(&view_none, Point::new(65.0, 120.0)), None);
+        assert_eq!(find_hovered_block(&view_none, Point::new(645.0, 120.0)), None);
+
+        // Sticky bottom `+` apron holds block 0 when Bottom edge is active, not when Top is active.
+        let view_b0_bot = make_view(vec![b0, b1], Some((0, BlockInsertEdge::Bottom)));
+        assert_eq!(find_hovered_block(&view_b0_bot, Point::new(200.0, 90.0)), Some(b0));
+        assert_eq!(find_hovered_block(&view_b0_bot, Point::new(200.0, 93.0)), None);
+        // Sticky left grip apron holds block 0 at `x - 52..=x + 8`, `y - 4..=y + h + 4`.
+        assert_eq!(find_hovered_block(&view_b0_bot, Point::new(72.0, 83.0)), Some(b0));
+        assert_eq!(find_hovered_block(&view_b0_bot, Point::new(72.0, 85.0)), None);
+
+        let view_b0_top = make_view(vec![b0, b1], Some((0, BlockInsertEdge::Top)));
+        assert_eq!(find_hovered_block(&view_b0_top, Point::new(200.0, 90.0)), None);
+        assert_eq!(find_hovered_block(&view_b0_top, Point::new(200.0, 20.0)), Some(b0));
+    }
+}

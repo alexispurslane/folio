@@ -347,3 +347,56 @@ fn adaptive_metadata_card_sections_heights_and_prose_toggle_work_without_hiding_
     assert!(sim_expanded.find(iced_test::selector::id(METADATA_FIELD_CONTACT_ID)).is_ok());
     assert!(sim_expanded.find("Hide title page fields ▴").is_ok());
 }
+
+#[test]
+fn convert_to_metadata_confirm_handles_multi_select_outside_select_and_block_menu_anchor() {
+    let (_dir, _path, mut app) = boot_doc(
+        "Alpha block.\n\nBeta block.\n\nGamma block.\n",
+        "multi_meta.md",
+    );
+    let pane = app.inspect_ui_state().focused_pane;
+
+    // Multi-select blocks 0 and 1, then request convert on block 2 (NOT in selection) -> converts only [2].
+    app.select_blocks_in_active_pane(&[0, 1]);
+    let _ = app.update(Message::BlockMenuConvert(
+        pane,
+        2,
+        BlockType::DocumentMetadata,
+    ));
+    assert!(app.is_confirm_convert_to_metadata_open());
+    assert_eq!(app.confirm_convert_to_metadata_selected_yes(), Some(true));
+    let _ = app.update(Message::ConfirmConvertToMetadata);
+    let after_single = app.inspect_ui_state();
+    assert_eq!(after_single.active_doc_blocks.len(), 3);
+    assert_eq!(after_single.active_doc_blocks[0].1, "Alpha block.");
+    assert_eq!(after_single.active_doc_blocks[1].1, "Beta block.");
+    assert_eq!(
+        after_single.active_doc_blocks[2].0,
+        BlockType::DocumentMetadata
+    );
+
+    // Undo restores all three blocks cleanly.
+    let _ = app.update(Message::ContextUndo);
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[2].1,
+        "Gamma block."
+    );
+
+    // Multi-select blocks 0 and 1, then request convert on block 0 -> converts [0, 1].
+    app.select_blocks_in_active_pane(&[0, 1]);
+    let _ = app.update(Message::BlockMenuConvert(
+        pane,
+        0,
+        BlockType::DocumentMetadata,
+    ));
+    assert!(app.is_confirm_convert_to_metadata_open());
+    let _ = app.update(Message::ConfirmConvertToMetadata);
+    let snap = app.inspect_ui_state();
+    assert_eq!(
+        snap.active_doc_blocks.len(),
+        2,
+        "two converted blocks collapse into one metadata card"
+    );
+    assert_eq!(snap.active_doc_blocks[0].0, BlockType::DocumentMetadata);
+    assert_eq!(snap.active_doc_blocks[1].1, "Gamma block.");
+}
