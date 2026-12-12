@@ -53,7 +53,9 @@ pub use script_index::{
     compute_script_index_uncached, find_action_character_mentions, parse_scene_heading,
     plan_character_rename,
 };
-pub use script_io::{export_fdx, export_fountain, import_fdx, import_fountain};
+pub use script_io::{
+    export_fdx, export_fountain, import_fadein, import_fdx, import_fountain, import_osf_xml,
+};
 pub use search::{
     BlockKindMask, CompiledSearchPattern, IgnoredMatch, SearchIgnoreSet, SearchIgnoreStore,
     SearchMatch, SearchMatchSpan, SearchQuery, SearchQueryKey, adapt_replacement_case,

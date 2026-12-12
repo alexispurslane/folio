@@ -102,9 +102,13 @@ impl FolioApp {
             | Message::HoverBlockMenuSubmenu(_)
             | Message::OpenFileDialog
             | Message::OpenRecentFile(_)
+            | Message::FileDropped(_)
             | Message::ClearRecentFiles
             | Message::SaveActiveDocument
             | Message::SaveAsActiveDocument
+            | Message::ImportFountain
+            | Message::ImportFadeIn
+            | Message::ImportFdx
             | Message::ExportMarkdown
             | Message::ExportBibtex
             | Message::ExportCslJson
@@ -694,7 +698,7 @@ impl FolioApp {
                 }
                 Task::none()
             }
-            Message::OpenRecentFile(path) => {
+            Message::OpenRecentFile(path) | Message::FileDropped(path) => {
                 self.overlay.close_chrome_overlay();
                 let pane = self.workspace.focused_pane;
                 self.open_path_in_pane(pane, path)
@@ -718,6 +722,13 @@ impl FolioApp {
                 self.save_active_document(true);
                 Task::none()
             }
+            Message::ImportFountain => {
+                self.run_import_menu_action("Fountain Screenplay", &["fountain"])
+            }
+            Message::ImportFadeIn => {
+                self.run_import_menu_action("Fade In Screenplay", &["fadein", "osf"])
+            }
+            Message::ImportFdx => self.run_import_menu_action("Final Draft", &["fdx"]),
             Message::ExportMarkdown => self.run_export_menu_action("Markdown", "md"),
             Message::ExportBibtex => self.run_export_menu_action("BibTeX", "bib"),
             Message::ExportCslJson => self.run_export_menu_action("CSL-JSON", "json"),
@@ -729,6 +740,19 @@ impl FolioApp {
             Message::OpenOrInsertDocumentMetadata => self.open_or_insert_document_metadata(),
             _ => Task::none(),
         }
+    }
+
+    fn run_import_menu_action(
+        &mut self,
+        label: &'static str,
+        extensions: &'static [&'static str],
+    ) -> Task<Message> {
+        self.overlay.close_chrome_overlay();
+        if let Some(path) = super::document_ops::pick_import_script_path(label, extensions) {
+            let pane = self.workspace.focused_pane;
+            return self.open_path_in_pane(pane, path);
+        }
+        Task::none()
     }
 
     fn run_export_menu_action(&mut self, label: &'static str, ext: &'static str) -> Task<Message> {

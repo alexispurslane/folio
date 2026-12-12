@@ -141,7 +141,10 @@ use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
-use widgets::{default_welcome_markdown, load_document_from_text};
+use widgets::{
+    default_welcome_markdown, imported_screenplay_title, is_imported_screenplay_path,
+    load_document_from_bytes_checked,
+};
 
 pub(super) const BOOKMARKS_PAGE_SIZE: usize = 25;
 
@@ -266,6 +269,7 @@ pub enum FileMenuSubmenu {
     #[default]
     None,
     Recent,
+    Import,
     Export,
 }
 
@@ -489,9 +493,13 @@ pub enum Message {
     HoverBlockMenuSubmenu(Option<folio_core::BlockFlagKind>),
     OpenFileDialog,
     OpenRecentFile(PathBuf),
+    FileDropped(PathBuf),
     ClearRecentFiles,
     SaveActiveDocument,
     SaveAsActiveDocument,
+    ImportFountain,
+    ImportFadeIn,
+    ImportFdx,
     ExportMarkdown,
     ExportBibtex,
     ExportCslJson,
@@ -920,6 +928,7 @@ struct InitialDocumentBundle {
     tab_models: HashMap<TabId, LiveTabModel>,
     first_doc_id: DocId,
     first_recent_path: Option<PathBuf>,
+    initial_toast: String,
     next_doc_id: u64,
 }
 
@@ -932,26 +941,54 @@ fn build_initial_document(
     let mut tab_models = HashMap::new();
     let first_doc_id = DocId(1);
     let next_doc_id = 2u64;
+    let mut initial_toast = String::new();
 
-    let (first_title, first_buf, first_path) = if let Some(path) = cli_paths.first() {
-        let text = fs::read_to_string(path).unwrap_or_else(|_| default_welcome_markdown());
-        let title = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("Untitled.folio")
-            .to_owned();
-        (
-            title,
-            load_document_from_text(Some(path), &text),
-            Some(path.clone()),
-        )
-    } else {
-        (
-            "Welcome.folio".to_owned(),
-            DocumentBuffer::from_markdown(&default_welcome_markdown()),
-            None,
-        )
-    };
+    let (first_title, first_buf, first_path, first_recent_path) =
+        if let Some(path) = cli_paths.first() {
+            let fallback_title = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("Untitled.folio")
+                .to_owned();
+            match fs::read(path) {
+                Ok(bytes) => match load_document_from_bytes_checked(Some(path), &bytes) {
+                    Ok(buf) => {
+                        if is_imported_screenplay_path(path) {
+                            (
+                                imported_screenplay_title(path, &buf),
+                                buf,
+                                None,
+                                Some(path.clone()),
+                            )
+                        } else {
+                            (fallback_title, buf, Some(path.clone()), Some(path.clone()))
+                        }
+                    }
+                    Err(err) => {
+                        initial_toast = format!("Could not import {}: {err}", path.display());
+                        (
+                            "Welcome.folio".to_owned(),
+                            DocumentBuffer::from_markdown(&default_welcome_markdown()),
+                            None,
+                            None,
+                        )
+                    }
+                },
+                Err(_) => (
+                    fallback_title,
+                    DocumentBuffer::from_markdown(&default_welcome_markdown()),
+                    Some(path.clone()),
+                    Some(path.clone()),
+                ),
+            }
+        } else {
+            (
+                "Welcome.folio".to_owned(),
+                DocumentBuffer::from_markdown(&default_welcome_markdown()),
+                None,
+                None,
+            )
+        };
 
     let workspace = WorkspaceLayout::new_with_tab(first_doc_id, &first_title);
     let first_tab_id = workspace
@@ -968,7 +1005,6 @@ fn build_initial_document(
     let first_version = first_buf.version();
     let shared_doc = SharedDocument::new(first_doc_id.0, first_buf, Arc::clone(index_hub));
 
-    let first_recent_path = first_path.clone();
     let first_has_custom_cite = first_path
         .as_ref()
         .is_some_and(|p| settings.document_citations.contains_key(p));
@@ -1002,6 +1038,7 @@ fn build_initial_document(
         tab_models,
         first_doc_id,
         first_recent_path,
+        initial_toast,
         next_doc_id,
     }
 }
@@ -1146,7 +1183,7 @@ impl FolioApp {
             },
             test_hooks: TestHooks::default(),
             words_typed_today: cite.words_typed_today,
-            status_toast: String::new(),
+            status_toast: init.initial_toast,
             worker_events_tx,
             worker_events_stream,
         };
@@ -1362,6 +1399,12 @@ impl FolioApp {
         if self.citations_ui.cloud_sync.creds.is_some() && !self.citations_ui.cloud_sync.in_flight {
             subs.push(time::every(Duration::from_secs(600)).map(|_| Message::TriggerCloudSync));
         }
+
+        // Accept OS file drops onto the window to open or import documents directly.
+        subs.push(event::listen_with(|ev, _status, _id| match ev {
+            Event::Window(window::Event::FileDropped(path)) => Some(Message::FileDropped(path)),
+            _ => None,
+        }));
 
         // Clear drag state if the mouse button is released outside a valid drop target.
         if self.drag.is_tab() {

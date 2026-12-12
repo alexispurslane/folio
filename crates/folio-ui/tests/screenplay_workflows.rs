@@ -816,10 +816,178 @@ fn overlay_exclusivity_and_command_palette_wiring_for_session_timer_and_title_pa
     for id in [
         PaletteCommandId::ToggleSessionTimer,
         PaletteCommandId::EditTitlePage,
+        PaletteCommandId::ImportFountain,
+        PaletteCommandId::ImportFadeIn,
+        PaletteCommandId::ImportFdx,
         PaletteCommandId::ExportFountain,
         PaletteCommandId::ExportFdx,
         PaletteCommandId::ExportScreenplayPdf,
     ] {
         assert!(!id.spec().label.is_empty());
     }
+}
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn build_stored_fadein_zip(xml: &[u8]) -> Vec<u8> {
+    let name = b"document.xml";
+    let crc = crc32_ieee(xml);
+    let size = xml.len() as u32;
+    let mut out = Vec::new();
+    // Local file header
+    out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+    out.extend_from_slice(&20u16.to_le_bytes());
+    out.extend_from_slice(&0x0800u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // Store
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0x5421u16.to_le_bytes());
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(name);
+    out.extend_from_slice(xml);
+
+    let cd_offset = out.len() as u32;
+    out.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+    out.extend_from_slice(&20u16.to_le_bytes());
+    out.extend_from_slice(&20u16.to_le_bytes());
+    out.extend_from_slice(&0x0800u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0x5421u16.to_le_bytes());
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(name);
+
+    let cd_size = (out.len() as u32) - cd_offset;
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+#[test]
+fn file_menu_renders_import_submenu_entries_for_fountain_fadein_and_fdx() {
+    let (mut app, _dir, _) = boot_app_with_files(&[("essay.md", "# Draft\n\nBody.\n")]);
+    let _ = app.update(Message::ToggleFileMenu);
+    let _ = app.update(Message::SetFileMenuSubmenu(FileMenuSubmenu::Import));
+
+    let mut sim = Simulator::with_size(
+        iced::Settings::default(),
+        Size::new(1280.0, 800.0),
+        app.view(),
+    );
+    assert!(sim.find("Import").is_ok(), "File menu must offer 'Import'");
+    assert!(
+        sim.find("Fountain").is_ok(),
+        "File -> Import submenu must offer 'Fountain'"
+    );
+    assert!(
+        sim.find("Fade In").is_ok(),
+        "File -> Import submenu must offer 'Fade In'"
+    );
+    assert!(
+        sim.find("Final Draft").is_ok(),
+        "File -> Import submenu must offer 'Final Draft'"
+    );
+}
+
+#[test]
+fn fadein_import_opens_unsaved_tab_via_open_drop_and_cli_and_handles_corrupt_archives() {
+    let osf = r#"<?xml version="1.0" encoding="UTF-8"?>
+<document type="Open Screenplay Format document" version="30">
+  <titlepage>
+    <para><style basestylename="Title"/><text>NIGHT HARBOR</text></para>
+    <para><style basestylename="Author"/><text>Jade Mercer</text></para>
+  </titlepage>
+  <paragraphs>
+    <para><style basestylename="Scene Heading"/><text>INT. PIER - NIGHT</text></para>
+    <para><style basestylename="Character" dual="1"/><text>MARA</text></para>
+    <para><style basestylename="Dialogue" dual="1"/><text>Hold steady.</text></para>
+    <para><style basestylename="Character" dual="2"/><text>ELIAS</text></para>
+    <para><style basestylename="Dialogue" dual="2"/><text>Steady.</text></para>
+  </paragraphs>
+</document>"#;
+
+    let (mut app, dir, _) = boot_app_with_files(&[("notes.md", "# Notes\n\nProse.\n")]);
+    let fadein_path = dir.path().join("harbor.fadein");
+    fs::write(&fadein_path, build_stored_fadein_zip(osf.as_bytes())).expect("write .fadein");
+
+    // 1. Open via File > Open / open_file_in_focused_pane -> unsaved tab titled from metadata.
+    let _ = app.open_file_in_focused_pane(fadein_path.clone());
+    app.flush_background_workers_sync();
+    let ui = app.inspect_ui_state();
+    assert_eq!(ui.active_doc_path, None, "imported .fadein must open as unsaved tab");
+    assert_eq!(ui.active_doc_title.as_deref(), Some("NIGHT HARBOR.folio"));
+    assert_eq!(
+        app.active_doc_metadata_snapshot().map(|(_, _, m)| m.author),
+        Some("Jade Mercer".into())
+    );
+    assert!(ui.active_doc_blocks.iter().any(|(bt, _)| *bt == BlockType::SceneHeading));
+    assert!(ui.active_doc_blocks.iter().any(|(bt, _)| *bt == BlockType::Dialogue));
+
+    // 2. Drag-and-drop FileDropped opens an unsaved tab titled from file stem when no titlepage exists.
+    let untitled_osf = r#"<document><paragraphs>
+      <para><style basestylename="Action"/><text>Storm rolls in.</text></para>
+    </paragraphs></document>"#;
+    let stem_path = dir.path().join("storm_draft.fadein");
+    fs::write(&stem_path, build_stored_fadein_zip(untitled_osf.as_bytes()))
+        .expect("write stem .fadein");
+    let _ = app.update(Message::FileDropped(stem_path.clone()));
+    let ui_drop = app.inspect_ui_state();
+    assert_eq!(ui_drop.active_doc_path, None);
+    assert_eq!(ui_drop.active_doc_title.as_deref(), Some("storm_draft.folio"));
+
+    // 3. Corrupt .fadein archive surfaces a clean error toast without replacing the active tab.
+    let corrupt_path = dir.path().join("corrupt.fadein");
+    fs::write(&corrupt_path, b"not-a-zip").expect("write corrupt .fadein");
+    let prev_doc = app.inspect_ui_state().active_doc_id;
+    let _ = app.open_file_in_focused_pane(corrupt_path);
+    assert_eq!(app.inspect_ui_state().active_doc_id, prev_doc);
+    assert!(
+        app.inspect_ui_state().status_toast.contains("Could not import"),
+        "corrupt .fadein must surface user-facing error toast, got: {}",
+        app.inspect_ui_state().status_toast
+    );
+
+    // 4. Booting directly with a CLI .fadein path opens it cleanly as an unsaved tab.
+    let settings_path = dir.path().join("cli_settings.json");
+    let (cli_app, _) = FolioApp::boot_with_config(FolioBootConfig {
+        fonts: shared_fonts(),
+        spell_dict: Arc::new(SpellDictionary::empty()),
+        personal_dict: PersonalDictionary::default(),
+        cli_paths: vec![fadein_path],
+        settings_path: Some(settings_path),
+        citations_db_path: None,
+        enable_firefox_watcher: false,
+        load_sync_creds: false,
+    });
+    let cli_ui = cli_app.inspect_ui_state();
+    assert_eq!(cli_ui.active_doc_path, None);
+    assert_eq!(cli_ui.active_doc_title.as_deref(), Some("NIGHT HARBOR.folio"));
 }

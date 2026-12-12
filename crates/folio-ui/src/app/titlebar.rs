@@ -636,6 +636,7 @@ impl FolioApp {
                 Message::SaveAsActiveDocument,
             ),
             kit::hairline_h(p.border),
+            file_submenu(icons::IMPORT_SVG, "Import", FileMenuSubmenu::Import),
             file_submenu(icons::EXPORT_SVG, "Export As", FileMenuSubmenu::Export),
             kit::hairline_h(p.border),
             file_action(
@@ -664,6 +665,7 @@ impl FolioApp {
         let menu_cluster: Element<'_, Message> = match active_sub {
             FileMenuSubmenu::None => primary_card,
             FileMenuSubmenu::Recent => self.view_file_menu_recent_submenu(primary_card),
+            FileMenuSubmenu::Import => self.view_file_menu_import_submenu(primary_card),
             FileMenuSubmenu::Export => self.view_file_menu_export_submenu(primary_card),
         };
 
@@ -747,37 +749,39 @@ impl FolioApp {
         .into()
     }
 
-    fn view_file_menu_export_submenu<'a>(
+    fn file_menu_format_row<'a>(
+        &'a self,
+        label: &'static str,
+        ext: &'static str,
+        msg: Message,
+    ) -> Element<'a, Message> {
+        let p = self.settings.theme.palette();
+        button(
+            row![
+                icons::icon_svg(icons::FILE_TEXT_SVG, 13.5, kit::rgba(p.muted_ink)),
+                text(label).size(12.0).color(kit::rgba(p.ink)),
+                space::horizontal(),
+                text(ext).size(10.5).color(kit::rgba(p.muted_ink)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .padding([6, 10])
+        .style(move |_, status| kit::menu_row_style(status, p))
+        .on_press(msg)
+        .into()
+    }
+
+    fn view_file_menu_import_submenu<'a>(
         &'a self,
         primary_card: Element<'a, Message>,
     ) -> Element<'a, Message> {
         let p = self.settings.theme.palette();
-        let export_row = |label: &'static str, ext: &'static str, msg: Message| {
-            button(
-                row![
-                    icons::icon_svg(icons::FILE_TEXT_SVG, 13.5, kit::rgba(p.muted_ink)),
-                    text(label).size(12.0).color(kit::rgba(p.ink)),
-                    space::horizontal(),
-                    text(ext).size(10.5).color(kit::rgba(p.muted_ink)),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-            )
-            .width(Length::Fill)
-            .padding([6, 10])
-            .style(move |_, status| kit::menu_row_style(status, p))
-            .on_press(msg)
-        };
         let sub_col = column![
-            export_row("Markdown", ".md", Message::ExportMarkdown),
-            export_row("BibTeX", ".bib", Message::ExportBibtex),
-            export_row("CSL-JSON", ".json", Message::ExportCslJson),
-            export_row("Hayagriva YAML", ".yaml", Message::ExportHayagrivaYaml),
-            export_row("HTML Essay", ".html", Message::ExportHtml),
-            kit::hairline_h(p.border),
-            export_row("Fountain", ".fountain", Message::ExportFountain),
-            export_row("Final Draft", ".fdx", Message::ExportFdx),
-            export_row("Screenplay PDF", ".pdf", Message::ExportScreenplayPdf),
+            self.file_menu_format_row("Fountain", ".fountain", Message::ImportFountain),
+            self.file_menu_format_row("Fade In", ".fadein", Message::ImportFadeIn),
+            self.file_menu_format_row("Final Draft", ".fdx", Message::ImportFdx),
         ]
         .spacing(2);
         let sub_card = opaque(
@@ -790,6 +794,43 @@ impl FolioApp {
             primary_card,
             container(sub_card).padding(Padding {
                 top: 158.0,
+                right: 0.0,
+                bottom: 0.0,
+                left: 0.0,
+            }),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Start)
+        .into()
+    }
+
+    fn view_file_menu_export_submenu<'a>(
+        &'a self,
+        primary_card: Element<'a, Message>,
+    ) -> Element<'a, Message> {
+        let p = self.settings.theme.palette();
+        let sub_col = column![
+            self.file_menu_format_row("Markdown", ".md", Message::ExportMarkdown),
+            self.file_menu_format_row("BibTeX", ".bib", Message::ExportBibtex),
+            self.file_menu_format_row("CSL-JSON", ".json", Message::ExportCslJson),
+            self.file_menu_format_row("Hayagriva YAML", ".yaml", Message::ExportHayagrivaYaml),
+            self.file_menu_format_row("HTML Essay", ".html", Message::ExportHtml),
+            kit::hairline_h(p.border),
+            self.file_menu_format_row("Fountain", ".fountain", Message::ExportFountain),
+            self.file_menu_format_row("Final Draft", ".fdx", Message::ExportFdx),
+            self.file_menu_format_row("Screenplay PDF", ".pdf", Message::ExportScreenplayPdf),
+        ]
+        .spacing(2);
+        let sub_card = opaque(
+            container(sub_col)
+                .width(Length::Fixed(214.0))
+                .padding(6)
+                .style(move |_| kit::elevated_popover_surface(p)),
+        );
+        row![
+            primary_card,
+            container(sub_card).padding(Padding {
+                top: 188.0,
                 right: 0.0,
                 bottom: 0.0,
                 left: 0.0,

@@ -947,6 +947,7 @@ fn arb_chrome_action() -> impl Strategy<Value = UiAction> {
         2 => prop_oneof![
             Just(FileMenuSubmenu::None),
             Just(FileMenuSubmenu::Recent),
+            Just(FileMenuSubmenu::Import),
             Just(FileMenuSubmenu::Export),
         ]
         .prop_map(UiAction::SetFileSubmenu),
