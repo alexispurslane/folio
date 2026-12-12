@@ -438,6 +438,9 @@ fn apply_settings_or_view_to_model(
         PaletteCommandId::ToggleTypewriterScroll => {
             model.settings.typewriter_scroll = !model.settings.typewriter_scroll;
         }
+        PaletteCommandId::TogglePageBreaks => {
+            model.toggle_page_breaks();
+        }
         PaletteCommandId::ToggleStatusBar => {
             model.set_show_status_bar(!model.settings.show_status_bar);
         }

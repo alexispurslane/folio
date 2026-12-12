@@ -12,7 +12,8 @@ use folio_cite::{
     normalize_domain,
 };
 use folio_core::{
-    BlockAnnotations, BlockFlags, BlockType, DocPos, DocumentMetadata, KeymapMode,
+    BlockAnnotations, BlockComment, BlockFlags, BlockText, BlockType, DocPos, DocumentMetadata,
+    KeymapMode, TitlePageMeta,
 };
 use folio_spell::normalize_word_entry;
 use folio_ui::app::{LeftDrawer, RightDrawer, SearchPanelMode};
@@ -24,13 +25,20 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
 
-pub type DiskFileMap = BTreeMap<PathBuf, Vec<ModelBlock>>;
+#[derive(Debug, Clone)]
+pub struct DiskFileContent {
+    pub blocks: Vec<ModelBlock>,
+    pub title_page: Option<TitlePageMeta>,
+}
+
+pub type DiskFileMap = BTreeMap<PathBuf, DiskFileContent>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelBlock {
     pub uid: u64,
     pub kind: BlockType,
     pub text: String,
+    pub dual: bool,
     pub annotations: BlockAnnotations,
     pub metadata: Option<DocumentMetadata>,
 }
@@ -41,6 +49,7 @@ impl ModelBlock {
             uid,
             kind,
             text: text.into(),
+            dual: false,
             annotations: BlockAnnotations::default(),
             metadata: (kind == BlockType::DocumentMetadata).then(DocumentMetadata::default),
         }
@@ -51,14 +60,35 @@ impl ModelBlock {
             uid,
             kind: BlockType::DocumentMetadata,
             text: String::new(),
+            dual: false,
             annotations: BlockAnnotations::default(),
             metadata: Some(meta),
         }
     }
 
+    pub fn with_dual(mut self, dual: bool) -> Self {
+        self.dual = dual && self.kind == BlockType::Character;
+        self
+    }
+
     pub fn with_annotations(mut self, annotations: BlockAnnotations) -> Self {
         self.annotations = annotations;
         self
+    }
+
+    pub fn is_script_block(&self) -> bool {
+        self.kind.script_kind().is_some()
+    }
+
+    pub fn is_text_bearing(&self) -> bool {
+        !matches!(
+            self.kind,
+            BlockType::Divider
+                | BlockType::DocumentMetadata
+                | BlockType::Table
+                | BlockType::Image
+                | BlockType::Video
+        )
     }
 
     pub fn from_pairs(pairs: &[(BlockType, &str)]) -> Vec<Self> {
@@ -95,6 +125,13 @@ impl ModelBlock {
                 | BlockType::CalloutWarning
                 | BlockType::CalloutCaution
                 | BlockType::BibliographyEntry
+                | BlockType::SceneHeading
+                | BlockType::Action
+                | BlockType::Character
+                | BlockType::Parenthetical
+                | BlockType::Dialogue
+                | BlockType::Transition
+                | BlockType::Shot
         )
     }
 
@@ -159,6 +196,7 @@ pub struct ModelDoc {
     pub path: Option<PathBuf>,
     pub dirty: bool,
     pub blocks: Vec<ModelBlock>,
+    pub title_page: Option<TitlePageMeta>,
     pub next_uid: u64,
     pub undo_log: Vec<ModelUndoEntry>,
     pub undo_cursor: Option<usize>,
@@ -180,6 +218,7 @@ impl ModelDoc {
         let mut uid = 1u64;
         for b in &mut blocks {
             b.uid = uid;
+            b.dual = b.dual && b.kind == BlockType::Character;
             uid += 1;
         }
         Self {
@@ -187,6 +226,7 @@ impl ModelDoc {
             path,
             dirty: false,
             blocks,
+            title_page: None,
             next_uid: uid,
             undo_log: Vec::new(),
             undo_cursor: None,
@@ -196,6 +236,31 @@ impl ModelDoc {
             placement: cite_cfg.placement,
             has_custom_citations,
         }
+    }
+
+    pub fn with_title_page(mut self, title_page: Option<TitlePageMeta>) -> Self {
+        self.title_page = title_page.filter(|m| !m.is_empty());
+        self
+    }
+
+    pub fn has_script_blocks(&self) -> bool {
+        self.blocks.iter().any(ModelBlock::is_script_block)
+    }
+
+    pub fn script_block_count(&self) -> usize {
+        self.blocks.iter().filter(|b| b.is_script_block()).count()
+    }
+
+    pub fn scene_heading_count(&self) -> usize {
+        self.blocks
+            .iter()
+            .filter(|b| b.kind == BlockType::SceneHeading)
+            .count()
+    }
+
+    pub fn set_title_page(&mut self, meta: Option<TitlePageMeta>) {
+        self.title_page = meta.filter(|m| !m.is_empty());
+        self.dirty = true;
     }
 
     pub fn alloc_uid(&mut self) -> u64 {
@@ -280,12 +345,22 @@ impl ModelDoc {
             return false;
         }
         let before = self.blocks.clone();
-        if self.blocks[block_idx]
+        let Some(removed) = self.blocks[block_idx]
             .annotations
             .remove_comment(comment_idx)
-            .is_none()
-        {
+        else {
             return false;
+        };
+        if removed.flags.contains(BlockFlags::ALT)
+            && !self.blocks[block_idx]
+                .annotations
+                .comments()
+                .iter()
+                .any(|c| c.flags.contains(BlockFlags::ALT))
+        {
+            self.blocks[block_idx]
+                .annotations
+                .clear_flag(BlockFlags::ALT);
         }
         self.record_mutation(before);
         true
@@ -308,8 +383,6 @@ impl ModelDoc {
         self.undo_cursor = None;
         self.redo_indices.clear();
         self.undo_log.push(ModelUndoEntry { before });
-        let live: HashSet<u64> = self.blocks.iter().map(|b| b.uid).collect();
-        self.collapsed_headings.retain(|uid| live.contains(uid));
         self.dirty = true;
     }
 
@@ -365,6 +438,9 @@ impl ModelDoc {
             self.blocks[block_idx].text.insert(off, '\n');
             self.record_mutation(before);
             return DocPos::new(block_idx, off + 1);
+        }
+        if cur.is_script_block() {
+            return self.press_enter_script(block_idx, cur, off, before);
         }
         if let Some(pos) = self.try_enter_markdown_trigger(block_idx, &cur, before.clone()) {
             return pos;
@@ -424,6 +500,88 @@ impl ModelDoc {
             block_idx..=block_idx,
             [
                 ModelBlock::with_uid(cur.uid, cur.kind, left).with_annotations(cur.annotations),
+                ModelBlock::with_uid(u2, next_kind, right),
+            ],
+        );
+        self.record_mutation(before);
+        DocPos::new(block_idx + 1, 0)
+    }
+
+    fn press_enter_script(
+        &mut self,
+        block_idx: usize,
+        cur: ModelBlock,
+        off: usize,
+        before: Vec<ModelBlock>,
+    ) -> DocPos {
+        match cur.kind {
+            BlockType::SceneHeading | BlockType::Shot => {
+                self.split_script_block((block_idx, off), cur, BlockType::Action, before)
+            }
+            BlockType::Transition => {
+                self.split_script_block((block_idx, off), cur, BlockType::SceneHeading, before)
+            }
+            BlockType::Action => {
+                if naive_is_uppercase_transition(&cur.text) {
+                    let u2 = self.alloc_uid();
+                    self.blocks.splice(
+                        block_idx..=block_idx,
+                        [
+                            ModelBlock::with_uid(cur.uid, BlockType::Transition, cur.text)
+                                .with_annotations(cur.annotations),
+                            ModelBlock::with_uid(u2, BlockType::SceneHeading, ""),
+                        ],
+                    );
+                    self.record_mutation(before);
+                    return DocPos::new(block_idx + 1, 0);
+                }
+                self.split_script_block((block_idx, off), cur, BlockType::Action, before)
+            }
+            BlockType::Character => {
+                if cur.text.trim().is_empty() {
+                    self.blocks[block_idx] = ModelBlock::with_uid(cur.uid, BlockType::Action, "")
+                        .with_annotations(cur.annotations);
+                    self.record_mutation(before);
+                    return DocPos::new(block_idx, 0);
+                }
+                self.split_script_block((block_idx, off), cur, BlockType::Dialogue, before)
+            }
+            BlockType::Dialogue => {
+                if cur.text.is_empty() || off >= cur.text.len() {
+                    let u2 = self.alloc_uid();
+                    self.blocks
+                        .insert(block_idx + 1, ModelBlock::with_uid(u2, BlockType::Action, ""));
+                    self.record_mutation(before);
+                    return DocPos::new(block_idx + 1, 0);
+                }
+                self.split_script_block((block_idx, off), cur, BlockType::Dialogue, before)
+            }
+            BlockType::Parenthetical => {
+                let u2 = self.alloc_uid();
+                self.blocks
+                    .insert(block_idx + 1, ModelBlock::with_uid(u2, BlockType::Dialogue, ""));
+                self.record_mutation(before);
+                DocPos::new(block_idx + 1, 0)
+            }
+            _ => DocPos::new(block_idx, off),
+        }
+    }
+
+    fn split_script_block(
+        &mut self,
+        (block_idx, off): (usize, usize),
+        cur: ModelBlock,
+        next_kind: BlockType,
+        before: Vec<ModelBlock>,
+    ) -> DocPos {
+        let (left, right) = cur.text.split_at(off);
+        let u2 = self.alloc_uid();
+        self.blocks.splice(
+            block_idx..=block_idx,
+            [
+                ModelBlock::with_uid(cur.uid, cur.kind, left)
+                    .with_dual(cur.dual)
+                    .with_annotations(cur.annotations),
                 ModelBlock::with_uid(u2, next_kind, right),
             ],
         );
@@ -491,6 +649,20 @@ impl ModelDoc {
     }
 
     fn press_backspace_at_start(&mut self, block_idx: usize, cur: ModelBlock) -> Option<DocPos> {
+        if cur.is_script_block() && cur.text.is_empty() {
+            let downgraded = match cur.kind {
+                BlockType::Parenthetical => BlockType::Dialogue,
+                BlockType::Dialogue => BlockType::Character,
+                BlockType::Character | BlockType::Transition | BlockType::Shot => BlockType::Action,
+                BlockType::Action | BlockType::SceneHeading => BlockType::Text,
+                _ => BlockType::Text,
+            };
+            let before = self.blocks.clone();
+            self.blocks[block_idx] =
+                ModelBlock::with_uid(cur.uid, downgraded, "").with_annotations(cur.annotations);
+            self.record_mutation(before);
+            return Some(DocPos::new(block_idx, 0));
+        }
         if matches!(
             cur.kind,
             BlockType::Heading1
@@ -600,7 +772,9 @@ impl ModelDoc {
         merged_ann.merge_from(&cur.annotations);
         self.blocks.splice(
             (block_idx - 1)..=block_idx,
-            [ModelBlock::with_uid(prev.uid, prev.kind, merged).with_annotations(merged_ann)],
+            [ModelBlock::with_uid(prev.uid, prev.kind, merged)
+                .with_dual(prev.dual)
+                .with_annotations(merged_ann)],
         );
         self.record_mutation(before);
         Some(DocPos::new(block_idx - 1, join_off))
@@ -718,6 +892,12 @@ impl ModelDoc {
         {
             return;
         }
+        if target.script_kind().is_some()
+            && self.blocks[block_idx].kind == target
+            && (target == BlockType::Character || !self.blocks[block_idx].dual)
+        {
+            return;
+        }
         let before = self.blocks.clone();
         let uid = self.blocks[block_idx].uid;
         let next_text = if target == BlockType::Divider {
@@ -726,7 +906,8 @@ impl ModelDoc {
             self.blocks[block_idx].text.clone()
         };
         let ann = self.blocks[block_idx].annotations.clone();
-        self.blocks[block_idx] = ModelBlock::with_uid(uid, target, next_text).with_annotations(ann);
+        self.blocks[block_idx] =
+            ModelBlock::with_uid(uid, target, next_text).with_annotations(ann);
         self.record_mutation(before);
     }
 
@@ -752,7 +933,11 @@ impl ModelDoc {
             if selected.contains(&i) && self.blocks[i].kind != BlockType::DocumentMetadata {
                 let b = &mut self.blocks[i];
                 touched_uids.push(b.uid);
+                let keep_dual = b.dual
+                    && b.kind == BlockType::Character
+                    && target == BlockType::Character;
                 b.kind = target;
+                b.dual = keep_dual;
                 if target == BlockType::Divider {
                     b.text.clear();
                 }
@@ -774,9 +959,180 @@ impl ModelDoc {
             uid,
             self.blocks[block_idx].kind,
             self.blocks[block_idx].text.clone(),
-        );
+        )
+        .with_dual(self.blocks[block_idx].dual);
         self.blocks.insert(block_idx + 1, copy);
         self.record_mutation(before);
+    }
+
+    /// Mirrors `DocumentBuffer::smart_tab` on screenplay blocks, preserving `uid` and `annotations`.
+    pub fn smart_tab(&mut self, block_idx: usize) -> Option<u64> {
+        let cur = self.blocks.get(block_idx)?;
+        let (next_kind, next_text) = match cur.kind {
+            BlockType::Action if cur.text.is_empty() => (BlockType::Character, ""),
+            BlockType::Character if cur.text.is_empty() => (BlockType::Action, ""),
+            BlockType::Dialogue if cur.text.is_empty() => (BlockType::Parenthetical, "()"),
+            BlockType::Parenthetical if cur.text.is_empty() || cur.text == "()" => {
+                (BlockType::Dialogue, "")
+            }
+            _ => return None,
+        };
+        let before = self.blocks.clone();
+        let uid = cur.uid;
+        let ann = cur.annotations.clone();
+        self.blocks[block_idx] =
+            ModelBlock::with_uid(uid, next_kind, next_text).with_annotations(ann);
+        self.record_mutation(before);
+        Some(uid)
+    }
+
+    /// Mirrors `DocumentBuffer::toggle_dual_dialogue`, flipping `dual` on the owning `Character`
+    /// block while preserving `uid` and `annotations`.
+    pub fn toggle_dual_dialogue(&mut self, block_idx: usize) -> Option<usize> {
+        let char_idx = self.find_owning_character_block(block_idx)?;
+        let before = self.blocks.clone();
+        self.blocks[char_idx].dual = !self.blocks[char_idx].dual;
+        self.record_mutation(before);
+        Some(char_idx)
+    }
+
+    fn find_owning_character_block(&self, block_idx: usize) -> Option<usize> {
+        match self.blocks.get(block_idx)?.kind {
+            BlockType::Character => Some(block_idx),
+            BlockType::Parenthetical | BlockType::Dialogue => {
+                let mut i = block_idx;
+                while i > 0 {
+                    i -= 1;
+                    match self.blocks[i].kind {
+                        BlockType::Character => return Some(i),
+                        BlockType::Parenthetical | BlockType::Dialogue => {}
+                        _ => return None,
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Mirrors `DocumentBuffer::add_alt`, preserving `uid` and recording one undo entry.
+    pub fn add_alt(&mut self, block_idx: usize) -> bool {
+        let Some(blk) = self.blocks.get(block_idx) else {
+            return false;
+        };
+        if !blk.is_text_bearing() {
+            return false;
+        }
+        let before = self.blocks.clone();
+        let current = self.blocks[block_idx].text.clone();
+        self.blocks[block_idx]
+            .annotations
+            .push_comment(BlockComment::new(BlockFlags::ALT, current));
+        if self.blocks[block_idx].annotations == before[block_idx].annotations {
+            return false;
+        }
+        self.record_mutation(before);
+        true
+    }
+
+    /// Mirrors `DocumentBuffer::cycle_alt`, rotating active text and `ALT` comments in one undo
+    /// entry while conserving the multiset of text variants and preserving `uid`.
+    pub fn cycle_alt(&mut self, block_idx: usize, forward: bool) -> bool {
+        let Some(blk) = self.blocks.get(block_idx) else {
+            return false;
+        };
+        if !blk.is_text_bearing() {
+            return false;
+        }
+        let alt_indices: Vec<usize> = blk
+            .annotations
+            .comments()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| c.flags.contains(BlockFlags::ALT).then_some(i))
+            .collect();
+        if alt_indices.is_empty() {
+            return false;
+        }
+        let before = self.blocks.clone();
+        let mut active = BlockText::from(self.blocks[block_idx].text.as_str());
+        let mut comments: Vec<BlockComment> = self.blocks[block_idx].annotations.comments().to_vec();
+        if forward {
+            std::mem::swap(&mut active, &mut comments[alt_indices[0]].text);
+            for pair in alt_indices.windows(2) {
+                let (a, b) = (pair[0], pair[1]);
+                let (left, right) = comments.split_at_mut(b);
+                std::mem::swap(&mut left[a].text, &mut right[0].text);
+            }
+        } else {
+            let last = alt_indices.len() - 1;
+            std::mem::swap(&mut active, &mut comments[alt_indices[last]].text);
+            for pair in alt_indices.windows(2).rev() {
+                let (a, b) = (pair[0], pair[1]);
+                let (left, right) = comments.split_at_mut(b);
+                std::mem::swap(&mut left[a].text, &mut right[0].text);
+            }
+        }
+        let flags = self.blocks[block_idx].annotations.flags();
+        self.blocks[block_idx].text = active.to_string();
+        self.blocks[block_idx].annotations = BlockAnnotations::from_parts(flags, comments);
+        self.record_mutation(before);
+        true
+    }
+
+    /// Mirrors `DocumentBuffer::apply_text_replacements` in ONE atomic undoable step.
+    pub fn apply_text_replacements(
+        &mut self,
+        replacements: &[(usize, Range<usize>, String)],
+    ) -> Vec<(u64, Range<usize>, usize)> {
+        if replacements.is_empty() {
+            return Vec::new();
+        }
+        let before = self.blocks.clone();
+        let mut applied = Vec::new();
+        for (block_idx, range, replacement) in replacements {
+            let b = *block_idx;
+            if b >= self.blocks.len()
+                || range.start > range.end
+                || range.end > self.blocks[b].text.len()
+            {
+                continue;
+            }
+            let uid = self.blocks[b].uid;
+            self.blocks[b].text.replace_range(range.clone(), replacement);
+            applied.push((uid, range.clone(), replacement.len()));
+        }
+        if !applied.is_empty() {
+            self.record_mutation(before);
+        }
+        applied
+    }
+
+    /// Computes the contiguous Outline section range for a Markdown heading (`1..=6`) or
+    /// screenplay `SceneHeading` (`rank 7`) landmark.
+    pub fn outline_section_range(&self, landmark_idx: usize) -> Option<Range<usize>> {
+        let blk = self.blocks.get(landmark_idx)?;
+        let rank = if let Some(lvl) = blk.heading_level() {
+            lvl
+        } else if blk.kind == BlockType::SceneHeading {
+            7
+        } else {
+            return None;
+        };
+        let mut end = landmark_idx + 1;
+        while end < self.blocks.len() {
+            let next = &self.blocks[end];
+            if let Some(nl) = next.heading_level()
+                && nl <= rank
+            {
+                break;
+            }
+            if rank >= 7 && next.kind == BlockType::SceneHeading {
+                break;
+            }
+            end += 1;
+        }
+        Some(landmark_idx..end)
     }
 
     pub fn delete_blocks(&mut self, indices: &[usize]) -> DocPos {
@@ -1185,22 +1541,23 @@ impl ReferenceUiModel {
     ) -> Self {
         let mut settings = initial_settings.sanitized();
         let mut docs = BTreeMap::new();
-        let (title, path, blocks) = if let Some(p) = cli_path.clone() {
+        let (title, path, blocks, title_page) = if let Some(p) = cli_path.clone() {
             let name = p
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("Untitled.folio")
                 .to_owned();
-            let blocks = disk_files
-                .get(&p)
-                .cloned()
-                .unwrap_or_else(|| vec![ModelBlock::with_uid(1, BlockType::Text, "")]);
-            (name, Some(p), blocks)
+            let (blocks, tp) = disk_files.get(&p).cloned().map_or_else(
+                || (vec![ModelBlock::with_uid(1, BlockType::Text, "")], None),
+                |c| (c.blocks, c.title_page),
+            );
+            (name, Some(p), blocks, tp)
         } else {
             (
                 "Welcome.folio".to_owned(),
                 None,
                 ModelBlock::from_pairs(WELCOME_BLOCKS),
+                None,
             )
         };
 
@@ -1212,7 +1569,10 @@ impl ReferenceUiModel {
             settings.record_recent_file(p);
         }
 
-        docs.insert(1, ModelDoc::new(title, path, blocks, cite_cfg, has_custom));
+        docs.insert(
+            1,
+            ModelDoc::new(title, path, blocks, cite_cfg, has_custom).with_title_page(title_page),
+        );
         let mut tab_docs = BTreeMap::new();
         tab_docs.insert(1, 1);
 
@@ -1303,6 +1663,9 @@ impl ReferenceUiModel {
 
     pub fn sync_search_after_context_change(&mut self, keep_index: Option<usize>) {
         let doc_id = self.active_doc_id();
+        let has_script = self.active_doc().has_script_blocks();
+        let scope_reset = self.search.reset_script_only_scope_if_prose(has_script);
+        let eff_keep = if scope_reset { Some(0) } else { keep_index };
         let live_uids: HashSet<u64> = self.active_doc().blocks.iter().map(|b| b.uid).collect();
         self.search.retain_live_uids(doc_id, &live_uids);
         if (self.settings.panels.outline_open
@@ -1311,7 +1674,7 @@ impl ReferenceUiModel {
         {
             let (blocks, _) = crate::oracles::expected_reconciled_blocks_and_authors(self);
             self.search
-                .sync_focus_on_blocks(doc_id, &blocks, keep_index);
+                .sync_focus_on_blocks(doc_id, &blocks, eff_keep);
         }
     }
 
@@ -1348,16 +1711,16 @@ impl ReferenceUiModel {
             .and_then(|n| n.to_str())
             .unwrap_or("Document.folio")
             .to_owned();
-        let blocks = self
-            .disk_files
-            .get(&path)
-            .cloned()
-            .unwrap_or_else(|| vec![ModelBlock::with_uid(1, BlockType::Text, "")]);
+        let (blocks, title_page) = self.disk_files.get(&path).cloned().map_or_else(
+            || (vec![ModelBlock::with_uid(1, BlockType::Text, "")], None),
+            |c| (c.blocks, c.title_page),
+        );
         let has_custom = self.settings.document_citations.contains_key(&path);
         let cite_cfg = self.settings.citation_settings_for_path(Some(&path));
         self.docs.insert(
             id,
-            ModelDoc::new(title, Some(path.clone()), blocks, cite_cfg, has_custom),
+            ModelDoc::new(title, Some(path.clone()), blocks, cite_cfg, has_custom)
+                .with_title_page(title_page),
         );
         let tid = self.alloc_tab_id(id);
         if let Some((tabs, active)) = self.layout.find_leaf_mut(self.focused_pane_id) {
@@ -1656,7 +2019,7 @@ impl ReferenceUiModel {
             .and_then(|n| n.to_str())
             .unwrap_or("Document.folio")
             .to_owned();
-        let (blocks, custom_cfg) = {
+        let (blocks, title_page, custom_cfg) = {
             let doc = self.active_doc_mut();
             doc.path = Some(path.clone());
             doc.title = new_title;
@@ -1667,9 +2030,10 @@ impl ReferenceUiModel {
                     citation_style: doc.citation_style,
                     placement: doc.placement,
                 });
-            (doc.blocks.clone(), cfg)
+            (doc.blocks.clone(), doc.title_page.clone(), cfg)
         };
-        self.disk_files.insert(path.clone(), blocks);
+        self.disk_files
+            .insert(path.clone(), DiskFileContent { blocks, title_page });
         if let Some(cfg) = custom_cfg {
             self.settings
                 .set_document_citation_settings(path.clone(), cfg);
@@ -1771,8 +2135,20 @@ impl ReferenceUiModel {
     }
 
     pub fn set_right_drawer(&mut self, drawer: RightDrawer) {
+        if drawer == RightDrawer::Script && !self.active_doc().has_script_blocks() {
+            return;
+        }
         self.settings.panels.right_panel_open = true;
         self.settings.right_drawer_tab = drawer;
+    }
+
+    pub fn set_show_page_breaks(&mut self, enabled: bool) {
+        self.settings.canvas_guides.show_page_breaks = enabled;
+    }
+
+    pub fn toggle_page_breaks(&mut self) {
+        self.settings.canvas_guides.show_page_breaks =
+            !self.settings.canvas_guides.show_page_breaks;
     }
 
     pub fn focused_pane_tab_count(&self) -> usize {
@@ -1842,12 +2218,7 @@ impl ReferenceUiModel {
             PanelTarget::Bookmarks => self.toggle_library_filter_target(LibraryFilter::Bookmarks),
             PanelTarget::History => self.toggle_library_filter_target(LibraryFilter::History),
             PanelTarget::Script => {
-                if self
-                    .active_doc()
-                    .blocks
-                    .iter()
-                    .any(|b| b.kind.script_kind().is_some())
-                {
+                if self.active_doc().has_script_blocks() {
                     self.toggle_right_drawer_target(RightDrawer::Script);
                 }
             }
@@ -1892,4 +2263,12 @@ impl ReferenceUiModel {
             self.library_filter = filter;
         }
     }
+}
+
+fn naive_is_uppercase_transition(line: &str) -> bool {
+    let trimmed = line.trim();
+    !trimmed.is_empty()
+        && trimmed.ends_with("TO:")
+        && trimmed.chars().any(char::is_alphabetic)
+        && !trimmed.chars().any(char::is_lowercase)
 }

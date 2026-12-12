@@ -7,7 +7,7 @@ use crate::fixtures::{
 };
 use crate::search_model::{PREVIEW_OVERRIDES, SEARCH_PRESETS};
 use folio_cite::{BibliographyPlacement, CitationStyle, LibraryFilter};
-use folio_core::{BlockType, KeymapMode};
+use folio_core::{BlockType, KeymapMode, ScriptElementKind};
 use folio_typo::{AlignmentMode, ArticleFont, HeadingAlignment, RasterMode};
 use folio_ui::app::{FileMenuSubmenu, LeftDrawer, RightDrawer, SearchPanelMode, SettingsTab};
 use folio_ui::{DropZone, FocusDimmingMode, PaletteCommandId, PaletteHotkey, PaperTheme};
@@ -75,6 +75,7 @@ pub enum TypoMutation {
     FocusDimming(FocusDimmingMode),
     Typewriter(bool),
     ShowStatusBar(bool),
+    ShowPageBreaks(bool),
     Keymap(KeymapMode),
     Spellcheck(bool),
     AuthorProfileSlot(u8),
@@ -134,6 +135,7 @@ pub const PALETTE_GENERAL_COMMANDS: &[PaletteCommandId] = &[
     PaletteCommandId::ThemeDarkInk,
     PaletteCommandId::CycleFocusDimming,
     PaletteCommandId::ToggleTypewriterScroll,
+    PaletteCommandId::TogglePageBreaks,
     PaletteCommandId::ToggleStatusBar,
     PaletteCommandId::ToggleSpellcheck,
     PaletteCommandId::IncreaseFontSize,
@@ -421,6 +423,40 @@ pub enum UiAction {
     // --- Action Group 7: Explicit Async `WorkerEvent` Drain Interleaving ---
     DrainWorkerEvents,
 
+    // --- Action Group 8: Composable Screenwriting ---
+    InsertScriptBlock {
+        kind: ScriptElementKind,
+        text_seed: usize,
+    },
+    SmartTab,
+    ToggleDualDialogue {
+        block_seed: usize,
+    },
+    AltLineCycle {
+        block_seed: usize,
+        text_seed: usize,
+        forward: bool,
+    },
+    RenameCharacter {
+        old_seed: usize,
+        new_seed: usize,
+        include_actions: bool,
+    },
+    DragOutlineSection {
+        section_seed: usize,
+        target_seed: usize,
+    },
+    SetSearchBlockScope {
+        scope_seed: usize,
+    },
+    TogglePageBreaks,
+    ToggleSpeakerFocus {
+        block_seed: usize,
+    },
+    EditTitlePage {
+        title_seed: usize,
+    },
+
     // --- Sidebars, citation settings, chrome overlays & cold relaunch ---
     ToggleOutline,
     SelectLeftDrawer(LeftDrawer),
@@ -465,6 +501,7 @@ pub enum SwarmProfile {
     DocMapAndConcurrencyHeavy,
     TilingHeavy,
     ChromeAndRelaunch,
+    ScreenplayHeavy,
 }
 
 impl SwarmProfile {
@@ -477,6 +514,7 @@ impl SwarmProfile {
             Self::DocMapAndConcurrencyHeavy => "DocMapAndConcurrencyHeavy",
             Self::TilingHeavy => "TilingHeavy",
             Self::ChromeAndRelaunch => "ChromeAndRelaunch",
+            Self::ScreenplayHeavy => "ScreenplayHeavy",
         }
     }
 
@@ -485,7 +523,10 @@ impl SwarmProfile {
     }
 
     pub fn async_interleave_mode(self) -> bool {
-        matches!(self, Self::DocMapAndConcurrencyHeavy | Self::Balanced)
+        matches!(
+            self,
+            Self::DocMapAndConcurrencyHeavy | Self::Balanced | Self::ScreenplayHeavy
+        )
     }
 }
 
@@ -568,6 +609,7 @@ fn arb_typo_mutation() -> impl Strategy<Value = TypoMutation> {
         .prop_map(TypoMutation::FocusDimming),
         any::<bool>().prop_map(TypoMutation::Typewriter),
         any::<bool>().prop_map(TypoMutation::ShowStatusBar),
+        any::<bool>().prop_map(TypoMutation::ShowPageBreaks),
         prop_oneof![Just(KeymapMode::Cua), Just(KeymapMode::Emacs)].prop_map(TypoMutation::Keymap),
         any::<bool>().prop_map(TypoMutation::Spellcheck),
         (0u8..3).prop_map(TypoMutation::AuthorProfileSlot),
@@ -805,11 +847,11 @@ fn arb_core_edit_action() -> impl Strategy<Value = UiAction> {
                 target,
             }
         }),
-        3 => (0usize..8, 0usize..3).prop_map(|(block_slot, flag_idx)| UiAction::ToggleBlockFlag {
+        3 => (0usize..8, 0usize..6).prop_map(|(block_slot, flag_idx)| UiAction::ToggleBlockFlag {
             block_slot,
             flag_idx,
         }),
-        3 => (0usize..8, 0usize..3, 0usize..3, 0usize..4).prop_map(
+        3 => (0usize..8, 0usize..5, 0usize..4, 0usize..4).prop_map(
             |(block_slot, flag_idx, author_idx, text_idx)| UiAction::AppendBlockComment {
                 block_slot,
                 flag_idx,
@@ -892,6 +934,7 @@ fn arb_chrome_action() -> impl Strategy<Value = UiAction> {
         2 => prop_oneof![
             Just(RightDrawer::DocumentCitations),
             Just(RightDrawer::AllBookmarks),
+            Just(RightDrawer::Script),
         ]
         .prop_map(UiAction::SelectRightDrawer),
         2 => prop_oneof![
@@ -958,6 +1001,44 @@ fn arb_palette_action() -> impl Strategy<Value = UiAction> {
     ]
 }
 
+fn arb_script_element_kind() -> impl Strategy<Value = ScriptElementKind> {
+    (0usize..ScriptElementKind::ALL.len()).prop_map(|i| ScriptElementKind::ALL[i])
+}
+
+fn arb_screenwriting_action() -> impl Strategy<Value = UiAction> {
+    prop_oneof![
+        8 => (arb_script_element_kind(), 0usize..12).prop_map(|(kind, text_seed)| {
+            UiAction::InsertScriptBlock { kind, text_seed }
+        }),
+        4 => Just(UiAction::SmartTab),
+        4 => (0usize..8).prop_map(|block_seed| UiAction::ToggleDualDialogue { block_seed }),
+        4 => (0usize..8, 0usize..6, any::<bool>()).prop_map(
+            |(block_seed, text_seed, forward)| UiAction::AltLineCycle {
+                block_seed,
+                text_seed,
+                forward,
+            }
+        ),
+        3 => (0usize..6, 0usize..6, any::<bool>()).prop_map(
+            |(old_seed, new_seed, include_actions)| UiAction::RenameCharacter {
+                old_seed,
+                new_seed,
+                include_actions,
+            }
+        ),
+        4 => (0usize..8, 0usize..16).prop_map(|(section_seed, target_seed)| {
+            UiAction::DragOutlineSection {
+                section_seed,
+                target_seed,
+            }
+        }),
+        4 => (0usize..14).prop_map(|scope_seed| UiAction::SetSearchBlockScope { scope_seed }),
+        2 => Just(UiAction::TogglePageBreaks),
+        3 => (0usize..8).prop_map(|block_seed| UiAction::ToggleSpeakerFocus { block_seed }),
+        3 => (0usize..8).prop_map(|title_seed| UiAction::EditTitlePage { title_seed }),
+    ]
+}
+
 struct ProfileWeights {
     workspace: u32,
     edit: u32,
@@ -971,84 +1052,90 @@ struct ProfileWeights {
     chrome: u32,
     palette: u32,
     relaunch: u32,
+    screenplay: u32,
 }
 
 fn profile_weights(profile: SwarmProfile) -> ProfileWeights {
     match profile {
         SwarmProfile::Balanced => ProfileWeights {
-            workspace: 11,
-            edit: 13,
-            search: 11,
-            keymap_kill: 9,
-            md_raw: 7,
-            spell: 9,
-            cite: 9,
-            doc_map: 7,
+            workspace: 10,
+            edit: 12,
+            search: 10,
+            keymap_kill: 8,
+            md_raw: 6,
+            spell: 8,
+            cite: 8,
+            doc_map: 6,
             tick: 5,
-            chrome: 7,
-            palette: 10,
+            chrome: 6,
+            palette: 9,
             relaunch: 2,
+            screenplay: 12,
         },
         SwarmProfile::SearchHeavy => ProfileWeights {
-            workspace: 9,
-            edit: 15,
-            search: 39,
+            workspace: 8,
+            edit: 13,
+            search: 36,
             keymap_kill: 4,
             md_raw: 4,
             spell: 4,
-            cite: 5,
+            cite: 4,
             doc_map: 5,
             tick: 2,
             chrome: 4,
-            palette: 7,
+            palette: 6,
             relaunch: 2,
+            screenplay: 8,
         },
         SwarmProfile::EditAndKillRingHeavy => ProfileWeights {
-            workspace: 8,
-            edit: 22,
+            workspace: 7,
+            edit: 20,
             search: 4,
-            keymap_kill: 30,
-            md_raw: 18,
+            keymap_kill: 28,
+            md_raw: 16,
             spell: 4,
             cite: 2,
             doc_map: 2,
             tick: 1,
             chrome: 2,
-            palette: 6,
+            palette: 5,
             relaunch: 1,
+            screenplay: 8,
         },
         SwarmProfile::CiteAndSpellHeavy => ProfileWeights {
-            workspace: 8,
-            edit: 10,
-            search: 6,
+            workspace: 7,
+            edit: 9,
+            search: 5,
             keymap_kill: 4,
             md_raw: 4,
-            spell: 26,
-            cite: 26,
+            spell: 24,
+            cite: 24,
             doc_map: 2,
             tick: 4,
             chrome: 3,
             palette: 5,
             relaunch: 2,
+            screenplay: 7,
         },
         SwarmProfile::DocMapAndConcurrencyHeavy => ProfileWeights {
-            workspace: 8,
-            edit: 15,
-            search: 15,
+            workspace: 7,
+            edit: 13,
+            search: 14,
             keymap_kill: 4,
             md_raw: 4,
             spell: 6,
-            cite: 6,
-            doc_map: 23,
-            tick: 11,
+            cite: 5,
+            doc_map: 22,
+            tick: 10,
             chrome: 3,
             palette: 4,
             relaunch: 1,
+            screenplay: 7,
         },
         SwarmProfile::TilingHeavy => ProfileWeights {
-            workspace: 40,
-            edit: 13,
-            search: 9,
+            workspace: 38,
+            edit: 12,
+            search: 8,
             keymap_kill: 7,
             md_raw: 4,
             spell: 4,
@@ -1056,22 +1143,39 @@ fn profile_weights(profile: SwarmProfile) -> ProfileWeights {
             doc_map: 4,
             tick: 2,
             chrome: 4,
-            palette: 7,
+            palette: 6,
             relaunch: 2,
+            screenplay: 5,
         },
         SwarmProfile::ChromeAndRelaunch => ProfileWeights {
-            workspace: 12,
+            workspace: 11,
             edit: 8,
-            search: 8,
-            keymap_kill: 6,
+            search: 7,
+            keymap_kill: 5,
             md_raw: 4,
-            spell: 6,
-            cite: 6,
+            spell: 5,
+            cite: 5,
             doc_map: 4,
             tick: 3,
-            chrome: 15,
-            palette: 19,
+            chrome: 14,
+            palette: 18,
             relaunch: 9,
+            screenplay: 7,
+        },
+        SwarmProfile::ScreenplayHeavy => ProfileWeights {
+            workspace: 8,
+            edit: 12,
+            search: 8,
+            keymap_kill: 4,
+            md_raw: 4,
+            spell: 6,
+            cite: 3,
+            doc_map: 6,
+            tick: 4,
+            chrome: 5,
+            palette: 5,
+            relaunch: 3,
+            screenplay: 36,
         },
     }
 }
@@ -1093,6 +1197,7 @@ pub fn arb_ui_action(profile: SwarmProfile) -> impl Strategy<Value = UiAction> {
         w.palette => arb_palette_action(),
         w.relaunch => prop::option::of(0usize..open_choices)
             .prop_map(|cli_slot| UiAction::Relaunch { cli_slot }),
+        w.screenplay => arb_screenwriting_action(),
     ]
 }
 

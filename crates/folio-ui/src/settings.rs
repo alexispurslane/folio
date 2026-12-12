@@ -507,7 +507,12 @@ fn migrate_legacy_drawer_json(value: &mut serde_json::Value) {
     }
     if obj
         .get("right_drawer_tab")
-        .is_some_and(|v| !matches!(v.as_str(), Some("DocumentCitations" | "AllBookmarks")))
+        .is_some_and(|v| {
+            !matches!(
+                v.as_str(),
+                Some("DocumentCitations" | "AllBookmarks" | "Script")
+            )
+        })
     {
         obj.insert(
             "right_drawer_tab".to_owned(),

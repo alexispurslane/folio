@@ -748,7 +748,15 @@ impl ScriptWorkerLoop {
             && let Some(maybe_delta) = event.snapshot.composed_delta_since(prev.doc_version)
         {
             match maybe_delta {
-                None => return true,
+                None => {
+                    if self.cache.snapshot.load().doc_id != event.doc_id {
+                        let restored =
+                            fold_facts_into_snapshot(event.doc_id, 0, prev.facts.clone());
+                        let rev = self.cache.store_snapshot(restored);
+                        self.notify_published(event.doc_id, rev);
+                    }
+                    return true;
+                }
                 Some(delta) if delta.new_len <= INCREMENTAL_PATCH_MAX_BLOCKS => {
                     let total = event.snapshot.block_count();
                     let dirty_range = delta.start_block..delta.new_end().min(total);
@@ -896,6 +904,9 @@ impl ScriptIndexWorker {
 
 impl DocIndexSubscriber for ScriptIndexWorker {
     fn on_document_event(&self, event: &DocumentEvent) {
+        if !event.is_active {
+            return;
+        }
         // O(1) zero-wakeup fast path for pure prose documents.
         if event.snapshot.script_block_count() == 0 && !self.has_pending_work() {
             let cur = self.cache.snapshot.load();

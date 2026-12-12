@@ -9,15 +9,19 @@ use crate::fixtures::{
     install_opener_recorder, setup_fixtures,
 };
 use folio_cite::{BibliographyPlacement, CitationStyle};
-use folio_core::{DocPos, KeymapMode};
+use folio_core::{BlockType, DocPos, KeyStroke, KeymapMode};
 use folio_typo::AlignmentMode;
 use folio_ui::app::{
-    BLOCK_MENU_EDIT_CRITIQUE_NOTE_ID, BLOCK_MENU_EDIT_TODO_NOTE_ID, BLOCK_MENU_FLAG_CRITIQUE_ID,
-    BLOCK_MENU_FLAG_TODO_ID, BLOCK_MENU_TOGGLE_CRITIQUE_ID, BLOCK_MENU_TOGGLE_TODO_ID,
-    BlockFlagAction, FileMenuSubmenu, FolioApp, LeftDrawer, MARGIN_COMMENT_AUTHOR_ID,
-    MARGIN_COMMENT_EDITOR_ID, MARGIN_COMMENT_INPUT_ID, Message, RightDrawer,
-    SELECTION_LINK_BUTTON_ID, SELECTION_LINK_INPUT_ID, SELECTION_TOOLBAR_ID, SettingsTab,
+    AUTOCOMPLETE_POPUP_ID, BLOCK_MENU_EDIT_CRITIQUE_NOTE_ID, BLOCK_MENU_EDIT_TODO_NOTE_ID,
+    BLOCK_MENU_FLAG_CRITIQUE_ID, BLOCK_MENU_FLAG_TODO_ID, BLOCK_MENU_TOGGLE_CRITIQUE_ID,
+    BLOCK_MENU_TOGGLE_TODO_ID, BlockFlagAction, FOCUS_FILTER_BAR_ID, FOCUS_FILTER_CLEAR_ID,
+    FOCUS_FILTER_NEXT_ID, FileMenuSubmenu, FolioApp, LeftDrawer, MARGIN_COMMENT_AUTHOR_ID,
+    MARGIN_COMMENT_EDITOR_ID, MARGIN_COMMENT_INPUT_ID, Message, RIGHT_TAB_SCRIPT_ID, RightDrawer,
+    SCRIPT_SUBTAB_CAST_ID, SCRIPT_SUBTAB_LOCATIONS_ID, SEARCH_BLOCK_SCOPE_TRIGGER_ID,
+    SELECTION_LINK_BUTTON_ID, SELECTION_LINK_INPUT_ID, SELECTION_TOOLBAR_ID,
+    SESSION_TIMER_POPOVER_ID, STATUS_SESSION_TIMER_TRIGGER_ID, SettingsTab,
 };
+use folio_ui::block_picker::BLOCK_PICKER_GROUP_SCRIPT_ID;
 use folio_ui::{DocumentSignal, PaneId, PaneRect, PaperTheme, VisibleBlockRect, VisibleLinkRect};
 use iced::{Event, Point, Rectangle, Settings as IcedSettings, Size, keyboard, mouse};
 use iced_test::Simulator;
@@ -62,6 +66,17 @@ enum ViewInteraction {
     EditSelectionLinkWithShiftAndColon,
     FlagBlockAndEditMarginComment(usize),
     EditActiveDocAndVerifyView(usize),
+    VerifyScriptInspectorTab,
+    VerifySearchBlockScopeDropdown,
+    DriveSpeakerFocusPass,
+    ToggleSessionTimerPopover,
+    OpenScriptBlockPicker {
+        use_modify_menu: bool,
+        pick_slot: usize,
+    },
+    TriggerScriptAutocomplete {
+        mode_slot: usize,
+    },
     PressEscapeKey,
 }
 
@@ -130,17 +145,28 @@ fn arb_view_interaction() -> impl Strategy<Value = ViewInteraction> {
         2 => (0usize..3).prop_map(ViewInteraction::HoverAndActivateUnfocusedLink),
         2 => Just(ViewInteraction::EditSelectionLinkWithShiftAndColon),
         2 => (0usize..3).prop_map(ViewInteraction::FlagBlockAndEditMarginComment),
+        2 => Just(ViewInteraction::VerifyScriptInspectorTab),
+        2 => Just(ViewInteraction::VerifySearchBlockScopeDropdown),
+        2 => Just(ViewInteraction::DriveSpeakerFocusPass),
+        2 => Just(ViewInteraction::ToggleSessionTimerPopover),
+        2 => (any::<bool>(), 0usize..7).prop_map(|(use_modify_menu, pick_slot)| {
+            ViewInteraction::OpenScriptBlockPicker {
+                use_modify_menu,
+                pick_slot,
+            }
+        }),
+        2 => (0usize..2).prop_map(|mode_slot| ViewInteraction::TriggerScriptAutocomplete {
+            mode_slot,
+        }),
         1 => Just(ViewInteraction::PressEscapeKey),
     ]
 }
 
+const SIM_VIEWPORT: Size = Size::new(1280.0, 800.0);
+
 fn build_sim<'a>(app: &'a FolioApp) -> Simulator<'a, Message> {
     ensure_cpu_simulator_backend();
-    Simulator::with_size(
-        IcedSettings::default(),
-        Size::new(1280.0, 800.0),
-        app.view(),
-    )
+    Simulator::with_size(IcedSettings::default(), SIM_VIEWPORT, app.view())
 }
 
 fn apply_messages(app: &mut FolioApp, msgs: Vec<Message>) -> usize {
@@ -276,6 +302,28 @@ fn click_text_through_view(app: &mut FolioApp, label: &str) -> Result<Rectangle,
 struct DropdownOptionSelector<'a> {
     label: &'a str,
     trigger: Rectangle,
+    min_menu_width: f32,
+    require_outside_trigger_row: bool,
+}
+
+impl<'a> DropdownOptionSelector<'a> {
+    fn control(label: &'a str, trigger: Rectangle) -> Self {
+        Self {
+            label,
+            trigger,
+            min_menu_width: 0.0,
+            require_outside_trigger_row: true,
+        }
+    }
+
+    fn picker_tile(label: &'a str, trigger: Rectangle) -> Self {
+        Self {
+            label,
+            trigger,
+            min_menu_width: 176.0,
+            require_outside_trigger_row: false,
+        }
+    }
 }
 
 impl iced_test::selector::Selector for DropdownOptionSelector<'_> {
@@ -291,10 +339,17 @@ impl iced_test::selector::Selector for DropdownOptionSelector<'_> {
         if content != self.label {
             return None;
         }
-        let aligned_x = bounds.x >= self.trigger.x - 2.0
-            && bounds.x + bounds.width <= self.trigger.x + self.trigger.width + 2.0;
-        let outside_trigger_row = (bounds.center_y() - self.trigger.center_y()).abs() > 4.0;
-        (aligned_x && outside_trigger_row).then_some(bounds)
+        let card_w = self
+            .trigger
+            .width
+            .max(self.min_menu_width)
+            .min(SIM_VIEWPORT.width - 24.0);
+        let max_x = (SIM_VIEWPORT.width - card_w - 12.0).max(12.0);
+        let card_x = self.trigger.x.clamp(12.0, max_x);
+        let aligned_x = bounds.x >= card_x - 2.0 && bounds.x + bounds.width <= card_x + card_w + 2.0;
+        let row_ok = !self.require_outside_trigger_row
+            || (bounds.center_y() - self.trigger.center_y()).abs() > 4.0;
+        (aligned_x && row_ok).then_some(bounds)
     }
 
     fn description(&self) -> String {
@@ -316,10 +371,7 @@ fn select_dropdown_option_through_view(
             .bounds();
         let needle = if already_selected { "✓" } else { option_label };
         let option_bounds = sim
-            .find(DropdownOptionSelector {
-                label: needle,
-                trigger,
-            })
+            .find(DropdownOptionSelector::control(needle, trigger))
             .unwrap_or_else(|e| {
                 panic!("find option {option_label:?} in {dropdown_id:?} failed: {e:?}")
             });
@@ -335,13 +387,11 @@ fn select_dropdown_option_through_view(
 }
 
 fn dismiss_overlays_via_ui(app: &mut FolioApp) {
-    if app.is_command_palette_open() {
-        send_key_through_view(
-            app,
-            key_press_named(keyboard::key::Named::Escape, keyboard::Modifiers::empty()),
-        );
-    }
-    if app.inspect_ui_state().overlays.file_menu_open {
+    if app.is_command_palette_open()
+        || app.inspect_ui_state().overlays.file_menu_open
+        || app.is_session_timer_popover_open()
+        || app.active_autocomplete_snapshot().is_some()
+    {
         send_key_through_view(
             app,
             key_press_named(keyboard::key::Named::Escape, keyboard::Modifiers::empty()),
@@ -580,6 +630,14 @@ fn assert_iced_hud_and_sidebars(
             .is_ok(),
         snap.panels.right_panel_open
     );
+    if snap.panels.right_panel_open {
+        assert_eq!(
+            sim.find(iced_test::selector::id(RIGHT_TAB_SCRIPT_ID))
+                .is_ok(),
+            app.active_doc_script_block_count() > 0,
+            "step {step}: right-tab-script presence must match script_block_count > 0"
+        );
+    }
     assert_eq!(
         sim.find(iced_test::selector::id("inspector-tab-search"))
             .is_ok(),
@@ -1690,6 +1748,14 @@ proptest! {
                 ViewInteraction::FlagBlockAndEditMarginComment(choice) => {
                     run_flag_block_margin_comment_interaction(&mut app, step, *choice);
                 }
+                ViewInteraction::VerifyScriptInspectorTab
+                | ViewInteraction::VerifySearchBlockScopeDropdown
+                | ViewInteraction::DriveSpeakerFocusPass
+                | ViewInteraction::ToggleSessionTimerPopover
+                | ViewInteraction::OpenScriptBlockPicker { .. }
+                | ViewInteraction::TriggerScriptAutocomplete { .. } => {
+                    run_screenwriting_view_interaction(&mut app, step, interaction);
+                }
                 _ => run_sidebar_and_editor_interaction(&mut app, step, interaction),
             }
 
@@ -1708,6 +1774,405 @@ proptest! {
             );
         }
     }
+}
+
+fn run_screenwriting_view_interaction(
+    app: &mut FolioApp,
+    step: usize,
+    interaction: &ViewInteraction,
+) {
+    match interaction {
+        ViewInteraction::VerifyScriptInspectorTab => {
+            run_verify_script_inspector_tab(app, step);
+        }
+        ViewInteraction::VerifySearchBlockScopeDropdown => {
+            run_verify_search_block_scope_dropdown(app, step);
+        }
+        ViewInteraction::DriveSpeakerFocusPass => {
+            run_drive_speaker_focus_pass(app, step);
+        }
+        ViewInteraction::ToggleSessionTimerPopover => {
+            run_toggle_session_timer_popover(app, step);
+        }
+        ViewInteraction::OpenScriptBlockPicker {
+            use_modify_menu,
+            pick_slot,
+        } => {
+            run_script_block_picker_interaction(app, step, *use_modify_menu, *pick_slot);
+        }
+        ViewInteraction::TriggerScriptAutocomplete { mode_slot } => {
+            run_trigger_script_autocomplete(app, step, *mode_slot);
+        }
+        _ => {}
+    }
+}
+
+fn ensure_wide_focused_canvas_for_popup(app: &mut FolioApp) -> (PaneId, Rectangle) {
+    let pid = app.workspace.focused_pane;
+    let canvas_id = format!("workspace-pane-canvas-{}", pid.0);
+    let mut cb = build_sim(app)
+        .find(iced_test::selector::id(canvas_id.clone()))
+        .expect("focused pane canvas bounds")
+        .bounds();
+    if cb.width < 320.0 && app.inspect_ui_state().panels.right_panel_open {
+        click_id_through_view(app, "titlebar-toggle-right-panel").expect("collapse right panel");
+        cb = build_sim(app)
+            .find(iced_test::selector::id(canvas_id.clone()))
+            .expect("focused pane canvas bounds after right collapse")
+            .bounds();
+    }
+    if cb.width < 320.0 && app.inspect_ui_state().panels.outline_open {
+        click_id_through_view(app, "titlebar-toggle-outline").expect("collapse left panel");
+        cb = build_sim(app)
+            .find(iced_test::selector::id(canvas_id))
+            .expect("focused pane canvas bounds after left collapse")
+            .bounds();
+    }
+    (pid, cb)
+}
+
+fn run_verify_script_inspector_tab(app: &mut FolioApp, step: usize) {
+    dismiss_overlays_via_ui(app);
+    if !app.inspect_ui_state().panels.right_panel_open {
+        click_id_through_view(app, "titlebar-toggle-right-panel").expect("open right sidebar");
+    }
+    if app.active_doc_script_block_count() == 0 {
+        let mut sim = build_sim(app);
+        assert!(
+            sim.find(iced_test::selector::id(RIGHT_TAB_SCRIPT_ID)).is_err(),
+            "step {step}: pure prose doc must NOT render {RIGHT_TAB_SCRIPT_ID}"
+        );
+        return;
+    }
+    app.flush_background_workers_sync();
+    click_id_through_view(app, RIGHT_TAB_SCRIPT_ID).expect("click right-tab-script");
+    assert_eq!(app.inspect_ui_state().right_drawer_tab, RightDrawer::Script);
+    {
+        let mut sim = build_sim(app);
+        assert!(
+            sim.find(iced_test::selector::id(SCRIPT_SUBTAB_CAST_ID)).is_ok(),
+            "step {step}: Script Inspector must render Cast subtab"
+        );
+        assert!(
+            sim.find(iced_test::selector::id(SCRIPT_SUBTAB_LOCATIONS_ID))
+                .is_ok(),
+            "step {step}: Script Inspector must render Locations subtab"
+        );
+    }
+    click_id_through_view(app, SCRIPT_SUBTAB_LOCATIONS_ID).expect("click Locations subtab");
+    click_id_through_view(app, SCRIPT_SUBTAB_CAST_ID).expect("click Cast subtab");
+}
+
+fn run_verify_search_block_scope_dropdown(app: &mut FolioApp, step: usize) {
+    dismiss_overlays_via_ui(app);
+    if !app.inspect_ui_state().panels.outline_open {
+        click_id_through_view(app, "titlebar-toggle-outline").expect("open left sidebar");
+    }
+    click_id_through_view(app, "inspector-tab-search").expect("select Search tab");
+    let has_script = app.active_doc_script_block_count() > 0;
+    let msgs: Vec<Message> = {
+        let mut sim = build_sim(app);
+        let trigger = sim
+            .click(iced_test::selector::id(SEARCH_BLOCK_SCOPE_TRIGGER_ID))
+            .expect("open search-block-scope-trigger dropdown")
+            .bounds();
+        assert!(
+            sim.find(DropdownOptionSelector::control("Body text", trigger))
+                .is_ok(),
+            "step {step}: search scope dropdown must list prose scope 'Body text'"
+        );
+        let scene_opt = sim.find(DropdownOptionSelector::control("Scene Headings", trigger));
+        let dlg_opt = sim.find(DropdownOptionSelector::control("Dialogue", trigger));
+        if has_script {
+            let dlg_bounds = dlg_opt.expect(
+                "screenplay document must expose 'Dialogue' in search-block-scope-trigger",
+            );
+            assert!(
+                scene_opt.is_ok(),
+                "step {step}: screenplay document must expose 'Scene Headings' in search scope"
+            );
+            sim.point_at(dlg_bounds.center());
+            let _ = sim.simulate(iced_test::simulator::click());
+        } else {
+            assert!(
+                scene_opt.is_err() && dlg_opt.is_err(),
+                "step {step}: pure prose doc must hide screenplay scopes in search-block-scope-trigger"
+            );
+        }
+        sim.into_messages().collect()
+    };
+    apply_messages(app, msgs);
+    if has_script {
+        assert_eq!(
+            app.search.block_kind_mask,
+            folio_core::BlockKindMask::DIALOGUE
+        );
+    }
+}
+
+fn run_drive_speaker_focus_pass(app: &mut FolioApp, step: usize) {
+    dismiss_overlays_via_ui(app);
+    let pid = app.workspace.focused_pane;
+    let blocks_snapshot = app.inspect_ui_state().active_doc_blocks;
+    let mut speaker_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for (bt, t) in &blocks_snapshot {
+        if *bt == BlockType::Character {
+            let (canon, _) = folio_core::canonical_character_name(t);
+            if !canon.is_empty() {
+                *speaker_counts.entry(canon).or_insert(0) += 1;
+            }
+        }
+    }
+    let multi_turn_speaker = speaker_counts
+        .into_iter()
+        .find_map(|(name, cnt)| (cnt >= 2).then_some(name));
+    let target_speaker = if let Some(name) = multi_turn_speaker {
+        name
+    } else {
+        let after = blocks_snapshot.len().saturating_sub(1);
+        let _ = app.update(Message::InsertBlockType(pid, after, BlockType::Character));
+        app.type_in_block_at(after + 1, 0, "MARA");
+        let _ = app.update(Message::InsertBlockType(pid, after + 1, BlockType::Dialogue));
+        app.type_in_block_at(after + 2, 0, "We leave at dawn.");
+        let _ = app.update(Message::InsertBlockType(pid, after + 2, BlockType::Character));
+        app.type_in_block_at(after + 3, 0, "MARA");
+        let _ = app.update(Message::InsertBlockType(pid, after + 3, BlockType::Dialogue));
+        app.type_in_block_at(after + 4, 0, "Do not forget the ledger.");
+        "MARA".to_owned()
+    };
+    app.flush_background_workers_sync();
+    let char_idx = app
+        .inspect_ui_state()
+        .active_doc_blocks
+        .iter()
+        .position(|(bt, t)| {
+            *bt == BlockType::Character && folio_core::canonical_character_name(t).0 == target_speaker
+        })
+        .expect("multi-turn Character block exists");
+    app.set_active_cursor_and_mark(DocPos::new(char_idx, 0), None);
+    let _ = app.update(Message::FocusSpeakerAtCaret);
+    assert!(
+        !app.active_focus_filter().is_none(),
+        "step {step}: FocusSpeakerAtCaret must activate Speaker Focus Pass"
+    );
+    {
+        let mut sim = build_sim(app);
+        assert!(
+            sim.find(iced_test::selector::id(FOCUS_FILTER_BAR_ID)).is_ok(),
+            "step {step}: {FOCUS_FILTER_BAR_ID} must render when Speaker Focus Pass is active"
+        );
+        assert!(
+            sim.find(iced_test::selector::id(FOCUS_FILTER_NEXT_ID)).is_ok(),
+            "step {step}: {FOCUS_FILTER_NEXT_ID} must render"
+        );
+        assert!(
+            sim.find(iced_test::selector::id(FOCUS_FILTER_CLEAR_ID)).is_ok(),
+            "step {step}: {FOCUS_FILTER_CLEAR_ID} must render"
+        );
+    }
+    click_id_through_view(app, FOCUS_FILTER_NEXT_ID).expect("click focus-filter-next");
+    assert!(!app.active_focus_filter().is_none());
+    click_id_through_view(app, FOCUS_FILTER_CLEAR_ID).expect("click focus-filter-clear");
+    assert!(
+        app.active_focus_filter().is_none(),
+        "step {step}: clicking focus-filter-clear must dismiss Speaker Focus Pass"
+    );
+    assert!(
+        build_sim(app)
+            .find(iced_test::selector::id(FOCUS_FILTER_BAR_ID))
+            .is_err(),
+        "step {step}: {FOCUS_FILTER_BAR_ID} must disappear after Clear"
+    );
+}
+
+fn run_toggle_session_timer_popover(app: &mut FolioApp, step: usize) {
+    dismiss_overlays_via_ui(app);
+    if !app.settings.show_status_bar {
+        open_settings_tab_via_ui(app, SettingsTab::Writing);
+        click_id_through_view(app, "settings-show-status-bar").expect("re-enable status bar");
+        dismiss_overlays_via_ui(app);
+    }
+    click_id_through_view(app, STATUS_SESSION_TIMER_TRIGGER_ID)
+        .expect("click status-session-timer-trigger");
+    assert!(
+        app.is_session_timer_popover_open(),
+        "step {step}: clicking status-session-timer-trigger must open session-timer-popover"
+    );
+    {
+        let mut sim = build_sim(app);
+        assert!(
+            sim.find(iced_test::selector::id(SESSION_TIMER_POPOVER_ID))
+                .is_ok(),
+            "step {step}: {SESSION_TIMER_POPOVER_ID} must render in FolioApp::view()"
+        );
+    }
+    send_key_through_view(
+        app,
+        key_press_named(keyboard::key::Named::Escape, keyboard::Modifiers::empty()),
+    );
+    assert!(
+        !app.is_session_timer_popover_open(),
+        "step {step}: Escape must dismiss session-timer-popover"
+    );
+    assert!(
+        build_sim(app)
+            .find(iced_test::selector::id(SESSION_TIMER_POPOVER_ID))
+            .is_err(),
+        "step {step}: {SESSION_TIMER_POPOVER_ID} must disappear after Escape"
+    );
+}
+
+fn run_script_block_picker_interaction(
+    app: &mut FolioApp,
+    step: usize,
+    use_modify_menu: bool,
+    pick_slot: usize,
+) {
+    dismiss_overlays_via_ui(app);
+    let (pid, cb) = ensure_wide_focused_canvas_for_popup(app);
+    if cb.height < 360.0 {
+        return;
+    }
+    let script_items = [
+        ("Scene Heading", BlockType::SceneHeading),
+        ("Action", BlockType::Action),
+        ("Character", BlockType::Character),
+        ("Parenthetical", BlockType::Parenthetical),
+        ("Dialogue", BlockType::Dialogue),
+        ("Transition", BlockType::Transition),
+        ("Shot", BlockType::Shot),
+    ];
+    let (chosen_label, chosen_bt) = script_items[pick_slot % script_items.len()];
+    let target_block_idx = app
+        .inspect_ui_state()
+        .active_doc_blocks
+        .len()
+        .saturating_sub(1);
+    let id_before = app.inspect_ui_state().active_doc_block_ids[target_block_idx];
+    let anchor_x = 24.0;
+    let anchor_y = 12.0;
+
+    if use_modify_menu {
+        let _ = app.update(Message::BlockGripperPress(
+            pid,
+            target_block_idx,
+            anchor_x,
+            anchor_y,
+        ));
+        let _ = app.update(Message::BlockDragRelease);
+    } else {
+        let _ = app.update(Message::OpenInsertPicker(
+            pid,
+            target_block_idx,
+            anchor_x,
+            anchor_y,
+        ));
+    }
+
+    let pick_msgs: Vec<Message> = {
+        let mut sim = build_sim(app);
+        let trigger = sim
+            .click(iced_test::selector::id(BLOCK_PICKER_GROUP_SCRIPT_ID))
+            .unwrap_or_else(|e| {
+                panic!("step {step}: {BLOCK_PICKER_GROUP_SCRIPT_ID} not found/clickable: {e:?}")
+            })
+            .bounds();
+        for (label, _) in &script_items {
+            assert!(
+                sim.find(DropdownOptionSelector::picker_tile(label, trigger))
+                    .is_ok(),
+                "step {step}: opened Script dropdown missing {label:?}"
+            );
+        }
+        let chosen_bounds = sim
+            .find(DropdownOptionSelector::picker_tile(chosen_label, trigger))
+            .unwrap_or_else(|e| {
+                panic!("step {step}: find {chosen_label:?} in Script dropdown failed: {e:?}")
+            });
+        sim.point_at(chosen_bounds.center());
+        let _ = sim.simulate(iced_test::simulator::click());
+        sim.into_messages().collect()
+    };
+    apply_messages(app, pick_msgs);
+    let after = app.inspect_ui_state();
+    if use_modify_menu {
+        assert_eq!(after.active_doc_blocks[target_block_idx].0, chosen_bt);
+        assert_eq!(
+            after.active_doc_block_ids[target_block_idx], id_before,
+            "step {step}: converting via Script dropdown must preserve durable BlockId"
+        );
+    } else {
+        assert_eq!(after.active_doc_blocks[target_block_idx + 1].0, chosen_bt);
+    }
+}
+
+fn run_trigger_script_autocomplete(app: &mut FolioApp, step: usize, mode_slot: usize) {
+    dismiss_overlays_via_ui(app);
+    let pid = app.workspace.focused_pane;
+    let last_idx = app
+        .inspect_ui_state()
+        .active_doc_blocks
+        .len()
+        .saturating_sub(1);
+
+    if mode_slot.is_multiple_of(2) {
+        // SceneIntro autocomplete inside a fresh empty SceneHeading block.
+        let _ = app.update(Message::InsertBlockType(
+            pid,
+            last_idx,
+            BlockType::SceneHeading,
+        ));
+        let sh_idx = last_idx + 1;
+        app.set_active_cursor_and_mark(DocPos::new(sh_idx, 0), None);
+        app.dispatch_editor_key_stroke(KeyStroke::plain('I'));
+    } else {
+        // CharacterName autocomplete: ensure at least one indexed character exists first.
+        let _ = app.update(Message::InsertBlockType(pid, last_idx, BlockType::Character));
+        app.type_in_block_at(last_idx + 1, 0, "ELIAS");
+        let _ = app.update(Message::InsertBlockType(
+            pid,
+            last_idx + 1,
+            BlockType::Dialogue,
+        ));
+        app.type_in_block_at(last_idx + 2, 0, "Ready.");
+        app.flush_background_workers_sync();
+        let _ = app.update(Message::InsertBlockType(
+            pid,
+            last_idx + 2,
+            BlockType::Character,
+        ));
+        let ch_idx = last_idx + 3;
+        app.set_active_cursor_and_mark(DocPos::new(ch_idx, 0), None);
+        app.dispatch_editor_key_stroke(KeyStroke::plain('E'));
+    }
+
+    assert!(
+        app.active_autocomplete_snapshot().is_some(),
+        "step {step}: script autocomplete must open for mode {mode_slot}"
+    );
+    {
+        let mut sim = build_sim(app);
+        assert!(
+            sim.find(iced_test::selector::id(AUTOCOMPLETE_POPUP_ID))
+                .is_ok(),
+            "step {step}: {AUTOCOMPLETE_POPUP_ID} must render cleanly in FolioApp::view()"
+        );
+    }
+    send_key_through_view(
+        app,
+        key_press_named(keyboard::key::Named::Escape, keyboard::Modifiers::empty()),
+    );
+    assert!(
+        app.active_autocomplete_snapshot().is_none(),
+        "step {step}: Escape must dismiss script autocomplete popup"
+    );
+    assert!(
+        build_sim(app)
+            .find(iced_test::selector::id(AUTOCOMPLETE_POPUP_ID))
+            .is_err(),
+        "step {step}: {AUTOCOMPLETE_POPUP_ID} must disappear after Escape"
+    );
 }
 
 fn replay_layer2_interactions(interactions: &[ViewInteraction]) {
@@ -1749,6 +2214,14 @@ fn replay_layer2_interactions(interactions: &[ViewInteraction]) {
             }
             ViewInteraction::FlagBlockAndEditMarginComment(choice) => {
                 run_flag_block_margin_comment_interaction(&mut app, step, *choice);
+            }
+            ViewInteraction::VerifyScriptInspectorTab
+            | ViewInteraction::VerifySearchBlockScopeDropdown
+            | ViewInteraction::DriveSpeakerFocusPass
+            | ViewInteraction::ToggleSessionTimerPopover
+            | ViewInteraction::OpenScriptBlockPicker { .. }
+            | ViewInteraction::TriggerScriptAutocomplete { .. } => {
+                run_screenwriting_view_interaction(&mut app, step, interaction);
             }
             _ => run_sidebar_and_editor_interaction(&mut app, step, interaction),
         }
@@ -1848,6 +2321,31 @@ fn hovering_unfocused_link_below_active_selection_toolbar_publishes_preview() {
     let interactions = vec![
         ViewInteraction::EditSelectionLinkWithShiftAndColon,
         ViewInteraction::HoverAndActivateUnfocusedLink(0),
+    ];
+    replay_layer2_interactions(&interactions);
+}
+
+#[test]
+fn layer2_screenwriting_chrome_lifecycle_from_prose_to_script() {
+    let interactions = vec![
+        // Pure prose: right-tab-script absent, Search scope hides screenplay scopes.
+        ViewInteraction::VerifyScriptInspectorTab,
+        ViewInteraction::VerifySearchBlockScopeDropdown,
+        ViewInteraction::ToggleSessionTimerPopover,
+        // Insert screenplay blocks via Script PopoverDropdown, then verify script chrome appears.
+        ViewInteraction::OpenScriptBlockPicker {
+            use_modify_menu: false,
+            pick_slot: 0,
+        },
+        ViewInteraction::OpenScriptBlockPicker {
+            use_modify_menu: true,
+            pick_slot: 2,
+        },
+        ViewInteraction::VerifyScriptInspectorTab,
+        ViewInteraction::VerifySearchBlockScopeDropdown,
+        ViewInteraction::DriveSpeakerFocusPass,
+        ViewInteraction::TriggerScriptAutocomplete { mode_slot: 0 },
+        ViewInteraction::TriggerScriptAutocomplete { mode_slot: 1 },
     ];
     replay_layer2_interactions(&interactions);
 }

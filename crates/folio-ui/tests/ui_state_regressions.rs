@@ -3126,4 +3126,143 @@ fn tab_precedence_prefers_word_ghost_before_script_smart_tab() {
     );
 }
 
+#[test]
+fn script_index_worker_ignores_inactive_tab_events_on_pure_prose_doc() {
+    use folio_core::{BlockData, DocPos, EditOrigin, ScriptElementKind};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let script_path = tmp.path().join("scene.md");
+    fs::write(&script_path, "# Draft\n\nOpening line.").expect("write doc");
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![script_path]);
+    let pane = app.workspace.focused_pane;
+    let doc1_id = app.inspect_ui_state().active_doc_id.expect("doc 1");
+
+    // Populate tab 1 with screenplay blocks (scene + speaker + dialogue).
+    let _ = app.update(Message::InsertBlockType(pane, 1, BlockType::SceneHeading));
+    app.type_in_block_at(2, 0, "INT. HARBOR - DAY");
+    let _ = app.update(Message::InsertBlockType(pane, 2, BlockType::Character));
+    app.type_in_block_at(3, 0, "MARA");
+    let _ = app.update(Message::InsertBlockType(pane, 3, BlockType::Dialogue));
+    app.type_in_block_at(4, 0, "Ready.");
+    app.flush_background_workers_sync();
+    assert_eq!(app.services.script_cache.snapshot().characters.len(), 1);
+
+    // Open a pure-prose second tab; ScriptIndexCache must clear to empty.
+    let _ = app.update(Message::NewTabInPane(pane));
+    app.flush_background_workers_sync();
+    let doc2_id = app.inspect_ui_state().active_doc_id.expect("doc 2");
+    assert_ne!(doc1_id, doc2_id);
+    assert!(app.services.script_cache.snapshot().is_empty());
+
+    // A background edit / writeback on inactive tab 1 must NOT clobber active pure-prose cache.
+    let inactive_doc = app.documents[&doc1_id].doc.clone();
+    inactive_doc.edit(EditOrigin::DerivedBibliography, |buf| {
+        let _ = buf.insert_block(
+            buf.block_count(),
+            BlockData::script(ScriptElementKind::Action, "Background update."),
+            DocPos::ZERO,
+        );
+    });
+    app.flush_background_workers_sync();
+    let snap = app.services.script_cache.snapshot();
+    assert!(
+        snap.characters.is_empty() && snap.locations.is_empty(),
+        "inactive script tab writeback must not overwrite active pure-prose ScriptIndexCache"
+    );
+}
+
+#[test]
+fn script_index_worker_restores_doc_id_after_script_prose_script_tab_roundtrip() {
+    let tmp = TempDir::new().expect("tempdir");
+    let doc_path = tmp.path().join("transition.md");
+    fs::write(&doc_path, "# Draft\n\nBody.").expect("write doc");
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![doc_path]);
+    let pane = app.workspace.focused_pane;
+    let doc1_id = app.inspect_ui_state().active_doc_id.expect("doc 1");
+
+    // Empty Transition block -> script_block_count == 1 with empty cast/locations.
+    let _ = app.update(Message::InsertBlockType(pane, 1, BlockType::Transition));
+    app.flush_background_workers_sync();
+    assert_eq!(app.services.script_cache.snapshot().doc_id, doc1_id.0);
+
+    // Switch to pure prose tab (hits zero-wakeup fast path) then immediately back to tab 1.
+    let _ = app.update(Message::NewTabInPane(pane));
+    app.flush_background_workers_sync();
+    let doc2_id = app.inspect_ui_state().active_doc_id.expect("doc 2");
+    assert_eq!(app.services.script_cache.snapshot().doc_id, doc2_id.0);
+
+    let _ = app.update(Message::SelectTab(pane, 0));
+    app.flush_background_workers_sync();
+    assert_eq!(
+        app.services.script_cache.snapshot().doc_id,
+        doc1_id.0,
+        "returning to an unchanged screenplay tab after a pure-prose fast-path switch must restore doc_id"
+    );
+}
+
+#[test]
+fn right_drawer_script_tab_persists_in_settings_json_without_rendering_on_pure_prose() {
+    use folio_ui::RightDrawer;
+    use folio_ui::settings::AppSettings;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let settings_path = tmp.path().join("settings.json");
+    let doc_path = tmp.path().join("script.md");
+    fs::write(&doc_path, "# Draft\n\nBody.").expect("write doc");
+    let mut app = boot_test_app(settings_path.clone(), vec![doc_path]);
+    let pane = app.workspace.focused_pane;
+
+    // Pure prose ignores SelectRightDrawer(Script).
+    let _ = app.update(Message::SelectRightDrawer(RightDrawer::Script));
+    assert_ne!(app.effective_right_drawer(), RightDrawer::Script);
+
+    // After inserting a screenplay block, Script tab activates and persists cleanly to settings.json.
+    let _ = app.update(Message::InsertBlockType(pane, 1, BlockType::SceneHeading));
+    let _ = app.update(Message::SelectRightDrawer(RightDrawer::Script));
+    assert_eq!(app.effective_right_drawer(), RightDrawer::Script);
+    let on_disk = AppSettings::load_from_path(&settings_path);
+    assert_eq!(
+        on_disk.right_drawer_tab,
+        RightDrawer::Script,
+        "migrate_legacy_drawer_json must preserve persisted RightDrawer::Script"
+    );
+
+    // Switching to a pure-prose tab must never render RightDrawer::Script.
+    let _ = app.update(Message::NewTabInPane(pane));
+    assert_ne!(
+        app.effective_right_drawer(),
+        RightDrawer::Script,
+        "pure prose tab must fall back away from RightDrawer::Script"
+    );
+}
+
+#[test]
+fn reset_script_only_search_scope_keeps_focused_idx_none_on_empty_query() {
+    use folio_core::BlockKindMask;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let doc_path = tmp.path().join("script_scope.md");
+    fs::write(&doc_path, "# Draft\n\nBody.").expect("write doc");
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![doc_path]);
+    let pane = app.workspace.focused_pane;
+
+    // Insert a screenplay block and pick a script-only search scope while the search query is empty
+    // and the Search drawer is closed.
+    let _ = app.update(Message::InsertBlockType(pane, 1, BlockType::SceneHeading));
+    let _ = app.update(Message::SetSearchBlockScope(BlockKindMask::SCENE_HEADINGS));
+    assert_eq!(app.search.block_kind_mask, BlockKindMask::SCENE_HEADINGS);
+    assert!(app.search.query.is_empty());
+    assert_eq!(app.search.focused_idx, None);
+
+    // Switching to a pure-prose tab must reset the script-only mask back to ALL without leaving a
+    // dangling focused_idx = Some(0) over zero search matches.
+    let _ = app.update(Message::NewTabInPane(pane));
+    app.flush_background_workers_sync();
+    assert_eq!(app.search.block_kind_mask, BlockKindMask::ALL);
+    assert!(app.search.matches.is_empty());
+    assert_eq!(
+        app.search.focused_idx, None,
+        "resetting a script-only search scope on an empty query must keep focused_idx as None"
+    );
+}
 

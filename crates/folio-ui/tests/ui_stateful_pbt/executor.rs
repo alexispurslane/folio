@@ -7,6 +7,7 @@ use crate::executor_interactive::{
     execute_spell_action,
 };
 use crate::executor_palette::execute_palette_action;
+use crate::executor_screenplay::execute_screenwriting_action;
 use crate::fixtures::{FixturePaths, PBT_TODAY_YMD, TEXT_SNIPPETS, boot_headless_app};
 use crate::model::ReferenceUiModel;
 use crate::oracles::expected_reconciled_blocks_and_authors;
@@ -37,13 +38,14 @@ pub struct ActionCoverage {
     pub tick: AtomicUsize,
     pub palette: AtomicUsize,
     pub links: AtomicUsize,
+    pub screenplay: AtomicUsize,
     pub chrome_relaunch: AtomicUsize,
 }
 
 impl ActionCoverage {
     pub fn summary(&self) -> String {
         format!(
-            "ws={} edit={} search={} kill={} md_raw={} spell={} cite={} map={} tick={} palette={} links={} chrome={}",
+            "ws={} edit={} search={} kill={} md_raw={} spell={} cite={} map={} tick={} palette={} links={} script={} chrome={}",
             self.workspace.load(Ordering::Relaxed),
             self.edit.load(Ordering::Relaxed),
             self.search.load(Ordering::Relaxed),
@@ -55,6 +57,7 @@ impl ActionCoverage {
             self.tick.load(Ordering::Relaxed),
             self.palette.load(Ordering::Relaxed),
             self.links.load(Ordering::Relaxed),
+            self.screenplay.load(Ordering::Relaxed),
             self.chrome_relaunch.load(Ordering::Relaxed),
         )
     }
@@ -97,6 +100,10 @@ pub fn action_requires_settle(action: &UiAction, async_interleave: bool) -> bool
             | UiAction::ForgetCitationDomain(_)
             | UiAction::PaletteRunCommand { .. }
             | UiAction::ActivateLink(_)
+            | UiAction::RenameCharacter { .. }
+            | UiAction::SetSearchBlockScope { .. }
+            | UiAction::TogglePageBreaks
+            | UiAction::EditTitlePage { .. }
     )
 }
 
@@ -219,36 +226,24 @@ pub fn execute_step(
             execute_doc_map_action(app, model, action);
         }
 
-        UiAction::DrainWorkerEvents => {
-            harness.coverage.tick.fetch_add(1, Ordering::Relaxed);
-            let _ = app.drain_worker_events_sync();
-        }
-
-        UiAction::PaletteHotkey(_)
+        UiAction::DrainWorkerEvents
+        | UiAction::PaletteHotkey(_)
         | UiAction::PaletteQueryAndNav { .. }
         | UiAction::PaletteRunCommand { .. }
-        | UiAction::AdvancePaletteClockHours(_) => {
-            harness.coverage.palette.fetch_add(1, Ordering::Relaxed);
-            execute_palette_action(app, model, action);
-        }
-
-        UiAction::HoverLink(choice) => {
-            harness.coverage.links.fetch_add(1, Ordering::Relaxed);
-            execute_hover_link_action(app, *choice);
-        }
-
-        UiAction::ActivateLink(choice) => {
-            harness.coverage.links.fetch_add(1, Ordering::Relaxed);
-            execute_activate_link_action(app, model, harness, *choice);
-        }
-
-        UiAction::MutateSetting(m) => {
-            harness
-                .coverage
-                .chrome_relaunch
-                .fetch_add(1, Ordering::Relaxed);
-            execute_typo_mutation(app, model, *m);
-        }
+        | UiAction::AdvancePaletteClockHours(_)
+        | UiAction::HoverLink(_)
+        | UiAction::ActivateLink(_)
+        | UiAction::InsertScriptBlock { .. }
+        | UiAction::SmartTab
+        | UiAction::ToggleDualDialogue { .. }
+        | UiAction::AltLineCycle { .. }
+        | UiAction::RenameCharacter { .. }
+        | UiAction::DragOutlineSection { .. }
+        | UiAction::SetSearchBlockScope { .. }
+        | UiAction::TogglePageBreaks
+        | UiAction::ToggleSpeakerFocus { .. }
+        | UiAction::EditTitlePage { .. }
+        | UiAction::MutateSetting(_) => execute_aux_step(app, model, harness, action),
 
         _ => {
             harness
@@ -257,6 +252,56 @@ pub fn execute_step(
                 .fetch_add(1, Ordering::Relaxed);
             execute_chrome_and_relaunch_action(app, model, harness, action);
         }
+    }
+}
+
+fn execute_aux_step(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    harness: &StepHarness<'_>,
+    action: &UiAction,
+) {
+    match action {
+        UiAction::DrainWorkerEvents => {
+            harness.coverage.tick.fetch_add(1, Ordering::Relaxed);
+            let _ = app.drain_worker_events_sync();
+        }
+        UiAction::PaletteHotkey(_)
+        | UiAction::PaletteQueryAndNav { .. }
+        | UiAction::PaletteRunCommand { .. }
+        | UiAction::AdvancePaletteClockHours(_) => {
+            harness.coverage.palette.fetch_add(1, Ordering::Relaxed);
+            execute_palette_action(app, model, action);
+        }
+        UiAction::HoverLink(choice) => {
+            harness.coverage.links.fetch_add(1, Ordering::Relaxed);
+            execute_hover_link_action(app, *choice);
+        }
+        UiAction::ActivateLink(choice) => {
+            harness.coverage.links.fetch_add(1, Ordering::Relaxed);
+            execute_activate_link_action(app, model, harness, *choice);
+        }
+        UiAction::InsertScriptBlock { .. }
+        | UiAction::SmartTab
+        | UiAction::ToggleDualDialogue { .. }
+        | UiAction::AltLineCycle { .. }
+        | UiAction::RenameCharacter { .. }
+        | UiAction::DragOutlineSection { .. }
+        | UiAction::SetSearchBlockScope { .. }
+        | UiAction::TogglePageBreaks
+        | UiAction::ToggleSpeakerFocus { .. }
+        | UiAction::EditTitlePage { .. } => {
+            harness.coverage.screenplay.fetch_add(1, Ordering::Relaxed);
+            execute_screenwriting_action(app, model, action);
+        }
+        UiAction::MutateSetting(m) => {
+            harness
+                .coverage
+                .chrome_relaunch
+                .fetch_add(1, Ordering::Relaxed);
+            execute_typo_mutation(app, model, *m);
+        }
+        _ => {}
     }
 }
 
@@ -774,6 +819,27 @@ fn execute_block_structure_action(
     }
 }
 
+fn block_flag_from_toggle_idx(flag_idx: usize) -> BlockFlags {
+    match flag_idx % 6 {
+        0 => BlockFlags::TODO,
+        1 => BlockFlags::CRITIQUE,
+        2 => BlockFlags::SYNOPSIS,
+        3 => BlockFlags::OMITTED,
+        4 => BlockFlags::ALT,
+        _ => BlockFlags::TODO.with(BlockFlags::CRITIQUE),
+    }
+}
+
+fn block_flag_from_comment_idx(flag_idx: usize) -> BlockFlags {
+    match flag_idx % 5 {
+        0 => BlockFlags::TODO,
+        1 => BlockFlags::CRITIQUE,
+        2 => BlockFlags::SYNOPSIS,
+        3 => BlockFlags::OMITTED,
+        _ => BlockFlags::ALT,
+    }
+}
+
 fn execute_block_flag_action(
     app: &mut FolioApp,
     model: &mut ReferenceUiModel,
@@ -787,11 +853,7 @@ fn execute_block_flag_action(
             let pane_id = app.workspace.focused_pane;
             let b_count = model.active_doc().blocks.len().max(1);
             let b_idx = block_slot % b_count;
-            let flag = match flag_idx % 3 {
-                0 => BlockFlags::TODO,
-                1 => BlockFlags::CRITIQUE,
-                _ => BlockFlags::TODO.with(BlockFlags::CRITIQUE),
-            };
+            let flag = block_flag_from_toggle_idx(flag_idx);
             let _ = app.update(Message::BlockFlag(BlockFlagAction::ToggleFlag {
                 pane_id,
                 block_idx: b_idx,
@@ -808,11 +870,7 @@ fn execute_block_flag_action(
             let pane_id = app.workspace.focused_pane;
             let b_count = model.active_doc().blocks.len().max(1);
             let b_idx = block_slot % b_count;
-            let flag = match flag_idx % 3 {
-                0 => BlockFlags::TODO,
-                1 => BlockFlags::CRITIQUE,
-                _ => BlockFlags::TODO.with(BlockFlags::CRITIQUE),
-            };
+            let flag = block_flag_from_comment_idx(flag_idx);
             // 0 = leave pre-filled Settings author untouched, 1 = explicit override,
             // 2 = explicit override, 3 = explicitly clear to anonymous.
             let author_action: Option<&str> = match author_idx % 4 {
@@ -1497,6 +1555,10 @@ fn execute_typo_mutation(app: &mut FolioApp, model: &mut ReferenceUiModel, m: Ty
             let _ = app.update(Message::SetShowStatusBar(v));
             model.set_show_status_bar(v);
         }
+        TypoMutation::ShowPageBreaks(v) => {
+            let _ = app.update(Message::SetShowPageBreaks(v));
+            model.set_show_page_breaks(v);
+        }
         TypoMutation::Keymap(km) => {
             let _ = app.update(Message::SetKeymap(km));
             model.set_keymap_mode(km);
@@ -1642,6 +1704,8 @@ fn execute_press_escape(app: &mut FolioApp) {
     let before = app.inspect_ui_state();
     let had_file = before.overlays.file_menu_open;
     let had_cite = app.is_citation_editor_open();
+    let had_title_page = app.is_title_page_editor_open();
+    let had_timer = app.is_session_timer_popover_open();
     let had_palette = app.is_command_palette_open();
     let had_kill = app.is_kill_ring_picker_open();
     let had_settings = before.overlays.settings_open;
@@ -1655,8 +1719,14 @@ fn execute_press_escape(app: &mut FolioApp) {
         text: None,
         repeat: false,
     });
-    let had_any_overlay =
-        had_file || had_cite || had_palette || had_kill || had_settings || had_auto;
+    let had_any_overlay = had_file
+        || had_cite
+        || had_title_page
+        || had_timer
+        || had_palette
+        || had_kill
+        || had_settings
+        || had_auto;
     match map_global_shortcut(&ev, app.shortcut_context()) {
         ShortcutDispatch::Intercept(msg) => {
             assert!(
@@ -1679,6 +1749,10 @@ fn execute_press_escape(app: &mut FolioApp) {
         assert_eq!(after.file_menu_sub, FileMenuSubmenu::None);
     } else if had_cite {
         assert!(!app.is_citation_editor_open());
+    } else if had_title_page {
+        assert!(!app.is_title_page_editor_open());
+    } else if had_timer {
+        assert!(!app.is_session_timer_popover_open());
     } else if had_palette {
         assert!(!app.is_command_palette_open());
     } else if had_kill {

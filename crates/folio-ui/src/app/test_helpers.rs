@@ -740,6 +740,35 @@ impl FolioApp {
         self.overlay.is_citation_editor()
     }
 
+    /// Returns `true` when the Session Timer popover is open.
+    pub fn is_session_timer_popover_open(&self) -> bool {
+        self.overlay.is_session_timer_popover()
+    }
+
+    /// Returns the active pane's ephemeral `FocusFilter` (`None`, `Speaker`, or `Flags`).
+    pub fn active_focus_filter(&self) -> crate::render_list::FocusFilter {
+        self.active_tab_model()
+            .map(|t| t.focus_filter.clone())
+            .unwrap_or_default()
+    }
+
+    /// Returns the effective right drawer rendered for the active document (never `Script` on pure prose).
+    pub fn effective_right_drawer(&self) -> super::RightDrawer {
+        if self.settings.right_drawer_tab == super::RightDrawer::Script
+            && !self.active_doc_has_script_blocks()
+        {
+            super::RightDrawer::DocumentCitations
+        } else {
+            self.settings.right_drawer_tab
+        }
+    }
+
+    /// Returns the active document's `O(1)` screenplay block count.
+    pub fn active_doc_script_block_count(&self) -> usize {
+        self.active_document()
+            .map_or(0, |open| open.doc.read(DocumentBuffer::script_block_count))
+    }
+
     /// Returns `true` when the Kill-Ring Picker modal is open.
     pub fn is_kill_ring_picker_open(&self) -> bool {
         self.overlay.is_kill_ring_picker()
@@ -1234,15 +1263,16 @@ impl FolioApp {
             .unwrap_or_default()
     }
 
-    /// Recomputes every `(block_idx, raw_range, word)` spelling issue directly from the active
-    /// `DocumentBuffer`, bypassing `SharedSpellCache`, as an independent differential oracle.
+    /// Recomputes every `(block_idx, raw_range, word)` spelling + script-lint issue directly from
+    /// the active `DocumentBuffer`, bypassing `SharedSpellCache`, as an independent differential oracle.
     pub fn recompute_active_spell_issues(&self) -> Vec<(usize, std::ops::Range<usize>, String)> {
-        if !self.settings.spellcheck_enabled || self.services.spell_dict.is_empty() {
+        if !self.settings.spellcheck_enabled {
             return Vec::new();
         }
         let Some(open) = self.active_document() else {
             return Vec::new();
         };
+        let dict_empty = self.services.spell_dict.is_empty();
         let personal = self.services.spell_worker.personal();
         let ignore = self.services.spell_worker.session_ignore();
         let authors = self.services.spell_worker.cited_authors();
@@ -1252,19 +1282,84 @@ impl FolioApp {
             cited_authors: &authors,
         };
         open.doc.read(|buf| {
+            let snap = buf.snapshot();
+            let mut script_by_block: HashMap<usize, Vec<folio_spell::DocSpellIssue>> =
+                HashMap::new();
+            for issue in folio_spell::compute_script_lints_uncached(&snap) {
+                script_by_block.entry(issue.block).or_default().push(issue);
+            }
             let mut out = Vec::new();
             for idx in 0..buf.block_count() {
-                let (spans, _) = folio_spell::check_block_spelling(
-                    &buf.block(idx).data,
-                    &self.services.spell_dict,
-                    &ctx,
-                );
-                for sp in spans {
-                    out.push((idx, sp.raw_range, sp.word));
-                }
+                let dict_spans = if dict_empty {
+                    Vec::new()
+                } else {
+                    folio_spell::check_block_spelling(
+                        &buf.block(idx).data,
+                        &self.services.spell_dict,
+                        &ctx,
+                    )
+                    .0
+                };
+                let script_issues = script_by_block.remove(&idx).unwrap_or_default();
+                merge_block_spell_and_script_issues(idx, dict_spans, &script_issues, &mut out);
             }
             out
         })
+    }
+}
+
+fn spell_issue_sort_rank(kind: folio_spell::SpellIssueKind) -> u8 {
+    use folio_spell::{ScriptLintKind, SpellIssueKind};
+    match kind {
+        SpellIssueKind::Spelling => 0,
+        SpellIssueKind::ScriptLint(ScriptLintKind::EmptyCharacterCue) => 1,
+        SpellIssueKind::ScriptLint(ScriptLintKind::OrphanParenthetical) => 2,
+        SpellIssueKind::ScriptLint(ScriptLintKind::SpeakerCasingDrift) => 3,
+        SpellIssueKind::ScriptLint(ScriptLintKind::ConsecutiveSpaces) => 4,
+    }
+}
+
+fn is_shadowed_by_script_lint(
+    sp: &folio_spell::SpellSpan,
+    script_issues: &[folio_spell::DocSpellIssue],
+) -> bool {
+    let drift = folio_spell::SpellIssueKind::ScriptLint(
+        folio_spell::ScriptLintKind::SpeakerCasingDrift,
+    );
+    script_issues.iter().any(|lint| {
+        lint.raw_range == sp.raw_range
+            || (lint.kind == drift
+                && lint.raw_range.start < sp.raw_range.end
+                && sp.raw_range.start < lint.raw_range.end)
+    })
+}
+
+fn merge_block_spell_and_script_issues(
+    idx: usize,
+    dict_spans: Vec<folio_spell::SpellSpan>,
+    script_issues: &[folio_spell::DocSpellIssue],
+    out: &mut Vec<(usize, std::ops::Range<usize>, String)>,
+) {
+    if script_issues.is_empty() {
+        for sp in dict_spans {
+            out.push((idx, sp.raw_range, sp.word));
+        }
+        return;
+    }
+    let mut merged: Vec<(std::ops::Range<usize>, String, folio_spell::SpellIssueKind)> =
+        script_issues
+            .iter()
+            .map(|i| (i.raw_range.clone(), i.word.clone(), i.kind))
+            .collect();
+    for sp in dict_spans {
+        if !is_shadowed_by_script_lint(&sp, script_issues) {
+            merged.push((sp.raw_range, sp.word, sp.kind));
+        }
+    }
+    merged.sort_by_key(|(r, _, k)| (r.start, r.end, spell_issue_sort_rank(*k)));
+    merged.dedup_by(|a, b| a.0 == b.0 && a.2 == b.2);
+    for (range, word, _) in merged {
+        out.push((idx, range, word));
     }
 }
 

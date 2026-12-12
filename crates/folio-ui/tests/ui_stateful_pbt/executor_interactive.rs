@@ -833,7 +833,14 @@ pub fn execute_spell_action(app: &mut FolioApp, model: &mut ReferenceUiModel, ac
             suggestion_slot,
         } => {
             app.flush_background_workers_sync();
-            let issues = app.recompute_active_spell_issues();
+            let issues: Vec<_> = app
+                .services
+                .spell_cache
+                .doc_issues()
+                .iter()
+                .filter(|i| i.kind == folio_spell::SpellIssueKind::Spelling)
+                .map(|i| (i.block, i.raw_range.clone(), i.word.clone()))
+                .collect();
             if issues.is_empty() {
                 return;
             }
@@ -868,21 +875,35 @@ pub fn execute_spell_action(app: &mut FolioApp, model: &mut ReferenceUiModel, ac
         }
         UiAction::AddWordToDictionary { issue_slot } => {
             app.flush_background_workers_sync();
-            let issues = app.recompute_active_spell_issues();
+            let issues: Vec<_> = app
+                .services
+                .spell_cache
+                .doc_issues()
+                .iter()
+                .filter(|i| i.kind == folio_spell::SpellIssueKind::Spelling)
+                .map(|i| i.word.clone())
+                .collect();
             if issues.is_empty() {
                 return;
             }
-            let (_, _, word) = &issues[issue_slot % issues.len()];
+            let word = &issues[issue_slot % issues.len()];
             let _ = app.update(Message::AddWordToDictionary(word.clone()));
             model.add_personal_word(word);
         }
         UiAction::IgnoreWordInSession { issue_slot } => {
             app.flush_background_workers_sync();
-            let issues = app.recompute_active_spell_issues();
+            let issues: Vec<_> = app
+                .services
+                .spell_cache
+                .doc_issues()
+                .iter()
+                .filter(|i| i.kind == folio_spell::SpellIssueKind::Spelling)
+                .map(|i| i.word.clone())
+                .collect();
             if issues.is_empty() {
                 return;
             }
-            let (_, _, word) = &issues[issue_slot % issues.len()];
+            let word = &issues[issue_slot % issues.len()];
             let _ = app.update(Message::IgnoreWordInSession(word.clone()));
             model.ignore_word_in_session(word);
         }
@@ -959,6 +980,26 @@ fn sync_model_after_autocorrect(app: &FolioApp, model: &mut ReferenceUiModel) {
     }
 }
 
+fn in_citation_or_link_url(prefix: &str) -> bool {
+    let line = prefix.rsplit('\n').next().unwrap_or(prefix);
+    if let Some(open_bracket) = line.rfind('[')
+        && !line[open_bracket + 1..].contains(']')
+        && line[open_bracket..].starts_with("[@")
+    {
+        return true;
+    }
+    if let Some(open_paren) = line.rfind('(')
+        && !line[open_paren + 1..].contains(')')
+        && open_paren > 0
+        && line.as_bytes()[open_paren - 1] == b']'
+        && let Some(label_open) = line[..open_paren - 1].rfind('[')
+        && !line[label_open + 1..open_paren - 1].contains(']')
+    {
+        return true;
+    }
+    false
+}
+
 fn execute_type_and_accept_ghost(
     app: &mut FolioApp,
     model: &mut ReferenceUiModel,
@@ -989,15 +1030,25 @@ fn execute_type_and_accept_ghost(
     }
     let doc_id = model.active_doc_id();
     let uid = model.active_doc().blocks[b_idx].uid;
+    let upper_script = model.active_doc().blocks[b_idx]
+        .kind
+        .script_kind()
+        .is_some_and(folio_core::ScriptElementKind::is_uppercase);
     let mut off = end_off;
     for ch in prefix.chars() {
         let mut s = [0u8; 4];
-        let piece = ch.encode_utf8(&mut s);
-        model.active_doc_mut().type_in_block(b_idx, off, piece);
+        let raw_piece = ch.encode_utf8(&mut s);
+        let exempt = in_citation_or_link_url(&model.active_doc().blocks[b_idx].text[..off]);
+        let owned = if upper_script && !exempt {
+            raw_piece.to_uppercase()
+        } else {
+            raw_piece.to_owned()
+        };
+        model.active_doc_mut().type_in_block(b_idx, off, &owned);
         model
             .search
-            .adjust_ignores_for_block_edit(doc_id, uid, off..off, piece.len());
-        off += piece.len();
+            .adjust_ignores_for_block_edit(doc_id, uid, off..off, owned.len());
+        off += owned.len();
     }
 
     if let Some(ghost) = app.active_tab_word_ghost() {

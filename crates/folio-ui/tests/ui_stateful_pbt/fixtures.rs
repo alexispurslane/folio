@@ -11,7 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Once, OnceLock};
 
-use crate::model::{DiskFileMap, ModelBlock};
+use crate::model::{DiskFileContent, DiskFileMap, ModelBlock};
 
 pub fn env_cases(var: &str, default: u32) -> u32 {
     std::env::var(var)
@@ -438,14 +438,26 @@ pub fn setup_fixtures(
     for fx in FIXTURES {
         let p = dir.join(fx.filename);
         fs::write(&p, fx.markdown).expect("write fixture");
-        disk.insert(p.clone(), ModelBlock::from_pairs(fx.initial_blocks));
+        disk.insert(
+            p.clone(),
+            DiskFileContent {
+                blocks: ModelBlock::from_pairs(fx.initial_blocks),
+                title_page: None,
+            },
+        );
         fixture_paths.push(p);
     }
     let large_fixture = if include_large {
         let (md, blocks) = build_large_fixture_content();
         let p = dir.join("large_1600.md");
         fs::write(&p, md).expect("write large fixture");
-        disk.insert(p.clone(), blocks);
+        disk.insert(
+            p.clone(),
+            DiskFileContent {
+                blocks,
+                title_page: None,
+            },
+        );
         Some(p)
     } else {
         None

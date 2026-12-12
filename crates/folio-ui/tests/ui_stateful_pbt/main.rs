@@ -6,6 +6,7 @@ mod actions;
 mod executor;
 mod executor_interactive;
 mod executor_palette;
+mod executor_screenplay;
 mod fixtures;
 mod layer2;
 mod model;
@@ -75,6 +76,16 @@ fn should_verify_render_cache(action: &UiAction, is_large_doc: bool) -> bool {
             | UiAction::MutateSetting(_)
             | UiAction::PaletteRunCommand { .. }
             | UiAction::ActivateLink(_)
+            | UiAction::InsertScriptBlock { .. }
+            | UiAction::SmartTab
+            | UiAction::ToggleDualDialogue { .. }
+            | UiAction::AltLineCycle { .. }
+            | UiAction::RenameCharacter { .. }
+            | UiAction::DragOutlineSection { .. }
+            | UiAction::SetSearchBlockScope { .. }
+            | UiAction::TogglePageBreaks
+            | UiAction::ToggleSpeakerFocus { .. }
+            | UiAction::EditTitlePage { .. }
             | UiAction::Relaunch { .. }
     )
 }
@@ -224,6 +235,11 @@ swarm_profile_test!(pbt_l1_tiling_heavy, SwarmProfile::TilingHeavy, 24);
 swarm_profile_test!(
     pbt_l1_chrome_and_relaunch,
     SwarmProfile::ChromeAndRelaunch,
+    24
+);
+swarm_profile_test!(
+    pbt_l1_screenplay_heavy,
+    SwarmProfile::ScreenplayHeavy,
     24
 );
 

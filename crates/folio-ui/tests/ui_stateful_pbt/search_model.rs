@@ -5,8 +5,8 @@
 //! ignores stay coherent across block moves, insertions, deletions, and intra-block edits.
 
 use crate::model::ModelBlock;
-use folio_core::BlockType;
-use folio_ui::app::SearchPanelMode;
+use folio_core::{BlockKindMask, BlockType};
+use folio_ui::app::{SearchPanelMode, SearchScopeChoice};
 use regex::RegexBuilder;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -85,6 +85,7 @@ pub struct NaiveQueryKey {
     pub pattern: String,
     pub regex_mode: bool,
     pub exact_case: bool,
+    pub block_kind_mask: BlockKindMask,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,6 +103,7 @@ pub struct ModelSearchState {
     pub replacement: String,
     pub regex_mode: bool,
     pub exact_case: bool,
+    pub block_kind_mask: BlockKindMask,
     pub focused_idx: Option<usize>,
     pub ignores: HashMap<NaiveQueryKey, Vec<NaiveIgnoredEntry>>,
 }
@@ -115,6 +117,7 @@ impl Default for ModelSearchState {
             replacement: String::new(),
             regex_mode: true,
             exact_case: false,
+            block_kind_mask: BlockKindMask::ALL,
             focused_idx: None,
             ignores: HashMap::new(),
         }
@@ -128,7 +131,53 @@ impl ModelSearchState {
             pattern: self.pattern.clone(),
             regex_mode: self.regex_mode,
             exact_case: self.exact_case,
+            block_kind_mask: self.block_kind_mask,
         }
+    }
+
+    /// Mirrors `FolioApp::reset_script_only_search_scope_if_prose`: resets a script-only scope
+    /// back to `BlockKindMask::ALL` when the active document contains zero screenplay blocks.
+    pub fn reset_script_only_scope_if_prose(&mut self, has_script_blocks: bool) -> bool {
+        if !has_script_blocks && SearchScopeChoice::is_script_only_mask(self.block_kind_mask) {
+            self.block_kind_mask = BlockKindMask::ALL;
+            self.focused_idx = (!self.pattern.is_empty()).then_some(0);
+            return true;
+        }
+        false
+    }
+
+    pub fn mask_matches_block_type(mask: BlockKindMask, kind: BlockType) -> bool {
+        let bit = match kind {
+            BlockType::Text => BlockKindMask::TEXT.bits(),
+            BlockType::Heading1
+            | BlockType::Heading2
+            | BlockType::Heading3
+            | BlockType::Heading4
+            | BlockType::Heading5
+            | BlockType::Heading6 => BlockKindMask::HEADINGS.bits(),
+            BlockType::Quote
+            | BlockType::CalloutNote
+            | BlockType::CalloutTip
+            | BlockType::CalloutImportant
+            | BlockType::CalloutWarning
+            | BlockType::CalloutCaution => BlockKindMask::QUOTES.bits(),
+            BlockType::Code | BlockType::Latex => BlockKindMask::CODE.bits(),
+            BlockType::BulletItem | BlockType::NumberedItem => BlockKindMask::LISTS.bits(),
+            BlockType::Table => BlockKindMask::TABLES.bits(),
+            BlockType::SceneHeading => BlockKindMask::SCENE_HEADINGS.bits(),
+            BlockType::Action => BlockKindMask::ACTION.bits(),
+            BlockType::Character => BlockKindMask::CHARACTERS.bits(),
+            BlockType::Parenthetical => BlockKindMask::PARENTHETICALS.bits(),
+            BlockType::Dialogue => BlockKindMask::DIALOGUE.bits(),
+            BlockType::Transition => BlockKindMask::TRANSITIONS.bits(),
+            BlockType::Shot => BlockKindMask::SHOTS.bits(),
+            BlockType::Divider
+            | BlockType::DocumentMetadata
+            | BlockType::Image
+            | BlockType::Video
+            | BlockType::BibliographyEntry => return false,
+        };
+        (mask.bits() & bit) != 0
     }
 
     pub fn is_case_insensitive(&self) -> bool {
@@ -188,7 +237,9 @@ impl ModelSearchState {
 
         let mut out = Vec::new();
         for (block_idx, block) in blocks.iter().enumerate() {
-            if !Self::is_searchable_kind(block.kind) {
+            if !Self::is_searchable_kind(block.kind)
+                || !Self::mask_matches_block_type(self.block_kind_mask, block.kind)
+            {
                 continue;
             }
             for caps in re.captures_iter(&block.text) {

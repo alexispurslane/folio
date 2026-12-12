@@ -259,7 +259,7 @@ impl FolioApp {
         {
             self.search.block_kind_mask = BlockKindMask::ALL;
             self.search.query_epoch = self.search.query_epoch.saturating_add(1);
-            self.search.focused_idx = Some(0);
+            self.search.focused_idx = (!self.search.query.is_empty()).then_some(0);
             self.sync_search_worker_config();
             return true;
         }

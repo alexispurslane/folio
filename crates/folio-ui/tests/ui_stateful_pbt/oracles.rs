@@ -13,14 +13,22 @@ use crate::fixtures::shared_spell_dict;
 use crate::model::{ModelBlock, ReferenceUiModel};
 use crate::search_model::NaiveMatch;
 use folio_cite::BookmarkCitation;
-use folio_core::{BlockType, DocumentBuffer, extract_document_citations};
-use folio_ui::app::{FileMenuSubmenu, FolioApp, FolioUiSnapshot, LeftDrawer};
+use folio_core::{
+    BlockData, BlockType, DocumentBuffer, ScriptElementKind, compute_script_index_uncached,
+    extract_document_citations,
+};
+use folio_spell::{DocSpellIssue, SpellIssueKind, compute_script_lints_uncached};
+use folio_typo::{TypographyConfig, format_eighths_of_page, screenplay_page_body_height_px};
+use folio_ui::app::{
+    FileMenuSubmenu, FolioApp, FolioUiSnapshot, LeftDrawer, RightDrawer, SearchScopeChoice,
+};
 use folio_ui::command_palette::PALETTE_COMMANDS;
 use folio_ui::settings::{AppSettings, MAX_RECENT_FILES};
 use folio_ui::{
-    BlockMatchRun, DocumentMapViewport, PALETTE_MAX_RESULTS, PaletteUsageEntry,
-    SearchHighlightOverlay, VIRTUAL_WINDOW_BLOCK_THRESHOLD, WordPillLru,
-    command_unavailable_reason, compute_viewport_camera_frame, rank_palette_commands,
+    BlockMatchRun, DocumentMapBlockKind, DocumentMapItemVisual, DocumentMapViewport,
+    PALETTE_MAX_RESULTS, PaletteUsageEntry, SearchHighlightOverlay, VIRTUAL_WINDOW_BLOCK_THRESHOLD,
+    WordPillLru, build_document_map, command_unavailable_reason, compute_viewport_camera_frame,
+    rank_palette_commands,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -165,7 +173,11 @@ fn model_block_to_block_data(b: &ModelBlock) -> folio_core::BlockData {
         | BlockType::Parenthetical
         | BlockType::Dialogue
         | BlockType::Transition
-        | BlockType::Shot => BlockData::script(b.kind.script_kind().expect("script kind"), &b.text),
+        | BlockType::Shot => BlockData::Script {
+            kind: b.kind.script_kind().expect("script kind"),
+            text: folio_core::BlockText::from(b.text.as_str()),
+            dual: b.dual && b.kind == BlockType::Character,
+        },
     }
 }
 
@@ -184,12 +196,14 @@ pub fn assert_app_matches_model(
 
     assert_panes_and_doc_match(&snap, model, &expected_full_blocks, ctx);
     assert_chrome_and_overlays_match(app, &snap, model, ctx);
+    assert_screenplay_invariants_and_zero_prose_chrome(app, &snap, model, ctx);
     assert_command_palette_oracle_matches(app, model, ctx);
 
     if ctx.settled {
         assert_search_oracle_matches(app, &snap, model, &expected_full_blocks, ctx);
         assert_spell_oracle_matches(app, &snap, model, &expected_authors, ctx);
         assert_citation_cache_oracle_matches(app, &snap, model, &expected_authors, ctx);
+        assert_script_index_and_timing_oracles(app, &snap, model, ctx);
         assert_doc_map_oracle_matches(app, &snap, model, &expected_full_blocks, ctx);
     }
 
@@ -370,14 +384,18 @@ fn assert_chrome_and_overlays_match(
     let open_modals = usize::from(snap.overlays.settings_open)
         + usize::from(snap.overlays.file_menu_open)
         + usize::from(app.is_citation_editor_open())
+        + usize::from(app.is_title_page_editor_open())
+        + usize::from(app.is_session_timer_popover_open())
         + usize::from(app.is_kill_ring_picker_open())
         + usize::from(app.is_command_palette_open());
     assert!(
         open_modals <= 1,
-        "step {step_idx} ({action:?}): multiple chrome modals/popovers open simultaneously (settings={}, file_menu={}, citation_editor={}, kill_ring={}, command_palette={})",
+        "step {step_idx} ({action:?}): multiple chrome modals/popovers open simultaneously (settings={}, file_menu={}, citation_editor={}, title_page={}, session_timer={}, kill_ring={}, command_palette={})",
         snap.overlays.settings_open,
         snap.overlays.file_menu_open,
         app.is_citation_editor_open(),
+        app.is_title_page_editor_open(),
+        app.is_session_timer_popover_open(),
         app.is_kill_ring_picker_open(),
         app.is_command_palette_open(),
     );
@@ -414,6 +432,10 @@ fn assert_chrome_and_overlays_match(
     assert!(
         !app.is_citation_editor_open(),
         "step {step_idx} ({action:?}): CitationEditor modal leaked open across actions"
+    );
+    assert!(
+        !app.is_title_page_editor_open(),
+        "step {step_idx} ({action:?}): TitlePageEditor modal leaked open across actions"
     );
     assert_eq!(
         snap.recent_files, model.settings.recent_files,
@@ -683,6 +705,10 @@ fn assert_search_oracle_matches(
         "step {step_idx} ({action:?}): search query diverged"
     );
     assert_eq!(
+        app.search.block_kind_mask, model.search.block_kind_mask,
+        "step {step_idx} ({action:?}): search block_kind_mask diverged"
+    );
+    assert_eq!(
         app.search.ignored_count_for(snap.active_doc_id),
         model.search.ignored_count(active_model_doc_id),
         "step {step_idx} ({action:?}): ignored match count diverged"
@@ -789,7 +815,7 @@ fn assert_spell_oracle_matches(
         *expected_authors,
         "step {step_idx} ({action:?}): SpellWorker cited_authors diverged from cited entries"
     );
-    if !shared_spell_dict().is_empty() {
+    if !shared_spell_dict().is_empty() || model.active_doc().has_script_blocks() {
         let fresh_issues = app.recompute_active_spell_issues();
         assert_eq!(
             snap.spell_issues, fresh_issues,
@@ -802,6 +828,233 @@ fn assert_spell_oracle_matches(
             );
         }
     }
+    if model.settings.spellcheck_enabled
+        && let Some(active_doc_id) = snap.active_doc_id
+        && let Some(open) = app.documents.get(&active_doc_id)
+    {
+        let doc_snap = open.doc.snapshot();
+        let expected_lints = compute_script_lints_uncached(&doc_snap);
+        let actual_lints: Vec<DocSpellIssue> = app
+            .services
+            .spell_cache
+            .doc_issues()
+            .iter()
+            .filter(|i| matches!(i.kind, SpellIssueKind::ScriptLint(_)))
+            .cloned()
+            .collect();
+        assert_eq!(
+            actual_lints, expected_lints,
+            "step {step_idx} ({action:?}): SpellWorker ScriptLint issues diverged from compute_script_lints_uncached"
+        );
+        if model.active_doc().script_block_count() == 0 {
+            assert!(
+                actual_lints.is_empty(),
+                "step {step_idx} ({action:?}): pure prose document must emit zero ScriptLint issues"
+            );
+        }
+    }
+}
+
+/// Verifies BlockSummary counters, `dual` invariants, `title_page` / `show_page_breaks` parity,
+/// and pure-prose zero-script-chrome invariants on every step.
+fn assert_screenplay_invariants_and_zero_prose_chrome(
+    app: &FolioApp,
+    snap: &FolioUiSnapshot,
+    model: &ReferenceUiModel,
+    ctx: &StepCheckCtx<'_>,
+) {
+    let step_idx = ctx.step_idx;
+    let action = ctx.action;
+    let active_model = model.active_doc();
+
+    assert_eq!(
+        app.settings.canvas_guides.show_page_breaks,
+        model.settings.canvas_guides.show_page_breaks,
+        "step {step_idx} ({action:?}): show_page_breaks diverged from model"
+    );
+    assert_eq!(
+        app.active_doc_title_page(),
+        active_model.title_page,
+        "step {step_idx} ({action:?}): active document title_page diverged from model"
+    );
+
+    for (idx, blk) in active_model.blocks.iter().enumerate() {
+        if blk.kind != BlockType::Character {
+            assert!(
+                !blk.dual,
+                "step {step_idx} ({action:?}): model block {idx} ({:?}) violated dual == false",
+                blk.kind
+            );
+        }
+    }
+
+    if let Some(active_doc_id) = snap.active_doc_id
+        && let Some(open) = app.documents.get(&active_doc_id)
+    {
+        open.doc.read(|buf| {
+            assert_eq!(
+                buf.script_block_count(),
+                active_model.script_block_count(),
+                "step {step_idx} ({action:?}): BlockSummary::script_block_count diverged from model"
+            );
+            assert_eq!(
+                buf.scene_heading_count(),
+                active_model.scene_heading_count(),
+                "step {step_idx} ({action:?}): BlockSummary::scene_heading_count diverged from model"
+            );
+            let fresh_omitted: f64 = (0..buf.block_count())
+                .filter(|&i| buf.block(i).omitted)
+                .map(|i| f64::from(buf.block(i).height()))
+                .sum();
+            assert!(
+                (buf.omitted_height_px() - fresh_omitted).abs() < 1e-3,
+                "step {step_idx} ({action:?}): BlockSummary::omitted_height_px ({}) diverged from fresh linear sum ({fresh_omitted})",
+                buf.omitted_height_px()
+            );
+            for i in 0..buf.block_count() {
+                if let BlockData::Script { kind, dual, .. } = &buf.block(i).data
+                    && *kind != ScriptElementKind::Character
+                {
+                    assert!(
+                        !*dual,
+                        "step {step_idx} ({action:?}): DocumentBuffer block {i} ({kind:?}) has illegal dual == true"
+                    );
+                }
+            }
+            for (i, m_blk) in active_model.blocks.iter().enumerate() {
+                if i < buf.block_count() {
+                    assert_eq!(
+                        buf.block(i).data.is_dual_character(),
+                        m_blk.dual,
+                        "step {step_idx} ({action:?}): dual dialogue parity diverged at block {i}"
+                    );
+                }
+            }
+        });
+    }
+
+    // Pure-prose zero-script-chrome invariant:
+    if active_model.script_block_count() == 0 {
+        assert_ne!(
+            app.effective_right_drawer(),
+            RightDrawer::Script,
+            "step {step_idx} ({action:?}): pure prose doc must never render RightDrawer::Script"
+        );
+        assert!(
+            !SearchScopeChoice::is_script_only_mask(app.search.block_kind_mask),
+            "step {step_idx} ({action:?}): pure prose doc left SearchPanelState stuck on script-only mask {:?}",
+            app.search.block_kind_mask
+        );
+        assert!(
+            !SearchScopeChoice::is_script_only_mask(model.search.block_kind_mask),
+            "step {step_idx} ({action:?}): model search left stuck on script-only mask {:?}",
+            model.search.block_kind_mask
+        );
+    }
+}
+
+/// Differential oracles for `ScriptIndexWorker` and Outline `SceneHeading` eighths-of-a-page timing.
+fn assert_script_index_and_timing_oracles(
+    app: &FolioApp,
+    snap: &FolioUiSnapshot,
+    model: &ReferenceUiModel,
+    ctx: &StepCheckCtx<'_>,
+) {
+    let step_idx = ctx.step_idx;
+    let action = ctx.action;
+    let Some(active_doc_id) = snap.active_doc_id else {
+        return;
+    };
+    let Some(open) = app.documents.get(&active_doc_id) else {
+        return;
+    };
+
+    // 1. ScriptIndex differential oracle.
+    let doc_snap = open.doc.snapshot();
+    let expected_idx = compute_script_index_uncached(active_doc_id.0, &doc_snap);
+    let cached_idx = app.services.script_cache.snapshot();
+    if model.active_doc().script_block_count() == 0 {
+        assert!(
+            cached_idx.characters.is_empty() && cached_idx.locations.is_empty(),
+            "step {step_idx} ({action:?}): ScriptIndex cache must be empty on pure prose doc"
+        );
+        assert!(expected_idx.characters.is_empty() && expected_idx.locations.is_empty());
+    } else {
+        assert_eq!(
+            cached_idx.doc_id, active_doc_id.0,
+            "step {step_idx} ({action:?}): ScriptIndex cache doc_id lagged active doc"
+        );
+        assert_eq!(
+            cached_idx.characters, expected_idx.characters,
+            "step {step_idx} ({action:?}): ScriptIndex cached characters diverged from uncached oracle"
+        );
+        assert_eq!(
+            cached_idx.locations, expected_idx.locations,
+            "step {step_idx} ({action:?}): ScriptIndex cached locations diverged from uncached oracle"
+        );
+    }
+
+    // 2. Outline SceneHeading timing differential oracle.
+    if model.active_doc().scene_heading_count() == 0 {
+        return;
+    }
+    let app_page_h = f64::from(screenplay_page_body_height_px(&app.typo));
+    let default_page_h = f64::from(screenplay_page_body_height_px(&TypographyConfig::default()));
+    open.doc.read(|buf| {
+        let total = buf.block_count();
+        let map_data = (total <= VIRTUAL_WINDOW_BLOCK_THRESHOLD)
+            .then(|| build_document_map(buf, &[], &HashMap::new()));
+        for scene_start in 0..total {
+            if buf.block(scene_start).data.script_kind() != Some(ScriptElementKind::SceneHeading) {
+                continue;
+            }
+            let scene_end = linear_scene_section_end(buf, scene_start);
+            let fresh_non_omitted: f64 = (scene_start..scene_end)
+                .filter(|&i| !buf.block(i).omitted)
+                .map(|i| f64::from(buf.block(i).height()))
+                .sum();
+            let tree_non_omitted = buf.non_omitted_height_between(scene_start, scene_end);
+            assert!(
+                (tree_non_omitted - fresh_non_omitted).abs() < 1e-3,
+                "step {step_idx} ({action:?}): non_omitted_height_between({scene_start}, {scene_end}) = {tree_non_omitted} != linear {fresh_non_omitted}"
+            );
+            assert_eq!(
+                format_eighths_of_page(tree_non_omitted, app_page_h),
+                format_eighths_of_page(fresh_non_omitted, app_page_h),
+                "step {step_idx} ({action:?}): scene {scene_start} eighths-of-a-page timing diverged"
+            );
+            if let Some(ref data) = map_data {
+                let expected_label = format_eighths_of_page(fresh_non_omitted, default_page_h);
+                match &data.blocks[scene_start].kind {
+                    DocumentMapBlockKind::SceneHeading { timing_label, .. } => {
+                        assert_eq!(
+                            timing_label, &expected_label,
+                            "step {step_idx} ({action:?}): DocumentMapData SceneHeading[{scene_start}] timing_label diverged"
+                        );
+                    }
+                    other => panic!(
+                        "step {step_idx} ({action:?}): DocumentMapData block {scene_start} expected SceneHeading, got {other:?}"
+                    ),
+                }
+            }
+        }
+    });
+}
+
+fn linear_scene_section_end(buf: &DocumentBuffer, scene_start: usize) -> usize {
+    let total = buf.block_count();
+    let mut i = scene_start + 1;
+    while i < total {
+        match &buf.block(i).data {
+            BlockData::Heading { .. } => break,
+            BlockData::Script {
+                kind: ScriptElementKind::SceneHeading,
+                ..
+            } => break,
+            _ => i += 1,
+        }
+    }
+    i
 }
 
 fn assert_citation_cache_oracle_matches(
@@ -970,6 +1223,34 @@ fn assert_doc_map_oracle_matches(
         }
         prev_block_idx = Some(item.block_idx);
         prev_y_bot = Some(item.y_bot);
+        if let DocumentMapItemVisual::SceneHeading {
+            ref timing_label, ..
+        } = item.visual
+        {
+            let total = source.block_count();
+            let mut end = item.block_idx + 1;
+            while end < total {
+                match &source.snapshot.block(end).data {
+                    BlockData::Heading { .. } => break,
+                    BlockData::Script {
+                        kind: ScriptElementKind::SceneHeading,
+                        ..
+                    } => break,
+                    _ => end += 1,
+                }
+            }
+            let fresh_non_omitted: f64 = (item.block_idx..end)
+                .filter(|&i| !source.snapshot.block(i).omitted)
+                .map(|i| f64::from(source.snapshot.block(i).height()))
+                .sum();
+            let expected_label =
+                format_eighths_of_page(fresh_non_omitted, source.script_page_body_height_px);
+            assert_eq!(
+                timing_label, &expected_label,
+                "step {step_idx} ({action:?}): live DocumentMapItemVisual::SceneHeading[{}] timing_label diverged",
+                item.block_idx
+            );
+        }
     }
 
     if !expected_full_blocks.is_empty() {
