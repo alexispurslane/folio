@@ -458,6 +458,7 @@ impl DocumentBuffer {
     }
 
     pub(super) fn splice_blocks_with_undo(&mut self, spec: SpliceBlocksOp) -> EditOutcome {
+        let cursor_before = self.clamp_pos(spec.cursor_before);
         self.undo_cursor = None;
         self.redo_indices.clear();
 
@@ -504,7 +505,7 @@ impl DocumentBuffer {
                 removed,
                 inserted,
             },
-            cursor_before: self.clamp_pos(spec.cursor_before),
+            cursor_before,
             cursor_after: clamped_after,
         });
 

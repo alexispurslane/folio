@@ -2462,30 +2462,66 @@ fn run_verify_adaptive_metadata_card(app: &mut FolioApp, step: usize) {
 
 fn run_insert_block_via_edge_bar(app: &mut FolioApp, step: usize, top_edge: bool) {
     dismiss_overlays_via_ui(app);
-    let (pid, cb) = ensure_wide_focused_canvas_for_popup(app);
+    let (_pid, cb) = ensure_wide_focused_canvas_for_popup(app);
+    if cb.width < 360.0 || cb.height < 420.0 {
+        return;
+    }
     let before = app.inspect_ui_state();
     let Some(first_block) = before.active_doc_blocks.first().cloned() else {
         return;
     };
+    if first_block.0 == BlockType::BibliographyEntry {
+        return;
+    }
     let orig_id0 = before.active_doc_block_ids[0];
+    let prose_x = ((cb.width - 300.0) * 0.5).max(56.0);
+    let prose_w = (cb.width - prose_x - 32.0).clamp(180.0, 560.0);
     let rect0 = VisibleBlockRect {
         block_idx: 0,
         block_type: first_block.0,
-        x: 60.0,
-        y: 48.0,
-        width: (cb.width - 120.0).clamp(220.0, 560.0),
-        height: 44.0,
+        x: prose_x,
+        y: 28.0,
+        width: prose_w,
+        height: 40.0,
         content_indent_x: 0.0,
         content_top_pad_y: 0.0,
-        grip_y: 48.0,
+        grip_y: 32.0,
     };
-    app.set_visible_blocks_for_tests(vec![rect0], cb.width, cb.height);
-    let _ = app.update(Message::Document(DocumentSignal::HoverChanged {
-        pane_id: pid.0,
-        hovered: Some(rect0),
-        hover_top_edge: top_edge,
-        pointer_window_y: if top_edge { 52.0 } else { 86.0 },
-    }));
+    let mut visible = vec![rect0];
+    if let Some((second_bt, _)) = before.active_doc_blocks.get(1) {
+        visible.push(VisibleBlockRect {
+            block_idx: 1,
+            block_type: *second_bt,
+            x: prose_x,
+            y: 68.0,
+            width: prose_w,
+            height: 40.0,
+            content_indent_x: 0.0,
+            content_top_pad_y: 0.0,
+            grip_y: 72.0,
+        });
+    }
+    app.set_visible_blocks_for_tests(visible, cb.width, cb.height);
+
+    let hover_local_y = if top_edge {
+        if step.is_multiple_of(2) {
+            rect0.y - 8.0
+        } else {
+            rect0.y + 6.0
+        }
+    } else {
+        rect0.y + rect0.height - 6.0
+    };
+    let hover_pt = Point::new(cb.x + rect0.x + rect0.width * 0.5, cb.y + hover_local_y);
+    let hover_msgs: Vec<Message> = {
+        let mut sim = build_sim(app);
+        sim.point_at(hover_pt);
+        let _ = sim.simulate([Event::Mouse(mouse::Event::CursorMoved {
+            position: hover_pt,
+        })]);
+        sim.into_messages().collect()
+    };
+    apply_messages(app, hover_msgs);
 
     let (expected_id, hidden_id, expected_idx) = if top_edge {
         ("block-insert-bar-top", "block-insert-bar-bottom", 0usize)
@@ -2494,13 +2530,48 @@ fn run_insert_block_via_edge_bar(app: &mut FolioApp, step: usize, top_edge: bool
     };
     {
         let mut sim = build_sim(app);
+        let bar_bounds = sim
+            .find(iced_test::selector::id(expected_id))
+            .unwrap_or_else(|e| {
+                panic!(
+                    "step {step}: expected {expected_id} when hovering block 0 (top_edge={top_edge}): {e:?}"
+                )
+            })
+            .bounds();
         assert!(
             sim.find(iced_test::selector::id(hidden_id)).is_err(),
             "step {step}: {hidden_id} must stay hidden while {expected_id} is active"
         );
+        let block0_mid_y = cb.y + rect0.y + rect0.height * 0.5;
+        if top_edge {
+            assert!(
+                bar_bounds.center_y() < block0_mid_y,
+                "step {step}: top + bar ({bar_bounds:?}) must sit above block 0 midpoint ({block0_mid_y})"
+            );
+        } else {
+            assert!(
+                bar_bounds.center_y() > block0_mid_y,
+                "step {step}: bottom + bar ({bar_bounds:?}) must sit below block 0 midpoint ({block0_mid_y})"
+            );
+        }
     }
-    click_id_through_view(app, expected_id)
-        .unwrap_or_else(|e| panic!("step {step}: clicking {expected_id} failed: {e:?}"));
+    let open_msgs: Vec<Message> = {
+        let mut sim = build_sim(app);
+        let target = sim
+            .find(iced_test::selector::id(expected_id))
+            .unwrap_or_else(|e| panic!("step {step}: find {expected_id} failed: {e:?}"));
+        let bounds = target.bounds();
+        sim.point_at(bounds.center());
+        let _ = sim.simulate(iced_test::simulator::click());
+        sim.into_messages().collect()
+    };
+    assert!(
+        open_msgs
+            .iter()
+            .any(|m| matches!(m, Message::OpenInsertPicker(_, idx, _, _) if *idx == expected_idx)),
+        "step {step}: clicking {expected_id} must emit OpenInsertPicker(insert_at={expected_idx}), got {open_msgs:?}"
+    );
+    apply_messages(app, open_msgs);
 
     let pick_msgs: Vec<Message> = {
         let mut sim = build_sim(app);
@@ -2520,6 +2591,11 @@ fn run_insert_block_via_edge_bar(app: &mut FolioApp, step: usize, top_edge: bool
         after.active_doc_blocks[expected_idx].0,
         BlockType::Quote,
         "step {step}: Quote inserted via {expected_id} must land at index {expected_idx}"
+    );
+    assert_eq!(
+        app.active_tab_cursor_and_mark().map(|(c, _)| c),
+        Some(DocPos::new(expected_idx, 0)),
+        "step {step}: cursor must move to ({expected_idx}, 0) after insert"
     );
     let shifted_idx = if top_edge { 1 } else { 0 };
     assert_eq!(
@@ -2843,6 +2919,29 @@ fn mid_word_heading_edit_keeps_outline_and_doc_map_in_sync_across_typography_cha
             test_padding_click: false,
         },
         ViewInteraction::ClickCitationsDefaultPlacement(BibliographyPlacement::Bibliography),
+    ];
+    replay_layer2_interactions(&interactions);
+}
+
+#[test]
+fn layer2_hover_insert_bar_stays_clickable_after_split_and_margin_comment() {
+    let interactions = vec![
+        ViewInteraction::DragSecondTabOntoDropZone {
+            target_pane_slot: 0,
+            zone: SimDropZone::Right,
+        },
+        ViewInteraction::FlagBlockAndEditMarginComment(0),
+        ViewInteraction::InsertBlockViaEdgeBar { top_edge: false },
+    ];
+    replay_layer2_interactions(&interactions);
+}
+
+#[test]
+fn layer2_top_of_doc_hover_bar_inserts_at_zero_and_bottom_bar_inserts_at_one() {
+    let interactions = vec![
+        ViewInteraction::InsertBlockViaEdgeBar { top_edge: true },
+        ViewInteraction::InsertBlockViaEdgeBar { top_edge: true },
+        ViewInteraction::InsertBlockViaEdgeBar { top_edge: false },
     ];
     replay_layer2_interactions(&interactions);
 }

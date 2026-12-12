@@ -3934,3 +3934,53 @@ fn block_menu_convert_to_metadata_when_singleton_exists_clears_block_selection()
     });
 }
 
+#[test]
+fn insert_at_zero_shifts_annotated_block_zero_and_ctrl_z_restores_cursor_and_ids() {
+    use folio_core::{BlockFlags, DocPos, Key, KeyStroke, Modifiers};
+    use folio_ui::app::BlockFlagAction;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let doc_path = tmp.path().join("top_insert.md");
+    fs::write(&doc_path, "# Opening\n\nSecond paragraph.").expect("write doc");
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![doc_path]);
+    let pane = app.workspace.focused_pane;
+
+    // Annotate block 0 and place cursor inside block 0.
+    let _ = app.update(Message::BlockFlag(BlockFlagAction::ToggleFlag {
+        pane_id: pane,
+        block_idx: 0,
+        flag: BlockFlags::TODO,
+    }));
+    app.set_active_cursor_and_mark(DocPos::new(0, 4), None);
+    let before = app.inspect_ui_state();
+    let orig_ids = before.active_doc_block_ids.clone();
+
+    // Insert a new SceneHeading at index 0.
+    let _ = app.update(Message::InsertBlockType(pane, 0, BlockType::SceneHeading));
+    let after = app.inspect_ui_state();
+    assert_eq!(
+        after.active_doc_blocks.len(),
+        before.active_doc_blocks.len() + 1
+    );
+    assert_eq!(after.active_doc_blocks[0].0, BlockType::SceneHeading);
+    assert_eq!(after.active_doc_blocks[1], before.active_doc_blocks[0]);
+    assert_eq!(after.active_doc_block_ids[1..], orig_ids[..]);
+    assert!(after.active_doc_block_annotations[1].has_flag(BlockFlags::TODO));
+    assert_eq!(
+        app.active_tab_cursor_and_mark().map(|(c, _)| c),
+        Some(DocPos::new(0, 0))
+    );
+
+    // Ctrl+Z removes inserted block 0 and restores original block 0, its BlockId, flag, and cursor.
+    app.dispatch_editor_key_stroke(KeyStroke::new(Key::Char('z'), Modifiers::CTRL));
+    let undone = app.inspect_ui_state();
+    assert_eq!(undone.active_doc_blocks, before.active_doc_blocks);
+    assert_eq!(undone.active_doc_block_ids, orig_ids);
+    assert!(undone.active_doc_block_annotations[0].has_flag(BlockFlags::TODO));
+    assert_eq!(
+        app.active_tab_cursor_and_mark().map(|(c, _)| c),
+        Some(DocPos::new(0, 4))
+    );
+}
+
+

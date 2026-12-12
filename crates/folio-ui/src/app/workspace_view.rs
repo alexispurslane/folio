@@ -189,8 +189,8 @@ impl FolioApp {
         let layers = stack![
             media_stack.width(Length::Fill).height(Length::Fill),
             metadata_layer,
-            hover_stack.width(Length::Fill).height(Length::Fill),
             margin_comments_layer,
+            hover_stack.width(Length::Fill).height(Length::Fill),
             popups_stack,
         ];
 
