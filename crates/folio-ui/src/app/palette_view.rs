@@ -1,6 +1,6 @@
 //! Spotlight-style Command Palette state, smart panel toggles, action dispatch, and overlay UI.
 
-use super::{FolioApp, LeftDrawer, Message, RightDrawer, SearchPanelMode};
+use super::{ActiveOverlay, FolioApp, LeftDrawer, Message, RightDrawer, SearchPanelMode};
 use crate::command_palette::{
     PaletteCommandId, PaletteContext, PaletteHotkey, PaletteMatch, PaletteMessage, PaletteNavKey,
     PanelTarget, command_to_message, command_unavailable_reason, rank_palette_commands,
@@ -99,7 +99,7 @@ impl FolioApp {
             PaletteMessage::Close => self.close_command_palette(),
             PaletteMessage::Hotkey(hotkey) => self.handle_palette_hotkey(hotkey),
             PaletteMessage::QueryChanged(query) => {
-                if let Some(ref mut palette) = self.command_palette {
+                if let Some(palette) = self.overlay.as_command_palette_mut() {
                     palette.query = query;
                     palette.selected = 0;
                 }
@@ -115,13 +115,12 @@ impl FolioApp {
     }
 
     fn open_command_palette(&mut self) -> Task<Message> {
-        self.dismiss_all_modals_and_popups();
-        self.command_palette = Some(CommandPaletteState::default());
+        self.open_overlay(ActiveOverlay::CommandPalette(CommandPaletteState::default()));
         self.focus_chrome_input("command-palette-input")
     }
 
     fn close_command_palette(&mut self) -> Task<Message> {
-        self.command_palette = None;
+        self.overlay.close_command_palette();
         self.focus_editor()
     }
 
@@ -133,7 +132,7 @@ impl FolioApp {
         if !matches_mode {
             return Task::none();
         }
-        if self.command_palette.is_some() {
+        if self.overlay.is_command_palette() {
             self.close_command_palette()
         } else {
             self.open_command_palette()
@@ -141,7 +140,7 @@ impl FolioApp {
     }
 
     fn handle_palette_nav(&mut self, nav: PaletteNavKey) -> Task<Message> {
-        let Some(ref palette) = self.command_palette else {
+        let Some(palette) = self.overlay.as_command_palette() else {
             return self.handle_block_picker_nav(nav);
         };
         if nav == PaletteNavKey::Cancel {
@@ -158,7 +157,7 @@ impl FolioApp {
         if count == 0 {
             return Task::none();
         }
-        if let Some(ref mut palette) = self.command_palette {
+        if let Some(palette) = self.overlay.as_command_palette_mut() {
             debug_assert!(palette.selected < count);
             palette.selected = step_selection(palette.selected, count, nav);
         }
@@ -167,45 +166,49 @@ impl FolioApp {
 
     fn handle_block_picker_nav(&mut self, nav: PaletteNavKey) -> Task<Message> {
         if nav == PaletteNavKey::Cancel {
-            self.insert_picker = None;
-            self.block_menu = None;
+            self.overlay.close_insert_picker();
+            self.overlay.close_block_menu();
             return self.focus_editor();
         }
         let now = self.palette_now_secs();
-        if let Some(ref mut picker) = self.insert_picker {
-            if picker.query.trim().is_empty() {
-                return Task::none();
+        match &mut self.overlay {
+            ActiveOverlay::InsertPicker(picker) => {
+                if picker.query.trim().is_empty() {
+                    return Task::none();
+                }
+                let count = crate::block_picker::rank_block_types(
+                    folio_core::BlockType::insertable_all(),
+                    &picker.query,
+                    &self.block_type_usage,
+                    now,
+                )
+                .len();
+                if count > 0 {
+                    picker.selected = step_selection(picker.selected.min(count - 1), count, nav);
+                }
             }
-            let count = crate::block_picker::rank_block_types(
-                folio_core::BlockType::insertable_all(),
-                &picker.query,
-                &self.block_type_usage,
-                now,
-            )
-            .len();
-            if count > 0 {
-                picker.selected = step_selection(picker.selected.min(count - 1), count, nav);
+            ActiveOverlay::BlockMenu(menu) => {
+                if menu.query.trim().is_empty() {
+                    return Task::none();
+                }
+                let count = crate::block_picker::rank_block_types(
+                    folio_core::BlockType::convertible_all(),
+                    &menu.query,
+                    &self.block_type_usage,
+                    now,
+                )
+                .len();
+                if count > 0 {
+                    menu.selected = step_selection(menu.selected.min(count - 1), count, nav);
+                }
             }
-        } else if let Some(ref mut menu) = self.block_menu {
-            if menu.query.trim().is_empty() {
-                return Task::none();
-            }
-            let count = crate::block_picker::rank_block_types(
-                folio_core::BlockType::convertible_all(),
-                &menu.query,
-                &self.block_type_usage,
-                now,
-            )
-            .len();
-            if count > 0 {
-                menu.selected = step_selection(menu.selected.min(count - 1), count, nav);
-            }
+            _ => {}
         }
         Task::none()
     }
 
     fn submit_selected_palette_command(&mut self) -> Task<Message> {
-        let Some(ref palette) = self.command_palette else {
+        let Some(palette) = self.overlay.as_command_palette() else {
             return Task::none();
         };
         let ctx = self.palette_context();
@@ -230,7 +233,7 @@ impl FolioApp {
         if command_unavailable_reason(id, &ctx).is_some() {
             return Task::none();
         }
-        self.command_palette = None;
+        self.overlay.close_command_palette();
         let now = self.palette_now_secs();
         record_palette_usage(&mut self.palette_usage, id, now);
         self.persist_settings();

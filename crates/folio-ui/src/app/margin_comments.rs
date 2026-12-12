@@ -16,7 +16,7 @@
 //!   into the elevated floating chain summary cards on hover or the full chain on click.
 
 use super::widgets::truncate;
-use super::{FolioApp, Message};
+use super::{ActiveOverlay, FolioApp, Message};
 use crate::doc_widget::UnclampedPin;
 use crate::kit;
 use crate::render_list::{DOCUMENT_TOP_PADDING_PX, VisibleBlockRect};
@@ -738,7 +738,7 @@ impl FolioApp {
             BlockFlagAction::DeleteChainTurn(cidx) => self.delete_chain_turn(cidx),
             BlockFlagAction::CancelTurnEdit => {
                 let default_author = self.author_profile.default_comment_author();
-                if let Some(ref mut ed) = self.comment_editor {
+                if let Some(ed) = self.overlay.as_comment_editor_mut() {
                     ed.editing_idx = None;
                     ed.author = default_author;
                     ed.content = text_editor::Content::new();
@@ -746,19 +746,19 @@ impl FolioApp {
                 self.focus_popup_input(MARGIN_COMMENT_INPUT_ID)
             }
             BlockFlagAction::CommentEditorAction(ed_action) => {
-                if let Some(ref mut ed) = self.comment_editor {
+                if let Some(ed) = self.overlay.as_comment_editor_mut() {
                     ed.content.perform(ed_action);
                 }
                 Task::none()
             }
             BlockFlagAction::CommentDraftChanged(draft) => {
-                if let Some(ref mut ed) = self.comment_editor {
+                if let Some(ed) = self.overlay.as_comment_editor_mut() {
                     ed.content = text_editor::Content::with_text(&draft);
                 }
                 Task::none()
             }
             BlockFlagAction::CommentAuthorChanged(author) => {
-                if let Some(ref mut ed) = self.comment_editor {
+                if let Some(ed) = self.overlay.as_comment_editor_mut() {
                     ed.author = author;
                 }
                 Task::none()
@@ -766,7 +766,7 @@ impl FolioApp {
             BlockFlagAction::SaveComment => self.save_margin_comment_editor(),
             BlockFlagAction::DeleteComment => self.delete_margin_comment_editor(),
             BlockFlagAction::CloseCommentEditor => {
-                self.comment_editor = None;
+                self.overlay.close_comment_editor();
                 self.focus_editor()
             }
             BlockFlagAction::HoverDeck(hovered) => {
@@ -782,7 +782,7 @@ impl FolioApp {
         block_idx: usize,
         flag: BlockFlags,
     ) -> Task<Message> {
-        self.block_menu = None;
+        self.overlay.close_block_menu();
         self.workspace.focused_pane = pane_id;
         let Some(tab_entry) = self.workspace.active_tab_of(pane_id).cloned() else {
             return Task::none();
@@ -853,9 +853,6 @@ impl FolioApp {
         comment_idx: Option<usize>,
         default_flags: BlockFlags,
     ) -> Task<Message> {
-        self.block_menu = None;
-        self.insert_picker = None;
-        self.context_menu = None;
         self.workspace.focused_pane = pane_id;
         let block_id = self.resolve_block_id(pane_id, block_idx).unwrap_or(0);
         let (editing_idx, flags, author, content) = if let Some(idx) = comment_idx
@@ -876,7 +873,7 @@ impl FolioApp {
             )
         };
 
-        self.comment_editor = Some(CommentEditorState {
+        self.open_overlay(ActiveOverlay::CommentEditor(Box::new(CommentEditorState {
             pane_id,
             block_id,
             block_idx,
@@ -884,14 +881,14 @@ impl FolioApp {
             flags,
             author,
             content,
-        });
+        })));
         self.focus_popup_input(MARGIN_COMMENT_INPUT_ID)
     }
 
     fn begin_editing_chain_turn(&mut self, cidx: usize) -> Task<Message> {
         let Some((pane_id, block_id, flags)) = self
-            .comment_editor
-            .as_ref()
+            .overlay
+            .as_comment_editor()
             .map(|ed| (ed.pane_id, ed.block_id, ed.flags))
         else {
             return Task::none();
@@ -902,7 +899,7 @@ impl FolioApp {
         if c.flags != flags {
             return Task::none();
         }
-        if let Some(ref mut ed) = self.comment_editor {
+        if let Some(ed) = self.overlay.as_comment_editor_mut() {
             ed.editing_idx = Some(cidx);
             ed.author = c.author.unwrap_or_default();
             ed.content = text_editor::Content::with_text(&c.text.to_string());
@@ -912,8 +909,8 @@ impl FolioApp {
 
     fn delete_chain_turn(&mut self, cidx: usize) -> Task<Message> {
         let Some((pane_id, block_id, hint_idx, flags)) = self
-            .comment_editor
-            .as_ref()
+            .overlay
+            .as_comment_editor()
             .map(|ed| (ed.pane_id, ed.block_id, ed.block_idx, ed.flags))
         else {
             return Task::none();
@@ -936,11 +933,11 @@ impl FolioApp {
             return Task::none();
         }
         if remaining_in_chain == 0 {
-            self.comment_editor = None;
+            self.overlay.close_comment_editor();
             return self.focus_editor();
         }
         let default_author = self.author_profile.default_comment_author();
-        if let Some(ref mut ed) = self.comment_editor {
+        if let Some(ed) = self.overlay.as_comment_editor_mut() {
             match ed.editing_idx {
                 Some(e) if e == cidx => {
                     ed.editing_idx = None;
@@ -987,7 +984,7 @@ impl FolioApp {
     }
 
     fn save_margin_comment_editor(&mut self) -> Task<Message> {
-        let Some(ed) = self.comment_editor.take() else {
+        let Some(ed) = self.overlay.take_comment_editor() else {
             return Task::none();
         };
         let body = ed.content.text().replace("\r\n", "\n");
@@ -1009,7 +1006,7 @@ impl FolioApp {
     }
 
     fn delete_margin_comment_editor(&mut self) -> Task<Message> {
-        let Some(ed) = self.comment_editor.take() else {
+        let Some(ed) = self.overlay.take_comment_editor() else {
             return Task::none();
         };
         let _ = self.mutate_comment_block(ed.pane_id, |doc, cur| {
@@ -1047,8 +1044,8 @@ impl FolioApp {
                 continue;
             }
             let editing_this = self
-                .comment_editor
-                .as_ref()
+                .overlay
+                .as_comment_editor()
                 .is_some_and(|e| e.pane_id == pane_id && e.block_id == anchor.block_id);
             if editing_this {
                 next_min_y = anchor.block_y.max(next_min_y) + 180.0;

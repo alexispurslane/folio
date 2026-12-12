@@ -4,8 +4,8 @@
 use super::citations_ops::StoreWriteOp;
 use super::widgets::{open_url_in_browser, truncate};
 use super::{
-    BlockDragState, BlockMenuState, CitationEditorState, FolioApp, InsertPickerState, Message,
-    RightDrawer,
+    ActiveDrag, ActiveOverlay, BlockDragState, BlockMenuState, CitationEditorState, FolioApp,
+    InsertPickerState, Message, RightDrawer,
 };
 use crate::block_picker::{
     BLOCK_MENU_SEARCH_ID, INSERT_PICKER_SEARCH_ID, rank_block_types, record_block_type_usage,
@@ -341,27 +341,24 @@ impl FolioApp {
             Message::OpenInsertPicker(pane_id, after_block, x, y) => {
                 let pane_changed = self.workspace.focused_pane != pane_id;
                 self.workspace.focused_pane = pane_id;
-                self.block_menu = None;
-                self.context_menu = None;
-                self.autocomplete = None;
                 if pane_changed {
                     self.sync_active_document_views();
                 }
-                self.insert_picker = Some(InsertPickerState {
+                self.open_overlay(ActiveOverlay::InsertPicker(InsertPickerState {
                     pane_id,
                     after_block,
                     x,
                     y,
                     query: String::new(),
                     selected: 0,
-                });
+                }));
                 self.focus_popup_input(INSERT_PICKER_SEARCH_ID)
             }
             Message::BlockPickerQueryChanged(query) => {
-                if let Some(ref mut picker) = self.insert_picker {
+                if let Some(picker) = self.overlay.as_insert_picker_mut() {
                     picker.query = query;
                     picker.selected = 0;
-                } else if let Some(ref mut menu) = self.block_menu {
+                } else if let Some(menu) = self.overlay.as_block_menu_mut() {
                     menu.query = query;
                     menu.selected = 0;
                     menu.open_submenu = None;
@@ -389,15 +386,15 @@ impl FolioApp {
             Message::BlockDragRelease => self.handle_block_drag_release(),
             Message::DeleteSelectedBlocks => {
                 let (pane_id, fallback_idx) = self
-                    .block_menu
-                    .as_ref()
+                    .overlay
+                    .as_block_menu()
                     .map_or((self.workspace.focused_pane, 0), |m| {
                         (m.pane_id, m.block_idx)
                     });
                 self.update(Message::BlockMenuDelete(pane_id, fallback_idx))
             }
             Message::BlockMenuConvert(pane_id, block_idx, target_type) => {
-                self.block_menu = None;
+                self.overlay.close_block_menu();
                 self.record_block_type_choice(target_type);
                 let focus_task = self.focus_editor();
                 let op_task = self.apply_block_menu_op(pane_id, block_idx, |doc, targets, cur| {
@@ -407,7 +404,7 @@ impl FolioApp {
                 Task::batch([focus_task, op_task])
             }
             Message::BlockMenuDuplicate(pane_id, block_idx) => {
-                self.block_menu = None;
+                self.overlay.close_block_menu();
                 let focus_task = self.focus_editor();
                 let op_task = self.apply_block_menu_op(pane_id, block_idx, |doc, targets, cur| {
                     doc.duplicate_blocks(targets, cur).new_cursor
@@ -415,7 +412,7 @@ impl FolioApp {
                 Task::batch([focus_task, op_task])
             }
             Message::BlockMenuDelete(pane_id, block_idx) => {
-                self.block_menu = None;
+                self.overlay.close_block_menu();
                 self.hovered_block = None;
                 let focus_task = self.focus_editor();
                 let op_task = self.apply_block_menu_op(pane_id, block_idx, |doc, targets, cur| {
@@ -466,7 +463,7 @@ impl FolioApp {
 
     fn submit_block_picker(&mut self) -> Task<Message> {
         let now = self.palette_now_secs();
-        if let Some(picker) = self.insert_picker.as_ref() {
+        if let Some(picker) = self.overlay.as_insert_picker() {
             if picker.query.trim().is_empty() {
                 return Task::none();
             }
@@ -483,7 +480,7 @@ impl FolioApp {
             let (pane_id, after_block) = (picker.pane_id, picker.after_block);
             return self.insert_block_type(pane_id, after_block, bt);
         }
-        if let Some(menu) = self.block_menu.as_ref() {
+        if let Some(menu) = self.overlay.as_block_menu() {
             if menu.query.trim().is_empty() {
                 return Task::none();
             }
@@ -508,7 +505,7 @@ impl FolioApp {
         after_block: usize,
         block_type: BlockType,
     ) -> Task<Message> {
-        self.insert_picker = None;
+        self.overlay.close_insert_picker();
         if block_type == BlockType::DocumentMetadata && self.pane_has_metadata_block(pane_id) {
             self.status_toast = "This document already has a Metadata block".into();
             return self.focus_editor();
@@ -597,21 +594,18 @@ impl FolioApp {
     ) -> Task<Message> {
         let pane_changed = self.workspace.focused_pane != pane_id;
         self.workspace.focused_pane = pane_id;
-        self.insert_picker = None;
-        self.context_menu = None;
-        self.autocomplete = None;
         if pane_changed {
             self.sync_active_document_views();
         }
         if self.input.shift_held {
             self.toggle_shift_block_selection(pane_id, block_idx, anchor_x, anchor_y);
-            return if self.block_menu.is_some() {
+            return if self.overlay.is_block_menu() {
                 self.focus_popup_input(BLOCK_MENU_SEARCH_ID)
             } else {
                 Task::none()
             };
         }
-        self.block_menu = None;
+        self.dismiss_pane_popups();
         let start_wy = self
             .workspace
             .active_tab_of(pane_id)
@@ -625,7 +619,7 @@ impl FolioApp {
                 }
             })
             .unwrap_or(anchor_y + 48.0);
-        self.block_drag = Some(BlockDragState {
+        self.drag = ActiveDrag::Block(BlockDragState {
             pane_id,
             from_block: block_idx,
             anchor_x,
@@ -635,6 +629,7 @@ impl FolioApp {
             drop_idx: block_idx,
             drop_indicator_y: None,
         });
+        self.hovered_drop = None;
         Task::none()
     }
 
@@ -645,48 +640,55 @@ impl FolioApp {
         anchor_x: f32,
         anchor_y: f32,
     ) {
-        let Some(tab_entry) = self.workspace.active_tab_of(pane_id) else {
-            return;
-        };
-        let Some(tab_arc) = self.tab_models.get(&tab_entry.tab_id) else {
-            return;
-        };
-        let Ok(mut tab) = tab_arc.lock() else {
-            return;
-        };
-        if tab.selected_blocks.contains(&block_idx) {
-            tab.selected_blocks.remove(&block_idx);
-        } else {
-            tab.selected_blocks.insert(block_idx);
-        }
-        tab.session.clear_selection();
-        let anchor_blk = if tab.selected_blocks.contains(&block_idx) {
-            Some(block_idx)
-        } else {
-            tab.selected_blocks.iter().next_back().copied()
-        };
-        self.block_menu = anchor_blk.map(|blk| {
-            let (mx, my) = tab
-                .visible_blocks
-                .iter()
-                .find(|br| br.block_idx == blk)
-                .map_or((anchor_x, anchor_y), |br| {
-                    ((br.x - 4.0).max(44.0), br.grip_y.max(16.0))
-                });
-            BlockMenuState {
-                pane_id,
-                block_idx: blk,
-                x: mx,
-                y: my,
-                query: String::new(),
-                selected: 0,
-                open_submenu: None,
+        let next_menu = {
+            let Some(tab_entry) = self.workspace.active_tab_of(pane_id) else {
+                return;
+            };
+            let Some(tab_arc) = self.tab_models.get(&tab_entry.tab_id) else {
+                return;
+            };
+            let Ok(mut tab) = tab_arc.lock() else {
+                return;
+            };
+            if tab.selected_blocks.contains(&block_idx) {
+                tab.selected_blocks.remove(&block_idx);
+            } else {
+                tab.selected_blocks.insert(block_idx);
             }
-        });
+            tab.session.clear_selection();
+            let anchor_blk = if tab.selected_blocks.contains(&block_idx) {
+                Some(block_idx)
+            } else {
+                tab.selected_blocks.iter().next_back().copied()
+            };
+            anchor_blk.map(|blk| {
+                let (mx, my) = tab
+                    .visible_blocks
+                    .iter()
+                    .find(|br| br.block_idx == blk)
+                    .map_or((anchor_x, anchor_y), |br| {
+                        ((br.x - 4.0).max(44.0), br.grip_y.max(16.0))
+                    });
+                BlockMenuState {
+                    pane_id,
+                    block_idx: blk,
+                    x: mx,
+                    y: my,
+                    query: String::new(),
+                    selected: 0,
+                    open_submenu: None,
+                }
+            })
+        };
+        if let Some(menu) = next_menu {
+            self.open_overlay(ActiveOverlay::BlockMenu(menu));
+        } else {
+            self.overlay.close_block_menu();
+        }
     }
 
     fn handle_block_drag_move(&mut self, window_y: f32) {
-        let Some(ref mut drag) = self.block_drag else {
+        let Some(drag) = self.drag.as_block_mut() else {
             return;
         };
         if (window_y - drag.start_window_y).abs() > 6.0 {
@@ -706,7 +708,7 @@ impl FolioApp {
     }
 
     fn handle_block_drag_release(&mut self) -> Task<Message> {
-        let Some(drag) = self.block_drag.take() else {
+        let Some(drag) = self.drag.take_block() else {
             return Task::none();
         };
         if !drag.moved {
@@ -720,7 +722,7 @@ impl FolioApp {
                 }
                 tab.session.clear_selection();
             }
-            self.block_menu = Some(BlockMenuState {
+            self.open_overlay(ActiveOverlay::BlockMenu(BlockMenuState {
                 pane_id: drag.pane_id,
                 block_idx: drag.from_block,
                 x: drag.anchor_x,
@@ -728,7 +730,7 @@ impl FolioApp {
                 query: String::new(),
                 selected: 0,
                 open_submenu: None,
-            });
+            }));
             return self.focus_popup_input(BLOCK_MENU_SEARCH_ID);
         }
         let Some(tab_entry) = self.workspace.active_tab_of(drag.pane_id).cloned() else {
@@ -806,7 +808,7 @@ impl FolioApp {
             Message::ContextCut => self.run_context_command(EditorCommand::KillRegion, true),
             Message::ContextCopy => self.run_context_command(EditorCommand::CopyRegion, false),
             Message::ContextPaste => {
-                self.context_menu = None;
+                self.overlay.close_context_menu();
                 Task::batch([
                     self.focus_editor(),
                     clipboard::read().map(Message::ContextPasteReady),
@@ -820,7 +822,7 @@ impl FolioApp {
             Message::ContextRedo => self.run_context_command(EditorCommand::Redo, true),
             Message::ContextInsertCitation => self.insert_citation_trigger_in_focused_pane(),
             Message::ContextOpenLink(pane_id, target) => {
-                self.context_menu = None;
+                self.overlay.close_context_menu();
                 self.handle_link_activated(pane_id, &target)
             }
             _ => Task::none(),
@@ -882,7 +884,7 @@ impl FolioApp {
         match message {
             Message::AcceptAutocompleteIndex(idx) => self.accept_autocomplete(idx),
             Message::CloseAutocomplete => {
-                self.autocomplete = None;
+                self.overlay.close_autocomplete();
                 Task::none()
             }
             Message::TriggerEnrich(cite_key) => self.spawn_enrichment(&cite_key, None),
@@ -891,11 +893,11 @@ impl FolioApp {
             }
             Message::OpenCitationEditor(cite_key) => self.open_citation_editor(cite_key),
             Message::CloseCitationEditor => {
-                self.editing_citation = None;
+                self.overlay.close_citation_editor();
                 self.focus_editor()
             }
             Message::EnrichFromEditor => {
-                if let Some(ref mut ed) = self.editing_citation {
+                if let Some(ed) = self.overlay.as_citation_editor_mut() {
                     ed.enriching = true;
                     let key = ed.cite_key.clone();
                     let doi_override =
@@ -928,7 +930,7 @@ impl FolioApp {
     }
 
     fn update_citation_editor_field(&mut self, message: Message) {
-        let Some(ref mut ed) = self.editing_citation else {
+        let Some(ed) = self.overlay.as_citation_editor_mut() else {
             return;
         };
         match message {
@@ -952,14 +954,14 @@ impl FolioApp {
         cite_key: String,
         result: Result<MetadataUpdate, String>,
     ) -> Task<Message> {
-        if let Some(ref mut ed) = self.editing_citation
+        if let Some(ed) = self.overlay.as_citation_editor_mut()
             && ed.cite_key == cite_key
         {
             ed.enriching = false;
         }
         match result {
             Ok(patch) => {
-                if let Some(ref mut ed) = self.editing_citation
+                if let Some(ed) = self.overlay.as_citation_editor_mut()
                     && ed.cite_key == cite_key
                 {
                     apply_patch_to_citation_editor(ed, &patch);
@@ -989,23 +991,24 @@ impl FolioApp {
 
     fn open_citation_editor(&mut self, cite_key: String) -> Task<Message> {
         if let Some(cite) = self.search_index.load().get_by_key(&cite_key).cloned() {
-            self.dismiss_all_modals_and_popups();
-            self.editing_citation = Some(CitationEditorState {
-                cite_key: cite.cite_key,
-                url: cite.url,
-                title: cite.title,
-                authors: cite.authors.join("; "),
-                date: cite.date.unwrap_or_default(),
-                accessed_at: cite.accessed_at,
-                entry_type: cite.entry_type,
-                container_title: cite.container_title.unwrap_or_default(),
-                publisher: cite.publisher.unwrap_or_default(),
-                volume: cite.volume.unwrap_or_default(),
-                issue: cite.issue.unwrap_or_default(),
-                pages: cite.pages.unwrap_or_default(),
-                doi: cite.doi.unwrap_or_default(),
-                enriching: false,
-            });
+            self.open_overlay(ActiveOverlay::CitationEditor(Box::new(
+                CitationEditorState {
+                    cite_key: cite.cite_key,
+                    url: cite.url,
+                    title: cite.title,
+                    authors: cite.authors.join("; "),
+                    date: cite.date.unwrap_or_default(),
+                    accessed_at: cite.accessed_at,
+                    entry_type: cite.entry_type,
+                    container_title: cite.container_title.unwrap_or_default(),
+                    publisher: cite.publisher.unwrap_or_default(),
+                    volume: cite.volume.unwrap_or_default(),
+                    issue: cite.issue.unwrap_or_default(),
+                    pages: cite.pages.unwrap_or_default(),
+                    doi: cite.doi.unwrap_or_default(),
+                    enriching: false,
+                },
+            )));
             return self.focus_chrome_input("citation-editor-title");
         }
         self.status_toast = format!("Could not find citation @{cite_key} in library");
@@ -1013,7 +1016,7 @@ impl FolioApp {
     }
 
     fn save_citation_editor(&mut self) -> Task<Message> {
-        let Some(ed) = self.editing_citation.take() else {
+        let Some(ed) = self.overlay.take_citation_editor() else {
             return Task::none();
         };
         let authors: Vec<String> = ed
@@ -1057,14 +1060,14 @@ impl FolioApp {
     pub(super) fn update_kill_ring(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::KillRingQueryChanged(q) => {
-                if let Some(ref mut picker) = self.kill_ring_picker {
+                if let Some(picker) = self.overlay.as_kill_ring_picker_mut() {
                     picker.query = q;
                 }
                 Task::none()
             }
             Message::KillRingPick(ring_index) => self.pick_kill_ring_entry(ring_index),
             Message::CloseKillRingPicker => {
-                self.kill_ring_picker = None;
+                self.overlay.close_kill_ring_picker();
                 self.focus_editor()
             }
             _ => Task::none(),
@@ -1073,7 +1076,7 @@ impl FolioApp {
 
     fn pick_kill_ring_entry(&mut self, ring_index: usize) -> Task<Message> {
         let focus_task = self.focus_editor();
-        let Some(picker) = self.kill_ring_picker.take() else {
+        let Some(picker) = self.overlay.take_kill_ring_picker() else {
             return focus_task;
         };
         let Some(tab_entry) = self.workspace.active_tab_of(picker.pane_id) else {
@@ -1103,7 +1106,7 @@ impl FolioApp {
                 replacement,
             } => self.apply_spell_suggestion(block, raw_range, &word, &replacement),
             Message::AddWordToDictionary(word) => {
-                self.context_menu = None;
+                self.overlay.close_context_menu();
                 if self.personal_dict.add_word(&word) {
                     let _ = self.personal_dict.save();
                     self.services
@@ -1115,7 +1118,7 @@ impl FolioApp {
                 self.focus_editor()
             }
             Message::IgnoreWordInSession(word) => {
-                self.context_menu = None;
+                self.overlay.close_context_menu();
                 let normalized = folio_spell::normalize_word_entry(&word);
                 let inserted = !normalized.is_empty()
                     && (self.session_ignore_words.insert(normalized.clone())
@@ -1131,7 +1134,7 @@ impl FolioApp {
             }
             Message::StepSpellingIssue { forward } => self.step_spelling_issue(forward),
             Message::FocusSpellingIssueAt(idx) => {
-                self.context_menu = None;
+                self.overlay.close_context_menu();
                 let focus_task = self.focus_editor();
                 Task::batch([focus_task, self.focus_spelling_issue(idx)])
             }
@@ -1148,7 +1151,7 @@ impl FolioApp {
         word: &str,
         replacement: &str,
     ) -> Task<Message> {
-        self.context_menu = None;
+        self.overlay.close_context_menu();
         let focus_task = self.focus_editor();
         let mut mutated_doc = None;
         if let Some(tab_arc) = self.active_tab_model()
@@ -1177,7 +1180,7 @@ impl FolioApp {
     }
 
     fn step_spelling_issue(&mut self, forward: bool) -> Task<Message> {
-        self.context_menu = None;
+        self.overlay.close_context_menu();
         let focus_task = self.focus_editor();
         let issues = self.services.spell_cache.doc_issues();
         if issues.is_empty() {

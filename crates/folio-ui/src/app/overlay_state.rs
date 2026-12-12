@@ -1,0 +1,548 @@
+//! Unified mutually exclusive overlay and drag state machines for `FolioApp`.
+//!
+//! Storing all 12 dismissable overlays/modals/popups in one `ActiveOverlay` enum and both
+//! active pointer drags in one `ActiveDrag` enum makes simultaneous overlays and simultaneous
+//! drags unrepresentable by construction.
+
+use super::{
+    AutocompleteState, BlockDragState, BlockMenuState, CitationEditorState, ContextMenuState,
+    DraggedTab, FileMenuSubmenu, FolioApp, InsertPickerState, KillRingPickerState, Message,
+    block_export, margin_comments, palette_view,
+};
+use iced::Task;
+
+/// Single mutually exclusive dismissable overlay, modal, menu, or inline popup.
+#[derive(Default)]
+pub(crate) enum ActiveOverlay {
+    #[default]
+    None,
+    /// Settings modal (active tab persists on `ChromeState::settings_tab`).
+    Settings,
+    FileMenu(FileMenuSubmenu),
+    CommandPalette(palette_view::CommandPaletteState),
+    CitationEditor(Box<CitationEditorState>),
+    KillRingPicker(KillRingPickerState),
+    ContextMenu(Box<ContextMenuState>),
+    InsertPicker(InsertPickerState),
+    BlockMenu(BlockMenuState),
+    BlockExportMenu(block_export::BlockExportMenuState),
+    Autocomplete(Box<AutocompleteState>),
+    CommentEditor(Box<margin_comments::CommentEditorState>),
+    SelectionLinkEditor {
+        url: String,
+    },
+}
+
+impl ActiveOverlay {
+    pub(super) fn is_open(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    pub(super) fn is_settings(&self) -> bool {
+        matches!(self, Self::Settings)
+    }
+
+    pub(super) fn is_file_menu(&self) -> bool {
+        matches!(self, Self::FileMenu(_))
+    }
+
+    pub(super) fn file_menu_submenu(&self) -> FileMenuSubmenu {
+        match self {
+            Self::FileMenu(sub) => *sub,
+            _ => FileMenuSubmenu::None,
+        }
+    }
+
+    pub(super) fn is_command_palette(&self) -> bool {
+        matches!(self, Self::CommandPalette(_))
+    }
+
+    pub(super) fn is_citation_editor(&self) -> bool {
+        matches!(self, Self::CitationEditor(_))
+    }
+
+    pub(super) fn is_kill_ring_picker(&self) -> bool {
+        matches!(self, Self::KillRingPicker(_))
+    }
+
+    pub(super) fn is_context_menu(&self) -> bool {
+        matches!(self, Self::ContextMenu(_))
+    }
+
+    pub(super) fn is_block_menu(&self) -> bool {
+        matches!(self, Self::BlockMenu(_))
+    }
+
+    pub(super) fn is_autocomplete(&self) -> bool {
+        matches!(self, Self::Autocomplete(_))
+    }
+
+    pub(super) fn is_selection_link_editor(&self) -> bool {
+        matches!(self, Self::SelectionLinkEditor { .. })
+    }
+
+    pub(super) fn selection_link_url(&self) -> Option<&str> {
+        match self {
+            Self::SelectionLinkEditor { url } => Some(url.as_str()),
+            _ => None,
+        }
+    }
+
+    pub(super) fn selection_link_url_mut(&mut self) -> Option<&mut String> {
+        match self {
+            Self::SelectionLinkEditor { url } => Some(url),
+            _ => None,
+        }
+    }
+
+    pub(super) fn is_pane_popup(&self) -> bool {
+        matches!(
+            self,
+            Self::ContextMenu(_)
+                | Self::InsertPicker(_)
+                | Self::BlockMenu(_)
+                | Self::BlockExportMenu(_)
+                | Self::Autocomplete(_)
+                | Self::CommentEditor(_)
+                | Self::SelectionLinkEditor { .. }
+        )
+    }
+
+    pub(super) fn is_window_modal(&self) -> bool {
+        matches!(
+            self,
+            Self::Settings
+                | Self::FileMenu(_)
+                | Self::CommandPalette(_)
+                | Self::CitationEditor(_)
+                | Self::KillRingPicker(_)
+        )
+    }
+
+    /// Returns `true` when `DocumentWidget` must not process direct keyboard input.
+    /// Citation autocomplete stays interactive via `DocumentWidget` keystrokes.
+    pub(super) fn blocks_editor_keyboard(&self) -> bool {
+        !matches!(self, Self::None | Self::Autocomplete(_))
+    }
+
+    /// Returns `true` when hover-only chrome (`+` bar, replace media, citation/link previews)
+    /// must stay hidden.
+    pub(super) fn blocks_hover_chrome(&self) -> bool {
+        self.is_open()
+    }
+
+    /// Returns `true` when the left block drag gripper and `HoverChanged` tracking must stay
+    /// suppressed. `BlockMenu` keeps the gripper active for Shift-click multi-block selection.
+    pub(super) fn blocks_drag_gripper(&self) -> bool {
+        !matches!(self, Self::None | Self::BlockMenu(_) | Self::Autocomplete(_))
+    }
+
+    /// Returns `true` when the floating selection formatting toolbar must stay hidden.
+    /// `SelectionLinkEditor` renders inline inside the selection toolbar itself.
+    pub(super) fn blocks_selection_toolbar(&self) -> bool {
+        !matches!(self, Self::None | Self::SelectionLinkEditor { .. })
+    }
+
+    /// Returns `true` when global arrow/Enter navigation should route to a fuzzy picker.
+    pub(super) fn is_palette_like_open(&self) -> bool {
+        matches!(
+            self,
+            Self::CommandPalette(_) | Self::InsertPicker(_) | Self::BlockMenu(_)
+        )
+    }
+
+    /// Returns `true` when `BlockMenu` is open with an empty filter query (enabling Backspace/Delete).
+    pub(super) fn is_empty_block_menu(&self) -> bool {
+        matches!(self, Self::BlockMenu(m) if m.query.is_empty())
+    }
+
+    pub(super) fn as_command_palette(&self) -> Option<&palette_view::CommandPaletteState> {
+        match self {
+            Self::CommandPalette(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub(super) fn as_command_palette_mut(
+        &mut self,
+    ) -> Option<&mut palette_view::CommandPaletteState> {
+        match self {
+            Self::CommandPalette(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub(super) fn as_citation_editor(&self) -> Option<&CitationEditorState> {
+        match self {
+            Self::CitationEditor(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub(super) fn as_citation_editor_mut(&mut self) -> Option<&mut CitationEditorState> {
+        match self {
+            Self::CitationEditor(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub(super) fn take_citation_editor(&mut self) -> Option<CitationEditorState> {
+        if self.is_citation_editor() {
+            match std::mem::take(self) {
+                Self::CitationEditor(s) => Some(*s),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn as_kill_ring_picker(&self) -> Option<&KillRingPickerState> {
+        match self {
+            Self::KillRingPicker(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub(super) fn as_kill_ring_picker_mut(&mut self) -> Option<&mut KillRingPickerState> {
+        match self {
+            Self::KillRingPicker(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub(super) fn take_kill_ring_picker(&mut self) -> Option<KillRingPickerState> {
+        if self.is_kill_ring_picker() {
+            match std::mem::take(self) {
+                Self::KillRingPicker(s) => Some(s),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn as_context_menu(&self) -> Option<&ContextMenuState> {
+        match self {
+            Self::ContextMenu(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub(super) fn as_insert_picker(&self) -> Option<&InsertPickerState> {
+        match self {
+            Self::InsertPicker(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub(super) fn as_insert_picker_mut(&mut self) -> Option<&mut InsertPickerState> {
+        match self {
+            Self::InsertPicker(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub(super) fn as_block_menu(&self) -> Option<&BlockMenuState> {
+        match self {
+            Self::BlockMenu(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub(super) fn as_block_menu_mut(&mut self) -> Option<&mut BlockMenuState> {
+        match self {
+            Self::BlockMenu(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub(super) fn as_block_export_menu(&self) -> Option<block_export::BlockExportMenuState> {
+        match self {
+            Self::BlockExportMenu(s) => Some(*s),
+            _ => None,
+        }
+    }
+
+    pub(super) fn as_autocomplete(&self) -> Option<&AutocompleteState> {
+        match self {
+            Self::Autocomplete(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub(super) fn as_autocomplete_mut(&mut self) -> Option<&mut AutocompleteState> {
+        match self {
+            Self::Autocomplete(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub(super) fn take_autocomplete(&mut self) -> Option<AutocompleteState> {
+        if self.is_autocomplete() {
+            match std::mem::take(self) {
+                Self::Autocomplete(s) => Some(*s),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn as_comment_editor(&self) -> Option<&margin_comments::CommentEditorState> {
+        match self {
+            Self::CommentEditor(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub(super) fn as_comment_editor_mut(
+        &mut self,
+    ) -> Option<&mut margin_comments::CommentEditorState> {
+        match self {
+            Self::CommentEditor(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub(super) fn take_comment_editor(&mut self) -> Option<margin_comments::CommentEditorState> {
+        if matches!(self, Self::CommentEditor(_)) {
+            match std::mem::take(self) {
+                Self::CommentEditor(s) => Some(*s),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn take_selection_link_url(&mut self) -> Option<String> {
+        if self.is_selection_link_editor() {
+            match std::mem::take(self) {
+                Self::SelectionLinkEditor { url } => Some(url),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn close_file_menu(&mut self) {
+        if self.is_file_menu() {
+            *self = Self::None;
+        }
+    }
+
+    pub(super) fn close_settings(&mut self) {
+        if self.is_settings() {
+            *self = Self::None;
+        }
+    }
+
+    pub(super) fn close_chrome_overlay(&mut self) {
+        if matches!(self, Self::Settings | Self::FileMenu(_)) {
+            *self = Self::None;
+        }
+    }
+
+    pub(super) fn close_command_palette(&mut self) {
+        if self.is_command_palette() {
+            *self = Self::None;
+        }
+    }
+
+    pub(super) fn close_citation_editor(&mut self) {
+        if self.is_citation_editor() {
+            *self = Self::None;
+        }
+    }
+
+    pub(super) fn close_kill_ring_picker(&mut self) {
+        if self.is_kill_ring_picker() {
+            *self = Self::None;
+        }
+    }
+
+    pub(super) fn close_context_menu(&mut self) {
+        if self.is_context_menu() {
+            *self = Self::None;
+        }
+    }
+
+    pub(super) fn close_insert_picker(&mut self) {
+        if matches!(self, Self::InsertPicker(_)) {
+            *self = Self::None;
+        }
+    }
+
+    pub(super) fn close_block_menu(&mut self) {
+        if self.is_block_menu() {
+            *self = Self::None;
+        }
+    }
+
+    pub(super) fn close_block_export_menu(&mut self) {
+        if matches!(self, Self::BlockExportMenu(_)) {
+            *self = Self::None;
+        }
+    }
+
+    pub(super) fn close_autocomplete(&mut self) {
+        if self.is_autocomplete() {
+            *self = Self::None;
+        }
+    }
+
+    pub(super) fn close_comment_editor(&mut self) {
+        if matches!(self, Self::CommentEditor(_)) {
+            *self = Self::None;
+        }
+    }
+
+    pub(super) fn close_selection_link_editor(&mut self) {
+        if self.is_selection_link_editor() {
+            *self = Self::None;
+        }
+    }
+}
+
+/// Single mutually exclusive active pointer drag (tab reordering/splitting or block reordering).
+#[derive(Debug, Clone, Default)]
+pub(crate) enum ActiveDrag {
+    #[default]
+    None,
+    Tab(DraggedTab),
+    Block(BlockDragState),
+}
+
+impl ActiveDrag {
+    pub(super) fn is_active(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    pub(super) fn is_tab(&self) -> bool {
+        matches!(self, Self::Tab(_))
+    }
+
+    pub(super) fn as_tab(&self) -> Option<&DraggedTab> {
+        match self {
+            Self::Tab(drag) => Some(drag),
+            _ => None,
+        }
+    }
+
+    pub(super) fn as_block(&self) -> Option<&BlockDragState> {
+        match self {
+            Self::Block(drag) => Some(drag),
+            _ => None,
+        }
+    }
+
+    pub(super) fn as_block_mut(&mut self) -> Option<&mut BlockDragState> {
+        match self {
+            Self::Block(drag) => Some(drag),
+            _ => None,
+        }
+    }
+
+    pub(super) fn take_tab(&mut self) -> Option<DraggedTab> {
+        if self.is_tab() {
+            match std::mem::take(self) {
+                Self::Tab(drag) => Some(drag),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn take_block(&mut self) -> Option<BlockDragState> {
+        if matches!(self, Self::Block(_)) {
+            match std::mem::take(self) {
+                Self::Block(drag) => Some(drag),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn clear_tab(&mut self) {
+        if self.is_tab() {
+            *self = Self::None;
+        }
+    }
+
+    pub(super) fn clear_block(&mut self) {
+        if matches!(self, Self::Block(_)) {
+            *self = Self::None;
+        }
+    }
+}
+
+impl FolioApp {
+    /// Clears transient hover targets across app state and live tab models.
+    pub(super) fn clear_hover_targets(&mut self) {
+        self.hovered_citation = None;
+        self.hovered_link = None;
+        self.margin_comment_hover = None;
+        for tab_arc in self.tab_models.values() {
+            if let Ok(mut tab) = tab_arc.lock() {
+                tab.hovered_citation = None;
+                tab.hovered_link = None;
+            }
+        }
+    }
+
+    /// Installs `next` as the sole active overlay, replacing any prior overlay and clearing
+    /// transient hover targets and in-flight drags.
+    pub(super) fn open_overlay(&mut self, next: ActiveOverlay) {
+        self.overlay = next;
+        self.drag = ActiveDrag::None;
+        self.hovered_drop = None;
+        self.clear_hover_targets();
+    }
+
+    /// Closes any pane-scoped popup, cancels any active block drag, and clears hover targets.
+    pub(super) fn dismiss_pane_popups(&mut self) {
+        if self.overlay.is_pane_popup() {
+            self.overlay = ActiveOverlay::None;
+        }
+        self.drag.clear_block();
+        self.clear_hover_targets();
+    }
+
+    /// Single-owner overlay transition enforcing modal mutual exclusion: closes any active
+    /// window modal or pane popup, cancels any active block drag, and clears hover targets.
+    pub(super) fn dismiss_all_modals_and_popups(&mut self) {
+        self.overlay = ActiveOverlay::None;
+        self.drag.clear_block();
+        self.clear_hover_targets();
+    }
+
+    /// Returns `true` when any overlay or popup dismissed by `dismiss_top_overlay` is open.
+    pub(super) fn has_dismissable_overlay(&self) -> bool {
+        self.overlay.is_open()
+    }
+
+    /// Dismisses the active overlay (Escape / backdrop click), preserving per-overlay cleanup.
+    pub(super) fn dismiss_top_overlay(&mut self) -> Task<Message> {
+        match std::mem::take(&mut self.overlay) {
+            ActiveOverlay::None | ActiveOverlay::Autocomplete(_) => Task::none(),
+            ActiveOverlay::BlockMenu(_) => {
+                self.clear_active_block_selection();
+                self.focus_editor()
+            }
+            ActiveOverlay::Settings
+            | ActiveOverlay::FileMenu(_)
+            | ActiveOverlay::CommandPalette(_)
+            | ActiveOverlay::CitationEditor(_)
+            | ActiveOverlay::KillRingPicker(_)
+            | ActiveOverlay::ContextMenu(_)
+            | ActiveOverlay::InsertPicker(_)
+            | ActiveOverlay::BlockExportMenu(_)
+            | ActiveOverlay::CommentEditor(_)
+            | ActiveOverlay::SelectionLinkEditor { .. } => self.focus_editor(),
+        }
+    }
+}

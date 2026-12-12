@@ -1,7 +1,7 @@
 //! Upper-right hover export trigger and dropdown menu for Table (CSV / Excel `.xlsx`)
 //! and Bibliography (all supported citation formats) blocks.
 
-use super::{FolioApp, Message};
+use super::{ActiveOverlay, FolioApp, Message};
 use crate::kit;
 use crate::render_list::VisibleBlockRect;
 use crate::workspace::{DocId, PaneId};
@@ -304,18 +304,17 @@ impl FolioApp {
                 right_x,
                 top_y,
             } => {
-                self.dismiss_pane_popups();
-                self.block_export_menu = Some(BlockExportMenuState {
+                self.open_overlay(ActiveOverlay::BlockExportMenu(BlockExportMenuState {
                     pane_id,
                     block_idx,
                     kind,
                     right_x,
                     top_y,
-                });
+                }));
                 Task::none()
             }
             BlockExportAction::Close => {
-                self.block_export_menu = None;
+                self.overlay.close_block_export_menu();
                 self.focus_editor()
             }
             BlockExportAction::ExportTable {
@@ -323,7 +322,7 @@ impl FolioApp {
                 block_idx,
                 format,
             } => {
-                self.block_export_menu = None;
+                self.overlay.close_block_export_menu();
                 let default_name = format!("table.{}", format.ext());
                 if let Some(path) = rfd::FileDialog::new()
                     .add_filter(format.filter_name(), &[format.ext()])
@@ -341,7 +340,7 @@ impl FolioApp {
                 self.focus_editor()
             }
             BlockExportAction::ExportBibliography { pane_id, format } => {
-                self.block_export_menu = None;
+                self.overlay.close_block_export_menu();
                 let default_name = format!("bibliography.{}", format.ext());
                 if let Some(path) = rfd::FileDialog::new()
                     .add_filter(format.filter_name(), &[format.ext()])

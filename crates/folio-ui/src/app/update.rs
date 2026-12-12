@@ -2,9 +2,9 @@
 //! and diagnostic capture handlers.
 
 use super::{
-    ActiveChromeOverlay, DraggedTab, ExportFormat, FileMenuSubmenu, FocusDimmingChoice, FolioApp,
-    FontChoice, HeadingAlignmentChoice, LeftDrawer, Message, PlacementChoice, RasterChoice,
-    SettingsTab, StyleChoice, ThemeChoice,
+    ActiveDrag, ActiveOverlay, DraggedTab, ExportFormat, FileMenuSubmenu, FocusDimmingChoice,
+    FolioApp, FontChoice, HeadingAlignmentChoice, LeftDrawer, Message, PlacementChoice,
+    RasterChoice, SettingsTab, StyleChoice, ThemeChoice,
 };
 use crate::doc_widget::LiveTabModel;
 use crate::render_list::FocusDimmingMode;
@@ -401,9 +401,9 @@ impl FolioApp {
                         .tabs_of(pane_id)
                         .is_some_and(|t| t.len() <= 1);
                 if sole_tab {
-                    self.dragging_tab = None;
+                    self.drag.clear_tab();
                 } else {
-                    self.dragging_tab = Some(DraggedTab {
+                    self.drag = ActiveDrag::Tab(DraggedTab {
                         from_pane: pane_id,
                         from_tab_idx: tab_idx,
                         title,
@@ -415,7 +415,7 @@ impl FolioApp {
                 Task::none()
             }
             Message::TabHoverDrop(target) => {
-                if self.dragging_tab.is_some() {
+                if self.drag.is_tab() {
                     self.hovered_drop = target;
                 }
                 Task::none()
@@ -427,7 +427,7 @@ impl FolioApp {
                 Task::none()
             }
             Message::TabDropOn(to_pane, zone) => {
-                if let Some(drag) = self.dragging_tab.take()
+                if let Some(drag) = self.drag.take_tab()
                     && self
                         .workspace
                         .drop_tab(drag.from_pane, drag.from_tab_idx, to_pane, zone)
@@ -438,7 +438,7 @@ impl FolioApp {
                 self.focus_editor()
             }
             Message::TabDragCancel => {
-                self.dragging_tab = None;
+                self.drag.clear_tab();
                 self.hovered_drop = None;
                 self.focus_editor()
             }
@@ -449,25 +449,25 @@ impl FolioApp {
     fn update_window(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::TitlebarDrag => {
-                self.chrome.close_file_menu();
+                self.overlay.close_file_menu();
                 window::oldest().then(|id| id.map(window::drag).unwrap_or_else(Task::none))
             }
             Message::WindowDragResize(dir) => {
-                self.chrome.close_file_menu();
+                self.overlay.close_file_menu();
                 window::oldest().then(move |id| {
                     id.map(|w| window::drag_resize(w, dir))
                         .unwrap_or_else(Task::none)
                 })
             }
             Message::WindowMinimize => {
-                self.chrome.close_file_menu();
+                self.overlay.close_file_menu();
                 window::oldest().then(|id| {
                     id.map(|w| window::minimize(w, true))
                         .unwrap_or_else(Task::none)
                 })
             }
             Message::WindowToggleMaximize => {
-                self.chrome.close_file_menu();
+                self.overlay.close_file_menu();
                 window::oldest().then(|id| {
                     id.map(|w| {
                         window::is_maximized(w).map(move |m| Message::WindowMaximizedQueried(w, m))
@@ -481,7 +481,7 @@ impl FolioApp {
                 window::maximize(id, target)
             }
             Message::WindowSystemMenu => {
-                self.chrome.close_file_menu();
+                self.overlay.close_file_menu();
                 window::oldest()
                     .then(|id| id.map(window::show_system_menu).unwrap_or_else(Task::none))
             }
@@ -568,41 +568,41 @@ impl FolioApp {
     fn update_file_menu(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::ToggleFileMenu => {
-                if self.chrome.file_menu_open() {
-                    self.chrome.close_file_menu();
+                if self.overlay.is_file_menu() {
+                    self.overlay.close_file_menu();
                     return self.focus_editor();
                 }
-                self.dismiss_all_modals_and_popups();
-                self.chrome.open_file_menu();
+                self.open_overlay(ActiveOverlay::FileMenu(FileMenuSubmenu::None));
                 Task::none()
             }
             Message::CloseFileMenu => {
-                self.chrome.close_file_menu();
+                self.overlay.close_file_menu();
                 self.focus_editor()
             }
             Message::SetFileMenuSubmenu(sub) => {
-                self.chrome.file_menu_sub = if self.chrome.file_menu_sub == sub {
-                    FileMenuSubmenu::None
-                } else {
-                    sub
-                };
+                if let ActiveOverlay::FileMenu(ref mut current) = self.overlay {
+                    *current = if *current == sub {
+                        FileMenuSubmenu::None
+                    } else {
+                        sub
+                    };
+                }
                 Task::none()
             }
             Message::HoverFileMenuSubmenu(sub) => {
-                if self.chrome.file_menu_open() {
-                    self.chrome.file_menu_sub = sub;
+                if let ActiveOverlay::FileMenu(ref mut current) = self.overlay {
+                    *current = sub;
                 }
                 Task::none()
             }
             Message::HoverBlockMenuSubmenu(sub) => {
-                if let Some(ref mut menu) = self.block_menu {
+                if let Some(menu) = self.overlay.as_block_menu_mut() {
                     menu.open_submenu = sub;
                 }
                 Task::none()
             }
             Message::OpenFileDialog => {
-                self.chrome.active_overlay = ActiveChromeOverlay::None;
-                self.chrome.file_menu_sub = FileMenuSubmenu::None;
+                self.overlay.close_chrome_overlay();
                 if let Some(path) = rfd::FileDialog::new()
                     .add_filter("Folio & Markdown", &["folio", "md", "markdown", "txt"])
                     .pick_file()
@@ -613,27 +613,26 @@ impl FolioApp {
                 Task::none()
             }
             Message::OpenRecentFile(path) => {
-                self.chrome.active_overlay = ActiveChromeOverlay::None;
-                self.chrome.file_menu_sub = FileMenuSubmenu::None;
+                self.overlay.close_chrome_overlay();
                 let pane = self.workspace.focused_pane;
                 self.open_path_in_pane(pane, path)
             }
             Message::ClearRecentFiles => {
                 self.recent_files.clear();
-                self.chrome.file_menu_sub = FileMenuSubmenu::None;
+                if let ActiveOverlay::FileMenu(ref mut sub) = self.overlay {
+                    *sub = FileMenuSubmenu::None;
+                }
                 self.persist_settings();
                 self.status_toast = "Cleared recent files".into();
                 Task::none()
             }
             Message::SaveActiveDocument => {
-                self.chrome.active_overlay = ActiveChromeOverlay::None;
-                self.chrome.file_menu_sub = FileMenuSubmenu::None;
+                self.overlay.close_chrome_overlay();
                 self.save_active_document(false);
                 Task::none()
             }
             Message::SaveAsActiveDocument => {
-                self.chrome.active_overlay = ActiveChromeOverlay::None;
-                self.chrome.file_menu_sub = FileMenuSubmenu::None;
+                self.overlay.close_chrome_overlay();
                 self.save_active_document(true);
                 Task::none()
             }
@@ -647,8 +646,7 @@ impl FolioApp {
     }
 
     fn run_export_menu_action(&mut self, label: &'static str, ext: &'static str) -> Task<Message> {
-        self.chrome.active_overlay = ActiveChromeOverlay::None;
-        self.chrome.file_menu_sub = FileMenuSubmenu::None;
+        self.overlay.close_chrome_overlay();
         self.export_active(ExportFormat { label, ext });
         Task::none()
     }
@@ -656,7 +654,7 @@ impl FolioApp {
     fn apply_typography_change(&mut self) {
         self.persist_settings();
         self.notify_typography_changed();
-        if self.chrome.settings_open() {
+        if self.overlay.is_settings() {
             self.ensure_font_preview_fresh();
         }
     }
@@ -671,7 +669,7 @@ impl FolioApp {
             Message::SelectTheme(ThemeChoice(theme)) => {
                 self.theme = theme;
                 self.persist_settings();
-                if self.chrome.settings_open() {
+                if self.overlay.is_settings() {
                     self.ensure_font_preview_fresh();
                 }
                 Task::none()
@@ -959,12 +957,11 @@ impl FolioApp {
     fn update_panels(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::ToggleChrome | Message::ToggleSettings => {
-                if self.chrome.settings_open() {
-                    self.chrome.close_settings();
+                if self.overlay.is_settings() {
+                    self.overlay.close_settings();
                     return self.focus_editor();
                 }
-                self.dismiss_all_modals_and_popups();
-                self.chrome.open_settings();
+                self.open_overlay(ActiveOverlay::Settings);
                 self.ensure_font_preview_fresh();
                 Task::none()
             }
@@ -976,21 +973,20 @@ impl FolioApp {
                 Task::none()
             }
             Message::OpenSettingsTab(tab) => {
-                self.dismiss_all_modals_and_popups();
                 self.chrome.settings_tab = tab;
-                self.chrome.open_settings();
+                self.open_overlay(ActiveOverlay::Settings);
                 if tab == SettingsTab::Typography {
                     self.ensure_font_preview_fresh();
                 }
                 Task::none()
             }
             Message::CloseSettings => {
-                self.chrome.close_settings();
+                self.overlay.close_settings();
                 self.focus_editor()
             }
             Message::DismissOverlay => self.dismiss_top_overlay(),
             Message::ToggleOutline => {
-                self.chrome.close_file_menu();
+                self.overlay.close_file_menu();
                 self.chrome.outline_open = !self.chrome.outline_open;
                 self.persist_settings();
                 self.sync_search_highlights();
@@ -1000,7 +996,7 @@ impl FolioApp {
                 self.focus_editor()
             }
             Message::SelectLeftDrawer(drawer) => {
-                self.chrome.close_file_menu();
+                self.overlay.close_file_menu();
                 self.chrome.outline_open = true;
                 self.chrome.left_drawer_tab = drawer;
                 self.persist_settings();
@@ -1008,8 +1004,7 @@ impl FolioApp {
                 self.on_left_drawer_activated(drawer)
             }
             Message::ToggleLeftDrawer(drawer) => {
-                self.chrome.active_overlay = ActiveChromeOverlay::None;
-                self.chrome.file_menu_sub = FileMenuSubmenu::None;
+                self.overlay.close_chrome_overlay();
                 if self.chrome.outline_open && self.chrome.left_drawer_tab == drawer {
                     self.chrome.outline_open = false;
                     self.persist_settings();
@@ -1034,7 +1029,7 @@ impl FolioApp {
             }
             Message::ScrubActivePaneFromMap(fraction) => self.scrub_active_pane_from_map(fraction),
             Message::ToggleRightPanel => {
-                self.chrome.close_file_menu();
+                self.overlay.close_file_menu();
                 self.chrome.right_panel_open = !self.chrome.right_panel_open;
                 self.persist_settings();
                 if self.chrome.right_panel_open {
@@ -1043,15 +1038,14 @@ impl FolioApp {
                 self.focus_editor()
             }
             Message::SelectRightDrawer(drawer) => {
-                self.chrome.close_file_menu();
+                self.overlay.close_file_menu();
                 self.chrome.right_panel_open = true;
                 self.chrome.right_drawer_tab = drawer;
                 self.persist_settings();
                 self.on_right_drawer_activated(drawer)
             }
             Message::ToggleDrawer(drawer) => {
-                self.chrome.active_overlay = ActiveChromeOverlay::None;
-                self.chrome.file_menu_sub = FileMenuSubmenu::None;
+                self.overlay.close_chrome_overlay();
                 if self.chrome.right_panel_open && self.chrome.right_drawer_tab == drawer {
                     self.chrome.right_panel_open = false;
                     self.persist_settings();
@@ -1083,53 +1077,6 @@ impl FolioApp {
             Message::ForgetDomain(url_or_domain) => self.forget_domain_async(url_or_domain),
             _ => Task::none(),
         }
-    }
-
-    /// Returns `true` when any overlay or popup dismissed by `dismiss_top_overlay` is currently open.
-    pub(super) fn has_dismissable_overlay(&self) -> bool {
-        self.chrome.file_menu_open()
-            || self.editing_citation.is_some()
-            || self.block_menu.is_some()
-            || self.context_menu.is_some()
-            || self.insert_picker.is_some()
-            || self.command_palette.is_some()
-            || self.kill_ring_picker.is_some()
-            || self.chrome.settings_open()
-            || self.autocomplete.is_some()
-            || self.block_export_menu.is_some()
-            || self.comment_editor.is_some()
-            || self.selection_toolbar.link_editor_open
-    }
-
-    fn dismiss_top_overlay(&mut self) -> Task<Message> {
-        let dismissed_block_menu = self.block_menu.take().is_some();
-        if self.chrome.file_menu_open() {
-            self.chrome.close_file_menu();
-            return self.focus_editor();
-        } else if self.editing_citation.take().is_some() || self.comment_editor.take().is_some() {
-            return self.focus_editor();
-        } else if dismissed_block_menu {
-            self.clear_active_block_selection();
-            return self.focus_editor();
-        } else if self.context_menu.take().is_some()
-            || self.block_export_menu.take().is_some()
-            || self.insert_picker.take().is_some()
-            || self.command_palette.take().is_some()
-        {
-            return self.focus_editor();
-        } else if self.kill_ring_picker.is_some() {
-            self.kill_ring_picker = None;
-            return self.focus_editor();
-        } else if self.chrome.settings_open() {
-            self.chrome.close_settings();
-            return self.focus_editor();
-        } else if self.autocomplete.is_some() {
-            self.autocomplete = None;
-        } else if self.selection_toolbar.link_editor_open {
-            self.selection_toolbar.reset();
-            return self.focus_editor();
-        }
-        Task::none()
     }
 
     fn jump_to_block(&mut self, block_idx: usize) -> Task<Message> {

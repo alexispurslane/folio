@@ -86,8 +86,8 @@ impl FolioApp {
         let is_focused = self.workspace.focused_pane == pane_id;
         let single_pane = self.workspace.is_single_pane();
         let hold_unfocused_header = self
-            .dragging_tab
-            .as_ref()
+            .drag
+            .as_tab()
             .is_some_and(|d| d.from_pane == pane_id && !d.from_was_focused);
         let is_recessed = !single_pane && !is_focused;
         // Tonal Focus Wash: pre-allocate the 28 px mini-tab-bar slot at the top of every leaf
@@ -219,7 +219,7 @@ impl FolioApp {
     ) -> Element<'a, Message> {
         let p = self.theme.palette();
         let tail_slot = DropZone::TabSlot(tabs.len());
-        let tail_area: Element<'_, Message> = if self.dragging_tab.is_some() {
+        let tail_area: Element<'_, Message> = if self.drag.is_tab() {
             mouse_area(space::horizontal())
                 .on_enter(Message::TabHoverDrop(Some((pane_id, tail_slot))))
                 .on_exit(Message::TabExitDrop(pane_id, tail_slot))
@@ -297,18 +297,8 @@ impl FolioApp {
         is_recessed: bool,
         active_tab_arc: Option<&'a Arc<Mutex<LiveTabModel>>>,
     ) -> Element<'a, Message> {
-        let drag_for_pane = self.block_drag.as_ref().filter(|d| d.pane_id == pane_id);
-        let modal_open = self.chrome.settings_open()
-            || self.chrome.file_menu_open()
-            || self.editing_citation.is_some()
-            || self.kill_ring_picker.is_some()
-            || self.command_palette.is_some()
-            || self.insert_picker.is_some()
-            || self.block_menu.is_some()
-            || self.context_menu.is_some()
-            || self.block_export_menu.is_some()
-            || self.comment_editor.is_some()
-            || self.selection_toolbar.link_editor_open;
+        let drag_for_pane = self.drag.as_block().filter(|d| d.pane_id == pane_id);
+        let modal_open = self.overlay.blocks_editor_keyboard();
 
         let Some(tab_arc) = active_tab_arc else {
             return container(text("No open document"))
@@ -317,8 +307,8 @@ impl FolioApp {
                 .into();
         };
         let ac_open = self
-            .autocomplete
-            .as_ref()
+            .overlay
+            .as_autocomplete()
             .is_some_and(|a| a.pane_id == pane_id);
         DocumentWidget {
             pane_id: pane_id.0,
@@ -326,7 +316,7 @@ impl FolioApp {
                 .with_focused(is_focused)
                 .with_accepts_keyboard(is_focused && !modal_open)
                 .with_autocomplete_open(ac_open)
-                .with_block_menu_open(self.block_menu.is_some())
+                .with_block_menu_open(self.overlay.is_block_menu())
                 .with_block_drag_pending(drag_for_pane.is_some())
                 .with_spellcheck_enabled(self.spellcheck_enabled)
                 .with_typewriter_scroll(self.typewriter_scroll)
@@ -356,18 +346,8 @@ impl FolioApp {
         visible_videos: &[VisibleVideoRect],
     ) -> Vec<Element<'a, Message>> {
         let mut out = Vec::new();
-        let chrome_blocked = self.dragging_tab.is_some()
-            || self.block_drag.is_some()
-            || self.chrome.settings_open()
-            || self.chrome.file_menu_open()
-            || self.kill_ring_picker.is_some()
-            || self.command_palette.is_some()
-            || self.context_menu.is_some()
-            || self.block_menu.is_some()
-            || self.block_export_menu.is_some()
-            || self.comment_editor.is_some()
-            || self.selection_toolbar.link_editor_open
-            || self.input.shift_held;
+        let chrome_blocked =
+            self.drag.is_active() || self.overlay.blocks_hover_chrome() || self.input.shift_held;
         if chrome_blocked {
             return out;
         }
@@ -543,16 +523,8 @@ impl FolioApp {
                 (t.last_viewport_width, t.last_viewport_height)
             });
 
-        let citation_slot = if self.dragging_tab.is_none()
-            && !self.chrome.settings_open()
-            && self.editing_citation.is_none()
-            && self.kill_ring_picker.is_none()
-            && self.command_palette.is_none()
-            && self.autocomplete.is_none()
-            && self.insert_picker.is_none()
-            && self.block_menu.is_none()
-            && self.block_export_menu.is_none()
-            && self.context_menu.is_none()
+        let citation_slot = if !self.drag.is_active()
+            && !self.overlay.blocks_hover_chrome()
             && let Some((cp, ref cit)) = self.hovered_citation
             && cp == pane_id
             && let Some(entry) = active_entry
@@ -564,7 +536,7 @@ impl FolioApp {
             empty_stack_slot()
         };
 
-        let autocomplete_slot = if let Some(ref ac) = self.autocomplete
+        let autocomplete_slot = if let Some(ac) = self.overlay.as_autocomplete()
             && ac.pane_id == pane_id
         {
             let popup = self.view_citation_autocomplete(ac);
@@ -576,7 +548,7 @@ impl FolioApp {
             empty_stack_slot()
         };
 
-        let insert_picker_slot = if let Some(ref picker) = self.insert_picker
+        let insert_picker_slot = if let Some(picker) = self.overlay.as_insert_picker()
             && picker.pane_id == pane_id
         {
             let px = picker.x.clamp(16.0, (vp_w - 332.0).max(16.0));
@@ -592,7 +564,7 @@ impl FolioApp {
 
         let block_menu_slot = self.view_block_menu_slot(pane_id, active_tab_arc, vp_w, vp_h);
 
-        let block_export_slot = if let Some(menu) = self.block_export_menu
+        let block_export_slot = if let Some(menu) = self.overlay.as_block_export_menu()
             && menu.pane_id == pane_id
         {
             stack![
@@ -604,7 +576,7 @@ impl FolioApp {
             empty_stack_slot()
         };
 
-        let can_drop_onto_pane = self.dragging_tab.as_ref().is_some_and(|drag| {
+        let can_drop_onto_pane = self.drag.as_tab().is_some_and(|drag| {
             drag.from_pane != pane_id
                 || self
                     .workspace
@@ -628,7 +600,7 @@ impl FolioApp {
             empty_stack_slot()
         };
 
-        let comment_editor_slot = if let Some(ref ed) = self.comment_editor
+        let comment_editor_slot = if let Some(ed) = self.overlay.as_comment_editor()
             && ed.pane_id == pane_id
         {
             let anchor_xy = comment_editor_anchor_xy(
@@ -675,7 +647,7 @@ impl FolioApp {
         vp_w: f32,
         vp_h: f32,
     ) -> Element<'a, Message> {
-        let Some(ref menu) = self.block_menu else {
+        let Some(menu) = self.overlay.as_block_menu() else {
             return empty_stack_slot();
         };
         if menu.pane_id != pane_id {
@@ -719,18 +691,7 @@ impl FolioApp {
         pane_id: PaneId,
         active_tab_arc: Option<&'a Arc<Mutex<LiveTabModel>>>,
     ) -> Option<Element<'a, Message>> {
-        if self.dragging_tab.is_some()
-            || self.block_drag.is_some()
-            || self.chrome.settings_open()
-            || self.chrome.file_menu_open()
-            || self.kill_ring_picker.is_some()
-            || self.command_palette.is_some()
-            || self.insert_picker.is_some()
-            || self.block_export_menu.is_some()
-            || self.comment_editor.is_some()
-            || self.context_menu.is_some()
-            || self.selection_toolbar.link_editor_open
-        {
+        if self.drag.is_active() || self.overlay.blocks_drag_gripper() {
             return None;
         }
         let (hp, cached_br) = self.hovered_block?;

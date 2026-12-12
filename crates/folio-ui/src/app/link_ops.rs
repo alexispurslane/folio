@@ -35,17 +35,7 @@ impl FolioApp {
     }
 
     pub(super) fn handle_link_hover_changed(&mut self, pane_id: PaneId, target: Option<String>) {
-        let blocked = self.chrome.settings_open()
-            || self.chrome.file_menu_open()
-            || self.editing_citation.is_some()
-            || self.kill_ring_picker.is_some()
-            || self.command_palette.is_some()
-            || self.block_drag.is_some()
-            || self.insert_picker.is_some()
-            || self.block_menu.is_some()
-            || self.block_export_menu.is_some()
-            || self.context_menu.is_some();
-        if blocked {
+        if self.drag.is_active() || self.overlay.blocks_hover_chrome() {
             self.hovered_link = None;
             return;
         }

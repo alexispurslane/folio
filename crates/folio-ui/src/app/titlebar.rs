@@ -87,32 +87,32 @@ impl FolioApp {
             } else {
                 empty_slot()
             },
-            if let Some(ref cm) = self.context_menu {
+            if let Some(cm) = self.overlay.as_context_menu() {
                 self.view_context_menu_overlay(cm)
             } else {
                 empty_slot()
             },
-            if self.chrome.file_menu_open() {
+            if self.overlay.is_file_menu() {
                 self.view_file_menu()
             } else {
                 empty_slot()
             },
-            if self.chrome.settings_open() {
+            if self.overlay.is_settings() {
                 self.view_settings_popover()
             } else {
                 empty_slot()
             },
-            if let Some(ref ed) = self.editing_citation {
+            if let Some(ed) = self.overlay.as_citation_editor() {
                 self.view_citation_editor_modal(ed)
             } else {
                 empty_slot()
             },
-            if let Some(ref picker) = self.kill_ring_picker {
+            if let Some(picker) = self.overlay.as_kill_ring_picker() {
                 self.view_kill_ring_picker(picker)
             } else {
                 empty_slot()
             },
-            if let Some(ref palette) = self.command_palette {
+            if let Some(palette) = self.overlay.as_command_palette() {
                 self.view_command_palette(palette)
             } else {
                 empty_slot()
@@ -120,7 +120,7 @@ impl FolioApp {
         ];
 
         GlobalShortcutLayer::new(self.shortcut_context(), layers)
-            .with_selection_link_open(self.selection_toolbar.link_editor_open)
+            .with_selection_link_open(self.overlay.is_selection_link_editor())
             .into()
     }
 
@@ -281,8 +281,8 @@ impl FolioApp {
 
     fn view_center_titlebar(&self) -> Element<'_, Message> {
         let p = self.theme.palette();
-        let is_dragging = self.dragging_tab.is_some();
-        let file_menu_open = self.chrome.file_menu_open();
+        let is_dragging = self.drag.is_tab();
+        let file_menu_open = self.overlay.is_file_menu();
 
         let mut bar = row![].spacing(6).align_y(Alignment::Center);
 
@@ -316,8 +316,8 @@ impl FolioApp {
 
         let single_pane = self.workspace.is_single_pane();
         let dragging_from_unfocused = self
-            .dragging_tab
-            .as_ref()
+            .drag
+            .as_tab()
             .is_some_and(|d| !d.from_was_focused);
         if let Some((pane_id, tabs, active_tab)) = self.workspace.focused_leaf() {
             if single_pane && tabs.len() == 1 && !is_dragging {
@@ -369,7 +369,7 @@ impl FolioApp {
             kit::icon_button(
                 icons::SETTINGS_SVG,
                 16.0,
-                self.chrome.settings_open(),
+                self.overlay.is_settings(),
                 Message::ToggleSettings,
                 p,
             ),
@@ -463,7 +463,7 @@ impl FolioApp {
         is_focused: bool,
     ) -> Element<'a, Message> {
         let p = self.theme.palette();
-        let is_dragging = self.dragging_tab.is_some();
+        let is_dragging = self.drag.is_tab();
         let mut tab_row = row![].spacing(4).align_y(Alignment::Center);
 
         for (idx, entry) in tabs.iter().enumerate() {
@@ -577,11 +577,12 @@ impl FolioApp {
                 p,
             )
         };
+        let active_sub = self.overlay.file_menu_submenu();
         let file_submenu = |icon_bytes: &'static [u8],
                             label: &'static str,
                             sub: FileMenuSubmenu|
          -> Element<'_, Message> {
-            let active = self.chrome.file_menu_sub == sub;
+            let active = active_sub == sub;
             let ic_col = kit::rgba(if active { p.accent } else { p.muted_ink });
             kit::menu_submenu_row(
                 kit::MenuSubmenuRowSpec {
@@ -643,7 +644,7 @@ impl FolioApp {
         )
         .on_press(Message::CloseFileMenu);
 
-        let menu_cluster: Element<'_, Message> = match self.chrome.file_menu_sub {
+        let menu_cluster: Element<'_, Message> = match active_sub {
             FileMenuSubmenu::None => primary_card,
             FileMenuSubmenu::Recent => self.view_file_menu_recent_submenu(primary_card),
             FileMenuSubmenu::Export => self.view_file_menu_export_submenu(primary_card),
@@ -813,7 +814,7 @@ impl FolioApp {
                 },
                 true,
             )
-        } else if let Some(ref drag) = self.dragging_tab {
+        } else if let Some(drag) = self.drag.as_tab() {
             (
                 format!("Drop '{}' on a tab bar or pane edge", drag.title),
                 true,

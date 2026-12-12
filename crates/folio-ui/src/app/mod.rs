@@ -10,6 +10,7 @@ mod inspector_view;
 mod link_ops;
 mod margin_comments;
 mod metadata_ops;
+mod overlay_state;
 mod overlays;
 mod palette_view;
 mod search_ops;
@@ -96,6 +97,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
+use overlay_state::{ActiveDrag, ActiveOverlay};
 use widgets::{default_welcome_markdown, load_document_from_text};
 
 pub(super) const BOOKMARKS_PAGE_SIZE: usize = 25;
@@ -234,16 +236,7 @@ pub enum SettingsTab {
     FirefoxSync,
 }
 
-/// Mutually exclusive chrome overlay modal/dropdown state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(super) enum ActiveChromeOverlay {
-    #[default]
-    None,
-    Settings,
-    FileMenu,
-}
-
-/// Window chrome, panel visibility, and modal/menu navigation state.
+/// Window chrome, panel visibility, and remembered Settings navigation tab.
 pub(super) struct ChromeState {
     pub(super) outline_open: bool,
     pub(super) right_panel_open: bool,
@@ -251,8 +244,6 @@ pub(super) struct ChromeState {
     pub(super) left_drawer_tab: LeftDrawer,
     pub(super) right_drawer_tab: RightDrawer,
     pub(super) settings_tab: SettingsTab,
-    pub(super) file_menu_sub: FileMenuSubmenu,
-    pub(super) active_overlay: ActiveChromeOverlay,
 }
 
 impl ChromeState {
@@ -264,39 +255,6 @@ impl ChromeState {
             left_drawer_tab: settings.left_drawer_tab,
             right_drawer_tab: settings.right_drawer_tab,
             settings_tab: SettingsTab::Typography,
-            file_menu_sub: FileMenuSubmenu::None,
-            active_overlay: ActiveChromeOverlay::None,
-        }
-    }
-
-    pub(super) fn settings_open(&self) -> bool {
-        self.active_overlay == ActiveChromeOverlay::Settings
-    }
-
-    pub(super) fn file_menu_open(&self) -> bool {
-        self.active_overlay == ActiveChromeOverlay::FileMenu
-    }
-
-    pub(super) fn open_file_menu(&mut self) {
-        self.active_overlay = ActiveChromeOverlay::FileMenu;
-        self.file_menu_sub = FileMenuSubmenu::None;
-    }
-
-    pub(super) fn close_file_menu(&mut self) {
-        if self.active_overlay == ActiveChromeOverlay::FileMenu {
-            self.active_overlay = ActiveChromeOverlay::None;
-        }
-        self.file_menu_sub = FileMenuSubmenu::None;
-    }
-
-    pub(super) fn open_settings(&mut self) {
-        self.active_overlay = ActiveChromeOverlay::Settings;
-        self.file_menu_sub = FileMenuSubmenu::None;
-    }
-
-    pub(super) fn close_settings(&mut self) {
-        if self.active_overlay == ActiveChromeOverlay::Settings {
-            self.active_overlay = ActiveChromeOverlay::None;
         }
     }
 }
@@ -785,24 +743,14 @@ pub struct FolioApp {
     pub(super) font_preview_cache: Option<(FontPreviewKey, image::Handle, u32)>,
     pub(super) input: InputState,
     pub(super) words_typed_today: u64,
-    pub(super) dragging_tab: Option<DraggedTab>,
+    pub(super) overlay: ActiveOverlay,
+    pub(super) drag: ActiveDrag,
     pub(super) hovered_drop: Option<(PaneId, DropZone)>,
     pub(super) hovered_block: Option<(PaneId, VisibleBlockRect)>,
     pub(super) hovered_citation: Option<(PaneId, VisibleCitationRect)>,
     pub(super) hovered_link: Option<(PaneId, String)>,
     pub(super) external_opener: Option<link_ops::ExternalOpener>,
-    pub(super) block_drag: Option<BlockDragState>,
-    pub(super) insert_picker: Option<InsertPickerState>,
-    pub(super) block_menu: Option<BlockMenuState>,
-    pub(super) context_menu: Option<ContextMenuState>,
-    pub(super) autocomplete: Option<AutocompleteState>,
-    pub(super) kill_ring_picker: Option<KillRingPickerState>,
-    pub(super) command_palette: Option<palette_view::CommandPaletteState>,
-    pub(super) editing_citation: Option<CitationEditorState>,
-    pub(super) selection_toolbar: selection_toolbar::SelectionToolbarState,
-    pub(super) block_export_menu: Option<block_export::BlockExportMenuState>,
     pub(super) margin_comment_hover: Option<(PaneId, usize)>,
-    pub(super) comment_editor: Option<margin_comments::CommentEditorState>,
     pub(super) video_cache: HashMap<String, crate::video_player::LoadedVideo>,
     pub(super) video_players: HashMap<(PaneId, usize), crate::video_player::VideoPlaybackSession>,
     metadata_abstracts: HashMap<DocId, metadata_ops::MetadataAbstractCache>,
@@ -1173,24 +1121,14 @@ impl FolioApp {
                 shift_held: false,
             },
             words_typed_today: cite.words_typed_today,
-            dragging_tab: None,
+            overlay: ActiveOverlay::None,
+            drag: ActiveDrag::None,
             hovered_drop: None,
             hovered_block: None,
             hovered_citation: None,
             hovered_link: None,
             external_opener: None,
-            block_drag: None,
-            insert_picker: None,
-            block_menu: None,
-            context_menu: None,
-            autocomplete: None,
-            kill_ring_picker: None,
-            command_palette: None,
-            editing_citation: None,
-            selection_toolbar: selection_toolbar::SelectionToolbarState::default(),
-            block_export_menu: None,
             margin_comment_hover: None,
-            comment_editor: None,
             video_cache: HashMap::new(),
             video_players: HashMap::new(),
             metadata_abstracts: HashMap::new(),
@@ -1389,11 +1327,9 @@ impl FolioApp {
     pub fn shortcut_context(&self) -> ShortcutContext {
         ShortcutContext {
             keymap_mode: self.keymap_mode,
-            command_palette_open: self.command_palette.is_some()
-                || self.insert_picker.is_some()
-                || self.block_menu.is_some(),
+            command_palette_open: self.overlay.is_palette_like_open(),
             has_dismissable_overlay: self.has_dismissable_overlay(),
-            block_menu_open: self.block_menu.as_ref().is_some_and(|m| m.query.is_empty()),
+            block_menu_open: self.overlay.is_empty_block_menu(),
         }
     }
 
@@ -1446,7 +1382,7 @@ impl FolioApp {
         }
 
         // Clear drag state if the mouse button is released outside a valid drop target.
-        if self.dragging_tab.is_some() {
+        if self.drag.is_tab() {
             subs.push(event::listen_with(|ev, _status, _id| match ev {
                 Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
                     Some(Message::TabDragCancel)

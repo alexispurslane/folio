@@ -2,8 +2,8 @@
 //! background SQLite store writer, Firefox Sync cloud helpers, favicons, and spellcheck jobs.
 
 use super::{
-    AutocompleteState, BOOKMARKS_PAGE_SIZE, ContextSpellHit, FolioApp, ManualAutocompleteEntry,
-    Message, RightDrawer,
+    ActiveOverlay, AutocompleteState, BOOKMARKS_PAGE_SIZE, ContextSpellHit, FolioApp,
+    ManualAutocompleteEntry, Message, RightDrawer,
 };
 use crate::kit::rgba;
 use crate::workspace::{DocId, PaneId};
@@ -323,20 +323,16 @@ impl FolioApp {
         trigger: CitationTrigger,
         caret_rect: Rect,
     ) -> Task<Message> {
-        if self.chrome.file_menu_open()
-            || self.chrome.settings_open()
-            || self.editing_citation.is_some()
-            || self.kill_ring_picker.is_some()
-            || self.command_palette.is_some()
+        if self.overlay.is_window_modal()
             || self.input.focused_editor_pane.load(Ordering::Acquire) == 0
         {
-            self.autocomplete = None;
+            self.overlay.close_autocomplete();
             return Task::none();
         }
         let snap = self.search_index.load();
         let (manual_link, hits, exact_url_match, domains) =
             collect_autocomplete_hits(&snap, &trigger.query);
-        self.autocomplete = Some(AutocompleteState {
+        self.open_overlay(ActiveOverlay::Autocomplete(Box::new(AutocompleteState {
             pane_id,
             trigger,
             caret_rect,
@@ -344,12 +340,12 @@ impl FolioApp {
             hits,
             exact_url_match,
             selected: 0,
-        });
+        })));
         self.queue_missing_favicons(domains)
     }
 
     pub(super) fn accept_autocomplete(&mut self, item_idx: usize) -> Task<Message> {
-        let Some(ac) = self.autocomplete.take() else {
+        let Some(ac) = self.overlay.take_autocomplete() else {
             return Task::none();
         };
 
@@ -681,7 +677,7 @@ impl FolioApp {
         {
             self.hovered_block = None;
         }
-        if self.autocomplete.is_some()
+        if self.overlay.is_autocomplete()
             && self.active_doc_id() == Some(doc_id)
             && let Some(tab_arc) = self.active_tab_model()
             && let Ok(tab) = tab_arc.lock()
@@ -689,7 +685,7 @@ impl FolioApp {
             let doc_handle = tab.doc.clone();
             let cur = tab.session.cursor;
             if doc_handle.read(|buf| crate::doc_widget::check_trigger(buf, cur).is_none()) {
-                self.autocomplete = None;
+                self.overlay.close_autocomplete();
             }
         }
     }

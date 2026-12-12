@@ -2349,3 +2349,384 @@ fn narrow_triple_split_pane_keeps_selection_link_input_visible_and_clickable() {
         .expect("selection link input must be clickable in narrow split pane");
 }
 
+fn boot_test_app_with_citation(
+    tmp: &TempDir,
+    cli_paths: Vec<PathBuf>,
+    cite_key: &str,
+) -> FolioApp {
+    use folio_cite::{BookmarkCitation, CitationKind, CitationStore, SourceKind};
+
+    let db_path = tmp.path().join("citations.sqlite");
+    {
+        let mut store = CitationStore::open(&db_path).expect("open citation store");
+        store
+            .upsert_manual_citation(&BookmarkCitation {
+                id: 1,
+                cite_key: cite_key.into(),
+                title: "Critique of Pure Reason".into(),
+                url: format!("https://example.org/{cite_key}"),
+                folder: "Philosophy".into(),
+                firefox_tags: Vec::new(),
+                authors: vec!["Immanuel Kant".into()],
+                date: Some("1781".into()),
+                publisher: None,
+                doi: None,
+                entry_type: CitationKind::Book,
+                container_title: None,
+                volume: None,
+                issue: None,
+                pages: None,
+                accessed_at: "2026-12-01".into(),
+                enriched: true,
+                is_bookmark: true,
+                visit_count: 1,
+                last_visit_secs: 1_700_000_000,
+                frecency: 100,
+                source: SourceKind::Bookmark,
+                used_in_docs: Vec::new(),
+            })
+            .expect("seed citation");
+    }
+    let (mut app, _task) = FolioApp::boot_with_config(FolioBootConfig {
+        fonts: shared_fonts(),
+        spell_dict: shared_spell_dict(),
+        personal_dict: PersonalDictionary::default(),
+        cli_paths,
+        settings_path: Some(tmp.path().join("settings.json")),
+        citations_db_path: Some(db_path),
+        enable_firefox_watcher: false,
+        load_sync_creds: false,
+    });
+    app.flush_background_workers_sync();
+    app
+}
+
+fn trigger_citation_autocomplete(app: &mut FolioApp, offset: usize) {
+    use folio_core::{DocPos, Key, KeyStroke, Modifiers};
+
+    app.set_active_cursor_and_mark(DocPos::new(0, offset), None);
+    for ch in " [@kant".chars() {
+        let stroke = if ch == ' ' {
+            KeyStroke::new(Key::Space, Modifiers::NONE)
+        } else {
+            KeyStroke::plain(ch)
+        };
+        app.dispatch_editor_key_stroke(stroke);
+    }
+}
+
+fn assert_window_modal_mutual_exclusion(app: &mut FolioApp) {
+    use folio_ui::app::FileMenuSubmenu;
+    use folio_ui::command_palette::PaletteMessage;
+
+    // 1. Settings -> clears hover target.
+    let _ = app.update(Message::ToggleSettings);
+    assert!(app.inspect_ui_state().overlays.settings_open);
+    assert!(app.hovered_link().is_none());
+
+    // 2. FileMenu replaces Settings.
+    let _ = app.update(Message::ToggleFileMenu);
+    let _ = app.update(Message::SetFileMenuSubmenu(FileMenuSubmenu::Recent));
+    let snap = app.inspect_ui_state();
+    assert!(snap.overlays.file_menu_open);
+    assert!(!snap.overlays.settings_open);
+    assert_eq!(snap.file_menu_sub, FileMenuSubmenu::Recent);
+
+    // 3. CommandPalette replaces FileMenu (and resets FileMenu submenu).
+    let _ = app.update(Message::Palette(PaletteMessage::Open));
+    let snap = app.inspect_ui_state();
+    assert!(app.is_command_palette_open());
+    assert!(!snap.overlays.file_menu_open);
+    assert_eq!(snap.file_menu_sub, FileMenuSubmenu::None);
+
+    // 4. CitationEditor replaces CommandPalette.
+    let _ = app.update(Message::OpenCitationEditor("kant1781".into()));
+    assert!(app.is_citation_editor_open());
+    assert!(!app.is_command_palette_open());
+}
+
+#[test]
+fn active_overlay_enforces_mutual_exclusion_across_modals_popups_and_selection_link_editor() {
+    use folio_core::{BlockFlags, DocPos, KeyStroke, KeymapMode};
+    use folio_ui::app::{
+        BlockExportAction, BlockExportKind, BlockFlagAction, SelectionFormatAction,
+    };
+    use folio_ui::doc_widget::DocumentSignal;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let alpha = tmp.path().join("alpha.md");
+    fs::write(&alpha, "Alpha beta gamma.\n\nSecond paragraph.").expect("write alpha");
+
+    let mut app = boot_test_app_with_citation(&tmp, vec![alpha], "kant1781");
+    let _ = app.update(Message::SetKeymap(KeymapMode::Emacs));
+    let pane = app.workspace.focused_pane;
+
+    // Seed a link hover so we also verify opening an overlay clears hover targets.
+    let _ = app.update(Message::Document(DocumentSignal::LinkHoverChanged {
+        pane_id: pane.0,
+        target: Some("https://example.org/hover".into()),
+    }));
+    assert_eq!(app.hovered_link(), Some((pane, "https://example.org/hover")));
+
+    assert_window_modal_mutual_exclusion(&mut app);
+
+    // 5. ContextMenu replaces CitationEditor.
+    let _ = app.update(Message::Document(DocumentSignal::ContextMenuRequested {
+        pane_id: pane.0,
+        window_x: 100.0,
+        window_y: 100.0,
+        has_selection: false,
+        click_pos: DocPos::new(0, 0),
+    }));
+    assert!(app.is_context_menu_open());
+    assert!(!app.is_citation_editor_open());
+
+    // 6. InsertPicker replaces ContextMenu.
+    let _ = app.update(Message::OpenInsertPicker(pane, 0, 120.0, 120.0));
+    assert!(!app.is_context_menu_open());
+    assert!(app.shortcut_context().command_palette_open);
+
+    // 7. BlockMenu replaces InsertPicker.
+    let _ = app.update(Message::Document(
+        DocumentSignal::BlockSelectionMenuRequested {
+            pane_id: pane.0,
+            anchor_block: 0,
+        },
+    ));
+    assert!(app.shortcut_context().block_menu_open);
+
+    // 8. BlockExportMenu replaces BlockMenu.
+    let _ = app.update(Message::BlockExport(BlockExportAction::Open {
+        pane_id: pane,
+        block_idx: 0,
+        kind: BlockExportKind::Table,
+        right_x: 320.0,
+        top_y: 120.0,
+    }));
+    assert!(!app.shortcut_context().block_menu_open);
+    assert!(app.shortcut_context().has_dismissable_overlay);
+
+    // 9. CommentEditor replaces BlockExportMenu.
+    let _ = app.update(Message::BlockFlag(BlockFlagAction::OpenCommentEditor {
+        pane_id: pane,
+        block_idx: 0,
+        comment_idx: None,
+        default_flags: BlockFlags::TODO,
+    }));
+    assert!(app.shortcut_context().has_dismissable_overlay);
+
+    // 10. SelectionLinkEditor replaces CommentEditor when text is selected.
+    app.set_active_cursor_and_mark(DocPos::new(0, 5), Some(DocPos::new(0, 0)));
+    let _ = app.update(Message::SelectionFormat(
+        SelectionFormatAction::OpenLinkEditor,
+    ));
+    assert!(app.shortcut_context().has_dismissable_overlay);
+
+    // 11. KillRingPicker replaces SelectionLinkEditor.
+    app.dispatch_editor_key_stroke(KeyStroke::ctrl('c'));
+    app.dispatch_editor_key_stroke(KeyStroke::plain('y'));
+    assert!(app.is_kill_ring_picker_open());
+
+    // 12. Dismiss KillRingPicker, trigger Autocomplete, then verify SelectionLinkEditor replaces it.
+    let _ = app.update(Message::DismissOverlay);
+    assert!(!app.is_kill_ring_picker_open());
+    trigger_citation_autocomplete(&mut app, 17);
+    assert!(app.active_autocomplete_snapshot().is_some());
+    let _ = app.update(Message::SelectionFormat(
+        SelectionFormatAction::OpenLinkEditor,
+    ));
+    assert!(
+        app.active_autocomplete_snapshot().is_none(),
+        "opening SelectionLinkEditor must replace Autocomplete"
+    );
+    assert!(app.shortcut_context().has_dismissable_overlay);
+}
+
+#[test]
+fn settings_reopen_remembers_last_selected_tab_after_other_overlays() {
+    use folio_ui::app::SettingsTab;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let mut app = boot_test_app(tmp.path().join("settings.json"), Vec::new());
+
+    let _ = app.update(Message::ToggleSettings);
+    assert!(app.inspect_ui_state().overlays.settings_open);
+    let _ = app.update(Message::SelectSettingsTab(SettingsTab::Citations));
+    assert_eq!(app.active_settings_tab(), SettingsTab::Citations);
+
+    // Replace Settings with FileMenu, then reopen Settings: the last tab must be preserved.
+    let _ = app.update(Message::ToggleFileMenu);
+    assert!(!app.inspect_ui_state().overlays.settings_open);
+    assert!(app.inspect_ui_state().overlays.file_menu_open);
+
+    let _ = app.update(Message::ToggleSettings);
+    let snap = app.inspect_ui_state();
+    assert!(snap.overlays.settings_open);
+    assert!(!snap.overlays.file_menu_open);
+    assert_eq!(snap.settings_tab, SettingsTab::Citations);
+}
+
+#[test]
+fn active_drag_enforces_tab_vs_block_drag_mutual_exclusion_and_cleanup() {
+    let tmp = TempDir::new().expect("tempdir");
+    let alpha = tmp.path().join("alpha.md");
+    fs::write(&alpha, "First block.\n\nSecond block.").expect("write alpha");
+
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![alpha]);
+    let pane = app.workspace.focused_pane;
+    let _ = app.update(Message::NewTabInPane(pane));
+    let _ = app.update(Message::SelectTab(pane, 0));
+
+    // Start a tab drag, then start a block drag: ActiveDrag replaces the tab drag.
+    let _ = app.update(Message::TabDragStart(pane, 0, "alpha.md".into()));
+    assert!(app.inspect_ui_state().overlays.is_dragging_tab);
+
+    let _ = app.update(Message::BlockGripperPress(pane, 0, 48.0, 48.0));
+    assert!(
+        !app.inspect_ui_state().overlays.is_dragging_tab,
+        "starting a block drag must replace any active tab drag"
+    );
+    let _ = app.update(Message::BlockDragMove(180.0));
+    let _ = app.update(Message::BlockDragRelease);
+    assert!(!app.inspect_ui_state().overlays.is_dragging_tab);
+
+    // Start a block drag, then start a tab drag: tab drag replaces block drag so a stale
+    // BlockDragRelease must NOT open BlockMenu.
+    let _ = app.update(Message::BlockGripperPress(pane, 0, 48.0, 48.0));
+    let _ = app.update(Message::TabDragStart(pane, 0, "alpha.md".into()));
+    assert!(app.inspect_ui_state().overlays.is_dragging_tab);
+
+    let _ = app.update(Message::BlockDragRelease);
+    assert!(
+        !app.shortcut_context().block_menu_open,
+        "stale BlockDragRelease after tab drag replaced block drag must be a no-op"
+    );
+    assert!(app.inspect_ui_state().overlays.is_dragging_tab);
+
+    let _ = app.update(Message::TabDragCancel);
+    assert!(!app.inspect_ui_state().overlays.is_dragging_tab);
+    assert!(app.is_editor_focused());
+}
+
+#[test]
+fn dismiss_overlay_closes_each_overlay_restores_focus_and_clears_block_selection() {
+    use folio_core::{BlockFlags, DocPos};
+    use folio_ui::app::{
+        BlockExportAction, BlockExportKind, BlockFlagAction, SelectionFormatAction,
+    };
+    use folio_ui::command_palette::PaletteMessage;
+    use folio_ui::doc_widget::DocumentSignal;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let alpha = tmp.path().join("alpha.md");
+    fs::write(&alpha, "Alpha beta gamma.\n\nSecond block.").expect("write alpha");
+
+    let mut app = boot_test_app_with_citation(&tmp, vec![alpha], "kant1781");
+    let pane = app.workspace.focused_pane;
+
+    // Clicking gripper without dragging opens BlockMenu and selects block 0; Escape must
+    // close BlockMenu, clear selected_blocks, and restore editor focus.
+    let _ = app.update(Message::BlockGripperPress(pane, 0, 48.0, 48.0));
+    let _ = app.update(Message::BlockDragRelease);
+    assert!(app.shortcut_context().block_menu_open);
+    assert_eq!(app.active_selected_block_count(), 1);
+    let _ = app.update(Message::DismissOverlay);
+    assert!(!app.shortcut_context().has_dismissable_overlay);
+    assert_eq!(
+        app.active_selected_block_count(),
+        0,
+        "DismissOverlay on BlockMenu must clear selected_blocks"
+    );
+    assert!(app.is_editor_focused());
+
+    // Every focus-restoring overlay closes cleanly on DismissOverlay and restores editor focus.
+    type OverlayOpener = (&'static str, Box<dyn FnOnce(&mut FolioApp)>);
+    let openers: Vec<OverlayOpener> = vec![
+        ("Settings", Box::new(|a| { let _ = a.update(Message::ToggleSettings); })),
+        ("FileMenu", Box::new(|a| { let _ = a.update(Message::ToggleFileMenu); })),
+        (
+            "CommandPalette",
+            Box::new(|a| { let _ = a.update(Message::Palette(PaletteMessage::Open)); }),
+        ),
+        (
+            "CitationEditor",
+            Box::new(|a| { let _ = a.update(Message::OpenCitationEditor("kant1781".into())); }),
+        ),
+        (
+            "ContextMenu",
+            Box::new(move |a| {
+                let _ = a.update(Message::Document(DocumentSignal::ContextMenuRequested {
+                    pane_id: pane.0,
+                    window_x: 90.0,
+                    window_y: 90.0,
+                    has_selection: false,
+                    click_pos: DocPos::new(0, 0),
+                }));
+            }),
+        ),
+        (
+            "InsertPicker",
+            Box::new(move |a| {
+                let _ = a.update(Message::OpenInsertPicker(pane, 0, 120.0, 120.0));
+            }),
+        ),
+        (
+            "BlockExportMenu",
+            Box::new(move |a| {
+                let _ = a.update(Message::BlockExport(BlockExportAction::Open {
+                    pane_id: pane,
+                    block_idx: 0,
+                    kind: BlockExportKind::Table,
+                    right_x: 300.0,
+                    top_y: 100.0,
+                }));
+            }),
+        ),
+        (
+            "CommentEditor",
+            Box::new(move |a| {
+                let _ = a.update(Message::BlockFlag(BlockFlagAction::OpenCommentEditor {
+                    pane_id: pane,
+                    block_idx: 0,
+                    comment_idx: None,
+                    default_flags: BlockFlags::TODO,
+                }));
+            }),
+        ),
+        (
+            "SelectionLinkEditor",
+            Box::new(|a| {
+                a.set_active_cursor_and_mark(DocPos::new(0, 5), Some(DocPos::new(0, 0)));
+                let _ = a.update(Message::SelectionFormat(
+                    SelectionFormatAction::OpenLinkEditor,
+                ));
+            }),
+        ),
+    ];
+
+    for (name, open) in openers {
+        open(&mut app);
+        assert!(
+            app.shortcut_context().has_dismissable_overlay,
+            "{name} must report has_dismissable_overlay = true"
+        );
+        let _ = app.update(Message::DismissOverlay);
+        assert!(
+            !app.shortcut_context().has_dismissable_overlay,
+            "DismissOverlay must close {name}"
+        );
+        assert!(
+            app.is_editor_focused(),
+            "DismissOverlay on {name} must restore editor focus"
+        );
+    }
+
+    // Autocomplete also closes cleanly on DismissOverlay.
+    trigger_citation_autocomplete(&mut app, 17);
+    assert!(app.active_autocomplete_snapshot().is_some());
+    assert!(app.shortcut_context().has_dismissable_overlay);
+    let _ = app.update(Message::DismissOverlay);
+    assert!(app.active_autocomplete_snapshot().is_none());
+    assert!(!app.shortcut_context().has_dismissable_overlay);
+}
+

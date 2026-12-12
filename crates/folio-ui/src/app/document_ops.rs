@@ -3,8 +3,8 @@
 use super::citations_ops::StoreWriteOp;
 use super::widgets::load_document_from_text;
 use super::{
-    ActiveChromeOverlay, BlockMenuState, CachedImage, ContextMenuState, ExportFormat,
-    FileMenuSubmenu, FolioApp, KillRingPickerState, LeftDrawer, Message, OpenDocument, RightDrawer,
+    ActiveOverlay, BlockMenuState, CachedImage, ContextMenuState, ExportFormat, FolioApp,
+    KillRingPickerState, LeftDrawer, Message, OpenDocument, RightDrawer,
 };
 use crate::doc_map::{
     DocumentMapCamera, DocumentMapMatches, DocumentMapSource, VIRTUAL_WINDOW_BLOCK_THRESHOLD,
@@ -43,37 +43,6 @@ struct OpenDocumentSpec {
 }
 
 impl FolioApp {
-    pub(super) fn dismiss_pane_popups(&mut self) {
-        self.insert_picker = None;
-        self.block_menu = None;
-        self.context_menu = None;
-        self.block_drag = None;
-        self.hovered_citation = None;
-        self.hovered_link = None;
-        for tab_arc in self.tab_models.values() {
-            if let Ok(mut tab) = tab_arc.lock() {
-                tab.hovered_citation = None;
-                tab.hovered_link = None;
-            }
-        }
-        self.autocomplete = None;
-        self.block_export_menu = None;
-        self.margin_comment_hover = None;
-        self.comment_editor = None;
-        self.selection_toolbar.reset();
-    }
-
-    /// Single-owner overlay transition enforcing modal mutual exclusion: closes the File menu,
-    /// Settings modal, Citation Editor modal, Kill-Ring Picker modal, and all pane popups.
-    pub(super) fn dismiss_all_modals_and_popups(&mut self) {
-        self.chrome.active_overlay = ActiveChromeOverlay::None;
-        self.chrome.file_menu_sub = FileMenuSubmenu::None;
-        self.editing_citation = None;
-        self.kill_ring_picker = None;
-        self.command_palette = None;
-        self.dismiss_pane_popups();
-    }
-
     /// Broadcasts one `ActiveSwitch` event on `DocumentIndexHub` so every subscribed worker
     /// (Spelling, Search, Citations, Height Convergence) updates cleanly for the active document.
     pub(super) fn activate_active_document_on_hub(&mut self) {
@@ -506,7 +475,7 @@ impl FolioApp {
                 let target = PaneId(pane_id);
                 let pane_changed = self.workspace.focused_pane != target;
                 self.workspace.focused_pane = target;
-                self.chrome.close_settings();
+                self.overlay.close_settings();
                 if pane_changed {
                     self.on_active_document_changed();
                 } else {
@@ -515,12 +484,7 @@ impl FolioApp {
                 self.focus_editor()
             }
             DocumentSignal::HoverChanged { pane_id, hovered } => {
-                if self.block_drag.is_none()
-                    && self.insert_picker.is_none()
-                    && self.context_menu.is_none()
-                    && self.block_export_menu.is_none()
-                    && !self.selection_toolbar.link_editor_open
-                {
+                if !self.drag.is_active() && !self.overlay.blocks_drag_gripper() {
                     self.hovered_block = hovered.map(|rect| (PaneId(pane_id), rect));
                 }
                 Task::none()
@@ -544,7 +508,7 @@ impl FolioApp {
                 anchor_block,
             } => self.handle_block_selection_menu_requested(PaneId(pane_id), anchor_block),
             DocumentSignal::BlockSelectionCleared { .. } => {
-                self.block_menu = None;
+                self.overlay.close_block_menu();
                 Task::none()
             }
             DocumentSignal::SelectionChanged { .. } => {
@@ -573,7 +537,7 @@ impl FolioApp {
                 Task::none()
             }
             DocumentSignal::CloseAutocomplete { .. } => {
-                self.autocomplete = None;
+                self.overlay.close_autocomplete();
                 Task::none()
             }
             DocumentSignal::StatusChanged {
@@ -582,7 +546,7 @@ impl FolioApp {
                 ..
             } => {
                 if prefix.is_some() {
-                    self.autocomplete = None;
+                    self.overlay.close_autocomplete();
                 }
                 self.active_prefix = prefix;
                 self.active_isearch = isearch_query;
@@ -596,11 +560,11 @@ impl FolioApp {
                 if let Some(trig) = trigger {
                     return self.open_or_update_autocomplete(PaneId(pane_id), trig, caret_rect);
                 }
-                self.autocomplete = None;
+                self.overlay.close_autocomplete();
                 Task::none()
             }
             DocumentSignal::AutocompleteMove { delta, .. } => {
-                if let Some(ref mut ac) = self.autocomplete {
+                if let Some(ac) = self.overlay.as_autocomplete_mut() {
                     let total = ac.total_items();
                     if total > 0 {
                         let len = total as isize;
@@ -610,7 +574,7 @@ impl FolioApp {
                 Task::none()
             }
             DocumentSignal::AcceptCitationAutocomplete { .. } => {
-                let idx = self.autocomplete.as_ref().map_or(0, |a| a.selected);
+                let idx = self.overlay.as_autocomplete().map_or(0, |a| a.selected);
                 self.accept_autocomplete(idx)
             }
             DocumentSignal::DocumentMutated {
@@ -630,15 +594,7 @@ impl FolioApp {
         pane_id: PaneId,
         hovered: Option<crate::render_list::VisibleCitationRect>,
     ) -> Task<Message> {
-        let can_show_hover = !self.chrome.settings_open()
-            && self.editing_citation.is_none()
-            && self.kill_ring_picker.is_none()
-            && self.command_palette.is_none()
-            && self.block_drag.is_none()
-            && self.insert_picker.is_none()
-            && self.block_menu.is_none()
-            && self.context_menu.is_none();
-        if !can_show_hover {
+        if self.drag.is_active() || self.overlay.blocks_hover_chrome() {
             self.hovered_citation = None;
             return Task::none();
         }
@@ -662,9 +618,6 @@ impl FolioApp {
     ) -> Task<Message> {
         let pane_changed = self.workspace.focused_pane != pid;
         self.workspace.focused_pane = pid;
-        self.insert_picker = None;
-        self.context_menu = None;
-        self.autocomplete = None;
         if pane_changed {
             self.sync_active_document_views();
         }
@@ -691,7 +644,7 @@ impl FolioApp {
         let (x, y) = anchor_rect
             .map(|br| ((br.x - 4.0).max(44.0), br.grip_y.max(16.0)))
             .unwrap_or((120.0, 120.0));
-        self.block_menu = Some(BlockMenuState {
+        self.open_overlay(ActiveOverlay::BlockMenu(BlockMenuState {
             pane_id: pid,
             block_idx: anchor_block,
             x,
@@ -699,7 +652,7 @@ impl FolioApp {
             query: String::new(),
             selected: 0,
             open_submenu: None,
-        });
+        }));
         self.focus_popup_input(crate::block_picker::BLOCK_MENU_SEARCH_ID)
     }
 
@@ -712,20 +665,19 @@ impl FolioApp {
     ) -> Task<Message> {
         let pane_changed = self.workspace.focused_pane != pid;
         self.workspace.focused_pane = pid;
-        self.dismiss_pane_popups();
         if pane_changed {
             self.sync_active_document_views();
         }
         let spell_hit = self.lookup_context_spell_hit(pid, click_pos);
         let link_target = self.lookup_context_link_target(pid, click_pos);
-        self.context_menu = Some(ContextMenuState {
+        self.open_overlay(ActiveOverlay::ContextMenu(Box::new(ContextMenuState {
             pane_id: pid,
             x: local_pos.0,
             y: local_pos.1,
             has_selection,
             spell_hit,
             link_target,
-        });
+        })));
         Task::none()
     }
 
@@ -819,11 +771,10 @@ impl FolioApp {
             EditorCommand::ToggleFocusDimming => return self.update(Message::CycleFocusDimming),
             EditorCommand::ToggleTypewriterScroll => return self.update(Message::ToggleTypewriter),
             EditorCommand::BrowseKillRing => {
-                self.dismiss_all_modals_and_popups();
-                self.kill_ring_picker = Some(KillRingPickerState {
+                self.open_overlay(ActiveOverlay::KillRingPicker(KillRingPickerState {
                     pane_id: pid,
                     query: String::new(),
-                });
+                }));
                 return self.focus_chrome_input("kill-ring-search");
             }
             EditorCommand::OpenFindPanel => {

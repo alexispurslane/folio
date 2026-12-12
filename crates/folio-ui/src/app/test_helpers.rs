@@ -405,7 +405,7 @@ impl FolioApp {
     /// transient `Image`/`Table` raw edit when moving off a block) and refreshes inline ghosts.
     pub fn set_active_cursor_and_mark(&mut self, cursor: DocPos, mark: Option<DocPos>) {
         self.mark_editor_focused();
-        self.autocomplete = None;
+        self.overlay.close_autocomplete();
         let Some(tab_arc) = self.active_tab_model() else {
             return;
         };
@@ -424,7 +424,7 @@ impl FolioApp {
                 tab.active_word_ghost = self.services.predict_active_ghost(
                     doc,
                     &tab.session,
-                    self.spellcheck_enabled && self.autocomplete.is_none(),
+                    self.spellcheck_enabled && !self.overlay.is_autocomplete(),
                 );
             });
         }
@@ -524,13 +524,13 @@ impl FolioApp {
         let pane_id = self.workspace.focused_pane;
         let has_pending_prefix = self.active_tab_pending_prefix().is_some();
         if !has_pending_prefix
-            && self.autocomplete.is_some()
+            && self.overlay.is_autocomplete()
             && self.handle_headless_autocomplete_key(pane_id, stroke)
         {
             return;
         }
         if !has_pending_prefix
-            && self.autocomplete.is_none()
+            && !self.overlay.is_autocomplete()
             && stroke == KeyStroke::new(Key::Tab, Modifiers::NONE)
             && self.try_accept_active_ghost_headless(pane_id)
         {
@@ -602,7 +602,7 @@ impl FolioApp {
                 isearch_query: None,
             }));
         }
-        if trigger_evaluated && (trigger.is_some() || self.autocomplete.is_some()) {
+        if trigger_evaluated && (trigger.is_some() || self.overlay.is_autocomplete()) {
             let _ = self.update(Message::Document(DocumentSignal::CitationTriggerChanged {
                 pane_id: pane_id.0,
                 trigger,
@@ -724,7 +724,7 @@ impl FolioApp {
 
     /// Returns `(selected_index, hit_cite_keys)` when `[@` citation autocomplete is open.
     pub fn active_autocomplete_snapshot(&self) -> Option<(usize, Vec<String>)> {
-        self.autocomplete.as_ref().map(|ac| {
+        self.overlay.as_autocomplete().map(|ac| {
             let mut keys = Vec::new();
             if let Some(ref manual) = ac.manual_link {
                 keys.push(manual.preview_cite_key.clone());
@@ -736,22 +736,22 @@ impl FolioApp {
 
     /// Returns `true` when the Citation Editor modal is open.
     pub fn is_citation_editor_open(&self) -> bool {
-        self.editing_citation.is_some()
+        self.overlay.is_citation_editor()
     }
 
     /// Returns `true` when the Kill-Ring Picker modal is open.
     pub fn is_kill_ring_picker_open(&self) -> bool {
-        self.kill_ring_picker.is_some()
+        self.overlay.is_kill_ring_picker()
     }
 
     /// Returns `true` when the Spotlight Command Palette overlay is open.
     pub fn is_command_palette_open(&self) -> bool {
-        self.command_palette.is_some()
+        self.overlay.is_command_palette()
     }
 
     /// Returns `true` when the editor right-click context menu is open.
     pub fn is_context_menu_open(&self) -> bool {
-        self.context_menu.is_some()
+        self.overlay.is_context_menu()
     }
 
     /// Returns the pane and target URL of the currently hovered unfocused link, if any.
@@ -817,7 +817,7 @@ impl FolioApp {
     pub fn active_command_palette_snapshot(
         &self,
     ) -> Option<(String, usize, Vec<crate::command_palette::PaletteMatch>)> {
-        let palette = self.command_palette.as_ref()?;
+        let palette = self.overlay.as_command_palette()?;
         let ctx = self.palette_context();
         let matches = crate::command_palette::rank_palette_commands(
             &palette.query,
@@ -909,7 +909,7 @@ impl FolioApp {
         for open in self.documents.values() {
             open.doc.read(DocumentBuffer::check_invariants);
         }
-        if let Some(ref palette) = self.command_palette {
+        if let Some(palette) = self.overlay.as_command_palette() {
             let count = crate::command_palette::rank_palette_commands(
                 &palette.query,
                 &self.palette_context(),
@@ -1191,12 +1191,12 @@ impl FolioApp {
             left_drawer_tab: self.chrome.left_drawer_tab,
             right_drawer_tab: self.chrome.right_drawer_tab,
             overlays: OverlaySnapshot {
-                settings_open: self.chrome.settings_open(),
-                file_menu_open: self.chrome.file_menu_open(),
-                is_dragging_tab: self.dragging_tab.is_some(),
+                settings_open: self.overlay.is_settings(),
+                file_menu_open: self.overlay.is_file_menu(),
+                is_dragging_tab: self.drag.is_tab(),
             },
             settings_tab: self.chrome.settings_tab,
-            file_menu_sub: self.chrome.file_menu_sub,
+            file_menu_sub: self.overlay.file_menu_submenu(),
             recent_files: self.recent_files.clone(),
             spell_issue_count: if self.spellcheck_enabled {
                 self.services.spell_cache.doc_issues().len()

@@ -1,7 +1,7 @@
 //! Notion-style floating selection formatting toolbar (Bold, Italic, Underline, Strikethrough,
 //! and inline-expanding Link URL editor) pinned above highlighted prose in the active pane.
 
-use super::{FolioApp, Message};
+use super::{ActiveOverlay, FolioApp, Message};
 use crate::PANE_HEADER_SLOT_HEIGHT_PX;
 use crate::doc_widget::{LiveTabModel, UnclampedPin};
 use crate::icons;
@@ -33,20 +33,6 @@ pub enum SelectionFormatAction {
     CloseLinkEditor,
 }
 
-/// Ephemeral UI state for the floating selection toolbar's inline link URL editor.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct SelectionToolbarState {
-    pub(crate) link_editor_open: bool,
-    pub(crate) link_url: String,
-}
-
-impl SelectionToolbarState {
-    pub(super) fn reset(&mut self) {
-        self.link_editor_open = false;
-        self.link_url.clear();
-    }
-}
-
 /// Resolved active single-block prose selection eligible for the floating formatting toolbar.
 pub(super) struct ActiveSelectionInfo {
     pub(super) formats: ActiveInlineFormats,
@@ -64,20 +50,7 @@ impl FolioApp {
         if pane_id != self.workspace.focused_pane {
             return None;
         }
-        let blocked = self.dragging_tab.is_some()
-            || self.block_drag.is_some()
-            || self.chrome.settings_open()
-            || self.chrome.file_menu_open()
-            || self.editing_citation.is_some()
-            || self.kill_ring_picker.is_some()
-            || self.command_palette.is_some()
-            || self.insert_picker.is_some()
-            || self.block_menu.is_some()
-            || self.block_export_menu.is_some()
-            || self.comment_editor.is_some()
-            || self.context_menu.is_some()
-            || self.autocomplete.is_some();
-        if blocked {
+        if self.drag.is_active() || self.overlay.blocks_selection_toolbar() {
             return None;
         }
         let tab = tab_arc.lock().ok()?;
@@ -158,7 +131,7 @@ impl FolioApp {
     }
 
     pub(super) fn sync_selection_toolbar_on_change(&mut self) {
-        if !self.selection_toolbar.link_editor_open {
+        if !self.overlay.is_selection_link_editor() {
             return;
         }
         let pane_id = self.workspace.focused_pane;
@@ -167,7 +140,7 @@ impl FolioApp {
             .and_then(|arc| self.active_selection_for_toolbar(pane_id, &arc))
             .is_some();
         if !still_selected {
-            self.selection_toolbar.reset();
+            self.overlay.close_selection_link_editor();
         }
     }
 
@@ -178,7 +151,7 @@ impl FolioApp {
         let pane_id = self.workspace.focused_pane;
         match action {
             SelectionFormatAction::Toggle(kind) => {
-                self.selection_toolbar.reset();
+                self.overlay.close_selection_link_editor();
                 let focus_task = self.focus_editor();
                 let edit_task = self.edit_pane_doc_and_refresh(pane_id, |tab, doc| {
                     let Some(sel) = tab.session.selection() else {
@@ -197,17 +170,17 @@ impl FolioApp {
                     .and_then(|arc| self.active_selection_for_toolbar(pane_id, &arc))
                     .and_then(|info| info.formats.link_url)
                     .unwrap_or_default();
-                self.selection_toolbar.link_editor_open = true;
-                self.selection_toolbar.link_url = existing;
+                self.open_overlay(ActiveOverlay::SelectionLinkEditor { url: existing });
                 self.focus_popup_input(SELECTION_LINK_INPUT_ID)
             }
             SelectionFormatAction::LinkUrlChanged(url) => {
-                self.selection_toolbar.link_url = url;
+                if let Some(current) = self.overlay.selection_link_url_mut() {
+                    *current = url;
+                }
                 Task::none()
             }
             SelectionFormatAction::ApplyLink => {
-                let url = self.selection_toolbar.link_url.clone();
-                self.selection_toolbar.reset();
+                let url = self.overlay.take_selection_link_url().unwrap_or_default();
                 let focus_task = self.focus_editor();
                 let edit_task = self.edit_pane_doc_and_refresh(pane_id, |tab, doc| {
                     let Some(sel) = tab.session.selection() else {
@@ -221,7 +194,7 @@ impl FolioApp {
                 Task::batch([focus_task, edit_task])
             }
             SelectionFormatAction::RemoveLink => {
-                self.selection_toolbar.reset();
+                self.overlay.close_selection_link_editor();
                 let focus_task = self.focus_editor();
                 let edit_task = self.edit_pane_doc_and_refresh(pane_id, |tab, doc| {
                     let Some(sel) = tab.session.selection() else {
@@ -235,7 +208,7 @@ impl FolioApp {
                 Task::batch([focus_task, edit_task])
             }
             SelectionFormatAction::CloseLinkEditor => {
-                self.selection_toolbar.reset();
+                self.overlay.close_selection_link_editor();
                 self.focus_editor()
             }
         }
@@ -247,7 +220,8 @@ impl FolioApp {
     ) -> Element<'a, Message> {
         let p = self.theme.palette();
         let has_link = info.formats.link_url.is_some();
-        let link_open = self.selection_toolbar.link_editor_open;
+        let link_url = self.overlay.selection_link_url();
+        let link_open = link_url.is_some();
         let link_active = has_link || link_open;
         let link_btn = kit::with_id(
             SELECTION_LINK_BUTTON_ID,
@@ -268,13 +242,14 @@ impl FolioApp {
         );
 
         let bar_h = 34.0_f32;
-        let (bar_body, card_w, bar_w_est): (Element<'a, Message>, Length, f32) = if link_open {
-            let input = kit::text_field(
-                "https://example.com",
-                &self.selection_toolbar.link_url,
-                |u| Message::SelectionFormat(SelectionFormatAction::LinkUrlChanged(u)),
-                p,
-            )
+        let (bar_body, card_w, bar_w_est): (Element<'a, Message>, Length, f32) =
+            if let Some(current_url) = link_url {
+                let input = kit::text_field(
+                    "https://example.com",
+                    current_url,
+                    |u| Message::SelectionFormat(SelectionFormatAction::LinkUrlChanged(u)),
+                    p,
+                )
             .id(Id::new(SELECTION_LINK_INPUT_ID))
             .width(Length::Fill)
             .on_submit(Message::SelectionFormat(SelectionFormatAction::ApplyLink));
