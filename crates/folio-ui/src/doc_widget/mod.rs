@@ -596,6 +596,7 @@ pub struct DocumentWidget<Message> {
     pub typo: TypographyConfig,
     pub raster_mode: RasterMode,
     pub focus_dimming: FocusDimmingMode,
+    pub metadata_card_height_px: f32,
     pub on_signal: Box<dyn Fn(DocumentSignal) -> Message>,
 }
 
@@ -855,6 +856,7 @@ where
                 },
             },
             search_highlights,
+            metadata_card_height_px: self.metadata_card_height_px,
         };
 
         let snap = self.view.doc.snapshot();

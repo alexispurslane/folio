@@ -1008,6 +1008,9 @@ impl FolioApp {
                 let ov = self.services.search_highlights.load_full();
                 (ov.doc_id == tab.doc_id && !ov.is_empty()).then_some(ov)
             },
+            metadata_card_height_px: tab
+                .doc
+                .read(|doc| self.metadata_card_height_for_doc(crate::workspace::DocId(tab.doc_id), doc)),
         }
     }
 

@@ -600,9 +600,7 @@ fn block_or_file_message(id: PaletteCommandId, ctx: &PaletteContext) -> Option<M
         }
         PaletteCommandId::InsertImage => Message::InsertBlockType(p, b, BlockType::Image),
         PaletteCommandId::InsertVideo => Message::InsertBlockType(p, b, BlockType::Video),
-        PaletteCommandId::InsertDocumentMetadata => {
-            Message::InsertBlockType(p, b, BlockType::DocumentMetadata)
-        }
+        PaletteCommandId::InsertDocumentMetadata => Message::OpenOrInsertDocumentMetadata,
         PaletteCommandId::NewTab => Message::NewTabInPane(p),
         PaletteCommandId::OpenFile => Message::OpenFileDialog,
         PaletteCommandId::SaveFile => Message::SaveActiveDocument,
@@ -615,7 +613,7 @@ fn block_or_file_message(id: PaletteCommandId, ctx: &PaletteContext) -> Option<M
         PaletteCommandId::ExportFountain => Message::ExportFountain,
         PaletteCommandId::ExportFdx => Message::ExportFdx,
         PaletteCommandId::ExportScreenplayPdf => Message::ExportScreenplayPdf,
-        PaletteCommandId::EditTitlePage => Message::OpenTitlePageEditor,
+        PaletteCommandId::EditTitlePage => Message::OpenOrInsertDocumentMetadata,
         PaletteCommandId::ClearRecentFiles => Message::ClearRecentFiles,
         _ => return None,
     };

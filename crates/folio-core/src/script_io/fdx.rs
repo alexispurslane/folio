@@ -2,8 +2,8 @@
 //! XML dependencies.
 
 use crate::document::{
-    AnnotatedBlock, BlockComment, BlockData, BlockFlags, DocumentBuffer, ScriptElementKind,
-    TitlePageMeta,
+    AnnotatedBlock, BlockComment, BlockData, BlockFlags, DocumentBuffer, DocumentMetadata,
+    ScriptElementKind,
 };
 
 /// Maximum XML element nesting depth allowed to prevent stack overflow on malformed/fuzz inputs.
@@ -45,11 +45,10 @@ pub fn import_fdx(xml: &str) -> Result<DocumentBuffer, String> {
         .and_then(|tp| tp.find_child("Content"))
         .and_then(parse_fdx_title_page);
 
-    let mut doc = DocumentBuffer::from_annotated_blocks(blocks);
-    if let Some(tp) = title_page {
-        doc.set_title_page(Some(tp));
+    if let Some(meta) = title_page {
+        blocks.insert(0, AnnotatedBlock::plain(BlockData::document_metadata(meta)));
     }
-    Ok(doc)
+    Ok(DocumentBuffer::from_annotated_blocks(blocks))
 }
 
 /// Exports a [`DocumentBuffer`] to Final Draft `.fdx` XML (Version 5).
@@ -64,7 +63,10 @@ pub fn export_fdx(doc: &DocumentBuffer, include_notes: bool) -> String {
     out.push_str("  <Content>\n");
 
     let active_indices: Vec<usize> = (0..doc.block_count())
-        .filter(|&i| !doc.block_flags_at(i).contains(BlockFlags::OMITTED))
+        .filter(|&i| {
+            !matches!(doc.block(i).data, BlockData::DocumentMetadata(_))
+                && !doc.block_flags_at(i).contains(BlockFlags::OMITTED)
+        })
         .collect();
 
     let mut pos = 0usize;
@@ -89,10 +91,8 @@ pub fn export_fdx(doc: &DocumentBuffer, include_notes: bool) -> String {
 
     out.push_str("  </Content>\n");
 
-    if let Some(tp) = doc.title_page()
-        && !tp.is_empty()
-    {
-        write_fdx_title_page(tp, &mut out);
+    if let Some(meta) = doc.document_metadata().filter(|m| !m.is_empty()) {
+        write_fdx_title_page(meta, &mut out);
     }
 
     out.push_str("</FinalDraft>\n");
@@ -211,22 +211,21 @@ fn write_fdx_paragraph(
     out.push_str("</Paragraph>\n");
 }
 
-fn write_fdx_title_page(tp: &TitlePageMeta, out: &mut String) {
+fn write_fdx_title_page(meta: &DocumentMetadata, out: &mut String) {
     out.push_str("  <TitlePage>\n");
     out.push_str("    <Content>\n");
+    let contact = meta.effective_contact();
     let fields = [
-        ("Title", "Center", tp.title.as_deref()),
-        ("Subtitle", "Center", tp.subtitle.as_deref()),
-        ("Credit", "Center", tp.credit.as_deref()),
-        ("Author", "Center", tp.author.as_deref()),
-        ("Draft", "Left", tp.draft.as_deref()),
-        ("Date", "Left", tp.date.as_deref()),
-        ("Contact", "Left", tp.contact.as_deref()),
+        ("Title", "Center", meta.title.as_str()),
+        ("Subtitle", "Center", meta.subtitle.as_str()),
+        ("Credit", "Center", meta.credit.as_str()),
+        ("Author", "Center", meta.author.as_str()),
+        ("Draft", "Left", meta.draft.as_str()),
+        ("Date", "Left", meta.date.as_str()),
+        ("Contact", "Left", contact.as_deref().unwrap_or("")),
     ];
-    for (label, align, val) in fields {
-        if let Some(text) = val
-            && !text.is_empty()
-        {
+    for (label, align, text) in fields {
+        if !text.is_empty() {
             out.push_str("      <Paragraph Alignment=\"");
             out.push_str(align);
             out.push_str("\" Label=\"");
@@ -240,8 +239,8 @@ fn write_fdx_title_page(tp: &TitlePageMeta, out: &mut String) {
     out.push_str("  </TitlePage>\n");
 }
 
-fn parse_fdx_title_page(content: &XmlElement) -> Option<TitlePageMeta> {
-    let mut meta = TitlePageMeta::default();
+fn parse_fdx_title_page(content: &XmlElement) -> Option<DocumentMetadata> {
+    let mut meta = DocumentMetadata::default();
     let mut unlabeled: Vec<String> = Vec::new();
 
     for child in &content.children {
@@ -257,29 +256,29 @@ fn parse_fdx_title_page(content: &XmlElement) -> Option<TitlePageMeta> {
             continue;
         }
         match p.attr("Label").map(str::to_ascii_lowercase).as_deref() {
-            Some("title") => meta.title = Some(trimmed.to_owned()),
-            Some("subtitle") => meta.subtitle = Some(trimmed.to_owned()),
-            Some("credit") => meta.credit = Some(trimmed.to_owned()),
-            Some("author") => meta.author = Some(trimmed.to_owned()),
-            Some("draft") => meta.draft = Some(trimmed.to_owned()),
-            Some("date") => meta.date = Some(trimmed.to_owned()),
-            Some("contact") => meta.contact = Some(trimmed.to_owned()),
+            Some("title") => meta.title = trimmed.to_owned(),
+            Some("subtitle") => meta.subtitle = trimmed.to_owned(),
+            Some("credit") => meta.credit = trimmed.to_owned(),
+            Some("author") => meta.author = trimmed.to_owned(),
+            Some("draft") => meta.draft = trimmed.to_owned(),
+            Some("date") => meta.date = trimmed.to_owned(),
+            Some("contact") => meta.contact = trimmed.to_owned(),
             _ => unlabeled.push(trimmed.to_owned()),
         }
     }
 
     if meta.is_empty() && !unlabeled.is_empty() {
         if let Some(first) = unlabeled.first() {
-            meta.title = Some(first.clone());
+            meta.title = first.clone();
         }
         if let Some(second) = unlabeled.get(1) {
             if second.to_ascii_lowercase().contains("by") {
-                meta.credit = Some(second.clone());
+                meta.credit = second.clone();
                 if let Some(third) = unlabeled.get(2) {
-                    meta.author = Some(third.clone());
+                    meta.author = third.clone();
                 }
             } else {
-                meta.author = Some(second.clone());
+                meta.author = second.clone();
             }
         }
     }

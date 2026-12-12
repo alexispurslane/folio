@@ -13,7 +13,7 @@ use folio_cite::{
 };
 use folio_core::{
     BlockAnnotations, BlockComment, BlockFlags, BlockText, BlockType, DocPos, DocumentMetadata,
-    KeymapMode, TitlePageMeta,
+    KeymapMode,
 };
 use folio_spell::normalize_word_entry;
 use folio_ui::app::{LeftDrawer, RightDrawer, SearchPanelMode};
@@ -28,7 +28,6 @@ use std::path::PathBuf;
 #[derive(Debug, Clone)]
 pub struct DiskFileContent {
     pub blocks: Vec<ModelBlock>,
-    pub title_page: Option<TitlePageMeta>,
 }
 
 pub type DiskFileMap = BTreeMap<PathBuf, DiskFileContent>;
@@ -196,7 +195,6 @@ pub struct ModelDoc {
     pub path: Option<PathBuf>,
     pub dirty: bool,
     pub blocks: Vec<ModelBlock>,
-    pub title_page: Option<TitlePageMeta>,
     pub next_uid: u64,
     pub undo_log: Vec<ModelUndoEntry>,
     pub undo_cursor: Option<usize>,
@@ -226,7 +224,6 @@ impl ModelDoc {
             path,
             dirty: false,
             blocks,
-            title_page: None,
             next_uid: uid,
             undo_log: Vec::new(),
             undo_cursor: None,
@@ -236,11 +233,6 @@ impl ModelDoc {
             placement: cite_cfg.placement,
             has_custom_citations,
         }
-    }
-
-    pub fn with_title_page(mut self, title_page: Option<TitlePageMeta>) -> Self {
-        self.title_page = title_page.filter(|m| !m.is_empty());
-        self
     }
 
     pub fn has_script_blocks(&self) -> bool {
@@ -256,11 +248,6 @@ impl ModelDoc {
             .iter()
             .filter(|b| b.kind == BlockType::SceneHeading)
             .count()
-    }
-
-    pub fn set_title_page(&mut self, meta: Option<TitlePageMeta>) {
-        self.title_page = meta.filter(|m| !m.is_empty());
-        self.dirty = true;
     }
 
     pub fn alloc_uid(&mut self) -> u64 {
@@ -843,6 +830,13 @@ impl ModelDoc {
             date: today_ymd.trim().to_owned(),
             abstract_text: String::new(),
             keywords: String::new(),
+            credit: if self.script_block_count() > 0 {
+                "Written by".to_owned()
+            } else {
+                String::new()
+            },
+            draft: String::new(),
+            contact: String::new(),
         }
     }
 
@@ -851,11 +845,20 @@ impl ModelDoc {
         after_block: usize,
         meta: DocumentMetadata,
     ) -> Option<DocPos> {
+        let idx = (after_block + 1).min(self.blocks.len());
+        self.insert_metadata_block_at(idx, meta)
+    }
+
+    pub fn insert_metadata_block_at(
+        &mut self,
+        insert_idx: usize,
+        meta: DocumentMetadata,
+    ) -> Option<DocPos> {
         if self.has_metadata_block() {
             return None;
         }
         let before = self.blocks.clone();
-        let idx = (after_block + 1).min(self.blocks.len());
+        let idx = insert_idx.min(self.blocks.len());
         let uid = self.alloc_uid();
         self.blocks.insert(idx, ModelBlock::with_metadata(uid, meta));
         self.record_mutation(before);
@@ -1541,23 +1544,22 @@ impl ReferenceUiModel {
     ) -> Self {
         let mut settings = initial_settings.sanitized();
         let mut docs = BTreeMap::new();
-        let (title, path, blocks, title_page) = if let Some(p) = cli_path.clone() {
+        let (title, path, blocks) = if let Some(p) = cli_path.clone() {
             let name = p
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("Untitled.folio")
                 .to_owned();
-            let (blocks, tp) = disk_files.get(&p).cloned().map_or_else(
-                || (vec![ModelBlock::with_uid(1, BlockType::Text, "")], None),
-                |c| (c.blocks, c.title_page),
+            let blocks = disk_files.get(&p).cloned().map_or_else(
+                || vec![ModelBlock::with_uid(1, BlockType::Text, "")],
+                |c| c.blocks,
             );
-            (name, Some(p), blocks, tp)
+            (name, Some(p), blocks)
         } else {
             (
                 "Welcome.folio".to_owned(),
                 None,
                 ModelBlock::from_pairs(WELCOME_BLOCKS),
-                None,
             )
         };
 
@@ -1571,7 +1573,7 @@ impl ReferenceUiModel {
 
         docs.insert(
             1,
-            ModelDoc::new(title, path, blocks, cite_cfg, has_custom).with_title_page(title_page),
+            ModelDoc::new(title, path, blocks, cite_cfg, has_custom),
         );
         let mut tab_docs = BTreeMap::new();
         tab_docs.insert(1, 1);
@@ -1711,16 +1713,15 @@ impl ReferenceUiModel {
             .and_then(|n| n.to_str())
             .unwrap_or("Document.folio")
             .to_owned();
-        let (blocks, title_page) = self.disk_files.get(&path).cloned().map_or_else(
-            || (vec![ModelBlock::with_uid(1, BlockType::Text, "")], None),
-            |c| (c.blocks, c.title_page),
+        let blocks = self.disk_files.get(&path).cloned().map_or_else(
+            || vec![ModelBlock::with_uid(1, BlockType::Text, "")],
+            |c| c.blocks,
         );
         let has_custom = self.settings.document_citations.contains_key(&path);
         let cite_cfg = self.settings.citation_settings_for_path(Some(&path));
         self.docs.insert(
             id,
-            ModelDoc::new(title, Some(path.clone()), blocks, cite_cfg, has_custom)
-                .with_title_page(title_page),
+            ModelDoc::new(title, Some(path.clone()), blocks, cite_cfg, has_custom),
         );
         let tid = self.alloc_tab_id(id);
         if let Some((tabs, active)) = self.layout.find_leaf_mut(self.focused_pane_id) {
@@ -2019,7 +2020,7 @@ impl ReferenceUiModel {
             .and_then(|n| n.to_str())
             .unwrap_or("Document.folio")
             .to_owned();
-        let (blocks, title_page, custom_cfg) = {
+        let (blocks, custom_cfg) = {
             let doc = self.active_doc_mut();
             doc.path = Some(path.clone());
             doc.title = new_title;
@@ -2030,10 +2031,10 @@ impl ReferenceUiModel {
                     citation_style: doc.citation_style,
                     placement: doc.placement,
                 });
-            (doc.blocks.clone(), doc.title_page.clone(), cfg)
+            (doc.blocks.clone(), cfg)
         };
         self.disk_files
-            .insert(path.clone(), DiskFileContent { blocks, title_page });
+            .insert(path.clone(), DiskFileContent { blocks });
         if let Some(cfg) = custom_cfg {
             self.settings
                 .set_document_citation_settings(path.clone(), cfg);

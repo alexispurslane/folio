@@ -384,18 +384,16 @@ fn assert_chrome_and_overlays_match(
     let open_modals = usize::from(snap.overlays.settings_open)
         + usize::from(snap.overlays.file_menu_open)
         + usize::from(app.is_citation_editor_open())
-        + usize::from(app.is_title_page_editor_open())
         + usize::from(app.is_rename_character_modal_open())
         + usize::from(app.is_session_timer_popover_open())
         + usize::from(app.is_kill_ring_picker_open())
         + usize::from(app.is_command_palette_open());
     assert!(
         open_modals <= 1,
-        "step {step_idx} ({action:?}): multiple chrome modals/popovers open simultaneously (settings={}, file_menu={}, citation_editor={}, title_page={}, rename_character={}, session_timer={}, kill_ring={}, command_palette={})",
+        "step {step_idx} ({action:?}): multiple chrome modals/popovers open simultaneously (settings={}, file_menu={}, citation_editor={}, rename_character={}, session_timer={}, kill_ring={}, command_palette={})",
         snap.overlays.settings_open,
         snap.overlays.file_menu_open,
         app.is_citation_editor_open(),
-        app.is_title_page_editor_open(),
         app.is_rename_character_modal_open(),
         app.is_session_timer_popover_open(),
         app.is_kill_ring_picker_open(),
@@ -434,10 +432,6 @@ fn assert_chrome_and_overlays_match(
     assert!(
         !app.is_citation_editor_open(),
         "step {step_idx} ({action:?}): CitationEditor modal leaked open across actions"
-    );
-    assert!(
-        !app.is_title_page_editor_open(),
-        "step {step_idx} ({action:?}): TitlePageEditor modal leaked open across actions"
     );
     assert!(
         !app.is_rename_character_modal_open(),
@@ -861,7 +855,7 @@ fn assert_spell_oracle_matches(
     }
 }
 
-/// Verifies BlockSummary counters, `dual` invariants, `title_page` / `show_page_breaks` parity,
+/// Verifies BlockSummary counters, `dual` invariants, `show_page_breaks` parity,
 /// and pure-prose zero-script-chrome invariants on every step.
 fn assert_screenplay_invariants_and_zero_prose_chrome(
     app: &FolioApp,
@@ -877,11 +871,6 @@ fn assert_screenplay_invariants_and_zero_prose_chrome(
         app.settings.canvas_guides.show_page_breaks,
         model.settings.canvas_guides.show_page_breaks,
         "step {step_idx} ({action:?}): show_page_breaks diverged from model"
-    );
-    assert_eq!(
-        app.active_doc_title_page(),
-        active_model.title_page,
-        "step {step_idx} ({action:?}): active document title_page diverged from model"
     );
 
     for (idx, blk) in active_model.blocks.iter().enumerate() {

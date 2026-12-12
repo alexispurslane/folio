@@ -75,6 +75,7 @@ fn base_frame_params(
         labels_epoch: 0,
         spell: SpellFrameParams::default(),
         search_highlights: None,
+        metadata_card_height_px: 0.0,
     }
 }
 

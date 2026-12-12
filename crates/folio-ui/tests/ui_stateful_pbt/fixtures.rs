@@ -442,7 +442,6 @@ pub fn setup_fixtures(
             p.clone(),
             DiskFileContent {
                 blocks: ModelBlock::from_pairs(fx.initial_blocks),
-                title_page: None,
             },
         );
         fixture_paths.push(p);
@@ -451,13 +450,7 @@ pub fn setup_fixtures(
         let (md, blocks) = build_large_fixture_content();
         let p = dir.join("large_1600.md");
         fs::write(&p, md).expect("write large fixture");
-        disk.insert(
-            p.clone(),
-            DiskFileContent {
-                blocks,
-                title_page: None,
-            },
-        );
+        disk.insert(p.clone(), DiskFileContent { blocks });
         Some(p)
     } else {
         None

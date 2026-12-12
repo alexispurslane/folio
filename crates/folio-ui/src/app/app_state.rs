@@ -56,7 +56,8 @@ pub(crate) struct MediaState {
     pub(super) video_cache: HashMap<String, LoadedVideo>,
     pub(super) video_players: HashMap<(PaneId, usize), VideoPlaybackSession>,
     pub(super) font_preview_cache: Option<(FontPreviewKey, image::Handle, u32)>,
-    pub(super) metadata_abstracts: HashMap<DocId, metadata_ops::MetadataAbstractCache>,
+    pub(super) metadata_editors: HashMap<DocId, metadata_ops::MetadataEditorsCache>,
+    pub(super) metadata_secondary_expanded: HashMap<DocId, bool>,
 }
 
 /// Citation library store, search index, Firefox Sync state, favicons, and drawer browser state.

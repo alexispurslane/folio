@@ -733,8 +733,17 @@ where
     ) -> f32 {
         match &block.data {
             BlockData::Divider => self.render_divider_block(state),
-            BlockData::DocumentMetadata(_) => {
-                let card_h = folio_core::DOCUMENT_METADATA_HEIGHT_PX;
+            BlockData::DocumentMetadata(meta) => {
+                let card_h = if self.params.metadata_card_height_px > 0.0 {
+                    self.params.metadata_card_height_px
+                } else {
+                    let sections = resolve_metadata_card_sections(
+                        meta,
+                        doc.script_block_count() > 0,
+                        false,
+                    );
+                    document_metadata_card_height_px(sections)
+                };
                 self.metadata_rect = Some(VisibleMetadataRect {
                     block_idx: state.block_idx,
                     block_id: block.id,

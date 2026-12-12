@@ -8,12 +8,13 @@ use crate::executor::sync_model_ignores_after_structural_change;
 use crate::model::{ModelBlock, ReferenceUiModel};
 use crate::oracles::expected_reconciled_blocks_and_authors;
 use folio_core::{
-    BlockFlags, BlockType, DocPos, Key, KeyStroke, Modifiers, ScriptElementKind, TitlePageMeta,
+    BlockFlags, BlockType, DocPos, DocumentMetadataField, Key, KeyStroke, Modifiers,
+    ScriptElementKind,
     canonical_character_name, find_action_character_mentions, plan_character_rename,
 };
 use folio_ui::FocusFilter;
 use folio_ui::app::{
-    FolioApp, Message, ScriptInspectorAction, SearchScopeChoice, TitlePageField,
+    FolioApp, Message, MetadataAction, ScriptInspectorAction, SearchScopeChoice,
 };
 use std::collections::{BTreeSet, HashSet};
 
@@ -538,78 +539,91 @@ fn execute_toggle_speaker_focus(
 }
 
 fn execute_edit_title_page(app: &mut FolioApp, model: &mut ReferenceUiModel, title_seed: usize) {
-    let _ = app.update(Message::OpenTitlePageEditor);
+    let had_meta = model.active_doc().has_metadata_block();
+    let seeded = (!had_meta).then(|| {
+        model
+            .active_doc()
+            .infer_metadata(&model.settings.author, crate::fixtures::PBT_TODAY_YMD)
+    });
+
+    let _ = app.update(Message::OpenOrInsertDocumentMetadata);
     assert!(
-        app.is_title_page_editor_open(),
-        "OpenTitlePageEditor must open the Title Page modal"
+        !app.shortcut_context().has_dismissable_overlay,
+        "OpenOrInsertDocumentMetadata must never open a modal overlay"
     );
     assert!(app.active_autocomplete_snapshot().is_none());
 
-    if title_seed.is_multiple_of(4) {
-        let _ = app.update(Message::ClearTitlePage);
-        assert!(!app.is_title_page_editor_open());
-        model.active_doc_mut().set_title_page(None);
-        return;
+    if let Some(meta) = seeded {
+        let _ = model.active_doc_mut().insert_metadata_block_at(0, meta);
+        model.sync_search_after_context_change(model.search.focused_idx);
     }
 
-    let (title, subtitle, author, credit, draft, date, contact) = match title_seed % 3 {
+    let (meta_idx, block_id, mut next) = app
+        .active_doc_metadata_snapshot()
+        .expect("OpenOrInsertDocumentMetadata must ensure a singleton DocumentMetadata block");
+    let pane_id = app.workspace.focused_pane;
+
+    let (title, credit, draft, contact) = match title_seed % 4 {
         0 => (
             "THE GLASS HARBOR",
-            "Pilot",
-            "Alexis Purslane",
             "Written by",
             "First Draft",
-            "2026-12-11",
-            "desk@folio.example",
+            "Literary Desk\ndesk@folio.example",
         ),
-        1 => (
-            "QUIET MACHINERY",
-            "",
-            "M. Vance",
-            "By",
-            "Shooting Script",
-            "2026-12-12",
-            "",
-        ),
-        _ => (
+        1 => ("QUIET MACHINERY", "By", "Shooting Script", ""),
+        2 => (
             "A STUDY IN COURIER",
-            "Act One",
-            "S. Lindholm",
             "Screenplay by",
             "Revised",
-            "",
             "agent@folio.example",
         ),
+        _ => ("", "", "", ""),
     };
-    let fields = [
-        (TitlePageField::Title, title),
-        (TitlePageField::Subtitle, subtitle),
-        (TitlePageField::Author, author),
-        (TitlePageField::Credit, credit),
-        (TitlePageField::Draft, draft),
-        (TitlePageField::Date, date),
-        (TitlePageField::Contact, contact),
-    ];
-    for (field, val) in fields {
-        let _ = app.update(Message::TitlePageFieldChanged(field, val.to_owned()));
-    }
-    let _ = app.update(Message::SaveTitlePage);
-    assert!(!app.is_title_page_editor_open());
 
-    let non_empty = |s: &str| {
-        let t = s.trim();
-        (!t.is_empty()).then(|| t.to_owned())
+    for (field, val) in [
+        (DocumentMetadataField::Title, title),
+        (DocumentMetadataField::Credit, credit),
+        (DocumentMetadataField::Draft, draft),
+    ] {
+        let _ = app.update(Message::Metadata(MetadataAction::FieldChanged {
+            pane_id,
+            block_id,
+            block_idx: meta_idx,
+            field,
+            value: val.to_owned(),
+        }));
+        next.set_field(field, val.to_owned());
+        let _ = model.active_doc_mut().update_metadata_block(next.clone());
+    }
+
+    // Exercise multiline Contact via ContactAction (SelectAll + Paste / Backspace).
+    let _ = app.update(Message::Metadata(MetadataAction::ContactAction {
+        pane_id,
+        block_id,
+        block_idx: meta_idx,
+        action: iced::widget::text_editor::Action::SelectAll,
+    }));
+    let contact_edit = if contact.is_empty() {
+        iced::widget::text_editor::Action::Edit(iced::widget::text_editor::Edit::Backspace)
+    } else {
+        iced::widget::text_editor::Action::Edit(iced::widget::text_editor::Edit::Paste(
+            std::sync::Arc::new(contact.to_owned()),
+        ))
     };
-    let expected = TitlePageMeta {
-        title: non_empty(title),
-        subtitle: non_empty(subtitle),
-        author: non_empty(author),
-        credit: non_empty(credit),
-        draft: non_empty(draft),
-        date: non_empty(date),
-        contact: non_empty(contact),
-    };
-    model
-        .active_doc_mut()
-        .set_title_page((!expected.is_empty()).then_some(expected));
+    let _ = app.update(Message::Metadata(MetadataAction::ContactAction {
+        pane_id,
+        block_id,
+        block_idx: meta_idx,
+        action: contact_edit,
+    }));
+    next.set_field(DocumentMetadataField::Contact, contact.to_owned());
+    let _ = model.active_doc_mut().update_metadata_block(next);
+
+    let (_, id_after, _) = app
+        .active_doc_metadata_snapshot()
+        .expect("DocumentMetadata block must remain present after editing");
+    assert_eq!(
+        id_after, block_id,
+        "editing unified DocumentMetadata fields must preserve durable BlockId"
+    );
 }

@@ -5,10 +5,13 @@ use folio_spell::{PersonalDictionary, SpellDictionary};
 use folio_typo::FontLibrary;
 use folio_ui::app::{
     BlockFlagAction, FolioBootConfig, METADATA_CARD_ID, METADATA_FIELD_ABSTRACT_ID,
-    METADATA_FIELD_AFFILIATION_ID, METADATA_FIELD_AUTHOR_ID, METADATA_FIELD_DATE_ID,
+    METADATA_FIELD_AFFILIATION_ID, METADATA_FIELD_AUTHOR_ID, METADATA_FIELD_CONTACT_ID,
+    METADATA_FIELD_CREDIT_ID, METADATA_FIELD_DATE_ID, METADATA_FIELD_DRAFT_ID,
     METADATA_FIELD_EMAIL_ID, METADATA_FIELD_KEYWORDS_ID, METADATA_FIELD_ORCID_ID,
     METADATA_FIELD_SUBTITLE_ID, METADATA_FIELD_TITLE_ID, METADATA_FIELD_WEBSITE_ID,
-    METADATA_REFRESH_BUTTON_ID, Message, MetadataAction, infer_document_metadata,
+    METADATA_REFRESH_BUTTON_ID, METADATA_TOGGLE_SECONDARY_ID, Message, MetadataAction,
+    MetadataCardSections, document_metadata_card_height_px, infer_document_metadata,
+    resolve_metadata_card_sections,
 };
 use folio_ui::settings::{AuthorField, AuthorProfile};
 use folio_ui::{FolioApp, PaletteCommandId, command_unavailable_reason};
@@ -262,8 +265,84 @@ fn inline_metadata_form_renders_all_fields_edits_refreshes_only_blank_and_round_
             date: "2026-12-11".into(),
             abstract_text: "Line one.\nLine two.".into(),
             keywords: "typography, rust".into(),
+            credit: String::new(),
+            draft: String::new(),
+            contact: String::new(),
         })
     );
     assert!(reloaded.block_flags(reloaded.block(0).id).contains(BlockFlags::TODO));
     drop(dir);
+}
+
+#[test]
+fn adaptive_metadata_card_sections_heights_and_prose_toggle_work_without_hiding_populated_fields() {
+    let empty = DocumentMetadata::default();
+    let prose_default = resolve_metadata_card_sections(&empty, false, false);
+    assert_eq!(
+        prose_default,
+        MetadataCardSections {
+            show_scholarly: true,
+            show_title_page: false,
+        }
+    );
+    let script_default = resolve_metadata_card_sections(&empty, true, false);
+    assert_eq!(
+        script_default,
+        MetadataCardSections {
+            show_scholarly: false,
+            show_title_page: true,
+        }
+    );
+    let both = resolve_metadata_card_sections(&empty, false, true);
+    assert_eq!(
+        both,
+        MetadataCardSections {
+            show_scholarly: true,
+            show_title_page: true,
+        }
+    );
+    assert!(document_metadata_card_height_px(both) > document_metadata_card_height_px(prose_default));
+    assert!(document_metadata_card_height_px(prose_default) > document_metadata_card_height_px(script_default));
+
+    // Populated title-page fields stay visible even when toggled_secondary is false on prose.
+    let populated_tp = DocumentMetadata {
+        credit: "Written by".into(),
+        ..DocumentMetadata::default()
+    };
+    assert!(resolve_metadata_card_sections(&populated_tp, false, false).show_title_page);
+
+    // Populated scholarly fields stay visible even when toggled_secondary is false on script.
+    let populated_sch = DocumentMetadata {
+        orcid: "0000-0002-1825-0097".into(),
+        ..DocumentMetadata::default()
+    };
+    assert!(resolve_metadata_card_sections(&populated_sch, true, false).show_scholarly);
+
+    // Prose doc: title-page fields hidden initially, revealed by clicking METADATA_TOGGLE_SECONDARY_ID.
+    let (_dir, _path, mut app) = boot_doc("---\ntitle: Essay\n---\n\nBody.\n", "essay.md");
+    let toggle_msgs: Vec<Message> = {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1380.0, 900.0),
+            app.view(),
+        );
+        assert!(sim.find(iced_test::selector::id(METADATA_FIELD_AFFILIATION_ID)).is_ok());
+        assert!(sim.find(iced_test::selector::id(METADATA_FIELD_CREDIT_ID)).is_err());
+        assert!(sim.find("Show title page fields ▾").is_ok());
+        sim.click(iced_test::selector::id(METADATA_TOGGLE_SECONDARY_ID))
+            .expect("click Show title page fields");
+        sim.into_messages().collect()
+    };
+    for m in toggle_msgs {
+        let _ = app.update(m);
+    }
+    let mut sim_expanded = Simulator::with_size(
+        iced::Settings::default(),
+        Size::new(1380.0, 900.0),
+        app.view(),
+    );
+    assert!(sim_expanded.find(iced_test::selector::id(METADATA_FIELD_CREDIT_ID)).is_ok());
+    assert!(sim_expanded.find(iced_test::selector::id(METADATA_FIELD_DRAFT_ID)).is_ok());
+    assert!(sim_expanded.find(iced_test::selector::id(METADATA_FIELD_CONTACT_ID)).is_ok());
+    assert!(sim_expanded.find("Hide title page fields ▴").is_ok());
 }

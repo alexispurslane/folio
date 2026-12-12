@@ -1,5 +1,4 @@
-//! Composable screenplay block kinds (`ScriptElementKind`), optional general-purpose
-//! document title-page metadata (`TitlePageMeta`), and pure screenplay text helpers.
+//! Composable screenplay block kinds (`ScriptElementKind`) and pure screenplay text helpers.
 
 use super::block::BlockType;
 use serde::{Deserialize, Serialize};
@@ -103,39 +102,6 @@ impl ScriptElementKind {
             Self::Transition => BlockType::Transition,
             Self::Shot => BlockType::Shot,
         }
-    }
-}
-
-/// Optional general-purpose title page metadata persisted on `FolioDocumentFile` and
-/// `DocumentBuffer` (orthogonal to block types; omitted when `None`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TitlePageMeta {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub subtitle: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub author: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub credit: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub draft: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub date: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub contact: Option<String>,
-}
-
-impl TitlePageMeta {
-    /// Returns `true` when every field is `None` or an empty string.
-    pub fn is_empty(&self) -> bool {
-        self.title.as_deref().is_none_or(str::is_empty)
-            && self.subtitle.as_deref().is_none_or(str::is_empty)
-            && self.author.as_deref().is_none_or(str::is_empty)
-            && self.credit.as_deref().is_none_or(str::is_empty)
-            && self.draft.as_deref().is_none_or(str::is_empty)
-            && self.date.as_deref().is_none_or(str::is_empty)
-            && self.contact.as_deref().is_none_or(str::is_empty)
     }
 }
 

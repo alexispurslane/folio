@@ -113,11 +113,7 @@ impl FolioApp {
             | Message::ExportFountain
             | Message::ExportFdx
             | Message::ExportScreenplayPdf
-            | Message::OpenTitlePageEditor
-            | Message::CloseTitlePageEditor
-            | Message::TitlePageFieldChanged(_, _)
-            | Message::SaveTitlePage
-            | Message::ClearTitlePage => self.update_file_menu(message),
+            | Message::OpenOrInsertDocumentMetadata => self.update_file_menu(message),
 
             Message::SelectArticleFont(_)
             | Message::SelectTheme(_)
@@ -730,16 +726,7 @@ impl FolioApp {
             Message::ExportFountain => self.run_export_menu_action("Fountain", "fountain"),
             Message::ExportFdx => self.run_export_menu_action("Final Draft", "fdx"),
             Message::ExportScreenplayPdf => self.run_export_menu_action("Screenplay PDF", "pdf"),
-            Message::OpenTitlePageEditor => self.open_title_page_editor(),
-            Message::CloseTitlePageEditor => {
-                self.overlay.close_title_page_editor();
-                self.focus_editor()
-            }
-            Message::TitlePageFieldChanged(field, value) => {
-                self.update_title_page_field(field, value)
-            }
-            Message::SaveTitlePage => self.save_title_page_editor(),
-            Message::ClearTitlePage => self.clear_title_page_metadata(),
+            Message::OpenOrInsertDocumentMetadata => self.open_or_insert_document_metadata(),
             _ => Task::none(),
         }
     }

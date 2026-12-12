@@ -16,9 +16,11 @@ use folio_ui::app::{
     BLOCK_MENU_FLAG_CRITIQUE_ID, BLOCK_MENU_FLAG_TODO_ID, BLOCK_MENU_TOGGLE_CRITIQUE_ID,
     BLOCK_MENU_TOGGLE_TODO_ID, BlockFlagAction, FOCUS_FILTER_BAR_ID, FOCUS_FILTER_CLEAR_ID,
     FOCUS_FILTER_NEXT_ID, FileMenuSubmenu, FolioApp, LeftDrawer, MARGIN_COMMENT_AUTHOR_ID,
-    MARGIN_COMMENT_EDITOR_ID, MARGIN_COMMENT_INPUT_ID, Message, RENAME_CHARACTER_MODAL_ID,
-    RIGHT_TAB_SCRIPT_ID, RightDrawer, SCRIPT_SUBTAB_CAST_ID, SCRIPT_SUBTAB_LOCATIONS_ID,
-    SEARCH_BLOCK_SCOPE_TRIGGER_ID,
+    MARGIN_COMMENT_EDITOR_ID, MARGIN_COMMENT_INPUT_ID, METADATA_CARD_ID,
+    METADATA_FIELD_ABSTRACT_ID, METADATA_FIELD_AFFILIATION_ID, METADATA_FIELD_CONTACT_ID,
+    METADATA_FIELD_CREDIT_ID, METADATA_FIELD_DRAFT_ID, METADATA_TOGGLE_SECONDARY_ID, Message,
+    RENAME_CHARACTER_MODAL_ID, RIGHT_TAB_SCRIPT_ID, RightDrawer, SCRIPT_SUBTAB_CAST_ID,
+    SCRIPT_SUBTAB_LOCATIONS_ID, SEARCH_BLOCK_SCOPE_TRIGGER_ID,
     SELECTION_LINK_BUTTON_ID, SELECTION_LINK_INPUT_ID, SELECTION_TOOLBAR_ID,
     SESSION_TIMER_POPOVER_ID, STATUS_SESSION_TIMER_TRIGGER_ID, SettingsTab,
 };
@@ -78,6 +80,7 @@ enum ViewInteraction {
     TriggerScriptAutocomplete {
         mode_slot: usize,
     },
+    VerifyAdaptiveMetadataCard,
     PressEscapeKey,
 }
 
@@ -148,6 +151,7 @@ fn arb_view_interaction() -> impl Strategy<Value = ViewInteraction> {
         2 => (0usize..3).prop_map(ViewInteraction::FlagBlockAndEditMarginComment),
         2 => Just(ViewInteraction::VerifyScriptInspectorTab),
         2 => Just(ViewInteraction::VerifySearchBlockScopeDropdown),
+        2 => Just(ViewInteraction::VerifyAdaptiveMetadataCard),
         2 => Just(ViewInteraction::DriveSpeakerFocusPass),
         2 => Just(ViewInteraction::ToggleSessionTimerPopover),
         2 => (any::<bool>(), 0usize..7).prop_map(|(use_modify_menu, pick_slot)| {
@@ -1830,6 +1834,9 @@ fn run_screenwriting_view_interaction(
         ViewInteraction::TriggerScriptAutocomplete { mode_slot } => {
             run_trigger_script_autocomplete(app, step, *mode_slot);
         }
+        ViewInteraction::VerifyAdaptiveMetadataCard => {
+            run_verify_adaptive_metadata_card(app, step);
+        }
         _ => {}
     }
 }
@@ -1966,7 +1973,10 @@ fn run_verify_search_block_scope_dropdown(app: &mut FolioApp, step: usize) {
 
 fn run_drive_speaker_focus_pass(app: &mut FolioApp, step: usize) {
     dismiss_overlays_via_ui(app);
-    let pid = app.workspace.focused_pane;
+    let (pid, cb) = ensure_wide_focused_canvas_for_popup(app);
+    if cb.width < 320.0 {
+        return;
+    }
     let blocks_snapshot = app.inspect_ui_state().active_doc_blocks;
     let mut speaker_counts: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
@@ -2229,6 +2239,94 @@ fn run_trigger_script_autocomplete(app: &mut FolioApp, step: usize, mode_slot: u
     );
 }
 
+fn run_verify_adaptive_metadata_card(app: &mut FolioApp, step: usize) {
+    dismiss_overlays_via_ui(app);
+    let (_pid, cb) = ensure_wide_focused_canvas_for_popup(app);
+    if cb.width < 320.0 || cb.height < 420.0 {
+        return;
+    }
+    click_text_through_view(app, "File").expect("open File menu for metadata card");
+    click_text_through_view(app, "Title Page & Metadata")
+        .expect("click File -> Title Page & Metadata");
+    assert!(
+        !app.shortcut_context().has_dismissable_overlay,
+        "step {step}: File -> Title Page & Metadata must insert/jump inline without opening a modal"
+    );
+    let (_, _, meta) = app
+        .active_doc_metadata_snapshot()
+        .expect("File -> Title Page & Metadata must ensure a singleton DocumentMetadata block");
+    let has_script = app.active_doc_script_block_count() > 0;
+    {
+        let mut sim = build_sim(app);
+        assert!(
+            sim.find(iced_test::selector::id(METADATA_CARD_ID)).is_ok(),
+            "step {step}: inline {METADATA_CARD_ID} must render in viewport"
+        );
+        if has_script {
+            assert!(
+                sim.find(iced_test::selector::id(METADATA_FIELD_CREDIT_ID))
+                    .is_ok(),
+                "step {step}: screenplay card must show Credit field"
+            );
+            assert!(
+                sim.find(iced_test::selector::id(METADATA_FIELD_DRAFT_ID))
+                    .is_ok(),
+                "step {step}: screenplay card must show Draft field"
+            );
+            assert!(
+                sim.find(iced_test::selector::id(METADATA_FIELD_CONTACT_ID))
+                    .is_ok(),
+                "step {step}: screenplay card must show Contact editor"
+            );
+        } else {
+            assert!(
+                sim.find(iced_test::selector::id(METADATA_FIELD_AFFILIATION_ID))
+                    .is_ok(),
+                "step {step}: prose card must show Affiliation field"
+            );
+            assert!(
+                sim.find(iced_test::selector::id(METADATA_FIELD_ABSTRACT_ID))
+                    .is_ok(),
+                "step {step}: prose card must show Abstract editor"
+            );
+        }
+    }
+    let secondary_empty = if has_script {
+        !meta.has_scholarly_fields()
+    } else {
+        !meta.has_title_page_fields()
+    };
+    let toggle_in_canvas = secondary_empty
+        && build_sim(app)
+            .find(iced_test::selector::id(METADATA_TOGGLE_SECONDARY_ID))
+            .is_ok_and(|el| {
+                let b = el.bounds();
+                b.x >= cb.x
+                    && b.y >= cb.y
+                    && b.x + b.width <= cb.x + cb.width
+                    && b.y + b.height <= cb.y + cb.height
+            });
+    if toggle_in_canvas {
+        let probe_id = if has_script {
+            METADATA_FIELD_ABSTRACT_ID
+        } else {
+            METADATA_FIELD_CREDIT_ID
+        };
+        let was_visible = build_sim(app)
+            .find(iced_test::selector::id(probe_id))
+            .is_ok();
+        click_id_through_view(app, METADATA_TOGGLE_SECONDARY_ID)
+            .expect("toggle secondary metadata section");
+        let now_visible = build_sim(app)
+            .find(iced_test::selector::id(probe_id))
+            .is_ok();
+        assert_ne!(
+            was_visible, now_visible,
+            "step {step}: toggling {METADATA_TOGGLE_SECONDARY_ID} must expand/collapse {probe_id}"
+        );
+    }
+}
+
 fn replay_layer2_interactions(interactions: &[ViewInteraction]) {
     let tmp = TempDir::new().expect("tempdir");
     let (paths, _, _) = setup_fixtures(tmp.path(), false);
@@ -2274,7 +2372,8 @@ fn replay_layer2_interactions(interactions: &[ViewInteraction]) {
             | ViewInteraction::DriveSpeakerFocusPass
             | ViewInteraction::ToggleSessionTimerPopover
             | ViewInteraction::OpenScriptBlockPicker { .. }
-            | ViewInteraction::TriggerScriptAutocomplete { .. } => {
+            | ViewInteraction::TriggerScriptAutocomplete { .. }
+            | ViewInteraction::VerifyAdaptiveMetadataCard => {
                 run_screenwriting_view_interaction(&mut app, step, interaction);
             }
             _ => run_sidebar_and_editor_interaction(&mut app, step, interaction),
@@ -2382,11 +2481,12 @@ fn hovering_unfocused_link_below_active_selection_toolbar_publishes_preview() {
 #[test]
 fn layer2_screenwriting_chrome_lifecycle_from_prose_to_script() {
     let interactions = vec![
-        // Pure prose: right-tab-script absent, Search scope hides screenplay scopes.
+        // Pure prose: right-tab-script absent, Search scope hides screenplay scopes, prose metadata card.
         ViewInteraction::VerifyScriptInspectorTab,
         ViewInteraction::VerifySearchBlockScopeDropdown,
+        ViewInteraction::VerifyAdaptiveMetadataCard,
         ViewInteraction::ToggleSessionTimerPopover,
-        // Insert screenplay blocks via Script PopoverDropdown, then verify script chrome appears.
+        // Insert screenplay blocks via Script PopoverDropdown, then verify script chrome & adaptive card.
         ViewInteraction::OpenScriptBlockPicker {
             use_modify_menu: false,
             pick_slot: 0,
@@ -2395,6 +2495,7 @@ fn layer2_screenwriting_chrome_lifecycle_from_prose_to_script() {
             use_modify_menu: true,
             pick_slot: 2,
         },
+        ViewInteraction::VerifyAdaptiveMetadataCard,
         ViewInteraction::VerifyScriptInspectorTab,
         ViewInteraction::VerifySearchBlockScopeDropdown,
         ViewInteraction::DriveSpeakerFocusPass,

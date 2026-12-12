@@ -373,6 +373,7 @@ fn document_frame_renders_search_match_and_focused_match_highlight_quads() {
         labels_epoch: 0,
         spell: SpellFrameParams::default(),
         search_highlights: Some(overlay),
+        metadata_card_height_px: 0.0,
     };
 
     let frame = build_document_frame(

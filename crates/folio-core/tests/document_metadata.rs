@@ -16,12 +16,18 @@ fn yaml_frontmatter_round_trips_all_core_fields_quotes_keywords_and_multiline_ab
         date: "2026-12-11".into(),
         abstract_text: "First paragraph of the abstract.\n\nSecond paragraph with: colons & \"quotes\".".into(),
         keywords: "typography, knuth-plass, \"rust: ui\", marginalia".into(),
+        credit: "Written by".into(),
+        draft: "Second Draft".into(),
+        contact: "Literary Desk\nagent@folio.example".into(),
     };
 
     let mut yaml = String::new();
     write_yaml_frontmatter(&original, &mut yaml);
     assert!(yaml.starts_with("---\n"));
     assert!(yaml.ends_with("---"));
+    assert!(yaml.contains("credit: Written by\n"));
+    assert!(yaml.contains("draft: Second Draft\n"));
+    assert!(yaml.contains("contact: |-\n  Literary Desk\n  agent@folio.example\n"));
     assert!(yaml.contains("abstract: |-\n"));
 
     let doc = DocumentBuffer::from_markdown(&format!("{yaml}\n\n# Heading\n\nBody text."));
@@ -68,8 +74,18 @@ Opening paragraph.";
     assert_eq!(meta.title, "External Essay");
     assert_eq!(meta.affiliation, "University of Nowhere");
     assert_eq!(meta.website, "https://nowhere.edu");
+    assert_eq!(meta.draft, "true");
     assert_eq!(meta.keywords, "phenomenology, quoted'term");
     assert_eq!(meta.abstract_text, "Line one of abstract continues cleanly.");
+
+    // Draft date aliases (`draft date` and `draft_date`) map to `date`.
+    let draft_date_alias = parse_yaml_frontmatter("title: Pilot\ndraft date: 2026-12-12")
+        .expect("draft date alias");
+    assert_eq!(draft_date_alias.title, "Pilot");
+    assert_eq!(draft_date_alias.date, "2026-12-12");
+    let draft_date_underscore = parse_yaml_frontmatter("draft_date: 2026-12-13")
+        .expect("draft_date alias");
+    assert_eq!(draft_date_underscore.date, "2026-12-13");
 
     // Empty frontmatter round-trips cleanly.
     let empty_doc = DocumentBuffer::from_blocks(vec![
@@ -247,7 +263,7 @@ fn parallel_and_sequential_markdown_parsers_agree_on_large_document_with_frontma
 }
 
 #[test]
-fn metadata_is_empty_get_set_and_fill_blank_from_cover_all_ten_fields() {
+fn metadata_is_empty_get_set_and_section_predicates_cover_all_thirteen_fields() {
     let all_fields = [
         DocumentMetadataField::Title,
         DocumentMetadataField::Subtitle,
@@ -259,19 +275,68 @@ fn metadata_is_empty_get_set_and_fill_blank_from_cover_all_ten_fields() {
         DocumentMetadataField::Date,
         DocumentMetadataField::Abstract,
         DocumentMetadataField::Keywords,
+        DocumentMetadataField::Credit,
+        DocumentMetadataField::Draft,
+        DocumentMetadataField::Contact,
     ];
     assert!(DocumentMetadata::default().is_empty());
+    assert!(!DocumentMetadata::default().has_title_page_fields());
+    assert!(!DocumentMetadata::default().has_scholarly_fields());
 
-    // Setting any single field makes is_empty() false and round-trips through get_field().
     for field in all_fields {
         let mut m = DocumentMetadata::default();
         m.set_field(field, "val".into());
         assert!(!m.is_empty(), "setting {field:?} must make metadata non-empty");
         assert_eq!(m.get_field(field), "val");
+        let expect_tp = matches!(
+            field,
+            DocumentMetadataField::Credit
+                | DocumentMetadataField::Draft
+                | DocumentMetadataField::Contact
+        );
+        let expect_scholarly = matches!(
+            field,
+            DocumentMetadataField::Affiliation
+                | DocumentMetadataField::Email
+                | DocumentMetadataField::Orcid
+                | DocumentMetadataField::Website
+                | DocumentMetadataField::Keywords
+                | DocumentMetadataField::Abstract
+        );
+        assert_eq!(m.has_title_page_fields(), expect_tp, "title_page check for {field:?}");
+        assert_eq!(m.has_scholarly_fields(), expect_scholarly, "scholarly check for {field:?}");
     }
+}
 
-    // fill_blank_from fills blank/whitespace-only fields, preserves existing values,
-    // ignores blank inferred values, and reports exact changed status.
+#[test]
+fn metadata_effective_contact_fallback_and_fill_blank_from_preserve_existing_values() {
+    assert_eq!(DocumentMetadata::default().effective_contact(), None);
+
+    let mut fallback_meta = DocumentMetadata {
+        email: "  writer@example.org ".into(),
+        website: " https://example.org  ".into(),
+        ..DocumentMetadata::default()
+    };
+    assert_eq!(
+        fallback_meta.effective_contact(),
+        Some("writer@example.org\nhttps://example.org".into())
+    );
+    fallback_meta.contact = "  Agent Desk\n555-0100  ".into();
+    assert_eq!(
+        fallback_meta.effective_contact(),
+        Some("Agent Desk\n555-0100".into())
+    );
+    let email_only = DocumentMetadata {
+        email: "only@example.org".into(),
+        ..DocumentMetadata::default()
+    };
+    assert_eq!(email_only.effective_contact(), Some("only@example.org".into()));
+    let web_only = DocumentMetadata {
+        website: "https://only.example".into(),
+        ..DocumentMetadata::default()
+    };
+    assert_eq!(web_only.effective_contact(), Some("https://only.example".into()));
+
     let mut target = DocumentMetadata {
         title: "Keep Me".into(),
         author: "   ".into(),
@@ -284,6 +349,9 @@ fn metadata_is_empty_get_set_and_fill_blank_from_cover_all_ten_fields() {
         title: "Ignored".into(),
         author: "Alexis".into(),
         date: "2026-12-11".into(),
+        credit: "Written by".into(),
+        draft: "First Draft".into(),
+        contact: "desk@example.org".into(),
         email: "   ".into(),
         ..DocumentMetadata::default()
     };
@@ -291,6 +359,9 @@ fn metadata_is_empty_get_set_and_fill_blank_from_cover_all_ten_fields() {
     assert_eq!(target.title, "Keep Me");
     assert_eq!(target.author, "Alexis");
     assert_eq!(target.date, "2026-12-11");
+    assert_eq!(target.credit, "Written by");
+    assert_eq!(target.draft, "First Draft");
+    assert_eq!(target.contact, "desk@example.org");
     assert!(target.email.is_empty());
     assert!(!target.fill_blank_from(&inferred));
 }

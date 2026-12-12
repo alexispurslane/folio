@@ -122,11 +122,6 @@ impl FolioApp {
             } else {
                 empty_slot()
             },
-            if let Some(tp) = self.overlay.as_title_page_editor() {
-                self.view_title_page_modal(tp)
-            } else {
-                empty_slot()
-            },
             if let Some(ren) = self.overlay.as_rename_character() {
                 self.view_rename_character_modal(ren)
             } else {
@@ -645,9 +640,9 @@ impl FolioApp {
             kit::hairline_h(p.border),
             file_action(
                 icons::FILE_TEXT_SVG,
-                "Title Page…",
+                "Title Page & Metadata",
                 "",
-                Message::OpenTitlePageEditor,
+                Message::OpenOrInsertDocumentMetadata,
             ),
         ]
         .spacing(2);

@@ -47,7 +47,7 @@ pub use metadata::{
     DOCUMENT_METADATA_HEIGHT_PX, DocumentMetadata, DocumentMetadataField, parse_yaml_frontmatter,
     split_leading_frontmatter, write_yaml_frontmatter,
 };
-pub use script::{ScriptElementKind, TitlePageMeta};
+pub use script::ScriptElementKind;
 pub use serialization::{FOLIO_FILE_VERSION, FolioBlockRecord, FolioDocumentFile};
 pub use video_md::{format_video_markdown, is_video_path, parse_video_markdown};
 pub use text_utils::{
@@ -241,6 +241,15 @@ macro_rules! delegate_sum_tree_queries {
             self.tree.metadata_block_index()
         }
 
+        /// O(log B) read-only access to the singleton `DocumentMetadata` payload, if present.
+        pub fn document_metadata(&self) -> Option<&DocumentMetadata> {
+            let idx = self.metadata_block_index()?;
+            match &self.block(idx).data {
+                BlockData::DocumentMetadata(meta) => Some(meta),
+                _ => None,
+            }
+        }
+
         /// O(1) count of heading blocks across the entire document.
         pub fn heading_count(&self) -> usize {
             self.tree.heading_count()
@@ -389,7 +398,6 @@ pub struct DocumentSnapshot {
     next_id: u64,
     tree: BlockSumTree,
     annotations: Arc<BTreeMap<u64, BlockAnnotations>>,
-    title_page: Arc<Option<TitlePageMeta>>,
     recent_deltas: Arc<Vec<BlockDelta>>,
 }
 
@@ -424,10 +432,6 @@ impl DocumentSnapshot {
     #[inline]
     pub const fn next_id(&self) -> u64 {
         self.next_id
-    }
-
-    pub fn title_page(&self) -> Option<&TitlePageMeta> {
-        self.title_page.as_ref().as_ref()
     }
 
     /// Returns the exact contiguous `BlockDelta` slice from `from_version` to `self.version`,
@@ -477,7 +481,6 @@ pub struct DocumentBuffer {
     buffer_id: u64,
     tree: BlockSumTree,
     annotations: Arc<BTreeMap<u64, BlockAnnotations>>,
-    title_page: Arc<Option<TitlePageMeta>>,
     version: u64,
     next_id: u64,
     undo_log: Vec<UndoRecord>,
@@ -497,7 +500,6 @@ impl DocumentBuffer {
             buffer_id: alloc_buffer_id(),
             tree,
             annotations: Arc::new(annotations),
-            title_page: Arc::new(None),
             version: 1,
             next_id,
             undo_log: Vec::new(),
@@ -592,23 +594,14 @@ impl DocumentBuffer {
     /// Parses standard Markdown text into a typed two-level persistent block document,
     /// fusing parallel parsing, block metadata extraction, and SumTree leaf building on large files.
     pub fn from_markdown(md: &str) -> Self {
-        let (title_page, md_after_tp) = script_md::split_leading_title_page_frontmatter(md);
-        let (leading_meta, body_md) = metadata::split_leading_frontmatter(md_after_tp);
+        let (leading_meta, body_md) = metadata::split_leading_frontmatter(md);
         let workers = markdown_blocks::parallel_worker_count(body_md.len());
         if workers <= 1 {
-            let mut doc = Self::from_annotated_blocks(
-                parse_markdown_to_annotated_blocks_sequential(md_after_tp),
-            );
-            doc.set_title_page_initial(title_page);
-            return doc;
+            return Self::from_annotated_blocks(parse_markdown_to_annotated_blocks_sequential(md));
         }
         let slices = markdown_blocks::split_markdown_safe_chunks(body_md, workers);
         if slices.len() <= 1 {
-            let mut doc = Self::from_annotated_blocks(
-                parse_markdown_to_annotated_blocks_sequential(md_after_tp),
-            );
-            doc.set_title_page_initial(title_page);
-            return doc;
+            return Self::from_annotated_blocks(parse_markdown_to_annotated_blocks_sequential(md));
         }
 
         // Phase 1: Parse slices and compute block word counts, citations, and heights in parallel.
@@ -635,9 +628,7 @@ impl DocumentBuffer {
 
         let total: usize = prepared.iter().map(Vec::len).sum();
         if total == 0 {
-            let mut doc = Self::from_blocks(Vec::new());
-            doc.set_title_page_initial(title_page);
-            return doc;
+            return Self::from_blocks(Vec::new());
         }
         let base_gen = alloc_block_generation_batch(total as u64);
 
@@ -656,9 +647,7 @@ impl DocumentBuffer {
         let built = BlockEvalPool::global().map_parallel(assigned, |(id0, gen0, chunk)| {
             wrap_prepared_blocks(chunk, id0, gen0)
         });
-        let mut doc = Self::from_parallel_built_chunks(built, total);
-        doc.set_title_page_initial(title_page);
-        doc
+        Self::from_parallel_built_chunks(built, total)
     }
 
     pub fn buffer_id(&self) -> u64 {
@@ -667,24 +656,6 @@ impl DocumentBuffer {
 
     pub fn version(&self) -> u64 {
         self.version
-    }
-
-    pub fn title_page(&self) -> Option<&TitlePageMeta> {
-        self.title_page.as_ref().as_ref()
-    }
-
-    /// Sets or clears the optional document-level [`TitlePageMeta`], normalizing empty `Some`
-    /// metadata to `None`.
-    pub fn set_title_page(&mut self, meta: Option<TitlePageMeta>) {
-        let normalized = meta.filter(|m| !m.is_empty());
-        if *self.title_page != normalized {
-            self.title_page = Arc::new(normalized);
-            self.record_mutation(0, 0, 0);
-        }
-    }
-
-    pub(super) fn set_title_page_initial(&mut self, meta: Option<TitlePageMeta>) {
-        self.title_page = Arc::new(meta.filter(|m| !m.is_empty()));
     }
 
     pub(super) fn sync_block_omitted_mirror(&mut self, block_idx: usize, omitted: bool) {
@@ -959,7 +930,6 @@ impl DocumentBuffer {
             next_id: self.next_id,
             tree: self.tree.clone(),
             annotations: Arc::clone(&self.annotations),
-            title_page: Arc::clone(&self.title_page),
             recent_deltas: Arc::clone(&self.recent_deltas),
         }
     }

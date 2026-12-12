@@ -8,7 +8,7 @@
 //! italic / underline rendering, and automatic omission of `Omitted` blocks and annotations.
 
 use crate::screenplay::script_display_text;
-use folio_core::{BlockData, BlockFlags, DocumentBuffer, ScriptElementKind, TitlePageMeta};
+use folio_core::{BlockData, BlockFlags, DocumentBuffer, DocumentMetadata, ScriptElementKind};
 use std::fmt::Write as _;
 
 const FONT_SIZE_PT: f32 = 12.0;
@@ -82,9 +82,9 @@ pub fn export_screenplay_pdf(
     let spec = PageLayoutSpec::new(opts.paper);
     let title_page_cmds = opts
         .include_title_page
-        .then(|| doc.title_page().filter(|tp| !tp.is_empty()))
+        .then(|| doc.document_metadata().filter(|meta| !meta.is_empty()))
         .flatten()
-        .map(|tp| build_title_page(spec, tp));
+        .map(|meta| build_title_page(spec, meta));
 
     let units = build_pagination_units(doc, spec, opts.auto_contd);
     let mut paginator = PdfPaginator::new(spec);
@@ -784,19 +784,20 @@ fn find_clean_dialogue_split(lines: &[TurnLine], avail: usize) -> Option<usize> 
     None
 }
 
-fn build_title_page(spec: PageLayoutSpec, tp: &TitlePageMeta) -> Vec<DrawCmd> {
+fn build_title_page(spec: PageLayoutSpec, meta: &DocumentMetadata) -> Vec<DrawCmd> {
     let mut cmds = Vec::new();
     let mut y = spec.height_pt * 0.62;
-    let centered_fields: [(Option<&str>, u8, bool); 4] = [
-        (tp.title.as_deref(), STYLE_BOLD | STYLE_UNDERLINE, true),
-        (tp.subtitle.as_deref(), 0, false),
-        (tp.credit.as_deref(), 0, false),
-        (tp.author.as_deref(), 0, false),
+    let centered_fields: [(&str, u8, bool); 4] = [
+        (&meta.title, STYLE_BOLD | STYLE_UNDERLINE, true),
+        (&meta.subtitle, 0, false),
+        (&meta.credit, 0, false),
+        (&meta.author, 0, false),
     ];
     for (idx, (field, style, uppercase)) in centered_fields.into_iter().enumerate() {
-        let Some(raw) = field.map(str::trim).filter(|s| !s.is_empty()) else {
+        let raw = field.trim();
+        if raw.is_empty() {
             continue;
-        };
+        }
         let owned;
         let text = if uppercase {
             owned = raw.to_uppercase();
@@ -820,7 +821,7 @@ fn build_title_page(spec: PageLayoutSpec, tp: &TitlePageMeta) -> Vec<DrawCmd> {
         }
     }
 
-    if let Some(contact) = tp.contact.as_deref().filter(|s| !s.trim().is_empty()) {
+    if let Some(contact) = meta.effective_contact() {
         let lines: Vec<&str> = contact.lines().collect();
         let mut cy = BOTTOM_MARGIN_PT + (lines.len().saturating_sub(1) as f32) * LINE_HEIGHT_PT;
         for line in lines {
@@ -837,11 +838,11 @@ fn build_title_page(spec: PageLayoutSpec, tp: &TitlePageMeta) -> Vec<DrawCmd> {
     }
 
     let mut right_meta: Vec<&str> = Vec::new();
-    if let Some(draft) = tp.draft.as_deref().filter(|s| !s.trim().is_empty()) {
-        right_meta.push(draft.trim());
+    if !meta.draft.trim().is_empty() {
+        right_meta.push(meta.draft.trim());
     }
-    if let Some(date) = tp.date.as_deref().filter(|s| !s.trim().is_empty()) {
-        right_meta.push(date.trim());
+    if !meta.date.trim().is_empty() {
+        right_meta.push(meta.date.trim());
     }
     if !right_meta.is_empty() {
         let mut ry = BOTTOM_MARGIN_PT + (right_meta.len().saturating_sub(1) as f32) * LINE_HEIGHT_PT;

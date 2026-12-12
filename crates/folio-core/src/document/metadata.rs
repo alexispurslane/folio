@@ -5,11 +5,12 @@ use super::block::BlockData;
 use super::flags::{AnnotatedBlock, consume_leading_annotations, is_folio_annotation_line};
 use serde::{Deserialize, Serialize};
 
-/// Reserved logical height (pixels) for the inline interactive Document Metadata form card.
-pub const DOCUMENT_METADATA_HEIGHT_PX: f32 = 376.0;
+/// Default reserved logical height (pixels) for the inline interactive Document Metadata form card.
+pub const DOCUMENT_METADATA_HEIGHT_PX: f32 = 408.0;
 
 /// Fixed-schema document metadata stored in a singleton `BlockData::DocumentMetadata` block.
 ///
+/// Covers both scholarly frontmatter and screenplay title-page fields in one authoritative store.
 /// Serializes as standard YAML frontmatter at the top of `.md` files and natively inside
 /// `.folio` JSON files.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,6 +27,12 @@ pub struct DocumentMetadata {
     #[serde(rename = "abstract")]
     pub abstract_text: String,
     pub keywords: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub credit: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub draft: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub contact: String,
 }
 
 /// Identifies one editable core field inside [`DocumentMetadata`].
@@ -41,6 +48,9 @@ pub enum DocumentMetadataField {
     Date,
     Abstract,
     Keywords,
+    Credit,
+    Draft,
+    Contact,
 }
 
 impl DocumentMetadata {
@@ -55,6 +65,38 @@ impl DocumentMetadata {
             && self.date.is_empty()
             && self.abstract_text.is_empty()
             && self.keywords.is_empty()
+            && self.credit.is_empty()
+            && self.draft.is_empty()
+            && self.contact.is_empty()
+    }
+
+    /// Returns `true` when any screenplay title-page field (`credit`, `draft`, or `contact`) is set.
+    pub fn has_title_page_fields(&self) -> bool {
+        !self.credit.is_empty() || !self.draft.is_empty() || !self.contact.is_empty()
+    }
+
+    /// Returns `true` when any scholarly metadata field is set.
+    pub fn has_scholarly_fields(&self) -> bool {
+        !self.affiliation.is_empty()
+            || !self.email.is_empty()
+            || !self.orcid.is_empty()
+            || !self.website.is_empty()
+            || !self.keywords.is_empty()
+            || !self.abstract_text.is_empty()
+    }
+
+    /// Returns trimmed `contact` when non-empty, otherwise joins non-empty trimmed `email` and
+    /// `website` with `"\n"`.
+    pub fn effective_contact(&self) -> Option<String> {
+        let contact = self.contact.trim();
+        if !contact.is_empty() {
+            return Some(contact.to_owned());
+        }
+        let fallback: Vec<&str> = [self.email.trim(), self.website.trim()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect();
+        (!fallback.is_empty()).then(|| fallback.join("\n"))
     }
 
     pub fn get_field(&self, field: DocumentMetadataField) -> &str {
@@ -69,6 +111,9 @@ impl DocumentMetadata {
             DocumentMetadataField::Date => &self.date,
             DocumentMetadataField::Abstract => &self.abstract_text,
             DocumentMetadataField::Keywords => &self.keywords,
+            DocumentMetadataField::Credit => &self.credit,
+            DocumentMetadataField::Draft => &self.draft,
+            DocumentMetadataField::Contact => &self.contact,
         }
     }
 
@@ -84,6 +129,9 @@ impl DocumentMetadata {
             DocumentMetadataField::Date => self.date = value,
             DocumentMetadataField::Abstract => self.abstract_text = value,
             DocumentMetadataField::Keywords => self.keywords = value,
+            DocumentMetadataField::Credit => self.credit = value,
+            DocumentMetadataField::Draft => self.draft = value,
+            DocumentMetadataField::Contact => self.contact = value,
         }
     }
 
@@ -102,6 +150,9 @@ impl DocumentMetadata {
             DocumentMetadataField::Date,
             DocumentMetadataField::Abstract,
             DocumentMetadataField::Keywords,
+            DocumentMetadataField::Credit,
+            DocumentMetadataField::Draft,
+            DocumentMetadataField::Contact,
         ];
         for field in fields {
             let cur = self.get_field(field);
@@ -120,17 +171,22 @@ pub fn write_yaml_frontmatter(meta: &DocumentMetadata, out: &mut String) {
     out.push_str("---\n");
     write_opt_scalar_field("title", &meta.title, out);
     write_opt_scalar_field("subtitle", &meta.subtitle, out);
+    write_opt_scalar_field("credit", &meta.credit, out);
     write_opt_scalar_field("author", &meta.author, out);
     write_opt_scalar_field("affiliation", &meta.affiliation, out);
     write_opt_scalar_field("email", &meta.email, out);
     write_opt_scalar_field("orcid", &meta.orcid, out);
     write_opt_scalar_field("website", &meta.website, out);
+    write_opt_scalar_field("draft", &meta.draft, out);
     write_opt_scalar_field("date", &meta.date, out);
     if !meta.keywords.is_empty() {
         write_yaml_keywords(&meta.keywords, out);
     }
+    if !meta.contact.is_empty() {
+        write_yaml_multiline_field("contact", &meta.contact, out);
+    }
     if !meta.abstract_text.is_empty() {
-        write_yaml_abstract(&meta.abstract_text, out);
+        write_yaml_multiline_field("abstract", &meta.abstract_text, out);
     }
     out.push_str("---");
 }
@@ -145,14 +201,15 @@ fn write_opt_scalar_field(key: &str, value: &str, out: &mut String) {
     out.push('\n');
 }
 
-fn write_yaml_abstract(value: &str, out: &mut String) {
+fn write_yaml_multiline_field(key: &str, value: &str, out: &mut String) {
     let can_block = value.contains('\n')
         && !value.contains('\r')
         && !value.contains('\t')
         && !value.starts_with(char::is_whitespace)
         && !value.ends_with('\n');
     if can_block {
-        out.push_str("abstract: |-\n");
+        out.push_str(key);
+        out.push_str(": |-\n");
         for line in value.split('\n') {
             if !line.is_empty() {
                 out.push_str("  ");
@@ -161,7 +218,7 @@ fn write_yaml_abstract(value: &str, out: &mut String) {
             out.push('\n');
         }
     } else {
-        write_opt_scalar_field("abstract", value, out);
+        write_opt_scalar_field(key, value, out);
     }
 }
 
@@ -241,7 +298,7 @@ fn is_safe_flow_yaml_scalar(value: &str) -> bool {
         && !value.contains('}')
 }
 
-pub(super) fn write_yaml_scalar(value: &str, out: &mut String) {
+fn write_yaml_scalar(value: &str, out: &mut String) {
     if is_safe_plain_yaml_scalar(value) {
         out.push_str(value);
     } else {
@@ -283,14 +340,14 @@ pub fn split_leading_frontmatter(md: &str) -> (Option<AnnotatedBlock>, &str) {
     (Some(block), remaining)
 }
 
-pub(super) fn split_frontmatter_fence_body(md: &str) -> Option<(&str, &str)> {
+fn split_frontmatter_fence_body(md: &str) -> Option<(&str, &str)> {
     let source = md.strip_prefix('\u{feff}').unwrap_or(md);
     let after_open = strip_frontmatter_fence_line(source, "---")?;
     let (body_end, after_close) = find_frontmatter_close_span(after_open)?;
     Some((&after_open[..body_end], &after_open[after_close..]))
 }
 
-pub(super) fn strip_frontmatter_fence_line<'a>(s: &'a str, fence: &str) -> Option<&'a str> {
+fn strip_frontmatter_fence_line<'a>(s: &'a str, fence: &str) -> Option<&'a str> {
     let line_end = s.find('\n')?;
     let first_line = s[..line_end].strip_suffix('\r').unwrap_or(&s[..line_end]);
     if first_line.trim() == fence {
@@ -300,7 +357,7 @@ pub(super) fn strip_frontmatter_fence_line<'a>(s: &'a str, fence: &str) -> Optio
     }
 }
 
-pub(super) fn find_frontmatter_close_span(after_open: &str) -> Option<(usize, usize)> {
+fn find_frontmatter_close_span(after_open: &str) -> Option<(usize, usize)> {
     let bytes = after_open.as_bytes();
     let mut pos = 0usize;
     while pos <= bytes.len() {
@@ -408,17 +465,18 @@ pub fn parse_yaml_frontmatter(raw_yaml: &str) -> Option<DocumentMetadata> {
     Some(meta)
 }
 
-pub(super) fn split_yaml_mapping_line(line: &str) -> Option<(&str, &str)> {
+fn split_yaml_mapping_line(line: &str) -> Option<(&str, &str)> {
     if line.starts_with(' ') || line.starts_with('\t') {
         return None;
     }
     let colon = line.find(':')?;
     let key = line[..colon].trim();
-    if key.is_empty()
-        || !key
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    {
+    let valid_key = !key.is_empty()
+        && (key.eq_ignore_ascii_case("draft date")
+            || key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'));
+    if !valid_key {
         return None;
     }
     let after = &line[colon + 1..];
@@ -453,11 +511,14 @@ fn apply_parsed_yaml_field(meta: &mut DocumentMetadata, key: &str, value: String
         "title" => meta.title = value,
         "subtitle" => meta.subtitle = value,
         "author" => meta.author = value,
+        "credit" => meta.credit = value,
         "affiliation" | "institute" => meta.affiliation = value,
         "email" => meta.email = value,
         "orcid" => meta.orcid = value,
         "website" | "url" => meta.website = value,
-        "date" => meta.date = value,
+        "draft" => meta.draft = value,
+        "date" | "draft_date" | "draft-date" | "draft date" => meta.date = value,
+        "contact" => meta.contact = value,
         "abstract" => meta.abstract_text = value,
         "keywords" => meta.keywords = value,
         _ => {}
@@ -589,7 +650,7 @@ fn parse_yaml_flow_list(s: &str) -> Option<Vec<String>> {
     Some(items)
 }
 
-pub(super) fn parse_yaml_scalar(raw: &str) -> String {
+fn parse_yaml_scalar(raw: &str) -> String {
     if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
         return unescape_yaml_double_quoted(&raw[1..raw.len() - 1]);
     }

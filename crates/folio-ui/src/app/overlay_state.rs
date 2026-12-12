@@ -7,7 +7,7 @@
 use super::{
     AutocompleteState, BlockDragState, BlockMenuState, CitationEditorState, ContextMenuState,
     DraggedTab, FileMenuSubmenu, FolioApp, InsertPickerState, KillRingPickerState, Message,
-    RenameCharacterModalState, TitlePageEditorState, block_export, margin_comments, palette_view,
+    RenameCharacterModalState, block_export, margin_comments, palette_view,
 };
 use iced::Task;
 
@@ -21,7 +21,6 @@ pub(crate) enum ActiveOverlay {
     FileMenu(FileMenuSubmenu),
     CommandPalette(palette_view::CommandPaletteState),
     CitationEditor(Box<CitationEditorState>),
-    TitlePageEditor(Box<TitlePageEditorState>),
     RenameCharacter(Box<RenameCharacterModalState>),
     SessionTimerPopover,
     KillRingPicker(KillRingPickerState),
@@ -62,10 +61,6 @@ impl ActiveOverlay {
 
     pub(super) fn is_citation_editor(&self) -> bool {
         matches!(self, Self::CitationEditor(_))
-    }
-
-    pub(super) fn is_title_page_editor(&self) -> bool {
-        matches!(self, Self::TitlePageEditor(_))
     }
 
     pub(super) fn is_rename_character(&self) -> bool {
@@ -130,7 +125,6 @@ impl ActiveOverlay {
                 | Self::FileMenu(_)
                 | Self::CommandPalette(_)
                 | Self::CitationEditor(_)
-                | Self::TitlePageEditor(_)
                 | Self::RenameCharacter(_)
                 | Self::SessionTimerPopover
                 | Self::KillRingPicker(_)
@@ -201,26 +195,6 @@ impl ActiveOverlay {
         match self {
             Self::CitationEditor(s) => Some(s),
             _ => None,
-        }
-    }
-
-    pub(super) fn as_title_page_editor(&self) -> Option<&TitlePageEditorState> {
-        match self {
-            Self::TitlePageEditor(s) => Some(s),
-            _ => None,
-        }
-    }
-
-    pub(super) fn as_title_page_editor_mut(&mut self) -> Option<&mut TitlePageEditorState> {
-        match self {
-            Self::TitlePageEditor(s) => Some(s),
-            _ => None,
-        }
-    }
-
-    pub(super) fn close_title_page_editor(&mut self) {
-        if self.is_title_page_editor() {
-            *self = Self::None;
         }
     }
 
@@ -608,7 +582,6 @@ impl FolioApp {
             | ActiveOverlay::FileMenu(_)
             | ActiveOverlay::CommandPalette(_)
             | ActiveOverlay::CitationEditor(_)
-            | ActiveOverlay::TitlePageEditor(_)
             | ActiveOverlay::RenameCharacter(_)
             | ActiveOverlay::SessionTimerPopover
             | ActiveOverlay::KillRingPicker(_)

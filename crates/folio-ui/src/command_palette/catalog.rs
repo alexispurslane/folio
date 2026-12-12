@@ -729,9 +729,9 @@ pub const PALETTE_COMMANDS: &[PaletteCommandSpec] = &[
     cmd!(
         PaletteCommandId::EditTitlePage,
         "document.title_page",
-        "Edit Title Page Metadata...",
-        "title page subtitle author credit draft date contact screenplay metadata",
-        Some("File > Title Page…"),
+        "Title Page & Metadata",
+        "title page subtitle author credit draft date contact screenplay metadata frontmatter",
+        Some("File > Title Page & Metadata"),
         (None, None),
         69,
     ),

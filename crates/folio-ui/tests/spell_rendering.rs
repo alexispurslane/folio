@@ -62,6 +62,7 @@ fn frame_params(spell: SpellFrameParams) -> DocumentFrameParams {
         labels_epoch: 0,
         spell,
         search_highlights: None,
+        metadata_card_height_px: 0.0,
     }
 }
 

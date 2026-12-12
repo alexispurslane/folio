@@ -1,0 +1,89 @@
+//! Unified active-document file export pipeline (`.md`, `.bib`, `.json`, `.yaml`, `.html`,
+//! `.fountain`, `.fdx`, and Screenplay `.pdf`) and filename extension helpers.
+
+use super::FolioApp;
+use folio_cite::{
+    export_bibtex, export_csl_json, export_hayagriva_yaml, export_html, export_markdown,
+};
+use folio_core::{export_fdx, export_fountain};
+use folio_typo::{ScreenplayPdfOptions, export_screenplay_pdf};
+use std::fs;
+use std::path::Path;
+
+/// Strips a recognized Folio, Markdown, or screenplay extension from `filename` cleanly.
+pub(super) fn strip_document_extension(filename: &str) -> &str {
+    for suffix in [".folio", ".markdown", ".md", ".fountain", ".fdx"] {
+        if filename.len() > suffix.len() {
+            let tail_start = filename.len() - suffix.len();
+            if filename.is_char_boundary(tail_start)
+                && filename[tail_start..].eq_ignore_ascii_case(suffix)
+            {
+                return &filename[..tail_start];
+            }
+        }
+    }
+    filename
+}
+
+fn export_format_label(ext: &str) -> &'static str {
+    match ext {
+        "md" => "Markdown",
+        "bib" => "BibTeX",
+        "json" => "CSL-JSON",
+        "yaml" => "Hayagriva YAML",
+        "html" => "HTML Essay",
+        "fountain" => "Fountain",
+        "fdx" => "Final Draft",
+        "pdf" => "Screenplay PDF",
+        _ => "Document",
+    }
+}
+
+impl FolioApp {
+    /// Exports the active document to `path` according to extension `ext` (`md`, `bib`, `json`,
+    /// `yaml`, `html`, `fountain`, `fdx`, or `pdf`).
+    pub fn export_active_document_to_path(&mut self, ext: &str, path: &Path) -> Result<(), String> {
+        let Some(doc_id) = self.active_doc_id() else {
+            return Err("No active document to export".into());
+        };
+        self.ensure_citations_formatted_sync(doc_id);
+        let Some(open) = self.documents.get(&doc_id) else {
+            return Err("Active document not found".into());
+        };
+
+        let doc_citations = self.active_document_citation_records();
+        let cite_out = self.services.citation_cache.doc_output(doc_id.0);
+        let ext_lower = ext.to_ascii_lowercase();
+        let bytes: Vec<u8> = match ext_lower.as_str() {
+            "md" => open
+                .doc
+                .read(|buf| export_markdown(buf, &cite_out.formatted))
+                .into_bytes(),
+            "bib" => export_bibtex(&doc_citations).into_bytes(),
+            "json" => export_csl_json(&doc_citations).into_bytes(),
+            "yaml" => export_hayagriva_yaml(&doc_citations).into_bytes(),
+            "html" => open
+                .doc
+                .read(|buf| export_html(buf, &cite_out.formatted, &open.title))
+                .into_bytes(),
+            "fountain" => open.doc.read(export_fountain).into_bytes(),
+            "fdx" => open.doc.read(|buf| export_fdx(buf, false)).into_bytes(),
+            "pdf" => open
+                .doc
+                .read(|buf| export_screenplay_pdf(buf, &ScreenplayPdfOptions::default()).bytes),
+            other => return Err(format!("Unsupported export format: .{other}")),
+        };
+
+        let label = export_format_label(&ext_lower);
+        match fs::write(path, bytes) {
+            Ok(()) => {
+                self.status_toast = format!("Exported {label} to {}", path.display());
+                Ok(())
+            }
+            Err(err) => {
+                self.status_toast = format!("Export failed: {err}");
+                Err(err.to_string())
+            }
+        }
+    }
+}

@@ -1,7 +1,7 @@
 //! Document lifecycle operations, image caching, and context commands.
 
 use super::citations_ops::StoreWriteOp;
-use super::title_page_modal::strip_document_extension;
+use super::doc_export::strip_document_extension;
 use super::widgets::load_document_from_text_checked;
 use super::{
     ActiveOverlay, CachedImage, ExportFormat, FolioApp, KillRingPickerState, LeftDrawer, Message,
@@ -158,6 +158,7 @@ impl FolioApp {
                 self.services.citation_worker.close_doc(doc_id);
                 self.services.search_worker.remove_doc_ignores(doc_id);
                 self.session_timer.remove_doc_baseline(DocId(doc_id));
+                self.media.metadata_secondary_expanded.remove(&DocId(doc_id));
             }
         }
     }
@@ -375,15 +376,16 @@ impl FolioApp {
             let BlockData::DocumentMetadata(meta) = &blk.data else {
                 return None;
             };
+            let height = self.metadata_card_height_for_doc(DocId(tab.doc_id), doc);
             if let Some(rect) = cached_rect
                 && rect.block_id == blk.id
+                && (rect.height - height).abs() < 0.5
             {
                 return Some((rect, (**meta).clone()));
             }
             let max_scroll = (doc.total_height() - f64::from(vp_h) + 200.0).max(0.0);
             let scroll_y = tab.scroll_y.clamp(0.0, max_scroll);
             let y = (doc.block_y_offset(meta_idx) + top_pad - scroll_y) as f32;
-            let height = folio_core::DOCUMENT_METADATA_HEIGHT_PX;
             if y > vp_h + 60.0 || y + height < -60.0 {
                 return None;
             }

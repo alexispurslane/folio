@@ -6,6 +6,7 @@
 mod app_state;
 mod block_export;
 mod citations_ops;
+mod doc_export;
 mod doc_signals;
 mod document_ops;
 mod focus_filter;
@@ -24,7 +25,6 @@ mod selection_toolbar;
 pub mod session_timer;
 mod settings_view;
 mod test_helpers;
-pub mod title_page_modal;
 mod titlebar;
 mod update;
 mod update_actions;
@@ -55,12 +55,16 @@ pub use margin_comments::{
     elevated_comment_card_style, margin_comment_key_binding, resting_comment_card_style,
 };
 pub use overlays::BLOCK_MENU_DUAL_DIALOGUE_TOGGLE_ID;
+pub use crate::render_list::{
+    MetadataCardSections, document_metadata_card_height_px, resolve_metadata_card_sections,
+};
 pub use metadata_ops::{
     METADATA_CARD_ID, METADATA_FIELD_ABSTRACT_ID, METADATA_FIELD_AFFILIATION_ID,
-    METADATA_FIELD_AUTHOR_ID, METADATA_FIELD_DATE_ID, METADATA_FIELD_EMAIL_ID,
+    METADATA_FIELD_AUTHOR_ID, METADATA_FIELD_CONTACT_ID, METADATA_FIELD_CREDIT_ID,
+    METADATA_FIELD_DATE_ID, METADATA_FIELD_DRAFT_ID, METADATA_FIELD_EMAIL_ID,
     METADATA_FIELD_KEYWORDS_ID, METADATA_FIELD_ORCID_ID, METADATA_FIELD_SUBTITLE_ID,
-    METADATA_FIELD_TITLE_ID, METADATA_FIELD_WEBSITE_ID, METADATA_REFRESH_BUTTON_ID, MetadataAction,
-    infer_document_metadata, local_today_ymd,
+    METADATA_FIELD_TITLE_ID, METADATA_FIELD_WEBSITE_ID, METADATA_REFRESH_BUTTON_ID,
+    METADATA_TOGGLE_SECONDARY_ID, MetadataAction, infer_document_metadata, local_today_ymd,
 };
 pub use script_autocomplete::{
     AUTOCOMPLETE_POPUP_ID, AutocompleteTrigger, ScriptAutocompleteCandidate,
@@ -88,10 +92,6 @@ pub use session_timer::{
 pub use settings_view::{
     AlignmentChoice, FocusDimmingChoice, FontChoice, HeadingAlignmentChoice, KeymapChoice,
     PlacementChoice, RasterChoice, StyleChoice, ThemeChoice,
-};
-pub use title_page_modal::{
-    TITLE_PAGE_CLEAR_ID, TITLE_PAGE_MODAL_ID, TITLE_PAGE_SAVE_ID, TitlePageEditorState,
-    TitlePageField,
 };
 pub use video_ops::VideoPlayerAction;
 pub use widgets::{ShortcutContext, ShortcutDispatch, map_global_shortcut};
@@ -500,11 +500,7 @@ pub enum Message {
     ExportFountain,
     ExportFdx,
     ExportScreenplayPdf,
-    OpenTitlePageEditor,
-    CloseTitlePageEditor,
-    TitlePageFieldChanged(TitlePageField, String),
-    SaveTitlePage,
-    ClearTitlePage,
+    OpenOrInsertDocumentMetadata,
 
     // Typography, focus, and citation preferences
     SelectArticleFont(FontChoice),

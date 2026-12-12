@@ -4,8 +4,8 @@
 
 use folio_core::{
     AnnotatedBlock, BlockAnnotations, BlockComment, BlockData, BlockFlagKind, BlockFlags,
-    BlockType, DocPos, DocumentBuffer, EditorSession, FolioDocumentFile, ScriptElementKind,
-    TitlePageMeta,
+    BlockType, DocPos, DocumentBuffer, DocumentMetadata, EditorSession, FolioDocumentFile,
+    ScriptElementKind,
 };
 use proptest::prelude::*;
 use std::collections::BTreeMap;
@@ -116,60 +116,60 @@ fn block_data_script_sanitizes_dual_on_conversion_and_deserialization() {
 }
 
 // =============================================================================
-// 2. TitlePageMeta and backward compatibility
+// 2. Unified DocumentMetadata title-page fields and legacy v1 JSON migration
 // =============================================================================
 
 #[test]
-fn title_page_meta_normalization_json_and_legacy_v1_backward_compatibility() {
-    assert!(TitlePageMeta::default().is_empty());
-    let empty_some = TitlePageMeta {
-        title: Some(String::new()),
-        ..TitlePageMeta::default()
-    };
-    assert!(empty_some.is_empty());
-
-    let mut doc = DocumentBuffer::from_blocks(vec![BlockData::script(
+fn unified_document_metadata_title_page_round_trips_json_and_markdown() {
+    let doc_plain = DocumentBuffer::from_blocks(vec![BlockData::script(
         ScriptElementKind::SceneHeading,
         "INT. STATION - NIGHT",
     )]);
-    assert_eq!(doc.title_page(), None);
+    assert_eq!(doc_plain.document_metadata(), None);
+    assert_eq!(doc_plain.snapshot().document_metadata(), None);
+    assert!(!doc_plain.to_markdown().starts_with("---\n"));
+    let json_no_meta = doc_plain.to_folio_json().expect("json");
+    assert!(!json_no_meta.contains("\"title_page\""));
 
-    // Setting an empty TitlePageMeta normalizes to None and emits no frontmatter in .md or JSON.
-    doc.set_title_page(Some(TitlePageMeta::default()));
-    assert_eq!(doc.title_page(), None);
-    let md_no_tp = doc.to_markdown();
-    assert!(!md_no_tp.starts_with("---\n"));
-    let json_no_tp = doc.to_folio_json().expect("json");
-    assert!(!json_no_tp.contains("title_page"));
-
-    // Setting non-empty TitlePageMeta persists through JSON and Markdown frontmatter.
-    let meta = TitlePageMeta {
-        title: Some("THE LAST TRAIN".into()),
-        subtitle: Some("A Short Film".into()),
-        author: Some("Alexis Purslane".into()),
-        credit: Some("Written by".into()),
-        draft: Some("First Draft".into()),
-        date: Some("2026-12-11".into()),
-        contact: Some("alexis@example.org".into()),
+    let meta = DocumentMetadata {
+        title: "THE LAST TRAIN".into(),
+        subtitle: "A Short Film".into(),
+        author: "Alexis Purslane".into(),
+        credit: "Written by".into(),
+        draft: "First Draft".into(),
+        date: "2026-12-11".into(),
+        contact: "Alexis Agency\nalexis@example.org".into(),
+        ..DocumentMetadata::default()
     };
-    assert!(!meta.is_empty());
-    doc.set_title_page(Some(meta.clone()));
-    assert_eq!(doc.title_page(), Some(&meta));
+    let doc = DocumentBuffer::from_blocks(vec![
+        BlockData::document_metadata(meta.clone()),
+        BlockData::script(ScriptElementKind::SceneHeading, "INT. STATION - NIGHT"),
+    ]);
+    assert_eq!(doc.document_metadata(), Some(&meta));
+    assert_eq!(doc.snapshot().document_metadata(), Some(&meta));
 
-    let json = doc.to_folio_json().expect("json with title_page");
+    let json = doc.to_folio_json().expect("json with unified metadata");
+    assert!(
+        !json.contains("\"title_page\""),
+        "newly saved .folio must not emit top-level title_page"
+    );
     let reloaded_json = DocumentBuffer::from_folio_json(&json).expect("reload json");
     reloaded_json.check_invariants();
-    assert_eq!(reloaded_json.title_page(), Some(&meta));
+    assert_eq!(reloaded_json.document_metadata(), Some(&meta));
+    assert_eq!(reloaded_json.block_count(), 2);
 
     let md = doc.to_markdown();
     assert!(md.starts_with("---\n"));
+    assert!(md.contains("contact: |-\n  Alexis Agency\n  alexis@example.org\n"));
     let reloaded_md = DocumentBuffer::from_markdown(&md);
     reloaded_md.check_invariants();
-    assert_eq!(reloaded_md.title_page(), Some(&meta));
-    assert_eq!(reloaded_md.block_count(), 1);
-    assert_eq!(reloaded_md.block(0).data, doc.block(0).data);
+    assert_eq!(reloaded_md.document_metadata(), Some(&meta));
+    assert_eq!(reloaded_md.block_count(), 2);
+    assert_eq!(reloaded_md.block(1).data, doc.block(1).data);
+}
 
-    // Existing v1 .folio JSON without `title_page` loads cleanly.
+#[test]
+fn legacy_v1_folio_json_title_page_migrates_into_singleton_document_metadata() {
     let legacy_v1 = r#"{
         "format": "folio",
         "version": 1,
@@ -178,11 +178,70 @@ fn title_page_meta_normalization_json_and_legacy_v1_backward_compatibility() {
         ]
     }"#;
     let parsed_file: FolioDocumentFile = serde_json::from_str(legacy_v1).expect("legacy v1");
-    assert_eq!(parsed_file.title_page, None);
+    assert_eq!(parsed_file.blocks.len(), 1);
     let legacy_doc = DocumentBuffer::from_folio_json(legacy_v1).expect("load legacy v1");
     legacy_doc.check_invariants();
-    assert_eq!(legacy_doc.title_page(), None);
+    assert_eq!(legacy_doc.document_metadata(), None);
     assert_eq!(legacy_doc.block(0).data, BlockData::text("Legacy prose."));
+
+    let legacy_with_tp = r#"{
+        "format": "folio",
+        "version": 1,
+        "title_page": {
+            "title": "MIGRATED SCRIPT",
+            "credit": "Written by",
+            "author": "Mara Vance",
+            "draft": "Second Draft",
+            "date": "2026-12-10",
+            "contact": "desk@example.org"
+        },
+        "blocks": [
+            {"id": 1, "type": "script", "kind": "scene_heading", "text": "INT. PIER - DAWN"}
+        ]
+    }"#;
+    let migrated = DocumentBuffer::from_folio_json(legacy_with_tp).expect("migrate legacy title_page");
+    migrated.check_invariants();
+    assert_eq!(migrated.metadata_block_index(), Some(0));
+    assert_eq!(migrated.block_count(), 2);
+    assert_eq!(
+        migrated.document_metadata(),
+        Some(&DocumentMetadata {
+            title: "MIGRATED SCRIPT".into(),
+            credit: "Written by".into(),
+            author: "Mara Vance".into(),
+            draft: "Second Draft".into(),
+            date: "2026-12-10".into(),
+            contact: "desk@example.org".into(),
+            ..DocumentMetadata::default()
+        })
+    );
+    assert_eq!(
+        migrated.block(1).data,
+        BlockData::script(ScriptElementKind::SceneHeading, "INT. PIER - DAWN")
+    );
+
+    let legacy_both = r#"{
+        "format": "folio",
+        "version": 1,
+        "title_page": {
+            "title": "IGNORED OLD TITLE",
+            "credit": "Written by",
+            "draft": "Draft 3"
+        },
+        "blocks": [
+            {"id": 2, "type": "document_metadata", "title": "EXISTING TITLE", "author": "Ada"},
+            {"id": 3, "type": "text", "text": "Body."}
+        ]
+    }"#;
+    let merged = DocumentBuffer::from_folio_json(legacy_both).expect("merge legacy title_page");
+    merged.check_invariants();
+    assert_eq!(merged.block_count(), 2);
+    assert_eq!(merged.metadata_block_index(), Some(0));
+    let merged_meta = merged.document_metadata().expect("merged metadata");
+    assert_eq!(merged_meta.title, "EXISTING TITLE");
+    assert_eq!(merged_meta.author, "Ada");
+    assert_eq!(merged_meta.credit, "Written by");
+    assert_eq!(merged_meta.draft, "Draft 3");
 }
 
 // =============================================================================
@@ -899,7 +958,13 @@ fn delete_alt_clears_alt_flag_only_when_last_alt_comment_is_removed() {
 
 #[test]
 fn markdown_round_trip_handles_empty_script_blocks_special_prefixes_and_dual_characters() {
-    let mut doc = DocumentBuffer::from_annotated_blocks(vec![
+    let doc = DocumentBuffer::from_annotated_blocks(vec![
+        AnnotatedBlock::plain(BlockData::document_metadata(DocumentMetadata {
+            title: "THE ARCHIVE: PART 1".into(),
+            author: "Alexis".into(),
+            draft: "v2".into(),
+            ..DocumentMetadata::default()
+        })),
         AnnotatedBlock::plain(BlockData::heading(1, "Act One")),
         AnnotatedBlock::annotated(
             BlockData::script(ScriptElementKind::SceneHeading, "INT. ARCHIVE - NIGHT"),
@@ -926,12 +991,6 @@ fn markdown_round_trip_handles_empty_script_blocks_special_prefixes_and_dual_cha
         AnnotatedBlock::plain(BlockData::script(ScriptElementKind::Shot, "CLOSE ON LETTER")),
         AnnotatedBlock::plain(BlockData::text("Closing prose note.")),
     ]);
-    doc.set_title_page(Some(TitlePageMeta {
-        title: Some("THE ARCHIVE: PART 1".into()),
-        author: Some("Alexis".into()),
-        draft: Some("v2".into()),
-        ..TitlePageMeta::default()
-    }));
     doc.check_invariants();
 
     let md = doc.to_markdown();
@@ -941,7 +1000,7 @@ fn markdown_round_trip_handles_empty_script_blocks_special_prefixes_and_dual_cha
 
     let reloaded = DocumentBuffer::from_markdown(&md);
     reloaded.check_invariants();
-    assert_eq!(reloaded.title_page(), doc.title_page());
+    assert_eq!(reloaded.document_metadata(), doc.document_metadata());
     assert_eq!(reloaded.block_count(), doc.block_count());
     for i in 0..doc.block_count() {
         assert_eq!(reloaded.block(i).data, doc.block(i).data, "block {i} data mismatch");
@@ -1004,27 +1063,27 @@ fn arb_annotations() -> impl Strategy<Value = BlockAnnotations> {
         })
 }
 
-fn arb_title_page_field() -> impl Strategy<Value = Option<String>> {
+fn arb_metadata_field() -> impl Strategy<Value = String> {
     prop_oneof![
-        Just(None),
-        "[A-Za-z0-9 :.,'\"\\-@#]{1,24}".prop_map(Some),
+        Just(String::new()),
+        "[A-Za-z0-9 :.,'\"\\-@#]{1,24}",
     ]
 }
 
-fn arb_title_page() -> impl Strategy<Value = Option<TitlePageMeta>> {
+fn arb_document_metadata() -> impl Strategy<Value = Option<DocumentMetadata>> {
     prop_oneof![
         Just(None),
         (
-            arb_title_page_field(),
-            arb_title_page_field(),
-            arb_title_page_field(),
-            arb_title_page_field(),
-            arb_title_page_field(),
-            arb_title_page_field(),
-            arb_title_page_field(),
+            arb_metadata_field(),
+            arb_metadata_field(),
+            arb_metadata_field(),
+            arb_metadata_field(),
+            arb_metadata_field(),
+            arb_metadata_field(),
+            arb_metadata_field(),
         )
             .prop_map(|(title, subtitle, author, credit, draft, date, contact)| {
-                let meta = TitlePageMeta {
+                let meta = DocumentMetadata {
                     title,
                     subtitle,
                     author,
@@ -1032,6 +1091,7 @@ fn arb_title_page() -> impl Strategy<Value = Option<TitlePageMeta>> {
                     draft,
                     date,
                     contact,
+                    ..DocumentMetadata::default()
                 };
                 (!meta.is_empty()).then_some(meta)
             }),
@@ -1065,18 +1125,20 @@ proptest! {
 
     #[test]
     fn proptest_folio_json_and_markdown_round_trip_mixed_documents(
-        blocks in prop::collection::vec(arb_mixed_annotated_block(), 1..20),
-        title_page in arb_title_page(),
+        mut blocks in prop::collection::vec(arb_mixed_annotated_block(), 1..20),
+        doc_meta in arb_document_metadata(),
     ) {
-        let mut doc = DocumentBuffer::from_annotated_blocks(blocks);
-        doc.set_title_page(title_page);
+        if let Some(meta) = doc_meta {
+            blocks.insert(0, AnnotatedBlock::plain(BlockData::document_metadata(meta)));
+        }
+        let doc = DocumentBuffer::from_annotated_blocks(blocks);
         doc.check_invariants();
 
         // 1. Native .folio JSON round-trip
         let json = doc.to_folio_json().expect("to_folio_json");
         let from_json = DocumentBuffer::from_folio_json(&json).expect("from_folio_json");
         from_json.check_invariants();
-        prop_assert_eq!(from_json.title_page(), doc.title_page());
+        prop_assert_eq!(from_json.document_metadata(), doc.document_metadata());
         prop_assert_eq!(from_json.block_count(), doc.block_count());
         for i in 0..doc.block_count() {
             prop_assert_eq!(from_json.block(i).id, doc.block(i).id);
@@ -1089,7 +1151,7 @@ proptest! {
         prop_assert_eq!(&md, &doc.to_markdown_sequential());
         let from_md = DocumentBuffer::from_markdown(&md);
         from_md.check_invariants();
-        prop_assert_eq!(from_md.title_page(), doc.title_page());
+        prop_assert_eq!(from_md.document_metadata(), doc.document_metadata());
         prop_assert_eq!(from_md.block_count(), doc.block_count());
         for i in 0..doc.block_count() {
             prop_assert_eq!(&from_md.block(i).data, &doc.block(i).data);

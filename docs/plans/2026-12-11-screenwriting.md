@@ -47,10 +47,8 @@ flowchart LR
 
     subgraph Stock["Authoritative stock (folio-core)"]
         BST["BlockSumTree <-> .folio JSON\nFolioDocumentFile + FolioBlockRecord"]
-        ENV["Optional title_page\nGeneral doc metadata"]
-        BLK["Typed BlockData\nProse + 7 Script blocks"]
+        BLK["Typed BlockData\nProse, 7 Script blocks,\nsingleton DocumentMetadata"]
         ANN["BlockAnnotations\nTodo, Critique, Synopsis,\nOmitted, Alt"]
-        BST --- ENV
         BST --- BLK
         BST --- ANN
     end
@@ -77,7 +75,7 @@ flowchart LR
 | Boundary | Crate | Owned stock or decision | How screenwriting extends it |
 |---|---|---|---|
 | `DocumentBuffer` and `BlockSumTree` | `folio-core` | Authoritative ordered blocks, `BlockAnnotations`, `BlockSummary` monoid, undo/redo history, and `O(log B)` edits | Adds 7 typed screenplay block kinds (including `Action`), `BlockFlagKind` bits (`Synopsis`, `Omitted`, `Alt`), `script_block_count` and `scene_heading_count` in `BlockSummary`, `smart_tab`, `cycle_alt`, `SceneHeading` prefix promotion in `try_markdown_prefix_shortcut`, and screenplay transitions in `smart_enter` and `smart_backspace`. |
-| `FolioDocumentFile` serialization | `folio-core` | 1:1 `.folio` JSON persistence and lossless `.md` round-trip | Adds optional general-purpose `title_page` metadata on `FolioDocumentFile` and structured `<!-- folio:block ... -->` Markdown round-trip for screenplay blocks. |
+| `FolioDocumentFile` serialization | `folio-core` | 1:1 `.folio` JSON persistence and lossless `.md` round-trip | Persists unified `DocumentMetadata` as a singleton `BlockData::DocumentMetadata` block (migrating legacy top-level `title_page` records on load) and adds structured `<!-- folio:block ... -->` Markdown round-trip for screenplay blocks. |
 | `ScriptIndexWorker` | `folio-core` | Live document-wide Cast roster, Location roster, and recent-speaker lookups | New `DocIndexSubscriber` on `BlockEvalPool::global()` into `BlockEvalCache`, incrementally patched with `composed_delta_since`. Skips in `O(1)` when `script_block_count == 0`. |
 | `SearchQuery` and `SearchWorker` | `folio-core` / `folio-ui` | Parallel regex and literal search across blocks | Adds `BlockKindMask` scope filter to `SearchQuery` and `SearchQueryKey`. |
 | `SpellWorker` | `folio-spell` | Offline dictionary check and inline word completion | Runs script hygiene lints (empty cues, orphan parentheticals, double spaces, speaker casing drift) exclusively on screenplay blocks through the existing `DocSpellIssue` channel. |
@@ -134,12 +132,15 @@ where
 
 ### Minimal additions to the authoritative stock
 
-#### 1. Optional general `title_page` metadata on `FolioDocumentFile`
+#### 1. Unified singleton `BlockData::DocumentMetadata` block
 
-Add one optional, default-omitted field to `FolioDocumentFile` (keeping full backward compatibility with every existing `version: 1` `.folio` file):
+Unify screenplay title-page metadata with Folio's existing singleton `BlockData::DocumentMetadata` block inside `BlockSumTree` (zero parallel `DocumentBuffer::title_page` store and zero separate modal editor):
 
-- `title_page: Option<TitlePageMeta>` with optional fields `title`, `subtitle`, `author`, `credit` (for example, `"Written by"`), `draft`, `date`, and `contact`. Omitted from JSON when `None`.
-- This field is orthogonal to block types. It works for essays, academic MLA or Chicago papers, stories, and scripts alike, and round-trips through YAML frontmatter in `.md` and title headers in `.fountain` and `.fdx`.
+- Extend `DocumentMetadata` with three optional, default-omitted fields: `credit` (for example, `"Written by"`), `draft` (for example, `"First Draft"`), and `contact` (single-line or multi-line contact details).
+- Add pure helpers on `DocumentMetadata`: `has_title_page_fields()`, `has_scholarly_fields()`, and `effective_contact()` (returning trimmed `contact` when non-empty, or joining trimmed `email` and `website` with `"\n"`).
+- Persist all 13 fields through one unified YAML frontmatter codec (`write_yaml_frontmatter` and `parse_yaml_frontmatter` in `metadata.rs`, writing multi-line `contact` with `|-` block scalar syntax) and natively inside `blocks` in `.folio` JSON. On load, `from_folio_json` migrates any legacy top-level `title_page` field into the singleton `BlockData::DocumentMetadata` block at index `0` (or fills blank fields when a metadata block already exists).
+- Render one adaptive inline `DocumentMetadata` card on the canvas: prose documents show scholarly fields first with a quiet `"Show title page fields"` toggle, and documents with `script_block_count > 0` show title-page fields first with a quiet `"Show scholarly fields"` toggle. Populated secondary fields always stay visible so user data is never hidden.
+- `File > Title Page & Metadata` and Command Palette `Title Page & Metadata` jump to and focus the existing `DocumentMetadata` block, or insert one at index `0` pre-seeded from headings, file stem, Author settings, and local date (defaulting `credit` to `"Written by"` when `script_block_count > 0`).
 - No `document_profile` or `mode` field exists on `FolioDocumentFile`.
 
 #### 2. Seven composable screenplay block kinds (`BlockData::Script`)
@@ -457,12 +458,12 @@ Every interchange adapter is a pure, stateless boundary function reading or cons
 
 | Format | Direction | Mapping rules |
 |---|---|---|
-| `.folio` JSON (native) | 1:1 read and write | Exact typed `BlockData`, `BlockFlags`, `BlockComment`, and optional `title_page`. Zero information loss. |
-| Markdown (`.md`) | Lossless round-trip | Standard blocks emit normal CommonMark. Screenplay blocks emit clean readable Markdown prefixed by compact `<!-- folio:block scene_heading -->` (or `action`, `character`, `character dual`, `parenthetical`, `dialogue`, `transition`, `shot`) directives, matching the existing `<!-- folio:flags ... -->` and `<!-- folio:comment ... -->` mechanism in [flags.rs](file:///home/alexis/Development/folio/crates/folio-core/src/document/flags.rs#L505-L602). Optional `title_page` round-trips through YAML frontmatter. |
-| Fountain (`.fountain`) | Import and export | Maps `Title:` / `Author:` / `Draft date:` headers to `title_page`. Maps `#` sections to `Heading`, sluglines to `SceneHeading`, action lines to `Action`, cues to `Character` (`^` -> Dual Dialogue), `(...)` to `Parenthetical`, spoken lines to `Dialogue`, `> ...` / `TO:` to `Transition`, `[[...]]` to `Critique` comments, `= ...` to `Synopsis` comments, and `/* ... */` to `Omitted` blocks. |
-| Final Draft (`.fdx`) | Import and export | Maps `<Paragraph Type="...">` elements (`Scene Heading`, `Action`, `Character`, `Parenthetical`, `Dialogue`, `Transition`, `Shot`, `<DualDialogue>`) and `<TitlePage>` cleanly to and from `DocumentBuffer`. Strips `Todo`, `Critique`, `Omitted`, and `Alt` annotations on export (with an optional toggle for `ScriptNote`). |
+| `.folio` JSON (native) | 1:1 read and write | Exact typed `BlockData` (including singleton `BlockData::DocumentMetadata`), `BlockFlags`, and `BlockComment`. Legacy top-level `title_page` JSON migrates into `BlockData::DocumentMetadata` on load. Zero information loss. |
+| Markdown (`.md`) | Lossless round-trip | Standard blocks emit normal CommonMark. Screenplay blocks emit clean readable Markdown prefixed by compact `<!-- folio:block scene_heading -->` (or `action`, `character`, `character dual`, `parenthetical`, `dialogue`, `transition`, `shot`) directives, matching the existing `<!-- folio:flags ... -->` and `<!-- folio:comment ... -->` mechanism in [flags.rs](file:///home/alexis/Development/folio/crates/folio-core/src/document/flags.rs#L505-L602). Singleton `DocumentMetadata` round-trips through one unified YAML frontmatter block covering both scholarly and title-page fields. |
+| Fountain (`.fountain`) | Import and export | Maps `Title:` / `Author:` / `Credit:` / `Draft:` / `Draft date:` / `Contact:` headers to and from the singleton `BlockData::DocumentMetadata` block (using `effective_contact()` on export and skipping `DocumentMetadata` in body lines). Maps `#` sections to `Heading`, sluglines to `SceneHeading`, action lines to `Action`, cues to `Character` (`^` -> Dual Dialogue), `(...)` to `Parenthetical`, spoken lines to `Dialogue`, `> ...` / `TO:` to `Transition`, `[[...]]` to `Critique` comments, `= ...` to `Synopsis` comments, and `/* ... */` to `Omitted` blocks. |
+| Final Draft (`.fdx`) | Import and export | Maps `<Paragraph Type="...">` elements (`Scene Heading`, `Action`, `Character`, `Parenthetical`, `Dialogue`, `Transition`, `Shot`, `<DualDialogue>`) and `<TitlePage>` cleanly to and from `DocumentBuffer` and its singleton `BlockData::DocumentMetadata` block. Strips `Todo`, `Critique`, `Omitted`, and `Alt` annotations on export (with an optional toggle for `ScriptNote`). |
 | Fade In (`.fadein`) | Optional import and export | `.fadein` files are ZIP archives holding Open Screenplay Format `document.xml` (`<paragraphs><para><style basestylename="..."/><text>...</text></para></paragraphs>`). Low-cost stateless adapter if needed later. |
-| Screenplay PDF (`.pdf`) | Export | Dedicated paginated layout pass over `folio-typo` using bundled `Courier Prime` at 12 pt, US Letter (8.5 x 11 in) or A4, 1.5 in left margin, 1.0 in top/bottom/right margins (~55 lines/page), top-right page numbering starting on page 2 (`2.`), optional title page from `title_page`, strict keep-with-next (`SceneHeading`, `Character`, `Parenthetical`, `Shot`), automatic `(MORE)` at bottom dialogue breaks and `CHARACTER (CONT'D)` at the top of the next page (plus automatic `(CONT'D)` when the same speaker resumes after `Action`), Dual Dialogue side-by-side columns, and automatic omission of `Omitted` blocks and `Todo`/`Critique`/`Synopsis`/`Alt` annotations. |
+| Screenplay PDF (`.pdf`) | Export | Dedicated paginated layout pass over `folio-typo` using bundled `Courier Prime` at 12 pt, US Letter (8.5 x 11 in) or A4, 1.5 in left margin, 1.0 in top/bottom/right margins (~55 lines/page), top-right page numbering starting on page 2 (`2.`), optional title page read from singleton `BlockData::DocumentMetadata` (with `effective_contact()` fallback and `DocumentMetadata` skipped from body pagination), strict keep-with-next (`SceneHeading`, `Character`, `Parenthetical`, `Shot`), automatic `(MORE)` at bottom dialogue breaks and `CHARACTER (CONT'D)` at the top of the next page (plus automatic `(CONT'D)` when the same speaker resumes after `Action`), Dual Dialogue side-by-side columns, and automatic omission of `Omitted` blocks and `Todo`/`Critique`/`Synopsis`/`Alt` annotations. |
 
 ## 8. Features explicitly NOT to add
 
@@ -483,13 +484,14 @@ We rejected each feature below on purpose to protect Folio's composable block mo
 
 ## 9. Settled architectural decisions (decision log)
 
-Three core architectural forks were designed twice and settled before ticket creation. Recording the rejected options here keeps future changes aligned with Folio's conceptual model.
+Four core architectural forks were designed twice and settled. Recording the rejected options here keeps future changes aligned with Folio's conceptual model.
 
 | Decision | Chosen design | Rejected alternative | Rationale |
 |---|---|---|---|
 | Composable blocks vs document profiles | Pure orthogonal typed blocks with `Action` as its own screenplay block kind, `INT. `/`EXT. ` prefix promotion on `Text`, per-block `script_block_typography`, and `BlockSummary::script_block_count` data-driven UI. | Document-level `DocumentProfile` (`Prose` or `Screenplay`) mode switch and `New Screenplay` templates. | Profiles create interlocking mode flags that break Folio's pure-flow composition and prevent mixing prose and script blocks cleanly. |
 | Screenplay variants in `BlockData` and block menus | Grouped `BlockData::Script { kind: ScriptElementKind, text: BlockText, dual: bool }` variant, grouped in the `+` Insert Block and Modify Block popups through `PopoverDropdown` (`BlockPickerGroup::Script`) alongside `Heading` and `Alert`. | Seven flat peer variants directly on `BlockData` (growing `BlockData` from 12 to 19 variants). | Keeps non-script match arms concise (under Clippy `cognitive_complexity` and `too_many_lines` gates), makes `is_script_block()` one match, and reuses the unified button-dropdown UI pattern with zero grid clutter. |
 | Dual Dialogue in `BlockSumTree` | Flat blocks in `BlockSumTree` with `dual: bool` on the second `Character` block (`dual == false` enforced on all other `ScriptElementKind` values). Unpaired `dual: true` falls back gracefully to normal single-column rendering. | Composite `BlockData::DualDialogue { left, right }` container block holding nested sub-blocks. | Preserves Folio's flat `DocPos(block_idx, byte_offset)` invariant across editing, undo/redo, spellcheck, search, margin comments, and `O(log B)` tree operations, defining unpaired-dual errors out of existence. |
+| Title-page metadata storage and editor | Unify `credit`, `draft`, and `contact` into the existing singleton `BlockData::DocumentMetadata` block with one YAML frontmatter codec, adaptive scholarly/screenplay card sections on the inline canvas card, and `OpenOrInsertDocumentMetadata` jump-or-insert wiring (with legacy JSON `title_page` migration on load). | Parallel `DocumentBuffer::title_page: Option<TitlePageMeta>` store, duplicate `<!-- folio:title_page -->` YAML frontmatter parser, and a separate `TitlePageEditor` modal dialog. | Eliminates duplicate title/subtitle/author/date stores and frontmatter collisions, gives every document one metadata source of truth across `.folio`, `.md`, `.fountain`, `.fdx`, and Screenplay PDF, and keeps editing inline on the canvas without an extra modal. |
 
 ## 10. Performance budgets, invariants, and verification plan
 

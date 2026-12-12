@@ -2,7 +2,7 @@
 
 use crate::document::{
     AnnotatedBlock, BlockAnnotations, BlockComment, BlockData, BlockFlags, DocumentBuffer,
-    ScriptElementKind, TitlePageMeta,
+    DocumentMetadata, ScriptElementKind,
 };
 
 const TITLE_PAGE_KEYS: &[&str] = &[
@@ -61,52 +61,52 @@ pub fn import_fountain(input: &str) -> DocumentBuffer {
         blocks.push(fallback);
     }
 
-    let mut doc = DocumentBuffer::from_annotated_blocks(blocks);
-    if let Some(tp) = title_page {
-        doc.set_title_page(Some(tp));
+    if let Some(meta) = title_page {
+        blocks.insert(0, AnnotatedBlock::plain(BlockData::document_metadata(meta)));
     }
-    doc
+
+    DocumentBuffer::from_annotated_blocks(blocks)
 }
 
 /// Exports a [`DocumentBuffer`] to a clean Fountain (`.fountain`) screenplay string.
 pub fn export_fountain(doc: &DocumentBuffer) -> String {
     let mut out = String::new();
-    if let Some(tp) = doc.title_page()
-        && !tp.is_empty()
-    {
-        write_title_page(tp, &mut out);
+    if let Some(meta) = doc.document_metadata().filter(|m| !m.is_empty()) {
+        write_title_page(meta, &mut out);
         out.push('\n');
     }
 
-    let total = doc.block_count();
-    let mut i = 0usize;
+    let body_indices: Vec<usize> = (0..doc.block_count())
+        .filter(|&i| !matches!(doc.block(i).data, BlockData::DocumentMetadata(_)))
+        .collect();
+    let total = body_indices.len();
+    let mut pos = 0usize;
     let mut wrote_any = false;
 
-    while i < total {
-        let is_omitted = doc.block_flags_at(i).contains(BlockFlags::OMITTED);
-        if is_omitted {
-            let start = i;
-            while i < total && doc.block_flags_at(i).contains(BlockFlags::OMITTED) {
-                i += 1;
-            }
-            if wrote_any {
-                out.push_str("\n\n");
-            }
-            out.push_str("/*\n");
-            write_block_slice(doc, start, i, &mut out);
-            out.push_str("\n*/");
-            wrote_any = true;
-        } else {
-            let start = i;
-            while i < total && !doc.block_flags_at(i).contains(BlockFlags::OMITTED) {
-                i += 1;
-            }
-            if wrote_any {
-                out.push_str("\n\n");
-            }
-            write_block_slice(doc, start, i, &mut out);
-            wrote_any = true;
+    while pos < total {
+        let is_omitted = doc
+            .block_flags_at(body_indices[pos])
+            .contains(BlockFlags::OMITTED);
+        let start = pos;
+        while pos < total
+            && doc
+                .block_flags_at(body_indices[pos])
+                .contains(BlockFlags::OMITTED)
+                == is_omitted
+        {
+            pos += 1;
         }
+        if wrote_any {
+            out.push_str("\n\n");
+        }
+        if is_omitted {
+            out.push_str("/*\n");
+            write_block_slice(doc, &body_indices[start..pos], &mut out);
+            out.push_str("\n*/");
+        } else {
+            write_block_slice(doc, &body_indices[start..pos], &mut out);
+        }
+        wrote_any = true;
     }
 
     if !out.is_empty() && !out.ends_with('\n') {
@@ -115,41 +115,52 @@ pub fn export_fountain(doc: &DocumentBuffer) -> String {
     out
 }
 
-fn write_title_page(tp: &TitlePageMeta, out: &mut String) {
+fn write_title_page(meta: &DocumentMetadata, out: &mut String) {
+    let contact = meta.effective_contact();
     let entries = [
-        ("Title", tp.title.as_deref()),
-        ("Subtitle", tp.subtitle.as_deref()),
-        ("Credit", tp.credit.as_deref()),
-        ("Author", tp.author.as_deref()),
-        ("Draft", tp.draft.as_deref()),
-        ("Draft date", tp.date.as_deref()),
-        ("Contact", tp.contact.as_deref()),
+        ("Title", meta.title.as_str()),
+        ("Subtitle", meta.subtitle.as_str()),
+        ("Credit", meta.credit.as_str()),
+        ("Author", meta.author.as_str()),
+        ("Draft", meta.draft.as_str()),
+        ("Draft date", meta.date.as_str()),
+        ("Contact", contact.as_deref().unwrap_or("")),
     ];
     for (key, value) in entries {
-        if let Some(val) = value
-            && !val.is_empty()
-        {
+        if value.is_empty() {
+            continue;
+        }
+        if value.contains('\n') {
+            out.push_str(key);
+            out.push_str(":\n");
+            for line in value.split('\n') {
+                out.push_str("   ");
+                out.push_str(line);
+                out.push('\n');
+            }
+        } else {
             out.push_str(key);
             out.push_str(": ");
-            out.push_str(val);
+            out.push_str(value);
             out.push('\n');
         }
     }
 }
 
-fn write_block_slice(doc: &DocumentBuffer, start: usize, end: usize, out: &mut String) {
-    for idx in start..end {
-        if idx > start {
-            let prev = &doc.block(idx - 1).data;
+fn write_block_slice(doc: &DocumentBuffer, indices: &[usize], out: &mut String) {
+    for (pos, &idx) in indices.iter().enumerate() {
+        if pos > 0 {
+            let prev_idx = indices[pos - 1];
+            let prev = &doc.block(prev_idx).data;
             let cur = &doc.block(idx).data;
-            let prev_has_trailing_ann = has_trailing_fountain_annotations(doc, idx - 1);
+            let prev_has_trailing_ann = has_trailing_fountain_annotations(doc, prev_idx);
             if !prev_has_trailing_ann && is_adjacent_dialogue_pair(prev, cur) {
                 out.push('\n');
             } else {
                 out.push_str("\n\n");
             }
         }
-        let next_data = (idx + 1 < end).then(|| &doc.block(idx + 1).data);
+        let next_data = indices.get(pos + 1).map(|&ni| &doc.block(ni).data);
         write_single_block(doc, idx, next_data, out);
     }
 }
@@ -288,7 +299,7 @@ fn write_script_element(
     }
 }
 
-fn parse_title_page(input: &str) -> (Option<TitlePageMeta>, &str) {
+fn parse_title_page(input: &str) -> (Option<DocumentMetadata>, &str) {
     let mut lines = input.split('\n').peekable();
     let Some(&first) = lines.peek() else {
         return (None, input);
@@ -297,7 +308,7 @@ fn parse_title_page(input: &str) -> (Option<TitlePageMeta>, &str) {
         return (None, input);
     }
 
-    let mut meta = TitlePageMeta::default();
+    let mut meta = DocumentMetadata::default();
     let mut current_key: Option<String> = None;
     let mut offset = 0usize;
 
@@ -341,23 +352,23 @@ fn split_title_kv(line: &str) -> Option<(String, &str)> {
     }
 }
 
-fn set_title_field(meta: &mut TitlePageMeta, key: &str, val: &str) {
+fn set_title_field(meta: &mut DocumentMetadata, key: &str, val: &str) {
     if val.is_empty() {
         return;
     }
     match key {
-        "title" => meta.title = Some(val.to_owned()),
-        "subtitle" => meta.subtitle = Some(val.to_owned()),
-        "credit" => meta.credit = Some(val.to_owned()),
-        "author" | "authors" => meta.author = Some(val.to_owned()),
-        "draft" => meta.draft = Some(val.to_owned()),
-        "draft date" | "date" => meta.date = Some(val.to_owned()),
-        "contact" => meta.contact = Some(val.to_owned()),
+        "title" => meta.title = val.to_owned(),
+        "subtitle" => meta.subtitle = val.to_owned(),
+        "credit" => meta.credit = val.to_owned(),
+        "author" | "authors" => meta.author = val.to_owned(),
+        "draft" => meta.draft = val.to_owned(),
+        "draft date" | "date" => meta.date = val.to_owned(),
+        "contact" => meta.contact = val.to_owned(),
         _ => {}
     }
 }
 
-fn append_title_field(meta: &mut TitlePageMeta, key: &str, val: &str) {
+fn append_title_field(meta: &mut DocumentMetadata, key: &str, val: &str) {
     if val.is_empty() {
         return;
     }
@@ -371,13 +382,10 @@ fn append_title_field(meta: &mut TitlePageMeta, key: &str, val: &str) {
         "contact" => &mut meta.contact,
         _ => return,
     };
-    match slot {
-        Some(existing) => {
-            existing.push('\n');
-            existing.push_str(val);
-        }
-        None => *slot = Some(val.to_owned()),
+    if !slot.is_empty() {
+        slot.push('\n');
     }
+    slot.push_str(val);
 }
 
 fn split_boneyard_segments(body: &str) -> Vec<(bool, &str)> {

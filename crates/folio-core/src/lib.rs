@@ -25,7 +25,7 @@ pub use document::{
     BlockType, CalloutKind, CommentChainRef, ComposedBlockDelta, DOCUMENT_METADATA_HEIGHT_PX,
     DocPos, DocumentBuffer, DocumentMetadata, DocumentMetadataField, DocumentSnapshot, EditOutcome,
     FOLIO_FILE_VERSION, FolioBlockRecord, FolioDocumentFile, HeightState, InlineFormatKind,
-    ScriptElementKind, TitlePageMeta, compose_block_deltas, escape_folio_comment_body, format_video_markdown, group_comment_chains,
+    ScriptElementKind, compose_block_deltas, escape_folio_comment_body, format_video_markdown, group_comment_chains,
     is_video_path, normalize_comment_author, parse_markdown_to_annotated_blocks,
     parse_markdown_to_annotated_blocks_sequential, parse_markdown_to_blocks, parse_video_markdown,
     parse_yaml_frontmatter, split_leading_frontmatter, unescape_folio_comment_body,

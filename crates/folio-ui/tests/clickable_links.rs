@@ -85,6 +85,7 @@ fn unfocused_markdown_and_autolinks_emit_visible_link_rects_and_omit_focused_lin
         labels_epoch: 0,
         spell: folio_ui::SpellFrameParams::default(),
         search_highlights: None,
+        metadata_card_height_px: 0.0,
     };
 
     // Cold pass + warm cached pass must emit identical visible link rects for all 3 links.

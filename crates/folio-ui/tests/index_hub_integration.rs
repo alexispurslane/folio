@@ -314,6 +314,7 @@ fn test_frame_params(measure_px: f32) -> DocumentFrameParams {
         labels_epoch: 0,
         spell: SpellFrameParams::default(),
         search_highlights: None,
+        metadata_card_height_px: 0.0,
     }
 }
 

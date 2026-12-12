@@ -869,7 +869,7 @@ fn arb_core_edit_action() -> impl Strategy<Value = UiAction> {
         ),
         2 => (0usize..8).prop_map(|block_slot| UiAction::RemoveBlockComment { block_slot }),
         2 => (0usize..8).prop_map(|after_slot| UiAction::InsertDocumentMetadata { after_slot }),
-        2 => (0usize..10, 0usize..4).prop_map(|(field_idx, value_idx)| {
+        2 => (0usize..13, 0usize..4).prop_map(|(field_idx, value_idx)| {
             UiAction::EditDocumentMetadataField {
                 field_idx,
                 value_idx,

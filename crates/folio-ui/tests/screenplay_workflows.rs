@@ -1,24 +1,27 @@
 //! Level 3 integration & simulator tests for Wave 4 screenwriting workflows:
 //! - S6c (`fol-gu7l`): Unified Search `BlockKindMask` `PopoverDropdown` filter & auto-reset,
 //!   plus quiet status-bar Session Timer & Target popover.
-//! - S7c (`fol-0sh5`): `.fountain` & `.fdx` File Open, `.fountain`/`.fdx`/Screenplay `.pdf`
-//!   Export, `File -> Export As` submenu, and `TitlePageMeta` modal editor.
+//! - S7c (`fol-0sh5`) / `fol-dgyf`: `.fountain` & `.fdx` File Open, `.fountain`/`.fdx`/Screenplay
+//!   `.pdf` Export, `File -> Export As` submenu, and unified adaptive inline `DocumentMetadata` card.
 
 use folio_core::{
-    BlockData, BlockFlags, BlockKindMask, BlockType, ScriptElementKind, TitlePageMeta,
+    BlockData, BlockFlags, BlockKindMask, BlockType, DocumentMetadata, DocumentMetadataField,
+    ScriptElementKind,
 };
 use folio_spell::{PersonalDictionary, SpellDictionary};
 use folio_typo::{FontLibrary, screenplay_page_body_height_px};
 use folio_ui::app::{
-    FileMenuSubmenu, FolioBootConfig, LeftDrawer, Message, RIGHT_TAB_SCRIPT_ID, RightDrawer,
+    FileMenuSubmenu, FolioBootConfig, LeftDrawer, METADATA_CARD_ID, METADATA_FIELD_ABSTRACT_ID,
+    METADATA_FIELD_CONTACT_ID, METADATA_FIELD_CREDIT_ID, METADATA_FIELD_DRAFT_ID,
+    METADATA_TOGGLE_SECONDARY_ID, Message, MetadataAction, RIGHT_TAB_SCRIPT_ID, RightDrawer,
     SEARCH_BLOCK_SCOPE_TRIGGER_ID, SESSION_TIMER_POPOVER_ID, SESSION_TIMER_PRESET_25_ID,
     SESSION_TIMER_RESET_ID, SESSION_TIMER_START_PAUSE_ID, SESSION_TIMER_TARGET_CLEAR_ID,
     SESSION_TIMER_TARGET_PAGES_ID, SESSION_TIMER_TARGET_WORDS_ID, STATUS_SESSION_TIMER_TRIGGER_ID,
-    SessionTarget, SessionTargetKind, SessionTimerAction, TITLE_PAGE_MODAL_ID, TITLE_PAGE_SAVE_ID,
-    TitlePageField,
+    SessionTarget, SessionTargetKind, SessionTimerAction,
 };
 use folio_ui::{FolioApp, PaletteCommandId, PaletteMessage};
 use iced::Size;
+use iced::widget::text_editor;
 use iced_test::{Simulator, selector};
 use std::fs;
 use std::path::PathBuf;
@@ -424,13 +427,14 @@ An omitted beat that stays dimmed.
     let _ = app.open_file_in_focused_pane(ftn_path);
     app.flush_background_workers_sync();
 
-    let tp = app
-        .active_doc_title_page()
-        .expect("Fountain title page must load onto DocumentBuffer");
-    assert_eq!(tp.title.as_deref(), Some("THE LAST LIGHTHOUSE"));
-    assert_eq!(tp.author.as_deref(), Some("Mara Vance"));
-    assert_eq!(tp.credit.as_deref(), Some("Written by"));
-    assert_eq!(tp.date.as_deref(), Some("2026-12-12"));
+    let (meta_idx, _block_id, meta) = app
+        .active_doc_metadata_snapshot()
+        .expect("Fountain title page must load as singleton DocumentMetadata block");
+    assert_eq!(meta_idx, 0);
+    assert_eq!(meta.title, "THE LAST LIGHTHOUSE");
+    assert_eq!(meta.author, "Mara Vance");
+    assert_eq!(meta.credit, "Written by");
+    assert_eq!(meta.date, "2026-12-12");
 
     let ui = app.inspect_ui_state();
     assert!(ui
@@ -512,7 +516,7 @@ An omitted beat that stays dimmed.
     let _ = app.open_file_in_focused_pane(fdx_path);
     app.flush_background_workers_sync();
     assert_eq!(
-        app.active_doc_title_page().and_then(|m| m.title),
+        app.active_doc_metadata_snapshot().map(|(_, _, m)| m.title),
         Some("THE LAST LIGHTHOUSE".into())
     );
     assert!(app
@@ -538,7 +542,44 @@ An omitted beat that stays dimmed.
 }
 
 #[test]
-fn title_page_modal_edits_metadata_and_exports_fountain_fdx_and_screenplay_pdf() {
+fn open_or_insert_document_metadata_seeds_screenplay_card_and_jumps_without_duplicating() {
+    let fountain = "INT. OBSERVATORY - NIGHT\n\nMARA\nWe found the signal.\n";
+    let (mut app, _dir, _) = boot_app_with_files(&[("signal.fountain", fountain)]);
+
+    let _ = app.update(Message::OpenOrInsertDocumentMetadata);
+    assert!(!app.shortcut_context().has_dismissable_overlay);
+    let (meta_idx, block_id, seeded) = app
+        .active_doc_metadata_snapshot()
+        .expect("OpenOrInsertDocumentMetadata must insert DocumentMetadata");
+    assert_eq!(meta_idx, 0);
+    assert_eq!(seeded.credit, "Written by");
+
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(sim.find(selector::id(METADATA_CARD_ID)).is_ok());
+        assert!(sim.find("TITLE PAGE & METADATA").is_ok());
+        assert!(sim.find(selector::id(METADATA_FIELD_CREDIT_ID)).is_ok());
+        assert!(sim.find(selector::id(METADATA_FIELD_DRAFT_ID)).is_ok());
+        assert!(sim.find(selector::id(METADATA_FIELD_CONTACT_ID)).is_ok());
+        assert!(sim.find(selector::id(METADATA_FIELD_ABSTRACT_ID)).is_err());
+        assert!(sim.find(selector::id(METADATA_TOGGLE_SECONDARY_ID)).is_ok());
+    }
+
+    let count_before = app.inspect_ui_state().active_doc_blocks.len();
+    let _ = app.update(Message::OpenOrInsertDocumentMetadata);
+    assert_eq!(app.inspect_ui_state().active_doc_blocks.len(), count_before);
+    assert_eq!(
+        app.active_doc_metadata_snapshot().map(|(_, id, _)| id),
+        Some(block_id)
+    );
+}
+
+#[test]
+fn unified_inline_metadata_card_edits_screenplay_title_page_and_exports_fountain_fdx_and_pdf() {
     let fountain = "\
 INT. OBSERVATORY - NIGHT
 
@@ -552,72 +593,58 @@ OMITTED_SECRET_BEAT
 */
 ";
     let (mut app, dir, _) = boot_app_with_files(&[("signal.fountain", fountain)]);
+    let pane = app.inspect_ui_state().focused_pane;
 
-    // Open Title Page modal, verify semantic IDs, fill all fields, click Save via Simulator.
-    let _ = app.update(Message::OpenTitlePageEditor);
-    assert!(app.is_title_page_editor_open());
+    let _ = app.update(Message::OpenOrInsertDocumentMetadata);
+    let (_, block_id, _) = app
+        .active_doc_metadata_snapshot()
+        .expect("DocumentMetadata block inserted");
 
-    let _ = app.update(Message::TitlePageFieldChanged(
-        TitlePageField::Title,
-        "SIGNAL ZERO".into(),
-    ));
-    let _ = app.update(Message::TitlePageFieldChanged(
-        TitlePageField::Subtitle,
-        "A Pilot".into(),
-    ));
-    let _ = app.update(Message::TitlePageFieldChanged(
-        TitlePageField::Author,
-        "Alexis Rivera".into(),
-    ));
-    let _ = app.update(Message::TitlePageFieldChanged(
-        TitlePageField::Credit,
-        "Written by".into(),
-    ));
-    let _ = app.update(Message::TitlePageFieldChanged(
-        TitlePageField::Draft,
-        "Second Draft".into(),
-    ));
-    let _ = app.update(Message::TitlePageFieldChanged(
-        TitlePageField::Date,
-        "2026-12-12".into(),
-    ));
-    let _ = app.update(Message::TitlePageFieldChanged(
-        TitlePageField::Contact,
-        "alexis@example.com".into(),
-    ));
+    for (field, val) in [
+        (DocumentMetadataField::Title, "SIGNAL ZERO"),
+        (DocumentMetadataField::Subtitle, "A Pilot"),
+        (DocumentMetadataField::Author, "Alexis Rivera"),
+        (DocumentMetadataField::Credit, "Written by"),
+        (DocumentMetadataField::Draft, "Second Draft"),
+        (DocumentMetadataField::Date, "2026-12-12"),
+    ] {
+        let _ = app.update(Message::Metadata(MetadataAction::FieldChanged {
+            pane_id: pane,
+            block_id,
+            block_idx: 0,
+            field,
+            value: val.into(),
+        }));
+    }
+    let _ = app.update(Message::Metadata(MetadataAction::ContactAction {
+        pane_id: pane,
+        block_id,
+        block_idx: 0,
+        action: text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new(
+            "Rivera Lit\nalexis@example.com".into(),
+        ))),
+    }));
 
-    let msgs = {
-        let mut sim = Simulator::with_size(
-            iced::Settings::default(),
-            Size::new(1280.0, 800.0),
-            app.view(),
-        );
-        assert!(sim.find(selector::id(TITLE_PAGE_MODAL_ID)).is_ok());
-        assert!(sim.find(selector::id(TITLE_PAGE_SAVE_ID)).is_ok());
-        let _ = sim.click(selector::id(TITLE_PAGE_SAVE_ID));
-        sim.into_messages().collect::<Vec<_>>()
-    };
-    apply_messages(&mut app, msgs);
-
-    assert!(!app.is_title_page_editor_open());
     assert!(
         app.inspect_ui_state().active_doc_dirty,
-        "Saving Title Page metadata must mark the document dirty"
+        "Editing inline DocumentMetadata must mark the document dirty"
     );
+    let (_, id_after, actual_meta) = app.active_doc_metadata_snapshot().expect("metadata");
+    assert_eq!(id_after, block_id);
     assert_eq!(
-        app.active_doc_title_page(),
-        Some(TitlePageMeta {
-            title: Some("SIGNAL ZERO".into()),
-            subtitle: Some("A Pilot".into()),
-            author: Some("Alexis Rivera".into()),
-            credit: Some("Written by".into()),
-            draft: Some("Second Draft".into()),
-            date: Some("2026-12-12".into()),
-            contact: Some("alexis@example.com".into()),
-        })
+        actual_meta,
+        DocumentMetadata {
+            title: "SIGNAL ZERO".into(),
+            subtitle: "A Pilot".into(),
+            author: "Alexis Rivera".into(),
+            credit: "Written by".into(),
+            draft: "Second Draft".into(),
+            date: "2026-12-12".into(),
+            contact: "Rivera Lit\nalexis@example.com".into(),
+            ..DocumentMetadata::default()
+        }
     );
 
-    // Export to .fountain, .fdx, and Screenplay .pdf!
     let out_ftn = dir.path().join("out.fountain");
     let out_fdx = dir.path().join("out.fdx");
     let out_pdf = dir.path().join("out.pdf");
@@ -631,35 +658,19 @@ OMITTED_SECRET_BEAT
     let ftn_text = fs::read_to_string(&out_ftn).expect("read out.fountain");
     assert!(ftn_text.contains("Title: SIGNAL ZERO"));
     assert!(ftn_text.contains("Author: Alexis Rivera"));
+    assert!(ftn_text.contains("Contact:\n   Rivera Lit\n   alexis@example.com\n"));
 
     let fdx_text = fs::read_to_string(&out_fdx).expect("read out.fdx");
     assert!(fdx_text.contains("<FinalDraft"));
     assert!(fdx_text.contains("SIGNAL ZERO"));
-    assert!(
-        !fdx_text.contains("OMITTED_SECRET_BEAT"),
-        "Exported .fdx must strip omitted blocks"
-    );
+    assert!(!fdx_text.contains("OMITTED_SECRET_BEAT"));
 
     let pdf_bytes = fs::read(&out_pdf).expect("read out.pdf");
-    assert!(
-        pdf_bytes.starts_with(b"%PDF-1.4"),
-        "Screenplay PDF export must emit valid %PDF-1.4 bytes"
-    );
+    assert!(pdf_bytes.starts_with(b"%PDF-1.4"));
     let pdf_lossy = String::from_utf8_lossy(&pdf_bytes);
-    assert!(
-        pdf_lossy.contains("SIGNAL ZERO"),
-        "Screenplay PDF export must include the Title Page metadata"
-    );
-    assert!(
-        !pdf_lossy.contains("OMITTED_SECRET_BEAT"),
-        "Screenplay PDF export must strip omitted blocks"
-    );
-
-    // ClearTitlePage clears metadata cleanly.
-    let _ = app.update(Message::OpenTitlePageEditor);
-    let _ = app.update(Message::ClearTitlePage);
-    assert_eq!(app.active_doc_title_page(), None);
-    assert!(!app.is_title_page_editor_open());
+    assert!(pdf_lossy.contains("SIGNAL ZERO"));
+    assert!(pdf_lossy.contains("Rivera Lit"));
+    assert!(!pdf_lossy.contains("OMITTED_SECRET_BEAT"));
 }
 
 #[test]
@@ -674,8 +685,8 @@ fn file_menu_renders_title_page_and_screenplay_export_submenu_entries() {
         app.view(),
     );
     assert!(
-        sim.find("Title Page…").is_ok(),
-        "File menu must offer 'Title Page…'"
+        sim.find("Title Page & Metadata").is_ok(),
+        "File menu must offer 'Title Page & Metadata'"
     );
     assert!(
         sim.find("Fountain").is_ok(),
@@ -789,17 +800,17 @@ fn overlay_exclusivity_and_command_palette_wiring_for_session_timer_and_title_pa
     assert!(!app.inspect_ui_state().overlays.file_menu_open);
     assert!(app.session_timer_snapshot().popover_open);
 
-    // Opening Title Page Editor via Command Palette replaces Session Timer cleanly.
+    // Executing EditTitlePage via Command Palette dismisses Session Timer and inserts inline metadata.
     let _ = app.update(Message::Palette(PaletteMessage::Execute(
         PaletteCommandId::EditTitlePage,
     )));
     assert!(!app.session_timer_snapshot().popover_open);
-    assert!(app.is_title_page_editor_open());
-
-    // Escape closes Title Page Editor cleanly.
-    let _ = app.update(Message::DismissOverlay);
-    assert!(!app.is_title_page_editor_open());
     assert!(!app.shortcut_context().has_dismissable_overlay);
+    assert_eq!(
+        app.active_doc_metadata_snapshot().map(|(idx, _, _)| idx),
+        Some(0),
+        "Palette EditTitlePage must insert singleton DocumentMetadata at index 0"
+    );
 
     // Every new Command Palette ID has a valid catalog spec.
     for id in [

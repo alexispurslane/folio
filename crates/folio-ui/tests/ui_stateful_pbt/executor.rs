@@ -1036,6 +1036,9 @@ fn execute_document_metadata_action(
                 DocumentMetadataField::Date,
                 DocumentMetadataField::Keywords,
                 DocumentMetadataField::Abstract,
+                DocumentMetadataField::Credit,
+                DocumentMetadataField::Draft,
+                DocumentMetadataField::Contact,
             ];
             let field = fields[field_idx % fields.len()];
             let val = match value_idx % 4 {
@@ -1704,7 +1707,6 @@ fn execute_press_escape(app: &mut FolioApp) {
     let before = app.inspect_ui_state();
     let had_file = before.overlays.file_menu_open;
     let had_cite = app.is_citation_editor_open();
-    let had_title_page = app.is_title_page_editor_open();
     let had_rename_char = app.is_rename_character_modal_open();
     let had_timer = app.is_session_timer_popover_open();
     let had_palette = app.is_command_palette_open();
@@ -1722,7 +1724,6 @@ fn execute_press_escape(app: &mut FolioApp) {
     });
     let had_any_overlay = had_file
         || had_cite
-        || had_title_page
         || had_rename_char
         || had_timer
         || had_palette
@@ -1751,8 +1752,6 @@ fn execute_press_escape(app: &mut FolioApp) {
         assert_eq!(after.file_menu_sub, FileMenuSubmenu::None);
     } else if had_cite {
         assert!(!app.is_citation_editor_open());
-    } else if had_title_page {
-        assert!(!app.is_title_page_editor_open());
     } else if had_rename_char {
         assert!(!app.is_rename_character_modal_open());
     } else if had_timer {

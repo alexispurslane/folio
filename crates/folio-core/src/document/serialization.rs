@@ -3,8 +3,7 @@ use super::block_text::BlockText;
 use super::flags::{
     BlockAnnotations, BlockComment, BlockFlags, write_block_annotations_markdown,
 };
-use super::script::TitlePageMeta;
-use super::script_md::write_title_page_frontmatter;
+use super::metadata::DocumentMetadata;
 use super::{DocumentBuffer, DocumentSnapshot, alloc_block_generation_batch};
 use crate::block_eval::BlockEvalPool;
 use crate::sum_tree::BlockSumTree;
@@ -24,9 +23,49 @@ const PARALLEL_EXPORT_MIN_BLOCKS: usize = 4_096;
 pub struct FolioDocumentFile {
     pub format: String,
     pub version: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title_page: Option<TitlePageMeta>,
     pub blocks: Vec<FolioBlockRecord>,
+}
+
+/// Legacy top-level `title_page` JSON payload kept solely for backward-compatible migration
+/// into a singleton `BlockData::DocumentMetadata` block on load.
+#[derive(Debug, Default, Deserialize)]
+struct LegacyTitlePageMeta {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    subtitle: Option<String>,
+    #[serde(default)]
+    author: Option<String>,
+    #[serde(default)]
+    credit: Option<String>,
+    #[serde(default)]
+    draft: Option<String>,
+    #[serde(default)]
+    date: Option<String>,
+    #[serde(default)]
+    contact: Option<String>,
+}
+
+impl LegacyTitlePageMeta {
+    fn into_document_metadata(self) -> DocumentMetadata {
+        DocumentMetadata {
+            title: self.title.unwrap_or_default(),
+            subtitle: self.subtitle.unwrap_or_default(),
+            author: self.author.unwrap_or_default(),
+            credit: self.credit.unwrap_or_default(),
+            draft: self.draft.unwrap_or_default(),
+            date: self.date.unwrap_or_default(),
+            contact: self.contact.unwrap_or_default(),
+            ..DocumentMetadata::default()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct RawFolioDocumentFile {
+    #[serde(default)]
+    title_page: Option<LegacyTitlePageMeta>,
+    blocks: Vec<FolioBlockRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -96,8 +135,6 @@ impl<'de> Deserialize<'de> for FolioBlockRecord {
 struct BorrowedFolioDocumentFile<'a> {
     format: &'static str,
     version: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    title_page: Option<&'a TitlePageMeta>,
     blocks: Vec<BorrowedFolioBlockRecord<'a>>,
 }
 
@@ -117,9 +154,9 @@ impl DocumentBuffer {
     /// and flag-tagged comment 1:1, fanning out per-block word counting and SumTree building
     /// across `BlockEvalPool::global()` on large documents.
     pub fn from_folio_json(json_str: &str) -> Result<Self, serde_json::Error> {
-        let parsed: FolioDocumentFile = serde_json::from_str(json_str)?;
+        let parsed: RawFolioDocumentFile = serde_json::from_str(json_str)?;
         let mut seen_meta = false;
-        let deduped: Vec<FolioBlockRecord> = parsed
+        let mut deduped: Vec<FolioBlockRecord> = parsed
             .blocks
             .into_iter()
             .filter(|rec| {
@@ -132,6 +169,27 @@ impl DocumentBuffer {
                 true
             })
             .collect();
+        if let Some(legacy_tp) = parsed.title_page {
+            let legacy_meta = legacy_tp.into_document_metadata();
+            if !legacy_meta.is_empty() {
+                if let Some(existing) = deduped.iter_mut().find_map(|rec| match &mut rec.data {
+                    BlockData::DocumentMetadata(m) => Some(m),
+                    _ => None,
+                }) {
+                    existing.fill_blank_from(&legacy_meta);
+                } else {
+                    deduped.insert(
+                        0,
+                        FolioBlockRecord {
+                            id: 0,
+                            data: BlockData::document_metadata(legacy_meta),
+                            flags: BlockFlags::EMPTY,
+                            comments: Vec::new(),
+                        },
+                    );
+                }
+            }
+        }
         let records = if deduped.is_empty() {
             vec![FolioBlockRecord {
                 id: 1,
@@ -176,9 +234,7 @@ impl DocumentBuffer {
             BlockSumTree::from_block_chunks(block_chunks)
         };
 
-        let mut doc = Self::from_tree(tree, annotations, next_id);
-        doc.set_title_page_initial(parsed.title_page);
-        Ok(doc)
+        Ok(Self::from_tree(tree, annotations, next_id))
     }
 
     /// Serializes the document to native `.folio` pretty JSON preserving all typed blocks,
@@ -199,7 +255,6 @@ impl DocumentBuffer {
         let file = BorrowedFolioDocumentFile {
             format: "folio",
             version: FOLIO_FILE_VERSION,
-            title_page: self.title_page(),
             blocks,
         };
         serde_json::to_string_pretty(&file)
@@ -331,26 +386,18 @@ fn build_json_block_arcs(records: Vec<AssignedJsonRecord>, base_gen: u64) -> Vec
 }
 
 fn format_leading_metadata_markdown(snapshot: &DocumentSnapshot) -> Option<String> {
-    if let Some(meta_idx) = snapshot.metadata_block_index() {
-        let b = snapshot.block(meta_idx);
-        let mut out = String::new();
-        b.data.write_markdown(0, &mut out);
-        let ann = snapshot.block_annotations_or_empty(b.id);
-        if !ann.is_empty() {
-            out.push('\n');
-            write_block_annotations_markdown(ann, &mut out);
-            if out.ends_with('\n') {
-                out.pop();
-            }
-        }
-        return Some(out);
-    }
-    let tp = snapshot.title_page()?;
-    if tp.is_empty() {
-        return None;
-    }
+    let meta_idx = snapshot.metadata_block_index()?;
+    let b = snapshot.block(meta_idx);
     let mut out = String::new();
-    write_title_page_frontmatter(tp, &mut out);
+    b.data.write_markdown(0, &mut out);
+    let ann = snapshot.block_annotations_or_empty(b.id);
+    if !ann.is_empty() {
+        out.push('\n');
+        write_block_annotations_markdown(ann, &mut out);
+        if out.ends_with('\n') {
+            out.pop();
+        }
+    }
     Some(out)
 }
 

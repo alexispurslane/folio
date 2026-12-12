@@ -35,6 +35,7 @@ fn base_params(scroll_y: f64, labels_epoch: u64) -> DocumentFrameParams {
         labels_epoch,
         spell: folio_ui::SpellFrameParams::default(),
         search_highlights: None,
+        metadata_card_height_px: 0.0,
     }
 }
 

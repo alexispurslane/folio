@@ -1,6 +1,6 @@
 use folio_core::{
     AnnotatedBlock, BlockAnnotations, BlockComment, BlockData, BlockFlags, DocumentBuffer,
-    ScriptElementKind, TitlePageMeta,
+    DocumentMetadata, ScriptElementKind,
 };
 use folio_typo::{PaperSize, ScreenplayPdfOptions, export_screenplay_pdf};
 use std::time::Instant;
@@ -173,10 +173,19 @@ fn pdf_1_4_structure_xref_offsets_and_paper_sizes() {
 
 #[test]
 fn title_page_and_page_numbering_start_at_page_2() {
-    let mut blocks = vec![BlockData::script(
-        ScriptElementKind::SceneHeading,
-        "INT. ARCHIVE - NIGHT",
-    )];
+    let mut blocks = vec![
+        BlockData::document_metadata(DocumentMetadata {
+            title: "The Glass Meridian".into(),
+            subtitle: "A Feature Screenplay".into(),
+            credit: "Written by".into(),
+            author: "Alexis Example".into(),
+            draft: "First Draft".into(),
+            date: "December 2026".into(),
+            email: "agency@example.com".into(),
+            ..DocumentMetadata::default()
+        }),
+        BlockData::script(ScriptElementKind::SceneHeading, "INT. ARCHIVE - NIGHT"),
+    ];
     // Enough action paragraphs to produce 3 script body pages.
     for i in 0..45 {
         blocks.push(BlockData::script(
@@ -186,16 +195,7 @@ fn title_page_and_page_numbering_start_at_page_2() {
             ),
         ));
     }
-    let mut doc = DocumentBuffer::from_blocks(blocks);
-    doc.set_title_page(Some(TitlePageMeta {
-        title: Some("The Glass Meridian".into()),
-        subtitle: Some("A Feature Screenplay".into()),
-        credit: Some("Written by".into()),
-        author: Some("Alexis Example".into()),
-        draft: Some("First Draft".into()),
-        date: Some("December 2026".into()),
-        contact: Some("agency@example.com".into()),
-    }));
+    let doc = DocumentBuffer::from_blocks(blocks);
 
     let with_tp = export_screenplay_pdf(&doc, &ScreenplayPdfOptions::default());
     assert!(with_tp.has_title_page);
@@ -212,8 +212,13 @@ fn title_page_and_page_numbering_start_at_page_2() {
     assert!(tp_text.contains("First Draft"));
     assert!(!tp_text.lines().any(|l| l.trim() == "1." || l.trim() == "2."));
 
-    // Body Page 1 (index 1): never numbered.
+    // Body Page 1 (index 1): never numbered and never leaks DocumentMetadata as Action body text.
     let body1_items = extract_positioned_text(&parsed.page_streams[1]);
+    let body1_text = page_joined_text(&parsed.page_streams[1]);
+    assert!(
+        !body1_text.contains("THE GLASS MERIDIAN") && !body1_text.contains("agency@example.com"),
+        "DocumentMetadata must never leak into body page 1"
+    );
     assert!(
         !body1_items
             .iter()
@@ -563,13 +568,16 @@ fn feature_script_120_pages_exports_under_500ms() {
         blocks.push(BlockData::script(ScriptElementKind::Transition, "CUT TO:"));
     }
 
-    let mut doc = DocumentBuffer::from_blocks(blocks);
-    doc.set_title_page(Some(TitlePageMeta {
-        title: Some("CONDUIT".into()),
-        credit: Some("Written by".into()),
-        author: Some("Feature Benchmark".into()),
-        ..TitlePageMeta::default()
-    }));
+    blocks.insert(
+        0,
+        BlockData::document_metadata(DocumentMetadata {
+            title: "CONDUIT".into(),
+            credit: "Written by".into(),
+            author: "Feature Benchmark".into(),
+            ..DocumentMetadata::default()
+        }),
+    );
+    let doc = DocumentBuffer::from_blocks(blocks);
     assert!(
         doc.total_words() >= 20_000,
         "expected ~24,000 words, got {}",

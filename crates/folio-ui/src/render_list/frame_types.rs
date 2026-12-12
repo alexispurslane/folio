@@ -139,6 +139,48 @@ pub struct VisibleMetadataRect {
     pub height: f32,
 }
 
+/// Which optional attribute groups are currently visible inside the inline `DocumentMetadata` card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MetadataCardSections {
+    pub show_scholarly: bool,
+    pub show_title_page: bool,
+}
+
+/// Resolves which sections the inline `DocumentMetadata` card displays.
+///
+/// - When `has_script_blocks` is `true`, screenplay title-page fields are primary and
+///   scholarly fields appear when manually expanded or already populated.
+/// - When `has_script_blocks` is `false`, scholarly fields are primary and title-page
+///   fields appear when manually expanded or already populated.
+pub fn resolve_metadata_card_sections(
+    meta: &folio_core::DocumentMetadata,
+    has_script_blocks: bool,
+    toggled_secondary: bool,
+) -> MetadataCardSections {
+    if has_script_blocks {
+        MetadataCardSections {
+            show_title_page: true,
+            show_scholarly: toggled_secondary || meta.has_scholarly_fields(),
+        }
+    } else {
+        MetadataCardSections {
+            show_scholarly: true,
+            show_title_page: toggled_secondary || meta.has_title_page_fields(),
+        }
+    }
+}
+
+/// Exact logical card height (pixels) for the active section combination so every field and
+/// disclosure button fits inside `VisibleMetadataRect` without clipping or excess whitespace.
+pub const fn document_metadata_card_height_px(sections: MetadataCardSections) -> f32 {
+    match (sections.show_scholarly, sections.show_title_page) {
+        (true, true) => 542.0,
+        (true, false) => 408.0,
+        (false, true) => 362.0,
+        (false, false) => 220.0,
+    }
+}
+
 /// Viewport geometry for one rendered inline citation span, used by Wikipedia-style hover cards.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VisibleCitationRect {
@@ -291,6 +333,9 @@ pub struct DocumentFrameParams {
     pub spell: SpellFrameParams,
     /// Optional Search & Replace match highlight spans for the rendered document.
     pub search_highlights: Option<Arc<SearchHighlightOverlay>>,
+    /// Adaptive logical height (pixels) for the inline `DocumentMetadata` form card (`0.0` falls
+    /// back to the card's unexpanded height derived from the snapshot).
+    pub metadata_card_height_px: f32,
 }
 
 /// Output of `build_document_frame`, ready to submit to `wgpu` and inspect in tests.

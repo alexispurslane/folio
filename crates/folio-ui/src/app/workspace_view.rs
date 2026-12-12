@@ -314,6 +314,9 @@ impl FolioApp {
             .overlay
             .as_autocomplete()
             .is_some_and(|a| a.pane_id == pane_id);
+        let metadata_card_height_px = tab
+            .doc
+            .read(|doc| self.metadata_card_height_for_doc(crate::workspace::DocId(tab.doc_id), doc));
         DocumentWidget {
             pane_id: pane_id.0,
             flags: DocumentWidgetFlags::NONE
@@ -338,6 +341,7 @@ impl FolioApp {
             typo: self.typo.clone(),
             raster_mode: self.settings.raster_mode,
             focus_dimming: self.settings.focus_dimming,
+            metadata_card_height_px,
             on_signal: Box::new(Message::Document),
         }
         .into()

@@ -2,8 +2,8 @@
 //! `.fountain` and Final Draft `.fdx` screenplay interchange.
 
 use folio_core::{
-    AnnotatedBlock, BlockComment, BlockData, BlockFlags, DocumentBuffer, ScriptElementKind,
-    TitlePageMeta, export_fdx, export_fountain, import_fdx, import_fountain,
+    AnnotatedBlock, BlockComment, BlockData, BlockFlags, DocumentBuffer, DocumentMetadata,
+    ScriptElementKind, export_fdx, export_fountain, import_fdx, import_fountain,
 };
 use proptest::prelude::*;
 
@@ -50,36 +50,48 @@ fn fountain_imports_title_page_and_annotations() {
     let doc = import_fountain(SAMPLE_FOUNTAIN);
     doc.check_invariants();
 
-    let expected_tp = TitlePageMeta {
-        title: Some("THE LAST SIGNAL".into()),
-        subtitle: Some("A Quiet Thriller".into()),
-        credit: Some("Written by".into()),
-        author: Some("Mara Vance".into()),
-        draft: Some("Second Draft".into()),
-        date: Some("2026-12-11".into()),
-        contact: Some("mara@example.com".into()),
+    let expected_meta = DocumentMetadata {
+        title: "THE LAST SIGNAL".into(),
+        subtitle: "A Quiet Thriller".into(),
+        credit: "Written by".into(),
+        author: "Mara Vance".into(),
+        draft: "Second Draft".into(),
+        date: "2026-12-11".into(),
+        contact: "mara@example.com".into(),
+        ..DocumentMetadata::default()
     };
-    assert_eq!(doc.title_page(), Some(&expected_tp));
+    assert_eq!(doc.metadata_block_index(), Some(0));
+    assert_eq!(doc.document_metadata(), Some(&expected_meta));
 
-    let h_ann = doc.block_annotations_at(0);
+    let h_ann = doc.block_annotations_at(1);
     assert!(h_ann.has_flag(BlockFlags::SYNOPSIS));
     assert_eq!(
         h_ann.comments()[0].text.to_string(),
         "The team discovers the broadcast."
     );
 
-    let act_ann = doc.block_annotations_at(2);
+    let act_ann = doc.block_annotations_at(3);
     assert!(act_ann.has_flag(BlockFlags::CRITIQUE));
     assert_eq!(act_ann.comments()[0].text.to_string(), "Check pacing here");
 
-    assert!(doc.block_flags_at(11).contains(BlockFlags::OMITTED));
     assert!(doc.block_flags_at(12).contains(BlockFlags::OMITTED));
+    assert!(doc.block_flags_at(13).contains(BlockFlags::OMITTED));
 }
 
 #[test]
 fn fountain_imports_elements_dual_dialogue_and_forced_markers() {
     let doc = import_fountain(SAMPLE_FOUNTAIN);
     let expected = [
+        BlockData::document_metadata(DocumentMetadata {
+            title: "THE LAST SIGNAL".into(),
+            subtitle: "A Quiet Thriller".into(),
+            credit: "Written by".into(),
+            author: "Mara Vance".into(),
+            draft: "Second Draft".into(),
+            date: "2026-12-11".into(),
+            contact: "mara@example.com".into(),
+            ..DocumentMetadata::default()
+        }),
         BlockData::heading(1, "Act One"),
         BlockData::script(ScriptElementKind::SceneHeading, "INT. RADIO TOWER - NIGHT"),
         BlockData::script(
@@ -122,7 +134,14 @@ fn fountain_export_round_trips_annotations_dual_dialogue_and_title_page() {
     ));
     b_omitted.annotations.set_flag(BlockFlags::OMITTED);
 
-    let mut doc = DocumentBuffer::from_annotated_blocks(vec![
+    let doc = DocumentBuffer::from_annotated_blocks(vec![
+        AnnotatedBlock::plain(BlockData::document_metadata(DocumentMetadata {
+            title: "HARBOR WATCH".into(),
+            author: "Alexis".into(),
+            date: "2026-12-11".into(),
+            email: "alexis@example.org".into(),
+            ..DocumentMetadata::default()
+        })),
         b0,
         AnnotatedBlock::plain(BlockData::script(
             ScriptElementKind::SceneHeading,
@@ -149,17 +168,12 @@ fn fountain_export_round_trips_annotations_dual_dialogue_and_title_page() {
         )),
         b_omitted,
     ]);
-    doc.set_title_page(Some(TitlePageMeta {
-        title: Some("HARBOR WATCH".into()),
-        author: Some("Alexis".into()),
-        date: Some("2026-12-11".into()),
-        ..TitlePageMeta::default()
-    }));
 
     let exported = export_fountain(&doc);
     assert!(exported.ends_with('\n'));
     assert!(!exported.ends_with("\n\n"));
     assert!(exported.contains("Title: HARBOR WATCH"));
+    assert!(exported.contains("Contact: alexis@example.org\n"), "effective_contact fallback must export email");
     assert!(exported.contains("\nEXT. HARBOR - DAWN\n"));
     assert!(!exported.contains(".EXT. HARBOR - DAWN"));
     assert!(exported.contains("\nMARA\n(softly)\nHold steady.\n"));
@@ -177,9 +191,13 @@ fn fountain_export_round_trips_annotations_dual_dialogue_and_title_page() {
 
     let reimported = import_fountain(&exported);
     reimported.check_invariants();
-    assert_eq!(reimported.title_page(), doc.title_page());
+    let re_meta = reimported.document_metadata().expect("reimported metadata");
+    assert_eq!(re_meta.title, "HARBOR WATCH");
+    assert_eq!(re_meta.author, "Alexis");
+    assert_eq!(re_meta.date, "2026-12-11");
+    assert_eq!(re_meta.contact, "alexis@example.org");
     assert_eq!(reimported.block_count(), doc.block_count());
-    for i in 0..doc.block_count() {
+    for i in 1..doc.block_count() {
         assert_eq!(
             reimported.block(i).data,
             doc.block(i).data,
@@ -215,7 +233,17 @@ fn fdx_imports_and_exports_all_elements_dual_dialogue_inline_styles_entities_and
     ));
     omitted.annotations.set_flag(BlockFlags::OMITTED);
 
-    let mut doc = DocumentBuffer::from_annotated_blocks(vec![
+    let doc = DocumentBuffer::from_annotated_blocks(vec![
+        AnnotatedBlock::plain(BlockData::document_metadata(DocumentMetadata {
+            title: "THE ARCHIVE & KEY".into(),
+            subtitle: "Pilot".into(),
+            author: "Mara Vance".into(),
+            credit: "Written by".into(),
+            draft: "First Draft".into(),
+            date: "2026-12-11".into(),
+            contact: "desk@example.com".into(),
+            ..DocumentMetadata::default()
+        })),
         AnnotatedBlock::plain(BlockData::script(
             ScriptElementKind::SceneHeading,
             "INT. ARCHIVE - NIGHT",
@@ -245,17 +273,8 @@ fn fdx_imports_and_exports_all_elements_dual_dialogue_inline_styles_entities_and
         )),
         omitted,
     ]);
-    doc.set_title_page(Some(TitlePageMeta {
-        title: Some("THE ARCHIVE & KEY".into()),
-        subtitle: Some("Pilot".into()),
-        author: Some("Mara Vance".into()),
-        credit: Some("Written by".into()),
-        draft: Some("First Draft".into()),
-        date: Some("2026-12-11".into()),
-        contact: Some("desk@example.com".into()),
-    }));
 
-    // Export WITHOUT notes: strips Todo, Critique, Omitted, Alt.
+    // Export WITHOUT notes: strips Todo, Critique, Omitted, Alt, and keeps DocumentMetadata out of <Content>.
     let xml_clean = export_fdx(&doc, false);
     assert!(xml_clean.contains("<FinalDraft DocumentType=\"Script\" Template=\"No\" Version=\"5\">"));
     assert!(xml_clean.contains("<DualDialogue>"));
@@ -273,10 +292,10 @@ fn fdx_imports_and_exports_all_elements_dual_dialogue_inline_styles_entities_and
 
     let imported_clean = import_fdx(&xml_clean).expect("clean FDX parses");
     imported_clean.check_invariants();
-    assert_eq!(imported_clean.title_page(), doc.title_page());
-    // Omitted block was stripped, so 9 blocks remain.
-    assert_eq!(imported_clean.block_count(), 9);
-    for i in 0..9 {
+    assert_eq!(imported_clean.document_metadata(), doc.document_metadata());
+    // Omitted block was stripped, so DocumentMetadata + 9 body blocks = 10 remain.
+    assert_eq!(imported_clean.block_count(), 10);
+    for i in 0..10 {
         assert_eq!(
             imported_clean.block(i).data,
             doc.block(i).data,
@@ -292,7 +311,7 @@ fn fdx_imports_and_exports_all_elements_dual_dialogue_inline_styles_entities_and
     assert!(!xml_notes.contains("OMITTED SECRET LINE"));
 
     let imported_notes = import_fdx(&xml_notes).expect("FDX with notes parses");
-    let ann = imported_notes.block_annotations_at(1);
+    let ann = imported_notes.block_annotations_at(2);
     assert!(ann.has_flag(BlockFlags::CRITIQUE));
     assert_eq!(ann.comments()[0].text.to_string(), "Trim adjective");
 }
@@ -406,28 +425,28 @@ After boneyard action.
 ";
     let doc = import_fountain(ml_fountain);
     doc.check_invariants();
-    let tp = doc.title_page().expect("multiline title page");
-    assert_eq!(tp.title.as_deref(), Some("LINE ONE\nLINE TWO"));
-    assert_eq!(tp.subtitle.as_deref(), Some("SUB ONE\nSUB TWO"));
-    assert_eq!(tp.credit.as_deref(), Some("Written by\nand produced by"));
-    assert_eq!(tp.author.as_deref(), Some("Alice\nBob"));
-    assert_eq!(tp.draft.as_deref(), Some("First\nRevised"));
-    assert_eq!(tp.date.as_deref(), Some("2026-12-11\nEvening"));
-    assert_eq!(tp.contact.as_deref(), Some("office@example.com\n555-0100"));
+    let tp = doc.document_metadata().expect("multiline title page");
+    assert_eq!(tp.title, "LINE ONE\nLINE TWO");
+    assert_eq!(tp.subtitle, "SUB ONE\nSUB TWO");
+    assert_eq!(tp.credit, "Written by\nand produced by");
+    assert_eq!(tp.author, "Alice\nBob");
+    assert_eq!(tp.draft, "First\nRevised");
+    assert_eq!(tp.date, "2026-12-11\nEvening");
+    assert_eq!(tp.contact, "office@example.com\n555-0100");
 
-    // Inline notes + multi-line standalone note attached to block 1 (action).
+    // Inline notes + multi-line standalone note attached to block 2 (action after metadata + heading).
     assert_eq!(
-        doc.block(1).data,
+        doc.block(2).data,
         BlockData::script(ScriptElementKind::Action, "Action with  and  and  text.")
     );
-    let b1_comments: Vec<String> = doc
-        .block_annotations_at(1)
+    let b2_comments: Vec<String> = doc
+        .block_annotations_at(2)
         .comments()
         .iter()
         .map(|c| c.text.to_string())
         .collect();
     assert_eq!(
-        b1_comments,
+        b2_comments,
         vec![
             "inline one".to_owned(),
             "inline two".to_owned(),
@@ -633,21 +652,22 @@ fn fdx_edge_cases_cover_inline_styles_entities_misc_xml_unlabeled_title_and_dual
 ";
     let parsed = import_fdx(rich_fdx).expect("rich FDX must parse");
     parsed.check_invariants();
+    assert_eq!(parsed.metadata_block_index(), Some(0));
     assert_eq!(
-        parsed.block(0).data,
+        parsed.block(1).data,
         BlockData::script(ScriptElementKind::Action, "Don't panic <now>")
     );
     assert_eq!(
-        parsed.block_annotations_at(0).comments()[0].text.to_string(),
+        parsed.block_annotations_at(1).comments()[0].text.to_string(),
         "Note line 1\nNote line 2"
     );
-    assert_eq!(parsed.block_count(), 6);
-    assert!(!parsed.block(1).data.is_dual_character());
-    assert!(parsed.block(3).data.is_dual_character());
-    let tp = parsed.title_page().expect("unlabeled title page");
-    assert_eq!(tp.title.as_deref(), Some("UNLABELED TITLE"));
-    assert_eq!(tp.credit.as_deref(), Some("Written by"));
-    assert_eq!(tp.author.as_deref(), Some("Jane Doe"));
+    assert_eq!(parsed.block_count(), 7);
+    assert!(!parsed.block(2).data.is_dual_character());
+    assert!(parsed.block(4).data.is_dual_character());
+    let tp = parsed.document_metadata().expect("unlabeled title page");
+    assert_eq!(tp.title, "UNLABELED TITLE");
+    assert_eq!(tp.credit, "Written by");
+    assert_eq!(tp.author, "Jane Doe");
 
     // Labeled TitlePage with an extra unlabeled paragraph must NOT overwrite labeled fields.
     let labeled_plus_extra = "\
@@ -663,10 +683,13 @@ fn fdx_edge_cases_cover_inline_styles_entities_misc_xml_unlabeled_title_and_dual
 ";
     let parsed2 = import_fdx(labeled_plus_extra).expect("labeled title page");
     assert_eq!(
-        parsed2.title_page().and_then(|t| t.title.as_deref()),
+        parsed2.document_metadata().map(|t| t.title.as_str()),
         Some("REAL TITLE")
     );
-    assert_eq!(parsed2.title_page().and_then(|t| t.author.as_deref()), None);
+    assert_eq!(
+        parsed2.document_metadata().map(|t| t.author.as_str()),
+        Some("")
+    );
 }
 
 fn arb_clean_word() -> impl Strategy<Value = String> {

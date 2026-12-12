@@ -1,12 +1,17 @@
-//! Singleton `DocumentMetadata` inline interactive form overlay, smart inference from
-//! Author Settings / headings / filename / local date, and `text_editor` synchronization.
+//! Singleton `DocumentMetadata` adaptive inline interactive form overlay, smart inference
+//! from Author Settings / headings / filename / local date, and `text_editor` synchronization.
 
 use super::{FolioApp, Message};
 use crate::kit;
-use crate::render_list::VisibleMetadataRect;
+use crate::render_list::{
+    MetadataCardSections, VisibleMetadataRect, document_metadata_card_height_px,
+    resolve_metadata_card_sections,
+};
 use crate::settings::AuthorProfile;
 use crate::workspace::{DocId, PaneId};
-use folio_core::{BlockData, DocumentBuffer, DocumentMetadata, DocumentMetadataField, EditOrigin};
+use folio_core::{
+    BlockData, DocPos, DocumentBuffer, DocumentMetadata, DocumentMetadataField, EditOrigin,
+};
 use iced::widget::{Id, button, column, container, opaque, row, space, text, text_editor};
 use iced::{Alignment, Background, Border, Element, Font, Length, Task};
 use std::path::Path;
@@ -17,9 +22,15 @@ pub const METADATA_CARD_ID: &str = "document-metadata-card";
 /// Widget ID for the `"Refresh inferred"` button inside the Document Metadata card.
 pub const METADATA_REFRESH_BUTTON_ID: &str = "metadata-refresh-inferred";
 
+/// Widget ID for the secondary section expand/collapse button inside the Document Metadata card.
+pub const METADATA_TOGGLE_SECONDARY_ID: &str = "metadata-toggle-secondary";
+
 pub const METADATA_FIELD_TITLE_ID: &str = "metadata-field-title";
 pub const METADATA_FIELD_SUBTITLE_ID: &str = "metadata-field-subtitle";
 pub const METADATA_FIELD_AUTHOR_ID: &str = "metadata-field-author";
+pub const METADATA_FIELD_CREDIT_ID: &str = "metadata-field-credit";
+pub const METADATA_FIELD_DRAFT_ID: &str = "metadata-field-draft";
+pub const METADATA_FIELD_CONTACT_ID: &str = "metadata-field-contact";
 pub const METADATA_FIELD_AFFILIATION_ID: &str = "metadata-field-affiliation";
 pub const METADATA_FIELD_EMAIL_ID: &str = "metadata-field-email";
 pub const METADATA_FIELD_ORCID_ID: &str = "metadata-field-orcid";
@@ -44,19 +55,43 @@ pub enum MetadataAction {
         block_idx: usize,
         action: text_editor::Action,
     },
+    ContactAction {
+        pane_id: PaneId,
+        block_id: u64,
+        block_idx: usize,
+        action: text_editor::Action,
+    },
     RefreshInferred {
         pane_id: PaneId,
         block_id: u64,
         block_idx: usize,
     },
+    ToggleSecondarySection {
+        pane_id: PaneId,
+        doc_id: DocId,
+    },
 }
 
-/// Synchronized metadata snapshot and `text_editor::Content` backing the inline form card.
-pub(super) struct MetadataAbstractCache {
+/// Synchronized metadata snapshot and multiline `text_editor::Content` caches for the inline card.
+pub(super) struct MetadataEditorsCache {
     pub(super) block_id: u64,
     pub(super) doc_version: u64,
     pub(super) meta: DocumentMetadata,
-    pub(super) content: text_editor::Content,
+    pub(super) abstract_content: text_editor::Content,
+    pub(super) contact_content: text_editor::Content,
+}
+
+#[derive(Clone, Copy)]
+struct MetadataCardTarget {
+    pane_id: PaneId,
+    block_id: u64,
+    block_idx: usize,
+}
+
+#[derive(Clone, Copy)]
+enum MultilineMetadataKind {
+    Abstract,
+    Contact,
 }
 
 /// Returns today's local calendar date formatted as `YYYY-MM-DD`.
@@ -73,6 +108,11 @@ pub fn infer_document_metadata(
     today_ymd: &str,
 ) -> DocumentMetadata {
     let title = infer_document_title(doc, path);
+    let credit = if doc.script_block_count() > 0 {
+        "Written by".to_owned()
+    } else {
+        String::new()
+    };
     DocumentMetadata {
         title,
         subtitle: String::new(),
@@ -84,6 +124,9 @@ pub fn infer_document_metadata(
         date: today_ymd.trim().to_owned(),
         abstract_text: String::new(),
         keywords: String::new(),
+        credit,
+        draft: String::new(),
+        contact: String::new(),
     }
 }
 
@@ -122,7 +165,8 @@ fn infer_document_title(doc: &DocumentBuffer, path: Option<&Path>) -> String {
 
 impl FolioApp {
     pub(super) fn today_ymd(&self) -> String {
-        self.test_hooks.today_ymd_override
+        self.test_hooks
+            .today_ymd_override
             .clone()
             .unwrap_or_else(local_today_ymd)
     }
@@ -139,10 +183,85 @@ impl FolioApp {
         infer_document_metadata(doc, path, &self.settings.author, &self.today_ymd())
     }
 
-    /// Ensures every open document with a `DocumentMetadata` block has a version-matched
-    /// `text_editor::Content` for its multi-line Abstract box.
+    /// Computes the exact adaptive logical card height for `doc_id`'s singleton metadata block.
+    pub(super) fn metadata_card_height_for_doc(&self, doc_id: DocId, doc: &DocumentBuffer) -> f32 {
+        let Some(meta) = doc.document_metadata() else {
+            return folio_core::DOCUMENT_METADATA_HEIGHT_PX;
+        };
+        let toggled = self
+            .media
+            .metadata_secondary_expanded
+            .get(&doc_id)
+            .copied()
+            .unwrap_or(false);
+        let sections = resolve_metadata_card_sections(meta, doc.script_block_count() > 0, toggled);
+        document_metadata_card_height_px(sections)
+    }
+
+    /// Dismisses overlays, then either jumps to the active document's existing singleton
+    /// `DocumentMetadata` block or inserts one at index `0` pre-seeded from document and author
+    /// settings, scrolling to it and focusing the `Title` field.
+    pub(super) fn open_or_insert_document_metadata(&mut self) -> Task<Message> {
+        self.dismiss_all_modals_and_popups();
+        let pane_id = self.workspace.focused_pane;
+        let Some((doc_id, tab_id)) = self.active_tab_ids(pane_id) else {
+            return Task::none();
+        };
+        let Some(open) = self.documents.get(&doc_id) else {
+            return Task::none();
+        };
+        let doc_handle = open.doc.clone();
+        let existing_idx = doc_handle.read(DocumentBuffer::metadata_block_index);
+
+        if let Some(meta_idx) = existing_idx {
+            if let Some(tab) = self.tab_models.get_mut(&tab_id) {
+                doc_handle.read(|doc| {
+                    tab.session.cursor = DocPos::new(meta_idx, 0);
+                    tab.session.clear_selection();
+                    tab.selected_blocks.clear();
+                    let top_pad = f64::from(crate::render_list::DOCUMENT_TOP_PADDING_PX);
+                    let target_y = (doc.block_y_offset(meta_idx) - top_pad).max(0.0);
+                    tab.scroll_y = target_y;
+                    tab.visible_metadata = None;
+                    tab.images_layout_epoch = tab.images_layout_epoch.wrapping_add(1);
+                });
+            }
+            self.sync_metadata_abstract_editors();
+            return self.focus_popup_input(METADATA_FIELD_TITLE_ID);
+        }
+
+        let seeded = doc_handle.read(|doc| self.infer_metadata_for_doc(doc, doc_id));
+        if let Some(tab) = self.tab_models.get_mut(&tab_id) {
+            doc_handle.edit(EditOrigin::User, |doc| {
+                let prev_block = tab.session.cursor.block;
+                if prev_block < doc.block_count() {
+                    doc.commit_transient_edit(prev_block);
+                }
+                let cur = tab.session.cursor;
+                let out = doc.insert_block(0, BlockData::document_metadata(seeded), cur);
+                tab.session.cursor = out.new_cursor;
+                tab.session.clear_selection();
+                tab.session.reset_kill_yank_chain();
+                tab.selected_blocks.clear();
+                tab.scroll_y = 0.0;
+                tab.visible_metadata = None;
+                tab.images_layout_epoch = tab.images_layout_epoch.wrapping_add(1);
+            });
+        }
+        self.mark_document_dirty(doc_id);
+        self.refresh_active_doc_map();
+        self.sync_metadata_abstract_editors();
+        self.focus_popup_input(METADATA_FIELD_TITLE_ID)
+    }
+
+    /// Ensures every open document with a `DocumentMetadata` block has version-matched
+    /// `text_editor::Content` caches for its multi-line `Abstract` and `Contact` boxes.
     pub(super) fn sync_metadata_abstract_editors(&mut self) {
-        self.media.metadata_abstracts
+        self.media
+            .metadata_editors
+            .retain(|doc_id, _| self.documents.contains_key(doc_id));
+        self.media
+            .metadata_secondary_expanded
             .retain(|doc_id, _| self.documents.contains_key(doc_id));
         let doc_ids: Vec<DocId> = self.documents.keys().copied().collect();
         for doc_id in doc_ids {
@@ -158,23 +277,25 @@ impl FolioApp {
                 Some((blk.id, doc.version(), (**meta).clone()))
             });
             let Some((block_id, version, meta)) = state else {
-                self.media.metadata_abstracts.remove(&doc_id);
+                self.media.metadata_editors.remove(&doc_id);
                 continue;
             };
             let up_to_date = self
                 .media
-                .metadata_abstracts
+                .metadata_editors
                 .get(&doc_id)
                 .is_some_and(|c| c.block_id == block_id && c.doc_version == version);
             if !up_to_date {
                 let abstract_text = meta.abstract_text.clone();
-                self.media.metadata_abstracts.insert(
+                let contact_text = meta.contact.clone();
+                self.media.metadata_editors.insert(
                     doc_id,
-                    MetadataAbstractCache {
+                    MetadataEditorsCache {
                         block_id,
                         doc_version: version,
                         meta,
-                        content: text_editor::Content::with_text(&abstract_text),
+                        abstract_content: text_editor::Content::with_text(&abstract_text),
+                        contact_content: text_editor::Content::with_text(&contact_text),
                     },
                 );
             }
@@ -190,10 +311,17 @@ impl FolioApp {
                 field,
                 value,
             } => {
-                self.apply_metadata_mutation(pane_id, block_id, block_idx, |meta, _doc, _id| {
-                    meta.set_field(field, value);
-                    true
-                });
+                self.apply_metadata_mutation(
+                    MetadataCardTarget {
+                        pane_id,
+                        block_id,
+                        block_idx,
+                    },
+                    |meta, _doc| {
+                        meta.set_field(field, value);
+                        true
+                    },
+                );
                 Task::none()
             }
             MetadataAction::AbstractAction {
@@ -202,7 +330,32 @@ impl FolioApp {
                 block_idx,
                 action: ed_action,
             } => {
-                self.apply_metadata_abstract_action(pane_id, block_id, block_idx, ed_action);
+                self.apply_metadata_editor_action(
+                    MetadataCardTarget {
+                        pane_id,
+                        block_id,
+                        block_idx,
+                    },
+                    MultilineMetadataKind::Abstract,
+                    ed_action,
+                );
+                Task::none()
+            }
+            MetadataAction::ContactAction {
+                pane_id,
+                block_id,
+                block_idx,
+                action: ed_action,
+            } => {
+                self.apply_metadata_editor_action(
+                    MetadataCardTarget {
+                        pane_id,
+                        block_id,
+                        block_idx,
+                    },
+                    MultilineMetadataKind::Contact,
+                    ed_action,
+                );
                 Task::none()
             }
             MetadataAction::RefreshInferred {
@@ -218,10 +371,12 @@ impl FolioApp {
                     .and_then(|e| self.documents.get(&e.doc_id))
                     .and_then(|open| open.path.clone());
                 let changed = self.apply_metadata_mutation(
-                    pane_id,
-                    block_id,
-                    block_idx,
-                    |meta, doc, _doc_id| {
+                    MetadataCardTarget {
+                        pane_id,
+                        block_id,
+                        block_idx,
+                    },
+                    |meta, doc| {
                         let inferred =
                             infer_document_metadata(doc, path.as_deref(), &author, &today);
                         meta.fill_blank_from(&inferred)
@@ -234,18 +389,32 @@ impl FolioApp {
                 };
                 Task::none()
             }
+            MetadataAction::ToggleSecondarySection { pane_id, doc_id } => {
+                self.workspace.focused_pane = pane_id;
+                let entry = self
+                    .media
+                    .metadata_secondary_expanded
+                    .entry(doc_id)
+                    .or_insert(false);
+                *entry = !*entry;
+                for tab in self.tab_models.values_mut() {
+                    if tab.doc_id == doc_id.0 {
+                        tab.visible_metadata = None;
+                        tab.images_layout_epoch = tab.images_layout_epoch.wrapping_add(1);
+                    }
+                }
+                Task::none()
+            }
         }
     }
 
     fn apply_metadata_mutation(
         &mut self,
-        pane_id: PaneId,
-        block_id: u64,
-        hint_idx: usize,
-        mutate: impl FnOnce(&mut DocumentMetadata, &DocumentBuffer, DocId) -> bool,
+        target: MetadataCardTarget,
+        mutate: impl FnOnce(&mut DocumentMetadata, &DocumentBuffer) -> bool,
     ) -> bool {
-        self.workspace.focused_pane = pane_id;
-        let Some((doc_id, tab_id)) = self.active_tab_ids(pane_id) else {
+        self.workspace.focused_pane = target.pane_id;
+        let Some((doc_id, tab_id)) = self.active_tab_ids(target.pane_id) else {
             return false;
         };
         let Some(open) = self.documents.get(&doc_id) else {
@@ -253,12 +422,12 @@ impl FolioApp {
         };
         let doc_handle = open.doc.clone();
         let next_payload = doc_handle.read(|doc| {
-            let idx = doc.block_index_by_id(block_id, Some(hint_idx))?;
+            let idx = doc.block_index_by_id(target.block_id, Some(target.block_idx))?;
             let BlockData::DocumentMetadata(cur) = &doc.block(idx).data else {
                 return None;
             };
             let mut next = (**cur).clone();
-            if !mutate(&mut next, doc, doc_id) {
+            if !mutate(&mut next, doc) {
                 return None;
             }
             Some((idx, next))
@@ -272,6 +441,7 @@ impl FolioApp {
                 doc.update_document_metadata(idx, next, cur)
             });
             if did {
+                tab.visible_metadata = None;
                 tab.images_layout_epoch = tab.images_layout_epoch.wrapping_add(1);
             }
             did
@@ -286,27 +456,30 @@ impl FolioApp {
         changed
     }
 
-    fn apply_metadata_abstract_action(
+    fn apply_metadata_editor_action(
         &mut self,
-        pane_id: PaneId,
-        block_id: u64,
-        hint_idx: usize,
+        target: MetadataCardTarget,
+        kind: MultilineMetadataKind,
         ed_action: text_editor::Action,
     ) {
-        self.workspace.focused_pane = pane_id;
-        let Some((doc_id, tab_id)) = self.active_tab_ids(pane_id) else {
+        self.workspace.focused_pane = target.pane_id;
+        let Some((doc_id, tab_id)) = self.active_tab_ids(target.pane_id) else {
             return;
         };
         self.sync_metadata_abstract_editors();
-        let Some(cache) = self.media.metadata_abstracts.get_mut(&doc_id) else {
+        let Some(cache) = self.media.metadata_editors.get_mut(&doc_id) else {
             return;
         };
         let is_edit = ed_action.is_edit();
-        cache.content.perform(ed_action);
+        let content = match kind {
+            MultilineMetadataKind::Abstract => &mut cache.abstract_content,
+            MultilineMetadataKind::Contact => &mut cache.contact_content,
+        };
+        content.perform(ed_action);
         if !is_edit {
             return;
         }
-        let next_abstract = cache.content.text().replace("\r\n", "\n");
+        let next_text = content.text().replace("\r\n", "\n");
         let Some(open) = self.documents.get(&doc_id) else {
             return;
         };
@@ -316,23 +489,30 @@ impl FolioApp {
         };
         let cur = tab.session.cursor;
         let (changed, new_version) = doc_handle.edit(EditOrigin::User, |doc| {
-            let Some(idx) = doc.block_index_by_id(block_id, Some(hint_idx)) else {
+            let Some(idx) = doc.block_index_by_id(target.block_id, Some(target.block_idx)) else {
                 return (false, doc.version());
             };
             let BlockData::DocumentMetadata(cur_meta) = &doc.block(idx).data else {
                 return (false, doc.version());
             };
             let mut next = (**cur_meta).clone();
-            next.abstract_text = next_abstract;
+            match kind {
+                MultilineMetadataKind::Abstract => next.abstract_text = next_text.clone(),
+                MultilineMetadataKind::Contact => next.contact = next_text.clone(),
+            }
             let did = doc.update_document_metadata(idx, next, cur);
             (did, doc.version())
         });
         if changed {
+            tab.visible_metadata = None;
             tab.images_layout_epoch = tab.images_layout_epoch.wrapping_add(1);
         }
-        if let Some(cache) = self.media.metadata_abstracts.get_mut(&doc_id) {
+        if let Some(cache) = self.media.metadata_editors.get_mut(&doc_id) {
             cache.doc_version = new_version;
-            cache.meta.abstract_text = cache.content.text().replace("\r\n", "\n");
+            match kind {
+                MultilineMetadataKind::Abstract => cache.meta.abstract_text = next_text,
+                MultilineMetadataKind::Contact => cache.meta.contact = next_text,
+            }
         }
         if changed {
             self.mark_document_dirty(doc_id);
@@ -340,7 +520,7 @@ impl FolioApp {
         }
     }
 
-    /// Renders the pinned interactive Document Metadata form card inside `metadata_layer`.
+    /// Renders the pinned adaptive interactive Document Metadata card inside `metadata_layer`.
     pub(super) fn view_metadata_form_overlay<'a>(
         &'a self,
         pane_id: PaneId,
@@ -348,85 +528,44 @@ impl FolioApp {
         rect: &VisibleMetadataRect,
     ) -> Element<'a, Message> {
         let p = self.settings.theme.palette();
-        let block_id = rect.block_id;
-        let block_idx = rect.block_idx;
+        let target = MetadataCardTarget {
+            pane_id,
+            block_id: rect.block_id,
+            block_idx: rect.block_idx,
+        };
         let Some(cache) = self
             .media
-            .metadata_abstracts
+            .metadata_editors
             .get(&doc_id)
-            .filter(|c| c.block_id == block_id)
+            .filter(|c| c.block_id == rect.block_id)
         else {
             return space::horizontal().width(0).height(0).into();
         };
-        let meta = &cache.meta;
-        let abstract_content = &cache.content;
+        let has_script_blocks = self
+            .documents
+            .get(&doc_id)
+            .is_some_and(|open| open.doc.read(|d| d.script_block_count() > 0));
+        let toggled = self
+            .media
+            .metadata_secondary_expanded
+            .get(&doc_id)
+            .copied()
+            .unwrap_or(false);
+        let sections = resolve_metadata_card_sections(&cache.meta, has_script_blocks, toggled);
 
-        let refresh_btn = container(
-            button(
-                text("Refresh inferred")
-                    .size(10.5)
-                    .wrapping(text::Wrapping::None)
-                    .color(kit::rgba(p.muted_ink)),
-            )
-            .padding([3, 8])
-            .style(move |_, status| kit::secondary_button_style(status, p))
-            .on_press(Message::Metadata(MetadataAction::RefreshInferred {
-                pane_id,
-                block_id,
-                block_idx,
-            })),
-        )
-        .id(Id::new(METADATA_REFRESH_BUTTON_ID));
+        let header = view_metadata_card_header(target, has_script_blocks, p);
+        let body = view_metadata_card_sections(target, cache, sections, has_script_blocks, p);
+        let footer = view_metadata_card_toggle(
+            pane_id,
+            doc_id,
+            &cache.meta,
+            (has_script_blocks, toggled),
+            p,
+        );
 
-        let header = row![
-            text("DOCUMENT METADATA")
-                .size(9.5)
-                .font(Font {
-                    weight: iced::font::Weight::Semibold,
-                    ..Font::DEFAULT
-                })
-                .color(kit::rgba(p.muted_ink)),
-            space::horizontal(),
-            refresh_btn,
-        ]
-        .align_y(Alignment::Center)
-        .width(Length::Fill);
-
-        let abstract_box = text_editor(abstract_content)
-            .id(Id::new(METADATA_FIELD_ABSTRACT_ID))
-            .placeholder("Brief summary or abstract…")
-            .wrapping(text::Wrapping::Word)
-            .height(Length::Fixed(54.0))
-            .size(11.5)
-            .padding([5, 8])
-            .style(move |_, status| kit::text_editor_style(status, p))
-            .on_action(move |action| {
-                Message::Metadata(MetadataAction::AbstractAction {
-                    pane_id,
-                    block_id,
-                    block_idx,
-                    action,
-                })
-            });
-
-        let row_abstract = column![
-            text("Abstract").size(10.0).color(kit::rgba(p.muted_ink)),
-            abstract_box,
-        ]
-        .spacing(2)
-        .width(Length::Fill);
-
-        let fields_col =
-            view_metadata_field_rows(pane_id, block_id, block_idx, meta, p);
-
-        let card_body = column![
-            header,
-            kit::hairline_h(p.border),
-            fields_col,
-            row_abstract,
-        ]
-        .spacing(6)
-        .width(Length::Fill);
+        let card_body = column![header, kit::hairline_h(p.border), body, footer]
+            .spacing(6)
+            .width(Length::Fill);
 
         let card_bg = p.chrome_bg;
         let card = container(card_body)
@@ -448,110 +587,299 @@ impl FolioApp {
     }
 }
 
-fn view_metadata_field_rows<'a>(
-    pane_id: PaneId,
-    block_id: u64,
-    block_idx: usize,
+fn view_metadata_card_header<'a>(
+    target: MetadataCardTarget,
+    has_script_blocks: bool,
+    p: crate::theme::ThemePalette,
+) -> Element<'a, Message> {
+    let title = if has_script_blocks {
+        "TITLE PAGE & METADATA"
+    } else {
+        "DOCUMENT METADATA"
+    };
+    let refresh_btn = container(
+        button(
+            text("Refresh inferred")
+                .size(10.5)
+                .wrapping(text::Wrapping::None)
+                .color(kit::rgba(p.muted_ink)),
+        )
+        .padding([3, 8])
+        .style(move |_, status| kit::secondary_button_style(status, p))
+        .on_press(Message::Metadata(MetadataAction::RefreshInferred {
+            pane_id: target.pane_id,
+            block_id: target.block_id,
+            block_idx: target.block_idx,
+        })),
+    )
+    .id(Id::new(METADATA_REFRESH_BUTTON_ID));
+
+    row![
+        text(title)
+            .size(9.5)
+            .font(Font {
+                weight: iced::font::Weight::Semibold,
+                ..Font::DEFAULT
+            })
+            .color(kit::rgba(p.muted_ink)),
+        space::horizontal(),
+        refresh_btn,
+    ]
+    .align_y(Alignment::Center)
+    .width(Length::Fill)
+    .into()
+}
+
+struct TextFieldSpec<'a> {
+    label: &'static str,
+    id_str: &'static str,
+    placeholder: &'static str,
+    val: &'a str,
+    field: DocumentMetadataField,
+}
+
+fn view_metadata_text_field<'a>(
+    target: MetadataCardTarget,
+    spec: TextFieldSpec<'a>,
+    p: crate::theme::ThemePalette,
+) -> Element<'a, Message> {
+    let field = spec.field;
+    let input = kit::text_field(
+        spec.placeholder,
+        spec.val,
+        move |value| {
+            Message::Metadata(MetadataAction::FieldChanged {
+                pane_id: target.pane_id,
+                block_id: target.block_id,
+                block_idx: target.block_idx,
+                field,
+                value,
+            })
+        },
+        p,
+    )
+    .id(Id::new(spec.id_str))
+    .size(12.0)
+    .padding([4, 8]);
+    column![
+        text(spec.label).size(10.0).color(kit::rgba(p.muted_ink)),
+        input,
+    ]
+    .spacing(2)
+    .width(Length::Fill)
+    .into()
+}
+
+struct MultilineFieldSpec<'a> {
+    label: &'static str,
+    id_str: &'static str,
+    placeholder: &'static str,
+    content: &'a text_editor::Content,
+    kind: MultilineMetadataKind,
+}
+
+fn view_multiline_metadata_field<'a>(
+    target: MetadataCardTarget,
+    spec: MultilineFieldSpec<'a>,
+    p: crate::theme::ThemePalette,
+) -> Element<'a, Message> {
+    let editor = text_editor(spec.content)
+        .id(Id::new(spec.id_str))
+        .placeholder(spec.placeholder)
+        .wrapping(text::Wrapping::Word)
+        .height(Length::Fixed(54.0))
+        .size(11.5)
+        .padding([5, 8])
+        .style(move |_, status| kit::text_editor_style(status, p))
+        .on_action(move |action| {
+            let msg = match spec.kind {
+                MultilineMetadataKind::Abstract => MetadataAction::AbstractAction {
+                    pane_id: target.pane_id,
+                    block_id: target.block_id,
+                    block_idx: target.block_idx,
+                    action,
+                },
+                MultilineMetadataKind::Contact => MetadataAction::ContactAction {
+                    pane_id: target.pane_id,
+                    block_id: target.block_id,
+                    block_idx: target.block_idx,
+                    action,
+                },
+            };
+            Message::Metadata(msg)
+        });
+    column![
+        text(spec.label).size(10.0).color(kit::rgba(p.muted_ink)),
+        editor,
+    ]
+    .spacing(2)
+    .width(Length::Fill)
+    .into()
+}
+
+fn view_metadata_card_sections<'a>(
+    target: MetadataCardTarget,
+    cache: &'a MetadataEditorsCache,
+    sections: MetadataCardSections,
+    has_script_blocks: bool,
+    p: crate::theme::ThemePalette,
+) -> Element<'a, Message> {
+    let meta = &cache.meta;
+    let row_title_date = row![
+        container(view_metadata_text_field(
+            target,
+            TextFieldSpec {
+                label: "Title",
+                id_str: METADATA_FIELD_TITLE_ID,
+                placeholder: "Document title",
+                val: &meta.title,
+                field: DocumentMetadataField::Title,
+            },
+            p,
+        ))
+        .width(Length::FillPortion(3)),
+        container(view_metadata_text_field(
+            target,
+            TextFieldSpec {
+                label: "Date",
+                id_str: METADATA_FIELD_DATE_ID,
+                placeholder: "YYYY-MM-DD",
+                val: &meta.date,
+                field: DocumentMetadataField::Date,
+            },
+            p,
+        ))
+        .width(Length::FillPortion(1)),
+    ]
+    .spacing(10)
+    .width(Length::Fill);
+
+    let row_subtitle = view_metadata_text_field(
+        target,
+        TextFieldSpec {
+            label: "Subtitle",
+            id_str: METADATA_FIELD_SUBTITLE_ID,
+            placeholder: "Optional subtitle",
+            val: &meta.subtitle,
+            field: DocumentMetadataField::Subtitle,
+        },
+        p,
+    );
+
+    let mut col = column![row_title_date, row_subtitle]
+        .spacing(6)
+        .width(Length::Fill);
+
+    match (sections.show_scholarly, sections.show_title_page) {
+        (true, false) => {
+            col = col.push(view_scholarly_section(target, cache, true, p));
+        }
+        (false, true) => {
+            col = col.push(view_title_page_only_section(target, cache, p));
+        }
+        (true, true) => {
+            let row_author_affil = view_author_affiliation_row(target, meta, p);
+            col = col.push(row_author_affil);
+            if has_script_blocks {
+                col = col
+                    .push(view_title_page_extra_rows(target, cache, p))
+                    .push(kit::hairline_h(p.border))
+                    .push(view_scholarly_section(target, cache, false, p));
+            } else {
+                col = col
+                    .push(view_scholarly_section(target, cache, false, p))
+                    .push(kit::hairline_h(p.border))
+                    .push(view_title_page_extra_rows(target, cache, p));
+            }
+        }
+        (false, false) => {
+            col = col.push(view_metadata_text_field(
+                target,
+                TextFieldSpec {
+                    label: "Author",
+                    id_str: METADATA_FIELD_AUTHOR_ID,
+                    placeholder: "Author name",
+                    val: &meta.author,
+                    field: DocumentMetadataField::Author,
+                },
+                p,
+            ));
+        }
+    }
+
+    col.into()
+}
+
+fn view_author_affiliation_row<'a>(
+    target: MetadataCardTarget,
     meta: &'a DocumentMetadata,
     p: crate::theme::ThemePalette,
 ) -> Element<'a, Message> {
-    let field = |label: &'static str,
-                 id_str: &'static str,
-                 ph: &'static str,
-                 val: &'a str,
-                 f: DocumentMetadataField|
-     -> Element<'a, Message> {
-        let input = kit::text_field(
-            ph,
-            val,
-            move |value| {
-                Message::Metadata(MetadataAction::FieldChanged {
-                    pane_id,
-                    block_id,
-                    block_idx,
-                    field: f,
-                    value,
-                })
+    row![
+        container(view_metadata_text_field(
+            target,
+            TextFieldSpec {
+                label: "Author",
+                id_str: METADATA_FIELD_AUTHOR_ID,
+                placeholder: "Author name",
+                val: &meta.author,
+                field: DocumentMetadataField::Author,
             },
             p,
-        )
-        .id(Id::new(id_str))
-        .size(12.0)
-        .padding([4, 8]);
-        column![
-            text(label).size(10.0).color(kit::rgba(p.muted_ink)),
-            input,
-        ]
-        .spacing(2)
-        .width(Length::Fill)
-        .into()
-    };
-
-    let row_title_date = row![
-        container(field(
-            "Title",
-            METADATA_FIELD_TITLE_ID,
-            "Document title",
-            &meta.title,
-            DocumentMetadataField::Title,
         ))
-        .width(Length::FillPortion(3)),
-        container(field(
-            "Date",
-            METADATA_FIELD_DATE_ID,
-            "YYYY-MM-DD",
-            &meta.date,
-            DocumentMetadataField::Date,
+        .width(Length::FillPortion(1)),
+        container(view_metadata_text_field(
+            target,
+            TextFieldSpec {
+                label: "Affiliation",
+                id_str: METADATA_FIELD_AFFILIATION_ID,
+                placeholder: "University, lab, or publication",
+                val: &meta.affiliation,
+                field: DocumentMetadataField::Affiliation,
+            },
+            p,
         ))
         .width(Length::FillPortion(1)),
     ]
     .spacing(10)
-    .width(Length::Fill);
+    .width(Length::Fill)
+    .into()
+}
 
-    let row_subtitle = field(
-        "Subtitle",
-        METADATA_FIELD_SUBTITLE_ID,
-        "Optional subtitle",
-        &meta.subtitle,
-        DocumentMetadataField::Subtitle,
-    );
-
-    let row_author_affil = row![
-        container(field(
-            "Author",
-            METADATA_FIELD_AUTHOR_ID,
-            "Author name",
-            &meta.author,
-            DocumentMetadataField::Author,
-        ))
-        .width(Length::FillPortion(1)),
-        container(field(
-            "Affiliation",
-            METADATA_FIELD_AFFILIATION_ID,
-            "University, lab, or publication",
-            &meta.affiliation,
-            DocumentMetadataField::Affiliation,
-        ))
-        .width(Length::FillPortion(1)),
-    ]
-    .spacing(10)
-    .width(Length::Fill);
-
+fn view_scholarly_section<'a>(
+    target: MetadataCardTarget,
+    cache: &'a MetadataEditorsCache,
+    include_author_affil: bool,
+    p: crate::theme::ThemePalette,
+) -> Element<'a, Message> {
+    let meta = &cache.meta;
+    let mut col = column![].spacing(6).width(Length::Fill);
+    if include_author_affil {
+        col = col.push(view_author_affiliation_row(target, meta, p));
+    }
     let row_email_orcid = row![
-        container(field(
-            "Email",
-            METADATA_FIELD_EMAIL_ID,
-            "name@example.org",
-            &meta.email,
-            DocumentMetadataField::Email,
+        container(view_metadata_text_field(
+            target,
+            TextFieldSpec {
+                label: "Email",
+                id_str: METADATA_FIELD_EMAIL_ID,
+                placeholder: "name@example.org",
+                val: &meta.email,
+                field: DocumentMetadataField::Email,
+            },
+            p,
         ))
         .width(Length::FillPortion(1)),
-        container(field(
-            "ORCID",
-            METADATA_FIELD_ORCID_ID,
-            "0000-0000-0000-0000",
-            &meta.orcid,
-            DocumentMetadataField::Orcid,
+        container(view_metadata_text_field(
+            target,
+            TextFieldSpec {
+                label: "ORCID",
+                id_str: METADATA_FIELD_ORCID_ID,
+                placeholder: "0000-0000-0000-0000",
+                val: &meta.orcid,
+                field: DocumentMetadataField::Orcid,
+            },
+            p,
         ))
         .width(Length::FillPortion(1)),
     ]
@@ -559,34 +887,212 @@ fn view_metadata_field_rows<'a>(
     .width(Length::Fill);
 
     let row_web_keywords = row![
-        container(field(
-            "Website",
-            METADATA_FIELD_WEBSITE_ID,
-            "https://example.org",
-            &meta.website,
-            DocumentMetadataField::Website,
+        container(view_metadata_text_field(
+            target,
+            TextFieldSpec {
+                label: "Website",
+                id_str: METADATA_FIELD_WEBSITE_ID,
+                placeholder: "https://example.org",
+                val: &meta.website,
+                field: DocumentMetadataField::Website,
+            },
+            p,
         ))
         .width(Length::FillPortion(1)),
-        container(field(
-            "Keywords",
-            METADATA_FIELD_KEYWORDS_ID,
-            "comma-separated keywords",
-            &meta.keywords,
-            DocumentMetadataField::Keywords,
+        container(view_metadata_text_field(
+            target,
+            TextFieldSpec {
+                label: "Keywords",
+                id_str: METADATA_FIELD_KEYWORDS_ID,
+                placeholder: "comma-separated keywords",
+                val: &meta.keywords,
+                field: DocumentMetadataField::Keywords,
+            },
+            p,
         ))
         .width(Length::FillPortion(1)),
     ]
     .spacing(10)
     .width(Length::Fill);
 
-    column![
-        row_title_date,
-        row_subtitle,
-        row_author_affil,
-        row_email_orcid,
-        row_web_keywords,
+    let row_abstract = view_multiline_metadata_field(
+        target,
+        MultilineFieldSpec {
+            label: "Abstract",
+            id_str: METADATA_FIELD_ABSTRACT_ID,
+            placeholder: "Brief summary or abstract…",
+            content: &cache.abstract_content,
+            kind: MultilineMetadataKind::Abstract,
+        },
+        p,
+    );
+
+    col.push(row_email_orcid)
+        .push(row_web_keywords)
+        .push(row_abstract)
+        .into()
+}
+
+fn view_title_page_only_section<'a>(
+    target: MetadataCardTarget,
+    cache: &'a MetadataEditorsCache,
+    p: crate::theme::ThemePalette,
+) -> Element<'a, Message> {
+    let meta = &cache.meta;
+    let row_credit_author = row![
+        container(view_metadata_text_field(
+            target,
+            TextFieldSpec {
+                label: "Credit",
+                id_str: METADATA_FIELD_CREDIT_ID,
+                placeholder: "Written by",
+                val: &meta.credit,
+                field: DocumentMetadataField::Credit,
+            },
+            p,
+        ))
+        .width(Length::FillPortion(2)),
+        container(view_metadata_text_field(
+            target,
+            TextFieldSpec {
+                label: "Author",
+                id_str: METADATA_FIELD_AUTHOR_ID,
+                placeholder: "Writer name",
+                val: &meta.author,
+                field: DocumentMetadataField::Author,
+            },
+            p,
+        ))
+        .width(Length::FillPortion(3)),
     ]
-    .spacing(6)
-    .width(Length::Fill)
-    .into()
+    .spacing(10)
+    .width(Length::Fill);
+
+    let row_draft = view_metadata_text_field(
+        target,
+        TextFieldSpec {
+            label: "Draft",
+            id_str: METADATA_FIELD_DRAFT_ID,
+            placeholder: "First Draft",
+            val: &meta.draft,
+            field: DocumentMetadataField::Draft,
+        },
+        p,
+    );
+
+    let row_contact = view_multiline_metadata_field(
+        target,
+        MultilineFieldSpec {
+            label: "Contact",
+            id_str: METADATA_FIELD_CONTACT_ID,
+            placeholder: "Agency, email, or phone…",
+            content: &cache.contact_content,
+            kind: MultilineMetadataKind::Contact,
+        },
+        p,
+    );
+
+    column![row_credit_author, row_draft, row_contact]
+        .spacing(6)
+        .width(Length::Fill)
+        .into()
+}
+
+fn view_title_page_extra_rows<'a>(
+    target: MetadataCardTarget,
+    cache: &'a MetadataEditorsCache,
+    p: crate::theme::ThemePalette,
+) -> Element<'a, Message> {
+    let meta = &cache.meta;
+    let row_credit_draft = row![
+        container(view_metadata_text_field(
+            target,
+            TextFieldSpec {
+                label: "Credit",
+                id_str: METADATA_FIELD_CREDIT_ID,
+                placeholder: "Written by",
+                val: &meta.credit,
+                field: DocumentMetadataField::Credit,
+            },
+            p,
+        ))
+        .width(Length::FillPortion(1)),
+        container(view_metadata_text_field(
+            target,
+            TextFieldSpec {
+                label: "Draft",
+                id_str: METADATA_FIELD_DRAFT_ID,
+                placeholder: "First Draft",
+                val: &meta.draft,
+                field: DocumentMetadataField::Draft,
+            },
+            p,
+        ))
+        .width(Length::FillPortion(1)),
+    ]
+    .spacing(10)
+    .width(Length::Fill);
+
+    let row_contact = view_multiline_metadata_field(
+        target,
+        MultilineFieldSpec {
+            label: "Contact",
+            id_str: METADATA_FIELD_CONTACT_ID,
+            placeholder: "Agency, email, or phone…",
+            content: &cache.contact_content,
+            kind: MultilineMetadataKind::Contact,
+        },
+        p,
+    );
+
+    column![row_credit_draft, row_contact]
+        .spacing(6)
+        .width(Length::Fill)
+        .into()
+}
+
+fn view_metadata_card_toggle<'a>(
+    pane_id: PaneId,
+    doc_id: DocId,
+    meta: &DocumentMetadata,
+    state: (bool, bool),
+    p: crate::theme::ThemePalette,
+) -> Element<'a, Message> {
+    let (has_script_blocks, toggled) = state;
+    let secondary_populated = if has_script_blocks {
+        meta.has_scholarly_fields()
+    } else {
+        meta.has_title_page_fields()
+    };
+    if secondary_populated {
+        let note = if has_script_blocks {
+            "Scholarly fields (populated)"
+        } else {
+            "Title page fields (populated)"
+        };
+        return container(
+            text(note)
+                .size(10.5)
+                .wrapping(text::Wrapping::None)
+                .color(kit::rgba(p.muted_ink)),
+        )
+        .padding([3, 2])
+        .into();
+    }
+
+    let label = match (has_script_blocks, toggled) {
+        (true, false) => "Show scholarly fields ▾",
+        (true, true) => "Hide scholarly fields ▴",
+        (false, false) => "Show title page fields ▾",
+        (false, true) => "Hide title page fields ▴",
+    };
+
+    kit::with_id(
+        METADATA_TOGGLE_SECONDARY_ID,
+        kit::subtle_button(
+            label,
+            Message::Metadata(MetadataAction::ToggleSecondarySection { pane_id, doc_id }),
+            p,
+        ),
+    )
 }
