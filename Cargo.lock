@@ -1393,6 +1393,7 @@ dependencies = [
 name = "folio-core"
 version = "0.3.0"
 dependencies = [
+ "aho-corasick",
  "arc-swap",
  "crossbeam-channel",
  "flate2",

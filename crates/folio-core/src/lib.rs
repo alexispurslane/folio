@@ -49,12 +49,12 @@ pub use markdown::{
     resolve_link_target, should_open_local_path_in_folio, try_parse_entity_tag_at,
 };
 pub use entity_index::{
-    CharacterStats, EntityIndexSnapshot, EntityIndexWorker, EntityOccurrence,
+    CharacterStats, EntityFocusMatcher, EntityIndexSnapshot, EntityIndexWorker, EntityOccurrence,
     EntityOccurrenceKind, EntityProseHit, EntityRenameMatch, EntityRenamePlan, EntityStats,
     LocationStats, PassAFact, PassATag, ProseHitRaw, ScriptBlockFact, SharedEntityIndexCache,
     TextReplacement, canonical_character_name, compute_entity_index_uncached,
     find_entity_prose_mentions, parse_scene_heading, plan_entity_rename,
-    rename_entity_in_metadata, upsert_entity_in_metadata,
+    rename_entity_in_metadata, speaker_turn_canonical_name, upsert_entity_in_metadata,
 };
 pub use script_io::{export_fdx, export_fountain, import_fdx, import_fountain};
 pub use search::{

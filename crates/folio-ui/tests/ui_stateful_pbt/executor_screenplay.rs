@@ -14,7 +14,7 @@ use folio_core::{
 };
 use folio_ui::FocusFilter;
 use folio_ui::app::{
-    FolioApp, Message, MetadataAction, ScriptInspectorAction, SearchScopeChoice,
+    EntitiesInspectorAction, FolioApp, Message, MetadataAction, SearchScopeChoice,
 };
 use std::collections::{BTreeSet, HashSet};
 
@@ -353,16 +353,16 @@ fn execute_rename_character(
     let replacements = plan_entity_rename(&doc_snap, &old_canon, new_name, &selected_actions)
         .text_replacements;
 
-    let _ = app.update(Message::ScriptInspector(ScriptInspectorAction::OpenRename(
+    let _ = app.update(Message::EntitiesInspector(EntitiesInspectorAction::OpenEdit(
         old_canon,
     )));
     assert!(
-        app.is_rename_character_modal_open(),
-        "OpenRename must open the centered RenameCharacter modal"
+        app.is_edit_entity_modal_open(),
+        "OpenEdit must open the centered EditEntity modal"
     );
     // Modal exclusivity: even if editor focus and an autocomplete trigger arrive while the
-    // centered RenameCharacter modal is open, `is_window_modal()` must block autocomplete and
-    // preserve the active RenameCharacter modal.
+    // centered EditEntity modal is open, `is_window_modal()` must block autocomplete and
+    // preserve the active EditEntity modal.
     let focused_pane = app.inspect_ui_state().focused_pane.0;
     let _ = app.update(Message::Document(folio_ui::DocumentSignal::Focused {
         pane_id: focused_pane,
@@ -385,26 +385,26 @@ fn execute_rename_character(
     ));
     assert!(
         app.active_autocomplete_snapshot().is_none(),
-        "RenameCharacter modal must block autocomplete from opening"
+        "EditEntity modal must block autocomplete from opening"
     );
     assert!(
-        app.is_rename_character_modal_open(),
-        "autocomplete signal must not clobber centered RenameCharacter modal"
+        app.is_edit_entity_modal_open(),
+        "autocomplete signal must not clobber centered EditEntity modal"
     );
-    let _ = app.update(Message::ScriptInspector(
-        ScriptInspectorAction::RenameInputChanged(new_name.to_owned()),
+    let _ = app.update(Message::EntitiesInspector(
+        EntitiesInspectorAction::NameChanged(new_name.to_owned()),
     ));
     if include_actions {
         for &blk_idx in &action_blocks {
-            let _ = app.update(Message::ScriptInspector(
-                ScriptInspectorAction::ToggleActionMention(blk_idx),
+            let _ = app.update(Message::EntitiesInspector(
+                EntitiesInspectorAction::ToggleProseMention(blk_idx),
             ));
         }
     }
-    let _ = app.update(Message::ScriptInspector(ScriptInspectorAction::ApplyRename));
+    let _ = app.update(Message::EntitiesInspector(EntitiesInspectorAction::SaveEntity));
     assert!(
-        !app.is_rename_character_modal_open(),
-        "ApplyRename must close the centered RenameCharacter modal"
+        !app.is_edit_entity_modal_open(),
+        "SaveEntity must close the centered EditEntity modal"
     );
 
     let doc_id = model.active_doc_id();
@@ -552,20 +552,25 @@ fn execute_toggle_speaker_focus(
 
     app.set_active_cursor_and_mark(DocPos::new(b_idx, 0), None);
     let expected = expected_speaker_at_model_block(blocks, b_idx);
-    let _ = app.update(Message::FocusSpeakerAtCaret);
+    let _ = app.update(Message::FocusEntityAtCaret);
     if let Some(canon) = expected {
         assert_eq!(
             app.active_focus_filter(),
-            FocusFilter::Speaker {
+            FocusFilter::Entity {
                 canonical_name: canon
             },
-            "FocusSpeakerAtCaret on dialogue turn must activate SpeakerFocus for owning character"
+            "FocusEntityAtCaret on dialogue turn must activate EntityFocus for owning character"
         );
-    } else {
-        assert_eq!(
-            app.active_focus_filter(),
-            active_filter,
-            "FocusSpeakerAtCaret outside a named dialogue turn must leave focus_filter unchanged"
+    } else if app.active_focus_filter() != active_filter {
+        let active_doc_id = app.inspect_ui_state().active_doc_id.expect("active doc");
+        let doc_snap = app.documents[&active_doc_id].doc.snapshot();
+        assert!(
+            folio_ui::render_list::block_matches_focus_filter(
+                &doc_snap,
+                b_idx,
+                &app.active_focus_filter()
+            ),
+            "FocusEntityAtCaret activating on non-dialogue block must match that block"
         );
     }
 }

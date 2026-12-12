@@ -20,7 +20,7 @@ use folio_core::{
 use folio_spell::{DocSpellIssue, SpellIssueKind, compute_script_lints_uncached};
 use folio_typo::{TypographyConfig, format_eighths_of_page, screenplay_page_body_height_px};
 use folio_ui::app::{
-    FileMenuSubmenu, FolioApp, FolioUiSnapshot, LeftDrawer, RightDrawer, SearchScopeChoice,
+    FileMenuSubmenu, FolioApp, FolioUiSnapshot, LeftDrawer, SearchScopeChoice,
 };
 use folio_ui::command_palette::PALETTE_COMMANDS;
 use folio_ui::settings::{AppSettings, MAX_RECENT_FILES};
@@ -384,17 +384,17 @@ fn assert_chrome_and_overlays_match(
     let open_modals = usize::from(snap.overlays.settings_open)
         + usize::from(snap.overlays.file_menu_open)
         + usize::from(app.is_citation_editor_open())
-        + usize::from(app.is_rename_character_modal_open())
+        + usize::from(app.is_edit_entity_modal_open())
         + usize::from(app.is_session_timer_popover_open())
         + usize::from(app.is_kill_ring_picker_open())
         + usize::from(app.is_command_palette_open());
     assert!(
         open_modals <= 1,
-        "step {step_idx} ({action:?}): multiple chrome modals/popovers open simultaneously (settings={}, file_menu={}, citation_editor={}, rename_character={}, session_timer={}, kill_ring={}, command_palette={})",
+        "step {step_idx} ({action:?}): multiple chrome modals/popovers open simultaneously (settings={}, file_menu={}, citation_editor={}, edit_entity={}, session_timer={}, kill_ring={}, command_palette={})",
         snap.overlays.settings_open,
         snap.overlays.file_menu_open,
         app.is_citation_editor_open(),
-        app.is_rename_character_modal_open(),
+        app.is_edit_entity_modal_open(),
         app.is_session_timer_popover_open(),
         app.is_kill_ring_picker_open(),
         app.is_command_palette_open(),
@@ -434,8 +434,8 @@ fn assert_chrome_and_overlays_match(
         "step {step_idx} ({action:?}): CitationEditor modal leaked open across actions"
     );
     assert!(
-        !app.is_rename_character_modal_open(),
-        "step {step_idx} ({action:?}): RenameCharacter modal leaked open across actions"
+        !app.is_edit_entity_modal_open(),
+        "step {step_idx} ({action:?}): EditEntity modal leaked open across actions"
     );
     assert_eq!(
         snap.recent_files, model.settings.recent_files,
@@ -928,13 +928,8 @@ fn assert_screenplay_invariants_and_zero_prose_chrome(
         });
     }
 
-    // Pure-prose zero-script-chrome invariant:
+    // Pure-prose zero-script-search-scope invariant:
     if active_model.script_block_count() == 0 {
-        assert_ne!(
-            app.effective_right_drawer(),
-            RightDrawer::Script,
-            "step {step_idx} ({action:?}): pure prose doc must never render RightDrawer::Script"
-        );
         assert!(
             !SearchScopeChoice::is_script_only_mask(app.search.block_kind_mask),
             "step {step_idx} ({action:?}): pure prose doc left SearchPanelState stuck on script-only mask {:?}",

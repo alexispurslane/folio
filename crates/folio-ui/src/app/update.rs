@@ -210,14 +210,14 @@ impl FolioApp {
             Message::SetFocusFilter(_)
             | Message::StepFocusFilter(_)
             | Message::ClearFocusFilter
-            | Message::FocusSpeakerAtCaret => self.update_focus_filter(message),
+            | Message::FocusEntityAtCaret => self.update_focus_filter(message),
 
             Message::SelectionFormat(action) => self.update_selection_format(action),
             Message::BlockExport(action) => self.update_block_export(action),
             Message::VideoPlayer(action) => self.update_video_player(action),
             Message::BlockFlag(action) => self.handle_block_flag_action(action),
             Message::Metadata(action) => self.update_metadata_action(action),
-            Message::ScriptInspector(action) => self.update_script_inspector(action),
+            Message::EntitiesInspector(action) => self.update_entities_inspector(action),
             Message::SessionTimer(action) => self.update_session_timer(action),
             Message::SessionTimerTick => self.handle_session_timer_tick(),
 
@@ -1142,9 +1142,6 @@ impl FolioApp {
             }
             Message::SelectRightDrawer(drawer) => {
                 self.overlay.close_file_menu();
-                if drawer == RightDrawer::Script && !self.active_doc_has_script_blocks() {
-                    return self.focus_editor();
-                }
                 self.settings.panels.right_panel_open = true;
                 self.settings.right_drawer_tab = drawer;
                 self.persist_settings();
@@ -1152,9 +1149,6 @@ impl FolioApp {
             }
             Message::ToggleDrawer(drawer) => {
                 self.overlay.close_chrome_overlay();
-                if drawer == RightDrawer::Script && !self.active_doc_has_script_blocks() {
-                    return self.focus_editor();
-                }
                 if self.settings.panels.right_panel_open && self.settings.right_drawer_tab == drawer {
                     self.settings.panels.right_panel_open = false;
                     self.persist_settings();

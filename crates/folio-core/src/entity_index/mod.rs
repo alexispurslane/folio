@@ -10,7 +10,7 @@ mod matcher;
 mod rename;
 mod script;
 
-pub use matcher::ProseHitRaw;
+pub use matcher::{EntityFocusMatcher, ProseHitRaw, speaker_turn_canonical_name};
 pub use rename::{
     EntityRenameMatch, EntityRenamePlan, TextReplacement, find_entity_prose_mentions,
     plan_entity_rename, rename_entity_in_metadata, upsert_entity_in_metadata,

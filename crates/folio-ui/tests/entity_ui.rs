@@ -5,19 +5,26 @@
 
 use folio_core::{
     BlockData, DocPos, DocumentBuffer, DocumentMetadata, EditOrigin, EditorSession, EntityCategory,
-    EntityEntry, detect_active_entity_trigger,
+    EntityEntry, ScriptElementKind, detect_active_entity_trigger,
 };
 use folio_spell::{PersonalDictionary, SpellDictionary};
 use folio_typo::{
     AlignmentMode, FontLibrary, GlyphAtlas, ParagraphLayoutEngine, RasterMode, TypographyConfig,
 };
 use folio_ui::app::{
-    AUTOCOMPLETE_POPUP_ID, AutocompleteTrigger, FolioApp, FolioBootConfig, Message,
+    AUTOCOMPLETE_POPUP_ID, AutocompleteTrigger, EDIT_ENTITY_ALIASES_INPUT_ID,
+    EDIT_ENTITY_CASE_TOGGLE_ID, EDIT_ENTITY_CAT_CONCEPT_ID, EDIT_ENTITY_CAT_LOC_ID,
+    EDIT_ENTITY_MODAL_ID, EDIT_ENTITY_NAME_INPUT_ID, EDIT_ENTITY_SAVE_ID, ENTITIES_ADD_BTN_ID,
+    ENTITIES_FILTER_ALL_ID, ENTITIES_FILTER_CHARACTERS_ID, ENTITIES_FILTER_CONCEPTS_ID,
+    ENTITIES_FILTER_LOCATIONS_ID, ENTITIES_FILTER_TERMS_ID, ENTITIES_SCRIPT_TIMING_ID,
+    EntitiesInspectorAction,
+    FOCUS_FILTER_BAR_ID, FolioApp, FolioBootConfig, Message, RIGHT_TAB_ENTITIES_ID, RightDrawer,
 };
 use folio_ui::doc_widget::DocumentSignal;
 use folio_ui::render_list::{
     DocumentFrameParams, FocusDimmingMode, FocusFilter, FrameRenderResources, PaneSurface,
-    SpellFrameParams, UiBlockCache, VisibleLinkKind, VisibleLinkRect, build_document_frame,
+    SpellFrameParams, UiBlockCache, VisibleLinkKind, VisibleLinkRect, block_matches_focus_filter,
+    build_document_frame,
 };
 use folio_ui::theme::PaperTheme;
 use iced::{Settings as IcedSettings, Size};
@@ -334,4 +341,297 @@ fn inline_entity_autocomplete_offers_four_category_creation_and_respects_ef3_and
         );
         assert_eq!(doc.block_text(0), "Meet at [[Harbor Diner]]");
     });
+}
+
+fn click_widget_id(app: &mut FolioApp, widget_id: &'static str) {
+    let msgs: Vec<Message> = {
+        let mut sim = Simulator::with_size(
+            IcedSettings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        sim.click(iced_test::selector::id(widget_id))
+            .unwrap_or_else(|e| panic!("failed to click `{widget_id}`: {e:?}"));
+        sim.into_messages().collect()
+    };
+    for m in msgs {
+        let _ = app.update(m);
+    }
+}
+
+fn replace_active_doc_blocks(app: &mut FolioApp, blocks: Vec<BlockData>) {
+    let doc_id = app.inspect_ui_state().active_doc_id.expect("active doc");
+    let doc_handle = app.documents[&doc_id].doc.clone();
+    doc_handle.edit(EditOrigin::User, |doc| {
+        let mut iter = blocks.into_iter();
+        let first = iter.next().unwrap_or_else(|| BlockData::text(""));
+        doc.insert_block(0, first, DocPos::ZERO);
+        while doc.block_count() > 1 {
+            doc.delete_block(1, DocPos::ZERO);
+        }
+        for (idx, blk) in iter.enumerate() {
+            doc.insert_block(idx + 1, blk, DocPos::ZERO);
+        }
+    });
+    app.flush_background_workers_sync();
+}
+
+#[test]
+fn entities_inspector_renders_five_filter_pills_counts_occurrences_and_screenplay_timing() {
+    let (mut app, _dir) = boot_test_app();
+    let doc_id = app.inspect_ui_state().active_doc_id.expect("active doc");
+    let doc_handle = app.documents[&doc_id].doc.clone();
+    replace_active_doc_blocks(
+        &mut app,
+        vec![
+            BlockData::DocumentMetadata(Box::new(DocumentMetadata {
+                entities: vec![
+                    EntityEntry {
+                        canonical_name: "Harbor Diner".into(),
+                        category: EntityCategory::Location,
+                        aliases: Vec::new(),
+                        case_sensitive: false,
+                    },
+                    EntityEntry {
+                        canonical_name: "Entropy".into(),
+                        category: EntityCategory::Concept,
+                        aliases: Vec::new(),
+                        case_sensitive: false,
+                    },
+                    EntityEntry {
+                        canonical_name: "Qubit".into(),
+                        category: EntityCategory::Term,
+                        aliases: Vec::new(),
+                        case_sensitive: false,
+                    },
+                ],
+                ..DocumentMetadata::default()
+            })),
+            BlockData::text("Meet [[Captain Mara|Mara]] at Harbor Diner."),
+            BlockData::text("Captain Mara studies Entropy and Qubit."),
+        ],
+    );
+
+    let _ = app.update(Message::SelectRightDrawer(RightDrawer::Entities));
+    {
+        let mut sim = Simulator::with_size(
+            IcedSettings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(sim.find(iced_test::selector::id(RIGHT_TAB_ENTITIES_ID)).is_ok());
+        assert!(sim.find(iced_test::selector::id(ENTITIES_FILTER_ALL_ID)).is_ok());
+        assert!(sim.find(iced_test::selector::id(ENTITIES_FILTER_CHARACTERS_ID)).is_ok());
+        assert!(sim.find(iced_test::selector::id(ENTITIES_FILTER_LOCATIONS_ID)).is_ok());
+        assert!(sim.find(iced_test::selector::id(ENTITIES_FILTER_CONCEPTS_ID)).is_ok());
+        assert!(sim.find(iced_test::selector::id(ENTITIES_FILTER_TERMS_ID)).is_ok());
+        assert!(sim.find(iced_test::selector::id(ENTITIES_ADD_BTN_ID)).is_ok());
+        assert!(
+            sim.find(iced_test::selector::id(ENTITIES_SCRIPT_TIMING_ID)).is_err(),
+            "pure prose doc must not render screenplay timing band"
+        );
+        assert!(sim.find("4 entities").is_ok());
+        assert!(sim.find("Captain Mara").is_ok());
+        assert!(sim.find("Harbor Diner").is_ok());
+        assert!(sim.find("Entropy").is_ok());
+        assert!(sim.find("Qubit").is_ok());
+    }
+
+    // Filter to Terms -> only Qubit visible; filter back to Characters -> select Captain Mara.
+    click_widget_id(&mut app, ENTITIES_FILTER_TERMS_ID);
+    {
+        let mut sim = Simulator::with_size(
+            IcedSettings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(sim.find("Qubit").is_ok());
+        assert!(sim.find("Captain Mara").is_err());
+    }
+    click_widget_id(&mut app, ENTITIES_FILTER_CHARACTERS_ID);
+    click_widget_id(&mut app, "entity-row-0");
+    assert_eq!(app.selected_inspector_entity(), Some("Captain Mara"));
+    // Occurrence 0 is Tag in block 1, occurrence 1 is Prose in block 2.
+    click_widget_id(&mut app, "entity-occ-1");
+    assert_eq!(app.active_tab_cursor_and_mark().expect("cursor").0.block, 2);
+    click_widget_id(&mut app, "entity-occ-0");
+    assert_eq!(app.active_tab_cursor_and_mark().expect("cursor").0.block, 1);
+
+    // Add a SceneHeading -> screenplay timing stats band appears in Entities Inspector.
+    doc_handle.edit(EditOrigin::User, |doc| {
+        doc.insert_block(
+            3,
+            BlockData::script(ScriptElementKind::SceneHeading, "INT. HARBOR DINER - DAY"),
+            DocPos::new(1, 0),
+        );
+    });
+    app.flush_background_workers_sync();
+    {
+        let mut sim = Simulator::with_size(
+            IcedSettings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(
+            sim.find(iced_test::selector::id(ENTITIES_SCRIPT_TIMING_ID)).is_ok(),
+            "Entities Inspector must display screenplay timing stats when script_block_count > 0"
+        );
+    }
+}
+
+#[test]
+fn edit_entity_modal_adds_metadata_atomically_and_semantic_rename_preserves_custom_display_ef4() {
+    let (mut app, _dir) = boot_test_app();
+    let doc_id = app.inspect_ui_state().active_doc_id.expect("active doc");
+    let doc_handle = app.documents[&doc_id].doc.clone();
+    replace_active_doc_blocks(
+        &mut app,
+        vec![
+            BlockData::text("Meet [[OldName|Custom]] at dusk."),
+            BlockData::text("OldName waits quietly."),
+            BlockData::text("Unrelated paragraph."),
+        ],
+    );
+    let _ = app.update(Message::SelectRightDrawer(RightDrawer::Entities));
+
+    // 1. Click "+ Add", create Location "Harbor" with alias "the docks" and case-sensitive = true.
+    click_widget_id(&mut app, ENTITIES_ADD_BTN_ID);
+    assert!(app.is_edit_entity_modal_open());
+    {
+        let mut sim = Simulator::with_size(
+            IcedSettings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(sim.find(iced_test::selector::id(EDIT_ENTITY_MODAL_ID)).is_ok());
+        assert!(sim.find(iced_test::selector::id(EDIT_ENTITY_NAME_INPUT_ID)).is_ok());
+        assert!(sim.find(iced_test::selector::id(EDIT_ENTITY_ALIASES_INPUT_ID)).is_ok());
+        assert!(sim.find(iced_test::selector::id(EDIT_ENTITY_CASE_TOGGLE_ID)).is_ok());
+    }
+    let _ = app.update(Message::EntitiesInspector(
+        EntitiesInspectorAction::NameChanged("Harbor".into()),
+    ));
+    click_widget_id(&mut app, EDIT_ENTITY_CAT_LOC_ID);
+    let _ = app.update(Message::EntitiesInspector(
+        EntitiesInspectorAction::AliasesChanged("the docks, pier".into()),
+    ));
+    let _ = app.update(Message::EntitiesInspector(
+        EntitiesInspectorAction::CaseSensitiveToggled(true),
+    ));
+    click_widget_id(&mut app, EDIT_ENTITY_SAVE_ID);
+    app.flush_background_workers_sync();
+    assert!(!app.is_edit_entity_modal_open());
+
+    doc_handle.read(|doc| {
+        assert_eq!(doc.metadata_block_index(), Some(0));
+        let meta = doc.document_metadata().expect("auto-inserted metadata");
+        assert_eq!(meta.entities.len(), 1);
+        assert_eq!(meta.entities[0].canonical_name, "Harbor");
+        assert_eq!(meta.entities[0].category, EntityCategory::Location);
+        assert_eq!(meta.entities[0].aliases, vec!["the docks", "pier"]);
+        assert!(meta.entities[0].case_sensitive);
+    });
+
+    // Single Undo removes the auto-inserted metadata block cleanly.
+    let _ = app.update(Message::ContextUndo);
+    app.flush_background_workers_sync();
+    doc_handle.read(|doc| assert!(!doc.has_metadata_block()));
+
+    // 2. EF4: Semantic Rename of OldName -> NewName via EditEntity modal preserves Custom display!
+    let _ = app.update(Message::EntitiesInspector(EntitiesInspectorAction::OpenEdit(
+        "OldName".into(),
+    )));
+    let _ = app.update(Message::EntitiesInspector(
+        EntitiesInspectorAction::NameChanged("NewName".into()),
+    ));
+    click_widget_id(&mut app, EDIT_ENTITY_CAT_CONCEPT_ID);
+    let _ = app.update(Message::EntitiesInspector(
+        EntitiesInspectorAction::AliasesChanged("AliasOne".into()),
+    ));
+    click_widget_id(&mut app, EDIT_ENTITY_SAVE_ID);
+    app.flush_background_workers_sync();
+
+    doc_handle.read(|doc| {
+        assert_eq!(doc.metadata_block_index(), Some(0));
+        assert_eq!(
+            doc.block_text(1),
+            "Meet [[NewName|Custom]] at dusk.",
+            "EF4: Semantic Rename must update target while preserving Custom display text"
+        );
+        assert_eq!(
+            doc.block_text(2),
+            "OldName waits quietly.",
+            "unchecked plain-prose mention stays untouched by default"
+        );
+        let meta = doc.document_metadata().expect("metadata saved");
+        assert_eq!(meta.entities[0].canonical_name, "NewName");
+        assert_eq!(meta.entities[0].category, EntityCategory::Concept);
+        assert_eq!(meta.entities[0].aliases, vec!["AliasOne"]);
+    });
+
+    // Single atomic Undo reverts BOTH the [[NewName|Custom]] rename AND auto-inserted metadata!
+    let _ = app.update(Message::ContextUndo);
+    app.flush_background_workers_sync();
+    doc_handle.read(|doc| {
+        assert!(!doc.has_metadata_block());
+        assert_eq!(doc.block_text(0), "Meet [[OldName|Custom]] at dusk.");
+    });
+}
+
+#[test]
+fn entity_focus_pass_dims_non_matching_blocks_across_prose_aliases_and_screenplay() {
+    let (mut app, _dir) = boot_test_app();
+    let doc_id = app.inspect_ui_state().active_doc_id.expect("active doc");
+    let doc_handle = app.documents[&doc_id].doc.clone();
+    replace_active_doc_blocks(
+        &mut app,
+        vec![
+            BlockData::DocumentMetadata(Box::new(DocumentMetadata {
+                entities: vec![EntityEntry {
+                    canonical_name: "Valen".into(),
+                    category: EntityCategory::Character,
+                    aliases: vec!["Captain V".into()],
+                    case_sensitive: false,
+                }],
+                ..DocumentMetadata::default()
+            })),
+            BlockData::text("Meet [[Valen|The Captain]] at dawn."),
+            BlockData::text("Quiet harbor with empty boats."),
+            BlockData::text("Captain V checks the compass."),
+            BlockData::script(ScriptElementKind::Character, "VALEN"),
+            BlockData::script(ScriptElementKind::Dialogue, "Cast off now."),
+        ],
+    );
+
+    let filter = FocusFilter::Entity {
+        canonical_name: "Valen".into(),
+    };
+    let snap = doc_handle.snapshot();
+    assert!(block_matches_focus_filter(&snap, 1, &filter));
+    assert!(!block_matches_focus_filter(&snap, 2, &filter));
+    assert!(block_matches_focus_filter(&snap, 3, &filter));
+    assert!(block_matches_focus_filter(&snap, 4, &filter));
+    assert!(block_matches_focus_filter(&snap, 5, &filter));
+
+    // FocusEntityAtCaret on [[Valen|The Captain]] activates Entity Focus Pass and steps cleanly.
+    app.set_active_cursor_and_mark(DocPos::new(1, 8), None);
+    let _ = app.update(Message::FocusEntityAtCaret);
+    assert_eq!(app.active_focus_filter(), filter);
+    {
+        let mut sim = Simulator::with_size(
+            IcedSettings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(sim.find(iced_test::selector::id(FOCUS_FILTER_BAR_ID)).is_ok());
+        assert!(sim.find("Valen (3 mentions)").is_ok());
+    }
+
+    // Step Next jumps from block 1 -> block 3 (alias mention) -> block 5 (Dialogue) -> block 1.
+    let _ = app.update(Message::StepFocusFilter(1));
+    assert_eq!(app.active_tab_cursor_and_mark().expect("cursor").0.block, 3);
+    let _ = app.update(Message::StepFocusFilter(1));
+    assert_eq!(app.active_tab_cursor_and_mark().expect("cursor").0.block, 5);
+    let _ = app.update(Message::StepFocusFilter(1));
+    assert_eq!(app.active_tab_cursor_and_mark().expect("cursor").0.block, 1);
 }

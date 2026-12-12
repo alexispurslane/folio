@@ -748,22 +748,16 @@ impl FolioApp {
         self.overlay.is_session_timer_popover()
     }
 
-    /// Returns the active pane's ephemeral `FocusFilter` (`None`, `Speaker`, or `Flags`).
+    /// Returns the active pane's ephemeral `FocusFilter` (`None`, `Entity`, or `Flags`).
     pub fn active_focus_filter(&self) -> crate::render_list::FocusFilter {
         self.active_tab_model()
             .map(|t| t.focus_filter.clone())
             .unwrap_or_default()
     }
 
-    /// Returns the effective right drawer rendered for the active document (never `Script` on pure prose).
+    /// Returns the effective right drawer rendered for the active document.
     pub fn effective_right_drawer(&self) -> super::RightDrawer {
-        if self.settings.right_drawer_tab == super::RightDrawer::Script
-            && !self.active_doc_has_script_blocks()
-        {
-            super::RightDrawer::DocumentCitations
-        } else {
-            self.settings.right_drawer_tab
-        }
+        self.settings.right_drawer_tab
     }
 
     /// Returns the active document's `O(1)` screenplay block count.

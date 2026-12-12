@@ -6,8 +6,8 @@
 
 use super::{
     AutocompleteState, BlockDragState, BlockMenuState, CitationEditorState, ContextMenuState,
-    DraggedTab, FileMenuSubmenu, FolioApp, InsertPickerState, KillRingPickerState, Message,
-    RenameCharacterModalState, block_export, margin_comments, palette_view,
+    DraggedTab, EditEntityModalState, FileMenuSubmenu, FolioApp, InsertPickerState,
+    KillRingPickerState, Message, block_export, margin_comments, palette_view,
 };
 use iced::Task;
 
@@ -21,7 +21,7 @@ pub(crate) enum ActiveOverlay {
     FileMenu(FileMenuSubmenu),
     CommandPalette(palette_view::CommandPaletteState),
     CitationEditor(Box<CitationEditorState>),
-    RenameCharacter(Box<RenameCharacterModalState>),
+    EditEntity(Box<EditEntityModalState>),
     SessionTimerPopover,
     KillRingPicker(KillRingPickerState),
     ContextMenu(Box<ContextMenuState>),
@@ -63,8 +63,8 @@ impl ActiveOverlay {
         matches!(self, Self::CitationEditor(_))
     }
 
-    pub(super) fn is_rename_character(&self) -> bool {
-        matches!(self, Self::RenameCharacter(_))
+    pub(super) fn is_edit_entity(&self) -> bool {
+        matches!(self, Self::EditEntity(_))
     }
 
     pub(super) fn is_session_timer_popover(&self) -> bool {
@@ -125,7 +125,7 @@ impl ActiveOverlay {
                 | Self::FileMenu(_)
                 | Self::CommandPalette(_)
                 | Self::CitationEditor(_)
-                | Self::RenameCharacter(_)
+                | Self::EditEntity(_)
                 | Self::SessionTimerPopover
                 | Self::KillRingPicker(_)
         )
@@ -198,24 +198,24 @@ impl ActiveOverlay {
         }
     }
 
-    pub(super) fn as_rename_character(&self) -> Option<&RenameCharacterModalState> {
+    pub(super) fn as_edit_entity(&self) -> Option<&EditEntityModalState> {
         match self {
-            Self::RenameCharacter(s) => Some(s),
+            Self::EditEntity(s) => Some(s),
             _ => None,
         }
     }
 
-    pub(super) fn as_rename_character_mut(&mut self) -> Option<&mut RenameCharacterModalState> {
+    pub(super) fn as_edit_entity_mut(&mut self) -> Option<&mut EditEntityModalState> {
         match self {
-            Self::RenameCharacter(s) => Some(s),
+            Self::EditEntity(s) => Some(s),
             _ => None,
         }
     }
 
-    pub(super) fn take_rename_character(&mut self) -> Option<RenameCharacterModalState> {
-        if self.is_rename_character() {
+    pub(super) fn take_edit_entity(&mut self) -> Option<EditEntityModalState> {
+        if self.is_edit_entity() {
             match std::mem::take(self) {
-                Self::RenameCharacter(s) => Some(*s),
+                Self::EditEntity(s) => Some(*s),
                 _ => None,
             }
         } else {
@@ -223,8 +223,8 @@ impl ActiveOverlay {
         }
     }
 
-    pub(super) fn close_rename_character(&mut self) {
-        if self.is_rename_character() {
+    pub(super) fn close_edit_entity(&mut self) {
+        if self.is_edit_entity() {
             *self = Self::None;
         }
     }
@@ -582,7 +582,7 @@ impl FolioApp {
             | ActiveOverlay::FileMenu(_)
             | ActiveOverlay::CommandPalette(_)
             | ActiveOverlay::CitationEditor(_)
-            | ActiveOverlay::RenameCharacter(_)
+            | ActiveOverlay::EditEntity(_)
             | ActiveOverlay::SessionTimerPopover
             | ActiveOverlay::KillRingPicker(_)
             | ActiveOverlay::ContextMenu(_)

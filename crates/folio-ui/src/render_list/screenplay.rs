@@ -5,8 +5,8 @@
 use super::decorations::GlyphDrawStyle;
 use super::{BlockPassState, FocusFilter, FrameContext, ProsePlacement, VisibleBlockRect};
 use folio_core::{
-    Block, BlockData, BlockFlags, CitationToken, DocPos, DocumentSnapshot, MeasuredHeightEntry,
-    ScriptElementKind, canonical_character_name,
+    Block, BlockFlags, CitationToken, DocPos, DocumentSnapshot, MeasuredHeightEntry,
+    ScriptElementKind,
 };
 use folio_typo::{
     AlignmentMode, DualDialoguePair, PositionedParagraph, Rect, TypographyConfig,
@@ -36,12 +36,9 @@ pub fn block_matches_focus_filter(
             }
             flags.intersects(*mask)
         }
-        FocusFilter::Speaker { canonical_name } => {
-            let (target, _) = canonical_character_name(canonical_name);
-            if target.is_empty() {
-                return false;
-            }
-            speaker_turn_canonical_name(doc, block_idx).is_some_and(|name| name == target)
+        FocusFilter::Entity { canonical_name } => {
+            folio_core::EntityFocusMatcher::from_snapshot(doc, canonical_name)
+                .matches_block(doc, block_idx)
         }
     }
 }
@@ -49,46 +46,7 @@ pub fn block_matches_focus_filter(
 /// Returns the canonical uppercase speaker name for the dialogue turn containing `block_idx`
 /// (`Character`, `Parenthetical`, or `Dialogue`), or `None` outside a dialogue turn.
 pub(crate) fn speaker_turn_canonical_name(doc: &DocumentSnapshot, block_idx: usize) -> Option<String> {
-    if block_idx >= doc.block_count() {
-        return None;
-    }
-    let data = &doc.block(block_idx).data;
-    match data {
-        BlockData::Script {
-            kind: ScriptElementKind::Character,
-            ..
-        } => {
-            let raw = data.editable_text();
-            let (canon, _) = canonical_character_name(&raw);
-            (!canon.is_empty()).then_some(canon)
-        }
-        BlockData::Script {
-            kind: ScriptElementKind::Parenthetical | ScriptElementKind::Dialogue,
-            ..
-        } => {
-            let mut cur = block_idx;
-            while cur > 0 {
-                cur -= 1;
-                match &doc.block(cur).data {
-                    BlockData::Script {
-                        kind: ScriptElementKind::Character,
-                        ..
-                    } => {
-                        let raw = doc.block(cur).data.editable_text();
-                        let (canon, _) = canonical_character_name(&raw);
-                        return (!canon.is_empty()).then_some(canon);
-                    }
-                    BlockData::Script {
-                        kind: ScriptElementKind::Parenthetical | ScriptElementKind::Dialogue,
-                        ..
-                    } => continue,
-                    _ => return None,
-                }
-            }
-            None
-        }
-        _ => None,
-    }
+    folio_core::speaker_turn_canonical_name(doc, block_idx)
 }
 
 /// Shifts every visual line of `laid` flush to the right edge of `measure_px`, keeping glyphs,

@@ -51,12 +51,12 @@ pub struct GpuQuad {
     pub _pad: [u32; 3],
 }
 
-/// Ephemeral per-pane canvas focus filter isolating one screenplay speaker or block flag set.
+/// Ephemeral per-pane canvas focus filter isolating one indexed entity or block flag set.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum FocusFilter {
     #[default]
     None,
-    Speaker {
+    Entity {
         canonical_name: String,
     },
     Flags(BlockFlags),

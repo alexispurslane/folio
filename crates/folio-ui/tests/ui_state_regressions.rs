@@ -3203,39 +3203,31 @@ fn script_index_worker_restores_doc_id_after_script_prose_script_tab_roundtrip()
 }
 
 #[test]
-fn right_drawer_script_tab_persists_in_settings_json_without_rendering_on_pure_prose() {
+fn right_drawer_entities_tab_persists_in_settings_json_and_migrates_legacy_script_drawer() {
     use folio_ui::RightDrawer;
     use folio_ui::settings::AppSettings;
 
     let tmp = TempDir::new().expect("tempdir");
     let settings_path = tmp.path().join("settings.json");
-    let doc_path = tmp.path().join("script.md");
+    let doc_path = tmp.path().join("prose.md");
     fs::write(&doc_path, "# Draft\n\nBody.").expect("write doc");
     let mut app = boot_test_app(settings_path.clone(), vec![doc_path]);
     let pane = app.workspace.focused_pane;
 
-    // Pure prose ignores SelectRightDrawer(Script).
-    let _ = app.update(Message::SelectRightDrawer(RightDrawer::Script));
-    assert_ne!(app.effective_right_drawer(), RightDrawer::Script);
-
-    // After inserting a screenplay block, Script tab activates and persists cleanly to settings.json.
-    let _ = app.update(Message::InsertBlockType(pane, 1, BlockType::SceneHeading));
-    let _ = app.update(Message::SelectRightDrawer(RightDrawer::Script));
-    assert_eq!(app.effective_right_drawer(), RightDrawer::Script);
+    // Unified Entities tab works on pure prose and persists cleanly to settings.json.
+    let _ = app.update(Message::SelectRightDrawer(RightDrawer::Entities));
+    assert_eq!(app.effective_right_drawer(), RightDrawer::Entities);
     let on_disk = AppSettings::load_from_path(&settings_path);
-    assert_eq!(
-        on_disk.right_drawer_tab,
-        RightDrawer::Script,
-        "migrate_legacy_drawer_json must preserve persisted RightDrawer::Script"
-    );
+    assert_eq!(on_disk.right_drawer_tab, RightDrawer::Entities);
 
-    // Switching to a pure-prose tab must never render RightDrawer::Script.
+    // Legacy settings.json containing `"Script"` deserializes into `RightDrawer::Entities`.
+    let legacy_json = r#"{"right_drawer_tab":"Script"}"#;
+    let legacy: AppSettings = serde_json::from_str(legacy_json).expect("deserialize legacy Script");
+    assert_eq!(legacy.right_drawer_tab, RightDrawer::Entities);
+
+    // Switching tabs keeps RightDrawer::Entities active across pure prose tabs too.
     let _ = app.update(Message::NewTabInPane(pane));
-    assert_ne!(
-        app.effective_right_drawer(),
-        RightDrawer::Script,
-        "pure prose tab must fall back away from RightDrawer::Script"
-    );
+    assert_eq!(app.effective_right_drawer(), RightDrawer::Entities);
 }
 
 #[test]

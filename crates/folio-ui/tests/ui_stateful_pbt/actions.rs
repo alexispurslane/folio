@@ -934,7 +934,7 @@ fn arb_chrome_action() -> impl Strategy<Value = UiAction> {
         2 => prop_oneof![
             Just(RightDrawer::DocumentCitations),
             Just(RightDrawer::AllBookmarks),
-            Just(RightDrawer::Script),
+            Just(RightDrawer::Entities),
         ]
         .prop_map(UiAction::SelectRightDrawer),
         2 => prop_oneof![

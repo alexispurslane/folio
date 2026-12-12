@@ -1,8 +1,11 @@
 //! Merged `LeftmostLongest` whole-word Aho-Corasick dictionary and Pass B plain-prose
 //! scanner skipping `[[...]]` tags and screenplay `Character`/`SceneHeading` cues.
 
-use crate::document::{Block, BlockData, EntityCategory, ScriptElementKind};
+use crate::document::{
+    Block, BlockData, DocumentMetadata, DocumentSnapshot, EntityCategory, ScriptElementKind,
+};
 use crate::markdown::parse_entity_tags;
+use super::script::{canonical_character_name, parse_scene_heading};
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use std::collections::HashMap;
 use std::ops::Range;
@@ -303,5 +306,187 @@ fn fnv1a_byte(hash: &mut u64, byte: u8) {
 fn fnv1a_str(hash: &mut u64, s: &str) {
     for &b in s.as_bytes() {
         fnv1a_byte(hash, b);
+    }
+}
+
+/// Single-entity `O(viewport)` matcher used by Entity Focus Pass to dim non-matching blocks
+/// across screenplay dialogue turns, scene headings, `[[Target|Display]]` tags, and plain-prose
+/// mentions (including `aliases` and `case_sensitive` from `DocumentMetadata::entities`).
+pub struct EntityFocusMatcher {
+    dict: EntityDictionary,
+    case_sensitive: bool,
+    exact_terms: Vec<String>,
+    lower_terms: Vec<String>,
+    upper_script_keys: Vec<String>,
+}
+
+impl EntityFocusMatcher {
+    /// Builds a matcher for `canonical_name`, enriching it with `aliases` and `case_sensitive`
+    /// from `doc`'s leading `DocumentMetadata` block when present.
+    pub fn from_snapshot(doc: &DocumentSnapshot, canonical_name: &str) -> Self {
+        let meta = (doc.block_count() > 0).then(|| &doc.block(0).data).and_then(|d| match d {
+            BlockData::DocumentMetadata(m) => Some(m.as_ref()),
+            _ => None,
+        });
+        Self::new(canonical_name, meta)
+    }
+
+    /// Builds a matcher for `canonical_name` using optional `metadata` for aliases and case rules.
+    pub fn new(canonical_name: &str, metadata: Option<&DocumentMetadata>) -> Self {
+        let trimmed = canonical_name.trim();
+        let meta_entry = metadata.and_then(|m| find_metadata_entity(m, trimmed));
+        let (canon, aliases, case_sensitive) = match meta_entry {
+            Some(e) => (
+                e.canonical_name.trim().to_owned(),
+                e.aliases.clone(),
+                e.case_sensitive,
+            ),
+            None => (trimmed.to_owned(), Vec::new(), false),
+        };
+        let mut exact_terms = Vec::with_capacity(1 + aliases.len());
+        let mut lower_terms = Vec::with_capacity(1 + aliases.len());
+        let mut upper_script_keys = Vec::with_capacity(1 + aliases.len());
+        for raw in std::iter::once(canon.as_str()).chain(aliases.iter().map(String::as_str)) {
+            let t = raw.trim();
+            if t.is_empty() {
+                continue;
+            }
+            exact_terms.push(t.to_owned());
+            lower_terms.push(t.to_lowercase());
+            let (up, _) = canonical_character_name(t);
+            if !up.is_empty() && !upper_script_keys.contains(&up) {
+                upper_script_keys.push(up);
+            }
+        }
+        let dict = if canon.is_empty() {
+            EntityDictionary::build(&[])
+        } else {
+            EntityDictionary::build(&[EntityDictSpec {
+                entity_idx: 0,
+                canonical_name: canon,
+                category: EntityCategory::Character,
+                aliases,
+                case_sensitive,
+            }])
+        };
+        Self {
+            dict,
+            case_sensitive,
+            exact_terms,
+            lower_terms,
+            upper_script_keys,
+        }
+    }
+
+    fn matches_name(&self, candidate: &str) -> bool {
+        let trimmed = candidate.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if self.case_sensitive {
+            self.exact_terms.iter().any(|t| t == trimmed)
+        } else {
+            let low = trimmed.to_lowercase();
+            self.lower_terms.iter().any(|t| t == &low)
+        }
+    }
+
+    /// Returns `true` when `doc.block(block_idx)` belongs to this entity via screenplay turn,
+    /// scene heading, `[[Entity]]` tag, or whole-word plain-prose mention.
+    pub fn matches_block(&self, doc: &DocumentSnapshot, block_idx: usize) -> bool {
+        if block_idx >= doc.block_count() || self.exact_terms.is_empty() {
+            return false;
+        }
+        let blk = doc.block(block_idx);
+        if let Some(speaker) = speaker_turn_canonical_name(doc, block_idx)
+            && self.upper_script_keys.iter().any(|k| k == &speaker)
+        {
+            return true;
+        }
+        if matches!(
+            blk.data,
+            BlockData::Script {
+                kind: ScriptElementKind::SceneHeading,
+                ..
+            }
+        ) {
+            let raw = blk.data.editable_text();
+            let (_, loc, _) = parse_scene_heading(&raw);
+            if !loc.is_empty() && self.upper_script_keys.iter().any(|k| k == &loc) {
+                return true;
+            }
+        }
+        if blk.data.contains_entity_tag_start() {
+            let raw = blk.data.editable_text();
+            for tag in parse_entity_tags(&raw) {
+                if let Some(target) = raw.get(tag.target_range)
+                    && self.matches_name(target)
+                {
+                    return true;
+                }
+            }
+        }
+        !self.dict.eval_block(blk).is_empty()
+    }
+}
+
+fn find_metadata_entity<'a>(
+    meta: &'a DocumentMetadata,
+    trimmed: &str,
+) -> Option<&'a crate::document::EntityEntry> {
+    let needle = trimmed.to_lowercase();
+    meta.entities.iter().find(|e| {
+        e.canonical_name.trim() == trimmed
+            || (!e.case_sensitive && e.canonical_name.trim().to_lowercase() == needle)
+            || e.aliases.iter().any(|a| {
+                let at = a.trim();
+                (e.case_sensitive && at == trimmed)
+                    || (!e.case_sensitive && at.to_lowercase() == needle)
+            })
+    })
+}
+
+/// Returns the canonical uppercase speaker name for the dialogue turn containing `block_idx`
+/// (`Character`, `Parenthetical`, or `Dialogue`), or `None` outside a dialogue turn.
+pub fn speaker_turn_canonical_name(doc: &DocumentSnapshot, block_idx: usize) -> Option<String> {
+    if block_idx >= doc.block_count() {
+        return None;
+    }
+    let data = &doc.block(block_idx).data;
+    match data {
+        BlockData::Script {
+            kind: ScriptElementKind::Character,
+            ..
+        } => {
+            let raw = data.editable_text();
+            let (canon, _) = canonical_character_name(&raw);
+            (!canon.is_empty()).then_some(canon)
+        }
+        BlockData::Script {
+            kind: ScriptElementKind::Parenthetical | ScriptElementKind::Dialogue,
+            ..
+        } => {
+            let mut cur = block_idx;
+            while cur > 0 {
+                cur -= 1;
+                match &doc.block(cur).data {
+                    BlockData::Script {
+                        kind: ScriptElementKind::Character,
+                        ..
+                    } => {
+                        let raw = doc.block(cur).data.editable_text();
+                        let (canon, _) = canonical_character_name(&raw);
+                        return (!canon.is_empty()).then_some(canon);
+                    }
+                    BlockData::Script {
+                        kind: ScriptElementKind::Parenthetical | ScriptElementKind::Dialogue,
+                        ..
+                    } => continue,
+                    _ => return None,
+                }
+            }
+            None
+        }
+        _ => None,
     }
 }

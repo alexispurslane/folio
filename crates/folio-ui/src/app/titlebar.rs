@@ -122,8 +122,8 @@ impl FolioApp {
             } else {
                 empty_slot()
             },
-            if let Some(ren) = self.overlay.as_rename_character() {
-                self.view_rename_character_modal(ren)
+            if let Some(modal) = self.overlay.as_edit_entity() {
+                self.view_edit_entity_modal(modal)
             } else {
                 empty_slot()
             },

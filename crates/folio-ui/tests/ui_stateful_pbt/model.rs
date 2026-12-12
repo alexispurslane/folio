@@ -2137,9 +2137,6 @@ impl ReferenceUiModel {
     }
 
     pub fn set_right_drawer(&mut self, drawer: RightDrawer) {
-        if drawer == RightDrawer::Script && !self.active_doc().has_script_blocks() {
-            return;
-        }
         self.settings.panels.right_panel_open = true;
         self.settings.right_drawer_tab = drawer;
     }
@@ -2219,10 +2216,8 @@ impl ReferenceUiModel {
             PanelTarget::Library => self.toggle_library_filter_target(LibraryFilter::All),
             PanelTarget::Bookmarks => self.toggle_library_filter_target(LibraryFilter::Bookmarks),
             PanelTarget::History => self.toggle_library_filter_target(LibraryFilter::History),
-            PanelTarget::Script => {
-                if self.active_doc().has_script_blocks() {
-                    self.toggle_right_drawer_target(RightDrawer::Script);
-                }
+            PanelTarget::Entities => {
+                self.toggle_right_drawer_target(RightDrawer::Entities);
             }
         }
     }

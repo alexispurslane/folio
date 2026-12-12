@@ -19,8 +19,9 @@ use folio_ui::app::{
     MARGIN_COMMENT_EDITOR_ID, MARGIN_COMMENT_INPUT_ID, METADATA_CARD_ID,
     METADATA_FIELD_ABSTRACT_ID, METADATA_FIELD_AFFILIATION_ID, METADATA_FIELD_CONTACT_ID,
     METADATA_FIELD_CREDIT_ID, METADATA_FIELD_DRAFT_ID, METADATA_TOGGLE_SECONDARY_ID, Message,
-    RENAME_CHARACTER_MODAL_ID, RIGHT_TAB_SCRIPT_ID, RightDrawer, SCRIPT_SUBTAB_CAST_ID,
-    SCRIPT_SUBTAB_LOCATIONS_ID, SEARCH_BLOCK_SCOPE_TRIGGER_ID,
+    EDIT_ENTITY_MODAL_ID, ENTITIES_ADD_BTN_ID, ENTITIES_FILTER_ALL_ID,
+    ENTITIES_FILTER_CHARACTERS_ID, ENTITIES_FILTER_CONCEPTS_ID, ENTITIES_FILTER_LOCATIONS_ID,
+    ENTITIES_FILTER_TERMS_ID, RIGHT_TAB_ENTITIES_ID, RightDrawer, SEARCH_BLOCK_SCOPE_TRIGGER_ID,
     SELECTION_LINK_BUTTON_ID, SELECTION_LINK_INPUT_ID, SELECTION_TOOLBAR_ID,
     SESSION_TIMER_POPOVER_ID, STATUS_SESSION_TIMER_TRIGGER_ID, SettingsTab,
 };
@@ -395,7 +396,7 @@ fn dismiss_overlays_via_ui(app: &mut FolioApp) {
     if app.is_command_palette_open()
         || app.inspect_ui_state().overlays.file_menu_open
         || app.is_session_timer_popover_open()
-        || app.is_rename_character_modal_open()
+        || app.is_edit_entity_modal_open()
         || app.active_autocomplete_snapshot().is_some()
     {
         send_key_through_view(
@@ -667,11 +668,10 @@ fn assert_iced_hud_and_sidebars(
         snap.panels.right_panel_open
     );
     if snap.panels.right_panel_open {
-        assert_eq!(
-            sim.find(iced_test::selector::id(RIGHT_TAB_SCRIPT_ID))
+        assert!(
+            sim.find(iced_test::selector::id(RIGHT_TAB_ENTITIES_ID))
                 .is_ok(),
-            app.active_doc_script_block_count() > 0,
-            "step {step}: right-tab-script presence must match script_block_count > 0"
+            "step {step}: unified right-tab-entities must always render when right panel is open"
         );
     }
     assert_eq!(
@@ -1088,7 +1088,7 @@ fn run_sidebar_and_editor_interaction(
             let tab_id = match drawer {
                 RightDrawer::DocumentCitations => "inspector-tab-citations",
                 RightDrawer::AllBookmarks => "inspector-tab-library",
-                RightDrawer::Script => folio_ui::app::RIGHT_TAB_SCRIPT_ID,
+                RightDrawer::Entities => folio_ui::app::RIGHT_TAB_ENTITIES_ID,
             };
             click_id_through_view(app, tab_id).expect("click right sources tab");
             assert_eq!(app.inspect_ui_state().right_drawer_tab, *drawer);
@@ -1877,58 +1877,57 @@ fn run_verify_script_inspector_tab(app: &mut FolioApp, step: usize) {
     if !app.inspect_ui_state().panels.right_panel_open {
         click_id_through_view(app, "titlebar-toggle-right-panel").expect("open right sidebar");
     }
-    if app.active_doc_script_block_count() == 0 {
-        let mut sim = build_sim(app);
-        assert!(
-            sim.find(iced_test::selector::id(RIGHT_TAB_SCRIPT_ID)).is_err(),
-            "step {step}: pure prose doc must NOT render {RIGHT_TAB_SCRIPT_ID}"
-        );
-        return;
-    }
     app.flush_background_workers_sync();
-    click_id_through_view(app, RIGHT_TAB_SCRIPT_ID).expect("click right-tab-script");
-    assert_eq!(app.inspect_ui_state().right_drawer_tab, RightDrawer::Script);
+    click_id_through_view(app, RIGHT_TAB_ENTITIES_ID).expect("click right-tab-entities");
+    assert_eq!(app.inspect_ui_state().right_drawer_tab, RightDrawer::Entities);
     {
         let mut sim = build_sim(app);
-        assert!(
-            sim.find(iced_test::selector::id(SCRIPT_SUBTAB_CAST_ID)).is_ok(),
-            "step {step}: Script Inspector must render Cast subtab"
-        );
-        assert!(
-            sim.find(iced_test::selector::id(SCRIPT_SUBTAB_LOCATIONS_ID))
-                .is_ok(),
-            "step {step}: Script Inspector must render Locations subtab"
-        );
-    }
-    click_id_through_view(app, SCRIPT_SUBTAB_LOCATIONS_ID).expect("click Locations subtab");
-    click_id_through_view(app, SCRIPT_SUBTAB_CAST_ID).expect("click Cast subtab");
-    if build_sim(app)
-        .find(iced_test::selector::id("script-cast-rename-0"))
-        .is_ok()
-    {
-        click_id_through_view(app, "script-cast-rename-0")
-            .expect("open Change Character Name modal from Cast");
-        assert!(
-            app.is_rename_character_modal_open(),
-            "step {step}: clicking Cast Rename must open ActiveOverlay::RenameCharacter"
-        );
-        {
-            let mut sim = build_sim(app);
+        for pill in [
+            ENTITIES_FILTER_ALL_ID,
+            ENTITIES_FILTER_CHARACTERS_ID,
+            ENTITIES_FILTER_LOCATIONS_ID,
+            ENTITIES_FILTER_CONCEPTS_ID,
+            ENTITIES_FILTER_TERMS_ID,
+            ENTITIES_ADD_BTN_ID,
+        ] {
             assert!(
-                sim.find(iced_test::selector::id(RENAME_CHARACTER_MODAL_ID))
-                    .is_ok(),
-                "step {step}: rendered view must show `{RENAME_CHARACTER_MODAL_ID}`"
+                sim.find(iced_test::selector::id(pill)).is_ok(),
+                "step {step}: Entities Inspector must render `{pill}`"
             );
         }
-        send_key_through_view(
-            app,
-            key_press_named(keyboard::key::Named::Escape, keyboard::Modifiers::empty()),
-        );
+    }
+    click_id_through_view(app, ENTITIES_FILTER_LOCATIONS_ID).expect("click Locations pill");
+    click_id_through_view(app, ENTITIES_FILTER_CHARACTERS_ID).expect("click Characters pill");
+    click_id_through_view(app, ENTITIES_FILTER_ALL_ID).expect("click All pill");
+    let modal_trigger = if build_sim(app)
+        .find(iced_test::selector::id("entity-edit-0"))
+        .is_ok()
+    {
+        "entity-edit-0"
+    } else {
+        ENTITIES_ADD_BTN_ID
+    };
+    click_id_through_view(app, modal_trigger).expect("open EditEntity modal");
+    assert!(
+        app.is_edit_entity_modal_open(),
+        "step {step}: clicking `{modal_trigger}` must open ActiveOverlay::EditEntity"
+    );
+    {
+        let mut sim = build_sim(app);
         assert!(
-            !app.is_rename_character_modal_open(),
-            "step {step}: Escape must dismiss RenameCharacter modal"
+            sim.find(iced_test::selector::id(EDIT_ENTITY_MODAL_ID))
+                .is_ok(),
+            "step {step}: rendered view must show `{EDIT_ENTITY_MODAL_ID}`"
         );
     }
+    send_key_through_view(
+        app,
+        key_press_named(keyboard::key::Named::Escape, keyboard::Modifiers::empty()),
+    );
+    assert!(
+        !app.is_edit_entity_modal_open(),
+        "step {step}: Escape must dismiss EditEntity modal"
+    );
 }
 
 fn run_verify_search_block_scope_dropdown(app: &mut FolioApp, step: usize) {
@@ -2022,10 +2021,10 @@ fn run_drive_speaker_focus_pass(app: &mut FolioApp, step: usize) {
         })
         .expect("multi-turn Character block exists");
     app.set_active_cursor_and_mark(DocPos::new(char_idx, 0), None);
-    let _ = app.update(Message::FocusSpeakerAtCaret);
+    let _ = app.update(Message::FocusEntityAtCaret);
     assert!(
         !app.active_focus_filter().is_none(),
-        "step {step}: FocusSpeakerAtCaret must activate Speaker Focus Pass"
+        "step {step}: FocusEntityAtCaret must activate Entity Focus Pass"
     );
     {
         let mut sim = build_sim(app);

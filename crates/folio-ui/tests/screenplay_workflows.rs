@@ -13,7 +13,7 @@ use folio_typo::{FontLibrary, screenplay_page_body_height_px};
 use folio_ui::app::{
     FileMenuSubmenu, FolioBootConfig, LeftDrawer, METADATA_CARD_ID, METADATA_FIELD_ABSTRACT_ID,
     METADATA_FIELD_CONTACT_ID, METADATA_FIELD_CREDIT_ID, METADATA_FIELD_DRAFT_ID,
-    METADATA_TOGGLE_SECONDARY_ID, Message, MetadataAction, RIGHT_TAB_SCRIPT_ID, RightDrawer,
+    METADATA_TOGGLE_SECONDARY_ID, Message, MetadataAction, RIGHT_TAB_ENTITIES_ID, RightDrawer,
     SEARCH_BLOCK_SCOPE_TRIGGER_ID, SESSION_TIMER_POPOVER_ID, SESSION_TIMER_PRESET_25_ID,
     SESSION_TIMER_RESET_ID, SESSION_TIMER_START_PAUSE_ID, SESSION_TIMER_TARGET_CLEAR_ID,
     SESSION_TIMER_TARGET_PAGES_ID, SESSION_TIMER_TARGET_WORDS_ID, STATUS_SESSION_TIMER_TRIGGER_ID,
@@ -496,7 +496,7 @@ An omitted beat that stays dimmed.
             .any(|c| c.canonical_name == "MARA"),
         "ScriptIndexWorker must index MARA on opened .fountain file"
     );
-    let _ = app.update(Message::SelectRightDrawer(RightDrawer::Script));
+    let _ = app.update(Message::SelectRightDrawer(RightDrawer::Entities));
     {
         let mut sim = Simulator::with_size(
             iced::Settings::default(),
@@ -504,8 +504,8 @@ An omitted beat that stays dimmed.
             app.view(),
         );
         assert!(
-            sim.find(selector::id(RIGHT_TAB_SCRIPT_ID)).is_ok(),
-            "Opening a .fountain screenplay must expose the RightDrawer::Script tab"
+            sim.find(selector::id(RIGHT_TAB_ENTITIES_ID)).is_ok(),
+            "Opening a .fountain screenplay must expose the RightDrawer::Entities tab"
         );
     }
 

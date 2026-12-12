@@ -166,6 +166,7 @@ struct FrameContext<'a, F> {
     selection_viewport_rect: Option<Rect>,
     caret_viewport_rect: Rect,
     page_breaks: Vec<(usize, f32)>,
+    entity_focus_matcher: Option<folio_core::EntityFocusMatcher>,
 }
 
 pub(super) struct BlockDisplayHighlights {
@@ -370,6 +371,12 @@ where
             height: frame_typo.font_size_px * frame_typo.line_height_mult,
         },
         page_breaks: Vec::new(),
+        entity_focus_matcher: match &params.focus_filter {
+            FocusFilter::Entity { canonical_name } => {
+                Some(folio_core::EntityFocusMatcher::from_snapshot(doc, canonical_name))
+            }
+            _ => None,
+        },
     };
 
     // 1. Paper background fill.
@@ -668,6 +675,10 @@ where
         }
         match &self.params.focus_filter {
             FocusFilter::None => self.params.focus_dimming != FocusDimmingMode::Off && !is_active,
+            FocusFilter::Entity { .. } => self
+                .entity_focus_matcher
+                .as_ref()
+                .is_none_or(|m| !m.matches_block(doc, block_idx)),
             filter => !screenplay::block_matches_focus_filter(doc, block_idx, filter),
         }
     }
