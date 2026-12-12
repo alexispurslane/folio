@@ -606,3 +606,128 @@ fn replace_blocks_with_metadata_enforces_singleton_handles_single_and_multi_and_
     assert_eq!(doc.block_count(), 3);
     assert_eq!(doc.metadata_block_index(), Some(1));
 }
+
+#[test]
+fn apply_text_replacements_and_upsert_metadata_compound_undo_and_boundaries() {
+    let mut doc = DocumentBuffer::from_blocks(vec![
+        BlockData::text("Hello Mara"),
+        BlockData::text("Second Mara"),
+    ]);
+    let ver0 = doc.version();
+
+    // 1. Empty replacements + None metadata is a pure no-op.
+    let noop = doc.apply_text_replacements_and_upsert_metadata(&[], None, DocPos::new(0, 2));
+    assert_eq!(noop.version, ver0);
+    assert_eq!(noop.dirty_blocks, 0..0);
+    assert_eq!(noop.new_cursor, DocPos::new(0, 2));
+
+    // 2. Out-of-bounds or inverted ranges are ignored; valid replacement + new metadata at index 0
+    //    forms one atomic compound edit with shifted cursor and distinct BlockIds.
+    let meta1 = DocumentMetadata {
+        title: "First".into(),
+        ..DocumentMetadata::default()
+    };
+    let out1 = doc.apply_text_replacements_and_upsert_metadata(
+        &[
+            (0, std::ops::Range { start: 8, end: 6 }, "bad".into()),
+            (0, 0..99, "oob".into()),
+            (0, 6..10, "Elena".into()),
+            (1, 7..11, "Elena".into()),
+        ],
+        Some(meta1.clone()),
+        DocPos::new(0, 1),
+    );
+    doc.check_invariants();
+    assert_eq!(doc.block_count(), 3);
+    assert_eq!(doc.metadata_block_index(), Some(0));
+    assert_eq!(out1.dirty_blocks, 0..2);
+    // Replacement last touched block 1 at 7..11 -> offset 7 + 5 = 12, then shifted +1 by inserted meta.
+    assert_eq!(out1.new_cursor, DocPos::new(2, 12));
+    assert_eq!(doc.block_text(1), "Hello Elena");
+    assert_eq!(doc.block_text(2), "Second Elena");
+    assert_ne!(doc.block(0).id, doc.block(1).id);
+    assert_ne!(doc.block(0).id, doc.block(2).id);
+
+    // 3. Re-applying identical metadata with empty replacements is a no-op.
+    let ver1 = doc.version();
+    let noop_same_meta = doc.apply_text_replacements_and_upsert_metadata(
+        &[],
+        Some(meta1),
+        DocPos::new(1, 0),
+    );
+    assert_eq!(noop_same_meta.version, ver1);
+    assert_eq!(noop_same_meta.dirty_blocks, 0..0);
+
+    // 4. Undoing compound insert+replace removes inserted metadata and restores original text.
+    let undo1 = doc.undo().expect("undo compound insert");
+    doc.check_invariants();
+    assert_eq!(undo1.dirty_blocks, 0..2);
+    assert_eq!(doc.block_count(), 2);
+    assert!(!doc.has_metadata_block());
+    assert_eq!(doc.block_text(0), "Hello Mara");
+    assert_eq!(doc.block_text(1), "Second Mara");
+}
+
+#[test]
+fn apply_text_replacements_and_upsert_metadata_updates_existing_and_allocates_unique_ids() {
+    let meta1 = DocumentMetadata {
+        title: "First".into(),
+        ..DocumentMetadata::default()
+    };
+    let meta2 = DocumentMetadata {
+        title: "Second".into(),
+        ..DocumentMetadata::default()
+    };
+    let mut doc = DocumentBuffer::from_blocks(vec![
+        BlockData::DocumentMetadata(Box::new(meta1)),
+        BlockData::text("Hello Elena"),
+        BlockData::text("Second Elena"),
+    ]);
+
+    // Updating existing metadata in-place + mid-string replacement (including zero-width insert)
+    // returns exact dirty range, unclamped cursor offset, and undoes atomically.
+    let out2 = doc.apply_text_replacements_and_upsert_metadata(
+        &[
+            (2, 7..12, "Sora".into()),
+            (2, 0..0, "X".into()),
+        ],
+        Some(meta2.clone()),
+        DocPos::new(2, 0),
+    );
+    doc.check_invariants();
+    assert_eq!(out2.dirty_blocks, 0..3);
+    // Second replacement inserts "X" at 0..0 -> cursor lands at offset 0 + 1 = 1 (not 0 * 1 = 0).
+    assert_eq!(out2.new_cursor, DocPos::new(2, 1));
+    assert_eq!(doc.document_metadata().unwrap().title, "Second");
+    assert_eq!(doc.block_text(2), "XSecond Sora");
+
+    let undo2 = doc.undo().expect("undo compound update");
+    doc.check_invariants();
+    assert_eq!(undo2.dirty_blocks, 0..3);
+    assert_eq!(doc.document_metadata().unwrap().title, "First");
+    assert_eq!(doc.block_text(2), "Second Elena");
+
+    // In-place metadata-only update at meta_idx = 0 reports dirty_blocks = 0..1.
+    let out_meta_only = doc.apply_text_replacements_and_upsert_metadata(
+        &[],
+        Some(meta2.clone()),
+        DocPos::new(1, 0),
+    );
+    assert_eq!(out_meta_only.dirty_blocks, 0..1);
+
+    // Single-op metadata-only upsert on a doc without metadata allocates a distinct BlockId
+    // and advances next_id so subsequent inserts never collide with existing BlockIds.
+    let mut plain = DocumentBuffer::from_blocks(vec![BlockData::text("A"), BlockData::text("B")]);
+    let out3 = plain.apply_text_replacements_and_upsert_metadata(
+        &[],
+        Some(meta2),
+        DocPos::new(0, 0),
+    );
+    assert_eq!(out3.dirty_blocks, 0..1);
+    assert_eq!(plain.block_count(), 3);
+    let _ = plain.insert_block(3, BlockData::text("Tail"), DocPos::ZERO);
+    let _ = plain.insert_block(4, BlockData::text("Tail2"), DocPos::ZERO);
+    plain.check_invariants();
+    let ids: std::collections::HashSet<u64> = (0..plain.block_count()).map(|i| plain.block(i).id).collect();
+    assert_eq!(ids.len(), plain.block_count());
+}

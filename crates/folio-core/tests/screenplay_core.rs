@@ -1774,3 +1774,56 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn dual_dialogue_span_boundaries_auto_transition_edges_and_left_empty_cursor() {
+    use folio_core::{detect_dual_dialogue_pair, is_auto_transition};
+    use std::sync::Arc;
+
+    // 1. DualDialogueSpan predicates (is_left, is_right, contains) and detect_dual_dialogue_pair.
+    let mut doc = DocumentBuffer::from_blocks(vec![
+        BlockData::script(ScriptElementKind::Action, "Before."),
+        BlockData::script(ScriptElementKind::Character, "MARA"),
+        BlockData::script(ScriptElementKind::Dialogue, "First."),
+        BlockData::script(ScriptElementKind::Dialogue, ""),
+        BlockData::script_dual_character("ELIAS"),
+        BlockData::script(ScriptElementKind::Dialogue, "Reply."),
+        BlockData::script(ScriptElementKind::Action, "After."),
+    ]);
+    let blocks: Vec<Arc<folio_core::Block>> = (0..doc.block_count())
+        .map(|i| Arc::new(doc.block(i).clone()))
+        .collect();
+    let span = detect_dual_dialogue_pair(&blocks, 2).expect("dual dialogue pair");
+    assert_eq!(span.left_range, 1..4);
+    assert_eq!(span.right_range, 4..6);
+    assert!(span.is_left(1) && !span.is_right(1));
+    assert!(span.is_right(4) && !span.is_left(4));
+    assert!(!span.contains(0));
+    assert!(span.contains(1));
+    assert!(span.contains(5));
+    assert!(!span.contains(6));
+    assert!(detect_dual_dialogue_pair(&blocks, 0).is_none());
+    assert!(detect_dual_dialogue_pair(&blocks, 6).is_none());
+
+    // Single-column Character+Dialogue at end of document must return None without OOB panic.
+    let solo = DocumentBuffer::from_blocks(vec![
+        BlockData::script(ScriptElementKind::Character, "MARA"),
+        BlockData::script(ScriptElementKind::Dialogue, "Solo."),
+    ]);
+    assert!(solo.dual_dialogue_pair_at(0).is_none());
+    assert!(solo.dual_dialogue_pair_at(1).is_none());
+
+    // 2. Pressing Enter on an empty 2nd left Dialogue removes it and lands on right Dialogue (index 4).
+    let out = doc.smart_enter(DocPos::new(3, 0), None);
+    assert_eq!(
+        out.new_cursor,
+        DocPos::new(4, 0),
+        "removing empty left dialogue at index 3 shifts right turn to 3..5 and moves caret to right dialogue at 4"
+    );
+
+    // 3. is_auto_transition boundary cases: 4-word prefix allowed, 5-word rejected, multi-byte UTF-8 safe.
+    assert!(is_auto_transition("quick smash match cut to:"));
+    assert!(!is_auto_transition("very quick smash match cut to:"));
+    assert!(!is_auto_transition("a\u{1F600}"));
+    assert!(!is_auto_transition("to:"));
+}
