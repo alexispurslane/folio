@@ -81,6 +81,9 @@ enum ViewInteraction {
         mode_slot: usize,
     },
     VerifyAdaptiveMetadataCard,
+    InsertBlockViaEdgeBar {
+        top_edge: bool,
+    },
     PressEscapeKey,
 }
 
@@ -152,6 +155,7 @@ fn arb_view_interaction() -> impl Strategy<Value = ViewInteraction> {
         2 => Just(ViewInteraction::VerifyScriptInspectorTab),
         2 => Just(ViewInteraction::VerifySearchBlockScopeDropdown),
         2 => Just(ViewInteraction::VerifyAdaptiveMetadataCard),
+        2 => any::<bool>().prop_map(|top_edge| ViewInteraction::InsertBlockViaEdgeBar { top_edge }),
         2 => Just(ViewInteraction::DriveSpeakerFocusPass),
         2 => Just(ViewInteraction::ToggleSessionTimerPopover),
         2 => (any::<bool>(), 0usize..7).prop_map(|(use_modify_menu, pick_slot)| {
@@ -1488,6 +1492,7 @@ fn run_selection_link_shift_interaction(app: &mut FolioApp, step: usize) {
             content_indent_x: 0.0,
             content_top_pad_y: 0.0,
         }),
+        hover_top_edge: false,
         pointer_window_y: 0.0,
     }));
 
@@ -1842,6 +1847,9 @@ fn run_screenwriting_view_interaction(
         ViewInteraction::VerifyAdaptiveMetadataCard => {
             run_verify_adaptive_metadata_card(app, step);
         }
+        ViewInteraction::InsertBlockViaEdgeBar { top_edge } => {
+            run_insert_block_via_edge_bar(app, step, *top_edge);
+        }
         _ => {}
     }
 }
@@ -1999,15 +2007,15 @@ fn run_drive_speaker_focus_pass(app: &mut FolioApp, step: usize) {
     let target_speaker = if let Some(name) = multi_turn_speaker {
         name
     } else {
-        let after = blocks_snapshot.len().saturating_sub(1);
-        let _ = app.update(Message::InsertBlockType(pid, after, BlockType::Character));
-        app.type_in_block_at(after + 1, 0, "MARA");
-        let _ = app.update(Message::InsertBlockType(pid, after + 1, BlockType::Dialogue));
-        app.type_in_block_at(after + 2, 0, "We leave at dawn.");
-        let _ = app.update(Message::InsertBlockType(pid, after + 2, BlockType::Character));
-        app.type_in_block_at(after + 3, 0, "MARA");
-        let _ = app.update(Message::InsertBlockType(pid, after + 3, BlockType::Dialogue));
-        app.type_in_block_at(after + 4, 0, "Do not forget the ledger.");
+        let end = blocks_snapshot.len();
+        let _ = app.update(Message::InsertBlockType(pid, end, BlockType::Character));
+        app.type_in_block_at(end, 0, "MARA");
+        let _ = app.update(Message::InsertBlockType(pid, end + 1, BlockType::Dialogue));
+        app.type_in_block_at(end + 1, 0, "We leave at dawn.");
+        let _ = app.update(Message::InsertBlockType(pid, end + 2, BlockType::Character));
+        app.type_in_block_at(end + 2, 0, "MARA");
+        let _ = app.update(Message::InsertBlockType(pid, end + 3, BlockType::Dialogue));
+        app.type_in_block_at(end + 3, 0, "Do not forget the ledger.");
         "MARA".to_owned()
     };
     app.flush_background_workers_sync();
@@ -2133,7 +2141,7 @@ fn run_script_block_picker_interaction(
     } else {
         let _ = app.update(Message::OpenInsertPicker(
             pid,
-            target_block_idx,
+            target_block_idx + 1,
             anchor_x,
             anchor_y,
         ));
@@ -2179,39 +2187,35 @@ fn run_script_block_picker_interaction(
 fn run_trigger_script_autocomplete(app: &mut FolioApp, step: usize, mode_slot: usize) {
     dismiss_overlays_via_ui(app);
     let pid = app.workspace.focused_pane;
-    let last_idx = app
-        .inspect_ui_state()
-        .active_doc_blocks
-        .len()
-        .saturating_sub(1);
+    let end_idx = app.inspect_ui_state().active_doc_blocks.len();
 
     if mode_slot.is_multiple_of(2) {
         // SceneIntro autocomplete inside a fresh empty SceneHeading block.
         let _ = app.update(Message::InsertBlockType(
             pid,
-            last_idx,
+            end_idx,
             BlockType::SceneHeading,
         ));
-        let sh_idx = last_idx + 1;
+        let sh_idx = end_idx;
         app.set_active_cursor_and_mark(DocPos::new(sh_idx, 0), None);
         app.dispatch_editor_key_stroke(KeyStroke::plain('I'));
     } else {
         // CharacterName autocomplete: ensure at least one indexed character exists first.
-        let _ = app.update(Message::InsertBlockType(pid, last_idx, BlockType::Character));
-        app.type_in_block_at(last_idx + 1, 0, "ELIAS");
+        let _ = app.update(Message::InsertBlockType(pid, end_idx, BlockType::Character));
+        app.type_in_block_at(end_idx, 0, "ELIAS");
         let _ = app.update(Message::InsertBlockType(
             pid,
-            last_idx + 1,
+            end_idx + 1,
             BlockType::Dialogue,
         ));
-        app.type_in_block_at(last_idx + 2, 0, "Ready.");
+        app.type_in_block_at(end_idx + 1, 0, "Ready.");
         app.flush_background_workers_sync();
         let _ = app.update(Message::InsertBlockType(
             pid,
-            last_idx + 2,
+            end_idx + 2,
             BlockType::Character,
         ));
-        let ch_idx = last_idx + 3;
+        let ch_idx = end_idx + 2;
         app.set_active_cursor_and_mark(DocPos::new(ch_idx, 0), None);
         app.dispatch_editor_key_stroke(KeyStroke::plain('E'));
     }
@@ -2332,6 +2336,74 @@ fn run_verify_adaptive_metadata_card(app: &mut FolioApp, step: usize) {
     }
 }
 
+fn run_insert_block_via_edge_bar(app: &mut FolioApp, step: usize, top_edge: bool) {
+    dismiss_overlays_via_ui(app);
+    let (pid, cb) = ensure_wide_focused_canvas_for_popup(app);
+    let before = app.inspect_ui_state();
+    let Some(first_block) = before.active_doc_blocks.first().cloned() else {
+        return;
+    };
+    let orig_id0 = before.active_doc_block_ids[0];
+    let rect0 = VisibleBlockRect {
+        block_idx: 0,
+        block_type: first_block.0,
+        x: 60.0,
+        y: 48.0,
+        width: (cb.width - 120.0).clamp(220.0, 560.0),
+        height: 44.0,
+        content_indent_x: 0.0,
+        content_top_pad_y: 0.0,
+        grip_y: 48.0,
+    };
+    app.set_visible_blocks_for_tests(vec![rect0], cb.width, cb.height);
+    let _ = app.update(Message::Document(DocumentSignal::HoverChanged {
+        pane_id: pid.0,
+        hovered: Some(rect0),
+        hover_top_edge: top_edge,
+        pointer_window_y: if top_edge { 52.0 } else { 86.0 },
+    }));
+
+    let (expected_id, hidden_id, expected_idx) = if top_edge {
+        ("block-insert-bar-top", "block-insert-bar-bottom", 0usize)
+    } else {
+        ("block-insert-bar-bottom", "block-insert-bar-top", 1usize)
+    };
+    {
+        let mut sim = build_sim(app);
+        assert!(
+            sim.find(iced_test::selector::id(hidden_id)).is_err(),
+            "step {step}: {hidden_id} must stay hidden while {expected_id} is active"
+        );
+    }
+    click_id_through_view(app, expected_id)
+        .unwrap_or_else(|e| panic!("step {step}: clicking {expected_id} failed: {e:?}"));
+
+    let pick_msgs: Vec<Message> = {
+        let mut sim = build_sim(app);
+        sim.click("Quote")
+            .unwrap_or_else(|e| panic!("step {step}: picking Quote from edge picker failed: {e:?}"));
+        sim.into_messages().collect()
+    };
+    apply_messages(app, pick_msgs);
+
+    let after = app.inspect_ui_state();
+    assert_eq!(
+        after.active_doc_blocks.len(),
+        before.active_doc_blocks.len() + 1,
+        "step {step}: inserting via {expected_id} must add one block"
+    );
+    assert_eq!(
+        after.active_doc_blocks[expected_idx].0,
+        BlockType::Quote,
+        "step {step}: Quote inserted via {expected_id} must land at index {expected_idx}"
+    );
+    let shifted_idx = if top_edge { 1 } else { 0 };
+    assert_eq!(
+        after.active_doc_block_ids[shifted_idx], orig_id0,
+        "step {step}: original block 0 must preserve its durable BlockId at index {shifted_idx}"
+    );
+}
+
 fn replay_layer2_interactions(interactions: &[ViewInteraction]) {
     let tmp = TempDir::new().expect("tempdir");
     let (paths, _, _) = setup_fixtures(tmp.path(), false);
@@ -2378,7 +2450,8 @@ fn replay_layer2_interactions(interactions: &[ViewInteraction]) {
             | ViewInteraction::ToggleSessionTimerPopover
             | ViewInteraction::OpenScriptBlockPicker { .. }
             | ViewInteraction::TriggerScriptAutocomplete { .. }
-            | ViewInteraction::VerifyAdaptiveMetadataCard => {
+            | ViewInteraction::VerifyAdaptiveMetadataCard
+            | ViewInteraction::InsertBlockViaEdgeBar { .. } => {
                 run_screenwriting_view_interaction(&mut app, step, interaction);
             }
             _ => run_sidebar_and_editor_interaction(&mut app, step, interaction),

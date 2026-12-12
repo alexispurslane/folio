@@ -305,6 +305,7 @@ pub(crate) fn apply_wheel_scroll(
         moved
     });
     tab.pending_link_click = None;
+    tab.hovered_block_top_edge = false;
     WheelScrollOutcome {
         cleared: ClearedHovers {
             block: tab.hovered_block.take().is_some(),

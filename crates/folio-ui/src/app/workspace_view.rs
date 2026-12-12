@@ -431,8 +431,9 @@ impl FolioApp {
                 BlockExportKind::Table,
             ));
         }
-        if br.y + br.height >= 24.0 {
-            out.push(self.view_block_insert_bar(pane_id, br));
+        let top_edge = br.block_idx == 0 && self.hover.block_top_edge;
+        if top_edge || br.y + br.height >= 24.0 {
+            out.push(self.view_block_insert_bar(pane_id, br, top_edge));
         }
         out
     }
@@ -471,9 +472,18 @@ impl FolioApp {
         &'a self,
         pane_id: PaneId,
         br: VisibleBlockRect,
+        top_edge: bool,
     ) -> Element<'a, Message> {
         let p = self.settings.theme.palette();
-        let bar_y = (br.y + br.height - 11.0).max(8.0);
+        let (bar_y, insert_at, bar_id) = if top_edge {
+            ((br.y - 11.0).max(6.0), 0usize, "block-insert-bar-top")
+        } else {
+            (
+                (br.y + br.height - 11.0).max(8.0),
+                br.block_idx + 1,
+                "block-insert-bar-bottom",
+            )
+        };
         let picker_x = (br.x + (br.width * 0.5 - 155.0).max(0.0)).max(16.0);
         let picker_y = bar_y + 20.0;
         let plus_pill = button(text("+").size(12.0).color(kit::rgba(p.muted_ink)))
@@ -496,10 +506,7 @@ impl FolioApp {
                 }
             })
             .on_press(Message::OpenInsertPicker(
-                pane_id,
-                br.block_idx,
-                picker_x,
-                picker_y,
+                pane_id, insert_at, picker_x, picker_y,
             ));
 
         let subtle_line = kit::rgba_alpha(p.border, 0.65);
@@ -512,10 +519,14 @@ impl FolioApp {
                     ..container::Style::default()
                 })
         };
-        let insert_bar = row![line_seg(), opaque(plus_pill), line_seg()]
-            .spacing(6)
-            .width(Length::Fixed(br.width))
-            .align_y(Alignment::Center);
+        let insert_bar = row![
+            line_seg(),
+            kit::with_id(bar_id, opaque(plus_pill)),
+            line_seg()
+        ]
+        .spacing(6)
+        .width(Length::Fixed(br.width))
+        .align_y(Alignment::Center);
         pin(insert_bar).x(br.x).y(bar_y).into()
     }
 

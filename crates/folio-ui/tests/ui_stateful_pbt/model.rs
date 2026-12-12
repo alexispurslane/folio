@@ -840,15 +840,6 @@ impl ModelDoc {
         }
     }
 
-    pub fn insert_metadata_block(
-        &mut self,
-        after_block: usize,
-        meta: DocumentMetadata,
-    ) -> Option<DocPos> {
-        let idx = (after_block + 1).min(self.blocks.len());
-        self.insert_metadata_block_at(idx, meta)
-    }
-
     pub fn insert_metadata_block_at(
         &mut self,
         insert_idx: usize,
@@ -879,8 +870,12 @@ impl ModelDoc {
     }
 
     pub fn insert_block(&mut self, after_block: usize, kind: BlockType, text: &str) -> DocPos {
+        self.insert_block_at(after_block + 1, kind, text)
+    }
+
+    pub fn insert_block_at(&mut self, insert_at: usize, kind: BlockType, text: &str) -> DocPos {
         let before = self.blocks.clone();
-        let idx = (after_block + 1).min(self.blocks.len());
+        let idx = insert_at.min(self.blocks.len());
         let uid = self.alloc_uid();
         self.blocks
             .insert(idx, ModelBlock::with_uid(uid, kind, text));

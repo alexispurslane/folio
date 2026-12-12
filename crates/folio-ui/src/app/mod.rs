@@ -340,11 +340,11 @@ pub(super) struct BlockDragState {
     pub(super) drop_indicator_y: Option<f32>,
 }
 
-/// Floating block-type inserter popover opened from the hover `+` bar below a block.
+/// Floating block-type inserter popover opened from a hover `+` bar (`insert_at` in `0..=block_count`).
 #[derive(Debug, Clone)]
 pub(super) struct InsertPickerState {
     pub(super) pane_id: PaneId,
-    pub(super) after_block: usize,
+    pub(super) insert_at: usize,
     pub(super) x: f32,
     pub(super) y: f32,
     pub(super) query: String,

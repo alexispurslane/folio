@@ -526,7 +526,7 @@ impl FolioApp {
     ) -> Element<'a, Message> {
         let p = self.settings.theme.palette();
         let pane_id = picker.pane_id;
-        let after_block = picker.after_block;
+        let insert_at = picker.insert_at;
         let candidates = self.insertable_block_types_for_pane(pane_id);
         let selector = self.view_block_selector(BlockSelectorSpec {
             header_label: "Insert block",
@@ -536,7 +536,7 @@ impl FolioApp {
             selected: picker.selected,
             candidates: &candidates,
             uniform_type: None,
-            on_pick: move |bt| Message::InsertBlockType(pane_id, after_block, bt),
+            on_pick: move |bt| Message::InsertBlockType(pane_id, insert_at, bt),
         });
 
         container(selector)

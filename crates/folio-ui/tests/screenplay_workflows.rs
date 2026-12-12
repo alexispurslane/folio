@@ -356,8 +356,8 @@ fn session_timer_tracks_prose_and_screenplay_net_words_pages_and_targets() {
     let pane = script_app.inspect_ui_state().focused_pane;
     // Append 10 new Action blocks to grow non-omitted screenplay height.
     for _ in 0..10 {
-        let last = script_app.inspect_ui_state().active_doc_blocks.len() - 1;
-        let _ = script_app.update(Message::InsertBlockType(pane, last, BlockType::Action));
+        let end = script_app.inspect_ui_state().active_doc_blocks.len();
+        let _ = script_app.update(Message::InsertBlockType(pane, end, BlockType::Action));
         let new_idx = script_app.inspect_ui_state().active_doc_blocks.len() - 1;
         script_app.type_in_block_at(new_idx, 0, "A long beat of screenplay action fills the line.");
     }

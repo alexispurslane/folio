@@ -59,6 +59,7 @@ fn hovering_table_shows_export_trigger_that_turns_into_csv_and_excel_dropdown_an
     let _ = app.update(Message::Document(DocumentSignal::HoverChanged {
         pane_id: pane_id.0,
         hovered: Some(table_rect),
+        hover_top_edge: false,
         pointer_window_y: 0.0,
     }));
 
@@ -147,6 +148,7 @@ fn hovering_bibliography_shows_export_dropdown_with_all_supported_formats_and_wr
     let _ = app.update(Message::Document(DocumentSignal::HoverChanged {
         pane_id: pane_id.0,
         hovered: Some(bib_rect),
+        hover_top_edge: false,
         pointer_window_y: 0.0,
     }));
 
@@ -227,6 +229,7 @@ fn table_export_trigger_clears_raw_edit_badge_and_blocks_click_fallthrough() {
     let _ = app.update(Message::Document(DocumentSignal::HoverChanged {
         pane_id: pane_id.0,
         hovered: Some(table_rect),
+        hover_top_edge: false,
         pointer_window_y: 0.0,
     }));
     let rendered_x;

@@ -365,7 +365,7 @@ pub(crate) fn check_trigger(doc: &DocumentBuffer, cursor: DocPos) -> Option<Auto
 }
 
 pub(super) struct HoverUpdate {
-    pub(super) block: Option<Option<VisibleBlockRect>>,
+    pub(super) block: Option<(Option<VisibleBlockRect>, bool)>,
     pub(super) citation: Option<Option<VisibleCitationRect>>,
     pub(super) link: Option<Option<String>>,
 }
@@ -377,7 +377,9 @@ pub(super) fn compute_hover_update(
 ) -> HoverUpdate {
     let found = find_hovered_block(view, pos);
     let new_idx = found.map(|b| b.block_idx);
-    let block = (new_idx != view.hover.block).then_some(found);
+    let new_top_edge = found.is_some_and(|b| b.block_idx == 0 && pos.y < b.y + b.height * 0.5);
+    let block = (new_idx != view.hover.block || new_top_edge != view.hover.top_edge)
+        .then_some((found, new_top_edge));
 
     let next_cit = find_hovered_citation(view, pos, bounds);
     let cit_changed = match (&next_cit, &view.hover.citation) {
@@ -417,8 +419,8 @@ fn find_hovered_block(
     pos: iced::Point,
 ) -> Option<VisibleBlockRect> {
     // Sticky control apron: keep the currently hovered block active while
-    // the pointer is moving onto its left drag gripper OR its bottom `+` bar
-    // so moving down to click `+` never flips hover to the next block early.
+    // the pointer is moving onto its left drag gripper, its bottom `+` bar,
+    // or block 0's top `+` bar so moving to click `+` never drops hover early.
     let sticky_current = view.hover.block.and_then(|cur_idx| {
         view.visible_blocks
             .iter()
@@ -433,7 +435,12 @@ fn find_hovered_block(
                     && pos.x <= br.x + br.width
                     && pos.y >= br.y + br.height - 16.0
                     && pos.y <= br.y + br.height + 12.0;
-                on_left_grip || on_bottom_plus
+                let on_top_plus = br.block_idx == 0
+                    && pos.x >= br.x
+                    && pos.x <= br.x + br.width
+                    && pos.y >= (br.y - 24.0).max(0.0)
+                    && pos.y <= br.y + 12.0;
+                on_left_grip || on_bottom_plus || on_top_plus
             })
     });
     if sticky_current.is_some() {
@@ -441,17 +448,19 @@ fn find_hovered_block(
     }
     let last_idx = view.visible_blocks.len().saturating_sub(1);
     if let Some(exact) = view.visible_blocks.iter().enumerate().find_map(|(i, &br)| {
+        let extra_top = if br.block_idx == 0 { 24.0 } else { 0.0 };
         let extra_bot = if i == last_idx { 16.0 } else { 0.0 };
         let in_x = pos.x >= br.x && pos.x <= br.x + br.width;
-        let in_y = pos.y >= br.y && pos.y < br.y + br.height + extra_bot;
+        let in_y = pos.y >= (br.y - extra_top).max(0.0) && pos.y < br.y + br.height + extra_bot;
         (in_x && in_y).then_some(br)
     }) {
         return Some(exact);
     }
     view.visible_blocks.iter().enumerate().find_map(|(i, &br)| {
+        let extra_top = if br.block_idx == 0 { 24.0 } else { 0.0 };
         let extra_bot = if i == last_idx { 16.0 } else { 0.0 };
         let in_x = pos.x >= (br.x - 52.0).max(0.0) && pos.x <= br.x + br.width + 20.0;
-        let in_y = pos.y >= br.y && pos.y < br.y + br.height + extra_bot;
+        let in_y = pos.y >= (br.y - extra_top).max(0.0) && pos.y < br.y + br.height + extra_bot;
         (in_x && in_y).then_some(br)
     })
 }

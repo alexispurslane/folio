@@ -116,8 +116,8 @@ fn insert_metadata_seeds_from_settings_hides_in_picker_and_disables_palette_comm
         );
     }
 
-    // Insert DocumentMetadata block after block 0.
-    let _ = app.update(Message::InsertBlockType(pane, 0, BlockType::DocumentMetadata));
+    // Insert DocumentMetadata block after block 0 (at index 1).
+    let _ = app.update(Message::InsertBlockType(pane, 1, BlockType::DocumentMetadata));
     let (idx, block_id, meta) = app
         .active_doc_metadata_snapshot()
         .expect("DocumentMetadata must be inserted");
@@ -130,7 +130,7 @@ fn insert_metadata_seeds_from_settings_hides_in_picker_and_disables_palette_comm
 
     // Attempting a second insert is blocked (singleton invariant).
     let count_before = app.inspect_ui_state().active_doc_blocks.len();
-    let _ = app.update(Message::InsertBlockType(pane, 1, BlockType::DocumentMetadata));
+    let _ = app.update(Message::InsertBlockType(pane, 2, BlockType::DocumentMetadata));
     assert_eq!(app.inspect_ui_state().active_doc_blocks.len(), count_before);
     assert_eq!(app.active_doc_metadata_snapshot().map(|(_, id, _)| id), Some(block_id));
 

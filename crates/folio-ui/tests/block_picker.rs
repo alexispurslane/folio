@@ -165,7 +165,7 @@ fn insert_picker_and_block_menu_auto_focus_search_switch_grid_to_ranked_list_and
     let initial_blocks = snap0.active_doc_blocks.len();
 
     // 1. Open InsertPicker -> unfocuses editor to focus search box, shows default 2-column grid.
-    let _task = app.update(Message::OpenInsertPicker(pane, 0, 120.0, 160.0));
+    let _task = app.update(Message::OpenInsertPicker(pane, 1, 120.0, 160.0));
     assert!(
         !app.is_editor_focused(),
         "OpenInsertPicker must move focus to {INSERT_PICKER_SEARCH_ID}"
@@ -268,7 +268,7 @@ fn insert_picker_groups_headings_and_alerts_into_in_place_dropdowns_while_search
 
     // 1. Open Insert Picker: empty query shows grouped Heading and Alert dropdown triggers,
     //    not 6 individual Heading tiles or 5 individual Callout tiles.
-    let _ = app.update(Message::OpenInsertPicker(pane, 0, 120.0, 160.0));
+    let _ = app.update(Message::OpenInsertPicker(pane, 1, 120.0, 160.0));
     let alert_msgs: Vec<Message> = {
         let mut sim = Simulator::with_size(
             iced::Settings::default(),
@@ -326,7 +326,7 @@ fn insert_picker_groups_headings_and_alerts_into_in_place_dropdowns_while_search
     assert_eq!(snap1.active_doc_blocks[1].0, BlockType::CalloutWarning);
 
     // 2. Open Insert Picker again and insert Heading 3 from the grouped Heading dropdown.
-    let _ = app.update(Message::OpenInsertPicker(pane, 1, 120.0, 160.0));
+    let _ = app.update(Message::OpenInsertPicker(pane, 2, 120.0, 160.0));
     let heading_msgs: Vec<Message> = {
         let mut sim = Simulator::with_size(
             iced::Settings::default(),
@@ -508,6 +508,7 @@ fn clicking_rendered_left_drag_gripper_over_document_canvas_opens_block_menu() {
     let _ = app.update(Message::Document(DocumentSignal::HoverChanged {
         pane_id: pane.0,
         hovered: Some(br),
+        hover_top_edge: false,
         pointer_window_y: 0.0,
     }));
 
@@ -547,6 +548,7 @@ fn clicking_rendered_left_drag_gripper_over_document_canvas_opens_block_menu() {
     let _ = app.update(Message::Document(DocumentSignal::HoverChanged {
         pane_id: pane.0,
         hovered: Some(br),
+        hover_top_edge: false,
         pointer_window_y: 0.0,
     }));
     let (grip_center, press_msgs): (iced::Point, Vec<Message>) = {
@@ -807,7 +809,7 @@ fn script_group_tile_opens_all_seven_script_types_and_fuzzy_ranks_slugline_and_d
     // Insert Picker opens with a single Script PopoverDropdown tile listing all 7 script types.
     let (_dir, mut app) = boot_test_app();
     let pane = app.inspect_ui_state().focused_pane;
-    let _ = app.update(Message::OpenInsertPicker(pane, 0, 120.0, 140.0));
+    let _ = app.update(Message::OpenInsertPicker(pane, 1, 120.0, 140.0));
 
     let insert_msgs: Vec<Message> = {
         let mut sim = Simulator::with_size(
@@ -881,8 +883,8 @@ fn modify_block_menu_shows_dual_dialogue_toggle_and_all_five_flag_rows() {
     let pane = app.inspect_ui_state().focused_pane;
 
     // Seed a Character + Dialogue pair inside the active document.
-    let _ = app.update(Message::InsertBlockType(pane, 0, BlockType::Character));
-    let _ = app.update(Message::InsertBlockType(pane, 1, BlockType::Dialogue));
+    let _ = app.update(Message::InsertBlockType(pane, 1, BlockType::Character));
+    let _ = app.update(Message::InsertBlockType(pane, 2, BlockType::Dialogue));
 
     // On a prose Text block (block 0), Dual dialogue row must NOT appear, while all 5 flag rows appear.
     let _ = app.update(Message::BlockGripperPress(pane, 0, 80.0, 140.0));
@@ -982,4 +984,122 @@ fn modify_block_menu_shows_dual_dialogue_toggle_and_all_five_flag_rows() {
         app.inspect_ui_state().active_doc_block_annotations[0].has_flag(BlockFlags::SYNOPSIS),
         "clicking Synopsis Mark must set BlockFlags::SYNOPSIS"
     );
+}
+
+#[test]
+fn insert_block_at_top_of_document_via_top_edge_hover_bar_and_undo() {
+    use folio_ui::DocumentSignal;
+    use folio_ui::VisibleBlockRect;
+
+    let (_dir, mut app) = boot_test_app();
+    let pane = app.inspect_ui_state().focused_pane;
+    let before_blocks = app.inspect_ui_state().active_doc_blocks;
+    let orig_block0_id = app.inspect_ui_state().active_doc_block_ids[0];
+    let orig_block0 = before_blocks[0].clone();
+
+    let rect0 = VisibleBlockRect {
+        block_idx: 0,
+        block_type: orig_block0.0,
+        x: 120.0,
+        y: 64.0,
+        width: 600.0,
+        height: 44.0,
+        content_indent_x: 0.0,
+        content_top_pad_y: 0.0,
+        grip_y: 64.0,
+    };
+    app.set_visible_blocks_for_tests(vec![rect0], 1100.0, 760.0);
+
+    // 1. Hovering the bottom half of block 0 shows only the bottom `+` bar (`insert_at = 1`).
+    let _ = app.update(Message::Document(DocumentSignal::HoverChanged {
+        pane_id: pane.0,
+        hovered: Some(rect0),
+        hover_top_edge: false,
+        pointer_window_y: 100.0,
+    }));
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1100.0, 760.0),
+            app.view(),
+        );
+        assert!(
+            sim.find(iced_test::selector::id("block-insert-bar-bottom"))
+                .is_ok(),
+            "hovering bottom half of block 0 must render bottom + bar"
+        );
+        assert!(
+            sim.find(iced_test::selector::id("block-insert-bar-top"))
+                .is_err(),
+            "only one + bar must be visible at a time on block 0"
+        );
+    }
+
+    // 2. Hovering the top half / top margin of block 0 shows only the top `+` bar (`insert_at = 0`).
+    let _ = app.update(Message::Document(DocumentSignal::HoverChanged {
+        pane_id: pane.0,
+        hovered: Some(rect0),
+        hover_top_edge: true,
+        pointer_window_y: 66.0,
+    }));
+    let open_top_msgs: Vec<Message> = {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1100.0, 760.0),
+            app.view(),
+        );
+        assert!(
+            sim.find(iced_test::selector::id("block-insert-bar-bottom"))
+                .is_err(),
+            "top-edge hover on block 0 must hide the bottom + bar"
+        );
+        sim.click(iced_test::selector::id("block-insert-bar-top"))
+            .expect("clicking top + bar on block 0 must open Insert Picker at index 0");
+        sim.into_messages().collect()
+    };
+    for m in open_top_msgs {
+        let _ = app.update(m);
+    }
+    let pick_quote_msgs: Vec<Message> = {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1100.0, 760.0),
+            app.view(),
+        );
+        sim.click("Quote")
+            .expect("picking Quote from top Insert Picker");
+        sim.into_messages().collect()
+    };
+    for m in pick_quote_msgs {
+        let _ = app.update(m);
+    }
+
+    let after = app.inspect_ui_state();
+    assert_eq!(after.active_doc_blocks.len(), before_blocks.len() + 1);
+    assert_eq!(
+        after.active_doc_blocks[0],
+        (BlockType::Quote, String::new()),
+        "picking Quote from block 0 top + bar must insert at index 0"
+    );
+    assert_eq!(
+        after.active_doc_blocks[1], orig_block0,
+        "previous block 0 must shift to index 1"
+    );
+    assert_eq!(
+        after.active_doc_block_ids[1], orig_block0_id,
+        "previous block 0 must preserve its durable BlockId when shifted to index 1"
+    );
+
+    // 3. Ctrl+Z removes inserted block 0 and restores the prior document.
+    let _ = app.update(Message::ContextUndo);
+    let undone = app.inspect_ui_state();
+    assert_eq!(undone.active_doc_blocks, before_blocks);
+    assert_eq!(undone.active_doc_block_ids[0], orig_block0_id);
+
+    // 4. Inserting DocumentMetadata at index 0 works and shifts old block 0 to index 1.
+    let _ = app.update(Message::InsertBlockType(pane, 0, BlockType::DocumentMetadata));
+    let after_meta = app.inspect_ui_state();
+    assert_eq!(after_meta.active_doc_blocks[0].0, BlockType::DocumentMetadata);
+    assert_eq!(after_meta.active_doc_blocks[1], orig_block0);
+    assert_eq!(after_meta.active_doc_block_ids[1], orig_block0_id);
 }

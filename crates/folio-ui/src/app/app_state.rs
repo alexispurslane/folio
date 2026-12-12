@@ -31,6 +31,7 @@ pub(crate) struct ChromeState {
 pub struct HoverState {
     pub drop: Option<(PaneId, DropZone)>,
     pub block: Option<(PaneId, VisibleBlockRect)>,
+    pub block_top_edge: bool,
     pub citation: Option<(PaneId, VisibleCitationRect)>,
     pub link: Option<(PaneId, String)>,
     pub margin_comment: Option<(PaneId, usize)>,

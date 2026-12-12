@@ -596,10 +596,10 @@ fn block_or_file_message(id: PaletteCommandId, ctx: &PaletteContext) -> Option<M
             forward: false,
         },
         PaletteCommandId::InsertHorizontalRule => {
-            Message::InsertBlockType(p, b, BlockType::Divider)
+            Message::InsertBlockType(p, b + 1, BlockType::Divider)
         }
-        PaletteCommandId::InsertImage => Message::InsertBlockType(p, b, BlockType::Image),
-        PaletteCommandId::InsertVideo => Message::InsertBlockType(p, b, BlockType::Video),
+        PaletteCommandId::InsertImage => Message::InsertBlockType(p, b + 1, BlockType::Image),
+        PaletteCommandId::InsertVideo => Message::InsertBlockType(p, b + 1, BlockType::Video),
         PaletteCommandId::InsertDocumentMetadata => Message::OpenOrInsertDocumentMetadata,
         PaletteCommandId::NewTab => Message::NewTabInPane(p),
         PaletteCommandId::OpenFile => Message::OpenFileDialog,

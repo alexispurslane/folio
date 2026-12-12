@@ -3000,6 +3000,7 @@ fn hover_state_clear_transient_resets_transient_targets_cleanly() {
                 grip_y: 40.0,
             },
         )),
+        block_top_edge: false,
         citation: Some((
             pane,
             VisibleCitationRect {
@@ -3281,11 +3282,11 @@ fn script_index_worker_ignores_inactive_tab_events_on_pure_prose_doc() {
     let doc1_id = app.inspect_ui_state().active_doc_id.expect("doc 1");
 
     // Populate tab 1 with screenplay blocks (scene + speaker + dialogue).
-    let _ = app.update(Message::InsertBlockType(pane, 1, BlockType::SceneHeading));
+    let _ = app.update(Message::InsertBlockType(pane, 2, BlockType::SceneHeading));
     app.type_in_block_at(2, 0, "INT. HARBOR - DAY");
-    let _ = app.update(Message::InsertBlockType(pane, 2, BlockType::Character));
+    let _ = app.update(Message::InsertBlockType(pane, 3, BlockType::Character));
     app.type_in_block_at(3, 0, "MARA");
-    let _ = app.update(Message::InsertBlockType(pane, 3, BlockType::Dialogue));
+    let _ = app.update(Message::InsertBlockType(pane, 4, BlockType::Dialogue));
     app.type_in_block_at(4, 0, "Ready.");
     app.flush_background_workers_sync();
     assert_eq!(app.services.script_cache.snapshot().characters.len(), 1);
@@ -3324,7 +3325,7 @@ fn script_index_worker_restores_doc_id_after_script_prose_script_tab_roundtrip()
     let doc1_id = app.inspect_ui_state().active_doc_id.expect("doc 1");
 
     // Empty Transition block -> script_block_count == 1 with empty cast/locations.
-    let _ = app.update(Message::InsertBlockType(pane, 1, BlockType::Transition));
+    let _ = app.update(Message::InsertBlockType(pane, 2, BlockType::Transition));
     app.flush_background_workers_sync();
     assert_eq!(app.services.script_cache.snapshot().doc_id, doc1_id.0);
 
@@ -3360,7 +3361,7 @@ fn right_drawer_script_tab_persists_in_settings_json_without_rendering_on_pure_p
     assert_ne!(app.effective_right_drawer(), RightDrawer::Script);
 
     // After inserting a screenplay block, Script tab activates and persists cleanly to settings.json.
-    let _ = app.update(Message::InsertBlockType(pane, 1, BlockType::SceneHeading));
+    let _ = app.update(Message::InsertBlockType(pane, 2, BlockType::SceneHeading));
     let _ = app.update(Message::SelectRightDrawer(RightDrawer::Script));
     assert_eq!(app.effective_right_drawer(), RightDrawer::Script);
     let on_disk = AppSettings::load_from_path(&settings_path);
@@ -3391,7 +3392,7 @@ fn reset_script_only_search_scope_keeps_focused_idx_none_on_empty_query() {
 
     // Insert a screenplay block and pick a script-only search scope while the search query is empty
     // and the Search drawer is closed.
-    let _ = app.update(Message::InsertBlockType(pane, 1, BlockType::SceneHeading));
+    let _ = app.update(Message::InsertBlockType(pane, 2, BlockType::SceneHeading));
     let _ = app.update(Message::SetSearchBlockScope(BlockKindMask::SCENE_HEADINGS));
     assert_eq!(app.search.block_kind_mask, BlockKindMask::SCENE_HEADINGS);
     assert!(app.search.query.is_empty());

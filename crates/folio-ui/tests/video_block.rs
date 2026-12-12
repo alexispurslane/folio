@@ -230,6 +230,7 @@ fn video_block_renders_in_doc_map_and_simulator_with_inline_play_mute_and_replac
             content_top_pad_y: 0.0,
             grip_y: 120.0,
         }),
+        hover_top_edge: false,
         pointer_window_y: 0.0,
     }));
 

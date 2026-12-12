@@ -328,7 +328,7 @@ impl FolioApp {
 
     pub(super) fn update_block_actions(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::OpenInsertPicker(pane_id, after_block, x, y) => {
+            Message::OpenInsertPicker(pane_id, insert_at, x, y) => {
                 let pane_changed = self.workspace.focused_pane != pane_id;
                 self.workspace.focused_pane = pane_id;
                 if pane_changed {
@@ -336,7 +336,7 @@ impl FolioApp {
                 }
                 self.open_overlay(ActiveOverlay::InsertPicker(InsertPickerState {
                     pane_id,
-                    after_block,
+                    insert_at,
                     x,
                     y,
                     query: String::new(),
@@ -356,8 +356,8 @@ impl FolioApp {
                 Task::none()
             }
             Message::BlockPickerSubmit => self.submit_block_picker(),
-            Message::InsertBlockType(pane_id, after_block, block_type) => {
-                self.insert_block_type(pane_id, after_block, block_type)
+            Message::InsertBlockType(pane_id, insert_at, block_type) => {
+                self.insert_block_type(pane_id, insert_at, block_type)
             }
             Message::ReplaceImageBlock(pane_id, block_idx) => {
                 self.replace_image_block(pane_id, block_idx)
@@ -410,6 +410,7 @@ impl FolioApp {
             Message::BlockMenuDelete(pane_id, block_idx) => {
                 self.overlay.close_block_menu();
                 self.hover.block = None;
+        self.hover.block_top_edge = false;
                 let focus_task = self.focus_editor();
                 let op_task = self.apply_block_menu_op(pane_id, block_idx, |doc, targets, cur| {
                     doc.delete_blocks(targets, cur).new_cursor
@@ -473,8 +474,8 @@ impl FolioApp {
             let Some(&bt) = ranked.get(picker.selected).or_else(|| ranked.first()) else {
                 return Task::none();
             };
-            let (pane_id, after_block) = (picker.pane_id, picker.after_block);
-            return self.insert_block_type(pane_id, after_block, bt);
+            let (pane_id, insert_at) = (picker.pane_id, picker.insert_at);
+            return self.insert_block_type(pane_id, insert_at, bt);
         }
         if let Some(menu) = self.overlay.as_block_menu() {
             if menu.query.trim().is_empty() {
@@ -498,7 +499,7 @@ impl FolioApp {
     fn insert_block_type(
         &mut self,
         pane_id: PaneId,
-        after_block: usize,
+        insert_at: usize,
         block_type: BlockType,
     ) -> Task<Message> {
         self.overlay.close_insert_picker();
@@ -556,12 +557,22 @@ impl FolioApp {
                 doc.commit_transient_edit(prev_block);
             }
             let cur = tab.session.cursor;
-            let out = doc.insert_block(after_block + 1, block_data, cur);
+            let idx = insert_at.min(doc.block_count());
+            let out = doc.insert_block(idx, block_data, cur);
             tab.session.cursor = out.new_cursor;
             tab.session.clear_selection();
             tab.selected_blocks.clear();
+            if block_type == BlockType::DocumentMetadata {
+                tab.visible_metadata = None;
+                tab.images_layout_epoch = tab.images_layout_epoch.wrapping_add(1);
+            }
             tab.scroll_caret_into_view(doc);
         });
+        if block_type == BlockType::DocumentMetadata {
+            self.sync_metadata_abstract_editors();
+            let title_focus = self.focus_popup_input(super::METADATA_FIELD_TITLE_ID);
+            return Task::batch([edit_task, title_focus]);
+        }
         Task::batch([focus_task, edit_task])
     }
 
@@ -731,6 +742,7 @@ impl FolioApp {
             .get_mut(&tab_entry.tab_id)
             .is_some_and(|tab| commit_block_drag_move(tab, &drag));
         self.hover.block = None;
+        self.hover.block_top_edge = false;
         let focus_task = self.focus_editor();
         if moved_any {
             self.mark_document_dirty(tab_entry.doc_id);

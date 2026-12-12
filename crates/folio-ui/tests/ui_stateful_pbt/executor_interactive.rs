@@ -693,7 +693,7 @@ pub fn execute_markdown_and_raw_action(
             // Insert a fresh empty Text block, type trigger text, then press Enter.
             let _ = app.update(Message::InsertBlockType(
                 pane_id,
-                after_idx,
+                after_idx + 1,
                 BlockType::Text,
             ));
             model.record_block_type_usage(BlockType::Text);
@@ -791,7 +791,7 @@ fn execute_raw_edit_lifecycle(
         let pane_id = app.workspace.focused_pane;
         let _ = app.update(Message::InsertBlockType(
             pane_id,
-            after_idx,
+            after_idx + 1,
             BlockType::Table,
         ));
         model.record_block_type_usage(BlockType::Table);

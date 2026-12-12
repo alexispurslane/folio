@@ -707,22 +707,25 @@ fn execute_block_structure_action(
 ) {
     match action {
         UiAction::InsertBlock {
-            after_slot,
+            insert_slot,
+            at_top,
             at_end,
             block_type,
         } => {
             let pane_id = app.workspace.focused_pane;
-            let b_count = model.active_doc().blocks.len().max(1);
-            let after_idx = if *at_end {
-                b_count - 1
+            let b_count = model.active_doc().blocks.len();
+            let insert_at = if *at_top {
+                0
+            } else if *at_end {
+                b_count
             } else {
-                after_slot % b_count
+                insert_slot % (b_count + 1)
             };
-            let _ = app.update(Message::InsertBlockType(pane_id, after_idx, *block_type));
+            let _ = app.update(Message::InsertBlockType(pane_id, insert_at, *block_type));
             model.record_block_type_usage(*block_type);
             let _ = model
                 .active_doc_mut()
-                .insert_block(after_idx, *block_type, "");
+                .insert_block_at(insert_at, *block_type, "");
             model.sync_search_after_context_change(model.search.focused_idx);
         }
         UiAction::ConvertBlock { block_slot, target } => {
@@ -996,21 +999,21 @@ fn execute_document_metadata_action(
     action: &UiAction,
 ) {
     match *action {
-        UiAction::InsertDocumentMetadata { after_slot } => {
+        UiAction::InsertDocumentMetadata { insert_slot } => {
             let pane_id = app.workspace.focused_pane;
-            let b_count = model.active_doc().blocks.len().max(1);
-            let after_idx = after_slot % b_count;
+            let b_count = model.active_doc().blocks.len();
+            let insert_at = insert_slot % (b_count + 1);
             let seeded = model
                 .active_doc()
                 .infer_metadata(&model.settings.author, PBT_TODAY_YMD);
             let _ = app.update(Message::InsertBlockType(
                 pane_id,
-                after_idx,
+                insert_at,
                 BlockType::DocumentMetadata,
             ));
             if model
                 .active_doc_mut()
-                .insert_metadata_block(after_idx, seeded)
+                .insert_metadata_block_at(insert_at, seeded)
                 .is_some()
             {
                 model.record_block_type_usage(BlockType::DocumentMetadata);
