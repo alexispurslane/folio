@@ -979,13 +979,7 @@ impl BlockData {
             }
             Self::Quote { text } => {
                 let cow = text.as_cow();
-                for (idx, line) in cow.lines().enumerate() {
-                    if idx > 0 {
-                        out.push('\n');
-                    }
-                    out.push_str("> ");
-                    out.push_str(line);
-                }
+                write_quote_markdown(&cow, out);
             }
             Self::Callout { kind, text } => {
                 out.push_str("> [!");
@@ -1011,13 +1005,14 @@ impl BlockData {
             }
             Self::Latex { tex } => {
                 let cow = tex.as_cow();
-                if cow.contains('\n') || cow.is_empty() {
+                let trimmed = cow.trim();
+                if trimmed.contains('\n') || trimmed.is_empty() {
                     out.push_str("$$\n");
-                    out.push_str(&cow);
+                    out.push_str(trimmed);
                     out.push_str("\n$$");
                 } else {
                     out.push_str("$$");
-                    out.push_str(&cow);
+                    out.push_str(trimmed);
                     out.push_str("$$");
                 }
             }
@@ -1295,7 +1290,7 @@ fn write_pipe_row(cells: &[String], out: &mut String) {
         if idx > 0 {
             out.push_str(" | ");
         }
-        out.push_str(cell);
+        out.push_str(cell.trim());
     }
     out.push_str(" |");
 }
@@ -1320,6 +1315,20 @@ fn parse_table_editable(raw: &str) -> Option<(Vec<String>, Vec<Vec<String>>)> {
         rows.push(cells);
     }
     Some((headers, rows))
+}
+
+fn write_quote_markdown(text: &str, out: &mut String) {
+    if text.is_empty() {
+        out.push_str("> ");
+        return;
+    }
+    for (idx, line) in text.lines().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str("> ");
+        out.push_str(line);
+    }
 }
 
 pub(super) fn parse_image_markdown(raw: &str) -> Option<(String, String)> {

@@ -416,6 +416,13 @@ fn format_markdown_snapshot_range(
             numbered_ordinal = 0;
             continue;
         }
+        let ann = snapshot.block_annotations_or_empty(b.id);
+        if ann.is_empty()
+            && matches!(&b.data, BlockData::Text { text } if text.as_cow().trim().is_empty())
+        {
+            numbered_ordinal = 0;
+            continue;
+        }
         if matches!(b.data, BlockData::NumberedItem { .. }) {
             numbered_ordinal += 1;
         } else {
@@ -425,8 +432,14 @@ fn format_markdown_snapshot_range(
             out.push_str("\n\n");
         }
         emitted += 1;
-        write_block_annotations_markdown(snapshot.block_annotations_or_empty(b.id), &mut out);
-        b.data.write_markdown(numbered_ordinal, &mut out);
+        write_block_annotations_markdown(ann, &mut out);
+        let is_blank_text = matches!(
+            &b.data,
+            BlockData::Text { text } if text.as_cow().trim().is_empty()
+        );
+        if !is_blank_text {
+            b.data.write_markdown(numbered_ordinal, &mut out);
+        }
     }
     out
 }

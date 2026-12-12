@@ -50,17 +50,18 @@ pub(super) fn is_gfm_separator_row(line: &str) -> bool {
 }
 
 pub(super) fn parse_single_line_or_text(line: &str) -> BlockData {
-    let trimmed = line.trim();
-    if let Some((lvl, body)) = strip_heading_prefix(trimmed) {
+    let lead_trimmed = line.trim_start();
+    let trimmed = lead_trimmed.trim_end();
+    if let Some((lvl, body)) = strip_heading_prefix(lead_trimmed) {
         return BlockData::heading(lvl, body);
     }
-    if let Some(body) = strip_bullet_prefix(trimmed) {
+    if let Some(body) = strip_bullet_prefix(lead_trimmed) {
         return BlockData::bullet_item(body);
     }
-    if let Some(body) = strip_numbered_prefix(trimmed) {
+    if let Some(body) = strip_numbered_prefix(lead_trimmed) {
         return BlockData::numbered_item(body);
     }
-    if let Some(body) = trimmed.strip_prefix("> ") {
+    if let Some(body) = lead_trimmed.strip_prefix("> ") {
         if let Some((kind, rest)) = parse_gfm_callout_marker(body) {
             return BlockData::callout(kind, rest);
         }
@@ -413,7 +414,8 @@ fn parse_next_block(lines: &[&str], i: &mut usize) -> Option<BlockData> {
         *i += 1;
         return Some(BlockData::Divider);
     }
-    if let Some((level, text)) = strip_heading_prefix(trimmed) {
+    let lead_trimmed = raw.trim_start();
+    if let Some((level, text)) = strip_heading_prefix(lead_trimmed) {
         *i += 1;
         return Some(BlockData::heading(level, text));
     }
@@ -436,11 +438,11 @@ fn parse_next_block(lines: &[&str], i: &mut usize) -> Option<BlockData> {
             raw_edit: None,
         });
     }
-    if let Some(body) = strip_bullet_prefix(trimmed) {
+    if let Some(body) = strip_bullet_prefix(lead_trimmed) {
         *i += 1;
         return Some(BlockData::bullet_item(body));
     }
-    if let Some(body) = strip_numbered_prefix(trimmed) {
+    if let Some(body) = strip_numbered_prefix(lead_trimmed) {
         *i += 1;
         return Some(BlockData::numbered_item(body));
     }
@@ -506,7 +508,7 @@ fn parse_blockquote_block(lines: &[&str], i: &mut usize) -> BlockData {
         *i += 1;
     }
     let slice = &lines[start..*i];
-    let first_body = strip_quote_prefix(slice[0].trim());
+    let first_body = strip_quote_prefix(slice[0].trim_start());
     if let Some((kind, first_rest)) = parse_gfm_callout_marker(first_body) {
         let body = join_quote_rest(first_rest, &slice[1..]);
         return BlockData::callout(kind, body);
@@ -519,7 +521,7 @@ fn parse_blockquote_block(lines: &[&str], i: &mut usize) -> BlockData {
         if idx > 0 {
             joined.push(' ');
         }
-        joined.push_str(strip_quote_prefix(raw.trim()));
+        joined.push_str(strip_quote_prefix(raw.trim_start()));
     }
     BlockData::quote(joined)
 }
@@ -547,7 +549,7 @@ fn join_quote_rest(first_rest: &str, tail_lines: &[&str]) -> String {
         body.push_str(first_rest);
     }
     for raw in tail_lines {
-        let piece = strip_quote_prefix(raw.trim());
+        let piece = strip_quote_prefix(raw.trim_start());
         if piece.is_empty() {
             continue;
         }
