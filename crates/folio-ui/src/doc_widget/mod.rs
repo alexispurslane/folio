@@ -391,8 +391,8 @@ pub struct SharedRenderServices {
     pub ghost_min_chars: AtomicU8,
     pub search_cache: Arc<SharedSearchCache>,
     pub search_worker: Arc<SearchWorker>,
-    pub script_cache: Arc<folio_core::SharedScriptIndexCache>,
-    pub script_worker: Arc<folio_core::ScriptIndexWorker>,
+    pub entity_cache: Arc<folio_core::SharedEntityIndexCache>,
+    pub entity_worker: Arc<folio_core::EntityIndexWorker>,
     pub search_highlights: ArcSwap<SearchHighlightOverlay>,
     pub on_widget_event: RwLock<Option<WidgetEventCallback>>,
 }
@@ -419,7 +419,7 @@ impl SharedRenderServices {
         self.block_cache.check_invariants();
         self.spell_cache.check_invariants();
         self.search_cache.check_invariants();
-        self.script_cache.check_invariants();
+        self.entity_cache.check_invariants();
     }
 
     /// Returns the resolved inline citation label map for `doc_id` (empty if none formatted yet).

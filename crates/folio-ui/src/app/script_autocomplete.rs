@@ -6,8 +6,8 @@ use crate::kit;
 use crate::workspace::PaneId;
 use folio_cite::SearchHit;
 use folio_core::{
-    BlockData, CitationTrigger, DocPos, DocumentBuffer, EditOrigin, ScriptElementKind,
-    ScriptIndexSnapshot, detect_active_citation_trigger,
+    BlockData, CitationTrigger, DocPos, DocumentBuffer, EditOrigin, EntityIndexSnapshot,
+    ScriptElementKind, detect_active_citation_trigger,
 };
 use folio_typo::Rect;
 use iced::widget::{Id, button, column, container, row, space, text};
@@ -334,7 +334,7 @@ where
 }
 
 fn character_candidate_detail(
-    snapshot: &ScriptIndexSnapshot,
+    snapshot: &EntityIndexSnapshot,
     name: &str,
     is_top_predicted: bool,
 ) -> Option<String> {
@@ -353,7 +353,7 @@ fn character_candidate_detail(
 /// Builds ranked screenplay autocomplete candidates for `trigger` from `snapshot` in `O(C + L)`.
 pub fn build_script_candidates(
     trigger: &AutocompleteTrigger,
-    snapshot: &ScriptIndexSnapshot,
+    snapshot: &EntityIndexSnapshot,
 ) -> Vec<ScriptAutocompleteCandidate> {
     match trigger {
         AutocompleteTrigger::Citation { .. } => Vec::new(),
@@ -475,7 +475,7 @@ impl FolioApp {
         if matches!(trigger, AutocompleteTrigger::Citation { .. }) {
             return self.open_or_update_citation_autocomplete(pane_id, trigger, caret_rect);
         }
-        let snap = self.services.script_cache.snapshot();
+        let snap = self.services.entity_cache.snapshot();
         let candidates = build_script_candidates(&trigger, &snap);
         if candidates.is_empty() {
             self.overlay.close_autocomplete();
@@ -509,7 +509,7 @@ impl FolioApp {
         if !matches!(ac.payload, AutocompletePayload::Script { .. }) {
             return;
         }
-        let snap = self.services.script_cache.snapshot();
+        let snap = self.services.entity_cache.snapshot();
         let candidates = build_script_candidates(&ac.trigger, &snap);
         if candidates.is_empty() {
             self.overlay.close_autocomplete();

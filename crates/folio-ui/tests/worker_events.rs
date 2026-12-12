@@ -141,7 +141,7 @@ fn coalesce_worker_events_deduplicates_all_variants() {
             doc_id: 1,
             revision: 3,
         },
-        WorkerEvent::ScriptIndexUpdated {
+        WorkerEvent::EntityIndexUpdated {
             doc_id: 1,
             revision: 2,
         },
@@ -169,11 +169,11 @@ fn coalesce_worker_events_deduplicates_all_variants() {
             doc_id: 2,
             revision: 4,
         },
-        WorkerEvent::ScriptIndexUpdated {
+        WorkerEvent::EntityIndexUpdated {
             doc_id: 1,
             revision: 7,
         },
-        WorkerEvent::ScriptIndexUpdated {
+        WorkerEvent::EntityIndexUpdated {
             doc_id: 2,
             revision: 3,
         },
@@ -221,7 +221,7 @@ fn coalesce_worker_events_deduplicates_all_variants() {
                 doc_id: 1,
                 revision: 9,
             },
-            WorkerEvent::ScriptIndexUpdated {
+            WorkerEvent::EntityIndexUpdated {
                 doc_id: 1,
                 revision: 7,
             },
@@ -244,7 +244,7 @@ fn coalesce_worker_events_deduplicates_all_variants() {
                 doc_id: 2,
                 revision: 4,
             },
-            WorkerEvent::ScriptIndexUpdated {
+            WorkerEvent::EntityIndexUpdated {
                 doc_id: 2,
                 revision: 3,
             },

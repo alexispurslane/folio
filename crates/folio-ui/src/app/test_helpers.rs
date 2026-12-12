@@ -354,7 +354,7 @@ impl FolioApp {
                 let busy = self.services.spell_worker.has_pending_work()
                     || self.services.search_worker.has_pending_work()
                     || self.services.citation_worker.has_pending_work()
-                    || self.services.script_worker.has_pending_work()
+                    || self.services.entity_worker.has_pending_work()
                     || self.services.height_worker.has_pending_work();
                 if !busy {
                     break;
@@ -372,7 +372,7 @@ impl FolioApp {
             if !self.services.spell_worker.has_pending_work()
                 && !self.services.search_worker.has_pending_work()
                 && !self.services.citation_worker.has_pending_work()
-                && !self.services.script_worker.has_pending_work()
+                && !self.services.entity_worker.has_pending_work()
                 && !self.services.height_worker.has_pending_work()
                 && !pending_writebacks
                 && !pending_events
@@ -384,11 +384,11 @@ impl FolioApp {
             }
         }
         panic!(
-            "flush_background_workers_sync timed out (spell={}, search={}, cite={}, script={}, height={}, writebacks={}, events={})",
+            "flush_background_workers_sync timed out (spell={}, search={}, cite={}, entity={}, height={}, writebacks={}, events={})",
             self.services.spell_worker.has_pending_work(),
             self.services.search_worker.has_pending_work(),
             self.services.citation_worker.has_pending_work(),
-            self.services.script_worker.has_pending_work(),
+            self.services.entity_worker.has_pending_work(),
             self.services.height_worker.has_pending_work(),
             self.services.index_hub.has_pending_writebacks(),
             self.worker_events_stream.has_pending_events(),

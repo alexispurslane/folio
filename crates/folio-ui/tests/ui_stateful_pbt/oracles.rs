@@ -14,7 +14,7 @@ use crate::model::{ModelBlock, ReferenceUiModel};
 use crate::search_model::NaiveMatch;
 use folio_cite::BookmarkCitation;
 use folio_core::{
-    BlockData, BlockType, DocumentBuffer, ScriptElementKind, compute_script_index_uncached,
+    BlockData, BlockType, DocumentBuffer, ScriptElementKind, compute_entity_index_uncached,
     extract_document_citations,
 };
 use folio_spell::{DocSpellIssue, SpellIssueKind, compute_script_lints_uncached};
@@ -964,28 +964,35 @@ fn assert_script_index_and_timing_oracles(
         return;
     };
 
-    // 1. ScriptIndex differential oracle.
+    // 1. EntityIndex differential oracle.
     let doc_snap = open.doc.snapshot();
-    let expected_idx = compute_script_index_uncached(active_doc_id.0, &doc_snap);
-    let cached_idx = app.services.script_cache.snapshot();
-    if model.active_doc().script_block_count() == 0 {
+    let expected_idx = compute_entity_index_uncached(active_doc_id.0, &doc_snap);
+    let cached_idx = app.services.entity_cache.snapshot();
+    if expected_idx.is_empty() {
         assert!(
-            cached_idx.characters.is_empty() && cached_idx.locations.is_empty(),
-            "step {step_idx} ({action:?}): ScriptIndex cache must be empty on pure prose doc"
+            cached_idx.is_empty(),
+            "step {step_idx} ({action:?}): EntityIndex cache must be empty on pure prose doc"
         );
-        assert!(expected_idx.characters.is_empty() && expected_idx.locations.is_empty());
     } else {
         assert_eq!(
             cached_idx.doc_id, active_doc_id.0,
-            "step {step_idx} ({action:?}): ScriptIndex cache doc_id lagged active doc"
+            "step {step_idx} ({action:?}): EntityIndex cache doc_id lagged active doc"
+        );
+        assert_eq!(
+            cached_idx.dictionary_fingerprint, expected_idx.dictionary_fingerprint,
+            "step {step_idx} ({action:?}): EntityIndex fingerprint diverged from uncached oracle"
+        );
+        assert_eq!(
+            cached_idx.entities, expected_idx.entities,
+            "step {step_idx} ({action:?}): EntityIndex entities diverged from uncached oracle"
         );
         assert_eq!(
             cached_idx.characters, expected_idx.characters,
-            "step {step_idx} ({action:?}): ScriptIndex cached characters diverged from uncached oracle"
+            "step {step_idx} ({action:?}): EntityIndex cached characters diverged from uncached oracle"
         );
         assert_eq!(
             cached_idx.locations, expected_idx.locations,
-            "step {step_idx} ({action:?}): ScriptIndex cached locations diverged from uncached oracle"
+            "step {step_idx} ({action:?}): EntityIndex cached locations diverged from uncached oracle"
         );
     }
 

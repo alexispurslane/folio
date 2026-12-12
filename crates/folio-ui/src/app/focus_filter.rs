@@ -354,10 +354,10 @@ impl FolioApp {
         canonical_name: &str,
         cur_block: usize,
     ) -> Option<(usize, usize, usize)> {
-        let snap = self.services.script_cache.snapshot();
+        let snap = self.services.entity_cache.snapshot();
         if snap.doc_id != tab.doc_id
-            || self.services.script_worker.has_pending_work()
-            || self.services.script_cache.revision() == 0
+            || self.services.entity_worker.has_pending_work()
+            || self.services.entity_cache.revision() == 0
         {
             return None;
         }

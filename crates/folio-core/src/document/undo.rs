@@ -67,6 +67,7 @@ pub(super) enum BlockUndoOp {
         start: usize,
         from_offsets: Vec<usize>,
     },
+    Compound(Vec<BlockUndoOp>),
 }
 
 #[derive(Debug, Clone)]
@@ -207,6 +208,122 @@ impl DocumentBuffer {
             dirty_blocks: dirty,
             new_cursor,
         })
+    }
+
+    /// Applies non-overlapping intra-block `replacements` and optionally upserts the singleton
+    /// `DocumentMetadata` block (updating it in place or inserting it at block `0`) in ONE
+    /// single atomic undoable edit.
+    pub fn apply_text_replacements_and_upsert_metadata(
+        &mut self,
+        replacements: &[(usize, Range<usize>, String)],
+        next_meta: Option<super::metadata::DocumentMetadata>,
+        cursor_before: DocPos,
+    ) -> EditOutcome {
+        let cursor_before = self.clamp_pos(cursor_before);
+        let meta_changed = match (&next_meta, self.document_metadata()) {
+            (Some(next), Some(cur)) => cur != next,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if replacements.is_empty() && !meta_changed {
+            return EditOutcome {
+                version: self.version,
+                dirty_blocks: 0..0,
+                new_cursor: cursor_before,
+            };
+        }
+        self.undo_cursor = None;
+        self.redo_indices.clear();
+
+        let mut compound_ops: Vec<BlockUndoOp> = Vec::new();
+        let mut min_b = usize::MAX;
+        let mut max_b = 0usize;
+        let mut cursor_after = cursor_before;
+
+        if !replacements.is_empty() {
+            let mut undo_edits = Vec::with_capacity(replacements.len());
+            for (block_idx, range, replacement) in replacements {
+                let b = *block_idx;
+                if b >= self.block_count() {
+                    continue;
+                }
+                let len = self.block_text_len(b);
+                if range.start > range.end || range.end > len {
+                    continue;
+                }
+                let removed = self.apply_edit_text(b, range.clone(), replacement);
+                min_b = min_b.min(b);
+                max_b = max_b.max(b + 1);
+                cursor_after = DocPos::new(b, range.start + replacement.len());
+                undo_edits.push(TextEditUndo {
+                    block_idx: b,
+                    byte_start: range.start,
+                    removed,
+                    inserted: replacement.clone(),
+                });
+            }
+            if !undo_edits.is_empty() {
+                compound_ops.push(BlockUndoOp::EditTextBatch(undo_edits));
+            }
+        }
+
+        if meta_changed && let Some(meta) = next_meta {
+            if let Some(meta_idx) = self.metadata_block_index() {
+                let old_data = self.apply_replace_block_data(
+                    meta_idx,
+                    BlockData::DocumentMetadata(Box::new(meta)),
+                );
+                min_b = min_b.min(meta_idx);
+                max_b = max_b.max(meta_idx + 1);
+                compound_ops.push(BlockUndoOp::ReplaceBlockData {
+                    block_idx: meta_idx,
+                    old_data,
+                });
+            } else {
+                let id = self.next_id;
+                self.next_id += 1;
+                let inserted = vec![RecordedBlock {
+                    id,
+                    data: BlockData::DocumentMetadata(Box::new(meta)),
+                    annotations: BlockAnnotations::default(),
+                }];
+                let dirty = self.apply_recorded_splice(0, 0, &inserted);
+                min_b = min_b.min(dirty.start);
+                max_b = max_b.max(dirty.end);
+                cursor_after = DocPos::new(cursor_after.block + 1, cursor_after.offset);
+                compound_ops.push(BlockUndoOp::SpliceBlocks {
+                    start: 0,
+                    removed: Vec::new(),
+                    inserted,
+                });
+            }
+        }
+
+        if compound_ops.is_empty() {
+            return EditOutcome {
+                version: self.version,
+                dirty_blocks: 0..0,
+                new_cursor: cursor_before,
+            };
+        }
+
+        let op = if compound_ops.len() == 1 {
+            compound_ops.pop().unwrap()
+        } else {
+            BlockUndoOp::Compound(compound_ops)
+        };
+        let clamped_after = self.clamp_pos(cursor_after);
+        self.undo_log.push(UndoRecord {
+            op,
+            cursor_before,
+            cursor_after: clamped_after,
+        });
+        let dirty_blocks = if min_b < max_b { min_b..max_b } else { 0..0 };
+        EditOutcome {
+            version: self.version,
+            dirty_blocks,
+            new_cursor: clamped_after,
+        }
     }
 
     /// Inserts genuinely new unannotated blocks at `start` (`remove_count == 0`).
@@ -702,6 +819,21 @@ impl DocumentBuffer {
             BlockUndoOp::MoveBlock { .. }
             | BlockUndoOp::MoveBlockRange { .. }
             | BlockUndoOp::PermuteSpan { .. } => self.apply_inverse_reorder(op),
+            BlockUndoOp::Compound(ops) => {
+                let mut inv_ops = Vec::with_capacity(ops.len());
+                let mut min_d = usize::MAX;
+                let mut max_d = 0usize;
+                for sub in ops.iter().rev() {
+                    let (inv, dirty) = self.apply_inverse(sub);
+                    inv_ops.push(inv);
+                    if !dirty.is_empty() {
+                        min_d = min_d.min(dirty.start);
+                        max_d = max_d.max(dirty.end);
+                    }
+                }
+                let dirty = if min_d < max_d { min_d..max_d } else { 0..0 };
+                (BlockUndoOp::Compound(inv_ops), dirty)
+            }
         }
     }
 

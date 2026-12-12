@@ -1174,7 +1174,7 @@ fn focus_filter_flag_labels_pluralization_stepping_and_uncached_speaker_scan() {
     let dir_prose = TempDir::new().expect("tempdir");
     let mut prose_app = boot_app_with_blocks(&dir_prose, vec![BlockData::text("Pure prose.")]);
     prose_app.flush_background_workers_sync();
-    assert_eq!(prose_app.services.script_cache.revision(), 0);
+    assert_eq!(prose_app.services.entity_cache.revision(), 0);
     let p_pane = prose_app.workspace.focused_pane;
     let p_tab = prose_app.workspace.active_tab_of(p_pane).unwrap().tab_id;
     let p_doc_id = prose_app.tab_models[&p_tab].doc_id;

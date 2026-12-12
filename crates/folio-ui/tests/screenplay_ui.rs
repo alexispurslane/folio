@@ -6,7 +6,7 @@
 use folio_cite::{BookmarkCitation, CitationKind, CitationStore, SourceKind};
 use folio_core::{
     BlockComment, BlockData, BlockFlags, DocPos, DocumentBuffer, EditOrigin, Key, KeyStroke,
-    Modifiers, ScriptElementKind, compute_script_index_uncached,
+    Modifiers, ScriptElementKind, compute_entity_index_uncached,
 };
 use folio_spell::{PersonalDictionary, SpellDictionary};
 use folio_typo::{FontLibrary, TypographyConfig, format_eighths_of_page, screenplay_page_body_height_px};
@@ -188,18 +188,18 @@ fn script_index_worker_skips_pure_prose_and_indexes_screenplay_edits_live() {
     ]);
 
     assert_eq!(
-        app.services.script_cache.full_sweep_count(),
+        app.services.entity_cache.full_sweep_count(),
         0,
         "pure prose boot must skip ScriptIndexWorker in O(1) with zero sweeps"
     );
-    assert_eq!(app.services.script_cache.incremental_patch_count(), 0);
-    assert!(app.services.script_cache.snapshot().is_empty());
+    assert_eq!(app.services.entity_cache.incremental_patch_count(), 0);
+    assert!(app.services.entity_cache.snapshot().is_empty());
 
     // Editing pure prose must keep zero sweeps/patches.
     app.insert_text_in_active_pane(" More prose.");
     app.flush_background_workers_sync();
-    assert_eq!(app.services.script_cache.full_sweep_count(), 0);
-    assert_eq!(app.services.script_cache.incremental_patch_count(), 0);
+    assert_eq!(app.services.entity_cache.full_sweep_count(), 0);
+    assert_eq!(app.services.entity_cache.incremental_patch_count(), 0);
 
     // Adding screenplay blocks wakes ScriptIndexWorker and matches uncached differential oracle.
     let doc_id = app.inspect_ui_state().active_doc_id.expect("active doc");
@@ -224,12 +224,12 @@ fn script_index_worker_skips_pure_prose_and_indexes_screenplay_edits_live() {
     });
     app.flush_background_workers_sync();
 
-    let live = app.services.script_cache.snapshot();
-    let expected = compute_script_index_uncached(doc_id.0, &shared_doc.snapshot());
+    let live = app.services.entity_cache.snapshot();
+    let expected = compute_entity_index_uncached(doc_id.0, &shared_doc.snapshot());
     assert_eq!(live.doc_id, doc_id.0);
     assert_eq!(live.characters, expected.characters);
     assert_eq!(live.locations, expected.locations);
-    assert!(app.services.script_cache.revision() >= 1);
+    assert!(app.services.entity_cache.revision() >= 1);
     app.services.check_invariants();
 }
 
@@ -482,7 +482,7 @@ fn citation_autocomplete_still_works_inside_screenplay_dialogue_block() {
 
     // WorkerEvent::ScriptIndexUpdated must NOT disturb an open Citation autocomplete.
     let doc_id = app.inspect_ui_state().active_doc_id.expect("active doc");
-    let _ = app.update(Message::Worker(WorkerEvent::ScriptIndexUpdated {
+    let _ = app.update(Message::Worker(WorkerEvent::EntityIndexUpdated {
         doc_id: doc_id.0,
         revision: 99,
     }));
@@ -1017,15 +1017,15 @@ fn rename_character_modal_select_all_and_clear_toggle_multiple_action_mentions()
 #[test]
 fn worker_event_script_index_updated_coalesces_per_doc_id() {
     let burst = vec![
-        WorkerEvent::ScriptIndexUpdated {
+        WorkerEvent::EntityIndexUpdated {
             doc_id: 1,
             revision: 2,
         },
-        WorkerEvent::ScriptIndexUpdated {
+        WorkerEvent::EntityIndexUpdated {
             doc_id: 2,
             revision: 5,
         },
-        WorkerEvent::ScriptIndexUpdated {
+        WorkerEvent::EntityIndexUpdated {
             doc_id: 1,
             revision: 9,
         },
@@ -1034,11 +1034,11 @@ fn worker_event_script_index_updated_coalesces_per_doc_id() {
     assert_eq!(
         coalesced,
         vec![
-            WorkerEvent::ScriptIndexUpdated {
+            WorkerEvent::EntityIndexUpdated {
                 doc_id: 1,
                 revision: 9,
             },
-            WorkerEvent::ScriptIndexUpdated {
+            WorkerEvent::EntityIndexUpdated {
                 doc_id: 2,
                 revision: 5,
             },
@@ -1060,7 +1060,7 @@ fn script_autocomplete_details_filtering_selection_clamp_modal_guard_and_live_re
         BlockData::script(ScriptElementKind::Character, "MARA"),
         BlockData::script(ScriptElementKind::Dialogue, "Solo."),
     ]);
-    let snap2 = compute_script_index_uncached(1, &two_speakers.snapshot());
+    let snap2 = compute_entity_index_uncached(1, &two_speakers.snapshot());
     let empty_cands = build_script_candidates(
         &AutocompleteTrigger::CharacterName {
             block_idx: 6,
@@ -1089,7 +1089,7 @@ fn script_autocomplete_details_filtering_selection_clamp_modal_guard_and_live_re
         BlockData::script(ScriptElementKind::Character, "MARA"),
         BlockData::script(ScriptElementKind::Dialogue, "Only."),
     ]);
-    let snap1 = compute_script_index_uncached(1, &one_speaker.snapshot());
+    let snap1 = compute_entity_index_uncached(1, &one_speaker.snapshot());
     let solo_cands = build_script_candidates(
         &AutocompleteTrigger::CharacterName {
             block_idx: 2,
@@ -1145,9 +1145,9 @@ fn script_autocomplete_modal_guard_selection_preservation_and_live_refresh() {
     app.set_active_cursor_and_mark(DocPos::new(5, 0), None);
     type_str(&mut app, "A");
     app.flush_background_workers_sync();
-    let _ = app.update(Message::Worker(WorkerEvent::ScriptIndexUpdated {
+    let _ = app.update(Message::Worker(WorkerEvent::EntityIndexUpdated {
         doc_id: doc_id.0,
-        revision: app.services.script_cache.revision(),
+        revision: app.services.entity_cache.revision(),
     }));
     let (sel0, items0) = app.active_autocomplete_snapshot().expect("items containing A");
     assert_eq!(items0.len(), 3, "expected A, ELIAS, MARA, got {items0:?}");
@@ -1158,7 +1158,7 @@ fn script_autocomplete_modal_guard_selection_preservation_and_live_refresh() {
     assert_eq!(app.active_autocomplete_snapshot().expect("open").0, 2);
 
     // Refresh with WRONG doc_id must leave selection and items untouched.
-    let _ = app.update(Message::Worker(WorkerEvent::ScriptIndexUpdated {
+    let _ = app.update(Message::Worker(WorkerEvent::EntityIndexUpdated {
         doc_id: doc_id.0 + 999,
         revision: 99,
     }));
@@ -1170,9 +1170,9 @@ fn script_autocomplete_modal_guard_selection_preservation_and_live_refresh() {
         d.delete_blocks(&[1, 2, 3, 4], DocPos::new(1, 0));
     });
     app.flush_background_workers_sync();
-    let _ = app.update(Message::Worker(WorkerEvent::ScriptIndexUpdated {
+    let _ = app.update(Message::Worker(WorkerEvent::EntityIndexUpdated {
         doc_id: doc_id.0,
-        revision: app.services.script_cache.revision(),
+        revision: app.services.entity_cache.revision(),
     }));
     let (sel_after, items_after) = app
         .active_autocomplete_snapshot()
@@ -1194,9 +1194,9 @@ fn script_autocomplete_modal_guard_selection_preservation_and_live_refresh() {
     send_key(&mut app, Key::Backspace);
     type_str(&mut app, "A");
     app.flush_background_workers_sync();
-    let _ = app.update(Message::Worker(WorkerEvent::ScriptIndexUpdated {
+    let _ = app.update(Message::Worker(WorkerEvent::EntityIndexUpdated {
         doc_id: doc_id.0,
-        revision: app.services.script_cache.revision(),
+        revision: app.services.entity_cache.revision(),
     }));
     send_key(&mut app, Key::ArrowDown);
     send_key(&mut app, Key::ArrowDown);

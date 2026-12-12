@@ -10,7 +10,7 @@ use crate::oracles::expected_reconciled_blocks_and_authors;
 use folio_core::{
     BlockFlags, BlockType, DocPos, DocumentMetadataField, Key, KeyStroke, Modifiers,
     ScriptElementKind,
-    canonical_character_name, find_action_character_mentions, plan_character_rename,
+    canonical_character_name, find_entity_prose_mentions, plan_entity_rename,
 };
 use folio_ui::FocusFilter;
 use folio_ui::app::{
@@ -325,7 +325,7 @@ fn execute_rename_character(
     include_actions: bool,
 ) {
     app.flush_background_workers_sync();
-    let script_snap = app.services.script_cache.snapshot();
+    let script_snap = app.services.entity_cache.snapshot();
     if script_snap.characters.is_empty() {
         return;
     }
@@ -341,7 +341,7 @@ fn execute_rename_character(
         return;
     };
     let doc_snap = app.documents[&active_doc_id].doc.snapshot();
-    let action_blocks: BTreeSet<usize> = find_action_character_mentions(&doc_snap, &old_canon)
+    let action_blocks: BTreeSet<usize> = find_entity_prose_mentions(&doc_snap, &old_canon)
         .into_iter()
         .map(|m| m.block_idx)
         .collect();
@@ -350,7 +350,8 @@ fn execute_rename_character(
     } else {
         HashSet::new()
     };
-    let replacements = plan_character_rename(&doc_snap, &old_canon, new_name, &selected_actions);
+    let replacements = plan_entity_rename(&doc_snap, &old_canon, new_name, &selected_actions)
+        .text_replacements;
 
     let _ = app.update(Message::ScriptInspector(ScriptInspectorAction::OpenRename(
         old_canon,

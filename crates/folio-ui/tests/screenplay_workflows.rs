@@ -488,7 +488,7 @@ An omitted beat that stays dimmed.
     );
 
     // ScriptIndexWorker indexed MARA and ELIAS, and RightDrawer::Script tab renders in Simulator!
-    let script_snap = app.services.script_cache.snapshot();
+    let script_snap = app.services.entity_cache.snapshot();
     assert!(
         script_snap
             .characters

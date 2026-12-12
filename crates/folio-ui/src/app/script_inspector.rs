@@ -8,8 +8,8 @@ use crate::kit::{self, SegmentOption};
 use crate::render_list::FocusFilter;
 use crate::workspace::DocId;
 use folio_core::{
-    ActionRenameMatch, CharacterStats, EditOrigin, LocationStats, canonical_character_name,
-    find_action_character_mentions, plan_character_rename,
+    CharacterStats, EditOrigin, EntityRenameMatch, LocationStats, canonical_character_name,
+    find_entity_prose_mentions, plan_entity_rename,
 };
 use iced::widget::{Id, button, column, container, row, scrollable, space, text};
 use iced::{Alignment, Element, Length, Padding, Task};
@@ -86,7 +86,7 @@ pub(crate) struct ScriptInspectorState {
     pub(super) location_cycle: HashMap<(DocId, String), usize>,
 }
 
-fn group_action_mentions_by_block(matches: Vec<ActionRenameMatch>) -> Vec<ActionMentionRow> {
+fn group_action_mentions_by_block(matches: Vec<EntityRenameMatch>) -> Vec<ActionMentionRow> {
     let mut rows: Vec<ActionMentionRow> = Vec::new();
     for m in matches {
         if let Some(last) = rows.last_mut()
@@ -222,7 +222,7 @@ impl FolioApp {
         }
         let first_char = self
             .services
-            .script_cache
+            .entity_cache
             .snapshot()
             .characters
             .first()
@@ -246,13 +246,13 @@ impl FolioApp {
             return Task::none();
         }
         let doc_snap = open.doc.snapshot();
-        let script_snap = self.services.script_cache.snapshot();
+        let script_snap = self.services.entity_cache.snapshot();
         let cue_count = script_snap
             .characters
             .binary_search_by(|c| c.canonical_name.as_str().cmp(canonical.as_str()))
             .ok()
             .map_or(0, |i| script_snap.characters[i].character_block_indices.len());
-        let mentions = find_action_character_mentions(&doc_snap, &canonical);
+        let mentions = find_entity_prose_mentions(&doc_snap, &canonical);
         let action_rows = group_action_mentions_by_block(mentions);
 
         self.open_overlay(ActiveOverlay::RenameCharacter(Box::new(
@@ -292,20 +292,24 @@ impl FolioApp {
         };
         let doc_handle = tab.doc.clone();
         let snap = doc_handle.snapshot();
-        let replacements = plan_character_rename(
+        let plan = plan_entity_rename(
             &snap,
             &rename.old_canonical,
             trimmed_new,
             &rename.selected_action_blocks,
         );
-        let edit_count = replacements.len();
-        if edit_count == 0 {
+        let edit_count = plan.text_replacements.len();
+        if edit_count == 0 && plan.metadata_updated.is_none() {
             self.status_toast = format!("No matching cues found for {}", rename.old_canonical);
             return self.focus_editor();
         }
 
         doc_handle.edit(EditOrigin::User, |doc| {
-            let out = doc.apply_text_replacements(&replacements, tab.session.cursor);
+            let out = doc.apply_text_replacements_and_upsert_metadata(
+                &plan.text_replacements,
+                plan.metadata_updated,
+                tab.session.cursor,
+            );
             tab.session.cursor = out.new_cursor;
             tab.session.clear_selection();
             tab.session.reset_kill_yank_chain();
@@ -324,7 +328,7 @@ impl FolioApp {
         let Some(doc_id) = self.active_doc_id() else {
             return Task::none();
         };
-        let snap = self.services.script_cache.snapshot();
+        let snap = self.services.entity_cache.snapshot();
         let Some(loc) = snap
             .locations
             .binary_search_by(|l| l.name.as_str().cmp(loc_name))
@@ -386,7 +390,7 @@ impl FolioApp {
             p,
         );
 
-        let snap = self.services.script_cache.snapshot();
+        let snap = self.services.entity_cache.snapshot();
         let body: Element<'_, Message> = if snap.doc_id != doc_id.0 && snap.is_empty() {
             text("Indexing screenplay...")
                 .size(12.0)

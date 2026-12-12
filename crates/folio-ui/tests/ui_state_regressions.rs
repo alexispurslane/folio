@@ -3146,14 +3146,14 @@ fn script_index_worker_ignores_inactive_tab_events_on_pure_prose_doc() {
     let _ = app.update(Message::InsertBlockType(pane, 3, BlockType::Dialogue));
     app.type_in_block_at(4, 0, "Ready.");
     app.flush_background_workers_sync();
-    assert_eq!(app.services.script_cache.snapshot().characters.len(), 1);
+    assert_eq!(app.services.entity_cache.snapshot().characters.len(), 1);
 
     // Open a pure-prose second tab; ScriptIndexCache must clear to empty.
     let _ = app.update(Message::NewTabInPane(pane));
     app.flush_background_workers_sync();
     let doc2_id = app.inspect_ui_state().active_doc_id.expect("doc 2");
     assert_ne!(doc1_id, doc2_id);
-    assert!(app.services.script_cache.snapshot().is_empty());
+    assert!(app.services.entity_cache.snapshot().is_empty());
 
     // A background edit / writeback on inactive tab 1 must NOT clobber active pure-prose cache.
     let inactive_doc = app.documents[&doc1_id].doc.clone();
@@ -3165,7 +3165,7 @@ fn script_index_worker_ignores_inactive_tab_events_on_pure_prose_doc() {
         );
     });
     app.flush_background_workers_sync();
-    let snap = app.services.script_cache.snapshot();
+    let snap = app.services.entity_cache.snapshot();
     assert!(
         snap.characters.is_empty() && snap.locations.is_empty(),
         "inactive script tab writeback must not overwrite active pure-prose ScriptIndexCache"
@@ -3184,18 +3184,18 @@ fn script_index_worker_restores_doc_id_after_script_prose_script_tab_roundtrip()
     // Empty Transition block -> script_block_count == 1 with empty cast/locations.
     let _ = app.update(Message::InsertBlockType(pane, 1, BlockType::Transition));
     app.flush_background_workers_sync();
-    assert_eq!(app.services.script_cache.snapshot().doc_id, doc1_id.0);
+    assert_eq!(app.services.entity_cache.snapshot().doc_id, doc1_id.0);
 
     // Switch to pure prose tab (hits zero-wakeup fast path) then immediately back to tab 1.
     let _ = app.update(Message::NewTabInPane(pane));
     app.flush_background_workers_sync();
     let doc2_id = app.inspect_ui_state().active_doc_id.expect("doc 2");
-    assert_eq!(app.services.script_cache.snapshot().doc_id, doc2_id.0);
+    assert_eq!(app.services.entity_cache.snapshot().doc_id, doc2_id.0);
 
     let _ = app.update(Message::SelectTab(pane, 0));
     app.flush_background_workers_sync();
     assert_eq!(
-        app.services.script_cache.snapshot().doc_id,
+        app.services.entity_cache.snapshot().doc_id,
         doc1_id.0,
         "returning to an unchanged screenplay tab after a pure-prose fast-path switch must restore doc_id"
     );

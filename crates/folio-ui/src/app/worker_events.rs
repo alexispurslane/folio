@@ -42,7 +42,7 @@ pub enum WorkerEvent {
     CitationsUpdated { doc_id: u64, labels_changed: bool },
     CitationIndexUpdated(CitationIndexPatch),
     SpellUpdated { doc_id: u64, revision: u64 },
-    ScriptIndexUpdated { doc_id: u64, revision: u64 },
+    EntityIndexUpdated { doc_id: u64, revision: u64 },
     SearchUpdated { revision: u64 },
     FaviconReady { domain: String, bytes: Vec<u8> },
     FrameGeometryReady(Box<FrameGeometryUpdate>),
@@ -136,7 +136,7 @@ fn coalesce_keyed_event<K: Eq + Hash>(
 /// Coalesces a burst of `WorkerEvent`s so rapid worker publishes do not flood `FolioApp::update`.
 ///
 /// - Collapses multiple `WritebackReady` into one.
-/// - Keeps the latest `revision` per `doc_id` for `SpellUpdated` and `ScriptIndexUpdated`.
+/// - Keeps the latest `revision` per `doc_id` for `SpellUpdated` and `EntityIndexUpdated`.
 /// - Keeps the latest `revision` for `SearchUpdated`.
 /// - Merges `CitationsUpdated` per `doc_id` by OR-ing `labels_changed`.
 /// - Coalesces `CitationIndexUpdated`: `Replace` supersedes any earlier `Replace` or `DocUsages`,
@@ -152,7 +152,7 @@ pub fn coalesce_worker_events(events: Vec<WorkerEvent>) -> Vec<WorkerEvent> {
     let mut frame_geom_idx: HashMap<u64, usize> = HashMap::new();
     let mut viewport_sized_idx: HashMap<u64, usize> = HashMap::new();
     let mut spell_idx: HashMap<u64, usize> = HashMap::new();
-    let mut script_idx: HashMap<u64, usize> = HashMap::new();
+    let mut entity_idx: HashMap<u64, usize> = HashMap::new();
     let mut cite_idx: HashMap<u64, usize> = HashMap::new();
     let mut favicon_idx: HashMap<String, usize> = HashMap::new();
     let mut cite_index_replace_idx: Option<usize> = None;
@@ -226,12 +226,12 @@ pub fn coalesce_worker_events(events: Vec<WorkerEvent>) -> Vec<WorkerEvent> {
                     WorkerEvent::SpellUpdated { doc_id, revision },
                 );
             }
-            WorkerEvent::ScriptIndexUpdated { doc_id, revision } => {
+            WorkerEvent::EntityIndexUpdated { doc_id, revision } => {
                 coalesce_keyed_event(
                     &mut out,
-                    &mut script_idx,
+                    &mut entity_idx,
                     doc_id,
-                    WorkerEvent::ScriptIndexUpdated { doc_id, revision },
+                    WorkerEvent::EntityIndexUpdated { doc_id, revision },
                 );
             }
             WorkerEvent::SearchUpdated { revision } => {

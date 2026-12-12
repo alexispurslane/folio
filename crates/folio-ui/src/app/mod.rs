@@ -749,17 +749,17 @@ struct RenderServicesInit<'a> {
     worker_events_tx: UnboundedSender<WorkerEvent>,
 }
 
-fn spawn_script_index_worker(
+fn spawn_entity_index_worker(
     worker_events_tx: &UnboundedSender<WorkerEvent>,
 ) -> (
-    Arc<folio_core::SharedScriptIndexCache>,
-    Arc<folio_core::ScriptIndexWorker>,
+    Arc<folio_core::SharedEntityIndexCache>,
+    Arc<folio_core::EntityIndexWorker>,
 ) {
-    let cache = Arc::new(folio_core::SharedScriptIndexCache::new());
-    let worker = Arc::new(folio_core::ScriptIndexWorker::spawn(Arc::clone(&cache)));
-    let script_tx = worker_events_tx.clone();
+    let cache = Arc::new(folio_core::SharedEntityIndexCache::new());
+    let worker = Arc::new(folio_core::EntityIndexWorker::spawn(Arc::clone(&cache)));
+    let entity_tx = worker_events_tx.clone();
     worker.set_on_published(Arc::new(move |doc_id, revision| {
-        let _ = script_tx.send(WorkerEvent::ScriptIndexUpdated { doc_id, revision });
+        let _ = entity_tx.send(WorkerEvent::EntityIndexUpdated { doc_id, revision });
     }));
     (cache, worker)
 }
@@ -791,7 +791,7 @@ fn build_render_services(init: RenderServicesInit<'_>) -> Arc<SharedRenderServic
     search_worker.set_on_published(Arc::new(move |revision| {
         let _ = search_tx.send(WorkerEvent::SearchUpdated { revision });
     }));
-    let (script_cache, script_worker) = spawn_script_index_worker(&init.worker_events_tx);
+    let (entity_cache, entity_worker) = spawn_entity_index_worker(&init.worker_events_tx);
     let citation_cache = Arc::new(SharedCitationCache::new());
     let doc_usage_tags: Arc<RwLock<HashMap<u64, String>>> = Arc::new(RwLock::new(HashMap::new()));
 
@@ -866,7 +866,7 @@ fn build_render_services(init: RenderServicesInit<'_>) -> Arc<SharedRenderServic
     init.index_hub
         .register(Arc::clone(&height_worker) as Arc<dyn DocIndexSubscriber>);
     init.index_hub
-        .register(Arc::clone(&script_worker) as Arc<dyn DocIndexSubscriber>);
+        .register(Arc::clone(&entity_worker) as Arc<dyn DocIndexSubscriber>);
 
     let widget_event_tx = init.worker_events_tx;
     let on_widget_event = RwLock::new(Some(Arc::new(move |ev| {
@@ -907,8 +907,8 @@ fn build_render_services(init: RenderServicesInit<'_>) -> Arc<SharedRenderServic
         ghost_min_chars: AtomicU8::new(init.settings.ghost_min_chars),
         search_cache,
         search_worker,
-        script_cache,
-        script_worker,
+        entity_cache,
+        entity_worker,
         search_highlights: ArcSwap::from_pointee(SearchHighlightOverlay::default()),
         on_widget_event,
     })

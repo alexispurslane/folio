@@ -27,7 +27,7 @@ mod text_utils;
 mod undo;
 mod video_md;
 
-use undo::{BlockUndoOp, RecordedBlock, SpliceBlocksOp, SpliceEntry, TextEditUndo, UndoRecord};
+use undo::{BlockUndoOp, RecordedBlock, SpliceBlocksOp, SpliceEntry, UndoRecord};
 
 type BuiltBlockChunk = (Vec<Arc<Block>>, BTreeMap<u64, BlockAnnotations>);
 

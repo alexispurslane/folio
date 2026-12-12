@@ -31,6 +31,7 @@ folio-typo = { path = "crates/folio-typo" }
 folio-cite = { path = "crates/folio-cite" }
 folio-spell = { path = "crates/folio-spell" }
 
+aho-corasick = "1.1.5"
 arc-swap = "1.9"
 aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
 base64 = "0.22"

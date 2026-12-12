@@ -6,8 +6,8 @@ pub mod block_eval;
 pub mod doc_hub;
 pub mod document;
 pub mod emacs;
+pub mod entity_index;
 pub mod markdown;
-pub mod script_index;
 pub mod script_io;
 pub mod search;
 pub mod sum_tree;
@@ -48,11 +48,13 @@ pub use markdown::{
     project_block_data, reconcile_bibliography, replace_inline_citations, resolve_citation_label,
     resolve_link_target, should_open_local_path_in_folio, try_parse_entity_tag_at,
 };
-pub use script_index::{
-    ActionRenameMatch, CharacterStats, LocationStats, ScriptBlockFact, ScriptIndexSnapshot,
-    ScriptIndexWorker, SharedScriptIndexCache, TextReplacement, canonical_character_name,
-    compute_script_index_uncached, find_action_character_mentions, parse_scene_heading,
-    plan_character_rename,
+pub use entity_index::{
+    CharacterStats, EntityIndexSnapshot, EntityIndexWorker, EntityOccurrence,
+    EntityOccurrenceKind, EntityProseHit, EntityRenameMatch, EntityRenamePlan, EntityStats,
+    LocationStats, PassAFact, PassATag, ProseHitRaw, ScriptBlockFact, SharedEntityIndexCache,
+    TextReplacement, canonical_character_name, compute_entity_index_uncached,
+    find_entity_prose_mentions, parse_scene_heading, plan_entity_rename,
+    rename_entity_in_metadata, upsert_entity_in_metadata,
 };
 pub use script_io::{export_fdx, export_fountain, import_fdx, import_fountain};
 pub use search::{

@@ -388,7 +388,7 @@ impl FolioApp {
                 }
                 Task::none()
             }
-            WorkerEvent::ScriptIndexUpdated { doc_id, .. } => {
+            WorkerEvent::EntityIndexUpdated { doc_id, .. } => {
                 self.refresh_open_script_autocomplete(doc_id);
                 Task::none()
             }
