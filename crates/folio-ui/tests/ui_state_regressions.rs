@@ -1505,6 +1505,24 @@ fn background_spell_fix_all_shows_progress_bar_and_cancels_on_button_edit_or_tab
         "Fix All cancelled by tab switch must not apply partial edits"
     );
 
+    // 4b. A SpellFixAllReady carrying a stale doc_version is rejected even when job_id matches.
+    let _ = app.update(Message::AutoCorrectAllIssues);
+    let active = app
+        .spell_fix_all_in_flight()
+        .expect("in-flight job for stale version check");
+    let doc_id = app.inspect_ui_state().active_doc_id.expect("active doc");
+    let _ = app.update(Message::Worker(folio_ui::app::WorkerEvent::SpellFixAllReady {
+        job_id: active.job_id,
+        doc_id: doc_id.0,
+        doc_version: u64::MAX,
+        replacements: vec![(0, 24..33, "STALE_WRITE".into())],
+    }));
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[0].1,
+        "Note: Heidegger studies philosohy and epistmology.",
+        "SpellFixAllReady with stale doc_version must be discarded without mutating buffer"
+    );
+
     // 5. Running Fix All to completion commits all 160 fixes in one atomic undoable step.
     let _ = app.update(Message::AutoCorrectAllIssues);
     assert!(app.spell_fix_all_in_flight().is_some());

@@ -307,6 +307,7 @@ fn inline_entity_autocomplete_offers_four_category_creation_and_respects_ef3_and
     doc_handle.edit(EditOrigin::User, |doc| {
         let _ = doc.undo();
     });
+    app.flush_background_workers_sync();
     doc_handle.read(|doc| {
         assert!(
             !doc.has_metadata_block(),
@@ -332,6 +333,17 @@ fn inline_entity_autocomplete_offers_four_category_creation_and_respects_ef3_and
             height: 20.0,
         },
     }));
+    {
+        let mut sim = Simulator::with_size(
+            IcedSettings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(
+            sim.find("Create as Character").is_ok(),
+            "after undo flush, row 0 must be the Create as Character creation row"
+        );
+    }
     let _ = app.update(Message::AcceptAutocompleteIndex(0));
     app.flush_background_workers_sync();
 
