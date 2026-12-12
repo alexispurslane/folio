@@ -615,6 +615,7 @@ impl FolioApp {
                 citation_style: spec.cite_cfg.citation_style,
                 placement: spec.cite_cfg.placement,
                 has_custom_citation_settings: spec.has_custom_citation_settings,
+                screenplay_page_breaks: None,
             },
         );
         self.register_doc_citation_meta(spec.id);

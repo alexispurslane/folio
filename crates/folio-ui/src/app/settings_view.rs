@@ -541,6 +541,15 @@ impl FolioApp {
                         p,
                     ),
                 ),
+                kit::with_id(
+                    "settings-show-script-page-breaks",
+                    kit::checkbox_option(
+                        self.settings.canvas_guides.show_script_page_breaks,
+                        "Show screenplay PDF page breaks",
+                        Message::SetShowScriptPageBreaks,
+                        p,
+                    ),
+                ),
             ],
             p,
         );

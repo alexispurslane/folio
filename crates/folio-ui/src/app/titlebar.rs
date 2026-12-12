@@ -841,16 +841,39 @@ impl FolioApp {
         .into()
     }
 
-    fn view_status_hud(&self) -> Element<'_, Message> {
-        let p = self.settings.theme.palette();
-        let (words, paragraphs) = self
-            .active_document()
-            .map_or((0, 0), |d| (d.word_count, d.paragraph_count));
-        let percent = self
-            .active_tab_model()
-            .map(crate::doc_widget::LiveTabModel::progress_percent)
-            .unwrap_or(0);
-        let pages = if self.active_doc_has_script_blocks() {
+    /// Returns the cached `ScreenplayPageBreakMap` for `doc_id` when screenplay PDF page-break
+    /// guides are enabled in settings, or `None` when hidden or not yet computed.
+    pub(super) fn screenplay_page_breaks_for_doc(
+        &self,
+        doc_id: super::DocId,
+    ) -> Option<std::sync::Arc<folio_typo::ScreenplayPageBreakMap>> {
+        self.settings
+            .canvas_guides
+            .show_script_page_breaks
+            .then(|| {
+                self.documents
+                    .get(&doc_id)
+                    .and_then(|d| d.screenplay_page_breaks.as_ref())
+                    .map(|(_, map)| std::sync::Arc::clone(map))
+            })
+            .flatten()
+    }
+
+    /// Returns the page count shown in the bottom status HUD.
+    ///
+    /// Uses the exact exported PDF body page count from `ScreenplayPageBreakMap` whenever the
+    /// active document has screenplay blocks and a background pagination map is ready; falls
+    /// back to the 55-line canvas estimate while the first pass is in flight, and uses
+    /// 250 words/page for prose documents.
+    pub fn active_status_bar_page_count(&self, words: usize) -> usize {
+        if self.active_doc_has_script_blocks() {
+            if let Some((_, map)) = self
+                .active_document()
+                .and_then(|d| d.screenplay_page_breaks.as_ref())
+                && !map.runs.is_empty()
+            {
+                return map.total_body_pages;
+            }
             let pane_w = self
                 .active_tab_model()
                 .map_or(1280.0, |m| m.last_viewport_width.max(240.0));
@@ -870,7 +893,19 @@ impl FolioApp {
             0
         } else {
             words.div_ceil(250)
-        };
+        }
+    }
+
+    fn view_status_hud(&self) -> Element<'_, Message> {
+        let p = self.settings.theme.palette();
+        let (words, paragraphs) = self
+            .active_document()
+            .map_or((0, 0), |d| (d.word_count, d.paragraph_count));
+        let percent = self
+            .active_tab_model()
+            .map(crate::doc_widget::LiveTabModel::progress_percent)
+            .unwrap_or(0);
+        let pages = self.active_status_bar_page_count(words);
         let read_mins = if words == 0 { 0 } else { words.div_ceil(230) };
         let today = self.words_typed_today;
 

@@ -429,6 +429,7 @@ pub struct OpenDocument {
     pub citation_style: CitationStyle,
     pub placement: BibliographyPlacement,
     pub has_custom_citation_settings: bool,
+    pub screenplay_page_breaks: Option<(u64, Arc<folio_typo::ScreenplayPageBreakMap>)>,
 }
 
 impl OpenDocument {
@@ -530,6 +531,7 @@ pub enum Message {
     ToggleTypewriter,
     SetShowPageBreaks(bool),
     TogglePageBreaks,
+    SetShowScriptPageBreaks(bool),
     SetFocusFilter(FocusFilter),
     StepFocusFilter(isize),
     ClearFocusFilter,
@@ -772,6 +774,22 @@ fn spawn_script_index_worker(
     (cache, worker)
 }
 
+fn spawn_screenplay_pagination_worker(
+    worker_events_tx: &UnboundedSender<WorkerEvent>,
+) -> Arc<folio_typo::ScreenplayPaginationWorker> {
+    let worker = Arc::new(folio_typo::ScreenplayPaginationWorker::spawn());
+    let tx = worker_events_tx.clone();
+    worker.set_on_published(Arc::new(move |doc_id, doc_version, paper_size, map| {
+        let _ = tx.send(WorkerEvent::ScreenplayPageBreaksUpdated {
+            doc_id,
+            doc_version,
+            paper_size,
+            map,
+        });
+    }));
+    worker
+}
+
 fn build_render_services(init: RenderServicesInit<'_>) -> Arc<SharedRenderServices> {
     let math_engine = init
         .fonts
@@ -800,6 +818,7 @@ fn build_render_services(init: RenderServicesInit<'_>) -> Arc<SharedRenderServic
         let _ = search_tx.send(WorkerEvent::SearchUpdated { revision });
     }));
     let (script_cache, script_worker) = spawn_script_index_worker(&init.worker_events_tx);
+    let screenplay_pagination_worker = spawn_screenplay_pagination_worker(&init.worker_events_tx);
     let citation_cache = Arc::new(SharedCitationCache::new());
     let doc_usage_tags: Arc<RwLock<HashMap<u64, String>>> = Arc::new(RwLock::new(HashMap::new()));
 
@@ -875,6 +894,9 @@ fn build_render_services(init: RenderServicesInit<'_>) -> Arc<SharedRenderServic
         .register(Arc::clone(&height_worker) as Arc<dyn DocIndexSubscriber>);
     init.index_hub
         .register(Arc::clone(&script_worker) as Arc<dyn DocIndexSubscriber>);
+    init.index_hub.register(
+        Arc::clone(&screenplay_pagination_worker) as Arc<dyn DocIndexSubscriber>,
+    );
 
     let widget_event_tx = init.worker_events_tx;
     let on_widget_event = RwLock::new(Some(Arc::new(move |ev| {
@@ -917,6 +939,7 @@ fn build_render_services(init: RenderServicesInit<'_>) -> Arc<SharedRenderServic
         search_worker,
         script_cache,
         script_worker,
+        screenplay_pagination_worker,
         search_highlights: ArcSwap::from_pointee(SearchHighlightOverlay::default()),
         on_widget_event,
     })
@@ -1025,6 +1048,7 @@ fn build_initial_document(
             citation_style: first_cite_cfg.citation_style,
             placement: first_cite_cfg.placement,
             has_custom_citation_settings: first_has_custom_cite,
+            screenplay_page_breaks: None,
         },
     );
     tab_models.insert(

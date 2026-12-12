@@ -1,191 +1,54 @@
-//! Self-contained paginated Screenplay PDF 1.4 exporter.
-//!
-//! Produces standard 12 pt Courier (10 CPI = 7.2 pt/char, 12 pt line height, 1.5 in left
-//! margin, 1.0 in top/bottom/right margins, 55 lines/page on US Letter) PDF 1.4 files with
-//! optional title page, top-right page numbering starting on body page `2.`, strict
-//! keep-with-next, automatic `(MORE)` and `(CONT'D)` dialogue splits, same-speaker
-//! `(CONT'D)` after intervening action, side-by-side Dual Dialogue columns, inline bold /
-//! italic / underline rendering, and automatic omission of `Omitted` blocks and annotations.
+//! Screenplay pagination engine: block collection, inline Markdown parsing, fixed-column
+//! Courier monospace wrapping, keep-with-next, `(MORE)`/`(CONT'D)` dialogue splits, Dual
+//! Dialogue layout, and title page construction.
 
+use super::{
+    BOTTOM_MARGIN_PT, CHAR_WIDTH_PT, CHARACTER_X_PT, DIALOGUE_X_PT, DrawCmd, LEFT_MARGIN_PT,
+    LINE_HEIGHT_PT, LineSource, PARENTHETICAL_X_PT, PageBreakAnchor, PageLayoutSpec, STYLE_BOLD,
+    STYLE_ITALIC, STYLE_UNDERLINE, StyledSegment, WrappedLine,
+};
 use crate::screenplay::script_display_text;
-use folio_core::{BlockData, BlockFlags, DocumentBuffer, DocumentMetadata, ScriptElementKind};
-use std::fmt::Write as _;
+use folio_core::{
+    Block, BlockData, BlockFlags, DocumentBuffer, DocumentMetadata, DocumentSnapshot,
+    EvalCancelToken, ScriptElementKind,
+};
+use std::ops::Range;
 
-const FONT_SIZE_PT: f32 = 12.0;
-const CHAR_WIDTH_PT: f32 = 7.2;
-const LINE_HEIGHT_PT: f32 = 12.0;
-const LEFT_MARGIN_PT: f32 = 108.0;
-const TOP_MARGIN_PT: f32 = 72.0;
-const RIGHT_MARGIN_PT: f32 = 72.0;
-const BOTTOM_MARGIN_PT: f32 = 72.0;
-
-const CHARACTER_X_PT: f32 = 266.4;
-const PARENTHETICAL_X_PT: f32 = 223.2;
-const DIALOGUE_X_PT: f32 = 180.0;
-const DUAL_GAP_PT: f32 = 14.4;
-
-const STYLE_BOLD: u8 = 1 << 0;
-const STYLE_ITALIC: u8 = 1 << 1;
-const STYLE_UNDERLINE: u8 = 1 << 2;
-
-/// Target physical paper size for paginated screenplay PDF output.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum PaperSize {
-    /// US Letter (`8.5 x 11 in` = `612.0 x 792.0 pt`).
-    #[default]
-    UsLetter,
-    /// ISO A4 (`210 x 297 mm` = `595.28 x 841.89 pt`).
-    A4,
+/// Read-only sequential block reader shared by both `&DocumentBuffer` (PDF export) and
+/// `&DocumentSnapshot` (off-thread canvas page-break map), eliminating parallel paginators.
+pub(super) trait PdfBlockSource {
+    fn block_count(&self) -> usize;
+    fn for_each_block_in(&self, range: Range<usize>, f: impl FnMut(usize, &Block));
+    fn block_flags_for(&self, block_id: u64) -> BlockFlags;
 }
 
-impl PaperSize {
-    /// Page `(width_pt, height_pt)` in PostScript points (`1 in = 72 pt`).
-    pub const fn dimensions_pt(self) -> (f32, f32) {
-        match self {
-            Self::UsLetter => (612.0, 792.0),
-            Self::A4 => (595.28, 841.89),
+macro_rules! impl_pdf_block_source {
+    ($ty:ty) => {
+        impl PdfBlockSource for $ty {
+            fn block_count(&self) -> usize {
+                <$ty>::block_count(self)
+            }
+
+            fn for_each_block_in(&self, range: Range<usize>, mut f: impl FnMut(usize, &Block)) {
+                let start = range.start;
+                for (rel, block) in self.iter_blocks(range).enumerate() {
+                    f(start + rel, block);
+                }
+            }
+
+            fn block_flags_for(&self, block_id: u64) -> BlockFlags {
+                self.block_flags(block_id)
+            }
         }
-    }
+    };
 }
 
-/// Configuration options for [`export_screenplay_pdf`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ScreenplayPdfOptions {
-    pub paper: PaperSize,
-    pub include_title_page: bool,
-    pub auto_contd: bool,
-}
-
-impl Default for ScreenplayPdfOptions {
-    fn default() -> Self {
-        Self {
-            paper: PaperSize::UsLetter,
-            include_title_page: true,
-            auto_contd: true,
-        }
-    }
-}
-
-/// Binary PDF 1.4 artifact and page metadata produced by [`export_screenplay_pdf`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ScreenplayPdfOutput {
-    pub bytes: Vec<u8>,
-    pub page_count: usize,
-    pub has_title_page: bool,
-}
-
-/// Exports `doc` into a spec-compliant paginated Screenplay PDF 1.4 byte buffer.
-pub fn export_screenplay_pdf(
-    doc: &DocumentBuffer,
-    opts: &ScreenplayPdfOptions,
-) -> ScreenplayPdfOutput {
-    let spec = PageLayoutSpec::new(opts.paper);
-    let title_page_cmds = opts
-        .include_title_page
-        .then(|| doc.document_metadata().filter(|meta| !meta.is_empty()))
-        .flatten()
-        .map(|meta| build_title_page(spec, meta));
-
-    let units = build_pagination_units(doc, spec, opts.auto_contd);
-    let mut paginator = PdfPaginator::new(spec);
-    paginator.paginate_units(&units);
-    let body_pages = paginator.finish();
-
-    let has_title_page = title_page_cmds.is_some();
-    let page_count = usize::from(has_title_page) + body_pages.len();
-    let bytes = encode_pdf_1_4(spec, title_page_cmds.as_deref(), &body_pages);
-
-    ScreenplayPdfOutput {
-        bytes,
-        page_count,
-        has_title_page,
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-struct PageLayoutSpec {
-    width_pt: f32,
-    height_pt: f32,
-    lines_per_page: usize,
-    right_edge_x: f32,
-    body_chars: usize,
-    char_chars: usize,
-    paren_chars: usize,
-    dialogue_chars: usize,
-    dual_col_chars: usize,
-    dual_right_x: f32,
-}
-
-impl PageLayoutSpec {
-    fn new(paper: PaperSize) -> Self {
-        let (width_pt, height_pt) = paper.dimensions_pt();
-        let usable_h = (height_pt - TOP_MARGIN_PT - BOTTOM_MARGIN_PT).max(LINE_HEIGHT_PT);
-        let lines_per_page = (usable_h / LINE_HEIGHT_PT).floor() as usize + 1;
-        let right_edge_x = width_pt - RIGHT_MARGIN_PT;
-        let body_w = (right_edge_x - LEFT_MARGIN_PT).max(120.0);
-        let body_chars = ((body_w / CHAR_WIDTH_PT).round() as usize).max(20);
-        let char_w = (right_edge_x - CHARACTER_X_PT).max(120.0);
-        let char_chars = ((char_w / CHAR_WIDTH_PT).round() as usize).max(16);
-        let dual_col_w = ((body_w - DUAL_GAP_PT) * 0.5).max(100.0);
-        let dual_col_chars = ((dual_col_w / CHAR_WIDTH_PT).floor() as usize).max(14);
-        let dual_right_x = LEFT_MARGIN_PT + dual_col_w + DUAL_GAP_PT;
-
-        Self {
-            width_pt,
-            height_pt,
-            lines_per_page,
-            right_edge_x,
-            body_chars,
-            char_chars,
-            paren_chars: 25,
-            dialogue_chars: 35,
-            dual_col_chars,
-            dual_right_x,
-        }
-    }
-
-    #[inline]
-    fn row_y(self, row: usize) -> f32 {
-        (self.height_pt - TOP_MARGIN_PT) - (row as f32) * LINE_HEIGHT_PT
-    }
-
-    #[inline]
-    fn header_y(self) -> f32 {
-        self.height_pt - 36.0
-    }
-}
-
-#[derive(Debug, Clone)]
-struct StyledSegment {
-    text: String,
-    style: u8,
-}
-
-#[derive(Debug, Clone)]
-struct WrappedLine {
-    segments: Vec<StyledSegment>,
-    char_count: usize,
-}
-
-impl WrappedLine {
-    fn plain(text: String, style: u8) -> Self {
-        let char_count = text.chars().count();
-        Self {
-            segments: vec![StyledSegment { text, style }],
-            char_count,
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-struct DrawCmd {
-    x: f32,
-    y: f32,
-    segments: Vec<StyledSegment>,
-}
+impl_pdf_block_source!(DocumentBuffer);
+impl_pdf_block_source!(DocumentSnapshot);
 
 #[derive(Debug, Clone)]
 struct RawPdfBlock {
+    block_idx: usize,
     kind: ScriptElementKind,
     text: String,
     dual: bool,
@@ -193,13 +56,13 @@ struct RawPdfBlock {
 }
 
 #[derive(Debug, Clone)]
-struct TurnLine {
+pub(super) struct TurnLine {
     kind: ScriptElementKind,
     line: WrappedLine,
 }
 
 #[derive(Debug, Clone)]
-enum PaginationUnit {
+pub(super) enum PaginationUnit {
     HeadingLike {
         kind: ScriptElementKind,
         lines: Vec<WrappedLine>,
@@ -220,11 +83,45 @@ enum PaginationUnit {
     },
 }
 
-fn collect_visible_blocks(doc: &DocumentBuffer) -> Vec<RawPdfBlock> {
-    let mut out = Vec::with_capacity(doc.block_count());
-    for block in doc.iter_blocks(0..doc.block_count()) {
-        if block.omitted || doc.block_flags(block.id).contains(BlockFlags::OMITTED) {
-            continue;
+/// Detects all maximal contiguous runs of `BlockData::Script` blocks in `doc`.
+///
+/// Omitted script blocks remain inside a run without splitting it; any non-script block
+/// ends the current run. Returns `None` if `cancel` triggers mid-scan.
+pub(super) fn detect_contiguous_script_runs(
+    doc: &DocumentSnapshot,
+    cancel: &EvalCancelToken,
+) -> Option<Vec<Range<usize>>> {
+    let total = doc.block_count();
+    let mut runs = Vec::new();
+    let mut active_start: Option<usize> = None;
+
+    for (idx, block) in doc.iter_blocks(0..total).enumerate() {
+        if (idx & 255) == 0 && cancel.is_cancelled() {
+            return None;
+        }
+        if matches!(block.data, BlockData::Script { .. }) {
+            if active_start.is_none() {
+                active_start = Some(idx);
+            }
+        } else if let Some(start) = active_start.take() {
+            runs.push(start..idx);
+        }
+    }
+    if let Some(start) = active_start {
+        runs.push(start..total);
+    }
+    Some(runs)
+}
+
+fn collect_visible_blocks_in_range<S: PdfBlockSource>(
+    doc: &S,
+    range: Range<usize>,
+    script_only: bool,
+) -> Vec<RawPdfBlock> {
+    let mut out = Vec::with_capacity(range.len());
+    doc.for_each_block_in(range, |block_idx, block| {
+        if block.omitted || doc.block_flags_for(block.id).contains(BlockFlags::OMITTED) {
+            return;
         }
         match &block.data {
             BlockData::Script { kind, text, dual } => {
@@ -236,14 +133,16 @@ fn collect_visible_blocks(doc: &DocumentBuffer) -> Vec<RawPdfBlock> {
                     0
                 };
                 out.push(RawPdfBlock {
+                    block_idx,
                     kind: *kind,
                     text: display,
                     dual: *dual && *kind == ScriptElementKind::Character,
                     base_style,
                 });
             }
-            BlockData::Heading { text, .. } => {
+            BlockData::Heading { text, .. } if !script_only => {
                 out.push(RawPdfBlock {
+                    block_idx,
                     kind: ScriptElementKind::SceneHeading,
                     text: text.to_string().to_uppercase(),
                     dual: false,
@@ -254,10 +153,13 @@ fn collect_visible_blocks(doc: &DocumentBuffer) -> Vec<RawPdfBlock> {
             | BlockData::Quote { text }
             | BlockData::BulletItem { text }
             | BlockData::NumberedItem { text }
-            | BlockData::Callout { text, .. } => {
+            | BlockData::Callout { text, .. }
+                if !script_only =>
+            {
                 let s = text.to_string();
                 if !s.trim().is_empty() {
                     out.push(RawPdfBlock {
+                        block_idx,
                         kind: ScriptElementKind::Action,
                         text: s,
                         dual: false,
@@ -265,16 +167,9 @@ fn collect_visible_blocks(doc: &DocumentBuffer) -> Vec<RawPdfBlock> {
                     });
                 }
             }
-            BlockData::Code { .. }
-            | BlockData::Latex { .. }
-            | BlockData::Table { .. }
-            | BlockData::Image { .. }
-            | BlockData::Video { .. }
-            | BlockData::Divider
-            | BlockData::DocumentMetadata(_)
-            | BlockData::BibliographyEntry { .. } => {}
+            _ => {}
         }
-    }
+    });
     out
 }
 
@@ -323,7 +218,7 @@ fn wrap_turn_lines(
             _ => dial_width,
         };
         let segs = parse_pdf_inlines(&blk.text, blk.base_style);
-        for line in wrap_styled_segments(&segs, max_chars) {
+        for line in wrap_styled_segments_with_source(&segs, max_chars, Some(blk.block_idx)) {
             out.push(TurnLine {
                 kind: blk.kind,
                 line,
@@ -333,12 +228,22 @@ fn wrap_turn_lines(
     out
 }
 
-fn build_pagination_units(
-    doc: &DocumentBuffer,
+pub(super) fn build_pagination_units<S: PdfBlockSource>(
+    doc: &S,
     spec: PageLayoutSpec,
     auto_contd: bool,
 ) -> Vec<PaginationUnit> {
-    let blocks = collect_visible_blocks(doc);
+    build_pagination_units_in_range(doc, 0..doc.block_count(), spec, auto_contd, false)
+}
+
+pub(super) fn build_pagination_units_in_range<S: PdfBlockSource>(
+    doc: &S,
+    range: Range<usize>,
+    spec: PageLayoutSpec,
+    auto_contd: bool,
+    script_only: bool,
+) -> Vec<PaginationUnit> {
+    let blocks = collect_visible_blocks_in_range(doc, range, script_only);
     let mut units = Vec::with_capacity(blocks.len());
     let mut last_speaker: Option<String> = None;
     let mut intervening_action = false;
@@ -353,7 +258,11 @@ fn build_pagination_units(
                 let segs = parse_pdf_inlines(&blk.text, blk.base_style);
                 units.push(PaginationUnit::HeadingLike {
                     kind: ScriptElementKind::SceneHeading,
-                    lines: wrap_styled_segments(&segs, spec.body_chars),
+                    lines: wrap_styled_segments_with_source(
+                        &segs,
+                        spec.body_chars,
+                        Some(blk.block_idx),
+                    ),
                 });
                 i += 1;
             }
@@ -364,7 +273,11 @@ fn build_pagination_units(
                 let segs = parse_pdf_inlines(&blk.text, blk.base_style);
                 units.push(PaginationUnit::HeadingLike {
                     kind: ScriptElementKind::Shot,
-                    lines: wrap_styled_segments(&segs, spec.body_chars),
+                    lines: wrap_styled_segments_with_source(
+                        &segs,
+                        spec.body_chars,
+                        Some(blk.block_idx),
+                    ),
                 });
                 i += 1;
             }
@@ -373,7 +286,11 @@ fn build_pagination_units(
                 intervening_action = false;
                 let segs = parse_pdf_inlines(&blk.text, blk.base_style);
                 units.push(PaginationUnit::Transition {
-                    lines: wrap_styled_segments(&segs, spec.body_chars),
+                    lines: wrap_styled_segments_with_source(
+                        &segs,
+                        spec.body_chars,
+                        Some(blk.block_idx),
+                    ),
                 });
                 i += 1;
             }
@@ -383,7 +300,11 @@ fn build_pagination_units(
                 }
                 let segs = parse_pdf_inlines(&blk.text, blk.base_style);
                 units.push(PaginationUnit::Action {
-                    lines: wrap_styled_segments(&segs, spec.body_chars),
+                    lines: wrap_styled_segments_with_source(
+                        &segs,
+                        spec.body_chars,
+                        Some(blk.block_idx),
+                    ),
                 });
                 i += 1;
             }
@@ -501,45 +422,143 @@ fn next_unit_keep_lines(next: Option<&PaginationUnit>) -> usize {
     }
 }
 
-struct PdfPaginator {
+enum PaginatorSink {
+    DrawCmds {
+        pages: Vec<Vec<DrawCmd>>,
+        cur_page: Vec<DrawCmd>,
+    },
+    Anchors {
+        completed_pages: usize,
+        run_start: usize,
+        run_end: usize,
+        pending_break_page: Option<usize>,
+        anchors: Vec<PageBreakAnchor>,
+    },
+}
+
+pub(super) struct PdfPaginator {
     spec: PageLayoutSpec,
-    pages: Vec<Vec<DrawCmd>>,
-    cur_page: Vec<DrawCmd>,
+    sink: PaginatorSink,
+    cur_page_has_lines: bool,
     row: usize,
 }
 
 impl PdfPaginator {
-    fn new(spec: PageLayoutSpec) -> Self {
+    pub(super) fn for_pdf_export(spec: PageLayoutSpec) -> Self {
         Self {
             spec,
-            pages: Vec::new(),
-            cur_page: Vec::new(),
+            sink: PaginatorSink::DrawCmds {
+                pages: Vec::new(),
+                cur_page: Vec::new(),
+            },
+            cur_page_has_lines: false,
             row: 0,
         }
     }
 
-    fn finish(mut self) -> Vec<Vec<DrawCmd>> {
-        if !self.cur_page.is_empty() || self.pages.is_empty() {
-            self.pages.push(self.cur_page);
+    pub(super) fn for_page_breaks(spec: PageLayoutSpec, run_start: usize, run_end: usize) -> Self {
+        Self {
+            spec,
+            sink: PaginatorSink::Anchors {
+                completed_pages: 0,
+                run_start,
+                run_end,
+                pending_break_page: None,
+                anchors: Vec::new(),
+            },
+            cur_page_has_lines: false,
+            row: 0,
         }
-        self.pages
+    }
+
+    pub(super) fn finish_draw_cmds(self) -> Vec<Vec<DrawCmd>> {
+        match self.sink {
+            PaginatorSink::DrawCmds {
+                mut pages,
+                cur_page,
+            } => {
+                if self.cur_page_has_lines || pages.is_empty() {
+                    pages.push(cur_page);
+                }
+                pages
+            }
+            PaginatorSink::Anchors { .. } => Vec::new(),
+        }
+    }
+
+    pub(super) fn finish_anchors(self) -> (usize, Vec<PageBreakAnchor>) {
+        match self.sink {
+            PaginatorSink::Anchors {
+                completed_pages,
+                anchors,
+                ..
+            } => {
+                let total_pages = completed_pages
+                    + usize::from(self.cur_page_has_lines || completed_pages == 0);
+                (total_pages, anchors)
+            }
+            PaginatorSink::DrawCmds { .. } => (0, Vec::new()),
+        }
     }
 
     fn start_new_page(&mut self) {
-        let completed = std::mem::take(&mut self.cur_page);
-        self.pages.push(completed);
+        match &mut self.sink {
+            PaginatorSink::DrawCmds { pages, cur_page } => {
+                let completed = std::mem::take(cur_page);
+                pages.push(completed);
+            }
+            PaginatorSink::Anchors {
+                completed_pages,
+                pending_break_page,
+                ..
+            } => {
+                *completed_pages += 1;
+                *pending_break_page = Some(*completed_pages + 1);
+            }
+        }
+        self.cur_page_has_lines = false;
         self.row = 0;
     }
 
     fn emit_line_at(&mut self, x: f32, row: usize, line: &WrappedLine) {
-        self.cur_page.push(DrawCmd {
-            x,
-            y: self.spec.row_y(row),
-            segments: line.segments.clone(),
-        });
+        self.cur_page_has_lines = true;
+        match &mut self.sink {
+            PaginatorSink::DrawCmds { cur_page, .. } => {
+                cur_page.push(DrawCmd {
+                    x,
+                    y: self.spec.row_y(row),
+                    segments: line.segments.clone(),
+                });
+            }
+            PaginatorSink::Anchors {
+                run_start,
+                run_end,
+                pending_break_page,
+                anchors,
+                ..
+            } => {
+                if let Some(src) = line.source
+                    && let Some(page_num) = pending_break_page.take()
+                {
+                    let line_fraction =
+                        if src.line_idx_in_block == 0 || src.line_count_in_block <= 1 {
+                            0.0
+                        } else {
+                            src.line_idx_in_block as f32 / src.line_count_in_block as f32
+                        };
+                    anchors.push(PageBreakAnchor {
+                        block_idx: src.block_idx,
+                        line_fraction,
+                        page_num,
+                        run_start: *run_start,
+                        run_end: *run_end,
+                    });
+                }
+            }
+        }
     }
 
-    fn paginate_units(&mut self, units: &[PaginationUnit]) {
+    pub(super) fn paginate_units(&mut self, units: &[PaginationUnit]) {
         for (idx, unit) in units.iter().enumerate() {
             match unit {
                 PaginationUnit::HeadingLike { kind, lines } => {
@@ -784,7 +803,7 @@ fn find_clean_dialogue_split(lines: &[TurnLine], avail: usize) -> Option<usize> 
     None
 }
 
-fn build_title_page(spec: PageLayoutSpec, meta: &DocumentMetadata) -> Vec<DrawCmd> {
+pub(super) fn build_title_page(spec: PageLayoutSpec, meta: &DocumentMetadata) -> Vec<DrawCmd> {
     let mut cmds = Vec::new();
     let mut y = spec.height_pt * 0.62;
     let centered_fields: [(&str, u8, bool); 4] = [
@@ -845,7 +864,8 @@ fn build_title_page(spec: PageLayoutSpec, meta: &DocumentMetadata) -> Vec<DrawCm
         right_meta.push(meta.date.trim());
     }
     if !right_meta.is_empty() {
-        let mut ry = BOTTOM_MARGIN_PT + (right_meta.len().saturating_sub(1) as f32) * LINE_HEIGHT_PT;
+        let mut ry =
+            BOTTOM_MARGIN_PT + (right_meta.len().saturating_sub(1) as f32) * LINE_HEIGHT_PT;
         for line in right_meta {
             let chars = line.chars().count();
             let rx = (spec.right_edge_x - (chars as f32) * CHAR_WIDTH_PT).max(LEFT_MARGIN_PT);
@@ -994,6 +1014,27 @@ fn parse_inlines_into(text: &str, style: u8, out: &mut Vec<StyledSegment>) {
     }
 }
 
+/// Word-wraps styled segments into fixed-column monospace lines (`<= max_chars` characters),
+/// tagging every resulting line with its source `(block_idx, line_idx_in_block, line_count_in_block)`.
+fn wrap_styled_segments_with_source(
+    segments: &[StyledSegment],
+    max_chars: usize,
+    block_idx: Option<usize>,
+) -> Vec<WrappedLine> {
+    let mut lines = wrap_styled_segments(segments, max_chars);
+    if let Some(b_idx) = block_idx {
+        let total = lines.len();
+        for (line_idx, line) in lines.iter_mut().enumerate() {
+            line.source = Some(LineSource {
+                block_idx: b_idx,
+                line_idx_in_block: line_idx,
+                line_count_in_block: total,
+            });
+        }
+    }
+    lines
+}
+
 /// Word-wraps styled segments into fixed-column monospace lines (`<= max_chars` characters).
 fn wrap_styled_segments(segments: &[StyledSegment], max_chars: usize) -> Vec<WrappedLine> {
     let limit = max_chars.max(1);
@@ -1007,6 +1048,7 @@ fn wrap_styled_segments(segments: &[StyledSegment], max_chars: usize) -> Vec<Wra
         return vec![WrappedLine {
             segments: Vec::new(),
             char_count: 0,
+            source: None,
         }];
     }
 
@@ -1022,6 +1064,7 @@ fn wrap_styled_segments(segments: &[StyledSegment], max_chars: usize) -> Vec<Wra
                 lines.push(WrappedLine {
                     segments: Vec::new(),
                     char_count: 0,
+                    source: None,
                 });
             }
         } else {
@@ -1037,6 +1080,7 @@ fn wrap_hard_slice(slice: &[(char, u8)], limit: usize, out: &mut Vec<WrappedLine
         out.push(WrappedLine {
             segments: Vec::new(),
             char_count: 0,
+            source: None,
         });
         return;
     }
@@ -1085,194 +1129,6 @@ fn build_wrapped_line(slice: &[(char, u8)]) -> WrappedLine {
     WrappedLine {
         segments,
         char_count: slice.len(),
+        source: None,
     }
-}
-
-fn font_resource_for_style(style: u8) -> &'static str {
-    match (style & STYLE_BOLD != 0, style & STYLE_ITALIC != 0) {
-        (false, false) => "/F1",
-        (true, false) => "/F2",
-        (false, true) => "/F3",
-        (true, true) => "/F4",
-    }
-}
-
-fn write_pdf_escaped_winansi(s: &str, out: &mut String) {
-    for ch in s.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '(' => out.push_str("\\("),
-            ')' => out.push_str("\\)"),
-            '\x20'..='\x7E' => out.push(ch),
-            '\u{2018}' => out.push_str("\\221"),
-            '\u{2019}' => out.push_str("\\222"),
-            '\u{201C}' => out.push_str("\\223"),
-            '\u{201D}' => out.push_str("\\224"),
-            '\u{2013}' => out.push_str("\\226"),
-            '\u{2014}' => out.push_str("\\227"),
-            '\u{2026}' => out.push_str("\\205"),
-            '\u{00A0}'..='\u{00FF}' => {
-                let b = ch as u8;
-                let _ = write!(out, "\\{b:03o}");
-            }
-            _ => out.push('?'),
-        }
-    }
-}
-
-fn render_page_stream(
-    spec: PageLayoutSpec,
-    cmds: &[DrawCmd],
-    page_number_header: Option<usize>,
-) -> String {
-    let mut stream = String::with_capacity(cmds.len() * 64 + 64);
-
-    if let Some(num) = page_number_header {
-        let label = format!("{num}.");
-        let x = (spec.right_edge_x - (label.len() as f32) * CHAR_WIDTH_PT).max(LEFT_MARGIN_PT);
-        let y = spec.header_y();
-        let _ = writeln!(stream, "BT");
-        let _ = writeln!(stream, "/F1 {FONT_SIZE_PT} Tf");
-        let _ = writeln!(stream, "1 0 0 1 {x:.2} {y:.2} Tm");
-        stream.push('(');
-        write_pdf_escaped_winansi(&label, &mut stream);
-        stream.push_str(") Tj\nET\n");
-    }
-
-    for cmd in cmds {
-        let mut cursor_x = cmd.x;
-        let mut underlines: Vec<(f32, f32)> = Vec::new();
-        let has_text = cmd.segments.iter().any(|s| !s.text.is_empty());
-        if !has_text {
-            continue;
-        }
-        stream.push_str("BT\n");
-        for seg in &cmd.segments {
-            if seg.text.is_empty() {
-                continue;
-            }
-            let seg_w = (seg.text.chars().count() as f32) * CHAR_WIDTH_PT;
-            let font = font_resource_for_style(seg.style);
-            let _ = writeln!(stream, "{font} {FONT_SIZE_PT} Tf");
-            let _ = writeln!(stream, "1 0 0 1 {cursor_x:.2} {:.2} Tm", cmd.y);
-            stream.push('(');
-            write_pdf_escaped_winansi(&seg.text, &mut stream);
-            stream.push_str(") Tj\n");
-            if seg.style & STYLE_UNDERLINE != 0 {
-                underlines.push((cursor_x, cursor_x + seg_w));
-            }
-            cursor_x += seg_w;
-        }
-        stream.push_str("ET\n");
-        if !underlines.is_empty() {
-            let uy = cmd.y - 1.8;
-            stream.push_str("0.6 w\n");
-            for (x1, x2) in underlines {
-                let _ = writeln!(stream, "{x1:.2} {uy:.2} m {x2:.2} {uy:.2} l S");
-            }
-        }
-    }
-
-    stream
-}
-
-fn format_dim(val: f32) -> String {
-    if (val - val.round()).abs() < 1e-4 {
-        format!("{}", val.round() as i32)
-    } else {
-        format!("{val:.2}")
-    }
-}
-
-fn encode_pdf_1_4(
-    spec: PageLayoutSpec,
-    title_page: Option<&[DrawCmd]>,
-    body_pages: &[Vec<DrawCmd>],
-) -> Vec<u8> {
-    let mut rendered_streams: Vec<String> =
-        Vec::with_capacity(usize::from(title_page.is_some()) + body_pages.len());
-    if let Some(tp_cmds) = title_page {
-        rendered_streams.push(render_page_stream(spec, tp_cmds, None));
-    }
-    for (body_idx, cmds) in body_pages.iter().enumerate() {
-        let header_num = (body_idx >= 1).then_some(body_idx + 1);
-        rendered_streams.push(render_page_stream(spec, cmds, header_num));
-    }
-
-    let total_pages = rendered_streams.len();
-    let total_objects = 6 + total_pages * 2;
-    let mut out: Vec<u8> = Vec::with_capacity(total_pages * 2048 + 1024);
-    let mut offsets: Vec<usize> = vec![0; total_objects + 1];
-
-    // PDF 1.4 header with binary comment marker.
-    out.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
-
-    // 1: Catalog
-    offsets[1] = out.len();
-    out.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
-
-    // 2: Pages
-    offsets[2] = out.len();
-    let mut kids = String::with_capacity(total_pages * 8);
-    for p in 0..total_pages {
-        let page_obj = 7 + p * 2 + 1;
-        let _ = write!(kids, "{page_obj} 0 R ");
-    }
-    let pages_obj = format!(
-        "2 0 obj\n<< /Type /Pages /Kids [ {kids}] /Count {total_pages} >>\nendobj\n"
-    );
-    out.extend_from_slice(pages_obj.as_bytes());
-
-    // 3..=6: Standard Type1 Courier family fonts.
-    let fonts = [
-        (3, "Courier"),
-        (4, "Courier-Bold"),
-        (5, "Courier-Oblique"),
-        (6, "Courier-BoldOblique"),
-    ];
-    for (id, base_font) in fonts {
-        offsets[id] = out.len();
-        let obj = format!(
-            "{id} 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /{base_font} /Encoding /WinAnsiEncoding >>\nendobj\n"
-        );
-        out.extend_from_slice(obj.as_bytes());
-    }
-
-    let w_str = format_dim(spec.width_pt);
-    let h_str = format_dim(spec.height_pt);
-
-    for (p, stream) in rendered_streams.iter().enumerate() {
-        let stream_id = 7 + p * 2;
-        let page_id = stream_id + 1;
-
-        offsets[stream_id] = out.len();
-        let s_head = format!(
-            "{stream_id} 0 obj\n<< /Length {} >>\nstream\n",
-            stream.len()
-        );
-        out.extend_from_slice(s_head.as_bytes());
-        out.extend_from_slice(stream.as_bytes());
-        out.extend_from_slice(b"\nendstream\nendobj\n");
-
-        offsets[page_id] = out.len();
-        let p_obj = format!(
-            "{page_id} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w_str} {h_str}] /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R /F4 6 0 R >> >> /Contents {stream_id} 0 R >>\nendobj\n"
-        );
-        out.extend_from_slice(p_obj.as_bytes());
-    }
-
-    let xref_offset = out.len();
-    let xref_head = format!("xref\n0 {}\n0000000000 65535 f \n", total_objects + 1);
-    out.extend_from_slice(xref_head.as_bytes());
-    for &off in &offsets[1..] {
-        let entry = format!("{off:010} 00000 n \n");
-        out.extend_from_slice(entry.as_bytes());
-    }
-
-    let trailer = format!(
-        "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
-        total_objects + 1
-    );
-    out.extend_from_slice(trailer.as_bytes());
-    out
 }

@@ -393,6 +393,7 @@ pub struct SharedRenderServices {
     pub search_worker: Arc<SearchWorker>,
     pub script_cache: Arc<folio_core::SharedScriptIndexCache>,
     pub script_worker: Arc<folio_core::ScriptIndexWorker>,
+    pub screenplay_pagination_worker: Arc<folio_typo::ScreenplayPaginationWorker>,
     pub search_highlights: ArcSwap<SearchHighlightOverlay>,
     pub on_widget_event: RwLock<Option<WidgetEventCallback>>,
 }
@@ -597,6 +598,7 @@ pub struct DocumentWidget<Message> {
     pub raster_mode: RasterMode,
     pub focus_dimming: FocusDimmingMode,
     pub metadata_card_height_px: f32,
+    pub screenplay_page_breaks: Option<Arc<folio_typo::ScreenplayPageBreakMap>>,
     pub on_signal: Box<dyn Fn(DocumentSignal) -> Message>,
 }
 
@@ -857,6 +859,7 @@ where
             },
             search_highlights,
             metadata_card_height_px: self.metadata_card_height_px,
+            screenplay_page_breaks: self.screenplay_page_breaks.clone(),
         };
 
         let snap = self.view.doc.snapshot();

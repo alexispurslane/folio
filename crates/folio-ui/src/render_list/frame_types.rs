@@ -336,6 +336,9 @@ pub struct DocumentFrameParams {
     /// Adaptive logical height (pixels) for the inline `DocumentMetadata` form card (`0.0` falls
     /// back to the card's unexpanded height derived from the snapshot).
     pub metadata_card_height_px: f32,
+    /// Optional export-accurate screenplay PDF page-break anchors computed off-thread.
+    /// Pass `None` when the user hides script page breaks or before the first worker pass.
+    pub screenplay_page_breaks: Option<Arc<folio_typo::ScreenplayPageBreakMap>>,
 }
 
 /// Output of `build_document_frame`, ready to submit to `wgpu` and inspect in tests.

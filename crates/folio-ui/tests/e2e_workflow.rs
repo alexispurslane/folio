@@ -90,6 +90,7 @@ fn e2e_frame_params(
         spell: folio_ui::SpellFrameParams::default(),
         search_highlights: None,
         metadata_card_height_px: 0.0,
+        screenplay_page_breaks: None,
     }
 }
 

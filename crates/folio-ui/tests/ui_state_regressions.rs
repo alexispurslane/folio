@@ -361,6 +361,7 @@ fn end_of_document_frame_clamps_scroll_and_never_renders_blank_after_height_shri
         spell: folio_ui::SpellFrameParams::default(),
         search_highlights: None,
         metadata_card_height_px: 0.0,
+        screenplay_page_breaks: None,
     };
 
     let frame = build_document_frame(

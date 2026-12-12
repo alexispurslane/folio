@@ -1562,6 +1562,10 @@ fn execute_typo_mutation(app: &mut FolioApp, model: &mut ReferenceUiModel, m: Ty
             let _ = app.update(Message::SetShowPageBreaks(v));
             model.set_show_page_breaks(v);
         }
+        TypoMutation::ShowScriptPageBreaks(v) => {
+            let _ = app.update(Message::SetShowScriptPageBreaks(v));
+            model.set_show_script_page_breaks(v);
+        }
         TypoMutation::Keymap(km) => {
             let _ = app.update(Message::SetKeymap(km));
             model.set_keymap_mode(km);

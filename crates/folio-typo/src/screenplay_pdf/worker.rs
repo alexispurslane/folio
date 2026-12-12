@@ -1,0 +1,174 @@
+//! Background `DocIndexSubscriber` worker that runs [`compute_screenplay_page_breaks`]
+//! off the UI thread over immutable `DocumentSnapshot` clones.
+
+use super::{
+    PaperSize, ScreenplayPageBreakMap, ScreenplayPdfOptions,
+    compute_screenplay_page_breaks_cancellable,
+};
+use crossbeam_channel::{Receiver, Sender, unbounded};
+use folio_core::{DocIndexSubscriber, DocumentEvent, DocumentSnapshot, EditOrigin, EvalCancelToken};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::thread::{self, JoinHandle};
+
+/// Callback invoked on the worker thread whenever a document's `ScreenplayPageBreakMap`
+/// finishes computing without cancellation.
+///
+/// Arguments: `(doc_id, doc_version, paper_size, map)`.
+pub type PaginationPublishedCallback =
+    Arc<dyn Fn(u64, u64, PaperSize, Arc<ScreenplayPageBreakMap>) + Send + Sync>;
+
+struct PaginationRequest {
+    seq: u64,
+    doc_id: u64,
+    snapshot: DocumentSnapshot,
+    paper: PaperSize,
+}
+
+/// Independent background worker subscribing to `DocumentIndexHub` to compute export-accurate
+/// screenplay PDF page-break maps off the UI thread.
+pub struct ScreenplayPaginationWorker {
+    tx: Sender<PaginationRequest>,
+    submitted_seq: Arc<AtomicU64>,
+    completed_seq: Arc<AtomicU64>,
+    paper: Arc<AtomicU8>,
+    on_published: Arc<RwLock<Option<PaginationPublishedCallback>>>,
+    _handle: Option<JoinHandle<()>>,
+}
+
+impl ScreenplayPaginationWorker {
+    /// Spawns the background screenplay pagination worker thread.
+    pub fn spawn() -> Self {
+        let (tx, rx) = unbounded::<PaginationRequest>();
+        let submitted_seq = Arc::new(AtomicU64::new(0));
+        let completed_seq = Arc::new(AtomicU64::new(0));
+        let paper = Arc::new(AtomicU8::new(0));
+        let on_published: Arc<RwLock<Option<PaginationPublishedCallback>>> =
+            Arc::new(RwLock::new(None));
+
+        let submitted_bg = Arc::clone(&submitted_seq);
+        let completed_bg = Arc::clone(&completed_seq);
+        let on_pub_bg = Arc::clone(&on_published);
+
+        let handle = thread::Builder::new()
+            .name("folio-script-page".into())
+            .spawn(move || {
+                run_pagination_loop(rx, submitted_bg, completed_bg, on_pub_bg);
+            })
+            .ok();
+
+        Self {
+            tx,
+            submitted_seq,
+            completed_seq,
+            paper,
+            on_published,
+            _handle: handle,
+        }
+    }
+
+    /// Registers the push callback invoked when a pagination pass completes.
+    pub fn set_on_published(&self, cb: PaginationPublishedCallback) {
+        if let Ok(mut guard) = self.on_published.write() {
+            *guard = Some(cb);
+        }
+    }
+
+    /// Updates the paper size used for subsequent pagination passes.
+    pub fn set_paper_size(&self, paper: PaperSize) {
+        let code = match paper {
+            PaperSize::UsLetter => 0,
+            PaperSize::A4 => 1,
+        };
+        self.paper.store(code, Ordering::Release);
+    }
+
+    /// Returns the currently configured paper size.
+    pub fn paper_size(&self) -> PaperSize {
+        match self.paper.load(Ordering::Acquire) {
+            1 => PaperSize::A4,
+            _ => PaperSize::UsLetter,
+        }
+    }
+
+    /// Returns `true` while any submitted document pagination job has not yet completed.
+    pub fn has_pending_work(&self) -> bool {
+        self.completed_seq.load(Ordering::Acquire) < self.submitted_seq.load(Ordering::Acquire)
+    }
+}
+
+impl DocIndexSubscriber for ScreenplayPaginationWorker {
+    fn on_document_event(&self, event: &DocumentEvent) {
+        if event.origin == EditOrigin::DerivedLayout {
+            return;
+        }
+        let seq = self.submitted_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let req = PaginationRequest {
+            seq,
+            doc_id: event.doc_id,
+            snapshot: event.snapshot.clone(),
+            paper: self.paper_size(),
+        };
+        if self.tx.send(req).is_err() {
+            self.completed_seq.store(seq, Ordering::Release);
+        }
+    }
+}
+
+fn run_pagination_loop(
+    rx: Receiver<PaginationRequest>,
+    submitted_seq: Arc<AtomicU64>,
+    completed_seq: Arc<AtomicU64>,
+    on_published: Arc<RwLock<Option<PaginationPublishedCallback>>>,
+) {
+    let mut pending_by_doc: HashMap<u64, PaginationRequest> = HashMap::new();
+    let mut max_seen_seq = 0u64;
+
+    loop {
+        if pending_by_doc.is_empty() {
+            let Ok(first) = rx.recv() else {
+                break;
+            };
+            max_seen_seq = max_seen_seq.max(first.seq);
+            pending_by_doc.insert(first.doc_id, first);
+        }
+
+        while let Ok(more) = rx.try_recv() {
+            max_seen_seq = max_seen_seq.max(more.seq);
+            pending_by_doc.insert(more.doc_id, more);
+        }
+
+        let Some(next_doc_id) = pending_by_doc
+            .values()
+            .max_by_key(|r| r.seq)
+            .map(|r| r.doc_id)
+        else {
+            continue;
+        };
+        let Some(req) = pending_by_doc.remove(&next_doc_id) else {
+            continue;
+        };
+
+        let cancel = EvalCancelToken::when_neq(Arc::clone(&submitted_seq), max_seen_seq);
+        let opts = ScreenplayPdfOptions {
+            paper: req.paper,
+            ..ScreenplayPdfOptions::default()
+        };
+        if let Some(map) =
+            compute_screenplay_page_breaks_cancellable(&req.snapshot, &opts, &cancel)
+        {
+            let cb = on_published.read().ok().and_then(|g| g.clone());
+            if let Some(cb) = cb {
+                cb(req.doc_id, req.snapshot.version, req.paper, Arc::new(map));
+            }
+            if pending_by_doc.is_empty() && rx.is_empty() {
+                completed_seq.store(max_seen_seq, Ordering::Release);
+            }
+        } else {
+            // Re-queue so another document's work is never lost if a different doc triggered cancel;
+            // a newer event for `req.doc_id` overwrites this entry on the next `try_recv` drain.
+            pending_by_doc.insert(req.doc_id, req);
+        }
+    }
+}

@@ -74,6 +74,7 @@ fn settings_round_trip_every_field_through_json_file_atomically() {
         },
         canvas_guides: folio_ui::CanvasGuideSettings {
             show_page_breaks: true,
+            show_script_page_breaks: false,
         },
         left_drawer_tab: LeftDrawer::Spelling,
         right_drawer_tab: RightDrawer::AllBookmarks,

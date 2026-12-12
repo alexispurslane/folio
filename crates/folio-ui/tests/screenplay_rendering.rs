@@ -76,6 +76,7 @@ fn base_frame_params(
         spell: SpellFrameParams::default(),
         search_highlights: None,
         metadata_card_height_px: 0.0,
+        screenplay_page_breaks: None,
     }
 }
 
@@ -1310,8 +1311,16 @@ fn qa_fixes_dual_dialogue_margin_anchor_page_break_snap_and_status_pages() {
         right_dual.x + right_dual.width
     );
 
-    // 2. Soft page breaks must snap cleanly above wrapped text lines, never slicing mid-block.
-    let mut found_break = false;
+    // 2. Exact PDF page breaks render across scrolled frames (whole-block anchors sit cleanly in
+    //    block gaps; mid-block fractional anchors land inside the split block's content span).
+    let expected_map = app.tab_models[&tab_id].doc.read(|d| {
+        folio_typo::compute_screenplay_page_breaks(&d.snapshot(), &folio_typo::ScreenplayPdfOptions::default())
+    });
+    assert!(
+        !expected_map.anchors.is_empty(),
+        "expected at least one PDF page-break anchor"
+    );
+    let mut seen_pages = std::collections::BTreeSet::new();
     for scroll_step in 0..8 {
         app.tab_models.get_mut(&tab_id).unwrap().scroll_y = f64::from(scroll_step * 500);
         let frame = app
@@ -1319,28 +1328,31 @@ fn qa_fixes_dual_dialogue_margin_anchor_page_break_snap_and_status_pages() {
             .expect("rendered scrolled frame");
         for &(page_num, line_y) in &frame.page_breaks {
             assert!(page_num >= 2);
-            found_break = true;
-            for br in &frame.block_rects {
-                let text_top = br.y + br.content_top_pad_y;
-                let text_bot = br.y + br.height - 2.0;
-                assert!(
-                    !(line_y > text_top + 1.0 && line_y < text_bot - 1.0),
-                    "Page {page_num} hairline at y={line_y} sliced mid-block {} (text_top={text_top}, text_bot={text_bot})",
-                    br.block_idx
-                );
+            seen_pages.insert(page_num);
+            let anchor = expected_map
+                .anchors
+                .iter()
+                .find(|a| a.page_num == page_num)
+                .expect("rendered page break must correspond to a PDF anchor");
+            if anchor.line_fraction <= 0.0 {
+                for br in &frame.block_rects {
+                    let text_top = br.y + br.content_top_pad_y;
+                    let text_bot = br.y + br.height - 2.0;
+                    assert!(
+                        !(line_y > text_top + 1.0 && line_y < text_bot - 1.0),
+                        "Page {page_num} whole-block hairline at y={line_y} sliced mid-block {} (text_top={text_top}, text_bot={text_bot})",
+                        br.block_idx
+                    );
+                }
             }
         }
     }
-    assert!(found_break, "expected at least one soft page break");
+    assert!(!seen_pages.is_empty(), "expected at least one screenplay page break");
 
-    // 3. Status bar page count matches screenplay 55-line pages (strictly >= 2 pages here).
+    // 3. Status bar page count matches exact exported PDF body pages (strictly >= 2 pages here).
     app.tab_models.get_mut(&tab_id).unwrap().scroll_y = 0.0;
     app.set_visible_blocks_for_tests(rendered.block_rects, 1440.0, 900.0);
-    let expected_pages = app.tab_models[&tab_id].doc.read(|d| {
-        let ft = folio_typo::clamped_frame_typography(&app.typo, 1440.0);
-        let page_h = f64::from(folio_typo::screenplay_page_body_height_px(&ft)).max(64.0);
-        (d.non_omitted_height_between(0, d.block_count()) / page_h).ceil() as usize
-    });
+    let expected_pages = expected_map.total_body_pages;
     assert!(expected_pages >= 2);
     let snap = app.inspect_ui_state();
     let words = snap.active_doc_word_count;
@@ -1359,4 +1371,110 @@ fn qa_fixes_dual_dialogue_margin_anchor_page_break_snap_and_status_pages() {
         ui.find(expected_stats.as_str()).is_ok(),
         "status bar must report screenplay page count in '{expected_stats}'"
     );
+}
+
+#[test]
+fn multi_page_screenplay_shows_export_accurate_pdf_page_breaks_automatically_and_respects_hide() {
+    let mut blocks = vec![BlockData::script(
+        ScriptElementKind::SceneHeading,
+        "INT. ARCHIVE - NIGHT",
+    )];
+    for i in 0..45 {
+        blocks.push(BlockData::script(
+            ScriptElementKind::Action,
+            format!("Action beat {i} advancing across the tiled floor in quiet moonlight."),
+        ));
+    }
+    let dir = TempDir::new().expect("tempdir");
+    let mut app = boot_app_with_blocks(&dir, blocks);
+    app.flush_background_workers_sync();
+    // Default settings: prose soft page breaks off, screenplay PDF page breaks on.
+    assert!(!app.settings.canvas_guides.show_page_breaks);
+    assert!(app.settings.canvas_guides.show_script_page_breaks);
+
+    let pane_id = app.workspace.focused_pane;
+    let tab_id = app.workspace.active_tab_of(pane_id).unwrap().tab_id;
+    let exported = app.tab_models[&tab_id].doc.read(|d| {
+        folio_typo::export_screenplay_pdf(d, &folio_typo::ScreenplayPdfOptions::default())
+    });
+    let expected_body_pages = exported.page_count - usize::from(exported.has_title_page);
+    assert!(expected_body_pages >= 2);
+    assert_eq!(
+        app.active_status_bar_page_count(app.inspect_ui_state().active_doc_word_count),
+        expected_body_pages
+    );
+
+    let frame = app
+        .render_pane_frame(pane_id, 1200.0, 4000.0)
+        .expect("rendered tall frame");
+    let page_nums: Vec<usize> = frame.page_breaks.iter().map(|(n, _)| *n).collect();
+    let expected_nums: Vec<usize> = (2..=expected_body_pages).collect();
+    assert_eq!(
+        page_nums, expected_nums,
+        "multi-page screenplay must automatically render exact PDF page breaks without manual toggle"
+    );
+
+    // Explicitly hiding screenplay PDF page breaks clears all canvas hairlines immediately.
+    let _ = app.update(Message::SetShowScriptPageBreaks(false));
+    let hidden_frame = app
+        .render_pane_frame(pane_id, 1200.0, 4000.0)
+        .expect("rendered hidden frame");
+    assert!(
+        hidden_frame.page_breaks.is_empty(),
+        "SetShowScriptPageBreaks(false) must hide screenplay page-break guides"
+    );
+}
+
+#[test]
+fn hybrid_prose_and_screenplay_renders_pdf_guides_only_on_multi_page_contiguous_script_run() {
+    let mut blocks = vec![
+        BlockData::heading(1, "Screenwriting Craft"),
+        BlockData::text("Opening prose paragraph before any screenplay excerpt."),
+        // Short 1-page script run (blocks 2..=3): zero page breaks.
+        BlockData::script(ScriptElementKind::SceneHeading, "INT. CAFE - DAY"),
+        BlockData::script(ScriptElementKind::Action, "Short one-line excerpt."),
+        BlockData::text("Middle prose commentary separating the two excerpts."),
+    ];
+    let run2_start = blocks.len();
+    for i in 0..38 {
+        blocks.push(BlockData::script(
+            ScriptElementKind::Action,
+            format!("Long screenplay excerpt beat {i} that spans cleanly across two PDF pages."),
+        ));
+    }
+    let run2_end = blocks.len();
+    blocks.push(BlockData::text("Closing prose conclusion."));
+
+    let dir = TempDir::new().expect("tempdir");
+    let mut app = boot_app_with_blocks(&dir, blocks);
+    app.flush_background_workers_sync();
+    assert!(!app.settings.canvas_guides.show_page_breaks);
+
+    let pane_id = app.workspace.focused_pane;
+    let frame = app
+        .render_pane_frame(pane_id, 1200.0, 5000.0)
+        .expect("rendered hybrid frame");
+    assert!(
+        !frame.page_breaks.is_empty(),
+        "multi-page contiguous screenplay run in hybrid doc must emit PDF page-break guides"
+    );
+    let run2_first = frame
+        .block_rects
+        .iter()
+        .find(|r| r.block_idx == run2_start)
+        .unwrap();
+    let run2_last = frame
+        .block_rects
+        .iter()
+        .find(|r| r.block_idx == run2_end - 1)
+        .unwrap();
+    for &(page_num, line_y) in &frame.page_breaks {
+        assert!(page_num >= 2);
+        assert!(
+            line_y >= run2_first.y - 6.0 && line_y <= run2_last.y + run2_last.height + 6.0,
+            "hybrid doc page break {page_num} at y={line_y} fell outside multi-page script run ({}..{})",
+            run2_first.y,
+            run2_last.y + run2_last.height
+        );
+    }
 }

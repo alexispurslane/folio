@@ -65,6 +65,7 @@ fn builds_visible_viewport_frame_on_200000_word_document_without_shaping_offscre
         spell: folio_ui::SpellFrameParams::default(),
         search_highlights: None,
         metadata_card_height_px: 0.0,
+        screenplay_page_breaks: None,
     };
 
     let cache = UiBlockCache::new();
@@ -159,6 +160,7 @@ fn renders_gfm_tables_display_math_rules_citations_and_lcd_subpixel_quads() {
         spell: folio_ui::SpellFrameParams::default(),
         search_highlights: None,
         metadata_card_height_px: 0.0,
+        screenplay_page_breaks: None,
     };
 
     let cache = UiBlockCache::new();
@@ -241,6 +243,7 @@ fn selection_highlight_expands_continuously_through_spaces_and_across_blocks() {
         spell: folio_ui::SpellFrameParams::default(),
         search_highlights: None,
         metadata_card_height_px: 0.0,
+        screenplay_page_breaks: None,
     };
 
     let palette = PaperTheme::PaperLight.palette();
@@ -340,6 +343,7 @@ fn caret_hidden_when_active_block_scrolls_off_screen() {
         spell: folio_ui::SpellFrameParams::default(),
         search_highlights: None,
         metadata_card_height_px: 0.0,
+        screenplay_page_breaks: None,
     };
 
     let cache = UiBlockCache::new();
@@ -404,6 +408,7 @@ fn editing_paragraph_keeps_lower_blocks_stable_without_vertical_bounce() {
         spell: folio_ui::SpellFrameParams::default(),
         search_highlights: None,
         metadata_card_height_px: 0.0,
+        screenplay_page_breaks: None,
     };
 
     let cache = UiBlockCache::new();
@@ -516,6 +521,7 @@ fn selected_blocks_render_whole_block_highlights_and_hide_caret() {
         spell: folio_ui::SpellFrameParams::default(),
         search_highlights: None,
         metadata_card_height_px: 0.0,
+        screenplay_page_breaks: None,
     };
 
     let cache = UiBlockCache::new();
@@ -596,6 +602,7 @@ fn image_block_emits_aspect_preserved_rect_even_when_focused() {
         spell: folio_ui::SpellFrameParams::default(),
         search_highlights: None,
         metadata_card_height_px: 0.0,
+        screenplay_page_breaks: None,
     };
 
     let cache = UiBlockCache::new();
@@ -680,6 +687,7 @@ fn bibliography_entry_renders_with_hanging_indent_and_no_blinking_caret() {
         spell: folio_ui::SpellFrameParams::default(),
         search_highlights: None,
         metadata_card_height_px: 0.0,
+        screenplay_page_breaks: None,
     };
 
     let cache = UiBlockCache::new();
@@ -810,6 +818,7 @@ fn recessed_pane_surface_uses_paper_recessed_fill_and_glyph_bg_without_cache_lea
             spell: folio_ui::SpellFrameParams::default(),
             search_highlights: None,
             metadata_card_height_px: 0.0,
+        screenplay_page_breaks: None,
         };
 
         let paper_frame = build_document_frame(
@@ -895,6 +904,7 @@ fn gfm_callouts_render_tinted_surfaces_vector_icons_and_doc_map_silhouettes() {
             spell: Default::default(),
             search_highlights: None,
             metadata_card_height_px: 0.0,
+        screenplay_page_breaks: None,
         };
         let frame = build_document_frame(
             &mut doc,
@@ -978,6 +988,7 @@ fn flagged_blocks_render_subtle_left_margin_accent_bar_and_doc_map_flag_bar() {
             spell: Default::default(),
             search_highlights: None,
             metadata_card_height_px: 0.0,
+        screenplay_page_breaks: None,
         };
         let frame = build_document_frame(
             &mut doc,

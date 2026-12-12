@@ -43,6 +43,12 @@ pub enum WorkerEvent {
     CitationIndexUpdated(CitationIndexPatch),
     SpellUpdated { doc_id: u64, revision: u64 },
     ScriptIndexUpdated { doc_id: u64, revision: u64 },
+    ScreenplayPageBreaksUpdated {
+        doc_id: u64,
+        doc_version: u64,
+        paper_size: folio_typo::PaperSize,
+        map: Arc<folio_typo::ScreenplayPageBreakMap>,
+    },
     SearchUpdated { revision: u64 },
     FaviconReady { domain: String, bytes: Vec<u8> },
     FrameGeometryReady(Box<FrameGeometryUpdate>),
@@ -133,6 +139,48 @@ fn coalesce_keyed_event<K: Eq + Hash>(
     }
 }
 
+fn coalesce_citation_index_event(
+    out: &mut Vec<Option<WorkerEvent>>,
+    replace_idx: &mut Option<usize>,
+    usages_idx: &mut Option<usize>,
+    patch: CitationIndexPatch,
+) {
+    match patch {
+        CitationIndexPatch::Replace(fresh) => {
+            if let Some(old_usages) = usages_idx.take() {
+                out[old_usages] = None;
+            }
+            if let Some(old_replace) = *replace_idx {
+                out[old_replace] = Some(WorkerEvent::CitationIndexUpdated(
+                    CitationIndexPatch::Replace(fresh),
+                ));
+            } else {
+                *replace_idx = Some(out.len());
+                out.push(Some(WorkerEvent::CitationIndexUpdated(
+                    CitationIndexPatch::Replace(fresh),
+                )));
+            }
+        }
+        CitationIndexPatch::DocUsages(batches) => {
+            if let Some(idx) = *usages_idx {
+                if let Some(WorkerEvent::CitationIndexUpdated(CitationIndexPatch::DocUsages(
+                    existing,
+                ))) = &mut out[idx]
+                {
+                    merge_doc_usage_batches(existing, batches);
+                }
+            } else {
+                let mut merged = Vec::with_capacity(batches.len());
+                merge_doc_usage_batches(&mut merged, batches);
+                *usages_idx = Some(out.len());
+                out.push(Some(WorkerEvent::CitationIndexUpdated(
+                    CitationIndexPatch::DocUsages(merged),
+                )));
+            }
+        }
+    }
+}
+
 /// Coalesces a burst of `WorkerEvent`s so rapid worker publishes do not flood `FolioApp::update`.
 ///
 /// - Collapses multiple `WritebackReady` into one.
@@ -153,6 +201,7 @@ pub fn coalesce_worker_events(events: Vec<WorkerEvent>) -> Vec<WorkerEvent> {
     let mut viewport_sized_idx: HashMap<u64, usize> = HashMap::new();
     let mut spell_idx: HashMap<u64, usize> = HashMap::new();
     let mut script_idx: HashMap<u64, usize> = HashMap::new();
+    let mut script_pages_idx: HashMap<u64, usize> = HashMap::new();
     let mut cite_idx: HashMap<u64, usize> = HashMap::new();
     let mut favicon_idx: HashMap<String, usize> = HashMap::new();
     let mut cite_index_replace_idx: Option<usize> = None;
@@ -186,37 +235,13 @@ pub fn coalesce_worker_events(events: Vec<WorkerEvent>) -> Vec<WorkerEvent> {
                     }));
                 }
             }
-            WorkerEvent::CitationIndexUpdated(CitationIndexPatch::Replace(fresh)) => {
-                if let Some(old_usages) = cite_index_usages_idx.take() {
-                    out[old_usages] = None;
-                }
-                if let Some(old_replace) = cite_index_replace_idx {
-                    out[old_replace] = Some(WorkerEvent::CitationIndexUpdated(
-                        CitationIndexPatch::Replace(fresh),
-                    ));
-                } else {
-                    cite_index_replace_idx = Some(out.len());
-                    out.push(Some(WorkerEvent::CitationIndexUpdated(
-                        CitationIndexPatch::Replace(fresh),
-                    )));
-                }
-            }
-            WorkerEvent::CitationIndexUpdated(CitationIndexPatch::DocUsages(batches)) => {
-                if let Some(idx) = cite_index_usages_idx {
-                    if let Some(WorkerEvent::CitationIndexUpdated(
-                        CitationIndexPatch::DocUsages(existing),
-                    )) = &mut out[idx]
-                    {
-                        merge_doc_usage_batches(existing, batches);
-                    }
-                } else {
-                    let mut merged = Vec::with_capacity(batches.len());
-                    merge_doc_usage_batches(&mut merged, batches);
-                    cite_index_usages_idx = Some(out.len());
-                    out.push(Some(WorkerEvent::CitationIndexUpdated(
-                        CitationIndexPatch::DocUsages(merged),
-                    )));
-                }
+            WorkerEvent::CitationIndexUpdated(patch) => {
+                coalesce_citation_index_event(
+                    &mut out,
+                    &mut cite_index_replace_idx,
+                    &mut cite_index_usages_idx,
+                    patch,
+                );
             }
             WorkerEvent::SpellUpdated { doc_id, revision } => {
                 coalesce_keyed_event(
@@ -232,6 +257,24 @@ pub fn coalesce_worker_events(events: Vec<WorkerEvent>) -> Vec<WorkerEvent> {
                     &mut script_idx,
                     doc_id,
                     WorkerEvent::ScriptIndexUpdated { doc_id, revision },
+                );
+            }
+            WorkerEvent::ScreenplayPageBreaksUpdated {
+                doc_id,
+                doc_version,
+                paper_size,
+                map,
+            } => {
+                coalesce_keyed_event(
+                    &mut out,
+                    &mut script_pages_idx,
+                    doc_id,
+                    WorkerEvent::ScreenplayPageBreaksUpdated {
+                        doc_id,
+                        doc_version,
+                        paper_size,
+                        map,
+                    },
                 );
             }
             WorkerEvent::SearchUpdated { revision } => {

@@ -1,6 +1,6 @@
 ---
 id: fol-3w1v
-status: open
+status: closed
 deps: [fol-i5dy, fol-4zh5]
 links: []
 created: 2026-12-12T16:15:28Z

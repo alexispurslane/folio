@@ -369,6 +369,15 @@ pub(super) struct PageBreakStep {
     pub(super) top_gap_px: f32,
     pub(super) rendered_height: f64,
     pub(super) non_omitted_height: f64,
+    pub(super) emit: bool,
+}
+
+fn block_top_hairline_y(block_y: f32, top_gap_px: f32) -> f32 {
+    if top_gap_px > 4.0 {
+        block_y + top_gap_px * 0.5
+    } else {
+        block_y - 3.0
+    }
 }
 
 impl SoftPageBreakTracker {
@@ -399,16 +408,16 @@ impl SoftPageBreakTracker {
         }
         let prev = self.cum_non_omitted;
         let next = prev + step.non_omitted_height;
+        self.cum_non_omitted = next;
+        if !step.emit {
+            return;
+        }
         let mut k = ((prev / self.page_body_h).ceil() as usize).max(1);
         let mut first_in_block = true;
 
         while (k as f64) * self.page_body_h < next {
             let line_y = if first_in_block {
-                if step.top_gap_px > 4.0 {
-                    step.block_y + step.top_gap_px * 0.5
-                } else {
-                    step.block_y - 3.0
-                }
+                block_top_hairline_y(step.block_y, step.top_gap_px)
             } else {
                 let target = (k as f64) * self.page_body_h;
                 let frac = ((target - prev) / step.non_omitted_height).clamp(0.0, 1.0);
@@ -419,8 +428,34 @@ impl SoftPageBreakTracker {
             first_in_block = false;
             k += 1;
         }
+    }
+}
 
-        self.cum_non_omitted = next;
+/// Vertical layout span of one visible block or Dual Dialogue pair for anchor placement.
+pub(super) struct AnchorBlockSpan {
+    pub(super) block_y: f32,
+    pub(super) top_gap_px: f32,
+    pub(super) block_height: f32,
+}
+
+/// Binary-searches `map` in `O(log P + visible_breaks)` for export-accurate PDF page-break
+/// anchors landing within `block_range` and emits each hairline and `"Page N"` label.
+pub(super) fn emit_screenplay_anchors_in_range<F>(
+    ctx: &mut FrameContext<'_, F>,
+    map: &folio_typo::ScreenplayPageBreakMap,
+    block_range: std::ops::Range<usize>,
+    span: AnchorBlockSpan,
+) where
+    F: Fn(&[CitationToken]) -> Option<String>,
+{
+    for anchor in map.anchors_in_range(block_range) {
+        let line_y = if anchor.line_fraction <= 0.0 {
+            block_top_hairline_y(span.block_y, span.top_gap_px)
+        } else {
+            let content_h = (span.block_height - span.top_gap_px).max(1.0);
+            span.block_y + span.top_gap_px + anchor.line_fraction.clamp(0.0, 1.0) * content_h
+        };
+        emit_page_break_hairline(ctx, anchor.page_num, line_y);
     }
 }
 

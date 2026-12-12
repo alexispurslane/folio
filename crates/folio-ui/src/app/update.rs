@@ -138,6 +138,7 @@ impl FolioApp {
             | Message::ToggleTypewriter
             | Message::SetShowPageBreaks(_)
             | Message::TogglePageBreaks
+            | Message::SetShowScriptPageBreaks(_)
             | Message::SetShowStatusBar(_)
             | Message::SetKeymap(_)
             | Message::SetSpellcheck(_)
@@ -394,6 +395,22 @@ impl FolioApp {
             }
             WorkerEvent::ScriptIndexUpdated { doc_id, .. } => {
                 self.refresh_open_script_autocomplete(doc_id);
+                Task::none()
+            }
+            WorkerEvent::ScreenplayPageBreaksUpdated {
+                doc_id,
+                doc_version,
+                paper_size: _,
+                map,
+            } => {
+                if let Some(open) = self.documents.get_mut(&DocId(doc_id))
+                    && open
+                        .screenplay_page_breaks
+                        .as_ref()
+                        .is_none_or(|(prev_ver, _)| doc_version >= *prev_ver)
+                {
+                    open.screenplay_page_breaks = Some((doc_version, map));
+                }
                 Task::none()
             }
             WorkerEvent::SearchUpdated { .. } => {
@@ -890,6 +907,11 @@ impl FolioApp {
             Message::SetShowPageBreaks(enabled) => self.set_show_page_breaks(enabled, false),
             Message::TogglePageBreaks => {
                 self.set_show_page_breaks(!self.settings.canvas_guides.show_page_breaks, true)
+            }
+            Message::SetShowScriptPageBreaks(enabled) => {
+                self.settings.canvas_guides.show_script_page_breaks = enabled;
+                self.persist_settings();
+                Task::none()
             }
             Message::SetShowStatusBar(enabled) => self.set_show_status_bar(enabled),
             Message::SetKeymap(mode) => self.apply_keymap_mode(mode),
