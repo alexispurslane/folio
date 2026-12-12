@@ -702,7 +702,9 @@ impl PdfPaginator {
                 self.start_new_page();
                 continue;
             } else {
-                Some(avail.saturating_sub(1).max(1).min(slice.len()))
+                // Consume at least the cue plus one body line so prepending a `(CONT'D)` cue
+                // strictly shrinks the remaining slice and guarantees termination.
+                Some(avail.saturating_sub(1).max(2).min(slice.len()))
             };
 
             if let Some(take) = split_at {

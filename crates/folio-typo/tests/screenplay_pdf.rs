@@ -1788,3 +1788,291 @@ proptest::proptest! {
         assert_break_map_matches_exported_pdf(&doc, &opts);
     }
 }
+
+#[test]
+fn courier_prime_pdf_fonts_classifies_exact_family_and_style_weights_and_is_empty() {
+    use folio_typo::CourierPrimePdfFonts;
+    use skrifa::MetadataProvider as _;
+    use std::sync::Arc;
+
+    let dummy = Arc::new(vec![1u8, 2, 3]);
+    assert!(CourierPrimePdfFonts::default().is_empty());
+    assert!(
+        !CourierPrimePdfFonts {
+            regular: Some(Arc::clone(&dummy)),
+            ..CourierPrimePdfFonts::default()
+        }
+        .is_empty()
+    );
+    assert!(
+        !CourierPrimePdfFonts {
+            bold: Some(Arc::clone(&dummy)),
+            ..CourierPrimePdfFonts::default()
+        }
+        .is_empty()
+    );
+    assert!(
+        !CourierPrimePdfFonts {
+            italic: Some(Arc::clone(&dummy)),
+            ..CourierPrimePdfFonts::default()
+        }
+        .is_empty()
+    );
+    assert!(
+        !CourierPrimePdfFonts {
+            bold_italic: Some(dummy),
+            ..CourierPrimePdfFonts::default()
+        }
+        .is_empty()
+    );
+
+    let lib = FontLibrary::load_default();
+    let courier = lib.courier_prime_pdf_fonts();
+    assert!(!courier.is_empty());
+
+    for (expect_bold, expect_italic) in [
+        (false, false),
+        (true, false),
+        (false, true),
+        (true, true),
+    ] {
+        let bytes = courier
+            .face_for_style(expect_bold, expect_italic)
+            .unwrap_or_else(|| {
+                panic!("missing Courier Prime face bold={expect_bold} italic={expect_italic}")
+            });
+        let font_ref = skrifa::FontRef::new(bytes).expect("valid TTF bytes");
+        let family = font_ref
+            .localized_strings(skrifa::string::StringId::FAMILY_NAME)
+            .english_or_first()
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        assert!(
+            family.to_ascii_lowercase().contains("courier prime"),
+            "expected Courier Prime family for bold={expect_bold} italic={expect_italic}, got {family:?}"
+        );
+        let attrs = font_ref.attributes();
+        assert_eq!(
+            attrs.weight.value() >= 600.0,
+            expect_bold,
+            "weight mismatch for bold={expect_bold} italic={expect_italic}: {:?}",
+            attrs.weight
+        );
+        assert_eq!(
+            !matches!(attrs.style, skrifa::attribute::Style::Normal),
+            expect_italic,
+            "style mismatch for bold={expect_bold} italic={expect_italic}: {:?}",
+            attrs.style
+        );
+    }
+}
+
+#[test]
+fn screenplay_page_break_map_boundaries_and_worker_paper_size() {
+    use folio_core::{DocIndexSubscriber, DocumentIndexHub, SharedDocument};
+    use folio_typo::ScreenplayPaginationWorker;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    // Pure prose doc with A4 paper preserves PaperSize::A4 and is_empty() == true.
+    let prose = DocumentBuffer::from_markdown("Just prose.");
+    let a4_opts = ScreenplayPdfOptions {
+        paper: PaperSize::A4,
+        ..ScreenplayPdfOptions::default()
+    };
+    let empty_map = compute_screenplay_page_breaks(&prose.snapshot(), &a4_opts);
+    assert!(empty_map.is_empty());
+    assert_eq!(empty_map.paper, PaperSize::A4);
+
+    // Single-page screenplay has 0 anchors but 1 run -> is_empty() must be false.
+    let short_script = DocumentBuffer::from_blocks(vec![
+        BlockData::script(ScriptElementKind::SceneHeading, "INT. LAB - DAY"),
+        BlockData::script(ScriptElementKind::Action, "Brief beat."),
+    ]);
+    let short_map = compute_screenplay_page_breaks(&short_script.snapshot(), &a4_opts);
+    assert!(!short_map.is_empty());
+    assert!(short_map.anchors.is_empty());
+    assert_eq!(short_map.runs.len(), 1);
+    assert!(short_map.contains_block_in_run(0));
+    assert!(short_map.contains_block_in_run(1));
+    assert!(
+        !short_map.contains_block_in_run(2),
+        "run_end is exclusive in contains_block_in_run"
+    );
+
+    // Multi-page script verifies anchors_in_range exact inclusive-start / exclusive-end bounds.
+    let mut long_blocks = vec![BlockData::script(
+        ScriptElementKind::SceneHeading,
+        "INT. CORRIDOR - NIGHT",
+    )];
+    for i in 0..40 {
+        long_blocks.push(BlockData::script(
+            ScriptElementKind::Action,
+            format!("Action beat {i} walks steadily down the long concrete tunnel."),
+        ));
+    }
+    let long_doc = DocumentBuffer::from_blocks(long_blocks);
+    let long_map = compute_screenplay_page_breaks(&long_doc.snapshot(), &ScreenplayPdfOptions::default());
+    let first_anchor = long_map.anchors[0];
+    assert_eq!(
+        long_map.anchors_in_range(first_anchor.block_idx..(first_anchor.block_idx + 1)),
+        &[first_anchor]
+    );
+    assert!(
+        long_map
+            .anchors_in_range(0..first_anchor.block_idx)
+            .is_empty(),
+        "range ending at first_anchor.block_idx is exclusive"
+    );
+
+    // Worker honors set_paper_size(PaperSize::A4) and publishes PaperSize::A4 map.
+    let worker = Arc::new(ScreenplayPaginationWorker::spawn());
+    assert_eq!(worker.paper_size(), PaperSize::UsLetter);
+    worker.set_paper_size(PaperSize::A4);
+    assert_eq!(worker.paper_size(), PaperSize::A4);
+
+    let published = Arc::new(Mutex::new(None));
+    let published_cb = Arc::clone(&published);
+    worker.set_on_published(Arc::new(move |_doc_id, _ver, paper, map| {
+        *published_cb.lock().unwrap() = Some((paper, map));
+    }));
+    let hub = DocumentIndexHub::new();
+    hub.register(Arc::clone(&worker) as Arc<dyn DocIndexSubscriber>);
+    let shared = SharedDocument::new(42, long_doc, Arc::clone(&hub));
+    hub.activate_document(42, shared.snapshot(), 0..20);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while (worker.has_pending_work() || published.lock().unwrap().is_none())
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let (pub_paper, pub_map) = published
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("worker must publish A4 pagination map");
+    assert_eq!(pub_paper, PaperSize::A4);
+    assert_eq!(pub_map.paper, PaperSize::A4);
+    assert_eq!(*pub_map, compute_screenplay_page_breaks(&shared.snapshot(), &a4_opts));
+}
+
+#[test]
+fn screenplay_pdf_encodes_winansi_underlines_title_meta_and_embedded_font_descriptor() {
+    let meta = DocumentMetadata {
+        title: "HARBOR".into(),
+        author: "A. Writer".into(),
+        draft: "Rev 2".into(),
+        date: "Dec 12".into(),
+        ..DocumentMetadata::default()
+    };
+
+    let mut doc = DocumentBuffer::from_blocks(vec![
+        BlockData::DocumentMetadata(Box::new(meta)),
+        BlockData::Heading {
+            level: 1,
+            text: "Prose Heading Fallback".into(),
+        },
+        BlockData::script(
+            ScriptElementKind::Action,
+            "Path C:\\a (b) \u{2018}q\u{2019} \u{2013} \u{2026} caf\u{00E9}",
+        ),
+        BlockData::script(
+            ScriptElementKind::Action,
+            "**Bold** _under_ *ital* plain",
+        ),
+    ]);
+    // Add enough action lines for 2 body pages so `/Kids` multi-page object IDs are verified.
+    for i in 0..32 {
+        let _ = doc.insert_block(
+            doc.block_count(),
+            BlockData::script(
+                ScriptElementKind::Action,
+                format!("Extra beat {i} pushes screenplay cleanly across page two."),
+            ),
+            folio_core::DocPos::ZERO,
+        );
+    }
+
+    let lib = FontLibrary::load_default();
+    let courier = lib.courier_prime_pdf_fonts();
+    let out = export_screenplay_pdf_with_fonts(
+        &doc,
+        &ScreenplayPdfOptions::default(),
+        Some(&courier),
+    );
+    let parsed = verify_and_parse_pdf(&out.bytes);
+    assert!(out.has_title_page);
+    assert!(out.page_count >= 3);
+
+    // 1. Title page draft + date right-aligned at y = 84.00 and y = 72.00.
+    let title_stream = &parsed.page_streams[0];
+    assert!(title_stream.contains("84.00 Tm\n(Rev 2) Tj"), "{title_stream}");
+    assert!(title_stream.contains("72.00 Tm\n(Dec 12) Tj"), "{title_stream}");
+
+    // 2. Prose heading fallback, WinAnsi escapes, and exact underline coords.
+    let body1 = &parsed.page_streams[1];
+    assert!(body1.contains("PROSE HEADING FALLBACK"), "{body1}");
+    assert!(body1.contains("C:\\\\a \\(b\\) \\221q\\222 \\226 \\205 caf\\351"), "{body1}");
+    // **Bold** (4 chars * 7.2 = 28.8 -> 108 + 28.8 = 136.8), " " (+7.2 = 144.0), "_under_" (5 chars * 7.2 = 36.0 -> 180.0).
+    assert!(body1.contains("1 0 0 1 108.00 "), "{body1}");
+    assert!(body1.contains("1 0 0 1 144.00 "), "{body1}");
+    assert!(body1.contains("1 0 0 1 180.00 "), "{body1}");
+    // Underline stroke must cover only "_under_" (144.00 .. 180.00) at baseline - 1.8.
+    let under_line_y: f32 = body1
+        .lines()
+        .find_map(|l| {
+            let rest = l.strip_prefix("1 0 0 1 144.00 ")?;
+            rest.strip_suffix(" Tm")?.parse::<f32>().ok()
+        })
+        .expect("find Tm for underlined segment");
+    let expected_stroke = format!(
+        "144.00 {:.2} m 180.00 {:.2} l S",
+        under_line_y - 1.8,
+        under_line_y - 1.8
+    );
+    assert!(body1.contains(&expected_stroke), "missing `{expected_stroke}` in:\n{body1}");
+    assert_eq!(
+        body1.matches(" l S").count(),
+        1,
+        "only the underlined segment should emit an underline stroke"
+    );
+
+    // 3. Embedded FontDescriptor flags (35 upright, 99 italic), scaled metrics, and 224-entry /Widths.
+    assert!(parsed.raw.contains("/FontName /CourierPrime /Flags 35 "), "missing upright Flags 35");
+    assert!(parsed.raw.contains("/FontName /CourierPrime-Italic /Flags 99 "), "missing italic Flags 99");
+    let widths_start = parsed.raw.find("/Widths [").expect("/Widths array") + "/Widths [".len();
+    let widths_end = widths_start + parsed.raw[widths_start..].find(']').expect("closing ]");
+    let widths: Vec<&str> = parsed.raw[widths_start..widths_end].split_whitespace().collect();
+    assert_eq!(widths.len(), 224, "WinAnsi 32..=255 must emit 224 widths");
+    assert!(widths.iter().all(|&w| w == "600"));
+    for key in ["/Ascent ", "/Descent ", "/CapHeight "] {
+        let pos = parsed.raw.find(key).unwrap() + key.len();
+        let val: i32 = parsed.raw[pos..]
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .expect("integer PDF font metric");
+        match key {
+            "/Ascent " => assert!((500..=1100).contains(&val), "unexpected Ascent {val}"),
+            "/Descent " => assert!((-500..=-100).contains(&val), "unexpected Descent {val}"),
+            _ => assert!((400..=900).contains(&val), "unexpected CapHeight {val}"),
+        }
+    }
+
+    // 4. `/Pages /Kids` entries must match every `/Type /Page` object ID.
+    let kids_start = parsed.raw.find("/Kids [ ").expect("/Kids array") + "/Kids [ ".len();
+    let kids_end = kids_start + parsed.raw[kids_start..].find(']').expect("closing ]");
+    let kid_ids: Vec<usize> = parsed.raw[kids_start..kids_end]
+        .split(" 0 R")
+        .filter_map(|s| s.trim().parse::<usize>().ok())
+        .collect();
+    assert_eq!(kid_ids.len(), out.page_count);
+    for id in kid_ids {
+        let needle = format!("{id} 0 obj\n<< /Type /Page ");
+        assert!(
+            parsed.raw.contains(&needle),
+            "/Kids referenced non-page object {id}"
+        );
+    }
+}
