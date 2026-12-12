@@ -540,6 +540,9 @@ fn consume_trailing_frontmatter_annotations(rest: &str) -> (super::flags::BlockA
 /// Returns `None` if non-empty content contains no valid `key: value` mappings so two
 /// horizontal rules separated by ordinary prose are never mistaken for frontmatter.
 pub fn parse_yaml_frontmatter(raw_yaml: &str) -> Option<DocumentMetadata> {
+    if raw_yaml.starts_with('\n') || raw_yaml.starts_with("\r\n") {
+        return None;
+    }
     let lines: Vec<&str> = raw_yaml
         .lines()
         .map(|l| l.strip_suffix('\r').unwrap_or(l))

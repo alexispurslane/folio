@@ -4,6 +4,7 @@
 use super::block::BlockData;
 use super::block_text::BlockText;
 use super::flags::is_folio_annotation_line;
+use super::raw_md::is_folio_raw_line;
 use super::script::ScriptElementKind;
 use crate::markdown::{DisplayProjection, InlineKind, InlineSpan};
 use std::ops::Range;
@@ -67,6 +68,7 @@ pub(super) fn parse_script_block_body(
         || lines[*i].is_empty()
         || is_folio_annotation_line(lines[*i].trim())
         || is_folio_block_line(lines[*i].trim())
+        || is_folio_raw_line(lines[*i].trim())
     {
         return BlockData::Script {
             kind,
@@ -79,7 +81,11 @@ pub(super) fn parse_script_block_body(
     while *i < lines.len() {
         let line = lines[*i];
         let trimmed = line.trim();
-        if line.is_empty() || is_folio_annotation_line(trimmed) || is_folio_block_line(trimmed) {
+        if line.is_empty()
+            || is_folio_annotation_line(trimmed)
+            || is_folio_block_line(trimmed)
+            || is_folio_raw_line(trimmed)
+        {
             break;
         }
         *i += 1;

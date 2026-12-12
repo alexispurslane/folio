@@ -19,6 +19,7 @@ mod flags;
 mod inline_format;
 mod markdown_blocks;
 mod metadata;
+mod raw_md;
 mod script;
 mod script_edits;
 pub(crate) mod script_md;

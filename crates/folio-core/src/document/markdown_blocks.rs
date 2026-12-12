@@ -5,6 +5,7 @@ use super::flags::{
     is_multiline_folio_comment_open,
 };
 use super::metadata::split_leading_frontmatter;
+use super::raw_md::{is_folio_raw_line, parse_folio_raw_line};
 use super::script::ScriptElementKind;
 use super::script_md::{is_folio_block_line, parse_folio_block_line, parse_script_block_body};
 use super::video_md::parse_video_markdown;
@@ -322,6 +323,13 @@ pub(super) fn parse_markdown_slice_annotated(md: &str) -> Vec<AnnotatedBlock> {
             out.push(AnnotatedBlock::annotated(block, annotations));
             continue;
         }
+        if i < lines.len()
+            && let Some(raw_block) = parse_folio_raw_line(lines[i].trim())
+        {
+            i += 1;
+            out.push(AnnotatedBlock::annotated(raw_block, annotations));
+            continue;
+        }
         if !annotations.is_empty() && (i >= lines.len() || lines[i].trim().is_empty()) {
             out.push(AnnotatedBlock::annotated(
                 BlockData::Text {
@@ -603,10 +611,11 @@ fn is_paragraph_boundary(lines: &[&str], idx: usize) -> bool {
         || t.starts_with('>')
         || is_folio_annotation_line(t)
         || is_folio_block_line(t)
+        || is_folio_raw_line(t)
         || (idx + 1 < lines.len() && l.contains('|') && is_gfm_separator_row(lines[idx + 1]))
 }
 
-fn strip_heading_prefix(s: &str) -> Option<(u8, &str)> {
+pub(super) fn strip_heading_prefix(s: &str) -> Option<(u8, &str)> {
     let hashes = s.bytes().take_while(|&b| b == b'#').count();
     if !(1..=6).contains(&hashes) {
         return None;
@@ -621,13 +630,13 @@ fn strip_heading_prefix(s: &str) -> Option<(u8, &str)> {
     }
 }
 
-fn strip_bullet_prefix(s: &str) -> Option<&str> {
+pub(super) fn strip_bullet_prefix(s: &str) -> Option<&str> {
     s.strip_prefix("- ")
         .or_else(|| s.strip_prefix("* "))
         .or_else(|| s.strip_prefix("+ "))
 }
 
-fn strip_numbered_prefix(s: &str) -> Option<&str> {
+pub(super) fn strip_numbered_prefix(s: &str) -> Option<&str> {
     let digits = s.bytes().take_while(|b| b.is_ascii_digit()).count();
     if digits == 0 {
         return None;
@@ -635,7 +644,7 @@ fn strip_numbered_prefix(s: &str) -> Option<&str> {
     s[digits..].strip_prefix(". ")
 }
 
-fn is_thematic_break(trimmed: &str) -> bool {
+pub(super) fn is_thematic_break(trimmed: &str) -> bool {
     if trimmed.len() < 3 {
         return false;
     }
@@ -662,7 +671,7 @@ fn is_thematic_break(trimmed: &str) -> bool {
     count >= 3
 }
 
-fn parse_fence_open(trimmed: &str) -> Option<(u8, usize, &str)> {
+pub(super) fn parse_fence_open(trimmed: &str) -> Option<(u8, usize, &str)> {
     let first = *trimmed.as_bytes().first()?;
     if first != b'`' && first != b'~' {
         return None;
@@ -678,7 +687,7 @@ fn parse_fence_open(trimmed: &str) -> Option<(u8, usize, &str)> {
     Some((first, count, info))
 }
 
-fn is_fence_close(trimmed: &str, ch: u8, open_len: usize) -> bool {
+pub(super) fn is_fence_close(trimmed: &str, ch: u8, open_len: usize) -> bool {
     let count = trimmed.bytes().take_while(|&b| b == ch).count();
     count >= open_len && trimmed[count..].trim().is_empty()
 }

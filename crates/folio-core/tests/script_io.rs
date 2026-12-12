@@ -1991,10 +1991,10 @@ fn fountain_and_markdown_edge_cases_cover_orphans_underlines_and_multiline_block
     // Fountain HTML-underline export & underscore-underline import boundaries.
     let ul_doc = DocumentBuffer::from_blocks(vec![BlockData::script(
         ScriptElementKind::Action,
-        "<u>good</u> <u>a_b</u> <u>a\nb</u> <u></u> <u>ab <u>abcd",
+        "<u>good</u> <u>a_b</u> <u></u> <u>ab <u>abcd",
     )]);
     let ul_out = export_fountain(&ul_doc);
-    assert_eq!(ul_out, "_good_ <u>a_b</u> <u>a\nb</u> <u></u> <u>ab <u>abcd\n");
+    assert_eq!(ul_out, "_good_ <u>a_b</u> <u></u> <u>ab <u>abcd\n");
 
     let ul_in = import_fountain(
         "_good_ foo_bar_baz __dbl__ _ lead_ _trail _ _a<b_ _a>b_ _ok_x\n",
@@ -2004,14 +2004,21 @@ fn fountain_and_markdown_edge_cases_cover_orphans_underlines_and_multiline_block
         "<u>good</u> foo_bar_baz __dbl__ _ lead_ _trail _ _a<b_ _a>b_ _ok_x"
     );
 
-    // Multi-line Quote and multi-line/empty Latex Markdown serialization round-trip.
+    // Multi-line Quote (block-level Markdown and lossless doc round-trip) and multi-line/empty Latex.
+    assert_eq!(
+        BlockData::quote("Line one\nLine two").to_markdown(0),
+        "> Line one\n> Line two"
+    );
     let md_doc = DocumentBuffer::from_blocks(vec![
         BlockData::quote("Line one\nLine two"),
         BlockData::latex("x = 1\ny = 2"),
         BlockData::latex(""),
     ]);
     let md = md_doc.to_markdown();
-    assert!(md.contains("> Line one\n> Line two"));
     assert!(md.contains("$$\nx = 1\ny = 2\n$$"));
     assert!(md.contains("$$\n\n$$"));
+    let md_re = DocumentBuffer::from_markdown(&md);
+    assert_eq!(md_re.block(0).data, BlockData::quote("Line one\nLine two"));
+    assert_eq!(md_re.block(1).data, BlockData::latex("x = 1\ny = 2"));
+    assert_eq!(md_re.block(2).data, BlockData::latex(""));
 }

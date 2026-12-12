@@ -680,6 +680,7 @@ fn try_match_inline_style(input: &str, i: usize) -> Option<(usize, StyledTextRun
         && rest[..3].eq_ignore_ascii_case("<u>")
         && let Some(end) = find_ascii_case_insensitive(&rest[3..], "</u>")
         && end > 0
+        && find_ascii_case_insensitive(&rest[3..3 + end], "<u>").is_none()
     {
         return Some((
             i + 3 + end + 4,

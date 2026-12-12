@@ -4,6 +4,7 @@ use super::flags::{
     BlockAnnotations, BlockComment, BlockFlags, write_block_annotations_markdown,
 };
 use super::metadata::DocumentMetadata;
+use super::raw_md::{block_needs_raw_markdown, write_raw_block_markdown};
 use super::{DocumentBuffer, DocumentSnapshot, alloc_block_generation_batch};
 use crate::block_eval::BlockEvalPool;
 use crate::sum_tree::BlockSumTree;
@@ -411,18 +412,16 @@ fn format_markdown_snapshot_range(
     let mut out = String::with_capacity(est_bytes);
     let mut numbered_ordinal = initial_ordinal;
     let mut emitted = 0usize;
+    let total_blocks = snapshot.block_count();
     for b in snapshot.iter_blocks(range) {
         if skip_metadata && matches!(b.data, BlockData::DocumentMetadata(_)) {
             numbered_ordinal = 0;
             continue;
         }
         let ann = snapshot.block_annotations_or_empty(b.id);
-        if ann.is_empty()
-            && matches!(&b.data, BlockData::Text { text } if text.as_cow().trim().is_empty())
-        {
-            numbered_ordinal = 0;
-            continue;
-        }
+        let is_sole_unannotated_empty_text = total_blocks == 1
+            && ann.is_empty()
+            && matches!(&b.data, BlockData::Text { text } if text.len_bytes() == 0);
         if matches!(b.data, BlockData::NumberedItem { .. }) {
             numbered_ordinal += 1;
         } else {
@@ -433,11 +432,9 @@ fn format_markdown_snapshot_range(
         }
         emitted += 1;
         write_block_annotations_markdown(ann, &mut out);
-        let is_blank_text = matches!(
-            &b.data,
-            BlockData::Text { text } if text.as_cow().trim().is_empty()
-        );
-        if !is_blank_text {
+        if block_needs_raw_markdown(&b.data, is_sole_unannotated_empty_text) {
+            write_raw_block_markdown(&b.data, &mut out);
+        } else {
             b.data.write_markdown(numbered_ordinal, &mut out);
         }
     }

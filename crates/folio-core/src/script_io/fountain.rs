@@ -170,19 +170,20 @@ fn write_orphan_fountain_comments(comments: &[BlockComment], out: &mut String) {
         if trimmed.is_empty() {
             continue;
         }
+        let safe = sanitize_fountain_delimiters(trimmed);
         if c.flags.contains(BlockFlags::SYNOPSIS) {
             if wrote {
                 out.push('\n');
             }
             out.push_str("= ");
-            out.push_str(trimmed);
+            out.push_str(&collapse_newlines(&safe));
             wrote = true;
         } else if c.flags.contains(BlockFlags::CRITIQUE) {
             if wrote {
                 out.push_str("\n\n");
             }
             out.push_str("[[");
-            out.push_str(trimmed);
+            out.push_str(&safe);
             out.push_str("]]");
             wrote = true;
         }
@@ -277,6 +278,9 @@ fn has_trailing_fountain_annotations(doc: &DocumentBuffer, item: &FountainExport
 }
 
 fn is_adjacent_dialogue_pair(prev: &BlockData, cur: &BlockData) -> bool {
+    if dialogue_breaks_turn(cur) {
+        return false;
+    }
     matches!(
         (prev.script_kind(), cur.script_kind()),
         (
@@ -290,6 +294,23 @@ fn is_adjacent_dialogue_pair(prev: &BlockData, cur: &BlockData) -> bool {
             Some(ScriptElementKind::Parenthetical)
         )
     )
+}
+
+fn dialogue_breaks_turn(data: &BlockData) -> bool {
+    let BlockData::Script {
+        kind: ScriptElementKind::Dialogue,
+        text,
+        ..
+    } = data
+    else {
+        return false;
+    };
+    let raw = text.as_cow();
+    let stripped = strip_entity_tags_to_display(&raw);
+    let single = collapse_newlines(&stripped);
+    let converted = convert_html_underline_to_fountain(&single);
+    let safe = sanitize_fountain_delimiters(converted.trim());
+    is_directive_line(safe.as_ref())
 }
 
 fn write_single_block(
@@ -308,7 +329,10 @@ fn write_single_block(
             out.push(' ');
             let raw = text.as_cow();
             let clean = strip_entity_tags_to_display(&raw);
-            out.push_str(convert_html_underline_to_fountain(&clean).trim());
+            let single = collapse_newlines(&clean);
+            let converted = convert_html_underline_to_fountain(&single);
+            let safe = sanitize_fountain_delimiters(converted.trim());
+            out.push_str(&safe);
         }
         BlockData::Script { .. } => {
             write_script_element(&block.data, &comments, ctx, out);
@@ -316,20 +340,21 @@ fn write_single_block(
         other => {
             let raw = other.editable_text();
             let clean = strip_entity_tags_to_display(&raw);
-            let clean = convert_html_underline_to_fountain(&clean);
             let mut wrote_line = false;
             for raw_line in clean.split('\n') {
                 let trimmed = raw_line.trim();
                 if trimmed.is_empty() {
                     continue;
                 }
+                let converted = convert_html_underline_to_fountain(trimmed);
+                let safe = sanitize_fountain_delimiters(&converted);
                 if wrote_line {
                     out.push_str("\n\n");
                 }
-                if action_needs_force(trimmed) {
+                if action_needs_force(&safe) {
                     out.push('!');
                 }
-                out.push_str(trimmed);
+                out.push_str(&safe);
                 wrote_line = true;
             }
         }
@@ -350,8 +375,10 @@ fn write_block_annotations(comments: &[&BlockComment], is_char: bool, out: &mut 
         let text = c.text.to_string();
         let trimmed = text.trim();
         if !trimmed.is_empty() {
+            let single = collapse_newlines(trimmed);
+            let safe = sanitize_fountain_delimiters(&single);
             out.push_str("\n= ");
-            out.push_str(trimmed);
+            out.push_str(&safe);
         }
     }
     for c in comments {
@@ -361,8 +388,9 @@ fn write_block_annotations(comments: &[&BlockComment], is_char: bool, out: &mut 
         let text = c.text.to_string();
         let trimmed = text.trim();
         if !trimmed.is_empty() && trimmed.contains('\n') {
+            let safe = sanitize_fountain_delimiters(trimmed);
             out.push_str("\n\n[[");
-            out.push_str(trimmed);
+            out.push_str(&safe);
             out.push_str("]]");
         }
     }
@@ -378,8 +406,9 @@ fn write_inline_critique_notes(comments: &[&BlockComment], out: &mut String) {
         if trimmed.is_empty() || trimmed.contains('\n') {
             continue;
         }
+        let safe = sanitize_fountain_delimiters(trimmed);
         out.push_str(" [[");
-        out.push_str(trimmed);
+        out.push_str(&safe);
         out.push_str("]]");
     }
 }
@@ -395,8 +424,10 @@ fn write_script_element(
     };
     let raw_text = text.as_cow();
     let stripped = strip_entity_tags_to_display(&raw_text);
-    let converted = convert_html_underline_to_fountain(&stripped);
-    let text = converted.trim();
+    let single = collapse_newlines(&stripped);
+    let converted = convert_html_underline_to_fountain(&single);
+    let sanitized = sanitize_fountain_delimiters(converted.trim());
+    let text = sanitized.as_ref();
     match kind {
         ScriptElementKind::SceneHeading => {
             if !is_fountain_scene_heading(text) {
@@ -416,10 +447,11 @@ fn write_script_element(
         ScriptElementKind::Character => {
             let followed_by_speech = !ctx.has_trailing_ann
                 && ctx.next_data.is_some_and(|n| {
-                    matches!(
-                        n.script_kind(),
-                        Some(ScriptElementKind::Dialogue | ScriptElementKind::Parenthetical)
-                    )
+                    !dialogue_breaks_turn(n)
+                        && matches!(
+                            n.script_kind(),
+                            Some(ScriptElementKind::Dialogue | ScriptElementKind::Parenthetical)
+                        )
                 });
             if !is_natural_character_name(text) || !followed_by_speech {
                 out.push('@');
@@ -430,8 +462,9 @@ fn write_script_element(
                     let note = c.text.to_string();
                     let trimmed = note.trim();
                     if !trimmed.is_empty() && !trimmed.contains('\n') {
+                        let safe = sanitize_fountain_delimiters(trimmed);
                         out.push_str(" [[");
-                        out.push_str(trimmed);
+                        out.push_str(&safe);
                         out.push_str("]]");
                     }
                 }
@@ -471,6 +504,50 @@ fn write_script_element(
     }
 }
 
+fn collapse_newlines(input: &str) -> std::borrow::Cow<'_, str> {
+    if !input.contains('\n') && !input.contains('\r') {
+        return std::borrow::Cow::Borrowed(input);
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut prev_nl = false;
+    for ch in input.chars() {
+        if ch == '\n' || ch == '\r' {
+            if !prev_nl {
+                out.push(' ');
+            }
+            prev_nl = true;
+        } else {
+            out.push(ch);
+            prev_nl = false;
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+fn sanitize_fountain_delimiters(input: &str) -> std::borrow::Cow<'_, str> {
+    if !input.contains("/*")
+        && !input.contains("*/")
+        && !input.contains("[[")
+        && !input.contains("]]")
+    {
+        return std::borrow::Cow::Borrowed(input);
+    }
+    let mut out = String::with_capacity(input.len() + 8);
+    let mut prev: Option<char> = None;
+    for ch in input.chars() {
+        let collides = matches!(
+            (prev, ch),
+            (Some('/'), '*') | (Some('*'), '/') | (Some('['), '[') | (Some(']'), ']')
+        );
+        if collides {
+            out.push(' ');
+        }
+        out.push(ch);
+        prev = Some(ch);
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 fn convert_html_underline_to_fountain(input: &str) -> std::borrow::Cow<'_, str> {
     if !input.contains('<') {
         return std::borrow::Cow::Borrowed(input);
@@ -486,7 +563,7 @@ fn convert_html_underline_to_fountain(input: &str) -> std::borrow::Cow<'_, str> 
             && let Some(end) = find_closing_u_tag(&rest[3..])
         {
             let inner = &rest[3..3 + end];
-            if !inner.is_empty() && !inner.contains('_') && !inner.contains('\n') {
+            if !inner.is_empty() && !inner.contains('_') {
                 out.push('_');
                 out.push_str(inner);
                 out.push('_');
@@ -647,10 +724,11 @@ fn attach_comment(
 fn push_parsed_block(
     blocks: &mut Vec<AnnotatedBlock>,
     pending: &mut Vec<BlockComment>,
-    data: BlockData,
+    mut data: BlockData,
     inline_notes: Vec<String>,
     is_omitted: bool,
 ) {
+    convert_block_fountain_underlines(&mut data);
     let mut block = AnnotatedBlock::plain(data);
     for c in pending.drain(..) {
         block.annotations.push_comment(c);
@@ -947,9 +1025,21 @@ fn action_needs_force(text: &str) -> bool {
         || is_natural_character_name(trimmed)
 }
 
+fn convert_block_fountain_underlines(data: &mut BlockData) {
+    match data {
+        BlockData::Heading { text, .. } | BlockData::Script { text, .. } => {
+            let cow = text.as_cow();
+            if let std::borrow::Cow::Owned(converted) = convert_fountain_underline_to_html(&cow) {
+                *text = crate::document::BlockText::from(converted);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn extract_inline_notes(line: &str) -> (String, Vec<String>) {
     if !line.contains("[[") {
-        return (convert_fountain_underline_to_html(line).into_owned(), Vec::new());
+        return (line.to_owned(), Vec::new());
     }
     let mut out = String::with_capacity(line.len());
     let mut notes = Vec::new();
@@ -969,8 +1059,7 @@ fn extract_inline_notes(line: &str) -> (String, Vec<String>) {
         rest = &after_open[close + 2..];
     }
     out.push_str(rest);
-    let cleaned = out.trim();
-    (convert_fountain_underline_to_html(cleaned).into_owned(), notes)
+    (out.trim().to_owned(), notes)
 }
 
 fn is_word_or_underscore(byte: u8) -> bool {
