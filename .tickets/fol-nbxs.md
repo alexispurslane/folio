@@ -1,6 +1,6 @@
 ---
 id: fol-nbxs
-status: open
+status: closed
 deps: [fol-fkro]
 links: []
 created: 2026-12-12T16:36:30Z

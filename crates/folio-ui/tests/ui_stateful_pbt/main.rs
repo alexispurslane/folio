@@ -87,6 +87,9 @@ fn should_verify_render_cache(action: &UiAction, is_large_doc: bool) -> bool {
             | UiAction::TogglePageBreaks
             | UiAction::ToggleSpeakerFocus { .. }
             | UiAction::EditTitlePage { .. }
+            | UiAction::InsertEntityTag { .. }
+            | UiAction::CreateEntityViaAutocomplete { .. }
+            | UiAction::EditOrAddEntity { .. }
             | UiAction::Relaunch { .. }
     )
 }

@@ -14,7 +14,7 @@ use crate::model::{ModelBlock, ReferenceUiModel};
 use crate::search_model::NaiveMatch;
 use folio_cite::BookmarkCitation;
 use folio_core::{
-    BlockData, BlockType, DocumentBuffer, ScriptElementKind, compute_script_index_uncached,
+    BlockData, BlockType, DocumentBuffer, ScriptElementKind, compute_entity_index_uncached,
     extract_document_citations,
 };
 use folio_spell::{DocSpellIssue, SpellIssueKind, compute_script_lints_uncached};
@@ -23,7 +23,7 @@ use folio_typo::{
     screenplay_page_body_height_px,
 };
 use folio_ui::app::{
-    FileMenuSubmenu, FolioApp, FolioUiSnapshot, LeftDrawer, RightDrawer, SearchScopeChoice,
+    FileMenuSubmenu, FolioApp, FolioUiSnapshot, LeftDrawer, SearchScopeChoice,
 };
 use folio_ui::command_palette::PALETTE_COMMANDS;
 use folio_ui::settings::{AppSettings, MAX_RECENT_FILES};
@@ -387,18 +387,18 @@ fn assert_chrome_and_overlays_match(
     let open_modals = usize::from(snap.overlays.settings_open)
         + usize::from(snap.overlays.file_menu_open)
         + usize::from(app.is_citation_editor_open())
-        + usize::from(app.is_rename_character_modal_open())
+        + usize::from(app.is_edit_entity_modal_open())
         + usize::from(app.is_session_timer_popover_open())
         + usize::from(app.is_kill_ring_picker_open())
         + usize::from(app.is_command_palette_open())
         + usize::from(app.is_confirm_convert_to_metadata_open());
     assert!(
         open_modals <= 1,
-        "step {step_idx} ({action:?}): multiple chrome modals/popovers open simultaneously (settings={}, file_menu={}, citation_editor={}, rename_character={}, session_timer={}, kill_ring={}, command_palette={}, confirm_convert_metadata={})",
+        "step {step_idx} ({action:?}): multiple chrome modals/popovers open simultaneously (settings={}, file_menu={}, citation_editor={}, edit_entity={}, session_timer={}, kill_ring={}, command_palette={}, confirm_convert_metadata={})",
         snap.overlays.settings_open,
         snap.overlays.file_menu_open,
         app.is_citation_editor_open(),
-        app.is_rename_character_modal_open(),
+        app.is_edit_entity_modal_open(),
         app.is_session_timer_popover_open(),
         app.is_kill_ring_picker_open(),
         app.is_command_palette_open(),
@@ -439,8 +439,8 @@ fn assert_chrome_and_overlays_match(
         "step {step_idx} ({action:?}): CitationEditor modal leaked open across actions"
     );
     assert!(
-        !app.is_rename_character_modal_open(),
-        "step {step_idx} ({action:?}): RenameCharacter modal leaked open across actions"
+        !app.is_edit_entity_modal_open(),
+        "step {step_idx} ({action:?}): EditEntity modal leaked open across actions"
     );
     assert!(
         !app.is_confirm_convert_to_metadata_open(),
@@ -911,6 +911,21 @@ fn assert_screenplay_invariants_and_zero_prose_chrome(
                 active_model.scene_heading_count(),
                 "step {step_idx} ({action:?}): BlockSummary::scene_heading_count diverged from model"
             );
+            // EF1 oracle: BlockSummary::entity_tag_block_count must equal both the naive model
+            // count and a fresh linear scan of live blocks across edits, conversions, undo, redo.
+            let fresh_entity_tag_blocks = (0..buf.block_count())
+                .filter(|&i| buf.block(i).data.contains_entity_tag_start())
+                .count();
+            assert_eq!(
+                buf.entity_tag_block_count() as usize,
+                fresh_entity_tag_blocks,
+                "step {step_idx} ({action:?}): EF1 BlockSummary::entity_tag_block_count diverged from linear scan"
+            );
+            assert_eq!(
+                buf.entity_tag_block_count() as usize,
+                active_model.entity_tag_block_count(),
+                "step {step_idx} ({action:?}): EF1 BlockSummary::entity_tag_block_count diverged from model"
+            );
             let fresh_omitted: f64 = (0..buf.block_count())
                 .filter(|&i| buf.block(i).omitted)
                 .map(|i| f64::from(buf.block(i).height()))
@@ -942,13 +957,8 @@ fn assert_screenplay_invariants_and_zero_prose_chrome(
         });
     }
 
-    // Pure-prose zero-script-chrome invariant:
+    // Pure-prose zero-script-search-scope invariant:
     if active_model.script_block_count() == 0 {
-        assert_ne!(
-            app.effective_right_drawer(),
-            RightDrawer::Script,
-            "step {step_idx} ({action:?}): pure prose doc must never render RightDrawer::Script"
-        );
         assert!(
             !SearchScopeChoice::is_script_only_mask(app.search.block_kind_mask),
             "step {step_idx} ({action:?}): pure prose doc left SearchPanelState stuck on script-only mask {:?}",
@@ -978,28 +988,35 @@ fn assert_script_index_and_timing_oracles(
         return;
     };
 
-    // 1. ScriptIndex differential oracle.
+    // 1. EntityIndex differential oracle.
     let doc_snap = open.doc.snapshot();
-    let expected_idx = compute_script_index_uncached(active_doc_id.0, &doc_snap);
-    let cached_idx = app.services.script_cache.snapshot();
-    if model.active_doc().script_block_count() == 0 {
+    let expected_idx = compute_entity_index_uncached(active_doc_id.0, &doc_snap);
+    let cached_idx = app.services.entity_cache.snapshot();
+    if expected_idx.is_empty() {
         assert!(
-            cached_idx.characters.is_empty() && cached_idx.locations.is_empty(),
-            "step {step_idx} ({action:?}): ScriptIndex cache must be empty on pure prose doc"
+            cached_idx.is_empty(),
+            "step {step_idx} ({action:?}): EntityIndex cache must be empty on pure prose doc"
         );
-        assert!(expected_idx.characters.is_empty() && expected_idx.locations.is_empty());
     } else {
         assert_eq!(
             cached_idx.doc_id, active_doc_id.0,
-            "step {step_idx} ({action:?}): ScriptIndex cache doc_id lagged active doc"
+            "step {step_idx} ({action:?}): EntityIndex cache doc_id lagged active doc"
+        );
+        assert_eq!(
+            cached_idx.dictionary_fingerprint, expected_idx.dictionary_fingerprint,
+            "step {step_idx} ({action:?}): EntityIndex fingerprint diverged from uncached oracle"
+        );
+        assert_eq!(
+            cached_idx.entities, expected_idx.entities,
+            "step {step_idx} ({action:?}): EntityIndex entities diverged from uncached oracle"
         );
         assert_eq!(
             cached_idx.characters, expected_idx.characters,
-            "step {step_idx} ({action:?}): ScriptIndex cached characters diverged from uncached oracle"
+            "step {step_idx} ({action:?}): EntityIndex cached characters diverged from uncached oracle"
         );
         assert_eq!(
             cached_idx.locations, expected_idx.locations,
-            "step {step_idx} ({action:?}): ScriptIndex cached locations diverged from uncached oracle"
+            "step {step_idx} ({action:?}): EntityIndex cached locations diverged from uncached oracle"
         );
     }
 
@@ -1034,6 +1051,36 @@ fn assert_script_index_and_timing_oracles(
         expected_status_pages,
         "step {step_idx} ({action:?}): status bar page count diverged from exact PDF body page count"
     );
+
+    // EF2 oracle: zero double-counting of `[[...]]` tags or screenplay `Character`/`SceneHeading`
+    // cues as plain-prose Aho-Corasick hits.
+    for entity in &cached_idx.entities {
+        for hit in &entity.prose_hits {
+            assert!(
+                hit.block_idx < doc_snap.block_count(),
+                "step {step_idx} ({action:?}): prose hit block_idx out of bounds"
+            );
+            let kind = doc_snap.block(hit.block_idx).data.script_kind();
+            assert!(
+                !matches!(
+                    kind,
+                    Some(ScriptElementKind::Character | ScriptElementKind::SceneHeading)
+                ),
+                "step {step_idx} ({action:?}): EF2 prose hit landed on screenplay {kind:?} block {}",
+                hit.block_idx
+            );
+            let raw = doc_snap.block(hit.block_idx).data.editable_text();
+            for tag in folio_core::parse_entity_tags(&raw) {
+                let overlaps = hit.range.start < tag.raw_range.end
+                    && tag.raw_range.start < hit.range.end;
+                assert!(
+                    !overlaps,
+                    "step {step_idx} ({action:?}): EF2 prose hit {:?} overlapped entity tag {:?} on block {}",
+                    hit.range, tag.raw_range, hit.block_idx
+                );
+            }
+        }
+    }
 
     // 2. Outline SceneHeading timing differential oracle.
     if model.active_doc().scene_heading_count() == 0 {

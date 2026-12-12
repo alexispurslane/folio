@@ -1,3 +1,4 @@
+use super::entity_tags::try_parse_entity_tag_at;
 use super::{CitationToken, InlineKind, InlineSpan};
 use std::ops::Range;
 
@@ -256,6 +257,19 @@ fn try_parse_math_span(text: &str, bytes: &[u8], i: usize) -> Option<InlineSpan>
 }
 
 fn try_parse_bracket_span(text: &str, bytes: &[u8], i: usize) -> Option<InlineSpan> {
+    // Entity tag: `[[Target]]` or `[[Target|Display]]`
+    if bytes.get(i + 1) == Some(&b'[')
+        && let Some(tag) = try_parse_entity_tag_at(text, i)
+    {
+        return Some(InlineSpan {
+            raw_range: tag.raw_range,
+            content_range: tag.display_range,
+            kind: InlineKind::EntityTag {
+                target_name: text[tag.target_range].to_owned(),
+            },
+        });
+    }
+
     // Pandoc citation: `[@key]` / `[@key, p. 42; @b]`
     if bytes.get(i + 1) == Some(&b'@')
         && let Some(close_rel) = text[i + 1..].find(']')
@@ -334,7 +348,7 @@ fn try_parse_emphasis_span(text: &str, bytes: &[u8], i: usize) -> (Option<Inline
     (None, run_len)
 }
 
-fn find_closing_ticks(bytes: &[u8], start: usize, count: usize) -> Option<usize> {
+pub(super) fn find_closing_ticks(bytes: &[u8], start: usize, count: usize) -> Option<usize> {
     let mut j = start;
     while j < bytes.len() {
         if bytes[j] == b'`' {

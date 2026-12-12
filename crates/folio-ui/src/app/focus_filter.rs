@@ -1,12 +1,13 @@
-//! Ephemeral per-pane Focus Filter (Speaker Focus Pass and Block Flag focus),
-//! caret speaker detection, turn-by-turn stepping, and quiet canvas stepper bar.
+//! Ephemeral per-pane Focus Filter (Entity Focus Pass and Block Flag focus),
+//! caret entity/speaker detection, turn-by-turn stepping, and quiet canvas stepper bar.
 
 use super::{FolioApp, Message};
 use crate::kit;
 use crate::render_list::FocusFilter;
 use crate::workspace::PaneId;
 use folio_core::{
-    BlockData, BlockFlags, DocPos, DocumentBuffer, ScriptElementKind, canonical_character_name,
+    BlockData, BlockFlags, DocPos, DocumentBuffer, EntityFocusMatcher, EntityOccurrenceKind,
+    ScriptElementKind, parse_entity_tags, parse_scene_heading,
 };
 use iced::widget::{Id, container, opaque, row, text};
 use iced::{Alignment, Element, Length, Task};
@@ -30,6 +31,13 @@ struct FocusTurn {
     jump_block: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BarUnit {
+    Lines,
+    Mentions,
+    Blocks,
+}
+
 /// Returns the canonical uppercase speaker name for the dialogue turn containing `block_idx`
 /// (`Character`, `Parenthetical`, or `Dialogue`), or `None` outside a dialogue turn.
 pub(crate) fn speaker_at_block(doc: &DocumentBuffer, block_idx: usize) -> Option<String> {
@@ -40,84 +48,97 @@ fn collect_turns_in_range(
     doc: &DocumentBuffer,
     range: std::ops::Range<usize>,
     filter: &FocusFilter,
-) -> (Vec<FocusTurn>, usize) {
+) -> (Vec<FocusTurn>, usize, BarUnit) {
     match filter {
-        FocusFilter::None => (Vec::new(), 0),
-        FocusFilter::Speaker { canonical_name } => {
-            collect_speaker_turns(doc, range, canonical_name)
+        FocusFilter::None => (Vec::new(), 0, BarUnit::Blocks),
+        FocusFilter::Entity { canonical_name } => {
+            collect_entity_turns(doc, range, canonical_name)
         }
-        FocusFilter::Flags(mask) => collect_flag_turns(doc, range, *mask),
+        FocusFilter::Flags(mask) => {
+            let (turns, count) = collect_flag_turns(doc, range, *mask);
+            (turns, count, BarUnit::Blocks)
+        }
     }
 }
 
-fn collect_speaker_turns(
+fn collect_entity_turns(
     doc: &DocumentBuffer,
     range: std::ops::Range<usize>,
     canonical_name: &str,
-) -> (Vec<FocusTurn>, usize) {
-    let (target, _) = canonical_character_name(canonical_name);
-    if target.is_empty() {
-        return (Vec::new(), 0);
+) -> (Vec<FocusTurn>, usize, BarUnit) {
+    let trimmed = canonical_name.trim();
+    if trimmed.is_empty() {
+        return (Vec::new(), 0, BarUnit::Mentions);
     }
-    let total = doc.block_count();
+    let snap = doc.snapshot();
+    let matcher = EntityFocusMatcher::from_snapshot(&snap, trimmed);
+    let total = snap.block_count();
     let end = range.end.min(total);
     let mut turns = Vec::new();
     let mut dialogue_lines = 0usize;
+    let mut has_non_speaker = false;
     let mut i = range.start.min(end);
 
     while i < end {
         let is_char = matches!(
-            doc.block(i).data,
+            snap.block(i).data,
             BlockData::Script {
                 kind: ScriptElementKind::Character,
                 ..
             }
         );
-        if !is_char {
+        if is_char && matcher.matches_block(&snap, i) {
+            let turn_start = i;
+            let mut first_dialogue: Option<usize> = None;
             i += 1;
-            continue;
-        }
-        let raw = doc.block(i).data.editable_text();
-        let matches_speaker = canonical_character_name(&raw).0 == target;
-        let turn_start = i;
-        let mut first_dialogue: Option<usize> = None;
-        i += 1;
-        while i < total {
-            match doc.block(i).data {
-                BlockData::Script {
-                    kind: ScriptElementKind::Dialogue,
-                    ..
-                } => {
-                    if matches_speaker {
+            while i < total {
+                match snap.block(i).data {
+                    BlockData::Script {
+                        kind: ScriptElementKind::Dialogue,
+                        ..
+                    } => {
                         dialogue_lines += 1;
                         first_dialogue.get_or_insert(i);
+                        i += 1;
                     }
-                    i += 1;
+                    BlockData::Script {
+                        kind: ScriptElementKind::Parenthetical,
+                        ..
+                    } => {
+                        i += 1;
+                    }
+                    _ => break,
                 }
-                BlockData::Script {
-                    kind: ScriptElementKind::Parenthetical,
-                    ..
-                } => {
-                    i += 1;
-                }
-                _ => break,
             }
-        }
-        if matches_speaker {
             turns.push(FocusTurn {
                 start: turn_start,
                 end: i,
                 jump_block: first_dialogue.unwrap_or(turn_start),
             });
+            continue;
         }
+        if matcher.matches_block(&snap, i) {
+            has_non_speaker = true;
+            turns.push(FocusTurn {
+                start: i,
+                end: i + 1,
+                jump_block: i,
+            });
+        }
+        i += 1;
     }
 
-    let display_count = if dialogue_lines > 0 {
-        dialogue_lines
+    if !has_non_speaker && !turns.is_empty() {
+        let count = if dialogue_lines > 0 {
+            dialogue_lines
+        } else {
+            turns.len()
+        };
+        (turns, count, BarUnit::Lines)
     } else {
-        turns.len()
-    };
-    (turns, display_count)
+        let count = turns.len();
+        (turns, count, BarUnit::Mentions)
+    }
 }
 
 fn collect_flag_turns(
@@ -162,6 +183,17 @@ fn format_flag_filter_label(mask: BlockFlags) -> &'static str {
     }
 }
 
+fn format_unit_label(count: usize, unit: BarUnit) -> &'static str {
+    match (count == 1, unit) {
+        (true, BarUnit::Lines) => "line",
+        (false, BarUnit::Lines) => "lines",
+        (true, BarUnit::Mentions) => "mention",
+        (false, BarUnit::Mentions) => "mentions",
+        (true, BarUnit::Blocks) => "block",
+        (false, BarUnit::Blocks) => "blocks",
+    }
+}
+
 fn current_turn_index(turns: &[FocusTurn], cursor_block: usize) -> Option<usize> {
     turns
         .iter()
@@ -195,18 +227,83 @@ fn next_turn_target(turns: &[FocusTurn], cursor_block: usize, delta: isize) -> O
 }
 
 impl FolioApp {
+    fn resolve_entity_focus_name(&self, doc_id: u64, raw: &str) -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let snap = self.services.entity_cache.snapshot();
+        if snap.doc_id == doc_id
+            && let Some(entity) = snap.find_entity(trimmed)
+        {
+            return Some(entity.canonical_name.clone());
+        }
+        Some(trimmed.to_owned())
+    }
+
+    fn detect_entity_at_caret(&self) -> Option<String> {
+        let tab = self.active_tab_model()?;
+        let cur_block = tab.session.cursor.block;
+        let cur_offset = tab.session.cursor.offset;
+        let doc_id = tab.doc_id;
+        let local_name = tab.doc.read(|doc| {
+            if cur_block >= doc.block_count() {
+                return None;
+            }
+            if let Some(speaker) = speaker_at_block(doc, cur_block) {
+                return Some(speaker);
+            }
+            let data = &doc.block(cur_block).data;
+            let raw = data.editable_text();
+            if matches!(
+                data,
+                BlockData::Script {
+                    kind: ScriptElementKind::SceneHeading,
+                    ..
+                }
+            ) {
+                let (_, loc, _) = parse_scene_heading(&raw);
+                if !loc.is_empty() {
+                    return Some(loc);
+                }
+            }
+            parse_entity_tags(&raw)
+                .into_iter()
+                .find(|tag| cur_offset >= tag.raw_range.start && cur_offset <= tag.raw_range.end)
+                .and_then(|tag| raw.get(tag.target_range))
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned)
+        });
+        if let Some(name) = local_name {
+            return self.resolve_entity_focus_name(doc_id, &name);
+        }
+        let snap = self.services.entity_cache.snapshot();
+        if snap.doc_id == doc_id {
+            for entity in &snap.entities {
+                if entity.prose_hits.iter().any(|h| {
+                    h.block_idx == cur_block
+                        && cur_offset >= h.range.start
+                        && cur_offset <= h.range.end
+                }) {
+                    return Some(entity.canonical_name.clone());
+                }
+            }
+        }
+        None
+    }
+
     pub(super) fn update_focus_filter(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::SetFocusFilter(filter) => {
+                let doc_id = self.active_tab_model().map_or(0, |t| t.doc_id);
                 let normalized = match filter {
-                    FocusFilter::Speaker { canonical_name } => {
-                        let (canon, _) = canonical_character_name(&canonical_name);
-                        if canon.is_empty() {
-                            FocusFilter::None
-                        } else {
-                            FocusFilter::Speaker {
-                                canonical_name: canon,
-                            }
+                    FocusFilter::Entity { canonical_name } => {
+                        match self.resolve_entity_focus_name(doc_id, &canonical_name) {
+                            Some(name) => FocusFilter::Entity {
+                                canonical_name: name,
+                            },
+                            None => FocusFilter::None,
                         }
                     }
                     FocusFilter::Flags(mask) if mask.is_empty() => FocusFilter::None,
@@ -215,8 +312,8 @@ impl FolioApp {
                 if let Some(tab) = self.active_tab_model_mut() {
                     tab.focus_filter = normalized.clone();
                 }
-                if let FocusFilter::Speaker { canonical_name } = normalized {
-                    self.status_toast = format!("Focusing speaker {canonical_name}");
+                if let FocusFilter::Entity { canonical_name } = normalized {
+                    self.status_toast = format!("Focusing {canonical_name}");
                 }
                 self.focus_editor()
             }
@@ -227,23 +324,19 @@ impl FolioApp {
                 self.status_toast = "Cleared focus filter".into();
                 self.focus_editor()
             }
-            Message::FocusSpeakerAtCaret => {
-                let detected = self.active_tab_model().and_then(|tab| {
-                    let cur_block = tab.session.cursor.block;
-                    tab.doc.read(|doc| speaker_at_block(doc, cur_block))
-                });
-                let Some(canonical_name) = detected else {
+            Message::FocusEntityAtCaret => {
+                let Some(canonical_name) = self.detect_entity_at_caret() else {
                     self.status_toast =
-                        "Place caret on a Character, Parenthetical, or Dialogue block to focus speaker"
+                        "Place caret on a Character, Dialogue, Scene Heading, or [[Entity]] to focus"
                             .into();
                     return self.focus_editor();
                 };
                 if let Some(tab) = self.active_tab_model_mut() {
-                    tab.focus_filter = FocusFilter::Speaker {
+                    tab.focus_filter = FocusFilter::Entity {
                         canonical_name: canonical_name.clone(),
                     };
                 }
-                self.status_toast = format!("Focusing speaker {canonical_name}");
+                self.status_toast = format!("Focusing {canonical_name}");
                 self.focus_editor()
             }
             Message::StepFocusFilter(delta) => {
@@ -265,7 +358,7 @@ impl FolioApp {
         let cur_block = tab.session.cursor.block;
         let doc_handle = tab.doc.clone();
         let target = doc_handle.read(|doc| {
-            let (turns, _) = collect_turns_in_range(doc, 0..doc.block_count(), &filter);
+            let (turns, _, _) = collect_turns_in_range(doc, 0..doc.block_count(), &filter);
             let jump = next_turn_target(&turns, cur_block, delta)?;
             let vh = f64::from(tab.last_viewport_height.max(160.0));
             let max_scroll = (doc.total_height() - vh + 200.0).max(0.0);
@@ -282,7 +375,7 @@ impl FolioApp {
     }
 
     /// Quiet floating top-center stepper bar mounted over the focused pane only while a
-    /// `FocusFilter` (`Speaker` or `Flags`) is active.
+    /// `FocusFilter` (`Entity` or `Flags`) is active.
     pub(super) fn view_pane_focus_filter_bar<'a>(
         &'a self,
         pane_id: PaneId,
@@ -298,16 +391,19 @@ impl FolioApp {
         let p = self.settings.theme.palette();
         let filter = &tab.focus_filter;
         let cur_block = tab.session.cursor.block;
-        let (total_turns, current_1based, count) = self.focus_filter_bar_counts(tab, filter, cur_block);
+        let (total_turns, current_1based, count, unit) =
+            self.focus_filter_bar_counts(tab, filter, cur_block);
 
+        let unit_label = format_unit_label(count, unit);
         let summary_label = match filter {
-            FocusFilter::Speaker { canonical_name } => {
-                let unit = if count == 1 { "line" } else { "lines" };
-                format!("{canonical_name} ({count} {unit})")
+            FocusFilter::Entity { canonical_name } => {
+                format!("{canonical_name} ({count} {unit_label})")
             }
             FocusFilter::Flags(mask) => {
-                let unit = if count == 1 { "block" } else { "blocks" };
-                format!("{} ({count} {unit})", format_flag_filter_label(*mask))
+                format!(
+                    "{} ({count} {unit_label})",
+                    format_flag_filter_label(*mask)
+                )
             }
             FocusFilter::None => String::new(),
         };
@@ -348,48 +444,68 @@ impl FolioApp {
         )
     }
 
-    fn cached_speaker_bar_counts(
+    fn cached_entity_bar_counts(
         &self,
         tab: &crate::doc_widget::LiveTabModel,
         canonical_name: &str,
         cur_block: usize,
-    ) -> Option<(usize, usize, usize)> {
-        let snap = self.services.script_cache.snapshot();
+    ) -> Option<(usize, usize, usize, BarUnit)> {
+        let snap = self.services.entity_cache.snapshot();
         if snap.doc_id != tab.doc_id
-            || self.services.script_worker.has_pending_work()
-            || self.services.script_cache.revision() == 0
+            || self.services.entity_worker.has_pending_work()
+            || self.services.entity_cache.revision() == 0
         {
             return None;
         }
-        let (target, _) = canonical_character_name(canonical_name);
-        let Ok(idx) = snap
-            .characters
-            .binary_search_by(|c| c.canonical_name.as_str().cmp(target.as_str()))
-        else {
-            return Some((0, 0, 0));
+        let Some(entity) = snap.find_entity(canonical_name) else {
+            return Some((0, 0, 0, BarUnit::Mentions));
         };
-        let stats = &snap.characters[idx];
-        let turns = stats.character_block_indices.len();
-        let count = if stats.line_count > 0 {
-            stats.line_count
-        } else {
-            turns
-        };
-        if turns == 0 {
-            return Some((0, 0, count));
+        let pure_script_speaker = entity.script_character.is_some()
+            && entity.prose_hits.is_empty()
+            && entity
+                .declared_occurrences
+                .iter()
+                .all(|o| o.kind == EntityOccurrenceKind::ScriptCharacter);
+        if pure_script_speaker && let Some(ch) = &entity.script_character {
+            let turns = ch.character_block_indices.len();
+            let count = if ch.line_count > 0 {
+                ch.line_count
+            } else {
+                turns
+            };
+            if turns == 0 {
+                return Some((0, 0, count, BarUnit::Lines));
+            }
+            let on_speaker = tab.doc.read(|doc| {
+                speaker_at_block(doc, cur_block).as_deref() == Some(ch.canonical_name.as_str())
+            });
+            let cur_1based = if on_speaker {
+                ch.character_block_indices
+                    .partition_point(|&i| i <= cur_block)
+                    .clamp(1, turns)
+            } else {
+                1
+            };
+            return Some((turns, cur_1based, count, BarUnit::Lines));
         }
-        let on_speaker = tab
-            .doc
-            .read(|doc| speaker_at_block(doc, cur_block).as_deref() == Some(target.as_str()));
-        let cur_1based = if on_speaker {
-            stats
-                .character_block_indices
-                .partition_point(|&i| i <= cur_block)
-                .clamp(1, turns)
-        } else {
-            1
-        };
-        Some((turns, cur_1based, count))
+
+        let mut turn_blocks: Vec<usize> = entity
+            .declared_occurrences
+            .iter()
+            .map(|o| o.block_idx)
+            .chain(entity.prose_hits.iter().map(|h| h.block_idx))
+            .collect();
+        turn_blocks.sort_unstable();
+        turn_blocks.dedup();
+        let turns = turn_blocks.len();
+        let count = (entity.declared_occurrences.len() + entity.prose_hits.len()).max(turns);
+        if turns == 0 {
+            return Some((0, 0, 0, BarUnit::Mentions));
+        }
+        let cur_1based = turn_blocks
+            .binary_search(&cur_block)
+            .map_or(1, |idx| idx + 1);
+        Some((turns, cur_1based, count, BarUnit::Mentions))
     }
 
     fn focus_filter_bar_counts(
@@ -397,13 +513,13 @@ impl FolioApp {
         tab: &crate::doc_widget::LiveTabModel,
         filter: &FocusFilter,
         cur_block: usize,
-    ) -> (usize, usize, usize) {
-        if let FocusFilter::Speaker { canonical_name } = filter
-            && let Some(cached) = self.cached_speaker_bar_counts(tab, canonical_name, cur_block)
+    ) -> (usize, usize, usize, BarUnit) {
+        if let FocusFilter::Entity { canonical_name } = filter
+            && let Some(cached) = self.cached_entity_bar_counts(tab, canonical_name, cur_block)
         {
             return cached;
         }
-        let (turns, count) = tab.doc.read(|doc| {
+        let (turns, count, unit) = tab.doc.read(|doc| {
             let total = doc.block_count();
             let range = if total <= VIEW_SCAN_WINDOW_BLOCKS {
                 0..total
@@ -420,6 +536,6 @@ impl FolioApp {
         } else {
             current_turn_index(&turns, cur_block).map_or(1, |idx| idx + 1)
         };
-        (total_turns, current_1based, count)
+        (total_turns, current_1based, count, unit)
     }
 }

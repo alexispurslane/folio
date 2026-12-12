@@ -17,8 +17,8 @@ mod metadata_ops;
 mod overlay_state;
 mod overlays;
 mod palette_view;
+pub mod entities_inspector;
 pub mod script_autocomplete;
-pub mod script_inspector;
 mod search_ops;
 mod search_view;
 mod selection_toolbar;
@@ -73,11 +73,15 @@ pub use script_autocomplete::{
     AUTOCOMPLETE_POPUP_ID, AutocompleteTrigger, ScriptAutocompleteCandidate,
     build_script_candidates, detect_active_autocomplete_trigger,
 };
-pub use script_inspector::{
-    RENAME_CHARACTER_MODAL_ID, RIGHT_TAB_SCRIPT_ID, RenameCharacterModalState,
-    SCRIPT_RENAME_APPLY_ID, SCRIPT_RENAME_CANCEL_ID, SCRIPT_RENAME_CLEAR_ALL_ID,
-    SCRIPT_RENAME_INPUT_ID, SCRIPT_RENAME_SELECT_ALL_ID, SCRIPT_SUBTAB_CAST_ID,
-    SCRIPT_SUBTAB_LOCATIONS_ID, ScriptInspectorAction, ScriptInspectorTab,
+pub use entities_inspector::{
+    EDIT_ENTITY_ALIASES_INPUT_ID, EDIT_ENTITY_CANCEL_ID, EDIT_ENTITY_CASE_TOGGLE_ID,
+    EDIT_ENTITY_CAT_CHAR_ID, EDIT_ENTITY_CAT_CONCEPT_ID, EDIT_ENTITY_CAT_LOC_ID,
+    EDIT_ENTITY_CAT_TERM_ID, EDIT_ENTITY_CLEAR_ALL_ID, EDIT_ENTITY_MODAL_ID,
+    EDIT_ENTITY_NAME_INPUT_ID, EDIT_ENTITY_SAVE_ID, EDIT_ENTITY_SELECT_ALL_ID,
+    ENTITIES_ADD_BTN_ID, ENTITIES_FILTER_ALL_ID, ENTITIES_FILTER_CHARACTERS_ID,
+    ENTITIES_FILTER_CONCEPTS_ID, ENTITIES_FILTER_LOCATIONS_ID, ENTITIES_FILTER_TERMS_ID,
+    ENTITIES_SCRIPT_TIMING_ID, EditEntityModalState, EntitiesInspectorAction, EntityFilter,
+    RIGHT_TAB_ENTITIES_ID,
 };
 pub use search_ops::{SearchPanelMode, SearchPanelState};
 pub use search_view::{SEARCH_BLOCK_SCOPE_TRIGGER_ID, SearchScopeChoice};
@@ -127,7 +131,7 @@ use folio_core::{
     BlockType, DocIndexSubscriber, DocumentBuffer, DocumentIndexHub, HeadingEntry, KeymapMode,
     SharedDocument, extract_headings,
 };
-use folio_spell::{PersonalDictionary, SharedSpellCache, SpellDictionary, SpellWorker};
+use folio_spell::{PersonalDictionary, SpellDictionary};
 use folio_typo::{
     AlignmentMode, FontLibrary, HeightConvergenceWorker, MathLayoutEngine, ParagraphLayoutEngine,
     TypographyConfig, clamped_frame_typography,
@@ -257,13 +261,14 @@ pub enum LeftDrawer {
     Spelling,
 }
 
-/// Which tab is active inside the right Sources panel (`Citations`, `Library`, and `Script` when screenplay blocks exist).
+/// Which tab is active inside the right Sources panel (`Citations`, `Library`, and `Entities`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum RightDrawer {
     #[default]
     DocumentCitations,
     AllBookmarks,
-    Script,
+    #[serde(alias = "Script")]
+    Entities,
 }
 
 /// Submenu expanded alongside the titlebar File dropdown.
@@ -549,7 +554,7 @@ pub enum Message {
     SetFocusFilter(FocusFilter),
     StepFocusFilter(isize),
     ClearFocusFilter,
-    FocusSpeakerAtCaret,
+    FocusEntityAtCaret,
     SetShowStatusBar(bool),
     SetKeymap(KeymapMode),
     SetSpellcheck(bool),
@@ -721,10 +726,10 @@ pub enum Message {
     // Spotlight Command Palette
     Palette(PaletteMessage),
 
-    // Per-block flags, metadata, and data-driven Script Inspector
+    // Per-block flags, metadata, and unified Entities Inspector
     BlockFlag(BlockFlagAction),
     Metadata(MetadataAction),
-    ScriptInspector(ScriptInspectorAction),
+    EntitiesInspector(EntitiesInspectorAction),
     SessionTimer(SessionTimerAction),
     SessionTimerTick,
 
@@ -754,7 +759,7 @@ pub struct FolioApp {
     pub(super) doc_map: DocMapState,
     pub(super) media: MediaState,
     pub citations_ui: CitationsUiState,
-    pub(super) script_inspector: script_inspector::ScriptInspectorState,
+    pub(super) entities_inspector: entities_inspector::EntitiesInspectorState,
     pub(super) session_timer: session_timer::SessionTimerState,
     pub(super) input: InputState,
     pub(super) test_hooks: TestHooks,
@@ -778,17 +783,17 @@ struct RenderServicesInit<'a> {
     worker_events_tx: UnboundedSender<WorkerEvent>,
 }
 
-fn spawn_script_index_worker(
+fn spawn_entity_index_worker(
     worker_events_tx: &UnboundedSender<WorkerEvent>,
 ) -> (
-    Arc<folio_core::SharedScriptIndexCache>,
-    Arc<folio_core::ScriptIndexWorker>,
+    Arc<folio_core::SharedEntityIndexCache>,
+    Arc<folio_core::EntityIndexWorker>,
 ) {
-    let cache = Arc::new(folio_core::SharedScriptIndexCache::new());
-    let worker = Arc::new(folio_core::ScriptIndexWorker::spawn(Arc::clone(&cache)));
-    let script_tx = worker_events_tx.clone();
+    let cache = Arc::new(folio_core::SharedEntityIndexCache::new());
+    let worker = Arc::new(folio_core::EntityIndexWorker::spawn(Arc::clone(&cache)));
+    let entity_tx = worker_events_tx.clone();
     worker.set_on_published(Arc::new(move |doc_id, revision| {
-        let _ = script_tx.send(WorkerEvent::ScriptIndexUpdated { doc_id, revision });
+        let _ = entity_tx.send(WorkerEvent::EntityIndexUpdated { doc_id, revision });
     }));
     (cache, worker)
 }
@@ -815,7 +820,7 @@ fn build_render_services(init: RenderServicesInit<'_>) -> Arc<SharedRenderServic
     search_worker.set_on_published(Arc::new(move |revision| {
         let _ = search_tx.send(WorkerEvent::SearchUpdated { revision });
     }));
-    let (script_cache, script_worker) = spawn_script_index_worker(&init.worker_events_tx);
+    let (entity_cache, entity_worker) = spawn_entity_index_worker(&init.worker_events_tx);
     let screenplay_pagination_worker =
         worker_events::spawn_screenplay_pagination_worker(&init.worker_events_tx);
     let citation_cache = Arc::new(SharedCitationCache::new());
@@ -892,7 +897,7 @@ fn build_render_services(init: RenderServicesInit<'_>) -> Arc<SharedRenderServic
     init.index_hub
         .register(Arc::clone(&height_worker) as Arc<dyn DocIndexSubscriber>);
     init.index_hub
-        .register(Arc::clone(&script_worker) as Arc<dyn DocIndexSubscriber>);
+        .register(Arc::clone(&entity_worker) as Arc<dyn DocIndexSubscriber>);
     init.index_hub.register(
         Arc::clone(&screenplay_pagination_worker) as Arc<dyn DocIndexSubscriber>,
     );
@@ -936,8 +941,8 @@ fn build_render_services(init: RenderServicesInit<'_>) -> Arc<SharedRenderServic
         ghost_min_chars: AtomicU8::new(init.settings.ghost_min_chars),
         search_cache,
         search_worker,
-        script_cache,
-        script_worker,
+        entity_cache,
+        entity_worker,
         screenplay_pagination_worker,
         search_highlights: ArcSwap::from_pointee(SearchHighlightOverlay::default()),
         on_widget_event,
@@ -1197,7 +1202,7 @@ impl FolioApp {
                 bookmarks_page: 0,
                 bookmarks_page_hits: Vec::new(),
             },
-            script_inspector: script_inspector::ScriptInspectorState::default(),
+            entities_inspector: entities_inspector::EntitiesInspectorState::default(),
             session_timer: session_timer::SessionTimerState::default(),
             input: InputState {
                 focused_editor_pane: Arc::new(AtomicU64::new(initial_focused_pane)),

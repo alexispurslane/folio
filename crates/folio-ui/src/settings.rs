@@ -524,7 +524,7 @@ fn migrate_legacy_drawer_json(value: &mut serde_json::Value) {
         .is_some_and(|v| {
             !matches!(
                 v.as_str(),
-                Some("DocumentCitations" | "AllBookmarks" | "Script")
+                Some("DocumentCitations" | "AllBookmarks" | "Entities" | "Script")
             )
         })
     {

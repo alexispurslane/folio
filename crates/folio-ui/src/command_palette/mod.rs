@@ -52,7 +52,7 @@ pub enum PanelTarget {
     Library,
     Bookmarks,
     History,
-    Script,
+    Entities,
 }
 
 /// Iced sub-message routed to the Command Palette owner.
@@ -82,8 +82,8 @@ pub enum PaletteCommandId {
     ToggleLibrary,
     ToggleBookmarks,
     ToggleHistory,
-    OpenScriptInspector,
-    RenameCharacter,
+    OpenEntitiesInspector,
+    EditEntity,
 
     // Editing & selection
     Cut,
@@ -187,7 +187,7 @@ pub enum PaletteCommandId {
     CycleFocusDimming,
     ToggleTypewriterScroll,
     TogglePageBreaks,
-    FocusSpeakerAtCaret,
+    FocusEntityAtCaret,
     ClearFocusFilter,
     ToggleStatusBar,
     ToggleSessionTimer,
@@ -461,11 +461,11 @@ fn panel_or_edit_message(id: PaletteCommandId, ctx: &PaletteContext) -> Option<M
         PaletteCommandId::ToggleHistory => {
             Message::Palette(PaletteMessage::TogglePanel(PanelTarget::History))
         }
-        PaletteCommandId::OpenScriptInspector => {
-            Message::Palette(PaletteMessage::TogglePanel(PanelTarget::Script))
+        PaletteCommandId::OpenEntitiesInspector => {
+            Message::Palette(PaletteMessage::TogglePanel(PanelTarget::Entities))
         }
-        PaletteCommandId::RenameCharacter => Message::ScriptInspector(
-            crate::app::ScriptInspectorAction::OpenRenameForCaret,
+        PaletteCommandId::EditEntity => Message::EntitiesInspector(
+            crate::app::EntitiesInspectorAction::OpenEditForCaret,
         ),
         PaletteCommandId::Cut => Message::ContextCut,
         PaletteCommandId::Copy => Message::ContextCopy,
@@ -663,7 +663,7 @@ fn workspace_or_settings_message(id: PaletteCommandId, ctx: &PaletteContext) -> 
         PaletteCommandId::CycleFocusDimming => Message::CycleFocusDimming,
         PaletteCommandId::ToggleTypewriterScroll => Message::ToggleTypewriter,
         PaletteCommandId::TogglePageBreaks => Message::TogglePageBreaks,
-        PaletteCommandId::FocusSpeakerAtCaret => Message::FocusSpeakerAtCaret,
+        PaletteCommandId::FocusEntityAtCaret => Message::FocusEntityAtCaret,
         PaletteCommandId::ClearFocusFilter => Message::ClearFocusFilter,
         PaletteCommandId::ToggleStatusBar => Message::SetShowStatusBar(!ctx.show_status_bar),
         PaletteCommandId::ToggleSessionTimer => Message::SessionTimer(

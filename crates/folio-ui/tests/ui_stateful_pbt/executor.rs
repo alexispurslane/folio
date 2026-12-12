@@ -104,6 +104,9 @@ pub fn action_requires_settle(action: &UiAction, async_interleave: bool) -> bool
             | UiAction::SetSearchBlockScope { .. }
             | UiAction::TogglePageBreaks
             | UiAction::EditTitlePage { .. }
+            | UiAction::InsertEntityTag { .. }
+            | UiAction::CreateEntityViaAutocomplete { .. }
+            | UiAction::EditOrAddEntity { .. }
     )
 }
 
@@ -244,6 +247,9 @@ pub fn execute_step(
         | UiAction::TogglePageBreaks
         | UiAction::ToggleSpeakerFocus { .. }
         | UiAction::EditTitlePage { .. }
+        | UiAction::InsertEntityTag { .. }
+        | UiAction::CreateEntityViaAutocomplete { .. }
+        | UiAction::EditOrAddEntity { .. }
         | UiAction::MutateSetting(_) => execute_aux_step(app, model, harness, action),
 
         _ => {
@@ -291,7 +297,10 @@ fn execute_aux_step(
         | UiAction::SetSearchBlockScope { .. }
         | UiAction::TogglePageBreaks
         | UiAction::ToggleSpeakerFocus { .. }
-        | UiAction::EditTitlePage { .. } => {
+        | UiAction::EditTitlePage { .. }
+        | UiAction::InsertEntityTag { .. }
+        | UiAction::CreateEntityViaAutocomplete { .. }
+        | UiAction::EditOrAddEntity { .. } => {
             harness.coverage.screenplay.fetch_add(1, Ordering::Relaxed);
             execute_screenwriting_action(app, model, action);
         }
@@ -1809,7 +1818,7 @@ fn execute_press_escape(app: &mut FolioApp) {
     let before = app.inspect_ui_state();
     let had_file = before.overlays.file_menu_open;
     let had_cite = app.is_citation_editor_open();
-    let had_rename_char = app.is_rename_character_modal_open();
+    let had_edit_entity = app.is_edit_entity_modal_open();
     let had_timer = app.is_session_timer_popover_open();
     let had_palette = app.is_command_palette_open();
     let had_kill = app.is_kill_ring_picker_open();
@@ -1826,7 +1835,7 @@ fn execute_press_escape(app: &mut FolioApp) {
     });
     let had_any_overlay = had_file
         || had_cite
-        || had_rename_char
+        || had_edit_entity
         || had_timer
         || had_palette
         || had_kill
@@ -1854,8 +1863,8 @@ fn execute_press_escape(app: &mut FolioApp) {
         assert_eq!(after.file_menu_sub, FileMenuSubmenu::None);
     } else if had_cite {
         assert!(!app.is_citation_editor_open());
-    } else if had_rename_char {
-        assert!(!app.is_rename_character_modal_open());
+    } else if had_edit_entity {
+        assert!(!app.is_edit_entity_modal_open());
     } else if had_timer {
         assert!(!app.is_session_timer_popover_open());
     } else if had_palette {

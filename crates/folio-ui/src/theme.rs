@@ -176,6 +176,24 @@ impl ThemePalette {
             self.accent
         }
     }
+
+    /// Returns `(ink_tint, dotted_underline)` for unfocused `[[Entity]]` spans calibrated across
+    /// Paper Light, Warm Sepia, and Dark Ink themes.
+    pub fn entity_tag_colors(self, dimmed: bool) -> ([f32; 4], [f32; 4]) {
+        if dimmed {
+            return (
+                self.dimmed_ink,
+                mix_rgb(self.paper, self.dimmed_ink, 0.42),
+            );
+        }
+        let dark = (0.2126 * self.paper[0] + 0.7152 * self.paper[1] + 0.0722 * self.paper[2]) < 0.4;
+        let tint_w = if dark { 0.30 } else { 0.34 };
+        let underline_w = if dark { 0.46 } else { 0.42 };
+        (
+            mix_rgb(self.ink, self.accent, tint_w),
+            mix_rgb(self.paper, self.accent, underline_w),
+        )
+    }
 }
 
 /// sRGB floating-point `[r, g, b, a]` colors shared by the wgpu renderer and Iced chrome.

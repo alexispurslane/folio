@@ -6,8 +6,8 @@ pub mod block_eval;
 pub mod doc_hub;
 pub mod document;
 pub mod emacs;
+pub mod entity_index;
 pub mod markdown;
-pub mod script_index;
 pub mod script_io;
 pub mod search;
 pub mod sum_tree;
@@ -24,10 +24,11 @@ pub use document::{
     BlockComment, BlockContentChange, BlockData, BlockDelta, BlockFlagKind, BlockFlags, BlockText,
     BlockType, CalloutKind, CommentChainRef, ComposedBlockDelta, DOCUMENT_METADATA_HEIGHT_PX,
     DocPos, DocumentBuffer, DocumentMetadata, DocumentMetadataField, DocumentSnapshot,
-    DualDialogueSpan, EditOutcome, FOLIO_FILE_VERSION, FolioBlockRecord, FolioDocumentFile,
-    HeightState, InlineFormatKind, ScriptElementKind, compose_block_deltas,
-    detect_dual_dialogue_pair, escape_folio_comment_body, format_video_markdown,
-    group_comment_chains, is_auto_transition, is_video_path, normalize_comment_author, parse_markdown_to_annotated_blocks,
+    DualDialogueSpan, EditOutcome, EntityCategory, EntityEntry, FOLIO_FILE_VERSION,
+    FolioBlockRecord, FolioDocumentFile, HeightState, InlineFormatKind, ScriptElementKind,
+    compose_block_deltas, detect_dual_dialogue_pair, escape_folio_comment_body,
+    format_video_markdown, group_comment_chains, is_auto_transition, is_video_path,
+    normalize_comment_author, parse_markdown_to_annotated_blocks,
     parse_markdown_to_annotated_blocks_sequential, parse_markdown_to_blocks, parse_video_markdown,
     parse_yaml_frontmatter, split_leading_frontmatter, unescape_folio_comment_body,
     write_block_annotations_markdown, write_yaml_frontmatter,
@@ -40,20 +41,22 @@ pub use emacs::{
 };
 pub use markdown::{
     BIBLIOGRAPHY_END, BIBLIOGRAPHY_START, BibliographyEntrySpec, BlockKind, CitationOccurrence,
-    CitationToken, CitationTrigger, DisplayProjection, HeadingEntry, InlineKind, InlineObject,
-    InlineSpan, ParsedBlock, ProjectedCitationSpan, ProjectedLinkSpan, ResolvedLinkTarget,
-    RunStyle, StyledRun, TableAlign, bibliography_matches_snapshot, build_bibliography_writeback,
-    detect_active_citation_trigger, extract_block_citations, extract_document_citations,
-    extract_headings, extract_snapshot_citations, is_managed_bibliography_heading, parse_block,
-    parse_inlines, project_block, project_block_data, reconcile_bibliography,
-    replace_inline_citations, resolve_citation_label, resolve_link_target,
-    should_open_local_path_in_folio,
+    CitationToken, CitationTrigger, DisplayProjection, EntityTagRange, EntityTagSpan,
+    EntityTrigger, HeadingEntry, InlineKind, InlineObject, InlineSpan, ParsedBlock,
+    ProjectedCitationSpan, ProjectedLinkSpan, ResolvedLinkTarget, RunStyle, StyledRun, TableAlign,
+    bibliography_matches_snapshot, build_bibliography_writeback, detect_active_citation_trigger,
+    detect_active_entity_trigger, extract_block_citations, extract_document_citations, extract_headings, extract_snapshot_citations,
+    is_managed_bibliography_heading, parse_block, parse_entity_tags, parse_inlines, project_block,
+    project_block_data, reconcile_bibliography, replace_inline_citations, resolve_citation_label,
+    resolve_link_target, should_open_local_path_in_folio, try_parse_entity_tag_at,
 };
-pub use script_index::{
-    ActionRenameMatch, CharacterStats, LocationStats, ScriptBlockFact, ScriptIndexSnapshot,
-    ScriptIndexWorker, SharedScriptIndexCache, TextReplacement, canonical_character_name,
-    compute_script_index_uncached, find_action_character_mentions, parse_scene_heading,
-    plan_character_rename,
+pub use entity_index::{
+    CharacterStats, EntityFocusMatcher, EntityIndexSnapshot, EntityIndexWorker, EntityOccurrence,
+    EntityOccurrenceKind, EntityProseHit, EntityRenameMatch, EntityRenamePlan, EntityStats,
+    LocationStats, PassAFact, PassATag, ProseHitRaw, ScriptBlockFact, SharedEntityIndexCache,
+    TextReplacement, canonical_character_name, compute_entity_index_uncached,
+    find_entity_prose_mentions, parse_scene_heading, plan_entity_rename,
+    rename_entity_in_metadata, speaker_turn_canonical_name, upsert_entity_in_metadata,
 };
 pub use script_io::{
     export_fdx, export_fountain, import_fadein, import_fdx, import_fountain, import_osf_xml,

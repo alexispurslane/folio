@@ -19,6 +19,7 @@ fn yaml_frontmatter_round_trips_all_core_fields_quotes_keywords_and_multiline_ab
         credit: "Written by".into(),
         draft: "Second Draft".into(),
         contact: "Literary Desk\nagent@folio.example".into(),
+        ..DocumentMetadata::default()
     };
 
     let mut yaml = String::new();

@@ -1,6 +1,6 @@
 ---
 id: fol-fkro
-status: open
+status: closed
 deps: [fol-tszu]
 links: []
 created: 2026-12-12T16:36:30Z

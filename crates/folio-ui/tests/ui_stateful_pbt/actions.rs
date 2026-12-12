@@ -463,6 +463,22 @@ pub enum UiAction {
     EditTitlePage {
         title_seed: usize,
     },
+    InsertEntityTag {
+        name_seed: usize,
+        display_seed: Option<usize>,
+    },
+    CreateEntityViaAutocomplete {
+        name_seed: usize,
+        category_idx: u8,
+    },
+    EditOrAddEntity {
+        target_seed: usize,
+        new_name_seed: usize,
+        category_idx: u8,
+        alias_seed: Option<usize>,
+        case_sensitive: bool,
+        include_prose: bool,
+    },
 
     // --- Sidebars, citation settings, chrome overlays & cold relaunch ---
     ToggleOutline,
@@ -950,7 +966,7 @@ fn arb_chrome_action() -> impl Strategy<Value = UiAction> {
         2 => prop_oneof![
             Just(RightDrawer::DocumentCitations),
             Just(RightDrawer::AllBookmarks),
-            Just(RightDrawer::Script),
+            Just(RightDrawer::Entities),
         ]
         .prop_map(UiAction::SelectRightDrawer),
         2 => prop_oneof![
@@ -1053,6 +1069,45 @@ fn arb_screenwriting_action() -> impl Strategy<Value = UiAction> {
         2 => Just(UiAction::TogglePageBreaks),
         3 => (0usize..8).prop_map(|block_seed| UiAction::ToggleSpeakerFocus { block_seed }),
         3 => (0usize..8).prop_map(|title_seed| UiAction::EditTitlePage { title_seed }),
+        5 => (0usize..6, prop::option::of(0usize..4)).prop_map(|(name_seed, display_seed)| {
+            UiAction::InsertEntityTag {
+                name_seed,
+                display_seed,
+            }
+        }),
+        4 => (0usize..6, 0u8..4).prop_map(|(name_seed, category_idx)| {
+            UiAction::CreateEntityViaAutocomplete {
+                name_seed,
+                category_idx,
+            }
+        }),
+        4 => (
+            0usize..6,
+            0usize..6,
+            0u8..4,
+            prop::option::of(0usize..4),
+            any::<bool>(),
+            any::<bool>(),
+        )
+            .prop_map(
+                |(
+                    target_seed,
+                    new_name_seed,
+                    category_idx,
+                    alias_seed,
+                    case_sensitive,
+                    include_prose,
+                )| {
+                    UiAction::EditOrAddEntity {
+                        target_seed,
+                        new_name_seed,
+                        category_idx,
+                        alias_seed,
+                        case_sensitive,
+                        include_prose,
+                    }
+                },
+            ),
         4 => (0usize..12).prop_map(|block_slot| UiAction::ToggleBlockFlag {
             block_slot,
             flag_idx: 3, // BlockFlags::OMITTED

@@ -239,19 +239,30 @@ impl BlockText {
 
     /// Zero-allocation check for whether this text contains the citation opener `"[@"`.
     pub fn contains_citation_start(&self) -> bool {
+        self.contains_two_ascii_bytes(b'[', b'@')
+    }
+
+    /// Zero-allocation check for whether this text contains the entity tag opener `"[["`.
+    pub fn contains_entity_tag_start(&self) -> bool {
+        self.contains_two_ascii_bytes(b'[', b'[')
+    }
+
+    fn contains_two_ascii_bytes(&self, first: u8, second: u8) -> bool {
+        let needle = [first, second];
+        let needle_str = std::str::from_utf8(&needle).unwrap_or("");
         match &self.repr {
-            BlockTextRepr::Compact(s) => s.contains("[@"),
+            BlockTextRepr::Compact(s) => s.contains(needle_str),
             BlockTextRepr::Rope(r) => {
-                let mut prev_lbracket = false;
+                let mut prev_first = false;
                 for chunk in r.chunks() {
                     let bytes = chunk.as_bytes();
-                    if prev_lbracket && bytes.first() == Some(&b'@') {
+                    if prev_first && bytes.first() == Some(&second) {
                         return true;
                     }
-                    if chunk.contains("[@") {
+                    if chunk.contains(needle_str) {
                         return true;
                     }
-                    prev_lbracket = bytes.last() == Some(&b'[');
+                    prev_first = bytes.last() == Some(&first);
                 }
                 false
             }

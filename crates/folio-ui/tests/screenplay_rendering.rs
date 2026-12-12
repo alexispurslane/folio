@@ -568,7 +568,7 @@ fn click_simulator_id(app: &mut FolioApp, id: &'static str) {
 fn speaker_focus_pass_dims_non_matching_blocks() {
     let mut doc = DocumentBuffer::from_blocks(speaker_focus_fixture_blocks());
     let snap = doc.snapshot();
-    let filter = FocusFilter::Speaker {
+    let filter = FocusFilter::Entity {
         canonical_name: "MARA".to_owned(),
     };
 
@@ -631,7 +631,7 @@ fn speaker_focus_pass_dims_non_matching_blocks() {
 
 #[test]
 fn speaker_focus_stepper_bar_and_palette_commands_navigate_and_clear() {
-    let filter = FocusFilter::Speaker {
+    let filter = FocusFilter::Entity {
         canonical_name: "MARA".to_owned(),
     };
     let dir = TempDir::new().expect("tempdir");
@@ -641,7 +641,7 @@ fn speaker_focus_stepper_bar_and_palette_commands_navigate_and_clear() {
     app.tab_models.get_mut(&tab_id).unwrap().session.cursor = DocPos::new(4, 0);
 
     let _ = app.update(Message::Palette(PaletteMessage::Execute(
-        PaletteCommandId::FocusSpeakerAtCaret,
+        PaletteCommandId::FocusEntityAtCaret,
     )));
     assert_eq!(app.tab_models[&tab_id].focus_filter, filter);
 
@@ -849,9 +849,9 @@ fn flag_focus_filter_non_dialogue_speaker_toast_and_transition_hit_test_work() {
     let pane_id = app.workspace.focused_pane;
     let tab_id = app.workspace.active_tab_of(pane_id).unwrap().tab_id;
 
-    // 1. FocusSpeakerAtCaret on Action leaves focus_filter None and sets a quiet toast.
+    // 1. FocusEntityAtCaret on Action leaves focus_filter None and sets a quiet toast.
     app.tab_models.get_mut(&tab_id).unwrap().session.cursor = DocPos::new(0, 0);
-    let _ = app.update(Message::FocusSpeakerAtCaret);
+    let _ = app.update(Message::FocusEntityAtCaret);
     assert_eq!(app.tab_models[&tab_id].focus_filter, FocusFilter::None);
 
     // 2. FocusFilter::Flags isolates Todo-flagged blocks and steps to them.
@@ -999,7 +999,7 @@ fn focus_filter_three_turns_labels_wrapping_scroll_empty_mask_and_cache_fallback
     // 2. Three MARA turns (4 dialogue lines total, so line_count != turns!):
     // stepper bar shows "MARA (4 lines)" + "1 / 3", Prev goes 0->2->1 (distinguishing -1 from +1!).
     app.tab_models.get_mut(&tab_id).unwrap().session.cursor = DocPos::new(1, 0);
-    let _ = app.update(Message::SetFocusFilter(FocusFilter::Speaker {
+    let _ = app.update(Message::SetFocusFilter(FocusFilter::Entity {
         canonical_name: "MARA".into(),
     }));
     {
@@ -1036,14 +1036,14 @@ fn focus_filter_three_turns_labels_wrapping_scroll_empty_mask_and_cache_fallback
     assert_eq!(app.tab_models[&tab_id].session.cursor.block, 3);
 
     // 4. Singular "1 line" (SOLO) and 0-dialogue speaker (SILENT -> count falls back to 1 turn).
-    let _ = app.update(Message::SetFocusFilter(FocusFilter::Speaker {
+    let _ = app.update(Message::SetFocusFilter(FocusFilter::Entity {
         canonical_name: "SOLO".into(),
     }));
     {
         let mut ui = Simulator::with_size(iced::Settings::default(), Size::new(1280.0, 800.0), app.view());
         assert!(ui.find("SOLO (1 line)").is_ok());
     }
-    let _ = app.update(Message::SetFocusFilter(FocusFilter::Speaker {
+    let _ = app.update(Message::SetFocusFilter(FocusFilter::Entity {
         canonical_name: "SILENT".into(),
     }));
     {
@@ -1053,7 +1053,7 @@ fn focus_filter_three_turns_labels_wrapping_scroll_empty_mask_and_cache_fallback
 
     // 5. Stepping to mid-document DEEP scrolls viewport strictly inside (0, max_scroll),
     // verifying exact (block_y_offset - vh * 0.28) without saturating at max_scroll.
-    let _ = app.update(Message::SetFocusFilter(FocusFilter::Speaker {
+    let _ = app.update(Message::SetFocusFilter(FocusFilter::Entity {
         canonical_name: "DEEP".into(),
     }));
     app.tab_models.get_mut(&tab_id).unwrap().session.cursor = DocPos::new(0, 0);
@@ -1075,7 +1075,7 @@ fn focus_filter_three_turns_labels_wrapping_scroll_empty_mask_and_cache_fallback
     );
 
     // 6. Stepping to very bottom clamps scroll_y to exact max_scroll = total_height - vh + 200.
-    let _ = app.update(Message::SetFocusFilter(FocusFilter::Speaker {
+    let _ = app.update(Message::SetFocusFilter(FocusFilter::Entity {
         canonical_name: "BOTTOM".into(),
     }));
     app.tab_models.get_mut(&tab_id).unwrap().session.cursor = DocPos::new(0, 0);
@@ -1133,12 +1133,12 @@ fn focus_filter_flag_labels_pluralization_stepping_and_uncached_speaker_scan() {
     }
 
     // Zero matching blocks shows "0 / 0".
-    let _ = app.update(Message::SetFocusFilter(FocusFilter::Speaker {
+    let _ = app.update(Message::SetFocusFilter(FocusFilter::Entity {
         canonical_name: "NOBODY".into(),
     }));
     {
         let mut ui = Simulator::with_size(iced::Settings::default(), Size::new(1280.0, 800.0), app.view());
-        assert!(ui.find("NOBODY (0 lines)").is_ok());
+        assert!(ui.find("NOBODY (0 mentions)").is_ok());
         assert!(ui.find("0 / 0").is_ok());
     }
 
@@ -1155,7 +1155,7 @@ fn focus_filter_flag_labels_pluralization_stepping_and_uncached_speaker_scan() {
     app.tab_models.get_mut(&tab_id).unwrap().doc =
         folio_core::SharedDocument::new(999_999, one_line_mara.clone(), Arc::clone(&hub_isolated));
     app.tab_models.get_mut(&tab_id).unwrap().session.cursor = DocPos::new(1, 0);
-    let _ = app.update(Message::SetFocusFilter(FocusFilter::Speaker {
+    let _ = app.update(Message::SetFocusFilter(FocusFilter::Entity {
         canonical_name: "MARA".into(),
     }));
     {
@@ -1163,7 +1163,7 @@ fn focus_filter_flag_labels_pluralization_stepping_and_uncached_speaker_scan() {
         assert!(ui.find("MARA (1 line)").is_ok());
         assert!(ui.find("1 / 1").is_ok());
     }
-    let _ = app.update(Message::SetFocusFilter(FocusFilter::Speaker {
+    let _ = app.update(Message::SetFocusFilter(FocusFilter::Entity {
         canonical_name: "SILENT".into(),
     }));
     {
@@ -1175,13 +1175,13 @@ fn focus_filter_flag_labels_pluralization_stepping_and_uncached_speaker_scan() {
     let dir_prose = TempDir::new().expect("tempdir");
     let mut prose_app = boot_app_with_blocks(&dir_prose, vec![BlockData::text("Pure prose.")]);
     prose_app.flush_background_workers_sync();
-    assert_eq!(prose_app.services.script_cache.revision(), 0);
+    assert_eq!(prose_app.services.entity_cache.revision(), 0);
     let p_pane = prose_app.workspace.focused_pane;
     let p_tab = prose_app.workspace.active_tab_of(p_pane).unwrap().tab_id;
     let p_doc_id = prose_app.tab_models[&p_tab].doc_id;
     prose_app.tab_models.get_mut(&p_tab).unwrap().doc =
         folio_core::SharedDocument::new(p_doc_id, one_line_mara, hub_isolated);
-    let _ = prose_app.update(Message::SetFocusFilter(FocusFilter::Speaker {
+    let _ = prose_app.update(Message::SetFocusFilter(FocusFilter::Entity {
         canonical_name: "MARA".into(),
     }));
     {
@@ -1217,7 +1217,7 @@ fn focus_filter_large_document_uses_cached_script_index_and_caps_flag_scan_windo
 
     // 1. Cached Speaker bar counts MUST see BOTH turns across all 10,000 blocks ("MARA (2 lines)", "1 / 2")!
     app.tab_models.get_mut(&tab_id).unwrap().session.cursor = DocPos::new(1, 0);
-    let _ = app.update(Message::SetFocusFilter(FocusFilter::Speaker {
+    let _ = app.update(Message::SetFocusFilter(FocusFilter::Entity {
         canonical_name: "MARA".into(),
     }));
     {

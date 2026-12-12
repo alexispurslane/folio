@@ -53,7 +53,7 @@ pub enum WorkerEvent {
         doc_version: u64,
         replacements: Vec<folio_spell::SpellFixAllReplacement>,
     },
-    ScriptIndexUpdated { doc_id: u64, revision: u64 },
+    EntityIndexUpdated { doc_id: u64, revision: u64 },
     ScreenplayPageBreaksUpdated {
         doc_id: u64,
         doc_version: u64,
@@ -159,7 +159,7 @@ struct CoalesceSlots {
     viewport_sized_idx: HashMap<u64, usize>,
     spell_idx: HashMap<u64, usize>,
     spell_fix_progress_idx: HashMap<u64, usize>,
-    script_idx: HashMap<u64, usize>,
+    entity_idx: HashMap<u64, usize>,
     script_pages_idx: HashMap<u64, usize>,
     cite_idx: HashMap<u64, usize>,
     favicon_idx: HashMap<String, usize>,
@@ -274,12 +274,12 @@ impl CoalesceSlots {
                     replacements,
                 }));
             }
-            WorkerEvent::ScriptIndexUpdated { doc_id, revision } => {
+            WorkerEvent::EntityIndexUpdated { doc_id, revision } => {
                 coalesce_keyed_event(
                     &mut self.out,
-                    &mut self.script_idx,
+                    &mut self.entity_idx,
                     doc_id,
-                    WorkerEvent::ScriptIndexUpdated { doc_id, revision },
+                    WorkerEvent::EntityIndexUpdated { doc_id, revision },
                 );
             }
             WorkerEvent::ScreenplayPageBreaksUpdated {

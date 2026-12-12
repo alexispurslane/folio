@@ -592,6 +592,7 @@ pub(super) fn append_shifted_cached_quads(
             block_idx: shift.block_idx,
             raw_range: lr.raw_range.clone(),
             target: lr.target.clone(),
+            kind: lr.kind,
             x: shift.origin_x_logical + lr.x,
             y: shift.origin_y_logical + lr.y,
             width: lr.width,
@@ -614,7 +615,62 @@ pub(super) fn choose_glyph_color(
     if style.is_citation() || style.is_link() || style.is_footnote_ref() {
         return palette.accent;
     }
+    if style.is_entity_tag() {
+        return palette.entity_tag_colors(false).0;
+    }
     palette.ink
+}
+
+/// Emits quiet dotted underlines beneath every unfocused `[[Entity]]` span in `proj.entity_tags`.
+///
+/// Plain-prose Aho-Corasick mentions are not in `proj.entity_tags` and remain completely unstyled.
+pub(super) fn emit_entity_tag_underlines(
+    proj: &folio_core::DisplayProjection,
+    laid: &PositionedParagraph,
+    origin: (f32, f32),
+    color_scale: ([f32; 4], f32),
+    sink: &mut QuadSink,
+) {
+    if proj.entity_tags.is_empty() {
+        return;
+    }
+    const DOT_WIDTH_PX: f32 = 1.5;
+    const DOT_STEP_PX: f32 = 3.5;
+    let (color, scale) = color_scale;
+
+    for tag in &proj.entity_tags {
+        for line in &laid.lines {
+            let mut min_x = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            for g in &line.glyphs {
+                if g.display_byte_range.start < tag.display_range.end
+                    && g.display_byte_range.end > tag.display_range.start
+                {
+                    min_x = min_x.min(g.x);
+                    max_x = max_x.max(g.x + g.advance);
+                }
+            }
+            if !min_x.is_finite() || max_x <= min_x {
+                continue;
+            }
+            let y = origin.1 + line.baseline_y + 2.5;
+            let mut x = min_x;
+            while x < max_x {
+                let w = DOT_WIDTH_PX.min(max_x - x).max(1.0);
+                sink.push_rect(
+                    Rect {
+                        x: origin.0 + x,
+                        y,
+                        width: w,
+                        height: 1.0,
+                    },
+                    color,
+                    scale,
+                );
+                x += DOT_STEP_PX;
+            }
+        }
+    }
 }
 
 pub(super) fn intersect_docpos_to_display(

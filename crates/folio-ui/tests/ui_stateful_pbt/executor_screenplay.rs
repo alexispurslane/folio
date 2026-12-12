@@ -8,17 +8,29 @@ use crate::executor::sync_model_ignores_after_structural_change;
 use crate::model::{ModelBlock, ReferenceUiModel};
 use crate::oracles::expected_reconciled_blocks_and_authors;
 use folio_core::{
-    BlockFlags, BlockType, DocPos, DocumentMetadataField, Key, KeyStroke, Modifiers,
-    ScriptElementKind,
-    canonical_character_name, find_action_character_mentions, plan_character_rename,
+    BlockFlags, BlockType, DocPos, DocumentMetadata, DocumentMetadataField, EntityCategory,
+    EntityEntry, Key, KeyStroke, Modifiers, ScriptElementKind, canonical_character_name,
+    find_entity_prose_mentions, plan_entity_rename, upsert_entity_in_metadata,
 };
 use folio_ui::FocusFilter;
 use folio_ui::app::{
-    FolioApp, Message, MetadataAction, ScriptInspectorAction, SearchScopeChoice,
+    AutocompleteTrigger, EntitiesInspectorAction, FolioApp, Message, MetadataAction,
+    SearchScopeChoice,
 };
+use folio_ui::doc_widget::{DocumentImeEvent, DocumentSignal};
 use std::collections::{BTreeSet, HashSet};
 
 const RENAME_CANDIDATES: &[&str] = &["JONAH", "CLARA", "VICTOR", "SOPHIE", "ELIAS", "MARA"];
+const ENTITY_NAMES: &[&str] = &[
+    "Valen",
+    "Harbor Diner",
+    "Entropy",
+    "Qubit",
+    "Captain Mara",
+    "Archive",
+];
+const ENTITY_DISPLAYS: &[&str] = &["The Captain", "the diner", "order", "Custom"];
+const ENTITY_ALIASES: &[&str] = &["Cap", "the docks", "S-term", "V."];
 
 const ALT_SUFFIXES: &[&str] = &[
     " (draft two)",
@@ -135,6 +147,33 @@ pub fn execute_screenwriting_action(
         UiAction::EditTitlePage { title_seed } => {
             execute_edit_title_page(app, model, title_seed);
         }
+        UiAction::InsertEntityTag {
+            name_seed,
+            display_seed,
+        } => execute_insert_entity_tag(app, model, name_seed, display_seed),
+        UiAction::CreateEntityViaAutocomplete {
+            name_seed,
+            category_idx,
+        } => execute_create_entity_via_autocomplete(app, model, name_seed, category_idx),
+        UiAction::EditOrAddEntity {
+            target_seed,
+            new_name_seed,
+            category_idx,
+            alias_seed,
+            case_sensitive,
+            include_prose,
+        } => execute_edit_or_add_entity(
+            app,
+            model,
+            EditEntitySpec {
+                target_seed,
+                new_name_seed,
+                category_idx,
+                alias_seed,
+                case_sensitive,
+                include_prose,
+            },
+        ),
         _ => {}
     }
 }
@@ -325,7 +364,7 @@ fn execute_rename_character(
     include_actions: bool,
 ) {
     app.flush_background_workers_sync();
-    let script_snap = app.services.script_cache.snapshot();
+    let script_snap = app.services.entity_cache.snapshot();
     if script_snap.characters.is_empty() {
         return;
     }
@@ -341,7 +380,7 @@ fn execute_rename_character(
         return;
     };
     let doc_snap = app.documents[&active_doc_id].doc.snapshot();
-    let action_blocks: BTreeSet<usize> = find_action_character_mentions(&doc_snap, &old_canon)
+    let action_blocks: BTreeSet<usize> = find_entity_prose_mentions(&doc_snap, &old_canon)
         .into_iter()
         .map(|m| m.block_idx)
         .collect();
@@ -350,18 +389,34 @@ fn execute_rename_character(
     } else {
         HashSet::new()
     };
-    let replacements = plan_character_rename(&doc_snap, &old_canon, new_name, &selected_actions);
+    let replacements = plan_entity_rename(&doc_snap, &old_canon, new_name, &selected_actions)
+        .text_replacements;
 
-    let _ = app.update(Message::ScriptInspector(ScriptInspectorAction::OpenRename(
+    let existing_meta = doc_snap.document_metadata();
+    let matched_meta_entry = existing_meta.and_then(|m| {
+        m.entities
+            .iter()
+            .find(|e| e.canonical_name.eq_ignore_ascii_case(&old_canon))
+            .cloned()
+    });
+    let next_meta = matched_meta_entry.map(|mut entry| {
+        let old_key = entry.canonical_name.clone();
+        entry.canonical_name = new_name.to_owned();
+        let mut meta = existing_meta.cloned().unwrap_or_default();
+        let _ = upsert_entity_in_metadata(&mut meta, Some(&old_key), entry);
+        meta
+    });
+
+    let _ = app.update(Message::EntitiesInspector(EntitiesInspectorAction::OpenEdit(
         old_canon,
     )));
     assert!(
-        app.is_rename_character_modal_open(),
-        "OpenRename must open the centered RenameCharacter modal"
+        app.is_edit_entity_modal_open(),
+        "OpenEdit must open the centered EditEntity modal"
     );
     // Modal exclusivity: even if editor focus and an autocomplete trigger arrive while the
-    // centered RenameCharacter modal is open, `is_window_modal()` must block autocomplete and
-    // preserve the active RenameCharacter modal.
+    // centered EditEntity modal is open, `is_window_modal()` must block autocomplete and
+    // preserve the active EditEntity modal.
     let focused_pane = app.inspect_ui_state().focused_pane.0;
     let _ = app.update(Message::Document(folio_ui::DocumentSignal::Focused {
         pane_id: focused_pane,
@@ -384,32 +439,32 @@ fn execute_rename_character(
     ));
     assert!(
         app.active_autocomplete_snapshot().is_none(),
-        "RenameCharacter modal must block autocomplete from opening"
+        "EditEntity modal must block autocomplete from opening"
     );
     assert!(
-        app.is_rename_character_modal_open(),
-        "autocomplete signal must not clobber centered RenameCharacter modal"
+        app.is_edit_entity_modal_open(),
+        "autocomplete signal must not clobber centered EditEntity modal"
     );
-    let _ = app.update(Message::ScriptInspector(
-        ScriptInspectorAction::RenameInputChanged(new_name.to_owned()),
+    let _ = app.update(Message::EntitiesInspector(
+        EntitiesInspectorAction::NameChanged(new_name.to_owned()),
     ));
     if include_actions {
         for &blk_idx in &action_blocks {
-            let _ = app.update(Message::ScriptInspector(
-                ScriptInspectorAction::ToggleActionMention(blk_idx),
+            let _ = app.update(Message::EntitiesInspector(
+                EntitiesInspectorAction::ToggleProseMention(blk_idx),
             ));
         }
     }
-    let _ = app.update(Message::ScriptInspector(ScriptInspectorAction::ApplyRename));
+    let _ = app.update(Message::EntitiesInspector(EntitiesInspectorAction::SaveEntity));
     assert!(
-        !app.is_rename_character_modal_open(),
-        "ApplyRename must close the centered RenameCharacter modal"
+        !app.is_edit_entity_modal_open(),
+        "SaveEntity must close the centered EditEntity modal"
     );
 
     let doc_id = model.active_doc_id();
     let applied = model
         .active_doc_mut()
-        .apply_text_replacements(&replacements);
+        .apply_text_replacements_and_upsert_metadata(&replacements, next_meta);
     for (uid, range, new_len) in applied {
         model
             .search
@@ -551,20 +606,25 @@ fn execute_toggle_speaker_focus(
 
     app.set_active_cursor_and_mark(DocPos::new(b_idx, 0), None);
     let expected = expected_speaker_at_model_block(blocks, b_idx);
-    let _ = app.update(Message::FocusSpeakerAtCaret);
+    let _ = app.update(Message::FocusEntityAtCaret);
     if let Some(canon) = expected {
         assert_eq!(
             app.active_focus_filter(),
-            FocusFilter::Speaker {
+            FocusFilter::Entity {
                 canonical_name: canon
             },
-            "FocusSpeakerAtCaret on dialogue turn must activate SpeakerFocus for owning character"
+            "FocusEntityAtCaret on dialogue turn must activate EntityFocus for owning character"
         );
-    } else {
-        assert_eq!(
-            app.active_focus_filter(),
-            active_filter,
-            "FocusSpeakerAtCaret outside a named dialogue turn must leave focus_filter unchanged"
+    } else if app.active_focus_filter() != active_filter {
+        let active_doc_id = app.inspect_ui_state().active_doc_id.expect("active doc");
+        let doc_snap = app.documents[&active_doc_id].doc.snapshot();
+        assert!(
+            folio_ui::render_list::block_matches_focus_filter(
+                &doc_snap,
+                b_idx,
+                &app.active_focus_filter()
+            ),
+            "FocusEntityAtCaret activating on non-dialogue block must match that block"
         );
     }
 }
@@ -657,4 +717,375 @@ fn execute_edit_title_page(app: &mut FolioApp, model: &mut ReferenceUiModel, tit
         id_after, block_id,
         "editing unified DocumentMetadata fields must preserve durable BlockId"
     );
+}
+
+#[derive(Clone, Copy)]
+struct EditEntitySpec {
+    target_seed: usize,
+    new_name_seed: usize,
+    category_idx: u8,
+    alias_seed: Option<usize>,
+    case_sensitive: bool,
+    include_prose: bool,
+}
+
+fn category_for_idx(idx: u8) -> EntityCategory {
+    match idx % 4 {
+        0 => EntityCategory::Character,
+        1 => EntityCategory::Location,
+        2 => EntityCategory::Concept,
+        _ => EntityCategory::Term,
+    }
+}
+
+fn pick_inline_markdown_block(blocks: &[ModelBlock], seed: usize) -> Option<usize> {
+    let candidates: Vec<usize> = blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| {
+            let is_auto_upper = matches!(
+                b.kind,
+                BlockType::SceneHeading
+                    | BlockType::Character
+                    | BlockType::Transition
+                    | BlockType::Shot
+            );
+            (b.supports_inline_markdown()
+                && b.kind != BlockType::BibliographyEntry
+                && !is_auto_upper)
+                .then_some(i)
+        })
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    Some(candidates[seed % candidates.len()])
+}
+
+fn execute_insert_entity_tag(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    name_seed: usize,
+    display_seed: Option<usize>,
+) {
+    if app.shortcut_context().has_dismissable_overlay {
+        return;
+    }
+    let Some(b_idx) = pick_inline_markdown_block(&model.active_doc().blocks, name_seed) else {
+        return;
+    };
+    let name = ENTITY_NAMES[name_seed % ENTITY_NAMES.len()];
+    let raw_tag = match display_seed {
+        Some(ds) => format!("[[{name}|{}]]", ENTITY_DISPLAYS[ds % ENTITY_DISPLAYS.len()]),
+        None => format!("[[{name}]]"),
+    };
+    let end_off = model.active_doc().blocks[b_idx].text.len();
+    let snippet = if end_off == 0 {
+        raw_tag
+    } else {
+        format!(" {raw_tag}")
+    };
+
+    let meta_before = app.active_doc_metadata_snapshot().map(|(_, _, m)| m);
+    let pane_id = app.workspace.focused_pane.0;
+    let _ = app.update(Message::Document(DocumentSignal::Focused { pane_id }));
+    app.set_active_cursor_and_mark(DocPos::new(b_idx, end_off), None);
+    let _ = app.update(Message::Document(DocumentSignal::Ime {
+        pane_id,
+        event: DocumentImeEvent::Commit(snippet.clone()),
+    }));
+
+    // EF3: typing bare `[[Name]]` or `[[Name|Display]]` must NEVER create or mutate DocumentMetadata.
+    assert_eq!(
+        app.active_doc_metadata_snapshot().map(|(_, _, m)| m),
+        meta_before,
+        "EF3: inserting entity tag must never create or mutate DocumentMetadata"
+    );
+
+    let doc_id = model.active_doc_id();
+    let applied = model
+        .active_doc_mut()
+        .apply_text_replacements(&[(b_idx, end_off..end_off, snippet)]);
+    for (u, range, new_len) in applied {
+        model
+            .search
+            .adjust_ignores_for_block_edit(doc_id, u, range, new_len);
+    }
+    model.sync_search_after_context_change(model.search.focused_idx);
+}
+
+fn execute_create_entity_via_autocomplete(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    name_seed: usize,
+    category_idx: u8,
+) {
+    if app.shortcut_context().has_dismissable_overlay {
+        return;
+    }
+    let Some(b_idx) = pick_inline_markdown_block(&model.active_doc().blocks, name_seed) else {
+        return;
+    };
+    app.flush_background_workers_sync();
+    let snap = app.services.entity_cache.snapshot();
+    let name = ENTITY_NAMES
+        .iter()
+        .cycle()
+        .skip(name_seed % ENTITY_NAMES.len())
+        .take(ENTITY_NAMES.len())
+        .find(|&&cand| snap.find_entity(cand).is_none())
+        .map_or_else(
+            || format!("FreshEntity{}", name_seed + snap.entities.len() + 1),
+            |&s| s.to_owned(),
+        );
+
+    let end_off = model.active_doc().blocks[b_idx].text.len();
+    let prefix = if end_off == 0 {
+        format!("[[{name}")
+    } else {
+        format!(" [[{name}")
+    };
+    let tag_start = if end_off == 0 { 0 } else { end_off + 1 };
+    let raw_range = tag_start..(end_off + prefix.len());
+
+    let pane_id = app.workspace.focused_pane.0;
+    let _ = app.update(Message::Document(DocumentSignal::Focused { pane_id }));
+    app.set_active_cursor_and_mark(DocPos::new(b_idx, end_off), None);
+    let _ = app.update(Message::Document(DocumentSignal::Ime {
+        pane_id,
+        event: DocumentImeEvent::Commit(prefix.clone()),
+    }));
+
+    let doc_id = model.active_doc_id();
+    let applied = model
+        .active_doc_mut()
+        .apply_text_replacements(&[(b_idx, end_off..end_off, prefix)]);
+    for (u, range, new_len) in applied {
+        model
+            .search
+            .adjust_ignores_for_block_edit(doc_id, u, range, new_len);
+    }
+
+    let _ = app.update(Message::Document(DocumentSignal::CitationTriggerChanged {
+        pane_id,
+        trigger: Some(AutocompleteTrigger::Entity {
+            block_idx: b_idx,
+            raw_range: raw_range.clone(),
+            query: name.clone(),
+        }),
+        caret_rect: folio_typo::Rect {
+            x: 100.0,
+            y: 40.0,
+            width: 2.0,
+            height: 18.0,
+        },
+    }));
+    let Some(auto_snap) = app.active_autocomplete_snapshot() else {
+        model.sync_search_after_context_change(model.search.focused_idx);
+        return;
+    };
+    let row_idx = usize::from(category_idx % 4);
+    if row_idx >= auto_snap.1.len() {
+        let _ = app.update(Message::Document(DocumentSignal::CloseAutocomplete { pane_id }));
+        model.sync_search_after_context_change(model.search.focused_idx);
+        return;
+    }
+
+    let meta_before = app.active_doc_metadata_snapshot().map(|(_, _, m)| m);
+    let _ = app.update(Message::AcceptAutocompleteIndex(row_idx));
+    let replacement = format!("[[{name}]]");
+    let cat = category_for_idx(category_idx);
+
+    let next_meta = if cat == EntityCategory::Character {
+        // EF3: accepting default Character creation must never mutate DocumentMetadata.
+        assert_eq!(
+            app.active_doc_metadata_snapshot().map(|(_, _, m)| m),
+            meta_before,
+            "EF3: Character autocomplete creation must not create or mutate DocumentMetadata"
+        );
+        None
+    } else {
+        let mut meta = meta_before.unwrap_or_default();
+        let _ = upsert_entity_in_metadata(
+            &mut meta,
+            None,
+            EntityEntry {
+                canonical_name: name,
+                category: cat,
+                aliases: Vec::new(),
+                case_sensitive: false,
+            },
+        );
+        Some(meta)
+    };
+
+    let applied = model
+        .active_doc_mut()
+        .apply_text_replacements_and_upsert_metadata(&[(b_idx, raw_range, replacement)], next_meta);
+    for (u, range, new_len) in applied {
+        model
+            .search
+            .adjust_ignores_for_block_edit(doc_id, u, range, new_len);
+    }
+    model.sync_search_after_context_change(model.search.focused_idx);
+}
+
+fn execute_edit_or_add_entity(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    spec: EditEntitySpec,
+) {
+    app.flush_background_workers_sync();
+    let entity_snap = app.services.entity_cache.snapshot();
+    let Some(active_doc_id) = app.inspect_ui_state().active_doc_id else {
+        return;
+    };
+    let doc_snap = app.documents[&active_doc_id].doc.snapshot();
+    let is_add = entity_snap.entities.is_empty() || spec.target_seed.is_multiple_of(3);
+    let old_canon = (!is_add).then(|| {
+        entity_snap.entities[spec.target_seed % entity_snap.entities.len()]
+            .canonical_name
+            .clone()
+    });
+    let new_name = ENTITY_NAMES[spec.new_name_seed % ENTITY_NAMES.len()];
+    let category = category_for_idx(spec.category_idx);
+    let alias_csv = spec
+        .alias_seed
+        .map_or("", |s| ENTITY_ALIASES[s % ENTITY_ALIASES.len()]);
+    let aliases: Vec<String> = if alias_csv.is_empty()
+        || alias_csv.eq_ignore_ascii_case(new_name)
+    {
+        Vec::new()
+    } else {
+        vec![alias_csv.to_owned()]
+    };
+
+    let prose_blocks: BTreeSet<usize> = old_canon
+        .as_deref()
+        .map(|old| {
+            find_entity_prose_mentions(&doc_snap, old)
+                .into_iter()
+                .map(|m| m.block_idx)
+                .collect()
+        })
+        .unwrap_or_default();
+    let selected_prose: HashSet<usize> = if spec.include_prose {
+        prose_blocks.iter().copied().collect()
+    } else {
+        HashSet::new()
+    };
+    let is_rename = old_canon.as_deref().is_some_and(|old| old != new_name);
+    let replacements = if let Some(ref old) = old_canon
+        && is_rename
+    {
+        plan_entity_rename(&doc_snap, old, new_name, &selected_prose).text_replacements
+    } else {
+        Vec::new()
+    };
+
+    // Snapshot any `[[old|Custom]]` tags before rename to assert EF4 display preservation.
+    let custom_tags_before: Vec<(usize, String)> = old_canon
+        .as_deref()
+        .filter(|_| is_rename)
+        .map(|old| {
+            (0..doc_snap.block_count())
+                .filter_map(|i| {
+                    let raw = doc_snap.block(i).data.editable_text();
+                    let found = folio_core::parse_entity_tags(&raw).into_iter().find(|t| {
+                        raw.get(t.target_range.clone())
+                            .is_some_and(|tgt| tgt.eq_ignore_ascii_case(old))
+                            && t.display_range != t.target_range
+                    })?;
+                    Some((i, raw[found.display_range].to_owned()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let open_action = match &old_canon {
+        Some(old) => EntitiesInspectorAction::OpenEdit(old.clone()),
+        None => EntitiesInspectorAction::OpenAdd,
+    };
+    let _ = app.update(Message::EntitiesInspector(open_action));
+    assert!(
+        app.is_edit_entity_modal_open(),
+        "OpenAdd/OpenEdit must open ActiveOverlay::EditEntity"
+    );
+    let _ = app.update(Message::EntitiesInspector(
+        EntitiesInspectorAction::NameChanged(new_name.to_owned()),
+    ));
+    let _ = app.update(Message::EntitiesInspector(
+        EntitiesInspectorAction::CategoryChanged(category),
+    ));
+    let _ = app.update(Message::EntitiesInspector(
+        EntitiesInspectorAction::AliasesChanged(alias_csv.to_owned()),
+    ));
+    let _ = app.update(Message::EntitiesInspector(
+        EntitiesInspectorAction::CaseSensitiveToggled(spec.case_sensitive),
+    ));
+    if spec.include_prose {
+        for &blk_idx in &prose_blocks {
+            let _ = app.update(Message::EntitiesInspector(
+                EntitiesInspectorAction::ToggleProseMention(blk_idx),
+            ));
+        }
+    }
+    let _ = app.update(Message::EntitiesInspector(EntitiesInspectorAction::SaveEntity));
+    assert!(
+        !app.is_edit_entity_modal_open(),
+        "SaveEntity must close ActiveOverlay::EditEntity"
+    );
+
+    let existing_meta = doc_snap.document_metadata();
+    let had_meta_entry = existing_meta.is_some_and(|m| {
+        old_canon.as_deref().is_some_and(|old| {
+            m.entities
+                .iter()
+                .any(|e| e.canonical_name.eq_ignore_ascii_case(old))
+        })
+    });
+    let needs_metadata = old_canon.is_none()
+        || had_meta_entry
+        || category != EntityCategory::Character
+        || !aliases.is_empty()
+        || spec.case_sensitive;
+    let next_meta = needs_metadata.then(|| {
+        let mut meta = existing_meta.cloned().unwrap_or_else(DocumentMetadata::default);
+        let _ = upsert_entity_in_metadata(
+            &mut meta,
+            old_canon.as_deref(),
+            EntityEntry {
+                canonical_name: new_name.to_owned(),
+                category,
+                aliases,
+                case_sensitive: spec.case_sensitive,
+            },
+        );
+        meta
+    });
+
+    // EF4: verify every `[[old|Custom]]` block updated target to `new_name` while preserving `Custom`.
+    if !custom_tags_before.is_empty() {
+        let shifted = usize::from(existing_meta.is_none() && next_meta.is_some());
+        let after_snap = app.documents[&active_doc_id].doc.snapshot();
+        for (old_idx, display) in custom_tags_before {
+            let raw_after = after_snap.block(old_idx + shifted).data.editable_text();
+            let expected_tag = format!("[[{new_name}|{display}]]");
+            assert!(
+                raw_after.contains(&expected_tag),
+                "EF4: Semantic Rename must preserve Custom display `{expected_tag}` in `{raw_after}`"
+            );
+        }
+    }
+
+    let doc_id = model.active_doc_id();
+    let applied = model
+        .active_doc_mut()
+        .apply_text_replacements_and_upsert_metadata(&replacements, next_meta);
+    for (u, range, new_len) in applied {
+        model
+            .search
+            .adjust_ignores_for_block_edit(doc_id, u, range, new_len);
+    }
+    model.sync_search_after_context_change(model.search.focused_idx);
 }

@@ -19,8 +19,10 @@ use folio_ui::app::{
     MARGIN_COMMENT_EDITOR_ID, MARGIN_COMMENT_INPUT_ID, METADATA_CARD_ID,
     METADATA_FIELD_ABSTRACT_ID, METADATA_FIELD_AFFILIATION_ID, METADATA_FIELD_CONTACT_ID,
     METADATA_FIELD_CREDIT_ID, METADATA_FIELD_DRAFT_ID, METADATA_TOGGLE_SECONDARY_ID, Message,
-    RENAME_CHARACTER_MODAL_ID, RIGHT_TAB_SCRIPT_ID, RightDrawer, SCRIPT_SUBTAB_CAST_ID,
-    SCRIPT_SUBTAB_LOCATIONS_ID, SEARCH_BLOCK_SCOPE_TRIGGER_ID,
+    EDIT_ENTITY_MODAL_ID, ENTITIES_ADD_BTN_ID, ENTITIES_FILTER_ALL_ID,
+    ENTITIES_FILTER_CHARACTERS_ID, ENTITIES_FILTER_CONCEPTS_ID, ENTITIES_FILTER_LOCATIONS_ID,
+    ENTITIES_FILTER_TERMS_ID, ENTITIES_SCRIPT_TIMING_ID, RIGHT_TAB_ENTITIES_ID, RightDrawer,
+    SEARCH_BLOCK_SCOPE_TRIGGER_ID,
     SELECTION_LINK_BUTTON_ID, SELECTION_LINK_INPUT_ID, SELECTION_TOOLBAR_ID,
     SESSION_TIMER_POPOVER_ID, STATUS_SESSION_TIMER_TRIGGER_ID, SettingsTab,
 };
@@ -69,7 +71,8 @@ enum ViewInteraction {
     EditSelectionLinkWithShiftAndColon,
     FlagBlockAndEditMarginComment(usize),
     EditActiveDocAndVerifyView(usize),
-    VerifyScriptInspectorTab,
+    VerifyEntitiesInspectorTab,
+    ClickUnfocusedEntityTag,
     VerifySearchBlockScopeDropdown,
     DriveSpeakerFocusPass,
     ToggleSessionTimerPopover,
@@ -156,7 +159,8 @@ fn arb_view_interaction() -> impl Strategy<Value = ViewInteraction> {
         2 => (0usize..3).prop_map(ViewInteraction::HoverAndActivateUnfocusedLink),
         2 => Just(ViewInteraction::EditSelectionLinkWithShiftAndColon),
         2 => (0usize..3).prop_map(ViewInteraction::FlagBlockAndEditMarginComment),
-        2 => Just(ViewInteraction::VerifyScriptInspectorTab),
+        2 => Just(ViewInteraction::VerifyEntitiesInspectorTab),
+        2 => Just(ViewInteraction::ClickUnfocusedEntityTag),
         2 => Just(ViewInteraction::VerifySearchBlockScopeDropdown),
         2 => Just(ViewInteraction::VerifyAdaptiveMetadataCard),
         2 => any::<bool>().prop_map(|top_edge| ViewInteraction::InsertBlockViaEdgeBar { top_edge }),
@@ -409,7 +413,7 @@ fn dismiss_overlays_via_ui(app: &mut FolioApp) {
     if app.is_command_palette_open()
         || app.inspect_ui_state().overlays.file_menu_open
         || app.is_session_timer_popover_open()
-        || app.is_rename_character_modal_open()
+        || app.is_edit_entity_modal_open()
         || app.active_autocomplete_snapshot().is_some()
     {
         send_key_through_view(
@@ -681,11 +685,10 @@ fn assert_iced_hud_and_sidebars(
         snap.panels.right_panel_open
     );
     if snap.panels.right_panel_open {
-        assert_eq!(
-            sim.find(iced_test::selector::id(RIGHT_TAB_SCRIPT_ID))
+        assert!(
+            sim.find(iced_test::selector::id(RIGHT_TAB_ENTITIES_ID))
                 .is_ok(),
-            app.active_doc_script_block_count() > 0,
-            "step {step}: right-tab-script presence must match script_block_count > 0"
+            "step {step}: unified right-tab-entities must always render when right panel is open"
         );
     }
     assert_eq!(
@@ -1115,7 +1118,7 @@ fn run_sidebar_and_editor_interaction(
             let tab_id = match drawer {
                 RightDrawer::DocumentCitations => "inspector-tab-citations",
                 RightDrawer::AllBookmarks => "inspector-tab-library",
-                RightDrawer::Script => folio_ui::app::RIGHT_TAB_SCRIPT_ID,
+                RightDrawer::Entities => folio_ui::app::RIGHT_TAB_ENTITIES_ID,
             };
             click_id_through_view(app, tab_id).expect("click right sources tab");
             assert_eq!(app.inspect_ui_state().right_drawer_tab, *drawer);
@@ -1360,6 +1363,7 @@ fn run_link_view_interaction(
                 block_idx: 0,
                 raw_range: 0..url.len(),
                 target: url.to_owned(),
+                kind: folio_ui::VisibleLinkKind::Link,
                 x: link_local_rect.0,
                 y: link_local_rect.1,
                 width: link_local_rect.2,
@@ -1403,6 +1407,7 @@ fn run_link_view_interaction(
                 block_idx: 0,
                 raw_range: 0..10,
                 target: format!("file://{}", target_path.display()),
+                kind: folio_ui::VisibleLinkKind::Link,
                 x: link_local_rect.0,
                 y: link_local_rect.1,
                 width: link_local_rect.2,
@@ -1812,7 +1817,8 @@ proptest! {
                 ViewInteraction::FlagBlockAndEditMarginComment(choice) => {
                     run_flag_block_margin_comment_interaction(&mut app, step, *choice);
                 }
-                ViewInteraction::VerifyScriptInspectorTab
+                ViewInteraction::VerifyEntitiesInspectorTab
+                | ViewInteraction::ClickUnfocusedEntityTag
                 | ViewInteraction::VerifySearchBlockScopeDropdown
                 | ViewInteraction::DriveSpeakerFocusPass
                 | ViewInteraction::ToggleSessionTimerPopover
@@ -1846,8 +1852,11 @@ fn run_screenwriting_view_interaction(
     interaction: &ViewInteraction,
 ) {
     match interaction {
-        ViewInteraction::VerifyScriptInspectorTab => {
-            run_verify_script_inspector_tab(app, step);
+        ViewInteraction::VerifyEntitiesInspectorTab => {
+            run_verify_entities_inspector_tab(app, step);
+        }
+        ViewInteraction::ClickUnfocusedEntityTag => {
+            run_click_unfocused_entity_tag(app, step);
         }
         ViewInteraction::VerifySearchBlockScopeDropdown => {
             run_verify_search_block_scope_dropdown(app, step);
@@ -1907,63 +1916,149 @@ fn ensure_wide_focused_canvas_for_popup(app: &mut FolioApp) -> (PaneId, Rectangl
     (pid, cb)
 }
 
-fn run_verify_script_inspector_tab(app: &mut FolioApp, step: usize) {
+fn run_verify_entities_inspector_tab(app: &mut FolioApp, step: usize) {
     dismiss_overlays_via_ui(app);
     if !app.inspect_ui_state().panels.right_panel_open {
         click_id_through_view(app, "titlebar-toggle-right-panel").expect("open right sidebar");
     }
-    if app.active_doc_script_block_count() == 0 {
-        let mut sim = build_sim(app);
-        assert!(
-            sim.find(iced_test::selector::id(RIGHT_TAB_SCRIPT_ID)).is_err(),
-            "step {step}: pure prose doc must NOT render {RIGHT_TAB_SCRIPT_ID}"
-        );
-        return;
-    }
     app.flush_background_workers_sync();
-    click_id_through_view(app, RIGHT_TAB_SCRIPT_ID).expect("click right-tab-script");
-    assert_eq!(app.inspect_ui_state().right_drawer_tab, RightDrawer::Script);
+    click_id_through_view(app, RIGHT_TAB_ENTITIES_ID).expect("click right-tab-entities");
+    assert_eq!(app.inspect_ui_state().right_drawer_tab, RightDrawer::Entities);
     {
         let mut sim = build_sim(app);
-        assert!(
-            sim.find(iced_test::selector::id(SCRIPT_SUBTAB_CAST_ID)).is_ok(),
-            "step {step}: Script Inspector must render Cast subtab"
-        );
-        assert!(
-            sim.find(iced_test::selector::id(SCRIPT_SUBTAB_LOCATIONS_ID))
-                .is_ok(),
-            "step {step}: Script Inspector must render Locations subtab"
-        );
-    }
-    click_id_through_view(app, SCRIPT_SUBTAB_LOCATIONS_ID).expect("click Locations subtab");
-    click_id_through_view(app, SCRIPT_SUBTAB_CAST_ID).expect("click Cast subtab");
-    if build_sim(app)
-        .find(iced_test::selector::id("script-cast-rename-0"))
-        .is_ok()
-    {
-        click_id_through_view(app, "script-cast-rename-0")
-            .expect("open Change Character Name modal from Cast");
-        assert!(
-            app.is_rename_character_modal_open(),
-            "step {step}: clicking Cast Rename must open ActiveOverlay::RenameCharacter"
-        );
-        {
-            let mut sim = build_sim(app);
+        for pill in [
+            ENTITIES_FILTER_ALL_ID,
+            ENTITIES_FILTER_CHARACTERS_ID,
+            ENTITIES_FILTER_LOCATIONS_ID,
+            ENTITIES_FILTER_CONCEPTS_ID,
+            ENTITIES_FILTER_TERMS_ID,
+            ENTITIES_ADD_BTN_ID,
+        ] {
             assert!(
-                sim.find(iced_test::selector::id(RENAME_CHARACTER_MODAL_ID))
-                    .is_ok(),
-                "step {step}: rendered view must show `{RENAME_CHARACTER_MODAL_ID}`"
+                sim.find(iced_test::selector::id(pill)).is_ok(),
+                "step {step}: Entities Inspector must render `{pill}`"
             );
         }
-        send_key_through_view(
-            app,
-            key_press_named(keyboard::key::Named::Escape, keyboard::Modifiers::empty()),
-        );
-        assert!(
-            !app.is_rename_character_modal_open(),
-            "step {step}: Escape must dismiss RenameCharacter modal"
+        assert_eq!(
+            sim.find(iced_test::selector::id(ENTITIES_SCRIPT_TIMING_ID))
+                .is_ok(),
+            app.active_doc_script_block_count() > 0,
+            "step {step}: screenplay timing band presence must match script_block_count > 0"
         );
     }
+    click_id_through_view(app, ENTITIES_FILTER_LOCATIONS_ID).expect("click Locations pill");
+    click_id_through_view(app, ENTITIES_FILTER_CHARACTERS_ID).expect("click Characters pill");
+    click_id_through_view(app, ENTITIES_FILTER_ALL_ID).expect("click All pill");
+    let modal_trigger = if build_sim(app)
+        .find(iced_test::selector::id("entity-edit-0"))
+        .is_ok()
+    {
+        "entity-edit-0"
+    } else {
+        ENTITIES_ADD_BTN_ID
+    };
+    click_id_through_view(app, modal_trigger).expect("open EditEntity modal");
+    assert!(
+        app.is_edit_entity_modal_open(),
+        "step {step}: clicking `{modal_trigger}` must open ActiveOverlay::EditEntity"
+    );
+    {
+        let mut sim = build_sim(app);
+        assert!(
+            sim.find(iced_test::selector::id(EDIT_ENTITY_MODAL_ID))
+                .is_ok(),
+            "step {step}: rendered view must show `{EDIT_ENTITY_MODAL_ID}`"
+        );
+    }
+    send_key_through_view(
+        app,
+        key_press_named(keyboard::key::Named::Escape, keyboard::Modifiers::empty()),
+    );
+    assert!(
+        !app.is_edit_entity_modal_open(),
+        "step {step}: Escape must dismiss EditEntity modal"
+    );
+}
+
+fn run_click_unfocused_entity_tag(app: &mut FolioApp, step: usize) {
+    dismiss_overlays_via_ui(app);
+    let pane_id = app.workspace.focused_pane;
+    let Some(doc_id) = app.inspect_ui_state().active_doc_id else {
+        return;
+    };
+    let doc_handle = app.documents[&doc_id].doc.clone();
+    let entity_block = doc_handle.read(|doc| {
+        (0..doc.block_count()).find(|&i| {
+            doc.block(i).data.contains_entity_tag_start()
+                && !folio_core::parse_entity_tags(&doc.block_text(i)).is_empty()
+        })
+    });
+    let target_block = if let Some(b) = entity_block {
+        b
+    } else {
+        doc_handle.edit(folio_core::EditOrigin::User, |doc| {
+            doc.insert_block(
+                0,
+                folio_core::BlockData::text("Meet [[Captain Mara|Mara]] at dawn."),
+                folio_core::DocPos::ZERO,
+            );
+        });
+        0
+    };
+    // Place cursor away from the entity block so the `[[...]]` tag renders unfocused.
+    let other_block = doc_handle.read(|doc| {
+        if doc.block_count() > 1 {
+            usize::from(target_block == 0)
+        } else {
+            target_block
+        }
+    });
+    app.set_active_cursor_and_mark(folio_core::DocPos::new(other_block, 0), None);
+    app.flush_background_workers_sync();
+    let Some(frame) = app.render_pane_frame(pane_id, 1000.0, 800.0) else {
+        return;
+    };
+    let Some(rect) = frame
+        .link_rects
+        .iter()
+        .find(|r| r.kind == folio_ui::render_list::VisibleLinkKind::Entity)
+        .cloned()
+    else {
+        return;
+    };
+    app.set_visible_links_for_tests(frame.link_rects);
+    let click_x = rect.x + rect.width * 0.5;
+    let click_y = rect.y + rect.height * 0.5;
+    let _ = app.update(Message::Document(folio_ui::DocumentSignal::LeftPressed {
+        pane_id: pane_id.0,
+        local_x: click_x,
+        local_y: click_y,
+        viewport_width: 1000.0,
+    }));
+    let _ = app.update(Message::Document(folio_ui::DocumentSignal::LeftReleased {
+        pane_id: pane_id.0,
+    }));
+    assert!(
+        app.inspect_ui_state().panels.right_panel_open,
+        "step {step}: clicking unfocused entity tag must open right panel"
+    );
+    assert_eq!(
+        app.inspect_ui_state().right_drawer_tab,
+        RightDrawer::Entities,
+        "step {step}: clicking unfocused entity tag must switch to Entities tab"
+    );
+    assert!(
+        app.selected_inspector_entity()
+            .is_some_and(|s| s.eq_ignore_ascii_case(&rect.target)),
+        "step {step}: clicking unfocused entity tag must select `{}` in Entities Inspector",
+        rect.target
+    );
+    let mut sim = build_sim(app);
+    assert!(
+        sim.find(iced_test::selector::id(RIGHT_TAB_ENTITIES_ID))
+            .is_ok(),
+        "step {step}: Entities tab must render after clicking unfocused entity tag"
+    );
 }
 
 fn run_verify_search_block_scope_dropdown(app: &mut FolioApp, step: usize) {
@@ -2057,10 +2152,10 @@ fn run_drive_speaker_focus_pass(app: &mut FolioApp, step: usize) {
         })
         .expect("multi-turn Character block exists");
     app.set_active_cursor_and_mark(DocPos::new(char_idx, 0), None);
-    let _ = app.update(Message::FocusSpeakerAtCaret);
+    let _ = app.update(Message::FocusEntityAtCaret);
     assert!(
         !app.active_focus_filter().is_none(),
-        "step {step}: FocusSpeakerAtCaret must activate Speaker Focus Pass"
+        "step {step}: FocusEntityAtCaret must activate Entity Focus Pass"
     );
     {
         let mut sim = build_sim(app);
@@ -2593,7 +2688,8 @@ fn replay_layer2_interactions(interactions: &[ViewInteraction]) {
             ViewInteraction::FlagBlockAndEditMarginComment(choice) => {
                 run_flag_block_margin_comment_interaction(&mut app, step, *choice);
             }
-            ViewInteraction::VerifyScriptInspectorTab
+            ViewInteraction::VerifyEntitiesInspectorTab
+            | ViewInteraction::ClickUnfocusedEntityTag
             | ViewInteraction::VerifySearchBlockScopeDropdown
             | ViewInteraction::DriveSpeakerFocusPass
             | ViewInteraction::ToggleSessionTimerPopover
@@ -2710,7 +2806,8 @@ fn hovering_unfocused_link_below_active_selection_toolbar_publishes_preview() {
 fn layer2_screenwriting_chrome_lifecycle_from_prose_to_script() {
     let interactions = vec![
         // Pure prose: right-tab-script absent, Search scope hides screenplay scopes, prose metadata card.
-        ViewInteraction::VerifyScriptInspectorTab,
+        ViewInteraction::VerifyEntitiesInspectorTab,
+        ViewInteraction::ClickUnfocusedEntityTag,
         ViewInteraction::VerifySearchBlockScopeDropdown,
         ViewInteraction::VerifyAdaptiveMetadataCard,
         ViewInteraction::ToggleSessionTimerPopover,
@@ -2724,7 +2821,7 @@ fn layer2_screenwriting_chrome_lifecycle_from_prose_to_script() {
             pick_slot: 2,
         },
         ViewInteraction::VerifyAdaptiveMetadataCard,
-        ViewInteraction::VerifyScriptInspectorTab,
+        ViewInteraction::VerifyEntitiesInspectorTab,
         ViewInteraction::VerifySearchBlockScopeDropdown,
         ViewInteraction::DriveSpeakerFocusPass,
         ViewInteraction::TriggerScriptAutocomplete { mode_slot: 0 },

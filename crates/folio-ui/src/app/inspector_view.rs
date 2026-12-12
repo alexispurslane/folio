@@ -192,12 +192,16 @@ impl FolioApp {
 
     pub(super) fn view_right_inspector(&self, drawer: RightDrawer) -> Element<'_, Message> {
         let p = self.settings.theme.palette();
-        let has_script = self.active_doc_has_script_blocks();
-        let effective_drawer = if drawer == RightDrawer::Script && !has_script {
-            RightDrawer::DocumentCitations
-        } else {
-            drawer
-        };
+        let entity_badge_count = self
+            .active_doc_id()
+            .map_or(0, |doc_id| {
+                let snap = self.services.entity_cache.snapshot();
+                if snap.doc_id == doc_id.0 {
+                    snap.entities.len()
+                } else {
+                    0
+                }
+            });
 
         let header = row![
             kit::with_id(
@@ -218,13 +222,13 @@ impl FolioApp {
         .align_y(Alignment::Center)
         .into();
 
-        let mut tabs_row = row![
+        let tabs = row![
             view_sidebar_tab(
                 SidebarTabSpec {
                     id_str: "inspector-tab-citations",
                     icon_bytes: icons::BOOK_OPEN_SVG,
                     label: "Citations",
-                    active: effective_drawer == RightDrawer::DocumentCitations,
+                    active: drawer == RightDrawer::DocumentCitations,
                     badge: (0, p.accent),
                     on_press: Message::SelectRightDrawer(RightDrawer::DocumentCitations),
                 },
@@ -235,36 +239,32 @@ impl FolioApp {
                     id_str: "inspector-tab-library",
                     icon_bytes: icons::LIBRARY_SVG,
                     label: "Library",
-                    active: effective_drawer == RightDrawer::AllBookmarks,
+                    active: drawer == RightDrawer::AllBookmarks,
                     badge: (0, p.accent),
                     on_press: Message::SelectRightDrawer(RightDrawer::AllBookmarks),
                 },
                 p,
             ),
-        ]
-        .spacing(4)
-        .align_y(Alignment::Center);
-
-        if has_script {
-            tabs_row = tabs_row.push(view_sidebar_tab(
+            view_sidebar_tab(
                 SidebarTabSpec {
-                    id_str: super::RIGHT_TAB_SCRIPT_ID,
-                    icon_bytes: icons::CLAPPERBOARD_SVG,
-                    label: "Script",
-                    active: effective_drawer == RightDrawer::Script,
-                    badge: (0, p.accent),
-                    on_press: Message::SelectRightDrawer(RightDrawer::Script),
+                    id_str: super::RIGHT_TAB_ENTITIES_ID,
+                    icon_bytes: icons::USER_SVG,
+                    label: "Entities",
+                    active: drawer == RightDrawer::Entities,
+                    badge: (entity_badge_count, p.accent),
+                    on_press: Message::SelectRightDrawer(RightDrawer::Entities),
                 },
                 p,
-            ));
-        }
+            ),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center)
+        .into();
 
-        let tabs = tabs_row.into();
-
-        let body: Element<'_, Message> = match effective_drawer {
+        let body: Element<'_, Message> = match drawer {
             RightDrawer::DocumentCitations => self.view_document_citations_drawer(),
             RightDrawer::AllBookmarks => self.view_all_bookmarks_drawer(),
-            RightDrawer::Script => self.view_script_inspector_drawer(),
+            RightDrawer::Entities => self.view_entities_inspector_drawer(),
         };
 
         let inner_r = self.window_inner_radius();

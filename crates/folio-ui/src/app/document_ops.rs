@@ -131,7 +131,7 @@ impl FolioApp {
     pub(super) fn on_active_document_changed(&mut self) {
         self.cancel_spell_fix_all_internal(None);
         self.dismiss_pane_popups();
-        self.clear_script_inspector_transient();
+        self.clear_entities_inspector_transient();
         for session in self.media.video_players.values_mut() {
             session.pause();
         }
@@ -438,14 +438,19 @@ impl FolioApp {
         let Some((doc_id, tab_id)) = self.active_tab_ids(pane_id) else {
             return Task::none();
         };
+        let mut changed = false;
         if let Some(tab) = self.tab_models.get_mut(&tab_id) {
             let doc_handle = tab.doc.clone();
             doc_handle.edit(EditOrigin::User, |doc| {
+                let before_version = doc.version();
                 edit(tab, doc);
+                changed = doc.version() != before_version;
                 tab.session.reset_kill_yank_chain();
             });
         }
-        self.mark_document_dirty(doc_id);
+        if changed {
+            self.mark_document_dirty(doc_id);
+        }
         Task::none()
     }
 
@@ -731,7 +736,7 @@ impl FolioApp {
                 let fav_task = self.refresh_bookmarks_drawer_cache();
                 Task::batch([focus_task, fav_task])
             }
-            RightDrawer::DocumentCitations | RightDrawer::Script => self.focus_editor(),
+            RightDrawer::DocumentCitations | RightDrawer::Entities => self.focus_editor(),
         }
     }
 

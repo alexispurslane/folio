@@ -2304,6 +2304,7 @@ fn hovering_same_link_after_modal_dismissal_restores_status_hud_preview() {
         block_idx: 1,
         raw_range: 6..36,
         target: "https://folio.dev/docs".into(),
+        kind: folio_ui::VisibleLinkKind::Link,
         x: 32.0,
         y: 32.0,
         width: 120.0,
@@ -3290,14 +3291,14 @@ fn script_index_worker_ignores_inactive_tab_events_on_pure_prose_doc() {
     let _ = app.update(Message::InsertBlockType(pane, 4, BlockType::Dialogue));
     app.type_in_block_at(4, 0, "Ready.");
     app.flush_background_workers_sync();
-    assert_eq!(app.services.script_cache.snapshot().characters.len(), 1);
+    assert_eq!(app.services.entity_cache.snapshot().characters.len(), 1);
 
     // Open a pure-prose second tab; ScriptIndexCache must clear to empty.
     let _ = app.update(Message::NewTabInPane(pane));
     app.flush_background_workers_sync();
     let doc2_id = app.inspect_ui_state().active_doc_id.expect("doc 2");
     assert_ne!(doc1_id, doc2_id);
-    assert!(app.services.script_cache.snapshot().is_empty());
+    assert!(app.services.entity_cache.snapshot().is_empty());
 
     // A background edit / writeback on inactive tab 1 must NOT clobber active pure-prose cache.
     let inactive_doc = app.documents[&doc1_id].doc.clone();
@@ -3309,7 +3310,7 @@ fn script_index_worker_ignores_inactive_tab_events_on_pure_prose_doc() {
         );
     });
     app.flush_background_workers_sync();
-    let snap = app.services.script_cache.snapshot();
+    let snap = app.services.entity_cache.snapshot();
     assert!(
         snap.characters.is_empty() && snap.locations.is_empty(),
         "inactive script tab writeback must not overwrite active pure-prose ScriptIndexCache"
@@ -3328,57 +3329,49 @@ fn script_index_worker_restores_doc_id_after_script_prose_script_tab_roundtrip()
     // Empty Transition block -> script_block_count == 1 with empty cast/locations.
     let _ = app.update(Message::InsertBlockType(pane, 2, BlockType::Transition));
     app.flush_background_workers_sync();
-    assert_eq!(app.services.script_cache.snapshot().doc_id, doc1_id.0);
+    assert_eq!(app.services.entity_cache.snapshot().doc_id, doc1_id.0);
 
     // Switch to pure prose tab (hits zero-wakeup fast path) then immediately back to tab 1.
     let _ = app.update(Message::NewTabInPane(pane));
     app.flush_background_workers_sync();
     let doc2_id = app.inspect_ui_state().active_doc_id.expect("doc 2");
-    assert_eq!(app.services.script_cache.snapshot().doc_id, doc2_id.0);
+    assert_eq!(app.services.entity_cache.snapshot().doc_id, doc2_id.0);
 
     let _ = app.update(Message::SelectTab(pane, 0));
     app.flush_background_workers_sync();
     assert_eq!(
-        app.services.script_cache.snapshot().doc_id,
+        app.services.entity_cache.snapshot().doc_id,
         doc1_id.0,
         "returning to an unchanged screenplay tab after a pure-prose fast-path switch must restore doc_id"
     );
 }
 
 #[test]
-fn right_drawer_script_tab_persists_in_settings_json_without_rendering_on_pure_prose() {
+fn right_drawer_entities_tab_persists_in_settings_json_and_migrates_legacy_script_drawer() {
     use folio_ui::RightDrawer;
     use folio_ui::settings::AppSettings;
 
     let tmp = TempDir::new().expect("tempdir");
     let settings_path = tmp.path().join("settings.json");
-    let doc_path = tmp.path().join("script.md");
+    let doc_path = tmp.path().join("prose.md");
     fs::write(&doc_path, "# Draft\n\nBody.").expect("write doc");
     let mut app = boot_test_app(settings_path.clone(), vec![doc_path]);
     let pane = app.workspace.focused_pane;
 
-    // Pure prose ignores SelectRightDrawer(Script).
-    let _ = app.update(Message::SelectRightDrawer(RightDrawer::Script));
-    assert_ne!(app.effective_right_drawer(), RightDrawer::Script);
-
-    // After inserting a screenplay block, Script tab activates and persists cleanly to settings.json.
-    let _ = app.update(Message::InsertBlockType(pane, 2, BlockType::SceneHeading));
-    let _ = app.update(Message::SelectRightDrawer(RightDrawer::Script));
-    assert_eq!(app.effective_right_drawer(), RightDrawer::Script);
+    // Unified Entities tab works on pure prose and persists cleanly to settings.json.
+    let _ = app.update(Message::SelectRightDrawer(RightDrawer::Entities));
+    assert_eq!(app.effective_right_drawer(), RightDrawer::Entities);
     let on_disk = AppSettings::load_from_path(&settings_path);
-    assert_eq!(
-        on_disk.right_drawer_tab,
-        RightDrawer::Script,
-        "migrate_legacy_drawer_json must preserve persisted RightDrawer::Script"
-    );
+    assert_eq!(on_disk.right_drawer_tab, RightDrawer::Entities);
 
-    // Switching to a pure-prose tab must never render RightDrawer::Script.
+    // Legacy settings.json containing `"Script"` deserializes into `RightDrawer::Entities`.
+    let legacy_json = r#"{"right_drawer_tab":"Script"}"#;
+    let legacy: AppSettings = serde_json::from_str(legacy_json).expect("deserialize legacy Script");
+    assert_eq!(legacy.right_drawer_tab, RightDrawer::Entities);
+
+    // Switching tabs keeps RightDrawer::Entities active across pure prose tabs too.
     let _ = app.update(Message::NewTabInPane(pane));
-    assert_ne!(
-        app.effective_right_drawer(),
-        RightDrawer::Script,
-        "pure prose tab must fall back away from RightDrawer::Script"
-    );
+    assert_eq!(app.effective_right_drawer(), RightDrawer::Entities);
 }
 
 #[test]
@@ -3554,5 +3547,178 @@ fn convert_block_to_metadata_popup_confirms_cancels_toggles_keys_and_undoes() {
 
     // Ensure METADATA_FIELD_TITLE_ID is imported and stable.
     assert!(!METADATA_FIELD_TITLE_ID.is_empty());
+}
+
+#[test]
+fn ef1_entity_tag_block_count_stays_exact_across_edits_conversions_deletes_undo_and_redo() {
+    use folio_core::{BlockData, DocPos, DocumentBuffer};
+
+    let mut doc = DocumentBuffer::from_blocks(vec![
+        BlockData::text("Plain paragraph."),
+        BlockData::text("Meet [[Valen|The Captain]] at dawn."),
+        BlockData::code("rust", "let x = [[not_an_entity]];"),
+    ]);
+    doc.check_invariants();
+    assert_eq!(doc.entity_tag_block_count(), 1, "code blocks must not count toward entity_tag_block_count");
+
+    // Convert block 1 into Code -> entity_tag_block_count drops to 0.
+    doc.convert_block_type(1, BlockType::Code, DocPos::new(1, 0));
+    doc.check_invariants();
+    assert_eq!(doc.entity_tag_block_count(), 0);
+
+    // Undo restores block 1 to Text -> count returns to 1.
+    let _ = doc.undo();
+    doc.check_invariants();
+    assert_eq!(doc.entity_tag_block_count(), 1);
+
+    // Insert `[[` in block 0 -> count becomes 2; delete block 1 -> count becomes 1; undo -> 2; redo -> 1.
+    let _ = doc.insert_text(DocPos::new(0, 0), "[[Harbor]] ");
+    doc.check_invariants();
+    assert_eq!(doc.entity_tag_block_count(), 2);
+
+    doc.delete_block(1, DocPos::new(1, 0));
+    doc.check_invariants();
+    assert_eq!(doc.entity_tag_block_count(), 1);
+
+    let _ = doc.undo();
+    doc.check_invariants();
+    assert_eq!(doc.entity_tag_block_count(), 2);
+
+    let _ = doc.redo();
+    doc.check_invariants();
+    assert_eq!(doc.entity_tag_block_count(), 1);
+}
+
+#[test]
+fn ef2_entity_index_never_double_counts_entity_tags_or_screenplay_cues_as_prose_hits() {
+    use folio_core::{BlockData, DocumentBuffer, ScriptElementKind, compute_entity_index_uncached};
+
+    let doc = DocumentBuffer::from_blocks(vec![
+        BlockData::script(ScriptElementKind::SceneHeading, "INT. HARBOR DINER - DAY"),
+        BlockData::script(ScriptElementKind::Character, "MARA (V.O.)"),
+        BlockData::script(ScriptElementKind::Dialogue, "Meet [[Mara]] at [[Harbor Diner|the diner]]."),
+        BlockData::text("Mara waits outside Harbor Diner."),
+    ]);
+    let snap = doc.snapshot();
+    let idx = compute_entity_index_uncached(1, &snap);
+
+    let mara = idx.find_entity("MARA").expect("MARA indexed");
+    assert_eq!(mara.declared_occurrences.len(), 2, "1 Character cue + 1 [[Mara]] tag");
+    assert_eq!(mara.prose_hits.len(), 1, "only plain-prose 'Mara' in block 3");
+    assert_eq!(mara.prose_hits[0].block_idx, 3);
+
+    let harbor = idx.find_entity("HARBOR DINER").expect("HARBOR DINER indexed");
+    assert_eq!(harbor.declared_occurrences.len(), 2, "1 SceneHeading + 1 [[Harbor Diner|the diner]] tag");
+    assert_eq!(harbor.prose_hits.len(), 1, "only plain-prose 'Harbor Diner' in block 3");
+    assert_eq!(harbor.prose_hits[0].block_idx, 3);
+}
+
+#[test]
+fn ef3_typing_bare_entity_tag_and_default_character_autocomplete_never_mutate_metadata_or_undo() {
+    use folio_core::DocPos;
+    use folio_ui::app::AutocompleteTrigger;
+    use folio_ui::doc_widget::{DocumentImeEvent, DocumentSignal};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let doc_path = tmp.path().join("ef3.md");
+    fs::write(&doc_path, "Start.").expect("write doc");
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![doc_path]);
+    let pane_id = app.workspace.focused_pane.0;
+    let doc_id = app.inspect_ui_state().active_doc_id.expect("active doc");
+    let doc_handle = app.documents[&doc_id].doc.clone();
+
+    let _ = app.update(Message::Document(DocumentSignal::Focused { pane_id }));
+    app.set_active_cursor_and_mark(DocPos::new(0, 6), None);
+    let _ = app.update(Message::Document(DocumentSignal::Ime {
+        pane_id,
+        event: DocumentImeEvent::Commit(" [[Valen]]".into()),
+    }));
+    app.flush_background_workers_sync();
+    doc_handle.read(|doc| {
+        assert!(!doc.has_metadata_block(), "EF3: bare [[Valen]] must not create DocumentMetadata");
+        assert_eq!(doc.block_text(0), "Start. [[Valen]]");
+    });
+
+    // Single Undo reverts the entire bare tag commit with zero surprise metadata entries.
+    let _ = app.update(Message::ContextUndo);
+    doc_handle.read(|doc| {
+        assert!(!doc.has_metadata_block());
+        assert_eq!(doc.block_text(0), "Start.");
+    });
+
+    // Typing `[[Rook` + accepting row 0 ("Create as Character") also leaves DocumentMetadata absent.
+    app.set_active_cursor_and_mark(DocPos::new(0, 6), None);
+    let _ = app.update(Message::Document(DocumentSignal::Ime {
+        pane_id,
+        event: DocumentImeEvent::Commit(" [[Rook".into()),
+    }));
+    let _ = app.update(Message::Document(DocumentSignal::CitationTriggerChanged {
+        pane_id,
+        trigger: Some(AutocompleteTrigger::Entity {
+            block_idx: 0,
+            raw_range: 7..13,
+            query: "Rook".into(),
+        }),
+        caret_rect: folio_typo::Rect {
+            x: 80.0,
+            y: 40.0,
+            width: 2.0,
+            height: 18.0,
+        },
+    }));
+    let _ = app.update(Message::AcceptAutocompleteIndex(0));
+    app.flush_background_workers_sync();
+    doc_handle.read(|doc| {
+        assert!(!doc.has_metadata_block(), "EF3: default Character creation must not create DocumentMetadata");
+        assert_eq!(doc.block_text(0), "Start. [[Rook]]");
+    });
+}
+
+#[test]
+fn ef4_semantic_rename_updates_target_while_preserving_custom_display_text_and_atomic_undo() {
+    use folio_ui::app::EntitiesInspectorAction;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let doc_path = tmp.path().join("ef4.md");
+    fs::write(
+        &doc_path,
+        "Meet [[OldName|Custom]] and [[OldName]] here.\n\nOldName waits quietly.",
+    )
+    .expect("write doc");
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![doc_path]);
+    app.flush_background_workers_sync();
+    let doc_id = app.inspect_ui_state().active_doc_id.expect("active doc");
+    let doc_handle = app.documents[&doc_id].doc.clone();
+
+    let _ = app.update(Message::EntitiesInspector(EntitiesInspectorAction::OpenEdit(
+        "OldName".into(),
+    )));
+    let _ = app.update(Message::EntitiesInspector(
+        EntitiesInspectorAction::NameChanged("NewName".into()),
+    ));
+    let _ = app.update(Message::EntitiesInspector(
+        EntitiesInspectorAction::SaveEntity,
+    ));
+    app.flush_background_workers_sync();
+
+    doc_handle.read(|doc| {
+        assert!(!doc.has_metadata_block(), "pure default rename must not inject DocumentMetadata");
+        assert_eq!(
+            doc.block_text(0),
+            "Meet [[NewName|Custom]] and [[NewName]] here.",
+            "EF4: Semantic Rename must update target while preserving Custom display text"
+        );
+        assert_eq!(
+            doc.block_text(1),
+            "OldName waits quietly.",
+            "unchecked plain-prose mention stays untouched"
+        );
+    });
+
+    // Single Undo reverts both tag rewrites cleanly.
+    let _ = app.update(Message::ContextUndo);
+    doc_handle.read(|doc| {
+        assert_eq!(doc.block_text(0), "Meet [[OldName|Custom]] and [[OldName]] here.");
+    });
 }
 

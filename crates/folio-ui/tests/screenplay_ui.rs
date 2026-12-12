@@ -6,16 +6,16 @@
 use folio_cite::{BookmarkCitation, CitationKind, CitationStore, SourceKind};
 use folio_core::{
     BlockComment, BlockData, BlockFlags, DocPos, DocumentBuffer, EditOrigin, Key, KeyStroke,
-    Modifiers, ScriptElementKind, compute_script_index_uncached,
+    Modifiers, ScriptElementKind, compute_entity_index_uncached,
 };
 use folio_spell::{PersonalDictionary, SpellDictionary};
 use folio_typo::{FontLibrary, TypographyConfig, format_eighths_of_page, screenplay_page_body_height_px};
 use folio_ui::app::{
-    AUTOCOMPLETE_POPUP_ID, AutocompleteTrigger, FOCUS_FILTER_BAR_ID, FolioBootConfig, LeftDrawer,
-    Message, RENAME_CHARACTER_MODAL_ID, RIGHT_TAB_SCRIPT_ID, RightDrawer, SCRIPT_RENAME_APPLY_ID,
-    SCRIPT_RENAME_CLEAR_ALL_ID, SCRIPT_RENAME_INPUT_ID, SCRIPT_RENAME_SELECT_ALL_ID,
-    SCRIPT_SUBTAB_CAST_ID, SCRIPT_SUBTAB_LOCATIONS_ID, ScriptInspectorAction, ScriptInspectorTab,
-    WorkerEvent, detect_active_autocomplete_trigger,
+    AUTOCOMPLETE_POPUP_ID, AutocompleteTrigger, EDIT_ENTITY_CLEAR_ALL_ID, EDIT_ENTITY_MODAL_ID,
+    EDIT_ENTITY_NAME_INPUT_ID, EDIT_ENTITY_SAVE_ID, EDIT_ENTITY_SELECT_ALL_ID,
+    ENTITIES_FILTER_ALL_ID, ENTITIES_FILTER_CHARACTERS_ID, ENTITIES_FILTER_LOCATIONS_ID,
+    EntitiesInspectorAction, EntityFilter, FOCUS_FILTER_BAR_ID, FolioBootConfig, LeftDrawer,
+    Message, RIGHT_TAB_ENTITIES_ID, RightDrawer, WorkerEvent, detect_active_autocomplete_trigger,
 };
 use folio_ui::doc_map::{
     DocumentMapBlockKind, DocumentMapCamera, DocumentMapItemVisual, DocumentMapMatches,
@@ -188,18 +188,18 @@ fn script_index_worker_skips_pure_prose_and_indexes_screenplay_edits_live() {
     ]);
 
     assert_eq!(
-        app.services.script_cache.full_sweep_count(),
+        app.services.entity_cache.full_sweep_count(),
         0,
         "pure prose boot must skip ScriptIndexWorker in O(1) with zero sweeps"
     );
-    assert_eq!(app.services.script_cache.incremental_patch_count(), 0);
-    assert!(app.services.script_cache.snapshot().is_empty());
+    assert_eq!(app.services.entity_cache.incremental_patch_count(), 0);
+    assert!(app.services.entity_cache.snapshot().is_empty());
 
     // Editing pure prose must keep zero sweeps/patches.
     app.insert_text_in_active_pane(" More prose.");
     app.flush_background_workers_sync();
-    assert_eq!(app.services.script_cache.full_sweep_count(), 0);
-    assert_eq!(app.services.script_cache.incremental_patch_count(), 0);
+    assert_eq!(app.services.entity_cache.full_sweep_count(), 0);
+    assert_eq!(app.services.entity_cache.incremental_patch_count(), 0);
 
     // Adding screenplay blocks wakes ScriptIndexWorker and matches uncached differential oracle.
     let doc_id = app.inspect_ui_state().active_doc_id.expect("active doc");
@@ -224,12 +224,12 @@ fn script_index_worker_skips_pure_prose_and_indexes_screenplay_edits_live() {
     });
     app.flush_background_workers_sync();
 
-    let live = app.services.script_cache.snapshot();
-    let expected = compute_script_index_uncached(doc_id.0, &shared_doc.snapshot());
+    let live = app.services.entity_cache.snapshot();
+    let expected = compute_entity_index_uncached(doc_id.0, &shared_doc.snapshot());
     assert_eq!(live.doc_id, doc_id.0);
     assert_eq!(live.characters, expected.characters);
     assert_eq!(live.locations, expected.locations);
-    assert!(app.services.script_cache.revision() >= 1);
+    assert!(app.services.entity_cache.revision() >= 1);
     app.services.check_invariants();
 }
 
@@ -238,7 +238,7 @@ fn focus_filter_bar_reads_speaker_line_count_from_script_cache() {
     ensure_cpu_simulator_backend();
     let (mut app, _dir) = boot_test_app_with_blocks(sample_screenplay_blocks());
     let _ = app.update(Message::SetFocusFilter(
-        folio_ui::FocusFilter::Speaker {
+        folio_ui::FocusFilter::Entity {
             canonical_name: "ELIAS".into(),
         },
     ));
@@ -253,8 +253,8 @@ fn focus_filter_bar_reads_speaker_line_count_from_script_cache() {
         "focus filter bar must render when SpeakerFocus is active"
     );
     assert!(
-        sim.find("ELIAS (2 lines)").is_ok(),
-        "focus filter bar must display ELIAS (2 lines) from ScriptIndexCache"
+        sim.find("ELIAS (5 mentions)").is_ok(),
+        "focus filter bar must display ELIAS (5 mentions) from EntityIndexCache"
     );
 }
 
@@ -482,7 +482,7 @@ fn citation_autocomplete_still_works_inside_screenplay_dialogue_block() {
 
     // WorkerEvent::ScriptIndexUpdated must NOT disturb an open Citation autocomplete.
     let doc_id = app.inspect_ui_state().active_doc_id.expect("active doc");
-    let _ = app.update(Message::Worker(WorkerEvent::ScriptIndexUpdated {
+    let _ = app.update(Message::Worker(WorkerEvent::EntityIndexUpdated {
         doc_id: doc_id.0,
         revision: 99,
     }));
@@ -678,7 +678,7 @@ fn right_drawer_script_tab_is_absent_on_prose_and_appears_automatically_for_scre
         BlockData::text("No screenplay blocks here."),
     ]);
 
-    // Open right panel on pure prose document -> "right-tab-script" MUST NOT render!
+    // Open right panel on pure prose document -> unified "right-tab-entities" is ALWAYS present!
     let _ = app.update(Message::ToggleRightPanel);
     {
         let mut sim = Simulator::with_size(
@@ -687,25 +687,25 @@ fn right_drawer_script_tab_is_absent_on_prose_and_appears_automatically_for_scre
             app.view(),
         );
         assert!(
-            sim.find(iced_test::selector::id(RIGHT_TAB_SCRIPT_ID)).is_err(),
-            "pure prose document must NOT show `{RIGHT_TAB_SCRIPT_ID}` tab"
+            sim.find(iced_test::selector::id(RIGHT_TAB_ENTITIES_ID)).is_ok(),
+            "pure prose document must show unified `{RIGHT_TAB_ENTITIES_ID}` tab"
         );
         assert!(sim.find(iced_test::selector::id("inspector-tab-citations")).is_ok());
     }
 
-    // Even if settings persisted RightDrawer::Script, pure prose falls back to Citations body.
-    app.settings.right_drawer_tab = RightDrawer::Script;
+    // Selecting RightDrawer::Entities on prose renders the Entities Inspector without screenplay timing.
+    let _ = app.update(Message::SelectRightDrawer(RightDrawer::Entities));
     {
         let mut sim = Simulator::with_size(
             IcedSettings::default(),
             Size::new(1280.0, 800.0),
             app.view(),
         );
-        assert!(sim.find(iced_test::selector::id(RIGHT_TAB_SCRIPT_ID)).is_err());
-        assert!(sim.find("This document").is_ok());
+        assert!(sim.find(iced_test::selector::id(ENTITIES_FILTER_ALL_ID)).is_ok());
+        assert!(sim.find("scenes").is_err());
     }
 
-    // Promote block 1 to SceneHeading -> "right-tab-script" appears automatically!
+    // Promote block 1 to SceneHeading -> Entities tab now includes screenplay timing stats!
     let pane = app.workspace.focused_pane;
     let _ = app.update(Message::BlockMenuConvert(
         pane,
@@ -721,8 +721,8 @@ fn right_drawer_script_tab_is_absent_on_prose_and_appears_automatically_for_scre
             app.view(),
         );
         assert!(
-            sim.find(iced_test::selector::id(RIGHT_TAB_SCRIPT_ID)).is_ok(),
-            "`{RIGHT_TAB_SCRIPT_ID}` must appear once script_block_count > 0"
+            sim.find(iced_test::selector::id(RIGHT_TAB_ENTITIES_ID)).is_ok(),
+            "`{RIGHT_TAB_ENTITIES_ID}` remains visible with screenplay blocks"
         );
     }
 }
@@ -732,12 +732,12 @@ fn script_inspector_cast_activates_speaker_focus_and_locations_cycle_scenes() {
     ensure_cpu_simulator_backend();
     let (mut app, _dir) = boot_test_app_with_blocks(sample_screenplay_blocks());
 
-    // Open Script Inspector via Command Palette command OpenScriptInspector.
+    // Open Entities Inspector via Command Palette command OpenEntitiesInspector.
     let _ = app.update(Message::Palette(PaletteMessage::Execute(
-        PaletteCommandId::OpenScriptInspector,
+        PaletteCommandId::OpenEntitiesInspector,
     )));
     assert!(app.inspect_ui_state().panels.right_panel_open);
-    assert_eq!(app.inspect_ui_state().right_drawer_tab, RightDrawer::Script);
+    assert_eq!(app.inspect_ui_state().right_drawer_tab, RightDrawer::Entities);
 
     {
         let mut sim = Simulator::with_size(
@@ -745,19 +745,20 @@ fn script_inspector_cast_activates_speaker_focus_and_locations_cycle_scenes() {
             Size::new(1280.0, 800.0),
             app.view(),
         );
-        assert!(sim.find(iced_test::selector::id(RIGHT_TAB_SCRIPT_ID)).is_ok());
-        assert!(sim.find(iced_test::selector::id(SCRIPT_SUBTAB_CAST_ID)).is_ok());
-        assert!(sim.find(iced_test::selector::id(SCRIPT_SUBTAB_LOCATIONS_ID)).is_ok());
+        assert!(sim.find(iced_test::selector::id(RIGHT_TAB_ENTITIES_ID)).is_ok());
+        assert!(sim.find(iced_test::selector::id(ENTITIES_FILTER_CHARACTERS_ID)).is_ok());
+        assert!(sim.find(iced_test::selector::id(ENTITIES_FILTER_LOCATIONS_ID)).is_ok());
         assert!(sim.find("ELIAS").is_ok());
         assert!(sim.find("MARA").is_ok());
         assert!(
             sim.find("Rebuild").is_err(),
-            "Script Inspector must NEVER render a manual Rebuild button"
+            "Entities Inspector must NEVER render a manual Rebuild button"
         );
     }
 
-    // Clicking Cast row activates SpeakerFocus and shows focus-filter-bar!
-    click_id(&mut app, "script-cast-row-0");
+    // Filter to Characters and click Focus on ELIAS (index 0) -> activates Entity Focus Pass!
+    click_id(&mut app, ENTITIES_FILTER_CHARACTERS_ID);
+    click_id(&mut app, "entity-focus-0");
     {
         let mut sim = Simulator::with_size(
             IcedSettings::default(),
@@ -766,13 +767,13 @@ fn script_inspector_cast_activates_speaker_focus_and_locations_cycle_scenes() {
         );
         assert!(
             sim.find(iced_test::selector::id(FOCUS_FILTER_BAR_ID)).is_ok(),
-            "clicking Cast row must activate SpeakerFocus and show `{FOCUS_FILTER_BAR_ID}`"
+            "clicking Focus must activate Entity Focus Pass and show `{FOCUS_FILTER_BAR_ID}`"
         );
-        assert!(sim.find("ELIAS (2 lines)").is_ok());
+        assert!(sim.find("ELIAS (5 mentions)").is_ok());
     }
 
-    // Switch to Locations tab via segmented control.
-    click_id(&mut app, SCRIPT_SUBTAB_LOCATIONS_ID);
+    // Switch to Locations filter via segmented control.
+    click_id(&mut app, ENTITIES_FILTER_LOCATIONS_ID);
     {
         let mut sim = Simulator::with_size(
             IcedSettings::default(),
@@ -783,30 +784,29 @@ fn script_inspector_cast_activates_speaker_focus_and_locations_cycle_scenes() {
         assert!(sim.find("HARBOR DOCK").is_ok());
     }
 
-    // COFFEE SHOP has 2 scenes: block 1 (INT.) and block 14 (EXT.). Clicking cycles 1 -> 14 -> 1!
-    click_id(&mut app, "script-location-row-0");
+    // Select COFFEE SHOP (index 0) and click its 2 occurrence jump rows (block 1 and block 14)!
+    click_id(&mut app, "entity-row-0");
+    click_id(&mut app, "entity-occ-0");
     assert_eq!(app.active_tab_cursor_and_mark().expect("cursor").0.block, 1);
-    click_id(&mut app, "script-location-row-0");
+    click_id(&mut app, "entity-occ-1");
     assert_eq!(app.active_tab_cursor_and_mark().expect("cursor").0.block, 14);
-    click_id(&mut app, "script-location-row-0");
-    assert_eq!(app.active_tab_cursor_and_mark().expect("cursor").0.block, 1);
 }
 
 // =========================================================================
-// 5. S5: Semantic Change Character Name (opt-in Action mentions + atomic Undo)
+// 5. S5 / E4: Semantic Rename via EditEntity modal (opt-in prose/Action mentions + atomic Undo)
 // =========================================================================
 
 #[test]
 fn semantic_character_rename_preserves_extensions_leaves_dialogue_and_unchecked_action_untouched() {
     ensure_cpu_simulator_backend();
     let (mut app, _dir) = boot_test_app_with_blocks(sample_screenplay_blocks());
-    let _ = app.update(Message::SelectRightDrawer(RightDrawer::Script));
-    let _ = app.update(Message::ScriptInspector(
-        ScriptInspectorAction::SetSubtab(ScriptInspectorTab::Cast),
+    let _ = app.update(Message::SelectRightDrawer(RightDrawer::Entities));
+    let _ = app.update(Message::EntitiesInspector(
+        EntitiesInspectorAction::SetFilter(EntityFilter::Category(folio_core::EntityCategory::Character)),
     ));
 
-    // Open centered Change Character Name modal for ELIAS (index 0 in sorted cast).
-    click_id(&mut app, "script-cast-rename-0");
+    // Open centered Edit Entity modal for ELIAS (index 0 in Characters filter).
+    click_id(&mut app, "entity-edit-0");
     {
         let mut sim = Simulator::with_size(
             IcedSettings::default(),
@@ -814,12 +814,12 @@ fn semantic_character_rename_preserves_extensions_leaves_dialogue_and_unchecked_
             app.view(),
         );
         assert!(
-            sim.find(iced_test::selector::id("rename-character-modal")).is_ok(),
-            "clicking Rename in Cast must open the centered `rename-character-modal` overlay"
+            sim.find(iced_test::selector::id(EDIT_ENTITY_MODAL_ID)).is_ok(),
+            "clicking Edit in Entities Inspector must open the centered `{EDIT_ENTITY_MODAL_ID}` overlay"
         );
-        assert!(sim.find("Change Character Name").is_ok());
-        assert!(sim.find(iced_test::selector::id(SCRIPT_RENAME_INPUT_ID)).is_ok());
-        assert!(sim.find(iced_test::selector::id(SCRIPT_RENAME_APPLY_ID)).is_ok());
+        assert!(sim.find("Edit Entity").is_ok());
+        assert!(sim.find(iced_test::selector::id(EDIT_ENTITY_NAME_INPUT_ID)).is_ok());
+        assert!(sim.find(iced_test::selector::id(EDIT_ENTITY_SAVE_ID)).is_ok());
     }
 
     // Escape dismisses the modal cleanly without modifying the document.
@@ -855,17 +855,17 @@ fn semantic_character_rename_preserves_extensions_leaves_dialogue_and_unchecked_
             app.view(),
         );
         assert!(
-            sim.find(iced_test::selector::id("rename-character-modal")).is_err(),
-            "Escape must dismiss `rename-character-modal`"
+            sim.find(iced_test::selector::id(EDIT_ENTITY_MODAL_ID)).is_err(),
+            "Escape must dismiss `{EDIT_ENTITY_MODAL_ID}`"
         );
     }
 
-    // Re-open modal and type new name "JONAH" WITHOUT checking any Action mentions.
-    click_id(&mut app, "script-cast-rename-0");
-    let _ = app.update(Message::ScriptInspector(
-        ScriptInspectorAction::RenameInputChanged("Jonah".into()),
+    // Re-open modal and type new name "JONAH" WITHOUT checking any prose/Action mentions.
+    click_id(&mut app, "entity-edit-0");
+    let _ = app.update(Message::EntitiesInspector(
+        EntitiesInspectorAction::NameChanged("Jonah".into()),
     ));
-    click_id(&mut app, SCRIPT_RENAME_APPLY_ID);
+    click_id(&mut app, EDIT_ENTITY_SAVE_ID);
     app.flush_background_workers_sync();
     {
         let mut sim = Simulator::with_size(
@@ -874,8 +874,8 @@ fn semantic_character_rename_preserves_extensions_leaves_dialogue_and_unchecked_
             app.view(),
         );
         assert!(
-            sim.find(iced_test::selector::id("rename-character-modal")).is_err(),
-            "Apply Rename must close `rename-character-modal`"
+            sim.find(iced_test::selector::id(EDIT_ENTITY_MODAL_ID)).is_err(),
+            "Save must close `{EDIT_ENTITY_MODAL_ID}`"
         );
     }
 
@@ -908,15 +908,15 @@ fn semantic_character_rename_updates_checked_opt_in_action_mentions_atomically_a
         "right panel starts closed"
     );
 
-    // Place caret on ELIAS's Dialogue (block 4) and run Command Palette "Change Character Name...".
+    // Place caret on ELIAS's Dialogue (block 4) and run Command Palette "Edit or Rename Entity...".
     // It must open the centered modal directly WITHOUT forcing the right sidebar open!
     app.set_active_cursor_and_mark(DocPos::new(4, 0), None);
     let _ = app.update(Message::Palette(PaletteMessage::Execute(
-        PaletteCommandId::RenameCharacter,
+        PaletteCommandId::EditEntity,
     )));
     assert!(
         !app.inspect_ui_state().panels.right_panel_open,
-        "Command Palette RenameCharacter must open modal without forcing right sidebar open"
+        "Command Palette EditEntity must open modal without forcing right sidebar open"
     );
     {
         let mut sim = Simulator::with_size(
@@ -925,19 +925,19 @@ fn semantic_character_rename_updates_checked_opt_in_action_mentions_atomically_a
             app.view(),
         );
         assert!(
-            sim.find(iced_test::selector::id("rename-character-modal")).is_ok(),
-            "Command Palette RenameCharacter must open centered `rename-character-modal`"
+            sim.find(iced_test::selector::id(EDIT_ENTITY_MODAL_ID)).is_ok(),
+            "Command Palette EditEntity must open centered `{EDIT_ENTITY_MODAL_ID}`"
         );
     }
 
     // Opt in to Action block 2, rename ELIAS -> JONAH, apply.
-    let _ = app.update(Message::ScriptInspector(
-        ScriptInspectorAction::ToggleActionMention(2),
+    let _ = app.update(Message::EntitiesInspector(
+        EntitiesInspectorAction::ToggleProseMention(2),
     ));
-    let _ = app.update(Message::ScriptInspector(
-        ScriptInspectorAction::RenameInputChanged("JONAH".into()),
+    let _ = app.update(Message::EntitiesInspector(
+        EntitiesInspectorAction::NameChanged("JONAH".into()),
     ));
-    let _ = app.update(Message::ScriptInspector(ScriptInspectorAction::ApplyRename));
+    let _ = app.update(Message::EntitiesInspector(EntitiesInspectorAction::SaveEntity));
     app.flush_background_workers_sync();
 
     let blocks = app.inspect_ui_state().active_doc_blocks;
@@ -972,10 +972,10 @@ fn rename_character_modal_select_all_and_clear_toggle_multiple_action_mentions()
         BlockData::script(ScriptElementKind::Action, "MARA raises the lantern."),
     ]);
 
-    let _ = app.update(Message::ScriptInspector(ScriptInspectorAction::OpenRename(
+    let _ = app.update(Message::EntitiesInspector(EntitiesInspectorAction::OpenEdit(
         "MARA".into(),
     )));
-    assert!(app.is_rename_character_modal_open());
+    assert!(app.is_edit_entity_modal_open());
     {
         let mut sim = Simulator::with_size(
             IcedSettings::default(),
@@ -983,30 +983,30 @@ fn rename_character_modal_select_all_and_clear_toggle_multiple_action_mentions()
             app.view(),
         );
         assert!(
-            sim.find(iced_test::selector::id(RENAME_CHARACTER_MODAL_ID))
+            sim.find(iced_test::selector::id(EDIT_ENTITY_MODAL_ID))
                 .is_ok()
         );
         assert!(
-            sim.find(iced_test::selector::id(SCRIPT_RENAME_SELECT_ALL_ID))
+            sim.find(iced_test::selector::id(EDIT_ENTITY_SELECT_ALL_ID))
                 .is_ok(),
-            "modal must offer Select all when > 1 Action mention exists"
+            "modal must offer Select all when > 1 prose/Action mention exists"
         );
         assert!(
-            sim.find(iced_test::selector::id(SCRIPT_RENAME_CLEAR_ALL_ID))
+            sim.find(iced_test::selector::id(EDIT_ENTITY_CLEAR_ALL_ID))
                 .is_ok(),
-            "modal must offer Clear when > 1 Action mention exists"
+            "modal must offer Clear when > 1 prose/Action mention exists"
         );
     }
 
     // Select all -> Clear -> Select all -> rename MARA -> CLARA.
-    click_id(&mut app, SCRIPT_RENAME_SELECT_ALL_ID);
-    click_id(&mut app, SCRIPT_RENAME_CLEAR_ALL_ID);
-    click_id(&mut app, SCRIPT_RENAME_SELECT_ALL_ID);
-    let _ = app.update(Message::ScriptInspector(
-        ScriptInspectorAction::RenameInputChanged("CLARA".into()),
+    click_id(&mut app, EDIT_ENTITY_SELECT_ALL_ID);
+    click_id(&mut app, EDIT_ENTITY_CLEAR_ALL_ID);
+    click_id(&mut app, EDIT_ENTITY_SELECT_ALL_ID);
+    let _ = app.update(Message::EntitiesInspector(
+        EntitiesInspectorAction::NameChanged("CLARA".into()),
     ));
-    click_id(&mut app, SCRIPT_RENAME_APPLY_ID);
-    assert!(!app.is_rename_character_modal_open());
+    click_id(&mut app, EDIT_ENTITY_SAVE_ID);
+    assert!(!app.is_edit_entity_modal_open());
 
     let blocks = app.inspect_ui_state().active_doc_blocks;
     assert_eq!(blocks[1].1, "CLARA steps onto the dock.");
@@ -1017,15 +1017,15 @@ fn rename_character_modal_select_all_and_clear_toggle_multiple_action_mentions()
 #[test]
 fn worker_event_script_index_updated_coalesces_per_doc_id() {
     let burst = vec![
-        WorkerEvent::ScriptIndexUpdated {
+        WorkerEvent::EntityIndexUpdated {
             doc_id: 1,
             revision: 2,
         },
-        WorkerEvent::ScriptIndexUpdated {
+        WorkerEvent::EntityIndexUpdated {
             doc_id: 2,
             revision: 5,
         },
-        WorkerEvent::ScriptIndexUpdated {
+        WorkerEvent::EntityIndexUpdated {
             doc_id: 1,
             revision: 9,
         },
@@ -1034,11 +1034,11 @@ fn worker_event_script_index_updated_coalesces_per_doc_id() {
     assert_eq!(
         coalesced,
         vec![
-            WorkerEvent::ScriptIndexUpdated {
+            WorkerEvent::EntityIndexUpdated {
                 doc_id: 1,
                 revision: 9,
             },
-            WorkerEvent::ScriptIndexUpdated {
+            WorkerEvent::EntityIndexUpdated {
                 doc_id: 2,
                 revision: 5,
             },
@@ -1060,7 +1060,7 @@ fn script_autocomplete_details_filtering_selection_clamp_modal_guard_and_live_re
         BlockData::script(ScriptElementKind::Character, "MARA"),
         BlockData::script(ScriptElementKind::Dialogue, "Solo."),
     ]);
-    let snap2 = compute_script_index_uncached(1, &two_speakers.snapshot());
+    let snap2 = compute_entity_index_uncached(1, &two_speakers.snapshot());
     let empty_cands = build_script_candidates(
         &AutocompleteTrigger::CharacterName {
             block_idx: 6,
@@ -1089,7 +1089,7 @@ fn script_autocomplete_details_filtering_selection_clamp_modal_guard_and_live_re
         BlockData::script(ScriptElementKind::Character, "MARA"),
         BlockData::script(ScriptElementKind::Dialogue, "Only."),
     ]);
-    let snap1 = compute_script_index_uncached(1, &one_speaker.snapshot());
+    let snap1 = compute_entity_index_uncached(1, &one_speaker.snapshot());
     let solo_cands = build_script_candidates(
         &AutocompleteTrigger::CharacterName {
             block_idx: 2,
@@ -1145,9 +1145,9 @@ fn script_autocomplete_modal_guard_selection_preservation_and_live_refresh() {
     app.set_active_cursor_and_mark(DocPos::new(5, 0), None);
     type_str(&mut app, "A");
     app.flush_background_workers_sync();
-    let _ = app.update(Message::Worker(WorkerEvent::ScriptIndexUpdated {
+    let _ = app.update(Message::Worker(WorkerEvent::EntityIndexUpdated {
         doc_id: doc_id.0,
-        revision: app.services.script_cache.revision(),
+        revision: app.services.entity_cache.revision(),
     }));
     let (sel0, items0) = app.active_autocomplete_snapshot().expect("items containing A");
     assert_eq!(items0.len(), 3, "expected A, ELIAS, MARA, got {items0:?}");
@@ -1158,7 +1158,7 @@ fn script_autocomplete_modal_guard_selection_preservation_and_live_refresh() {
     assert_eq!(app.active_autocomplete_snapshot().expect("open").0, 2);
 
     // Refresh with WRONG doc_id must leave selection and items untouched.
-    let _ = app.update(Message::Worker(WorkerEvent::ScriptIndexUpdated {
+    let _ = app.update(Message::Worker(WorkerEvent::EntityIndexUpdated {
         doc_id: doc_id.0 + 999,
         revision: 99,
     }));
@@ -1170,9 +1170,9 @@ fn script_autocomplete_modal_guard_selection_preservation_and_live_refresh() {
         d.delete_blocks(&[1, 2, 3, 4], DocPos::new(1, 0));
     });
     app.flush_background_workers_sync();
-    let _ = app.update(Message::Worker(WorkerEvent::ScriptIndexUpdated {
+    let _ = app.update(Message::Worker(WorkerEvent::EntityIndexUpdated {
         doc_id: doc_id.0,
-        revision: app.services.script_cache.revision(),
+        revision: app.services.entity_cache.revision(),
     }));
     let (sel_after, items_after) = app
         .active_autocomplete_snapshot()
@@ -1194,9 +1194,9 @@ fn script_autocomplete_modal_guard_selection_preservation_and_live_refresh() {
     send_key(&mut app, Key::Backspace);
     type_str(&mut app, "A");
     app.flush_background_workers_sync();
-    let _ = app.update(Message::Worker(WorkerEvent::ScriptIndexUpdated {
+    let _ = app.update(Message::Worker(WorkerEvent::EntityIndexUpdated {
         doc_id: doc_id.0,
-        revision: app.services.script_cache.revision(),
+        revision: app.services.entity_cache.revision(),
     }));
     send_key(&mut app, Key::ArrowDown);
     send_key(&mut app, Key::ArrowDown);
@@ -1257,22 +1257,22 @@ fn rename_character_modal_blocks_script_and_citation_autocomplete() {
     ]);
 
     let focused_pane = app.inspect_ui_state().focused_pane.0;
-    let _ = app.update(Message::ScriptInspector(ScriptInspectorAction::OpenRename(
+    let _ = app.update(Message::EntitiesInspector(EntitiesInspectorAction::OpenEdit(
         "ELIAS".into(),
     )));
-    assert!(app.is_rename_character_modal_open());
+    assert!(app.is_edit_entity_modal_open());
 
-    // Even when editor focus and typing or citation triggers arrive while RenameCharacter is open,
+    // Even when editor focus and typing or citation triggers arrive while EditEntity is open,
     // `ActiveOverlay::is_window_modal()` must block autocomplete and preserve the modal.
     app.set_active_cursor_and_mark(DocPos::new(5, 0), None);
     type_str(&mut app, "M");
     assert!(
         app.active_autocomplete_snapshot().is_none(),
-        "RenameCharacter modal must block script autocomplete from opening"
+        "EditEntity modal must block script autocomplete from opening"
     );
     assert!(
-        app.is_rename_character_modal_open(),
-        "script autocomplete trigger must not clobber RenameCharacter modal"
+        app.is_edit_entity_modal_open(),
+        "script autocomplete trigger must not clobber EditEntity modal"
     );
 
     let _ = app.update(Message::Document(
@@ -1293,15 +1293,15 @@ fn rename_character_modal_blocks_script_and_citation_autocomplete() {
     ));
     assert!(
         app.active_autocomplete_snapshot().is_none(),
-        "RenameCharacter modal must block citation autocomplete from opening"
+        "EditEntity modal must block citation autocomplete from opening"
     );
     assert!(
-        app.is_rename_character_modal_open(),
-        "citation autocomplete trigger must not clobber RenameCharacter modal"
+        app.is_edit_entity_modal_open(),
+        "citation autocomplete trigger must not clobber EditEntity modal"
     );
 
-    let _ = app.update(Message::ScriptInspector(
-        ScriptInspectorAction::CancelRename,
+    let _ = app.update(Message::EntitiesInspector(
+        EntitiesInspectorAction::CancelEdit,
     ));
-    assert!(!app.is_rename_character_modal_open());
+    assert!(!app.is_edit_entity_modal_open());
 }

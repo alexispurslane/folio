@@ -389,7 +389,10 @@ pub(super) fn compute_hover_update(
     };
     let citation = cit_changed.then_some(next_cit);
 
-    let next_target = find_hovered_link(&view.visible_links, pos).map(|l| l.target);
+    let next_target = find_hovered_link(&view.visible_links, pos).map(|l| match l.kind {
+        crate::render_list::VisibleLinkKind::Link => l.target,
+        crate::render_list::VisibleLinkKind::Entity => format!("Entity: {}", l.target),
+    });
     let link = (next_target != view.hover.link).then_some(next_target);
 
     HoverUpdate {

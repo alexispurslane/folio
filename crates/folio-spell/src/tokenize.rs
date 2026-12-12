@@ -143,7 +143,9 @@ fn collect_merged_skip_intervals(raw: &str) -> Vec<Range<usize>> {
             | InlineKind::Image { .. } => {
                 skip.push(sp.raw_range.clone());
             }
-            InlineKind::Link { .. } | InlineKind::Underline => {
+            InlineKind::Link { .. }
+            | InlineKind::EntityTag { .. }
+            | InlineKind::Underline => {
                 if sp.raw_range.start < sp.content_range.start {
                     skip.push(sp.raw_range.start..sp.content_range.start);
                 }

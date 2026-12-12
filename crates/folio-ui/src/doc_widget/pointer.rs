@@ -27,6 +27,7 @@ pub(crate) struct LeftPressOutcome {
 /// Outcome from completing a left mouse release on the document canvas.
 pub(crate) enum LeftReleaseOutcome {
     LinkActivated(String),
+    EntityActivated(String),
     BlockSelectionMenu(usize),
     SelectionChanged,
     None,
@@ -233,7 +234,14 @@ pub(crate) fn apply_drag_move(
 
 pub(crate) fn finish_drag_selection(tab: &mut LiveTabModel) -> LeftReleaseOutcome {
     if let Some((link_rect, _)) = tab.pending_link_click.take() {
-        return LeftReleaseOutcome::LinkActivated(link_rect.target);
+        return match link_rect.kind {
+            crate::render_list::VisibleLinkKind::Link => {
+                LeftReleaseOutcome::LinkActivated(link_rect.target)
+            }
+            crate::render_list::VisibleLinkKind::Entity => {
+                LeftReleaseOutcome::EntityActivated(link_rect.target)
+            }
+        };
     }
     if tab.drag_selection.take().is_none() {
         return LeftReleaseOutcome::None;

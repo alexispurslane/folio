@@ -51,12 +51,12 @@ pub struct GpuQuad {
     pub _pad: [u32; 3],
 }
 
-/// Ephemeral per-pane canvas focus filter isolating one screenplay speaker or block flag set.
+/// Ephemeral per-pane canvas focus filter isolating one indexed entity or block flag set.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum FocusFilter {
     #[default]
     None,
-    Speaker {
+    Entity {
         canonical_name: String,
     },
     Flags(BlockFlags),
@@ -192,13 +192,22 @@ pub struct VisibleCitationRect {
     pub height: f32,
 }
 
-/// Viewport geometry for one unfocused inline link span (Markdown link or autolink), used for
-/// pointer hover previews and direct single-click navigation.
+/// Semantic target kind for an unfocused clickable inline span on the document canvas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VisibleLinkKind {
+    #[default]
+    Link,
+    Entity,
+}
+
+/// Viewport geometry for one unfocused inline link or entity tag span, used for pointer hover
+/// previews and direct single-click navigation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VisibleLinkRect {
     pub block_idx: usize,
     pub raw_range: Range<usize>,
     pub target: String,
+    pub kind: VisibleLinkKind,
     pub x: f32,
     pub y: f32,
     pub width: f32,
@@ -390,11 +399,12 @@ pub struct LocalCitationRect {
     pub height: f32,
 }
 
-/// Block-local inline link bounding box in logical pixels relative to `(origin_x, origin_y)`.
+/// Block-local inline link or entity tag bounding box in logical pixels relative to `(origin_x, origin_y)`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LocalLinkRect {
     pub raw_range: Range<usize>,
     pub target: String,
+    pub kind: VisibleLinkKind,
     pub x: f32,
     pub y: f32,
     pub width: f32,

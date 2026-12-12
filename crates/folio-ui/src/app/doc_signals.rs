@@ -43,6 +43,10 @@ impl FolioApp {
             DocumentSignal::LinkActivated { pane_id, target } => {
                 self.handle_link_activated(PaneId(pane_id), &target)
             }
+            DocumentSignal::EntityActivated {
+                pane_id,
+                entity_name,
+            } => self.inspect_entity_from_canvas(PaneId(pane_id), &entity_name),
             DocumentSignal::BlockDragMoved { window_y, .. } => {
                 self.update(Message::BlockDragMove(window_y))
             }
@@ -440,6 +444,9 @@ impl FolioApp {
         match outcome {
             LeftReleaseOutcome::LinkActivated(target) => {
                 self.handle_link_activated(pane_id, &target)
+            }
+            LeftReleaseOutcome::EntityActivated(entity_name) => {
+                self.inspect_entity_from_canvas(pane_id, &entity_name)
             }
             LeftReleaseOutcome::BlockSelectionMenu(anchor_block) => {
                 self.handle_block_selection_menu_requested(pane_id, anchor_block)
