@@ -34,6 +34,11 @@ impl FolioApp {
         self.open_path_in_pane(pane, path)
     }
 
+    /// Enables or disables message-routed typing (`DocumentSignal::KeyStroke`) for A/B benchmarks and parity tests.
+    pub fn set_message_typing_for_test(&mut self, enabled: bool) {
+        self.input.message_typing = enabled;
+    }
+
     /// Seeds visible link rectangles on the active tab model for headless simulator click/hover tests.
     pub fn set_visible_links_for_tests(&mut self, links: Vec<crate::render_list::VisibleLinkRect>) {
         if let Some(tab_arc) = self.active_tab_model()

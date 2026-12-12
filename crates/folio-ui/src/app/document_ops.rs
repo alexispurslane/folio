@@ -586,6 +586,9 @@ impl FolioApp {
             DocumentSignal::AppCommand { pane_id, command } => {
                 self.handle_app_command(PaneId(pane_id), command)
             }
+            DocumentSignal::KeyStroke { pane_id, stroke } => {
+                self.handle_key_stroke_signal(PaneId(pane_id), stroke)
+            }
         }
     }
 
@@ -681,7 +684,7 @@ impl FolioApp {
         Task::none()
     }
 
-    fn handle_document_mutated(
+    pub(super) fn handle_document_mutated(
         &mut self,
         id: DocId,
         word_count: usize,
@@ -710,7 +713,7 @@ impl FolioApp {
         Task::none()
     }
 
-    fn handle_app_command(&mut self, pid: PaneId, command: EditorCommand) -> Task<Message> {
+    pub(super) fn handle_app_command(&mut self, pid: PaneId, command: EditorCommand) -> Task<Message> {
         match command {
             EditorCommand::SaveFile => self.save_active_document(false),
             EditorCommand::SaveFileAs => self.save_active_document(true),

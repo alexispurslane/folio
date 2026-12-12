@@ -1293,6 +1293,95 @@ impl FolioApp {
             (0, None)
         })
     }
+
+    pub(super) fn handle_key_stroke_signal(
+        &mut self,
+        pane_id: PaneId,
+        stroke: folio_core::KeyStroke,
+    ) -> Task<Message> {
+        use crate::doc_widget::{
+            KeyStrokeEnv, KeyStrokeResult, execute_key_stroke, trace_keystroke_applied,
+        };
+        let Some((_, tab_arc)) = self.active_tab_entry_and_model(pane_id) else {
+            return Task::none();
+        };
+        let ac_open = self
+            .overlay
+            .as_autocomplete()
+            .is_some_and(|a| a.pane_id == pane_id);
+        let result = {
+            let Ok(mut tab) = tab_arc.lock() else {
+                return Task::none();
+            };
+            let mut env = KeyStrokeEnv {
+                services: &self.services,
+                typo: &self.typo,
+                viewport_width: tab.last_viewport_width,
+                autocomplete_open: ac_open,
+                spellcheck_enabled: self.settings.spellcheck_enabled,
+                typewriter_scroll: self.settings.typewriter_scroll,
+                clipboard: None,
+                clipboard_write: None,
+            };
+            execute_key_stroke(&mut tab, stroke, &mut env)
+        };
+        let task = match result {
+            KeyStrokeResult::IsearchHandled { isearch_query } => {
+                self.input.active_prefix = None;
+                self.input.active_isearch = isearch_query;
+                Task::none()
+            }
+            KeyStrokeResult::Applied(summary) => {
+                let mut tasks = Vec::new();
+                if self.spelling.focused_issue.is_some() {
+                    self.spelling.focused_issue = None;
+                }
+                if summary.cleared_block_sel {
+                    self.overlay.close_block_menu();
+                }
+                if summary.selection_changed {
+                    self.sync_selection_toolbar_on_change();
+                }
+                if let Some(command) = summary.app_cmd {
+                    tasks.push(self.handle_app_command(pane_id, command));
+                }
+                if summary.had_prefix != summary.now_prefix
+                    || summary.had_isearch != summary.isearch_q.is_some()
+                    || summary.isearch_q.is_some()
+                {
+                    if summary.now_prefix.is_some() {
+                        self.overlay.close_autocomplete();
+                    }
+                    self.input.active_prefix = summary.now_prefix;
+                    self.input.active_isearch = summary.isearch_q;
+                }
+                if let Some(trigger) = summary.trigger_update {
+                    if let Some(trig) = trigger {
+                        tasks.push(self.open_or_update_autocomplete(
+                            pane_id,
+                            trig,
+                            summary.caret_rect,
+                        ));
+                    } else {
+                        self.overlay.close_autocomplete();
+                    }
+                }
+                if let Some(m) = summary.mutation {
+                    tasks.push(self.handle_document_mutated(
+                        DocId(m.doc_id),
+                        m.word_count,
+                        m.block_count,
+                    ));
+                }
+                if let Some(clip_text) = summary.clipboard_write {
+                    tasks.push(iced::clipboard::write(clip_text));
+                }
+                Task::batch(tasks)
+            }
+        };
+        trace_keystroke_applied();
+        task
+    }
 }
 
 fn apply_paste_to_tab(

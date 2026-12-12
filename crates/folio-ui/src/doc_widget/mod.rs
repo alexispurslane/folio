@@ -7,9 +7,13 @@
 
 mod geometry;
 mod input;
+mod keystroke;
 
 pub(crate) use geometry::{check_trigger, is_buffer_mutating_command};
-pub(crate) use input::{accept_active_word_ghost_in_tab, insert_text_at_cursor};
+pub(crate) use keystroke::{
+    KeyStrokeEnv, KeyStrokeResult, accept_active_word_ghost_in_tab, execute_key_stroke,
+    insert_text_at_cursor, trace_keystroke_applied,
+};
 
 use crate::render_list::{
     CitationFrameCtx, DOCUMENT_TOP_PADDING_PX, DocumentFrameParams, FocusDimmingMode,
@@ -135,6 +139,10 @@ pub enum DocumentSignal {
     },
     SelectionChanged {
         pane_id: u64,
+    },
+    KeyStroke {
+        pane_id: u64,
+        stroke: folio_core::KeyStroke,
     },
 }
 
@@ -399,7 +407,7 @@ impl SharedRenderServices {
 
 /// Compact bitmask of boolean UI and interaction flags passed into `DocumentWidget`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
-pub struct DocumentWidgetFlags(u8);
+pub struct DocumentWidgetFlags(u16);
 
 impl DocumentWidgetFlags {
     pub const NONE: Self = Self(0);
@@ -411,8 +419,9 @@ impl DocumentWidgetFlags {
     pub const SPELLCHECK_ENABLED: Self = Self(1 << 5);
     pub const TYPEWRITER_SCROLL: Self = Self(1 << 6);
     pub const RECESSED_SURFACE: Self = Self(1 << 7);
+    pub const MESSAGE_TYPING: Self = Self(1 << 8);
 
-    pub const fn bits(&self) -> u8 {
+    pub const fn bits(&self) -> u16 {
         self.0
     }
 
@@ -446,6 +455,10 @@ impl DocumentWidgetFlags {
 
     pub const fn with_recessed_surface(self, enabled: bool) -> Self {
         self.with_flag(Self::RECESSED_SURFACE, enabled)
+    }
+
+    pub const fn with_message_typing(self, enabled: bool) -> Self {
+        self.with_flag(Self::MESSAGE_TYPING, enabled)
     }
 
     const fn with_flag(self, flag: Self, enabled: bool) -> Self {
@@ -486,6 +499,10 @@ impl DocumentWidgetFlags {
 
     pub const fn is_recessed_surface(&self) -> bool {
         (self.0 & Self::RECESSED_SURFACE.0) != 0
+    }
+
+    pub const fn is_message_typing(&self) -> bool {
+        (self.0 & Self::MESSAGE_TYPING.0) != 0
     }
 }
 
@@ -813,6 +830,7 @@ where
                 atlas_generation: 0,
             },
         );
+        keystroke::trace_keystroke_draw_done();
     }
 }
 

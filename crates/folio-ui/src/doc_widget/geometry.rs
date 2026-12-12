@@ -139,75 +139,74 @@ impl<Message> DocumentWidget<Message> {
         let raw_in_block = proj.display_to_raw(disp_byte);
         doc.clamp_pos(DocPos::new(block_idx, raw_in_block))
     }
+}
 
-    pub(super) fn move_visual_vertical(
-        &self,
-        doc: &mut DocumentBuffer,
-        tab: &mut LiveTabModel,
-        mv: VerticalMove,
-    ) {
-        let Ok(mut layout_engine) = self.services.layout.lock() else {
+pub(super) fn move_visual_vertical_in_tab(
+    services: &super::SharedRenderServices,
+    base_typo: &TypographyConfig,
+    doc: &mut DocumentBuffer,
+    tab: &mut LiveTabModel,
+    mv: VerticalMove,
+) {
+    let Ok(mut layout_engine) = services.layout.lock() else {
+        return;
+    };
+    let labels = services.citation_labels_for_doc(tab.doc_id);
+
+    if mv.extend_selection {
+        tab.session.ensure_shift_mark();
+    } else if tab.session.mark_from_shift {
+        tab.session.clear_selection();
+    }
+
+    let cur = doc.clamp_pos(tab.session.cursor);
+    let prev_block = cur.block;
+    let measure = base_typo
+        .measure_px
+        .min((mv.viewport_width - 96.0).max(240.0));
+    let cur_data = &doc.block(cur.block).data;
+    let (indent_x, _) = block_content_insets(cur_data, true);
+    let proj = project_block_data(cur_data, Some(cur.offset), |items| {
+        resolve_citation_label(items, &labels)
+    });
+    let typo = block_typography_for_hit_test(cur_data, base_typo, measure, indent_x, true);
+    let laid = layout_engine.layout_projection_cached(&proj, &typo);
+    let disp_cur = proj.raw_to_display(cur.offset);
+    let caret_local = laid.caret_rect_for_display_byte(disp_cur);
+    let pref_x = *tab.preferred_visual_x.get_or_insert(caret_local.x);
+
+    if let Some(next_disp) = laid.move_vertical_visual(disp_cur, mv.delta, pref_x) {
+        let next_raw = proj.display_to_raw(next_disp);
+        tab.session.cursor = doc.clamp_pos(DocPos::new(cur.block, next_raw));
+        return;
+    }
+
+    // Cross into the previous or next block preserving horizontal visual X.
+    let next_block = if mv.delta < 0 {
+        if cur.block == 0 {
             return;
-        };
-        let labels = self.services.citation_labels_for_doc(tab.doc_id);
-
-        if mv.extend_selection {
-            tab.session.ensure_shift_mark();
-        } else if tab.session.mark_from_shift {
-            tab.session.clear_selection();
         }
-
-        let cur = doc.clamp_pos(tab.session.cursor);
-        let prev_block = cur.block;
-        let measure = self
-            .typo
-            .measure_px
-            .min((mv.viewport_width - 96.0).max(240.0));
-        let cur_data = &doc.block(cur.block).data;
-        let (indent_x, _) = block_content_insets(cur_data, true);
-        let proj = project_block_data(cur_data, Some(cur.offset), |items| {
-            resolve_citation_label(items, &labels)
-        });
-        let typo = block_typography_for_hit_test(cur_data, &self.typo, measure, indent_x, true);
-        let laid = layout_engine.layout_projection_cached(&proj, &typo);
-        let disp_cur = proj.raw_to_display(cur.offset);
-        let caret_local = laid.caret_rect_for_display_byte(disp_cur);
-        let pref_x = *tab.preferred_visual_x.get_or_insert(caret_local.x);
-
-        if let Some(next_disp) = laid.move_vertical_visual(disp_cur, mv.delta, pref_x) {
-            let next_raw = proj.display_to_raw(next_disp);
-            tab.session.cursor = doc.clamp_pos(DocPos::new(cur.block, next_raw));
+        cur.block - 1
+    } else {
+        if cur.block + 1 >= doc.block_count() {
             return;
         }
+        cur.block + 1
+    };
 
-        // Cross into the previous or next block preserving horizontal visual X.
-        let next_block = if mv.delta < 0 {
-            if cur.block == 0 {
-                return;
-            }
-            cur.block - 1
-        } else {
-            if cur.block + 1 >= doc.block_count() {
-                return;
-            }
-            cur.block + 1
-        };
-
-        let next_data = &doc.block(next_block).data;
-        let (next_indent, _) = block_content_insets(next_data, true);
-        let next_proj = project_block_data(next_data, Some(0), |items| {
-            resolve_citation_label(items, &labels)
-        });
-        let next_typo =
-            block_typography_for_hit_test(next_data, &self.typo, measure, next_indent, true);
-        let next_laid = layout_engine.layout_projection_cached(&next_proj, &next_typo);
-        let from_top = mv.delta > 0;
-        let disp_target = next_laid.display_byte_on_edge_line(from_top, pref_x);
-        let raw_target = next_proj.display_to_raw(disp_target);
-        tab.session.cursor = doc.clamp_pos(DocPos::new(next_block, raw_target));
-        if prev_block != next_block && prev_block < doc.block_count() {
-            doc.commit_transient_edit(prev_block);
-        }
+    let next_data = &doc.block(next_block).data;
+    let (next_indent, _) = block_content_insets(next_data, true);
+    let next_proj = project_block_data(next_data, Some(0), |items| {
+        resolve_citation_label(items, &labels)
+    });
+    let next_typo = block_typography_for_hit_test(next_data, base_typo, measure, next_indent, true);
+    let next_laid = layout_engine.layout_projection_cached(&next_proj, &next_typo);
+    let from_top = mv.delta > 0;
+    let disp_target = next_laid.display_byte_on_edge_line(from_top, pref_x);
+    let raw_target = next_proj.display_to_raw(disp_target);
+    tab.session.cursor = doc.clamp_pos(DocPos::new(next_block, raw_target));
+    if prev_block != next_block && prev_block < doc.block_count() {
+        doc.commit_transient_edit(prev_block);
     }
 }
 

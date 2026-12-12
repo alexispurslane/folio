@@ -321,7 +321,8 @@ impl FolioApp {
                 .with_block_drag_pending(drag_for_pane.is_some())
                 .with_spellcheck_enabled(self.settings.spellcheck_enabled)
                 .with_typewriter_scroll(self.settings.typewriter_scroll)
-                .with_recessed_surface(is_recessed),
+                .with_recessed_surface(is_recessed)
+                .with_message_typing(self.input.message_typing),
             focused_editor_pane: Arc::clone(&self.input.focused_editor_pane),
             block_drag_active: drag_for_pane.filter(|d| d.moved).map(|d| d.from_block),
             drop_indicator_y: drag_for_pane.and_then(|d| d.drop_indicator_y),

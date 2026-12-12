@@ -109,6 +109,8 @@ pub(crate) struct InputState {
     pub(super) shift_held: bool,
     pub(super) active_prefix: Option<KeyPrefix>,
     pub(super) active_isearch: Option<String>,
+    /// Temporary A/B toggle (`FOLIO_MESSAGE_TYPING=1`) routing keystrokes through `FolioApp::update`.
+    pub(super) message_typing: bool,
 }
 
 /// Deterministic clock, date, and external-link overrides for headless tests and PBT.

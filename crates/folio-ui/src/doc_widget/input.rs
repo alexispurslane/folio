@@ -1,15 +1,17 @@
 //! Pointer, wheel, keyboard, clipboard, and IME event handling for `DocumentWidget`.
 
 use super::geometry::{
-    HitTestPoint, HoverUpdate, VerticalMove, check_trigger, find_hovered_link,
-    is_buffer_mutating_command, selected_blocks_to_markdown, update_hover_state,
+    HitTestPoint, HoverUpdate, check_trigger, find_hovered_link, update_hover_state,
+};
+use super::keystroke::{
+    DocumentMutationInfo, KeyStrokeEnv, KeyStrokeMutationSummary, KeyStrokeResult,
+    accept_active_word_ghost_in_tab, execute_key_stroke, trace_keystroke_applied,
+    trace_keystroke_event,
 };
 use super::{DocumentSignal, DocumentWidget, LiveTabModel, SelectionDragMode};
 use folio_core::{
-    BlockData, CitationTrigger, CommandEffect, DocPos, DocumentBuffer, EditOrigin, EditorCommand,
-    Key, KeyOutcome, KeyPrefix, KeyStroke, word_range_at,
+    BlockData, DocPos, DocumentBuffer, EditOrigin, Key, KeyStroke, word_range_at,
 };
-use folio_typo::Rect;
 use iced::advanced::{Clipboard, Shell, input_method};
 use iced::keyboard::{self, key::Named};
 use iced::mouse;
@@ -22,84 +24,6 @@ pub(super) struct UpdateContext<'a, 'b, Message> {
     pub(super) cursor: mouse::Cursor,
     pub(super) clipboard: &'a mut dyn Clipboard,
     pub(super) shell: &'a mut Shell<'b, Message>,
-}
-
-pub(crate) struct DocumentMutationInfo {
-    pub(crate) doc_id: u64,
-    pub(crate) version: u64,
-    pub(crate) word_count: usize,
-    pub(crate) block_count: usize,
-}
-
-impl DocumentMutationInfo {
-    pub(crate) fn from_edit(tab: &LiveTabModel, doc: &DocumentBuffer) -> Self {
-        Self {
-            doc_id: tab.doc_id,
-            version: doc.version(),
-            word_count: doc.total_words(),
-            block_count: doc.non_empty_block_count(),
-        }
-    }
-
-    pub(crate) fn into_signal(self, pane_id: u64) -> DocumentSignal {
-        DocumentSignal::DocumentMutated {
-            pane_id,
-            doc_id: self.doc_id,
-            version: self.version,
-            word_count: self.word_count,
-            block_count: self.block_count,
-        }
-    }
-}
-
-pub(crate) fn accept_active_word_ghost_in_tab(
-    tab: &mut LiveTabModel,
-    services: &super::SharedRenderServices,
-    typewriter_scroll: bool,
-) -> Option<DocumentMutationInfo> {
-    let ghost = tab.active_word_ghost.clone()?;
-    if tab.session.selection().is_some()
-        || tab.session.cursor != DocPos::new(ghost.block, ghost.word_raw_range.end)
-    {
-        return None;
-    }
-    let doc_handle = tab.doc.clone();
-    doc_handle.edit(EditOrigin::User, |doc| {
-        if ghost.block >= doc.block_count()
-            || doc
-                .block_text(ghost.block)
-                .get(ghost.word_raw_range.clone())
-                != Some(ghost.typed.as_str())
-        {
-            tab.active_word_ghost = None;
-            return None;
-        }
-        let range = DocPos::new(ghost.block, ghost.word_raw_range.start)
-            ..DocPos::new(ghost.block, ghost.word_raw_range.end);
-        let out = doc.replace_range(range, &ghost.replacement, tab.session.cursor);
-        tab.session.cursor = out.new_cursor;
-        tab.session.clear_selection();
-        tab.active_word_ghost = None;
-        if !typewriter_scroll {
-            tab.scroll_caret_into_view(doc);
-        }
-        let vis = tab.visible_block_range(doc);
-        services.index_hub.set_active_viewport(vis);
-        Some(DocumentMutationInfo::from_edit(tab, doc))
-    })
-}
-
-struct KeyStrokeMutationSummary {
-    mutation: Option<DocumentMutationInfo>,
-    cleared_block_sel: bool,
-    app_cmd: Option<EditorCommand>,
-    had_prefix: Option<KeyPrefix>,
-    now_prefix: Option<KeyPrefix>,
-    had_isearch: bool,
-    isearch_q: Option<String>,
-    trigger_update: Option<Option<CitationTrigger>>,
-    caret_rect: Rect,
-    selection_changed: bool,
 }
 
 impl<Message> DocumentWidget<Message> {
@@ -633,7 +557,18 @@ impl<Message> DocumentWidget<Message> {
             return;
         };
 
-        self.handle_key_stroke(stroke, ctx);
+        let message_typing = self.flags.is_message_typing();
+        trace_keystroke_event(message_typing, stroke);
+        if message_typing {
+            ctx.shell.request_redraw();
+            ctx.shell
+                .publish((self.on_signal)(DocumentSignal::KeyStroke {
+                    pane_id: self.pane_id,
+                    stroke,
+                }));
+        } else {
+            self.handle_key_stroke(stroke, ctx);
+        }
         ctx.shell.capture_event();
     }
 
@@ -909,256 +844,34 @@ impl<Message> DocumentWidget<Message> {
         let Ok(mut tab) = self.tab.lock() else {
             return;
         };
-        let doc_handle = tab.doc.clone();
-        let summary = doc_handle.edit(EditOrigin::User, |doc| {
-            // Route typing, Enter, and Escape directly inside active incremental search (`C-s` / `C-r`).
-            let had_isearch = tab.session.isearch.is_some();
-            if had_isearch && self.handle_isearch_key_stroke(&mut tab, doc, stroke, ctx.shell) {
-                return None;
-            }
-
-            let prev_version = doc.version();
-            let prev_words = doc.total_words();
-            let prev_blocks = doc.non_empty_block_count();
-            let prev_cursor = tab.session.cursor;
-            let prev_selection = tab.session.selection();
-            let had_selection = tab.session.mark.is_some();
-            let had_prefix = tab.keymap.pending_prefix();
-            let outcome = tab.keymap.dispatch(stroke);
-            let now_prefix = tab.keymap.pending_prefix();
-
-            let is_visual_vert = matches!(
-                outcome,
-                KeyOutcome::Command(
-                    EditorCommand::NextLine
-                        | EditorCommand::PreviousLine
-                        | EditorCommand::SelectNextLine
-                        | EditorCommand::SelectPreviousLine
-                )
-            );
-            if !is_visual_vert {
-                tab.preferred_visual_x = None;
-            }
-
-            // Any non-isearch command exits active I-search cleanly before running.
-            if had_isearch && !is_isearch_preserving_outcome(&outcome) {
-                tab.session.isearch = None;
-            }
-
-            let (app_cmd, cleared_block_sel) = if !tab.selected_blocks.is_empty() {
-                (
-                    None,
-                    handle_block_selection_outcome(doc, &mut tab, stroke, &outcome, ctx.clipboard),
-                )
-            } else {
-                (
-                    self.handle_editor_outcome(doc, &mut tab, &outcome, ctx),
-                    false,
-                )
-            };
-
-            if !self.flags.is_typewriter_scroll() {
-                tab.scroll_caret_into_view(doc);
-            }
-
-            let mutated = doc.version() != prev_version;
-            if mutated {
-                let vis = tab.visible_block_range(doc);
-                self.services.index_hub.set_active_viewport(vis);
-            }
-            let mutation = DocumentMutationInfo::from_edit(&tab, doc);
-            let cursor_moved = tab.session.cursor != prev_cursor;
-            let trigger_evaluated = app_cmd.is_none() && (mutated || cursor_moved);
-            let trigger = trigger_evaluated
-                .then(|| check_trigger(doc, tab.session.cursor))
-                .flatten();
-            let trigger_update = (trigger_evaluated
-                && (trigger.is_some() || self.flags.is_autocomplete_open()))
-            .then_some(trigger);
-            tab.active_word_ghost = self.services.predict_active_ghost(
-                doc,
-                &tab.session,
-                self.flags.is_spellcheck_enabled()
-                    && trigger_update.as_ref().and_then(Option::as_ref).is_none(),
-            );
-            let publish_mutation = mutated
-                && (matches!(outcome, KeyOutcome::Command(_))
-                    || had_selection
-                    || mutation.word_count != prev_words
-                    || mutation.block_count != prev_blocks
-                    || prev_version <= 1
-                    || matches!(&outcome, KeyOutcome::InsertText(s) if s.contains('\n') || s.contains(']')));
-            Some(KeyStrokeMutationSummary {
-                mutation: publish_mutation.then_some(mutation),
-                cleared_block_sel,
-                app_cmd,
-                had_prefix,
-                now_prefix,
-                had_isearch,
-                isearch_q: tab.session.isearch.as_ref().map(|s| s.query.clone()),
-                trigger_update,
-                caret_rect: tab.last_caret_rect,
-                selection_changed: tab.session.selection() != prev_selection,
-            })
-        });
-        drop(tab);
-
-        if let Some(summary) = summary {
-            self.publish_key_stroke_signals(summary, ctx.shell);
-        }
-    }
-
-    fn handle_isearch_key_stroke(
-        &self,
-        tab: &mut LiveTabModel,
-        doc: &DocumentBuffer,
-        stroke: KeyStroke,
-        shell: &mut Shell<'_, Message>,
-    ) -> bool {
-        let isearch_query = match stroke.key {
-            Key::Enter if !stroke.mods.ctrl() && !stroke.mods.alt() => {
-                // Accept the current match and exit I-search without inserting a newline.
-                tab.session.isearch = None;
-                None
-            }
-            Key::Escape => {
-                if let Some(st) = tab.session.isearch.take() {
-                    tab.session.cursor = doc.clamp_pos(st.origin_cursor);
-                    tab.scroll_caret_into_view(doc);
-                }
-                None
-            }
-            Key::Char(c) if !stroke.mods.ctrl() && !stroke.mods.alt() && !stroke.mods.meta() => {
-                tab.session.isearch_push_char(doc, c);
-                tab.scroll_caret_into_view(doc);
-                tab.session.isearch.as_ref().map(|s| s.query.clone())
-            }
-            Key::Space if !stroke.mods.ctrl() && !stroke.mods.alt() => {
-                tab.session.isearch_push_char(doc, ' ');
-                tab.scroll_caret_into_view(doc);
-                tab.session.isearch.as_ref().map(|s| s.query.clone())
-            }
-            Key::Backspace => {
-                tab.session.isearch_backspace(doc);
-                tab.scroll_caret_into_view(doc);
-                tab.session.isearch.as_ref().map(|s| s.query.clone())
-            }
-            _ => return false,
+        let mut env = KeyStrokeEnv {
+            services: &self.services,
+            typo: &self.typo,
+            viewport_width: ctx.bounds.width,
+            autocomplete_open: self.flags.is_autocomplete_open(),
+            spellcheck_enabled: self.flags.is_spellcheck_enabled(),
+            typewriter_scroll: self.flags.is_typewriter_scroll(),
+            clipboard: Some(ctx.clipboard),
+            clipboard_write: None,
         };
+        let result = execute_key_stroke(&mut tab, stroke, &mut env);
+        drop(tab);
+        trace_keystroke_applied();
 
-        shell.request_redraw();
-        shell.publish((self.on_signal)(DocumentSignal::StatusChanged {
-            pane_id: self.pane_id,
-            prefix: None,
-            isearch_query,
-        }));
-        true
-    }
-
-    fn handle_editor_outcome(
-        &self,
-        doc: &mut DocumentBuffer,
-        tab: &mut LiveTabModel,
-        outcome: &KeyOutcome,
-        ctx: &mut UpdateContext<'_, '_, Message>,
-    ) -> Option<EditorCommand> {
-        let viewport_width = ctx.bounds.width;
-        match outcome {
-            KeyOutcome::InsertText(s) => {
-                insert_text_at_cursor(doc, tab, s);
-                None
+        match result {
+            KeyStrokeResult::IsearchHandled { isearch_query } => {
+                ctx.shell.request_redraw();
+                ctx.shell
+                    .publish((self.on_signal)(DocumentSignal::StatusChanged {
+                        pane_id: self.pane_id,
+                        prefix: None,
+                        isearch_query,
+                    }));
             }
-            KeyOutcome::PendingPrefix(_) | KeyOutcome::Unhandled => None,
-            KeyOutcome::Command(EditorCommand::NextLine) => {
-                doc.break_undo_chain();
-                self.move_visual_vertical(
-                    doc,
-                    tab,
-                    VerticalMove {
-                        delta: 1,
-                        extend_selection: false,
-                        viewport_width,
-                    },
-                );
-                None
-            }
-            KeyOutcome::Command(EditorCommand::PreviousLine) => {
-                doc.break_undo_chain();
-                self.move_visual_vertical(
-                    doc,
-                    tab,
-                    VerticalMove {
-                        delta: -1,
-                        extend_selection: false,
-                        viewport_width,
-                    },
-                );
-                None
-            }
-            KeyOutcome::Command(EditorCommand::SelectNextLine) => {
-                doc.break_undo_chain();
-                self.move_visual_vertical(
-                    doc,
-                    tab,
-                    VerticalMove {
-                        delta: 1,
-                        extend_selection: true,
-                        viewport_width,
-                    },
-                );
-                None
-            }
-            KeyOutcome::Command(EditorCommand::SelectPreviousLine) => {
-                doc.break_undo_chain();
-                self.move_visual_vertical(
-                    doc,
-                    tab,
-                    VerticalMove {
-                        delta: -1,
-                        extend_selection: true,
-                        viewport_width,
-                    },
-                );
-                None
-            }
-            KeyOutcome::Command(EditorCommand::Yank) => {
-                self.handle_yank(doc, tab, ctx.clipboard);
-                None
-            }
-            KeyOutcome::Command(cmd) => execute_editor_command(doc, tab, *cmd, ctx.clipboard),
-        }
-    }
-
-    fn handle_yank(
-        &self,
-        doc: &mut DocumentBuffer,
-        tab: &mut LiveTabModel,
-        clipboard: &mut dyn Clipboard,
-    ) {
-        let cur = doc.clamp_pos(tab.session.cursor);
-        if matches!(
-            doc.block(cur.block).data,
-            BlockData::BibliographyEntry { .. }
-        ) {
-            return;
-        }
-        // Sync external OS clipboard changes into the top of the kill ring (Emacs
-        // `interprogram-paste-function` semantics) before yanking. When pasting a
-        // single-line link into active `[@` citation autocomplete, strip trailing
-        // newlines/spaces so the trigger does not split across blocks.
-        if let Some(raw_clip) = clipboard.read(iced::advanced::clipboard::Kind::Standard)
-            && !raw_clip.is_empty()
-        {
-            let clip = if self.flags.is_autocomplete_open() && !raw_clip.trim().contains('\n') {
-                raw_clip.trim().to_owned()
-            } else {
-                raw_clip
-            };
-            if !clip.is_empty() && tab.session.kill_ring.current() != Some(clip.as_str()) {
-                tab.session.kill_ring.push(clip, false, false);
+            KeyStrokeResult::Applied(summary) => {
+                self.publish_key_stroke_signals(summary, ctx.shell);
             }
         }
-        let _ = tab.session.execute(doc, EditorCommand::Yank);
     }
 
     fn publish_key_stroke_signals(
@@ -1248,112 +961,6 @@ impl LiveTabModel {
             link.y -= applied_dy;
         }
         true
-    }
-}
-
-fn is_isearch_preserving_outcome(outcome: &KeyOutcome) -> bool {
-    matches!(
-        outcome,
-        KeyOutcome::Command(
-            EditorCommand::ISearchForward
-                | EditorCommand::ISearchBackward
-                | EditorCommand::KeyboardQuit
-        ) | KeyOutcome::PendingPrefix(_)
-    )
-}
-
-fn handle_block_selection_outcome(
-    doc: &mut DocumentBuffer,
-    tab: &mut LiveTabModel,
-    stroke: KeyStroke,
-    outcome: &KeyOutcome,
-    clipboard: &mut dyn Clipboard,
-) -> bool {
-    let indices: Vec<usize> = tab.selected_blocks.iter().copied().collect();
-    match outcome {
-        KeyOutcome::Command(
-            EditorCommand::DeleteBackwardChar | EditorCommand::DeleteForwardChar,
-        ) => {
-            let cur = tab.session.cursor;
-            let out = doc.delete_blocks(&indices, cur);
-            tab.session.cursor = out.new_cursor;
-            tab.session.clear_selection();
-            tab.selected_blocks.clear();
-            true
-        }
-        KeyOutcome::Command(EditorCommand::KeyboardQuit) => {
-            tab.selected_blocks.clear();
-            true
-        }
-        KeyOutcome::Unhandled if matches!(stroke.key, Key::Escape) => {
-            tab.selected_blocks.clear();
-            true
-        }
-        KeyOutcome::Command(EditorCommand::CopyRegion) => {
-            let md = selected_blocks_to_markdown(doc, &indices);
-            tab.session.kill_ring.push(md.clone(), false, false);
-            clipboard.write(iced::advanced::clipboard::Kind::Standard, md);
-            false
-        }
-        KeyOutcome::Command(EditorCommand::KillRegion) => {
-            let md = selected_blocks_to_markdown(doc, &indices);
-            tab.session.kill_ring.push(md.clone(), false, false);
-            clipboard.write(iced::advanced::clipboard::Kind::Standard, md);
-            let cur = tab.session.cursor;
-            let out = doc.delete_blocks(&indices, cur);
-            tab.session.cursor = out.new_cursor;
-            tab.session.clear_selection();
-            tab.selected_blocks.clear();
-            true
-        }
-        _ => false,
-    }
-}
-
-pub(crate) fn insert_text_at_cursor(doc: &mut DocumentBuffer, tab: &mut LiveTabModel, s: &str) {
-    let cur = doc.clamp_pos(tab.session.cursor);
-    if matches!(
-        doc.block(cur.block).data,
-        BlockData::BibliographyEntry { .. }
-    ) {
-        // Derived bibliography entries are read-only; edits happen in prose citations.
-    } else if matches!(
-        doc.block(cur.block).data,
-        BlockData::Image { .. } | BlockData::Video { .. } | BlockData::DocumentMetadata(_)
-    ) {
-        // Typing while an Image block is focused creates a Text block right below
-        // instead of corrupting the image path.
-        let out = doc.insert_block(cur.block + 1, BlockData::text(s), cur);
-        tab.session.cursor = DocPos::new(out.new_cursor.block, s.len());
-        tab.session.clear_selection();
-    } else {
-        tab.session.insert_text(doc, s);
-    }
-}
-
-fn execute_editor_command(
-    doc: &mut DocumentBuffer,
-    tab: &mut LiveTabModel,
-    cmd: EditorCommand,
-    clipboard: &mut dyn Clipboard,
-) -> Option<EditorCommand> {
-    let cur = doc.clamp_pos(tab.session.cursor);
-    let on_read_only_bib = matches!(
-        doc.block(cur.block).data,
-        BlockData::BibliographyEntry { .. }
-    );
-    if on_read_only_bib && is_buffer_mutating_command(cmd) {
-        // Derived bibliography entries are read-only; allow navigation, copy, undo,
-        // search, and app actions while ignoring local text edits.
-        return None;
-    }
-    match tab.session.execute(doc, cmd) {
-        CommandEffect::Handled => None,
-        CommandEffect::CopiedToClipboard(copied) => {
-            clipboard.write(iced::advanced::clipboard::Kind::Standard, copied);
-            None
-        }
-        CommandEffect::AppAction(action) => Some(action),
     }
 }
 
