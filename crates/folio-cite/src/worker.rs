@@ -16,13 +16,13 @@ use arc_swap::ArcSwap;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use folio_core::{
     BlockEvalCache, CitationOccurrence, ComposedBlockDelta, DocIndexSubscriber, DocPos,
-    DocumentEvent, DocumentSnapshot, EditOrigin, SharedDocument, TreeWriteback,
+    DocumentEvent, DocumentSnapshot, EditOrigin, SharedDocument, WritebackSender,
     bibliography_matches_snapshot, build_bibliography_writeback, extract_block_citations,
     extract_snapshot_citations,
 };
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
 
 /// Upper bound on composed dirty blocks handled via block-local incremental splice before
@@ -244,6 +244,9 @@ enum CitationCmd {
     CloseDoc(u64),
 }
 
+/// Callback notified with `(doc_id, labels_changed)` immediately after `SharedCitationCache::publish_doc`.
+type CitationPublishedCallback = Arc<dyn Fn(u64, bool) + Send + Sync>;
+
 /// Dedicated background citation indexing and Hayagriva CSL formatting worker subscribed to
 /// `DocumentIndexHub`.
 pub struct CitationWorker {
@@ -252,6 +255,7 @@ pub struct CitationWorker {
     search_index: Arc<ArcSwap<CitationSearchIndex>>,
     submitted_seq: Arc<AtomicU64>,
     completed_seq: Arc<AtomicU64>,
+    on_published: Arc<RwLock<Option<CitationPublishedCallback>>>,
     _handle: Option<JoinHandle<()>>,
 }
 
@@ -261,16 +265,19 @@ impl CitationWorker {
     pub fn spawn(
         cache: Arc<SharedCitationCache>,
         search_index: Arc<ArcSwap<CitationSearchIndex>>,
-        writeback_tx: Sender<TreeWriteback>,
+        writeback_tx: WritebackSender,
         default_config: CitationDocConfig,
         hooks: CitationWorkerHooks,
     ) -> Self {
         let (cmd_tx, cmd_rx) = unbounded::<(u64, CitationCmd)>();
         let submitted_seq = Arc::new(AtomicU64::new(0));
         let completed_seq = Arc::new(AtomicU64::new(0));
+        let on_published: Arc<RwLock<Option<CitationPublishedCallback>>> =
+            Arc::new(RwLock::new(None));
         let completed_bg = Arc::clone(&completed_seq);
         let cache_bg = Arc::clone(&cache);
         let index_bg = Arc::clone(&search_index);
+        let on_published_bg = Arc::clone(&on_published);
 
         let handle = thread::Builder::new()
             .name("folio-citations".into())
@@ -280,6 +287,7 @@ impl CitationWorker {
                     search_index: index_bg,
                     writeback_tx,
                     hooks,
+                    on_published: on_published_bg,
                     default_config,
                     docs: HashMap::new(),
                     last_notified_active_doc: None,
@@ -295,7 +303,15 @@ impl CitationWorker {
             search_index,
             submitted_seq,
             completed_seq,
+            on_published,
             _handle: Some(handle),
+        }
+    }
+
+    /// Registers a push callback fired with `(doc_id, labels_changed)` immediately after publish.
+    pub fn set_on_published(&self, cb: Arc<dyn Fn(u64, bool) + Send + Sync>) {
+        if let Ok(mut guard) = self.on_published.write() {
+            *guard = Some(cb);
         }
     }
 
@@ -402,8 +418,9 @@ struct TrackedCitationDoc {
 struct CitationWorkerLoop {
     cache: Arc<SharedCitationCache>,
     search_index: Arc<ArcSwap<CitationSearchIndex>>,
-    writeback_tx: Sender<TreeWriteback>,
+    writeback_tx: WritebackSender,
     hooks: CitationWorkerHooks,
+    on_published: Arc<RwLock<Option<CitationPublishedCallback>>>,
     default_config: CitationDocConfig,
     docs: HashMap<u64, TrackedCitationDoc>,
     /// Last active document pushed through `on_cited_authors`, so switching tabs or resuming an
@@ -559,6 +576,7 @@ impl CitationWorkerLoop {
                     cited_authors: Arc::clone(&tracked.cited_authors),
                 });
                 self.cache.publish_doc(doc_id, out, false);
+                notify_citation_published(&self.on_published, doc_id, false);
                 if emit_active_authors {
                     authors_to_emit = Some(Arc::clone(&tracked.cited_authors));
                 }
@@ -652,6 +670,7 @@ impl CitationWorkerLoop {
             cited_authors: Arc::clone(&cited_authors),
         });
         self.cache.publish_doc(doc_id, output, labels_changed);
+        notify_citation_published(&self.on_published, doc_id, labels_changed);
 
         let specs = formatted.bibliography_specs();
         if let Some(wb) =
@@ -674,6 +693,17 @@ impl CitationWorkerLoop {
         if labels_changed && let Some(ref cb) = self.hooks.on_labels_changed {
             cb(doc_id, self.cache.labels_epoch());
         }
+    }
+}
+
+fn notify_citation_published(
+    slot: &RwLock<Option<CitationPublishedCallback>>,
+    doc_id: u64,
+    labels_changed: bool,
+) {
+    let cb = slot.read().ok().and_then(|g| g.clone());
+    if let Some(cb) = cb {
+        cb(doc_id, labels_changed);
     }
 }
 

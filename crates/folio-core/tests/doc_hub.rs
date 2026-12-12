@@ -548,3 +548,48 @@ fn extract_citations_scans_in_parallel_without_per_block_citation_storage() {
     assert_eq!(from_doc[1].block_idx, 15);
     assert_eq!(from_doc[7].block_idx, 105);
 }
+
+#[test]
+fn writeback_sender_invokes_on_writeback_after_enqueue_and_stays_silent_when_unset() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let hub = DocumentIndexHub::new();
+    let doc = DocumentBuffer::from_markdown("Alpha.");
+    let snap = doc.snapshot();
+    let tx_before = hub.writeback_sender();
+    let tx_clone = tx_before.clone();
+
+    // No callback registered yet: send must succeed silently and queue the writeback.
+    tx_before
+        .send(TreeWriteback::heights(1, &snap, None, Vec::new()))
+        .expect("send without callback");
+    assert_eq!(hub.drain_writebacks(4).len(), 1);
+    assert!(!hub.has_pending_writebacks());
+
+    // Register callback after writeback_sender() was already cloned; both handles must notify.
+    let call_count = Arc::new(AtomicUsize::new(0));
+    let seen_queued = Arc::new(AtomicBool::new(false));
+    let count_cb = Arc::clone(&call_count);
+    let queued_cb = Arc::clone(&seen_queued);
+    let hub_cb = Arc::clone(&hub);
+    hub.set_on_writeback(Arc::new(move || {
+        if hub_cb.has_pending_writebacks() {
+            queued_cb.store(true, Ordering::Release);
+        }
+        count_cb.fetch_add(1, Ordering::AcqRel);
+    }));
+
+    tx_before
+        .send(TreeWriteback::heights(1, &snap, None, Vec::new()))
+        .expect("send via original sender");
+    tx_clone
+        .send(TreeWriteback::heights(1, &snap, None, Vec::new()))
+        .expect("send via cloned sender");
+
+    assert_eq!(call_count.load(Ordering::Acquire), 2);
+    assert!(
+        seen_queued.load(Ordering::Acquire),
+        "on_writeback must fire after the writeback is enqueued"
+    );
+    assert_eq!(hub.drain_writebacks(4).len(), 2);
+}

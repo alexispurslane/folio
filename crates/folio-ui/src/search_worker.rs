@@ -28,7 +28,7 @@ use folio_core::{
 };
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 
 /// Documents at or below this block count complete synchronously in Phase 1 with zero frame delay.
@@ -247,16 +247,21 @@ impl SharedSearchCache {
         self.repl_cache.check_invariants();
     }
 
-    fn clear_outputs_for_seq(&self, seq: u64, meta: SearchSnapshotMeta, err: Option<String>) {
+    fn clear_outputs_for_seq(
+        &self,
+        seq: u64,
+        meta: SearchSnapshotMeta,
+        err: Option<String>,
+    ) -> Option<u64> {
         let _guard = self.publish_lock.lock().expect("search publish lock");
         if self.latest_search_seq.load(Ordering::Acquire) != seq {
-            return;
+            return None;
         }
         self.matches.store(Arc::new(Vec::new()));
         self.block_runs.store(Arc::new(Vec::new()));
         self.error.store(Arc::new(err));
         self.meta.store(Arc::new(meta));
-        self.revision.fetch_add(1, Ordering::Release);
+        Some(self.revision.fetch_add(1, Ordering::Release) + 1)
     }
 
     fn publish_results(
@@ -265,17 +270,16 @@ impl SharedSearchCache {
         matches: Vec<SearchMatchSpan>,
         runs: Vec<BlockMatchRun>,
         meta: SearchSnapshotMeta,
-    ) -> bool {
+    ) -> Option<u64> {
         let _guard = self.publish_lock.lock().expect("search publish lock");
         if self.latest_search_seq.load(Ordering::Acquire) != seq {
-            return false;
+            return None;
         }
         self.matches.store(Arc::new(matches));
         self.block_runs.store(Arc::new(runs));
         self.error.store(Arc::new(None));
         self.meta.store(Arc::new(meta));
-        self.revision.fetch_add(1, Ordering::Release);
-        true
+        Some(self.revision.fetch_add(1, Ordering::Release) + 1)
     }
 }
 
@@ -343,6 +347,9 @@ impl Default for SearchSubscriptionConfig {
     }
 }
 
+/// Push callback notified with the new cache `revision` after scan or `Replace All` publish.
+type SearchPublishedCallback = Arc<dyn Fn(u64) + Send + Sync>;
+
 /// Dedicated background search coordinator (`folio-search`) dispatching `N = ceil(B / M)` block
 /// sweeps across `folio_core::BlockEvalPool::global()` and patching single-block edits inline.
 pub struct SearchWorker {
@@ -355,6 +362,7 @@ pub struct SearchWorker {
     next_replace_job_id: AtomicU64,
     submitted_replace_id: AtomicU64,
     completed_replace_id: Arc<AtomicU64>,
+    on_published: Arc<RwLock<Option<SearchPublishedCallback>>>,
     _handle: Option<JoinHandle<()>>,
 }
 
@@ -363,11 +371,14 @@ impl SearchWorker {
         let (cmd_tx, cmd_rx) = unbounded::<WorkerCommand>();
         let completed_scan_seq = Arc::new(AtomicU64::new(0));
         let completed_replace_id = Arc::new(AtomicU64::new(0));
+        let on_published: Arc<RwLock<Option<SearchPublishedCallback>>> =
+            Arc::new(RwLock::new(None));
         let worker_loop = SearchWorkerLoop {
             cmd_rx,
             cache: Arc::clone(&cache),
             completed_scan_seq: Arc::clone(&completed_scan_seq),
             completed_replace_id: Arc::clone(&completed_replace_id),
+            on_published: Arc::clone(&on_published),
         };
         let handle = thread::Builder::new()
             .name("folio-search".into())
@@ -384,7 +395,16 @@ impl SearchWorker {
             next_replace_job_id: AtomicU64::new(0),
             submitted_replace_id: AtomicU64::new(0),
             completed_replace_id,
+            on_published,
             _handle: Some(handle),
+        }
+    }
+
+    /// Registers a push callback fired with the new `revision` right after `SharedSearchCache`
+    /// publishes scan matches or a completed async `Replace All` batch.
+    pub fn set_on_published(&self, cb: Arc<dyn Fn(u64) + Send + Sync>) {
+        if let Ok(mut guard) = self.on_published.write() {
+            *guard = Some(cb);
         }
     }
 
@@ -487,7 +507,7 @@ impl SearchWorker {
             .min(total_blocks)
             .min(vp_start.saturating_add(PHASE1_VIEWPORT_MAX_BLOCKS));
         let (vp_spans, vp_runs) = self.scan_inline_and_cache(&req, &compiled, vp_start..vp_end);
-        self.cache.publish_results(
+        if let Some(rev) = self.cache.publish_results(
             seq,
             vp_spans,
             vp_runs,
@@ -500,7 +520,9 @@ impl SearchWorker {
                 scanning: true,
                 replacements_ready: false,
             },
-        );
+        ) {
+            notify_search_published(&self.on_published, rev);
+        }
 
         self.submitted_scan_seq.store(seq, Ordering::Release);
         let _ = self.cmd_tx.send(WorkerCommand::Scan(Box::new(ScanJob {
@@ -579,7 +601,7 @@ impl SearchWorker {
             scanning: false,
             replacements_ready,
         };
-        {
+        let rev = {
             let _guard = self.cache.publish_lock.lock().expect("search publish lock");
             if self.cache.latest_search_seq.load(Ordering::Acquire) != seq {
                 return;
@@ -591,8 +613,9 @@ impl SearchWorker {
             self.cache
                 .incremental_patch_count
                 .fetch_add(1, Ordering::Release);
-            self.cache.revision.fetch_add(1, Ordering::Release);
-        }
+            self.cache.revision.fetch_add(1, Ordering::Release) + 1
+        };
+        notify_search_published(&self.on_published, rev);
 
         if need_bg_repls {
             self.submitted_scan_seq.store(seq, Ordering::Release);
@@ -625,7 +648,7 @@ impl SearchWorker {
             Err(e) => Some(e),
         };
         self.cache.repl_cache.clear();
-        self.cache.clear_outputs_for_seq(
+        if let Some(rev) = self.cache.clear_outputs_for_seq(
             seq,
             SearchSnapshotMeta {
                 doc_id: req.doc_id,
@@ -637,7 +660,9 @@ impl SearchWorker {
                 replacements_ready: false,
             },
             err,
-        );
+        ) {
+            notify_search_published(&self.on_published, rev);
+        }
         None
     }
 
@@ -679,12 +704,17 @@ impl SearchWorker {
             scanning: false,
             replacements_ready: req.replace_mode && same_repl,
         };
-        {
+        let published_rev = {
             let _guard = self.cache.publish_lock.lock().expect("search publish lock");
             if self.cache.latest_search_seq.load(Ordering::Acquire) == seq {
                 self.cache.meta.store(Arc::new(next_meta));
-                self.cache.revision.fetch_add(1, Ordering::Release);
+                Some(self.cache.revision.fetch_add(1, Ordering::Release) + 1)
+            } else {
+                None
             }
+        };
+        if let Some(rev) = published_rev {
+            notify_search_published(&self.on_published, rev);
         }
         if !req.replace_mode || same_repl {
             return;
@@ -731,7 +761,7 @@ impl SearchWorker {
             warm_replacements_slice(&ctx, &runs, &EvalCancelToken::never());
             replacements_ready = true;
         }
-        if self.cache.publish_results(
+        if let Some(rev) = self.cache.publish_results(
             seq,
             spans,
             runs,
@@ -746,6 +776,7 @@ impl SearchWorker {
             },
         ) {
             self.cache.full_scan_count.fetch_add(1, Ordering::Release);
+            notify_search_published(&self.on_published, rev);
         }
     }
 
@@ -754,8 +785,12 @@ impl SearchWorker {
         self.cancel_replace_all();
         let seq = self.cache.latest_search_seq.fetch_add(1, Ordering::AcqRel) + 1;
         self.cache.repl_cache.clear();
-        self.cache
-            .clear_outputs_for_seq(seq, SearchSnapshotMeta::default(), None);
+        if let Some(rev) =
+            self.cache
+                .clear_outputs_for_seq(seq, SearchSnapshotMeta::default(), None)
+        {
+            notify_search_published(&self.on_published, rev);
+        }
     }
 
     /// Synchronously assembles `Replace All` tuples from the active cache for small documents.
@@ -865,6 +900,7 @@ struct SearchWorkerLoop {
     cache: Arc<SharedSearchCache>,
     completed_scan_seq: Arc<AtomicU64>,
     completed_replace_id: Arc<AtomicU64>,
+    on_published: Arc<RwLock<Option<SearchPublishedCallback>>>,
 }
 
 impl SearchWorkerLoop {
@@ -933,7 +969,7 @@ impl SearchWorkerLoop {
             return;
         };
 
-        let published = self.cache.publish_results(
+        let published_rev = self.cache.publish_results(
             job.seq,
             all_matches,
             all_runs,
@@ -947,11 +983,12 @@ impl SearchWorkerLoop {
                 replacements_ready: false,
             },
         );
-        if published {
+        if let Some(rev) = published_rev {
             self.cache.full_scan_count.fetch_add(1, Ordering::Release);
+            notify_search_published(&self.on_published, rev);
         }
 
-        if published && job.req.replace_mode && !cancel.is_cancelled() {
+        if published_rev.is_some() && job.req.replace_mode && !cancel.is_cancelled() {
             let warm_job = WarmReplacementsJob {
                 seq: job.seq,
                 doc_id: job.req.doc_id,
@@ -994,20 +1031,23 @@ impl SearchWorkerLoop {
         if !warm_replacements_parallel(warm_req) {
             return;
         }
-        let _guard = self.cache.publish_lock.lock().expect("search publish lock");
-        if cancel.is_cancelled() {
-            return;
-        }
-        self.cache.meta.store(Arc::new(SearchSnapshotMeta {
-            doc_id: job.doc_id,
-            buffer_id: job.buffer_id,
-            doc_version: job.doc_version,
-            query_epoch: job.query_epoch,
-            replacement_epoch: job.replacement_epoch,
-            scanning: false,
-            replacements_ready: true,
-        }));
-        self.cache.revision.fetch_add(1, Ordering::Release);
+        let rev = {
+            let _guard = self.cache.publish_lock.lock().expect("search publish lock");
+            if cancel.is_cancelled() {
+                return;
+            }
+            self.cache.meta.store(Arc::new(SearchSnapshotMeta {
+                doc_id: job.doc_id,
+                buffer_id: job.buffer_id,
+                doc_version: job.doc_version,
+                query_epoch: job.query_epoch,
+                replacement_epoch: job.replacement_epoch,
+                scanning: false,
+                replacements_ready: true,
+            }));
+            self.cache.revision.fetch_add(1, Ordering::Release) + 1
+        };
+        notify_search_published(&self.on_published, rev);
     }
 
     fn run_replace_all(&self, job: ReplaceAllWorkerJob) {
@@ -1056,6 +1096,7 @@ impl SearchWorkerLoop {
             return;
         };
 
+        let mut published_rev = None;
         if !cancel.is_cancelled() {
             self.cache
                 .ready_replace_all
@@ -1067,10 +1108,13 @@ impl SearchWorkerLoop {
                     replacement_epoch: job.req.replacement_epoch,
                     items,
                 })));
-            self.cache.revision.fetch_add(1, Ordering::Release);
+            published_rev = Some(self.cache.revision.fetch_add(1, Ordering::Release) + 1);
         }
         self.completed_replace_id
             .fetch_max(job.job_id, Ordering::AcqRel);
+        if let Some(rev) = published_rev {
+            notify_search_published(&self.on_published, rev);
+        }
     }
 
     fn resolve_spans_for_replace_all(
@@ -1096,6 +1140,13 @@ impl SearchWorkerLoop {
             cancel.clone(),
         )?;
         Some((Arc::new(spans), Arc::new(runs)))
+    }
+}
+
+fn notify_search_published(slot: &RwLock<Option<SearchPublishedCallback>>, revision: u64) {
+    let cb = slot.read().ok().and_then(|g| g.clone());
+    if let Some(cb) = cb {
+        cb(revision);
     }
 }
 

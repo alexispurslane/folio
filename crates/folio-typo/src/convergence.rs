@@ -13,7 +13,8 @@ use arc_swap::ArcSwap;
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use folio_core::{
     BlockData, BlockSumTree, DocIndexSubscriber, DocumentEvent, DocumentSnapshot,
-    MeasuredHeightEntry, TreeWriteback, project_block_data, resolve_citation_label,
+    MeasuredHeightEntry, TreeWriteback, WritebackSender, project_block_data,
+    resolve_citation_label,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -114,7 +115,7 @@ impl HeightConvergenceWorker {
     pub fn spawn_subscribed<S, F>(
         cache: Arc<SharedBlockCache<S, F>>,
         fonts: FontLibrary,
-        writeback_tx: Sender<TreeWriteback>,
+        writeback_tx: WritebackSender,
         initial_config: TypographyConfig,
         labels_provider: CitationLabelsProvider,
     ) -> Self
@@ -133,7 +134,7 @@ impl HeightConvergenceWorker {
     fn spawn_inner<S, F>(
         cache: Arc<SharedBlockCache<S, F>>,
         fonts: FontLibrary,
-        writeback_tx: Option<Sender<TreeWriteback>>,
+        writeback_tx: Option<WritebackSender>,
         subscribed: Option<SubscribedState>,
     ) -> Self
     where
@@ -330,7 +331,7 @@ where
     cache: Arc<SharedBlockCache<S, F>>,
     job_rx: Receiver<(u64, ConvergenceJob)>,
     result_tx: Sender<MeasuredBlockHeight>,
-    writeback_tx: Option<Sender<TreeWriteback>>,
+    writeback_tx: Option<WritebackSender>,
     completed_seq: Arc<AtomicU64>,
 }
 
@@ -361,7 +362,7 @@ where
     fn process_writeback_job(
         &mut self,
         job: &ConvergenceJob,
-        writeback_tx: &Sender<TreeWriteback>,
+        writeback_tx: &WritebackSender,
     ) -> Option<bool> {
         let total_blocks = job.snapshot.block_count();
         let mut cursor = RadialConvergenceCursor::new(total_blocks, job.viewport_center);
@@ -415,7 +416,7 @@ fn flush_height_batch(
     job: &ConvergenceJob,
     working_tree: &mut BlockSumTree,
     batch: &mut Vec<MeasuredHeightEntry>,
-    writeback_tx: &Sender<TreeWriteback>,
+    writeback_tx: &WritebackSender,
 ) -> Option<()> {
     if batch.is_empty() {
         return Some(());

@@ -14,7 +14,7 @@ pub mod table_export;
 pub use block_eval::{BlockEvalCache, BlockEvalJob, BlockEvalPool, EvalCancelToken};
 pub use doc_hub::{
     DocIndexSubscriber, DocumentEvent, DocumentIndexHub, EditOrigin, SharedDocument, TreePatch,
-    TreeWriteback, WritebackOutcome,
+    TreeWriteback, WritebackOutcome, WritebackSender,
 };
 
 pub use document::{

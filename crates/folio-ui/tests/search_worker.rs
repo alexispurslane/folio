@@ -372,3 +372,91 @@ fn incremental_single_block_edit_split_and_merge_patch_search_without_full_resca
     assert_eq!(cache.full_scan_count(), 2);
     assert_eq!(cache.incremental_patch_count(), 4);
 }
+
+#[test]
+fn search_worker_set_on_published_fires_for_async_scan_and_replace_all_and_stays_silent_when_unset()
+{
+    let doc = build_large_doc(100);
+    let query = SearchQuery {
+        pattern: r"\bcat\b".into(),
+        replacement: "hound".into(),
+        regex_mode: true,
+        exact_case: false,
+    };
+    let ignores = Arc::new(SearchIgnoreSet::default());
+    let cache = Arc::new(SharedSearchCache::new());
+    let worker = SearchWorker::spawn(Arc::clone(&cache));
+
+    // 1. Unset callback: async scan completes silently without panicking.
+    worker.submit_search_with_threshold(
+        SearchRequest {
+            doc_id: 1,
+            doc_version: doc.version(),
+            query_epoch: 1,
+            replacement_epoch: 1,
+            snapshot: doc.snapshot(),
+            viewport_blocks: 0..10,
+            query: query.clone(),
+            ignores: Arc::clone(&ignores),
+            replace_mode: false,
+        },
+        0,
+    );
+    worker.wait_idle();
+    let rev_before = cache.revision();
+    assert!(rev_before > 0);
+    assert!(!cache.matches().is_empty());
+
+    // 2. Register push callback and verify async scan publishes with advancing revision.
+    let (tx, rx) = std::sync::mpsc::channel::<u64>();
+    worker.set_on_published(Arc::new(move |rev| {
+        let _ = tx.send(rev);
+    }));
+
+    worker.submit_search_with_threshold(
+        SearchRequest {
+            doc_id: 1,
+            doc_version: doc.version(),
+            query_epoch: 2,
+            replacement_epoch: 1,
+            snapshot: doc.snapshot(),
+            viewport_blocks: 0..10,
+            query: query.clone(),
+            ignores: Arc::clone(&ignores),
+            replace_mode: false,
+        },
+        0,
+    );
+    let mut last_scan_rev = rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("on_published must fire promptly for search scan");
+    worker.wait_idle();
+    while let Ok(rev) = rx.try_recv() {
+        last_scan_rev = rev;
+    }
+    assert!(last_scan_rev > rev_before);
+    assert_eq!(last_scan_rev, cache.revision());
+    assert!(!cache.meta().scanning);
+
+    // 3. Submit async Replace All and verify on_published fires with a newer revision and ready batch.
+    let job_id = worker
+        .submit_replace_all(ReplaceAllRequest {
+            doc_id: 1,
+            doc_version: doc.version(),
+            query_epoch: 2,
+            replacement_epoch: 1,
+            snapshot: doc.snapshot(),
+            query,
+            ignores,
+        })
+        .expect("replace all job should submit");
+    let rev_replace = rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("on_published must fire promptly after Replace All batch is ready");
+    assert!(rev_replace > last_scan_rev);
+    let batch = cache
+        .take_ready_replace_all()
+        .expect("ready Replace All batch must be published before callback fires");
+    assert_eq!(batch.job_id, job_id);
+    assert!(!batch.items.is_empty());
+}

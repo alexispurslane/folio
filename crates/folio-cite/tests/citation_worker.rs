@@ -585,3 +585,75 @@ fn switching_back_to_document_whose_authors_updated_while_inactive_pushes_cited_
         "switching back to doc1 must push its updated cited_authors (got {current:?})"
     );
 }
+
+#[test]
+fn citation_worker_set_on_published_fires_on_reformat_and_unchanged_items_and_stays_silent_when_unset()
+ {
+    let hub = DocumentIndexHub::new();
+    let index = Arc::new(ArcSwap::from_pointee(CitationSearchIndex::build(vec![
+        sample_citation("smith2020", "Alice Smith", "Book One"),
+    ])));
+    let cache = Arc::new(SharedCitationCache::new());
+    let worker = Arc::new(CitationWorker::spawn(
+        Arc::clone(&cache),
+        Arc::clone(&index),
+        hub.writeback_sender(),
+        CitationDocConfig {
+            style: CitationStyle::Mla,
+            placement: BibliographyPlacement::Bibliography,
+        },
+        CitationWorkerHooks::default(),
+    ));
+    hub.register(Arc::clone(&worker) as Arc<dyn DocIndexSubscriber>);
+
+    // 1. Unset callback: initial document settles cleanly without panicking.
+    let doc1 = SharedDocument::new(
+        10,
+        DocumentBuffer::from_markdown("Uncited intro."),
+        Arc::clone(&hub),
+    );
+    hub.activate_document(10, doc1.snapshot(), 0..1);
+    wait_idle(&worker);
+    assert!(cache.revision() > 0);
+
+    // 2. Register push callbacks for both CitationWorker publish and DocumentIndexHub writeback.
+    let (pub_tx, pub_rx) = std::sync::mpsc::channel::<(u64, bool)>();
+    worker.set_on_published(Arc::new(move |doc_id, labels_changed| {
+        let _ = pub_tx.send((doc_id, labels_changed));
+    }));
+    let (wb_tx, wb_rx) = std::sync::mpsc::channel::<()>();
+    hub.set_on_writeback(Arc::new(move || {
+        let _ = wb_tx.send(());
+    }));
+
+    // 3. Activate cited doc -> reformat_tracked publishes with labels_changed = true and enqueues writeback.
+    let doc2 = SharedDocument::new(
+        42,
+        DocumentBuffer::from_markdown("Body citing [@smith2020]."),
+        Arc::clone(&hub),
+    );
+    hub.activate_document(42, doc2.snapshot(), 0..1);
+    let (doc_id, labels_changed) = pub_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("on_published must fire promptly after reformat_tracked");
+    assert_eq!(doc_id, 42);
+    assert!(labels_changed);
+    wb_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("hub on_writeback must fire when CitationWorker emits bibliography writeback");
+    for wb in hub.drain_writebacks(8) {
+        let _ = doc2.apply_writeback(wb);
+    }
+    wait_idle(&worker);
+    while pub_rx.try_recv().is_ok() {}
+
+    // 4. Plain prose edit with unchanged citations & matching bibliography -> process_doc_event fast path publishes with labels_changed = false.
+    doc2.edit(EditOrigin::User, |d| {
+        d.insert_text(DocPos::new(0, 0), "More ");
+    });
+    let (doc_id_fast, labels_changed_fast) = pub_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("on_published must fire promptly on process_doc_event fast path");
+    assert_eq!(doc_id_fast, 42);
+    assert!(!labels_changed_fast);
+}

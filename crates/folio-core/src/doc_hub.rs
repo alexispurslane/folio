@@ -21,7 +21,7 @@ use crate::document::{BlockContentChange, ComposedBlockDelta, DocumentBuffer, Do
 use crate::markdown::BibliographyEntrySpec;
 use crate::sum_tree::{BlockSumTree, MeasuredHeightEntry, TreeRootPin};
 use arc_swap::ArcSwapOption;
-use crossbeam_channel::{Receiver, Sender, unbounded};
+use crossbeam_channel::{Receiver, SendError, Sender, unbounded};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -129,12 +129,36 @@ pub trait DocIndexSubscriber: Send + Sync {
     fn on_document_event(&self, event: &DocumentEvent);
 }
 
+/// Optional push notification callback fired immediately after a `TreeWriteback` is enqueued.
+type WritebackCallback = Arc<dyn Fn() + Send + Sync>;
+
+/// Cloneable writeback channel handle that enqueues a `TreeWriteback` and immediately invokes
+/// the registered `DocumentIndexHub` writeback callback (if any).
+#[derive(Clone)]
+pub struct WritebackSender {
+    tx: Sender<TreeWriteback>,
+    on_writeback: Arc<RwLock<Option<WritebackCallback>>>,
+}
+
+impl WritebackSender {
+    /// Sends `wb` on the underlying channel and immediately fires the registered callback on success.
+    pub fn send(&self, wb: TreeWriteback) -> Result<(), Box<SendError<TreeWriteback>>> {
+        self.tx.send(wb).map_err(Box::new)?;
+        let cb = self.on_writeback.read().ok().and_then(|g| g.clone());
+        if let Some(cb) = cb {
+            cb();
+        }
+        Ok(())
+    }
+}
+
 /// Central document broadcast bus coordinating all registered block-level indexing workers
 /// and collecting persistent `TreeWriteback` payloads from workers that refine `BlockSumTree`.
 pub struct DocumentIndexHub {
     subscribers: RwLock<Vec<Arc<dyn DocIndexSubscriber>>>,
     writeback_tx: Sender<TreeWriteback>,
     writeback_rx: Receiver<TreeWriteback>,
+    on_writeback: Arc<RwLock<Option<WritebackCallback>>>,
     active_doc_id: AtomicU64,
     active_viewport_start: AtomicUsize,
     active_viewport_end: AtomicUsize,
@@ -149,6 +173,7 @@ impl DocumentIndexHub {
             subscribers: RwLock::new(Vec::new()),
             writeback_tx,
             writeback_rx,
+            on_writeback: Arc::new(RwLock::new(None)),
             active_doc_id: AtomicU64::new(0),
             active_viewport_start: AtomicUsize::new(0),
             active_viewport_end: AtomicUsize::new(32),
@@ -163,9 +188,19 @@ impl DocumentIndexHub {
         }
     }
 
+    /// Registers a push callback fired immediately after any worker enqueues a `TreeWriteback`.
+    pub fn set_on_writeback(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+        if let Ok(mut guard) = self.on_writeback.write() {
+            *guard = Some(cb);
+        }
+    }
+
     /// Returns a cloneable non-blocking channel sender for workers returning `TreeWriteback`s.
-    pub fn writeback_sender(&self) -> Sender<TreeWriteback> {
-        self.writeback_tx.clone()
+    pub fn writeback_sender(&self) -> WritebackSender {
+        WritebackSender {
+            tx: self.writeback_tx.clone(),
+            on_writeback: Arc::clone(&self.on_writeback),
+        }
     }
 
     /// Returns `true` when at least one `TreeWriteback` is queued for commit.

@@ -16,7 +16,7 @@ use folio_core::{
 use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 
 /// Maximum block count that populates the legacy eager `DocumentMinimap` snapshot.
@@ -134,11 +134,11 @@ impl SharedSpellCache {
         self.spans.check_invariants();
     }
 
-    fn clear_outputs(&self) {
+    fn clear_outputs(&self) -> u64 {
         self.doc_issues.store(Arc::new(Vec::new()));
         self.minimap.store(Arc::new(DocumentMinimap::default()));
         self.ngrams.store(Arc::new(DocNgramModel::default()));
-        self.revision.fetch_add(1, Ordering::Release);
+        self.revision.fetch_add(1, Ordering::Release) + 1
     }
 }
 
@@ -154,10 +154,13 @@ pub struct SpellJob {
     pub enabled: bool,
 }
 
+/// Push callback notified with `(doc_id, revision)` immediately after spellcheck diagnostics publish.
+type SpellPublishedCallback = Arc<dyn Fn(u64, u64) + Send + Sync>;
+
 /// Dedicated background spellcheck coordinator thread (`folio-spellcheck`) subscribed to
 /// `DocumentIndexHub`.
 pub struct SpellWorker {
-    job_tx: Sender<(u64, SpellJob)>,
+    job_tx: Sender<(u64, u64, SpellJob)>,
     submitted_seq: Arc<AtomicU64>,
     completed_seq: Arc<AtomicU64>,
     enabled: AtomicBool,
@@ -165,22 +168,26 @@ pub struct SpellWorker {
     personal: ArcSwap<HashSet<String>>,
     session_ignore: ArcSwap<HashSet<String>>,
     cited_authors: ArcSwap<HashSet<String>>,
-    last_event: Mutex<Option<(DocumentSnapshot, Range<usize>)>>,
+    last_event: Mutex<Option<(u64, DocumentSnapshot, Range<usize>)>>,
+    on_published: Arc<RwLock<Option<SpellPublishedCallback>>>,
     _handle: Option<JoinHandle<()>>,
 }
 
 impl SpellWorker {
     /// Spawns the background spellcheck coordinator sharing `dict` and `cache`.
     pub fn spawn(dict: Arc<SpellDictionary>, cache: Arc<SharedSpellCache>) -> Self {
-        let (job_tx, job_rx) = unbounded::<(u64, SpellJob)>();
+        let (job_tx, job_rx) = unbounded::<(u64, u64, SpellJob)>();
         let submitted_seq = Arc::new(AtomicU64::new(0));
         let completed_seq = Arc::new(AtomicU64::new(0));
+        let on_published: Arc<RwLock<Option<SpellPublishedCallback>>> =
+            Arc::new(RwLock::new(None));
         let worker_loop = SpellWorkerLoop {
             job_rx,
             dict,
             cache,
             submitted_seq: Arc::clone(&submitted_seq),
             completed_seq: Arc::clone(&completed_seq),
+            on_published: Arc::clone(&on_published),
             last_published: None,
         };
 
@@ -199,14 +206,26 @@ impl SpellWorker {
             session_ignore: ArcSwap::from_pointee(HashSet::new()),
             cited_authors: ArcSwap::from_pointee(HashSet::new()),
             last_event: Mutex::new(None),
+            on_published,
             _handle: Some(handle),
+        }
+    }
+
+    /// Registers a push callback fired with `(doc_id, revision)` right after `SharedSpellCache` publishes.
+    pub fn set_on_published(&self, cb: Arc<dyn Fn(u64, u64) + Send + Sync>) {
+        if let Ok(mut guard) = self.on_published.write() {
+            *guard = Some(cb);
         }
     }
 
     /// Submits a new snapshot job, superseding any queued older jobs.
     pub fn submit(&self, job: SpellJob) {
+        self.submit_for_doc(0, job);
+    }
+
+    fn submit_for_doc(&self, doc_id: u64, job: SpellJob) {
         let seq = self.submitted_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        let _ = self.job_tx.send((seq, job));
+        let _ = self.job_tx.send((seq, doc_id, job));
     }
 
     /// Returns `true` while any submitted snapshot has not yet published its outputs.
@@ -276,21 +295,29 @@ impl SpellWorker {
 
     fn resubmit_last(&self) {
         let held = self.last_event.lock().ok().and_then(|g| g.clone());
-        if let Some((snapshot, viewport_blocks)) = held {
-            self.submit_with_config(snapshot, viewport_blocks);
+        if let Some((doc_id, snapshot, viewport_blocks)) = held {
+            self.submit_with_config(doc_id, snapshot, viewport_blocks);
         }
     }
 
-    fn submit_with_config(&self, snapshot: DocumentSnapshot, viewport_blocks: Range<usize>) {
-        self.submit(SpellJob {
-            snapshot,
-            viewport_blocks,
-            dict_epoch: self.dict_epoch.load(Ordering::Acquire),
-            personal: self.personal.load_full(),
-            session_ignore: self.session_ignore.load_full(),
-            cited_authors: self.cited_authors.load_full(),
-            enabled: self.enabled.load(Ordering::Acquire),
-        });
+    fn submit_with_config(
+        &self,
+        doc_id: u64,
+        snapshot: DocumentSnapshot,
+        viewport_blocks: Range<usize>,
+    ) {
+        self.submit_for_doc(
+            doc_id,
+            SpellJob {
+                snapshot,
+                viewport_blocks,
+                dict_epoch: self.dict_epoch.load(Ordering::Acquire),
+                personal: self.personal.load_full(),
+                session_ignore: self.session_ignore.load_full(),
+                cited_authors: self.cited_authors.load_full(),
+                enabled: self.enabled.load(Ordering::Acquire),
+            },
+        );
     }
 }
 
@@ -300,9 +327,17 @@ impl DocIndexSubscriber for SpellWorker {
             return;
         }
         if let Ok(mut guard) = self.last_event.lock() {
-            *guard = Some((event.snapshot.clone(), event.viewport_blocks.clone()));
+            *guard = Some((
+                event.doc_id,
+                event.snapshot.clone(),
+                event.viewport_blocks.clone(),
+            ));
         }
-        self.submit_with_config(event.snapshot.clone(), event.viewport_blocks.clone());
+        self.submit_with_config(
+            event.doc_id,
+            event.snapshot.clone(),
+            event.viewport_blocks.clone(),
+        );
     }
 }
 
@@ -314,23 +349,25 @@ struct LastSpellState {
 }
 
 struct SpellWorkerLoop {
-    job_rx: Receiver<(u64, SpellJob)>,
+    job_rx: Receiver<(u64, u64, SpellJob)>,
     dict: Arc<SpellDictionary>,
     cache: Arc<SharedSpellCache>,
     submitted_seq: Arc<AtomicU64>,
     completed_seq: Arc<AtomicU64>,
+    on_published: Arc<RwLock<Option<SpellPublishedCallback>>>,
     last_published: Option<LastSpellState>,
 }
 
 impl SpellWorkerLoop {
     fn run(mut self) {
-        while let Ok((mut seq, mut job)) = self.job_rx.recv() {
+        while let Ok((mut seq, mut doc_id, mut job)) = self.job_rx.recv() {
             // Coalesce queued jobs so rapid typing only checks the newest snapshot.
-            while let Ok((newer_seq, newer_job)) = self.job_rx.try_recv() {
+            while let Ok((newer_seq, newer_doc_id, newer_job)) = self.job_rx.try_recv() {
                 seq = newer_seq;
+                doc_id = newer_doc_id;
                 job = newer_job;
             }
-            self.process_job(seq, job);
+            self.process_job(seq, doc_id, job);
         }
     }
 
@@ -338,11 +375,19 @@ impl SpellWorkerLoop {
         self.submitted_seq.load(Ordering::Acquire) != seq
     }
 
-    fn process_job(&mut self, seq: u64, job: SpellJob) {
+    fn notify_published(&self, doc_id: u64, revision: u64) {
+        let cb = self.on_published.read().ok().and_then(|g| g.clone());
+        if let Some(cb) = cb {
+            cb(doc_id, revision);
+        }
+    }
+
+    fn process_job(&mut self, seq: u64, doc_id: u64, job: SpellJob) {
         if !job.enabled || self.dict.is_empty() {
             self.last_published = None;
-            self.cache.clear_outputs();
+            let rev = self.cache.clear_outputs();
             self.completed_seq.store(seq, Ordering::Release);
+            self.notify_published(doc_id, rev);
             return;
         }
 
@@ -355,22 +400,28 @@ impl SpellWorkerLoop {
             cited_authors: &job.cited_authors,
         };
 
-        if self.try_incremental_patch(seq, &job, &ctx) {
+        if self.try_incremental_patch(seq, doc_id, &job, &ctx) {
             return;
         }
 
-        self.warm_viewport(seq, &job, &ctx);
+        self.warm_viewport(seq, doc_id, &job, &ctx);
         if self.is_superseded(seq) {
             return;
         }
 
-        self.sweep_document(seq, &job, &ctx);
+        self.sweep_document(seq, doc_id, &job, &ctx);
     }
 
     /// Block-local fast path: when `job.snapshot` evolved from `self.last_published` through
     /// a small composed splice (`<= INCREMENTAL_PATCH_MAX_BLOCKS`), evaluate only those dirty
     /// blocks and splice `doc_issues` in `O(log I)` without walking all `B` blocks.
-    fn try_incremental_patch(&mut self, seq: u64, job: &SpellJob, ctx: &CheckContext<'_>) -> bool {
+    fn try_incremental_patch(
+        &mut self,
+        seq: u64,
+        doc_id: u64,
+        job: &SpellJob,
+        ctx: &CheckContext<'_>,
+    ) -> bool {
         let Some(last) = self.last_published else {
             return false;
         };
@@ -382,7 +433,7 @@ impl SpellWorkerLoop {
         };
         let Some(delta) = maybe_delta else {
             // Exact same version and epoch: warm any newly scrolled viewport blocks only.
-            self.warm_viewport(seq, job, ctx);
+            self.warm_viewport(seq, doc_id, job, ctx);
             if !self.is_superseded(seq) {
                 self.completed_seq.store(seq, Ordering::Release);
             }
@@ -451,13 +502,14 @@ impl SpellWorkerLoop {
         self.cache
             .incremental_patch_count
             .fetch_add(1, Ordering::Release);
-        self.cache.revision.fetch_add(1, Ordering::Release);
+        let rev = self.cache.revision.fetch_add(1, Ordering::Release) + 1;
         self.completed_seq.store(seq, Ordering::Release);
+        self.notify_published(doc_id, rev);
         true
     }
 
     /// Phase 1: Viewport blocks FIRST (< 0.5 ms) so visible red squiggles land immediately.
-    fn warm_viewport(&self, seq: u64, job: &SpellJob, ctx: &CheckContext<'_>) {
+    fn warm_viewport(&self, seq: u64, doc_id: u64, job: &SpellJob, ctx: &CheckContext<'_>) {
         if self.is_superseded(seq) {
             return;
         }
@@ -472,14 +524,15 @@ impl SpellWorkerLoop {
             },
         );
         if self.cache.spans.len() > before {
-            self.cache.revision.fetch_add(1, Ordering::Release);
+            let rev = self.cache.revision.fetch_add(1, Ordering::Release) + 1;
+            self.notify_published(doc_id, rev);
         }
     }
 
     /// Phase 2: Single parallel `N = ceil(B / M)` pass on `BlockEvalPool::global()` reusing
     /// lock-free cached generations while assembling `DocSpellIssue`, bounded `DocNgramModel`,
     /// and small-doc `DocumentMinimap`.
-    fn sweep_document(&mut self, seq: u64, job: &SpellJob, ctx: &CheckContext<'_>) {
+    fn sweep_document(&mut self, seq: u64, doc_id: u64, job: &SpellJob, ctx: &CheckContext<'_>) {
         let total = job.snapshot.block_count();
         let Some(all_issues) = self.collect_issues_parallel(seq, job) else {
             return;
@@ -514,8 +567,9 @@ impl SpellWorkerLoop {
             dict_epoch: job.dict_epoch,
         });
         self.cache.full_sweep_count.fetch_add(1, Ordering::Release);
-        self.cache.revision.fetch_add(1, Ordering::Release);
+        let rev = self.cache.revision.fetch_add(1, Ordering::Release) + 1;
         self.completed_seq.store(seq, Ordering::Release);
+        self.notify_published(doc_id, rev);
     }
 
     fn collect_issues_parallel(&self, seq: u64, job: &SpellJob) -> Option<Vec<DocSpellIssue>> {
