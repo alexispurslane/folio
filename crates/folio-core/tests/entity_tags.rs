@@ -404,3 +404,106 @@ proptest! {
         at_end.check_invariants();
     }
 }
+
+#[test]
+fn detect_active_entity_trigger_handles_escapes_code_invalid_chars_and_autoclose() {
+    use folio_core::{EntityTrigger, detect_active_entity_trigger};
+
+    // Non-char-boundary inside multi-byte UTF-8 returns None safely.
+    assert!(detect_active_entity_trigger("é[[Ma", 1).is_none());
+
+    // Odd vs even preceding backslashes.
+    assert!(detect_active_entity_trigger(r"\[[Ma", 5).is_none());
+    assert!(detect_active_entity_trigger(r"\\\[[Ma", 7).is_none());
+    assert_eq!(
+        detect_active_entity_trigger(r"\\[[Ma", 6),
+        Some(EntityTrigger {
+            block_idx: 0,
+            replace_range: 2..6,
+            query: "Ma".into(),
+        })
+    );
+
+    // Odd vs even backticks before `[[`.
+    assert!(detect_active_entity_trigger("`code [[Ma", 10).is_none());
+    assert_eq!(
+        detect_active_entity_trigger("`code` [[Ma", 11),
+        Some(EntityTrigger {
+            block_idx: 0,
+            replace_range: 7..11,
+            query: "Ma".into(),
+        })
+    );
+
+    // Forbidden query chars and exact 80-byte boundary.
+    for bad in [
+        "[[a]b",
+        "[[a[b",
+        "[[a|b",
+        "[[a`b",
+        "[[a\nb",
+        "[[a\rb",
+    ] {
+        assert!(
+            detect_active_entity_trigger(bad, bad.len()).is_none(),
+            "must reject {bad:?}"
+        );
+    }
+    let exact80 = format!("[[{}", "a".repeat(80));
+    assert_eq!(
+        detect_active_entity_trigger(&exact80, exact80.len()).map(|t| t.query.len()),
+        Some(80)
+    );
+    let over80 = format!("[[{}", "a".repeat(81));
+    assert!(detect_active_entity_trigger(&over80, over80.len()).is_none());
+
+    // Immediately-following auto-closed `]]` is consumed in replace_range.
+    assert_eq!(
+        detect_active_entity_trigger("See [[Ma]] rest", 8),
+        Some(EntityTrigger {
+            block_idx: 0,
+            replace_range: 4..10,
+            query: "Ma".into(),
+        })
+    );
+}
+
+#[test]
+fn parse_entity_tags_handles_escapes_multitick_code_single_bracket_and_offsets() {
+    use folio_core::{EntityTagRange, parse_entity_tags, try_parse_entity_tag_at};
+
+    // Single `[` or non-`[[` start rejected by try_parse_entity_tag_at.
+    assert!(try_parse_entity_tag_at("[Solo]]", 0).is_none());
+    assert!(try_parse_entity_tag_at("x[[A]]", 0).is_none());
+    // Single `]` inside tag body rejected.
+    assert!(try_parse_entity_tag_at("[[A]B]]", 0).is_none());
+    // Non-zero start offset with padded target and display preserves exact byte offsets.
+    let s = "xx[[  Mara  |  Boss  ]]yy";
+    assert_eq!(
+        try_parse_entity_tag_at(s, 2),
+        Some(EntityTagRange {
+            raw_range: 2..23,
+            target_range: 6..10,
+            display_range: 15..19,
+        })
+    );
+
+    // Escapes, trailing backslash, unclosed backtick, multi-tick code span, and single `[` before `[[`.
+    let raw = r"\[[Esc]] ``[[Code]]`` `unclosed [prefix [[Real|Disp]] end\";
+    let tags = parse_entity_tags(raw);
+    assert_eq!(tags.len(), 1);
+    assert_eq!(&raw[tags[0].target_range.clone()], "Real");
+    assert_eq!(&raw[tags[0].display_range.clone()], "Disp");
+
+    // Trailing single `]` at EOF, code span starting at byte 0, and adjacent multi-tick spans.
+    assert!(try_parse_entity_tag_at("[[a]", 0).is_none());
+    let zero_start = "`[[No]]`[[Yes]]";
+    let zero_tags = parse_entity_tags(zero_start);
+    assert_eq!(zero_tags.len(), 1);
+    assert_eq!(&zero_start[zero_tags[0].target_range.clone()], "Yes");
+
+    let adjacent_ticks = "``[[No1]]`` [[Yes2]] ``[[No2]]``";
+    let adj_tags = parse_entity_tags(adjacent_ticks);
+    assert_eq!(adj_tags.len(), 1);
+    assert_eq!(&adjacent_ticks[adj_tags[0].target_range.clone()], "Yes2");
+}

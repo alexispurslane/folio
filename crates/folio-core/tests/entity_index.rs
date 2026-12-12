@@ -559,3 +559,650 @@ proptest! {
         }
     }
 }
+
+fn build_entity_query_fixture_doc() -> DocumentBuffer {
+    let meta = DocumentMetadata {
+        entities: vec![
+            EntityEntry {
+                canonical_name: "Captain Mara".into(),
+                category: EntityCategory::Character,
+                aliases: vec!["MARA".into(), "The Captain".into()],
+                case_sensitive: false,
+            },
+            EntityEntry {
+                canonical_name: "AI".into(),
+                category: EntityCategory::Term,
+                aliases: vec!["A.I.".into()],
+                case_sensitive: true,
+            },
+            EntityEntry {
+                canonical_name: "Harbor Diner".into(),
+                category: EntityCategory::Location,
+                aliases: vec!["The Diner".into()],
+                case_sensitive: false,
+            },
+        ],
+        ..DocumentMetadata::default()
+    };
+
+    DocumentBuffer::from_blocks(vec![
+        BlockData::document_metadata(meta),
+        BlockData::script(ScriptElementKind::SceneHeading, "INT. HARBOR DINER - NIGHT"),
+        BlockData::script(ScriptElementKind::SceneHeading, "EXT. HARBOR DINER - DAY"),
+        BlockData::script(ScriptElementKind::SceneHeading, "INT./EXT. HARBOR DINER - DUSK"),
+        BlockData::script(ScriptElementKind::SceneHeading, "EXT./INT. HARBOR DINER - DAWN"),
+        BlockData::script(ScriptElementKind::SceneHeading, "INT/EXT HARBOR DINER - NIGHT"),
+        BlockData::script(ScriptElementKind::SceneHeading, "EXT/INT HARBOR DINER - DAY"),
+        BlockData::script(ScriptElementKind::SceneHeading, "I/E HARBOR DINER - DAY"),
+        BlockData::script(ScriptElementKind::Character, "MARA (V.O.)"),
+        BlockData::script(ScriptElementKind::Parenthetical, "(quietly)"),
+        BlockData::script(ScriptElementKind::Dialogue, "Check the A.I. telemetry."),
+        BlockData::script(ScriptElementKind::Character, "ELIAS"),
+        BlockData::script(ScriptElementKind::Dialogue, "Already on it."),
+        BlockData::script(ScriptElementKind::Character, "MARA"),
+        BlockData::script(ScriptElementKind::Dialogue, "Good."),
+        BlockData::text("Meet [[Captain Mara|The Boss]] while The Captain checks AI and ai."),
+    ])
+}
+
+#[test]
+fn entity_snapshot_queries_and_script_prediction() {
+    let doc = build_entity_query_fixture_doc();
+    let snap = doc.snapshot();
+    let idx = compute_entity_index_uncached(7, &snap);
+
+    // 1. EntityStats::total_mentions + find_entity (canonical, alias, case-sensitive exact/miss).
+    let mara = idx.find_entity("captain mara").expect("find by canonical");
+    assert_eq!(idx.find_entity("The Captain").map(|e| e.canonical_name.as_str()), Some("Captain Mara"));
+    assert_eq!(
+        mara.total_mentions(),
+        mara.declared_occurrences.len() + mara.prose_hits.len()
+    );
+    assert!(mara.declared_occurrences.len() >= 3 && !mara.prose_hits.is_empty());
+    assert!(idx.find_entity("AI").is_some());
+    assert!(idx.find_entity("A.I.").is_some());
+    assert!(idx.find_entity("ai").is_none(), "case-sensitive AI must not match lowercase ai");
+    assert!(idx.find_entity("Unknown").is_none());
+
+    // 2. matching_blocks_for_entity includes Character + Dialogue + tag/prose blocks.
+    let mara_blocks = idx.matching_blocks_for_entity("Captain Mara");
+    for expected_b in [8usize, 10, 13, 14, 15] {
+        assert!(mara_blocks.contains(&expected_b), "missing block {expected_b} in {mara_blocks:?}");
+    }
+    assert!(!mara_blocks.contains(&11));
+    assert!(!mara_blocks.contains(&12));
+
+    // 3. Location INT/EXT classification counts (5 INT./EXT.+I/E + 1 INT + 1 EXT = 6 int, 6 ext).
+    let loc = idx
+        .locations
+        .iter()
+        .find(|l| l.name == "HARBOR DINER")
+        .expect("HARBOR DINER location");
+    assert_eq!(loc.int_count, 6);
+    assert_eq!(loc.ext_count, 6);
+
+    // 4. predict_next_character alternates ELIAS before MARA after MARA -> ELIAS -> MARA.
+    let predicted = idx.predict_next_character(15);
+    assert_eq!(predicted.first().map(String::as_str), Some("ELIAS"));
+    assert_eq!(predicted.get(1).map(String::as_str), Some("MARA"));
+    assert_eq!(
+        idx.predict_next_character(11),
+        vec!["MARA".to_owned(), "ELIAS".to_owned()]
+    );
+}
+
+#[test]
+fn entity_focus_matcher_covers_turns_scenes_tags_prose_and_case_sensitivity() {
+    use folio_core::{EntityFocusMatcher, speaker_turn_canonical_name};
+
+    let doc = build_entity_query_fixture_doc();
+    let snap = doc.snapshot();
+
+    assert_eq!(speaker_turn_canonical_name(&snap, 8).as_deref(), Some("MARA"));
+    assert_eq!(speaker_turn_canonical_name(&snap, 9).as_deref(), Some("MARA"));
+    assert_eq!(speaker_turn_canonical_name(&snap, 10).as_deref(), Some("MARA"));
+    assert_eq!(speaker_turn_canonical_name(&snap, 15), None);
+    assert_eq!(speaker_turn_canonical_name(&snap, 99), None);
+
+    let mara_focus = EntityFocusMatcher::from_snapshot(&snap, "Captain Mara");
+    assert!(mara_focus.matches_block(&snap, 8));
+    assert!(mara_focus.matches_block(&snap, 9));
+    assert!(mara_focus.matches_block(&snap, 10));
+    assert!(mara_focus.matches_block(&snap, 15));
+    assert!(!mara_focus.matches_block(&snap, 11));
+    assert!(!mara_focus.matches_block(&snap, 99));
+
+    let diner_focus = EntityFocusMatcher::from_snapshot(&snap, "Harbor Diner");
+    assert!(diner_focus.matches_block(&snap, 1));
+    assert!(!diner_focus.matches_block(&snap, 12));
+
+    let ai_focus = EntityFocusMatcher::from_snapshot(&snap, "AI");
+    assert!(ai_focus.matches_block(&snap, 10), "matches A.I. alias in dialogue");
+    assert!(ai_focus.matches_block(&snap, 15), "matches uppercase AI in prose");
+    let lower_only = DocumentBuffer::from_blocks(vec![
+        BlockData::document_metadata(doc.document_metadata().unwrap().clone()),
+        BlockData::text("only lowercase ai and [[ai]] here"),
+    ]);
+    let lower_snap = lower_only.snapshot();
+    assert!(!ai_focus.matches_block(&lower_snap, 1));
+}
+
+#[test]
+fn entity_rename_covers_locations_long_snippets_case_adaptation_and_metadata_upsert() {
+    use folio_core::{find_entity_prose_mentions, plan_entity_rename, upsert_entity_in_metadata};
+    use std::collections::HashSet;
+
+    let mut meta = DocumentMetadata {
+        entities: vec![
+            EntityEntry {
+                canonical_name: "Harbor Diner".into(),
+                category: EntityCategory::Location,
+                aliases: vec!["The Diner".into()],
+                case_sensitive: false,
+            },
+            EntityEntry {
+                canonical_name: "Mara".into(),
+                category: EntityCategory::Character,
+                aliases: vec![],
+                case_sensitive: false,
+            },
+        ],
+        ..DocumentMetadata::default()
+    };
+
+    let long_prose = format!(
+        "{} MARA meets Mara and mara inside {} at dusk.",
+        "Leading narrative context well over thirty six characters before the hit",
+        "Trailing narrative context well over thirty six characters after the hit"
+    );
+    let mut doc = DocumentBuffer::from_blocks(vec![
+        BlockData::document_metadata(meta.clone()),
+        BlockData::script(ScriptElementKind::SceneHeading, "  INT. HARBOR DINER - NIGHT"),
+        BlockData::script(ScriptElementKind::Character, "MARA (V.O.)"),
+        BlockData::text("Visit [[Harbor Diner|The Spot]] and [[Mara|Boss]]."),
+        BlockData::text(long_prose),
+    ]);
+    let snap = doc.snapshot();
+
+    // Long prose mentions carry leading and trailing ellipsis truncation.
+    assert!(find_entity_prose_mentions(&snap, "   ").is_empty());
+    let mara_mentions = find_entity_prose_mentions(&snap, "Mara");
+    assert_eq!(mara_mentions.len(), 3);
+    assert!(mara_mentions[0].snippet.starts_with("..."));
+    assert!(mara_mentions[0].snippet.ends_with("..."));
+
+    // Rename Location updates SceneHeading location byte range, [[Target|Custom]] target only, and metadata.
+    let loc_plan = plan_entity_rename(&snap, "Harbor Diner", "Bayside Cafe", &HashSet::new());
+    let _ = doc.apply_text_replacements_and_upsert_metadata(
+        &loc_plan.text_replacements,
+        loc_plan.metadata_updated,
+        DocPos::ZERO,
+    );
+    assert_eq!(doc.block_text(1), "  INT. BAYSIDE CAFE - NIGHT");
+    assert_eq!(doc.block_text(3), "Visit [[Bayside Cafe|The Spot]] and [[Mara|Boss]].");
+    assert_eq!(doc.document_metadata().unwrap().entities[0].canonical_name, "Bayside Cafe");
+
+    // Rename Character with opt-in prose adapts ALL-CAPS, TitleCase, and mixed-case new names.
+    let snap2 = doc.snapshot();
+    let mut prose_set = HashSet::new();
+    prose_set.insert(4usize);
+    let char_plan = plan_entity_rename(&snap2, "Mara", "Dr. Elena", &prose_set);
+    let _ = doc.apply_text_replacements_and_upsert_metadata(
+        &char_plan.text_replacements,
+        char_plan.metadata_updated,
+        DocPos::ZERO,
+    );
+    assert_eq!(doc.block_text(2), "DR. ELENA (V.O.)");
+    assert_eq!(doc.block_text(3), "Visit [[Bayside Cafe|The Spot]] and [[Dr. Elena|Boss]].");
+    assert!(doc.block_text(4).contains("DR. ELENA meets Dr. Elena and Dr. Elena"));
+
+    // upsert_entity_in_metadata trims, strips self-alias, deduplicates, and handles no-op updates.
+    assert!(!upsert_entity_in_metadata(
+        &mut meta,
+        None,
+        EntityEntry {
+            canonical_name: "   ".into(),
+            category: EntityCategory::Term,
+            aliases: vec![],
+            case_sensitive: false,
+        }
+    ));
+    assert!(upsert_entity_in_metadata(
+        &mut meta,
+        Some("Mara"),
+        EntityEntry {
+            canonical_name: " Elena ".into(),
+            category: EntityCategory::Character,
+            aliases: vec![" Elena ".into(), " ".into(), "Capt".into()],
+            case_sensitive: true,
+        }
+    ));
+    let elena = meta
+        .entities
+        .iter()
+        .find(|e| e.canonical_name == "Elena")
+        .unwrap()
+        .clone();
+    assert_eq!(elena.aliases, vec!["Capt"]);
+    assert!(elena.case_sensitive);
+    // Identical re-upsert returns false.
+    assert!(!upsert_entity_in_metadata(&mut meta, Some("Elena"), elena));
+    // New entity insert returns true.
+    assert!(upsert_entity_in_metadata(
+        &mut meta,
+        None,
+        EntityEntry {
+            canonical_name: "Solstice".into(),
+            category: EntityCategory::Concept,
+            aliases: vec![],
+            case_sensitive: false,
+        }
+    ));
+}
+
+#[test]
+fn shared_entity_cache_revision_and_sweep_counters_increment() {
+    use folio_core::DocIndexSubscriber;
+    let cache = Arc::new(SharedEntityIndexCache::new());
+    let worker = Arc::new(EntityIndexWorker::spawn(Arc::clone(&cache)));
+    let hub = DocumentIndexHub::new();
+    hub.register(Arc::clone(&worker) as Arc<dyn DocIndexSubscriber>);
+
+    let shared = SharedDocument::new(
+        55,
+        DocumentBuffer::from_markdown("Meet [[Captain Mara]] in town."),
+        Arc::clone(&hub),
+    );
+    let rev0 = cache.revision();
+    let sweeps0 = cache.full_sweep_count();
+    let pass_b0 = cache.pass_b_sweep_count();
+    hub.activate_document(55, shared.snapshot(), 0..1);
+    worker.wait_idle();
+    cache.check_invariants();
+    assert!(cache.revision() > rev0);
+    assert!(cache.full_sweep_count() > sweeps0);
+    assert!(cache.pass_b_sweep_count() > pass_b0);
+    assert_eq!(worker.cache().snapshot().doc_id, 55);
+    assert!(!worker.has_pending_work());
+}
+
+#[test]
+fn entity_index_mutation_hardening_registry_scenes_buckets_and_boundaries() {
+    use folio_core::{EntityFocusMatcher, parse_scene_heading, speaker_turn_canonical_name};
+
+    // 1. parse_scene_heading exact prefix length (`INT.`) and speaker_turn at block 0.
+    assert_eq!(parse_scene_heading("INT."), ("INT.".into(), String::new(), None));
+    let lead_dialogue = DocumentBuffer::from_blocks(vec![BlockData::script(
+        ScriptElementKind::Dialogue,
+        "Orphan opening line.",
+    )]);
+    assert_eq!(speaker_turn_canonical_name(&lead_dialogue.snapshot(), 0), None);
+
+    // 2. Registry spacing separation, case-sensitive vs insensitive aliases, shared fold-key buckets,
+    //    non-ASCII case variants, non-word prefix boundary, code block exclusion, adjacent tag end,
+    //    and multi-scene CharacterStats::scene_count.
+    let meta = DocumentMetadata {
+        entities: vec![
+            EntityEntry {
+                canonical_name: "Captain Mara".into(),
+                category: EntityCategory::Character,
+                aliases: vec!["Mara".into(), "The Captain".into()],
+                case_sensitive: false,
+            },
+            EntityEntry {
+                canonical_name: "AI".into(),
+                category: EntityCategory::Term,
+                aliases: vec!["A.I.".into(), "Ai".into()],
+                case_sensitive: true,
+            },
+            EntityEntry {
+                canonical_name: "ai".into(),
+                category: EntityCategory::Concept,
+                aliases: vec![],
+                case_sensitive: false,
+            },
+            EntityEntry {
+                canonical_name: "Élodie".into(),
+                category: EntityCategory::Character,
+                aliases: vec!["über".into()],
+                case_sensitive: false,
+            },
+            EntityEntry {
+                canonical_name: "#42".into(),
+                category: EntityCategory::Term,
+                aliases: vec![],
+                case_sensitive: false,
+            },
+        ],
+        ..DocumentMetadata::default()
+    };
+    let doc = DocumentBuffer::from_blocks(vec![
+        BlockData::document_metadata(meta.clone()),
+        BlockData::script(ScriptElementKind::SceneHeading, "INT. DOCK - NIGHT"),
+        BlockData::script(ScriptElementKind::Character, "MARA"),
+        BlockData::script(ScriptElementKind::Dialogue, "First line."),
+        BlockData::script(ScriptElementKind::Character, "MARA"),
+        BlockData::script(ScriptElementKind::Dialogue, "Second line same scene."),
+        BlockData::script(ScriptElementKind::SceneHeading, "EXT. PIER - DAY"),
+        BlockData::script(ScriptElementKind::Character, "MARA"),
+        BlockData::script(ScriptElementKind::Dialogue, "Second scene."),
+        BlockData::script(ScriptElementKind::SceneHeading, "INT. DECK - DUSK"),
+        BlockData::script(ScriptElementKind::Character, "MARA"),
+        BlockData::script(ScriptElementKind::Dialogue, "Third scene."),
+        BlockData::text(
+            "Tags [[the captain]] and [[a.i.]] and [[CaptainMara]] plus [[X]]Mara at end.",
+        ),
+        BlockData::text("Variants: AI, Ai, ai, élodie, ÜBER, unit#42, and Mara"),
+        BlockData::code("rust", "let x = \"Mara\";"),
+        BlockData::text("Only tag [[captain mara|The Boss]] here."),
+        BlockData::script(ScriptElementKind::SceneHeading, "INT. - NIGHT"),
+        BlockData::script(ScriptElementKind::SceneHeading, "INT. OTHER PLACE - NIGHT"),
+        BlockData::text("Unrelated tag [[Nobody]] here."),
+        BlockData::text("Only The Captain stands watch."),
+        BlockData::text("Only A.I. responds."),
+    ]);
+    let snap = doc.snapshot();
+    let idx = compute_entity_index_uncached(1, &snap);
+
+    // Spacing separation: `CaptainMara` must stay distinct from `Captain Mara`.
+    assert!(idx.find_entity("CaptainMara").is_some());
+    assert_ne!(
+        idx.find_entity("CaptainMara").unwrap().canonical_name,
+        "Captain Mara"
+    );
+    // `[[the captain]]` resolves to `Captain Mara` (not implicit); `[[a.i.]]` is distinct from `AI`.
+    assert!(idx.find_entity("the captain").unwrap().canonical_name == "Captain Mara");
+    assert!(idx.entities.iter().any(|e| e.canonical_name == "a.i."));
+    // `scene_count` counts 3 distinct scenes (not 4 cues).
+    let mara = idx.find_entity("Captain Mara").unwrap();
+    assert_eq!(mara.script_character.as_ref().unwrap().scene_count, 3);
+    // Shared fold-key buckets match `AI` and `Ai` on exact-case entity, `ai` on lowercase entity.
+    let ai_cs = idx.find_entity("AI").unwrap();
+    assert_eq!(ai_cs.prose_hits.len(), 3, "AI, Ai, and A.I. must match case-sensitive AI");
+    let ai_ci = idx.entities.iter().find(|e| e.canonical_name == "ai").unwrap();
+    assert_eq!(ai_ci.prose_hits.len(), 1, "lowercase ai must match case-insensitive ai entity");
+    // Non-ASCII case variants (`élodie`, `ÉLODIE`) and non-word prefix (`unit#42`).
+    let elodie = idx.find_entity("Élodie").unwrap();
+    assert_eq!(elodie.prose_hits.len(), 2);
+    let hash42 = idx.find_entity("#42").unwrap();
+    assert_eq!(hash42.prose_hits.len(), 1);
+    // Code block excluded; `[[X]]Mara` adjacent to tag end included.
+    assert!(mara.prose_hits.iter().all(|h| h.block_idx != 14));
+    assert!(mara.prose_hits.iter().any(|h| h.block_idx == 12));
+    assert!(mara.prose_hits.iter().any(|h| h.block_idx == 13));
+
+    // 3. EntityFocusMatcher lookup via lowercase alias/canonical, tag-only block, empty/other scene.
+    let by_alias = EntityFocusMatcher::from_snapshot(&snap, "the captain");
+    assert!(by_alias.matches_block(&snap, 15), "tag-only block must match via matches_name");
+    assert!(by_alias.matches_block(&snap, 13), "alias lookup must enrich with Mara prose");
+    assert!(!by_alias.matches_block(&snap, 18), "unrelated tag must not match");
+    let by_lower = EntityFocusMatcher::from_snapshot(&snap, "captain mara");
+    assert!(by_lower.matches_block(&snap, 15));
+    assert!(by_lower.matches_block(&snap, 19), "lowercase canonical lookup must enrich with alias");
+    let cs_miss = EntityFocusMatcher::from_snapshot(&snap, "ai");
+    assert!(!cs_miss.matches_block(&snap, 20), "lowercase ai must not match case-sensitive AI alias");
+    let dock_focus = EntityFocusMatcher::from_snapshot(&snap, "Dock");
+    assert!(dock_focus.matches_block(&snap, 1));
+    assert!(!dock_focus.matches_block(&snap, 16), "empty location scene must not match");
+    assert!(!dock_focus.matches_block(&snap, 17), "other location scene must not match");
+}
+
+#[test]
+fn entity_index_mutation_hardening_rename_snippets_and_category_guards() {
+    use folio_core::rename_entity_in_metadata;
+    use std::collections::HashSet;
+
+    // Rename boundaries: snippet exact 36-char window, hit at block end, empty char cue,
+    // lowercase target case adaptation, blank args, category guards, case-sensitive metadata rename.
+    let prefix35 = "a".repeat(35);
+    let suffix35 = "b".repeat(35);
+    let prefix50 = format!("{}12345678901234567890123456789012345", "Z".repeat(15));
+    let suffix50 = format!("12345678901234567890123456789012345{}", "W".repeat(15));
+    let mut rdoc = DocumentBuffer::from_blocks(vec![
+        BlockData::document_metadata(DocumentMetadata {
+            entities: vec![
+                EntityEntry {
+                    canonical_name: "Mara".into(),
+                    category: EntityCategory::Character,
+                    aliases: vec![],
+                    case_sensitive: false,
+                },
+                EntityEntry {
+                    canonical_name: "Harbor".into(),
+                    category: EntityCategory::Location,
+                    aliases: vec![],
+                    case_sensitive: false,
+                },
+                EntityEntry {
+                    canonical_name: "AI".into(),
+                    category: EntityCategory::Term,
+                    aliases: vec![],
+                    case_sensitive: true,
+                },
+            ],
+            ..DocumentMetadata::default()
+        }),
+        BlockData::text(format!("{prefix35} Mara {suffix35}")),
+        BlockData::text(format!("{prefix50} Mara {suffix50}")),
+        BlockData::text("Ends right on Mara"),
+        BlockData::script(ScriptElementKind::Character, "(V.O.)"),
+        BlockData::script(ScriptElementKind::Character, "HARBOR"),
+        BlockData::script(ScriptElementKind::SceneHeading, "INT. MARA - NIGHT"),
+        BlockData::text("Keep [[Other]] and rename [[AI]] only."),
+    ]);
+    let rsnap = rdoc.snapshot();
+    let mentions = folio_core::find_entity_prose_mentions(&rsnap, "Mara");
+    assert_eq!(mentions.len(), 3);
+    assert!(!mentions[0].snippet.starts_with("..."));
+    assert!(!mentions[0].snippet.ends_with("..."));
+    assert_eq!(
+        mentions[1].snippet,
+        "...12345678901234567890123456789012345 Mara 12345678901234567890123456789012345..."
+    );
+    assert_eq!(mentions[2].block_idx, 3);
+
+    // Blank old/new return empty plan.
+    assert!(
+        folio_core::plan_entity_rename(&rsnap, "   ", "Elena", &HashSet::new())
+            .text_replacements
+            .is_empty()
+    );
+    assert!(
+        folio_core::plan_entity_rename(&rsnap, "Mara", "   ", &HashSet::new())
+            .text_replacements
+            .is_empty()
+    );
+    // Category guards: Location `Harbor` does not rewrite Character `HARBOR`; Character `Mara`
+    // does not rewrite SceneHeading `INT. MARA - NIGHT`.
+    let harbor_plan = folio_core::plan_entity_rename(&rsnap, "Harbor", "Pier", &HashSet::new());
+    assert!(harbor_plan.text_replacements.iter().all(|(b, _, _)| *b != 5));
+    let mut end_prose = HashSet::new();
+    end_prose.insert(3usize);
+    let mara_lower_plan = folio_core::plan_entity_rename(&rsnap, "Mara", "elias", &end_prose);
+    assert!(mara_lower_plan.text_replacements.iter().all(|(b, _, _)| *b != 6));
+    let _ = rdoc.apply_text_replacements(&mara_lower_plan.text_replacements, DocPos::ZERO);
+    assert_eq!(rdoc.block_text(3), "Ends right on Elias");
+
+    // Empty character name before `(` must yield no replacement.
+    assert!(
+        folio_core::plan_entity_rename(&rsnap, "(V.O.)", "Elena", &HashSet::new())
+            .text_replacements
+            .is_empty()
+    );
+    // Case-sensitive tag & metadata rename.
+    let ai_plan = folio_core::plan_entity_rename(&rsnap, "AI", "ML", &HashSet::new());
+    assert_eq!(ai_plan.text_replacements.len(), 1);
+    assert_eq!(ai_plan.text_replacements[0].0, 7);
+    let _ = rdoc.apply_text_replacements(&ai_plan.text_replacements, DocPos::ZERO);
+    assert_eq!(rdoc.block_text(7), "Keep [[Other]] and rename [[ML]] only.");
+    let mut meta_copy = rsnap.document_metadata().unwrap().clone();
+    assert!(!rename_entity_in_metadata(&mut meta_copy, "ai", "ML"));
+    assert!(rename_entity_in_metadata(&mut meta_copy, "AI", "ML"));
+    assert!(meta_copy.entities.iter().any(|e| e.canonical_name == "ML"));
+    assert!(meta_copy.entities.iter().any(|e| e.canonical_name == "Mara"));
+}
+
+#[test]
+fn entity_index_predict_next_character_exact_boundary_and_64_fact_cap() {
+    // 1. predict_next_character at a Character block excludes the block itself (`<` vs `<=`).
+    let doc = build_entity_query_fixture_doc();
+    let idx = compute_entity_index_uncached(1, &doc.snapshot());
+    assert_eq!(
+        idx.predict_next_character(13),
+        vec!["MARA".to_owned(), "ELIAS".to_owned()]
+    );
+
+    // 2. MAX_SCENE_SPEAKER_WALK_FACTS = 64 boundary.
+    let mut blocks = vec![
+        BlockData::script(ScriptElementKind::SceneHeading, "INT. LAB - DAY"),
+        BlockData::script(ScriptElementKind::Character, "CAROL"),
+    ];
+    for _ in 0..5 {
+        blocks.push(BlockData::script(ScriptElementKind::Dialogue, "Busy."));
+    }
+    blocks.push(BlockData::script(ScriptElementKind::SceneHeading, "EXT. ROOF - NIGHT"));
+    blocks.push(BlockData::script(ScriptElementKind::Character, "ALICE")); // fact #64 from end when 63 facts follow
+    blocks.push(BlockData::script(ScriptElementKind::Character, "BOB"));
+    for _ in 0..62 {
+        blocks.push(BlockData::script(ScriptElementKind::Dialogue, "Tick."));
+    }
+    let idx64 = compute_entity_index_uncached(2, &DocumentBuffer::from_blocks(blocks.clone()).snapshot());
+    // 64 facts before `blocks.len()` => ALICE is the 64th walked fact and MUST be found.
+    assert_eq!(
+        idx64.predict_next_character(blocks.len()),
+        vec!["ALICE".to_owned(), "BOB".to_owned(), "CAROL".to_owned()]
+    );
+    // One more dialogue makes ALICE the 65th fact => excluded by 64-fact cap; CAROL (5 lines) ranks ahead.
+    blocks.push(BlockData::script(ScriptElementKind::Dialogue, "Tick 63."));
+    let idx65 = compute_entity_index_uncached(3, &DocumentBuffer::from_blocks(blocks.clone()).snapshot());
+    assert_eq!(
+        idx65.predict_next_character(blocks.len()),
+        vec!["BOB".to_owned(), "CAROL".to_owned(), "ALICE".to_owned()]
+    );
+}
+
+#[test]
+fn entity_worker_buffer_switch_bulk_edit_noop_fingerprint_and_pending_fast_path() {
+    use folio_core::DocIndexSubscriber;
+    use std::sync::Barrier;
+
+    let cache = Arc::new(SharedEntityIndexCache::new());
+    let worker = Arc::new(EntityIndexWorker::spawn(Arc::clone(&cache)));
+    let hub = DocumentIndexHub::new();
+    hub.register(Arc::clone(&worker) as Arc<dyn DocIndexSubscriber>);
+
+    // 1. Action-only script has empty dictionary -> Pass B skips sweep (`pass_b_sweep_count == 0`).
+    let action_only = SharedDocument::new(
+        1,
+        DocumentBuffer::from_blocks(vec![BlockData::script(ScriptElementKind::Action, "Rain falls.")]),
+        Arc::clone(&hub),
+    );
+    hub.activate_document(1, action_only.snapshot(), 0..1);
+    worker.wait_idle();
+    assert_eq!(cache.pass_b_sweep_count(), 0);
+
+    // 2. Same doc_id replaced with a fresh buffer at the same version (0) must full-sweep.
+    let buf_zero_a = SharedDocument::new(
+        2,
+        DocumentBuffer::from_markdown("Meet [[Alpha]] here."),
+        Arc::clone(&hub),
+    );
+    hub.activate_document(2, buf_zero_a.snapshot(), 0..1);
+    worker.wait_idle();
+    assert!(cache.snapshot().find_entity("Alpha").is_some());
+
+    let buf_a = SharedDocument::new(
+        2,
+        DocumentBuffer::from_markdown("Meet [[A]] here."),
+        Arc::clone(&hub),
+    );
+    hub.activate_document(2, buf_a.snapshot(), 0..1);
+    worker.wait_idle();
+    assert!(cache.snapshot().find_entity("A").is_some());
+    assert!(cache.snapshot().find_entity("Alpha").is_none());
+
+    // Duplicate event at unchanged version takes `Some(None)` zero-sweep path.
+    let full_before = cache.full_sweep_count();
+    let pass_b_before = cache.pass_b_sweep_count();
+    hub.activate_document(2, buf_a.snapshot(), 0..1);
+    worker.wait_idle();
+    assert_eq!(cache.full_sweep_count(), full_before);
+    assert_eq!(cache.pass_b_sweep_count(), pass_b_before);
+
+    // Dictionary-changing edit (`A` -> `E`, exercises fnv1a_byte `^=` vs `|=` on `0x41` vs `0x45`
+    // and fnv1a_str) triggers Pass B sweep without incrementing `incremental_patch_count`.
+    let inc_before = cache.incremental_patch_count();
+    let pb_before = cache.pass_b_sweep_count();
+    buf_a.edit(EditOrigin::User, |buf| {
+        let len = buf.block_text(0).len();
+        let _ = buf.apply_text_replacements(
+            &[(0, 0..len, "Meet [[E]] and E here.".into())],
+            DocPos::ZERO,
+        );
+    });
+    worker.wait_idle();
+    assert!(cache.pass_b_sweep_count() > pb_before);
+    assert_eq!(cache.incremental_patch_count(), inc_before);
+    assert_eq!(cache.snapshot().find_entity("E").unwrap().prose_hits.len(), 1);
+
+    // Fresh buffer with same doc_id=2 and version=0 must overwrite stale `E` with `Beta`.
+    let buf_b = SharedDocument::new(
+        2,
+        DocumentBuffer::from_markdown("Meet [[Beta]] here."),
+        Arc::clone(&hub),
+    );
+    hub.activate_document(2, buf_b.snapshot(), 0..1);
+    worker.wait_idle();
+    assert!(cache.snapshot().find_entity("Beta").is_some());
+    assert!(cache.snapshot().find_entity("E").is_none());
+
+    // 3. Bulk edit > 256 blocks forces full Pass A & Pass B sweep (not incremental).
+    let full_pre_bulk = cache.full_sweep_count();
+    let pb_pre_bulk = cache.pass_b_sweep_count();
+    buf_b.edit(EditOrigin::User, |buf| {
+        let extra: Vec<BlockData> = (0..260).map(|_| BlockData::text("Beta walks.")).collect();
+        buf.replace_blocks_without_undo(1, 0, &extra);
+    });
+    worker.wait_idle();
+    assert!(cache.full_sweep_count() > full_pre_bulk);
+    assert!(cache.pass_b_sweep_count() > pb_pre_bulk);
+
+    // 4. Plain-prose fast-path preserves `revision` when switching empty doc_id while idle.
+    let plain1 = SharedDocument::new(10, DocumentBuffer::from_markdown("Plain one."), Arc::clone(&hub));
+    hub.activate_document(10, plain1.snapshot(), 0..1);
+    worker.wait_idle();
+    let empty_rev = cache.snapshot().revision;
+    assert!(empty_rev > 0);
+    let plain2 = SharedDocument::new(11, DocumentBuffer::from_markdown("Plain two."), Arc::clone(&hub));
+    hub.activate_document(11, plain2.snapshot(), 0..1);
+    worker.wait_idle();
+    assert_eq!(cache.snapshot().doc_id, 11);
+    assert_eq!(cache.snapshot().revision, empty_rev);
+
+    // 5. Deterministic `has_pending_work()` == true check via `on_published` barrier, plus
+    //    ensuring plain-prose fast path does NOT bypass pending work.
+    let enter_barrier = Arc::new(Barrier::new(2));
+    let release_barrier = Arc::new(Barrier::new(2));
+    let eb = Arc::clone(&enter_barrier);
+    let rb = Arc::clone(&release_barrier);
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let armed_cb = Arc::clone(&armed);
+    worker.set_on_published(Arc::new(move |_doc_id, _rev| {
+        if armed_cb.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            eb.wait();
+            rb.wait();
+        }
+    }));
+    hub.activate_document(2, buf_b.snapshot(), 0..1);
+    enter_barrier.wait();
+    // Worker finished `store_snapshot` + `notify_published`, but has NOT reached `mark_completed`.
+    assert!(worker.has_pending_work());
+    // Switching to plain-prose doc 12 while work is pending must queue instead of taking fast path.
+    let plain3 = SharedDocument::new(12, DocumentBuffer::from_markdown("Plain three."), Arc::clone(&hub));
+    hub.activate_document(12, plain3.snapshot(), 0..1);
+    release_barrier.wait();
+    worker.wait_idle();
+    assert!(!worker.has_pending_work());
+    assert_eq!(cache.snapshot().doc_id, 12);
+    assert!(cache.snapshot().is_empty());
+}

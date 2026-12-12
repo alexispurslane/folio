@@ -293,14 +293,11 @@ pub fn upsert_entity_in_metadata(
 
     let match_name = old_name.unwrap_or(&entry.canonical_name);
     let match_key = normalize_entity_key(match_name);
-    if let Some(existing) = meta.entities.iter_mut().find(|e| {
-        if e.case_sensitive || entry.case_sensitive {
-            e.canonical_name.trim() == match_name.trim()
-                || normalize_entity_key(&e.canonical_name) == match_key
-        } else {
-            normalize_entity_key(&e.canonical_name) == match_key
-        }
-    }) {
+    if let Some(existing) = meta
+        .entities
+        .iter_mut()
+        .find(|e| normalize_entity_key(&e.canonical_name) == match_key)
+    {
         if *existing == entry {
             return false;
         }

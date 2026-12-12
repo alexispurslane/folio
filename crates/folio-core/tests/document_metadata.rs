@@ -731,3 +731,85 @@ fn apply_text_replacements_and_upsert_metadata_updates_existing_and_allocates_un
     let ids: std::collections::HashSet<u64> = (0..plain.block_count()).map(|i| plain.block(i).id).collect();
     assert_eq!(ids.len(), plain.block_count());
 }
+
+#[test]
+fn entity_category_labels_json_skip_false_and_yaml_entity_comments() {
+    use folio_core::{EntityCategory, EntityEntry};
+
+    assert_eq!(EntityCategory::Character.label(), "Character");
+    assert_eq!(EntityCategory::Location.label(), "Location");
+    assert_eq!(EntityCategory::Concept.label(), "Concept");
+    assert_eq!(EntityCategory::Term.label(), "Term");
+    assert_eq!(EntityCategory::Character.plural_label(), "Characters");
+    assert_eq!(EntityCategory::Location.plural_label(), "Locations");
+    assert_eq!(EntityCategory::Concept.plural_label(), "Concepts");
+    assert_eq!(EntityCategory::Term.plural_label(), "Terms");
+
+    let insensitive = EntityEntry {
+        canonical_name: "Mara".into(),
+        category: EntityCategory::Character,
+        aliases: vec!["Captain".into()],
+        case_sensitive: false,
+    };
+    let json_false = serde_json::to_string(&insensitive).expect("serialize insensitive");
+    assert!(
+        !json_false.contains("case_sensitive"),
+        "default case_sensitive=false must be skipped in JSON: {json_false}"
+    );
+    let sensitive = EntityEntry {
+        case_sensitive: true,
+        ..insensitive
+    };
+    let json_true = serde_json::to_string(&sensitive).expect("serialize sensitive");
+    assert!(json_true.contains("\"case_sensitive\":true"), "{json_true}");
+
+    // YAML entities with comments, blank lines, indented block-list aliases, and empty flow items.
+    let md = "\
+---
+title: Test
+entities:
+  # leading comment
+
+  - name: Captain Mara
+    category: character
+    aliases:
+      # alias comment
+      - Mara
+      - The Captain
+  - name: AI
+    category: term
+    aliases: [A.I., , Artificial Intelligence]
+    case_sensitive: true
+---
+
+Body text.";
+    let doc = DocumentBuffer::from_markdown(md);
+    let meta = doc.document_metadata().expect("parsed metadata");
+    assert_eq!(meta.entities.len(), 2);
+    assert_eq!(meta.entities[0].canonical_name, "Captain Mara");
+    assert_eq!(meta.entities[0].aliases, vec!["Mara", "The Captain"]);
+    assert!(!meta.entities[0].case_sensitive);
+    assert_eq!(meta.entities[1].canonical_name, "AI");
+    assert_eq!(meta.entities[1].aliases, vec!["A.I.", "Artificial Intelligence"]);
+    assert!(meta.entities[1].case_sensitive);
+
+    // 1-space entity indent, tab separator after colon, apostrophe in unquoted flow item,
+    // and empty `aliases:` immediately followed by a sibling entity at the same indent.
+    let edge_md = "\
+---
+title: Edge
+entities:
+ - name:\tO'Brien
+   aliases: [O'Brien, D'Arcy]
+ - aliases:
+ - name: Sibling
+---
+
+Body.";
+    let edge_doc = DocumentBuffer::from_markdown(edge_md);
+    let edge_meta = edge_doc.document_metadata().expect("parsed edge metadata");
+    assert_eq!(edge_meta.entities.len(), 2);
+    assert_eq!(edge_meta.entities[0].canonical_name, "O'Brien");
+    assert_eq!(edge_meta.entities[0].aliases, vec!["O'Brien", "D'Arcy"]);
+    assert_eq!(edge_meta.entities[1].canonical_name, "Sibling");
+}
