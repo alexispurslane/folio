@@ -104,13 +104,20 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cmake pkg-config libwayland-dev libxkbcommon-dev \
+            cmake pkg-config ffmpeg libwayland-dev libxkbcommon-dev \
             libfontconfig1-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev
           cat > "$GITHUB_WORKSPACE/ci-fonts.conf" <<EOF
           <?xml version="1.0"?>
           <!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
           <fontconfig>
             <dir>$GITHUB_WORKSPACE/ci-assets/fonts</dir>
+            <alias>
+              <family>sans-serif</family>
+              <prefer>
+                <family>Inter</family>
+                <family>Inter Variable</family>
+              </prefer>
+            </alias>
           </fontconfig>
           EOF
           echo "FONTCONFIG_FILE=$GITHUB_WORKSPACE/ci-fonts.conf" >> "$GITHUB_ENV"

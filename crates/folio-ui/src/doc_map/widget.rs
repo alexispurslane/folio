@@ -712,7 +712,7 @@ fn draw_heading_item<Renderer>(
             line_height: adv_text::LineHeight::default(),
             font: Font {
                 weight,
-                ..Font::DEFAULT
+                ..renderer.default_font()
             },
             align_x: adv_text::Alignment::Left,
             align_y: iced::alignment::Vertical::Center,

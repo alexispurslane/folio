@@ -601,7 +601,7 @@ fn draw_scene_text_line<Renderer>(
             line_height: adv_text::LineHeight::default(),
             font: Font {
                 weight,
-                ..Font::DEFAULT
+                ..renderer.default_font()
             },
             align_x,
             align_y: iced::alignment::Vertical::Center,

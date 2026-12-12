@@ -263,14 +263,15 @@ pub(crate) fn execute_key_stroke(
         );
         let now_block_type = (tab.session.cursor.block < doc.block_count())
             .then(|| doc.block(tab.session.cursor.block).data.block_type());
-        let publish_mutation = mutated
-            && (matches!(outcome, KeyOutcome::Command(_))
-                || had_selection
-                || mutation.word_count != prev_words
-                || mutation.block_count != prev_blocks
-                || now_block_type != prev_block_type
-                || prev_version <= 1
-                || matches!(&outcome, KeyOutcome::InsertText(s) if s.contains('\n') || s.contains(']')));
+        let publish_mutation = should_publish_mutation(&MutationPublishCheck {
+            mutated,
+            outcome: &outcome,
+            had_selection,
+            prev_version,
+            word_counts: (prev_words, mutation.word_count),
+            block_counts: (prev_blocks, mutation.block_count),
+            block_types: (prev_block_type, now_block_type),
+        });
         KeyStrokeResult::Applied(KeyStrokeMutationSummary {
             mutation: publish_mutation.then_some(mutation),
             cleared_block_sel,
@@ -285,6 +286,47 @@ pub(crate) fn execute_key_stroke(
             clipboard_write: env.clipboard_write.take(),
         })
     })
+}
+
+struct MutationPublishCheck<'a> {
+    mutated: bool,
+    outcome: &'a KeyOutcome,
+    had_selection: bool,
+    prev_version: u64,
+    word_counts: (usize, usize),
+    block_counts: (usize, usize),
+    block_types: (Option<folio_core::BlockType>, Option<folio_core::BlockType>),
+}
+
+fn should_publish_mutation(check: &MutationPublishCheck<'_>) -> bool {
+    let (prev_words, now_words) = check.word_counts;
+    let (prev_blocks, now_blocks) = check.block_counts;
+    let (prev_block_type, now_block_type) = check.block_types;
+    check.mutated
+        && (matches!(check.outcome, KeyOutcome::Command(_))
+            || check.had_selection
+            || is_outline_landmark(now_block_type)
+            || is_outline_landmark(prev_block_type)
+            || now_words != prev_words
+            || now_blocks != prev_blocks
+            || now_block_type != prev_block_type
+            || check.prev_version <= 1
+            || matches!(check.outcome, KeyOutcome::InsertText(s) if s.contains('\n') || s.contains(']')))
+}
+
+fn is_outline_landmark(block_type: Option<folio_core::BlockType>) -> bool {
+    matches!(
+        block_type,
+        Some(
+            folio_core::BlockType::Heading1
+                | folio_core::BlockType::Heading2
+                | folio_core::BlockType::Heading3
+                | folio_core::BlockType::Heading4
+                | folio_core::BlockType::Heading5
+                | folio_core::BlockType::Heading6
+                | folio_core::BlockType::SceneHeading
+        )
+    )
 }
 
 fn handle_isearch_key_stroke(
@@ -515,5 +557,52 @@ fn execute_editor_command(
             None
         }
         CommandEffect::AppAction(action) => Some(action),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use folio_core::BlockType;
+
+    #[test]
+    fn mid_word_mutation_publishes_for_outline_landmarks_but_skips_body_prose() {
+        let mid_word = KeyOutcome::InsertText("x".into());
+        for landmark in [
+            BlockType::Heading1,
+            BlockType::Heading2,
+            BlockType::Heading3,
+            BlockType::Heading4,
+            BlockType::Heading5,
+            BlockType::Heading6,
+            BlockType::SceneHeading,
+        ] {
+            assert!(
+                should_publish_mutation(&MutationPublishCheck {
+                    mutated: true,
+                    outcome: &mid_word,
+                    had_selection: false,
+                    prev_version: 5,
+                    word_counts: (10, 10),
+                    block_counts: (2, 2),
+                    block_types: (Some(landmark), Some(landmark)),
+                }),
+                "{landmark:?} mid-word edit must publish mutation so Outline stays live"
+            );
+        }
+        for body in [BlockType::Text, BlockType::Action, BlockType::Dialogue] {
+            assert!(
+                !should_publish_mutation(&MutationPublishCheck {
+                    mutated: true,
+                    outcome: &mid_word,
+                    had_selection: false,
+                    prev_version: 5,
+                    word_counts: (10, 10),
+                    block_counts: (2, 2),
+                    block_types: (Some(body), Some(body)),
+                }),
+                "{body:?} mid-word edit with unchanged word count must keep fast path"
+            );
+        }
     }
 }

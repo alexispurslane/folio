@@ -646,7 +646,12 @@ fn assert_iced_hud_and_sidebars(
         );
         for (_, heading_title) in &snap.active_doc_headings {
             if !heading_title.is_empty() {
-                assert!(sim.find(heading_title.as_str()).is_ok());
+                assert!(
+                    sim.find(heading_title.as_str()).is_ok(),
+                    "step {step}: outline/map missing heading {heading_title:?} (left_tab={:?}, headings={:?})",
+                    snap.left_drawer_tab,
+                    snap.active_doc_headings,
+                );
             }
         }
     } else {
@@ -2501,6 +2506,23 @@ fn layer2_screenwriting_chrome_lifecycle_from_prose_to_script() {
         ViewInteraction::DriveSpeakerFocusPass,
         ViewInteraction::TriggerScriptAutocomplete { mode_slot: 0 },
         ViewInteraction::TriggerScriptAutocomplete { mode_slot: 1 },
+    ];
+    replay_layer2_interactions(&interactions);
+}
+
+#[test]
+fn mid_word_heading_edit_keeps_outline_and_doc_map_in_sync_across_typography_change() {
+    let interactions = vec![
+        ViewInteraction::VerifySearchBlockScopeDropdown,
+        ViewInteraction::EditActiveDocAndVerifyView(0),
+        ViewInteraction::ClickTypographyControl(3),
+        ViewInteraction::OpenFileMenuAndSwitchSubmenus {
+            test_padding_click: false,
+        },
+        ViewInteraction::OpenFileMenuAndSwitchSubmenus {
+            test_padding_click: false,
+        },
+        ViewInteraction::ClickCitationsDefaultPlacement(BibliographyPlacement::Bibliography),
     ];
     replay_layer2_interactions(&interactions);
 }
