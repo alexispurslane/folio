@@ -473,6 +473,7 @@ fn virtualized_document_map_handles_fifty_thousand_blocks_with_bounded_lru_and_l
         image_aspects: Arc::new(HashMap::new()),
         doc_id: 1,
         doc_version: doc.version(),
+        ..DocumentMapSource::empty()
     };
     assert!(source.is_virtual_regime());
 
@@ -602,6 +603,7 @@ fn collapsed_headings_skip_subtrees_in_both_upward_and_downward_camera_walks() {
         image_aspects: Arc::new(HashMap::new()),
         doc_id: 2,
         doc_version: doc.version(),
+        ..DocumentMapSource::empty()
     };
     let mut lru = WordPillLru::new();
     let ed_vp_h = 700.0_f64;
@@ -715,6 +717,7 @@ fn large_manuscript_scrolling_down_never_wraps_viewport_bracket_backward_or_desy
         image_aspects: Arc::new(HashMap::new()),
         doc_id: 42,
         doc_version: doc.version(),
+        ..DocumentMapSource::empty()
     };
     let collapsed = BTreeSet::new();
     let mut lru = WordPillLru::new();
@@ -862,6 +865,7 @@ fn short_document_pins_block_zero_while_highlight_glides_across_rows() {
         image_aspects: Arc::new(HashMap::new()),
         doc_id: 7,
         doc_version: doc.version(),
+        ..DocumentMapSource::empty()
     };
     let collapsed = BTreeSet::new();
     let mut lru = WordPillLru::new();
@@ -915,6 +919,7 @@ fn empty_document_and_viewport_handle_geometry_handle_boundaries_cleanly() {
         image_aspects: Arc::new(HashMap::new()),
         doc_id: 99,
         doc_version: 0,
+        ..DocumentMapSource::empty()
     };
     let mut lru = WordPillLru::new();
     let frame = compute_viewport_camera_frame(
@@ -1010,6 +1015,7 @@ fn collapsed_index_handles_nested_leaf_middle_and_final_sections_with_exact_inte
         image_aspects: Arc::new(HashMap::new()),
         doc_id: 11,
         doc_version: doc.version(),
+        ..DocumentMapSource::empty()
     };
     let mut collapsed = BTreeSet::new();
     collapsed.insert(doc.block(0).id); // Part A (0..5, ed_y 0..500)
@@ -1096,6 +1102,7 @@ fn viewport_camera_locks_exact_sub_block_interpolation_margins_overscan_and_anch
         image_aspects: Arc::new(HashMap::new()),
         doc_id: 12,
         doc_version: doc.version(),
+        ..DocumentMapSource::empty()
     };
     let collapsed = BTreeSet::new();
     let mut lru = WordPillLru::new();
@@ -1212,6 +1219,7 @@ fn viewport_camera_pins_top_and_bottom_edges_without_premature_pull() {
         image_aspects: Arc::new(HashMap::new()),
         doc_id: 16,
         doc_version: doc.version(),
+        ..DocumentMapSource::empty()
     };
     let collapsed = BTreeSet::new();
     let mut lru = WordPillLru::new();
@@ -1306,6 +1314,7 @@ fn viewport_camera_clamps_tall_brackets_respects_rail_gutter_and_caps_window_ite
         image_aspects: Arc::new(HashMap::new()),
         doc_id: 13,
         doc_version: 0,
+        ..DocumentMapSource::empty()
     };
     let mut lru = WordPillLru::new();
     let f_narrow = compute_viewport_camera_frame(
@@ -1347,6 +1356,7 @@ fn viewport_camera_clamps_tall_brackets_respects_rail_gutter_and_caps_window_ite
         image_aspects: Arc::new(HashMap::new()),
         doc_id: 14,
         doc_version: many_doc.version(),
+        ..DocumentMapSource::empty()
     };
     // Tall bracket inside 160 px map panel: hl_h ~ 85 px (> 0.65 * 140 = 91? use ed_vp_h = 320 -> 8 dividers = 116 px!).
     let f_tall_hl = compute_viewport_camera_frame(
@@ -1419,6 +1429,7 @@ fn viewport_camera_clamps_tall_brackets_respects_rail_gutter_and_caps_window_ite
         image_aspects: Arc::new(HashMap::new()),
         doc_id: 15,
         doc_version: short_doc.version(),
+        ..DocumentMapSource::empty()
     };
     let f_short_end = compute_viewport_camera_frame(
         &short_src,
@@ -1836,6 +1847,7 @@ fn virtualized_doc_map_tracks_secondary_block_range_collapsed_hits_and_lru_reten
         image_aspects: Arc::new(HashMap::new()),
         doc_id: 77,
         doc_version: vdoc.version(),
+        ..DocumentMapSource::empty()
     };
 
     // Uncollapsed: check per-block `has_secondary_match` AND LRU retains all 4 prose blocks without evicting early.
@@ -1881,6 +1893,72 @@ fn virtualized_doc_map_tracks_secondary_block_range_collapsed_hits_and_lru_reten
         col_frame.layout.items[1].visual,
         DocumentMapItemVisual::Heading {
             collapsed: true,
+            collapsed_secondary_hit: true,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn document_map_preserves_search_and_spell_highlights_on_screenplay_blocks_and_scenes() {
+    use folio_core::ScriptElementKind;
+    use folio_ui::{DocumentMapBlockKind, build_document_map_with_secondary};
+
+    let doc = DocumentBuffer::from_blocks(vec![
+        BlockData::heading(1, "ACT I"),
+        BlockData::script(ScriptElementKind::SceneHeading, "INT. ARCHIVE - DAY"),
+        BlockData::script(ScriptElementKind::Action, "A dust mote drifts."),
+        BlockData::script(ScriptElementKind::Character, "MARA"),
+        BlockData::script(ScriptElementKind::Parenthetical, "(whispering)"),
+        BlockData::script(ScriptElementKind::Dialogue, "Check the ledger."),
+        BlockData::script(ScriptElementKind::Transition, "CUT TO:"),
+        BlockData::script(ScriptElementKind::Shot, "CLOSE ON LEDGER"),
+    ]);
+
+    let search_hits = vec![
+        MatchAnchor {
+            block_idx: 1,
+            raw_range: 5..12,
+        },
+        MatchAnchor {
+            block_idx: 5,
+            raw_range: 10..16,
+        },
+    ];
+    let spell_hits = vec![MatchAnchor {
+        block_idx: 2,
+        raw_range: 2..6,
+    }];
+
+    let data = build_document_map_with_secondary(&doc, &search_hits, &spell_hits, &HashMap::new());
+    assert!(matches!(
+        data.blocks[1].kind,
+        DocumentMapBlockKind::SceneHeading { .. }
+    ));
+    assert_eq!(data.blocks[2].kind, DocumentMapBlockKind::ScriptAction);
+    assert_eq!(data.blocks[3].kind, DocumentMapBlockKind::ScriptCharacter);
+    assert_eq!(
+        data.blocks[4].kind,
+        DocumentMapBlockKind::ScriptParenthetical
+    );
+    assert_eq!(data.blocks[5].kind, DocumentMapBlockKind::ScriptDialogue);
+    assert_eq!(data.blocks[6].kind, DocumentMapBlockKind::ScriptTransition);
+    assert_eq!(data.blocks[7].kind, DocumentMapBlockKind::ScriptShot);
+
+    assert_eq!(data.blocks[1].block_matches, vec![0]);
+    assert_eq!(data.blocks[5].block_matches, vec![1]);
+    assert!(data.blocks[2].has_secondary_match);
+
+    // Collapsing Scene 1 absorbs Dialogue search match (1) and Action spell match!
+    let collapsed = BTreeSet::from([doc.block(1).id]);
+    let layout = compute_document_map_layout(&data, &collapsed, 260.0);
+    assert_eq!(layout.items.len(), 2);
+    assert!(matches!(
+        layout.items[1].visual,
+        DocumentMapItemVisual::SceneHeading {
+            collapsed: true,
+            collapsed_match_count: 1,
+            collapsed_first_match: Some(1),
             collapsed_secondary_hit: true,
             ..
         }

@@ -226,11 +226,11 @@ impl FolioApp {
     fn handle_citation_trigger_signal(
         &mut self,
         pane_id: PaneId,
-        trigger: Option<folio_core::CitationTrigger>,
+        trigger: Option<super::AutocompleteTrigger>,
         caret_rect: folio_typo::Rect,
     ) -> Task<Message> {
         if let Some(trig) = trigger {
-            return self.open_or_update_autocomplete(pane_id, trig, caret_rect);
+            return self.open_or_update_unified_autocomplete(pane_id, trig, caret_rect);
         }
         self.overlay.close_autocomplete();
         Task::none()
@@ -488,7 +488,11 @@ impl FolioApp {
         let mut tasks = Vec::new();
         if commit.trigger.is_some() || ac_open {
             if let Some(trig) = commit.trigger {
-                tasks.push(self.open_or_update_autocomplete(pane_id, trig, commit.caret_rect));
+                tasks.push(self.open_or_update_unified_autocomplete(
+                    pane_id,
+                    trig,
+                    commit.caret_rect,
+                ));
             } else {
                 self.overlay.close_autocomplete();
             }
@@ -560,7 +564,7 @@ impl FolioApp {
                 }
                 if let Some(trigger) = summary.trigger_update {
                     if let Some(trig) = trigger {
-                        tasks.push(self.open_or_update_autocomplete(
+                        tasks.push(self.open_or_update_unified_autocomplete(
                             pane_id,
                             trig,
                             summary.caret_rect,

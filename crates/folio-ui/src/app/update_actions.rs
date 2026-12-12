@@ -824,7 +824,7 @@ impl FolioApp {
         if pasted {
             self.mark_document_dirty(tab_entry.doc_id);
             if let Some(trig) = trigger_out {
-                return self.open_or_update_autocomplete(pane, trig, caret_rect);
+                return self.open_or_update_unified_autocomplete(pane, trig, caret_rect);
             }
         }
         Task::none()
@@ -851,14 +851,14 @@ impl FolioApp {
                     folio_core::detect_active_citation_trigger(&text, pos.offset)
                 {
                     trig.block_idx = pos.block;
-                    trigger_out = Some(trig);
+                    trigger_out = Some(super::AutocompleteTrigger::from_citation(trig));
                 }
                 caret_rect = tab.last_caret_rect;
             });
         }
         self.mark_document_dirty(doc_id);
         if let Some(trig) = trigger_out {
-            return self.open_or_update_autocomplete(pane, trig, caret_rect);
+            return self.open_or_update_unified_autocomplete(pane, trig, caret_rect);
         }
         Task::none()
     }
@@ -1340,7 +1340,7 @@ fn commit_block_drag_move(
 fn apply_paste_to_tab(
     tab: &mut crate::doc_widget::LiveTabModel,
     clip: Option<String>,
-) -> (bool, Option<folio_core::CitationTrigger>, Rect) {
+) -> (bool, Option<super::AutocompleteTrigger>, Rect) {
     let mut pasted = false;
     let mut trigger_out = None;
     let mut caret_rect = Rect {
@@ -1364,16 +1364,7 @@ fn apply_paste_to_tab(
             pasted = true;
         }
         if pasted {
-            let pos = doc.clamp_pos(tab.session.cursor);
-            if doc.block(pos.block).data.supports_inline_markdown() {
-                let text = doc.block_text(pos.block);
-                if let Some(mut trig) =
-                    folio_core::detect_active_citation_trigger(&text, pos.offset)
-                {
-                    trig.block_idx = pos.block;
-                    trigger_out = Some(trig);
-                }
-            }
+            trigger_out = super::detect_active_autocomplete_trigger(doc, tab.session.cursor);
             caret_rect = tab.last_caret_rect;
         }
     });

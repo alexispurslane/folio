@@ -213,6 +213,7 @@ impl FolioApp {
             Message::VideoPlayer(action) => self.update_video_player(action),
             Message::BlockFlag(action) => self.handle_block_flag_action(action),
             Message::Metadata(action) => self.update_metadata_action(action),
+            Message::ScriptInspector(action) => self.update_script_inspector(action),
 
             other => self.update_editing_and_tools(other),
         }
@@ -368,6 +369,10 @@ impl FolioApp {
                 if self.settings.panels.outline_open {
                     self.refresh_active_outline();
                 }
+                Task::none()
+            }
+            WorkerEvent::ScriptIndexUpdated { doc_id, .. } => {
+                self.refresh_open_script_autocomplete(doc_id);
                 Task::none()
             }
             WorkerEvent::SearchUpdated { .. } => {
@@ -731,6 +736,9 @@ impl FolioApp {
         self.sync_typography_from_settings();
         self.persist_settings();
         self.notify_typography_changed();
+        if self.settings.panels.outline_open {
+            self.refresh_active_doc_map();
+        }
         if self.overlay.is_settings() {
             self.ensure_font_preview_fresh();
         }
@@ -1116,6 +1124,9 @@ impl FolioApp {
             }
             Message::SelectRightDrawer(drawer) => {
                 self.overlay.close_file_menu();
+                if drawer == RightDrawer::Script && !self.active_doc_has_script_blocks() {
+                    return self.focus_editor();
+                }
                 self.settings.panels.right_panel_open = true;
                 self.settings.right_drawer_tab = drawer;
                 self.persist_settings();
@@ -1123,6 +1134,9 @@ impl FolioApp {
             }
             Message::ToggleDrawer(drawer) => {
                 self.overlay.close_chrome_overlay();
+                if drawer == RightDrawer::Script && !self.active_doc_has_script_blocks() {
+                    return self.focus_editor();
+                }
                 if self.settings.panels.right_panel_open && self.settings.right_drawer_tab == drawer {
                     self.settings.panels.right_panel_open = false;
                     self.persist_settings();

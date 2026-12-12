@@ -16,6 +16,8 @@ mod metadata_ops;
 mod overlay_state;
 mod overlays;
 mod palette_view;
+pub mod script_autocomplete;
+pub mod script_inspector;
 mod search_ops;
 mod search_view;
 mod selection_toolbar;
@@ -58,6 +60,14 @@ pub use metadata_ops::{
     METADATA_FIELD_TITLE_ID, METADATA_FIELD_WEBSITE_ID, METADATA_REFRESH_BUTTON_ID, MetadataAction,
     infer_document_metadata, local_today_ymd,
 };
+pub use script_autocomplete::{
+    AUTOCOMPLETE_POPUP_ID, AutocompleteTrigger, ScriptAutocompleteCandidate,
+    build_script_candidates, detect_active_autocomplete_trigger,
+};
+pub use script_inspector::{
+    RIGHT_TAB_SCRIPT_ID, SCRIPT_RENAME_APPLY_ID, SCRIPT_RENAME_INPUT_ID, SCRIPT_SUBTAB_CAST_ID,
+    SCRIPT_SUBTAB_LOCATIONS_ID, ScriptInspectorAction, ScriptInspectorTab,
+};
 pub use search_ops::{SearchPanelMode, SearchPanelState};
 pub use selection_toolbar::{
     SELECTION_LINK_BUTTON_ID, SELECTION_LINK_INPUT_ID, SELECTION_TOOLBAR_ID, SelectionFormatAction,
@@ -91,20 +101,21 @@ use crossbeam_channel::Sender;
 use folio_cite::{
     BibliographyPlacement, CitationDocConfig, CitationKind, CitationSearchIndex, CitationStyle,
     CitationWorker, CitationWorkerHooks, CloudSyncBatch, FirefoxSyncCredentials, LibraryFilter,
-    ManualCitationLink, MetadataUpdate, PendingFxAuth, SearchHit, SharedCitationCache,
+    ManualCitationLink, MetadataUpdate, PendingFxAuth, SharedCitationCache,
 };
 use folio_core::{
-    BlockType, CitationTrigger, DocIndexSubscriber, DocumentBuffer, DocumentIndexHub, HeadingEntry,
-    KeymapMode, SharedDocument, extract_headings,
+    BlockType, DocIndexSubscriber, DocumentBuffer, DocumentIndexHub, HeadingEntry, KeymapMode,
+    SharedDocument, extract_headings,
 };
 use folio_spell::{PersonalDictionary, SharedSpellCache, SpellDictionary, SpellWorker};
 use folio_typo::{
     AlignmentMode, FontLibrary, HeightConvergenceWorker, MathLayoutEngine, ParagraphLayoutEngine,
-    Rect, TypographyConfig, clamped_frame_typography,
+    TypographyConfig, clamped_frame_typography,
 };
 use iced::widget::image;
 use iced::{Color, Event, Font, Subscription, Task, Theme, event, mouse, time, window};
 use overlay_state::{ActiveDrag, ActiveOverlay};
+use script_autocomplete::AutocompleteState;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -223,12 +234,13 @@ pub enum LeftDrawer {
     Spelling,
 }
 
-/// Which tab is active inside the right Sources panel (`Citations`, `Library`).
+/// Which tab is active inside the right Sources panel (`Citations`, `Library`, and `Script` when screenplay blocks exist).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum RightDrawer {
     #[default]
     DocumentCitations,
     AllBookmarks,
+    Script,
 }
 
 /// Submenu expanded alongside the titlebar File dropdown.
@@ -289,28 +301,6 @@ pub(super) struct AutocompleteRowSpec<'a> {
 pub(super) struct ManualAutocompleteEntry {
     pub(super) link: ManualCitationLink,
     pub(super) preview_cite_key: String,
-}
-
-/// Active `[@` fuzzy citation autocomplete popup state.
-#[derive(Debug, Clone)]
-pub(super) struct AutocompleteState {
-    pub(super) pane_id: PaneId,
-    pub(super) trigger: CitationTrigger,
-    pub(super) caret_rect: Rect,
-    pub(super) manual_link: Option<ManualAutocompleteEntry>,
-    pub(super) hits: Vec<SearchHit>,
-    pub(super) exact_url_match: bool,
-    pub(super) selected: usize,
-}
-
-impl AutocompleteState {
-    pub(super) fn manual_offset(&self) -> usize {
-        usize::from(self.manual_link.is_some())
-    }
-
-    pub(super) fn total_items(&self) -> usize {
-        self.manual_offset() + self.hits.len()
-    }
 }
 
 /// Active floating Emacs kill-ring fuzzy picker (`C-c y` or `M-y` outside yank chain).
@@ -680,9 +670,10 @@ pub enum Message {
     // Spotlight Command Palette
     Palette(PaletteMessage),
 
-    // Per-block flags and right-margin flag-tagged comments
+    // Per-block flags, metadata, and data-driven Script Inspector
     BlockFlag(BlockFlagAction),
     Metadata(MetadataAction),
+    ScriptInspector(ScriptInspectorAction),
 
     // Headless GPU screenshot verification (`FOLIO_SCREENSHOT_OUT`)
     DiagnosticCaptureStage(u8),
@@ -710,6 +701,7 @@ pub struct FolioApp {
     pub(super) doc_map: DocMapState,
     pub(super) media: MediaState,
     pub citations_ui: CitationsUiState,
+    pub(super) script_inspector: script_inspector::ScriptInspectorState,
     pub(super) input: InputState,
     pub(super) test_hooks: TestHooks,
 
@@ -730,6 +722,21 @@ struct RenderServicesInit<'a> {
     search_index: Arc<ArcSwap<CitationSearchIndex>>,
     store_writer: Sender<StoreWriteOp>,
     worker_events_tx: UnboundedSender<WorkerEvent>,
+}
+
+fn spawn_script_index_worker(
+    worker_events_tx: &UnboundedSender<WorkerEvent>,
+) -> (
+    Arc<folio_core::SharedScriptIndexCache>,
+    Arc<folio_core::ScriptIndexWorker>,
+) {
+    let cache = Arc::new(folio_core::SharedScriptIndexCache::new());
+    let worker = Arc::new(folio_core::ScriptIndexWorker::spawn(Arc::clone(&cache)));
+    let script_tx = worker_events_tx.clone();
+    worker.set_on_published(Arc::new(move |doc_id, revision| {
+        let _ = script_tx.send(WorkerEvent::ScriptIndexUpdated { doc_id, revision });
+    }));
+    (cache, worker)
 }
 
 fn build_render_services(init: RenderServicesInit<'_>) -> Arc<SharedRenderServices> {
@@ -759,6 +766,7 @@ fn build_render_services(init: RenderServicesInit<'_>) -> Arc<SharedRenderServic
     search_worker.set_on_published(Arc::new(move |revision| {
         let _ = search_tx.send(WorkerEvent::SearchUpdated { revision });
     }));
+    let (script_cache, script_worker) = spawn_script_index_worker(&init.worker_events_tx);
     let citation_cache = Arc::new(SharedCitationCache::new());
     let doc_usage_tags: Arc<RwLock<HashMap<u64, String>>> = Arc::new(RwLock::new(HashMap::new()));
 
@@ -832,6 +840,8 @@ fn build_render_services(init: RenderServicesInit<'_>) -> Arc<SharedRenderServic
         .register(Arc::clone(&citation_worker) as Arc<dyn DocIndexSubscriber>);
     init.index_hub
         .register(Arc::clone(&height_worker) as Arc<dyn DocIndexSubscriber>);
+    init.index_hub
+        .register(Arc::clone(&script_worker) as Arc<dyn DocIndexSubscriber>);
 
     let widget_event_tx = init.worker_events_tx;
     let on_widget_event = RwLock::new(Some(Arc::new(move |ev| {
@@ -872,6 +882,8 @@ fn build_render_services(init: RenderServicesInit<'_>) -> Arc<SharedRenderServic
         ghost_min_chars: AtomicU8::new(init.settings.ghost_min_chars),
         search_cache,
         search_worker,
+        script_cache,
+        script_worker,
         search_highlights: ArcSwap::from_pointee(SearchHighlightOverlay::default()),
         on_widget_event,
     })
@@ -1099,6 +1111,7 @@ impl FolioApp {
                 bookmarks_page: 0,
                 bookmarks_page_hits: Vec::new(),
             },
+            script_inspector: script_inspector::ScriptInspectorState::default(),
             input: InputState {
                 focused_editor_pane: Arc::new(AtomicU64::new(initial_focused_pane)),
                 shift_held: false,

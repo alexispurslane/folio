@@ -948,8 +948,25 @@ impl FolioApp {
         &'a self,
         ac: &'a AutocompleteState,
     ) -> Element<'a, Message> {
+        let super::script_autocomplete::AutocompletePayload::Citation {
+            ref manual_link,
+            ref hits,
+            exact_url_match,
+        } = ac.payload
+        else {
+            let super::script_autocomplete::AutocompletePayload::Script { ref candidates } =
+                ac.payload
+            else {
+                return space::horizontal().into();
+            };
+            return self.view_script_autocomplete(ac, candidates);
+        };
+        let query = match &ac.trigger {
+            super::AutocompleteTrigger::Citation { query, .. } => query.as_str(),
+            _ => "",
+        };
         let p = self.settings.theme.palette();
-        let query_preview = truncate(&ac.trigger.query, 34);
+        let query_preview = truncate(query, 34);
 
         let mut list = column![
             row![
@@ -969,7 +986,7 @@ impl FolioApp {
         .spacing(4);
 
         let mut rows: Vec<(usize, AutocompleteRowSpec<'_>)> = Vec::with_capacity(ac.total_items());
-        if let Some(ref manual) = ac.manual_link {
+        if let Some(manual) = manual_link {
             let note = if let Some(ref doi) = manual.link.doi {
                 Some(format!("Adds to library · DOI {}", truncate(doi, 34)))
             } else {
@@ -988,13 +1005,13 @@ impl FolioApp {
             ));
         }
 
-        let offset = ac.manual_offset();
-        for (idx, hit) in ac.hits.iter().enumerate() {
+        let offset = usize::from(manual_link.is_some());
+        for (idx, hit) in hits.iter().enumerate() {
             let item_idx = offset + idx;
             let source_tag = if hit.is_bookmark { "★" } else { "History" };
             let note = (!hit.used_in_docs.is_empty())
                 .then(|| format!("Cited in: {}", hit.used_in_docs.join(", ")));
-            let badge = (ac.exact_url_match && idx == 0).then_some("In library");
+            let badge = (exact_url_match && idx == 0).then_some("In library");
             rows.push((
                 item_idx,
                 AutocompleteRowSpec {
@@ -1029,6 +1046,7 @@ impl FolioApp {
         }
 
         container(list)
+            .id(Id::new(super::AUTOCOMPLETE_POPUP_ID))
             .width(Length::Fixed(460.0))
             .padding(8)
             .style(move |_| kit::elevated_popover_surface(p))

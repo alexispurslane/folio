@@ -353,7 +353,8 @@ impl FolioApp {
             while std::time::Instant::now() < deadline {
                 let busy = self.services.spell_worker.has_pending_work()
                     || self.services.search_worker.has_pending_work()
-                    || self.services.citation_worker.has_pending_work();
+                    || self.services.citation_worker.has_pending_work()
+                    || self.services.script_worker.has_pending_work();
                 if !busy {
                     break;
                 }
@@ -370,6 +371,7 @@ impl FolioApp {
             if !self.services.spell_worker.has_pending_work()
                 && !self.services.search_worker.has_pending_work()
                 && !self.services.citation_worker.has_pending_work()
+                && !self.services.script_worker.has_pending_work()
                 && !pending_writebacks
                 && !pending_events
             {
@@ -380,10 +382,11 @@ impl FolioApp {
             }
         }
         panic!(
-            "flush_background_workers_sync timed out (spell={}, search={}, cite={}, writebacks={}, events={})",
+            "flush_background_workers_sync timed out (spell={}, search={}, cite={}, script={}, writebacks={}, events={})",
             self.services.spell_worker.has_pending_work(),
             self.services.search_worker.has_pending_work(),
             self.services.citation_worker.has_pending_work(),
+            self.services.script_worker.has_pending_work(),
             self.services.index_hub.has_pending_writebacks(),
             self.worker_events_stream.has_pending_events(),
         );
@@ -725,16 +728,11 @@ impl FolioApp {
         self.active_doc_map_camera()
     }
 
-    /// Returns `(selected_index, hit_cite_keys)` when `[@` citation autocomplete is open.
+    /// Returns `(selected_index, candidate_keys)` when unified autocomplete is open.
     pub fn active_autocomplete_snapshot(&self) -> Option<(usize, Vec<String>)> {
-        self.overlay.as_autocomplete().map(|ac| {
-            let mut keys = Vec::new();
-            if let Some(ref manual) = ac.manual_link {
-                keys.push(manual.preview_cite_key.clone());
-            }
-            keys.extend(ac.hits.iter().map(|h| h.cite_key.clone()));
-            (ac.selected, keys)
-        })
+        self.overlay
+            .as_autocomplete()
+            .map(|ac| (ac.selected, ac.snapshot_keys()))
     }
 
     /// Returns `true` when the Citation Editor modal is open.

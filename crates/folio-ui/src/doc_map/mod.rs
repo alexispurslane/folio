@@ -6,6 +6,7 @@
 //! a live viewport reading bracket, and optional Search/Spelling match highlights.
 
 mod draw_blocks;
+mod script_outline;
 mod virtual_map;
 mod widget;
 
@@ -17,14 +18,18 @@ pub use virtual_map::{
 pub use widget::{UnifiedDocumentMap, UnifiedDocumentMapHandlers, UnifiedDocumentMapView};
 
 use crate::match_review::{MatchAnchor, MatchMinimapWord};
-use folio_core::{BlockData, BlockFlags, CalloutKind, DocumentBuffer};
+use folio_core::{BlockData, BlockFlags, CalloutKind, DocumentBuffer, DocumentSnapshot};
+use script_outline::{
+    SceneHeadingItemSpec, build_scene_heading_item, classify_script_block_kind,
+    default_script_page_body_height_px, layout_script_silhouette, scene_child_x,
+};
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 
 pub(super) const PAD_X: f32 = 13.0;
 pub(super) const RIGHT_PAD_X: f32 = 10.0;
 pub(super) const PAD_Y: f32 = 10.0;
-const CHEVRON_W: f32 = 13.0;
+pub(super) const CHEVRON_W: f32 = 13.0;
 const PILL_H: f32 = 3.5;
 const PILL_LINE_STEP: f32 = 6.5;
 const PILL_WORD_GAP: f32 = 2.5;
@@ -45,6 +50,18 @@ pub(super) fn heading_top_margin(level: u8, has_prev_item: bool) -> f32 {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DocumentMapBlockKind {
     Heading { level: u8, title: String },
+    SceneHeading {
+        title: String,
+        timing_label: String,
+        synopsis: Option<String>,
+    },
+    ScriptAction,
+    ScriptCharacter,
+    ScriptParenthetical,
+    ScriptDialogue,
+    ScriptDualDialogue,
+    ScriptTransition,
+    ScriptShot,
     Paragraph,
     Quote,
     Callout { kind: CalloutKind },
@@ -107,6 +124,47 @@ pub enum DocumentMapItemVisual {
         collapsed_first_match: Option<usize>,
         collapsed_match_range: Range<usize>,
         collapsed_secondary_hit: bool,
+    },
+    SceneHeading {
+        title: String,
+        timing_label: String,
+        synopsis: Option<String>,
+        has_children: bool,
+        collapsed: bool,
+        chevron_x: f32,
+        text_x: f32,
+        collapsed_match_count: usize,
+        collapsed_first_match: Option<usize>,
+        collapsed_match_range: Range<usize>,
+        collapsed_secondary_hit: bool,
+    },
+    ScriptAction {
+        x: f32,
+        width: f32,
+    },
+    ScriptCharacter {
+        x: f32,
+        width: f32,
+    },
+    ScriptParenthetical {
+        x: f32,
+        width: f32,
+    },
+    ScriptDialogue {
+        x: f32,
+        width: f32,
+    },
+    ScriptDualDialogue {
+        x: f32,
+        width: f32,
+    },
+    ScriptTransition {
+        x: f32,
+        width: f32,
+    },
+    ScriptShot {
+        x: f32,
+        width: f32,
     },
     Paragraph,
     Quote {
@@ -280,9 +338,12 @@ pub(crate) fn tokenize_words_for_block(
 }
 
 pub(super) fn classify_block_kind(
-    data: &BlockData,
+    snapshot: &DocumentSnapshot,
+    block_idx: usize,
     image_aspects: &HashMap<String, u16>,
+    script_page_body_height_px: f64,
 ) -> DocumentMapBlockKind {
+    let data = &snapshot.block(block_idx).data;
     match data {
         BlockData::Heading { level, text } => {
             let raw = text.to_string();
@@ -297,7 +358,10 @@ pub(super) fn classify_block_kind(
                 title,
             }
         }
-        BlockData::Text { .. } | BlockData::Script { .. } => DocumentMapBlockKind::Paragraph,
+        BlockData::Text { .. } => DocumentMapBlockKind::Paragraph,
+        BlockData::Script { kind, .. } => {
+            classify_script_block_kind(snapshot, block_idx, *kind, script_page_body_height_px)
+        }
         BlockData::Quote { .. } => DocumentMapBlockKind::Quote,
         BlockData::Callout { kind, .. } => DocumentMapBlockKind::Callout { kind: *kind },
         BlockData::BulletItem { .. } => DocumentMapBlockKind::BulletItem,
@@ -364,6 +428,8 @@ pub fn build_document_map_with_secondary(
     secondary_matches: &[MatchAnchor],
     image_aspects: &HashMap<String, u16>,
 ) -> DocumentMapData {
+    let snapshot = doc.snapshot();
+    let page_body_h = default_script_page_body_height_px();
     let mut blocks = Vec::with_capacity(doc.block_count());
     let mut match_cursor = 0usize;
     let mut sec_cursor = 0usize;
@@ -374,7 +440,7 @@ pub fn build_document_map_with_secondary(
         let (_, sec_slice) = next_block_anchors(secondary_matches, &mut sec_cursor, block_idx);
         let block_matches: Vec<usize> = (block_match_start..match_cursor).collect();
         let has_secondary_match = !sec_slice.is_empty();
-        let kind = classify_block_kind(&block.data, image_aspects);
+        let kind = classify_block_kind(&snapshot, block_idx, image_aspects, page_body_h);
         let words = match kind {
             DocumentMapBlockKind::Paragraph
             | DocumentMapBlockKind::Quote
@@ -419,10 +485,12 @@ pub fn build_document_map(
 fn section_end_index(blocks: &[DocumentMapBlock], heading_idx: usize, level: u8) -> usize {
     let mut j = heading_idx + 1;
     while j < blocks.len() {
-        if let DocumentMapBlockKind::Heading { level: next_l, .. } = blocks[j].kind
-            && next_l <= level
-        {
-            break;
+        match blocks[j].kind {
+            DocumentMapBlockKind::Heading { level: next_l, .. } if next_l <= level => break,
+            DocumentMapBlockKind::SceneHeading { .. } if level >= script_outline::SCENE_HEADING_RANK => {
+                break;
+            }
+            _ => {}
         }
         j += 1;
     }
@@ -542,6 +610,44 @@ pub(super) struct HeadingItemSpec<'a> {
     pub pill_pos: usize,
 }
 
+pub(super) struct LandmarkItemBase {
+    pub block_idx: usize,
+    pub block_id: u64,
+    pub end_idx: usize,
+    pub is_collapsed: bool,
+    pub y_top: f32,
+    pub y_bot: f32,
+    pub pill_pos: usize,
+    pub block_matches: Vec<usize>,
+    pub has_secondary_match: bool,
+    pub flags: BlockFlags,
+}
+
+pub(super) fn assemble_landmark_item(
+    base: LandmarkItemBase,
+    visual: DocumentMapItemVisual,
+) -> DocumentMapItem {
+    DocumentMapItem {
+        block_idx: base.block_idx,
+        block_id: base.block_id,
+        covered_block_end: if base.is_collapsed {
+            base.end_idx
+        } else {
+            base.block_idx + 1
+        },
+        subtree_block_end: base.end_idx,
+        y_top: base.y_top,
+        y_bot: base.y_bot,
+        pill_start: base.pill_pos,
+        pill_end: base.pill_pos,
+        first_match: base.block_matches.first().copied(),
+        has_match_indices: base.block_matches,
+        has_secondary_match: base.has_secondary_match,
+        flags: base.flags,
+        visual,
+    }
+}
+
 pub(super) fn build_heading_item(spec: HeadingItemSpec<'_>) -> (DocumentMapItem, f32) {
     let y = spec.y + heading_top_margin(spec.level, spec.has_prev_item);
     let has_children = spec.end_idx > spec.block_idx + 1;
@@ -562,24 +668,20 @@ pub(super) fn build_heading_item(spec: HeadingItemSpec<'_>) -> (DocumentMapItem,
     let y_top = y;
     let y_bot = y_top + row_h;
 
-    let item = DocumentMapItem {
-        block_idx: spec.block_idx,
-        block_id: spec.block_id,
-        covered_block_end: if is_collapsed {
-            spec.end_idx
-        } else {
-            spec.block_idx + 1
+    let item = assemble_landmark_item(
+        LandmarkItemBase {
+            block_idx: spec.block_idx,
+            block_id: spec.block_id,
+            end_idx: spec.end_idx,
+            is_collapsed,
+            y_top,
+            y_bot,
+            pill_pos: spec.pill_pos,
+            block_matches: spec.block_matches,
+            has_secondary_match: spec.has_secondary_match,
+            flags: spec.flags,
         },
-        subtree_block_end: spec.end_idx,
-        y_top,
-        y_bot,
-        pill_start: spec.pill_pos,
-        pill_end: spec.pill_pos,
-        first_match: spec.block_matches.first().copied(),
-        has_match_indices: spec.block_matches,
-        has_secondary_match: spec.has_secondary_match,
-        flags: spec.flags,
-        visual: DocumentMapItemVisual::Heading {
+        DocumentMapItemVisual::Heading {
             level: spec.level,
             title: spec.title.to_owned(),
             has_children,
@@ -591,7 +693,7 @@ pub(super) fn build_heading_item(spec: HeadingItemSpec<'_>) -> (DocumentMapItem,
             collapsed_match_range: collapsed_summary.range,
             collapsed_secondary_hit: collapsed_summary.has_secondary,
         },
-    };
+    );
     (item, y_bot + HEADING_GAP)
 }
 
@@ -813,7 +915,7 @@ fn layout_non_prose_map_item(
                 },
             ))
         }
-        _ => None,
+        other => layout_script_silhouette(other, block_x, avail_w, y_top),
     }
 }
 
@@ -827,15 +929,28 @@ struct LayoutCursor<'a> {
 }
 
 impl<'a> LayoutCursor<'a> {
-    fn layout_heading(&mut self, idx: usize, level: u8, title: &str) -> usize {
-        let end_idx = section_end_index(self.blocks, idx, level);
+    fn collapsed_info(&self, idx: usize, end_idx: usize) -> (bool, CollapsedMatchSummary) {
         let blk = &self.blocks[idx];
         let is_collapsed = end_idx > idx + 1 && self.collapsed.contains(&blk.block_id);
-        let collapsed_matches = if is_collapsed {
+        let summary = if is_collapsed {
             summarize_collapsed_matches(self.blocks, idx + 1, end_idx)
         } else {
             CollapsedMatchSummary::default()
         };
+        (is_collapsed, summary)
+    }
+
+    fn push_landmark_item(&mut self, item: DocumentMapItem, next_y: f32) -> usize {
+        let next_idx = item.covered_block_end;
+        self.items.push(item);
+        self.y = next_y;
+        next_idx
+    }
+
+    fn layout_heading(&mut self, idx: usize, level: u8, title: &str) -> usize {
+        let end_idx = section_end_index(self.blocks, idx, level);
+        let (is_collapsed, collapsed_matches) = self.collapsed_info(idx, end_idx);
+        let blk = &self.blocks[idx];
         let (item, next_y) = build_heading_item(HeadingItemSpec {
             block_idx: blk.block_idx,
             block_id: blk.block_id,
@@ -851,9 +966,39 @@ impl<'a> LayoutCursor<'a> {
             y: self.y,
             pill_pos: self.pills.len(),
         });
-        self.items.push(item);
-        self.y = next_y;
-        if is_collapsed { end_idx } else { idx + 1 }
+        self.push_landmark_item(item, next_y)
+    }
+
+    fn layout_scene_heading(&mut self, idx: usize, parent_md_level: u8) -> usize {
+        let end_idx = section_end_index(self.blocks, idx, script_outline::SCENE_HEADING_RANK);
+        let (is_collapsed, collapsed_matches) = self.collapsed_info(idx, end_idx);
+        let blk = &self.blocks[idx];
+        let DocumentMapBlockKind::SceneHeading {
+            ref title,
+            ref timing_label,
+            ref synopsis,
+        } = blk.kind
+        else {
+            return idx + 1;
+        };
+        let (item, next_y) = build_scene_heading_item(SceneHeadingItemSpec {
+            block_idx: blk.block_idx,
+            block_id: blk.block_id,
+            parent_md_level,
+            title,
+            timing_label,
+            synopsis: synopsis.as_deref(),
+            end_idx,
+            is_collapsed,
+            collapsed_matches,
+            block_matches: blk.block_matches.clone(),
+            has_secondary_match: blk.has_secondary_match,
+            flags: blk.flags,
+            has_prev_item: !self.items.is_empty(),
+            y: self.y,
+            pill_pos: self.pills.len(),
+        });
+        self.push_landmark_item(item, next_y)
     }
 
     fn layout_body_block(&mut self, blk: &DocumentMapBlock, block_x: f32) {
@@ -897,15 +1042,28 @@ pub fn compute_document_map_layout(
 
     let mut idx = 0usize;
     let mut current_section_level = 0u8;
+    let mut in_scene = false;
     while idx < data.blocks.len() {
         let blk = &data.blocks[idx];
-        if let DocumentMapBlockKind::Heading { level, ref title } = blk.kind {
-            current_section_level = level;
-            idx = cursor.layout_heading(idx, level, title);
-        } else {
-            let block_x = section_child_x(current_section_level);
-            cursor.layout_body_block(blk, block_x);
-            idx += 1;
+        match blk.kind {
+            DocumentMapBlockKind::Heading { level, ref title } => {
+                current_section_level = level;
+                in_scene = false;
+                idx = cursor.layout_heading(idx, level, title);
+            }
+            DocumentMapBlockKind::SceneHeading { .. } => {
+                in_scene = true;
+                idx = cursor.layout_scene_heading(idx, current_section_level);
+            }
+            _ => {
+                let block_x = if in_scene {
+                    scene_child_x(current_section_level)
+                } else {
+                    section_child_x(current_section_level)
+                };
+                cursor.layout_body_block(blk, block_x);
+                idx += 1;
+            }
         }
     }
 
@@ -948,13 +1106,20 @@ pub fn hit_test_document_map(
     let lo = idx.saturating_sub(1);
     let hi = (idx + 1).min(layout.items.len());
 
-    // Priority 1: anywhere across a collapsible heading row toggles collapse/expand.
+    // Priority 1: anywhere across a collapsible heading or scene row toggles collapse/expand.
     for it in &layout.items[lo..hi] {
         if local_y >= it.y_top - 2.0
             && local_y <= it.y_bot + 2.0
-            && let DocumentMapItemVisual::Heading {
-                has_children: true, ..
-            } = it.visual
+            && matches!(
+                it.visual,
+                DocumentMapItemVisual::Heading {
+                    has_children: true,
+                    ..
+                } | DocumentMapItemVisual::SceneHeading {
+                    has_children: true,
+                    ..
+                }
+            )
         {
             return Some(DocumentMapHit::ToggleCollapse(it.block_id));
         }
@@ -1134,13 +1299,18 @@ pub(super) fn find_focused_match_y_in_layout(
         if it.has_match_indices.contains(&focused_match_idx) {
             return Some(it.y_top);
         }
-        if let DocumentMapItemVisual::Heading {
-            collapsed: true,
-            ref collapsed_match_range,
-            ..
-        } = it.visual
-            && collapsed_match_range.contains(&focused_match_idx)
-        {
+        if matches!(
+            it.visual,
+            DocumentMapItemVisual::Heading {
+                collapsed: true,
+                ref collapsed_match_range,
+                ..
+            } | DocumentMapItemVisual::SceneHeading {
+                collapsed: true,
+                ref collapsed_match_range,
+                ..
+            } if collapsed_match_range.contains(&focused_match_idx)
+        ) {
             return Some(it.y_top);
         }
     }

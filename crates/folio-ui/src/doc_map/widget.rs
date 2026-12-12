@@ -2,6 +2,7 @@ use super::draw_blocks::{
     draw_callout_frame, draw_code_item, draw_image_item, draw_latex_item, draw_table_item,
     draw_video_item, fill_bordered_quad, fill_simple_quad,
 };
+use super::script_outline::{draw_scene_heading_item, draw_script_silhouette};
 use super::virtual_map::{
     CollapsedIndex, DocumentMapBacking, DocumentMapCamera, DocumentMapFrame, DocumentMapSource,
     DocumentMapViewport, VIEWPORT_HANDLE_HIT_W, WordPillLru,
@@ -242,7 +243,7 @@ pub(super) struct DrawPalette {
     pub(super) focused_match_idx: Option<usize>,
 }
 
-fn draw_chevron_quads<Renderer: iced::advanced::graphics::core::Renderer>(
+pub(super) fn draw_chevron_quads<Renderer: iced::advanced::graphics::core::Renderer>(
     renderer: &mut Renderer,
     cx: f32,
     cy: f32,
@@ -520,7 +521,7 @@ fn item_highlight_state(item: &DocumentMapItem, dp: &DrawPalette) -> ItemHighlig
     }
 }
 
-fn draw_collapsed_heading_dots<Renderer: iced::advanced::graphics::core::Renderer>(
+pub(super) fn draw_collapsed_heading_dots<Renderer: iced::advanced::graphics::core::Renderer>(
     renderer: &mut Renderer,
     right_mid: Point,
     primary: Option<bool>,
@@ -559,6 +560,78 @@ fn draw_collapsed_heading_dots<Renderer: iced::advanced::graphics::core::Rendere
     }
 }
 
+pub(super) fn draw_landmark_highlight_rect<Renderer: iced::advanced::graphics::core::Renderer>(
+    renderer: &mut Renderer,
+    bounds: Rectangle,
+    row_geom: (f32, f32, f32),
+    hit: ItemHighlight,
+    dp: &DrawPalette,
+) {
+    let Some(hi_col) = hit.color else {
+        return;
+    };
+    let (text_x, row_y, row_h) = row_geom;
+    let hi_rect = Rectangle::new(
+        Point::new(bounds.x + text_x - 3.0, row_y + 1.0),
+        Size::new(
+            (bounds.width - text_x - RIGHT_PAD_X + 3.0).max(20.0),
+            row_h - 2.0,
+        ),
+    );
+    let bg = if hit.is_focus {
+        dp.focus_bg
+    } else {
+        Color::from_rgba(hi_col.r, hi_col.g, hi_col.b, 0.16)
+    };
+    let border = if hit.is_focus {
+        dp.accent
+    } else {
+        Color::from_rgba(hi_col.r, hi_col.g, hi_col.b, 0.55)
+    };
+    fill_bordered_quad(renderer, hi_rect, bg, border, 4.0);
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CollapsedDotLayout {
+    pub(super) primary_focus: Option<bool>,
+    pub(super) secondary_color: Option<Color>,
+    pub(super) reserve_px: f32,
+}
+
+impl CollapsedDotLayout {
+    pub(super) fn has_any(self) -> bool {
+        self.primary_focus.is_some() || self.secondary_color.is_some()
+    }
+}
+
+pub(super) fn compute_collapsed_dot_layout(
+    dp: &DrawPalette,
+    collapsed: bool,
+    collapsed_match_count: usize,
+    collapsed_match_range: &Range<usize>,
+    collapsed_secondary_hit: bool,
+) -> CollapsedDotLayout {
+    let has_primary = dp.show_highlights && collapsed && collapsed_match_count > 0;
+    let primary_focus = has_primary.then(|| {
+        dp.focused_match_idx
+            .is_some_and(|f| collapsed_match_range.contains(&f))
+    });
+    let secondary_color = (dp.show_highlights && collapsed && collapsed_secondary_hit)
+        .then_some(dp.secondary_highlight)
+        .flatten();
+    let count = usize::from(primary_focus.is_some()) + usize::from(secondary_color.is_some());
+    let reserve_px = if count > 0 {
+        (count as f32) * 10.0 + 4.0
+    } else {
+        0.0
+    };
+    CollapsedDotLayout {
+        primary_focus,
+        secondary_color,
+        reserve_px,
+    }
+}
+
 fn draw_heading_item<Renderer>(
     renderer: &mut Renderer,
     item: &DocumentMapItem,
@@ -586,35 +659,15 @@ fn draw_heading_item<Renderer>(
     let row_y = bounds.y + item.y_top;
     let row_h = item.y_bot - item.y_top;
     let hit = item_highlight_state(item, dp);
-    let collapsed_has_hit = dp.show_highlights && collapsed && collapsed_match_count > 0;
-    let collapsed_focus = collapsed_has_hit
-        && dp
-            .focused_match_idx
-            .is_some_and(|f| collapsed_match_range.contains(&f));
-    let collapsed_sec = (dp.show_highlights && collapsed && collapsed_secondary_hit)
-        .then_some(dp.secondary_highlight)
-        .flatten();
+    let dots = compute_collapsed_dot_layout(
+        dp,
+        collapsed,
+        collapsed_match_count,
+        collapsed_match_range,
+        collapsed_secondary_hit,
+    );
 
-    if let Some(hi_col) = hit.color {
-        let hi_rect = Rectangle::new(
-            Point::new(bounds.x + text_x - 3.0, row_y + 1.0),
-            Size::new(
-                (bounds.width - text_x - RIGHT_PAD_X + 3.0).max(20.0),
-                row_h - 2.0,
-            ),
-        );
-        let bg = if hit.is_focus {
-            dp.focus_bg
-        } else {
-            Color::from_rgba(hi_col.r, hi_col.g, hi_col.b, 0.16)
-        };
-        let border = if hit.is_focus {
-            dp.accent
-        } else {
-            Color::from_rgba(hi_col.r, hi_col.g, hi_col.b, 0.55)
-        };
-        fill_bordered_quad(renderer, hi_rect, bg, border, 4.0);
-    }
+    draw_landmark_highlight_rect(renderer, bounds, (text_x, row_y, row_h), hit, dp);
 
     if has_children {
         draw_chevron_quads(
@@ -626,13 +679,7 @@ fn draw_heading_item<Renderer>(
         );
     }
 
-    let dot_count = usize::from(collapsed_has_hit) + usize::from(collapsed_sec.is_some());
-    let dot_reserve = if dot_count > 0 {
-        (dot_count as f32) * 10.0 + 4.0
-    } else {
-        0.0
-    };
-    let text_w = (bounds.width - text_x - RIGHT_PAD_X - dot_reserve).max(24.0);
+    let text_w = (bounds.width - text_x - RIGHT_PAD_X - dots.reserve_px).max(24.0);
     let (size_px, weight, color) = match level {
         1 => (11.5, iced::font::Weight::Semibold, dp.ink),
         2 => (11.0, iced::font::Weight::Semibold, dp.ink),
@@ -663,12 +710,12 @@ fn draw_heading_item<Renderer>(
         clip,
     );
 
-    if dot_count > 0 {
+    if dots.has_any() {
         draw_collapsed_heading_dots(
             renderer,
             Point::new(bounds.x + bounds.width - RIGHT_PAD_X, row_y + row_h * 0.5),
-            collapsed_has_hit.then_some(collapsed_focus),
-            collapsed_sec,
+            dots.primary_focus,
+            dots.secondary_color,
             dp,
         );
     }
@@ -716,6 +763,18 @@ fn draw_item<Renderer>(
 
     match item.visual {
         DocumentMapItemVisual::Heading { .. } => draw_heading_item(renderer, item, bounds, dp),
+        DocumentMapItemVisual::SceneHeading { .. } => {
+            draw_scene_heading_item(renderer, item, bounds, hit, dp);
+        }
+        DocumentMapItemVisual::ScriptAction { .. }
+        | DocumentMapItemVisual::ScriptCharacter { .. }
+        | DocumentMapItemVisual::ScriptParenthetical { .. }
+        | DocumentMapItemVisual::ScriptDialogue { .. }
+        | DocumentMapItemVisual::ScriptDualDialogue { .. }
+        | DocumentMapItemVisual::ScriptTransition { .. }
+        | DocumentMapItemVisual::ScriptShot { .. } => {
+            draw_script_silhouette(renderer, item, bounds, hit, dp);
+        }
         DocumentMapItemVisual::Paragraph | DocumentMapItemVisual::BibliographyEntry => {
             for pill in pills {
                 draw_pill(renderer, pill, origin, dp);
@@ -1116,17 +1175,40 @@ where
         let mut cache = state.cache.lock().expect("doc map cache lock");
         cache.ensure_frame(&self.view.backing, &self.view.collapsed_headings, vp);
         for item in &cache.frame.layout.items {
-            if let DocumentMapItemVisual::Heading {
-                ref title, text_x, ..
-            } = item.visual
-            {
-                let rect = Rectangle {
-                    x: bounds.x + text_x,
-                    y: bounds.y + item.y_top,
-                    width: (bounds.width - text_x - RIGHT_PAD_X).max(20.0),
-                    height: (item.y_bot - item.y_top).max(1.0),
-                };
-                operation.text(None, rect, title);
+            match item.visual {
+                DocumentMapItemVisual::Heading {
+                    ref title, text_x, ..
+                } => {
+                    let rect = Rectangle {
+                        x: bounds.x + text_x,
+                        y: bounds.y + item.y_top,
+                        width: (bounds.width - text_x - RIGHT_PAD_X).max(20.0),
+                        height: (item.y_bot - item.y_top).max(1.0),
+                    };
+                    operation.text(None, rect, title);
+                }
+                DocumentMapItemVisual::SceneHeading {
+                    ref title,
+                    ref timing_label,
+                    ref synopsis,
+                    text_x,
+                    ..
+                } => {
+                    let rect = Rectangle {
+                        x: bounds.x + text_x,
+                        y: bounds.y + item.y_top,
+                        width: (bounds.width - text_x - RIGHT_PAD_X).max(20.0),
+                        height: (item.y_bot - item.y_top).max(1.0),
+                    };
+                    operation.text(None, rect, title);
+                    if !timing_label.is_empty() {
+                        operation.text(None, rect, timing_label);
+                    }
+                    if let Some(syn) = synopsis {
+                        operation.text(None, rect, syn);
+                    }
+                }
+                _ => {}
             }
         }
     }

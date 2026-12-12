@@ -450,3 +450,85 @@ pub(super) fn find_next_scene_heading_from(
         }
     }
 }
+
+pub(super) fn collect_outline_landmark_locs_node(
+    node: &Node,
+    base_idx: usize,
+    out: &mut Vec<(usize, u64, u8)>,
+) {
+    let sum = node.summary();
+    if sum.heading_count == 0 && sum.scene_heading_count == 0 {
+        return;
+    }
+    match node {
+        Node::Leaf { items, .. } => {
+            for (i, b) in items.iter().enumerate() {
+                match b.data {
+                    BlockData::Heading { level, .. } => {
+                        out.push((base_idx + i, b.id, level.clamp(1, 6)));
+                    }
+                    BlockData::Script {
+                        kind: ScriptElementKind::SceneHeading,
+                        ..
+                    } => {
+                        out.push((base_idx + i, b.id, 7));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Node::Internal {
+            child_summaries,
+            children,
+            ..
+        } => {
+            let mut cur = base_idx;
+            for (c, cs) in children.iter().zip(child_summaries.iter()) {
+                if cs.heading_count > 0 || cs.scene_heading_count > 0 {
+                    collect_outline_landmark_locs_node(c, cur, out);
+                }
+                cur += cs.block_count;
+            }
+        }
+    }
+}
+
+pub(super) fn find_prev_scene_heading_before(
+    node: &Node,
+    base_idx: usize,
+    limit_idx: usize,
+) -> Option<usize> {
+    let sum = node.summary();
+    if sum.scene_heading_count == 0 || base_idx >= limit_idx {
+        return None;
+    }
+    match node {
+        Node::Leaf { items, .. } => {
+            let local_end = (limit_idx - base_idx).min(items.len());
+            for i in (0..local_end).rev() {
+                if items[i].data.script_kind() == Some(ScriptElementKind::SceneHeading) {
+                    return Some(base_idx + i);
+                }
+            }
+            None
+        }
+        Node::Internal {
+            child_summaries,
+            children,
+            ..
+        } => {
+            let mut end_idx = base_idx + sum.block_count;
+            for (c, cs) in children.iter().zip(child_summaries.iter()).rev() {
+                let start_idx = end_idx - cs.block_count;
+                if start_idx < limit_idx
+                    && cs.scene_heading_count > 0
+                    && let Some(found) = find_prev_scene_heading_before(c, start_idx, limit_idx)
+                {
+                    return Some(found);
+                }
+                end_idx = start_idx;
+            }
+            None
+        }
+    }
+}

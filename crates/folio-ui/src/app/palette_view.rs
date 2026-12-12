@@ -252,6 +252,7 @@ impl FolioApp {
             PanelTarget::Library => self.toggle_library_filter_target(LibraryFilter::All),
             PanelTarget::Bookmarks => self.toggle_library_filter_target(LibraryFilter::Bookmarks),
             PanelTarget::History => self.toggle_library_filter_target(LibraryFilter::History),
+            PanelTarget::Script => self.toggle_script_inspector_from_palette(),
         }
     }
 

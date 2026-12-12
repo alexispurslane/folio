@@ -298,17 +298,7 @@ impl FolioApp {
         let p = self.settings.theme.palette();
         let filter = &tab.focus_filter;
         let cur_block = tab.session.cursor.block;
-        let (turns, count) = tab.doc.read(|doc| {
-            let total = doc.block_count();
-            let range = if total <= VIEW_SCAN_WINDOW_BLOCKS {
-                0..total
-            } else {
-                let half = VIEW_SCAN_WINDOW_BLOCKS / 2;
-                let lo = cur_block.saturating_sub(half);
-                lo..(lo + VIEW_SCAN_WINDOW_BLOCKS).min(total)
-            };
-            collect_turns_in_range(doc, range, filter)
-        });
+        let (total_turns, current_1based, count) = self.focus_filter_bar_counts(tab, filter, cur_block);
 
         let summary_label = match filter {
             FocusFilter::Speaker { canonical_name } => {
@@ -320,13 +310,6 @@ impl FolioApp {
                 format!("{} ({count} {unit})", format_flag_filter_label(*mask))
             }
             FocusFilter::None => String::new(),
-        };
-
-        let total_turns = turns.len();
-        let current_1based = if total_turns == 0 {
-            0
-        } else {
-            current_turn_index(&turns, cur_block).map_or(1, |idx| idx + 1)
         };
 
         let stepper = kit::match_stepper_with_ids(
@@ -363,5 +346,80 @@ impl FolioApp {
                 .align_x(Alignment::Center)
                 .into(),
         )
+    }
+
+    fn cached_speaker_bar_counts(
+        &self,
+        tab: &crate::doc_widget::LiveTabModel,
+        canonical_name: &str,
+        cur_block: usize,
+    ) -> Option<(usize, usize, usize)> {
+        let snap = self.services.script_cache.snapshot();
+        if snap.doc_id != tab.doc_id
+            || self.services.script_worker.has_pending_work()
+            || self.services.script_cache.revision() == 0
+        {
+            return None;
+        }
+        let (target, _) = canonical_character_name(canonical_name);
+        let Ok(idx) = snap
+            .characters
+            .binary_search_by(|c| c.canonical_name.as_str().cmp(target.as_str()))
+        else {
+            return Some((0, 0, 0));
+        };
+        let stats = &snap.characters[idx];
+        let turns = stats.character_block_indices.len();
+        let count = if stats.line_count > 0 {
+            stats.line_count
+        } else {
+            turns
+        };
+        if turns == 0 {
+            return Some((0, 0, count));
+        }
+        let on_speaker = tab
+            .doc
+            .read(|doc| speaker_at_block(doc, cur_block).as_deref() == Some(target.as_str()));
+        let cur_1based = if on_speaker {
+            stats
+                .character_block_indices
+                .partition_point(|&i| i <= cur_block)
+                .clamp(1, turns)
+        } else {
+            1
+        };
+        Some((turns, cur_1based, count))
+    }
+
+    fn focus_filter_bar_counts(
+        &self,
+        tab: &crate::doc_widget::LiveTabModel,
+        filter: &FocusFilter,
+        cur_block: usize,
+    ) -> (usize, usize, usize) {
+        if let FocusFilter::Speaker { canonical_name } = filter
+            && let Some(cached) = self.cached_speaker_bar_counts(tab, canonical_name, cur_block)
+        {
+            return cached;
+        }
+        let (turns, count) = tab.doc.read(|doc| {
+            let total = doc.block_count();
+            let range = if total <= VIEW_SCAN_WINDOW_BLOCKS {
+                0..total
+            } else {
+                let half = VIEW_SCAN_WINDOW_BLOCKS / 2;
+                let lo = cur_block.saturating_sub(half);
+                lo..(lo + VIEW_SCAN_WINDOW_BLOCKS).min(total)
+            };
+            collect_turns_in_range(doc, range, filter)
+        });
+        let total_turns = turns.len();
+        let current_1based = if total_turns == 0 {
+            0
+        } else {
+            current_turn_index(&turns, cur_block).map_or(1, |idx| idx + 1)
+        };
+        (total_turns, current_1based, count)
     }
 }

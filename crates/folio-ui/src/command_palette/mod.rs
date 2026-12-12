@@ -52,6 +52,7 @@ pub enum PanelTarget {
     Library,
     Bookmarks,
     History,
+    Script,
 }
 
 /// Iced sub-message routed to the Command Palette owner.
@@ -81,6 +82,8 @@ pub enum PaletteCommandId {
     ToggleLibrary,
     ToggleBookmarks,
     ToggleHistory,
+    OpenScriptInspector,
+    RenameCharacter,
 
     // Editing & selection
     Cut,
@@ -447,6 +450,12 @@ fn panel_or_edit_message(id: PaletteCommandId, ctx: &PaletteContext) -> Option<M
         PaletteCommandId::ToggleHistory => {
             Message::Palette(PaletteMessage::TogglePanel(PanelTarget::History))
         }
+        PaletteCommandId::OpenScriptInspector => {
+            Message::Palette(PaletteMessage::TogglePanel(PanelTarget::Script))
+        }
+        PaletteCommandId::RenameCharacter => Message::ScriptInspector(
+            crate::app::ScriptInspectorAction::OpenRenameForCaret,
+        ),
         PaletteCommandId::Cut => Message::ContextCut,
         PaletteCommandId::Copy => Message::ContextCopy,
         PaletteCommandId::Paste => Message::ContextPaste,

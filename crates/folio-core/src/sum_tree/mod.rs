@@ -22,9 +22,9 @@ mod queries;
 use crate::document::{Block, BlockData, HeightState, ScriptElementKind};
 use queries::{
     collect_bib_indices_node, collect_heading_locs_node, collect_node_ptrs,
-    count_matching_node_ptrs, find_first_metadata_index, find_next_heading_le,
-    find_next_scene_heading_from, find_nth_scene_heading, find_prev_heading_before,
-    non_omitted_height_before_node, omitted_height_before_node, select_child_by_block,
+    collect_outline_landmark_locs_node, count_matching_node_ptrs, find_first_metadata_index,
+    find_next_heading_le, find_next_scene_heading_from, find_nth_scene_heading,
+    find_prev_heading_before, find_prev_scene_heading_before, non_omitted_height_before_node, omitted_height_before_node, select_child_by_block,
     select_child_by_y, select_leaf_by_y, verify_node,
 };
 use std::collections::HashSet;
@@ -777,6 +777,33 @@ impl BlockSumTree {
             return None;
         }
         find_next_scene_heading_from(root, 0, start_idx)
+    }
+
+    /// O(log B) nearest `SceneHeading` strictly before `block_idx`.
+    pub fn prev_scene_heading_before(&self, block_idx: usize) -> Option<usize> {
+        if block_idx == 0 {
+            return None;
+        }
+        let root = self.root.as_deref()?;
+        if root.summary().scene_heading_count == 0 {
+            return None;
+        }
+        find_prev_scene_heading_before(root, 0, block_idx.min(self.len()))
+    }
+
+    /// O((H + S) log B) `(block_idx, block_id, rank)` list for every Markdown heading (`1..=6`)
+    /// and screenplay `SceneHeading` (`7`) in ascending order via SumTree pruning.
+    pub fn collect_outline_landmark_locs(&self) -> Vec<(usize, u64, u8)> {
+        let Some(root) = self.root.as_deref() else {
+            return Vec::new();
+        };
+        let total = root.summary().heading_count + root.summary().scene_heading_count;
+        if total == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(total);
+        collect_outline_landmark_locs_node(root, 0, &mut out);
+        out
     }
 
     /// Verifies all B+ SumTree structural, balance, height, and summary invariants on demand.

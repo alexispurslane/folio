@@ -1841,6 +1841,16 @@ impl ReferenceUiModel {
             PanelTarget::Library => self.toggle_library_filter_target(LibraryFilter::All),
             PanelTarget::Bookmarks => self.toggle_library_filter_target(LibraryFilter::Bookmarks),
             PanelTarget::History => self.toggle_library_filter_target(LibraryFilter::History),
+            PanelTarget::Script => {
+                if self
+                    .active_doc()
+                    .blocks
+                    .iter()
+                    .any(|b| b.kind.script_kind().is_some())
+                {
+                    self.toggle_right_drawer_target(RightDrawer::Script);
+                }
+            }
         }
     }
 

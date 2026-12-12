@@ -289,6 +289,14 @@ macro_rules! delegate_sum_tree_queries {
             self.tree.next_scene_heading_after(block_idx)
         }
 
+        pub fn prev_scene_heading_before(&self, block_idx: usize) -> Option<usize> {
+            self.tree.prev_scene_heading_before(block_idx)
+        }
+
+        pub fn collect_outline_landmark_locs(&self) -> Vec<(usize, u64, u8)> {
+            self.tree.collect_outline_landmark_locs()
+        }
+
         pub fn total_height(&self) -> f64 {
             self.tree.total_height()
         }

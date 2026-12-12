@@ -994,6 +994,7 @@ fn run_sidebar_and_editor_interaction(
             let tab_id = match drawer {
                 RightDrawer::DocumentCitations => "inspector-tab-citations",
                 RightDrawer::AllBookmarks => "inspector-tab-library",
+                RightDrawer::Script => folio_ui::app::RIGHT_TAB_SCRIPT_ID,
             };
             click_id_through_view(app, tab_id).expect("click right sources tab");
             assert_eq!(app.inspect_ui_state().right_drawer_tab, *drawer);

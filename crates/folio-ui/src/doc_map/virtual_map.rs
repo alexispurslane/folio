@@ -9,11 +9,16 @@
 //! - Only the naturally sized rows visible inside the panel height (plus a small overscan margin)
 //!   are materialized per frame, with a bounded 256-block word-pill LRU.
 
+use super::script_outline::{
+    SceneHeadingItemSpec, body_child_x_for_block, build_scene_heading_item,
+    default_script_page_body_height_px, landmark_section_end_index, scene_heading_top_margin,
+    scene_section_end_index,
+};
 use super::{
     BLOCK_GAP, BodyItemSpec, CollapsedMatchSummary, DocumentMapBlockKind, DocumentMapData,
     DocumentMapItem, DocumentMapLayout, DocumentMapPill, HEADING_GAP, HeadingItemSpec, PAD_X,
     PAD_Y, RIGHT_PAD_X, build_body_item, build_heading_item, classify_block_kind,
-    heading_top_margin, section_child_x, tokenize_words_for_block_with_secondary,
+    heading_top_margin, tokenize_words_for_block_with_secondary,
 };
 use crate::match_review::{MatchAnchor, MatchMinimapWord};
 use crate::search_worker::BlockMatchRun;
@@ -200,6 +205,7 @@ pub struct DocumentMapSource {
     pub image_aspects: Arc<HashMap<String, u16>>,
     pub doc_id: u64,
     pub doc_version: u64,
+    pub script_page_body_height_px: f64,
 }
 
 impl std::fmt::Debug for DocumentMapSource {
@@ -230,6 +236,7 @@ impl DocumentMapSource {
             image_aspects: Arc::new(HashMap::new()),
             doc_id: 0,
             doc_version: 0,
+            script_page_body_height_px: default_script_page_body_height_px(),
         }
     }
 
@@ -350,15 +357,15 @@ impl CollapsedIndex {
         if collapsed_headings.is_empty() {
             return Self::default();
         }
-        let headings = snapshot.collect_heading_locs();
+        let headings = snapshot.collect_outline_landmark_locs();
         let mut spans = Vec::new();
         let mut covered_until = 0usize;
 
-        for (h_idx, block_id, level) in headings {
+        for (h_idx, block_id, rank) in headings {
             if h_idx < covered_until || !collapsed_headings.contains(&block_id) {
                 continue;
             }
-            let end_idx = snapshot.section_end_index(h_idx, level);
+            let end_idx = landmark_section_end_index(snapshot, h_idx, rank);
             if end_idx <= h_idx + 1 {
                 continue;
             }
@@ -484,26 +491,49 @@ struct RowBuildCtx<'a> {
 fn block_top_margin(snapshot: &DocumentSnapshot, block_idx: usize) -> f32 {
     match snapshot.block(block_idx).data {
         BlockData::Heading { level, .. } => heading_top_margin(level.clamp(1, 6), true),
+        BlockData::Script {
+            kind: folio_core::ScriptElementKind::SceneHeading,
+            ..
+        } => scene_heading_top_margin(true),
         _ => 0.0,
     }
 }
 
+fn virtual_collapsed_info(
+    ctx: &RowBuildCtx<'_>,
+    block_idx: usize,
+    block_id: u64,
+    end_idx: usize,
+) -> (bool, CollapsedMatchSummary) {
+    let is_collapsed = end_idx > block_idx + 1 && ctx.collapsed_headings.contains(&block_id);
+    let summary = if is_collapsed {
+        let sub_range = (block_idx + 1)..end_idx;
+        let has_sec = ctx
+            .source
+            .secondary_matches
+            .has_range_match(sub_range.clone());
+        ctx.source.matches.collapsed_summary(sub_range, has_sec)
+    } else {
+        CollapsedMatchSummary::default()
+    };
+    (is_collapsed, summary)
+}
+
 fn build_row_at_zero(ctx: &mut RowBuildCtx<'_>, block_idx: usize) -> LaidRow {
     let block = ctx.source.snapshot.block(block_idx);
-    let kind = classify_block_kind(&block.data, &ctx.source.image_aspects);
+    let kind = classify_block_kind(
+        &ctx.source.snapshot,
+        block_idx,
+        &ctx.source.image_aspects,
+        ctx.source.script_page_body_height_px,
+    );
     let block_matches = ctx.source.matches.block_match_indices(block_idx);
     let has_secondary_match = ctx.source.secondary_matches.has_block_match(block_idx);
 
     if let DocumentMapBlockKind::Heading { level, ref title } = kind {
         let end_idx = ctx.source.snapshot.section_end_index(block_idx, level);
-        let is_collapsed = end_idx > block_idx + 1 && ctx.collapsed_headings.contains(&block.id);
-        let collapsed_matches = if is_collapsed {
-            let sub_range = (block_idx + 1)..end_idx;
-            let has_sec = ctx.source.secondary_matches.has_range_match(sub_range.clone());
-            ctx.source.matches.collapsed_summary(sub_range, has_sec)
-        } else {
-            CollapsedMatchSummary::default()
-        };
+        let (is_collapsed, collapsed_matches) =
+            virtual_collapsed_info(ctx, block_idx, block.id, end_idx);
         let (item, _) = build_heading_item(HeadingItemSpec {
             block_idx,
             block_id: block.id,
@@ -528,6 +558,46 @@ fn build_row_at_zero(ctx: &mut RowBuildCtx<'_>, block_idx: usize) -> LaidRow {
         };
     }
 
+    if let DocumentMapBlockKind::SceneHeading {
+        ref title,
+        ref timing_label,
+        ref synopsis,
+    } = kind
+    {
+        let end_idx = scene_section_end_index(&ctx.source.snapshot, block_idx);
+        let (is_collapsed, collapsed_matches) =
+            virtual_collapsed_info(ctx, block_idx, block.id, end_idx);
+        let parent_md_level = ctx
+            .source
+            .snapshot
+            .prev_heading_before(block_idx)
+            .map_or(0, |(_, lvl)| lvl);
+        let (item, _) = build_scene_heading_item(SceneHeadingItemSpec {
+            block_idx,
+            block_id: block.id,
+            parent_md_level,
+            title,
+            timing_label,
+            synopsis: synopsis.as_deref(),
+            end_idx,
+            is_collapsed,
+            collapsed_matches,
+            block_matches,
+            has_secondary_match,
+            flags: ctx.source.snapshot.block_flags(block.id),
+            has_prev_item: false,
+            y: 0.0,
+            pill_pos: 0,
+        });
+        return LaidRow {
+            item,
+            pills: Vec::new(),
+            top_margin: scene_heading_top_margin(block_idx > 0),
+            bottom_gap: HEADING_GAP,
+            next_idx: if is_collapsed { end_idx } else { block_idx + 1 },
+        };
+    }
+
     let words_arc = match kind {
         DocumentMapBlockKind::Paragraph
         | DocumentMapBlockKind::Quote
@@ -543,12 +613,7 @@ fn build_row_at_zero(ctx: &mut RowBuildCtx<'_>, block_idx: usize) -> LaidRow {
         _ => None,
     };
     let words: &[MatchMinimapWord] = words_arc.as_deref().unwrap_or(&[]);
-    let section_level = ctx
-        .source
-        .snapshot
-        .prev_heading_before(block_idx)
-        .map_or(0, |(_, lvl)| lvl);
-    let block_x = section_child_x(section_level);
+    let block_x = body_child_x_for_block(&ctx.source.snapshot, block_idx);
     let mut pills = Vec::new();
     let (item, _) = build_body_item(
         BodyItemSpec {

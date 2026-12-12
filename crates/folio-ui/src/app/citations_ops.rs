@@ -1,6 +1,9 @@
 //! Citation autocomplete, Hayagriva CSL formatting, bibliography reconciliation,
 //! background SQLite store writer, Firefox Sync cloud helpers, favicons, and spellcheck jobs.
 
+use super::script_autocomplete::{
+    AutocompletePayload, AutocompleteTrigger, replace_autocomplete_trigger_text,
+};
 use super::worker_events::{CitationIndexPatch, WorkerEvent};
 use super::{
     ActiveOverlay, AutocompleteState, BOOKMARKS_PAGE_SIZE, ContextSpellHit, FolioApp,
@@ -15,7 +18,7 @@ use folio_cite::{
     MetadataUpdate, SearchHit, discover_firefox_profiles, fetch_citation_metadata,
     fetch_domain_favicon, normalize_domain, parse_manual_citation_url, sync_cloud_collections,
 };
-use folio_core::{CitationTrigger, DocPos, EditOrigin};
+use folio_core::{DocPos, EditOrigin};
 use folio_spell::{CheckContext, SpellIssueKind};
 use folio_typo::Rect;
 use iced::widget::{container, image, text};
@@ -311,12 +314,15 @@ fn collect_autocomplete_hits(
 }
 
 impl FolioApp {
-    pub(super) fn open_or_update_autocomplete(
+    pub(super) fn open_or_update_citation_autocomplete(
         &mut self,
         pane_id: PaneId,
-        trigger: CitationTrigger,
+        trigger: AutocompleteTrigger,
         caret_rect: Rect,
     ) -> Task<Message> {
+        let AutocompleteTrigger::Citation { ref query, .. } = trigger else {
+            return Task::none();
+        };
         if self.overlay.is_window_modal()
             || self.input.focused_editor_pane.load(Ordering::Acquire) == 0
         {
@@ -324,15 +330,16 @@ impl FolioApp {
             return Task::none();
         }
         let snap = self.citations_ui.search_index.load();
-        let (manual_link, hits, exact_url_match, domains) =
-            collect_autocomplete_hits(&snap, &trigger.query);
+        let (manual_link, hits, exact_url_match, domains) = collect_autocomplete_hits(&snap, query);
         self.open_overlay(ActiveOverlay::Autocomplete(Box::new(AutocompleteState {
             pane_id,
             trigger,
             caret_rect,
-            manual_link,
-            hits,
-            exact_url_match,
+            payload: AutocompletePayload::Citation {
+                manual_link,
+                hits,
+                exact_url_match,
+            },
             selected: 0,
         })));
         self.queue_missing_favicons(domains)
@@ -342,12 +349,24 @@ impl FolioApp {
         let Some(ac) = self.overlay.take_autocomplete() else {
             return Task::none();
         };
+        if matches!(ac.payload, AutocompletePayload::Script { .. }) {
+            return self.accept_script_autocomplete(ac, item_idx);
+        }
+        let AutocompletePayload::Citation {
+            manual_link,
+            hits,
+            ..
+        } = ac.payload
+        else {
+            return Task::none();
+        };
 
         let mut added_domain: Option<String> = None;
         let mut enrich_doi: Option<String> = None;
         let mut force_enrich = false;
 
-        let cite_key = if let Some(ref manual) = ac.manual_link
+        let manual_offset = usize::from(manual_link.is_some());
+        let cite_key = if let Some(ref manual) = manual_link
             && item_idx == 0
         {
             let snap = self.citations_ui.search_index.load();
@@ -370,8 +389,8 @@ impl FolioApp {
                 key
             }
         } else {
-            let hit_idx = item_idx.saturating_sub(ac.manual_offset());
-            let Some(hit) = ac.hits.get(hit_idx) else {
+            let hit_idx = item_idx.saturating_sub(manual_offset);
+            let Some(hit) = hits.get(hit_idx) else {
                 return Task::none();
             };
             hit.cite_key.clone()
@@ -387,17 +406,7 @@ impl FolioApp {
         let replacement = format!("[@{cite_key}]");
         let doc_handle = tab.doc.clone();
         doc_handle.edit(EditOrigin::User, |doc| {
-            let b_idx = ac
-                .trigger
-                .block_idx
-                .min(doc.block_count().saturating_sub(1));
-            let b_len = doc.block_text_len(b_idx);
-            let start = DocPos::new(b_idx, ac.trigger.replace_range.start.min(b_len));
-            let end = DocPos::new(b_idx, ac.trigger.replace_range.end.min(b_len));
-            let cursor_before = tab.session.cursor;
-            let out = doc.replace_range(start..end, &replacement, cursor_before);
-            tab.session.cursor = out.new_cursor;
-            tab.session.clear_selection();
+            replace_autocomplete_trigger_text(doc, tab, &ac.trigger, &replacement);
         });
 
         self.mark_document_dirty(tab_entry.doc_id);

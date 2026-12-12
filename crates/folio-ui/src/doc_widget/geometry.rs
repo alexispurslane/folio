@@ -1,13 +1,14 @@
 //! Geometry, hit-testing, visual vertical navigation, and document query helpers for `DocumentWidget`.
 
 use super::{DocumentViewSnapshot, LiveTabModel, SharedRenderServices};
+use crate::app::AutocompleteTrigger;
 use crate::render_list::{
     VisibleBlockRect, VisibleCitationRect, VisibleLinkRect, block_content_insets,
     citation_popup_rect, right_align_paragraph,
 };
 use folio_core::{
-    BlockData, CitationTrigger, DocPos, DocumentBuffer, DocumentSnapshot, EditorCommand,
-    detect_active_citation_trigger, project_block_data, resolve_citation_label,
+    BlockData, DocPos, DocumentBuffer, DocumentSnapshot, EditorCommand, project_block_data,
+    resolve_citation_label,
 };
 use folio_typo::{
     AlignmentMode, ArticleFont, BlockCacheKey, TypographyConfig, clamped_frame_typography,
@@ -359,15 +360,8 @@ pub(super) fn selected_blocks_to_markdown(doc: &DocumentBuffer, indices: &[usize
     parts.join("\n\n")
 }
 
-pub(crate) fn check_trigger(doc: &DocumentBuffer, cursor: DocPos) -> Option<CitationTrigger> {
-    let pos = doc.clamp_pos(cursor);
-    if !doc.block(pos.block).data.supports_inline_markdown() {
-        return None;
-    }
-    let slice = doc.block_text(pos.block);
-    let mut trig = detect_active_citation_trigger(&slice, pos.offset)?;
-    trig.block_idx = pos.block;
-    Some(trig)
+pub(crate) fn check_trigger(doc: &DocumentBuffer, cursor: DocPos) -> Option<AutocompleteTrigger> {
+    crate::app::detect_active_autocomplete_trigger(doc, cursor)
 }
 
 pub(super) struct HoverUpdate {

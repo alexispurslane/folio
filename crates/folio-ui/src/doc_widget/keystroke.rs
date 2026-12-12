@@ -5,9 +5,10 @@ use super::geometry::{
     selected_blocks_to_markdown,
 };
 use super::{LiveTabModel, SharedRenderServices};
+use crate::app::AutocompleteTrigger;
 use folio_core::{
-    BlockData, CitationTrigger, CommandEffect, DocPos, DocumentBuffer, EditOrigin, EditorCommand,
-    Key, KeyOutcome, KeyPrefix, KeyStroke,
+    BlockData, CommandEffect, DocPos, DocumentBuffer, EditOrigin, EditorCommand, Key, KeyOutcome,
+    KeyPrefix, KeyStroke,
 };
 use folio_typo::{Rect, TypographyConfig};
 
@@ -54,7 +55,7 @@ pub(crate) struct KeyStrokeMutationSummary {
     pub(crate) now_prefix: Option<KeyPrefix>,
     pub(crate) had_isearch: bool,
     pub(crate) isearch_q: Option<String>,
-    pub(crate) trigger_update: Option<Option<CitationTrigger>>,
+    pub(crate) trigger_update: Option<Option<AutocompleteTrigger>>,
     pub(crate) caret_rect: Rect,
     pub(crate) selection_changed: bool,
     pub(crate) clipboard_write: Option<String>,

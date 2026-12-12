@@ -109,6 +109,7 @@ impl FolioApp {
     /// Single-owner transition called whenever user navigation switches the active document.
     pub(super) fn on_active_document_changed(&mut self) {
         self.dismiss_pane_popups();
+        self.clear_script_inspector_transient();
         for session in self.media.video_players.values_mut() {
             session.pause();
         }
@@ -689,7 +690,7 @@ impl FolioApp {
                 let fav_task = self.refresh_bookmarks_drawer_cache();
                 Task::batch([focus_task, fav_task])
             }
-            RightDrawer::DocumentCitations => self.focus_editor(),
+            RightDrawer::DocumentCitations | RightDrawer::Script => self.focus_editor(),
         }
     }
 
@@ -776,6 +777,9 @@ impl FolioApp {
             image_aspects: Arc::new(aspects),
             doc_id: doc_id.0,
             doc_version: ver,
+            script_page_body_height_px: f64::from(
+                folio_typo::screenplay_page_body_height_px(&self.typo),
+            ),
         });
         self.doc_map.key = Some((doc_id, ver, self.settings.left_drawer_tab));
     }

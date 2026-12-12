@@ -92,6 +92,24 @@ pub const PALETTE_COMMANDS: &[PaletteCommandSpec] = &[
         (None, None),
         8,
     ),
+    cmd!(
+        PaletteCommandId::OpenScriptInspector,
+        "panel.script_inspector",
+        "Toggle Script Inspector",
+        "screenplay script inspector cast characters locations panel sidebar",
+        Some("Sources > Script"),
+        (None, None),
+        9,
+    ),
+    cmd!(
+        PaletteCommandId::RenameCharacter,
+        "script.rename_character",
+        "Change Character Name...",
+        "screenplay script rename character speaker cast replace",
+        Some("Sources > Script > Cast"),
+        (None, None),
+        55,
+    ),
     // --- Editing & selection ---
     cmd!(
         PaletteCommandId::Cut,

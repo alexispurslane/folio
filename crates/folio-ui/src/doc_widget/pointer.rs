@@ -3,9 +3,8 @@
 use super::geometry::{HitTestPoint, check_trigger, find_hovered_link, hit_test_pos_in_tab};
 use super::keystroke::DocumentMutationInfo;
 use super::{DocumentImeEvent, LiveTabModel, SelectionDragMode, SharedRenderServices};
-use folio_core::{
-    BlockData, CitationTrigger, DocPos, DocumentBuffer, EditOrigin, word_range_at,
-};
+use crate::app::AutocompleteTrigger;
+use folio_core::{BlockData, DocPos, DocumentBuffer, EditOrigin, word_range_at};
 use folio_typo::{Rect, TypographyConfig};
 use iced::mouse;
 use std::time::{Duration, Instant};
@@ -56,7 +55,7 @@ pub(crate) struct WheelScrollOutcome {
 
 /// Result produced when an IME commit inserts text into the document.
 pub(crate) struct ImeCommitOutcome {
-    pub(crate) trigger: Option<CitationTrigger>,
+    pub(crate) trigger: Option<AutocompleteTrigger>,
     pub(crate) mutation: DocumentMutationInfo,
     pub(crate) caret_rect: Rect,
 }

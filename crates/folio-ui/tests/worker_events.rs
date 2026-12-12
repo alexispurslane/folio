@@ -141,6 +141,10 @@ fn coalesce_worker_events_deduplicates_all_variants() {
             doc_id: 1,
             revision: 3,
         },
+        WorkerEvent::ScriptIndexUpdated {
+            doc_id: 1,
+            revision: 2,
+        },
         WorkerEvent::SearchUpdated { revision: 10 },
         WorkerEvent::CitationsUpdated {
             doc_id: 1,
@@ -164,6 +168,14 @@ fn coalesce_worker_events_deduplicates_all_variants() {
         WorkerEvent::SpellUpdated {
             doc_id: 2,
             revision: 4,
+        },
+        WorkerEvent::ScriptIndexUpdated {
+            doc_id: 1,
+            revision: 7,
+        },
+        WorkerEvent::ScriptIndexUpdated {
+            doc_id: 2,
+            revision: 3,
         },
         WorkerEvent::SearchUpdated { revision: 14 },
         WorkerEvent::CitationsUpdated {
@@ -209,6 +221,10 @@ fn coalesce_worker_events_deduplicates_all_variants() {
                 doc_id: 1,
                 revision: 9,
             },
+            WorkerEvent::ScriptIndexUpdated {
+                doc_id: 1,
+                revision: 7,
+            },
             WorkerEvent::SearchUpdated { revision: 14 },
             WorkerEvent::CitationsUpdated {
                 doc_id: 1,
@@ -227,6 +243,10 @@ fn coalesce_worker_events_deduplicates_all_variants() {
             WorkerEvent::SpellUpdated {
                 doc_id: 2,
                 revision: 4,
+            },
+            WorkerEvent::ScriptIndexUpdated {
+                doc_id: 2,
+                revision: 3,
             },
             WorkerEvent::CitationsUpdated {
                 doc_id: 2,

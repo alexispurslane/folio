@@ -42,6 +42,7 @@ pub enum WorkerEvent {
     CitationsUpdated { doc_id: u64, labels_changed: bool },
     CitationIndexUpdated(CitationIndexPatch),
     SpellUpdated { doc_id: u64, revision: u64 },
+    ScriptIndexUpdated { doc_id: u64, revision: u64 },
     SearchUpdated { revision: u64 },
     FaviconReady { domain: String, bytes: Vec<u8> },
     FrameGeometryReady(Box<FrameGeometryUpdate>),
@@ -118,10 +119,24 @@ fn merge_doc_usage_batches(
     }
 }
 
+fn coalesce_keyed_event<K: Eq + Hash>(
+    out: &mut Vec<Option<WorkerEvent>>,
+    map: &mut HashMap<K, usize>,
+    key: K,
+    event: WorkerEvent,
+) {
+    if let Some(&idx) = map.get(&key) {
+        out[idx] = Some(event);
+    } else {
+        map.insert(key, out.len());
+        out.push(Some(event));
+    }
+}
+
 /// Coalesces a burst of `WorkerEvent`s so rapid worker publishes do not flood `FolioApp::update`.
 ///
 /// - Collapses multiple `WritebackReady` into one.
-/// - Keeps the latest `revision` per `doc_id` for `SpellUpdated`.
+/// - Keeps the latest `revision` per `doc_id` for `SpellUpdated` and `ScriptIndexUpdated`.
 /// - Keeps the latest `revision` for `SearchUpdated`.
 /// - Merges `CitationsUpdated` per `doc_id` by OR-ing `labels_changed`.
 /// - Coalesces `CitationIndexUpdated`: `Replace` supersedes any earlier `Replace` or `DocUsages`,
@@ -137,6 +152,7 @@ pub fn coalesce_worker_events(events: Vec<WorkerEvent>) -> Vec<WorkerEvent> {
     let mut frame_geom_idx: HashMap<u64, usize> = HashMap::new();
     let mut viewport_sized_idx: HashMap<u64, usize> = HashMap::new();
     let mut spell_idx: HashMap<u64, usize> = HashMap::new();
+    let mut script_idx: HashMap<u64, usize> = HashMap::new();
     let mut cite_idx: HashMap<u64, usize> = HashMap::new();
     let mut favicon_idx: HashMap<String, usize> = HashMap::new();
     let mut cite_index_replace_idx: Option<usize> = None;
@@ -203,69 +219,62 @@ pub fn coalesce_worker_events(events: Vec<WorkerEvent>) -> Vec<WorkerEvent> {
                 }
             }
             WorkerEvent::SpellUpdated { doc_id, revision } => {
-                if let Some(&idx) = spell_idx.get(&doc_id) {
-                    if let Some(WorkerEvent::SpellUpdated {
-                        revision: existing, ..
-                    }) = &mut out[idx]
-                    {
-                        *existing = revision;
-                    }
-                } else {
-                    spell_idx.insert(doc_id, out.len());
-                    out.push(Some(WorkerEvent::SpellUpdated { doc_id, revision }));
-                }
+                coalesce_keyed_event(
+                    &mut out,
+                    &mut spell_idx,
+                    doc_id,
+                    WorkerEvent::SpellUpdated { doc_id, revision },
+                );
+            }
+            WorkerEvent::ScriptIndexUpdated { doc_id, revision } => {
+                coalesce_keyed_event(
+                    &mut out,
+                    &mut script_idx,
+                    doc_id,
+                    WorkerEvent::ScriptIndexUpdated { doc_id, revision },
+                );
             }
             WorkerEvent::SearchUpdated { revision } => {
                 if let Some(idx) = search_idx {
-                    if let Some(WorkerEvent::SearchUpdated { revision: existing }) = &mut out[idx] {
-                        *existing = revision;
-                    }
+                    out[idx] = Some(WorkerEvent::SearchUpdated { revision });
                 } else {
                     search_idx = Some(out.len());
                     out.push(Some(WorkerEvent::SearchUpdated { revision }));
                 }
             }
             WorkerEvent::FaviconReady { domain, bytes } => {
-                if let Some(&idx) = favicon_idx.get(&domain) {
-                    if let Some(WorkerEvent::FaviconReady {
-                        bytes: existing, ..
-                    }) = &mut out[idx]
-                    {
-                        *existing = bytes;
-                    }
-                } else {
-                    favicon_idx.insert(domain.clone(), out.len());
-                    out.push(Some(WorkerEvent::FaviconReady { domain, bytes }));
-                }
+                let key = domain.clone();
+                coalesce_keyed_event(
+                    &mut out,
+                    &mut favicon_idx,
+                    key,
+                    WorkerEvent::FaviconReady { domain, bytes },
+                );
             }
             WorkerEvent::FrameGeometryReady(geom) => {
                 let tab_id = geom.tab_id;
-                if let Some(&idx) = frame_geom_idx.get(&tab_id) {
-                    out[idx] = Some(WorkerEvent::FrameGeometryReady(geom));
-                } else {
-                    frame_geom_idx.insert(tab_id, out.len());
-                    out.push(Some(WorkerEvent::FrameGeometryReady(geom)));
-                }
+                coalesce_keyed_event(
+                    &mut out,
+                    &mut frame_geom_idx,
+                    tab_id,
+                    WorkerEvent::FrameGeometryReady(geom),
+                );
             }
             WorkerEvent::PaneViewportSized {
                 tab_id,
                 width,
                 height,
             } => {
-                if let Some(&idx) = viewport_sized_idx.get(&tab_id) {
-                    out[idx] = Some(WorkerEvent::PaneViewportSized {
+                coalesce_keyed_event(
+                    &mut out,
+                    &mut viewport_sized_idx,
+                    tab_id,
+                    WorkerEvent::PaneViewportSized {
                         tab_id,
                         width,
                         height,
-                    });
-                } else {
-                    viewport_sized_idx.insert(tab_id, out.len());
-                    out.push(Some(WorkerEvent::PaneViewportSized {
-                        tab_id,
-                        width,
-                        height,
-                    }));
-                }
+                    },
+                );
             }
         }
     }
