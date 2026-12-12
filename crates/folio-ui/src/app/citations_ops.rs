@@ -1,6 +1,7 @@
 //! Citation autocomplete, Hayagriva CSL formatting, bibliography reconciliation,
 //! background SQLite store writer, Firefox Sync cloud helpers, favicons, and spellcheck jobs.
 
+use super::worker_events::WorkerEvent;
 use super::{
     ActiveOverlay, AutocompleteState, BOOKMARKS_PAGE_SIZE, ContextSpellHit, FolioApp,
     ManualAutocompleteEntry, Message, RightDrawer,
@@ -20,18 +21,15 @@ use folio_typo::Rect;
 use iced::widget::{container, image, text};
 use iced::{Background, Border, Element, Length, Task};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::thread;
-
-pub(super) type FaviconQueue = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+use tokio::sync::mpsc::UnboundedSender;
 
 pub(super) struct CitationBackendBundle {
     pub(super) citation_store: Arc<Mutex<CitationStore>>,
     pub(super) search_index: Arc<ArcSwap<CitationSearchIndex>>,
     pub(super) store_writer: Sender<StoreWriteOp>,
-    pub(super) pending_bg_favicons: FaviconQueue,
-    pub(super) has_pending_bg_favicons: Arc<AtomicBool>,
     pub(super) favicon_handles: HashMap<String, image::Handle>,
     pub(super) firefox_watcher: Option<FirefoxSyncWatcher>,
     pub(super) words_typed_today: u64,
@@ -46,8 +44,7 @@ type FirefoxWatcherBatch = (
 fn apply_firefox_watcher_batch(
     store_bg: &Arc<Mutex<CitationStore>>,
     idx_bg: &Arc<ArcSwap<CitationSearchIndex>>,
-    fav_bg: &FaviconQueue,
-    fav_flag: &Arc<AtomicBool>,
+    worker_events_tx: &UnboundedSender<WorkerEvent>,
     batch: FirefoxWatcherBatch,
 ) {
     let (raw_bookmarks, raw_history, raw_favicons) = batch;
@@ -63,9 +60,8 @@ fn apply_firefox_watcher_batch(
     }
     if !raw_favicons.is_empty() {
         let _ = guard.upsert_domain_favicons(&raw_favicons);
-        if let Ok(mut q) = fav_bg.lock() {
-            q.extend(raw_favicons);
-            fav_flag.store(true, Ordering::Release);
+        for (domain, bytes) in raw_favicons {
+            let _ = worker_events_tx.send(WorkerEvent::FaviconReady { domain, bytes });
         }
     }
     if changed && let Ok(all) = guard.list_all_with_usage() {
@@ -77,8 +73,7 @@ fn spawn_firefox_watcher(
     enable: bool,
     citation_store: &Arc<Mutex<CitationStore>>,
     search_index: &Arc<ArcSwap<CitationSearchIndex>>,
-    pending_bg_favicons: &FaviconQueue,
-    has_pending_bg_favicons: &Arc<AtomicBool>,
+    worker_events_tx: UnboundedSender<WorkerEvent>,
 ) -> Option<FirefoxSyncWatcher> {
     if !enable {
         return None;
@@ -89,16 +84,13 @@ fn spawn_firefox_watcher(
     }
     let store_bg = Arc::clone(citation_store);
     let idx_bg = Arc::clone(search_index);
-    let fav_bg = Arc::clone(pending_bg_favicons);
-    let fav_flag = Arc::clone(has_pending_bg_favicons);
     Some(FirefoxSyncWatcher::spawn_full(
         profiles,
         move |raw_bookmarks, raw_history, raw_favicons| {
             apply_firefox_watcher_batch(
                 &store_bg,
                 &idx_bg,
-                &fav_bg,
-                &fav_flag,
+                &worker_events_tx,
                 (raw_bookmarks, raw_history, raw_favicons),
             );
         },
@@ -116,8 +108,9 @@ pub(super) fn boot_background_services(
     citations_db_path: Option<&std::path::Path>,
     enable_firefox_watcher: bool,
     load_sync_creds: bool,
+    worker_events_tx: UnboundedSender<WorkerEvent>,
 ) -> BackgroundBootServices {
-    let cite = open_citation_backend(citations_db_path, enable_firefox_watcher);
+    let cite = open_citation_backend(citations_db_path, enable_firefox_watcher, worker_events_tx);
     let sync_creds = load_sync_creds
         .then(folio_cite::FirefoxSyncCredentials::default_path)
         .flatten()
@@ -139,6 +132,7 @@ pub(super) fn boot_background_services(
 pub(super) fn open_citation_backend(
     citations_db_path: Option<&std::path::Path>,
     enable_firefox_watcher: bool,
+    worker_events_tx: UnboundedSender<WorkerEvent>,
 ) -> CitationBackendBundle {
     let store = citations_db_path
         .and_then(|p| CitationStore::open(p).ok())
@@ -153,8 +147,6 @@ pub(super) fn open_citation_backend(
         initial_entries,
     )));
     let store_writer = spawn_store_writer(Arc::clone(&citation_store), Arc::clone(&search_index));
-    let pending_bg_favicons: FaviconQueue = Arc::new(Mutex::new(Vec::new()));
-    let has_pending_bg_favicons = Arc::new(AtomicBool::new(false));
     let favicon_handles: HashMap<String, image::Handle> = initial_favicons
         .into_iter()
         .map(|(dom, bytes)| (dom, image::Handle::from_bytes(bytes)))
@@ -163,15 +155,12 @@ pub(super) fn open_citation_backend(
         enable_firefox_watcher,
         &citation_store,
         &search_index,
-        &pending_bg_favicons,
-        &has_pending_bg_favicons,
+        worker_events_tx,
     );
     CitationBackendBundle {
         citation_store,
         search_index,
         store_writer,
-        pending_bg_favicons,
-        has_pending_bg_favicons,
         favicon_handles,
         firefox_watcher,
         words_typed_today,

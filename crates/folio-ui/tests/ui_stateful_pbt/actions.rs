@@ -418,8 +418,8 @@ pub enum UiAction {
     ScrubActivePaneFromMap(u8),
     JumpToBlock(usize),
 
-    // --- Action Group 7: Explicit Async `ConvergenceTick` Interleaving ---
-    ConvergenceTick,
+    // --- Action Group 7: Explicit Async `WorkerEvent` Drain Interleaving ---
+    DrainWorkerEvents,
 
     // --- Sidebars, citation settings, chrome overlays & cold relaunch ---
     ToggleOutline,
@@ -1088,7 +1088,7 @@ pub fn arb_ui_action(profile: SwarmProfile) -> impl Strategy<Value = UiAction> {
         w.spell => arb_spell_action(),
         w.cite => arb_citation_action(),
         w.doc_map => arb_doc_map_action(profile.uses_large_fixture()),
-        w.tick => Just(UiAction::ConvergenceTick),
+        w.tick => Just(UiAction::DrainWorkerEvents),
         w.chrome => arb_chrome_action(),
         w.palette => arb_palette_action(),
         w.relaunch => prop::option::of(0usize..open_choices)

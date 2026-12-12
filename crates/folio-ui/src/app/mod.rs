@@ -24,6 +24,7 @@ mod update;
 mod update_actions;
 mod video_ops;
 mod widgets;
+pub mod worker_events;
 mod workspace_view;
 
 pub use app_state::{CitationsUiState, HoverState};
@@ -56,6 +57,9 @@ pub use settings_view::{
 };
 pub use video_ops::VideoPlayerAction;
 pub use widgets::{ShortcutContext, ShortcutDispatch, map_global_shortcut};
+pub use worker_events::{
+    WorkerEvent, WorkerEventStreamHandle, coalesce_worker_events, worker_event_stream,
+};
 
 use crate::command_palette::PaletteMessage;
 use crate::doc_map::VIRTUAL_WINDOW_BLOCK_THRESHOLD;
@@ -70,7 +74,7 @@ use crate::wgpu_doc::SharedGlyphAtlas;
 use crate::workspace::{DocId, DropZone, PaneId, PaneRect, TabId, WorkspaceLayout};
 use app_state::{ChromeState, DocMapState, InputState, MediaState, SpellingUiState, TestHooks};
 use arc_swap::ArcSwap;
-use citations_ops::{FaviconQueue, StoreWriteOp};
+use citations_ops::StoreWriteOp;
 use crossbeam_channel::Sender;
 use folio_cite::{
     BibliographyPlacement, CitationDocConfig, CitationKind, CitationSearchIndex, CitationStyle,
@@ -93,9 +97,10 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
+use tokio::sync::mpsc::UnboundedSender;
 use widgets::{default_welcome_markdown, load_document_from_text};
 
 pub(super) const BOOKMARKS_PAGE_SIZE: usize = 25;
@@ -423,11 +428,11 @@ pub struct ExportFormat {
 }
 
 /// Top-level Iced messages (kept off the hot typing path; only fired on chrome,
-/// citation triggers, drags, drawer interactions, and background ticks).
+/// citation triggers, drags, drawer interactions, and typed worker push events).
 #[derive(Debug, Clone)]
 pub enum Message {
     Document(DocumentSignal),
-    ConvergenceTick,
+    Worker(WorkerEvent),
 
     // Workspace & draggable tabs
     NewTabInPane(PaneId),
@@ -677,12 +682,8 @@ pub struct FolioApp {
     pub(super) words_typed_today: u64,
     pub(super) status_toast: String,
 
-    // Temporary worker-polling fields removed by Ticket 3b.
-    pub(super) pending_bg_favicons: FaviconQueue,
-    pub(super) has_pending_bg_favicons: Arc<AtomicBool>,
-    pub(super) last_spell_revision: u64,
-    pub(super) last_search_revision: u64,
-    pub(super) last_citation_revision: u64,
+    pub(super) worker_events_tx: UnboundedSender<WorkerEvent>,
+    pub(super) worker_events_stream: WorkerEventStreamHandle,
 }
 
 struct RenderServicesInit<'a> {
@@ -694,6 +695,7 @@ struct RenderServicesInit<'a> {
     initial_typo: &'a TypographyConfig,
     search_index: Arc<ArcSwap<CitationSearchIndex>>,
     store_writer: Sender<StoreWriteOp>,
+    worker_events_tx: UnboundedSender<WorkerEvent>,
 }
 
 fn build_render_services(init: RenderServicesInit<'_>) -> Arc<SharedRenderServices> {
@@ -710,11 +712,19 @@ fn build_render_services(init: RenderServicesInit<'_>) -> Arc<SharedRenderServic
         Arc::clone(&init.spell_dict),
         Arc::clone(&spell_cache),
     ));
+    let spell_tx = init.worker_events_tx.clone();
+    spell_worker.set_on_published(Arc::new(move |doc_id, revision| {
+        let _ = spell_tx.send(WorkerEvent::SpellUpdated { doc_id, revision });
+    }));
     spell_worker.set_personal(Arc::new(init.personal_dict.words().clone()));
     spell_worker.set_enabled(init.settings.spellcheck_enabled);
 
     let search_cache = Arc::new(SharedSearchCache::new());
     let search_worker = Arc::new(SearchWorker::spawn(Arc::clone(&search_cache)));
+    let search_tx = init.worker_events_tx.clone();
+    search_worker.set_on_published(Arc::new(move |revision| {
+        let _ = search_tx.send(WorkerEvent::SearchUpdated { revision });
+    }));
     let citation_cache = Arc::new(SharedCitationCache::new());
     let doc_usage_tags: Arc<RwLock<HashMap<u64, String>>> = Arc::new(RwLock::new(HashMap::new()));
 
@@ -772,6 +782,14 @@ fn build_render_services(init: RenderServicesInit<'_>) -> Arc<SharedRenderServic
         },
     ));
 
+    let citation_tx = init.worker_events_tx.clone();
+    citation_worker.set_on_published(Arc::new(move |doc_id, labels_changed| {
+        let _ = citation_tx.send(WorkerEvent::CitationsUpdated {
+            doc_id,
+            labels_changed,
+        });
+    }));
+
     init.index_hub
         .register(Arc::clone(&spell_worker) as Arc<dyn DocIndexSubscriber>);
     init.index_hub
@@ -780,6 +798,11 @@ fn build_render_services(init: RenderServicesInit<'_>) -> Arc<SharedRenderServic
         .register(Arc::clone(&citation_worker) as Arc<dyn DocIndexSubscriber>);
     init.index_hub
         .register(Arc::clone(&height_worker) as Arc<dyn DocIndexSubscriber>);
+
+    let layout_epoch_tx = init.worker_events_tx;
+    let on_layout_epoch = RwLock::new(Some(Arc::new(move |epoch| {
+        let _ = layout_epoch_tx.send(WorkerEvent::LayoutEpochChanged { epoch });
+    }) as crate::doc_widget::LayoutEpochCallback));
 
     Arc::new(SharedRenderServices {
         index_hub: init.index_hub,
@@ -802,6 +825,7 @@ fn build_render_services(init: RenderServicesInit<'_>) -> Arc<SharedRenderServic
         search_cache,
         search_worker,
         search_highlights: ArcSwap::from_pointee(SearchHighlightOverlay::default()),
+        on_layout_epoch,
     })
 }
 
@@ -949,12 +973,19 @@ impl FolioApp {
             .unwrap_or_default();
         let initial_typo = settings.to_typography_config();
         let index_hub = DocumentIndexHub::new();
+        let (worker_events_tx, worker_events_stream) = worker_events::channel();
+        let wb_tx = worker_events_tx.clone();
+        index_hub.set_on_writeback(Arc::new(move || {
+            let _ = wb_tx.send(WorkerEvent::WritebackReady);
+        }));
+        let bg_events_tx = worker_events_tx.clone();
         let (init, bg) = std::thread::scope(|s| {
             let bg = s.spawn(|| {
                 citations_ops::boot_background_services(
                     citations_db_path.as_deref(),
                     enable_firefox_watcher,
                     load_sync_creds,
+                    bg_events_tx,
                 )
             });
             let init = build_initial_document(&cli_paths, &settings, &index_hub);
@@ -976,6 +1007,7 @@ impl FolioApp {
             initial_typo: &initial_typo,
             search_index: Arc::clone(&cite.search_index),
             store_writer: cite.store_writer.clone(),
+            worker_events_tx: worker_events_tx.clone(),
         });
 
         let initial_focused_pane = init.workspace.focused_pane.0;
@@ -1032,11 +1064,8 @@ impl FolioApp {
             test_hooks: TestHooks::default(),
             words_typed_today: cite.words_typed_today,
             status_toast: String::new(),
-            pending_bg_favicons: cite.pending_bg_favicons,
-            has_pending_bg_favicons: cite.has_pending_bg_favicons,
-            last_spell_revision: 0,
-            last_search_revision: 0,
-            last_citation_revision: 0,
+            worker_events_tx,
+            worker_events_stream,
         };
         app.check_state_invariants();
 
@@ -1215,33 +1244,22 @@ impl FolioApp {
         }
     }
 
-    fn subscription(&self) -> Subscription<Message> {
-        let mut subs = Vec::new();
+    /// Returns `true` when worker-polling timers are active (always `false`; workers push typed
+    /// `WorkerEvent`s through `Subscription::run_with`).
+    pub fn has_worker_polling_timers(&self) -> bool {
+        false
+    }
 
-        // Poll 30 ms for active search/images, 75 ms for height/spell/favicons, 0 when idle.
-        let search_busy = self.services.search_worker.has_pending_work()
-            || self.last_search_revision != self.services.search_cache.revision()
-            || self.search.replace_all_in_flight.is_some();
-        let stale_images = self
-            .active_tab_model()
-            .and_then(|arc| {
-                arc.try_lock()
-                    .ok()
-                    .map(|t| t.images_layout_epoch != self.media.last_images_epoch)
-            })
-            .unwrap_or(false);
-        if search_busy || stale_images {
-            subs.push(time::every(Duration::from_millis(30)).map(|_| Message::ConvergenceTick));
-        } else if self.services.index_hub.has_pending_writebacks()
-            || self.services.height_worker.has_pending_work()
-            || self.services.spell_worker.has_pending_work()
-            || self.services.citation_worker.has_pending_work()
-            || self.last_spell_revision != self.services.spell_cache.revision()
-            || self.last_citation_revision != self.services.citation_cache.revision()
-            || self.has_pending_bg_favicons.load(Ordering::Acquire)
-        {
-            subs.push(time::every(Duration::from_millis(75)).map(|_| Message::ConvergenceTick));
-        }
+    /// Returns a clone of the `WorkerEvent` sender for tests and background push producers.
+    pub fn worker_event_sender(&self) -> UnboundedSender<WorkerEvent> {
+        self.worker_events_tx.clone()
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        let mut subs = vec![Subscription::run_with(
+            self.worker_events_stream.clone(),
+            worker_events::worker_event_stream,
+        )];
 
         // Poll embedded video decoders at ~30 fps only while at least one video is playing.
         if self.has_playing_video() {

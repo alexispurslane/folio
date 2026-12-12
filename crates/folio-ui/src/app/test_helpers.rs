@@ -333,8 +333,29 @@ impl FolioApp {
         }
     }
 
+    /// Non-blocking drain of all queued `WorkerEvent`s from the real production receiver,
+    /// coalesced and dispatched through `self.update(Message::Worker(ev))`.
+    pub fn drain_worker_events_sync(&mut self) -> usize {
+        let events = self.worker_events_stream.try_drain_coalesced();
+        let count = events.len();
+        for ev in events {
+            let _ = self.update(Message::Worker(ev));
+        }
+        count
+    }
+
+    /// Returns `true` if a decoded favicon handle is cached for `domain`.
+    pub fn has_favicon_handle(&self, domain: &str) -> bool {
+        self.citations_ui.favicon_handles.contains_key(domain)
+    }
+
+    /// Returns the last `images_layout_epoch` observed by `FolioApp`.
+    pub fn last_images_epoch(&self) -> u64 {
+        self.media.last_images_epoch
+    }
+
     /// Deterministically waits for active spellcheck, search, citation, and queued writeback
-    /// passes to finish and pumps `ConvergenceTick`.
+    /// passes to finish and routes every queued `WorkerEvent` through `Message::Worker`.
     pub fn flush_background_workers_sync(&mut self) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while std::time::Instant::now() < deadline {
@@ -353,21 +374,28 @@ impl FolioApp {
                     thread::sleep(std::time::Duration::from_millis(1));
                 }
             }
-            let _ = self.update(Message::ConvergenceTick);
+            let drained = self.drain_worker_events_sync();
+            let pending_writebacks = self.services.index_hub.has_pending_writebacks();
+            let pending_events = self.worker_events_stream.has_pending_events();
             if !self.services.spell_worker.has_pending_work()
                 && !self.services.search_worker.has_pending_work()
                 && !self.services.citation_worker.has_pending_work()
-                && !self.services.index_hub.has_pending_writebacks()
+                && !pending_writebacks
+                && !pending_events
             {
                 return;
             }
+            if drained == 0 && pending_writebacks && !pending_events {
+                thread::yield_now();
+            }
         }
         panic!(
-            "flush_background_workers_sync timed out (spell={}, search={}, cite={}, writebacks={})",
+            "flush_background_workers_sync timed out (spell={}, search={}, cite={}, writebacks={}, events={})",
             self.services.spell_worker.has_pending_work(),
             self.services.search_worker.has_pending_work(),
             self.services.citation_worker.has_pending_work(),
             self.services.index_hub.has_pending_writebacks(),
+            self.worker_events_stream.has_pending_events(),
         );
     }
 

@@ -19,7 +19,7 @@ pub mod video_player;
 pub mod wgpu_doc;
 pub mod workspace;
 
-pub use app::{FolioApp, LeftDrawer, RightDrawer, run};
+pub use app::{FolioApp, LeftDrawer, RightDrawer, WorkerEvent, run};
 pub use command_palette::{
     PALETTE_MAX_RESULTS, PaletteCommandId, PaletteCommandSpec, PaletteContext, PaletteHotkey,
     PaletteMatch, PaletteMessage, PaletteNavKey, PaletteUsageEntry, PanelTarget,

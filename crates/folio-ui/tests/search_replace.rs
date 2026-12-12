@@ -645,7 +645,7 @@ fn large_document_async_search_and_cancellable_replace_all_through_folio_app() {
     assert_eq!(app.search.matches.len(), expected_hits);
     assert_eq!(app.search.preview_override, "Hound");
 
-    // Start async Replace All, then cancel before pumping ConvergenceTick -> document unchanged!
+    // Start async Replace All, then cancel before draining WorkerEvents -> document unchanged!
     let _ = app.update(Message::ReplaceAllSearchMatches);
     assert!(app.search.replace_all_in_flight.is_some());
     {

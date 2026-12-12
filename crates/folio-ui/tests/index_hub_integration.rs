@@ -95,7 +95,7 @@ fn pump_all_four_workers(app: &mut FolioApp) {
         {
             thread::sleep(Duration::from_millis(2));
         }
-        let _ = app.update(Message::ConvergenceTick);
+        let _ = app.drain_worker_events_sync();
         if !app.services.citation_worker.has_pending_work()
             && !app.services.spell_worker.has_pending_work()
             && !app.services.search_worker.has_pending_work()
@@ -199,9 +199,9 @@ fn single_shared_document_edit_drives_all_four_subscribed_workers_without_loops(
         "HeightConvergenceWorker must measure and write back block 1 height"
     );
 
-    // 5. Fixed-point stability: additional ticks must NOT bump version or trigger extra work.
+    // 5. Fixed-point stability: additional event drains must NOT bump version or trigger extra work.
     for _ in 0..5 {
-        let _ = app.update(Message::ConvergenceTick);
+        let _ = app.drain_worker_events_sync();
     }
     assert_eq!(
         shared_doc.read(|b| b.version()),
@@ -255,9 +255,9 @@ fn concurrent_edit_while_height_writeback_is_in_flight_rebases_without_losing_ke
         let _ = buf.replace_range(p..p, " Edited!", p);
     });
 
-    // Submit the stale writeback onto the hub and drain via ConvergenceTick.
+    // Submit the stale writeback onto the hub and drain via pushed WorkerEvent::WritebackReady.
     let _ = app.services.index_hub.writeback_sender().send(wb);
-    let _ = app.update(Message::ConvergenceTick);
+    let _ = app.drain_worker_events_sync();
 
     shared_doc.read(|buf| {
         assert_eq!(buf.block_text(1), "Inserted by user mid-flight.");

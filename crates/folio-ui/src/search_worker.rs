@@ -1110,11 +1110,11 @@ impl SearchWorkerLoop {
                 })));
             published_rev = Some(self.cache.revision.fetch_add(1, Ordering::Release) + 1);
         }
-        self.completed_replace_id
-            .fetch_max(job.job_id, Ordering::AcqRel);
         if let Some(rev) = published_rev {
             notify_search_published(&self.on_published, rev);
         }
+        self.completed_replace_id
+            .fetch_max(job.job_id, Ordering::AcqRel);
     }
 
     fn resolve_spans_for_replace_all(

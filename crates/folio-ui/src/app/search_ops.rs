@@ -253,7 +253,6 @@ impl FolioApp {
         self.sync_search_worker_config();
         let Some(doc_id) = self.active_doc_id() else {
             self.services.search_worker.cancel_and_clear();
-            self.last_search_revision = self.services.search_cache.revision();
             self.clear_local_search_matches();
             self.sync_search_highlights();
             return;
@@ -275,7 +274,6 @@ impl FolioApp {
             replace_mode: self.search.mode == SearchPanelMode::Replace,
         };
         self.services.search_worker.submit_search(req);
-        self.last_search_revision = self.services.search_cache.revision();
         self.pull_search_cache_snapshot(preserve_unchanged_preview);
     }
 
@@ -418,26 +416,18 @@ impl FolioApp {
     pub(super) fn pull_search_cache_after_context_change(&mut self) {
         if self.active_doc_id().is_none() {
             self.services.search_worker.cancel_and_clear();
-            self.last_search_revision = self.services.search_cache.revision();
             self.clear_local_search_matches();
             self.sync_search_highlights();
             return;
         }
         if !self.search.query.is_empty() || self.is_left_drawer_open(LeftDrawer::Search) {
-            self.last_search_revision = self.services.search_cache.revision();
             self.pull_search_cache_snapshot(false);
         }
     }
 
-    /// Polls `SharedSearchCache` from `ConvergenceTick` to apply streaming Phase 2 match counts
-    /// and commit any completed async parallel `Replace All` batch if `doc_version` still matches.
-    pub(super) fn poll_search_worker_updates(&mut self) -> Task<Message> {
-        let rev = self.services.search_cache.revision();
-        if rev == self.last_search_revision {
-            return Task::none();
-        }
-        self.last_search_revision = rev;
-
+    /// Applies streaming Phase 2 match counts from `SharedSearchCache` and commits any completed
+    /// async parallel `Replace All` batch if `doc_version` still matches.
+    pub(super) fn handle_search_worker_update(&mut self) -> Task<Message> {
         if let Some(batch) = self.services.search_cache.take_ready_replace_all() {
             return self.commit_ready_replace_all_batch(batch);
         }

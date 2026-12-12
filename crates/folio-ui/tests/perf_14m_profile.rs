@@ -345,16 +345,16 @@ fn profile_14m_torture_baseline() {
     }
     profile_typing_suite(&mut app, "Outline CLOSED");
 
-    // Let background workers run briefly and measure ConvergenceTick
+    // Let background workers run briefly and measure WorkerEvent draining
     std::thread::sleep(Duration::from_millis(250));
     let mut tick_samples = Vec::new();
     for _ in 0..5 {
         let t = Instant::now();
-        let _ = app.update(Message::ConvergenceTick);
+        let _ = app.drain_worker_events_sync();
         tick_samples.push(ms(t.elapsed()));
         std::thread::sleep(Duration::from_millis(75));
     }
-    summarize("Message::ConvergenceTick (Outline closed)", &tick_samples);
+    summarize("drain_worker_events_sync (Outline closed)", &tick_samples);
 
     // Outline OPEN
     let t = Instant::now();
@@ -385,7 +385,7 @@ fn profile_14m_torture_baseline() {
 
     let t_search = Instant::now();
     while app.search.scanning && t_search.elapsed() < Duration::from_secs(10) {
-        let _ = app.update(Message::ConvergenceTick);
+        let _ = app.drain_worker_events_sync();
         std::thread::sleep(Duration::from_millis(1));
     }
     println!(
@@ -527,10 +527,10 @@ fn settle_search(app: &mut FolioApp) {
     {
         std::thread::sleep(Duration::from_micros(50));
     }
-    let _ = app.update(Message::ConvergenceTick);
+    let _ = app.drain_worker_events_sync();
     while app.search.scanning && start.elapsed() < Duration::from_secs(10) {
         std::thread::sleep(Duration::from_micros(200));
-        let _ = app.update(Message::ConvergenceTick);
+        let _ = app.drain_worker_events_sync();
     }
 }
 
@@ -542,7 +542,7 @@ fn wait_workers_idle(app: &mut FolioApp) {
     {
         std::thread::sleep(Duration::from_millis(1));
     }
-    let _ = app.update(Message::ConvergenceTick);
+    let _ = app.drain_worker_events_sync();
 }
 
 fn profile_incremental_and_replace(app: &mut FolioApp) {
@@ -584,7 +584,7 @@ fn profile_incremental_and_replace(app: &mut FolioApp) {
         {
             std::thread::sleep(Duration::from_micros(25));
         }
-        let _ = app.update(Message::ConvergenceTick);
+        let _ = app.drain_worker_events_sync();
         search_patches.push(ms(t.elapsed()));
     }
     summarize("1-block SearchWorker patch (10x)", &search_patches);
@@ -594,7 +594,7 @@ fn profile_incremental_and_replace(app: &mut FolioApp) {
     let t_ra = Instant::now();
     let _ = app.update(Message::ReplaceAllSearchMatches);
     while app.search.replace_all_in_flight.is_some() && t_ra.elapsed() < Duration::from_secs(30) {
-        let _ = app.update(Message::ConvergenceTick);
+        let _ = app.drain_worker_events_sync();
         std::thread::sleep(Duration::from_micros(200));
     }
     let replace_all_ms = ms(t_ra.elapsed());
@@ -797,7 +797,7 @@ fn bench_workers_and_replace_n10_n50(app: &mut FolioApp) {
         let _ = app.update(Message::ReplaceAllSearchMatches);
         while app.search.replace_all_in_flight.is_some() && t.elapsed() < Duration::from_secs(30) {
             std::thread::sleep(Duration::from_millis(1));
-            let _ = app.update(Message::ConvergenceTick);
+            let _ = app.drain_worker_events_sync();
         }
         replace_all_ms.push(ms(t.elapsed()));
     }
@@ -836,7 +836,7 @@ fn bench_workers_and_replace_n10_n50(app: &mut FolioApp) {
         {
             std::thread::sleep(Duration::from_micros(25));
         }
-        let _ = app.update(Message::ConvergenceTick);
+        let _ = app.drain_worker_events_sync();
         search_patch_ms.push(ms(t.elapsed()));
     }
     summarize("1-block SearchWorker patch (n=50)", &search_patch_ms);

@@ -386,8 +386,8 @@ impl SpellWorkerLoop {
         if !job.enabled || self.dict.is_empty() {
             self.last_published = None;
             let rev = self.cache.clear_outputs();
-            self.completed_seq.store(seq, Ordering::Release);
             self.notify_published(doc_id, rev);
+            self.completed_seq.store(seq, Ordering::Release);
             return;
         }
 
@@ -503,8 +503,8 @@ impl SpellWorkerLoop {
             .incremental_patch_count
             .fetch_add(1, Ordering::Release);
         let rev = self.cache.revision.fetch_add(1, Ordering::Release) + 1;
-        self.completed_seq.store(seq, Ordering::Release);
         self.notify_published(doc_id, rev);
+        self.completed_seq.store(seq, Ordering::Release);
         true
     }
 
@@ -568,8 +568,8 @@ impl SpellWorkerLoop {
         });
         self.cache.full_sweep_count.fetch_add(1, Ordering::Release);
         let rev = self.cache.revision.fetch_add(1, Ordering::Release) + 1;
-        self.completed_seq.store(seq, Ordering::Release);
         self.notify_published(doc_id, rev);
+        self.completed_seq.store(seq, Ordering::Release);
     }
 
     fn collect_issues_parallel(&self, seq: u64, job: &SpellJob) -> Option<Vec<DocSpellIssue>> {

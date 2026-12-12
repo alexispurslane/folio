@@ -31,7 +31,7 @@ fn should_verify_render_cache(action: &UiAction, is_large_doc: bool) -> bool {
     if is_large_doc {
         return matches!(
             action,
-            UiAction::ConvergenceTick
+            UiAction::DrainWorkerEvents
                 | UiAction::OpenLargeFixture
                 | UiAction::SplitPaneKeyboard { .. }
                 | UiAction::ScrubActivePaneFromMap(_)

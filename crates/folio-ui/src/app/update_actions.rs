@@ -328,12 +328,10 @@ impl FolioApp {
         }
         let client = self.citations_ui.http_client.clone();
         self.status_toast = "Disconnected Firefox Sync (local history archive kept)".into();
-        Task::perform(
-            async move {
-                let _ = revoke_refresh_token(&client, &creds).await;
-            },
-            |()| Message::ConvergenceTick,
-        )
+        Task::future(async move {
+            let _ = revoke_refresh_token(&client, &creds).await;
+        })
+        .discard()
     }
 
     pub(super) fn update_block_actions(&mut self, message: Message) -> Task<Message> {

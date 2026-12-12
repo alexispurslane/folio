@@ -1,5 +1,5 @@
 //! Executes `UiAction`s identically on `FolioApp` and `ReferenceUiModel` for workspace,
-//! editing, Search & Replace, Document Map, `ConvergenceTick`, chrome, settings, and relaunch.
+//! editing, Search & Replace, Document Map, `WorkerEvent` drains, chrome, settings, and relaunch.
 
 use crate::actions::{LinkActionChoice, SimDropZone, TypoMutation, UiAction};
 use crate::executor_interactive::{
@@ -73,7 +73,7 @@ pub fn action_requires_settle(action: &UiAction, async_interleave: bool) -> bool
     }
     matches!(
         action,
-        UiAction::ConvergenceTick
+        UiAction::DrainWorkerEvents
             | UiAction::SaveActiveToSlot(_)
             | UiAction::Relaunch { .. }
             | UiAction::OpenSearchPanel { .. }
@@ -219,9 +219,9 @@ pub fn execute_step(
             execute_doc_map_action(app, model, action);
         }
 
-        UiAction::ConvergenceTick => {
+        UiAction::DrainWorkerEvents => {
             harness.coverage.tick.fetch_add(1, Ordering::Relaxed);
-            let _ = app.update(Message::ConvergenceTick);
+            let _ = app.drain_worker_events_sync();
         }
 
         UiAction::PaletteHotkey(_)

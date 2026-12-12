@@ -307,6 +307,9 @@ impl LiveTabModel {
     }
 }
 
+/// Optional push callback fired when `DocumentWidget::draw()` increments `images_layout_epoch`.
+pub type LayoutEpochCallback = Arc<dyn Fn(u64) + Send + Sync>;
+
 /// Shared rendering services, central `DocumentIndexHub`, and subscribed background workers.
 pub struct SharedRenderServices {
     pub index_hub: Arc<DocumentIndexHub>,
@@ -327,9 +330,25 @@ pub struct SharedRenderServices {
     pub search_cache: Arc<SharedSearchCache>,
     pub search_worker: Arc<SearchWorker>,
     pub search_highlights: ArcSwap<SearchHighlightOverlay>,
+    pub on_layout_epoch: RwLock<Option<LayoutEpochCallback>>,
 }
 
 impl SharedRenderServices {
+    /// Registers a push callback notified whenever `DocumentWidget::draw()` bumps `images_layout_epoch`.
+    pub fn set_on_layout_epoch(&self, cb: LayoutEpochCallback) {
+        if let Ok(mut guard) = self.on_layout_epoch.write() {
+            *guard = Some(cb);
+        }
+    }
+
+    /// Fires the registered layout-epoch push callback (if any) without holding any tab mutex.
+    pub fn notify_layout_epoch(&self, epoch: u64) {
+        let cb = self.on_layout_epoch.read().ok().and_then(|g| g.clone());
+        if let Some(cb) = cb {
+            cb(epoch);
+        }
+    }
+
     /// Verifies invariants of all shared shaping, spellcheck, and search caches on demand.
     pub fn check_invariants(&self) {
         self.block_cache.check_invariants();
@@ -745,6 +764,7 @@ where
                 .set_active_viewport(prepared.visible_blocks.clone());
         }
 
+        let initial_layout_epoch = tab.images_layout_epoch;
         tab.last_viewport_width = bounds.width.max(1.0);
         tab.last_viewport_height = bounds.height.max(1.0);
         tab.canvas_origin_x = bounds.x;
@@ -754,28 +774,7 @@ where
             tab.last_selection_rect = prepared.selection_viewport_rect;
             tab.images_layout_epoch = tab.images_layout_epoch.wrapping_add(1);
         }
-        let comment_sig = doc_handle.read(|doc| {
-            let mut h: u64 = 0;
-            let total = doc.block_count();
-            for br in &prepared.block_rects {
-                if br.block_idx >= total {
-                    continue;
-                }
-                let b = doc.block(br.block_idx);
-                let ann = doc.block_annotations_or_empty(b.id);
-                if ann.comments().is_empty() {
-                    continue;
-                }
-                h = h
-                    .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                    .wrapping_add(b.id)
-                    .wrapping_add(doc.version())
-                    .wrapping_add(ann.comments().len() as u64)
-                    .wrapping_add(u64::from(br.y.round().to_bits()))
-                    .wrapping_add(u64::from((br.x + br.width).round().to_bits()));
-            }
-            h
-        });
+        let comment_sig = compute_comment_anchors_sig(&doc_handle, &prepared.block_rects);
         tab.visible_blocks = prepared.block_rects;
         tab.visible_citations = prepared.citation_rects;
         tab.visible_links = prepared.link_rects;
@@ -794,9 +793,14 @@ where
         if self.flags.is_typewriter_scroll() {
             tab.scroll_y = prepared.target_scroll_y;
         }
+        let new_layout_epoch =
+            (tab.images_layout_epoch != initial_layout_epoch).then_some(tab.images_layout_epoch);
         drop(atlas);
         drop(layout_engine);
         drop(tab);
+        if let Some(epoch) = new_layout_epoch {
+            self.services.notify_layout_epoch(epoch);
+        }
 
         renderer.draw_primitive(
             bounds,
@@ -810,6 +814,34 @@ where
             },
         );
     }
+}
+
+fn compute_comment_anchors_sig(
+    doc_handle: &SharedDocument,
+    block_rects: &[VisibleBlockRect],
+) -> u64 {
+    doc_handle.read(|doc| {
+        let mut h: u64 = 0;
+        let total = doc.block_count();
+        for br in block_rects {
+            if br.block_idx >= total {
+                continue;
+            }
+            let b = doc.block(br.block_idx);
+            let ann = doc.block_annotations_or_empty(b.id);
+            if ann.comments().is_empty() {
+                continue;
+            }
+            h = h
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add(b.id)
+                .wrapping_add(doc.version())
+                .wrapping_add(ann.comments().len() as u64)
+                .wrapping_add(u64::from(br.y.round().to_bits()))
+                .wrapping_add(u64::from((br.x + br.width).round().to_bits()));
+        }
+        h
+    })
 }
 
 impl<'a, Message: 'a, Theme: 'a, Renderer> From<DocumentWidget<Message>>

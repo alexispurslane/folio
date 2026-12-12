@@ -277,7 +277,7 @@ fn block_menu_flags_table_edits_and_removes_margin_note_and_undoes_cleanly() {
     assert_eq!(snap.active_doc_blocks[1].0, BlockType::Table);
     assert_eq!(snap.active_doc_block_annotations[1].flags(), BlockFlags::TODO);
     assert!(snap.active_doc_block_annotations[1].comments().is_empty());
-    // Document Map source must reflect the new flag immediately without waiting for ConvergenceTick.
+    // Document Map source must reflect the new flag immediately without waiting for a WorkerEvent.
     let mut lru = folio_ui::WordPillLru::new();
     let map_frame = folio_ui::compute_viewport_camera_frame(
         &app.active_doc_map_source(),

@@ -1,0 +1,205 @@
+//! Typed push notifications from background workers and off-thread render hooks into Iced.
+//!
+//! Replaces `ConvergenceTick` 30 ms / 75 ms timer polling with a single event-driven
+//! `tokio::sync::mpsc::unbounded_channel` bridged into `FolioApp::subscription()` via
+//! `Subscription::run_with` and burst coalescing.
+
+use super::Message;
+use iced::futures::stream::{self, Stream};
+use std::collections::{HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+
+static NEXT_WORKER_STREAM_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Typed push notification emitted by background workers and render hooks to wake `FolioApp::update`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkerEvent {
+    WritebackReady,
+    CitationsUpdated { doc_id: u64, labels_changed: bool },
+    SpellUpdated { doc_id: u64, revision: u64 },
+    SearchUpdated { revision: u64 },
+    FaviconReady { domain: String, bytes: Vec<u8> },
+    LayoutEpochChanged { epoch: u64 },
+}
+
+/// Cloneable, `Hash`-stable handle to one `FolioApp`'s `WorkerEvent` receiver.
+///
+/// `Hash` hashes only the instance-unique `id` so Iced's `Subscription::run_with` keeps one
+/// stable stream alive for the lifetime of the `FolioApp` instance.
+#[derive(Clone)]
+pub struct WorkerEventStreamHandle {
+    id: u64,
+    rx: Arc<Mutex<Option<UnboundedReceiver<WorkerEvent>>>>,
+}
+
+impl Hash for WorkerEventStreamHandle {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.id.hash(state);
+    }
+}
+
+impl WorkerEventStreamHandle {
+    /// Non-blocking drain of all queued `WorkerEvent`s, coalesced for deterministic headless tests.
+    ///
+    /// Releases the receiver mutex before returning so callers can safely dispatch `FolioApp::update`.
+    pub fn try_drain_coalesced(&self) -> Vec<WorkerEvent> {
+        let mut raw = Vec::new();
+        if let Ok(mut guard) = self.rx.lock()
+            && let Some(rx) = guard.as_mut()
+        {
+            while let Ok(ev) = rx.try_recv() {
+                raw.push(ev);
+            }
+        }
+        coalesce_worker_events(raw)
+    }
+
+    /// Returns `true` when at least one `WorkerEvent` is currently queued in the receiver.
+    pub fn has_pending_events(&self) -> bool {
+        self.rx
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|rx| !rx.is_empty()))
+            .unwrap_or(false)
+    }
+
+    fn take_receiver(&self) -> Option<UnboundedReceiver<WorkerEvent>> {
+        self.rx.lock().ok().and_then(|mut guard| guard.take())
+    }
+}
+
+/// Creates a paired `(UnboundedSender<WorkerEvent>, WorkerEventStreamHandle)` with a unique stream ID.
+pub fn channel() -> (UnboundedSender<WorkerEvent>, WorkerEventStreamHandle) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let id = NEXT_WORKER_STREAM_ID.fetch_add(1, Ordering::Relaxed);
+    let handle = WorkerEventStreamHandle {
+        id,
+        rx: Arc::new(Mutex::new(Some(rx))),
+    };
+    (tx, handle)
+}
+
+/// Coalesces a burst of `WorkerEvent`s so rapid worker publishes do not flood `FolioApp::update`.
+///
+/// - Collapses multiple `WritebackReady` into one.
+/// - Keeps the latest `revision` per `doc_id` for `SpellUpdated`.
+/// - Keeps the latest `revision` for `SearchUpdated`.
+/// - Merges `CitationsUpdated` per `doc_id` by OR-ing `labels_changed`.
+/// - Keeps the latest `epoch` for `LayoutEpochChanged`.
+/// - Keeps every distinct `domain` for `FaviconReady` (retaining the latest `bytes` on collision).
+pub fn coalesce_worker_events(events: Vec<WorkerEvent>) -> Vec<WorkerEvent> {
+    let mut out: Vec<WorkerEvent> = Vec::with_capacity(events.len());
+    let mut writeback_idx: Option<usize> = None;
+    let mut search_idx: Option<usize> = None;
+    let mut layout_idx: Option<usize> = None;
+    let mut spell_idx: HashMap<u64, usize> = HashMap::new();
+    let mut cite_idx: HashMap<u64, usize> = HashMap::new();
+    let mut favicon_idx: HashMap<String, usize> = HashMap::new();
+
+    for ev in events {
+        match ev {
+            WorkerEvent::WritebackReady => {
+                if writeback_idx.is_none() {
+                    writeback_idx = Some(out.len());
+                    out.push(WorkerEvent::WritebackReady);
+                }
+            }
+            WorkerEvent::CitationsUpdated {
+                doc_id,
+                labels_changed,
+            } => {
+                if let Some(&idx) = cite_idx.get(&doc_id) {
+                    if let WorkerEvent::CitationsUpdated {
+                        labels_changed: existing,
+                        ..
+                    } = &mut out[idx]
+                    {
+                        *existing |= labels_changed;
+                    }
+                } else {
+                    cite_idx.insert(doc_id, out.len());
+                    out.push(WorkerEvent::CitationsUpdated {
+                        doc_id,
+                        labels_changed,
+                    });
+                }
+            }
+            WorkerEvent::SpellUpdated { doc_id, revision } => {
+                if let Some(&idx) = spell_idx.get(&doc_id) {
+                    if let WorkerEvent::SpellUpdated {
+                        revision: existing, ..
+                    } = &mut out[idx]
+                    {
+                        *existing = revision;
+                    }
+                } else {
+                    spell_idx.insert(doc_id, out.len());
+                    out.push(WorkerEvent::SpellUpdated { doc_id, revision });
+                }
+            }
+            WorkerEvent::SearchUpdated { revision } => {
+                if let Some(idx) = search_idx {
+                    if let WorkerEvent::SearchUpdated { revision: existing } = &mut out[idx] {
+                        *existing = revision;
+                    }
+                } else {
+                    search_idx = Some(out.len());
+                    out.push(WorkerEvent::SearchUpdated { revision });
+                }
+            }
+            WorkerEvent::FaviconReady { domain, bytes } => {
+                if let Some(&idx) = favicon_idx.get(&domain) {
+                    if let WorkerEvent::FaviconReady {
+                        bytes: existing, ..
+                    } = &mut out[idx]
+                    {
+                        *existing = bytes;
+                    }
+                } else {
+                    favicon_idx.insert(domain.clone(), out.len());
+                    out.push(WorkerEvent::FaviconReady { domain, bytes });
+                }
+            }
+            WorkerEvent::LayoutEpochChanged { epoch } => {
+                if let Some(idx) = layout_idx {
+                    if let WorkerEvent::LayoutEpochChanged { epoch: existing } = &mut out[idx] {
+                        *existing = epoch;
+                    }
+                } else {
+                    layout_idx = Some(out.len());
+                    out.push(WorkerEvent::LayoutEpochChanged { epoch });
+                }
+            }
+        }
+    }
+
+    out
+}
+
+/// Builds the Iced `Subscription::run_with` stream that awaits `WorkerEvent`s, drains any
+/// immediately ready burst, coalesces duplicates, and yields each event as `Message::Worker`.
+pub fn worker_event_stream(
+    handle: &WorkerEventStreamHandle,
+) -> impl Stream<Item = Message> + use<> {
+    let rx = handle.take_receiver();
+    stream::unfold(
+        (rx, VecDeque::<WorkerEvent>::new()),
+        |(maybe_rx, mut pending)| async move {
+            if let Some(ev) = pending.pop_front() {
+                return Some((Message::Worker(ev), (maybe_rx, pending)));
+            }
+            let mut rx = maybe_rx?;
+            let first = rx.recv().await?;
+            let mut batch = vec![first];
+            while let Ok(ev) = rx.try_recv() {
+                batch.push(ev);
+            }
+            pending.extend(coalesce_worker_events(batch));
+            let next = pending.pop_front()?;
+            Some((Message::Worker(next), (Some(rx), pending)))
+        },
+    )
+}

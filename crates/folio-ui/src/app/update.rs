@@ -4,7 +4,7 @@
 use super::{
     ActiveDrag, ActiveOverlay, DraggedTab, ExportFormat, FileMenuSubmenu, FocusDimmingChoice,
     FolioApp, FontChoice, HeadingAlignmentChoice, LeftDrawer, Message, PlacementChoice,
-    RasterChoice, SettingsTab, StyleChoice, ThemeChoice,
+    RasterChoice, SettingsTab, StyleChoice, ThemeChoice, WorkerEvent,
 };
 use crate::doc_widget::LiveTabModel;
 use crate::render_list::FocusDimmingMode;
@@ -78,7 +78,7 @@ impl FolioApp {
 
     fn dispatch_update(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::ConvergenceTick => self.update_convergence_tick(),
+            Message::Worker(event) => self.update_worker_event(event),
             Message::Document(sig) => self.handle_document_signal(sig),
 
             Message::NewTabInPane(_)
@@ -307,44 +307,62 @@ impl FolioApp {
                 }
             }
         }
+        // If the budget capped this turn after burst coalescing, re-arm the push event so the
+        // remaining writebacks drain on the next update turn without polling timers.
+        if self.services.index_hub.has_pending_writebacks() {
+            let _ = self.worker_events_tx.send(WorkerEvent::WritebackReady);
+        }
     }
 
-    fn update_convergence_tick(&mut self) -> Task<Message> {
-        self.drain_index_hub_writebacks();
-        if self.has_pending_bg_favicons.swap(false, Ordering::AcqRel)
-            && let Ok(mut pending) = self.pending_bg_favicons.try_lock()
-            && !pending.is_empty()
-        {
-            for (dom, bytes) in pending.drain(..) {
-                self.citations_ui.favicon_missing.remove(&dom);
-                self.citations_ui.favicon_handles
-                    .insert(dom, image::Handle::from_bytes(bytes));
+    fn update_worker_event(&mut self, event: WorkerEvent) -> Task<Message> {
+        match event {
+            WorkerEvent::WritebackReady => {
+                self.drain_index_hub_writebacks();
+                Task::none()
             }
-        }
-        if let Some(tab_arc) = self.active_tab_model()
-            && let Ok(tab) = tab_arc.try_lock()
-            && tab.images_layout_epoch != self.media.last_images_epoch
-        {
-            self.media.last_images_epoch = tab.images_layout_epoch;
-            if self.settings.panels.outline_open {
+            WorkerEvent::CitationsUpdated {
+                doc_id,
+                labels_changed: _,
+            } => {
+                if self.settings.panels.outline_open
+                    && self.active_doc_id().is_some_and(|id| id.0 == doc_id)
+                {
+                    self.refresh_active_outline();
+                }
+                Task::none()
+            }
+            WorkerEvent::SpellUpdated { .. } => {
                 self.refresh_active_doc_map();
+                self.reconcile_focused_spell_issue();
+                if self.settings.panels.outline_open {
+                    self.refresh_active_outline();
+                }
+                Task::none()
+            }
+            WorkerEvent::SearchUpdated { .. } => {
+                let task = self.handle_search_worker_update();
+                if self.settings.panels.outline_open {
+                    self.refresh_active_outline();
+                }
+                task
+            }
+            WorkerEvent::FaviconReady { domain, bytes } => {
+                self.citations_ui.favicon_missing.remove(&domain);
+                self.citations_ui
+                    .favicon_handles
+                    .insert(domain, image::Handle::from_bytes(bytes));
+                Task::none()
+            }
+            WorkerEvent::LayoutEpochChanged { epoch } => {
+                if epoch != self.media.last_images_epoch {
+                    self.media.last_images_epoch = epoch;
+                    if self.settings.panels.outline_open {
+                        self.refresh_active_doc_map();
+                    }
+                }
+                Task::none()
             }
         }
-        let cite_rev = self.services.citation_cache.revision();
-        if cite_rev != self.last_citation_revision {
-            self.last_citation_revision = cite_rev;
-        }
-        let spell_rev = self.services.spell_cache.revision();
-        if spell_rev != self.last_spell_revision {
-            self.last_spell_revision = spell_rev;
-            self.refresh_active_doc_map();
-            self.reconcile_focused_spell_issue();
-        }
-        let search_task = self.poll_search_worker_updates();
-        if self.settings.panels.outline_open {
-            self.refresh_active_outline();
-        }
-        search_task
     }
 
     fn update_workspace(&mut self, message: Message) -> Task<Message> {

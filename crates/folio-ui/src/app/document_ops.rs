@@ -972,7 +972,10 @@ impl FolioApp {
                 };
                 let secondary = if spell_active {
                     let issues = self.services.spell_cache.doc_issues();
-                    DocumentMapMatches::from_spell_issues(&issues, self.last_spell_revision.max(1))
+                    DocumentMapMatches::from_spell_issues(
+                        &issues,
+                        self.services.spell_cache.revision().max(1),
+                    )
                 } else {
                     DocumentMapMatches::default()
                 };
@@ -989,7 +992,10 @@ impl FolioApp {
             LeftDrawer::Spelling => {
                 let primary = if self.settings.spellcheck_enabled {
                     let issues = self.services.spell_cache.doc_issues();
-                    DocumentMapMatches::from_spell_issues(&issues, self.last_spell_revision.max(1))
+                    DocumentMapMatches::from_spell_issues(
+                        &issues,
+                        self.services.spell_cache.revision().max(1),
+                    )
                 } else {
                     DocumentMapMatches::default()
                 };

@@ -1,0 +1,365 @@
+//! Deterministic unit, live async stream, and end-to-end `FolioApp` tests for the push-based
+//! `WorkerEvent` pipeline (`Subscription::run_with`, zero `ConvergenceTick` polling timers).
+
+use folio_cite::{BookmarkCitation, CitationKind, CitationStore, SourceKind};
+use folio_core::{DocPos, EditOrigin, HeightState, MeasuredHeightEntry, TreeWriteback};
+use folio_spell::{PersonalDictionary, SpellDictionary};
+use folio_typo::FontLibrary;
+use folio_ui::FolioApp;
+use folio_ui::app::{
+    FolioBootConfig, Message, WorkerEvent, coalesce_worker_events, worker_event_stream,
+    worker_events,
+};
+use iced::futures::StreamExt;
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+use tempfile::TempDir;
+
+fn build_mini_spell_dict() -> Arc<SpellDictionary> {
+    let words: Vec<(&str, u64)> = vec![
+        ("about", 100),
+        ("draft", 90),
+        ("opening", 90),
+        ("paragraph", 80),
+        ("see", 95),
+        ("typography", 95),
+    ];
+    Arc::new(SpellDictionary::from_entries(words))
+}
+
+fn boot_test_app(markdown: &str) -> (FolioApp, TempDir) {
+    let dir = TempDir::new().expect("tempdir");
+    let md_path = dir.path().join("worker_events.md");
+    std::fs::write(&md_path, markdown).expect("write md");
+
+    let db_path = dir.path().join("citations.db");
+    let mut store = CitationStore::open(&db_path).expect("open sqlite");
+    store
+        .upsert_manual_citation(&BookmarkCitation {
+            id: 0,
+            cite_key: "knuth84".into(),
+            url: "https://tug.org/texbook".into(),
+            title: "The TeXbook".into(),
+            folder: String::new(),
+            firefox_tags: vec![],
+            authors: vec!["Donald Knuth".into()],
+            date: Some("1984".into()),
+            accessed_at: "2026-12-10".into(),
+            entry_type: CitationKind::Book,
+            container_title: None,
+            publisher: Some("Addison-Wesley".into()),
+            volume: None,
+            issue: None,
+            pages: None,
+            doi: None,
+            enriched: true,
+            used_in_docs: vec![],
+            is_bookmark: true,
+            source: SourceKind::Bookmark,
+            visit_count: 1,
+            last_visit_secs: 0,
+            frecency: 0,
+        })
+        .expect("seed citation");
+    drop(store);
+
+    let (app, _task) = FolioApp::boot_with_config(FolioBootConfig {
+        fonts: FontLibrary::load_default(),
+        spell_dict: build_mini_spell_dict(),
+        personal_dict: PersonalDictionary::default(),
+        cli_paths: vec![md_path],
+        settings_path: Some(dir.path().join("settings.json")),
+        citations_db_path: Some(db_path),
+        enable_firefox_watcher: false,
+        load_sync_creds: false,
+    });
+    (app, dir)
+}
+
+#[test]
+fn coalesce_worker_events_deduplicates_all_six_variants() {
+    let burst = vec![
+        WorkerEvent::WritebackReady,
+        WorkerEvent::SpellUpdated {
+            doc_id: 1,
+            revision: 3,
+        },
+        WorkerEvent::SearchUpdated { revision: 10 },
+        WorkerEvent::CitationsUpdated {
+            doc_id: 1,
+            labels_changed: false,
+        },
+        WorkerEvent::FaviconReady {
+            domain: "a.example".into(),
+            bytes: vec![1, 2],
+        },
+        WorkerEvent::LayoutEpochChanged { epoch: 5 },
+        WorkerEvent::WritebackReady,
+        WorkerEvent::SpellUpdated {
+            doc_id: 1,
+            revision: 9,
+        },
+        WorkerEvent::SpellUpdated {
+            doc_id: 2,
+            revision: 4,
+        },
+        WorkerEvent::SearchUpdated { revision: 14 },
+        WorkerEvent::CitationsUpdated {
+            doc_id: 1,
+            labels_changed: true,
+        },
+        WorkerEvent::CitationsUpdated {
+            doc_id: 1,
+            labels_changed: false,
+        },
+        WorkerEvent::CitationsUpdated {
+            doc_id: 2,
+            labels_changed: false,
+        },
+        WorkerEvent::FaviconReady {
+            domain: "b.example".into(),
+            bytes: vec![9],
+        },
+        WorkerEvent::FaviconReady {
+            domain: "a.example".into(),
+            bytes: vec![3, 4, 5],
+        },
+        WorkerEvent::LayoutEpochChanged { epoch: 12 },
+    ];
+
+    let coalesced = coalesce_worker_events(burst);
+    assert_eq!(
+        coalesced,
+        vec![
+            WorkerEvent::WritebackReady,
+            WorkerEvent::SpellUpdated {
+                doc_id: 1,
+                revision: 9,
+            },
+            WorkerEvent::SearchUpdated { revision: 14 },
+            WorkerEvent::CitationsUpdated {
+                doc_id: 1,
+                labels_changed: true,
+            },
+            WorkerEvent::FaviconReady {
+                domain: "a.example".into(),
+                bytes: vec![3, 4, 5],
+            },
+            WorkerEvent::LayoutEpochChanged { epoch: 12 },
+            WorkerEvent::SpellUpdated {
+                doc_id: 2,
+                revision: 4,
+            },
+            WorkerEvent::CitationsUpdated {
+                doc_id: 2,
+                labels_changed: false,
+            },
+            WorkerEvent::FaviconReady {
+                domain: "b.example".into(),
+                bytes: vec![9],
+            },
+        ]
+    );
+}
+
+#[test]
+fn worker_event_stream_wakes_immediately_and_coalesces_bursts() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("tokio runtime");
+
+    let (tx, handle) = worker_events::channel();
+    let cloned_handle = handle.clone();
+    let mut stream = Box::pin(worker_event_stream(&handle));
+
+    // A second stream built from the same handle after the receiver was taken terminates cleanly.
+    let mut empty_stream = Box::pin(worker_event_stream(&cloned_handle));
+    rt.block_on(async {
+        assert!(empty_stream.next().await.is_none());
+    });
+
+    // Enqueue a burst before polling so the stream coalesces all duplicates in one wake.
+    let producer = thread::spawn(move || {
+        tx.send(WorkerEvent::WritebackReady).expect("send 1");
+        tx.send(WorkerEvent::WritebackReady).expect("send 2");
+        tx.send(WorkerEvent::SearchUpdated { revision: 2 })
+            .expect("send 3");
+        tx.send(WorkerEvent::SearchUpdated { revision: 5 })
+            .expect("send 4");
+        tx.send(WorkerEvent::CitationsUpdated {
+            doc_id: 7,
+            labels_changed: false,
+        })
+        .expect("send 5");
+        tx.send(WorkerEvent::CitationsUpdated {
+            doc_id: 7,
+            labels_changed: true,
+        })
+        .expect("send 6");
+        tx.send(WorkerEvent::FaviconReady {
+            domain: "rust-lang.org".into(),
+            bytes: vec![42],
+        })
+        .expect("send 7");
+        tx.send(WorkerEvent::LayoutEpochChanged { epoch: 3 })
+            .expect("send 8");
+        tx.send(WorkerEvent::LayoutEpochChanged { epoch: 8 })
+            .expect("send 9");
+    });
+    producer.join().expect("producer join");
+
+    let started = Instant::now();
+    let received: Vec<WorkerEvent> = rt.block_on(async {
+        let mut out = Vec::new();
+        while let Some(msg) = stream.next().await {
+            match msg {
+                Message::Worker(ev) => out.push(ev),
+                other => panic!("unexpected non-worker message: {other:?}"),
+            }
+        }
+        out
+    });
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_millis(50),
+        "event stream must wake immediately without polling timers, took {elapsed:?}"
+    );
+    assert_eq!(
+        received,
+        vec![
+            WorkerEvent::WritebackReady,
+            WorkerEvent::SearchUpdated { revision: 5 },
+            WorkerEvent::CitationsUpdated {
+                doc_id: 7,
+                labels_changed: true,
+            },
+            WorkerEvent::FaviconReady {
+                domain: "rust-lang.org".into(),
+                bytes: vec![42],
+            },
+            WorkerEvent::LayoutEpochChanged { epoch: 8 },
+        ]
+    );
+}
+
+#[test]
+fn all_six_worker_sources_push_events_and_update_folio_app_without_polling_timers() {
+    let (mut app, _dir) = boot_test_app("# Draft\n\nOpening paragraph about typography.\n");
+    assert!(
+        !app.has_worker_polling_timers(),
+        "FolioApp must not use worker polling timers"
+    );
+    app.flush_background_workers_sync();
+
+    let doc_id = app.inspect_ui_state().active_doc_id.expect("active doc");
+    let shared_doc = app.documents[&doc_id].doc.clone();
+
+    // 1. WritebackReady via DocumentIndexHub::writeback_sender()
+    let snap = shared_doc.snapshot();
+    let gen1 = snap.block(1).generation;
+    let entries = vec![MeasuredHeightEntry {
+        block_idx: 1,
+        generation: gen1,
+        height_px: 123.0,
+    }];
+    let wb = TreeWriteback::heights(doc_id.0, &snap, None, entries);
+    app.services
+        .index_hub
+        .writeback_sender()
+        .send(wb)
+        .expect("send writeback");
+    assert!(
+        app.drain_worker_events_sync() >= 1,
+        "WritebackSender::send must push WorkerEvent::WritebackReady"
+    );
+    assert_eq!(
+        shared_doc.read(|buf| buf.block(1).height_state),
+        HeightState::Measured(123.0)
+    );
+
+    // 2. SearchUpdated via SearchWorker::set_on_published
+    let _ = app.update(Message::OpenSearchPanel { replace: false });
+    let _ = app.update(Message::SearchQueryChanged("typography".into()));
+    app.flush_background_workers_sync();
+    assert_eq!(app.search.matches.len(), 1);
+
+    // 3. SpellUpdated + 4. CitationsUpdated via SharedDocument::edit broadcast
+    shared_doc.edit(EditOrigin::User, |buf| {
+        let p = DocPos::new(1, buf.block(1).data.editable_len());
+        let _ = buf.replace_range(p..p, " See [@knuth84] about xyzzytypo.", p);
+    });
+    app.flush_background_workers_sync();
+
+    let spell_issues = app.services.spell_cache.doc_issues();
+    assert!(
+        spell_issues.iter().any(|i| i.word == "xyzzytypo"),
+        "SpellWorker must publish and notify SpellUpdated"
+    );
+    let cite_out = app.services.citation_cache.doc_output(doc_id.0);
+    assert_eq!(
+        cite_out.occurrences.len(),
+        1,
+        "CitationWorker must publish and notify CitationsUpdated"
+    );
+
+    // 5. FaviconReady via worker_event_sender()
+    assert!(!app.has_favicon_handle("example.org"));
+    app.worker_event_sender()
+        .send(WorkerEvent::FaviconReady {
+            domain: "example.org".into(),
+            bytes: vec![0x89, b'P', b'N', b'G'],
+        })
+        .expect("send favicon");
+    assert_eq!(app.drain_worker_events_sync(), 1);
+    assert!(app.has_favicon_handle("example.org"));
+
+    // 6. LayoutEpochChanged via SharedRenderServices::notify_layout_epoch()
+    app.services.notify_layout_epoch(77);
+    assert_eq!(
+        app.drain_worker_events_sync(),
+        1,
+        "notify_layout_epoch must push WorkerEvent::LayoutEpochChanged"
+    );
+    assert_eq!(app.last_images_epoch(), 77);
+    assert_eq!(app.drain_worker_events_sync(), 0);
+}
+
+#[test]
+fn writeback_burst_exceeding_drain_budget_rearms_writeback_ready_without_stranding() {
+    let (mut app, _dir) = boot_test_app("# Draft\n\nParagraph.\n");
+    app.flush_background_workers_sync();
+
+    let doc_id = app.inspect_ui_state().active_doc_id.expect("active doc");
+    let shared_doc = app.documents[&doc_id].doc.clone();
+    let snap = shared_doc.snapshot();
+    let gen1 = snap.block(1).generation;
+    let tx = app.services.index_hub.writeback_sender();
+
+    // Send 25 writebacks (> WRITEBACK_DRAIN_BUDGET = 16) in one burst so all 25 notifications
+    // coalesce into a single WorkerEvent::WritebackReady.
+    for i in 1..=25u32 {
+        let entries = vec![MeasuredHeightEntry {
+            block_idx: 1,
+            generation: gen1,
+            height_px: 100.0 + i as f32,
+        }];
+        let wb = TreeWriteback::heights(doc_id.0, &snap, None, entries);
+        tx.send(wb).expect("send writeback");
+    }
+
+    // First coalesced drain caps at budget (16) and must re-arm WritebackReady for the rest.
+    assert_eq!(app.drain_worker_events_sync(), 1);
+    assert!(app.services.index_hub.has_pending_writebacks());
+
+    // Second drain consumes the re-armed WritebackReady and applies the final writeback (125.0).
+    assert_eq!(app.drain_worker_events_sync(), 1);
+    assert!(!app.services.index_hub.has_pending_writebacks());
+    assert_eq!(
+        shared_doc.read(|buf| buf.block(1).height_state),
+        HeightState::Measured(125.0)
+    );
+    assert_eq!(app.drain_worker_events_sync(), 0);
+}
