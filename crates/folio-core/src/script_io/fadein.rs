@@ -281,6 +281,7 @@ enum OsfDualMarker {
     None,
     FirstOrToggle,
     Second,
+    FadeInPair,
 }
 
 enum OsfParaKind {
@@ -382,6 +383,7 @@ fn build_blocks_from_osf_items(items: Vec<ParsedOsfItem>) -> Vec<AnnotatedBlock>
     let mut blocks: Vec<AnnotatedBlock> = Vec::new();
     let mut pending_comments: Vec<BlockComment> = Vec::new();
     let mut prev_turn_was_non_dual = false;
+    let mut pending_fadein_dual_right = false;
 
     for (idx, item) in items.iter().enumerate() {
         match item.kind {
@@ -412,6 +414,16 @@ fn build_blocks_from_osf_items(items: Vec<ParsedOsfItem>) -> Vec<AnnotatedBlock>
             }
             OsfParaKind::Prose => {
                 prev_turn_was_non_dual = false;
+                pending_fadein_dual_right = false;
+                let is_trailing_empty_sentinel = idx + 1 == items.len()
+                    && !blocks.is_empty()
+                    && item.text.is_empty()
+                    && !item.omitted
+                    && item.comments.is_empty()
+                    && pending_comments.is_empty();
+                if is_trailing_empty_sentinel {
+                    continue;
+                }
                 let data = BlockData::text(item.text.clone());
                 blocks.push(make_annotated_osf_block(
                     data,
@@ -421,30 +433,19 @@ fn build_blocks_from_osf_items(items: Vec<ParsedOsfItem>) -> Vec<AnnotatedBlock>
                 ));
             }
             OsfParaKind::Script(kind) => {
-                let is_dual_right = if kind == ScriptElementKind::Character {
-                    let right = match item.dual {
-                        OsfDualMarker::None => false,
-                        OsfDualMarker::Second => true,
-                        OsfDualMarker::FirstOrToggle => {
-                            !next_turn_is_explicit_second(&items, idx) && prev_turn_was_non_dual
-                        }
-                    };
-                    prev_turn_was_non_dual = !right;
-                    right
-                } else {
-                    if !matches!(
-                        kind,
-                        ScriptElementKind::Parenthetical | ScriptElementKind::Dialogue
-                    ) {
-                        prev_turn_was_non_dual = false;
-                    }
-                    false
-                };
+                let is_dual_right = resolve_osf_dual_right(
+                    &items,
+                    idx,
+                    kind,
+                    &mut prev_turn_was_non_dual,
+                    &mut pending_fadein_dual_right,
+                );
 
+                let text = normalize_osf_script_text(kind, &item.text);
                 let data = if is_dual_right {
-                    BlockData::script_dual_character(item.text.clone())
+                    BlockData::script_dual_character(text)
                 } else {
-                    BlockData::script(kind, item.text.clone())
+                    BlockData::script(kind, text)
                 };
                 blocks.push(make_annotated_osf_block(
                     data,
@@ -467,7 +468,59 @@ fn build_blocks_from_osf_items(items: Vec<ParsedOsfItem>) -> Vec<AnnotatedBlock>
     blocks
 }
 
-fn next_turn_is_explicit_second(items: &[ParsedOsfItem], char_idx: usize) -> bool {
+fn resolve_osf_dual_right(
+    items: &[ParsedOsfItem],
+    idx: usize,
+    kind: ScriptElementKind,
+    prev_turn_was_non_dual: &mut bool,
+    pending_fadein_dual_right: &mut bool,
+) -> bool {
+    if kind != ScriptElementKind::Character {
+        if !matches!(
+            kind,
+            ScriptElementKind::Parenthetical | ScriptElementKind::Dialogue
+        ) {
+            *prev_turn_was_non_dual = false;
+            *pending_fadein_dual_right = false;
+        }
+        return false;
+    }
+
+    let right = if *pending_fadein_dual_right {
+        *pending_fadein_dual_right = false;
+        true
+    } else {
+        match items[idx].dual {
+            OsfDualMarker::None => false,
+            OsfDualMarker::Second => true,
+            OsfDualMarker::FirstOrToggle => {
+                !next_turn_is_explicit_second(items, idx) && *prev_turn_was_non_dual
+            }
+            OsfDualMarker::FadeInPair => {
+                if next_turn_is_character(items, idx) {
+                    *pending_fadein_dual_right = true;
+                    false
+                } else {
+                    *prev_turn_was_non_dual
+                }
+            }
+        }
+    };
+    *prev_turn_was_non_dual = !right;
+    right
+}
+
+fn normalize_osf_script_text(kind: ScriptElementKind, raw: &str) -> String {
+    if kind == ScriptElementKind::Parenthetical {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !(trimmed.starts_with('(') && trimmed.ends_with(')')) {
+            return format!("({trimmed})");
+        }
+    }
+    raw.to_owned()
+}
+
+fn next_turn_character_dual(items: &[ParsedOsfItem], char_idx: usize) -> Option<OsfDualMarker> {
     let mut i = char_idx + 1;
     while i < items.len() {
         match items[i].kind {
@@ -477,12 +530,20 @@ fn next_turn_is_explicit_second(items: &[ParsedOsfItem], char_idx: usize) -> boo
                 i += 1;
             }
             OsfParaKind::Script(ScriptElementKind::Character) => {
-                return items[i].dual == OsfDualMarker::Second;
+                return Some(items[i].dual);
             }
-            _ => return false,
+            _ => return None,
         }
     }
-    false
+    None
+}
+
+fn next_turn_is_explicit_second(items: &[ParsedOsfItem], char_idx: usize) -> bool {
+    next_turn_character_dual(items, char_idx) == Some(OsfDualMarker::Second)
+}
+
+fn next_turn_is_character(items: &[ParsedOsfItem], char_idx: usize) -> bool {
+    next_turn_character_dual(items, char_idx).is_some()
 }
 
 fn attach_osf_comment(
@@ -519,15 +580,34 @@ fn make_annotated_osf_block(
 fn parse_osf_para(para: &XmlElement) -> ParsedOsfItem {
     let style_el = para.find_child("style");
     let style_name = style_el
-        .and_then(|s| s.attr("basestylename").or_else(|| s.attr("style")).or_else(|| s.attr("name")))
+        .and_then(|s| {
+            s.attr("basestylename")
+                .or_else(|| s.attr("basestyle"))
+                .or_else(|| s.attr("style"))
+                .or_else(|| s.attr("name"))
+        })
         .or_else(|| {
             para.attr("basestylename")
+                .or_else(|| para.attr("basestyle"))
                 .or_else(|| para.attr("style"))
                 .or_else(|| para.attr("type"))
         });
-    let dual_attr = style_el
+    let dual = match style_el
         .and_then(|s| s.attr("dual"))
-        .or_else(|| para.attr("dual"));
+        .or_else(|| para.attr("dual"))
+    {
+        Some(v) => parse_dual_marker(Some(v)),
+        None => {
+            let fi_dual = style_el
+                .and_then(|s| s.attr("dualdialogue"))
+                .or_else(|| para.attr("dualdialogue"));
+            if is_truthy_attr(fi_dual) {
+                OsfDualMarker::FadeInPair
+            } else {
+                OsfDualMarker::None
+            }
+        }
+    };
     let omitted = style_el
         .is_some_and(|s| is_truthy_attr(s.attr("omit")) || is_truthy_attr(s.attr("omitted")))
         || is_truthy_attr(para.attr("omit"))
@@ -537,13 +617,16 @@ fn parse_osf_para(para: &XmlElement) -> ParsedOsfItem {
     if let Some(syn_attr) = para.attr("synopsis").map(str::trim).filter(|s| !s.is_empty()) {
         comments.push(BlockComment::new(BlockFlags::SYNOPSIS, syn_attr));
     }
+    if let Some(note_attr) = para.attr("note").map(str::trim).filter(|s| !s.is_empty()) {
+        comments.push(BlockComment::new(BlockFlags::CRITIQUE, note_attr));
+    }
 
     let text = collect_osf_para_text(para, &mut comments);
 
     ParsedOsfItem {
         kind: parse_osf_style_kind(style_name),
         text,
-        dual: parse_dual_marker(dual_attr),
+        dual,
         omitted,
         comments,
     }
@@ -684,6 +767,7 @@ fn append_osf_styled_text(raw: &str, el: &XmlElement, out: &mut String) {
 fn parse_osf_title_page(titlepage: &XmlElement) -> Option<DocumentMetadata> {
     let mut meta = DocumentMetadata::default();
     let mut unlabeled: Vec<String> = Vec::new();
+    let mut centered_credit: Option<String> = None;
     let container = titlepage.find_child("content").unwrap_or(titlepage);
 
     for child in &container.children {
@@ -696,43 +780,78 @@ fn parse_osf_title_page(titlepage: &XmlElement) -> Option<DocumentMetadata> {
             if trimmed.is_empty() {
                 continue;
             }
-            let style_key = el
-                .find_child("style")
-                .and_then(|s| s.attr("basestylename").or_else(|| s.attr("style")))
+            let style_el = el.find_child("style");
+            let bookmark = el.attr("bookmark");
+            let style_key = bookmark
+                .or_else(|| {
+                    style_el.and_then(|s| {
+                        s.attr("basestylename")
+                            .or_else(|| s.attr("basestyle"))
+                            .or_else(|| s.attr("style"))
+                    })
+                })
                 .or_else(|| {
                     el.attr("basestylename")
+                        .or_else(|| el.attr("basestyle"))
                         .or_else(|| el.attr("style"))
                         .or_else(|| el.attr("label"))
                         .or_else(|| el.attr("type"))
                         .or_else(|| el.attr("role"))
                 });
-            if !apply_osf_title_field(&mut meta, style_key, trimmed) {
+            if !apply_osf_title_field(&mut meta, style_key, bookmark.is_some(), trimmed) {
+                let is_centered = style_el
+                    .and_then(|s| s.attr("align"))
+                    .is_some_and(|a| a.eq_ignore_ascii_case("center"));
+                if is_centered
+                    && centered_credit.is_none()
+                    && trimmed.to_ascii_lowercase().contains("by")
+                {
+                    centered_credit = Some(trimmed.to_owned());
+                }
                 unlabeled.push(trimmed.to_owned());
             }
         } else {
             let text = collect_plain_text(el);
             let trimmed = text.trim();
             if !trimmed.is_empty() {
-                let _ = apply_osf_title_field(&mut meta, Some(el.name.as_str()), trimmed);
+                let _ = apply_osf_title_field(&mut meta, Some(el.name.as_str()), false, trimmed);
             }
         }
     }
 
     if meta.is_empty() && !unlabeled.is_empty() {
-        populate_unlabeled_title_page(&mut meta, &unlabeled);
+        super::populate_unlabeled_title_page(&mut meta, &unlabeled);
+    } else if meta.credit.is_empty()
+        && let Some(credit) = centered_credit
+    {
+        meta.credit = credit;
     }
 
     (!meta.is_empty()).then_some(meta)
 }
 
-fn apply_osf_title_field(meta: &mut DocumentMetadata, raw_key: Option<&str>, value: &str) -> bool {
+fn apply_osf_title_field(
+    meta: &mut DocumentMetadata,
+    raw_key: Option<&str>,
+    from_bookmark: bool,
+    value: &str,
+) -> bool {
     let key = raw_key.map(str::trim).unwrap_or("").to_ascii_lowercase();
+    if key == "copyright" {
+        return true;
+    }
     let slot = match key.as_str() {
         "title" => &mut meta.title,
         "subtitle" => &mut meta.subtitle,
         "credit" => &mut meta.credit,
         "author" | "authors" => &mut meta.author,
-        "draft" => &mut meta.draft,
+        "draft" => {
+            if from_bookmark && meta.date.is_empty() && super::looks_like_date(value) {
+                &mut meta.date
+            } else {
+                &mut meta.draft
+            }
+        }
         "draft date" | "draftdate" | "date" => &mut meta.date,
         "contact" => &mut meta.contact,
         "notes" | "note" => &mut meta.abstract_text,
@@ -743,28 +862,4 @@ fn apply_osf_title_field(meta: &mut DocumentMetadata, raw_key: Option<&str>, val
     }
     slot.push_str(value);
     true
-}
-
-fn populate_unlabeled_title_page(meta: &mut DocumentMetadata, lines: &[String]) {
-    if let Some(first) = lines.first() {
-        meta.title = first.clone();
-    }
-    let mut rest_idx = 1usize;
-    if let Some(second) = lines.get(1) {
-        if second.to_ascii_lowercase().contains("by") {
-            meta.credit = second.clone();
-            if let Some(third) = lines.get(2) {
-                meta.author = third.clone();
-                rest_idx = 3;
-            } else {
-                rest_idx = 2;
-            }
-        } else {
-            meta.author = second.clone();
-            rest_idx = 2;
-        }
-    }
-    if rest_idx < lines.len() {
-        meta.contact = lines[rest_idx..].join("\n");
-    }
 }

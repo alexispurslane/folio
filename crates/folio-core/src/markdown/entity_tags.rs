@@ -5,6 +5,7 @@
 //! exact UTF-8 byte spans.
 
 use super::inlines::find_closing_ticks;
+use std::borrow::Cow;
 use std::ops::Range;
 
 /// Exact UTF-8 byte ranges for one valid `[[Target]]` or `[[Target|Display]]` tag.
@@ -173,4 +174,26 @@ fn trimmed_byte_range(raw: &str, start: usize, end: usize) -> Option<Range<usize
     }
     let abs_start = start + trimmed_start;
     Some(abs_start..(abs_start + trimmed_len))
+}
+
+/// Replaces every valid `[[Target]]` or `[[Target|Display]]` entity tag in `raw` with its
+/// display text so external formats (such as Fountain and Final Draft) receive clean prose
+/// instead of raw bracket markup that collides with Fountain `[[note]]` syntax.
+pub fn strip_entity_tags_to_display(raw: &str) -> Cow<'_, str> {
+    if !raw.contains("[[") {
+        return Cow::Borrowed(raw);
+    }
+    let tags = parse_entity_tags(raw);
+    if tags.is_empty() {
+        return Cow::Borrowed(raw);
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut pos = 0usize;
+    for tag in tags {
+        out.push_str(&raw[pos..tag.raw_range.start]);
+        out.push_str(&raw[tag.display_range]);
+        pos = tag.raw_range.end;
+    }
+    out.push_str(&raw[pos..]);
+    Cow::Owned(out)
 }

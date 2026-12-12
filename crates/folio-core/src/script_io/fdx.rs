@@ -9,6 +9,7 @@ use crate::document::{
     AnnotatedBlock, BlockComment, BlockData, BlockFlags, DocumentBuffer, DocumentMetadata,
     ScriptElementKind,
 };
+use crate::markdown::strip_entity_tags_to_display;
 
 /// Imports a Final Draft `.fdx` XML string into a typed [`DocumentBuffer`].
 pub fn import_fdx(xml: &str) -> Result<DocumentBuffer, String> {
@@ -70,6 +71,10 @@ pub fn export_fdx(doc: &DocumentBuffer, include_notes: bool) -> String {
         })
         .collect();
 
+    if active_indices.is_empty() {
+        out.push_str("    <Paragraph Type=\"Action\">\n      <Text></Text>\n    </Paragraph>\n");
+    }
+
     let mut pos = 0usize;
     while pos < active_indices.len() {
         if let Some((turn1_end, turn2_end)) = detect_dual_pair(doc, &active_indices, pos) {
@@ -91,6 +96,7 @@ pub fn export_fdx(doc: &DocumentBuffer, include_notes: bool) -> String {
     }
 
     out.push_str("  </Content>\n");
+    write_fdx_page_layout_and_element_settings(&mut out);
 
     if let Some(meta) = doc.document_metadata().filter(|m| !m.is_empty()) {
         write_fdx_title_page(meta, &mut out);
@@ -98,6 +104,155 @@ pub fn export_fdx(doc: &DocumentBuffer, include_notes: bool) -> String {
 
     out.push_str("</FinalDraft>\n");
     out
+}
+
+struct FdxElementSpec {
+    etype: &'static str,
+    style: &'static str,
+    first_indent: &'static str,
+    align: &'static str,
+    left_indent: &'static str,
+    right_indent: &'static str,
+    space_before: &'static str,
+    return_key: &'static str,
+    shortcut: &'static str,
+}
+
+const FDX_ELEMENT_SETTINGS: &[FdxElementSpec] = &[
+    FdxElementSpec {
+        etype: "General",
+        style: "",
+        first_indent: "0.00",
+        align: "Left",
+        left_indent: "1.50",
+        right_indent: "7.50",
+        space_before: "0",
+        return_key: "General",
+        shortcut: "0",
+    },
+    FdxElementSpec {
+        etype: "Scene Heading",
+        style: "AllCaps",
+        first_indent: "0.00",
+        align: "Left",
+        left_indent: "1.50",
+        right_indent: "7.50",
+        space_before: "24",
+        return_key: "Action",
+        shortcut: "1",
+    },
+    FdxElementSpec {
+        etype: "Action",
+        style: "",
+        first_indent: "0.00",
+        align: "Left",
+        left_indent: "1.50",
+        right_indent: "7.50",
+        space_before: "12",
+        return_key: "Action",
+        shortcut: "2",
+    },
+    FdxElementSpec {
+        etype: "Character",
+        style: "AllCaps",
+        first_indent: "0.00",
+        align: "Left",
+        left_indent: "3.50",
+        right_indent: "7.25",
+        space_before: "12",
+        return_key: "Dialogue",
+        shortcut: "3",
+    },
+    FdxElementSpec {
+        etype: "Parenthetical",
+        style: "",
+        first_indent: "-0.10",
+        align: "Left",
+        left_indent: "3.00",
+        right_indent: "5.50",
+        space_before: "0",
+        return_key: "Dialogue",
+        shortcut: "4",
+    },
+    FdxElementSpec {
+        etype: "Dialogue",
+        style: "",
+        first_indent: "0.00",
+        align: "Left",
+        left_indent: "2.50",
+        right_indent: "6.00",
+        space_before: "0",
+        return_key: "Action",
+        shortcut: "5",
+    },
+    FdxElementSpec {
+        etype: "Transition",
+        style: "AllCaps",
+        first_indent: "0.00",
+        align: "Right",
+        left_indent: "5.50",
+        right_indent: "7.10",
+        space_before: "12",
+        return_key: "Scene Heading",
+        shortcut: "6",
+    },
+    FdxElementSpec {
+        etype: "Shot",
+        style: "AllCaps",
+        first_indent: "0.00",
+        align: "Left",
+        left_indent: "1.50",
+        right_indent: "7.50",
+        space_before: "12",
+        return_key: "Action",
+        shortcut: "7",
+    },
+];
+
+fn write_fdx_page_layout_and_element_settings(out: &mut String) {
+    out.push_str(
+        "  <PageLayout BackgroundColor=\"#FFFFFFFFFFFF\" BottomMargin=\"72\" BreakDialogueAndActionAtSentences=\"True\" DocumentLeading=\"Normal\" FooterMargin=\"36\" ForegroundColor=\"#000000000000\" HeaderMargin=\"36\" InvisiblesColor=\"#808080808080\" TopMargin=\"72\" UsesSmartQuotes=\"No\">\n",
+    );
+    out.push_str("    <PageSize Height=\"11.00\" Width=\"8.50\"/>\n");
+    out.push_str("    <Margins Bottom=\"72\" Left=\"108\" Right=\"72\" Top=\"72\"/>\n");
+    out.push_str(
+        "    <AutoCastList AddParentheses=\"Yes\" AutomaticallyGenerate=\"No\" CastListElement=\"Cast List\"/>\n",
+    );
+    out.push_str("  </PageLayout>\n");
+
+    for spec in FDX_ELEMENT_SETTINGS {
+        out.push_str("  <ElementSettings Type=\"");
+        out.push_str(spec.etype);
+        out.push_str("\">\n");
+        out.push_str(
+            "    <FontSpec AdornmentStyle=\"0\" Background=\"#FFFFFFFFFFFF\" Color=\"#000000000000\" Font=\"Courier Final Draft\" RevisionID=\"0\" Size=\"12\" Style=\"",
+        );
+        out.push_str(spec.style);
+        out.push_str("\"/>\n");
+        out.push_str("    <ParagraphSpec Alignment=\"");
+        out.push_str(spec.align);
+        out.push_str("\" FirstIndent=\"");
+        out.push_str(spec.first_indent);
+        out.push_str("\" Leading=\"Regular\" LeftIndent=\"");
+        out.push_str(spec.left_indent);
+        out.push_str("\" RightIndent=\"");
+        out.push_str(spec.right_indent);
+        out.push_str("\" SpaceBefore=\"");
+        out.push_str(spec.space_before);
+        out.push_str("\" Spacing=\"1\" StartsNewPage=\"No\"/>\n");
+        out.push_str("    <Behavior PaginateAs=\"");
+        out.push_str(if spec.etype == "Shot" {
+            "Scene Heading"
+        } else {
+            spec.etype
+        });
+        out.push_str("\" ReturnKey=\"");
+        out.push_str(spec.return_key);
+        out.push_str("\" Shortcut=\"");
+        out.push_str(spec.shortcut);
+        out.push_str("\"/>\n");
+        out.push_str("  </ElementSettings>\n");
+    }
 }
 
 fn detect_dual_pair(
@@ -172,7 +327,8 @@ fn write_fdx_paragraph(
     out.push_str(ptype);
     out.push_str("\">\n");
 
-    let text = block.data.editable_text();
+    let raw_text = block.data.editable_text();
+    let text = strip_entity_tags_to_display(&raw_text);
     let runs = parse_inline_style_runs(&text);
     if runs.is_empty() {
         out.push_str(indent);
@@ -196,11 +352,16 @@ fn write_fdx_paragraph(
         let ann = doc.block_annotations_at(block_idx);
         for c in ann.comments() {
             if c.flags.contains(BlockFlags::CRITIQUE) {
+                let note_text = c.text.to_string();
+                let trimmed = note_text.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
                 out.push_str(indent);
                 out.push_str("  <ScriptNote>\n");
                 out.push_str(indent);
                 out.push_str("    <Paragraph><Text>");
-                write_xml_escaped(&c.text.to_string(), out);
+                write_xml_escaped(trimmed, out);
                 out.push_str("</Text></Paragraph>\n");
                 out.push_str(indent);
                 out.push_str("  </ScriptNote>\n");
@@ -213,23 +374,26 @@ fn write_fdx_paragraph(
 }
 
 fn write_fdx_title_page(meta: &DocumentMetadata, out: &mut String) {
-    out.push_str("  <TitlePage>\n");
-    out.push_str("    <Content>\n");
     let contact = meta.effective_contact();
     let fields = [
-        ("Title", "Center", meta.title.as_str()),
-        ("Subtitle", "Center", meta.subtitle.as_str()),
-        ("Credit", "Center", meta.credit.as_str()),
-        ("Author", "Center", meta.author.as_str()),
-        ("Draft", "Left", meta.draft.as_str()),
-        ("Date", "Left", meta.date.as_str()),
-        ("Contact", "Left", contact.as_deref().unwrap_or("")),
+        ("Title", "Center", meta.title.trim()),
+        ("Subtitle", "Center", meta.subtitle.trim()),
+        ("Credit", "Center", meta.credit.trim()),
+        ("Author", "Center", meta.author.trim()),
+        ("Draft", "Left", meta.draft.trim()),
+        ("Date", "Left", meta.date.trim()),
+        ("Contact", "Left", contact.as_deref().unwrap_or("").trim()),
     ];
+    if !fields.iter().any(|(_, _, text)| !text.is_empty()) {
+        return;
+    }
+    out.push_str("  <TitlePage>\n");
+    out.push_str("    <Content>\n");
     for (label, align, text) in fields {
         if !text.is_empty() {
             out.push_str("      <Paragraph Alignment=\"");
             out.push_str(align);
-            out.push_str("\" Label=\"");
+            out.push_str("\" LeftIndent=\"1.50\" RightIndent=\"7.50\" Label=\"");
             out.push_str(label);
             out.push_str("\"><Text>");
             write_xml_escaped(text, out);
@@ -269,19 +433,7 @@ fn parse_fdx_title_page(content: &XmlElement) -> Option<DocumentMetadata> {
     }
 
     if meta.is_empty() && !unlabeled.is_empty() {
-        if let Some(first) = unlabeled.first() {
-            meta.title = first.clone();
-        }
-        if let Some(second) = unlabeled.get(1) {
-            if second.to_ascii_lowercase().contains("by") {
-                meta.credit = second.clone();
-                if let Some(third) = unlabeled.get(2) {
-                    meta.author = third.clone();
-                }
-            } else {
-                meta.author = second.clone();
-            }
-        }
+        super::populate_unlabeled_title_page(&mut meta, &unlabeled);
     }
 
     (!meta.is_empty()).then_some(meta)
@@ -381,7 +533,7 @@ fn append_styled_markdown(raw: &str, style: &str, out: &mut String) {
         }
     }
     if underline {
-        out.push('_');
+        out.push_str("<u>");
     }
     if bold {
         out.push_str("**");
@@ -397,7 +549,7 @@ fn append_styled_markdown(raw: &str, style: &str, out: &mut String) {
         out.push_str("**");
     }
     if underline {
-        out.push('_');
+        out.push_str("</u>");
     }
 }
 
@@ -507,9 +659,12 @@ fn try_match_inline_style(input: &str, i: usize) -> Option<(usize, StyledTextRun
         ));
     }
     if let Some(after) = rest.strip_prefix('_')
+        && !input[..i].ends_with('_')
         && !after.starts_with('_')
         && let Some(end) = after.find('_')
         && end > 0
+        && !after[end + 1..].starts_with('_')
+        && !after[..end].contains('<')
     {
         return Some((
             i + 1 + end + 1,

@@ -100,7 +100,7 @@ fn fountain_imports_elements_dual_dialogue_and_forced_markers() {
         BlockData::script(ScriptElementKind::SceneHeading, "INT. RADIO TOWER - NIGHT"),
         BlockData::script(
             ScriptElementKind::Action,
-            "Rain lashes the **steel** frame. *Static* fills the _room_.",
+            "Rain lashes the **steel** frame. *Static* fills the <u>room</u>.",
         ),
         BlockData::script(ScriptElementKind::Character, "MARA (V.O.)"),
         BlockData::script(ScriptElementKind::Parenthetical, "(quietly)"),
@@ -219,7 +219,7 @@ fn fountain_export_round_trips_annotations_dual_dialogue_and_title_page() {
 fn fdx_imports_and_exports_all_elements_dual_dialogue_inline_styles_entities_and_notes() {
     let mut act_with_notes = AnnotatedBlock::plain(BlockData::script(
         ScriptElementKind::Action,
-        "She reads **A & B** <now> in *italics* and _underlined_ \"text\".",
+        "She reads **A & B** <now> in *italics* and <u>underlined</u> \"text\".",
     ));
     act_with_notes
         .annotations
@@ -568,8 +568,8 @@ fn fountain_export_formats_forced_prefixes_annotations_parentheticals_and_omitte
 
     let out = export_fountain(&doc);
     assert!(out.starts_with("/*\nCut first.\n*/\n\n.FLASHBACK\n"));
-    assert!(out.contains("MARA\n= Mara arrives.\n\nHi.\n"));
-    assert!(out.contains("JONAH [[Check tone]]\n((softly)\n\n[[Keep short]]\n\nBye.\n"));
+    assert!(out.contains("@MARA\n= Mara arrives.\n\nHi.\n"));
+    assert!(out.contains("JONAH [[Check tone]]\n((softly) [[Keep short]]\nBye.\n"));
     assert!(out.contains("\n@ORPHAN\n\nPlain action.\n"));
     assert!(out.contains("\n!#hash\n"));
     assert!(out.contains("\n!.dot\n"));
@@ -1401,4 +1401,617 @@ fn fadein_osf_unlabeled_titlepage_orphan_note_and_commented_zip() {
     commented_zip.extend_from_slice(b"trailing zip comment txt");
     let from_commented = import_fadein(&commented_zip).expect("ZIP with trailing comment");
     assert!(from_commented.block_count() >= 5);
+}
+
+#[test]
+fn fdx_export_emits_page_layout_and_element_settings_with_positive_margins() {
+    let doc = DocumentBuffer::from_blocks(vec![
+        BlockData::document_metadata(DocumentMetadata {
+            title: "THE GLASS OBSERVATORY".into(),
+            credit: "Written by".into(),
+            author: "Jade Vance".into(),
+            draft: "Second Draft".into(),
+            date: "December 2026".into(),
+            contact: "jade@example.com".into(),
+            ..DocumentMetadata::default()
+        }),
+        BlockData::script(ScriptElementKind::SceneHeading, "INT. HARBOR DINER - NIGHT"),
+        BlockData::script(ScriptElementKind::Action, "Rain lashes the window."),
+    ]);
+
+    let xml = export_fdx(&doc, true);
+    assert!(
+        xml.contains("<PageLayout "),
+        "FDX export must include <PageLayout> so Fade In does not compute negative margins"
+    );
+    for element_type in [
+        "General",
+        "Scene Heading",
+        "Action",
+        "Character",
+        "Parenthetical",
+        "Dialogue",
+        "Transition",
+        "Shot",
+    ] {
+        let marker = format!("<ElementSettings Type=\"{element_type}\">");
+        assert!(
+            xml.contains(&marker),
+            "FDX export missing standard element settings for {element_type}"
+        );
+    }
+    assert!(
+        xml.contains("LeftIndent=\"1.50\" RightIndent=\"7.50\""),
+        "FDX element settings must use positive Final Draft inch indents"
+    );
+    assert!(
+        xml.contains("<Behavior PaginateAs=\"Scene Heading\" ReturnKey=\"Action\" Shortcut=\"7\"/>"),
+        "FDX Shot element settings must paginate as Scene Heading"
+    );
+    assert!(
+        xml.contains("<Behavior PaginateAs=\"Action\" ReturnKey=\"Action\" Shortcut=\"2\"/>"),
+        "FDX Action element settings must paginate as Action"
+    );
+    assert!(
+        xml.contains("<Paragraph Alignment=\"Center\" LeftIndent=\"1.50\" RightIndent=\"7.50\" Label=\"Title\">"),
+        "FDX title page paragraphs must specify positive left/right indents"
+    );
+
+    let reimported = import_fdx(&xml).expect("FDX with layout and settings must reimport cleanly");
+    reimported.check_invariants();
+    assert_eq!(reimported.document_metadata(), doc.document_metadata());
+    assert_eq!(reimported.block_count(), doc.block_count());
+}
+
+#[test]
+fn fdx_imports_fadein_unlabeled_title_page_with_draft_date_and_contact() {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<FinalDraft DocumentType="Script" Template="No" Version="2">
+  <Content>
+    <Paragraph Type="Scene Heading">
+      <Text>INT. HARBOR DINER - NIGHT</Text>
+    </Paragraph>
+  </Content>
+  <TitlePage>
+    <Content>
+      <Paragraph SpaceBefore="0" Spacing="1.0" StartsNewPage="No" Alignment="Center" RightIndent="7.50" LeftIndent="1.0">
+        <Text>THE GLASS OBSERVATORY</Text>
+      </Paragraph>
+      <Paragraph SpaceBefore="0" Spacing="1.0" StartsNewPage="No" Alignment="Center" RightIndent="7.50" LeftIndent="1.0">
+        <Text>Written by</Text>
+      </Paragraph>
+      <Paragraph SpaceBefore="0" Spacing="1.0" StartsNewPage="No" Alignment="Center" RightIndent="7.50" LeftIndent="1.0">
+        <Text>Jade Vance</Text>
+      </Paragraph>
+      <Paragraph Alignment="Left" SpaceBefore="0" Spacing="1.0" StartsNewPage="No" RightIndent="7.50" LeftIndent="1.0">
+        <Text>Second Draft</Text>
+      </Paragraph>
+      <Paragraph Alignment="Left" SpaceBefore="0" Spacing="1.0" StartsNewPage="No" RightIndent="7.50" LeftIndent="1.0">
+        <Text>December 2026</Text>
+      </Paragraph>
+      <Paragraph Alignment="Left" SpaceBefore="0" Spacing="1.0" StartsNewPage="No" RightIndent="7.50" LeftIndent="1.0">
+        <Text>jade@example.com</Text>
+      </Paragraph>
+    </Content>
+  </TitlePage>
+</FinalDraft>"#;
+
+    let doc = import_fdx(xml).expect("Fade In FDX must parse");
+    doc.check_invariants();
+    let meta = doc.document_metadata().expect("metadata from Fade In FDX title page");
+    assert_eq!(meta.title, "THE GLASS OBSERVATORY");
+    assert_eq!(meta.credit, "Written by");
+    assert_eq!(meta.author, "Jade Vance");
+    assert_eq!(meta.draft, "Second Draft");
+    assert_eq!(meta.date, "December 2026");
+    assert_eq!(meta.contact, "jade@example.com");
+}
+
+#[test]
+fn fadein_osf_imports_real_fadein_5_fountain_saved_schema() {
+    let xml = r##"<?xml version="1.0" encoding="UTF-8"?>
+<document type="Open Screenplay Format document" version="50">
+  <paragraphs>
+    <para synopsis="Mara checks the harbor azimuth before the storm hits." synopsis_color="#40A0FF">
+      <style basestyle="Scene Heading"/>
+      <text>INT. HARBOR DINER - NIGHT</text>
+    </para>
+    <para>
+      <style basestyle="Action"/>
+      <text>Rain lashes the </text>
+      <text bold="1">neon</text>
+      <text> sign &amp; </text>
+      <text italic="1">fog</text>
+      <text> curls past the </text>
+      <text underline="1">glass</text>
+      <text> window.</text>
+    </para>
+    <para>
+      <style basestyle="Character"/>
+      <text>MARA (V.O.)</text>
+    </para>
+    <para>
+      <style basestyle="Parenthetical"/>
+      <text>quietly</text>
+    </para>
+    <para>
+      <style basestyle="Dialogue"/>
+      <text>Check the </text>
+      <text italic="1">azimuth</text>
+      <text> log.</text>
+    </para>
+    <para note="Verify magnetic declination for winter.">
+      <style basestyle="Action"/>
+      <text>The needle twitches toward true north.</text>
+    </para>
+    <para>
+      <style basestyle="Character" dualdialogue="1"/>
+      <text>ELIOT</text>
+    </para>
+    <para>
+      <style basestyle="Dialogue"/>
+      <text>The shutter relay was locked out.</text>
+    </para>
+    <para>
+      <style basestyle="Character"/>
+      <text>MARA</text>
+    </para>
+    <para>
+      <style basestyle="Parenthetical"/>
+      <text>overlapping</text>
+    </para>
+    <para>
+      <style basestyle="Dialogue"/>
+      <text>I checked the manual log twice.</text>
+    </para>
+    <para>
+      <style basestyle="Transition"/>
+      <text>SMASH CUT TO:</text>
+    </para>
+    <para>
+      <style name="Normal Text" builtin="1" builtin_index="0" font="DejaVu Sans Mono" size="12"/>
+      <text></text>
+    </para>
+  </paragraphs>
+  <titlepage>
+    <para><style basestyle="Normal Text"/><text></text></para>
+    <para bookmark="Title">
+      <style basestyle="Normal Text" align="center"/>
+      <text underline="1">THE GLASS OBSERVATORY</text>
+    </para>
+    <para>
+      <style basestyle="Normal Text" align="center"/>
+      <text>Written by</text>
+    </para>
+    <para bookmark="Author">
+      <style basestyle="Normal Text" align="center"/>
+      <text>Jade Vance</text>
+    </para>
+    <para bookmark="Copyright">
+      <style basestyle="Normal Text"/>
+      <text>Copyright (c) 2026</text>
+    </para>
+    <para bookmark="Draft">
+      <style basestyle="Normal Text"/>
+      <text>December 2026</text>
+    </para>
+    <para bookmark="Contact">
+      <style basestyle="Normal Text"/>
+      <text>jade@example.com</text>
+    </para>
+  </titlepage>
+</document>"##;
+
+    let doc = import_osf_xml(xml).expect("Fade In 5.0.15 Fountain-saved document.xml must parse");
+    doc.check_invariants();
+
+    let meta = doc.document_metadata().expect("metadata from Fade In titlepage");
+    assert_eq!(meta.title, "THE GLASS OBSERVATORY");
+    assert_eq!(meta.credit, "Written by");
+    assert_eq!(meta.author, "Jade Vance");
+    assert_eq!(meta.date, "December 2026");
+    assert_eq!(meta.contact, "jade@example.com");
+
+    // Metadata + 12 real script paragraphs (trailing empty Normal Text sentinel dropped).
+    assert_eq!(doc.block_count(), 13);
+    assert_eq!(
+        doc.block(1).data,
+        BlockData::script(ScriptElementKind::SceneHeading, "INT. HARBOR DINER - NIGHT")
+    );
+    assert_eq!(
+        doc.block_annotations_at(1).comments()[0].text.to_string(),
+        "Mara checks the harbor azimuth before the storm hits."
+    );
+    assert_eq!(
+        doc.block(2).data,
+        BlockData::script(
+            ScriptElementKind::Action,
+            "Rain lashes the **neon** sign & *fog* curls past the <u>glass</u> window."
+        )
+    );
+    assert_eq!(
+        doc.block(4).data,
+        BlockData::script(ScriptElementKind::Parenthetical, "(quietly)")
+    );
+    let note_ann = doc.block_annotations_at(6);
+    assert!(note_ann.has_flag(BlockFlags::CRITIQUE));
+    assert_eq!(
+        note_ann.comments()[0].text.to_string(),
+        "Verify magnetic declination for winter."
+    );
+    assert_eq!(
+        doc.block(7).data,
+        BlockData::script(ScriptElementKind::Character, "ELIOT")
+    );
+    assert!(!doc.block(7).data.is_dual_character());
+    assert_eq!(
+        doc.block(9).data,
+        BlockData::script_dual_character("MARA")
+    );
+    assert_eq!(
+        doc.block(10).data,
+        BlockData::script(ScriptElementKind::Parenthetical, "(overlapping)")
+    );
+    assert_eq!(
+        doc.block(12).data,
+        BlockData::script(ScriptElementKind::Transition, "SMASH CUT TO:")
+    );
+}
+
+#[test]
+fn fadein_osf_imports_real_fadein_5_fdx_saved_schema() {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<document type="Open Screenplay Format document" version="50">
+  <paragraphs>
+    <para>
+      <style basestyle="Scene Heading"/>
+      <text>INT. HARBOR DINER - NIGHT</text>
+    </para>
+    <para>
+      <style basestyle="Shot"/>
+      <text>CLOSE ON THE BRASS COMPASS</text>
+    </para>
+    <para note="Verify magnetic declination for winter.">
+      <style basestyle="Action"/>
+      <text>The needle twitches toward true north.</text>
+    </para>
+    <para>
+      <style basestyle="Character" dualdialogue="1"/>
+      <text>ELIOT</text>
+    </para>
+    <para>
+      <style basestyle="Dialogue"/>
+      <text>The shutter relay was locked out.</text>
+    </para>
+    <para>
+      <style basestyle="Character" dualdialogue="1"/>
+      <text>MARA</text>
+    </para>
+    <para>
+      <style basestyle="Parenthetical"/>
+      <text>overlapping</text>
+    </para>
+    <para>
+      <style basestyle="Dialogue"/>
+      <text>I checked the manual log twice.</text>
+    </para>
+  </paragraphs>
+  <titlepage>
+    <para>
+      <style basestyle="(Title Page Text)" align="center"/>
+      <text>THE GLASS OBSERVATORY</text>
+    </para>
+    <para>
+      <style basestyle="(Title Page Text)" align="center"/>
+      <text>Written by</text>
+    </para>
+    <para>
+      <style basestyle="(Title Page Text)" align="center"/>
+      <text>Jade Vance</text>
+    </para>
+    <para>
+      <style basestyle="(Title Page Text)"/>
+      <text>Second Draft</text>
+    </para>
+    <para>
+      <style basestyle="(Title Page Text)"/>
+      <text>December 2026</text>
+    </para>
+    <para>
+      <style basestyle="(Title Page Text)"/>
+      <text>jade@example.com</text>
+    </para>
+  </titlepage>
+</document>"#;
+
+    let doc = import_osf_xml(xml).expect("Fade In 5.0.15 FDX-saved document.xml must parse");
+    doc.check_invariants();
+
+    let meta = doc.document_metadata().expect("metadata from Fade In FDX titlepage");
+    assert_eq!(meta.title, "THE GLASS OBSERVATORY");
+    assert_eq!(meta.credit, "Written by");
+    assert_eq!(meta.author, "Jade Vance");
+    assert_eq!(meta.draft, "Second Draft");
+    assert_eq!(meta.date, "December 2026");
+    assert_eq!(meta.contact, "jade@example.com");
+
+    assert_eq!(
+        doc.block(2).data,
+        BlockData::script(ScriptElementKind::Shot, "CLOSE ON THE BRASS COMPASS")
+    );
+    assert_eq!(
+        doc.block_annotations_at(3).comments()[0].text.to_string(),
+        "Verify magnetic declination for winter."
+    );
+    assert_eq!(
+        doc.block(4).data,
+        BlockData::script(ScriptElementKind::Character, "ELIOT")
+    );
+    assert!(!doc.block(4).data.is_dual_character());
+    assert_eq!(
+        doc.block(6).data,
+        BlockData::script_dual_character("MARA")
+    );
+    assert_eq!(
+        doc.block(7).data,
+        BlockData::script(ScriptElementKind::Parenthetical, "(overlapping)")
+    );
+}
+
+#[test]
+fn fountain_export_attaches_single_line_critique_notes_inline_and_preserves_multiline_notes() {
+    let mut act = AnnotatedBlock::plain(BlockData::script(
+        ScriptElementKind::Action,
+        "The needle twitches toward true north.",
+    ));
+    act.annotations.push_comment(BlockComment::new(
+        BlockFlags::CRITIQUE,
+        "Verify magnetic declination for winter.",
+    ));
+
+    let mut par = AnnotatedBlock::plain(BlockData::script(
+        ScriptElementKind::Parenthetical,
+        "(quietly)",
+    ));
+    par.annotations
+        .push_comment(BlockComment::new(BlockFlags::CRITIQUE, "Keep short"));
+
+    let mut multi = AnnotatedBlock::plain(BlockData::script(
+        ScriptElementKind::Action,
+        "Rain beats the glass.",
+    ));
+    multi.annotations.push_comment(BlockComment::new(
+        BlockFlags::CRITIQUE,
+        "Line one\nLine two",
+    ));
+
+    let doc = DocumentBuffer::from_annotated_blocks(vec![
+        act,
+        AnnotatedBlock::plain(BlockData::script(ScriptElementKind::Character, "ELIOT")),
+        par,
+        AnnotatedBlock::plain(BlockData::script(
+            ScriptElementKind::Dialogue,
+            "The shutter relay was locked out.",
+        )),
+        multi,
+    ]);
+
+    let out = export_fountain(&doc);
+    assert!(
+        out.contains(
+            "The needle twitches toward true north. [[Verify magnetic declination for winter.]]\n\nELIOT\n(quietly) [[Keep short]]\nThe shutter relay was locked out."
+        ),
+        "single-line critique notes must sit inline on their owning block, got:\n{out}"
+    );
+    assert!(
+        out.contains("Rain beats the glass.\n\n[[Line one\nLine two]]"),
+        "multi-line critique notes must remain standalone blocks, got:\n{out}"
+    );
+
+    let reimported = import_fountain(&out);
+    reimported.check_invariants();
+    assert_eq!(reimported.block_count(), 5);
+    assert_eq!(
+        reimported.block_annotations_at(0).comments()[0].text.to_string(),
+        "Verify magnetic declination for winter."
+    );
+    assert!(reimported.block_annotations_at(1).comments().is_empty());
+    assert_eq!(
+        reimported.block_annotations_at(2).comments()[0].text.to_string(),
+        "Keep short"
+    );
+    assert_eq!(
+        reimported.block(3).data,
+        BlockData::script(
+            ScriptElementKind::Dialogue,
+            "The shutter relay was locked out."
+        )
+    );
+    assert_eq!(
+        reimported.block_annotations_at(4).comments()[0].text.to_string(),
+        "Line one\nLine two"
+    );
+}
+
+#[test]
+fn script_io_title_page_classification_and_inline_edge_cases() {
+    // Unlabeled FDX title page exercises numeric date, draft keywords (revision/polish/shooting script),
+    // copyright/email rejection, and malformed numeric dates falling back to contact.
+    let fdx_cases = [
+        ("Revision 2", "2026-12-12", "draft@example.com", "Revision 2", "2026-12-12", "draft@example.com"),
+        ("Shooting Script", "12/11/2026", "Agency", "Shooting Script", "12/11/2026", "Agency"),
+        ("Final Polish", "Jan 2026", "Office", "Final Polish", "Jan 2026", "Office"),
+        ("Blue Draft", "12.11.2026", "Studio", "Blue Draft", "12.11.2026", "Studio"),
+        ("NoMatch", "January", "Room 2026", "", "", "NoMatch\nJanuary\nRoom 2026"),
+        ("Copyright Dec 2026", "(c) Dec 2026", "jan@2026.com", "", "", "Copyright Dec 2026\n(c) Dec 2026\njan@2026.com"),
+        ("Jan 02026", "Jan 202x", "1-2-34567", "", "", "Jan 02026\nJan 202x\n1-2-34567"),
+        ("1--3", "a-b-c", "Jan 1800", "", "", "1--3\na-b-c\nJan 1800"),
+    ];
+    for (f1, f2, f3, exp_draft, exp_date, exp_contact) in fdx_cases {
+        let xml = format!(
+            "<FinalDraft><Content><Paragraph Type=\"Action\"><Text>Hi</Text></Paragraph></Content>\
+             <TitlePage><Content>\
+               <Paragraph><Text>TITLE</Text></Paragraph>\
+               <Paragraph><Text>Author</Text></Paragraph>\
+               <Paragraph><Text>{f1}</Text></Paragraph>\
+               <Paragraph><Text>{f2}</Text></Paragraph>\
+               <Paragraph><Text>{f3}</Text></Paragraph>\
+             </Content></TitlePage></FinalDraft>"
+        );
+        let parsed = import_fdx(&xml).expect("unlabeled FDX title page");
+        let meta = parsed.document_metadata().expect("metadata");
+        assert_eq!(meta.draft, exp_draft, "draft mismatch for ({f1}, {f2}, {f3})");
+        assert_eq!(meta.date, exp_date, "date mismatch for ({f1}, {f2}, {f3})");
+        assert_eq!(meta.contact, exp_contact, "contact mismatch for ({f1}, {f2}, {f3})");
+    }
+
+    // FDX inline underline boundary guards: single `_solo_`, double underscores, trailing double underscore, and nested `<u>`.
+    let fdx_u = DocumentBuffer::from_blocks(vec![
+        BlockData::script(ScriptElementKind::Action, "_solo_"),
+        BlockData::script(ScriptElementKind::Action, "__,__"),
+        BlockData::script(ScriptElementKind::Action, "_x__"),
+        BlockData::script(ScriptElementKind::Action, "__x_"),
+        BlockData::script(ScriptElementKind::Action, "_<u>y</u>_"),
+    ]);
+    let xml_u = export_fdx(&fdx_u, false);
+    assert!(xml_u.contains("<Text Style=\"Underline\">solo</Text>"));
+    assert!(xml_u.contains("<Text>__,__</Text>"));
+    assert!(xml_u.contains("<Text>_x__</Text>"));
+    assert!(xml_u.contains("<Text>__x_</Text>"));
+    assert!(xml_u.contains("<Text Style=\"Underline\">y</Text>"));
+    let re_u = import_fdx(&xml_u).expect("reimport FDX underline edges");
+    assert_eq!(export_fdx(&re_u, false), xml_u);
+
+    // Fade In OSF edge cases: partial parens wrapped, trailing single dualdialogue="1" speaker,
+    // centered non-credit/second credit/non-centered credit, and Draft vs Date bookmark rules.
+    let osf = r#"<document>
+      <titlepage>
+        <para bookmark="Title"><style basestyle="Normal Text" align="center"/><text>SCRIPT</text></para>
+        <para><style basestyle="Normal Text" align="center"/><text>A Quiet Drama</text></para>
+        <para><style basestyle="Normal Text"/><text>Written by Ignored</text></para>
+        <para><style basestyle="Normal Text" align="center"/><text>Written by First</text></para>
+        <para><style basestyle="Normal Text" align="center"/><text>Directed by Second</text></para>
+        <para bookmark="Date"><style basestyle="Normal Text"/><text>2026-01-01</text></para>
+        <para bookmark="Draft"><style basestyle="Normal Text"/><text>December 2026</text></para>
+      </titlepage>
+      <paragraphs>
+        <para><style basestyle="Character"/><text>ELIOT</text></para>
+        <para><style basestyle="Parenthetical"/><text>(half</text></para>
+        <para><style basestyle="Parenthetical"/><text>half)</text></para>
+        <para><style basestyle="Dialogue"/><text>Left.</text></para>
+        <para><style basestyle="Character" dualdialogue="1"/><text>MARA</text></para>
+        <para><style basestyle="Dialogue"/><text>Right last speaker.</text></para>
+        <para><style basestyle="Action"/><text>End.</text></para>
+      </paragraphs>
+    </document>"#;
+    let doc_osf = import_osf_xml(osf).expect("OSF edge cases");
+    let meta_osf = doc_osf.document_metadata().expect("OSF metadata");
+    assert_eq!(meta_osf.credit, "Written by First");
+    assert_eq!(meta_osf.date, "2026-01-01");
+    assert_eq!(meta_osf.draft, "December 2026");
+    assert_eq!(
+        doc_osf.block(2).data,
+        BlockData::script(ScriptElementKind::Parenthetical, "((half)")
+    );
+    assert_eq!(
+        doc_osf.block(3).data,
+        BlockData::script(ScriptElementKind::Parenthetical, "(half))")
+    );
+    assert!(doc_osf.block(5).data.is_dual_character());
+
+    // Non-bookmark Draft containing a date stays in `draft`, not `date`.
+    let osf_non_bm = r#"<document>
+      <titlepage><para><style basestylename="Draft"/><text>December 2026</text></para></titlepage>
+      <paragraphs><para><style basestyle="Action"/><text>Hi</text></para></paragraphs>
+    </document>"#;
+    let doc_nbm = import_osf_xml(osf_non_bm).expect("non-bookmark Draft");
+    assert_eq!(doc_nbm.document_metadata().expect("meta").draft, "December 2026");
+    assert_eq!(doc_nbm.document_metadata().expect("meta").date, "");
+}
+
+#[test]
+fn fountain_and_markdown_edge_cases_cover_orphans_underlines_and_multiline_blocks() {
+    // Whitespace-only metadata must not emit a leading blank line.
+    let ws_meta = DocumentBuffer::from_blocks(vec![
+        BlockData::document_metadata(DocumentMetadata {
+            title: "   ".into(),
+            ..DocumentMetadata::default()
+        }),
+        BlockData::script(ScriptElementKind::Action, "Hello."),
+    ]);
+    assert_eq!(export_fountain(&ws_meta), "Hello.\n");
+
+    // Textless document with only orphan synopsis + critique comments emits and re-imports cleanly.
+    let mut orphan = AnnotatedBlock::plain(BlockData::script(ScriptElementKind::Action, ""));
+    orphan
+        .annotations
+        .push_comment(BlockComment::new(BlockFlags::TODO, "Ignored todo"));
+    orphan
+        .annotations
+        .push_comment(BlockComment::new(BlockFlags::CRITIQUE, "   "));
+    orphan
+        .annotations
+        .push_comment(BlockComment::new(BlockFlags::SYNOPSIS, "Orphan syn"));
+    orphan
+        .annotations
+        .push_comment(BlockComment::new(BlockFlags::CRITIQUE, "Orphan note"));
+    let orphan_doc = DocumentBuffer::from_annotated_blocks(vec![orphan]);
+    let orphan_f = export_fountain(&orphan_doc);
+    assert_eq!(orphan_f, "= Orphan syn\n\n[[Orphan note]]\n");
+
+    // Textless block beside a text-bearing block folds only non-empty SYNOPSIS/CRITIQUE, not TODO.
+    let mut empty_side = AnnotatedBlock::plain(BlockData::script(ScriptElementKind::Action, ""));
+    empty_side
+        .annotations
+        .push_comment(BlockComment::new(BlockFlags::TODO, "Skip todo"));
+    empty_side
+        .annotations
+        .push_comment(BlockComment::new(BlockFlags::CRITIQUE, "   "));
+    empty_side
+        .annotations
+        .push_comment(BlockComment::new(BlockFlags::CRITIQUE, "Keep note"));
+    let mut ch_multi = AnnotatedBlock::plain(BlockData::script(ScriptElementKind::Character, "MARA"));
+    ch_multi
+        .annotations
+        .push_comment(BlockComment::new(BlockFlags::CRITIQUE, "   "));
+    ch_multi
+        .annotations
+        .push_comment(BlockComment::new(BlockFlags::CRITIQUE, "Line A\nLine B"));
+    let mixed = DocumentBuffer::from_annotated_blocks(vec![
+        AnnotatedBlock::plain(BlockData::script(ScriptElementKind::Action, "First.")),
+        empty_side,
+        ch_multi,
+        AnnotatedBlock::plain(BlockData::script(ScriptElementKind::Dialogue, "Hi.")),
+    ]);
+    let mixed_f = export_fountain(&mixed);
+    assert!(mixed_f.contains("First. [[Keep note]]"));
+    assert!(!mixed_f.contains("Skip todo"));
+    assert!(mixed_f.contains("@MARA\n\n[[Line A\nLine B]]\n\nHi."));
+
+    // Fountain HTML-underline export & underscore-underline import boundaries.
+    let ul_doc = DocumentBuffer::from_blocks(vec![BlockData::script(
+        ScriptElementKind::Action,
+        "<u>good</u> <u>a_b</u> <u>a\nb</u> <u></u> <u>ab <u>abcd",
+    )]);
+    let ul_out = export_fountain(&ul_doc);
+    assert_eq!(ul_out, "_good_ <u>a_b</u> <u>a\nb</u> <u></u> <u>ab <u>abcd\n");
+
+    let ul_in = import_fountain(
+        "_good_ foo_bar_baz __dbl__ _ lead_ _trail _ _a<b_ _a>b_ _ok_x\n",
+    );
+    assert_eq!(
+        ul_in.block_text(0),
+        "<u>good</u> foo_bar_baz __dbl__ _ lead_ _trail _ _a<b_ _a>b_ _ok_x"
+    );
+
+    // Multi-line Quote and multi-line/empty Latex Markdown serialization round-trip.
+    let md_doc = DocumentBuffer::from_blocks(vec![
+        BlockData::quote("Line one\nLine two"),
+        BlockData::latex("x = 1\ny = 2"),
+        BlockData::latex(""),
+    ]);
+    let md = md_doc.to_markdown();
+    assert!(md.contains("> Line one\n> Line two"));
+    assert!(md.contains("$$\nx = 1\ny = 2\n$$"));
+    assert!(md.contains("$$\n\n$$"));
 }

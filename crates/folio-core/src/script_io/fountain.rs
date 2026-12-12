@@ -1,9 +1,10 @@
 //! Stateless Fountain (`.fountain`) screenplay importer and exporter.
 
 use crate::document::{
-    AnnotatedBlock, BlockAnnotations, BlockComment, BlockData, BlockFlags, DocumentBuffer,
-    DocumentMetadata, ScriptElementKind,
+    AnnotatedBlock, BlockComment, BlockData, BlockFlags, DocumentBuffer, DocumentMetadata,
+    ScriptElementKind,
 };
+use crate::markdown::strip_entity_tags_to_display;
 
 const TITLE_PAGE_KEYS: &[&str] = &[
     "title",
@@ -68,32 +69,40 @@ pub fn import_fountain(input: &str) -> DocumentBuffer {
     DocumentBuffer::from_annotated_blocks(blocks)
 }
 
+struct FountainExportItem {
+    block_idx: usize,
+    omitted: bool,
+    extra_comments: Vec<BlockComment>,
+}
+
 /// Exports a [`DocumentBuffer`] to a clean Fountain (`.fountain`) screenplay string.
 pub fn export_fountain(doc: &DocumentBuffer) -> String {
     let mut out = String::new();
     if let Some(meta) = doc.document_metadata().filter(|m| !m.is_empty()) {
+        let before_len = out.len();
         write_title_page(meta, &mut out);
-        out.push('\n');
+        if out.len() > before_len {
+            out.push('\n');
+        }
     }
 
-    let body_indices: Vec<usize> = (0..doc.block_count())
-        .filter(|&i| !matches!(doc.block(i).data, BlockData::DocumentMetadata(_)))
-        .collect();
-    let total = body_indices.len();
+    let (items, orphan_comments) = collect_fountain_export_items(doc);
+    if items.is_empty() {
+        write_orphan_fountain_comments(&orphan_comments, &mut out);
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        return out;
+    }
+
+    let total = items.len();
     let mut pos = 0usize;
     let mut wrote_any = false;
 
     while pos < total {
-        let is_omitted = doc
-            .block_flags_at(body_indices[pos])
-            .contains(BlockFlags::OMITTED);
+        let is_omitted = items[pos].omitted;
         let start = pos;
-        while pos < total
-            && doc
-                .block_flags_at(body_indices[pos])
-                .contains(BlockFlags::OMITTED)
-                == is_omitted
-        {
+        while pos < total && items[pos].omitted == is_omitted {
             pos += 1;
         }
         if wrote_any {
@@ -101,10 +110,10 @@ pub fn export_fountain(doc: &DocumentBuffer) -> String {
         }
         if is_omitted {
             out.push_str("/*\n");
-            write_block_slice(doc, &body_indices[start..pos], &mut out);
+            write_block_slice(doc, &items[start..pos], &mut out);
             out.push_str("\n*/");
         } else {
-            write_block_slice(doc, &body_indices[start..pos], &mut out);
+            write_block_slice(doc, &items[start..pos], &mut out);
         }
         wrote_any = true;
     }
@@ -115,16 +124,81 @@ pub fn export_fountain(doc: &DocumentBuffer) -> String {
     out
 }
 
+fn collect_fountain_export_items(
+    doc: &DocumentBuffer,
+) -> (Vec<FountainExportItem>, Vec<BlockComment>) {
+    let mut items: Vec<FountainExportItem> = Vec::new();
+    let mut pending: Vec<BlockComment> = Vec::new();
+
+    for i in 0..doc.block_count() {
+        let b = doc.block(i);
+        if matches!(b.data, BlockData::DocumentMetadata(_)) {
+            continue;
+        }
+        let raw = b.data.editable_text();
+        let has_text = !strip_entity_tags_to_display(&raw).trim().is_empty();
+        if has_text {
+            items.push(FountainExportItem {
+                block_idx: i,
+                omitted: doc.block_flags_at(i).contains(BlockFlags::OMITTED),
+                extra_comments: std::mem::take(&mut pending),
+            });
+            continue;
+        }
+        for c in doc.block_annotations_at(i).comments() {
+            if !(c.flags.contains(BlockFlags::SYNOPSIS) || c.flags.contains(BlockFlags::CRITIQUE))
+                || c.text.to_string().trim().is_empty()
+            {
+                continue;
+            }
+            if let Some(last) = items.last_mut() {
+                last.extra_comments.push(c.clone());
+            } else {
+                pending.push(c.clone());
+            }
+        }
+    }
+
+    (items, pending)
+}
+
+fn write_orphan_fountain_comments(comments: &[BlockComment], out: &mut String) {
+    let mut wrote = false;
+    for c in comments {
+        let text = c.text.to_string();
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if c.flags.contains(BlockFlags::SYNOPSIS) {
+            if wrote {
+                out.push('\n');
+            }
+            out.push_str("= ");
+            out.push_str(trimmed);
+            wrote = true;
+        } else if c.flags.contains(BlockFlags::CRITIQUE) {
+            if wrote {
+                out.push_str("\n\n");
+            }
+            out.push_str("[[");
+            out.push_str(trimmed);
+            out.push_str("]]");
+            wrote = true;
+        }
+    }
+}
+
 fn write_title_page(meta: &DocumentMetadata, out: &mut String) {
     let contact = meta.effective_contact();
     let entries = [
-        ("Title", meta.title.as_str()),
-        ("Subtitle", meta.subtitle.as_str()),
-        ("Credit", meta.credit.as_str()),
-        ("Author", meta.author.as_str()),
-        ("Draft", meta.draft.as_str()),
-        ("Draft date", meta.date.as_str()),
-        ("Contact", contact.as_deref().unwrap_or("")),
+        ("Title", meta.title.trim()),
+        ("Subtitle", meta.subtitle.trim()),
+        ("Credit", meta.credit.trim()),
+        ("Author", meta.author.trim()),
+        ("Draft", meta.draft.trim()),
+        ("Draft date", meta.date.trim()),
+        ("Contact", contact.as_deref().unwrap_or("").trim()),
     ];
     for (key, value) in entries {
         if value.is_empty() {
@@ -147,30 +221,58 @@ fn write_title_page(meta: &DocumentMetadata, out: &mut String) {
     }
 }
 
-fn write_block_slice(doc: &DocumentBuffer, indices: &[usize], out: &mut String) {
-    for (pos, &idx) in indices.iter().enumerate() {
+struct ScriptWriteCtx<'a> {
+    next_data: Option<&'a BlockData>,
+    in_dialogue_turn: bool,
+    has_trailing_ann: bool,
+}
+
+fn write_block_slice(doc: &DocumentBuffer, items: &[FountainExportItem], out: &mut String) {
+    let mut in_dialogue_turn = false;
+    for (pos, item) in items.iter().enumerate() {
+        let idx = item.block_idx;
+        let cur = &doc.block(idx).data;
         if pos > 0 {
-            let prev_idx = indices[pos - 1];
-            let prev = &doc.block(prev_idx).data;
-            let cur = &doc.block(idx).data;
-            let prev_has_trailing_ann = has_trailing_fountain_annotations(doc, prev_idx);
-            if !prev_has_trailing_ann && is_adjacent_dialogue_pair(prev, cur) {
+            let prev_item = &items[pos - 1];
+            let prev = &doc.block(prev_item.block_idx).data;
+            let prev_has_trailing_ann = has_trailing_fountain_annotations(doc, prev_item);
+            if !prev_has_trailing_ann && in_dialogue_turn && is_adjacent_dialogue_pair(prev, cur) {
                 out.push('\n');
             } else {
                 out.push_str("\n\n");
+                in_dialogue_turn = false;
             }
         }
-        let next_data = indices.get(pos + 1).map(|&ni| &doc.block(ni).data);
-        write_single_block(doc, idx, next_data, out);
+        if cur.script_kind() == Some(ScriptElementKind::Character) {
+            in_dialogue_turn = true;
+        }
+        let ctx = ScriptWriteCtx {
+            next_data: items.get(pos + 1).map(|ni| &doc.block(ni.block_idx).data),
+            in_dialogue_turn,
+            has_trailing_ann: has_trailing_fountain_annotations(doc, item),
+        };
+        write_single_block(doc, item, &ctx, out);
     }
 }
 
-fn has_trailing_fountain_annotations(doc: &DocumentBuffer, idx: usize) -> bool {
-    let ann = doc.block_annotations_at(idx);
-    let is_char = doc.block(idx).data.script_kind() == Some(ScriptElementKind::Character);
-    ann.comments().iter().any(|c| {
-        c.flags.contains(BlockFlags::SYNOPSIS)
-            || (!is_char && c.flags.contains(BlockFlags::CRITIQUE))
+fn item_comments<'a>(
+    doc: &'a DocumentBuffer,
+    item: &'a FountainExportItem,
+) -> impl Iterator<Item = &'a BlockComment> {
+    item.extra_comments
+        .iter()
+        .chain(doc.block_annotations_at(item.block_idx).comments().iter())
+}
+
+fn has_trailing_fountain_annotations(doc: &DocumentBuffer, item: &FountainExportItem) -> bool {
+    item_comments(doc, item).any(|c| {
+        if c.flags.contains(BlockFlags::SYNOPSIS) {
+            !c.text.to_string().trim().is_empty()
+        } else if c.flags.contains(BlockFlags::CRITIQUE) {
+            c.text.to_string().trim().contains('\n')
+        } else {
+            false
+        }
     })
 }
 
@@ -192,85 +294,146 @@ fn is_adjacent_dialogue_pair(prev: &BlockData, cur: &BlockData) -> bool {
 
 fn write_single_block(
     doc: &DocumentBuffer,
-    idx: usize,
-    next_data: Option<&BlockData>,
+    item: &FountainExportItem,
+    ctx: &ScriptWriteCtx<'_>,
     out: &mut String,
 ) {
-    let block = doc.block(idx);
-    let ann = doc.block_annotations_at(idx);
+    let block = doc.block(item.block_idx);
+    let comments: Vec<&BlockComment> = item_comments(doc, item).collect();
     match &block.data {
         BlockData::Heading { level, text } => {
             for _ in 0..(*level).clamp(1, 6) {
                 out.push('#');
             }
             out.push(' ');
-            out.push_str(&text.as_cow());
+            let raw = text.as_cow();
+            let clean = strip_entity_tags_to_display(&raw);
+            out.push_str(convert_html_underline_to_fountain(&clean).trim());
         }
         BlockData::Script { .. } => {
-            write_script_element(&block.data, ann, next_data, out);
+            write_script_element(&block.data, &comments, ctx, out);
         }
         other => {
-            out.push_str(&other.editable_text());
+            let raw = other.editable_text();
+            let clean = strip_entity_tags_to_display(&raw);
+            let clean = convert_html_underline_to_fountain(&clean);
+            let mut wrote_line = false;
+            for raw_line in clean.split('\n') {
+                let trimmed = raw_line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if wrote_line {
+                    out.push_str("\n\n");
+                }
+                if action_needs_force(trimmed) {
+                    out.push('!');
+                }
+                out.push_str(trimmed);
+                wrote_line = true;
+            }
         }
     }
 
     let is_char = block.data.script_kind() == Some(ScriptElementKind::Character);
-    for c in ann.comments() {
-        if c.flags.contains(BlockFlags::SYNOPSIS) {
+    write_block_annotations(&comments, is_char, out);
+}
+
+fn write_block_annotations(comments: &[&BlockComment], is_char: bool, out: &mut String) {
+    if !is_char {
+        write_inline_critique_notes(comments, out);
+    }
+    for c in comments {
+        if !c.flags.contains(BlockFlags::SYNOPSIS) {
+            continue;
+        }
+        let text = c.text.to_string();
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
             out.push_str("\n= ");
-            out.push_str(&c.text.to_string());
+            out.push_str(trimmed);
         }
     }
-    if !is_char {
-        for c in ann.comments() {
-            if c.flags.contains(BlockFlags::CRITIQUE) {
-                out.push_str("\n\n[[");
-                out.push_str(&c.text.to_string());
-                out.push_str("]]");
-            }
+    for c in comments {
+        if !c.flags.contains(BlockFlags::CRITIQUE) {
+            continue;
         }
+        let text = c.text.to_string();
+        let trimmed = text.trim();
+        if !trimmed.is_empty() && trimmed.contains('\n') {
+            out.push_str("\n\n[[");
+            out.push_str(trimmed);
+            out.push_str("]]");
+        }
+    }
+}
+
+fn write_inline_critique_notes(comments: &[&BlockComment], out: &mut String) {
+    for c in comments {
+        if !c.flags.contains(BlockFlags::CRITIQUE) {
+            continue;
+        }
+        let text = c.text.to_string();
+        let trimmed = text.trim();
+        if trimmed.is_empty() || trimmed.contains('\n') {
+            continue;
+        }
+        out.push_str(" [[");
+        out.push_str(trimmed);
+        out.push_str("]]");
     }
 }
 
 fn write_script_element(
     data: &BlockData,
-    ann: &BlockAnnotations,
-    next_data: Option<&BlockData>,
+    comments: &[&BlockComment],
+    ctx: &ScriptWriteCtx<'_>,
     out: &mut String,
 ) {
     let BlockData::Script { kind, text, dual } = data else {
         return;
     };
-    let text = text.as_cow();
+    let raw_text = text.as_cow();
+    let stripped = strip_entity_tags_to_display(&raw_text);
+    let converted = convert_html_underline_to_fountain(&stripped);
+    let text = converted.trim();
     match kind {
         ScriptElementKind::SceneHeading => {
-            if !is_fountain_scene_heading(&text) {
+            if !is_fountain_scene_heading(text) {
                 out.push('.');
+                if text.starts_with('.') {
+                    out.push(' ');
+                }
             }
-            out.push_str(&text);
+            out.push_str(text);
         }
-        ScriptElementKind::Action => {
-            if action_needs_force(&text) {
+        ScriptElementKind::Action | ScriptElementKind::Shot => {
+            if action_needs_force(text) {
                 out.push('!');
             }
-            out.push_str(&text);
+            out.push_str(text);
         }
         ScriptElementKind::Character => {
-            let followed_by_speech = next_data.is_some_and(|n| {
-                matches!(
-                    n.script_kind(),
-                    Some(ScriptElementKind::Dialogue | ScriptElementKind::Parenthetical)
-                )
-            });
-            if !is_natural_character_name(&text) || !followed_by_speech {
+            let followed_by_speech = !ctx.has_trailing_ann
+                && ctx.next_data.is_some_and(|n| {
+                    matches!(
+                        n.script_kind(),
+                        Some(ScriptElementKind::Dialogue | ScriptElementKind::Parenthetical)
+                    )
+                });
+            if !is_natural_character_name(text) || !followed_by_speech {
                 out.push('@');
             }
-            out.push_str(&text);
-            for c in ann.comments() {
+            out.push_str(text);
+            for c in comments {
                 if c.flags.contains(BlockFlags::CRITIQUE) {
-                    out.push_str(" [[");
-                    out.push_str(&c.text.to_string());
-                    out.push_str("]]");
+                    let note = c.text.to_string();
+                    let trimmed = note.trim();
+                    if !trimmed.is_empty() && !trimmed.contains('\n') {
+                        out.push_str(" [[");
+                        out.push_str(trimmed);
+                        out.push_str("]]");
+                    }
                 }
             }
             if *dual {
@@ -278,25 +441,82 @@ fn write_script_element(
             }
         }
         ScriptElementKind::Parenthetical => {
-            let trimmed = text.trim();
-            if trimmed.starts_with('(') && trimmed.ends_with(')') {
-                out.push_str(trimmed);
+            if text.starts_with('(') && text.ends_with(')') {
+                out.push_str(text);
             } else {
                 out.push('(');
-                out.push_str(trimmed);
+                out.push_str(text);
                 out.push(')');
             }
         }
-        ScriptElementKind::Dialogue | ScriptElementKind::Shot => {
-            out.push_str(&text);
+        ScriptElementKind::Dialogue => {
+            if !ctx.in_dialogue_turn && action_needs_force(text) {
+                out.push('!');
+            }
+            out.push_str(text);
         }
         ScriptElementKind::Transition => {
-            if !is_natural_transition(&text) {
+            if is_natural_transition(text) {
+                out.push_str(text);
+            } else if text.ends_with('<') {
+                if action_needs_force(text) {
+                    out.push('!');
+                }
+                out.push_str(text);
+            } else {
                 out.push_str("> ");
+                out.push_str(text);
             }
-            out.push_str(&text);
         }
     }
+}
+
+fn convert_html_underline_to_fountain(input: &str) -> std::borrow::Cow<'_, str> {
+    if !input.contains('<') {
+        return std::borrow::Cow::Borrowed(input);
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    let mut changed = false;
+    while i < input.len() {
+        let rest = &input[i..];
+        if rest.len() >= 7
+            && rest.is_char_boundary(3)
+            && rest[..3].eq_ignore_ascii_case("<u>")
+            && let Some(end) = find_closing_u_tag(&rest[3..])
+        {
+            let inner = &rest[3..3 + end];
+            if !inner.is_empty() && !inner.contains('_') && !inner.contains('\n') {
+                out.push('_');
+                out.push_str(inner);
+                out.push('_');
+                i += 3 + end + 4;
+                changed = true;
+                continue;
+            }
+        }
+        let ch = rest.chars().next().expect("non-empty slice");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    if changed {
+        std::borrow::Cow::Owned(out)
+    } else {
+        std::borrow::Cow::Borrowed(input)
+    }
+}
+
+fn find_closing_u_tag(haystack: &str) -> Option<usize> {
+    let last = haystack.len().checked_sub(4)?;
+    for idx in 0..=last {
+        if haystack.is_char_boundary(idx)
+            && haystack.is_char_boundary(idx + 4)
+            && haystack[idx..idx + 4].eq_ignore_ascii_case("</u>")
+        {
+            return Some(idx);
+        }
+    }
+    None
 }
 
 fn parse_title_page(input: &str) -> (Option<DocumentMetadata>, &str) {
@@ -573,7 +793,10 @@ fn parse_single_line_element(trimmed: &str, next_line: Option<&str>) -> (BlockDa
             notes,
         );
     }
-    let next_is_blank = next_line.is_none_or(|l| l.trim().is_empty());
+    let next_is_blank = next_line.is_none_or(|l| {
+        let t = l.trim();
+        t.is_empty() || is_directive_line(t)
+    });
     let (cleaned, notes) = extract_inline_notes(trimmed);
     if next_is_blank && is_natural_transition(&cleaned) {
         return (
@@ -726,7 +949,7 @@ fn action_needs_force(text: &str) -> bool {
 
 fn extract_inline_notes(line: &str) -> (String, Vec<String>) {
     if !line.contains("[[") {
-        return (line.to_owned(), Vec::new());
+        return (convert_fountain_underline_to_html(line).into_owned(), Vec::new());
     }
     let mut out = String::with_capacity(line.len());
     let mut notes = Vec::new();
@@ -746,5 +969,63 @@ fn extract_inline_notes(line: &str) -> (String, Vec<String>) {
         rest = &after_open[close + 2..];
     }
     out.push_str(rest);
-    (out.trim().to_owned(), notes)
+    let cleaned = out.trim();
+    (convert_fountain_underline_to_html(cleaned).into_owned(), notes)
+}
+
+fn is_word_or_underscore(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+fn convert_fountain_underline_to_html(input: &str) -> std::borrow::Cow<'_, str> {
+    if !input.contains('_') {
+        return std::borrow::Cow::Borrowed(input);
+    }
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len() + 12);
+    let mut i = 0usize;
+    let mut changed = false;
+    while i < bytes.len() {
+        if bytes[i] == b'_'
+            && !i.checked_sub(1).is_some_and(|p| is_word_or_underscore(bytes[p]))
+            && let Some((inner, end_idx)) = match_fountain_underline_span(input, i)
+        {
+            out.push_str("<u>");
+            out.push_str(inner);
+            out.push_str("</u>");
+            i = end_idx;
+            changed = true;
+            continue;
+        }
+        let ch = input[i..].chars().next().expect("non-empty slice");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    if changed {
+        std::borrow::Cow::Owned(out)
+    } else {
+        std::borrow::Cow::Borrowed(input)
+    }
+}
+
+fn match_fountain_underline_span(input: &str, open_idx: usize) -> Option<(&str, usize)> {
+    let bytes = input.as_bytes();
+    let start = open_idx + 1;
+    if start >= bytes.len() || bytes[start] == b'_' || bytes[start].is_ascii_whitespace() {
+        return None;
+    }
+    let rel_close = input[start..].find('_')?;
+    if rel_close == 0 {
+        return None;
+    }
+    let close_idx = start + rel_close;
+    let after = close_idx + 1;
+    if after < bytes.len() && is_word_or_underscore(bytes[after]) {
+        return None;
+    }
+    let inner = &input[start..close_idx];
+    if inner.ends_with(char::is_whitespace) || inner.contains('<') || inner.contains('>') {
+        return None;
+    }
+    Some((inner, after))
 }
