@@ -231,6 +231,8 @@ fn underline_emits_underline_rule_and_frame_records_selection_viewport_rect() {
         focus_dimming: FocusDimmingMode::Off,
         show_caret: false,
         typewriter_scroll: false,
+        focus_filter: folio_ui::FocusFilter::None,
+        show_page_breaks: false,
         selected_blocks: Default::default(),
         dragging_block: None,
         drop_indicator_y: None,

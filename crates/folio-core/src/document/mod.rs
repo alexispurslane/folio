@@ -21,7 +21,7 @@ mod markdown_blocks;
 mod metadata;
 mod script;
 mod script_edits;
-mod script_md;
+pub(crate) mod script_md;
 mod serialization;
 mod text_utils;
 mod undo;

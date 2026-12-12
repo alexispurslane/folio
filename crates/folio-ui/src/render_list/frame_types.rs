@@ -2,7 +2,9 @@
 
 use crate::theme::PaperTheme;
 use bytemuck::{Pod, Zeroable};
-use folio_core::{BlockType, DocPos, EditorSession, MeasuredHeightEntry, SearchMatchSpan};
+use folio_core::{
+    BlockFlags, BlockType, DocPos, EditorSession, MeasuredHeightEntry, SearchMatchSpan,
+};
 use folio_spell::{ActiveWordGhost, SharedSpellCache};
 use folio_typo::{RasterMode, Rect, SharedBlockCache, TypographyConfig};
 use std::collections::{BTreeSet, HashMap};
@@ -47,6 +49,24 @@ pub struct GpuQuad {
     /// `0 = solid rect`, `1 = grayscale glyph`, `2 = RGB LCD subpixel glyph`, `3 = wavy underline`.
     pub kind: u32,
     pub _pad: [u32; 3],
+}
+
+/// Ephemeral per-pane canvas focus filter isolating one screenplay speaker or block flag set.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum FocusFilter {
+    #[default]
+    None,
+    Speaker {
+        canonical_name: String,
+    },
+    Flags(BlockFlags),
+}
+
+impl FocusFilter {
+    /// Returns `true` when no focus filter is active.
+    pub fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
 }
 
 /// Focus dimming mode controlling which portion of the document stays full-contrast.
@@ -250,7 +270,9 @@ pub struct DocumentFrameParams {
     pub typo: TypographyConfig,
     pub raster_mode: RasterMode,
     pub focus_dimming: FocusDimmingMode,
+    pub focus_filter: FocusFilter,
     pub typewriter_scroll: bool,
+    pub show_page_breaks: bool,
     pub ime_preedit: Option<String>,
     pub show_caret: bool,
     /// Optional viewport Y coordinate for a horizontal blue drop line during gripper block drag.
@@ -288,6 +310,8 @@ pub struct PreparedDocumentFrame {
     pub glyph_count: usize,
     pub rect_count: usize,
     pub measured_heights: Vec<MeasuredHeightEntry>,
+    /// Visible soft page-break markers `(page_number, viewport_y)` when `show_page_breaks` is on.
+    pub page_breaks: Vec<(usize, f32)>,
 }
 
 /// Style identity determining whether a `Full` entry's block-local GPU quads stay valid.

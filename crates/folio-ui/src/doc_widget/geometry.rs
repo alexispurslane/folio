@@ -3,14 +3,16 @@
 use super::{DocumentViewSnapshot, LiveTabModel, SharedRenderServices};
 use crate::render_list::{
     VisibleBlockRect, VisibleCitationRect, VisibleLinkRect, block_content_insets,
-    citation_popup_rect,
+    citation_popup_rect, right_align_paragraph,
 };
 use folio_core::{
-    BlockData, CitationTrigger, DocPos, DocumentBuffer, EditorCommand,
+    BlockData, CitationTrigger, DocPos, DocumentBuffer, DocumentSnapshot, EditorCommand,
     detect_active_citation_trigger, project_block_data, resolve_citation_label,
 };
 use folio_typo::{
-    AlignmentMode, ArticleFont, BlockCacheKey, TypographyConfig, effective_block_typography,
+    AlignmentMode, ArticleFont, BlockCacheKey, TypographyConfig, clamped_frame_typography,
+    dual_dialogue_column_typography, dual_dialogue_pair_at, effective_block_typography,
+    script_block_typography,
 };
 use iced::Rectangle;
 use std::sync::Arc;
@@ -29,6 +31,101 @@ pub(super) struct VerticalMove {
     pub(super) viewport_width: f32,
 }
 
+fn dist_to_interval(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo {
+        lo - x
+    } else if x > hi {
+        x - hi
+    } else {
+        0.0
+    }
+}
+
+fn find_visible_block_for_point(
+    visible_blocks: &[VisibleBlockRect],
+    total_blocks: usize,
+    point: HitTestPoint,
+) -> Option<VisibleBlockRect> {
+    if let Some(br) = visible_blocks.iter().copied().find(|br| {
+        br.block_idx < total_blocks
+            && point.local_x >= br.x
+            && point.local_x < br.x + br.width
+            && point.local_y >= br.y
+            && point.local_y < br.y + br.height
+    }) {
+        return Some(br);
+    }
+    if let Some(br) = visible_blocks
+        .iter()
+        .copied()
+        .filter(|br| {
+            br.block_idx < total_blocks && point.local_y >= br.y && point.local_y < br.y + br.height
+        })
+        .min_by(|a, b| {
+            let da = dist_to_interval(point.local_x, a.x, a.x + a.width);
+            let db = dist_to_interval(point.local_x, b.x, b.x + b.width);
+            da.total_cmp(&db)
+        })
+    {
+        return Some(br);
+    }
+    if let Some(first) = visible_blocks.first().copied()
+        && first.block_idx == 0
+        && point.local_y < first.y
+    {
+        return Some(first);
+    }
+    if let Some(last) = visible_blocks.last().copied()
+        && last.block_idx + 1 == total_blocks
+        && point.local_y >= last.y + last.height
+    {
+        return Some(last);
+    }
+    None
+}
+
+struct HitTestBlockGeom {
+    typo: TypographyConfig,
+    indent_x: f32,
+    top_inner_y: f32,
+    right_align_width: Option<f32>,
+}
+
+fn resolve_hit_test_block_geom(
+    snap: &DocumentSnapshot,
+    block_idx: usize,
+    frame_typo: &TypographyConfig,
+    is_active: bool,
+) -> HitTestBlockGeom {
+    let data = &snap.block(block_idx).data;
+    if let BlockData::Script { kind, .. } = data {
+        if dual_dialogue_pair_at(snap, block_idx).is_some() {
+            let (typo, metrics) = dual_dialogue_column_typography(frame_typo, *kind);
+            return HitTestBlockGeom {
+                typo,
+                indent_x: metrics.inner_left_px,
+                top_inner_y: metrics.top_spacing_px,
+                right_align_width: None,
+            };
+        }
+        let (typo, metrics) = script_block_typography(frame_typo, *kind);
+        return HitTestBlockGeom {
+            typo,
+            indent_x: metrics.left_indent_px,
+            top_inner_y: metrics.top_spacing_px,
+            right_align_width: metrics.right_align.then_some(frame_typo.measure_px),
+        };
+    }
+    let (indent_x, top_inner_y) = block_content_insets(data, is_active);
+    let typo = block_typography_for_hit_test(data, frame_typo, frame_typo.measure_px, indent_x, is_active);
+    HitTestBlockGeom {
+        typo,
+        indent_x,
+        top_inner_y,
+        right_align_width: None,
+    }
+}
+
 pub(super) fn hit_test_pos_in_tab(
     services: &SharedRenderServices,
     base_typo: &TypographyConfig,
@@ -40,43 +137,25 @@ pub(super) fn hit_test_pos_in_tab(
         return tab.session.cursor;
     };
     let labels = services.citation_labels_for_doc(tab.doc_id);
-
-    // Prefer the exact rendered geometry from `tab.visible_blocks` so hit-testing on wrapped
-    // lines 2, 3, 4+ always matches the pixels drawn on screen regardless of HiDPI scale.
+    let frame_typo = clamped_frame_typography(base_typo, point.viewport_width);
     let total_blocks = doc.block_count();
-    let (block_idx, block_origin_x, block_origin_y, measure) = if let Some(br) = tab
-        .visible_blocks
-        .iter()
-        .find(|br| {
-            br.block_idx < total_blocks && point.local_y >= br.y && point.local_y < br.y + br.height
-        })
-        .or_else(|| {
-            if let Some(first) = tab.visible_blocks.first()
-                && first.block_idx == 0
-                && point.local_y < first.y
-            {
-                Some(first)
-            } else if let Some(last) = tab.visible_blocks.last()
-                && last.block_idx + 1 == total_blocks
-                && point.local_y >= last.y + last.height
-            {
-                Some(last)
-            } else {
-                None
-            }
-        }) {
-        (br.block_idx, br.x, br.y, br.width)
-    } else {
-        let top_pad = f64::from(crate::render_list::DOCUMENT_TOP_PADDING_PX);
-        let doc_y = (tab.scroll_y + f64::from(point.local_y) - top_pad).max(0.0);
-        let idx = doc.block_at_y(doc_y).min(total_blocks.saturating_sub(1));
-        let top = (doc.block_y_offset(idx) + top_pad - tab.scroll_y) as f32;
-        let m = base_typo
-            .measure_px
-            .min((point.viewport_width - 96.0).max(240.0));
-        let mx = ((point.viewport_width - m) * 0.5).max(48.0);
-        (idx, mx, top, m)
-    };
+
+    let (block_idx, block_origin_x, block_origin_y, rect_insets) =
+        if let Some(br) = find_visible_block_for_point(&tab.visible_blocks, total_blocks, point) {
+            (
+                br.block_idx,
+                br.x,
+                br.y,
+                Some((br.content_indent_x, br.content_top_pad_y)),
+            )
+        } else {
+            let top_pad = f64::from(crate::render_list::DOCUMENT_TOP_PADDING_PX);
+            let doc_y = (tab.scroll_y + f64::from(point.local_y) - top_pad).max(0.0);
+            let idx = doc.block_at_y(doc_y).min(total_blocks.saturating_sub(1));
+            let top = (doc.block_y_offset(idx) + top_pad - tab.scroll_y) as f32;
+            let mx = ((point.viewport_width - frame_typo.measure_px) * 0.5).max(48.0);
+            (idx, mx, top, None)
+        };
 
     let block = doc.block(block_idx);
     let data = &block.data;
@@ -96,13 +175,14 @@ pub(super) fn hit_test_pos_in_tab(
         return DocPos::new(block_idx, 0);
     }
 
-    let (indent_x, top_inner_y) = block_content_insets(data, is_active);
+    let snap = doc.snapshot();
+    let geom = resolve_hit_test_block_geom(&snap, block_idx, &frame_typo, is_active);
+    let (indent_x, top_inner_y) = rect_insets.unwrap_or((geom.indent_x, geom.top_inner_y));
     let rel_x = (point.local_x - (block_origin_x + indent_x)).max(0.0);
     let rel_y = (point.local_y - (block_origin_y + top_inner_y)).max(0.0);
 
     let cursor_in_block = is_active.then_some(tab.session.cursor.offset);
-    let typo = block_typography_for_hit_test(data, base_typo, measure, indent_x, is_active);
-    let (proj, laid) = if cursor_in_block.is_none() {
+    let (proj, raw_laid) = if cursor_in_block.is_none() {
         let block_ref = doc.block(block_idx);
         let has_cites = services.citation_cache.block_has_citations(
             block_ref.generation,
@@ -115,22 +195,26 @@ pub(super) fn hit_test_pos_in_tab(
         } else {
             0
         };
-        let key = BlockCacheKey::new(block_ref.generation, eff_epoch, &typo);
+        let key = BlockCacheKey::new(block_ref.generation, eff_epoch, &geom.typo);
         if let Some(hit) = services.block_cache.lookup_shaped(key) {
             hit
         } else {
             let p = Arc::new(project_block_data(data, None, |items| {
                 resolve_citation_label(items, &labels)
             }));
-            let l = layout_engine.layout_projection_cached(&p, &typo);
+            let l = layout_engine.layout_projection_cached(&p, &geom.typo);
             (p, l)
         }
     } else {
         let p = Arc::new(project_block_data(data, cursor_in_block, |items| {
             resolve_citation_label(items, &labels)
         }));
-        let l = layout_engine.layout_projection_cached(&p, &typo);
+        let l = layout_engine.layout_projection_cached(&p, &geom.typo);
         (p, l)
+    };
+    let laid = match geom.right_align_width {
+        Some(w) => Arc::new(right_align_paragraph(&raw_laid, w)),
+        None => raw_laid,
     };
     let disp_byte = laid.display_byte_at_point(rel_x, rel_y);
     let raw_in_block = proj.display_to_raw(disp_byte);
@@ -157,16 +241,18 @@ pub(super) fn move_visual_vertical_in_tab(
 
     let cur = doc.clamp_pos(tab.session.cursor);
     let prev_block = cur.block;
-    let measure = base_typo
-        .measure_px
-        .min((mv.viewport_width - 96.0).max(240.0));
-    let cur_data = &doc.block(cur.block).data;
-    let (indent_x, _) = block_content_insets(cur_data, true);
+    let frame_typo = clamped_frame_typography(base_typo, mv.viewport_width);
+    let snap = doc.snapshot();
+    let cur_geom = resolve_hit_test_block_geom(&snap, cur.block, &frame_typo, true);
+    let cur_data = &snap.block(cur.block).data;
     let proj = project_block_data(cur_data, Some(cur.offset), |items| {
         resolve_citation_label(items, &labels)
     });
-    let typo = block_typography_for_hit_test(cur_data, base_typo, measure, indent_x, true);
-    let laid = layout_engine.layout_projection_cached(&proj, &typo);
+    let raw_laid = layout_engine.layout_projection_cached(&proj, &cur_geom.typo);
+    let laid = match cur_geom.right_align_width {
+        Some(w) => Arc::new(right_align_paragraph(&raw_laid, w)),
+        None => raw_laid,
+    };
     let disp_cur = proj.raw_to_display(cur.offset);
     let caret_local = laid.caret_rect_for_display_byte(disp_cur);
     let pref_x = *tab.preferred_visual_x.get_or_insert(caret_local.x);
@@ -190,13 +276,16 @@ pub(super) fn move_visual_vertical_in_tab(
         cur.block + 1
     };
 
-    let next_data = &doc.block(next_block).data;
-    let (next_indent, _) = block_content_insets(next_data, true);
+    let next_geom = resolve_hit_test_block_geom(&snap, next_block, &frame_typo, true);
+    let next_data = &snap.block(next_block).data;
     let next_proj = project_block_data(next_data, Some(0), |items| {
         resolve_citation_label(items, &labels)
     });
-    let next_typo = block_typography_for_hit_test(next_data, base_typo, measure, next_indent, true);
-    let next_laid = layout_engine.layout_projection_cached(&next_proj, &next_typo);
+    let next_raw_laid = layout_engine.layout_projection_cached(&next_proj, &next_geom.typo);
+    let next_laid = match next_geom.right_align_width {
+        Some(w) => Arc::new(right_align_paragraph(&next_raw_laid, w)),
+        None => next_raw_laid,
+    };
     let from_top = mv.delta > 0;
     let disp_target = next_laid.display_byte_on_edge_line(from_top, pref_x);
     let raw_target = next_proj.display_to_raw(disp_target);
@@ -357,6 +446,14 @@ fn find_hovered_block(
         return sticky_current;
     }
     let last_idx = view.visible_blocks.len().saturating_sub(1);
+    if let Some(exact) = view.visible_blocks.iter().enumerate().find_map(|(i, &br)| {
+        let extra_bot = if i == last_idx { 16.0 } else { 0.0 };
+        let in_x = pos.x >= br.x && pos.x <= br.x + br.width;
+        let in_y = pos.y >= br.y && pos.y < br.y + br.height + extra_bot;
+        (in_x && in_y).then_some(br)
+    }) {
+        return Some(exact);
+    }
     view.visible_blocks.iter().enumerate().find_map(|(i, &br)| {
         let extra_bot = if i == last_idx { 16.0 } else { 0.0 };
         let in_x = pos.x >= (br.x - 52.0).max(0.0) && pos.x <= br.x + br.width + 20.0;

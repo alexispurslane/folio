@@ -26,6 +26,7 @@ use crate::render_list::VisibleCitationRect;
 use crate::workspace::DocId;
 use folio_cite::{BookmarkCitation, CitationKind};
 use folio_core::{BlockFlagKind, BlockFlags, BlockType, CalloutKind, KeymapMode};
+use folio_spell::{ScriptLintKind, SpellIssueKind};
 use iced::widget::{
     Id, button, column, container, mouse_area, opaque, row, scrollable, space, stack, text,
 };
@@ -894,62 +895,7 @@ impl FolioApp {
         }
 
         if let Some(ref hit) = cm.spell_hit {
-            if hit.suggestions.is_empty() {
-                items = items.push(
-                    container(
-                        text("No spelling suggestions")
-                            .size(11.5)
-                            .color(kit::rgba(p.muted_ink)),
-                    )
-                    .padding([4, 10]),
-                );
-            } else {
-                for sugg in &hit.suggestions {
-                    let s_label = sugg.clone();
-                    let btn = button(
-                        row![
-                            text(s_label).size(12.0).color(kit::rgba(p.accent)),
-                            space::horizontal(),
-                            text("Replace").size(10.0).color(kit::rgba(p.muted_ink)),
-                        ]
-                        .align_y(Alignment::Center),
-                    )
-                    .width(Length::Fill)
-                    .padding([5, 10])
-                    .style(move |_, status| kit::menu_row_style(status, p))
-                    .on_press(Message::ApplySpellSuggestion {
-                        block: hit.block,
-                        raw_range: hit.raw_range.clone(),
-                        word: hit.word.clone(),
-                        replacement: sugg.clone(),
-                    });
-                    items = items.push(btn);
-                }
-            }
-            let add_btn = button(
-                text(format!("Add \"{}\" to dictionary", truncate(&hit.word, 18)))
-                    .size(11.5)
-                    .color(kit::rgba(p.ink)),
-            )
-            .width(Length::Fill)
-            .padding([5, 10])
-            .style(move |_, status| kit::menu_row_style(status, p))
-            .on_press(Message::AddWordToDictionary(hit.word.clone()));
-            let ignore_btn = button(
-                text("Ignore in session")
-                    .size(11.5)
-                    .color(kit::rgba(p.muted_ink)),
-            )
-            .width(Length::Fill)
-            .padding([5, 10])
-            .style(move |_, status| kit::menu_row_style(status, p))
-            .on_press(Message::IgnoreWordInSession(hit.word.clone()));
-
-            items = items
-                .push(kit::hairline_h(p.border))
-                .push(add_btn)
-                .push(ignore_btn)
-                .push(kit::hairline_h(p.border));
+            items = push_context_spell_hit_items(items, hit, p);
         }
 
         items = items
@@ -1219,4 +1165,111 @@ impl FolioApp {
             Message::CloseKillRingPicker,
         )
     }
+}
+
+fn context_spell_fix_button<'a>(
+    label: String,
+    action_tag: &'static str,
+    hit: &'a super::ContextSpellHit,
+    replacement: String,
+    p: crate::theme::ThemePalette,
+) -> Element<'a, Message> {
+    button(
+        row![
+            text(label).size(12.0).color(kit::rgba(p.accent)),
+            space::horizontal(),
+            text(action_tag).size(10.0).color(kit::rgba(p.muted_ink)),
+        ]
+        .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .padding([5, 10])
+    .style(move |_, status| kit::menu_row_style(status, p))
+    .on_press(Message::ApplySpellSuggestion {
+        block: hit.block,
+        raw_range: hit.raw_range.clone(),
+        word: hit.word.clone(),
+        replacement,
+    })
+    .into()
+}
+
+fn push_context_spell_hit_items<'a>(
+    mut items: iced::widget::Column<'a, Message>,
+    hit: &'a super::ContextSpellHit,
+    p: crate::theme::ThemePalette,
+) -> iced::widget::Column<'a, Message> {
+    if let SpellIssueKind::ScriptLint(lint) = hit.kind {
+        let warn_accent = p.callout_colors(CalloutKind::Warning).accent;
+        items = items.push(
+            container(text(lint.label()).size(11.0).color(kit::rgba(warn_accent))).padding([4, 10]),
+        );
+        if hit.suggestions.is_empty() {
+            items = items.push(
+                container(
+                    text(lint.description())
+                        .size(11.0)
+                        .color(kit::rgba(p.muted_ink)),
+                )
+                .padding([2, 10]),
+            );
+        } else {
+            for sugg in &hit.suggestions {
+                let label = match lint {
+                    ScriptLintKind::ConsecutiveSpaces => "Fix spacing".to_owned(),
+                    ScriptLintKind::SpeakerCasingDrift => {
+                        format!("Fix speaker cue ({})", truncate(sugg, 18))
+                    }
+                    _ => truncate(sugg, 22),
+                };
+                items = items.push(context_spell_fix_button(label, "Fix", hit, sugg.clone(), p));
+            }
+        }
+        return items.push(kit::hairline_h(p.border));
+    }
+
+    if hit.suggestions.is_empty() {
+        items = items.push(
+            container(
+                text("No spelling suggestions")
+                    .size(11.5)
+                    .color(kit::rgba(p.muted_ink)),
+            )
+            .padding([4, 10]),
+        );
+    } else {
+        for sugg in &hit.suggestions {
+            items = items.push(context_spell_fix_button(
+                sugg.clone(),
+                "Replace",
+                hit,
+                sugg.clone(),
+                p,
+            ));
+        }
+    }
+    let add_btn = button(
+        text(format!("Add \"{}\" to dictionary", truncate(&hit.word, 18)))
+            .size(11.5)
+            .color(kit::rgba(p.ink)),
+    )
+    .width(Length::Fill)
+    .padding([5, 10])
+    .style(move |_, status| kit::menu_row_style(status, p))
+    .on_press(Message::AddWordToDictionary(hit.word.clone()));
+    let ignore_btn = button(
+        text("Ignore in session")
+            .size(11.5)
+            .color(kit::rgba(p.muted_ink)),
+    )
+    .width(Length::Fill)
+    .padding([5, 10])
+    .style(move |_, status| kit::menu_row_style(status, p))
+    .on_press(Message::IgnoreWordInSession(hit.word.clone()));
+
+    items
+        .push(kit::hairline_h(p.border))
+        .push(add_btn)
+        .push(ignore_btn)
+        .push(kit::hairline_h(p.border))
 }

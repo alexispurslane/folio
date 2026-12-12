@@ -3,8 +3,8 @@
 
 use super::LiveTabModel;
 use crate::render_list::{
-    FrameCursorState, VisibleBlockRect, VisibleCitationRect, VisibleImageRect, VisibleLinkRect,
-    VisibleMetadataRect, VisibleVideoRect,
+    FocusFilter, FrameCursorState, VisibleBlockRect, VisibleCitationRect, VisibleImageRect,
+    VisibleLinkRect, VisibleMetadataRect, VisibleVideoRect,
 };
 use folio_core::SharedDocument;
 use folio_spell::ActiveWordGhost;
@@ -66,6 +66,7 @@ pub struct DocumentViewSnapshot {
     pub visible_links: Arc<[VisibleLinkRect]>,
     pub selected_blocks: BTreeSet<usize>,
     pub active_word_ghost: Option<ActiveWordGhost>,
+    pub focus_filter: FocusFilter,
     pub is_drag_selecting: bool,
     pub pending_link_press_pos: Option<iced::Point>,
     pub current_modifiers: keyboard::Modifiers,
@@ -148,6 +149,7 @@ impl LiveTabModel {
             visible_links: Arc::clone(&self.visible_links),
             selected_blocks: self.selected_blocks.clone(),
             active_word_ghost: self.active_word_ghost.clone(),
+            focus_filter: self.focus_filter.clone(),
             is_drag_selecting: self.drag_selection.is_some(),
             pending_link_press_pos: self.pending_link_click.as_ref().map(|(_, p)| *p),
             current_modifiers: self.current_modifiers,

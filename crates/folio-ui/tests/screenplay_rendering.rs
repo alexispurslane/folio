@@ -1,0 +1,947 @@
+use folio_core::{
+    BlockData, BlockFlags, BlockType, CalloutKind, DocPos, DocumentBuffer, EditorSession,
+    ScriptElementKind,
+};
+use folio_spell::{
+    PersonalDictionary, SharedSpellCache, SpellDictionary, SpellJob, SpellWorker,
+};
+use folio_typo::{
+    FontLibrary, GlyphAtlas, HeightConvergenceWorker, ParagraphLayoutEngine, RasterMode,
+    TypographyConfig, clamped_frame_typography, dual_dialogue_block_tree_height,
+    dual_dialogue_column_typography, dual_dialogue_pair_at, script_block_height,
+    script_block_typography, screenplay_page_body_height_px,
+};
+use folio_ui::app::{FolioBootConfig, Message, SettingsTab};
+use folio_ui::{
+    AppSettings, DocumentFrameParams, DocumentSignal, FocusDimmingMode, FocusFilter, FolioApp,
+    FrameRenderResources, PaletteCommandId, PaletteMessage, PaneSurface, PaperTheme,
+    SpellFrameParams, UiBlockCache, block_matches_focus_filter, build_document_frame,
+};
+use iced::Size;
+use iced_test::{Simulator, selector};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+use tempfile::TempDir;
+
+fn shared_fonts() -> FontLibrary {
+    static FONTS: OnceLock<FontLibrary> = OnceLock::new();
+    FONTS.get_or_init(FontLibrary::load_default).clone()
+}
+
+fn shared_spell_dict() -> Arc<SpellDictionary> {
+    static DICT: OnceLock<Arc<SpellDictionary>> = OnceLock::new();
+    Arc::clone(DICT.get_or_init(|| {
+        Arc::new(SpellDictionary::from_entries([
+            ("mara", 1),
+            ("walks", 1),
+            ("into", 1),
+            ("the", 1),
+            ("room", 1),
+            ("hello", 1),
+            ("world", 1),
+            ("quietly", 1),
+            ("dr", 1),
+        ]))
+    }))
+}
+
+fn base_frame_params(
+    viewport_width: f32,
+    viewport_height: f32,
+    scroll_y: f64,
+    show_page_breaks: bool,
+    focus_filter: FocusFilter,
+) -> DocumentFrameParams {
+    DocumentFrameParams {
+        viewport_width,
+        viewport_height,
+        scroll_y,
+        scale_factor: 1.0,
+        theme: PaperTheme::PaperLight,
+        surface: PaneSurface::Paper,
+        typo: TypographyConfig::default(),
+        raster_mode: RasterMode::Grayscale,
+        focus_dimming: FocusDimmingMode::Off,
+        focus_filter,
+        typewriter_scroll: false,
+        show_page_breaks,
+        ime_preedit: None,
+        show_caret: true,
+        drop_indicator_y: None,
+        dragging_block: None,
+        selected_blocks: BTreeSet::new(),
+        image_dimensions: HashMap::new(),
+        labels_epoch: 0,
+        spell: SpellFrameParams::default(),
+        search_highlights: None,
+    }
+}
+
+fn boot_app_with_blocks(dir: &TempDir, blocks: Vec<BlockData>) -> FolioApp {
+    let doc = DocumentBuffer::from_blocks(blocks);
+    let md = doc.to_markdown();
+    let path = dir.path().join("script.md");
+    std::fs::write(&path, md).expect("write script.md");
+    let (app, _) = FolioApp::boot_with_config(FolioBootConfig {
+        fonts: shared_fonts(),
+        spell_dict: shared_spell_dict(),
+        personal_dict: PersonalDictionary::default(),
+        cli_paths: vec![path],
+        settings_path: Some(dir.path().join("settings.json")),
+        citations_db_path: None,
+        enable_firefox_watcher: false,
+        load_sync_creds: false,
+    });
+    // Ensure buffer has exact heights settled after boot.
+    let _ = doc.block_count();
+    app
+}
+
+fn colors_close(a: [f32; 4], b: [f32; 4]) -> bool {
+    (a[0] - b[0]).abs() < 0.02
+        && (a[1] - b[1]).abs() < 0.02
+        && (a[2] - b[2]).abs() < 0.02
+        && (a[3] - b[3]).abs() < 0.02
+}
+
+#[test]
+fn mixed_prose_and_screenplay_render_with_courier_metrics_right_aligned_transition_and_worker_parity()
+{
+    let prose_text = "Normal prose paragraph stays in the user's configured article font.";
+    let mut pure_prose = DocumentBuffer::from_blocks(vec![BlockData::text(prose_text)]);
+    let mut mixed = DocumentBuffer::from_blocks(vec![
+        BlockData::text(prose_text),
+        BlockData::script(
+            ScriptElementKind::SceneHeading,
+            "int. coffee shop - day [ref](https://example.com/a) [@smith]",
+        ),
+        BlockData::script(ScriptElementKind::Action, "Steam curls above the espresso machine."),
+        BlockData::script(ScriptElementKind::Character, "mara (v.o.)"),
+        BlockData::script(ScriptElementKind::Parenthetical, "(quietly)"),
+        BlockData::script(ScriptElementKind::Dialogue, "We are out of time."),
+        BlockData::script(ScriptElementKind::Transition, "cut to:"),
+        BlockData::script(ScriptElementKind::Shot, "close on the watch"),
+    ]);
+
+    let mut layout = ParagraphLayoutEngine::new(shared_fonts());
+    let mut atlas = GlyphAtlas::new(2048, 2048);
+    let cache_a = UiBlockCache::new();
+    let cache_b = UiBlockCache::new();
+    let params = base_frame_params(1000.0, 1400.0, 0.0, false, FocusFilter::None);
+    let mut session = EditorSession::new();
+    session.cursor = DocPos::new(6, 0); // Caret at start of Transition block
+
+    let pure_frame = build_document_frame(
+        &mut pure_prose,
+        &session,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &cache_a,
+        },
+        &params,
+        |_| Some("(Smith, 2020)".to_owned()),
+    );
+    let mixed_frame = build_document_frame(
+        &mut mixed,
+        &session,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &cache_b,
+        },
+        &params,
+        |_| Some("(Smith, 2020)".to_owned()),
+    );
+
+    // 1. Prose block height and rect are completely unchanged next to screenplay blocks.
+    assert_eq!(mixed_frame.block_rects.len(), 8);
+    assert!(
+        (mixed_frame.block_rects[0].height - pure_frame.block_rects[0].height).abs() < 0.01,
+        "prose block height must not change when screenplay blocks exist"
+    );
+
+    // 2. Screenplay blocks carry exact Courier Prime indents and top spacing.
+    let frame_typo = clamped_frame_typography(&params.typo, params.viewport_width);
+    let (_, sh_metrics) = script_block_typography(&frame_typo, ScriptElementKind::SceneHeading);
+    let (_, char_metrics) = script_block_typography(&frame_typo, ScriptElementKind::Character);
+    let (_, par_metrics) = script_block_typography(&frame_typo, ScriptElementKind::Parenthetical);
+    let (_, dlg_metrics) = script_block_typography(&frame_typo, ScriptElementKind::Dialogue);
+    assert!(
+        (mixed_frame.block_rects[1].content_top_pad_y - sh_metrics.top_spacing_px).abs() < 0.01,
+        "SceneHeading must apply 2-line top spacing"
+    );
+    assert!(
+        (mixed_frame.block_rects[3].content_indent_x - char_metrics.left_indent_px).abs() < 0.01,
+        "Character must indent by left_indent_px"
+    );
+    assert!(
+        (mixed_frame.block_rects[4].content_indent_x - par_metrics.left_indent_px).abs() < 0.01,
+        "Parenthetical must indent by left_indent_px"
+    );
+    assert!(
+        (mixed_frame.block_rects[5].content_indent_x - dlg_metrics.left_indent_px).abs() < 0.01,
+        "Dialogue must indent by left_indent_px"
+    );
+
+    // 3. Inline link URL and citation rect preserved inside uppercase SceneHeading.
+    assert_eq!(mixed_frame.link_rects.len(), 1);
+    assert_eq!(mixed_frame.link_rects[0].target, "https://example.com/a");
+    assert_eq!(mixed_frame.citation_rects.len(), 1);
+    assert_eq!(mixed_frame.citation_rects[0].keys, vec!["smith"]);
+
+    // 4. Transition caret sits right-aligned near the right margin, not at margin_x.
+    let trans_rect = mixed_frame.block_rects[6];
+    let right_edge = trans_rect.x + trans_rect.width;
+    assert!(
+        mixed_frame.caret_viewport_rect.x > trans_rect.x + trans_rect.width * 0.5,
+        "Transition caret at byte 0 must be right-aligned (caret_x={}, block=[{}, {}])",
+        mixed_frame.caret_viewport_rect.x,
+        trans_rect.x,
+        right_edge
+    );
+
+    // 5. Exact height parity with HeightConvergenceWorker across every block.
+    let worker = HeightConvergenceWorker::spawn();
+    let fresh_doc = mixed.clone();
+    worker.submit_job(folio_typo::ConvergenceJob {
+        doc_id: 1,
+        snapshot: fresh_doc.snapshot(),
+        config: frame_typo,
+        citation_labels: Arc::new(HashMap::from([(
+            "smith".to_owned(),
+            "(Smith, 2020)".to_owned(),
+        )])),
+        labels_epoch: 1,
+        scope: folio_typo::ConvergenceScope::AllBlocks,
+        viewport_center: 0,
+    });
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut worker_heights: HashMap<usize, f32> = HashMap::new();
+    while worker_heights.len() < fresh_doc.block_count() && Instant::now() < deadline {
+        for m in worker.drain_ready() {
+            worker_heights.insert(m.block_idx, m.height_px);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(worker_heights.len(), fresh_doc.block_count());
+    for br in &mixed_frame.block_rects {
+        let wh = worker_heights[&br.block_idx];
+        assert!(
+            (br.height - wh).abs() < 0.05,
+            "block {} height mismatch: render={} vs worker={}",
+            br.block_idx,
+            br.height,
+            wh
+        );
+    }
+}
+
+fn dual_dialogue_fixture_blocks() -> Vec<BlockData> {
+    vec![
+        BlockData::script(ScriptElementKind::SceneHeading, "INT. STUDIO - NIGHT"),
+        BlockData::script(ScriptElementKind::Character, "MARA"),
+        BlockData::script(ScriptElementKind::Parenthetical, "(laughing)"),
+        BlockData::script(
+            ScriptElementKind::Dialogue,
+            "You always interrupt right in the middle of my sentence.",
+        ),
+        BlockData::script_dual_character("JONAH"),
+        BlockData::script(
+            ScriptElementKind::Dialogue,
+            "Only when you are about to say something brilliantly wrong and take three lines to finish it.",
+        ),
+        BlockData::script(ScriptElementKind::Action, "Both freeze as the door opens."),
+        // Unpaired dual character after Action must fall back cleanly to single-column rendering.
+        BlockData::script_dual_character("SOLO"),
+        BlockData::script(ScriptElementKind::Dialogue, "Standing alone."),
+    ]
+}
+
+#[test]
+fn dual_dialogue_renders_side_by_side_with_tree_height_parity_and_unpaired_fallback() {
+    let blocks = dual_dialogue_fixture_blocks();
+    let mut doc = DocumentBuffer::from_blocks(blocks);
+    let mut layout = ParagraphLayoutEngine::new(shared_fonts());
+    let mut atlas = GlyphAtlas::new(2048, 2048);
+    let cache = UiBlockCache::new();
+    let params = base_frame_params(1000.0, 1200.0, 0.0, false, FocusFilter::None);
+    let session = EditorSession::new();
+
+    let frame = build_document_frame(
+        &mut doc,
+        &session,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &cache,
+        },
+        &params,
+        |_| None,
+    );
+
+    let r_mara = frame.block_rects.iter().find(|r| r.block_idx == 1).unwrap();
+    let r_mara_dlg = frame.block_rects.iter().find(|r| r.block_idx == 3).unwrap();
+    let r_jonah = frame.block_rects.iter().find(|r| r.block_idx == 4).unwrap();
+    let r_jonah_dlg = frame.block_rects.iter().find(|r| r.block_idx == 5).unwrap();
+    let r_after = frame.block_rects.iter().find(|r| r.block_idx == 6).unwrap();
+    let r_solo = frame.block_rects.iter().find(|r| r.block_idx == 7).unwrap();
+
+    // Left and right turns share the same top Y and sit side by side without overlapping in X.
+    assert!((r_mara.y - r_jonah.y).abs() < 0.01);
+    assert!(r_mara.x + r_mara.width < r_jonah.x);
+
+    // Block after Dual Dialogue starts at pair_top + max(left_total, right_total).
+    let left_total = (r_mara_dlg.y + r_mara_dlg.height) - r_mara.y;
+    let right_total = (r_jonah_dlg.y + r_jonah_dlg.height) - r_jonah.y;
+    let expected_after_y = r_mara.y + left_total.max(right_total);
+    assert!((r_after.y - expected_after_y).abs() < 0.1);
+
+    // BlockSumTree height attribution matches `dual_dialogue_block_tree_height`.
+    let snap = doc.snapshot();
+    let pair = dual_dialogue_pair_at(&snap, 1).expect("pair at 1");
+    let frame_typo = clamped_frame_typography(&params.typo, params.viewport_width);
+    let measure_col = |layout: &mut ParagraphLayoutEngine, i: usize| -> f32 {
+        let k = doc.block(i).data.script_kind().unwrap();
+        let (t, _) = dual_dialogue_column_typography(&frame_typo, k);
+        let p = folio_core::project_block_data(&doc.block(i).data, None, |_| None);
+        let l = layout.layout_projection(&p, &t);
+        script_block_height(k, &l, t.font_size_px)
+    };
+    let left_h: Vec<f32> = pair
+        .left_range
+        .clone()
+        .map(|i| measure_col(&mut layout, i))
+        .collect();
+    let right_h: Vec<f32> = pair
+        .right_range
+        .clone()
+        .map(|i| measure_col(&mut layout, i))
+        .collect();
+    for idx in pair.full_range() {
+        let exp = dual_dialogue_block_tree_height(&pair, idx, &left_h, &right_h);
+        assert!((doc.block(idx).height() - exp).abs() < 0.05);
+    }
+
+    // Unpaired dual character `SOLO` renders at full single-column measure.
+    assert!((r_solo.width - frame_typo.measure_px).abs() < 0.5);
+}
+
+#[test]
+fn dual_dialogue_backs_up_partial_top_scroll_and_hits_left_vs_right_column_accurately() {
+    let blocks = dual_dialogue_fixture_blocks();
+    let mut tall_doc = DocumentBuffer::from_blocks(blocks.clone());
+    for i in 0..20 {
+        let end = tall_doc.block_count();
+        tall_doc.insert_block(
+            end,
+            BlockData::script(ScriptElementKind::Action, format!("Trailing beat {i}.")),
+            DocPos::new(0, 0),
+        );
+    }
+    let mut layout = ParagraphLayoutEngine::new(shared_fonts());
+    let mut atlas = GlyphAtlas::new(2048, 2048);
+    let cache = UiBlockCache::new();
+    let session = EditorSession::new();
+    let full_params = base_frame_params(1000.0, 1200.0, 0.0, false, FocusFilter::None);
+    let _ = build_document_frame(
+        &mut tall_doc,
+        &session,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &cache,
+        },
+        &full_params,
+        |_| None,
+    );
+
+    let mid_pair_scroll =
+        tall_doc.block_y_offset(2) + f64::from(folio_ui::DOCUMENT_TOP_PADDING_PX) + 5.0;
+    let scrolled_params = base_frame_params(1000.0, 220.0, mid_pair_scroll, false, FocusFilter::None);
+    let scrolled = build_document_frame(
+        &mut tall_doc,
+        &session,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &cache,
+        },
+        &scrolled_params,
+        |_| None,
+    );
+    assert_eq!(scrolled.visible_blocks.start, 1);
+    assert!(scrolled.block_rects.iter().any(|r| r.block_idx == 4));
+
+    // 2D hit-testing via FolioApp LeftPressed hits left vs right column accurately.
+    let dir = TempDir::new().expect("tempdir");
+    let mut app = boot_app_with_blocks(&dir, blocks);
+    let pane_id = app.workspace.focused_pane;
+    let rendered = app
+        .render_pane_frame(pane_id, 1000.0, 1200.0)
+        .expect("rendered frame");
+    let left_dlg = rendered
+        .block_rects
+        .iter()
+        .find(|r| r.block_idx == 3)
+        .copied()
+        .unwrap();
+    let right_dlg = rendered
+        .block_rects
+        .iter()
+        .find(|r| r.block_idx == 5)
+        .copied()
+        .unwrap();
+    app.set_visible_blocks_for_tests(rendered.block_rects, 1000.0, 1200.0);
+
+    let _ = app.update(Message::Document(DocumentSignal::LeftPressed {
+        pane_id: pane_id.0,
+        local_x: right_dlg.x + 15.0,
+        local_y: right_dlg.y + 10.0,
+        viewport_width: 1000.0,
+    }));
+    let tab_id = app.workspace.active_tab_of(pane_id).unwrap().tab_id;
+    assert_eq!(app.tab_models[&tab_id].session.cursor.block, 5);
+
+    let _ = app.update(Message::Document(DocumentSignal::LeftPressed {
+        pane_id: pane_id.0,
+        local_x: left_dlg.x + 15.0,
+        local_y: left_dlg.y + 10.0,
+        viewport_width: 1000.0,
+    }));
+    assert_eq!(app.tab_models[&tab_id].session.cursor.block, 3);
+}
+
+#[test]
+fn omitted_blocks_render_dimmed_and_do_not_advance_soft_page_breaks() {
+    let mut blocks = Vec::new();
+    for i in 0..80 {
+        blocks.push(BlockData::script(
+            ScriptElementKind::Action,
+            format!("Action beat {i} advancing across the warehouse floor."),
+        ));
+    }
+    let mut doc = DocumentBuffer::from_blocks(blocks);
+    let mut layout = ParagraphLayoutEngine::new(shared_fonts());
+    let mut atlas = GlyphAtlas::new(2048, 2048);
+    let cache = UiBlockCache::new();
+    let session = EditorSession::new();
+    let params = base_frame_params(1000.0, 4000.0, 0.0, true, FocusFilter::None);
+
+    // Pass 1: settle measured heights and capture page breaks with no omitted blocks.
+    let _ = build_document_frame(
+        &mut doc,
+        &session,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &cache,
+        },
+        &params,
+        |_| None,
+    );
+    let frame_all = build_document_frame(
+        &mut doc,
+        &session,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &cache,
+        },
+        &params,
+        |_| None,
+    );
+
+    let frame_typo = clamped_frame_typography(&params.typo, params.viewport_width);
+    let page_h = f64::from(screenplay_page_body_height_px(&frame_typo));
+    let expected_pages = ((doc.total_height() / page_h).floor() as usize).max(1);
+    assert!(
+        frame_all.page_breaks.len() >= 2,
+        "expected >= 2 soft page breaks across 80 screenplay action blocks, got {:?}",
+        frame_all.page_breaks
+    );
+    assert_eq!(frame_all.page_breaks[0].0, 2, "first page break must be Page 2");
+    assert_eq!(frame_all.page_breaks[1].0, 3, "second page break must be Page 3");
+    assert_eq!(frame_all.page_breaks.len(), expected_pages);
+
+    // Now flag the first 40 blocks as Omitted:
+    // 1. Omitted blocks must NOT advance the page counter, so fewer page breaks appear!
+    // 2. Omitted block glyphs must render in `palette.dimmed_ink`.
+    for i in 0..40 {
+        let cur = session.cursor;
+        doc.set_block_flag(i, BlockFlags::OMITTED, cur);
+    }
+    let frame_omitted = build_document_frame(
+        &mut doc,
+        &session,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &cache,
+        },
+        &params,
+        |_| None,
+    );
+    assert!(
+        frame_omitted.page_breaks.len() < frame_all.page_breaks.len(),
+        "omitting 40 blocks must reduce soft page breaks ({} vs {})",
+        frame_omitted.page_breaks.len(),
+        frame_all.page_breaks.len()
+    );
+    // And Page 2 must now sit strictly below block 39 (the last omitted block)!
+    let blk39 = frame_omitted
+        .block_rects
+        .iter()
+        .find(|r| r.block_idx == 39)
+        .unwrap();
+    assert!(
+        frame_omitted.page_breaks[0].1 >= blk39.y + blk39.height - 1.0,
+        "Page 2 hairline ({}) must not fire inside omitted blocks (block 39 bottom = {})",
+        frame_omitted.page_breaks[0].1,
+        blk39.y + blk39.height
+    );
+
+    let palette = PaperTheme::PaperLight.palette();
+    let blk1 = frame_omitted
+        .block_rects
+        .iter()
+        .find(|r| r.block_idx == 1)
+        .unwrap();
+    let blk1_glyphs: Vec<_> = frame_omitted
+        .quads
+        .iter()
+        .filter(|q| {
+            (q.kind == 1 || q.kind == 2)
+                && q.pos_size[1] >= blk1.y
+                && q.pos_size[1] < blk1.y + blk1.height
+        })
+        .collect();
+    assert!(!blk1_glyphs.is_empty(), "omitted block 1 must emit glyphs");
+    assert!(
+        blk1_glyphs
+            .iter()
+            .all(|q| colors_close(q.fg_color, palette.dimmed_ink)),
+        "omitted block glyphs must render in dimmed_ink"
+    );
+}
+
+fn speaker_focus_fixture_blocks() -> Vec<BlockData> {
+    vec![
+        BlockData::script(ScriptElementKind::SceneHeading, "INT. LAB - DAY"),
+        BlockData::script(ScriptElementKind::Action, "Monitors flicker."),
+        BlockData::script(ScriptElementKind::Character, "MARA (V.O.)"),
+        BlockData::script(ScriptElementKind::Parenthetical, "(softly)"),
+        BlockData::script(ScriptElementKind::Dialogue, "First line from Mara."),
+        BlockData::script(ScriptElementKind::Character, "JONAH"),
+        BlockData::script(ScriptElementKind::Dialogue, "Jonah interrupts."),
+        BlockData::script(ScriptElementKind::Character, "MARA (CONT'D)"),
+        BlockData::script(ScriptElementKind::Dialogue, "Second line from Mara."),
+    ]
+}
+
+fn click_simulator_id(app: &mut FolioApp, id: &'static str) {
+    let mut ui = Simulator::with_size(
+        iced::Settings::default(),
+        Size::new(1280.0, 800.0),
+        app.view(),
+    );
+    assert!(ui.find(selector::id(id)).is_ok(), "missing widget id {id}");
+    let _ = ui.click(selector::id(id));
+    let msgs: Vec<Message> = ui.into_messages().collect();
+    for m in msgs {
+        let _ = app.update(m);
+    }
+}
+
+#[test]
+fn speaker_focus_pass_dims_non_matching_blocks() {
+    let mut doc = DocumentBuffer::from_blocks(speaker_focus_fixture_blocks());
+    let snap = doc.snapshot();
+    let filter = FocusFilter::Speaker {
+        canonical_name: "MARA".to_owned(),
+    };
+
+    for (idx, expected) in [
+        (0, false),
+        (1, false),
+        (2, true),
+        (3, true),
+        (4, true),
+        (5, false),
+        (6, false),
+        (7, true),
+        (8, true),
+    ] {
+        assert_eq!(block_matches_focus_filter(&snap, idx, &filter), expected);
+    }
+
+    let mut layout = ParagraphLayoutEngine::new(shared_fonts());
+    let mut atlas = GlyphAtlas::new(2048, 2048);
+    let cache = UiBlockCache::new();
+    let session = EditorSession::new();
+    let params = base_frame_params(1000.0, 1200.0, 0.0, false, filter);
+    let frame = build_document_frame(
+        &mut doc,
+        &session,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &cache,
+        },
+        &params,
+        |_| None,
+    );
+    let palette = PaperTheme::PaperLight.palette();
+    let mara_dlg = frame.block_rects.iter().find(|r| r.block_idx == 4).unwrap();
+    let jonah_dlg = frame.block_rects.iter().find(|r| r.block_idx == 6).unwrap();
+
+    let glyphs_in = |r: &folio_ui::VisibleBlockRect| {
+        frame
+            .quads
+            .iter()
+            .filter(|q| {
+                (q.kind == 1 || q.kind == 2)
+                    && q.pos_size[1] >= r.y
+                    && q.pos_size[1] < r.y + r.height
+            })
+            .collect::<Vec<_>>()
+    };
+    let mara_glyphs = glyphs_in(mara_dlg);
+    let jonah_glyphs = glyphs_in(jonah_dlg);
+    assert!(!mara_glyphs.is_empty() && !jonah_glyphs.is_empty());
+    assert!(mara_glyphs.iter().all(|q| colors_close(q.fg_color, palette.ink)));
+    assert!(
+        jonah_glyphs
+            .iter()
+            .all(|q| colors_close(q.fg_color, palette.dimmed_ink))
+    );
+}
+
+#[test]
+fn speaker_focus_stepper_bar_and_palette_commands_navigate_and_clear() {
+    let filter = FocusFilter::Speaker {
+        canonical_name: "MARA".to_owned(),
+    };
+    let dir = TempDir::new().expect("tempdir");
+    let mut app = boot_app_with_blocks(&dir, speaker_focus_fixture_blocks());
+    let pane_id = app.workspace.focused_pane;
+    let tab_id = app.workspace.active_tab_of(pane_id).unwrap().tab_id;
+    app.tab_models.get_mut(&tab_id).unwrap().session.cursor = DocPos::new(4, 0);
+
+    let _ = app.update(Message::Palette(PaletteMessage::Execute(
+        PaletteCommandId::FocusSpeakerAtCaret,
+    )));
+    assert_eq!(app.tab_models[&tab_id].focus_filter, filter);
+
+    {
+        let mut ui = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(ui.find(selector::id("focus-filter-bar")).is_ok());
+    }
+    click_simulator_id(&mut app, "focus-filter-next");
+    assert!(matches!(app.tab_models[&tab_id].session.cursor.block, 7 | 8));
+
+    click_simulator_id(&mut app, "focus-filter-prev");
+    assert!(matches!(app.tab_models[&tab_id].session.cursor.block, 2..=4));
+
+    click_simulator_id(&mut app, "focus-filter-clear");
+    assert_eq!(app.tab_models[&tab_id].focus_filter, FocusFilter::None);
+
+    let _ = app.update(Message::SetFocusFilter(filter));
+    let _ = app.update(Message::Palette(PaletteMessage::Execute(
+        PaletteCommandId::ClearFocusFilter,
+    )));
+    assert_eq!(app.tab_models[&tab_id].focus_filter, FocusFilter::None);
+}
+
+#[test]
+fn script_lints_emit_warning_colored_wavy_underlines_and_right_click_quick_fix_applies() {
+    let blocks = vec![
+        // Block 0: prose misspelling ("zzztypo") -> red spell_error underline
+        BlockData::text("hello zzztypo world"),
+        // Block 1: screenplay consecutive spaces ("  ") -> amber warning underline with quick_fix " "
+        BlockData::script(ScriptElementKind::Action, "Mara  walks into the room."),
+    ];
+    let mut doc = DocumentBuffer::from_blocks(blocks.clone());
+    let spell_cache = Arc::new(SharedSpellCache::new());
+    let worker = SpellWorker::spawn(shared_spell_dict(), Arc::clone(&spell_cache));
+    worker.submit(SpellJob {
+        snapshot: doc.snapshot(),
+        viewport_blocks: 0..doc.block_count(),
+        dict_epoch: 1,
+        personal: Arc::new(HashSet::new()),
+        session_ignore: Arc::new(HashSet::new()),
+        cited_authors: Arc::new(HashSet::new()),
+        enabled: true,
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while worker.has_pending_work() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let mut layout = ParagraphLayoutEngine::new(shared_fonts());
+    let mut atlas = GlyphAtlas::new(2048, 2048);
+    let cache = UiBlockCache::new();
+    let mut session = EditorSession::new();
+    session.cursor = DocPos::new(0, 0); // Caret away from both issues
+
+    let mut params = base_frame_params(1000.0, 900.0, 0.0, false, FocusFilter::None);
+    params.spell = SpellFrameParams {
+        cache: Some(Arc::clone(&spell_cache)),
+        dict_epoch: 1,
+        enabled: true,
+        focused_issue: None,
+        active_ghost: None,
+    };
+    let frame = build_document_frame(
+        &mut doc,
+        &session,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &cache,
+        },
+        &params,
+        |_| None,
+    );
+
+    let palette = PaperTheme::PaperLight.palette();
+    let warning_color = palette.callout_colors(CalloutKind::Warning).accent;
+    let wavy: Vec<_> = frame.quads.iter().filter(|q| q.kind == 3).collect();
+    assert!(
+        wavy.iter().any(|q| colors_close(q.fg_color, palette.spell_error)),
+        "spelling error must emit red spell_error wavy underline"
+    );
+    assert!(
+        wavy.iter().any(|q| colors_close(q.fg_color, warning_color)),
+        "script lint must emit warning-accent wavy underline (got {:?})",
+        wavy.iter().map(|q| q.fg_color).collect::<Vec<_>>()
+    );
+
+    // Right-click on the double-space lint inside FolioApp surfaces quick-fix without "Add to dictionary"
+    // and applying it collapses the double space to a single space.
+    let dir = TempDir::new().expect("tempdir");
+    let mut app = boot_app_with_blocks(&dir, blocks);
+    let pane_id = app.workspace.focused_pane;
+    let tab_id = app.workspace.active_tab_of(pane_id).unwrap().tab_id;
+    let deadline2 = Instant::now() + Duration::from_secs(2);
+    while app.services.spell_worker.has_pending_work() && Instant::now() < deadline2 {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let _ = app.update(Message::Document(DocumentSignal::ContextMenuRequested {
+        pane_id: pane_id.0,
+        window_x: 200.0,
+        window_y: 200.0,
+        has_selection: false,
+        click_pos: DocPos::new(1, 5), // inside "  " at bytes 4..6 of "Mara  walks..."
+    }));
+
+    {
+        let mut ui = Simulator::with_size(iced::Settings::default(), Size::new(1280.0, 800.0), app.view());
+        assert!(
+            ui.find("Add \"  \" to dictionary").is_err(),
+            "script lints must never offer 'Add to dictionary'"
+        );
+        let clicked = ui
+            .click("Fix spacing")
+            .or_else(|_| ui.click("Single space"));
+        assert!(
+            clicked.is_ok(),
+            "right-click context menu must expose quick-fix action for script lint"
+        );
+        let msgs: Vec<Message> = ui.into_messages().collect();
+        for m in msgs {
+            let _ = app.update(m);
+        }
+    }
+
+    let text_after = app.tab_models[&tab_id]
+        .doc
+        .read(|d| d.block_text(1).into_owned());
+    assert_eq!(
+        text_after, "Mara walks into the room.",
+        "quick-fix must collapse consecutive spaces cleanly"
+    );
+}
+
+#[test]
+fn show_page_breaks_round_trips_flat_json_and_toggles_via_settings_writing_ui() {
+    let dir = TempDir::new().expect("tempdir");
+    let settings_path = dir.path().join("settings.json");
+
+    let mut settings = AppSettings::default();
+    assert!(!settings.canvas_guides.show_page_breaks);
+    settings.canvas_guides.show_page_breaks = true;
+    settings.save_to_path(&settings_path).expect("save settings");
+
+    let raw_json = std::fs::read_to_string(&settings_path).expect("read settings json");
+    let parsed: serde_json::Value = serde_json::from_str(&raw_json).expect("valid json");
+    assert_eq!(
+        parsed.get("show_page_breaks"),
+        Some(&serde_json::Value::Bool(true)),
+        "show_page_breaks must serialize flat at top level of settings.json"
+    );
+
+    let reloaded = AppSettings::load_from_path(&settings_path);
+    assert!(reloaded.canvas_guides.show_page_breaks);
+
+    // Toggle via Settings > Writing checkbox and Command Palette inside FolioApp.
+    let mut app = boot_app_with_blocks(
+        &dir,
+        vec![BlockData::script(ScriptElementKind::Action, "Fade in.")],
+    );
+    let _ = app.update(Message::SetShowPageBreaks(false));
+    assert!(!app.settings.canvas_guides.show_page_breaks);
+
+    let _ = app.update(Message::OpenSettingsTab(SettingsTab::Writing));
+    {
+        let mut ui = Simulator::with_size(iced::Settings::default(), Size::new(1280.0, 800.0), app.view());
+        assert!(
+            ui.find(selector::id("settings-show-page-breaks")).is_ok(),
+            "Settings > Writing must render settings-show-page-breaks checkbox"
+        );
+        let _ = ui.click("Show soft page breaks");
+        let msgs: Vec<Message> = ui.into_messages().collect();
+        for m in msgs {
+            let _ = app.update(m);
+        }
+    }
+    assert!(
+        app.settings.canvas_guides.show_page_breaks,
+        "clicking Show soft page breaks checkbox must enable show_page_breaks"
+    );
+
+    let _ = app.update(Message::Palette(PaletteMessage::Execute(
+        PaletteCommandId::TogglePageBreaks,
+    )));
+    assert!(
+        !app.settings.canvas_guides.show_page_breaks,
+        "TogglePageBreaks command palette action must toggle show_page_breaks back off"
+    );
+    assert_eq!(BlockType::SceneHeading.display_name(), "Scene Heading");
+}
+
+#[test]
+fn flag_focus_filter_non_dialogue_speaker_toast_and_transition_hit_test_work() {
+    let blocks = vec![
+        BlockData::script(ScriptElementKind::Action, "Opening beat."),
+        BlockData::script(ScriptElementKind::Transition, "CUT TO:"),
+        BlockData::script(ScriptElementKind::Action, "Second beat."),
+    ];
+    let dir = TempDir::new().expect("tempdir");
+    let mut app = boot_app_with_blocks(&dir, blocks);
+    let pane_id = app.workspace.focused_pane;
+    let tab_id = app.workspace.active_tab_of(pane_id).unwrap().tab_id;
+
+    // 1. FocusSpeakerAtCaret on Action leaves focus_filter None and sets a quiet toast.
+    app.tab_models.get_mut(&tab_id).unwrap().session.cursor = DocPos::new(0, 0);
+    let _ = app.update(Message::FocusSpeakerAtCaret);
+    assert_eq!(app.tab_models[&tab_id].focus_filter, FocusFilter::None);
+
+    // 2. FocusFilter::Flags isolates Todo-flagged blocks and steps to them.
+    app.tab_models[&tab_id]
+        .doc
+        .edit(folio_core::EditOrigin::User, |d| {
+            d.set_block_flag(2, BlockFlags::TODO, DocPos::new(0, 0));
+        });
+    let snap = app.tab_models[&tab_id].doc.snapshot();
+    let flag_filter = FocusFilter::Flags(BlockFlags::TODO);
+    assert!(!block_matches_focus_filter(&snap, 0, &flag_filter));
+    assert!(!block_matches_focus_filter(&snap, 1, &flag_filter));
+    assert!(block_matches_focus_filter(&snap, 2, &flag_filter));
+
+    let _ = app.update(Message::SetFocusFilter(flag_filter));
+    let _ = app.update(Message::StepFocusFilter(1));
+    assert_eq!(app.tab_models[&tab_id].session.cursor.block, 2);
+
+    // 3. Right-aligned Transition hit-testing: clicking at the right edge places caret at end (`7`),
+    // while clicking far left places caret at `0`.
+    let _ = app.update(Message::ClearFocusFilter);
+    let rendered = app
+        .render_pane_frame(pane_id, 1000.0, 800.0)
+        .expect("rendered");
+    let trans_rect = rendered
+        .block_rects
+        .iter()
+        .find(|r| r.block_idx == 1)
+        .copied()
+        .unwrap();
+    app.set_visible_blocks_for_tests(rendered.block_rects, 1000.0, 800.0);
+
+    let _ = app.update(Message::Document(DocumentSignal::LeftPressed {
+        pane_id: pane_id.0,
+        local_x: trans_rect.x + trans_rect.width - 1.0,
+        local_y: trans_rect.y + trans_rect.content_top_pad_y + 8.0,
+        viewport_width: 1000.0,
+    }));
+    assert_eq!(app.tab_models[&tab_id].session.cursor, DocPos::new(1, 7));
+
+    let _ = app.update(Message::Document(DocumentSignal::LeftPressed {
+        pane_id: pane_id.0,
+        local_x: trans_rect.x + 10.0,
+        local_y: trans_rect.y + trans_rect.content_top_pad_y + 8.0,
+        viewport_width: 1000.0,
+    }));
+    assert_eq!(app.tab_models[&tab_id].session.cursor, DocPos::new(1, 0));
+}
+
+#[test]
+fn spelling_drawer_shows_script_lint_badge_and_quick_fix_without_dictionary_buttons() {
+    let blocks = vec![
+        BlockData::script(ScriptElementKind::Character, "DR. MARA"),
+        BlockData::script(ScriptElementKind::Dialogue, "Hello."),
+        BlockData::script(ScriptElementKind::Character, "DR MARA"),
+        BlockData::script(ScriptElementKind::Dialogue, "World."),
+    ];
+    let dir = TempDir::new().expect("tempdir");
+    let mut app = boot_app_with_blocks(&dir, blocks);
+    let pane_id = app.workspace.focused_pane;
+    let tab_id = app.workspace.active_tab_of(pane_id).unwrap().tab_id;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while app.services.spell_worker.has_pending_work() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let _ = app.update(Message::SelectLeftDrawer(folio_ui::LeftDrawer::Spelling));
+    {
+        let mut ui = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(
+            ui.find("Speaker casing drift").is_ok(),
+            "Spelling drawer must display ScriptLintKind::SpeakerCasingDrift label"
+        );
+        assert!(
+            ui.find("Add").is_err(),
+            "Spelling drawer must not show 'Add' to dictionary for a script lint"
+        );
+        let _ = ui.click(selector::id("spelling-fix-focused"));
+        let msgs: Vec<Message> = ui.into_messages().collect();
+        for m in msgs {
+            let _ = app.update(m);
+        }
+    }
+    let fixed_cue = app.tab_models[&tab_id]
+        .doc
+        .read(|d| d.block_text(2).into_owned());
+    assert_eq!(
+        fixed_cue, "DR. MARA",
+        "AutoCorrectFocusedIssue must apply ScriptLint quick_fix"
+    );
+}

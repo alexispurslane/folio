@@ -284,9 +284,9 @@ pub struct DisplayProjection {
     pub runs: Vec<StyledRun>,
     pub citations: Vec<ProjectedCitationSpan>,
     pub links: Vec<ProjectedLinkSpan>,
-    raw_len: usize,
+    pub(crate) raw_len: usize,
     /// Monotonic mapping segments `(raw_range, display_range)`.
-    segments: Vec<(Range<usize>, Range<usize>)>,
+    pub(crate) segments: Vec<(Range<usize>, Range<usize>)>,
 }
 
 impl DisplayProjection {
@@ -592,11 +592,9 @@ where
         | BlockData::Callout { .. }
         | BlockData::Script { .. } => {
             let text = data.editable_text();
-            let parsed = ParsedBlock {
-                kind: BlockKind::Paragraph,
-                inlines: parse_inlines(&text, 0),
-            };
-            project_block(&text, &parsed, cursor_in_block, resolve_citation)
+            let parsed = ParsedBlock { kind: BlockKind::Paragraph, inlines: parse_inlines(&text, 0) };
+            let proj = project_block(&text, &parsed, cursor_in_block, resolve_citation);
+            crate::document::script_md::apply_script_projection(data.script_kind(), &text, &parsed.inlines, proj)
         }
     }
 }

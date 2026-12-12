@@ -900,11 +900,26 @@ pub fn match_stepper<'a, Message: Clone + 'a>(
     on_next: Message,
     p: ThemePalette,
 ) -> Element<'a, Message> {
+    match_stepper_with_ids(
+        (current_1based, total),
+        (on_prev, on_next),
+        ("match-step-prev", "match-step-next"),
+        p,
+    )
+}
+
+/// Shared compact chevron stepper with caller-supplied stable semantic widget IDs `(prev_id, next_id)`.
+pub fn match_stepper_with_ids<'a, Message: Clone + 'a>(
+    counts: (usize, usize),
+    actions: (Message, Message),
+    ids: (&'static str, &'static str),
+    p: ThemePalette,
+) -> Element<'a, Message> {
+    let (current_1based, total) = counts;
+    let (on_prev, on_next) = actions;
+    let (prev_id, next_id) = ids;
     row![
-        with_id(
-            "match-step-prev",
-            icon_step_button(icons::CHEVRON_UP_SVG, on_prev, p),
-        ),
+        with_id(prev_id, icon_step_button(icons::CHEVRON_UP_SVG, on_prev, p)),
         container(
             text(format!("{current_1based} / {total}"))
                 .size(12.0)
@@ -912,10 +927,7 @@ pub fn match_stepper<'a, Message: Clone + 'a>(
                 .color(rgba(p.ink)),
         )
         .padding([0, 6]),
-        with_id(
-            "match-step-next",
-            icon_step_button(icons::CHEVRON_DOWN_SVG, on_next, p),
-        ),
+        with_id(next_id, icon_step_button(icons::CHEVRON_DOWN_SVG, on_next, p)),
     ]
     .spacing(2)
     .align_y(Alignment::Center)

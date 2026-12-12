@@ -2,7 +2,7 @@
 //! inline code pills, and pixel-accurate range highlights.
 
 use crate::theme::ThemePalette;
-use folio_core::{BlockData, CitationToken, DisplayProjection, project_block_data};
+use folio_core::{BlockData, CalloutKind, CitationToken, DisplayProjection, project_block_data};
 use folio_spell::{GhostKind, SpellSpan};
 use folio_typo::{
     BlockCacheKey, BlockCacheLookup, FullBlockPayload, GlyphAtlas, MathLayoutEngine,
@@ -16,6 +16,7 @@ use super::decorations::{
     append_shifted_cached_quads, choose_glyph_color, emit_active_word_ghost, emit_spell_underlines,
     hash_spell_spans, sentence_range_around,
 };
+use super::screenplay::right_align_paragraph;
 use super::{
     BlockQuadStyleKey, CachedBlockQuads, FocusDimmingMode, FrameContext, LocalCitationRect,
     LocalLinkRect, VisibleCitationRect, VisibleLinkRect,
@@ -32,7 +33,19 @@ pub(super) struct ProseBlockSpec<'a> {
     pub(super) is_dimmed: bool,
     pub(super) is_selected: bool,
     pub(super) bg_override: Option<[f32; 4]>,
+    pub(super) right_align_width: Option<f32>,
     pub(super) typo: &'a TypographyConfig,
+}
+
+fn block_measured_height(
+    data: &BlockData,
+    laid: &PositionedParagraph,
+    font_size_px: f32,
+) -> f32 {
+    match data {
+        BlockData::Script { kind, .. } => folio_typo::script_block_height(*kind, laid, font_size_px),
+        _ => laid.total_height,
+    }
 }
 
 struct LiveLineHighlights<'a> {
@@ -156,9 +169,12 @@ where
                     (projection, layout)
                 }
             };
+            let aligned_laid = spec
+                .right_align_width
+                .map(|w| right_align_paragraph(&layout, w));
             let static_params = StaticEmitParams {
                 proj: &projection,
-                laid: &layout,
+                laid: aligned_laid.as_ref().unwrap_or(&layout),
                 local_origin_x: ox_frac / ctx.scale,
                 is_dimmed_block: spec.is_dimmed,
                 is_selected_block: spec.is_selected,
@@ -197,7 +213,7 @@ where
         &mut ctx.citation_rects,
         &mut ctx.link_rects,
     );
-    laid.total_height
+    block_measured_height(spec.data, &laid, spec.typo.font_size_px)
 }
 
 fn render_live_prose<F>(
@@ -210,10 +226,15 @@ fn render_live_prose<F>(
 where
     F: Fn(&[CitationToken]) -> Option<String>,
 {
-    let (proj, laid) = resolve_live_layout(ctx, spec, cache_key);
+    let (proj, raw_laid) = resolve_live_layout(ctx, spec, cache_key);
+    let laid = match spec.right_align_width {
+        Some(w) => Arc::new(right_align_paragraph(&raw_laid, w)),
+        None => raw_laid,
+    };
 
     let active_sentence_disp: Option<Range<usize>> = if ctx.params.focus_dimming
         == FocusDimmingMode::Sentence
+        && ctx.params.focus_filter.is_none()
         && let Some(raw_c) = spec.cursor_in_block
     {
         let disp_c = proj.raw_to_display(raw_c);
@@ -306,6 +327,7 @@ where
             autocorrect_range: active_autocorrect_range.as_ref(),
             origin: spec.origin,
             color: ctx.palette.spell_error,
+            warning_color: ctx.palette.callout_colors(CalloutKind::Warning).accent,
             scale: ctx.scale,
         };
         emit_spell_underlines(&spell_params, &mut ctx.sink);
@@ -315,7 +337,7 @@ where
         update_caret_and_ghost(ctx, spec, &proj, &laid, raw_c);
     }
 
-    laid.total_height
+    block_measured_height(spec.data, &laid, spec.typo.font_size_px)
 }
 
 fn resolve_live_layout<F>(
@@ -586,6 +608,7 @@ fn emit_static_block_quads_once(
             autocorrect_range: None,
             origin,
             color: params.palette.spell_error,
+            warning_color: params.palette.callout_colors(CalloutKind::Warning).accent,
             scale: params.scale,
         };
         emit_spell_underlines(&spell_params, &mut sink);

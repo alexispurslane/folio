@@ -26,7 +26,7 @@ pub(crate) use pointer::{
 };
 
 use crate::render_list::{
-    CitationFrameCtx, DOCUMENT_TOP_PADDING_PX, DocumentFrameParams, FocusDimmingMode,
+    CitationFrameCtx, DOCUMENT_TOP_PADDING_PX, DocumentFrameParams, FocusDimmingMode, FocusFilter,
     FrameRenderResources, PaneSurface, SearchHighlightOverlay, SpellFrameParams, UiBlockCache,
     VisibleBlockRect, VisibleCitationRect, VisibleImageRect, VisibleLinkRect, VisibleMetadataRect,
     VisibleVideoRect, build_document_frame_from_snapshot,
@@ -241,6 +241,7 @@ pub struct LiveTabModel {
     pub hovered_citation: Option<VisibleCitationRect>,
     pub hovered_link: Option<String>,
     pub active_word_ghost: Option<ActiveWordGhost>,
+    pub focus_filter: FocusFilter,
     pub(super) drag_selection: Option<SelectionDragMode>,
     pub(super) pending_link_click: Option<(VisibleLinkRect, iced::Point)>,
     pub(super) last_click_time: Option<Instant>,
@@ -286,6 +287,7 @@ impl LiveTabModel {
             hovered_citation: None,
             hovered_link: None,
             active_word_ghost: None,
+            focus_filter: FocusFilter::None,
             drag_selection: None,
             pending_link_click: None,
             last_click_time: None,
@@ -472,6 +474,7 @@ impl DocumentWidgetFlags {
     pub const SPELLCHECK_ENABLED: Self = Self(1 << 5);
     pub const TYPEWRITER_SCROLL: Self = Self(1 << 6);
     pub const RECESSED_SURFACE: Self = Self(1 << 7);
+    pub const SHOW_PAGE_BREAKS: Self = Self(1 << 8);
 
     pub const fn bits(&self) -> u16 {
         self.0
@@ -507,6 +510,10 @@ impl DocumentWidgetFlags {
 
     pub const fn with_recessed_surface(self, enabled: bool) -> Self {
         self.with_flag(Self::RECESSED_SURFACE, enabled)
+    }
+
+    pub const fn with_show_page_breaks(self, enabled: bool) -> Self {
+        self.with_flag(Self::SHOW_PAGE_BREAKS, enabled)
     }
 
     const fn with_flag(self, flag: Self, enabled: bool) -> Self {
@@ -547,6 +554,10 @@ impl DocumentWidgetFlags {
 
     pub const fn is_recessed_surface(&self) -> bool {
         (self.0 & Self::RECESSED_SURFACE.0) != 0
+    }
+
+    pub const fn is_show_page_breaks(&self) -> bool {
+        (self.0 & Self::SHOW_PAGE_BREAKS.0) != 0
     }
 }
 
@@ -819,7 +830,9 @@ where
             typo: self.typo.clone(),
             raster_mode: self.raster_mode,
             focus_dimming: self.focus_dimming,
+            focus_filter: self.view.focus_filter.clone(),
             typewriter_scroll: self.flags.is_typewriter_scroll(),
+            show_page_breaks: self.flags.is_show_page_breaks(),
             ime_preedit: self.view.ime_preedit.clone(),
             show_caret: self.is_keyboard_focused(),
             drop_indicator_y: self.drop_indicator_y,

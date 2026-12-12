@@ -151,6 +151,15 @@ impl Default for OpenTypeSettings {
     }
 }
 
+/// Optional canvas guide toggles persisted as flat keys in `settings.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CanvasGuideSettings {
+    /// Whether subtle horizontal soft page-break hairlines (`Page 2`, `Page 3`) appear on canvas.
+    #[serde(default)]
+    pub show_page_breaks: bool,
+}
+
 /// Sidebar open/closed toggles persisted as flat keys in `settings.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -200,6 +209,8 @@ pub struct AppSettings {
     pub ghost_min_chars: u8,
     #[serde(flatten)]
     pub panels: PanelSettings,
+    #[serde(flatten)]
+    pub canvas_guides: CanvasGuideSettings,
     /// Last active tab inside the left Document sidebar (`Outline`, `Search`, `Spelling`).
     #[serde(default = "default_left_drawer")]
     pub left_drawer_tab: LeftDrawer,
@@ -261,6 +272,7 @@ impl Default for AppSettings {
                 outline_open: false,
                 right_panel_open: false,
             },
+            canvas_guides: CanvasGuideSettings::default(),
             left_drawer_tab: LeftDrawer::Outline,
             right_drawer_tab: RightDrawer::DocumentCitations,
             recent_files: Vec::new(),

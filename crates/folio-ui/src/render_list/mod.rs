@@ -7,13 +7,16 @@ mod decorations;
 mod frame_types;
 mod icons_vec;
 mod prose;
+mod screenplay;
 
 pub use frame_types::*;
+pub use screenplay::block_matches_focus_filter;
+pub(crate) use screenplay::{right_align_paragraph, speaker_turn_canonical_name};
 
 use crate::theme::ThemePalette;
 use folio_core::{
-    BlockData, BlockType, CalloutKind, CitationToken, DocPos, DocumentBuffer, DocumentSnapshot,
-    EditorSession, MeasuredHeightEntry,
+    BlockData, BlockFlags, BlockType, CalloutKind, CitationToken, DocPos, DocumentBuffer,
+    DocumentSnapshot, EditorSession, MeasuredHeightEntry,
 };
 use folio_typo::{
     AlignmentMode, ArticleFont, BULLET_INDENT_PX, CALLOUT_BLOCK_GAP_PX, CALLOUT_BOTTOM_PAD_PX,
@@ -162,6 +165,7 @@ struct FrameContext<'a, F> {
     link_rects: Vec<VisibleLinkRect>,
     selection_viewport_rect: Option<Rect>,
     caret_viewport_rect: Rect,
+    page_breaks: Vec<(usize, f32)>,
 }
 
 pub(super) struct BlockDisplayHighlights {
@@ -239,6 +243,7 @@ pub(super) struct ProsePlacement {
     pub(super) origin: (f32, f32),
     pub(super) cursor_in_block: Option<usize>,
     pub(super) bg_override: Option<[f32; 4]>,
+    pub(super) right_align_width: Option<f32>,
 }
 
 pub(super) struct BlockPassState {
@@ -364,6 +369,7 @@ where
             width: 2.0,
             height: frame_typo.font_size_px * frame_typo.line_height_mult,
         },
+        page_breaks: Vec::new(),
     };
 
     // 1. Paper background fill.
@@ -403,6 +409,7 @@ where
         glyph_count: ctx.sink.glyph_count,
         rect_count: ctx.sink.rect_count,
         measured_heights,
+        page_breaks: ctx.page_breaks,
     }
 }
 
@@ -440,8 +447,14 @@ where
         let doc_top = (effective_scroll - f64::from(top_pad)).max(0.0);
         let visible_seed =
             doc.visible_blocks(doc_top, f64::from(self.params.viewport_height) + 180.0);
-        let visible_start = visible_seed.start;
+        let mut visible_start = visible_seed.start;
         let total_blocks = doc.block_count();
+        if visible_start < total_blocks
+            && let Some(pair) = folio_typo::dual_dialogue_pair_at(doc, visible_start)
+            && pair.left_range.start < visible_start
+        {
+            visible_start = pair.left_range.start;
+        }
 
         let mut running_y = if visible_start < total_blocks {
             doc.block_y_offset(visible_start) + f64::from(top_pad) - effective_scroll
@@ -453,6 +466,9 @@ where
             .params
             .dragging_block
             .is_some_and(|d| self.params.selected_blocks.contains(&d));
+        let mut page_tracker = self.params.show_page_breaks.then(|| {
+            screenplay::SoftPageBreakTracker::new(doc, &self.frame_typo, visible_start)
+        });
         let mut measured_heights: Vec<MeasuredHeightEntry> = Vec::new();
         let mut block_rects: Vec<VisibleBlockRect> = Vec::with_capacity(visible_seed.len() + 4);
         let mut caret_visible = false;
@@ -462,80 +478,60 @@ where
             && (block_idx < visible_seed.end
                 || running_y < f64::from(self.params.viewport_height) + 80.0)
         {
-            let block_arc = doc.block(block_idx).clone();
-            let data = &block_arc.data;
             let block_y_f32 = running_y as f32;
-            let is_active = block_idx == active_pos.block;
-            let is_selected = self.params.selected_blocks.contains(&block_idx);
-            let is_dragged =
-                self.params.dragging_block == Some(block_idx) || (dragging_multi && is_selected);
-            let is_dimmed =
-                (self.params.focus_dimming != FocusDimmingMode::Off && !is_active) || is_dragged;
-
-            let selected_bg_slot = self.push_selected_bg_placeholder(is_selected, block_y_f32);
-            let (indent_x, top_inner_y) = block_content_insets(data, is_active);
-
-            if is_active
-                && !matches!(
-                    data,
-                    BlockData::Image { .. }
-                        | BlockData::Video { .. }
-                        | BlockData::DocumentMetadata(_)
-                        | BlockData::BibliographyEntry { .. }
-                )
+            if let Some(pair) = folio_typo::dual_dialogue_pair_at(doc, block_idx)
+                && block_idx == pair.left_range.start
             {
+                let args = screenplay::DualDialoguePassArgs {
+                    doc,
+                    pair: &pair,
+                    active_pos,
+                    pair_top_y: block_y_f32,
+                    dragging_multi,
+                };
+                let out = screenplay::render_dual_dialogue_pair(
+                    self,
+                    &args,
+                    &mut block_rects,
+                    &mut measured_heights,
+                );
+                if out.caret_visible {
+                    caret_visible = true;
+                }
+                if let Some(ref mut tracker) = page_tracker {
+                    tracker.advance_and_emit(
+                        self,
+                        block_y_f32,
+                        f64::from(out.pair_height),
+                        out.non_omitted_height,
+                    );
+                }
+                running_y += f64::from(out.pair_height);
+                block_idx = out.next_block_idx;
+                continue;
+            }
+
+            let (measured_height, is_omitted, block_caret_visible) = self.render_single_visible_block(
+                doc,
+                (block_idx, block_y_f32, active_pos, dragging_multi),
+                &mut block_rects,
+                &mut measured_heights,
+            );
+            if block_caret_visible {
                 caret_visible = true;
             }
-
-            let state = BlockPassState {
-                block_idx,
-                block_y: block_y_f32,
-                indent_x,
-                cursor_in_block: is_active.then_some(active_pos.offset),
-                is_active,
-                is_dimmed,
-                is_selected,
-            };
-            let measured_height = self.render_block_by_type(doc, &block_arc, &state);
-            self.finalize_selected_bg(selected_bg_slot, block_y_f32, measured_height);
-            let block_flags = doc.block_flags(block_arc.id);
-            if !block_flags.is_empty() {
-                let flag_col = self.palette.primary_flag_accent(block_flags);
-                let bar_h = (measured_height - 10.0).max(14.0);
-                self.sink.push_rect(
-                    Rect {
-                        x: (self.margin_x - 10.0).max(4.0),
-                        y: block_y_f32 + 2.0,
-                        width: 3.0,
-                        height: bar_h,
-                    },
-                    flag_col,
-                    self.scale,
+            if let Some(ref mut tracker) = page_tracker {
+                let non_omitted = if is_omitted {
+                    0.0
+                } else {
+                    f64::from(measured_height)
+                };
+                tracker.advance_and_emit(
+                    self,
+                    block_y_f32,
+                    f64::from(measured_height),
+                    non_omitted,
                 );
-            }
-
-            block_rects.push(VisibleBlockRect {
-                block_idx,
-                block_type: data.block_type(),
-                x: self.margin_x,
-                y: block_y_f32,
-                width: self.frame_typo.measure_px,
-                height: measured_height,
-                content_indent_x: indent_x,
-                content_top_pad_y: top_inner_y,
-                grip_y: block_grip_y(data, &self.frame_typo, block_y_f32),
-            });
-
-            if measured_height.is_finite()
-                && measured_height >= 0.0
-                && (!block_arc.height_state.is_measured()
-                    || (block_arc.height() - measured_height).abs() >= 0.01)
-            {
-                measured_heights.push(MeasuredHeightEntry {
-                    block_idx,
-                    generation: block_arc.generation,
-                    height_px: measured_height,
-                });
             }
             running_y += f64::from(measured_height);
             block_idx += 1;
@@ -549,16 +545,129 @@ where
         )
     }
 
-    fn push_selected_bg_placeholder(&mut self, is_selected: bool, block_y: f32) -> Option<usize> {
+    fn render_single_visible_block(
+        &mut self,
+        doc: &DocumentSnapshot,
+        pos_state: (usize, f32, DocPos, bool),
+        block_rects: &mut Vec<VisibleBlockRect>,
+        measured_heights: &mut Vec<MeasuredHeightEntry>,
+    ) -> (f32, bool, bool) {
+        let (block_idx, block_y_f32, active_pos, dragging_multi) = pos_state;
+        let block_arc = doc.block(block_idx).clone();
+        let data = &block_arc.data;
+        let is_active = block_idx == active_pos.block;
+        let is_selected = self.params.selected_blocks.contains(&block_idx);
+        let is_dragged =
+            self.params.dragging_block == Some(block_idx) || (dragging_multi && is_selected);
+        let mut block_flags = doc.block_flags(block_arc.id);
+        if block_arc.omitted {
+            block_flags = block_flags.with(BlockFlags::OMITTED);
+        }
+        let is_omitted = block_flags.contains(BlockFlags::OMITTED);
+        let is_dimmed =
+            self.compute_block_dimmed(doc, block_idx, is_active, is_dragged || is_omitted);
+
+        let selected_bg_slot = self.push_selected_bg_placeholder(is_selected, block_y_f32);
+        let (indent_x, top_inner_y) = match data {
+            BlockData::Script { kind, .. } => {
+                screenplay::script_block_insets(&self.frame_typo, *kind)
+            }
+            _ => block_content_insets(data, is_active),
+        };
+
+        let caret_visible = is_active
+            && !matches!(
+                data,
+                BlockData::Image { .. }
+                    | BlockData::Video { .. }
+                    | BlockData::DocumentMetadata(_)
+                    | BlockData::BibliographyEntry { .. }
+            );
+
+        let state = BlockPassState {
+            block_idx,
+            block_y: block_y_f32,
+            indent_x,
+            cursor_in_block: is_active.then_some(active_pos.offset),
+            is_active,
+            is_dimmed,
+            is_selected,
+        };
+        let measured_height = self.render_block_by_type(doc, &block_arc, &state);
+        self.finalize_selected_bg(selected_bg_slot, block_y_f32, measured_height);
+        if !block_flags.is_empty() {
+            let flag_col = self.palette.primary_flag_accent(block_flags);
+            let bar_h = (measured_height - 10.0).max(14.0);
+            self.sink.push_rect(
+                Rect {
+                    x: (self.margin_x - 10.0).max(4.0),
+                    y: block_y_f32 + 2.0,
+                    width: 3.0,
+                    height: bar_h,
+                },
+                flag_col,
+                self.scale,
+            );
+        }
+
+        block_rects.push(VisibleBlockRect {
+            block_idx,
+            block_type: data.block_type(),
+            x: self.margin_x,
+            y: block_y_f32,
+            width: self.frame_typo.measure_px,
+            height: measured_height,
+            content_indent_x: indent_x,
+            content_top_pad_y: top_inner_y,
+            grip_y: block_grip_y(data, &self.frame_typo, block_y_f32),
+        });
+
+        if measured_height.is_finite()
+            && measured_height >= 0.0
+            && (!block_arc.height_state.is_measured()
+                || (block_arc.height() - measured_height).abs() >= 0.01)
+        {
+            measured_heights.push(MeasuredHeightEntry {
+                block_idx,
+                generation: block_arc.generation,
+                height_px: measured_height,
+            });
+        }
+        (measured_height, is_omitted, caret_visible)
+    }
+
+    pub(super) fn compute_block_dimmed(
+        &self,
+        doc: &DocumentSnapshot,
+        block_idx: usize,
+        is_active: bool,
+        force_dim: bool,
+    ) -> bool {
+        if force_dim {
+            return true;
+        }
+        match &self.params.focus_filter {
+            FocusFilter::None => self.params.focus_dimming != FocusDimmingMode::Off && !is_active,
+            filter => !screenplay::block_matches_focus_filter(doc, block_idx, filter),
+        }
+    }
+
+    pub(super) fn push_selected_bg_rect(
+        &mut self,
+        is_selected: bool,
+        x: f32,
+        y: f32,
+        width: f32,
+    ) -> Option<usize> {
         if !is_selected {
             return None;
         }
         let slot = self.sink.quads.len();
         self.sink.push_rect(
             Rect {
-                x: self.margin_x - 8.0,
-                y: block_y - 3.0,
-                width: self.frame_typo.measure_px + 16.0,
+                x: x - 8.0,
+                y: y - 3.0,
+                width: width + 16.0,
                 height: 0.0,
             },
             self.palette.selection,
@@ -567,19 +676,33 @@ where
         Some(slot)
     }
 
-    fn finalize_selected_bg(&mut self, slot: Option<usize>, block_y: f32, measured_height: f32) {
+    pub(super) fn finalize_selected_bg_rect(&mut self, slot: Option<usize>, rect: Rect) {
         let Some(slot) = slot else {
             return;
         };
-        let bg_h = (measured_height - 4.0).max(24.0);
+        let bg_h = (rect.height - 4.0).max(24.0);
         self.sink.quads[slot].pos_size = [
-            ((self.margin_x - 8.0) * self.scale).round(),
-            ((block_y - 3.0) * self.scale).round(),
-            ((self.frame_typo.measure_px + 16.0) * self.scale)
-                .round()
-                .max(1.0),
+            ((rect.x - 8.0) * self.scale).round(),
+            ((rect.y - 3.0) * self.scale).round(),
+            ((rect.width + 16.0) * self.scale).round().max(1.0),
             (bg_h * self.scale).round().max(1.0),
         ];
+    }
+
+    fn push_selected_bg_placeholder(&mut self, is_selected: bool, block_y: f32) -> Option<usize> {
+        self.push_selected_bg_rect(is_selected, self.margin_x, block_y, self.frame_typo.measure_px)
+    }
+
+    fn finalize_selected_bg(&mut self, slot: Option<usize>, block_y: f32, measured_height: f32) {
+        self.finalize_selected_bg_rect(
+            slot,
+            Rect {
+                x: self.margin_x,
+                y: block_y,
+                width: self.frame_typo.measure_px,
+                height: measured_height,
+            },
+        );
     }
 
     fn render_block_by_type(
@@ -623,7 +746,10 @@ where
             BlockData::BulletItem { .. } => self.render_bullet_block(block, state),
             BlockData::NumberedItem { .. } => self.render_numbered_block(doc, block, state),
             BlockData::BibliographyEntry { .. } => self.render_bibliography_block(block, state),
-            BlockData::Text { .. } | BlockData::Heading { .. } | BlockData::Script { .. } => {
+            BlockData::Script { kind, .. } => {
+                screenplay::render_script_block(self, block, *kind, state)
+            }
+            BlockData::Text { .. } | BlockData::Heading { .. } => {
                 let typo = folio_typo::effective_block_typography(&block.data, &self.frame_typo)
                     .unwrap_or_else(|| self.frame_typo.clone());
                 self.render_standard_prose(
@@ -633,6 +759,7 @@ where
                         origin: (self.margin_x, state.block_y),
                         cursor_in_block: state.cursor_in_block,
                         bg_override: None,
+                        right_align_width: None,
                     },
                     &typo,
                 )
@@ -790,6 +917,7 @@ where
                 origin: (self.margin_x + state.indent_x, state.block_y),
                 cursor_in_block: state.cursor_in_block,
                 bg_override: None,
+                right_align_width: None,
             },
             &q_typo,
         );
@@ -890,6 +1018,7 @@ where
                 ),
                 cursor_in_block: state.cursor_in_block,
                 bg_override: Some(colors.surface_tint),
+                right_align_width: None,
             },
             &c_typo,
         );
@@ -948,6 +1077,7 @@ where
                 origin: (self.margin_x + state.indent_x, state.block_y),
                 cursor_in_block: state.cursor_in_block,
                 bg_override: None,
+                right_align_width: None,
             },
             &list_typo,
         )
@@ -1002,6 +1132,7 @@ where
                 origin: (self.margin_x + state.indent_x, state.block_y),
                 cursor_in_block: state.cursor_in_block,
                 bg_override: None,
+                right_align_width: None,
             },
             &list_typo,
         )
@@ -1021,6 +1152,7 @@ where
                 origin: (self.margin_x, state.block_y),
                 cursor_in_block: None,
                 bg_override: None,
+                right_align_width: None,
             },
             &bib_typo,
         );
@@ -1078,6 +1210,7 @@ where
                 is_dimmed: state.is_dimmed,
                 is_selected: state.is_selected,
                 bg_override: placement.bg_override,
+                right_align_width: placement.right_align_width,
                 typo,
             },
         )
@@ -1177,6 +1310,9 @@ fn block_grip_y(data: &BlockData, frame_typo: &TypographyConfig, block_y: f32) -
         | BlockData::Video { .. }
         | BlockData::DocumentMetadata(_) => block_y + 6.0,
         BlockData::Divider => block_y + 2.0,
+        BlockData::Script { kind, .. } => {
+            block_y + screenplay::script_block_insets(frame_typo, *kind).1 + 2.0
+        }
         _ => block_y + 2.0,
     }
 }

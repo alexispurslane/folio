@@ -72,6 +72,9 @@ fn settings_round_trip_every_field_through_json_file_atomically() {
             outline_open: true,
             right_panel_open: true,
         },
+        canvas_guides: folio_ui::CanvasGuideSettings {
+            show_page_breaks: true,
+        },
         left_drawer_tab: LeftDrawer::Spelling,
         right_drawer_tab: RightDrawer::AllBookmarks,
         recent_files: vec![PathBuf::from("/tmp/a.md"), PathBuf::from("/tmp/b.folio")],

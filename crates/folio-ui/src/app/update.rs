@@ -128,6 +128,8 @@ impl FolioApp {
             | Message::CycleFocusDimming
             | Message::SetTypewriter(_)
             | Message::ToggleTypewriter
+            | Message::SetShowPageBreaks(_)
+            | Message::TogglePageBreaks
             | Message::SetShowStatusBar(_)
             | Message::SetKeymap(_)
             | Message::SetSpellcheck(_)
@@ -200,6 +202,11 @@ impl FolioApp {
             | Message::ContextRedo
             | Message::ContextInsertCitation
             | Message::ContextOpenLink(_, _) => self.update_context_menu(message),
+
+            Message::SetFocusFilter(_)
+            | Message::StepFocusFilter(_)
+            | Message::ClearFocusFilter
+            | Message::FocusSpeakerAtCaret => self.update_focus_filter(message),
 
             Message::SelectionFormat(action) => self.update_selection_format(action),
             Message::BlockExport(action) => self.update_block_export(action),
@@ -707,6 +714,19 @@ impl FolioApp {
         Task::none()
     }
 
+    fn set_show_page_breaks(&mut self, enabled: bool, notify: bool) -> Task<Message> {
+        self.settings.canvas_guides.show_page_breaks = enabled;
+        self.persist_settings();
+        if notify {
+            self.status_toast = if enabled {
+                "Soft page breaks shown".into()
+            } else {
+                "Soft page breaks hidden".into()
+            };
+        }
+        Task::none()
+    }
+
     fn apply_typography_change(&mut self) {
         self.sync_typography_from_settings();
         self.persist_settings();
@@ -817,6 +837,10 @@ impl FolioApp {
             }
             Message::SetTypewriter(enabled) => self.set_typewriter_scroll(enabled),
             Message::ToggleTypewriter => self.set_typewriter_scroll(!self.settings.typewriter_scroll),
+            Message::SetShowPageBreaks(enabled) => self.set_show_page_breaks(enabled, false),
+            Message::TogglePageBreaks => {
+                self.set_show_page_breaks(!self.settings.canvas_guides.show_page_breaks, true)
+            }
             Message::SetShowStatusBar(enabled) => self.set_show_status_bar(enabled),
             Message::SetKeymap(mode) => self.apply_keymap_mode(mode),
             Message::SetSpellcheck(enabled) => self.apply_spellcheck_enabled(enabled),

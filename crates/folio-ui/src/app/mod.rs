@@ -8,6 +8,7 @@ mod block_export;
 mod citations_ops;
 mod doc_signals;
 mod document_ops;
+mod focus_filter;
 mod inspector_view;
 mod link_ops;
 mod margin_comments;
@@ -32,6 +33,9 @@ pub use app_state::{CitationsUiState, HoverState};
 pub use block_export::{
     BLOCK_EXPORT_DROPDOWN_ID, BLOCK_EXPORT_TRIGGER_ID, BibExportFormat, BlockExportAction,
     BlockExportKind, TableExportFormat,
+};
+pub use focus_filter::{
+    FOCUS_FILTER_BAR_ID, FOCUS_FILTER_CLEAR_ID, FOCUS_FILTER_NEXT_ID, FOCUS_FILTER_PREV_ID,
 };
 pub use margin_comments::{
     BLOCK_MENU_EDIT_ALT_NOTE_ID, BLOCK_MENU_EDIT_CRITIQUE_NOTE_ID,
@@ -73,7 +77,7 @@ use crate::command_palette::PaletteMessage;
 use crate::doc_map::VIRTUAL_WINDOW_BLOCK_THRESHOLD;
 use crate::doc_widget::{DocumentSignal, LiveTabModel, SharedRenderServices};
 use crate::font_preview::{FontPreviewKey, FontPreviewViewport, render_font_preview_rgba};
-use crate::render_list::{SearchHighlightOverlay, UiBlockCache};
+use crate::render_list::{FocusFilter, SearchHighlightOverlay, UiBlockCache};
 use crate::search_worker::{SearchWorker, SharedSearchCache};
 use crate::settings::{
     AppSettings, AuthorField, PanelSettings, default_settings_path,
@@ -365,6 +369,7 @@ pub(super) struct ContextSpellHit {
     pub(super) block: usize,
     pub(super) raw_range: std::ops::Range<usize>,
     pub(super) word: String,
+    pub(super) kind: folio_spell::SpellIssueKind,
     pub(super) suggestions: Vec<String>,
 }
 
@@ -504,6 +509,12 @@ pub enum Message {
     CycleFocusDimming,
     SetTypewriter(bool),
     ToggleTypewriter,
+    SetShowPageBreaks(bool),
+    TogglePageBreaks,
+    SetFocusFilter(FocusFilter),
+    StepFocusFilter(isize),
+    ClearFocusFilter,
+    FocusSpeakerAtCaret,
     SetShowStatusBar(bool),
     SetKeymap(KeymapMode),
     SetSpellcheck(bool),

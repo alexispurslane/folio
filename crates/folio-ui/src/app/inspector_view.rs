@@ -10,7 +10,8 @@ use crate::icons;
 use crate::kit::{self, SegmentOption};
 use crate::match_review::{MatchReviewColors, MatchReviewPanelSpec, view_match_review_panel};
 use folio_cite::{BibliographyPlacement, CitationStyle, LibraryFilter};
-use folio_spell::DocSpellIssue;
+use folio_core::CalloutKind;
+use folio_spell::{DocSpellIssue, ScriptLintKind, SpellIssueKind};
 use iced::widget::{Id, button, column, container, row, scrollable, space, text};
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
 use std::sync::Arc;
@@ -594,6 +595,57 @@ impl FolioApp {
         focused: &DocSpellIssue,
     ) -> Element<'a, Message> {
         let p = self.settings.theme.palette();
+        if let SpellIssueKind::ScriptLint(lint) = focused.kind {
+            let warn = p.callout_colors(CalloutKind::Warning);
+            let top_row = row![
+                kit::token_badge(
+                    lint.label(),
+                    kit::rgba(warn.surface_tint),
+                    kit::rgba(warn.accent),
+                ),
+                space::horizontal(),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center);
+
+            if let Some(ref fix) = focused.quick_fix {
+                let chip_label = match lint {
+                    ScriptLintKind::ConsecutiveSpaces => "Fix spacing".to_owned(),
+                    ScriptLintKind::SpeakerCasingDrift => truncate(fix, 18),
+                    _ => truncate(fix, 18),
+                };
+                let chip = kit::accent_chip(
+                    chip_label,
+                    Message::ApplySpellSuggestion {
+                        block: focused.block,
+                        raw_range: focused.raw_range.clone(),
+                        word: focused.word.clone(),
+                        replacement: fix.clone(),
+                    },
+                    p,
+                );
+                let action_row = row![
+                    container(chip).width(Length::Fill),
+                    kit::with_id(
+                        "spelling-fix-focused",
+                        kit::primary_button("Fix", Message::AutoCorrectFocusedIssue, p),
+                    ),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center);
+                return column![top_row, action_row].spacing(7).into();
+            }
+
+            return column![
+                top_row,
+                text(lint.description())
+                    .size(11.0)
+                    .color(kit::rgba(p.muted_ink)),
+            ]
+            .spacing(7)
+            .into();
+        }
+
         let suggestions = self.suggest_for_word(&focused.word, 3);
         let has_suggestions = !suggestions.is_empty();
 
@@ -656,7 +708,8 @@ impl FolioApp {
         let p = self.settings.theme.palette();
         let issues = self.services.spell_cache.doc_issues();
         let dict_loaded = !self.services.spell_dict.is_empty();
-        let active_total = if self.settings.spellcheck_enabled && dict_loaded {
+        let has_issues = !issues.is_empty();
+        let active_total = if self.settings.spellcheck_enabled && (dict_loaded || has_issues) {
             issues.len()
         } else {
             0
@@ -731,7 +784,7 @@ impl FolioApp {
                 backing: DocumentMapBacking::Virtual(Arc::clone(&self.doc_map.source)),
                 collapsed_headings: self.active_collapsed_headings(),
                 camera: self.active_doc_map_camera(),
-                show_highlights: self.settings.spellcheck_enabled && dict_loaded,
+                show_highlights: self.settings.spellcheck_enabled && (dict_loaded || has_issues),
                 focused_match_idx: effective_focus,
                 colors: MatchReviewColors {
                     highlight: p.spell_error,

@@ -16,7 +16,7 @@ use folio_cite::{
     fetch_domain_favicon, normalize_domain, parse_manual_citation_url, sync_cloud_collections,
 };
 use folio_core::{CitationTrigger, DocPos, EditOrigin};
-use folio_spell::CheckContext;
+use folio_spell::{CheckContext, SpellIssueKind};
 use folio_typo::Rect;
 use iced::widget::{container, image, text};
 use iced::{Background, Border, Element, Length, Task};
@@ -696,7 +696,7 @@ impl FolioApp {
         pane_id: PaneId,
         click_pos: DocPos,
     ) -> Option<ContextSpellHit> {
-        if !self.settings.spellcheck_enabled || self.services.spell_dict.is_empty() {
+        if !self.settings.spellcheck_enabled {
             return None;
         }
         let tab_entry = self.workspace.active_tab_of(pane_id)?;
@@ -709,11 +709,15 @@ impl FolioApp {
         let hit = spans.iter().find(|s| {
             s.raw_range.start <= click_pos.offset && click_pos.offset <= s.raw_range.end
         })?;
-        let suggestions = self.suggest_for_word(&hit.word, 5);
+        let suggestions = match hit.kind {
+            SpellIssueKind::Spelling => self.suggest_for_word(&hit.word, 5),
+            SpellIssueKind::ScriptLint(_) => hit.quick_fix.clone().into_iter().collect(),
+        };
         Some(ContextSpellHit {
             block: click_pos.block,
             raw_range: hit.raw_range.clone(),
             word: hit.word.clone(),
+            kind: hit.kind,
             suggestions,
         })
     }

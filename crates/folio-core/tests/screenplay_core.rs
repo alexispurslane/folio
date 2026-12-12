@@ -1198,3 +1198,121 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn script_projection_bolds_scene_heading_and_uppercases_preserving_inlines() {
+    let sh = BlockData::script(
+        ScriptElementKind::SceneHeading,
+        "int. café straße ﬁnal **bold** *italic* [map](https://example.com/path) [@smith2020] [^fn1] $x+y$",
+    );
+    let proj = folio_core::project_block_data(&sh, None, |_| Some("(Smith, 2020)".to_owned()));
+    proj.check_invariants();
+
+    assert!(
+        proj.display_text.starts_with("INT. CAFÉ STRASSE FINAL BOLD ITALIC MAP "),
+        "unexpected display_text: {:?}",
+        proj.display_text
+    );
+    assert!(
+        proj.display_text.contains("(Smith, 2020)"),
+        "citation label must stay verbatim: {:?}",
+        proj.display_text
+    );
+    assert!(
+        proj.display_text.contains("fn1"),
+        "footnote ref must stay verbatim: {:?}",
+        proj.display_text
+    );
+    assert_eq!(proj.links.len(), 1);
+    assert_eq!(proj.links[0].target, "https://example.com/path");
+    assert_eq!(&proj.display_text[proj.links[0].display_range.clone()], "MAP");
+    assert_eq!(proj.citations.len(), 1);
+    assert_eq!(
+        &proj.display_text[proj.citations[0].display_range.clone()],
+        "(Smith, 2020)"
+    );
+    for run in &proj.runs {
+        if !run.style.is_syntax_marker() {
+            assert!(
+                run.style.is_bold(),
+                "non-syntax run in SceneHeading must be bold: {:?}",
+                run
+            );
+        }
+    }
+
+    // Cursor inside link must preserve link URL verbatim (lowercase) while uppercasing label.
+    let raw = sh.editable_text();
+    let link_start = raw.find("[map]").expect("link present");
+    let proj_cur = folio_core::project_block_data(&sh, Some(link_start + 2), |_| None);
+    proj_cur.check_invariants();
+    assert!(
+        proj_cur.display_text.contains("[MAP](https://example.com/path)"),
+        "cursor inside link must keep URL lowercase: {:?}",
+        proj_cur.display_text
+    );
+
+    // Cursor inside inline math must keep math expression verbatim.
+    let math_start = raw.find("$x+y$").expect("math present");
+    let proj_math = folio_core::project_block_data(&sh, Some(math_start + 2), |_| None);
+    proj_math.check_invariants();
+    assert!(
+        proj_math.display_text.contains("$x+y$"),
+        "cursor inside math must keep TeX lowercase: {:?}",
+        proj_math.display_text
+    );
+
+    // Non-uppercase screenplay elements keep original case and non-bold default.
+    let action = BlockData::script(ScriptElementKind::Action, "Mara walks in.");
+    let act_proj = folio_core::project_block_data(&action, None, |_| None);
+    act_proj.check_invariants();
+    assert_eq!(act_proj.display_text, "Mara walks in.");
+    assert!(act_proj.runs.iter().all(|r| !r.style.is_bold()));
+}
+
+proptest! {
+    #[test]
+    fn script_projection_invariants_hold_for_arbitrary_unicode_and_cursors(
+        kind_idx in 0usize..7,
+        prefix in "[a-zA-Z0-9 ßﬁﬀİıéü]{0,16}",
+        middle in "[a-zA-Z ßﬁé]{0,12}",
+        suffix in "[a-zA-Z0-9 ßﬁ]{0,12}",
+        cursor_frac in 0usize..64,
+    ) {
+        let kinds = [
+            ScriptElementKind::SceneHeading,
+            ScriptElementKind::Action,
+            ScriptElementKind::Character,
+            ScriptElementKind::Parenthetical,
+            ScriptElementKind::Dialogue,
+            ScriptElementKind::Transition,
+            ScriptElementKind::Shot,
+        ];
+        let kind = kinds[kind_idx];
+        let raw = format!("{prefix} *{middle}* [ref](https://ex.io/a) [@key1] {suffix}");
+        let boundaries: Vec<usize> = raw
+            .char_indices()
+            .map(|(i, _)| i)
+            .chain(std::iter::once(raw.len()))
+            .collect();
+        let cursor = if cursor_frac == 0 {
+            None
+        } else {
+            Some(boundaries[cursor_frac % boundaries.len()])
+        };
+        let block = BlockData::script(kind, raw.as_str());
+        let proj = folio_core::project_block_data(&block, cursor, |_| Some("(Author, 2024)".to_owned()));
+        proj.check_invariants();
+        for &b in &boundaries {
+            let d = proj.raw_to_display(b);
+            prop_assert!(proj.display_text.is_char_boundary(d));
+        }
+        if kind == ScriptElementKind::SceneHeading {
+            for run in &proj.runs {
+                if !run.style.is_syntax_marker() {
+                    prop_assert!(run.style.is_bold());
+                }
+            }
+        }
+    }
+}

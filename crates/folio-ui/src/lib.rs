@@ -51,8 +51,8 @@ pub use popover_dropdown::{
     step_dropdown_index,
 };
 pub use settings::{
-    AppSettings, MAX_RECENT_FILES, OpenTypeSettings, PanelSettings, SETTINGS_SCHEMA_VERSION,
-    default_settings_path,
+    AppSettings, CanvasGuideSettings, MAX_RECENT_FILES, OpenTypeSettings, PanelSettings,
+    SETTINGS_SCHEMA_VERSION, default_settings_path,
 };
 pub use spell_minimap::{
     MinimapBlockSpan, MinimapHit, MinimapLayout, MinimapPill, MinimapSnapshot, SpellingMinimap,
@@ -66,11 +66,11 @@ pub use doc_widget::{
 };
 pub use render_list::{
     BlockQuadStyleKey, CachedBlockQuads, CitationFrameCtx, DOCUMENT_TOP_PADDING_PX,
-    DocumentFrameParams, FocusDimmingMode, FrameCursorState, FrameRenderResources, GpuQuad,
-    LocalCitationRect, LocalLinkRect, PANE_HEADER_SLOT_HEIGHT_PX, PaneSurface,
+    DocumentFrameParams, FocusDimmingMode, FocusFilter, FrameCursorState, FrameRenderResources,
+    GpuQuad, LocalCitationRect, LocalLinkRect, PANE_HEADER_SLOT_HEIGHT_PX, PaneSurface,
     PreparedDocumentFrame, SearchHighlightOverlay, SearchHighlightSpan, SpellFrameParams,
     UiBlockCache, VisibleBlockRect, VisibleCitationRect, VisibleImageRect, VisibleLinkRect,
-    VisibleMetadataRect, VisibleVideoRect, build_document_frame,
+    VisibleMetadataRect, VisibleVideoRect, block_matches_focus_filter, build_document_frame,
     build_document_frame_from_snapshot, build_document_frame_with_citations, citation_popup_rect,
     compute_image_display_rect, resolve_gripper_target,
 };

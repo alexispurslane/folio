@@ -8,6 +8,8 @@ use super::metadata::{
     parse_yaml_scalar, split_frontmatter_fence_body, split_yaml_mapping_line, write_yaml_scalar,
 };
 use super::script::{ScriptElementKind, TitlePageMeta};
+use crate::markdown::{DisplayProjection, InlineKind, InlineSpan};
+use std::ops::Range;
 
 const TITLE_PAGE_MARKER: &str = "<!-- folio:title_page -->";
 
@@ -222,4 +224,201 @@ fn parse_title_page_yaml(raw_yaml: &str) -> Option<(TitlePageMeta, bool, bool)> 
         return None;
     }
     Some((meta, has_tp_only, has_doc_meta_only))
+}
+
+/// Applies screenplay-specific display rules to an already-projected inline Markdown block:
+///
+/// - `SceneHeading` sets bold weight on all non-syntax runs.
+/// - Uppercase elements (`SceneHeading | Character | Transition | Shot`) uppercase display text
+///   while preserving citations (`[@cite]`), footnote references, inline math, autolinks, and
+///   link URLs verbatim, rebuilding all byte ranges and monotonic coordinate segments so
+///   `raw_to_display` and `display_to_raw` stay exact even when Unicode uppercasing changes byte
+///   length (for example `ﬁ` -> `FI`, `İ` -> `I\u{0307}`, `ß` -> `SS`).
+pub(crate) fn apply_script_projection(
+    kind: Option<ScriptElementKind>,
+    raw: &str,
+    inlines: &[InlineSpan],
+    mut proj: DisplayProjection,
+) -> DisplayProjection {
+    let Some(kind) = kind else {
+        return proj;
+    };
+
+    if kind == ScriptElementKind::SceneHeading {
+        for run in &mut proj.runs {
+            if !run.style.is_syntax_marker() {
+                run.style.set_bold(true);
+            }
+        }
+    }
+
+    if !kind.is_uppercase() || !proj.display_text.chars().any(char::is_lowercase) {
+        return proj;
+    }
+
+    let preserved = collect_preserved_display_ranges(raw, inlines, &proj);
+    let old_display = std::mem::take(&mut proj.display_text);
+    let (new_display, old_to_new) = uppercase_display_with_offset_map(&old_display, &preserved);
+
+    for run in &mut proj.runs {
+        run.display_range = old_to_new[run.display_range.start]..old_to_new[run.display_range.end];
+    }
+    for cit in &mut proj.citations {
+        cit.display_range = old_to_new[cit.display_range.start]..old_to_new[cit.display_range.end];
+    }
+    for link in &mut proj.links {
+        link.display_range =
+            old_to_new[link.display_range.start]..old_to_new[link.display_range.end];
+    }
+
+    let old_segments = std::mem::take(&mut proj.segments);
+    proj.segments = rebuild_uppercased_segments(raw, &old_display, &old_segments, &old_to_new);
+    proj.display_text = new_display;
+    proj
+}
+
+fn collect_preserved_display_ranges(
+    raw: &str,
+    inlines: &[InlineSpan],
+    proj: &DisplayProjection,
+) -> Vec<Range<usize>> {
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    for run in &proj.runs {
+        if run.style.is_citation() || run.style.is_footnote_ref() || run.object.is_some() {
+            ranges.push(run.display_range.clone());
+        }
+    }
+    for span in inlines {
+        let raw_preserve = match &span.kind {
+            InlineKind::Citation { .. }
+            | InlineKind::FootnoteRef { .. }
+            | InlineKind::InlineMath { .. }
+            | InlineKind::Image { .. } => Some(span.raw_range.clone()),
+            InlineKind::Link { .. } => {
+                if raw.as_bytes().get(span.raw_range.start) == Some(&b'[') {
+                    Some(span.content_range.end..span.raw_range.end)
+                } else {
+                    Some(span.raw_range.clone())
+                }
+            }
+            _ => None,
+        };
+        if let Some(rr) = raw_preserve {
+            let ds = proj.raw_to_display(rr.start);
+            let de = proj.raw_to_display(rr.end);
+            if ds < de {
+                ranges.push(ds..de);
+            }
+        }
+    }
+    if ranges.len() <= 1 {
+        return ranges;
+    }
+    ranges.sort_by_key(|r| (r.start, r.end));
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+    for r in ranges {
+        if let Some(last) = merged.last_mut()
+            && r.start <= last.end
+        {
+            last.end = last.end.max(r.end);
+        } else {
+            merged.push(r);
+        }
+    }
+    merged
+}
+
+fn uppercase_display_with_offset_map(
+    old_display: &str,
+    preserved: &[Range<usize>],
+) -> (String, Vec<usize>) {
+    let mut new_display = String::with_capacity(old_display.len());
+    let mut old_to_new = vec![0usize; old_display.len() + 1];
+    let mut p_idx = 0usize;
+
+    for (idx, ch) in old_display.char_indices() {
+        while p_idx < preserved.len() && preserved[p_idx].end <= idx {
+            p_idx += 1;
+        }
+        let is_preserved = p_idx < preserved.len()
+            && preserved[p_idx].start <= idx
+            && idx < preserved[p_idx].end;
+        let new_start = new_display.len();
+        old_to_new[idx] = new_start;
+        if is_preserved {
+            new_display.push(ch);
+        } else {
+            for up in ch.to_uppercase() {
+                new_display.push(up);
+            }
+        }
+        for slot in &mut old_to_new[(idx + 1)..(idx + ch.len_utf8())] {
+            *slot = new_start;
+        }
+    }
+    old_to_new[old_display.len()] = new_display.len();
+    (new_display, old_to_new)
+}
+
+fn rebuild_uppercased_segments(
+    raw: &str,
+    old_display: &str,
+    old_segments: &[(Range<usize>, Range<usize>)],
+    old_to_new: &[usize],
+) -> Vec<(Range<usize>, Range<usize>)> {
+    let mut out: Vec<(Range<usize>, Range<usize>)> = Vec::with_capacity(old_segments.len());
+
+    for (raw_r, old_disp_r) in old_segments {
+        let new_start = old_to_new[old_disp_r.start];
+        let new_end = old_to_new[old_disp_r.end];
+        let is_verbatim = !old_disp_r.is_empty()
+            && raw_r.len() == old_disp_r.len()
+            && raw.get(raw_r.clone()) == old_display.get(old_disp_r.clone());
+
+        if is_verbatim {
+            push_verbatim_uppercased_segments(raw, raw_r, old_disp_r.start, old_to_new, &mut out);
+        } else {
+            out.push((raw_r.clone(), new_start..new_end));
+        }
+    }
+
+    out
+}
+
+fn push_verbatim_uppercased_segments(
+    raw: &str,
+    raw_r: &Range<usize>,
+    old_disp_start: usize,
+    old_to_new: &[usize],
+    out: &mut Vec<(Range<usize>, Range<usize>)>,
+) {
+    let mut pending: Option<(Range<usize>, Range<usize>)> = None;
+    for (rel, ch) in raw[raw_r.clone()].char_indices() {
+        let ch_len = ch.len_utf8();
+        let ch_raw = (raw_r.start + rel)..(raw_r.start + rel + ch_len);
+        let ch_new = old_to_new[old_disp_start + rel]..old_to_new[old_disp_start + rel + ch_len];
+        let can_merge = ch_raw.len() == ch_new.len()
+            && pending
+                .as_ref()
+                .is_some_and(|(pr, pd)| pr.end == ch_raw.start && pd.end == ch_new.start);
+
+        if can_merge {
+            if let Some((ref mut pr, ref mut pd)) = pending {
+                pr.end = ch_raw.end;
+                pd.end = ch_new.end;
+            }
+            continue;
+        }
+        if let Some(prev) = pending.take() {
+            out.push(prev);
+        }
+        if ch_raw.len() == ch_new.len() {
+            pending = Some((ch_raw, ch_new));
+        } else {
+            out.push((ch_raw, ch_new));
+        }
+    }
+    if let Some(prev) = pending {
+        out.push(prev);
+    }
 }

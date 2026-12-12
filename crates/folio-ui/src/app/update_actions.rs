@@ -1211,6 +1211,15 @@ impl FolioApp {
         Task::batch([focus_task, self.focus_spelling_issue(next_idx)])
     }
 
+    fn best_fix_for_issue(&self, issue: &folio_spell::DocSpellIssue) -> Option<String> {
+        match issue.kind {
+            folio_spell::SpellIssueKind::ScriptLint(_) => issue.quick_fix.clone(),
+            folio_spell::SpellIssueKind::Spelling => {
+                self.suggest_for_word(&issue.word, 1).into_iter().next()
+            }
+        }
+    }
+
     fn autocorrect_focused_issue(&mut self) -> Task<Message> {
         let issues = self.services.spell_cache.doc_issues();
         if issues.is_empty() {
@@ -1223,7 +1232,7 @@ impl FolioApp {
             .filter(|&i| i < issues.len())
             .unwrap_or(0);
         let issue = issues[idx].clone();
-        if let Some(replacement) = self.suggest_for_word(&issue.word, 1).into_iter().next() {
+        if let Some(replacement) = self.best_fix_for_issue(&issue) {
             return self.apply_spell_suggestion(
                 issue.block,
                 issue.raw_range,
@@ -1269,7 +1278,7 @@ impl FolioApp {
                 {
                     continue;
                 }
-                let Some(replacement) = self.suggest_for_word(&issue.word, 1).into_iter().next()
+                let Some(replacement) = self.best_fix_for_issue(issue)
                 else {
                     continue;
                 };

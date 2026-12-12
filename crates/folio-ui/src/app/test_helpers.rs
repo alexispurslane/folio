@@ -957,7 +957,9 @@ impl FolioApp {
             typo: self.typo.clone(),
             raster_mode: self.settings.raster_mode,
             focus_dimming: self.settings.focus_dimming,
+            focus_filter: tab.focus_filter.clone(),
             typewriter_scroll: self.settings.typewriter_scroll,
+            show_page_breaks: self.settings.canvas_guides.show_page_breaks,
             ime_preedit: None,
             show_caret: is_focused
                 && self.input.focused_editor_pane.load(Ordering::Acquire) == pane_id.0,

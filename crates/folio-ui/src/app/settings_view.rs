@@ -532,6 +532,15 @@ impl FolioApp {
                         p,
                     ),
                 ),
+                kit::with_id(
+                    "settings-show-page-breaks",
+                    kit::checkbox_option(
+                        self.settings.canvas_guides.show_page_breaks,
+                        "Show soft page breaks",
+                        Message::SetShowPageBreaks,
+                        p,
+                    ),
+                ),
             ],
             p,
         );

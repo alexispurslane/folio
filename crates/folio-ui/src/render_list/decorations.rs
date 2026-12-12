@@ -3,7 +3,7 @@
 
 use crate::theme::ThemePalette;
 use folio_core::{BlockData, DocPos, RunStyle, project_block_data};
-use folio_spell::{ActiveWordGhost, GhostKind, SpellSpan};
+use folio_spell::{ActiveWordGhost, GhostKind, ScriptLintKind, SpellIssueKind, SpellSpan};
 use folio_typo::{
     AlignmentMode, GlyphAtlas, GlyphKey, GlyphRequest, MathLayout, ParagraphLayoutEngine,
     PositionedGlyph, PositionedParagraph, RasterMode, Rect, TypographyConfig,
@@ -264,6 +264,7 @@ pub(super) struct SpellUnderlineParams<'a> {
     pub(super) autocorrect_range: Option<&'a Range<usize>>,
     pub(super) origin: (f32, f32),
     pub(super) color: [f32; 4],
+    pub(super) warning_color: [f32; 4],
     pub(super) scale: f32,
 }
 
@@ -288,13 +289,27 @@ pub(super) struct CachedQuadShift {
     pub(super) block_idx: usize,
 }
 
+fn spell_kind_tag(kind: SpellIssueKind) -> u64 {
+    match kind {
+        SpellIssueKind::Spelling => 0,
+        SpellIssueKind::ScriptLint(ScriptLintKind::EmptyCharacterCue) => 1,
+        SpellIssueKind::ScriptLint(ScriptLintKind::OrphanParenthetical) => 2,
+        SpellIssueKind::ScriptLint(ScriptLintKind::ConsecutiveSpaces) => 3,
+        SpellIssueKind::ScriptLint(ScriptLintKind::SpeakerCasingDrift) => 4,
+    }
+}
+
 pub(super) fn hash_spell_spans(spans: &[SpellSpan]) -> u64 {
     if spans.is_empty() {
         return 0;
     }
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for sp in spans {
-        for v in [sp.raw_range.start as u64, sp.raw_range.end as u64] {
+        for v in [
+            sp.raw_range.start as u64,
+            sp.raw_range.end as u64,
+            spell_kind_tag(sp.kind),
+        ] {
             h ^= v;
             h = h.wrapping_mul(0x0100_0000_01b3);
         }
@@ -327,13 +342,17 @@ pub(super) fn emit_spell_underlines(params: &SpellUnderlineParams<'_>, sink: &mu
         if disp_start >= disp_end {
             continue;
         }
-        emit_span_wavy_lines(params, disp_start..disp_end, sink);
+        let color = match sp.kind {
+            SpellIssueKind::Spelling => params.color,
+            SpellIssueKind::ScriptLint(_) => params.warning_color,
+        };
+        emit_span_wavy_lines(params, disp_start..disp_end, color, sink);
     }
     if !emitted_autocorrect && let Some(ar) = params.autocorrect_range {
         let disp_start = params.proj.raw_to_display(ar.start);
         let disp_end = params.proj.raw_to_display(ar.end);
         if disp_start < disp_end {
-            emit_span_wavy_lines(params, disp_start..disp_end, sink);
+            emit_span_wavy_lines(params, disp_start..disp_end, params.color, sink);
         }
     }
 }
@@ -341,6 +360,7 @@ pub(super) fn emit_spell_underlines(params: &SpellUnderlineParams<'_>, sink: &mu
 fn emit_span_wavy_lines(
     params: &SpellUnderlineParams<'_>,
     disp_range: Range<usize>,
+    color: [f32; 4],
     sink: &mut QuadSink,
 ) {
     for line in &params.laid.lines {
@@ -354,6 +374,16 @@ fn emit_span_wavy_lines(
                 max_x = max_x.max(g.x + g.advance);
             }
         }
+        // Also inspect `caret_spans` so whitespace-only script lint spans (such as
+        // `ScriptLintKind::ConsecutiveSpaces`) draw exact wavy underlines across glue spaces.
+        for cs in &line.caret_spans {
+            if cs.display_byte_range.start < disp_range.end
+                && cs.display_byte_range.end > disp_range.start
+            {
+                min_x = min_x.min(cs.x_start);
+                max_x = max_x.max(cs.x_end);
+            }
+        }
         if min_x.is_finite() && max_x > min_x {
             sink.push_wavy_underline(
                 (
@@ -361,7 +391,7 @@ fn emit_span_wavy_lines(
                     params.origin.1 + line.baseline_y + 1.8,
                 ),
                 max_x - min_x,
-                params.color,
+                color,
                 params.scale,
             );
         }
