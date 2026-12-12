@@ -1,9 +1,9 @@
-//! Data-driven Right Drawer Script Inspector (`Cast` and `Locations`) and inline
-//! semantic `Change Character Name` workflow with opt-in `Action` mention review.
+//! Data-driven Right Drawer Script Inspector (`Cast` and `Locations`) and centered
+//! `Change Character Name` modal workflow with opt-in `Action` mention review.
 
 use super::focus_filter::speaker_at_block;
 use super::widgets::truncate;
-use super::{FolioApp, Message, RightDrawer};
+use super::{ActiveOverlay, FolioApp, Message, RightDrawer};
 use crate::kit::{self, SegmentOption};
 use crate::render_list::FocusFilter;
 use crate::workspace::DocId;
@@ -21,10 +21,18 @@ pub const RIGHT_TAB_SCRIPT_ID: &str = "right-tab-script";
 pub const SCRIPT_SUBTAB_CAST_ID: &str = "script-inspector-subtab-cast";
 /// Stable semantic widget ID for the Locations segmented control option.
 pub const SCRIPT_SUBTAB_LOCATIONS_ID: &str = "script-inspector-subtab-locations";
-/// Stable semantic widget ID for the inline character rename text input.
+/// Stable semantic widget ID for the centered Change Character Name modal card.
+pub const RENAME_CHARACTER_MODAL_ID: &str = "rename-character-modal";
+/// Stable semantic widget ID for the character rename text input.
 pub const SCRIPT_RENAME_INPUT_ID: &str = "script-rename-input";
-/// Stable semantic widget ID for the inline character rename commit button.
+/// Stable semantic widget ID for the character rename commit button.
 pub const SCRIPT_RENAME_APPLY_ID: &str = "script-rename-apply";
+/// Stable semantic widget ID for the character rename cancel button.
+pub const SCRIPT_RENAME_CANCEL_ID: &str = "script-rename-cancel";
+/// Stable semantic widget ID for the Select all Action mentions button.
+pub const SCRIPT_RENAME_SELECT_ALL_ID: &str = "script-rename-select-all";
+/// Stable semantic widget ID for the Clear Action mentions button.
+pub const SCRIPT_RENAME_CLEAR_ALL_ID: &str = "script-rename-clear-all";
 
 /// Upper cap on rendered rows per Script Inspector list so huge casts stay O(viewport)-fast.
 const MAX_RENDERED_ROSTER_ROWS: usize = 200;
@@ -45,6 +53,8 @@ pub enum ScriptInspectorAction {
     OpenRenameForCaret,
     RenameInputChanged(String),
     ToggleActionMention(usize),
+    SelectAllActionMentions,
+    ClearActionMentions,
     ApplyRename,
     CancelRename,
     CycleLocation(String),
@@ -58,9 +68,9 @@ pub(super) struct ActionMentionRow {
     pub(super) snippet: String,
 }
 
-/// Ephemeral inline state while semantic `Change Character Name` is open in the Script drawer.
+/// Ephemeral modal state while centered `Change Character Name` is open in `ActiveOverlay`.
 #[derive(Debug, Clone)]
-pub(super) struct CharacterRenameState {
+pub struct RenameCharacterModalState {
     pub(super) doc_id: DocId,
     pub(super) old_canonical: String,
     pub(super) cue_count: usize,
@@ -73,7 +83,6 @@ pub(super) struct CharacterRenameState {
 #[derive(Default)]
 pub(crate) struct ScriptInspectorState {
     pub(super) subtab: ScriptInspectorTab,
-    pub(super) rename: Option<CharacterRenameState>,
     pub(super) location_cycle: HashMap<(DocId, String), usize>,
 }
 
@@ -118,6 +127,11 @@ fn format_cast_stats(ch: &CharacterStats) -> String {
 }
 
 impl FolioApp {
+    /// Returns `true` when the centered Change Character Name modal is open.
+    pub fn is_rename_character_modal_open(&self) -> bool {
+        self.overlay.is_rename_character()
+    }
+
     /// Returns `true` in `O(1)` when the active document contains at least one screenplay block.
     pub(super) fn active_doc_has_script_blocks(&self) -> bool {
         self.active_document()
@@ -125,7 +139,7 @@ impl FolioApp {
     }
 
     pub(super) fn clear_script_inspector_transient(&mut self) {
-        self.script_inspector.rename = None;
+        self.overlay.close_rename_character();
     }
 
     pub(super) fn toggle_script_inspector_from_palette(&mut self) -> Task<Message> {
@@ -149,9 +163,6 @@ impl FolioApp {
         match action {
             ScriptInspectorAction::SetSubtab(tab) => {
                 self.script_inspector.subtab = tab;
-                if tab != ScriptInspectorTab::Cast {
-                    self.script_inspector.rename = None;
-                }
                 Task::none()
             }
             ScriptInspectorAction::OpenRename(canonical) => {
@@ -159,22 +170,35 @@ impl FolioApp {
             }
             ScriptInspectorAction::OpenRenameForCaret => self.open_character_rename_for_caret(),
             ScriptInspectorAction::RenameInputChanged(value) => {
-                if let Some(ref mut ren) = self.script_inspector.rename {
+                if let Some(ren) = self.overlay.as_rename_character_mut() {
                     ren.new_name = value;
                 }
                 Task::none()
             }
             ScriptInspectorAction::ToggleActionMention(block_idx) => {
-                if let Some(ref mut ren) = self.script_inspector.rename
+                if let Some(ren) = self.overlay.as_rename_character_mut()
                     && !ren.selected_action_blocks.remove(&block_idx)
                 {
                     ren.selected_action_blocks.insert(block_idx);
                 }
                 Task::none()
             }
+            ScriptInspectorAction::SelectAllActionMentions => {
+                if let Some(ren) = self.overlay.as_rename_character_mut() {
+                    ren.selected_action_blocks =
+                        ren.action_rows.iter().map(|r| r.block_idx).collect();
+                }
+                Task::none()
+            }
+            ScriptInspectorAction::ClearActionMentions => {
+                if let Some(ren) = self.overlay.as_rename_character_mut() {
+                    ren.selected_action_blocks.clear();
+                }
+                Task::none()
+            }
             ScriptInspectorAction::ApplyRename => self.apply_character_rename(),
             ScriptInspectorAction::CancelRename => {
-                self.script_inspector.rename = None;
+                self.overlay.close_rename_character();
                 self.focus_editor()
             }
             ScriptInspectorAction::CycleLocation(loc_name) => {
@@ -188,10 +212,6 @@ impl FolioApp {
             self.status_toast = "No screenplay blocks in this document".into();
             return self.focus_editor();
         }
-        self.settings.panels.right_panel_open = true;
-        self.settings.right_drawer_tab = RightDrawer::Script;
-        self.script_inspector.subtab = ScriptInspectorTab::Cast;
-        self.persist_settings();
 
         let detected = self.active_tab_model().and_then(|tab| {
             let cur_block = tab.session.cursor.block;
@@ -235,35 +255,37 @@ impl FolioApp {
         let mentions = find_action_character_mentions(&doc_snap, &canonical);
         let action_rows = group_action_mentions_by_block(mentions);
 
-        self.script_inspector.subtab = ScriptInspectorTab::Cast;
-        self.script_inspector.rename = Some(CharacterRenameState {
-            doc_id,
-            old_canonical: canonical,
-            cue_count,
-            new_name: String::new(),
-            action_rows,
-            selected_action_blocks: HashSet::new(),
-        });
+        self.open_overlay(ActiveOverlay::RenameCharacter(Box::new(
+            RenameCharacterModalState {
+                doc_id,
+                old_canonical: canonical,
+                cue_count,
+                new_name: String::new(),
+                action_rows,
+                selected_action_blocks: HashSet::new(),
+            },
+        )));
         self.focus_chrome_input(SCRIPT_RENAME_INPUT_ID)
     }
 
     fn apply_character_rename(&mut self) -> Task<Message> {
-        let Some(rename) = self.script_inspector.rename.clone() else {
+        let Some(current) = self.overlay.as_rename_character() else {
             return Task::none();
         };
-        let Some(doc_id) = self.active_doc_id() else {
-            self.script_inspector.rename = None;
-            return Task::none();
-        };
-        if rename.doc_id != doc_id {
-            self.script_inspector.rename = None;
-            return Task::none();
-        }
-        let trimmed_new = rename.new_name.trim();
-        if trimmed_new.is_empty() {
+        if current.new_name.trim().is_empty() {
             self.status_toast = "Enter a new character name".into();
             return Task::none();
         }
+        let Some(rename) = self.overlay.take_rename_character() else {
+            return Task::none();
+        };
+        let Some(doc_id) = self.active_doc_id() else {
+            return Task::none();
+        };
+        if rename.doc_id != doc_id {
+            return Task::none();
+        }
+        let trimmed_new = rename.new_name.trim();
         let (new_canon, _) = canonical_character_name(trimmed_new);
         let Some(tab) = self.active_tab_model_mut() else {
             return Task::none();
@@ -278,7 +300,6 @@ impl FolioApp {
         );
         let edit_count = replacements.len();
         if edit_count == 0 {
-            self.script_inspector.rename = None;
             self.status_toast = format!("No matching cues found for {}", rename.old_canonical);
             return self.focus_editor();
         }
@@ -291,7 +312,6 @@ impl FolioApp {
             tab.active_word_ghost = None;
         });
 
-        self.script_inspector.rename = None;
         self.mark_document_dirty(doc_id);
         self.status_toast = format!(
             "Renamed {} to {} ({edit_count} edits)",
@@ -374,7 +394,7 @@ impl FolioApp {
                 .into()
         } else {
             match self.script_inspector.subtab {
-                ScriptInspectorTab::Cast => self.view_script_cast_list(&snap.characters, doc_id),
+                ScriptInspectorTab::Cast => self.view_script_cast_list(&snap.characters),
                 ScriptInspectorTab::Locations => self.view_script_locations_list(&snap.locations),
             }
         };
@@ -385,29 +405,12 @@ impl FolioApp {
             .into()
     }
 
-    fn view_script_cast_list<'a>(
-        &'a self,
-        characters: &[CharacterStats],
-        doc_id: DocId,
-    ) -> Element<'a, Message> {
+    fn view_script_cast_list<'a>(&'a self, characters: &[CharacterStats]) -> Element<'a, Message> {
         let p = self.settings.theme.palette();
-        let mut root = column![].spacing(8).height(Length::Fill);
-
-        if let Some(ref ren) = self.script_inspector.rename
-            && ren.doc_id == doc_id
-        {
-            root = root
-                .push(self.view_character_rename_panel(ren))
-                .push(kit::hairline_h(p.border));
-        }
-
         if characters.is_empty() {
-            return root
-                .push(
-                    text("No speaking characters yet. Type a Character cue to populate the cast.")
-                        .size(12.0)
-                        .color(kit::rgba(p.muted_ink)),
-                )
+            return text("No speaking characters yet. Type a Character cue to populate the cast.")
+                .size(12.0)
+                .color(kit::rgba(p.muted_ink))
                 .into();
         }
 
@@ -477,21 +480,54 @@ impl FolioApp {
             );
         }
 
-        root.push(scrollable(list).height(Length::Fill)).into()
+        scrollable(list).height(Length::Fill).into()
     }
 
-    fn view_character_rename_panel<'a>(
+    pub(super) fn view_rename_character_modal<'a>(
         &'a self,
-        ren: &'a CharacterRenameState,
+        ren: &'a RenameCharacterModalState,
     ) -> Element<'a, Message> {
         let p = self.settings.theme.palette();
         let cue_unit = if ren.cue_count == 1 { "cue" } else { "cues" };
-        let checked_actions = ren.selected_action_blocks.len();
-        let summary = if checked_actions == 0 {
-            format!(
-                "Updates {} Character {cue_unit} (keeps extensions like V.O. / CONT'D).",
-                ren.cue_count
+        let subtitle = format!(
+            "Renaming {} across {} character {cue_unit} (extensions like (V.O.) are preserved)",
+            ren.old_canonical, ren.cue_count
+        );
+
+        let header = row![
+            column![
+                text("Change Character Name")
+                    .size(15.0)
+                    .color(kit::rgba(p.ink)),
+                text(subtitle).size(11.0).color(kit::rgba(p.muted_ink)),
+            ]
+            .spacing(3)
+            .width(Length::Fill),
+            kit::subtle_button(
+                "×",
+                Message::ScriptInspector(ScriptInspectorAction::CancelRename),
+                p,
+            ),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Start);
+
+        let name_field = kit::labeled_field(
+            "New character name",
+            kit::text_field(
+                "Enter new character name…",
+                &ren.new_name,
+                |v| Message::ScriptInspector(ScriptInspectorAction::RenameInputChanged(v)),
+                p,
             )
+            .id(Id::new(SCRIPT_RENAME_INPUT_ID))
+            .on_submit(Message::ScriptInspector(ScriptInspectorAction::ApplyRename)),
+            p,
+        );
+
+        let checked_actions = ren.selected_action_blocks.len();
+        let footer_summary = if checked_actions == 0 {
+            format!("{} character {cue_unit}", ren.cue_count)
         } else {
             let a_unit = if checked_actions == 1 {
                 "Action block"
@@ -499,72 +535,16 @@ impl FolioApp {
                 "Action blocks"
             };
             format!(
-                "Updates {} Character {cue_unit} + {checked_actions} opt-in {a_unit}.",
+                "{} character {cue_unit} + {checked_actions} {a_unit}",
                 ren.cue_count
             )
         };
 
-        let input = kit::text_field(
-            "New character name...",
-            &ren.new_name,
-            |v| Message::ScriptInspector(ScriptInspectorAction::RenameInputChanged(v)),
-            p,
-        )
-        .id(Id::new(SCRIPT_RENAME_INPUT_ID))
-        .on_submit(Message::ScriptInspector(ScriptInspectorAction::ApplyRename));
-
-        let mut panel = column![
-            text(format!("Rename {}", ren.old_canonical))
-                .size(12.0)
-                .color(kit::rgba(p.ink)),
-            input,
-            text(summary).size(10.5).color(kit::rgba(p.muted_ink)),
-        ]
-        .spacing(6);
-
-        if !ren.action_rows.is_empty() {
-            panel = panel.push(
-                text(format!(
-                    "Action mentions ({}, opt-in only)",
-                    ren.action_rows.len()
-                ))
-                .size(10.5)
-                .color(kit::rgba(p.muted_ink)),
-            );
-            let mut mentions_col = column![].spacing(4);
-            for row_m in ren.action_rows.iter().take(40) {
-                let checked = ren.selected_action_blocks.contains(&row_m.block_idx);
-                let label = if row_m.match_count > 1 {
-                    format!(
-                        "{} ({}×)",
-                        truncate(&row_m.snippet, 34),
-                        row_m.match_count
-                    )
-                } else {
-                    truncate(&row_m.snippet, 38)
-                };
-                let blk_idx = row_m.block_idx;
-                let cb = kit::checkbox_option(
-                    checked,
-                    label,
-                    move |_| {
-                        Message::ScriptInspector(ScriptInspectorAction::ToggleActionMention(
-                            blk_idx,
-                        ))
-                    },
-                    p,
-                );
-                mentions_col = mentions_col.push(
-                    container(cb).id(Id::from(format!("script-rename-action-{blk_idx}"))),
-                );
-            }
-            panel = panel.push(scrollable(mentions_col).height(Length::Fixed(116.0)));
-        }
-
-        let actions = row![
+        let footer = row![
+            text(footer_summary).size(11.0).color(kit::rgba(p.muted_ink)),
             space::horizontal(),
             kit::with_id(
-                "script-rename-cancel",
+                SCRIPT_RENAME_CANCEL_ID,
                 kit::secondary_button(
                     "Cancel",
                     Message::ScriptInspector(ScriptInspectorAction::CancelRename),
@@ -580,14 +560,115 @@ impl FolioApp {
                 ),
             ),
         ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        let body = column![
+            header,
+            kit::hairline_h(p.border),
+            name_field,
+            self.view_rename_action_mentions(ren),
+            kit::hairline_h(p.border),
+            footer,
+        ]
+        .spacing(12);
+
+        let card = container(body)
+            .id(Id::new(RENAME_CHARACTER_MODAL_ID))
+            .width(Length::Fixed(480.0))
+            .padding(20)
+            .style(move |_| kit::elevated_popover_surface(p));
+
+        kit::modal_dialog(
+            card,
+            self.window_outer_radius(),
+            0.24,
+            Message::ScriptInspector(ScriptInspectorAction::CancelRename),
+        )
+    }
+
+    fn view_rename_action_mentions<'a>(
+        &'a self,
+        ren: &'a RenameCharacterModalState,
+    ) -> Element<'a, Message> {
+        let p = self.settings.theme.palette();
+        if ren.action_rows.is_empty() {
+            return text("No matching mentions found in Action blocks.")
+                .size(11.5)
+                .color(kit::rgba(p.muted_ink))
+                .into();
+        }
+
+        let mut header = row![
+            text(format!(
+                "Action mentions ({}, opt-in only)",
+                ren.action_rows.len()
+            ))
+            .size(11.5)
+            .color(kit::rgba(p.muted_ink)),
+            space::horizontal(),
+        ]
         .spacing(6)
         .align_y(Alignment::Center);
 
-        container(panel.push(actions))
-            .padding([8, 8])
+        if ren.action_rows.len() > 1 {
+            header = header
+                .push(kit::with_id(
+                    SCRIPT_RENAME_SELECT_ALL_ID,
+                    kit::subtle_button(
+                        "Select all",
+                        Message::ScriptInspector(ScriptInspectorAction::SelectAllActionMentions),
+                        p,
+                    ),
+                ))
+                .push(kit::with_id(
+                    SCRIPT_RENAME_CLEAR_ALL_ID,
+                    kit::subtle_button(
+                        "Clear",
+                        Message::ScriptInspector(ScriptInspectorAction::ClearActionMentions),
+                        p,
+                    ),
+                ));
+        }
+
+        let mut mentions_col = column![].spacing(6);
+        for row_m in ren.action_rows.iter().take(120) {
+            let checked = ren.selected_action_blocks.contains(&row_m.block_idx);
+            let blk_num = row_m.block_idx + 1;
+            let meta = if row_m.match_count > 1 {
+                format!("Block {blk_num} · {}×", row_m.match_count)
+            } else {
+                format!("Block {blk_num}")
+            };
+            let label = format!("{}  ({meta})", truncate(&row_m.snippet, 54));
+            let blk_idx = row_m.block_idx;
+            let cb = kit::checkbox_option(
+                checked,
+                label,
+                move |_| {
+                    Message::ScriptInspector(ScriptInspectorAction::ToggleActionMention(blk_idx))
+                },
+                p,
+            );
+            mentions_col = mentions_col.push(
+                container(cb)
+                    .id(Id::from(format!("script-rename-action-{blk_idx}")))
+                    .padding(Padding {
+                        top: 2.0,
+                        right: 10.0,
+                        bottom: 2.0,
+                        left: 2.0,
+                    }),
+            );
+        }
+
+        let list_h = ((ren.action_rows.len() as f32) * 32.0).clamp(52.0, 210.0);
+        let list_box = container(scrollable(mentions_col).height(Length::Fixed(list_h)))
             .width(Length::Fill)
-            .style(move |_| kit::tinted_band_surface(p))
-            .into()
+            .padding([8, 8])
+            .style(move |_| kit::tinted_band_surface(p));
+
+        column![header, list_box].spacing(6).into()
     }
 
     fn view_script_locations_list<'a>(

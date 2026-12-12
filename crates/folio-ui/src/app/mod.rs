@@ -67,7 +67,9 @@ pub use script_autocomplete::{
     build_script_candidates, detect_active_autocomplete_trigger,
 };
 pub use script_inspector::{
-    RIGHT_TAB_SCRIPT_ID, SCRIPT_RENAME_APPLY_ID, SCRIPT_RENAME_INPUT_ID, SCRIPT_SUBTAB_CAST_ID,
+    RENAME_CHARACTER_MODAL_ID, RIGHT_TAB_SCRIPT_ID, RenameCharacterModalState,
+    SCRIPT_RENAME_APPLY_ID, SCRIPT_RENAME_CANCEL_ID, SCRIPT_RENAME_CLEAR_ALL_ID,
+    SCRIPT_RENAME_INPUT_ID, SCRIPT_RENAME_SELECT_ALL_ID, SCRIPT_SUBTAB_CAST_ID,
     SCRIPT_SUBTAB_LOCATIONS_ID, ScriptInspectorAction, ScriptInspectorTab,
 };
 pub use search_ops::{SearchPanelMode, SearchPanelState};

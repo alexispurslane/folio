@@ -1,16 +1,17 @@
 //! Screenplay Outline scene cards (`SceneHeading`), `O(log B)` eighths-of-a-page timing,
-//! Synopsis comment previews, and distinct miniature block silhouettes for `UnifiedDocumentMap`.
+//! Synopsis comment previews, and real per-word pill & Dual Dialogue layout for `UnifiedDocumentMap`.
 
-use super::draw_blocks::{fill_bordered_quad, fill_simple_quad};
 use super::widget::{
     CollapsedDotLayout, DrawPalette, ItemHighlight, compute_collapsed_dot_layout,
     draw_chevron_quads, draw_collapsed_heading_dots, draw_landmark_highlight_rect,
 };
 use super::{
-    CHEVRON_W, CollapsedMatchSummary, DocumentMapBlockKind, DocumentMapItem,
-    DocumentMapItemVisual, HEADING_GAP, LandmarkItemBase, PAD_X, RIGHT_PAD_X,
-    assemble_landmark_item, ellipsize_heading_for_width, section_child_x,
+    BLOCK_GAP, CHEVRON_W, CollapsedMatchSummary, DocumentMapBlock, DocumentMapBlockKind,
+    DocumentMapItem, DocumentMapItemVisual, DocumentMapPill, DualDialogueSide, HEADING_GAP,
+    LandmarkItemBase, PAD_X, PillWrapSpec, RIGHT_PAD_X, assemble_landmark_item,
+    ellipsize_heading_for_width, layout_word_pills, section_child_x,
 };
+use crate::match_review::MatchMinimapWord;
 use folio_core::{BlockFlags, DocumentSnapshot, ScriptElementKind};
 use folio_typo::{
     TypographyConfig, dual_dialogue_pair_at, format_eighths_of_page, screenplay_page_body_height_px,
@@ -67,7 +68,7 @@ pub(super) fn extract_scene_synopsis(snapshot: &DocumentSnapshot, block_id: u64)
 }
 
 /// Classifies one screenplay block into its `DocumentMapBlockKind` in `O(log B)` (for `SceneHeading`)
-/// or `O(1)` (for screenplay body elements, including Dual Dialogue pair detection).
+/// or `O(1)` (for screenplay body elements).
 pub(super) fn classify_script_block_kind(
     snapshot: &DocumentSnapshot,
     block_idx: usize,
@@ -95,29 +96,24 @@ pub(super) fn classify_script_block_kind(
             }
         }
         ScriptElementKind::Action => DocumentMapBlockKind::ScriptAction,
-        ScriptElementKind::Character => {
-            if dual_dialogue_pair_at(snapshot, block_idx).is_some() {
-                DocumentMapBlockKind::ScriptDualDialogue
-            } else {
-                DocumentMapBlockKind::ScriptCharacter
-            }
-        }
-        ScriptElementKind::Parenthetical => {
-            if dual_dialogue_pair_at(snapshot, block_idx).is_some() {
-                DocumentMapBlockKind::ScriptDualDialogue
-            } else {
-                DocumentMapBlockKind::ScriptParenthetical
-            }
-        }
-        ScriptElementKind::Dialogue => {
-            if dual_dialogue_pair_at(snapshot, block_idx).is_some() {
-                DocumentMapBlockKind::ScriptDualDialogue
-            } else {
-                DocumentMapBlockKind::ScriptDialogue
-            }
-        }
+        ScriptElementKind::Character => DocumentMapBlockKind::ScriptCharacter,
+        ScriptElementKind::Parenthetical => DocumentMapBlockKind::ScriptParenthetical,
+        ScriptElementKind::Dialogue => DocumentMapBlockKind::ScriptDialogue,
         ScriptElementKind::Transition => DocumentMapBlockKind::ScriptTransition,
         ScriptElementKind::Shot => DocumentMapBlockKind::ScriptShot,
+    }
+}
+
+/// Returns which side of a paired Dual Dialogue run `block_idx` belongs to, if any.
+pub(super) fn classify_dual_dialogue_side(
+    snapshot: &DocumentSnapshot,
+    block_idx: usize,
+) -> Option<DualDialogueSide> {
+    let pair = dual_dialogue_pair_at(snapshot, block_idx)?;
+    if pair.is_left(block_idx) {
+        Some(DualDialogueSide::Left)
+    } else {
+        Some(DualDialogueSide::Right)
     }
 }
 
@@ -214,222 +210,273 @@ pub(super) fn build_scene_heading_item(spec: SceneHeadingItemSpec<'_>) -> (Docum
     (item, y_bot + HEADING_GAP)
 }
 
-/// Computes compact silhouette dimensions for one screenplay body block.
-pub(super) fn layout_script_silhouette(
+/// Geometry rectangle for one screenplay body row inside `UnifiedDocumentMap`.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ScriptRowRect {
+    pub x: f32,
+    pub width: f32,
+    pub y_top: f32,
+}
+
+/// Lays out real per-word `DocumentMapPill`s for one single-column screenplay body block
+/// using column proportions matching `folio_typo::script_block_typography`.
+pub(super) fn layout_script_body_pills(
     kind: &DocumentMapBlockKind,
-    block_x: f32,
-    avail_w: f32,
-    y_top: f32,
+    words: &[MatchMinimapWord],
+    rect: ScriptRowRect,
+    pills: &mut Vec<DocumentMapPill>,
 ) -> Option<(f32, DocumentMapItemVisual)> {
-    match kind {
-        DocumentMapBlockKind::ScriptAction => Some((
-            y_top + 9.0,
+    let row_right = rect.x + rect.width;
+    let (spec, visual) = match kind {
+        DocumentMapBlockKind::ScriptAction => (
+            PillWrapSpec {
+                start_x: rect.x,
+                wrap_x: rect.x,
+                max_x: row_right,
+                right_align: false,
+            },
             DocumentMapItemVisual::ScriptAction {
-                x: block_x,
-                width: avail_w,
+                x: rect.x,
+                width: rect.width,
             },
-        )),
-        DocumentMapBlockKind::ScriptCharacter => Some((
-            y_top + 4.5,
-            DocumentMapItemVisual::ScriptCharacter {
-                x: block_x,
-                width: avail_w,
+        ),
+        DocumentMapBlockKind::ScriptShot => (
+            PillWrapSpec {
+                start_x: rect.x,
+                wrap_x: rect.x,
+                max_x: row_right,
+                right_align: false,
             },
-        )),
-        DocumentMapBlockKind::ScriptParenthetical => Some((
-            y_top + 3.5,
-            DocumentMapItemVisual::ScriptParenthetical {
-                x: block_x,
-                width: avail_w,
-            },
-        )),
-        DocumentMapBlockKind::ScriptDialogue => Some((
-            y_top + 9.5,
-            DocumentMapItemVisual::ScriptDialogue {
-                x: block_x,
-                width: avail_w,
-            },
-        )),
-        DocumentMapBlockKind::ScriptDualDialogue => Some((
-            y_top + 10.5,
-            DocumentMapItemVisual::ScriptDualDialogue {
-                x: block_x,
-                width: avail_w,
-            },
-        )),
-        DocumentMapBlockKind::ScriptTransition => Some((
-            y_top + 4.5,
-            DocumentMapItemVisual::ScriptTransition {
-                x: block_x,
-                width: avail_w,
-            },
-        )),
-        DocumentMapBlockKind::ScriptShot => Some((
-            y_top + 5.0,
             DocumentMapItemVisual::ScriptShot {
-                x: block_x,
-                width: avail_w,
+                x: rect.x,
+                width: rect.width,
             },
-        )),
-        _ => None,
-    }
+        ),
+        DocumentMapBlockKind::ScriptCharacter => {
+            let start_x = rect.x + rect.width * 0.367;
+            (
+                PillWrapSpec {
+                    start_x,
+                    wrap_x: start_x,
+                    max_x: row_right.max(start_x + 16.0),
+                    right_align: false,
+                },
+                DocumentMapItemVisual::ScriptCharacter {
+                    x: rect.x,
+                    width: rect.width,
+                    dual: None,
+                },
+            )
+        }
+        DocumentMapBlockKind::ScriptParenthetical => {
+            let start_x = rect.x + rect.width * 0.267;
+            let max_x = (rect.x + rect.width * (1.0 - 0.317)).max(start_x + 16.0);
+            (
+                PillWrapSpec {
+                    start_x,
+                    wrap_x: start_x,
+                    max_x: max_x.min(row_right),
+                    right_align: false,
+                },
+                DocumentMapItemVisual::ScriptParenthetical {
+                    x: rect.x,
+                    width: rect.width,
+                    dual: None,
+                },
+            )
+        }
+        DocumentMapBlockKind::ScriptDialogue => {
+            let start_x = rect.x + rect.width * 0.167;
+            let max_x = (rect.x + rect.width * (1.0 - 0.250)).max(start_x + 20.0);
+            (
+                PillWrapSpec {
+                    start_x,
+                    wrap_x: start_x,
+                    max_x: max_x.min(row_right),
+                    right_align: false,
+                },
+                DocumentMapItemVisual::ScriptDialogue {
+                    x: rect.x,
+                    width: rect.width,
+                    dual: None,
+                },
+            )
+        }
+        DocumentMapBlockKind::ScriptTransition => {
+            let start_x = rect.x + rect.width * 0.45;
+            (
+                PillWrapSpec {
+                    start_x,
+                    wrap_x: start_x,
+                    max_x: row_right.max(start_x + 16.0),
+                    right_align: true,
+                },
+                DocumentMapItemVisual::ScriptTransition {
+                    x: rect.x,
+                    width: rect.width,
+                },
+            )
+        }
+        _ => return None,
+    };
+
+    let y_bot = layout_word_pills(words, spec, rect.y_top, pills);
+    Some((y_bot, visual))
 }
 
-fn fill_silhouette_bar<Renderer: iced::advanced::graphics::core::Renderer>(
-    renderer: &mut Renderer,
-    rect: Rectangle,
-    hit: ItemHighlight,
-    base_color: Color,
-    dp: &DrawPalette,
-) {
-    let color = hit.color.unwrap_or(base_color);
-    if hit.is_focus {
-        fill_bordered_quad(
-            renderer,
-            Rectangle::new(
-                Point::new(rect.x - 1.5, rect.y - 1.5),
-                Size::new(rect.width + 3.0, rect.height + 3.0),
+/// One speaker block passed to [`layout_dual_dialogue_pair`].
+pub(super) struct DualColumnBlock<'a> {
+    pub block_idx: usize,
+    pub block_id: u64,
+    pub kind: &'a DocumentMapBlockKind,
+    pub words: &'a [MatchMinimapWord],
+    pub block_matches: Vec<usize>,
+    pub has_secondary_match: bool,
+    pub flags: BlockFlags,
+}
+
+fn layout_one_dual_column(
+    blocks: &[DualColumnBlock<'_>],
+    side: DualDialogueSide,
+    col_rect: ScriptRowRect,
+    items: &mut Vec<DocumentMapItem>,
+    pills: &mut Vec<DocumentMapPill>,
+) -> f32 {
+    let mut y = col_rect.y_top;
+    let mut end_y = col_rect.y_top;
+    let col_right = col_rect.x + col_rect.width;
+
+    for blk in blocks {
+        let pill_start = pills.len();
+        let (start_x, max_x, visual) = match blk.kind {
+            DocumentMapBlockKind::ScriptCharacter => (
+                col_rect.x + col_rect.width * 0.22,
+                col_right,
+                DocumentMapItemVisual::ScriptCharacter {
+                    x: col_rect.x,
+                    width: col_rect.width,
+                    dual: Some(side),
+                },
             ),
-            dp.focus_bg,
-            dp.accent,
-            2.5,
+            DocumentMapBlockKind::ScriptParenthetical => {
+                let sx = col_rect.x + col_rect.width * 0.12;
+                let mx = (col_rect.x + col_rect.width * 0.88).max(sx + 12.0).min(col_right);
+                (
+                    sx,
+                    mx,
+                    DocumentMapItemVisual::ScriptParenthetical {
+                        x: col_rect.x,
+                        width: col_rect.width,
+                        dual: Some(side),
+                    },
+                )
+            }
+            _ => (
+                col_rect.x,
+                col_right,
+                DocumentMapItemVisual::ScriptDialogue {
+                    x: col_rect.x,
+                    width: col_rect.width,
+                    dual: Some(side),
+                },
+            ),
+        };
+        let y_bot = layout_word_pills(
+            blk.words,
+            PillWrapSpec {
+                start_x,
+                wrap_x: start_x,
+                max_x,
+                right_align: false,
+            },
+            y,
+            pills,
         );
+        items.push(DocumentMapItem {
+            block_idx: blk.block_idx,
+            block_id: blk.block_id,
+            covered_block_end: blk.block_idx + 1,
+            subtree_block_end: blk.block_idx + 1,
+            y_top: y,
+            y_bot,
+            pill_start,
+            pill_end: pills.len(),
+            first_match: blk.block_matches.first().copied(),
+            has_match_indices: blk.block_matches.clone(),
+            has_secondary_match: blk.has_secondary_match,
+            flags: blk.flags,
+            visual,
+        });
+        end_y = y_bot;
+        y = y_bot + BLOCK_GAP;
     }
-    fill_simple_quad(renderer, rect, color, rect.height * 0.5);
+
+    end_y
 }
 
-/// Draws miniature screenplay element silhouettes inside `UnifiedDocumentMap`.
-pub(super) fn draw_script_silhouette<Renderer: iced::advanced::graphics::core::Renderer>(
-    renderer: &mut Renderer,
-    item: &DocumentMapItem,
-    bounds: Rectangle,
-    hit: ItemHighlight,
-    dp: &DrawPalette,
-) {
-    let y = bounds.y + item.y_top;
-    let strong = Color::from_rgba(dp.muted_ink.r, dp.muted_ink.g, dp.muted_ink.b, 0.56);
-    let soft = dp.pill_normal;
+/// Lays out one paired Dual Dialogue turn as two side-by-side real word-pill columns inside
+/// `row_rect`, pushing real `DocumentMapItem`s and `DocumentMapPill`s for every block in both
+/// `left_blocks` and `right_blocks`. Returns `left_end_y.max(right_end_y)`.
+pub(super) fn layout_dual_dialogue_pair(
+    left_blocks: &[DualColumnBlock<'_>],
+    right_blocks: &[DualColumnBlock<'_>],
+    row_rect: ScriptRowRect,
+    items: &mut Vec<DocumentMapItem>,
+    pills: &mut Vec<DocumentMapPill>,
+) -> f32 {
+    const COL_GAP: f32 = 6.0;
+    let col_w = ((row_rect.width - COL_GAP) * 0.5).max(24.0);
+    let left_rect = ScriptRowRect {
+        x: row_rect.x,
+        width: col_w,
+        y_top: row_rect.y_top,
+    };
+    let right_rect = ScriptRowRect {
+        x: row_rect.x + col_w + COL_GAP,
+        width: col_w,
+        y_top: row_rect.y_top,
+    };
+    let left_end_y = layout_one_dual_column(left_blocks, DualDialogueSide::Left, left_rect, items, pills);
+    let right_end_y = layout_one_dual_column(right_blocks, DualDialogueSide::Right, right_rect, items, pills);
+    left_end_y.max(right_end_y)
+}
 
-    match item.visual {
-        DocumentMapItemVisual::ScriptAction { x, width } => {
-            let bx = bounds.x + x;
-            fill_silhouette_bar(
-                renderer,
-                Rectangle::new(Point::new(bx, y), Size::new(width * 0.94, 3.0)),
-                hit,
-                soft,
-                dp,
-            );
-            fill_silhouette_bar(
-                renderer,
-                Rectangle::new(Point::new(bx, y + 5.5), Size::new(width * 0.72, 3.0)),
-                hit,
-                soft,
-                dp,
-            );
-        }
-        DocumentMapItemVisual::ScriptCharacter { x, width } => {
-            let cw = (width * 0.30).clamp(18.0, 56.0);
-            let cx = bounds.x + x + width * 0.35;
-            fill_silhouette_bar(
-                renderer,
-                Rectangle::new(Point::new(cx, y + 0.5), Size::new(cw, 3.2)),
-                hit,
-                strong,
-                dp,
-            );
-        }
-        DocumentMapItemVisual::ScriptParenthetical { x, width } => {
-            let pw = (width * 0.26).clamp(16.0, 48.0);
-            let px = bounds.x + x + width * 0.31;
-            fill_silhouette_bar(
-                renderer,
-                Rectangle::new(Point::new(px, y + 0.5), Size::new(pw, 2.2)),
-                hit,
-                soft,
-                dp,
-            );
-        }
-        DocumentMapItemVisual::ScriptDialogue { x, width } => {
-            let dx = bounds.x + x + width * 0.18;
-            let dw = (width * 0.58).max(24.0);
-            fill_silhouette_bar(
-                renderer,
-                Rectangle::new(Point::new(dx, y + 0.5), Size::new(dw, 3.0)),
-                hit,
-                soft,
-                dp,
-            );
-            fill_silhouette_bar(
-                renderer,
-                Rectangle::new(Point::new(dx, y + 5.5), Size::new(dw * 0.82, 3.0)),
-                hit,
-                soft,
-                dp,
-            );
-        }
-        DocumentMapItemVisual::ScriptDualDialogue { x, width } => {
-            let gap = 6.0;
-            let col_w = ((width - gap) * 0.46).max(16.0);
-            let left_x = bounds.x + x + (width - (col_w * 2.0 + gap)) * 0.5;
-            let right_x = left_x + col_w + gap;
-            for col_x in [left_x, right_x] {
-                fill_silhouette_bar(
-                    renderer,
-                    Rectangle::new(Point::new(col_x, y + 0.5), Size::new(col_w * 0.65, 2.5)),
-                    hit,
-                    strong,
-                    dp,
-                );
-                fill_silhouette_bar(
-                    renderer,
-                    Rectangle::new(Point::new(col_x, y + 5.0), Size::new(col_w, 2.5)),
-                    hit,
-                    soft,
-                    dp,
-                );
-                fill_silhouette_bar(
-                    renderer,
-                    Rectangle::new(Point::new(col_x, y + 8.5), Size::new(col_w * 0.8, 2.2)),
-                    hit,
-                    soft,
-                    dp,
-                );
-            }
-        }
-        DocumentMapItemVisual::ScriptTransition { x, width } => {
-            let tw = (width * 0.28).clamp(18.0, 52.0);
-            let tx = bounds.x + x + (width - tw).max(0.0);
-            fill_silhouette_bar(
-                renderer,
-                Rectangle::new(Point::new(tx, y + 0.5), Size::new(tw, 3.0)),
-                hit,
-                strong,
-                dp,
-            );
-        }
-        DocumentMapItemVisual::ScriptShot { x, width } => {
-            let bx = bounds.x + x;
-            let pip_col = hit.color.unwrap_or(dp.accent);
-            fill_simple_quad(
-                renderer,
-                Rectangle::new(Point::new(bx, y + 0.5), Size::new(3.0, 3.5)),
-                pip_col,
-                1.0,
-            );
-            fill_silhouette_bar(
-                renderer,
-                Rectangle::new(
-                    Point::new(bx + 5.5, y + 0.8),
-                    Size::new((width - 5.5).max(14.0) * 0.86, 3.0),
-                ),
-                hit,
-                strong,
-                dp,
-            );
-        }
-        _ => {}
+/// Scans a contiguous `Left` + `Right` Dual Dialogue run starting at `start_idx` inside
+/// `blocks`, lays out both columns side-by-side inside `row_rect`, and returns
+/// `Some((next_idx, pair_bot))` when a complete pair was matched.
+pub(super) fn layout_eager_dual_dialogue_run(
+    blocks: &[DocumentMapBlock],
+    start_idx: usize,
+    row_rect: ScriptRowRect,
+    items: &mut Vec<DocumentMapItem>,
+    pills: &mut Vec<DocumentMapPill>,
+) -> Option<(usize, f32)> {
+    let mut left_end = start_idx;
+    while left_end < blocks.len() && blocks[left_end].dual_side == Some(DualDialogueSide::Left) {
+        left_end += 1;
     }
+    let mut right_end = left_end;
+    while right_end < blocks.len() && blocks[right_end].dual_side == Some(DualDialogueSide::Right) {
+        right_end += 1;
+    }
+    if left_end == start_idx || right_end == left_end {
+        return None;
+    }
+    fn to_dual(b: &DocumentMapBlock) -> DualColumnBlock<'_> {
+        DualColumnBlock {
+            block_idx: b.block_idx,
+            block_id: b.block_id,
+            kind: &b.kind,
+            words: &b.words,
+            block_matches: b.block_matches.clone(),
+            has_secondary_match: b.has_secondary_match,
+            flags: b.flags,
+        }
+    }
+    let left_blocks: Vec<DualColumnBlock<'_>> = blocks[start_idx..left_end].iter().map(to_dual).collect();
+    let right_blocks: Vec<DualColumnBlock<'_>> = blocks[left_end..right_end].iter().map(to_dual).collect();
+    let pair_bot = layout_dual_dialogue_pair(&left_blocks, &right_blocks, row_rect, items, pills);
+    Some((right_end, pair_bot))
 }
 
 /// Draws a collapsible screenplay `SceneHeading` landmark row with timing badge and optional

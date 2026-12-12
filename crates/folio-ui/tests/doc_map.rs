@@ -1964,3 +1964,449 @@ fn document_map_preserves_search_and_spell_highlights_on_screenplay_blocks_and_s
         }
     ));
 }
+
+#[test]
+fn screenplay_body_blocks_emit_real_word_pills_with_mass_and_right_aligned_transitions() {
+    use folio_core::ScriptElementKind;
+
+    let doc = DocumentBuffer::from_blocks(vec![
+        BlockData::script(ScriptElementKind::SceneHeading, "INT. ARCHIVE - DAY"),
+        BlockData::script(ScriptElementKind::Action, "Rain falls."),
+        BlockData::script(
+            ScriptElementKind::Action,
+            "Water streaks down the tall arched windows while distant thunder rolls across the courtyard and illuminates rows of dusty leather ledgers along every wooden shelf.",
+        ),
+        BlockData::script(ScriptElementKind::Character, "MARA"),
+        BlockData::script(ScriptElementKind::Parenthetical, "(softly breathing)"),
+        BlockData::script(ScriptElementKind::Dialogue, "No way."),
+        BlockData::script(
+            ScriptElementKind::Dialogue,
+            "Every single entry in this entire catalog was altered before midnight and nobody at the desk noticed the missing page numbers or the fresh ink smudged across the margin.",
+        ),
+        BlockData::script(ScriptElementKind::Transition, "CUT TO:"),
+        BlockData::script(ScriptElementKind::Shot, "CLOSE ON THE KEY"),
+        BlockData::script(ScriptElementKind::Action, ""),
+    ]);
+
+    let data = build_document_map(&doc, &[], &HashMap::new());
+    let eager = compute_document_map_layout(&data, &BTreeSet::new(), 280.0);
+
+    let source = DocumentMapSource {
+        snapshot: doc.snapshot(),
+        matches: Arc::new(DocumentMapMatches::default()),
+        secondary_matches: Arc::new(DocumentMapMatches::default()),
+        image_aspects: Arc::new(HashMap::new()),
+        doc_id: 77,
+        doc_version: doc.version(),
+        ..DocumentMapSource::empty()
+    };
+    let mut lru = WordPillLru::new();
+    let vframe = compute_viewport_camera_frame(
+        &source,
+        &BTreeSet::new(),
+        DocumentMapViewport {
+            width: 280.0,
+            height: 800.0,
+            camera: DocumentMapCamera::default(),
+        },
+        &mut lru,
+    );
+
+    let expected_counts = [
+        (1usize, 2usize),  // short Action
+        (2, 25),           // long Action
+        (3, 1),            // Character
+        (4, 2),            // Parenthetical
+        (5, 2),            // short Dialogue
+        (6, 29),           // long Dialogue
+        (7, 2),            // Transition
+        (8, 4),            // Shot
+        (9, 0),            // empty Action
+    ];
+
+    for (mode, layout, expected_right_edge) in [
+        ("eager", &eager, 280.0 - 13.0),
+        ("virtual", &vframe.layout, 280.0 - 10.0),
+    ] {
+        for &(blk_idx, want_pills) in &expected_counts {
+            let item = layout
+                .items
+                .iter()
+                .find(|it| it.block_idx == blk_idx)
+                .unwrap_or_else(|| panic!("{mode}: missing item for block {blk_idx}"));
+            let got = item.pill_end - item.pill_start;
+            assert_eq!(
+                got, want_pills,
+                "{mode}: block {blk_idx} must emit {want_pills} real word pills, got {got}"
+            );
+        }
+
+        let item_of = |blk: usize| layout.items.iter().find(|it| it.block_idx == blk).unwrap();
+        let pills_of = |blk: usize| {
+            let it = item_of(blk);
+            &layout.pills[it.pill_start..it.pill_end]
+        };
+
+        // Visual mass: longer Action and Dialogue wrap across multiple pill rows taller than short ones.
+        let short_act_h = item_of(1).y_bot - item_of(1).y_top;
+        let long_act_h = item_of(2).y_bot - item_of(2).y_top;
+        assert!(
+            long_act_h > short_act_h + 5.0,
+            "{mode}: 25-word Action ({long_act_h}) must wrap taller than 2-word Action ({short_act_h})"
+        );
+        let long_act_rows: BTreeSet<i32> = pills_of(2).iter().map(|p| (p.y * 10.0) as i32).collect();
+        assert!(
+            long_act_rows.len() >= 2,
+            "{mode}: 25-word Action must wrap onto >= 2 pill rows"
+        );
+        let short_dlg_h = item_of(5).y_bot - item_of(5).y_top;
+        let long_dlg_h = item_of(6).y_bot - item_of(6).y_top;
+        assert!(
+            long_dlg_h > short_dlg_h + 10.0,
+            "{mode}: 29-word Dialogue ({long_dlg_h}) must be taller than 2-word Dialogue ({short_dlg_h})"
+        );
+        let long_dlg_rows: BTreeSet<i32> = pills_of(6).iter().map(|p| (p.y * 10.0) as i32).collect();
+        assert!(
+            long_dlg_rows.len() >= 3,
+            "{mode}: 29-word Dialogue must wrap onto >= 3 pill rows"
+        );
+
+        // Screenplay column indentation ordering: Action == Shot < Dialogue < Parenthetical < Character.
+        let action_x = pills_of(1)[0].x;
+        let shot_x = pills_of(8)[0].x;
+        let dlg_x = pills_of(5)[0].x;
+        let paren_x = pills_of(4)[0].x;
+        let char_x = pills_of(3)[0].x;
+        assert!((action_x - shot_x).abs() < 0.5, "{mode}: Shot must align with Action");
+        assert!(
+            action_x < dlg_x && dlg_x < paren_x && paren_x < char_x,
+            "{mode}: expected action({action_x}) < dialogue({dlg_x}) < paren({paren_x}) < char({char_x})"
+        );
+
+        // Transition pills align flush right to the column right edge.
+        let trans_right = pills_of(7)
+            .iter()
+            .map(|p| p.x + p.width)
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            (trans_right - expected_right_edge).abs() < 0.75,
+            "{mode}: Transition right edge {trans_right} must align flush to {expected_right_edge}"
+        );
+
+        // Empty Action reserves positive placeholder height with zero pills.
+        let empty_item = item_of(9);
+        assert!(empty_item.y_bot > empty_item.y_top);
+    }
+}
+
+#[test]
+fn screenplay_outline_single_misspelled_word_marks_only_that_one_pill() {
+    use folio_core::ScriptElementKind;
+    use folio_spell::DocSpellIssue;
+    use folio_ui::build_document_map_with_secondary;
+
+    let action_text = "The old ferey waits by the dark stone pier.";
+    let dialogue_text = "I never trusted that ferey captain at all.";
+    let spaces_text = "Rain  falls.";
+    let doc = DocumentBuffer::from_blocks(vec![
+        BlockData::script(ScriptElementKind::SceneHeading, "EXT. HARBOR - NIGHT"),
+        BlockData::script(ScriptElementKind::Action, action_text),
+        BlockData::script(ScriptElementKind::Character, "MARA"),
+        BlockData::script(ScriptElementKind::Dialogue, dialogue_text),
+        BlockData::script(ScriptElementKind::Action, spaces_text),
+    ]);
+
+    let ferey_act_start = action_text.find("ferey").unwrap();
+    let pier_start = action_text.find("pier").unwrap();
+    let ferey_dlg_start = dialogue_text.find("ferey").unwrap();
+
+    let primary_anchors = vec![MatchAnchor {
+        block_idx: 1,
+        raw_range: pier_start..(pier_start + 4),
+    }];
+    let secondary_anchors = vec![
+        MatchAnchor {
+            block_idx: 1,
+            raw_range: ferey_act_start..(ferey_act_start + 5),
+        },
+        MatchAnchor {
+            block_idx: 3,
+            raw_range: ferey_dlg_start..(ferey_dlg_start + 5),
+        },
+        // Strictly between-words lint (consecutive spaces): must mark ZERO word pills!
+        MatchAnchor {
+            block_idx: 4,
+            raw_range: 4..6,
+        },
+    ];
+
+    let data = build_document_map_with_secondary(
+        &doc,
+        &primary_anchors,
+        &secondary_anchors,
+        &HashMap::new(),
+    );
+    let eager = compute_document_map_layout(&data, &BTreeSet::new(), 280.0);
+
+    let primary_spans = vec![folio_core::SearchMatchSpan {
+        block_idx: 1,
+        start: pier_start as u32,
+        end: (pier_start + 4) as u32,
+    }];
+    let primary_runs = vec![BlockMatchRun {
+        block_idx: 1,
+        first_match: 0,
+        count: 1,
+    }];
+    let spell_issues = vec![
+        DocSpellIssue::spelling(1, ferey_act_start..(ferey_act_start + 5), "ferey".into()),
+        DocSpellIssue::spelling(3, ferey_dlg_start..(ferey_dlg_start + 5), "ferey".into()),
+        DocSpellIssue::spelling(4, 4..6, "  ".into()),
+    ];
+    let source = DocumentMapSource {
+        snapshot: doc.snapshot(),
+        matches: Arc::new(DocumentMapMatches::from_search(
+            Arc::new(primary_spans),
+            Arc::new(primary_runs),
+            1,
+        )),
+        secondary_matches: Arc::new(DocumentMapMatches::from_spell_issues(&spell_issues, 1)),
+        image_aspects: Arc::new(HashMap::new()),
+        doc_id: 78,
+        doc_version: doc.version(),
+        ..DocumentMapSource::empty()
+    };
+    let mut lru = WordPillLru::new();
+    let vframe = compute_viewport_camera_frame(
+        &source,
+        &BTreeSet::new(),
+        DocumentMapViewport {
+            width: 280.0,
+            height: 600.0,
+            camera: DocumentMapCamera::default(),
+        },
+        &mut lru,
+    );
+
+    for (mode, layout) in [("eager", &eager), ("virtual", &vframe.layout)] {
+        let pills_of = |blk: usize| {
+            let it = layout.items.iter().find(|it| it.block_idx == blk).unwrap();
+            &layout.pills[it.pill_start..it.pill_end]
+        };
+
+        let act_pills = pills_of(1);
+        assert_eq!(act_pills.len(), 9, "{mode}: Action has 9 words");
+        assert_eq!(
+            act_pills.iter().filter(|p| p.secondary_hit).count(),
+            1,
+            "{mode}: only the single misspelled word 'ferey' may set secondary_hit"
+        );
+        assert!(act_pills[2].secondary_hit, "{mode}: word index 2 ('ferey') must be secondary_hit");
+        assert_eq!(
+            act_pills.iter().filter(|p| p.match_idx.is_some()).count(),
+            1,
+            "{mode}: only the single matched word 'pier.' may set match_idx"
+        );
+        assert_eq!(act_pills[8].match_idx, Some(0));
+
+        let dlg_pills = pills_of(3);
+        assert_eq!(dlg_pills.len(), 8, "{mode}: Dialogue has 8 words");
+        assert_eq!(
+            dlg_pills.iter().filter(|p| p.secondary_hit).count(),
+            1,
+            "{mode}: only 'ferey' in Dialogue may set secondary_hit"
+        );
+        assert!(dlg_pills[4].secondary_hit);
+
+        let spaces_pills = pills_of(4);
+        assert_eq!(spaces_pills.len(), 2);
+        assert_eq!(
+            spaces_pills.iter().filter(|p| p.secondary_hit).count(),
+            0,
+            "{mode}: between-word lint must not paint word pills red"
+        );
+    }
+}
+
+fn assert_dual_dialogue_layout(mode: &str, layout: &folio_ui::doc_map::DocumentMapLayout) {
+    let item_of = |blk: usize| {
+        layout
+            .items
+            .iter()
+            .find(|it| it.block_idx == blk)
+            .unwrap_or_else(|| panic!("{mode}: missing item for block {blk}"))
+    };
+    let pills_of = |blk: usize| {
+        let it = item_of(blk);
+        &layout.pills[it.pill_start..it.pill_end]
+    };
+
+    // Every block in the pair gets its own real item with its own real word count.
+    assert_eq!(pills_of(2).len(), 1, "{mode}: ELIAS has 1 pill");
+    assert_eq!(pills_of(3).len(), 2, "{mode}: (leaning in) has 2 pills");
+    assert_eq!(pills_of(4).len(), 11, "{mode}: left dialogue has 11 pills");
+    assert_eq!(pills_of(5).len(), 1, "{mode}: MARA has 1 pill");
+    assert_eq!(pills_of(6).len(), 5, "{mode}: right dialogue has 5 pills");
+
+    // Left and right Character cues start at the exact same vertical Y.
+    let left_char = item_of(2);
+    let right_char = item_of(5);
+    assert!(
+        (left_char.y_top - right_char.y_top).abs() < 0.5,
+        "{mode}: dual columns must share top Y (left={}, right={})",
+        left_char.y_top,
+        right_char.y_top
+    );
+
+    // Strictly side-by-side: every left pill ends strictly left of every right pill!
+    let left_max_x = [2, 3, 4]
+        .into_iter()
+        .flat_map(|b| pills_of(b).iter())
+        .map(|p| p.x + p.width)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let right_min_x = [5, 6]
+        .into_iter()
+        .flat_map(|b| pills_of(b).iter())
+        .map(|p| p.x)
+        .fold(f32::INFINITY, f32::min);
+    assert!(
+        left_max_x + 4.0 <= right_min_x,
+        "{mode}: left pills max_x ({left_max_x}) must be strictly left of right pills min_x ({right_min_x})"
+    );
+
+    // Following Action block sits below the taller of the two columns.
+    let pair_bot = item_of(4).y_bot.max(item_of(6).y_bot);
+    assert!(
+        item_of(7).y_top >= pair_bot,
+        "{mode}: next block y_top ({}) must sit below dual pair bottom ({pair_bot})",
+        item_of(7).y_top
+    );
+
+    // Clicking a right-column pill hits the RIGHT speaker's block (not the left column!).
+    let mara_pill = pills_of(5)[0];
+    assert_eq!(
+        hit_test_document_map(
+            layout,
+            mara_pill.x + mara_pill.width * 0.5,
+            mara_pill.y + mara_pill.height * 0.5,
+            false,
+        ),
+        Some(DocumentMapHit::Block(5)),
+        "{mode}: clicking right-column MARA pill must hit block 5"
+    );
+
+    let elias_pill = pills_of(2)[0];
+    assert_eq!(
+        hit_test_document_map(
+            layout,
+            elias_pill.x + elias_pill.width * 0.5,
+            elias_pill.y + elias_pill.height * 0.5,
+            false,
+        ),
+        Some(DocumentMapHit::Block(2)),
+        "{mode}: clicking left-column ELIAS pill must hit block 2"
+    );
+
+    // Clicking the matched pill in right-column Dialogue selects Match(0).
+    let matched_pill = pills_of(6)
+        .iter()
+        .find(|p| p.match_idx == Some(0))
+        .expect("matched pill in right dialogue");
+    assert_eq!(
+        hit_test_document_map(
+            layout,
+            matched_pill.x + matched_pill.width * 0.5,
+            matched_pill.y + matched_pill.height * 0.5,
+            true,
+        ),
+        Some(DocumentMapHit::Match(0)),
+        "{mode}: clicking matched right-column pill must return Match(0)"
+    );
+}
+
+#[test]
+fn dual_dialogue_outline_renders_side_by_side_columns_and_hit_tests_right_column_in_eager_and_virtual_modes() {
+    use folio_core::ScriptElementKind;
+
+    let right_dlg_text = "No, we wait until morning.";
+    let doc = DocumentBuffer::from_blocks(vec![
+        BlockData::script(ScriptElementKind::SceneHeading, "INT. COFFEE SHOP - DAY"),
+        BlockData::script(ScriptElementKind::Action, "They argue across the table."),
+        BlockData::script(ScriptElementKind::Character, "ELIAS"),
+        BlockData::script(ScriptElementKind::Parenthetical, "(leaning in)"),
+        BlockData::script(
+            ScriptElementKind::Dialogue,
+            "We need to catch the midnight train before the storm hits.",
+        ),
+        BlockData::Script {
+            kind: ScriptElementKind::Character,
+            text: "MARA".into(),
+            dual: true,
+        },
+        BlockData::script(ScriptElementKind::Dialogue, right_dlg_text),
+        BlockData::script(ScriptElementKind::Action, "Silence settles."),
+    ]);
+
+    let morning_start = right_dlg_text.find("morning").unwrap();
+    let anchors = vec![MatchAnchor {
+        block_idx: 6,
+        raw_range: morning_start..(morning_start + 7),
+    }];
+    let data = build_document_map(&doc, &anchors, &HashMap::new());
+    let eager = compute_document_map_layout(&data, &BTreeSet::new(), 280.0);
+
+    let spans = vec![folio_core::SearchMatchSpan {
+        block_idx: 6,
+        start: morning_start as u32,
+        end: (morning_start + 7) as u32,
+    }];
+    let runs = vec![BlockMatchRun {
+        block_idx: 6,
+        first_match: 0,
+        count: 1,
+    }];
+    let source = DocumentMapSource {
+        snapshot: doc.snapshot(),
+        matches: Arc::new(DocumentMapMatches::from_search(
+            Arc::new(spans),
+            Arc::new(runs),
+            1,
+        )),
+        secondary_matches: Arc::new(DocumentMapMatches::default()),
+        image_aspects: Arc::new(HashMap::new()),
+        doc_id: 79,
+        doc_version: doc.version(),
+        ..DocumentMapSource::empty()
+    };
+    let mut lru = WordPillLru::new();
+    let vframe_top = compute_viewport_camera_frame(
+        &source,
+        &BTreeSet::new(),
+        DocumentMapViewport {
+            width: 280.0,
+            height: 600.0,
+            camera: DocumentMapCamera::default(),
+        },
+        &mut lru,
+    );
+    // Camera anchored right inside the right-hand Dual Dialogue block (block 6) must back up
+    // cleanly to include the full paired left + right columns!
+    let block6_y = doc.block_y_offset(6) + f64::from(folio_ui::DOCUMENT_TOP_PADDING_PX);
+    let vframe_mid = compute_viewport_camera_frame(
+        &source,
+        &BTreeSet::new(),
+        DocumentMapViewport {
+            width: 280.0,
+            height: 600.0,
+            camera: DocumentMapCamera {
+                editor_scroll_y: block6_y,
+                editor_viewport_h: 200.0,
+            },
+        },
+        &mut lru,
+    );
+
+    assert_dual_dialogue_layout("eager", &eager);
+    assert_dual_dialogue_layout("virtual-top", &vframe_top.layout);
+    assert_dual_dialogue_layout("virtual-mid", &vframe_mid.layout);
+}

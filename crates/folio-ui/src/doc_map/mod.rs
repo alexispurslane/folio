@@ -20,8 +20,9 @@ pub use widget::{UnifiedDocumentMap, UnifiedDocumentMapHandlers, UnifiedDocument
 use crate::match_review::{MatchAnchor, MatchMinimapWord};
 use folio_core::{BlockData, BlockFlags, CalloutKind, DocumentBuffer, DocumentSnapshot};
 use script_outline::{
-    SceneHeadingItemSpec, build_scene_heading_item, classify_script_block_kind,
-    default_script_page_body_height_px, layout_script_silhouette, scene_child_x,
+    SceneHeadingItemSpec, ScriptRowRect, build_scene_heading_item, classify_dual_dialogue_side,
+    classify_script_block_kind, default_script_page_body_height_px,
+    layout_eager_dual_dialogue_run, layout_script_body_pills, scene_child_x,
 };
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
@@ -46,6 +47,13 @@ pub(super) fn heading_top_margin(level: u8, has_prev_item: bool) -> f32 {
     }
 }
 
+/// Column side of a screenplay block inside a paired Dual Dialogue turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DualDialogueSide {
+    Left,
+    Right,
+}
+
 /// Typed miniature visual representation of one block inside the unified document map.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DocumentMapBlockKind {
@@ -59,7 +67,6 @@ pub enum DocumentMapBlockKind {
     ScriptCharacter,
     ScriptParenthetical,
     ScriptDialogue,
-    ScriptDualDialogue,
     ScriptTransition,
     ScriptShot,
     Paragraph,
@@ -77,12 +84,32 @@ pub enum DocumentMapBlockKind {
     BibliographyEntry,
 }
 
+pub(super) fn block_kind_uses_word_pills(kind: &DocumentMapBlockKind) -> bool {
+    matches!(
+        kind,
+        DocumentMapBlockKind::Paragraph
+            | DocumentMapBlockKind::Quote
+            | DocumentMapBlockKind::Callout { .. }
+            | DocumentMapBlockKind::BulletItem
+            | DocumentMapBlockKind::NumberedItem
+            | DocumentMapBlockKind::BibliographyEntry
+            | DocumentMapBlockKind::ScriptAction
+            | DocumentMapBlockKind::ScriptCharacter
+            | DocumentMapBlockKind::ScriptParenthetical
+            | DocumentMapBlockKind::ScriptDialogue
+            | DocumentMapBlockKind::ScriptTransition
+            | DocumentMapBlockKind::ScriptShot
+    )
+}
+
 /// One document block captured in `DocumentMapData`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DocumentMapBlock {
     pub block_idx: usize,
     pub block_id: u64,
     pub kind: DocumentMapBlockKind,
+    /// Present when this block belongs to the left or right column of a paired Dual Dialogue turn.
+    pub dual_side: Option<DualDialogueSide>,
     pub words: Vec<MatchMinimapWord>,
     /// Ordered match indices occurring inside this block (including matches in headings,
     /// code, math, or tables that do not render as prose word pills).
@@ -145,18 +172,17 @@ pub enum DocumentMapItemVisual {
     ScriptCharacter {
         x: f32,
         width: f32,
+        dual: Option<DualDialogueSide>,
     },
     ScriptParenthetical {
         x: f32,
         width: f32,
+        dual: Option<DualDialogueSide>,
     },
     ScriptDialogue {
         x: f32,
         width: f32,
-    },
-    ScriptDualDialogue {
-        x: f32,
-        width: f32,
+        dual: Option<DualDialogueSide>,
     },
     ScriptTransition {
         x: f32,
@@ -216,6 +242,30 @@ pub enum DocumentMapItemVisual {
         height: f32,
     },
     BibliographyEntry,
+}
+
+impl DocumentMapItemVisual {
+    /// Returns horizontal column bounds `(x_min, x_max)` for side-by-side Dual Dialogue items.
+    pub(super) fn dual_column_bounds(&self) -> Option<(f32, f32)> {
+        match *self {
+            Self::ScriptCharacter {
+                x,
+                width,
+                dual: Some(_),
+            }
+            | Self::ScriptParenthetical {
+                x,
+                width,
+                dual: Some(_),
+            }
+            | Self::ScriptDialogue {
+                x,
+                width,
+                dual: Some(_),
+            } => Some((x, x + width)),
+            _ => None,
+        }
+    }
 }
 
 /// One visible laid-out block row inside `DocumentMapLayout`.
@@ -441,27 +491,30 @@ pub fn build_document_map_with_secondary(
         let block_matches: Vec<usize> = (block_match_start..match_cursor).collect();
         let has_secondary_match = !sec_slice.is_empty();
         let kind = classify_block_kind(&snapshot, block_idx, image_aspects, page_body_h);
-        let words = match kind {
-            DocumentMapBlockKind::Paragraph
-            | DocumentMapBlockKind::Quote
-            | DocumentMapBlockKind::Callout { .. }
-            | DocumentMapBlockKind::BulletItem
-            | DocumentMapBlockKind::NumberedItem
-            | DocumentMapBlockKind::BibliographyEntry => {
-                let text = block.data.editable_text();
-                tokenize_words_for_block_with_secondary(
-                    &text,
-                    block_matches_slice,
-                    block_match_start,
-                    sec_slice,
-                )
+        let dual_side = match kind {
+            DocumentMapBlockKind::ScriptCharacter
+            | DocumentMapBlockKind::ScriptParenthetical
+            | DocumentMapBlockKind::ScriptDialogue => {
+                classify_dual_dialogue_side(&snapshot, block_idx)
             }
-            _ => Vec::new(),
+            _ => None,
+        };
+        let words = if block_kind_uses_word_pills(&kind) {
+            let text = block.data.editable_text();
+            tokenize_words_for_block_with_secondary(
+                &text,
+                block_matches_slice,
+                block_match_start,
+                sec_slice,
+            )
+        } else {
+            Vec::new()
         };
         blocks.push(DocumentMapBlock {
             block_idx,
             block_id: block.id,
             kind,
+            dual_side,
             words,
             block_matches,
             has_secondary_match,
@@ -549,13 +602,26 @@ fn summarize_collapsed_matches(
     }
 }
 
-struct PillWrapSpec {
-    start_x: f32,
-    wrap_x: f32,
-    max_x: f32,
+pub(super) struct PillWrapSpec {
+    pub start_x: f32,
+    pub wrap_x: f32,
+    pub max_x: f32,
+    pub right_align: bool,
 }
 
-fn layout_word_pills(
+fn right_align_pill_line(pills: &mut [DocumentMapPill], max_x: f32) {
+    let Some(last) = pills.last() else {
+        return;
+    };
+    let dx = (max_x - (last.x + last.width)).max(0.0);
+    if dx > 0.0 {
+        for p in pills {
+            p.x += dx;
+        }
+    }
+}
+
+pub(super) fn layout_word_pills(
     words: &[MatchMinimapWord],
     spec: PillWrapSpec,
     y_top: f32,
@@ -564,10 +630,11 @@ fn layout_word_pills(
     if words.is_empty() {
         return y_top + PILL_H;
     }
-    let avail = (spec.max_x - spec.start_x).max(32.0);
-    let max_pill_w = (avail * 0.42).clamp(14.0, 40.0);
+    let avail = (spec.max_x - spec.start_x).max(20.0);
+    let max_pill_w = (avail * 0.42).clamp(10.0, 40.0).min(avail);
     let mut x = spec.start_x;
     let mut y = y_top;
+    let mut line_pill_start = pills.len();
 
     for w in words {
         let pw = (f32::from(w.len) * 2.1).clamp(5.0, max_pill_w);
@@ -577,6 +644,10 @@ fn layout_word_pills(
             spec.wrap_x
         };
         if x > line_start && x + pw > spec.max_x {
+            if spec.right_align {
+                right_align_pill_line(&mut pills[line_pill_start..], spec.max_x);
+            }
+            line_pill_start = pills.len();
             x = spec.wrap_x;
             y += PILL_LINE_STEP;
         }
@@ -589,6 +660,10 @@ fn layout_word_pills(
             secondary_hit: w.secondary_hit,
         });
         x += pw + PILL_WORD_GAP;
+    }
+
+    if spec.right_align {
+        right_align_pill_line(&mut pills[line_pill_start..], spec.max_x);
     }
 
     y + PILL_H
@@ -726,6 +801,7 @@ pub(super) fn build_body_item(
                     start_x: spec.block_x,
                     wrap_x: spec.block_x,
                     max_x: spec.max_x,
+                    right_align: false,
                 },
                 y_top,
                 pills,
@@ -741,6 +817,7 @@ pub(super) fn build_body_item(
                     start_x: pills_x,
                     wrap_x: pills_x,
                     max_x: spec.max_x,
+                    right_align: false,
                 },
                 y_top,
                 pills,
@@ -757,6 +834,7 @@ pub(super) fn build_body_item(
                     start_x: inner_x,
                     wrap_x: inner_x,
                     max_x: inner_max,
+                    right_align: false,
                 },
                 pills_top,
                 pills,
@@ -780,6 +858,7 @@ pub(super) fn build_body_item(
                     start_x: pills_x,
                     wrap_x: pills_x,
                     max_x: spec.max_x,
+                    right_align: false,
                 },
                 y_top,
                 pills,
@@ -795,6 +874,7 @@ pub(super) fn build_body_item(
                     start_x: pills_x,
                     wrap_x: pills_x,
                     max_x: spec.max_x,
+                    right_align: false,
                 },
                 y_top,
                 pills,
@@ -808,13 +888,24 @@ pub(super) fn build_body_item(
                     start_x: spec.block_x,
                     wrap_x: spec.block_x + 7.0,
                     max_x: spec.max_x,
+                    right_align: false,
                 },
                 y_top,
                 pills,
             );
             (bot, DocumentMapItemVisual::BibliographyEntry)
         }
-        other => layout_non_prose_map_item(other, spec.block_x, avail_w, y_top)?,
+        other => layout_script_body_pills(
+            other,
+            spec.words,
+            ScriptRowRect {
+                x: spec.block_x,
+                width: avail_w,
+                y_top,
+            },
+            pills,
+        )
+        .or_else(|| layout_non_prose_map_item(other, spec.block_x, avail_w, y_top))?,
     };
 
     let item = DocumentMapItem {
@@ -915,7 +1006,7 @@ fn layout_non_prose_map_item(
                 },
             ))
         }
-        other => layout_script_silhouette(other, block_x, avail_w, y_top),
+        _ => None,
     }
 }
 
@@ -1021,6 +1112,23 @@ impl<'a> LayoutCursor<'a> {
             self.y = next_y;
         }
     }
+
+    fn layout_dual_dialogue_run(&mut self, start_idx: usize, block_x: f32) -> Option<usize> {
+        let avail_w = (self.max_x - block_x).max(40.0);
+        let (right_end, pair_bot) = layout_eager_dual_dialogue_run(
+            self.blocks,
+            start_idx,
+            ScriptRowRect {
+                x: block_x,
+                width: avail_w,
+                y_top: self.y,
+            },
+            &mut self.items,
+            &mut self.pills,
+        )?;
+        self.y = pair_bot + BLOCK_GAP;
+        Some(right_end)
+    }
 }
 
 /// Pure layout function mapping `DocumentMapData` and collapsed heading block IDs
@@ -1061,8 +1169,14 @@ pub fn compute_document_map_layout(
                 } else {
                     section_child_x(current_section_level)
                 };
-                cursor.layout_body_block(blk, block_x);
-                idx += 1;
+                if blk.dual_side == Some(DualDialogueSide::Left)
+                    && let Some(next_idx) = cursor.layout_dual_dialogue_run(idx, block_x)
+                {
+                    idx = next_idx;
+                } else {
+                    cursor.layout_body_block(blk, block_x);
+                    idx += 1;
+                }
             }
         }
     }
@@ -1092,6 +1206,13 @@ fn hit_test_item_pills(
     None
 }
 
+fn item_contains_point_x(item: &DocumentMapItem, local_x: f32) -> bool {
+    match item.visual.dual_column_bounds() {
+        Some((x_min, x_max)) => local_x >= x_min - 2.5 && local_x <= x_max + 2.5,
+        None => true,
+    }
+}
+
 /// Hit-tests `(local_x, local_y)` against collapsible headings, highlighted matches, and blocks.
 pub fn hit_test_document_map(
     layout: &DocumentMapLayout,
@@ -1102,12 +1223,9 @@ pub fn hit_test_document_map(
     if layout.items.is_empty() {
         return None;
     }
-    let idx = layout.items.partition_point(|it| it.y_bot + 3.0 < local_y);
-    let lo = idx.saturating_sub(1);
-    let hi = (idx + 1).min(layout.items.len());
 
     // Priority 1: anywhere across a collapsible heading or scene row toggles collapse/expand.
-    for it in &layout.items[lo..hi] {
+    for it in &layout.items {
         if local_y >= it.y_top - 2.0
             && local_y <= it.y_bot + 2.0
             && matches!(
@@ -1127,18 +1245,23 @@ pub fn hit_test_document_map(
 
     // Priority 2: highlighted word pills (only when highlights are active).
     if show_highlights {
-        for it in &layout.items[lo..hi] {
-            if let Some(hit) =
-                hit_test_item_pills(&layout.pills[it.pill_start..it.pill_end], local_x, local_y)
+        for it in &layout.items {
+            if local_y >= it.y_top - 3.0
+                && local_y <= it.y_bot + 3.0
+                && let Some(hit) =
+                    hit_test_item_pills(&layout.pills[it.pill_start..it.pill_end], local_x, local_y)
             {
                 return Some(hit);
             }
         }
     }
 
-    // Priority 3: body block row or leaf heading (highlighted match or centered block jump).
-    for it in &layout.items[lo..hi] {
-        if local_y >= it.y_top - 2.5 && local_y <= it.y_bot + 2.5 {
+    // Priority 3: body block row or leaf heading (respecting side-by-side Dual Dialogue columns).
+    for it in &layout.items {
+        if local_y >= it.y_top - 2.5
+            && local_y <= it.y_bot + 2.5
+            && item_contains_point_x(it, local_x)
+        {
             if show_highlights && let Some(m_idx) = it.first_match {
                 return Some(DocumentMapHit::Match(m_idx));
             }
@@ -1149,21 +1272,31 @@ pub fn hit_test_document_map(
     None
 }
 
-/// Returns the visible item index at `local_y` (used for hover highlights and drag start).
+/// Returns the visible item index at `(local_x, local_y)` (used for hover highlights and drag start).
 pub(crate) fn hit_test_document_map_item_index(
     layout: &DocumentMapLayout,
+    local_x: Option<f32>,
     local_y: f32,
 ) -> Option<usize> {
-    if layout.items.is_empty() {
+    layout.items.iter().position(|it| {
+        local_y >= it.y_top - 2.5
+            && local_y <= it.y_bot + 2.5
+            && local_x.is_none_or(|lx| item_contains_point_x(it, lx))
+    })
+}
+
+/// Resolves the draggable block range (`block_idx..subtree_block_end`) under `(local_x, local_y)`.
+pub(crate) fn hit_test_document_map_drag_source_at(
+    layout: &DocumentMapLayout,
+    local_x: Option<f32>,
+    local_y: f32,
+) -> Option<Range<usize>> {
+    let idx = hit_test_document_map_item_index(layout, local_x, local_y)?;
+    let item = &layout.items[idx];
+    if matches!(item.visual, DocumentMapItemVisual::BibliographyEntry) {
         return None;
     }
-    let idx = layout.items.partition_point(|it| it.y_bot + 2.5 < local_y);
-    let lo = idx.saturating_sub(1);
-    let hi = (idx + 1).min(layout.items.len());
-    (lo..hi).find(|&i| {
-        let it = &layout.items[i];
-        local_y >= it.y_top - 2.5 && local_y <= it.y_bot + 2.5
-    })
+    Some(item.block_idx..item.subtree_block_end)
 }
 
 /// Resolves the draggable block range (`block_idx..subtree_block_end`) under `local_y`.
@@ -1172,12 +1305,7 @@ pub fn hit_test_document_map_drag_source(
     layout: &DocumentMapLayout,
     local_y: f32,
 ) -> Option<Range<usize>> {
-    let idx = hit_test_document_map_item_index(layout, local_y)?;
-    let item = &layout.items[idx];
-    if matches!(item.visual, DocumentMapItemVisual::BibliographyEntry) {
-        return None;
-    }
-    Some(item.block_idx..item.subtree_block_end)
+    hit_test_document_map_drag_source_at(layout, None, local_y)
 }
 
 /// Resolves the drop insertion gap and horizontal bar Y position for dragging `drag_range`
@@ -1202,18 +1330,18 @@ pub fn compute_document_map_drop_target(
         (movable[0].block_idx, (movable[0].y_top - 2.5).max(3.0))
     } else {
         let mut after_idx = 0usize;
+        let mut max_bot_seen = movable[0].y_bot;
         for (i, it) in movable.iter().enumerate() {
             if (it.y_top + it.y_bot) * 0.5 <= local_y {
                 after_idx = i;
-            } else {
-                break;
+                max_bot_seen = max_bot_seen.max(it.y_bot);
             }
         }
         let gap = movable[after_idx].covered_block_end;
         let y = if after_idx + 1 < movable.len() {
-            (movable[after_idx].y_bot + movable[after_idx + 1].y_top) * 0.5
+            (max_bot_seen + movable[after_idx + 1].y_top) * 0.5
         } else {
-            movable[after_idx].y_bot + 3.0
+            max_bot_seen + 3.0
         };
         (gap, y)
     };

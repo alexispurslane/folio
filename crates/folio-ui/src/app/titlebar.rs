@@ -127,6 +127,11 @@ impl FolioApp {
             } else {
                 empty_slot()
             },
+            if let Some(ren) = self.overlay.as_rename_character() {
+                self.view_rename_character_modal(ren)
+            } else {
+                empty_slot()
+            },
         ];
 
         GlobalShortcutLayer::new(self.shortcut_context(), layers)

@@ -7,7 +7,7 @@
 use super::{
     AutocompleteState, BlockDragState, BlockMenuState, CitationEditorState, ContextMenuState,
     DraggedTab, FileMenuSubmenu, FolioApp, InsertPickerState, KillRingPickerState, Message,
-    TitlePageEditorState, block_export, margin_comments, palette_view,
+    RenameCharacterModalState, TitlePageEditorState, block_export, margin_comments, palette_view,
 };
 use iced::Task;
 
@@ -22,6 +22,7 @@ pub(crate) enum ActiveOverlay {
     CommandPalette(palette_view::CommandPaletteState),
     CitationEditor(Box<CitationEditorState>),
     TitlePageEditor(Box<TitlePageEditorState>),
+    RenameCharacter(Box<RenameCharacterModalState>),
     SessionTimerPopover,
     KillRingPicker(KillRingPickerState),
     ContextMenu(Box<ContextMenuState>),
@@ -65,6 +66,10 @@ impl ActiveOverlay {
 
     pub(super) fn is_title_page_editor(&self) -> bool {
         matches!(self, Self::TitlePageEditor(_))
+    }
+
+    pub(super) fn is_rename_character(&self) -> bool {
+        matches!(self, Self::RenameCharacter(_))
     }
 
     pub(super) fn is_session_timer_popover(&self) -> bool {
@@ -126,6 +131,7 @@ impl ActiveOverlay {
                 | Self::CommandPalette(_)
                 | Self::CitationEditor(_)
                 | Self::TitlePageEditor(_)
+                | Self::RenameCharacter(_)
                 | Self::SessionTimerPopover
                 | Self::KillRingPicker(_)
         )
@@ -214,6 +220,37 @@ impl ActiveOverlay {
 
     pub(super) fn close_title_page_editor(&mut self) {
         if self.is_title_page_editor() {
+            *self = Self::None;
+        }
+    }
+
+    pub(super) fn as_rename_character(&self) -> Option<&RenameCharacterModalState> {
+        match self {
+            Self::RenameCharacter(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub(super) fn as_rename_character_mut(&mut self) -> Option<&mut RenameCharacterModalState> {
+        match self {
+            Self::RenameCharacter(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub(super) fn take_rename_character(&mut self) -> Option<RenameCharacterModalState> {
+        if self.is_rename_character() {
+            match std::mem::take(self) {
+                Self::RenameCharacter(s) => Some(*s),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn close_rename_character(&mut self) {
+        if self.is_rename_character() {
             *self = Self::None;
         }
     }
@@ -572,6 +609,7 @@ impl FolioApp {
             | ActiveOverlay::CommandPalette(_)
             | ActiveOverlay::CitationEditor(_)
             | ActiveOverlay::TitlePageEditor(_)
+            | ActiveOverlay::RenameCharacter(_)
             | ActiveOverlay::SessionTimerPopover
             | ActiveOverlay::KillRingPicker(_)
             | ActiveOverlay::ContextMenu(_)

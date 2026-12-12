@@ -2,7 +2,7 @@ use super::draw_blocks::{
     draw_callout_frame, draw_code_item, draw_image_item, draw_latex_item, draw_table_item,
     draw_video_item, fill_bordered_quad, fill_simple_quad,
 };
-use super::script_outline::{draw_scene_heading_item, draw_script_silhouette};
+use super::script_outline::draw_scene_heading_item;
 use super::virtual_map::{
     CollapsedIndex, DocumentMapBacking, DocumentMapCamera, DocumentMapFrame, DocumentMapSource,
     DocumentMapViewport, VIEWPORT_HANDLE_HIT_W, WordPillLru,
@@ -13,7 +13,7 @@ use super::{
     DocumentMapData, DocumentMapDropTarget, DocumentMapHit, DocumentMapItem, DocumentMapItemVisual,
     DocumentMapLayout, DocumentMapPill, RIGHT_PAD_X, compute_document_map_drop_target,
     compute_document_map_layout, ellipsize_heading_for_width, hit_test_document_map,
-    hit_test_document_map_drag_source, hit_test_document_map_item_index,
+    hit_test_document_map_drag_source_at, hit_test_document_map_item_index,
 };
 use crate::match_review::MatchReviewColors;
 use crate::theme::ThemePalette;
@@ -370,10 +370,14 @@ fn draw_hover_or_drag_highlights<Renderer: iced::advanced::graphics::core::Rende
         && let Some(it) = layout.items.get(hover_idx)
     {
         let hover_tint = Color::from_rgba(dp.muted_ink.r, dp.muted_ink.g, dp.muted_ink.b, 0.09);
+        let (hx, hw) = match it.visual.dual_column_bounds() {
+            Some((x_min, x_max)) => (bounds.x + x_min - 2.0, (x_max - x_min + 4.0).max(12.0)),
+            None => (bounds.x + 6.0, (bounds.width - 12.0).max(12.0)),
+        };
         let row_rect = Rectangle {
-            x: bounds.x + 6.0,
+            x: hx,
             y: bounds.y + it.y_top - 1.5,
-            width: (bounds.width - 12.0).max(12.0),
+            width: hw,
             height: (it.y_bot - it.y_top + 3.0).max(6.0),
         };
         fill_simple_quad(renderer, row_rect, hover_tint, 4.0);
@@ -427,6 +431,16 @@ fn draw_pill<Renderer: iced::advanced::graphics::core::Renderer>(
     origin: Point,
     dp: &DrawPalette,
 ) {
+    draw_pill_with_base(renderer, pill, origin, dp.pill_normal, dp);
+}
+
+fn draw_pill_with_base<Renderer: iced::advanced::graphics::core::Renderer>(
+    renderer: &mut Renderer,
+    pill: &DocumentMapPill,
+    origin: Point,
+    base_color: Color,
+    dp: &DrawPalette,
+) {
     let rect = Rectangle {
         x: origin.x + pill.x,
         y: origin.y + pill.y,
@@ -466,7 +480,7 @@ fn draw_pill<Renderer: iced::advanced::graphics::core::Renderer>(
     } else if let Some(col) = sec_col {
         (col, true)
     } else {
-        (dp.pill_normal, false)
+        (base_color, false)
     };
     let draw_rect = if emphasized {
         Rectangle {
@@ -766,16 +780,19 @@ fn draw_item<Renderer>(
         DocumentMapItemVisual::SceneHeading { .. } => {
             draw_scene_heading_item(renderer, item, bounds, hit, dp);
         }
+        DocumentMapItemVisual::ScriptCharacter { .. }
+        | DocumentMapItemVisual::ScriptShot { .. } => {
+            let strong = Color::from_rgba(dp.muted_ink.r, dp.muted_ink.g, dp.muted_ink.b, 0.56);
+            for pill in pills {
+                draw_pill_with_base(renderer, pill, origin, strong, dp);
+            }
+        }
         DocumentMapItemVisual::ScriptAction { .. }
-        | DocumentMapItemVisual::ScriptCharacter { .. }
         | DocumentMapItemVisual::ScriptParenthetical { .. }
         | DocumentMapItemVisual::ScriptDialogue { .. }
-        | DocumentMapItemVisual::ScriptDualDialogue { .. }
         | DocumentMapItemVisual::ScriptTransition { .. }
-        | DocumentMapItemVisual::ScriptShot { .. } => {
-            draw_script_silhouette(renderer, item, bounds, hit, dp);
-        }
-        DocumentMapItemVisual::Paragraph | DocumentMapItemVisual::BibliographyEntry => {
+        | DocumentMapItemVisual::Paragraph
+        | DocumentMapItemVisual::BibliographyEntry => {
             for pill in pills {
                 draw_pill(renderer, pill, origin, dp);
             }
@@ -992,7 +1009,7 @@ impl<Message> UnifiedDocumentMap<Message> {
                     self.view.show_highlights,
                 );
                 let drag = if self.handlers.on_move_blocks.is_some() {
-                    hit_test_document_map_drag_source(&cache.frame.layout, pos.y)
+                    hit_test_document_map_drag_source_at(&cache.frame.layout, Some(pos.x), pos.y)
                 } else {
                     None
                 };
@@ -1079,7 +1096,7 @@ impl<Message> UnifiedDocumentMap<Message> {
                 } else {
                     (
                         false,
-                        hit_test_document_map_item_index(&cache.frame.layout, pos.y),
+                        hit_test_document_map_item_index(&cache.frame.layout, Some(pos.x), pos.y),
                     )
                 }
             }
@@ -1288,7 +1305,7 @@ where
             if self.hit_test_viewport_handle(&cache.frame, pos).is_some() {
                 return mouse::Interaction::Grab;
             }
-            if hit_test_document_map_item_index(&cache.frame.layout, pos.y).is_some() {
+            if hit_test_document_map_item_index(&cache.frame.layout, Some(pos.x), pos.y).is_some() {
                 return mouse::Interaction::Pointer;
             }
         }
@@ -1350,11 +1367,6 @@ where
 
         let vis_top = -16.0_f32;
         let vis_bot = bounds.height + 16.0;
-        let start_idx = cache
-            .frame
-            .layout
-            .items
-            .partition_point(|it| it.y_bot < vis_top);
 
         renderer.with_layer(visible, |renderer| {
             if let Some(y_range) = cache.frame.viewport_bracket {
@@ -1368,9 +1380,9 @@ where
                 draw_viewport_bracket(renderer, y_range, bounds, p.accent, handle_state);
             }
             draw_hover_or_drag_highlights(renderer, state, &cache.frame.layout, bounds, &dp);
-            for item in &cache.frame.layout.items[start_idx..] {
-                if item.y_top > vis_bot {
-                    break;
+            for item in &cache.frame.layout.items {
+                if item.y_bot < vis_top || item.y_top > vis_bot {
+                    continue;
                 }
                 let pills = &cache.frame.layout.pills[item.pill_start..item.pill_end];
                 draw_item(renderer, item, pills, bounds, &dp);

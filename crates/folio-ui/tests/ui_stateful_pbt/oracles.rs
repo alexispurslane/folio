@@ -385,16 +385,18 @@ fn assert_chrome_and_overlays_match(
         + usize::from(snap.overlays.file_menu_open)
         + usize::from(app.is_citation_editor_open())
         + usize::from(app.is_title_page_editor_open())
+        + usize::from(app.is_rename_character_modal_open())
         + usize::from(app.is_session_timer_popover_open())
         + usize::from(app.is_kill_ring_picker_open())
         + usize::from(app.is_command_palette_open());
     assert!(
         open_modals <= 1,
-        "step {step_idx} ({action:?}): multiple chrome modals/popovers open simultaneously (settings={}, file_menu={}, citation_editor={}, title_page={}, session_timer={}, kill_ring={}, command_palette={})",
+        "step {step_idx} ({action:?}): multiple chrome modals/popovers open simultaneously (settings={}, file_menu={}, citation_editor={}, title_page={}, rename_character={}, session_timer={}, kill_ring={}, command_palette={})",
         snap.overlays.settings_open,
         snap.overlays.file_menu_open,
         app.is_citation_editor_open(),
         app.is_title_page_editor_open(),
+        app.is_rename_character_modal_open(),
         app.is_session_timer_popover_open(),
         app.is_kill_ring_picker_open(),
         app.is_command_palette_open(),
@@ -436,6 +438,10 @@ fn assert_chrome_and_overlays_match(
     assert!(
         !app.is_title_page_editor_open(),
         "step {step_idx} ({action:?}): TitlePageEditor modal leaked open across actions"
+    );
+    assert!(
+        !app.is_rename_character_modal_open(),
+        "step {step_idx} ({action:?}): RenameCharacter modal leaked open across actions"
     );
     assert_eq!(
         snap.recent_files, model.settings.recent_files,
@@ -1150,6 +1156,128 @@ fn assert_citation_cache_oracle_matches(
     }
 }
 
+fn dual_column_info(
+    visual: &DocumentMapItemVisual,
+) -> Option<(folio_ui::doc_map::DualDialogueSide, f32, f32)> {
+    match *visual {
+        DocumentMapItemVisual::ScriptCharacter {
+            x,
+            width,
+            dual: Some(s),
+        }
+        | DocumentMapItemVisual::ScriptParenthetical {
+            x,
+            width,
+            dual: Some(s),
+        }
+        | DocumentMapItemVisual::ScriptDialogue {
+            x,
+            width,
+            dual: Some(s),
+        } => Some((s, x, x + width)),
+        _ => None,
+    }
+}
+
+fn assert_doc_map_item_geometry(
+    items: &[folio_ui::doc_map::DocumentMapItem],
+    ctx: &StepCheckCtx<'_>,
+) {
+    use folio_ui::doc_map::DualDialogueSide;
+
+    let (step_idx, action) = (ctx.step_idx, ctx.action);
+    let mut prev_block_idx: Option<usize> = None;
+    let mut prev_y_bot: Option<f32> = None;
+    let mut prev_dual: Option<(DualDialogueSide, f32, f32)> = None;
+    let mut pair_top: Option<f32> = None;
+    let mut pair_max_bot = 0.0_f32;
+
+    for item in items {
+        assert!(
+            item.y_top <= item.y_bot + 1e-3,
+            "step {step_idx} ({action:?}): DocumentMap item {} inverted height ({}..{})",
+            item.block_idx,
+            item.y_top,
+            item.y_bot
+        );
+        if let Some(pb) = prev_block_idx {
+            assert!(
+                item.block_idx > pb,
+                "step {step_idx} ({action:?}): DocumentMap items not strictly increasing ({pb} -> {})",
+                item.block_idx
+            );
+        }
+        let cur_dual = dual_column_info(&item.visual);
+        match (prev_dual, cur_dual) {
+            (
+                Some((DualDialogueSide::Left, _, left_max_x)),
+                Some((DualDialogueSide::Right, right_min_x, _)),
+            ) => {
+                assert!(
+                    left_max_x + 4.0 <= right_min_x,
+                    "step {step_idx} ({action:?}): Dual Dialogue columns overlapped horizontally ({left_max_x} vs {right_min_x})"
+                );
+                if let Some(top) = pair_top {
+                    assert!(
+                        (item.y_top - top).abs() < 0.05,
+                        "step {step_idx} ({action:?}): Dual Dialogue right y_top ({}) != left y_top ({top})",
+                        item.y_top
+                    );
+                }
+                pair_max_bot = pair_max_bot.max(item.y_bot);
+            }
+            (Some((DualDialogueSide::Right, _, _)), Some((DualDialogueSide::Right, _, _))) => {
+                if let Some(py) = prev_y_bot {
+                    assert!(
+                        item.y_top >= py - 0.05,
+                        "step {step_idx} ({action:?}): Right dual column items overlapped vertically ({py} > {})",
+                        item.y_top
+                    );
+                }
+                pair_max_bot = pair_max_bot.max(item.y_bot);
+            }
+            (Some((DualDialogueSide::Right, _, _)), next) => {
+                assert!(
+                    item.y_top >= pair_max_bot - 0.05,
+                    "step {step_idx} ({action:?}): Item after Dual Dialogue overlapped pair bottom ({pair_max_bot} > {})",
+                    item.y_top
+                );
+                pair_top = matches!(next, Some((DualDialogueSide::Left, _, _))).then_some(item.y_top);
+                pair_max_bot = if pair_top.is_some() { item.y_bot } else { 0.0 };
+            }
+            (prev, Some((DualDialogueSide::Left, _, _))) => {
+                if let Some(py) = prev_y_bot {
+                    assert!(
+                        item.y_top >= py - 0.05,
+                        "step {step_idx} ({action:?}): DocumentMap items overlapped vertically ({py} > {})",
+                        item.y_top
+                    );
+                }
+                if matches!(prev, Some((DualDialogueSide::Left, _, _))) {
+                    pair_max_bot = pair_max_bot.max(item.y_bot);
+                } else {
+                    pair_top = Some(item.y_top);
+                    pair_max_bot = item.y_bot;
+                }
+            }
+            _ => {
+                if let Some(py) = prev_y_bot {
+                    assert!(
+                        item.y_top >= py - 0.05,
+                        "step {step_idx} ({action:?}): DocumentMap items overlapped vertically ({py} > {})",
+                        item.y_top
+                    );
+                }
+                pair_top = None;
+                pair_max_bot = 0.0;
+            }
+        }
+        prev_block_idx = Some(item.block_idx);
+        prev_y_bot = Some(item.y_bot);
+        prev_dual = cur_dual;
+    }
+}
+
 fn assert_doc_map_oracle_matches(
     app: &FolioApp,
     snap: &FolioUiSnapshot,
@@ -1186,8 +1314,7 @@ fn assert_doc_map_oracle_matches(
 
     // Independently compute every collapsed block index from naive heading hierarchy scan.
     let hidden_blocks = naive_hidden_block_indices(&source, &collapsed_ids);
-    let mut prev_block_idx: Option<usize> = None;
-    let mut prev_y_bot: Option<f32> = None;
+    assert_doc_map_item_geometry(&frame.layout.items, ctx);
     for item in &frame.layout.items {
         assert!(
             !hidden_blocks.contains(&item.block_idx),
@@ -1200,29 +1327,6 @@ fn assert_doc_map_oracle_matches(
             "step {step_idx} ({action:?}): DocumentMap item {} flags diverged from model",
             item.block_idx
         );
-        assert!(
-            item.y_top <= item.y_bot + 1e-3,
-            "step {step_idx} ({action:?}): DocumentMap item {} inverted height ({}..{})",
-            item.block_idx,
-            item.y_top,
-            item.y_bot
-        );
-        if let Some(pb) = prev_block_idx {
-            assert!(
-                item.block_idx > pb,
-                "step {step_idx} ({action:?}): DocumentMap items not strictly increasing ({pb} -> {})",
-                item.block_idx
-            );
-        }
-        if let Some(py) = prev_y_bot {
-            assert!(
-                item.y_top >= py - 0.05,
-                "step {step_idx} ({action:?}): DocumentMap items overlapped vertically ({py} > {})",
-                item.y_top
-            );
-        }
-        prev_block_idx = Some(item.block_idx);
-        prev_y_bot = Some(item.y_bot);
         if let DocumentMapItemVisual::SceneHeading {
             ref timing_label, ..
         } = item.visual

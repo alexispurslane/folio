@@ -315,6 +315,7 @@ fn convert_minimap_to_doc_map(data: &MatchMinimapData) -> DocumentMapData {
                 block_idx: mb.block_idx,
                 block_id: mb.block_idx as u64,
                 kind: DocumentMapBlockKind::Paragraph,
+                dual_side: None,
                 words: mb.words.clone(),
                 block_matches,
                 has_secondary_match,

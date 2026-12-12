@@ -354,6 +354,10 @@ fn execute_rename_character(
     let _ = app.update(Message::ScriptInspector(ScriptInspectorAction::OpenRename(
         old_canon,
     )));
+    assert!(
+        app.is_rename_character_modal_open(),
+        "OpenRename must open the centered RenameCharacter modal"
+    );
     let _ = app.update(Message::ScriptInspector(
         ScriptInspectorAction::RenameInputChanged(new_name.to_owned()),
     ));
@@ -365,6 +369,10 @@ fn execute_rename_character(
         }
     }
     let _ = app.update(Message::ScriptInspector(ScriptInspectorAction::ApplyRename));
+    assert!(
+        !app.is_rename_character_modal_open(),
+        "ApplyRename must close the centered RenameCharacter modal"
+    );
 
     let doc_id = model.active_doc_id();
     let applied = model

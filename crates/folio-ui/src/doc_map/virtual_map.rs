@@ -10,20 +10,21 @@
 //!   are materialized per frame, with a bounded 256-block word-pill LRU.
 
 use super::script_outline::{
-    SceneHeadingItemSpec, body_child_x_for_block, build_scene_heading_item,
-    default_script_page_body_height_px, landmark_section_end_index, scene_heading_top_margin,
-    scene_section_end_index,
+    DualColumnBlock, SceneHeadingItemSpec, ScriptRowRect, body_child_x_for_block,
+    build_scene_heading_item, default_script_page_body_height_px, landmark_section_end_index,
+    layout_dual_dialogue_pair, scene_heading_top_margin, scene_section_end_index,
 };
 use super::{
     BLOCK_GAP, BodyItemSpec, CollapsedMatchSummary, DocumentMapBlockKind, DocumentMapData,
     DocumentMapItem, DocumentMapLayout, DocumentMapPill, HEADING_GAP, HeadingItemSpec, PAD_X,
-    PAD_Y, RIGHT_PAD_X, build_body_item, build_heading_item, classify_block_kind,
-    heading_top_margin, tokenize_words_for_block_with_secondary,
+    PAD_Y, RIGHT_PAD_X, block_kind_uses_word_pills, build_body_item, build_heading_item,
+    classify_block_kind, heading_top_margin, tokenize_words_for_block_with_secondary,
 };
 use crate::match_review::{MatchAnchor, MatchMinimapWord};
 use crate::search_worker::BlockMatchRun;
 use folio_core::{Block, BlockData, DocumentBuffer, DocumentSnapshot, SearchMatchSpan};
 use folio_spell::DocSpellIssue;
+use folio_typo::dual_dialogue_pair_at;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
@@ -459,25 +460,65 @@ pub fn viewport_handle_drag_to_fraction(
 }
 
 struct LaidRow {
-    item: DocumentMapItem,
+    items: Vec<DocumentMapItem>,
     pills: Vec<DocumentMapPill>,
+    y_top: f32,
+    y_bot: f32,
     top_margin: f32,
     bottom_gap: f32,
     next_idx: usize,
 }
 
 impl LaidRow {
+    fn single(
+        item: DocumentMapItem,
+        pills: Vec<DocumentMapPill>,
+        top_margin: f32,
+        bottom_gap: f32,
+        next_idx: usize,
+    ) -> Self {
+        let y_top = item.y_top;
+        let y_bot = item.y_bot;
+        Self {
+            items: vec![item],
+            pills,
+            y_top,
+            y_bot,
+            top_margin,
+            bottom_gap,
+            next_idx,
+        }
+    }
+
     fn height(&self) -> f32 {
-        (self.item.y_bot - self.item.y_top).max(0.0)
+        (self.y_bot - self.y_top).max(0.0)
     }
 
     fn shift_y(&mut self, dy: f32) {
-        self.item.y_top += dy;
-        self.item.y_bot += dy;
+        self.y_top += dy;
+        self.y_bot += dy;
+        for item in &mut self.items {
+            item.y_top += dy;
+            item.y_bot += dy;
+        }
         for pill in &mut self.pills {
             pill.y += dy;
         }
     }
+}
+
+fn canonical_row_start(
+    snapshot: &DocumentSnapshot,
+    collapsed: &CollapsedIndex,
+    block_idx: usize,
+) -> usize {
+    if let Some(span) = collapsed.collapse_containing_block(block_idx) {
+        return span.heading_idx;
+    }
+    if let Some(pair) = dual_dialogue_pair_at(snapshot, block_idx) {
+        return pair.left_range.start;
+    }
+    block_idx
 }
 
 struct RowBuildCtx<'a> {
@@ -549,13 +590,13 @@ fn build_row_at_zero(ctx: &mut RowBuildCtx<'_>, block_idx: usize) -> LaidRow {
             y: 0.0,
             pill_pos: 0,
         });
-        return LaidRow {
+        return LaidRow::single(
             item,
-            pills: Vec::new(),
-            top_margin: heading_top_margin(level, block_idx > 0),
-            bottom_gap: HEADING_GAP,
-            next_idx: if is_collapsed { end_idx } else { block_idx + 1 },
-        };
+            Vec::new(),
+            heading_top_margin(level, block_idx > 0),
+            HEADING_GAP,
+            if is_collapsed { end_idx } else { block_idx + 1 },
+        );
     }
 
     if let DocumentMapBlockKind::SceneHeading {
@@ -589,29 +630,34 @@ fn build_row_at_zero(ctx: &mut RowBuildCtx<'_>, block_idx: usize) -> LaidRow {
             y: 0.0,
             pill_pos: 0,
         });
-        return LaidRow {
+        return LaidRow::single(
             item,
-            pills: Vec::new(),
-            top_margin: scene_heading_top_margin(block_idx > 0),
-            bottom_gap: HEADING_GAP,
-            next_idx: if is_collapsed { end_idx } else { block_idx + 1 },
-        };
+            Vec::new(),
+            scene_heading_top_margin(block_idx > 0),
+            HEADING_GAP,
+            if is_collapsed { end_idx } else { block_idx + 1 },
+        );
     }
 
-    let words_arc = match kind {
-        DocumentMapBlockKind::Paragraph
-        | DocumentMapBlockKind::Quote
-        | DocumentMapBlockKind::Callout { .. }
-        | DocumentMapBlockKind::BulletItem
-        | DocumentMapBlockKind::NumberedItem
-        | DocumentMapBlockKind::BibliographyEntry => Some(ctx.pill_lru.get_or_tokenize_dual(
+    if matches!(
+        kind,
+        DocumentMapBlockKind::ScriptCharacter
+            | DocumentMapBlockKind::ScriptParenthetical
+            | DocumentMapBlockKind::ScriptDialogue
+    ) && let Some(pair) = dual_dialogue_pair_at(&ctx.source.snapshot, block_idx)
+        && pair.left_range.start == block_idx
+    {
+        return build_dual_dialogue_row_at_zero(ctx, &pair);
+    }
+
+    let words_arc = block_kind_uses_word_pills(&kind).then(|| {
+        ctx.pill_lru.get_or_tokenize_dual(
             block,
             block_idx,
             &ctx.source.matches,
             &ctx.source.secondary_matches,
-        )),
-        _ => None,
-    };
+        )
+    });
     let words: &[MatchMinimapWord] = words_arc.as_deref().unwrap_or(&[]);
     let block_x = body_child_x_for_block(&ctx.source.snapshot, block_idx);
     let mut pills = Vec::new();
@@ -632,12 +678,92 @@ fn build_row_at_zero(ctx: &mut RowBuildCtx<'_>, block_idx: usize) -> LaidRow {
     )
     .expect("non-heading block kind always produces a body item");
 
+    LaidRow::single(item, pills, 0.0, BLOCK_GAP, block_idx + 1)
+}
+
+fn build_dual_dialogue_row_at_zero(
+    ctx: &mut RowBuildCtx<'_>,
+    pair: &folio_typo::DualDialoguePair,
+) -> LaidRow {
+    struct OwnedDualEntry {
+        block_idx: usize,
+        block_id: u64,
+        kind: DocumentMapBlockKind,
+        words: Arc<[MatchMinimapWord]>,
+        block_matches: Vec<usize>,
+        has_secondary_match: bool,
+        flags: folio_core::BlockFlags,
+    }
+
+    let mut collect_side = |range: Range<usize>| -> Vec<OwnedDualEntry> {
+        range
+            .map(|b_idx| {
+                let b = ctx.source.snapshot.block(b_idx);
+                let kind = classify_block_kind(
+                    &ctx.source.snapshot,
+                    b_idx,
+                    &ctx.source.image_aspects,
+                    ctx.source.script_page_body_height_px,
+                );
+                let words = ctx.pill_lru.get_or_tokenize_dual(
+                    b,
+                    b_idx,
+                    &ctx.source.matches,
+                    &ctx.source.secondary_matches,
+                );
+                OwnedDualEntry {
+                    block_idx: b_idx,
+                    block_id: b.id,
+                    kind,
+                    words,
+                    block_matches: ctx.source.matches.block_match_indices(b_idx),
+                    has_secondary_match: ctx.source.secondary_matches.has_block_match(b_idx),
+                    flags: ctx.source.snapshot.block_flags(b.id),
+                }
+            })
+            .collect()
+    };
+
+    let left_owned = collect_side(pair.left_range.clone());
+    let right_owned = collect_side(pair.right_range.clone());
+    fn to_dual_ref(e: &OwnedDualEntry) -> DualColumnBlock<'_> {
+        DualColumnBlock {
+            block_idx: e.block_idx,
+            block_id: e.block_id,
+            kind: &e.kind,
+            words: &e.words,
+            block_matches: e.block_matches.clone(),
+            has_secondary_match: e.has_secondary_match,
+            flags: e.flags,
+        }
+    }
+    let left_refs: Vec<DualColumnBlock<'_>> = left_owned.iter().map(to_dual_ref).collect();
+    let right_refs: Vec<DualColumnBlock<'_>> = right_owned.iter().map(to_dual_ref).collect();
+
+    let block_x = body_child_x_for_block(&ctx.source.snapshot, pair.left_range.start);
+    let avail_w = (ctx.max_x - block_x).max(40.0);
+    let mut items = Vec::with_capacity(left_refs.len() + right_refs.len());
+    let mut pills = Vec::new();
+    let y_bot = layout_dual_dialogue_pair(
+        &left_refs,
+        &right_refs,
+        ScriptRowRect {
+            x: block_x,
+            width: avail_w,
+            y_top: 0.0,
+        },
+        &mut items,
+        &mut pills,
+    );
+
     LaidRow {
-        item,
+        items,
         pills,
+        y_top: 0.0,
+        y_bot,
         top_margin: 0.0,
         bottom_gap: BLOCK_GAP,
-        next_idx: block_idx + 1,
+        next_idx: pair.right_range.end,
     }
 }
 
@@ -650,8 +776,15 @@ fn row_editor_y_span(
     if let Some(span) = collapsed.collapse_at_heading(row_idx) {
         return (start_y, span.editor_y_end.max(start_y));
     }
-    let end_y = if row_idx + 1 < snapshot.block_count() {
-        snapshot.block_y_offset(row_idx + 1)
+    let end_block = if let Some(pair) = dual_dialogue_pair_at(snapshot, row_idx)
+        && pair.left_range.start == row_idx
+    {
+        pair.right_range.end
+    } else {
+        row_idx + 1
+    };
+    let end_y = if end_block < snapshot.block_count() {
+        snapshot.block_y_offset(end_block)
     } else {
         snapshot.total_height()
     };
@@ -660,36 +793,41 @@ fn row_editor_y_span(
 
 fn row_slot_end_y(snapshot: &DocumentSnapshot, row: &LaidRow) -> f32 {
     if row.next_idx < snapshot.block_count() {
-        row.item.y_bot + row.bottom_gap + block_top_margin(snapshot, row.next_idx)
+        row.y_bot + row.bottom_gap + block_top_margin(snapshot, row.next_idx)
     } else {
-        row.item.y_bot
+        row.y_bot
     }
 }
 
 struct WalkBounds {
     up_cursor: usize,
     down_idx: usize,
+    item_count: usize,
 }
 
 fn walk_downward(
     ctx: &mut RowBuildCtx<'_>,
     rows: &mut VecDeque<LaidRow>,
-    down_idx: &mut usize,
+    bounds: &mut WalkBounds,
     limit_y: f32,
 ) {
     let total = ctx.source.block_count();
-    while *down_idx < total && rows.len() < MAX_VIRTUAL_WINDOW_ITEMS {
+    while bounds.down_idx < total && bounds.item_count < MAX_VIRTUAL_WINDOW_ITEMS {
         let Some(prev) = rows.back() else {
             break;
         };
-        if prev.item.y_bot > limit_y {
+        if prev.y_bot > limit_y {
             break;
         }
-        let prev_bot = prev.item.y_bot;
+        let prev_bot = prev.y_bot;
         let prev_gap = prev.bottom_gap;
-        let mut row = build_row_at_zero(ctx, *down_idx);
+        let mut row = build_row_at_zero(ctx, bounds.down_idx);
+        if bounds.item_count + row.items.len() > MAX_VIRTUAL_WINDOW_ITEMS {
+            break;
+        }
         row.shift_y(prev_bot + prev_gap + row.top_margin);
-        *down_idx = row.next_idx;
+        bounds.down_idx = row.next_idx;
+        bounds.item_count += row.items.len();
         rows.push_back(row);
     }
 }
@@ -697,27 +835,28 @@ fn walk_downward(
 fn walk_upward(
     ctx: &mut RowBuildCtx<'_>,
     rows: &mut VecDeque<LaidRow>,
-    up_cursor: &mut usize,
+    bounds: &mut WalkBounds,
     limit_y: f32,
 ) {
-    while *up_cursor > 0 && rows.len() < MAX_VIRTUAL_WINDOW_ITEMS {
+    while bounds.up_cursor > 0 && bounds.item_count < MAX_VIRTUAL_WINDOW_ITEMS {
         let Some(next) = rows.front() else {
             break;
         };
-        if next.item.y_top < limit_y {
+        if next.y_top < limit_y {
             break;
         }
-        let next_top = next.item.y_top;
+        let next_top = next.y_top;
         let next_margin = next.top_margin;
-        let mut cand = *up_cursor - 1;
-        if let Some(span) = ctx.collapsed.collapse_containing_block(cand) {
-            cand = span.heading_idx;
-        }
+        let cand = canonical_row_start(&ctx.source.snapshot, ctx.collapsed, bounds.up_cursor - 1);
         let mut row = build_row_at_zero(ctx, cand);
+        if bounds.item_count + row.items.len() > MAX_VIRTUAL_WINDOW_ITEMS {
+            break;
+        }
         let row_y_bot = next_top - next_margin - row.bottom_gap;
         let row_y_top = row_y_bot - row.height();
         row.shift_y(row_y_top);
-        *up_cursor = cand;
+        bounds.up_cursor = cand;
+        bounds.item_count += row.items.len();
         rows.push_front(row);
     }
 }
@@ -738,24 +877,19 @@ fn pin_frame_edges(
     vp_h_map: f32,
 ) {
     let total = ctx.source.block_count();
-    let top_y = rows.front().map_or(PAD_Y, |r| r.item.y_top);
-    let bot_y = rows.back().map_or(PAD_Y, |r| r.item.y_bot);
+    let top_y = rows.front().map_or(PAD_Y, |r| r.y_top);
+    let bot_y = rows.back().map_or(PAD_Y, |r| r.y_bot);
 
     if bounds.up_cursor == 0 && top_y > PAD_Y {
         shift_frame_y(rows, bracket, PAD_Y - top_y);
-        walk_downward(
-            ctx,
-            rows,
-            &mut bounds.down_idx,
-            vp_h_map + CAMERA_OVERSCAN_PX,
-        );
+        walk_downward(ctx, rows, bounds, vp_h_map + CAMERA_OVERSCAN_PX);
         return;
     }
 
     if bounds.down_idx >= total && bot_y < vp_h_map - PAD_Y {
         shift_frame_y(rows, bracket, (vp_h_map - PAD_Y) - bot_y);
-        walk_upward(ctx, rows, &mut bounds.up_cursor, -CAMERA_OVERSCAN_PX);
-        let new_top = rows.front().map_or(PAD_Y, |r| r.item.y_top);
+        walk_upward(ctx, rows, bounds, -CAMERA_OVERSCAN_PX);
+        let new_top = rows.front().map_or(PAD_Y, |r| r.y_top);
         if bounds.up_cursor == 0 && new_top > PAD_Y {
             shift_frame_y(rows, bracket, PAD_Y - new_top);
         }
@@ -798,12 +932,8 @@ fn compute_editor_slice(
     } else {
         snapshot.block_at_y((doc_bot - 1e-6).max(doc_top))
     };
-    let vis_start = collapsed
-        .collapse_containing_block(raw_start)
-        .map_or(raw_start, |s| s.heading_idx);
-    let vis_last_row = collapsed
-        .collapse_containing_block(raw_last)
-        .map_or(raw_last, |s| s.heading_idx);
+    let vis_start = canonical_row_start(snapshot, collapsed, raw_start);
+    let vis_last_row = canonical_row_start(snapshot, collapsed, raw_last);
 
     let (s0, s1) = row_editor_y_span(snapshot, collapsed, vis_start);
     let (e0, e1) = row_editor_y_span(snapshot, collapsed, vis_last_row);
@@ -830,15 +960,18 @@ fn compute_editor_slice(
 }
 
 fn flatten_rows(rows: VecDeque<LaidRow>, total_height: f32) -> DocumentMapLayout {
-    let mut items = Vec::with_capacity(rows.len());
+    let total_items: usize = rows.iter().map(|r| r.items.len()).sum();
     let total_pills: usize = rows.iter().map(|r| r.pills.len()).sum();
+    let mut items = Vec::with_capacity(total_items);
     let mut pills = Vec::with_capacity(total_pills);
-    for mut row in rows {
-        let start = pills.len();
+    for row in rows {
+        let pill_base = pills.len();
         pills.extend(row.pills);
-        row.item.pill_start = start;
-        row.item.pill_end = pills.len();
-        items.push(row.item);
+        for mut item in row.items {
+            item.pill_start += pill_base;
+            item.pill_end += pill_base;
+            items.push(item);
+        }
     }
     DocumentMapLayout {
         total_height,
@@ -896,14 +1029,19 @@ pub(super) fn compute_viewport_camera_frame_with_index(
     let mut rows: VecDeque<LaidRow> = VecDeque::with_capacity(64);
     let first_row = build_row_at_zero(&mut ctx, slice.vis_start);
     let mut down_idx = first_row.next_idx;
+    let mut item_count = first_row.items.len();
     rows.push_back(first_row);
 
-    while down_idx <= slice.vis_last_row && rows.len() < MAX_VIRTUAL_WINDOW_ITEMS {
-        let prev_bot = rows.back().map_or(0.0, |r| r.item.y_bot);
+    while down_idx <= slice.vis_last_row && item_count < MAX_VIRTUAL_WINDOW_ITEMS {
+        let prev_bot = rows.back().map_or(0.0, |r| r.y_bot);
         let prev_gap = rows.back().map_or(0.0, |r| r.bottom_gap);
         let mut row = build_row_at_zero(&mut ctx, down_idx);
+        if item_count + row.items.len() > MAX_VIRTUAL_WINDOW_ITEMS {
+            break;
+        }
         row.shift_y(prev_bot + prev_gap + row.top_margin);
         down_idx = row.next_idx;
+        item_count += row.items.len();
         rows.push_back(row);
     }
 
@@ -911,9 +1049,8 @@ pub(super) fn compute_viewport_camera_frame_with_index(
     let last_ref = rows.back().expect("non-empty viewport rows");
     let first_slot_end = row_slot_end_y(&source.snapshot, first_ref);
     let last_slot_end = row_slot_end_y(&source.snapshot, last_ref);
-    let hl_top_local =
-        first_ref.item.y_top + slice.top_frac * (first_slot_end - first_ref.item.y_top);
-    let hl_bot_local = last_ref.item.y_top + slice.bot_frac * (last_slot_end - last_ref.item.y_top);
+    let hl_top_local = first_ref.y_top + slice.top_frac * (first_slot_end - first_ref.y_top);
+    let hl_bot_local = last_ref.y_top + slice.bot_frac * (last_slot_end - last_ref.y_top);
     let hl_h = (hl_bot_local - hl_top_local).max(MIN_BRACKET_HEIGHT_PX);
 
     let usable_h = (vp_h_map - 2.0 * PAD_Y).max(MIN_BRACKET_HEIGHT_PX);
@@ -929,19 +1066,10 @@ pub(super) fn compute_viewport_camera_frame_with_index(
     let mut bounds = WalkBounds {
         up_cursor: slice.vis_start,
         down_idx,
+        item_count,
     };
-    walk_downward(
-        &mut ctx,
-        &mut rows,
-        &mut bounds.down_idx,
-        vp_h_map + CAMERA_OVERSCAN_PX,
-    );
-    walk_upward(
-        &mut ctx,
-        &mut rows,
-        &mut bounds.up_cursor,
-        -CAMERA_OVERSCAN_PX,
-    );
+    walk_downward(&mut ctx, &mut rows, &mut bounds, vp_h_map + CAMERA_OVERSCAN_PX);
+    walk_upward(&mut ctx, &mut rows, &mut bounds, -CAMERA_OVERSCAN_PX);
     pin_frame_edges(&mut ctx, &mut rows, &mut bounds, &mut bracket, vp_h_map);
 
     DocumentMapFrame {

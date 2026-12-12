@@ -16,8 +16,9 @@ use folio_ui::app::{
     BLOCK_MENU_FLAG_CRITIQUE_ID, BLOCK_MENU_FLAG_TODO_ID, BLOCK_MENU_TOGGLE_CRITIQUE_ID,
     BLOCK_MENU_TOGGLE_TODO_ID, BlockFlagAction, FOCUS_FILTER_BAR_ID, FOCUS_FILTER_CLEAR_ID,
     FOCUS_FILTER_NEXT_ID, FileMenuSubmenu, FolioApp, LeftDrawer, MARGIN_COMMENT_AUTHOR_ID,
-    MARGIN_COMMENT_EDITOR_ID, MARGIN_COMMENT_INPUT_ID, Message, RIGHT_TAB_SCRIPT_ID, RightDrawer,
-    SCRIPT_SUBTAB_CAST_ID, SCRIPT_SUBTAB_LOCATIONS_ID, SEARCH_BLOCK_SCOPE_TRIGGER_ID,
+    MARGIN_COMMENT_EDITOR_ID, MARGIN_COMMENT_INPUT_ID, Message, RENAME_CHARACTER_MODAL_ID,
+    RIGHT_TAB_SCRIPT_ID, RightDrawer, SCRIPT_SUBTAB_CAST_ID, SCRIPT_SUBTAB_LOCATIONS_ID,
+    SEARCH_BLOCK_SCOPE_TRIGGER_ID,
     SELECTION_LINK_BUTTON_ID, SELECTION_LINK_INPUT_ID, SELECTION_TOOLBAR_ID,
     SESSION_TIMER_POPOVER_ID, STATUS_SESSION_TIMER_TRIGGER_ID, SettingsTab,
 };
@@ -390,6 +391,7 @@ fn dismiss_overlays_via_ui(app: &mut FolioApp) {
     if app.is_command_palette_open()
         || app.inspect_ui_state().overlays.file_menu_open
         || app.is_session_timer_popover_open()
+        || app.is_rename_character_modal_open()
         || app.active_autocomplete_snapshot().is_some()
     {
         send_key_through_view(
@@ -1886,6 +1888,33 @@ fn run_verify_script_inspector_tab(app: &mut FolioApp, step: usize) {
     }
     click_id_through_view(app, SCRIPT_SUBTAB_LOCATIONS_ID).expect("click Locations subtab");
     click_id_through_view(app, SCRIPT_SUBTAB_CAST_ID).expect("click Cast subtab");
+    if build_sim(app)
+        .find(iced_test::selector::id("script-cast-rename-0"))
+        .is_ok()
+    {
+        click_id_through_view(app, "script-cast-rename-0")
+            .expect("open Change Character Name modal from Cast");
+        assert!(
+            app.is_rename_character_modal_open(),
+            "step {step}: clicking Cast Rename must open ActiveOverlay::RenameCharacter"
+        );
+        {
+            let mut sim = build_sim(app);
+            assert!(
+                sim.find(iced_test::selector::id(RENAME_CHARACTER_MODAL_ID))
+                    .is_ok(),
+                "step {step}: rendered view must show `{RENAME_CHARACTER_MODAL_ID}`"
+            );
+        }
+        send_key_through_view(
+            app,
+            key_press_named(keyboard::key::Named::Escape, keyboard::Modifiers::empty()),
+        );
+        assert!(
+            !app.is_rename_character_modal_open(),
+            "step {step}: Escape must dismiss RenameCharacter modal"
+        );
+    }
 }
 
 fn run_verify_search_block_scope_dropdown(app: &mut FolioApp, step: usize) {

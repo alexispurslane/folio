@@ -12,13 +12,14 @@ use folio_spell::{PersonalDictionary, SpellDictionary};
 use folio_typo::{FontLibrary, TypographyConfig, format_eighths_of_page, screenplay_page_body_height_px};
 use folio_ui::app::{
     AUTOCOMPLETE_POPUP_ID, AutocompleteTrigger, FOCUS_FILTER_BAR_ID, FolioBootConfig, LeftDrawer,
-    Message, RIGHT_TAB_SCRIPT_ID, RightDrawer, SCRIPT_RENAME_APPLY_ID, SCRIPT_RENAME_INPUT_ID,
+    Message, RENAME_CHARACTER_MODAL_ID, RIGHT_TAB_SCRIPT_ID, RightDrawer, SCRIPT_RENAME_APPLY_ID,
+    SCRIPT_RENAME_CLEAR_ALL_ID, SCRIPT_RENAME_INPUT_ID, SCRIPT_RENAME_SELECT_ALL_ID,
     SCRIPT_SUBTAB_CAST_ID, SCRIPT_SUBTAB_LOCATIONS_ID, ScriptInspectorAction, ScriptInspectorTab,
     WorkerEvent, detect_active_autocomplete_trigger,
 };
 use folio_ui::doc_map::{
     DocumentMapBlockKind, DocumentMapCamera, DocumentMapItemVisual, DocumentMapMatches,
-    DocumentMapSource, DocumentMapViewport, WordPillLru, build_document_map,
+    DocumentMapSource, DocumentMapViewport, DualDialogueSide, WordPillLru, build_document_map,
     compute_document_map_layout, compute_viewport_camera_frame, hit_test_document_map_drag_source,
 };
 use folio_ui::{FolioApp, PaletteCommandId, PaletteMessage};
@@ -553,8 +554,10 @@ fn outline_eager_renders_scene_cards_timing_synopsis_silhouettes_and_drag_ranges
         DocumentMapBlockKind::SceneHeading { timing_label, .. } if timing_label == &expected_scene2_timing
     ));
     assert_eq!(data.blocks[2].kind, DocumentMapBlockKind::ScriptAction);
-    assert_eq!(data.blocks[3].kind, DocumentMapBlockKind::ScriptDualDialogue);
-    assert_eq!(data.blocks[7].kind, DocumentMapBlockKind::ScriptDualDialogue);
+    assert_eq!(data.blocks[3].kind, DocumentMapBlockKind::ScriptCharacter);
+    assert_eq!(data.blocks[3].dual_side, Some(DualDialogueSide::Left));
+    assert_eq!(data.blocks[7].kind, DocumentMapBlockKind::ScriptDialogue);
+    assert_eq!(data.blocks[7].dual_side, Some(DualDialogueSide::Right));
     assert_eq!(data.blocks[8].kind, DocumentMapBlockKind::ScriptTransition);
     assert_eq!(data.blocks[10].kind, DocumentMapBlockKind::ScriptShot);
 
@@ -802,7 +805,7 @@ fn semantic_character_rename_preserves_extensions_leaves_dialogue_and_unchecked_
         ScriptInspectorAction::SetSubtab(ScriptInspectorTab::Cast),
     ));
 
-    // Open inline rename for ELIAS (index 0 in sorted cast).
+    // Open centered Change Character Name modal for ELIAS (index 0 in sorted cast).
     click_id(&mut app, "script-cast-rename-0");
     {
         let mut sim = Simulator::with_size(
@@ -810,16 +813,71 @@ fn semantic_character_rename_preserves_extensions_leaves_dialogue_and_unchecked_
             Size::new(1280.0, 800.0),
             app.view(),
         );
+        assert!(
+            sim.find(iced_test::selector::id("rename-character-modal")).is_ok(),
+            "clicking Rename in Cast must open the centered `rename-character-modal` overlay"
+        );
+        assert!(sim.find("Change Character Name").is_ok());
         assert!(sim.find(iced_test::selector::id(SCRIPT_RENAME_INPUT_ID)).is_ok());
         assert!(sim.find(iced_test::selector::id(SCRIPT_RENAME_APPLY_ID)).is_ok());
     }
 
-    // Type new name "JONAH" WITHOUT checking any Action mentions.
+    // Escape dismisses the modal cleanly without modifying the document.
+    {
+        let msgs: Vec<Message> = {
+            let mut sim = Simulator::with_size(
+                IcedSettings::default(),
+                Size::new(1280.0, 800.0),
+                app.view(),
+            );
+            let esc = iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+                modified_key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+                physical_key: iced::keyboard::key::Physical::Code(
+                    iced::keyboard::key::Code::Escape,
+                ),
+                location: iced::keyboard::Location::Standard,
+                modifiers: iced::keyboard::Modifiers::empty(),
+                text: None,
+                repeat: false,
+            });
+            let _ = sim.simulate([esc]);
+            sim.into_messages().collect()
+        };
+        for m in msgs {
+            let _ = app.update(m);
+        }
+    }
+    {
+        let mut sim = Simulator::with_size(
+            IcedSettings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(
+            sim.find(iced_test::selector::id("rename-character-modal")).is_err(),
+            "Escape must dismiss `rename-character-modal`"
+        );
+    }
+
+    // Re-open modal and type new name "JONAH" WITHOUT checking any Action mentions.
+    click_id(&mut app, "script-cast-rename-0");
     let _ = app.update(Message::ScriptInspector(
         ScriptInspectorAction::RenameInputChanged("Jonah".into()),
     ));
     click_id(&mut app, SCRIPT_RENAME_APPLY_ID);
     app.flush_background_workers_sync();
+    {
+        let mut sim = Simulator::with_size(
+            IcedSettings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(
+            sim.find(iced_test::selector::id("rename-character-modal")).is_err(),
+            "Apply Rename must close `rename-character-modal`"
+        );
+    }
 
     let blocks = app.inspect_ui_state().active_doc_blocks;
     // Character cues updated with extensions preserved!
@@ -843,15 +901,34 @@ fn semantic_character_rename_preserves_extensions_leaves_dialogue_and_unchecked_
 
 #[test]
 fn semantic_character_rename_updates_checked_opt_in_action_mentions_atomically_and_supports_palette() {
+    ensure_cpu_simulator_backend();
     let (mut app, _dir) = boot_test_app_with_blocks(sample_screenplay_blocks());
+    assert!(
+        !app.inspect_ui_state().panels.right_panel_open,
+        "right panel starts closed"
+    );
 
     // Place caret on ELIAS's Dialogue (block 4) and run Command Palette "Change Character Name...".
+    // It must open the centered modal directly WITHOUT forcing the right sidebar open!
     app.set_active_cursor_and_mark(DocPos::new(4, 0), None);
     let _ = app.update(Message::Palette(PaletteMessage::Execute(
         PaletteCommandId::RenameCharacter,
     )));
-    assert!(app.inspect_ui_state().panels.right_panel_open);
-    assert_eq!(app.inspect_ui_state().right_drawer_tab, RightDrawer::Script);
+    assert!(
+        !app.inspect_ui_state().panels.right_panel_open,
+        "Command Palette RenameCharacter must open modal without forcing right sidebar open"
+    );
+    {
+        let mut sim = Simulator::with_size(
+            IcedSettings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(
+            sim.find(iced_test::selector::id("rename-character-modal")).is_ok(),
+            "Command Palette RenameCharacter must open centered `rename-character-modal`"
+        );
+    }
 
     // Opt in to Action block 2, rename ELIAS -> JONAH, apply.
     let _ = app.update(Message::ScriptInspector(
@@ -882,6 +959,59 @@ fn semantic_character_rename_updates_checked_opt_in_action_mentions_atomically_a
         undone[2].1,
         "ELIAS pours two cups while MAY watches the rain. MAY smiles at ELIAS."
     );
+}
+
+#[test]
+fn rename_character_modal_select_all_and_clear_toggle_multiple_action_mentions() {
+    ensure_cpu_simulator_backend();
+    let (mut app, _dir) = boot_test_app_with_blocks(vec![
+        BlockData::script(ScriptElementKind::SceneHeading, "INT. PIER - NIGHT"),
+        BlockData::script(ScriptElementKind::Action, "MARA steps onto the dock."),
+        BlockData::script(ScriptElementKind::Character, "MARA"),
+        BlockData::script(ScriptElementKind::Dialogue, "Anyone here?"),
+        BlockData::script(ScriptElementKind::Action, "MARA raises the lantern."),
+    ]);
+
+    let _ = app.update(Message::ScriptInspector(ScriptInspectorAction::OpenRename(
+        "MARA".into(),
+    )));
+    assert!(app.is_rename_character_modal_open());
+    {
+        let mut sim = Simulator::with_size(
+            IcedSettings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(
+            sim.find(iced_test::selector::id(RENAME_CHARACTER_MODAL_ID))
+                .is_ok()
+        );
+        assert!(
+            sim.find(iced_test::selector::id(SCRIPT_RENAME_SELECT_ALL_ID))
+                .is_ok(),
+            "modal must offer Select all when > 1 Action mention exists"
+        );
+        assert!(
+            sim.find(iced_test::selector::id(SCRIPT_RENAME_CLEAR_ALL_ID))
+                .is_ok(),
+            "modal must offer Clear when > 1 Action mention exists"
+        );
+    }
+
+    // Select all -> Clear -> Select all -> rename MARA -> CLARA.
+    click_id(&mut app, SCRIPT_RENAME_SELECT_ALL_ID);
+    click_id(&mut app, SCRIPT_RENAME_CLEAR_ALL_ID);
+    click_id(&mut app, SCRIPT_RENAME_SELECT_ALL_ID);
+    let _ = app.update(Message::ScriptInspector(
+        ScriptInspectorAction::RenameInputChanged("CLARA".into()),
+    ));
+    click_id(&mut app, SCRIPT_RENAME_APPLY_ID);
+    assert!(!app.is_rename_character_modal_open());
+
+    let blocks = app.inspect_ui_state().active_doc_blocks;
+    assert_eq!(blocks[1].1, "CLARA steps onto the dock.");
+    assert_eq!(blocks[2].1, "CLARA");
+    assert_eq!(blocks[4].1, "CLARA raises the lantern.");
 }
 
 #[test]
