@@ -144,6 +144,7 @@ fn spell_worker_fix_all_emits_progress_and_ready_in_reverse_order_and_respects_c
 
     let snap = shared.snapshot();
     let job_id = worker.next_fix_all_job_id();
+    assert_eq!(job_id, 1, "first Fix All job_id must start at 1");
     // Append a stale/mismatched issue that must be skipped against snapshot verification.
     let mut with_stale = issues.clone();
     with_stale.push(DocSpellIssue::spelling(0, 0..9, "notthere!".to_owned()));
@@ -157,7 +158,7 @@ fn spell_worker_fix_all_emits_progress_and_ready_in_reverse_order_and_respects_c
     });
     wait_idle(&worker);
 
-    let mut progress_seen = false;
+    let mut progress_counts = Vec::new();
     let mut ready_event = None;
     while let Ok(ev) = rx.try_recv() {
         match ev {
@@ -169,7 +170,7 @@ fn spell_worker_fix_all_emits_progress_and_ready_in_reverse_order_and_respects_c
                 assert_eq!(jid, job_id);
                 assert_eq!(total, 161);
                 assert!(completed > 0 && completed <= total);
-                progress_seen = true;
+                progress_counts.push(completed);
             }
             SpellFixAllEvent::Ready {
                 job_id: jid,
@@ -184,7 +185,11 @@ fn spell_worker_fix_all_emits_progress_and_ready_in_reverse_order_and_respects_c
             }
         }
     }
-    assert!(progress_seen, "expected at least one Progress event for >64 issues");
+    assert_eq!(
+        progress_counts,
+        vec![64],
+        "expected exactly one initial throttled Progress event at 64 issues"
+    );
     let replacements = ready_event.expect("expected Ready event");
     assert_eq!(
         replacements.len(),
@@ -207,14 +212,76 @@ fn spell_worker_fix_all_emits_progress_and_ready_in_reverse_order_and_respects_c
         shared.read(|d| d.block_text(0).into_owned()),
         "philosophy and epistemology."
     );
+}
 
-    // Cancellation prevents Ready emission even on a large batch.
+#[test]
+fn spell_worker_fix_all_cancels_on_edit_or_doc_switch_but_not_viewport_scroll() {
+    use folio_spell::{DocSpellIssue, FixAllRequest, SpellFixAllEvent};
+
+    let dict = Arc::new(SpellDictionary::from_entries([
+        ("philosophy", 100),
+        ("epistemology", 100),
+        ("and", 100),
+    ]));
+    let cache = Arc::new(SharedSpellCache::new());
+    let worker = Arc::new(SpellWorker::spawn(dict, Arc::clone(&cache)));
+    let hub = DocumentIndexHub::new();
+    hub.register(Arc::clone(&worker) as Arc<dyn DocIndexSubscriber>);
+
+    let (tx, rx) = std::sync::mpsc::channel::<SpellFixAllEvent>();
+    worker.set_on_fix_all_event(Arc::new(move |ev| {
+        let _ = tx.send(ev);
+    }));
+
+    // Small batch (<= 64 issues) completes cleanly with zero Progress events,
+    // and viewport-only updates on the same (doc_id, version) must not cancel it.
+    let small_doc = SharedDocument::new(
+        11,
+        DocumentBuffer::from_markdown("philosohy and epistmology."),
+        Arc::clone(&hub),
+    );
+    hub.activate_document(11, small_doc.snapshot(), 0..1);
+    wait_idle(&worker);
+    let small_snap = small_doc.snapshot();
+    let small_job = worker.next_fix_all_job_id();
+    assert_eq!(small_job, 1);
+    worker.submit_fix_all(FixAllRequest {
+        job_id: small_job,
+        doc_id: 11,
+        doc_version: small_snap.version,
+        snapshot: small_snap.clone(),
+        issues: (*cache.doc_issues()).clone(),
+    });
+    hub.set_active_viewport(0..1);
+    wait_idle(&worker);
+    let mut small_progress = 0usize;
+    let mut small_ready = false;
+    while let Ok(ev) = rx.try_recv() {
+        match ev {
+            SpellFixAllEvent::Progress { job_id: jid, .. } if jid == small_job => {
+                small_progress += 1;
+            }
+            SpellFixAllEvent::Ready { job_id: jid, .. } if jid == small_job => {
+                small_ready = true;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(small_progress, 0, "small batch must not emit Progress");
+    assert!(
+        small_ready,
+        "viewport-only event on same doc_id and version must not cancel Fix All"
+    );
+
+    // Build a large batch so explicit cancel, same-doc edit, and active-doc switch
+    // all abort before Ready is emitted.
     let mut big_md = String::new();
     for i in 0..400 {
         big_md.push_str(&format!("philosohy{i} epistmology{i}.\n\n"));
     }
     let big_doc = SharedDocument::new(10, DocumentBuffer::from_markdown(&big_md), Arc::clone(&hub));
-    let big_snap = big_doc.snapshot();
+    hub.activate_document(10, big_doc.snapshot(), 0..20);
+    wait_idle(&worker);
     let big_issues: Vec<DocSpellIssue> = (0..400)
         .map(|b| {
             let word = format!("philosohy{b}");
@@ -222,24 +289,66 @@ fn spell_worker_fix_all_emits_progress_and_ready_in_reverse_order_and_respects_c
             DocSpellIssue::spelling(b, 0..len, word)
         })
         .collect();
+
     let cancel_job = worker.next_fix_all_job_id();
+    assert_eq!(cancel_job, 2);
+    let big_snap = big_doc.snapshot();
     worker.submit_fix_all(FixAllRequest {
         job_id: cancel_job,
         doc_id: 10,
         doc_version: big_snap.version,
-        snapshot: big_snap,
-        issues: big_issues,
+        snapshot: big_snap.clone(),
+        issues: big_issues.clone(),
     });
     worker.cancel_fix_all();
     wait_idle(&worker);
-    let mut ready_after_cancel = false;
+
+    let edit_cancel_job = worker.next_fix_all_job_id();
+    assert_eq!(edit_cancel_job, 3);
+    worker.submit_fix_all(FixAllRequest {
+        job_id: edit_cancel_job,
+        doc_id: 10,
+        doc_version: big_snap.version,
+        snapshot: big_snap.clone(),
+        issues: big_issues.clone(),
+    });
+    big_doc.edit(EditOrigin::User, |doc| {
+        doc.insert_text(DocPos::new(0, 0), "x");
+    });
+    wait_idle(&worker);
+
+    let other_doc = SharedDocument::new(
+        12,
+        DocumentBuffer::from_markdown("other doc"),
+        Arc::clone(&hub),
+    );
+    other_doc.edit(EditOrigin::User, |doc| {
+        doc.insert_text(DocPos::new(0, 0), "y");
+    });
+    let big_snap_v1 = big_doc.snapshot();
+    assert_eq!(big_snap_v1.version, other_doc.snapshot().version);
+    let switch_cancel_job = worker.next_fix_all_job_id();
+    assert_eq!(switch_cancel_job, 4);
+    worker.submit_fix_all(FixAllRequest {
+        job_id: switch_cancel_job,
+        doc_id: 10,
+        doc_version: big_snap_v1.version,
+        snapshot: big_snap_v1,
+        issues: big_issues,
+    });
+    hub.activate_document(12, other_doc.snapshot(), 0..1);
+    wait_idle(&worker);
+
+    let mut ready_after_cancel = Vec::new();
     while let Ok(ev) = rx.try_recv() {
-        if matches!(ev, SpellFixAllEvent::Ready { job_id: jid, .. } if jid == cancel_job) {
-            ready_after_cancel = true;
+        if let SpellFixAllEvent::Ready { job_id: jid, .. } = ev
+            && [cancel_job, edit_cancel_job, switch_cancel_job].contains(&jid)
+        {
+            ready_after_cancel.push(jid);
         }
     }
     assert!(
-        !ready_after_cancel,
-        "cancelled Fix All job must not emit Ready"
+        ready_after_cancel.is_empty(),
+        "cancelled Fix All jobs must not emit Ready, got {ready_after_cancel:?}"
     );
 }
