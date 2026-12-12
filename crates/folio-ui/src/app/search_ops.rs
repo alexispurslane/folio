@@ -10,8 +10,8 @@ use crate::search_worker::{
 };
 use crate::workspace::DocId;
 use folio_core::{
-    CompiledSearchPattern, DocPos, DocumentBuffer, EditOrigin, SearchIgnoreSet, SearchIgnoreStore,
-    SearchMatch, SearchMatchSpan, SearchQuery, apply_precomputed_replacements,
+    BlockKindMask, CompiledSearchPattern, DocPos, DocumentBuffer, EditOrigin, SearchIgnoreSet,
+    SearchIgnoreStore, SearchMatch, SearchMatchSpan, SearchQuery, apply_precomputed_replacements,
     replace_search_match,
 };
 use iced::Task;
@@ -33,6 +33,7 @@ pub struct SearchPanelState {
     pub mode: SearchPanelMode,
     pub regex_mode: bool,
     pub exact_case: bool,
+    pub block_kind_mask: BlockKindMask,
     pub scanning: bool,
     pub query_epoch: u64,
     pub replacement_epoch: u64,
@@ -62,6 +63,7 @@ impl SearchPanelState {
             mode: SearchPanelMode::Find,
             regex_mode: true,
             exact_case: false,
+            block_kind_mask: BlockKindMask::ALL,
             scanning: false,
             query_epoch: 1,
             replacement_epoch: 1,
@@ -82,6 +84,7 @@ impl SearchPanelState {
             replacement: self.replacement.clone(),
             regex_mode: self.regex_mode,
             exact_case: self.exact_case,
+            block_kind_mask: self.block_kind_mask,
         }
     }
 

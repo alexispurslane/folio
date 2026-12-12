@@ -1,6 +1,6 @@
 use folio_core::{
-    DocPos, DocumentBuffer, SearchIgnoreSet, SearchQuery, apply_precomputed_replacements,
-    find_document_matches, replace_all_search_matches,
+    BlockKindMask, DocPos, DocumentBuffer, SearchIgnoreSet, SearchQuery,
+    apply_precomputed_replacements, find_document_matches, replace_all_search_matches,
 };
 use folio_ui::{BlockMatchRun, ReplaceAllRequest, SearchRequest, SearchWorker, SharedSearchCache};
 use std::sync::Arc;
@@ -31,6 +31,7 @@ fn parallel_search_worker_matches_reference_oracle_across_twenty_thousand_blocks
         replacement: "hound".into(),
         regex_mode: true,
         exact_case: false,
+        block_kind_mask: BlockKindMask::ALL,
     };
     let ignores = Arc::new(SearchIgnoreSet::default());
     let expected = find_document_matches(&doc, &query, &ignores).expect("oracle");
@@ -90,6 +91,7 @@ fn single_block_edit_reuses_cached_generations_and_replacement_edit_preserves_sp
         replacement: "$2(#$1)".into(),
         regex_mode: true,
         exact_case: false,
+        block_kind_mask: BlockKindMask::ALL,
     };
     let ignores = Arc::new(SearchIgnoreSet::default());
 
@@ -180,6 +182,7 @@ fn async_replace_all_produces_exact_oracle_document_and_supports_cancellation() 
         replacement: "hound".into(),
         regex_mode: true,
         exact_case: false,
+        block_kind_mask: BlockKindMask::ALL,
     };
     let ignores = Arc::new(SearchIgnoreSet::default());
 
@@ -272,6 +275,7 @@ fn rapid_query_superseding_cancels_stale_scans_and_publishes_latest_only() {
                 replacement: String::new(),
                 regex_mode: true,
                 exact_case: false,
+                block_kind_mask: BlockKindMask::ALL,
             },
             ignores: Arc::clone(&ignores),
             replace_mode: false,
@@ -284,6 +288,7 @@ fn rapid_query_superseding_cancels_stale_scans_and_publishes_latest_only() {
         replacement: String::new(),
         regex_mode: true,
         exact_case: false,
+        block_kind_mask: BlockKindMask::ALL,
     };
     let expected = find_document_matches(&doc, &final_query, &ignores).expect("oracle");
     assert_eq!(cache.meta().query_epoch, 4);
@@ -299,6 +304,7 @@ fn incremental_single_block_edit_split_and_merge_patch_search_without_full_resca
         replacement: "hound".into(),
         regex_mode: true,
         exact_case: false,
+        block_kind_mask: BlockKindMask::ALL,
     };
     let ignores = Arc::new(SearchIgnoreSet::default());
     let cache = Arc::new(SharedSearchCache::new());
@@ -382,6 +388,7 @@ fn search_worker_set_on_published_fires_for_async_scan_and_replace_all_and_stays
         replacement: "hound".into(),
         regex_mode: true,
         exact_case: false,
+        block_kind_mask: BlockKindMask::ALL,
     };
     let ignores = Arc::new(SearchIgnoreSet::default());
     let cache = Arc::new(SharedSearchCache::new());

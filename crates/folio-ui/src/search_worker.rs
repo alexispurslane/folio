@@ -22,9 +22,9 @@
 use arc_swap::ArcSwap;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use folio_core::{
-    BlockEvalCache, BlockEvalPool, CompiledSearchPattern, ComposedBlockDelta, DocIndexSubscriber,
-    DocumentEvent, DocumentSnapshot, EvalCancelToken, SearchIgnoreSet, SearchIgnoreStore,
-    SearchMatchSpan, SearchQuery,
+    BlockEvalCache, BlockEvalPool, BlockKindMask, CompiledSearchPattern, ComposedBlockDelta,
+    DocIndexSubscriber, DocumentEvent, DocumentSnapshot, EvalCancelToken, SearchIgnoreSet,
+    SearchIgnoreStore, SearchMatchSpan, SearchQuery,
 };
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -338,6 +338,7 @@ impl Default for SearchSubscriptionConfig {
                 replacement: String::new(),
                 regex_mode: true,
                 exact_case: false,
+                block_kind_mask: BlockKindMask::ALL,
             },
             query_epoch: 0,
             replacement_epoch: 0,

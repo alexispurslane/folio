@@ -2,11 +2,138 @@
 //! case-preserving replacement adaptation, capture group expansion, and per-document
 //! session ignore tracking.
 
-use crate::{Block, BlockContentChange, BlockData, DocPos, DocumentBuffer, EditOutcome};
+use crate::{
+    Block, BlockContentChange, BlockData, DocPos, DocumentBuffer, EditOutcome, ScriptElementKind,
+};
 use regex::{Regex, RegexBuilder};
 use std::collections::HashMap;
-use std::ops::Range;
+use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, Range};
 use std::sync::{Arc, Mutex};
+
+/// Compact 32-bit block-kind bitmask used to scope search & replace to specific prose or
+/// screenplay block types in O(1) before scanning block text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BlockKindMask(u32);
+
+impl BlockKindMask {
+    pub const TEXT: Self = Self(1 << 0);
+    pub const HEADINGS: Self = Self(1 << 1);
+    pub const QUOTES: Self = Self(1 << 2);
+    pub const CODE: Self = Self(1 << 3);
+    pub const LISTS: Self = Self(1 << 4);
+    pub const TABLES: Self = Self(1 << 5);
+    pub const COMMENTS: Self = Self(1 << 6);
+    pub const SCENE_HEADINGS: Self = Self(1 << 7);
+    pub const ACTION: Self = Self(1 << 8);
+    pub const CHARACTERS: Self = Self(1 << 9);
+    pub const PARENTHETICALS: Self = Self(1 << 10);
+    pub const DIALOGUE: Self = Self(1 << 11);
+    pub const TRANSITIONS: Self = Self(1 << 12);
+    pub const SHOTS: Self = Self(1 << 13);
+
+    pub const ALL_PROSE: Self = Self(
+        Self::TEXT.0
+            | Self::HEADINGS.0
+            | Self::QUOTES.0
+            | Self::CODE.0
+            | Self::LISTS.0
+            | Self::TABLES.0
+            | Self::COMMENTS.0,
+    );
+
+    pub const ALL_SCRIPT: Self = Self(
+        Self::SCENE_HEADINGS.0
+            | Self::ACTION.0
+            | Self::CHARACTERS.0
+            | Self::PARENTHETICALS.0
+            | Self::DIALOGUE.0
+            | Self::TRANSITIONS.0
+            | Self::SHOTS.0,
+    );
+
+    pub const ALL: Self = Self(Self::ALL_PROSE.0 | Self::ALL_SCRIPT.0);
+
+    #[inline]
+    pub const fn bits(&self) -> u32 {
+        self.0
+    }
+
+    #[inline]
+    pub const fn from_bits_truncate(bits: u32) -> Self {
+        Self(bits & Self::ALL.0)
+    }
+
+    #[inline]
+    pub const fn is_all(&self) -> bool {
+        (self.0 & Self::ALL.0) == Self::ALL.0
+    }
+
+    #[inline]
+    pub const fn includes_comments(&self) -> bool {
+        (self.0 & Self::COMMENTS.0) != 0
+    }
+
+    #[inline]
+    pub const fn matches_block(&self, data: &BlockData) -> bool {
+        let bit = match data {
+            BlockData::Text { .. } => Self::TEXT.0,
+            BlockData::Heading { .. } => Self::HEADINGS.0,
+            BlockData::Quote { .. } | BlockData::Callout { .. } => Self::QUOTES.0,
+            BlockData::Code { .. } | BlockData::Latex { .. } => Self::CODE.0,
+            BlockData::BulletItem { .. } | BlockData::NumberedItem { .. } => Self::LISTS.0,
+            BlockData::Table { .. } => Self::TABLES.0,
+            BlockData::Script { kind, .. } => match kind {
+                ScriptElementKind::SceneHeading => Self::SCENE_HEADINGS.0,
+                ScriptElementKind::Action => Self::ACTION.0,
+                ScriptElementKind::Character => Self::CHARACTERS.0,
+                ScriptElementKind::Parenthetical => Self::PARENTHETICALS.0,
+                ScriptElementKind::Dialogue => Self::DIALOGUE.0,
+                ScriptElementKind::Transition => Self::TRANSITIONS.0,
+                ScriptElementKind::Shot => Self::SHOTS.0,
+            },
+            BlockData::Divider
+            | BlockData::DocumentMetadata(_)
+            | BlockData::Image { .. }
+            | BlockData::Video { .. }
+            | BlockData::BibliographyEntry { .. } => return false,
+        };
+        (self.0 & bit) != 0
+    }
+}
+
+impl Default for BlockKindMask {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
+impl BitOr for BlockKindMask {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl BitOrAssign for BlockKindMask {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+impl BitAnd for BlockKindMask {
+    type Output = Self;
+
+    fn bitand(self, rhs: Self) -> Self::Output {
+        Self(self.0 & rhs.0)
+    }
+}
+
+impl BitAndAssign for BlockKindMask {
+    fn bitand_assign(&mut self, rhs: Self) {
+        self.0 &= rhs.0;
+    }
+}
 
 /// Escapes all regex metacharacters in `literal` so it matches as plain text inside regex mode.
 pub fn escape_regex_literal(literal: &str) -> String {
@@ -19,6 +146,7 @@ pub struct SearchQueryKey {
     pub pattern: String,
     pub regex_mode: bool,
     pub exact_case: bool,
+    pub block_kind_mask: BlockKindMask,
 }
 
 /// Active search & replace query configuration.
@@ -28,6 +156,7 @@ pub struct SearchQuery {
     pub replacement: String,
     pub regex_mode: bool,
     pub exact_case: bool,
+    pub block_kind_mask: BlockKindMask,
 }
 
 impl SearchQuery {
@@ -36,6 +165,7 @@ impl SearchQuery {
             pattern: self.pattern.clone(),
             regex_mode: self.regex_mode,
             exact_case: self.exact_case,
+            block_kind_mask: self.block_kind_mask,
         }
     }
 
@@ -113,7 +243,7 @@ impl CompiledSearchPattern {
 
     /// Scans a single block using fast `find_iter` (no capture allocations) and filters ignored hits.
     pub fn find_block_spans(&self, block: &Block, ignores: &SearchIgnoreSet) -> Vec<(u32, u32)> {
-        if !is_searchable_block(&block.data) {
+        if !self.query_key.block_kind_mask.matches_block(&block.data) {
             return Vec::new();
         }
         let text = block.data.editable_text();
@@ -137,7 +267,7 @@ impl CompiledSearchPattern {
         spans: &[(u32, u32)],
         replacement_template: &str,
     ) -> Vec<String> {
-        if spans.is_empty() || !is_searchable_block(&block.data) {
+        if spans.is_empty() || !self.query_key.block_kind_mask.matches_block(&block.data) {
             return Vec::new();
         }
         let text = block.data.editable_text();
@@ -695,17 +825,6 @@ pub fn adapt_replacement_case(
     }
 }
 
-fn is_searchable_block(data: &BlockData) -> bool {
-    !matches!(
-        data,
-        BlockData::Divider
-        | BlockData::DocumentMetadata(_)
-        | BlockData::Image { .. }
-        | BlockData::Video { .. }
-        | BlockData::BibliographyEntry { .. }
-    )
-}
-
 /// Finds all non-ignored matches across editable blocks of `doc`.
 pub fn find_document_matches(
     doc: &DocumentBuffer,
@@ -729,7 +848,7 @@ pub fn find_document_matches(
     let key = query.key();
     let mut matches = Vec::new();
     for (block_idx, block) in doc.iter_blocks(0..doc.block_count()).enumerate() {
-        if !is_searchable_block(&block.data) {
+        if !query.block_kind_mask.matches_block(&block.data) {
             continue;
         }
         let text = block.data.editable_text();

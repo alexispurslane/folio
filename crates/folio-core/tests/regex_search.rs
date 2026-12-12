@@ -1,5 +1,6 @@
 use folio_core::{
-    DocPos, DocumentBuffer, SearchIgnoreSet, SearchQuery, adapt_replacement_case,
+    BlockData, BlockKindMask, CalloutKind, CompiledSearchPattern, DocPos, DocumentBuffer,
+    ScriptElementKind, SearchIgnoreSet, SearchQuery, adapt_replacement_case,
     find_document_matches, regex_pattern_has_uppercase_literal, replace_all_search_matches,
     replace_search_match,
 };
@@ -11,6 +12,7 @@ fn smart_case_treats_lowercase_patterns_and_regex_escapes_as_case_insensitive() 
         replacement: String::new(),
         regex_mode: true,
         exact_case: false,
+        block_kind_mask: BlockKindMask::ALL,
     };
     assert!(lower.is_case_insensitive());
 
@@ -51,6 +53,7 @@ fn smart_case_treats_lowercase_patterns_and_regex_escapes_as_case_insensitive() 
         replacement: String::new(),
         regex_mode: true,
         exact_case: true,
+        block_kind_mask: BlockKindMask::ALL,
     };
     assert!(!exact.is_case_insensitive());
 
@@ -60,6 +63,7 @@ fn smart_case_treats_lowercase_patterns_and_regex_escapes_as_case_insensitive() 
         replacement: String::new(),
         regex_mode: false,
         exact_case: false,
+        block_kind_mask: BlockKindMask::ALL,
     };
     assert!(!lit_upper.is_case_insensitive());
 }
@@ -119,6 +123,7 @@ fn regex_search_finds_matches_with_capture_groups_smart_case_and_literal_mode() 
         replacement: "hound".into(),
         regex_mode: true,
         exact_case: false,
+        block_kind_mask: BlockKindMask::ALL,
     };
     let matches = find_document_matches(&doc, &q_smart, &ignores).expect("valid regex");
     assert_eq!(matches.len(), 3);
@@ -135,6 +140,7 @@ fn regex_search_finds_matches_with_capture_groups_smart_case_and_literal_mode() 
         replacement: "hound".into(),
         regex_mode: true,
         exact_case: false,
+        block_kind_mask: BlockKindMask::ALL,
     };
     let upper_matches = find_document_matches(&doc, &q_upper, &ignores).expect("valid regex");
     assert_eq!(upper_matches.len(), 1);
@@ -147,6 +153,7 @@ fn regex_search_finds_matches_with_capture_groups_smart_case_and_literal_mode() 
         replacement: "$2(#${num})".into(),
         regex_mode: true,
         exact_case: false,
+        block_kind_mask: BlockKindMask::ALL,
     };
     let cap_matches = find_document_matches(&doc, &q_cap, &ignores).expect("valid regex");
     assert_eq!(cap_matches.len(), 2);
@@ -162,6 +169,7 @@ fn regex_search_finds_matches_with_capture_groups_smart_case_and_literal_mode() 
         replacement: "$1-ok".into(),
         regex_mode: false,
         exact_case: false,
+        block_kind_mask: BlockKindMask::ALL,
     };
     let lit_matches = find_document_matches(&lit_doc, &q_lit, &ignores).expect("literal search");
     assert_eq!(lit_matches.len(), 1);
@@ -174,6 +182,7 @@ fn regex_search_finds_matches_with_capture_groups_smart_case_and_literal_mode() 
         replacement: String::new(),
         regex_mode: true,
         exact_case: false,
+        block_kind_mask: BlockKindMask::ALL,
     };
     assert!(find_document_matches(&doc, &q_bad, &ignores).is_err());
 }
@@ -187,6 +196,7 @@ fn ignore_excludes_match_across_replacements_and_re_searches_until_cleared() {
         replacement: "elephant".into(),
         regex_mode: true,
         exact_case: false,
+        block_kind_mask: BlockKindMask::ALL,
     };
 
     let initial = find_document_matches(&doc, &q, &ignores).expect("initial search");
@@ -208,6 +218,7 @@ fn ignore_excludes_match_across_replacements_and_re_searches_until_cleared() {
         replacement: String::new(),
         regex_mode: true,
         exact_case: false,
+        block_kind_mask: BlockKindMask::ALL,
     };
     assert_eq!(
         find_document_matches(&doc, &other_q, &ignores)
@@ -329,6 +340,7 @@ fn search_handles_non_prose_blocks_duplicate_ignores_multiline_and_stale_matches
         replacement: "x".into(),
         regex_mode: true,
         exact_case: false,
+        block_kind_mask: BlockKindMask::ALL,
     };
     assert!(
         find_document_matches(&doc, &empty_q, &ignores)
@@ -344,6 +356,7 @@ fn search_handles_non_prose_blocks_duplicate_ignores_multiline_and_stale_matches
         replacement: "dog".into(),
         regex_mode: true,
         exact_case: false,
+        block_kind_mask: BlockKindMask::ALL,
     };
     let cat_hits = find_document_matches(&same_word_doc, &cat_q, &ignores).expect("cat hits");
     assert_eq!(cat_hits.len(), 2);
@@ -373,6 +386,7 @@ fn search_handles_non_prose_blocks_duplicate_ignores_multiline_and_stale_matches
         replacement: "one\ntwo".into(),
         regex_mode: true,
         exact_case: false,
+        block_kind_mask: BlockKindMask::ALL,
     };
     let found = find_document_matches(&doc, &q, &ignores).expect("matches");
     assert_eq!(found.len(), 3, "divider block skipped cleanly");
@@ -461,6 +475,7 @@ fn non_contiguous_delete_and_convert_preserve_untouched_middle_block_ignores() {
         replacement: String::new(),
         regex_mode: false,
         exact_case: false,
+        block_kind_mask: BlockKindMask::ALL,
     };
     let mut ignores = SearchIgnoreSet::default();
     let found = find_document_matches(&doc, &q, &ignores).expect("valid query");
@@ -492,4 +507,114 @@ fn non_contiguous_delete_and_convert_preserve_untouched_middle_block_ignores() {
         1,
         "deleting non-contiguous blocks [0, 2] must not drop ignores on untouched block 1"
     );
+}
+
+#[test]
+fn block_kind_mask_filters_prose_and_screenplay_blocks_in_o1() {
+    let doc = DocumentBuffer::from_blocks(vec![
+        BlockData::text("echo in text"),
+        BlockData::heading(1, "echo in heading"),
+        BlockData::quote("echo in quote"),
+        BlockData::callout(CalloutKind::Note, "echo in callout"),
+        BlockData::code("rust", "let echo = 1;"),
+        BlockData::latex("echo + 1"),
+        BlockData::bullet_item("echo in bullet"),
+        BlockData::numbered_item("echo in numbered"),
+        BlockData::Table {
+            headers: vec!["echo".into()],
+            rows: vec![vec!["cell".into()]],
+            raw_edit: None,
+        },
+        BlockData::script(ScriptElementKind::SceneHeading, "INT. ECHO HALL - DAY"),
+        BlockData::script(ScriptElementKind::Action, "An echo fills the room."),
+        BlockData::script(ScriptElementKind::Character, "ECHO"),
+        BlockData::script(ScriptElementKind::Parenthetical, "(with echo)"),
+        BlockData::script(ScriptElementKind::Dialogue, "Did you hear that echo?"),
+        BlockData::script(ScriptElementKind::Transition, "ECHO CUT TO:"),
+        BlockData::script(ScriptElementKind::Shot, "CLOSE ON ECHO DEVICE"),
+    ]);
+    let ignores = SearchIgnoreSet::default();
+
+    let run_mask = |mask: BlockKindMask| -> Vec<usize> {
+        let q = SearchQuery {
+            pattern: "echo".into(),
+            replacement: String::new(),
+            regex_mode: false,
+            exact_case: false,
+            block_kind_mask: mask,
+        };
+        let doc_hits: Vec<usize> = find_document_matches(&doc, &q, &ignores)
+            .expect("valid query")
+            .into_iter()
+            .map(|m| m.block_idx)
+            .collect();
+        let compiled = CompiledSearchPattern::compile(&q)
+            .expect("compile")
+            .expect("non-empty");
+        let span_hits: Vec<usize> = (0..doc.block_count())
+            .filter(|&i| !compiled.find_block_spans(doc.block(i), &ignores).is_empty())
+            .collect();
+        assert_eq!(
+            doc_hits, span_hits,
+            "CompiledSearchPattern::find_block_spans must match find_document_matches for {mask:?}"
+        );
+        doc_hits
+    };
+
+    let cases: &[(BlockKindMask, &[usize])] = &[
+        (BlockKindMask::TEXT, &[0]),
+        (BlockKindMask::HEADINGS, &[1]),
+        (BlockKindMask::QUOTES, &[2, 3]),
+        (BlockKindMask::CODE, &[4, 5]),
+        (BlockKindMask::LISTS, &[6, 7]),
+        (BlockKindMask::TABLES, &[8]),
+        (BlockKindMask::SCENE_HEADINGS, &[9]),
+        (BlockKindMask::ACTION, &[10]),
+        (BlockKindMask::CHARACTERS, &[11]),
+        (BlockKindMask::PARENTHETICALS, &[12]),
+        (BlockKindMask::DIALOGUE, &[13]),
+        (BlockKindMask::TRANSITIONS, &[14]),
+        (BlockKindMask::SHOTS, &[15]),
+        (BlockKindMask::ALL_PROSE, &[0, 1, 2, 3, 4, 5, 6, 7, 8]),
+        (BlockKindMask::ALL_SCRIPT, &[9, 10, 11, 12, 13, 14, 15]),
+        (BlockKindMask::ACTION | BlockKindMask::DIALOGUE, &[10, 13]),
+        (
+            BlockKindMask::ALL,
+            &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+        ),
+        (BlockKindMask::from_bits_truncate(0), &[]),
+    ];
+    for &(mask, expected) in cases {
+        assert_eq!(run_mask(mask), expected, "mask mismatch for {mask:?}");
+    }
+}
+
+#[test]
+fn block_kind_mask_bit_helpers_and_query_key_identity() {
+    assert!(BlockKindMask::ALL.is_all());
+    assert!(BlockKindMask::ALL.includes_comments());
+    assert!(BlockKindMask::COMMENTS.includes_comments());
+    assert!(!BlockKindMask::ALL_SCRIPT.includes_comments());
+    assert!(!BlockKindMask::DIALOGUE.is_all());
+    assert_eq!(
+        BlockKindMask::from_bits_truncate(u32::MAX),
+        BlockKindMask::ALL
+    );
+    assert_eq!(
+        BlockKindMask::from_bits_truncate(BlockKindMask::DIALOGUE.bits()),
+        BlockKindMask::DIALOGUE
+    );
+
+    let q_all = SearchQuery {
+        pattern: "echo".into(),
+        replacement: String::new(),
+        regex_mode: false,
+        exact_case: false,
+        block_kind_mask: BlockKindMask::ALL,
+    };
+    let q_dlg = SearchQuery {
+        block_kind_mask: BlockKindMask::DIALOGUE,
+        ..q_all.clone()
+    };
+    assert_ne!(q_all.key(), q_dlg.key());
 }

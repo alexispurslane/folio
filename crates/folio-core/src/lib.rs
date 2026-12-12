@@ -7,6 +7,8 @@ pub mod doc_hub;
 pub mod document;
 pub mod emacs;
 pub mod markdown;
+pub mod script_index;
+pub mod script_io;
 pub mod search;
 pub mod sum_tree;
 pub mod table_export;
@@ -45,9 +47,16 @@ pub use markdown::{
     replace_inline_citations, resolve_citation_label, resolve_link_target,
     should_open_local_path_in_folio,
 };
+pub use script_index::{
+    ActionRenameMatch, CharacterStats, LocationStats, ScriptBlockFact, ScriptIndexSnapshot,
+    ScriptIndexWorker, SharedScriptIndexCache, TextReplacement, canonical_character_name,
+    compute_script_index_uncached, find_action_character_mentions, parse_scene_heading,
+    plan_character_rename,
+};
+pub use script_io::{export_fdx, export_fountain, import_fdx, import_fountain};
 pub use search::{
-    CompiledSearchPattern, IgnoredMatch, SearchIgnoreSet, SearchIgnoreStore, SearchMatch,
-    SearchMatchSpan, SearchQuery, SearchQueryKey, adapt_replacement_case,
+    BlockKindMask, CompiledSearchPattern, IgnoredMatch, SearchIgnoreSet, SearchIgnoreStore,
+    SearchMatch, SearchMatchSpan, SearchQuery, SearchQueryKey, adapt_replacement_case,
     apply_precomputed_replacements, escape_regex_literal, find_document_matches,
     regex_pattern_has_uppercase_literal, replace_all_search_matches, replace_search_match,
 };
