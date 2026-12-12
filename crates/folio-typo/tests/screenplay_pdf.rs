@@ -1,14 +1,17 @@
 use flate2::read::ZlibDecoder;
 use folio_core::{
-    AnnotatedBlock, BlockAnnotations, BlockComment, BlockData, BlockFlags, DocumentBuffer,
-    DocumentMetadata, ScriptElementKind,
+    AnnotatedBlock, BlockAnnotations, BlockComment, BlockData, BlockFlags, DocIndexSubscriber,
+    DocPos, DocumentBuffer, DocumentIndexHub, DocumentMetadata, EditOrigin, ScriptElementKind,
+    SharedDocument,
 };
 use folio_typo::{
-    FontLibrary, PaperSize, ScreenplayPdfOptions, export_screenplay_pdf,
+    FontLibrary, PaperSize, ScreenplayPageBreakMap, ScreenplayPaginationWorker,
+    ScreenplayPdfOptions, compute_screenplay_page_breaks, export_screenplay_pdf,
     export_screenplay_pdf_with_fonts,
 };
 use std::io::Read as _;
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Minimal structural PDF 1.4 verifier that validates header, `xref` byte offsets,
 /// `/Catalog`, `/Pages`, `/Font` resources, `trailer`, `startxref`, `%%EOF`, and extracts
@@ -1356,4 +1359,267 @@ fn embedded_courier_prime_pdf_passes_poppler_pdffonts_and_pdftotext_when_install
     }
 
     let _ = std::fs::remove_file(&tmp_path);
+}
+
+fn first_real_body_line_text(page_stream: &str, max_body_y: f32) -> String {
+    extract_positioned_text(page_stream)
+        .into_iter()
+        .filter(|(_, y, _)| *y <= max_body_y)
+        .find(|(_, _, t)| !t.trim().ends_with("(CONT'D)"))
+        .map(|(_, _, t)| t)
+        .unwrap_or_default()
+}
+
+fn assert_break_map_matches_exported_pdf(doc: &DocumentBuffer, opts: &ScreenplayPdfOptions) {
+    let pdf = export_screenplay_pdf(doc, opts);
+    let parsed = verify_and_parse_pdf(&pdf.bytes);
+    let body_offset = usize::from(pdf.has_title_page);
+    let exported_body_pages = pdf.page_count - body_offset;
+    let map = compute_screenplay_page_breaks(&doc.snapshot(), opts);
+
+    assert_eq!(map.paper, opts.paper);
+    assert_eq!(
+        map.total_body_pages, exported_body_pages,
+        "break map total_body_pages must match exported PDF body pages"
+    );
+    assert_eq!(
+        map.anchors.len(),
+        exported_body_pages.saturating_sub(1),
+        "expected one anchor per body page >= 2"
+    );
+    let max_body_y = opts.paper.dimensions_pt().1 - 60.0;
+    for (idx, anchor) in map.anchors.iter().enumerate() {
+        let expected_page = idx + 2;
+        assert_eq!(anchor.page_num, expected_page);
+        assert!(anchor.line_fraction >= 0.0 && anchor.line_fraction < 1.0);
+        let stream = &parsed.page_streams[body_offset + expected_page - 1];
+        let first_line = first_real_body_line_text(stream, max_body_y);
+        let blk_text = doc.block(anchor.block_idx).data.editable_text();
+        let needle = first_line.trim();
+        assert!(
+            !needle.is_empty()
+                && (blk_text.to_uppercase().contains(&needle.to_uppercase())
+                    || blk_text.contains(needle)),
+            "page {expected_page} first line '{needle}' did not match anchor block {} ('{blk_text}')",
+            anchor.block_idx
+        );
+    }
+}
+
+#[test]
+fn compute_screenplay_page_breaks_matches_exported_pdf_pages_and_break_locations() {
+    let mut blocks = vec![
+        AnnotatedBlock::plain(BlockData::document_metadata(DocumentMetadata {
+            title: "PARITY SCRIPT".into(),
+            author: "Tester".into(),
+            ..DocumentMetadata::default()
+        })),
+        AnnotatedBlock::plain(BlockData::script(
+            ScriptElementKind::SceneHeading,
+            "INT. ARCHIVE - NIGHT",
+        )),
+    ];
+    // 23 beats + an omitted beat (omitted must not advance lines or split the run).
+    for i in 0..23 {
+        blocks.push(AnnotatedBlock::plain(BlockData::script(
+            ScriptElementKind::Action,
+            format!("Beat {i} moves steadily down the corridor."),
+        )));
+    }
+    let mut omit_ann = BlockAnnotations::default();
+    omit_ann.set_flag(BlockFlags::OMITTED);
+    blocks.push(AnnotatedBlock {
+        data: BlockData::script(
+            ScriptElementKind::Action,
+            "OMITTED FILLER THAT MUST NOT COUNT OR SPLIT THE RUN.",
+        ),
+        annotations: omit_ann,
+    });
+    // Long monologue that triggers a (MORE) / (CONT'D) mid-block dialogue split onto page 2.
+    blocks.push(AnnotatedBlock::plain(BlockData::script(
+        ScriptElementKind::Character,
+        "MARA",
+    )));
+    blocks.push(AnnotatedBlock::plain(BlockData::script(
+        ScriptElementKind::Dialogue,
+        "First sentence of a very long monologue that definitely wraps past thirty-five characters per line. \
+         Second sentence keeps explaining the mechanism in careful detail across several more lines. \
+         Third sentence describes the northern lighthouse and the missing shipping manifest from last winter. \
+         Fourth sentence warns Elias that the harbor master already checked every crate on the dock. \
+         Fifth sentence concludes the speech cleanly on the following page.",
+    )));
+    // More beats + Dual Dialogue + keep-with-next SceneHeading pushing into page 3.
+    for i in 0..24 {
+        blocks.push(AnnotatedBlock::plain(BlockData::script(
+            ScriptElementKind::Action,
+            format!("Second page beat {i} advances cleanly."),
+        )));
+    }
+    blocks.push(AnnotatedBlock::plain(BlockData::script(
+        ScriptElementKind::Character,
+        "MARA",
+    )));
+    blocks.push(AnnotatedBlock::plain(BlockData::script(
+        ScriptElementKind::Dialogue,
+        "Port thrusters now!",
+    )));
+    blocks.push(AnnotatedBlock::plain(BlockData::script_dual_character(
+        "ELIAS",
+    )));
+    blocks.push(AnnotatedBlock::plain(BlockData::script(
+        ScriptElementKind::Dialogue,
+        "Starboard thrusters now!",
+    )));
+    blocks.push(AnnotatedBlock::plain(BlockData::script(
+        ScriptElementKind::SceneHeading,
+        "EXT. HARBOR - DAWN",
+    )));
+    blocks.push(AnnotatedBlock::plain(BlockData::script(
+        ScriptElementKind::Action,
+        "Fog rolls over the wooden pier as the ferry horn echoes across the bay.",
+    )));
+
+    let doc = DocumentBuffer::from_annotated_blocks(blocks);
+    assert_break_map_matches_exported_pdf(&doc, &ScreenplayPdfOptions::default());
+    assert_break_map_matches_exported_pdf(
+        &doc,
+        &ScreenplayPdfOptions {
+            paper: PaperSize::A4,
+            ..ScreenplayPdfOptions::default()
+        },
+    );
+    // Verify the mid-block dialogue split produced a fractional anchor (> 0.0).
+    let map = compute_screenplay_page_breaks(&doc.snapshot(), &ScreenplayPdfOptions::default());
+    assert!(
+        map.anchors.iter().any(|a| a.line_fraction > 0.0),
+        "expected a fractional mid-block anchor for the (MORE)/(CONT'D) dialogue split, got {:?}",
+        map.anchors
+    );
+}
+
+#[test]
+fn compute_screenplay_page_breaks_handles_hybrid_prose_short_runs_and_omitted_runs() {
+    let opts = ScreenplayPdfOptions::default();
+
+    // 1. Pure prose produces zero runs and zero anchors.
+    let prose = DocumentBuffer::from_blocks(vec![
+        BlockData::heading(1, "Essay"),
+        BlockData::text("Just normal prose."),
+    ]);
+    let prose_map = compute_screenplay_page_breaks(&prose.snapshot(), &opts);
+    assert!(prose_map.is_empty());
+    assert_eq!(prose_map.total_body_pages, 0);
+
+    // 2. Hybrid: prose -> short 1-page script run -> prose -> multi-page script run -> prose -> all-omitted run.
+    let mut blocks = vec![
+        AnnotatedBlock::plain(BlockData::text("Opening essay paragraph.")),
+        // Run 1: blocks 1..=2 (1 page -> 0 anchors).
+        AnnotatedBlock::plain(BlockData::script(
+            ScriptElementKind::SceneHeading,
+            "INT. CAFE - DAY",
+        )),
+        AnnotatedBlock::plain(BlockData::script(
+            ScriptElementKind::Action,
+            "Short excerpt.",
+        )),
+        // Prose separator at block 3.
+        AnnotatedBlock::plain(BlockData::text("Commentary between excerpts.")),
+    ];
+    let run2_start = blocks.len();
+    for i in 0..35 {
+        blocks.push(AnnotatedBlock::plain(BlockData::script(
+            ScriptElementKind::Action,
+            format!("Run two action beat {i} filling enough lines to cross onto page two."),
+        )));
+    }
+    let run2_end = blocks.len();
+    blocks.push(AnnotatedBlock::plain(BlockData::text("Closing prose.")));
+    let mut omit_ann = BlockAnnotations::default();
+    omit_ann.set_flag(BlockFlags::OMITTED);
+    let run3_start = blocks.len();
+    blocks.push(AnnotatedBlock {
+        data: BlockData::script(ScriptElementKind::Action, "Omitted only run."),
+        annotations: omit_ann,
+    });
+    let run3_end = blocks.len();
+
+    let hybrid = DocumentBuffer::from_annotated_blocks(blocks);
+    let map = compute_screenplay_page_breaks(&hybrid.snapshot(), &opts);
+    assert_eq!(map.runs.len(), 3);
+    assert_eq!((map.runs[0].run_start, map.runs[0].run_end, map.runs[0].body_pages), (1, 3, 1));
+    assert_eq!((map.runs[1].run_start, map.runs[1].run_end), (run2_start, run2_end));
+    assert!(map.runs[1].body_pages >= 2);
+    assert_eq!((map.runs[2].run_start, map.runs[2].run_end, map.runs[2].body_pages), (run3_start, run3_end, 0));
+    assert_eq!(map.total_body_pages, 1 + map.runs[1].body_pages);
+    assert!(!map.anchors.is_empty());
+    for anchor in &map.anchors {
+        assert!(
+            anchor.block_idx >= run2_start && anchor.block_idx < run2_end,
+            "anchors must land strictly inside multi-page screenplay run 2, got {anchor:?}"
+        );
+        assert_eq!((anchor.run_start, anchor.run_end), (run2_start, run2_end));
+        assert!(map.anchors_for_block(anchor.block_idx).contains(anchor));
+    }
+    assert!(!map.contains_block_in_run(0));
+    assert!(map.contains_block_in_run(1));
+    assert!(!map.contains_block_in_run(3));
+    assert!(map.contains_block_in_run(run2_start));
+}
+
+#[test]
+fn screenplay_pagination_worker_subscribes_to_hub_and_publishes_uncached_parity() {
+    type PublishedBreak = (u64, u64, PaperSize, Arc<ScreenplayPageBreakMap>);
+
+    let hub = DocumentIndexHub::new();
+    let worker = Arc::new(ScreenplayPaginationWorker::spawn());
+    let latest: Arc<Mutex<Option<PublishedBreak>>> = Arc::new(Mutex::new(None));
+    let latest_cb = Arc::clone(&latest);
+    worker.set_on_published(Arc::new(move |doc_id, ver, paper, map| {
+        *latest_cb.lock().unwrap() = Some((doc_id, ver, paper, map));
+    }));
+    hub.register(Arc::clone(&worker) as Arc<dyn DocIndexSubscriber>);
+
+    let mut initial = Vec::new();
+    for i in 0..40 {
+        initial.push(BlockData::script(
+            ScriptElementKind::Action,
+            format!("Initial beat {i} spanning across multiple PDF screenplay pages cleanly."),
+        ));
+    }
+    let shared = SharedDocument::new(7, DocumentBuffer::from_blocks(initial), Arc::clone(&hub));
+    hub.activate_document(7, shared.snapshot(), 0..40);
+
+    // Burst several edits to exercise cancellation + coalescing.
+    for extra in 0..5 {
+        shared.edit(EditOrigin::User, |buf| {
+            let n = buf.block_count();
+            buf.insert_block(
+                n,
+                BlockData::script(
+                    ScriptElementKind::Action,
+                    format!("Burst edit {extra} appended at the end."),
+                ),
+                DocPos::ZERO,
+            );
+        });
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while worker.has_pending_work() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(!worker.has_pending_work());
+
+    let expected_snap = shared.snapshot();
+    let expected_map =
+        compute_screenplay_page_breaks(&expected_snap, &ScreenplayPdfOptions::default());
+    let published = latest
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("worker must publish ScreenplayPageBreakMap");
+    assert_eq!(published.0, 7);
+    assert_eq!(published.1, expected_snap.version);
+    assert_eq!(published.2, PaperSize::UsLetter);
+    assert_eq!(*published.3, expected_map);
 }

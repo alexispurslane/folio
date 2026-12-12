@@ -317,6 +317,8 @@ impl FolioApp {
         let metadata_card_height_px = tab
             .doc
             .read(|doc| self.metadata_card_height_for_doc(crate::workspace::DocId(tab.doc_id), doc));
+        let screenplay_page_breaks =
+            self.screenplay_page_breaks_for_doc(crate::workspace::DocId(tab.doc_id));
         DocumentWidget {
             pane_id: pane_id.0,
             flags: DocumentWidgetFlags::NONE
@@ -342,6 +344,7 @@ impl FolioApp {
             raster_mode: self.settings.raster_mode,
             focus_dimming: self.settings.focus_dimming,
             metadata_card_height_px,
+            screenplay_page_breaks,
             on_signal: Box::new(Message::Document),
         }
         .into()

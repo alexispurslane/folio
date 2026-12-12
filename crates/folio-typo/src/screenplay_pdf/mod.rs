@@ -9,9 +9,13 @@
 
 mod paginator;
 mod pdf_encode;
+mod worker;
+
+pub use worker::{PaginationPublishedCallback, ScreenplayPaginationWorker};
 
 use crate::fonts::CourierPrimePdfFonts;
-use folio_core::DocumentBuffer;
+use folio_core::{DocumentBuffer, DocumentSnapshot, EvalCancelToken};
+use std::ops::Range;
 
 pub(crate) const FONT_SIZE_PT: f32 = 12.0;
 pub(crate) const CHAR_WIDTH_PT: f32 = 7.2;
@@ -77,6 +81,141 @@ pub struct ScreenplayPdfOutput {
     pub has_title_page: bool,
 }
 
+/// One export-accurate PDF page transition inside a maximal contiguous screenplay run.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PageBreakAnchor {
+    /// Block index in the document where exported PDF body page `page_num` begins.
+    pub block_idx: usize,
+    /// Fractional vertical offset within `block_idx` (`0.0` at block start, or
+    /// `pdf_line_idx / pdf_line_count` when an Action or Dialogue block splits mid-block).
+    pub line_fraction: f32,
+    /// 1-based exported PDF body page number beginning at this anchor (always `>= 2`).
+    pub page_num: usize,
+    /// Inclusive start block index of the maximal contiguous `BlockData::Script` run.
+    pub run_start: usize,
+    /// Exclusive end block index of the maximal contiguous `BlockData::Script` run.
+    pub run_end: usize,
+}
+
+/// Exact exported PDF body page count for one maximal contiguous `BlockData::Script` run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScreenplayRunPages {
+    pub run_start: usize,
+    pub run_end: usize,
+    pub body_pages: usize,
+}
+
+/// Export-accurate PDF page-break anchors and run totals computed across all maximal
+/// contiguous `BlockData::Script` runs in a [`DocumentSnapshot`].
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ScreenplayPageBreakMap {
+    pub paper: PaperSize,
+    /// Anchors sorted by `(block_idx, line_fraction)` across all contiguous screenplay runs.
+    pub anchors: Vec<PageBreakAnchor>,
+    /// Ordered maximal contiguous `BlockData::Script` runs with exact PDF body page counts.
+    pub runs: Vec<ScreenplayRunPages>,
+    /// Sum of exact exported PDF body pages across all contiguous screenplay runs.
+    pub total_body_pages: usize,
+}
+
+impl ScreenplayPageBreakMap {
+    /// Returns `true` when the document contains no contiguous screenplay runs.
+    pub fn is_empty(&self) -> bool {
+        self.anchors.is_empty() && self.runs.is_empty()
+    }
+
+    /// Binary-searches all page-break anchors landing on `block_idx` in `O(log P)`.
+    pub fn anchors_for_block(&self, block_idx: usize) -> &[PageBreakAnchor] {
+        self.anchors_in_range(block_idx..block_idx.saturating_add(1))
+    }
+
+    /// Binary-searches all page-break anchors with `block_idx` in `range` in `O(log P)`.
+    pub fn anchors_in_range(&self, range: Range<usize>) -> &[PageBreakAnchor] {
+        let start = self
+            .anchors
+            .partition_point(|a| a.block_idx < range.start);
+        let end = self.anchors.partition_point(|a| a.block_idx < range.end);
+        &self.anchors[start..end]
+    }
+
+    /// Returns `true` when `block_idx` falls inside any detected contiguous screenplay run.
+    pub fn contains_block_in_run(&self, block_idx: usize) -> bool {
+        let idx = self.runs.partition_point(|r| r.run_end <= block_idx);
+        self.runs
+            .get(idx)
+            .is_some_and(|r| block_idx >= r.run_start && block_idx < r.run_end)
+    }
+}
+
+/// Computes export-accurate PDF page-break anchors for every maximal contiguous run of
+/// `BlockData::Script` blocks in `doc` using the shared [`PdfPaginator`] engine.
+pub fn compute_screenplay_page_breaks(
+    doc: &DocumentSnapshot,
+    opts: &ScreenplayPdfOptions,
+) -> ScreenplayPageBreakMap {
+    compute_screenplay_page_breaks_cancellable(doc, opts, &EvalCancelToken::never())
+        .unwrap_or_else(|| ScreenplayPageBreakMap {
+            paper: opts.paper,
+            ..ScreenplayPageBreakMap::default()
+        })
+}
+
+pub(crate) fn compute_screenplay_page_breaks_cancellable(
+    doc: &DocumentSnapshot,
+    opts: &ScreenplayPdfOptions,
+    cancel: &EvalCancelToken,
+) -> Option<ScreenplayPageBreakMap> {
+    if doc.script_block_count() == 0 {
+        return Some(ScreenplayPageBreakMap {
+            paper: opts.paper,
+            ..ScreenplayPageBreakMap::default()
+        });
+    }
+    let runs_ranges = paginator::detect_contiguous_script_runs(doc, cancel)?;
+    let spec = PageLayoutSpec::new(opts.paper);
+    let mut anchors = Vec::new();
+    let mut runs = Vec::with_capacity(runs_ranges.len());
+    let mut total_body_pages = 0usize;
+
+    for run in runs_ranges {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let units = paginator::build_pagination_units_in_range(
+            doc,
+            run.clone(),
+            spec,
+            opts.auto_contd,
+            true,
+        );
+        if units.is_empty() {
+            runs.push(ScreenplayRunPages {
+                run_start: run.start,
+                run_end: run.end,
+                body_pages: 0,
+            });
+            continue;
+        }
+        let mut pag = paginator::PdfPaginator::for_page_breaks(spec, run.start, run.end);
+        pag.paginate_units(&units);
+        let (body_pages, run_anchors) = pag.finish_anchors();
+        runs.push(ScreenplayRunPages {
+            run_start: run.start,
+            run_end: run.end,
+            body_pages,
+        });
+        total_body_pages += body_pages;
+        anchors.extend(run_anchors);
+    }
+
+    Some(ScreenplayPageBreakMap {
+        paper: opts.paper,
+        anchors,
+        runs,
+        total_body_pages,
+    })
+}
+
 /// Exports `doc` into a spec-compliant paginated Screenplay PDF 1.4 byte buffer using
 /// Standard-14 Courier font references. Prefer [`export_screenplay_pdf_with_fonts`] when
 /// bundled Courier Prime TrueType bytes are available.
@@ -102,9 +241,9 @@ pub fn export_screenplay_pdf_with_fonts(
         .map(|meta| paginator::build_title_page(spec, meta));
 
     let units = paginator::build_pagination_units(doc, spec, opts.auto_contd);
-    let mut paginator = paginator::PdfPaginator::new(spec);
+    let mut paginator = paginator::PdfPaginator::for_pdf_export(spec);
     paginator.paginate_units(&units);
-    let body_pages = paginator.finish();
+    let body_pages = paginator.finish_draw_cmds();
 
     let has_title_page = title_page_cmds.is_some();
     let page_count = usize::from(has_title_page) + body_pages.len();
@@ -176,10 +315,18 @@ pub(crate) struct StyledSegment {
     pub(crate) style: u8,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LineSource {
+    pub(crate) block_idx: usize,
+    pub(crate) line_idx_in_block: usize,
+    pub(crate) line_count_in_block: usize,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct WrappedLine {
     pub(crate) segments: Vec<StyledSegment>,
     pub(crate) char_count: usize,
+    pub(crate) source: Option<LineSource>,
 }
 
 impl WrappedLine {
@@ -188,6 +335,7 @@ impl WrappedLine {
         Self {
             segments: vec![StyledSegment { text, style }],
             char_count,
+            source: None,
         }
     }
 }

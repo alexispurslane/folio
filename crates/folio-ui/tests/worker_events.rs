@@ -613,6 +613,62 @@ fn key_set(keys: &[&str]) -> HashSet<String> {
 }
 
 #[test]
+fn coalesce_worker_events_deduplicates_screenplay_page_breaks_per_doc() {
+    let map_old = Arc::new(folio_typo::ScreenplayPageBreakMap {
+        paper: folio_typo::PaperSize::UsLetter,
+        total_body_pages: 1,
+        ..Default::default()
+    });
+    let map_new = Arc::new(folio_typo::ScreenplayPageBreakMap {
+        paper: folio_typo::PaperSize::UsLetter,
+        total_body_pages: 3,
+        ..Default::default()
+    });
+    let map_other = Arc::new(folio_typo::ScreenplayPageBreakMap {
+        paper: folio_typo::PaperSize::A4,
+        total_body_pages: 2,
+        ..Default::default()
+    });
+    let coalesced = coalesce_worker_events(vec![
+        WorkerEvent::ScreenplayPageBreaksUpdated {
+            doc_id: 1,
+            doc_version: 2,
+            paper_size: folio_typo::PaperSize::UsLetter,
+            map: Arc::clone(&map_old),
+        },
+        WorkerEvent::ScreenplayPageBreaksUpdated {
+            doc_id: 2,
+            doc_version: 1,
+            paper_size: folio_typo::PaperSize::A4,
+            map: Arc::clone(&map_other),
+        },
+        WorkerEvent::ScreenplayPageBreaksUpdated {
+            doc_id: 1,
+            doc_version: 5,
+            paper_size: folio_typo::PaperSize::UsLetter,
+            map: Arc::clone(&map_new),
+        },
+    ]);
+    assert_eq!(
+        coalesced,
+        vec![
+            WorkerEvent::ScreenplayPageBreaksUpdated {
+                doc_id: 1,
+                doc_version: 5,
+                paper_size: folio_typo::PaperSize::UsLetter,
+                map: map_new,
+            },
+            WorkerEvent::ScreenplayPageBreaksUpdated {
+                doc_id: 2,
+                doc_version: 1,
+                paper_size: folio_typo::PaperSize::A4,
+                map: map_other,
+            },
+        ]
+    );
+}
+
+#[test]
 fn coalesce_worker_events_handles_citation_index_replace_and_doc_usages() {
     let idx1 = Arc::new(CitationSearchIndex::build(vec![make_citation(
         "a",

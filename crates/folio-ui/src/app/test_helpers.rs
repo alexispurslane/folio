@@ -355,6 +355,7 @@ impl FolioApp {
                     || self.services.search_worker.has_pending_work()
                     || self.services.citation_worker.has_pending_work()
                     || self.services.script_worker.has_pending_work()
+                    || self.services.screenplay_pagination_worker.has_pending_work()
                     || self.services.height_worker.has_pending_work();
                 if !busy {
                     break;
@@ -373,6 +374,7 @@ impl FolioApp {
                 && !self.services.search_worker.has_pending_work()
                 && !self.services.citation_worker.has_pending_work()
                 && !self.services.script_worker.has_pending_work()
+                && !self.services.screenplay_pagination_worker.has_pending_work()
                 && !self.services.height_worker.has_pending_work()
                 && !pending_writebacks
                 && !pending_events
@@ -384,11 +386,12 @@ impl FolioApp {
             }
         }
         panic!(
-            "flush_background_workers_sync timed out (spell={}, search={}, cite={}, script={}, height={}, writebacks={}, events={})",
+            "flush_background_workers_sync timed out (spell={}, search={}, cite={}, script={}, script_pages={}, height={}, writebacks={}, events={})",
             self.services.spell_worker.has_pending_work(),
             self.services.search_worker.has_pending_work(),
             self.services.citation_worker.has_pending_work(),
             self.services.script_worker.has_pending_work(),
+            self.services.screenplay_pagination_worker.has_pending_work(),
             self.services.height_worker.has_pending_work(),
             self.services.index_hub.has_pending_writebacks(),
             self.worker_events_stream.has_pending_events(),
@@ -1014,6 +1017,8 @@ impl FolioApp {
             metadata_card_height_px: tab
                 .doc
                 .read(|doc| self.metadata_card_height_for_doc(crate::workspace::DocId(tab.doc_id), doc)),
+            screenplay_page_breaks: self
+                .screenplay_page_breaks_for_doc(crate::workspace::DocId(tab.doc_id)),
         }
     }
 

@@ -18,7 +18,10 @@ use folio_core::{
     extract_document_citations,
 };
 use folio_spell::{DocSpellIssue, SpellIssueKind, compute_script_lints_uncached};
-use folio_typo::{TypographyConfig, format_eighths_of_page, screenplay_page_body_height_px};
+use folio_typo::{
+    ScreenplayPdfOptions, TypographyConfig, compute_screenplay_page_breaks, format_eighths_of_page,
+    screenplay_page_body_height_px,
+};
 use folio_ui::app::{
     FileMenuSubmenu, FolioApp, FolioUiSnapshot, LeftDrawer, RightDrawer, SearchScopeChoice,
 };
@@ -872,6 +875,11 @@ fn assert_screenplay_invariants_and_zero_prose_chrome(
         model.settings.canvas_guides.show_page_breaks,
         "step {step_idx} ({action:?}): show_page_breaks diverged from model"
     );
+    assert_eq!(
+        app.settings.canvas_guides.show_script_page_breaks,
+        model.settings.canvas_guides.show_script_page_breaks,
+        "step {step_idx} ({action:?}): show_script_page_breaks diverged from model"
+    );
 
     for (idx, blk) in active_model.blocks.iter().enumerate() {
         if blk.kind != BlockType::Character {
@@ -988,6 +996,38 @@ fn assert_script_index_and_timing_oracles(
             "step {step_idx} ({action:?}): ScriptIndex cached locations diverged from uncached oracle"
         );
     }
+
+    // 1b. ScreenplayPageBreakMap differential recomputation oracle + exact status bar page count.
+    let expected_breaks =
+        compute_screenplay_page_breaks(&doc_snap, &ScreenplayPdfOptions::default());
+    let (cached_ver, cached_breaks) = open
+        .screenplay_page_breaks
+        .as_ref()
+        .unwrap_or_else(|| {
+            panic!(
+                "step {step_idx} ({action:?}): settled active doc missing ScreenplayPageBreakMap"
+            )
+        });
+    assert_eq!(
+        *cached_ver, doc_snap.version,
+        "step {step_idx} ({action:?}): cached ScreenplayPageBreakMap version lagged active snapshot"
+    );
+    assert_eq!(
+        **cached_breaks, expected_breaks,
+        "step {step_idx} ({action:?}): cached ScreenplayPageBreakMap diverged from fresh uncached compute_screenplay_page_breaks"
+    );
+    let expected_status_pages = if model.active_doc().script_block_count() > 0 {
+        expected_breaks.total_body_pages
+    } else if open.word_count == 0 {
+        0
+    } else {
+        open.word_count.div_ceil(250)
+    };
+    assert_eq!(
+        app.active_status_bar_page_count(open.word_count),
+        expected_status_pages,
+        "step {step_idx} ({action:?}): status bar page count diverged from exact PDF body page count"
+    );
 
     // 2. Outline SceneHeading timing differential oracle.
     if model.active_doc().scene_heading_count() == 0 {

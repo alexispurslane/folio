@@ -242,6 +242,7 @@ fn underline_emits_underline_rule_and_frame_records_selection_viewport_rect() {
         spell: Default::default(),
         search_highlights: None,
         metadata_card_height_px: 0.0,
+        screenplay_page_breaks: None,
     };
 
     let frame = build_document_frame(

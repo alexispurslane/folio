@@ -48,6 +48,7 @@ pub use screenplay::{
     script_block_typography, script_display_text, script_vertical_spacing_lines,
 };
 pub use screenplay_pdf::{
-    PaperSize, ScreenplayPdfOptions, ScreenplayPdfOutput, export_screenplay_pdf,
-    export_screenplay_pdf_with_fonts,
+    PageBreakAnchor, PaginationPublishedCallback, PaperSize, ScreenplayPageBreakMap,
+    ScreenplayPaginationWorker, ScreenplayPdfOptions, ScreenplayPdfOutput, ScreenplayRunPages,
+    compute_screenplay_page_breaks, export_screenplay_pdf, export_screenplay_pdf_with_fonts,
 };

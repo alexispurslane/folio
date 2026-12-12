@@ -946,6 +946,9 @@ impl ModelDoc {
                 }
             }
         }
+        if selected.len() == 1 && touched_uids.is_empty() {
+            return touched_uids;
+        }
         self.record_mutation(before);
         touched_uids
     }
@@ -2145,6 +2148,10 @@ impl ReferenceUiModel {
 
     pub fn set_show_page_breaks(&mut self, enabled: bool) {
         self.settings.canvas_guides.show_page_breaks = enabled;
+    }
+
+    pub fn set_show_script_page_breaks(&mut self, enabled: bool) {
+        self.settings.canvas_guides.show_script_page_breaks = enabled;
     }
 
     pub fn toggle_page_breaks(&mut self) {

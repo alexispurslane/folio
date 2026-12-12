@@ -152,12 +152,26 @@ impl Default for OpenTypeSettings {
 }
 
 /// Optional canvas guide toggles persisted as flat keys in `settings.json`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CanvasGuideSettings {
-    /// Whether subtle horizontal soft page-break hairlines (`Page 2`, `Page 3`) appear on canvas.
+    /// Whether subtle horizontal soft page-break hairlines (`Page 2`, `Page 3`) appear on canvas
+    /// for prose documents.
     #[serde(default)]
     pub show_page_breaks: bool,
+    /// Whether export-accurate PDF page-break hairlines appear automatically on multi-page
+    /// contiguous screenplay runs (default `true`; user can hide explicitly).
+    #[serde(default = "default_true")]
+    pub show_script_page_breaks: bool,
+}
+
+impl Default for CanvasGuideSettings {
+    fn default() -> Self {
+        Self {
+            show_page_breaks: false,
+            show_script_page_breaks: true,
+        }
+    }
 }
 
 /// Sidebar open/closed toggles persisted as flat keys in `settings.json`.

@@ -466,6 +466,7 @@ where
             .params
             .dragging_block
             .is_some_and(|d| self.params.selected_blocks.contains(&d));
+        let script_breaks = self.params.screenplay_page_breaks.clone();
         let mut page_tracker = self.params.show_page_breaks.then(|| {
             screenplay::SoftPageBreakTracker::new(doc, &self.frame_typo, visible_start)
         });
@@ -498,6 +499,19 @@ where
                 if out.caret_visible {
                     caret_visible = true;
                 }
+                let covered_by_script_map = script_breaks.as_deref().is_some_and(|map| {
+                    screenplay::emit_screenplay_anchors_in_range(
+                        self,
+                        map,
+                        pair.left_range.start..pair.right_range.end,
+                        screenplay::AnchorBlockSpan {
+                            block_y: block_y_f32,
+                            top_gap_px: out.top_gap_px,
+                            block_height: out.pair_height,
+                        },
+                    );
+                    map.contains_block_in_run(block_idx)
+                });
                 if let Some(ref mut tracker) = page_tracker {
                     tracker.advance_and_emit(
                         self,
@@ -506,6 +520,7 @@ where
                             top_gap_px: out.top_gap_px,
                             rendered_height: f64::from(out.pair_height),
                             non_omitted_height: out.non_omitted_height,
+                            emit: !covered_by_script_map,
                         },
                     );
                 }
@@ -524,6 +539,19 @@ where
             if block_caret_visible {
                 caret_visible = true;
             }
+            let covered_by_script_map = script_breaks.as_deref().is_some_and(|map| {
+                screenplay::emit_screenplay_anchors_in_range(
+                    self,
+                    map,
+                    block_idx..block_idx + 1,
+                    screenplay::AnchorBlockSpan {
+                        block_y: block_y_f32,
+                        top_gap_px,
+                        block_height: measured_height,
+                    },
+                );
+                map.contains_block_in_run(block_idx)
+            });
             if let Some(ref mut tracker) = page_tracker {
                 let non_omitted = if is_omitted {
                     0.0
@@ -537,6 +565,7 @@ where
                         top_gap_px,
                         rendered_height: f64::from(measured_height),
                         non_omitted_height: non_omitted,
+                        emit: !covered_by_script_map,
                     },
                 );
             }
