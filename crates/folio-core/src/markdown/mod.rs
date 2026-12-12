@@ -11,7 +11,10 @@ mod inlines;
 mod link_target;
 mod projection;
 
-pub use entity_tags::{EntityTagRange, parse_entity_tags, try_parse_entity_tag_at};
+pub use entity_tags::{
+    EntityTagRange, EntityTrigger, detect_active_entity_trigger, parse_entity_tags,
+    try_parse_entity_tag_at,
+};
 pub use inlines::parse_inlines;
 pub use link_target::{
     ResolvedLinkTarget, resolve_link_target, should_open_local_path_in_folio,

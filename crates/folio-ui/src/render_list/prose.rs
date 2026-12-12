@@ -13,13 +13,13 @@ use std::sync::Arc;
 
 use super::decorations::{
     CachedQuadShift, GlyphDrawStyle, QuadSink, SpellUnderlineParams, WordGhostParams,
-    append_shifted_cached_quads, choose_glyph_color, emit_active_word_ghost, emit_spell_underlines,
-    hash_spell_spans, sentence_range_around,
+    append_shifted_cached_quads, choose_glyph_color, emit_active_word_ghost,
+    emit_entity_tag_underlines, emit_spell_underlines, hash_spell_spans, sentence_range_around,
 };
 use super::screenplay::right_align_paragraph;
 use super::{
     BlockQuadStyleKey, CachedBlockQuads, FocusDimmingMode, FrameContext, LocalCitationRect,
-    LocalLinkRect, VisibleCitationRect, VisibleLinkRect,
+    LocalLinkRect, VisibleCitationRect, VisibleLinkKind, VisibleLinkRect,
 };
 
 /// Per-block metadata passed into prose rendering.
@@ -316,6 +316,14 @@ where
         (link_underline_col, ctx.scale),
         &mut ctx.sink,
     );
+    let (_, entity_underline_col) = ctx.palette.entity_tag_colors(spec.is_dimmed);
+    emit_entity_tag_underlines(
+        &proj,
+        &laid,
+        spec.origin,
+        (entity_underline_col, ctx.scale),
+        &mut ctx.sink,
+    );
 
     if !spell_slice.is_empty() || active_autocorrect_range.is_some() {
         let spell_params = SpellUnderlineParams {
@@ -597,6 +605,14 @@ fn emit_static_block_quads_once(
         (link_underline_col, params.scale),
         &mut sink,
     );
+    let (_, entity_underline_col) = params.palette.entity_tag_colors(params.is_dimmed_block);
+    emit_entity_tag_underlines(
+        params.proj,
+        params.laid,
+        origin,
+        (entity_underline_col, params.scale),
+        &mut sink,
+    );
 
     if !params.spell_spans.is_empty() {
         let spell_params = SpellUnderlineParams {
@@ -831,6 +847,24 @@ fn collect_visible_links(
                 block_idx,
                 raw_range: lspan.raw_range.clone(),
                 target: lspan.target.clone(),
+                kind: VisibleLinkKind::Link,
+                x: origin.0 + min_x,
+                y: origin.1 + line.y_top,
+                width: (max_x - min_x).max(8.0),
+                height: line.line_height.max(16.0),
+            });
+        }
+    }
+    for tag in &proj.entity_tags {
+        for line in &laid.lines {
+            let Some((min_x, max_x)) = line_range_x_bounds(line, &tag.display_range) else {
+                continue;
+            };
+            out.push(VisibleLinkRect {
+                block_idx,
+                raw_range: tag.raw_range.clone(),
+                target: tag.target_name.clone(),
+                kind: VisibleLinkKind::Entity,
                 x: origin.0 + min_x,
                 y: origin.1 + line.y_top,
                 width: (max_x - min_x).max(8.0),
@@ -853,6 +887,23 @@ fn collect_local_links(
             out.push(LocalLinkRect {
                 raw_range: lspan.raw_range.clone(),
                 target: lspan.target.clone(),
+                kind: VisibleLinkKind::Link,
+                x: min_x,
+                y: line.y_top,
+                width: (max_x - min_x).max(8.0),
+                height: line.line_height.max(16.0),
+            });
+        }
+    }
+    for tag in &proj.entity_tags {
+        for line in &laid.lines {
+            let Some((min_x, max_x)) = line_range_x_bounds(line, &tag.display_range) else {
+                continue;
+            };
+            out.push(LocalLinkRect {
+                raw_range: tag.raw_range.clone(),
+                target: tag.target_name.clone(),
+                kind: VisibleLinkKind::Entity,
                 x: min_x,
                 y: line.y_top,
                 width: (max_x - min_x).max(8.0),

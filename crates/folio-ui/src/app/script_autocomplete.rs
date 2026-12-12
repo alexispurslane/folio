@@ -6,8 +6,9 @@ use crate::kit;
 use crate::workspace::PaneId;
 use folio_cite::SearchHit;
 use folio_core::{
-    BlockData, CitationTrigger, DocPos, DocumentBuffer, EditOrigin, EntityIndexSnapshot,
-    ScriptElementKind, detect_active_citation_trigger,
+    BlockData, CitationTrigger, DocPos, DocumentBuffer, DocumentMetadata, EditOrigin,
+    EntityCategory, EntityEntry, EntityIndexSnapshot, EntityTrigger, ScriptElementKind,
+    detect_active_citation_trigger, detect_active_entity_trigger, upsert_entity_in_metadata,
 };
 use folio_typo::Rect;
 use iced::widget::{Id, button, column, container, row, space, text};
@@ -63,6 +64,11 @@ pub enum AutocompleteTrigger {
         raw_range: Range<usize>,
         query: String,
     },
+    Entity {
+        block_idx: usize,
+        raw_range: Range<usize>,
+        query: String,
+    },
     SceneIntro {
         block_idx: usize,
         raw_range: Range<usize>,
@@ -99,9 +105,18 @@ impl AutocompleteTrigger {
         }
     }
 
+    pub fn from_entity(trig: EntityTrigger) -> Self {
+        Self::Entity {
+            block_idx: trig.block_idx,
+            raw_range: trig.replace_range,
+            query: trig.query,
+        }
+    }
+
     pub fn block_idx(&self) -> usize {
         match self {
             Self::Citation { block_idx, .. }
+            | Self::Entity { block_idx, .. }
             | Self::SceneIntro { block_idx, .. }
             | Self::SceneLocation { block_idx, .. }
             | Self::SceneTime { block_idx, .. }
@@ -113,6 +128,7 @@ impl AutocompleteTrigger {
     pub fn raw_range(&self) -> Range<usize> {
         match self {
             Self::Citation { raw_range, .. }
+            | Self::Entity { raw_range, .. }
             | Self::SceneIntro { raw_range, .. }
             | Self::SceneLocation { raw_range, .. }
             | Self::SceneTime { raw_range, .. }
@@ -124,6 +140,7 @@ impl AutocompleteTrigger {
     fn header_label(&self) -> &'static str {
         match self {
             Self::Citation { .. } => "Cite",
+            Self::Entity { .. } => "Entity",
             Self::SceneIntro { .. } => "Scene intro",
             Self::SceneLocation { .. } => "Location",
             Self::SceneTime { .. } => "Time of day",
@@ -133,12 +150,16 @@ impl AutocompleteTrigger {
     }
 }
 
-/// One candidate row inside screenplay autocomplete.
+/// One candidate row inside entity or screenplay autocomplete.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScriptAutocompleteCandidate {
     pub label: String,
     pub insert_text: String,
     pub detail: Option<String>,
+    /// Explicit metadata entry recorded in `DocumentMetadata::entities` on acceptance
+    /// (only set for non-default `Location | Concept | Term` creation rows so bare/Character
+    /// insertions never mutate `DocumentMetadata`).
+    pub create_entity: Option<EntityEntry>,
 }
 
 /// Mode-specific candidate payload stored inside the unified `AutocompleteState`.
@@ -297,6 +318,10 @@ pub fn detect_active_autocomplete_trigger(
         trig.block_idx = pos.block;
         return Some(AutocompleteTrigger::from_citation(trig));
     }
+    if let Some(mut trig) = detect_active_entity_trigger(&slice, pos.offset) {
+        trig.block_idx = pos.block;
+        return Some(AutocompleteTrigger::from_entity(trig));
+    }
     match data {
         BlockData::Script {
             kind: ScriptElementKind::SceneHeading,
@@ -357,6 +382,7 @@ pub fn build_script_candidates(
 ) -> Vec<ScriptAutocompleteCandidate> {
     match trigger {
         AutocompleteTrigger::Citation { .. } => Vec::new(),
+        AutocompleteTrigger::Entity { query, .. } => build_entity_candidates(query, snapshot),
         AutocompleteTrigger::SceneIntro { prefix, .. } => {
             let needle = prefix.trim_start().to_uppercase();
             SCENE_INTRO_OPTIONS
@@ -366,6 +392,7 @@ pub fn build_script_candidates(
                     label: opt.trim_end().to_owned(),
                     insert_text: opt.to_owned(),
                     detail: Some(desc.to_owned()),
+                    create_entity: None,
                 })
                 .collect()
         }
@@ -384,6 +411,7 @@ pub fn build_script_candidates(
                         label: loc.name.clone(),
                         insert_text: loc.name.clone(),
                         detail: Some(detail),
+                        create_entity: None,
                     }
                 })
                 .collect()
@@ -398,6 +426,7 @@ pub fn build_script_candidates(
                         label: opt.to_owned(),
                         insert_text: opt.to_owned(),
                         detail: None,
+                        create_entity: None,
                     }
                 })
                 .collect()
@@ -419,6 +448,7 @@ pub fn build_script_candidates(
                         label: name.clone(),
                         insert_text: name.clone(),
                         detail,
+                        create_entity: None,
                     }
                 })
                 .collect()
@@ -434,10 +464,83 @@ pub fn build_script_candidates(
                     label: opt.to_owned(),
                     insert_text: opt.to_owned(),
                     detail: Some(desc.to_owned()),
+                    create_entity: None,
                 })
                 .collect()
         }
     }
+}
+
+fn build_entity_candidates(
+    query: &str,
+    snapshot: &EntityIndexSnapshot,
+) -> Vec<ScriptAutocompleteCandidate> {
+    let trimmed = query.trim();
+    let needle = trimmed.to_lowercase();
+    let mut prefix_hits = Vec::new();
+    let mut sub_hits = Vec::new();
+
+    for entity in &snapshot.entities {
+        let low = entity.canonical_name.to_lowercase();
+        let alias_prefix = entity
+            .aliases
+            .iter()
+            .any(|a| a.to_lowercase().starts_with(&needle));
+        let alias_sub = entity
+            .aliases
+            .iter()
+            .any(|a| a.to_lowercase().contains(&needle));
+        if needle.is_empty() || low.starts_with(&needle) || alias_prefix {
+            prefix_hits.push(entity);
+        } else if low.contains(&needle) || alias_sub {
+            sub_hits.push(entity);
+        }
+    }
+    prefix_hits.extend(sub_hits);
+    prefix_hits.truncate(MAX_SCRIPT_CANDIDATES);
+
+    let mut out: Vec<ScriptAutocompleteCandidate> = prefix_hits
+        .into_iter()
+        .map(|entity| {
+            let total = entity.total_mentions();
+            let detail = if total > 0 {
+                format!("{} · {total}", entity.category.label())
+            } else {
+                entity.category.label().to_owned()
+            };
+            ScriptAutocompleteCandidate {
+                label: entity.canonical_name.clone(),
+                insert_text: format!("[[{}]]", entity.canonical_name),
+                detail: Some(detail),
+                create_entity: None,
+            }
+        })
+        .collect();
+
+    let exact_exists = !trimmed.is_empty()
+        && snapshot
+            .entities
+            .iter()
+            .any(|e| e.canonical_name.eq_ignore_ascii_case(trimmed));
+
+    if !trimmed.is_empty() && !exact_exists {
+        for cat in EntityCategory::ALL {
+            let create_entity = (cat != EntityCategory::Character).then(|| EntityEntry {
+                canonical_name: trimmed.to_owned(),
+                category: cat,
+                aliases: Vec::new(),
+                case_sensitive: false,
+            });
+            out.push(ScriptAutocompleteCandidate {
+                label: format!("Create as {}", cat.label()),
+                insert_text: format!("[[{trimmed}]]"),
+                detail: Some(trimmed.to_owned()),
+                create_entity,
+            });
+        }
+    }
+
+    out
 }
 
 pub(super) fn replace_autocomplete_trigger_text(
@@ -539,9 +642,35 @@ impl FolioApp {
 
         let is_scene_intro = matches!(ac.trigger, AutocompleteTrigger::SceneIntro { .. });
         let insert_text = cand.insert_text.clone();
+        let create_entity = cand.create_entity.clone();
         let doc_handle = tab.doc.clone();
+        let mut updated_metadata = false;
         let next_trigger = doc_handle.edit(EditOrigin::User, |doc| {
-            replace_autocomplete_trigger_text(doc, tab, &ac.trigger, &insert_text);
+            if let Some(entry) = create_entity {
+                let b_idx = ac
+                    .trigger
+                    .block_idx()
+                    .min(doc.block_count().saturating_sub(1));
+                let b_len = doc.block_text_len(b_idx);
+                let raw_range = ac.trigger.raw_range();
+                let start = raw_range.start.min(b_len);
+                let end = raw_range.end.min(b_len).max(start);
+                let mut next_meta = doc
+                    .document_metadata()
+                    .cloned()
+                    .unwrap_or_else(DocumentMetadata::default);
+                let _ = upsert_entity_in_metadata(&mut next_meta, None, entry);
+                let out = doc.apply_text_replacements_and_upsert_metadata(
+                    &[(b_idx, start..end, insert_text)],
+                    Some(next_meta),
+                    tab.session.cursor,
+                );
+                tab.session.cursor = out.new_cursor;
+                tab.session.clear_selection();
+                updated_metadata = true;
+            } else {
+                replace_autocomplete_trigger_text(doc, tab, &ac.trigger, &insert_text);
+            }
             tab.active_word_ghost = None;
             if is_scene_intro {
                 detect_active_autocomplete_trigger(doc, tab.session.cursor)
@@ -550,6 +679,9 @@ impl FolioApp {
             }
         });
 
+        if updated_metadata {
+            self.sync_metadata_abstract_editors();
+        }
         self.mark_document_dirty(tab_entry.doc_id);
         if let Some(trig @ AutocompleteTrigger::SceneLocation { .. }) = next_trigger {
             return self.open_or_update_unified_autocomplete(ac.pane_id, trig, ac.caret_rect);

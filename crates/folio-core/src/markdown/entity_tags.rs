@@ -15,6 +15,69 @@ pub struct EntityTagRange {
     pub display_range: Range<usize>,
 }
 
+/// Active `[[query` entity autocomplete trigger immediately preceding the cursor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntityTrigger {
+    pub block_idx: usize,
+    pub replace_range: Range<usize>,
+    pub query: String,
+}
+
+/// Detects an active `[[query` entity autocomplete trigger immediately preceding `cursor_in_block`.
+///
+/// Rejects triggers inside backtick code spans, backslash-escaped `\[[`, or queries containing
+/// closing `]`, nested `[`, pipe `|`, backtick, or newlines. Consumes an immediately-following
+/// auto-closed `]]` inside `replace_range`.
+pub fn detect_active_entity_trigger(
+    block_text: &str,
+    cursor_in_block: usize,
+) -> Option<EntityTrigger> {
+    let cursor = cursor_in_block.min(block_text.len());
+    if !block_text.is_char_boundary(cursor) {
+        return None;
+    }
+    let before = &block_text[..cursor];
+    let open = before.rfind("[[")?;
+
+    // Reject backslash-escaped `\[[` (odd number of preceding backslashes).
+    let backslashes = before[..open]
+        .bytes()
+        .rev()
+        .take_while(|&b| b == b'\\')
+        .count();
+    if backslashes % 2 == 1 {
+        return None;
+    }
+
+    // Reject triggers inside inline code spans (odd backticks before `[[`).
+    let backticks_before = before[..open].bytes().filter(|&b| b == b'`').count();
+    if backticks_before % 2 == 1 {
+        return None;
+    }
+
+    let query = &before[open + 2..];
+    if query.len() > 80
+        || query.contains(']')
+        || query.contains('[')
+        || query.contains('|')
+        || query.contains('`')
+        || query.contains('\n')
+        || query.contains('\r')
+    {
+        return None;
+    }
+
+    let mut replace_end = cursor;
+    if block_text[cursor..].starts_with("]]") {
+        replace_end += 2;
+    }
+    Some(EntityTrigger {
+        block_idx: 0,
+        replace_range: open..replace_end,
+        query: query.to_owned(),
+    })
+}
+
 /// Attempts to parse a valid `[[Target]]` or `[[Target|Display]]` tag starting exactly at
 /// byte offset `start` in `raw`.
 ///

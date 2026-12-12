@@ -101,6 +101,10 @@ pub enum DocumentSignal {
         pane_id: u64,
         target: String,
     },
+    EntityActivated {
+        pane_id: u64,
+        entity_name: String,
+    },
     BlockDragMoved {
         pane_id: u64,
         window_y: f32,

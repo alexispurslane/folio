@@ -2161,6 +2161,7 @@ fn hovering_same_link_after_modal_dismissal_restores_status_hud_preview() {
         block_idx: 1,
         raw_range: 6..36,
         target: "https://folio.dev/docs".into(),
+        kind: folio_ui::VisibleLinkKind::Link,
         x: 32.0,
         y: 32.0,
         width: 120.0,

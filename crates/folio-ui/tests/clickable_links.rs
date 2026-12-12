@@ -381,6 +381,7 @@ fn simulator_hover_click_and_drag_on_visible_link_rect_distinguish_navigation_fr
         block_idx: 1,
         raw_range: 6..36,
         target: "https://folio.dev/docs".into(),
+        kind: folio_ui::VisibleLinkKind::Link,
         x: 240.0,
         y: 120.0,
         width: 80.0,

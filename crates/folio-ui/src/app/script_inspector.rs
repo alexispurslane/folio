@@ -84,6 +84,7 @@ pub struct RenameCharacterModalState {
 pub(crate) struct ScriptInspectorState {
     pub(super) subtab: ScriptInspectorTab,
     pub(super) location_cycle: HashMap<(DocId, String), usize>,
+    pub(super) selected_entity: Option<String>,
 }
 
 fn group_action_mentions_by_block(matches: Vec<EntityRenameMatch>) -> Vec<ActionMentionRow> {
@@ -127,6 +128,40 @@ fn format_cast_stats(ch: &CharacterStats) -> String {
 }
 
 impl FolioApp {
+    /// Returns the currently selected entity name in the Right Inspector, if any.
+    pub fn selected_inspector_entity(&self) -> Option<&str> {
+        self.script_inspector.selected_entity.as_deref()
+    }
+
+    /// Selects `entity_name` and opens the Right Inspector when the user clicks an unfocused
+    /// `[[Entity]]` span on the document canvas.
+    pub(super) fn inspect_entity_from_canvas(
+        &mut self,
+        pane_id: crate::workspace::PaneId,
+        entity_name: &str,
+    ) -> Task<Message> {
+        self.hover.link = None;
+        if let Some(tab_id) = self.workspace.active_tab_of(pane_id).map(|t| t.tab_id)
+            && let Some(tab) = self.tab_models.get_mut(&tab_id)
+        {
+            tab.hovered_link = None;
+        }
+        let resolved = self
+            .services
+            .entity_cache
+            .snapshot()
+            .find_entity(entity_name)
+            .map_or_else(|| entity_name.trim().to_owned(), |e| e.canonical_name.clone());
+        if resolved.is_empty() {
+            return Task::none();
+        }
+        self.script_inspector.selected_entity = Some(resolved);
+        self.settings.panels.right_panel_open = true;
+        self.settings.right_drawer_tab = RightDrawer::Script;
+        self.persist_settings();
+        Task::none()
+    }
+
     /// Returns `true` when the centered Change Character Name modal is open.
     pub fn is_rename_character_modal_open(&self) -> bool {
         self.overlay.is_rename_character()
