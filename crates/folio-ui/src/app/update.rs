@@ -259,7 +259,8 @@ impl FolioApp {
             | Message::StepSpellingIssue { .. }
             | Message::FocusSpellingIssueAt(_)
             | Message::AutoCorrectFocusedIssue
-            | Message::AutoCorrectAllIssues => self.update_spellcheck(message),
+            | Message::AutoCorrectAllIssues
+            | Message::CancelSpellFixAll => self.update_spellcheck(message),
 
             Message::OpenSearchPanel { .. }
             | Message::SetSearchMode(_)
@@ -388,6 +389,17 @@ impl FolioApp {
                 }
                 Task::none()
             }
+            WorkerEvent::SpellFixAllProgress {
+                job_id,
+                completed,
+                total,
+            } => self.handle_spell_fix_all_progress(job_id, completed, total),
+            WorkerEvent::SpellFixAllReady {
+                job_id,
+                doc_id,
+                doc_version,
+                replacements,
+            } => self.handle_spell_fix_all_ready(job_id, doc_id, doc_version, replacements),
             WorkerEvent::ScriptIndexUpdated { doc_id, .. } => {
                 self.refresh_open_script_autocomplete(doc_id);
                 Task::none()
@@ -1039,6 +1051,7 @@ impl FolioApp {
         self.settings.spellcheck_enabled = enabled;
         self.persist_settings();
         if !self.settings.spellcheck_enabled {
+            self.cancel_spell_fix_all_internal(None);
             self.spelling.focused_issue_idx = None;
             self.spelling.focused_issue = None;
             for tab in self.tab_models.values_mut() {

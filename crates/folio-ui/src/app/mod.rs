@@ -33,7 +33,7 @@ mod widgets;
 pub mod worker_events;
 mod workspace_view;
 
-pub use app_state::{CitationsUiState, HoverState};
+pub use app_state::{CitationsUiState, FixAllProgressState, HoverState};
 pub use block_export::{
     BLOCK_EXPORT_DROPDOWN_ID, BLOCK_EXPORT_TRIGGER_ID, BibExportFormat, BlockExportAction,
     BlockExportKind, TableExportFormat,
@@ -666,6 +666,7 @@ pub enum Message {
     FocusSpellingIssueAt(usize),
     AutoCorrectFocusedIssue,
     AutoCorrectAllIssues,
+    CancelSpellFixAll,
 
     // Document Search & Replace panel (Emacs smart-case regex, editable preview, session ignores)
     OpenSearchPanel {
@@ -764,6 +765,52 @@ fn spawn_script_index_worker(
     (cache, worker)
 }
 
+fn spawn_spell_worker(
+    spell_dict: &Arc<SpellDictionary>,
+    personal_dict: &PersonalDictionary,
+    spellcheck_enabled: bool,
+    worker_events_tx: &UnboundedSender<WorkerEvent>,
+) -> (Arc<SharedSpellCache>, Arc<SpellWorker>) {
+    let spell_cache = Arc::new(SharedSpellCache::new());
+    let spell_worker = Arc::new(SpellWorker::spawn(
+        Arc::clone(spell_dict),
+        Arc::clone(&spell_cache),
+    ));
+    let spell_tx = worker_events_tx.clone();
+    spell_worker.set_on_published(Arc::new(move |doc_id, revision| {
+        let _ = spell_tx.send(WorkerEvent::SpellUpdated { doc_id, revision });
+    }));
+    let fix_all_tx = worker_events_tx.clone();
+    spell_worker.set_on_fix_all_event(Arc::new(move |ev| {
+        let worker_ev = match ev {
+            folio_spell::SpellFixAllEvent::Progress {
+                job_id,
+                completed,
+                total,
+            } => WorkerEvent::SpellFixAllProgress {
+                job_id,
+                completed,
+                total,
+            },
+            folio_spell::SpellFixAllEvent::Ready {
+                job_id,
+                doc_id,
+                doc_version,
+                replacements,
+            } => WorkerEvent::SpellFixAllReady {
+                job_id,
+                doc_id,
+                doc_version,
+                replacements,
+            },
+        };
+        let _ = fix_all_tx.send(worker_ev);
+    }));
+    spell_worker.set_personal(Arc::new(personal_dict.words().clone()));
+    spell_worker.set_enabled(spellcheck_enabled);
+    (spell_cache, spell_worker)
+}
+
 fn build_render_services(init: RenderServicesInit<'_>) -> Arc<SharedRenderServices> {
     let math_engine = init
         .fonts
@@ -773,17 +820,12 @@ fn build_render_services(init: RenderServicesInit<'_>) -> Arc<SharedRenderServic
     let conv_fonts = init.fonts.clone();
     let layout_engine = ParagraphLayoutEngine::new(init.fonts);
     let block_cache = Arc::new(UiBlockCache::new());
-    let spell_cache = Arc::new(SharedSpellCache::new());
-    let spell_worker = Arc::new(SpellWorker::spawn(
-        Arc::clone(&init.spell_dict),
-        Arc::clone(&spell_cache),
-    ));
-    let spell_tx = init.worker_events_tx.clone();
-    spell_worker.set_on_published(Arc::new(move |doc_id, revision| {
-        let _ = spell_tx.send(WorkerEvent::SpellUpdated { doc_id, revision });
-    }));
-    spell_worker.set_personal(Arc::new(init.personal_dict.words().clone()));
-    spell_worker.set_enabled(init.settings.spellcheck_enabled);
+    let (spell_cache, spell_worker) = spawn_spell_worker(
+        &init.spell_dict,
+        init.personal_dict,
+        init.settings.spellcheck_enabled,
+        &init.worker_events_tx,
+    );
 
     let search_cache = Arc::new(SharedSearchCache::new());
     let search_worker = Arc::new(SearchWorker::spawn(Arc::clone(&search_cache)));
@@ -1112,6 +1154,7 @@ impl FolioApp {
                 session_ignore_words: HashSet::new(),
                 focused_issue_idx: None,
                 focused_issue: None,
+                fix_all_in_flight: None,
             },
             doc_map: DocMapState::default(),
             media: MediaState::default(),
@@ -1194,6 +1237,11 @@ impl FolioApp {
     /// Verifies core state invariants on `FolioApp` (invoked on boot, typography sync, and tests).
     pub fn check_state_invariants(&self) {
         debug_assert_eq!(self.typo, self.settings.to_typography_config());
+    }
+
+    /// Returns the active background spell `Fix All` progress state, if any.
+    pub fn spell_fix_all_in_flight(&self) -> Option<FixAllProgressState> {
+        self.spelling.fix_all_in_flight
     }
 
     pub(super) fn is_left_drawer_open(&self, drawer: LeftDrawer) -> bool {

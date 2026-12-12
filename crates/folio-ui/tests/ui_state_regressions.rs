@@ -1388,6 +1388,148 @@ fn autocorrect_all_issues_is_a_single_atomic_undo_step() {
 }
 
 #[test]
+fn background_spell_fix_all_shows_progress_bar_and_cancels_on_button_edit_or_tab_switch() {
+    use iced::Size;
+    use iced_test::{Simulator, selector};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let doc_path = tmp.path().join("long-typos.md");
+    let mut md = String::new();
+    for _ in 0..80 {
+        md.push_str("Heidegger studies philosohy and epistmology.\n\n");
+    }
+    fs::write(&doc_path, &md).expect("write doc");
+
+    let dict = Arc::new(SpellDictionary::from_entries([
+        ("heidegger", 100),
+        ("studies", 100),
+        ("philosophy", 100),
+        ("and", 100),
+        ("epistemology", 100),
+    ]));
+    let (mut app, _task) = FolioApp::boot_with_config(FolioBootConfig {
+        fonts: shared_fonts(),
+        spell_dict: dict,
+        personal_dict: PersonalDictionary::default(),
+        cli_paths: vec![doc_path],
+        settings_path: Some(tmp.path().join("settings.json")),
+        citations_db_path: None,
+        enable_firefox_watcher: false,
+        load_sync_creds: false,
+    });
+    let _ = app.update(Message::ToggleLeftDrawer(folio_ui::app::LeftDrawer::Spelling));
+    app.flush_background_workers_sync();
+    assert_eq!(app.services.spell_cache.doc_issues().len(), 160);
+
+    // 1. AutoCorrectAllIssues returns immediately with an in-flight background job.
+    let _ = app.update(Message::AutoCorrectAllIssues);
+    let in_flight = app
+        .spell_fix_all_in_flight()
+        .expect("AutoCorrectAllIssues must start an async Fix All job");
+    assert_eq!(in_flight.total, 160);
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[0].1,
+        "Heidegger studies philosohy and epistmology.",
+        "document must not be mutated synchronously before the worker completes"
+    );
+
+    // Progress bar + Cancel button render in the Spelling drawer while in flight.
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(
+            sim.find(selector::id("spelling-fix-all-progress")).is_ok(),
+            "in-flight Fix All must render the shared progress bar"
+        );
+        assert!(
+            sim.find(selector::id("spelling-cancel-fix-all")).is_ok(),
+            "in-flight Fix All must render the Cancel button"
+        );
+        assert!(
+            sim.find(selector::id("spelling-fix-all")).is_err(),
+            "Fix All button must be replaced while Fix All is running"
+        );
+    }
+
+    // Progress event updates completed/total count cleanly.
+    let _ = app.update(Message::Worker(folio_ui::app::WorkerEvent::SpellFixAllProgress {
+        job_id: in_flight.job_id,
+        completed: 64,
+        total: 160,
+    }));
+    assert_eq!(app.spell_fix_all_in_flight().map(|p| p.completed), Some(64));
+
+    // 2. Pressing Cancel aborts the job with zero edits.
+    let _ = app.update(Message::CancelSpellFixAll);
+    assert!(app.spell_fix_all_in_flight().is_none());
+    app.flush_background_workers_sync();
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[0].1,
+        "Heidegger studies philosohy and epistmology.",
+        "cancelling Fix All must leave the document unchanged"
+    );
+
+    // 3. Editing the document mid-run auto-cancels Fix All and discards stale ready batches.
+    let _ = app.update(Message::AutoCorrectAllIssues);
+    assert!(app.spell_fix_all_in_flight().is_some());
+    app.type_in_block_at(0, 0, "Note: ");
+    assert!(
+        app.spell_fix_all_in_flight().is_none(),
+        "editing the document must cancel active Fix All"
+    );
+    app.flush_background_workers_sync();
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[0].1,
+        "Note: Heidegger studies philosohy and epistmology.",
+        "stale Fix All batch must not overwrite user edits"
+    );
+
+    // 4. Switching tabs mid-run cancels Fix All cleanly.
+    let _ = app.update(Message::AutoCorrectAllIssues);
+    assert!(app.spell_fix_all_in_flight().is_some());
+    let pane = app.workspace.focused_pane;
+    let _ = app.update(Message::NewTabInPane(pane));
+    assert!(
+        app.spell_fix_all_in_flight().is_none(),
+        "switching tabs must cancel active Fix All"
+    );
+    let _ = app.update(Message::SelectTab(pane, 0));
+    app.flush_background_workers_sync();
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[0].1,
+        "Note: Heidegger studies philosohy and epistmology.",
+        "Fix All cancelled by tab switch must not apply partial edits"
+    );
+
+    // 5. Running Fix All to completion commits all 160 fixes in one atomic undoable step.
+    let _ = app.update(Message::AutoCorrectAllIssues);
+    assert!(app.spell_fix_all_in_flight().is_some());
+    app.flush_background_workers_sync();
+    assert!(app.spell_fix_all_in_flight().is_none());
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[0].1,
+        "Note: Heidegger studies philosophy and epistemology."
+    );
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[79].1,
+        "Heidegger studies philosophy and epistemology."
+    );
+    let _ = app.update(Message::ContextUndo);
+    app.flush_background_workers_sync();
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[0].1,
+        "Note: Heidegger studies philosohy and epistmology."
+    );
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[79].1,
+        "Heidegger studies philosohy and epistmology."
+    );
+}
+
+#[test]
 fn status_bar_checkbox_hides_and_restores_bottom_metrics_hud_and_persists() {
     use iced::Size;
     use iced_test::{Simulator, selector};

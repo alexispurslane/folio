@@ -152,9 +152,31 @@ impl FolioApp {
         let bulk_action = if !is_replace {
             None
         } else if self.search.replace_all_in_flight.is_some() {
+            let (done, total_items) = self.services.search_cache.replace_all_progress();
+            let ratio = if total_items > 0 {
+                done as f32 / total_items as f32
+            } else {
+                0.2
+            };
+            let label = if total_items > 0 {
+                format!("{done} / {total_items}")
+            } else {
+                "Replacing…".to_owned()
+            };
             Some(
                 row![
-                    text("Replacing…").size(10.5).color(kit::rgba(p.muted_ink)),
+                    column![
+                        kit::with_id(
+                            "search-replace-all-progress",
+                            kit::progress_bar(ratio, 58.0, 4.0, p),
+                        ),
+                        text(label)
+                            .size(10.0)
+                            .wrapping(text::Wrapping::None)
+                            .color(kit::rgba(p.muted_ink)),
+                    ]
+                    .spacing(3)
+                    .align_x(Alignment::End),
                     kit::with_id(
                         "search-cancel-replace-all",
                         kit::secondary_button("Cancel", Message::CancelReplaceAll, p),

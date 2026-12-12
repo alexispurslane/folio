@@ -1281,3 +1281,37 @@ pub fn labeled_field<'a, Message: 'a>(
     .spacing(4)
     .into()
 }
+
+/// Compact rounded progress track shared by Session Timer, Search Replace All, and Spell Fix All.
+pub fn progress_bar<'a, Message: 'a>(
+    ratio: f32,
+    width_px: f32,
+    height_px: f32,
+    p: ThemePalette,
+) -> Element<'a, Message> {
+    let clamped = ratio.clamp(0.0, 1.0);
+    let fill_w = (width_px * clamped).round();
+    let fill_el = container(space::horizontal())
+        .width(Length::Fixed(fill_w))
+        .height(Length::Fixed(height_px))
+        .style(move |_| container::Style {
+            background: Some(Background::Color(rgba(p.accent))),
+            border: Border {
+                radius: (height_px * 0.5).into(),
+                ..Border::default()
+            },
+            ..container::Style::default()
+        });
+    container(fill_el)
+        .width(Length::Fixed(width_px))
+        .height(Length::Fixed(height_px))
+        .style(move |_| container::Style {
+            background: Some(Background::Color(rgba_alpha(p.border, 0.75))),
+            border: Border {
+                radius: (height_px * 0.5).into(),
+                ..Border::default()
+            },
+            ..container::Style::default()
+        })
+        .into()
+}

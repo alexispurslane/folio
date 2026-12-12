@@ -111,3 +111,135 @@ fn spell_worker_set_on_published_fires_with_doc_id_and_revision_and_stays_silent
     assert!(rev_disable > rev_edit);
     assert!(cache.doc_issues().is_empty());
 }
+
+#[test]
+fn spell_worker_fix_all_emits_progress_and_ready_in_reverse_order_and_respects_cancel() {
+    use folio_spell::{DocSpellIssue, FixAllRequest, SpellFixAllEvent};
+
+    let dict = Arc::new(SpellDictionary::from_entries([
+        ("philosophy", 100),
+        ("epistemology", 100),
+        ("and", 100),
+    ]));
+    let cache = Arc::new(SharedSpellCache::new());
+    let worker = Arc::new(SpellWorker::spawn(dict, Arc::clone(&cache)));
+    let hub = DocumentIndexHub::new();
+    hub.register(Arc::clone(&worker) as Arc<dyn DocIndexSubscriber>);
+
+    let mut md = String::new();
+    for _ in 0..80 {
+        md.push_str("philosohy and epistmology.\n\n");
+    }
+    let shared = SharedDocument::new(9, DocumentBuffer::from_markdown(&md), Arc::clone(&hub));
+    hub.activate_document(9, shared.snapshot(), 0..20);
+    wait_idle(&worker);
+
+    let issues = (*cache.doc_issues()).clone();
+    assert_eq!(issues.len(), 160, "expected 160 spelling issues across 80 blocks");
+
+    let (tx, rx) = std::sync::mpsc::channel::<SpellFixAllEvent>();
+    worker.set_on_fix_all_event(Arc::new(move |ev| {
+        let _ = tx.send(ev);
+    }));
+
+    let snap = shared.snapshot();
+    let job_id = worker.next_fix_all_job_id();
+    // Append a stale/mismatched issue that must be skipped against snapshot verification.
+    let mut with_stale = issues.clone();
+    with_stale.push(DocSpellIssue::spelling(0, 0..9, "notthere!".to_owned()));
+
+    worker.submit_fix_all(FixAllRequest {
+        job_id,
+        doc_id: 9,
+        doc_version: snap.version,
+        snapshot: snap.clone(),
+        issues: with_stale,
+    });
+    wait_idle(&worker);
+
+    let mut progress_seen = false;
+    let mut ready_event = None;
+    while let Ok(ev) = rx.try_recv() {
+        match ev {
+            SpellFixAllEvent::Progress {
+                job_id: jid,
+                completed,
+                total,
+            } => {
+                assert_eq!(jid, job_id);
+                assert_eq!(total, 161);
+                assert!(completed > 0 && completed <= total);
+                progress_seen = true;
+            }
+            SpellFixAllEvent::Ready {
+                job_id: jid,
+                doc_id,
+                doc_version,
+                replacements,
+            } => {
+                assert_eq!(jid, job_id);
+                assert_eq!(doc_id, 9);
+                assert_eq!(doc_version, snap.version);
+                ready_event = Some(replacements);
+            }
+        }
+    }
+    assert!(progress_seen, "expected at least one Progress event for >64 issues");
+    let replacements = ready_event.expect("expected Ready event");
+    assert_eq!(
+        replacements.len(),
+        160,
+        "stale issue must be skipped while all 160 real issues resolve"
+    );
+    // Reverse order check: within block 0, the later range comes before the earlier range.
+    let block0: Vec<_> = replacements.iter().filter(|(b, _, _)| *b == 0).collect();
+    assert_eq!(block0.len(), 2);
+    assert!(
+        block0[0].1.start > block0[1].1.start,
+        "replacements in the same block must be in descending offset order for apply_text_replacements"
+    );
+
+    // Apply atomically and verify every block is fixed.
+    shared.edit(EditOrigin::User, |doc| {
+        doc.apply_text_replacements(&replacements, DocPos::new(0, 0));
+    });
+    assert_eq!(
+        shared.read(|d| d.block_text(0).into_owned()),
+        "philosophy and epistemology."
+    );
+
+    // Cancellation prevents Ready emission even on a large batch.
+    let mut big_md = String::new();
+    for i in 0..400 {
+        big_md.push_str(&format!("philosohy{i} epistmology{i}.\n\n"));
+    }
+    let big_doc = SharedDocument::new(10, DocumentBuffer::from_markdown(&big_md), Arc::clone(&hub));
+    let big_snap = big_doc.snapshot();
+    let big_issues: Vec<DocSpellIssue> = (0..400)
+        .map(|b| {
+            let word = format!("philosohy{b}");
+            let len = word.len();
+            DocSpellIssue::spelling(b, 0..len, word)
+        })
+        .collect();
+    let cancel_job = worker.next_fix_all_job_id();
+    worker.submit_fix_all(FixAllRequest {
+        job_id: cancel_job,
+        doc_id: 10,
+        doc_version: big_snap.version,
+        snapshot: big_snap,
+        issues: big_issues,
+    });
+    worker.cancel_fix_all();
+    wait_idle(&worker);
+    let mut ready_after_cancel = false;
+    while let Ok(ev) = rx.try_recv() {
+        if matches!(ev, SpellFixAllEvent::Ready { job_id: jid, .. } if jid == cancel_job) {
+            ready_after_cancel = true;
+        }
+    }
+    assert!(
+        !ready_after_cancel,
+        "cancelled Fix All job must not emit Ready"
+    );
+}

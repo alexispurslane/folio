@@ -780,12 +780,43 @@ impl FolioApp {
                 .unwrap_or(0)
         });
 
-        let bulk_action = (active_total > 0).then(|| {
-            kit::with_id(
-                "spelling-fix-all",
-                kit::secondary_button("Fix All", Message::AutoCorrectAllIssues, p),
+        let bulk_action = if let Some(progress) = self.spelling.fix_all_in_flight {
+            let ratio = if progress.total > 0 {
+                progress.completed as f32 / progress.total as f32
+            } else {
+                0.0
+            };
+            Some(
+                row![
+                    column![
+                        kit::with_id(
+                            "spelling-fix-all-progress",
+                            kit::progress_bar(ratio, 58.0, 4.0, p),
+                        ),
+                        text(format!("{} / {}", progress.completed, progress.total))
+                            .size(10.0)
+                            .wrapping(text::Wrapping::None)
+                            .color(kit::rgba(p.muted_ink)),
+                    ]
+                    .spacing(3)
+                    .align_x(Alignment::End),
+                    kit::with_id(
+                        "spelling-cancel-fix-all",
+                        kit::secondary_button("Cancel", Message::CancelSpellFixAll, p),
+                    ),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .into(),
             )
-        });
+        } else {
+            (active_total > 0).then(|| {
+                kit::with_id(
+                    "spelling-fix-all",
+                    kit::secondary_button("Fix All", Message::AutoCorrectAllIssues, p),
+                )
+            })
+        };
 
         let focused_section =
             effective_focus.map(|idx| self.view_focused_spelling_section(&issues[idx]));

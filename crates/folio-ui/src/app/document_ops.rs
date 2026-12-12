@@ -118,6 +118,7 @@ impl FolioApp {
 
     /// Single-owner transition called whenever user navigation switches the active document.
     pub(super) fn on_active_document_changed(&mut self) {
+        self.cancel_spell_fix_all_internal(None);
         self.dismiss_pane_popups();
         self.clear_script_inspector_transient();
         for session in self.media.video_players.values_mut() {
@@ -486,6 +487,7 @@ impl FolioApp {
         self.record_typed_words(delta_words as u64);
         self.workspace.update_doc_meta(id, None, true);
         if self.active_doc_id() == Some(id) {
+            self.cancel_spell_fix_all_internal(None);
             if self.reset_script_only_search_scope_if_prose() {
                 self.recompute_active_search();
             } else {
@@ -1087,6 +1089,7 @@ impl FolioApp {
         self.record_typed_words(delta as u64);
         self.workspace.update_doc_meta(doc_id, None, true);
         if self.active_doc_id() == Some(doc_id) {
+            self.cancel_spell_fix_all_internal(None);
             if self.reset_script_only_search_scope_if_prose() {
                 self.recompute_active_search();
             } else {

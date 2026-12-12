@@ -931,6 +931,9 @@ pub fn execute_spell_action(app: &mut FolioApp, model: &mut ReferenceUiModel, ac
                 return;
             }
             let _ = app.update(Message::AutoCorrectAllIssues);
+            if app.spell_fix_all_in_flight().is_some() {
+                app.flush_background_workers_sync();
+            }
             sync_model_after_autocorrect(app, model);
         }
         UiAction::TypePartialWordAndAcceptGhost {

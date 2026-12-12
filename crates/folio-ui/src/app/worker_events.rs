@@ -42,6 +42,17 @@ pub enum WorkerEvent {
     CitationsUpdated { doc_id: u64, labels_changed: bool },
     CitationIndexUpdated(CitationIndexPatch),
     SpellUpdated { doc_id: u64, revision: u64 },
+    SpellFixAllProgress {
+        job_id: u64,
+        completed: usize,
+        total: usize,
+    },
+    SpellFixAllReady {
+        job_id: u64,
+        doc_id: u64,
+        doc_version: u64,
+        replacements: Vec<folio_spell::SpellFixAllReplacement>,
+    },
     ScriptIndexUpdated { doc_id: u64, revision: u64 },
     SearchUpdated { revision: u64 },
     FaviconReady { domain: String, bytes: Vec<u8> },
@@ -133,120 +144,150 @@ fn coalesce_keyed_event<K: Eq + Hash>(
     }
 }
 
-/// Coalesces a burst of `WorkerEvent`s so rapid worker publishes do not flood `FolioApp::update`.
-///
-/// - Collapses multiple `WritebackReady` into one.
-/// - Keeps the latest `revision` per `doc_id` for `SpellUpdated` and `ScriptIndexUpdated`.
-/// - Keeps the latest `revision` for `SearchUpdated`.
-/// - Merges `CitationsUpdated` per `doc_id` by OR-ing `labels_changed`.
-/// - Coalesces `CitationIndexUpdated`: `Replace` supersedes any earlier `Replace` or `DocUsages`,
-///   consecutive `DocUsages` merge by keeping the latest keys per `doc_tag`, and `DocUsages`
-///   arriving after `Replace` stays ordered after `Replace`.
-/// - Keeps the latest `FrameGeometryReady` per `tab_id`.
-/// - Keeps the latest `PaneViewportSized` per `tab_id`.
-/// - Keeps every distinct `domain` for `FaviconReady` (retaining the latest `bytes` on collision).
-pub fn coalesce_worker_events(events: Vec<WorkerEvent>) -> Vec<WorkerEvent> {
-    let mut out: Vec<Option<WorkerEvent>> = Vec::with_capacity(events.len());
-    let mut writeback_idx: Option<usize> = None;
-    let mut search_idx: Option<usize> = None;
-    let mut frame_geom_idx: HashMap<u64, usize> = HashMap::new();
-    let mut viewport_sized_idx: HashMap<u64, usize> = HashMap::new();
-    let mut spell_idx: HashMap<u64, usize> = HashMap::new();
-    let mut script_idx: HashMap<u64, usize> = HashMap::new();
-    let mut cite_idx: HashMap<u64, usize> = HashMap::new();
-    let mut favicon_idx: HashMap<String, usize> = HashMap::new();
-    let mut cite_index_replace_idx: Option<usize> = None;
-    let mut cite_index_usages_idx: Option<usize> = None;
+#[derive(Default)]
+struct CoalesceSlots {
+    out: Vec<Option<WorkerEvent>>,
+    writeback_idx: Option<usize>,
+    search_idx: Option<usize>,
+    frame_geom_idx: HashMap<u64, usize>,
+    viewport_sized_idx: HashMap<u64, usize>,
+    spell_idx: HashMap<u64, usize>,
+    spell_fix_progress_idx: HashMap<u64, usize>,
+    script_idx: HashMap<u64, usize>,
+    cite_idx: HashMap<u64, usize>,
+    favicon_idx: HashMap<String, usize>,
+    cite_index_replace_idx: Option<usize>,
+    cite_index_usages_idx: Option<usize>,
+}
 
-    for ev in events {
-        match ev {
-            WorkerEvent::WritebackReady => {
-                if writeback_idx.is_none() {
-                    writeback_idx = Some(out.len());
-                    out.push(Some(WorkerEvent::WritebackReady));
+impl CoalesceSlots {
+    fn push_citation_patch(&mut self, patch: CitationIndexPatch) {
+        match patch {
+            CitationIndexPatch::Replace(fresh) => {
+                if let Some(old_usages) = self.cite_index_usages_idx.take() {
+                    self.out[old_usages] = None;
                 }
-            }
-            WorkerEvent::CitationsUpdated {
-                doc_id,
-                labels_changed,
-            } => {
-                if let Some(&idx) = cite_idx.get(&doc_id) {
-                    if let Some(WorkerEvent::CitationsUpdated {
-                        labels_changed: existing,
-                        ..
-                    }) = &mut out[idx]
-                    {
-                        *existing |= labels_changed;
-                    }
-                } else {
-                    cite_idx.insert(doc_id, out.len());
-                    out.push(Some(WorkerEvent::CitationsUpdated {
-                        doc_id,
-                        labels_changed,
-                    }));
-                }
-            }
-            WorkerEvent::CitationIndexUpdated(CitationIndexPatch::Replace(fresh)) => {
-                if let Some(old_usages) = cite_index_usages_idx.take() {
-                    out[old_usages] = None;
-                }
-                if let Some(old_replace) = cite_index_replace_idx {
-                    out[old_replace] = Some(WorkerEvent::CitationIndexUpdated(
+                if let Some(old_replace) = self.cite_index_replace_idx {
+                    self.out[old_replace] = Some(WorkerEvent::CitationIndexUpdated(
                         CitationIndexPatch::Replace(fresh),
                     ));
                 } else {
-                    cite_index_replace_idx = Some(out.len());
-                    out.push(Some(WorkerEvent::CitationIndexUpdated(
+                    self.cite_index_replace_idx = Some(self.out.len());
+                    self.out.push(Some(WorkerEvent::CitationIndexUpdated(
                         CitationIndexPatch::Replace(fresh),
                     )));
                 }
             }
-            WorkerEvent::CitationIndexUpdated(CitationIndexPatch::DocUsages(batches)) => {
-                if let Some(idx) = cite_index_usages_idx {
+            CitationIndexPatch::DocUsages(batches) => {
+                if let Some(idx) = self.cite_index_usages_idx {
                     if let Some(WorkerEvent::CitationIndexUpdated(
                         CitationIndexPatch::DocUsages(existing),
-                    )) = &mut out[idx]
+                    )) = &mut self.out[idx]
                     {
                         merge_doc_usage_batches(existing, batches);
                     }
                 } else {
                     let mut merged = Vec::with_capacity(batches.len());
                     merge_doc_usage_batches(&mut merged, batches);
-                    cite_index_usages_idx = Some(out.len());
-                    out.push(Some(WorkerEvent::CitationIndexUpdated(
+                    self.cite_index_usages_idx = Some(self.out.len());
+                    self.out.push(Some(WorkerEvent::CitationIndexUpdated(
                         CitationIndexPatch::DocUsages(merged),
                     )));
                 }
             }
+        }
+    }
+
+    fn push(&mut self, ev: WorkerEvent) {
+        match ev {
+            WorkerEvent::WritebackReady => {
+                if self.writeback_idx.is_none() {
+                    self.writeback_idx = Some(self.out.len());
+                    self.out.push(Some(WorkerEvent::WritebackReady));
+                }
+            }
+            WorkerEvent::CitationsUpdated {
+                doc_id,
+                labels_changed,
+            } => {
+                if let Some(&idx) = self.cite_idx.get(&doc_id) {
+                    if let Some(WorkerEvent::CitationsUpdated {
+                        labels_changed: existing,
+                        ..
+                    }) = &mut self.out[idx]
+                    {
+                        *existing |= labels_changed;
+                    }
+                } else {
+                    self.cite_idx.insert(doc_id, self.out.len());
+                    self.out.push(Some(WorkerEvent::CitationsUpdated {
+                        doc_id,
+                        labels_changed,
+                    }));
+                }
+            }
+            WorkerEvent::CitationIndexUpdated(patch) => self.push_citation_patch(patch),
             WorkerEvent::SpellUpdated { doc_id, revision } => {
                 coalesce_keyed_event(
-                    &mut out,
-                    &mut spell_idx,
+                    &mut self.out,
+                    &mut self.spell_idx,
                     doc_id,
                     WorkerEvent::SpellUpdated { doc_id, revision },
                 );
             }
+            WorkerEvent::SpellFixAllProgress {
+                job_id,
+                completed,
+                total,
+            } => {
+                coalesce_keyed_event(
+                    &mut self.out,
+                    &mut self.spell_fix_progress_idx,
+                    job_id,
+                    WorkerEvent::SpellFixAllProgress {
+                        job_id,
+                        completed,
+                        total,
+                    },
+                );
+            }
+            WorkerEvent::SpellFixAllReady {
+                job_id,
+                doc_id,
+                doc_version,
+                replacements,
+            } => {
+                if let Some(old_idx) = self.spell_fix_progress_idx.remove(&job_id) {
+                    self.out[old_idx] = None;
+                }
+                self.out.push(Some(WorkerEvent::SpellFixAllReady {
+                    job_id,
+                    doc_id,
+                    doc_version,
+                    replacements,
+                }));
+            }
             WorkerEvent::ScriptIndexUpdated { doc_id, revision } => {
                 coalesce_keyed_event(
-                    &mut out,
-                    &mut script_idx,
+                    &mut self.out,
+                    &mut self.script_idx,
                     doc_id,
                     WorkerEvent::ScriptIndexUpdated { doc_id, revision },
                 );
             }
             WorkerEvent::SearchUpdated { revision } => {
-                if let Some(idx) = search_idx {
-                    out[idx] = Some(WorkerEvent::SearchUpdated { revision });
+                if let Some(idx) = self.search_idx {
+                    self.out[idx] = Some(WorkerEvent::SearchUpdated { revision });
                 } else {
-                    search_idx = Some(out.len());
-                    out.push(Some(WorkerEvent::SearchUpdated { revision }));
+                    self.search_idx = Some(self.out.len());
+                    self.out.push(Some(WorkerEvent::SearchUpdated { revision }));
                 }
             }
             WorkerEvent::FaviconReady { domain, bytes } => {
                 let key = domain.clone();
                 coalesce_keyed_event(
-                    &mut out,
-                    &mut favicon_idx,
+                    &mut self.out,
+                    &mut self.favicon_idx,
                     key,
                     WorkerEvent::FaviconReady { domain, bytes },
                 );
@@ -254,8 +295,8 @@ pub fn coalesce_worker_events(events: Vec<WorkerEvent>) -> Vec<WorkerEvent> {
             WorkerEvent::FrameGeometryReady(geom) => {
                 let tab_id = geom.tab_id;
                 coalesce_keyed_event(
-                    &mut out,
-                    &mut frame_geom_idx,
+                    &mut self.out,
+                    &mut self.frame_geom_idx,
                     tab_id,
                     WorkerEvent::FrameGeometryReady(geom),
                 );
@@ -266,8 +307,8 @@ pub fn coalesce_worker_events(events: Vec<WorkerEvent>) -> Vec<WorkerEvent> {
                 height,
             } => {
                 coalesce_keyed_event(
-                    &mut out,
-                    &mut viewport_sized_idx,
+                    &mut self.out,
+                    &mut self.viewport_sized_idx,
                     tab_id,
                     WorkerEvent::PaneViewportSized {
                         tab_id,
@@ -278,8 +319,18 @@ pub fn coalesce_worker_events(events: Vec<WorkerEvent>) -> Vec<WorkerEvent> {
             }
         }
     }
+}
 
-    out.into_iter().flatten().collect()
+/// Coalesces a burst of `WorkerEvent`s so rapid worker publishes do not flood `FolioApp::update`.
+pub fn coalesce_worker_events(events: Vec<WorkerEvent>) -> Vec<WorkerEvent> {
+    let mut slots = CoalesceSlots {
+        out: Vec::with_capacity(events.len()),
+        ..CoalesceSlots::default()
+    };
+    for ev in events {
+        slots.push(ev);
+    }
+    slots.out.into_iter().flatten().collect()
 }
 
 /// Builds the Iced `Subscription::run_with` stream that awaits `WorkerEvent`s, drains any

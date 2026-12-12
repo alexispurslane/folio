@@ -25,5 +25,6 @@ pub use tokenize::{
     tokenize_prose_str, word_ending_at,
 };
 pub use worker::{
-    DocSpellIssue, DocumentMinimap, MiniBlock, SharedSpellCache, SpellJob, SpellWorker,
+    DocSpellIssue, DocumentMinimap, FixAllRequest, MiniBlock, SharedSpellCache, SpellFixAllEvent,
+    SpellFixAllReplacement, SpellJob, SpellWorker,
 };

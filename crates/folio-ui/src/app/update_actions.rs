@@ -1138,6 +1138,10 @@ impl FolioApp {
             }
             Message::AutoCorrectFocusedIssue => self.autocorrect_focused_issue(),
             Message::AutoCorrectAllIssues => self.autocorrect_all_issues(),
+            Message::CancelSpellFixAll => {
+                self.cancel_spell_fix_all_internal(Some("Fix All cancelled"));
+                Task::none()
+            }
             _ => Task::none(),
         }
     }
@@ -1244,63 +1248,114 @@ impl FolioApp {
         Task::none()
     }
 
+    pub(super) fn cancel_spell_fix_all_internal(&mut self, toast: Option<&str>) {
+        let was_active = self.spelling.fix_all_in_flight.take().is_some();
+        self.services.spell_worker.cancel_fix_all();
+        if was_active && let Some(msg) = toast {
+            self.status_toast = msg.to_owned();
+        }
+    }
+
     fn autocorrect_all_issues(&mut self) -> Task<Message> {
         let issues = self.services.spell_cache.doc_issues();
         if issues.is_empty() {
             self.status_toast = "No spelling issues to fix".into();
             return Task::none();
         }
-        let (fixed, mutated_doc) = self.apply_autocorrect_batch(&issues);
-        self.spelling.focused_issue_idx = None;
-        self.spelling.focused_issue = None;
-        if let Some(id) = mutated_doc {
-            self.mark_document_dirty(id);
-            self.status_toast = format!("Auto-corrected {fixed} spelling issue(s)");
+        let Some(doc_id) = self.active_doc_id() else {
             return Task::none();
-        }
-        self.status_toast = "No confident automatic fixes found".into();
+        };
+        let Some(open) = self.documents.get(&doc_id) else {
+            return Task::none();
+        };
+        let snapshot = open.doc.snapshot();
+        let doc_version = snapshot.version;
+        let total = issues.len();
+        let job_id = self.services.spell_worker.next_fix_all_job_id();
+        self.spelling.fix_all_in_flight = Some(super::FixAllProgressState {
+            job_id,
+            completed: 0,
+            total,
+        });
+        self.services
+            .spell_worker
+            .submit_fix_all(folio_spell::FixAllRequest {
+                job_id,
+                doc_id: doc_id.0,
+                doc_version,
+                snapshot,
+                issues: (*issues).clone(),
+            });
+        self.status_toast = "Fixing spelling issues…".into();
         Task::none()
     }
 
-    fn apply_autocorrect_batch(
+    pub(super) fn handle_spell_fix_all_progress(
         &mut self,
-        issues: &[folio_spell::DocSpellIssue],
-    ) -> (usize, Option<DocId>) {
-        let Some(doc_handle) = self.active_tab_model().map(|tab| tab.doc.clone()) else {
-            return (0, None);
+        job_id: u64,
+        completed: usize,
+        total: usize,
+    ) -> Task<Message> {
+        if let Some(ref mut state) = self.spelling.fix_all_in_flight
+            && state.job_id == job_id
+        {
+            state.completed = completed.min(total);
+            state.total = total;
+        }
+        Task::none()
+    }
+
+    pub(super) fn handle_spell_fix_all_ready(
+        &mut self,
+        job_id: u64,
+        doc_id: u64,
+        doc_version: u64,
+        replacements: Vec<folio_spell::SpellFixAllReplacement>,
+    ) -> Task<Message> {
+        let Some(active_job) = self.spelling.fix_all_in_flight else {
+            return Task::none();
         };
-        let batch: Vec<(usize, std::ops::Range<usize>, String)> = doc_handle.read(|doc| {
-            let mut batch = Vec::new();
-            for issue in issues.iter().rev() {
-                if issue.block >= doc.block_count()
-                    || doc.block_text(issue.block).get(issue.raw_range.clone())
-                        != Some(issue.word.as_str())
-                {
-                    continue;
-                }
-                let Some(replacement) = self.best_fix_for_issue(issue)
-                else {
-                    continue;
-                };
-                batch.push((issue.block, issue.raw_range.clone(), replacement));
-            }
-            batch
-        });
-        let fixed = batch.len();
+        if active_job.job_id != job_id {
+            return Task::none();
+        }
+        self.spelling.fix_all_in_flight = None;
+
+        let target_doc = DocId(doc_id);
+        if self.active_doc_id() != Some(target_doc) {
+            self.status_toast = "Document changed; Fix All cancelled".into();
+            return Task::none();
+        }
+        let fixed = replacements.len();
         if fixed == 0 {
-            return (0, None);
+            self.spelling.focused_issue_idx = None;
+            self.spelling.focused_issue = None;
+            self.status_toast = "No confident automatic fixes found".into();
+            return Task::none();
         }
         let Some(tab) = self.active_tab_model_mut() else {
-            return (0, None);
+            return Task::none();
         };
-        doc_handle.edit(EditOrigin::User, |doc| {
-            let out = doc.apply_text_replacements(&batch, tab.session.cursor);
+        let doc_handle = tab.doc.clone();
+        let committed = doc_handle.edit(EditOrigin::User, |doc| {
+            if doc.version() != doc_version {
+                return false;
+            }
+            let out = doc.apply_text_replacements(&replacements, tab.session.cursor);
             tab.session.cursor = out.new_cursor;
             tab.session.clear_selection();
             tab.session.reset_kill_yank_chain();
             tab.active_word_ghost = None;
-            (fixed, Some(DocId(tab.doc_id)))
-        })
+            true
+        });
+        if !committed {
+            self.status_toast = "Document changed; Fix All cancelled".into();
+            return Task::none();
+        }
+        self.spelling.focused_issue_idx = None;
+        self.spelling.focused_issue = None;
+        self.mark_document_dirty(target_doc);
+        self.status_toast = format!("Auto-corrected {fixed} spelling issue(s)");
+        Task::none()
     }
 }
 
