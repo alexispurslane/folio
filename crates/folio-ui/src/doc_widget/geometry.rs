@@ -1,6 +1,6 @@
 //! Geometry, hit-testing, visual vertical navigation, and document query helpers for `DocumentWidget`.
 
-use super::{LiveTabModel, SharedRenderServices};
+use super::{DocumentViewSnapshot, LiveTabModel, SharedRenderServices};
 use crate::render_list::{
     VisibleBlockRect, VisibleCitationRect, VisibleLinkRect, block_content_insets,
     citation_popup_rect,
@@ -288,24 +288,24 @@ pub(super) struct HoverUpdate {
 }
 
 pub(super) fn compute_hover_update(
-    tab: &LiveTabModel,
+    view: &DocumentViewSnapshot,
     pos: iced::Point,
     bounds: Rectangle,
 ) -> HoverUpdate {
-    let found = find_hovered_block(tab, pos);
+    let found = find_hovered_block(view, pos);
     let new_idx = found.map(|b| b.block_idx);
-    let block = (new_idx != tab.hovered_block).then_some(found);
+    let block = (new_idx != view.hover.block).then_some(found);
 
-    let next_cit = find_hovered_citation(tab, pos, bounds);
-    let cit_changed = match (&next_cit, &tab.hovered_citation) {
+    let next_cit = find_hovered_citation(view, pos, bounds);
+    let cit_changed = match (&next_cit, &view.hover.citation) {
         (None, None) => false,
         (Some(a), Some(b)) => a.block_idx != b.block_idx || a.keys != b.keys,
         _ => true,
     };
     let citation = cit_changed.then_some(next_cit);
 
-    let next_target = find_hovered_link(tab, pos).map(|l| l.target);
-    let link = (next_target != tab.hovered_link).then_some(next_target);
+    let next_target = find_hovered_link(&view.visible_links, pos).map(|l| l.target);
+    let link = (next_target != view.hover.link).then_some(next_target);
 
     HoverUpdate {
         block,
@@ -314,8 +314,11 @@ pub(super) fn compute_hover_update(
     }
 }
 
-pub(super) fn find_hovered_link(tab: &LiveTabModel, pos: iced::Point) -> Option<VisibleLinkRect> {
-    tab.visible_links
+pub(super) fn find_hovered_link(
+    visible_links: &[VisibleLinkRect],
+    pos: iced::Point,
+) -> Option<VisibleLinkRect> {
+    visible_links
         .iter()
         .find(|l| {
             pos.x >= l.x - 1.0
@@ -326,12 +329,15 @@ pub(super) fn find_hovered_link(tab: &LiveTabModel, pos: iced::Point) -> Option<
         .cloned()
 }
 
-fn find_hovered_block(tab: &LiveTabModel, pos: iced::Point) -> Option<VisibleBlockRect> {
+fn find_hovered_block(
+    view: &DocumentViewSnapshot,
+    pos: iced::Point,
+) -> Option<VisibleBlockRect> {
     // Sticky control apron: keep the currently hovered block active while
     // the pointer is moving onto its left drag gripper OR its bottom `+` bar
     // so moving down to click `+` never flips hover to the next block early.
-    let sticky_current = tab.hovered_block.and_then(|cur_idx| {
-        tab.visible_blocks
+    let sticky_current = view.hover.block.and_then(|cur_idx| {
+        view.visible_blocks
             .iter()
             .copied()
             .find(|br| br.block_idx == cur_idx)
@@ -350,8 +356,8 @@ fn find_hovered_block(tab: &LiveTabModel, pos: iced::Point) -> Option<VisibleBlo
     if sticky_current.is_some() {
         return sticky_current;
     }
-    let last_idx = tab.visible_blocks.len().saturating_sub(1);
-    tab.visible_blocks.iter().enumerate().find_map(|(i, &br)| {
+    let last_idx = view.visible_blocks.len().saturating_sub(1);
+    view.visible_blocks.iter().enumerate().find_map(|(i, &br)| {
         let extra_bot = if i == last_idx { 16.0 } else { 0.0 };
         let in_x = pos.x >= (br.x - 52.0).max(0.0) && pos.x <= br.x + br.width + 20.0;
         let in_y = pos.y >= br.y && pos.y < br.y + br.height + extra_bot;
@@ -360,13 +366,13 @@ fn find_hovered_block(tab: &LiveTabModel, pos: iced::Point) -> Option<VisibleBlo
 }
 
 fn find_hovered_citation(
-    tab: &LiveTabModel,
+    view: &DocumentViewSnapshot,
     pos: iced::Point,
     bounds: Rectangle,
 ) -> Option<VisibleCitationRect> {
     // Wikipedia-style inline citation hover card hit-testing with sticky
     // bridge apron so moving the pointer onto the card keeps it open.
-    let direct_cit = tab
+    let direct_cit = view
         .visible_citations
         .iter()
         .find(|c| {
@@ -379,7 +385,7 @@ fn find_hovered_citation(
     if direct_cit.is_some() {
         return direct_cit;
     }
-    tab.hovered_citation.as_ref().and_then(|cur| {
+    view.hover.citation.as_ref().and_then(|cur| {
         let (cx, cy, cw, ch) = citation_popup_rect(cur, bounds.width, bounds.height);
         let in_card = pos.x >= cx - 6.0
             && pos.x <= cx + cw + 6.0

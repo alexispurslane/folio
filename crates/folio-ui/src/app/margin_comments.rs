@@ -787,24 +787,19 @@ impl FolioApp {
         let Some(tab_entry) = self.workspace.active_tab_of(pane_id).cloned() else {
             return Task::none();
         };
-        let Some(tab_arc) = self.tab_models.get(&tab_entry.tab_id).cloned() else {
+        let Some(tab) = self.tab_models.get_mut(&tab_entry.tab_id) else {
             return Task::none();
         };
-        let (now_set, changed) = if let Ok(mut tab) = tab_arc.lock() {
-            let cur = tab.session.cursor;
-            let doc_handle = tab.doc.clone();
-            let res = doc_handle.edit(EditOrigin::User, |doc| {
-                let ver_before = doc.version();
-                let set = doc.toggle_block_flag(block_idx, flag, cur);
-                (set, doc.version() != ver_before)
-            });
-            if res.1 {
-                tab.images_layout_epoch = tab.images_layout_epoch.wrapping_add(1);
-            }
-            res
-        } else {
-            return Task::none();
-        };
+        let cur = tab.session.cursor;
+        let doc_handle = tab.doc.clone();
+        let (now_set, changed) = doc_handle.edit(EditOrigin::User, |doc| {
+            let ver_before = doc.version();
+            let set = doc.toggle_block_flag(block_idx, flag, cur);
+            (set, doc.version() != ver_before)
+        });
+        if changed {
+            tab.images_layout_epoch = tab.images_layout_epoch.wrapping_add(1);
+        }
         if changed {
             self.mark_document_dirty(tab_entry.doc_id);
             self.refresh_active_doc_map();
@@ -826,7 +821,6 @@ impl FolioApp {
         self.workspace
             .active_tab_of(pane_id)
             .and_then(|t| self.tab_models.get(&t.tab_id))
-            .and_then(|arc| arc.lock().ok())
             .and_then(|tab| {
                 tab.doc.read(|doc| {
                     doc.block_annotations(block_id)
@@ -839,7 +833,6 @@ impl FolioApp {
         self.workspace
             .active_tab_of(pane_id)
             .and_then(|t| self.tab_models.get(&t.tab_id))
-            .and_then(|arc| arc.lock().ok())
             .and_then(|tab| {
                 tab.doc
                     .read(|doc| (block_idx < doc.block_count()).then(|| doc.block(block_idx).id))
@@ -964,18 +957,13 @@ impl FolioApp {
         let Some(tab_entry) = self.workspace.active_tab_of(pane_id).cloned() else {
             return (false, R::default());
         };
-        let Some(tab_arc) = self.tab_models.get(&tab_entry.tab_id).cloned() else {
+        let Some(tab) = self.tab_models.get_mut(&tab_entry.tab_id) else {
             return (false, R::default());
         };
-        let (changed, extra) = if let Ok(mut tab) = tab_arc.lock() {
-            let cur = tab.session.cursor;
-            let doc_handle = tab.doc.clone();
-            let res = doc_handle.edit(EditOrigin::User, |doc| mutate(doc, cur));
-            tab.images_layout_epoch = tab.images_layout_epoch.wrapping_add(1);
-            res
-        } else {
-            return (false, R::default());
-        };
+        let cur = tab.session.cursor;
+        let doc_handle = tab.doc.clone();
+        let (changed, extra) = doc_handle.edit(EditOrigin::User, |doc| mutate(doc, cur));
+        tab.images_layout_epoch = tab.images_layout_epoch.wrapping_add(1);
         if changed {
             self.mark_document_dirty(tab_entry.doc_id);
             self.refresh_active_doc_map();

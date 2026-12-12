@@ -42,10 +42,11 @@ impl<Message> DocumentWidget<Message> {
 
         match event {
             Event::Keyboard(keyboard::Event::ModifiersChanged(mods)) => {
-                let effective = ctx.state.pending_modifiers.or_else(|| {
-                    self.tab.lock().ok().map(|tab| tab.current_modifiers)
-                });
-                if effective.is_some_and(|cur| *mods != cur) {
+                let cur = ctx
+                    .state
+                    .pending_modifiers
+                    .unwrap_or(self.view.current_modifiers);
+                if *mods != cur {
                     ctx.state.pending_modifiers = Some(*mods);
                     ctx.shell
                         .publish((self.on_signal)(DocumentSignal::ModifiersChanged {
@@ -57,10 +58,11 @@ impl<Message> DocumentWidget<Message> {
             Event::Window(iced::window::Event::Unfocused) => {
                 ctx.state.left_button_down = false;
                 ctx.state.left_press_local = None;
-                let effective = ctx.state.pending_modifiers.or_else(|| {
-                    self.tab.lock().ok().map(|tab| tab.current_modifiers)
-                });
-                if effective.is_some_and(|cur| cur != keyboard::Modifiers::default()) {
+                let cur = ctx
+                    .state
+                    .pending_modifiers
+                    .unwrap_or(self.view.current_modifiers);
+                if cur != keyboard::Modifiers::default() {
                     ctx.state.pending_modifiers = Some(keyboard::Modifiers::default());
                     ctx.shell
                         .publish((self.on_signal)(DocumentSignal::WindowUnfocused {
@@ -111,13 +113,11 @@ impl<Message> DocumentWidget<Message> {
         if bounds.width < 1.0 || bounds.height < 1.0 {
             return;
         }
-        let needs_sync = self.tab.lock().ok().is_some_and(|tab| {
-            let size_changed = (tab.last_viewport_width - bounds.width).abs() > 0.5
-                || (tab.last_viewport_height - bounds.height).abs() > 0.5;
-            let epoch_changed = tab.last_synced_images_epoch != tab.images_layout_epoch;
-            size_changed || epoch_changed
-        });
-        if needs_sync {
+        let size_changed = (self.view.viewport.width - bounds.width).abs() > 0.5
+            || (self.view.viewport.height - bounds.height).abs() > 0.5;
+        let epoch_changed =
+            self.view.viewport.last_synced_images_epoch != self.view.viewport.images_layout_epoch;
+        if size_changed || epoch_changed {
             shell.publish((self.on_signal)(DocumentSignal::ViewportChanged {
                 pane_id: self.pane_id,
                 width: bounds.width,
@@ -135,10 +135,7 @@ impl<Message> DocumentWidget<Message> {
         if !self.is_effectively_focused(state) {
             return;
         }
-        let Ok(tab) = self.tab.lock() else {
-            return;
-        };
-        let r = tab.last_caret_rect;
+        let r = self.view.last_caret_rect;
         shell.request_input_method(&input_method::InputMethod::Enabled {
             cursor: Rectangle {
                 x: bounds.x + r.x,
@@ -147,7 +144,8 @@ impl<Message> DocumentWidget<Message> {
                 height: r.height.max(16.0),
             },
             purpose: input_method::Purpose::Normal,
-            preedit: tab
+            preedit: self
+                .view
                 .ime_preedit
                 .as_ref()
                 .map(|content| input_method::Preedit {
@@ -196,11 +194,7 @@ impl<Message> DocumentWidget<Message> {
             return;
         }
 
-        let Ok(tab) = self.tab.lock() else {
-            return;
-        };
-        if let Some((_, press_pos)) = tab.pending_link_click {
-            drop(tab);
+        if let Some(press_pos) = self.view.pending_link_press_pos {
             if let Some(abs_pos) = ctx.cursor.position() {
                 let local_x = abs_pos.x - ctx.bounds.x;
                 let local_y = abs_pos.y - ctx.bounds.y;
@@ -221,8 +215,7 @@ impl<Message> DocumentWidget<Message> {
             return;
         }
 
-        if tab.drag_selection.is_some() || ctx.state.left_button_down {
-            drop(tab);
+        if self.view.is_drag_selecting || ctx.state.left_button_down {
             if let Some(abs_pos) = ctx.cursor.position() {
                 let local_x = abs_pos.x - ctx.bounds.x;
                 let local_y = abs_pos.y - ctx.bounds.y;
@@ -242,9 +235,7 @@ impl<Message> DocumentWidget<Message> {
         }
 
         let Some(pos) = ctx.cursor.position_in(ctx.bounds) else {
-            let had_link = tab.hovered_link.is_some();
-            drop(tab);
-            if had_link {
+            if self.view.hover.link.is_some() {
                 ctx.shell
                     .publish((self.on_signal)(DocumentSignal::LinkHoverChanged {
                         pane_id: self.pane_id,
@@ -254,8 +245,7 @@ impl<Message> DocumentWidget<Message> {
             return;
         };
 
-        let hover = compute_hover_update(&tab, pos, ctx.bounds);
-        drop(tab);
+        let hover = compute_hover_update(&self.view, pos, ctx.bounds);
 
         if let Some(hovered) = hover.block {
             ctx.shell
@@ -312,16 +302,8 @@ impl<Message> DocumentWidget<Message> {
     fn handle_left_button_released(&self, ctx: &mut UpdateContext<'_, '_, Message>) {
         let was_down = std::mem::take(&mut ctx.state.left_button_down);
         ctx.state.left_press_local = None;
-        let (has_pending_link, has_drag_sel) = self
-            .tab
-            .lock()
-            .ok()
-            .map_or((false, false), |tab| {
-                (
-                    tab.pending_link_click.is_some(),
-                    tab.drag_selection.is_some(),
-                )
-            });
+        let has_pending_link = self.view.pending_link_press_pos.is_some();
+        let has_drag_sel = self.view.is_drag_selecting;
         let block_drag_pending = self.flags.is_block_drag_pending();
         if block_drag_pending || was_down || has_pending_link || has_drag_sel {
             ctx.shell
@@ -391,19 +373,13 @@ impl<Message> DocumentWidget<Message> {
         text: Option<&str>,
         ctx: &mut UpdateContext<'_, '_, Message>,
     ) {
-        let (mods_changed, had_hovered_cit, has_pending_prefix, can_accept_ghost) =
-            self.tab.lock().ok().map_or((false, false, false, false), |tab| {
-                let ghost_ready = tab.active_word_ghost.as_ref().is_some_and(|g| {
-                    tab.session.selection().is_none()
-                        && tab.session.cursor == DocPos::new(g.block, g.word_raw_range.end)
-                });
-                (
-                    modifiers != tab.current_modifiers,
-                    tab.hovered_citation.is_some(),
-                    tab.keymap.pending_prefix().is_some(),
-                    ghost_ready,
-                )
-            });
+        let can_accept_ghost = self.view.active_word_ghost.as_ref().is_some_and(|g| {
+            self.view.cursor_state.selection.is_none()
+                && self.view.cursor_state.cursor == DocPos::new(g.block, g.word_raw_range.end)
+        });
+        let mods_changed = modifiers != self.view.current_modifiers;
+        let had_hovered_cit = self.view.hover.citation.is_some();
+        let has_pending_prefix = self.view.has_pending_prefix;
 
         if mods_changed {
             ctx.state.pending_modifiers = Some(modifiers);

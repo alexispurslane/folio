@@ -600,7 +600,6 @@ impl FolioApp {
             .workspace
             .active_tab_of(pane_id)
             .and_then(|e| self.tab_models.get(&e.tab_id))
-            .and_then(|arc| arc.lock().ok())
             .map(|t| {
                 if t.last_pointer_window_y > 0.0 {
                     t.last_pointer_window_y
@@ -631,13 +630,10 @@ impl FolioApp {
         anchor_y: f32,
     ) {
         let next_menu = {
-            let Some(tab_entry) = self.workspace.active_tab_of(pane_id) else {
+            let Some(tab_id) = self.workspace.active_tab_of(pane_id).map(|e| e.tab_id) else {
                 return;
             };
-            let Some(tab_arc) = self.tab_models.get(&tab_entry.tab_id) else {
-                return;
-            };
-            let Ok(mut tab) = tab_arc.lock() else {
+            let Some(tab) = self.tab_models.get_mut(&tab_id) else {
                 return;
             };
             if tab.selected_blocks.contains(&block_idx) {
@@ -686,8 +682,7 @@ impl FolioApp {
         }
         if drag.moved
             && let Some(tab_entry) = self.workspace.active_tab_of(drag.pane_id)
-            && let Some(tab_arc) = self.tab_models.get(&tab_entry.tab_id)
-            && let Ok(tab) = tab_arc.lock()
+            && let Some(tab) = self.tab_models.get(&tab_entry.tab_id)
         {
             let local_y = window_y - tab.canvas_origin_y;
             let total_blocks = tab.doc.read(DocumentBuffer::block_count);
@@ -702,9 +697,8 @@ impl FolioApp {
             return Task::none();
         };
         if !drag.moved {
-            if let Some(tab_entry) = self.workspace.active_tab_of(drag.pane_id)
-                && let Some(tab_arc) = self.tab_models.get(&tab_entry.tab_id)
-                && let Ok(mut tab) = tab_arc.lock()
+            if let Some(tab_id) = self.workspace.active_tab_of(drag.pane_id).map(|e| e.tab_id)
+                && let Some(tab) = self.tab_models.get_mut(&tab_id)
             {
                 if !tab.selected_blocks.contains(&drag.from_block) {
                     tab.selected_blocks.clear();
@@ -726,53 +720,16 @@ impl FolioApp {
         let Some(tab_entry) = self.workspace.active_tab_of(drag.pane_id).cloned() else {
             return Task::none();
         };
-        let Some(tab_arc) = self.tab_models.get(&tab_entry.tab_id).cloned() else {
-            return Task::none();
-        };
-        let moved_any = self.commit_block_drag_move(&tab_arc, &drag);
+        let moved_any = self
+            .tab_models
+            .get_mut(&tab_entry.tab_id)
+            .is_some_and(|tab| commit_block_drag_move(tab, &drag));
         self.hover.block = None;
         let focus_task = self.focus_editor();
         if moved_any {
             self.mark_document_dirty(tab_entry.doc_id);
         }
         focus_task
-    }
-
-    fn commit_block_drag_move(
-        &self,
-        tab_arc: &Arc<Mutex<crate::doc_widget::LiveTabModel>>,
-        drag: &BlockDragState,
-    ) -> bool {
-        let Ok(mut tab) = tab_arc.lock() else {
-            return false;
-        };
-        let doc_handle = tab.doc.clone();
-        let cur = tab.session.cursor;
-        let moved_any = doc_handle.edit(EditOrigin::User, |doc| {
-            if tab.selected_blocks.len() > 1 && tab.selected_blocks.contains(&drag.from_block) {
-                let indices: Vec<usize> = tab.selected_blocks.iter().copied().collect();
-                let prev_ver = doc.version();
-                let out = doc.move_blocks(&indices, drag.drop_idx, cur);
-                if doc.version() == prev_ver {
-                    return false;
-                }
-                tab.session.cursor = out.new_cursor;
-                tab.session.clear_selection();
-                return true;
-            }
-            let from = drag.from_block;
-            let gap = drag.drop_idx;
-            if gap == from || gap == from + 1 {
-                return false;
-            }
-            let target = gap.saturating_sub(usize::from(gap > from + 1));
-            let out = doc.move_block(from, target, cur);
-            tab.session.cursor = out.new_cursor;
-            tab.session.clear_selection();
-            true
-        });
-        tab.selected_blocks.clear();
-        moved_any
     }
 
     fn apply_block_menu_op<F>(&mut self, pane_id: PaneId, block_idx: usize, op: F) -> Task<Message>
@@ -824,10 +781,10 @@ impl FolioApp {
         let Some(tab_entry) = self.workspace.active_tab_of(pane).cloned() else {
             return Task::none();
         };
-        let Some(tab_arc) = self.tab_models.get(&tab_entry.tab_id).cloned() else {
+        let Some(tab) = self.tab_models.get_mut(&tab_entry.tab_id) else {
             return Task::none();
         };
-        let (pasted, trigger_out, caret_rect) = apply_paste_to_tab(&tab_arc, clip);
+        let (pasted, trigger_out, caret_rect) = apply_paste_to_tab(tab, clip);
         if pasted {
             self.mark_document_dirty(tab_entry.doc_id);
             if let Some(trig) = trigger_out {
@@ -838,7 +795,7 @@ impl FolioApp {
     }
 
     fn insert_citation_trigger_in_focused_pane(&mut self) -> Task<Message> {
-        let Some((pane, doc_id, tab_arc)) = self.prepare_focused_context_tab() else {
+        let Some((pane, doc_id, tab_id)) = self.prepare_focused_context_tab() else {
             return Task::none();
         };
         let mut trigger_out = None;
@@ -848,7 +805,7 @@ impl FolioApp {
             width: 2.0,
             height: 24.0,
         };
-        if let Ok(mut tab) = tab_arc.lock() {
+        if let Some(tab) = self.tab_models.get_mut(&tab_id) {
             let doc_handle = tab.doc.clone();
             doc_handle.edit(EditOrigin::User, |doc| {
                 tab.session.insert_text(doc, "[@");
@@ -1087,14 +1044,11 @@ impl FolioApp {
         let Some(picker) = self.overlay.take_kill_ring_picker() else {
             return focus_task;
         };
-        let Some(tab_entry) = self.workspace.active_tab_of(picker.pane_id) else {
-            return focus_task;
-        };
-        let Some(tab_arc) = self.tab_models.get(&tab_entry.tab_id).cloned() else {
+        let Some(tab_entry) = self.workspace.active_tab_of(picker.pane_id).cloned() else {
             return focus_task;
         };
         let doc_id = tab_entry.doc_id;
-        if let Ok(mut tab) = tab_arc.lock() {
+        if let Some(tab) = self.tab_models.get_mut(&tab_entry.tab_id) {
             let doc_handle = tab.doc.clone();
             doc_handle.edit(EditOrigin::User, |doc| {
                 tab.session.yank_from_kill_ring(doc, ring_index);
@@ -1162,9 +1116,7 @@ impl FolioApp {
         self.overlay.close_context_menu();
         let focus_task = self.focus_editor();
         let mut mutated_doc = None;
-        if let Some(tab_arc) = self.active_tab_model()
-            && let Ok(mut tab) = tab_arc.lock()
-        {
+        if let Some(tab) = self.active_tab_model_mut() {
             let doc_handle = tab.doc.clone();
             doc_handle.edit(EditOrigin::User, |doc| {
                 if block < doc.block_count()
@@ -1266,18 +1218,14 @@ impl FolioApp {
     }
 
     fn apply_autocorrect_batch(
-        &self,
+        &mut self,
         issues: &[folio_spell::DocSpellIssue],
     ) -> (usize, Option<DocId>) {
-        let Some(tab_arc) = self.active_tab_model() else {
+        let Some(doc_handle) = self.active_tab_model().map(|tab| tab.doc.clone()) else {
             return (0, None);
         };
-        let Ok(mut tab) = tab_arc.lock() else {
-            return (0, None);
-        };
-        let doc_handle = tab.doc.clone();
-        doc_handle.edit(EditOrigin::User, |doc| {
-            let mut batch: Vec<(usize, std::ops::Range<usize>, String)> = Vec::new();
+        let batch: Vec<(usize, std::ops::Range<usize>, String)> = doc_handle.read(|doc| {
+            let mut batch = Vec::new();
             for issue in issues.iter().rev() {
                 if issue.block >= doc.block_count()
                     || doc.block_text(issue.block).get(issue.raw_range.clone())
@@ -1291,22 +1239,61 @@ impl FolioApp {
                 };
                 batch.push((issue.block, issue.raw_range.clone(), replacement));
             }
-            let fixed = batch.len();
-            if fixed > 0 {
-                let out = doc.apply_text_replacements(&batch, tab.session.cursor);
-                tab.session.cursor = out.new_cursor;
-                tab.session.clear_selection();
-                tab.session.reset_kill_yank_chain();
-                tab.active_word_ghost = None;
-                return (fixed, Some(DocId(tab.doc_id)));
-            }
-            (0, None)
+            batch
+        });
+        let fixed = batch.len();
+        if fixed == 0 {
+            return (0, None);
+        }
+        let Some(tab) = self.active_tab_model_mut() else {
+            return (0, None);
+        };
+        doc_handle.edit(EditOrigin::User, |doc| {
+            let out = doc.apply_text_replacements(&batch, tab.session.cursor);
+            tab.session.cursor = out.new_cursor;
+            tab.session.clear_selection();
+            tab.session.reset_kill_yank_chain();
+            tab.active_word_ghost = None;
+            (fixed, Some(DocId(tab.doc_id)))
         })
     }
 }
 
+fn commit_block_drag_move(
+    tab: &mut crate::doc_widget::LiveTabModel,
+    drag: &BlockDragState,
+) -> bool {
+    let doc_handle = tab.doc.clone();
+    let cur = tab.session.cursor;
+    let moved_any = doc_handle.edit(EditOrigin::User, |doc| {
+        if tab.selected_blocks.len() > 1 && tab.selected_blocks.contains(&drag.from_block) {
+            let indices: Vec<usize> = tab.selected_blocks.iter().copied().collect();
+            let prev_ver = doc.version();
+            let out = doc.move_blocks(&indices, drag.drop_idx, cur);
+            if doc.version() == prev_ver {
+                return false;
+            }
+            tab.session.cursor = out.new_cursor;
+            tab.session.clear_selection();
+            return true;
+        }
+        let from = drag.from_block;
+        let gap = drag.drop_idx;
+        if gap == from || gap == from + 1 {
+            return false;
+        }
+        let target = gap.saturating_sub(usize::from(gap > from + 1));
+        let out = doc.move_block(from, target, cur);
+        tab.session.cursor = out.new_cursor;
+        tab.session.clear_selection();
+        true
+    });
+    tab.selected_blocks.clear();
+    moved_any
+}
+
 fn apply_paste_to_tab(
-    tab_arc: &Arc<Mutex<crate::doc_widget::LiveTabModel>>,
+    tab: &mut crate::doc_widget::LiveTabModel,
     clip: Option<String>,
 ) -> (bool, Option<folio_core::CitationTrigger>, Rect) {
     let mut pasted = false;
@@ -1316,9 +1303,6 @@ fn apply_paste_to_tab(
         y: 120.0,
         width: 2.0,
         height: 24.0,
-    };
-    let Ok(mut tab) = tab_arc.lock() else {
-        return (false, None, caret_rect);
     };
     let doc_handle = tab.doc.clone();
     doc_handle.edit(EditOrigin::User, |doc| {

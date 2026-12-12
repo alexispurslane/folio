@@ -1,6 +1,6 @@
 ---
 id: fol-piax
-status: open
+status: closed
 deps: [fol-6dtb, fol-h9tr]
 links: []
 created: 2026-12-12T02:37:05Z

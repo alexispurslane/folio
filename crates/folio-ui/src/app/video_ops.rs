@@ -69,10 +69,8 @@ impl FolioApp {
         next_dims.insert(key.to_owned(), (loaded.meta.width, loaded.meta.height));
         self.services.image_dimensions.store(Arc::new(next_dims));
         self.media.video_cache.insert(key.to_owned(), loaded);
-        for tab_arc in self.tab_models.values() {
-            if let Ok(mut tab) = tab_arc.lock() {
-                tab.images_layout_epoch = tab.images_layout_epoch.saturating_add(1);
-            }
+        for tab in self.tab_models.values_mut() {
+            tab.images_layout_epoch = tab.images_layout_epoch.saturating_add(1);
         }
     }
 
@@ -153,7 +151,7 @@ impl FolioApp {
         pane_id: PaneId,
         block_idx: usize,
     ) -> Task<Message> {
-        let Some((doc_id, tab_arc)) = self.active_tab_entry_and_model(pane_id) else {
+        let Some((doc_id, tab_id)) = self.active_tab_ids(pane_id) else {
             return Task::none();
         };
         let Some(picked) = pick_video_file_dialog() else {
@@ -173,7 +171,7 @@ impl FolioApp {
             .and_then(Path::parent)
             .map(Path::to_path_buf);
         self.ensure_video_loaded(&stored_path, base_dir.as_deref());
-        if let Ok(mut tab) = tab_arc.lock() {
+        if let Some(tab) = self.tab_models.get_mut(&tab_id) {
             let doc_handle = tab.doc.clone();
             let cur = tab.session.cursor;
             doc_handle.edit(folio_core::EditOrigin::User, |doc| {

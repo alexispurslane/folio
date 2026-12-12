@@ -11,7 +11,6 @@ use folio_core::{ActiveInlineFormats, InlineFormatKind};
 use folio_typo::Rect;
 use iced::widget::{Id, button, column, container, opaque, row, text};
 use iced::{Alignment, Element, Font, Length, Task};
-use std::sync::{Arc, Mutex};
 
 /// Iced widget ID for the floating selection formatting toolbar.
 pub const SELECTION_TOOLBAR_ID: &str = "selection-format-toolbar";
@@ -45,7 +44,7 @@ impl FolioApp {
     pub(super) fn active_selection_for_toolbar(
         &self,
         pane_id: PaneId,
-        tab_arc: &Arc<Mutex<LiveTabModel>>,
+        tab: &LiveTabModel,
     ) -> Option<ActiveSelectionInfo> {
         if pane_id != self.workspace.focused_pane {
             return None;
@@ -53,7 +52,6 @@ impl FolioApp {
         if self.drag.is_active() || self.overlay.blocks_selection_toolbar() {
             return None;
         }
-        let tab = tab_arc.lock().ok()?;
         if tab.is_drag_selecting() || !tab.selected_blocks.is_empty() {
             return None;
         }
@@ -80,7 +78,7 @@ impl FolioApp {
             } else {
                 0.0
             };
-        let (origin_x, origin_y) = self.focused_pane_window_origin(pane_id, &tab, left_w, top_h);
+        let (origin_x, origin_y) = self.focused_pane_window_origin(pane_id, tab, left_w, top_h);
         let anchor_rect = Rect {
             x: origin_x + local_anchor.x,
             y: origin_y + local_anchor.y,
@@ -97,8 +95,8 @@ impl FolioApp {
 
     pub(super) fn active_window_selection_for_toolbar(&self) -> Option<ActiveSelectionInfo> {
         let pane_id = self.workspace.focused_pane;
-        let tab_arc = self.active_tab_model()?;
-        self.active_selection_for_toolbar(pane_id, &tab_arc)
+        let tab = self.active_tab_model()?;
+        self.active_selection_for_toolbar(pane_id, tab)
     }
 
     fn focused_pane_window_origin(
@@ -137,7 +135,7 @@ impl FolioApp {
         let pane_id = self.workspace.focused_pane;
         let still_selected = self
             .active_tab_model()
-            .and_then(|arc| self.active_selection_for_toolbar(pane_id, &arc))
+            .and_then(|tab| self.active_selection_for_toolbar(pane_id, tab))
             .is_some();
         if !still_selected {
             self.overlay.close_selection_link_editor();
@@ -167,7 +165,7 @@ impl FolioApp {
             SelectionFormatAction::OpenLinkEditor => {
                 let existing = self
                     .active_tab_model()
-                    .and_then(|arc| self.active_selection_for_toolbar(pane_id, &arc))
+                    .and_then(|tab| self.active_selection_for_toolbar(pane_id, tab))
                     .and_then(|info| info.formats.link_url)
                     .unwrap_or_default();
                 self.open_overlay(ActiveOverlay::SelectionLinkEditor { url: existing });

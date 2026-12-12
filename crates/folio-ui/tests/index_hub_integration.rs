@@ -14,8 +14,9 @@ use folio_typo::{
 };
 use folio_ui::app::{FolioApp, FolioBootConfig, Message};
 use folio_ui::{
-    CitationFrameCtx, DocumentFrameParams, FocusDimmingMode, FrameRenderResources, PaneSurface,
-    PaperTheme, SpellFrameParams, UiBlockCache, build_document_frame_from_snapshot,
+    CitationFrameCtx, DocumentFrameParams, FocusDimmingMode, FrameCursorState,
+    FrameRenderResources, PaneSurface, PaperTheme, SpellFrameParams, UiBlockCache,
+    build_document_frame_from_snapshot,
 };
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
@@ -331,12 +332,13 @@ fn snapshot_frame_build_is_read_only_and_writeback_applies_measured_heights_via_
     let mut atlas = GlyphAtlas::new(1024, 1024);
     let cache = UiBlockCache::new();
     let session = EditorSession::new();
+    let cursor_state = FrameCursorState::from_session(&session);
     let params = test_frame_params(340.0);
 
     let snap = doc.snapshot();
     let frame = build_document_frame_from_snapshot(
         &snap,
-        &session,
+        &cursor_state,
         FrameRenderResources {
             layout_engine: &mut layout,
             math_engine: None,
@@ -383,7 +385,7 @@ fn snapshot_frame_build_is_read_only_and_writeback_applies_measured_heights_via_
     let narrow_params = test_frame_params(240.0);
     let narrow_frame = build_document_frame_from_snapshot(
         &app_snap,
-        &session,
+        &cursor_state,
         FrameRenderResources {
             layout_engine: &mut layout,
             math_engine: None,
@@ -429,7 +431,7 @@ fn snapshot_frame_build_is_read_only_and_writeback_applies_measured_heights_via_
     let settled_snap = shared_doc.snapshot();
     let settled_frame = build_document_frame_from_snapshot(
         &settled_snap,
-        &session,
+        &cursor_state,
         FrameRenderResources {
             layout_engine: &mut layout,
             math_engine: None,

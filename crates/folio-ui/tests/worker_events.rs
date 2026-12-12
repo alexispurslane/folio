@@ -2,20 +2,72 @@
 //! `WorkerEvent` pipeline (`Subscription::run_with`, zero `ConvergenceTick` polling timers).
 
 use folio_cite::{BookmarkCitation, CitationKind, CitationSearchIndex, CitationStore, SourceKind};
-use folio_core::{DocPos, EditOrigin, HeightState, MeasuredHeightEntry, TreeWriteback};
+use folio_core::{BlockType, DocPos, EditOrigin, HeightState, MeasuredHeightEntry, TreeWriteback};
 use folio_spell::{PersonalDictionary, SpellDictionary};
-use folio_typo::FontLibrary;
-use folio_ui::FolioApp;
+use folio_typo::{FontLibrary, Rect};
 use folio_ui::app::{
     CitationIndexPatch, FolioBootConfig, Message, RightDrawer, WorkerEvent, coalesce_worker_events,
     worker_event_stream, worker_events,
 };
+use folio_ui::{
+    DocumentWidgetEvent, FolioApp, FrameGeometryUpdate, VisibleBlockRect, VisibleImageRect,
+};
 use iced::futures::StreamExt;
+use iced::{Settings as IcedSettings, Size};
+use iced_test::Simulator;
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
+
+fn ensure_cpu_simulator_backend() {
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        if std::env::var_os("ICED_TEST_BACKEND").is_none() {
+            // SAFETY: invoked once before any `iced_test::Simulator` initializes.
+            unsafe {
+                std::env::set_var("ICED_TEST_BACKEND", "tiny-skia");
+            }
+        }
+    });
+}
+
+fn sample_frame_geometry(tab_id: u64, viewport_width: f32, caret_y: f32) -> FrameGeometryUpdate {
+    FrameGeometryUpdate {
+        tab_id,
+        viewport_width,
+        viewport_height: 800.0,
+        canvas_origin_x: 0.0,
+        canvas_origin_y: 48.0,
+        last_caret_rect: Rect {
+            x: 80.0,
+            y: caret_y,
+            width: 2.0,
+            height: 24.0,
+        },
+        last_selection_rect: None,
+        visible_blocks: Arc::from([VisibleBlockRect {
+            block_idx: 0,
+            block_type: BlockType::Heading1,
+            x: 80.0,
+            y: 20.0,
+            width: 640.0,
+            height: 40.0,
+            content_indent_x: 0.0,
+            content_top_pad_y: 0.0,
+            grip_y: 20.0,
+        }]),
+        visible_images: Arc::from([]),
+        visible_videos: Arc::from([]),
+        visible_metadata: None,
+        visible_citations: Arc::from([]),
+        visible_links: Arc::from([]),
+        comment_anchors_sig: 0,
+        drawn_scroll_y: 0.0,
+        typewriter_target_scroll_y: None,
+    }
+}
 
 fn build_mini_spell_dict() -> Arc<SpellDictionary> {
     let words: Vec<(&str, u64)> = vec![
@@ -79,7 +131,10 @@ fn boot_test_app(markdown: &str) -> (FolioApp, TempDir) {
 }
 
 #[test]
-fn coalesce_worker_events_deduplicates_all_six_variants() {
+fn coalesce_worker_events_deduplicates_all_variants() {
+    let geom_t1_old = sample_frame_geometry(1, 900.0, 24.0);
+    let geom_t1_new = sample_frame_geometry(1, 1024.0, 64.0);
+    let geom_t2 = sample_frame_geometry(2, 640.0, 32.0);
     let burst = vec![
         WorkerEvent::WritebackReady,
         WorkerEvent::SpellUpdated {
@@ -95,7 +150,12 @@ fn coalesce_worker_events_deduplicates_all_six_variants() {
             domain: "a.example".into(),
             bytes: vec![1, 2],
         },
-        WorkerEvent::LayoutEpochChanged { epoch: 5 },
+        WorkerEvent::FrameGeometryReady(Box::new(geom_t1_old)),
+        WorkerEvent::PaneViewportSized {
+            tab_id: 1,
+            width: 900.0,
+            height: 700.0,
+        },
         WorkerEvent::WritebackReady,
         WorkerEvent::SpellUpdated {
             doc_id: 1,
@@ -126,7 +186,18 @@ fn coalesce_worker_events_deduplicates_all_six_variants() {
             domain: "a.example".into(),
             bytes: vec![3, 4, 5],
         },
-        WorkerEvent::LayoutEpochChanged { epoch: 12 },
+        WorkerEvent::FrameGeometryReady(Box::new(geom_t1_new.clone())),
+        WorkerEvent::FrameGeometryReady(Box::new(geom_t2.clone())),
+        WorkerEvent::PaneViewportSized {
+            tab_id: 1,
+            width: 1024.0,
+            height: 800.0,
+        },
+        WorkerEvent::PaneViewportSized {
+            tab_id: 2,
+            width: 640.0,
+            height: 800.0,
+        },
     ];
 
     let coalesced = coalesce_worker_events(burst);
@@ -147,7 +218,12 @@ fn coalesce_worker_events_deduplicates_all_six_variants() {
                 domain: "a.example".into(),
                 bytes: vec![3, 4, 5],
             },
-            WorkerEvent::LayoutEpochChanged { epoch: 12 },
+            WorkerEvent::FrameGeometryReady(Box::new(geom_t1_new)),
+            WorkerEvent::PaneViewportSized {
+                tab_id: 1,
+                width: 1024.0,
+                height: 800.0,
+            },
             WorkerEvent::SpellUpdated {
                 doc_id: 2,
                 revision: 4,
@@ -159,6 +235,12 @@ fn coalesce_worker_events_deduplicates_all_six_variants() {
             WorkerEvent::FaviconReady {
                 domain: "b.example".into(),
                 bytes: vec![9],
+            },
+            WorkerEvent::FrameGeometryReady(Box::new(geom_t2)),
+            WorkerEvent::PaneViewportSized {
+                tab_id: 2,
+                width: 640.0,
+                height: 800.0,
             },
         ]
     );
@@ -204,10 +286,18 @@ fn worker_event_stream_wakes_immediately_and_coalesces_bursts() {
             bytes: vec![42],
         })
         .expect("send 7");
-        tx.send(WorkerEvent::LayoutEpochChanged { epoch: 3 })
-            .expect("send 8");
-        tx.send(WorkerEvent::LayoutEpochChanged { epoch: 8 })
-            .expect("send 9");
+        tx.send(WorkerEvent::PaneViewportSized {
+            tab_id: 1,
+            width: 800.0,
+            height: 600.0,
+        })
+        .expect("send 8");
+        tx.send(WorkerEvent::PaneViewportSized {
+            tab_id: 1,
+            width: 1200.0,
+            height: 900.0,
+        })
+        .expect("send 9");
     });
     producer.join().expect("producer join");
 
@@ -241,7 +331,11 @@ fn worker_event_stream_wakes_immediately_and_coalesces_bursts() {
                 domain: "rust-lang.org".into(),
                 bytes: vec![42],
             },
-            WorkerEvent::LayoutEpochChanged { epoch: 8 },
+            WorkerEvent::PaneViewportSized {
+                tab_id: 1,
+                width: 1200.0,
+                height: 900.0,
+            },
         ]
     );
 }
@@ -317,21 +411,122 @@ fn all_six_worker_sources_push_events_and_update_folio_app_without_polling_timer
     assert_eq!(app.drain_worker_events_sync(), 1);
     assert!(app.has_favicon_handle("example.org"));
 
-    // 6. LayoutEpochChanged via SharedRenderServices::notify_layout_epoch()
-    app.services.notify_layout_epoch(77);
+    // 6. FrameGeometryReady & PaneViewportSized via SharedRenderServices::notify_widget_event()
+    let tab_id = app
+        .workspace
+        .active_tab_of(app.workspace.focused_pane)
+        .expect("active tab")
+        .tab_id;
+    let mut geom = sample_frame_geometry(tab_id.0, 980.0, 144.0);
+    geom.visible_images = Arc::from([VisibleImageRect {
+        block_idx: 1,
+        path: "figure.png".into(),
+        x: 80.0,
+        y: 100.0,
+        width: 320.0,
+        height: 180.0,
+    }]);
+    geom.drawn_scroll_y = 215.5;
+    geom.typewriter_target_scroll_y = Some(215.5);
+
+    app.services
+        .notify_widget_event(DocumentWidgetEvent::FrameGeometryReady(Box::new(
+            geom.clone(),
+        )));
     assert_eq!(
         app.drain_worker_events_sync(),
         1,
-        "notify_layout_epoch must push WorkerEvent::LayoutEpochChanged"
+        "notify_widget_event(FrameGeometryReady) must push WorkerEvent::FrameGeometryReady"
     );
-    assert_eq!(app.last_images_epoch(), 77);
+    let tab = app.tab_models.get(&tab_id).expect("owned tab model");
+    assert_eq!(tab.visible_blocks.as_ref(), geom.visible_blocks.as_ref());
+    assert_eq!(tab.visible_images.as_ref(), geom.visible_images.as_ref());
+    assert_eq!(tab.last_caret_rect, geom.last_caret_rect);
+    assert_eq!(tab.images_layout_epoch, 1);
+    assert_eq!(app.last_images_epoch(), 1);
+    assert!((tab.scroll_y - 215.5).abs() < 0.001);
+
+    app.services
+        .notify_widget_event(DocumentWidgetEvent::PaneViewportSized {
+            tab_id: tab_id.0,
+            width: 742.0,
+            height: 612.0,
+        });
+    assert_eq!(app.drain_worker_events_sync(), 1);
+    let tab = app.tab_models.get(&tab_id).expect("owned tab model");
+    assert!((tab.last_viewport_width - 742.0).abs() < 0.001);
+    assert!((tab.last_viewport_height - 612.0).abs() < 0.001);
     assert_eq!(app.drain_worker_events_sync(), 0);
+}
+
+#[test]
+fn document_widget_draw_reaches_strict_fixed_point_without_redundant_events() {
+    ensure_cpu_simulator_backend();
+    let (mut app, _dir) = boot_test_app(
+        "# Fixed Point\n\nFirst paragraph with enough words to measure cleanly.\n\nSecond paragraph.\n",
+    );
+    app.flush_background_workers_sync();
+    app.flush_store_writer_sync();
+    let _ = app.drain_worker_events_sync();
+    let tab_id = app
+        .workspace
+        .active_tab_of(app.workspace.focused_pane)
+        .expect("active tab")
+        .tab_id;
+
+    // Pass 1: initial layout + draw populates FrameGeometryReady (and measured height writebacks).
+    {
+        let mut sim = Simulator::with_size(
+            IcedSettings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        let _ = sim.snapshot(&iced::Theme::Light);
+    }
+    assert!(
+        app.drain_worker_events_sync() >= 1,
+        "initial draw must emit FrameGeometryReady / PaneViewportSized"
+    );
+    app.flush_background_workers_sync();
+    assert!(
+        !app.tab_models[&tab_id].visible_blocks.is_empty(),
+        "applying FrameGeometryReady must populate visible_blocks on owned LiveTabModel"
+    );
+
+    // Pass 2: settle after height writebacks took effect on the document buffer.
+    {
+        let mut sim = Simulator::with_size(
+            IcedSettings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        let _ = sim.snapshot(&iced::Theme::Light);
+    }
+    let _ = app.drain_worker_events_sync();
+    app.flush_background_workers_sync();
+
+    // Pass 3 (fixed point): drawing again with unchanged state emits ZERO worker events!
+    {
+        let mut sim = Simulator::with_size(
+            IcedSettings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        let _ = sim.snapshot(&iced::Theme::Light);
+    }
+    assert_eq!(
+        app.drain_worker_events_sync(),
+        0,
+        "DocumentWidget::draw() must emit zero FrameGeometryReady events at fixed point"
+    );
 }
 
 #[test]
 fn writeback_burst_exceeding_drain_budget_rearms_writeback_ready_without_stranding() {
     let (mut app, _dir) = boot_test_app("# Draft\n\nParagraph.\n");
     app.flush_background_workers_sync();
+    app.flush_store_writer_sync();
+    let _ = app.drain_worker_events_sync();
 
     let doc_id = app.inspect_ui_state().active_doc_id.expect("active doc");
     let shared_doc = app.documents[&doc_id].doc.clone();

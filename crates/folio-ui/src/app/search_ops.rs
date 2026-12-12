@@ -216,8 +216,7 @@ impl FolioApp {
     }
 
     fn active_selection_search_seed(&self) -> Option<String> {
-        let tab_arc = self.active_tab_model()?;
-        let tab = tab_arc.lock().ok()?;
+        let tab = self.active_tab_model()?;
         let sel = tab.session.selection()?;
         if sel.start.block != sel.end.block {
             return None;
@@ -531,9 +530,7 @@ impl FolioApp {
             return Task::none();
         };
         self.dismiss_pane_popups();
-        if let Some(tab_arc) = self.active_tab_model()
-            && let Ok(mut tab) = tab_arc.lock()
-        {
+        if let Some(tab) = self.active_tab_model_mut() {
             let doc_handle = tab.doc.clone();
             doc_handle.read(|doc| {
                 let target =
@@ -568,12 +565,7 @@ impl FolioApp {
         let Some(doc_id) = self.active_doc_id() else {
             return Task::none();
         };
-        let Some(tab_arc) = self.active_tab_model() else {
-            return Task::none();
-        };
-
-        let replaced =
-            self.apply_single_search_replace(doc_id, &tab_arc, &target, &replacement_text);
+        let replaced = self.apply_single_search_replace(doc_id, &target, &replacement_text);
         if !replaced {
             return Task::none();
         }
@@ -588,11 +580,10 @@ impl FolioApp {
     fn apply_single_search_replace(
         &mut self,
         doc_id: DocId,
-        tab_arc: &Arc<std::sync::Mutex<crate::doc_widget::LiveTabModel>>,
         target: &SearchMatch,
         replacement_text: &str,
     ) -> bool {
-        let Ok(mut tab) = tab_arc.lock() else {
+        let Some(tab) = self.active_tab_model_mut() else {
             return false;
         };
         let doc_handle = tab.doc.clone();
@@ -611,7 +602,6 @@ impl FolioApp {
             tab.active_word_ghost = None;
             Some((doc.total_words(), doc.non_empty_block_count()))
         });
-        drop(tab);
         let Some((words, paragraphs)) = outcome_stats else {
             return false;
         };
@@ -697,11 +687,8 @@ impl FolioApp {
         expected_version: u64,
         items: &[ReplaceAllItem],
     ) -> Task<Message> {
-        let Some(tab_arc) = self.active_tab_model() else {
-            return Task::none();
-        };
         let Some(replaced) =
-            self.apply_batch_precomputed_replace(doc_id, &tab_arc, expected_version, items)
+            self.apply_batch_precomputed_replace(doc_id, expected_version, items)
         else {
             self.status_toast = "Document changed; Replace All cancelled".into();
             return Task::none();
@@ -723,11 +710,10 @@ impl FolioApp {
     fn apply_batch_precomputed_replace(
         &mut self,
         doc_id: DocId,
-        tab_arc: &Arc<std::sync::Mutex<crate::doc_widget::LiveTabModel>>,
         expected_version: u64,
         items: &[ReplaceAllItem],
     ) -> Option<usize> {
-        let Ok(mut tab) = tab_arc.lock() else {
+        let Some(tab) = self.active_tab_model_mut() else {
             return Some(0);
         };
         let doc_handle = tab.doc.clone();
@@ -746,7 +732,6 @@ impl FolioApp {
             }
             Some((count, doc.total_words(), doc.non_empty_block_count()))
         });
-        drop(tab);
         let (count, words, paragraphs) = batch_result?;
         if count > 0
             && let Some(open) = self.documents.get_mut(&doc_id)
@@ -763,10 +748,8 @@ impl FolioApp {
             .documents
             .get(&doc_id)
             .map_or(0, |open| open.doc.read(DocumentBuffer::block_count));
-        for tab_arc in self.tab_models.values() {
-            if let Ok(mut tab) = tab_arc.lock()
-                && tab.doc_id == doc_id.0
-            {
+        for tab in self.tab_models.values_mut() {
+            if tab.doc_id == doc_id.0 {
                 tab.session.reset_kill_yank_chain();
             }
         }

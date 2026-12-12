@@ -1100,7 +1100,6 @@ impl FolioApp {
             .workspace
             .active_tab_of(picker.pane_id)
             .and_then(|t| self.tab_models.get(&t.tab_id))
-            .and_then(|arc| arc.lock().ok())
             .map(|tab| tab.session.kill_ring.fuzzy_search(&picker.query))
             .unwrap_or_default();
 

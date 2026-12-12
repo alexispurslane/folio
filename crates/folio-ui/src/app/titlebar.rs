@@ -786,7 +786,7 @@ impl FolioApp {
             .map_or((0, 0), |d| (d.word_count, d.paragraph_count));
         let percent = self
             .active_tab_model()
-            .and_then(|arc| arc.lock().ok().map(|t| t.progress_percent()))
+            .map(crate::doc_widget::LiveTabModel::progress_percent)
             .unwrap_or(0);
         let pages = if words == 0 { 0 } else { words.div_ceil(250) };
         let read_mins = if words == 0 { 0 } else { words.div_ceil(230) };

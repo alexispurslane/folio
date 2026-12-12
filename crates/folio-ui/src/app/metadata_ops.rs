@@ -245,7 +245,7 @@ impl FolioApp {
         mutate: impl FnOnce(&mut DocumentMetadata, &DocumentBuffer, DocId) -> bool,
     ) -> bool {
         self.workspace.focused_pane = pane_id;
-        let Some((doc_id, tab_arc)) = self.active_tab_entry_and_model(pane_id) else {
+        let Some((doc_id, tab_id)) = self.active_tab_ids(pane_id) else {
             return false;
         };
         let Some(open) = self.documents.get(&doc_id) else {
@@ -266,7 +266,7 @@ impl FolioApp {
         let Some((idx, next)) = next_payload else {
             return false;
         };
-        let changed = if let Ok(mut tab) = tab_arc.lock() {
+        let changed = if let Some(tab) = self.tab_models.get_mut(&tab_id) {
             let cur = tab.session.cursor;
             let did = doc_handle.edit(EditOrigin::User, |doc| {
                 doc.update_document_metadata(idx, next, cur)
@@ -294,7 +294,7 @@ impl FolioApp {
         ed_action: text_editor::Action,
     ) {
         self.workspace.focused_pane = pane_id;
-        let Some((doc_id, tab_arc)) = self.active_tab_entry_and_model(pane_id) else {
+        let Some((doc_id, tab_id)) = self.active_tab_ids(pane_id) else {
             return;
         };
         self.sync_metadata_abstract_editors();
@@ -311,27 +311,25 @@ impl FolioApp {
             return;
         };
         let doc_handle = open.doc.clone();
-        let (changed, new_version) = if let Ok(mut tab) = tab_arc.lock() {
-            let cur = tab.session.cursor;
-            let res = doc_handle.edit(EditOrigin::User, |doc| {
-                let Some(idx) = doc.block_index_by_id(block_id, Some(hint_idx)) else {
-                    return (false, doc.version());
-                };
-                let BlockData::DocumentMetadata(cur_meta) = &doc.block(idx).data else {
-                    return (false, doc.version());
-                };
-                let mut next = (**cur_meta).clone();
-                next.abstract_text = next_abstract;
-                let did = doc.update_document_metadata(idx, next, cur);
-                (did, doc.version())
-            });
-            if res.0 {
-                tab.images_layout_epoch = tab.images_layout_epoch.wrapping_add(1);
-            }
-            res
-        } else {
+        let Some(tab) = self.tab_models.get_mut(&tab_id) else {
             return;
         };
+        let cur = tab.session.cursor;
+        let (changed, new_version) = doc_handle.edit(EditOrigin::User, |doc| {
+            let Some(idx) = doc.block_index_by_id(block_id, Some(hint_idx)) else {
+                return (false, doc.version());
+            };
+            let BlockData::DocumentMetadata(cur_meta) = &doc.block(idx).data else {
+                return (false, doc.version());
+            };
+            let mut next = (**cur_meta).clone();
+            next.abstract_text = next_abstract;
+            let did = doc.update_document_metadata(idx, next, cur);
+            (did, doc.version())
+        });
+        if changed {
+            tab.images_layout_epoch = tab.images_layout_epoch.wrapping_add(1);
+        }
         if let Some(cache) = self.media.metadata_abstracts.get_mut(&doc_id) {
             cache.doc_version = new_version;
             cache.meta.abstract_text = cache.content.text().replace("\r\n", "\n");

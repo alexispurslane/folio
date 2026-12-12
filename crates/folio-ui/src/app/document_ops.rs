@@ -31,7 +31,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 struct OpenDocumentSpec {
     id: DocId,
@@ -134,20 +134,15 @@ impl FolioApp {
             })
             .collect();
         let mut removed_docs: HashSet<u64> = HashSet::new();
-        self.tab_models.retain(|tab_id, model| {
+        self.tab_models.retain(|tab_id, tab| {
             if live.contains(tab_id) {
                 return true;
             }
-            if let Ok(tab) = model.lock() {
-                removed_docs.insert(tab.doc_id);
-            }
+            removed_docs.insert(tab.doc_id);
             false
         });
         for doc_id in removed_docs {
-            let still_open = self
-                .tab_models
-                .values()
-                .any(|m| m.lock().is_ok_and(|tab| tab.doc_id == doc_id));
+            let still_open = self.tab_models.values().any(|tab| tab.doc_id == doc_id);
             if !still_open {
                 self.services.citation_worker.close_doc(doc_id);
                 self.services.search_worker.remove_doc_ignores(doc_id);
@@ -155,10 +150,8 @@ impl FolioApp {
         }
     }
 
-    pub(super) fn clear_active_block_selection(&self) {
-        if let Some(tab_arc) = self.active_tab_model()
-            && let Ok(mut tab) = tab_arc.lock()
-        {
+    pub(super) fn clear_active_block_selection(&mut self) {
+        if let Some(tab) = self.active_tab_model_mut() {
             tab.selected_blocks.clear();
         }
     }
@@ -298,15 +291,12 @@ impl FolioApp {
 
     pub(super) fn visible_media_for_tab(
         &self,
-        tab_arc: &Arc<Mutex<LiveTabModel>>,
+        tab: &LiveTabModel,
     ) -> (Vec<VisibleImageRect>, Vec<VisibleVideoRect>) {
-        let Ok(tab) = tab_arc.lock() else {
-            return (Vec::new(), Vec::new());
-        };
         if (tab.last_drawn_scroll_y - tab.scroll_y).abs() < 0.5
             && (!tab.visible_images.is_empty() || !tab.visible_videos.is_empty())
         {
-            return (tab.visible_images.clone(), tab.visible_videos.clone());
+            return (tab.visible_images.to_vec(), tab.visible_videos.to_vec());
         }
         let vp_w = tab.last_viewport_width.max(320.0);
         let vp_h = tab.last_viewport_height.max(240.0);
@@ -352,15 +342,12 @@ impl FolioApp {
         })
     }
 
-    /// Resolves the visible `DocumentMetadata` block rect and current payload for `tab_arc`,
+    /// Resolves the visible `DocumentMetadata` block rect and current payload for `tab`,
     /// falling back to `BlockSumTree` geometry on headless frames before GPU draw runs.
     pub(super) fn visible_metadata_for_tab(
         &self,
-        tab_arc: &Arc<Mutex<LiveTabModel>>,
+        tab: &LiveTabModel,
     ) -> Option<(VisibleMetadataRect, folio_core::DocumentMetadata)> {
-        let Ok(tab) = tab_arc.lock() else {
-            return None;
-        };
         let vp_w = tab.last_viewport_width.max(320.0);
         let vp_h = tab.last_viewport_height.max(240.0);
         let measure = self.typo.measure_px.min((vp_w - 96.0).max(240.0));
@@ -402,36 +389,32 @@ impl FolioApp {
         })
     }
 
-    pub(super) fn active_tab_entry_and_model(
-        &self,
-        pane_id: PaneId,
-    ) -> Option<(DocId, Arc<Mutex<crate::doc_widget::LiveTabModel>>)> {
+    pub(super) fn active_tab_ids(&self, pane_id: PaneId) -> Option<(DocId, TabId)> {
         let tab_entry = self.workspace.active_tab_of(pane_id)?;
-        let tab_arc = self.tab_models.get(&tab_entry.tab_id)?.clone();
-        Some((tab_entry.doc_id, tab_arc))
+        self.tab_models
+            .contains_key(&tab_entry.tab_id)
+            .then_some((tab_entry.doc_id, tab_entry.tab_id))
     }
 
-    pub(super) fn prepare_focused_context_tab(
-        &mut self,
-    ) -> Option<(PaneId, DocId, Arc<Mutex<crate::doc_widget::LiveTabModel>>)> {
+    pub(super) fn prepare_focused_context_tab(&mut self) -> Option<(PaneId, DocId, TabId)> {
         self.dismiss_pane_popups();
         self.mark_editor_focused();
         let pane = self.workspace.focused_pane;
-        let (doc_id, tab_arc) = self.active_tab_entry_and_model(pane)?;
-        Some((pane, doc_id, tab_arc))
+        let (doc_id, tab_id) = self.active_tab_ids(pane)?;
+        Some((pane, doc_id, tab_id))
     }
 
     pub(super) fn edit_pane_doc_and_refresh<F>(&mut self, pane_id: PaneId, edit: F) -> Task<Message>
     where
         F: FnOnce(&mut crate::doc_widget::LiveTabModel, &mut DocumentBuffer),
     {
-        let Some((doc_id, tab_arc)) = self.active_tab_entry_and_model(pane_id) else {
+        let Some((doc_id, tab_id)) = self.active_tab_ids(pane_id) else {
             return Task::none();
         };
-        if let Ok(mut tab) = tab_arc.lock() {
+        if let Some(tab) = self.tab_models.get_mut(&tab_id) {
             let doc_handle = tab.doc.clone();
             doc_handle.edit(EditOrigin::User, |doc| {
-                edit(&mut tab, doc);
+                edit(tab, doc);
                 tab.session.reset_kill_yank_chain();
             });
         }
@@ -444,12 +427,12 @@ impl FolioApp {
         cmd: EditorCommand,
         mark_dirty: bool,
     ) -> Task<Message> {
-        let Some((_, doc_id, tab_arc)) = self.prepare_focused_context_tab() else {
+        let Some((_, doc_id, tab_id)) = self.prepare_focused_context_tab() else {
             return Task::none();
         };
         let mut copied_text: Option<String> = None;
         let mut mutated = false;
-        if let Ok(mut tab) = tab_arc.lock() {
+        if let Some(tab) = self.tab_models.get_mut(&tab_id) {
             let doc_handle = tab.doc.clone();
             doc_handle.edit(EditOrigin::User, |doc| {
                 let before_ver = doc.version();
@@ -668,11 +651,7 @@ impl FolioApp {
         if let Some(tab_id) = self.workspace.open_tab_in_pane(pane_id, id, &title) {
             self.tab_models.insert(
                 tab_id,
-                Arc::new(Mutex::new(LiveTabModel::new(
-                    id.0,
-                    shared_doc,
-                    self.settings.keymap_mode,
-                ))),
+                LiveTabModel::new(id.0, shared_doc, self.settings.keymap_mode),
             );
         }
         self.ensure_document_images_loaded(id);
@@ -810,10 +789,7 @@ impl FolioApp {
 
     /// Returns the active pane's authoritative editor camera state for [`UnifiedDocumentMap`].
     pub(super) fn active_doc_map_camera(&self) -> DocumentMapCamera {
-        let Some(tab_arc) = self.active_tab_model() else {
-            return DocumentMapCamera::default();
-        };
-        let Ok(tab) = tab_arc.lock() else {
+        let Some(tab) = self.active_tab_model() else {
             return DocumentMapCamera::default();
         };
         DocumentMapCamera {
@@ -825,8 +801,7 @@ impl FolioApp {
     /// Computes the active pane's currently visible block index range for background worker
     /// viewport prioritization and on-demand image loading.
     pub(super) fn active_viewport_blocks(&self) -> Option<std::ops::Range<usize>> {
-        let tab_arc = self.active_tab_model()?;
-        let tab = tab_arc.lock().ok()?;
+        let tab = self.active_tab_model()?;
         let doc_handle = tab.doc.clone();
         doc_handle.read(|doc| {
             let count = doc.block_count();
@@ -868,11 +843,11 @@ impl FolioApp {
         let focus_task = self.focus_editor();
         self.dismiss_pane_popups();
         let pane_id = self.workspace.focused_pane;
-        let Some((doc_id, tab_arc)) = self.active_tab_entry_and_model(pane_id) else {
+        let Some((doc_id, tab_id)) = self.active_tab_ids(pane_id) else {
             return focus_task;
         };
         let mut mutated = false;
-        if let Ok(mut tab) = tab_arc.lock() {
+        if let Some(tab) = self.tab_models.get_mut(&tab_id) {
             let doc_handle = tab.doc.clone();
             doc_handle.edit(EditOrigin::User, |doc| {
                 let before_ver = doc.version();
@@ -898,16 +873,15 @@ impl FolioApp {
     /// Scrolls the active editor pane from a wheel event on the document map.
     /// The document map derives its rendered rows and viewport highlight directly from `scroll_y`.
     pub(super) fn scroll_active_pane_from_map(&mut self, delta_y: f64) -> Task<Message> {
-        if let Some(tab_arc) = self.active_tab_model()
-            && let Ok(mut tab) = tab_arc.lock()
-        {
+        let services = Arc::clone(&self.services);
+        if let Some(tab) = self.active_tab_model_mut() {
             let doc_handle = tab.doc.clone();
             doc_handle.read(|doc| {
                 let vh = tab.last_viewport_height.max(180.0);
                 tab.apply_scroll_delta(doc, delta_y, vh);
                 let vis = tab.visible_block_range(doc);
-                if self.services.index_hub.active_doc_id() == tab.doc_id {
-                    self.services.index_hub.set_active_viewport(vis);
+                if services.index_hub.active_doc_id() == tab.doc_id {
+                    services.index_hub.set_active_viewport(vis);
                 }
             });
         }
@@ -920,9 +894,8 @@ impl FolioApp {
     /// document map's slim right-edge global scrub rail.
     pub(super) fn scrub_active_pane_from_map(&mut self, fraction: f64) -> Task<Message> {
         let t = fraction.clamp(0.0, 1.0);
-        if let Some(tab_arc) = self.active_tab_model()
-            && let Ok(mut tab) = tab_arc.lock()
-        {
+        let services = Arc::clone(&self.services);
+        if let Some(tab) = self.active_tab_model_mut() {
             let doc_handle = tab.doc.clone();
             doc_handle.read(|doc| {
                 let vh = tab.last_viewport_height.max(180.0);
@@ -931,8 +904,8 @@ impl FolioApp {
                 let dy = target_y - tab.scroll_y;
                 tab.apply_scroll_delta(doc, dy, vh);
                 let vis = tab.visible_block_range(doc);
-                if self.services.index_hub.active_doc_id() == tab.doc_id {
-                    self.services.index_hub.set_active_viewport(vis);
+                if services.index_hub.active_doc_id() == tab.doc_id {
+                    services.index_hub.set_active_viewport(vis);
                 }
             });
         }
@@ -960,11 +933,7 @@ impl FolioApp {
             }
             self.tab_models.insert(
                 new_tab,
-                Arc::new(Mutex::new(LiveTabModel::new(
-                    active.doc_id.0,
-                    doc_handle,
-                    self.settings.keymap_mode,
-                ))),
+                LiveTabModel::new(active.doc_id.0, doc_handle, self.settings.keymap_mode),
             );
             self.dismiss_pane_popups();
         }
@@ -1151,14 +1120,12 @@ impl FolioApp {
     pub(super) fn notify_typography_changed(&self) {
         let pane_w = self
             .active_tab_model()
-            .and_then(|t| {
-                t.try_lock().ok().map(|m| {
-                    if m.last_viewport_width > 240.0 {
-                        m.last_viewport_width
-                    } else {
-                        1280.0
-                    }
-                })
+            .map(|m| {
+                if m.last_viewport_width > 240.0 {
+                    m.last_viewport_width
+                } else {
+                    1280.0
+                }
             })
             .unwrap_or(1280.0);
         self.services
@@ -1176,9 +1143,17 @@ impl FolioApp {
         self.documents.get(&self.active_doc_id()?)
     }
 
-    pub(super) fn active_tab_model(&self) -> Option<Arc<Mutex<LiveTabModel>>> {
+    pub(super) fn active_tab_model(&self) -> Option<&LiveTabModel> {
         let tab = self.workspace.active_tab_of(self.workspace.focused_pane)?;
-        self.tab_models.get(&tab.tab_id).cloned()
+        self.tab_models.get(&tab.tab_id)
+    }
+
+    pub(super) fn active_tab_model_mut(&mut self) -> Option<&mut LiveTabModel> {
+        let tab_id = self
+            .workspace
+            .active_tab_of(self.workspace.focused_pane)?
+            .tab_id;
+        self.tab_models.get_mut(&tab_id)
     }
 
     pub(super) fn citation_records_for_doc(&self, doc_id: DocId) -> Vec<BookmarkCitation> {

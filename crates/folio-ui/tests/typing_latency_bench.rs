@@ -144,11 +144,10 @@ fn capture_editor_snapshot(app: &FolioApp) -> EditorSnapshot {
         .workspace
         .active_tab_of(app.workspace.focused_pane)
         .expect("active tab");
-    let tab_arc = app
+    let tab = app
         .tab_models
         .get(&tab_entry.tab_id)
         .expect("active tab model");
-    let tab = tab_arc.lock().expect("lock tab");
     let doc_version = tab.doc.read(DocumentBuffer::version);
     EditorSnapshot {
         doc_version,

@@ -484,11 +484,9 @@ impl FolioApp {
     /// Clears transient hover targets across app state and live tab models.
     pub(super) fn clear_hover_targets(&mut self) {
         self.hover.clear_transient();
-        for tab_arc in self.tab_models.values() {
-            if let Ok(mut tab) = tab_arc.lock() {
-                tab.hovered_citation = None;
-                tab.hovered_link = None;
-            }
+        for tab in self.tab_models.values_mut() {
+            tab.hovered_citation = None;
+            tab.hovered_link = None;
         }
     }
 

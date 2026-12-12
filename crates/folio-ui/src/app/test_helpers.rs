@@ -38,10 +38,8 @@ impl FolioApp {
 
     /// Seeds visible link rectangles on the active tab model for headless simulator click/hover tests.
     pub fn set_visible_links_for_tests(&mut self, links: Vec<crate::render_list::VisibleLinkRect>) {
-        if let Some(tab_arc) = self.active_tab_model()
-            && let Ok(mut tab) = tab_arc.lock()
-        {
-            tab.visible_links = links;
+        if let Some(tab) = self.active_tab_model_mut() {
+            tab.visible_links = Arc::from(links);
         }
     }
 
@@ -52,10 +50,8 @@ impl FolioApp {
         vp_w: f32,
         vp_h: f32,
     ) {
-        if let Some(tab_arc) = self.active_tab_model()
-            && let Ok(mut tab) = tab_arc.lock()
-        {
-            tab.visible_blocks = blocks;
+        if let Some(tab) = self.active_tab_model_mut() {
+            tab.visible_blocks = Arc::from(blocks);
             tab.last_viewport_width = vp_w;
             tab.last_viewport_height = vp_h;
         }
@@ -80,9 +76,8 @@ impl FolioApp {
         author: Option<&str>,
         text: &str,
     ) {
-        if let Some(tab_arc) = self.active_tab_model()
-            && let Ok(mut tab) = tab_arc.lock()
-        {
+        let mut mutated_doc = None;
+        if let Some(tab) = self.active_tab_model_mut() {
             let cur = tab.session.cursor;
             let doc_handle = tab.doc.clone();
             let doc_id = tab.doc_id;
@@ -91,11 +86,13 @@ impl FolioApp {
                 doc.push_block_comment(block_idx, comment, cur)
             });
             tab.images_layout_epoch = tab.images_layout_epoch.wrapping_add(1);
-            drop(tab);
             if changed {
-                self.mark_document_dirty(crate::workspace::DocId(doc_id));
-                self.refresh_active_doc_map();
+                mutated_doc = Some(doc_id);
             }
+        }
+        if let Some(doc_id) = mutated_doc {
+            self.mark_document_dirty(crate::workspace::DocId(doc_id));
+            self.refresh_active_doc_map();
         }
     }
 
@@ -113,14 +110,11 @@ impl FolioApp {
         F: FnOnce(&mut folio_core::DocumentBuffer, DocPos) -> Option<folio_core::EditOutcome>,
     {
         let pane_id = self.workspace.focused_pane;
-        let Some(tab_arc) = self.active_tab_model() else {
+        let Some((doc_id, doc_handle, cursor)) = self
+            .active_tab_model()
+            .map(|tab| (tab.doc_id, tab.doc.clone(), tab.session.cursor))
+        else {
             return;
-        };
-        let (doc_id, doc_handle, cursor) = {
-            let Ok(tab) = tab_arc.lock() else {
-                return;
-            };
-            (tab.doc_id, tab.doc.clone(), tab.session.cursor)
         };
         let Some((mutated, new_cursor, version, word_count, block_count)) =
             doc_handle.edit(EditOrigin::User, |buf| {
@@ -137,7 +131,7 @@ impl FolioApp {
         else {
             return;
         };
-        if let Ok(mut tab) = tab_arc.lock() {
+        if let Some(tab) = self.active_tab_model_mut() {
             tab.session.cursor = new_cursor;
             tab.session.reset_kill_yank_chain();
             if clear_selection {
@@ -241,11 +235,8 @@ impl FolioApp {
         let Some(tab_entry) = self.workspace.active_tab_of(pane_id).cloned() else {
             return;
         };
-        let Some(tab_arc) = self.tab_models.get(&tab_entry.tab_id).cloned() else {
-            return;
-        };
         let (from_block, total, target_y, start_y) = {
-            let Ok(mut tab) = tab_arc.lock() else {
+            let Some(tab) = self.tab_models.get_mut(&tab_entry.tab_id) else {
                 return;
             };
             let total = tab.doc.read(DocumentBuffer::block_count);
@@ -308,11 +299,8 @@ impl FolioApp {
         else {
             return;
         };
-        let Some(tab_arc) = self.tab_models.get(&tab_entry.tab_id).cloned() else {
-            return;
-        };
         let mut moved = false;
-        if let Ok(mut tab) = tab_arc.lock() {
+        if let Some(tab) = self.tab_models.get_mut(&tab_entry.tab_id) {
             let doc_handle = tab.doc.clone();
             moved = doc_handle.edit(EditOrigin::User, |doc| {
                 let prev_ver = doc.version();
@@ -438,10 +426,9 @@ impl FolioApp {
     pub fn set_active_cursor_and_mark(&mut self, cursor: DocPos, mark: Option<DocPos>) {
         self.mark_editor_focused();
         self.overlay.close_autocomplete();
-        let Some(tab_arc) = self.active_tab_model() else {
-            return;
-        };
-        if let Ok(mut tab) = tab_arc.lock() {
+        let spell_enabled = self.settings.spellcheck_enabled && !self.overlay.is_autocomplete();
+        let services = Arc::clone(&self.services);
+        if let Some(tab) = self.active_tab_model_mut() {
             let doc_handle = tab.doc.clone();
             doc_handle.edit(EditOrigin::User, |doc| {
                 let prev_block = tab.session.cursor.block;
@@ -453,21 +440,15 @@ impl FolioApp {
                 if tab.session.cursor.block != prev_block && prev_block < doc.block_count() {
                     doc.commit_transient_edit(prev_block);
                 }
-                tab.active_word_ghost = self.services.predict_active_ghost(
-                    doc,
-                    &tab.session,
-                    self.settings.spellcheck_enabled && !self.overlay.is_autocomplete(),
-                );
+                tab.active_word_ghost =
+                    services.predict_active_ghost(doc, &tab.session, spell_enabled);
             });
         }
     }
 
     /// Sets whole-block selection indices on the active pane (mirrors Shift-clicking grippers).
     pub fn select_blocks_in_active_pane(&mut self, indices: &[usize]) {
-        let Some(tab_arc) = self.active_tab_model() else {
-            return;
-        };
-        if let Ok(mut tab) = tab_arc.lock() {
+        if let Some(tab) = self.active_tab_model_mut() {
             let count = tab.doc.read(DocumentBuffer::block_count);
             tab.selected_blocks = indices.iter().copied().filter(|&i| i < count).collect();
             tab.session.clear_selection();
@@ -536,10 +517,7 @@ impl FolioApp {
 
     /// Commits any active transient `raw_edit` on `block_idx` (mirrors blurring/leaving the block).
     pub fn commit_active_transient_edit(&mut self, block_idx: usize) {
-        let Some(tab_arc) = self.active_tab_model() else {
-            return;
-        };
-        if let Ok(tab) = tab_arc.lock() {
+        if let Some(tab) = self.active_tab_model() {
             let doc_handle = tab.doc.clone();
             doc_handle.edit(EditOrigin::User, |doc| {
                 if block_idx < doc.block_count() {
@@ -568,23 +546,20 @@ impl FolioApp {
         {
             return;
         }
-        let Some(tab_arc) = self.active_tab_model() else {
-            return;
-        };
+        let spell_on = self.settings.spellcheck_enabled;
+        let services = Arc::clone(&self.services);
         let summary = {
-            let Ok(mut tab) = tab_arc.lock() else {
+            let Some(tab) = self.active_tab_model_mut() else {
                 return;
             };
             let doc_handle = tab.doc.clone();
-            let spell_on = self.settings.spellcheck_enabled;
-            let services = Arc::clone(&self.services);
             doc_handle.edit(EditOrigin::User, |doc| {
                 let prev_ver = doc.version();
                 let prev_cursor = tab.session.cursor;
                 let had_prefix = tab.keymap.pending_prefix();
                 let outcome = tab.keymap.dispatch(stroke);
                 let now_prefix = tab.keymap.pending_prefix();
-                let app_cmd = apply_headless_key_outcome(doc, &mut tab, &outcome);
+                let app_cmd = apply_headless_key_outcome(doc, tab, &outcome);
                 let mutated = doc.version() != prev_ver;
                 let cursor_moved = tab.session.cursor != prev_cursor;
                 let trigger_evaluated = app_cmd.is_none() && (mutated || cursor_moved);
@@ -673,15 +648,12 @@ impl FolioApp {
     }
 
     fn try_accept_active_ghost_headless(&mut self, pane_id: PaneId) -> bool {
-        let Some(tab_arc) = self.active_tab_model() else {
+        let services = Arc::clone(&self.services);
+        let typewriter_scroll = self.settings.typewriter_scroll;
+        let Some(tab) = self.active_tab_model_mut() else {
             return false;
         };
-        let mutation = {
-            let Ok(mut tab) = tab_arc.lock() else {
-                return false;
-            };
-            accept_active_word_ghost_in_tab(&mut tab, &self.services, self.settings.typewriter_scroll)
-        };
+        let mutation = accept_active_word_ghost_in_tab(tab, &services, typewriter_scroll);
         if let Some(m) = mutation {
             let _ = self.update(Message::Document(DocumentSignal::DocumentMutated {
                 pane_id: pane_id.0,
@@ -697,39 +669,32 @@ impl FolioApp {
 
     /// Returns `(cursor, mark)` of the focused pane's active tab.
     pub fn active_tab_cursor_and_mark(&self) -> Option<(DocPos, Option<DocPos>)> {
-        let tab_arc = self.active_tab_model()?;
-        let tab = tab_arc.lock().ok()?;
+        let tab = self.active_tab_model()?;
         Some((tab.session.cursor, tab.session.mark))
     }
 
     /// Returns any pending chord prefix (`C-x` / `C-c`) on the focused pane's active tab.
     pub fn active_tab_pending_prefix(&self) -> Option<KeyPrefix> {
-        let tab_arc = self.active_tab_model()?;
-        let tab = tab_arc.lock().ok()?;
+        let tab = self.active_tab_model()?;
         tab.keymap.pending_prefix()
     }
 
     /// Returns the kill-ring entries (newest first) of the focused pane's active tab.
     pub fn active_tab_kill_ring(&self) -> Vec<String> {
         self.active_tab_model()
-            .and_then(|arc| {
-                arc.lock()
-                    .ok()
-                    .map(|t| t.session.kill_ring.entries().iter().cloned().collect())
-            })
+            .map(|t| t.session.kill_ring.entries().iter().cloned().collect())
             .unwrap_or_default()
     }
 
     /// Returns the active word completion / autocorrect ghost on the focused pane's active tab.
     pub fn active_tab_word_ghost(&self) -> Option<ActiveWordGhost> {
         self.active_tab_model()
-            .and_then(|arc| arc.lock().ok().and_then(|t| t.active_word_ghost.clone()))
+            .and_then(|t| t.active_word_ghost.clone())
     }
 
     /// Returns `(scroll_y, viewport_height)` of the focused pane's active tab.
     pub fn active_tab_scroll_and_viewport(&self) -> Option<(f64, f32)> {
-        let tab_arc = self.active_tab_model()?;
-        let tab = tab_arc.lock().ok()?;
+        let tab = self.active_tab_model()?;
         Some((tab.scroll_y, tab.last_viewport_height))
     }
 
@@ -884,7 +849,7 @@ impl FolioApp {
     /// Returns how many whole blocks are currently selected in the focused pane.
     pub fn active_selected_block_count(&self) -> usize {
         self.active_tab_model()
-            .and_then(|arc| arc.lock().ok().map(|t| t.selected_blocks.len()))
+            .map(|t| t.selected_blocks.len())
             .unwrap_or(0)
     }
 
@@ -895,10 +860,7 @@ impl FolioApp {
 
     /// Returns `true` when the focused pane's live cursor currently sits on an active `[@` citation trigger.
     pub fn active_cursor_has_valid_citation_trigger(&self) -> bool {
-        let Some(tab_arc) = self.active_tab_model() else {
-            return false;
-        };
-        let Ok(tab) = tab_arc.lock() else {
+        let Some(tab) = self.active_tab_model() else {
             return false;
         };
         let doc_handle = tab.doc.clone();
@@ -970,11 +932,9 @@ impl FolioApp {
     }
 
     pub fn check_all_tab_session_invariants(&self) {
-        for tab_arc in self.tab_models.values() {
-            if let Ok(tab) = tab_arc.lock() {
-                let doc_handle = tab.doc.clone();
-                doc_handle.read(|buf| tab.session.check_invariants(buf));
-            }
+        for tab in self.tab_models.values() {
+            let doc_handle = tab.doc.clone();
+            doc_handle.read(|buf| tab.session.check_invariants(buf));
         }
     }
 
@@ -1040,15 +1000,14 @@ impl FolioApp {
         ) -> R,
     {
         let active_entry = self.workspace.active_tab_of(pane_id)?;
-        let tab_arc = self.tab_models.get(&active_entry.tab_id)?;
-        let tab = tab_arc.lock().ok()?;
+        let tab = self.tab_models.get(&active_entry.tab_id)?;
         let mut layout_engine = self.services.layout.lock().ok()?;
         let mut atlas = self.services.atlas.0.lock().ok()?;
         let labels = self.services.citation_labels_for_doc(tab.doc_id);
-        let params = self.pane_frame_params(pane_id, &tab, viewport_w, viewport_h);
+        let params = self.pane_frame_params(pane_id, tab, viewport_w, viewport_h);
         let resolve = |items: &[folio_core::CitationToken]| resolve_citation_label(items, &labels);
         Some(tab.doc.edit(EditOrigin::DerivedLayout, |doc| {
-            f(doc, &tab, &mut layout_engine, &mut atlas, &params, &resolve)
+            f(doc, tab, &mut layout_engine, &mut atlas, &params, &resolve)
         }))
     }
 
@@ -1210,7 +1169,7 @@ impl FolioApp {
             active_doc_paragraph_count: active_doc.map_or(0, |d| d.paragraph_count),
             active_scroll_percent: self
                 .active_tab_model()
-                .and_then(|arc| arc.lock().ok().map(|t| t.progress_percent()))
+                .map(crate::doc_widget::LiveTabModel::progress_percent)
                 .unwrap_or(0),
             words_typed_today: self.words_typed_today,
             active_doc_citation_style: active_doc.map(|d| d.citation_style),

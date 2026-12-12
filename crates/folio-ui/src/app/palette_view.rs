@@ -55,8 +55,7 @@ impl FolioApp {
             .map_or((0, 0), |(_, tabs, active)| (active, tabs.len()));
         let (active_block, has_selection, undo_depth, redo_depth, kill_ring_len, meta_count) = self
             .active_tab_model()
-            .and_then(|arc| {
-                let tab = arc.lock().ok()?;
+            .map(|tab| {
                 let (undo_d, redo_d, meta_c) = tab.doc.read(|doc| {
                     (
                         doc.undo_depth(),
@@ -64,14 +63,14 @@ impl FolioApp {
                         usize::from(doc.has_metadata_block()),
                     )
                 });
-                Some((
+                (
                     tab.session.cursor.block,
                     tab.session.selection().is_some(),
                     undo_d,
                     redo_d,
                     tab.session.kill_ring.len(),
                     meta_c,
-                ))
+                )
             })
             .unwrap_or((0, false, 0, 0, 0, 0));
 
@@ -301,19 +300,15 @@ impl FolioApp {
             cmd,
             EditorCommand::ISearchForward | EditorCommand::ISearchBackward
         ) {
-            self.input.active_isearch = self.active_tab_model().and_then(|arc| {
-                arc.lock()
-                    .ok()
-                    .and_then(|tab| tab.session.isearch.as_ref().map(|s| s.query.clone()))
-            });
+            self.input.active_isearch = self
+                .active_tab_model()
+                .and_then(|tab| tab.session.isearch.as_ref().map(|s| s.query.clone()));
         }
         Task::batch([task, self.focus_editor()])
     }
 
     fn select_active_block(&mut self) -> Task<Message> {
-        if let Some(tab_arc) = self.active_tab_model()
-            && let Ok(mut tab) = tab_arc.lock()
-        {
+        if let Some(tab) = self.active_tab_model_mut() {
             let b = tab.session.cursor.block;
             tab.selected_blocks.clear();
             tab.selected_blocks.insert(b);

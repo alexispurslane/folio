@@ -345,8 +345,7 @@ fn document_map_centers_clicked_block_reorders_sections_and_scrolls_viewport_fro
 
     // Give every block explicit measured heights and a realistic viewport height.
     let (block_10_y, block_10_h, section_two_id) = {
-        let tab_arc = app.tab_models.values().next().expect("tab").clone();
-        let mut tab = tab_arc.lock().expect("tab lock");
+        let tab = app.tab_models.values_mut().next().expect("tab");
         tab.last_viewport_height = 600.0;
         let doc_handle = tab.doc.clone();
         doc_handle.edit(folio_core::EditOrigin::DerivedLayout, |doc| {
@@ -364,14 +363,7 @@ fn document_map_centers_clicked_block_reorders_sections_and_scrolls_viewport_fro
 
     // 1. Clicking block 10 centers it vertically in the 600 px viewport.
     let _ = app.update(Message::JumpToBlock(10));
-    let scroll_after_jump = app
-        .tab_models
-        .values()
-        .next()
-        .expect("tab")
-        .lock()
-        .expect("tab lock")
-        .scroll_y;
+    let scroll_after_jump = app.tab_models.values().next().expect("tab").scroll_y;
     let expected_centered =
         block_10_y + f64::from(folio_ui::DOCUMENT_TOP_PADDING_PX) + block_10_h * 0.5 - 300.0;
     assert!(
@@ -381,14 +373,7 @@ fn document_map_centers_clicked_block_reorders_sections_and_scrolls_viewport_fro
 
     // 2. Scroll wheel on the document map moves the active pane's viewport scroll_y.
     let _ = app.update(Message::ScrollActivePaneFromMap { delta_y: 162.0 });
-    let scroll_after_wheel = app
-        .tab_models
-        .values()
-        .next()
-        .expect("tab")
-        .lock()
-        .expect("tab lock")
-        .scroll_y;
+    let scroll_after_wheel = app.tab_models.values().next().expect("tab").scroll_y;
     assert!(
         (scroll_after_wheel - (scroll_after_jump + 162.0)).abs() < 1.0,
         "wheel scroll on document map must move the viewport window"
@@ -1456,13 +1441,7 @@ fn viewport_camera_clamps_tall_brackets_respects_rail_gutter_and_caps_window_ite
 }
 
 fn first_tab_scroll_y(app: &folio_ui::FolioApp) -> f64 {
-    app.tab_models
-        .values()
-        .next()
-        .expect("tab")
-        .lock()
-        .expect("tab lock")
-        .scroll_y
+    app.tab_models.values().next().expect("tab").scroll_y
 }
 
 #[test]
@@ -1490,8 +1469,7 @@ fn left_sidebar_tabs_render_scrollbarless_map_and_support_scrub_rail_and_map_whe
     let _ = app.update(Message::ToggleOutline);
 
     let max_scroll = {
-        let tab_arc = app.tab_models.values().next().expect("tab").clone();
-        let mut tab = tab_arc.lock().expect("tab lock");
+        let tab = app.tab_models.values_mut().next().expect("tab");
         tab.last_viewport_height = 600.0;
         let doc_handle = tab.doc.clone();
         doc_handle.edit(folio_core::EditOrigin::DerivedLayout, |doc| {

@@ -367,7 +367,6 @@ impl FolioApp {
         self.workspace
             .active_tab_of(pane_id)
             .and_then(|e| self.tab_models.get(&e.tab_id))
-            .and_then(|arc| arc.lock().ok())
             .is_some_and(|t| t.session.cursor.block == block_idx)
     }
 

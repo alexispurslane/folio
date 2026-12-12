@@ -5,6 +5,7 @@
 //! `Subscription::run_with` and burst coalescing.
 
 use super::Message;
+use crate::doc_widget::FrameGeometryUpdate;
 use folio_cite::CitationSearchIndex;
 use iced::futures::stream::{self, Stream};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -35,7 +36,7 @@ impl PartialEq for CitationIndexPatch {
 impl Eq for CitationIndexPatch {}
 
 /// Typed push notification emitted by background workers and render hooks to wake `FolioApp::update`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum WorkerEvent {
     WritebackReady,
     CitationsUpdated { doc_id: u64, labels_changed: bool },
@@ -43,7 +44,8 @@ pub enum WorkerEvent {
     SpellUpdated { doc_id: u64, revision: u64 },
     SearchUpdated { revision: u64 },
     FaviconReady { domain: String, bytes: Vec<u8> },
-    LayoutEpochChanged { epoch: u64 },
+    FrameGeometryReady(Box<FrameGeometryUpdate>),
+    PaneViewportSized { tab_id: u64, width: f32, height: f32 },
 }
 
 /// Cloneable, `Hash`-stable handle to one `FolioApp`'s `WorkerEvent` receiver.
@@ -125,13 +127,15 @@ fn merge_doc_usage_batches(
 /// - Coalesces `CitationIndexUpdated`: `Replace` supersedes any earlier `Replace` or `DocUsages`,
 ///   consecutive `DocUsages` merge by keeping the latest keys per `doc_tag`, and `DocUsages`
 ///   arriving after `Replace` stays ordered after `Replace`.
-/// - Keeps the latest `epoch` for `LayoutEpochChanged`.
+/// - Keeps the latest `FrameGeometryReady` per `tab_id`.
+/// - Keeps the latest `PaneViewportSized` per `tab_id`.
 /// - Keeps every distinct `domain` for `FaviconReady` (retaining the latest `bytes` on collision).
 pub fn coalesce_worker_events(events: Vec<WorkerEvent>) -> Vec<WorkerEvent> {
     let mut out: Vec<Option<WorkerEvent>> = Vec::with_capacity(events.len());
     let mut writeback_idx: Option<usize> = None;
     let mut search_idx: Option<usize> = None;
-    let mut layout_idx: Option<usize> = None;
+    let mut frame_geom_idx: HashMap<u64, usize> = HashMap::new();
+    let mut viewport_sized_idx: HashMap<u64, usize> = HashMap::new();
     let mut spell_idx: HashMap<u64, usize> = HashMap::new();
     let mut cite_idx: HashMap<u64, usize> = HashMap::new();
     let mut favicon_idx: HashMap<String, usize> = HashMap::new();
@@ -234,15 +238,33 @@ pub fn coalesce_worker_events(events: Vec<WorkerEvent>) -> Vec<WorkerEvent> {
                     out.push(Some(WorkerEvent::FaviconReady { domain, bytes }));
                 }
             }
-            WorkerEvent::LayoutEpochChanged { epoch } => {
-                if let Some(idx) = layout_idx {
-                    if let Some(WorkerEvent::LayoutEpochChanged { epoch: existing }) = &mut out[idx]
-                    {
-                        *existing = epoch;
-                    }
+            WorkerEvent::FrameGeometryReady(geom) => {
+                let tab_id = geom.tab_id;
+                if let Some(&idx) = frame_geom_idx.get(&tab_id) {
+                    out[idx] = Some(WorkerEvent::FrameGeometryReady(geom));
                 } else {
-                    layout_idx = Some(out.len());
-                    out.push(Some(WorkerEvent::LayoutEpochChanged { epoch }));
+                    frame_geom_idx.insert(tab_id, out.len());
+                    out.push(Some(WorkerEvent::FrameGeometryReady(geom)));
+                }
+            }
+            WorkerEvent::PaneViewportSized {
+                tab_id,
+                width,
+                height,
+            } => {
+                if let Some(&idx) = viewport_sized_idx.get(&tab_id) {
+                    out[idx] = Some(WorkerEvent::PaneViewportSized {
+                        tab_id,
+                        width,
+                        height,
+                    });
+                } else {
+                    viewport_sized_idx.insert(tab_id, out.len());
+                    out.push(Some(WorkerEvent::PaneViewportSized {
+                        tab_id,
+                        width,
+                        height,
+                    }));
                 }
             }
         }

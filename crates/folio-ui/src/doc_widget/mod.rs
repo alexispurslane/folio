@@ -9,6 +9,11 @@ mod geometry;
 mod input;
 mod keystroke;
 mod pointer;
+mod snapshot;
+
+pub use snapshot::{
+    DocumentViewSnapshot, DocumentWidgetEvent, FrameGeometryUpdate, WidgetEventCallback,
+};
 
 pub(crate) use geometry::{check_trigger, is_buffer_mutating_command};
 pub(crate) use keystroke::{
@@ -205,8 +210,8 @@ pub(super) enum SelectionDragMode {
     Block { anchor_block: usize },
 }
 
-/// Shared mutable document & per-tab editor state manipulated directly by `DocumentWidget`
-/// on the hot typing and pointer path.
+/// Per-tab document and editor state owned directly by `FolioApp` and mutated exclusively
+/// inside `FolioApp::update()`.
 pub struct LiveTabModel {
     pub doc_id: u64,
     pub doc: SharedDocument,
@@ -221,12 +226,12 @@ pub struct LiveTabModel {
     pub ime_preedit: Option<String>,
     pub last_caret_rect: Rect,
     pub last_selection_rect: Option<Rect>,
-    pub visible_blocks: Vec<VisibleBlockRect>,
-    pub visible_images: Vec<VisibleImageRect>,
-    pub visible_videos: Vec<VisibleVideoRect>,
+    pub visible_blocks: Arc<[VisibleBlockRect]>,
+    pub visible_images: Arc<[VisibleImageRect]>,
+    pub visible_videos: Arc<[VisibleVideoRect]>,
     pub visible_metadata: Option<VisibleMetadataRect>,
-    pub visible_citations: Vec<VisibleCitationRect>,
-    pub visible_links: Vec<VisibleLinkRect>,
+    pub visible_citations: Arc<[VisibleCitationRect]>,
+    pub visible_links: Arc<[VisibleLinkRect]>,
     pub images_layout_epoch: u64,
     pub last_synced_images_epoch: u64,
     pub last_comment_anchors_sig: u64,
@@ -266,12 +271,12 @@ impl LiveTabModel {
                 height: 28.0,
             },
             last_selection_rect: None,
-            visible_blocks: Vec::new(),
-            visible_images: Vec::new(),
-            visible_videos: Vec::new(),
+            visible_blocks: Arc::from([]),
+            visible_images: Arc::from([]),
+            visible_videos: Arc::from([]),
             visible_metadata: None,
-            visible_citations: Vec::new(),
-            visible_links: Vec::new(),
+            visible_citations: Arc::from([]),
+            visible_links: Arc::from([]),
             images_layout_epoch: 0,
             last_synced_images_epoch: 0,
             last_comment_anchors_sig: 0,
@@ -335,7 +340,7 @@ impl LiveTabModel {
         if self.visible_blocks.is_empty() {
             return (0, DOCUMENT_TOP_PADDING_PX);
         }
-        for br in &self.visible_blocks {
+        for br in self.visible_blocks.iter() {
             let mid_y = br.y + br.height * 0.5;
             if local_y < mid_y {
                 return (br.block_idx, br.y - 2.0);
@@ -365,9 +370,6 @@ impl LiveTabModel {
     }
 }
 
-/// Optional push callback fired when `DocumentWidget::draw()` increments `images_layout_epoch`.
-pub type LayoutEpochCallback = Arc<dyn Fn(u64) + Send + Sync>;
-
 /// Shared rendering services, central `DocumentIndexHub`, and subscribed background workers.
 pub struct SharedRenderServices {
     pub index_hub: Arc<DocumentIndexHub>,
@@ -388,22 +390,23 @@ pub struct SharedRenderServices {
     pub search_cache: Arc<SharedSearchCache>,
     pub search_worker: Arc<SearchWorker>,
     pub search_highlights: ArcSwap<SearchHighlightOverlay>,
-    pub on_layout_epoch: RwLock<Option<LayoutEpochCallback>>,
+    pub on_widget_event: RwLock<Option<WidgetEventCallback>>,
 }
 
 impl SharedRenderServices {
-    /// Registers a push callback notified whenever `DocumentWidget::draw()` bumps `images_layout_epoch`.
-    pub fn set_on_layout_epoch(&self, cb: LayoutEpochCallback) {
-        if let Ok(mut guard) = self.on_layout_epoch.write() {
+    /// Registers a push callback notified when `DocumentWidget::layout()` or `draw()` emits a
+    /// `DocumentWidgetEvent`.
+    pub fn set_on_widget_event(&self, cb: WidgetEventCallback) {
+        if let Ok(mut guard) = self.on_widget_event.write() {
             *guard = Some(cb);
         }
     }
 
-    /// Fires the registered layout-epoch push callback (if any) without holding any tab mutex.
-    pub fn notify_layout_epoch(&self, epoch: u64) {
-        let cb = self.on_layout_epoch.read().ok().and_then(|g| g.clone());
+    /// Fires the registered widget-event push callback (if any).
+    pub fn notify_widget_event(&self, event: DocumentWidgetEvent) {
+        let cb = self.on_widget_event.read().ok().and_then(|g| g.clone());
         if let Some(cb) = cb {
-            cb(epoch);
+            cb(event);
         }
     }
 
@@ -573,7 +576,7 @@ pub struct DocumentWidget<Message> {
     pub block_drag_active: Option<usize>,
     pub drop_indicator_y: Option<f32>,
     pub focused_spell_issue: Option<(usize, Range<usize>)>,
-    pub tab: Arc<Mutex<LiveTabModel>>,
+    pub view: DocumentViewSnapshot,
     pub services: Arc<SharedRenderServices>,
     pub theme: PaperTheme,
     pub typo: TypographyConfig,
@@ -605,12 +608,14 @@ pub(super) enum PendingFocus {
 
 pub(super) struct DocWidgetState {
     pub(super) pane_id: u64,
+    pub(super) tab_id: u64,
     pub(super) focused_editor_pane: Arc<AtomicU64>,
     pub(super) last_pointer_window_pos: iced::Point,
     pub(super) left_button_down: bool,
     pub(super) left_press_local: Option<iced::Point>,
     pub(super) pending_focus: PendingFocus,
     pub(super) pending_modifiers: Option<keyboard::Modifiers>,
+    pub(super) last_reported_viewport: Option<(f32, f32)>,
 }
 
 impl Focusable for DocWidgetState {
@@ -644,18 +649,29 @@ where
     fn state(&self) -> tree::State {
         tree::State::new(DocWidgetState {
             pane_id: self.pane_id,
+            tab_id: self.view.tab_id,
             focused_editor_pane: Arc::clone(&self.focused_editor_pane),
             last_pointer_window_pos: iced::Point::ORIGIN,
             left_button_down: false,
             left_press_local: None,
             pending_focus: PendingFocus::None,
             pending_modifiers: None,
+            last_reported_viewport: None,
         })
     }
 
     fn diff(&self, tree: &mut Tree) {
         let state = tree.state.downcast_mut::<DocWidgetState>();
         state.pane_id = self.pane_id;
+        if state.tab_id != self.view.tab_id {
+            state.tab_id = self.view.tab_id;
+            state.last_reported_viewport = None;
+        } else if state.last_reported_viewport.is_some_and(|(w, h)| {
+            (w - self.view.viewport.width).abs() <= 0.5
+                && (h - self.view.viewport.height).abs() <= 0.5
+        }) {
+            state.last_reported_viewport = None;
+        }
         state.pending_focus = PendingFocus::None;
         state.pending_modifiers = None;
         if !Arc::ptr_eq(&state.focused_editor_pane, &self.focused_editor_pane) {
@@ -684,18 +700,28 @@ where
 
     fn layout(
         &mut self,
-        _tree: &mut Tree,
+        tree: &mut Tree,
         _renderer: &Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
         let node = layout::atomic(limits, Length::Fill, Length::Fill);
         let sz = node.size();
-        if sz.width > 1.0
-            && sz.height > 1.0
-            && let Ok(mut tab) = self.tab.lock()
-        {
-            tab.last_viewport_width = sz.width;
-            tab.last_viewport_height = sz.height;
+        if sz.width > 1.0 && sz.height > 1.0 {
+            let state = tree.state.downcast_mut::<DocWidgetState>();
+            let view_differs = (self.view.viewport.width - sz.width).abs() > 0.5
+                || (self.view.viewport.height - sz.height).abs() > 0.5;
+            let already_reported = state.last_reported_viewport.is_some_and(|(w, h)| {
+                (w - sz.width).abs() <= 0.5 && (h - sz.height).abs() <= 0.5
+            });
+            if view_differs && !already_reported {
+                state.last_reported_viewport = Some((sz.width, sz.height));
+                self.services
+                    .notify_widget_event(DocumentWidgetEvent::PaneViewportSized {
+                        tab_id: self.view.tab_id,
+                        width: sz.width,
+                        height: sz.height,
+                    });
+            }
         }
         node
     }
@@ -734,9 +760,8 @@ where
             return mouse::Interaction::Grabbing;
         }
         if let Some(pos) = cursor.position_in(layout.bounds()) {
-            let over_link = self.tab.lock().ok().is_some_and(|t| {
-                !t.is_drag_selecting() && geometry::find_hovered_link(&t, pos).is_some()
-            });
+            let over_link = !self.view.is_drag_selecting
+                && geometry::find_hovered_link(&self.view.visible_links, pos).is_some();
             if over_link {
                 return mouse::Interaction::Pointer;
             }
@@ -757,17 +782,14 @@ where
         _viewport: &Rectangle,
     ) {
         let bounds = layout.bounds();
-        let Ok(mut tab) = self.tab.lock() else {
-            return;
-        };
-        let doc_handle = tab.doc.clone();
         let Ok(mut layout_engine) = self.services.layout.lock() else {
             return;
         };
         let Ok(mut atlas) = self.services.atlas.0.lock() else {
             return;
         };
-        let labels = self.services.citation_labels_for_doc(tab.doc_id);
+        let doc_id = self.view.doc_id;
+        let labels = self.services.citation_labels_for_doc(doc_id);
         let labels_epoch = self.services.citation_cache.labels_epoch();
         let img_dims_guard = self.services.image_dimensions.load();
         let image_dimensions = if img_dims_guard.is_empty() {
@@ -780,11 +802,13 @@ where
             f32::from_bits(self.services.observed_scale.load(Ordering::Relaxed)).clamp(0.5, 4.0);
         let search_ov = self.services.search_highlights.load_full();
         let search_highlights =
-            (search_ov.doc_id == tab.doc_id && !search_ov.is_empty()).then_some(search_ov);
+            (search_ov.doc_id == doc_id && !search_ov.is_empty()).then_some(search_ov);
+        let viewport_width = bounds.width.max(1.0);
+        let viewport_height = bounds.height.max(1.0);
         let params = DocumentFrameParams {
-            viewport_width: bounds.width.max(1.0),
-            viewport_height: bounds.height.max(1.0),
-            scroll_y: tab.scroll_y,
+            viewport_width,
+            viewport_height,
+            scroll_y: self.view.viewport.scroll_y,
             scale_factor,
             theme: self.theme,
             surface: if self.flags.is_recessed_surface() {
@@ -796,11 +820,11 @@ where
             raster_mode: self.raster_mode,
             focus_dimming: self.focus_dimming,
             typewriter_scroll: self.flags.is_typewriter_scroll(),
-            ime_preedit: tab.ime_preedit.clone(),
+            ime_preedit: self.view.ime_preedit.clone(),
             show_caret: self.is_keyboard_focused(),
             drop_indicator_y: self.drop_indicator_y,
             dragging_block: self.block_drag_active,
-            selected_blocks: tab.selected_blocks.clone(),
+            selected_blocks: self.view.selected_blocks.clone(),
             image_dimensions,
             labels_epoch,
             spell: SpellFrameParams {
@@ -809,7 +833,7 @@ where
                 enabled: self.flags.is_spellcheck_enabled(),
                 focused_issue: self.focused_spell_issue.clone(),
                 active_ghost: if self.is_keyboard_focused() && !self.flags.is_autocomplete_open() {
-                    tab.active_word_ghost.clone()
+                    self.view.active_word_ghost.clone()
                 } else {
                     None
                 },
@@ -817,11 +841,10 @@ where
             search_highlights,
         };
 
-        let doc_id = tab.doc_id;
-        let snap = doc_handle.snapshot();
+        let snap = self.view.doc.snapshot();
         let prepared = build_document_frame_from_snapshot(
             &snap,
-            &tab.session,
+            &self.view.cursor_state,
             FrameRenderResources {
                 layout_engine: &mut layout_engine,
                 math_engine: self.services.math.as_ref(),
@@ -837,52 +860,63 @@ where
                 },
             },
         );
+        drop(atlas);
+        drop(layout_engine);
+
         if self.services.index_hub.active_doc_id() == doc_id {
             self.services
                 .index_hub
                 .set_active_viewport(prepared.visible_blocks.clone());
         }
 
-        let initial_layout_epoch = tab.images_layout_epoch;
-        tab.last_viewport_width = bounds.width.max(1.0);
-        tab.last_viewport_height = bounds.height.max(1.0);
-        tab.canvas_origin_x = bounds.x;
-        tab.canvas_origin_y = bounds.y;
-        tab.last_caret_rect = prepared.caret_viewport_rect;
-        if tab.last_selection_rect != prepared.selection_viewport_rect {
-            tab.last_selection_rect = prepared.selection_viewport_rect;
-            tab.images_layout_epoch = tab.images_layout_epoch.wrapping_add(1);
-        }
         let comment_sig = compute_comment_anchors_sig(&snap, &prepared.block_rects);
-        tab.visible_blocks = prepared.block_rects;
-        tab.visible_citations = prepared.citation_rects;
-        tab.visible_links = prepared.link_rects;
-        if tab.visible_images != prepared.image_rects
-            || tab.visible_videos != prepared.video_rects
-            || tab.visible_metadata != prepared.metadata_rect
-            || tab.last_comment_anchors_sig != comment_sig
-        {
-            tab.visible_images = prepared.image_rects;
-            tab.visible_videos = prepared.video_rects;
-            tab.visible_metadata = prepared.metadata_rect;
-            tab.last_comment_anchors_sig = comment_sig;
-            tab.images_layout_epoch = tab.images_layout_epoch.wrapping_add(1);
-        }
-        tab.last_drawn_scroll_y = tab.scroll_y;
-        if self.flags.is_typewriter_scroll() {
-            tab.scroll_y = prepared.target_scroll_y;
-        }
-        let new_layout_epoch =
-            (tab.images_layout_epoch != initial_layout_epoch).then_some(tab.images_layout_epoch);
-        drop(atlas);
-        drop(layout_engine);
-        drop(tab);
+        let typewriter_target_scroll_y = (self.flags.is_typewriter_scroll()
+            && (prepared.target_scroll_y - self.view.viewport.scroll_y).abs() > 0.01)
+            .then_some(prepared.target_scroll_y);
+        let drawn_scroll_y = typewriter_target_scroll_y.unwrap_or(self.view.viewport.scroll_y);
+
+        let geometry_changed = (self.view.viewport.width - viewport_width).abs() > 0.01
+            || (self.view.viewport.height - viewport_height).abs() > 0.01
+            || (self.view.viewport.origin_x - bounds.x).abs() > 0.01
+            || (self.view.viewport.origin_y - bounds.y).abs() > 0.01
+            || self.view.last_caret_rect != prepared.caret_viewport_rect
+            || self.view.last_selection_rect != prepared.selection_viewport_rect
+            || self.view.visible_blocks.as_ref() != prepared.block_rects.as_slice()
+            || self.view.media.images.as_ref() != prepared.image_rects.as_slice()
+            || self.view.media.videos.as_ref() != prepared.video_rects.as_slice()
+            || self.view.media.metadata != prepared.metadata_rect
+            || self.view.visible_citations.as_ref() != prepared.citation_rects.as_slice()
+            || self.view.visible_links.as_ref() != prepared.link_rects.as_slice()
+            || self.view.viewport.comment_anchors_sig != comment_sig
+            || (self.view.viewport.last_drawn_scroll_y - drawn_scroll_y).abs() > 0.01
+            || typewriter_target_scroll_y.is_some();
+
         if !prepared.measured_heights.is_empty() {
             let wb = TreeWriteback::heights(doc_id, &snap, None, prepared.measured_heights);
             let _ = self.services.index_hub.writeback_sender().send(wb);
         }
-        if let Some(epoch) = new_layout_epoch {
-            self.services.notify_layout_epoch(epoch);
+        if geometry_changed {
+            self.services
+                .notify_widget_event(DocumentWidgetEvent::FrameGeometryReady(Box::new(
+                    FrameGeometryUpdate {
+                        tab_id: self.view.tab_id,
+                        viewport_width,
+                        viewport_height,
+                        canvas_origin_x: bounds.x,
+                        canvas_origin_y: bounds.y,
+                        last_caret_rect: prepared.caret_viewport_rect,
+                        last_selection_rect: prepared.selection_viewport_rect,
+                        visible_blocks: Arc::from(prepared.block_rects),
+                        visible_images: Arc::from(prepared.image_rects),
+                        visible_videos: Arc::from(prepared.video_rects),
+                        visible_metadata: prepared.metadata_rect,
+                        visible_citations: Arc::from(prepared.citation_rects),
+                        visible_links: Arc::from(prepared.link_rects),
+                        comment_anchors_sig: comment_sig,
+                        drawn_scroll_y,
+                        typewriter_target_scroll_y,
+                    },
+                )));
         }
 
         renderer.draw_primitive(

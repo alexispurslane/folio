@@ -380,27 +380,25 @@ impl FolioApp {
         let Some(tab_entry) = self.workspace.active_tab_of(ac.pane_id).cloned() else {
             return Task::none();
         };
-        let Some(tab_arc) = self.tab_models.get(&tab_entry.tab_id).cloned() else {
+        let Some(tab) = self.tab_models.get_mut(&tab_entry.tab_id) else {
             return Task::none();
         };
 
         let replacement = format!("[@{cite_key}]");
-        if let Ok(mut tab) = tab_arc.lock() {
-            let doc_handle = tab.doc.clone();
-            doc_handle.edit(EditOrigin::User, |doc| {
-                let b_idx = ac
-                    .trigger
-                    .block_idx
-                    .min(doc.block_count().saturating_sub(1));
-                let b_len = doc.block_text_len(b_idx);
-                let start = DocPos::new(b_idx, ac.trigger.replace_range.start.min(b_len));
-                let end = DocPos::new(b_idx, ac.trigger.replace_range.end.min(b_len));
-                let cursor_before = tab.session.cursor;
-                let out = doc.replace_range(start..end, &replacement, cursor_before);
-                tab.session.cursor = out.new_cursor;
-                tab.session.clear_selection();
-            });
-        }
+        let doc_handle = tab.doc.clone();
+        doc_handle.edit(EditOrigin::User, |doc| {
+            let b_idx = ac
+                .trigger
+                .block_idx
+                .min(doc.block_count().saturating_sub(1));
+            let b_len = doc.block_text_len(b_idx);
+            let start = DocPos::new(b_idx, ac.trigger.replace_range.start.min(b_len));
+            let end = DocPos::new(b_idx, ac.trigger.replace_range.end.min(b_len));
+            let cursor_before = tab.session.cursor;
+            let out = doc.replace_range(start..end, &replacement, cursor_before);
+            tab.session.cursor = out.new_cursor;
+            tab.session.clear_selection();
+        });
 
         self.mark_document_dirty(tab_entry.doc_id);
         let mut tasks = Vec::new();
@@ -423,17 +421,15 @@ impl FolioApp {
         let Some(tab_entry) = self.workspace.active_tab_of(pane_id).cloned() else {
             return Task::none();
         };
-        let Some(tab_arc) = self.tab_models.get(&tab_entry.tab_id).cloned() else {
+        let Some(tab) = self.tab_models.get_mut(&tab_entry.tab_id) else {
             return Task::none();
         };
 
         let insertion = format!("[@{cite_key}]");
-        if let Ok(mut tab) = tab_arc.lock() {
-            let doc_handle = tab.doc.clone();
-            doc_handle.edit(EditOrigin::User, |doc| {
-                tab.session.insert_text(doc, &insertion);
-            });
-        }
+        let doc_handle = tab.doc.clone();
+        doc_handle.edit(EditOrigin::User, |doc| {
+            tab.session.insert_text(doc, &insertion);
+        });
         self.mark_document_dirty(tab_entry.doc_id);
         self.maybe_enrich_on_first_cite(cite_key)
     }
@@ -647,10 +643,7 @@ impl FolioApp {
     }
 
     pub(super) fn clamp_tab_models_for_doc(&mut self, doc_id: DocId, block_count_after: usize) {
-        for tab_arc in self.tab_models.values() {
-            let Ok(mut tab) = tab_arc.lock() else {
-                continue;
-            };
+        for tab in self.tab_models.values_mut() {
             if tab.doc_id != doc_id.0 {
                 continue;
             }
@@ -676,8 +669,7 @@ impl FolioApp {
         }
         if self.overlay.is_autocomplete()
             && self.active_doc_id() == Some(doc_id)
-            && let Some(tab_arc) = self.active_tab_model()
-            && let Ok(tab) = tab_arc.lock()
+            && let Some(tab) = self.active_tab_model()
         {
             let doc_handle = tab.doc.clone();
             let cur = tab.session.cursor;
@@ -708,8 +700,7 @@ impl FolioApp {
             return None;
         }
         let tab_entry = self.workspace.active_tab_of(pane_id)?;
-        let tab_arc = self.tab_models.get(&tab_entry.tab_id)?;
-        let tab = tab_arc.lock().ok()?;
+        let tab = self.tab_models.get(&tab_entry.tab_id)?;
         let block_gen = tab.doc.read(|doc| {
             (click_pos.block < doc.block_count()).then(|| doc.block(click_pos.block).generation)
         })?;
@@ -754,9 +745,7 @@ impl FolioApp {
         self.spelling.focused_issue_idx = Some(idx);
         self.spelling.focused_issue = Some((issue.block, issue.raw_range.clone()));
 
-        if let Some(tab_arc) = self.active_tab_model()
-            && let Ok(mut tab) = tab_arc.lock()
-        {
+        if let Some(tab) = self.active_tab_model_mut() {
             let doc_handle = tab.doc.clone();
             doc_handle.read(|doc| {
                 if issue.block < doc.block_count() {

@@ -670,7 +670,7 @@ pub enum Message {
 pub struct FolioApp {
     pub workspace: WorkspaceLayout,
     pub documents: HashMap<DocId, OpenDocument>,
-    pub tab_models: HashMap<TabId, Arc<Mutex<LiveTabModel>>>,
+    pub tab_models: HashMap<TabId, LiveTabModel>,
     pub(super) next_doc_id: u64,
     pub services: Arc<SharedRenderServices>,
 
@@ -810,10 +810,24 @@ fn build_render_services(init: RenderServicesInit<'_>) -> Arc<SharedRenderServic
     init.index_hub
         .register(Arc::clone(&height_worker) as Arc<dyn DocIndexSubscriber>);
 
-    let layout_epoch_tx = init.worker_events_tx;
-    let on_layout_epoch = RwLock::new(Some(Arc::new(move |epoch| {
-        let _ = layout_epoch_tx.send(WorkerEvent::LayoutEpochChanged { epoch });
-    }) as crate::doc_widget::LayoutEpochCallback));
+    let widget_event_tx = init.worker_events_tx;
+    let on_widget_event = RwLock::new(Some(Arc::new(move |ev| {
+        let worker_ev = match ev {
+            crate::doc_widget::DocumentWidgetEvent::FrameGeometryReady(geom) => {
+                WorkerEvent::FrameGeometryReady(geom)
+            }
+            crate::doc_widget::DocumentWidgetEvent::PaneViewportSized {
+                tab_id,
+                width,
+                height,
+            } => WorkerEvent::PaneViewportSized {
+                tab_id,
+                width,
+                height,
+            },
+        };
+        let _ = widget_event_tx.send(worker_ev);
+    }) as crate::doc_widget::WidgetEventCallback));
 
     Arc::new(SharedRenderServices {
         index_hub: init.index_hub,
@@ -836,14 +850,14 @@ fn build_render_services(init: RenderServicesInit<'_>) -> Arc<SharedRenderServic
         search_cache,
         search_worker,
         search_highlights: ArcSwap::from_pointee(SearchHighlightOverlay::default()),
-        on_layout_epoch,
+        on_widget_event,
     })
 }
 
 struct InitialDocumentBundle {
     workspace: WorkspaceLayout,
     documents: HashMap<DocId, OpenDocument>,
-    tab_models: HashMap<TabId, Arc<Mutex<LiveTabModel>>>,
+    tab_models: HashMap<TabId, LiveTabModel>,
     first_doc_id: DocId,
     first_recent_path: Option<PathBuf>,
     next_doc_id: u64,
@@ -919,11 +933,7 @@ fn build_initial_document(
     );
     tab_models.insert(
         first_tab_id,
-        Arc::new(Mutex::new(LiveTabModel::new(
-            first_doc_id.0,
-            shared_doc,
-            settings.keymap_mode,
-        ))),
+        LiveTabModel::new(first_doc_id.0, shared_doc, settings.keymap_mode),
     );
 
     InitialDocumentBundle {

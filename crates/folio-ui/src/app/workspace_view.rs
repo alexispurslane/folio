@@ -21,7 +21,7 @@ use iced::widget::{
 };
 use iced::{Alignment, Background, Border, Color, Element, Length, Shadow, Vector, mouse};
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 impl FolioApp {
     pub(super) fn view_pane_node<'a>(
@@ -111,13 +111,17 @@ impl FolioApp {
             };
 
         let active_entry = tabs.get(active_tab);
-        let active_tab_arc = active_entry.and_then(|e| self.tab_models.get(&e.tab_id));
-        let canvas =
-            self.view_pane_document_canvas(pane_id, is_focused, is_recessed, active_tab_arc);
+        let active_tab_model = active_entry.and_then(|e| self.tab_models.get(&e.tab_id));
+        let canvas = self.view_pane_document_canvas(
+            pane_id,
+            is_focused,
+            is_recessed,
+            active_entry.and_then(|e| self.tab_models.get(&e.tab_id).map(|t| (e.tab_id, t))),
+        );
         let mut media_stack = stack![canvas];
 
-        let (visible_images, visible_videos) = active_tab_arc
-            .map(|arc| self.visible_media_for_tab(arc))
+        let (visible_images, visible_videos) = active_tab_model
+            .map(|tab| self.visible_media_for_tab(tab))
             .unwrap_or_default();
         for img_rect in &visible_images {
             if let Some(cached) = self.media.image_cache.get(&img_rect.path) {
@@ -147,9 +151,9 @@ impl FolioApp {
             }
         }
 
-        let metadata_layer: Element<'_, Message> = if let (Some(entry), Some(tab_arc)) =
-            (active_entry, active_tab_arc)
-            && let Some((meta_rect, _)) = self.visible_metadata_for_tab(tab_arc)
+        let metadata_layer: Element<'_, Message> = if let (Some(entry), Some(tab)) =
+            (active_entry, active_tab_model)
+            && let Some((meta_rect, _)) = self.visible_metadata_for_tab(tab)
         {
             let meta_widget = self.view_metadata_form_overlay(pane_id, entry.doc_id, &meta_rect);
             UnclampedPin::new(
@@ -170,18 +174,18 @@ impl FolioApp {
         let mut hover_stack = stack![empty_stack_slot()];
         for overlay in self.view_pane_hover_chrome(
             pane_id,
-            active_tab_arc,
+            active_tab_model,
             &visible_images,
             &visible_videos,
         ) {
             hover_stack = hover_stack.push(overlay);
         }
-        if let Some(gripper) = self.view_pane_drag_gripper(pane_id, active_tab_arc) {
+        if let Some(gripper) = self.view_pane_drag_gripper(pane_id, active_tab_model) {
             hover_stack = hover_stack.push(gripper);
         }
 
-        let margin_comments_layer = self.view_pane_margin_comments(pane_id, active_tab_arc);
-        let popups_stack = self.view_pane_popups(pane_id, active_entry, active_tab_arc);
+        let margin_comments_layer = self.view_pane_margin_comments(pane_id, active_tab_model);
+        let popups_stack = self.view_pane_popups(pane_id, active_entry, active_tab_model);
         let layers = stack![
             media_stack.width(Length::Fill).height(Length::Fill),
             metadata_layer,
@@ -256,11 +260,10 @@ impl FolioApp {
     fn view_pane_margin_comments<'a>(
         &'a self,
         pane_id: PaneId,
-        active_tab_arc: Option<&'a Arc<Mutex<LiveTabModel>>>,
+        active_tab: Option<&'a LiveTabModel>,
     ) -> Element<'a, Message> {
         let (vp_w_pane, vp_h_pane, comment_anchors): (f32, f32, Vec<VisibleCommentAnchor>) =
-            active_tab_arc
-                .and_then(|arc| arc.lock().ok())
+            active_tab
                 .map(|t| {
                     let vw = t.last_viewport_width;
                     let vh = t.last_viewport_height;
@@ -296,12 +299,12 @@ impl FolioApp {
         pane_id: PaneId,
         is_focused: bool,
         is_recessed: bool,
-        active_tab_arc: Option<&'a Arc<Mutex<LiveTabModel>>>,
+        active_tab: Option<(crate::workspace::TabId, &'a LiveTabModel)>,
     ) -> Element<'a, Message> {
         let drag_for_pane = self.drag.as_block().filter(|d| d.pane_id == pane_id);
         let modal_open = self.overlay.blocks_editor_keyboard();
 
-        let Some(tab_arc) = active_tab_arc else {
+        let Some((tab_id, tab)) = active_tab else {
             return container(text("No open document"))
                 .width(Length::Fill)
                 .height(Length::Fill)
@@ -328,7 +331,7 @@ impl FolioApp {
             focused_spell_issue: is_focused
                 .then(|| self.spelling.focused_issue.clone())
                 .flatten(),
-            tab: Arc::clone(tab_arc),
+            view: tab.view_snapshot(tab_id.0),
             services: Arc::clone(&self.services),
             theme: self.settings.theme,
             typo: self.typo.clone(),
@@ -342,7 +345,7 @@ impl FolioApp {
     fn view_pane_hover_chrome<'a>(
         &'a self,
         pane_id: PaneId,
-        active_tab_arc: Option<&'a Arc<Mutex<LiveTabModel>>>,
+        active_tab: Option<&'a LiveTabModel>,
         visible_images: &[VisibleImageRect],
         visible_videos: &[VisibleVideoRect],
     ) -> Vec<Element<'a, Message>> {
@@ -358,8 +361,7 @@ impl FolioApp {
         if hp != pane_id {
             return out;
         }
-        let (br, first_bib_rect, vp_h) = active_tab_arc
-            .and_then(|arc| arc.lock().ok())
+        let (br, first_bib_rect, vp_h) = active_tab
             .map(|t| {
                 let found = t
                     .visible_blocks
@@ -516,13 +518,11 @@ impl FolioApp {
         &'a self,
         pane_id: PaneId,
         active_entry: Option<&'a TabEntry>,
-        active_tab_arc: Option<&'a Arc<Mutex<LiveTabModel>>>,
+        active_tab: Option<&'a LiveTabModel>,
     ) -> Element<'a, Message> {
-        let (vp_w, vp_h) = active_tab_arc
-            .and_then(|arc| arc.lock().ok())
-            .map_or((1200.0, 800.0), |t| {
-                (t.last_viewport_width, t.last_viewport_height)
-            });
+        let (vp_w, vp_h) = active_tab.map_or((1200.0, 800.0), |t| {
+            (t.last_viewport_width, t.last_viewport_height)
+        });
 
         let citation_slot = if !self.drag.is_active()
             && !self.overlay.blocks_hover_chrome()
@@ -563,7 +563,7 @@ impl FolioApp {
             empty_stack_slot()
         };
 
-        let block_menu_slot = self.view_block_menu_slot(pane_id, active_tab_arc, vp_w, vp_h);
+        let block_menu_slot = self.view_block_menu_slot(pane_id, active_tab, vp_w, vp_h);
 
         let block_export_slot = if let Some(menu) = self.overlay.as_block_export_menu()
             && menu.pane_id == pane_id
@@ -605,14 +605,14 @@ impl FolioApp {
             && ed.pane_id == pane_id
         {
             let anchor_xy = comment_editor_anchor_xy(
-                active_tab_arc,
+                active_tab,
                 ed.block_id,
                 ed.block_idx,
                 &self.typo,
                 vp_w,
             );
             let chain_entries =
-                collect_chain_entries_for_editor(active_tab_arc, ed.block_id, ed.flags);
+                collect_chain_entries_for_editor(active_tab, ed.block_id, ed.flags);
             stack![
                 dismiss_backdrop(),
                 self.view_margin_comment_editor(
@@ -644,7 +644,7 @@ impl FolioApp {
     fn view_block_menu_slot<'a>(
         &'a self,
         pane_id: PaneId,
-        active_tab_arc: Option<&'a Arc<Mutex<LiveTabModel>>>,
+        active_tab: Option<&'a LiveTabModel>,
         vp_w: f32,
         vp_h: f32,
     ) -> Element<'a, Message> {
@@ -655,7 +655,7 @@ impl FolioApp {
             return empty_stack_slot();
         }
         let (selected_count, uniform_type, flags, todo_comment_count, critique_comment_count) =
-            block_menu_selection_summary(active_tab_arc, menu.block_idx);
+            block_menu_selection_summary(active_tab, menu.block_idx);
         let menu_w = (vp_w - 16.0).clamp(180.0, 316.0);
         let min_menu_x = if vp_w >= 376.0 { 44.0 } else { 8.0 };
         let px = menu.x.clamp(min_menu_x, (vp_w - menu_w - 8.0).max(min_menu_x));
@@ -690,7 +690,7 @@ impl FolioApp {
     fn view_pane_drag_gripper<'a>(
         &'a self,
         pane_id: PaneId,
-        active_tab_arc: Option<&'a Arc<Mutex<LiveTabModel>>>,
+        active_tab: Option<&'a LiveTabModel>,
     ) -> Option<Element<'a, Message>> {
         if self.drag.is_active() || self.overlay.blocks_drag_gripper() {
             return None;
@@ -699,16 +699,14 @@ impl FolioApp {
         if hp != pane_id {
             return None;
         }
-        let (br, is_selected) = active_tab_arc
-            .and_then(|arc| arc.lock().ok())
-            .and_then(|t| {
-                resolve_gripper_target(
-                    cached_br,
-                    &t.visible_blocks,
-                    &t.selected_blocks,
-                    self.input.shift_held,
-                )
-            })?;
+        let (br, is_selected) = active_tab.and_then(|t| {
+            resolve_gripper_target(
+                cached_br,
+                &t.visible_blocks,
+                &t.selected_blocks,
+                self.input.shift_held,
+            )
+        })?;
         let p = self.settings.theme.palette();
         let grip_x = (br.x - 32.0).max(4.0);
         let grip_y = br.grip_y.max(4.0);
@@ -859,15 +857,13 @@ fn dismiss_backdrop<'a>() -> Element<'a, Message> {
 }
 
 fn comment_editor_anchor_xy(
-    active_tab_arc: Option<&Arc<Mutex<LiveTabModel>>>,
+    active_tab: Option<&LiveTabModel>,
     block_id: u64,
     hint_idx: usize,
     typo: &folio_typo::TypographyConfig,
     vp_w: f32,
 ) -> (f32, f32) {
-    if let Some(tab_arc) = active_tab_arc
-        && let Ok(t) = tab_arc.lock()
-    {
+    if let Some(t) = active_tab {
         let resolved_idx = t
             .doc
             .read(|d| d.block_index_by_id(block_id, Some(hint_idx)))
@@ -888,14 +884,11 @@ fn comment_editor_anchor_xy(
 }
 
 fn collect_chain_entries_for_editor(
-    active_tab_arc: Option<&Arc<Mutex<LiveTabModel>>>,
+    active_tab: Option<&LiveTabModel>,
     block_id: u64,
     flags: folio_core::BlockFlags,
 ) -> Vec<(usize, folio_core::BlockComment)> {
-    let Some(tab_arc) = active_tab_arc else {
-        return Vec::new();
-    };
-    let Ok(t) = tab_arc.lock() else {
+    let Some(t) = active_tab else {
         return Vec::new();
     };
     t.doc.read(|d| {
@@ -910,19 +903,10 @@ fn collect_chain_entries_for_editor(
 }
 
 fn block_menu_selection_summary(
-    active_tab_arc: Option<&Arc<Mutex<LiveTabModel>>>,
+    active_tab: Option<&LiveTabModel>,
     fallback_block: usize,
 ) -> (usize, Option<BlockType>, folio_core::BlockFlags, usize, usize) {
-    let Some(tab_arc) = active_tab_arc else {
-        return (
-            1,
-            Some(BlockType::Text),
-            folio_core::BlockFlags::EMPTY,
-            0,
-            0,
-        );
-    };
-    let Ok(t) = tab_arc.lock() else {
+    let Some(t) = active_tab else {
         return (
             1,
             Some(BlockType::Text),

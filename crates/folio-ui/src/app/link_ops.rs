@@ -76,8 +76,7 @@ impl FolioApp {
     ) -> Task<Message> {
         self.hover.link = None;
         if let Some(tab_id) = self.workspace.active_tab_of(pane_id).map(|t| t.tab_id)
-            && let Some(tab_arc) = self.tab_models.get(&tab_id)
-            && let Ok(mut tab) = tab_arc.lock()
+            && let Some(tab) = self.tab_models.get_mut(&tab_id)
         {
             tab.hovered_link = None;
         }

@@ -15,6 +15,7 @@ use folio_core::{DocPos, KeyStroke};
 use iced::Task;
 use iced::keyboard;
 use iced::mouse;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 impl FolioApp {
@@ -168,8 +169,8 @@ impl FolioApp {
         hovered: Option<crate::render_list::VisibleBlockRect>,
         pointer_window_y: f32,
     ) -> Task<Message> {
-        if let Some((_, tab_arc)) = self.active_tab_entry_and_model(pid)
-            && let Ok(mut tab) = tab_arc.lock()
+        if let Some(tab_id) = self.workspace.active_tab_of(pid).map(|t| t.tab_id)
+            && let Some(tab) = self.tab_models.get_mut(&tab_id)
         {
             tab.hovered_block = hovered.map(|r| r.block_idx);
             if pointer_window_y > 0.0 {
@@ -187,8 +188,8 @@ impl FolioApp {
         pid: PaneId,
         hovered: Option<crate::render_list::VisibleCitationRect>,
     ) -> Task<Message> {
-        if let Some((_, tab_arc)) = self.active_tab_entry_and_model(pid)
-            && let Ok(mut tab) = tab_arc.lock()
+        if let Some(tab_id) = self.workspace.active_tab_of(pid).map(|t| t.tab_id)
+            && let Some(tab) = self.tab_models.get_mut(&tab_id)
         {
             tab.hovered_citation = hovered.clone();
         }
@@ -200,8 +201,8 @@ impl FolioApp {
         pid: PaneId,
         target: Option<String>,
     ) -> Task<Message> {
-        if let Some((_, tab_arc)) = self.active_tab_entry_and_model(pid)
-            && let Ok(mut tab) = tab_arc.lock()
+        if let Some(tab_id) = self.workspace.active_tab_of(pid).map(|t| t.tab_id)
+            && let Some(tab) = self.tab_models.get_mut(&tab_id)
         {
             tab.hovered_link = target.clone();
         }
@@ -247,12 +248,12 @@ impl FolioApp {
     }
 
     fn set_tab_modifiers(
-        &self,
+        &mut self,
         pane_id: PaneId,
         modifiers: keyboard::Modifiers,
     ) -> Task<Message> {
-        if let Some((_, tab_arc)) = self.active_tab_entry_and_model(pane_id)
-            && let Ok(mut tab) = tab_arc.lock()
+        if let Some(tab_id) = self.workspace.active_tab_of(pane_id).map(|t| t.tab_id)
+            && let Some(tab) = self.tab_models.get_mut(&tab_id)
         {
             tab.current_modifiers = modifiers;
         }
@@ -279,16 +280,16 @@ impl FolioApp {
     ) -> Task<Message> {
         if width >= 1.0
             && height >= 1.0
-            && let Some((_, tab_arc)) = self.active_tab_entry_and_model(pane_id)
-            && let Ok(mut tab) = tab_arc.lock()
+            && let Some(tab_id) = self.workspace.active_tab_of(pane_id).map(|t| t.tab_id)
+            && let Some(tab) = self.tab_models.get_mut(&tab_id)
         {
             let size_changed = (tab.last_viewport_width - width).abs() > 0.5
                 || (tab.last_viewport_height - height).abs() > 0.5;
             if size_changed {
                 tab.last_viewport_width = width;
                 tab.last_viewport_height = height;
-                tab.visible_images.clear();
-                tab.visible_videos.clear();
+                tab.visible_images = Arc::from([]);
+                tab.visible_videos = Arc::from([]);
                 tab.visible_metadata = None;
             }
             tab.last_synced_images_epoch = tab.images_layout_epoch;
@@ -304,15 +305,13 @@ impl FolioApp {
         delta: mouse::ScrollDelta,
         viewport_height: f32,
     ) -> Task<Message> {
-        let Some((_, tab_arc)) = self.active_tab_entry_and_model(pane_id) else {
+        let Some(tab_id) = self.workspace.active_tab_of(pane_id).map(|t| t.tab_id) else {
             return Task::none();
         };
-        let outcome = {
-            let Ok(mut tab) = tab_arc.lock() else {
-                return Task::none();
-            };
-            apply_wheel_scroll(&mut tab, delta, viewport_height, &self.services)
+        let Some(tab) = self.tab_models.get_mut(&tab_id) else {
+            return Task::none();
         };
+        let outcome = apply_wheel_scroll(tab, delta, viewport_height, &self.services);
         if outcome.cleared.block && !self.drag.is_active() && !self.overlay.blocks_drag_gripper() {
             self.hover.block = None;
         }
@@ -327,20 +326,6 @@ impl FolioApp {
             self.recenter_convergence_for_viewport();
         }
         Task::none()
-    }
-
-    fn pointer_env(&self, pane_id: PaneId) -> PointerEnv<'_> {
-        let autocomplete_open = self
-            .overlay
-            .as_autocomplete()
-            .is_some_and(|a| a.pane_id == pane_id);
-        PointerEnv {
-            services: &self.services,
-            typo: &self.typo,
-            spellcheck_enabled: self.settings.spellcheck_enabled,
-            autocomplete_open,
-            typewriter_scroll: self.settings.typewriter_scroll,
-        }
     }
 
     fn focus_pane_on_press(&mut self, pane_id: PaneId, dismiss_popups: bool) -> Task<Message> {
@@ -366,6 +351,27 @@ impl FolioApp {
         }
     }
 
+    fn with_pane_pointer_env<R>(
+        &mut self,
+        pane_id: PaneId,
+        f: impl FnOnce(&mut crate::doc_widget::LiveTabModel, &PointerEnv<'_>) -> R,
+    ) -> Option<R> {
+        let tab_id = self.workspace.active_tab_of(pane_id)?.tab_id;
+        let autocomplete_open = self
+            .overlay
+            .as_autocomplete()
+            .is_some_and(|a| a.pane_id == pane_id);
+        let env = PointerEnv {
+            services: &self.services,
+            typo: &self.typo,
+            spellcheck_enabled: self.settings.spellcheck_enabled,
+            autocomplete_open,
+            typewriter_scroll: self.settings.typewriter_scroll,
+        };
+        let tab = self.tab_models.get_mut(&tab_id)?;
+        Some(f(tab, &env))
+    }
+
     fn handle_left_pressed_signal(
         &mut self,
         pane_id: PaneId,
@@ -375,15 +381,10 @@ impl FolioApp {
     ) -> Task<Message> {
         let focus_task = self.focus_pane_on_press(pane_id, true);
 
-        let Some((_, tab_arc)) = self.active_tab_entry_and_model(pane_id) else {
+        let Some(outcome) = self.with_pane_pointer_env(pane_id, |tab, env| {
+            apply_left_press(tab, local_x, local_y, viewport_width, env)
+        }) else {
             return focus_task;
-        };
-        let env = self.pointer_env(pane_id);
-        let outcome = {
-            let Ok(mut tab) = tab_arc.lock() else {
-                return focus_task;
-            };
-            apply_left_press(&mut tab, local_x, local_y, viewport_width, &env)
         };
         if outcome.cleared_citation_hover {
             self.hover.citation = None;
@@ -402,15 +403,10 @@ impl FolioApp {
         pane_id: PaneId,
         drag: PointerDragEvent,
     ) -> Task<Message> {
-        let Some((_, tab_arc)) = self.active_tab_entry_and_model(pane_id) else {
+        let Some(scrolled) = self.with_pane_pointer_env(pane_id, |tab, env| {
+            apply_drag_move(tab, drag, env)
+        }) else {
             return Task::none();
-        };
-        let env = self.pointer_env(pane_id);
-        let scrolled = {
-            let Ok(mut tab) = tab_arc.lock() else {
-                return Task::none();
-            };
-            apply_drag_move(&mut tab, drag, &env)
         };
         if scrolled {
             self.ensure_visible_images_loaded();
@@ -423,15 +419,13 @@ impl FolioApp {
         if self.drag.as_block().is_some() {
             return self.update(Message::BlockDragRelease);
         }
-        let Some((_, tab_arc)) = self.active_tab_entry_and_model(pane_id) else {
+        let Some(tab_id) = self.workspace.active_tab_of(pane_id).map(|t| t.tab_id) else {
             return Task::none();
         };
-        let outcome = {
-            let Ok(mut tab) = tab_arc.lock() else {
-                return Task::none();
-            };
-            finish_drag_selection(&mut tab)
+        let Some(tab) = self.tab_models.get_mut(&tab_id) else {
+            return Task::none();
         };
+        let outcome = finish_drag_selection(tab);
         match outcome {
             LeftReleaseOutcome::LinkActivated(target) => {
                 self.handle_link_activated(pane_id, &target)
@@ -456,15 +450,10 @@ impl FolioApp {
     ) -> Task<Message> {
         let focus_task = self.focus_pane_on_press(pane_id, false);
 
-        let Some((_, tab_arc)) = self.active_tab_entry_and_model(pane_id) else {
+        let Some((has_selection, click_pos)) = self.with_pane_pointer_env(pane_id, |tab, env| {
+            apply_right_press(tab, local.x, local.y, viewport_width, env)
+        }) else {
             return focus_task;
-        };
-        let env = self.pointer_env(pane_id);
-        let (has_selection, click_pos) = {
-            let Ok(mut tab) = tab_arc.lock() else {
-                return focus_task;
-            };
-            apply_right_press(&mut tab, local.x, local.y, viewport_width, &env)
         };
         let menu_task =
             self.handle_context_menu_requested(pane_id, window_pos, has_selection, click_pos);
@@ -472,15 +461,14 @@ impl FolioApp {
     }
 
     fn handle_accept_word_ghost_signal(&mut self, pane_id: PaneId) -> Task<Message> {
-        let Some((_, tab_arc)) = self.active_tab_entry_and_model(pane_id) else {
+        let Some(tab_id) = self.workspace.active_tab_of(pane_id).map(|t| t.tab_id) else {
             return Task::none();
         };
-        let mutation = {
-            let Ok(mut tab) = tab_arc.lock() else {
-                return Task::none();
-            };
-            accept_active_word_ghost_in_tab(&mut tab, &self.services, self.settings.typewriter_scroll)
+        let Some(tab) = self.tab_models.get_mut(&tab_id) else {
+            return Task::none();
         };
+        let mutation =
+            accept_active_word_ghost_in_tab(tab, &self.services, self.settings.typewriter_scroll);
         if let Some(m) = mutation {
             return self.handle_document_mutated(DocId(m.doc_id), m.word_count, m.block_count);
         }
@@ -488,18 +476,13 @@ impl FolioApp {
     }
 
     fn handle_ime_signal(&mut self, pane_id: PaneId, event: DocumentImeEvent) -> Task<Message> {
-        let Some((_, tab_arc)) = self.active_tab_entry_and_model(pane_id) else {
-            return Task::none();
-        };
-        let env = self.pointer_env(pane_id);
-        let ac_open = env.autocomplete_open;
-        let outcome = {
-            let Ok(mut tab) = tab_arc.lock() else {
-                return Task::none();
-            };
-            apply_ime_event(&mut tab, event, &env)
-        };
-        let Some(commit) = outcome else {
+        let ac_open = self
+            .overlay
+            .as_autocomplete()
+            .is_some_and(|a| a.pane_id == pane_id);
+        let Some(Some(commit)) =
+            self.with_pane_pointer_env(pane_id, |tab, env| apply_ime_event(tab, event, env))
+        else {
             return Task::none();
         };
         let mut tasks = Vec::new();
@@ -524,29 +507,27 @@ impl FolioApp {
         stroke: KeyStroke,
         external_clipboard: Option<String>,
     ) -> Task<Message> {
-        let Some((_, tab_arc)) = self.active_tab_entry_and_model(pane_id) else {
+        let Some(tab_id) = self.workspace.active_tab_of(pane_id).map(|t| t.tab_id) else {
             return Task::none();
         };
         let ac_open = self
             .overlay
             .as_autocomplete()
             .is_some_and(|a| a.pane_id == pane_id);
-        let result = {
-            let Ok(mut tab) = tab_arc.lock() else {
-                return Task::none();
-            };
-            let mut env = KeyStrokeEnv {
-                services: &self.services,
-                typo: &self.typo,
-                viewport_width: tab.last_viewport_width,
-                autocomplete_open: ac_open,
-                spellcheck_enabled: self.settings.spellcheck_enabled,
-                typewriter_scroll: self.settings.typewriter_scroll,
-                external_clipboard,
-                clipboard_write: None,
-            };
-            execute_key_stroke(&mut tab, stroke, &mut env)
+        let Some(tab) = self.tab_models.get_mut(&tab_id) else {
+            return Task::none();
         };
+        let mut env = KeyStrokeEnv {
+            services: &self.services,
+            typo: &self.typo,
+            viewport_width: tab.last_viewport_width,
+            autocomplete_open: ac_open,
+            spellcheck_enabled: self.settings.spellcheck_enabled,
+            typewriter_scroll: self.settings.typewriter_scroll,
+            external_clipboard,
+            clipboard_write: None,
+        };
+        let result = execute_key_stroke(tab, stroke, &mut env);
         match result {
             KeyStrokeResult::IsearchHandled { isearch_query } => {
                 self.input.active_prefix = None;
@@ -639,7 +620,6 @@ impl FolioApp {
             .workspace
             .active_tab_of(pid)
             .and_then(|e| self.tab_models.get(&e.tab_id))
-            .and_then(|arc| arc.lock().ok())
             .and_then(|t| {
                 t.visible_blocks
                     .iter()

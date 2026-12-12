@@ -71,7 +71,7 @@ pub(crate) fn apply_left_press(
     let pos = iced::Point::new(local_x, local_y);
     let cleared_citation_hover = tab.hovered_citation.take().is_some();
     let link_hit = (!tab.current_modifiers.shift())
-        .then(|| find_hovered_link(tab, pos))
+        .then(|| find_hovered_link(&tab.visible_links, pos))
         .flatten();
     if let Some(rect) = link_hit {
         tab.pending_link_click = Some((rect, pos));
@@ -383,25 +383,55 @@ impl LiveTabModel {
         if applied_dy.abs() <= 0.01 {
             return false;
         }
-        for img in &mut self.visible_images {
-            img.y -= applied_dy;
-        }
-        for vid in &mut self.visible_videos {
-            vid.y -= applied_dy;
-        }
+        self.visible_images = self
+            .visible_images
+            .iter()
+            .map(|img| {
+                let mut next = img.clone();
+                next.y -= applied_dy;
+                next
+            })
+            .collect();
+        self.visible_videos = self
+            .visible_videos
+            .iter()
+            .map(|vid| {
+                let mut next = vid.clone();
+                next.y -= applied_dy;
+                next
+            })
+            .collect();
         if let Some(ref mut meta) = self.visible_metadata {
             meta.y -= applied_dy;
         }
-        for br in &mut self.visible_blocks {
-            br.y -= applied_dy;
-            br.grip_y -= applied_dy;
-        }
-        for cit in &mut self.visible_citations {
-            cit.y -= applied_dy;
-        }
-        for link in &mut self.visible_links {
-            link.y -= applied_dy;
-        }
+        self.visible_blocks = self
+            .visible_blocks
+            .iter()
+            .map(|&br| {
+                let mut next = br;
+                next.y -= applied_dy;
+                next.grip_y -= applied_dy;
+                next
+            })
+            .collect();
+        self.visible_citations = self
+            .visible_citations
+            .iter()
+            .map(|cit| {
+                let mut next = cit.clone();
+                next.y -= applied_dy;
+                next
+            })
+            .collect();
+        self.visible_links = self
+            .visible_links
+            .iter()
+            .map(|link| {
+                let mut next = link.clone();
+                next.y -= applied_dy;
+                next
+            })
+            .collect();
         true
     }
 }

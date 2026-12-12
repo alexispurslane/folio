@@ -60,17 +60,19 @@ pub use spell_minimap::{
 };
 
 pub use doc_widget::{
-    DocumentImeEvent, DocumentSignal, DocumentWidget, DocumentWidgetFlags, LiveTabModel,
-    SharedRenderServices, UnclampedPin,
+    DocumentImeEvent, DocumentSignal, DocumentViewSnapshot, DocumentWidget, DocumentWidgetEvent,
+    DocumentWidgetFlags, FrameGeometryUpdate, LiveTabModel, SharedRenderServices, UnclampedPin,
+    WidgetEventCallback,
 };
 pub use render_list::{
     BlockQuadStyleKey, CachedBlockQuads, CitationFrameCtx, DOCUMENT_TOP_PADDING_PX,
-    DocumentFrameParams, FocusDimmingMode, FrameRenderResources, GpuQuad, LocalCitationRect,
-    LocalLinkRect, PANE_HEADER_SLOT_HEIGHT_PX, PaneSurface, PreparedDocumentFrame,
-    SearchHighlightOverlay, SearchHighlightSpan, SpellFrameParams, UiBlockCache, VisibleBlockRect,
-    VisibleCitationRect, VisibleImageRect, VisibleLinkRect, VisibleMetadataRect, VisibleVideoRect,
-    build_document_frame, build_document_frame_from_snapshot, build_document_frame_with_citations,
-    citation_popup_rect, compute_image_display_rect, resolve_gripper_target,
+    DocumentFrameParams, FocusDimmingMode, FrameCursorState, FrameRenderResources, GpuQuad,
+    LocalCitationRect, LocalLinkRect, PANE_HEADER_SLOT_HEIGHT_PX, PaneSurface,
+    PreparedDocumentFrame, SearchHighlightOverlay, SearchHighlightSpan, SpellFrameParams,
+    UiBlockCache, VisibleBlockRect, VisibleCitationRect, VisibleImageRect, VisibleLinkRect,
+    VisibleMetadataRect, VisibleVideoRect, build_document_frame,
+    build_document_frame_from_snapshot, build_document_frame_with_citations, citation_popup_rect,
+    compute_image_display_rect, resolve_gripper_target,
 };
 pub use search_worker::{
     BlockMatchRun, ReadyReplaceAllBatch, ReplaceAllRequest, SYNC_SEARCH_BLOCK_THRESHOLD,

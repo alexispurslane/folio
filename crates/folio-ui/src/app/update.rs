@@ -10,20 +10,19 @@ use crate::doc_widget::LiveTabModel;
 use crate::render_list::FocusDimmingMode;
 use crate::settings::DocumentCitationSettings;
 use crate::theme::PaperTheme;
-use crate::workspace::{DocId, DropZone};
+use crate::workspace::{DocId, DropZone, TabId};
 use folio_core::{DocPos, DocumentBuffer, KeymapMode};
 use folio_typo::ArticleFont;
 use iced::widget::image;
 use iced::{Task, window};
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
 
-type ScrollAnchorList = Vec<(Arc<Mutex<LiveTabModel>>, usize, f64)>;
+type ScrollAnchorList = Vec<(TabId, usize, f64)>;
 
 fn capture_doc_scroll_anchors(
-    tab_models: &HashMap<crate::workspace::TabId, Arc<Mutex<LiveTabModel>>>,
-    doc_id: DocId,
+    doc_tabs: &[(TabId, f64)],
     buf: &DocumentBuffer,
 ) -> ScrollAnchorList {
     let mut anchors = Vec::new();
@@ -31,35 +30,29 @@ fn capture_doc_scroll_anchors(
     if count == 0 {
         return anchors;
     }
-    for tab_arc in tab_models.values() {
-        let Ok(tab) = tab_arc.lock() else {
-            continue;
-        };
-        if tab.doc_id != doc_id.0 {
-            continue;
-        }
+    for &(tab_id, scroll_y) in doc_tabs {
         let anchor_blk = buf
             .block_at_y(
-                (tab.scroll_y - f64::from(crate::render_list::DOCUMENT_TOP_PADDING_PX)).max(0.0),
+                (scroll_y - f64::from(crate::render_list::DOCUMENT_TOP_PADDING_PX)).max(0.0),
             )
             .min(count - 1);
-        anchors.push((
-            Arc::clone(tab_arc),
-            anchor_blk,
-            buf.block_y_offset(anchor_blk),
-        ));
+        anchors.push((tab_id, anchor_blk, buf.block_y_offset(anchor_blk)));
     }
     anchors
 }
 
-fn restore_doc_scroll_anchors(buf: &DocumentBuffer, anchors: ScrollAnchorList) {
+fn restore_doc_scroll_anchors(
+    tab_models: &mut HashMap<TabId, LiveTabModel>,
+    buf: &DocumentBuffer,
+    anchors: ScrollAnchorList,
+) {
     let total_h = buf.total_height();
     let count = buf.block_count();
-    for (tab_arc, anchor_blk, old_y) in anchors {
+    for (tab_id, anchor_blk, old_y) in anchors {
         if anchor_blk >= count {
             continue;
         }
-        let Ok(mut tab) = tab_arc.lock() else {
+        let Some(tab) = tab_models.get_mut(&tab_id) else {
             continue;
         };
         let new_y = buf.block_y_offset(anchor_blk);
@@ -282,11 +275,17 @@ impl FolioApp {
             let Some(doc_handle) = self.documents.get(&doc_id).map(|open| open.doc.clone()) else {
                 continue;
             };
-            let tab_models = &self.tab_models;
+            let doc_tabs: Vec<(TabId, f64)> = self
+                .tab_models
+                .iter()
+                .filter(|(_, tab)| tab.doc_id == doc_id.0)
+                .map(|(&tab_id, tab)| (tab_id, tab.scroll_y))
+                .collect();
+            let tab_models = &mut self.tab_models;
             let outcome = doc_handle.apply_writeback_observed(
                 wb,
-                |buf| capture_doc_scroll_anchors(tab_models, doc_id, buf),
-                restore_doc_scroll_anchors,
+                |buf| capture_doc_scroll_anchors(&doc_tabs, buf),
+                |buf, anchors| restore_doc_scroll_anchors(tab_models, buf, anchors),
             );
 
             if outcome.changed && outcome.origin == folio_core::EditOrigin::DerivedBibliography {
@@ -373,12 +372,30 @@ impl FolioApp {
                     .insert(domain, image::Handle::from_bytes(bytes));
                 Task::none()
             }
-            WorkerEvent::LayoutEpochChanged { epoch } => {
-                if epoch != self.media.last_images_epoch {
+            WorkerEvent::FrameGeometryReady(geom) => {
+                let tab_id = TabId(geom.tab_id);
+                let new_epoch = self
+                    .tab_models
+                    .get_mut(&tab_id)
+                    .and_then(|tab| tab.apply_frame_geometry(*geom).then_some(tab.images_layout_epoch));
+                if let Some(epoch) = new_epoch
+                    && epoch != self.media.last_images_epoch
+                {
                     self.media.last_images_epoch = epoch;
                     if self.settings.panels.outline_open {
                         self.refresh_active_doc_map();
                     }
+                }
+                Task::none()
+            }
+            WorkerEvent::PaneViewportSized {
+                tab_id,
+                width,
+                height,
+            } => {
+                if let Some(tab) = self.tab_models.get_mut(&TabId(tab_id)) {
+                    tab.last_viewport_width = width;
+                    tab.last_viewport_height = height;
                 }
                 Task::none()
             }
@@ -395,11 +412,7 @@ impl FolioApp {
                 if let Some(tab_id) = self.workspace.open_tab_in_pane(pane_id, doc_id, title) {
                     self.tab_models.insert(
                         tab_id,
-                        Arc::new(Mutex::new(LiveTabModel::new(
-                            doc_id.0,
-                            doc_handle,
-                            self.settings.keymap_mode,
-                        ))),
+                        LiveTabModel::new(doc_id.0, doc_handle, self.settings.keymap_mode),
                     );
                 }
                 self.workspace.focused_pane = pane_id;
@@ -418,7 +431,7 @@ impl FolioApp {
                     let still_open = self
                         .tab_models
                         .values()
-                        .any(|t| t.lock().is_ok_and(|tab| tab.doc_id == removed.doc_id.0));
+                        .any(|tab| tab.doc_id == removed.doc_id.0);
                     if !still_open {
                         self.services.citation_worker.close_doc(removed.doc_id.0);
                         self.services
@@ -939,10 +952,8 @@ impl FolioApp {
     fn apply_keymap_mode(&mut self, mode: KeymapMode) -> Task<Message> {
         if self.settings.keymap_mode != mode {
             self.settings.keymap_mode = mode;
-            for tab_arc in self.tab_models.values() {
-                if let Ok(mut tab) = tab_arc.lock() {
-                    tab.keymap.set_mode(self.settings.keymap_mode);
-                }
+            for tab in self.tab_models.values_mut() {
+                tab.keymap.set_mode(self.settings.keymap_mode);
             }
             self.persist_settings();
             self.status_toast = match self.settings.keymap_mode {
@@ -954,17 +965,16 @@ impl FolioApp {
     }
 
     pub(super) fn refresh_active_word_ghost(&mut self) {
-        let Some(tab_arc) = self.active_tab_model() else {
+        let spellcheck_enabled = self.settings.spellcheck_enabled;
+        let services = Arc::clone(&self.services);
+        let Some(tab) = self.active_tab_model_mut() else {
             return;
         };
-        if let Ok(mut tab) = tab_arc.lock() {
-            let doc_handle = tab.doc.clone();
-            doc_handle.read(|doc| {
-                tab.active_word_ghost =
-                    self.services
-                        .predict_active_ghost(doc, &tab.session, self.settings.spellcheck_enabled);
-            });
-        }
+        let doc_handle = tab.doc.clone();
+        doc_handle.read(|doc| {
+            tab.active_word_ghost =
+                services.predict_active_ghost(doc, &tab.session, spellcheck_enabled);
+        });
     }
 
     pub(super) fn apply_spellcheck_enabled(&mut self, enabled: bool) -> Task<Message> {
@@ -976,10 +986,8 @@ impl FolioApp {
         if !self.settings.spellcheck_enabled {
             self.spelling.focused_issue_idx = None;
             self.spelling.focused_issue = None;
-            for tab_arc in self.tab_models.values() {
-                if let Ok(mut tab) = tab_arc.lock() {
-                    tab.active_word_ghost = None;
-                }
+            for tab in self.tab_models.values_mut() {
+                tab.active_word_ghost = None;
             }
         }
         self.services
@@ -1122,9 +1130,7 @@ impl FolioApp {
     fn jump_to_block(&mut self, block_idx: usize) -> Task<Message> {
         let focus_task = self.focus_editor();
         self.dismiss_pane_popups();
-        if let Some(tab_arc) = self.active_tab_model()
-            && let Ok(mut tab) = tab_arc.lock()
-        {
+        if let Some(tab) = self.active_tab_model_mut() {
             let doc_handle = tab.doc.clone();
             doc_handle.read(|doc| {
                 let clamped_block = block_idx.min(doc.block_count().saturating_sub(1));
