@@ -1,16 +1,17 @@
 //! Deterministic unit, live async stream, and end-to-end `FolioApp` tests for the push-based
 //! `WorkerEvent` pipeline (`Subscription::run_with`, zero `ConvergenceTick` polling timers).
 
-use folio_cite::{BookmarkCitation, CitationKind, CitationStore, SourceKind};
+use folio_cite::{BookmarkCitation, CitationKind, CitationSearchIndex, CitationStore, SourceKind};
 use folio_core::{DocPos, EditOrigin, HeightState, MeasuredHeightEntry, TreeWriteback};
 use folio_spell::{PersonalDictionary, SpellDictionary};
 use folio_typo::FontLibrary;
 use folio_ui::FolioApp;
 use folio_ui::app::{
-    FolioBootConfig, Message, WorkerEvent, coalesce_worker_events, worker_event_stream,
-    worker_events,
+    CitationIndexPatch, FolioBootConfig, Message, RightDrawer, WorkerEvent, coalesce_worker_events,
+    worker_event_stream, worker_events,
 };
 use iced::futures::StreamExt;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -362,4 +363,240 @@ fn writeback_burst_exceeding_drain_budget_rearms_writeback_ready_without_strandi
         HeightState::Measured(125.0)
     );
     assert_eq!(app.drain_worker_events_sync(), 0);
+}
+
+fn make_citation(cite_key: &str, url: &str, title: &str, author: &str, year: &str) -> BookmarkCitation {
+    BookmarkCitation {
+        id: 0,
+        cite_key: cite_key.into(),
+        url: url.into(),
+        title: title.into(),
+        folder: String::new(),
+        firefox_tags: vec![],
+        authors: vec![author.into()],
+        date: Some(year.into()),
+        accessed_at: "2026-12-10".into(),
+        entry_type: CitationKind::Book,
+        container_title: None,
+        publisher: Some("Addison-Wesley".into()),
+        volume: None,
+        issue: None,
+        pages: None,
+        doi: None,
+        enriched: true,
+        used_in_docs: vec![],
+        is_bookmark: true,
+        source: SourceKind::Bookmark,
+        visit_count: 1,
+        last_visit_secs: 0,
+        frecency: 0,
+    }
+}
+
+fn key_set(keys: &[&str]) -> HashSet<String> {
+    keys.iter().map(|s| (*s).to_owned()).collect()
+}
+
+#[test]
+fn coalesce_worker_events_handles_citation_index_replace_and_doc_usages() {
+    let idx1 = Arc::new(CitationSearchIndex::build(vec![make_citation(
+        "a",
+        "https://example.org/a",
+        "Alpha",
+        "Alice",
+        "2020",
+    )]));
+    let idx2 = Arc::new(CitationSearchIndex::build(vec![make_citation(
+        "b",
+        "https://example.org/b",
+        "Beta",
+        "Bob",
+        "2021",
+    )]));
+    let idx3 = Arc::new(CitationSearchIndex::build(vec![make_citation(
+        "c",
+        "https://example.org/c",
+        "Gamma",
+        "Carol",
+        "2022",
+    )]));
+
+    // 1. Replace supersedes earlier DocUsages and earlier Replace; DocUsages after Replace stays
+    // ordered after Replace and merges consecutive DocUsages keeping latest keys per doc_tag.
+    let burst = vec![
+        WorkerEvent::CitationIndexUpdated(CitationIndexPatch::DocUsages(vec![(
+            "doc-old".into(),
+            key_set(&["stale"]),
+        )])),
+        WorkerEvent::WritebackReady,
+        WorkerEvent::CitationIndexUpdated(CitationIndexPatch::Replace(Arc::clone(&idx1))),
+        WorkerEvent::CitationIndexUpdated(CitationIndexPatch::Replace(Arc::clone(&idx2))),
+        WorkerEvent::CitationIndexUpdated(CitationIndexPatch::DocUsages(vec![
+            ("doc-1".into(), key_set(&["k1"])),
+            ("doc-2".into(), key_set(&["k2"])),
+        ])),
+        WorkerEvent::CitationIndexUpdated(CitationIndexPatch::DocUsages(vec![
+            ("doc-1".into(), key_set(&["k1", "k3"])),
+            ("doc-3".into(), key_set(&["k4"])),
+        ])),
+    ];
+    let coalesced = coalesce_worker_events(burst);
+    assert_eq!(
+        coalesced,
+        vec![
+            WorkerEvent::WritebackReady,
+            WorkerEvent::CitationIndexUpdated(CitationIndexPatch::Replace(Arc::clone(&idx2))),
+            WorkerEvent::CitationIndexUpdated(CitationIndexPatch::DocUsages(vec![
+                ("doc-1".into(), key_set(&["k1", "k3"])),
+                ("doc-2".into(), key_set(&["k2"])),
+                ("doc-3".into(), key_set(&["k4"])),
+            ])),
+        ]
+    );
+
+    // 2. A later Replace supersedes both an earlier Replace and any DocUsages in between.
+    let burst2 = vec![
+        WorkerEvent::CitationIndexUpdated(CitationIndexPatch::Replace(Arc::clone(&idx1))),
+        WorkerEvent::CitationIndexUpdated(CitationIndexPatch::DocUsages(vec![(
+            "doc-1".into(),
+            key_set(&["k1"]),
+        )])),
+        WorkerEvent::CitationIndexUpdated(CitationIndexPatch::Replace(Arc::clone(&idx3))),
+    ];
+    assert_eq!(
+        coalesce_worker_events(burst2),
+        vec![WorkerEvent::CitationIndexUpdated(
+            CitationIndexPatch::Replace(Arc::clone(&idx3))
+        )]
+    );
+}
+
+#[test]
+fn store_writer_and_citation_index_patch_update_search_index_through_worker_event() {
+    let (mut app, _dir) = boot_test_app("# Draft\n\nOpening paragraph about typography.\n");
+    app.flush_background_workers_sync();
+    app.flush_store_writer_sync();
+    let _ = app.drain_worker_events_sync();
+
+    // Open the right-side Library drawer so bookmarks_page_hits is active.
+    let _ = app.update(Message::ToggleRightPanel);
+    let _ = app.update(Message::SelectRightDrawer(RightDrawer::AllBookmarks));
+    assert_eq!(app.bookmarks_page_hits().len(), 1);
+    assert_eq!(app.bookmarks_page_hits()[0].cite_key, "knuth84");
+    assert_eq!(app.bookmarks_page_hits()[0].used_in_docs.len(), 0);
+
+    let doc_id = app.inspect_ui_state().active_doc_id.expect("active doc");
+    let shared_doc = app.documents[&doc_id].doc.clone();
+
+    // Cite [@knuth84] and let CitationWorker enqueue StoreWriteOp::RecordDocUsages.
+    shared_doc.edit(EditOrigin::User, |buf| {
+        let p = DocPos::new(1, buf.block(1).data.editable_len());
+        let _ = buf.replace_range(p..p, " See [@knuth84] and [@lamport78].", p);
+    });
+    // Wait for CitationWorker to finish without draining worker events yet.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.services.citation_worker.has_pending_work() && Instant::now() < deadline {
+        thread::yield_now();
+    }
+    // Flush store_writer: this MUST enqueue WorkerEvent::CitationIndexUpdated(DocUsages) before
+    // returning, and MUST NOT mutate search_index directly from the background thread.
+    app.flush_store_writer_sync();
+    assert!(
+        app.citations_ui
+            .search_index
+            .load()
+            .get_by_key("knuth84")
+            .expect("knuth84 present")
+            .used_in_docs
+            .is_empty(),
+        "background store_writer must not mutate search_index directly"
+    );
+
+    // Draining worker events applies CitationIndexPatch::DocUsages in FolioApp::update and
+    // refreshes bookmarks_page_hits immediately.
+    assert!(
+        app.drain_worker_events_sync() >= 1,
+        "flush_store_writer_sync must guarantee WorkerEvent::CitationIndexUpdated is queued"
+    );
+    assert!(
+        !app.citations_ui
+            .search_index
+            .load()
+            .get_by_key("knuth84")
+            .expect("knuth84 present")
+            .used_in_docs
+            .is_empty(),
+        "Message::Worker(CitationIndexUpdated(DocUsages)) must update search_index"
+    );
+    assert_eq!(
+        app.bookmarks_page_hits()
+            .iter()
+            .find(|h| h.cite_key == "knuth84")
+            .expect("knuth84 in library page")
+            .used_in_docs
+            .len(),
+        1
+    );
+
+    // Before Replace arrives, [@lamport78] is unresolved (placeholder entry has no Lamport metadata).
+    app.flush_background_workers_sync();
+    let cite_out_before = app.services.citation_cache.doc_output(doc_id.0);
+    assert!(
+        !cite_out_before
+            .formatted
+            .entries
+            .iter()
+            .any(|e| e.cite_key == "lamport78" && e.formatted_text.contains("Lamport")),
+        "lamport78 should be unresolved before Firefox sync Replace arrives"
+    );
+
+    // Send CitationIndexPatch::Replace with a newly imported bookmark for lamport78.
+    let fresh = Arc::new(CitationSearchIndex::build(vec![
+        make_citation(
+            "knuth84",
+            "https://tug.org/texbook",
+            "The TeXbook",
+            "Donald Knuth",
+            "1984",
+        ),
+        make_citation(
+            "lamport78",
+            "https://lamport.azurewebsites.net/pubs/time-clocks.pdf",
+            "Time, Clocks, and the Ordering of Events",
+            "Leslie Lamport",
+            "1978",
+        ),
+    ]));
+    app.worker_event_sender()
+        .send(WorkerEvent::CitationIndexUpdated(
+            CitationIndexPatch::Replace(fresh),
+        ))
+        .expect("send Replace");
+    assert_eq!(app.drain_worker_events_sync(), 1);
+    assert!(
+        app.citations_ui
+            .search_index
+            .load()
+            .get_by_key("lamport78")
+            .is_some(),
+        "Replace patch must update search_index"
+    );
+    assert!(
+        app.bookmarks_page_hits()
+            .iter()
+            .any(|h| h.cite_key == "lamport78"),
+        "Replace patch must refresh open Library drawer bookmarks_page_hits immediately"
+    );
+
+    // Replace also notifies CitationWorker so unresolved [@lamport78] resolves automatically.
+    app.flush_background_workers_sync();
+    let cite_out_after = app.services.citation_cache.doc_output(doc_id.0);
+    assert!(
+        cite_out_after
+            .formatted
+            .entries
+            .iter()
+            .any(|e| e.cite_key == "lamport78" && e.formatted_text.contains("Lamport")),
+        "lamport78 must resolve immediately after CitationIndexPatch::Replace"
+    );
 }

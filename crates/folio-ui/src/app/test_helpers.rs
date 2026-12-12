@@ -2,7 +2,9 @@
 
 use super::citations_ops::StoreWriteOp;
 use super::update_actions::{forget_domain_blocking, forget_url_blocking};
-use super::{FolioApp, FolioUiSnapshot, Message, OverlaySnapshot, PaneSnapshot};
+use super::{
+    FolioApp, FolioUiSnapshot, LibraryIndexUpdate, Message, OverlaySnapshot, PaneSnapshot,
+};
 use crate::doc_map::{DocumentMapCamera, DocumentMapSource};
 use crate::doc_widget::{
     DocumentSignal, accept_active_word_ghost_in_tab, check_trigger, insert_text_at_cursor,
@@ -410,10 +412,11 @@ impl FolioApp {
     /// Synchronously executes `ForgetUrl`'s exact production SQLite/index update and routes
     /// `Message::LibraryReloaded` for headless PBT without spawning a Tokio task.
     pub fn forget_url_sync(&mut self, url: &str) {
-        forget_url_blocking(&self.citations_ui.store, &self.citations_ui.search_index, url);
+        forget_url_blocking(&self.citations_ui.store, url);
         let _ = self.update(Message::LibraryReloaded {
             toast: format!("Forgot {url}"),
             domains_to_warm: Vec::new(),
+            index_update: Some(LibraryIndexUpdate::RemoveUrl(url.to_owned())),
         });
     }
 
@@ -422,10 +425,11 @@ impl FolioApp {
     pub fn forget_domain_sync(&mut self, url_or_domain: &str) {
         let dom = normalize_domain(url_or_domain);
         self.citations_ui.favicon_handles.remove(&dom);
-        let (n, clean_dom) = forget_domain_blocking(&self.citations_ui.store, &self.citations_ui.search_index, dom);
+        let n = forget_domain_blocking(&self.citations_ui.store, &dom);
         let _ = self.update(Message::LibraryReloaded {
-            toast: format!("Forgot {n} entries from {clean_dom}"),
+            toast: format!("Forgot {n} entries from {dom}"),
             domains_to_warm: Vec::new(),
+            index_update: Some(LibraryIndexUpdate::RemoveDomain(dom)),
         });
     }
 
@@ -798,6 +802,11 @@ impl FolioApp {
     /// Returns the live right-sidebar Library search query string.
     pub fn bookmarks_query_text(&self) -> &str {
         &self.citations_ui.bookmarks_query
+    }
+
+    /// Returns the cached current-page hits shown in the right-sidebar Library drawer.
+    pub fn bookmarks_page_hits(&self) -> &[folio_cite::SearchHit] {
+        &self.citations_ui.bookmarks_page_hits
     }
 
     /// Overrides the Unix timestamp (seconds) used by Command Palette frecency recording and

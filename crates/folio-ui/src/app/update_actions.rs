@@ -5,13 +5,12 @@ use super::citations_ops::StoreWriteOp;
 use super::widgets::{open_url_in_browser, truncate};
 use super::{
     ActiveDrag, ActiveOverlay, BlockDragState, BlockMenuState, CitationEditorState, FolioApp,
-    InsertPickerState, Message, RightDrawer,
+    InsertPickerState, LibraryIndexUpdate, Message, RightDrawer,
 };
 use crate::block_picker::{
     BLOCK_MENU_SEARCH_ID, INSERT_PICKER_SEARCH_ID, rank_block_types, record_block_type_usage,
 };
 use crate::workspace::{DocId, PaneId};
-use arc_swap::ArcSwap;
 use folio_cite::{
     CitationSearchIndex, CitationStore, CloudSyncBatch, FirefoxSyncCredentials, MetadataUpdate,
     PendingFxAuth, SyncEndpoints, exchange_code_for_credentials, normalize_domain,
@@ -24,42 +23,28 @@ use iced::clipboard;
 use iced::widget::image;
 use std::sync::{Arc, Mutex};
 
-pub(super) fn forget_url_blocking(
-    store: &Arc<Mutex<CitationStore>>,
-    index: &Arc<ArcSwap<CitationSearchIndex>>,
-    url: &str,
-) {
+pub(super) fn forget_url_blocking(store: &Arc<Mutex<CitationStore>>, url: &str) {
     let Ok(mut guard) = store.lock() else {
         return;
     };
     let _ = guard.forget_url(url);
-    drop(guard);
-    index.rcu(|current| current.with_removed_url(url));
 }
 
-pub(super) fn forget_domain_blocking(
-    store: &Arc<Mutex<CitationStore>>,
-    index: &Arc<ArcSwap<CitationSearchIndex>>,
-    dom: String,
-) -> (usize, String) {
+pub(super) fn forget_domain_blocking(store: &Arc<Mutex<CitationStore>>, dom: &str) -> usize {
     let Ok(mut guard) = store.lock() else {
-        return (0, dom);
+        return 0;
     };
-    let n = guard.forget_domain(&dom).unwrap_or(0);
-    drop(guard);
-    index.rcu(|current| current.with_removed_domain(&dom));
-    (n, dom)
+    guard.forget_domain(dom).unwrap_or(0)
 }
 
 fn persist_cloud_sync_batch(
     store: &Arc<Mutex<CitationStore>>,
-    index: &Arc<ArcSwap<CitationSearchIndex>>,
     batch: &CloudSyncBatch,
-) -> (String, Vec<String>) {
+) -> (String, Vec<String>, Option<Arc<CitationSearchIndex>>) {
     let mut domains_to_warm: Vec<String> = Vec::new();
     let mut bm_added = 0usize;
     let mut hist_added = 0usize;
-    if let Ok(mut guard) = store.lock() {
+    let all_entries = if let Ok(mut guard) = store.lock() {
         if !batch.bookmarks.is_empty()
             && let Ok(st) = guard.upsert_firefox_bookmarks(&batch.bookmarks)
         {
@@ -70,16 +55,20 @@ fn persist_cloud_sync_batch(
         {
             hist_added = st.inserted;
         }
-        if let Ok(all) = guard.list_all_with_usage() {
-            for e in all.iter().take(24) {
-                domains_to_warm.push(e.domain());
-            }
-            index.store(Arc::new(CitationSearchIndex::build(all)));
+        guard.list_all_with_usage().ok()
+    } else {
+        None
+    };
+    let fresh_index = all_entries.map(|all| {
+        for e in all.iter().take(24) {
+            domains_to_warm.push(e.domain());
         }
-    }
+        Arc::new(CitationSearchIndex::build(all))
+    });
     (
         format!("Firefox Sync archived +{bm_added} bookmarks, +{hist_added} history"),
         domains_to_warm,
+        fresh_index,
     )
 }
 
@@ -137,18 +126,19 @@ fn apply_patch_to_citation_editor(ed: &mut CitationEditorState, patch: &Metadata
 impl FolioApp {
     pub(super) fn forget_url_async(&self, url: String) -> Task<Message> {
         let store = Arc::clone(&self.citations_ui.store);
-        let index = Arc::clone(&self.citations_ui.search_index);
         let label = truncate(&url, 48);
         Task::perform(
             async move {
+                let url_for_db = url.clone();
                 let _ =
-                    tokio::task::spawn_blocking(move || forget_url_blocking(&store, &index, &url))
+                    tokio::task::spawn_blocking(move || forget_url_blocking(&store, &url_for_db))
                         .await;
-                format!("Forgot {label}")
+                (url, format!("Forgot {label}"))
             },
-            |toast| Message::LibraryReloaded {
+            |(url, toast)| Message::LibraryReloaded {
                 toast,
                 domains_to_warm: Vec::new(),
+                index_update: Some(LibraryIndexUpdate::RemoveUrl(url)),
             },
         )
     }
@@ -157,19 +147,21 @@ impl FolioApp {
         let dom = normalize_domain(&url_or_domain);
         self.citations_ui.favicon_handles.remove(&dom);
         let store = Arc::clone(&self.citations_ui.store);
-        let index = Arc::clone(&self.citations_ui.search_index);
         Task::perform(
             async move {
+                let dom_for_db = dom.clone();
                 let removed = tokio::task::spawn_blocking(move || {
-                    forget_domain_blocking(&store, &index, dom)
+                    forget_domain_blocking(&store, &dom_for_db)
                 })
                 .await
-                .unwrap_or_else(|_| (0, String::new()));
-                format!("Forgot {} entries from {}", removed.0, removed.1)
+                .unwrap_or(0);
+                let toast = format!("Forgot {removed} entries from {dom}");
+                (dom, toast)
             },
-            |toast| Message::LibraryReloaded {
+            |(dom, toast)| Message::LibraryReloaded {
                 toast,
                 domains_to_warm: Vec::new(),
+                index_update: Some(LibraryIndexUpdate::RemoveDomain(dom)),
             },
         )
     }
@@ -295,18 +287,18 @@ impl FolioApp {
                 }
                 self.citations_ui.cloud_sync.creds = Some(updated_creds);
                 let store = Arc::clone(&self.citations_ui.store);
-                let index = Arc::clone(&self.citations_ui.search_index);
                 Task::perform(
                     async move {
                         tokio::task::spawn_blocking(move || {
-                            persist_cloud_sync_batch(&store, &index, &batch)
+                            persist_cloud_sync_batch(&store, &batch)
                         })
                         .await
-                        .unwrap_or_else(|_| ("Firefox Sync finished".into(), Vec::new()))
+                        .unwrap_or_else(|_| ("Firefox Sync finished".into(), Vec::new(), None))
                     },
-                    |(toast, domains_to_warm)| Message::LibraryReloaded {
+                    |(toast, domains_to_warm, fresh_index)| Message::LibraryReloaded {
                         toast,
                         domains_to_warm,
+                        index_update: fresh_index.map(LibraryIndexUpdate::Replace),
                     },
                 )
             }
@@ -908,7 +900,25 @@ impl FolioApp {
             Message::LibraryReloaded {
                 toast,
                 domains_to_warm,
+                index_update,
             } => {
+                if let Some(update) = index_update {
+                    match update {
+                        LibraryIndexUpdate::Replace(fresh) => {
+                            self.citations_ui.search_index.store(fresh);
+                        }
+                        LibraryIndexUpdate::RemoveUrl(url) => {
+                            self.citations_ui
+                                .search_index
+                                .rcu(|current| current.with_removed_url(&url));
+                        }
+                        LibraryIndexUpdate::RemoveDomain(dom) => {
+                            self.citations_ui
+                                .search_index
+                                .rcu(|current| current.with_removed_domain(&dom));
+                        }
+                    }
+                }
                 self.status_toast = toast;
                 self.services.citation_worker.notify_library_updated();
                 let mut tasks = Vec::new();

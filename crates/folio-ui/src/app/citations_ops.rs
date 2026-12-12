@@ -1,7 +1,7 @@
 //! Citation autocomplete, Hayagriva CSL formatting, bibliography reconciliation,
 //! background SQLite store writer, Firefox Sync cloud helpers, favicons, and spellcheck jobs.
 
-use super::worker_events::WorkerEvent;
+use super::worker_events::{CitationIndexPatch, WorkerEvent};
 use super::{
     ActiveOverlay, AutocompleteState, BOOKMARKS_PAGE_SIZE, ContextSpellHit, FolioApp,
     ManualAutocompleteEntry, Message, RightDrawer,
@@ -43,36 +43,45 @@ type FirefoxWatcherBatch = (
 
 fn apply_firefox_watcher_batch(
     store_bg: &Arc<Mutex<CitationStore>>,
-    idx_bg: &Arc<ArcSwap<CitationSearchIndex>>,
     worker_events_tx: &UnboundedSender<WorkerEvent>,
     batch: FirefoxWatcherBatch,
 ) {
     let (raw_bookmarks, raw_history, raw_favicons) = batch;
-    let Ok(mut guard) = store_bg.lock() else {
-        return;
-    };
-    let mut changed = false;
-    if !raw_bookmarks.is_empty() && guard.upsert_firefox_bookmarks(&raw_bookmarks).is_ok() {
-        changed = true;
-    }
-    if !raw_history.is_empty() && guard.upsert_history_entries(&raw_history).is_ok() {
-        changed = true;
-    }
-    if !raw_favicons.is_empty() {
-        let _ = guard.upsert_domain_favicons(&raw_favicons);
-        for (domain, bytes) in raw_favicons {
-            let _ = worker_events_tx.send(WorkerEvent::FaviconReady { domain, bytes });
+    let (all_entries, favicons_to_emit) = {
+        let Ok(mut guard) = store_bg.lock() else {
+            return;
+        };
+        let mut changed = false;
+        if !raw_bookmarks.is_empty() && guard.upsert_firefox_bookmarks(&raw_bookmarks).is_ok() {
+            changed = true;
         }
+        if !raw_history.is_empty() && guard.upsert_history_entries(&raw_history).is_ok() {
+            changed = true;
+        }
+        if !raw_favicons.is_empty() {
+            let _ = guard.upsert_domain_favicons(&raw_favicons);
+        }
+        let entries = if changed {
+            guard.list_all_with_usage().ok()
+        } else {
+            None
+        };
+        (entries, raw_favicons)
+    };
+    for (domain, bytes) in favicons_to_emit {
+        let _ = worker_events_tx.send(WorkerEvent::FaviconReady { domain, bytes });
     }
-    if changed && let Ok(all) = guard.list_all_with_usage() {
-        idx_bg.store(Arc::new(CitationSearchIndex::build(all)));
+    if let Some(all) = all_entries {
+        let fresh = Arc::new(CitationSearchIndex::build(all));
+        let _ = worker_events_tx.send(WorkerEvent::CitationIndexUpdated(
+            CitationIndexPatch::Replace(fresh),
+        ));
     }
 }
 
 fn spawn_firefox_watcher(
     enable: bool,
     citation_store: &Arc<Mutex<CitationStore>>,
-    search_index: &Arc<ArcSwap<CitationSearchIndex>>,
     worker_events_tx: UnboundedSender<WorkerEvent>,
 ) -> Option<FirefoxSyncWatcher> {
     if !enable {
@@ -83,13 +92,11 @@ fn spawn_firefox_watcher(
         return None;
     }
     let store_bg = Arc::clone(citation_store);
-    let idx_bg = Arc::clone(search_index);
     Some(FirefoxSyncWatcher::spawn_full(
         profiles,
         move |raw_bookmarks, raw_history, raw_favicons| {
             apply_firefox_watcher_batch(
                 &store_bg,
-                &idx_bg,
                 &worker_events_tx,
                 (raw_bookmarks, raw_history, raw_favicons),
             );
@@ -146,17 +153,13 @@ pub(super) fn open_citation_backend(
     let search_index = Arc::new(ArcSwap::from_pointee(CitationSearchIndex::build(
         initial_entries,
     )));
-    let store_writer = spawn_store_writer(Arc::clone(&citation_store), Arc::clone(&search_index));
+    let store_writer = spawn_store_writer(Arc::clone(&citation_store), worker_events_tx.clone());
     let favicon_handles: HashMap<String, image::Handle> = initial_favicons
         .into_iter()
         .map(|(dom, bytes)| (dom, image::Handle::from_bytes(bytes)))
         .collect();
-    let firefox_watcher = spawn_firefox_watcher(
-        enable_firefox_watcher,
-        &citation_store,
-        &search_index,
-        worker_events_tx,
-    );
+    let firefox_watcher =
+        spawn_firefox_watcher(enable_firefox_watcher, &citation_store, worker_events_tx);
     CitationBackendBundle {
         citation_store,
         search_index,
@@ -189,7 +192,7 @@ pub(super) enum StoreWriteOp {
 
 pub(super) fn spawn_store_writer(
     store: Arc<Mutex<CitationStore>>,
-    search_index: Arc<ArcSwap<CitationSearchIndex>>,
+    worker_events_tx: UnboundedSender<WorkerEvent>,
 ) -> Sender<StoreWriteOp> {
     let (tx, rx) = unbounded::<StoreWriteOp>();
     let _ = thread::Builder::new()
@@ -245,7 +248,9 @@ pub(super) fn spawn_store_writer(
                         .into_iter()
                         .map(|(doc_tag, keys)| (doc_tag, keys.into_iter().collect()))
                         .collect();
-                    search_index.rcu(|current| apply_doc_usage_batches(current, &batches));
+                    let _ = worker_events_tx.send(WorkerEvent::CitationIndexUpdated(
+                        CitationIndexPatch::DocUsages(batches),
+                    ));
                 }
 
                 for waiter in flush_waiters {
@@ -256,7 +261,7 @@ pub(super) fn spawn_store_writer(
     tx
 }
 
-fn apply_doc_usage_batches(
+pub(super) fn apply_doc_usage_batches(
     current: &CitationSearchIndex,
     batches: &[(String, HashSet<String>)],
 ) -> CitationSearchIndex {

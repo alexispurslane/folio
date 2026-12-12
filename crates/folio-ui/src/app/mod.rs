@@ -59,7 +59,8 @@ pub use settings_view::{
 pub use video_ops::VideoPlayerAction;
 pub use widgets::{ShortcutContext, ShortcutDispatch, map_global_shortcut};
 pub use worker_events::{
-    WorkerEvent, WorkerEventStreamHandle, coalesce_worker_events, worker_event_stream,
+    CitationIndexPatch, WorkerEvent, WorkerEventStreamHandle, coalesce_worker_events,
+    worker_event_stream,
 };
 
 use crate::command_palette::PaletteMessage;
@@ -428,6 +429,14 @@ pub struct ExportFormat {
     pub ext: &'static str,
 }
 
+/// Index update applied by `FolioApp::update` when a background library task finishes.
+#[derive(Debug, Clone)]
+pub enum LibraryIndexUpdate {
+    Replace(Arc<CitationSearchIndex>),
+    RemoveUrl(String),
+    RemoveDomain(String),
+}
+
 /// Top-level Iced messages (kept off the hot typing path; only fired on chrome,
 /// citation triggers, drags, drawer interactions, and typed worker push events).
 #[derive(Debug, Clone)]
@@ -599,6 +608,7 @@ pub enum Message {
     LibraryReloaded {
         toast: String,
         domains_to_warm: Vec<String>,
+        index_update: Option<LibraryIndexUpdate>,
     },
 
     // Kill ring fuzzy picker (`C-c y` / `M-y`)

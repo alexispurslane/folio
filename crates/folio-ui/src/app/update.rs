@@ -2,9 +2,9 @@
 //! and diagnostic capture handlers.
 
 use super::{
-    ActiveDrag, ActiveOverlay, DraggedTab, ExportFormat, FileMenuSubmenu, FocusDimmingChoice,
-    FolioApp, FontChoice, HeadingAlignmentChoice, LeftDrawer, Message, PlacementChoice,
-    RasterChoice, SettingsTab, StyleChoice, ThemeChoice, WorkerEvent,
+    ActiveDrag, ActiveOverlay, CitationIndexPatch, DraggedTab, ExportFormat, FileMenuSubmenu,
+    FocusDimmingChoice, FolioApp, FontChoice, HeadingAlignmentChoice, LeftDrawer, Message,
+    PlacementChoice, RasterChoice, RightDrawer, SettingsTab, StyleChoice, ThemeChoice, WorkerEvent,
 };
 use crate::doc_widget::LiveTabModel;
 use crate::render_list::FocusDimmingMode;
@@ -328,6 +328,26 @@ impl FolioApp {
                     && self.active_doc_id().is_some_and(|id| id.0 == doc_id)
                 {
                     self.refresh_active_outline();
+                }
+                Task::none()
+            }
+            WorkerEvent::CitationIndexUpdated(patch) => {
+                let is_replace = matches!(patch, CitationIndexPatch::Replace(_));
+                match patch {
+                    CitationIndexPatch::Replace(fresh) => {
+                        self.citations_ui.search_index.store(fresh);
+                    }
+                    CitationIndexPatch::DocUsages(batches) => {
+                        self.citations_ui.search_index.rcu(|current| {
+                            super::citations_ops::apply_doc_usage_batches(current, &batches)
+                        });
+                    }
+                }
+                if is_replace {
+                    self.services.citation_worker.notify_library_updated();
+                }
+                if self.is_right_drawer_open(RightDrawer::AllBookmarks) {
+                    return self.refresh_bookmarks_drawer_cache();
                 }
                 Task::none()
             }
