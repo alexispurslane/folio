@@ -213,6 +213,31 @@ pub enum LinkActionChoice {
 }
 
 /// Unified operation AST covering all coupled headless inputs across Folio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InsertPosition {
+    Top,
+    Slot(usize),
+    End,
+}
+
+impl InsertPosition {
+    pub fn resolve(self, block_count: usize) -> usize {
+        match self {
+            Self::Top => 0,
+            Self::Slot(slot) => slot % (block_count + 1),
+            Self::End => block_count,
+        }
+    }
+}
+
+fn arb_insert_position() -> impl Strategy<Value = InsertPosition> {
+    prop_oneof![
+        1 => Just(InsertPosition::Top),
+        3 => (0usize..8).prop_map(InsertPosition::Slot),
+        1 => Just(InsertPosition::End),
+    ]
+}
+
 #[derive(Debug, Clone)]
 pub enum UiAction {
     // --- Workspace, tabs, splits & persistence ---
@@ -261,9 +286,7 @@ pub enum UiAction {
         pos_kind: BlockOffsetPos,
     },
     InsertBlock {
-        insert_slot: usize,
-        at_top: bool,
-        at_end: bool,
+        position: InsertPosition,
         block_type: BlockType,
     },
     ConvertBlock {
@@ -846,14 +869,12 @@ fn arb_core_edit_action() -> impl Strategy<Value = UiAction> {
             .prop_map(|(block_slot, pos_kind)| UiAction::PressEnter { block_slot, pos_kind }),
         3 => (0usize..8, arb_offset_pos())
             .prop_map(|(block_slot, pos_kind)| UiAction::PressBackspace { block_slot, pos_kind }),
-        2 => (0usize..8, any::<bool>(), any::<bool>(), arb_block_type()).prop_map(
-            |(insert_slot, at_top, at_end, block_type)| UiAction::InsertBlock {
-                insert_slot,
-                at_top,
-                at_end,
+        2 => (arb_insert_position(), arb_block_type()).prop_map(|(position, block_type)| {
+            UiAction::InsertBlock {
+                position,
                 block_type,
-            },
-        ),
+            }
+        }),
         2 => (0usize..8, arb_block_type())
             .prop_map(|(block_slot, target)| UiAction::ConvertBlock { block_slot, target }),
         2 => (0usize..8).prop_map(UiAction::DuplicateBlock),

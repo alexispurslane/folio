@@ -219,7 +219,7 @@ fn video_block_renders_in_doc_map_and_simulator_with_inline_play_mute_and_replac
     // Hovering the video block shows "Replace video…".
     let _ = app.update(Message::Document(DocumentSignal::HoverChanged {
         pane_id: pane_id.0,
-        hovered: Some(VisibleBlockRect {
+        hovered: Some(folio_ui::HoveredBlock::bottom(VisibleBlockRect {
             block_idx: 1,
             block_type: BlockType::Video,
             x: 200.0,
@@ -229,8 +229,7 @@ fn video_block_renders_in_doc_map_and_simulator_with_inline_play_mute_and_replac
             content_indent_x: 0.0,
             content_top_pad_y: 0.0,
             grip_y: 120.0,
-        }),
-        hover_top_edge: false,
+        })),
         pointer_window_y: 0.0,
     }));
 

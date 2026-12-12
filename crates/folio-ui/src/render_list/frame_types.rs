@@ -88,8 +88,63 @@ impl FocusDimmingMode {
     }
 }
 
+/// Stable Iced widget ID for the top-edge `+` insert bar above block `0`.
+pub const BLOCK_INSERT_TOP_BUTTON_ID: &str = "block-insert-bar-top";
+
+/// Stable Iced widget ID for the bottom-edge `+` insert bar below a hovered block.
+pub const BLOCK_INSERT_BOTTOM_BUTTON_ID: &str = "block-insert-bar-bottom";
+
+/// Which insertion edge of a hovered block should display the single calm `+` divider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BlockInsertEdge {
+    /// Above block `0` (`insert_at = 0`).
+    Top,
+    /// Below the hovered block (`insert_at = block_idx + 1`).
+    #[default]
+    Bottom,
+}
+
+/// Viewport geometry for one visible block paired with its active `+` insertion edge.
+///
+/// Invariant: `insert_edge == BlockInsertEdge::Top` is only ever constructed for `rect.block_idx == 0`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HoveredBlock {
+    pub rect: VisibleBlockRect,
+    pub insert_edge: BlockInsertEdge,
+}
+
+impl HoveredBlock {
+    /// Pairs `rect` with `insert_edge`, normalizing `Top` to `Bottom` whenever `rect.block_idx != 0`.
+    pub fn new(rect: VisibleBlockRect, insert_edge: BlockInsertEdge) -> Self {
+        let normalized = match insert_edge {
+            BlockInsertEdge::Top if rect.block_idx == 0 => BlockInsertEdge::Top,
+            _ => BlockInsertEdge::Bottom,
+        };
+        Self {
+            rect,
+            insert_edge: normalized,
+        }
+    }
+
+    /// Pairs `rect` with its bottom insertion edge (`insert_at = rect.block_idx + 1`).
+    pub fn bottom(rect: VisibleBlockRect) -> Self {
+        Self {
+            rect,
+            insert_edge: BlockInsertEdge::Bottom,
+        }
+    }
+
+    /// Returns the document block insertion index targeted by this hover's `+` divider.
+    pub fn insert_at(self) -> usize {
+        match self.insert_edge {
+            BlockInsertEdge::Top if self.rect.block_idx == 0 => 0,
+            _ => self.rect.block_idx + 1,
+        }
+    }
+}
+
 /// Viewport geometry for one visible block, used by hover chrome (left drag gripper,
-/// bottom `+` inserter) and accurate mouse hit-testing.
+/// `+` inserter) and accurate mouse hit-testing.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VisibleBlockRect {
     pub block_idx: usize,

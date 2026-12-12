@@ -597,8 +597,7 @@ fn command_palette_toggles_todo_flag_and_opens_margin_note_editor() {
     app.set_visible_blocks_for_tests(vec![br], 1280.0, 800.0);
     let _ = app.update(Message::Document(folio_ui::DocumentSignal::HoverChanged {
         pane_id: pane.0,
-        hovered: Some(br),
-        hover_top_edge: false,
+        hovered: Some(folio_ui::HoveredBlock::bottom(br)),
         pointer_window_y: 0.0,
     }));
     {

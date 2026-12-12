@@ -718,20 +718,12 @@ fn execute_block_structure_action(
 ) {
     match action {
         UiAction::InsertBlock {
-            insert_slot,
-            at_top,
-            at_end,
+            position,
             block_type,
         } => {
             let pane_id = app.workspace.focused_pane;
             let b_count = model.active_doc().blocks.len();
-            let insert_at = if *at_top {
-                0
-            } else if *at_end {
-                b_count
-            } else {
-                insert_slot % (b_count + 1)
-            };
+            let insert_at = position.resolve(b_count);
             let _ = app.update(Message::InsertBlockType(pane_id, insert_at, *block_type));
             model.record_block_type_usage(*block_type);
             let _ = model

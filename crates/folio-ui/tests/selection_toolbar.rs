@@ -353,7 +353,7 @@ fn selection_toolbar_link_input_preserves_widget_tree_state_across_shift_and_hov
     // Hover a block so hover chrome (+ insert bar and drag gripper) is active before opening Link.
     let _ = app.update(Message::Document(DocumentSignal::HoverChanged {
         pane_id: pane.0,
-        hovered: Some(VisibleBlockRect {
+        hovered: Some(folio_ui::HoveredBlock::bottom(VisibleBlockRect {
             block_idx: 0,
             block_type: BlockType::Text,
             x: 120.0,
@@ -363,8 +363,7 @@ fn selection_toolbar_link_input_preserves_widget_tree_state_across_shift_and_hov
             grip_y: 84.0,
             content_indent_x: 0.0,
             content_top_pad_y: 0.0,
-        }),
-        hover_top_edge: false,
+        })),
         pointer_window_y: 0.0,
     }));
     let _ = app.update(Message::SelectionFormat(

@@ -1509,7 +1509,7 @@ fn run_selection_link_shift_interaction(app: &mut FolioApp, step: usize) {
     );
     let _ = app.update(Message::Document(DocumentSignal::HoverChanged {
         pane_id: pid.0,
-        hovered: Some(VisibleBlockRect {
+        hovered: Some(folio_ui::HoveredBlock::bottom(VisibleBlockRect {
             block_idx: b_idx,
             block_type: folio_core::BlockType::Text,
             x: 120.0,
@@ -1519,8 +1519,7 @@ fn run_selection_link_shift_interaction(app: &mut FolioApp, step: usize) {
             grip_y: 84.0,
             content_indent_x: 0.0,
             content_top_pad_y: 0.0,
-        }),
-        hover_top_edge: false,
+        })),
         pointer_window_y: 0.0,
     }));
 
@@ -2524,9 +2523,17 @@ fn run_insert_block_via_edge_bar(app: &mut FolioApp, step: usize, top_edge: bool
     apply_messages(app, hover_msgs);
 
     let (expected_id, hidden_id, expected_idx) = if top_edge {
-        ("block-insert-bar-top", "block-insert-bar-bottom", 0usize)
+        (
+            folio_ui::BLOCK_INSERT_TOP_BUTTON_ID,
+            folio_ui::BLOCK_INSERT_BOTTOM_BUTTON_ID,
+            0usize,
+        )
     } else {
-        ("block-insert-bar-bottom", "block-insert-bar-top", 1usize)
+        (
+            folio_ui::BLOCK_INSERT_BOTTOM_BUTTON_ID,
+            folio_ui::BLOCK_INSERT_TOP_BUTTON_ID,
+            1usize,
+        )
     };
     {
         let mut sim = build_sim(app);

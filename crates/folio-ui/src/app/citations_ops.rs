@@ -666,13 +666,13 @@ impl FolioApp {
                     isearch.origin_cursor = buf.clamp_pos(isearch.origin_cursor);
                 }
                 tab.selected_blocks.retain(|&idx| idx < buf.block_count());
-                if tab.hovered_block.is_some_and(|i| i >= buf.block_count()) {
+                if tab.hovered_block.is_some_and(|(i, _)| i >= buf.block_count()) {
                     tab.hovered_block = None;
                 }
             });
         }
         if let Some((_, hb)) = self.hover.block
-            && hb.block_idx >= block_count_after
+            && hb.rect.block_idx >= block_count_after
         {
             self.hover.block = None;
         }

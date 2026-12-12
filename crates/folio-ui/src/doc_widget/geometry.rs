@@ -365,9 +365,17 @@ pub(crate) fn check_trigger(doc: &DocumentBuffer, cursor: DocPos) -> Option<Auto
 }
 
 pub(super) struct HoverUpdate {
-    pub(super) block: Option<(Option<VisibleBlockRect>, bool)>,
+    pub(super) block: Option<Option<crate::render_list::HoveredBlock>>,
     pub(super) citation: Option<Option<VisibleCitationRect>>,
     pub(super) link: Option<Option<String>>,
+}
+
+fn resolve_block_insert_edge(br: VisibleBlockRect, pos: iced::Point) -> crate::render_list::BlockInsertEdge {
+    if br.block_idx == 0 && br.y >= 0.0 && pos.y < br.y + br.height * 0.5 {
+        crate::render_list::BlockInsertEdge::Top
+    } else {
+        crate::render_list::BlockInsertEdge::Bottom
+    }
 }
 
 pub(super) fn compute_hover_update(
@@ -375,11 +383,10 @@ pub(super) fn compute_hover_update(
     pos: iced::Point,
     bounds: Rectangle,
 ) -> HoverUpdate {
-    let found = find_hovered_block(view, pos);
-    let new_idx = found.map(|b| b.block_idx);
-    let new_top_edge = found.is_some_and(|b| b.block_idx == 0 && pos.y < b.y + b.height * 0.5);
-    let block = (new_idx != view.hover.block || new_top_edge != view.hover.top_edge)
-        .then_some((found, new_top_edge));
+    let found = find_hovered_block(view, pos)
+        .map(|br| crate::render_list::HoveredBlock::new(br, resolve_block_insert_edge(br, pos)));
+    let new_key = found.map(|hb| (hb.rect.block_idx, hb.insert_edge));
+    let block = (new_key != view.hover.block).then_some(found);
 
     let next_cit = find_hovered_citation(view, pos, bounds);
     let cit_changed = match (&next_cit, &view.hover.citation) {
@@ -424,7 +431,7 @@ fn find_hovered_block(
     // Sticky control apron: keep the currently hovered block active while
     // the pointer is moving onto its left drag gripper, its bottom `+` bar,
     // or block 0's top `+` bar so moving to click `+` never drops hover early.
-    let sticky_current = view.hover.block.and_then(|cur_idx| {
+    let sticky_current = view.hover.block.and_then(|(cur_idx, cur_edge)| {
         view.visible_blocks
             .iter()
             .copied()
@@ -434,11 +441,14 @@ fn find_hovered_block(
                     && pos.x <= br.x + 8.0
                     && pos.y >= br.y - 4.0
                     && pos.y <= br.y + br.height + 4.0;
-                let on_bottom_plus = pos.x >= br.x
+                let on_bottom_plus = cur_edge == crate::render_list::BlockInsertEdge::Bottom
+                    && pos.x >= br.x
                     && pos.x <= br.x + br.width
                     && pos.y >= br.y + br.height - 16.0
                     && pos.y <= br.y + br.height + 12.0;
-                let on_top_plus = br.block_idx == 0
+                let on_top_plus = cur_edge == crate::render_list::BlockInsertEdge::Top
+                    && br.block_idx == 0
+                    && br.y >= 0.0
                     && pos.x >= br.x
                     && pos.x <= br.x + br.width
                     && pos.y >= (br.y - 24.0).max(0.0)

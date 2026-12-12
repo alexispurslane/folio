@@ -10,8 +10,9 @@ use crate::doc_widget::{DocumentWidget, DocumentWidgetFlags, LiveTabModel, Uncla
 use crate::icons;
 use crate::kit;
 use crate::render_list::{
-    PANE_HEADER_SLOT_HEIGHT_PX, VisibleBlockRect, VisibleImageRect, VisibleVideoRect,
-    citation_popup_rect, resolve_gripper_target,
+    BLOCK_INSERT_BOTTOM_BUTTON_ID, BLOCK_INSERT_TOP_BUTTON_ID, BlockInsertEdge, HoveredBlock,
+    PANE_HEADER_SLOT_HEIGHT_PX, VisibleImageRect, VisibleVideoRect, citation_popup_rect,
+    resolve_gripper_target,
 };
 use crate::workspace::{DropZone, PaneEdgeSeams, PaneId, PaneNode, SplitAxis, TabEntry};
 use folio_core::BlockType;
@@ -285,7 +286,7 @@ impl FolioApp {
         let hovered_block_idx = self
             .hover
             .block
-            .and_then(|(hp, br)| (hp == pane_id).then_some(br.block_idx));
+            .and_then(|(hp, hb)| (hp == pane_id).then_some(hb.rect.block_idx));
         self.view_margin_comments_layer(
             pane_id,
             &comment_anchors,
@@ -363,9 +364,10 @@ impl FolioApp {
         if chrome_blocked {
             return out;
         }
-        let Some((hp, cached_br)) = self.hover.block else {
+        let Some((hp, cached_hb)) = self.hover.block else {
             return out;
         };
+        let cached_br = cached_hb.rect;
         if hp != pane_id {
             return out;
         }
@@ -434,9 +436,13 @@ impl FolioApp {
                 BlockExportKind::Table,
             ));
         }
-        let top_edge = br.block_idx == 0 && self.hover.block_top_edge;
-        if top_edge || br.y + br.height >= 24.0 {
-            out.push(self.view_block_insert_bar(pane_id, br, top_edge));
+        let hovered = HoveredBlock::new(br, cached_hb.insert_edge);
+        let insert_bar_visible = match hovered.insert_edge {
+            BlockInsertEdge::Top => br.block_idx == 0 && br.y >= 0.0,
+            BlockInsertEdge::Bottom => br.y + br.height >= 24.0,
+        };
+        if insert_bar_visible {
+            out.push(self.view_block_insert_bar(pane_id, hovered));
         }
         out
     }
@@ -474,18 +480,19 @@ impl FolioApp {
     fn view_block_insert_bar<'a>(
         &'a self,
         pane_id: PaneId,
-        br: VisibleBlockRect,
-        top_edge: bool,
+        hovered: HoveredBlock,
     ) -> Element<'a, Message> {
         let p = self.settings.theme.palette();
-        let (bar_y, insert_at, bar_id) = if top_edge {
-            ((br.y - 11.0).max(6.0), 0usize, "block-insert-bar-top")
-        } else {
-            (
+        let br = hovered.rect;
+        let insert_at = hovered.insert_at();
+        let (bar_y, bar_id) = match hovered.insert_edge {
+            BlockInsertEdge::Top if br.block_idx == 0 => {
+                ((br.y - 11.0).max(6.0), BLOCK_INSERT_TOP_BUTTON_ID)
+            }
+            _ => (
                 (br.y + br.height - 11.0).max(8.0),
-                br.block_idx + 1,
-                "block-insert-bar-bottom",
-            )
+                BLOCK_INSERT_BOTTOM_BUTTON_ID,
+            ),
         };
         let picker_x = (br.x + (br.width * 0.5 - 155.0).max(0.0)).max(16.0);
         let picker_y = bar_y + 20.0;
@@ -719,7 +726,8 @@ impl FolioApp {
         if self.drag.is_active() || self.overlay.blocks_drag_gripper() {
             return None;
         }
-        let (hp, cached_br) = self.hover.block?;
+        let (hp, cached_hb) = self.hover.block?;
+        let cached_br = cached_hb.rect;
         if hp != pane_id {
             return None;
         }

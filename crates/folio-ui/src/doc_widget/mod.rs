@@ -86,8 +86,7 @@ pub enum DocumentSignal {
     },
     HoverChanged {
         pane_id: u64,
-        hovered: Option<VisibleBlockRect>,
-        hover_top_edge: bool,
+        hovered: Option<crate::render_list::HoveredBlock>,
         pointer_window_y: f32,
     },
     CitationHoverChanged {
@@ -242,8 +241,7 @@ pub struct LiveTabModel {
     pub last_comment_anchors_sig: u64,
     pub last_drawn_scroll_y: f64,
     pub selected_blocks: BTreeSet<usize>,
-    pub hovered_block: Option<usize>,
-    pub hovered_block_top_edge: bool,
+    pub hovered_block: Option<(usize, crate::render_list::BlockInsertEdge)>,
     pub hovered_citation: Option<VisibleCitationRect>,
     pub hovered_link: Option<String>,
     pub active_word_ghost: Option<ActiveWordGhost>,
@@ -290,7 +288,6 @@ impl LiveTabModel {
             last_drawn_scroll_y: 0.0,
             selected_blocks: BTreeSet::new(),
             hovered_block: None,
-            hovered_block_top_edge: false,
             hovered_citation: None,
             hovered_link: None,
             active_word_ghost: None,

@@ -249,7 +249,7 @@ pub(crate) fn finish_drag_selection(tab: &mut LiveTabModel) -> LeftReleaseOutcom
     if !tab.selected_blocks.is_empty() {
         let anchor = tab.selected_blocks.iter().next_back().copied();
         if let Some(a) = anchor {
-            tab.hovered_block = Some(a);
+            tab.hovered_block = Some((a, crate::render_list::BlockInsertEdge::Bottom));
             return LeftReleaseOutcome::BlockSelectionMenu(a);
         }
     }
@@ -313,7 +313,6 @@ pub(crate) fn apply_wheel_scroll(
         moved
     });
     tab.pending_link_click = None;
-    tab.hovered_block_top_edge = false;
     WheelScrollOutcome {
         cleared: ClearedHovers {
             block: tab.hovered_block.take().is_some(),

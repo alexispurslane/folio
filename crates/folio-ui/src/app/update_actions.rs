@@ -417,7 +417,6 @@ impl FolioApp {
             Message::BlockMenuDelete(pane_id, block_idx) => {
                 self.overlay.close_block_menu();
                 self.hover.block = None;
-        self.hover.block_top_edge = false;
                 let focus_task = self.focus_editor();
                 let op_task = self.apply_block_menu_op(pane_id, block_idx, |doc, targets, cur| {
                     doc.delete_blocks(targets, cur).new_cursor
@@ -758,7 +757,6 @@ impl FolioApp {
             .get_mut(&tab_entry.tab_id)
             .is_some_and(|tab| commit_block_drag_move(tab, &drag));
         self.hover.block = None;
-        self.hover.block_top_edge = false;
         let focus_task = self.focus_editor();
         if moved_any {
             self.mark_document_dirty(tab_entry.doc_id);

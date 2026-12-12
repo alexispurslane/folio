@@ -247,12 +247,11 @@ impl<Message> DocumentWidget<Message> {
 
         let hover = compute_hover_update(&self.view, pos, ctx.bounds);
 
-        if let Some((hovered, hover_top_edge)) = hover.block {
+        if let Some(hovered) = hover.block {
             ctx.shell
                 .publish((self.on_signal)(DocumentSignal::HoverChanged {
                     pane_id: self.pane_id,
                     hovered,
-                    hover_top_edge,
                     pointer_window_y: position.y,
                 }));
         }

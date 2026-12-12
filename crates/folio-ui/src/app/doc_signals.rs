@@ -26,14 +26,8 @@ impl FolioApp {
             DocumentSignal::HoverChanged {
                 pane_id,
                 hovered,
-                hover_top_edge,
                 pointer_window_y,
-            } => self.handle_hover_changed_signal(
-                PaneId(pane_id),
-                hovered,
-                hover_top_edge,
-                pointer_window_y,
-            ),
+            } => self.handle_hover_changed_signal(PaneId(pane_id), hovered, pointer_window_y),
             DocumentSignal::CitationHoverChanged { pane_id, hovered } => {
                 self.handle_citation_hover_signal(PaneId(pane_id), hovered)
             }
@@ -176,23 +170,20 @@ impl FolioApp {
     fn handle_hover_changed_signal(
         &mut self,
         pid: PaneId,
-        hovered: Option<crate::render_list::VisibleBlockRect>,
-        hover_top_edge: bool,
+        hovered: Option<crate::render_list::HoveredBlock>,
         pointer_window_y: f32,
     ) -> Task<Message> {
-        let top_edge = hover_top_edge && hovered.is_some_and(|r| r.block_idx == 0);
+        let normalized = hovered.map(|hb| crate::render_list::HoveredBlock::new(hb.rect, hb.insert_edge));
         if let Some(tab_id) = self.workspace.active_tab_of(pid).map(|t| t.tab_id)
             && let Some(tab) = self.tab_models.get_mut(&tab_id)
         {
-            tab.hovered_block = hovered.map(|r| r.block_idx);
-            tab.hovered_block_top_edge = top_edge;
+            tab.hovered_block = normalized.map(|hb| (hb.rect.block_idx, hb.insert_edge));
             if pointer_window_y > 0.0 {
                 tab.last_pointer_window_y = pointer_window_y;
             }
         }
         if !self.drag.is_active() && !self.overlay.blocks_drag_gripper() {
-            self.hover.block = hovered.map(|rect| (pid, rect));
-            self.hover.block_top_edge = top_edge;
+            self.hover.block = normalized.map(|hb| (pid, hb));
         }
         Task::none()
     }
@@ -328,7 +319,6 @@ impl FolioApp {
         let outcome = apply_wheel_scroll(tab, delta, viewport_height, &self.services);
         if outcome.cleared.block && !self.drag.is_active() && !self.overlay.blocks_drag_gripper() {
             self.hover.block = None;
-            self.hover.block_top_edge = false;
         }
         if outcome.cleared.citation {
             self.hover.citation = None;
@@ -655,7 +645,7 @@ impl FolioApp {
                     })
             });
         if let Some(br) = anchor_rect {
-            self.hover.block = Some((pid, br));
+            self.hover.block = Some((pid, crate::render_list::HoveredBlock::bottom(br)));
         }
         let (x, y) = anchor_rect
             .map(|br| ((br.x - 4.0).max(44.0), br.grip_y.max(16.0)))

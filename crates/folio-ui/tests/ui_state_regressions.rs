@@ -2990,7 +2990,7 @@ fn hover_state_clear_transient_resets_transient_targets_cleanly() {
         drop: Some((pane, DropZone::Center)),
         block: Some((
             pane,
-            VisibleBlockRect {
+            folio_ui::HoveredBlock::bottom(VisibleBlockRect {
                 block_idx: 2,
                 block_type: BlockType::Table,
                 x: 60.0,
@@ -3000,9 +3000,8 @@ fn hover_state_clear_transient_resets_transient_targets_cleanly() {
                 content_indent_x: 0.0,
                 content_top_pad_y: 0.0,
                 grip_y: 40.0,
-            },
+            }),
         )),
-        block_top_edge: false,
         citation: Some((
             pane,
             VisibleCitationRect {

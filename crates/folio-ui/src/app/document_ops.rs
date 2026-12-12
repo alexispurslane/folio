@@ -136,7 +136,6 @@ impl FolioApp {
             session.pause();
         }
         self.hover.block = None;
-        self.hover.block_top_edge = false;
         self.hover.link = None;
         self.mark_editor_focused();
         self.sync_active_document_views();

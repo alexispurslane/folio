@@ -955,6 +955,21 @@ impl FolioApp {
                 palette.selected
             );
         }
+        if let Some((_, hb)) = self.hover.block {
+            assert!(
+                hb.insert_edge != crate::render_list::BlockInsertEdge::Top || hb.rect.block_idx == 0,
+                "HoverState::block has Top insert_edge on non-zero block {}",
+                hb.rect.block_idx
+            );
+        }
+        for (tid, tab) in &self.tab_models {
+            if let Some((idx, edge)) = tab.hovered_block {
+                assert!(
+                    edge != crate::render_list::BlockInsertEdge::Top || idx == 0,
+                    "LiveTabModel {tid:?} has Top insert_edge on non-zero block {idx}"
+                );
+            }
+        }
         self.services.check_invariants();
     }
 

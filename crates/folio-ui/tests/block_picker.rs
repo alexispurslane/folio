@@ -507,8 +507,7 @@ fn clicking_rendered_left_drag_gripper_over_document_canvas_opens_block_menu() {
     app.set_visible_blocks_for_tests(vec![br], 1280.0, 800.0);
     let _ = app.update(Message::Document(DocumentSignal::HoverChanged {
         pane_id: pane.0,
-        hovered: Some(br),
-        hover_top_edge: false,
+        hovered: Some(folio_ui::HoveredBlock::bottom(br)),
         pointer_window_y: 0.0,
     }));
 
@@ -547,8 +546,7 @@ fn clicking_rendered_left_drag_gripper_over_document_canvas_opens_block_menu() {
     let _ = app.update(Message::DismissOverlay);
     let _ = app.update(Message::Document(DocumentSignal::HoverChanged {
         pane_id: pane.0,
-        hovered: Some(br),
-        hover_top_edge: false,
+        hovered: Some(folio_ui::HoveredBlock::bottom(br)),
         pointer_window_y: 0.0,
     }));
     let (grip_center, press_msgs): (iced::Point, Vec<Message>) = {
@@ -988,8 +986,10 @@ fn modify_block_menu_shows_dual_dialogue_toggle_and_all_five_flag_rows() {
 
 #[test]
 fn insert_block_at_top_of_document_via_top_edge_hover_bar_and_undo() {
-    use folio_ui::DocumentSignal;
-    use folio_ui::VisibleBlockRect;
+    use folio_ui::{
+        BLOCK_INSERT_BOTTOM_BUTTON_ID, BLOCK_INSERT_TOP_BUTTON_ID, BlockInsertEdge, DocumentSignal,
+        HoveredBlock, VisibleBlockRect,
+    };
 
     let (_dir, mut app) = boot_test_app();
     let pane = app.inspect_ui_state().focused_pane;
@@ -1013,8 +1013,7 @@ fn insert_block_at_top_of_document_via_top_edge_hover_bar_and_undo() {
     // 1. Hovering the bottom half of block 0 shows only the bottom `+` bar (`insert_at = 1`).
     let _ = app.update(Message::Document(DocumentSignal::HoverChanged {
         pane_id: pane.0,
-        hovered: Some(rect0),
-        hover_top_edge: false,
+        hovered: Some(HoveredBlock::bottom(rect0)),
         pointer_window_y: 100.0,
     }));
     {
@@ -1024,12 +1023,12 @@ fn insert_block_at_top_of_document_via_top_edge_hover_bar_and_undo() {
             app.view(),
         );
         assert!(
-            sim.find(iced_test::selector::id("block-insert-bar-bottom"))
+            sim.find(iced_test::selector::id(BLOCK_INSERT_BOTTOM_BUTTON_ID))
                 .is_ok(),
             "hovering bottom half of block 0 must render bottom + bar"
         );
         assert!(
-            sim.find(iced_test::selector::id("block-insert-bar-top"))
+            sim.find(iced_test::selector::id(BLOCK_INSERT_TOP_BUTTON_ID))
                 .is_err(),
             "only one + bar must be visible at a time on block 0"
         );
@@ -1038,8 +1037,7 @@ fn insert_block_at_top_of_document_via_top_edge_hover_bar_and_undo() {
     // 2. Hovering the top half / top margin of block 0 shows only the top `+` bar (`insert_at = 0`).
     let _ = app.update(Message::Document(DocumentSignal::HoverChanged {
         pane_id: pane.0,
-        hovered: Some(rect0),
-        hover_top_edge: true,
+        hovered: Some(HoveredBlock::new(rect0, BlockInsertEdge::Top)),
         pointer_window_y: 66.0,
     }));
     let open_top_msgs: Vec<Message> = {
@@ -1049,11 +1047,11 @@ fn insert_block_at_top_of_document_via_top_edge_hover_bar_and_undo() {
             app.view(),
         );
         assert!(
-            sim.find(iced_test::selector::id("block-insert-bar-bottom"))
+            sim.find(iced_test::selector::id(BLOCK_INSERT_BOTTOM_BUTTON_ID))
                 .is_err(),
             "top-edge hover on block 0 must hide the bottom + bar"
         );
-        sim.click(iced_test::selector::id("block-insert-bar-top"))
+        sim.click(iced_test::selector::id(BLOCK_INSERT_TOP_BUTTON_ID))
             .expect("clicking top + bar on block 0 must open Insert Picker at index 0");
         sim.into_messages().collect()
     };
@@ -1102,4 +1100,54 @@ fn insert_block_at_top_of_document_via_top_edge_hover_bar_and_undo() {
     assert_eq!(after_meta.active_doc_blocks[0].0, BlockType::DocumentMetadata);
     assert_eq!(after_meta.active_doc_blocks[1], orig_block0);
     assert_eq!(after_meta.active_doc_block_ids[1], orig_block0_id);
+}
+
+#[test]
+fn scrolled_off_top_of_block_zero_hides_top_insert_bar() {
+    use folio_ui::{
+        BLOCK_INSERT_TOP_BUTTON_ID, BlockInsertEdge, DocumentSignal, HoveredBlock, VisibleBlockRect,
+    };
+
+    let (_dir, mut app) = boot_test_app();
+    let pane = app.inspect_ui_state().focused_pane;
+    let first_bt = app.inspect_ui_state().active_doc_blocks[0].0;
+    // Tall block 0 whose top edge has scrolled above the viewport (`y = -40.0`).
+    let rect0 = VisibleBlockRect {
+        block_idx: 0,
+        block_type: first_bt,
+        x: 120.0,
+        y: -40.0,
+        width: 600.0,
+        height: 200.0,
+        content_indent_x: 0.0,
+        content_top_pad_y: 0.0,
+        grip_y: -40.0,
+    };
+    app.set_visible_blocks_for_tests(vec![rect0], 1100.0, 760.0);
+    let _ = app.update(Message::Document(DocumentSignal::HoverChanged {
+        pane_id: pane.0,
+        hovered: Some(HoveredBlock::new(rect0, BlockInsertEdge::Top)),
+        pointer_window_y: 12.0,
+    }));
+    let mut sim = Simulator::with_size(
+        iced::Settings::default(),
+        Size::new(1100.0, 760.0),
+        app.view(),
+    );
+    assert!(
+        sim.find(iced_test::selector::id(BLOCK_INSERT_TOP_BUTTON_ID))
+            .is_err(),
+        "top + bar must not render over scrolled-off block 0 when br.y < 0.0"
+    );
+
+    // Non-zero blocks always normalize BlockInsertEdge::Top to Bottom.
+    let rect1 = VisibleBlockRect {
+        block_idx: 1,
+        y: 64.0,
+        height: 40.0,
+        ..rect0
+    };
+    let normalized = HoveredBlock::new(rect1, BlockInsertEdge::Top);
+    assert_eq!(normalized.insert_edge, BlockInsertEdge::Bottom);
+    assert_eq!(normalized.insert_at(), 2);
 }

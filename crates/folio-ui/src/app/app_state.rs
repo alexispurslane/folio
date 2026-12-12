@@ -4,7 +4,7 @@ use super::citations_ops::StoreWriteOp;
 use super::{CachedImage, CloudSyncState, SettingsTab, link_ops, metadata_ops};
 use crate::doc_map::DocumentMapSource;
 use crate::font_preview::FontPreviewKey;
-use crate::render_list::{VisibleBlockRect, VisibleCitationRect};
+use crate::render_list::{HoveredBlock, VisibleCitationRect};
 use crate::video_player::{LoadedVideo, VideoPlaybackSession};
 use crate::workspace::{DocId, DropZone, PaneId};
 use arc_swap::ArcSwap;
@@ -30,8 +30,7 @@ pub(crate) struct ChromeState {
 #[derive(Default)]
 pub struct HoverState {
     pub drop: Option<(PaneId, DropZone)>,
-    pub block: Option<(PaneId, VisibleBlockRect)>,
-    pub block_top_edge: bool,
+    pub block: Option<(PaneId, HoveredBlock)>,
     pub citation: Option<(PaneId, VisibleCitationRect)>,
     pub link: Option<(PaneId, String)>,
     pub margin_comment: Option<(PaneId, usize)>,
