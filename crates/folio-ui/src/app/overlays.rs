@@ -12,7 +12,7 @@ use super::margin_comments::{
 use super::widgets::truncate;
 use super::{
     AutocompleteRowSpec, AutocompleteState, BlockMenuState, CitationEditorState, ContextMenuState,
-    FolioApp, InsertPickerState, KillRingPickerState, Message,
+    ConvertToMetadataConfirmState, FolioApp, InsertPickerState, KillRingPickerState, Message,
 };
 use crate::block_picker::{
     BLOCK_MENU_SEARCH_ID, BlockPickerGridEntry, BlockPickerGroup, INSERT_PICKER_SEARCH_ID,
@@ -526,7 +526,7 @@ impl FolioApp {
     ) -> Element<'a, Message> {
         let p = self.settings.theme.palette();
         let pane_id = picker.pane_id;
-        let after_block = picker.after_block;
+        let insert_at = picker.insert_at;
         let candidates = self.insertable_block_types_for_pane(pane_id);
         let selector = self.view_block_selector(BlockSelectorSpec {
             header_label: "Insert block",
@@ -536,7 +536,7 @@ impl FolioApp {
             selected: picker.selected,
             candidates: &candidates,
             uniform_type: None,
-            on_pick: move |bt| Message::InsertBlockType(pane_id, after_block, bt),
+            on_pick: move |bt| Message::InsertBlockType(pane_id, insert_at, bt),
         });
 
         container(selector)
@@ -559,6 +559,77 @@ pub(super) struct BlockSelectorSpec<'a, 'b, F> {
 }
 
 /// Widget ID for the Modify Block menu's quiet `Dual dialogue` toggle row.
+/// Stable semantic widget IDs for the cursor-anchored `Convert to Metadata` confirmation popup.
+pub const CONVERT_METADATA_CONFIRM_POPUP_ID: &str = "convert-metadata-confirm-popup";
+pub const CONVERT_METADATA_CONFIRM_YES_ID: &str = "convert-metadata-confirm-yes";
+pub const CONVERT_METADATA_CONFIRM_NO_ID: &str = "convert-metadata-confirm-no";
+
+impl FolioApp {
+    /// Renders the compact cursor-anchored destructive confirmation popup matching the floating
+    /// selection toolbar's pill/card geometry (`kit::elevated_popover_surface`, `padding([5, 8])`).
+    pub(super) fn view_convert_to_metadata_confirm<'a>(
+        &'a self,
+        state: &'a ConvertToMetadataConfirmState,
+    ) -> Element<'a, Message> {
+        let p = self.settings.theme.palette();
+        let prompt = if state.targets.len() == 1 {
+            "Erase block and turn into Metadata?".to_owned()
+        } else {
+            format!("Erase {} blocks and turn into Metadata?", state.targets.len())
+        };
+        let yes_btn = kit::with_id(
+            CONVERT_METADATA_CONFIRM_YES_ID,
+            kit::danger_primary_button(
+                "Yes",
+                Message::ConfirmConvertToMetadata,
+                state.selected_yes,
+                p,
+            ),
+        );
+        let no_btn = kit::with_id(
+            CONVERT_METADATA_CONFIRM_NO_ID,
+            kit::subtle_button_focused(
+                "No",
+                Message::CancelConvertToMetadata,
+                !state.selected_yes,
+                p,
+            ),
+        );
+        let content = row![
+            text(prompt)
+                .size(12.0)
+                .wrapping(text::Wrapping::None)
+                .color(kit::rgba(p.ink)),
+            yes_btn,
+            no_btn,
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        let card = container(content)
+            .id(Id::new(CONVERT_METADATA_CONFIRM_POPUP_ID))
+            .padding([5, 8])
+            .style(move |_| kit::elevated_popover_surface(p));
+
+        let est_w = 340.0_f32;
+        let px = (state.anchor_x - est_w * 0.5).max(8.0);
+        let py = state.anchor_y + 10.0;
+
+        let dismiss_layer = mouse_area(
+            container(space::horizontal())
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .on_press(Message::CancelConvertToMetadata);
+
+        stack![
+            dismiss_layer,
+            UnclampedPin::clamped(opaque(card), px, py, 8.0),
+        ]
+        .into()
+    }
+}
+
 pub const BLOCK_MENU_DUAL_DIALOGUE_TOGGLE_ID: &str = "block-menu-dual-dialogue-toggle";
 
 pub(super) const BLOCK_MENU_SUBMENU_W: f32 = 148.0;
@@ -728,13 +799,14 @@ impl FolioApp {
         let block_idx = menu.block_idx;
         col = col.push(actions_col);
         if !is_sole_metadata {
+            let candidates = self.convertible_block_types_for_pane(pane_id);
             let selector = mouse_area(self.view_block_selector(BlockSelectorSpec {
                 header_label: "Turn into",
                 placeholder: "Filter block types…",
                 search_id: BLOCK_MENU_SEARCH_ID,
                 query: &menu.query,
                 selected: menu.selected,
-                candidates: BlockType::convertible_all(),
+                candidates: &candidates,
                 uniform_type,
                 on_pick: move |bt| Message::BlockMenuConvert(pane_id, block_idx, bt),
             }))

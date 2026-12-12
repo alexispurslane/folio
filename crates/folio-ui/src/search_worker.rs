@@ -27,9 +27,10 @@ use folio_core::{
     SearchIgnoreStore, SearchMatchSpan, SearchQuery,
 };
 use std::ops::Range;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 /// Documents at or below this block count complete synchronously in Phase 1 with zero frame delay.
 pub const SYNC_SEARCH_BLOCK_THRESHOLD: usize = 512;
@@ -152,6 +153,8 @@ pub struct SharedSearchCache {
     error: ArcSwap<Option<String>>,
     meta: ArcSwap<SearchSnapshotMeta>,
     ready_replace_all: ArcSwap<Option<ReadyReplaceAllBatch>>,
+    replace_all_completed: AtomicUsize,
+    replace_all_total: AtomicUsize,
     revision: AtomicU64,
     full_scan_count: AtomicU64,
     incremental_patch_count: AtomicU64,
@@ -176,6 +179,8 @@ impl SharedSearchCache {
             error: ArcSwap::from_pointee(None),
             meta: ArcSwap::from_pointee(SearchSnapshotMeta::default()),
             ready_replace_all: ArcSwap::from_pointee(None),
+            replace_all_completed: AtomicUsize::new(0),
+            replace_all_total: AtomicUsize::new(0),
             revision: AtomicU64::new(0),
             full_scan_count: AtomicU64::new(0),
             incremental_patch_count: AtomicU64::new(0),
@@ -216,6 +221,19 @@ impl SharedSearchCache {
     pub fn take_ready_replace_all(&self) -> Option<ReadyReplaceAllBatch> {
         let prev = self.ready_replace_all.swap(Arc::new(None));
         Arc::unwrap_or_clone(prev)
+    }
+
+    /// Returns `(completed_matches, total_matches)` for any active async `Replace All` job.
+    pub fn replace_all_progress(&self) -> (usize, usize) {
+        (
+            self.replace_all_completed.load(Ordering::Acquire),
+            self.replace_all_total.load(Ordering::Acquire),
+        )
+    }
+
+    fn set_replace_all_progress(&self, completed: usize, total: usize) {
+        self.replace_all_total.store(total, Ordering::Release);
+        self.replace_all_completed.store(completed, Ordering::Release);
     }
 
     /// Wait-free lookup of a cached expanded replacement string for one match inside `generation`.
@@ -818,6 +836,7 @@ impl SearchWorker {
         let pattern = Arc::new(CompiledSearchPattern::compile(&req.query).ok()??);
         let cancel_token = self.cache.replace_cancel_seq.fetch_add(1, Ordering::AcqRel) + 1;
         self.cache.ready_replace_all.store(Arc::new(None));
+        self.cache.set_replace_all_progress(0, 0);
         let job_id = self.next_replace_job_id.fetch_add(1, Ordering::AcqRel) + 1;
         self.submitted_replace_id.store(job_id, Ordering::Release);
         let _ = self
@@ -835,6 +854,7 @@ impl SearchWorker {
     pub fn cancel_replace_all(&self) {
         self.cache.replace_cancel_seq.fetch_add(1, Ordering::AcqRel);
         self.cache.ready_replace_all.store(Arc::new(None));
+        self.cache.set_replace_all_progress(0, 0);
     }
 
     /// Returns `true` while any background scan or `Replace All` job is still in flight.
@@ -1066,6 +1086,9 @@ impl SearchWorkerLoop {
             return;
         };
 
+        let total_matches = spans.len();
+        self.cache.set_replace_all_progress(0, total_matches);
+
         let epoch = (job.req.query_epoch, job.req.replacement_epoch);
         let warm_ok = warm_replacements_parallel(ReplParallelJob {
             repl_cache: Arc::clone(&self.cache.repl_cache),
@@ -1091,7 +1114,15 @@ impl SearchWorkerLoop {
             epoch,
             matches: &spans,
         };
-        let Some(items) = assemble_replace_all_items(&inline_ctx, &runs, &cancel) else {
+        let mut last_notify = Instant::now();
+        let Some(items) = assemble_replace_all_items_with_progress(&inline_ctx, &runs, &cancel, |done| {
+            self.cache.set_replace_all_progress(done, total_matches);
+            if last_notify.elapsed() >= Duration::from_millis(25) {
+                let rev = self.cache.revision.fetch_add(1, Ordering::Release) + 1;
+                notify_search_published(&self.on_published, rev);
+                last_notify = Instant::now();
+            }
+        }) else {
             self.completed_replace_id
                 .fetch_max(job.job_id, Ordering::AcqRel);
             return;
@@ -1353,11 +1384,25 @@ fn assemble_replace_all_items(
     runs: &[BlockMatchRun],
     cancel: &EvalCancelToken,
 ) -> Option<Vec<ReplaceAllItem>> {
+    assemble_replace_all_items_with_progress(ctx, runs, cancel, |_| {})
+}
+
+fn assemble_replace_all_items_with_progress(
+    ctx: &ReplInlineCtx<'_>,
+    runs: &[BlockMatchRun],
+    cancel: &EvalCancelToken,
+    mut on_progress: impl FnMut(usize),
+) -> Option<Vec<ReplaceAllItem>> {
     let mut items = Vec::with_capacity(ctx.matches.len());
     let mut scratch_spans: Vec<(u32, u32)> = Vec::new();
     for (idx, run) in runs.iter().enumerate() {
-        if idx % CANCEL_CHECK_INTERVAL == 0 && cancel.is_cancelled() {
-            return None;
+        if idx % CANCEL_CHECK_INTERVAL == 0 {
+            if cancel.is_cancelled() {
+                return None;
+            }
+            if idx > 0 {
+                on_progress(items.len());
+            }
         }
         let block_idx = run.block_idx as usize;
         if block_idx >= ctx.snapshot.block_count() {

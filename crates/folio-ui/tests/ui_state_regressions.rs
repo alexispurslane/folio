@@ -1389,6 +1389,148 @@ fn autocorrect_all_issues_is_a_single_atomic_undo_step() {
 }
 
 #[test]
+fn background_spell_fix_all_shows_progress_bar_and_cancels_on_button_edit_or_tab_switch() {
+    use iced::Size;
+    use iced_test::{Simulator, selector};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let doc_path = tmp.path().join("long-typos.md");
+    let mut md = String::new();
+    for _ in 0..80 {
+        md.push_str("Heidegger studies philosohy and epistmology.\n\n");
+    }
+    fs::write(&doc_path, &md).expect("write doc");
+
+    let dict = Arc::new(SpellDictionary::from_entries([
+        ("heidegger", 100),
+        ("studies", 100),
+        ("philosophy", 100),
+        ("and", 100),
+        ("epistemology", 100),
+    ]));
+    let (mut app, _task) = FolioApp::boot_with_config(FolioBootConfig {
+        fonts: shared_fonts(),
+        spell_dict: dict,
+        personal_dict: PersonalDictionary::default(),
+        cli_paths: vec![doc_path],
+        settings_path: Some(tmp.path().join("settings.json")),
+        citations_db_path: None,
+        enable_firefox_watcher: false,
+        load_sync_creds: false,
+    });
+    let _ = app.update(Message::ToggleLeftDrawer(folio_ui::app::LeftDrawer::Spelling));
+    app.flush_background_workers_sync();
+    assert_eq!(app.services.spell_cache.doc_issues().len(), 160);
+
+    // 1. AutoCorrectAllIssues returns immediately with an in-flight background job.
+    let _ = app.update(Message::AutoCorrectAllIssues);
+    let in_flight = app
+        .spell_fix_all_in_flight()
+        .expect("AutoCorrectAllIssues must start an async Fix All job");
+    assert_eq!(in_flight.total, 160);
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[0].1,
+        "Heidegger studies philosohy and epistmology.",
+        "document must not be mutated synchronously before the worker completes"
+    );
+
+    // Progress bar + Cancel button render in the Spelling drawer while in flight.
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(
+            sim.find(selector::id("spelling-fix-all-progress")).is_ok(),
+            "in-flight Fix All must render the shared progress bar"
+        );
+        assert!(
+            sim.find(selector::id("spelling-cancel-fix-all")).is_ok(),
+            "in-flight Fix All must render the Cancel button"
+        );
+        assert!(
+            sim.find(selector::id("spelling-fix-all")).is_err(),
+            "Fix All button must be replaced while Fix All is running"
+        );
+    }
+
+    // Progress event updates completed/total count cleanly.
+    let _ = app.update(Message::Worker(folio_ui::app::WorkerEvent::SpellFixAllProgress {
+        job_id: in_flight.job_id,
+        completed: 64,
+        total: 160,
+    }));
+    assert_eq!(app.spell_fix_all_in_flight().map(|p| p.completed), Some(64));
+
+    // 2. Pressing Cancel aborts the job with zero edits.
+    let _ = app.update(Message::CancelSpellFixAll);
+    assert!(app.spell_fix_all_in_flight().is_none());
+    app.flush_background_workers_sync();
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[0].1,
+        "Heidegger studies philosohy and epistmology.",
+        "cancelling Fix All must leave the document unchanged"
+    );
+
+    // 3. Editing the document mid-run auto-cancels Fix All and discards stale ready batches.
+    let _ = app.update(Message::AutoCorrectAllIssues);
+    assert!(app.spell_fix_all_in_flight().is_some());
+    app.type_in_block_at(0, 0, "Note: ");
+    assert!(
+        app.spell_fix_all_in_flight().is_none(),
+        "editing the document must cancel active Fix All"
+    );
+    app.flush_background_workers_sync();
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[0].1,
+        "Note: Heidegger studies philosohy and epistmology.",
+        "stale Fix All batch must not overwrite user edits"
+    );
+
+    // 4. Switching tabs mid-run cancels Fix All cleanly.
+    let _ = app.update(Message::AutoCorrectAllIssues);
+    assert!(app.spell_fix_all_in_flight().is_some());
+    let pane = app.workspace.focused_pane;
+    let _ = app.update(Message::NewTabInPane(pane));
+    assert!(
+        app.spell_fix_all_in_flight().is_none(),
+        "switching tabs must cancel active Fix All"
+    );
+    let _ = app.update(Message::SelectTab(pane, 0));
+    app.flush_background_workers_sync();
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[0].1,
+        "Note: Heidegger studies philosohy and epistmology.",
+        "Fix All cancelled by tab switch must not apply partial edits"
+    );
+
+    // 5. Running Fix All to completion commits all 160 fixes in one atomic undoable step.
+    let _ = app.update(Message::AutoCorrectAllIssues);
+    assert!(app.spell_fix_all_in_flight().is_some());
+    app.flush_background_workers_sync();
+    assert!(app.spell_fix_all_in_flight().is_none());
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[0].1,
+        "Note: Heidegger studies philosophy and epistemology."
+    );
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[79].1,
+        "Heidegger studies philosophy and epistemology."
+    );
+    let _ = app.update(Message::ContextUndo);
+    app.flush_background_workers_sync();
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[0].1,
+        "Note: Heidegger studies philosohy and epistmology."
+    );
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks[79].1,
+        "Heidegger studies philosohy and epistmology."
+    );
+}
+
+#[test]
 fn status_bar_checkbox_hides_and_restores_bottom_metrics_hud_and_persists() {
     use iced::Size;
     use iced_test::{Simulator, selector};
@@ -2859,6 +3001,7 @@ fn hover_state_clear_transient_resets_transient_targets_cleanly() {
                 grip_y: 40.0,
             },
         )),
+        block_top_edge: false,
         citation: Some((
             pane,
             VisibleCitationRect {
@@ -3140,11 +3283,11 @@ fn script_index_worker_ignores_inactive_tab_events_on_pure_prose_doc() {
     let doc1_id = app.inspect_ui_state().active_doc_id.expect("doc 1");
 
     // Populate tab 1 with screenplay blocks (scene + speaker + dialogue).
-    let _ = app.update(Message::InsertBlockType(pane, 1, BlockType::SceneHeading));
+    let _ = app.update(Message::InsertBlockType(pane, 2, BlockType::SceneHeading));
     app.type_in_block_at(2, 0, "INT. HARBOR - DAY");
-    let _ = app.update(Message::InsertBlockType(pane, 2, BlockType::Character));
+    let _ = app.update(Message::InsertBlockType(pane, 3, BlockType::Character));
     app.type_in_block_at(3, 0, "MARA");
-    let _ = app.update(Message::InsertBlockType(pane, 3, BlockType::Dialogue));
+    let _ = app.update(Message::InsertBlockType(pane, 4, BlockType::Dialogue));
     app.type_in_block_at(4, 0, "Ready.");
     app.flush_background_workers_sync();
     assert_eq!(app.services.script_cache.snapshot().characters.len(), 1);
@@ -3183,7 +3326,7 @@ fn script_index_worker_restores_doc_id_after_script_prose_script_tab_roundtrip()
     let doc1_id = app.inspect_ui_state().active_doc_id.expect("doc 1");
 
     // Empty Transition block -> script_block_count == 1 with empty cast/locations.
-    let _ = app.update(Message::InsertBlockType(pane, 1, BlockType::Transition));
+    let _ = app.update(Message::InsertBlockType(pane, 2, BlockType::Transition));
     app.flush_background_workers_sync();
     assert_eq!(app.services.script_cache.snapshot().doc_id, doc1_id.0);
 
@@ -3219,7 +3362,7 @@ fn right_drawer_script_tab_persists_in_settings_json_without_rendering_on_pure_p
     assert_ne!(app.effective_right_drawer(), RightDrawer::Script);
 
     // After inserting a screenplay block, Script tab activates and persists cleanly to settings.json.
-    let _ = app.update(Message::InsertBlockType(pane, 1, BlockType::SceneHeading));
+    let _ = app.update(Message::InsertBlockType(pane, 2, BlockType::SceneHeading));
     let _ = app.update(Message::SelectRightDrawer(RightDrawer::Script));
     assert_eq!(app.effective_right_drawer(), RightDrawer::Script);
     let on_disk = AppSettings::load_from_path(&settings_path);
@@ -3250,7 +3393,7 @@ fn reset_script_only_search_scope_keeps_focused_idx_none_on_empty_query() {
 
     // Insert a screenplay block and pick a script-only search scope while the search query is empty
     // and the Search drawer is closed.
-    let _ = app.update(Message::InsertBlockType(pane, 1, BlockType::SceneHeading));
+    let _ = app.update(Message::InsertBlockType(pane, 2, BlockType::SceneHeading));
     let _ = app.update(Message::SetSearchBlockScope(BlockKindMask::SCENE_HEADINGS));
     assert_eq!(app.search.block_kind_mask, BlockKindMask::SCENE_HEADINGS);
     assert!(app.search.query.is_empty());
@@ -3266,5 +3409,150 @@ fn reset_script_only_search_scope_keeps_focused_idx_none_on_empty_query() {
         app.search.focused_idx, None,
         "resetting a script-only search scope on an empty query must keep focused_idx as None"
     );
+}
+
+fn simulate_named_key(app: &mut FolioApp, named: iced::keyboard::key::Named) {
+    use iced::keyboard::{self, Key, Modifiers};
+    use iced::{Event, Size};
+    use iced_test::Simulator;
+
+    let ev = Event::Keyboard(keyboard::Event::KeyPressed {
+        key: Key::Named(named),
+        modified_key: Key::Named(named),
+        physical_key: keyboard::key::Physical::Unidentified(
+            keyboard::key::NativeCode::Unidentified,
+        ),
+        location: keyboard::Location::Standard,
+        modifiers: Modifiers::empty(),
+        text: None,
+        repeat: false,
+    });
+    let msgs: Vec<Message> = {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        let _ = sim.simulate([ev]);
+        sim.into_messages().collect()
+    };
+    for m in msgs {
+        let _ = app.update(m);
+    }
+}
+
+#[test]
+fn convert_block_to_metadata_popup_confirms_cancels_toggles_keys_and_undoes() {
+    use folio_core::BlockType;
+    use folio_ui::app::{
+        CONVERT_METADATA_CONFIRM_NO_ID, CONVERT_METADATA_CONFIRM_POPUP_ID,
+        CONVERT_METADATA_CONFIRM_YES_ID, METADATA_FIELD_TITLE_ID,
+    };
+    use iced::keyboard;
+    use iced::Size;
+    use iced_test::{Simulator, selector};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let doc_path = tmp.path().join("convert_meta.md");
+    fs::write(&doc_path, "# Draft\n\nBody paragraph.\n\nTrailing note.").expect("write doc");
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![doc_path]);
+    let pane = app.workspace.focused_pane;
+    let before = app.inspect_ui_state();
+    let orig_id0 = before.active_doc_block_ids[0];
+    let orig_id2 = before.active_doc_block_ids[2];
+
+    // 1. Block Menu shows Metadata under Turn into when no DocumentMetadata exists.
+    let _ = app.update(Message::BlockGripperPress(pane, 1, 160.0, 140.0));
+    let _ = app.update(Message::BlockDragRelease);
+    let pick_meta_msgs: Vec<Message> = {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        sim.click("Metadata")
+            .expect("Block Menu Turn into must list Metadata when document has none");
+        sim.into_messages().collect()
+    };
+    for m in pick_meta_msgs {
+        let _ = app.update(m);
+    }
+
+    // 2. Popup opens directly with Yes pre-selected and document NOT mutated yet.
+    assert!(app.is_confirm_convert_to_metadata_open());
+    assert_eq!(app.confirm_convert_to_metadata_selected_yes(), Some(true));
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks,
+        before.active_doc_blocks,
+        "opening confirmation popup must not mutate the document yet"
+    );
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(sim.find(selector::id(CONVERT_METADATA_CONFIRM_POPUP_ID)).is_ok());
+        assert!(sim.find("Erase block and turn into Metadata?").is_ok());
+        assert!(sim.find(selector::id(CONVERT_METADATA_CONFIRM_YES_ID)).is_ok());
+        assert!(sim.find(selector::id(CONVERT_METADATA_CONFIRM_NO_ID)).is_ok());
+    }
+
+    // 3. Pressing Right toggles to No; pressing Enter on No cancels without mutating.
+    simulate_named_key(&mut app, keyboard::key::Named::ArrowRight);
+    simulate_named_key(&mut app, keyboard::key::Named::Enter);
+    assert!(!app.is_confirm_convert_to_metadata_open());
+    assert_eq!(
+        app.inspect_ui_state().active_doc_blocks,
+        before.active_doc_blocks,
+        "pressing Right then Enter (No) must leave the document untouched"
+    );
+
+    // 4. Re-open on multi-block selection [0, 1], verify plural prompt, and confirm with Enter (Yes default).
+    app.select_blocks_in_active_pane(&[0, 1]);
+    let _ = app.update(Message::BlockMenuConvert(pane, 0, BlockType::DocumentMetadata));
+    assert!(app.is_confirm_convert_to_metadata_open());
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(sim.find("Erase 2 blocks and turn into Metadata?").is_ok());
+    }
+    simulate_named_key(&mut app, keyboard::key::Named::Enter);
+    assert!(!app.is_confirm_convert_to_metadata_open());
+    let after = app.inspect_ui_state();
+    assert_eq!(after.active_doc_blocks.len(), 2);
+    assert_eq!(after.active_doc_blocks[0].0, BlockType::DocumentMetadata);
+    assert_eq!(after.active_doc_block_ids[1], orig_id2);
+    assert!(app.active_doc_metadata_snapshot().is_some());
+
+    // 5. Block Menu now hides Metadata because a singleton DocumentMetadata exists.
+    let _ = app.update(Message::BlockGripperPress(pane, 1, 160.0, 220.0));
+    let _ = app.update(Message::BlockDragRelease);
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            app.view(),
+        );
+        assert!(
+            sim.find("Metadata").is_err(),
+            "Block Menu Turn into must hide Metadata once one exists"
+        );
+    }
+    let _ = app.update(Message::DismissOverlay);
+
+    // 6. Ctrl+Z restores both erased blocks and their durable BlockIds completely.
+    let _ = app.update(Message::ContextUndo);
+    let undone = app.inspect_ui_state();
+    assert_eq!(undone.active_doc_blocks, before.active_doc_blocks);
+    assert_eq!(undone.active_doc_block_ids[0], orig_id0);
+    assert_eq!(undone.active_doc_block_ids[2], orig_id2);
+    assert!(app.active_doc_metadata_snapshot().is_none());
+
+    // Ensure METADATA_FIELD_TITLE_ID is imported and stable.
+    assert!(!METADATA_FIELD_TITLE_ID.is_empty());
 }
 

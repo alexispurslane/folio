@@ -404,7 +404,7 @@ pub(super) fn emit_active_word_ghost(
     atlas: &mut GlyphAtlas,
     sink: &mut QuadSink,
 ) {
-    let text = params.ghost.display_ghost_text();
+    let text = params.ghost.replacement_text();
     if text.is_empty() {
         return;
     }
@@ -435,17 +435,38 @@ pub(super) fn emit_active_word_ghost(
         return;
     };
 
-    let ghost_w: f32 = g_line.glyphs.last().map(|g| g.x + g.advance).unwrap_or(0.0);
-    if ghost_w <= 0.5 {
+    let replacement_w: f32 = g_line.glyphs.last().map(|g| g.x + g.advance).unwrap_or(0.0);
+    if replacement_w <= 0.5 {
         return;
     }
 
+    let font_px = params.typo.font_size_px.max(10.0);
+    let is_autocorrect = params.ghost.kind == GhostKind::Autocorrect;
+    let lead_gap = if is_autocorrect {
+        (font_px * 0.14).max(2.0)
+    } else {
+        0.0
+    };
+    let arrow_w = if is_autocorrect {
+        (font_px * 0.56).clamp(8.0, 14.0)
+    } else {
+        0.0
+    };
+    let trail_gap = if is_autocorrect {
+        (font_px * 0.24).max(3.0)
+    } else {
+        0.0
+    };
+    let arrow_prefix_w = lead_gap + arrow_w + trail_gap;
+    let ghost_w = arrow_prefix_w + replacement_w;
+
     let ghost_x = params.origin.0 + params.local_caret.x + 2.0;
-    let baseline_shift_y = params.origin.1 + line.baseline_y - g_line.baseline_y;
+    let baseline_y = params.origin.1 + line.baseline_y;
+    let baseline_shift_y = baseline_y - g_line.baseline_y;
 
     // When editing mid-line (glyphs exist to the right of the caret) or showing an autocorrect
     // hint, back the ghost with a subtle paper pill so it never collides visually with prose.
-    let bg_color = if has_trailing_glyphs || params.ghost.kind == GhostKind::Autocorrect {
+    let bg_color = if has_trailing_glyphs || is_autocorrect {
         let pad_x = 4.0;
         let pill_x = ghost_x - pad_x * 0.5;
         let pill_y = params.origin.1 + line.y_top + 2.0;
@@ -480,15 +501,63 @@ pub(super) fn emit_active_word_ghost(
         GhostKind::Completion => params.palette.dimmed_ink,
         GhostKind::Autocorrect => params.palette.muted_ink,
     };
+
+    if is_autocorrect {
+        // Font-independent vector right arrow centered vertically on x-height so Courier Prime,
+        // STIX Two Text, and all bundled presets render an identical crisp arrow before the word.
+        let arrow_x = ghost_x + lead_gap;
+        let mid_y = baseline_y - font_px * 0.30;
+        let stroke = (font_px * 0.08).clamp(1.2, 2.0);
+        let head_len = (arrow_w * 0.34).clamp(2.8, 5.0);
+        let head_half = (font_px * 0.19).clamp(2.6, 4.5);
+        let tip_x = arrow_x + arrow_w;
+        sink.push_rect(
+            Rect {
+                x: arrow_x,
+                y: mid_y - stroke * 0.5,
+                width: (arrow_w - stroke * 0.5).max(2.0),
+                height: stroke,
+            },
+            fg_color,
+            params.scale,
+        );
+        const HEAD_STEPS: usize = 3;
+        for step in 1..=HEAD_STEPS {
+            let t = step as f32 / HEAD_STEPS as f32;
+            let bx = tip_x - t * head_len - stroke * 0.5;
+            let dy = t * head_half;
+            sink.push_rect(
+                Rect {
+                    x: bx,
+                    y: mid_y - dy - stroke * 0.5,
+                    width: stroke,
+                    height: stroke,
+                },
+                fg_color,
+                params.scale,
+            );
+            sink.push_rect(
+                Rect {
+                    x: bx,
+                    y: mid_y + dy - stroke * 0.5,
+                    width: stroke,
+                    height: stroke,
+                },
+                fg_color,
+                params.scale,
+            );
+        }
+    }
+
     let draw_style = GlyphDrawStyle {
         fg: fg_color,
         bg: bg_color,
         scale: params.scale,
         raster_mode: params.raster_mode,
     };
-
+    let repl_x = ghost_x + arrow_prefix_w;
     for g in &g_line.glyphs {
-        sink.emit_positioned_glyph(g, (ghost_x, baseline_shift_y), draw_style, atlas);
+        sink.emit_positioned_glyph(g, (repl_x, baseline_shift_y), draw_style, atlas);
     }
 }
 

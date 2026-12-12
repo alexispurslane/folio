@@ -31,6 +31,7 @@ pub(crate) struct ChromeState {
 pub struct HoverState {
     pub drop: Option<(PaneId, DropZone)>,
     pub block: Option<(PaneId, VisibleBlockRect)>,
+    pub block_top_edge: bool,
     pub citation: Option<(PaneId, VisibleCitationRect)>,
     pub link: Option<(PaneId, String)>,
     pub margin_comment: Option<(PaneId, usize)>,
@@ -95,12 +96,21 @@ impl Default for DocMapState {
     }
 }
 
+/// Active progress snapshot for a background spell `Fix All` batch job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FixAllProgressState {
+    pub job_id: u64,
+    pub completed: usize,
+    pub total: usize,
+}
+
 /// Personal dictionary, session-ignored words, and Spelling drawer focus cursor.
 pub(crate) struct SpellingUiState {
     pub(super) personal_dict: PersonalDictionary,
     pub(super) session_ignore_words: HashSet<String>,
     pub(super) focused_issue_idx: Option<usize>,
     pub(super) focused_issue: Option<(usize, std::ops::Range<usize>)>,
+    pub(super) fix_all_in_flight: Option<FixAllProgressState>,
 }
 
 /// Global keyboard focus, modifier state, and Emacs prefix/isearch prompts.

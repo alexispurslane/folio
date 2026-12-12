@@ -693,7 +693,7 @@ pub fn execute_markdown_and_raw_action(
             // Insert a fresh empty Text block, type trigger text, then press Enter.
             let _ = app.update(Message::InsertBlockType(
                 pane_id,
-                after_idx,
+                after_idx + 1,
                 BlockType::Text,
             ));
             model.record_block_type_usage(BlockType::Text);
@@ -791,7 +791,7 @@ fn execute_raw_edit_lifecycle(
         let pane_id = app.workspace.focused_pane;
         let _ = app.update(Message::InsertBlockType(
             pane_id,
-            after_idx,
+            after_idx + 1,
             BlockType::Table,
         ));
         model.record_block_type_usage(BlockType::Table);
@@ -931,6 +931,9 @@ pub fn execute_spell_action(app: &mut FolioApp, model: &mut ReferenceUiModel, ac
                 return;
             }
             let _ = app.update(Message::AutoCorrectAllIssues);
+            if app.spell_fix_all_in_flight().is_some() {
+                app.flush_background_workers_sync();
+            }
             sync_model_after_autocorrect(app, model);
         }
         UiAction::TypePartialWordAndAcceptGhost {

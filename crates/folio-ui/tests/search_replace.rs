@@ -659,6 +659,11 @@ fn large_document_async_search_and_cancellable_replace_all_through_folio_app() {
             app.view(),
         );
         assert!(
+            sim.find(iced_test::selector::id("search-replace-all-progress"))
+                .is_ok(),
+            "in-flight async Replace All must render the shared progress bar"
+        );
+        assert!(
             sim.find(iced_test::selector::id("search-cancel-replace-all"))
                 .is_ok(),
             "in-flight async Replace All must show the Cancel button"

@@ -364,6 +364,7 @@ fn selection_toolbar_link_input_preserves_widget_tree_state_across_shift_and_hov
             content_indent_x: 0.0,
             content_top_pad_y: 0.0,
         }),
+        hover_top_edge: false,
         pointer_window_y: 0.0,
     }));
     let _ = app.update(Message::SelectionFormat(

@@ -261,7 +261,8 @@ pub enum UiAction {
         pos_kind: BlockOffsetPos,
     },
     InsertBlock {
-        after_slot: usize,
+        insert_slot: usize,
+        at_top: bool,
         at_end: bool,
         block_type: BlockType,
     },
@@ -283,6 +284,11 @@ pub enum UiAction {
         selection_mask: u8,
         target: BlockType,
     },
+    ConvertBlocksToMetadata {
+        selection_mask: u8,
+        confirm: bool,
+        toggle_count: u8,
+    },
     ToggleBlockFlag {
         block_slot: usize,
         flag_idx: usize,
@@ -303,7 +309,7 @@ pub enum UiAction {
         block_slot: usize,
     },
     InsertDocumentMetadata {
-        after_slot: usize,
+        insert_slot: usize,
     },
     EditDocumentMetadataField {
         field_idx: usize,
@@ -824,12 +830,13 @@ fn arb_core_edit_action() -> impl Strategy<Value = UiAction> {
             .prop_map(|(block_slot, pos_kind)| UiAction::PressEnter { block_slot, pos_kind }),
         3 => (0usize..8, arb_offset_pos())
             .prop_map(|(block_slot, pos_kind)| UiAction::PressBackspace { block_slot, pos_kind }),
-        2 => (0usize..8, any::<bool>(), arb_block_type()).prop_map(
-            |(after_slot, at_end, block_type)| UiAction::InsertBlock {
-                after_slot,
+        2 => (0usize..8, any::<bool>(), any::<bool>(), arb_block_type()).prop_map(
+            |(insert_slot, at_top, at_end, block_type)| UiAction::InsertBlock {
+                insert_slot,
+                at_top,
                 at_end,
                 block_type,
-            }
+            },
         ),
         2 => (0usize..8, arb_block_type())
             .prop_map(|(block_slot, target)| UiAction::ConvertBlock { block_slot, target }),
@@ -849,6 +856,13 @@ fn arb_core_edit_action() -> impl Strategy<Value = UiAction> {
                 target,
             }
         }),
+        2 => (1u8..=15u8, any::<bool>(), 0u8..4u8).prop_map(
+            |(selection_mask, confirm, toggle_count)| UiAction::ConvertBlocksToMetadata {
+                selection_mask,
+                confirm,
+                toggle_count,
+            },
+        ),
         3 => (0usize..8, 0usize..6).prop_map(|(block_slot, flag_idx)| UiAction::ToggleBlockFlag {
             block_slot,
             flag_idx,
@@ -870,7 +884,7 @@ fn arb_core_edit_action() -> impl Strategy<Value = UiAction> {
             },
         ),
         2 => (0usize..8).prop_map(|block_slot| UiAction::RemoveBlockComment { block_slot }),
-        2 => (0usize..8).prop_map(|after_slot| UiAction::InsertDocumentMetadata { after_slot }),
+        2 => (0usize..8).prop_map(|insert_slot| UiAction::InsertDocumentMetadata { insert_slot }),
         2 => (0usize..13, 0usize..4).prop_map(|(field_idx, value_idx)| {
             UiAction::EditDocumentMetadataField {
                 field_idx,

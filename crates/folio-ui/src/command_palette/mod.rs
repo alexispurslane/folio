@@ -136,6 +136,7 @@ pub enum PaletteCommandId {
     TurnIntoDialogue,
     TurnIntoTransition,
     TurnIntoShot,
+    TurnIntoDocumentMetadata,
     ToggleDualDialogue,
     AddAltLine,
     CycleNextAltLine,
@@ -283,7 +284,9 @@ pub fn command_unavailable_reason(
             Some("Single pane open")
         }
         PaletteCommandId::NextTab if ctx.focused_pane_tab_count <= 1 => Some("Single tab in pane"),
-        PaletteCommandId::InsertDocumentMetadata if ctx.metadata_block_count > 0 => {
+        PaletteCommandId::InsertDocumentMetadata | PaletteCommandId::TurnIntoDocumentMetadata
+            if ctx.metadata_block_count > 0 =>
+        {
             Some("Document already has a metadata block")
         }
         _ => None,
@@ -588,6 +591,9 @@ fn block_or_file_message(id: PaletteCommandId, ctx: &PaletteContext) -> Option<M
             Message::BlockMenuConvert(p, b, BlockType::Transition)
         }
         PaletteCommandId::TurnIntoShot => Message::BlockMenuConvert(p, b, BlockType::Shot),
+        PaletteCommandId::TurnIntoDocumentMetadata => {
+            Message::BlockMenuConvert(p, b, BlockType::DocumentMetadata)
+        }
         PaletteCommandId::ToggleDualDialogue => Message::ToggleDualDialogue(b),
         PaletteCommandId::AddAltLine => Message::AddAltLine(b),
         PaletteCommandId::CycleNextAltLine => Message::CycleAltLine {
@@ -599,10 +605,10 @@ fn block_or_file_message(id: PaletteCommandId, ctx: &PaletteContext) -> Option<M
             forward: false,
         },
         PaletteCommandId::InsertHorizontalRule => {
-            Message::InsertBlockType(p, b, BlockType::Divider)
+            Message::InsertBlockType(p, b + 1, BlockType::Divider)
         }
-        PaletteCommandId::InsertImage => Message::InsertBlockType(p, b, BlockType::Image),
-        PaletteCommandId::InsertVideo => Message::InsertBlockType(p, b, BlockType::Video),
+        PaletteCommandId::InsertImage => Message::InsertBlockType(p, b + 1, BlockType::Image),
+        PaletteCommandId::InsertVideo => Message::InsertBlockType(p, b + 1, BlockType::Video),
         PaletteCommandId::InsertDocumentMetadata => Message::OpenOrInsertDocumentMetadata,
         PaletteCommandId::NewTab => Message::NewTabInPane(p),
         PaletteCommandId::OpenFile => Message::OpenFileDialog,

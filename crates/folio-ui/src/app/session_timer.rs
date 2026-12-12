@@ -7,7 +7,7 @@ use super::{ActiveOverlay, FolioApp, Message};
 use crate::kit::{self, SegmentOption};
 use crate::workspace::DocId;
 use iced::widget::{Id, button, column, container, mouse_area, opaque, row, space, stack, text};
-use iced::{Alignment, Background, Border, Element, Length, Padding, Task};
+use iced::{Alignment, Element, Length, Padding, Task};
 use std::collections::HashMap;
 
 /// Stable semantic widget ID for the bottom status bar session timer trigger button.
@@ -301,40 +301,6 @@ impl SessionTimerState {
         self.elapsed_secs = 0;
         self.mode = TimerMode::Stopwatch;
     }
-}
-
-/// Renders a compact subtle progress track for both the status-bar trigger and the popover.
-pub(super) fn view_session_progress_bar<'a>(
-    ratio: f32,
-    width_px: f32,
-    height_px: f32,
-    p: crate::theme::ThemePalette,
-) -> Element<'a, Message> {
-    let clamped = ratio.clamp(0.0, 1.0);
-    let fill_w = (width_px * clamped).round();
-    let fill_el = container(space::horizontal())
-        .width(Length::Fixed(fill_w))
-        .height(Length::Fixed(height_px))
-        .style(move |_| container::Style {
-            background: Some(Background::Color(kit::rgba(p.accent))),
-            border: Border {
-                radius: (height_px * 0.5).into(),
-                ..Border::default()
-            },
-            ..container::Style::default()
-        });
-    container(fill_el)
-        .width(Length::Fixed(width_px))
-        .height(Length::Fixed(height_px))
-        .style(move |_| container::Style {
-            background: Some(Background::Color(kit::rgba_alpha(p.border, 0.75))),
-            border: Border {
-                radius: (height_px * 0.5).into(),
-                ..Border::default()
-            },
-            ..container::Style::default()
-        })
-        .into()
 }
 
 impl FolioApp {
@@ -654,7 +620,7 @@ impl FolioApp {
                             .color(kit::rgba(p.accent)),
                     ]
                     .align_y(Alignment::Center),
-                    view_session_progress_bar(ratio, 294.0, 5.0, p),
+                    kit::progress_bar(ratio, 294.0, 5.0, p),
                 ]
                 .spacing(4),
             );
@@ -800,7 +766,7 @@ pub(super) fn view_status_timer_trigger<'a>(
     if let Some(ratio) = app.session_timer.progress_ratio(net_pages) {
         let pct = (ratio * 100.0).round() as u32;
         inner = inner
-            .push(view_session_progress_bar(ratio, 44.0, 4.0, p))
+            .push(kit::progress_bar(ratio, 44.0, 4.0, p))
             .push(
                 text(format!("{pct}%"))
                     .size(10.5)

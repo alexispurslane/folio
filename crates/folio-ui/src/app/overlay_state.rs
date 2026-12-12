@@ -6,8 +6,9 @@
 
 use super::{
     AutocompleteState, BlockDragState, BlockMenuState, CitationEditorState, ContextMenuState,
-    DraggedTab, FileMenuSubmenu, FolioApp, InsertPickerState, KillRingPickerState, Message,
-    RenameCharacterModalState, block_export, margin_comments, palette_view,
+    ConvertToMetadataConfirmState, DraggedTab, FileMenuSubmenu, FolioApp, InsertPickerState,
+    KillRingPickerState, Message, RenameCharacterModalState, block_export, margin_comments,
+    palette_view,
 };
 use iced::Task;
 
@@ -30,6 +31,7 @@ pub(crate) enum ActiveOverlay {
     BlockExportMenu(block_export::BlockExportMenuState),
     Autocomplete(Box<AutocompleteState>),
     CommentEditor(Box<margin_comments::CommentEditorState>),
+    ConfirmConvertToMetadata(ConvertToMetadataConfirmState),
     SelectionLinkEditor {
         url: String,
     },
@@ -65,6 +67,10 @@ impl ActiveOverlay {
 
     pub(super) fn is_rename_character(&self) -> bool {
         matches!(self, Self::RenameCharacter(_))
+    }
+
+    pub(super) fn is_confirm_convert_to_metadata(&self) -> bool {
+        matches!(self, Self::ConfirmConvertToMetadata(_))
     }
 
     pub(super) fn is_session_timer_popover(&self) -> bool {
@@ -128,6 +134,7 @@ impl ActiveOverlay {
                 | Self::RenameCharacter(_)
                 | Self::SessionTimerPopover
                 | Self::KillRingPicker(_)
+                | Self::ConfirmConvertToMetadata(_)
         )
     }
 
@@ -216,6 +223,35 @@ impl ActiveOverlay {
         if self.is_rename_character() {
             match std::mem::take(self) {
                 Self::RenameCharacter(s) => Some(*s),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn as_confirm_convert_to_metadata(&self) -> Option<&ConvertToMetadataConfirmState> {
+        match self {
+            Self::ConfirmConvertToMetadata(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub(super) fn as_confirm_convert_to_metadata_mut(
+        &mut self,
+    ) -> Option<&mut ConvertToMetadataConfirmState> {
+        match self {
+            Self::ConfirmConvertToMetadata(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub(super) fn take_confirm_convert_to_metadata(
+        &mut self,
+    ) -> Option<ConvertToMetadataConfirmState> {
+        if self.is_confirm_convert_to_metadata() {
+            match std::mem::take(self) {
+                Self::ConfirmConvertToMetadata(s) => Some(s),
                 _ => None,
             }
         } else {
@@ -589,6 +625,7 @@ impl FolioApp {
             | ActiveOverlay::InsertPicker(_)
             | ActiveOverlay::BlockExportMenu(_)
             | ActiveOverlay::CommentEditor(_)
+            | ActiveOverlay::ConfirmConvertToMetadata(_)
             | ActiveOverlay::SelectionLinkEditor { .. } => self.focus_editor(),
         }
     }

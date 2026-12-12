@@ -33,7 +33,7 @@ mod widgets;
 pub mod worker_events;
 mod workspace_view;
 
-pub use app_state::{CitationsUiState, HoverState};
+pub use app_state::{CitationsUiState, FixAllProgressState, HoverState};
 pub use block_export::{
     BLOCK_EXPORT_DROPDOWN_ID, BLOCK_EXPORT_TRIGGER_ID, BibExportFormat, BlockExportAction,
     BlockExportKind, TableExportFormat,
@@ -54,7 +54,10 @@ pub use margin_comments::{
     collect_visible_comment_anchors, compute_margin_comment_placement,
     elevated_comment_card_style, margin_comment_key_binding, resting_comment_card_style,
 };
-pub use overlays::BLOCK_MENU_DUAL_DIALOGUE_TOGGLE_ID;
+pub use overlays::{
+    BLOCK_MENU_DUAL_DIALOGUE_TOGGLE_ID, CONVERT_METADATA_CONFIRM_NO_ID,
+    CONVERT_METADATA_CONFIRM_POPUP_ID, CONVERT_METADATA_CONFIRM_YES_ID,
+};
 pub use crate::render_list::{
     MetadataCardSections, document_metadata_card_height_px, resolve_metadata_card_sections,
 };
@@ -344,11 +347,11 @@ pub(super) struct BlockDragState {
     pub(super) drop_indicator_y: Option<f32>,
 }
 
-/// Floating block-type inserter popover opened from the hover `+` bar below a block.
+/// Floating block-type inserter popover opened from a hover `+` bar (`insert_at` in `0..=block_count`).
 #[derive(Debug, Clone)]
 pub(super) struct InsertPickerState {
     pub(super) pane_id: PaneId,
-    pub(super) after_block: usize,
+    pub(super) insert_at: usize,
     pub(super) x: f32,
     pub(super) y: f32,
     pub(super) query: String,
@@ -365,6 +368,17 @@ pub(super) struct BlockMenuState {
     pub(super) query: String,
     pub(super) selected: usize,
     pub(super) open_submenu: Option<folio_core::BlockFlagKind>,
+}
+
+/// Cursor-anchored destructive confirmation popup before erasing targeted block(s) into a
+/// singleton `DocumentMetadata` block.
+#[derive(Debug, Clone)]
+pub(super) struct ConvertToMetadataConfirmState {
+    pub(super) pane_id: PaneId,
+    pub(super) targets: Vec<usize>,
+    pub(super) anchor_x: f32,
+    pub(super) anchor_y: f32,
+    pub(super) selected_yes: bool,
 }
 
 /// Decoded handle and natural dimensions cached for a document Image block path.
@@ -599,6 +613,10 @@ pub enum Message {
     ShiftHeldChanged(bool),
     DeleteSelectedBlocks,
     BlockMenuConvert(PaneId, usize, BlockType),
+    ConfirmConvertToMetadata,
+    CancelConvertToMetadata,
+    ToggleConvertToMetadataChoice,
+    SubmitConvertToMetadataChoice,
     BlockMenuDuplicate(PaneId, usize),
     BlockMenuDelete(PaneId, usize),
     ToggleDualDialogue(usize),
@@ -676,6 +694,7 @@ pub enum Message {
     FocusSpellingIssueAt(usize),
     AutoCorrectFocusedIssue,
     AutoCorrectAllIssues,
+    CancelSpellFixAll,
 
     // Document Search & Replace panel (Emacs smart-case regex, editable preview, session ignores)
     OpenSearchPanel {
@@ -774,22 +793,6 @@ fn spawn_script_index_worker(
     (cache, worker)
 }
 
-fn spawn_screenplay_pagination_worker(
-    worker_events_tx: &UnboundedSender<WorkerEvent>,
-) -> Arc<folio_typo::ScreenplayPaginationWorker> {
-    let worker = Arc::new(folio_typo::ScreenplayPaginationWorker::spawn());
-    let tx = worker_events_tx.clone();
-    worker.set_on_published(Arc::new(move |doc_id, doc_version, paper_size, map| {
-        let _ = tx.send(WorkerEvent::ScreenplayPageBreaksUpdated {
-            doc_id,
-            doc_version,
-            paper_size,
-            map,
-        });
-    }));
-    worker
-}
-
 fn build_render_services(init: RenderServicesInit<'_>) -> Arc<SharedRenderServices> {
     let math_engine = init
         .fonts
@@ -799,17 +802,12 @@ fn build_render_services(init: RenderServicesInit<'_>) -> Arc<SharedRenderServic
     let conv_fonts = init.fonts.clone();
     let layout_engine = ParagraphLayoutEngine::new(init.fonts);
     let block_cache = Arc::new(UiBlockCache::new());
-    let spell_cache = Arc::new(SharedSpellCache::new());
-    let spell_worker = Arc::new(SpellWorker::spawn(
-        Arc::clone(&init.spell_dict),
-        Arc::clone(&spell_cache),
-    ));
-    let spell_tx = init.worker_events_tx.clone();
-    spell_worker.set_on_published(Arc::new(move |doc_id, revision| {
-        let _ = spell_tx.send(WorkerEvent::SpellUpdated { doc_id, revision });
-    }));
-    spell_worker.set_personal(Arc::new(init.personal_dict.words().clone()));
-    spell_worker.set_enabled(init.settings.spellcheck_enabled);
+    let (spell_cache, spell_worker) = worker_events::spawn_spell_worker(
+        &init.spell_dict,
+        init.personal_dict,
+        init.settings.spellcheck_enabled,
+        &init.worker_events_tx,
+    );
 
     let search_cache = Arc::new(SharedSearchCache::new());
     let search_worker = Arc::new(SearchWorker::spawn(Arc::clone(&search_cache)));
@@ -818,7 +816,8 @@ fn build_render_services(init: RenderServicesInit<'_>) -> Arc<SharedRenderServic
         let _ = search_tx.send(WorkerEvent::SearchUpdated { revision });
     }));
     let (script_cache, script_worker) = spawn_script_index_worker(&init.worker_events_tx);
-    let screenplay_pagination_worker = spawn_screenplay_pagination_worker(&init.worker_events_tx);
+    let screenplay_pagination_worker =
+        worker_events::spawn_screenplay_pagination_worker(&init.worker_events_tx);
     let citation_cache = Arc::new(SharedCitationCache::new());
     let doc_usage_tags: Arc<RwLock<HashMap<u64, String>>> = Arc::new(RwLock::new(HashMap::new()));
 
@@ -1173,6 +1172,7 @@ impl FolioApp {
                 session_ignore_words: HashSet::new(),
                 focused_issue_idx: None,
                 focused_issue: None,
+                fix_all_in_flight: None,
             },
             doc_map: DocMapState::default(),
             media: MediaState::default(),
@@ -1255,6 +1255,24 @@ impl FolioApp {
     /// Verifies core state invariants on `FolioApp` (invoked on boot, typography sync, and tests).
     pub fn check_state_invariants(&self) {
         debug_assert_eq!(self.typo, self.settings.to_typography_config());
+    }
+
+    /// Returns the active background spell `Fix All` progress state, if any.
+    pub fn spell_fix_all_in_flight(&self) -> Option<FixAllProgressState> {
+        self.spelling.fix_all_in_flight
+    }
+
+    /// Returns `true` while the cursor-anchored `ConfirmConvertToMetadata` popup is open.
+    pub fn is_confirm_convert_to_metadata_open(&self) -> bool {
+        self.overlay.is_confirm_convert_to_metadata()
+    }
+
+    /// Returns whether `Yes` (`true`) or `No` (`false`) is highlighted in the open
+    /// `ConfirmConvertToMetadata` popup, or `None` when the popup is closed.
+    pub fn confirm_convert_to_metadata_selected_yes(&self) -> Option<bool> {
+        self.overlay
+            .as_confirm_convert_to_metadata()
+            .map(|s| s.selected_yes)
     }
 
     pub(super) fn is_left_drawer_open(&self, drawer: LeftDrawer) -> bool {

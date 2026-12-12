@@ -328,7 +328,7 @@ impl FolioApp {
 
     pub(super) fn update_block_actions(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::OpenInsertPicker(pane_id, after_block, x, y) => {
+            Message::OpenInsertPicker(pane_id, insert_at, x, y) => {
                 let pane_changed = self.workspace.focused_pane != pane_id;
                 self.workspace.focused_pane = pane_id;
                 if pane_changed {
@@ -336,7 +336,7 @@ impl FolioApp {
                 }
                 self.open_overlay(ActiveOverlay::InsertPicker(InsertPickerState {
                     pane_id,
-                    after_block,
+                    insert_at,
                     x,
                     y,
                     query: String::new(),
@@ -356,8 +356,8 @@ impl FolioApp {
                 Task::none()
             }
             Message::BlockPickerSubmit => self.submit_block_picker(),
-            Message::InsertBlockType(pane_id, after_block, block_type) => {
-                self.insert_block_type(pane_id, after_block, block_type)
+            Message::InsertBlockType(pane_id, insert_at, block_type) => {
+                self.insert_block_type(pane_id, insert_at, block_type)
             }
             Message::ReplaceImageBlock(pane_id, block_idx) => {
                 self.replace_image_block(pane_id, block_idx)
@@ -384,6 +384,9 @@ impl FolioApp {
                 self.update(Message::BlockMenuDelete(pane_id, fallback_idx))
             }
             Message::BlockMenuConvert(pane_id, block_idx, target_type) => {
+                if target_type == BlockType::DocumentMetadata {
+                    return self.open_convert_to_metadata_confirm(pane_id, block_idx);
+                }
                 self.overlay.close_block_menu();
                 self.record_block_type_choice(target_type);
                 let focus_task = self.focus_editor();
@@ -398,6 +401,10 @@ impl FolioApp {
                 });
                 Task::batch([focus_task, op_task])
             }
+            Message::ConfirmConvertToMetadata => self.confirm_convert_to_metadata(),
+            Message::CancelConvertToMetadata => self.cancel_convert_to_metadata(),
+            Message::ToggleConvertToMetadataChoice => self.toggle_convert_to_metadata_choice(),
+            Message::SubmitConvertToMetadataChoice => self.submit_convert_to_metadata_choice(),
             Message::ToggleDualDialogue(block_idx) => self.handle_toggle_dual_dialogue(block_idx),
             Message::BlockMenuDuplicate(pane_id, block_idx) => {
                 self.overlay.close_block_menu();
@@ -410,6 +417,7 @@ impl FolioApp {
             Message::BlockMenuDelete(pane_id, block_idx) => {
                 self.overlay.close_block_menu();
                 self.hover.block = None;
+        self.hover.block_top_edge = false;
                 let focus_task = self.focus_editor();
                 let op_task = self.apply_block_menu_op(pane_id, block_idx, |doc, targets, cur| {
                     doc.delete_blocks(targets, cur).new_cursor
@@ -435,7 +443,7 @@ impl FolioApp {
         Some((path_str, alt))
     }
 
-    fn record_block_type_choice(&mut self, block_type: BlockType) {
+    pub(super) fn record_block_type_choice(&mut self, block_type: BlockType) {
         let now = self.palette_now_secs();
         record_block_type_usage(&mut self.settings.block_type_usage, block_type, now);
         self.persist_settings();
@@ -448,6 +456,14 @@ impl FolioApp {
             .copied()
             .filter(|&bt| !(has_meta && bt == BlockType::DocumentMetadata))
             .collect()
+    }
+
+    pub(super) fn convertible_block_types_for_pane(&self, pane_id: PaneId) -> Vec<BlockType> {
+        let mut out = BlockType::convertible_all().to_vec();
+        if !self.pane_has_metadata_block(pane_id) {
+            out.push(BlockType::DocumentMetadata);
+        }
+        out
     }
 
     pub(super) fn pane_has_metadata_block(&self, pane_id: PaneId) -> bool {
@@ -473,15 +489,16 @@ impl FolioApp {
             let Some(&bt) = ranked.get(picker.selected).or_else(|| ranked.first()) else {
                 return Task::none();
             };
-            let (pane_id, after_block) = (picker.pane_id, picker.after_block);
-            return self.insert_block_type(pane_id, after_block, bt);
+            let (pane_id, insert_at) = (picker.pane_id, picker.insert_at);
+            return self.insert_block_type(pane_id, insert_at, bt);
         }
         if let Some(menu) = self.overlay.as_block_menu() {
             if menu.query.trim().is_empty() {
                 return Task::none();
             }
+            let candidates = self.convertible_block_types_for_pane(menu.pane_id);
             let ranked = rank_block_types(
-                BlockType::convertible_all(),
+                &candidates,
                 &menu.query,
                 &self.settings.block_type_usage,
                 now,
@@ -498,7 +515,7 @@ impl FolioApp {
     fn insert_block_type(
         &mut self,
         pane_id: PaneId,
-        after_block: usize,
+        insert_at: usize,
         block_type: BlockType,
     ) -> Task<Message> {
         self.overlay.close_insert_picker();
@@ -556,12 +573,22 @@ impl FolioApp {
                 doc.commit_transient_edit(prev_block);
             }
             let cur = tab.session.cursor;
-            let out = doc.insert_block(after_block + 1, block_data, cur);
+            let idx = insert_at.min(doc.block_count());
+            let out = doc.insert_block(idx, block_data, cur);
             tab.session.cursor = out.new_cursor;
             tab.session.clear_selection();
             tab.selected_blocks.clear();
+            if block_type == BlockType::DocumentMetadata {
+                tab.visible_metadata = None;
+                tab.images_layout_epoch = tab.images_layout_epoch.wrapping_add(1);
+            }
             tab.scroll_caret_into_view(doc);
         });
+        if block_type == BlockType::DocumentMetadata {
+            self.sync_metadata_abstract_editors();
+            let title_focus = self.focus_popup_input(super::METADATA_FIELD_TITLE_ID);
+            return Task::batch([edit_task, title_focus]);
+        }
         Task::batch([focus_task, edit_task])
     }
 
@@ -731,6 +758,7 @@ impl FolioApp {
             .get_mut(&tab_entry.tab_id)
             .is_some_and(|tab| commit_block_drag_move(tab, &drag));
         self.hover.block = None;
+        self.hover.block_top_edge = false;
         let focus_task = self.focus_editor();
         if moved_any {
             self.mark_document_dirty(tab_entry.doc_id);
@@ -1138,6 +1166,10 @@ impl FolioApp {
             }
             Message::AutoCorrectFocusedIssue => self.autocorrect_focused_issue(),
             Message::AutoCorrectAllIssues => self.autocorrect_all_issues(),
+            Message::CancelSpellFixAll => {
+                self.cancel_spell_fix_all_internal(Some("Fix All cancelled"));
+                Task::none()
+            }
             _ => Task::none(),
         }
     }
@@ -1244,63 +1276,114 @@ impl FolioApp {
         Task::none()
     }
 
+    pub(super) fn cancel_spell_fix_all_internal(&mut self, toast: Option<&str>) {
+        let was_active = self.spelling.fix_all_in_flight.take().is_some();
+        self.services.spell_worker.cancel_fix_all();
+        if was_active && let Some(msg) = toast {
+            self.status_toast = msg.to_owned();
+        }
+    }
+
     fn autocorrect_all_issues(&mut self) -> Task<Message> {
         let issues = self.services.spell_cache.doc_issues();
         if issues.is_empty() {
             self.status_toast = "No spelling issues to fix".into();
             return Task::none();
         }
-        let (fixed, mutated_doc) = self.apply_autocorrect_batch(&issues);
-        self.spelling.focused_issue_idx = None;
-        self.spelling.focused_issue = None;
-        if let Some(id) = mutated_doc {
-            self.mark_document_dirty(id);
-            self.status_toast = format!("Auto-corrected {fixed} spelling issue(s)");
+        let Some(doc_id) = self.active_doc_id() else {
             return Task::none();
-        }
-        self.status_toast = "No confident automatic fixes found".into();
+        };
+        let Some(open) = self.documents.get(&doc_id) else {
+            return Task::none();
+        };
+        let snapshot = open.doc.snapshot();
+        let doc_version = snapshot.version;
+        let total = issues.len();
+        let job_id = self.services.spell_worker.next_fix_all_job_id();
+        self.spelling.fix_all_in_flight = Some(super::FixAllProgressState {
+            job_id,
+            completed: 0,
+            total,
+        });
+        self.services
+            .spell_worker
+            .submit_fix_all(folio_spell::FixAllRequest {
+                job_id,
+                doc_id: doc_id.0,
+                doc_version,
+                snapshot,
+                issues: (*issues).clone(),
+            });
+        self.status_toast = "Fixing spelling issues…".into();
         Task::none()
     }
 
-    fn apply_autocorrect_batch(
+    pub(super) fn handle_spell_fix_all_progress(
         &mut self,
-        issues: &[folio_spell::DocSpellIssue],
-    ) -> (usize, Option<DocId>) {
-        let Some(doc_handle) = self.active_tab_model().map(|tab| tab.doc.clone()) else {
-            return (0, None);
+        job_id: u64,
+        completed: usize,
+        total: usize,
+    ) -> Task<Message> {
+        if let Some(ref mut state) = self.spelling.fix_all_in_flight
+            && state.job_id == job_id
+        {
+            state.completed = completed.min(total);
+            state.total = total;
+        }
+        Task::none()
+    }
+
+    pub(super) fn handle_spell_fix_all_ready(
+        &mut self,
+        job_id: u64,
+        doc_id: u64,
+        doc_version: u64,
+        replacements: Vec<folio_spell::SpellFixAllReplacement>,
+    ) -> Task<Message> {
+        let Some(active_job) = self.spelling.fix_all_in_flight else {
+            return Task::none();
         };
-        let batch: Vec<(usize, std::ops::Range<usize>, String)> = doc_handle.read(|doc| {
-            let mut batch = Vec::new();
-            for issue in issues.iter().rev() {
-                if issue.block >= doc.block_count()
-                    || doc.block_text(issue.block).get(issue.raw_range.clone())
-                        != Some(issue.word.as_str())
-                {
-                    continue;
-                }
-                let Some(replacement) = self.best_fix_for_issue(issue)
-                else {
-                    continue;
-                };
-                batch.push((issue.block, issue.raw_range.clone(), replacement));
-            }
-            batch
-        });
-        let fixed = batch.len();
+        if active_job.job_id != job_id {
+            return Task::none();
+        }
+        self.spelling.fix_all_in_flight = None;
+
+        let target_doc = DocId(doc_id);
+        if self.active_doc_id() != Some(target_doc) {
+            self.status_toast = "Document changed; Fix All cancelled".into();
+            return Task::none();
+        }
+        let fixed = replacements.len();
         if fixed == 0 {
-            return (0, None);
+            self.spelling.focused_issue_idx = None;
+            self.spelling.focused_issue = None;
+            self.status_toast = "No confident automatic fixes found".into();
+            return Task::none();
         }
         let Some(tab) = self.active_tab_model_mut() else {
-            return (0, None);
+            return Task::none();
         };
-        doc_handle.edit(EditOrigin::User, |doc| {
-            let out = doc.apply_text_replacements(&batch, tab.session.cursor);
+        let doc_handle = tab.doc.clone();
+        let committed = doc_handle.edit(EditOrigin::User, |doc| {
+            if doc.version() != doc_version {
+                return false;
+            }
+            let out = doc.apply_text_replacements(&replacements, tab.session.cursor);
             tab.session.cursor = out.new_cursor;
             tab.session.clear_selection();
             tab.session.reset_kill_yank_chain();
             tab.active_word_ghost = None;
-            (fixed, Some(DocId(tab.doc_id)))
-        })
+            true
+        });
+        if !committed {
+            self.status_toast = "Document changed; Fix All cancelled".into();
+            return Task::none();
+        }
+        self.spelling.focused_issue_idx = None;
+        self.spelling.focused_issue = None;
+        self.mark_document_dirty(target_doc);
+        self.status_toast = format!("Auto-corrected {fixed} spelling issue(s)");
+        Task::none()
     }
 }
 

@@ -399,3 +399,142 @@ fn spelling_minimap_lays_out_word_pills_and_hit_tests_red_error_pills_and_blocks
         None
     );
 }
+
+#[test]
+fn autocorrect_ghost_emits_font_independent_arrow_quads_across_all_article_fonts() {
+    use folio_typo::ArticleFont;
+
+    let mut layout = ParagraphLayoutEngine::new(FontLibrary::load_default());
+    let mut atlas = GlyphAtlas::new(1024, 1024);
+    let block_cache = UiBlockCache::new();
+    let palette = PaperTheme::PaperLight.palette();
+
+    for font in ArticleFont::all() {
+        let mut doc = DocumentBuffer::from_markdown("The philosohy");
+        let mut session = EditorSession::new();
+        session.cursor = DocPos::new(0, 13);
+
+        let mut params = frame_params(SpellFrameParams {
+            cache: None,
+            dict_epoch: 1,
+            enabled: true,
+            focused_issue: None,
+            active_ghost: Some(ActiveWordGhost {
+                block: 0,
+                word_raw_range: 4..13,
+                typed: "philosohy".into(),
+                replacement: "philosophy".into(),
+                kind: GhostKind::Autocorrect,
+            }),
+        });
+        params.typo.article_font = font;
+
+        let frame = build_document_frame(
+            &mut doc,
+            &session,
+            FrameRenderResources {
+                layout_engine: &mut layout,
+                math_engine: None,
+                atlas: &mut atlas,
+                block_cache: &block_cache,
+            },
+            &params,
+            |_| None,
+        );
+
+        let arrow_quads: Vec<_> = frame
+            .quads
+            .iter()
+            .filter(|q| q.kind == 0 && q.fg_color == palette.muted_ink)
+            .collect();
+        assert!(
+            !arrow_quads.is_empty(),
+            "preset {font:?} must emit font-independent vector arrow quads for autocorrect ghost"
+        );
+        let arrow_min_x = arrow_quads
+            .iter()
+            .map(|q| q.pos_size[0])
+            .fold(f32::INFINITY, f32::min);
+        let arrow_max_x = arrow_quads
+            .iter()
+            .map(|q| q.pos_size[0] + q.pos_size[2])
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            arrow_max_x - arrow_min_x > 4.0,
+            "preset {font:?} arrow quads must span a visible non-zero width (got {})",
+            arrow_max_x - arrow_min_x
+        );
+
+        let repl_glyphs: Vec<_> = frame
+            .quads
+            .iter()
+            .filter(|q| (q.kind == 1 || q.kind == 2) && q.fg_color == palette.muted_ink)
+            .collect();
+        assert!(
+            !repl_glyphs.is_empty(),
+            "preset {font:?} must emit replacement glyph quads after the arrow"
+        );
+        let repl_min_x = repl_glyphs
+            .iter()
+            .map(|q| q.pos_size[0])
+            .fold(f32::INFINITY, f32::min);
+        let repl_max_x = repl_glyphs
+            .iter()
+            .map(|q| q.pos_size[0] + q.pos_size[2])
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            arrow_max_x < repl_min_x,
+            "preset {font:?} arrow (max_x={arrow_max_x}) must sit strictly to the left of replacement glyphs (min_x={repl_min_x})"
+        );
+
+        let pill = frame
+            .quads
+            .iter()
+            .find(|q| {
+                q.kind == 0
+                    && q.fg_color == palette.paper
+                    && q.pos_size[0] <= arrow_min_x
+                    && q.pos_size[0] + q.pos_size[2] >= repl_max_x
+            });
+        assert!(
+            pill.is_some(),
+            "preset {font:?} paper pill must enclose both arrow and replacement glyphs"
+        );
+    }
+
+    // Completion ghost must not emit any arrow quads.
+    let mut comp_doc = DocumentBuffer::from_markdown("The phenomenol");
+    let mut comp_session = EditorSession::new();
+    comp_session.cursor = DocPos::new(0, 14);
+    let comp_frame = build_document_frame(
+        &mut comp_doc,
+        &comp_session,
+        FrameRenderResources {
+            layout_engine: &mut layout,
+            math_engine: None,
+            atlas: &mut atlas,
+            block_cache: &block_cache,
+        },
+        &frame_params(SpellFrameParams {
+            cache: None,
+            dict_epoch: 1,
+            enabled: true,
+            focused_issue: None,
+            active_ghost: Some(ActiveWordGhost {
+                block: 0,
+                word_raw_range: 4..14,
+                typed: "phenomenol".into(),
+                replacement: "phenomenology".into(),
+                kind: GhostKind::Completion,
+            }),
+        }),
+        |_| None,
+    );
+    assert!(
+        !comp_frame
+            .quads
+            .iter()
+            .any(|q| q.kind == 0 && (q.fg_color == palette.muted_ink || q.fg_color == palette.dimmed_ink)),
+        "completion ghost must remain unchanged with zero arrow quads"
+    );
+}

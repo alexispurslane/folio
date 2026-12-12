@@ -22,6 +22,13 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+/// Frequency (in issues) at which background Fix All checks cancellation and throttled progress.
+const FIX_ALL_CANCEL_CHECK_INTERVAL: usize = 64;
+
+/// Minimum elapsed time between throttled Fix All progress notifications after the first chunk.
+const FIX_ALL_PROGRESS_INTERVAL: Duration = Duration::from_millis(25);
 
 /// Maximum block count that populates the legacy eager `DocumentMinimap` snapshot.
 /// Larger manuscripts render via `UnifiedDocumentMap`'s virtualized `BlockSumTree` + `doc_issues`.
@@ -235,15 +242,69 @@ pub struct SpellJob {
     pub enabled: bool,
 }
 
+/// Single precomputed spell Fix All replacement `(block_idx, raw_range, replacement)`.
+pub type SpellFixAllReplacement = (usize, Range<usize>, String);
+
+/// Request submitted to resolve `Fix All` suggestions off the UI thread against an immutable snapshot.
+#[derive(Clone)]
+pub struct FixAllRequest {
+    pub job_id: u64,
+    pub doc_id: u64,
+    pub doc_version: u64,
+    pub snapshot: DocumentSnapshot,
+    pub issues: Vec<DocSpellIssue>,
+}
+
+/// Progress or completion notification emitted by `SpellWorker` during a background `Fix All` run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpellFixAllEvent {
+    Progress {
+        job_id: u64,
+        completed: usize,
+        total: usize,
+    },
+    Ready {
+        job_id: u64,
+        doc_id: u64,
+        doc_version: u64,
+        replacements: Vec<SpellFixAllReplacement>,
+    },
+}
+
 /// Push callback notified with `(doc_id, revision)` immediately after spellcheck diagnostics publish.
 type SpellPublishedCallback = Arc<dyn Fn(u64, u64) + Send + Sync>;
+
+/// Push callback notified with progress and final replacements for background `Fix All` jobs.
+type SpellFixAllCallback = Arc<dyn Fn(SpellFixAllEvent) + Send + Sync>;
+
+struct FixAllWorkerJob {
+    seq: u64,
+    cancel_token: u64,
+    req: FixAllRequest,
+    personal: Arc<HashSet<String>>,
+    session_ignore: Arc<HashSet<String>>,
+    cited_authors: Arc<HashSet<String>>,
+}
+
+enum SpellWorkerCommand {
+    Check {
+        seq: u64,
+        doc_id: u64,
+        job: SpellJob,
+    },
+    FixAll(Box<FixAllWorkerJob>),
+}
 
 /// Dedicated background spellcheck coordinator thread (`folio-spellcheck`) subscribed to
 /// `DocumentIndexHub`.
 pub struct SpellWorker {
-    job_tx: Sender<(u64, u64, SpellJob)>,
+    cmd_tx: Sender<SpellWorkerCommand>,
     submitted_seq: Arc<AtomicU64>,
     completed_seq: Arc<AtomicU64>,
+    next_fix_all_id: AtomicU64,
+    submitted_fix_all_seq: Arc<AtomicU64>,
+    completed_fix_all_seq: Arc<AtomicU64>,
+    fix_all_cancel_seq: Arc<AtomicU64>,
     enabled: AtomicBool,
     dict_epoch: AtomicU64,
     personal: ArcSwap<HashSet<String>>,
@@ -251,24 +312,32 @@ pub struct SpellWorker {
     cited_authors: ArcSwap<HashSet<String>>,
     last_event: Mutex<Option<(u64, DocumentSnapshot, Range<usize>)>>,
     on_published: Arc<RwLock<Option<SpellPublishedCallback>>>,
+    on_fix_all: Arc<RwLock<Option<SpellFixAllCallback>>>,
     _handle: Option<JoinHandle<()>>,
 }
 
 impl SpellWorker {
     /// Spawns the background spellcheck coordinator sharing `dict` and `cache`.
     pub fn spawn(dict: Arc<SpellDictionary>, cache: Arc<SharedSpellCache>) -> Self {
-        let (job_tx, job_rx) = unbounded::<(u64, u64, SpellJob)>();
+        let (cmd_tx, cmd_rx) = unbounded::<SpellWorkerCommand>();
         let submitted_seq = Arc::new(AtomicU64::new(0));
         let completed_seq = Arc::new(AtomicU64::new(0));
+        let submitted_fix_all_seq = Arc::new(AtomicU64::new(0));
+        let completed_fix_all_seq = Arc::new(AtomicU64::new(0));
+        let fix_all_cancel_seq = Arc::new(AtomicU64::new(0));
         let on_published: Arc<RwLock<Option<SpellPublishedCallback>>> =
             Arc::new(RwLock::new(None));
+        let on_fix_all: Arc<RwLock<Option<SpellFixAllCallback>>> = Arc::new(RwLock::new(None));
         let worker_loop = SpellWorkerLoop {
-            job_rx,
+            cmd_rx,
             dict,
             cache,
             submitted_seq: Arc::clone(&submitted_seq),
             completed_seq: Arc::clone(&completed_seq),
+            completed_fix_all_seq: Arc::clone(&completed_fix_all_seq),
+            fix_all_cancel_seq: Arc::clone(&fix_all_cancel_seq),
             on_published: Arc::clone(&on_published),
+            on_fix_all: Arc::clone(&on_fix_all),
             last_published: None,
         };
 
@@ -278,9 +347,13 @@ impl SpellWorker {
             .expect("failed to spawn spellcheck worker");
 
         Self {
-            job_tx,
+            cmd_tx,
             submitted_seq,
             completed_seq,
+            next_fix_all_id: AtomicU64::new(0),
+            submitted_fix_all_seq,
+            completed_fix_all_seq,
+            fix_all_cancel_seq,
             enabled: AtomicBool::new(true),
             dict_epoch: AtomicU64::new(1),
             personal: ArcSwap::from_pointee(HashSet::new()),
@@ -288,6 +361,7 @@ impl SpellWorker {
             cited_authors: ArcSwap::from_pointee(HashSet::new()),
             last_event: Mutex::new(None),
             on_published,
+            on_fix_all,
             _handle: Some(handle),
         }
     }
@@ -299,6 +373,39 @@ impl SpellWorker {
         }
     }
 
+    /// Registers a push callback notified with background `Fix All` progress and completion batches.
+    pub fn set_on_fix_all_event(&self, cb: Arc<dyn Fn(SpellFixAllEvent) + Send + Sync>) {
+        if let Ok(mut guard) = self.on_fix_all.write() {
+            *guard = Some(cb);
+        }
+    }
+
+    /// Allocates a monotonic `job_id` for a new `FixAllRequest`.
+    pub fn next_fix_all_job_id(&self) -> u64 {
+        self.next_fix_all_id.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Submits a background `Fix All` job, superseding any earlier in-flight `Fix All` run.
+    pub fn submit_fix_all(&self, req: FixAllRequest) {
+        let cancel_token = self.fix_all_cancel_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let seq = self.submitted_fix_all_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let _ = self.cmd_tx.send(SpellWorkerCommand::FixAll(Box::new(
+            FixAllWorkerJob {
+                seq,
+                cancel_token,
+                req,
+                personal: self.personal.load_full(),
+                session_ignore: self.session_ignore.load_full(),
+                cited_authors: self.cited_authors.load_full(),
+            },
+        )));
+    }
+
+    /// Immediately cancels any in-flight or queued background `Fix All` job.
+    pub fn cancel_fix_all(&self) {
+        self.fix_all_cancel_seq.fetch_add(1, Ordering::AcqRel);
+    }
+
     /// Submits a new snapshot job, superseding any queued older jobs.
     pub fn submit(&self, job: SpellJob) {
         self.submit_for_doc(0, job);
@@ -306,12 +413,18 @@ impl SpellWorker {
 
     fn submit_for_doc(&self, doc_id: u64, job: SpellJob) {
         let seq = self.submitted_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        let _ = self.job_tx.send((seq, doc_id, job));
+        let _ = self
+            .cmd_tx
+            .send(SpellWorkerCommand::Check { seq, doc_id, job });
     }
 
-    /// Returns `true` while any submitted snapshot has not yet published its outputs.
+    /// Returns `true` while any submitted snapshot or background `Fix All` job has not yet completed.
     pub fn has_pending_work(&self) -> bool {
-        self.completed_seq.load(Ordering::Acquire) < self.submitted_seq.load(Ordering::Acquire)
+        let check_pending = self.completed_seq.load(Ordering::Acquire)
+            < self.submitted_seq.load(Ordering::Acquire);
+        let fix_all_pending = self.completed_fix_all_seq.load(Ordering::Acquire)
+            < self.submitted_fix_all_seq.load(Ordering::Acquire);
+        check_pending || fix_all_pending
     }
 
     /// Current monotonic dictionary epoch (incremented when personal, ignore, or cited-author
@@ -407,12 +520,24 @@ impl DocIndexSubscriber for SpellWorker {
         if !event.is_active {
             return;
         }
-        if let Ok(mut guard) = self.last_event.lock() {
-            *guard = Some((
-                event.doc_id,
-                event.snapshot.clone(),
-                event.viewport_blocks.clone(),
-            ));
+        let version_or_doc_changed = self
+            .last_event
+            .lock()
+            .ok()
+            .map(|mut guard| {
+                let changed = guard.as_ref().is_some_and(|(prev_doc, prev_snap, _)| {
+                    *prev_doc != event.doc_id || prev_snap.version != event.snapshot.version
+                });
+                *guard = Some((
+                    event.doc_id,
+                    event.snapshot.clone(),
+                    event.viewport_blocks.clone(),
+                ));
+                changed
+            })
+            .unwrap_or(false);
+        if version_or_doc_changed {
+            self.cancel_fix_all();
         }
         self.submit_with_config(
             event.doc_id,
@@ -453,26 +578,64 @@ struct IncrementalSpellOutputs {
 }
 
 struct SpellWorkerLoop {
-    job_rx: Receiver<(u64, u64, SpellJob)>,
+    cmd_rx: Receiver<SpellWorkerCommand>,
     dict: Arc<SpellDictionary>,
     cache: Arc<SharedSpellCache>,
     submitted_seq: Arc<AtomicU64>,
     completed_seq: Arc<AtomicU64>,
+    completed_fix_all_seq: Arc<AtomicU64>,
+    fix_all_cancel_seq: Arc<AtomicU64>,
     on_published: Arc<RwLock<Option<SpellPublishedCallback>>>,
+    on_fix_all: Arc<RwLock<Option<SpellFixAllCallback>>>,
     last_published: Option<LastSpellState>,
 }
 
 impl SpellWorkerLoop {
     fn run(mut self) {
-        while let Ok((mut seq, mut doc_id, mut job)) = self.job_rx.recv() {
-            // Coalesce queued jobs so rapid typing only checks the newest snapshot.
-            while let Ok((newer_seq, newer_doc_id, newer_job)) = self.job_rx.try_recv() {
-                seq = newer_seq;
-                doc_id = newer_doc_id;
-                job = newer_job;
+        let mut deferred: Option<SpellWorkerCommand> = None;
+        loop {
+            let first = match deferred.take() {
+                Some(cmd) => cmd,
+                None => match self.cmd_rx.recv() {
+                    Ok(cmd) => cmd,
+                    Err(_) => break,
+                },
+            };
+            let next = self.coalesce_command(first, &mut deferred);
+            match next {
+                SpellWorkerCommand::Check { seq, doc_id, job } => {
+                    self.process_job(seq, doc_id, job);
+                }
+                SpellWorkerCommand::FixAll(job) => {
+                    self.process_fix_all(*job);
+                }
             }
-            self.process_job(seq, doc_id, job);
         }
+    }
+
+    fn coalesce_command(
+        &self,
+        mut current: SpellWorkerCommand,
+        deferred: &mut Option<SpellWorkerCommand>,
+    ) -> SpellWorkerCommand {
+        while let Ok(newer) = self.cmd_rx.try_recv() {
+            match (&current, newer) {
+                (SpellWorkerCommand::Check { seq, .. }, next @ SpellWorkerCommand::Check { .. }) => {
+                    self.completed_seq.fetch_max(*seq, Ordering::AcqRel);
+                    current = next;
+                }
+                (SpellWorkerCommand::FixAll(old), next @ SpellWorkerCommand::FixAll(_)) => {
+                    self.completed_fix_all_seq
+                        .fetch_max(old.seq, Ordering::AcqRel);
+                    current = next;
+                }
+                (_, other) => {
+                    *deferred = Some(other);
+                    break;
+                }
+            }
+        }
+        current
     }
 
     fn is_superseded(&self, seq: u64) -> bool {
@@ -484,6 +647,83 @@ impl SpellWorkerLoop {
         if let Some(cb) = cb {
             cb(doc_id, revision);
         }
+    }
+
+    fn notify_fix_all(&self, event: SpellFixAllEvent) {
+        let cb = self.on_fix_all.read().ok().and_then(|g| g.clone());
+        if let Some(cb) = cb {
+            cb(event);
+        }
+    }
+
+    fn process_fix_all(&self, job: FixAllWorkerJob) {
+        let cancel =
+            EvalCancelToken::when_neq(Arc::clone(&self.fix_all_cancel_seq), job.cancel_token);
+        if cancel.is_cancelled() {
+            self.completed_fix_all_seq
+                .fetch_max(job.seq, Ordering::AcqRel);
+            return;
+        }
+
+        let ctx = CheckContext {
+            personal: &job.personal,
+            session_ignore: &job.session_ignore,
+            cited_authors: &job.cited_authors,
+        };
+        let total = job.req.issues.len();
+        let block_count = job.req.snapshot.block_count();
+        let mut replacements: Vec<SpellFixAllReplacement> = Vec::new();
+        let mut word_cache: HashMap<&str, Option<String>> = HashMap::new();
+        let mut last_progress = Instant::now();
+
+        for (processed, issue) in job.req.issues.iter().rev().enumerate() {
+            if processed > 0 && processed % FIX_ALL_CANCEL_CHECK_INTERVAL == 0 {
+                if cancel.is_cancelled() {
+                    self.completed_fix_all_seq
+                        .fetch_max(job.seq, Ordering::AcqRel);
+                    return;
+                }
+                if processed == FIX_ALL_CANCEL_CHECK_INTERVAL
+                    || last_progress.elapsed() >= FIX_ALL_PROGRESS_INTERVAL
+                {
+                    self.notify_fix_all(SpellFixAllEvent::Progress {
+                        job_id: job.req.job_id,
+                        completed: processed,
+                        total,
+                    });
+                    last_progress = Instant::now();
+                }
+            }
+
+            if issue.block >= block_count {
+                continue;
+            }
+            let block_text = job.req.snapshot.block(issue.block).data.editable_text();
+            if block_text.get(issue.raw_range.clone()) != Some(issue.word.as_str()) {
+                continue;
+            }
+            let replacement = match issue.kind {
+                SpellIssueKind::ScriptLint(_) => issue.quick_fix.clone(),
+                SpellIssueKind::Spelling => word_cache
+                    .entry(issue.word.as_str())
+                    .or_insert_with(|| self.dict.suggest(&issue.word, 1, &ctx).into_iter().next())
+                    .clone(),
+            };
+            if let Some(repl) = replacement {
+                replacements.push((issue.block, issue.raw_range.clone(), repl));
+            }
+        }
+
+        if !cancel.is_cancelled() {
+            self.notify_fix_all(SpellFixAllEvent::Ready {
+                job_id: job.req.job_id,
+                doc_id: job.req.doc_id,
+                doc_version: job.req.doc_version,
+                replacements,
+            });
+        }
+        self.completed_fix_all_seq
+            .fetch_max(job.seq, Ordering::AcqRel);
     }
 
     fn process_job(&mut self, seq: u64, doc_id: u64, job: SpellJob) {

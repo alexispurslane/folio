@@ -17,6 +17,7 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct HoverViewSnapshot {
     pub block: Option<usize>,
+    pub top_edge: bool,
     pub citation: Option<VisibleCitationRect>,
     pub link: Option<String>,
 }
@@ -133,6 +134,7 @@ impl LiveTabModel {
             },
             hover: HoverViewSnapshot {
                 block: self.hovered_block,
+                top_edge: self.hovered_block_top_edge,
                 citation: self.hovered_citation.clone(),
                 link: self.hovered_link.clone(),
             },

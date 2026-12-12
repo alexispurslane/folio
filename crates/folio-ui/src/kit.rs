@@ -72,15 +72,20 @@ pub fn spell_badge_bg(p: ThemePalette) -> Color {
     rgba_alpha(p.spell_focus_bg, alpha)
 }
 
-/// Returns a subtle hover/pressed variant of `p.accent`.
-fn accent_hover_color(p: ThemePalette) -> Color {
+/// Returns a subtle hover/pressed variant of a solid fill color.
+fn solid_hover_color(base: [f32; 4], p: ThemePalette) -> Color {
     let scale = if is_dark_palette(p) { 1.12 } else { 0.88 };
     Color::from_rgba(
-        (p.accent[0] * scale).clamp(0.0, 1.0),
-        (p.accent[1] * scale).clamp(0.0, 1.0),
-        (p.accent[2] * scale).clamp(0.0, 1.0),
-        p.accent[3],
+        (base[0] * scale).clamp(0.0, 1.0),
+        (base[1] * scale).clamp(0.0, 1.0),
+        (base[2] * scale).clamp(0.0, 1.0),
+        base[3],
     )
+}
+
+/// Returns a subtle hover/pressed variant of `p.accent`.
+fn accent_hover_color(p: ThemePalette) -> Color {
+    solid_hover_color(p.accent, p)
 }
 
 /// Interactive button/dropdown surface that lifts cleanly off `p.chrome_bg` across all themes.
@@ -366,6 +371,57 @@ pub fn primary_button<'a, Message: Clone + 'a>(
     .into()
 }
 
+/// Destructive solid red primary button derived from `p.spell_error` with accessible light
+/// foreground text and a crisp focus ring when `focused == true` (for pre-selected confirmation).
+pub fn danger_primary_button<'a, Message: Clone + 'a>(
+    label: impl Into<String>,
+    on_press: Message,
+    focused: bool,
+    p: ThemePalette,
+) -> Element<'a, Message> {
+    let fg = if srgb_luminance(p.spell_error) < 0.52 {
+        Color::WHITE
+    } else {
+        rgba(p.paper)
+    };
+    button(
+        text(label.into())
+            .size(11.5)
+            .wrapping(text::Wrapping::None)
+            .color(fg),
+    )
+    .padding([4, 10])
+    .style(move |_, status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let fill = if hovered {
+            solid_hover_color(p.spell_error, p)
+        } else {
+            rgba(p.spell_error)
+        };
+        let ring_color = if focused {
+            if is_dark_palette(p) {
+                Color::WHITE
+            } else {
+                rgba(p.ink)
+            }
+        } else {
+            fill
+        };
+        button::Style {
+            background: Some(Background::Color(fill)),
+            text_color: fg,
+            border: Border {
+                color: ring_color,
+                width: if focused { 2.0 } else { 1.0 },
+                radius: 6.0.into(),
+            },
+            ..button::Style::default()
+        }
+    })
+    .on_press(on_press)
+    .into()
+}
+
 /// Bordered paper secondary action button (such as `Replace All`, `Fix All`,
 /// `Pause`, `Cancel`, or alternate spelling suggestions).
 pub fn secondary_button<'a, Message: Clone + 'a>(
@@ -432,25 +488,40 @@ pub fn subtle_button<'a, Message: Clone + 'a>(
     on_press: Message,
     p: ThemePalette,
 ) -> Element<'a, Message> {
+    subtle_button_focused(label, on_press, false, p)
+}
+
+/// Variant of [`subtle_button`] that draws a crisp `p.accent` focus ring when `focused == true`.
+pub fn subtle_button_focused<'a, Message: Clone + 'a>(
+    label: impl Into<String>,
+    on_press: Message,
+    focused: bool,
+    p: ThemePalette,
+) -> Element<'a, Message> {
     button(
         text(label.into())
             .size(11.0)
             .wrapping(text::Wrapping::None)
-            .color(rgba(p.muted_ink)),
+            .color(rgba(if focused { p.ink } else { p.muted_ink })),
     )
     .padding([3, 7])
     .style(move |_, status| {
         let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
         button::Style {
-            background: Some(Background::Color(if hovered {
+            background: Some(Background::Color(if hovered || focused {
                 rgba(p.code_bg)
             } else {
                 rgba_alpha(p.code_bg, 0.55)
             })),
-            text_color: rgba(if hovered { p.ink } else { p.muted_ink }),
+            text_color: rgba(if hovered || focused { p.ink } else { p.muted_ink }),
             border: Border {
+                color: if focused {
+                    rgba(p.accent)
+                } else {
+                    Color::TRANSPARENT
+                },
+                width: if focused { 1.5 } else { 0.0 },
                 radius: 5.0.into(),
-                ..Border::default()
             },
             ..button::Style::default()
         }
@@ -1280,4 +1351,38 @@ pub fn labeled_field<'a, Message: 'a>(
     ]
     .spacing(4)
     .into()
+}
+
+/// Compact rounded progress track shared by Session Timer, Search Replace All, and Spell Fix All.
+pub fn progress_bar<'a, Message: 'a>(
+    ratio: f32,
+    width_px: f32,
+    height_px: f32,
+    p: ThemePalette,
+) -> Element<'a, Message> {
+    let clamped = ratio.clamp(0.0, 1.0);
+    let fill_w = (width_px * clamped).round();
+    let fill_el = container(space::horizontal())
+        .width(Length::Fixed(fill_w))
+        .height(Length::Fixed(height_px))
+        .style(move |_| container::Style {
+            background: Some(Background::Color(rgba(p.accent))),
+            border: Border {
+                radius: (height_px * 0.5).into(),
+                ..Border::default()
+            },
+            ..container::Style::default()
+        });
+    container(fill_el)
+        .width(Length::Fixed(width_px))
+        .height(Length::Fixed(height_px))
+        .style(move |_| container::Style {
+            background: Some(Background::Color(rgba_alpha(p.border, 0.75))),
+            border: Border {
+                radius: (height_px * 0.5).into(),
+                ..Border::default()
+            },
+            ..container::Style::default()
+        })
+        .into()
 }

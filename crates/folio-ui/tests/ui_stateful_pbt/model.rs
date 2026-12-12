@@ -885,15 +885,6 @@ impl ModelDoc {
         }
     }
 
-    pub fn insert_metadata_block(
-        &mut self,
-        after_block: usize,
-        meta: DocumentMetadata,
-    ) -> Option<DocPos> {
-        let idx = (after_block + 1).min(self.blocks.len());
-        self.insert_metadata_block_at(idx, meta)
-    }
-
     pub fn insert_metadata_block_at(
         &mut self,
         insert_idx: usize,
@@ -924,8 +915,12 @@ impl ModelDoc {
     }
 
     pub fn insert_block(&mut self, after_block: usize, kind: BlockType, text: &str) -> DocPos {
+        self.insert_block_at(after_block + 1, kind, text)
+    }
+
+    pub fn insert_block_at(&mut self, insert_at: usize, kind: BlockType, text: &str) -> DocPos {
         let before = self.blocks.clone();
-        let idx = (after_block + 1).min(self.blocks.len());
+        let idx = insert_at.min(self.blocks.len());
         let uid = self.alloc_uid();
         self.blocks
             .insert(idx, ModelBlock::with_uid(uid, kind, text));
@@ -996,6 +991,40 @@ impl ModelDoc {
         }
         self.record_mutation(before);
         touched_uids
+    }
+
+    /// Destructively replaces all targeted `indices` (single or multi-block, contiguous or
+    /// non-contiguous) with one singleton empty `DocumentMetadata` block at the lowest targeted
+    /// index in ONE atomic undoable step, preserving untouched blocks and their `uid`s/annotations.
+    pub fn replace_blocks_with_metadata(&mut self, indices: &[usize]) -> bool {
+        if self.has_metadata_block() {
+            return false;
+        }
+        let mut sorted: Vec<usize> = indices
+            .iter()
+            .copied()
+            .filter(|&i| i < self.blocks.len())
+            .collect();
+        sorted.sort_unstable();
+        sorted.dedup();
+        if sorted.is_empty() {
+            return false;
+        }
+        let before = self.blocks.clone();
+        let first = sorted[0];
+        let last = sorted[sorted.len() - 1];
+        let selected: HashSet<usize> = sorted.into_iter().collect();
+        let uid = self.alloc_uid();
+        let mut replacement = Vec::with_capacity(last - first + 1);
+        replacement.push(ModelBlock::with_metadata(uid, DocumentMetadata::default()));
+        for i in first..=last {
+            if !selected.contains(&i) {
+                replacement.push(self.blocks[i].clone());
+            }
+        }
+        self.blocks.splice(first..=last, replacement);
+        self.record_mutation(before);
+        true
     }
 
     pub fn duplicate_block(&mut self, block_idx: usize) {

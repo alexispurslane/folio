@@ -146,14 +146,14 @@ fn execute_insert_script_block(
     text_seed: usize,
 ) {
     let pane_id = app.workspace.focused_pane;
-    let b_count = model.active_doc().blocks.len().max(1);
-    let after_idx = text_seed % b_count;
+    let b_count = model.active_doc().blocks.len();
+    let insert_at = text_seed % (b_count + 1);
     let bt = kind.block_type();
-    let _ = app.update(Message::InsertBlockType(pane_id, after_idx, bt));
+    let _ = app.update(Message::InsertBlockType(pane_id, insert_at, bt));
     model.record_block_type_usage(bt);
     let new_idx = model
         .active_doc_mut()
-        .insert_block(after_idx, bt, "")
+        .insert_block_at(insert_at, bt, "")
         .block;
 
     let text = script_text_for(kind, text_seed);

@@ -533,3 +533,75 @@ Body after annotated frontmatter.";
     assert!(tight_ann.block_flags(tight_ann.block(0).id).contains(BlockFlags::TODO));
     assert_eq!(tight_ann.block(1).data, BlockData::text("Immediate prose."));
 }
+
+#[test]
+fn replace_blocks_with_metadata_enforces_singleton_handles_single_and_multi_and_undoes_atomically() {
+    let mut doc = DocumentBuffer::from_blocks(vec![
+        BlockData::heading(1, "Draft Title"),
+        BlockData::text("First body paragraph."),
+        BlockData::text("Middle kept paragraph."),
+        BlockData::quote("Third erased quote."),
+    ]);
+    let id0 = doc.block(0).id;
+    let id1 = doc.block(1).id;
+    let id2 = doc.block(2).id;
+    let id3 = doc.block(3).id;
+    assert!(doc.push_block_comment(
+        1,
+        BlockComment::with_author(BlockFlags::TODO, Some("Jade"), "Erase me"),
+        DocPos::ZERO,
+    ));
+    assert!(doc.push_block_comment(
+        2,
+        BlockComment::with_author(BlockFlags::SYNOPSIS, Some("Jade"), "Keep me"),
+        DocPos::ZERO,
+    ));
+
+    // Replace non-contiguous blocks [3, 1] -> inserts one singleton DocumentMetadata at index 1,
+    // preserves block 0 and untouched block 2 with their durable BlockIds and annotations.
+    let out = doc.replace_blocks_with_metadata(&[3, 1], DocPos::new(1, 4));
+    doc.check_invariants();
+    assert_eq!(out.new_cursor, DocPos::new(1, 0));
+    assert_eq!(doc.block_count(), 3);
+    assert_eq!(doc.metadata_block_index(), Some(1));
+    assert_eq!(doc.block(0).id, id0);
+    assert_eq!(
+        doc.block(1).data,
+        BlockData::DocumentMetadata(Box::default())
+    );
+    assert_eq!(doc.block(2).id, id2);
+    assert_eq!(
+        doc.block_annotations_or_empty(id2).comments().len(),
+        1,
+        "untouched block between non-contiguous targets must keep its annotations"
+    );
+
+    // Singleton invariant: calling replace_blocks_with_metadata again is a no-op.
+    let ver_after = doc.version();
+    let noop = doc.replace_blocks_with_metadata(&[0], DocPos::new(0, 2));
+    assert_eq!(noop.version, ver_after);
+    assert_eq!(doc.block_count(), 3);
+    assert_eq!(doc.metadata_block_index(), Some(1));
+
+    // Single undo restores both erased blocks, their original durable BlockIds, and annotations.
+    let _ = doc.undo();
+    doc.check_invariants();
+    assert!(!doc.has_metadata_block());
+    assert_eq!(doc.block_count(), 4);
+    assert_eq!(doc.block(0).id, id0);
+    assert_eq!(doc.block(1).id, id1);
+    assert_eq!(doc.block(1).data, BlockData::text("First body paragraph."));
+    assert_eq!(doc.block(2).id, id2);
+    assert_eq!(doc.block(3).id, id3);
+    assert_eq!(doc.block(3).data, BlockData::quote("Third erased quote."));
+    assert_eq!(
+        doc.block_annotations_or_empty(id1).comments()[0].text,
+        "Erase me"
+    );
+
+    // Redo re-applies the replacement cleanly.
+    let _ = doc.redo();
+    doc.check_invariants();
+    assert_eq!(doc.block_count(), 3);
+    assert_eq!(doc.metadata_block_index(), Some(1));
+}
