@@ -43,7 +43,8 @@ pub use autosave_ops::{
     PendingCloseAction, STATUS_AUTOSAVE_INDICATOR_ID, SaveAsPickerOverride,
     UNSAVED_CHANGES_DIALOG_ID, UNSAVED_DIALOG_CANCEL_ID, UNSAVED_DIALOG_DISCARD_ID,
     UNSAVED_DIALOG_SAVE_ID, UnsavedChangesDialogState, UnsavedDialogAction, UnsavedDocSummary,
-    tab_autosaved_dot_id, tab_dirty_dot_id,
+    autosave_deadline_stream_with, remaining_autosave_wait_ms, tab_autosaved_dot_id,
+    tab_dirty_dot_id,
 };
 pub use block_export::{
     BLOCK_EXPORT_DROPDOWN_ID, BLOCK_EXPORT_TRIGGER_ID, BibExportFormat, BlockExportAction,
@@ -1283,13 +1284,13 @@ impl FolioApp {
         // Intercept OS window close requests so modified documents open the unified `Save?` dialog.
         subs.push(window::close_requests().map(|_| Message::RequestQuit));
 
-        // Arm the bounded 1-second autosave timer strictly while at least one open document
-        // has un-autosaved edits and autosave is enabled (0% idle CPU otherwise).
-        if self.has_autosave_timer_armed() {
-            subs.push(
-                time::every(Duration::from_millis(folio_core::AUTOSAVE_TICK_POLL_MS))
-                    .map(|_| Message::AutosaveTick),
-            );
+        // Schedule one exact one-shot sleep for the earliest pending autosave deadline
+        // across all live open documents (0 wakeups during typing bursts, 0% idle CPU).
+        if let Some(deadline_ms) = self.earliest_autosave_deadline_ms() {
+            subs.push(Subscription::run_with(
+                deadline_ms,
+                autosave_ops::autosave_deadline_stream,
+            ));
         }
 
         // Tick the quiet Session Timer once per second strictly while running (0% idle CPU).

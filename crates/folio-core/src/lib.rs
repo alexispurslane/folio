@@ -17,8 +17,8 @@ mod unicode_catalog;
 pub mod unicode_picker;
 
 pub use autosave::{
-    AUTOSAVE_FLUSH_DELAY_MS, AUTOSAVE_IO_BUDGET_MS, AUTOSAVE_TICK_POLL_MS, AutosaveOpenDecision,
-    AutosaveState, CRASH_LOSS_BOUND_MS, TabSaveState, atomic_write_autosave, atomic_write_bytes,
+    AUTOSAVE_FLUSH_DELAY_MS, AUTOSAVE_IO_BUDGET_MS, AutosaveOpenDecision, AutosaveState,
+    CRASH_LOSS_BOUND_MS, TabSaveState, atomic_write_autosave, atomic_write_bytes,
     autosave_filename_for_path, autosave_meta_path, decide_autosave_on_open,
     delete_autosave_if_exists, list_untitled_autosaves, next_free_untitled_slot,
     normalize_path_for_autosave_key, parse_untitled_slot_from_filename, sha256_hex,

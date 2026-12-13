@@ -18,14 +18,16 @@ use folio_core::{
     decide_autosave_on_open, delete_autosave_if_exists, extract_headings, list_untitled_autosaves,
     next_free_untitled_slot, sha256_hex, untitled_autosave_filename,
 };
+use iced::futures::stream::{self, Stream};
 use iced::widget::{Id, column, container, row, space, text};
 use iced::{Alignment, Background, Border, Element, Font, Length, Task};
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc::UnboundedSender;
 
 /// Stable semantic widget IDs for the `Save?` dialog and bottom status bar autosave indicator.
@@ -187,10 +189,51 @@ pub(super) fn resolve_autosave_dir(settings_path: Option<&Path>) -> PathBuf {
         .join("autosave")
 }
 
-pub(super) fn wall_clock_now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis().min(u128::from(u64::MAX)) as u64)
+/// Monotonic process-local clock in milliseconds used by live autosave deadlines and one-shot
+/// timer sleeps so NTP wall-clock adjustments can never stall or distort an active window.
+pub(super) fn monotonic_now_ms() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    EPOCH
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64
+}
+
+/// Computes the remaining wait duration in milliseconds until `target_ms`, or `None` once due.
+#[must_use]
+pub fn remaining_autosave_wait_ms(now_ms: u64, target_ms: u64) -> Option<u64> {
+    target_ms.checked_sub(now_ms).filter(|&delta| delta > 0)
+}
+
+/// One-shot deadline stream parameterized by clock and sleeper for zero-sleep deterministic tests.
+pub fn autosave_deadline_stream_with<N, S, F>(
+    target_ms: u64,
+    now_fn: N,
+    sleep_fn: S,
+) -> impl Stream<Item = Message> + use<N, S, F>
+where
+    N: FnMut() -> u64 + Send + 'static,
+    S: FnMut(u64) -> F + Send + 'static,
+    F: Future<Output = ()> + Send + 'static,
+{
+    stream::unfold(Some((target_ms, now_fn, sleep_fn)), |state| async move {
+        let (target, mut now, mut sleep) = state?;
+        while let Some(wait_ms) = remaining_autosave_wait_ms(now(), target) {
+            sleep(wait_ms).await;
+        }
+        Some((Message::AutosaveTick, None))
+    })
+}
+
+/// One-shot Iced subscription stream that sleeps once until monotonic `deadline_ms`, emits a
+/// single `Message::AutosaveTick`, and terminates cleanly without polling.
+pub(super) fn autosave_deadline_stream(
+    deadline_ms: &u64,
+) -> impl Stream<Item = Message> + use<> {
+    autosave_deadline_stream_with(*deadline_ms, monotonic_now_ms, |wait_ms| {
+        tokio::time::sleep(Duration::from_millis(wait_ms))
+    })
 }
 
 /// Loaded document plus autosave recovery metadata returned by `load_path_with_autosave_recovery`.
@@ -353,7 +396,7 @@ pub(super) fn build_initial_documents_with_recovery(
     index_hub: &Arc<DocumentIndexHub>,
     autosave_dir: &Path,
 ) -> super::InitialDocumentBundle {
-    let now_ms = wall_clock_now_ms();
+    let now_ms = monotonic_now_ms();
     let (primary, first_recent_path, mut initial_toast) =
         load_boot_primary_entry(cli_paths, autosave_dir, now_ms);
 
@@ -503,7 +546,7 @@ impl FolioApp {
     pub(super) fn now_ms(&self) -> u64 {
         self.test_hooks
             .autosave_clock_ms
-            .unwrap_or_else(wall_clock_now_ms)
+            .unwrap_or_else(monotonic_now_ms)
     }
 
     pub(super) fn mtime_override(&self) -> Option<SystemTime> {
@@ -530,18 +573,26 @@ impl FolioApp {
         self.test_hooks.save_as_picker = picker;
     }
 
-    /// Returns `true` when the Iced autosave subscription timer must be armed (0% idle CPU
-    /// whenever autosave is disabled or all open documents are Clean or Autosaved).
-    pub fn has_autosave_timer_armed(&self) -> bool {
+    /// Returns the earliest pending autosave flush deadline across all live open documents.
+    pub fn earliest_autosave_deadline_ms(&self) -> Option<u64> {
         if !self.settings.writing.autosave_enabled {
-            return false;
+            return None;
         }
         let open_docs: HashSet<DocId> = self.live_open_doc_ids();
-        open_docs.iter().any(|id| {
-            self.documents
-                .get(id)
-                .is_some_and(|d| d.autosave_state.needs_autosave_timer())
+        let min_deadline = open_docs
+            .iter()
+            .filter_map(|id| self.documents.get(id)?.autosave_state.deadline_ms())
+            .min()?;
+        Some(match self.chrome.autosave_retry_after_ms {
+            Some(retry_ms) => min_deadline.max(retry_ms),
+            None => min_deadline,
         })
+    }
+
+    /// Returns `true` when the one-shot Iced autosave deadline timer is armed (0% idle CPU
+    /// whenever autosave is disabled or all open documents are Clean, Autosaving, or Autosaved).
+    pub fn has_autosave_timer_armed(&self) -> bool {
+        self.earliest_autosave_deadline_ms().is_some()
     }
 
     /// Returns `true` while the unified `Save?` confirmation dialog is open.
@@ -645,6 +696,7 @@ impl FolioApp {
             return;
         }
         let now_ms = self.now_ms();
+        self.chrome.autosave_retry_after_ms = None;
         let mtime = self.mtime_override();
         let open_ids: Vec<DocId> = self.live_open_doc_ids().into_iter().collect();
 
@@ -718,6 +770,14 @@ impl FolioApp {
             open.dirty = open.autosave_state.is_dirty();
             open.autosave_state.tab_save_state()
         };
+        if done.ok {
+            self.chrome.autosave_retry_after_ms = None;
+        } else {
+            self.chrome.autosave_retry_after_ms = Some(
+                self.now_ms()
+                    .saturating_add(folio_core::AUTOSAVE_IO_BUDGET_MS),
+            );
+        }
         self.workspace.update_doc_save_state(id, None, save_state);
         if let Some(dialog) = self.overlay.as_unsaved_changes_confirm_mut() {
             for item in &mut dialog.docs {
@@ -739,6 +799,7 @@ impl FolioApp {
         saved_bytes: &[u8],
     ) {
         let new_hash = sha256_hex(saved_bytes);
+        self.chrome.autosave_retry_after_ms = None;
         if let Some(open) = self.documents.get_mut(&doc_id) {
             open.base_sha256 = Some(new_hash);
             open.untitled_slot = None;
@@ -759,6 +820,7 @@ impl FolioApp {
     /// Unconditionally deletes `doc_id`'s autosave file (`.md` + `.meta`, whether newer or older
     /// than the target file, path-backed or untitled) and resets its autosave state.
     pub(super) fn discard_document_autosave_sync(&mut self, doc_id: DocId) {
+        self.chrome.autosave_retry_after_ms = None;
         if let Some(autosave_path) = self.autosave_path_for_doc(doc_id) {
             self.autosave_worker.delete(autosave_path);
             self.autosave_worker.flush_sync();

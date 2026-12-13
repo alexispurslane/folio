@@ -21,10 +21,6 @@ pub const AUTOSAVE_IO_BUDGET_MS: u64 = 200;
 /// `AUTOSAVE_FLUSH_DELAY_MS + AUTOSAVE_IO_BUDGET_MS == CRASH_LOSS_BOUND_MS`.
 pub const AUTOSAVE_FLUSH_DELAY_MS: u64 = CRASH_LOSS_BOUND_MS - AUTOSAVE_IO_BUDGET_MS;
 
-/// Polling cadence (in milliseconds) for the active autosave timer while any document has
-/// un-autosaved edits (unarmed when clean, autosaved, or disabled for 0% idle CPU).
-pub const AUTOSAVE_TICK_POLL_MS: u64 = 100;
-
 const _: () = assert!(AUTOSAVE_IO_BUDGET_MS <= AUTOSAVE_FLUSH_DELAY_MS);
 const _: () = assert!(AUTOSAVE_FLUSH_DELAY_MS + AUTOSAVE_IO_BUDGET_MS == CRASH_LOSS_BOUND_MS);
 

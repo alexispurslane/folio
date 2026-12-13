@@ -2,24 +2,27 @@
 //! bottom status bar indicator, Settings toggle, crash recovery, and unified `Save?` dialog.
 
 use folio_core::{
-    AutosaveState, DocPos, EditorCommand, Key, KeyStroke, KeymapMode, Modifiers, TabSaveState,
-    atomic_write_bytes, autosave_filename_for_path, untitled_autosave_filename,
+    AUTOSAVE_FLUSH_DELAY_MS, AUTOSAVE_IO_BUDGET_MS, AutosaveState, DocPos, EditorCommand, Key,
+    KeyStroke, KeymapMode, Modifiers, TabSaveState, atomic_write_bytes, autosave_filename_for_path,
+    untitled_autosave_filename,
 };
 use folio_spell::{PersonalDictionary, SpellDictionary};
 use folio_typo::FontLibrary;
 use folio_ui::app::{
     FolioApp, FolioBootConfig, Message, STATUS_AUTOSAVE_INDICATOR_ID, ShortcutContext,
     ShortcutDispatch, UNSAVED_CHANGES_DIALOG_ID, UNSAVED_DIALOG_CANCEL_ID,
-    UNSAVED_DIALOG_DISCARD_ID, UNSAVED_DIALOG_SAVE_ID, UnsavedDialogAction, map_global_shortcut,
+    UNSAVED_DIALOG_DISCARD_ID, UNSAVED_DIALOG_SAVE_ID, UnsavedDialogAction, WorkerEvent,
+    autosave_deadline_stream_with, map_global_shortcut, remaining_autosave_wait_ms,
     tab_autosaved_dot_id, tab_dirty_dot_id,
 };
 use folio_ui::doc_widget::DocumentSignal;
 use folio_ui::workspace::TabId;
+use iced::futures::StreamExt;
 use iced::{Event, Size, keyboard};
 use iced_test::{Simulator, selector};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, UNIX_EPOCH};
 use tempfile::TempDir;
 
@@ -650,4 +653,138 @@ fn boot_recovery_allocates_distinct_untitled_slots_loads_headings_and_handles_mi
     let dir_snap = dir_app.inspect_ui_state();
     assert_eq!(dir_snap.active_doc_path, None);
     assert!(!dir_snap.status_toast.is_empty());
+}
+
+#[test]
+fn one_shot_autosave_deadline_tracks_earliest_dirty_doc_and_backs_off_on_write_failure() {
+    let tmp = TempDir::new().expect("tempdir");
+    let first = tmp.path().join("first.md");
+    let second = tmp.path().join("second.md");
+    write_stamped(&first, "# First\n\nBody.", BASE_CLOCK_MS);
+    write_stamped(&second, "# Second\n\nBody.", BASE_CLOCK_MS);
+
+    let mut app = boot_app(&tmp, vec![first.clone(), second], BASE_CLOCK_MS);
+    let pane = app.workspace.focused_pane;
+    assert_eq!(app.earliest_autosave_deadline_ms(), None);
+
+    // First edit on `first.md` at t0 sets the one-shot deadline to t0 + 800 ms.
+    let _ = app.update(Message::SelectTab(pane, 0));
+    app.insert_text_in_active_pane(" A");
+    let first_deadline = BASE_CLOCK_MS + AUTOSAVE_FLUSH_DELAY_MS;
+    assert_eq!(app.earliest_autosave_deadline_ms(), Some(first_deadline));
+
+    // Continuous typing on `first.md` keeps the exact same sticky deadline (zero timer resets).
+    app.advance_autosave_clock_ms(250);
+    app.insert_text_in_active_pane(" B");
+    assert_eq!(app.earliest_autosave_deadline_ms(), Some(first_deadline));
+
+    // Editing `second.md` at t0 + 300 ms creates a later deadline (t0 + 1_100 ms); earliest stays t0 + 800 ms.
+    app.advance_autosave_clock_ms(50);
+    let _ = app.update(Message::SelectTab(pane, 1));
+    app.insert_text_in_active_pane(" C");
+    let second_deadline = BASE_CLOCK_MS + 300 + AUTOSAVE_FLUSH_DELAY_MS;
+    assert_eq!(app.earliest_autosave_deadline_ms(), Some(first_deadline));
+
+    // Saving `first.md` shifts the one-shot deadline immediately to `second.md`'s deadline.
+    let _ = app.update(Message::SelectTab(pane, 0));
+    app.save_active_document_to_path(first).expect("save first");
+    assert_eq!(app.earliest_autosave_deadline_ms(), Some(second_deadline));
+
+    // Disabling autosave disarms the one-shot deadline immediately; re-enabling restores it.
+    let _ = app.update(Message::SetAutosave(false));
+    assert_eq!(app.earliest_autosave_deadline_ms(), None);
+    let _ = app.update(Message::SetAutosave(true));
+    assert_eq!(app.earliest_autosave_deadline_ms(), Some(second_deadline));
+
+    // Crossing `second_deadline` transitions `second.md` to Autosaving -> deadline disarms to None.
+    app.advance_autosave_clock_ms(800);
+    assert_eq!(app.earliest_autosave_deadline_ms(), None);
+
+    // Simulating a failed background write puts `second.md` back into DirtyPending with an
+    // explicit `AUTOSAVE_IO_BUDGET_MS` retry backoff instead of a hot 0 ms spin loop.
+    let second_doc_id = app.workspace.tabs_of(pane).expect("tabs")[1].doc_id;
+    let current_ver = app.documents[&second_doc_id].doc.read(|d| d.version());
+    let job_id = app.documents[&second_doc_id].autosave_job_id;
+    let fail_now = BASE_CLOCK_MS + 1_100;
+    let _ = app.update(Message::Worker(WorkerEvent::AutosaveCompleted {
+        job_id,
+        doc_id: second_doc_id.0,
+        doc_version: current_ver,
+        ok: false,
+        completed_at_ms: fail_now,
+    }));
+    assert_eq!(
+        app.earliest_autosave_deadline_ms(),
+        Some(fail_now + AUTOSAVE_IO_BUDGET_MS)
+    );
+
+    // Advancing past backoff and completing the retry clears the deadline back to None.
+    app.advance_autosave_clock_ms(AUTOSAVE_IO_BUDGET_MS);
+    app.flush_autosave_worker_sync();
+    assert_eq!(app.earliest_autosave_deadline_ms(), None);
+}
+
+#[tokio::test]
+async fn one_shot_deadline_stream_sleeps_exact_remaining_ms_handles_early_wakeup_and_emits_once() {
+    assert_eq!(remaining_autosave_wait_ms(1_000, 1_800), Some(800));
+    assert_eq!(remaining_autosave_wait_ms(1_800, 1_800), None);
+    assert_eq!(remaining_autosave_wait_ms(2_000, 1_800), None);
+
+    // Case 1: Single exact sleep, emits exactly one `Message::AutosaveTick`, then terminates.
+    let clock = Arc::new(Mutex::new(1_000u64));
+    let sleeps = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let c_now = Arc::clone(&clock);
+    let c_sleep = Arc::clone(&clock);
+    let s_log = Arc::clone(&sleeps);
+    let mut stream = Box::pin(autosave_deadline_stream_with(
+        1_800,
+        move || *c_now.lock().expect("clock"),
+        move |ms| {
+            s_log.lock().expect("sleeps").push(ms);
+            *c_sleep.lock().expect("clock") += ms;
+            std::future::ready(())
+        },
+    ));
+    let first = stream.next().await;
+    assert!(matches!(first, Some(Message::AutosaveTick)));
+    assert!(stream.next().await.is_none(), "one-shot stream must terminate after 1 tick");
+    assert_eq!(*sleeps.lock().expect("sleeps"), vec![800]);
+
+    // Case 2: Simulated early OS wakeup (5 ms short of target) sleeps only the remaining 5 ms
+    // before emitting the single `Message::AutosaveTick` (prevents early-tick deadlock).
+    let clock2 = Arc::new(Mutex::new(1_000u64));
+    let sleeps2 = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let c2_now = Arc::clone(&clock2);
+    let c2_sleep = Arc::clone(&clock2);
+    let s2_log = Arc::clone(&sleeps2);
+    let mut stream2 = Box::pin(autosave_deadline_stream_with(
+        1_800,
+        move || *c2_now.lock().expect("clock2"),
+        move |ms| {
+            let mut log = s2_log.lock().expect("sleeps2");
+            log.push(ms);
+            let advance = if log.len() == 1 { ms.saturating_sub(5) } else { ms };
+            *c2_sleep.lock().expect("clock2") += advance;
+            std::future::ready(())
+        },
+    ));
+    assert!(matches!(stream2.next().await, Some(Message::AutosaveTick)));
+    assert!(stream2.next().await.is_none());
+    assert_eq!(*sleeps2.lock().expect("sleeps2"), vec![800, 5]);
+    assert_eq!(*clock2.lock().expect("clock2"), 1_800);
+
+    // Case 3: Already-due target emits one tick immediately with zero sleeps and terminates.
+    let sleeps3 = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let s3_log = Arc::clone(&sleeps3);
+    let mut stream3 = Box::pin(autosave_deadline_stream_with(
+        1_800,
+        || 2_000,
+        move |ms| {
+            s3_log.lock().expect("sleeps3").push(ms);
+            std::future::ready(())
+        },
+    ));
+    assert!(matches!(stream3.next().await, Some(Message::AutosaveTick)));
+    assert!(stream3.next().await.is_none());
+    assert!(sleeps3.lock().expect("sleeps3").is_empty());
 }

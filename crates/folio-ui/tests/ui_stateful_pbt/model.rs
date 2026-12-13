@@ -2617,6 +2617,22 @@ impl ReferenceUiModel {
         }
     }
 
+    pub fn earliest_autosave_deadline_ms(&self) -> Option<u64> {
+        if !self.settings.writing.autosave_enabled {
+            return None;
+        }
+        let open_doc_ids: HashSet<usize> = self.tab_docs.values().copied().collect();
+        open_doc_ids
+            .iter()
+            .filter_map(|id| {
+                let d = self.docs.get(id)?;
+                (d.save_state == TabSaveState::Dirty)
+                    .then_some(d.oldest_unautosaved_ms?)
+                    .map(|t| t.saturating_add(AUTOSAVE_FLUSH_DELAY_MS))
+            })
+            .min()
+    }
+
     pub fn has_pending_autosave(&self) -> bool {
         let open_doc_ids: HashSet<usize> = self.tab_docs.values().copied().collect();
         open_doc_ids.iter().any(|id| {

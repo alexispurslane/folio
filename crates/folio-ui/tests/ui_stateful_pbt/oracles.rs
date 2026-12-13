@@ -389,6 +389,11 @@ fn assert_autosave_state_and_timer_oracle(
         "step {step_idx} ({action:?}): active_doc_save_state diverged"
     );
     assert_eq!(
+        app.earliest_autosave_deadline_ms(),
+        model.earliest_autosave_deadline_ms(),
+        "step {step_idx} ({action:?}): earliest one-shot autosave deadline diverged from model"
+    );
+    assert_eq!(
         app.has_autosave_timer_armed(),
         model.settings.writing.autosave_enabled && model.has_pending_autosave(),
         "step {step_idx} ({action:?}): autosave timer armed state diverged (must be 0% idle CPU when clean/autosaved/disabled)"

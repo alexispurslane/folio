@@ -102,6 +102,7 @@ pub(crate) struct ChromeState {
     pub(super) window_maximized: bool,
     pub(super) settings_tab: SettingsTab,
     pub(super) quit_committed: bool,
+    pub(super) autosave_retry_after_ms: Option<u64>,
 }
 
 /// Transient pointer hover targets across panes, blocks, citations, links, and margin comments.
