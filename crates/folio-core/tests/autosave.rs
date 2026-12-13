@@ -90,6 +90,31 @@ fn normalized_equivalent_paths_produce_identical_autosave_filenames() {
     assert!(name.ends_with(".md"));
     assert_eq!(autosave_filename_for_path(&dot_path), name);
     assert_eq!(autosave_filename_for_path(&parent_path), name);
+
+    // Distinct paths must produce distinct normalized paths and autosave filenames.
+    let other = sub.join("other.md");
+    fs::write(&other, "other").expect("write other");
+    assert_ne!(normalize_path_for_autosave_key(&other), canonical);
+    assert_ne!(autosave_filename_for_path(&other), name);
+
+    // Non-existent nested paths resolve lexical `.` and `..` consistently against existing parent,
+    // and relative leading `..` components are preserved rather than silently dropped.
+    let future_a = sub.join("newdir").join("a.md");
+    let future_b = sub.join("newdir").join("sub").join("..").join(".").join("a.md");
+    assert_eq!(
+        normalize_path_for_autosave_key(&future_a),
+        normalize_path_for_autosave_key(&future_b)
+    );
+    assert_ne!(
+        normalize_path_for_autosave_key(&future_a),
+        normalize_path_for_autosave_key(&sub.join("newdir").join("b.md"))
+    );
+    let rel_parent = normalize_path_for_autosave_key(Path::new("../nonexistent-folio-a/doc.md"));
+    let expected_parent = fs::canonicalize("..")
+        .expect("canonicalize parent dir")
+        .join("nonexistent-folio-a")
+        .join("doc.md");
+    assert_eq!(rel_parent, expected_parent);
 }
 
 #[test]
@@ -124,7 +149,9 @@ fn bounded_window_uses_io_margin_and_keeps_next_oldest_sticky_across_mid_flush_e
     }
 
     let mut state = AutosaveState::Clean;
+    assert!(!state.is_dirty());
     state = state.on_edit(1_000, 1);
+    assert!(state.is_dirty());
     assert_eq!(state.deadline_ms(), Some(1_800));
     assert!(state.needs_autosave_timer());
     assert!(!state.is_flush_due(1_799, true));
@@ -150,10 +177,21 @@ fn bounded_window_uses_io_margin_and_keeps_next_oldest_sticky_across_mid_flush_e
 
     // Completing v5 when no concurrent edit occurred enters Autosaved (gray dot, zero timer).
     state = state.begin_flush(5);
+    assert!(state.is_dirty());
     state = state.complete_flush(5, 5, 2_700, true);
+    assert!(state.is_dirty());
     assert_eq!(state.tab_save_state(), TabSaveState::Autosaved);
     assert_eq!(state.status_bar_label(), Some("Autosaved"));
     assert!(!state.needs_autosave_timer());
+
+    // Completing v6 when doc version already advanced to v7 (even with next_oldest == None)
+    // must remain DirtyPending instead of prematurely entering Autosaved.
+    let stale_ver = AutosaveState::Clean
+        .on_edit(3_000, 6)
+        .begin_flush(6)
+        .complete_flush(6, 7, 3_900, true);
+    assert_eq!(stale_ver.tab_save_state(), TabSaveState::Dirty);
+    assert_eq!(stale_ver.deadline_ms(), Some(3_900 + AUTOSAVE_FLUSH_DELAY_MS));
 }
 
 #[test]
@@ -226,6 +264,39 @@ fn base_hash_recovery_survives_coarse_mtime_and_backward_ntp_clock_skew() {
     delete_autosave_if_exists(&autosave);
     assert!(!autosave.exists());
     assert!(!meta.exists());
+
+    // Missing target file restores autosave both with and without a `.meta` sidecar.
+    let missing_target = tmp.path().join("never_written.md");
+    atomic_write_autosave(&autosave, b"draft", Some(&base_hash), None).expect("write with meta");
+    assert_eq!(
+        decide_autosave_on_open(&missing_target, &autosave),
+        AutosaveOpenDecision::RestoreAutosave(autosave.clone())
+    );
+    // Unreadable target (directory instead of regular file) with `.meta` falls back to UseTarget.
+    assert_eq!(
+        decide_autosave_on_open(tmp.path(), &autosave),
+        AutosaveOpenDecision::UseTarget
+    );
+    let _ = fs::remove_file(autosave_meta_path(&autosave));
+    assert_eq!(
+        decide_autosave_on_open(&missing_target, &autosave),
+        AutosaveOpenDecision::RestoreAutosave(autosave.clone())
+    );
+    // Non-NotFound metadata error (traversing a regular file as a directory -> ENOTDIR) falls back to UseTarget.
+    assert_eq!(
+        decide_autosave_on_open(&autosave.join("not_a_dir"), &autosave),
+        AutosaveOpenDecision::UseTarget
+    );
+
+    // Without `.meta`, equal mtime (auto_t == file_t) discards the autosave rather than restoring.
+    let same_t = Some(UNIX_EPOCH + Duration::from_millis(20_000));
+    atomic_write_bytes(&target, b"same time target", same_t).expect("write target");
+    atomic_write_bytes(&autosave, b"same time auto", same_t).expect("write auto");
+    assert_eq!(
+        decide_autosave_on_open(&target, &autosave),
+        AutosaveOpenDecision::DiscardStaleAutosave(autosave.clone()),
+        "mtime fallback must require strictly newer autosave_mtime > file_mtime"
+    );
 }
 
 #[derive(Debug, Clone, Copy)]

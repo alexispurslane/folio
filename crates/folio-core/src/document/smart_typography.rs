@@ -121,18 +121,8 @@ fn is_quote_opening_prev(ch: char) -> bool {
 }
 
 fn should_open_quote(prefix: &str) -> bool {
-    let trimmed_emph = prefix.trim_end_matches(['*', '_', '~']);
-    let effective = if trimmed_emph.len() < prefix.len()
-        && trimmed_emph
-            .chars()
-            .next_back()
-            .is_none_or(is_quote_opening_prev)
-    {
-        trimmed_emph
-    } else {
-        prefix
-    };
-    effective
+    prefix
+        .trim_end_matches(['*', '_', '~'])
         .chars()
         .next_back()
         .is_none_or(is_quote_opening_prev)
@@ -182,17 +172,17 @@ fn in_open_code_or_math_span(prefix: &str) -> bool {
 pub fn in_citation_or_link_url(prefix: &str) -> bool {
     let line = prefix.rsplit('\n').next().unwrap_or(prefix);
     if let Some(open_bracket) = line.rfind('[')
-        && !line[open_bracket + 1..].contains(']')
-        && line[open_bracket..].starts_with("[@")
+        && let Some(rest) = line[open_bracket..].strip_prefix("[@")
+        && !rest.contains(']')
     {
         return true;
     }
     if let Some(open_paren) = line.rfind('(')
-        && !line[open_paren + 1..].contains(')')
+        && !line[open_paren..].contains(')')
         && open_paren > 0
         && line.as_bytes()[open_paren - 1] == b']'
         && let Some(label_open) = line[..open_paren - 1].rfind('[')
-        && !line[label_open + 1..open_paren - 1].contains(']')
+        && !line[label_open..open_paren - 1].contains(']')
     {
         return true;
     }

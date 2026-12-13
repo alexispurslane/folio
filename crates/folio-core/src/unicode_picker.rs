@@ -89,7 +89,7 @@ pub fn parse_hex_codepoint(query: &str) -> Option<char> {
     } else {
         return None;
     };
-    if hex.is_empty() || hex.len() > 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if hex.len() > 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let cp = u32::from_str_radix(hex, 16).ok()?;

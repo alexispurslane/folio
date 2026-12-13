@@ -87,6 +87,27 @@ fn smart_quotes_and_dashes_skip_code_latex_inline_syntax_and_escaped_punctuation
         doc.block_text(0),
         "Run `x = \"a\" -- b` and $a--b$ and [site](https://a--b.dev/'q') and [@ref--1] and <https://a--b.dev> and \\\"lit\\\""
     );
+
+    // Escaped `$` outside code does not open math, while `\` inside code does not escape `` ` ``.
+    let prose = BlockData::text("");
+    assert!(compute_smart_typography(&prose, "price \\$5 ", "\"").is_some());
+    // Ensure `\` skips exactly one following byte (`i + 2`, not `i * 2`) so a real `$` right after opens math.
+    assert!(compute_smart_typography(&prose, "abcd\\$ $x ", "\"").is_none());
+    assert!(compute_smart_typography(&prose, "code `a\\` ", "\"").is_some());
+    assert!(compute_smart_typography(&prose, "code `a\\", "\"").is_none());
+
+    // Multi-backtick code spans require a matching closing run of backticks.
+    assert!(compute_smart_typography(&prose, "use ``a ` b ", "\"").is_none());
+    assert!(compute_smart_typography(&prose, "use ``a ` b`` ", "\"").is_some());
+
+    // Markdown link and autolink boundaries: unclosed vs non-link prose.
+    assert!(compute_smart_typography(&prose, "[a](https://ex.com/", "\"").is_none());
+    assert!(compute_smart_typography(&prose, "see [a][b](https://ex.com/", "\"").is_none());
+    assert!(compute_smart_typography(&prose, "see [a] (note ", "\"").is_some());
+    assert!(compute_smart_typography(&prose, "see [a]b](url ", "\"").is_some());
+    assert!(compute_smart_typography(&prose, "foo <", "\"").is_some());
+    assert!(compute_smart_typography(&prose, "foo <a b ", "\"").is_some());
+    assert!(compute_smart_typography(&prose, "foo <https://a.b> ", "\"").is_some());
 }
 
 #[test]

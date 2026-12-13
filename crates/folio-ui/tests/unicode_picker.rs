@@ -41,6 +41,65 @@ fn ctrl_dot_shortcut_works_in_cua_and_emacs_and_cx_8_works_in_emacs() {
             ),
             "Ctrl+. must toggle Unicode picker in {mode:?} mode"
         );
+        // Ctrl+Alt+. and Ctrl+Shift+. must NOT open the Unicode picker.
+        for extra_mods in [
+            keyboard::Modifiers::CTRL | keyboard::Modifiers::ALT,
+            keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT,
+        ] {
+            let non_match = iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Character(".".into()),
+                modified_key: keyboard::Key::Character(".".into()),
+                physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Period),
+                location: keyboard::Location::Standard,
+                modifiers: extra_mods,
+                text: None,
+                repeat: false,
+            });
+            assert!(matches!(
+                map_global_shortcut(&non_match, ctx),
+                ShortcutDispatch::PassThrough
+            ));
+        }
+    }
+
+    // Matching via key, modified_key, or physical Code::Period independently must each trigger Toggle.
+    let cua_ctx = ShortcutContext {
+        keymap_mode: KeymapMode::Cua,
+        command_palette_open: false,
+        has_dismissable_overlay: false,
+        block_menu_open: false,
+    };
+    let variants = [
+        (
+            keyboard::Key::Character(".".into()),
+            keyboard::Key::Unidentified,
+            keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified),
+        ),
+        (
+            keyboard::Key::Unidentified,
+            keyboard::Key::Character(".".into()),
+            keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified),
+        ),
+        (
+            keyboard::Key::Unidentified,
+            keyboard::Key::Unidentified,
+            keyboard::key::Physical::Code(keyboard::key::Code::Period),
+        ),
+    ];
+    for (key, modified_key, physical_key) in variants {
+        let ev = iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            key,
+            modified_key,
+            physical_key,
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::CTRL,
+            text: None,
+            repeat: false,
+        });
+        assert!(matches!(
+            map_global_shortcut(&ev, cua_ctx),
+            ShortcutDispatch::Intercept(Message::UnicodePicker(UnicodePickerAction::Toggle))
+        ));
     }
 
     let mut disp = KeymapDispatcher::new(KeymapMode::Emacs);

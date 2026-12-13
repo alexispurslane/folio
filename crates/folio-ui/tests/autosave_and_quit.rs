@@ -2,8 +2,8 @@
 //! bottom status bar indicator, Settings toggle, crash recovery, and unified `Save?` dialog.
 
 use folio_core::{
-    AutosaveState, DocPos, Key, KeyStroke, KeymapMode, Modifiers, TabSaveState, atomic_write_bytes,
-    autosave_filename_for_path, untitled_autosave_filename,
+    AutosaveState, DocPos, EditorCommand, Key, KeyStroke, KeymapMode, Modifiers, TabSaveState,
+    atomic_write_bytes, autosave_filename_for_path, untitled_autosave_filename,
 };
 use folio_spell::{PersonalDictionary, SpellDictionary};
 use folio_typo::FontLibrary;
@@ -14,6 +14,7 @@ use folio_ui::app::{
     tab_autosaved_dot_id, tab_dirty_dot_id,
 };
 use folio_ui::doc_widget::DocumentSignal;
+use folio_ui::workspace::TabId;
 use iced::{Event, Size, keyboard};
 use iced_test::{Simulator, selector};
 use std::fs;
@@ -263,6 +264,25 @@ fn ctrl_q_window_close_and_tab_close_open_unified_save_dialog_and_dont_save_eras
             map_global_shortcut(&ctrl_q, ctx),
             ShortcutDispatch::Intercept(Message::RequestQuit)
         ));
+        // Ctrl+Alt+Q and Ctrl+Shift+Q must NOT trigger RequestQuit.
+        for extra_mods in [
+            keyboard::Modifiers::CTRL | keyboard::Modifiers::ALT,
+            keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT,
+        ] {
+            let non_quit = Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Character("q".into()),
+                modified_key: keyboard::Key::Character("q".into()),
+                physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyQ),
+                location: keyboard::Location::Standard,
+                modifiers: extra_mods,
+                text: None,
+                repeat: false,
+            });
+            assert!(matches!(
+                map_global_shortcut(&non_quit, ctx),
+                ShortcutDispatch::PassThrough
+            ));
+        }
     }
 
     let mut app = boot_app(&tmp, vec![alpha.clone(), beta.clone()], BASE_CLOCK_MS);
@@ -472,4 +492,162 @@ fn save_dialog_uses_singular_subtitle_syncs_live_autosave_and_dismisses_on_escap
         !app.is_unsaved_changes_dialog_open(),
         "Escape key must dismiss the open Save? dialog"
     );
+    assert!(!app.has_committed_quit());
+}
+
+#[test]
+fn save_dialog_save_all_cancelled_save_as_and_split_pane_tab_close() {
+    let tmp = TempDir::new().expect("tempdir");
+    let alpha = tmp.path().join("alpha.md");
+    let clean_beta = tmp.path().join("clean_beta.md");
+    write_stamped(&alpha, "# Alpha\n\nBody.", BASE_CLOCK_MS);
+    write_stamped(&clean_beta, "# Beta\n\nClean.", BASE_CLOCK_MS);
+
+    let mut app = boot_app(&tmp, vec![alpha.clone(), clean_beta.clone()], BASE_CLOCK_MS);
+    assert!(!app.has_committed_quit());
+    assert_eq!(app.autosave_dir(), tmp.path().join("autosave"));
+    assert_ne!(tab_dirty_dot_id(TabId(1)), tab_autosaved_dot_id(TabId(1)));
+    assert_ne!(tab_dirty_dot_id(TabId(1)), tab_dirty_dot_id(TabId(2)));
+    assert_ne!(
+        tab_autosaved_dot_id(TabId(1)),
+        tab_autosaved_dot_id(TabId(2))
+    );
+
+    // Edit path-backed alpha: must never allocate an untitled slot, and flushed mtime matches virtual clock.
+    let pane = app.workspace.focused_pane;
+    let _ = app.update(Message::SelectTab(pane, 0));
+    app.insert_text_in_active_pane(" updated");
+    assert_eq!(app.active_doc_untitled_slot(), None);
+    app.advance_autosave_clock_ms(800);
+    app.flush_autosave_worker_sync();
+    assert_eq!(app.active_doc_untitled_slot(), None);
+    let alpha_cache = app.autosave_dir().join(autosave_filename_for_path(&alpha));
+    let stamped_mtime = fs::metadata(&alpha_cache)
+        .and_then(|m| m.modified())
+        .expect("autosave mtime");
+    assert_eq!(
+        stamped_mtime,
+        UNIX_EPOCH + Duration::from_millis(BASE_CLOCK_MS + 800)
+    );
+
+    // Splitting a pane sharing dirty alpha and closing one view closes immediately without Save?
+    // and keeps the shared document open in the surviving pane.
+    let alpha_doc_id = app.workspace.active_tab_of(pane).expect("alpha tab").doc_id;
+    let _ = app.update(Message::Document(DocumentSignal::AppCommand {
+        pane_id: pane.0,
+        command: EditorCommand::SplitPaneRight,
+    }));
+    let second_pane = app.workspace.focused_pane;
+    assert_ne!(second_pane, pane);
+    let _ = app.update(Message::CloseTab(second_pane, 0));
+    assert!(!app.is_unsaved_changes_dialog_open());
+    assert!(app.documents.contains_key(&alpha_doc_id));
+
+    // Closing the last tab of a clean document closes immediately without opening Save?.
+    let root_pane = app.workspace.focused_pane;
+    let beta_doc_id = app.workspace.tabs_of(root_pane).expect("tabs")[1].doc_id;
+    let _ = app.update(Message::CloseTab(root_pane, 1));
+    assert!(!app.is_unsaved_changes_dialog_open());
+    assert!(app.tab_models.values().all(|t| t.doc_id != beta_doc_id.0));
+    assert_eq!(app.workspace.tabs_of(root_pane).expect("tabs").len(), 1);
+
+    // Attempting to close the unclosable sole tab in a single-pane workspace is a no-op (no Save? dialog).
+    let _ = app.update(Message::CloseTab(root_pane, 0));
+    assert!(!app.is_unsaved_changes_dialog_open());
+    assert_eq!(app.workspace.tabs_of(root_pane).expect("tabs").len(), 1);
+
+    // Add a dirty untitled draft and test Save All via Save? dialog: cancelled picker aborts quit;
+    // confirmed Save As path saves BOTH alpha and untitled, deletes caches, and commits quit.
+    let _ = app.update(Message::NewTabInPane(root_pane));
+    app.insert_text_in_active_pane("Untitled story");
+    app.advance_autosave_clock_ms(800);
+    app.flush_autosave_worker_sync();
+    let untitled_slot = app
+        .active_doc_untitled_slot()
+        .expect("untitled slot")
+        .to_owned();
+    let untitled_cache = app
+        .autosave_dir()
+        .join(untitled_autosave_filename(&untitled_slot));
+    assert!(untitled_cache.is_file());
+
+    app.set_save_as_picker_override(Some(Arc::new(|_| None)));
+    let _ = app.update(Message::RequestQuit);
+    assert!(app.is_unsaved_changes_dialog_open());
+    let _ = app.update(Message::UnsavedDialog(UnsavedDialogAction::Save));
+    assert!(
+        !app.has_committed_quit(),
+        "cancelling Save As picker during Save All must abort quit"
+    );
+
+    let saved_untitled = tmp.path().join("story_saved.md");
+    let saved_target = saved_untitled.clone();
+    app.set_save_as_picker_override(Some(Arc::new(move |_| Some(saved_target.clone()))));
+    let _ = app.update(Message::RequestQuit);
+    let _ = app.update(Message::UnsavedDialog(UnsavedDialogAction::Save));
+    assert!(app.has_committed_quit());
+    assert!(!alpha_cache.exists());
+    assert!(!untitled_cache.exists());
+    assert!(fs::read_to_string(&alpha).expect("alpha").contains("updated"));
+    assert!(
+        fs::read_to_string(&saved_untitled)
+            .expect("story_saved")
+            .contains("Untitled story")
+    );
+}
+
+#[test]
+fn boot_recovery_allocates_distinct_untitled_slots_loads_headings_and_handles_missing_or_dir_paths() {
+    let tmp = TempDir::new().expect("tempdir");
+    let doc_path = tmp.path().join("chapter.md");
+    write_stamped(&doc_path, "# Boot Heading\n\nBody text.", BASE_CLOCK_MS);
+
+    let mut app = boot_app(&tmp, vec![doc_path.clone()], BASE_CLOCK_MS);
+    assert_eq!(
+        app.inspect_ui_state().active_doc_headings,
+        vec![(1, "Boot Heading".to_owned())]
+    );
+
+    // Edit path-backed doc plus TWO untitled drafts so both untitled slots are distinct and valid.
+    let pane = app.workspace.focused_pane;
+    app.insert_text_in_active_pane(" edited");
+    let _ = app.update(Message::NewTabInPane(pane));
+    app.insert_text_in_active_pane("First draft");
+    let slot_one = app.active_doc_untitled_slot().expect("slot 1").to_owned();
+    let _ = app.update(Message::NewTabInPane(pane));
+    app.insert_text_in_active_pane("Second draft");
+    let slot_two = app.active_doc_untitled_slot().expect("slot 2").to_owned();
+    assert_ne!(slot_one, slot_two);
+    assert!(slot_one.parse::<u64>().is_ok() && slot_two.parse::<u64>().is_ok());
+
+    app.advance_autosave_clock_ms(800);
+    app.flush_autosave_worker_sync();
+    drop(app);
+
+    // Relaunching with `doc_path` recovers the path-backed doc AND both untitled tabs as Autosaved.
+    let recovered = boot_app(&tmp, vec![doc_path], BASE_CLOCK_MS + 2_000);
+    let snap = recovered.inspect_ui_state();
+    assert_eq!(snap.panes[0].tabs.len(), 3);
+    assert!(
+        snap.panes[0]
+            .tab_save_states
+            .iter()
+            .all(|(_, s)| *s == TabSaveState::Autosaved)
+    );
+    drop(recovered);
+
+    // Missing CLI path opens as a clean path-backed draft bound to that path with no error toast.
+    let tmp_missing = TempDir::new().expect("missing tmp");
+    let nonexistent = tmp_missing.path().join("brand_new.md");
+    let missing_app = boot_app(&tmp_missing, vec![nonexistent.clone()], BASE_CLOCK_MS);
+    let missing_snap = missing_app.inspect_ui_state();
+    assert_eq!(missing_snap.active_doc_path, Some(nonexistent));
+    assert!(missing_snap.status_toast.is_empty());
+
+    // Existing unreadable path (directory) falls back to Welcome.md with path = None and an error toast.
+    let tmp_dir_arg = TempDir::new().expect("dir tmp");
+    let dir_app = boot_app(&tmp_dir_arg, vec![tmp_dir_arg.path().to_path_buf()], BASE_CLOCK_MS);
+    let dir_snap = dir_app.inspect_ui_state();
+    assert_eq!(dir_snap.active_doc_path, None);
+    assert!(!dir_snap.status_toast.is_empty());
 }

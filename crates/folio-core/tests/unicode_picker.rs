@@ -2,27 +2,78 @@
 //! hex codepoint parsing, and 2D grid stepping.
 
 use folio_core::{
-    UNICODE_PICKER_GRID_COLS, UnicodeCategory, parse_hex_codepoint, rank_unicode_entries,
-    step_unicode_grid,
+    UNICODE_PICKER_GRID_COLS, UnicodeCategory, format_codepoint_label, parse_hex_codepoint,
+    rank_unicode_entries, step_unicode_grid,
 };
 use proptest::prelude::*;
 
 #[test]
 fn unicode_picker_ranks_emoji_typography_math_and_hex_codepoints() {
+    // Category labels stay distinct and non-empty.
+    let labels: Vec<&str> = UnicodeCategory::ALL.iter().map(|c| c.label()).collect();
+    assert_eq!(
+        labels,
+        vec!["Emoji", "Punct", "Arrows", "Math", "Greek", "Money", "Symbols"]
+    );
+    assert_eq!(format_codepoint_label("\u{2014}"), "U+2014");
+    assert_eq!(format_codepoint_label("\u{1f525}"), "U+1F525");
+    assert_eq!(format_codepoint_label(""), "");
+
     let fire = rank_unicode_entries("fire", None, 40);
-    assert!(fire.iter().any(|m| m.glyph == "\u{1f525}"));
+    assert_eq!(fire.first().map(|m| m.glyph.as_str()), Some("\u{1f525}"));
+
+    // Exact literal glyph search ranks that glyph first, and exact name ("Sun") outranks
+    // earlier partial matches like "Sunrise" or "Sun with Face".
+    let sun = rank_unicode_entries("Sun", None, 40);
+    assert_eq!(sun.first().map(|m| m.name.as_str()), Some("Sun"));
+    let arrow = rank_unicode_entries("\u{2192}", None, 40);
+    assert_eq!(arrow.first().map(|m| m.glyph.as_str()), Some("\u{2192}"));
+    // Searching a glyph whose name does not match the glyph string still boosts exact glyph match.
+    let degree = rank_unicode_entries("\u{00b0}", None, 40);
+    assert_eq!(degree.first().map(|m| m.glyph.as_str()), Some("\u{00b0}"));
+    assert!(degree.len() == 1 || degree[0].score > degree[1].score);
 
     let em_dash = rank_unicode_entries("em dash", Some(UnicodeCategory::Typography), 40);
-    assert!(em_dash.iter().any(|m| m.glyph == "\u{2014}"));
+    assert_eq!(em_dash.first().map(|m| m.glyph.as_str()), Some("\u{2014}"));
 
     let integral = rank_unicode_entries("integral", Some(UnicodeCategory::Math), 40);
     assert!(integral.iter().any(|m| m.glyph == "\u{222b}"));
 
+    // Empty query filtered by category returns only that category and honors `limit`.
+    let math_only = rank_unicode_entries("", Some(UnicodeCategory::Math), 5);
+    assert_eq!(math_only.len(), 5);
+    assert!(math_only.iter().all(|m| m.category == UnicodeCategory::Math));
+    assert!(rank_unicode_entries("", None, 0).is_empty());
+}
+
+#[test]
+fn unicode_picker_parses_hex_codepoints_and_deduplicates_catalog_hits() {
+    // Hex scalar parsing: prefixed, bare 4..=6 digits, and invalid rejections.
     assert_eq!(parse_hex_codepoint("U+2014"), Some('\u{2014}'));
     assert_eq!(parse_hex_codepoint("0x1f680"), Some('\u{1f680}'));
+    assert_eq!(parse_hex_codepoint("2014"), Some('\u{2014}'));
+    assert_eq!(parse_hex_codepoint("1f525"), Some('\u{1f525}'));
+    assert_eq!(parse_hex_codepoint("20"), None);
+    assert_eq!(parse_hex_codepoint("fire"), None);
+    assert_eq!(parse_hex_codepoint("U+"), None);
+    assert_eq!(parse_hex_codepoint("U++2014"), None);
+    assert_eq!(parse_hex_codepoint("U+0002014"), None);
+    assert_eq!(parse_hex_codepoint("U+1234567"), None);
+    assert_eq!(parse_hex_codepoint("U+ZZZZ"), None);
     assert_eq!(parse_hex_codepoint("U+D800"), None);
-    let direct = rank_unicode_entries("U+2764", None, 40);
-    assert_eq!(direct.first().map(|m| m.glyph.as_str()), Some("\u{2764}"));
+
+    // Known codepoint lookup uses catalog name and avoids duplicating the glyph.
+    let direct_dash = rank_unicode_entries("U+2014", None, 40);
+    assert_eq!(direct_dash[0].glyph, "\u{2014}");
+    assert_eq!(direct_dash[0].name, "Em Dash");
+    assert_eq!(
+        direct_dash.iter().filter(|m| m.glyph == "\u{2014}").count(),
+        1,
+        "exact hex match must not duplicate the matching catalog entry"
+    );
+
+    let direct_heart = rank_unicode_entries("U+2764", None, 40);
+    assert_eq!(direct_heart.first().map(|m| m.glyph.as_str()), Some("\u{2764}"));
 }
 
 proptest! {
@@ -42,14 +93,19 @@ proptest! {
         if results.is_empty() {
             prop_assert_eq!(step_unicode_grid(start_sel, 0, UNICODE_PICKER_GRID_COLS, dx, dy), 0);
         } else {
+            let clamped_start = start_sel.min(results.len() - 1);
             let next = step_unicode_grid(
-                start_sel.min(results.len() - 1),
+                start_sel,
                 results.len(),
                 UNICODE_PICKER_GRID_COLS,
                 dx,
                 dy,
             );
-            prop_assert!(next < results.len());
+            let expected = (clamped_start as isize
+                + dx
+                + dy * (UNICODE_PICKER_GRID_COLS as isize))
+                .clamp(0, (results.len() - 1) as isize) as usize;
+            prop_assert_eq!(next, expected);
         }
     }
 
