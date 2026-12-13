@@ -2,8 +2,8 @@
 //! bottom status bar indicator, Settings toggle, crash recovery, and unified `Save?` dialog.
 
 use folio_core::{
-    AutosaveState, KeymapMode, TabSaveState, atomic_write_bytes, autosave_filename_for_path,
-    untitled_autosave_filename,
+    AutosaveState, DocPos, Key, KeyStroke, KeymapMode, Modifiers, TabSaveState, atomic_write_bytes,
+    autosave_filename_for_path, untitled_autosave_filename,
 };
 use folio_spell::{PersonalDictionary, SpellDictionary};
 use folio_typo::FontLibrary;
@@ -13,6 +13,7 @@ use folio_ui::app::{
     UNSAVED_DIALOG_DISCARD_ID, UNSAVED_DIALOG_SAVE_ID, UnsavedDialogAction, map_global_shortcut,
     tab_autosaved_dot_id, tab_dirty_dot_id,
 };
+use folio_ui::doc_widget::DocumentSignal;
 use iced::{Event, Size, keyboard};
 use iced_test::{Simulator, selector};
 use std::fs;
@@ -342,4 +343,133 @@ fn settings_autosave_toggle_disables_writes_and_persists_across_relaunch() {
     drop(app);
     let relaunched = boot_app(&tmp, vec![doc_path], BASE_CLOCK_MS + 10_000);
     assert!(!relaunched.settings.writing.autosave_enabled);
+}
+
+#[test]
+fn mid_word_body_prose_keystroke_after_autosave_and_save_flips_dot_and_arms_autosave() {
+    let tmp = TempDir::new().expect("tempdir");
+    let doc_path = tmp.path().join("alpha.md");
+    write_stamped(&doc_path, "# Alpha\n\nInitial alpha text.", BASE_CLOCK_MS);
+
+    let mut app = boot_app(&tmp, vec![doc_path.clone()], BASE_CLOCK_MS);
+    let pane = app.workspace.focused_pane;
+    let tab_id = app.inspect_ui_state().panes[0].tab_save_states[0].0;
+
+    // First edit + autosave so doc.version() > 1 and autosave_state == Autosaved.
+    app.insert_text_in_active_pane(" first");
+    app.advance_autosave_clock_ms(800);
+    app.flush_autosave_worker_sync();
+    assert_eq!(app.active_doc_save_state(), TabSaveState::Autosaved);
+    assert!(!app.has_autosave_timer_armed());
+
+    // Place caret mid-word inside body prose ("alpha" -> "alpyha") and send a real KeyStroke
+    // on the mid-word fast path (unchanged word count and unchanged block count).
+    app.set_active_cursor_and_mark(DocPos::new(1, 11), None);
+    let _ = app.update(Message::Document(DocumentSignal::KeyStroke {
+        pane_id: pane.0,
+        stroke: KeyStroke::new(Key::Char('y'), Modifiers::NONE),
+        external_clipboard: None,
+    }));
+
+    assert_eq!(
+        app.active_doc_save_state(),
+        TabSaveState::Dirty,
+        "mid-word body-prose keystroke after Autosaved must immediately switch dot to Dirty"
+    );
+    assert!(
+        app.has_autosave_timer_armed(),
+        "mid-word body-prose keystroke after Autosaved must re-arm the autosave timer"
+    );
+    {
+        let mut sim = build_sim(&app);
+        assert!(sim.find(selector::id(tab_dirty_dot_id(tab_id))).is_ok());
+        assert!(sim.find(selector::id(tab_autosaved_dot_id(tab_id))).is_err());
+        assert!(sim.find(selector::id(STATUS_AUTOSAVE_INDICATOR_ID)).is_err());
+    }
+
+    // Advancing 800 ms flushes the mid-word edit into the autosave file.
+    app.advance_autosave_clock_ms(800);
+    app.flush_autosave_worker_sync();
+    let cache_path = app.autosave_dir().join(autosave_filename_for_path(&doc_path));
+    assert!(
+        fs::read_to_string(&cache_path)
+            .expect("read autosave")
+            .contains("alpyha")
+    );
+
+    // Explicit Save leaves doc.version() > 1 and Clean; a subsequent mid-word KeyStroke must
+    // also flip Clean -> Dirty and arm the autosave timer.
+    app.save_active_document_to_path(doc_path.clone())
+        .expect("save");
+    assert_eq!(app.active_doc_save_state(), TabSaveState::Clean);
+    let _ = app.update(Message::Document(DocumentSignal::KeyStroke {
+        pane_id: pane.0,
+        stroke: KeyStroke::new(Key::Char('z'), Modifiers::NONE),
+        external_clipboard: None,
+    }));
+    assert_eq!(
+        app.active_doc_save_state(),
+        TabSaveState::Dirty,
+        "mid-word body-prose keystroke after explicit Save must mark doc Dirty"
+    );
+    assert!(app.has_autosave_timer_armed());
+}
+
+#[test]
+fn save_dialog_uses_singular_subtitle_syncs_live_autosave_and_dismisses_on_escape() {
+    let tmp = TempDir::new().expect("tempdir");
+    let doc_path = tmp.path().join("single.md");
+    write_stamped(&doc_path, "# Single\n\nBody.", BASE_CLOCK_MS);
+
+    let mut app = boot_app(&tmp, vec![doc_path], BASE_CLOCK_MS);
+    app.insert_text_in_active_pane(" pending");
+    assert_eq!(app.active_doc_save_state(), TabSaveState::Dirty);
+
+    // Open single-doc Save? dialog while autosave is still pending.
+    let _ = app.update(Message::RequestQuit);
+    assert!(app.is_unsaved_changes_dialog_open());
+    assert!(!app.unsaved_changes_dialog_docs()[0].autosaved);
+    {
+        let mut sim = build_sim(&app);
+        assert!(
+            sim.find("Choosing Don't Save discards your unsaved edits and deletes any autosave backup for this document.")
+                .is_ok(),
+            "single-doc Save? dialog must use singular subtitle copy"
+        );
+        assert!(sim.find("Unsaved").is_ok());
+    }
+
+    // Background autosave completing while dialog is open refreshes the row live to Autosaved.
+    app.advance_autosave_clock_ms(800);
+    app.flush_autosave_worker_sync();
+    assert!(
+        app.unsaved_changes_dialog_docs()[0].autosaved,
+        "open Save? dialog row must sync to Autosaved when background flush completes"
+    );
+
+    // Pressing Escape through the live rendered view dismisses the Save? dialog cleanly.
+    let esc_msgs: Vec<Message> = {
+        let mut sim = build_sim(&app);
+        sim.simulate([Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Escape),
+            modified_key: keyboard::Key::Named(keyboard::key::Named::Escape),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        })]);
+        sim.into_messages().collect()
+    };
+    assert!(
+        esc_msgs.iter().any(|m| matches!(m, Message::DismissOverlay)),
+        "Escape key on Save? dialog must emit Message::DismissOverlay"
+    );
+    for msg in esc_msgs {
+        let _ = app.update(msg);
+    }
+    assert!(
+        !app.is_unsaved_changes_dialog_open(),
+        "Escape key must dismiss the open Save? dialog"
+    );
 }

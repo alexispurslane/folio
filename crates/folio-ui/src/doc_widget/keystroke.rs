@@ -50,6 +50,7 @@ impl KeyStrokeEnv<'_> {
 
 pub(crate) struct KeyStrokeMutationSummary {
     pub(crate) mutation: Option<DocumentMutationInfo>,
+    pub(crate) mutated_doc_id: Option<u64>,
     pub(crate) cleared_block_sel: bool,
     pub(crate) app_cmd: Option<EditorCommand>,
     pub(crate) had_prefix: Option<KeyPrefix>,
@@ -283,6 +284,7 @@ pub(crate) fn execute_key_stroke(
         });
         KeyStrokeResult::Applied(KeyStrokeMutationSummary {
             mutation: publish_mutation.then_some(mutation),
+            mutated_doc_id: mutated.then_some(tab.doc_id),
             cleared_block_sel,
             app_cmd,
             had_prefix,

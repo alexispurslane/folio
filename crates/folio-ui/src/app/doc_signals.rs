@@ -588,6 +588,8 @@ impl FolioApp {
                         m.word_count,
                         m.block_count,
                     ));
+                } else if let Some(doc_id) = summary.mutated_doc_id {
+                    self.on_document_edited_for_autosave(DocId(doc_id));
                 }
                 if let Some(clip_text) = summary.clipboard_write {
                     tasks.push(iced::clipboard::write(clip_text));

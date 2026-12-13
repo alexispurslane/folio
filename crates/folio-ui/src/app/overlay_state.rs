@@ -86,6 +86,15 @@ impl ActiveOverlay {
         }
     }
 
+    pub(super) fn as_unsaved_changes_confirm_mut(
+        &mut self,
+    ) -> Option<&mut UnsavedChangesDialogState> {
+        match self {
+            Self::UnsavedChangesConfirm(s) => Some(s),
+            _ => None,
+        }
+    }
+
     pub(super) fn take_unsaved_changes_confirm(&mut self) -> Option<UnsavedChangesDialogState> {
         if self.is_unsaved_changes_confirm() {
             match std::mem::take(self) {

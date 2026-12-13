@@ -15,7 +15,25 @@ use iced::widget::{
     Id, button, column, container, mouse_area, opaque, row, scrollable, space, stack, text,
     text_input,
 };
-use iced::{Alignment, Element, Length, Task};
+use iced::{Alignment, Element, Font, Length, Task};
+
+fn unicode_glyph_font(category: UnicodeCategory) -> Font {
+    if category != UnicodeCategory::Emoji {
+        return Font::DEFAULT;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Font::with_name("Apple Color Emoji")
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Font::with_name("Segoe UI Emoji")
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Font::with_name("Noto Color Emoji")
+    }
+}
 
 /// Ephemeral UI state for the cursor-anchored Unicode and Emoji picker popup.
 #[derive(Debug, Clone)]
@@ -185,7 +203,7 @@ impl FolioApp {
         &'a self,
         picker: &'a UnicodePickerState,
     ) -> Element<'a, Message> {
-        let popup_w = 344.0_f32;
+        let popup_w = 404.0_f32;
         let card = self.view_unicode_picker(picker, popup_w);
         let px = picker.caret_rect.x.max(8.0);
         let py = (picker.caret_rect.y + picker.caret_rect.height + 6.0).max(8.0);
@@ -248,7 +266,7 @@ impl FolioApp {
                 let mut r = row![].spacing(4).align_y(Alignment::Center);
                 for (col_idx, item) in chunk.iter().enumerate() {
                     let idx = row_idx * UNICODE_PICKER_GRID_COLS + col_idx;
-                    r = r.push(self.view_unicode_tile(&item.glyph, idx == sel));
+                    r = r.push(self.view_unicode_tile(&item.glyph, item.category, idx == sel));
                 }
                 for _ in chunk.len()..UNICODE_PICKER_GRID_COLS {
                     r = r.push(container(text("")).width(Length::Fill));
@@ -263,7 +281,10 @@ impl FolioApp {
 
         let footer: Element<'_, Message> = if let Some(active) = matches.get(sel) {
             row![
-                text(active.glyph.clone()).size(16.0).color(kit::rgba(p.ink)),
+                text(active.glyph.clone())
+                    .size(16.0)
+                    .font(unicode_glyph_font(active.category))
+                    .color(kit::rgba(p.ink)),
                 text(active.name.clone()).size(11.5).color(kit::rgba(p.ink)),
                 iced::widget::space::horizontal(),
                 text(active.codepoint_label.clone())
@@ -283,9 +304,7 @@ impl FolioApp {
         container(
             column![
                 search,
-                scrollable(cat_row).direction(scrollable::Direction::Horizontal(
-                    scrollable::Scrollbar::new().width(0).scroller_width(0),
-                )),
+                cat_row,
                 kit::hairline_h(p.border),
                 grid_body,
                 kit::hairline_h(p.border),
@@ -300,15 +319,25 @@ impl FolioApp {
         .into()
     }
 
-    fn view_unicode_tile<'a>(&'a self, glyph: &str, selected: bool) -> Element<'a, Message> {
+    fn view_unicode_tile<'a>(
+        &'a self,
+        glyph: &str,
+        category: UnicodeCategory,
+        selected: bool,
+    ) -> Element<'a, Message> {
         let p = self.settings.theme.palette();
         let owned = glyph.to_owned();
         button(
-            container(text(owned.clone()).size(17.0).color(kit::rgba(p.ink)))
-                .width(Length::Fill)
-                .height(Length::Fixed(32.0))
-                .center_x(Length::Fill)
-                .center_y(Length::Fixed(32.0)),
+            container(
+                text(owned.clone())
+                    .size(17.0)
+                    .font(unicode_glyph_font(category))
+                    .color(kit::rgba(p.ink)),
+            )
+            .width(Length::Fill)
+            .height(Length::Fixed(32.0))
+            .center_x(Length::Fill)
+            .center_y(Length::Fixed(32.0)),
         )
         .width(Length::Fill)
         .padding(0)

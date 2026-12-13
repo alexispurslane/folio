@@ -719,6 +719,13 @@ impl FolioApp {
             open.autosave_state.tab_save_state()
         };
         self.workspace.update_doc_save_state(id, None, save_state);
+        if let Some(dialog) = self.overlay.as_unsaved_changes_confirm_mut() {
+            for item in &mut dialog.docs {
+                if item.doc_id == id {
+                    item.autosaved = save_state == TabSaveState::Autosaved;
+                }
+            }
+        }
         Task::none()
     }
 
@@ -1000,7 +1007,11 @@ impl FolioApp {
                 )
             }
         };
-        let subtitle = "Choosing Don't Save discards your unsaved edits and deletes any autosave backup for these documents.";
+        let subtitle = if multi {
+            "Choosing Don't Save discards your unsaved edits and deletes any autosave backup for these documents."
+        } else {
+            "Choosing Don't Save discards your unsaved edits and deletes any autosave backup for this document."
+        };
 
         let mut list_col = column![].spacing(4);
         for doc in &state.docs {
