@@ -198,6 +198,27 @@ pub(super) fn resolve_autosave_dir(settings_path: Option<&Path>) -> PathBuf {
         .join("autosave")
 }
 
+/// Resolves the durable per-document metadata sidecar directory (`$XDG_DATA_HOME/folio/documents/`
+/// in production, `<settings_dir>/documents` in isolated headless tests, or `FOLIO_DOCUMENTS_DIR`).
+pub(super) fn resolve_sidecar_dir(settings_path: Option<&Path>) -> PathBuf {
+    if let Some(override_dir) = std::env::var_os("FOLIO_DOCUMENTS_DIR")
+        && !override_dir.is_empty()
+    {
+        return PathBuf::from(override_dir);
+    }
+    let default_settings = crate::settings::default_settings_path();
+    if let Some(sp) = settings_path
+        && default_settings.as_deref() != Some(sp)
+        && let Some(parent) = sp.parent()
+    {
+        return parent.join("documents");
+    }
+    dirs::data_local_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("folio")
+        .join("documents")
+}
+
 /// Subscription key binding a one-shot autosave deadline to its `FolioApp` monotonic clock epoch.
 ///
 /// Using `tokio::time::Instant` lets production runs share `CLOCK_MONOTONIC` directly while
@@ -505,6 +526,7 @@ pub(super) fn build_initial_documents_with_recovery(
                 placement: cite_cfg.placement,
                 has_custom_citation_settings: has_custom,
                 screenplay_page_breaks: None,
+                sidecar: folio_core::DocumentSidecar::default(),
             },
         );
 
@@ -560,6 +582,27 @@ impl FolioApp {
     /// Returns the active autosave cache directory used by this `FolioApp` instance.
     pub fn autosave_dir(&self) -> &Path {
         &self.autosave_dir
+    }
+
+    /// Returns the durable per-document metadata sidecar directory used by this `FolioApp` instance.
+    pub fn sidecar_dir(&self) -> &Path {
+        &self.sidecar_dir
+    }
+
+    /// Records a published ATProto record link in the document's durable sidecar.
+    pub fn record_published_post(
+        &mut self,
+        _doc_id: DocId,
+        _link: folio_core::PublishedPostLink,
+    ) {
+        // RED stub: implemented after RED specs fail.
+    }
+
+    /// Returns the active document's persisted published-post links keyed by publication AT-URI.
+    pub fn active_doc_published_posts(
+        &self,
+    ) -> std::collections::BTreeMap<String, folio_core::PublishedPostLink> {
+        std::collections::BTreeMap::new()
     }
 
     pub(super) fn now_ms(&self) -> u64 {

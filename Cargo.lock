@@ -1409,6 +1409,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "folio-integrations"
+version = "0.3.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64 0.22.1",
+ "chrono",
+ "dirs",
+ "folio-cite",
+ "folio-core",
+ "hex",
+ "image",
+ "proptest",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "folio-spell"
 version = "0.3.0"
 dependencies = [
@@ -1456,6 +1478,7 @@ dependencies = [
  "dirs",
  "folio-cite",
  "folio-core",
+ "folio-integrations",
  "folio-spell",
  "folio-typo",
  "iced",

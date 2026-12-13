@@ -4,6 +4,7 @@ members = [
     "crates/folio-core",
     "crates/folio-typo",
     "crates/folio-cite",
+    "crates/folio-integrations",
     "crates/folio-spell",
     "crates/folio-ui",
     "xtask",
@@ -12,6 +13,7 @@ default-members = [
     "crates/folio-core",
     "crates/folio-typo",
     "crates/folio-cite",
+    "crates/folio-integrations",
     "crates/folio-spell",
     "crates/folio-ui",
 ]
@@ -29,6 +31,7 @@ readme = "README.md"
 folio-core = { path = "crates/folio-core" }
 folio-typo = { path = "crates/folio-typo" }
 folio-cite = { path = "crates/folio-cite" }
+folio-integrations = { path = "crates/folio-integrations" }
 folio-spell = { path = "crates/folio-spell" }
 
 aho-corasick = "1.1.5"

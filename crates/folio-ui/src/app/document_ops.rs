@@ -630,6 +630,7 @@ impl FolioApp {
                 placement: spec.cite_cfg.placement,
                 has_custom_citation_settings: spec.has_custom_citation_settings,
                 screenplay_page_breaks: None,
+                sidecar: folio_core::DocumentSidecar::default(),
             },
         );
         self.register_doc_citation_meta(spec.id);

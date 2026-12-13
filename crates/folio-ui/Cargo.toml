@@ -15,6 +15,7 @@ crossbeam-channel.workspace = true
 dirs.workspace = true
 folio-cite.workspace = true
 folio-core.workspace = true
+folio-integrations.workspace = true
 folio-spell.workspace = true
 folio-typo.workspace = true
 iced.workspace = true

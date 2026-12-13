@@ -5,6 +5,7 @@
 pub mod autosave;
 pub mod block_eval;
 pub mod doc_hub;
+pub mod doc_sidecar;
 pub mod document;
 pub mod emacs;
 pub mod entity_index;
@@ -28,6 +29,12 @@ pub use block_eval::{BlockEvalCache, BlockEvalJob, BlockEvalPool, EvalCancelToke
 pub use doc_hub::{
     DocIndexSubscriber, DocumentEvent, DocumentIndexHub, EditOrigin, SharedDocument, TreePatch,
     TreeWriteback, WritebackOutcome, WritebackSender,
+};
+pub use doc_sidecar::{
+    DOCUMENT_SIDECAR_SCHEMA_VERSION, DocumentKey, DocumentSidecar, PublishedPostLink,
+    delete_document_sidecar_if_exists, list_untitled_sidecar_slots, load_document_sidecar,
+    migrate_document_sidecar, next_free_untitled_slot_across, normalize_path_for_document_key,
+    save_document_sidecar, sidecar_path,
 };
 
 pub use document::{

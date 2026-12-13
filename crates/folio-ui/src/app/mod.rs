@@ -392,6 +392,7 @@ pub struct OpenDocument {
     pub placement: BibliographyPlacement,
     pub has_custom_citation_settings: bool,
     pub screenplay_page_breaks: Option<(u64, Arc<folio_typo::ScreenplayPageBreakMap>)>,
+    pub sidecar: folio_core::DocumentSidecar,
 }
 
 impl OpenDocument {
@@ -699,6 +700,7 @@ pub struct FolioApp {
     pub typo: TypographyConfig,
     pub(super) settings_path: Option<PathBuf>,
     pub(super) autosave_dir: PathBuf,
+    pub(super) sidecar_dir: PathBuf,
     pub(super) autosave_epoch: tokio::time::Instant,
     pub(super) autosave_worker: autosave_ops::AutosaveWorker,
 
@@ -965,6 +967,7 @@ impl FolioApp {
             let _ = wb_tx.send(WorkerEvent::WritebackReady);
         }));
         let autosave_dir = autosave_ops::resolve_autosave_dir(settings_path.as_deref());
+        let sidecar_dir = autosave_ops::resolve_sidecar_dir(settings_path.as_deref());
         let bg_events_tx = worker_events_tx.clone();
         let (init, bg) = std::thread::scope(|s| {
             let bg = s.spawn(|| {
@@ -1015,6 +1018,7 @@ impl FolioApp {
             typo: initial_typo,
             settings_path,
             autosave_dir,
+            sidecar_dir,
             autosave_epoch: tokio::time::Instant::now(),
             autosave_worker,
             chrome: ChromeState::default(),
