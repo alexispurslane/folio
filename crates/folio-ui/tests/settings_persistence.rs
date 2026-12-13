@@ -885,3 +885,180 @@ fn settings_default_placement_dropdown_switches_placement_and_persists() {
         BibliographyPlacement::Footnote
     );
 }
+
+#[test]
+fn oled_black_theme_selectable_in_settings_has_pure_black_canvas_and_persists() {
+    use iced_test::Simulator;
+
+    let dir = tempdir().expect("tempdir");
+    let settings_path = dir.path().join("settings.json");
+    let doc_path = dir.path().join("night.md");
+    fs::write(&doc_path, "# Night\n\nBody copy.\n").expect("write night.md");
+    let fonts = FontLibrary::load_default();
+
+    let (mut app, _) = FolioApp::boot_with_config(FolioBootConfig {
+        fonts: fonts.clone(),
+        spell_dict: Arc::new(SpellDictionary::empty()),
+        personal_dict: PersonalDictionary::default(),
+        cli_paths: vec![doc_path.clone()],
+        settings_path: Some(settings_path.clone()),
+        citations_db_path: None,
+        enable_firefox_watcher: false,
+        load_sync_creds: false,
+    });
+
+    // Given the user opens Settings -> Typography
+    let _ = app.update(Message::ToggleSettings);
+
+    // When they pick "OLED Black" from the theme dropdown
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            iced::Size::new(1380.0, 900.0),
+            app.view(),
+        );
+        sim.click(iced_test::selector::id("settings-theme"))
+            .expect("theme dropdown trigger must exist");
+        sim.click("OLED Black")
+            .expect("OLED Black option must appear in settings-theme");
+        let msgs: Vec<Message> = sim.into_messages().collect();
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m, Message::SelectTheme(ThemeChoice(PaperTheme::OledBlack)))),
+            "clicking OLED Black must emit SelectTheme(OledBlack), got {msgs:?}"
+        );
+        for m in msgs {
+            let _ = app.update(m);
+        }
+    }
+
+    // Then the theme is active, its canvas paper is true black (#000000), ink is high contrast,
+    // and the choice persists across relaunch.
+    assert_eq!(app.settings.theme, PaperTheme::OledBlack);
+    let pal = PaperTheme::OledBlack.palette();
+    assert_eq!(pal.paper, [0.0, 0.0, 0.0, 1.0]);
+    assert!(pal.ink[0] > 0.85 && pal.ink[1] > 0.85 && pal.ink[2] > 0.85);
+    assert!(pal.border[0] > 0.08 && pal.chrome_bg[0] > 0.01 && pal.chrome_bg[0] < 0.08);
+
+    let (relaunched, _) = FolioApp::boot_with_config(FolioBootConfig {
+        fonts,
+        spell_dict: Arc::new(SpellDictionary::empty()),
+        personal_dict: PersonalDictionary::default(),
+        cli_paths: vec![doc_path],
+        settings_path: Some(settings_path),
+        citations_db_path: None,
+        enable_firefox_watcher: false,
+        load_sync_creds: false,
+    });
+    assert_eq!(relaunched.settings.theme, PaperTheme::OledBlack);
+}
+
+#[test]
+fn global_save_and_save_as_shortcuts_follow_cua_and_emacs_rules() {
+    use folio_core::KeymapMode;
+    use folio_ui::app::{ShortcutContext, ShortcutDispatch, map_global_shortcut};
+    use iced::keyboard;
+    use iced_test::Simulator;
+
+    let key_s = |modifiers: keyboard::Modifiers, repeat: bool| {
+        iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Character("s".into()),
+            modified_key: keyboard::Key::Character(if modifiers.shift() { "S" } else { "s" }.into()),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyS),
+            location: keyboard::Location::Standard,
+            modifiers,
+            text: None,
+            repeat,
+        })
+    };
+
+    let cua_ctx = ShortcutContext {
+        keymap_mode: KeymapMode::Cua,
+        command_palette_open: false,
+        has_dismissable_overlay: false,
+        block_menu_open: false,
+    };
+    let emacs_ctx = ShortcutContext {
+        keymap_mode: KeymapMode::Emacs,
+        ..cua_ctx
+    };
+
+    // CUA: Ctrl+S saves globally, Ctrl+Shift+S opens Save As globally, repeats are suppressed.
+    assert!(matches!(
+        map_global_shortcut(&key_s(keyboard::Modifiers::CTRL, false), cua_ctx),
+        ShortcutDispatch::Intercept(Message::SaveActiveDocument)
+    ));
+    assert!(matches!(
+        map_global_shortcut(&key_s(keyboard::Modifiers::CTRL, true), cua_ctx),
+        ShortcutDispatch::Suppress
+    ));
+    assert!(matches!(
+        map_global_shortcut(
+            &key_s(keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT, false),
+            cua_ctx
+        ),
+        ShortcutDispatch::Intercept(Message::SaveAsActiveDocument)
+    ));
+    assert!(matches!(
+        map_global_shortcut(
+            &key_s(keyboard::Modifiers::CTRL | keyboard::Modifiers::ALT, false),
+            cua_ctx
+        ),
+        ShortcutDispatch::PassThrough
+    ));
+
+    // Emacs: Ctrl+S stays I-search (PassThrough), while Ctrl+Shift+S opens Save As globally.
+    assert!(matches!(
+        map_global_shortcut(&key_s(keyboard::Modifiers::CTRL, false), emacs_ctx),
+        ShortcutDispatch::PassThrough
+    ));
+    assert!(matches!(
+        map_global_shortcut(
+            &key_s(keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT, false),
+            emacs_ctx
+        ),
+        ShortcutDispatch::Intercept(Message::SaveAsActiveDocument)
+    ));
+
+    // End-to-end CUA: Ctrl+S saves a dirty file even when focus is in the Search sidebar input.
+    let dir = tempdir().expect("tempdir");
+    let settings_path = dir.path().join("settings.json");
+    let doc_path = dir.path().join("draft.md");
+    fs::write(&doc_path, "Before edit.\n").expect("write draft.md");
+    let fonts = FontLibrary::load_default();
+    let (mut app, _) = FolioApp::boot_with_config(FolioBootConfig {
+        fonts,
+        spell_dict: Arc::new(SpellDictionary::empty()),
+        personal_dict: PersonalDictionary::default(),
+        cli_paths: vec![doc_path.clone()],
+        settings_path: Some(settings_path),
+        citations_db_path: None,
+        enable_firefox_watcher: false,
+        load_sync_creds: false,
+    });
+    app.insert_text_in_active_pane(" After edit.");
+    assert!(app.inspect_ui_state().panes[0].tabs[0].1);
+
+    // Move focus to the Search sidebar so the editor widget does not have focus.
+    let _ = app.update(Message::OpenSearchPanel { replace: false });
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            iced::Size::new(1380.0, 900.0),
+            app.view(),
+        );
+        let _ = sim.simulate([key_s(keyboard::Modifiers::CTRL, false)]);
+        let msgs: Vec<Message> = sim.into_messages().collect();
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m, Message::SaveActiveDocument)),
+            "Ctrl+S in CUA mode must emit SaveActiveDocument even from Search sidebar, got {msgs:?}"
+        );
+        for m in msgs {
+            let _ = app.update(m);
+        }
+    }
+    assert!(!app.inspect_ui_state().panes[0].tabs[0].1);
+    let saved = fs::read_to_string(&doc_path).expect("read saved draft.md");
+    assert!(saved.contains("After edit."));
+}

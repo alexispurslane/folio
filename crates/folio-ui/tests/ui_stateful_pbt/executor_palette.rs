@@ -436,6 +436,7 @@ fn apply_settings_or_view_to_model(
         PaletteCommandId::ThemePaperLight => model.settings.theme = PaperTheme::PaperLight,
         PaletteCommandId::ThemeWarmSepia => model.settings.theme = PaperTheme::WarmSepia,
         PaletteCommandId::ThemeDarkInk => model.settings.theme = PaperTheme::DarkInk,
+        PaletteCommandId::ThemeOledBlack => model.settings.theme = PaperTheme::OledBlack,
         PaletteCommandId::CycleFocusDimming => model.cycle_focus_dimming(),
         PaletteCommandId::ToggleTypewriterScroll => {
             model.settings.typewriter_scroll = !model.settings.typewriter_scroll;

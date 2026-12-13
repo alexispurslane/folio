@@ -927,6 +927,15 @@ pub const PALETTE_COMMANDS: &[PaletteCommandSpec] = &[
         88,
     ),
     cmd!(
+        PaletteCommandId::ThemeOledBlack,
+        "view.theme_oled_black",
+        "Theme: OLED Black",
+        "appearance oled true black pure dark mode night amoled",
+        Some("Settings > Typography"),
+        (None, None),
+        88,
+    ),
+    cmd!(
         PaletteCommandId::CycleFocusDimming,
         "view.focus_dimming",
         "Cycle Focus Dimming",

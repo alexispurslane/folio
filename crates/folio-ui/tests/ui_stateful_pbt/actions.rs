@@ -134,6 +134,7 @@ pub const PALETTE_GENERAL_COMMANDS: &[PaletteCommandId] = &[
     PaletteCommandId::ThemePaperLight,
     PaletteCommandId::ThemeWarmSepia,
     PaletteCommandId::ThemeDarkInk,
+    PaletteCommandId::ThemeOledBlack,
     PaletteCommandId::CycleFocusDimming,
     PaletteCommandId::ToggleTypewriterScroll,
     PaletteCommandId::TogglePageBreaks,
@@ -620,6 +621,7 @@ fn arb_typo_mutation() -> impl Strategy<Value = TypoMutation> {
             Just(PaperTheme::PaperLight),
             Just(PaperTheme::WarmSepia),
             Just(PaperTheme::DarkInk),
+            Just(PaperTheme::OledBlack),
         ]
         .prop_map(TypoMutation::Theme),
         prop_oneof![

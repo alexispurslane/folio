@@ -1,4 +1,4 @@
-//! Curated literary typography and paper themes (Paper Light, Warm Sepia, Dark Ink).
+//! Curated literary typography and paper themes (Paper Light, Warm Sepia, Dark Ink, OLED Black).
 
 /// Curated writing theme preset.
 #[derive(
@@ -9,6 +9,7 @@ pub enum PaperTheme {
     PaperLight,
     WarmSepia,
     DarkInk,
+    OledBlack,
 }
 
 impl PaperTheme {
@@ -17,11 +18,17 @@ impl PaperTheme {
             Self::PaperLight => "Paper Light",
             Self::WarmSepia => "Warm Sepia",
             Self::DarkInk => "Dark Ink",
+            Self::OledBlack => "OLED Black",
         }
     }
 
-    pub fn all() -> [Self; 3] {
-        [Self::PaperLight, Self::WarmSepia, Self::DarkInk]
+    pub fn all() -> [Self; 4] {
+        [
+            Self::PaperLight,
+            Self::WarmSepia,
+            Self::DarkInk,
+            Self::OledBlack,
+        ]
     }
 
     pub fn palette(self) -> ThemePalette {
@@ -79,6 +86,24 @@ impl PaperTheme {
                 caret: [0.431, 0.678, 0.988, 1.0],
                 spell_error: [0.945, 0.412, 0.412, 0.95],
                 spell_focus_bg: [0.365, 0.165, 0.180, 1.0],
+            },
+            Self::OledBlack => ThemePalette {
+                paper: [0.0, 0.0, 0.0, 1.0],
+                paper_recessed: [0.024, 0.024, 0.028, 1.0],
+                chrome_bg: [0.043, 0.043, 0.048, 1.0],
+                ink: [0.935, 0.935, 0.940, 1.0],
+                muted_ink: [0.580, 0.592, 0.630, 1.0],
+                dimmed_ink: [0.300, 0.312, 0.350, 1.0],
+                accent: [0.455, 0.706, 1.000, 1.0],
+                selection: [0.125, 0.200, 0.325, 1.0],
+                search_match: [0.420, 0.320, 0.080, 1.0],
+                search_focus_match: [0.718, 0.533, 0.125, 1.0],
+                search_minimap_pill: [0.960, 0.730, 0.220, 0.96],
+                code_bg: [0.067, 0.071, 0.082, 1.0],
+                border: [0.145, 0.150, 0.165, 1.0],
+                caret: [0.455, 0.706, 1.000, 1.0],
+                spell_error: [0.960, 0.412, 0.412, 0.95],
+                spell_focus_bg: [0.330, 0.130, 0.145, 1.0],
             },
         }
     }

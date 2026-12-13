@@ -109,7 +109,7 @@ fn arb_view_interaction() -> impl Strategy<Value = ViewInteraction> {
             Just(SettingsTab::FirefoxSync),
         ]
         .prop_map(ViewInteraction::OpenSettingsAndClickNav),
-        1 => (0usize..6).prop_map(ViewInteraction::ClickTypographyControl),
+        1 => (0usize..7).prop_map(ViewInteraction::ClickTypographyControl),
         2 => (0usize..4).prop_map(ViewInteraction::ClickWritingControl),
         1 => arb_placement().prop_map(ViewInteraction::ClickCitationsDefaultPlacement),
         3 => (
@@ -833,7 +833,7 @@ fn run_settings_control_interaction(
         ViewInteraction::ClickTypographyControl(choice) => {
             open_settings_tab_via_ui(app, SettingsTab::Typography);
             let before = app.inspect_ui_state().persisted_settings;
-            match choice % 6 {
+            match choice % 7 {
                 0 => {
                     select_dropdown_option_through_view(
                         app,
@@ -851,6 +851,15 @@ fn run_settings_control_interaction(
                         app.settings.theme == PaperTheme::DarkInk,
                     );
                     assert_eq!(app.settings.theme, PaperTheme::DarkInk);
+                }
+                6 => {
+                    select_dropdown_option_through_view(
+                        app,
+                        "settings-theme",
+                        "OLED Black",
+                        app.settings.theme == PaperTheme::OledBlack,
+                    );
+                    assert_eq!(app.settings.theme, PaperTheme::OledBlack);
                 }
                 2 => {
                     select_dropdown_option_through_view(

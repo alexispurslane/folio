@@ -184,6 +184,7 @@ pub enum PaletteCommandId {
     ThemePaperLight,
     ThemeWarmSepia,
     ThemeDarkInk,
+    ThemeOledBlack,
     CycleFocusDimming,
     ToggleTypewriterScroll,
     TogglePageBreaks,
@@ -660,6 +661,9 @@ fn workspace_or_settings_message(id: PaletteCommandId, ctx: &PaletteContext) -> 
             Message::SelectTheme(ThemeChoice(PaperTheme::WarmSepia))
         }
         PaletteCommandId::ThemeDarkInk => Message::SelectTheme(ThemeChoice(PaperTheme::DarkInk)),
+        PaletteCommandId::ThemeOledBlack => {
+            Message::SelectTheme(ThemeChoice(PaperTheme::OledBlack))
+        }
         PaletteCommandId::CycleFocusDimming => Message::CycleFocusDimming,
         PaletteCommandId::ToggleTypewriterScroll => Message::ToggleTypewriter,
         PaletteCommandId::TogglePageBreaks => Message::TogglePageBreaks,

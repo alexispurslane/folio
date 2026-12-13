@@ -418,6 +418,9 @@ fn classify_key_press(press: &KeyPressView<'_>, ctx: ShortcutContext) -> Shortcu
     if let Some(msg) = map_global_function_key(press) {
         return ShortcutDispatch::Intercept(msg);
     }
+    if let Some(dispatch) = map_global_save_shortcut(press, ctx.keymap_mode) {
+        return dispatch;
+    }
     map_global_search_shortcut(press).unwrap_or(ShortcutDispatch::PassThrough)
 }
 
@@ -678,6 +681,29 @@ fn map_palette_navigation_key(press: &KeyPressView<'_>) -> Option<Message> {
         }
     }
     None
+}
+
+fn map_global_save_shortcut(
+    press: &KeyPressView<'_>,
+    keymap_mode: KeymapMode,
+) -> Option<ShortcutDispatch> {
+    if !(press.modifiers.control() || press.modifiers.logo()) || press.modifiers.alt() {
+        return None;
+    }
+    if !matches_ascii_letter(press, 's', keyboard::key::Code::KeyS) {
+        return None;
+    }
+    let msg = if press.modifiers.shift() {
+        Message::SaveAsActiveDocument
+    } else if keymap_mode == KeymapMode::Cua {
+        Message::SaveActiveDocument
+    } else {
+        return None;
+    };
+    if press.repeat {
+        return Some(ShortcutDispatch::Suppress);
+    }
+    Some(ShortcutDispatch::Intercept(msg))
 }
 
 fn map_global_search_shortcut(press: &KeyPressView<'_>) -> Option<ShortcutDispatch> {
