@@ -650,14 +650,16 @@ pub async fn create_legacy_session(
     let parsed: CreateSessionResp = serde_json::from_str(&text)
         .map_err(|e| IntegrationError::Protocol(format!("invalid createSession JSON: {e}")))?;
 
-    Ok(AtprotoAuthOutcome::Authenticated(AtprotoAccountSession {
-        did: parsed.did,
-        handle: parsed.handle,
-        pds_url,
-        credentials: AtprotoCredentials::Legacy(LegacySessionCredentials {
-            access_jwt: parsed.access_jwt,
-            refresh_jwt: parsed.refresh_jwt,
-        }),
-        publications: Vec::new(),
-    }))
+    Ok(AtprotoAuthOutcome::Authenticated(Box::new(
+        AtprotoAccountSession {
+            did: parsed.did,
+            handle: parsed.handle,
+            pds_url,
+            credentials: AtprotoCredentials::Legacy(LegacySessionCredentials {
+                access_jwt: parsed.access_jwt,
+                refresh_jwt: parsed.refresh_jwt,
+            }),
+            publications: Vec::new(),
+        },
+    )))
 }

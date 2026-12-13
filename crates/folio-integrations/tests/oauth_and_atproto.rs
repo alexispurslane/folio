@@ -1122,7 +1122,7 @@ async fn bdd_atproto_legacy_create_session_handles_email_2fa_and_refresh_session
     .await
     .expect("second createSession");
     let mut session = match second {
-        AtprotoAuthOutcome::Authenticated(s) => s,
+        AtprotoAuthOutcome::Authenticated(s) => *s,
         AtprotoAuthOutcome::NeedsEmail2Fa { .. } => panic!("expected Authenticated"),
     };
 

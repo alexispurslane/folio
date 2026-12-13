@@ -216,7 +216,7 @@ impl AtprotoAccountSession {
 /// Outcome of a legacy `createSession` sign-in attempt (supports Bluesky email 2FA challenge).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AtprotoAuthOutcome {
-    Authenticated(AtprotoAccountSession),
+    Authenticated(Box<AtprotoAccountSession>),
     NeedsEmail2Fa {
         handle: String,
         pds_url: String,
