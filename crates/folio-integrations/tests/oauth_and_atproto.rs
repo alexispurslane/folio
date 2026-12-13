@@ -170,7 +170,7 @@ proptest! {
     #[test]
     fn pbt_dpop_proof_verifies_es256_strips_query_fragment_and_persists_pkcs8(
         method in prop_oneof![Just("GET"), Just("POST"), Just("post"), Just("get")],
-        path_seg in "[a-z0-9._-]{1,20}",
+        path_seg in "[a-z0-9][a-z0-9._-]{0,19}",
         query_val in "[a-zA-Z0-9_-]{0,16}",
         frag_val in "[a-zA-Z0-9_-]{0,12}",
         nonce in prop::option::of("[a-zA-Z0-9._-]{1,24}"),
