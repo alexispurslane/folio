@@ -136,7 +136,13 @@ fn collect_fountain_export_items(
             continue;
         }
         let raw = b.data.editable_text();
-        let has_text = !strip_entity_tags_to_display(&raw).trim().is_empty();
+        let stripped = strip_entity_tags_to_display(&raw);
+        let eff = if b.data.script_kind() == Some(ScriptElementKind::Character) {
+            stripped.trim().trim_end_matches('^').trim()
+        } else {
+            stripped.trim()
+        };
+        let has_text = !eff.is_empty();
         if has_text {
             items.push(FountainExportItem {
                 block_idx: i,
@@ -445,6 +451,7 @@ fn write_script_element(
             out.push_str(text);
         }
         ScriptElementKind::Character => {
+            let text = text.trim_end_matches('^').trim_end();
             let followed_by_speech = !ctx.has_trailing_ann
                 && ctx.next_data.is_some_and(|n| {
                     !dialogue_breaks_turn(n)
@@ -989,6 +996,7 @@ fn is_fountain_scene_heading(trimmed: &str) -> bool {
 
 fn is_natural_transition(trimmed: &str) -> bool {
     !trimmed.is_empty()
+        && !trimmed.starts_with('\u{feff}')
         && trimmed.ends_with("TO:")
         && trimmed.chars().any(char::is_alphabetic)
         && !trimmed.chars().any(char::is_lowercase)
@@ -997,6 +1005,7 @@ fn is_natural_transition(trimmed: &str) -> bool {
 fn is_natural_character_name(text: &str) -> bool {
     let trimmed = text.trim();
     if trimmed.is_empty()
+        || trimmed.starts_with('\u{feff}')
         || trimmed.starts_with('.')
         || trimmed.starts_with('!')
         || trimmed.starts_with('#')
@@ -1018,7 +1027,8 @@ fn action_needs_force(text: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    trimmed.starts_with('#')
+    trimmed.starts_with('\u{feff}')
+        || trimmed.starts_with('#')
         || trimmed.starts_with('.')
         || trimmed.starts_with('>')
         || trimmed.starts_with('=')

@@ -192,26 +192,26 @@ fn document_metadata_preserves_durable_id_annotations_undo_and_exports_at_top_of
     };
     let _ = doc.insert_block(1, BlockData::document_metadata(initial.clone()), DocPos::ZERO);
     doc.check_invariants();
-    let meta_id = doc.block(1).id;
-    assert_eq!(doc.metadata_block_index(), Some(1));
+    let meta_id = doc.block(0).id;
+    assert_eq!(doc.metadata_block_index(), Some(0));
 
     // Flag and comment the metadata block, then edit its fields in place.
     assert!(doc.push_block_comment(
-        1,
+        0,
         BlockComment::with_author(BlockFlags::TODO, Some("Editor"), "Confirm ORCID"),
         DocPos::ZERO,
     ));
     let mut updated = initial.clone();
     updated.set_field(DocumentMetadataField::Orcid, "0000-0002-1825-0097".into());
-    assert!(doc.update_document_metadata(1, updated.clone(), DocPos::ZERO));
-    assert_eq!(doc.block(1).id, meta_id, "metadata edit must preserve durable BlockId");
+    assert!(doc.update_document_metadata(0, updated.clone(), DocPos::ZERO));
+    assert_eq!(doc.block(0).id, meta_id, "metadata edit must preserve durable BlockId");
     assert_eq!(
         doc.block_annotations_or_empty(meta_id).comments().len(),
         1,
         "metadata edit must preserve attached flags and comments"
     );
 
-    // Even when positioned at index 1 in the document, Markdown exports YAML frontmatter FIRST.
+    // Locked at index 0, Markdown exports YAML frontmatter FIRST.
     let md = doc.to_markdown();
     assert!(
         md.starts_with("---\ntitle: Chapter One\nauthor: Alexis\norcid: 0000-0002-1825-0097\n---\n<!-- folio:flags todo -->\n<!-- folio:comment todo @Editor: Confirm ORCID -->\n\n# Chapter One\n\nOpening paragraph."),
@@ -229,7 +229,7 @@ fn document_metadata_preserves_durable_id_annotations_undo_and_exports_at_top_of
 
     // Undo restores previous metadata payload cleanly.
     let _ = doc.undo();
-    assert_eq!(doc.block(1).data, BlockData::document_metadata(initial));
+    assert_eq!(doc.block(0).data, BlockData::document_metadata(initial));
 }
 
 #[test]
@@ -546,18 +546,18 @@ fn replace_blocks_with_metadata_enforces_singleton_handles_single_and_multi_and_
         DocPos::ZERO,
     ));
 
-    // Replace non-contiguous blocks [3, 1] -> inserts one singleton DocumentMetadata at index 1,
-    // preserves block 0 and untouched block 2 with their durable BlockIds and annotations.
+    // Replace non-contiguous blocks [3, 1] -> inserts one singleton DocumentMetadata locked at
+    // index 0, preserving untouched blocks 0 and 2 with their durable BlockIds and annotations.
     let out = doc.replace_blocks_with_metadata(&[3, 1], DocPos::new(1, 4));
     doc.check_invariants();
-    assert_eq!(out.new_cursor, DocPos::new(1, 0));
+    assert_eq!(out.new_cursor, DocPos::new(0, 0));
     assert_eq!(doc.block_count(), 3);
-    assert_eq!(doc.metadata_block_index(), Some(1));
-    assert_eq!(doc.block(0).id, id0);
+    assert_eq!(doc.metadata_block_index(), Some(0));
     assert_eq!(
-        doc.block(1).data,
+        doc.block(0).data,
         BlockData::DocumentMetadata(Box::default())
     );
+    assert_eq!(doc.block(1).id, id0);
     assert_eq!(doc.block(2).id, id2);
     assert_eq!(
         doc.block_annotations_or_empty(id2).comments().len(),
@@ -567,10 +567,10 @@ fn replace_blocks_with_metadata_enforces_singleton_handles_single_and_multi_and_
 
     // Singleton invariant: calling replace_blocks_with_metadata again is a no-op.
     let ver_after = doc.version();
-    let noop = doc.replace_blocks_with_metadata(&[0], DocPos::new(0, 2));
+    let noop = doc.replace_blocks_with_metadata(&[1], DocPos::new(1, 2));
     assert_eq!(noop.version, ver_after);
     assert_eq!(doc.block_count(), 3);
-    assert_eq!(doc.metadata_block_index(), Some(1));
+    assert_eq!(doc.metadata_block_index(), Some(0));
 
     // Single undo restores both erased blocks, their original durable BlockIds, and annotations.
     let _ = doc.undo();
@@ -592,7 +592,7 @@ fn replace_blocks_with_metadata_enforces_singleton_handles_single_and_multi_and_
     let _ = doc.redo();
     doc.check_invariants();
     assert_eq!(doc.block_count(), 3);
-    assert_eq!(doc.metadata_block_index(), Some(1));
+    assert_eq!(doc.metadata_block_index(), Some(0));
 }
 
 #[test]
@@ -800,4 +800,193 @@ Body.";
     assert_eq!(edge_meta.entities[0].canonical_name, "O'Brien");
     assert_eq!(edge_meta.entities[0].aliases, vec!["O'Brien", "D'Arcy"]);
     assert_eq!(edge_meta.entities[1].canonical_name, "Sibling");
+}
+
+#[test]
+fn document_metadata_stays_locked_at_index_zero_across_all_structural_operations() {
+    // 1. Constructing with metadata mid-document hoists it to index 0.
+    let meta = DocumentMetadata {
+        title: "Locked Top".into(),
+        ..DocumentMetadata::default()
+    };
+    let mut doc = DocumentBuffer::from_blocks(vec![
+        BlockData::text("Alpha"),
+        BlockData::document_metadata(meta.clone()),
+        BlockData::text("Beta"),
+        BlockData::text("Gamma"),
+    ]);
+    doc.check_invariants();
+    assert_eq!(doc.metadata_block_index(), Some(0));
+    assert_eq!(doc.block(1).data, BlockData::text("Alpha"));
+
+    // 2. Inserting a non-metadata block at index 0 places it at index 1 below metadata.
+    let out = doc.insert_block(0, BlockData::text("Inserted"), DocPos::ZERO);
+    doc.check_invariants();
+    assert_eq!(doc.metadata_block_index(), Some(0));
+    assert_eq!(doc.block(1).data, BlockData::text("Inserted"));
+    assert_eq!(out.new_cursor, DocPos::new(1, 0));
+
+    // 3. Moving metadata away from 0, or moving other blocks into slot 0, keeps metadata at 0.
+    let ver = doc.version();
+    assert_eq!(doc.move_block(0, 3, DocPos::ZERO).version, ver);
+    assert_eq!(doc.move_block(99, 1, DocPos::ZERO).version, ver);
+    let _ = doc.move_block(3, 0, DocPos::new(3, 0));
+    doc.check_invariants();
+    assert_eq!(doc.metadata_block_index(), Some(0));
+    assert_eq!(doc.block(1).data, BlockData::text("Beta"));
+    // Clamping out-of-bounds target index `to >= len` moves to last slot and clamps new_cursor.
+    let clamp_out = doc.move_block(1, 99, DocPos::new(1, 0));
+    doc.check_invariants();
+    assert_eq!(clamp_out.new_cursor, DocPos::new(doc.block_count() - 1, 0));
+    assert_eq!(doc.block(doc.block_count() - 1).data, BlockData::text("Beta"));
+
+    // Multi-block move containing 0 skips metadata (0) and still moves the other selected block.
+    let moved_target = doc.block(2).data.clone();
+    let _ = doc.move_blocks(&[0, 2], doc.block_count(), DocPos::ZERO);
+    doc.check_invariants();
+    assert_eq!(doc.metadata_block_index(), Some(0));
+    assert_eq!(doc.block(doc.block_count() - 1).data, moved_target);
+
+    let _ = doc.move_blocks(&[3, 4], 0, DocPos::ZERO);
+    doc.check_invariants();
+    assert_eq!(doc.metadata_block_index(), Some(0));
+
+    // move_block_range blocks range starting at 0, and clamps gap 0 to 1 for non-zero ranges.
+    let ver_r = doc.version();
+    assert_eq!(doc.move_block_range(0..2, 4, DocPos::ZERO).version, ver_r);
+    let moved_r = doc.block(2).data.clone();
+    let _ = doc.move_block_range(2..3, 0, DocPos::ZERO);
+    doc.check_invariants();
+    assert_eq!(doc.metadata_block_index(), Some(0));
+    assert_eq!(doc.block(1).data, moved_r);
+
+    // 4. Pasting annotated Markdown with YAML frontmatter into block > 0 strips metadata instead
+    //    of inserting mid-doc (falling back to empty Text if nothing else remains).
+    let mut no_meta = DocumentBuffer::from_blocks(vec![
+        BlockData::text("Top"),
+        BlockData::text(""),
+    ]);
+    no_meta.replace_range(
+        DocPos::new(1, 0)..DocPos::new(1, 0),
+        "---\ntitle: Mid Paste\n---\n\n<!-- folio:flags todo -->\nAfter",
+        DocPos::new(1, 0),
+    );
+    no_meta.check_invariants();
+    assert!(!no_meta.has_metadata_block());
+    assert_eq!(no_meta.block(1).data, BlockData::text("After"));
+
+    let mut only_meta_mid = DocumentBuffer::from_blocks(vec![
+        BlockData::text("Top"),
+        BlockData::text(""),
+    ]);
+    only_meta_mid.replace_range(
+        DocPos::new(1, 0)..DocPos::new(1, 0),
+        "---\ntitle: Only\n---\n<!-- folio:flags todo -->",
+        DocPos::new(1, 0),
+    );
+    only_meta_mid.check_invariants();
+    assert!(!only_meta_mid.has_metadata_block());
+    assert_eq!(only_meta_mid.block(1).data, BlockData::text(""));
+
+    // Pasting annotated Markdown with YAML frontmatter into empty block 0 installs it at index 0.
+    let mut empty_top = DocumentBuffer::from_blocks(vec![BlockData::text("")]);
+    empty_top.replace_range(
+        DocPos::ZERO..DocPos::ZERO,
+        "---\ntitle: Top Paste\n---\n\n<!-- folio:flags todo -->\nBody",
+        DocPos::ZERO,
+    );
+    empty_top.check_invariants();
+    assert_eq!(empty_top.metadata_block_index(), Some(0));
+    assert_eq!(empty_top.document_metadata().map(|m| m.title.as_str()), Some("Top Paste"));
+}
+
+#[test]
+fn yaml_frontmatter_preserves_indented_rules_multiline_blank_comments_and_unknown_keys() {
+    // 1. Indented `---` and `...` inside multiline contact/abstract must not prematurely close YAML.
+    let meta = DocumentMetadata {
+        title: "Frontmatter Torture".into(),
+        contact: "Agency\n---\nRoom 4\n...\nEnd".into(),
+        abstract_text: "Para one.\n\n---\n\nPara two.".into(),
+        extra_yaml: vec![
+            "layout: post".into(),
+            "tags:\n  - rust\n  - typography".into(),
+            "custom_map:\n  nested: true\n  note: |-\n    first\n    ---\n    second".into(),
+        ],
+        ..DocumentMetadata::default()
+    };
+    let mut ann = folio_core::BlockAnnotations::default();
+    ann.push_comment(BlockComment::with_author(
+        BlockFlags::CRITIQUE,
+        Some("Editor"),
+        "First comment paragraph.\n\nSecond comment paragraph.",
+    ));
+    let doc = DocumentBuffer::from_annotated_blocks(vec![
+        folio_core::AnnotatedBlock::annotated(BlockData::document_metadata(meta.clone()), ann.clone()),
+        folio_core::AnnotatedBlock::plain(BlockData::text("Body paragraph.")),
+    ]);
+    let md = doc.to_markdown();
+    let reloaded = DocumentBuffer::from_markdown(&md);
+    reloaded.check_invariants();
+    assert_eq!(reloaded.block_count(), 2);
+    assert_eq!(reloaded.document_metadata(), Some(&meta));
+    assert_eq!(reloaded.block_annotations_at(0), &ann);
+    assert_eq!(reloaded.block(1).data, BlockData::text("Body paragraph."));
+
+    // 2. External Markdown file with foreign YAML keys keeps them verbatim across edit + save.
+    let external = "\
+---
+layout: essay
+title: Foreign Doc
+tags:
+  - obsidian
+  - zettelkasten
+bibliography: refs.bib
+---
+
+Opening line.";
+    let mut ext_doc = DocumentBuffer::from_markdown(external);
+    ext_doc.check_invariants();
+    let mut edited = ext_doc.document_metadata().cloned().expect("metadata");
+    edited.author = "Alexis".into();
+    assert!(ext_doc.update_document_metadata(0, edited.clone(), DocPos::ZERO));
+    let saved = ext_doc.to_markdown();
+    assert!(saved.contains("layout: essay\n"));
+    assert!(saved.contains("tags:\n  - obsidian\n  - zettelkasten\n"));
+    assert!(saved.contains("bibliography: refs.bib\n"));
+    let reopened = DocumentBuffer::from_markdown(&saved);
+    assert_eq!(reopened.document_metadata(), Some(&edited));
+
+    // 3. Non-canonical extra_yaml entries (CRLF, trailing blanks, known keys, invalid syntax)
+    //    canonicalize cleanly on construction, and raw invalid extra_yaml fails invariants.
+    let dirty_meta = DocumentMetadata {
+        extra_yaml: vec![
+            "layout: post\r\n\r\n".into(),
+            "title: known_key_dropped".into(),
+            "not valid yaml".into(),
+            String::new(),
+        ],
+        ..DocumentMetadata::default()
+    };
+    let clean_doc = DocumentBuffer::from_blocks(vec![BlockData::document_metadata(dirty_meta)]);
+    clean_doc.check_invariants();
+    assert_eq!(
+        clean_doc.document_metadata().map(|m| m.extra_yaml.clone()),
+        Some(vec!["layout: post".to_owned()])
+    );
+    assert!(std::panic::catch_unwind(|| {
+        BlockData::document_metadata(DocumentMetadata {
+            extra_yaml: vec!["not valid yaml".into()],
+            ..DocumentMetadata::default()
+        })
+        .check_invariants();
+    })
+    .is_err());
+    assert!(std::panic::catch_unwind(|| {
+        BlockData::document_metadata(DocumentMetadata {
+            extra_yaml: vec!["layout: post\r\n".into()],
+            ..DocumentMetadata::default()
+        })
+        .check_invariants();
+    })
+    .is_err());
 }

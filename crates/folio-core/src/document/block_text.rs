@@ -220,7 +220,7 @@ impl BlockText {
         match &self.repr {
             BlockTextRepr::Compact(s) => {
                 if s.is_ascii() {
-                    s.bytes().any(|b| !b.is_ascii_whitespace())
+                    s.bytes().any(|b| !b.is_ascii_whitespace() && b != 0x0B)
                 } else {
                     s.chars().any(|c| !c.is_whitespace())
                 }

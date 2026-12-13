@@ -2,7 +2,12 @@
 //! frontmatter (`---\n...\n---`) parser and serializer.
 
 use super::block::BlockData;
-use super::flags::{AnnotatedBlock, consume_leading_annotations, is_folio_annotation_line};
+use super::flags::{
+    AnnotatedBlock, consume_leading_annotations, is_folio_annotation_line,
+    is_multiline_folio_comment_open,
+};
+use super::md_escape::normalize_crlf_to_lf;
+use std::borrow::Cow;
 use serde::{Deserialize, Serialize};
 
 /// Default reserved logical height (pixels) for the inline interactive Document Metadata form card.
@@ -110,6 +115,9 @@ pub struct DocumentMetadata {
     pub contact: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub entities: Vec<EntityEntry>,
+    /// Unrecognized top-level YAML frontmatter entries preserved verbatim across open/save.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_yaml: Vec<String>,
 }
 
 /// Identifies one editable core field inside [`DocumentMetadata`].
@@ -146,6 +154,7 @@ impl DocumentMetadata {
             && self.draft.is_empty()
             && self.contact.is_empty()
             && self.entities.is_empty()
+            && self.extra_yaml.is_empty()
     }
 
     /// Returns `true` when any screenplay title-page field (`credit`, `draft`, or `contact`) is set.
@@ -269,6 +278,12 @@ pub fn write_yaml_frontmatter(meta: &DocumentMetadata, out: &mut String) {
     if !meta.entities.is_empty() {
         write_yaml_entities(&meta.entities, out);
     }
+    for raw_entry in &meta.extra_yaml {
+        if !raw_entry.is_empty() {
+            out.push_str(raw_entry);
+            out.push('\n');
+        }
+    }
     out.push_str("---");
 }
 
@@ -316,7 +331,12 @@ fn write_yaml_multiline_field(key: &str, value: &str, out: &mut String) {
         && !value.contains('\r')
         && !value.contains('\t')
         && !value.starts_with(char::is_whitespace)
-        && !value.ends_with('\n');
+        && !value.ends_with('\n')
+        && !value.chars().any(|c| c != '\n' && c.is_control())
+        && !value
+            .split('\n')
+            .any(|l| !l.is_empty() && l.trim().is_empty())
+        && value.split('\n').next_back().is_some_and(|l| !l.is_empty());
     if can_block {
         out.push_str(key);
         out.push_str(": |-\n");
@@ -484,8 +504,8 @@ fn find_frontmatter_close_span(after_open: &str) -> Option<(usize, usize)> {
         } else {
             bytes.len()
         };
-        let trimmed = line.trim();
-        if trimmed == "---" || trimmed == "..." {
+        let no_trail = line.trim_end();
+        if no_trail == "---" || no_trail == "..." {
             return Some((pos, next_pos));
         }
         if line_end == bytes.len() {
@@ -500,6 +520,7 @@ fn consume_trailing_frontmatter_annotations(rest: &str) -> (super::flags::BlockA
     let mut line_starts = Vec::new();
     let mut lines = Vec::new();
     let mut cursor = 0usize;
+    let mut in_multiline_comment = false;
     while cursor < rest.len() {
         let line_end = rest[cursor..]
             .find('\n')
@@ -507,6 +528,7 @@ fn consume_trailing_frontmatter_annotations(rest: &str) -> (super::flags::BlockA
         let line = rest[cursor..line_end]
             .strip_suffix('\r')
             .unwrap_or(&rest[cursor..line_end]);
+        let trimmed = line.trim();
         line_starts.push(cursor);
         lines.push(line);
         cursor = if line_end < rest.len() {
@@ -514,10 +536,20 @@ fn consume_trailing_frontmatter_annotations(rest: &str) -> (super::flags::BlockA
         } else {
             rest.len()
         };
-        if lines.len() == 1 && !is_folio_annotation_line(line.trim()) {
+        if lines.len() == 1 && !is_folio_annotation_line(trimmed) {
             return (Default::default(), rest);
         }
-        if line.trim().is_empty() && lines.len() > 1 {
+        if in_multiline_comment {
+            if trimmed == "-->" {
+                in_multiline_comment = false;
+            }
+            continue;
+        }
+        if is_multiline_folio_comment_open(trimmed) {
+            in_multiline_comment = true;
+            continue;
+        }
+        if trimmed.is_empty() {
             break;
         }
     }
@@ -572,9 +604,12 @@ pub fn parse_yaml_frontmatter(raw_yaml: &str) -> Option<DocumentMetadata> {
         i += 1;
         if key.eq_ignore_ascii_case("entities") {
             meta.entities = consume_yaml_entities(val_rest, &lines, &mut i);
-        } else {
+        } else if is_known_yaml_key(key) {
             let parsed_val = parse_yaml_field_value(key, val_rest, &lines, &mut i);
             apply_parsed_yaml_field(&mut meta, key, parsed_val);
+        } else {
+            meta.extra_yaml
+                .push(consume_unknown_yaml_entry(line, &lines, &mut i));
         }
     }
 
@@ -623,6 +658,100 @@ fn parse_yaml_field_value(key: &str, val_rest: &str, lines: &[&str], i: &mut usi
         return items.join(", ");
     }
     parse_yaml_scalar(val_rest)
+}
+
+fn is_known_yaml_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "title"
+            | "subtitle"
+            | "author"
+            | "credit"
+            | "affiliation"
+            | "institute"
+            | "email"
+            | "orcid"
+            | "website"
+            | "url"
+            | "draft"
+            | "date"
+            | "draft_date"
+            | "draft-date"
+            | "draft date"
+            | "contact"
+            | "abstract"
+            | "keywords"
+            | "entities"
+    )
+}
+
+fn consume_unknown_yaml_entry(first_line: &str, lines: &[&str], i: &mut usize) -> String {
+    let mut collected = vec![first_line];
+    while *i < lines.len() {
+        let next = lines[*i];
+        if next.trim().is_empty() || next.starts_with(' ') || next.starts_with('\t') {
+            collected.push(next);
+            *i += 1;
+        } else {
+            break;
+        }
+    }
+    while collected.last().is_some_and(|l| l.trim().is_empty()) {
+        collected.pop();
+    }
+    collected.join("\n")
+}
+
+fn canonicalize_string_lf(s: &mut String) {
+    if let Cow::Owned(clean) = normalize_crlf_to_lf(s) {
+        *s = clean;
+    }
+}
+
+fn is_valid_extra_yaml_entry(entry: &str) -> bool {
+    if entry.contains('\r') {
+        return false;
+    }
+    let mut lines = entry.split('\n');
+    let Some(first) = lines.next() else {
+        return false;
+    };
+    let Some((key, _)) = split_yaml_mapping_line(first) else {
+        return false;
+    };
+    if is_known_yaml_key(key) {
+        return false;
+    }
+    let rest: Vec<&str> = lines.collect();
+    if rest.last().is_some_and(|l| l.trim().is_empty()) {
+        return false;
+    }
+    rest.iter()
+        .all(|l| l.trim().is_empty() || l.starts_with(' ') || l.starts_with('\t'))
+}
+
+pub(super) fn canonicalize_document_metadata(meta: &mut DocumentMetadata) {
+    meta.extra_yaml.retain_mut(|raw| {
+        canonicalize_string_lf(raw);
+        let mut lines: Vec<&str> = raw.split('\n').collect();
+        while lines.last().is_some_and(|l| l.trim().is_empty()) {
+            lines.pop();
+        }
+        let cleaned = lines.join("\n");
+        if cleaned != *raw {
+            *raw = cleaned;
+        }
+        is_valid_extra_yaml_entry(raw)
+    });
+}
+
+pub(super) fn check_document_metadata_invariants(meta: &DocumentMetadata) {
+    for entry in &meta.extra_yaml {
+        assert!(
+            is_valid_extra_yaml_entry(entry),
+            "non-canonical DocumentMetadata extra_yaml entry: {entry:?}"
+        );
+    }
 }
 
 fn apply_parsed_yaml_field(meta: &mut DocumentMetadata, key: &str, value: String) {

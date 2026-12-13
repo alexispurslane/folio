@@ -280,12 +280,20 @@ pub struct BlockComment {
     pub text: BlockText,
 }
 
+fn normalize_comment_text(text: BlockText) -> BlockText {
+    let cow = text.as_cow();
+    match super::md_escape::normalize_crlf_to_lf(&cow) {
+        std::borrow::Cow::Borrowed(_) => text,
+        std::borrow::Cow::Owned(clean) => BlockText::from(clean),
+    }
+}
+
 impl BlockComment {
     pub fn new(flags: BlockFlags, text: impl Into<BlockText>) -> Self {
         Self {
             flags,
             author: None,
-            text: text.into(),
+            text: normalize_comment_text(text.into()),
         }
     }
 
@@ -297,7 +305,7 @@ impl BlockComment {
         Self {
             flags,
             author: author.and_then(normalize_comment_author),
-            text: text.into(),
+            text: normalize_comment_text(text.into()),
         }
     }
 }
@@ -353,6 +361,7 @@ impl BlockAnnotations {
                 continue;
             }
             c.author = c.author.as_deref().and_then(normalize_comment_author);
+            c.text = normalize_comment_text(c.text);
             flags.insert(c.flags);
             kept.push(c);
         }
@@ -431,6 +440,7 @@ impl BlockAnnotations {
             return;
         }
         comment.author = comment.author.as_deref().and_then(normalize_comment_author);
+        comment.text = normalize_comment_text(comment.text);
         self.flags.insert(comment.flags);
         self.edit_comments(|vec| vec.push(comment));
     }
@@ -443,7 +453,7 @@ impl BlockAnnotations {
         if flags.is_empty() {
             return;
         }
-        let body: BlockText = text.into();
+        let body = normalize_comment_text(text.into());
         self.flags.insert(flags);
         if !body.has_non_whitespace() {
             if self.comments.is_some() {
@@ -482,7 +492,7 @@ impl BlockAnnotations {
         if idx >= self.comments().len() {
             return false;
         }
-        let body: BlockText = text.into();
+        let body = normalize_comment_text(text.into());
         let norm_author = author.and_then(normalize_comment_author);
         self.edit_comments(|vec| {
             if !body.has_non_whitespace() {
@@ -535,6 +545,10 @@ impl BlockAnnotations {
                     "BlockComment {i} flags ({}) must be a subset of block flags ({})",
                     c.flags,
                     self.flags
+                );
+                assert!(
+                    !c.text.as_cow().contains('\r'),
+                    "BlockComment {i} text must use LF line endings only"
                 );
                 if let Some(ref author) = c.author {
                     assert!(

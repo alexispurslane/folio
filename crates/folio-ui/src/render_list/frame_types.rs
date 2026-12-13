@@ -106,7 +106,8 @@ pub enum BlockInsertEdge {
 
 /// Viewport geometry for one visible block paired with its active `+` insertion edge.
 ///
-/// Invariant: `insert_edge == BlockInsertEdge::Top` is only ever constructed for `rect.block_idx == 0`.
+/// Invariant: `insert_edge == BlockInsertEdge::Top` is only ever constructed when
+/// `Self::allows_top_insert(rect)` holds (`rect.block_idx == 0` and not `DocumentMetadata`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HoveredBlock {
     pub rect: VisibleBlockRect,
@@ -114,10 +115,18 @@ pub struct HoveredBlock {
 }
 
 impl HoveredBlock {
-    /// Pairs `rect` with `insert_edge`, normalizing `Top` to `Bottom` whenever `rect.block_idx != 0`.
+    /// Returns true when a block may show a top-of-document `+` insertion bar (`insert_at = 0`).
+    ///
+    /// Singleton `DocumentMetadata` is locked to index `0`, so nothing can be inserted above it.
+    pub fn allows_top_insert(rect: VisibleBlockRect) -> bool {
+        rect.block_idx == 0 && rect.block_type != BlockType::DocumentMetadata
+    }
+
+    /// Pairs `rect` with `insert_edge`, normalizing `Top` to `Bottom` whenever
+    /// `Self::allows_top_insert(rect)` is false.
     pub fn new(rect: VisibleBlockRect, insert_edge: BlockInsertEdge) -> Self {
         let normalized = match insert_edge {
-            BlockInsertEdge::Top if rect.block_idx == 0 => BlockInsertEdge::Top,
+            BlockInsertEdge::Top if Self::allows_top_insert(rect) => BlockInsertEdge::Top,
             _ => BlockInsertEdge::Bottom,
         };
         Self {
@@ -137,7 +146,7 @@ impl HoveredBlock {
     /// Returns the document block insertion index targeted by this hover's `+` divider.
     pub fn insert_at(self) -> usize {
         match self.insert_edge {
-            BlockInsertEdge::Top if self.rect.block_idx == 0 => 0,
+            BlockInsertEdge::Top if Self::allows_top_insert(self.rect) => 0,
             _ => self.rect.block_idx + 1,
         }
     }

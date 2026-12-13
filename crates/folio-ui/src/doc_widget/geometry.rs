@@ -371,7 +371,10 @@ pub(super) struct HoverUpdate {
 }
 
 fn resolve_block_insert_edge(br: VisibleBlockRect, pos: iced::Point) -> crate::render_list::BlockInsertEdge {
-    if br.block_idx == 0 && br.y >= 0.0 && pos.y < br.y + br.height * 0.5 {
+    if crate::render_list::HoveredBlock::allows_top_insert(br)
+        && br.y >= 0.0
+        && pos.y < br.y + br.height * 0.5
+    {
         crate::render_list::BlockInsertEdge::Top
     } else {
         crate::render_list::BlockInsertEdge::Bottom
@@ -641,7 +644,13 @@ mod tests {
         assert_eq!(resolve_block_insert_edge(b0, Point::new(200.0, 59.9)), BlockInsertEdge::Top);
         assert_eq!(resolve_block_insert_edge(b0, Point::new(200.0, 60.0)), BlockInsertEdge::Bottom);
         assert_eq!(resolve_block_insert_edge(b0, Point::new(200.0, 75.0)), BlockInsertEdge::Bottom);
-        // Scrolled-off block 0 and non-zero blocks always resolve to Bottom.
+        // Scrolled-off block 0, DocumentMetadata at block 0, and non-zero blocks always resolve to Bottom.
+        let mut b0_meta = rect(0, 40.0);
+        b0_meta.block_type = folio_core::BlockType::DocumentMetadata;
+        assert_eq!(
+            resolve_block_insert_edge(b0_meta, Point::new(200.0, 45.0)),
+            BlockInsertEdge::Bottom
+        );
         assert_eq!(
             resolve_block_insert_edge(b0_scrolled, Point::new(200.0, 5.0)),
             BlockInsertEdge::Bottom

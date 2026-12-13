@@ -38,13 +38,11 @@ impl DocumentBuffer {
     fn enforce_singleton_metadata_in_splice(
         &self,
         start_block: usize,
-        end_block: usize,
+        _end_block: usize,
         start_id: u64,
         inserted_entries: &mut Vec<SpliceEntry>,
     ) {
-        let mut seen_meta = self
-            .metadata_block_index()
-            .is_some_and(|m| m < start_block || m > end_block);
+        let mut seen_meta = start_block > 0;
         inserted_entries.retain(|entry| {
             if matches!(entry.data, BlockData::DocumentMetadata(_)) {
                 if seen_meta {
@@ -762,16 +760,20 @@ impl DocumentBuffer {
         data: BlockData,
         cursor_before: DocPos,
     ) -> EditOutcome {
-        if matches!(data, BlockData::DocumentMetadata(_))
-            && let Some(existing_idx) = self.metadata_block_index()
-        {
-            return EditOutcome {
-                version: self.version,
-                dirty_blocks: 0..0,
-                new_cursor: DocPos::new(existing_idx, 0),
-            };
+        let is_meta = matches!(data, BlockData::DocumentMetadata(_));
+        if is_meta {
+            if let Some(existing_idx) = self.metadata_block_index() {
+                return EditOutcome {
+                    version: self.version,
+                    dirty_blocks: 0..0,
+                    new_cursor: DocPos::new(existing_idx, 0),
+                };
+            }
+            let cursor_before = self.clamp_pos(cursor_before);
+            return self.insert_new_blocks_with_undo(0, vec![data], cursor_before, DocPos::ZERO);
         }
-        let idx = insert_idx.min(self.block_count());
+        let min_idx = usize::from(self.has_metadata_block());
+        let idx = insert_idx.clamp(min_idx, self.block_count());
         let cursor_before = self.clamp_pos(cursor_before);
         self.insert_new_blocks_with_undo(idx, vec![data], cursor_before, DocPos::new(idx, 0))
     }
@@ -876,14 +878,15 @@ impl DocumentBuffer {
     /// Reorders block `from` to index `to` in O(log B) time.
     pub fn move_block(&mut self, from: usize, to: usize, cursor_before: DocPos) -> EditOutcome {
         let len = self.block_count();
-        if from >= len || len <= 1 {
+        let has_meta = self.has_metadata_block();
+        if from >= len || len <= 1 || (has_meta && from == 0) {
             return EditOutcome {
                 version: self.version,
                 dirty_blocks: 0..0,
                 new_cursor: self.clamp_pos(cursor_before),
             };
         }
-        let target = to.min(len - 1);
+        let target = to.clamp(usize::from(has_meta), len - 1);
         if from == target {
             return EditOutcome {
                 version: self.version,
@@ -923,11 +926,12 @@ impl DocumentBuffer {
         cursor_before: DocPos,
     ) -> EditOutcome {
         let count = self.block_count();
+        let has_meta = self.has_metadata_block();
         let start = range.start.min(count);
         let end = range.end.min(count).max(start);
         let span = end - start;
-        let gap = target_gap.min(count);
-        if span == 0 || count <= span || (gap >= start && gap <= end) {
+        let gap = target_gap.clamp(usize::from(has_meta), count);
+        if span == 0 || (has_meta && start == 0) || (gap >= start && gap <= end) {
             return EditOutcome {
                 version: self.version,
                 dirty_blocks: 0..0,
@@ -1054,9 +1058,9 @@ impl DocumentBuffer {
     }
 
     /// Destructively replaces all targeted `block_indices` (single or multi-block, contiguous or
-    /// non-contiguous) with a single empty `BlockData::DocumentMetadata` block at the lowest
-    /// targeted index in ONE undoable `SpliceBlocksOp`, preserving any untouched blocks and their
-    /// durable `BlockId`s and annotations.
+    /// non-contiguous) with a single empty `BlockData::DocumentMetadata` block locked at index `0`
+    /// in ONE undoable `SpliceBlocksOp`, preserving any untouched blocks and their durable
+    /// `BlockId`s and annotations.
     ///
     /// Enforces the singleton invariant: returns a no-op outcome when `self.has_metadata_block()`
     /// is already `true` or `block_indices` contains no valid block index.
@@ -1073,25 +1077,24 @@ impl DocumentBuffer {
                 new_cursor: self.clamp_pos(cursor_before),
             };
         }
-        let first = sorted[0];
         let last = sorted[sorted.len() - 1];
         let selected: HashSet<usize> = sorted.into_iter().collect();
-        let mut inserted = Vec::with_capacity(last - first + 1);
+        let mut inserted = Vec::with_capacity(last + 2);
         inserted.push(SpliceEntry::fresh(BlockData::DocumentMetadata(
             Box::default(),
         )));
-        for i in first..=last {
+        for i in 0..=last {
             if !selected.contains(&i) {
                 let b = self.block(i);
                 inserted.push(SpliceEntry::preserve(b.id, b.data.clone()));
             }
         }
         self.splice_blocks_with_undo(SpliceBlocksOp {
-            start: first,
-            remove_count: last - first + 1,
+            start: 0,
+            remove_count: last + 1,
             inserted,
             cursor_before: self.clamp_pos(cursor_before),
-            cursor_after: DocPos::new(first, 0),
+            cursor_after: DocPos::ZERO,
         })
     }
 
@@ -1210,7 +1213,11 @@ impl DocumentBuffer {
         target_gap: usize,
         cursor_before: DocPos,
     ) -> EditOutcome {
-        let sorted = self.normalize_block_indices(indices);
+        let has_meta = self.has_metadata_block();
+        let mut sorted = self.normalize_block_indices(indices);
+        if has_meta {
+            sorted.retain(|&i| i != 0);
+        }
         let len = self.block_count();
         if sorted.is_empty() || len <= 1 {
             return EditOutcome {
@@ -1219,7 +1226,7 @@ impl DocumentBuffer {
                 new_cursor: self.clamp_pos(cursor_before),
             };
         }
-        let gap = target_gap.min(len);
+        let gap = target_gap.clamp(usize::from(has_meta), len);
         if sorted.len() == 1 {
             let from = sorted[0];
             if gap == from || gap == from + 1 {

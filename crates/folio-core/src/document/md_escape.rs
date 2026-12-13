@@ -90,10 +90,10 @@ pub(super) fn canonicalize_latex_tex(tex: &str) -> Cow<'_, str> {
 /// (for example `--`, `---`, or `- -`), requiring `+ {body}` instead.
 pub(super) fn bullet_looks_like_thematic_break(body: &str) -> bool {
     let mut dashes = 0usize;
-    for b in body.bytes() {
-        if b == b'-' {
+    for ch in body.chars() {
+        if ch == '-' {
             dashes += 1;
-        } else if !b.is_ascii_whitespace() {
+        } else if !ch.is_whitespace() {
             return false;
         }
     }
@@ -113,6 +113,23 @@ pub(super) fn min_backtick_fence_len(code: &str) -> usize {
     (max_run + 1).max(3)
 }
 
+fn has_unclosed_html_comment(s: &str) -> bool {
+    let mut rest = s;
+    while let Some(open) = rest.find("<!--") {
+        let after_open = &rest[open + 4..];
+        let Some(close) = after_open.find("-->") else {
+            return true;
+        };
+        rest = &after_open[close + 3..];
+    }
+    false
+}
+
+fn starts_with_escaped_html_comment(trimmed: &str) -> bool {
+    trimmed.starts_with("<!--")
+        && (trimmed.starts_with("<!-- folio:") || has_unclosed_html_comment(trimmed))
+}
+
 fn starts_with_text_char_sigil(lead_trimmed: &str) -> bool {
     let trimmed = lead_trimmed.trim_end();
     if trimmed.is_empty() {
@@ -127,7 +144,7 @@ fn starts_with_text_char_sigil(lead_trimmed: &str) -> bool {
         || strip_bullet_prefix(lead_trimmed).is_some()
         || parse_video_markdown(trimmed).is_some()
         || parse_escaped_image_markdown(trimmed).is_some()
-        || trimmed.starts_with("<!--")
+        || starts_with_escaped_html_comment(trimmed)
 }
 
 /// Writes `raw` (`BlockData::Text` body) into `out`, applying bijective CommonMark backslash
@@ -488,7 +505,10 @@ pub(super) fn canonicalize_block_data(data: &mut BlockData) {
                 *data = BlockData::Text { text };
             }
         }
-        BlockData::Divider | BlockData::DocumentMetadata(_) => {}
+        BlockData::Divider => {}
+        BlockData::DocumentMetadata(meta) => {
+            super::metadata::canonicalize_document_metadata(meta);
+        }
     }
 }
 
@@ -593,6 +613,9 @@ pub(super) fn check_block_data_invariants(data: &BlockData) {
                 "Video block must hold a non-empty source path"
             );
         }
-        BlockData::Divider | BlockData::DocumentMetadata(_) => {}
+        BlockData::Divider => {}
+        BlockData::DocumentMetadata(meta) => {
+            super::metadata::check_document_metadata_invariants(meta);
+        }
     }
 }

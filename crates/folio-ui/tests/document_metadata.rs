@@ -116,12 +116,12 @@ fn insert_metadata_seeds_from_settings_hides_in_picker_and_disables_palette_comm
         );
     }
 
-    // Insert DocumentMetadata block after block 0 (at index 1).
+    // Insert DocumentMetadata block from any slot locks it at index 0.
     let _ = app.update(Message::InsertBlockType(pane, 1, BlockType::DocumentMetadata));
     let (idx, block_id, meta) = app
         .active_doc_metadata_snapshot()
         .expect("DocumentMetadata must be inserted");
-    assert_eq!(idx, 1);
+    assert_eq!(idx, 0);
     assert_eq!(meta.title, "On Marginalia");
     assert_eq!(meta.author, "Alexis Purslane");
     assert_eq!(meta.affiliation, "Folio Press");
@@ -368,12 +368,12 @@ fn convert_to_metadata_confirm_handles_multi_select_outside_select_and_block_men
     let _ = app.update(Message::ConfirmConvertToMetadata);
     let after_single = app.inspect_ui_state();
     assert_eq!(after_single.active_doc_blocks.len(), 3);
-    assert_eq!(after_single.active_doc_blocks[0].1, "Alpha block.");
-    assert_eq!(after_single.active_doc_blocks[1].1, "Beta block.");
     assert_eq!(
-        after_single.active_doc_blocks[2].0,
+        after_single.active_doc_blocks[0].0,
         BlockType::DocumentMetadata
     );
+    assert_eq!(after_single.active_doc_blocks[1].1, "Alpha block.");
+    assert_eq!(after_single.active_doc_blocks[2].1, "Beta block.");
 
     // Undo restores all three blocks cleanly.
     let _ = app.update(Message::ContextUndo);

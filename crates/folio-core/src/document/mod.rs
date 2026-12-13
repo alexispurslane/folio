@@ -538,25 +538,26 @@ impl DocumentBuffer {
     /// Bulk-builds a `DocumentBuffer` from [`AnnotatedBlock`]s (block payloads plus flags and
     /// flag-tagged comments) in O(B) time.
     pub fn from_annotated_blocks(raw_blocks: Vec<AnnotatedBlock>) -> Self {
-        let mut seen_meta = false;
-        let mut deduped: Vec<AnnotatedBlock> = raw_blocks
-            .into_iter()
-            .filter(|b| {
-                if matches!(b.data, BlockData::DocumentMetadata(_)) {
-                    if seen_meta {
-                        return false;
-                    }
-                    seen_meta = true;
+        let mut meta_block: Option<AnnotatedBlock> = None;
+        let mut deduped: Vec<AnnotatedBlock> = Vec::with_capacity(raw_blocks.len());
+        for b in raw_blocks {
+            if matches!(b.data, BlockData::DocumentMetadata(_)) {
+                if meta_block.is_none() {
+                    meta_block = Some(b);
                 }
-                true
-            })
-            .collect();
+            } else {
+                deduped.push(b);
+            }
+        }
+        if let Some(meta) = meta_block {
+            deduped.insert(0, meta);
+        }
         let mut list = if deduped.is_empty() {
             vec![AnnotatedBlock::plain(BlockData::Text {
                 text: BlockText::new(),
             })]
         } else {
-            std::mem::take(&mut deduped)
+            deduped
         };
 
         let total = list.len();
@@ -1091,6 +1092,12 @@ impl DocumentBuffer {
             "document must hold at most one DocumentMetadata block (found {})",
             self.tree.metadata_block_count()
         );
+        if let Some(meta_idx) = self.tree.metadata_block_index() {
+            assert_eq!(
+                meta_idx, 0,
+                "singleton DocumentMetadata block must be locked at index 0 (found at {meta_idx})"
+            );
+        }
         self.tree.check_invariants();
 
         let mut word_sum = 0usize;

@@ -901,18 +901,17 @@ impl ModelDoc {
 
     pub fn insert_metadata_block_at(
         &mut self,
-        insert_idx: usize,
+        _insert_idx: usize,
         meta: DocumentMetadata,
     ) -> Option<DocPos> {
         if self.has_metadata_block() {
             return None;
         }
         let before = self.blocks.clone();
-        let idx = insert_idx.min(self.blocks.len());
         let uid = self.alloc_uid();
-        self.blocks.insert(idx, ModelBlock::with_metadata(uid, meta));
+        self.blocks.insert(0, ModelBlock::with_metadata(uid, meta));
         self.record_mutation(before);
-        Some(DocPos::new(idx, 0))
+        Some(DocPos::ZERO)
     }
 
     pub fn update_metadata_block(&mut self, next: DocumentMetadata) -> bool {
@@ -934,7 +933,8 @@ impl ModelDoc {
 
     pub fn insert_block_at(&mut self, insert_at: usize, kind: BlockType, text: &str) -> DocPos {
         let before = self.blocks.clone();
-        let idx = insert_at.min(self.blocks.len());
+        let min_idx = usize::from(self.has_metadata_block());
+        let idx = insert_at.clamp(min_idx, self.blocks.len());
         let uid = self.alloc_uid();
         self.blocks
             .insert(idx, ModelBlock::with_uid(uid, kind, text));
@@ -1015,8 +1015,8 @@ impl ModelDoc {
     }
 
     /// Destructively replaces all targeted `indices` (single or multi-block, contiguous or
-    /// non-contiguous) with one singleton empty `DocumentMetadata` block at the lowest targeted
-    /// index in ONE atomic undoable step, preserving untouched blocks and their `uid`s/annotations.
+    /// non-contiguous) with one singleton empty `DocumentMetadata` block locked at index `0` in
+    /// ONE atomic undoable step, preserving untouched blocks and their `uid`s/annotations.
     pub fn replace_blocks_with_metadata(&mut self, indices: &[usize]) -> bool {
         if self.has_metadata_block() {
             return false;
@@ -1032,18 +1032,17 @@ impl ModelDoc {
             return false;
         }
         let before = self.blocks.clone();
-        let first = sorted[0];
         let last = sorted[sorted.len() - 1];
         let selected: HashSet<usize> = sorted.into_iter().collect();
         let uid = self.alloc_uid();
-        let mut replacement = Vec::with_capacity(last - first + 1);
+        let mut replacement = Vec::with_capacity(last + 2);
         replacement.push(ModelBlock::with_metadata(uid, DocumentMetadata::default()));
-        for i in first..=last {
+        for i in 0..=last {
             if !selected.contains(&i) {
                 replacement.push(self.blocks[i].clone());
             }
         }
-        self.blocks.splice(first..=last, replacement);
+        self.blocks.splice(0..=last, replacement);
         self.record_mutation(before);
         true
     }
@@ -1333,7 +1332,12 @@ impl ModelDoc {
         if from >= len || len <= 1 {
             return false;
         }
-        let target = to.min(len - 1);
+        let has_meta = self.has_metadata_block();
+        if has_meta && from == 0 {
+            return false;
+        }
+        let min_target = usize::from(has_meta);
+        let target = to.clamp(min_target, len - 1);
         if from == target {
             return false;
         }
@@ -1349,13 +1353,18 @@ impl ModelDoc {
     /// `uid` and `annotations`.
     pub fn move_blocks(&mut self, indices: &[usize], target_gap: usize) -> bool {
         let len = self.blocks.len();
-        let mut sorted: Vec<usize> = indices.iter().copied().filter(|&i| i < len).collect();
+        let has_meta = self.has_metadata_block();
+        let mut sorted: Vec<usize> = indices
+            .iter()
+            .copied()
+            .filter(|&i| i < len && (!has_meta || i != 0))
+            .collect();
         sorted.sort_unstable();
         sorted.dedup();
         if sorted.is_empty() || len <= 1 {
             return false;
         }
-        let gap = target_gap.min(len);
+        let gap = target_gap.clamp(usize::from(has_meta), len);
         if sorted.len() == 1 {
             let from = sorted[0];
             if gap == from || gap == from + 1 {
@@ -1398,10 +1407,14 @@ impl ModelDoc {
 
     pub fn move_block_range(&mut self, range: Range<usize>, target_gap: usize) -> Option<usize> {
         let count = self.blocks.len();
+        let has_meta = self.has_metadata_block();
         let start = range.start.min(count);
         let end = range.end.min(count).max(start);
         let span = end - start;
-        let gap = target_gap.min(count);
+        if has_meta && start == 0 {
+            return None;
+        }
+        let gap = target_gap.clamp(usize::from(has_meta), count);
         if span == 0 || count <= span || (gap >= start && gap <= end) {
             return None;
         }
@@ -2179,7 +2192,7 @@ impl ReferenceUiModel {
             .and_then(|n| n.to_str())
             .unwrap_or("Document.md")
             .to_owned();
-        let (mut blocks, custom_cfg) = {
+        let (blocks, custom_cfg) = {
             let doc = self.active_doc_mut();
             doc.path = Some(path.clone());
             doc.title = new_title;
@@ -2192,14 +2205,6 @@ impl ReferenceUiModel {
                 });
             (doc.blocks.clone(), cfg)
         };
-        if let Some(meta_idx) = blocks
-            .iter()
-            .position(|b| b.kind == BlockType::DocumentMetadata)
-            && meta_idx > 0
-        {
-            let meta = blocks.remove(meta_idx);
-            blocks.insert(0, meta);
-        }
         self.disk_files
             .insert(path.clone(), DiskFileContent { blocks });
         if let Some(cfg) = custom_cfg {

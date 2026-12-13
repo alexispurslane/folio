@@ -1150,4 +1150,22 @@ fn scrolled_off_top_of_block_zero_hides_top_insert_bar() {
     let normalized = HoveredBlock::new(rect1, BlockInsertEdge::Top);
     assert_eq!(normalized.insert_edge, BlockInsertEdge::Bottom);
     assert_eq!(normalized.insert_at(), 2);
+
+    // DocumentMetadata at index 0 also normalizes Top to Bottom (both in constructor and insert_at).
+    let meta0 = VisibleBlockRect {
+        block_idx: 0,
+        block_type: BlockType::DocumentMetadata,
+        y: 64.0,
+        height: 120.0,
+        ..rect0
+    };
+    assert!(!HoveredBlock::allows_top_insert(meta0));
+    let normalized_meta = HoveredBlock::new(meta0, BlockInsertEdge::Top);
+    assert_eq!(normalized_meta.insert_edge, BlockInsertEdge::Bottom);
+    assert_eq!(normalized_meta.insert_at(), 1);
+    let raw_top_meta = HoveredBlock {
+        rect: meta0,
+        insert_edge: BlockInsertEdge::Top,
+    };
+    assert_eq!(raw_top_meta.insert_at(), 1);
 }

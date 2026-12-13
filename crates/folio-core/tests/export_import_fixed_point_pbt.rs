@@ -22,7 +22,8 @@
 use folio_core::{
     AnnotatedBlock, BlockAnnotations, BlockComment, BlockData, BlockFlags, BlockText, CalloutKind,
     DocPos, DocumentBuffer, DocumentMetadata, EntityCategory, EntityEntry, ScriptElementKind,
-    export_fdx, export_fountain, import_fdx, import_fountain,
+    export_fdx, export_fountain, import_fdx, import_fountain, parse_markdown_to_annotated_blocks,
+    parse_markdown_to_annotated_blocks_sequential,
 };
 use proptest::prelude::*;
 
@@ -52,10 +53,27 @@ fn canonicalize(doc: &DocumentBuffer) -> CanonicalDoc {
     CanonicalDoc { blocks }
 }
 
-fn arb_inline_text() -> impl Strategy<Value = String> {
+fn arb_unicode_fragment() -> impl Strategy<Value = String> {
     prop_oneof![
         "[A-Za-z0-9 ,.;:?!'\"&<>\\-()_*/]{0,40}",
+        prop::collection::vec(
+            prop::char::any().prop_filter("non-nul", |&c| c != '\0'),
+            0..24,
+        )
+        .prop_map(|cs| cs.into_iter().collect()),
         prop_oneof![
+            Just("東京の雨・日本語テスト 🦀✨".to_owned()),
+            Just("مرحبا بالعالم — שלום עולם".to_owned()),
+            Just("Cafe\u{0301} \u{00A0} # not heading".to_owned()),
+            Just("“Smart quotes” & ‘apostrophes’ 👩‍🚀".to_owned()),
+        ],
+    ]
+}
+
+fn arb_inline_text() -> BoxedStrategy<String> {
+    prop_oneof![
+        3 => arb_unicode_fragment(),
+        2 => prop_oneof![
             Just("Plain prose line.".to_owned()),
             Just("Rain lashes **neon** & *fog* past <u>glass</u>.".to_owned()),
             Just("A & B < C > \"D\" 'E'".to_owned()),
@@ -67,6 +85,7 @@ fn arb_inline_text() -> impl Strategy<Value = String> {
             Just("/* maybe boneyard */ and > arrow and = syn and @char".to_owned()),
             Just("/*/ and /**/ and [[[raw]]]".to_owned()),
             Just("First line\nSecond line".to_owned()),
+            Just("First\r\nSecond\rThird".to_owned()),
             Just(">A".to_owned()),
             Just("[!NOTE] spoof".to_owned()),
             Just("---".to_owned()),
@@ -77,6 +96,9 @@ fn arb_inline_text() -> impl Strategy<Value = String> {
             Just("$$not_math$$".to_owned()),
             Just("```rust".to_owned()),
             Just("<!-- folio:block action -->".to_owned()),
+            Just("<!-- folio:flags todo -->".to_owned()),
+            Just("<!-- external html comment -->".to_owned()),
+            Just("<!-- unclosed comment".to_owned()),
             Just("   leading and trailing spaces   ".to_owned()),
             Just("   ".to_owned()),
             Just(r"\>A".to_owned()),
@@ -86,18 +108,41 @@ fn arb_inline_text() -> impl Strategy<Value = String> {
             Just(r"\[!NOTE] spoof".to_owned()),
             Just(r"\---".to_owned()),
             Just(r"\<!-- folio:block action -->".to_owned()),
+            Just(r"\<!-- external html comment -->".to_owned()),
             Just("![alt](pic.png)".to_owned()),
             Just("<video src=\"clip.mp4\" controls></video>".to_owned()),
             Just("".to_owned()),
         ],
     ]
+    .boxed()
 }
 
 fn arb_single_line_scalar() -> impl Strategy<Value = String> {
     prop_oneof![
         "[A-Za-z0-9 ,.:;\\-_'\"&<>/?@#]{0,24}",
-        Just(String::new()),
+        prop_oneof![
+            Just(String::new()),
+            Just("ON".to_owned()),
+            Just("true".to_owned()),
+            Just("null".to_owned()),
+            Just("~".to_owned()),
+            Just("Note: \"quoted\" & #hash".to_owned()),
+            Just("東京: タイトル 🦀".to_owned()),
+        ],
     ]
+}
+
+fn arb_extra_yaml_entries() -> impl Strategy<Value = Vec<String>> {
+    prop::collection::vec(
+        prop_oneof![
+            Just("layout: post".to_owned()),
+            Just("published: true".to_owned()),
+            Just("tags:\n  - rust\n  - typography".to_owned()),
+            Just("custom_map:\n  nested: true\n  label: \"a: b\"".to_owned()),
+            Just("long_note: |-\n  line one\n  ---\n  line two".to_owned()),
+        ],
+        0..3,
+    )
 }
 
 fn arb_entity_category() -> impl Strategy<Value = EntityCategory> {
@@ -129,14 +174,27 @@ fn arb_entity_entry() -> impl Strategy<Value = EntityEntry> {
         })
 }
 
-fn arb_metadata(include_scholarly: bool) -> impl Strategy<Value = DocumentMetadata> {
+fn arb_metadata(include_scholarly: bool) -> BoxedStrategy<DocumentMetadata> {
+    let multiline_meta = prop_oneof![
+        Just(String::new()),
+        Just("First abstract line.\nSecond abstract line.".to_owned()),
+        Just("Para one.\n\nPara two.".to_owned()),
+        Just("Before rule\n---\nAfter rule".to_owned()),
+        Just("Before dots\n...\nAfter dots".to_owned()),
+        Just("  indented start\nsecond line".to_owned()),
+        "[A-Za-z0-9 ,.]{0,28}",
+    ];
     let base = (
         arb_single_line_scalar(),
         arb_single_line_scalar(),
         arb_single_line_scalar(),
         arb_single_line_scalar(),
         arb_single_line_scalar(),
-        arb_single_line_scalar(),
+        if include_scholarly {
+            multiline_meta.clone().boxed()
+        } else {
+            arb_single_line_scalar().boxed()
+        },
     );
     let extra = (
         arb_single_line_scalar(),
@@ -145,17 +203,24 @@ fn arb_metadata(include_scholarly: bool) -> impl Strategy<Value = DocumentMetada
         arb_single_line_scalar(),
         arb_single_line_scalar(),
         arb_single_line_scalar(),
-        prop_oneof![
-            Just(String::new()),
-            Just("First abstract line.\nSecond abstract line.".to_owned()),
-            "[A-Za-z0-9 ,.]{0,28}",
-        ],
+        multiline_meta,
         prop::collection::vec(arb_entity_entry(), 0..3),
+        arb_extra_yaml_entries(),
     );
     (base, extra).prop_map(
         move |(
             (title, credit, author, draft, date, contact),
-            (subtitle, affiliation, email, orcid, website, keywords, abstract_text, entities),
+            (
+                subtitle,
+                affiliation,
+                email,
+                orcid,
+                website,
+                keywords,
+                abstract_text,
+                entities,
+                extra_yaml,
+            ),
         )| {
             if include_scholarly {
                 DocumentMetadata {
@@ -173,6 +238,7 @@ fn arb_metadata(include_scholarly: bool) -> impl Strategy<Value = DocumentMetada
                     draft,
                     contact,
                     entities,
+                    extra_yaml,
                 }
             } else {
                 DocumentMetadata {
@@ -187,6 +253,7 @@ fn arb_metadata(include_scholarly: bool) -> impl Strategy<Value = DocumentMetada
             }
         },
     )
+    .boxed()
 }
 
 fn arb_script_kind() -> impl Strategy<Value = ScriptElementKind> {
@@ -221,7 +288,7 @@ fn arb_flag_bit() -> impl Strategy<Value = BlockFlags> {
     ]
 }
 
-fn arb_block_annotations() -> impl Strategy<Value = BlockAnnotations> {
+fn arb_block_annotations() -> BoxedStrategy<BlockAnnotations> {
     let flags_strat = prop::collection::vec(arb_flag_bit(), 0..3).prop_map(|fs| {
         fs.into_iter()
             .fold(BlockFlags::from_bits(0), |acc, f| acc.with(f))
@@ -229,8 +296,20 @@ fn arb_block_annotations() -> impl Strategy<Value = BlockAnnotations> {
 
     let comment_strat = (
         arb_flag_bit(),
-        prop::option::of("[A-Za-z]{2,10}"),
-        "[A-Za-z0-9 ,.:;\\-_'&<>]{1,30}",
+        prop::option::of(prop_oneof![
+            "[A-Za-z]{2,10}",
+            Just("Dr: A --> B".to_owned()),
+            Just("Éditeur 桜".to_owned()),
+        ]),
+        prop_oneof![
+            "[A-Za-z0-9 ,.:;\\-_'&<>]{1,30}",
+            Just("First para.\n\nSecond para.".to_owned()),
+            Just("Keep a --> b and --\\> safe.".to_owned()),
+            Just("Windows\r\nline\rbreaks".to_owned()),
+            Just("  padded single line  ".to_owned()),
+            Just("日本語コメント 🦀\n\nSecond line.".to_owned()),
+            Just(String::new()),
+        ],
     )
         .prop_map(|(flag, author, text)| {
             BlockComment::with_author(flag, author.as_deref(), text)
@@ -238,6 +317,7 @@ fn arb_block_annotations() -> impl Strategy<Value = BlockAnnotations> {
 
     (flags_strat, prop::collection::vec(comment_strat, 0..3))
         .prop_map(|(flags, comments)| BlockAnnotations::from_parts(flags, comments))
+        .boxed()
 }
 
 fn arb_script_block_data() -> impl Strategy<Value = BlockData> {
@@ -353,12 +433,15 @@ fn arb_any_block_data(include_bib: bool) -> impl Strategy<Value = BlockData> {
 }
 
 fn build_doc_from_parts(
-    meta: Option<DocumentMetadata>,
+    meta: Option<(DocumentMetadata, BlockAnnotations)>,
     body: Vec<(BlockData, BlockAnnotations)>,
 ) -> DocumentBuffer {
     let mut blocks: Vec<AnnotatedBlock> = Vec::with_capacity(body.len() + usize::from(meta.is_some()));
-    if let Some(m) = meta {
-        blocks.push(AnnotatedBlock::plain(BlockData::document_metadata(m)));
+    if let Some((m, ann)) = meta {
+        blocks.push(AnnotatedBlock::annotated(
+            BlockData::document_metadata(m),
+            ann,
+        ));
     }
     for (data, ann) in body {
         blocks.push(AnnotatedBlock::annotated(data, ann));
@@ -373,7 +456,7 @@ fn build_doc_from_parts(
 
 fn arb_markdown_doc() -> impl Strategy<Value = DocumentBuffer> {
     (
-        prop::option::of(arb_metadata(true)),
+        prop::option::of((arb_metadata(true), arb_block_annotations())),
         prop::collection::vec(
             (arb_any_block_data(true), arb_block_annotations()),
             1..12,
@@ -388,7 +471,7 @@ fn arb_screenplay_or_hybrid_doc() -> impl Strategy<Value = DocumentBuffer> {
         1 => arb_any_block_data(false),
     ];
     (
-        prop::option::of(arb_metadata(false)),
+        prop::option::of(arb_metadata(false).prop_map(|m| (m, BlockAnnotations::default()))),
         prop::collection::vec((block_strat, arb_block_annotations()), 1..14),
     )
         .prop_map(|(meta, body)| build_doc_from_parts(meta, body))
@@ -414,27 +497,39 @@ fn strip_visible_markdown_comments(md: &str) -> String {
             }
             continue;
         }
-        if !in_comment {
-            if let Some(&first @ (b'`' | b'~')) = trimmed.as_bytes().first() {
-                let run = trimmed.bytes().take_while(|&b| b == first).count();
-                if run >= 3 && (first == b'~' || !trimmed[run..].contains('`')) {
-                    in_fence = Some((first, run));
-                    out.push_str(line);
-                    continue;
-                }
+        if in_comment {
+            if trimmed == "-->" || trimmed.ends_with("-->") {
+                in_comment = false;
             }
-            if trimmed.starts_with("<!--") {
-                if !trimmed.ends_with("-->") {
-                    in_comment = true;
-                }
+            continue;
+        }
+        if let Some(&first @ (b'`' | b'~')) = trimmed.as_bytes().first() {
+            let run = trimmed.bytes().take_while(|&b| b == first).count();
+            if run >= 3 && (first == b'~' || !trimmed[run..].contains('`')) {
+                in_fence = Some((first, run));
+                out.push_str(line);
                 continue;
             }
-            out.push_str(line);
-        } else if trimmed == "-->" || trimmed.ends_with("-->") {
-            in_comment = false;
         }
+        if trimmed.starts_with("<!--") {
+            if let Some(close_idx) = trimmed.find("-->") {
+                out.push_str(trimmed[close_idx + 3..].trim());
+            } else {
+                in_comment = true;
+            }
+            continue;
+        }
+        out.push_str(line);
     }
     out
+}
+
+fn tail_after_first_char(s: &str) -> &str {
+    let Some(ch) = s.chars().next() else {
+        return s;
+    };
+    let rest = &s[ch.len_utf8()..];
+    if rest.is_empty() { s } else { rest }
 }
 
 /// Checks that every non-empty visible block in `doc` still has its visible content present in
@@ -456,12 +551,11 @@ fn assert_markdown_fully_visible(doc: &DocumentBuffer, export_md: &str) {
             BlockData::Text { text } => {
                 let cow = text.as_cow();
                 let trimmed = cow.trim();
-                if !trimmed.is_empty() {
-                    let needle = if trimmed.len() > 2 {
-                        &trimmed[1..]
-                    } else {
-                        trimmed
-                    };
+                let standalone_external_comment = trimmed.starts_with("<!--")
+                    && trimmed.ends_with("-->")
+                    && !trimmed.starts_with("<!-- folio:");
+                if !trimmed.is_empty() && !standalone_external_comment {
+                    let needle = tail_after_first_char(trimmed);
                     let dot_escaped = trimmed.replacen(". ", r"\. ", 1);
                     assert!(
                         visible.contains(trimmed)
@@ -582,11 +676,11 @@ fn partition_markdown_channels(md: &str) -> MarkdownChannels {
     let mut i = 0usize;
 
     // Leading YAML frontmatter (`---\n...\n---`) when line 1 is not blank.
-    if lines.first().is_some_and(|l| l.trim() == "---")
+    if lines.first().is_some_and(|l| l.trim_end() == "---")
         && lines.get(1).is_some_and(|l| !l.trim().is_empty())
         && let Some(rel_close) = lines[1..]
             .iter()
-            .position(|l| matches!(l.trim(), "---" | "..."))
+            .position(|l| matches!(l.trim_end(), "---" | "..."))
     {
         let close_idx = 1 + rel_close;
         for line in &lines[..=close_idx] {
@@ -631,9 +725,17 @@ fn partition_markdown_channels(md: &str) -> MarkdownChannels {
             }
         }
         if trimmed.starts_with("<!--") {
-            ch.html_comments.push_str(line);
-            ch.html_comments.push('\n');
-            if !trimmed.ends_with("-->") {
+            if let Some(close_idx) = trimmed.find("-->") {
+                ch.html_comments.push_str(&trimmed[..close_idx + 3]);
+                ch.html_comments.push('\n');
+                let after = trimmed[close_idx + 3..].trim();
+                if !after.is_empty() {
+                    ch.visible_body.push_str(after);
+                    ch.visible_body.push('\n');
+                }
+            } else {
+                ch.html_comments.push_str(line);
+                ch.html_comments.push('\n');
                 in_comment = true;
             }
             continue;
@@ -1011,12 +1113,21 @@ fn arb_external_markdown_chunk() -> impl Strategy<Value = (String, BlockData)> {
             let trimmed = tex.trim().to_owned();
             (format!("$$ {trimmed} $$"), BlockData::latex(trimmed))
         }),
+        word.prop_map(|note| {
+            let comment = format!("<!-- {note} -->");
+            (comment.clone(), BlockData::text(comment))
+        }),
     ]
 }
 
 fn arb_external_markdown() -> impl Strategy<Value = (String, Vec<BlockData>)> {
     (
-        prop::option::of(("[A-Za-z]{3,12}", "[A-Za-z]{3,10}", "[A-Za-z]{3,10}")),
+        prop::option::of((
+            "[A-Za-z]{3,12}",
+            "[A-Za-z]{3,10}",
+            "[A-Za-z]{3,10}",
+            arb_extra_yaml_entries(),
+        )),
         prop::collection::vec(
             (
                 arb_external_markdown_chunk(),
@@ -1028,13 +1139,19 @@ fn arb_external_markdown() -> impl Strategy<Value = (String, Vec<BlockData>)> {
         .prop_map(|(fm, chunks)| {
             let mut md = String::new();
             let mut expected = Vec::new();
-            if let Some((title, kw1, kw2)) = fm {
+            if let Some((title, kw1, kw2, extra_yaml)) = fm {
                 md.push_str(&format!(
-                    "---\ntitle: {title}\nkeywords:\n  - {kw1}\n  - {kw2}\n...\n\n"
+                    "---\ntitle: {title}\nkeywords:\n  - {kw1}\n  - {kw2}\n"
                 ));
+                for entry in &extra_yaml {
+                    md.push_str(entry);
+                    md.push('\n');
+                }
+                md.push_str("...\n\n");
                 expected.push(BlockData::document_metadata(DocumentMetadata {
                     title,
                     keywords: format!("{kw1}, {kw2}"),
+                    extra_yaml,
                     ..DocumentMetadata::default()
                 }));
             }
@@ -1335,6 +1452,11 @@ proptest! {
         );
 
         let export_1 = doc_1.to_markdown();
+        prop_assert!(
+            !export_1.contains(r"\<!-- "),
+            "external closed non-Folio HTML comments must not be escaped:\n{}",
+            export_1
+        );
         let doc_2 = DocumentBuffer::from_markdown(&export_1);
         doc_2.check_invariants();
         let export_2 = doc_2.to_markdown();
@@ -2027,4 +2149,182 @@ fn script_block_starting_with_fence_escapes_so_following_comment_stays_hidden() 
     let reloaded = DocumentBuffer::from_markdown(&md);
     reloaded.check_invariants();
     assert_eq!(canonicalize(&reloaded), canonicalize(&doc));
+}
+
+#[test]
+fn non_folio_html_comments_stay_unescaped_while_folio_directives_and_unclosed_comments_escape() {
+    let external =
+        "Opening.\n\n<!-- prettier-ignore -->\n\n<!---->\n\n<!-- reviewer note -->\n\nClosing.";
+    let doc = DocumentBuffer::from_markdown(external);
+    doc.check_invariants();
+    let exported = doc.to_markdown();
+    assert_eq!(exported, external);
+    assert_eq!(
+        canonicalize(&DocumentBuffer::from_markdown(&exported)),
+        canonicalize(&doc)
+    );
+
+    // Folio directives and unclosed HTML comments in prose stay backslash-escaped and lossless.
+    let hostile = DocumentBuffer::from_blocks(vec![
+        BlockData::text("<!-- folio:flags todo -->"),
+        BlockData::text("<!-- unclosed comment"),
+        BlockData::text("<!-->"),
+        BlockData::text("<!-- a --> <!-- unclosed"),
+        BlockData::text("Still visible prose."),
+    ]);
+    let hostile_md = hostile.to_markdown();
+    assert!(hostile_md.contains(r"\<!-- folio:flags todo -->"));
+    assert!(hostile_md.contains(r"\<!-- unclosed comment"));
+    assert!(hostile_md.contains(r"\<!-->"));
+    assert!(hostile_md.contains(r"\<!-- a --> <!-- unclosed"));
+    let channels = partition_markdown_channels(&hostile_md);
+    assert!(channels.visible_body.contains("Still visible prose."));
+    assert_eq!(
+        canonicalize(&DocumentBuffer::from_markdown(&hostile_md)),
+        canonicalize(&hostile)
+    );
+}
+
+#[test]
+fn parallel_parser_preserves_whitespace_only_directive_blocks_above_128kb() {
+    let mut blocks = vec![AnnotatedBlock::plain(BlockData::document_metadata(
+        DocumentMetadata {
+            title: "Parallel Whitespace Test".into(),
+            extra_yaml: vec!["layout: post".into()],
+            ..DocumentMetadata::default()
+        },
+    ))];
+    for i in 0..1_200 {
+        blocks.push(AnnotatedBlock::plain(BlockData::text(format!(
+            "Paragraph {i} with enough ordinary text to cross the 128 KiB parallel markdown splitter threshold cleanly."
+        ))));
+        if i % 50 == 0 {
+            blocks.push(AnnotatedBlock::plain(BlockData::text("   ")));
+            blocks.push(AnnotatedBlock::plain(BlockData::script(
+                ScriptElementKind::Action,
+                "  ",
+            )));
+        }
+    }
+    let doc = DocumentBuffer::from_annotated_blocks(blocks);
+    let md = doc.to_markdown();
+    assert!(md.len() > 128 * 1024);
+
+    let seq = parse_markdown_to_annotated_blocks_sequential(&md);
+    let par = parse_markdown_to_annotated_blocks(&md);
+    assert_eq!(par, seq, "parallel and sequential parsers must match identically");
+    assert_eq!(canonicalize(&DocumentBuffer::from_markdown(&md)), canonicalize(&doc));
+}
+
+#[test]
+fn unicode_whitespace_four_byte_fdx_and_leading_bom_fountain_regressions() {
+    // 1. Vertical tab `\u{000b}` in Text and non-breaking space in `--\u{00A0}` BulletItem
+    //    must round-trip losslessly (matching Unicode `char::is_whitespace`).
+    let ws_doc = DocumentBuffer::from_blocks(vec![
+        BlockData::text("\u{000b}"),
+        BlockData::bullet_item("--\u{00A0}"),
+    ]);
+    let ws_md = ws_doc.to_markdown();
+    assert_eq!(
+        canonicalize(&DocumentBuffer::from_markdown(&ws_md)),
+        canonicalize(&ws_doc)
+    );
+
+    // 2. 4-byte UTF-8 characters (`𐀀`) must not panic inside FDX `<u>` scanner.
+    let fdx_doc = DocumentBuffer::from_blocks(vec![BlockData::script(
+        ScriptElementKind::SceneHeading,
+        "𐀀",
+    )]);
+    let fdx_1 = export_fdx(&fdx_doc, false);
+    let fdx_re = import_fdx(&fdx_1).expect("import 4-byte unicode fdx");
+    assert_eq!(export_fdx(&fdx_re, false), fdx_1);
+
+    // 3. Leading UTF-8 BOM `\u{feff}` and caret-only Character cue `^` in Fountain reach 1-step fixed points.
+    let bom_doc = DocumentBuffer::from_blocks(vec![BlockData::script(
+        ScriptElementKind::Shot,
+        "\u{feff}a",
+    )]);
+    let ftn_1 = export_fountain(&bom_doc);
+    let ftn_re = import_fountain(&ftn_1);
+    assert_eq!(export_fountain(&ftn_re), ftn_1);
+
+    let bom_char_doc = DocumentBuffer::from_blocks(vec![
+        BlockData::script(ScriptElementKind::Character, "\u{feff}MARA"),
+        BlockData::script(ScriptElementKind::Dialogue, "Ready."),
+    ]);
+    let bc_1 = export_fountain(&bom_char_doc);
+    assert!(bc_1.starts_with("@\u{feff}MARA\n"));
+    assert_eq!(export_fountain(&import_fountain(&bc_1)), bc_1);
+
+    let caret_doc = DocumentBuffer::from_blocks(vec![BlockData::script(
+        ScriptElementKind::Character,
+        "^",
+    )]);
+    let c_1 = export_fountain(&caret_doc);
+    assert_eq!(export_fountain(&import_fountain(&c_1)), c_1);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: env_pbt_u32("FOLIO_PBT_PARALLEL_CASES", 8),
+        max_shrink_iters: env_pbt_u32("FOLIO_PBT_SHRINK_ITERS", 64),
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    /// Dedicated parallel processor PBT: chains randomized tortured blocks past both parallel
+    /// thresholds (`> 128 KiB` for `parse_markdown_to_annotated_blocks` and `>= 4,096` blocks for
+    /// `DocumentBuffer::to_markdown`), proving parallel export and parallel parse match their
+    /// sequential reference paths and round-trip losslessly.
+    #[test]
+    fn prop_parallel_markdown_matches_sequential_and_round_trips(
+        meta in prop::option::of((arb_metadata(true), arb_block_annotations())),
+        seed_blocks in prop::collection::vec(
+            (arb_any_block_data(true), arb_block_annotations()),
+            4..14,
+        ),
+        include_ws_spacers in any::<bool>(),
+    ) {
+        let mut all_blocks: Vec<AnnotatedBlock> = Vec::with_capacity(4_200);
+        if let Some((m, ann)) = meta {
+            all_blocks.push(AnnotatedBlock::annotated(
+                BlockData::document_metadata(m),
+                ann,
+            ));
+        }
+        let filler = "Filler prose line to push parallel chunk boundaries cleanly across 128 KiB.";
+        let mut cycle = 0usize;
+        while all_blocks.len() < 4_120 {
+            for (data, ann) in &seed_blocks {
+                all_blocks.push(AnnotatedBlock::annotated(data.clone(), ann.clone()));
+            }
+            if include_ws_spacers {
+                all_blocks.push(AnnotatedBlock::plain(BlockData::text("   ")));
+                all_blocks.push(AnnotatedBlock::plain(BlockData::script(
+                    ScriptElementKind::Action,
+                    "  ",
+                )));
+            }
+            all_blocks.push(AnnotatedBlock::plain(BlockData::text(format!(
+                "{filler} #{cycle}"
+            ))));
+            cycle += 1;
+        }
+        let doc = DocumentBuffer::from_annotated_blocks(all_blocks);
+        doc.check_invariants();
+
+        let par_md = doc.to_markdown();
+        let seq_md = doc.to_markdown_sequential();
+        prop_assert!(par_md.len() > 128 * 1024);
+        prop_assert!(doc.block_count() >= 4_096);
+        prop_assert_eq!(par_md.as_str(), seq_md.as_str());
+
+        let par_parsed = parse_markdown_to_annotated_blocks(&par_md);
+        let seq_parsed = parse_markdown_to_annotated_blocks_sequential(&par_md);
+        prop_assert_eq!(&par_parsed, &seq_parsed);
+
+        let reloaded = DocumentBuffer::from_annotated_blocks(par_parsed);
+        reloaded.check_invariants();
+        prop_assert_eq!(canonicalize(&reloaded), canonicalize(&doc));
+    }
 }

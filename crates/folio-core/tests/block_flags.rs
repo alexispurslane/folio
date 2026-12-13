@@ -808,3 +808,24 @@ fn deleting_and_undoing_annotated_block_prunes_side_store_and_restores_exact_id(
     );
     doc.check_invariants();
 }
+
+#[test]
+fn block_comment_normalizes_crlf_and_cr_to_lf_and_round_trips_markdown() {
+    let mut ann = BlockAnnotations::default();
+    ann.push_comment(BlockComment::with_author(
+        BlockFlags::CRITIQUE,
+        Some("Reviewer"),
+        "Line one\r\n\r\nLine two\rLine three",
+    ));
+    ann.check_invariants();
+    assert_eq!(ann.comments()[0].text, "Line one\n\nLine two\nLine three");
+
+    let doc = DocumentBuffer::from_annotated_blocks(vec![AnnotatedBlock::annotated(
+        BlockData::text("Target paragraph."),
+        ann.clone(),
+    )]);
+    let md = doc.to_markdown();
+    let reloaded = DocumentBuffer::from_markdown(&md);
+    reloaded.check_invariants();
+    assert_eq!(reloaded.block_annotations_at(0), &ann);
+}

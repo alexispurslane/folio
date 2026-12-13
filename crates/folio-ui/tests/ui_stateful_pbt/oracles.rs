@@ -501,6 +501,12 @@ fn assert_heading_and_metadata_match(
     let actual_meta = app
         .active_doc_metadata_snapshot()
         .map(|(idx, _id, meta)| (idx, meta));
+    if let Some((idx, _)) = &actual_meta {
+        assert_eq!(
+            *idx, 0,
+            "step {step_idx} ({action:?}): singleton DocumentMetadata must be locked at index 0"
+        );
+    }
     let expected_meta = model.active_doc().metadata_snapshot();
     assert_eq!(
         actual_meta, expected_meta,

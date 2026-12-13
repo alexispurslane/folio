@@ -208,7 +208,7 @@ pub(super) fn split_markdown_safe_chunks(md: &str, target_chunks: usize) -> Vec<
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         let trimmed = line.trim();
 
-        if state == DelimScanState::Normal && trimmed.is_empty() {
+        if state == DelimScanState::Normal && line.is_empty() {
             if next_start >= next_target && next_start < bytes.len() {
                 splits.push(next_start);
                 next_target = next_start.saturating_add(approx_step);
@@ -275,7 +275,10 @@ fn advance_delim_state(state: DelimScanState, trimmed: &str) -> DelimScanState {
 
 #[inline]
 fn enter_delim_state(trimmed: &str) -> DelimScanState {
-    match trimmed.as_bytes()[0] {
+    let Some(&first) = trimmed.as_bytes().first() else {
+        return DelimScanState::Normal;
+    };
+    match first {
         b'`' | b'~' => {
             if let Some((ch, len, _)) = parse_fence_open(trimmed) {
                 DelimScanState::Fence { ch, len }

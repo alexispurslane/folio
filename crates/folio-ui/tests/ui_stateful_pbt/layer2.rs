@@ -2522,7 +2522,8 @@ fn run_insert_block_via_edge_bar(app: &mut FolioApp, step: usize, top_edge: bool
     };
     apply_messages(app, hover_msgs);
 
-    let (expected_id, hidden_id, expected_idx) = if top_edge {
+    let effective_top = top_edge && first_block.0 != BlockType::DocumentMetadata;
+    let (expected_id, hidden_id, expected_idx) = if effective_top {
         (
             folio_ui::BLOCK_INSERT_TOP_BUTTON_ID,
             folio_ui::BLOCK_INSERT_BOTTOM_BUTTON_ID,
@@ -2541,7 +2542,7 @@ fn run_insert_block_via_edge_bar(app: &mut FolioApp, step: usize, top_edge: bool
             .find(iced_test::selector::id(expected_id))
             .unwrap_or_else(|e| {
                 panic!(
-                    "step {step}: expected {expected_id} when hovering block 0 (top_edge={top_edge}): {e:?}"
+                    "step {step}: expected {expected_id} when hovering block 0 (top_edge={top_edge}, effective_top={effective_top}): {e:?}"
                 )
             })
             .bounds();
@@ -2550,7 +2551,7 @@ fn run_insert_block_via_edge_bar(app: &mut FolioApp, step: usize, top_edge: bool
             "step {step}: {hidden_id} must stay hidden while {expected_id} is active"
         );
         let block0_mid_y = cb.y + rect0.y + rect0.height * 0.5;
-        if top_edge {
+        if effective_top {
             assert!(
                 bar_bounds.center_y() < block0_mid_y,
                 "step {step}: top + bar ({bar_bounds:?}) must sit above block 0 midpoint ({block0_mid_y})"
@@ -2604,7 +2605,7 @@ fn run_insert_block_via_edge_bar(app: &mut FolioApp, step: usize, top_edge: bool
         Some(DocPos::new(expected_idx, 0)),
         "step {step}: cursor must move to ({expected_idx}, 0) after insert"
     );
-    let shifted_idx = if top_edge { 1 } else { 0 };
+    let shifted_idx = if effective_top { 1 } else { 0 };
     assert_eq!(
         after.active_doc_block_ids[shifted_idx], orig_id0,
         "step {step}: original block 0 must preserve its durable BlockId at index {shifted_idx}"
@@ -2717,11 +2718,11 @@ fn run_convert_block_to_metadata_popup(
     if confirm {
         let after = app.inspect_ui_state();
         assert_eq!(
-            after.active_doc_blocks[target_idx].0,
+            after.active_doc_blocks[0].0,
             BlockType::DocumentMetadata,
-            "step {step}: confirming must replace target block with DocumentMetadata"
+            "step {step}: confirming must place singleton DocumentMetadata at index 0"
         );
-        assert!(app.active_doc_metadata_snapshot().is_some());
+        assert_eq!(app.active_doc_metadata_snapshot().map(|(i, _, _)| i), Some(0));
     } else {
         assert_eq!(
             app.inspect_ui_state().active_doc_blocks,

@@ -438,7 +438,7 @@ impl FolioApp {
         }
         let hovered = HoveredBlock::new(br, cached_hb.insert_edge);
         let insert_bar_visible = match hovered.insert_edge {
-            BlockInsertEdge::Top => br.block_idx == 0 && br.y >= 0.0,
+            BlockInsertEdge::Top => br.y >= 0.0,
             BlockInsertEdge::Bottom => br.y + br.height >= 24.0,
         };
         if insert_bar_visible {
@@ -485,14 +485,13 @@ impl FolioApp {
         let p = self.settings.theme.palette();
         let br = hovered.rect;
         let insert_at = hovered.insert_at();
-        let (bar_y, bar_id) = match hovered.insert_edge {
-            BlockInsertEdge::Top if br.block_idx == 0 => {
-                ((br.y - 11.0).max(6.0), BLOCK_INSERT_TOP_BUTTON_ID)
-            }
-            _ => (
+        let (bar_y, bar_id) = if insert_at == 0 {
+            ((br.y - 11.0).max(6.0), BLOCK_INSERT_TOP_BUTTON_ID)
+        } else {
+            (
                 (br.y + br.height - 11.0).max(8.0),
                 BLOCK_INSERT_BOTTOM_BUTTON_ID,
-            ),
+            )
         };
         let picker_x = (br.x + (br.width * 0.5 - 155.0).max(0.0)).max(16.0);
         let picker_y = bar_y + 20.0;
