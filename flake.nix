@@ -36,7 +36,6 @@
             pkgs.libxcursor
             pkgs.libxrandr
             pkgs.libxi
-            pkgs.fontconfig
             pkgs.sqlite
             pkgs.dbus
           ];
@@ -105,7 +104,7 @@
 
             # Single fixed-output vendor derivation (runs locally once instead of
             # dispatching 600+ per-crate unpack derivations over SSH to nix-rosetta).
-            cargoHash = "sha256-+MJsDGCUIf7XA6RDewhNPUmUKpTJOP/x07cQcZLt9U4=";
+            cargoHash = "sha256-nGgHkqWpjdzdfzvHFdmhFcW43oJ5p3yOdTfOnv5uC50=";
 
             # Heavy Rust workspace build: require big-parallel so low-power laptops
             # delegate compilation to remote builders instead of compiling locally.
@@ -325,7 +324,7 @@
                       bundle_so "$dep"
                     done
 
-                    # 2. dlopen'd windowing, GPU loader, fontconfig, SQLite, D-Bus (rfd XDG portal), and glibc DNS/NSS libraries.
+                    # 2. dlopen'd windowing, GPU loader, SQLite, D-Bus (rfd XDG portal), and glibc DNS/NSS libraries.
                     IFS=':' read -r -a libDirs <<< "${runtimeLibDirs}"
                     for dir in "''${libDirs[@]}"; do
                       [ -d "$dir" ] || continue
@@ -333,7 +332,7 @@
                         [ -e "$so" ] || continue
                         base=$(basename "$so")
                         case "$base" in
-                          libwayland-*.so*|libxkbcommon*.so*|libvulkan.so*|libGL*.so*|libEGL*.so*|libOpenGL.so*|libX11*.so*|libXcursor.so*|libXrandr.so*|libXi.so*|libfontconfig.so*|libsqlite3.so*|libdbus-1.so*|libnss_files.so*|libnss_dns.so*|libresolv.so*)
+                          libwayland-*.so*|libxkbcommon*.so*|libvulkan.so*|libGL*.so*|libEGL*.so*|libOpenGL.so*|libX11*.so*|libXcursor.so*|libXrandr.so*|libXi.so*|libsqlite3.so*|libdbus-1.so*|libnss_files.so*|libnss_dns.so*|libresolv.so*)
                             bundle_so "$so"
                             ;;
                         esac
@@ -659,7 +658,6 @@
                 pkgs.cargo-mutants
                 pkgs.pkg-config
                 pkgs.sqlite
-                pkgs.openssl
                 pkgs.ffmpeg
                 bundledFonts
               ]

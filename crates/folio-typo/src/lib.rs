@@ -9,6 +9,8 @@ pub mod convergence;
 pub mod fonts;
 pub mod knuth_plass;
 pub mod layout;
+#[cfg(target_os = "linux")]
+pub mod linux_fonts;
 pub mod math;
 pub mod optical_margin;
 pub mod screenplay;
@@ -27,6 +29,11 @@ pub use convergence::{
     HEIGHT_WRITEBACK_BATCH_SIZE, HeightConvergenceWorker, MeasuredBlockHeight,
 };
 pub use fonts::{ArticleFont, CourierPrimePdfFonts, FontLibrary, LoadedFontFace};
+#[cfg(target_os = "linux")]
+pub use linux_fonts::{
+    FallbackCandidate, FontDiscoveryEnv, ParsedLinuxFontConfig, load_linux_system_fonts,
+    parse_linux_font_config, rank_emoji_families, rank_script_fallbacks,
+};
 pub use knuth_plass::{
     AlignmentMode, BrokenLine, HeadingAlignment, KpItem, break_lines_greedy,
     break_lines_knuth_plass, hyphenate_word_en_us, optical_protrusion_factors,

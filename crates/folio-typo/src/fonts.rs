@@ -103,15 +103,46 @@ impl FontLibrary {
     /// Loads bundled fonts from `font_dir` (or falls back to system fonts) and registers
     /// them into a `FontContext`.
     pub fn load_from_dir(font_dir: Option<&Path>) -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            let env = crate::linux_fonts::FontDiscoveryEnv::from_process();
+            Self::load_from_dir_with_linux_env(font_dir, &env)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self::load_bundled_only(font_dir).0
+        }
+    }
+
+    /// Loads bundled fonts from `font_dir` and discovers Linux system fonts strictly according to
+    /// `env` without linking `libfontconfig`.
+    #[cfg(target_os = "linux")]
+    pub fn load_from_dir_with_linux_env(
+        font_dir: Option<&Path>,
+        env: &crate::linux_fonts::FontDiscoveryEnv,
+    ) -> Self {
+        let (mut lib, excluded) = Self::load_bundled_only(font_dir);
+        crate::linux_fonts::load_linux_system_fonts(&mut lib.font_cx.collection, env, &excluded);
+        lib
+    }
+
+    fn load_bundled_only(font_dir: Option<&Path>) -> (Self, std::collections::HashSet<PathBuf>) {
         let mut font_files = Vec::new();
         if let Some(dir) = font_dir {
             collect_font_files(dir, &mut font_files);
         }
         font_files.sort();
 
+        let mut excluded_canonical = std::collections::HashSet::new();
+        for path in &font_files {
+            if let Ok(canon) = fs::canonicalize(path) {
+                excluded_canonical.insert(canon);
+            }
+        }
+
         let mut collection = Collection::new(CollectionOptions {
             shared: false,
-            system_fonts: true,
+            system_fonts: cfg!(not(target_os = "linux")),
         });
 
         let mut faces = Vec::new();
@@ -180,14 +211,17 @@ impl FontLibrary {
             source_cache: SourceCache::default(),
         };
 
-        Self {
-            font_cx,
-            faces,
-            family_by_preset,
-            ui_family,
-            code_family,
-            math_font_data,
-        }
+        (
+            Self {
+                font_cx,
+                faces,
+                family_by_preset,
+                ui_family,
+                code_family,
+                math_font_data,
+            },
+            excluded_canonical,
+        )
     }
 
     /// Loads fonts from disk without process-wide caching, using `FOLIO_FONT_DIR` if present,

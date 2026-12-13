@@ -1432,6 +1432,7 @@ dependencies = [
  "etagere 0.3.1",
  "flate2",
  "folio-core",
+ "fontconfig-parser",
  "fontique",
  "harfrust 0.16.2",
  "hyphenation",
@@ -1440,6 +1441,7 @@ dependencies = [
  "proptest",
  "serde",
  "skrifa 0.50.0",
+ "tempfile",
  "zeno",
 ]
 

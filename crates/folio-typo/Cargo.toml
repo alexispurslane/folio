@@ -20,6 +20,14 @@ zeno.workspace = true
 
 [dev-dependencies]
 proptest = "1"
+tempfile.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+fontconfig-parser.workspace = true
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+fontique = { workspace = true, features = ["system"] }
+parley = { workspace = true, features = ["system"] }
 
 [lints]
 workspace = true
