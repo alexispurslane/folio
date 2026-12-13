@@ -1,0 +1,19 @@
+{
+  "client_id": "https://alexispurslane.github.io/folio/client-metadata.json",
+  "client_name": "Folio",
+  "client_uri": "https://alexispurslane.github.io/folio",
+  "redirect_uris": [
+    "http://127.0.0.1/callback"
+  ],
+  "scope": "atproto blob:image/* include:site.standard.authFull repo:app.greengale.document",
+  "grant_types": [
+    "authorization_code",
+    "refresh_token"
+  ],
+  "response_types": [
+    "code"
+  ],
+  "token_endpoint_auth_method": "none",
+  "application_type": "native",
+  "dpop_bound_access_tokens": true
+}
