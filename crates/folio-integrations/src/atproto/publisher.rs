@@ -2,7 +2,8 @@
 
 use crate::IntegrationError;
 use crate::atproto::drivers::{
-    StandardDocumentBuildArgs, build_greengale_document_record, build_standard_document_record,
+    GreenGaleDocumentBuildArgs, StandardContentTarget, StandardDocumentBuildArgs,
+    build_greengale_document_record, build_standard_document_record,
 };
 use crate::atproto::types::{
     AtprotoRpc, PublishRequest, PublicationFormat, PublicationPublishResult, ScannedPublication,
@@ -17,6 +18,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const STANDARD_DOCUMENT_COLLECTION: &str = "site.standard.document";
 const GREENGALE_DOCUMENT_COLLECTION: &str = "app.greengale.document";
+const MAX_UPLOAD_BLOB_BYTES: usize = 1_000_000;
 const TID_ALPHABET: &[u8; 32] = b"234567abcdefghijklmnopqrstuvwxyz";
 const TID_TIMESTAMP_MASK: u64 = (1u64 << 53) - 1;
 const TID_CLOCK_MASK: u16 = 0x03FF;
@@ -47,32 +49,22 @@ pub async fn publish_to_publications<R: AtprotoRpc>(
     rpc: &mut R,
     request: &PublishRequest,
 ) -> Vec<PublicationPublishResult> {
-    let needs_blobs = request
-        .publications
-        .iter()
-        .any(|p| p.effective_format() != PublicationFormat::Markpub);
+    let needs_blobs = !request.publications.is_empty() && !request.doc.local_images.is_empty();
 
-    let upload_outcome = if needs_blobs && !request.doc.local_images.is_empty() {
+    let upload_outcome = if needs_blobs {
         upload_unique_images(rpc, &request.doc.local_images).await
     } else {
         Ok(UploadedBlobMap::new())
     };
 
-    let empty_blobs = UploadedBlobMap::new();
     let mut results = Vec::with_capacity(request.publications.len());
 
     for publication in &request.publications {
-        let format = publication.effective_format();
-        let outcome = match (&upload_outcome, format) {
-            (Ok(blobs), _) => publish_one_publication(rpc, request, publication, blobs)
+        let outcome = match &upload_outcome {
+            Ok(blobs) => publish_one_publication(rpc, request, publication, blobs)
                 .await
                 .map_err(|err| err.to_string()),
-            (Err(_), PublicationFormat::Markpub) => {
-                publish_one_publication(rpc, request, publication, &empty_blobs)
-                    .await
-                    .map_err(|err| err.to_string())
-            }
-            (Err(err), _) => Err(err.clone()),
+            Err(err) => Err(err.clone()),
         };
 
         results.push(PublicationPublishResult {
@@ -94,10 +86,8 @@ async fn upload_unique_images<R: AtprotoRpc>(
         if uploaded.contains_key(path) {
             continue;
         }
-        let Ok(bytes) = std::fs::read(path) else {
-            continue;
-        };
-        let (mime_type, width, height) = detect_image_metadata(path, &bytes);
+        let bytes = read_bounded_local_image(path)?;
+        let (mime_type, width, height) = validate_image_bytes(path, &bytes)?;
         let blob = rpc
             .upload_blob(bytes, mime_type)
             .await
@@ -112,6 +102,48 @@ async fn upload_unique_images<R: AtprotoRpc>(
         );
     }
     Ok(uploaded)
+}
+
+fn read_bounded_local_image(path: &Path) -> Result<Vec<u8>, String> {
+    let meta = std::fs::metadata(path).map_err(|err| {
+        format!(
+            "referenced local image `{}` could not be read: {err}",
+            path.display()
+        )
+    })?;
+    if !meta.is_file() {
+        return Err(format!(
+            "referenced local image `{}` is not a regular file",
+            path.display()
+        ));
+    }
+    if meta.len() > MAX_UPLOAD_BLOB_BYTES as u64 {
+        return Err(format!(
+            "referenced local image `{}` is {} bytes, exceeding the 1,000,000-byte ATProto blob limit",
+            path.display(),
+            meta.len()
+        ));
+    }
+    let bytes = std::fs::read(path).map_err(|err| {
+        format!(
+            "referenced local image `{}` could not be read: {err}",
+            path.display()
+        )
+    })?;
+    if bytes.is_empty() {
+        return Err(format!(
+            "referenced local image `{}` is empty",
+            path.display()
+        ));
+    }
+    if bytes.len() > MAX_UPLOAD_BLOB_BYTES {
+        return Err(format!(
+            "referenced local image `{}` is {} bytes, exceeding the 1,000,000-byte ATProto blob limit",
+            path.display(),
+            bytes.len()
+        ));
+    }
+    Ok(bytes)
 }
 
 async fn publish_one_publication<R: AtprotoRpc>(
@@ -141,7 +173,14 @@ async fn publish_one_publication<R: AtprotoRpc>(
     };
 
     let greengale_receipt = if format == PublicationFormat::GreenGale {
-        let gg_record = build_greengale_document_record(&request.doc, blobs, &published_at);
+        let gg_args = GreenGaleDocumentBuildArgs {
+            publication_url: &publication.url,
+            path: &path,
+            published_at: &published_at,
+            pds_url: rpc.pds_url(),
+            did: rpc.did(),
+        };
+        let gg_record = build_greengale_document_record(&request.doc, blobs, &gg_args);
         let receipt = if is_update {
             rpc.put_record(GREENGALE_DOCUMENT_COLLECTION, &rkey, gg_record)
                 .await?
@@ -154,13 +193,23 @@ async fn publish_one_publication<R: AtprotoRpc>(
         None
     };
 
+    let target = match format {
+        PublicationFormat::Leaflet => StandardContentTarget::Leaflet,
+        PublicationFormat::Offprint => StandardContentTarget::Offprint,
+        PublicationFormat::Pckt => StandardContentTarget::Pckt,
+        PublicationFormat::Markpub => StandardContentTarget::Markpub,
+        PublicationFormat::GreenGale => {
+            StandardContentTarget::GreenGale(greengale_receipt.as_ref().expect("greengale receipt"))
+        }
+    };
     let build_args = StandardDocumentBuildArgs {
         publication_uri: &publication.at_uri,
         path: &path,
-        format,
+        target,
         published_at: &published_at,
         updated_at,
-        greengale_receipt: greengale_receipt.as_ref(),
+        pds_url: rpc.pds_url(),
+        did: rpc.did(),
     };
     let std_record = build_standard_document_record(&request.doc, blobs, &build_args);
     let std_receipt = if is_update {
@@ -183,50 +232,198 @@ async fn publish_one_publication<R: AtprotoRpc>(
     })
 }
 
-fn detect_image_metadata(path: &Path, bytes: &[u8]) -> (&'static str, u32, u32) {
-    let guessed = image::guess_format(bytes).ok();
-    let mime = guessed
-        .and_then(image_format_to_mime)
-        .or_else(|| mime_from_extension(path))
-        .unwrap_or("application/octet-stream");
-
-    let (width, height) = image::ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()
-        .and_then(|reader| reader.into_dimensions().ok())
-        .map_or((1, 1), |(w, h)| (w.max(1), h.max(1)));
-
-    (mime, width, height)
+fn validate_image_bytes(path: &Path, bytes: &[u8]) -> Result<(&'static str, u32, u32), String> {
+    if let Ok(fmt) = image::guess_format(bytes)
+        && let Some((mime, dims)) = verify_raster_format(fmt, bytes)
+    {
+        return Ok((mime, dims.0.max(1), dims.1.max(1)));
+    }
+    if let Some((w, h)) = validate_svg_bytes(bytes) {
+        return Ok(("image/svg+xml", w.max(1), h.max(1)));
+    }
+    Err(format!(
+        "referenced local image `{}` is not a valid supported image (PNG, JPEG, GIF, WebP, AVIF, BMP, TIFF, or SVG)",
+        path.display()
+    ))
 }
 
-const fn image_format_to_mime(format: image::ImageFormat) -> Option<&'static str> {
-    match format {
-        image::ImageFormat::Png => Some("image/png"),
-        image::ImageFormat::Jpeg => Some("image/jpeg"),
-        image::ImageFormat::WebP => Some("image/webp"),
-        image::ImageFormat::Gif => Some("image/gif"),
-        image::ImageFormat::Ico => Some("image/x-icon"),
+fn verify_raster_format(fmt: image::ImageFormat, bytes: &[u8]) -> Option<(&'static str, (u32, u32))> {
+    match fmt {
+        image::ImageFormat::Png => {
+            decode_image_dims(fmt, bytes).map(|dims| ("image/png", dims))
+        }
+        image::ImageFormat::Jpeg => {
+            decode_image_dims(fmt, bytes).map(|dims| ("image/jpeg", dims))
+        }
+        image::ImageFormat::WebP => {
+            decode_image_dims(fmt, bytes).map(|dims| ("image/webp", dims))
+        }
+        image::ImageFormat::Gif => parse_gif_dims(bytes).map(|dims| ("image/gif", dims)),
+        image::ImageFormat::Bmp => parse_bmp_dims(bytes).map(|dims| ("image/bmp", dims)),
+        image::ImageFormat::Tiff => parse_tiff_valid(bytes).map(|dims| ("image/tiff", dims)),
+        image::ImageFormat::Avif => parse_avif_valid(bytes).map(|dims| ("image/avif", dims)),
         _ => None,
     }
 }
 
-fn mime_from_extension(path: &Path) -> Option<&'static str> {
-    let ext = path.extension()?.to_str()?;
-    if ext.eq_ignore_ascii_case("png") {
-        Some("image/png")
-    } else if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") {
-        Some("image/jpeg")
-    } else if ext.eq_ignore_ascii_case("webp") {
-        Some("image/webp")
-    } else if ext.eq_ignore_ascii_case("gif") {
-        Some("image/gif")
-    } else if ext.eq_ignore_ascii_case("svg") {
-        Some("image/svg+xml")
-    } else if ext.eq_ignore_ascii_case("ico") {
-        Some("image/x-icon")
-    } else {
-        None
+fn decode_image_dims(fmt: image::ImageFormat, bytes: &[u8]) -> Option<(u32, u32)> {
+    let decoded = image::ImageReader::with_format(Cursor::new(bytes), fmt)
+        .decode()
+        .ok()?;
+    let (w, h) = (decoded.width(), decoded.height());
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+fn parse_gif_dims(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 14 || (!bytes.starts_with(b"GIF87a") && !bytes.starts_with(b"GIF89a")) {
+        return None;
     }
+    let w = u32::from(u16::from_le_bytes([bytes[6], bytes[7]]));
+    let h = u32::from(u16::from_le_bytes([bytes[8], bytes[9]]));
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+fn parse_bmp_dims(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 26 || !bytes.starts_with(b"BM") {
+        return None;
+    }
+    let dib_size = u32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]);
+    if dib_size == 12 {
+        let w = u32::from(u16::from_le_bytes([bytes[18], bytes[19]]));
+        let h = u32::from(u16::from_le_bytes([bytes[20], bytes[21]]));
+        return (w > 0 && h > 0).then_some((w, h));
+    }
+    if dib_size < 40 {
+        return None;
+    }
+    let w = i32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]);
+    let h = i32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]).unsigned_abs();
+    (w > 0 && h > 0).then_some((w as u32, h))
+}
+
+fn parse_tiff_valid(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 8 {
+        return None;
+    }
+    let ifd_offset = if bytes.starts_with(b"II\x2a\x00") {
+        u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize
+    } else if bytes.starts_with(b"MM\x00\x2a") {
+        u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize
+    } else {
+        return None;
+    };
+    (ifd_offset >= 8 && ifd_offset + 2 <= bytes.len()).then_some((1, 1))
+}
+
+fn parse_avif_valid(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 12 || &bytes[4..8] != b"ftyp" {
+        return None;
+    }
+    let box_size = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    if box_size < 12 || box_size > bytes.len() {
+        return None;
+    }
+    let brand_slice = &bytes[8..box_size];
+    let has_avif_brand = brand_slice
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|brand| brand == b"avif" || brand == b"avis");
+    has_avif_brand.then_some((1, 1))
+}
+
+fn validate_svg_bytes(bytes: &[u8]) -> Option<(u32, u32)> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let mut rest = text.trim_start_matches('\u{feff}').trim();
+    loop {
+        if let Some(after) = rest.strip_prefix("<?xml")
+            && let Some(end) = after.find("?>")
+        {
+            rest = after[end + 2..].trim_start();
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix("<!--")
+            && let Some(end) = after.find("-->")
+        {
+            rest = after[end + 3..].trim_start();
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix("<!DOCTYPE")
+            && let Some(end) = after.find('>')
+        {
+            rest = after[end + 1..].trim_start();
+            continue;
+        }
+        break;
+    }
+    let after_open = rest.strip_prefix("<svg")?;
+    let next_ok = after_open
+        .chars()
+        .next()
+        .is_some_and(|ch| ch.is_whitespace() || ch == '>' || ch == '/');
+    if !next_ok {
+        return None;
+    }
+    let open_end = after_open.find('>')?;
+    let open_tag = &after_open[..open_end];
+    let has_close = open_tag.trim_end().ends_with('/') || rest.contains("</svg>");
+    if !has_close {
+        return None;
+    }
+    Some(extract_svg_dimensions(open_tag).unwrap_or((1, 1)))
+}
+
+fn extract_svg_dimensions(open_tag: &str) -> Option<(u32, u32)> {
+    let w = extract_svg_attr_u32(open_tag, "width");
+    let h = extract_svg_attr_u32(open_tag, "height");
+    if let (Some(width), Some(height)) = (w, h)
+        && width > 0
+        && height > 0
+    {
+        return Some((width, height));
+    }
+    let viewbox = extract_svg_attr_str(open_tag, "viewBox")?;
+    let nums: Vec<f64> = viewbox
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse::<f64>().ok())
+        .collect();
+    if nums.len() == 4 && nums[2] > 0.0 && nums[3] > 0.0 {
+        return Some((nums[2].round() as u32, nums[3].round() as u32));
+    }
+    None
+}
+
+fn extract_svg_attr_u32(tag: &str, name: &str) -> Option<u32> {
+    let val = extract_svg_attr_str(tag, name)?;
+    let num_str: String = val
+        .trim()
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    let parsed = num_str.parse::<f64>().ok()?;
+    (parsed > 0.0 && parsed.is_finite()).then_some(parsed.round() as u32)
+}
+
+fn extract_svg_attr_str<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    let bytes = tag.as_bytes();
+    let mut search = 0usize;
+    while let Some(rel) = tag[search..].find(name) {
+        let start = search + rel;
+        let boundary_before = start == 0 || bytes[start - 1].is_ascii_whitespace();
+        let after_name = &tag[start + name.len()..];
+        if boundary_before && let Some(after_eq) = after_name.trim_start().strip_prefix('=') {
+            let val_part = after_eq.trim_start();
+            let quote = val_part.as_bytes().first().copied()?;
+            if (quote == b'"' || quote == b'\'')
+                && let Some(end) = val_part[1..].find(quote as char)
+            {
+                return Some(&val_part[1..1 + end]);
+            }
+        }
+        search = start + name.len();
+    }
+    None
 }
 
 fn current_unix_micros() -> u64 {

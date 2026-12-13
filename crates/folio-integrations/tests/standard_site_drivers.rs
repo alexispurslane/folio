@@ -7,7 +7,9 @@ use folio_core::{
     DocumentBuffer, DocumentMetadata, PublishedPostLink, ScriptElementKind,
 };
 use folio_integrations::IntegrationError;
-use folio_integrations::atproto::drivers::StandardDocumentBuildArgs;
+use folio_integrations::atproto::drivers::{
+    GreenGaleDocumentBuildArgs, StandardContentTarget, StandardDocumentBuildArgs,
+};
 use folio_integrations::atproto::types::{BlobLink, ListedRecord};
 use folio_integrations::atproto::{
     AtprotoRpc, BlobRef, CommonBlock, CommonPublishDoc, FacetKind, ImageSource, PathPattern,
@@ -37,6 +39,7 @@ struct RecordedWrite {
 #[derive(Default)]
 struct MockAtprotoRpc {
     did: String,
+    pds_url: String,
     list_pages: BTreeMap<(String, Option<String>), Result<RecordListPage, String>>,
     blobs: BTreeMap<String, Result<Vec<u8>, String>>,
     fail_create_for_site: BTreeSet<String>,
@@ -52,6 +55,7 @@ impl MockAtprotoRpc {
     fn new(did: &str) -> Self {
         Self {
             did: did.to_owned(),
+            pds_url: "https://pds.example.test".to_owned(),
             next_cid: 1,
             ..Self::default()
         }
@@ -90,6 +94,10 @@ impl MockAtprotoRpc {
 impl AtprotoRpc for MockAtprotoRpc {
     fn did(&self) -> &str {
         &self.did
+    }
+
+    fn pds_url(&self) -> &str {
+        &self.pds_url
     }
 
     async fn list_records(
@@ -325,6 +333,7 @@ enum InlinePiece {
     Plain(String),
     Bold(String),
     Italic(String),
+    Underline(String),
     BoldItalic(String),
     Code(String),
     Strike(String),
@@ -356,6 +365,7 @@ fn inline_piece_strategy() -> impl Strategy<Value = InlinePiece> {
         utf8_atom_strategy().prop_map(InlinePiece::Plain),
         utf8_atom_strategy().prop_map(InlinePiece::Bold),
         utf8_atom_strategy().prop_map(InlinePiece::Italic),
+        utf8_atom_strategy().prop_map(InlinePiece::Underline),
         utf8_atom_strategy().prop_map(InlinePiece::BoldItalic),
         utf8_atom_strategy().prop_map(InlinePiece::Code),
         utf8_atom_strategy().prop_map(InlinePiece::Strike),
@@ -401,6 +411,16 @@ proptest! {
                     raw_md.push_str(&format!("*{s}*"));
                     expected_plain.push_str(s);
                     expected_slices.push((start, expected_plain.len(), FacetKind::Italic, s.clone()));
+                }
+                InlinePiece::Underline(s) => {
+                    raw_md.push_str(&format!("<u>{s}</u>"));
+                    expected_plain.push_str(s);
+                    expected_slices.push((
+                        start,
+                        expected_plain.len(),
+                        FacetKind::Underline,
+                        s.clone(),
+                    ));
                 }
                 InlinePiece::BoldItalic(s) => {
                     raw_md.push_str(&format!("***{s}***"));
@@ -471,7 +491,13 @@ proptest! {
             (PublicationFormat::Offprint, "app.offprint.richtext.facet"),
             (PublicationFormat::Pckt, "blog.pckt.richtext.facet"),
         ] {
-            let encoded = encode_content_for_format(format, &doc, &empty_blobs);
+            let encoded = encode_content_for_format(
+                format,
+                &doc,
+                &empty_blobs,
+                "https://pds.example.test",
+                "did:plc:alice234",
+            );
             assert_wire_facets_valid(&encoded, ns);
         }
     }
@@ -508,6 +534,7 @@ proptest! {
         }
 
         prop_assert!(!doc.slug.is_empty());
+        prop_assert!(doc.slug.len() <= 80);
         prop_assert!(!doc.slug.starts_with('-'));
         prop_assert!(!doc.slug.ends_with('-'));
         prop_assert!(!doc.slug.contains("--"));
@@ -593,8 +620,6 @@ proptest! {
                 )
             })
             .collect();
-        let needs_blobs = pub_formats.iter().any(|&f| f != PublicationFormat::Markpub);
-
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -612,8 +637,7 @@ proptest! {
 
         prop_assert_eq!(results.len(), pub_formats.len());
         prop_assert!(results.iter().all(|r| r.outcome.is_ok()));
-        let expected_uploads = if needs_blobs { unique_images } else { 0 };
-        prop_assert_eq!(rpc.upload_blob_calls.len(), expected_uploads);
+        prop_assert_eq!(rpc.upload_blob_calls.len(), unique_images);
     }
 }
 
@@ -866,8 +890,13 @@ async fn bdd_scan_publications_paginates_matches_docs_fetches_icons_and_sorts() 
         None,
     );
 
+    let icon_img = image::RgbaImage::from_pixel(128, 128, image::Rgba([20, 140, 210, 255]));
+    let mut icon_png = std::io::Cursor::new(Vec::new());
+    icon_img
+        .write_to(&mut icon_png, image::ImageFormat::Png)
+        .unwrap();
     rpc.blobs
-        .insert("bafyiconok".to_owned(), Ok(vec![0x89, b'P', b'N', b'G']));
+        .insert("bafyiconok".to_owned(), Ok(icon_png.into_inner()));
     rpc.blobs.insert(
         "bafyiconbroken".to_owned(),
         Err("502 bad gateway".to_owned()),
@@ -903,7 +932,9 @@ async fn bdd_scan_publications_paginates_matches_docs_fetches_icons_and_sorts() 
         "/posts/essay"
     );
     assert_eq!(pubs[2].description.as_deref(), Some("Custom blog"));
-    assert_eq!(pubs[2].icon_bytes, Some(vec![0x89, b'P', b'N', b'G']));
+    let icon_bytes = pubs[2].icon_bytes.as_deref().expect("cached icon PNG");
+    let decoded_icon = image::load_from_memory(icon_bytes).expect("valid PNG icon");
+    assert!(decoded_icon.width() <= 64 && decoded_icon.height() <= 64);
 }
 
 #[tokio::test]
@@ -1099,7 +1130,13 @@ fn bdd_all_five_drivers_produce_expected_wire_json() {
 }
 
 fn assert_leaflet_wire_json(doc: &CommonPublishDoc, blobs: &UploadedBlobMap) {
-    let leaflet = encode_content_for_format(PublicationFormat::Leaflet, doc, blobs);
+    let leaflet = encode_content_for_format(
+        PublicationFormat::Leaflet,
+        doc,
+        blobs,
+        "https://pds.example.test",
+        "did:plc:alice",
+    );
     assert_eq!(leaflet["$type"], "pub.leaflet.content");
     let pages = leaflet["pages"].as_array().expect("pages");
     assert_eq!(pages.len(), 1);
@@ -1141,7 +1178,13 @@ fn assert_leaflet_wire_json(doc: &CommonPublishDoc, blobs: &UploadedBlobMap) {
 }
 
 fn assert_offprint_wire_json(doc: &CommonPublishDoc, blobs: &UploadedBlobMap) {
-    let offprint = encode_content_for_format(PublicationFormat::Offprint, doc, blobs);
+    let offprint = encode_content_for_format(
+        PublicationFormat::Offprint,
+        doc,
+        blobs,
+        "https://pds.example.test",
+        "did:plc:alice",
+    );
     assert_eq!(offprint["$type"], "app.offprint.content");
     let o_items = offprint["items"].as_array().expect("offprint items");
     let o_types: Vec<&str> = o_items
@@ -1165,13 +1208,20 @@ fn assert_offprint_wire_json(doc: &CommonPublishDoc, blobs: &UploadedBlobMap) {
         .iter()
         .find(|b| b["$type"] == "app.offprint.block.image")
         .expect("offprint image");
-    assert_eq!(o_img["blob"]["ref"]["$link"], "bafypic001");
+    assert_eq!(o_img["image"]["ref"]["$link"], "bafypic001");
+    assert!(o_img.get("blob").is_none());
     assert_eq!(o_img["aspectRatio"], json!({ "width": 800, "height": 600 }));
     assert_wire_facets_valid(&offprint, "app.offprint.richtext.facet");
 }
 
 fn assert_pckt_wire_json(doc: &CommonPublishDoc, blobs: &UploadedBlobMap) {
-    let pckt = encode_content_for_format(PublicationFormat::Pckt, doc, blobs);
+    let pckt = encode_content_for_format(
+        PublicationFormat::Pckt,
+        doc,
+        blobs,
+        "https://pds.example.test",
+        "did:plc:alice",
+    );
     assert_eq!(pckt["$type"], "blog.pckt.content");
     let p_items = pckt["items"].as_array().expect("pckt items");
     let p_types: Vec<&str> = p_items
@@ -1190,6 +1240,12 @@ fn assert_pckt_wire_json(doc: &CommonPublishDoc, blobs: &UploadedBlobMap) {
     ] {
         assert!(p_types.contains(&expected), "missing {expected}");
     }
+    let p_ol = p_items
+        .iter()
+        .find(|b| b["$type"] == "blog.pckt.block.orderedList")
+        .expect("pckt orderedList");
+    assert_eq!(p_ol["start"], 1);
+    assert!(p_ol.get("attrs").is_none());
     let p_images: Vec<&Value> = p_items
         .iter()
         .filter(|b| b["$type"] == "blog.pckt.block.image")
@@ -1208,15 +1264,35 @@ fn assert_pckt_wire_json(doc: &CommonPublishDoc, blobs: &UploadedBlobMap) {
 }
 
 fn assert_greengale_wire_json(doc: &CommonPublishDoc, blobs: &UploadedBlobMap) {
-    let gg = build_greengale_document_record(doc, blobs, "2026-12-13T20:00:00Z");
+    let gg = build_greengale_document_record(
+        doc,
+        blobs,
+        &GreenGaleDocumentBuildArgs {
+            publication_url: "https://greengale.app/alice/",
+            path: "3mbfqhezge25u",
+            published_at: "2026-12-13T20:00:00Z",
+            pds_url: "https://pds.example.test/",
+            did: "did:plc:alice",
+        },
+    );
     assert_eq!(gg["$type"], "app.greengale.document");
+    assert_eq!(gg["url"], "https://greengale.app/alice");
+    assert_eq!(gg["path"], "/3mbfqhezge25u");
     assert_eq!(gg["title"], doc.title);
-    assert_eq!(gg["content"], doc.markdown);
+    assert!(
+        gg["content"]
+            .as_str()
+            .unwrap()
+            .contains("https://pds.example.test/xrpc/com.atproto.sync.getBlob?did=did:plc:alice&cid=bafypic001")
+    );
     assert_eq!(gg["publishedAt"], "2026-12-13T20:00:00Z");
     assert_eq!(gg["visibility"], "public");
     assert_eq!(gg["subtitle"], "Short summary");
     assert_eq!(gg["tags"], json!(["rust", "atproto"]));
-    assert!(gg["blobs"].as_array().is_some_and(|b| b.len() == 1));
+    let gg_blobs = gg["blobs"].as_array().expect("greengale blobs");
+    assert_eq!(gg_blobs.len(), 1);
+    assert!(gg_blobs[0].get("encoding").is_none());
+    assert_eq!(gg_blobs[0]["blobref"]["ref"]["$link"], "bafypic001");
 
     let gg_receipt = RecordWriteReceipt {
         uri: "at://did:plc:alice/app.greengale.document/3mbfqhezge25u".to_owned(),
@@ -1226,12 +1302,13 @@ fn assert_greengale_wire_json(doc: &CommonPublishDoc, blobs: &UploadedBlobMap) {
         doc,
         blobs,
         &StandardDocumentBuildArgs {
-            publication_uri: "at://did:plc:alice/site.standard.publication/3gg",
-            path: "/3mbfqhezge25u",
-            format: PublicationFormat::GreenGale,
+            publication_uri: "at://did:plc:alice/site.standard.publication/3gg/",
+            path: "3mbfqhezge25u",
+            target: StandardContentTarget::GreenGale(&gg_receipt),
             published_at: "2026-12-13T20:00:00Z",
             updated_at: Some("2026-12-13T21:00:00Z"),
-            greengale_receipt: Some(&gg_receipt),
+            pds_url: "https://pds.example.test",
+            did: "did:plc:alice",
         },
     );
     assert_eq!(std_gg["$type"], "site.standard.document");
@@ -1239,6 +1316,7 @@ fn assert_greengale_wire_json(doc: &CommonPublishDoc, blobs: &UploadedBlobMap) {
         std_gg["site"],
         "at://did:plc:alice/site.standard.publication/3gg"
     );
+    assert_eq!(std_gg["path"], "/3mbfqhezge25u");
     assert_eq!(std_gg["publishedAt"], "2026-12-13T20:00:00Z");
     assert_eq!(std_gg["updatedAt"], "2026-12-13T21:00:00Z");
     assert_eq!(std_gg["description"], "Short summary");
@@ -1249,24 +1327,29 @@ fn assert_greengale_wire_json(doc: &CommonPublishDoc, blobs: &UploadedBlobMap) {
         json!({
             "$type": "app.greengale.document#contentRef",
             "uri": gg_receipt.uri,
-            "cid": gg_receipt.cid
         })
     );
 }
 
 fn assert_markpub_wire_json(doc: &CommonPublishDoc, blobs: &UploadedBlobMap) {
-    let markpub = encode_content_for_format(PublicationFormat::Markpub, doc, blobs);
-    assert_eq!(
-        markpub,
-        json!({
-            "$type": "at.markpub.markdown",
-            "flavor": "gfm",
-            "text": {
-                "$type": "at.markpub.text",
-                "markdown": doc.markdown
-            }
-        })
+    let markpub = encode_content_for_format(
+        PublicationFormat::Markpub,
+        doc,
+        blobs,
+        "https://pds.example.test",
+        "did:plc:alice",
     );
+    assert_eq!(markpub["$type"], "at.markpub.markdown");
+    assert_eq!(markpub["flavor"], "gfm");
+    assert_eq!(markpub["text"]["$type"], "at.markpub.text");
+    let rendered = markpub["text"]["markdown"].as_str().expect("markdown str");
+    assert!(
+        rendered.contains(
+            "https://pds.example.test/xrpc/com.atproto.sync.getBlob?did=did:plc:alice&cid=bafypic001"
+        ),
+        "markpub must rewrite local image path to getBlob URL, got: {rendered}"
+    );
+    assert!(rendered.contains("https://cdn.example.com/r.png"));
 }
 
 #[tokio::test]
@@ -1398,4 +1481,557 @@ async fn bdd_publish_create_update_and_partial_failure_handling() {
         .expect("gg standard write");
     assert_eq!(gg_std_write.record["publishedAt"], "2026-12-13T18:00:00Z");
     assert_eq!(gg_std_write.record["updatedAt"], "2026-12-13T19:30:00Z");
+}
+
+// ===========================================================================
+// Level 1: Regression Specifications for Driver, Parser, Image & Scanner Audit
+// ===========================================================================
+
+#[test]
+fn regression_offprint_clamps_heading_level_to_3_and_pckt_clamps_ordered_start() {
+    let md = "#### Level Four\n\n##### Level Five\n\n###### Level Six";
+    let buf = DocumentBuffer::from_markdown(md);
+    let doc = extract_common_publish_doc(&buf.snapshot(), None, "Headings");
+    let empty_blobs = UploadedBlobMap::new();
+
+    let offprint = encode_content_for_format(
+        PublicationFormat::Offprint,
+        &doc,
+        &empty_blobs,
+        "https://pds.example.test",
+        "did:plc:alice",
+    );
+    let items = offprint["items"].as_array().expect("items");
+    assert_eq!(items.len(), 3);
+    for item in items {
+        assert_eq!(item["$type"], "app.offprint.block.heading");
+        assert_eq!(item["level"], 3, "Offprint heading level must clamp to 1..=3");
+    }
+
+    // Pckt orderedList clamps start=0 to 1 at top-level `start` without `attrs`
+    let mut doc_zero_start = doc;
+    doc_zero_start.blocks = vec![CommonBlock::OrderedList {
+        start: 0,
+        items: vec![folio_integrations::atproto::CommonListItem {
+            text: folio_integrations::atproto::FacetedText {
+                plaintext: "Item".to_owned(),
+                facets: Vec::new(),
+            },
+            checked: None,
+        }],
+    }];
+    let pckt = encode_content_for_format(
+        PublicationFormat::Pckt,
+        &doc_zero_start,
+        &empty_blobs,
+        "https://pds.example.test",
+        "did:plc:alice",
+    );
+    let p_ol = &pckt["items"][0];
+    assert_eq!(p_ol["$type"], "blog.pckt.block.orderedList");
+    assert_eq!(p_ol["start"], 1);
+    assert!(p_ol.get("attrs").is_none());
+}
+
+#[tokio::test]
+async fn regression_image_validation_rejects_missing_non_image_truncated_and_oversized_files() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let pub_leaf = make_pub(
+        "leaf1",
+        "Leaflet",
+        "https://alice.leaflet.pub",
+        PublicationFormat::Leaflet,
+        PathPattern::RkeyOnly,
+    );
+    let mut rpc = MockAtprotoRpc::new("did:plc:alice");
+
+    // 1. Missing file returns explicit error (never silently dropped)
+    let missing_buf = DocumentBuffer::from_markdown("# Post\n\n![Missing](does-not-exist.png)");
+    let missing_doc =
+        extract_common_publish_doc(&missing_buf.snapshot(), Some(tmp.path()), "Post");
+    let res = publish_to_publications(
+        &mut rpc,
+        &PublishRequest {
+            doc: missing_doc,
+            publications: vec![pub_leaf.clone()],
+            existing_links: BTreeMap::new(),
+            now_iso8601: "2026-12-13T18:00:00Z".to_owned(),
+        },
+    )
+    .await;
+    assert!(
+        res[0].outcome.is_err(),
+        "missing local image must fail with explicit error"
+    );
+    assert!(rpc.upload_blob_calls.is_empty());
+
+    // 2. Arbitrary text file with .png extension is rejected (never uploaded as octet-stream)
+    std::fs::write(tmp.path().join("fake.png"), b"root:x:0:0:root:/root:/bin/sh").unwrap();
+    let fake_buf = DocumentBuffer::from_markdown("# Post\n\n![Fake](fake.png)");
+    let fake_doc = extract_common_publish_doc(&fake_buf.snapshot(), Some(tmp.path()), "Post");
+    let res_fake = publish_to_publications(
+        &mut rpc,
+        &PublishRequest {
+            doc: fake_doc,
+            publications: vec![pub_leaf.clone()],
+            existing_links: BTreeMap::new(),
+            now_iso8601: "2026-12-13T18:00:00Z".to_owned(),
+        },
+    )
+    .await;
+    assert!(
+        res_fake[0].outcome.is_err(),
+        "non-image text file must be rejected"
+    );
+    assert!(rpc.upload_blob_calls.is_empty());
+
+    // 3. Truncated fake PNG header is rejected (must genuinely decode)
+    std::fs::write(tmp.path().join("trunc.png"), b"\x89PNG\r\n\x1a\nnot-real").unwrap();
+    let trunc_buf = DocumentBuffer::from_markdown("# Post\n\n![Trunc](trunc.png)");
+    let trunc_doc = extract_common_publish_doc(&trunc_buf.snapshot(), Some(tmp.path()), "Post");
+    let res_trunc = publish_to_publications(
+        &mut rpc,
+        &PublishRequest {
+            doc: trunc_doc,
+            publications: vec![pub_leaf.clone()],
+            existing_links: BTreeMap::new(),
+            now_iso8601: "2026-12-13T18:00:00Z".to_owned(),
+        },
+    )
+    .await;
+    assert!(
+        res_trunc[0].outcome.is_err(),
+        "truncated PNG with only magic bytes must be rejected"
+    );
+    assert!(rpc.upload_blob_calls.is_empty());
+
+    // 4. Oversized > 1_000_000-byte SVG is rejected with actionable error
+    let huge_svg = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"><!-- {} --></svg>",
+        "x".repeat(1_000_100)
+    );
+    std::fs::write(tmp.path().join("huge.svg"), huge_svg).unwrap();
+    let huge_buf = DocumentBuffer::from_markdown("# Post\n\n![Huge](huge.svg)");
+    let huge_doc = extract_common_publish_doc(&huge_buf.snapshot(), Some(tmp.path()), "Post");
+    let res_huge = publish_to_publications(
+        &mut rpc,
+        &PublishRequest {
+            doc: huge_doc,
+            publications: vec![pub_leaf],
+            existing_links: BTreeMap::new(),
+            now_iso8601: "2026-12-13T18:00:00Z".to_owned(),
+        },
+    )
+    .await;
+    let huge_err = res_huge[0].outcome.as_ref().expect_err("oversized must fail");
+    assert!(
+        huge_err.contains("1,000,000") || huge_err.contains("1000000"),
+        "oversized error must mention blob size limit: {huge_err}"
+    );
+    assert!(rpc.upload_blob_calls.is_empty());
+}
+
+#[tokio::test]
+async fn regression_image_validation_accepts_all_eight_formats_and_markpub_blob_rewriting() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // Valid PNG, JPEG, GIF, WebP, BMP, TIFF, AVIF, and SVG upload with image/* MIME types
+    // AND Markpub alone uploads and rewrites local image URLs to getBlob.
+    write_test_png(&tmp.path().join("a.png"), 16, 12);
+    let rgb = image::RgbImage::from_pixel(16, 12, image::Rgb([10, 20, 30]));
+    rgb.save_with_format(tmp.path().join("b.jpg"), image::ImageFormat::Jpeg)
+        .unwrap();
+    let gif_1x1: &[u8] = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;";
+    std::fs::write(tmp.path().join("c.gif"), gif_1x1).unwrap();
+    rgb.save_with_format(tmp.path().join("w.webp"), image::ImageFormat::WebP)
+        .unwrap();
+    let mut bmp_1x1 = vec![0u8; 58];
+    bmp_1x1[0..2].copy_from_slice(b"BM");
+    bmp_1x1[2..6].copy_from_slice(&58u32.to_le_bytes());
+    bmp_1x1[10..14].copy_from_slice(&54u32.to_le_bytes());
+    bmp_1x1[14..18].copy_from_slice(&40u32.to_le_bytes());
+    bmp_1x1[18..22].copy_from_slice(&1i32.to_le_bytes());
+    bmp_1x1[22..26].copy_from_slice(&1i32.to_le_bytes());
+    bmp_1x1[26..28].copy_from_slice(&1u16.to_le_bytes());
+    bmp_1x1[28..30].copy_from_slice(&24u16.to_le_bytes());
+    std::fs::write(tmp.path().join("e.bmp"), &bmp_1x1).unwrap();
+    let tiff_min: &[u8] = b"II\x2a\x00\x08\x00\x00\x00\x00\x00";
+    std::fs::write(tmp.path().join("f.tif"), tiff_min).unwrap();
+    let avif_min: &[u8] = b"\x00\x00\x00\x14ftypavif\x00\x00\x00\x00avif";
+    std::fs::write(tmp.path().join("g.avif"), avif_min).unwrap();
+    std::fs::write(
+        tmp.path().join("d.svg"),
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\"></svg>",
+    )
+    .unwrap();
+
+    let md = "# Valid\n\n![A](a.png)\n\n![B](b.jpg)\n\n![C](c.gif)\n\n![W](w.webp)\n\n![E](e.bmp)\n\n![F](f.tif)\n\n![G](g.avif)\n\n![D](d.svg)\n\n```md\n![Code](a.png)\n```";
+    let valid_buf = DocumentBuffer::from_markdown(md);
+    let valid_doc = extract_common_publish_doc(&valid_buf.snapshot(), Some(tmp.path()), "Valid");
+    let pub_markpub = make_pub(
+        "mp1",
+        "Markpub",
+        "https://notes.example.org",
+        PublicationFormat::Markpub,
+        PathPattern::RootSlug,
+    );
+    let mut rpc2 = MockAtprotoRpc::new("did:plc:alice");
+    let res_mp = publish_to_publications(
+        &mut rpc2,
+        &PublishRequest {
+            doc: valid_doc,
+            publications: vec![pub_markpub],
+            existing_links: BTreeMap::new(),
+            now_iso8601: "2026-12-13T18:00:00Z".to_owned(),
+        },
+    )
+    .await;
+    assert!(
+        res_mp[0].outcome.is_ok(),
+        "valid formats must publish: {:?}",
+        res_mp[0].outcome
+    );
+    let mimes: Vec<&str> = rpc2
+        .upload_blob_calls
+        .iter()
+        .map(|(_, m)| m.as_str())
+        .collect();
+    assert_eq!(
+        mimes,
+        vec![
+            "image/png",
+            "image/jpeg",
+            "image/gif",
+            "image/webp",
+            "image/bmp",
+            "image/tiff",
+            "image/avif",
+            "image/svg+xml"
+        ]
+    );
+    let published_md = rpc2.writes[0].record["content"]["text"]["markdown"]
+        .as_str()
+        .expect("markpub markdown");
+    assert!(
+        published_md
+            .contains("https://pds.example.test/xrpc/com.atproto.sync.getBlob?did=did:plc:alice&cid=")
+    );
+    assert!(
+        published_md.contains("![Code](a.png)"),
+        "fenced code image must not be rewritten"
+    );
+}
+
+#[test]
+fn regression_omitted_blocks_never_appear_in_title_blocks_text_markdown_or_images() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    write_test_png(&tmp.path().join("public.png"), 32, 32);
+    write_test_png(&tmp.path().join("secret.png"), 32, 32);
+
+    let mut omitted_heading = AnnotatedBlock::plain(BlockData::heading(1, "OMITTED TITLE"));
+    omitted_heading.annotations = BlockAnnotations::from_parts(BlockFlags::OMITTED, Vec::new());
+
+    let visible_heading = AnnotatedBlock::plain(BlockData::heading(1, "Public Heading"));
+    let mut omitted_para = AnnotatedBlock::plain(BlockData::text("TOP SECRET DRAFT NOTE"));
+    omitted_para.annotations = BlockAnnotations::from_parts(BlockFlags::OMITTED, Vec::new());
+
+    let mut omitted_img = AnnotatedBlock::plain(BlockData::Image {
+        alt: "Secret pic".to_owned(),
+        path: "secret.png".to_owned(),
+        raw_edit: None,
+    });
+    omitted_img.annotations = BlockAnnotations::from_parts(BlockFlags::OMITTED, Vec::new());
+
+    let visible_para = AnnotatedBlock::plain(BlockData::text("Visible body text."));
+    let visible_img = AnnotatedBlock::plain(BlockData::Image {
+        alt: "Public pic".to_owned(),
+        path: "public.png".to_owned(),
+        raw_edit: None,
+    });
+    let num1 = AnnotatedBlock::plain(BlockData::numbered_item("First visible"));
+    let mut num_omitted = AnnotatedBlock::plain(BlockData::numbered_item("Omitted step"));
+    num_omitted.annotations = BlockAnnotations::from_parts(BlockFlags::OMITTED, Vec::new());
+    let num2 = AnnotatedBlock::plain(BlockData::numbered_item("Second visible"));
+
+    let buf = DocumentBuffer::from_annotated_blocks(vec![
+        omitted_heading,
+        visible_heading,
+        omitted_para,
+        omitted_img,
+        visible_para,
+        visible_img,
+        num1,
+        num_omitted,
+        num2,
+    ]);
+
+    let doc = extract_common_publish_doc(&buf.snapshot(), Some(tmp.path()), "Fallback");
+    assert_eq!(doc.title, "Public Heading");
+    assert!(!doc.text_content.contains("OMITTED TITLE"));
+    assert!(!doc.text_content.contains("TOP SECRET DRAFT NOTE"));
+    assert!(!doc.text_content.contains("Omitted step"));
+    assert!(!doc.markdown.contains("OMITTED TITLE"));
+    assert!(!doc.markdown.contains("TOP SECRET DRAFT NOTE"));
+    assert!(!doc.markdown.contains("secret.png"));
+    assert!(!doc.markdown.contains("Omitted step"));
+    assert!(doc.markdown.contains("Visible body text."));
+    assert!(doc.markdown.contains("public.png"));
+    assert!(doc.markdown.contains("1. First visible"));
+    assert!(doc.markdown.contains("2. Second visible"));
+    assert_eq!(doc.local_images.len(), 1);
+    assert!(doc.local_images[0].ends_with("public.png"));
+}
+
+#[test]
+fn regression_scanned_publication_icon_serializes_as_base64_string_and_round_trips() {
+    let mut pub_entry = make_pub(
+        "p1",
+        "Essay Blog",
+        "https://blog.example.com",
+        PublicationFormat::Leaflet,
+        PathPattern::RkeyOnly,
+    );
+    pub_entry.icon_bytes = Some(vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A]);
+
+    let serialized = serde_json::to_value(&pub_entry).expect("serialize pub");
+    assert!(
+        serialized["icon_bytes"].is_string(),
+        "icon_bytes must serialize as a base64 string, got: {}",
+        serialized["icon_bytes"]
+    );
+    let restored: ScannedPublication =
+        serde_json::from_value(serialized).expect("deserialize pub");
+    assert_eq!(restored.icon_bytes, pub_entry.icon_bytes);
+}
+
+#[test]
+fn regression_inline_markdown_parser_emphasis_links_underline_comments_slug_and_headings() {
+    // 1. Combined emphasis closers without leaking `*`
+    let cases = [
+        ("**bold *italic***", "bold italic"),
+        ("*italic **bold***", "italic bold"),
+        ("***bold italic** italic*", "bold italic italic"),
+        ("***bold italic* bold**", "bold italic bold"),
+    ];
+    for (md, expected_plain) in cases {
+        let buf = DocumentBuffer::from_markdown(md);
+        let doc = extract_common_publish_doc(&buf.snapshot(), None, "Emphasis");
+        let CommonBlock::Paragraph(ft) = &doc.blocks[0] else {
+            panic!("expected paragraph for {md}");
+        };
+        assert_eq!(ft.plaintext, expected_plain, "failed emphasis case {md}");
+        assert!(ft.facets.iter().any(|f| f.kind == FacetKind::Bold), "missing Bold in {md}");
+        assert!(ft.facets.iter().any(|f| f.kind == FacetKind::Italic), "missing Italic in {md}");
+    }
+
+    // 2. Balanced brackets/parens + link title stripping + unsafe link filtering + underline
+    let md = "See [a [b] c](https://en.wikipedia.org/wiki/Rust_(programming_language) \"Wiki\") and [bad](javascript:alert(1)) and [mail](mailto:hi@example.com 'Email') and <u>important</u>.";
+    let buf = DocumentBuffer::from_markdown(md);
+    let doc = extract_common_publish_doc(&buf.snapshot(), None, "Links");
+    let CommonBlock::Paragraph(ft) = &doc.blocks[0] else {
+        panic!("expected paragraph");
+    };
+    assert_eq!(ft.plaintext, "See a [b] c and bad and mail and important.");
+    assert!(ft.facets.iter().any(|f| {
+        f.kind == FacetKind::Link("https://en.wikipedia.org/wiki/Rust_(programming_language)".into())
+            && &ft.plaintext[f.byte_start..f.byte_end] == "a [b] c"
+    }));
+    assert!(ft.facets.iter().any(|f| {
+        f.kind == FacetKind::Link("mailto:hi@example.com".into())
+            && &ft.plaintext[f.byte_start..f.byte_end] == "mail"
+    }));
+    assert!(
+        !ft.facets
+            .iter()
+            .any(|f| matches!(&f.kind, FacetKind::Link(u) if u.starts_with("javascript:"))),
+        "unsafe javascript: URI must not emit a link facet"
+    );
+    assert!(ft.facets.iter().any(|f| {
+        f.kind == FacetKind::Underline && &ft.plaintext[f.byte_start..f.byte_end] == "important"
+    }));
+
+    // Underline maps to `#underline` across Leaflet, Offprint, and Pckt
+    let empty_blobs = UploadedBlobMap::new();
+    for (fmt, ns) in [
+        (PublicationFormat::Leaflet, "pub.leaflet.richtext.facet"),
+        (PublicationFormat::Offprint, "app.offprint.richtext.facet"),
+        (PublicationFormat::Pckt, "blog.pckt.richtext.facet"),
+    ] {
+        let encoded = encode_content_for_format(
+            fmt,
+            &doc,
+            &empty_blobs,
+            "https://pds.example.test",
+            "did:plc:alice",
+        );
+        let serialized = encoded.to_string();
+        assert!(
+            serialized.contains(&format!("{ns}#underline")),
+            "{fmt:?} must encode FacetKind::Underline as {ns}#underline"
+        );
+        assert_wire_facets_valid(&encoded, ns);
+    }
+
+    // 3. Bare URLs stop on Unicode whitespace and CJK punctuation
+    let cjk_buf = DocumentBuffer::from_markdown(
+        "参照 https://example.com/path。次と https://example.org/a\u{3000}本文",
+    );
+    let cjk_doc = extract_common_publish_doc(&cjk_buf.snapshot(), None, "CJK");
+    let CommonBlock::Paragraph(cjk_ft) = &cjk_doc.blocks[0] else {
+        panic!("expected paragraph");
+    };
+    let links: Vec<&str> = cjk_ft
+        .facets
+        .iter()
+        .filter_map(|f| match &f.kind {
+            FacetKind::Link(u) => Some(u.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(links, vec!["https://example.com/path", "https://example.org/a"]);
+
+    // 4. Single-line `<!-- folio:` with trailing text must not swallow the rest of the doc
+    let comment_buf = DocumentBuffer::from_annotated_blocks(vec![
+        AnnotatedBlock::plain(BlockData::text("<!-- folio:note --> Keep this line")),
+        AnnotatedBlock::plain(BlockData::text("Following paragraph stays intact.")),
+    ]);
+    let comment_doc = extract_common_publish_doc(&comment_buf.snapshot(), None, "Comments");
+    assert!(
+        comment_doc.markdown.contains("Following paragraph stays intact."),
+        "single-line closed folio comment must not swallow rest of doc: {:?}",
+        comment_doc.markdown
+    );
+
+    // 5. Slug capped at 80 ASCII chars (no trailing dash) and whitespace-only heading skipped
+    let long_title = "word-".repeat(30);
+    let ws_heading_buf = DocumentBuffer::from_annotated_blocks(vec![
+        AnnotatedBlock::plain(BlockData::heading(2, "   ")),
+        AnnotatedBlock::plain(BlockData::text("Body only.")),
+    ]);
+    let ws_doc = extract_common_publish_doc(&ws_heading_buf.snapshot(), None, &long_title);
+    assert!(ws_doc.slug.len() <= 80, "slug length {} > 80", ws_doc.slug.len());
+    assert!(!ws_doc.slug.ends_with('-'));
+    assert!(
+        !ws_doc
+            .blocks
+            .iter()
+            .any(|b| matches!(b, CommonBlock::Heading { .. })),
+        "whitespace-only heading block must be skipped"
+    );
+}
+
+#[tokio::test]
+async fn regression_scanner_greengale_url_case_rfc3339_and_prefixed_rkey() {
+    // 1. RFC 3339 timezone-aware publishedAt ordering
+    let older_z = make_record(
+        "at://did:plc:alice/site.standard.document/3doc1",
+        json!({
+            "publishedAt": "2026-06-15T12:00:00Z",
+            "content": { "$type": "at.markpub.markdown" }
+        }),
+    );
+    let newer_offset = make_record(
+        "at://did:plc:alice/site.standard.document/3doc2",
+        json!({
+            "publishedAt": "2026-06-15T10:00:00-05:00",
+            "content": { "$type": "pub.leaflet.content" }
+        }),
+    );
+    assert_eq!(
+        infer_publication_format("https://custom.example.com", &[&older_z, &newer_offset], false),
+        (PublicationFormat::Leaflet, false),
+        "10:00-05:00 (15:00Z) is newer than 12:00Z"
+    );
+
+    // 2. PathPattern::PrefixedRkey inferred for /<handle>/<rkey> (GreenGale)
+    let gg_doc1 = make_record(
+        "at://did:plc:alice/site.standard.document/3mbfqhezge25u",
+        json!({ "path": "/alice.bsky.social/3mbfqhezge25u" }),
+    );
+    let gg_doc2 = make_record(
+        "at://did:plc:alice/site.standard.document/3mbfqhezge25v",
+        json!({ "path": "/alice.bsky.social/3mbfqhezge25v" }),
+    );
+    let pattern = infer_path_pattern(&[&gg_doc1, &gg_doc2], PublicationFormat::GreenGale);
+    assert_eq!(
+        pattern,
+        PathPattern::PrefixedRkey {
+            prefix: "/alice.bsky.social".to_owned(),
+        }
+    );
+    assert_eq!(
+        pattern.render("3tid000000001", "ignored-slug"),
+        "/alice.bsky.social/3tid000000001"
+    );
+
+    // 3. Scanner: url-less app.greengale.publication does NOT falsely match unrelated pub,
+    //    preferences.greengale marks GreenGale, and sibling URL matching is case-insensitive on scheme/host
+    let mut rpc = MockAtprotoRpc::new("did:plc:alice");
+    let pub_unrelated = make_record(
+        "at://did:plc:alice/site.standard.publication/3unrel0000001",
+        json!({
+            "name": "Unrelated Static",
+            "url": "https://unrelated.example.org"
+        }),
+    );
+    let pub_prefs_gg = make_record(
+        "at://did:plc:alice/site.standard.publication/3prefs0000001",
+        json!({
+            "name": "Prefs GreenGale",
+            "url": "https://prefs.example.org",
+            "preferences": { "greengale": { "theme": "paper" } }
+        }),
+    );
+    let pub_case_url = make_record(
+        "at://did:plc:alice/site.standard.publication/3case00000001",
+        json!({
+            "name": "Mixed Case",
+            "url": "https://Mixed.Example.COM/Blog/"
+        }),
+    );
+    let gg_no_url = make_record(
+        "at://did:plc:alice/app.greengale.publication/3othergg00001",
+        json!({ "$type": "app.greengale.publication" }),
+    );
+    let sibling_upper_scheme_host = make_record(
+        "at://did:plc:alice/site.standard.document/3casepost0001",
+        json!({
+            "site": "HTTPS://mixed.example.com/Blog",
+            "path": "/hello",
+            "publishedAt": "2026-10-01T00:00:00Z",
+            "content": { "$type": "app.offprint.content" }
+        }),
+    );
+    rpc.add_page(
+        "site.standard.publication",
+        None,
+        vec![pub_unrelated, pub_prefs_gg, pub_case_url],
+        None,
+    );
+    rpc.add_page("app.greengale.publication", None, vec![gg_no_url], None);
+    rpc.add_page(
+        "site.standard.document",
+        None,
+        vec![sibling_upper_scheme_host],
+        None,
+    );
+
+    let scanned = scan_publications(&mut rpc).await.expect("scan");
+    let by_name: BTreeMap<&str, &ScannedPublication> =
+        scanned.iter().map(|p| (p.name.as_str(), p)).collect();
+    assert_eq!(
+        by_name["Unrelated Static"].detected_format,
+        PublicationFormat::Markpub,
+        "url-less app.greengale.publication must not falsely mark unrelated publication as GreenGale"
+    );
+    assert_eq!(
+        by_name["Prefs GreenGale"].detected_format,
+        PublicationFormat::GreenGale,
+        "preferences.greengale must detect GreenGale"
+    );
+    assert_eq!(
+        by_name["Mixed Case"].detected_format,
+        PublicationFormat::Offprint,
+        "scheme/host URL comparison must be case-insensitive"
+    );
 }

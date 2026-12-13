@@ -12,8 +12,10 @@ use folio_core::{
 };
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use url::Url;
 
 const MAX_INLINE_DEPTH: usize = 8;
+const MAX_SLUG_LEN: usize = 80;
 
 /// Extracts a [`CommonPublishDoc`] once from `snapshot` for publishing across any number of
 /// target `standard.site` publications.
@@ -26,6 +28,9 @@ pub fn extract_common_publish_doc(
     let meta = snapshot.document_metadata();
     let mut extractor = DocExtractor::new(doc_dir);
     for block in snapshot.iter_blocks(0..snapshot.block_count()) {
+        if block.omitted {
+            continue;
+        }
         extractor.visit_block(&block.data);
     }
     extractor.flush_list();
@@ -34,7 +39,7 @@ pub fn extract_common_publish_doc(
     let description = resolve_description(meta);
     let tags = resolve_tags(meta);
     let slug = slugify_ascii(&title);
-    let markdown = clean_publish_markdown(&snapshot.to_markdown());
+    let markdown = clean_publish_markdown(&extractor.markdown_blocks.join("\n\n"));
     let text_content = extractor.plain_parts.join("\n\n");
 
     CommonPublishDoc {
@@ -46,6 +51,7 @@ pub fn extract_common_publish_doc(
         text_content,
         blocks: extractor.blocks,
         local_images: extractor.local_images,
+        doc_dir: doc_dir.map(Path::to_path_buf),
     }
 }
 
@@ -59,6 +65,8 @@ struct DocExtractor<'a> {
     doc_dir: Option<&'a Path>,
     blocks: Vec<CommonBlock>,
     plain_parts: Vec<String>,
+    markdown_blocks: Vec<String>,
+    numbered_ordinal: usize,
     local_images: Vec<PathBuf>,
     seen_images: BTreeSet<PathBuf>,
     first_heading_title: Option<String>,
@@ -71,6 +79,8 @@ impl<'a> DocExtractor<'a> {
             doc_dir,
             blocks: Vec::new(),
             plain_parts: Vec::new(),
+            markdown_blocks: Vec::new(),
+            numbered_ordinal: 0,
             local_images: Vec::new(),
             seen_images: BTreeSet::new(),
             first_heading_title: None,
@@ -79,12 +89,39 @@ impl<'a> DocExtractor<'a> {
     }
 
     fn visit_block(&mut self, data: &BlockData) {
+        self.record_markdown_block(data);
         match data {
             BlockData::BulletItem { text } => self.push_bullet_or_task(&text.as_cow()),
             BlockData::NumberedItem { text } => self.push_ordered_item(&text.as_cow()),
             _ => {
                 self.flush_list();
                 self.visit_non_list_block(data);
+            }
+        }
+    }
+
+    fn record_markdown_block(&mut self, data: &BlockData) {
+        if matches!(data, BlockData::NumberedItem { .. }) {
+            self.numbered_ordinal += 1;
+        } else {
+            self.numbered_ordinal = 0;
+        }
+        match data {
+            BlockData::DocumentMetadata(_) => {}
+            BlockData::Text { text } if !text.has_non_whitespace() => {}
+            BlockData::Heading { text, .. } if text.as_cow().trim().is_empty() => {}
+            BlockData::Script { text, .. } | BlockData::BibliographyEntry { text, .. } => {
+                let cow = text.as_cow();
+                if !cow.trim().is_empty() {
+                    self.markdown_blocks.push(cow.into_owned());
+                }
+            }
+            _ => {
+                let mut chunk = String::new();
+                data.write_markdown(self.numbered_ordinal, &mut chunk);
+                if !chunk.trim().is_empty() {
+                    self.markdown_blocks.push(chunk);
+                }
             }
         }
     }
@@ -146,12 +183,13 @@ impl<'a> DocExtractor<'a> {
     fn push_heading(&mut self, level: u8, raw: &str) {
         let faceted = parse_faceted_text(raw);
         let trimmed = faceted.plaintext.trim();
-        if !trimmed.is_empty() {
-            if self.first_heading_title.is_none() {
-                self.first_heading_title = Some(trimmed.to_owned());
-            }
-            self.plain_parts.push(faceted.plaintext.clone());
+        if trimmed.is_empty() {
+            return;
         }
+        if self.first_heading_title.is_none() {
+            self.first_heading_title = Some(trimmed.to_owned());
+        }
+        self.plain_parts.push(faceted.plaintext.clone());
         self.blocks.push(CommonBlock::Heading {
             level: level.clamp(1, 6),
             text: faceted,
@@ -414,7 +452,13 @@ fn slugify_ascii(title: &str) -> String {
     for ch in title.chars() {
         if ch.is_ascii_alphanumeric() {
             if pending_dash && !slug.is_empty() {
+                if slug.len() + 1 >= MAX_SLUG_LEN {
+                    break;
+                }
                 slug.push('-');
+            }
+            if slug.len() >= MAX_SLUG_LEN {
+                break;
             }
             slug.push(ch.to_ascii_lowercase());
             pending_dash = false;
@@ -423,14 +467,15 @@ fn slugify_ascii(title: &str) -> String {
         }
     }
 
-    if slug.is_empty() {
+    let trimmed = slug.trim_end_matches('-');
+    if trimmed.is_empty() {
         "post".to_owned()
     } else {
-        slug
+        trimmed.to_owned()
     }
 }
 
-fn is_remote_url(path: &str) -> bool {
+pub(crate) fn is_remote_url(path: &str) -> bool {
     let bytes = path.as_bytes();
     bytes
         .get(..7)
@@ -440,7 +485,19 @@ fn is_remote_url(path: &str) -> bool {
             .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
 }
 
-fn resolve_local_image_path(raw: &str, doc_dir: Option<&Path>) -> PathBuf {
+fn is_safe_link_uri(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Ok(parsed) = Url::parse(trimmed) else {
+        return false;
+    };
+    match parsed.scheme() {
+        "http" | "https" => parsed.host_str().is_some(),
+        "mailto" => !parsed.path().trim().is_empty(),
+        _ => false,
+    }
+}
+
+pub(crate) fn resolve_local_image_path(raw: &str, doc_dir: Option<&Path>) -> PathBuf {
     let p = Path::new(raw);
     let joined = if p.is_absolute() {
         p.to_path_buf()
@@ -468,8 +525,12 @@ fn clean_publish_markdown(raw_md: &str) -> String {
             continue;
         }
         if in_folio_comment {
-            if trimmed.ends_with("-->") {
+            if let Some(end_idx) = line.find("-->") {
                 in_folio_comment = false;
+                let after = line[end_idx + 3..].trim_start();
+                if !after.is_empty() {
+                    kept_lines.push(after);
+                }
             }
             continue;
         }
@@ -479,7 +540,12 @@ fn clean_publish_markdown(raw_md: &str) -> String {
             continue;
         }
         if trimmed.starts_with("<!-- folio:") {
-            if !trimmed.ends_with("-->") {
+            if let Some(end_idx) = line.find("-->") {
+                let after = line[end_idx + 3..].trim_start();
+                if !after.is_empty() {
+                    kept_lines.push(after);
+                }
+            } else {
                 in_folio_comment = true;
             }
             continue;
@@ -490,7 +556,7 @@ fn clean_publish_markdown(raw_md: &str) -> String {
     collapse_blank_lines(&kept_lines)
 }
 
-fn parse_fence_open(trimmed: &str) -> Option<(u8, usize)> {
+pub(crate) fn parse_fence_open(trimmed: &str) -> Option<(u8, usize)> {
     let first = *trimmed.as_bytes().first()?;
     if first != b'`' && first != b'~' {
         return None;
@@ -499,7 +565,7 @@ fn parse_fence_open(trimmed: &str) -> Option<(u8, usize)> {
     (count >= 3).then_some((first, count))
 }
 
-fn is_fence_close(trimmed: &str, ch: u8, min_len: usize) -> bool {
+pub(crate) fn is_fence_close(trimmed: &str, ch: u8, min_len: usize) -> bool {
     let count = trimmed.bytes().take_while(|&b| b == ch).count();
     count >= min_len && trimmed[count..].trim().is_empty()
 }
@@ -652,15 +718,15 @@ impl FacetBuilder {
             return None;
         }
         let (label_range, url_range, raw_end) = parse_bracket_paren(text, i)?;
-        let url = text[url_range].trim().to_owned();
+        let (dest, _) = split_markdown_dest_and_title(&text[url_range]);
         let start = self.plaintext.len();
         self.parse(&text[label_range], ctx.nested(true));
         let end = self.plaintext.len();
-        if end > start && !url.is_empty() {
+        if end > start && is_safe_link_uri(dest) {
             self.facets.push(CommonFacet {
                 byte_start: start,
                 byte_end: end,
-                kind: FacetKind::Link(url),
+                kind: FacetKind::Link(dest.to_owned()),
             });
         }
         Some(raw_end)
@@ -695,7 +761,16 @@ impl FacetBuilder {
             && open.eq_ignore_ascii_case("<u>")
             && let Some(close_pos) = find_case_insensitive_close_u(text, i + 3)
         {
+            let start = self.plaintext.len();
             self.parse(&text[i + 3..close_pos], ctx.nested(false));
+            let end = self.plaintext.len();
+            if end > start {
+                self.facets.push(CommonFacet {
+                    byte_start: start,
+                    byte_end: end,
+                    kind: FacetKind::Underline,
+                });
+            }
             return Some(close_pos + 4);
         }
         if ctx.inside_link {
@@ -706,8 +781,8 @@ impl FacetBuilder {
         let inner = &rest[..close_rel];
         if inner.is_empty()
             || inner.contains('<')
-            || inner.bytes().any(|b| b.is_ascii_whitespace())
-            || !is_remote_url(inner)
+            || inner.chars().any(char::is_whitespace)
+            || !is_safe_link_uri(inner)
         {
             return None;
         }
@@ -744,18 +819,21 @@ impl FacetBuilder {
         } else {
             7
         };
-        let mut end = i + scheme_len;
-        while end < bytes.len()
-            && !bytes[end].is_ascii_whitespace()
-            && !matches!(bytes[end], b'<' | b'>' | b'"' | b'\'')
-        {
-            end += 1;
+        let mut end = text.len();
+        for (rel, ch) in text[i + scheme_len..].char_indices() {
+            if is_bare_url_stop_char(ch) {
+                end = i + scheme_len + rel;
+                break;
+            }
         }
         let trimmed_end = trim_trailing_url_punct(bytes, i, end);
         if trimmed_end <= i + scheme_len {
             return None;
         }
         let url = &text[i..trimmed_end];
+        if !is_safe_link_uri(url) {
+            return None;
+        }
         let start = self.plaintext.len();
         self.plaintext.push_str(url);
         let plain_end = self.plaintext.len();
@@ -778,12 +856,18 @@ impl FacetBuilder {
         {
             return None;
         }
-        let run_len = count_leading_byte(&bytes[i..], delim).min(3);
+        let total_run = count_leading_byte(&bytes[i..], delim).min(3);
+        let (run_len, close_pos) = (1..=total_run)
+            .rev()
+            .find_map(|candidate| {
+                let content_start = i + candidate;
+                if content_start >= bytes.len() || bytes[content_start].is_ascii_whitespace() {
+                    return None;
+                }
+                find_closing_emphasis(text, bytes, content_start, delim, candidate)
+                    .map(|pos| (candidate, pos))
+            })?;
         let content_start = i + run_len;
-        if content_start >= bytes.len() || bytes[content_start].is_ascii_whitespace() {
-            return None;
-        }
-        let close_pos = find_closing_emphasis(text, bytes, content_start, delim, run_len)?;
         let start = self.plaintext.len();
         self.parse(&text[content_start..close_pos], ctx.nested(false));
         let end = self.plaintext.len();
@@ -848,9 +932,10 @@ const fn facet_kind_rank(kind: &FacetKind) -> u8 {
     match kind {
         FacetKind::Bold => 0,
         FacetKind::Italic => 1,
-        FacetKind::Code => 2,
-        FacetKind::Strikethrough => 3,
-        FacetKind::Link(_) => 4,
+        FacetKind::Underline => 2,
+        FacetKind::Code => 3,
+        FacetKind::Strikethrough => 4,
+        FacetKind::Link(_) => 5,
     }
 }
 
@@ -956,61 +1041,166 @@ fn find_closing_emphasis(
     delim: u8,
     run_len: usize,
 ) -> Option<usize> {
+    let mut inner_open = 0usize;
     scan_inline_skipping_code(text, start, |pos| {
         if bytes[pos] != delim {
             return ScanAction::Advance(1);
         }
         let run = count_leading_byte(&bytes[pos..], delim);
-        let valid_close = pos > start
+        let can_close = pos > start
             && !bytes[pos - 1].is_ascii_whitespace()
             && (delim != b'_'
                 || !text[pos + run..]
                     .chars()
                     .next()
                     .is_some_and(char::is_alphanumeric));
-        if valid_close && run == run_len {
-            ScanAction::Match(pos)
-        } else {
-            ScanAction::Advance(run)
+        let can_open = pos + run < bytes.len()
+            && !bytes[pos + run].is_ascii_whitespace()
+            && (delim != b'_'
+                || pos == start
+                || !text[..pos]
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_alphanumeric));
+
+        if can_close {
+            if run >= inner_open + run_len {
+                return ScanAction::Match(pos + inner_open);
+            }
+            if inner_open > 0 {
+                inner_open = inner_open.saturating_sub(run);
+            }
+            return ScanAction::Advance(run);
         }
+        if can_open {
+            inner_open += run;
+        }
+        ScanAction::Advance(run)
     })
 }
 
 fn find_case_insensitive_close_u(text: &str, start: usize) -> Option<usize> {
     let rest = text.get(start..)?;
-    for j in 0..=rest.len().saturating_sub(4) {
-        if rest
-            .get(j..j + 4)
-            .is_some_and(|s| s.eq_ignore_ascii_case("</u>"))
-        {
-            return (j > 0).then_some(start + j);
-        }
-    }
-    None
+    let rel = rest
+        .as_bytes()
+        .windows(4)
+        .position(|w| w.eq_ignore_ascii_case(b"</u>"))?;
+    (rel > 0).then_some(start + rel)
 }
 
-fn parse_bracket_paren(
+pub(crate) fn parse_bracket_paren(
     text: &str,
     open_bracket: usize,
 ) -> Option<(std::ops::Range<usize>, std::ops::Range<usize>, usize)> {
     let bytes = text.as_bytes();
-    let close_bracket = scan_inline_skipping_code(text, open_bracket + 1, |pos| {
-        if bytes[pos] == b']' {
-            ScanAction::Match(pos)
-        } else {
+    let mut bracket_depth = 0usize;
+    let close_bracket = scan_inline_skipping_code(text, open_bracket + 1, |pos| match bytes[pos] {
+        b'[' => {
+            bracket_depth += 1;
             ScanAction::Advance(1)
         }
+        b']' => {
+            if bracket_depth == 0 {
+                ScanAction::Match(pos)
+            } else {
+                bracket_depth -= 1;
+                ScanAction::Advance(1)
+            }
+        }
+        _ => ScanAction::Advance(1),
     })?;
     if bytes.get(close_bracket + 1) != Some(&b'(') {
         return None;
     }
-    let url_start = close_bracket + 2;
-    let url_end = url_start + text[url_start..].find(')')?;
+    let dest_start = close_bracket + 2;
+    let close_paren = find_matching_close_paren(text, bytes, dest_start)?;
     Some((
         (open_bracket + 1)..close_bracket,
-        url_start..url_end,
-        url_end + 1,
+        dest_start..close_paren,
+        close_paren + 1,
     ))
+}
+
+fn find_matching_close_paren(text: &str, bytes: &[u8], start: usize) -> Option<usize> {
+    let mut pos = start;
+    let mut paren_depth = 0usize;
+    let mut in_quote: Option<u8> = None;
+
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        if b == b'\\' {
+            pos = advance_escaped_byte(text, pos);
+            continue;
+        }
+        if let Some(q) = in_quote {
+            if b == q {
+                in_quote = None;
+            }
+            pos += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' if pos > start && bytes[pos - 1].is_ascii_whitespace() => {
+                in_quote = Some(b);
+            }
+            b'(' => paren_depth += 1,
+            b')' => {
+                if paren_depth == 0 {
+                    return Some(pos);
+                }
+                paren_depth -= 1;
+            }
+            _ => {}
+        }
+        pos += 1;
+    }
+    None
+}
+
+/// Splits Markdown `(dest "optional title")` into `(destination, optional_raw_title)`,
+/// unwrapping `<...>` destinations and stripping trailing `"..."` / `'...'` link titles.
+pub(crate) fn split_markdown_dest_and_title(raw_inner: &str) -> (&str, Option<&str>) {
+    let trimmed = raw_inner.trim();
+    if let Some(after_lt) = trimmed.strip_prefix('<')
+        && let Some(gt) = after_lt.find('>')
+    {
+        let dest = &after_lt[..gt];
+        let rest = after_lt[gt + 1..].trim();
+        let title = (!rest.is_empty()).then_some(rest);
+        return (dest, title);
+    }
+
+    let bytes = trimmed.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b.is_ascii_whitespace() {
+            let tail = trimmed[idx..].trim();
+            if is_quoted_link_title(tail) {
+                return (trimmed[..idx].trim_end(), Some(tail));
+            }
+        }
+    }
+    (trimmed, None)
+}
+
+fn is_quoted_link_title(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 2
+        && ((bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
+            || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\''))
+}
+
+fn is_bare_url_stop_char(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(ch, '<' | '>' | '"' | '\'')
+        || matches!(
+            ch as u32,
+            0x2018..=0x201F
+                | 0x3000..=0x303F
+                | 0xFF01..=0xFF0F
+                | 0xFF1A..=0xFF20
+                | 0xFF3B..=0xFF40
+                | 0xFF5B..=0xFF65
+        )
 }
 
 fn trim_trailing_url_punct(bytes: &[u8], start: usize, mut end: usize) -> usize {

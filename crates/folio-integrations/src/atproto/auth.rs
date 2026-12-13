@@ -6,13 +6,15 @@ use crate::atproto::types::{
     AtprotoAccountSession, AtprotoAuthOutcome, AtprotoCredentials, LegacySessionCredentials,
     OAuthSessionCredentials,
 };
+use crate::error::format_http_error;
 use crate::oauth::{DpopKeyPair, LoopbackCallbackListener, PkceChallenge};
 use reqwest::StatusCode;
 use reqwest::header::{CONTENT_TYPE, HeaderMap};
 use serde::Deserialize;
 use serde_json::Value;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
-use url::Url;
+use url::{Host, Url};
 
 /// Default hosted native ATProto OAuth client metadata URL for Folio.
 pub const DEFAULT_ATPROTO_CLIENT_ID: &str = "https://xenolandscapes.com/folio/client-metadata.json";
@@ -74,6 +76,7 @@ pub struct PendingAtprotoOAuth {
     pub dpop_key: DpopKeyPair,
     pub auth_dpop_nonce: Option<String>,
     pub listener: LoopbackCallbackListener,
+    config: AtprotoClientConfig,
 }
 
 /// Resolves a user handle (or DID) to `(did, normalized_handle, pds_url)`.
@@ -82,7 +85,8 @@ pub async fn resolve_handle_and_pds(
     handle_or_did: &str,
     cfg: &AtprotoClientConfig,
 ) -> Result<(String, String, String), IntegrationError> {
-    let trimmed = handle_or_did.trim().trim_start_matches('@').trim();
+    let raw = handle_or_did.trim();
+    let trimmed = raw.strip_prefix('@').unwrap_or(raw).trim();
     if trimmed.is_empty() {
         return Err(IntegrationError::Auth(
             "enter an ATProto handle or DID".into(),
@@ -90,6 +94,7 @@ pub async fn resolve_handle_and_pds(
     }
 
     if trimmed.starts_with("did:") {
+        validate_atproto_did(trimmed)?;
         let did = trimmed.to_owned();
         let doc = fetch_did_document(client, &did, cfg).await?;
         let pds_url = extract_pds_endpoint(&doc)?;
@@ -98,16 +103,158 @@ pub async fn resolve_handle_and_pds(
     }
 
     let handle = trimmed.to_ascii_lowercase();
-    if !handle.contains('.') || handle.contains('/') || handle.chars().any(char::is_whitespace) {
-        return Err(IntegrationError::Auth(format!(
-            "invalid ATProto handle `{handle}`"
-        )));
-    }
+    validate_atproto_handle(&handle)?;
 
     let did = resolve_handle_to_did(client, &handle, cfg).await?;
+    validate_atproto_did(&did)?;
     let doc = fetch_did_document(client, &did, cfg).await?;
+    if !did_doc_claims_handle(&doc, &handle) {
+        return Err(IntegrationError::Auth(format!(
+            "DID document for `{did}` does not bidirectionally claim handle `{handle}`"
+        )));
+    }
     let pds_url = extract_pds_endpoint(&doc)?;
     Ok((did, handle, pds_url))
+}
+
+fn validate_atproto_handle(handle: &str) -> Result<(), IntegrationError> {
+    if is_valid_domain_labels(handle, true) {
+        Ok(())
+    } else {
+        Err(IntegrationError::Auth(format!(
+            "invalid ATProto handle `{handle}`"
+        )))
+    }
+}
+
+fn is_valid_domain_labels(host: &str, require_alpha_tld: bool) -> bool {
+    if host.is_empty() || host.len() > 253 || !host.is_ascii() {
+        return false;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    for &label in &labels {
+        if label.is_empty() || label.len() > 63 {
+            return false;
+        }
+        let bytes = label.as_bytes();
+        if bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
+            return false;
+        }
+        if !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        {
+            return false;
+        }
+    }
+    if require_alpha_tld {
+        let tld = labels[labels.len() - 1];
+        if !tld.as_bytes()[0].is_ascii_alphabetic() {
+            return false;
+        }
+    }
+    true
+}
+
+fn validate_atproto_did(did: &str) -> Result<(), IntegrationError> {
+    if let Some(suffix) = did.strip_prefix("did:plc:") {
+        let valid = !suffix.is_empty()
+            && suffix
+                .bytes()
+                .all(|b| matches!(b, b'a'..=b'z' | b'2'..=b'7'));
+        if valid {
+            return Ok(());
+        }
+        return Err(IntegrationError::Protocol(format!(
+            "invalid did:plc identifier `{did}`"
+        )));
+    }
+    if let Some(host_part) = did.strip_prefix("did:web:") {
+        let _ = parse_did_web_host(did, host_part)?;
+        return Ok(());
+    }
+    Err(IntegrationError::Protocol(format!(
+        "unsupported ATProto DID method `{did}`"
+    )))
+}
+
+fn parse_did_web_host(did: &str, host_part: &str) -> Result<String, IntegrationError> {
+    let forbidden = |ch: char| {
+        matches!(ch, '@' | '?' | '#' | '/' | '\\' | ':') || ch.is_whitespace() || ch.is_control()
+    };
+    if host_part.is_empty() || host_part.chars().any(forbidden) {
+        return Err(IntegrationError::Protocol(format!(
+            "invalid did:web identifier `{did}`"
+        )));
+    }
+    let (raw_host, opt_port) = split_did_web_port(host_part);
+    if raw_host.contains('%') {
+        return Err(IntegrationError::Protocol(format!(
+            "invalid did:web host encoding in `{did}`"
+        )));
+    }
+    let host_ok = is_valid_domain_labels(raw_host, false)
+        || (opt_port.is_some() && raw_host.eq_ignore_ascii_case("localhost"));
+    if !host_ok {
+        return Err(IntegrationError::Protocol(format!(
+            "invalid did:web hostname `{did}`"
+        )));
+    }
+    if let Some(port_str) = opt_port {
+        let port_ok = !port_str.is_empty()
+            && port_str.len() <= 5
+            && port_str.bytes().all(|b| b.is_ascii_digit())
+            && port_str.parse::<u16>().is_ok_and(|p| p > 0);
+        if !port_ok {
+            return Err(IntegrationError::Protocol(format!(
+                "invalid did:web port in `{did}`"
+            )));
+        }
+        Ok(format!("{raw_host}:{port_str}"))
+    } else {
+        Ok(raw_host.to_owned())
+    }
+}
+
+fn split_did_web_port(host_part: &str) -> (&str, Option<&str>) {
+    if let Some((host, port)) = host_part.split_once("%3A") {
+        (host, Some(port))
+    } else if let Some((host, port)) = host_part.split_once("%3a") {
+        (host, Some(port))
+    } else {
+        (host_part, None)
+    }
+}
+
+fn validate_https_or_loopback_url(raw: &str, label: &str) -> Result<String, IntegrationError> {
+    let trimmed = raw.trim();
+    let parsed = Url::parse(trimmed)
+        .map_err(|e| IntegrationError::Protocol(format!("invalid {label} URL: {e}")))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.fragment().is_some() {
+        return Err(IntegrationError::Protocol(format!(
+            "{label} URL must not include credentials or fragment"
+        )));
+    }
+    let scheme_ok = match parsed.scheme() {
+        "https" => parsed.host().is_some(),
+        "http" => matches!(
+            parsed.host(),
+            Some(Host::Ipv4(ip)) if ip == Ipv4Addr::LOCALHOST
+        ) || matches!(
+            parsed.host(),
+            Some(Host::Ipv6(ip)) if ip == Ipv6Addr::LOCALHOST
+        ),
+        _ => false,
+    };
+    if !scheme_ok {
+        return Err(IntegrationError::Protocol(format!(
+            "{label} URL `{trimmed}` must use https (or loopback http for local tests)"
+        )));
+    }
+    Ok(trimmed.to_owned())
 }
 
 async fn resolve_handle_to_did(
@@ -127,7 +274,7 @@ async fn resolve_handle_to_did(
         && let Ok(text) = resp.text().await
         && let Ok(val) = serde_json::from_str::<Value>(&text)
         && let Some(did) = val.get("did").and_then(Value::as_str)
-        && did.starts_with("did:")
+        && validate_atproto_did(did).is_ok()
     {
         return Ok(did.to_owned());
     }
@@ -138,7 +285,7 @@ async fn resolve_handle_to_did(
         && let Ok(text) = resp.text().await
     {
         let candidate = text.trim();
-        if candidate.starts_with("did:") {
+        if validate_atproto_did(candidate).is_ok() {
             return Ok(candidate.to_owned());
         }
     }
@@ -153,19 +300,25 @@ async fn fetch_did_document(
     did: &str,
     cfg: &AtprotoClientConfig,
 ) -> Result<Value, IntegrationError> {
+    validate_atproto_did(did)?;
     let doc_url = if did.starts_with("did:plc:") {
         format!("{}/{did}", cfg.plc_directory_url.trim_end_matches('/'))
     } else if let Some(host_part) = did.strip_prefix("did:web:") {
-        let decoded_host = host_part.replace("%3A", ":").replace("%3a", ":");
-        if decoded_host.is_empty()
-            || decoded_host.contains('/')
-            || decoded_host.chars().any(char::is_whitespace)
+        let decoded_host = parse_did_web_host(did, host_part)?;
+        let candidate = format!("https://{decoded_host}/.well-known/did.json");
+        let parsed = Url::parse(&candidate)
+            .map_err(|e| IntegrationError::Protocol(format!("invalid did:web URL: {e}")))?;
+        if parsed.path() != "/.well-known/did.json"
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
         {
             return Err(IntegrationError::Protocol(format!(
-                "invalid did:web identifier `{did}`"
+                "invalid did:web URL for `{did}`"
             )));
         }
-        format!("https://{decoded_host}/.well-known/did.json")
+        candidate
     } else {
         return Err(IntegrationError::Protocol(format!(
             "unsupported ATProto DID method `{did}`"
@@ -183,12 +336,20 @@ async fn fetch_did_document(
         .await
         .map_err(|e| IntegrationError::Http(format!("reading DID document failed: {e}")))?;
     if !status.is_success() {
-        return Err(IntegrationError::Protocol(format!(
-            "DID document lookup for `{did}` returned {status}"
+        return Err(IntegrationError::Protocol(format_http_error(
+            &format!("DID document lookup for `{did}` failed"),
+            status,
+            text.as_bytes(),
         )));
     }
-    serde_json::from_str(&text)
-        .map_err(|e| IntegrationError::Protocol(format!("invalid DID document JSON: {e}")))
+    let doc: Value = serde_json::from_str(&text)
+        .map_err(|e| IntegrationError::Protocol(format!("invalid DID document JSON: {e}")))?;
+    if doc.get("id").and_then(Value::as_str) != Some(did) {
+        return Err(IntegrationError::Protocol(format!(
+            "DID document `id` did not match expected DID `{did}`"
+        )));
+    }
+    Ok(doc)
 }
 
 fn extract_pds_endpoint(doc: &Value) -> Result<String, IntegrationError> {
@@ -208,16 +369,25 @@ fn extract_pds_endpoint(doc: &Value) -> Result<String, IntegrationError> {
             continue;
         };
         let cleaned = endpoint.trim().trim_end_matches('/');
-        let parsed = Url::parse(cleaned).map_err(|e| {
-            IntegrationError::Protocol(format!("invalid PDS serviceEndpoint URL: {e}"))
-        })?;
-        if matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some() {
+        if validate_https_or_loopback_url(cleaned, "PDS serviceEndpoint").is_ok() {
             return Ok(cleaned.to_owned());
         }
     }
     Err(IntegrationError::Protocol(
-        "DID document does not advertise an `#atproto_pds` service endpoint".into(),
+        "DID document does not advertise a valid `#atproto_pds` service endpoint".into(),
     ))
+}
+
+fn did_doc_claims_handle(doc: &Value, normalized_handle: &str) -> bool {
+    let Some(aliases) = doc.get("alsoKnownAs").and_then(Value::as_array) else {
+        return false;
+    };
+    aliases.iter().any(|entry| {
+        entry
+            .as_str()
+            .and_then(|raw| raw.strip_prefix("at://"))
+            .is_some_and(|claimed| claimed.trim().eq_ignore_ascii_case(normalized_handle))
+    })
 }
 
 fn extract_handle_from_did_doc(doc: &Value) -> Option<String> {
@@ -241,6 +411,8 @@ pub async fn discover_atproto_oauth_servers(
     #[derive(Deserialize)]
     struct ProtectedResourceMeta {
         #[serde(default)]
+        resource: Option<String>,
+        #[serde(default)]
         authorization_servers: Vec<String>,
     }
     #[derive(Deserialize)]
@@ -253,9 +425,21 @@ pub async fn discover_atproto_oauth_servers(
         revocation_endpoint: Option<String>,
     }
 
-    let pds = pds_url.trim().trim_end_matches('/');
+    let pds_validated = validate_https_or_loopback_url(pds_url, "PDS")?;
+    let pds = pds_validated.trim_end_matches('/');
     let pr_url = format!("{pds}/.well-known/oauth-protected-resource");
-    let pr_meta: ProtectedResourceMeta = fetch_json_get(client, &pr_url, "PDS OAuth resource").await?;
+    let pr_meta: ProtectedResourceMeta =
+        fetch_json_get(client, &pr_url, "PDS OAuth resource").await?;
+    let pr_resource = pr_meta
+        .resource
+        .as_deref()
+        .map(|s| s.trim().trim_end_matches('/'));
+    if pr_resource != Some(pds) {
+        return Err(IntegrationError::Protocol(format!(
+            "PDS protected-resource `resource` mismatch: expected `{pds}`, got `{}`",
+            pr_resource.unwrap_or("<missing>")
+        )));
+    }
     let expected_issuer = pr_meta
         .authorization_servers
         .into_iter()
@@ -266,9 +450,11 @@ pub async fn discover_atproto_oauth_servers(
                 "PDS `.well-known/oauth-protected-resource` listed no authorization_servers".into(),
             )
         })?;
+    let _ = validate_https_or_loopback_url(&expected_issuer, "OAuth authorization_server")?;
 
     let as_url = format!("{expected_issuer}/.well-known/oauth-authorization-server");
-    let meta: AuthServerMeta = fetch_json_get(client, &as_url, "OAuth authorization server").await?;
+    let meta: AuthServerMeta =
+        fetch_json_get(client, &as_url, "OAuth authorization server").await?;
     if meta.issuer.trim_end_matches('/') != expected_issuer.trim_end_matches('/') {
         return Err(IntegrationError::Protocol(format!(
             "OAuth authorization server issuer mismatch: expected `{expected_issuer}`, got `{}`",
@@ -276,12 +462,27 @@ pub async fn discover_atproto_oauth_servers(
         )));
     }
 
+    let authorization_endpoint =
+        validate_https_or_loopback_url(&meta.authorization_endpoint, "authorization_endpoint")?;
+    let token_endpoint =
+        validate_https_or_loopback_url(&meta.token_endpoint, "token_endpoint")?;
+    let pushed_authorization_request_endpoint = validate_https_or_loopback_url(
+        &meta.pushed_authorization_request_endpoint,
+        "pushed_authorization_request_endpoint",
+    )?;
+    let revocation_endpoint = match meta.revocation_endpoint.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => {
+            Some(validate_https_or_loopback_url(raw, "revocation_endpoint")?)
+        }
+        _ => None,
+    };
+
     Ok(DiscoveredOAuthServer {
         issuer: meta.issuer,
-        authorization_endpoint: meta.authorization_endpoint,
-        token_endpoint: meta.token_endpoint,
-        pushed_authorization_request_endpoint: meta.pushed_authorization_request_endpoint,
-        revocation_endpoint: meta.revocation_endpoint,
+        authorization_endpoint,
+        token_endpoint,
+        pushed_authorization_request_endpoint,
+        revocation_endpoint,
     })
 }
 
@@ -301,8 +502,10 @@ async fn fetch_json_get<T: serde::de::DeserializeOwned>(
         .await
         .map_err(|e| IntegrationError::Http(format!("reading {label} metadata failed: {e}")))?;
     if !status.is_success() {
-        return Err(IntegrationError::Protocol(format!(
-            "{label} metadata endpoint returned {status}: {text}"
+        return Err(IntegrationError::Protocol(format_http_error(
+            &format!("{label} metadata endpoint failed"),
+            status,
+            text.as_bytes(),
         )));
     }
     serde_json::from_str(&text)
@@ -318,6 +521,36 @@ pub(crate) fn extract_dpop_nonce_header(headers: &HeaderMap) -> Option<String> {
         .map(str::to_owned)
 }
 
+pub(crate) fn www_authenticate_contains_error(headers: &HeaderMap, error_code: &str) -> bool {
+    let needle = error_code.to_ascii_lowercase();
+    let quoted = format!("error=\"{needle}\"");
+    let unquoted = format!("error={needle}");
+
+    headers
+        .get_all("www-authenticate")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|raw| {
+            let lower = raw.to_ascii_lowercase();
+            if lower.contains(&quoted) {
+                return true;
+            }
+            let mut search_from = 0usize;
+            while let Some(rel) = lower[search_from..].find(&unquoted) {
+                let end = search_from + rel + unquoted.len();
+                let boundary_ok = lower[end..]
+                    .bytes()
+                    .next()
+                    .is_none_or(|b| matches!(b, b',' | b';' | b' ' | b'\t'));
+                if boundary_ok {
+                    return true;
+                }
+                search_from = end;
+            }
+            false
+        })
+}
+
 pub(crate) fn is_use_dpop_nonce_error(status: StatusCode, headers: &HeaderMap, body: &[u8]) -> bool {
     if status != StatusCode::BAD_REQUEST && status != StatusCode::UNAUTHORIZED {
         return false;
@@ -327,14 +560,11 @@ pub(crate) fn is_use_dpop_nonce_error(status: StatusCode, headers: &HeaderMap, b
     {
         return true;
     }
-    headers
-        .get("www-authenticate")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|s| s.to_ascii_lowercase().contains("use_dpop_nonce"))
+    www_authenticate_contains_error(headers, "use_dpop_nonce")
 }
 
 /// Posts a URL-encoded form to an ATProto Authorization Server endpoint with an ES256 `DPoP`
-/// proof, retrying once automatically when the server challenges with `use_dpop_nonce`.
+/// proof, retrying once automatically when the server challenges with a fresh `use_dpop_nonce`.
 pub(crate) async fn post_form_with_dpop(
     client: &reqwest::Client,
     endpoint: &str,
@@ -349,7 +579,8 @@ pub(crate) async fn post_form_with_dpop(
     let body = serializer.finish();
 
     for attempt in 0..2 {
-        let proof = dpop_key.sign_proof("POST", endpoint, dpop_nonce.as_deref(), None)?;
+        let prev_nonce = dpop_nonce.clone();
+        let proof = dpop_key.sign_proof("POST", endpoint, prev_nonce.as_deref(), None)?;
         let resp = client
             .post(endpoint)
             .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
@@ -362,6 +593,11 @@ pub(crate) async fn post_form_with_dpop(
         let status = resp.status();
         let headers = resp.headers().clone();
         let new_nonce = extract_dpop_nonce_header(&headers);
+        let nonce_changed = match (&prev_nonce, &new_nonce) {
+            (_, None) => false,
+            (Some(prev), Some(next)) => prev != next,
+            (None, Some(_)) => true,
+        };
         if let Some(ref n) = new_nonce {
             *dpop_nonce = Some(n.clone());
         }
@@ -371,7 +607,7 @@ pub(crate) async fn post_form_with_dpop(
             .map_err(|e| IntegrationError::Http(format!("reading OAuth response failed: {e}")))?;
 
         if attempt == 0
-            && new_nonce.is_some()
+            && nonce_changed
             && is_use_dpop_nonce_error(status, &headers, text.as_bytes())
         {
             continue;
@@ -432,8 +668,10 @@ pub async fn start_atproto_oauth(
     .await?;
 
     if !status.is_success() {
-        return Err(IntegrationError::Auth(format!(
-            "ATProto PAR request failed ({status}): {text}"
+        return Err(IntegrationError::Auth(format_http_error(
+            "ATProto PAR request failed",
+            status,
+            text.as_bytes(),
         )));
     }
 
@@ -463,11 +701,13 @@ pub async fn start_atproto_oauth(
         dpop_key,
         auth_dpop_nonce,
         listener,
+        config: cfg.clone(),
     })
 }
 
-/// Awaits the loopback callback, verifies `state`/`iss`/`sub`, exchanges the code with PKCE +
-/// ES256 DPoP (+ nonce retry), and returns a persistent [`AtprotoAccountSession`].
+/// Awaits the loopback callback, verifies `state`/`iss`/`sub`/`token_type`/`scope` and
+/// re-verifies `sub -> PDS -> issuer`, exchanges the code with PKCE + ES256 DPoP (+ nonce retry),
+/// and returns a persistent [`AtprotoAccountSession`].
 pub async fn complete_atproto_oauth(
     client: &reqwest::Client,
     pending: PendingAtprotoOAuth,
@@ -476,7 +716,7 @@ pub async fn complete_atproto_oauth(
     let PendingAtprotoOAuth {
         handle,
         did,
-        pds_url,
+        pds_url: _,
         client_id,
         redirect_uri,
         authorize_url: _,
@@ -485,6 +725,7 @@ pub async fn complete_atproto_oauth(
         dpop_key,
         mut auth_dpop_nonce,
         listener,
+        config,
     } = pending;
 
     let callback = tokio::task::spawn_blocking(move || listener.wait_for_callback(timeout))
@@ -520,8 +761,10 @@ pub async fn complete_atproto_oauth(
     .await?;
 
     if !status.is_success() {
-        return Err(IntegrationError::Auth(format!(
-            "ATProto OAuth token exchange failed ({status}): {text}"
+        return Err(IntegrationError::Auth(format_http_error(
+            "ATProto OAuth token exchange failed",
+            status,
+            text.as_bytes(),
         )));
     }
 
@@ -533,17 +776,33 @@ pub async fn complete_atproto_oauth(
         sub: String,
         #[serde(default)]
         token_type: Option<String>,
+        #[serde(default)]
+        scope: Option<String>,
     }
     let tok: TokenResponse = serde_json::from_str(&text)
         .map_err(|e| IntegrationError::Protocol(format!("invalid OAuth token JSON: {e}")))?;
 
-    if let Some(ref tt) = tok.token_type
-        && !tt.eq_ignore_ascii_case("dpop")
+    match tok.token_type.as_deref() {
+        Some(tt) if tt.eq_ignore_ascii_case("dpop") => {}
+        Some(tt) => {
+            return Err(IntegrationError::Protocol(format!(
+                "unexpected ATProto OAuth token_type `{tt}` (expected DPoP)"
+            )));
+        }
+        None => {
+            return Err(IntegrationError::Protocol(
+                "ATProto OAuth token response missing required `token_type: DPoP`".into(),
+            ));
+        }
+    }
+    if let Some(ref granted_scope) = tok.scope
+        && !granted_scope.split_whitespace().any(|s| s == "atproto")
     {
-        return Err(IntegrationError::Protocol(format!(
-            "unexpected ATProto OAuth token_type `{tt}` (expected DPoP)"
+        return Err(IntegrationError::Auth(format!(
+            "ATProto OAuth token scope `{granted_scope}` does not include required `atproto`"
         )));
     }
+    validate_atproto_did(&tok.sub)?;
     if tok.sub != did {
         return Err(IntegrationError::Auth(format!(
             "OAuth token subject `{}` did not match expected DID `{did}`",
@@ -551,10 +810,13 @@ pub async fn complete_atproto_oauth(
         )));
     }
 
+    let verified_pds =
+        Box::pin(verify_subject_pds_issuer(client, &tok.sub, &server.issuer, &config)).await?;
+
     Ok(AtprotoAccountSession {
         did,
         handle,
-        pds_url,
+        pds_url: verified_pds,
         credentials: AtprotoCredentials::OAuth(OAuthSessionCredentials {
             client_id,
             issuer: server.issuer,
@@ -568,6 +830,24 @@ pub async fn complete_atproto_oauth(
         }),
         publications: Vec::new(),
     })
+}
+
+async fn verify_subject_pds_issuer(
+    client: &reqwest::Client,
+    sub_did: &str,
+    expected_issuer: &str,
+    cfg: &AtprotoClientConfig,
+) -> Result<String, IntegrationError> {
+    let doc = Box::pin(fetch_did_document(client, sub_did, cfg)).await?;
+    let pds_url = extract_pds_endpoint(&doc)?;
+    let discovered = Box::pin(discover_atproto_oauth_servers(client, &pds_url)).await?;
+    if discovered.issuer.trim_end_matches('/') != expected_issuer.trim_end_matches('/') {
+        return Err(IntegrationError::Auth(format!(
+            "re-verified issuer `{}` for `{sub_did}` did not match `{expected_issuer}`",
+            discovered.issuer
+        )));
+    }
+    Ok(pds_url)
 }
 
 /// Authenticates via legacy `com.atproto.server.createSession` (app password or main password
@@ -633,8 +913,10 @@ pub async fn create_legacy_session(
                 message,
             });
         }
-        return Err(IntegrationError::Auth(format!(
-            "ATProto createSession rejected credentials ({status}): {text}"
+        return Err(IntegrationError::Auth(format_http_error(
+            "ATProto createSession rejected credentials",
+            status,
+            text.as_bytes(),
         )));
     }
 
@@ -649,6 +931,13 @@ pub async fn create_legacy_session(
     }
     let parsed: CreateSessionResp = serde_json::from_str(&text)
         .map_err(|e| IntegrationError::Protocol(format!("invalid createSession JSON: {e}")))?;
+
+    if parsed.did != resolved_did {
+        return Err(IntegrationError::Auth(format!(
+            "createSession returned DID `{}` which did not match resolved DID `{resolved_did}`",
+            parsed.did
+        )));
+    }
 
     Ok(AtprotoAuthOutcome::Authenticated(Box::new(
         AtprotoAccountSession {

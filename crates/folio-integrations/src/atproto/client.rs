@@ -4,11 +4,13 @@
 use crate::IntegrationError;
 use crate::atproto::auth::{
     extract_dpop_nonce_header, is_use_dpop_nonce_error, post_form_with_dpop,
+    www_authenticate_contains_error,
 };
 use crate::atproto::types::{
     AtprotoAccountSession, AtprotoCredentials, AtprotoRpc, BlobRef, LegacySessionCredentials,
-    ListedRecord, OAuthSessionCredentials, RecordListPage, RecordWriteReceipt,
+    ListedRecord, MAX_ICON_BYTES, OAuthSessionCredentials, RecordListPage, RecordWriteReceipt,
 };
+use crate::error::format_http_error;
 use crate::oauth::DpopKeyPair;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap};
 use reqwest::{Method, StatusCode};
@@ -20,6 +22,7 @@ use url::Url;
 pub struct AtprotoClient<'a> {
     http: &'a reqwest::Client,
     session: &'a mut AtprotoAccountSession,
+    credentials_dirty: bool,
 }
 
 struct XrpcRequest<'a> {
@@ -27,13 +30,18 @@ struct XrpcRequest<'a> {
     url: Url,
     content_type: Option<&'a str>,
     body: Option<&'a [u8]>,
+    max_response_bytes: Option<usize>,
 }
 
 impl<'a> AtprotoClient<'a> {
     /// Creates an authenticated XRPC client mutably borrowing `session` so rotated tokens and
     /// DPoP nonces persist across requests.
     pub fn new(http: &'a reqwest::Client, session: &'a mut AtprotoAccountSession) -> Self {
-        Self { http, session }
+        Self {
+            http,
+            session,
+            credentials_dirty: false,
+        }
     }
 
     /// Returns a shared reference to the underlying HTTP client.
@@ -48,6 +56,17 @@ impl<'a> AtprotoClient<'a> {
         self.session
     }
 
+    /// Returns `true` when token refresh rotation or DPoP nonce updates mutated the session.
+    #[must_use]
+    pub fn is_credentials_dirty(&self) -> bool {
+        self.credentials_dirty
+    }
+
+    /// Returns and clears the dirty flag indicating that callers must persist `session` to disk.
+    pub fn take_credentials_dirty(&mut self) -> bool {
+        std::mem::replace(&mut self.credentials_dirty, false)
+    }
+
     fn xrpc_url(&self, nsid: &str) -> Result<Url, IntegrationError> {
         let base = self.session.pds_url.trim_end_matches('/');
         Url::parse(&format!("{base}/xrpc/{nsid}"))
@@ -56,11 +75,15 @@ impl<'a> AtprotoClient<'a> {
 
     async fn send_authenticated(&mut self, req: XrpcRequest<'_>) -> Result<Vec<u8>, IntegrationError> {
         let http = self.http;
+        let expected_did = self.session.did.clone();
         let pds_url = self.session.pds_url.clone();
+        let dirty = &mut self.credentials_dirty;
         match &mut self.session.credentials {
-            AtprotoCredentials::OAuth(oauth) => Box::pin(send_oauth_xrpc(http, oauth, &req)).await,
+            AtprotoCredentials::OAuth(oauth) => {
+                Box::pin(send_oauth_xrpc(http, &expected_did, oauth, &req, dirty)).await
+            }
             AtprotoCredentials::Legacy(legacy) => {
-                Box::pin(send_legacy_xrpc(http, &pds_url, legacy, &req)).await
+                Box::pin(send_legacy_xrpc(http, &pds_url, legacy, &req, dirty)).await
             }
         }
     }
@@ -69,6 +92,10 @@ impl<'a> AtprotoClient<'a> {
 impl AtprotoRpc for AtprotoClient<'_> {
     fn did(&self) -> &str {
         &self.session.did
+    }
+
+    fn pds_url(&self) -> &str {
+        &self.session.pds_url
     }
 
     async fn list_records(
@@ -93,6 +120,7 @@ impl AtprotoRpc for AtprotoClient<'_> {
                 url,
                 content_type: None,
                 body: None,
+                max_response_bytes: None,
             })
             .await?;
 
@@ -121,6 +149,7 @@ impl AtprotoRpc for AtprotoClient<'_> {
             url,
             content_type: None,
             body: None,
+            max_response_bytes: Some(MAX_ICON_BYTES),
         })
         .await
     }
@@ -137,6 +166,7 @@ impl AtprotoRpc for AtprotoClient<'_> {
                 url,
                 content_type: Some(mime_type),
                 body: Some(&bytes),
+                max_response_bytes: None,
             })
             .await?;
 
@@ -173,6 +203,7 @@ impl AtprotoRpc for AtprotoClient<'_> {
                 url,
                 content_type: Some("application/json"),
                 body: Some(&body),
+                max_response_bytes: None,
             })
             .await?;
 
@@ -201,6 +232,7 @@ impl AtprotoRpc for AtprotoClient<'_> {
                 url,
                 content_type: Some("application/json"),
                 body: Some(&body),
+                max_response_bytes: None,
             })
             .await?;
 
@@ -211,18 +243,21 @@ impl AtprotoRpc for AtprotoClient<'_> {
 
 async fn send_oauth_xrpc(
     http: &reqwest::Client,
+    expected_did: &str,
     oauth: &mut OAuthSessionCredentials,
     req: &XrpcRequest<'_>,
+    credentials_dirty: &mut bool,
 ) -> Result<Vec<u8>, IntegrationError> {
     let dpop_key = DpopKeyPair::from_pkcs8_b64(&oauth.dpop_pkcs8_b64)?;
     let mut nonce_retries = 0u8;
     let mut refreshed = false;
 
     loop {
+        let prev_nonce = oauth.pds_dpop_nonce.clone();
         let proof = dpop_key.sign_proof(
             req.method.as_str(),
             req.url.as_str(),
-            oauth.pds_dpop_nonce.as_deref(),
+            prev_nonce.as_deref(),
             Some(&oauth.access_token),
         )?;
         let auth_value = format!("DPoP {}", oauth.access_token);
@@ -230,14 +265,22 @@ async fn send_oauth_xrpc(
             execute_raw_request(http, req, &auth_value, Some(&proof)).await?;
 
         let new_nonce = extract_dpop_nonce_header(&headers);
-        if let Some(ref n) = new_nonce {
+        let nonce_changed = match (&prev_nonce, &new_nonce) {
+            (_, None) => false,
+            (Some(prev), Some(next)) => prev != next,
+            (None, Some(_)) => true,
+        };
+        if let Some(ref n) = new_nonce
+            && nonce_changed
+        {
             oauth.pds_dpop_nonce = Some(n.clone());
+            *credentials_dirty = true;
         }
 
         if status.is_success() {
             return Ok(bytes);
         }
-        if new_nonce.is_some()
+        if nonce_changed
             && nonce_retries == 0
             && is_use_dpop_nonce_error(status, &headers, &bytes)
         {
@@ -247,7 +290,14 @@ async fn send_oauth_xrpc(
         if !refreshed && is_expired_token_error(status, &headers, &bytes) {
             refreshed = true;
             nonce_retries = 0;
-            Box::pin(refresh_oauth_session(http, oauth, &dpop_key)).await?;
+            Box::pin(refresh_oauth_session(
+                http,
+                expected_did,
+                oauth,
+                &dpop_key,
+                credentials_dirty,
+            ))
+            .await?;
             continue;
         }
         return Err(http_status_error(status, &bytes));
@@ -256,8 +306,10 @@ async fn send_oauth_xrpc(
 
 async fn refresh_oauth_session(
     http: &reqwest::Client,
+    expected_did: &str,
     oauth: &mut OAuthSessionCredentials,
     dpop_key: &DpopKeyPair,
+    credentials_dirty: &mut bool,
 ) -> Result<(), IntegrationError> {
     let refresh_token = oauth
         .refresh_token
@@ -269,23 +321,30 @@ async fn refresh_oauth_session(
             )
         })?;
 
+    let prev_auth_nonce = oauth.auth_dpop_nonce.clone();
     let form = [
         ("grant_type", "refresh_token"),
         ("client_id", oauth.client_id.as_str()),
         ("refresh_token", refresh_token.as_str()),
     ];
-    let (status, text) = post_form_with_dpop(
+    let post_res = post_form_with_dpop(
         http,
         &oauth.token_endpoint,
         &form,
         dpop_key,
         &mut oauth.auth_dpop_nonce,
     )
-    .await?;
+    .await;
+    if oauth.auth_dpop_nonce != prev_auth_nonce {
+        *credentials_dirty = true;
+    }
+    let (status, text) = post_res?;
 
     if !status.is_success() {
-        return Err(IntegrationError::Auth(format!(
-            "ATProto OAuth token refresh failed ({status}): {text}"
+        return Err(IntegrationError::Auth(format_http_error(
+            "ATProto OAuth token refresh failed",
+            status,
+            text.as_bytes(),
         )));
     }
 
@@ -294,13 +353,35 @@ async fn refresh_oauth_session(
         access_token: String,
         #[serde(default)]
         refresh_token: Option<String>,
+        #[serde(default)]
+        sub: Option<String>,
+        #[serde(default)]
+        token_type: Option<String>,
     }
     let parsed: RefreshResp = serde_json::from_str(&text)
         .map_err(|e| IntegrationError::Protocol(format!("invalid OAuth refresh JSON: {e}")))?;
+    if !parsed
+        .token_type
+        .as_deref()
+        .is_some_and(|tt| tt.eq_ignore_ascii_case("dpop"))
+    {
+        return Err(IntegrationError::Protocol(
+            "ATProto OAuth refresh response missing or non-DPoP `token_type`".into(),
+        ));
+    }
+    if let Some(ref sub) = parsed.sub
+        && sub != expected_did
+    {
+        return Err(IntegrationError::Auth(format!(
+            "ATProto OAuth refresh `sub` `{sub}` did not match session DID `{expected_did}`"
+        )));
+    }
+
     oauth.access_token = parsed.access_token;
     if let Some(rt) = parsed.refresh_token.filter(|s| !s.is_empty()) {
         oauth.refresh_token = Some(rt);
     }
+    *credentials_dirty = true;
     Ok(())
 }
 
@@ -309,6 +390,7 @@ async fn send_legacy_xrpc(
     pds_url: &str,
     legacy: &mut LegacySessionCredentials,
     req: &XrpcRequest<'_>,
+    credentials_dirty: &mut bool,
 ) -> Result<Vec<u8>, IntegrationError> {
     let auth_value = format!("Bearer {}", legacy.access_jwt);
     let (status, headers, bytes) = execute_raw_request(http, req, &auth_value, None).await?;
@@ -319,7 +401,7 @@ async fn send_legacy_xrpc(
         return Err(http_status_error(status, &bytes));
     }
 
-    Box::pin(refresh_legacy_session(http, pds_url, legacy)).await?;
+    Box::pin(refresh_legacy_session(http, pds_url, legacy, credentials_dirty)).await?;
 
     let retry_auth = format!("Bearer {}", legacy.access_jwt);
     let (retry_status, _, retry_bytes) = execute_raw_request(http, req, &retry_auth, None).await?;
@@ -333,6 +415,7 @@ async fn refresh_legacy_session(
     http: &reqwest::Client,
     pds_url: &str,
     legacy: &mut LegacySessionCredentials,
+    credentials_dirty: &mut bool,
 ) -> Result<(), IntegrationError> {
     let url = format!(
         "{}/xrpc/com.atproto.server.refreshSession",
@@ -351,8 +434,10 @@ async fn refresh_legacy_session(
         .await
         .map_err(|e| IntegrationError::Http(format!("reading refreshSession response failed: {e}")))?;
     if !status.is_success() {
-        return Err(IntegrationError::Auth(format!(
-            "ATProto refreshSession failed ({status}): {text}"
+        return Err(IntegrationError::Auth(format_http_error(
+            "ATProto refreshSession failed",
+            status,
+            text.as_bytes(),
         )));
     }
 
@@ -367,6 +452,7 @@ async fn refresh_legacy_session(
         .map_err(|e| IntegrationError::Protocol(format!("invalid refreshSession JSON: {e}")))?;
     legacy.access_jwt = parsed.access_jwt;
     legacy.refresh_jwt = parsed.refresh_jwt;
+    *credentials_dirty = true;
     Ok(())
 }
 
@@ -395,32 +481,66 @@ async fn execute_raw_request(
         .map_err(|e| IntegrationError::Http(format!("ATProto XRPC request failed: {e}")))?;
     let status = resp.status();
     let headers = resp.headers().clone();
-    let bytes = resp
-        .bytes()
+    let bytes = match req.max_response_bytes {
+        Some(limit) => read_bounded_body(resp, limit).await?,
+        None => resp
+            .bytes()
+            .await
+            .map_err(|e| IntegrationError::Http(format!("reading ATProto XRPC body failed: {e}")))?
+            .to_vec(),
+    };
+    Ok((status, headers, bytes))
+}
+
+async fn read_bounded_body(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, IntegrationError> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(IntegrationError::Protocol(format!(
+            "ATProto response exceeded {max_bytes}-byte limit (Content-Length: {len})"
+        )));
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
         .await
-        .map_err(|e| IntegrationError::Http(format!("reading ATProto XRPC body failed: {e}")))?;
-    Ok((status, headers, bytes.to_vec()))
+        .map_err(|e| IntegrationError::Http(format!("reading ATProto XRPC stream failed: {e}")))?
+    {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(IntegrationError::Protocol(format!(
+                "ATProto response body exceeded {max_bytes}-byte limit"
+            )));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
 }
 
 fn is_expired_token_error(status: StatusCode, headers: &HeaderMap, body: &[u8]) -> bool {
     if is_use_dpop_nonce_error(status, headers, body) {
         return false;
     }
-    if status == StatusCode::UNAUTHORIZED {
+    if status != StatusCode::UNAUTHORIZED && status != StatusCode::BAD_REQUEST {
+        return false;
+    }
+    if status == StatusCode::UNAUTHORIZED
+        && www_authenticate_contains_error(headers, "invalid_token")
+    {
         return true;
     }
-    if status == StatusCode::BAD_REQUEST
-        && let Ok(val) = serde_json::from_slice::<Value>(body)
+    if let Ok(val) = serde_json::from_slice::<Value>(body)
         && let Some(err) = val.get("error").and_then(Value::as_str)
     {
-        return matches!(err, "ExpiredToken" | "InvalidToken");
+        return matches!(err, "ExpiredToken" | "InvalidToken" | "invalid_token");
     }
     false
 }
 
 fn http_status_error(status: StatusCode, body: &[u8]) -> IntegrationError {
-    let snippet = String::from_utf8_lossy(body);
-    let msg = format!("ATProto PDS returned {status}: {snippet}");
+    let msg = format_http_error("ATProto PDS request failed", status, body);
     if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
         IntegrationError::Auth(msg)
     } else {

@@ -1,6 +1,10 @@
 //! Thin secondary format drivers turning [`CommonPublishDoc`] + [`UploadedBlobMap`] into
 //! wire-format JSON for Leaflet, Offprint, Pckt, GreenGale, and Markpub.
 
+use crate::atproto::common_doc::{
+    is_fence_close, is_remote_url, parse_bracket_paren, parse_fence_open, resolve_local_image_path,
+    split_markdown_dest_and_title,
+};
 use crate::atproto::types::{
     CommonBlock, CommonFacet, CommonListItem, CommonPublishDoc, FacetKind, FacetedText,
     ImageSource, PublicationFormat, RecordWriteReceipt, UploadedBlobInfo, UploadedBlobMap,
@@ -19,13 +23,27 @@ pub fn encode_content_for_format(
     format: PublicationFormat,
     doc: &CommonPublishDoc,
     blobs: &UploadedBlobMap,
+    pds_url: &str,
+    did: &str,
 ) -> Value {
     match format {
         PublicationFormat::Leaflet => encode_leaflet_content(doc, blobs),
         PublicationFormat::Offprint => encode_offprint_content(doc, blobs),
         PublicationFormat::Pckt => encode_pckt_content(doc, blobs),
-        PublicationFormat::GreenGale | PublicationFormat::Markpub => encode_markpub_content(doc),
+        PublicationFormat::GreenGale | PublicationFormat::Markpub => {
+            encode_markpub_content(doc, blobs, pds_url, did)
+        }
     }
+}
+
+/// Parameters for assembling one `app.greengale.document` record payload.
+#[derive(Debug, Clone)]
+pub struct GreenGaleDocumentBuildArgs<'a> {
+    pub publication_url: &'a str,
+    pub path: &'a str,
+    pub published_at: &'a str,
+    pub pds_url: &'a str,
+    pub did: &'a str,
 }
 
 /// Builds the companion `app.greengale.document` record JSON for GreenGale dual-publishing.
@@ -33,13 +51,20 @@ pub fn encode_content_for_format(
 pub fn build_greengale_document_record(
     doc: &CommonPublishDoc,
     blobs: &UploadedBlobMap,
-    published_at: &str,
+    args: &GreenGaleDocumentBuildArgs<'_>,
 ) -> Value {
+    let rewritten_md = rewrite_markdown_local_images(doc, blobs, args.pds_url, args.did);
+
     let mut record = Map::new();
     record.insert("$type".to_owned(), json!("app.greengale.document"));
+    record.insert(
+        "url".to_owned(),
+        json!(args.publication_url.trim().trim_end_matches('/')),
+    );
+    record.insert("path".to_owned(), json!(normalize_document_path(args.path)));
     record.insert("title".to_owned(), json!(doc.title));
-    record.insert("content".to_owned(), json!(doc.markdown));
-    record.insert("publishedAt".to_owned(), json!(published_at));
+    record.insert("content".to_owned(), json!(rewritten_md));
+    record.insert("publishedAt".to_owned(), json!(args.published_at));
     record.insert("visibility".to_owned(), json!("public"));
 
     if let Some(subtitle) = doc
@@ -62,15 +87,26 @@ pub fn build_greengale_document_record(
     Value::Object(record)
 }
 
+/// Target content format for one `site.standard.document` record.
+#[derive(Debug, Clone, Copy)]
+pub enum StandardContentTarget<'a> {
+    Leaflet,
+    Offprint,
+    Pckt,
+    Markpub,
+    GreenGale(&'a RecordWriteReceipt),
+}
+
 /// Parameters for assembling one `site.standard.document` record payload.
 #[derive(Debug, Clone)]
 pub struct StandardDocumentBuildArgs<'a> {
     pub publication_uri: &'a str,
     pub path: &'a str,
-    pub format: PublicationFormat,
+    pub target: StandardContentTarget<'a>,
     pub published_at: &'a str,
     pub updated_at: Option<&'a str>,
-    pub greengale_receipt: Option<&'a RecordWriteReceipt>,
+    pub pds_url: &'a str,
+    pub did: &'a str,
 }
 
 /// Builds a complete `site.standard.document` record JSON value ready for `createRecord`/`putRecord`.
@@ -80,20 +116,33 @@ pub fn build_standard_document_record(
     blobs: &UploadedBlobMap,
     args: &StandardDocumentBuildArgs<'_>,
 ) -> Value {
-    let content = match (args.format, args.greengale_receipt) {
-        (PublicationFormat::GreenGale, Some(receipt)) => json!({
+    let content = match args.target {
+        StandardContentTarget::GreenGale(receipt) => json!({
             "$type": "app.greengale.document#contentRef",
             "uri": receipt.uri,
-            "cid": receipt.cid,
         }),
-        _ => encode_content_for_format(args.format, doc, blobs),
+        StandardContentTarget::Leaflet => {
+            encode_content_for_format(PublicationFormat::Leaflet, doc, blobs, args.pds_url, args.did)
+        }
+        StandardContentTarget::Offprint => {
+            encode_content_for_format(PublicationFormat::Offprint, doc, blobs, args.pds_url, args.did)
+        }
+        StandardContentTarget::Pckt => {
+            encode_content_for_format(PublicationFormat::Pckt, doc, blobs, args.pds_url, args.did)
+        }
+        StandardContentTarget::Markpub => {
+            encode_content_for_format(PublicationFormat::Markpub, doc, blobs, args.pds_url, args.did)
+        }
     };
 
     let mut record = Map::new();
     record.insert("$type".to_owned(), json!("site.standard.document"));
-    record.insert("site".to_owned(), json!(args.publication_uri));
+    record.insert(
+        "site".to_owned(),
+        json!(args.publication_uri.trim().trim_end_matches('/')),
+    );
     record.insert("title".to_owned(), json!(doc.title));
-    record.insert("path".to_owned(), json!(args.path));
+    record.insert("path".to_owned(), json!(normalize_document_path(args.path)));
     record.insert("publishedAt".to_owned(), json!(args.published_at));
     record.insert("textContent".to_owned(), json!(doc.text_content));
     record.insert("content".to_owned(), content);
@@ -118,6 +167,17 @@ pub fn build_standard_document_record(
     }
 
     Value::Object(record)
+}
+
+fn normalize_document_path(path: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        "/".to_owned()
+    } else if trimmed.starts_with('/') {
+        trimmed.to_owned()
+    } else {
+        format!("/{trimmed}")
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -160,6 +220,7 @@ fn encode_facet_feature(kind: &FacetKind, facet_ns: &str) -> Value {
     match kind {
         FacetKind::Bold => json!({ "$type": format!("{facet_ns}#bold") }),
         FacetKind::Italic => json!({ "$type": format!("{facet_ns}#italic") }),
+        FacetKind::Underline => json!({ "$type": format!("{facet_ns}#underline") }),
         FacetKind::Code => json!({ "$type": format!("{facet_ns}#code") }),
         FacetKind::Strikethrough => json!({ "$type": format!("{facet_ns}#strikethrough") }),
         FacetKind::Link(uri) => json!({
@@ -337,7 +398,7 @@ fn encode_leaflet_block(block: &CommonBlock, blobs: &UploadedBlobMap) -> Option<
         })),
         CommonBlock::OrderedList { start, items } => Some(json!({
             "$type": "pub.leaflet.blocks.orderedList",
-            "startIndex": start,
+            "startIndex": (*start).max(1),
             "children": encode_list_items(items, &ListItemStyle {
                 item_type: "pub.leaflet.blocks.orderedList#listItem",
                 text_block_type: "pub.leaflet.blocks.text",
@@ -399,7 +460,7 @@ fn encode_offprint_block(block: &CommonBlock, blobs: &UploadedBlobMap) -> Option
         )),
         CommonBlock::Heading { level, text } => Some(encode_heading_block(
             "app.offprint.block.heading",
-            *level,
+            (*level).clamp(1, 3),
             text,
             OFFPRINT_FACET_NS,
         )),
@@ -425,7 +486,7 @@ fn encode_offprint_block(block: &CommonBlock, blobs: &UploadedBlobMap) -> Option
         })),
         CommonBlock::OrderedList { start, items } => Some(json!({
             "$type": "app.offprint.block.orderedList",
-            "start": start,
+            "start": (*start).max(1),
             "children": encode_list_items(items, &ListItemStyle {
                 item_type: "app.offprint.block.orderedList#listItem",
                 text_block_type: "app.offprint.block.text",
@@ -464,7 +525,7 @@ fn encode_offprint_block(block: &CommonBlock, blobs: &UploadedBlobMap) -> Option
             let uploaded = blobs.get(path)?;
             Some(json!({
                 "$type": "app.offprint.block.image",
-                "blob": uploaded.blob,
+                "image": uploaded.blob,
                 "alt": alt,
                 "aspectRatio": aspect_ratio_json(uploaded),
             }))
@@ -523,7 +584,7 @@ fn encode_pckt_block(block: &CommonBlock, blobs: &UploadedBlobMap) -> Option<Val
         })),
         CommonBlock::OrderedList { start, items } => Some(json!({
             "$type": "blog.pckt.block.orderedList",
-            "attrs": { "order": start },
+            "start": (*start).max(1),
             "content": encode_list_items(items, &ListItemStyle {
                 item_type: "blog.pckt.block.listItem",
                 text_block_type: "blog.pckt.block.text",
@@ -612,7 +673,6 @@ fn collect_greengale_blobs(doc: &CommonPublishDoc, blobs: &UploadedBlobMap) -> V
         let mut entry = Map::new();
         entry.insert("blobref".to_owned(), json!(uploaded.blob));
         entry.insert("name".to_owned(), json!(name));
-        entry.insert("encoding".to_owned(), json!(uploaded.blob.mime_type));
         if let Some(&alt) = alt_by_path.get(path.as_path()) {
             entry.insert("alt".to_owned(), json!(alt));
         }
@@ -621,13 +681,147 @@ fn collect_greengale_blobs(doc: &CommonPublishDoc, blobs: &UploadedBlobMap) -> V
     entries
 }
 
-fn encode_markpub_content(doc: &CommonPublishDoc) -> Value {
+fn encode_markpub_content(
+    doc: &CommonPublishDoc,
+    blobs: &UploadedBlobMap,
+    pds_url: &str,
+    did: &str,
+) -> Value {
+    let rewritten_md = rewrite_markdown_local_images(doc, blobs, pds_url, did);
     json!({
         "$type": "at.markpub.markdown",
         "flavor": "gfm",
         "text": {
             "$type": "at.markpub.text",
-            "markdown": doc.markdown,
+            "markdown": rewritten_md,
         },
     })
+}
+
+fn rewrite_markdown_local_images(
+    doc: &CommonPublishDoc,
+    blobs: &UploadedBlobMap,
+    pds_url: &str,
+    did: &str,
+) -> String {
+    let pds_base = pds_url.trim().trim_end_matches('/');
+    let did_trimmed = did.trim();
+    if blobs.is_empty() || pds_base.is_empty() || did_trimmed.is_empty() {
+        return doc.markdown.clone();
+    }
+
+    let mut out = String::with_capacity(doc.markdown.len() + 128);
+    let mut fence: Option<(u8, usize)> = None;
+    for (idx, line) in doc.markdown.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let trimmed = line.trim();
+        if let Some((ch, len)) = fence {
+            out.push_str(line);
+            if is_fence_close(trimmed, ch, len) {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(opened) = parse_fence_open(trimmed) {
+            fence = Some(opened);
+            out.push_str(line);
+            continue;
+        }
+        rewrite_markdown_line_images(
+            line,
+            doc.doc_dir.as_deref(),
+            blobs,
+            (pds_base, did_trimmed),
+            &mut out,
+        );
+    }
+    out
+}
+
+fn rewrite_markdown_line_images(
+    line: &str,
+    doc_dir: Option<&Path>,
+    blobs: &UploadedBlobMap,
+    blob_origin: (&str, &str),
+    out: &mut String,
+) {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            let next_start = i + 1;
+            let step = line
+                .get(next_start..)
+                .and_then(|r| r.chars().next())
+                .map_or(0, char::len_utf8);
+            let end = next_start + step;
+            out.push_str(&line[i..end]);
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'`' {
+            let ticks = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            let end = find_closing_backticks(bytes, i + ticks, ticks).unwrap_or(i + ticks);
+            out.push_str(&line[i..end]);
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'!'
+            && bytes.get(i + 1) == Some(&b'[')
+            && let Some((alt_range, inner_range, raw_end)) = parse_bracket_paren(line, i + 1)
+            && let Some(rewritten) =
+                try_rewrite_image_dest(&line[inner_range], doc_dir, blobs, blob_origin)
+        {
+            out.push_str("![");
+            out.push_str(&line[alt_range]);
+            out.push_str("](");
+            out.push_str(&rewritten);
+            out.push(')');
+            i = raw_end;
+            continue;
+        }
+        let ch = line[i..].chars().next().expect("valid UTF-8 char");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+}
+
+fn try_rewrite_image_dest(
+    raw_inner: &str,
+    doc_dir: Option<&Path>,
+    blobs: &UploadedBlobMap,
+    (pds_base, did): (&str, &str),
+) -> Option<String> {
+    let (dest, title) = split_markdown_dest_and_title(raw_inner);
+    if dest.is_empty() || is_remote_url(dest) {
+        return None;
+    }
+    let resolved = resolve_local_image_path(dest, doc_dir);
+    let uploaded = blobs.get(&resolved)?;
+    let url = format!(
+        "{pds_base}/xrpc/com.atproto.sync.getBlob?did={did}&cid={}",
+        uploaded.blob.link.cid
+    );
+    Some(match title {
+        Some(t) => format!("{url} {t}"),
+        None => url,
+    })
+}
+
+fn find_closing_backticks(bytes: &[u8], start: usize, expected: usize) -> Option<usize> {
+    let mut pos = start;
+    while pos < bytes.len() {
+        if bytes[pos] != b'`' {
+            pos += 1;
+            continue;
+        }
+        let run = bytes[pos..].iter().take_while(|&&b| b == b'`').count();
+        if run == expected {
+            return Some(pos + run);
+        }
+        pos += run;
+    }
+    None
 }

@@ -3,10 +3,15 @@
 
 use crate::IntegrationError;
 use crate::atproto::types::{
-    AtprotoRpc, ListedRecord, PathPattern, PublicationFormat, ScannedPublication,
+    AtprotoRpc, ListedRecord, MAX_ICON_BYTES, PathPattern, PublicationFormat, ScannedPublication,
 };
+use chrono::DateTime;
+use image::ImageFormat;
+use image::imageops::FilterType;
 use serde_json::Value;
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
+use std::io::Cursor;
 use url::Url;
 
 const PUBLICATIONS_COLLECTION: &str = "site.standard.publication";
@@ -18,7 +23,7 @@ const MAX_PUBLICATION_PAGES: usize = 50;
 const MAX_GREENGALE_PUB_PAGES: usize = 5;
 const MAX_DOCUMENTS_TO_SCAN: usize = 200;
 const MAX_DOCUMENT_PAGES: usize = 10;
-const MAX_ICON_BYTES: usize = 1_048_576;
+const MAX_ICON_PX: u32 = 64;
 
 /// Infers `(PublicationFormat, inferred_by_fallback)` from sibling `site.standard.document`
 /// records, publication base `url`, and optional `app.greengale.publication` presence.
@@ -66,9 +71,7 @@ pub fn infer_path_pattern(
     sibling_docs: &[&ListedRecord],
     format: PublicationFormat,
 ) -> PathPattern {
-    let mut rkey_votes = 0usize;
-    let mut root_slug_votes = 0usize;
-    let mut prefix_votes: BTreeMap<String, usize> = BTreeMap::new();
+    let mut votes: BTreeMap<PathPattern, usize> = BTreeMap::new();
 
     for doc in sibling_docs {
         let Some(raw_path) = doc.value.get("path").and_then(Value::as_str) else {
@@ -83,21 +86,27 @@ pub fn infer_path_pattern(
         if segments.is_empty() {
             continue;
         }
-        if segments.len() == 1 {
-            let rkey = extract_rkey(&doc.uri);
-            if (!rkey.is_empty() && segments[0] == rkey) || is_tid_like(segments[0]) {
-                rkey_votes += 1;
+        let rkey = extract_rkey(&doc.uri);
+        let last = segments[segments.len() - 1];
+        let last_is_rkey = (!rkey.is_empty() && last == rkey) || is_tid_like(last);
+        let candidate = if segments.len() == 1 {
+            if last_is_rkey {
+                PathPattern::RkeyOnly
             } else {
-                root_slug_votes += 1;
+                PathPattern::RootSlug
             }
         } else {
             let prefix = format!("/{}", segments[..segments.len() - 1].join("/"));
-            *prefix_votes.entry(prefix).or_insert(0) += 1;
-        }
+            if last_is_rkey {
+                PathPattern::PrefixedRkey { prefix }
+            } else {
+                PathPattern::PrefixedSlug { prefix }
+            }
+        };
+        *votes.entry(candidate).or_insert(0) += 1;
     }
 
-    select_winning_path_pattern(rkey_votes, root_slug_votes, &prefix_votes)
-        .unwrap_or_else(|| default_path_pattern(format))
+    select_winning_path_pattern(&votes).unwrap_or_else(|| default_path_pattern(format))
 }
 
 /// Scans the authenticated user's PDS for `site.standard.publication` (and
@@ -155,7 +164,8 @@ pub async fn scan_publications<R: AtprotoRpc>(
             .map(str::to_owned);
 
         let siblings = collect_matching_siblings(pub_rec, &url, &doc_records);
-        let has_gg = matches_greengale_publication(&greengale_pubs, &url, &rkey);
+        let has_gg = has_greengale_preference(&pub_rec.value)
+            || matches_greengale_publication(&greengale_pubs, &url, &rkey);
         let (detected_format, format_inferred_by_fallback) =
             infer_publication_format(&url, &siblings, has_gg);
         let path_pattern = infer_path_pattern(&siblings, detected_format);
@@ -190,7 +200,7 @@ fn detect_format_from_siblings(sibling_docs: &[&ListedRecord]) -> Option<Publica
     ordered.sort_by(|a, b| {
         let ta = a.value.get("publishedAt").and_then(Value::as_str);
         let tb = b.value.get("publishedAt").and_then(Value::as_str);
-        tb.cmp(&ta)
+        compare_published_at_desc(ta, tb)
     });
 
     for doc in ordered {
@@ -213,6 +223,17 @@ fn detect_format_from_siblings(sibling_docs: &[&ListedRecord]) -> Option<Publica
     None
 }
 
+fn compare_published_at_desc(a: Option<&str>, b: Option<&str>) -> Ordering {
+    let parsed_a = a.and_then(|s| DateTime::parse_from_rfc3339(s.trim()).ok());
+    let parsed_b = b.and_then(|s| DateTime::parse_from_rfc3339(s.trim()).ok());
+    match (parsed_a, parsed_b) {
+        (Some(da), Some(db)) => db.cmp(&da),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => b.cmp(&a),
+    }
+}
+
 fn host_matches_domain(host: &str, domain: &str) -> bool {
     if host == domain {
         return true;
@@ -222,45 +243,32 @@ fn host_matches_domain(host: &str, domain: &str) -> bool {
         && host.as_bytes()[host.len() - domain.len() - 1] == b'.'
 }
 
-fn select_winning_path_pattern(
-    rkey_votes: usize,
-    root_slug_votes: usize,
-    prefix_votes: &BTreeMap<String, usize>,
-) -> Option<PathPattern> {
-    let mut best_prefix: Option<(&str, usize)> = None;
-    let mut prefix_tied = false;
+fn select_winning_path_pattern(votes: &BTreeMap<PathPattern, usize>) -> Option<PathPattern> {
+    let mut best: Option<(&PathPattern, usize)> = None;
+    let mut tied = false;
 
-    for (prefix, &count) in prefix_votes {
-        match best_prefix {
-            None => best_prefix = Some((prefix.as_str(), count)),
+    for (pattern, &count) in votes {
+        if count == 0 {
+            continue;
+        }
+        match best {
+            None => best = Some((pattern, count)),
             Some((_, best_count)) if count > best_count => {
-                best_prefix = Some((prefix.as_str(), count));
-                prefix_tied = false;
+                best = Some((pattern, count));
+                tied = false;
             }
             Some((_, best_count)) if count == best_count => {
-                prefix_tied = true;
+                tied = true;
             }
             Some(_) => {}
         }
     }
 
-    let best_prefix_count = best_prefix.map_or(0, |(_, count)| count);
-    if rkey_votes == 0 && root_slug_votes == 0 && best_prefix_count == 0 {
-        return None;
+    if tied {
+        None
+    } else {
+        best.map(|(pattern, _)| pattern.clone())
     }
-    if rkey_votes > root_slug_votes && rkey_votes > best_prefix_count {
-        return Some(PathPattern::RkeyOnly);
-    }
-    if !prefix_tied && best_prefix_count > rkey_votes && best_prefix_count > root_slug_votes {
-        let (prefix, _) = best_prefix?;
-        return Some(PathPattern::PrefixedSlug {
-            prefix: prefix.to_owned(),
-        });
-    }
-    if root_slug_votes > rkey_votes && root_slug_votes > best_prefix_count {
-        return Some(PathPattern::RootSlug);
-    }
-    None
 }
 
 const fn default_path_pattern(format: PublicationFormat) -> PathPattern {
@@ -329,23 +337,41 @@ async fn paginate_collection<R: AtprotoRpc>(
     Ok(records)
 }
 
+fn normalize_comparable_url(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if let Ok(parsed) = Url::parse(trimmed) {
+        return parsed.as_str().trim_end_matches('/').to_owned();
+    }
+    trimmed.to_owned()
+}
+
 fn collect_matching_siblings<'a>(
     pub_rec: &ListedRecord,
     pub_url: &str,
     docs: &'a [ListedRecord],
 ) -> Vec<&'a ListedRecord> {
-    let uri_norm = pub_rec.uri.trim_end_matches('/');
-    let url_norm = pub_url.trim_end_matches('/');
+    let uri_norm = pub_rec.uri.trim().trim_end_matches('/');
+    let url_norm = normalize_comparable_url(pub_url);
 
     docs.iter()
         .filter(|doc| {
             let Some(site) = doc.value.get("site").and_then(Value::as_str) else {
                 return false;
             };
-            let site_norm = site.trim().trim_end_matches('/');
-            site_norm == uri_norm || (!url_norm.is_empty() && site_norm == url_norm)
+            let site_trimmed = site.trim().trim_end_matches('/');
+            if site_trimmed == uri_norm {
+                return true;
+            }
+            !url_norm.is_empty() && normalize_comparable_url(site_trimmed) == url_norm
         })
         .collect()
+}
+
+fn has_greengale_preference(pub_value: &Value) -> bool {
+    pub_value
+        .get("preferences")
+        .and_then(|prefs| prefs.get("greengale"))
+        .is_some_and(|v| !v.is_null() && v != &Value::Bool(false))
 }
 
 fn matches_greengale_publication(
@@ -353,19 +379,17 @@ fn matches_greengale_publication(
     pub_url: &str,
     pub_rkey: &str,
 ) -> bool {
-    let target_url = pub_url.trim_end_matches('/');
+    let target_url = normalize_comparable_url(pub_url);
     for gg in greengale_pubs {
         if let Some(gg_url) = gg
             .value
             .get("url")
             .and_then(Value::as_str)
-            .map(|u| u.trim().trim_end_matches('/'))
+            .map(normalize_comparable_url)
             .filter(|u| !u.is_empty())
+            && !target_url.is_empty()
+            && gg_url == target_url
         {
-            if !target_url.is_empty() && gg_url.eq_ignore_ascii_case(target_url) {
-                return true;
-            }
-        } else {
             return true;
         }
         let gg_rkey = extract_rkey(&gg.uri);
@@ -415,7 +439,26 @@ async fn fetch_publication_icon<R: AtprotoRpc>(rpc: &mut R, value: &Value) -> Op
     }
 
     match rpc.get_blob(cid).await {
-        Ok(bytes) if !bytes.is_empty() && bytes.len() <= MAX_ICON_BYTES => Some(bytes),
-        _ => None,
+        Ok(bytes) => normalize_publication_icon_to_png(&bytes),
+        Err(_) => None,
     }
+}
+
+fn normalize_publication_icon_to_png(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.is_empty() || raw.len() > MAX_ICON_BYTES {
+        return None;
+    }
+    let decoded = image::load_from_memory(raw).ok()?;
+    let (w, h) = (decoded.width(), decoded.height());
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let resized = if w > MAX_ICON_PX || h > MAX_ICON_PX {
+        decoded.resize(MAX_ICON_PX, MAX_ICON_PX, FilterType::Lanczos3)
+    } else {
+        decoded
+    };
+    let mut out = Cursor::new(Vec::with_capacity(2048));
+    resized.write_to(&mut out, ImageFormat::Png).ok()?;
+    Some(out.into_inner())
 }

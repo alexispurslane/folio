@@ -9,22 +9,42 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64_URL;
 use chrono::Utc;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::fs;
+use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use url::Url;
 
 const MAX_LOOPBACK_REQUEST_BYTES: usize = 16 * 1024;
 const LOOPBACK_POLL_INTERVAL: Duration = Duration::from_millis(15);
+static NEXT_SECRET_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn zeroize_bytes(bytes: &mut [u8]) {
+    for byte in bytes {
+        // SAFETY: `byte` is a valid, aligned, exclusively borrowed `&mut u8`.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+}
 
 /// Generated PKCE S256 verifier, challenge, and CSRF `state` token.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PkceChallenge {
     pub code_verifier: String,
     pub code_challenge: String,
     pub state: String,
+}
+
+impl std::fmt::Debug for PkceChallenge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PkceChallenge")
+            .field("code_verifier", &"[REDACTED]")
+            .field("code_challenge", &self.code_challenge)
+            .field("state", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl PkceChallenge {
@@ -116,6 +136,12 @@ impl std::fmt::Debug for DpopKeyPair {
         f.debug_struct("DpopKeyPair")
             .field("pkcs8_len", &self.pkcs8_der.len())
             .finish()
+    }
+}
+
+impl Drop for DpopKeyPair {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.pkcs8_der);
     }
 }
 
@@ -472,25 +498,80 @@ pub fn parse_oauth_redirect_input(
     Ok((trimmed.to_owned(), None))
 }
 
-/// Atomically persists secret JSON credentials with Unix mode `0600`.
+/// Atomically persists secret JSON credentials with Unix mode `0600` (creating missing parent
+/// directories with `0700` and opening the temporary file with `0600` before writing any bytes).
 pub fn save_secret_json<T: Serialize>(path: &Path, value: &T) -> Result<(), IntegrationError> {
-    let payload = serde_json::to_string_pretty(value)
+    let mut payload = serde_json::to_vec_pretty(value)
         .map_err(|e| IntegrationError::Auth(format!("failed to serialize credentials: {e}")))?;
 
-    #[cfg(unix)]
-    if path.exists() {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    let write_res = write_secret_file_atomic(path, &payload);
+    zeroize_bytes(&mut payload);
+    write_res
+}
+
+fn write_secret_file_atomic(path: &Path, payload: &[u8]) -> Result<(), IntegrationError> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => {
+            create_secret_parent_dirs(p)?;
+            p
+        }
+        _ => Path::new("."),
+    };
+
+    let seq = NEXT_SECRET_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".folio-secret-{}-{seq}.tmp", std::process::id()));
+
+    let res = (|| -> std::io::Result<()> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(payload)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, path)?;
+        sync_parent_dir(parent)?;
+        Ok(())
+    })();
+
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
     }
+    res.map_err(IntegrationError::Io)
+}
 
-    folio_core::atomic_write_bytes(path, payload.as_bytes(), None)?;
-
+fn create_secret_parent_dirs(dir: &Path) -> std::io::Result<()> {
+    let mut builder = DirBuilder::new();
+    builder.recursive(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
     }
+    builder.create(dir)
+}
 
+fn sync_parent_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let f = fs::File::open(dir)?;
+        if let Err(err) = f.sync_all()
+            && !matches!(err.kind(), ErrorKind::InvalidInput | ErrorKind::Unsupported)
+        {
+            return Err(err);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
     Ok(())
 }
 

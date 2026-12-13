@@ -8,11 +8,13 @@ use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64_URL;
 use folio_integrations::atproto::{
-    AtprotoAuthOutcome, AtprotoClient, AtprotoClientConfig, AtprotoCredentials, AtprotoRpc,
-    DEFAULT_ATPROTO_CLIENT_ID, DEFAULT_ATPROTO_OAUTH_SCOPE, complete_atproto_oauth,
+    AtprotoAccountSession, AtprotoAuthOutcome, AtprotoClient, AtprotoClientConfig,
+    AtprotoCredentials, AtprotoRpc, DEFAULT_ATPROTO_CLIENT_ID, DEFAULT_ATPROTO_OAUTH_SCOPE,
+    LegacySessionCredentials, OAuthSessionCredentials, complete_atproto_oauth,
     create_legacy_session, discover_atproto_oauth_servers, resolve_handle_and_pds,
     start_atproto_oauth,
 };
+use folio_integrations::firefox_sync::{FirefoxSyncCredentials, ScopedSyncKey, SyncEndpoints};
 use folio_integrations::oauth::{
     DpopKeyPair, LoopbackCallbackListener, P256PublicJwk, PkceChallenge, delete_secret_json,
     load_secret_json, parse_oauth_redirect_input, save_secret_json,
@@ -540,7 +542,8 @@ fn handle_oauth_token_route(
                 "access_token": "at-1",
                 "refresh_token": "rt-1",
                 "token_type": "DPoP",
-                "sub": "did:plc:alice123",
+                "sub": "did:plc:alice234",
+                "scope": DEFAULT_ATPROTO_OAUTH_SCOPE,
                 "expires_in": 300
             }),
         )
@@ -557,7 +560,7 @@ fn handle_oauth_token_route(
                 "access_token": "at-2",
                 "refresh_token": "rt-2",
                 "token_type": "DPoP",
-                "sub": "did:plc:alice123",
+                "sub": "did:plc:alice234",
                 "expires_in": 300
             }),
         )
@@ -594,7 +597,7 @@ fn handle_oauth_pds_route(
                     "200 OK",
                     json!({
                         "records": [{
-                            "uri": "at://did:plc:alice123/site.standard.publication/pub1",
+                            "uri": "at://did:plc:alice234/site.standard.publication/pub1",
                             "cid": "bafypub1",
                             "value": { "name": "Alice Notes" }
                         }],
@@ -650,25 +653,25 @@ fn handle_oauth_pds_route(
         }
         ("POST", "/pds/xrpc/com.atproto.repo.createRecord") => {
             let body: Value = serde_json::from_slice(&req.body).unwrap();
-            assert_eq!(body["repo"], "did:plc:alice123");
+            assert_eq!(body["repo"], "did:plc:alice234");
             assert_eq!(body["collection"], "site.standard.document");
             assert_eq!(body["rkey"], "3tid000000001");
             Some(RawHttpResponse::json(
                 "200 OK",
                 json!({
-                    "uri": "at://did:plc:alice123/site.standard.document/3tid000000001",
+                    "uri": "at://did:plc:alice234/site.standard.document/3tid000000001",
                     "cid": "bafydoc1"
                 }),
             ))
         }
         ("POST", "/pds/xrpc/com.atproto.repo.putRecord") => {
             let body: Value = serde_json::from_slice(&req.body).unwrap();
-            assert_eq!(body["repo"], "did:plc:alice123");
+            assert_eq!(body["repo"], "did:plc:alice234");
             assert_eq!(body["rkey"], "3tid000000001");
             Some(RawHttpResponse::json(
                 "200 OK",
                 json!({
-                    "uri": "at://did:plc:alice123/site.standard.document/3tid000000001",
+                    "uri": "at://did:plc:alice234/site.standard.document/3tid000000001",
                     "cid": "bafydoc2"
                 }),
             ))
@@ -696,12 +699,12 @@ fn handle_oauth_full_flow_request(
                 .map(|(_, v)| v.into_owned())
                 .unwrap_or_default();
             assert_eq!(handle, "alice.example.test");
-            RawHttpResponse::json("200 OK", json!({ "did": "did:plc:alice123" }))
+            RawHttpResponse::json("200 OK", json!({ "did": "did:plc:alice234" }))
         }
-        ("GET", "/did:plc:alice123") => RawHttpResponse::json(
+        ("GET", "/did:plc:alice234") => RawHttpResponse::json(
             "200 OK",
             json!({
-                "id": "did:plc:alice123",
+                "id": "did:plc:alice234",
                 "alsoKnownAs": ["at://alice.example.test"],
                 "service": [{
                     "id": "#atproto_pds",
@@ -759,7 +762,7 @@ async fn bdd_atproto_oauth_full_flow_par_dpop_nonce_loopback_and_xrpc_refresh() 
     let pending = start_atproto_oauth(&http, " @Alice.Example.Test ", &cfg)
         .await
         .expect("start_atproto_oauth");
-    assert_eq!(pending.did, "did:plc:alice123");
+    assert_eq!(pending.did, "did:plc:alice234");
     assert_eq!(pending.handle, "alice.example.test");
     assert_eq!(pending.pds_url, format!("{base}/pds"));
     assert!(pending.authorize_url.starts_with(&format!("{base}/auth/authorize?")));
@@ -782,11 +785,12 @@ async fn bdd_atproto_oauth_full_flow_par_dpop_nonce_loopback_and_xrpc_refresh() 
         .expect("complete_atproto_oauth");
     cb_sender.await.unwrap();
 
-    assert_eq!(session.did, "did:plc:alice123");
+    assert_eq!(session.did, "did:plc:alice234");
     assert_eq!(session.handle, "alice.example.test");
 
     let mut rpc = AtprotoClient::new(&http, &mut session);
-    assert_eq!(rpc.did(), "did:plc:alice123");
+    assert_eq!(rpc.did(), "did:plc:alice234");
+    assert_eq!(rpc.pds_url(), format!("{base}/pds"));
 
     let page = rpc
         .list_records("site.standard.publication", 50, None)
@@ -910,7 +914,7 @@ async fn bdd_atproto_oauth_loopback_client_id_and_security_rejections() {
                 json!({
                     "access_token": "at-wrong-sub",
                     "token_type": "DPoP",
-                    "sub": "did:plc:impostor999"
+                    "sub": "did:plc:impostor234"
                 }),
             ),
             _ => RawHttpResponse::json("404 Not Found", json!({})),
@@ -1161,10 +1165,7 @@ fn bdd_oauth_client_metadata_document_satisfies_bluesky_native_provider_rules() 
 
     assert_eq!(meta["client_id"], DEFAULT_ATPROTO_CLIENT_ID);
     assert_eq!(meta["client_name"], "Folio");
-    assert_eq!(
-        meta["client_uri"],
-        "https://github.com/alexispurslane/folio"
-    );
+    assert_eq!(meta["client_uri"], "https://xenolandscapes.com/folio");
     assert_eq!(meta["redirect_uris"], json!(["http://127.0.0.1/callback"]));
     assert_eq!(meta["scope"], DEFAULT_ATPROTO_OAUTH_SCOPE);
     assert_eq!(
@@ -1175,4 +1176,830 @@ fn bdd_oauth_client_metadata_document_satisfies_bluesky_native_provider_rules() 
     assert_eq!(meta["token_endpoint_auth_method"], "none");
     assert_eq!(meta["application_type"], "native");
     assert_eq!(meta["dpop_bound_access_tokens"], true);
+
+    // Per @atproto/oauth-provider validateDiscoverableClientMetadata:
+    // client_uri must share exact origin with client_id and be a parent path of client_id.
+    let client_id_url = Url::parse(meta["client_id"].as_str().unwrap()).expect("valid client_id");
+    let client_uri_url = Url::parse(meta["client_uri"].as_str().unwrap()).expect("valid client_uri");
+    assert_eq!(client_id_url.origin(), client_uri_url.origin());
+    assert!(client_uri_url.query().is_none());
+    assert!(client_uri_url.fragment().is_none());
+    let parent_prefix = format!("{}/", client_uri_url.path().trim_end_matches('/'));
+    assert!(
+        client_id_url.path().starts_with(&parent_prefix),
+        "client_id path {:?} must be under client_uri path {:?}",
+        client_id_url.path(),
+        client_uri_url.path()
+    );
+}
+
+// ============================================================================
+// Level 1: Regression Specifications for Security & Protocol Audit Findings
+// ============================================================================
+
+#[test]
+fn regression_save_secret_json_creates_0700_parent_dir_and_0600_file_atomically() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let nested_dir = dir.path().join("secrets").join("atproto");
+    let path = nested_dir.join("creds.json");
+
+    let rec = TestSecretRecord {
+        account: "alice.example.test".into(),
+        token: "tok-super-secret".into(),
+        nonce: Some("n1".into()),
+    };
+    save_secret_json(&path, &rec).expect("save secret");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let top_mode = std::fs::metadata(dir.path().join("secrets"))
+            .expect("top meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        let nested_mode = std::fs::metadata(&nested_dir)
+            .expect("nested meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        let file_mode = std::fs::metadata(&path)
+            .expect("file meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(top_mode, 0o700, "newly created parent dir must be 0700");
+        assert_eq!(nested_mode, 0o700, "newly created nested dir must be 0700");
+        assert_eq!(file_mode, 0o600, "secret file must be 0600");
+
+        // Overwriting a previously world-readable file must atomically replace it with 0600.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        save_secret_json(&path, &rec).expect("overwrite secret");
+        let after_mode = std::fs::metadata(&path)
+            .expect("after meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(after_mode, 0o600);
+    }
+
+    let entries: Vec<_> = std::fs::read_dir(&nested_dir)
+        .expect("readdir")
+        .filter_map(Result::ok)
+        .collect();
+    assert_eq!(entries.len(), 1, "no orphan temp files allowed");
+}
+
+#[test]
+fn regression_secret_debug_redaction_covers_all_credential_and_key_types() {
+    let oauth = OAuthSessionCredentials {
+        client_id: "https://xenolandscapes.com/folio/client-metadata.json".into(),
+        issuer: "https://auth.example.test".into(),
+        token_endpoint: "https://auth.example.test/token".into(),
+        revocation_endpoint: None,
+        access_token: "SECRET_OAUTH_ACCESS_TOKEN".into(),
+        refresh_token: Some("SECRET_OAUTH_REFRESH_TOKEN".into()),
+        dpop_pkcs8_b64: "SECRET_DPOP_PKCS8_KEY".into(),
+        auth_dpop_nonce: Some("nonce-a".into()),
+        pds_dpop_nonce: Some("nonce-p".into()),
+    };
+    let oauth_dbg = format!("{oauth:?}");
+    assert!(!oauth_dbg.contains("SECRET_OAUTH_ACCESS_TOKEN"));
+    assert!(!oauth_dbg.contains("SECRET_OAUTH_REFRESH_TOKEN"));
+    assert!(!oauth_dbg.contains("SECRET_DPOP_PKCS8_KEY"));
+    assert!(oauth_dbg.contains("[REDACTED]"));
+
+    let legacy = LegacySessionCredentials {
+        access_jwt: "SECRET_LEGACY_ACCESS_JWT".into(),
+        refresh_jwt: "SECRET_LEGACY_REFRESH_JWT".into(),
+    };
+    let legacy_dbg = format!("{legacy:?}");
+    assert!(!legacy_dbg.contains("SECRET_LEGACY_ACCESS_JWT"));
+    assert!(!legacy_dbg.contains("SECRET_LEGACY_REFRESH_JWT"));
+    assert!(legacy_dbg.contains("[REDACTED]"));
+
+    let session = AtprotoAccountSession {
+        did: "did:plc:alice234".into(),
+        handle: "alice.example.test".into(),
+        pds_url: "https://pds.example.test".into(),
+        credentials: AtprotoCredentials::OAuth(oauth),
+        publications: Vec::new(),
+    };
+    let session_dbg = format!("{session:?}");
+    assert!(!session_dbg.contains("SECRET_OAUTH_ACCESS_TOKEN"));
+    assert!(!session_dbg.contains("SECRET_OAUTH_REFRESH_TOKEN"));
+    assert!(!session_dbg.contains("SECRET_DPOP_PKCS8_KEY"));
+
+    let pkce = PkceChallenge {
+        code_verifier: "SECRET_PKCE_VERIFIER".into(),
+        code_challenge: "public-challenge".into(),
+        state: "SECRET_CSRF_STATE".into(),
+    };
+    let pkce_dbg = format!("{pkce:?}");
+    assert!(!pkce_dbg.contains("SECRET_PKCE_VERIFIER"));
+    assert!(!pkce_dbg.contains("SECRET_CSRF_STATE"));
+    assert!(pkce_dbg.contains("[REDACTED]"));
+
+    let fxa = FirefoxSyncCredentials {
+        email: Some("alice@example.test".into()),
+        refresh_token: "SECRET_FXA_REFRESH".into(),
+        kid: "1700000000-kid".into(),
+        k_b64: "SECRET_FXA_KSYNC_KEY".into(),
+        last_history_modified: None,
+        last_bookmarks_modified: None,
+        endpoints: SyncEndpoints::default(),
+    };
+    let fxa_dbg = format!("{fxa:?}");
+    assert!(!fxa_dbg.contains("SECRET_FXA_REFRESH"));
+    assert!(!fxa_dbg.contains("SECRET_FXA_KSYNC_KEY"));
+    assert!(fxa_dbg.contains("[REDACTED]"));
+
+    let scoped = ScopedSyncKey {
+        kid: "1700000000-kid".into(),
+        k_b64: "SECRET_SCOPED_KEY_MATERIAL".into(),
+    };
+    let scoped_dbg = format!("{scoped:?}");
+    assert!(!scoped_dbg.contains("SECRET_SCOPED_KEY_MATERIAL"));
+    assert!(scoped_dbg.contains("[REDACTED]"));
+}
+
+#[tokio::test]
+async fn regression_http_errors_bound_json_details_and_suppress_raw_html_bodies() {
+    let (base, server_task) = spawn_mock_http_server(move |req| {
+        if req.target.contains("listRecords") {
+            let huge_html = format!(
+                "<!doctype html><html><body><h1>502 Bad Gateway</h1><p>{}</p></body></html>",
+                "HTML_NOISE_".repeat(500)
+            );
+            return RawHttpResponse {
+                status: "502 Bad Gateway",
+                content_type: "text/html",
+                extra_headers: Vec::new(),
+                body: huge_html.into_bytes(),
+            };
+        }
+        let long_msg = "M".repeat(600);
+        RawHttpResponse::json(
+            "400 Bad Request",
+            json!({ "error": "InvalidRequest", "message": long_msg }),
+        )
+    })
+    .await;
+
+    let http = reqwest::Client::new();
+    let mut session = AtprotoAccountSession {
+        did: "did:plc:alice234".into(),
+        handle: "alice.example.test".into(),
+        pds_url: base,
+        credentials: AtprotoCredentials::Legacy(LegacySessionCredentials {
+            access_jwt: "jwt-1".into(),
+            refresh_jwt: "jwt-r1".into(),
+        }),
+        publications: Vec::new(),
+    };
+    let mut client = AtprotoClient::new(&http, &mut session);
+
+    let html_err = client
+        .list_records("site.standard.publication", 10, None)
+        .await
+        .expect_err("502 must fail")
+        .to_string();
+    assert!(!html_err.contains("HTML_NOISE_"), "must not dump raw HTML: {html_err}");
+    assert!(!html_err.contains("<html>"), "must not dump HTML markup: {html_err}");
+    assert!(html_err.len() <= 350, "error must stay bounded: len {}", html_err.len());
+
+    let json_err = client
+        .create_record("site.standard.document", Some("3tid000000001"), json!({}))
+        .await
+        .expect_err("400 must fail")
+        .to_string();
+    assert!(json_err.contains("InvalidRequest"), "must extract JSON error: {json_err}");
+    assert!(
+        json_err.len() <= 380,
+        "JSON error detail must be capped to 256 chars: len {} ({json_err})",
+        json_err.len()
+    );
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn regression_atproto_identity_rejects_invalid_handles_dids_doc_id_and_unidirectional_alias() {
+    let base_holder: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let base_srv = Arc::clone(&base_holder);
+    let doc_mode: Arc<Mutex<&'static str>> = Arc::new(Mutex::new("ok"));
+    let doc_mode_srv = Arc::clone(&doc_mode);
+
+    let (base, server_task) = spawn_mock_http_server(move |req| {
+        let base = base_srv.lock().unwrap().clone();
+        let parsed = Url::parse(&format!("{base}{}", req.target)).unwrap();
+        let mode = *doc_mode_srv.lock().unwrap();
+        match (req.method.as_str(), parsed.path()) {
+            ("GET", "/xrpc/com.atproto.identity.resolveHandle") => {
+                RawHttpResponse::json("200 OK", json!({ "did": "did:plc:alice234" }))
+            }
+            ("GET", "/did:plc:alice234") => {
+                let (doc_id, aliases) = match mode {
+                    "wrong_id" => ("did:plc:other567", json!(["at://alice.example.test"])),
+                    "missing_alias" => ("did:plc:alice234", json!(["at://someone-else.test"])),
+                    _ => ("did:plc:alice234", json!(["at://alice.example.test"])),
+                };
+                RawHttpResponse::json(
+                    "200 OK",
+                    json!({
+                        "id": doc_id,
+                        "alsoKnownAs": aliases,
+                        "service": [{
+                            "id": "#atproto_pds",
+                            "type": "AtprotoPersonalDataServer",
+                            "serviceEndpoint": format!("{base}/pds")
+                        }]
+                    }),
+                )
+            }
+            ("POST", "/pds/xrpc/com.atproto.server.createSession") => RawHttpResponse::json(
+                "200 OK",
+                json!({
+                    "did": "did:plc:wrong777",
+                    "handle": "alice.example.test",
+                    "accessJwt": "a1",
+                    "refreshJwt": "r1"
+                }),
+            ),
+            _ => RawHttpResponse::json("404 Not Found", json!({})),
+        }
+    })
+    .await;
+    *base_holder.lock().unwrap() = base.clone();
+
+    let cfg = AtprotoClientConfig {
+        client_id: DEFAULT_ATPROTO_CLIENT_ID.into(),
+        scope: DEFAULT_ATPROTO_OAUTH_SCOPE.into(),
+        plc_directory_url: base.clone(),
+        public_api_url: base.clone(),
+    };
+    let http = reqwest::Client::new();
+
+    for bad_handle in [
+        "alice.example.test?x=1",
+        "alice.example.test#frag",
+        "a@b.example.test",
+        "alice.example.test:443",
+        "alice\\evil.test",
+        "bad..example.test",
+        "alice.123",
+        "@@alice.example.test",
+    ] {
+        assert!(
+            resolve_handle_and_pds(&http, bad_handle, &cfg).await.is_err(),
+            "malformed handle `{bad_handle}` must be rejected"
+        );
+    }
+
+    for bad_did in [
+        "did:plc:",
+        "did:plc:../admin",
+        "did:plc:foo/bar",
+        "did:plc:foo?a=1",
+        "did:plc:foo#frag",
+        "did:plc:ALICE234",
+        "did:plc:alice189",
+        "did:web:evil@internal.test",
+        "did:web:example.com?a=1",
+        "did:web:example.com#frag",
+        "did:web:example.com/path",
+    ] {
+        assert!(
+            resolve_handle_and_pds(&http, bad_did, &cfg).await.is_err(),
+            "malformed DID `{bad_did}` must be rejected"
+        );
+    }
+
+    // DID doc id mismatch rejected
+    *doc_mode.lock().unwrap() = "wrong_id";
+    assert!(
+        resolve_handle_and_pds(&http, "did:plc:alice234", &cfg)
+            .await
+            .is_err(),
+        "DID doc with mismatched `id` must be rejected"
+    );
+
+    // Unidirectional handle claim (missing from alsoKnownAs) rejected
+    *doc_mode.lock().unwrap() = "missing_alias";
+    assert!(
+        resolve_handle_and_pds(&http, "alice.example.test", &cfg)
+            .await
+            .is_err(),
+        "handle missing from DID doc alsoKnownAs must be rejected"
+    );
+
+    // create_legacy_session must verify parsed.did == resolved_did
+    *doc_mode.lock().unwrap() = "ok";
+    assert!(
+        create_legacy_session(&http, "alice.example.test", "secret-pw", None, &cfg)
+            .await
+            .is_err(),
+        "createSession returning a different DID must be rejected"
+    );
+
+    server_task.abort();
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum DiscoveryFault {
+    #[default]
+    None,
+    ResourceMismatch,
+    NonHttpsEndpoint,
+    SwapIssuerAfterPar,
+}
+
+#[derive(Default)]
+struct OAuthHardeningMode {
+    discovery_fault: DiscoveryFault,
+    token_mode: &'static str,
+    par_completed: bool,
+    refresh_mode: &'static str,
+}
+
+fn handle_oauth_hardening_request(
+    req: &RawHttpRequest,
+    base: &str,
+    st: &mut OAuthHardeningMode,
+) -> RawHttpResponse {
+    let parsed = Url::parse(&format!("{base}{}", req.target)).unwrap();
+    match (req.method.as_str(), parsed.path()) {
+        ("GET", "/did:plc:alice234") => RawHttpResponse::json(
+            "200 OK",
+            json!({
+                "id": "did:plc:alice234",
+                "alsoKnownAs": ["at://alice.example.test"],
+                "service": [{
+                    "id": "#atproto_pds",
+                    "type": "AtprotoPersonalDataServer",
+                    "serviceEndpoint": format!("{base}/pds")
+                }]
+            }),
+        ),
+        ("GET", "/pds/.well-known/oauth-protected-resource") => {
+            let resource = if st.discovery_fault == DiscoveryFault::ResourceMismatch {
+                "https://other-pds.example.test".to_owned()
+            } else {
+                format!("{base}/pds")
+            };
+            let auth_srv =
+                if st.discovery_fault == DiscoveryFault::SwapIssuerAfterPar && st.par_completed {
+                    format!("{base}/auth2")
+                } else {
+                    format!("{base}/auth")
+                };
+            RawHttpResponse::json(
+                "200 OK",
+                json!({
+                    "resource": resource,
+                    "authorization_servers": [auth_srv]
+                }),
+            )
+        }
+        ("GET", "/auth/.well-known/oauth-authorization-server") => {
+            let token_ep = if st.discovery_fault == DiscoveryFault::NonHttpsEndpoint {
+                "http://evil.example.test/token".to_owned()
+            } else {
+                format!("{base}/auth/token")
+            };
+            RawHttpResponse::json(
+                "200 OK",
+                json!({
+                    "issuer": format!("{base}/auth"),
+                    "authorization_endpoint": format!("{base}/auth/authorize"),
+                    "token_endpoint": token_ep,
+                    "pushed_authorization_request_endpoint": format!("{base}/auth/par")
+                }),
+            )
+        }
+        ("GET", "/auth2/.well-known/oauth-authorization-server") => RawHttpResponse::json(
+            "200 OK",
+            json!({
+                "issuer": format!("{base}/auth2"),
+                "authorization_endpoint": format!("{base}/auth2/authorize"),
+                "token_endpoint": format!("{base}/auth2/token"),
+                "pushed_authorization_request_endpoint": format!("{base}/auth2/par")
+            }),
+        ),
+        ("POST", "/auth/par") => {
+            st.par_completed = true;
+            RawHttpResponse::json("201 Created", json!({ "request_uri": "urn:req:hardening" }))
+        }
+        ("POST", "/auth/token") => {
+            let form = parse_form_body(&req.body);
+            if form.get("grant_type").map(String::as_str) == Some("refresh_token") {
+                return match st.refresh_mode {
+                    "wrong_sub" => RawHttpResponse::json(
+                        "200 OK",
+                        json!({
+                            "access_token": "at-new",
+                            "token_type": "DPoP",
+                            "sub": "did:plc:other567"
+                        }),
+                    ),
+                    "wrong_type" => RawHttpResponse::json(
+                        "200 OK",
+                        json!({
+                            "access_token": "at-new",
+                            "token_type": "Bearer",
+                            "sub": "did:plc:alice234"
+                        }),
+                    ),
+                    _ => RawHttpResponse::json(
+                        "200 OK",
+                        json!({
+                            "access_token": "at-new",
+                            "token_type": "DPoP",
+                            "sub": "did:plc:alice234"
+                        }),
+                    ),
+                };
+            }
+            match st.token_mode {
+                "missing_token_type" => RawHttpResponse::json(
+                    "200 OK",
+                    json!({
+                        "access_token": "at-1",
+                        "sub": "did:plc:alice234",
+                        "scope": "atproto"
+                    }),
+                ),
+                "bad_scope" => RawHttpResponse::json(
+                    "200 OK",
+                    json!({
+                        "access_token": "at-1",
+                        "token_type": "DPoP",
+                        "sub": "did:plc:alice234",
+                        "scope": "transition:generic"
+                    }),
+                ),
+                _ => RawHttpResponse::json(
+                    "200 OK",
+                    json!({
+                        "access_token": "at-1",
+                        "token_type": "DPoP",
+                        "sub": "did:plc:alice234",
+                        "scope": "atproto"
+                    }),
+                ),
+            }
+        }
+        ("GET", "/pds/xrpc/com.atproto.repo.listRecords") => RawHttpResponse::json(
+            "401 Unauthorized",
+            json!({ "error": "ExpiredToken" }),
+        ),
+        _ => RawHttpResponse::json("404 Not Found", json!({})),
+    }
+}
+
+#[tokio::test]
+async fn regression_atproto_oauth_verifies_resource_https_token_type_scope_issuer_and_refresh() {
+    let state = Arc::new(Mutex::new(OAuthHardeningMode::default()));
+    let state_srv = Arc::clone(&state);
+    let base_holder: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let base_srv = Arc::clone(&base_holder);
+
+    let (base, server_task) = spawn_mock_http_server(move |req| {
+        let base = base_srv.lock().unwrap().clone();
+        let mut st = state_srv.lock().unwrap();
+        handle_oauth_hardening_request(&req, &base, &mut st)
+    })
+    .await;
+    *base_holder.lock().unwrap() = base.clone();
+
+    let http = reqwest::Client::new();
+    let cfg = AtprotoClientConfig {
+        client_id: DEFAULT_ATPROTO_CLIENT_ID.into(),
+        scope: DEFAULT_ATPROTO_OAUTH_SCOPE.into(),
+        plc_directory_url: base.clone(),
+        public_api_url: base.clone(),
+    };
+
+    // 1. pr_meta.resource mismatch rejected
+    state.lock().unwrap().discovery_fault = DiscoveryFault::ResourceMismatch;
+    assert!(
+        discover_atproto_oauth_servers(&http, &format!("{base}/pds"))
+            .await
+            .is_err(),
+        "mismatched protected-resource `resource` must be rejected"
+    );
+
+    // 2. Non-HTTPS non-loopback endpoint rejected
+    state.lock().unwrap().discovery_fault = DiscoveryFault::NonHttpsEndpoint;
+    assert!(
+        discover_atproto_oauth_servers(&http, &format!("{base}/pds"))
+            .await
+            .is_err(),
+        "non-HTTPS non-loopback token_endpoint must be rejected"
+    );
+
+    // 3. Missing token_type, missing atproto scope, and sub->PDS->issuer mismatch rejected
+    for (token_mode, fault) in [
+        ("missing_token_type", DiscoveryFault::None),
+        ("bad_scope", DiscoveryFault::None),
+        ("ok", DiscoveryFault::SwapIssuerAfterPar),
+    ] {
+        {
+            let mut st = state.lock().unwrap();
+            st.token_mode = token_mode;
+            st.discovery_fault = fault;
+            st.par_completed = false;
+        }
+        let pending = start_atproto_oauth(&http, "did:plc:alice234", &cfg)
+            .await
+            .expect("start oauth");
+        let cb_url = format!(
+            "{}?code=c1&state={}&iss={}",
+            pending.redirect_uri,
+            pending.pkce.state,
+            url::form_urlencoded::byte_serialize(format!("{base}/auth").as_bytes())
+                .collect::<String>()
+        );
+        let h = http.clone();
+        tokio::spawn(async move {
+            let _ = h.get(&cb_url).send().await;
+        });
+        assert!(
+            complete_atproto_oauth(&http, pending, Duration::from_secs(5))
+                .await
+                .is_err(),
+            "complete_atproto_oauth must reject ({token_mode})"
+        );
+    }
+
+    // 4. Refresh response with mismatched `sub` or non-DPoP `token_type` rejected
+    let dpop_b64 = DpopKeyPair::generate().unwrap().to_pkcs8_b64();
+    for refresh_mode in ["wrong_sub", "wrong_type"] {
+        state.lock().unwrap().refresh_mode = refresh_mode;
+        let mut session = AtprotoAccountSession {
+            did: "did:plc:alice234".into(),
+            handle: "alice.example.test".into(),
+            pds_url: format!("{base}/pds"),
+            credentials: AtprotoCredentials::OAuth(OAuthSessionCredentials {
+                client_id: DEFAULT_ATPROTO_CLIENT_ID.into(),
+                issuer: format!("{base}/auth"),
+                token_endpoint: format!("{base}/auth/token"),
+                revocation_endpoint: None,
+                access_token: "at-expired".into(),
+                refresh_token: Some("rt-1".into()),
+                dpop_pkcs8_b64: dpop_b64.clone(),
+                auth_dpop_nonce: None,
+                pds_dpop_nonce: None,
+            }),
+            publications: Vec::new(),
+        };
+        let mut client = AtprotoClient::new(&http, &mut session);
+        assert!(
+            client
+                .list_records("site.standard.publication", 10, None)
+                .await
+                .is_err(),
+            "refresh mode `{refresh_mode}` must be rejected"
+        );
+    }
+
+    server_task.abort();
+}
+
+async fn serve_huge_blob_conn(mut sock: tokio::net::TcpStream) {
+    let Some(req) = read_http_request(&mut sock).await else {
+        return;
+    };
+    let (header, fill_byte, chunks) = if req.target.contains("cid=declared_huge") {
+        (
+            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 2000000\r\nConnection: close\r\n\r\n",
+            0u8,
+            32usize,
+        )
+    } else {
+        (
+            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nConnection: close\r\n\r\n",
+            0xABu8,
+            17usize,
+        )
+    };
+    let _ = sock.write_all(header.as_bytes()).await;
+    let chunk = vec![fill_byte; 64 * 1024];
+    for _ in 0..chunks {
+        if sock.write_all(&chunk).await.is_err() {
+            break;
+        }
+    }
+}
+
+#[tokio::test]
+async fn regression_get_blob_enforces_content_length_and_streaming_size_cap() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+
+    let server_task = tokio::spawn(async move {
+        for _ in 0..2 {
+            let Ok((sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(serve_huge_blob_conn(sock));
+        }
+    });
+
+    let http = reqwest::Client::new();
+    let mut session = AtprotoAccountSession {
+        did: "did:plc:alice234".into(),
+        handle: "alice.example.test".into(),
+        pds_url: base,
+        credentials: AtprotoCredentials::Legacy(LegacySessionCredentials {
+            access_jwt: "jwt-1".into(),
+            refresh_jwt: "jwt-r1".into(),
+        }),
+        publications: Vec::new(),
+    };
+    let mut client = AtprotoClient::new(&http, &mut session);
+
+    assert!(
+        client.get_blob("declared_huge").await.is_err(),
+        "get_blob must reject Content-Length > 1_048_576"
+    );
+    assert!(
+        client.get_blob("streamed_huge").await.is_err(),
+        "get_blob must abort streaming response exceeding 1_048_576 bytes"
+    );
+
+    server_task.abort();
+}
+
+#[derive(Default)]
+struct DpopEdgeState {
+    scenario: &'static str,
+    pds_calls: usize,
+    refresh_calls: usize,
+}
+
+#[tokio::test]
+async fn regression_dpop_multi_www_authenticate_narrow_401_same_nonce_and_dirty_flag() {
+    let state = Arc::new(Mutex::new(DpopEdgeState::default()));
+    let state_srv = Arc::clone(&state);
+
+    let (base, server_task) = spawn_mock_http_server(move |req| {
+        let mut st = state_srv.lock().unwrap();
+        if req.target.starts_with("/auth/token") {
+            st.refresh_calls += 1;
+            return RawHttpResponse::json(
+                "200 OK",
+                json!({
+                    "access_token": "at-rotated",
+                    "refresh_token": "rt-rotated",
+                    "token_type": "DPoP",
+                    "sub": "did:plc:alice234"
+                }),
+            )
+            .with_header("DPoP-Nonce", "auth-n2");
+        }
+        st.pds_calls += 1;
+        match st.scenario {
+            "multi_www_auth" => {
+                if st.pds_calls == 1 {
+                    RawHttpResponse {
+                        status: "401 Unauthorized",
+                        content_type: "text/plain",
+                        extra_headers: vec![
+                            ("WWW-Authenticate".into(), "Bearer realm=\"pds\"".into()),
+                            (
+                                "WWW-Authenticate".into(),
+                                "DPoP algs=\"ES256\", error=\"use_dpop_nonce\"".into(),
+                            ),
+                            ("DPoP-Nonce".into(), "pds-fresh-1".into()),
+                        ],
+                        body: Vec::new(),
+                    }
+                } else {
+                    RawHttpResponse::json("200 OK", json!({ "records": [] }))
+                }
+            }
+            "invalid_dpop_proof" => RawHttpResponse {
+                status: "401 Unauthorized",
+                content_type: "text/plain",
+                extra_headers: vec![(
+                    "WWW-Authenticate".into(),
+                    "DPoP error=\"invalid_dpop_proof\"".into(),
+                )],
+                body: Vec::new(),
+            },
+            "same_nonce" => RawHttpResponse::json(
+                "401 Unauthorized",
+                json!({ "error": "use_dpop_nonce" }),
+            )
+            .with_header("DPoP-Nonce", "pds-fresh-1"),
+            "refresh_then_fail" => {
+                if st.pds_calls == 1 {
+                    RawHttpResponse::json(
+                        "401 Unauthorized",
+                        json!({ "error": "ExpiredToken" }),
+                    )
+                } else {
+                    RawHttpResponse::json(
+                        "500 Internal Server Error",
+                        json!({ "error": "InternalServerError" }),
+                    )
+                }
+            }
+            _ => RawHttpResponse::json("404 Not Found", json!({})),
+        }
+    })
+    .await;
+
+    let http = reqwest::Client::new();
+    let dpop_b64 = DpopKeyPair::generate().unwrap().to_pkcs8_b64();
+    let mut session = AtprotoAccountSession {
+        did: "did:plc:alice234".into(),
+        handle: "alice.example.test".into(),
+        pds_url: base.clone(),
+        credentials: AtprotoCredentials::OAuth(OAuthSessionCredentials {
+            client_id: DEFAULT_ATPROTO_CLIENT_ID.into(),
+            issuer: format!("{base}/auth"),
+            token_endpoint: format!("{base}/auth/token"),
+            revocation_endpoint: None,
+            access_token: "at-1".into(),
+            refresh_token: Some("rt-1".into()),
+            dpop_pkcs8_b64: dpop_b64,
+            auth_dpop_nonce: None,
+            pds_dpop_nonce: None,
+        }),
+        publications: Vec::new(),
+    };
+    let mut client = AtprotoClient::new(&http, &mut session);
+    assert!(!client.is_credentials_dirty());
+
+    // 1. Multiple WWW-Authenticate headers: second carries use_dpop_nonce -> retry succeeds & sets dirty
+    state.lock().unwrap().scenario = "multi_www_auth";
+    let page = client
+        .list_records("site.standard.publication", 10, None)
+        .await
+        .expect("multi-header use_dpop_nonce retry must succeed");
+    assert!(page.records.is_empty());
+    assert!(client.is_credentials_dirty());
+    assert!(client.take_credentials_dirty());
+    assert!(!client.is_credentials_dirty());
+
+    // 2. Non-expiry 401 (invalid_dpop_proof) must NOT burn refresh token
+    {
+        let mut st = state.lock().unwrap();
+        st.scenario = "invalid_dpop_proof";
+        st.pds_calls = 0;
+        st.refresh_calls = 0;
+    }
+    assert!(
+        client
+            .list_records("site.standard.publication", 10, None)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        state.lock().unwrap().refresh_calls,
+        0,
+        "invalid_dpop_proof must not trigger refresh token exchange"
+    );
+
+    // 3. Same DPoP-Nonce returned on use_dpop_nonce must NOT loop/retry identically
+    {
+        let mut st = state.lock().unwrap();
+        st.scenario = "same_nonce";
+        st.pds_calls = 0;
+    }
+    assert!(
+        client
+            .list_records("site.standard.publication", 10, None)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        state.lock().unwrap().pds_calls,
+        1,
+        "identical DPoP-Nonce must not retry"
+    );
+
+    // 4. Token refresh rotates credentials, subsequent PDS 500 fails -> credentials_dirty stays true!
+    {
+        let mut st = state.lock().unwrap();
+        st.scenario = "refresh_then_fail";
+        st.pds_calls = 0;
+        st.refresh_calls = 0;
+    }
+    assert!(
+        client
+            .list_records("site.standard.publication", 10, None)
+            .await
+            .is_err()
+    );
+    assert_eq!(state.lock().unwrap().refresh_calls, 1);
+    assert!(
+        client.is_credentials_dirty(),
+        "rotated credentials must mark client dirty even when follow-up XRPC fails"
+    );
+
+    server_task.abort();
 }

@@ -18,6 +18,7 @@ pub use auth::{
 pub use client::AtprotoClient;
 pub use common_doc::extract_common_publish_doc;
 pub use drivers::{
+    GreenGaleDocumentBuildArgs, StandardContentTarget, StandardDocumentBuildArgs,
     build_greengale_document_record, build_standard_document_record, encode_content_for_format,
 };
 pub use publisher::{generate_tid, publish_to_publications};

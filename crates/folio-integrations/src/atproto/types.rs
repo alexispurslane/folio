@@ -2,12 +2,17 @@
 //! common document IR, format drivers, and publishing.
 
 use crate::IntegrationError;
+use base64::engine::general_purpose::STANDARD as B64_STD;
 use folio_core::PublishedPostLink;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
+
+/// Maximum size in bytes accepted when downloading a publication icon blob via `getBlob`.
+pub const MAX_ICON_BYTES: usize = 1_048_576;
 
 /// Supported ATProto `standard.site` body content formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -59,11 +64,13 @@ impl PublicationFormat {
 }
 
 /// URL path shape inferred from a publication's existing sibling `site.standard.document` records.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PathPattern {
-    /// Path uses the record key directly (for example `/3mbfqhezge25u`, typical for Leaflet/GreenGale).
+    /// Path uses the record key directly (for example `/3mbfqhezge25u`, typical for Leaflet).
     RkeyOnly,
+    /// Path prefixes the record key with a fixed directory (for example `/alice.bsky.social/<rkey>`).
+    PrefixedRkey { prefix: String },
     /// Path prefixes a slug with a fixed directory (for example `/posts/<slug>`).
     PrefixedSlug { prefix: String },
     /// Path uses `/<slug>` at the publication root.
@@ -76,6 +83,14 @@ impl PathPattern {
     pub fn render(&self, rkey: &str, slug: &str) -> String {
         match self {
             Self::RkeyOnly => format!("/{rkey}"),
+            Self::PrefixedRkey { prefix } => {
+                let clean_prefix = prefix.trim_matches('/');
+                if clean_prefix.is_empty() {
+                    format!("/{rkey}")
+                } else {
+                    format!("/{clean_prefix}/{rkey}")
+                }
+            }
             Self::PrefixedSlug { prefix } => {
                 let clean_prefix = prefix.trim_matches('/');
                 if clean_prefix.is_empty() {
@@ -133,8 +148,12 @@ pub struct ScannedPublication {
     #[serde(default)]
     pub format_inferred_by_fallback: bool,
     pub path_pattern: PathPattern,
-    /// Cached raw icon image bytes fetched from the PDS blob (empty when no icon).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Cached normalized PNG icon bytes (max 64x64), base64-encoded in JSON.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "opt_bytes_b64"
+    )]
     pub icon_bytes: Option<Vec<u8>>,
     /// Optional explicit user format override chosen inside the Publish dialog.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -149,8 +168,41 @@ impl ScannedPublication {
     }
 }
 
+mod opt_bytes_b64 {
+    use super::B64_STD;
+    use base64::Engine;
+    use serde::{Deserialize, Deserializer, Serializer, de};
+
+    pub(super) fn serialize<S>(
+        value: &Option<Vec<u8>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match value {
+            Some(bytes) => serializer.serialize_some(&B64_STD.encode(bytes)),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub(super) fn deserialize<'de, D>(deserializer: D) -> Result<Option<Vec<u8>>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let encoded: Option<String> = Option::deserialize(deserializer)?;
+        match encoded {
+            None => Ok(None),
+            Some(raw) => B64_STD
+                .decode(raw.trim())
+                .map(Some)
+                .map_err(|err| de::Error::custom(format!("invalid base64 icon bytes: {err}"))),
+        }
+    }
+}
+
 /// Persistent ATProto OAuth 2.1 credentials (DPoP-bound tokens + persisted ES256 PKCS#8 key).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OAuthSessionCredentials {
     pub client_id: String,
     pub issuer: String,
@@ -167,11 +219,39 @@ pub struct OAuthSessionCredentials {
     pub pds_dpop_nonce: Option<String>,
 }
 
+impl fmt::Debug for OAuthSessionCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OAuthSessionCredentials")
+            .field("client_id", &self.client_id)
+            .field("issuer", &self.issuer)
+            .field("token_endpoint", &self.token_endpoint)
+            .field("revocation_endpoint", &self.revocation_endpoint)
+            .field("access_token", &"[REDACTED]")
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("dpop_pkcs8_b64", &"[REDACTED]")
+            .field("auth_dpop_nonce", &self.auth_dpop_nonce)
+            .field("pds_dpop_nonce", &self.pds_dpop_nonce)
+            .finish()
+    }
+}
+
 /// Persistent legacy ATProto `com.atproto.server.createSession` credentials.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LegacySessionCredentials {
     pub access_jwt: String,
     pub refresh_jwt: String,
+}
+
+impl fmt::Debug for LegacySessionCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LegacySessionCredentials")
+            .field("access_jwt", &"[REDACTED]")
+            .field("refresh_jwt", &"[REDACTED]")
+            .finish()
+    }
 }
 
 /// Active ATProto credential mode.
@@ -183,7 +263,7 @@ pub enum AtprotoCredentials {
 }
 
 /// Persisted ATProto account session and cached scanned publications (`0600` JSON file).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AtprotoAccountSession {
     pub did: String,
     pub handle: String,
@@ -191,6 +271,18 @@ pub struct AtprotoAccountSession {
     pub credentials: AtprotoCredentials,
     #[serde(default)]
     pub publications: Vec<ScannedPublication>,
+}
+
+impl fmt::Debug for AtprotoAccountSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AtprotoAccountSession")
+            .field("did", &self.did)
+            .field("handle", &self.handle)
+            .field("pds_url", &self.pds_url)
+            .field("credentials", &self.credentials)
+            .field("publications_count", &self.publications.len())
+            .finish()
+    }
 }
 
 impl AtprotoAccountSession {
@@ -229,6 +321,7 @@ pub enum AtprotoAuthOutcome {
 pub enum FacetKind {
     Bold,
     Italic,
+    Underline,
     Code,
     Strikethrough,
     Link(String),
@@ -292,6 +385,8 @@ pub struct CommonPublishDoc {
     pub blocks: Vec<CommonBlock>,
     /// Deduplicated local image file paths referenced by `CommonBlock::Image`.
     pub local_images: Vec<PathBuf>,
+    /// Optional document directory used to resolve relative local image paths in Markdown.
+    pub doc_dir: Option<PathBuf>,
 }
 
 /// One record returned by `com.atproto.repo.listRecords`.
@@ -337,6 +432,8 @@ pub struct PublicationPublishResult {
 /// deterministically without network I/O.
 pub trait AtprotoRpc {
     fn did(&self) -> &str;
+
+    fn pds_url(&self) -> &str;
 
     fn list_records(
         &mut self,

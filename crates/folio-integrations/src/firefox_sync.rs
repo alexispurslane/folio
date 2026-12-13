@@ -6,6 +6,7 @@
 //! Works completely standalone without requiring a local Firefox or Zen installation.
 
 use crate::IntegrationError;
+use crate::error::format_http_error;
 use crate::oauth::{
     P256PublicJwk, PkceChallenge, delete_secret_json, load_secret_json, save_secret_json,
 };
@@ -69,7 +70,7 @@ impl Default for SyncEndpoints {
 }
 
 /// Persisted Mozilla Accounts + Sync 1.5 credentials stored on disk with `0600` permissions.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct FirefoxSyncCredentials {
     pub email: Option<String>,
     pub refresh_token: String,
@@ -80,6 +81,20 @@ pub struct FirefoxSyncCredentials {
     pub last_bookmarks_modified: Option<f64>,
     #[serde(default)]
     pub endpoints: SyncEndpoints,
+}
+
+impl std::fmt::Debug for FirefoxSyncCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FirefoxSyncCredentials")
+            .field("email", &self.email)
+            .field("refresh_token", &"[REDACTED]")
+            .field("kid", &self.kid)
+            .field("k_b64", &"[REDACTED]")
+            .field("last_history_modified", &self.last_history_modified)
+            .field("last_bookmarks_modified", &self.last_bookmarks_modified)
+            .field("endpoints", &self.endpoints)
+            .finish()
+    }
 }
 
 impl FirefoxSyncCredentials {
@@ -175,10 +190,19 @@ impl PendingFxAuth {
 }
 
 /// Decrypted `oldsync` scoped key unwrapped from FxA's `keys_jwe`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ScopedSyncKey {
     pub kid: String,
     pub k_b64: String,
+}
+
+impl std::fmt::Debug for ScopedSyncKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScopedSyncKey")
+            .field("kid", &self.kid)
+            .field("k_b64", &"[REDACTED]")
+            .finish()
+    }
 }
 
 /// Sync 1.5 AES-256-CBC + HMAC-SHA256 encryption key pair (`kSync` or collection bulk key).
@@ -501,10 +525,19 @@ pub fn encrypt_keys_jwe_for_test(
 }
 
 /// Hawk v1 credentials (`id` and shared HMAC `key`) for Firefox Sync 1.5 requests.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct HawkCredentials<'a> {
     pub id: &'a str,
     pub key: &'a str,
+}
+
+impl std::fmt::Debug for HawkCredentials<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HawkCredentials")
+            .field("id", &self.id)
+            .field("key", &"[REDACTED]")
+            .finish()
+    }
 }
 
 /// Builds a Hawk v1 SHA-256 `Authorization` header for Firefox Sync 1.5 requests.
@@ -584,8 +617,10 @@ pub async fn exchange_code_for_credentials(
         .await
         .map_err(|e| IntegrationError::Http(format!("reading FxA token response failed: {e}")))?;
     if !status.is_success() {
-        return Err(IntegrationError::Auth(format!(
-            "Mozilla Accounts rejected code ({status}): {text}"
+        return Err(IntegrationError::Auth(format_http_error(
+            "Mozilla Accounts rejected code",
+            status,
+            text.as_bytes(),
         )));
     }
 
@@ -733,8 +768,10 @@ async fn refresh_fxa_access_token(
         .await
         .map_err(|e| IntegrationError::Http(format!("reading refresh response failed: {e}")))?;
     if !tok_status.is_success() {
-        return Err(IntegrationError::Auth(format!(
-            "FxA refresh failed ({tok_status}): {tok_text}"
+        return Err(IntegrationError::Auth(format_http_error(
+            "FxA refresh failed",
+            tok_status,
+            tok_text.as_bytes(),
         )));
     }
     let tok_json: serde_json::Value = serde_json::from_str(&tok_text)
@@ -764,8 +801,10 @@ async fn fetch_sync_token(
         .await
         .map_err(|e| IntegrationError::Http(format!("reading Token Server response failed: {e}")))?;
     if !ts_status.is_success() {
-        return Err(IntegrationError::Auth(format!(
-            "Sync Token Server error ({ts_status}): {ts_text}"
+        return Err(IntegrationError::Auth(format_http_error(
+            "Sync Token Server error",
+            ts_status,
+            ts_text.as_bytes(),
         )));
     }
     serde_json::from_str(&ts_text)
@@ -849,8 +888,10 @@ async fn hawk_get(
         return Ok(("[]".to_owned(), headers));
     }
     if !status.is_success() {
-        return Err(IntegrationError::Http(format!(
-            "Sync storage error ({status}): {body}"
+        return Err(IntegrationError::Http(format_http_error(
+            "Sync storage error",
+            status,
+            body.as_bytes(),
         )));
     }
     Ok((body, headers))
