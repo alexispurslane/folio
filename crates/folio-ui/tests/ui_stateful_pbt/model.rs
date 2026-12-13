@@ -15,6 +15,7 @@ use folio_core::{
     AUTOSAVE_FLUSH_DELAY_MS, AUTOSAVE_IO_BUDGET_MS, BlockAnnotations, BlockComment, BlockFlags,
     BlockText, BlockType, DocPos, DocumentMetadata, KeymapMode, PublishedPostLink, TabSaveState,
 };
+use folio_integrations::atproto::PublicationFormat;
 use folio_spell::normalize_word_entry;
 use folio_ui::app::{LeftDrawer, RightDrawer, SearchPanelMode};
 use folio_ui::settings::{AppSettings, DocumentCitationSettings};
@@ -1786,6 +1787,23 @@ pub struct ExpectedPaneView {
 
 pub const INITIAL_PALETTE_CLOCK_SECS: u64 = 1_700_000_000;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelScannedPublication {
+    pub at_uri: String,
+    pub name: String,
+    pub url: String,
+    pub detected_format: PublicationFormat,
+    pub format_inferred_by_fallback: bool,
+    pub format_override: Option<PublicationFormat>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelAtprotoAccount {
+    pub did: String,
+    pub handle: String,
+    pub publications: Vec<ModelScannedPublication>,
+}
+
 /// One authoritative naive specification of Folio's durable domain, workspace, and persisted state.
 #[derive(Debug, Clone)]
 pub struct ReferenceUiModel {
@@ -1812,6 +1830,8 @@ pub struct ReferenceUiModel {
     pub personal_words: HashSet<String>,
     pub session_ignored: HashSet<String>,
     pub citation_library: BTreeMap<String, BookmarkCitation>,
+    pub firefox_sync_signed_in: bool,
+    pub atproto_session: Option<ModelAtprotoAccount>,
 }
 
 /// Bundled persistent state passed into `ReferenceUiModel::boot_with_autosaves`.
@@ -1824,6 +1844,8 @@ pub struct ModelBootState {
     pub next_disk_rev: u64,
     pub personal_words: HashSet<String>,
     pub citation_library: BTreeMap<String, BookmarkCitation>,
+    pub firefox_sync_signed_in: bool,
+    pub atproto_session: Option<ModelAtprotoAccount>,
     pub cli_path: Option<PathBuf>,
 }
 
@@ -1844,6 +1866,8 @@ impl ReferenceUiModel {
             next_disk_rev: 2,
             personal_words,
             citation_library,
+            firefox_sync_signed_in: false,
+            atproto_session: None,
             cli_path,
         })
     }
@@ -1858,6 +1882,8 @@ impl ReferenceUiModel {
             next_disk_rev,
             personal_words,
             citation_library,
+            firefox_sync_signed_in,
+            atproto_session,
             cli_path,
         } = boot;
         let mut settings = initial_settings.sanitized();
@@ -1867,18 +1893,7 @@ impl ReferenceUiModel {
         let mut next_doc_id = 1usize;
         let mut next_tab_id = 1usize;
 
-        let mut recovered_untitled: Vec<(String, AutosaveModelEntry)> = autosave_files
-            .iter()
-            .filter_map(|(k, v)| match k {
-                AutosaveModelKey::Untitled(slot) => Some((slot.clone(), v.clone())),
-                AutosaveModelKey::Path(_) => None,
-            })
-            .collect();
-        recovered_untitled.sort_by(|a, b| {
-            let na = a.0.parse::<u64>().ok();
-            let nb = b.0.parse::<u64>().ok();
-            na.cmp(&nb).then_with(|| a.0.cmp(&b.0))
-        });
+        let recovered_untitled = sorted_recovered_untitled(&autosave_files);
 
         if let Some(p) = cli_path.clone() {
             let name = p
@@ -2000,6 +2015,8 @@ impl ReferenceUiModel {
             personal_words,
             session_ignored: HashSet::new(),
             citation_library,
+            firefox_sync_signed_in,
+            atproto_session,
         }
     }
 
@@ -3074,6 +3091,63 @@ impl ReferenceUiModel {
         );
     }
 
+    pub fn is_atproto_publish_available(&self) -> bool {
+        self.atproto_session.is_some() && self.settings.integrations.atproto_publishing_enabled
+    }
+
+    pub fn is_firefox_sync_timer_active(&self) -> bool {
+        self.firefox_sync_signed_in && self.settings.integrations.firefox_sync_enabled
+    }
+
+    pub fn expected_initial_checked_publications(&self) -> BTreeSet<String> {
+        let Some(ref session) = self.atproto_session else {
+            return BTreeSet::new();
+        };
+        let live_uris: BTreeSet<String> = session
+            .publications
+            .iter()
+            .map(|p| p.at_uri.clone())
+            .collect();
+        let intersection: BTreeSet<String> = self
+            .settings
+            .integrations
+            .default_publish_publications
+            .iter()
+            .filter(|u| live_uris.contains(*u))
+            .cloned()
+            .collect();
+        if intersection.is_empty() {
+            live_uris
+        } else {
+            intersection
+        }
+    }
+
+    pub fn set_local_firefox_archive_enabled(&mut self, enabled: bool) {
+        self.settings.integrations.local_firefox_archive_enabled = enabled;
+    }
+
+    pub fn set_firefox_sync_enabled(&mut self, enabled: bool) {
+        self.settings.integrations.firefox_sync_enabled = enabled;
+    }
+
+    pub fn set_atproto_publishing_enabled(&mut self, enabled: bool) {
+        self.settings.integrations.atproto_publishing_enabled = enabled;
+    }
+
+    pub fn set_default_publish_publications(&mut self, uris: Vec<String>) {
+        self.settings.integrations.default_publish_publications = uris;
+        self.settings.integrations = self.settings.integrations.clone().sanitized();
+    }
+
+    pub fn set_publication_format_override(&mut self, uri: &str, format: PublicationFormat) {
+        if let Some(ref mut session) = self.atproto_session
+            && let Some(pub_rec) = session.publications.iter_mut().find(|p| p.at_uri == uri)
+        {
+            pub_rec.format_override = Some(format);
+        }
+    }
+
     pub fn toggle_palette_panel(&mut self, target: PanelTarget) {
         match target {
             PanelTarget::Outline => self.toggle_left_drawer_target(LeftDrawer::Outline),
@@ -3130,6 +3204,24 @@ impl ReferenceUiModel {
             self.library_filter = filter;
         }
     }
+}
+
+fn sorted_recovered_untitled(
+    autosave_files: &BTreeMap<AutosaveModelKey, AutosaveModelEntry>,
+) -> Vec<(String, AutosaveModelEntry)> {
+    let mut recovered: Vec<(String, AutosaveModelEntry)> = autosave_files
+        .iter()
+        .filter_map(|(k, v)| match k {
+            AutosaveModelKey::Untitled(slot) => Some((slot.clone(), v.clone())),
+            AutosaveModelKey::Path(_) => None,
+        })
+        .collect();
+    recovered.sort_by(|a, b| {
+        let na = a.0.parse::<u64>().ok();
+        let nb = b.0.parse::<u64>().ok();
+        na.cmp(&nb).then_with(|| a.0.cmp(&b.0))
+    });
+    recovered
 }
 
 fn naive_is_uppercase_transition(line: &str) -> bool {

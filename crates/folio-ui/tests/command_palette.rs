@@ -11,8 +11,8 @@ use folio_ui::app::{FolioBootConfig, Message, SearchPanelMode, SettingsTab};
 use folio_ui::{
     AppSettings, FolioApp, LeftDrawer, PALETTE_MAX_RESULTS, PaletteCommandId, PaletteContext,
     PaletteHotkey, PaletteMessage, PaletteNavKey, PaletteUsageEntry, PaneId, PanelTarget,
-    PaperTheme, RightDrawer, command_unavailable_reason, rank_palette_commands,
-    record_palette_usage,
+    PaperTheme, PublishAvailability, RightDrawer, command_unavailable_reason,
+    rank_palette_commands, record_palette_usage,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -62,6 +62,7 @@ fn default_ctx(mode: KeymapMode) -> PaletteContext {
         has_selection: true,
         show_status_bar: true,
         spellcheck_enabled: true,
+        atproto_publish: PublishAvailability::Unavailable,
     }
 }
 
@@ -162,6 +163,7 @@ fn command_palette_availability_tracks_every_contextual_precondition_boundary() 
         recent_files_len: 1,
         metadata_block_count: 0,
         has_selection: true,
+        atproto_publish: PublishAvailability::Available,
         ..default_ctx(KeymapMode::Cua)
     };
     for id in [
@@ -176,6 +178,7 @@ fn command_palette_availability_tracks_every_contextual_precondition_boundary() 
         PaletteCommandId::FocusNextPane,
         PaletteCommandId::NextTab,
         PaletteCommandId::InsertDocumentMetadata,
+        PaletteCommandId::PublishStandardSite,
     ] {
         assert_eq!(
             command_unavailable_reason(id, &all_ready),
@@ -218,6 +221,10 @@ fn command_palette_availability_tracks_every_contextual_precondition_boundary() 
             "{id:?} must explain why it is unavailable"
         );
     }
+    assert!(
+        command_unavailable_reason(PaletteCommandId::PublishStandardSite, &none_ready).is_some(),
+        "PublishStandardSite must be unavailable when ATProto publishing is unavailable"
+    );
 }
 
 #[test]
@@ -1454,5 +1461,99 @@ fn command_palette_surfaces_and_executes_screenplay_turn_into_dual_and_alt_comma
         app.inspect_ui_state().active_doc_blocks[0].1,
         "Opening prose paragraph.",
         "Cycle Next Alt Line must swap back to the saved Alt phrasing"
+    );
+}
+
+#[test]
+fn command_palette_settings_integrations_and_publish_availability() {
+    use folio_integrations::atproto::{
+        AtprotoAccountSession, AtprotoCredentials, LegacySessionCredentials, PathPattern,
+        PublicationFormat, ScannedPublication,
+    };
+    use folio_ui::app::IntegrationsAction;
+
+    assert_eq!(
+        PaletteCommandId::SettingsIntegrations.spec().key,
+        "settings.integrations"
+    );
+    assert_eq!(
+        PaletteCommandId::SettingsIntegrations.spec().label,
+        "Settings: Integrations"
+    );
+    assert_eq!(
+        PaletteCommandId::PublishStandardSite.spec().key,
+        "publish.standard_site"
+    );
+    assert_eq!(PaletteCommandId::PublishStandardSite.spec().label, "Publish");
+
+    let tmp = TempDir::new().expect("tempdir");
+    let mut app = boot_palette_app(tmp.path().join("settings.json"), Vec::new());
+
+    // Signed out: Publish is unavailable and Settings: Integrations opens Integrations tab.
+    assert!(!app.is_atproto_publish_available());
+    assert_eq!(
+        app.command_palette_context_snapshot().atproto_publish,
+        PublishAvailability::Unavailable
+    );
+    let _ = app.update(Message::Palette(PaletteMessage::Execute(
+        PaletteCommandId::SettingsIntegrations,
+    )));
+    assert!(app.inspect_ui_state().overlays.settings_open);
+    assert_eq!(app.active_settings_tab(), SettingsTab::Integrations);
+
+    let _ = app.update(Message::Palette(PaletteMessage::Open));
+    let _ = app.update(Message::Palette(PaletteMessage::Execute(
+        PaletteCommandId::PublishStandardSite,
+    )));
+    assert!(
+        !app.is_publish_dialog_open(),
+        "Publish command must stay blocked when signed out"
+    );
+    assert!(app.is_command_palette_open());
+
+    // Signed in + enabled: Publish becomes available and opens ActiveOverlay::Publish.
+    app.set_atproto_session_for_tests(Some(AtprotoAccountSession {
+        did: "did:plc:pal".into(),
+        handle: "pal.bsky.social".into(),
+        pds_url: "https://pds.example".into(),
+        credentials: AtprotoCredentials::Legacy(LegacySessionCredentials {
+            access_jwt: "acc".into(),
+            refresh_jwt: "ref".into(),
+        }),
+        publications: vec![ScannedPublication {
+            at_uri: "at://did:plc:pal/site.standard.publication/main".into(),
+            rkey: "main".into(),
+            name: "Main Journal".into(),
+            url: "https://pal.leaflet.pub".into(),
+            description: None,
+            detected_format: PublicationFormat::Leaflet,
+            format_inferred_by_fallback: false,
+            path_pattern: PathPattern::RkeyOnly,
+            icon_bytes: None,
+            format_override: None,
+        }],
+    }));
+    assert!(app.is_atproto_publish_available());
+    assert_eq!(
+        app.command_palette_context_snapshot().atproto_publish,
+        PublishAvailability::Available
+    );
+    let _ = app.update(Message::Palette(PaletteMessage::Execute(
+        PaletteCommandId::PublishStandardSite,
+    )));
+    assert!(
+        app.is_publish_dialog_open(),
+        "Publish command must open ActiveOverlay::Publish when signed in and enabled"
+    );
+
+    // Disabling ATProto publishing closes the open modal and marks Publish unavailable.
+    let _ = app.update(Message::Integrations(
+        IntegrationsAction::SetAtprotoPublishingEnabled(false),
+    ));
+    assert!(!app.is_atproto_publish_available());
+    assert!(!app.is_publish_dialog_open());
+    assert_eq!(
+        app.command_palette_context_snapshot().atproto_publish,
+        PublishAvailability::Unavailable
     );
 }

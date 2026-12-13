@@ -9,16 +9,24 @@ use crate::executor_interactive::{
 use crate::executor_palette::execute_palette_action;
 use crate::executor_screenplay::execute_screenwriting_action;
 use crate::fixtures::{FixturePaths, PBT_TODAY_YMD, TEXT_SNIPPETS, boot_headless_app};
-use crate::model::{ModelBlock, ModelBootState, PreCrashDocDurability, ReferenceUiModel};
+use crate::model::{
+    ModelAtprotoAccount, ModelBlock, ModelBootState, ModelScannedPublication,
+    PreCrashDocDurability, ReferenceUiModel,
+};
 use crate::oracles::{expected_reconciled_blocks_and_authors, verify_crash_durability_oracle};
 use crate::search_model::{PREVIEW_OVERRIDES, SEARCH_PRESETS};
 use crate::sub_driver::IcedSubscriptionDriver;
 use folio_core::{BlockFlags, BlockType, DocPos, DocumentMetadataField, EditorCommand};
+use folio_integrations::atproto::{
+    AtprotoAccountSession, AtprotoCredentials, LegacySessionCredentials, PathPattern,
+    PublicationFormat, PublicationPublishResult, ScannedPublication,
+};
+use folio_integrations::firefox_sync::{FirefoxSyncCredentials, SyncEndpoints};
 use folio_ui::app::{
     BlockFlagAction, FileMenuSubmenu, FocusDimmingChoice, FolioApp, FontChoice,
-    HeadingAlignmentChoice, LeftDrawer, Message, MetadataAction, PlacementChoice, RasterChoice,
-    SearchPanelMode, ShortcutDispatch, StyleChoice, ThemeChoice, UnsavedDialogAction,
-    map_global_shortcut,
+    HeadingAlignmentChoice, IntegrationsAction, LeftDrawer, Message, MetadataAction,
+    PlacementChoice, RasterChoice, SearchPanelMode, ShortcutDispatch, StyleChoice, ThemeChoice,
+    UnsavedDialogAction, map_global_shortcut,
 };
 use folio_ui::settings::{AppSettings, AuthorField, DocumentCitationSettings};
 use folio_ui::{DocumentSignal, PaneId};
@@ -1929,6 +1937,14 @@ fn execute_chrome_and_relaunch_action(
                 assert_eq!(app.inspect_ui_state().settings_tab, *tab);
             }
         }
+        UiAction::ToggleLocalFirefoxArchive(_)
+        | UiAction::SetFirefoxSyncSession { .. }
+        | UiAction::ToggleFirefoxSyncEnabled(_)
+        | UiAction::SetAtprotoSession { .. }
+        | UiAction::ToggleAtprotoPublishingEnabled(_)
+        | UiAction::PublishWorkflow { .. } => {
+            execute_integrations_action(app, model, harness, action);
+        }
         UiAction::AdvanceClockMs(delta_ms) => {
             harness
                 .sub_driver
@@ -2195,6 +2211,8 @@ fn reboot_app_and_model_after_quit(
     let sidecars = model.sidecar_files.clone();
     let personal = model.personal_words.clone();
     let library = model.citation_library.clone();
+    let firefox_sync_signed_in = model.firefox_sync_signed_in;
+    let atproto_session = model.atproto_session.clone();
     let boot_clock_ms = app.monotonic_clock_ms();
     *model = ReferenceUiModel::boot_with_autosaves(ModelBootState {
         settings: persisted,
@@ -2205,6 +2223,8 @@ fn reboot_app_and_model_after_quit(
         next_disk_rev: prev_next_disk_rev,
         personal_words: personal,
         citation_library: library,
+        firefox_sync_signed_in,
+        atproto_session,
         cli_path,
     });
     model.palette_clock_secs = prev_palette_clock;
@@ -2233,6 +2253,7 @@ fn execute_press_escape(app: &mut FolioApp) {
     let had_palette = app.is_command_palette_open();
     let had_kill = app.is_kill_ring_picker_open();
     let had_settings = before.overlays.settings_open;
+    let had_publish = app.is_publish_dialog_open();
     let had_auto = app.active_autocomplete_snapshot().is_some();
     let ev = Event::Keyboard(keyboard::Event::KeyPressed {
         key: keyboard::Key::Named(keyboard::key::Named::Escape),
@@ -2250,6 +2271,7 @@ fn execute_press_escape(app: &mut FolioApp) {
         || had_palette
         || had_kill
         || had_settings
+        || had_publish
         || had_auto;
     match map_global_shortcut(&ev, app.shortcut_context()) {
         ShortcutDispatch::Intercept(msg) => {
@@ -2283,6 +2305,8 @@ fn execute_press_escape(app: &mut FolioApp) {
         assert!(!app.is_kill_ring_picker_open());
     } else if had_settings {
         assert!(!after.overlays.settings_open);
+    } else if had_publish {
+        assert!(!app.is_publish_dialog_open());
     } else if had_auto {
         assert!(app.active_autocomplete_snapshot().is_none());
     }
@@ -2345,6 +2369,7 @@ fn execute_hover_link_action(app: &mut FolioApp, choice: Option<usize>) {
         || app.is_citation_editor_open()
         || app.is_kill_ring_picker_open()
         || app.is_command_palette_open()
+        || app.is_publish_dialog_open()
         || app.is_context_menu_open();
     if blocked {
         assert_eq!(app.hovered_link(), None);
@@ -2454,5 +2479,296 @@ fn execute_activate_link_action(
                 assert!(toast.starts_with("Save this document first"));
             }
         }
+    }
+}
+
+fn build_test_firefox_sync_creds() -> FirefoxSyncCredentials {
+    FirefoxSyncCredentials {
+        email: Some("writer@example.org".to_owned()),
+        refresh_token: "pbt-fx-refresh-token".to_owned(),
+        kid: "pbt-kid".to_owned(),
+        k_b64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_owned(),
+        last_history_modified: None,
+        last_bookmarks_modified: None,
+        endpoints: SyncEndpoints::default(),
+    }
+}
+
+fn build_test_atproto_session(pub_set: u8) -> (AtprotoAccountSession, ModelAtprotoAccount) {
+    let did = "did:plc:folio-pbt".to_owned();
+    let handle = "writer.bsky.social".to_owned();
+    let leaflet_pub = ScannedPublication {
+        at_uri: "at://did:plc:folio-pbt/site.standard.publication/pub-leaflet".to_owned(),
+        rkey: "pub-leaflet".to_owned(),
+        name: "Field Notes".to_owned(),
+        url: "https://writer.leaflet.pub".to_owned(),
+        description: Some("Essays on tools for thought".to_owned()),
+        detected_format: PublicationFormat::Leaflet,
+        format_inferred_by_fallback: false,
+        path_pattern: PathPattern::RkeyOnly,
+        icon_bytes: None,
+        format_override: None,
+    };
+    let custom_pub = ScannedPublication {
+        at_uri: "at://did:plc:folio-pbt/site.standard.publication/pub-custom".to_owned(),
+        rkey: "pub-custom".to_owned(),
+        name: "Custom Journal".to_owned(),
+        url: "https://notes.example.org".to_owned(),
+        description: None,
+        detected_format: PublicationFormat::Markpub,
+        format_inferred_by_fallback: true,
+        path_pattern: PathPattern::RootSlug,
+        icon_bytes: None,
+        format_override: None,
+    };
+    let publications = match pub_set % 3 {
+        0 => Vec::new(),
+        1 => vec![leaflet_pub],
+        _ => vec![leaflet_pub, custom_pub],
+    };
+    let model_pubs = publications
+        .iter()
+        .map(|p| ModelScannedPublication {
+            at_uri: p.at_uri.clone(),
+            name: p.name.clone(),
+            url: p.url.clone(),
+            detected_format: p.detected_format,
+            format_inferred_by_fallback: p.format_inferred_by_fallback,
+            format_override: p.format_override,
+        })
+        .collect();
+    let session = AtprotoAccountSession {
+        did: did.clone(),
+        handle: handle.clone(),
+        pds_url: "https://pds.example.org".to_owned(),
+        credentials: AtprotoCredentials::Legacy(LegacySessionCredentials {
+            access_jwt: "pbt-access".to_owned(),
+            refresh_jwt: "pbt-refresh".to_owned(),
+        }),
+        publications,
+    };
+    let model_acct = ModelAtprotoAccount {
+        did,
+        handle,
+        publications: model_pubs,
+    };
+    (session, model_acct)
+}
+
+struct PublishWorkflowArgs {
+    toggle_mask: u8,
+    override_format_slot: Option<u8>,
+    submit: bool,
+    rkey_seed: u32,
+}
+
+fn execute_integrations_action(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    harness: &StepHarness<'_, '_>,
+    action: &UiAction,
+) {
+    match action {
+        UiAction::ToggleLocalFirefoxArchive(enabled) => {
+            let _ = app.update(Message::Integrations(
+                IntegrationsAction::SetLocalFirefoxArchiveEnabled(*enabled),
+            ));
+            model.set_local_firefox_archive_enabled(*enabled);
+            assert!(
+                !app.has_firefox_watcher_running(),
+                "headless test app booted with enable_firefox_watcher=false must never spawn host Firefox watcher"
+            );
+        }
+        UiAction::SetFirefoxSyncSession { signed_in } => {
+            if *signed_in {
+                app.set_firefox_sync_session_for_tests(Some(build_test_firefox_sync_creds()));
+                model.firefox_sync_signed_in = true;
+            } else {
+                let _ = app.update(Message::DisconnectFirefoxSync);
+                model.firefox_sync_signed_in = false;
+            }
+            harness.sub_driver.borrow_mut().sync(app);
+        }
+        UiAction::ToggleFirefoxSyncEnabled(enabled) => {
+            let _ = app.update(Message::Integrations(
+                IntegrationsAction::SetFirefoxSyncEnabled(*enabled),
+            ));
+            model.set_firefox_sync_enabled(*enabled);
+            harness.sub_driver.borrow_mut().sync(app);
+        }
+        UiAction::SetAtprotoSession { signed_in, pub_set } => {
+            if *signed_in {
+                let (session, model_acct) = build_test_atproto_session(*pub_set);
+                app.set_atproto_session_for_tests(Some(session));
+                model.atproto_session = Some(model_acct);
+            } else {
+                let _ = app.update(Message::Integrations(IntegrationsAction::DisconnectAtproto));
+                model.atproto_session = None;
+                assert!(
+                    !app.is_publish_dialog_open(),
+                    "disconnecting ATProto must close an open Publish dialog"
+                );
+                if let Some(p) = app.atproto_account_path() {
+                    assert!(
+                        !p.exists(),
+                        "disconnecting ATProto must remove persisted atproto_account.json"
+                    );
+                }
+            }
+        }
+        UiAction::ToggleAtprotoPublishingEnabled(enabled) => {
+            let _ = app.update(Message::Integrations(
+                IntegrationsAction::SetAtprotoPublishingEnabled(*enabled),
+            ));
+            model.set_atproto_publishing_enabled(*enabled);
+            if !*enabled {
+                assert!(
+                    !app.is_publish_dialog_open(),
+                    "disabling ATProto publishing must close an open Publish dialog"
+                );
+            }
+        }
+        UiAction::PublishWorkflow {
+            toggle_mask,
+            override_format_slot,
+            submit,
+            rkey_seed,
+        } => {
+            execute_publish_workflow(
+                app,
+                model,
+                PublishWorkflowArgs {
+                    toggle_mask: *toggle_mask,
+                    override_format_slot: *override_format_slot,
+                    submit: *submit,
+                    rkey_seed: *rkey_seed,
+                },
+            );
+        }
+        _ => {}
+    }
+}
+
+fn execute_publish_workflow(
+    app: &mut FolioApp,
+    model: &mut ReferenceUiModel,
+    args: PublishWorkflowArgs,
+) {
+    let PublishWorkflowArgs {
+        toggle_mask,
+        override_format_slot,
+        submit,
+        rkey_seed,
+    } = args;
+    let _ = app.update(Message::Integrations(IntegrationsAction::OpenPublishDialog));
+    if !model.is_atproto_publish_available() {
+        assert!(
+            !app.is_publish_dialog_open(),
+            "OpenPublishDialog must stay closed when ATProto publishing is unavailable"
+        );
+        return;
+    }
+    assert!(
+        app.is_publish_dialog_open(),
+        "OpenPublishDialog must open ActiveOverlay::Publish when signed in and enabled"
+    );
+    let snap = app
+        .publish_dialog_snapshot()
+        .expect("publish dialog snapshot present");
+    let expected_initial = model.expected_initial_checked_publications();
+    assert_eq!(
+        snap.checked_uris, expected_initial,
+        "Publish dialog initial checked publications diverged from intersection-or-all rule"
+    );
+
+    let pubs = model
+        .atproto_session
+        .as_ref()
+        .map(|s| s.publications.clone())
+        .unwrap_or_default();
+    let mut expected_checked = expected_initial;
+    for (idx, pub_rec) in pubs.iter().enumerate() {
+        if (toggle_mask & (1u8 << (idx.min(7)))) != 0 {
+            let next_checked = !expected_checked.contains(&pub_rec.at_uri);
+            let _ = app.update(Message::Integrations(
+                IntegrationsAction::TogglePublishPublication {
+                    uri: pub_rec.at_uri.clone(),
+                    checked: next_checked,
+                },
+            ));
+            if next_checked {
+                expected_checked.insert(pub_rec.at_uri.clone());
+            } else {
+                expected_checked.remove(&pub_rec.at_uri);
+            }
+        }
+    }
+    if let Some(slot) = override_format_slot
+        && let Some(fallback_pub) = pubs.iter().find(|p| p.format_inferred_by_fallback)
+    {
+        let all = PublicationFormat::all();
+        let chosen = all[usize::from(slot) % all.len()];
+        let _ = app.update(Message::Integrations(
+            IntegrationsAction::SetPublicationFormatOverride {
+                uri: fallback_pub.at_uri.clone(),
+                format: chosen,
+            },
+        ));
+        model.set_publication_format_override(&fallback_pub.at_uri, chosen);
+    }
+
+    let snap_after = app
+        .publish_dialog_snapshot()
+        .expect("publish dialog still open");
+    assert_eq!(snap_after.checked_uris, expected_checked);
+
+    if submit && !expected_checked.is_empty() {
+        let _ = app.update(Message::Integrations(IntegrationsAction::SubmitPublish));
+        let ordered_checked: Vec<String> = pubs
+            .iter()
+            .filter(|p| expected_checked.contains(&p.at_uri))
+            .map(|p| p.at_uri.clone())
+            .collect();
+        model.set_default_publish_publications(ordered_checked.clone());
+
+        let model_doc_id = model.active_doc_id();
+        let mut results = Vec::new();
+        for (i, uri) in ordered_checked.iter().enumerate() {
+            let pub_rec = pubs.iter().find(|p| &p.at_uri == uri).expect("pub exists");
+            let eff_fmt = pub_rec.format_override.unwrap_or(pub_rec.detected_format);
+            let existing = model.active_doc().published_posts.get(uri).cloned();
+            let rkey = existing
+                .as_ref()
+                .map(|e| e.rkey.clone())
+                .unwrap_or_else(|| format!("3p{:011x}", u64::from(rkey_seed) + i as u64 + 1));
+            let path = existing
+                .as_ref()
+                .map(|e| e.path.clone())
+                .unwrap_or_else(|| format!("/{rkey}"));
+            let link = folio_core::PublishedPostLink {
+                publication_uri: uri.clone(),
+                document_uri: format!("at://did:plc:folio-pbt/site.standard.document/{rkey}"),
+                rkey: rkey.clone(),
+                path,
+                format: eff_fmt.as_str().to_owned(),
+                published_at: existing
+                    .as_ref()
+                    .map(|e| e.published_at.clone())
+                    .unwrap_or_else(|| "2026-12-13T12:00:00Z".to_owned()),
+                updated_at: format!("2026-12-13T12:01:{:02}Z", rkey_seed % 60),
+                greengale_uri: (eff_fmt == PublicationFormat::GreenGale).then(|| {
+                    format!("at://did:plc:folio-pbt/app.greengale.document/{rkey}")
+                }),
+            };
+            results.push(PublicationPublishResult {
+                publication_uri: uri.clone(),
+                publication_name: pub_rec.name.clone(),
+                outcome: Ok(link.clone()),
+            });
+            model.record_published_post(model_doc_id, link);
+        }
+        app.complete_publish_for_tests(results);
+        let _ = app.update(Message::Integrations(IntegrationsAction::ClosePublishDialog));
+        assert!(!app.is_publish_dialog_open());
     }
 }

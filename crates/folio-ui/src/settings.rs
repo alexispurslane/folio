@@ -207,6 +207,49 @@ impl Default for WritingBehaviorSettings {
     }
 }
 
+/// External browser archive, cloud sync, and ATProto publishing toggles persisted as flat keys
+/// in `settings.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IntegrationSettings {
+    #[serde(default = "default_true")]
+    pub local_firefox_archive_enabled: bool,
+    #[serde(default = "default_true")]
+    pub firefox_sync_enabled: bool,
+    #[serde(default = "default_true")]
+    pub atproto_publishing_enabled: bool,
+    /// Remembered publication AT-URIs pre-checked in the Publish dialog for future essays.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub default_publish_publications: Vec<String>,
+}
+
+impl Default for IntegrationSettings {
+    fn default() -> Self {
+        Self {
+            local_firefox_archive_enabled: true,
+            firefox_sync_enabled: true,
+            atproto_publishing_enabled: true,
+            default_publish_publications: Vec::new(),
+        }
+    }
+}
+
+impl IntegrationSettings {
+    /// Trims and deduplicates remembered publication AT-URIs while preserving order.
+    pub fn sanitized(mut self) -> Self {
+        let mut seen = std::collections::HashSet::new();
+        let mut cleaned = Vec::with_capacity(self.default_publish_publications.len());
+        for raw in self.default_publish_publications {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+                cleaned.push(trimmed.to_owned());
+            }
+        }
+        self.default_publish_publications = cleaned;
+        self
+    }
+}
+
 /// Complete set of user-configurable Folio settings persisted across launches.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -248,6 +291,8 @@ pub struct AppSettings {
     pub canvas_guides: CanvasGuideSettings,
     #[serde(flatten)]
     pub writing: WritingBehaviorSettings,
+    #[serde(flatten)]
+    pub integrations: IntegrationSettings,
     /// Last active tab inside the left Document sidebar (`Outline`, `Search`, `Spelling`).
     #[serde(default = "default_left_drawer")]
     pub left_drawer_tab: LeftDrawer,
@@ -311,6 +356,7 @@ impl Default for AppSettings {
             },
             canvas_guides: CanvasGuideSettings::default(),
             writing: WritingBehaviorSettings::default(),
+            integrations: IntegrationSettings::default(),
             left_drawer_tab: LeftDrawer::Outline,
             right_drawer_tab: RightDrawer::DocumentCitations,
             recent_files: Vec::new(),
@@ -360,6 +406,7 @@ impl AppSettings {
         }
         self.recent_files = cleaned;
         self.author = self.author.sanitized();
+        self.integrations = self.integrations.sanitized();
         self.document_citations
             .retain(|path, _| !path.as_os_str().is_empty());
         self

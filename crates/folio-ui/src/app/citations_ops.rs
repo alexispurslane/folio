@@ -83,7 +83,7 @@ fn apply_firefox_watcher_batch(
     }
 }
 
-fn spawn_firefox_watcher(
+pub(super) fn spawn_firefox_watcher(
     enable: bool,
     citation_store: &Arc<Mutex<CitationStore>>,
     worker_events_tx: UnboundedSender<WorkerEvent>,
@@ -108,24 +108,38 @@ fn spawn_firefox_watcher(
     ))
 }
 
+pub(super) struct BackgroundBootOptions<'a> {
+    pub(super) citations_db_path: Option<&'a std::path::Path>,
+    pub(super) spawn_local_firefox_watcher: bool,
+    pub(super) load_firefox_sync_from_path: Option<&'a std::path::Path>,
+    pub(super) load_atproto_from_path: Option<&'a std::path::Path>,
+}
+
 pub(super) struct BackgroundBootServices {
     pub(super) cite: CitationBackendBundle,
     pub(super) sync_creds: Option<FirefoxSyncCredentials>,
+    pub(super) atproto_session: Option<folio_integrations::atproto::AtprotoAccountSession>,
     pub(super) http_client: reqwest::Client,
     pub(super) favicon_client: reqwest::Client,
 }
 
 pub(super) fn boot_background_services(
-    citations_db_path: Option<&std::path::Path>,
-    enable_firefox_watcher: bool,
-    load_sync_creds: bool,
+    opts: BackgroundBootOptions<'_>,
     worker_events_tx: UnboundedSender<WorkerEvent>,
 ) -> BackgroundBootServices {
-    let cite = open_citation_backend(citations_db_path, enable_firefox_watcher, worker_events_tx);
-    let sync_creds = load_sync_creds
-        .then(FirefoxSyncCredentials::default_path)
-        .flatten()
-        .and_then(|p| FirefoxSyncCredentials::load(&p).ok().flatten());
+    let cite = open_citation_backend(
+        opts.citations_db_path,
+        opts.spawn_local_firefox_watcher,
+        worker_events_tx,
+    );
+    let sync_creds = opts
+        .load_firefox_sync_from_path
+        .and_then(|p| FirefoxSyncCredentials::load(p).ok().flatten());
+    let atproto_session = opts.load_atproto_from_path.and_then(|p| {
+        folio_integrations::atproto::AtprotoAccountSession::load(p)
+            .ok()
+            .flatten()
+    });
     let mk_client = |secs| {
         reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(secs))
@@ -135,6 +149,7 @@ pub(super) fn boot_background_services(
     BackgroundBootServices {
         cite,
         sync_creds,
+        atproto_session,
         http_client: mk_client(15),
         favicon_client: mk_client(4),
     }
@@ -459,7 +474,9 @@ impl FolioApp {
     }
 
     pub(super) fn spawn_cloud_sync(&mut self) -> Task<Message> {
-        if self.citations_ui.cloud_sync.in_flight {
+        if !self.settings.integrations.firefox_sync_enabled
+            || self.citations_ui.cloud_sync.in_flight
+        {
             return Task::none();
         }
         let Some(mut creds) = self.citations_ui.cloud_sync.creds.clone() else {

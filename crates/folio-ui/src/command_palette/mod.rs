@@ -181,7 +181,8 @@ pub enum PaletteCommandId {
     SettingsWriting,
     SettingsAuthor,
     SettingsCitations,
-    SettingsFirefoxSync,
+    SettingsIntegrations,
+    PublishStandardSite,
     ThemePaperLight,
     ThemeWarmSepia,
     ThemeDarkInk,
@@ -236,6 +237,14 @@ impl PaletteCommandId {
     }
 }
 
+/// Availability of ATProto `standard.site` publishing evaluated from live account and settings state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PublishAvailability {
+    #[default]
+    Unavailable,
+    Available,
+}
+
 /// Minimal live snapshot of workspace and editor state used to evaluate availability
 /// and construct the target Iced `Message` for any Command Palette command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -254,6 +263,7 @@ pub struct PaletteContext {
     pub has_selection: bool,
     pub show_status_bar: bool,
     pub spellcheck_enabled: bool,
+    pub atproto_publish: PublishAvailability,
 }
 
 /// One ranked match returned for rendering inside the Spotlight Command Palette.
@@ -290,6 +300,11 @@ pub fn command_unavailable_reason(
             if ctx.metadata_block_count > 0 =>
         {
             Some("Document already has a metadata block")
+        }
+        PaletteCommandId::PublishStandardSite
+            if ctx.atproto_publish == PublishAvailability::Unavailable =>
+        {
+            Some("Sign in to ATProto in Settings > Integrations")
         }
         _ => None,
     }
@@ -657,7 +672,12 @@ fn workspace_or_settings_message(id: PaletteCommandId, ctx: &PaletteContext) -> 
         PaletteCommandId::SettingsWriting => Message::OpenSettingsTab(SettingsTab::Writing),
         PaletteCommandId::SettingsAuthor => Message::OpenSettingsTab(SettingsTab::Author),
         PaletteCommandId::SettingsCitations => Message::OpenSettingsTab(SettingsTab::Citations),
-        PaletteCommandId::SettingsFirefoxSync => Message::OpenSettingsTab(SettingsTab::FirefoxSync),
+        PaletteCommandId::SettingsIntegrations => {
+            Message::OpenSettingsTab(SettingsTab::Integrations)
+        }
+        PaletteCommandId::PublishStandardSite => {
+            Message::Integrations(crate::app::IntegrationsAction::OpenPublishDialog)
+        }
         PaletteCommandId::ThemePaperLight => {
             Message::SelectTheme(ThemeChoice(PaperTheme::PaperLight))
         }

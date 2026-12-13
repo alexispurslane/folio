@@ -943,6 +943,7 @@ impl FolioApp {
     /// tabs 1-to-1, and checks every open `DocumentBuffer`'s and `UiBlockCache`'s invariants.
     pub fn check_internal_invariants(&self) {
         self.workspace.check_invariants();
+        self.check_integrations_invariants();
         let live_tabs: std::collections::HashSet<crate::workspace::TabId> = self
             .workspace
             .pane_ids()

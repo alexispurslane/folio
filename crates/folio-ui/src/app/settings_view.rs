@@ -1,6 +1,14 @@
-//! Tabbed Settings modal (Typography, Writing, Citations, Firefox Sync) built on
+//! Tabbed Settings modal (Typography, Writing, Author, Citations, Integrations) built on
 //! `crate::kit` topic sections and grouped preference cards.
 
+use super::integrations_ops::{
+    ATPROTO_2FA_INPUT_ID, ATPROTO_HANDLE_INPUT_ID, ATPROTO_LEGACY_SUBMIT_ID,
+    ATPROTO_OAUTH_START_ID, ATPROTO_PASSWORD_INPUT_ID, ATPROTO_SIGNIN_CANCEL_ID,
+    ATPROTO_TOGGLE_LEGACY_MODE_ID, AtprotoSignInMode, IntegrationsAction,
+    SETTINGS_ATPROTO_CHECKBOX_ID, SETTINGS_ATPROTO_DISCONNECT_ID, SETTINGS_ATPROTO_SIGNIN_ID,
+    SETTINGS_FIREFOX_DISCONNECT_ID, SETTINGS_FIREFOX_SIGNIN_ID, SETTINGS_FIREFOX_SYNC_CHECKBOX_ID,
+    SETTINGS_LOCAL_FIREFOX_CHECKBOX_ID,
+};
 use super::{FolioApp, Message, SettingsTab};
 use crate::icons;
 use crate::kit;
@@ -111,7 +119,7 @@ impl FolioApp {
             SettingsTab::Writing => "Writing",
             SettingsTab::Author => "Author",
             SettingsTab::Citations => "Citations",
-            SettingsTab::FirefoxSync => "Firefox Sync",
+            SettingsTab::Integrations => "Integrations",
         };
 
         let content_header = container(
@@ -146,7 +154,7 @@ impl FolioApp {
             SettingsTab::Writing => self.view_settings_writing(),
             SettingsTab::Author => self.view_settings_author(),
             SettingsTab::Citations => self.view_settings_citations(),
-            SettingsTab::FirefoxSync => self.view_settings_sync(),
+            SettingsTab::Integrations => self.view_settings_integrations(),
         };
 
         let right_pane = column![
@@ -249,10 +257,10 @@ impl FolioApp {
                 "Citations",
             ),
             nav_item(
-                SettingsTab::FirefoxSync,
-                "settings-nav-firefox-sync",
-                icons::FIREFOX_SVG,
-                "Firefox Sync",
+                SettingsTab::Integrations,
+                super::SETTINGS_NAV_INTEGRATIONS_ID,
+                icons::PLUG_SVG,
+                "Integrations",
             ),
         ]
         .spacing(4)
@@ -790,55 +798,102 @@ impl FolioApp {
         kit::topic_section("Defaults for new documents", body, p)
     }
 
-    fn view_settings_sync(&self) -> Element<'_, Message> {
+    fn view_settings_integrations(&self) -> Element<'_, Message> {
         let p = self.settings.theme.palette();
+        let local_row = self.view_settings_local_firefox_row(p);
+        let fx_sync_row = self.view_settings_firefox_sync_row(p);
+        let atproto_row = self.view_settings_atproto_row(p);
+
+        kit::topic_section(
+            "Integrations",
+            kit::grouped_card(vec![local_row, fx_sync_row, atproto_row], p),
+            p,
+        )
+    }
+
+    fn view_settings_local_firefox_row(
+        &self,
+        p: crate::theme::ThemePalette,
+    ) -> Element<'_, Message> {
         let snap = self.citations_ui.search_index.load();
         let bm_count = snap.bookmarks_count();
         let hist_count = snap.history_count();
-
-        let header_row: Element<'_, Message> = row![
-            icons::icon_svg(icons::FIREFOX_SVG, 24.0, kit::rgba(p.accent)),
-            column![
-                text("Firefox Sync").size(12.5).color(kit::rgba(p.ink)),
-                text("Sync Firefox bookmarks and browsing history into Folio's citation Library.")
-                    .size(11.5)
-                    .color(kit::rgba(p.muted_ink)),
-            ]
-            .spacing(2),
+        let toggle = kit::with_id(
+            SETTINGS_LOCAL_FIREFOX_CHECKBOX_ID,
+            kit::checkbox_option(
+                self.settings.integrations.local_firefox_archive_enabled,
+                "Local Firefox / Zen browser archive",
+                |v| Message::Integrations(IntegrationsAction::SetLocalFirefoxArchiveEnabled(v)),
+                p,
+            ),
+        );
+        column![
+            toggle,
+            text(format!(
+                "Watch local browser profiles for citations ({bm_count} bookmarks · {hist_count} history entries)."
+            ))
+            .size(11.0)
+            .color(kit::rgba(p.muted_ink)),
         ]
-        .spacing(12)
-        .align_y(Alignment::Center)
-        .into();
+        .spacing(4)
+        .into()
+    }
 
-        let sync_row: Element<'_, Message> = if let Some(ref creds) = self.citations_ui.cloud_sync.creds {
+    fn view_settings_firefox_sync_row(
+        &self,
+        p: crate::theme::ThemePalette,
+    ) -> Element<'_, Message> {
+        if let Some(ref creds) = self.citations_ui.cloud_sync.creds {
             let acct = creds
                 .email
                 .as_deref()
                 .unwrap_or("Mozilla Account connected");
-            let sync_btn_label = if self.citations_ui.cloud_sync.in_flight {
-                "Syncing…"
-            } else {
-                "Sync Now"
-            };
-            column![
-                text(acct).size(12.5).color(kit::rgba(p.ink)),
-                text(format!(
-                    "{bm_count} bookmarks · {hist_count} history entries"
-                ))
-                .size(11.5)
-                .color(kit::rgba(p.muted_ink)),
-                row![
-                    kit::primary_button(sync_btn_label, Message::TriggerCloudSync, p),
-                    kit::subtle_button("Disconnect", Message::DisconnectFirefoxSync, p),
+            let enabled = self.settings.integrations.firefox_sync_enabled;
+            let toggle = kit::with_id(
+                SETTINGS_FIREFOX_SYNC_CHECKBOX_ID,
+                kit::checkbox_option(
+                    enabled,
+                    "Firefox Sync",
+                    |v| Message::Integrations(IntegrationsAction::SetFirefoxSyncEnabled(v)),
+                    p,
+                ),
+            );
+            let mut actions = row![].spacing(6).align_y(Alignment::Center);
+            if enabled {
+                let sync_label = if self.citations_ui.cloud_sync.in_flight {
+                    "Syncing…"
+                } else {
+                    "Sync Now"
+                };
+                actions = actions.push(kit::secondary_button(
+                    sync_label,
+                    Message::TriggerCloudSync,
+                    p,
+                ));
+            }
+            actions = actions.push(kit::with_id(
+                SETTINGS_FIREFOX_DISCONNECT_ID,
+                kit::subtle_button("Disconnect", Message::DisconnectFirefoxSync, p),
+            ));
+            return row![
+                column![
+                    toggle,
+                    text(acct).size(11.0).color(kit::rgba(p.muted_ink)),
                 ]
-                .spacing(6),
+                .spacing(3),
+                space::horizontal(),
+                actions,
             ]
-            .spacing(8)
-            .into()
-        } else if self.citations_ui.cloud_sync.pending_fxa.is_some() {
-            column![
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .into();
+        }
+
+        if self.citations_ui.cloud_sync.pending_fxa.is_some() {
+            return column![
+                text("Firefox Sync").size(12.5).color(kit::rgba(p.ink)),
                 text("Sign in via your browser, then paste the redirect URL or code:")
-                    .size(11.5)
+                    .size(11.0)
                     .color(kit::rgba(p.muted_ink)),
                 row![
                     kit::text_field(
@@ -860,39 +915,221 @@ impl FolioApp {
                 .spacing(6),
             ]
             .spacing(8)
-            .into()
-        } else {
-            let sign_in_btn = kit::icon_label_button(
-                icons::FIREFOX_SVG,
-                "Sign in with Firefox Sync",
-                Message::StartFirefoxSyncSignIn,
-                p,
-            );
+            .into();
+        }
 
-            row![
-                column![
-                    text("Local browser archive")
-                        .size(12.5)
-                        .color(kit::rgba(p.ink)),
-                    text(format!(
-                        "{bm_count} bookmarks · {hist_count} history entries"
-                    ))
+        row![
+            column![
+                text("Firefox Sync").size(12.5).color(kit::rgba(p.ink)),
+                text("Sync Firefox bookmarks and browsing history into Folio's citation Library.")
                     .size(11.0)
                     .color(kit::rgba(p.muted_ink)),
+            ]
+            .spacing(3),
+            space::horizontal(),
+            kit::with_id(
+                SETTINGS_FIREFOX_SIGNIN_ID,
+                kit::icon_label_button(
+                    icons::FIREFOX_SVG,
+                    "Sign in with Firefox Sync",
+                    Message::StartFirefoxSyncSignIn,
+                    p,
+                ),
+            ),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center)
+        .into()
+    }
+
+    fn view_settings_atproto_row(&self, p: crate::theme::ThemePalette) -> Element<'_, Message> {
+        if let Some(ref session) = self.atproto_ui.session {
+            let pub_count = session.publications.len();
+            let pub_word = if pub_count == 1 {
+                "publication"
+            } else {
+                "publications"
+            };
+            let subtitle = format!("@{} · {pub_count} {pub_word}", session.handle);
+            let toggle = kit::with_id(
+                SETTINGS_ATPROTO_CHECKBOX_ID,
+                kit::checkbox_option(
+                    self.settings.integrations.atproto_publishing_enabled,
+                    "ATProto / standard.site publishing",
+                    |v| Message::Integrations(IntegrationsAction::SetAtprotoPublishingEnabled(v)),
+                    p,
+                ),
+            );
+            return row![
+                column![
+                    toggle,
+                    text(subtitle).size(11.0).color(kit::rgba(p.muted_ink)),
                 ]
                 .spacing(3),
                 space::horizontal(),
-                sign_in_btn,
+                kit::with_id(
+                    SETTINGS_ATPROTO_DISCONNECT_ID,
+                    kit::subtle_button(
+                        "Disconnect",
+                        Message::Integrations(IntegrationsAction::DisconnectAtproto),
+                        p,
+                    ),
+                ),
             ]
             .spacing(10)
             .align_y(Alignment::Center)
-            .into()
-        };
+            .into();
+        }
 
-        kit::topic_section(
-            "Mozilla account & library sync",
-            kit::grouped_card(vec![header_row, sync_row], p),
+        if self.atproto_ui.signin_mode == AtprotoSignInMode::Collapsed {
+            return row![
+                column![
+                    text("ATProto / standard.site publishing")
+                        .size(12.5)
+                        .color(kit::rgba(p.ink)),
+                    text("Publish essays to Leaflet, Offprint, Pckt, GreenGale, and standard.site blogs.")
+                        .size(11.0)
+                        .color(kit::rgba(p.muted_ink)),
+                ]
+                .spacing(3),
+                space::horizontal(),
+                kit::with_id(
+                    SETTINGS_ATPROTO_SIGNIN_ID,
+                    kit::icon_label_button(
+                        icons::GLOBE_SVG,
+                        "Sign in with ATProto",
+                        Message::Integrations(IntegrationsAction::OpenAtprotoSignIn),
+                        p,
+                    ),
+                ),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .into();
+        }
+
+        self.view_settings_atproto_signin_form(p)
+    }
+
+    fn view_settings_atproto_signin_form(
+        &self,
+        p: crate::theme::ThemePalette,
+    ) -> Element<'_, Message> {
+        let is_legacy = matches!(
+            self.atproto_ui.signin_mode,
+            AtprotoSignInMode::Legacy | AtprotoSignInMode::LegacyNeeds2Fa
+        );
+        let in_flight = self.atproto_ui.is_auth_in_flight();
+
+        let handle_submit = if is_legacy {
+            Message::Integrations(IntegrationsAction::SubmitAtprotoLegacy)
+        } else {
+            Message::Integrations(IntegrationsAction::StartAtprotoOAuth)
+        };
+        let handle_input = kit::text_field(
+            "handle.bsky.social or did:plc:…",
+            &self.atproto_ui.handle_input,
+            |v| Message::Integrations(IntegrationsAction::AtprotoHandleChanged(v)),
             p,
         )
+        .id(Id::new(ATPROTO_HANDLE_INPUT_ID))
+        .on_submit(handle_submit);
+
+        let mut form = column![
+            text("ATProto / standard.site publishing")
+                .size(12.5)
+                .color(kit::rgba(p.ink)),
+            handle_input,
+        ]
+        .spacing(8);
+
+        if is_legacy {
+            let pass_input = kit::text_field(
+                "App password or account password",
+                &self.atproto_ui.password_input,
+                |v| Message::Integrations(IntegrationsAction::AtprotoPasswordChanged(v)),
+                p,
+            )
+            .id(Id::new(ATPROTO_PASSWORD_INPUT_ID))
+            .secure(true)
+            .on_submit(Message::Integrations(
+                IntegrationsAction::SubmitAtprotoLegacy,
+            ));
+            form = form.push(pass_input);
+
+            if self.atproto_ui.signin_mode == AtprotoSignInMode::LegacyNeeds2Fa {
+                let code_input = kit::text_field(
+                    "Email 2FA code",
+                    &self.atproto_ui.two_factor_input,
+                    |v| Message::Integrations(IntegrationsAction::AtprotoTwoFactorChanged(v)),
+                    p,
+                )
+                .id(Id::new(ATPROTO_2FA_INPUT_ID))
+                .on_submit(Message::Integrations(
+                    IntegrationsAction::SubmitAtprotoLegacy,
+                ));
+                form = form.push(code_input);
+            }
+        }
+
+        if let Some(ref msg) = self.atproto_ui.signin_message {
+            let col = if self.atproto_ui.signin_is_error {
+                p.spell_error
+            } else {
+                p.muted_ink
+            };
+            form = form.push(text(msg).size(11.0).color(kit::rgba(col)));
+        }
+
+        let primary_btn = if is_legacy {
+            kit::with_id(
+                ATPROTO_LEGACY_SUBMIT_ID,
+                kit::primary_button(
+                    if in_flight { "Signing in…" } else { "Sign in" },
+                    Message::Integrations(IntegrationsAction::SubmitAtprotoLegacy),
+                    p,
+                ),
+            )
+        } else {
+            kit::with_id(
+                ATPROTO_OAUTH_START_ID,
+                kit::primary_button(
+                    if in_flight {
+                        "Waiting for browser…"
+                    } else {
+                        "Sign in with browser"
+                    },
+                    Message::Integrations(IntegrationsAction::StartAtprotoOAuth),
+                    p,
+                ),
+            )
+        };
+        let mode_toggle = kit::with_id(
+            ATPROTO_TOGGLE_LEGACY_MODE_ID,
+            kit::secondary_button(
+                if is_legacy {
+                    "Use browser OAuth"
+                } else {
+                    "Use app password or 2FA"
+                },
+                Message::Integrations(IntegrationsAction::ToggleAtprotoLegacyMode),
+                p,
+            ),
+        );
+        let cancel_btn = kit::with_id(
+            ATPROTO_SIGNIN_CANCEL_ID,
+            kit::subtle_button(
+                "Cancel",
+                Message::Integrations(IntegrationsAction::CancelAtprotoSignIn),
+                p,
+            ),
+        );
+
+        form.push(
+            row![primary_btn, mode_toggle, cancel_btn]
+                .spacing(6)
+                .align_y(Alignment::Center),
+        )
+        .into()
     }
 }

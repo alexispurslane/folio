@@ -1,5 +1,6 @@
 //! Root `FolioApp::view`, custom window chrome, titlebar, tab pills, File menu, and status HUD.
 
+use super::integrations_ops::{IntegrationsAction, TITLEBAR_PUBLISH_ID};
 use super::widgets::{GlobalShortcutLayer, truncate};
 use super::{FileMenuSubmenu, FolioApp, Message};
 use crate::workspace::{DropZone, PaneId};
@@ -139,6 +140,11 @@ impl FolioApp {
             },
             if let Some(picker) = self.overlay.as_unicode_picker() {
                 self.view_unicode_picker_overlay(picker)
+            } else {
+                empty_slot()
+            },
+            if let Some(publish) = self.overlay.as_publish() {
+                self.view_publish_dialog(publish)
             } else {
                 empty_slot()
             },
@@ -389,6 +395,17 @@ impl FolioApp {
             }
         } else {
             bar = bar.push(self.view_titlebar_drag_spacer());
+        }
+
+        if self.is_atproto_publish_available() {
+            bar = bar.push(kit::with_id(
+                TITLEBAR_PUBLISH_ID,
+                kit::primary_button(
+                    "Publish",
+                    Message::Integrations(IntegrationsAction::OpenPublishDialog),
+                    p,
+                ),
+            ));
         }
 
         bar = bar.push(kit::with_id(

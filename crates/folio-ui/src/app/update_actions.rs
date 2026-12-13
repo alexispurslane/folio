@@ -255,8 +255,8 @@ impl FolioApp {
         self.citations_ui.cloud_sync.in_flight = false;
         match res {
             Ok(creds) => {
-                if let Some(path) = FirefoxSyncCredentials::default_path() {
-                    let _ = creds.save(&path);
+                if let Some(ref path) = self.citations_ui.cloud_sync.creds_path {
+                    let _ = creds.save(path);
                 }
                 let label = creds
                     .email
@@ -282,8 +282,8 @@ impl FolioApp {
         self.citations_ui.cloud_sync.in_flight = false;
         match res {
             Ok((updated_creds, batch)) => {
-                if let Some(path) = FirefoxSyncCredentials::default_path() {
-                    let _ = updated_creds.save(&path);
+                if let Some(ref path) = self.citations_ui.cloud_sync.creds_path {
+                    let _ = updated_creds.save(path);
                 }
                 self.citations_ui.cloud_sync.creds = Some(updated_creds);
                 let store = Arc::clone(&self.citations_ui.store);
@@ -315,8 +315,8 @@ impl FolioApp {
         let Some(creds) = self.citations_ui.cloud_sync.creds.take() else {
             return Task::none();
         };
-        if let Some(path) = FirefoxSyncCredentials::default_path() {
-            let _ = FirefoxSyncCredentials::delete(&path);
+        if let Some(ref path) = self.citations_ui.cloud_sync.creds_path {
+            let _ = FirefoxSyncCredentials::delete(path);
         }
         let client = self.citations_ui.http_client.clone();
         self.status_toast = "Disconnected Firefox Sync (local history archive kept)".into();

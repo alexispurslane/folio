@@ -409,12 +409,14 @@ fn assert_autosave_state_and_timer_oracle(
         expected_armed,
         "step {step_idx} ({action:?}): autosave timer armed state diverged (must be 0% idle CPU when clean/autosaved/disabled)"
     );
-    let expected_live_subs = 3 + usize::from(expected_armed);
+    let expected_fx_timer = model.is_firefox_sync_timer_active();
+    let expected_live_subs = 3 + usize::from(expected_armed) + usize::from(expected_fx_timer);
     assert_eq!(
         ctx.sub_driver.borrow().active_subscription_count(),
         expected_live_subs,
-        "step {step_idx} ({action:?}): live Iced subscription count diverged (expected 3 base + {} autosave timer)",
-        usize::from(expected_armed)
+        "step {step_idx} ({action:?}): live Iced subscription count diverged (expected 3 base + {} autosave + {} firefox sync)",
+        usize::from(expected_armed),
+        usize::from(expected_fx_timer)
     );
 
     let autosave_dir = app.autosave_dir();
@@ -682,10 +684,11 @@ fn assert_chrome_and_overlays_match(
         + usize::from(app.is_kill_ring_picker_open())
         + usize::from(app.is_command_palette_open())
         + usize::from(app.is_confirm_convert_to_metadata_open())
-        + usize::from(app.is_unsaved_changes_dialog_open());
+        + usize::from(app.is_unsaved_changes_dialog_open())
+        + usize::from(app.is_publish_dialog_open());
     assert!(
         open_modals <= 1,
-        "step {step_idx} ({action:?}): multiple chrome modals/popovers open simultaneously (settings={}, file_menu={}, citation_editor={}, edit_entity={}, session_timer={}, kill_ring={}, command_palette={}, confirm_convert_metadata={})",
+        "step {step_idx} ({action:?}): multiple chrome modals/popovers open simultaneously (settings={}, file_menu={}, citation_editor={}, edit_entity={}, session_timer={}, kill_ring={}, command_palette={}, confirm_convert_metadata={}, publish={})",
         snap.overlays.settings_open,
         snap.overlays.file_menu_open,
         app.is_citation_editor_open(),
@@ -694,7 +697,9 @@ fn assert_chrome_and_overlays_match(
         app.is_kill_ring_picker_open(),
         app.is_command_palette_open(),
         app.is_confirm_convert_to_metadata_open(),
+        app.is_publish_dialog_open(),
     );
+    assert_integrations_state_matches_model(app, model, ctx);
     if !snap.overlays.file_menu_open {
         assert_eq!(
             snap.file_menu_sub,
@@ -765,6 +770,71 @@ fn assert_chrome_and_overlays_match(
     }
 
     assert_heading_and_metadata_match(app, model, ctx);
+}
+
+fn assert_integrations_state_matches_model(
+    app: &FolioApp,
+    model: &ReferenceUiModel,
+    ctx: &StepCheckCtx<'_, '_>,
+) {
+    let step_idx = ctx.step_idx;
+    let action = ctx.action;
+    assert!(
+        !app.is_publish_dialog_open() || app.is_atproto_publish_available(),
+        "step {step_idx} ({action:?}): Publish modal must never be open when ATProto publishing is unavailable"
+    );
+    assert_eq!(
+        app.is_atproto_publish_available(),
+        model.is_atproto_publish_available(),
+        "step {step_idx} ({action:?}): is_atproto_publish_available diverged from model"
+    );
+    assert_eq!(
+        app.is_firefox_sync_signed_in(),
+        model.firefox_sync_signed_in,
+        "step {step_idx} ({action:?}): firefox_sync_signed_in diverged from model"
+    );
+    assert_eq!(
+        app.settings.integrations, model.settings.integrations,
+        "step {step_idx} ({action:?}): settings.integrations diverged from model"
+    );
+    let actual_atproto = app.atproto_session().map(|s| {
+        (
+            s.did.clone(),
+            s.handle.clone(),
+            s.publications
+                .iter()
+                .map(|p| {
+                    (
+                        p.at_uri.clone(),
+                        p.detected_format,
+                        p.format_inferred_by_fallback,
+                        p.format_override,
+                    )
+                })
+                .collect::<Vec<_>>(),
+        )
+    });
+    let expected_atproto = model.atproto_session.as_ref().map(|s| {
+        (
+            s.did.clone(),
+            s.handle.clone(),
+            s.publications
+                .iter()
+                .map(|p| {
+                    (
+                        p.at_uri.clone(),
+                        p.detected_format,
+                        p.format_inferred_by_fallback,
+                        p.format_override,
+                    )
+                })
+                .collect::<Vec<_>>(),
+        )
+    });
+    assert_eq!(
+        actual_atproto, expected_atproto,
+        "step {step_idx} ({action:?}): ATProto session/publications diverged from model"
+    );
 }
 
 fn assert_heading_and_metadata_match(
@@ -886,6 +956,15 @@ fn assert_command_palette_oracle_matches(
     assert_eq!(
         pctx.spellcheck_enabled, model.settings.spellcheck_enabled,
         "step {step_idx} ({action:?}): PaletteContext spellcheck_enabled diverged"
+    );
+    let expected_pub_avail = if model.is_atproto_publish_available() {
+        folio_ui::PublishAvailability::Available
+    } else {
+        folio_ui::PublishAvailability::Unavailable
+    };
+    assert_eq!(
+        pctx.atproto_publish, expected_pub_avail,
+        "step {step_idx} ({action:?}): PaletteContext atproto_publish diverged"
     );
 
     // Exhaustive availability check across every catalog entry against model + live context.

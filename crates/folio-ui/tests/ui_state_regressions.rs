@@ -4140,4 +4140,522 @@ fn cycling_multiline_alt_comment_into_text_block_canonicalizes_block_invariants(
     assert_eq!(snap.active_doc_blocks[1].1, "Line one Line two --> keep");
 }
 
+mod mock_pds_e2e {
+    use super::*;
+    use folio_integrations::atproto::{
+        AtprotoAccountSession, AtprotoClientConfig, AtprotoCredentials, PublicationFormat,
+    };
+    use folio_ui::app::{
+        ATPROTO_2FA_INPUT_ID, IntegrationsAction, PUBLISH_DIALOG_ID, TITLEBAR_PUBLISH_ID,
+    };
+    use iced::Size;
+    use iced_test::{Simulator, selector};
+    use serde_json::{Value, json};
+    use std::path::Path;
+    use std::sync::Mutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    struct MockPdsState {
+        did: String,
+        handle: String,
+        base_url: String,
+        expired_once_pending: bool,
+        fail_custom_pub: bool,
+        created_records: Vec<Value>,
+        put_records: Vec<Value>,
+        refresh_count: usize,
+    }
+
+    async fn read_http_request(stream: &mut TcpStream) -> Option<(String, Vec<u8>)> {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut header_end = None;
+        let mut content_len = 0usize;
+        loop {
+            let n = stream.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if header_end.is_none()
+                && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                header_end = Some(pos + 4);
+                content_len = parse_content_length(&String::from_utf8_lossy(&buf[..pos]));
+            }
+            if let Some(end) = header_end
+                && buf.len() >= end + content_len
+            {
+                break;
+            }
+        }
+        let end = header_end?;
+        let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+        let body = buf[end..(end + content_len).min(buf.len())].to_vec();
+        Some((head, body))
+    }
+
+    fn parse_content_length(headers: &str) -> usize {
+        headers
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse().ok())
+                    .flatten()
+            })
+            .unwrap_or(0)
+    }
+
+    fn extract_auth_header(head: &str) -> String {
+        head.lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.eq_ignore_ascii_case("authorization")
+                    .then(|| v.trim().to_owned())
+            })
+            .unwrap_or_default()
+    }
+
+    struct HttpReq<'a> {
+        method: &'a str,
+        path: &'a str,
+        query: &'a str,
+        auth_hdr: &'a str,
+        body: &'a [u8],
+    }
+
+    fn route_mock_pds(guard: &mut MockPdsState, req: &HttpReq<'_>) -> (u16, String) {
+        match (req.method, req.path) {
+            ("GET", "/xrpc/com.atproto.identity.resolveHandle") => {
+                (200, json!({ "did": guard.did }).to_string())
+            }
+            ("GET", p) if p == format!("/{}", guard.did) => (
+                200,
+                json!({
+                    "id": guard.did,
+                    "alsoKnownAs": [format!("at://{}", guard.handle)],
+                    "service": [{
+                        "id": "#atproto_pds",
+                        "type": "AtprotoPersonalDataServer",
+                        "serviceEndpoint": guard.base_url
+                    }]
+                })
+                .to_string(),
+            ),
+            ("POST", "/xrpc/com.atproto.server.createSession") => {
+                handle_create_session(guard, req.body)
+            }
+            ("POST", "/xrpc/com.atproto.server.refreshSession") => {
+                guard.refresh_count += 1;
+                (
+                    200,
+                    json!({
+                        "did": guard.did,
+                        "handle": guard.handle,
+                        "accessJwt": "access-rotated-2",
+                        "refreshJwt": "refresh-rotated-2"
+                    })
+                    .to_string(),
+                )
+            }
+            ("GET", "/xrpc/com.atproto.repo.listRecords") => handle_list_records(guard, req.query),
+            ("POST", "/xrpc/com.atproto.repo.createRecord") => {
+                handle_create_record(guard, req.auth_hdr, req.body)
+            }
+            ("POST", "/xrpc/com.atproto.repo.putRecord") => handle_put_record(guard, req.body),
+            _ => (404, json!({ "error": "NotFound" }).to_string()),
+        }
+    }
+
+    fn handle_create_session(guard: &MockPdsState, body: &[u8]) -> (u16, String) {
+        let req_json: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+        let token = req_json
+            .get("authFactorToken")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if token.is_empty() {
+            (
+                401,
+                json!({
+                    "error": "AuthFactorTokenRequired",
+                    "message": "A sign in code has been sent to your email address"
+                })
+                .to_string(),
+            )
+        } else if token == "654321" {
+            (
+                200,
+                json!({
+                    "did": guard.did,
+                    "handle": guard.handle,
+                    "accessJwt": "access-initial-1",
+                    "refreshJwt": "refresh-initial-1"
+                })
+                .to_string(),
+            )
+        } else {
+            (
+                401,
+                json!({ "error": "AuthenticationRequired", "message": "Invalid code" }).to_string(),
+            )
+        }
+    }
+
+    fn handle_list_records(guard: &MockPdsState, query: &str) -> (u16, String) {
+        if !query.contains("collection=site.standard.publication") {
+            return (200, json!({ "records": [] }).to_string());
+        }
+        (
+            200,
+            json!({
+                "records": [
+                    {
+                        "uri": format!("at://{}/site.standard.publication/leaflet1", guard.did),
+                        "cid": "cid-pub-1",
+                        "value": {
+                            "$type": "site.standard.publication",
+                            "name": "Alice Leaflet",
+                            "url": "https://alice.leaflet.pub",
+                            "description": "Primary blog"
+                        }
+                    },
+                    {
+                        "uri": format!("at://{}/site.standard.publication/custom2", guard.did),
+                        "cid": "cid-pub-2",
+                        "value": {
+                            "$type": "site.standard.publication",
+                            "name": "Custom Domain",
+                            "url": "https://notes.example.org"
+                        }
+                    }
+                ]
+            })
+            .to_string(),
+        )
+    }
+
+    fn handle_create_record(
+        guard: &mut MockPdsState,
+        auth_hdr: &str,
+        body: &[u8],
+    ) -> (u16, String) {
+        if guard.expired_once_pending && auth_hdr == "Bearer access-initial-1" {
+            guard.expired_once_pending = false;
+            return (
+                400,
+                json!({ "error": "ExpiredToken", "message": "Token has expired" }).to_string(),
+            );
+        }
+        let req_json: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+        let site_uri = req_json
+            .pointer("/record/site")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if guard.fail_custom_pub && site_uri.ends_with("/custom2") {
+            return (
+                500,
+                json!({
+                    "error": "InternalServerError",
+                    "message": "simulated custom publication failure"
+                })
+                .to_string(),
+            );
+        }
+        let rkey = req_json
+            .get("rkey")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("3e2e{:09x}", guard.created_records.len() + 1));
+        guard.created_records.push(req_json.clone());
+        let col = req_json
+            .get("collection")
+            .and_then(Value::as_str)
+            .unwrap_or("site.standard.document");
+        (
+            200,
+            json!({ "uri": format!("at://{}/{col}/{rkey}", guard.did), "cid": "cid-created-1" })
+                .to_string(),
+        )
+    }
+
+    fn handle_put_record(guard: &mut MockPdsState, body: &[u8]) -> (u16, String) {
+        let req_json: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+        let rkey = req_json
+            .get("rkey")
+            .and_then(Value::as_str)
+            .unwrap_or("missing");
+        let col = req_json
+            .get("collection")
+            .and_then(Value::as_str)
+            .unwrap_or("site.standard.document");
+        guard.put_records.push(req_json.clone());
+        (
+            200,
+            json!({ "uri": format!("at://{}/{col}/{rkey}", guard.did), "cid": "cid-updated-2" })
+                .to_string(),
+        )
+    }
+
+    async fn handle_mock_pds_connection(mut stream: TcpStream, st: Arc<Mutex<MockPdsState>>) {
+        let Some((head, body)) = read_http_request(&mut stream).await else {
+            return;
+        };
+        let req_line = head.lines().next().unwrap_or("");
+        let mut parts = req_line.split_whitespace();
+        let method = parts.next().unwrap_or("GET");
+        let target = parts.next().unwrap_or("/");
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        let auth_hdr = extract_auth_header(&head);
+        let req = HttpReq {
+            method,
+            path,
+            query,
+            auth_hdr: &auth_hdr,
+            body: &body,
+        };
+        let (status, resp_body) = {
+            let mut guard = st.lock().expect("mock pds lock");
+            route_mock_pds(&mut guard, &req)
+        };
+        let reason = match status {
+            200 => "OK",
+            400 => "Bad Request",
+            401 => "Unauthorized",
+            404 => "Not Found",
+            _ => "Internal Server Error",
+        };
+        let resp = format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+            resp_body.len()
+        );
+        let _ = stream.write_all(resp.as_bytes()).await;
+    }
+
+    async fn spawn_mock_pds() -> (String, Arc<Mutex<MockPdsState>>, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock PDS");
+        let base_url = format!("http://{}", listener.local_addr().expect("local addr"));
+        let state = Arc::new(Mutex::new(MockPdsState {
+            did: "did:plc:e2etest23456".to_owned(),
+            handle: "alice.test".to_owned(),
+            base_url: base_url.clone(),
+            expired_once_pending: true,
+            fail_custom_pub: true,
+            created_records: Vec::new(),
+            put_records: Vec::new(),
+            refresh_count: 0,
+        }));
+        let server_state = Arc::clone(&state);
+        let handle = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(handle_mock_pds_connection(stream, Arc::clone(&server_state)));
+            }
+        });
+        (base_url, state, handle)
+    }
+
+    async fn run_signin_and_scan(app: &mut FolioApp) -> (PathBuf, String, String) {
+        let _ = app.update(Message::OpenSettingsTab(
+            folio_ui::app::SettingsTab::Integrations,
+        ));
+        let _ = app.update(Message::Integrations(IntegrationsAction::OpenAtprotoSignIn));
+        let _ = app.update(Message::Integrations(
+            IntegrationsAction::ToggleAtprotoLegacyMode,
+        ));
+        let _ = app.update(Message::Integrations(
+            IntegrationsAction::AtprotoHandleChanged("alice.test".into()),
+        ));
+        let _ = app.update(Message::Integrations(
+            IntegrationsAction::AtprotoPasswordChanged("app-pass-1234".into()),
+        ));
+        app.drive_atproto_legacy_signin_async().await;
+        assert!(app.atproto_session().is_none());
+        {
+            let mut sim = Simulator::with_size(
+                iced::Settings::default(),
+                Size::new(1280.0, 800.0),
+                app.view(),
+            );
+            assert!(sim.find(selector::id(ATPROTO_2FA_INPUT_ID)).is_ok());
+        }
+
+        let _ = app.update(Message::Integrations(
+            IntegrationsAction::AtprotoTwoFactorChanged("654321".into()),
+        ));
+        app.drive_atproto_legacy_signin_async().await;
+        assert!(app.is_atproto_publish_available());
+        let account_path = app
+            .atproto_account_path()
+            .expect("isolated atproto_account.json path")
+            .to_path_buf();
+        assert!(account_path.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&account_path)
+                .expect("stat atproto_account.json")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        app.drive_atproto_scan_publications_async().await;
+        let session = app.atproto_session().expect("signed in");
+        assert_eq!(session.publications.len(), 2);
+        assert_eq!(
+            session.publications[0].detected_format,
+            PublicationFormat::Leaflet
+        );
+        assert!(!session.publications[0].format_inferred_by_fallback);
+        assert!(session.publications[1].format_inferred_by_fallback);
+        (
+            account_path,
+            session.publications[0].at_uri.clone(),
+            session.publications[1].at_uri.clone(),
+        )
+    }
+
+    async fn run_publish_update_relaunch_and_disconnect(
+        app: &mut FolioApp,
+        state: &Arc<Mutex<MockPdsState>>,
+        paths: (&Path, &Path, &Path),
+        pubs: (&str, &str),
+        client_cfg: AtprotoClientConfig,
+    ) {
+        let (settings_path, essay_path, account_path) = paths;
+        let (pub_leaflet, pub_custom) = pubs;
+        let _ = app.update(Message::CloseSettings);
+        let _ = app.update(Message::Integrations(IntegrationsAction::OpenPublishDialog));
+        let dlg = app.publish_dialog_snapshot().expect("publish dialog open");
+        assert_eq!(dlg.title, "First Essay");
+        assert_eq!(dlg.checked_uris.len(), 2);
+
+        // First publish triggers ExpiredToken -> refreshSession -> pub 0 succeeds, pub 1 fails 500.
+        app.drive_publish_submit_async().await;
+        assert_eq!(state.lock().expect("lock").refresh_count, 1);
+        let saved_on_disk = AtprotoAccountSession::load(account_path)
+            .expect("load persisted atproto_account.json")
+            .expect("session present on disk");
+        match saved_on_disk.credentials {
+            AtprotoCredentials::Legacy(ref leg) => {
+                assert_eq!(leg.refresh_jwt, "refresh-rotated-2");
+            }
+            _ => panic!("expected legacy credentials"),
+        }
+        let first_link = app
+            .active_doc_published_posts()
+            .get(pub_leaflet)
+            .expect("pub 0 link recorded in DocumentSidecar")
+            .clone();
+        assert_eq!(
+            app.settings.integrations.default_publish_publications,
+            vec![pub_leaflet.to_owned(), pub_custom.to_owned()]
+        );
+
+        // Second publish unchecks pub 1 and updates existing record via putRecord with same rkey/path.
+        state.lock().expect("lock").fail_custom_pub = false;
+        let _ = app.update(Message::Integrations(
+            IntegrationsAction::TogglePublishPublication {
+                uri: pub_custom.to_owned(),
+                checked: false,
+            },
+        ));
+        app.drive_publish_submit_async().await;
+        {
+            let guard = state.lock().expect("lock");
+            assert_eq!(guard.created_records.len(), 1);
+            assert_eq!(guard.put_records.len(), 1);
+            assert_eq!(
+                guard.put_records[0].get("rkey").and_then(Value::as_str),
+                Some(first_link.rkey.as_str())
+            );
+            assert_eq!(
+                guard.put_records[0]
+                    .pointer("/record/path")
+                    .and_then(Value::as_str),
+                Some(first_link.path.as_str())
+            );
+        }
+
+        // New tab remembers only pub_leaflet.
+        let _ = app.update(Message::Integrations(IntegrationsAction::ClosePublishDialog));
+        let pane = app.workspace.focused_pane;
+        let _ = app.update(Message::NewTabInPane(pane));
+        let _ = app.update(Message::Integrations(IntegrationsAction::OpenPublishDialog));
+        let new_tab_checked: Vec<String> = app
+            .publish_dialog_snapshot()
+            .expect("publish dialog on new tab")
+            .checked_uris
+            .into_iter()
+            .collect();
+        assert_eq!(new_tab_checked, vec![pub_leaflet.to_owned()]);
+
+        // Relaunch restores session, cached pubs, defaults, and DocumentSidecar; Disconnect cleans up.
+        let mut relaunched = boot_test_app(settings_path.to_path_buf(), vec![essay_path.to_path_buf()]);
+        relaunched.set_atproto_client_config_for_tests(Some(client_cfg));
+        assert!(relaunched.is_atproto_publish_available());
+        assert_eq!(
+            relaunched.atproto_session().expect("reloaded").publications.len(),
+            2
+        );
+        assert_eq!(
+            relaunched.settings.integrations.default_publish_publications,
+            vec![pub_leaflet.to_owned()]
+        );
+        assert!(relaunched.active_doc_published_posts().contains_key(pub_leaflet));
+
+        let _ = relaunched.update(Message::Integrations(IntegrationsAction::OpenPublishDialog));
+        assert!(relaunched.is_publish_dialog_open());
+        let _ = relaunched.update(Message::Integrations(IntegrationsAction::DisconnectAtproto));
+        assert!(!relaunched.is_publish_dialog_open());
+        assert!(!relaunched.is_atproto_publish_available());
+        assert!(!account_path.exists());
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(1280.0, 800.0),
+            relaunched.view(),
+        );
+        assert!(sim.find(selector::id(TITLEBAR_PUBLISH_ID)).is_err());
+        assert!(sim.find(selector::id(PUBLISH_DIALOG_ID)).is_err());
+    }
+
+    #[test]
+    fn atproto_mock_pds_end_to_end_signin_2fa_scan_publish_update_and_disconnect() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        rt.block_on(async {
+            let (base_url, state, server_task) = spawn_mock_pds().await;
+            let tmp = TempDir::new().expect("tempdir");
+            let settings_path = tmp.path().join("settings.json");
+            let essay_path = tmp.path().join("essay.md");
+            fs::write(&essay_path, "# First Essay\n\nBody paragraph for ATProto.\n")
+                .expect("write essay");
+            let client_cfg = AtprotoClientConfig {
+                plc_directory_url: base_url.clone(),
+                public_api_url: base_url,
+                ..AtprotoClientConfig::default()
+            };
+            let mut app = boot_test_app(settings_path.clone(), vec![essay_path.clone()]);
+            app.set_atproto_client_config_for_tests(Some(client_cfg.clone()));
+
+            let (account_path, pub_leaflet, pub_custom) = run_signin_and_scan(&mut app).await;
+            run_publish_update_relaunch_and_disconnect(
+                &mut app,
+                &state,
+                (&settings_path, &essay_path, &account_path),
+                (&pub_leaflet, &pub_custom),
+                client_cfg,
+            )
+            .await;
+            server_task.abort();
+        });
+    }
+}
+
 

@@ -997,26 +997,46 @@ pub fn execute_spell_action(
         }
         UiAction::AutoCorrectFocusedIssue => {
             sub_driver.borrow_mut().settle_workers(app);
-            let issues = app.recompute_active_spell_issues();
-            if issues.is_empty() {
+            let live_issues = app.services.spell_cache.doc_issues();
+            if live_issues.is_empty() {
                 return;
             }
-            // Mirror `autocorrect_focused_issue`'s target index (0 when unfocused).
+            let target_idx = app
+                .focused_spelling_issue_idx()
+                .filter(|&i| i < live_issues.len())
+                .unwrap_or(0);
+            let planned = live_issues
+                .get(target_idx)
+                .and_then(|issue| {
+                    planned_spell_fix(app, issue).map(|repl| (issue.block, issue.raw_range.clone(), repl))
+                })
+                .into_iter()
+                .collect::<Vec<_>>();
             let _ = app.update(Message::AutoCorrectFocusedIssue);
-            // Determine which single issue was actually replaced by comparing diff against model.
-            sync_model_after_autocorrect(app, model);
+            sync_model_after_autocorrect(app, model, &planned);
         }
         UiAction::AutoCorrectAllIssues => {
             sub_driver.borrow_mut().settle_workers(app);
-            let issues = app.recompute_active_spell_issues();
-            if issues.is_empty() {
+            let live_issues = app.services.spell_cache.doc_issues();
+            if live_issues.is_empty() {
                 return;
             }
+            let planned: Vec<_> = live_issues
+                .iter()
+                .rev()
+                .filter_map(|issue| {
+                    let block = model.active_doc().blocks.get(issue.block)?;
+                    (block.text.get(issue.raw_range.clone()) == Some(issue.word.as_str()))
+                        .then(|| planned_spell_fix(app, issue))
+                        .flatten()
+                        .map(|repl| (issue.block, issue.raw_range.clone(), repl))
+                })
+                .collect();
             let _ = app.update(Message::AutoCorrectAllIssues);
             if app.spell_fix_all_in_flight().is_some() {
                 sub_driver.borrow_mut().settle_workers(app);
             }
-            sync_model_after_autocorrect(app, model);
+            sync_model_after_autocorrect(app, model, &planned);
         }
         UiAction::TypePartialWordAndAcceptGhost {
             block_slot,
@@ -1046,7 +1066,21 @@ fn suggest_from_oracle(app: &FolioApp, word: &str, max_results: usize) -> Vec<St
     shared_spell_dict().suggest(word, max_results, &ctx)
 }
 
-fn sync_model_after_autocorrect(app: &FolioApp, model: &mut ReferenceUiModel) {
+fn planned_spell_fix(app: &FolioApp, issue: &folio_spell::DocSpellIssue) -> Option<String> {
+    match issue.kind {
+        folio_spell::SpellIssueKind::ScriptLint(_) => issue.quick_fix.clone(),
+        folio_spell::SpellIssueKind::Spelling => {
+            suggest_from_oracle(app, &issue.word, 1).into_iter().next()
+        }
+    }
+}
+
+fn sync_model_after_autocorrect(
+    app: &FolioApp,
+    model: &mut ReferenceUiModel,
+    planned_edits: &[(usize, std::ops::Range<usize>, String)],
+) {
+    let doc_id = model.active_doc_id();
     let user_len = model.active_doc().blocks.len();
     let actual_snap = app.inspect_ui_state().active_doc_blocks;
     let before = model.active_doc().blocks.clone();
@@ -1060,6 +1094,20 @@ fn sync_model_after_autocorrect(app: &FolioApp, model: &mut ReferenceUiModel) {
         }
     }
     if changed {
+        for (block_idx, range, repl) in planned_edits {
+            if let Some(blk) = before.get(*block_idx)
+                && actual_snap
+                    .get(*block_idx)
+                    .is_some_and(|(_, text)| *text != blk.text)
+            {
+                model.search.adjust_ignores_for_block_edit(
+                    doc_id,
+                    blk.uid,
+                    range.clone(),
+                    repl.len(),
+                );
+            }
+        }
         model.active_doc_mut().record_mutation(before);
         model.sync_search_after_context_change(model.search.focused_idx);
     }

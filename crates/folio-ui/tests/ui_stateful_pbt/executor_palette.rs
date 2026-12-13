@@ -199,6 +199,7 @@ pub fn expected_unavailable(
         PaletteCommandId::NextTab => model.focused_pane_tab_count() <= 1,
         PaletteCommandId::InsertDocumentMetadata
         | PaletteCommandId::TurnIntoDocumentMetadata => model.active_doc().has_metadata_block(),
+        PaletteCommandId::PublishStandardSite => !model.is_atproto_publish_available(),
         _ => false,
     }
 }
@@ -430,9 +431,12 @@ fn apply_settings_or_view_to_model(
             assert!(app.inspect_ui_state().overlays.settings_open);
             assert_eq!(app.active_settings_tab(), SettingsTab::Citations);
         }
-        PaletteCommandId::SettingsFirefoxSync => {
+        PaletteCommandId::SettingsIntegrations => {
             assert!(app.inspect_ui_state().overlays.settings_open);
-            assert_eq!(app.active_settings_tab(), SettingsTab::FirefoxSync);
+            assert_eq!(app.active_settings_tab(), SettingsTab::Integrations);
+        }
+        PaletteCommandId::PublishStandardSite => {
+            assert!(app.is_publish_dialog_open());
         }
         PaletteCommandId::ThemePaperLight => model.settings.theme = PaperTheme::PaperLight,
         PaletteCommandId::ThemeWarmSepia => model.settings.theme = PaperTheme::WarmSepia,

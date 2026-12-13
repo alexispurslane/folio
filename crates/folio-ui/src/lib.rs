@@ -24,7 +24,8 @@ pub use app::{FolioApp, LeftDrawer, RightDrawer, WorkerEvent, run};
 pub use command_palette::{
     PALETTE_MAX_RESULTS, PaletteCommandId, PaletteCommandSpec, PaletteContext, PaletteHotkey,
     PaletteMatch, PaletteMessage, PaletteNavKey, PaletteUsageEntry, PanelTarget,
-    command_to_message, command_unavailable_reason, rank_palette_commands, record_palette_usage,
+    PublishAvailability, command_to_message, command_unavailable_reason, rank_palette_commands,
+    record_palette_usage,
 };
 pub use doc_map::{
     DocumentMapBacking, DocumentMapBlock, DocumentMapBlockKind, DocumentMapCamera, DocumentMapData,
@@ -52,8 +53,8 @@ pub use popover_dropdown::{
     step_dropdown_index,
 };
 pub use settings::{
-    AppSettings, CanvasGuideSettings, MAX_RECENT_FILES, OpenTypeSettings, PanelSettings,
-    SETTINGS_SCHEMA_VERSION, WritingBehaviorSettings, default_settings_path,
+    AppSettings, CanvasGuideSettings, IntegrationSettings, MAX_RECENT_FILES, OpenTypeSettings,
+    PanelSettings, SETTINGS_SCHEMA_VERSION, WritingBehaviorSettings, default_settings_path,
 };
 pub use spell_minimap::{
     MinimapBlockSpan, MinimapHit, MinimapLayout, MinimapPill, MinimapSnapshot, SpellingMinimap,

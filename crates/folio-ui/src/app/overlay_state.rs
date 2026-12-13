@@ -8,7 +8,7 @@ use super::{
     AutocompleteState, BlockDragState, BlockMenuState, CitationEditorState, ContextMenuState,
     ConvertToMetadataConfirmState, DraggedTab, EditEntityModalState, FileMenuSubmenu, FolioApp,
     InsertPickerState, KillRingPickerState, Message, UnsavedChangesDialogState, block_export,
-    margin_comments, palette_view,
+    integrations_ops, margin_comments, palette_view,
 };
 use iced::Task;
 
@@ -37,6 +37,7 @@ pub(crate) enum ActiveOverlay {
     SelectionLinkEditor {
         url: String,
     },
+    Publish(Box<integrations_ops::PublishDialogState>),
 }
 
 impl ActiveOverlay {
@@ -77,6 +78,30 @@ impl ActiveOverlay {
 
     pub(super) fn is_unsaved_changes_confirm(&self) -> bool {
         matches!(self, Self::UnsavedChangesConfirm(_))
+    }
+
+    pub(super) fn is_publish(&self) -> bool {
+        matches!(self, Self::Publish(_))
+    }
+
+    pub(super) fn as_publish(&self) -> Option<&integrations_ops::PublishDialogState> {
+        match self {
+            Self::Publish(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub(super) fn as_publish_mut(&mut self) -> Option<&mut integrations_ops::PublishDialogState> {
+        match self {
+            Self::Publish(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub(super) fn close_publish(&mut self) {
+        if self.is_publish() {
+            *self = Self::None;
+        }
     }
 
     pub(super) fn as_unsaved_changes_confirm(&self) -> Option<&UnsavedChangesDialogState> {
@@ -174,6 +199,7 @@ impl ActiveOverlay {
                 | Self::KillRingPicker(_)
                 | Self::ConfirmConvertToMetadata(_)
                 | Self::UnsavedChangesConfirm(_)
+                | Self::Publish(_)
         )
     }
 
@@ -694,6 +720,7 @@ impl FolioApp {
             | ActiveOverlay::CommentEditor(_)
             | ActiveOverlay::ConfirmConvertToMetadata(_)
             | ActiveOverlay::UnsavedChangesConfirm(_)
+            | ActiveOverlay::Publish(_)
             | ActiveOverlay::SelectionLinkEditor { .. } => self.focus_editor(),
         }
     }

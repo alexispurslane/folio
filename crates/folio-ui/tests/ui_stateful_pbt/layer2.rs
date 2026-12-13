@@ -11,23 +11,35 @@ use crate::fixtures::{
 use crate::sub_driver::IcedSubscriptionDriver;
 use folio_cite::{BibliographyPlacement, CitationStyle};
 use folio_core::{BlockType, DocPos, KeyStroke, KeymapMode, TabSaveState};
+use folio_integrations::atproto::{
+    AtprotoAccountSession, AtprotoCredentials, LegacySessionCredentials, PathPattern,
+    PublicationFormat, PublicationPublishResult, ScannedPublication,
+};
+use folio_integrations::firefox_sync::{FirefoxSyncCredentials, SyncEndpoints};
 use folio_typo::AlignmentMode;
 use folio_ui::app::{
+    ATPROTO_HANDLE_INPUT_ID, ATPROTO_LEGACY_SUBMIT_ID, ATPROTO_OAUTH_START_ID,
+    ATPROTO_PASSWORD_INPUT_ID, ATPROTO_SIGNIN_CANCEL_ID, ATPROTO_TOGGLE_LEGACY_MODE_ID,
     AUTOCOMPLETE_POPUP_ID, BLOCK_MENU_EDIT_CRITIQUE_NOTE_ID, BLOCK_MENU_EDIT_TODO_NOTE_ID,
     BLOCK_MENU_FLAG_CRITIQUE_ID, BLOCK_MENU_FLAG_TODO_ID, BLOCK_MENU_TOGGLE_CRITIQUE_ID,
-    BLOCK_MENU_TOGGLE_TODO_ID, BlockFlagAction, FOCUS_FILTER_BAR_ID, FOCUS_FILTER_CLEAR_ID,
-    FOCUS_FILTER_NEXT_ID, FileMenuSubmenu, FolioApp, LeftDrawer, MARGIN_COMMENT_AUTHOR_ID,
-    MARGIN_COMMENT_EDITOR_ID, MARGIN_COMMENT_INPUT_ID, METADATA_CARD_ID,
-    METADATA_FIELD_ABSTRACT_ID, METADATA_FIELD_AFFILIATION_ID, METADATA_FIELD_CONTACT_ID,
-    METADATA_FIELD_CREDIT_ID, METADATA_FIELD_DRAFT_ID, METADATA_TOGGLE_SECONDARY_ID, Message,
-    EDIT_ENTITY_MODAL_ID, ENTITIES_ADD_BTN_ID, ENTITIES_FILTER_ALL_ID,
-    ENTITIES_FILTER_CHARACTERS_ID, ENTITIES_FILTER_CONCEPTS_ID, ENTITIES_FILTER_LOCATIONS_ID,
-    ENTITIES_FILTER_TERMS_ID, ENTITIES_SCRIPT_TIMING_ID, RIGHT_TAB_ENTITIES_ID, RightDrawer,
+    BLOCK_MENU_TOGGLE_TODO_ID, BlockFlagAction, EDIT_ENTITY_MODAL_ID, ENTITIES_ADD_BTN_ID,
+    ENTITIES_FILTER_ALL_ID, ENTITIES_FILTER_CHARACTERS_ID, ENTITIES_FILTER_CONCEPTS_ID,
+    ENTITIES_FILTER_LOCATIONS_ID, ENTITIES_FILTER_TERMS_ID, ENTITIES_SCRIPT_TIMING_ID,
+    FOCUS_FILTER_BAR_ID, FOCUS_FILTER_CLEAR_ID, FOCUS_FILTER_NEXT_ID, FileMenuSubmenu, FolioApp,
+    LeftDrawer, MARGIN_COMMENT_AUTHOR_ID, MARGIN_COMMENT_EDITOR_ID, MARGIN_COMMENT_INPUT_ID,
+    METADATA_CARD_ID, METADATA_FIELD_ABSTRACT_ID, METADATA_FIELD_AFFILIATION_ID,
+    METADATA_FIELD_CONTACT_ID, METADATA_FIELD_CREDIT_ID, METADATA_FIELD_DRAFT_ID,
+    METADATA_TOGGLE_SECONDARY_ID, Message, PUBLISH_CANCEL_ID, PUBLISH_CLOSE_ID,
+    PUBLISH_DESCRIPTION_INPUT_ID, PUBLISH_DIALOG_ID, PUBLISH_REFRESH_PUBLICATIONS_ID,
+    PUBLISH_SUBMIT_ID, PUBLISH_TITLE_INPUT_ID, RIGHT_TAB_ENTITIES_ID, RightDrawer,
     SEARCH_BLOCK_SCOPE_TRIGGER_ID, SELECTION_LINK_BUTTON_ID, SELECTION_LINK_INPUT_ID,
-    SELECTION_TOOLBAR_ID, SESSION_TIMER_POPOVER_ID, STATUS_AUTOSAVE_INDICATOR_ID,
-    STATUS_SESSION_TIMER_TRIGGER_ID, SettingsTab, UNSAVED_CHANGES_DIALOG_ID,
-    UNSAVED_DIALOG_CANCEL_ID, UNSAVED_DIALOG_DISCARD_ID, UNSAVED_DIALOG_SAVE_ID,
-    tab_autosaved_dot_id, tab_dirty_dot_id,
+    SELECTION_TOOLBAR_ID, SESSION_TIMER_POPOVER_ID, SETTINGS_ATPROTO_CHECKBOX_ID,
+    SETTINGS_ATPROTO_DISCONNECT_ID, SETTINGS_ATPROTO_SIGNIN_ID, SETTINGS_FIREFOX_DISCONNECT_ID,
+    SETTINGS_FIREFOX_SIGNIN_ID, SETTINGS_FIREFOX_SYNC_CHECKBOX_ID,
+    SETTINGS_LOCAL_FIREFOX_CHECKBOX_ID, SETTINGS_NAV_INTEGRATIONS_ID,
+    STATUS_AUTOSAVE_INDICATOR_ID, STATUS_SESSION_TIMER_TRIGGER_ID, SettingsTab,
+    TITLEBAR_PUBLISH_ID, UNSAVED_CHANGES_DIALOG_ID, UNSAVED_DIALOG_CANCEL_ID,
+    UNSAVED_DIALOG_DISCARD_ID, UNSAVED_DIALOG_SAVE_ID, tab_autosaved_dot_id, tab_dirty_dot_id,
 };
 use folio_ui::block_picker::BLOCK_PICKER_GROUP_SCRIPT_ID;
 use folio_ui::{DocumentSignal, PaneId, PaneRect, PaperTheme, VisibleBlockRect, VisibleLinkRect};
@@ -101,6 +113,10 @@ enum ViewInteraction {
     AutosaveAndUnsavedDialog {
         cancel_via_escape: bool,
     },
+    ExerciseIntegrationsSettings(u8),
+    ExercisePublishModal {
+        dismiss_via_escape: bool,
+    },
     PressEscapeKey,
 }
 
@@ -116,7 +132,7 @@ fn arb_view_interaction() -> impl Strategy<Value = ViewInteraction> {
             Just(SettingsTab::Writing),
             Just(SettingsTab::Author),
             Just(SettingsTab::Citations),
-            Just(SettingsTab::FirefoxSync),
+            Just(SettingsTab::Integrations),
         ]
         .prop_map(ViewInteraction::OpenSettingsAndClickNav),
         1 => (0usize..7).prop_map(ViewInteraction::ClickTypographyControl),
@@ -196,6 +212,10 @@ fn arb_view_interaction() -> impl Strategy<Value = ViewInteraction> {
         }),
         2 => any::<bool>().prop_map(|cancel_via_escape| {
             ViewInteraction::AutosaveAndUnsavedDialog { cancel_via_escape }
+        }),
+        1 => (0u8..4u8).prop_map(ViewInteraction::ExerciseIntegrationsSettings),
+        1 => any::<bool>().prop_map(|dismiss_via_escape| {
+            ViewInteraction::ExercisePublishModal { dismiss_via_escape }
         }),
         1 => Just(ViewInteraction::PressEscapeKey),
     ]
@@ -430,6 +450,7 @@ fn dismiss_overlays_via_ui(app: &mut FolioApp) {
         || app.inspect_ui_state().overlays.file_menu_open
         || app.is_session_timer_popover_open()
         || app.is_edit_entity_modal_open()
+        || app.is_publish_dialog_open()
         || app.active_autocomplete_snapshot().is_some()
     {
         send_key_through_view(
@@ -457,7 +478,7 @@ fn open_settings_tab_via_ui(app: &mut FolioApp, tab: SettingsTab) {
         SettingsTab::Writing => "settings-nav-writing",
         SettingsTab::Author => "settings-nav-author",
         SettingsTab::Citations => "settings-nav-citations",
-        SettingsTab::FirefoxSync => "settings-nav-firefox-sync",
+        SettingsTab::Integrations => SETTINGS_NAV_INTEGRATIONS_ID,
     };
     click_id_through_view(app, nav_id).expect("click Settings sidebar tab");
 }
@@ -781,6 +802,25 @@ fn assert_iced_hud_and_sidebars(
             .is_ok(),
         snap.overlays.settings_open
     );
+    assert_iced_publish_overlay_state(sim, app, step);
+}
+
+fn assert_iced_publish_overlay_state(
+    sim: &mut iced_test::Simulator<'_, Message>,
+    app: &FolioApp,
+    step: usize,
+) {
+    assert_eq!(
+        sim.find(iced_test::selector::id(TITLEBAR_PUBLISH_ID))
+            .is_ok(),
+        app.is_atproto_publish_available(),
+        "step {step}: titlebar-publish visibility must match is_atproto_publish_available()"
+    );
+    assert_eq!(
+        sim.find(iced_test::selector::id(PUBLISH_DIALOG_ID)).is_ok(),
+        app.is_publish_dialog_open(),
+        "step {step}: publish-dialog visibility must match is_publish_dialog_open()"
+    );
 }
 
 fn run_file_menu_interaction(app: &mut FolioApp, step: usize, test_padding_click: bool) {
@@ -891,11 +931,51 @@ fn run_settings_nav_interaction(app: &mut FolioApp, tab: SettingsTab) {
                     .is_ok()
             );
         }
-        SettingsTab::FirefoxSync => {
-            assert!(sim.find("Local browser archive").is_ok());
-            assert!(sim.find("Sign in with Firefox Sync").is_ok());
-        }
+        SettingsTab::Integrations => assert_settings_integrations_tab(&mut sim, app),
     }
+}
+
+fn assert_settings_integrations_tab(
+    sim: &mut iced_test::Simulator<'_, Message>,
+    app: &FolioApp,
+) {
+    assert!(
+        sim.find(iced_test::selector::id(SETTINGS_LOCAL_FIREFOX_CHECKBOX_ID))
+            .is_ok(),
+        "Integrations tab must render local Firefox archive checkbox"
+    );
+    let fx_signed_in = app.is_firefox_sync_signed_in();
+    assert_eq!(
+        sim.find(iced_test::selector::id(SETTINGS_FIREFOX_SYNC_CHECKBOX_ID))
+            .is_ok(),
+        fx_signed_in
+    );
+    assert_eq!(
+        sim.find(iced_test::selector::id(SETTINGS_FIREFOX_DISCONNECT_ID))
+            .is_ok(),
+        fx_signed_in
+    );
+    assert_eq!(
+        sim.find(iced_test::selector::id(SETTINGS_FIREFOX_SIGNIN_ID))
+            .is_ok(),
+        !fx_signed_in
+    );
+    let at_signed_in = app.atproto_session().is_some();
+    assert_eq!(
+        sim.find(iced_test::selector::id(SETTINGS_ATPROTO_CHECKBOX_ID))
+            .is_ok(),
+        at_signed_in
+    );
+    assert_eq!(
+        sim.find(iced_test::selector::id(SETTINGS_ATPROTO_DISCONNECT_ID))
+            .is_ok(),
+        at_signed_in
+    );
+    assert_eq!(
+        sim.find(iced_test::selector::id(SETTINGS_ATPROTO_SIGNIN_ID))
+            .is_ok(),
+        !at_signed_in
+    );
 }
 
 fn run_settings_control_interaction(
@@ -1926,7 +2006,9 @@ proptest! {
                 | ViewInteraction::OpenScriptBlockPicker { .. }
                 | ViewInteraction::TriggerScriptAutocomplete { .. }
                 | ViewInteraction::OpenUnicodePickerAndPick { .. }
-                | ViewInteraction::AutosaveAndUnsavedDialog { .. } => {
+                | ViewInteraction::AutosaveAndUnsavedDialog { .. }
+                | ViewInteraction::ExerciseIntegrationsSettings(_)
+                | ViewInteraction::ExercisePublishModal { .. } => {
                     run_screenwriting_view_interaction(&mut app, &sub_driver, step, interaction);
                 }
                 _ => run_sidebar_and_editor_interaction(&mut app, step, interaction),
@@ -2003,6 +2085,12 @@ fn run_screenwriting_view_interaction(
                 step,
                 *cancel_via_escape,
             );
+        }
+        ViewInteraction::ExerciseIntegrationsSettings(mode) => {
+            run_integrations_settings_view_interaction(app, step, *mode);
+        }
+        ViewInteraction::ExercisePublishModal { dismiss_via_escape } => {
+            run_publish_modal_view_interaction(app, step, *dismiss_via_escape);
         }
         _ => {}
     }
@@ -2920,7 +3008,9 @@ fn replay_layer2_interactions(interactions: &[ViewInteraction]) {
             | ViewInteraction::InsertBlockViaEdgeBar { .. }
             | ViewInteraction::ConvertBlockToMetadataPopup { .. }
             | ViewInteraction::OpenUnicodePickerAndPick { .. }
-            | ViewInteraction::AutosaveAndUnsavedDialog { .. } => {
+            | ViewInteraction::AutosaveAndUnsavedDialog { .. }
+            | ViewInteraction::ExerciseIntegrationsSettings(_)
+            | ViewInteraction::ExercisePublishModal { .. } => {
                 run_screenwriting_view_interaction(&mut app, &sub_driver, step, interaction);
             }
             _ => run_sidebar_and_editor_interaction(&mut app, step, interaction),
@@ -3318,6 +3408,259 @@ fn layer2_autosave_dots_status_bar_and_save_dialog_work_through_live_view() {
         },
         ViewInteraction::ClickWritingControl(5),
         ViewInteraction::ClickWritingControl(5),
+    ];
+    replay_layer2_interactions(&interactions);
+}
+
+fn run_integrations_settings_view_interaction(app: &mut FolioApp, step: usize, mode: u8) {
+    open_settings_tab_via_ui(app, SettingsTab::Integrations);
+    match mode % 4 {
+        0 => {
+            let local_before = app.settings.integrations.local_firefox_archive_enabled;
+            click_id_through_view(app, SETTINGS_LOCAL_FIREFOX_CHECKBOX_ID)
+                .expect("click local Firefox archive checkbox");
+            assert_eq!(
+                app.settings.integrations.local_firefox_archive_enabled,
+                !local_before,
+                "step {step}: clicking settings-local-firefox-checkbox must toggle setting"
+            );
+        }
+        1 => {
+            if app.atproto_session().is_some() {
+                click_id_through_view(app, SETTINGS_ATPROTO_DISCONNECT_ID)
+                    .expect("disconnect ATProto before inline sign-in check");
+            }
+            click_id_through_view(app, SETTINGS_ATPROTO_SIGNIN_ID)
+                .expect("open inline ATProto sign-in");
+            {
+                let mut sim = build_sim(app);
+                for id in [
+                    ATPROTO_HANDLE_INPUT_ID,
+                    ATPROTO_OAUTH_START_ID,
+                    ATPROTO_TOGGLE_LEGACY_MODE_ID,
+                ] {
+                    assert!(sim.find(iced_test::selector::id(id)).is_ok());
+                }
+            }
+            click_id_through_view(app, ATPROTO_TOGGLE_LEGACY_MODE_ID)
+                .expect("toggle ATProto legacy password mode");
+            {
+                let mut sim = build_sim(app);
+                assert!(sim.find(iced_test::selector::id(ATPROTO_PASSWORD_INPUT_ID)).is_ok());
+                assert!(sim.find(iced_test::selector::id(ATPROTO_LEGACY_SUBMIT_ID)).is_ok());
+            }
+            click_id_through_view(app, ATPROTO_SIGNIN_CANCEL_ID)
+                .expect("cancel ATProto sign-in");
+        }
+        2 => {
+            if !app.is_firefox_sync_signed_in() {
+                install_l2_firefox_sync_session(app);
+            }
+            let enabled_before = app.settings.integrations.firefox_sync_enabled;
+            click_id_through_view(app, SETTINGS_FIREFOX_SYNC_CHECKBOX_ID)
+                .expect("toggle Firefox Sync checkbox");
+            assert_eq!(app.settings.integrations.firefox_sync_enabled, !enabled_before);
+            let mut sim = build_sim(app);
+            assert!(sim.find(iced_test::selector::id(SETTINGS_FIREFOX_SIGNIN_ID)).is_err());
+            assert_eq!(sim.find("Sync Now").is_ok(), !enabled_before);
+            drop(sim);
+            click_id_through_view(app, SETTINGS_FIREFOX_DISCONNECT_ID)
+                .expect("disconnect Firefox Sync via Settings UI");
+            assert!(!app.is_firefox_sync_signed_in());
+        }
+        _ => {
+            if app.atproto_session().is_none() {
+                let _ = install_l2_atproto_session(app);
+            }
+            let enabled_before = app.settings.integrations.atproto_publishing_enabled;
+            click_id_through_view(app, SETTINGS_ATPROTO_CHECKBOX_ID)
+                .expect("toggle ATProto publishing checkbox");
+            assert_eq!(app.is_atproto_publish_available(), !enabled_before);
+            let mut sim = build_sim(app);
+            assert!(sim.find(iced_test::selector::id(SETTINGS_ATPROTO_SIGNIN_ID)).is_err());
+            assert_eq!(
+                sim.find(iced_test::selector::id(TITLEBAR_PUBLISH_ID)).is_ok(),
+                !enabled_before
+            );
+        }
+    }
+    dismiss_overlays_via_ui(app);
+}
+
+fn run_publish_modal_view_interaction(
+    app: &mut FolioApp,
+    step: usize,
+    dismiss_via_escape: bool,
+) {
+    let (pub_leaflet, pub_custom) = ensure_l2_atproto_publish_ready(app);
+    exercise_publish_modal_via_ui(app, step, &pub_leaflet, &pub_custom, dismiss_via_escape);
+}
+
+fn install_l2_firefox_sync_session(app: &mut FolioApp) {
+    app.set_firefox_sync_session_for_tests(Some(FirefoxSyncCredentials {
+        email: Some("l2@example.org".to_owned()),
+        refresh_token: "l2-rt".to_owned(),
+        kid: "l2-kid".to_owned(),
+        k_b64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_owned(),
+        last_history_modified: None,
+        last_bookmarks_modified: None,
+        endpoints: SyncEndpoints::default(),
+    }));
+}
+
+fn install_l2_atproto_session(app: &mut FolioApp) -> (String, String) {
+    let pub_leaflet = "at://did:plc:l2/site.standard.publication/leaflet".to_owned();
+    let pub_custom = "at://did:plc:l2/site.standard.publication/custom".to_owned();
+    app.set_atproto_session_for_tests(Some(AtprotoAccountSession {
+        did: "did:plc:l2".to_owned(),
+        handle: "l2.bsky.social".to_owned(),
+        pds_url: "https://pds.example.org".to_owned(),
+        credentials: AtprotoCredentials::Legacy(LegacySessionCredentials {
+            access_jwt: "acc".to_owned(),
+            refresh_jwt: "ref".to_owned(),
+        }),
+        publications: vec![
+            ScannedPublication {
+                at_uri: pub_leaflet.clone(),
+                rkey: "leaflet".to_owned(),
+                name: "Leaflet Blog".to_owned(),
+                url: "https://l2.leaflet.pub".to_owned(),
+                description: None,
+                detected_format: PublicationFormat::Leaflet,
+                format_inferred_by_fallback: false,
+                path_pattern: PathPattern::RkeyOnly,
+                icon_bytes: None,
+                format_override: None,
+            },
+            ScannedPublication {
+                at_uri: pub_custom.clone(),
+                rkey: "custom".to_owned(),
+                name: "Custom Site".to_owned(),
+                url: "https://custom.example.org".to_owned(),
+                description: None,
+                detected_format: PublicationFormat::Markpub,
+                format_inferred_by_fallback: true,
+                path_pattern: PathPattern::RootSlug,
+                icon_bytes: None,
+                format_override: None,
+            },
+        ],
+    }));
+    (pub_leaflet, pub_custom)
+}
+
+fn ensure_l2_atproto_publish_ready(app: &mut FolioApp) -> (String, String) {
+    let pair = install_l2_atproto_session(app);
+    if !app.settings.integrations.atproto_publishing_enabled {
+        let _ = app.update(Message::Integrations(
+            folio_ui::app::IntegrationsAction::SetAtprotoPublishingEnabled(true),
+        ));
+    }
+    pair
+}
+
+fn exercise_publish_modal_via_ui(
+    app: &mut FolioApp,
+    step: usize,
+    pub_leaflet: &str,
+    pub_custom: &str,
+    dismiss_via_escape: bool,
+) {
+    dismiss_overlays_via_ui(app);
+    click_id_through_view(app, TITLEBAR_PUBLISH_ID).expect("click titlebar Publish");
+    assert!(app.is_publish_dialog_open());
+    {
+        let mut sim = build_sim(app);
+        let bounds = sim
+            .find(iced_test::selector::id(PUBLISH_DIALOG_ID))
+            .expect("publish-dialog must render")
+            .bounds();
+        assert!(bounds.width >= 300.0 && bounds.height >= 200.0);
+        for id in [
+            PUBLISH_REFRESH_PUBLICATIONS_ID,
+            PUBLISH_CLOSE_ID,
+            PUBLISH_TITLE_INPUT_ID,
+            PUBLISH_DESCRIPTION_INPUT_ID,
+            "publish-pub-row-0",
+            "publish-pub-row-1",
+            "publish-pub-check-0",
+            "publish-pub-check-1",
+            "publish-pub-format-1",
+            PUBLISH_CANCEL_ID,
+            PUBLISH_SUBMIT_ID,
+        ] {
+            assert!(
+                sim.find(iced_test::selector::id(id)).is_ok(),
+                "step {step}: publish-dialog missing widget {id}"
+            );
+        }
+        assert!(
+            sim.find(iced_test::selector::id("publish-pub-format-0"))
+                .is_err(),
+            "step {step}: non-fallback Leaflet row must not render format override dropdown"
+        );
+    }
+
+    let snap_before = app.publish_dialog_snapshot().expect("dialog open");
+    if snap_before.checked_uris.contains(pub_leaflet) {
+        click_id_through_view(app, "publish-pub-check-0").expect("uncheck pub 0");
+    }
+    if !snap_before.checked_uris.contains(pub_custom) {
+        click_id_through_view(app, "publish-pub-check-1").expect("check pub 1");
+    }
+    click_id_through_view(app, PUBLISH_SUBMIT_ID).expect("click Publish submit");
+    assert_eq!(
+        app.settings.integrations.default_publish_publications,
+        vec![pub_custom.to_owned()],
+        "step {step}: submitting Publish must immediately save checked publications as defaults"
+    );
+    app.complete_publish_for_tests(vec![PublicationPublishResult {
+        publication_uri: pub_custom.to_owned(),
+        publication_name: "Custom Site".to_owned(),
+        outcome: Ok(folio_core::PublishedPostLink {
+            publication_uri: pub_custom.to_owned(),
+            document_uri: "at://did:plc:l2/site.standard.document/3l2test".to_owned(),
+            rkey: "3l2test".to_owned(),
+            path: "/3l2test".to_owned(),
+            format: "markpub".to_owned(),
+            published_at: "2026-12-13T12:00:00Z".to_owned(),
+            updated_at: "2026-12-13T12:00:00Z".to_owned(),
+            greengale_uri: None,
+        }),
+    }]);
+    assert!(build_sim(app).find("Update").is_ok());
+
+    if dismiss_via_escape {
+        send_key_through_view(
+            app,
+            key_press_named(keyboard::key::Named::Escape, keyboard::Modifiers::empty()),
+        );
+    } else {
+        let msgs: Vec<Message> = {
+            let mut sim = build_sim(app);
+            sim.point_at(Point::new(16.0, 400.0));
+            let _ = sim.simulate(iced_test::simulator::click());
+            sim.into_messages().collect()
+        };
+        apply_messages(app, msgs);
+    }
+    assert!(!app.is_publish_dialog_open());
+}
+
+#[test]
+fn layer2_integrations_settings_and_publish_modal_work_through_live_view() {
+    let interactions = vec![
+        ViewInteraction::ExerciseIntegrationsSettings(0),
+        ViewInteraction::ExerciseIntegrationsSettings(1),
+        ViewInteraction::ExerciseIntegrationsSettings(2),
+        ViewInteraction::ExerciseIntegrationsSettings(3),
+        ViewInteraction::ExercisePublishModal {
+            dismiss_via_escape: true,
+        },
+        ViewInteraction::ExercisePublishModal {
+            dismiss_via_escape: false,
+        },
+        ViewInteraction::ExerciseIntegrationsSettings(1),
     ];
     replay_layer2_interactions(&interactions);
 }

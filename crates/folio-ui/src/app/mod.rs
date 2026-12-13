@@ -12,12 +12,14 @@ mod doc_signals;
 mod document_ops;
 mod focus_filter;
 mod inspector_view;
+mod integrations_ops;
 mod link_ops;
 mod margin_comments;
 mod metadata_ops;
 mod overlay_state;
 mod overlays;
 mod palette_view;
+mod publish_view;
 pub mod entities_inspector;
 pub mod script_autocomplete;
 mod search_ops;
@@ -52,6 +54,19 @@ pub use block_export::{
 };
 pub use focus_filter::{
     FOCUS_FILTER_BAR_ID, FOCUS_FILTER_CLEAR_ID, FOCUS_FILTER_NEXT_ID, FOCUS_FILTER_PREV_ID,
+};
+pub use integrations_ops::{
+    ATPROTO_2FA_INPUT_ID, ATPROTO_HANDLE_INPUT_ID, ATPROTO_LEGACY_SUBMIT_ID,
+    ATPROTO_OAUTH_START_ID, ATPROTO_PASSWORD_INPUT_ID, ATPROTO_SIGNIN_CANCEL_ID,
+    ATPROTO_TOGGLE_LEGACY_MODE_ID, AtprotoUiState, IntegrationsAction, PUBLISH_CANCEL_ID,
+    PUBLISH_CLOSE_ID, PUBLISH_DESCRIPTION_INPUT_ID, PUBLISH_DIALOG_ID,
+    PUBLISH_REFRESH_PUBLICATIONS_ID, PUBLISH_SUBMIT_ID, PUBLISH_TITLE_INPUT_ID,
+    PublicationFormatChoice, PublishDialogSnapshot, SETTINGS_ATPROTO_CHECKBOX_ID,
+    SETTINGS_ATPROTO_DISCONNECT_ID, SETTINGS_ATPROTO_SIGNIN_ID, SETTINGS_FIREFOX_DISCONNECT_ID,
+    SETTINGS_FIREFOX_SIGNIN_ID, SETTINGS_FIREFOX_SYNC_CHECKBOX_ID,
+    SETTINGS_LOCAL_FIREFOX_CHECKBOX_ID, SETTINGS_NAV_INTEGRATIONS_ID, TITLEBAR_PUBLISH_ID,
+    resolve_atproto_account_path, resolve_atproto_client_config,
+    resolve_initial_checked_publications,
 };
 pub use margin_comments::{
     BLOCK_MENU_EDIT_ALT_NOTE_ID, BLOCK_MENU_EDIT_CRITIQUE_NOTE_ID,
@@ -229,11 +244,12 @@ pub enum SettingsTab {
     Writing,
     Author,
     Citations,
-    FirefoxSync,
+    Integrations,
 }
 
 /// Firefox Sync Cloud OAuth credentials, in-flight state, and pending sign-in flow.
 pub(super) struct CloudSyncState {
+    pub(super) creds_path: Option<PathBuf>,
     pub(super) creds: Option<FirefoxSyncCredentials>,
     pub(super) pending_fxa: Option<PendingFxAuth>,
     pub(super) fxa_redirect_input: String,
@@ -683,6 +699,7 @@ pub enum Message {
     EntitiesInspector(EntitiesInspectorAction),
     SessionTimer(SessionTimerAction),
     SessionTimerTick,
+    Integrations(IntegrationsAction),
 
     // Headless GPU screenshot verification (`FOLIO_SCREENSHOT_OUT`)
     DiagnosticCaptureStage(u8),
@@ -714,6 +731,7 @@ pub struct FolioApp {
     pub(super) doc_map: DocMapState,
     pub(super) media: MediaState,
     pub citations_ui: CitationsUiState,
+    pub(super) atproto_ui: AtprotoUiState,
     pub(super) entities_inspector: entities_inspector::EntitiesInspectorState,
     pub(super) session_timer: session_timer::SessionTimerState,
     pub(super) input: InputState,
@@ -969,15 +987,17 @@ impl FolioApp {
         }));
         let autosave_dir = autosave_ops::resolve_autosave_dir(settings_path.as_deref());
         let sidecar_dir = autosave_ops::resolve_sidecar_dir(settings_path.as_deref());
+        let boot_int = integrations_ops::resolve_boot_integration_paths(
+            settings_path.as_deref(),
+            load_sync_creds,
+        );
+        let spawn_watcher =
+            enable_firefox_watcher && settings.integrations.local_firefox_archive_enabled;
         let bg_events_tx = worker_events_tx.clone();
         let (init, bg) = std::thread::scope(|s| {
             let bg = s.spawn(|| {
-                citations_ops::boot_background_services(
-                    citations_db_path.as_deref(),
-                    enable_firefox_watcher,
-                    load_sync_creds,
-                    bg_events_tx,
-                )
+                let opts = boot_int.background_options(citations_db_path.as_deref(), spawn_watcher);
+                citations_ops::boot_background_services(opts, bg_events_tx)
             });
             let init = autosave_ops::build_initial_documents_with_recovery(
                 &cli_paths,
@@ -991,9 +1011,12 @@ impl FolioApp {
         let citations_ops::BackgroundBootServices {
             cite,
             sync_creds,
+            atproto_session,
             http_client,
             favicon_client,
         } = bg;
+        let firefox_sync_path = boot_int.firefox_sync_path;
+        let atproto_account_path = boot_int.atproto_account_path;
 
         let services = build_render_services(RenderServicesInit {
             index_hub,
@@ -1041,10 +1064,12 @@ impl FolioApp {
                 store: cite.citation_store,
                 store_writer: cite.store_writer,
                 search_index: cite.search_index,
-                _firefox_watcher: cite.firefox_watcher,
+                firefox_watcher: cite.firefox_watcher,
+                allow_firefox_watcher: enable_firefox_watcher,
                 http_client,
                 favicon_client,
                 cloud_sync: CloudSyncState {
+                    creds_path: firefox_sync_path,
                     creds: sync_creds,
                     pending_fxa: None,
                     fxa_redirect_input: String::new(),
@@ -1058,6 +1083,7 @@ impl FolioApp {
                 bookmarks_page: 0,
                 bookmarks_page_hits: Vec::new(),
             },
+            atproto_ui: AtprotoUiState::new(atproto_account_path, atproto_session),
             entities_inspector: entities_inspector::EntitiesInspectorState::default(),
             session_timer: session_timer::SessionTimerState::default(),
             input: InputState {
@@ -1074,7 +1100,12 @@ impl FolioApp {
         };
         app.check_state_invariants();
 
-        let boot_task = app.finish_boot(init.first_recent_path, init.first_doc_id, cli_paths);
+        let boot_task = app.finish_boot(
+            init.first_recent_path,
+            init.first_doc_id,
+            cli_paths,
+            load_sync_creds,
+        );
         (app, boot_task)
     }
 
@@ -1083,6 +1114,7 @@ impl FolioApp {
         first_recent_path: Option<PathBuf>,
         first_doc_id: DocId,
         cli_paths: Vec<PathBuf>,
+        auto_sync_on_boot: bool,
     ) -> Task<Message> {
         if let Some(p) = first_recent_path {
             self.record_recent_file(p);
@@ -1105,7 +1137,10 @@ impl FolioApp {
         }
         self.refresh_active_doc_map();
         self.sync_metadata_abstract_editors();
-        if self.citations_ui.cloud_sync.creds.is_some() {
+        if auto_sync_on_boot
+            && self.citations_ui.cloud_sync.creds.is_some()
+            && self.settings.integrations.firefox_sync_enabled
+        {
             boot_tasks.push(self.spawn_cloud_sync());
         }
         Task::batch(boot_tasks)
@@ -1125,6 +1160,11 @@ impl FolioApp {
     /// Returns the active background spell `Fix All` progress state, if any.
     pub fn spell_fix_all_in_flight(&self) -> Option<FixAllProgressState> {
         self.spelling.fix_all_in_flight
+    }
+
+    /// Returns the currently focused spelling issue index, if any.
+    pub fn focused_spelling_issue_idx(&self) -> Option<usize> {
+        self.spelling.focused_issue_idx
     }
 
     /// Returns `true` while the cursor-anchored `ConfirmConvertToMetadata` popup is open.
@@ -1317,8 +1357,11 @@ impl FolioApp {
             );
         }
 
-        // Periodically refresh Firefox Sync Cloud every 10 minutes when connected.
-        if self.citations_ui.cloud_sync.creds.is_some() && !self.citations_ui.cloud_sync.in_flight {
+        // Periodically refresh Firefox Sync Cloud every 10 minutes when connected and enabled.
+        if self.citations_ui.cloud_sync.creds.is_some()
+            && self.settings.integrations.firefox_sync_enabled
+            && !self.citations_ui.cloud_sync.in_flight
+        {
             subs.push(time::every(Duration::from_secs(600)).map(|_| Message::TriggerCloudSync));
         }
 

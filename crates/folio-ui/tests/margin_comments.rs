@@ -579,6 +579,7 @@ fn command_palette_toggles_todo_flag_and_opens_margin_note_editor() {
         has_selection: false,
         show_status_bar: true,
         spellcheck_enabled: true,
+        atproto_publish: folio_ui::PublishAvailability::Unavailable,
     };
     let matches = rank_palette_commands("todo", &ctx, &BTreeMap::new(), 1_700_000_000);
     assert!(matches.iter().any(|m| m.spec.id == PaletteCommandId::ToggleTodoFlag));
@@ -959,6 +960,7 @@ fn block_menu_and_command_palette_support_critique_flag_and_comment_chain() {
         has_selection: false,
         show_status_bar: true,
         spellcheck_enabled: true,
+        atproto_publish: folio_ui::PublishAvailability::Unavailable,
     };
     let matches = rank_palette_commands("critique", &ctx, &BTreeMap::new(), 1_700_000_000);
     assert!(matches.iter().any(|m| m.spec.id == PaletteCommandId::ToggleCritiqueFlag));

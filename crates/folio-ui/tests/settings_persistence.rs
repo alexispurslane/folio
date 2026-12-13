@@ -6,8 +6,9 @@ use folio_ui::app::{
     FolioBootConfig, HeadingAlignmentChoice, LeftDrawer, Message, RightDrawer, ThemeChoice,
 };
 use folio_ui::settings::{
-    AppSettings, AuthorField, AuthorProfile, DocumentCitationSettings, MAX_RECENT_FILES,
-    OpenTypeSettings, PanelSettings, SETTINGS_SCHEMA_VERSION, default_settings_path,
+    AppSettings, AuthorField, AuthorProfile, DocumentCitationSettings, IntegrationSettings,
+    MAX_RECENT_FILES, OpenTypeSettings, PanelSettings, SETTINGS_SCHEMA_VERSION,
+    default_settings_path,
 };
 use folio_ui::{FocusDimmingMode, FolioApp, PaperTheme};
 use std::collections::BTreeMap;
@@ -38,6 +39,10 @@ fn settings_default_to_cua_keymap_and_spellcheck_enabled() {
     assert_eq!(s.right_drawer_tab, RightDrawer::DocumentCitations);
     assert!(s.recent_files.is_empty());
     assert!(s.document_citations.is_empty());
+    assert!(s.integrations.local_firefox_archive_enabled);
+    assert!(s.integrations.firefox_sync_enabled);
+    assert!(s.integrations.atproto_publishing_enabled);
+    assert!(s.integrations.default_publish_publications.is_empty());
 }
 
 #[test]
@@ -79,6 +84,15 @@ fn settings_round_trip_every_field_through_json_file_atomically() {
         writing: folio_ui::WritingBehaviorSettings {
             smart_quotes: false,
             autosave_enabled: false,
+        },
+        integrations: IntegrationSettings {
+            local_firefox_archive_enabled: false,
+            firefox_sync_enabled: false,
+            atproto_publishing_enabled: false,
+            default_publish_publications: vec![
+                "at://did:plc:alice/site.standard.publication/leaflet".into(),
+                "at://did:plc:alice/site.standard.publication/offprint".into(),
+            ],
         },
         left_drawer_tab: LeftDrawer::Spelling,
         right_drawer_tab: RightDrawer::AllBookmarks,
@@ -186,6 +200,10 @@ fn settings_migrates_legacy_active_drawer_and_deduplicates_capped_recent_files()
     s.clear_recent_files();
     assert!(s.recent_files.is_empty());
     assert!(s.document_citations.is_empty());
+    assert!(s.integrations.local_firefox_archive_enabled);
+    assert!(s.integrations.firefox_sync_enabled);
+    assert!(s.integrations.atproto_publishing_enabled);
+    assert!(s.integrations.default_publish_publications.is_empty());
 }
 
 #[test]
@@ -1150,4 +1168,138 @@ fn smart_quotes_setting_toggles_in_writing_tab_persists_and_controls_live_typing
         load_sync_creds: false,
     });
     assert!(!relaunched.settings.writing.smart_quotes);
+}
+
+#[test]
+fn integration_settings_skip_empty_defaults_and_sanitize_order() {
+    let default_json = serde_json::to_string(&AppSettings::default()).expect("serialize default");
+    assert!(
+        !default_json.contains("default_publish_publications"),
+        "empty default_publish_publications must be skipped in JSON: {default_json}"
+    );
+    assert!(default_json.contains("\"local_firefox_archive_enabled\":true"));
+    assert!(default_json.contains("\"firefox_sync_enabled\":true"));
+    assert!(default_json.contains("\"atproto_publishing_enabled\":true"));
+
+    let dir = tempdir().expect("tempdir");
+    let legacy_path = dir.path().join("legacy.json");
+    fs::write(&legacy_path, r#"{"theme":"DarkInk"}"#).expect("write legacy");
+    let loaded = AppSettings::load_from_path(&legacy_path);
+    assert_eq!(loaded.integrations, IntegrationSettings::default());
+
+    let dirty = AppSettings {
+        integrations: IntegrationSettings {
+            local_firefox_archive_enabled: false,
+            firefox_sync_enabled: true,
+            atproto_publishing_enabled: false,
+            default_publish_publications: vec![
+                "  ".into(),
+                " at://did:plc:a/site.standard.publication/one ".into(),
+                "at://did:plc:a/site.standard.publication/two".into(),
+                "at://did:plc:a/site.standard.publication/one".into(),
+                "".into(),
+            ],
+        },
+        ..AppSettings::default()
+    }
+    .sanitized();
+    assert_eq!(
+        dirty.integrations.default_publish_publications,
+        vec![
+            "at://did:plc:a/site.standard.publication/one".to_owned(),
+            "at://did:plc:a/site.standard.publication/two".to_owned(),
+        ]
+    );
+}
+
+mod integration_settings_pbt {
+    use super::*;
+    use folio_integrations::atproto::{PathPattern, PublicationFormat, ScannedPublication};
+    use folio_ui::app::resolve_initial_checked_publications;
+    use proptest::prelude::*;
+    use std::collections::HashSet;
+
+    fn mk_pub(uri: &str) -> ScannedPublication {
+        ScannedPublication {
+            at_uri: uri.to_owned(),
+            rkey: uri.rsplit('/').next().unwrap_or("r").to_owned(),
+            name: uri.to_owned(),
+            url: "https://example.com".to_owned(),
+            description: None,
+            detected_format: PublicationFormat::Leaflet,
+            format_inferred_by_fallback: false,
+            path_pattern: PathPattern::RkeyOnly,
+            icon_bytes: None,
+            format_override: None,
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(48))]
+
+        #[test]
+        fn pbt_integration_settings_sanitized_and_initial_checked_publications(
+            raw_defaults in prop::collection::vec(
+                prop_oneof![
+                    Just("".to_owned()),
+                    Just("   ".to_owned()),
+                    Just("at://did:plc:x/site.standard.publication/a".to_owned()),
+                    Just(" at://did:plc:x/site.standard.publication/a ".to_owned()),
+                    Just("at://did:plc:x/site.standard.publication/b".to_owned()),
+                    Just("at://did:plc:x/site.standard.publication/c".to_owned()),
+                    Just("at://did:plc:x/site.standard.publication/stale".to_owned()),
+                ],
+                0..8
+            ),
+            pub_mask in 0u8..8u8,
+        ) {
+            let cfg = IntegrationSettings {
+                local_firefox_archive_enabled: true,
+                firefox_sync_enabled: true,
+                atproto_publishing_enabled: true,
+                default_publish_publications: raw_defaults.clone(),
+            };
+            let cleaned = cfg.clone().sanitized();
+            prop_assert_eq!(cleaned.clone().sanitized(), cleaned.clone());
+            let mut seen = HashSet::new();
+            let mut expected_clean = Vec::new();
+            for s in &raw_defaults {
+                let t = s.trim();
+                if !t.is_empty() && seen.insert(t.to_owned()) {
+                    expected_clean.push(t.to_owned());
+                }
+            }
+            prop_assert_eq!(&cleaned.default_publish_publications, &expected_clean);
+
+            let candidates = [
+                "at://did:plc:x/site.standard.publication/a",
+                "at://did:plc:x/site.standard.publication/b",
+                "at://did:plc:x/site.standard.publication/c",
+            ];
+            let pubs: Vec<ScannedPublication> = candidates
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| (pub_mask & (1 << i)) != 0)
+                .map(|(_, u)| mk_pub(u))
+                .collect();
+
+            let checked = resolve_initial_checked_publications(
+                &pubs,
+                &cleaned.default_publish_publications,
+            );
+            let all_uris: HashSet<String> = pubs.iter().map(|p| p.at_uri.clone()).collect();
+            let intersection: HashSet<String> = cleaned
+                .default_publish_publications
+                .iter()
+                .filter(|u| all_uris.contains(*u))
+                .cloned()
+                .collect();
+            let expected = if intersection.is_empty() {
+                all_uris
+            } else {
+                intersection
+            };
+            prop_assert_eq!(checked, expected);
+        }
+    }
 }

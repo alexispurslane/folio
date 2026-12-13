@@ -238,6 +238,7 @@ impl FolioApp {
             Message::EntitiesInspector(action) => self.update_entities_inspector(action),
             Message::SessionTimer(action) => self.update_session_timer(action),
             Message::SessionTimerTick => self.handle_session_timer_tick(),
+            Message::Integrations(action) => self.update_integrations(action),
             Message::AutosaveTick => self.handle_autosave_tick(),
             Message::RequestQuit => self.handle_request_quit(),
             Message::UnsavedDialog(action) => self.handle_unsaved_dialog_action(action),

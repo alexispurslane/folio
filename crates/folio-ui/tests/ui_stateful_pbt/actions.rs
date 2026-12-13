@@ -127,6 +127,7 @@ pub const PALETTE_GUARDED_COMMANDS: &[PaletteCommandId] = &[
     PaletteCommandId::Redo,
     PaletteCommandId::Cut,
     PaletteCommandId::Copy,
+    PaletteCommandId::PublishStandardSite,
 ];
 
 pub const PALETTE_GENERAL_COMMANDS: &[PaletteCommandId] = &[
@@ -139,7 +140,7 @@ pub const PALETTE_GENERAL_COMMANDS: &[PaletteCommandId] = &[
     PaletteCommandId::SettingsWriting,
     PaletteCommandId::SettingsAuthor,
     PaletteCommandId::SettingsCitations,
-    PaletteCommandId::SettingsFirefoxSync,
+    PaletteCommandId::SettingsIntegrations,
     PaletteCommandId::ThemePaperLight,
     PaletteCommandId::ThemeWarmSepia,
     PaletteCommandId::ThemeDarkInk,
@@ -540,6 +541,22 @@ pub enum UiAction {
     OpenOrToggleSettings,
     SelectSettingsTab(SettingsTab),
     MutateSetting(TypoMutation),
+    ToggleLocalFirefoxArchive(bool),
+    SetFirefoxSyncSession {
+        signed_in: bool,
+    },
+    ToggleFirefoxSyncEnabled(bool),
+    SetAtprotoSession {
+        signed_in: bool,
+        pub_set: u8,
+    },
+    ToggleAtprotoPublishingEnabled(bool),
+    PublishWorkflow {
+        toggle_mask: u8,
+        override_format_slot: Option<u8>,
+        submit: bool,
+        rkey_seed: u32,
+    },
     PaletteHotkey(PaletteHotkey),
     PaletteQueryAndNav {
         query_idx: usize,
@@ -1064,10 +1081,24 @@ fn arb_chrome_action() -> impl Strategy<Value = UiAction> {
             Just(SettingsTab::Writing),
             Just(SettingsTab::Author),
             Just(SettingsTab::Citations),
-            Just(SettingsTab::FirefoxSync),
+            Just(SettingsTab::Integrations),
         ]
         .prop_map(UiAction::SelectSettingsTab),
         3 => arb_typo_mutation().prop_map(UiAction::MutateSetting),
+        1 => any::<bool>().prop_map(UiAction::ToggleLocalFirefoxArchive),
+        1 => any::<bool>().prop_map(|signed_in| UiAction::SetFirefoxSyncSession { signed_in }),
+        1 => any::<bool>().prop_map(UiAction::ToggleFirefoxSyncEnabled),
+        2 => (any::<bool>(), 0u8..3u8)
+            .prop_map(|(signed_in, pub_set)| UiAction::SetAtprotoSession { signed_in, pub_set }),
+        1 => any::<bool>().prop_map(UiAction::ToggleAtprotoPublishingEnabled),
+        2 => (0u8..8u8, prop::option::of(0u8..5u8), any::<bool>(), 0u32..10_000u32).prop_map(
+            |(toggle_mask, override_format_slot, submit, rkey_seed)| UiAction::PublishWorkflow {
+                toggle_mask,
+                override_format_slot,
+                submit,
+                rkey_seed,
+            },
+        ),
         2 => prop_oneof![
             Just(None),
             (0usize..3).prop_map(Some),
@@ -1383,6 +1414,16 @@ fn arb_durability_and_relaunch_action(open_choices: usize) -> impl Strategy<Valu
                 rkey_seed,
             }
         }),
+        1 => (any::<bool>(), 0u8..3u8)
+            .prop_map(|(signed_in, pub_set)| UiAction::SetAtprotoSession { signed_in, pub_set }),
+        2 => (0u8..8u8, prop::option::of(0u8..5u8), any::<bool>(), 0u32..10_000u32).prop_map(
+            |(toggle_mask, override_format_slot, submit, rkey_seed)| UiAction::PublishWorkflow {
+                toggle_mask,
+                override_format_slot,
+                submit,
+                rkey_seed,
+            },
+        ),
         2 => any::<bool>().prop_map(UiAction::SetAutosaveIoFailure),
     ]
 }
