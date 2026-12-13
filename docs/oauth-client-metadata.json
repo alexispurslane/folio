@@ -1,7 +1,7 @@
 {
-  "client_id": "https://xenolandscapes.com/folio/client-metadata.json",
+  "client_id": "https://alexispurslane.github.io/folio/client-metadata.json",
   "client_name": "Folio",
-  "client_uri": "https://xenolandscapes.com/folio",
+  "client_uri": "https://alexispurslane.github.io/folio",
   "redirect_uris": [
     "http://127.0.0.1/callback"
   ],

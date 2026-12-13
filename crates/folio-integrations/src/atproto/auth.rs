@@ -17,7 +17,8 @@ use std::time::Duration;
 use url::{Host, Url};
 
 /// Default hosted native ATProto OAuth client metadata URL for Folio.
-pub const DEFAULT_ATPROTO_CLIENT_ID: &str = "https://xenolandscapes.com/folio/client-metadata.json";
+pub const DEFAULT_ATPROTO_CLIENT_ID: &str =
+    "https://alexispurslane.github.io/folio/client-metadata.json";
 
 /// Default granular ATProto OAuth scope for `standard.site` + GreenGale + image blobs.
 pub const DEFAULT_ATPROTO_OAUTH_SCOPE: &str =

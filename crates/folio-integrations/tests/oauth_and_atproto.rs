@@ -752,7 +752,7 @@ async fn bdd_atproto_oauth_full_flow_par_dpop_nonce_loopback_and_xrpc_refresh() 
     *base_holder.lock().unwrap() = base.clone();
 
     let cfg = AtprotoClientConfig {
-        client_id: "https://xenolandscapes.com/folio/client-metadata.json".into(),
+        client_id: "https://alexispurslane.github.io/folio/client-metadata.json".into(),
         scope: DEFAULT_ATPROTO_OAUTH_SCOPE.into(),
         plc_directory_url: base.clone(),
         public_api_url: base.clone(),
@@ -1165,7 +1165,7 @@ fn bdd_oauth_client_metadata_document_satisfies_bluesky_native_provider_rules() 
 
     assert_eq!(meta["client_id"], DEFAULT_ATPROTO_CLIENT_ID);
     assert_eq!(meta["client_name"], "Folio");
-    assert_eq!(meta["client_uri"], "https://xenolandscapes.com/folio");
+    assert_eq!(meta["client_uri"], "https://alexispurslane.github.io/folio");
     assert_eq!(meta["redirect_uris"], json!(["http://127.0.0.1/callback"]));
     assert_eq!(meta["scope"], DEFAULT_ATPROTO_OAUTH_SCOPE);
     assert_eq!(
@@ -1253,7 +1253,7 @@ fn regression_save_secret_json_creates_0700_parent_dir_and_0600_file_atomically(
 #[test]
 fn regression_secret_debug_redaction_covers_all_credential_and_key_types() {
     let oauth = OAuthSessionCredentials {
-        client_id: "https://xenolandscapes.com/folio/client-metadata.json".into(),
+        client_id: "https://alexispurslane.github.io/folio/client-metadata.json".into(),
         issuer: "https://auth.example.test".into(),
         token_endpoint: "https://auth.example.test/token".into(),
         revocation_endpoint: None,
