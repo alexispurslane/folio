@@ -2,17 +2,1035 @@
 //! `textContent`, canonical Markdown, structured blocks with UTF-8 byte-indexed facets, and
 //! deduplicated local image paths.
 
-use crate::atproto::types::CommonPublishDoc;
-use folio_core::DocumentSnapshot;
-use std::path::Path;
+use crate::atproto::types::{
+    CommonBlock, CommonFacet, CommonListItem, CommonPublishDoc, FacetKind, FacetedText,
+    ImageSource,
+};
+use folio_core::{
+    BlockData, DocumentMetadata, DocumentSnapshot, normalize_path_for_autosave_key,
+    split_leading_frontmatter, try_parse_entity_tag_at,
+};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+const MAX_INLINE_DEPTH: usize = 8;
 
 /// Extracts a [`CommonPublishDoc`] once from `snapshot` for publishing across any number of
 /// target `standard.site` publications.
 #[must_use]
 pub fn extract_common_publish_doc(
-    _snapshot: &DocumentSnapshot,
-    _doc_dir: Option<&Path>,
-    _fallback_title: &str,
+    snapshot: &DocumentSnapshot,
+    doc_dir: Option<&Path>,
+    fallback_title: &str,
 ) -> CommonPublishDoc {
-    todo!("extract_common_publish_doc")
+    let meta = snapshot.document_metadata();
+    let mut extractor = DocExtractor::new(doc_dir);
+    for block in snapshot.iter_blocks(0..snapshot.block_count()) {
+        extractor.visit_block(&block.data);
+    }
+    extractor.flush_list();
+
+    let title = resolve_title(meta, extractor.first_heading_title.as_deref(), fallback_title);
+    let description = resolve_description(meta);
+    let tags = resolve_tags(meta);
+    let slug = slugify_ascii(&title);
+    let markdown = clean_publish_markdown(&snapshot.to_markdown());
+    let text_content = extractor.plain_parts.join("\n\n");
+
+    CommonPublishDoc {
+        title,
+        description,
+        tags,
+        slug,
+        markdown,
+        text_content,
+        blocks: extractor.blocks,
+        local_images: extractor.local_images,
+    }
+}
+
+enum PendingList {
+    Bullet(Vec<CommonListItem>),
+    Ordered(Vec<CommonListItem>),
+    Task(Vec<CommonListItem>),
+}
+
+struct DocExtractor<'a> {
+    doc_dir: Option<&'a Path>,
+    blocks: Vec<CommonBlock>,
+    plain_parts: Vec<String>,
+    local_images: Vec<PathBuf>,
+    seen_images: BTreeSet<PathBuf>,
+    first_heading_title: Option<String>,
+    pending_list: Option<PendingList>,
+}
+
+impl<'a> DocExtractor<'a> {
+    fn new(doc_dir: Option<&'a Path>) -> Self {
+        Self {
+            doc_dir,
+            blocks: Vec::new(),
+            plain_parts: Vec::new(),
+            local_images: Vec::new(),
+            seen_images: BTreeSet::new(),
+            first_heading_title: None,
+            pending_list: None,
+        }
+    }
+
+    fn visit_block(&mut self, data: &BlockData) {
+        match data {
+            BlockData::BulletItem { text } => self.push_bullet_or_task(&text.as_cow()),
+            BlockData::NumberedItem { text } => self.push_ordered_item(&text.as_cow()),
+            _ => {
+                self.flush_list();
+                self.visit_non_list_block(data);
+            }
+        }
+    }
+
+    fn visit_non_list_block(&mut self, data: &BlockData) {
+        match data {
+            BlockData::DocumentMetadata(_)
+            | BlockData::BulletItem { .. }
+            | BlockData::NumberedItem { .. } => {}
+            BlockData::Text { text }
+            | BlockData::BibliographyEntry { text, .. }
+            | BlockData::Script { text, .. } => self.push_paragraph(&text.as_cow()),
+            BlockData::Heading { level, text } => self.push_heading(*level, &text.as_cow()),
+            BlockData::Quote { text } => self.push_blockquote(&text.as_cow()),
+            BlockData::Callout { kind, text } => {
+                let body = text.as_cow();
+                let formatted = if body.trim().is_empty() {
+                    format!("**{}**", kind.label())
+                } else {
+                    format!("**{}:** {}", kind.label(), body.trim())
+                };
+                self.push_blockquote(&formatted);
+            }
+            BlockData::Code { language, code } => {
+                let code_str = code.as_cow().into_owned();
+                let lang = language.trim();
+                let language = (!lang.is_empty()).then(|| lang.to_owned());
+                if !code_str.trim().is_empty() {
+                    self.plain_parts.push(code_str.clone());
+                }
+                self.blocks.push(CommonBlock::CodeBlock {
+                    language,
+                    code: code_str,
+                });
+            }
+            BlockData::Latex { tex } => {
+                let tex_str = tex.as_cow().into_owned();
+                if !tex_str.trim().is_empty() {
+                    self.plain_parts.push(tex_str.clone());
+                }
+                self.blocks.push(CommonBlock::MathBlock { tex: tex_str });
+            }
+            BlockData::Divider => self.blocks.push(CommonBlock::HorizontalRule),
+            BlockData::Image { alt, path, .. } => self.push_image(alt, path),
+            BlockData::Video { caption, path, .. } => self.push_video_fallback(caption, path),
+            BlockData::Table { headers, rows, .. } => self.push_table_fallback(headers, rows),
+        }
+    }
+
+    fn push_paragraph(&mut self, raw: &str) {
+        let faceted = parse_faceted_text(raw);
+        if faceted.plaintext.trim().is_empty() {
+            return;
+        }
+        self.plain_parts.push(faceted.plaintext.clone());
+        self.blocks.push(CommonBlock::Paragraph(faceted));
+    }
+
+    fn push_heading(&mut self, level: u8, raw: &str) {
+        let faceted = parse_faceted_text(raw);
+        let trimmed = faceted.plaintext.trim();
+        if !trimmed.is_empty() {
+            if self.first_heading_title.is_none() {
+                self.first_heading_title = Some(trimmed.to_owned());
+            }
+            self.plain_parts.push(faceted.plaintext.clone());
+        }
+        self.blocks.push(CommonBlock::Heading {
+            level: level.clamp(1, 6),
+            text: faceted,
+        });
+    }
+
+    fn push_blockquote(&mut self, raw: &str) {
+        let paragraphs: Vec<FacetedText> = raw
+            .split("\n\n")
+            .map(parse_faceted_text)
+            .filter(|ft| !ft.plaintext.trim().is_empty())
+            .collect();
+        if paragraphs.is_empty() {
+            return;
+        }
+        let plain: Vec<&str> = paragraphs.iter().map(|p| p.plaintext.as_str()).collect();
+        self.plain_parts.push(plain.join("\n"));
+        self.blocks.push(CommonBlock::Blockquote { paragraphs });
+    }
+
+    fn push_bullet_or_task(&mut self, raw: &str) {
+        if let Some((checked, body)) = strip_task_prefix(raw) {
+            let item = CommonListItem {
+                text: parse_faceted_text(body),
+                checked: Some(checked),
+            };
+            match &mut self.pending_list {
+                Some(PendingList::Task(items)) => items.push(item),
+                _ => {
+                    self.flush_list();
+                    self.pending_list = Some(PendingList::Task(vec![item]));
+                }
+            }
+        } else {
+            let item = CommonListItem {
+                text: parse_faceted_text(raw),
+                checked: None,
+            };
+            match &mut self.pending_list {
+                Some(PendingList::Bullet(items)) => items.push(item),
+                _ => {
+                    self.flush_list();
+                    self.pending_list = Some(PendingList::Bullet(vec![item]));
+                }
+            }
+        }
+    }
+
+    fn push_ordered_item(&mut self, raw: &str) {
+        let item = CommonListItem {
+            text: parse_faceted_text(raw),
+            checked: None,
+        };
+        match &mut self.pending_list {
+            Some(PendingList::Ordered(items)) => items.push(item),
+            _ => {
+                self.flush_list();
+                self.pending_list = Some(PendingList::Ordered(vec![item]));
+            }
+        }
+    }
+
+    fn flush_list(&mut self) {
+        let Some(list) = self.pending_list.take() else {
+            return;
+        };
+        let (plain, block) = match list {
+            PendingList::Bullet(items) => {
+                (join_list_plain(&items), CommonBlock::BulletList { items })
+            }
+            PendingList::Ordered(items) => (
+                join_list_plain(&items),
+                CommonBlock::OrderedList { start: 1, items },
+            ),
+            PendingList::Task(items) => (join_list_plain(&items), CommonBlock::TaskList { items }),
+        };
+        if !plain.is_empty() {
+            self.plain_parts.push(plain);
+        }
+        self.blocks.push(block);
+    }
+
+    fn push_image(&mut self, alt: &str, path: &str) {
+        let trimmed_path = path.trim();
+        if trimmed_path.is_empty() {
+            return;
+        }
+        let source = if is_remote_url(trimmed_path) {
+            ImageSource::RemoteUrl(trimmed_path.to_owned())
+        } else {
+            let resolved = resolve_local_image_path(trimmed_path, self.doc_dir);
+            if self.seen_images.insert(resolved.clone()) {
+                self.local_images.push(resolved.clone());
+            }
+            ImageSource::LocalFile(resolved)
+        };
+        let clean_alt = alt.trim().to_owned();
+        if !clean_alt.is_empty() {
+            self.plain_parts.push(clean_alt.clone());
+        }
+        self.blocks.push(CommonBlock::Image {
+            source,
+            alt: clean_alt,
+        });
+    }
+
+    fn push_video_fallback(&mut self, caption: &str, path: &str) {
+        let trimmed_path = path.trim();
+        let trimmed_caption = caption.trim();
+        if trimmed_path.is_empty() && trimmed_caption.is_empty() {
+            return;
+        }
+        let label = if trimmed_caption.is_empty() {
+            trimmed_path
+        } else {
+            trimmed_caption
+        };
+        let mut faceted = parse_faceted_text(label);
+        if is_remote_url(trimmed_path) && !faceted.plaintext.is_empty() {
+            faceted.facets.push(CommonFacet {
+                byte_start: 0,
+                byte_end: faceted.plaintext.len(),
+                kind: FacetKind::Link(trimmed_path.to_owned()),
+            });
+            normalize_facets(&mut faceted.facets, faceted.plaintext.len());
+        }
+        if !faceted.plaintext.trim().is_empty() {
+            self.plain_parts.push(faceted.plaintext.clone());
+            self.blocks.push(CommonBlock::Paragraph(faceted));
+        }
+    }
+
+    fn push_table_fallback(&mut self, headers: &[String], rows: &[Vec<String>]) {
+        let mut lines = Vec::new();
+        let mut plain_lines = Vec::new();
+        if !headers.is_empty() {
+            let header_plain: Vec<String> = headers
+                .iter()
+                .map(|c| parse_faceted_text(c).plaintext)
+                .collect();
+            lines.push(format!("| {} |", header_plain.join(" | ")));
+            lines.push(format!(
+                "| {} |",
+                vec!["---"; headers.len()].join(" | ")
+            ));
+            plain_lines.push(header_plain.join(" | "));
+        }
+        for row in rows {
+            let row_plain: Vec<String> = row
+                .iter()
+                .map(|c| parse_faceted_text(c).plaintext)
+                .collect();
+            lines.push(format!("| {} |", row_plain.join(" | ")));
+            plain_lines.push(row_plain.join(" | "));
+        }
+        if lines.is_empty() {
+            return;
+        }
+        self.plain_parts.push(plain_lines.join("\n"));
+        self.blocks.push(CommonBlock::CodeBlock {
+            language: None,
+            code: lines.join("\n"),
+        });
+    }
+}
+
+fn join_list_plain(items: &[CommonListItem]) -> String {
+    items
+        .iter()
+        .map(|item| item.text.plaintext.trim())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn strip_task_prefix(raw: &str) -> Option<(bool, &str)> {
+    let trimmed = raw.trim_start();
+    if let Some(rest) = trimmed.strip_prefix("[ ] ") {
+        Some((false, rest))
+    } else if trimmed == "[ ]" {
+        Some((false, ""))
+    } else if let Some(rest) = trimmed
+        .strip_prefix("[x] ")
+        .or_else(|| trimmed.strip_prefix("[X] "))
+    {
+        Some((true, rest))
+    } else if trimmed == "[x]" || trimmed == "[X]" {
+        Some((true, ""))
+    } else {
+        None
+    }
+}
+
+fn resolve_title(
+    meta: Option<&DocumentMetadata>,
+    first_heading: Option<&str>,
+    fallback_title: &str,
+) -> String {
+    if let Some(title) = meta
+        .map(|m| m.title.trim())
+        .filter(|s| !s.is_empty())
+    {
+        return title.to_owned();
+    }
+    if let Some(heading) = first_heading.map(str::trim).filter(|s| !s.is_empty()) {
+        return heading.to_owned();
+    }
+    let stripped = strip_markdown_extension(fallback_title.trim()).trim();
+    if stripped.is_empty() {
+        "Untitled".to_owned()
+    } else {
+        stripped.to_owned()
+    }
+}
+
+fn strip_markdown_extension(name: &str) -> &str {
+    let bytes = name.as_bytes();
+    for ext in [b".markdown".as_slice(), b".md".as_slice()] {
+        if bytes.len() >= ext.len()
+            && bytes[bytes.len() - ext.len()..].eq_ignore_ascii_case(ext)
+        {
+            return &name[..bytes.len() - ext.len()];
+        }
+    }
+    name
+}
+
+fn resolve_description(meta: Option<&DocumentMetadata>) -> Option<String> {
+    let meta = meta?;
+    let sub = meta.subtitle.trim();
+    if !sub.is_empty() {
+        return Some(sub.to_owned());
+    }
+    let abs = meta.abstract_text.trim();
+    if !abs.is_empty() {
+        return Some(abs.to_owned());
+    }
+    None
+}
+
+fn resolve_tags(meta: Option<&DocumentMetadata>) -> Vec<String> {
+    let Some(meta) = meta else {
+        return Vec::new();
+    };
+    let mut tags = Vec::new();
+    let mut seen = BTreeSet::new();
+    for raw in meta.keywords.split([',', ';']) {
+        let cleaned = raw.trim().trim_start_matches('#').trim();
+        if !cleaned.is_empty() && seen.insert(cleaned.to_lowercase()) {
+            tags.push(cleaned.to_owned());
+        }
+    }
+    tags
+}
+
+fn slugify_ascii(title: &str) -> String {
+    let mut slug = String::new();
+    let mut pending_dash = false;
+
+    for ch in title.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if pending_dash && !slug.is_empty() {
+                slug.push('-');
+            }
+            slug.push(ch.to_ascii_lowercase());
+            pending_dash = false;
+        } else if !slug.is_empty() {
+            pending_dash = true;
+        }
+    }
+
+    if slug.is_empty() {
+        "post".to_owned()
+    } else {
+        slug
+    }
+}
+
+fn is_remote_url(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
+        || bytes
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
+}
+
+fn resolve_local_image_path(raw: &str, doc_dir: Option<&Path>) -> PathBuf {
+    let p = Path::new(raw);
+    let joined = if p.is_absolute() {
+        p.to_path_buf()
+    } else if let Some(dir) = doc_dir {
+        dir.join(p)
+    } else {
+        p.to_path_buf()
+    };
+    normalize_path_for_autosave_key(&joined)
+}
+
+fn clean_publish_markdown(raw_md: &str) -> String {
+    let (_, body) = split_leading_frontmatter(raw_md);
+    let mut kept_lines: Vec<&str> = Vec::new();
+    let mut fence: Option<(u8, usize)> = None;
+    let mut in_folio_comment = false;
+
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if let Some((ch, len)) = fence {
+            kept_lines.push(line);
+            if is_fence_close(trimmed, ch, len) {
+                fence = None;
+            }
+            continue;
+        }
+        if in_folio_comment {
+            if trimmed.ends_with("-->") {
+                in_folio_comment = false;
+            }
+            continue;
+        }
+        if let Some(opened) = parse_fence_open(trimmed) {
+            fence = Some(opened);
+            kept_lines.push(line);
+            continue;
+        }
+        if trimmed.starts_with("<!-- folio:") {
+            if !trimmed.ends_with("-->") {
+                in_folio_comment = true;
+            }
+            continue;
+        }
+        kept_lines.push(line);
+    }
+
+    collapse_blank_lines(&kept_lines)
+}
+
+fn parse_fence_open(trimmed: &str) -> Option<(u8, usize)> {
+    let first = *trimmed.as_bytes().first()?;
+    if first != b'`' && first != b'~' {
+        return None;
+    }
+    let count = trimmed.bytes().take_while(|&b| b == first).count();
+    (count >= 3).then_some((first, count))
+}
+
+fn is_fence_close(trimmed: &str, ch: u8, min_len: usize) -> bool {
+    let count = trimmed.bytes().take_while(|&b| b == ch).count();
+    count >= min_len && trimmed[count..].trim().is_empty()
+}
+
+fn collapse_blank_lines(lines: &[&str]) -> String {
+    let mut out = Vec::with_capacity(lines.len());
+    let mut prev_blank = true;
+    for &line in lines {
+        let blank = line.trim().is_empty();
+        if blank && prev_blank {
+            continue;
+        }
+        out.push(line);
+        prev_blank = blank;
+    }
+    while out.last().is_some_and(|l| l.trim().is_empty()) {
+        out.pop();
+    }
+    out.join("\n")
+}
+
+// ---------------------------------------------------------------------------
+// Recursive UTF-8 byte-indexed inline Markdown -> `FacetedText` parser
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct InlineCtx {
+    depth: usize,
+    inside_link: bool,
+}
+
+impl InlineCtx {
+    const fn nested(self, inside_link: bool) -> Self {
+        Self {
+            depth: self.depth + 1,
+            inside_link: self.inside_link || inside_link,
+        }
+    }
+}
+
+struct FacetBuilder {
+    plaintext: String,
+    facets: Vec<CommonFacet>,
+}
+
+impl FacetBuilder {
+    fn new(capacity: usize) -> Self {
+        Self {
+            plaintext: String::with_capacity(capacity),
+            facets: Vec::new(),
+        }
+    }
+
+    fn parse(&mut self, text: &str, ctx: InlineCtx) {
+        if ctx.depth >= MAX_INLINE_DEPTH {
+            self.plaintext.push_str(text);
+            return;
+        }
+        let mut i = 0usize;
+        while i < text.len() {
+            if let Some(next_i) = self.try_parse_token(text, i, ctx) {
+                i = next_i;
+                continue;
+            }
+            let ch = text[i..].chars().next().expect("valid UTF-8 char");
+            self.plaintext.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+
+    fn try_parse_token(&mut self, text: &str, i: usize, ctx: InlineCtx) -> Option<usize> {
+        let bytes = text.as_bytes();
+        match bytes[i] {
+            b'\\' => self.try_parse_escape(text, i),
+            b'`' => self.try_parse_code(text, i),
+            b'$' if bytes.get(i + 1) != Some(&b'$') => self.try_parse_inline_math(text, i),
+            b'!' if bytes.get(i + 1) == Some(&b'[') => self.try_parse_inline_image(text, i),
+            b'[' => self.try_parse_bracket(text, i, ctx),
+            b'~' if bytes.get(i + 1) == Some(&b'~') => self.try_parse_strikethrough(text, i, ctx),
+            b'<' => self.try_parse_angle_or_underline(text, i, ctx),
+            b'h' | b'H' if !ctx.inside_link => self.try_parse_bare_url(text, i),
+            b'*' | b'_' => self.try_parse_emphasis(text, i, ctx),
+            _ => None,
+        }
+    }
+
+    fn try_parse_escape(&mut self, text: &str, i: usize) -> Option<usize> {
+        let next = text.get(i + 1..)?.chars().next()?;
+        if next.is_ascii_punctuation() {
+            self.plaintext.push(next);
+            Some(i + 1 + next.len_utf8())
+        } else {
+            None
+        }
+    }
+
+    fn try_parse_code(&mut self, text: &str, i: usize) -> Option<usize> {
+        let bytes = text.as_bytes();
+        let ticks = count_leading_byte(&bytes[i..], b'`');
+        let content_start = i + ticks;
+        let close_pos = find_closing_ticks(bytes, content_start, ticks)?;
+        let start = self.plaintext.len();
+        self.plaintext.push_str(&text[content_start..close_pos]);
+        let end = self.plaintext.len();
+        if end > start {
+            self.facets.push(CommonFacet {
+                byte_start: start,
+                byte_end: end,
+                kind: FacetKind::Code,
+            });
+        }
+        Some(close_pos + ticks)
+    }
+
+    fn try_parse_inline_math(&mut self, text: &str, i: usize) -> Option<usize> {
+        let bytes = text.as_bytes();
+        let content_start = i + 1;
+        if content_start >= bytes.len() || bytes[content_start].is_ascii_whitespace() {
+            return None;
+        }
+        let close_pos = find_closing_dollar(text, bytes, content_start)?;
+        if close_pos == content_start {
+            return None;
+        }
+        self.plaintext.push_str(&text[content_start..close_pos]);
+        Some(close_pos + 1)
+    }
+
+    fn try_parse_inline_image(&mut self, text: &str, i: usize) -> Option<usize> {
+        let (alt_range, _, raw_end) = parse_bracket_paren(text, i + 1)?;
+        self.plaintext.push_str(&text[alt_range]);
+        Some(raw_end)
+    }
+
+    fn try_parse_bracket(&mut self, text: &str, i: usize, ctx: InlineCtx) -> Option<usize> {
+        let bytes = text.as_bytes();
+        if bytes.get(i + 1) == Some(&b'[')
+            && let Some(tag) = try_parse_entity_tag_at(text, i)
+        {
+            self.plaintext.push_str(&text[tag.display_range]);
+            return Some(tag.raw_range.end);
+        }
+        if let Some((label, raw_end)) = try_parse_footnote_label(text, i) {
+            self.plaintext.push('[');
+            self.plaintext.push_str(label);
+            self.plaintext.push(']');
+            return Some(raw_end);
+        }
+        if ctx.inside_link {
+            return None;
+        }
+        let (label_range, url_range, raw_end) = parse_bracket_paren(text, i)?;
+        let url = text[url_range].trim().to_owned();
+        let start = self.plaintext.len();
+        self.parse(&text[label_range], ctx.nested(true));
+        let end = self.plaintext.len();
+        if end > start && !url.is_empty() {
+            self.facets.push(CommonFacet {
+                byte_start: start,
+                byte_end: end,
+                kind: FacetKind::Link(url),
+            });
+        }
+        Some(raw_end)
+    }
+
+    fn try_parse_strikethrough(&mut self, text: &str, i: usize, ctx: InlineCtx) -> Option<usize> {
+        let content_start = i + 2;
+        let close_pos = find_closing_double_tilde(text, text.as_bytes(), content_start)?;
+        if close_pos == content_start {
+            return None;
+        }
+        let start = self.plaintext.len();
+        self.parse(&text[content_start..close_pos], ctx.nested(false));
+        let end = self.plaintext.len();
+        if end > start {
+            self.facets.push(CommonFacet {
+                byte_start: start,
+                byte_end: end,
+                kind: FacetKind::Strikethrough,
+            });
+        }
+        Some(close_pos + 2)
+    }
+
+    fn try_parse_angle_or_underline(
+        &mut self,
+        text: &str,
+        i: usize,
+        ctx: InlineCtx,
+    ) -> Option<usize> {
+        if let Some(open) = text.get(i..i + 3)
+            && open.eq_ignore_ascii_case("<u>")
+            && let Some(close_pos) = find_case_insensitive_close_u(text, i + 3)
+        {
+            self.parse(&text[i + 3..close_pos], ctx.nested(false));
+            return Some(close_pos + 4);
+        }
+        if ctx.inside_link {
+            return None;
+        }
+        let rest = text.get(i + 1..)?;
+        let close_rel = rest.find('>')?;
+        let inner = &rest[..close_rel];
+        if inner.is_empty()
+            || inner.contains('<')
+            || inner.bytes().any(|b| b.is_ascii_whitespace())
+            || !is_remote_url(inner)
+        {
+            return None;
+        }
+        let start = self.plaintext.len();
+        self.plaintext.push_str(inner);
+        let end = self.plaintext.len();
+        self.facets.push(CommonFacet {
+            byte_start: start,
+            byte_end: end,
+            kind: FacetKind::Link(inner.to_owned()),
+        });
+        Some(i + 1 + close_rel + 1)
+    }
+
+    fn try_parse_bare_url(&mut self, text: &str, i: usize) -> Option<usize> {
+        let bytes = text.as_bytes();
+        if text[..i]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_alphanumeric)
+        {
+            return None;
+        }
+        let rest = &text[i..];
+        if !is_remote_url(rest) {
+            return None;
+        }
+        let scheme_len = if rest
+            .as_bytes()
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
+        {
+            8
+        } else {
+            7
+        };
+        let mut end = i + scheme_len;
+        while end < bytes.len()
+            && !bytes[end].is_ascii_whitespace()
+            && !matches!(bytes[end], b'<' | b'>' | b'"' | b'\'')
+        {
+            end += 1;
+        }
+        let trimmed_end = trim_trailing_url_punct(bytes, i, end);
+        if trimmed_end <= i + scheme_len {
+            return None;
+        }
+        let url = &text[i..trimmed_end];
+        let start = self.plaintext.len();
+        self.plaintext.push_str(url);
+        let plain_end = self.plaintext.len();
+        self.facets.push(CommonFacet {
+            byte_start: start,
+            byte_end: plain_end,
+            kind: FacetKind::Link(url.to_owned()),
+        });
+        Some(trimmed_end)
+    }
+
+    fn try_parse_emphasis(&mut self, text: &str, i: usize, ctx: InlineCtx) -> Option<usize> {
+        let bytes = text.as_bytes();
+        let delim = bytes[i];
+        if delim == b'_'
+            && text[..i]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric)
+        {
+            return None;
+        }
+        let run_len = count_leading_byte(&bytes[i..], delim).min(3);
+        let content_start = i + run_len;
+        if content_start >= bytes.len() || bytes[content_start].is_ascii_whitespace() {
+            return None;
+        }
+        let close_pos = find_closing_emphasis(text, bytes, content_start, delim, run_len)?;
+        let start = self.plaintext.len();
+        self.parse(&text[content_start..close_pos], ctx.nested(false));
+        let end = self.plaintext.len();
+        if end > start {
+            match run_len {
+                3 => {
+                    self.facets.push(CommonFacet {
+                        byte_start: start,
+                        byte_end: end,
+                        kind: FacetKind::Bold,
+                    });
+                    self.facets.push(CommonFacet {
+                        byte_start: start,
+                        byte_end: end,
+                        kind: FacetKind::Italic,
+                    });
+                }
+                2 => self.facets.push(CommonFacet {
+                    byte_start: start,
+                    byte_end: end,
+                    kind: FacetKind::Bold,
+                }),
+                _ => self.facets.push(CommonFacet {
+                    byte_start: start,
+                    byte_end: end,
+                    kind: FacetKind::Italic,
+                }),
+            }
+        }
+        Some(close_pos + run_len)
+    }
+}
+
+fn parse_faceted_text(input: &str) -> FacetedText {
+    let mut builder = FacetBuilder::new(input.len());
+    builder.parse(
+        input,
+        InlineCtx {
+            depth: 0,
+            inside_link: false,
+        },
+    );
+    normalize_facets(&mut builder.facets, builder.plaintext.len());
+    FacetedText {
+        plaintext: builder.plaintext,
+        facets: builder.facets,
+    }
+}
+
+fn normalize_facets(facets: &mut Vec<CommonFacet>, plaintext_len: usize) {
+    facets.retain(|f| f.byte_start < f.byte_end && f.byte_end <= plaintext_len);
+    facets.sort_by(|a, b| {
+        a.byte_start
+            .cmp(&b.byte_start)
+            .then_with(|| a.byte_end.cmp(&b.byte_end))
+            .then_with(|| facet_kind_rank(&a.kind).cmp(&facet_kind_rank(&b.kind)))
+    });
+    facets.dedup();
+}
+
+const fn facet_kind_rank(kind: &FacetKind) -> u8 {
+    match kind {
+        FacetKind::Bold => 0,
+        FacetKind::Italic => 1,
+        FacetKind::Code => 2,
+        FacetKind::Strikethrough => 3,
+        FacetKind::Link(_) => 4,
+    }
+}
+
+fn try_parse_footnote_label(text: &str, i: usize) -> Option<(&str, usize)> {
+    let rest = text.get(i..)?.strip_prefix("[^")?;
+    let close = rest.find(']')?;
+    let label = &rest[..close];
+    let after = i + 2 + close + 1;
+    let valid = !label.is_empty()
+        && !label.chars().any(char::is_whitespace)
+        && text.as_bytes().get(after) != Some(&b':');
+    valid.then_some((label, after))
+}
+
+fn find_closing_ticks(bytes: &[u8], start: usize, expected: usize) -> Option<usize> {
+    let mut pos = start;
+    while pos < bytes.len() {
+        if bytes[pos] != b'`' {
+            pos += 1;
+            continue;
+        }
+        let run = count_leading_byte(&bytes[pos..], b'`');
+        if run == expected {
+            return Some(pos);
+        }
+        pos += run;
+    }
+    None
+}
+
+fn count_leading_byte(slice: &[u8], needle: u8) -> usize {
+    slice.iter().take_while(|&&b| b == needle).count()
+}
+
+fn advance_escaped_byte(text: &str, backslash_pos: usize) -> usize {
+    let next_start = backslash_pos + 1;
+    let step = text
+        .get(next_start..)
+        .and_then(|rest| rest.chars().next())
+        .map_or(0, char::len_utf8);
+    next_start + step
+}
+
+/// Scans `text` forward from `start`, skipping backslash escapes and inline backtick code spans,
+/// until `check(pos)` returns `Some(hit)` (match) or `None` with an explicit step advance.
+fn scan_inline_skipping_code<F>(text: &str, start: usize, mut check: F) -> Option<usize>
+where
+    F: FnMut(usize) -> ScanAction,
+{
+    let bytes = text.as_bytes();
+    let mut pos = start;
+    while pos < bytes.len() {
+        if bytes[pos] == b'\\' {
+            pos = advance_escaped_byte(text, pos);
+            continue;
+        }
+        if bytes[pos] == b'`' {
+            let ticks = count_leading_byte(&bytes[pos..], b'`');
+            pos = find_closing_ticks(bytes, pos + ticks, ticks)
+                .map_or(pos + ticks, |close| close + ticks);
+            continue;
+        }
+        match check(pos) {
+            ScanAction::Match(hit) => return Some(hit),
+            ScanAction::Advance(step) => pos += step,
+        }
+    }
+    None
+}
+
+enum ScanAction {
+    Match(usize),
+    Advance(usize),
+}
+
+fn find_closing_dollar(text: &str, bytes: &[u8], start: usize) -> Option<usize> {
+    let mut pos = start;
+    while pos < bytes.len() {
+        match bytes[pos] {
+            b'\\' => pos = advance_escaped_byte(text, pos),
+            b'\n' => return None,
+            b'$' if !bytes[pos - 1].is_ascii_whitespace() => return Some(pos),
+            _ => pos += 1,
+        }
+    }
+    None
+}
+
+fn find_closing_double_tilde(text: &str, bytes: &[u8], start: usize) -> Option<usize> {
+    scan_inline_skipping_code(text, start, |pos| {
+        if bytes[pos] == b'~' && bytes.get(pos + 1) == Some(&b'~') {
+            ScanAction::Match(pos)
+        } else {
+            ScanAction::Advance(1)
+        }
+    })
+}
+
+fn find_closing_emphasis(
+    text: &str,
+    bytes: &[u8],
+    start: usize,
+    delim: u8,
+    run_len: usize,
+) -> Option<usize> {
+    scan_inline_skipping_code(text, start, |pos| {
+        if bytes[pos] != delim {
+            return ScanAction::Advance(1);
+        }
+        let run = count_leading_byte(&bytes[pos..], delim);
+        let valid_close = pos > start
+            && !bytes[pos - 1].is_ascii_whitespace()
+            && (delim != b'_'
+                || !text[pos + run..]
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_alphanumeric));
+        if valid_close && run == run_len {
+            ScanAction::Match(pos)
+        } else {
+            ScanAction::Advance(run)
+        }
+    })
+}
+
+fn find_case_insensitive_close_u(text: &str, start: usize) -> Option<usize> {
+    let rest = text.get(start..)?;
+    for j in 0..=rest.len().saturating_sub(4) {
+        if rest
+            .get(j..j + 4)
+            .is_some_and(|s| s.eq_ignore_ascii_case("</u>"))
+        {
+            return (j > 0).then_some(start + j);
+        }
+    }
+    None
+}
+
+fn parse_bracket_paren(
+    text: &str,
+    open_bracket: usize,
+) -> Option<(std::ops::Range<usize>, std::ops::Range<usize>, usize)> {
+    let bytes = text.as_bytes();
+    let close_bracket = scan_inline_skipping_code(text, open_bracket + 1, |pos| {
+        if bytes[pos] == b']' {
+            ScanAction::Match(pos)
+        } else {
+            ScanAction::Advance(1)
+        }
+    })?;
+    if bytes.get(close_bracket + 1) != Some(&b'(') {
+        return None;
+    }
+    let url_start = close_bracket + 2;
+    let url_end = url_start + text[url_start..].find(')')?;
+    Some((
+        (open_bracket + 1)..close_bracket,
+        url_start..url_end,
+        url_end + 1,
+    ))
+}
+
+fn trim_trailing_url_punct(bytes: &[u8], start: usize, mut end: usize) -> usize {
+    const CLOSERS: [(u8, u8); 3] = [(b'(', b')'), (b'[', b']'), (b'{', b'}')];
+    while end > start {
+        let slice = &bytes[start..end];
+        let last = slice[slice.len() - 1];
+        let is_punct = matches!(last, b'.' | b',' | b'!' | b'?' | b':' | b';' | b'\'' | b'"');
+        let is_unmatched = CLOSERS.iter().any(|&(open, close)| {
+            last == close && count_byte(slice, close) > count_byte(slice, open)
+        });
+        if is_punct || is_unmatched {
+            end -= 1;
+        } else {
+            break;
+        }
+    }
+    end
+}
+
+fn count_byte(slice: &[u8], target: u8) -> usize {
+    slice.iter().filter(|&&b| b == target).count()
 }
