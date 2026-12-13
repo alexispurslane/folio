@@ -4,6 +4,8 @@
 //! 2. Copy-paste code duplication across or within production Rust source files is rejected
 //!    when an identical non-trivial Rust token sequence reaches `MIN_CLONE_TOKENS`.
 
+mod wgsl_to_rust;
+
 use std::collections::HashMap;
 use std::fs;
 use std::hash::{Hash, Hasher};
@@ -37,6 +39,9 @@ struct CloneReport {
 
 fn main() {
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("manifest dir"));
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
+    wgsl_to_rust::generate_document_shader_cpu(&manifest_dir, &out_dir);
+
     let Some(crates_dir) = manifest_dir.parent() else {
         return;
     };

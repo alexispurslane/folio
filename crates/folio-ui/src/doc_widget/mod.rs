@@ -32,6 +32,7 @@ use crate::render_list::{
     VisibleBlockRect, VisibleCitationRect, VisibleImageRect, VisibleLinkRect, VisibleMetadataRect,
     VisibleVideoRect, build_document_frame_from_snapshot,
 };
+use crate::cpu_doc::{CpuDocumentCache, CpuDrawParams, draw_document_cpu};
 use crate::search_worker::{SearchWorker, SharedSearchCache};
 use crate::theme::PaperTheme;
 use crate::wgpu_doc::{DocumentPrimitive, SharedGlyphAtlas};
@@ -382,6 +383,7 @@ pub struct SharedRenderServices {
     pub layout: Mutex<ParagraphLayoutEngine>,
     pub math: Option<MathLayoutEngine>,
     pub atlas: SharedGlyphAtlas,
+    pub cpu_doc_cache: Mutex<CpuDocumentCache>,
     pub block_cache: Arc<UiBlockCache>,
     pub citation_cache: Arc<SharedCitationCache>,
     pub citation_worker: Arc<CitationWorker>,
@@ -659,10 +661,7 @@ impl Focusable for DocWidgetState {
     }
 }
 
-impl<Message, Theme, Renderer> Widget<Message, Theme, Renderer> for DocumentWidget<Message>
-where
-    Renderer: iced::advanced::graphics::core::Renderer + PrimitiveRenderer,
-{
+impl<Message, Theme> Widget<Message, Theme, iced::Renderer> for DocumentWidget<Message> {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<DocWidgetState>()
     }
@@ -704,7 +703,7 @@ where
         &mut self,
         tree: &mut Tree,
         layout: Layout<'_>,
-        _renderer: &Renderer,
+        _renderer: &iced::Renderer,
         operation: &mut dyn Operation,
     ) {
         let state = tree.state.downcast_mut::<DocWidgetState>();
@@ -722,7 +721,7 @@ where
     fn layout(
         &mut self,
         tree: &mut Tree,
-        _renderer: &Renderer,
+        _renderer: &iced::Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
         let node = layout::atomic(limits, Length::Fill, Length::Fill);
@@ -753,7 +752,7 @@ where
         event: &Event,
         layout: Layout<'_>,
         cursor: mouse::Cursor,
-        _renderer: &Renderer,
+        _renderer: &iced::Renderer,
         clipboard: &mut dyn Clipboard,
         shell: &mut Shell<'_, Message>,
         _viewport: &Rectangle,
@@ -775,7 +774,7 @@ where
         layout: Layout<'_>,
         cursor: mouse::Cursor,
         _viewport: &Rectangle,
-        _renderer: &Renderer,
+        _renderer: &iced::Renderer,
     ) -> mouse::Interaction {
         if self.block_drag_active.is_some() {
             return mouse::Interaction::Grabbing;
@@ -795,7 +794,7 @@ where
     fn draw(
         &self,
         _tree: &Tree,
-        renderer: &mut Renderer,
+        renderer: &mut iced::Renderer,
         _theme: &Theme,
         _style: &renderer::Style,
         layout: Layout<'_>,
@@ -944,17 +943,51 @@ where
                 )));
         }
 
-        renderer.draw_primitive(
-            bounds,
-            DocumentPrimitive {
-                pane_id: self.pane_id,
-                scale_factor,
-                observed_scale: Arc::clone(&self.services.observed_scale),
-                quads: Arc::from(prepared.quads),
-                atlas: self.services.atlas.clone(),
-                atlas_generation: 0,
-            },
-        );
+        self.submit_frame_to_renderer(renderer, bounds, scale_factor, prepared.quads);
+    }
+}
+
+impl<Message> DocumentWidget<Message> {
+    fn submit_frame_to_renderer(
+        &self,
+        renderer: &mut iced::Renderer,
+        bounds: Rectangle,
+        scale_factor: f32,
+        quads: Vec<crate::render_list::GpuQuad>,
+    ) {
+        match renderer {
+            iced::Renderer::Primary(wgpu_renderer) => {
+                wgpu_renderer.draw_primitive(
+                    bounds,
+                    DocumentPrimitive {
+                        pane_id: self.pane_id,
+                        scale_factor,
+                        observed_scale: Arc::clone(&self.services.observed_scale),
+                        quads: Arc::from(quads),
+                        atlas: self.services.atlas.clone(),
+                        atlas_generation: 0,
+                    },
+                );
+            }
+            iced::Renderer::Secondary(tiny_skia_renderer) => {
+                if let (Ok(atlas), Ok(mut cpu_cache)) = (
+                    self.services.atlas.0.lock(),
+                    self.services.cpu_doc_cache.lock(),
+                ) {
+                    draw_document_cpu(
+                        tiny_skia_renderer,
+                        &mut cpu_cache,
+                        CpuDrawParams {
+                            pane_id: self.pane_id,
+                            bounds,
+                            scale_factor,
+                            quads: &quads,
+                            atlas: &atlas,
+                        },
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -984,10 +1017,8 @@ fn compute_comment_anchors_sig(
     h
 }
 
-impl<'a, Message: 'a, Theme: 'a, Renderer> From<DocumentWidget<Message>>
-    for Element<'a, Message, Theme, Renderer>
-where
-    Renderer: iced::advanced::graphics::core::Renderer + PrimitiveRenderer + 'a,
+impl<'a, Message: 'a, Theme: 'a> From<DocumentWidget<Message>>
+    for Element<'a, Message, Theme, iced::Renderer>
 {
     fn from(w: DocumentWidget<Message>) -> Self {
         Self::new(w)

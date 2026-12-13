@@ -1485,6 +1485,7 @@ dependencies = [
  "iced_test",
  "iced_wgpu",
  "image",
+ "naga",
  "nucleo-matcher",
  "proptest",
  "regex",

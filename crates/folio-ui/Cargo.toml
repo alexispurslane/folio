@@ -37,5 +37,8 @@ rusqlite.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
+[build-dependencies]
+naga = { version = "27.0.3", default-features = false, features = ["wgsl-in"] }
+
 [lints]
 workspace = true

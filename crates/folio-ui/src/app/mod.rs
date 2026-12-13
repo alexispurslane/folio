@@ -882,6 +882,7 @@ fn build_render_services(init: RenderServicesInit<'_>) -> Arc<SharedRenderServic
         atlas: SharedGlyphAtlas(Arc::new(Mutex::new(folio_typo::GlyphAtlas::new(
             2048, 2048,
         )))),
+        cpu_doc_cache: Mutex::new(crate::cpu_doc::CpuDocumentCache::default()),
         block_cache,
         citation_cache,
         citation_worker,

@@ -4140,4 +4140,108 @@ fn cycling_multiline_alt_comment_into_text_block_canonicalizes_block_invariants(
     assert_eq!(snap.active_doc_blocks[1].1, "Line one Line two --> keep");
 }
 
+#[test]
+fn tiny_skia_fallback_renders_visible_document_ink_and_updates_on_typing() {
+    use iced::Size;
+    use iced_test::Simulator;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let doc_path = tmp.path().join("t420_tiny_skia.md");
+    fs::write(
+        &doc_path,
+        "# ThinkPad T420 Fallback\n\nRendered via Naga-compiled document.wgsl on tiny-skia.",
+    )
+    .expect("write doc");
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![doc_path]);
+
+    let count_canvas_ink = |png_path: &std::path::Path| -> (usize, Vec<u8>) {
+        let img = image::open(png_path).expect("decode snapshot png").to_rgba8();
+        let (w, h) = img.dimensions();
+        let x0 = w / 6;
+        let x1 = (w * 5) / 6;
+        let y0 = h / 5;
+        let y1 = (h * 4) / 5;
+        let mut ink = 0usize;
+        let mut region = Vec::with_capacity(((x1 - x0) * (y1 - y0) * 4) as usize);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let px = img.get_pixel(x, y).0;
+                region.extend_from_slice(&px);
+                if px[0] < 130 && px[1] < 130 && px[2] < 130 {
+                    ink += 1;
+                }
+            }
+        }
+        (ink, region)
+    };
+
+    let before_base = tmp.path().join("canvas_before.png");
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(960.0, 640.0),
+            app.view(),
+        );
+        let snap = sim.snapshot(&iced::Theme::Light).expect("before snapshot");
+        assert!(snap.matches_image(&before_base).expect("write before png"));
+    }
+    let before_png = tmp.path().join("canvas_before-tiny-skia.png");
+    let (ink_before, region_before) = count_canvas_ink(&before_png);
+    assert!(
+        ink_before > 500,
+        "tiny-skia fallback must render document text ink, got only {ink_before} dark pixels"
+    );
+
+    app.type_in_block_at(
+        1,
+        0,
+        "Extra heading and prose words that must appear immediately on CPU strips. ",
+    );
+
+    let after_base = tmp.path().join("canvas_after.png");
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(960.0, 640.0),
+            app.view(),
+        );
+        let snap = sim.snapshot(&iced::Theme::Light).expect("after snapshot");
+        assert!(snap.matches_image(&after_base).expect("write after png"));
+    }
+    let after_png = tmp.path().join("canvas_after-tiny-skia.png");
+    let (ink_after, region_after) = count_canvas_ink(&after_png);
+    assert!(
+        ink_after > ink_before,
+        "typing more text must increase rendered ink pixels ({ink_after} <= {ink_before})"
+    );
+    assert_ne!(
+        region_before, region_after,
+        "tiny-skia strip cache must repaint after typing"
+    );
+
+    // Switching to Dark Ink must repaint full-pane margins (verifies `fill_quad` bounds).
+    let _ = app.update(Message::SelectTheme(folio_ui::app::ThemeChoice(
+        folio_ui::PaperTheme::DarkInk,
+    )));
+    let dark_base = tmp.path().join("canvas_dark.png");
+    {
+        let mut sim = Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(960.0, 640.0),
+            app.view(),
+        );
+        let snap = sim.snapshot(&iced::Theme::Light).expect("dark snapshot");
+        assert!(snap.matches_image(&dark_base).expect("write dark png"));
+    }
+    let dark_img = image::open(tmp.path().join("canvas_dark-tiny-skia.png"))
+        .expect("decode dark png")
+        .to_rgba8();
+    let margin_px = dark_img.get_pixel(30, dark_img.height() / 2).0;
+    assert!(
+        margin_px[0] < 60 && margin_px[1] < 60 && margin_px[2] < 65,
+        "Dark Ink full-pane margin fill_quad must cover pane bounds, got {margin_px:?}"
+    );
+}
+
+
 
