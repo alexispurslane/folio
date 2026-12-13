@@ -67,15 +67,63 @@ pub struct ModelBlock {
     pub metadata: Option<DocumentMetadata>,
 }
 
+fn canonicalize_model_latex(tex: &str) -> String {
+    let lf = tex.replace("\r\n", "\n").replace('\r', "\n");
+    lf.split('\n')
+        .map(|line| {
+            if line.trim() == "$$" {
+                line.replacen("$$", r"\$\$", 1)
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 impl ModelBlock {
     pub fn with_uid(uid: u64, kind: BlockType, text: impl Into<String>) -> Self {
-        Self {
+        let mut blk = Self {
             uid,
             kind,
             text: text.into(),
             dual: false,
             annotations: BlockAnnotations::default(),
             metadata: (kind == BlockType::DocumentMetadata).then(DocumentMetadata::default),
+        };
+        blk.canonicalize();
+        blk
+    }
+
+    /// Canonicalizes this block's body text and `dual` flag to match `DocumentBuffer`'s
+    /// `canonicalize_block_data` without modifying margin comments in `self.annotations`.
+    pub fn canonicalize(&mut self) {
+        if self.kind != BlockType::Character {
+            self.dual = false;
+        }
+        match self.kind {
+            BlockType::Divider => self.text.clear(),
+            BlockType::Code => {
+                if self.text.contains('\r') {
+                    self.text = self.text.replace("\r\n", "\n").replace('\r', "\n");
+                }
+            }
+            BlockType::Latex => {
+                if self.text.contains('\r')
+                    || self.text.split('\n').any(|line| line.trim() == "$$")
+                {
+                    self.text = canonicalize_model_latex(&self.text);
+                }
+            }
+            BlockType::Image
+            | BlockType::Video
+            | BlockType::Table
+            | BlockType::DocumentMetadata => {}
+            _ => {
+                if self.text.contains(['\r', '\n']) {
+                    self.text = self.text.replace("\r\n", " ").replace(['\r', '\n'], " ");
+                }
+            }
         }
     }
 
@@ -419,6 +467,9 @@ impl ModelDoc {
     }
 
     pub fn record_mutation(&mut self, before: Vec<ModelBlock>) {
+        for blk in &mut self.blocks {
+            blk.canonicalize();
+        }
         self.undo_cursor = None;
         self.redo_indices.clear();
         self.undo_log.push(ModelUndoEntry { before });
@@ -998,16 +1049,7 @@ impl ModelDoc {
         }
         let before = self.blocks.clone();
         let uid = self.blocks[block_idx].uid;
-        let next_text = if target == BlockType::Divider {
-            String::new()
-        } else if !matches!(target, BlockType::Code | BlockType::Latex | BlockType::Table) {
-            self.blocks[block_idx]
-                .text
-                .replace("\r\n", " ")
-                .replace(['\n', '\r'], " ")
-        } else {
-            self.blocks[block_idx].text.clone()
-        };
+        let next_text = self.blocks[block_idx].text.clone();
         let ann = self.blocks[block_idx].annotations.clone();
         self.blocks[block_idx] =
             ModelBlock::with_uid(uid, target, next_text).with_annotations(ann);
@@ -1041,11 +1083,7 @@ impl ModelDoc {
                     && target == BlockType::Character;
                 b.kind = target;
                 b.dual = keep_dual;
-                if target == BlockType::Divider {
-                    b.text.clear();
-                } else if !matches!(target, BlockType::Code | BlockType::Latex | BlockType::Table) {
-                    b.text = b.text.replace("\r\n", " ").replace(['\n', '\r'], " ");
-                }
+                b.canonicalize();
             }
         }
         if selected.len() == 1 && touched_uids.is_empty() {
@@ -1252,12 +1290,7 @@ impl ModelDoc {
             }
         }
         let flags = self.blocks[block_idx].annotations.flags();
-        let next_text = active.to_string();
-        self.blocks[block_idx].text = if self.blocks[block_idx].allows_internal_newlines() {
-            next_text
-        } else {
-            next_text.replace("\r\n", " ").replace(['\r', '\n'], " ")
-        };
+        self.blocks[block_idx].text = active.to_string();
         self.blocks[block_idx].annotations = BlockAnnotations::from_parts(flags, comments);
         self.record_mutation(before);
         true

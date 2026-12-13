@@ -4121,4 +4121,23 @@ fn autosave_io_error_from_unwritable_dir_retries_and_recovers() {
     assert!(saved.contains("Important "));
 }
 
+#[test]
+fn cycling_multiline_alt_comment_into_text_block_canonicalizes_block_invariants() {
+    use folio_core::BlockFlags;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let doc_path = tmp.path().join("alt_multiline.md");
+    fs::write(&doc_path, "# Study\n\nSingle line paragraph.").expect("write doc");
+    let mut app = boot_test_app(tmp.path().join("settings.json"), vec![doc_path]);
+
+    app.add_block_comment_in_active_pane(1, BlockFlags::ALT, "Line one\nLine two --> keep");
+    let _ = app.update(Message::CycleAltLine {
+        block_idx: 1,
+        forward: true,
+    });
+    app.check_internal_invariants();
+    let snap = app.inspect_ui_state();
+    assert_eq!(snap.active_doc_blocks[1].1, "Line one Line two --> keep");
+}
+
 
