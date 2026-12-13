@@ -78,15 +78,15 @@ zeno = "0.3"
 [profile.dev.package."*"]
 opt-level = 2
 
-# Fast mutation-testing profile: strips DWARF debug info for rapid linking while keeping
-# third-party dependencies optimized so property tests run at full speed.
+# Fast release-like profile for Nix checkPhase, PBTs, and mutation testing:
+# matches release optimization (including release performance budgets) without ThinLTO
+# or single-CGU linking bottlenecks across integration test binaries.
 [profile.mutants]
-inherits = "dev"
+inherits = "release"
+lto = "off"
+codegen-units = 16
 debug = 0
-
-[profile.mutants.package."*"]
-opt-level = 2
-debug = 0
+incremental = true
 
 [profile.release]
 lto = "thin"

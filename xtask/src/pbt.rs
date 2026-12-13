@@ -59,14 +59,14 @@ impl PbtPreset {
                 shrink_iters: 100,
             },
             Self::Stress => IntensityConfig {
-                profile: "release".to_owned(),
+                profile: "mutants".to_owned(),
                 cases: 256,
                 l1_cases: 512,
                 l2_cases: 128,
                 shrink_iters: 300,
             },
             Self::Soak => IntensityConfig {
-                profile: "release".to_owned(),
+                profile: "mutants".to_owned(),
                 cases: 1_024,
                 l1_cases: 2_048,
                 l2_cases: 256,
@@ -742,8 +742,8 @@ Scope:
 
 Intensity presets:
       --quick                  Default: mutants profile (cases=32, l1=64, l2=24, shrink=100)
-      --stress                 Release profile (cases=256, l1=512, l2=128, shrink=300)
-      --soak                   Release profile (cases=1024, l1=2048, l2=256, shrink=300)
+      --stress                 Mutants profile (cases=256, l1=512, l2=128, shrink=300)
+      --soak                   Mutants profile (cases=1024, l1=2048, l2=256, shrink=300)
       --minutes <N>            Repeat rounds continuously until N minutes elapse
 
 Overrides:
@@ -829,6 +829,11 @@ fn not_a_proptest() {}
 
     #[test]
     fn preset_and_explicit_overrides_compose_predictably() {
+        let default_stress = parse_args(&["--stress".to_owned()]).expect("parse stress args");
+        assert_eq!(resolve_intensity(&default_stress).profile, "mutants");
+        let default_soak = parse_args(&["--soak".to_owned()]).expect("parse soak args");
+        assert_eq!(resolve_intensity(&default_soak).profile, "mutants");
+
         let raw: Vec<String> = [
             "--stress",
             "--l1-cases",
